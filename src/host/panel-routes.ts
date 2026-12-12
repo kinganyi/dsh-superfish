@@ -13,6 +13,7 @@ import type { EngineForPanel } from "../domain/engine.ts";
 import { nowIso } from "../domain/ids.ts";
 import type { DomainResult } from "../domain/types.ts";
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
+import type { ExternalExecutorRunner } from "./external-executor-runner.ts";
 import { safeService, serviceSnapshot, type HostContextLike } from "./host-ctx.ts";
 import { listToolsSafe, type DshToolsServiceLike } from "./tool-presence.ts";
 
@@ -169,6 +170,7 @@ export function createPanelRequestHandler(deps: {
   readonly ctx: HostContextLike;
   readonly outbox: EffectsOutbox;
   readonly triggerWorkerTick?: () => Promise<unknown>;
+  readonly executorRunner?: ExternalExecutorRunner;
 }): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const started = Date.now();
@@ -1078,6 +1080,275 @@ export function createPanelRequestHandler(deps: {
         return;
       }
 
+      // ── M5 Settings, Executors, 6-Layer Policies, Budgets, Backups & Flagship Preset
+      if (method === "GET" && parsed.subpath === "/settings/overview") {
+        const quietSetting = deps.engine.getSetting("quiet_mode");
+        const autoAnswerSetting = deps.engine.getSetting("auto_answer_questions");
+        const themeSetting = deps.engine.getSetting("theme_mode");
+        const budgets = deps.engine.listBudgets();
+        const deciders = deps.engine.listDeciders();
+        const executors = deps.engine.listExecutors();
+        const policies = deps.engine.listPolicies();
+        const audits = deps.engine.listAudits(50);
+        const backups = deps.engine.listBackups();
+        sendJson(
+          res,
+          200,
+          envelope(true, {
+            prefs: {
+              quietMode: Boolean(quietSetting.ok && quietSetting.data?.enabled === true),
+              autoAnswerQuestions: Boolean(autoAnswerSetting.ok && autoAnswerSetting.data?.enabled === true),
+              themeMode:
+                themeSetting.ok && typeof themeSetting.data?.mode === "string"
+                  ? themeSetting.data.mode
+                  : "auto",
+            },
+            budgets: budgets.ok ? budgets.data : [],
+            deciders: deciders.ok ? deciders.data : [],
+            executors: executors.ok ? executors.data : [],
+            policies: policies.ok ? policies.data : [],
+            audits: audits.ok ? audits.data : [],
+            backups: backups.ok ? backups.data : [],
+          }, null),
+        );
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/settings/prefs") {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const actor = actorFromBody(b);
+        if (typeof b.quietMode === "boolean") {
+          deps.engine.updateSettings("quiet_mode", { enabled: b.quietMode }, actor);
+        }
+        if (typeof b.autoAnswerQuestions === "boolean") {
+          deps.engine.updateSettings("auto_answer_questions", { enabled: b.autoAnswerQuestions }, actor);
+        }
+        if (b.themeMode === "auto" || b.themeMode === "light" || b.themeMode === "dark") {
+          deps.engine.updateSettings("theme_mode", { mode: b.themeMode }, actor);
+        }
+        sendJson(res, 200, envelope(true, { saved: true }, null));
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/settings/budget") {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        await respondDomain(
+          deps.engine.setBudgetLimit(String(b.scope ?? "global"), Number(b.limitUnits ?? 8), actorFromBody(b)),
+        );
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/settings/deciders") {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        await respondDomain(
+          deps.engine.upsertDecider(
+            {
+              deciderId: typeof b.deciderId === "string" ? b.deciderId : undefined,
+              kind: String(b.kind ?? "judge"),
+              tierTag: String(b.tierTag ?? "standard"),
+              targetKind: b.targetKind === "impl" ? "impl" : "model",
+              targetRef: String(b.targetRef ?? ""),
+              enabled: b.enabled !== false,
+            },
+            actorFromBody(b),
+          ),
+          201,
+        );
+        return;
+      }
+
+      if (method === "GET" && parsed.subpath === "/executors") {
+        await respondDomain(deps.engine.listExecutors());
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/executors") {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const kind = ["cli_codex", "cli_kimi", "cli_claude", "cli_custom", "channel_webhook"].includes(String(b.kind))
+          ? (String(b.kind) as "cli_codex" | "cli_kimi" | "cli_claude" | "cli_custom" | "channel_webhook")
+          : "cli_custom";
+        const cwdPolicy = ["project_root", "explicit", "readonly"].includes(String(b.cwdPolicy))
+          ? (String(b.cwdPolicy) as "project_root" | "explicit" | "readonly")
+          : "project_root";
+        const capabilityTier = ["local", "remote", "restricted"].includes(String(b.capabilityTier))
+          ? (String(b.capabilityTier) as "local" | "remote" | "restricted")
+          : "local";
+        await respondDomain(
+          deps.engine.upsertExecutor(
+            {
+              executorId: typeof b.executorId === "string" ? b.executorId : undefined,
+              kind,
+              name: String(b.name ?? ""),
+              command: String(b.command ?? ""),
+              args: Array.isArray(b.args) ? b.args.map(String) : [],
+              cwdPolicy,
+              capabilityTier,
+              enabled: b.enabled !== false,
+              config: (b.config && typeof b.config === "object" ? b.config : {}) as Record<string, unknown>,
+            },
+            actorFromBody(b),
+          ),
+          201,
+        );
+        return;
+      }
+
+      if (method === "POST" && seg.length === 3 && seg[0] === "executors" && seg[2] === "probe" && SAFE_ID_RE.test(seg[1]!)) {
+        if (!deps.executorRunner) {
+          sendJson(res, 503, envelope(false, null, { code: "RUNNER_UNAVAILABLE", message: "Executor runner not attached" }));
+          return;
+        }
+        const probe = await deps.executorRunner.probe(seg[1]!);
+        sendJson(res, 200, envelope(true, probe, null));
+        return;
+      }
+
+      if (method === "POST" && seg.length === 3 && seg[0] === "executors" && seg[2] === "dispatch" && SAFE_ID_RE.test(seg[1]!)) {
+        if (!deps.executorRunner) {
+          sendJson(res, 503, envelope(false, null, { code: "RUNNER_UNAVAILABLE", message: "Executor runner not attached" }));
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const actorKind = ["human", "principal", "citizen", "bot", "worker", "plugin", "panel"].includes(String(b.actorKind))
+          ? (String(b.actorKind) as "human" | "principal" | "citizen" | "bot" | "worker" | "plugin" | "panel")
+          : "human";
+        const out = await deps.executorRunner.dispatch({
+          executorId: seg[1]!,
+          actorKind,
+          actorId: actorFromBody(b),
+          cwd: typeof b.cwd === "string" ? b.cwd : undefined,
+          extraArgs: Array.isArray(b.extraArgs) ? b.extraArgs.map(String) : undefined,
+          dryRun: b.dryRun !== false,
+          humanApprovalId: typeof b.humanApprovalId === "string" ? b.humanApprovalId : undefined,
+          humanConfirmed: b.humanConfirmed === true,
+          summary: typeof b.summary === "string" ? b.summary : undefined,
+        });
+        sendJson(res, out.ok ? 200 : 403, envelope(out.ok, out, out.ok ? null : { code: out.code, message: out.message }));
+        return;
+      }
+
+      if (method === "DELETE" && seg.length === 2 && seg[0] === "executors" && SAFE_ID_RE.test(seg[1]!)) {
+        await respondDomain(deps.engine.deleteExecutor(seg[1]!, "owner"));
+        return;
+      }
+
+      if (method === "GET" && parsed.subpath === "/policies") {
+        await respondDomain(deps.engine.listPolicies());
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/policies") {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const subjectKind = ["principal", "citizen", "bot", "worker", "plugin", "panel"].includes(String(b.subjectKind))
+          ? (String(b.subjectKind) as "principal" | "citizen" | "bot" | "worker" | "plugin" | "panel")
+          : "bot";
+        const scopeKind = ["project", "stream", "repo", "worktree", "doc", "session", "memory_scope", "channel", "host", "global"].includes(String(b.scopeKind))
+          ? (String(b.scopeKind) as "project" | "stream" | "repo" | "worktree" | "doc" | "session" | "memory_scope" | "channel" | "host" | "global")
+          : "global";
+        await respondDomain(
+          deps.engine.createPolicy({
+            subjectKind,
+            subjectId: String(b.subjectId ?? ""),
+            capability: String(b.capability ?? ""),
+            scopeKind,
+            scopeId: typeof b.scopeId === "string" ? b.scopeId : "*",
+            effect: b.effect === "deny" ? "deny" : "allow",
+            grantedBy: actorFromBody(b),
+            reason: typeof b.reason === "string" ? b.reason : "",
+          }),
+          201,
+        );
+        return;
+      }
+
+      if (method === "POST" && seg.length === 3 && seg[0] === "policies" && seg[2] === "revoke" && SAFE_ID_RE.test(seg[1]!)) {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        await respondDomain(
+          deps.engine.revokePolicy(
+            seg[1]!,
+            actorFromBody(bodyRes.body),
+            typeof bodyRes.body.reason === "string" ? bodyRes.body.reason : undefined,
+          ),
+        );
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/policies/evaluate") {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const actorKind = ["human", "principal", "citizen", "bot", "worker", "plugin", "panel"].includes(String(b.actorKind))
+          ? (String(b.actorKind) as "human" | "principal" | "citizen" | "bot" | "worker" | "plugin" | "panel")
+          : "bot";
+        const scopeKind = ["project", "stream", "repo", "worktree", "doc", "session", "memory_scope", "channel", "host", "global"].includes(String(b.scopeKind))
+          ? (String(b.scopeKind) as "project" | "stream" | "repo" | "worktree" | "doc" | "session" | "memory_scope" | "channel" | "host" | "global")
+          : "global";
+        await respondDomain(
+          deps.engine.evaluatePolicy({
+            actorKind,
+            actorId: String(b.actorId ?? ""),
+            capability: String(b.capability ?? ""),
+            scopeKind,
+            scopeId: String(b.scopeId ?? "*"),
+            humanApprovalVerified: b.humanApprovalVerified === true,
+            writeAudit: b.writeAudit !== false,
+          }),
+        );
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/backup/run") {
+        const bodyRes = await readJsonBody(req);
+        const actor = bodyRes.ok ? actorFromBody(bodyRes.body) : "owner";
+        const backupRes = await deps.engine.runBackup(actor);
+        await respondDomain(backupRes, 201);
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/flagship/apply-preset") {
+        const bodyRes = await readJsonBody(req);
+        const actor = bodyRes.ok ? actorFromBody(bodyRes.body) : "owner";
+        await respondDomain(deps.engine.applyFlagshipPreset(actor));
+        return;
+      }
+
       sendJson(
         res,
         404,
@@ -1105,6 +1376,7 @@ export function installPanelRoutes(deps: {
   readonly ctx: HostContextLike;
   readonly outbox: EffectsOutbox;
   readonly triggerWorkerTick?: () => Promise<unknown>;
+  readonly executorRunner?: ExternalExecutorRunner;
 }): () => void {
   const webServer = safeService<WebServerLike>(deps.ctx, "webServer");
   if (!webServer || typeof webServer.register !== "function") {

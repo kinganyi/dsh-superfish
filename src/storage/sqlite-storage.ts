@@ -39,6 +39,7 @@ import { M1ProjectsStore } from "./m1-projects-store.ts";
 import { M2BotsFunctionsStore } from "./m2-bots-functions-store.ts";
 import { M3MemoryVaultStore } from "./m3-memory-vault-store.ts";
 import { M4DecisionEvolutionStore } from "./m4-decision-evolution-store.ts";
+import { M5ExecutorsPolicyStore } from "./m5-executors-policy-store.ts";
 import { ensureMigrations, verifyMigrations } from "./migrator.ts";
 import { inImmediateTx, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
 import { VersionedFileStore } from "./versioned-file-store.ts";
@@ -58,6 +59,7 @@ export class SqliteStorage implements StoragePort {
   private readonly m2: M2BotsFunctionsStore;
   private readonly m3: M3MemoryVaultStore;
   private readonly m4: M4DecisionEvolutionStore;
+  private readonly m5: M5ExecutorsPolicyStore;
   private readonly dirLock: DirLock | null;
   private closed = false;
 
@@ -77,6 +79,7 @@ export class SqliteStorage implements StoragePort {
     this.m2 = new M2BotsFunctionsStore(controlDb, this.files);
     this.m3 = new M3MemoryVaultStore({ controlDb, memoryDb, corpusDb, files: this.files });
     this.m4 = new M4DecisionEvolutionStore({ controlDb, memoryDb, m3: this.m3 });
+    this.m5 = new M5ExecutorsPolicyStore({ controlDb, memoryDb, corpusDb, dataDir });
     this.dirLock = dirLock;
   }
 
@@ -415,6 +418,30 @@ export class SqliteStorage implements StoragePort {
   leaseNextAiTask() { return this.m4.leaseNextAiTask(); }
   completeAiTask(taskId: string, actualUnits: number, result: Record<string, unknown>) { return this.m4.completeAiTask(taskId, actualUnits, result); }
   parkAiTask(taskId: string, reasonCode: string, detail: Record<string, unknown>) { return this.m4.parkAiTask(taskId, reasonCode, detail); }
+
+  // ── M5 delegates ──────────────────────────────────────────────────────────
+  listExecutors() { return this.m5.listExecutors(); }
+  getExecutor(executorId: string) { return this.m5.getExecutor(executorId); }
+  upsertExecutor(input: Parameters<M5ExecutorsPolicyStore["upsertExecutor"]>[0]) { return this.m5.upsertExecutor(input); }
+  updateExecutorProbe(executorId: string, status: Parameters<M5ExecutorsPolicyStore["updateExecutorProbe"]>[1], detail: string) {
+    return this.m5.updateExecutorProbe(executorId, status, detail);
+  }
+  deleteExecutor(executorId: string) { return this.m5.deleteExecutor(executorId); }
+  listPolicies() { return this.m5.listPolicies(); }
+  createPolicy(input: Parameters<M5ExecutorsPolicyStore["createPolicy"]>[0]) { return this.m5.createPolicy(input); }
+  revokePolicy(policyId: string, reason?: string) { return this.m5.revokePolicy(policyId, reason); }
+  listAudits(limit?: number) { return this.m5.listAudits(limit); }
+  createOutboundApproval(params: Parameters<M5ExecutorsPolicyStore["createOutboundApproval"]>[0]) {
+    return this.m5.createOutboundApproval(params);
+  }
+  approveOutboundRequest(approvalId: string, actorId: string) { return this.m5.approveOutboundRequest(approvalId, actorId); }
+  isOutboundApprovalVerified(approvalId: string, executorId: string) { return this.m5.isOutboundApprovalVerified(approvalId, executorId); }
+  listBudgets() { return this.m5.listBudgets(); }
+  setBudgetLimit(scope: string, limitUnits: number) { return this.m5.setBudgetLimit(scope, limitUnits); }
+  listDeciders() { return this.m5.listDeciders(); }
+  upsertDecider(input: Parameters<M5ExecutorsPolicyStore["upsertDecider"]>[0]) { return this.m5.upsertDecider(input); }
+  runOnlineBackup() { return this.m5.runOnlineBackup(); }
+  listBackups() { return this.m5.listBackups(); }
 
   close(): void {
     if (this.closed) return;

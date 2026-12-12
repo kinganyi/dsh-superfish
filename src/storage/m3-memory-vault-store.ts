@@ -694,7 +694,8 @@ export class M3MemoryVaultStore {
 
     const rows = this.memoryDb
       .prepare(
-        `SELECT d.*,
+        `SELECT d.doc_id, d.root_fingerprint, d.rel_path, d.title, d.current_version,
+                d.presence, d.ai_visible, d.updated_at,
                 (SELECT count(*) FROM vault_link l
                  JOIN vault_version v ON v.version_id = l.version_id
                  WHERE l.doc_id = d.doc_id AND v.version = d.current_version
@@ -719,10 +720,16 @@ export class M3MemoryVaultStore {
   }
 
   getVaultDocDetail(docId: string): VaultDocDetailView | null {
-    const r = this.memoryDb.prepare("SELECT * FROM vault_doc WHERE doc_id = ?").get(docId);
+    const r = this.memoryDb
+      .prepare(
+        `SELECT doc_id, root_fingerprint, rel_path, title, current_version,
+                presence, ai_visible, updated_at
+         FROM vault_doc WHERE doc_id = ?`,
+      )
+      .get(docId);
     if (!r) return null;
     const ver = this.memoryDb
-      .prepare("SELECT * FROM vault_version WHERE doc_id = ? AND version = ?")
+      .prepare("SELECT version_id, body, frontmatter_json FROM vault_version WHERE doc_id = ? AND version = ?")
       .get(docId, Number(r.current_version));
 
     const outgoingLinks = ver

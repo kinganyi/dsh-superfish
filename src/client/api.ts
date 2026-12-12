@@ -577,6 +577,87 @@ export interface AiTaskDto {
   readonly updatedAt: string;
 }
 
+export interface ExecutorDto {
+  readonly executorId: string;
+  readonly kind: "cli_codex" | "cli_kimi" | "cli_claude" | "cli_custom" | "channel_webhook";
+  readonly name: string;
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly cwdPolicy: "project_root" | "explicit" | "readonly";
+  readonly capabilityTier: "local" | "remote" | "restricted";
+  readonly enabled: boolean;
+  readonly lastProbeStatus: "unknown" | "ready" | "unavailable";
+  readonly lastProbeAt: string | null;
+  readonly lastProbeDetail: string;
+  readonly config: Record<string, unknown>;
+}
+
+export interface PolicyDto {
+  readonly policyId: string;
+  readonly subjectKind: "principal" | "citizen" | "bot" | "worker" | "plugin" | "panel";
+  readonly subjectId: string;
+  readonly capability: string;
+  readonly scopeKind: string;
+  readonly scopeId: string;
+  readonly effect: "allow" | "deny";
+  readonly grantedBy: string | null;
+  readonly grantedAt: string;
+  readonly revokedAt: string | null;
+  readonly reason: string | null;
+}
+
+export interface AuditRowDto {
+  readonly auditId: string;
+  readonly ts: string;
+  readonly actorKind: string;
+  readonly actorId: string;
+  readonly action: string;
+  readonly targetKind: string;
+  readonly targetId: string;
+  readonly decision: "allow" | "deny";
+  readonly reason: string;
+}
+
+export interface AiBudgetDto {
+  readonly scope: string;
+  readonly limitUnits: number;
+  readonly updatedAt: string;
+}
+
+export interface DeciderDto {
+  readonly deciderId: string;
+  readonly kind: string;
+  readonly tierTag: string;
+  readonly targetKind: "model" | "impl";
+  readonly targetRef: string;
+  readonly enabled: boolean;
+}
+
+export interface BackupManifestDto {
+  readonly backupId: string;
+  readonly backupDir: string;
+  readonly createdAt: string;
+  readonly files: ReadonlyArray<{
+    readonly name: string;
+    readonly sizeBytes: number;
+    readonly sha256: string;
+  }>;
+}
+
+export interface SettingsOverviewDto {
+  readonly prefs: {
+    readonly quietMode: boolean;
+    readonly autoAnswerQuestions: boolean;
+    readonly themeMode: "auto" | "light" | "dark";
+  };
+  readonly budgets: readonly AiBudgetDto[];
+  readonly deciders: readonly DeciderDto[];
+  readonly executors: readonly ExecutorDto[];
+  readonly policies: readonly PolicyDto[];
+  readonly audits: readonly AuditRowDto[];
+  readonly backups: readonly BackupManifestDto[];
+}
+
 export type FetchResult<T> =
   | { readonly ok: true; readonly data: T; readonly durationMs: number; readonly ts: string }
   | { readonly ok: false; readonly code: string; readonly message: string };

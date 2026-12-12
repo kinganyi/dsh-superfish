@@ -18,7 +18,6 @@ import {
 import {
   Badge,
   ErrorBanner,
-  SectionHeader,
   StatusDot,
 } from "./components/Primitives.tsx";
 import {
@@ -32,6 +31,7 @@ import { ProjectsPage } from "./pages/ProjectsPage.tsx";
 import { BotsFunctionsPage } from "./pages/BotsFunctionsPage.tsx";
 import { MemoryVaultPage } from "./pages/MemoryVaultPage.tsx";
 import { EvolutionPage } from "./pages/EvolutionPage.tsx";
+import { SettingsPage } from "./pages/SettingsPage.tsx";
 import { CommandPalette } from "./components/CommandPalette.tsx";
 import { ProvenanceDrawer } from "./components/ProvenanceDrawer.tsx";
 
@@ -238,107 +238,15 @@ export function SuperfishMainPanel(props: {
           )}
 
           {activeTab === "settings" && (
-            <>
-              <SectionHeader
-                title="设置 · 系统健康与诊断"
-                subtitle="实时读取三库迁移状态、哈希口径自证向量、DSH 宿主服务与全量事件链核验。"
-                actions={
-                  <div style={{ display: "flex", gap: 6 }}>
-                    {(["auto", "light", "dark"] as const).map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        className={`sf-btn ${themeMode === m ? "sf-btn-primary" : ""}`}
-                        onClick={() => setThemeMode(m)}
-                      >
-                        {m === "auto" ? "跟随宿主" : m === "light" ? "浅色" : "深色"}
-                      </button>
-                    ))}
-                  </div>
-                }
-              />
-
-              <div className="sf-grid-3">
-                {(["control", "memory", "corpus"] as const).map((dbKey) => {
-                  const info = health?.databases[dbKey];
-                  const labelMap = {
-                    control: "控制库 control.sqlite",
-                    memory: "记忆库 memory.sqlite",
-                    corpus: "语料库 corpus.sqlite",
-                  };
-                  return (
-                    <div key={dbKey} className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                        <strong style={{ fontSize: 13.5 }}>{labelMap[dbKey]}</strong>
-                        <Badge tone={info?.ok ? "ok" : "danger"}>{info?.ok ? "健康" : "异常"}</Badge>
-                      </div>
-                      <div className="sf-mono" style={{ color: "var(--sf-ink-2)" }}>
-                        v{info?.version ?? "?"} · {info?.journalMode ?? "?"} · FK={info?.foreignKeys ? "ON" : "OFF"}
-                      </div>
-                      <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>{info?.detail ?? "等待读取…"}</div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              <div className="sf-grid-2">
-                <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <strong style={{ fontSize: 14 }}>数据完整性与密码学核验</strong>
-                    <button
-                      type="button"
-                      className="sf-btn sf-btn-primary"
-                      onClick={() => void runFullChainVerify()}
-                      disabled={verifyingChain}
-                    >
-                      {verifyingChain ? "核验全量事件链…" : "全量哈希链核验"}
-                    </button>
-                  </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13 }}>
-                    <div>
-                      哈希口径双向量：{" "}
-                      <Badge tone={doctor?.hashCaliber.ok ? "ok" : "danger"}>
-                        {doctor?.hashCaliber.ok ? "通过（content + body v1）" : "未通过"}
-                      </Badge>
-                    </div>
-                    <div>
-                      事件哈希链：{" "}
-                      <Badge tone={doctor?.eventChain.ok ? "ok" : "danger"}>
-                        {doctor?.eventChain.verified
-                          ? `${doctor.eventChain.verified}/${doctor.eventChain.total} 全部通过`
-                          : `共 ${doctor?.eventChain.total ?? 0} 条（点击右侧执行全量校验）`}
-                      </Badge>
-                    </div>
-                    <div>
-                      ETL 迁移回执：{" "}
-                      <Badge tone={doctor?.etlReceiptPresent ? "ok" : "neutral"}>
-                        {doctor?.etlReceiptPresent ? "已归档 etl-receipt.json" : "新建数据目录"}
-                      </Badge>
-                    </div>
-                    <div className="sf-mono" style={{ color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
-                      数据目录：{health?.dataDir ?? "—"}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <strong style={{ fontSize: 14 }}>DSH 0.3.0 宿主服务探测</strong>
-                    <Badge tone={health?.toolsProbe.state === "ok" ? "ok" : "warn"}>
-                      工具注册表：{health?.toolsProbe.state === "ok" ? `${health.toolsProbe.count} 个工具` : health?.toolsProbe.state ?? "—"}
-                    </Badge>
-                  </div>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                    {(health?.hostServices ?? []).map((svc) => (
-                      <Badge key={svc.name} tone={svc.present ? "ok" : "neutral"}>
-                        <StatusDot tone={svc.present ? "ok" : "neutral"} />
-                        <span>{svc.name}</span>
-                      </Badge>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </>
+            <SettingsPage
+              health={health}
+              doctor={doctor}
+              themeMode={themeMode}
+              onThemeModeChange={setThemeMode}
+              verifyingChain={verifyingChain}
+              onVerifyChain={() => void runFullChainVerify()}
+              onOverviewChanged={() => void refreshCore()}
+            />
           )}
         </div>
       </main>

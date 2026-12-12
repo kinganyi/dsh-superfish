@@ -56,6 +56,27 @@ import type {
   DecisionProposalView,
   EvolutionInboxView,
 } from "./decision-evolution.ts";
+import {
+  evaluateSixLayerPolicy,
+  validateExecutorCommand,
+  type AiBudgetView,
+  type AuditRowView,
+  type BackupManifestView,
+  type DeciderView,
+  type ExecutorProbeStatus,
+  type ExecutorView,
+  type PolicyView,
+  type SixLayerPolicyInput,
+  type SixLayerPolicyVerdict,
+} from "./executors-policy.ts";
+import {
+  DEFAULT_EXECUTOR_SEEDS,
+  FLAGSHIP_BOT_AVOID,
+  FLAGSHIP_BOT_EXPECTED,
+  FLAGSHIP_BOT_PROMPT,
+  FLAGSHIP_BOT_WHEN,
+  FLAGSHIP_PM_FUNCTION_PACKAGE,
+} from "./flagship-preset.ts";
 import type {
   FederatedSearchHit,
   FederatedSearchResponse,
@@ -1363,6 +1384,343 @@ export class SuperfishEngine {
     return okResult(true);
   }
 
+  // ── M5: External Executors, 6-Layer Policies, Budgets, Backups & Flagship Preset
+
+  listExecutors(): DomainResult<readonly ExecutorView[]> {
+    return okResult(this.storage.listExecutors());
+  }
+
+  getExecutor(executorId: string): DomainResult<ExecutorView> {
+    const e = this.storage.getExecutor(executorId);
+    if (!e) return errResult("EXECUTOR_NOT_FOUND", `Executor not found: ${executorId}`);
+    return okResult(e);
+  }
+
+  upsertExecutor(
+    input: Parameters<StoragePort["upsertExecutor"]>[0],
+    actorId: string,
+  ): DomainResult<ExecutorView> {
+    if (!input.name || input.name.trim().length === 0) {
+      return errResult("INVALID_EXECUTOR_NAME", "Executor name is required");
+    }
+    const valid = validateExecutorCommand(input.kind, input.command ?? "");
+    if (!valid.ok) {
+      return errResult("INVALID_EXECUTOR_COMMAND", valid.reason ?? "Invalid executor command");
+    }
+    const saved = this.storage.upsertExecutor(input);
+    this.storage.appendEvent({
+      type: "executor.upserted",
+      actor: { kind: "human", id: actorId },
+      subject: { kind: "executor", id: saved.executorId },
+      payload: { kind: saved.kind, name: saved.name, enabled: saved.enabled, capabilityTier: saved.capabilityTier },
+      refs: [{ kind: "executor", id: saved.executorId }],
+      traceId: nextId("trace"),
+    });
+    return okResult(saved, [{ kind: "refresh_panel", scope: "settings" }]);
+  }
+
+  recordExecutorProbe(executorId: string, status: ExecutorProbeStatus, detail: string): DomainResult<ExecutorView> {
+    const updated = this.storage.updateExecutorProbe(executorId, status, detail);
+    if (!updated) return errResult("EXECUTOR_NOT_FOUND", `Executor not found: ${executorId}`);
+    return okResult(updated, [{ kind: "refresh_panel", scope: "settings" }]);
+  }
+
+  deleteExecutor(executorId: string, actorId: string): DomainResult<{ readonly deleted: boolean }> {
+    const deleted = this.storage.deleteExecutor(executorId);
+    if (!deleted) return errResult("EXECUTOR_NOT_FOUND", `Executor not found: ${executorId}`);
+    this.storage.appendAudit({
+      actorKind: "human",
+      actorId,
+      action: "executor.delete",
+      targetKind: "executor",
+      targetId: executorId,
+      decision: "allow",
+      reason: "owner_deleted_executor",
+      traceId: nextId("trace"),
+    });
+    return okResult({ deleted: true }, [{ kind: "refresh_panel", scope: "settings" }]);
+  }
+
+  listPolicies(): DomainResult<readonly PolicyView[]> {
+    return okResult(this.storage.listPolicies());
+  }
+
+  createPolicy(
+    input: Parameters<StoragePort["createPolicy"]>[0],
+  ): DomainResult<PolicyView> {
+    if (!input.subjectId.trim() || !input.capability.trim()) {
+      return errResult("INVALID_POLICY", "Policy subjectId and capability are required");
+    }
+    const created = this.storage.createPolicy(input);
+    const traceId = nextId("trace");
+    const evt = this.storage.appendEvent({
+      type: "policy.created",
+      actor: { kind: "human", id: input.grantedBy },
+      subject: { kind: "policy", id: created.policyId },
+      payload: {
+        subjectKind: created.subjectKind,
+        subjectId: created.subjectId,
+        capability: created.capability,
+        effect: created.effect,
+      },
+      refs: [{ kind: "policy", id: created.policyId }],
+      traceId,
+    });
+    this.storage.appendAudit({
+      actorKind: "human",
+      actorId: input.grantedBy,
+      action: "policy.create",
+      targetKind: "policy",
+      targetId: created.policyId,
+      decision: "allow",
+      reason: created.reason ?? "owner_policy_grant",
+      traceId,
+      eventId: evt.eventId,
+    });
+    return okResult(created, [{ kind: "refresh_panel", scope: "settings" }]);
+  }
+
+  revokePolicy(policyId: string, actorId: string, reason?: string): DomainResult<PolicyView> {
+    const revoked = this.storage.revokePolicy(policyId, reason);
+    if (!revoked) return errResult("POLICY_NOT_FOUND", `Active policy not found: ${policyId}`);
+    this.storage.appendAudit({
+      actorKind: "human",
+      actorId,
+      action: "policy.revoke",
+      targetKind: "policy",
+      targetId: policyId,
+      decision: "allow",
+      reason: reason || "owner_policy_revoke",
+      traceId: nextId("trace"),
+    });
+    return okResult(revoked, [{ kind: "refresh_panel", scope: "settings" }]);
+  }
+
+  evaluatePolicy(
+    input: SixLayerPolicyInput & {
+      readonly auditAction?: string;
+      readonly auditTargetKind?: string;
+      readonly auditTargetId?: string;
+      readonly writeAudit?: boolean;
+    },
+  ): DomainResult<SixLayerPolicyVerdict> {
+    const policies = this.storage.listPolicies();
+    const verdict = evaluateSixLayerPolicy(policies, input);
+    if (input.writeAudit !== false) {
+      this.storage.appendAudit({
+        actorKind: input.actorKind,
+        actorId: input.actorId,
+        action: input.auditAction ?? input.capability,
+        targetKind: input.auditTargetKind ?? input.scopeKind,
+        targetId: input.auditTargetId ?? input.scopeId,
+        decision: verdict.allowed ? "allow" : "deny",
+        reason: `[${verdict.layer}] ${verdict.reason}`,
+        traceId: nextId("trace"),
+      });
+    }
+    return okResult(verdict);
+  }
+
+  requestOutboundApproval(params: {
+    readonly executorId: string;
+    readonly summary: string;
+    readonly requestedBy: string;
+  }): DomainResult<{ readonly approvalId: string; readonly status: string }> {
+    return okResult(this.storage.createOutboundApproval(params));
+  }
+
+  approveOutboundRequest(approvalId: string, actorId: string): DomainResult<{ readonly approved: boolean }> {
+    const ok = this.storage.approveOutboundRequest(approvalId, actorId);
+    if (!ok) return errResult("APPROVAL_NOT_FOUND", `Pending outbound approval not found: ${approvalId}`);
+    this.storage.appendAudit({
+      actorKind: "human",
+      actorId,
+      action: "executor.outbound.approve",
+      targetKind: "approval",
+      targetId: approvalId,
+      decision: "allow",
+      reason: "layer5_human_gate_approved",
+      traceId: nextId("trace"),
+    });
+    return okResult({ approved: true });
+  }
+
+  verifyOutboundApproval(approvalId: string, executorId: string): boolean {
+    return this.storage.isOutboundApprovalVerified(approvalId, executorId);
+  }
+
+  listAudits(limit?: number): DomainResult<readonly AuditRowView[]> {
+    return okResult(this.storage.listAudits(limit));
+  }
+
+  listBudgets(): DomainResult<readonly AiBudgetView[]> {
+    return okResult(this.storage.listBudgets());
+  }
+
+  setBudgetLimit(scope: string, limitUnits: number, actorId: string): DomainResult<AiBudgetView> {
+    const updated = this.storage.setBudgetLimit(scope, limitUnits);
+    this.storage.appendAudit({
+      actorKind: "human",
+      actorId,
+      action: "budget.update",
+      targetKind: "budget",
+      targetId: updated.scope,
+      decision: "allow",
+      reason: `limit_units=${updated.limitUnits}`,
+      traceId: nextId("trace"),
+    });
+    return okResult(updated, [{ kind: "refresh_panel", scope: "settings" }]);
+  }
+
+  listDeciders(): DomainResult<readonly DeciderView[]> {
+    return okResult(this.storage.listDeciders());
+  }
+
+  upsertDecider(
+    input: Parameters<StoragePort["upsertDecider"]>[0],
+    actorId: string,
+  ): DomainResult<DeciderView> {
+    if (!input.kind.trim() || !input.targetRef.trim()) {
+      return errResult("INVALID_DECIDER", "Decider kind and targetRef are required");
+    }
+    const saved = this.storage.upsertDecider(input);
+    this.storage.appendAudit({
+      actorKind: "human",
+      actorId,
+      action: "decider.upsert",
+      targetKind: "decider",
+      targetId: saved.deciderId,
+      decision: "allow",
+      reason: `${saved.kind}:${saved.targetRef}`,
+      traceId: nextId("trace"),
+    });
+    return okResult(saved, [{ kind: "refresh_panel", scope: "settings" }]);
+  }
+
+  async runBackup(actorId: string): Promise<DomainResult<BackupManifestView>> {
+    try {
+      const manifest = await this.storage.runOnlineBackup();
+      const traceId = nextId("trace");
+      const evt = this.storage.appendEvent({
+        type: "system.backup.completed",
+        actor: { kind: "human", id: actorId },
+        subject: { kind: "backup", id: manifest.backupId },
+        payload: {
+          backupId: manifest.backupId,
+          fileCount: manifest.files.length,
+          totalBytes: manifest.files.reduce((sum, f) => sum + f.sizeBytes, 0),
+        },
+        refs: [{ kind: "backup", id: manifest.backupId }],
+        traceId,
+      });
+      this.storage.appendAudit({
+        actorKind: "human",
+        actorId,
+        action: "system.backup",
+        targetKind: "backup",
+        targetId: manifest.backupId,
+        decision: "allow",
+        reason: `3-db online sqlite.backup (${manifest.files.length} files)`,
+        traceId,
+        eventId: evt.eventId,
+      });
+      return okResult(manifest, [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("BACKUP_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listBackups(): DomainResult<readonly BackupManifestView[]> {
+    return okResult(this.storage.listBackups());
+  }
+
+  applyFlagshipPreset(actorId: string): DomainResult<{
+    readonly botId: string;
+    readonly botName: string;
+    readonly functionId: string;
+    readonly executorsSeeded: number;
+  }> {
+    // 1. Ensure flagship BOT exists (`超级肥鱼`)
+    let flagship = this.storage.getFlagshipBot();
+    if (!flagship) {
+      const createdBot = this.storage.createBot(
+        {
+          name: "超级肥鱼",
+          scopeKind: "org",
+          scopeId: "org",
+          promptContent: FLAGSHIP_BOT_PROMPT,
+          whenText: FLAGSHIP_BOT_WHEN,
+          expectedText: FLAGSHIP_BOT_EXPECTED,
+          avoidText: FLAGSHIP_BOT_AVOID,
+        },
+        actorId,
+      );
+      this.storage.setFlagshipBot(createdBot.botId);
+      flagship = { botId: createdBot.botId, name: createdBot.name };
+    } else {
+      const detail = this.storage.getBotDetail(flagship.botId);
+      if (detail) {
+        this.storage.updateBotVersion(
+          flagship.botId,
+          {
+            promptContent: FLAGSHIP_BOT_PROMPT,
+            whenText: FLAGSHIP_BOT_WHEN,
+            expectedText: FLAGSHIP_BOT_EXPECTED,
+            // Respect irreversible avoid_frozen if already frozen!
+            avoidText: detail.avoidFrozen ? detail.currentVersion?.avoidText : FLAGSHIP_BOT_AVOID,
+          },
+          actorId,
+        );
+      }
+    }
+
+    // 2. Upsert & publish `super-agent-pm` function (`sffunction@1`)
+    const parsedPkg = parseFunctionPackage(FLAGSHIP_PM_FUNCTION_PACKAGE);
+    if (!parsedPkg.ok) {
+      return errResult("INVALID_FLAGSHIP_PRESET", parsedPkg.message);
+    }
+    const fn = this.storage.importFunctionPackage(parsedPkg.pkg, actorId, true);
+
+    // 3. Mount `super-agent-pm` onto flagship BOT idempotently
+    this.storage.mountBotFunction(flagship.botId, fn.functionId, "旗舰默认主脑预设（Super Agent PM）", actorId);
+
+    // 4. Seed default Phase 1/2 external executors if not already present
+    const existingKinds = new Set(this.storage.listExecutors().map((e) => e.kind));
+    let seeded = 0;
+    for (const seed of DEFAULT_EXECUTOR_SEEDS) {
+      if (!existingKinds.has(seed.kind)) {
+        this.storage.upsertExecutor(seed);
+        seeded += 1;
+      }
+    }
+
+    const traceId = nextId("trace");
+    this.storage.appendEvent({
+      type: "flagship.preset.applied",
+      actor: { kind: "human", id: actorId },
+      subject: { kind: "bot", id: flagship.botId },
+      payload: { functionId: fn.functionId, executorsSeeded: seeded },
+      refs: [
+        { kind: "bot", id: flagship.botId },
+        { kind: "function", id: fn.functionId },
+      ],
+      traceId,
+    });
+
+    return okResult(
+      {
+        botId: flagship.botId,
+        botName: flagship.name,
+        functionId: fn.functionId,
+        executorsSeeded: seeded,
+      },
+      [
+        { kind: "invalidate_skills", reason: "flagship_preset_applied" },
+        { kind: "refresh_panel", scope: "overview" },
+      ],
+    );
+  }
+
   close(): void {
     this.storage.close();
   }
@@ -1480,6 +1838,26 @@ export type EngineForPanel = Pick<
   | "recordConversationCaseTag"
   | "enqueueAiTask"
   | "listAiTasks"
+  | "listExecutors"
+  | "getExecutor"
+  | "upsertExecutor"
+  | "recordExecutorProbe"
+  | "deleteExecutor"
+  | "listPolicies"
+  | "createPolicy"
+  | "revokePolicy"
+  | "evaluatePolicy"
+  | "requestOutboundApproval"
+  | "approveOutboundRequest"
+  | "verifyOutboundApproval"
+  | "listAudits"
+  | "listBudgets"
+  | "setBudgetLimit"
+  | "listDeciders"
+  | "upsertDecider"
+  | "runBackup"
+  | "listBackups"
+  | "applyFlagshipPreset"
 >;
 
 export type EngineForRuntime = Pick<

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const hostBundle = await import(new URL("../lib/index.js", import.meta.url).href);
-const { applyForTest, tokenize, ftsTerms, buildMatchPlan } = hostBundle;
+const { applyForTest, openSqlite, tokenize, ftsTerms, buildMatchPlan } = hostBundle;
 
 const results = [];
 async function test(name, fn) {
@@ -162,10 +162,22 @@ await test("3. Vault AI batch ingestion to disk, wikilink + broken-link + 2-hop 
     assert.equal(blRes.json.data.length, 1);
     assert.equal(blRes.json.data[0].targetRaw, "未落盘计划");
 
+    // Regression guard: 64-bit nanosecond mtime_ns (> MAX_SAFE_INTEGER) must NEVER crash list/detail!
+    const memDb = openSqlite(join(dir, "memory.sqlite"));
+    try {
+      memDb.prepare("UPDATE vault_doc SET observed_mtime_ns = 1786785644073771800").run();
+      memDb.prepare("UPDATE vault_version SET mtime_ns = 1786785644073771800").run();
+    } finally {
+      memDb.close();
+    }
+
     // 2-hop provenance resolves arch-overview -> feishu-detail!
     const docsRes = await callApi(h, "GET", "/superfish/api/vault/docs");
+    assert.equal(docsRes.statusCode, 200);
     const overviewDoc = docsRes.json.data.find((d) => d.relPath === "feishu/arch-overview.md");
     assert.ok(overviewDoc);
+    const detailRes = await callApi(h, "GET", `/superfish/api/vault/docs/${overviewDoc.docId}`);
+    assert.equal(detailRes.statusCode, 200);
     const provRes = await callApi(h, "GET", `/superfish/api/provenance/vault_doc/${overviewDoc.docId}`);
     assert.equal(provRes.statusCode, 200);
     assert.ok(provRes.json.data.hop1.some((e) => e.node.title === "飞书细节"));

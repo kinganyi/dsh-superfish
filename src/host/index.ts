@@ -20,6 +20,7 @@ import {
 } from "../domain/engine.ts";
 import { SqliteStorage } from "../storage/sqlite-storage.ts";
 import { installAgentScopeGuards } from "./agent-scope-guard.ts";
+import { ExternalExecutorRunner } from "./external-executor-runner.ts";
 import { installL1ActionCards } from "./l1-action-cards.ts";
 import { installQuestionWaterfall } from "./question-waterfall.ts";
 import { installSuperfishSkillsProvider } from "./skills-provider.ts";
@@ -58,6 +59,9 @@ export { runBackgroundPreflight, buildHumanStoryCard, distillEditPreference, par
 export { AiTaskWorker } from "../app/ai-task-worker.ts";
 export { installL1ActionCards, SUPERFISH_DECISION_ACTION } from "./l1-action-cards.ts";
 export { installQuestionWaterfall } from "./question-waterfall.ts";
+export { ExternalExecutorRunner } from "./external-executor-runner.ts";
+export { evaluateSixLayerPolicy, validateExecutorCommand, HUMAN_GATED_CAPABILITIES } from "../domain/executors-policy.ts";
+export { FLAGSHIP_PM_FUNCTION_PACKAGE, DEFAULT_EXECUTOR_SEEDS } from "../domain/flagship-preset.ts";
 export { SqliteStorage } from "../storage/sqlite-storage.ts";
 export { DirLock, DirLockError } from "../storage/dir-lock.ts";
 export { verifyEventChain, computeEventHash, canonicalJson, GENESIS_HASH } from "../domain/events-hashchain.ts";
@@ -95,6 +99,7 @@ export interface SuperfishRuntimeHandle {
   readonly outbox: EffectsOutbox;
   readonly sessionRuntime: SessionRuntime;
   readonly aiWorker: AiTaskWorker;
+  readonly executorRunner: ExternalExecutorRunner;
   readonly panelHandler: ReturnType<typeof createPanelRequestHandler>;
   dispose(): void;
 }
@@ -140,6 +145,7 @@ function bootRuntime(
     llm: llmSvc,
     outbox,
   });
+  const executorRunner = new ExternalExecutorRunner(panelEngine);
 
   const disposeSessionRuntime = sessionRuntime.attach(ctx);
   const disposeAgentGuards = installAgentScopeGuards({ ctx, engine: runtimeEngine });
@@ -156,6 +162,7 @@ function bootRuntime(
     ctx,
     outbox,
     triggerWorkerTick: () => aiWorker.tick(),
+    executorRunner,
   };
   const disposeRoutes = installPanelRoutes(routeDeps);
   const panelHandler = createPanelRequestHandler(routeDeps);
@@ -182,7 +189,7 @@ function bootRuntime(
     }, "dsh-superfish:runtime");
   }
 
-  return { dataDir, engine, outbox, sessionRuntime, aiWorker, panelHandler, dispose };
+  return { dataDir, engine, outbox, sessionRuntime, aiWorker, executorRunner, panelHandler, dispose };
 }
 
 /**

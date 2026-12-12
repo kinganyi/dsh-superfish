@@ -229,7 +229,7 @@ export const SCOPED_PANEL_CSS = `
 }
 .sf-grid-4 {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
   gap: 12px;
 }
 .sf-grid-3 {
@@ -263,6 +263,8 @@ export const SCOPED_PANEL_CSS = `
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: background 110ms ease, border-color 110ms ease;
 }
 .sf-btn:hover:not(:disabled) {

@@ -27,6 +27,18 @@ import type {
   TimelineLinkView,
 } from "./projects.ts";
 import type {
+  AiBudgetView,
+  AuditRowView,
+  BackupManifestView,
+  DeciderView,
+  ExecutorCapabilityTier,
+  ExecutorCwdPolicy,
+  ExecutorKind,
+  ExecutorProbeStatus,
+  ExecutorView,
+  PolicyView,
+} from "./executors-policy.ts";
+import type {
   DecisionProposalView,
   EvolutionInboxView,
 } from "./decision-evolution.ts";
@@ -422,6 +434,62 @@ export interface StoragePort {
   };
   completeAiTask(taskId: string, actualUnits: number, result: Record<string, unknown>): void;
   parkAiTask(taskId: string, reasonCode: string, detail: Record<string, unknown>): void;
+
+  // ── M5: External Executors, 6-Layer Policies, Audits, Budgets & Hot Backup ─
+  listExecutors(): readonly ExecutorView[];
+  getExecutor(executorId: string): ExecutorView | null;
+  upsertExecutor(input: {
+    readonly executorId?: string;
+    readonly kind: ExecutorKind;
+    readonly name: string;
+    readonly command: string;
+    readonly args?: readonly string[];
+    readonly cwdPolicy?: ExecutorCwdPolicy;
+    readonly capabilityTier?: ExecutorCapabilityTier;
+    readonly enabled?: boolean;
+    readonly config?: Record<string, unknown>;
+  }): ExecutorView;
+  updateExecutorProbe(executorId: string, status: ExecutorProbeStatus, detail: string): ExecutorView | null;
+  deleteExecutor(executorId: string): boolean;
+
+  listPolicies(): readonly PolicyView[];
+  createPolicy(input: {
+    readonly subjectKind: PolicyView["subjectKind"];
+    readonly subjectId: string;
+    readonly capability: string;
+    readonly scopeKind: PolicyView["scopeKind"];
+    readonly scopeId?: string;
+    readonly effect: "allow" | "deny";
+    readonly constraints?: Record<string, unknown>;
+    readonly grantedBy: string;
+    readonly expiresAt?: string | null;
+    readonly reason?: string;
+  }): PolicyView;
+  revokePolicy(policyId: string, reason?: string): PolicyView | null;
+  listAudits(limit?: number): readonly AuditRowView[];
+
+  createOutboundApproval(params: {
+    readonly executorId: string;
+    readonly summary: string;
+    readonly requestedBy: string;
+  }): { readonly approvalId: string; readonly status: string };
+  approveOutboundRequest(approvalId: string, actorId: string): boolean;
+  isOutboundApprovalVerified(approvalId: string, executorId: string): boolean;
+
+  listBudgets(): readonly AiBudgetView[];
+  setBudgetLimit(scope: string, limitUnits: number): AiBudgetView;
+  listDeciders(): readonly DeciderView[];
+  upsertDecider(input: {
+    readonly deciderId?: string;
+    readonly kind: string;
+    readonly tierTag: string;
+    readonly targetKind: "model" | "impl";
+    readonly targetRef: string;
+    readonly enabled?: boolean;
+  }): DeciderView;
+
+  runOnlineBackup(): Promise<BackupManifestView>;
+  listBackups(): readonly BackupManifestView[];
 
   close(): void;
 }
