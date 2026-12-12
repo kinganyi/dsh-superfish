@@ -36,6 +36,7 @@ import type { TimelineMeasure } from "../domain/timeline.ts";
 import type { DbMigrationHealth, OverviewSummary } from "../domain/types.ts";
 import { DirLock } from "./dir-lock.ts";
 import { M1ProjectsStore } from "./m1-projects-store.ts";
+import { M2BotsFunctionsStore } from "./m2-bots-functions-store.ts";
 import { ensureMigrations, verifyMigrations } from "./migrator.ts";
 import { inImmediateTx, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
 import { VersionedFileStore } from "./versioned-file-store.ts";
@@ -52,6 +53,7 @@ export class SqliteStorage implements StoragePort {
   readonly corpusDb: SqlDatabase;
   readonly files: VersionedFileStore;
   private readonly m1: M1ProjectsStore;
+  private readonly m2: M2BotsFunctionsStore;
   private readonly dirLock: DirLock | null;
   private closed = false;
 
@@ -68,6 +70,7 @@ export class SqliteStorage implements StoragePort {
     this.corpusDb = corpusDb;
     this.files = new VersionedFileStore(dataDir);
     this.m1 = new M1ProjectsStore(controlDb, this.files);
+    this.m2 = new M2BotsFunctionsStore(controlDb, this.files);
     this.dirLock = dirLock;
   }
 
@@ -353,6 +356,27 @@ export class SqliteStorage implements StoragePort {
   listRooms(projectId?: string | null): readonly RoomView[] { return this.m1.listRooms(projectId); }
   postRoomMessage(input: PostRoomMessageInput): RoomMessageView | null { return this.m1.postRoomMessage(input); }
   listRoomMessages(roomId: string, limit?: number): readonly RoomMessageView[] { return this.m1.listRoomMessages(roomId, limit); }
+
+  // ── M2 delegates ──────────────────────────────────────────────────────────
+  listBots() { return this.m2.listBots(); }
+  getBotDetail(botId: string) { return this.m2.getBotDetail(botId); }
+  createBot(input: Parameters<M2BotsFunctionsStore["createBot"]>[0], actorId: string) { return this.m2.createBot(input, actorId); }
+  updateBotVersion(botId: string, input: Parameters<M2BotsFunctionsStore["updateBotVersion"]>[1], actorId: string) { return this.m2.updateBotVersion(botId, input, actorId); }
+  freezeBotAvoid(botId: string, actorId: string) { return this.m2.freezeBotAvoid(botId, actorId); }
+  setFlagshipBot(botId: string) { return this.m2.setFlagshipBot(botId); }
+  acquireBotWriter(botId: string, sessionUid: string, ttlMs?: number) { return this.m2.acquireBotWriter(botId, sessionUid, ttlMs); }
+  transferBotWriter(botId: string, fromSessionUid: string, toSessionUid: string, reason: string, ttlMs?: number) { return this.m2.transferBotWriter(botId, fromSessionUid, toSessionUid, reason, ttlMs); }
+  takeoverBotWriter(botId: string, toSessionUid: string, reason: string, force?: boolean, ttlMs?: number) { return this.m2.takeoverBotWriter(botId, toSessionUid, reason, force, ttlMs); }
+  mountBotFunction(botId: string, functionId: string, note: string, actorId: string) { return this.m2.mountBotFunction(botId, functionId, note, actorId); }
+  unmountBotFunction(botId: string, functionId: string, actorId: string) { return this.m2.unmountBotFunction(botId, functionId, actorId); }
+  listFunctions(filter?: Parameters<M2BotsFunctionsStore["listFunctions"]>[0]) { return this.m2.listFunctions(filter); }
+  getFunctionDetail(functionIdOrSlug: string) { return this.m2.getFunctionDetail(functionIdOrSlug); }
+  listPublishedFunctionsDetailed() { return this.m2.listPublishedFunctionsDetailed(); }
+  createFunction(input: Parameters<M2BotsFunctionsStore["createFunction"]>[0], actorId: string) { return this.m2.createFunction(input, actorId); }
+  importFunctionPackage(pkg: Parameters<M2BotsFunctionsStore["importFunctionPackage"]>[0], actorId: string, publishImmediately?: boolean) { return this.m2.importFunctionPackage(pkg, actorId, publishImmediately); }
+  setFunctionStatus(functionId: string, status: Parameters<M2BotsFunctionsStore["setFunctionStatus"]>[1], actorId: string, reason?: string) { return this.m2.setFunctionStatus(functionId, status, actorId, reason); }
+  recordFunctionOutcome(functionId: string, success: boolean, note: string, actor: string) { return this.m2.recordFunctionOutcome(functionId, success, note, actor); }
+  addFunctionCase(functionId: string, input: Parameters<M2BotsFunctionsStore["addFunctionCase"]>[1], actorId: string) { return this.m2.addFunctionCase(functionId, input, actorId); }
 
   close(): void {
     if (this.closed) return;

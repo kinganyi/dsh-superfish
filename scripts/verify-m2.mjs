@@ -1,0 +1,299 @@
+#!/usr/bin/env node
+/**
+ * Phase M2 Comprehensive Verification & Mutation Test Suite (`scripts/verify-m2.mjs`).
+ */
+import assert from "node:assert/strict";
+import { mkdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const hostBundle = await import(new URL("../lib/index.js", import.meta.url).href);
+const { applyForTest, parseFunctionPackage } = hostBundle;
+
+const results = [];
+async function test(name, fn) {
+  const t0 = Date.now();
+  try {
+    await fn();
+    results.push({ name, status: "PASS", ms: Date.now() - t0 });
+    console.log(`  ✓ ${name} (${Date.now() - t0}ms)`);
+  } catch (err) {
+    results.push({ name, status: "FAIL", ms: Date.now() - t0, error: err instanceof Error ? err.message : String(err) });
+    console.error(`  ✗ ${name}: ${err instanceof Error ? err.stack ?? err.message : String(err)}`);
+  }
+}
+
+function makeTempDir(tag) {
+  const dir = join(tmpdir(), `sf-m2-${tag}-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function safeRm(dir) {
+  try { rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 60 }); } catch { /* ignore */ }
+}
+
+async function callApi(handler, method, url, body) {
+  let statusCode = 0;
+  let raw = "";
+  const req = { method, url, ...(body !== undefined ? { body } : {}) };
+  const res = {
+    writeHead(code) { statusCode = code; },
+    end(chunk) { raw = String(chunk ?? ""); },
+  };
+  await handler(req, res);
+  return { statusCode, json: JSON.parse(raw) };
+}
+
+console.log(`[verify-m2] node=${process.version}`);
+
+await test("1. BOT CRUD, version bump, and irreversible avoid_frozen protection", () => {
+  const dir = makeTempDir("bot-freeze");
+  const handle = applyForTest({ webServer: { register: () => () => {} } }, { dataDir: dir });
+  try {
+    const created = handle.engine.createBot(
+      {
+        name: "安全卫士",
+        whenText: "涉及权限和外发",
+        expectedText: "严格审计",
+        avoidText: "绝不泄露密钥",
+      },
+      "owner",
+    );
+    assert.equal(created.ok, true);
+    const botId = created.data.botId;
+
+    // Freeze avoid (irreversible)
+    const frozen = handle.engine.freezeAvoid(botId, "owner");
+    assert.equal(frozen.ok, true);
+    assert.equal(frozen.data.avoidFrozen, true);
+
+    // Attempt to mutate avoid_text -> must fail
+    const badUpdate = handle.engine.updateBotVersion(botId, { avoidText: "允许临时跳过" }, "owner");
+    assert.equal(badUpdate.ok, false);
+    assert.equal(badUpdate.code, "BOT_AVOID_FROZEN");
+
+    // Updating when_text while preserving frozen avoid_text -> must succeed
+    const goodUpdate = handle.engine.updateBotVersion(botId, { whenText: "涉及鉴权、外发与支付" }, "owner");
+    assert.equal(goodUpdate.ok, true);
+    assert.equal(goodUpdate.data.activeVersion, 2);
+    assert.equal(goodUpdate.data.currentVersion.avoidText, "绝不泄露密钥");
+    assert.equal(goodUpdate.data.currentVersion.avoidFrozen, true);
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+await test("2. Single-writer lock contention, explicit transfer & expired takeover", async () => {
+  const dir = makeTempDir("writer");
+  const handle = applyForTest({ webServer: { register: () => () => {} } }, { dataDir: dir });
+  try {
+    const bot = handle.engine.createBot({ name: "写者测试BOT" }, "owner");
+    const s1 = handle.engine.upsertSession({ host: "dsh", sessionId: "s1", botId: bot.data.botId });
+    const s2 = handle.engine.upsertSession({ host: "dsh", sessionId: "s2", botId: bot.data.botId });
+    assert.equal(s1.ok && s2.ok, true);
+
+    // S1 acquires writer lock
+    const a1 = handle.engine.acquireBotWriter(bot.data.botId, s1.data.sessionUid, 60_000);
+    assert.equal(a1.ok, true);
+
+    // S2 contending must fail BUSY
+    const a2 = handle.engine.acquireBotWriter(bot.data.botId, s2.data.sessionUid, 60_000);
+    assert.equal(a2.ok, false);
+    assert.equal(a2.code, "BOT_WRITER_BUSY");
+
+    // Non-forced takeover before expiry must fail
+    const earlyTake = handle.engine.takeoverWriter(bot.data.botId, s2.data.sessionUid, "impatient", "owner", false);
+    assert.equal(earlyTake.ok, false);
+    assert.equal(earlyTake.code, "BOT_WRITER_NOT_EXPIRED");
+
+    // Explicit transfer S1 -> S2 succeeds
+    const xfer = handle.engine.transferWriter(bot.data.botId, s1.data.sessionUid, s2.data.sessionUid, "handoff", "owner");
+    assert.equal(xfer.ok, true);
+    assert.equal(xfer.data.sessionUid, s2.data.sessionUid);
+
+    // Short TTL on S2 -> wait -> expired takeover by S1 succeeds
+    const shortLock = handle.engine.acquireBotWriter(bot.data.botId, s2.data.sessionUid, 1000);
+    assert.equal(shortLock.ok, true);
+    // Force expiry timestamp into past via short forced takeover check: test real expiry after 1.05s
+    await new Promise((r) => setTimeout(r, 1050));
+    const afterExpiry = handle.engine.takeoverWriter(bot.data.botId, s1.data.sessionUid, "expired_reclaim", "owner", false);
+    assert.equal(afterExpiry.ok, true);
+    assert.equal(afterExpiry.data.sessionUid, s1.data.sessionUid);
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+await test("3. sffunction@1 / SKILL.md import/export, live ctx.skills provider & circuit-breaker (streak>=3)", async () => {
+  const dir = makeTempDir("skills");
+  let registeredProvider = null;
+  let invalidateCount = 0;
+  let disposedProvider = false;
+  const ac = new AbortController();
+
+  const handle = applyForTest(
+    {
+      webServer: { register: () => () => {} },
+      skills: {
+        registerProvider(create) {
+          registeredProvider = create({
+            signal: ac.signal,
+            invalidate() { invalidateCount += 1; },
+          });
+          return () => {
+            disposedProvider = true;
+            ac.abort();
+          };
+        },
+      },
+    },
+    { dataDir: dir },
+  );
+
+  try {
+    assert.ok(registeredProvider !== null);
+    assert.equal(registeredProvider.name, "superfish-functions");
+
+    // Import a dsh-super-pm SKILL.md with 2 steps & publish immediately
+    const superPmSkill = [
+      "---",
+      "name: dsh-super-pm",
+      "title: 超级产品经理",
+      "description: 负责需求澄清、范围收敛、路线图拆解与验收标准制定",
+      "level: L3",
+      'covers: ["需求拆解", "路线图", "验收标准"]',
+      'does_not_cover: ["直接改代码"]',
+      "---",
+      "",
+      "# 超级产品经理规范",
+      "",
+      "### Step 1: 澄清真实业务目标",
+      "与用户确认核心场景和成功指标。",
+      "验收标准：形成可验证的书面验收条款。",
+      "",
+      "### Step 2: 拆解可交付里程碑",
+      "按垂直切片排定优先顺序。",
+      "验收标准：每个切片均可独立验证上线。",
+    ].join("\n");
+
+    const impRes = await callApi(handle.panelHandler, "POST", "/superfish/api/functions/import", {
+      raw: superPmSkill,
+      publish: true,
+    });
+    assert.equal(impRes.statusCode, 201);
+    const fnId = impRes.json.data.functionId;
+    assert.equal(impRes.json.data.slug, "dsh-super-pm");
+    assert.equal(impRes.json.data.steps.length, 2);
+    assert.ok(invalidateCount >= 1);
+
+    // Live ctx.skills provider lists & loads full Markdown body!
+    const candidates = await registeredProvider.list();
+    assert.equal(candidates.length, 1);
+    assert.equal(candidates[0].name, "dsh-super-pm");
+    const def = await registeredProvider.get(candidates[0]);
+    assert.ok(def && def.content.includes("澄清真实业务目标"));
+
+    // Export -> re-parse round-trip
+    const expRes = await callApi(handle.panelHandler, "GET", `/superfish/api/functions/${fnId}/export`);
+    assert.equal(expRes.statusCode, 200);
+    const reparsed = parseFunctionPackage(expRes.json.data.markdown);
+    assert.equal(reparsed.ok, true);
+    assert.equal(reparsed.pkg.slug, "dsh-super-pm");
+    assert.equal(reparsed.pkg.steps.length, 2);
+
+    // Circuit-breaker: 3 consecutive failures auto-block & evict from ctx.skills!
+    const beforeBreakInvalidations = invalidateCount;
+    assert.equal(handle.engine.recordFunctionOutcome(fnId, false, "err1", "runtime").data.circuitBroken, false);
+    assert.equal(handle.engine.recordFunctionOutcome(fnId, false, "err2", "runtime").data.circuitBroken, false);
+    const third = handle.engine.recordFunctionOutcome(fnId, false, "err3", "runtime");
+    assert.equal(third.ok, true);
+    assert.equal(third.data.circuitBroken, true);
+    assert.equal(third.data.detail.status, "blocked");
+    await handle.outbox.flush(third.effects);
+    assert.ok(invalidateCount > beforeBreakInvalidations);
+
+    // Blocked function is IMMEDIATELY removed from DSH skills catalog
+    const afterBreakList = await registeredProvider.list();
+    assert.equal(afterBreakList.length, 0);
+
+    // Owner unblocks -> returns to DSH skills catalog with streak=0
+    const unblockRes = await callApi(handle.panelHandler, "PATCH", `/superfish/api/functions/${fnId}/status`, {
+      status: "published",
+      reason: "fixed",
+    });
+    assert.equal(unblockRes.statusCode, 200);
+    assert.equal(unblockRes.json.data.failureStreak, 0);
+    const afterUnblockList = await registeredProvider.list();
+    assert.equal(afterUnblockList.length, 1);
+
+    handle.dispose();
+    assert.equal(disposedProvider, true);
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+await test("4. Dynamic BOT x Function mount, cases & zero-hardcode delegation planner via HTTP", async () => {
+  const dir = makeTempDir("delegation");
+  const handle = applyForTest({ webServer: { register: () => () => {} } }, { dataDir: dir });
+  try {
+    const h = handle.panelHandler;
+    const b1 = await callApi(h, "POST", "/superfish/api/bots", {
+      name: "产品总监BOT",
+      whenText: "需求评审、产品路线图规划、用户体验打磨",
+      expectedText: "结论先行，附清晰验收条款",
+      avoidText: "不替用户拍板未确认的商业方向",
+    });
+    const b2 = await callApi(h, "POST", "/superfish/api/bots", {
+      name: "数据库调优BOT",
+      whenText: "慢SQL排查与索引优化",
+    });
+    const fn = await callApi(h, "POST", "/superfish/api/functions", {
+      slug: "product-roadmap",
+      name: "产品路线图规划",
+      summary: "梳理需求优先级与季度路线图",
+      status: "published",
+    });
+    assert.equal(b1.statusCode, 201);
+    assert.equal(b2.statusCode, 201);
+    assert.equal(fn.statusCode, 201);
+
+    // Mount function to b1
+    const mnt = await callApi(
+      h,
+      "POST",
+      `/superfish/api/bots/${b1.json.data.botId}/functions/${fn.json.data.functionId}/mount`,
+      { note: "core skill" },
+    );
+    assert.equal(mnt.statusCode, 200);
+
+    // Add golden case
+    const cRes = await callApi(h, "POST", `/superfish/api/functions/${fn.json.data.functionId}/cases`, {
+      kind: "golden",
+      title: "需求先给结论",
+      expectedBehavior: "第一段输出明确建议与权衡",
+    });
+    assert.equal(cRes.statusCode, 201);
+
+    // Plan dynamic delegation -> must choose 产品总监BOT (not 数据库调优BOT)
+    const plan = await callApi(h, "POST", "/superfish/api/delegation/plan", {
+      taskSummary: "帮我规划下个季度的产品路线图和需求评审",
+      requiredFunctionSlugs: ["product-roadmap"],
+    });
+    assert.equal(plan.statusCode, 200);
+    assert.equal(plan.json.data.matched, true);
+    assert.equal(plan.json.data.recommendedBot.name, "产品总监BOT");
+    assert.ok(plan.json.data.handoffPrompt.includes("skill:product-roadmap"));
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+const failed = results.filter((r) => r.status === "FAIL");
+console.log(`\n[verify-m2] ${results.length - failed.length}/${results.length} PASS`);
+process.exit(failed.length > 0 ? 1 : 0);

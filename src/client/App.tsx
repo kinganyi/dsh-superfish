@@ -30,6 +30,7 @@ import {
   type ThemeMode,
 } from "./theme.ts";
 import { ProjectsPage } from "./pages/ProjectsPage.tsx";
+import { BotsFunctionsPage } from "./pages/BotsFunctionsPage.tsx";
 
 export const CONSOLE_TABS = [
   { id: "projects", label: "项目" },
@@ -191,18 +192,7 @@ export function SuperfishMainPanel(props: {
           )}
 
           {activeTab === "bots" && (
-            <>
-              <SectionHeader
-                title="BOT 与职能"
-                subtitle="二元本体收敛：每个 BOT 承载人格、单写者与防线；每个职能承载标准步骤、验收用例与技能暴露。"
-              />
-              <div className="sf-grid-4">
-                <MetricCard label="活跃 BOT" value={overview?.counts.bots ?? "—"} hint={overview?.flagshipBot ? `主脑：${overview.flagshipBot.name}` : "未指定主脑"} />
-                <MetricCard label="职能模块" value={overview?.counts.functions ?? "—"} hint="含无损收敛的独立职能与流程" />
-                <MetricCard label="可执行步骤" value={overview?.counts.functionSteps ?? "—"} hint="带验收口径的结构化步骤" />
-                <MetricCard label="评测用例" value={overview?.counts.functionCases ?? "—"} hint="驱动后台自动回放校验" />
-              </div>
-            </>
+            <BotsFunctionsPage onOverviewChanged={() => void refreshCore()} />
           )}
 
           {activeTab === "memory" && (

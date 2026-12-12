@@ -18,6 +18,7 @@ import {
 } from "../domain/engine.ts";
 import { SqliteStorage } from "../storage/sqlite-storage.ts";
 import { installAgentScopeGuards } from "./agent-scope-guard.ts";
+import { installSuperfishSkillsProvider } from "./skills-provider.ts";
 import { type HostContextLike } from "./host-ctx.ts";
 import {
   createPanelRequestHandler,
@@ -45,6 +46,8 @@ export {
 export { computeLineDiff, matchProjectByCwd, normalizePathString, computeHonestProgress } from "../domain/projects.ts";
 export { SessionRuntime, SESSION_EVENT_WHITELIST } from "../app/session-runtime.ts";
 export { installAgentScopeGuards } from "./agent-scope-guard.ts";
+export { installSuperfishSkillsProvider, SUPERFISH_SKILL_PROVIDER_NAME } from "./skills-provider.ts";
+export { parseFunctionPackage, serializeFunctionPackage, renderFunctionAsSkillMarkdown, planDynamicDelegation } from "../domain/bots-functions.ts";
 export { SqliteStorage } from "../storage/sqlite-storage.ts";
 export { DirLock, DirLockError } from "../storage/dir-lock.ts";
 export { verifyEventChain, computeEventHash, canonicalJson, GENESIS_HASH } from "../domain/events-hashchain.ts";
@@ -121,6 +124,7 @@ function bootRuntime(
   });
   const disposeSessionRuntime = sessionRuntime.attach(ctx);
   const disposeAgentGuards = installAgentScopeGuards({ ctx, engine: runtimeEngine });
+  const disposeSkills = installSuperfishSkillsProvider({ ctx, engine: runtimeEngine, outbox });
 
   const disposeRoutes = installPanelRoutes({
     prefix,
@@ -140,6 +144,7 @@ function bootRuntime(
     if (disposed) return;
     disposed = true;
     try { disposeRoutes(); } catch { /* ignore */ }
+    try { disposeSkills(); } catch { /* ignore */ }
     try { disposeAgentGuards(); } catch { /* ignore */ }
     try { disposeSessionRuntime(); } catch { /* ignore */ }
     try { outbox.clear(); } catch { /* ignore */ }

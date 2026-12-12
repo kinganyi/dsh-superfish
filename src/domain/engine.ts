@@ -9,6 +9,23 @@
  *  - Four compile-time narrowed `Pick` ports prevent privilege leaks.
  */
 import { verifyEventChain } from "./events-hashchain.ts";
+import {
+  parseFunctionPackage,
+  planDynamicDelegation,
+  serializeFunctionPackage,
+  type BotDetailView,
+  type BotWriterView,
+  type DelegationPlanResult,
+  type FunctionBriefView,
+  type FunctionCaseKind,
+  type FunctionCaseSource,
+  type FunctionCaseView,
+  type FunctionDetailView,
+  type FunctionLevel,
+  type FunctionPackage,
+  type FunctionStatus,
+  type FunctionStepDraft,
+} from "./bots-functions.ts";
 import { verifyHashCaliber } from "./hashing.ts";
 import { nextId, nowIso } from "./ids.ts";
 import {
@@ -501,6 +518,449 @@ export class SuperfishEngine {
     return okResult(this.storage.listRoomMessages(roomId, limit));
   }
 
+  // ── M2: BOT x Function Binary Ontology, Single-Writer, Skills & Delegation ─
+
+  listBots(): DomainResult<readonly BotDetailView[]> {
+    return okResult(this.storage.listBots());
+  }
+
+  getBotDetail(botId: string): DomainResult<BotDetailView> {
+    const bot = this.storage.getBotDetail(botId);
+    if (!bot) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+    return okResult(bot);
+  }
+
+  createBot(
+    input: Parameters<StoragePort["createBot"]>[0],
+    actorId: string,
+  ): DomainResult<BotDetailView> {
+    if (!input.name || input.name.trim().length === 0) {
+      return errResult("INVALID_BOT_NAME", "BOT name is required");
+    }
+    try {
+      const created = this.storage.createBot(input, actorId);
+      const traceId = nextId("trace");
+      const evt = this.storage.appendEvent({
+        type: "bot.created",
+        actor: { kind: "human", id: actorId },
+        subject: { kind: "bot", id: created.botId },
+        payload: { name: created.name, scopeKind: created.scopeKind, scopeId: created.scopeId },
+        refs: [{ kind: "bot", id: created.botId }],
+        traceId,
+      });
+      this.storage.appendAudit({
+        actorKind: "human",
+        actorId,
+        action: "bot.create",
+        targetKind: "bot",
+        targetId: created.botId,
+        decision: "allow",
+        reason: "owner_action",
+        traceId,
+        eventId: evt.eventId,
+      });
+      return okResult(created, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("BOT_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  updateBotVersion(
+    botId: string,
+    input: Parameters<StoragePort["updateBotVersion"]>[1],
+    actorId: string,
+  ): DomainResult<BotDetailView> {
+    const current = this.storage.getBotDetail(botId);
+    if (!current) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+    if (
+      current.avoidFrozen
+      && input.avoidText !== undefined
+      && input.avoidText !== (current.currentVersion?.avoidText ?? "")
+    ) {
+      return errResult(
+        "BOT_AVOID_FROZEN",
+        "该 BOT 的红线（avoid）已不可逆冻结，禁止修改或清空",
+      );
+    }
+    try {
+      const updated = this.storage.updateBotVersion(botId, input, actorId);
+      if (!updated) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+      this.storage.appendEvent({
+        type: "bot.version_updated",
+        actor: { kind: "human", id: actorId },
+        subject: { kind: "bot", id: botId },
+        payload: { version: updated.activeVersion },
+        refs: [{ kind: "bot", id: botId }],
+        traceId: nextId("trace"),
+      });
+      return okResult(updated, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("BOT_UPDATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Human Gate ONLY (NOT exposed on `EngineForTools`). Irreversible! */
+  freezeAvoid(botId: string, actorId: string): DomainResult<BotDetailView> {
+    const updated = this.storage.freezeBotAvoid(botId, actorId);
+    if (!updated) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+    const traceId = nextId("trace");
+    const evt = this.storage.appendEvent({
+      type: "bot.avoid_frozen",
+      actor: { kind: "human", id: actorId },
+      subject: { kind: "bot", id: botId },
+      payload: { botId, activeVersion: updated.activeVersion, irreversible: true },
+      refs: [{ kind: "bot", id: botId }],
+      traceId,
+    });
+    this.storage.appendAudit({
+      actorKind: "human",
+      actorId,
+      action: "bot.freeze_avoid",
+      targetKind: "bot",
+      targetId: botId,
+      decision: "allow",
+      reason: "irreversible_human_gate",
+      traceId,
+      eventId: evt.eventId,
+    });
+    return okResult(updated, [{ kind: "refresh_panel", scope: "bots" }]);
+  }
+
+  /** Human Gate ONLY (NOT exposed on `EngineForTools`). */
+  setFlagshipBot(botId: string, actorId: string): DomainResult<BotDetailView> {
+    const updated = this.storage.setFlagshipBot(botId);
+    if (!updated) return errResult("BOT_NOT_FOUND", `Active BOT not found: ${botId}`);
+    const traceId = nextId("trace");
+    this.storage.appendEvent({
+      type: "bot.flagship_set",
+      actor: { kind: "human", id: actorId },
+      subject: { kind: "bot", id: botId },
+      payload: { botId, name: updated.name },
+      refs: [{ kind: "bot", id: botId }],
+      traceId,
+    });
+    return okResult(updated, [{ kind: "refresh_panel", scope: "bots" }]);
+  }
+
+  acquireBotWriter(botId: string, sessionUid: string, ttlMs?: number): DomainResult<BotWriterView> {
+    try {
+      const res = this.storage.acquireBotWriter(botId, sessionUid, ttlMs);
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(res.writer, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("BOT_WRITER_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Program-Exclusive / Owner Gate (NOT exposed on `EngineForTools`). */
+  transferWriter(
+    botId: string,
+    fromSessionUid: string,
+    toSessionUid: string,
+    reason: string,
+    actorId: string,
+  ): DomainResult<BotWriterView> {
+    try {
+      const res = this.storage.transferBotWriter(botId, fromSessionUid, toSessionUid, reason);
+      if (!res.ok) return errResult(res.code, res.message);
+      const traceId = nextId("trace");
+      const evt = this.storage.appendEvent({
+        type: "bot.writer_transferred",
+        actor: { kind: "human", id: actorId },
+        subject: { kind: "bot", id: botId },
+        payload: { fromSessionUid, toSessionUid, reason },
+        refs: [{ kind: "bot", id: botId }, { kind: "session", id: toSessionUid }],
+        traceId,
+      });
+      this.storage.appendAudit({
+        actorKind: "human",
+        actorId,
+        action: "bot.writer.transfer",
+        targetKind: "bot",
+        targetId: botId,
+        decision: "allow",
+        reason: reason || "explicit_transfer",
+        traceId,
+        eventId: evt.eventId,
+      });
+      return okResult(res.writer, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("BOT_WRITER_TRANSFER_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Program-Exclusive / Owner Gate (NOT exposed on `EngineForTools`). */
+  takeoverWriter(
+    botId: string,
+    toSessionUid: string,
+    reason: string,
+    actorId: string,
+    force: boolean = false,
+  ): DomainResult<BotWriterView> {
+    try {
+      const res = this.storage.takeoverBotWriter(botId, toSessionUid, reason, force);
+      if (!res.ok) return errResult(res.code, res.message);
+      const traceId = nextId("trace");
+      this.storage.appendEvent({
+        type: "bot.writer_taken_over",
+        actor: { kind: "human", id: actorId },
+        subject: { kind: "bot", id: botId },
+        payload: { toSessionUid, reason, force },
+        refs: [{ kind: "bot", id: botId }, { kind: "session", id: toSessionUid }],
+        traceId,
+      });
+      return okResult(res.writer, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("BOT_WRITER_TAKEOVER_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  mountBotFunction(
+    botId: string,
+    functionId: string,
+    note: string,
+    actorId: string,
+  ): DomainResult<{ readonly botId: string; readonly functionId: string }> {
+    const ok = this.storage.mountBotFunction(botId, functionId, note, actorId);
+    if (!ok) return errResult("MOUNT_FAILED", "BOT or Function not found");
+    this.storage.appendEvent({
+      type: "bot.function_mounted",
+      actor: { kind: "human", id: actorId },
+      subject: { kind: "bot", id: botId },
+      payload: { botId, functionId, note },
+      refs: [{ kind: "bot", id: botId }, { kind: "function", id: functionId }],
+      traceId: nextId("trace"),
+    });
+    return okResult(
+      { botId, functionId },
+      [
+        { kind: "invalidate_skills", reason: `mounted:${botId}:${functionId}` },
+        { kind: "refresh_panel", scope: "bots" },
+      ],
+    );
+  }
+
+  unmountBotFunction(
+    botId: string,
+    functionId: string,
+    actorId: string,
+  ): DomainResult<{ readonly botId: string; readonly functionId: string }> {
+    const ok = this.storage.unmountBotFunction(botId, functionId, actorId);
+    if (!ok) return errResult("UNMOUNT_FAILED", "Active mount not found");
+    this.storage.appendEvent({
+      type: "bot.function_unmounted",
+      actor: { kind: "human", id: actorId },
+      subject: { kind: "bot", id: botId },
+      payload: { botId, functionId },
+      refs: [{ kind: "bot", id: botId }, { kind: "function", id: functionId }],
+      traceId: nextId("trace"),
+    });
+    return okResult(
+      { botId, functionId },
+      [
+        { kind: "invalidate_skills", reason: `unmounted:${botId}:${functionId}` },
+        { kind: "refresh_panel", scope: "bots" },
+      ],
+    );
+  }
+
+  listFunctions(filter?: { readonly status?: FunctionStatus }): DomainResult<readonly FunctionBriefView[]> {
+    return okResult(this.storage.listFunctions(filter));
+  }
+
+  getFunctionDetail(functionIdOrSlug: string): DomainResult<FunctionDetailView> {
+    const fn = this.storage.getFunctionDetail(functionIdOrSlug);
+    if (!fn) return errResult("FUNCTION_NOT_FOUND", `Function not found: ${functionIdOrSlug}`);
+    return okResult(fn);
+  }
+
+  listPublishedFunctionsForSkills(): DomainResult<readonly FunctionDetailView[]> {
+    return okResult(this.storage.listPublishedFunctionsDetailed());
+  }
+
+  createFunction(
+    input: {
+      readonly slug: string;
+      readonly name: string;
+      readonly summary: string;
+      readonly level?: FunctionLevel;
+      readonly covers?: readonly string[];
+      readonly doesNotCover?: readonly string[];
+      readonly body?: string;
+      readonly steps?: readonly FunctionStepDraft[];
+      readonly status?: FunctionStatus;
+      readonly ownerBotId?: string | null;
+    },
+    actorId: string,
+  ): DomainResult<FunctionDetailView> {
+    if (!input.name || input.name.trim().length === 0) {
+      return errResult("INVALID_FUNCTION_NAME", "Function name is required");
+    }
+    if (!input.summary || input.summary.trim().length === 0) {
+      return errResult("INVALID_FUNCTION_SUMMARY", "Function summary is required");
+    }
+    try {
+      const created = this.storage.createFunction(input, actorId);
+      this.storage.appendEvent({
+        type: "function.created",
+        actor: { kind: "human", id: actorId },
+        subject: { kind: "function", id: created.functionId },
+        payload: { slug: created.slug, name: created.name, status: created.status },
+        refs: [{ kind: "function", id: created.functionId }],
+        traceId: nextId("trace"),
+      });
+      return okResult(created, [
+        ...(created.status === "published"
+          ? [{ kind: "invalidate_skills" as const, reason: `created:${created.slug}` }]
+          : []),
+        { kind: "refresh_panel", scope: "bots" },
+      ]);
+    } catch (err) {
+      return errResult("FUNCTION_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  importFunctionPackage(
+    rawText: string,
+    actorId: string,
+    publishImmediately: boolean = false,
+  ): DomainResult<FunctionDetailView> {
+    const parsed = parseFunctionPackage(rawText);
+    if (!parsed.ok) return errResult("INVALID_FUNCTION_PACKAGE", parsed.message);
+    try {
+      const fn = this.storage.importFunctionPackage(parsed.pkg, actorId, publishImmediately);
+      this.storage.appendEvent({
+        type: "function.imported",
+        actor: { kind: "human", id: actorId },
+        subject: { kind: "function", id: fn.functionId },
+        payload: { slug: fn.slug, revision: fn.revision, status: fn.status, stepCount: fn.steps.length },
+        refs: [{ kind: "function", id: fn.functionId }],
+        traceId: nextId("trace"),
+      });
+      return okResult(fn, [
+        { kind: "invalidate_skills", reason: `imported:${fn.slug}` },
+        { kind: "refresh_panel", scope: "bots" },
+      ]);
+    } catch (err) {
+      return errResult("FUNCTION_IMPORT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  exportFunctionPackage(functionIdOrSlug: string): DomainResult<{
+    readonly markdown: string;
+    readonly json: FunctionPackage;
+  }> {
+    const fn = this.storage.getFunctionDetail(functionIdOrSlug);
+    if (!fn) return errResult("FUNCTION_NOT_FOUND", `Function not found: ${functionIdOrSlug}`);
+    return okResult(serializeFunctionPackage(fn));
+  }
+
+  setFunctionStatus(
+    functionId: string,
+    status: FunctionStatus,
+    actorId: string,
+    reason?: string,
+  ): DomainResult<FunctionDetailView> {
+    const updated = this.storage.setFunctionStatus(functionId, status, actorId, reason);
+    if (!updated) return errResult("FUNCTION_NOT_FOUND", `Function not found: ${functionId}`);
+    const traceId = nextId("trace");
+    const evt = this.storage.appendEvent({
+      type: "function.status_changed",
+      actor: { kind: "human", id: actorId },
+      subject: { kind: "function", id: functionId },
+      payload: { slug: updated.slug, status, reason: reason ?? "" },
+      refs: [{ kind: "function", id: functionId }],
+      traceId,
+    });
+    this.storage.appendAudit({
+      actorKind: "human",
+      actorId,
+      action: `function.status.${status}`,
+      targetKind: "function",
+      targetId: functionId,
+      decision: "allow",
+      reason: reason || "owner_status_change",
+      traceId,
+      eventId: evt.eventId,
+    });
+    return okResult(updated, [
+      { kind: "invalidate_skills", reason: `status:${updated.slug}:${status}` },
+      { kind: "refresh_panel", scope: "bots" },
+    ]);
+  }
+
+  recordFunctionOutcome(
+    functionId: string,
+    success: boolean,
+    note: string,
+    actor: string,
+  ): DomainResult<{ readonly detail: FunctionDetailView; readonly circuitBroken: boolean }> {
+    const res = this.storage.recordFunctionOutcome(functionId, success, note, actor);
+    if (!res) return errResult("FUNCTION_NOT_FOUND", `Function not found: ${functionId}`);
+    this.storage.appendEvent({
+      type: res.circuitBroken ? "function.circuit_broken" : "function.outcome_recorded",
+      actor: { kind: "system", id: actor },
+      subject: { kind: "function", id: functionId },
+      payload: { success, failureStreak: res.detail.failureStreak, circuitBroken: res.circuitBroken, note },
+      refs: [{ kind: "function", id: functionId }],
+      traceId: nextId("trace"),
+    });
+    return okResult(res, [
+      ...(res.circuitBroken
+        ? [{ kind: "invalidate_skills" as const, reason: `circuit_break:${res.detail.slug}` }]
+        : []),
+      { kind: "refresh_panel", scope: "bots" },
+    ]);
+  }
+
+  addFunctionCase(
+    functionId: string,
+    input: {
+      readonly kind: FunctionCaseKind;
+      readonly sourceKind: FunctionCaseSource;
+      readonly sourceRef?: string;
+      readonly title: string;
+      readonly input?: Record<string, unknown>;
+      readonly expectedBehavior: string;
+      readonly avoidBehavior?: string;
+    },
+    actorId: string,
+  ): DomainResult<FunctionCaseView> {
+    if (!input.title || input.title.trim().length === 0) {
+      return errResult("INVALID_CASE_TITLE", "Case title is required");
+    }
+    const created = this.storage.addFunctionCase(functionId, input, actorId);
+    if (!created) return errResult("FUNCTION_NOT_FOUND", `Function not found: ${functionId}`);
+    this.storage.appendEvent({
+      type: "function.case_added",
+      actor: { kind: "human", id: actorId },
+      subject: { kind: "function", id: functionId },
+      payload: { caseId: created.caseId, kind: created.kind, sourceKind: created.sourceKind, title: created.title },
+      refs: [{ kind: "function", id: functionId }, { kind: "case", id: created.caseId }],
+      traceId: nextId("trace"),
+    });
+    return okResult(created, [
+      { kind: "invalidate_skills", reason: `case_added:${functionId}` },
+      { kind: "refresh_panel", scope: "bots" },
+    ]);
+  }
+
+  /**
+   * Native Dynamic `BOT × 职能` Delegation Engine (replaces hardcoded 8-member `team_*`).
+   */
+  planDelegation(params: {
+    readonly taskSummary: string;
+    readonly requiredFunctionSlugs?: readonly string[];
+    readonly preferredBotId?: string | null;
+    readonly excludeBotIds?: readonly string[];
+  }): DomainResult<DelegationPlanResult> {
+    if (!params.taskSummary || params.taskSummary.trim().length === 0) {
+      return errResult("EMPTY_TASK_SUMMARY", "Task summary is required for dynamic delegation");
+    }
+    const bots = this.storage.listBots();
+    return okResult(planDynamicDelegation({ ...params, bots }));
+  }
+
   close(): void {
     this.storage.close();
   }
@@ -508,8 +968,8 @@ export class SuperfishEngine {
 
 /**
  * Compile-time narrowed engine ports (`Pick<SuperfishEngine, ...>`).
- * `EngineForTools` physically CANNOT access Human Gates, project root mutation,
- * stream weight mutation, or admin/settings operations.
+ * `EngineForTools` physically CANNOT access Human Gates (`freezeAvoid`, `setFlagshipBot`,
+ * `transferWriter`, `takeoverWriter`, `setFunctionStatus`), project root mutation, or admin settings.
  */
 export type EngineForTools = Pick<
   SuperfishEngine,
@@ -525,6 +985,14 @@ export type EngineForTools = Pick<
   | "listRoomMessages"
   | "postRoomMessage"
   | "upsertPresence"
+  | "listBots"
+  | "getBotDetail"
+  | "listFunctions"
+  | "getFunctionDetail"
+  | "exportFunctionPackage"
+  | "recordFunctionOutcome"
+  | "addFunctionCase"
+  | "planDelegation"
 >;
 
 export type EngineForPanel = Pick<
@@ -551,6 +1019,26 @@ export type EngineForPanel = Pick<
   | "listRooms"
   | "postRoomMessage"
   | "listRoomMessages"
+  | "listBots"
+  | "getBotDetail"
+  | "createBot"
+  | "updateBotVersion"
+  | "freezeAvoid"
+  | "setFlagshipBot"
+  | "acquireBotWriter"
+  | "transferWriter"
+  | "takeoverWriter"
+  | "mountBotFunction"
+  | "unmountBotFunction"
+  | "listFunctions"
+  | "getFunctionDetail"
+  | "createFunction"
+  | "importFunctionPackage"
+  | "exportFunctionPackage"
+  | "setFunctionStatus"
+  | "recordFunctionOutcome"
+  | "addFunctionCase"
+  | "planDelegation"
 >;
 
 export type EngineForRuntime = Pick<
@@ -563,9 +1051,12 @@ export type EngineForRuntime = Pick<
   | "upsertPresence"
   | "checkSessionWriteScope"
   | "recordDiskEvidence"
+  | "listPublishedFunctionsForSkills"
+  | "getFunctionDetail"
+  | "acquireBotWriter"
 >;
 
 export type EngineForWorker = Pick<
   SuperfishEngine,
-  "getOverview" | "getHealth" | "getSetting"
+  "getOverview" | "getHealth" | "getSetting" | "listFunctions" | "getFunctionDetail"
 >;

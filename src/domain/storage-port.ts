@@ -4,6 +4,19 @@
  */
 import type { StoredEventRow } from "./events-hashchain.ts";
 import type {
+  BotDetailView,
+  BotWriterView,
+  FunctionBriefView,
+  FunctionCaseKind,
+  FunctionCaseSource,
+  FunctionCaseView,
+  FunctionDetailView,
+  FunctionLevel,
+  FunctionPackage,
+  FunctionStatus,
+  FunctionStepDraft,
+} from "./bots-functions.ts";
+import type {
   DocRecordView,
   PresenceView,
   ProjectDetailView,
@@ -124,6 +137,89 @@ export interface StoragePort {
   listRooms(projectId?: string | null): readonly RoomView[];
   postRoomMessage(input: PostRoomMessageInput): RoomMessageView | null;
   listRoomMessages(roomId: string, limit?: number): readonly RoomMessageView[];
+
+  // ── M2: BOT x Function Binary Ontology, Writers, Cases & Skills ─────────
+  listBots(): readonly BotDetailView[];
+  getBotDetail(botId: string): BotDetailView | null;
+  createBot(
+    input: {
+      readonly name: string;
+      readonly scopeKind?: "project" | "org";
+      readonly scopeId?: string;
+      readonly roleKey?: string | null;
+      readonly personaRef?: string | null;
+      readonly whenText?: string;
+      readonly expectedText?: string;
+      readonly avoidText?: string;
+      readonly promptContent?: string;
+      readonly owner?: string | null;
+    },
+    actorId: string,
+  ): BotDetailView;
+  updateBotVersion(
+    botId: string,
+    input: {
+      readonly whenText?: string;
+      readonly expectedText?: string;
+      readonly avoidText?: string;
+      readonly promptContent?: string;
+      readonly personaRef?: string | null;
+    },
+    actorId: string,
+  ): BotDetailView | null;
+  freezeBotAvoid(botId: string, actorId: string): BotDetailView | null;
+  setFlagshipBot(botId: string): BotDetailView | null;
+  acquireBotWriter(botId: string, sessionUid: string, ttlMs?: number):
+    | { readonly ok: true; readonly writer: BotWriterView }
+    | { readonly ok: false; readonly code: string; readonly message: string };
+  transferBotWriter(botId: string, fromSessionUid: string, toSessionUid: string, reason: string, ttlMs?: number):
+    | { readonly ok: true; readonly writer: BotWriterView }
+    | { readonly ok: false; readonly code: string; readonly message: string };
+  takeoverBotWriter(botId: string, toSessionUid: string, reason: string, force?: boolean, ttlMs?: number):
+    | { readonly ok: true; readonly writer: BotWriterView }
+    | { readonly ok: false; readonly code: string; readonly message: string };
+  mountBotFunction(botId: string, functionId: string, note: string, actorId: string): boolean;
+  unmountBotFunction(botId: string, functionId: string, actorId: string): boolean;
+
+  listFunctions(filter?: { readonly status?: FunctionStatus }): readonly FunctionBriefView[];
+  getFunctionDetail(functionIdOrSlug: string): FunctionDetailView | null;
+  listPublishedFunctionsDetailed(): readonly FunctionDetailView[];
+  createFunction(
+    input: {
+      readonly slug: string;
+      readonly name: string;
+      readonly summary: string;
+      readonly level?: FunctionLevel;
+      readonly covers?: readonly string[];
+      readonly doesNotCover?: readonly string[];
+      readonly body?: string;
+      readonly steps?: readonly FunctionStepDraft[];
+      readonly status?: FunctionStatus;
+      readonly ownerBotId?: string | null;
+    },
+    actorId: string,
+  ): FunctionDetailView;
+  importFunctionPackage(pkg: FunctionPackage, actorId: string, publishImmediately?: boolean): FunctionDetailView;
+  setFunctionStatus(functionId: string, status: FunctionStatus, actorId: string, reason?: string): FunctionDetailView | null;
+  recordFunctionOutcome(
+    functionId: string,
+    success: boolean,
+    note: string,
+    actor: string,
+  ): { readonly detail: FunctionDetailView; readonly circuitBroken: boolean } | null;
+  addFunctionCase(
+    functionId: string,
+    input: {
+      readonly kind: FunctionCaseKind;
+      readonly sourceKind: FunctionCaseSource;
+      readonly sourceRef?: string;
+      readonly title: string;
+      readonly input?: Record<string, unknown>;
+      readonly expectedBehavior: string;
+      readonly avoidBehavior?: string;
+    },
+    actorId: string,
+  ): FunctionCaseView | null;
 
   close(): void;
 }

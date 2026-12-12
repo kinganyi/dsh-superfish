@@ -15,6 +15,7 @@ const steps = [
   { name: "build + build-artifact-check", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "build.mjs")] },
   { name: "verify-m0 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-m0.mjs")] },
   { name: "verify-m1 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-m1.mjs")] },
+  { name: "verify-m2 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-m2.mjs")] },
 ];
 
 const electronExe = resolveDshElectronNode();
@@ -29,6 +30,12 @@ if (electronExe) {
     name: "verify-m1 (DSH Electron Node v24.22.3)",
     cmd: electronExe,
     args: [join(PLUGIN_DIR, "scripts", "verify-m1.mjs")],
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+  });
+  steps.push({
+    name: "verify-m2 (DSH Electron Node v24.22.3)",
+    cmd: electronExe,
+    args: [join(PLUGIN_DIR, "scripts", "verify-m2.mjs")],
     env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
   });
 }

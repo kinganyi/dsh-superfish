@@ -253,6 +253,122 @@ export interface DocContentDto {
   readonly diff?: ReadonlyArray<{ readonly kind: "same" | "add" | "remove"; readonly text: string }>;
 }
 
+export interface BotVersionDto {
+  readonly versionId: string;
+  readonly botId: string;
+  readonly version: number;
+  readonly promptDocId: string | null;
+  readonly promptText: string;
+  readonly whenText: string;
+  readonly expectedText: string;
+  readonly avoidText: string;
+  readonly avoidFrozen: boolean;
+  readonly createdBy: string;
+  readonly createdAt: string;
+}
+
+export interface BotWriterDto {
+  readonly writerId: string;
+  readonly botId: string;
+  readonly sessionUid: string;
+  readonly hostSessionId: string | null;
+  readonly status: "active" | "transferred_out";
+  readonly acquiredAt: string;
+  readonly expiresAt: string | null;
+}
+
+export interface FunctionBriefDto {
+  readonly functionId: string;
+  readonly slug: string;
+  readonly name: string;
+  readonly summary: string;
+  readonly level: "L1" | "L2" | "L3";
+  readonly status: "draft" | "review" | "published" | "blocked" | "deprecated" | "retired";
+  readonly revision: number;
+  readonly failureStreak: number;
+  readonly stepCount: number;
+  readonly caseCount: number;
+  readonly mountedBotCount: number;
+  readonly updatedAt: string;
+}
+
+export interface BotDetailDto {
+  readonly botId: string;
+  readonly name: string;
+  readonly roleKey: string | null;
+  readonly scopeKind: "project" | "org";
+  readonly scopeId: string;
+  readonly personaRef: string | null;
+  readonly memoryScope: string | null;
+  readonly status: "active" | "paused" | "retired";
+  readonly isFlagship: boolean;
+  readonly activeVersion: number;
+  readonly avoidFrozen: boolean;
+  readonly avoidFrozenAt: string | null;
+  readonly avoidFrozenBy: string | null;
+  readonly owner: string | null;
+  readonly createdAt: string;
+  readonly currentVersion: BotVersionDto | null;
+  readonly activeWriter: BotWriterDto | null;
+  readonly mountedFunctions: readonly FunctionBriefDto[];
+}
+
+export interface FunctionDetailDto {
+  readonly functionId: string;
+  readonly slug: string;
+  readonly name: string;
+  readonly summary: string;
+  readonly level: "L1" | "L2" | "L3";
+  readonly status: "draft" | "review" | "published" | "blocked" | "deprecated" | "retired";
+  readonly revision: number;
+  readonly covers: readonly string[];
+  readonly doesNotCover: readonly string[];
+  readonly skillRef: string | null;
+  readonly originRoleKey: string | null;
+  readonly failureStreak: number;
+  readonly blockedReason: string | null;
+  readonly body: string;
+  readonly steps: ReadonlyArray<{
+    readonly stepId: string;
+    readonly ordinal: number;
+    readonly title: string;
+    readonly instruction: string;
+    readonly acceptance: string;
+    readonly evidenceRequired: boolean;
+  }>;
+  readonly cases: ReadonlyArray<{
+    readonly caseId: string;
+    readonly kind: "golden" | "negative" | "calibration" | "regression";
+    readonly sourceKind: string;
+    readonly title: string;
+    readonly expectedBehavior: string;
+    readonly avoidBehavior: string;
+    readonly status: string;
+    readonly createdAt: string;
+  }>;
+  readonly mountedBots: ReadonlyArray<{ readonly botId: string; readonly name: string; readonly isFlagship: boolean }>;
+  readonly updatedAt: string;
+}
+
+export interface DelegationPlanDto {
+  readonly matched: boolean;
+  readonly recommendedBot: {
+    readonly botId: string;
+    readonly name: string;
+    readonly isFlagship: boolean;
+    readonly score: number;
+    readonly matchReasons: readonly string[];
+  } | null;
+  readonly candidates: ReadonlyArray<{
+    readonly botId: string;
+    readonly name: string;
+    readonly score: number;
+    readonly reasons: readonly string[];
+  }>;
+  readonly mountedFunctions: readonly FunctionBriefDto[];
+  readonly handoffPrompt: string;
+}
+
 export type FetchResult<T> =
   | { readonly ok: true; readonly data: T; readonly durationMs: number; readonly ts: string }
   | { readonly ok: false; readonly code: string; readonly message: string };
