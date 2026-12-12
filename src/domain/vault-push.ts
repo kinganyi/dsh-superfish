@@ -1,0 +1,224 @@
+/**
+ * M3 Domain Core — Personal Knowledge Base (Vault), AI Batch Ingestion,
+ * KV-Cache-Safe `InjectAssembler`, and `PushEngine`.
+ */
+
+export interface MemoryEntryView {
+  readonly entryId: string;
+  readonly scopeKind: "project" | "role" | "bot" | "session";
+  readonly scopeId: string;
+  readonly kind: "fact" | "rule" | "lesson" | "procedure" | "episode" | "identity" | "artifact" | "preference";
+  readonly title: string;
+  readonly body: string;
+  readonly tags: readonly string[];
+  readonly sourceRefs: readonly unknown[];
+  readonly trust: string;
+  readonly visibility: string;
+  readonly aiVisible: boolean;
+  readonly status: string;
+  readonly contentHash: string;
+  readonly confidence: number;
+  readonly decayClass: string;
+  readonly createdByKind: string;
+  readonly createdById: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly accessCount: number;
+  readonly utility: {
+    readonly uses: number;
+    readonly successes: number;
+    readonly failures: number;
+    readonly failureStreak: number;
+  };
+}
+
+export interface VaultDocSummaryView {
+  readonly docId: string;
+  readonly rootFingerprint: string;
+  readonly relPath: string;
+  readonly title: string;
+  readonly currentVersion: number;
+  readonly presence: string;
+  readonly aiVisible: boolean;
+  readonly brokenLinkCount: number;
+  readonly updatedAt: string;
+}
+
+export interface VaultDocDetailView extends VaultDocSummaryView {
+  readonly body: string;
+  readonly frontmatter: Record<string, unknown>;
+  readonly outgoingLinks: ReadonlyArray<{
+    readonly linkId: string;
+    readonly lineNo: number;
+    readonly targetRaw: string;
+    readonly resolution: string;
+    readonly resolvedDocId: string | null;
+  }>;
+  readonly backlinks: ReadonlyArray<{
+    readonly fromDocId: string;
+    readonly fromTitle: string;
+    readonly fromRelPath: string;
+    readonly lineNo: number;
+  }>;
+}
+
+export interface VaultBrokenLinkView {
+  readonly linkId: string;
+  readonly docId: string;
+  readonly docTitle: string;
+  readonly docRelPath: string;
+  readonly lineNo: number;
+  readonly targetRaw: string;
+  readonly resolution: "missing" | "ambiguous";
+  readonly candidates: readonly string[];
+}
+
+export interface VaultImportBatchView {
+  readonly batchId: string;
+  readonly rootFingerprint: string;
+  readonly sourceKind: "feishu" | "markdown" | "folder" | "ai_ingest";
+  readonly sourceLabel: string;
+  readonly files: readonly string[];
+  readonly docIds: readonly string[];
+  readonly status: "committed" | "rolled_back";
+  readonly createdBy: string;
+  readonly createdAt: string;
+  readonly rolledBackAt: string | null;
+  readonly rollbackReason: string | null;
+}
+
+export interface InjectContextBundle {
+  /** Stable static prefix (BOT persona + mounted functions) — maximizes LLM KV-cache hits! */
+  readonly staticPrefix: string;
+  /** Dynamic turn suffix (project goal excerpt + top-K ai_visible memories). */
+  readonly dynamicContext: string;
+  readonly injectedMemoryIds: readonly string[];
+  readonly excludedPrivateCount: number;
+}
+
+export interface PushCandidate {
+  readonly pushId: string;
+  readonly dedupKey: string;
+  readonly category: "write_scope_overlap" | "function_circuit_break" | "vault_broken_links" | "relevant_memory";
+  readonly title: string;
+  readonly body: string;
+  readonly score: number;
+  readonly provenanceKind?: "memory" | "vault_doc" | "function" | "project";
+  readonly provenanceId?: string;
+}
+
+export interface ParsedMarkdownDoc {
+  readonly title: string;
+  readonly frontmatter: Record<string, unknown>;
+  readonly wikilinks: ReadonlyArray<{ readonly lineNo: number; readonly targetRaw: string; readonly targetNorm: string }>;
+}
+
+/**
+ * Extracts title, simple YAML frontmatter, and `[[wikilink]]` references with line numbers.
+ */
+export function parseVaultMarkdown(relPath: string, body: string): ParsedMarkdownDoc {
+  const frontmatter: Record<string, unknown> = {};
+  let contentStartLine = 1;
+  const lines = body.replace(/\r\n/g, "\n").split("\n");
+
+  if (lines[0]?.trim() === "---") {
+    for (let i = 1; i < lines.length; i += 1) {
+      if (lines[i]?.trim() === "---") {
+        contentStartLine = i + 2;
+        break;
+      }
+      const m = lines[i]?.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
+      if (m) {
+        let val = m[2]!.trim();
+        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+          val = val.slice(1, -1);
+        }
+        frontmatter[m[1]!] = val;
+      }
+    }
+  }
+
+  let headingTitle = "";
+  const wikilinks: Array<{ readonly lineNo: number; readonly targetRaw: string; readonly targetNorm: string }> = [];
+
+  for (let i = contentStartLine - 1; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (!headingTitle) {
+      const h = line.match(/^#\s+(.+)$/);
+      if (h) headingTitle = h[1]!.trim();
+    }
+    const re = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/g;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(line)) !== null) {
+      const raw = match[1]!.trim();
+      if (raw && !/^https?:\/\//i.test(raw)) {
+        wikilinks.push({
+          lineNo: i + 1,
+          targetRaw: raw,
+          targetNorm: raw.toLowerCase().replace(/\.md$/i, "").trim(),
+        });
+      }
+    }
+  }
+
+  const fileStem = relPath.split("/").pop()?.replace(/\.md$/i, "") ?? relPath;
+  const title =
+    (typeof frontmatter.title === "string" && frontmatter.title.trim())
+    || headingTitle
+    || fileStem;
+
+  return { title, frontmatter, wikilinks };
+}
+
+/**
+ * Assembles KV-Cache-friendly prompt prefix + dynamic context suffix.
+ * Static prefix is strictly invariant across turns for the same BOT + mounted functions!
+ */
+export function buildKvCacheSafePrompt(params: {
+  readonly botName: string;
+  readonly whenText: string;
+  readonly expectedText: string;
+  readonly avoidText: string;
+  readonly avoidFrozen: boolean;
+  readonly functions: ReadonlyArray<{ readonly name: string; readonly slug: string; readonly summary: string }>;
+  readonly projectName?: string | null;
+  readonly projectGoalExcerpt?: string | null;
+  readonly memories: ReadonlyArray<{ readonly entryId: string; readonly kind: string; readonly title: string; readonly body: string }>;
+  readonly excludedPrivateCount: number;
+}): InjectContextBundle {
+  const staticLines = [
+    `# SuperFish BOT 身份：${params.botName}`,
+    params.whenText ? `- 适用场景：${params.whenText}` : "",
+    params.expectedText ? `- 期望产出：${params.expectedText}` : "",
+    params.avoidText ? `- 红线禁忌${params.avoidFrozen ? "（已冻结）" : ""}：${params.avoidText}` : "",
+  ].filter(Boolean);
+
+  if (params.functions.length > 0) {
+    staticLines.push(
+      "",
+      "## 已挂载上线职能",
+      ...params.functions.map((f) => `- **${f.name}** (\`skill:${f.slug}\`): ${f.summary}`),
+    );
+  }
+
+  const dynLines: string[] = [];
+  if (params.projectName) {
+    dynLines.push(`## 当前项目：${params.projectName}`);
+    if (params.projectGoalExcerpt) {
+      dynLines.push(params.projectGoalExcerpt.slice(0, 600));
+    }
+  }
+  if (params.memories.length > 0) {
+    dynLines.push("", "## 相关历史记忆（仅 AI 可见条目）");
+    for (const m of params.memories) {
+      dynLines.push(`- [${m.kind}] **${m.title}** (\`${m.entryId}\`)：${m.body.slice(0, 260)}`);
+    }
+  }
+
+  return {
+    staticPrefix: staticLines.join("\n"),
+    dynamicContext: dynLines.join("\n").trim(),
+    injectedMemoryIds: params.memories.map((m) => m.entryId),
+    excludedPrivateCount: params.excludedPrivateCount,
+  };
+}

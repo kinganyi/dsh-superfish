@@ -31,6 +31,9 @@ import {
 } from "./theme.ts";
 import { ProjectsPage } from "./pages/ProjectsPage.tsx";
 import { BotsFunctionsPage } from "./pages/BotsFunctionsPage.tsx";
+import { MemoryVaultPage } from "./pages/MemoryVaultPage.tsx";
+import { CommandPalette } from "./components/CommandPalette.tsx";
+import { ProvenanceDrawer } from "./components/ProvenanceDrawer.tsx";
 
 export const CONSOLE_TABS = [
   { id: "projects", label: "项目" },
@@ -70,6 +73,21 @@ export function SuperfishMainPanel(props: {
   const [loading, setLoading] = useState<boolean>(true);
   const [verifyingChain, setVerifyingChain] = useState<boolean>(false);
   const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
+  const [searchOpen, setSearchOpen] = useState<boolean>(false);
+  const [provenanceTarget, setProvenanceTarget] = useState<{ readonly kind: string; readonly id: string } | null>(null);
+
+  // Global Cmd/Ctrl+K shortcut for instant federated search
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setSearchOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   // Sync live with DSH document.body[data-ds-dark-theme]
   useEffect(() => {
@@ -157,6 +175,15 @@ export function SuperfishMainPanel(props: {
           <button
             type="button"
             className="sf-btn"
+            onClick={() => setSearchOpen(true)}
+            title="全局联合检索（Cmd/Ctrl + K）"
+          >
+            <span>检索</span>
+            <span className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>⌘K</span>
+          </button>
+          <button
+            type="button"
+            className="sf-btn"
             onClick={() => setActiveTab("settings")}
             title="查看三库健康与系统诊断"
           >
@@ -196,23 +223,11 @@ export function SuperfishMainPanel(props: {
           )}
 
           {activeTab === "memory" && (
-            <>
-              <SectionHeader
-                title="记忆与知识"
-                subtitle="人与 AI 共用的第二大脑：结构化记忆与本地 Markdown 知识库统一检索、隐私分级与可回滚录入。"
-              />
-              <div className="sf-grid-4">
-                <MetricCard label="活跃记忆" value={overview?.counts.memories ?? "—"} hint="NFKC v1 口径双索引" />
-                <MetricCard label="知识库文档" value={overview?.counts.vaultDocs ?? "—"} hint="File-over-App 本地 Markdown" />
-                <MetricCard
-                  label="待修断链"
-                  value={overview?.counts.vaultBrokenLinks ?? "—"}
-                  tone={(overview?.counts.vaultBrokenLinks ?? 0) > 0 ? "warn" : "ok"}
-                  hint="知识库双向链接巡检"
-                />
-                <MetricCard label="历史账本事件" value={overview?.counts.events ?? "—"} hint="哈希链可验证防篡改" />
-              </div>
-            </>
+            <MemoryVaultPage
+              onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
+              onOpenSearch={() => setSearchOpen(true)}
+              onOverviewChanged={() => void refreshCore()}
+            />
           )}
 
           {activeTab === "evolution" && (
@@ -347,6 +362,17 @@ export function SuperfishMainPanel(props: {
           )}
         </div>
       </main>
+
+      <CommandPalette
+        open={searchOpen}
+        onClose={() => setSearchOpen(false)}
+        onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
+      />
+      <ProvenanceDrawer
+        target={provenanceTarget}
+        onNavigate={(kind, id) => setProvenanceTarget({ kind, id })}
+        onClose={() => setProvenanceTarget(null)}
+      />
     </div>
   );
 }

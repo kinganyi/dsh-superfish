@@ -717,6 +717,232 @@ export function createPanelRequestHandler(deps: {
         return;
       }
 
+      // ── M3 Search, Provenance, Memories, Vault, Inject & Push ────────────
+      if (method === "GET" && parsed.subpath === "/search") {
+        const q = sp.get("q") ?? "";
+        const caller = sp.get("caller") === "ai" ? "ai" : "human";
+        const includeCorpus = sp.get("includeCorpus") !== "0";
+        const limit = Number(sp.get("limit") ?? 20);
+        await respondDomain(
+          deps.engine.searchFederated({
+            query: q,
+            caller,
+            includeCorpus,
+            scopeKind: sp.get("scopeKind") ?? undefined,
+            scopeId: sp.get("scopeId") ?? undefined,
+            limit: Number.isFinite(limit) ? limit : 20,
+          }),
+        );
+        return;
+      }
+
+      if (method === "GET" && seg.length === 3 && seg[0] === "provenance" && SAFE_ID_RE.test(seg[2]!)) {
+        const validKinds = ["memory", "vault_doc", "corpus_segment", "event", "doc", "function", "session", "project", "bot"];
+        if (!validKinds.includes(seg[1]!)) {
+          sendJson(res, 400, envelope(false, null, { code: "INVALID_PROVENANCE_KIND", message: `Unsupported kind: ${seg[1]}` }));
+          return;
+        }
+        await respondDomain(
+          deps.engine.resolveProvenance2Hop(
+            seg[1]! as "memory" | "vault_doc" | "corpus_segment" | "event" | "doc" | "function" | "session" | "project" | "bot",
+            seg[2]!,
+          ),
+        );
+        return;
+      }
+
+      if (method === "GET" && parsed.subpath === "/memories") {
+        const limit = Number(sp.get("limit") ?? 80);
+        await respondDomain(
+          deps.engine.listMemories({
+            scopeKind: sp.get("scopeKind") ?? undefined,
+            kind: sp.get("kind") ?? undefined,
+            aiVisibleOnly: sp.get("aiVisibleOnly") === "1",
+            limit: Number.isFinite(limit) ? limit : 80,
+          }),
+        );
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/memories") {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const scopeKind = ["project", "role", "bot", "session"].includes(String(b.scopeKind))
+          ? (String(b.scopeKind) as "project" | "role" | "bot" | "session")
+          : "project";
+        const kind = ["fact", "rule", "lesson", "procedure", "episode", "identity", "artifact", "preference"].includes(String(b.kind))
+          ? (String(b.kind) as "fact" | "rule" | "lesson" | "procedure" | "episode" | "identity" | "artifact" | "preference")
+          : "fact";
+        await respondDomain(
+          deps.engine.writeMemory({
+            scopeKind,
+            scopeId: String(b.scopeId ?? "default"),
+            kind,
+            title: String(b.title ?? ""),
+            body: String(b.body ?? ""),
+            tags: Array.isArray(b.tags) ? b.tags.map(String) : [],
+            aiVisible: b.aiVisible !== false,
+            createdByKind: "human",
+            createdById: actorFromBody(b),
+            origin: "human",
+          }),
+          201,
+        );
+        return;
+      }
+
+      if (method === "PATCH" && seg.length === 3 && seg[0] === "memories" && seg[2] === "visibility" && SAFE_ID_RE.test(seg[1]!)) {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        await respondDomain(
+          deps.engine.setMemoryAiVisible(seg[1]!, bodyRes.body.aiVisible === true, actorFromBody(bodyRes.body)),
+        );
+        return;
+      }
+
+      if (method === "GET" && parsed.subpath === "/vault/docs") {
+        const limit = Number(sp.get("limit") ?? 150);
+        await respondDomain(
+          deps.engine.listVaultDocs({
+            query: sp.get("q") ?? undefined,
+            aiVisibleOnly: sp.get("aiVisibleOnly") === "1",
+            limit: Number.isFinite(limit) ? limit : 150,
+          }),
+        );
+        return;
+      }
+
+      if (method === "GET" && seg.length === 3 && seg[0] === "vault" && seg[1] === "docs" && SAFE_ID_RE.test(seg[2]!)) {
+        await respondDomain(deps.engine.getVaultDocDetail(seg[2]!));
+        return;
+      }
+
+      if (
+        method === "PATCH"
+        && seg.length === 4
+        && seg[0] === "vault"
+        && seg[1] === "docs"
+        && seg[3] === "visibility"
+        && SAFE_ID_RE.test(seg[2]!)
+      ) {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        await respondDomain(
+          deps.engine.setVaultDocAiVisible(seg[2]!, bodyRes.body.aiVisible === true, actorFromBody(bodyRes.body)),
+        );
+        return;
+      }
+
+      if (method === "GET" && parsed.subpath === "/vault/broken-links") {
+        await respondDomain(deps.engine.listVaultBrokenLinks());
+        return;
+      }
+
+      if (method === "GET" && parsed.subpath === "/vault/batches") {
+        await respondDomain(deps.engine.listVaultImportBatches());
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/vault/ingest") {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const sourceKind = ["feishu", "markdown", "folder", "ai_ingest"].includes(String(b.sourceKind))
+          ? (String(b.sourceKind) as "feishu" | "markdown" | "folder" | "ai_ingest")
+          : "feishu";
+        const files = Array.isArray(b.files)
+          ? b.files
+              .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === "object"))
+              .map((f) => ({
+                relPath: String(f.relPath ?? ""),
+                content: String(f.content ?? ""),
+                aiVisible: f.aiVisible !== false,
+              }))
+          : [];
+        await respondDomain(
+          deps.engine.ingestVaultBatch({
+            sourceKind,
+            sourceLabel: String(b.sourceLabel ?? "批量录入"),
+            files,
+            actorId: actorFromBody(b),
+          }),
+          201,
+        );
+        return;
+      }
+
+      if (
+        method === "POST"
+        && seg.length === 4
+        && seg[0] === "vault"
+        && seg[1] === "batches"
+        && seg[3] === "rollback"
+        && SAFE_ID_RE.test(seg[2]!)
+      ) {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        await respondDomain(
+          deps.engine.rollbackImportBatch(
+            seg[2]!,
+            String(bodyRes.body.reason ?? "owner_rollback"),
+            actorFromBody(bodyRes.body),
+          ),
+        );
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/inject/preview") {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        await respondDomain(
+          deps.engine.assembleInjectContext({
+            botId: String(b.botId ?? ""),
+            projectId: typeof b.projectId === "string" ? b.projectId : null,
+            sessionUid: typeof b.sessionUid === "string" ? b.sessionUid : null,
+            query: typeof b.query === "string" ? b.query : undefined,
+            maxMemories: typeof b.maxMemories === "number" ? b.maxMemories : 5,
+          }),
+        );
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/push/evaluate") {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        await respondDomain(
+          deps.engine.evaluatePushCandidates({
+            sessionUid: typeof b.sessionUid === "string" ? b.sessionUid : undefined,
+            projectId: typeof b.projectId === "string" ? b.projectId : null,
+            query: typeof b.query === "string" ? b.query : undefined,
+          }),
+        );
+        return;
+      }
+
       sendJson(
         res,
         404,

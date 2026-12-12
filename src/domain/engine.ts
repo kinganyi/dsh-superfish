@@ -52,6 +52,21 @@ import type {
   StoragePort,
   UpsertSessionInput,
 } from "./storage-port.ts";
+import type {
+  FederatedSearchHit,
+  FederatedSearchResponse,
+  ProvenanceGraph,
+  ProvenanceNodeKind,
+} from "./search-provenance.ts";
+import type {
+  InjectContextBundle,
+  MemoryEntryView,
+  PushCandidate,
+  VaultBrokenLinkView,
+  VaultDocDetailView,
+  VaultDocSummaryView,
+  VaultImportBatchView,
+} from "./vault-push.ts";
 import { measureAll, type TimelineTaskInput } from "./timeline.ts";
 import {
   errResult,
@@ -961,6 +976,176 @@ export class SuperfishEngine {
     return okResult(planDynamicDelegation({ ...params, bots }));
   }
 
+  // ── M3: Search, 2-Hop Provenance, Memory, Vault Batch, Inject & Push ─────
+
+  writeMemory(input: Parameters<StoragePort["writeMemory"]>[0]): DomainResult<{
+    readonly entry: MemoryEntryView;
+    readonly deduplicated: boolean;
+  }> {
+    if (!input.title || input.title.trim().length === 0) {
+      return errResult("INVALID_MEMORY_TITLE", "Memory title is required");
+    }
+    if (!input.body || input.body.trim().length === 0) {
+      return errResult("INVALID_MEMORY_BODY", "Memory body is required");
+    }
+    try {
+      const res = this.storage.writeMemory(input);
+      if (!res.ok) return errResult(res.code, res.message);
+      if (!res.deduplicated) {
+        this.storage.appendEvent({
+          type: "memory.written",
+          actor: { kind: input.createdByKind, id: input.createdById },
+          subject: { kind: "memory", id: res.entry.entryId },
+          payload: { scopeKind: input.scopeKind, scopeId: input.scopeId, kind: input.kind, aiVisible: res.entry.aiVisible },
+          refs: [{ kind: "memory", id: res.entry.entryId }],
+          traceId: input.traceId ?? nextId("trace"),
+        });
+      }
+      return okResult(
+        { entry: res.entry, deduplicated: res.deduplicated },
+        [{ kind: "refresh_panel", scope: "memory" }],
+      );
+    } catch (err) {
+      return errResult("MEMORY_WRITE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listMemories(filter?: Parameters<StoragePort["listMemories"]>[0]): DomainResult<readonly MemoryEntryView[]> {
+    return okResult(this.storage.listMemories(filter));
+  }
+
+  getMemoryDetail(entryId: string): DomainResult<MemoryEntryView> {
+    const m = this.storage.getMemoryDetail(entryId);
+    if (!m) return errResult("MEMORY_NOT_FOUND", `Memory not found: ${entryId}`);
+    return okResult(m);
+  }
+
+  setMemoryAiVisible(entryId: string, aiVisible: boolean, actorId: string): DomainResult<MemoryEntryView> {
+    const updated = this.storage.setMemoryAiVisible(entryId, aiVisible);
+    if (!updated) return errResult("MEMORY_NOT_FOUND", `Memory not found: ${entryId}`);
+    this.storage.appendEvent({
+      type: "memory.visibility_changed",
+      actor: { kind: "human", id: actorId },
+      subject: { kind: "memory", id: entryId },
+      payload: { aiVisible },
+      refs: [{ kind: "memory", id: entryId }],
+      traceId: nextId("trace"),
+    });
+    return okResult(updated, [{ kind: "refresh_panel", scope: "memory" }]);
+  }
+
+  searchFederated(params: {
+    readonly query: string;
+    readonly caller: "human" | "ai";
+    readonly includeCorpus?: boolean;
+    readonly scopeKind?: string;
+    readonly scopeId?: string;
+    readonly limit?: number;
+    readonly liveSessionHits?: readonly FederatedSearchHit[];
+  }): DomainResult<FederatedSearchResponse> {
+    const res = this.storage.searchFederated(params);
+    if (!res.ok) return errResult(res.code, res.message);
+    return okResult(res.data);
+  }
+
+  resolveProvenance2Hop(kind: ProvenanceNodeKind, id: string): DomainResult<ProvenanceGraph> {
+    const graph = this.storage.resolveProvenance2Hop(kind, id);
+    if (!graph) return errResult("PROVENANCE_NOT_FOUND", `Node not found: ${kind}:${id}`);
+    return okResult(graph);
+  }
+
+  listVaultDocs(filter?: Parameters<StoragePort["listVaultDocs"]>[0]): DomainResult<readonly VaultDocSummaryView[]> {
+    return okResult(this.storage.listVaultDocs(filter));
+  }
+
+  getVaultDocDetail(docId: string): DomainResult<VaultDocDetailView> {
+    const doc = this.storage.getVaultDocDetail(docId);
+    if (!doc) return errResult("VAULT_DOC_NOT_FOUND", `Vault doc not found: ${docId}`);
+    return okResult(doc);
+  }
+
+  setVaultDocAiVisible(docId: string, aiVisible: boolean, actorId: string): DomainResult<VaultDocDetailView> {
+    const updated = this.storage.setVaultDocAiVisible(docId, aiVisible);
+    if (!updated) return errResult("VAULT_DOC_NOT_FOUND", `Vault doc not found: ${docId}`);
+    this.storage.appendEvent({
+      type: "vault.doc_visibility_changed",
+      actor: { kind: "human", id: actorId },
+      subject: { kind: "vault_doc", id: docId },
+      payload: { aiVisible, relPath: updated.relPath },
+      refs: [{ kind: "vault_doc", id: docId }],
+      traceId: nextId("trace"),
+    });
+    return okResult(updated, [{ kind: "refresh_panel", scope: "memory" }]);
+  }
+
+  listVaultBrokenLinks(): DomainResult<readonly VaultBrokenLinkView[]> {
+    return okResult(this.storage.listVaultBrokenLinks());
+  }
+
+  ingestVaultBatch(params: Parameters<StoragePort["ingestVaultBatch"]>[0]): DomainResult<VaultImportBatchView> {
+    if (!params.sourceLabel || params.sourceLabel.trim().length === 0) {
+      return errResult("INVALID_BATCH_LABEL", "Batch source label is required");
+    }
+    if (!params.files || params.files.length === 0) {
+      return errResult("EMPTY_BATCH", "At least one Markdown file is required");
+    }
+    try {
+      const batch = this.storage.ingestVaultBatch(params);
+      this.storage.appendEvent({
+        type: "vault.batch_ingested",
+        actor: { kind: "human", id: params.actorId },
+        subject: { kind: "vault_batch", id: batch.batchId },
+        payload: { sourceKind: batch.sourceKind, sourceLabel: batch.sourceLabel, fileCount: batch.files.length },
+        refs: [{ kind: "vault_batch", id: batch.batchId }],
+        traceId: nextId("trace"),
+      });
+      return okResult(batch, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_INGEST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listVaultImportBatches(): DomainResult<readonly VaultImportBatchView[]> {
+    return okResult(this.storage.listVaultImportBatches());
+  }
+
+  /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). */
+  rollbackImportBatch(batchId: string, reason: string, actorId: string): DomainResult<VaultImportBatchView> {
+    const rolled = this.storage.rollbackVaultImportBatch(batchId, reason);
+    if (!rolled) return errResult("BATCH_ROLLBACK_FAILED", `Batch not found or already rolled back: ${batchId}`);
+    const traceId = nextId("trace");
+    const evt = this.storage.appendEvent({
+      type: "vault.batch_rolled_back",
+      actor: { kind: "human", id: actorId },
+      subject: { kind: "vault_batch", id: batchId },
+      payload: { reason, fileCount: rolled.files.length },
+      refs: [{ kind: "vault_batch", id: batchId }],
+      traceId,
+    });
+    this.storage.appendAudit({
+      actorKind: "human",
+      actorId,
+      action: "vault.batch.rollback",
+      targetKind: "vault_batch",
+      targetId: batchId,
+      decision: "allow",
+      reason: reason || "owner_rollback",
+      traceId,
+      eventId: evt.eventId,
+    });
+    return okResult(rolled, [{ kind: "refresh_panel", scope: "memory" }]);
+  }
+
+  assembleInjectContext(params: Parameters<StoragePort["assembleInjectContext"]>[0]): DomainResult<InjectContextBundle> {
+    const bundle = this.storage.assembleInjectContext(params);
+    if (!bundle) return errResult("BOT_NOT_FOUND", `BOT not found: ${params.botId}`);
+    return okResult(bundle);
+  }
+
+  evaluatePushCandidates(params: Parameters<StoragePort["evaluatePushCandidates"]>[0]): DomainResult<readonly PushCandidate[]> {
+    return okResult(this.storage.evaluatePushCandidates(params));
+  }
+
   close(): void {
     this.storage.close();
   }
@@ -993,6 +1178,17 @@ export type EngineForTools = Pick<
   | "recordFunctionOutcome"
   | "addFunctionCase"
   | "planDelegation"
+  | "writeMemory"
+  | "listMemories"
+  | "getMemoryDetail"
+  | "searchFederated"
+  | "resolveProvenance2Hop"
+  | "listVaultDocs"
+  | "getVaultDocDetail"
+  | "listVaultBrokenLinks"
+  | "ingestVaultBatch"
+  | "assembleInjectContext"
+  | "evaluatePushCandidates"
 >;
 
 export type EngineForPanel = Pick<
@@ -1039,6 +1235,21 @@ export type EngineForPanel = Pick<
   | "recordFunctionOutcome"
   | "addFunctionCase"
   | "planDelegation"
+  | "writeMemory"
+  | "listMemories"
+  | "getMemoryDetail"
+  | "setMemoryAiVisible"
+  | "searchFederated"
+  | "resolveProvenance2Hop"
+  | "listVaultDocs"
+  | "getVaultDocDetail"
+  | "setVaultDocAiVisible"
+  | "listVaultBrokenLinks"
+  | "ingestVaultBatch"
+  | "listVaultImportBatches"
+  | "rollbackImportBatch"
+  | "assembleInjectContext"
+  | "evaluatePushCandidates"
 >;
 
 export type EngineForRuntime = Pick<

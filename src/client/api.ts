@@ -369,6 +369,126 @@ export interface DelegationPlanDto {
   readonly handoffPrompt: string;
 }
 
+export interface MemoryEntryDto {
+  readonly entryId: string;
+  readonly scopeKind: string;
+  readonly scopeId: string;
+  readonly kind: string;
+  readonly title: string;
+  readonly body: string;
+  readonly tags: readonly string[];
+  readonly aiVisible: boolean;
+  readonly status: string;
+  readonly confidence: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly accessCount: number;
+  readonly utility: {
+    readonly uses: number;
+    readonly successes: number;
+    readonly failures: number;
+    readonly failureStreak: number;
+  };
+}
+
+export interface VaultDocSummaryDto {
+  readonly docId: string;
+  readonly rootFingerprint: string;
+  readonly relPath: string;
+  readonly title: string;
+  readonly currentVersion: number;
+  readonly presence: string;
+  readonly aiVisible: boolean;
+  readonly brokenLinkCount: number;
+  readonly updatedAt: string;
+}
+
+export interface VaultDocDetailDto extends VaultDocSummaryDto {
+  readonly body: string;
+  readonly frontmatter: Record<string, unknown>;
+  readonly outgoingLinks: ReadonlyArray<{
+    readonly linkId: string;
+    readonly lineNo: number;
+    readonly targetRaw: string;
+    readonly resolution: string;
+    readonly resolvedDocId: string | null;
+  }>;
+  readonly backlinks: ReadonlyArray<{
+    readonly fromDocId: string;
+    readonly fromTitle: string;
+    readonly fromRelPath: string;
+    readonly lineNo: number;
+  }>;
+}
+
+export interface VaultBrokenLinkDto {
+  readonly linkId: string;
+  readonly docId: string;
+  readonly docTitle: string;
+  readonly docRelPath: string;
+  readonly lineNo: number;
+  readonly targetRaw: string;
+  readonly resolution: "missing" | "ambiguous";
+  readonly candidates: readonly string[];
+}
+
+export interface VaultImportBatchDto {
+  readonly batchId: string;
+  readonly sourceKind: string;
+  readonly sourceLabel: string;
+  readonly files: readonly string[];
+  readonly docIds: readonly string[];
+  readonly status: "committed" | "rolled_back";
+  readonly createdBy: string;
+  readonly createdAt: string;
+  readonly rolledBackAt: string | null;
+  readonly rollbackReason: string | null;
+}
+
+export interface SearchHitDto {
+  readonly source: "memory" | "vault" | "corpus" | "live_session";
+  readonly authoritative: boolean;
+  readonly id: string;
+  readonly title: string;
+  readonly snippet: string;
+  readonly scopeLabel: string;
+  readonly aiVisible: boolean;
+  readonly score: number;
+  readonly provenanceKind: string;
+}
+
+export interface SearchResponseDto {
+  readonly query: string;
+  readonly total: number;
+  readonly hits: readonly SearchHitDto[];
+  readonly countsBySource: {
+    readonly memory: number;
+    readonly vault: number;
+    readonly corpus: number;
+    readonly liveSession: number;
+  };
+}
+
+export interface ProvenanceRefDto {
+  readonly kind: string;
+  readonly id: string;
+  readonly title: string;
+  readonly excerpt: string;
+  readonly timestamp?: string | null;
+}
+
+export interface ProvenanceEdgeDto {
+  readonly rel: string;
+  readonly direction: "upstream" | "downstream" | "related";
+  readonly node: ProvenanceRefDto;
+}
+
+export interface ProvenanceGraphDto {
+  readonly root: ProvenanceRefDto;
+  readonly hop1: readonly ProvenanceEdgeDto[];
+  readonly hop2: readonly ProvenanceEdgeDto[];
+}
+
 export type FetchResult<T> =
   | { readonly ok: true; readonly data: T; readonly durationMs: number; readonly ts: string }
   | { readonly ok: false; readonly code: string; readonly message: string };

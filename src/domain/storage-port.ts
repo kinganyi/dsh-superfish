@@ -26,6 +26,21 @@ import type {
   SessionView,
   TimelineLinkView,
 } from "./projects.ts";
+import type {
+  FederatedSearchHit,
+  FederatedSearchResponse,
+  ProvenanceGraph,
+  ProvenanceNodeKind,
+} from "./search-provenance.ts";
+import type {
+  InjectContextBundle,
+  MemoryEntryView,
+  PushCandidate,
+  VaultBrokenLinkView,
+  VaultDocDetailView,
+  VaultDocSummaryView,
+  VaultImportBatchView,
+} from "./vault-push.ts";
 import type { TimelineMeasure } from "./timeline.ts";
 import type { DbMigrationHealth, OverviewSummary } from "./types.ts";
 
@@ -220,6 +235,75 @@ export interface StoragePort {
     },
     actorId: string,
   ): FunctionCaseView | null;
+
+  // ── M3: Search, 2-Hop Provenance, Memory Privacy, Vault Batch & Push ────
+  writeMemory(input: {
+    readonly scopeKind: "project" | "role" | "bot" | "session";
+    readonly scopeId: string;
+    readonly kind: MemoryEntryView["kind"];
+    readonly title: string;
+    readonly body: string;
+    readonly tags?: readonly string[];
+    readonly sourceRefs?: readonly unknown[];
+    readonly aiVisible?: boolean;
+    readonly createdByKind: "human" | "bot" | "worker" | "system";
+    readonly createdById: string;
+    readonly origin?: "human" | "bot" | "import";
+    readonly traceId?: string;
+  }):
+    | { readonly ok: true; readonly entry: MemoryEntryView; readonly deduplicated: boolean }
+    | { readonly ok: false; readonly code: string; readonly message: string };
+  getMemoryDetail(entryId: string): MemoryEntryView | null;
+  listMemories(filter?: {
+    readonly scopeKind?: string;
+    readonly kind?: string;
+    readonly aiVisibleOnly?: boolean;
+    readonly limit?: number;
+  }): readonly MemoryEntryView[];
+  setMemoryAiVisible(entryId: string, aiVisible: boolean): MemoryEntryView | null;
+
+  searchFederated(params: {
+    readonly query: string;
+    readonly caller: "human" | "ai";
+    readonly includeCorpus?: boolean;
+    readonly scopeKind?: string;
+    readonly scopeId?: string;
+    readonly limit?: number;
+    readonly liveSessionHits?: readonly FederatedSearchHit[];
+  }):
+    | { readonly ok: true; readonly data: FederatedSearchResponse }
+    | { readonly ok: false; readonly code: string; readonly message: string };
+  resolveProvenance2Hop(kind: ProvenanceNodeKind, id: string): ProvenanceGraph | null;
+
+  listVaultDocs(filter?: {
+    readonly query?: string;
+    readonly aiVisibleOnly?: boolean;
+    readonly limit?: number;
+  }): readonly VaultDocSummaryView[];
+  getVaultDocDetail(docId: string): VaultDocDetailView | null;
+  setVaultDocAiVisible(docId: string, aiVisible: boolean): VaultDocDetailView | null;
+  listVaultBrokenLinks(): readonly VaultBrokenLinkView[];
+  ingestVaultBatch(params: {
+    readonly sourceKind: VaultImportBatchView["sourceKind"];
+    readonly sourceLabel: string;
+    readonly files: ReadonlyArray<{ readonly relPath: string; readonly content: string; readonly aiVisible?: boolean }>;
+    readonly actorId: string;
+  }): VaultImportBatchView;
+  listVaultImportBatches(): readonly VaultImportBatchView[];
+  rollbackVaultImportBatch(batchId: string, reason: string): VaultImportBatchView | null;
+
+  assembleInjectContext(params: {
+    readonly botId: string;
+    readonly projectId?: string | null;
+    readonly sessionUid?: string | null;
+    readonly query?: string;
+    readonly maxMemories?: number;
+  }): InjectContextBundle | null;
+  evaluatePushCandidates(params: {
+    readonly sessionUid?: string;
+    readonly projectId?: string | null;
+    readonly query?: string;
+  }): readonly PushCandidate[];
 
   close(): void;
 }

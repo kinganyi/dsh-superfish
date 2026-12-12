@@ -48,6 +48,8 @@ export { SessionRuntime, SESSION_EVENT_WHITELIST } from "../app/session-runtime.
 export { installAgentScopeGuards } from "./agent-scope-guard.ts";
 export { installSuperfishSkillsProvider, SUPERFISH_SKILL_PROVIDER_NAME } from "./skills-provider.ts";
 export { parseFunctionPackage, serializeFunctionPackage, renderFunctionAsSkillMarkdown, planDynamicDelegation } from "../domain/bots-functions.ts";
+export { tokenize, ftsTerms, tokensColumn, buildMatchPlan, passesCoverageFilter } from "../domain/search-provenance.ts";
+export { parseVaultMarkdown, buildKvCacheSafePrompt } from "../domain/vault-push.ts";
 export { SqliteStorage } from "../storage/sqlite-storage.ts";
 export { DirLock, DirLockError } from "../storage/dir-lock.ts";
 export { verifyEventChain, computeEventHash, canonicalJson, GENESIS_HASH } from "../domain/events-hashchain.ts";

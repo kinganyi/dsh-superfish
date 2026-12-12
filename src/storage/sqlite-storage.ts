@@ -37,6 +37,7 @@ import type { DbMigrationHealth, OverviewSummary } from "../domain/types.ts";
 import { DirLock } from "./dir-lock.ts";
 import { M1ProjectsStore } from "./m1-projects-store.ts";
 import { M2BotsFunctionsStore } from "./m2-bots-functions-store.ts";
+import { M3MemoryVaultStore } from "./m3-memory-vault-store.ts";
 import { ensureMigrations, verifyMigrations } from "./migrator.ts";
 import { inImmediateTx, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
 import { VersionedFileStore } from "./versioned-file-store.ts";
@@ -54,6 +55,7 @@ export class SqliteStorage implements StoragePort {
   readonly files: VersionedFileStore;
   private readonly m1: M1ProjectsStore;
   private readonly m2: M2BotsFunctionsStore;
+  private readonly m3: M3MemoryVaultStore;
   private readonly dirLock: DirLock | null;
   private closed = false;
 
@@ -71,6 +73,7 @@ export class SqliteStorage implements StoragePort {
     this.files = new VersionedFileStore(dataDir);
     this.m1 = new M1ProjectsStore(controlDb, this.files);
     this.m2 = new M2BotsFunctionsStore(controlDb, this.files);
+    this.m3 = new M3MemoryVaultStore({ controlDb, memoryDb, corpusDb, files: this.files });
     this.dirLock = dirLock;
   }
 
@@ -377,6 +380,23 @@ export class SqliteStorage implements StoragePort {
   setFunctionStatus(functionId: string, status: Parameters<M2BotsFunctionsStore["setFunctionStatus"]>[1], actorId: string, reason?: string) { return this.m2.setFunctionStatus(functionId, status, actorId, reason); }
   recordFunctionOutcome(functionId: string, success: boolean, note: string, actor: string) { return this.m2.recordFunctionOutcome(functionId, success, note, actor); }
   addFunctionCase(functionId: string, input: Parameters<M2BotsFunctionsStore["addFunctionCase"]>[1], actorId: string) { return this.m2.addFunctionCase(functionId, input, actorId); }
+
+  // ── M3 delegates ──────────────────────────────────────────────────────────
+  writeMemory(input: Parameters<M3MemoryVaultStore["writeMemory"]>[0]) { return this.m3.writeMemory(input); }
+  getMemoryDetail(entryId: string) { return this.m3.getMemoryDetail(entryId); }
+  listMemories(filter?: Parameters<M3MemoryVaultStore["listMemories"]>[0]) { return this.m3.listMemories(filter); }
+  setMemoryAiVisible(entryId: string, aiVisible: boolean) { return this.m3.setMemoryAiVisible(entryId, aiVisible); }
+  searchFederated(params: Parameters<M3MemoryVaultStore["searchFederated"]>[0]) { return this.m3.searchFederated(params); }
+  resolveProvenance2Hop(kind: Parameters<M3MemoryVaultStore["resolveProvenance2Hop"]>[0], id: string) { return this.m3.resolveProvenance2Hop(kind, id); }
+  listVaultDocs(filter?: Parameters<M3MemoryVaultStore["listVaultDocs"]>[0]) { return this.m3.listVaultDocs(filter); }
+  getVaultDocDetail(docId: string) { return this.m3.getVaultDocDetail(docId); }
+  setVaultDocAiVisible(docId: string, aiVisible: boolean) { return this.m3.setVaultDocAiVisible(docId, aiVisible); }
+  listVaultBrokenLinks() { return this.m3.listVaultBrokenLinks(); }
+  ingestVaultBatch(params: Parameters<M3MemoryVaultStore["ingestVaultBatch"]>[0]) { return this.m3.ingestVaultBatch(params); }
+  listVaultImportBatches() { return this.m3.listVaultImportBatches(); }
+  rollbackVaultImportBatch(batchId: string, reason: string) { return this.m3.rollbackVaultImportBatch(batchId, reason); }
+  assembleInjectContext(params: Parameters<M3MemoryVaultStore["assembleInjectContext"]>[0]) { return this.m3.assembleInjectContext(params); }
+  evaluatePushCandidates(params: Parameters<M3MemoryVaultStore["evaluatePushCandidates"]>[0]) { return this.m3.evaluatePushCandidates(params); }
 
   close(): void {
     if (this.closed) return;
