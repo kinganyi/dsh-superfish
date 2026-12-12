@@ -1,12 +1,12 @@
 /**
- * `设置` Tab — 5-Group Unified Settings, External Executors, 6-Layer Policy & System Health.
+ * SuperFish v2.2 `设置` Tab — 100% Natural Chinese 5-Group Unified Settings Console.
  *
- * Groups:
- *  1. 模型与预算 (budgets, deciders, AiTaskWorker trigger)
- *  2. 对外执行器与指挥 (Codex/Claude/Kimi CLI probe, outbound Layer 5/6 gate, Flagship Main-Brain Preset)
- *  3. 外观与轻触点偏好 (theme auto/light/dark, quiet mode, auto-answer routine questions)
- *  4. 权限与安全审计 (sf_policies, live 6-layer policy tester, sf_audit trail)
- *  5. 系统健康与备份 (3-DB health, hash caliber, full event chain verify, 3-DB online sqlite.backup, DSH host probe)
+ * v2.2 Upgrades:
+ *  - Zero native `<select>` (100% custom theme-aware `<SfSelect>`).
+ *  - 100% Plain Natural Chinese across ALL policies, audit entries, decider kinds, and capabilities
+ *    (with an opt-in "查看底层技术编码" toggle when power users want to inspect raw identifiers).
+ *  - Controlled `DECIDER_KINDS` (`distill | extract | review | assign | function_candidate`) rendered
+ *    as clear Chinese choices.
  */
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
@@ -18,24 +18,110 @@ import {
   type SettingsOverviewDto,
 } from "../api.ts";
 import { Badge, ErrorBanner, SectionHeader, StatusDot } from "../components/Primitives.tsx";
+import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
+import {
+  DECISION_ZH,
+  EFFECT_ZH,
+  labelAuditReason,
+  labelCapability,
+  labelScope,
+  labelSubject,
+  POLICY_LAYER_ZH,
+} from "../i18n-labels.ts";
 import type { ThemeMode } from "../theme.ts";
 
 type SettingsGroupId = "models" | "executors" | "prefs" | "security" | "health";
 
 const GROUPS: ReadonlyArray<{ readonly id: SettingsGroupId; readonly label: string; readonly desc: string }> = [
-  { id: "models", label: "模型与预算", desc: "后台复盘预算、模型决策器与任务队列" },
+  { id: "models", label: "模型与预算", desc: "后台复盘预算、受控决策模型与限额" },
   { id: "executors", label: "对外执行器与指挥", desc: "CLI 探测、外发人工审批与主脑预设" },
-  { id: "prefs", label: "外观与轻触点偏好", desc: "主题、静默免打扰与常规问题自动代答" },
-  { id: "security", label: "权限与安全审计", desc: "6 层策略试算、授权管理与审计轨迹" },
+  { id: "prefs", label: "外观与轻触点偏好", desc: "主题、静默免打扰与偏好自动代答" },
+  { id: "security", label: "权限与安全审计", desc: "6 层策略试算、中文授权管理与审计轨迹" },
   { id: "health", label: "系统健康与备份", desc: "三库状态、全量哈希链核验与在线热备份" },
+];
+
+const EXECUTOR_KIND_OPTIONS: readonly SfSelectOption<ExecutorDto["kind"]>[] = [
+  { value: "cli_codex", label: "Codex 命令行执行器" },
+  { value: "cli_claude", label: "Claude Code 命令行执行器" },
+  { value: "cli_kimi", label: "Kimi 命令行执行器" },
+  { value: "cli_custom", label: "自定义本地命令执行器" },
+  { value: "channel_webhook", label: "对外消息通道（需人工审批）" },
 ];
 
 const EXECUTOR_KIND_LABEL: Readonly<Record<string, string>> = {
   cli_codex: "Codex CLI",
   cli_claude: "Claude Code CLI",
   cli_kimi: "Kimi CLI",
-  cli_custom: "自定义 CLI",
-  channel_webhook: "外发通道（Layer 5/6）",
+  cli_custom: "自定义本地 CLI",
+  channel_webhook: "对外消息通道",
+};
+
+const DECIDER_KIND_OPTIONS: readonly SfSelectOption[] = [
+  { value: "distill", label: "经验提炼", hint: "从历史协作与语料中沉淀候选经验" },
+  { value: "extract", label: "知识抽取", hint: "对知识库文档分类与提炼摘要" },
+  { value: "review", label: "质量评审", hint: "后台复盘与回归核查" },
+  { value: "assign", label: "派工研判", hint: "评估任务与 BOT 职能匹配" },
+  { value: "function_candidate", label: "职能候选发现", hint: "识别可沉淀为标准技能的重复套路" },
+];
+
+const DECIDER_KIND_ZH: Readonly<Record<string, string>> = {
+  distill: "经验提炼",
+  extract: "知识抽取",
+  review: "质量评审",
+  assign: "派工研判",
+  function_candidate: "职能候选发现",
+  judge: "历史复盘评审",
+};
+
+const TIER_OPTIONS: readonly SfSelectOption[] = [
+  { value: "fast", label: "轻量档（快速/低成本）" },
+  { value: "standard", label: "标准档（日常均衡）" },
+  { value: "strong", label: "深度档（复杂研判）" },
+];
+
+const TIER_ZH: Readonly<Record<string, string>> = {
+  fast: "轻量档",
+  standard: "标准档",
+  strong: "深度档",
+};
+
+const ACTOR_KIND_OPTIONS: readonly SfSelectOption<"bot" | "worker" | "panel" | "human">[] = [
+  { value: "bot", label: "智能体 BOT" },
+  { value: "worker", label: "后台复盘任务" },
+  { value: "panel", label: "控制台面板" },
+  { value: "human", label: "人类所有者" },
+];
+
+const SUBJECT_KIND_OPTIONS: readonly SfSelectOption<"bot" | "worker" | "panel" | "plugin">[] = [
+  { value: "bot", label: "智能体 BOT" },
+  { value: "worker", label: "后台复盘任务" },
+  { value: "panel", label: "控制台面板" },
+  { value: "plugin", label: "扩展插件" },
+];
+
+const EFFECT_OPTIONS: readonly SfSelectOption<"allow" | "deny">[] = [
+  { value: "allow", label: "允许" },
+  { value: "deny", label: "拒绝（优先级最高）" },
+];
+
+const CAPABILITY_OPTIONS: readonly SfSelectOption[] = [
+  { value: "project.root.bind", label: "绑定项目工作文件夹", hint: "允许 PM / Leader BOT 自动挂载项目目录" },
+  { value: "project.write", label: "编辑项目目标与内容" },
+  { value: "project.read", label: "查看项目与进度" },
+  { value: "executor.dispatch", label: "调度本地外部执行器" },
+  { value: "executor.outbound", label: "对外通道发送（需人工审批）" },
+  { value: "channel.send", label: "对外发送消息（需人工审批）" },
+  { value: "memory.forget", label: "永久遗忘记忆（需人工审批）" },
+  { value: "outcome.read", label: "读取结果评估记录" },
+];
+
+const HOST_SERVICE_ZH: Readonly<Record<string, string>> = {
+  webServer: "内嵌控制台接口服务",
+  tools: "原生工具注册表",
+  skills: "技能动态注入目录",
+  sessions: "会话生命周期钩子",
+  timelines: "时间线任务树服务",
+  userQuestions: "执行提问拦截网关",
 };
 
 function formatBytes(bytes: number): string {
@@ -59,13 +145,14 @@ export function SettingsPage(props: {
   const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [showTechIds, setShowTechIds] = useState<boolean>(false);
 
   // Budget form
   const [budgetScope, setBudgetScope] = useState("global");
   const [budgetLimit, setBudgetLimit] = useState("8");
 
-  // New decider form
-  const [decKind, setDecKind] = useState("judge");
+  // New decider form (controlled DECIDER_KINDS!)
+  const [decKind, setDecKind] = useState("review");
   const [decTier, setDecTier] = useState("standard");
   const [decRef, setDecRef] = useState("model:deepseek-chat");
 
@@ -76,7 +163,7 @@ export function SettingsPage(props: {
 
   // Policy tester form
   const [testActorKind, setTestActorKind] = useState<"human" | "bot" | "worker" | "panel">("bot");
-  const [testActorId, setTestActorId] = useState("bot_test");
+  const [testActorId, setTestActorId] = useState("测试智能体");
   const [testCap, setTestCap] = useState("executor.outbound");
   const [testResult, setTestResult] = useState<{
     readonly allowed: boolean;
@@ -87,7 +174,7 @@ export function SettingsPage(props: {
   // New policy form
   const [polSubjectKind, setPolSubjectKind] = useState<"bot" | "worker" | "panel" | "plugin">("bot");
   const [polSubjectId, setPolSubjectId] = useState("*");
-  const [polCap, setPolCap] = useState("executor.dispatch");
+  const [polCap, setPolCap] = useState("project.root.bind");
   const [polEffect, setPolEffect] = useState<"allow" | "deny">("allow");
   const [polReason, setPolReason] = useState("");
 
@@ -139,7 +226,7 @@ export function SettingsPage(props: {
       setError({ code: res.code, message: res.message });
       return;
     }
-    setNotice(`预算范围「${budgetScope}」已更新为 ${Number(budgetLimit) || 0} 单位。`);
+    setNotice(`预算上限已更新为 ${Number(budgetLimit) || 0} 单位。`);
     await loadSettings();
   };
 
@@ -163,7 +250,7 @@ export function SettingsPage(props: {
       setError({ code: res.code, message: res.message });
       return;
     }
-    setNotice("决策模型条目已保存。");
+    setNotice(`已保存「${DECIDER_KIND_ZH[decKind] ?? decKind}」决策模型配置。`);
     await loadSettings();
   };
 
@@ -185,7 +272,7 @@ export function SettingsPage(props: {
       return;
     }
     setNotice(
-      `旗舰主脑预设已应用：主脑「${res.data.botName}」已挂载并发布 Super Agent PM 职能，新增预置执行器 ${res.data.executorsSeeded} 项。`,
+      `旗舰主脑预设已应用：「${res.data.botName}」已挂载并上线 Super Agent PM 职能，新增预置执行器 ${res.data.executorsSeeded} 项。`,
     );
     await loadSettings();
     props.onOverviewChanged?.();
@@ -202,7 +289,7 @@ export function SettingsPage(props: {
       setError({ code: res.code, message: res.message });
       return;
     }
-    setNotice(`探测结果（${res.data.status}）：${res.data.detail}`);
+    setNotice(`探测结果（${res.data.status === "ready" ? "已就绪" : "不可用"}）：${res.data.detail}`);
     await loadSettings();
   };
 
@@ -313,15 +400,15 @@ export function SettingsPage(props: {
       return;
     }
     const total = res.data.files.reduce((s, f) => s + f.sizeBytes, 0);
-    setNotice(`三库在线热备份已完成：${res.data.backupId}（共 ${res.data.files.length} 个库，${formatBytes(total)}，已生成 SHA-256 校验清单）。`);
+    setNotice(`三库在线热备份已完成（共 ${res.data.files.length} 个数据库，${formatBytes(total)}，已生成完整性校验清单）。`);
     await loadSettings();
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       <SectionHeader
         title="设置"
-        subtitle="集中管理后台复盘预算、对外 CLI 执行器与旗舰主脑预设、人机轻触点偏好、6 层安全策略与三库在线热备份。"
+        subtitle="集中管理后台复盘预算与受控模型、对外执行器与旗舰主脑预设、界面偏好、中文安全策略审计及三库在线热备份。"
       />
 
       {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void loadSettings()} />}
@@ -329,6 +416,7 @@ export function SettingsPage(props: {
         <div
           className="sf-card"
           style={{
+            padding: "9px 13px",
             borderColor: "var(--sf-ok)",
             background: "var(--sf-ok-soft)",
             fontSize: 13,
@@ -339,9 +427,7 @@ export function SettingsPage(props: {
           }}
         >
           <span>{notice}</span>
-          <button type="button" className="sf-btn" onClick={() => setNotice(null)}>
-            关闭
-          </button>
+          <button type="button" className="sf-btn" onClick={() => setNotice(null)}>关闭</button>
         </div>
       )}
 
@@ -363,14 +449,14 @@ export function SettingsPage(props: {
         </aside>
 
         {/* Right Detail Workspace */}
-        <section style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+        <section style={{ display: "flex", flexDirection: "column", gap: 12, minWidth: 0 }}>
           {/* 1. Models & Budget */}
           {group === "models" && (
             <>
               <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                <strong style={{ fontSize: 14.5 }}>后台 AI 复盘预算上限</strong>
+                <strong style={{ fontSize: 14.5 }}>后台复盘预算上限</strong>
                 <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)" }}>
-                  控制后台 Judge / 复盘任务在单周期内的最大消耗单位；超预算任务会自动进入安全暂停（parked），绝不静默超支。
+                  控制后台分析与复盘任务在单周期内的最大消耗单位；超预算任务会自动进入安全暂停，绝不静默超支。
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                   <input
@@ -378,10 +464,10 @@ export function SettingsPage(props: {
                     style={{ width: 160 }}
                     value={budgetScope}
                     onChange={(e) => setBudgetScope(e.target.value)}
-                    placeholder="范围（global）"
+                    placeholder="作用范围（默认全局）"
                   />
                   <input
-                    className="sf-input"
+                    className="sf-input sf-num"
                     type="number"
                     min={0}
                     style={{ width: 120 }}
@@ -400,35 +486,40 @@ export function SettingsPage(props: {
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                   {(data?.budgets ?? []).map((b) => (
                     <Badge key={b.scope} tone="accent">
-                      {b.scope}：{b.limitUnits} 单位
+                      {b.scope === "global" ? "全局范围" : b.scope}：{b.limitUnits} 单位
                     </Badge>
                   ))}
                 </div>
               </div>
 
               <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                <strong style={{ fontSize: 14.5 }}>决策模型路由（Deciders）</strong>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  <input
-                    className="sf-input"
-                    style={{ width: 120 }}
+                <div>
+                  <strong style={{ fontSize: 14.5 }}>后台决策模型路由（受控用途枚举）</strong>
+                  <div style={{ fontSize: 12, color: "var(--sf-ink-3)", marginTop: 2 }}>
+                    仅为 5 类受控后台研判用途指定模型或内置实现，防止模型配置失控扩散。
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  <SfSelect
+                    ariaLabel="决策器用途"
                     value={decKind}
-                    onChange={(e) => setDecKind(e.target.value)}
-                    placeholder="类型（judge）"
+                    options={DECIDER_KIND_OPTIONS}
+                    onChange={setDecKind}
+                    style={{ minWidth: 160 }}
                   />
-                  <input
-                    className="sf-input"
-                    style={{ width: 120 }}
+                  <SfSelect
+                    ariaLabel="模型档位"
                     value={decTier}
-                    onChange={(e) => setDecTier(e.target.value)}
-                    placeholder="档位（standard）"
+                    options={TIER_OPTIONS}
+                    onChange={setDecTier}
+                    style={{ minWidth: 185 }}
                   />
                   <input
                     className="sf-input"
                     style={{ flex: 1, minWidth: 180 }}
                     value={decRef}
                     onChange={(e) => setDecRef(e.target.value)}
-                    placeholder="model:deepseek-chat 或 impl:builtin"
+                    placeholder="例如 model:deepseek-chat 或 impl:builtin"
                   />
                   <button
                     type="button"
@@ -441,10 +532,10 @@ export function SettingsPage(props: {
                 </div>
                 {(data?.deciders ?? []).length === 0 ? (
                   <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
-                    当前尚未指定自定义模型，后台复盘默认跟随 DSH 宿主主模型。
+                    当前未指定自定义模型，后台复盘默认跟随 DSH 宿主当前主模型。
                   </div>
                 ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 220 }}>
                     {data!.deciders.map((d) => (
                       <div
                         key={d.deciderId}
@@ -459,9 +550,10 @@ export function SettingsPage(props: {
                         }}
                       >
                         <span>
-                          <strong>{d.kind}</strong> · {d.tierTag} → <span className="sf-mono">{d.targetRef}</span>
+                          <strong>{DECIDER_KIND_ZH[d.kind] ?? d.kind}</strong> · {TIER_ZH[d.tierTag] ?? d.tierTag} →{" "}
+                          <span className="sf-mono">{d.targetRef}</span>
                         </span>
-                        <Badge tone={d.enabled ? "ok" : "neutral"}>{d.enabled ? "启用" : "停用"}</Badge>
+                        <Badge tone={d.enabled ? "ok" : "neutral"}>{d.enabled ? "已启用" : "已停用"}</Badge>
                       </div>
                     ))}
                   </div>
@@ -478,7 +570,7 @@ export function SettingsPage(props: {
                   <div>
                     <strong style={{ fontSize: 14.5 }}>旗舰默认主脑预设（超级肥鱼 × Super Agent PM）</strong>
                     <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)", marginTop: 2 }}>
-                      一键将「Super Agent PM」总控职能发布并挂载到旗舰主脑「超级肥鱼」，同时预置 Codex / Claude Code / Kimi CLI 与 Layer 5/6 外发通道。
+                      一键将「Super Agent PM」总控职能发布并挂载到旗舰主脑「超级肥鱼」，同时预置 Codex / Claude Code / Kimi 执行器与外发审批通道。
                     </div>
                   </div>
                   <button
@@ -496,10 +588,10 @@ export function SettingsPage(props: {
                 <strong style={{ fontSize: 14.5 }}>对外执行器与指挥列表</strong>
                 {(data?.executors ?? []).length === 0 ? (
                   <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-                    尚未配置外部执行器；可点击上方「应用旗舰主脑预设」一键初始化 Codex / Claude Code / Kimi CLI，或在下方手动新增。
+                    尚未配置外部执行器；可点击上方「应用旗舰主脑预设」一键初始化，或在下方手动新增。
                   </div>
                 ) : (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 280 }}>
                     {data!.executors.map((ex) => (
                       <div
                         key={ex.executorId}
@@ -515,7 +607,7 @@ export function SettingsPage(props: {
                           flexWrap: "wrap",
                         }}
                       >
-                        <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0, flex: 1 }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                             <strong style={{ fontSize: 13.5 }}>{ex.name}</strong>
                             <Badge tone="neutral">{EXECUTOR_KIND_LABEL[ex.kind] ?? ex.kind}</Badge>
@@ -532,14 +624,15 @@ export function SettingsPage(props: {
                                 ? "已就绪"
                                 : ex.lastProbeStatus === "unavailable"
                                   ? "未检出/关闭"
-                                  : "未探测"}
+                                  : "尚未探测"}
                             </Badge>
                             {(ex.kind === "channel_webhook" || ex.capabilityTier === "remote") && (
-                              <Badge tone="warn">Layer 5/6 人门保护</Badge>
+                              <Badge tone="warn">外发人工审批保护</Badge>
                             )}
                           </div>
-                          <div className="sf-mono" style={{ color: "var(--sf-ink-2)" }}>
-                            {ex.command || "（未配置命令/URL）"} · cwd={ex.cwdPolicy} · tier={ex.capabilityTier}
+                          <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
+                            命令：{ex.command || "（未配置）"} · 工作目录策略：
+                            {ex.cwdPolicy === "project_root" ? "跟随项目目录" : ex.cwdPolicy === "readonly" ? "只读隔离" : "显式指定"}
                           </div>
                           {ex.lastProbeDetail && (
                             <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>{ex.lastProbeDetail}</div>
@@ -560,21 +653,17 @@ export function SettingsPage(props: {
 
                 <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
                   <strong style={{ fontSize: 13 }}>新增执行器</strong>
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                    <select
-                      className="sf-select"
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                    <SfSelect
+                      ariaLabel="执行器类型"
                       value={execKind}
-                      onChange={(e) => setExecKind(e.target.value as ExecutorDto["kind"])}
-                    >
-                      <option value="cli_codex">Codex CLI</option>
-                      <option value="cli_claude">Claude Code CLI</option>
-                      <option value="cli_kimi">Kimi CLI</option>
-                      <option value="cli_custom">自定义本地 CLI</option>
-                      <option value="channel_webhook">外发 Webhook 通道</option>
-                    </select>
+                      options={EXECUTOR_KIND_OPTIONS}
+                      onChange={setExecKind}
+                      style={{ minWidth: 200 }}
+                    />
                     <input
                       className="sf-input"
-                      style={{ flex: 1, minWidth: 140 }}
+                      style={{ flex: 1, minWidth: 130 }}
                       value={execName}
                       onChange={(e) => setExecName(e.target.value)}
                       placeholder="显示名称"
@@ -584,7 +673,7 @@ export function SettingsPage(props: {
                       style={{ flex: 1, minWidth: 160 }}
                       value={execCmd}
                       onChange={(e) => setExecCmd(e.target.value)}
-                      placeholder={execKind === "channel_webhook" ? "https://..." : "可执行文件名（如 codex）"}
+                      placeholder={execKind === "channel_webhook" ? "外部 Webhook 地址 (https://...)" : "本地可执行文件名（如 codex）"}
                     />
                     <button
                       type="button"
@@ -607,7 +696,7 @@ export function SettingsPage(props: {
                 <div>
                   <strong style={{ fontSize: 14 }}>界面主题</strong>
                   <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
-                    默认实时同步 DSH 宿主的明暗主题切换（无硬编码色值冲突）。
+                    默认实时同步 DSH 宿主的浅色与深色模式切换。
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 6 }}>
@@ -628,7 +717,7 @@ export function SettingsPage(props: {
                 <div>
                   <strong style={{ fontSize: 14 }}>静默免打扰模式</strong>
                   <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
-                    开启后仅保留左侧导航角标，减少对话内主动提醒。
+                    开启后仅保留导航角标提示，减少工作过程中的主动打断。
                   </div>
                 </div>
                 <button
@@ -643,9 +732,9 @@ export function SettingsPage(props: {
 
               <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 14, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
                 <div>
-                  <strong style={{ fontSize: 14 }}>常规偏好问题自动代答（DSH 提问拦截钩子）</strong>
+                  <strong style={{ fontSize: 14 }}>基于个人偏好的自动代答（非工作线通用会话）</strong>
                   <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
-                    默认关闭。开启后，仅当存在您已采纳且允许 AI 可见的「个人偏好/长期规则」明确命中时才透明代答，否则原样交给您确认。
+                    默认关闭。开启后，仅当存在您已采纳且对 AI 可见的「个人偏好/长期规则」明确命中时才透明代答；项目工作线内的执行 BOT 提问则优先走各项目的「负责人现场代答」机制。
                   </div>
                 </div>
                 <button
@@ -660,35 +749,44 @@ export function SettingsPage(props: {
             </div>
           )}
 
-          {/* 4. Security Policies & Audit */}
+          {/* 4. 100% Natural Chinese Security Policies & Immutable Audit */}
           {group === "security" && (
             <>
               <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <strong style={{ fontSize: 14.5 }}>6 层策略实时试算器（含 Layer 5/6 外发人门与防伪造身份拦截）</strong>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  <select
-                    className="sf-select"
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <div>
+                    <strong style={{ fontSize: 14.5 }}>权限安全校验试算</strong>
+                    <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
+                      实时验证某个成员尝试执行某项操作时，6 层安全策略会放行还是拦截（含外发人工审批门与身份防伪造校验）。
+                    </div>
+                  </div>
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--sf-ink-2)", cursor: "pointer" }}>
+                    <input type="checkbox" checked={showTechIds} onChange={(e) => setShowTechIds(e.target.checked)} />
+                    显示底层技术编码
+                  </label>
+                </div>
+
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  <SfSelect
+                    ariaLabel="发起方身份类型"
                     value={testActorKind}
-                    onChange={(e) => setTestActorKind(e.target.value as "human" | "bot" | "worker" | "panel")}
-                  >
-                    <option value="bot">bot</option>
-                    <option value="worker">worker</option>
-                    <option value="panel">panel</option>
-                    <option value="human">human</option>
-                  </select>
+                    options={ACTOR_KIND_OPTIONS}
+                    onChange={setTestActorKind}
+                    style={{ minWidth: 145 }}
+                  />
                   <input
                     className="sf-input"
                     style={{ width: 150 }}
                     value={testActorId}
                     onChange={(e) => setTestActorId(e.target.value)}
-                    placeholder="调用方 ID"
+                    placeholder="成员名称或标识"
                   />
-                  <input
-                    className="sf-input"
-                    style={{ flex: 1, minWidth: 160 }}
+                  <SfSelect
+                    ariaLabel="要校验的操作权限"
                     value={testCap}
-                    onChange={(e) => setTestCap(e.target.value)}
-                    placeholder="能力（如 executor.outbound / project.read）"
+                    options={CAPABILITY_OPTIONS}
+                    onChange={setTestCap}
+                    style={{ flex: 1, minWidth: 210 }}
                   />
                   <button
                     type="button"
@@ -696,7 +794,7 @@ export function SettingsPage(props: {
                     disabled={busyKey === "evalPol"}
                     onClick={() => void evaluatePolicyTest()}
                   >
-                    立即校验
+                    立即试算
                   </button>
                 </div>
                 {testResult && (
@@ -705,40 +803,60 @@ export function SettingsPage(props: {
                       padding: "8px 12px",
                       borderRadius: 8,
                       background: testResult.allowed ? "var(--sf-ok-soft)" : "var(--sf-danger-soft)",
+                      border: `1px solid ${testResult.allowed ? "var(--sf-ok-border)" : "var(--sf-danger-border)"}`,
                       fontSize: 12.5,
                     }}
                   >
-                    <strong>{testResult.allowed ? "ALLOW 通过" : "DENY 拒绝"}</strong> · [{testResult.layer}] {testResult.reason}
+                    <strong>{testResult.allowed ? "允许放行" : "拦截拒绝"}</strong> ·{" "}
+                    {POLICY_LAYER_ZH[testResult.layer] ?? testResult.layer}：{testResult.reason}
                   </div>
                 )}
               </div>
 
               <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <strong style={{ fontSize: 14.5 }}>现役安全策略（{data?.policies.length ?? 0} 条）</strong>
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  <select
-                    className="sf-select"
+                <strong style={{ fontSize: 14.5 }}>现役权限授权规则（{data?.policies.length ?? 0} 条）</strong>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <SfSelect
+                    ariaLabel="授权对象类型"
                     value={polSubjectKind}
-                    onChange={(e) => setPolSubjectKind(e.target.value as "bot" | "worker" | "panel" | "plugin")}
-                  >
-                    <option value="bot">bot</option>
-                    <option value="worker">worker</option>
-                    <option value="panel">panel</option>
-                    <option value="plugin">plugin</option>
-                  </select>
-                  <input className="sf-input" style={{ width: 120 }} value={polSubjectId} onChange={(e) => setPolSubjectId(e.target.value)} placeholder="subjectId (*)" />
-                  <input className="sf-input" style={{ width: 150 }} value={polCap} onChange={(e) => setPolCap(e.target.value)} placeholder="capability" />
-                  <select className="sf-select" value={polEffect} onChange={(e) => setPolEffect(e.target.value as "allow" | "deny")}>
-                    <option value="allow">allow</option>
-                    <option value="deny">deny</option>
-                  </select>
-                  <input className="sf-input" style={{ flex: 1, minWidth: 120 }} value={polReason} onChange={(e) => setPolReason(e.target.value)} placeholder="原因说明" />
+                    options={SUBJECT_KIND_OPTIONS}
+                    onChange={setPolSubjectKind}
+                    style={{ minWidth: 138 }}
+                  />
+                  <input
+                    className="sf-input"
+                    style={{ width: 115 }}
+                    value={polSubjectId}
+                    onChange={(e) => setPolSubjectId(e.target.value)}
+                    placeholder="对象（* 表示全部）"
+                  />
+                  <SfSelect
+                    ariaLabel="操作权限"
+                    value={polCap}
+                    options={CAPABILITY_OPTIONS}
+                    onChange={setPolCap}
+                    style={{ minWidth: 195 }}
+                  />
+                  <SfSelect
+                    ariaLabel="允许或拒绝"
+                    value={polEffect}
+                    options={EFFECT_OPTIONS}
+                    onChange={setPolEffect}
+                    style={{ minWidth: 110 }}
+                  />
+                  <input
+                    className="sf-input"
+                    style={{ flex: 1, minWidth: 120 }}
+                    value={polReason}
+                    onChange={(e) => setPolReason(e.target.value)}
+                    placeholder="备注原因（方便日后核查）"
+                  />
                   <button type="button" className="sf-btn sf-btn-primary" disabled={busyKey === "addPol"} onClick={() => void addPolicy()}>
-                    添加策略
+                    添加规则
                   </button>
                 </div>
 
-                <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 260, overflowY: "auto" }}>
+                <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 240 }}>
                   {(data?.policies ?? []).map((p) => (
                     <div
                       key={p.policyId}
@@ -747,22 +865,32 @@ export function SettingsPage(props: {
                         justifyContent: "space-between",
                         alignItems: "center",
                         gap: 8,
-                        padding: "7px 10px",
+                        padding: "8px 10px",
                         borderRadius: 7,
                         background: "var(--sf-surface-subtle)",
+                        border: "1px solid var(--sf-border)",
                         opacity: p.revokedAt ? 0.55 : 1,
                         fontSize: 12.5,
                       }}
                     >
-                      <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                          <Badge tone={p.effect === "allow" ? "ok" : "danger"}>{p.effect}</Badge>
-                          <span className="sf-mono">{p.subjectKind}:{p.subjectId}</span>
-                          <span>→</span>
-                          <strong className="sf-mono">{p.capability}</strong>
-                          <span style={{ color: "var(--sf-ink-3)" }}>({p.scopeKind}/{p.scopeId})</span>
+                          <Badge tone={p.effect === "allow" ? "ok" : "danger"}>{EFFECT_ZH[p.effect] ?? p.effect}</Badge>
+                          <span>{labelSubject(p.subjectKind, p.subjectId)}</span>
+                          <span style={{ color: "var(--sf-ink-3)" }}>执行</span>
+                          <strong>{labelCapability(p.capability)}</strong>
+                          <span style={{ color: "var(--sf-ink-3)" }}>（{labelScope(p.scopeKind, p.scopeId)}）</span>
                         </div>
-                        {p.reason && <span style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>{p.reason}</span>}
+                        {p.reason && (
+                          <span style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+                            说明：{labelAuditReason(p.reason)}
+                          </span>
+                        )}
+                        {showTechIds && (
+                          <span className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>
+                            {p.subjectKind}:{p.subjectId} → {p.capability} ({p.scopeKind}/{p.scopeId})
+                          </span>
+                        )}
                       </div>
                       {p.revokedAt ? (
                         <Badge tone="neutral">已吊销</Badge>
@@ -782,9 +910,9 @@ export function SettingsPage(props: {
               </div>
 
               <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                <strong style={{ fontSize: 14.5 }}>最近不可变审计轨迹（{data?.audits.length ?? 0} 条）</strong>
-                <div style={{ display: "flex", flexDirection: "column", gap: 5, maxHeight: 220, overflowY: "auto" }}>
-                  {(data?.audits ?? []).slice(0, 20).map((a) => (
+                <strong style={{ fontSize: 14.5 }}>最近安全审计轨迹（不可篡改 · {data?.audits.length ?? 0} 条）</strong>
+                <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 5, maxHeight: 240 }}>
+                  {(data?.audits ?? []).slice(0, 30).map((a) => (
                     <div
                       key={a.auditId}
                       style={{
@@ -793,18 +921,23 @@ export function SettingsPage(props: {
                         alignItems: "center",
                         gap: 8,
                         fontSize: 12,
-                        padding: "5px 8px",
+                        padding: "6px 9px",
                         borderRadius: 6,
                         background: "var(--sf-surface-subtle)",
                       }}
                     >
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <Badge tone={a.decision === "allow" ? "ok" : "danger"}>{a.decision}</Badge>
-                        <span className="sf-mono">{a.actorKind}:{a.actorId}</span>
-                        <strong>{a.action}</strong>
-                        <span style={{ color: "var(--sf-ink-3)" }}>{a.reason}</span>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
+                        <Badge tone={a.decision === "allow" ? "ok" : "danger"}>{DECISION_ZH[a.decision] ?? a.decision}</Badge>
+                        <span>{labelSubject(a.actorKind, a.actorId)}</span>
+                        <strong>{labelCapability(a.action)}</strong>
+                        <span style={{ color: "var(--sf-ink-3)" }}>· {labelAuditReason(a.reason)}</span>
+                        {showTechIds && (
+                          <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                            [{a.actorKind}:{a.actorId} / {a.action}]
+                          </span>
+                        )}
                       </div>
-                      <span className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>
+                      <span className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)", whiteSpace: "nowrap", flexShrink: 0 }}>
                         {a.ts.slice(0, 19).replace("T", " ")}
                       </span>
                     </div>
@@ -821,9 +954,9 @@ export function SettingsPage(props: {
                 {(["control", "memory", "corpus"] as const).map((dbKey) => {
                   const info = props.health?.databases[dbKey];
                   const labelMap = {
-                    control: "控制库 control.sqlite",
-                    memory: "记忆库 memory.sqlite",
-                    corpus: "语料库 corpus.sqlite",
+                    control: "控制与治理库",
+                    memory: "记忆与知识库",
+                    corpus: "历史语料档案库",
                   };
                   return (
                     <div key={dbKey} className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -831,8 +964,9 @@ export function SettingsPage(props: {
                         <strong style={{ fontSize: 13.5 }}>{labelMap[dbKey]}</strong>
                         <Badge tone={info?.ok ? "ok" : "danger"}>{info?.ok ? "健康" : "异常"}</Badge>
                       </div>
-                      <div className="sf-mono" style={{ color: "var(--sf-ink-2)" }}>
-                        v{info?.version ?? "?"} · {info?.journalMode ?? "?"} · FK={info?.foreignKeys ? "ON" : "OFF"}
+                      <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
+                        架构版本 v{info?.version ?? "?"} · 并发模式 {info?.journalMode?.toUpperCase() ?? "?"} ·{" "}
+                        {info?.foreignKeys ? "外键约束已启用" : "外键未启用"}
                       </div>
                       <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>{info?.detail ?? "等待读取…"}</div>
                     </div>
@@ -843,7 +977,7 @@ export function SettingsPage(props: {
               <div className="sf-grid-2">
                 <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                    <strong style={{ fontSize: 14 }}>数据完整性与密码学核验</strong>
+                    <strong style={{ fontSize: 14 }}>数据完整性与防篡改核验</strong>
                     <button
                       type="button"
                       className="sf-btn sf-btn-primary"
@@ -855,9 +989,9 @@ export function SettingsPage(props: {
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13 }}>
                     <div>
-                      哈希口径双向量：{" "}
+                      内容哈希校准：{" "}
                       <Badge tone={props.doctor?.hashCaliber.ok ? "ok" : "danger"}>
-                        {props.doctor?.hashCaliber.ok ? "通过（content + body v1）" : "未通过"}
+                        {props.doctor?.hashCaliber.ok ? "全部一致通过" : "检测到偏差"}
                       </Badge>
                     </div>
                     <div>
@@ -869,20 +1003,20 @@ export function SettingsPage(props: {
                       </Badge>
                     </div>
                     <div>
-                      ETL 迁移回执：{" "}
+                      历史迁移回执：{" "}
                       <Badge tone={props.doctor?.etlReceiptPresent ? "ok" : "neutral"}>
-                        {props.doctor?.etlReceiptPresent ? "已归档 etl-receipt.json" : "新建数据目录"}
+                        {props.doctor?.etlReceiptPresent ? "已完整归档" : "全新数据目录"}
                       </Badge>
                     </div>
-                    <div className="sf-mono" style={{ color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
-                      数据目录：{props.health?.dataDir ?? "—"}
+                    <div className="sf-mono" style={{ color: "var(--sf-ink-3)", wordBreak: "break-all", fontSize: 11.5 }}>
+                      数据路径：{props.health?.dataDir ?? "—"}
                     </div>
                   </div>
                 </div>
 
                 <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                    <strong style={{ fontSize: 14 }}>三库在线热备份（sqlite.backup）</strong>
+                    <strong style={{ fontSize: 14 }}>三库在线热备份</strong>
                     <button
                       type="button"
                       className="sf-btn sf-btn-primary"
@@ -893,12 +1027,12 @@ export function SettingsPage(props: {
                     </button>
                   </div>
                   <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)" }}>
-                    不停机原子快照 `control / memory / corpus` 三库，并生成 SHA-256 校验清单。
+                    不停机原子快照三座数据库，并自动生成 SHA-256 完整性校验清单。
                   </div>
                   {(data?.backups ?? []).length === 0 ? (
                     <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>暂无历史热备份快照。</div>
                   ) : (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 150, overflowY: "auto" }}>
+                    <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 150 }}>
                       {data!.backups.slice(0, 6).map((b) => (
                         <div
                           key={b.backupId}
@@ -912,7 +1046,7 @@ export function SettingsPage(props: {
                             gap: 8,
                           }}
                         >
-                          <span className="sf-mono">{b.backupId}</span>
+                          <span>{b.createdAt.slice(0, 19).replace("T", " ")} 快照</span>
                           <span style={{ color: "var(--sf-ink-3)" }}>
                             {b.files.length} 库 · {formatBytes(b.files.reduce((s, f) => s + f.sizeBytes, 0))}
                           </span>
@@ -925,16 +1059,16 @@ export function SettingsPage(props: {
 
               <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <strong style={{ fontSize: 14 }}>DSH 0.3.0 宿主服务探测</strong>
+                  <strong style={{ fontSize: 14 }}>DSH 宿主能力连通状态</strong>
                   <Badge tone={props.health?.toolsProbe.state === "ok" ? "ok" : "warn"}>
-                    工具注册表：{props.health?.toolsProbe.state === "ok" ? `${props.health.toolsProbe.count} 个工具` : props.health?.toolsProbe.state ?? "—"}
+                    工具注册表：{props.health?.toolsProbe.state === "ok" ? `${props.health.toolsProbe.count} 个工具` : "独立预览模式"}
                   </Badge>
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                   {(props.health?.hostServices ?? []).map((svc) => (
                     <Badge key={svc.name} tone={svc.present ? "ok" : "neutral"}>
                       <StatusDot tone={svc.present ? "ok" : "neutral"} />
-                      <span>{svc.name}</span>
+                      <span>{HOST_SERVICE_ZH[svc.name] ?? svc.name}</span>
                     </Badge>
                   ))}
                 </div>

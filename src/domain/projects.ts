@@ -4,15 +4,123 @@
  */
 import type { TimelineMeasure } from "./timeline.ts";
 
+export interface ProjectRootView {
+  readonly rootId: string;
+  readonly projectId: string;
+  readonly streamId: string | null;
+  readonly streamName: string | null;
+  readonly path: string;
+  readonly label: string;
+  readonly addedBy: string;
+  readonly createdAt: string;
+}
+
+export interface ProjectKeyResultView {
+  readonly krId: string;
+  readonly projectId: string;
+  readonly streamId: string | null;
+  readonly streamName: string | null;
+  readonly title: string;
+  readonly acceptance: string;
+  readonly status: "pending" | "in_progress" | "at_risk" | "achieved";
+  readonly ownerBotId: string | null;
+  readonly ownerBotName: string | null;
+  readonly progressPct: number;
+  readonly updatedBy: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface QuestionOptionSpec {
+  readonly label: string;
+  readonly description?: string;
+}
+
+export interface QuestionItemSpec {
+  readonly id: string;
+  readonly question: string;
+  readonly header?: string;
+  readonly options?: readonly QuestionOptionSpec[];
+  readonly multiSelect?: boolean;
+}
+
+export interface QuestionAnswerItem {
+  readonly id: string;
+  readonly selected: readonly string[];
+  readonly custom?: string;
+}
+
+export type QuestionTicketStatus =
+  | "routed_to_leader"
+  | "escalated_to_pm"
+  | "awaiting_human"
+  | "answered"
+  | "aborted"
+  | "timed_out";
+
+export interface QuestionTicketView {
+  readonly ticketId: string;
+  readonly projectId: string | null;
+  readonly projectName: string | null;
+  readonly streamId: string | null;
+  readonly streamName: string | null;
+  readonly sourceSessionUid: string | null;
+  readonly sourceHostSessionId: string;
+  readonly sourceBotId: string | null;
+  readonly sourceBotName: string | null;
+  readonly leaderBotId: string | null;
+  readonly leaderBotName: string | null;
+  readonly leaderSessionUid: string | null;
+  readonly dshCallId: string | null;
+  readonly questions: readonly QuestionItemSpec[];
+  readonly status: QuestionTicketStatus;
+  readonly handledByKind: string | null;
+  readonly handledById: string | null;
+  readonly leaderContext: string;
+  readonly recommendation: string;
+  readonly answers: readonly QuestionAnswerItem[] | null;
+  readonly createdAt: string;
+  readonly resolvedAt: string | null;
+}
+
+export interface ProjectPatrolReport {
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly overallProgress: HonestProgress;
+  readonly streams: ReadonlyArray<{
+    readonly streamId: string;
+    readonly name: string;
+    readonly leaderBotName: string | null;
+    readonly weight: number | null;
+    readonly progress: HonestProgress;
+    readonly sessionCount: number;
+    readonly openTickets: number;
+    readonly alert: string | null;
+  }>;
+  readonly awaitingHumanTickets: number;
+  readonly routedLeaderTickets: number;
+  readonly keyResultsSummary: {
+    readonly total: number;
+    readonly achieved: number;
+    readonly atRisk: number;
+  };
+}
+
 export interface StreamView {
   readonly streamId: string;
   readonly projectId: string;
   readonly key: string;
   readonly name: string;
+  readonly description: string;
   readonly status: "active" | "archived";
+  readonly leaderBotId: string | null;
+  readonly leaderBotName: string | null;
+  readonly leaderSessionUid: string | null;
   readonly progressWeight: number | null;
   readonly weightUpdatedAt: string | null;
   readonly weightUpdatedBy: string | null;
+  readonly sessionCount: number;
+  readonly progress: HonestProgress;
   readonly createdAt: string;
 }
 
@@ -137,10 +245,15 @@ export interface ProjectSummaryView {
   readonly contentKind: "video" | "article" | null;
   readonly status: "active" | "paused" | "archived";
   readonly rootPath: string | null;
+  readonly roots: readonly ProjectRootView[];
   readonly defaultBotId: string | null;
+  readonly defaultBotName: string | null;
+  readonly leaderQuestionIntercept: boolean;
   readonly streamCount: number;
   readonly activeSessionCount: number;
   readonly docCount: number;
+  readonly keyResultCount: number;
+  readonly openHumanQuestions: number;
   readonly progress: HonestProgress;
   readonly updatedAt: string;
 }
@@ -151,6 +264,8 @@ export interface ProjectDetailView {
     readonly content: string;
     readonly versions: readonly DocRecordView[];
   }) | null;
+  readonly roots: readonly ProjectRootView[];
+  readonly keyResults: readonly ProjectKeyResultView[];
   readonly streams: readonly StreamView[];
   readonly docs: readonly DocRecordView[];
   readonly sessions: readonly SessionView[];
@@ -158,6 +273,8 @@ export interface ProjectDetailView {
   readonly presence: readonly PresenceView[];
   readonly scopeOverlaps: readonly ScopeOverlapWarning[];
   readonly rooms: readonly RoomView[];
+  readonly steeringRoom: RoomView | null;
+  readonly questionTickets: readonly QuestionTicketView[];
 }
 
 export interface DiffLine {
@@ -253,6 +370,121 @@ export function computeHonestProgress(
   const fraction = Math.max(0, Math.min(1, weightedSum / treeCount));
   const pct = Math.round(fraction * 100);
   if (doneLeaves === totalLeaves) {
+    return {
+      state: "done",
+      label: `100%（${doneLeaves}/${totalLeaves}）`,
+      fraction: 1,
+      totalLeaves,
+      doneLeaves,
+      activeLeaves,
+      blockedLeaves,
+    };
+  }
+  return {
+    state: "in_progress",
+    label: `${pct}%（${doneLeaves}/${totalLeaves}）`,
+    fraction,
+    totalLeaves,
+    doneLeaves,
+    activeLeaves,
+    blockedLeaves,
+  };
+}
+
+/**
+ * Auto-derives a clean internal key from any human-readable project/stream name
+ * so humans NEVER have to invent English machine keys.
+ */
+export function deriveProjectKey(name: string, suffixSeed?: string): string {
+  const ascii = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 28);
+  if (ascii.length >= 2) return ascii;
+  let hash = 2166136261;
+  const src = `${name.trim()}#${suffixSeed ?? ""}`;
+  for (let i = 0; i < src.length; i += 1) {
+    hash ^= src.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `p-${(hash >>> 0).toString(36).slice(0, 7)}`;
+}
+
+/**
+ * Matches a session `cwd` against multi-directory `sf_project_roots` using longest-prefix win.
+ * Returns BOTH `projectId` AND optional `streamId` when a directory is bound directly to a stream!
+ */
+export function matchProjectRootByCwd(
+  roots: ReadonlyArray<{ readonly projectId: string; readonly streamId?: string | null; readonly path: string | null }>,
+  cwd: string | null | undefined,
+): { readonly projectId: string; readonly streamId: string | null } | null {
+  if (!cwd || cwd.trim().length === 0) return null;
+  const normCwd = normalizePathString(cwd);
+  if (!normCwd) return null;
+
+  let best: { readonly projectId: string; readonly streamId: string | null } | null = null;
+  let bestLen = -1;
+  for (const r of roots) {
+    if (!r.path) continue;
+    const normRoot = normalizePathString(r.path);
+    if (!normRoot) continue;
+    const exact = normCwd === normRoot;
+    const child = normCwd.startsWith(normRoot.endsWith("/") ? normRoot : `${normRoot}/`);
+    if ((exact || child) && normRoot.length > bestLen) {
+      bestLen = normRoot.length;
+      best = { projectId: r.projectId, streamId: r.streamId ?? null };
+    }
+  }
+  return best;
+}
+
+/**
+ * Two-level Stream -> Project weighted progress rollup (strictly display/reporting).
+ * Each active stream rolls up its own sessions' timeline trees, then active streams combine
+ * via display weights (`progressWeight ?? 1`). Falls back to direct project timelines if
+ * streams have no assigned sessions yet; returns honest `— 尚未启动` if 0 active leaves.
+ */
+export function computeWeightedStreamProgress(
+  streams: ReadonlyArray<{
+    readonly status: "active" | "archived";
+    readonly progressWeight: number | null;
+    readonly progress: HonestProgress;
+  }>,
+  fallbackTimelines: ReadonlyArray<{ readonly metrics: TimelineMeasure | null }>,
+): HonestProgress {
+  const activeStreams = streams.filter((s) => s.status === "active");
+  const startedStreams = activeStreams.filter((s) => s.progress.state !== "not_started" && s.progress.fraction !== null);
+
+  if (startedStreams.length === 0) {
+    return computeHonestProgress(fallbackTimelines);
+  }
+
+  let totalWeight = 0;
+  let weightedFraction = 0;
+  let totalLeaves = 0;
+  let doneLeaves = 0;
+  let activeLeaves = 0;
+  let blockedLeaves = 0;
+
+  for (const s of activeStreams) {
+    const w = s.progressWeight !== null && s.progressWeight > 0 ? s.progressWeight : 1;
+    totalWeight += w;
+    weightedFraction += w * (s.progress.fraction ?? 0);
+    totalLeaves += s.progress.totalLeaves;
+    doneLeaves += s.progress.doneLeaves;
+    activeLeaves += s.progress.activeLeaves;
+    blockedLeaves += s.progress.blockedLeaves;
+  }
+
+  if (totalLeaves === 0 || totalWeight <= 0) {
+    return computeHonestProgress(fallbackTimelines);
+  }
+
+  const fraction = Math.max(0, Math.min(1, weightedFraction / totalWeight));
+  const pct = Math.round(fraction * 100);
+  if (doneLeaves === totalLeaves && activeStreams.every((s) => s.progress.state === "done")) {
     return {
       state: "done",
       label: `100%（${doneLeaves}/${totalLeaves}）`,

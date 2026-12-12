@@ -92,11 +92,59 @@ export class M3MemoryVaultStore {
 
   // ── Memory CRUD & Privacy Toggle ──────────────────────────────────────────
 
+  /**
+   * Dynamically resolves any scope reference (`project`, `bot`, `role`, `session`)
+   * into a human-readable Chinese display label directly from live database tables.
+   * ZERO hardcoded ID mappings!
+   */
+  private resolveScopeDisplayName(scopeKind: string, scopeId: string): string {
+    const cleanId = scopeId.trim();
+    if (!cleanId || cleanId === "default" || cleanId === "general" || cleanId === "global") {
+      return "全局通用";
+    }
+    if (scopeKind === "project") {
+      const r = this.controlDb
+        .prepare("SELECT name FROM sf_projects WHERE project_id = ? OR key = ? LIMIT 1")
+        .get(cleanId, cleanId);
+      if (r && String(r.name).trim()) return `项目 · ${String(r.name)}`;
+      return "项目 · 未归档项目";
+    }
+    if (scopeKind === "bot") {
+      const r = this.controlDb
+        .prepare("SELECT name FROM sf_bots WHERE bot_id = ? OR name = ? LIMIT 1")
+        .get(cleanId, cleanId);
+      if (r && String(r.name).trim()) return `BOT · ${String(r.name)}`;
+      return "BOT · 未命名成员";
+    }
+    if (scopeKind === "role") {
+      const fn = this.controlDb
+        .prepare("SELECT name FROM sf_functions WHERE slug = ? OR origin_role_key = ? OR function_id = ? LIMIT 1")
+        .get(cleanId, cleanId, cleanId);
+      if (fn && String(fn.name).trim()) return `职能 · ${String(fn.name)}`;
+      const bot = this.controlDb
+        .prepare("SELECT name FROM sf_bots WHERE role_key = ? OR bot_id = ? LIMIT 1")
+        .get(cleanId, cleanId);
+      if (bot && String(bot.name).trim()) return `职能 · ${String(bot.name)}`;
+      return `领域 · ${cleanId}`;
+    }
+    if (scopeKind === "session") {
+      const s = this.controlDb
+        .prepare("SELECT title FROM sf_sessions WHERE session_uid = ? OR session_id = ? LIMIT 1")
+        .get(cleanId, cleanId);
+      if (s && s.title && String(s.title).trim()) return `会话 · ${String(s.title)}`;
+      return "历史会话";
+    }
+    return cleanId;
+  }
+
   private mapMemoryRow(r: Record<string, unknown>): MemoryEntryView {
+    const scopeKind = String(r.scope_kind) as MemoryEntryView["scopeKind"];
+    const scopeId = String(r.scope_id);
     return {
       entryId: String(r.entry_id),
-      scopeKind: String(r.scope_kind) as MemoryEntryView["scopeKind"],
-      scopeId: String(r.scope_id),
+      scopeKind,
+      scopeId,
+      scopeDisplayName: this.resolveScopeDisplayName(scopeKind, scopeId),
       kind: String(r.kind) as MemoryEntryView["kind"],
       title: String(r.title),
       body: String(r.body),
@@ -332,13 +380,24 @@ export class M3MemoryVaultStore {
 
     for (const r of memRows) {
       if (!passesCoverageFilter(String(r.indexed_tokens), plan.coverageTerms, plan.minMatches)) continue;
+      const kindZh: Record<string, string> = {
+        fact: "事实",
+        rule: "规则",
+        lesson: "教训",
+        procedure: "流程",
+        episode: "片段",
+        identity: "身份",
+        artifact: "产物",
+        preference: "偏好",
+      };
+      const k = String(r.kind);
       memHits.push({
         source: "memory",
         authoritative: true,
         id: String(r.entry_id),
         title: String(r.title),
         snippet: makeSnippet(String(r.body)),
-        scopeLabel: `${String(r.scope_kind)}:${String(r.scope_id)} · ${String(r.kind)}`,
+        scopeLabel: `${this.resolveScopeDisplayName(String(r.scope_kind), String(r.scope_id))} · ${kindZh[k] ?? k}`,
         aiVisible: Number(r.ai_visible ?? 1) === 1,
         score: Math.abs(Number(r.rank ?? 0)),
         provenanceKind: "memory",
@@ -689,7 +748,7 @@ export class M3MemoryVaultStore {
       params.push(like, like);
     }
     const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
-    const limit = Math.max(1, Math.min(400, Math.floor(filter?.limit ?? 150)));
+    const limit = Math.max(1, Math.min(2000, Math.floor(filter?.limit ?? 500)));
     params.push(limit);
 
     const rows = this.memoryDb
@@ -706,17 +765,34 @@ export class M3MemoryVaultStore {
       )
       .all(...params);
 
-    return rows.map((r) => ({
-      docId: String(r.doc_id),
-      rootFingerprint: String(r.root_fingerprint),
-      relPath: String(r.rel_path),
-      title: String(r.title || r.rel_path),
-      currentVersion: Number(r.current_version),
-      presence: String(r.presence),
-      aiVisible: Number(r.ai_visible ?? 1) === 1,
-      brokenLinkCount: Number(r.broken_links ?? 0),
-      updatedAt: String(r.updated_at),
-    }));
+    const metaRows = this.controlDb
+      .prepare("SELECT doc_id, category, summary FROM sf_vault_doc_meta")
+      .all();
+    const metaMap = new Map<string, { readonly category: string; readonly summary: string }>();
+    for (const m of metaRows) {
+      metaMap.set(String(m.doc_id), {
+        category: String(m.category ?? ""),
+        summary: String(m.summary ?? ""),
+      });
+    }
+
+    return rows.map((r) => {
+      const docId = String(r.doc_id);
+      const meta = metaMap.get(docId);
+      return {
+        docId,
+        rootFingerprint: String(r.root_fingerprint),
+        relPath: String(r.rel_path),
+        title: String(r.title || r.rel_path),
+        currentVersion: Number(r.current_version),
+        presence: String(r.presence),
+        aiVisible: Number(r.ai_visible ?? 1) === 1,
+        brokenLinkCount: Number(r.broken_links ?? 0),
+        ...(meta && meta.category ? { category: meta.category } : {}),
+        ...(meta && meta.summary ? { analysisSummary: meta.summary } : {}),
+        updatedAt: String(r.updated_at),
+      };
+    });
   }
 
   getVaultDocDetail(docId: string): VaultDocDetailView | null {
@@ -761,6 +837,10 @@ export class M3MemoryVaultStore {
         lineNo: Number(b.line_no),
       }));
 
+    const meta = this.controlDb
+      .prepare("SELECT category, summary FROM sf_vault_doc_meta WHERE doc_id = ?")
+      .get(docId);
+
     return {
       docId: String(r.doc_id),
       rootFingerprint: String(r.root_fingerprint),
@@ -770,6 +850,8 @@ export class M3MemoryVaultStore {
       presence: String(r.presence),
       aiVisible: Number(r.ai_visible ?? 1) === 1,
       brokenLinkCount: outgoingLinks.filter((l) => l.resolution === "missing" || l.resolution === "ambiguous").length,
+      ...(meta && String(meta.category ?? "") ? { category: String(meta.category) } : {}),
+      ...(meta && String(meta.summary ?? "") ? { analysisSummary: String(meta.summary) } : {}),
       updatedAt: String(r.updated_at),
       body: ver ? String(ver.body) : "",
       frontmatter: ver ? parseJsonSafe<Record<string, unknown>>(ver.frontmatter_json, {}) : {},

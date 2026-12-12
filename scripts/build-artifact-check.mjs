@@ -50,6 +50,7 @@ check("lib/index.d.ts exists & non-empty", sizeOf(dtsPath) > 0, `size=${sizeOf(d
 
 const requiredMigrations = [
   "migrations/control/0001_v21_control.sql",
+  "migrations/control/0002_v22_project_governance.sql",
   "migrations/memory/0001_v21_memory.sql",
   "migrations/corpus/0001_v21_corpus.sql",
 ];

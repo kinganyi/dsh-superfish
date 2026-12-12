@@ -7,6 +7,7 @@ export interface MemoryEntryView {
   readonly entryId: string;
   readonly scopeKind: "project" | "role" | "bot" | "session";
   readonly scopeId: string;
+  readonly scopeDisplayName: string;
   readonly kind: "fact" | "rule" | "lesson" | "procedure" | "episode" | "identity" | "artifact" | "preference";
   readonly title: string;
   readonly body: string;
@@ -41,6 +42,8 @@ export interface VaultDocSummaryView {
   readonly presence: string;
   readonly aiVisible: boolean;
   readonly brokenLinkCount: number;
+  readonly category?: string;
+  readonly analysisSummary?: string;
   readonly updatedAt: string;
 }
 

@@ -22,8 +22,9 @@ import { SqliteStorage } from "../storage/sqlite-storage.ts";
 import { installAgentScopeGuards } from "./agent-scope-guard.ts";
 import { ExternalExecutorRunner } from "./external-executor-runner.ts";
 import { installL1ActionCards } from "./l1-action-cards.ts";
-import { installQuestionWaterfall } from "./question-waterfall.ts";
+import { installQuestionWaterfall, type QuestionRouterController } from "./question-waterfall.ts";
 import { installSuperfishSkillsProvider } from "./skills-provider.ts";
+import { installSteeringTools } from "./steering-tools.ts";
 import { safeService, type HostContextLike } from "./host-ctx.ts";
 import {
   createPanelRequestHandler,
@@ -58,7 +59,8 @@ export { parseVaultMarkdown, buildKvCacheSafePrompt } from "../domain/vault-push
 export { runBackgroundPreflight, buildHumanStoryCard, distillEditPreference, parseJudgeVerdict } from "../domain/decision-evolution.ts";
 export { AiTaskWorker } from "../app/ai-task-worker.ts";
 export { installL1ActionCards, SUPERFISH_DECISION_ACTION } from "./l1-action-cards.ts";
-export { installQuestionWaterfall } from "./question-waterfall.ts";
+export { installQuestionWaterfall, QuestionRouterController } from "./question-waterfall.ts";
+export { installSteeringTools } from "./steering-tools.ts";
 export { ExternalExecutorRunner } from "./external-executor-runner.ts";
 export { evaluateSixLayerPolicy, validateExecutorCommand, HUMAN_GATED_CAPABILITIES } from "../domain/executors-policy.ts";
 export { FLAGSHIP_PM_FUNCTION_PACKAGE, DEFAULT_EXECUTOR_SEEDS } from "../domain/flagship-preset.ts";
@@ -100,6 +102,7 @@ export interface SuperfishRuntimeHandle {
   readonly sessionRuntime: SessionRuntime;
   readonly aiWorker: AiTaskWorker;
   readonly executorRunner: ExternalExecutorRunner;
+  readonly questionRouter: QuestionRouterController;
   readonly panelHandler: ReturnType<typeof createPanelRequestHandler>;
   dispose(): void;
 }
@@ -151,7 +154,8 @@ function bootRuntime(
   const disposeAgentGuards = installAgentScopeGuards({ ctx, engine: runtimeEngine });
   const disposeSkills = installSuperfishSkillsProvider({ ctx, engine: runtimeEngine, outbox });
   const disposeActionCards = installL1ActionCards({ ctx, engine: panelEngine, outbox });
-  const disposeQuestionWaterfall = installQuestionWaterfall({ ctx, engine: runtimeEngine });
+  const questionRouter = installQuestionWaterfall({ ctx, engine: runtimeEngine });
+  const disposeSteeringTools = installSteeringTools({ ctx, engine, questionRouter });
   const disposeWorkerPoll = config.aiWorkerEnabled === true && llmSvc
     ? aiWorker.startPolling(15_000)
     : () => {};
@@ -163,6 +167,7 @@ function bootRuntime(
     outbox,
     triggerWorkerTick: () => aiWorker.tick(),
     executorRunner,
+    questionRouter,
   };
   const disposeRoutes = installPanelRoutes(routeDeps);
   const panelHandler = createPanelRequestHandler(routeDeps);
@@ -174,7 +179,8 @@ function bootRuntime(
     try { disposeRoutes(); } catch { /* ignore */ }
     try { disposeWorkerPoll(); } catch { /* ignore */ }
     try { aiWorker.dispose(); } catch { /* ignore */ }
-    try { disposeQuestionWaterfall(); } catch { /* ignore */ }
+    try { disposeSteeringTools(); } catch { /* ignore */ }
+    try { questionRouter.dispose(); } catch { /* ignore */ }
     try { disposeActionCards(); } catch { /* ignore */ }
     try { disposeSkills(); } catch { /* ignore */ }
     try { disposeAgentGuards(); } catch { /* ignore */ }
@@ -189,7 +195,7 @@ function bootRuntime(
     }, "dsh-superfish:runtime");
   }
 
-  return { dataDir, engine, outbox, sessionRuntime, aiWorker, executorRunner, panelHandler, dispose };
+  return { dataDir, engine, outbox, sessionRuntime, aiWorker, executorRunner, questionRouter, panelHandler, dispose };
 }
 
 /**

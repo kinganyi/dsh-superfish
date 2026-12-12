@@ -17,6 +17,8 @@ import { tokenize } from "./search-provenance.ts";
 
 export const MAX_PROPOSAL_BODY_BYTES = 32_768;
 
+export type ProposalRiskTier = "low" | "medium" | "high";
+
 export interface PreflightCheckSummary {
   readonly passed: boolean;
   readonly structureOk: boolean;
@@ -27,12 +29,14 @@ export interface PreflightCheckSummary {
   readonly replayPassedCases: number;
   readonly replayFailedTitles: readonly string[];
   readonly coldStart: boolean;
+  readonly rateLimited?: boolean;
   readonly blockingReason: string | null;
 }
 
 export interface HumanStoryCard {
   readonly headline: string;
   readonly originStory: string;
+  readonly evidenceBasis: string;
   readonly proposedTitle: string;
   readonly proposedBody: string;
   readonly impactSummary: string;
@@ -46,6 +50,7 @@ export interface DecisionProposalView {
   readonly proposalId: string;
   readonly scopeId: string;
   readonly kind: "rule" | "lesson" | "procedure" | "preference";
+  readonly riskTier: ProposalRiskTier;
   readonly title: string;
   readonly body: string;
   readonly status: "proposed" | "admitted" | "rejected" | "published" | "withdrawn";
@@ -60,6 +65,42 @@ export interface DecisionProposalView {
   readonly proposedAt: string;
   readonly decidedBy: string | null;
   readonly decidedAt: string | null;
+}
+
+export interface PendingApprovalCardView {
+  readonly approvalId: string;
+  readonly subjectKind: string;
+  readonly subjectId: string;
+  readonly headline: string;
+  readonly requestedBy: string;
+  readonly requestedAt: string;
+  readonly note: string;
+}
+
+export interface AnalysisBatchView {
+  readonly batchId: string;
+  readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
+  readonly stage: number;
+  readonly cursorStart: number;
+  readonly cursorEnd: number;
+  readonly itemCount: number;
+  readonly status: "queued" | "running" | "done" | "failed";
+  readonly keptCount: number;
+  readonly junkCount: number;
+  readonly proposalsCreated: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface AnalysisOverviewView {
+  readonly vaultTotalDocs: number;
+  readonly vaultAnalyzedDocs: number;
+  readonly corpusTotalSegments: number;
+  readonly corpusTriagedSegments: number;
+  readonly corpusHighValueSegments: number;
+  readonly corpusJunkSegments: number;
+  readonly analystSessionsExcluded: number;
+  readonly recentBatches: readonly AnalysisBatchView[];
 }
 
 export interface HumanSignalView {
@@ -87,8 +128,17 @@ export interface EvolutionMetrics {
 export interface EvolutionInboxView {
   readonly ready: readonly DecisionProposalView[];
   readonly brewing: readonly DecisionProposalView[];
+  readonly highRiskApprovals: readonly PendingApprovalCardView[];
   readonly metrics: EvolutionMetrics;
   readonly recentSignals: readonly HumanSignalView[];
+  readonly analysisOverview: AnalysisOverviewView;
+  readonly maxReadyPerScope: number;
+}
+
+export function classifyProposalRiskTier(kind: string): ProposalRiskTier {
+  if (kind === "procedure") return "medium";
+  if (kind === "rule") return "medium";
+  return "low";
 }
 
 export interface ReplayCaseInput {
@@ -216,9 +266,18 @@ export function buildHumanStoryCard(params: {
     }
   }
 
+  const evidenceBasis = params.proposedBy.startsWith("human:")
+    ? "依据：由您本人直接录入，并已通过格式与冲突核查。"
+    : params.proposedBy.startsWith("analysis:")
+      ? `依据：由后台分析批次（${params.proposedBy.slice(9)}）从真实文档/语料片段中提取并附带溯源指针。`
+      : params.proposedBy.startsWith("worker")
+        ? "依据：后台复盘对比近期实战记录后提炼，点击右上角「查看来龙去脉」可核查完整上下游证据。"
+        : "依据：由系统协作沉淀并经过历史案例回归核对。";
+
   return {
     headline: params.title,
     originStory,
+    evidenceBasis,
     proposedTitle: params.title,
     proposedBody: params.body,
     impactSummary,
@@ -230,12 +289,18 @@ export function buildHumanStoryCard(params: {
 }
 
 /**
- * Distills a concise preference/calibration summary from a human Edit-then-Adopt diff.
+ * Pure factual Edit-then-Adopt diff capture (ZERO AI-fabricated abstract generalization!).
+ * Preserves verbatim original vs edited excerpts and objective line/character change counts.
  */
 export function distillEditPreference(originalBody: string, editedBody: string): {
   readonly changed: boolean;
+  readonly changedLines: number;
+  readonly addedChars: number;
+  readonly removedChars: number;
   readonly addedLines: readonly string[];
   readonly removedLines: readonly string[];
+  readonly originalExcerpt: string;
+  readonly editedExcerpt: string;
   readonly distilledExpected: string;
   readonly distilledAvoid: string;
 } {
@@ -243,12 +308,23 @@ export function distillEditPreference(originalBody: string, editedBody: string):
   const addedLines = diff.filter((d) => d.kind === "add" && d.text.trim().length > 0).map((d) => d.text.trim());
   const removedLines = diff.filter((d) => d.kind === "remove" && d.text.trim().length > 0).map((d) => d.text.trim());
   const changed = addedLines.length > 0 || removedLines.length > 0;
+  const changedLines = Math.max(addedLines.length, removedLines.length);
+  const addedChars = addedLines.reduce((sum, l) => sum + l.length, 0);
+  const removedChars = removedLines.reduce((sum, l) => sum + l.length, 0);
+  const originalExcerpt = originalBody.trim().slice(0, 600);
+  const editedExcerpt = editedBody.trim().slice(0, 600);
   return {
     changed,
+    changedLines,
+    addedChars,
+    removedChars,
     addedLines,
     removedLines,
-    distilledExpected: addedLines.slice(0, 3).join("；") || "沿用用户修订后的表述口径",
-    distilledAvoid: removedLines.slice(0, 3).join("；"),
+    originalExcerpt,
+    editedExcerpt,
+    // Strictly factual verbatim comparison — NEVER invent synthetic rules on behalf of the human!
+    distilledExpected: `【人类定稿原文】${editedExcerpt}`,
+    distilledAvoid: `【修订前原稿】${originalExcerpt}`,
   };
 }
 

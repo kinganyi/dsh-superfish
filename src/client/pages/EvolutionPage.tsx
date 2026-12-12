@@ -1,21 +1,28 @@
 /**
- * `进化` Tab — Superhuman-style Focused DecisionHub & Self-Evolution Feed.
+ * SuperFish v2.2 `进化` Tab — Focused DecisionHub, Risk-Tiered Queues & Resumable Analysis Engine.
  *
- * Product Design Laws:
- *  - Ready-Only Human Inbox: only proposals that passed silent background preflight & replay appear here.
- *  - 100% Plain Natural Chinese Story Cards: zero table names, zero gate codes, zero DB jargon.
- *  - Honest Cold-Start Disclosure: clearly highlights brand-new domains with 0 historical cases.
- *  - Zero-Jump Inline Edit-then-Adopt: every edit diff, rejection reason, and snooze feeds `HumanSignalBus`.
- *  - Full Keyboard Flow: J/K navigate, E edit, Cmd/Ctrl+Enter adopt, R reject, S snooze, O provenance.
+ * v2.2 Governance Upgrades:
+ *  - Zero native `<select>` (100% `<SfSelect>`).
+ *  - 3 Risk-Tiered Queues:
+ *      1. 高风险独立确认 (`sf_approvals` outbound / irreversible — NEVER batchable)
+ *      2. 中风险 (`procedure` / `rule`)
+ *      3. 低风险 (`lesson` / `preference`)
+ *  - Soft Rate-Limiting disclosure (`每领域同屏待拍板上限 N 条，防橡皮图章疲劳`).
+ *  - Pure Factual Edit-then-Adopt counter (`保存修订并采纳（已改 N 处）`) — zero AI fabrication!
+ *  - Explicit `evidenceBasis` ("为什么 AI 会这么判断？") on every Story Card.
+ *  - Folded「后台酝酿与分析引擎」Drawer housing both「知识库分析组」and「历史语料分析组」
+ *    with resumable batch pulling and automatic recursion guard status!
  */
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
   type AiTaskDto,
+  type AnalysisBatchDto,
   type DecisionProposalDto,
   type EvolutionInboxDto,
 } from "../api.ts";
 import { Badge, ErrorBanner, MetricCard, SectionHeader } from "../components/Primitives.tsx";
+import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
 
 const KIND_LABELS: Readonly<Record<string, string>> = {
   rule: "长期规则",
@@ -24,12 +31,31 @@ const KIND_LABELS: Readonly<Record<string, string>> = {
   preference: "个人偏好",
 };
 
+const KIND_OPTIONS: readonly SfSelectOption<"rule" | "lesson" | "procedure" | "preference">[] = [
+  { value: "lesson", label: "实战教训（低风险）" },
+  { value: "preference", label: "个人偏好（低风险）" },
+  { value: "rule", label: "长期规则（中风险）" },
+  { value: "procedure", label: "标准流程（中风险）" },
+];
+
+const RISK_META: Readonly<Record<string, { readonly label: string; readonly tone: "neutral" | "warn" | "danger" }>> = {
+  low: { label: "低风险 · 经验/偏好", tone: "neutral" },
+  medium: { label: "中风险 · 规则/流程", tone: "warn" },
+  high: { label: "高风险 · 独立确认", tone: "danger" },
+};
+
 const SIGNAL_KIND_LABELS: Readonly<Record<string, string>> = {
-  edit_diff: "编辑偏好校准",
-  reject_reason: "反例沉淀与降权",
+  edit_diff: "改后定稿留档",
+  reject_reason: "拒绝/卸载负反馈",
   snooze: "注意力降温",
   case_tag: "对话案例标注",
-  outcome_ack: "实战效果反馈",
+  outcome_ack: "采纳确认",
+};
+
+const ANALYSIS_GROUP_ZH: Readonly<Record<string, string>> = {
+  vault_analysis: "知识库分析组",
+  corpus_triage: "语料一阶粗筛",
+  corpus_distill: "语料二阶深炼",
 };
 
 const REJECT_PRESETS = [
@@ -38,6 +64,17 @@ const REJECT_PRESETS = [
   "仅属一次性个案，不适合固化为长期经验",
   "与现有经验重复或已过时",
 ];
+
+function countChangedUnits(origTitle: string, origBody: string, nextTitle: string, nextBody: string): number {
+  let count = origTitle.trim() !== nextTitle.trim() ? 1 : 0;
+  const a = origBody.replace(/\r\n/g, "\n").split("\n");
+  const b = nextBody.replace(/\r\n/g, "\n").split("\n");
+  const maxLen = Math.max(a.length, b.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    if ((a[i] ?? "").trim() !== (b[i] ?? "").trim()) count += 1;
+  }
+  return count;
+}
 
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -55,7 +92,8 @@ export function EvolutionPage(props: {
   const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Focused card & inline interaction state
+  // Risk filter & focus
+  const [riskFilter, setRiskFilter] = useState<"all" | "medium" | "low">("all");
   const [focusIdx, setFocusIdx] = useState(0);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editTitle, setEditTitle] = useState("");
@@ -64,7 +102,7 @@ export function EvolutionPage(props: {
   const [rejectReason, setRejectReason] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
 
-  // Folded drawers (background brewing stays tucked away unless opened)
+  // Folded drawers
   const [showBrewing, setShowBrewing] = useState(false);
   const [showSignals, setShowSignals] = useState(false);
   const [showComposer, setShowComposer] = useState(false);
@@ -73,6 +111,10 @@ export function EvolutionPage(props: {
   const [newTitle, setNewTitle] = useState("");
   const [newBody, setNewBody] = useState("");
   const [ticking, setTicking] = useState(false);
+  const [lastPulledBatch, setLastPulledBatch] = useState<{
+    readonly batch: AnalysisBatchDto;
+    readonly items: ReadonlyArray<Record<string, unknown>>;
+  } | null>(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -100,8 +142,15 @@ export function EvolutionPage(props: {
     void loadAll();
   }, [loadAll]);
 
-  const readyList = inbox?.ready ?? [];
+  const readyList = useMemo(() => {
+    const all = inbox?.ready ?? [];
+    if (riskFilter === "all") return all;
+    return all.filter((p) => p.riskTier === riskFilter);
+  }, [inbox?.ready, riskFilter]);
+
   const brewingList = inbox?.brewing ?? [];
+  const highRiskApprovals = inbox?.highRiskApprovals ?? [];
+  const analysis = inbox?.analysisOverview;
   const focused: DecisionProposalDto | undefined = readyList[focusIdx];
 
   const startEdit = useCallback((p: DecisionProposalDto) => {
@@ -136,8 +185,8 @@ export function EvolutionPage(props: {
       setRejectingId(null);
       setNotice(
         res.data.wasEdited
-          ? "已按您的修订版本采纳上线，系统同时静默记住您的表述偏好，未来同类建议会更贴合您的口径。"
-          : "已采纳上线，后续相关工作会自动参考这条经验。",
+          ? "已按您的修订版采纳上线，原稿与定稿差异已客观留档，绝不擅自脑补泛化规则。"
+          : "已采纳上线，后续相关协作会自动参考这条经验。",
       );
       await loadAll();
       props.onOverviewChanged?.();
@@ -164,7 +213,7 @@ export function EvolutionPage(props: {
       }
       setRejectingId(null);
       setRejectReason("");
-      setNotice("已拒绝，您的原因已静默沉淀为反例并调低同类提醒频率，避免重复打扰。");
+      setNotice("已拒绝，您的原因已静默沉淀为反例并调低同类提醒频率。");
       await loadAll();
       props.onOverviewChanged?.();
     },
@@ -200,6 +249,50 @@ export function EvolutionPage(props: {
     [loadAll],
   );
 
+  const decideHighRisk = async (approvalId: string, decision: "approved" | "rejected"): Promise<void> => {
+    setBusyId(approvalId);
+    const res = await fetchSuperfish(`/approvals/${encodeURIComponent(approvalId)}/decide`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ decision, actor: "owner" }),
+    });
+    setBusyId(null);
+    if (!res.ok) {
+      setError({ code: res.code, message: res.message });
+      return;
+    }
+    setNotice(decision === "approved" ? "高风险操作已由您独立确认放行并记入不可变审计。" : "已驳回该高风险操作请求。");
+    await loadAll();
+    props.onOverviewChanged?.();
+  };
+
+  const pullAnalysisBatch = async (
+    groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill",
+    batchSize: number,
+  ): Promise<void> => {
+    setBusyId(`pull:${groupKind}`);
+    const res = await fetchSuperfish<{
+      readonly batch: AnalysisBatchDto;
+      readonly items: ReadonlyArray<Record<string, unknown>>;
+    }>("/analysis/batches/pull", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ groupKind, batchSize }),
+    });
+    setBusyId(null);
+    if (!res.ok) {
+      setError({ code: res.code, message: res.message });
+      return;
+    }
+    setLastPulledBatch(res.data);
+    setNotice(
+      res.data.items.length > 0
+        ? `已为「${ANALYSIS_GROUP_ZH[groupKind]}」拉取新批次（共 ${res.data.items.length} 条只读样本，可断点续跑）。`
+        : `「${ANALYSIS_GROUP_ZH[groupKind]}」当前没有待处理的未扫描样本。`,
+    );
+    await loadAll();
+  };
+
   const preflightBrewing = useCallback(
     async (proposalId: string) => {
       setBusyId(proposalId);
@@ -215,8 +308,8 @@ export function EvolutionPage(props: {
       }
       setNotice(
         res.data.readyState === "ready"
-          ? `「${res.data.title}」已通过后台预检与对照，现已进入上方待您拍板队列！`
-          : `「${res.data.title}」暂未通过预检：${res.data.preflight?.blockingReason ?? "仍需后台整理"}`,
+          ? `「${res.data.title}」已通过后台预检并进入待拍板队列。`
+          : `「${res.data.title}」暂留后台：${res.data.preflight?.blockingReason ?? "等待整理"}`,
       );
       await loadAll();
       props.onOverviewChanged?.();
@@ -250,8 +343,8 @@ export function EvolutionPage(props: {
     setShowComposer(false);
     setNotice(
       res.data.readyState === "ready"
-        ? `已提交并通过后台自动预检，「${res.data.title}」已就绪，可直接拍板采纳。`
-        : `已提交至后台酝酿区：${res.data.preflight?.blockingReason ?? "等待后台完成预检"}`,
+        ? `已提交并通过后台自动预检，「${res.data.title}」已就绪。`
+        : `已进入后台酝酿区：${res.data.preflight?.blockingReason ?? "等待预检或限流排队"}`,
     );
     await loadAll();
     props.onOverviewChanged?.();
@@ -268,7 +361,7 @@ export function EvolutionPage(props: {
       setNotice(
         res.data.status === "idle"
           ? "后台复盘队列当前空闲，暂无待处理任务。"
-          : `后台复盘已执行一步（状态：${res.data.status}${res.data.reason ? ` · ${res.data.reason}` : ""}）。`,
+          : `后台复盘已执行一步（${res.data.status}${res.data.reason ? ` · ${res.data.reason}` : ""}）。`,
       );
       await loadAll();
     }
@@ -319,29 +412,25 @@ export function EvolutionPage(props: {
   const metrics = inbox?.metrics;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       <SectionHeader
         title="进化"
-        subtitle="所有冲突核查与历史案例对照均已在后台静默完成；这里只留下真正需要您拍板的故事卡，且您的每次修订、拒绝与暂缓都会持续反哺系统。"
+        subtitle={`所有前置冲突核查与历史案例回放均已在后台自动完成；每领域同屏限流 ${inbox?.maxReadyPerScope ?? 3} 条，避免积压疲劳，且您的每次修订与拒绝都会客观沉淀。`}
         actions={
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className="sf-btn"
-              onClick={() => setShowComposer((v) => !v)}
-            >
+            <button type="button" className="sf-btn" onClick={() => setShowComposer((v) => !v)}>
               {showComposer ? "收起录入" : "+ 手动沉淀经验"}
             </button>
             <button
               type="button"
-              className="sf-btn"
+              className={`sf-btn ${showBrewing ? "sf-btn-primary" : ""}`}
               onClick={() => setShowBrewing((v) => !v)}
             >
-              后台酝酿区 ({brewingList.length})
+              后台酝酿与分析组 ({brewingList.length})
             </button>
             <button
               type="button"
-              className="sf-btn"
+              className={`sf-btn ${showSignals ? "sf-btn-primary" : ""}`}
               onClick={() => setShowSignals((v) => !v)}
             >
               进化信号 ({inbox?.recentSignals.length ?? 0})
@@ -350,18 +439,13 @@ export function EvolutionPage(props: {
         }
       />
 
-      {error && (
-        <ErrorBanner
-          code={error.code}
-          message={error.message}
-          onRetry={() => void loadAll()}
-        />
-      )}
+      {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void loadAll()} />}
 
       {notice && (
         <div
           className="sf-card"
           style={{
+            padding: "9px 13px",
             borderColor: "var(--sf-ok)",
             background: "var(--sf-ok-soft)",
             color: "var(--sf-ink)",
@@ -373,37 +457,31 @@ export function EvolutionPage(props: {
           }}
         >
           <span>{notice}</span>
-          <button type="button" className="sf-btn" onClick={() => setNotice(null)}>
-            知道了
-          </button>
+          <button type="button" className="sf-btn" onClick={() => setNotice(null)}>知道了</button>
         </div>
       )}
 
-      {/* Optional manual proposal composer */}
+      {/* Optional manual proposal composer (uses <SfSelect>!) */}
       {showComposer && (
         <div
           className="sf-card"
-          style={{ maxWidth: 760, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 10 }}
+          style={{ maxWidth: 780, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 10 }}
         >
-          <strong style={{ fontSize: 14 }}>沉淀一条新规则 / 经验（提交后自动执行后台预检与历史对照）</strong>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <select
-              className="sf-input"
-              style={{ width: 140 }}
+          <strong style={{ fontSize: 14 }}>手动沉淀新经验（提交后自动执行冲突检查与历史案例对照）</strong>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <SfSelect
+              ariaLabel="经验类型"
               value={newKind}
-              onChange={(e) => setNewKind(e.target.value as "rule" | "lesson" | "procedure" | "preference")}
-            >
-              <option value="lesson">实战教训</option>
-              <option value="rule">长期规则</option>
-              <option value="procedure">标准流程</option>
-              <option value="preference">个人偏好</option>
-            </select>
+              options={KIND_OPTIONS}
+              onChange={setNewKind}
+              style={{ minWidth: 185 }}
+            />
             <input
               className="sf-input"
               style={{ flex: 1, minWidth: 160 }}
               value={newScope}
               onChange={(e) => setNewScope(e.target.value)}
-              placeholder="适用领域或职能标识（如 general / coding / superfish）"
+              placeholder="适用领域或职能名称（默认通用）"
             />
           </div>
           <input
@@ -413,16 +491,14 @@ export function EvolutionPage(props: {
             placeholder="一句话标题（如：发布前必须执行全量双运行时验证）"
           />
           <textarea
-            className="sf-input"
+            className="sf-textarea"
             rows={4}
             value={newBody}
             onChange={(e) => setNewBody(e.target.value)}
-            placeholder="用自然语言说明具体做法、适用场景或希望系统避开的坑…"
+            placeholder="用自然语言说明具体做法、边界或希望系统避开的坑…"
           />
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-            <button type="button" className="sf-btn" onClick={() => setShowComposer(false)}>
-              取消
-            </button>
+            <button type="button" className="sf-btn" onClick={() => setShowComposer(false)}>取消</button>
             <button
               type="button"
               className="sf-btn sf-btn-primary"
@@ -435,21 +511,96 @@ export function EvolutionPage(props: {
         </div>
       )}
 
-      {/* Main Single-Column Ready-Only Story Card Stream */}
-      <div style={{ maxWidth: 760, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 14 }}>
-        {readyList.length > 0 && (
-          <div
+      {/* Main Single-Column Risk-Tiered Decision Stream */}
+      <div style={{ maxWidth: 780, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 12 }}>
+        {/* Tier 1: High-Risk Standalone Approvals (NEVER Batchable) */}
+        {highRiskApprovals.length > 0 && (
+          <section
+            className="sf-card"
             style={{
+              borderColor: "var(--sf-danger-border)",
+              background: "var(--sf-danger-soft)",
               display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              fontSize: 12,
-              color: "var(--sf-ink-3)",
-              padding: "0 4px",
+              flexDirection: "column",
+              gap: 10,
             }}
           >
-            <span>当前共 {readyList.length} 条已就绪待拍板（第 {focusIdx + 1} 条已聚焦）</span>
-            <span className="sf-mono">J/K 切换 · E 编辑 · ⌘↵ 采纳 · R 拒绝 · S 暂缓 · O 溯源</span>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <strong style={{ fontSize: 14, color: "var(--sf-danger)" }}>
+                高风险 · 需逐条独立确认（{highRiskApprovals.length} 条 · 禁止批量通过）
+              </strong>
+              <Badge tone="danger">外发 / 不可逆动作</Badge>
+            </div>
+            {highRiskApprovals.map((ap) => (
+              <div
+                key={ap.approvalId}
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: 8,
+                  background: "var(--sf-surface)",
+                  border: "1px solid var(--sf-danger-border)",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 10,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontWeight: 600, fontSize: 13.5 }}>{ap.headline}</div>
+                  <div style={{ fontSize: 12, color: "var(--sf-ink-3)", marginTop: 2 }}>
+                    发起方：{ap.requestedBy} · {ap.requestedAt.slice(0, 16).replace("T", " ")}
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="sf-btn sf-btn-danger"
+                    disabled={busyId === ap.approvalId}
+                    onClick={() => void decideHighRisk(ap.approvalId, "rejected")}
+                  >
+                    驳回
+                  </button>
+                  <button
+                    type="button"
+                    className="sf-btn sf-btn-primary"
+                    disabled={busyId === ap.approvalId}
+                    onClick={() => void decideHighRisk(ap.approvalId, "approved")}
+                  >
+                    逐条确认放行
+                  </button>
+                </div>
+              </div>
+            ))}
+          </section>
+        )}
+
+        {/* Risk Filter Bar + Keyboard Hints */}
+        {(inbox?.ready.length ?? 0) > 0 && (
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <div className="sf-subtabs">
+              {(["all", "medium", "low"] as const).map((tier) => (
+                <button
+                  key={tier}
+                  type="button"
+                  className="sf-subtab"
+                  data-active={riskFilter === tier}
+                  onClick={() => {
+                    setRiskFilter(tier);
+                    setFocusIdx(0);
+                  }}
+                >
+                  {tier === "all"
+                    ? `全部就绪 (${inbox?.ready.length ?? 0})`
+                    : tier === "medium"
+                      ? `中风险 · 规则/流程 (${inbox?.ready.filter((x) => x.riskTier === "medium").length ?? 0})`
+                      : `低风险 · 经验/偏好 (${inbox?.ready.filter((x) => x.riskTier === "low").length ?? 0})`}
+                </button>
+              ))}
+            </div>
+            <span className="sf-mono" style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+              J/K 切换 · E 编辑 · ⌘↵ 采纳 · R 拒绝 · S 暂缓 · O 溯源
+            </span>
           </div>
         )}
 
@@ -461,27 +612,27 @@ export function EvolutionPage(props: {
           <div
             className="sf-card"
             style={{
-              padding: "32px 24px",
+              padding: "28px 24px",
               display: "flex",
               flexDirection: "column",
               alignItems: "center",
-              gap: 14,
+              gap: 12,
               textAlign: "center",
             }}
           >
             <Badge tone="ok">全部就绪决策已清空</Badge>
-            <div style={{ fontSize: 17, fontWeight: 600, color: "var(--sf-ink)" }}>
+            <div style={{ fontSize: 16.5, fontWeight: 600, color: "var(--sf-ink)" }}>
               此刻没有需要您操心的事项
             </div>
-            <div style={{ fontSize: 13, color: "var(--sf-ink-2)", maxWidth: 520, lineHeight: 1.6 }}>
-              系统会在后台持续复盘协作记录、排查冲突与对照历史案例；只有准备充分、仅缺您拍板的新经验，才会以自然语言故事卡出现在这里。
-              {brewingList.length > 0 && `（当前另有 ${brewingList.length} 条在后台酝酿区，可点击上方「后台酝酿区」查看或触发预检。）`}
+            <div style={{ fontSize: 13, color: "var(--sf-ink-2)", maxWidth: 540, lineHeight: 1.6 }}>
+              后台复盘与知识/语料分析组会在不影响您的前提下整理经验、排查冲突并对照历史案例；只有准备充分、仅缺您拍板的内容才会出现在这里。
+              {brewingList.length > 0 && `（当前另有 ${brewingList.length} 条在后台酝酿区。）`}
             </div>
-            <div className="sf-grid-4" style={{ width: "100%", marginTop: 6, textAlign: "left" }}>
+            <div className="sf-grid-4" style={{ width: "100%", marginTop: 4, textAlign: "left" }}>
               <MetricCard label="累计采纳" value={metrics?.adoptedTotal ?? 0} tone="ok" hint="已正式生效的经验" />
-              <MetricCard label="修订后采纳" value={metrics?.editAdoptedTotal ?? 0} tone="accent" hint="直接对齐了您的表述偏好" />
+              <MetricCard label="改后采纳" value={metrics?.editAdoptedTotal ?? 0} tone="accent" hint="客观留档原稿与定稿" />
               <MetricCard label="已拒绝" value={metrics?.rejectedTotal ?? 0} hint="已转为反例并降权" />
-              <MetricCard label="已沉淀进化信号" value={metrics?.signalsDistilled ?? 0} tone="ok" hint={`当前活跃对照案例 ${metrics?.activeCases ?? 0} 条`} />
+              <MetricCard label="进化信号" value={metrics?.signalsDistilled ?? 0} tone="ok" hint={`活跃对照案例 ${metrics?.activeCases ?? 0} 条`} />
             </div>
           </div>
         ) : (
@@ -490,8 +641,8 @@ export function EvolutionPage(props: {
             const isEditing = editingId === p.proposalId;
             const isRejecting = rejectingId === p.proposalId;
             const isBusy = busyId === p.proposalId;
-            const editedDiffers =
-              isEditing && (editTitle.trim() !== p.title.trim() || editBody.trim() !== p.body.trim());
+            const changedCount = isEditing ? countChangedUnits(p.title, p.body, editTitle, editBody) : 0;
+            const riskMeta = RISK_META[p.riskTier] ?? RISK_META.low!;
 
             return (
               <article
@@ -501,15 +652,14 @@ export function EvolutionPage(props: {
                 style={{
                   display: "flex",
                   flexDirection: "column",
-                  gap: 12,
+                  gap: 10,
                   borderColor: isFocused ? "var(--sf-accent)" : "var(--sf-border)",
                   boxShadow: isFocused ? "0 0 0 1px var(--sf-accent)" : "none",
-                  transition: "border-color 120ms ease",
                 }}
               >
-                {/* Header: Type + Safety Badge + Provenance trigger */}
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <Badge tone={riskMeta.tone}>{riskMeta.label}</Badge>
                     <Badge tone="accent">{KIND_LABELS[p.kind] ?? "新经验"}</Badge>
                     <Badge tone={p.coldStart ? "warn" : "ok"}>{p.storyCard.safetyBadge}</Badge>
                     {p.editCount > 0 && <Badge tone="neutral">已修订 {p.editCount} 次</Badge>}
@@ -527,20 +677,22 @@ export function EvolutionPage(props: {
                   </button>
                 </div>
 
-                {/* Origin story in plain Chinese */}
-                <div style={{ fontSize: 13, color: "var(--sf-ink-2)", lineHeight: 1.55 }}>
-                  {p.storyCard.originStory}
+                {/* Origin story + explicit "Why does AI say this?" evidence basis */}
+                <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                  <div style={{ fontSize: 13, color: "var(--sf-ink-2)", lineHeight: 1.55 }}>{p.storyCard.originStory}</div>
+                  {p.storyCard.evidenceBasis && (
+                    <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>{p.storyCard.evidenceBasis}</div>
+                  )}
                 </div>
 
-                {/* Honest Cold-Start Disclosure */}
                 {p.storyCard.coldStartNote && (
                   <div
                     style={{
                       fontSize: 12.5,
-                      padding: "8px 11px",
+                      padding: "7px 11px",
                       borderRadius: 8,
                       background: "var(--sf-warn-soft)",
-                      border: "1px solid var(--sf-warn)",
+                      border: "1px solid var(--sf-warn-border)",
                       color: "var(--sf-ink)",
                     }}
                   >
@@ -548,7 +700,6 @@ export function EvolutionPage(props: {
                   </div>
                 )}
 
-                {/* Proposed Content — View or Zero-Jump Inline Edit */}
                 {isEditing ? (
                   <div
                     style={{
@@ -563,36 +714,27 @@ export function EvolutionPage(props: {
                     onClick={(e) => e.stopPropagation()}
                   >
                     <div style={{ fontSize: 12, color: "var(--sf-accent)", fontWeight: 600 }}>
-                      正在直接修订（保存并采纳后，系统会自动提炼您的改写偏好，无需额外配置）
+                      就地修订（系统只客观留档原稿与您的定稿差异，绝不擅自替您总结或脑补泛化规则）
                     </div>
-                    <input
-                      className="sf-input"
-                      value={editTitle}
-                      onChange={(e) => setEditTitle(e.target.value)}
-                      placeholder="经验标题"
-                    />
-                    <textarea
-                      className="sf-input"
-                      rows={5}
-                      value={editBody}
-                      onChange={(e) => setEditBody(e.target.value)}
-                      placeholder="按您希望系统遵守的方式直接修改正文…"
-                    />
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <input className="sf-input" value={editTitle} onChange={(e) => setEditTitle(e.target.value)} placeholder="经验标题" />
+                    <textarea className="sf-textarea" rows={5} value={editBody} onChange={(e) => setEditBody(e.target.value)} placeholder="按您希望的方式直接修改正文…" />
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
-                        {editedDiffers ? "检测到内容修订，采纳时将静默生成校准案例" : "内容与原稿一致"}
+                        {changedCount > 0 ? `已检测到 ${changedCount} 处修订，采纳后将客观留档原稿 vs 定稿对照` : "当前内容与原稿一致"}
                       </span>
                       <div style={{ display: "flex", gap: 8 }}>
-                        <button type="button" className="sf-btn" onClick={() => setEditingId(null)}>
-                          取消编辑
-                        </button>
+                        <button type="button" className="sf-btn" onClick={() => setEditingId(null)}>取消编辑</button>
                         <button
                           type="button"
                           className="sf-btn sf-btn-primary"
                           disabled={isBusy || !editTitle.trim() || !editBody.trim()}
                           onClick={() => void adoptCard(p, true)}
                         >
-                          {isBusy ? "保存中…" : editedDiffers ? "保存修订并采纳 (⌘↵)" : "直接采纳 (⌘↵)"}
+                          {isBusy
+                            ? "保存中…"
+                            : changedCount > 0
+                              ? `保存修订并采纳（已改 ${changedCount} 处）`
+                              : "直接采纳 (⌘↵)"}
                         </button>
                       </div>
                     </div>
@@ -600,37 +742,24 @@ export function EvolutionPage(props: {
                 ) : (
                   <div
                     style={{
-                      padding: "12px 14px",
+                      padding: "11px 13px",
                       borderRadius: 10,
                       background: "var(--sf-surface-subtle)",
                       border: "1px solid var(--sf-border)",
                       display: "flex",
                       flexDirection: "column",
-                      gap: 6,
+                      gap: 5,
                     }}
                   >
-                    <div style={{ fontSize: 15, fontWeight: 600, color: "var(--sf-ink)" }}>
-                      {p.storyCard.proposedTitle}
-                    </div>
-                    <div
-                      style={{
-                        fontSize: 13.5,
-                        color: "var(--sf-ink)",
-                        lineHeight: 1.65,
-                        whiteSpace: "pre-wrap",
-                      }}
-                    >
+                    <div style={{ fontSize: 14.5, fontWeight: 600, color: "var(--sf-ink)" }}>{p.storyCard.proposedTitle}</div>
+                    <div style={{ fontSize: 13.5, color: "var(--sf-ink)", lineHeight: 1.6, whiteSpace: "pre-wrap" }}>
                       {p.storyCard.proposedBody}
                     </div>
                   </div>
                 )}
 
-                {/* Impact Summary */}
-                <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
-                  采纳效果：{p.storyCard.impactSummary}
-                </div>
+                <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>采纳效果：{p.storyCard.impactSummary}</div>
 
-                {/* Inline Reject-with-Reason Micro-Drawer */}
                 {isRejecting && (
                   <div
                     style={{
@@ -644,92 +773,40 @@ export function EvolutionPage(props: {
                     }}
                     onClick={(e) => e.stopPropagation()}
                   >
-                    <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--sf-ink)" }}>
-                      告诉我为什么不合适？（一句话即可，系统会自动记为反例并降低同类推荐）
-                    </div>
+                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>告诉系统为什么不合适（将自动记为反例并降低同类推荐）：</div>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                       {REJECT_PRESETS.map((preset) => (
-                        <button
-                          key={preset}
-                          type="button"
-                          className="sf-btn"
-                          style={{ fontSize: 12, padding: "4px 9px" }}
-                          onClick={() => setRejectReason(preset)}
-                        >
+                        <button key={preset} type="button" className="sf-btn" style={{ fontSize: 12, padding: "4px 9px" }} onClick={() => setRejectReason(preset)}>
                           {preset}
                         </button>
                       ))}
                     </div>
-                    <input
-                      className="sf-input"
-                      value={rejectReason}
-                      onChange={(e) => setRejectReason(e.target.value)}
-                      placeholder="或输入自定义原因…"
-                    />
+                    <input className="sf-input" value={rejectReason} onChange={(e) => setRejectReason(e.target.value)} placeholder="或输入自定义原因…" />
                     <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                      <button type="button" className="sf-btn" onClick={() => setRejectingId(null)}>
-                        取消
-                      </button>
-                      <button
-                        type="button"
-                        className="sf-btn sf-btn-danger"
-                        disabled={isBusy}
-                        onClick={() => void rejectCard(p, rejectReason)}
-                      >
+                      <button type="button" className="sf-btn" onClick={() => setRejectingId(null)}>取消</button>
+                      <button type="button" className="sf-btn sf-btn-danger" disabled={isBusy} onClick={() => void rejectCard(p, rejectReason)}>
                         {isBusy ? "提交中…" : "确认拒绝并记为反例"}
                       </button>
                     </div>
                   </div>
                 )}
 
-                {/* Primary Action Bar */}
                 {!isEditing && !isRejecting && (
                   <div
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "center",
-                      gap: 8,
-                      paddingTop: 4,
-                      flexWrap: "wrap",
-                    }}
+                    style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingTop: 2, flexWrap: "wrap" }}
                     onClick={(e) => e.stopPropagation()}
                   >
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      <button
-                        type="button"
-                        className="sf-btn sf-btn-primary"
-                        disabled={isBusy}
-                        onClick={() => void adoptCard(p, false)}
-                      >
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <button type="button" className="sf-btn sf-btn-primary" disabled={isBusy} onClick={() => void adoptCard(p, false)}>
                         {isBusy ? "处理中…" : "采纳上线"}
                       </button>
-                      <button
-                        type="button"
-                        className="sf-btn"
-                        disabled={isBusy}
-                        onClick={() => startEdit(p)}
-                      >
+                      <button type="button" className="sf-btn" disabled={isBusy} onClick={() => startEdit(p)}>
                         改几句再采纳 (E)
                       </button>
                     </div>
                     <div style={{ display: "flex", gap: 8 }}>
-                      <button
-                        type="button"
-                        className="sf-btn"
-                        disabled={isBusy}
-                        onClick={() => void snoozeCard(p)}
-                      >
-                        先放着 (S)
-                      </button>
-                      <button
-                        type="button"
-                        className="sf-btn"
-                        disabled={isBusy}
-                        onClick={() => setRejectingId(p.proposalId)}
-                      >
-                        不采纳 (R)
-                      </button>
+                      <button type="button" className="sf-btn" disabled={isBusy} onClick={() => void snoozeCard(p)}>先放着 (S)</button>
+                      <button type="button" className="sf-btn" disabled={isBusy} onClick={() => setRejectingId(p.proposalId)}>不采纳 (R)</button>
                     </div>
                   </div>
                 )}
@@ -738,102 +815,152 @@ export function EvolutionPage(props: {
           })
         )}
 
-        {/* Compact Reconciliation Strip when inbox has items */}
         {readyList.length > 0 && metrics && (
-          <div className="sf-grid-4" style={{ marginTop: 4 }}>
+          <div className="sf-grid-4" style={{ marginTop: 2 }}>
             <MetricCard label="累计采纳" value={metrics.adoptedTotal} tone="ok" />
-            <MetricCard label="修订后采纳" value={metrics.editAdoptedTotal} tone="accent" />
+            <MetricCard label="改后采纳" value={metrics.editAdoptedTotal} tone="accent" />
             <MetricCard label="已拒绝" value={metrics.rejectedTotal} />
-            <MetricCard label="已沉淀进化信号" value={metrics.signalsDistilled} tone="ok" />
+            <MetricCard label="进化信号" value={metrics.signalsDistilled} tone="ok" />
           </div>
         )}
       </div>
 
-      {/* Folded Background Brewing Drawer */}
+      {/* Folded Background Brewing + Externalized Resumable Vault & Corpus Analysis Engine */}
       {showBrewing && (
         <div
           className="sf-card"
-          style={{ maxWidth: 760, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 12 }}
+          style={{ maxWidth: 780, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 14 }}
         >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <div>
-              <strong style={{ fontSize: 14 }}>后台酝酿区（不打扰您的主队列）</strong>
+              <strong style={{ fontSize: 14.5 }}>后台酝酿与分析引擎（零打扰离线提炼）</strong>
               <div style={{ fontSize: 12, color: "var(--sf-ink-3)", marginTop: 2 }}>
-                尚未完成预检、冲突排查或历史对照的草稿会暂留此处；点击「立即后台预检」可立即运行检查。
+                知识库分析组与语料分析组通过断点可续批次运行，所有判断写在档案外侧账本，绝不修改原始语料库；候选经验统一进入就绪态审核箱。
               </div>
             </div>
-            <button
-              type="button"
-              className="sf-btn"
-              disabled={ticking}
-              onClick={() => void runWorkerTick()}
-            >
+            <button type="button" className="sf-btn" disabled={ticking} onClick={() => void runWorkerTick()}>
               {ticking ? "复盘执行中…" : "触发一次后台复盘"}
             </button>
           </div>
 
-          {brewingList.length === 0 ? (
-            <div style={{ fontSize: 13, color: "var(--sf-ink-3)", padding: "8px 0" }}>
-              后台酝酿区目前为空。
-            </div>
-          ) : (
-            brewingList.map((b) => (
-              <div
-                key={b.proposalId}
-                style={{
-                  padding: "10px 12px",
-                  borderRadius: 8,
-                  border: "1px solid var(--sf-border)",
-                  background: "var(--sf-surface-subtle)",
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "flex-start",
-                  gap: 12,
-                }}
-              >
-                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    <strong style={{ fontSize: 13.5 }}>{b.title}</strong>
-                    <Badge tone="neutral">{KIND_LABELS[b.kind] ?? b.kind}</Badge>
-                  </div>
-                  <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)" }}>
-                    {b.storyCard.safetyBadge}
-                  </div>
+          {/* Resumable Analysis Groups: Vault Analysis + Corpus Analysis */}
+          {analysis && (
+            <div className="sf-grid-2">
+              <div style={{ padding: 12, borderRadius: 9, background: "var(--sf-surface-subtle)", border: "1px solid var(--sf-border)", display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <strong style={{ fontSize: 13.5 }}>知识库分析组</strong>
+                  <Badge tone="accent">
+                    已分析 {analysis.vaultAnalyzedDocs} / {analysis.vaultTotalDocs} 篇
+                  </Badge>
+                </div>
+                <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
+                  按批扫描个人知识库文档，自动写回主题分类（直接呈现到「记忆与知识」筛选条），并提炼可复用方法论候选。
                 </div>
                 <button
                   type="button"
                   className="sf-btn sf-btn-primary"
-                  disabled={busyId === b.proposalId}
-                  onClick={() => void preflightBrewing(b.proposalId)}
+                  disabled={busyId === "pull:vault_analysis"}
+                  onClick={() => void pullAnalysisBatch("vault_analysis", 10)}
                 >
-                  {busyId === b.proposalId ? "预检中…" : "立即后台预检"}
+                  {busyId === "pull:vault_analysis" ? "拉取中…" : "拉取下一批知识库样本 (10 篇)"}
                 </button>
               </div>
-            ))
+
+              <div style={{ padding: 12, borderRadius: 9, background: "var(--sf-surface-subtle)", border: "1px solid var(--sf-border)", display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <strong style={{ fontSize: 13.5 }}>历史语料分析组</strong>
+                  <Badge tone="neutral">
+                    已粗筛 {analysis.corpusTriagedSegments} / {analysis.corpusTotalSegments} 段
+                  </Badge>
+                </div>
+                <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
+                  高价值 {analysis.corpusHighValueSegments} 段 · 跳过噪音 {analysis.corpusJunkSegments} 段 · 自动防递归排除 {analysis.analystSessionsExcluded} 个分析会话（绝不污染原库）。
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="sf-btn sf-btn-primary"
+                    disabled={busyId === "pull:corpus_triage"}
+                    onClick={() => void pullAnalysisBatch("corpus_triage", 50)}
+                  >
+                    一阶粗筛 (50 段)
+                  </button>
+                  <button
+                    type="button"
+                    className="sf-btn"
+                    disabled={busyId === "pull:corpus_distill" || analysis.corpusHighValueSegments === 0}
+                    onClick={() => void pullAnalysisBatch("corpus_distill", 20)}
+                  >
+                    二阶深炼 (20 段)
+                  </button>
+                </div>
+              </div>
+            </div>
           )}
 
-          {tasks.length > 0 && (
-            <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
-              <div style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink-2)" }}>
-                最近后台复盘任务（{tasks.length} 条）
+          {lastPulledBatch && (
+            <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--sf-accent-soft)", border: "1px solid var(--sf-accent-border)", fontSize: 12.5 }}>
+              <strong>最新拉取批次：</strong>
+              {ANALYSIS_GROUP_ZH[lastPulledBatch.batch.groupKind]} · 含 {lastPulledBatch.items.length} 条只读样本（分析组 BOT 可通过 `superfish_report_analysis_batch` 回传分类与候选提案）
+            </div>
+          )}
+
+          {/* Brewing / Rate-Limited Proposals */}
+          <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 7 }}>
+            <strong style={{ fontSize: 13 }}>后台酝酿 / 限流排队提案 ({brewingList.length})</strong>
+            {brewingList.length === 0 ? (
+              <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>后台酝酿区目前为空。</div>
+            ) : (
+              <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 7, maxHeight: 220 }}>
+                {brewingList.map((b) => (
+                  <div
+                    key={b.proposalId}
+                    style={{
+                      padding: "9px 11px",
+                      borderRadius: 8,
+                      border: "1px solid var(--sf-border)",
+                      background: "var(--sf-surface-subtle)",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "flex-start",
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0, flex: 1 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <strong style={{ fontSize: 13 }}>{b.title}</strong>
+                        <Badge tone="neutral">{KIND_LABELS[b.kind] ?? b.kind}</Badge>
+                        {b.preflight?.rateLimited && <Badge tone="warn">同领域限流排队中</Badge>}
+                      </div>
+                      <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
+                        {b.preflight?.blockingReason ?? b.storyCard.safetyBadge}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="sf-btn"
+                      disabled={busyId === b.proposalId}
+                      onClick={() => void preflightBrewing(b.proposalId)}
+                    >
+                      {busyId === b.proposalId ? "预检中…" : "重新预检"}
+                    </button>
+                  </div>
+                ))}
               </div>
-              {tasks.slice(0, 6).map((t) => (
-                <div
-                  key={t.taskId}
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    fontSize: 12,
-                    color: "var(--sf-ink-2)",
-                  }}
-                >
+            )}
+          </div>
+
+          {tasks.length > 0 && (
+            <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 5 }}>
+              <div style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink-2)" }}>最近后台复盘任务 ({tasks.length})</div>
+              {tasks.slice(0, 5).map((t) => (
+                <div key={t.taskId} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, color: "var(--sf-ink-2)" }}>
                   <span>
                     {t.kind} · {t.scope}
                     {t.parkReason ? `（暂停原因：${t.parkReason}）` : ""}
                   </span>
                   <Badge tone={t.status === "done" ? "ok" : t.status === "parked" || t.status === "failed" ? "warn" : "neutral"}>
-                    {t.status}
+                    {t.status === "done" ? "已完成" : t.status === "parked" ? "已暂停" : t.status === "running" ? "执行中" : "排队中"}
                   </Badge>
                 </div>
               ))}
@@ -846,42 +973,42 @@ export function EvolutionPage(props: {
       {showSignals && (
         <div
           className="sf-card"
-          style={{ maxWidth: 760, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 10 }}
+          style={{ maxWidth: 780, width: "100%", margin: "0 auto", display: "flex", flexDirection: "column", gap: 8 }}
         >
-          <strong style={{ fontSize: 14 }}>近期进化闭环记录（您每次交互带来的真实改变）</strong>
-          {(!inbox || inbox.recentSignals.length === 0) ? (
-            <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-              尚未记录进化信号。当您修订采纳、拒绝卡片或在对话中标注好案例/反例时，系统会静默沉淀于此。
-            </div>
-          ) : (
-            inbox.recentSignals.map((sig) => (
-              <div
-                key={sig.signalId}
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  gap: 10,
-                  padding: "8px 10px",
-                  borderRadius: 8,
-                  background: "var(--sf-surface-subtle)",
-                  fontSize: 12.5,
-                }}
-              >
-                <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <strong style={{ fontSize: 14 }}>近期进化闭环记录（您每次交互带来的真实沉淀）</strong>
+          <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 260 }}>
+            {!inbox || inbox.recentSignals.length === 0 ? (
+              <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+                尚未记录进化信号。当您改后采纳、拒绝卡片、主动卸载职能或在对话中标注案例时，系统会客观记录于此。
+              </div>
+            ) : (
+              inbox.recentSignals.map((sig) => (
+                <div
+                  key={sig.signalId}
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: 10,
+                    padding: "8px 10px",
+                    borderRadius: 8,
+                    background: "var(--sf-surface-subtle)",
+                    fontSize: 12.5,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
                     <Badge tone={sig.distilledStatus === "distilled" ? "ok" : "neutral"}>
                       {SIGNAL_KIND_LABELS[sig.kind] ?? sig.kind}
                     </Badge>
-                    <span style={{ color: "var(--sf-ink)" }}>{sig.summary}</span>
+                    <span style={{ color: "var(--sf-ink)", wordBreak: "break-word" }}>{sig.summary}</span>
                   </div>
+                  <span className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)", whiteSpace: "nowrap", flexShrink: 0 }}>
+                    {sig.createdAt.slice(0, 16).replace("T", " ")}
+                  </span>
                 </div>
-                <span className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>
-                  {sig.createdAt.slice(0, 16).replace("T", " ")}
-                </span>
-              </div>
-            ))
-          )}
+              ))
+            )}
+          </div>
         </div>
       )}
     </div>

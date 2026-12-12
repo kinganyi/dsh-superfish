@@ -151,6 +151,22 @@ export class M2BotsFunctionsStore {
     const mountedBotCount = Number(
       this.db.prepare("SELECT count(DISTINCT bot_id) AS n FROM sf_bot_functions WHERE function_id = ? AND unmounted_at IS NULL").get(fnId)?.n ?? 0,
     );
+    const totalMountedEver = Number(
+      this.db
+        .prepare("SELECT count(DISTINCT bot_id) AS n FROM sf_bot_functions WHERE function_id = ?")
+        .get(fnId)?.n ?? 0,
+    );
+    const unmountCount = Number(
+      this.db
+        .prepare("SELECT count(*) AS n FROM sf_bot_functions WHERE function_id = ? AND unmounted_at IS NOT NULL")
+        .get(fnId)?.n ?? 0,
+    );
+    const execRows = this.db
+      .prepare("SELECT op, payload_json FROM sf_function_ops WHERE function_id = ? AND (op = 'circuit_break' OR (op = 'update' AND payload_json LIKE '%\"outcome\"%'))")
+      .all(fnId);
+    const executionCount = execRows.length;
+    const successCount = execRows.filter((er) => String(er.payload_json).includes('"outcome":"success"')).length;
+
     return {
       functionId: fnId,
       slug: String(r.slug),
@@ -163,6 +179,10 @@ export class M2BotsFunctionsStore {
       stepCount,
       caseCount,
       mountedBotCount,
+      totalMountedEver,
+      unmountCount,
+      executionCount,
+      successCount,
       updatedAt: String(r.updated_at),
     };
   }
@@ -848,11 +868,24 @@ export class M2BotsFunctionsStore {
             `INSERT INTO sf_function_ops (op_id, function_id, op, actor, revision, payload_json, at)
              VALUES (?, ?, 'circuit_break', ?, ?, ?, ?)`,
           )
-          .run(nextId("funcOp"), functionId, actor, Number(existing.revision), JSON.stringify({ streak: nextStreak, note }), now);
+          .run(nextId("funcOp"), functionId, actor, Number(existing.revision), JSON.stringify({ outcome: "failure", streak: nextStreak, note }), now);
       } else {
         this.db
           .prepare("UPDATE sf_functions SET failure_streak = ?, updated_at = ? WHERE function_id = ?")
           .run(nextStreak, now, functionId);
+        this.db
+          .prepare(
+            `INSERT INTO sf_function_ops (op_id, function_id, op, actor, revision, payload_json, at)
+             VALUES (?, ?, 'update', ?, ?, ?, ?)`,
+          )
+          .run(
+            nextId("funcOp"),
+            functionId,
+            actor,
+            Number(existing.revision),
+            JSON.stringify({ outcome: success ? "success" : "failure", streak: nextStreak, note }),
+            now,
+          );
       }
     });
 

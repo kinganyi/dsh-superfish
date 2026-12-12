@@ -19,6 +19,7 @@ const steps = [
   { name: "verify-m3 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-m3.mjs")] },
   { name: "verify-m4 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-m4.mjs")] },
   { name: "verify-m5 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-m5.mjs")] },
+  { name: "verify-m6 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-m6.mjs")] },
 ];
 
 const electronExe = resolveDshElectronNode();
@@ -57,6 +58,12 @@ if (electronExe) {
     name: "verify-m5 (DSH Electron Node v24.22.3)",
     cmd: electronExe,
     args: [join(PLUGIN_DIR, "scripts", "verify-m5.mjs")],
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+  });
+  steps.push({
+    name: "verify-m6 (DSH Electron Node v24.22.3)",
+    cmd: electronExe,
+    args: [join(PLUGIN_DIR, "scripts", "verify-m6.mjs")],
     env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
   });
 }

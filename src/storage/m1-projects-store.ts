@@ -6,12 +6,21 @@ import { nextId, nowIso } from "../domain/ids.ts";
 import { detectScopeOverlaps } from "../domain/presence-scope.ts";
 import {
   computeHonestProgress,
-  matchProjectByCwd,
+  computeWeightedStreamProgress,
+  deriveProjectKey,
+  matchProjectRootByCwd,
   normalizePathString,
   type DocRecordView,
   type PresenceView,
   type ProjectDetailView,
+  type ProjectKeyResultView,
+  type ProjectPatrolReport,
+  type ProjectRootView,
   type ProjectSummaryView,
+  type QuestionAnswerItem,
+  type QuestionItemSpec,
+  type QuestionTicketStatus,
+  type QuestionTicketView,
   type RoomMessageView,
   type RoomView,
   type SessionView,
@@ -136,12 +145,202 @@ export class M1ProjectsStore {
     }));
   }
 
+  private getTimelinesForStream(streamId: string): TimelineLinkView[] {
+    const rows = this.db
+      .prepare(
+        `SELECT tl.*
+         FROM sf_timeline_links tl
+         JOIN sf_sessions s ON s.session_uid = tl.session_uid
+         WHERE s.stream_id = ?
+         ORDER BY tl.synced_at DESC`,
+      )
+      .all(streamId);
+    return rows.map((r) => ({
+      linkId: String(r.link_id),
+      dshSessionId: String(r.dsh_session_id),
+      sessionUid: r.session_uid === null ? null : String(r.session_uid),
+      dshTreeId: String(r.dsh_tree_id),
+      treeTitle: String(r.tree_title ?? ""),
+      treeUpdatedAt: r.tree_updated_at === null ? null : String(r.tree_updated_at),
+      metrics: parseTimelineMeasure(r.metrics_json),
+      syncedAt: String(r.synced_at),
+    }));
+  }
+
+  listProjectRoots(projectId: string): readonly ProjectRootView[] {
+    const rows = this.db
+      .prepare(
+        `SELECT r.*, s.name AS stream_name
+         FROM sf_project_roots r
+         LEFT JOIN sf_streams s ON s.stream_id = r.stream_id
+         WHERE r.project_id = ?
+         ORDER BY r.created_at ASC`,
+      )
+      .all(projectId);
+    return rows.map((r) => ({
+      rootId: String(r.root_id),
+      projectId: String(r.project_id),
+      streamId: r.stream_id === null || r.stream_id === undefined ? null : String(r.stream_id),
+      streamName: r.stream_name === null || r.stream_name === undefined ? null : String(r.stream_name),
+      path: String(r.path),
+      label: String(r.label ?? ""),
+      addedBy: String(r.added_by ?? "owner"),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  private buildStreamsForProject(projectId: string): readonly StreamView[] {
+    const rows = this.db
+      .prepare(
+        `SELECT s.*, w.progress_weight, w.updated_at AS weight_updated_at, w.updated_by AS weight_updated_by,
+                b.name AS leader_bot_name
+         FROM sf_streams s
+         LEFT JOIN sf_stream_progress_weights w ON w.project_id = s.project_id AND w.stream_id = s.stream_id
+         LEFT JOIN sf_bots b ON b.bot_id = s.leader_bot_id
+         WHERE s.project_id = ?
+         ORDER BY CASE s.status WHEN 'active' THEN 0 ELSE 1 END, s.created_at ASC`,
+      )
+      .all(projectId);
+
+    return rows.map((s) => {
+      const streamId = String(s.stream_id);
+      const streamTimelines = this.getTimelinesForStream(streamId);
+      const sessionCount = Number(
+        this.db.prepare("SELECT count(*) AS n FROM sf_sessions WHERE stream_id = ?").get(streamId)?.n ?? 0,
+      );
+      return {
+        streamId,
+        projectId: String(s.project_id),
+        key: String(s.key),
+        name: String(s.name),
+        description: String(s.description ?? ""),
+        status: String(s.status) as "active" | "archived",
+        leaderBotId: s.leader_bot_id === null || s.leader_bot_id === undefined ? null : String(s.leader_bot_id),
+        leaderBotName: s.leader_bot_name === null || s.leader_bot_name === undefined ? null : String(s.leader_bot_name),
+        leaderSessionUid: s.leader_session_uid === null || s.leader_session_uid === undefined ? null : String(s.leader_session_uid),
+        progressWeight: s.progress_weight === null || s.progress_weight === undefined ? null : Number(s.progress_weight),
+        weightUpdatedAt: s.weight_updated_at === null || s.weight_updated_at === undefined ? null : String(s.weight_updated_at),
+        weightUpdatedBy: s.weight_updated_by === null || s.weight_updated_by === undefined ? null : String(s.weight_updated_by),
+        sessionCount,
+        progress: computeHonestProgress(streamTimelines),
+        createdAt: String(s.created_at),
+      };
+    });
+  }
+
+  listKeyResults(projectId: string): readonly ProjectKeyResultView[] {
+    const rows = this.db
+      .prepare(
+        `SELECT kr.*, s.name AS stream_name, b.name AS owner_bot_name
+         FROM sf_project_key_results kr
+         LEFT JOIN sf_streams s ON s.stream_id = kr.stream_id
+         LEFT JOIN sf_bots b ON b.bot_id = kr.owner_bot_id
+         WHERE kr.project_id = ?
+         ORDER BY CASE kr.status WHEN 'at_risk' THEN 0 WHEN 'in_progress' THEN 1 WHEN 'pending' THEN 2 ELSE 3 END, kr.created_at ASC`,
+      )
+      .all(projectId);
+    return rows.map((r) => ({
+      krId: String(r.kr_id),
+      projectId: String(r.project_id),
+      streamId: r.stream_id === null || r.stream_id === undefined ? null : String(r.stream_id),
+      streamName: r.stream_name === null || r.stream_name === undefined ? null : String(r.stream_name),
+      title: String(r.title),
+      acceptance: String(r.acceptance ?? ""),
+      status: String(r.status) as ProjectKeyResultView["status"],
+      ownerBotId: r.owner_bot_id === null || r.owner_bot_id === undefined ? null : String(r.owner_bot_id),
+      ownerBotName: r.owner_bot_name === null || r.owner_bot_name === undefined ? null : String(r.owner_bot_name),
+      progressPct: Number(r.progress_pct ?? 0),
+      updatedBy: String(r.updated_by ?? "owner"),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  private mapQuestionTicketRow(r: Record<string, unknown>): QuestionTicketView {
+    return {
+      ticketId: String(r.ticket_id),
+      projectId: r.project_id === null || r.project_id === undefined ? null : String(r.project_id),
+      projectName: r.project_name === null || r.project_name === undefined ? null : String(r.project_name),
+      streamId: r.stream_id === null || r.stream_id === undefined ? null : String(r.stream_id),
+      streamName: r.stream_name === null || r.stream_name === undefined ? null : String(r.stream_name),
+      sourceSessionUid: r.source_session_uid === null || r.source_session_uid === undefined ? null : String(r.source_session_uid),
+      sourceHostSessionId: String(r.source_host_session_id ?? ""),
+      sourceBotId: r.source_bot_id === null || r.source_bot_id === undefined ? null : String(r.source_bot_id),
+      sourceBotName: r.source_bot_name === null || r.source_bot_name === undefined ? null : String(r.source_bot_name),
+      leaderBotId: r.leader_bot_id === null || r.leader_bot_id === undefined ? null : String(r.leader_bot_id),
+      leaderBotName: r.leader_bot_name === null || r.leader_bot_name === undefined ? null : String(r.leader_bot_name),
+      leaderSessionUid: r.leader_session_uid === null || r.leader_session_uid === undefined ? null : String(r.leader_session_uid),
+      dshCallId: r.dsh_call_id === null || r.dsh_call_id === undefined ? null : String(r.dsh_call_id),
+      questions: parseJsonSafe<QuestionItemSpec[]>(r.questions_json, []),
+      status: String(r.status) as QuestionTicketStatus,
+      handledByKind: r.handled_by_kind === null || r.handled_by_kind === undefined ? null : String(r.handled_by_kind),
+      handledById: r.handled_by_id === null || r.handled_by_id === undefined ? null : String(r.handled_by_id),
+      leaderContext: String(r.leader_context ?? ""),
+      recommendation: String(r.recommendation ?? ""),
+      answers: r.answers_json ? parseJsonSafe<QuestionAnswerItem[] | null>(r.answers_json, null) : null,
+      createdAt: String(r.created_at),
+      resolvedAt: r.resolved_at === null || r.resolved_at === undefined ? null : String(r.resolved_at),
+    };
+  }
+
+  listQuestionTickets(filter?: {
+    readonly projectId?: string | null;
+    readonly status?: QuestionTicketStatus;
+    readonly limit?: number;
+  }): readonly QuestionTicketView[] {
+    const conds: string[] = [];
+    const params: unknown[] = [];
+    if (filter?.projectId) {
+      conds.push("t.project_id = ?");
+      params.push(filter.projectId);
+    }
+    if (filter?.status) {
+      conds.push("t.status = ?");
+      params.push(filter.status);
+    }
+    const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
+    const limit = Math.max(1, Math.min(100, Math.floor(filter?.limit ?? 50)));
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(
+        `SELECT t.*, p.name AS project_name, s.name AS stream_name,
+                sb.name AS source_bot_name, lb.name AS leader_bot_name
+         FROM sf_question_tickets t
+         LEFT JOIN sf_projects p ON p.project_id = t.project_id
+         LEFT JOIN sf_streams s ON s.stream_id = t.stream_id
+         LEFT JOIN sf_bots sb ON sb.bot_id = t.source_bot_id
+         LEFT JOIN sf_bots lb ON lb.bot_id = t.leader_bot_id
+         ${where}
+         ORDER BY CASE t.status WHEN 'awaiting_human' THEN 0 WHEN 'escalated_to_pm' THEN 1 WHEN 'routed_to_leader' THEN 2 ELSE 3 END,
+                  t.created_at DESC
+         LIMIT ?`,
+      )
+      .all(...params);
+    return rows.map((r) => this.mapQuestionTicketRow(r));
+  }
+
+  getQuestionTicket(ticketId: string): QuestionTicketView | null {
+    const r = this.db
+      .prepare(
+        `SELECT t.*, p.name AS project_name, s.name AS stream_name,
+                sb.name AS source_bot_name, lb.name AS leader_bot_name
+         FROM sf_question_tickets t
+         LEFT JOIN sf_projects p ON p.project_id = t.project_id
+         LEFT JOIN sf_streams s ON s.stream_id = t.stream_id
+         LEFT JOIN sf_bots sb ON sb.bot_id = t.source_bot_id
+         LEFT JOIN sf_bots lb ON lb.bot_id = t.leader_bot_id
+         WHERE t.ticket_id = ?`,
+      )
+      .get(ticketId);
+    return r ? this.mapQuestionTicketRow(r) : null;
+  }
+
   private buildProjectSummary(r: Record<string, unknown>): ProjectSummaryView {
     const projectId = String(r.project_id);
     const timelines = this.getTimelinesForProject(projectId);
-    const streamCount = Number(
-      this.db.prepare("SELECT count(*) AS n FROM sf_streams WHERE project_id = ?").get(projectId)?.n ?? 0,
-    );
+    const streams = this.buildStreamsForProject(projectId);
+    const roots = this.listProjectRoots(projectId);
     const activeSessionCount = Number(
       this.db
         .prepare("SELECT count(*) AS n FROM sf_sessions WHERE project_id = ? AND status IN ('opening','active','idle')")
@@ -152,6 +351,22 @@ export class M1ProjectsStore {
         .prepare("SELECT count(*) AS n FROM sf_docs WHERE project_id = ? AND status = 'active'")
         .get(projectId)?.n ?? 0,
     );
+    const keyResultCount = Number(
+      this.db.prepare("SELECT count(*) AS n FROM sf_project_key_results WHERE project_id = ?").get(projectId)?.n ?? 0,
+    );
+    const openHumanQuestions = Number(
+      this.db
+        .prepare("SELECT count(*) AS n FROM sf_question_tickets WHERE project_id = ? AND status = 'awaiting_human'")
+        .get(projectId)?.n ?? 0,
+    );
+    const defaultBotId = r.default_bot_id === null || r.default_bot_id === undefined ? null : String(r.default_bot_id);
+    let defaultBotName: string | null = null;
+    if (defaultBotId) {
+      const botRow = this.db.prepare("SELECT name FROM sf_bots WHERE bot_id = ?").get(defaultBotId);
+      defaultBotName = botRow ? String(botRow.name) : null;
+    } else {
+      defaultBotName = this.getFlagshipBot()?.name ?? null;
+    }
     return {
       projectId,
       key: String(r.key),
@@ -159,12 +374,17 @@ export class M1ProjectsStore {
       type: String(r.type) as ProjectSummaryView["type"],
       contentKind: r.content_kind === null || r.content_kind === undefined ? null : (String(r.content_kind) as "video" | "article"),
       status: String(r.status) as ProjectSummaryView["status"],
-      rootPath: r.root_path === null || r.root_path === undefined ? null : String(r.root_path),
-      defaultBotId: r.default_bot_id === null || r.default_bot_id === undefined ? null : String(r.default_bot_id),
-      streamCount,
+      rootPath: roots[0]?.path ?? (r.root_path === null || r.root_path === undefined ? null : String(r.root_path)),
+      roots,
+      defaultBotId,
+      defaultBotName,
+      leaderQuestionIntercept: Number(r.leader_question_intercept ?? 1) === 1,
+      streamCount: streams.length,
       activeSessionCount,
       docCount,
-      progress: computeHonestProgress(timelines),
+      keyResultCount,
+      openHumanQuestions,
+      progress: computeWeightedStreamProgress(streams, timelines),
       updatedAt: String(r.updated_at),
     };
   }
@@ -180,31 +400,13 @@ export class M1ProjectsStore {
   }
 
   getProjectDetail(projectKey: string): ProjectDetailView | null {
-    const row = this.db.prepare("SELECT * FROM sf_projects WHERE key = ?").get(projectKey);
+    const row = this.db.prepare("SELECT * FROM sf_projects WHERE key = ? OR project_id = ?").get(projectKey, projectKey);
     if (!row) return null;
     const project = this.buildProjectSummary(row);
     const projectId = project.projectId;
-
-    const streams: StreamView[] = this.db
-      .prepare(
-        `SELECT s.*, w.progress_weight, w.updated_at AS weight_updated_at, w.updated_by AS weight_updated_by
-         FROM sf_streams s
-         LEFT JOIN sf_stream_progress_weights w ON w.project_id = s.project_id AND w.stream_id = s.stream_id
-         WHERE s.project_id = ?
-         ORDER BY CASE s.status WHEN 'active' THEN 0 ELSE 1 END, s.created_at ASC`,
-      )
-      .all(projectId)
-      .map((s) => ({
-        streamId: String(s.stream_id),
-        projectId: String(s.project_id),
-        key: String(s.key),
-        name: String(s.name),
-        status: String(s.status) as "active" | "archived",
-        progressWeight: s.progress_weight === null || s.progress_weight === undefined ? null : Number(s.progress_weight),
-        weightUpdatedAt: s.weight_updated_at === null || s.weight_updated_at === undefined ? null : String(s.weight_updated_at),
-        weightUpdatedBy: s.weight_updated_by === null || s.weight_updated_by === undefined ? null : String(s.weight_updated_by),
-        createdAt: String(s.created_at),
-      }));
+    const streams = this.buildStreamsForProject(projectId);
+    const roots = this.listProjectRoots(projectId);
+    const keyResults = this.listKeyResults(projectId);
 
     const allDocs = this.db
       .prepare(
@@ -232,11 +434,15 @@ export class M1ProjectsStore {
     const timelines = this.getTimelinesForProject(projectId);
     const presence = this.listPresence(projectId);
     const scopeOverlaps = detectScopeOverlaps(presence);
+    const steeringRoom = this.ensureSteeringRoom(projectId, "system");
     const rooms = this.listRooms(projectId);
+    const questionTickets = this.listQuestionTickets({ projectId, limit: 50 });
 
     return {
       project,
       goalDoc,
+      roots,
+      keyResults,
       streams,
       docs,
       sessions,
@@ -244,44 +450,363 @@ export class M1ProjectsStore {
       presence,
       scopeOverlaps,
       rooms,
+      steeringRoom,
+      questionTickets,
     };
+  }
+
+  ensureSteeringRoom(projectId: string, actorId: string): RoomView {
+    const existing = this.db
+      .prepare("SELECT * FROM sf_rooms WHERE project_id = ? AND status = 'active' ORDER BY CASE WHEN name LIKE '%推进小组%' THEN 0 ELSE 1 END, created_at ASC LIMIT 1")
+      .get(projectId);
+    if (existing) {
+      return this.listRooms(projectId).find((r) => r.roomId === String(existing.room_id))!;
+    }
+    return this.createRoom(projectId, "项目推进小组", "对齐总目标、拆分关键成果与权重、处理团队升级问题", actorId);
   }
 
   createProject(input: CreateProjectInput): ProjectSummaryView {
     const projectId = nextId("project");
     const now = nowIso();
+    const rawKey = input.key && input.key.trim().length > 0 ? input.key.trim() : deriveProjectKey(input.name, projectId.slice(-6));
+    // Ensure unique key if auto-derived collides
+    let key = rawKey;
+    if (this.db.prepare("SELECT project_id FROM sf_projects WHERE key = ?").get(key)) {
+      key = `${rawKey}-${projectId.slice(-4).toLowerCase()}`;
+    }
     const normRoot = input.rootPath ? normalizePathString(input.rootPath) : null;
     this.db
       .prepare(
         `INSERT INTO sf_projects
-         (project_id, key, name, type, content_kind, status, root_path, memory_scope, board_scope, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
+         (project_id, key, name, type, content_kind, status, root_path, default_bot_id, memory_scope, board_scope, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         projectId,
-        input.key.trim(),
+        key,
         input.name.trim(),
         input.type,
         input.contentKind ?? null,
         normRoot,
-        `project:${input.key.trim()}`,
-        `board:${input.key.trim()}`,
+        input.defaultBotId ?? null,
+        `project:${key}`,
+        `board:${key}`,
         now,
         now,
       );
+    if (normRoot) {
+      this.db
+        .prepare(
+          `INSERT OR IGNORE INTO sf_project_roots (root_id, project_id, stream_id, path, label, added_by, created_at)
+           VALUES (?, ?, NULL, ?, '主工作目录', 'owner', ?)`,
+        )
+        .run(nextId("projectRoot"), projectId, normRoot, now);
+    }
+    this.ensureSteeringRoom(projectId, "system");
     const row = this.db.prepare("SELECT * FROM sf_projects WHERE project_id = ?").get(projectId)!;
     return this.buildProjectSummary(row);
   }
 
   bindProjectRoot(projectKey: string, rootPath: string | null): ProjectSummaryView | null {
-    const existing = this.db.prepare("SELECT * FROM sf_projects WHERE key = ?").get(projectKey);
+    const existing = this.db.prepare("SELECT * FROM sf_projects WHERE key = ? OR project_id = ?").get(projectKey, projectKey);
     if (!existing) return null;
+    const projectId = String(existing.project_id);
     const normalized = rootPath && rootPath.trim().length > 0 ? normalizePathString(rootPath) : null;
+    const now = nowIso();
     this.db
-      .prepare("UPDATE sf_projects SET root_path = ?, updated_at = ? WHERE key = ?")
-      .run(normalized, nowIso(), projectKey);
-    const updated = this.db.prepare("SELECT * FROM sf_projects WHERE key = ?").get(projectKey)!;
+      .prepare("UPDATE sf_projects SET root_path = ?, updated_at = ? WHERE project_id = ?")
+      .run(normalized, now, projectId);
+    if (normalized) {
+      this.db
+        .prepare(
+          `INSERT INTO sf_project_roots (root_id, project_id, stream_id, path, label, added_by, created_at)
+           VALUES (?, ?, NULL, ?, '关联目录', 'owner', ?)
+           ON CONFLICT(project_id, path) DO NOTHING`,
+        )
+        .run(nextId("projectRoot"), projectId, normalized, now);
+    }
+    const updated = this.db.prepare("SELECT * FROM sf_projects WHERE project_id = ?").get(projectId)!;
     return this.buildProjectSummary(updated);
+  }
+
+  addProjectRoot(params: {
+    readonly projectKey: string;
+    readonly path: string;
+    readonly label?: string;
+    readonly streamId?: string | null;
+    readonly addedBy: string;
+  }): ProjectRootView | null {
+    const proj = this.db.prepare("SELECT project_id, root_path FROM sf_projects WHERE key = ? OR project_id = ?").get(params.projectKey, params.projectKey);
+    if (!proj) return null;
+    const projectId = String(proj.project_id);
+    const normPath = normalizePathString(params.path);
+    if (!normPath) return null;
+    const now = nowIso();
+    const rootId = nextId("projectRoot");
+    this.db
+      .prepare(
+        `INSERT INTO sf_project_roots (root_id, project_id, stream_id, path, label, added_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(project_id, path) DO UPDATE SET
+           stream_id = COALESCE(excluded.stream_id, sf_project_roots.stream_id),
+           label = COALESCE(NULLIF(excluded.label, ''), sf_project_roots.label)`,
+      )
+      .run(rootId, projectId, params.streamId ?? null, normPath, (params.label ?? "").trim(), params.addedBy, now);
+    if (!proj.root_path) {
+      this.db.prepare("UPDATE sf_projects SET root_path = ?, updated_at = ? WHERE project_id = ?").run(normPath, now, projectId);
+    }
+    return this.listProjectRoots(projectId).find((r) => r.path === normPath) ?? null;
+  }
+
+  removeProjectRoot(projectKey: string, rootId: string): boolean {
+    const proj = this.db.prepare("SELECT project_id FROM sf_projects WHERE key = ? OR project_id = ?").get(projectKey, projectKey);
+    if (!proj) return false;
+    const projectId = String(proj.project_id);
+    const res = this.db.prepare("DELETE FROM sf_project_roots WHERE project_id = ? AND root_id = ?").run(projectId, rootId);
+    if (Number(res.changes) > 0) {
+      const firstRemaining = this.listProjectRoots(projectId)[0]?.path ?? null;
+      this.db.prepare("UPDATE sf_projects SET root_path = ?, updated_at = ? WHERE project_id = ?").run(firstRemaining, nowIso(), projectId);
+      return true;
+    }
+    return false;
+  }
+
+  createStream(params: {
+    readonly projectKey: string;
+    readonly name: string;
+    readonly description?: string;
+    readonly leaderBotId?: string | null;
+    readonly weight?: number;
+    readonly actorId: string;
+  }): StreamView | null {
+    const proj = this.db.prepare("SELECT project_id FROM sf_projects WHERE key = ? OR project_id = ?").get(params.projectKey, params.projectKey);
+    if (!proj) return null;
+    const projectId = String(proj.project_id);
+    const streamId = nextId("stream");
+    const key = deriveProjectKey(params.name, streamId.slice(-4));
+    const now = nowIso();
+    inImmediateTx(this.db, () => {
+      this.db
+        .prepare(
+          `INSERT INTO sf_streams (stream_id, project_id, key, name, description, status, leader_bot_id, created_at)
+           VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`,
+        )
+        .run(streamId, projectId, key, params.name.trim(), (params.description ?? "").trim(), params.leaderBotId ?? null, now);
+      if (typeof params.weight === "number" && params.weight >= 0) {
+        this.db
+          .prepare(
+            `INSERT INTO sf_stream_progress_weights (project_id, stream_id, progress_weight, updated_at, updated_by)
+             VALUES (?, ?, ?, ?, ?)`,
+          )
+          .run(projectId, streamId, params.weight, now, params.actorId);
+      }
+    });
+    return this.buildStreamsForProject(projectId).find((s) => s.streamId === streamId) ?? null;
+  }
+
+  updateStreamLeader(projectKey: string, streamId: string, leaderBotId: string | null, leaderSessionUid?: string | null): StreamView | null {
+    const proj = this.db.prepare("SELECT project_id FROM sf_projects WHERE key = ? OR project_id = ?").get(projectKey, projectKey);
+    if (!proj) return null;
+    const projectId = String(proj.project_id);
+    const res = this.db
+      .prepare(
+        `UPDATE sf_streams SET leader_bot_id = ?, leader_session_uid = COALESCE(?, leader_session_uid)
+         WHERE stream_id = ? AND project_id = ?`,
+      )
+      .run(leaderBotId, leaderSessionUid ?? null, streamId, projectId);
+    if (Number(res.changes) === 0) return null;
+    return this.buildStreamsForProject(projectId).find((s) => s.streamId === streamId) ?? null;
+  }
+
+  setProjectGovernance(
+    projectKey: string,
+    patch: { readonly defaultBotId?: string | null; readonly leaderQuestionIntercept?: boolean },
+  ): ProjectSummaryView | null {
+    const proj = this.db.prepare("SELECT * FROM sf_projects WHERE key = ? OR project_id = ?").get(projectKey, projectKey);
+    if (!proj) return null;
+    const projectId = String(proj.project_id);
+    const nextBot = patch.defaultBotId !== undefined ? patch.defaultBotId : (proj.default_bot_id ? String(proj.default_bot_id) : null);
+    const nextIntercept =
+      patch.leaderQuestionIntercept !== undefined
+        ? (patch.leaderQuestionIntercept ? 1 : 0)
+        : Number(proj.leader_question_intercept ?? 1);
+    this.db
+      .prepare("UPDATE sf_projects SET default_bot_id = ?, leader_question_intercept = ?, updated_at = ? WHERE project_id = ?")
+      .run(nextBot, nextIntercept, nowIso(), projectId);
+    const updated = this.db.prepare("SELECT * FROM sf_projects WHERE project_id = ?").get(projectId)!;
+    return this.buildProjectSummary(updated);
+  }
+
+  upsertKeyResult(params: {
+    readonly projectKey: string;
+    readonly krId?: string;
+    readonly streamId?: string | null;
+    readonly title: string;
+    readonly acceptance?: string;
+    readonly status?: ProjectKeyResultView["status"];
+    readonly ownerBotId?: string | null;
+    readonly progressPct?: number;
+    readonly actorId: string;
+  }): ProjectKeyResultView | null {
+    const proj = this.db.prepare("SELECT project_id FROM sf_projects WHERE key = ? OR project_id = ?").get(params.projectKey, params.projectKey);
+    if (!proj) return null;
+    const projectId = String(proj.project_id);
+    const now = nowIso();
+    const id = params.krId?.trim() || nextId("keyResult");
+    const status = params.status ?? "pending";
+    const pct = Math.max(0, Math.min(100, Math.round(params.progressPct ?? (status === "achieved" ? 100 : 0))));
+    const existing = this.db.prepare("SELECT kr_id FROM sf_project_key_results WHERE kr_id = ? AND project_id = ?").get(id, projectId);
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE sf_project_key_results
+           SET stream_id = ?, title = ?, acceptance = ?, status = ?, owner_bot_id = ?, progress_pct = ?, updated_by = ?, updated_at = ?
+           WHERE kr_id = ?`,
+        )
+        .run(params.streamId ?? null, params.title.trim(), (params.acceptance ?? "").trim(), status, params.ownerBotId ?? null, pct, params.actorId, now, id);
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO sf_project_key_results
+           (kr_id, project_id, stream_id, title, acceptance, status, owner_bot_id, progress_pct, updated_by, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(id, projectId, params.streamId ?? null, params.title.trim(), (params.acceptance ?? "").trim(), status, params.ownerBotId ?? null, pct, params.actorId, now, now);
+    }
+    return this.listKeyResults(projectId).find((k) => k.krId === id) ?? null;
+  }
+
+  deleteKeyResult(krId: string): boolean {
+    const res = this.db.prepare("DELETE FROM sf_project_key_results WHERE kr_id = ?").run(krId);
+    return Number(res.changes) > 0;
+  }
+
+  createQuestionTicket(params: {
+    readonly projectId: string | null;
+    readonly streamId: string | null;
+    readonly sourceSessionUid: string | null;
+    readonly sourceHostSessionId: string;
+    readonly sourceBotId: string | null;
+    readonly leaderBotId: string | null;
+    readonly leaderSessionUid: string | null;
+    readonly dshCallId?: string | null;
+    readonly questions: readonly QuestionItemSpec[];
+    readonly status?: QuestionTicketStatus;
+  }): QuestionTicketView {
+    const ticketId = nextId("questionTicket");
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO sf_question_tickets
+         (ticket_id, project_id, stream_id, source_session_uid, source_host_session_id,
+          source_bot_id, leader_bot_id, leader_session_uid, dsh_call_id, questions_json, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ticketId,
+        params.projectId,
+        params.streamId,
+        params.sourceSessionUid,
+        params.sourceHostSessionId,
+        params.sourceBotId,
+        params.leaderBotId,
+        params.leaderSessionUid,
+        params.dshCallId ?? null,
+        JSON.stringify(params.questions),
+        params.status ?? "routed_to_leader",
+        now,
+      );
+    return this.getQuestionTicket(ticketId)!;
+  }
+
+  escalateQuestionTicket(params: {
+    readonly ticketId: string;
+    readonly target: "pm" | "human";
+    readonly leaderContext: string;
+    readonly recommendation?: string;
+    readonly actorKind: string;
+    readonly actorId: string;
+  }): QuestionTicketView | null {
+    const nextStatus: QuestionTicketStatus = params.target === "human" ? "awaiting_human" : "escalated_to_pm";
+    const res = this.db
+      .prepare(
+        `UPDATE sf_question_tickets
+         SET status = ?, leader_context = ?, recommendation = ?, handled_by_kind = ?, handled_by_id = ?
+         WHERE ticket_id = ? AND status IN ('routed_to_leader', 'escalated_to_pm')`,
+      )
+      .run(
+        nextStatus,
+        params.leaderContext.trim(),
+        (params.recommendation ?? "").trim(),
+        params.actorKind,
+        params.actorId,
+        params.ticketId,
+      );
+    if (Number(res.changes) === 0) return null;
+    return this.getQuestionTicket(params.ticketId);
+  }
+
+  resolveQuestionTicket(params: {
+    readonly ticketId: string;
+    readonly status: "answered" | "aborted" | "timed_out";
+    readonly answers?: readonly QuestionAnswerItem[] | null;
+    readonly handledByKind?: string;
+    readonly handledById?: string;
+  }): QuestionTicketView | null {
+    const res = this.db
+      .prepare(
+        `UPDATE sf_question_tickets
+         SET status = ?, answers_json = ?, handled_by_kind = COALESCE(?, handled_by_kind),
+             handled_by_id = COALESCE(?, handled_by_id), resolved_at = ?
+         WHERE ticket_id = ? AND status IN ('routed_to_leader', 'escalated_to_pm', 'awaiting_human')`,
+      )
+      .run(
+        params.status,
+        params.answers ? JSON.stringify(params.answers) : null,
+        params.handledByKind ?? null,
+        params.handledById ?? null,
+        nowIso(),
+        params.ticketId,
+      );
+    if (Number(res.changes) === 0) return null;
+    return this.getQuestionTicket(params.ticketId);
+  }
+
+  patrolProject(projectKey: string): ProjectPatrolReport | null {
+    const detail = this.getProjectDetail(projectKey);
+    if (!detail) return null;
+    const streams = detail.streams.map((s) => {
+      const openTickets = detail.questionTickets.filter(
+        (t) => t.streamId === s.streamId && (t.status === "routed_to_leader" || t.status === "escalated_to_pm" || t.status === "awaiting_human"),
+      ).length;
+      let alert: string | null = null;
+      if (s.progress.blockedLeaves > 0) alert = `存在 ${s.progress.blockedLeaves} 个阻塞任务节点，建议巡视纠偏`;
+      else if (openTickets > 0) alert = `有 ${openTickets} 条执行提问待响应`;
+      else if (s.status === "active" && s.progress.state === "not_started") alert = "尚未同步时间线任务树";
+      return {
+        streamId: s.streamId,
+        name: s.name,
+        leaderBotName: s.leaderBotName,
+        weight: s.progressWeight,
+        progress: s.progress,
+        sessionCount: s.sessionCount,
+        openTickets,
+        alert,
+      };
+    });
+    return {
+      projectId: detail.project.projectId,
+      projectName: detail.project.name,
+      overallProgress: detail.project.progress,
+      streams,
+      awaitingHumanTickets: detail.questionTickets.filter((t) => t.status === "awaiting_human").length,
+      routedLeaderTickets: detail.questionTickets.filter((t) => t.status === "routed_to_leader" || t.status === "escalated_to_pm").length,
+      keyResultsSummary: {
+        total: detail.keyResults.length,
+        achieved: detail.keyResults.filter((k) => k.status === "achieved").length,
+        atRisk: detail.keyResults.filter((k) => k.status === "at_risk").length,
+      },
+    };
   }
 
   saveProjectGoal(projectKey: string, title: string, content: string, author: string): DocRecordView | null {
@@ -371,14 +896,32 @@ export class M1ProjectsStore {
       .prepare("SELECT * FROM sf_sessions WHERE host = ? AND session_id = ?")
       .get(input.host, input.sessionId);
 
-    // Resolve projectId via longest-prefix cwd match if omitted
+    // Resolve projectId & optional streamId via longest-prefix match across ALL `sf_project_roots`
     let projectId = input.projectId ?? (existing?.project_id ? String(existing.project_id) : null);
+    let streamId = input.streamId ?? (existing?.stream_id ? String(existing.stream_id) : null);
     if (!projectId && input.cwd) {
-      const candidates = this.db
+      const multiRoots = this.db
+        .prepare(
+          `SELECT r.project_id, r.stream_id, r.path
+           FROM sf_project_roots r
+           JOIN sf_projects p ON p.project_id = r.project_id
+           WHERE p.status <> 'archived'`,
+        )
+        .all()
+        .map((r) => ({
+          projectId: String(r.project_id),
+          streamId: r.stream_id === null || r.stream_id === undefined ? null : String(r.stream_id),
+          path: String(r.path),
+        }));
+      const legacyRoots = this.db
         .prepare("SELECT project_id, root_path FROM sf_projects WHERE root_path IS NOT NULL AND status <> 'archived'")
         .all()
-        .map((r) => ({ projectId: String(r.project_id), rootPath: String(r.root_path) }));
-      projectId = matchProjectByCwd(candidates, input.cwd);
+        .map((r) => ({ projectId: String(r.project_id), streamId: null, path: String(r.root_path) }));
+      const matched = matchProjectRootByCwd([...multiRoots, ...legacyRoots], input.cwd);
+      if (matched) {
+        projectId = matched.projectId;
+        if (!streamId && matched.streamId) streamId = matched.streamId;
+      }
     }
 
     // Resolve botId: explicit > existing > flagship main-brain BOT (never null!)
@@ -422,7 +965,7 @@ export class M1ProjectsStore {
         .run(
           botId,
           projectId,
-          input.streamId ?? null,
+          streamId ?? null,
           input.cwd ?? null,
           input.title ?? null,
           status,
@@ -447,7 +990,7 @@ export class M1ProjectsStore {
         input.sessionId,
         botId,
         projectId,
-        input.streamId ?? null,
+        streamId ?? null,
         input.parentSessionUid ?? null,
         input.cwd ?? null,
         input.title ?? null,

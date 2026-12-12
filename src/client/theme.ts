@@ -217,15 +217,144 @@ export const SCOPED_PANEL_CSS = `
 }
 .sf-main {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  padding: 20px 24px 32px;
+  padding: 16px 22px 24px;
 }
 .sf-container {
-  max-width: 1180px;
+  max-width: 1240px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
+}
+/* Viewport-bounded one-screen panes: prevent any single long list from stretching the entire console */
+.sf-pane-scroll {
+  overflow-y: auto;
+  min-height: 0;
+  scrollbar-width: thin;
+  scrollbar-color: var(--sf-border-strong) transparent;
+}
+.sf-pane-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.sf-pane-scroll::-webkit-scrollbar-thumb {
+  background: var(--sf-border-strong);
+  border-radius: 999px;
+}
+.sf-pane-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.sf-subtabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  background: var(--sf-surface-subtle);
+  border: 1px solid var(--sf-border);
+  border-radius: 9px;
+}
+.sf-subtab {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--sf-ink-2);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  padding: 5px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  transition: background 110ms ease, color 110ms ease;
+}
+.sf-subtab:hover {
+  color: var(--sf-ink);
+  background: var(--sf-surface-hover);
+}
+.sf-subtab[data-active="true"] {
+  background: var(--sf-surface);
+  color: var(--sf-ink);
+  font-weight: 600;
+  box-shadow: var(--sf-shadow-sm);
+}
+/* Custom <SfSelect> dropdown replacing ugly browser native <select> */
+.sf-select-trigger {
+  appearance: none;
+  font: inherit;
+  font-size: 13px;
+  color: var(--sf-ink);
+  background: var(--sf-surface);
+  border: 1px solid var(--sf-border-strong);
+  border-radius: 8px;
+  padding: 6px 10px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 33px;
+  transition: border-color 120ms ease, box-shadow 120ms ease, background 120ms ease;
+}
+.sf-select-trigger:hover:not(:disabled) {
+  background: var(--sf-surface-hover);
+}
+.sf-select-trigger:focus-visible,
+.sf-select-trigger[aria-expanded="true"] {
+  outline: none;
+  border-color: var(--sf-accent);
+  box-shadow: 0 0 0 2px var(--sf-accent-soft);
+}
+.sf-select-trigger:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.sf-select-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  min-width: 100%;
+  max-height: 260px;
+  overflow-y: auto;
+  z-index: 60;
+  background: var(--sf-surface);
+  border: 1px solid var(--sf-border-strong);
+  border-radius: 10px;
+  padding: 4px;
+  box-shadow: var(--sf-shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sf-select-option {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--sf-ink);
+  font: inherit;
+  font-size: 13px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  transition: background 90ms ease;
+}
+.sf-select-option[data-active="true"],
+.sf-select-option:hover {
+  background: var(--sf-surface-hover);
+}
+.sf-select-option[data-selected="true"] {
+  background: var(--sf-accent-soft);
+  color: var(--sf-accent);
 }
 .sf-grid-4 {
   display: grid;
@@ -302,6 +431,7 @@ export const SCOPED_PANEL_CSS = `
 .sf-input, .sf-select, .sf-textarea {
   font: inherit;
   font-size: 13px;
+  min-width: 0;
   color: var(--sf-ink);
   background: var(--sf-surface);
   border: 1px solid var(--sf-border-strong);

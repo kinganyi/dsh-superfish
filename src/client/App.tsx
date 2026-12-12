@@ -147,7 +147,7 @@ export function SuperfishMainPanel(props: {
             <SuperfishBrandMark size={20} />
           </span>
           <span>SuperFish</span>
-          <Badge tone="accent">v2.1</Badge>
+          <Badge tone="accent">v2.2</Badge>
         </div>
 
         <nav className="sf-tabs" role="tablist" aria-label="SuperFish 主导航">

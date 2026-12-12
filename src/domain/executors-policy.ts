@@ -67,6 +67,20 @@ export interface AiBudgetView {
   readonly updatedAt: string;
 }
 
+export const DECIDER_KINDS = [
+  "distill",
+  "extract",
+  "review",
+  "assign",
+  "function_candidate",
+] as const;
+
+export type DeciderKind = (typeof DECIDER_KINDS)[number];
+
+export function isValidDeciderKind(kind: string): kind is DeciderKind {
+  return (DECIDER_KINDS as readonly string[]).includes(kind);
+}
+
 export interface DeciderView {
   readonly deciderId: string;
   readonly kind: string;

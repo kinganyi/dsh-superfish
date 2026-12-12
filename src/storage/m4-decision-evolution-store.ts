@@ -5,11 +5,15 @@
  */
 import {
   buildHumanStoryCard,
+  classifyProposalRiskTier,
   distillEditPreference,
   runBackgroundPreflight,
+  type AnalysisBatchView,
+  type AnalysisOverviewView,
   type DecisionProposalView,
   type EvolutionInboxView,
   type HumanSignalView,
+  type PendingApprovalCardView,
   type PreflightCheckSummary,
   type ReplayCaseInput,
 } from "../domain/decision-evolution.ts";
@@ -50,16 +54,30 @@ export interface AiTaskRowView {
 export class M4DecisionEvolutionStore {
   private readonly controlDb: SqlDatabase;
   private readonly memoryDb: SqlDatabase;
+  private readonly corpusDb: SqlDatabase;
   private readonly m3: M3MemoryVaultStore;
 
   constructor(deps: {
     readonly controlDb: SqlDatabase;
     readonly memoryDb: SqlDatabase;
+    readonly corpusDb: SqlDatabase;
     readonly m3: M3MemoryVaultStore;
   }) {
     this.controlDb = deps.controlDb;
     this.memoryDb = deps.memoryDb;
+    this.corpusDb = deps.corpusDb;
     this.m3 = deps.m3;
+  }
+
+  getMaxReadyPerScope(): number {
+    const row = this.controlDb
+      .prepare("SELECT value_json FROM sf_settings_kv WHERE key = 'evolution_rate_limit'")
+      .get();
+    if (!row) return 3;
+    const parsed = parseJsonSafe<Record<string, unknown>>(row.value_json, {});
+    const val = Number(parsed.maxReadyPerScope);
+    if (!Number.isFinite(val)) return 3;
+    return Math.max(1, Math.min(20, Math.floor(val)));
   }
 
   private findLinkedFunction(scopeId: string): { readonly functionId: string; readonly name: string } | null {
@@ -97,20 +115,27 @@ export class M4DecisionEvolutionStore {
     const hasPreflight = preflight !== null && typeof preflight.passed === "boolean";
     const storedCard = parseJsonSafe<DecisionProposalView["storyCard"] | null>(r.story_card_json, null);
     const fn = this.findLinkedFunction(scopeId);
+    const fallbackCard = buildHumanStoryCard({
+      proposalId,
+      scopeId,
+      kind: String(r.kind),
+      title: String(r.title),
+      body: String(r.body),
+      proposedBy: String(r.proposed_by),
+      preflight: hasPreflight ? preflight : null,
+      linkedFunctionName: fn?.name ?? null,
+      linkedFunctionId: fn?.functionId ?? null,
+    });
     const storyCard =
       storedCard && typeof storedCard.headline === "string"
-        ? storedCard
-        : buildHumanStoryCard({
-            proposalId,
-            scopeId,
-            kind: String(r.kind),
-            title: String(r.title),
-            body: String(r.body),
-            proposedBy: String(r.proposed_by),
-            preflight: hasPreflight ? preflight : null,
-            linkedFunctionName: fn?.name ?? null,
-            linkedFunctionId: fn?.functionId ?? null,
-          });
+        ? {
+            ...storedCard,
+            evidenceBasis:
+              typeof storedCard.evidenceBasis === "string" && storedCard.evidenceBasis.trim().length > 0
+                ? storedCard.evidenceBasis
+                : fallbackCard.evidenceBasis,
+          }
+        : fallbackCard;
     const editCount = Number(
       this.memoryDb
         .prepare("SELECT count(*) AS n FROM mem_admission_edits WHERE proposal_id = ? AND revision > 0")
@@ -125,11 +150,13 @@ export class M4DecisionEvolutionStore {
       : undefined;
     const displayTitle = adoptedEdit ? String(adoptedEdit.title) : String(r.title);
     const displayBody = adoptedEdit ? String(adoptedEdit.body) : String(r.body);
+    const kind = String(r.kind) as DecisionProposalView["kind"];
 
     return {
       proposalId,
       scopeId,
-      kind: String(r.kind) as DecisionProposalView["kind"],
+      kind,
+      riskTier: classifyProposalRiskTier(kind),
       title: displayTitle,
       body: displayBody,
       status: String(r.status) as DecisionProposalView["status"],
@@ -196,13 +223,37 @@ export class M4DecisionEvolutionStore {
       }));
 
     const { fn, cases } = this.getCasesForScope(scopeId);
-    const preflight = runBackgroundPreflight({
+    let preflight = runBackgroundPreflight({
       title,
       body,
       existingScopeEntries: existingEntries,
       contentHash: hash,
       cases,
     });
+    let nextReadyState: "ready" | "brewing" = preflight.passed ? "ready" : "brewing";
+
+    // Soft Rate-Limiting: prevent rubber-stamp approval fatigue (`<= maxReadyPerScope` ready per scope)
+    if (preflight.passed) {
+      const maxReady = this.getMaxReadyPerScope();
+      const activeReadyInScope = Number(
+        this.memoryDb
+          .prepare(
+            `SELECT count(*) AS n FROM mem_admissions
+             WHERE status = 'proposed' AND ready_state = 'ready'
+               AND scope_id = ? AND proposal_id <> ?`,
+          )
+          .get(scopeId, proposalId)?.n ?? 0,
+      );
+      if (activeReadyInScope >= maxReady) {
+        nextReadyState = "brewing";
+        preflight = {
+          ...preflight,
+          rateLimited: true,
+          blockingReason: `该领域已有 ${activeReadyInScope} 条待拍板（上限 ${maxReady} 条），本条已预检通过并排队等候，待消化后自动顶上`,
+        };
+      }
+    }
+
     const storyCard = buildHumanStoryCard({
       proposalId,
       scopeId,
@@ -214,7 +265,6 @@ export class M4DecisionEvolutionStore {
       linkedFunctionName: fn?.name ?? null,
       linkedFunctionId: fn?.functionId ?? null,
     });
-    const nextReadyState = preflight.passed ? "ready" : "brewing";
 
     this.memoryDb
       .prepare(
@@ -232,6 +282,23 @@ export class M4DecisionEvolutionStore {
 
     const updated = this.memoryDb.prepare("SELECT * FROM mem_admissions WHERE proposal_id = ?").get(proposalId)!;
     return this.mapProposalRow(updated);
+  }
+
+  private promoteNextRateLimited(scopeId: string): void {
+    const candidates = this.memoryDb
+      .prepare(
+        `SELECT proposal_id, preflight_json FROM mem_admissions
+         WHERE status = 'proposed' AND ready_state = 'brewing' AND scope_id = ?
+         ORDER BY proposed_at ASC LIMIT 10`,
+      )
+      .all(scopeId);
+    for (const c of candidates) {
+      const pf = parseJsonSafe<PreflightCheckSummary | null>(c.preflight_json, null);
+      if (pf && pf.passed && pf.rateLimited) {
+        this.runPreflightForProposal(String(c.proposal_id));
+        break;
+      }
+    }
   }
 
   getProposal(proposalId: string): DecisionProposalView | null {
@@ -284,6 +351,7 @@ export class M4DecisionEvolutionStore {
     return {
       ready: readyRows.map((r) => this.mapProposalRow(r)),
       brewing: brewingRows.map((r) => this.mapProposalRow(r)),
+      highRiskApprovals: this.listPendingHighRiskApprovals(),
       metrics: {
         readyCount: readyRows.length,
         brewingCount: brewingRows.length,
@@ -294,6 +362,8 @@ export class M4DecisionEvolutionStore {
         activeCases,
       },
       recentSignals,
+      analysisOverview: this.getAnalysisOverview(),
+      maxReadyPerScope: this.getMaxReadyPerScope(),
     };
   }
 
@@ -494,7 +564,7 @@ export class M4DecisionEvolutionStore {
       )
       .run(adoptedEditId, params.actorId, now, writeRes.entry.entryId, params.proposalId);
 
-    // Fire HumanSignalBus!
+    // Fire HumanSignalBus! (Pure factual diff — ZERO AI-fabricated abstract rules)
     let signalInfo: { readonly signalId: string; readonly distilledCaseId: string | null };
     if (wasEdited) {
       const pref = distillEditPreference(origBody, finalBody);
@@ -505,14 +575,19 @@ export class M4DecisionEvolutionStore {
         scopeId,
         actor: params.actorId,
         payload: {
-          summary: `改后采纳「${finalTitle}」并静默沉淀校准偏好`,
+          summary: `改后采纳「${finalTitle}」（已改 ${pref.changedLines} 处，+${pref.addedChars} / -${pref.removedChars} 字），原文与定稿已客观留档`,
+          changedLines: pref.changedLines,
+          addedChars: pref.addedChars,
+          removedChars: pref.removedChars,
           addedLines: pref.addedLines,
           removedLines: pref.removedLines,
+          originalExcerpt: pref.originalExcerpt,
+          editedExcerpt: pref.editedExcerpt,
         },
         silentCase: {
           kind: "calibration",
           sourceKind: "edit_diff",
-          title: `口味校准：${finalTitle}`,
+          title: `定稿对照：${finalTitle}`,
           expectedBehavior: pref.distilledExpected,
           avoidBehavior: pref.distilledAvoid,
         },
@@ -527,6 +602,8 @@ export class M4DecisionEvolutionStore {
         payload: { summary: `直接采纳「${finalTitle}」`, publishedEntryId: writeRes.entry.entryId },
       });
     }
+
+    this.promoteNextRateLimited(scopeId);
 
     return {
       ok: true,
@@ -583,6 +660,7 @@ export class M4DecisionEvolutionStore {
       },
     });
     const downgradeLevel = this.bumpAttentionDecay(`scope:${scopeId}`, 1);
+    this.promoteNextRateLimited(scopeId);
 
     return {
       ok: true,
@@ -667,7 +745,7 @@ export class M4DecisionEvolutionStore {
     this.controlDb
       .prepare(
         `INSERT INTO sf_deciders (decider_id, kind, tier_tag, target_kind, target_ref, enabled, created_at, updated_at)
-         VALUES (?, 'judge', 'standard', 'model', 'model:dsh-default', 1, ?, ?)`,
+         VALUES (?, 'review', 'standard', 'model', 'model:dsh-default', 1, ?, ?)`,
       )
       .run(deciderId, now, now);
     return { deciderId, targetKind: "model", targetRef: "model:dsh-default" };
@@ -792,5 +870,419 @@ export class M4DecisionEvolutionStore {
         )
         .run(nextId("aiPending"), taskId, reasonCode, JSON.stringify(detail), now);
     });
+  }
+
+  // ── v2.2 Unmount Strongest Negative Signal + High-Risk Approvals ──────────
+
+  recordUnmountFeedbackSignal(botId: string, functionId: string, actorId: string): {
+    readonly signalId: string;
+    readonly distilledCaseId: string | null;
+  } {
+    const bot = this.controlDb.prepare("SELECT name FROM sf_bots WHERE bot_id = ?").get(botId);
+    const fn = this.controlDb.prepare("SELECT name, slug FROM sf_functions WHERE function_id = ?").get(functionId);
+    const botName = bot ? String(bot.name) : botId;
+    const fnName = fn ? String(fn.name) : functionId;
+    return this.recordSignalAndDistill({
+      kind: "reject_reason",
+      targetKind: "bot_function_unmount",
+      targetId: functionId,
+      scopeId: fn ? String(fn.slug) : functionId,
+      actor: actorId,
+      payload: {
+        summary: `从「${botName}」主动卸载职能「${fnName}」（最强负反馈信号）`,
+        botId,
+        botName,
+        functionId,
+        functionName: fnName,
+      },
+      silentCase: {
+        kind: "negative",
+        sourceKind: "reject_reason",
+        title: `主动卸载负反馈：${botName} 卸载 ${fnName}`,
+        expectedBehavior: `复核职能「${fnName}」的适用边界与 does_not_cover，确保匹配「${botName}」真实场景`,
+        avoidBehavior: `避免未核对边界就将「${fnName}」继续挂载给「${botName}」`,
+      },
+    });
+  }
+
+  listPendingHighRiskApprovals(): readonly PendingApprovalCardView[] {
+    const rows = this.controlDb
+      .prepare("SELECT * FROM sf_approvals WHERE status = 'pending' ORDER BY requested_at DESC LIMIT 30")
+      .all();
+    return rows.map((r) => {
+      const card = parseJsonSafe<Record<string, unknown>>(r.story_card_json, {});
+      const headline =
+        typeof card.headline === "string" && card.headline.trim().length > 0
+          ? card.headline.trim()
+          : String(r.note || `高风险放行请求（${String(r.subject_kind)}）`);
+      return {
+        approvalId: String(r.approval_id),
+        subjectKind: String(r.subject_kind),
+        subjectId: String(r.subject_id),
+        headline,
+        requestedBy: String(r.requested_by),
+        requestedAt: String(r.requested_at),
+        note: String(r.note ?? ""),
+      };
+    });
+  }
+
+  decideHighRiskApproval(params: {
+    readonly approvalId: string;
+    readonly decision: "approved" | "rejected";
+    readonly actorId: string;
+    readonly note?: string;
+  }): boolean {
+    const now = nowIso();
+    const info = this.controlDb
+      .prepare(
+        `UPDATE sf_approvals
+         SET status = ?, ready_state = 'decided', decided_by = ?, decided_at = ?,
+             note = CASE WHEN length(trim(?)) > 0 THEN ? ELSE note END
+         WHERE approval_id = ? AND status = 'pending'`,
+      )
+      .run(params.decision, params.actorId, now, params.note ?? "", params.note ?? "", params.approvalId);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  // ── v2.2 Externalized Resumable Vault & Corpus Analysis Group Engine ──────
+
+  private mapAnalysisBatch(r: Record<string, unknown>): AnalysisBatchView {
+    return {
+      batchId: String(r.batch_id),
+      groupKind: String(r.group_kind) as AnalysisBatchView["groupKind"],
+      stage: Number(r.stage ?? 1),
+      cursorStart: Number(r.cursor_start ?? 0),
+      cursorEnd: Number(r.cursor_end ?? 0),
+      itemCount: Number(r.item_count ?? 0),
+      status: String(r.status) as AnalysisBatchView["status"],
+      keptCount: Number(r.kept_count ?? 0),
+      junkCount: Number(r.junk_count ?? 0),
+      proposalsCreated: Number(r.proposals_created ?? 0),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  getAnalysisOverview(): AnalysisOverviewView {
+    const vaultTotalDocs = Number(this.memoryDb.prepare("SELECT count(*) AS n FROM vault_doc").get()?.n ?? 0);
+    const vaultAnalyzedDocs = Number(this.controlDb.prepare("SELECT count(*) AS n FROM sf_vault_doc_meta").get()?.n ?? 0);
+    const corpusTotalSegments = Number(
+      this.corpusDb.prepare("SELECT count(*) AS n FROM corpus_segment WHERE shadowed = 0").get()?.n ?? 0,
+    );
+    const corpusTriagedSegments = Number(
+      this.controlDb.prepare("SELECT count(*) AS n FROM sf_corpus_triage").get()?.n ?? 0,
+    );
+    const corpusHighValueSegments = Number(
+      this.controlDb.prepare("SELECT count(*) AS n FROM sf_corpus_triage WHERE verdict = 'high_value'").get()?.n ?? 0,
+    );
+    const corpusJunkSegments = Number(
+      this.controlDb.prepare("SELECT count(*) AS n FROM sf_corpus_triage WHERE verdict = 'junk'").get()?.n ?? 0,
+    );
+    const analystSessionsExcluded = Number(
+      this.controlDb.prepare("SELECT count(*) AS n FROM sf_sessions WHERE is_analyst = 1").get()?.n ?? 0,
+    );
+    const recentBatches = this.controlDb
+      .prepare("SELECT * FROM sf_analysis_batches ORDER BY created_at DESC LIMIT 12")
+      .all()
+      .map((r) => this.mapAnalysisBatch(r));
+
+    return {
+      vaultTotalDocs,
+      vaultAnalyzedDocs,
+      corpusTotalSegments,
+      corpusTriagedSegments,
+      corpusHighValueSegments,
+      corpusJunkSegments,
+      analystSessionsExcluded,
+      recentBatches,
+    };
+  }
+
+  pullNextAnalysisBatch(params: {
+    readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
+    readonly batchSize?: number;
+    readonly analystSessionUid?: string | null;
+  }): {
+    readonly batch: AnalysisBatchView;
+    readonly items: ReadonlyArray<Record<string, unknown>>;
+  } {
+    const now = nowIso();
+    // Recursion Guard: immediately flag the analyst session so its own dialogue NEVER re-enters corpus analysis!
+    if (params.analystSessionUid && params.analystSessionUid.trim().length > 0) {
+      const sid = params.analystSessionUid.trim();
+      this.controlDb
+        .prepare("UPDATE sf_sessions SET is_analyst = 1 WHERE session_uid = ? OR session_id = ?")
+        .run(sid, sid);
+    }
+
+    const batchId = nextId("analysisBatch");
+    const items: Array<Record<string, unknown>> = [];
+    let stage = 1;
+    let cursorStart = 0;
+    let cursorEnd = 0;
+
+    if (params.groupKind === "vault_analysis") {
+      const limit = Math.max(1, Math.min(30, Math.floor(params.batchSize ?? 10)));
+      const analyzedSet = new Set(
+        this.controlDb
+          .prepare("SELECT doc_id FROM sf_vault_doc_meta")
+          .all()
+          .map((r) => String(r.doc_id)),
+      );
+      // Explicit non-ns columns only (prevents 64-bit mtime_ns BigInt RangeError!)
+      const candidates = this.memoryDb
+        .prepare(
+          `SELECT d.doc_id, d.rel_path, d.title, d.current_version, d.ai_visible, v.body
+           FROM vault_doc d
+           LEFT JOIN vault_version v ON v.doc_id = d.doc_id AND v.version = d.current_version
+           ORDER BY d.rel_path ASC`,
+        )
+        .all();
+      let idx = 0;
+      for (const row of candidates) {
+        idx += 1;
+        const docId = String(row.doc_id);
+        if (analyzedSet.has(docId)) continue;
+        if (items.length === 0) cursorStart = idx;
+        cursorEnd = idx;
+        items.push({
+          docId,
+          relPath: String(row.rel_path),
+          title: String(row.title || row.rel_path),
+          aiVisible: Number(row.ai_visible ?? 1) === 1,
+          excerpt: String(row.body ?? "").slice(0, 1200),
+        });
+        if (items.length >= limit) break;
+      }
+    } else if (params.groupKind === "corpus_triage") {
+      const limit = Math.max(1, Math.min(200, Math.floor(params.batchSize ?? 50)));
+      const analystHostIds = new Set(
+        this.controlDb
+          .prepare("SELECT session_id FROM sf_sessions WHERE is_analyst = 1")
+          .all()
+          .map((r) => String(r.session_id)),
+      );
+      const maxTriaged = Number(
+        this.controlDb.prepare("SELECT COALESCE(MAX(segment_id), 0) AS mx FROM sf_corpus_triage").get()?.mx ?? 0,
+      );
+      const maxRunningEnd = Number(
+        this.controlDb
+          .prepare(
+            "SELECT COALESCE(MAX(cursor_end), 0) AS mx FROM sf_analysis_batches WHERE group_kind = 'corpus_triage' AND status IN ('running', 'done')",
+          )
+          .get()?.mx ?? 0,
+      );
+      const afterId = Math.max(maxTriaged, maxRunningEnd);
+      const rows = this.corpusDb
+        .prepare(
+          `SELECT id, host, session_id, role, occurred_at, text
+           FROM corpus_segment
+           WHERE shadowed = 0 AND id > ?
+           ORDER BY id ASC LIMIT ?`,
+        )
+        .all(afterId, limit * 3);
+
+      for (const r of rows) {
+        const hostSid = String(r.session_id);
+        if (analystHostIds.has(hostSid)) continue;
+        const segId = Number(r.id);
+        if (items.length === 0) cursorStart = segId;
+        cursorEnd = segId;
+        items.push({
+          segmentId: segId,
+          host: String(r.host),
+          sessionId: hostSid,
+          role: String(r.role),
+          occurredAt: String(r.occurred_at),
+          excerpt: String(r.text ?? "").slice(0, 500),
+        });
+        if (items.length >= limit) break;
+      }
+    } else {
+      // Stage 2: Deep Distillation over high_value triaged segments (read-only on corpus.sqlite!)
+      stage = 2;
+      const limit = Math.max(1, Math.min(50, Math.floor(params.batchSize ?? 20)));
+      const afterId = Number(
+        this.controlDb
+          .prepare(
+            "SELECT COALESCE(MAX(cursor_end), 0) AS mx FROM sf_analysis_batches WHERE group_kind = 'corpus_distill' AND status IN ('running', 'done')",
+          )
+          .get()?.mx ?? 0,
+      );
+      const hvRows = this.controlDb
+        .prepare(
+          `SELECT segment_id, reason, bot_id FROM sf_corpus_triage
+           WHERE verdict = 'high_value' AND segment_id > ?
+           ORDER BY segment_id ASC LIMIT ?`,
+        )
+        .all(afterId, limit);
+      for (const hv of hvRows) {
+        const segId = Number(hv.segment_id);
+        const seg = this.corpusDb
+          .prepare("SELECT id, host, session_id, role, occurred_at, text FROM corpus_segment WHERE id = ?")
+          .get(segId);
+        if (!seg) continue;
+        if (items.length === 0) cursorStart = segId;
+        cursorEnd = segId;
+        items.push({
+          segmentId: segId,
+          host: String(seg.host),
+          sessionId: String(seg.session_id),
+          role: String(seg.role),
+          occurredAt: String(seg.occurred_at),
+          triageReason: String(hv.reason ?? ""),
+          excerpt: String(seg.text ?? "").slice(0, 1200),
+        });
+      }
+    }
+
+    const status = items.length > 0 ? "running" : "done";
+    this.controlDb
+      .prepare(
+        `INSERT INTO sf_analysis_batches
+         (batch_id, group_kind, stage, cursor_start, cursor_end, item_count, status, analyst_session_uid,
+          kept_count, junk_count, proposals_created, summary_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, '{}', ?, ?)`,
+      )
+      .run(
+        batchId,
+        params.groupKind,
+        stage,
+        cursorStart,
+        cursorEnd,
+        items.length,
+        status,
+        params.analystSessionUid ?? null,
+        now,
+        now,
+      );
+
+    const row = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(batchId)!;
+    return { batch: this.mapAnalysisBatch(row), items };
+  }
+
+  reportAnalysisBatch(params: {
+    readonly batchId: string;
+    readonly classifications?: ReadonlyArray<{
+      readonly docId: string;
+      readonly category: string;
+      readonly summary?: string;
+    }>;
+    readonly triageVerdicts?: ReadonlyArray<{
+      readonly segmentId: number;
+      readonly verdict: "high_value" | "junk" | "skip";
+      readonly reason?: string;
+      readonly botId?: string | null;
+    }>;
+    readonly proposals?: ReadonlyArray<{
+      readonly scopeId: string;
+      readonly kind: "rule" | "lesson" | "procedure" | "preference";
+      readonly title: string;
+      readonly body: string;
+    }>;
+    readonly actorId: string;
+  }): {
+    readonly ok: true;
+    readonly batch: AnalysisBatchView;
+    readonly classificationsSaved: number;
+    readonly triageSaved: number;
+    readonly proposalsCreated: number;
+  } | {
+    readonly ok: false;
+    readonly code: string;
+    readonly message: string;
+  } {
+    const existing = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(params.batchId);
+    if (!existing) {
+      return { ok: false, code: "BATCH_NOT_FOUND", message: `未找到分析批次：${params.batchId}` };
+    }
+    const now = nowIso();
+    let classificationsSaved = 0;
+    let triageSaved = 0;
+    let keptCount = 0;
+    let junkCount = 0;
+    let proposalsCreated = 0;
+
+    inImmediateTx(this.controlDb, () => {
+      for (const c of params.classifications ?? []) {
+        if (!c.docId || !c.category.trim()) continue;
+        this.controlDb
+          .prepare(
+            `INSERT INTO sf_vault_doc_meta (doc_id, category, summary, analyzed_batch_id, updated_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(doc_id) DO UPDATE SET
+               category = excluded.category,
+               summary = excluded.summary,
+               analyzed_batch_id = excluded.analyzed_batch_id,
+               updated_at = excluded.updated_at`,
+          )
+          .run(c.docId, c.category.trim(), (c.summary ?? "").trim(), params.batchId, now);
+        classificationsSaved += 1;
+      }
+
+      for (const t of params.triageVerdicts ?? []) {
+        if (!Number.isFinite(t.segmentId)) continue;
+        const verdict = t.verdict === "high_value" || t.verdict === "junk" ? t.verdict : "skip";
+        if (verdict === "high_value") keptCount += 1;
+        if (verdict === "junk") junkCount += 1;
+        this.controlDb
+          .prepare(
+            `INSERT INTO sf_corpus_triage (segment_id, batch_id, verdict, reason, bot_id, triaged_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(segment_id) DO UPDATE SET
+               batch_id = excluded.batch_id,
+               verdict = excluded.verdict,
+               reason = excluded.reason,
+               bot_id = excluded.bot_id,
+               triaged_at = excluded.triaged_at`,
+          )
+          .run(Math.floor(t.segmentId), params.batchId, verdict, (t.reason ?? "").trim(), t.botId ?? null, now);
+        triageSaved += 1;
+      }
+    });
+
+    // Proposals ALWAYS flow through Ready-Only DecisionHub (NEVER directly into mem_entries!)
+    for (const p of params.proposals ?? []) {
+      if (!p.title.trim() || !p.body.trim()) continue;
+      try {
+        this.createProposal({
+          scopeId: p.scopeId.trim() || "general",
+          kind: p.kind,
+          title: p.title.trim(),
+          body: p.body.trim(),
+          proposedBy: `analysis:${params.batchId}`,
+          autoPreflight: true,
+        });
+        proposalsCreated += 1;
+      } catch {
+        // Ignore exact content-hash duplicate proposals cleanly
+      }
+    }
+
+    this.controlDb
+      .prepare(
+        `UPDATE sf_analysis_batches
+         SET status = 'done', kept_count = ?, junk_count = ?, proposals_created = ?,
+             summary_json = ?, updated_at = ?
+         WHERE batch_id = ?`,
+      )
+      .run(
+        keptCount,
+        junkCount,
+        proposalsCreated,
+        JSON.stringify({ classificationsSaved, triageSaved, proposalsCreated, actorId: params.actorId }),
+        now,
+        params.batchId,
+      );
+
+    const updated = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(params.batchId)!;
+    return {
+      ok: true,
+      batch: this.mapAnalysisBatch(updated),
+      classificationsSaved,
+      triageSaved,
+      proposalsCreated,
+    };
   }
 }

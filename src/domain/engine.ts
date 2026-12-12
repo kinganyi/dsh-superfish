@@ -39,11 +39,19 @@ import {
   type DocRecordView,
   type PresenceView,
   type ProjectDetailView,
+  type ProjectKeyResultView,
+  type ProjectPatrolReport,
+  type ProjectRootView,
   type ProjectSummaryView,
+  type QuestionAnswerItem,
+  type QuestionItemSpec,
+  type QuestionTicketStatus,
+  type QuestionTicketView,
   type RoomMessageView,
   type RoomView,
   type ScopeOverlapWarning,
   type SessionView,
+  type StreamView,
   type TimelineLinkView,
 } from "./projects.ts";
 import type {
@@ -53,11 +61,15 @@ import type {
   UpsertSessionInput,
 } from "./storage-port.ts";
 import type {
+  AnalysisBatchView,
+  AnalysisOverviewView,
   DecisionProposalView,
   EvolutionInboxView,
 } from "./decision-evolution.ts";
 import {
+  DECIDER_KINDS,
   evaluateSixLayerPolicy,
+  isValidDeciderKind,
   validateExecutorCommand,
   type AiBudgetView,
   type AuditRowView,
@@ -258,11 +270,11 @@ export class SuperfishEngine {
   }
 
   createProject(input: CreateProjectInput, actorId: string): DomainResult<ProjectSummaryView> {
-    if (!/^[a-z0-9][a-z0-9_-]{1,63}$/.test(input.key)) {
-      return errResult("INVALID_PROJECT_KEY", "Project key must be lowercase alphanumeric/hyphen/underscore (2-64 chars)");
+    if (input.key !== undefined && input.key.trim().length > 0 && !/^[a-z0-9][a-z0-9_-]{1,63}$/.test(input.key.trim())) {
+      return errResult("INVALID_PROJECT_KEY", "项目标识须为小写字母、数字或短横线（2-64 位）");
     }
     if (!input.name || input.name.trim().length === 0) {
-      return errResult("INVALID_PROJECT_NAME", "Project name is required");
+      return errResult("INVALID_PROJECT_NAME", "项目名称不能为空");
     }
     try {
       const created = this.storage.createProject(input);
@@ -290,6 +302,303 @@ export class SuperfishEngine {
     } catch (err) {
       return errResult("PROJECT_CREATE_FAILED", err instanceof Error ? err.message : String(err));
     }
+  }
+
+  /**
+   * Adds a local working directory binding to a project (or specific stream).
+   * Supports BOTH human owners AND authorized BOTs (verified via 6-layer policy `project.root.bind`).
+   */
+  addProjectRoot(params: {
+    readonly projectKey: string;
+    readonly path: string;
+    readonly label?: string;
+    readonly streamId?: string | null;
+    readonly actorKind?: "human" | "bot" | "worker" | "panel";
+    readonly actorId: string;
+  }): DomainResult<ProjectRootView> {
+    const actorKind = params.actorKind ?? "human";
+    if (!params.path || params.path.trim().length === 0 || /(^|[\\/])\.\.([\\/]|$)|\0/.test(params.path)) {
+      return errResult("INVALID_ROOT_PATH", "目录路径无效或包含非法穿越段");
+    }
+    const detail = this.storage.getProjectDetail(params.projectKey);
+    if (!detail) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+
+    // Policy check when invoked by non-human (e.g. PM / Leader BOT)
+    if (actorKind !== "human") {
+      const check = this.evaluatePolicy({
+        actorKind,
+        actorId: params.actorId,
+        capability: "project.root.bind",
+        scopeKind: "project",
+        scopeId: detail.project.projectId,
+        auditAction: "project.root.bind",
+        auditTargetKind: "project",
+        auditTargetId: detail.project.projectId,
+      });
+      if (!check.ok || !check.data.allowed) {
+        return errResult("POLICY_DENIED", check.ok ? check.data.reason : check.message);
+      }
+    }
+
+    const added = this.storage.addProjectRoot({
+      projectKey: detail.project.key,
+      path: params.path,
+      label: params.label,
+      streamId: params.streamId ?? null,
+      addedBy: `${actorKind}:${params.actorId}`,
+    });
+    if (!added) return errResult("ROOT_ADD_FAILED", "绑定工作目录失败");
+
+    const traceId = nextId("trace");
+    const evt = this.storage.appendEvent({
+      type: "project.root_added",
+      actor: { kind: actorKind, id: params.actorId },
+      subject: { kind: "project", id: detail.project.projectId },
+      payload: { rootId: added.rootId, path: added.path, label: added.label, streamId: added.streamId },
+      refs: [{ kind: "project", id: detail.project.projectId }],
+      traceId,
+    });
+    if (actorKind === "human") {
+      this.storage.appendAudit({
+        actorKind: "human",
+        actorId: params.actorId,
+        action: "project.root.bind",
+        targetKind: "project",
+        targetId: detail.project.projectId,
+        decision: "allow",
+        reason: `bound_dir:${added.path}`,
+        traceId,
+        eventId: evt.eventId,
+      });
+    }
+    return okResult(added, [{ kind: "refresh_panel", scope: "projects" }]);
+  }
+
+  removeProjectRoot(projectKey: string, rootId: string, actorId: string): DomainResult<{ readonly removed: boolean }> {
+    const ok = this.storage.removeProjectRoot(projectKey, rootId);
+    if (!ok) return errResult("ROOT_NOT_FOUND", "未找到对应的工作目录绑定");
+    this.storage.appendAudit({
+      actorKind: "human",
+      actorId,
+      action: "project.root.unbind",
+      targetKind: "project_root",
+      targetId: rootId,
+      decision: "allow",
+      reason: "owner_unbound_directory",
+      traceId: nextId("trace"),
+    });
+    return okResult({ removed: true }, [{ kind: "refresh_panel", scope: "projects" }]);
+  }
+
+  createStream(params: {
+    readonly projectKey: string;
+    readonly name: string;
+    readonly description?: string;
+    readonly leaderBotId?: string | null;
+    readonly weight?: number;
+    readonly actorId: string;
+  }): DomainResult<StreamView> {
+    if (!params.name || params.name.trim().length === 0) {
+      return errResult("INVALID_STREAM_NAME", "工作线名称不能为空");
+    }
+    const created = this.storage.createStream(params);
+    if (!created) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+    this.storage.appendEvent({
+      type: "stream.created",
+      actor: { kind: "human", id: params.actorId },
+      subject: { kind: "stream", id: created.streamId },
+      payload: { projectId: created.projectId, name: created.name, leaderBotId: created.leaderBotId, weight: created.progressWeight },
+      refs: [
+        { kind: "project", id: created.projectId },
+        { kind: "stream", id: created.streamId },
+      ],
+      traceId: nextId("trace"),
+    });
+    return okResult(created, [{ kind: "refresh_panel", scope: "projects" }]);
+  }
+
+  updateStreamLeader(
+    projectKey: string,
+    streamId: string,
+    leaderBotId: string | null,
+    actorId: string,
+    leaderSessionUid?: string | null,
+  ): DomainResult<StreamView> {
+    const updated = this.storage.updateStreamLeader(projectKey, streamId, leaderBotId, leaderSessionUid);
+    if (!updated) return errResult("STREAM_NOT_FOUND", "未找到对应工作线");
+    this.storage.appendEvent({
+      type: "stream.leader_assigned",
+      actor: { kind: "human", id: actorId },
+      subject: { kind: "stream", id: updated.streamId },
+      payload: { leaderBotId: updated.leaderBotId, leaderSessionUid: updated.leaderSessionUid },
+      refs: [
+        { kind: "project", id: updated.projectId },
+        { kind: "stream", id: updated.streamId },
+      ],
+      traceId: nextId("trace"),
+    });
+    return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+  }
+
+  setProjectGovernance(
+    projectKey: string,
+    patch: { readonly defaultBotId?: string | null; readonly leaderQuestionIntercept?: boolean },
+    actorId: string,
+  ): DomainResult<ProjectSummaryView> {
+    const updated = this.storage.setProjectGovernance(projectKey, patch);
+    if (!updated) return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
+    this.storage.appendAudit({
+      actorKind: "human",
+      actorId,
+      action: "project.governance.update",
+      targetKind: "project",
+      targetId: updated.projectId,
+      decision: "allow",
+      reason: `intercept=${String(updated.leaderQuestionIntercept)}`,
+      traceId: nextId("trace"),
+    });
+    return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+  }
+
+  upsertKeyResult(params: {
+    readonly projectKey: string;
+    readonly krId?: string;
+    readonly streamId?: string | null;
+    readonly title: string;
+    readonly acceptance?: string;
+    readonly status?: ProjectKeyResultView["status"];
+    readonly ownerBotId?: string | null;
+    readonly progressPct?: number;
+    readonly actorId: string;
+  }): DomainResult<ProjectKeyResultView> {
+    if (!params.title || params.title.trim().length === 0) {
+      return errResult("INVALID_KR_TITLE", "关键成果标题不能为空");
+    }
+    const saved = this.storage.upsertKeyResult(params);
+    if (!saved) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+    this.storage.appendEvent({
+      type: "project.kr.upserted",
+      actor: { kind: "human", id: params.actorId },
+      subject: { kind: "key_result", id: saved.krId },
+      payload: { projectId: saved.projectId, title: saved.title, status: saved.status, progressPct: saved.progressPct },
+      refs: [{ kind: "project", id: saved.projectId }],
+      traceId: nextId("trace"),
+    });
+    return okResult(saved, [{ kind: "refresh_panel", scope: "projects" }]);
+  }
+
+  deleteKeyResult(krId: string): DomainResult<{ readonly deleted: boolean }> {
+    const ok = this.storage.deleteKeyResult(krId);
+    if (!ok) return errResult("KR_NOT_FOUND", "未找到关键成果");
+    return okResult({ deleted: true }, [{ kind: "refresh_panel", scope: "projects" }]);
+  }
+
+  patrolProject(projectKey: string): DomainResult<ProjectPatrolReport> {
+    const report = this.storage.patrolProject(projectKey);
+    if (!report) return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
+    return okResult(report);
+  }
+
+  createQuestionTicket(params: {
+    readonly projectId: string | null;
+    readonly streamId: string | null;
+    readonly sourceSessionUid: string | null;
+    readonly sourceHostSessionId: string;
+    readonly sourceBotId: string | null;
+    readonly leaderBotId: string | null;
+    readonly leaderSessionUid: string | null;
+    readonly dshCallId?: string | null;
+    readonly questions: readonly QuestionItemSpec[];
+    readonly status?: QuestionTicketStatus;
+  }): DomainResult<QuestionTicketView> {
+    const created = this.storage.createQuestionTicket(params);
+    if (created.projectId) {
+      const room = this.storage.ensureSteeringRoom(created.projectId, "system");
+      const firstQ = created.questions[0]?.question ?? "新执行提问";
+      const summary =
+        created.status === "awaiting_human"
+          ? `【待您必答 · 执行暂停】${created.sourceBotName ?? "执行成员"} 提问：${firstQ}`
+          : `【现场提问已转交负责人】${created.sourceBotName ?? "执行成员"} → ${created.leaderBotName ?? "团队负责人"}：${firstQ}`;
+      this.storage.postRoomMessage({
+        roomId: room.roomId,
+        sessionUid: created.sourceSessionUid,
+        botId: created.sourceBotId,
+        actor: created.sourceBotName ?? "执行成员",
+        kind: created.status === "awaiting_human" ? "decision" : "status",
+        body: summary,
+        refs: [created.ticketId],
+      });
+    }
+    return okResult(created, [{ kind: "refresh_panel", scope: "projects" }]);
+  }
+
+  listQuestionTickets(filter?: {
+    readonly projectId?: string | null;
+    readonly status?: QuestionTicketStatus;
+    readonly limit?: number;
+  }): DomainResult<readonly QuestionTicketView[]> {
+    return okResult(this.storage.listQuestionTickets(filter));
+  }
+
+  getQuestionTicket(ticketId: string): DomainResult<QuestionTicketView> {
+    const t = this.storage.getQuestionTicket(ticketId);
+    if (!t) return errResult("TICKET_NOT_FOUND", `未找到提问单：${ticketId}`);
+    return okResult(t);
+  }
+
+  escalateQuestionTicket(params: {
+    readonly ticketId: string;
+    readonly target: "pm" | "human";
+    readonly leaderContext: string;
+    readonly recommendation?: string;
+    readonly actorKind: string;
+    readonly actorId: string;
+  }): DomainResult<QuestionTicketView> {
+    const updated = this.storage.escalateQuestionTicket(params);
+    if (!updated) return errResult("TICKET_NOT_OPEN", "该提问单已处理完成或不存在");
+    if (updated.projectId) {
+      const room = this.storage.ensureSteeringRoom(updated.projectId, params.actorId);
+      const firstQ = updated.questions[0]?.question ?? "";
+      this.storage.postRoomMessage({
+        roomId: room.roomId,
+        botId: updated.leaderBotId,
+        actor: updated.leaderBotName ?? params.actorId,
+        kind: "decision",
+        body:
+          params.target === "human"
+            ? `【升级至人类必答 · 执行已阻塞】原问题：${firstQ}\n负责人背景说明：${params.leaderContext}${params.recommendation ? `\n建议方案：${params.recommendation}` : ""}`
+            : `【升级至项目经理】原问题：${firstQ}\n背景说明：${params.leaderContext}`,
+        refs: [updated.ticketId],
+      });
+    }
+    return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+  }
+
+  resolveQuestionTicket(params: {
+    readonly ticketId: string;
+    readonly status: "answered" | "aborted" | "timed_out";
+    readonly answers?: readonly QuestionAnswerItem[] | null;
+    readonly handledByKind?: string;
+    readonly handledById?: string;
+  }): DomainResult<QuestionTicketView> {
+    const updated = this.storage.resolveQuestionTicket(params);
+    if (!updated) return errResult("TICKET_NOT_OPEN", "该提问单已关闭或不存在");
+    if (updated.projectId && params.status === "answered") {
+      const room = this.storage.ensureSteeringRoom(updated.projectId, params.handledById ?? "owner");
+      const ansPreview = (params.answers ?? [])
+        .map((a) => [...a.selected, ...(a.custom ? [a.custom] : [])].join(" / "))
+        .filter(Boolean)
+        .join("；");
+      const byLabel = params.handledByKind === "human" ? "您（人类拍板）" : (updated.leaderBotName ?? params.handledById ?? "负责人");
+      this.storage.postRoomMessage({
+        roomId: room.roomId,
+        actor: byLabel,
+        kind: "decision",
+        body: `【已答复并恢复执行】答复人：${byLabel} → ${ansPreview || "已确认继续"}`,
+        refs: [updated.ticketId],
+      });
+    }
+    return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
   }
 
   bindProjectRoot(projectKey: string, rootPath: string | null, actorId: string): DomainResult<ProjectSummaryView> {
@@ -397,6 +706,10 @@ export class SuperfishEngine {
     }
     const sess = this.storage.upsertSession(input);
     return okResult(sess, [{ kind: "refresh_panel", scope: "projects" }]);
+  }
+
+  getSessionByHostId(host: string, hostSessionId: string): DomainResult<SessionView | null> {
+    return okResult(this.storage.getSessionByHostId(host, hostSessionId));
   }
 
   listSessions(filter?: {
@@ -784,19 +1097,21 @@ export class SuperfishEngine {
     botId: string,
     functionId: string,
     actorId: string,
-  ): DomainResult<{ readonly botId: string; readonly functionId: string }> {
+  ): DomainResult<{ readonly botId: string; readonly functionId: string; readonly signalId: string }> {
     const ok = this.storage.unmountBotFunction(botId, functionId, actorId);
     if (!ok) return errResult("UNMOUNT_FAILED", "Active mount not found");
+    // Strongest negative feedback signal: actively unmounting a function feeds HumanSignalBus!
+    const sig = this.storage.recordUnmountFeedbackSignal(botId, functionId, actorId);
     this.storage.appendEvent({
       type: "bot.function_unmounted",
       actor: { kind: "human", id: actorId },
       subject: { kind: "bot", id: botId },
-      payload: { botId, functionId },
+      payload: { botId, functionId, signalId: sig.signalId, distilledCaseId: sig.distilledCaseId },
       refs: [{ kind: "bot", id: botId }, { kind: "function", id: functionId }],
       traceId: nextId("trace"),
     });
     return okResult(
-      { botId, functionId },
+      { botId, functionId, signalId: sig.signalId },
       [
         { kind: "invalidate_skills", reason: `unmounted:${botId}:${functionId}` },
         { kind: "refresh_panel", scope: "bots" },
@@ -1384,6 +1699,78 @@ export class SuperfishEngine {
     return okResult(true);
   }
 
+  /** Human Gate ONLY (NOT exposed on `EngineForTools`): standalone high-risk approval decision. */
+  decideHighRiskApproval(params: {
+    readonly approvalId: string;
+    readonly decision: "approved" | "rejected";
+    readonly actorId: string;
+    readonly note?: string;
+  }): DomainResult<{ readonly approvalId: string; readonly decision: "approved" | "rejected" }> {
+    const ok = this.storage.decideHighRiskApproval(params);
+    if (!ok) return errResult("APPROVAL_NOT_FOUND", `未找到待处理高风险审批单：${params.approvalId}`);
+    this.storage.appendAudit({
+      actorKind: "human",
+      actorId: params.actorId,
+      action: params.decision === "approved" ? "approval.high_risk.approve" : "approval.high_risk.reject",
+      targetKind: "approval",
+      targetId: params.approvalId,
+      decision: params.decision === "approved" ? "allow" : "deny",
+      reason: params.note || "high_risk_human_gate",
+      traceId: nextId("trace"),
+    });
+    return okResult(
+      { approvalId: params.approvalId, decision: params.decision },
+      [{ kind: "refresh_panel", scope: "evolution" }],
+    );
+  }
+
+  getAnalysisOverview(): DomainResult<AnalysisOverviewView> {
+    return okResult(this.storage.getAnalysisOverview());
+  }
+
+  pullNextAnalysisBatch(params: {
+    readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
+    readonly batchSize?: number;
+    readonly analystSessionUid?: string | null;
+  }): DomainResult<{ readonly batch: AnalysisBatchView; readonly items: ReadonlyArray<Record<string, unknown>> }> {
+    const out = this.storage.pullNextAnalysisBatch(params);
+    return okResult(out, [{ kind: "refresh_panel", scope: "evolution" }]);
+  }
+
+  reportAnalysisBatch(
+    params: Parameters<StoragePort["reportAnalysisBatch"]>[0],
+  ): DomainResult<{
+    readonly batch: AnalysisBatchView;
+    readonly classificationsSaved: number;
+    readonly triageSaved: number;
+    readonly proposalsCreated: number;
+  }> {
+    const res = this.storage.reportAnalysisBatch(params);
+    if (!res.ok) return errResult(res.code, res.message);
+    this.storage.appendEvent({
+      type: "analysis.batch_reported",
+      actor: { kind: "worker", id: params.actorId },
+      subject: { kind: "analysis_batch", id: res.batch.batchId },
+      payload: {
+        groupKind: res.batch.groupKind,
+        classificationsSaved: res.classificationsSaved,
+        triageSaved: res.triageSaved,
+        proposalsCreated: res.proposalsCreated,
+      },
+      refs: [{ kind: "analysis_batch", id: res.batch.batchId }],
+      traceId: nextId("trace"),
+    });
+    return okResult(
+      {
+        batch: res.batch,
+        classificationsSaved: res.classificationsSaved,
+        triageSaved: res.triageSaved,
+        proposalsCreated: res.proposalsCreated,
+      },
+      [{ kind: "refresh_panel", scope: "evolution" }],
+    );
+  }
+
   // ── M5: External Executors, 6-Layer Policies, Budgets, Backups & Flagship Preset
 
   listExecutors(): DomainResult<readonly ExecutorView[]> {
@@ -1580,10 +1967,17 @@ export class SuperfishEngine {
     input: Parameters<StoragePort["upsertDecider"]>[0],
     actorId: string,
   ): DomainResult<DeciderView> {
-    if (!input.kind.trim() || !input.targetRef.trim()) {
-      return errResult("INVALID_DECIDER", "Decider kind and targetRef are required");
+    const cleanKind = input.kind.trim();
+    if (!cleanKind || !input.targetRef.trim()) {
+      return errResult("INVALID_DECIDER", "决策器用途与目标模型不能为空");
     }
-    const saved = this.storage.upsertDecider(input);
+    if (!isValidDeciderKind(cleanKind)) {
+      return errResult(
+        "INVALID_DECIDER_KIND",
+        `不支持的决策器用途「${cleanKind}」，仅允许受控枚举：${DECIDER_KINDS.join(" / ")}`,
+      );
+    }
+    const saved = this.storage.upsertDecider({ ...input, kind: cleanKind });
     this.storage.appendAudit({
       actorKind: "human",
       actorId,
@@ -1738,6 +2132,14 @@ export type EngineForTools = Pick<
   | "getSetting"
   | "listProjects"
   | "getProjectDetail"
+  | "addProjectRoot"
+  | "createStream"
+  | "upsertKeyResult"
+  | "patrolProject"
+  | "listQuestionTickets"
+  | "getQuestionTicket"
+  | "escalateQuestionTicket"
+  | "resolveQuestionTicket"
   | "readDocContent"
   | "listSessions"
   | "listPresence"
@@ -1767,6 +2169,9 @@ export type EngineForTools = Pick<
   | "proposeEvolutionItem"
   | "getEvolutionInbox"
   | "recordConversationCaseTag"
+  | "getAnalysisOverview"
+  | "pullNextAnalysisBatch"
+  | "reportAnalysisBatch"
 >;
 
 export type EngineForPanel = Pick<
@@ -1781,6 +2186,19 @@ export type EngineForPanel = Pick<
   | "getProjectDetail"
   | "createProject"
   | "bindProjectRoot"
+  | "addProjectRoot"
+  | "removeProjectRoot"
+  | "createStream"
+  | "updateStreamLeader"
+  | "setProjectGovernance"
+  | "upsertKeyResult"
+  | "deleteKeyResult"
+  | "patrolProject"
+  | "createQuestionTicket"
+  | "listQuestionTickets"
+  | "getQuestionTicket"
+  | "escalateQuestionTicket"
+  | "resolveQuestionTicket"
   | "saveProjectGoal"
   | "readDocContent"
   | "updateStreamWeight"
@@ -1836,6 +2254,10 @@ export type EngineForPanel = Pick<
   | "rejectEvolutionProposal"
   | "snoozeEvolutionProposal"
   | "recordConversationCaseTag"
+  | "decideHighRiskApproval"
+  | "getAnalysisOverview"
+  | "pullNextAnalysisBatch"
+  | "reportAnalysisBatch"
   | "enqueueAiTask"
   | "listAiTasks"
   | "listExecutors"
@@ -1865,6 +2287,12 @@ export type EngineForRuntime = Pick<
   | "getOverview"
   | "getHealth"
   | "getSetting"
+  | "getProjectDetail"
+  | "getSessionByHostId"
+  | "createQuestionTicket"
+  | "getQuestionTicket"
+  | "escalateQuestionTicket"
+  | "resolveQuestionTicket"
   | "upsertSession"
   | "syncTimelineTree"
   | "upsertPresence"

@@ -14,6 +14,7 @@ import { nowIso } from "../domain/ids.ts";
 import type { DomainResult } from "../domain/types.ts";
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
 import type { ExternalExecutorRunner } from "./external-executor-runner.ts";
+import type { QuestionRouterController } from "./question-waterfall.ts";
 import { safeService, serviceSnapshot, type HostContextLike } from "./host-ctx.ts";
 import { listToolsSafe, type DshToolsServiceLike } from "./tool-presence.ts";
 
@@ -171,6 +172,7 @@ export function createPanelRequestHandler(deps: {
   readonly outbox: EffectsOutbox;
   readonly triggerWorkerTick?: () => Promise<unknown>;
   readonly executorRunner?: ExternalExecutorRunner;
+  readonly questionRouter?: QuestionRouterController;
 }): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const started = Date.now();
@@ -275,11 +277,12 @@ export function createPanelRequestHandler(deps: {
         await respondDomain(
           deps.engine.createProject(
             {
-              key: String(b.key ?? ""),
+              key: typeof b.key === "string" && b.key.trim().length > 0 ? b.key.trim() : undefined,
               name: String(b.name ?? ""),
               type: typeVal as "code" | "content" | "ops" | "mixed",
               contentKind: b.contentKind === "video" || b.contentKind === "article" ? b.contentKind : null,
               rootPath: typeof b.rootPath === "string" ? b.rootPath : null,
+              defaultBotId: typeof b.defaultBotId === "string" && b.defaultBotId.trim() ? b.defaultBotId.trim() : null,
             },
             actorFromBody(b),
           ),
@@ -301,6 +304,227 @@ export function createPanelRequestHandler(deps: {
         }
         const rootPath = bodyRes.body.rootPath === null ? null : String(bodyRes.body.rootPath ?? "");
         await respondDomain(deps.engine.bindProjectRoot(seg[1]!, rootPath, actorFromBody(bodyRes.body)));
+        return;
+      }
+
+      if (method === "POST" && seg.length === 3 && seg[0] === "projects" && seg[2] === "roots" && SAFE_ID_RE.test(seg[1]!)) {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const actorKind = ["human", "bot", "worker", "panel"].includes(String(b.actorKind))
+          ? (String(b.actorKind) as "human" | "bot" | "worker" | "panel")
+          : "human";
+        await respondDomain(
+          deps.engine.addProjectRoot({
+            projectKey: seg[1]!,
+            path: String(b.path ?? ""),
+            label: typeof b.label === "string" ? b.label : undefined,
+            streamId: typeof b.streamId === "string" && b.streamId.trim() ? b.streamId.trim() : null,
+            actorKind,
+            actorId: actorFromBody(b),
+          }),
+          201,
+        );
+        return;
+      }
+
+      if (
+        method === "DELETE"
+        && seg.length === 4
+        && seg[0] === "projects"
+        && seg[2] === "roots"
+        && SAFE_ID_RE.test(seg[1]!)
+        && SAFE_ID_RE.test(seg[3]!)
+      ) {
+        await respondDomain(deps.engine.removeProjectRoot(seg[1]!, seg[3]!, "owner"));
+        return;
+      }
+
+      if (method === "POST" && seg.length === 3 && seg[0] === "projects" && seg[2] === "streams" && SAFE_ID_RE.test(seg[1]!)) {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        await respondDomain(
+          deps.engine.createStream({
+            projectKey: seg[1]!,
+            name: String(b.name ?? ""),
+            description: typeof b.description === "string" ? b.description : undefined,
+            leaderBotId: typeof b.leaderBotId === "string" && b.leaderBotId.trim() ? b.leaderBotId.trim() : null,
+            weight: typeof b.weight === "number" ? b.weight : undefined,
+            actorId: actorFromBody(b),
+          }),
+          201,
+        );
+        return;
+      }
+
+      if (
+        method === "PATCH"
+        && seg.length === 5
+        && seg[0] === "projects"
+        && seg[2] === "streams"
+        && seg[4] === "leader"
+        && SAFE_ID_RE.test(seg[1]!)
+        && SAFE_ID_RE.test(seg[3]!)
+      ) {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const leaderBotId = typeof b.leaderBotId === "string" && b.leaderBotId.trim() ? b.leaderBotId.trim() : null;
+        const leaderSessionUid = typeof b.leaderSessionUid === "string" && b.leaderSessionUid.trim() ? b.leaderSessionUid.trim() : undefined;
+        await respondDomain(
+          deps.engine.updateStreamLeader(seg[1]!, seg[3]!, leaderBotId, actorFromBody(b), leaderSessionUid),
+        );
+        return;
+      }
+
+      if (method === "PATCH" && seg.length === 3 && seg[0] === "projects" && seg[2] === "governance" && SAFE_ID_RE.test(seg[1]!)) {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        await respondDomain(
+          deps.engine.setProjectGovernance(
+            seg[1]!,
+            {
+              ...(b.defaultBotId !== undefined
+                ? { defaultBotId: typeof b.defaultBotId === "string" && b.defaultBotId.trim() ? b.defaultBotId.trim() : null }
+                : {}),
+              ...(typeof b.leaderQuestionIntercept === "boolean"
+                ? { leaderQuestionIntercept: b.leaderQuestionIntercept }
+                : {}),
+            },
+            actorFromBody(b),
+          ),
+        );
+        return;
+      }
+
+      if (method === "POST" && seg.length === 3 && seg[0] === "projects" && seg[2] === "key-results" && SAFE_ID_RE.test(seg[1]!)) {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const st = ["pending", "in_progress", "at_risk", "achieved"].includes(String(b.status))
+          ? (String(b.status) as "pending" | "in_progress" | "at_risk" | "achieved")
+          : "pending";
+        await respondDomain(
+          deps.engine.upsertKeyResult({
+            projectKey: seg[1]!,
+            krId: typeof b.krId === "string" ? b.krId : undefined,
+            streamId: typeof b.streamId === "string" && b.streamId.trim() ? b.streamId.trim() : null,
+            title: String(b.title ?? ""),
+            acceptance: typeof b.acceptance === "string" ? b.acceptance : undefined,
+            status: st,
+            ownerBotId: typeof b.ownerBotId === "string" && b.ownerBotId.trim() ? b.ownerBotId.trim() : null,
+            progressPct: typeof b.progressPct === "number" ? b.progressPct : undefined,
+            actorId: actorFromBody(b),
+          }),
+          201,
+        );
+        return;
+      }
+
+      if (method === "DELETE" && seg.length === 2 && seg[0] === "key-results" && SAFE_ID_RE.test(seg[1]!)) {
+        await respondDomain(deps.engine.deleteKeyResult(seg[1]!));
+        return;
+      }
+
+      if (method === "GET" && seg.length === 3 && seg[0] === "projects" && seg[2] === "patrol" && SAFE_ID_RE.test(seg[1]!)) {
+        await respondDomain(deps.engine.patrolProject(seg[1]!));
+        return;
+      }
+
+      if (method === "GET" && parsed.subpath === "/questions") {
+        const st = sp.get("status");
+        const validStatus =
+          st && ["routed_to_leader", "escalated_to_pm", "awaiting_human", "answered", "aborted", "timed_out"].includes(st)
+            ? (st as "routed_to_leader" | "escalated_to_pm" | "awaiting_human" | "answered" | "aborted" | "timed_out")
+            : undefined;
+        await respondDomain(
+          deps.engine.listQuestionTickets({
+            projectId: sp.get("projectId") ?? undefined,
+            status: validStatus,
+            limit: Number(sp.get("limit") ?? 50),
+          }),
+        );
+        return;
+      }
+
+      if (method === "POST" && seg.length === 3 && seg[0] === "questions" && seg[2] === "answer" && SAFE_ID_RE.test(seg[1]!)) {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const rawAnswers = Array.isArray(b.answers) ? b.answers : [];
+        const answers = rawAnswers
+          .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === "object"))
+          .map((a) => ({
+            id: String(a.id ?? "q1"),
+            selected: Array.isArray(a.selected) ? a.selected.map(String) : [],
+            ...(typeof a.custom === "string" ? { custom: a.custom } : {}),
+          }));
+        const actorKind = ["human", "bot", "worker", "panel"].includes(String(b.actorKind))
+          ? (String(b.actorKind) as "human" | "bot" | "worker" | "panel")
+          : "human";
+        if (deps.questionRouter) {
+          const out = deps.questionRouter.answerTicket({
+            ticketId: seg[1]!,
+            answers,
+            actorKind,
+            actorId: actorFromBody(b),
+          });
+          if (!out.ok) {
+            sendJson(res, 400, envelope(false, null, { code: out.code, message: out.message }));
+            return;
+          }
+          sendJson(res, 200, envelope(true, out, null));
+          return;
+        }
+        await respondDomain(
+          deps.engine.resolveQuestionTicket({
+            ticketId: seg[1]!,
+            status: "answered",
+            answers,
+            handledByKind: actorKind,
+            handledById: actorFromBody(b),
+          }),
+        );
+        return;
+      }
+
+      if (method === "POST" && seg.length === 3 && seg[0] === "questions" && seg[2] === "escalate" && SAFE_ID_RE.test(seg[1]!)) {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        await respondDomain(
+          deps.engine.escalateQuestionTicket({
+            ticketId: seg[1]!,
+            target: b.target === "pm" ? "pm" : "human",
+            leaderContext: String(b.leaderContext ?? ""),
+            recommendation: typeof b.recommendation === "string" ? b.recommendation : undefined,
+            actorKind: typeof b.actorKind === "string" ? b.actorKind : "bot",
+            actorId: actorFromBody(b),
+          }),
+        );
         return;
       }
 
@@ -1080,6 +1304,107 @@ export function createPanelRequestHandler(deps: {
         return;
       }
 
+      if (method === "POST" && seg.length === 3 && seg[0] === "approvals" && seg[2] === "decide" && SAFE_ID_RE.test(seg[1]!)) {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        await respondDomain(
+          deps.engine.decideHighRiskApproval({
+            approvalId: seg[1]!,
+            decision: b.decision === "approved" ? "approved" : "rejected",
+            actorId: actorFromBody(b),
+            note: typeof b.note === "string" ? b.note : undefined,
+          }),
+        );
+        return;
+      }
+
+      if (method === "GET" && parsed.subpath === "/analysis/overview") {
+        await respondDomain(deps.engine.getAnalysisOverview());
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/analysis/batches/pull") {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const gk = ["vault_analysis", "corpus_triage", "corpus_distill"].includes(String(b.groupKind))
+          ? (String(b.groupKind) as "vault_analysis" | "corpus_triage" | "corpus_distill")
+          : "vault_analysis";
+        await respondDomain(
+          deps.engine.pullNextAnalysisBatch({
+            groupKind: gk,
+            batchSize: typeof b.batchSize === "number" ? b.batchSize : undefined,
+            analystSessionUid: typeof b.analystSessionUid === "string" ? b.analystSessionUid : null,
+          }),
+          201,
+        );
+        return;
+      }
+
+      if (
+        method === "POST"
+        && seg.length === 4
+        && seg[0] === "analysis"
+        && seg[1] === "batches"
+        && seg[3] === "report"
+        && SAFE_ID_RE.test(seg[2]!)
+      ) {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const classifications = Array.isArray(b.classifications)
+          ? b.classifications
+              .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
+              .map((x) => ({
+                docId: String(x.docId ?? ""),
+                category: String(x.category ?? ""),
+                summary: typeof x.summary === "string" ? x.summary : "",
+              }))
+          : undefined;
+        const triageVerdicts = Array.isArray(b.triageVerdicts)
+          ? b.triageVerdicts
+              .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
+              .map((x) => ({
+                segmentId: Number(x.segmentId),
+                verdict: (x.verdict === "high_value" || x.verdict === "junk" ? x.verdict : "skip") as "high_value" | "junk" | "skip",
+                reason: typeof x.reason === "string" ? x.reason : "",
+                botId: typeof x.botId === "string" ? x.botId : null,
+              }))
+          : undefined;
+        const proposals = Array.isArray(b.proposals)
+          ? b.proposals
+              .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
+              .map((x) => ({
+                scopeId: String(x.scopeId ?? "general"),
+                kind: (["rule", "lesson", "procedure", "preference"].includes(String(x.kind))
+                  ? String(x.kind)
+                  : "lesson") as "rule" | "lesson" | "procedure" | "preference",
+                title: String(x.title ?? ""),
+                body: String(x.body ?? ""),
+              }))
+          : undefined;
+        await respondDomain(
+          deps.engine.reportAnalysisBatch({
+            batchId: seg[2]!,
+            classifications,
+            triageVerdicts,
+            proposals,
+            actorId: actorFromBody(b),
+          }),
+        );
+        return;
+      }
+
       // ── M5 Settings, Executors, 6-Layer Policies, Budgets, Backups & Flagship Preset
       if (method === "GET" && parsed.subpath === "/settings/overview") {
         const quietSetting = deps.engine.getSetting("quiet_mode");
@@ -1159,7 +1484,7 @@ export function createPanelRequestHandler(deps: {
           deps.engine.upsertDecider(
             {
               deciderId: typeof b.deciderId === "string" ? b.deciderId : undefined,
-              kind: String(b.kind ?? "judge"),
+              kind: String(b.kind ?? "review"),
               tierTag: String(b.tierTag ?? "standard"),
               targetKind: b.targetKind === "impl" ? "impl" : "model",
               targetRef: String(b.targetRef ?? ""),
@@ -1377,6 +1702,7 @@ export function installPanelRoutes(deps: {
   readonly outbox: EffectsOutbox;
   readonly triggerWorkerTick?: () => Promise<unknown>;
   readonly executorRunner?: ExternalExecutorRunner;
+  readonly questionRouter?: QuestionRouterController;
 }): () => void {
   const webServer = safeService<WebServerLike>(deps.ctx, "webServer");
   if (!webServer || typeof webServer.register !== "function") {

@@ -51,6 +51,10 @@ export interface FunctionBriefView {
   readonly stepCount: number;
   readonly caseCount: number;
   readonly mountedBotCount: number;
+  readonly totalMountedEver: number;
+  readonly unmountCount: number;
+  readonly executionCount: number;
+  readonly successCount: number;
   readonly updatedAt: string;
 }
 

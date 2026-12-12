@@ -1,14 +1,16 @@
 /**
- * Redesigned `记忆与知识` (Human + AI Shared Second Brain) Console Page.
+ * SuperFish v2.2 `记忆与知识` (Human + AI Shared Second Brain) Console Page.
  *
- * Sub-views:
- *   1. `记忆库` — structured memories with per-entry AI privacy toggle & 2-hop provenance.
- *   2. `个人知识库 (Vault)` — File-over-App local Markdown browser (296+ docs), per-doc AI privacy toggle,
- *      wikilinks/backlinks, and reserved `DocumentEditorSlot` & `SelectionToTaskAction` extension slots.
- *   3. `AI 批量录入与回滚` — controlled Feishu/Markdown batch ingestion to disk + whole-batch rollback.
- *   4. `断链巡检` — all missing/ambiguous wikilinks (42 real migrated links) with source location.
+ * v2.2 Upgrades:
+ *  - Multi-Level Collapsible Folder Tree for Personal Knowledge Base (296+ docs parsed from `relPath`):
+ *    folders with doc counts, smooth chevrons, collapse/expand all, search auto-expand, and
+ *    organic Vault Analysis category filter pills!
+ *  - Zero native `<select>` (100% `<SfSelect>`).
+ *  - Zero raw machine IDs (`m.scopeDisplayName` dynamically resolved from live DB tables!).
+ *  - 100% idiomatic Chinese privacy controls (`AI 可见 / 仅自己可见` + `对 AI 隐藏 / 对 AI 开放`),
+ *    non-wrapping action button layout, and viewport-bounded `.sf-pane-scroll` panes.
  */
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
   type MemoryEntryDto,
@@ -18,6 +20,8 @@ import {
   type VaultImportBatchDto,
 } from "../api.ts";
 import { Badge, ErrorBanner } from "../components/Primitives.tsx";
+import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
+import { MEMORY_KIND_ZH } from "../i18n-labels.ts";
 
 type SubTab = "memories" | "vault" | "ingest" | "broken_links";
 
@@ -26,6 +30,81 @@ export interface VaultExtensionSlots {
   readonly DocumentEditorSlot?: (props: { readonly doc: VaultDocDetailDto }) => ReactNode;
   readonly SelectionToTaskAction?: (props: { readonly docId: string; readonly selectedText: string }) => ReactNode;
 }
+
+interface VaultFolderNode {
+  readonly path: string;
+  readonly name: string;
+  readonly folders: VaultFolderNode[];
+  readonly docs: VaultDocSummaryDto[];
+  totalDocs: number;
+}
+
+function buildVaultTree(docs: readonly VaultDocSummaryDto[]): VaultFolderNode {
+  const root: VaultFolderNode = { path: "", name: "全部知识库", folders: [], docs: [], totalDocs: 0 };
+  const folderMap = new Map<string, VaultFolderNode>([["", root]]);
+
+  const getOrCreateFolder = (dirPath: string): VaultFolderNode => {
+    const existing = folderMap.get(dirPath);
+    if (existing) return existing;
+    const parts = dirPath.split("/");
+    const name = parts[parts.length - 1] ?? dirPath;
+    const parentPath = parts.slice(0, -1).join("/");
+    const parent = getOrCreateFolder(parentPath);
+    const created: VaultFolderNode = { path: dirPath, name, folders: [], docs: [], totalDocs: 0 };
+    parent.folders.push(created);
+    folderMap.set(dirPath, created);
+    return created;
+  };
+
+  for (const doc of docs) {
+    const cleanRel = doc.relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+    const parts = cleanRel.split("/");
+    const dirPath = parts.length > 1 ? parts.slice(0, -1).join("/") : "";
+    const target = getOrCreateFolder(dirPath);
+    target.docs.push(doc);
+  }
+
+  const sortAndCount = (node: VaultFolderNode): number => {
+    node.folders.sort((a, b) => a.name.localeCompare(b.name, "zh-Hans-CN", { numeric: true }));
+    node.docs.sort((a, b) => a.title.localeCompare(b.title, "zh-Hans-CN", { numeric: true }));
+    let count = node.docs.length;
+    for (const child of node.folders) {
+      count += sortAndCount(child);
+    }
+    node.totalDocs = count;
+    return count;
+  };
+  sortAndCount(root);
+  return root;
+}
+
+function collectFolderPaths(node: VaultFolderNode, out: Set<string>): void {
+  if (node.path) out.add(node.path);
+  for (const child of node.folders) collectFolderPaths(child, out);
+}
+
+function ancestorFolderPaths(relPath: string): string[] {
+  const parts = relPath.replace(/\\/g, "/").replace(/^\/+/, "").split("/");
+  const res: string[] = [];
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    res.push(parts.slice(0, i + 1).join("/"));
+  }
+  return res;
+}
+
+const MEM_KIND_OPTIONS: readonly SfSelectOption[] = [
+  { value: "fact", label: "事实" },
+  { value: "rule", label: "长期规则" },
+  { value: "lesson", label: "实战教训" },
+  { value: "procedure", label: "标准流程" },
+  { value: "preference", label: "个人偏好" },
+];
+
+const BATCH_SOURCE_OPTIONS: readonly SfSelectOption<"feishu" | "markdown" | "ai_ingest">[] = [
+  { value: "feishu", label: "飞书文档" },
+  { value: "markdown", label: "外部 Markdown" },
+  { value: "ai_ingest", label: "AI 整理录入" },
+];
 
 export function MemoryVaultPage(props: {
   readonly onInspectProvenance: (kind: string, id: string) => void;
@@ -41,6 +120,8 @@ export function MemoryVaultPage(props: {
   const [brokenLinks, setBrokenLinks] = useState<readonly VaultBrokenLinkDto[]>([]);
   const [batches, setBatches] = useState<readonly VaultImportBatchDto[]>([]);
   const [vaultFilter, setVaultFilter] = useState<string>("");
+  const [categoryFilter, setCategoryFilter] = useState<string>("all");
+  const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
   const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -61,10 +142,8 @@ export function MemoryVaultPage(props: {
 
   const loadData = useCallback(async () => {
     const [mRes, vRes, blRes, btRes] = await Promise.all([
-      fetchSuperfish<readonly MemoryEntryDto[]>("/memories?limit=100"),
-      fetchSuperfish<readonly VaultDocSummaryDto[]>(
-        `/vault/docs?limit=200${vaultFilter.trim() ? `&q=${encodeURIComponent(vaultFilter.trim())}` : ""}`,
-      ),
+      fetchSuperfish<readonly MemoryEntryDto[]>("/memories?limit=120"),
+      fetchSuperfish<readonly VaultDocSummaryDto[]>("/vault/docs?limit=1000"),
       fetchSuperfish<readonly VaultBrokenLinkDto[]>("/vault/broken-links"),
       fetchSuperfish<readonly VaultImportBatchDto[]>("/vault/batches"),
     ]);
@@ -77,10 +156,12 @@ export function MemoryVaultPage(props: {
     setVaultDocs(vRes.data);
     if (blRes.ok) setBrokenLinks(blRes.data);
     if (btRes.ok) setBatches(btRes.data);
-    setSelectedDocId((prev) =>
-      prev && vRes.data.some((d) => d.docId === prev) ? prev : (vRes.data[0]?.docId ?? ""),
-    );
-  }, [vaultFilter]);
+    setSelectedDocId((prev) => {
+      if (prev && vRes.data.some((d) => d.docId === prev)) return prev;
+      const rootDoc = vRes.data.find((d) => !d.relPath.includes("/")) ?? vRes.data[0];
+      return rootDoc?.docId ?? "";
+    });
+  }, []);
 
   const loadDocDetail = useCallback(async (docId: string) => {
     if (!docId) {
@@ -98,6 +179,62 @@ export function MemoryVaultPage(props: {
   useEffect(() => {
     if (selectedDocId) void loadDocDetail(selectedDocId);
   }, [selectedDocId, loadDocDetail]);
+
+  const categories = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const d of vaultDocs) {
+      if (d.category && d.category.trim()) {
+        counts.set(d.category.trim(), (counts.get(d.category.trim()) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  }, [vaultDocs]);
+
+  const filteredVaultDocs = useMemo(() => {
+    const q = vaultFilter.trim().toLowerCase();
+    return vaultDocs.filter((d) => {
+      if (categoryFilter !== "all" && (d.category ?? "") !== categoryFilter) return false;
+      if (!q) return true;
+      return d.title.toLowerCase().includes(q) || d.relPath.toLowerCase().includes(q);
+    });
+  }, [vaultDocs, vaultFilter, categoryFilter]);
+
+  const vaultTree = useMemo(() => buildVaultTree(filteredVaultDocs), [filteredVaultDocs]);
+
+  const isSearching = vaultFilter.trim().length > 0 || categoryFilter !== "all";
+
+  const toggleFolder = (path: string): void => {
+    setExpandedFolders((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
+
+  const expandAllFolders = (): void => {
+    const all = new Set<string>();
+    collectFolderPaths(vaultTree, all);
+    setExpandedFolders(all);
+  };
+
+  const collapseAllFolders = (): void => {
+    setExpandedFolders(new Set());
+  };
+
+  const openVaultDoc = (docId: string, relPath?: string): void => {
+    setSelectedDocId(docId);
+    if (relPath) {
+      const ancestors = ancestorFolderPaths(relPath);
+      if (ancestors.length > 0) {
+        setExpandedFolders((prev) => {
+          const next = new Set(prev);
+          for (const a of ancestors) next.add(a);
+          return next;
+        });
+      }
+    }
+  };
 
   const handleCreateMemory = async (): Promise<void> => {
     const res = await fetchSuperfish<{ readonly entry: MemoryEntryDto }>("/memories", {
@@ -134,7 +271,7 @@ export function MemoryVaultPage(props: {
       },
     );
     if (res.ok) {
-      setNotice(`记忆「${m.title}」已设为 ${!m.aiVisible ? "AI 可见" : "仅自己可见（AI 不可检索/注入）"}`);
+      setNotice(`记忆「${m.title}」已设为「${!m.aiVisible ? "AI 可见" : "仅自己可见"}」`);
       await loadData();
     }
   };
@@ -150,7 +287,7 @@ export function MemoryVaultPage(props: {
     );
     if (res.ok) {
       setDocDetail(res.data);
-      setNotice(`文档「${doc.title}」已设为 ${res.data.aiVisible ? "AI 可见" : "仅自己可见"}`);
+      setNotice(`文档「${doc.title}」已设为「${res.data.aiVisible ? "AI 可见" : "仅自己可见"}」`);
       await loadData();
     }
   };
@@ -177,7 +314,7 @@ export function MemoryVaultPage(props: {
     }
     setBatchLabel("");
     setBatchContent("");
-    setNotice(`已落盘写入知识库批次 ${res.data.batchId}（${res.data.files.length} 个标准 Markdown 文件）`);
+    setNotice(`已原子落盘写入个人知识库（${res.data.files.length} 个标准 Markdown 文件），支持随时整批回滚`);
     await loadData();
     props.onOverviewChanged?.();
   };
@@ -192,14 +329,99 @@ export function MemoryVaultPage(props: {
       },
     );
     if (res.ok) {
-      setNotice(`已整批回滚 ${batchId}，对应磁盘 Markdown 文件与索引已撤回`);
+      setNotice("已整批回滚，对应磁盘 Markdown 文件与索引已撤回");
       await loadData();
       props.onOverviewChanged?.();
     }
   };
 
+  const renderFolderTree = (node: VaultFolderNode, depth: number): ReactNode => {
+    return (
+      <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+        {node.folders.map((folder) => {
+          const isOpen = isSearching || expandedFolders.has(folder.path);
+          return (
+            <div key={folder.path} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+              <button
+                type="button"
+                onClick={() => toggleFolder(folder.path)}
+                style={{
+                  appearance: "none",
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--sf-ink)",
+                  font: "inherit",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  padding: `6px 8px 6px ${8 + depth * 14}px`,
+                  borderRadius: 7,
+                  cursor: "pointer",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 6,
+                  textAlign: "left",
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                  <svg
+                    width={12}
+                    height={12}
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    aria-hidden="true"
+                    style={{
+                      flexShrink: 0,
+                      color: "var(--sf-ink-3)",
+                      transform: isOpen ? "rotate(90deg)" : "none",
+                      transition: "transform 110ms ease",
+                    }}
+                  >
+                    <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+                  </svg>
+                  <svg width={14} height={14} viewBox="0 0 20 20" fill="none" aria-hidden="true" style={{ flexShrink: 0, color: "var(--sf-accent)" }}>
+                    <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h3.4l1.8 2H16a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5v-9Z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
+                  </svg>
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{folder.name}</span>
+                </span>
+                <span className="sf-num" style={{ fontSize: 11, color: "var(--sf-ink-3)", flexShrink: 0 }}>
+                  {folder.totalDocs}
+                </span>
+              </button>
+              {isOpen && renderFolderTree(folder, depth + 1)}
+            </div>
+          );
+        })}
+
+        {node.docs.map((d) => {
+          const active = d.docId === selectedDocId;
+          return (
+            <button
+              key={d.docId}
+              type="button"
+              className="sf-list-item"
+              data-active={active}
+              onClick={() => setSelectedDocId(d.docId)}
+              style={{
+                padding: `5px 8px 5px ${14 + depth * 14}px`,
+                gap: 2,
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+                <span style={{ fontSize: 12.5, fontWeight: active ? 600 : 450, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {d.title}
+                </span>
+                {!d.aiVisible && <Badge tone="warn">私密</Badge>}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void loadData()} />}
       {notice && (
         <div
@@ -230,7 +452,7 @@ export function MemoryVaultPage(props: {
             记忆条目 ({memories.length})
           </button>
           <button type="button" className="sf-tab" aria-selected={subTab === "ingest"} onClick={() => setSubTab("ingest")}>
-            AI 批量录入 ({batches.length})
+            批量录入 ({batches.length})
           </button>
           <button type="button" className="sf-tab" aria-selected={subTab === "broken_links"} onClick={() => setSubTab("broken_links")}>
             断链巡检 {brokenLinks.length > 0 && <Badge tone="warn">{brokenLinks.length}</Badge>}
@@ -241,55 +463,107 @@ export function MemoryVaultPage(props: {
         </button>
       </div>
 
-      {/* ── SubTab 1: Personal Knowledge Base (Vault) ─────────────────────── */}
+      {/* ── SubTab 1: Personal Knowledge Base (Multi-Level Collapsible Folder Tree) ── */}
       {subTab === "vault" && (
         <div className="sf-split">
-          <aside className="sf-card" style={{ padding: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+          <aside
+            className="sf-card"
+            style={{
+              padding: 10,
+              display: "flex",
+              flexDirection: "column",
+              gap: 8,
+              maxHeight: "calc(100vh - 150px)",
+            }}
+          >
             <input
               className="sf-input"
-              placeholder="筛选知识库文档名或路径…"
+              placeholder="搜索文档标题或目录…"
               value={vaultFilter}
               onChange={(e) => setVaultFilter(e.target.value)}
             />
-            <div style={{ display: "flex", flexDirection: "column", gap: 3, maxHeight: 540, overflowY: "auto" }}>
-              {vaultDocs.map((d) => (
-                <button
-                  key={d.docId}
-                  type="button"
-                  className="sf-list-item"
-                  data-active={d.docId === selectedDocId}
-                  onClick={() => setSelectedDocId(d.docId)}
-                >
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-                    <strong style={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {d.title}
-                    </strong>
-                    {!d.aiVisible && <Badge tone="warn">私密</Badge>}
-                  </div>
-                  <div className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {d.relPath}
-                  </div>
+
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
+              <span style={{ fontSize: 11.5, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>
+                {vaultTree.folders.length} 目录 · {filteredVaultDocs.length} 篇
+              </span>
+              <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                <button type="button" className="sf-btn" style={{ padding: "2px 7px", fontSize: 11 }} onClick={expandAllFolders}>
+                  展开全部
                 </button>
-              ))}
+                <button type="button" className="sf-btn" style={{ padding: "2px 7px", fontSize: 11 }} onClick={collapseAllFolders}>
+                  全部折叠
+                </button>
+              </div>
+            </div>
+
+            {/* Organic Vault Analysis Category Filter Pills (appears once Vault Analysis Group classifies docs) */}
+            {categories.length > 0 && (
+              <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className={`sf-btn ${categoryFilter === "all" ? "sf-btn-primary" : ""}`}
+                  style={{ padding: "2px 7px", fontSize: 11 }}
+                  onClick={() => setCategoryFilter("all")}
+                >
+                  全部分类
+                </button>
+                {categories.map(([cat, cnt]) => (
+                  <button
+                    key={cat}
+                    type="button"
+                    className={`sf-btn ${categoryFilter === cat ? "sf-btn-primary" : ""}`}
+                    style={{ padding: "2px 7px", fontSize: 11 }}
+                    onClick={() => setCategoryFilter(cat)}
+                  >
+                    {cat} ({cnt})
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="sf-pane-scroll" style={{ flex: 1 }}>
+              {filteredVaultDocs.length === 0 ? (
+                <div style={{ padding: 12, fontSize: 12.5, color: "var(--sf-ink-3)" }}>没有匹配的知识库文档</div>
+              ) : (
+                renderFolderTree(vaultTree, 0)
+              )}
             </div>
           </aside>
 
           {docDetail ? (
-            <section className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12, minWidth: 0 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10, flexWrap: "wrap" }}>
-                <div>
+            <section
+              className="sf-card sf-pane-scroll"
+              style={{
+                display: "flex",
+                flexDirection: "column",
+                gap: 12,
+                minWidth: 0,
+                maxHeight: "calc(100vh - 150px)",
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
+                <div style={{ minWidth: 0, flex: 1 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <h3 style={{ margin: 0, fontSize: 17 }}>{docDetail.title}</h3>
                     <Badge tone={docDetail.aiVisible ? "ok" : "warn"}>
                       {docDetail.aiVisible ? "AI 可见" : "仅自己可见"}
                     </Badge>
+                    {docDetail.category && <Badge tone="accent">{docDetail.category}</Badge>}
                     <Badge tone="neutral">v{docDetail.currentVersion}</Badge>
                   </div>
-                  <div className="sf-mono" style={{ color: "var(--sf-ink-3)", marginTop: 2 }}>{docDetail.relPath}</div>
+                  <div className="sf-mono" style={{ color: "var(--sf-ink-3)", marginTop: 2, fontSize: 11.5 }}>
+                    {docDetail.relPath}
+                  </div>
+                  {docDetail.analysisSummary && (
+                    <div style={{ fontSize: 12, color: "var(--sf-ink-2)", marginTop: 4 }}>
+                      摘要：{docDetail.analysisSummary}
+                    </div>
+                  )}
                 </div>
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
                   <button type="button" className="sf-btn" onClick={() => void handleToggleDocPrivacy(docDetail)}>
-                    {docDetail.aiVisible ? "设为仅自己可见" : "开放给 AI 检索"}
+                    {docDetail.aiVisible ? "对 AI 隐藏" : "对 AI 开放"}
                   </button>
                   <button
                     type="button"
@@ -305,7 +579,7 @@ export function MemoryVaultPage(props: {
               {props.extensions?.DocumentEditorSlot ? (
                 props.extensions.DocumentEditorSlot({ doc: docDetail })
               ) : (
-                <pre className="sf-pre" style={{ maxHeight: 420 }}>{docDetail.body || "（空文档）"}</pre>
+                <pre className="sf-pre" style={{ maxHeight: 430 }}>{docDetail.body || "（空文档）"}</pre>
               )}
 
               {(docDetail.outgoingLinks.length > 0 || docDetail.backlinks.length > 0) && (
@@ -320,9 +594,9 @@ export function MemoryVaultPage(props: {
                           className="sf-btn"
                           style={{ fontSize: 11.5 }}
                           disabled={!l.resolvedDocId}
-                          onClick={() => l.resolvedDocId && setSelectedDocId(l.resolvedDocId)}
+                          onClick={() => l.resolvedDocId && openVaultDoc(l.resolvedDocId)}
                         >
-                          [[{l.targetRaw}]] {l.resolution !== "resolved" ? `(${l.resolution})` : ""}
+                          [[{l.targetRaw}]] {l.resolution !== "resolved" ? `（${l.resolution === "missing" ? "缺失" : "歧义"}）` : ""}
                         </button>
                       ))}
                     </div>
@@ -336,7 +610,7 @@ export function MemoryVaultPage(props: {
                           type="button"
                           className="sf-btn"
                           style={{ fontSize: 11.5 }}
-                          onClick={() => setSelectedDocId(b.fromDocId)}
+                          onClick={() => openVaultDoc(b.fromDocId, b.fromRelPath)}
                         >
                           ← {b.fromTitle}
                         </button>
@@ -347,17 +621,19 @@ export function MemoryVaultPage(props: {
               )}
             </section>
           ) : (
-            <div className="sf-card" style={{ color: "var(--sf-ink-3)" }}>请选择左侧知识库文档查看内容。</div>
+            <div className="sf-card" style={{ color: "var(--sf-ink-3)" }}>
+              请从左侧目录树中选择一篇知识库文档阅读。
+            </div>
           )}
         </div>
       )}
 
-      {/* ── SubTab 2: Structured Memories ─────────────────────────────────── */}
+      {/* ── SubTab 2: Structured Memories (100% Human Labels & Non-Wrapping Actions) ── */}
       {subTab === "memories" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <span style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
-              共展示最近 {memories.length} 条活跃记忆；设为「仅自己可见」后，AI 检索与上下文注入会自动跳过。
+              共展示最近 {memories.length} 条活跃记忆；点击「对 AI 隐藏」转为「仅自己可见」后，AI 检索与上下文注入会自动跳过。
             </span>
             <button type="button" className="sf-btn sf-btn-primary" onClick={() => setCreatingMem((v) => !v)}>
               {creatingMem ? "取消" : "+ 记录新记忆"}
@@ -366,15 +642,16 @@ export function MemoryVaultPage(props: {
 
           {creatingMem && (
             <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                 <input className="sf-input" style={{ flex: 2, minWidth: 200 }} placeholder="记忆标题" value={memTitle} onChange={(e) => setMemTitle(e.target.value)} />
-                <select className="sf-select" value={memKind} onChange={(e) => setMemKind(e.target.value)}>
-                  <option value="fact">事实 (fact)</option>
-                  <option value="rule">规则 (rule)</option>
-                  <option value="lesson">教训 (lesson)</option>
-                  <option value="preference">偏好 (preference)</option>
-                </select>
-                <input className="sf-input" style={{ width: 150 }} placeholder="作用域 ID" value={memScopeId} onChange={(e) => setMemScopeId(e.target.value)} />
+                <SfSelect
+                  ariaLabel="记忆类型"
+                  value={memKind}
+                  options={MEM_KIND_OPTIONS}
+                  onChange={setMemKind}
+                  style={{ minWidth: 130 }}
+                />
+                <input className="sf-input" style={{ width: 160 }} placeholder="归属范围（默认全局）" value={memScopeId} onChange={(e) => setMemScopeId(e.target.value)} />
               </div>
               <textarea className="sf-textarea" rows={4} placeholder="记忆正文（支持 Markdown）" value={memBody} onChange={(e) => setMemBody(e.target.value)} />
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -389,19 +666,19 @@ export function MemoryVaultPage(props: {
             </div>
           )}
 
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: "calc(100vh - 210px)" }}>
             {memories.map((m) => (
-              <div key={m.entryId} className="sf-card" style={{ padding: "12px 15px", display: "flex", flexDirection: "column", gap: 6 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    <Badge tone="accent">{m.kind}</Badge>
-                    <Badge tone="neutral">{m.scopeKind}:{m.scopeId}</Badge>
+              <div key={m.entryId} className="sf-card" style={{ padding: "11px 14px", display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
+                    <Badge tone="accent">{MEMORY_KIND_ZH[m.kind] ?? m.kind}</Badge>
+                    <Badge tone="neutral">{m.scopeDisplayName}</Badge>
                     <Badge tone={m.aiVisible ? "ok" : "warn"}>{m.aiVisible ? "AI 可见" : "仅自己可见"}</Badge>
-                    <strong style={{ fontSize: 13.5 }}>{m.title}</strong>
+                    <strong style={{ fontSize: 13.5, wordBreak: "break-word" }}>{m.title}</strong>
                   </div>
-                  <div style={{ display: "flex", gap: 6 }}>
+                  <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
                     <button type="button" className="sf-btn" onClick={() => void handleToggleMemoryPrivacy(m)}>
-                      {m.aiVisible ? "隐藏给 AI" : "开放给 AI"}
+                      {m.aiVisible ? "对 AI 隐藏" : "对 AI 开放"}
                     </button>
                     <button type="button" className="sf-btn" onClick={() => props.onInspectProvenance("memory", m.entryId)}>
                       两跳溯源
@@ -423,18 +700,20 @@ export function MemoryVaultPage(props: {
           <section className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <strong style={{ fontSize: 14.5 }}>录入外部 / 飞书文档到个人知识库</strong>
             <span style={{ fontSize: 12.5, color: "var(--sf-ink-2)" }}>
-              严格遵循 File-over-App：直接原子落盘为标准 Markdown 文件，并生成可整批回滚的导入批次记录。
+              直接原子落盘为本地标准 Markdown 文件，并生成支持一键整批撤回的导入记录。
             </span>
-            <div style={{ display: "flex", gap: 8 }}>
-              <select className="sf-select" value={batchSourceKind} onChange={(e) => setBatchSourceKind(e.target.value as "feishu" | "markdown" | "ai_ingest")}>
-                <option value="feishu">飞书文档</option>
-                <option value="markdown">外部 Markdown</option>
-                <option value="ai_ingest">AI 整理录入</option>
-              </select>
+            <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+              <SfSelect
+                ariaLabel="录入来源类型"
+                value={batchSourceKind}
+                options={BATCH_SOURCE_OPTIONS}
+                onChange={setBatchSourceKind}
+                style={{ minWidth: 145 }}
+              />
               <input className="sf-input" style={{ flex: 1 }} placeholder="批次说明（如 12月产品纪要）" value={batchLabel} onChange={(e) => setBatchLabel(e.target.value)} />
             </div>
             <input className="sf-input sf-mono" placeholder="知识库相对路径（如 inbox/产品纪要.md）" value={batchFilePath} onChange={(e) => setBatchFilePath(e.target.value)} />
-            <textarea className="sf-textarea" rows={8} placeholder="粘贴飞书或 Markdown 原文（支持 [[双向链接]] 与 YAML frontmatter）…" value={batchContent} onChange={(e) => setBatchContent(e.target.value)} />
+            <textarea className="sf-textarea" rows={8} placeholder="粘贴飞书或 Markdown 原文（支持 [[双向链接]] 与文档属性）…" value={batchContent} onChange={(e) => setBatchContent(e.target.value)} />
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
                 <input type="checkbox" checked={batchAiVisible} onChange={(e) => setBatchAiVisible(e.target.checked)} />
@@ -448,45 +727,47 @@ export function MemoryVaultPage(props: {
 
           <section className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <strong style={{ fontSize: 14.5 }}>录入批次记录与一键回滚 ({batches.length})</strong>
-            {batches.length === 0 ? (
-              <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>尚无批量录入记录。</div>
-            ) : (
-              batches.map((b) => (
-                <div key={b.batchId} style={{ padding: "10px 12px", borderRadius: 8, background: "var(--sf-surface-subtle)", border: "1px solid var(--sf-border)", display: "flex", flexDirection: "column", gap: 6 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                      <strong>{b.sourceLabel}</strong>
-                      <Badge tone={b.status === "committed" ? "ok" : "neutral"}>
-                        {b.status === "committed" ? "已提交" : "已回滚"}
-                      </Badge>
+            <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 390 }}>
+              {batches.length === 0 ? (
+                <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>尚无批量录入记录。</div>
+              ) : (
+                batches.map((b) => (
+                  <div key={b.batchId} style={{ padding: "10px 12px", borderRadius: 8, background: "var(--sf-surface-subtle)", border: "1px solid var(--sf-border)", display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <strong>{b.sourceLabel}</strong>
+                        <Badge tone={b.status === "committed" ? "ok" : "neutral"}>
+                          {b.status === "committed" ? "已提交" : "已回滚"}
+                        </Badge>
+                      </div>
+                      {b.status === "committed" && (
+                        <button type="button" className="sf-btn" onClick={() => void handleRollbackBatch(b.batchId)}>
+                          整批回滚
+                        </button>
+                      )}
                     </div>
-                    {b.status === "committed" && (
-                      <button type="button" className="sf-btn" onClick={() => void handleRollbackBatch(b.batchId)}>
-                        整批回滚
-                      </button>
-                    )}
+                    <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
+                      共 {b.files.length} 个文件 · {b.createdAt.slice(0, 19).replace("T", " ")}
+                    </div>
                   </div>
-                  <div className="sf-mono" style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>
-                    {b.batchId} · {b.files.length} 个文件 · {b.createdAt.slice(0, 19).replace("T", " ")}
-                  </div>
-                </div>
-              ))
-            )}
+                ))
+              )}
+            </div>
           </section>
         </div>
       )}
 
-      {/* ── SubTab 4: Broken Links Audit (42 real links!) ─────────────────── */}
+      {/* ── SubTab 4: Broken Links Audit ──────────────────────────────────── */}
       {subTab === "broken_links" && (
         <section className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <strong style={{ fontSize: 14.5 }}>知识库断链与歧义链接巡检 ({brokenLinks.length})</strong>
-            <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>点击所属文档可直接定位阅读</span>
+            <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>点击即可定位到源文档并展开所在目录</span>
           </div>
           {brokenLinks.length === 0 ? (
             <div style={{ color: "var(--sf-ok)", fontSize: 13 }}>当前知识库零断链！</div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: "calc(100vh - 230px)" }}>
               {brokenLinks.map((bl) => (
                 <div
                   key={bl.linkId}
@@ -499,10 +780,9 @@ export function MemoryVaultPage(props: {
                     borderRadius: 8,
                     background: "var(--sf-surface-subtle)",
                     border: "1px solid var(--sf-border)",
-                    flexWrap: "wrap",
                   }}
                 >
-                  <div style={{ fontSize: 12.5 }}>
+                  <div style={{ fontSize: 12.5, minWidth: 0, flex: 1 }}>
                     <Badge tone={bl.resolution === "missing" ? "warn" : "danger"}>
                       {bl.resolution === "missing" ? "缺失目标" : "多目标歧义"}
                     </Badge>{" "}
@@ -515,7 +795,7 @@ export function MemoryVaultPage(props: {
                     type="button"
                     className="sf-btn"
                     onClick={() => {
-                      setSelectedDocId(bl.docId);
+                      openVaultDoc(bl.docId, bl.docRelPath);
                       setSubTab("vault");
                     }}
                   >

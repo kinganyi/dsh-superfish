@@ -98,6 +98,64 @@ export interface HonestProgressDto {
   readonly blockedLeaves: number;
 }
 
+export interface ProjectRootDto {
+  readonly rootId: string;
+  readonly projectId: string;
+  readonly streamId: string | null;
+  readonly streamName: string | null;
+  readonly path: string;
+  readonly label: string;
+  readonly addedBy: string;
+  readonly createdAt: string;
+}
+
+export interface ProjectKeyResultDto {
+  readonly krId: string;
+  readonly projectId: string;
+  readonly streamId: string | null;
+  readonly streamName: string | null;
+  readonly title: string;
+  readonly acceptance: string;
+  readonly status: "pending" | "in_progress" | "at_risk" | "achieved";
+  readonly ownerBotId: string | null;
+  readonly ownerBotName: string | null;
+  readonly progressPct: number;
+  readonly updatedBy: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface QuestionTicketDto {
+  readonly ticketId: string;
+  readonly projectId: string | null;
+  readonly projectName: string | null;
+  readonly streamId: string | null;
+  readonly streamName: string | null;
+  readonly sourceSessionUid: string | null;
+  readonly sourceHostSessionId: string;
+  readonly sourceBotId: string | null;
+  readonly sourceBotName: string | null;
+  readonly leaderBotId: string | null;
+  readonly leaderBotName: string | null;
+  readonly leaderSessionUid: string | null;
+  readonly dshCallId: string | null;
+  readonly questions: ReadonlyArray<{
+    readonly id: string;
+    readonly question: string;
+    readonly header?: string;
+    readonly options?: ReadonlyArray<{ readonly label: string; readonly description?: string }>;
+    readonly multiSelect?: boolean;
+  }>;
+  readonly status: "routed_to_leader" | "escalated_to_pm" | "awaiting_human" | "answered" | "aborted" | "timed_out";
+  readonly handledByKind: string | null;
+  readonly handledById: string | null;
+  readonly leaderContext: string;
+  readonly recommendation: string;
+  readonly answers: ReadonlyArray<{ readonly id: string; readonly selected: readonly string[]; readonly custom?: string }> | null;
+  readonly createdAt: string;
+  readonly resolvedAt: string | null;
+}
+
 export interface ProjectSummaryDto {
   readonly projectId: string;
   readonly key: string;
@@ -106,10 +164,15 @@ export interface ProjectSummaryDto {
   readonly contentKind: "video" | "article" | null;
   readonly status: "active" | "paused" | "archived";
   readonly rootPath: string | null;
+  readonly roots: readonly ProjectRootDto[];
   readonly defaultBotId: string | null;
+  readonly defaultBotName: string | null;
+  readonly leaderQuestionIntercept: boolean;
   readonly streamCount: number;
   readonly activeSessionCount: number;
   readonly docCount: number;
+  readonly keyResultCount: number;
+  readonly openHumanQuestions: number;
   readonly progress: HonestProgressDto;
   readonly updatedAt: string;
 }
@@ -119,10 +182,16 @@ export interface StreamDto {
   readonly projectId: string;
   readonly key: string;
   readonly name: string;
+  readonly description: string;
   readonly status: "active" | "archived";
+  readonly leaderBotId: string | null;
+  readonly leaderBotName: string | null;
+  readonly leaderSessionUid: string | null;
   readonly progressWeight: number | null;
   readonly weightUpdatedAt: string | null;
   readonly weightUpdatedBy: string | null;
+  readonly sessionCount: number;
+  readonly progress: HonestProgressDto;
   readonly createdAt: string;
 }
 
@@ -218,12 +287,37 @@ export interface RoomMessageDto {
   readonly createdAt: string;
 }
 
+export interface ProjectPatrolReportDto {
+  readonly projectId: string;
+  readonly projectName: string;
+  readonly overallProgress: HonestProgressDto;
+  readonly streams: ReadonlyArray<{
+    readonly streamId: string;
+    readonly name: string;
+    readonly leaderBotName: string | null;
+    readonly weight: number | null;
+    readonly progress: HonestProgressDto;
+    readonly sessionCount: number;
+    readonly openTickets: number;
+    readonly alert: string | null;
+  }>;
+  readonly awaitingHumanTickets: number;
+  readonly routedLeaderTickets: number;
+  readonly keyResultsSummary: {
+    readonly total: number;
+    readonly achieved: number;
+    readonly atRisk: number;
+  };
+}
+
 export interface ProjectDetailDto {
   readonly project: ProjectSummaryDto;
   readonly goalDoc: (DocRecordDto & {
     readonly content: string;
     readonly versions: readonly DocRecordDto[];
   }) | null;
+  readonly roots: readonly ProjectRootDto[];
+  readonly keyResults: readonly ProjectKeyResultDto[];
   readonly streams: readonly StreamDto[];
   readonly docs: readonly DocRecordDto[];
   readonly sessions: readonly SessionDto[];
@@ -238,6 +332,8 @@ export interface ProjectDetailDto {
   readonly presence: readonly PresenceDto[];
   readonly scopeOverlaps: readonly ScopeOverlapDto[];
   readonly rooms: readonly RoomDto[];
+  readonly steeringRoom: RoomDto | null;
+  readonly questionTickets: readonly QuestionTicketDto[];
 }
 
 export interface BotBriefDto {
@@ -289,6 +385,10 @@ export interface FunctionBriefDto {
   readonly stepCount: number;
   readonly caseCount: number;
   readonly mountedBotCount: number;
+  readonly totalMountedEver: number;
+  readonly unmountCount: number;
+  readonly executionCount: number;
+  readonly successCount: number;
   readonly updatedAt: string;
 }
 
@@ -373,6 +473,7 @@ export interface MemoryEntryDto {
   readonly entryId: string;
   readonly scopeKind: string;
   readonly scopeId: string;
+  readonly scopeDisplayName: string;
   readonly kind: string;
   readonly title: string;
   readonly body: string;
@@ -400,6 +501,8 @@ export interface VaultDocSummaryDto {
   readonly presence: string;
   readonly aiVisible: boolean;
   readonly brokenLinkCount: number;
+  readonly category?: string;
+  readonly analysisSummary?: string;
   readonly updatedAt: string;
 }
 
@@ -499,12 +602,14 @@ export interface PreflightCheckDto {
   readonly replayPassedCases: number;
   readonly replayFailedTitles: readonly string[];
   readonly coldStart: boolean;
+  readonly rateLimited?: boolean;
   readonly blockingReason: string | null;
 }
 
 export interface HumanStoryCardDto {
   readonly headline: string;
   readonly originStory: string;
+  readonly evidenceBasis: string;
   readonly proposedTitle: string;
   readonly proposedBody: string;
   readonly impactSummary: string;
@@ -518,6 +623,7 @@ export interface DecisionProposalDto {
   readonly proposalId: string;
   readonly scopeId: string;
   readonly kind: "rule" | "lesson" | "procedure" | "preference";
+  readonly riskTier: "low" | "medium" | "high";
   readonly title: string;
   readonly body: string;
   readonly status: "proposed" | "admitted" | "rejected" | "published" | "withdrawn";
@@ -532,6 +638,42 @@ export interface DecisionProposalDto {
   readonly proposedAt: string;
   readonly decidedBy: string | null;
   readonly decidedAt: string | null;
+}
+
+export interface PendingApprovalCardDto {
+  readonly approvalId: string;
+  readonly subjectKind: string;
+  readonly subjectId: string;
+  readonly headline: string;
+  readonly requestedBy: string;
+  readonly requestedAt: string;
+  readonly note: string;
+}
+
+export interface AnalysisBatchDto {
+  readonly batchId: string;
+  readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
+  readonly stage: number;
+  readonly cursorStart: number;
+  readonly cursorEnd: number;
+  readonly itemCount: number;
+  readonly status: "queued" | "running" | "done" | "failed";
+  readonly keptCount: number;
+  readonly junkCount: number;
+  readonly proposalsCreated: number;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface AnalysisOverviewDto {
+  readonly vaultTotalDocs: number;
+  readonly vaultAnalyzedDocs: number;
+  readonly corpusTotalSegments: number;
+  readonly corpusTriagedSegments: number;
+  readonly corpusHighValueSegments: number;
+  readonly corpusJunkSegments: number;
+  readonly analystSessionsExcluded: number;
+  readonly recentBatches: readonly AnalysisBatchDto[];
 }
 
 export interface HumanSignalDto {
@@ -559,8 +701,11 @@ export interface EvolutionMetricsDto {
 export interface EvolutionInboxDto {
   readonly ready: readonly DecisionProposalDto[];
   readonly brewing: readonly DecisionProposalDto[];
+  readonly highRiskApprovals: readonly PendingApprovalCardDto[];
   readonly metrics: EvolutionMetricsDto;
   readonly recentSignals: readonly HumanSignalDto[];
+  readonly analysisOverview: AnalysisOverviewDto;
+  readonly maxReadyPerScope: number;
 }
 
 export interface AiTaskDto {

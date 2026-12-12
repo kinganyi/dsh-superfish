@@ -20,10 +20,18 @@ import type {
   DocRecordView,
   PresenceView,
   ProjectDetailView,
+  ProjectKeyResultView,
+  ProjectPatrolReport,
+  ProjectRootView,
   ProjectSummaryView,
+  QuestionAnswerItem,
+  QuestionItemSpec,
+  QuestionTicketStatus,
+  QuestionTicketView,
   RoomMessageView,
   RoomView,
   SessionView,
+  StreamView,
   TimelineLinkView,
 } from "./projects.ts";
 import type {
@@ -39,8 +47,11 @@ import type {
   PolicyView,
 } from "./executors-policy.ts";
 import type {
+  AnalysisBatchView,
+  AnalysisOverviewView,
   DecisionProposalView,
   EvolutionInboxView,
+  PendingApprovalCardView,
 } from "./decision-evolution.ts";
 import type {
   FederatedSearchHit,
@@ -83,11 +94,12 @@ export interface AppendAuditParams {
 }
 
 export interface CreateProjectInput {
-  readonly key: string;
+  readonly key?: string;
   readonly name: string;
   readonly type: "code" | "content" | "ops" | "mixed";
   readonly contentKind?: "video" | "article" | null;
   readonly rootPath?: string | null;
+  readonly defaultBotId?: string | null;
 }
 
 export interface UpsertSessionInput {
@@ -136,6 +148,76 @@ export interface StoragePort {
   getProjectDetail(projectKey: string): ProjectDetailView | null;
   createProject(input: CreateProjectInput): ProjectSummaryView;
   bindProjectRoot(projectKey: string, rootPath: string | null): ProjectSummaryView | null;
+  listProjectRoots(projectId: string): readonly ProjectRootView[];
+  addProjectRoot(params: {
+    readonly projectKey: string;
+    readonly path: string;
+    readonly label?: string;
+    readonly streamId?: string | null;
+    readonly addedBy: string;
+  }): ProjectRootView | null;
+  removeProjectRoot(projectKey: string, rootId: string): boolean;
+  createStream(params: {
+    readonly projectKey: string;
+    readonly name: string;
+    readonly description?: string;
+    readonly leaderBotId?: string | null;
+    readonly weight?: number;
+    readonly actorId: string;
+  }): StreamView | null;
+  updateStreamLeader(projectKey: string, streamId: string, leaderBotId: string | null, leaderSessionUid?: string | null): StreamView | null;
+  setProjectGovernance(
+    projectKey: string,
+    patch: { readonly defaultBotId?: string | null; readonly leaderQuestionIntercept?: boolean },
+  ): ProjectSummaryView | null;
+  listKeyResults(projectId: string): readonly ProjectKeyResultView[];
+  upsertKeyResult(params: {
+    readonly projectKey: string;
+    readonly krId?: string;
+    readonly streamId?: string | null;
+    readonly title: string;
+    readonly acceptance?: string;
+    readonly status?: ProjectKeyResultView["status"];
+    readonly ownerBotId?: string | null;
+    readonly progressPct?: number;
+    readonly actorId: string;
+  }): ProjectKeyResultView | null;
+  deleteKeyResult(krId: string): boolean;
+  ensureSteeringRoom(projectId: string, actorId: string): RoomView;
+  createQuestionTicket(params: {
+    readonly projectId: string | null;
+    readonly streamId: string | null;
+    readonly sourceSessionUid: string | null;
+    readonly sourceHostSessionId: string;
+    readonly sourceBotId: string | null;
+    readonly leaderBotId: string | null;
+    readonly leaderSessionUid: string | null;
+    readonly dshCallId?: string | null;
+    readonly questions: readonly QuestionItemSpec[];
+    readonly status?: QuestionTicketStatus;
+  }): QuestionTicketView;
+  listQuestionTickets(filter?: {
+    readonly projectId?: string | null;
+    readonly status?: QuestionTicketStatus;
+    readonly limit?: number;
+  }): readonly QuestionTicketView[];
+  getQuestionTicket(ticketId: string): QuestionTicketView | null;
+  escalateQuestionTicket(params: {
+    readonly ticketId: string;
+    readonly target: "pm" | "human";
+    readonly leaderContext: string;
+    readonly recommendation?: string;
+    readonly actorKind: string;
+    readonly actorId: string;
+  }): QuestionTicketView | null;
+  resolveQuestionTicket(params: {
+    readonly ticketId: string;
+    readonly status: "answered" | "aborted" | "timed_out";
+    readonly answers?: readonly QuestionAnswerItem[] | null;
+    readonly handledByKind?: string;
+    readonly handledById?: string;
+  }): QuestionTicketView | null;
+  patrolProject(projectKey: string): ProjectPatrolReport | null;
   saveProjectGoal(projectKey: string, title: string, content: string, author: string): DocRecordView | null;
   readDocContent(docId: string): { readonly doc: DocRecordView; readonly content: string } | null;
   updateStreamWeight(projectKey: string, streamId: string, weight: number, updatedBy: string): boolean;
@@ -434,6 +516,55 @@ export interface StoragePort {
   };
   completeAiTask(taskId: string, actualUnits: number, result: Record<string, unknown>): void;
   parkAiTask(taskId: string, reasonCode: string, detail: Record<string, unknown>): void;
+  recordUnmountFeedbackSignal(botId: string, functionId: string, actorId: string): {
+    readonly signalId: string;
+    readonly distilledCaseId: string | null;
+  };
+  listPendingHighRiskApprovals(): readonly PendingApprovalCardView[];
+  decideHighRiskApproval(params: {
+    readonly approvalId: string;
+    readonly decision: "approved" | "rejected";
+    readonly actorId: string;
+    readonly note?: string;
+  }): boolean;
+  getAnalysisOverview(): AnalysisOverviewView;
+  pullNextAnalysisBatch(params: {
+    readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
+    readonly batchSize?: number;
+    readonly analystSessionUid?: string | null;
+  }): {
+    readonly batch: AnalysisBatchView;
+    readonly items: ReadonlyArray<Record<string, unknown>>;
+  };
+  reportAnalysisBatch(params: {
+    readonly batchId: string;
+    readonly classifications?: ReadonlyArray<{
+      readonly docId: string;
+      readonly category: string;
+      readonly summary?: string;
+    }>;
+    readonly triageVerdicts?: ReadonlyArray<{
+      readonly segmentId: number;
+      readonly verdict: "high_value" | "junk" | "skip";
+      readonly reason?: string;
+      readonly botId?: string | null;
+    }>;
+    readonly proposals?: ReadonlyArray<{
+      readonly scopeId: string;
+      readonly kind: "rule" | "lesson" | "procedure" | "preference";
+      readonly title: string;
+      readonly body: string;
+    }>;
+    readonly actorId: string;
+  }):
+    | {
+        readonly ok: true;
+        readonly batch: AnalysisBatchView;
+        readonly classificationsSaved: number;
+        readonly triageSaved: number;
+        readonly proposalsCreated: number;
+      }
+    | { readonly ok: false; readonly code: string; readonly message: string };
 
   // ── M5: External Executors, 6-Layer Policies, Audits, Budgets & Hot Backup ─
   listExecutors(): readonly ExecutorView[];
