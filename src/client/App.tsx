@@ -29,6 +29,7 @@ import {
   tokensToCssVars,
   type ThemeMode,
 } from "./theme.ts";
+import { ProjectsPage } from "./pages/ProjectsPage.tsx";
 
 export const CONSOLE_TABS = [
   { id: "projects", label: "项目" },
@@ -55,7 +56,9 @@ export function SuperfishBrandMark(props: { readonly size?: number }): ReactNode
   );
 }
 
-export function SuperfishMainPanel(): ReactNode {
+export function SuperfishMainPanel(props: {
+  readonly openSession?: (sessionId: string) => void;
+} = {}): ReactNode {
   const [activeTab, setActiveTab] = useState<ConsoleTabId>("projects");
   const [themeMode, setThemeMode] = useState<ThemeMode>("auto");
   const [hostDark, setHostDark] = useState<boolean>(() => detectDshDarkMode());
@@ -181,23 +184,10 @@ export function SuperfishMainPanel(): ReactNode {
           )}
 
           {activeTab === "projects" && (
-            <>
-              <SectionHeader
-                title="项目"
-                subtitle="活跃项目、目标文档、工作流线与关联会话的统一作战视图。"
-                actions={
-                  overview?.flagshipBot && (
-                    <Badge tone="accent">默认主脑：{overview.flagshipBot.name}</Badge>
-                  )
-                }
-              />
-              <div className="sf-grid-4">
-                <MetricCard label="活跃项目" value={overview?.counts.projects ?? "—"} hint="已挂载控制库真相" />
-                <MetricCard label="工作流线" value={overview?.counts.streams ?? "—"} hint="权重仅作展示与进度汇总" />
-                <MetricCard label="项目与系统文档" value={overview?.counts.docs ?? "—"} hint="原子版本化文件存储" />
-                <MetricCard label="活跃会话" value={overview?.counts.activeSessions ?? "—"} hint={`累计会话 ${overview?.counts.sessions ?? 0}`} />
-              </div>
-            </>
+            <ProjectsPage
+              openSession={props.openSession}
+              onOverviewChanged={() => void refreshCore()}
+            />
           )}
 
           {activeTab === "bots" && (

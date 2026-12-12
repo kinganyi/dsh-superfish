@@ -1,0 +1,799 @@
+/**
+ * M1 Storage Delegate — Projects, Goals, Streams, Sessions, Presence, Timelines & Rooms.
+ * Uses `SqlDatabase` passed from `SqliteStorage` (never imports `node:sqlite` directly).
+ */
+import { nextId, nowIso } from "../domain/ids.ts";
+import { detectScopeOverlaps } from "../domain/presence-scope.ts";
+import {
+  computeHonestProgress,
+  matchProjectByCwd,
+  normalizePathString,
+  type DocRecordView,
+  type PresenceView,
+  type ProjectDetailView,
+  type ProjectSummaryView,
+  type RoomMessageView,
+  type RoomView,
+  type SessionView,
+  type StreamView,
+  type TimelineLinkView,
+} from "../domain/projects.ts";
+import type {
+  CreateProjectInput,
+  PostRoomMessageInput,
+  UpsertSessionInput,
+} from "../domain/storage-port.ts";
+import type { TimelineMeasure } from "../domain/timeline.ts";
+import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
+import type { VersionedFileStore } from "./versioned-file-store.ts";
+
+function parseJsonSafe<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== "string" || raw.length === 0) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function parseTimelineMeasure(raw: unknown): TimelineMeasure | null {
+  const parsed = parseJsonSafe<Partial<TimelineMeasure> | null>(raw, null);
+  if (!parsed || typeof parsed.progress !== "number" || !parsed.parts) return null;
+  return parsed as TimelineMeasure;
+}
+
+function mapDocRow(r: Record<string, unknown>): DocRecordView {
+  return {
+    docId: String(r.doc_id),
+    projectId: r.project_id === null || r.project_id === undefined ? null : String(r.project_id),
+    scopeKind: String(r.scope_kind),
+    scopeId: String(r.scope_id),
+    path: String(r.path),
+    title: String(r.title),
+    kind: String(r.kind),
+    version: Number(r.version),
+    sha256: String(r.sha256),
+    status: String(r.status) as "active" | "removed",
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+  };
+}
+
+function mapSessionRow(r: Record<string, unknown>): SessionView {
+  return {
+    sessionUid: String(r.session_uid),
+    host: String(r.host),
+    sessionId: String(r.session_id),
+    botId: String(r.bot_id),
+    botName: String(r.bot_name ?? r.bot_id),
+    projectId: r.project_id === null || r.project_id === undefined ? null : String(r.project_id),
+    projectKey: r.project_key === null || r.project_key === undefined ? null : String(r.project_key),
+    streamId: r.stream_id === null || r.stream_id === undefined ? null : String(r.stream_id),
+    parentSessionUid: r.parent_session_uid === null || r.parent_session_uid === undefined ? null : String(r.parent_session_uid),
+    cwd: r.cwd === null || r.cwd === undefined ? null : String(r.cwd),
+    title: r.title === null || r.title === undefined ? null : String(r.title),
+    status: String(r.status) as SessionView["status"],
+    timelineSummary: parseTimelineMeasure(r.timeline_summary_json),
+    openedAt: String(r.opened_at),
+    lastSeenAt: r.last_seen_at === null || r.last_seen_at === undefined ? null : String(r.last_seen_at),
+    closedAt: r.closed_at === null || r.closed_at === undefined ? null : String(r.closed_at),
+  };
+}
+
+export class M1ProjectsStore {
+  private readonly db: SqlDatabase;
+  private readonly files: VersionedFileStore;
+
+  constructor(db: SqlDatabase, files: VersionedFileStore) {
+    this.db = db;
+    this.files = files;
+  }
+
+  getFlagshipBot(): { readonly botId: string; readonly name: string } | null {
+    const flagship = this.db
+      .prepare("SELECT bot_id, name FROM sf_bots WHERE is_flagship = 1 AND status = 'active' LIMIT 1")
+      .get();
+    if (flagship) {
+      return { botId: String(flagship.bot_id), name: String(flagship.name) };
+    }
+    const fallback = this.db
+      .prepare("SELECT bot_id, name FROM sf_bots WHERE status = 'active' ORDER BY created_at ASC LIMIT 1")
+      .get();
+    return fallback ? { botId: String(fallback.bot_id), name: String(fallback.name) } : null;
+  }
+
+  listBotsBrief(): ReadonlyArray<{ readonly botId: string; readonly name: string; readonly isFlagship: boolean; readonly status: string }> {
+    return this.db
+      .prepare("SELECT bot_id, name, is_flagship, status FROM sf_bots ORDER BY is_flagship DESC, created_at ASC")
+      .all()
+      .map((r) => ({
+        botId: String(r.bot_id),
+        name: String(r.name),
+        isFlagship: Number(r.is_flagship) === 1,
+        status: String(r.status),
+      }));
+  }
+
+  private getTimelinesForProject(projectId: string): TimelineLinkView[] {
+    const rows = this.db
+      .prepare(
+        `SELECT tl.*
+         FROM sf_timeline_links tl
+         JOIN sf_sessions s ON s.session_uid = tl.session_uid
+         WHERE s.project_id = ?
+         ORDER BY tl.synced_at DESC`,
+      )
+      .all(projectId);
+    return rows.map((r) => ({
+      linkId: String(r.link_id),
+      dshSessionId: String(r.dsh_session_id),
+      sessionUid: r.session_uid === null ? null : String(r.session_uid),
+      dshTreeId: String(r.dsh_tree_id),
+      treeTitle: String(r.tree_title ?? ""),
+      treeUpdatedAt: r.tree_updated_at === null ? null : String(r.tree_updated_at),
+      metrics: parseTimelineMeasure(r.metrics_json),
+      syncedAt: String(r.synced_at),
+    }));
+  }
+
+  private buildProjectSummary(r: Record<string, unknown>): ProjectSummaryView {
+    const projectId = String(r.project_id);
+    const timelines = this.getTimelinesForProject(projectId);
+    const streamCount = Number(
+      this.db.prepare("SELECT count(*) AS n FROM sf_streams WHERE project_id = ?").get(projectId)?.n ?? 0,
+    );
+    const activeSessionCount = Number(
+      this.db
+        .prepare("SELECT count(*) AS n FROM sf_sessions WHERE project_id = ? AND status IN ('opening','active','idle')")
+        .get(projectId)?.n ?? 0,
+    );
+    const docCount = Number(
+      this.db
+        .prepare("SELECT count(*) AS n FROM sf_docs WHERE project_id = ? AND status = 'active'")
+        .get(projectId)?.n ?? 0,
+    );
+    return {
+      projectId,
+      key: String(r.key),
+      name: String(r.name),
+      type: String(r.type) as ProjectSummaryView["type"],
+      contentKind: r.content_kind === null || r.content_kind === undefined ? null : (String(r.content_kind) as "video" | "article"),
+      status: String(r.status) as ProjectSummaryView["status"],
+      rootPath: r.root_path === null || r.root_path === undefined ? null : String(r.root_path),
+      defaultBotId: r.default_bot_id === null || r.default_bot_id === undefined ? null : String(r.default_bot_id),
+      streamCount,
+      activeSessionCount,
+      docCount,
+      progress: computeHonestProgress(timelines),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  listProjects(): readonly ProjectSummaryView[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM sf_projects
+         ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, updated_at DESC`,
+      )
+      .all();
+    return rows.map((r) => this.buildProjectSummary(r));
+  }
+
+  getProjectDetail(projectKey: string): ProjectDetailView | null {
+    const row = this.db.prepare("SELECT * FROM sf_projects WHERE key = ?").get(projectKey);
+    if (!row) return null;
+    const project = this.buildProjectSummary(row);
+    const projectId = project.projectId;
+
+    const streams: StreamView[] = this.db
+      .prepare(
+        `SELECT s.*, w.progress_weight, w.updated_at AS weight_updated_at, w.updated_by AS weight_updated_by
+         FROM sf_streams s
+         LEFT JOIN sf_stream_progress_weights w ON w.project_id = s.project_id AND w.stream_id = s.stream_id
+         WHERE s.project_id = ?
+         ORDER BY CASE s.status WHEN 'active' THEN 0 ELSE 1 END, s.created_at ASC`,
+      )
+      .all(projectId)
+      .map((s) => ({
+        streamId: String(s.stream_id),
+        projectId: String(s.project_id),
+        key: String(s.key),
+        name: String(s.name),
+        status: String(s.status) as "active" | "archived",
+        progressWeight: s.progress_weight === null || s.progress_weight === undefined ? null : Number(s.progress_weight),
+        weightUpdatedAt: s.weight_updated_at === null || s.weight_updated_at === undefined ? null : String(s.weight_updated_at),
+        weightUpdatedBy: s.weight_updated_by === null || s.weight_updated_by === undefined ? null : String(s.weight_updated_by),
+        createdAt: String(s.created_at),
+      }));
+
+    const allDocs = this.db
+      .prepare(
+        `SELECT * FROM sf_docs
+         WHERE project_id = ? OR (scope_kind = 'project' AND scope_id = ?)
+         ORDER BY version DESC, updated_at DESC`,
+      )
+      .all(projectId, project.key)
+      .map(mapDocRow);
+
+    const goalVersions = allDocs
+      .filter((d) => /(^|\/)goal\.v\d+\.md$/i.test(d.path) || d.kind === "prd" || d.title.includes("目标"))
+      .sort((a, b) => b.version - a.version);
+    const activeGoal = goalVersions.find((d) => d.status === "active") ?? goalVersions[0] ?? null;
+    const goalDoc = activeGoal
+      ? {
+          ...activeGoal,
+          content: this.files.readText(activeGoal.path) ?? "",
+          versions: goalVersions,
+        }
+      : null;
+
+    const docs = allDocs.filter((d) => d.status === "active");
+    const sessions = this.listSessions({ projectId });
+    const timelines = this.getTimelinesForProject(projectId);
+    const presence = this.listPresence(projectId);
+    const scopeOverlaps = detectScopeOverlaps(presence);
+    const rooms = this.listRooms(projectId);
+
+    return {
+      project,
+      goalDoc,
+      streams,
+      docs,
+      sessions,
+      timelines,
+      presence,
+      scopeOverlaps,
+      rooms,
+    };
+  }
+
+  createProject(input: CreateProjectInput): ProjectSummaryView {
+    const projectId = nextId("project");
+    const now = nowIso();
+    const normRoot = input.rootPath ? normalizePathString(input.rootPath) : null;
+    this.db
+      .prepare(
+        `INSERT INTO sf_projects
+         (project_id, key, name, type, content_kind, status, root_path, memory_scope, board_scope, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        projectId,
+        input.key.trim(),
+        input.name.trim(),
+        input.type,
+        input.contentKind ?? null,
+        normRoot,
+        `project:${input.key.trim()}`,
+        `board:${input.key.trim()}`,
+        now,
+        now,
+      );
+    const row = this.db.prepare("SELECT * FROM sf_projects WHERE project_id = ?").get(projectId)!;
+    return this.buildProjectSummary(row);
+  }
+
+  bindProjectRoot(projectKey: string, rootPath: string | null): ProjectSummaryView | null {
+    const existing = this.db.prepare("SELECT * FROM sf_projects WHERE key = ?").get(projectKey);
+    if (!existing) return null;
+    const normalized = rootPath && rootPath.trim().length > 0 ? normalizePathString(rootPath) : null;
+    this.db
+      .prepare("UPDATE sf_projects SET root_path = ?, updated_at = ? WHERE key = ?")
+      .run(normalized, nowIso(), projectKey);
+    const updated = this.db.prepare("SELECT * FROM sf_projects WHERE key = ?").get(projectKey)!;
+    return this.buildProjectSummary(updated);
+  }
+
+  saveProjectGoal(projectKey: string, title: string, content: string, author: string): DocRecordView | null {
+    const proj = this.db.prepare("SELECT * FROM sf_projects WHERE key = ?").get(projectKey);
+    if (!proj) return null;
+    const projectId = String(proj.project_id);
+    const now = nowIso();
+
+    const maxVerRow = this.db
+      .prepare(
+        `SELECT MAX(version) AS mv FROM sf_docs
+         WHERE (project_id = ? OR (scope_kind = 'project' AND scope_id = ?))
+           AND path LIKE 'docs/projects/%/goal.v%.md'`,
+      )
+      .get(projectId, projectKey);
+    const nextVersion = Number(maxVerRow?.mv ?? 0) + 1;
+    const relPath = `docs/projects/${projectKey}/goal.v${nextVersion}.md`;
+    const written = this.files.write(relPath, content);
+    const docId = nextId("doc");
+
+    inImmediateTx(this.db, () => {
+      // Mark earlier goal versions removed so only the newest is active
+      this.db
+        .prepare(
+          `UPDATE sf_docs SET status = 'removed', updated_at = ?
+           WHERE (project_id = ? OR (scope_kind = 'project' AND scope_id = ?))
+             AND path LIKE 'docs/projects/%/goal.v%.md' AND status = 'active'`,
+        )
+        .run(now, projectId, projectKey);
+
+      this.db
+        .prepare(
+          `INSERT INTO sf_docs
+           (doc_id, project_id, scope_kind, scope_id, path, title, kind, version, sha256, status, created_at, updated_at)
+           VALUES (?, ?, 'project', ?, ?, ?, 'prd', ?, ?, 'active', ?, ?)`,
+        )
+        .run(docId, projectId, projectKey, relPath, title.trim() || `${String(proj.name)} 目标 v${nextVersion}`, nextVersion, written.rawSha256, now, now);
+
+      this.db
+        .prepare(
+          `INSERT INTO sf_content_versions
+           (version_id, doc_id, version, path, sha256, size_bytes, author, note, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'goal updated', ?)`,
+        )
+        .run(nextId("contentVersion"), docId, nextVersion, relPath, written.rawSha256, written.sizeBytes, author, now);
+
+      this.db.prepare("UPDATE sf_projects SET updated_at = ? WHERE project_id = ?").run(now, projectId);
+    });
+
+    const row = this.db.prepare("SELECT * FROM sf_docs WHERE doc_id = ?").get(docId)!;
+    return mapDocRow(row);
+  }
+
+  readDocContent(docId: string): { readonly doc: DocRecordView; readonly content: string } | null {
+    const row = this.db.prepare("SELECT * FROM sf_docs WHERE doc_id = ?").get(docId);
+    if (!row) return null;
+    const doc = mapDocRow(row);
+    const content = this.files.readText(doc.path) ?? "";
+    return { doc, content };
+  }
+
+  updateStreamWeight(projectKey: string, streamId: string, weight: number, updatedBy: string): boolean {
+    const proj = this.db.prepare("SELECT project_id FROM sf_projects WHERE key = ?").get(projectKey);
+    if (!proj) return false;
+    const projectId = String(proj.project_id);
+    const stream = this.db
+      .prepare("SELECT stream_id FROM sf_streams WHERE stream_id = ? AND project_id = ?")
+      .get(streamId, projectId);
+    if (!stream) return false;
+
+    this.db
+      .prepare(
+        `INSERT INTO sf_stream_progress_weights (project_id, stream_id, progress_weight, updated_at, updated_by)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(project_id, stream_id) DO UPDATE SET
+           progress_weight = excluded.progress_weight,
+           updated_at = excluded.updated_at,
+           updated_by = excluded.updated_by`,
+      )
+      .run(projectId, streamId, weight, nowIso(), updatedBy);
+    return true;
+  }
+
+  upsertSession(input: UpsertSessionInput): SessionView {
+    const now = nowIso();
+    const existing = this.db
+      .prepare("SELECT * FROM sf_sessions WHERE host = ? AND session_id = ?")
+      .get(input.host, input.sessionId);
+
+    // Resolve projectId via longest-prefix cwd match if omitted
+    let projectId = input.projectId ?? (existing?.project_id ? String(existing.project_id) : null);
+    if (!projectId && input.cwd) {
+      const candidates = this.db
+        .prepare("SELECT project_id, root_path FROM sf_projects WHERE root_path IS NOT NULL AND status <> 'archived'")
+        .all()
+        .map((r) => ({ projectId: String(r.project_id), rootPath: String(r.root_path) }));
+      projectId = matchProjectByCwd(candidates, input.cwd);
+    }
+
+    // Resolve botId: explicit > existing > flagship main-brain BOT (never null!)
+    let botId = input.botId ?? (existing?.bot_id ? String(existing.bot_id) : null);
+    if (!botId) {
+      const flagship = this.getFlagshipBot();
+      if (!flagship) {
+        // Bootstrap a clean flagship main-brain bot on brand-new empty DB
+        const newBotId = nextId("bot");
+        this.db
+          .prepare(
+            `INSERT INTO sf_bots (bot_id, name, scope_kind, scope_id, status, is_flagship, active_version, avoid_frozen, created_by, created_at)
+             VALUES (?, '超级肥鱼', 'org', 'org:default', 'active', 1, 1, 0, 'system', ?)`,
+          )
+          .run(newBotId, now);
+        botId = newBotId;
+      } else {
+        botId = flagship.botId;
+      }
+    }
+
+    const status = input.status ?? (existing ? String(existing.status) : "active");
+    const closedAt = status === "closed" || status === "lost" ? now : existing?.closed_at ?? null;
+
+    if (existing) {
+      const uid = String(existing.session_uid);
+      this.db
+        .prepare(
+          `UPDATE sf_sessions SET
+             bot_id = ?,
+             project_id = ?,
+             stream_id = COALESCE(?, stream_id),
+             cwd = COALESCE(?, cwd),
+             title = COALESCE(?, title),
+             status = ?,
+             last_seen_at = ?,
+             closed_at = ?,
+             close_reason = COALESCE(?, close_reason)
+           WHERE session_uid = ?`,
+        )
+        .run(
+          botId,
+          projectId,
+          input.streamId ?? null,
+          input.cwd ?? null,
+          input.title ?? null,
+          status,
+          now,
+          closedAt,
+          input.closeReason ?? null,
+          uid,
+        );
+      return this.getSessionByUid(uid)!;
+    }
+
+    const sessionUid = nextId("session");
+    this.db
+      .prepare(
+        `INSERT INTO sf_sessions
+         (session_uid, host, session_id, bot_id, project_id, stream_id, parent_session_uid, cwd, title, status, opened_at, last_seen_at, closed_at, close_reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        sessionUid,
+        input.host,
+        input.sessionId,
+        botId,
+        projectId,
+        input.streamId ?? null,
+        input.parentSessionUid ?? null,
+        input.cwd ?? null,
+        input.title ?? null,
+        status,
+        now,
+        now,
+        closedAt,
+        input.closeReason ?? null,
+      );
+    return this.getSessionByUid(sessionUid)!;
+  }
+
+  getSessionByUid(sessionUid: string): SessionView | null {
+    const row = this.db
+      .prepare(
+        `SELECT s.*, b.name AS bot_name, p.key AS project_key
+         FROM sf_sessions s
+         LEFT JOIN sf_bots b ON b.bot_id = s.bot_id
+         LEFT JOIN sf_projects p ON p.project_id = s.project_id
+         WHERE s.session_uid = ?`,
+      )
+      .get(sessionUid);
+    return row ? mapSessionRow(row) : null;
+  }
+
+  getSessionByHostId(host: string, hostSessionId: string): SessionView | null {
+    const row = this.db
+      .prepare(
+        `SELECT s.*, b.name AS bot_name, p.key AS project_key
+         FROM sf_sessions s
+         LEFT JOIN sf_bots b ON b.bot_id = s.bot_id
+         LEFT JOIN sf_projects p ON p.project_id = s.project_id
+         WHERE s.host = ? AND s.session_id = ?`,
+      )
+      .get(host, hostSessionId);
+    return row ? mapSessionRow(row) : null;
+  }
+
+  listSessions(filter?: { readonly projectId?: string | null; readonly unassignedOnly?: boolean }): readonly SessionView[] {
+    let sql = `SELECT s.*, b.name AS bot_name, p.key AS project_key
+               FROM sf_sessions s
+               LEFT JOIN sf_bots b ON b.bot_id = s.bot_id
+               LEFT JOIN sf_projects p ON p.project_id = s.project_id`;
+    const params: unknown[] = [];
+    if (filter?.unassignedOnly) {
+      sql += " WHERE s.project_id IS NULL";
+    } else if (filter?.projectId) {
+      sql += " WHERE s.project_id = ?";
+      params.push(filter.projectId);
+    }
+    sql += " ORDER BY CASE s.status WHEN 'active' THEN 0 WHEN 'opening' THEN 1 WHEN 'idle' THEN 2 ELSE 3 END, COALESCE(s.last_seen_at, s.opened_at) DESC LIMIT 100";
+    return this.db.prepare(sql).all(...params).map(mapSessionRow);
+  }
+
+  claimSessionToProject(sessionUid: string, projectId: string, streamId?: string | null): SessionView | null {
+    const sess = this.db.prepare("SELECT session_uid FROM sf_sessions WHERE session_uid = ?").get(sessionUid);
+    const proj = this.db.prepare("SELECT project_id FROM sf_projects WHERE project_id = ?").get(projectId);
+    if (!sess || !proj) return null;
+    this.db
+      .prepare("UPDATE sf_sessions SET project_id = ?, stream_id = ?, last_seen_at = ? WHERE session_uid = ?")
+      .run(projectId, streamId ?? null, nowIso(), sessionUid);
+    this.db
+      .prepare("UPDATE sf_session_presence SET project_id = ?, updated_at = ? WHERE session_uid = ?")
+      .run(projectId, nowIso(), sessionUid);
+    return this.getSessionByUid(sessionUid);
+  }
+
+  switchSessionBot(sessionUid: string, botId: string): SessionView | null {
+    const sess = this.db.prepare("SELECT session_uid FROM sf_sessions WHERE session_uid = ?").get(sessionUid);
+    const bot = this.db.prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ? AND status = 'active'").get(botId);
+    if (!sess || !bot) return null;
+    this.db
+      .prepare("UPDATE sf_sessions SET bot_id = ?, last_seen_at = ? WHERE session_uid = ?")
+      .run(botId, nowIso(), sessionUid);
+    this.db
+      .prepare("UPDATE sf_session_presence SET bot_id = ?, updated_at = ? WHERE session_uid = ?")
+      .run(botId, nowIso(), sessionUid);
+    return this.getSessionByUid(sessionUid);
+  }
+
+  upsertTimelineLink(params: {
+    readonly dshSessionId: string;
+    readonly dshTreeId: string;
+    readonly treeTitle: string;
+    readonly treeCreatedAt?: string | null;
+    readonly treeUpdatedAt?: string | null;
+    readonly metrics: TimelineMeasure;
+  }): TimelineLinkView {
+    const now = nowIso();
+    const sess = this.getSessionByHostId("dsh", params.dshSessionId);
+    const sessionUid = sess?.sessionUid ?? null;
+    const linkId = nextId("timelineLink");
+    const metricsJson = JSON.stringify(params.metrics);
+
+    this.db
+      .prepare(
+        `INSERT INTO sf_timeline_links
+         (link_id, dsh_session_id, session_uid, dsh_tree_id, tree_title, tree_created_at, tree_updated_at, metrics_json, synced_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(dsh_session_id, dsh_tree_id) DO UPDATE SET
+           session_uid = COALESCE(excluded.session_uid, sf_timeline_links.session_uid),
+           tree_title = excluded.tree_title,
+           tree_updated_at = excluded.tree_updated_at,
+           metrics_json = excluded.metrics_json,
+           synced_at = excluded.synced_at`,
+      )
+      .run(
+        linkId,
+        params.dshSessionId,
+        sessionUid,
+        params.dshTreeId,
+        params.treeTitle,
+        params.treeCreatedAt ?? null,
+        params.treeUpdatedAt ?? null,
+        metricsJson,
+        now,
+      );
+
+    if (sessionUid) {
+      this.db
+        .prepare("UPDATE sf_sessions SET timeline_summary_json = ?, last_seen_at = ? WHERE session_uid = ?")
+        .run(metricsJson, now, sessionUid);
+    }
+
+    const row = this.db
+      .prepare("SELECT * FROM sf_timeline_links WHERE dsh_session_id = ? AND dsh_tree_id = ?")
+      .get(params.dshSessionId, params.dshTreeId)!;
+    return {
+      linkId: String(row.link_id),
+      dshSessionId: String(row.dsh_session_id),
+      sessionUid: row.session_uid === null ? null : String(row.session_uid),
+      dshTreeId: String(row.dsh_tree_id),
+      treeTitle: String(row.tree_title ?? ""),
+      treeUpdatedAt: row.tree_updated_at === null ? null : String(row.tree_updated_at),
+      metrics: parseTimelineMeasure(row.metrics_json),
+      syncedAt: String(row.synced_at),
+    };
+  }
+
+  upsertPresence(params: {
+    readonly sessionUid: string;
+    readonly writeScopes?: readonly string[];
+    readonly activeFiles?: readonly string[];
+    readonly status?: "active" | "idle" | "ended";
+  }): PresenceView | null {
+    const sess = this.getSessionByUid(params.sessionUid);
+    if (!sess) return null;
+    const now = nowIso();
+    const existing = this.getPresenceBySession(params.sessionUid);
+    const writeScopes = params.writeScopes ?? existing?.writeScopes ?? [];
+    const activeFiles = params.activeFiles ?? existing?.activeFiles ?? [];
+    const status = params.status ?? existing?.status ?? "active";
+
+    this.db
+      .prepare(
+        `INSERT INTO sf_session_presence
+         (session_uid, project_id, bot_id, write_scopes_json, active_files_json, status, last_activity_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_uid) DO UPDATE SET
+           project_id = excluded.project_id,
+           bot_id = excluded.bot_id,
+           write_scopes_json = excluded.write_scopes_json,
+           active_files_json = excluded.active_files_json,
+           status = excluded.status,
+           last_activity_at = excluded.last_activity_at,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        params.sessionUid,
+        sess.projectId,
+        sess.botId,
+        JSON.stringify([...new Set(writeScopes)]),
+        JSON.stringify([...new Set(activeFiles)].slice(-40)),
+        status,
+        now,
+        now,
+      );
+    return this.getPresenceBySession(params.sessionUid);
+  }
+
+  getPresenceBySession(sessionUid: string): PresenceView | null {
+    const r = this.db
+      .prepare(
+        `SELECT pr.*, s.session_id AS host_session_id, b.name AS bot_name
+         FROM sf_session_presence pr
+         JOIN sf_sessions s ON s.session_uid = pr.session_uid
+         LEFT JOIN sf_bots b ON b.bot_id = pr.bot_id
+         WHERE pr.session_uid = ?`,
+      )
+      .get(sessionUid);
+    if (!r) return null;
+    return {
+      sessionUid: String(r.session_uid),
+      hostSessionId: String(r.host_session_id),
+      projectId: r.project_id === null ? null : String(r.project_id),
+      botId: String(r.bot_id),
+      botName: String(r.bot_name ?? r.bot_id),
+      writeScopes: parseJsonSafe<string[]>(r.write_scopes_json, []),
+      activeFiles: parseJsonSafe<string[]>(r.active_files_json, []),
+      status: String(r.status) as PresenceView["status"],
+      lastActivityAt: String(r.last_activity_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  listPresence(projectId?: string | null): readonly PresenceView[] {
+    const sql = projectId
+      ? `SELECT pr.*, s.session_id AS host_session_id, b.name AS bot_name
+         FROM sf_session_presence pr
+         JOIN sf_sessions s ON s.session_uid = pr.session_uid
+         LEFT JOIN sf_bots b ON b.bot_id = pr.bot_id
+         WHERE pr.project_id = ?
+         ORDER BY pr.last_activity_at DESC`
+      : `SELECT pr.*, s.session_id AS host_session_id, b.name AS bot_name
+         FROM sf_session_presence pr
+         JOIN sf_sessions s ON s.session_uid = pr.session_uid
+         LEFT JOIN sf_bots b ON b.bot_id = pr.bot_id
+         ORDER BY pr.last_activity_at DESC LIMIT 100`;
+    const rows = projectId ? this.db.prepare(sql).all(projectId) : this.db.prepare(sql).all();
+    return rows.map((r) => ({
+      sessionUid: String(r.session_uid),
+      hostSessionId: String(r.host_session_id),
+      projectId: r.project_id === null ? null : String(r.project_id),
+      botId: String(r.bot_id),
+      botName: String(r.bot_name ?? r.bot_id),
+      writeScopes: parseJsonSafe<string[]>(r.write_scopes_json, []),
+      activeFiles: parseJsonSafe<string[]>(r.active_files_json, []),
+      status: String(r.status) as PresenceView["status"],
+      lastActivityAt: String(r.last_activity_at),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  createRoom(projectId: string | null, name: string, topic: string, createdBy: string): RoomView {
+    const roomId = nextId("room");
+    const now = nowIso();
+    this.db
+      .prepare(
+        `INSERT INTO sf_rooms (room_id, project_id, name, topic, status, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'active', ?, ?, ?)`,
+      )
+      .run(roomId, projectId, name.trim(), topic.trim(), createdBy, now, now);
+    return {
+      roomId,
+      projectId,
+      name: name.trim(),
+      topic: topic.trim(),
+      status: "active",
+      messageCount: 0,
+      lastMessageAt: null,
+      createdBy,
+      createdAt: now,
+    };
+  }
+
+  listRooms(projectId?: string | null): readonly RoomView[] {
+    const sql = projectId
+      ? `SELECT r.*,
+                (SELECT count(*) FROM sf_room_messages m WHERE m.room_id = r.room_id) AS msg_count,
+                (SELECT MAX(m.created_at) FROM sf_room_messages m WHERE m.room_id = r.room_id) AS last_msg_at
+         FROM sf_rooms r
+         WHERE r.project_id = ?
+         ORDER BY COALESCE(last_msg_at, r.created_at) DESC`
+      : `SELECT r.*,
+                (SELECT count(*) FROM sf_room_messages m WHERE m.room_id = r.room_id) AS msg_count,
+                (SELECT MAX(m.created_at) FROM sf_room_messages m WHERE m.room_id = r.room_id) AS last_msg_at
+         FROM sf_rooms r
+         ORDER BY COALESCE(last_msg_at, r.created_at) DESC LIMIT 50`;
+    const rows = projectId ? this.db.prepare(sql).all(projectId) : this.db.prepare(sql).all();
+    return rows.map((r) => ({
+      roomId: String(r.room_id),
+      projectId: r.project_id === null ? null : String(r.project_id),
+      name: String(r.name),
+      topic: String(r.topic ?? ""),
+      status: String(r.status) as "active" | "archived",
+      messageCount: Number(r.msg_count ?? 0),
+      lastMessageAt: r.last_msg_at === null || r.last_msg_at === undefined ? null : String(r.last_msg_at),
+      createdBy: String(r.created_by),
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  postRoomMessage(input: PostRoomMessageInput): RoomMessageView | null {
+    const room = this.db.prepare("SELECT room_id FROM sf_rooms WHERE room_id = ?").get(input.roomId);
+    if (!room) return null;
+    const messageId = nextId("roomMessage");
+    const now = nowIso();
+    const kind = input.kind ?? "broadcast";
+    const refs = input.refs ?? [];
+    this.db
+      .prepare(
+        `INSERT INTO sf_room_messages (message_id, room_id, session_uid, bot_id, actor, kind, body, refs_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        messageId,
+        input.roomId,
+        input.sessionUid ?? null,
+        input.botId ?? null,
+        input.actor,
+        kind,
+        input.body.trim(),
+        JSON.stringify(refs),
+        now,
+      );
+    this.db.prepare("UPDATE sf_rooms SET updated_at = ? WHERE room_id = ?").run(now, input.roomId);
+
+    const botRow = input.botId
+      ? this.db.prepare("SELECT name FROM sf_bots WHERE bot_id = ?").get(input.botId)
+      : undefined;
+    return {
+      messageId,
+      roomId: input.roomId,
+      sessionUid: input.sessionUid ?? null,
+      botId: input.botId ?? null,
+      botName: botRow ? String(botRow.name) : null,
+      actor: input.actor,
+      kind,
+      body: input.body.trim(),
+      refs,
+      createdAt: now,
+    };
+  }
+
+  listRoomMessages(roomId: string, limit: number = 60): readonly RoomMessageView[] {
+    const clamped = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `SELECT m.*, b.name AS bot_name
+         FROM sf_room_messages m
+         LEFT JOIN sf_bots b ON b.bot_id = m.bot_id
+         WHERE m.room_id = ?
+         ORDER BY m.created_at DESC LIMIT ?`,
+      )
+      .all(roomId, clamped);
+    return rows.reverse().map((r) => ({
+      messageId: String(r.message_id),
+      roomId: String(r.room_id),
+      sessionUid: r.session_uid === null ? null : String(r.session_uid),
+      botId: r.bot_id === null ? null : String(r.bot_id),
+      botName: r.bot_name === null || r.bot_name === undefined ? null : String(r.bot_name),
+      actor: String(r.actor),
+      kind: String(r.kind) as RoomMessageView["kind"],
+      body: String(r.body),
+      refs: parseJsonSafe<string[]>(r.refs_json, []),
+      createdAt: String(r.created_at),
+    }));
+  }
+}

@@ -21,8 +21,13 @@ export interface SlotsPort {
   register(options: Record<string, unknown>, component: unknown): () => void;
 }
 
+export interface UiWorkspacePort {
+  openSession?(sessionId: string): void;
+}
+
 export interface ClientContext {
   slots: SlotsPort;
+  get?(name: string): unknown;
 }
 
 interface BoundaryProps {
@@ -96,10 +101,26 @@ function wrap(
 }
 
 export function apply(ctx: ClientContext): void {
+  // Strictly lazy lookup of optional `uiWorkspace` — never blocks panel activation if absent!
+  const openSession = (sessionId: string): void => {
+    try {
+      const ws = typeof ctx.get === "function"
+        ? (ctx.get("uiWorkspace") as UiWorkspacePort | undefined)
+        : undefined;
+      if (ws && typeof ws.openSession === "function") {
+        ws.openSession(sessionId);
+      }
+    } catch {
+      // Ignore if host workspace navigation is unavailable
+    }
+  };
+
+  const MainWithWorkspace = (): ReactNode => <SuperfishMainPanel openSession={openSession} />;
+
   ctx.slots.inject("main", () =>
     ctx.slots.register(
       { name: "main", key: PANEL_ID },
-      wrap("SuperFish 主面板", SuperfishMainPanel),
+      wrap("SuperFish 主面板", MainWithWorkspace),
     ),
   );
 

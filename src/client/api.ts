@@ -88,6 +88,171 @@ export interface DoctorDto {
   readonly notes: readonly string[];
 }
 
+export interface HonestProgressDto {
+  readonly state: "not_started" | "in_progress" | "done";
+  readonly label: string;
+  readonly fraction: number | null;
+  readonly totalLeaves: number;
+  readonly doneLeaves: number;
+  readonly activeLeaves: number;
+  readonly blockedLeaves: number;
+}
+
+export interface ProjectSummaryDto {
+  readonly projectId: string;
+  readonly key: string;
+  readonly name: string;
+  readonly type: "code" | "content" | "ops" | "mixed";
+  readonly contentKind: "video" | "article" | null;
+  readonly status: "active" | "paused" | "archived";
+  readonly rootPath: string | null;
+  readonly defaultBotId: string | null;
+  readonly streamCount: number;
+  readonly activeSessionCount: number;
+  readonly docCount: number;
+  readonly progress: HonestProgressDto;
+  readonly updatedAt: string;
+}
+
+export interface StreamDto {
+  readonly streamId: string;
+  readonly projectId: string;
+  readonly key: string;
+  readonly name: string;
+  readonly status: "active" | "archived";
+  readonly progressWeight: number | null;
+  readonly weightUpdatedAt: string | null;
+  readonly weightUpdatedBy: string | null;
+  readonly createdAt: string;
+}
+
+export interface DocRecordDto {
+  readonly docId: string;
+  readonly projectId: string | null;
+  readonly scopeKind: string;
+  readonly scopeId: string;
+  readonly path: string;
+  readonly title: string;
+  readonly kind: string;
+  readonly version: number;
+  readonly sha256: string;
+  readonly status: "active" | "removed";
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface TimelineMeasureDto {
+  readonly progress: number;
+  readonly status: string;
+  readonly totalLeaves: number;
+  readonly parts: {
+    readonly done: { readonly fraction: number; readonly leaves: number; readonly titles: readonly string[] };
+    readonly active: { readonly fraction: number; readonly leaves: number; readonly titles: readonly string[] };
+    readonly pending: { readonly fraction: number; readonly leaves: number; readonly titles: readonly string[] };
+    readonly blocked: { readonly fraction: number; readonly leaves: number; readonly titles: readonly string[] };
+  };
+}
+
+export interface SessionDto {
+  readonly sessionUid: string;
+  readonly host: string;
+  readonly sessionId: string;
+  readonly botId: string;
+  readonly botName: string;
+  readonly projectId: string | null;
+  readonly projectKey: string | null;
+  readonly streamId: string | null;
+  readonly parentSessionUid: string | null;
+  readonly cwd: string | null;
+  readonly title: string | null;
+  readonly status: "opening" | "active" | "idle" | "closed" | "lost";
+  readonly timelineSummary: TimelineMeasureDto | null;
+  readonly openedAt: string;
+  readonly lastSeenAt: string | null;
+  readonly closedAt: string | null;
+}
+
+export interface PresenceDto {
+  readonly sessionUid: string;
+  readonly hostSessionId: string;
+  readonly projectId: string | null;
+  readonly botId: string;
+  readonly botName: string;
+  readonly writeScopes: readonly string[];
+  readonly activeFiles: readonly string[];
+  readonly status: "active" | "idle" | "ended";
+  readonly lastActivityAt: string;
+  readonly updatedAt: string;
+}
+
+export interface ScopeOverlapDto {
+  readonly sessionA: string;
+  readonly sessionB: string;
+  readonly scopeA: string;
+  readonly scopeB: string;
+  readonly reason: string;
+}
+
+export interface RoomDto {
+  readonly roomId: string;
+  readonly projectId: string | null;
+  readonly name: string;
+  readonly topic: string;
+  readonly status: "active" | "archived";
+  readonly messageCount: number;
+  readonly lastMessageAt: string | null;
+  readonly createdBy: string;
+  readonly createdAt: string;
+}
+
+export interface RoomMessageDto {
+  readonly messageId: string;
+  readonly roomId: string;
+  readonly sessionUid: string | null;
+  readonly botId: string | null;
+  readonly botName: string | null;
+  readonly actor: string;
+  readonly kind: "broadcast" | "handoff" | "status" | "decision";
+  readonly body: string;
+  readonly refs: readonly string[];
+  readonly createdAt: string;
+}
+
+export interface ProjectDetailDto {
+  readonly project: ProjectSummaryDto;
+  readonly goalDoc: (DocRecordDto & {
+    readonly content: string;
+    readonly versions: readonly DocRecordDto[];
+  }) | null;
+  readonly streams: readonly StreamDto[];
+  readonly docs: readonly DocRecordDto[];
+  readonly sessions: readonly SessionDto[];
+  readonly timelines: ReadonlyArray<{
+    readonly linkId: string;
+    readonly dshSessionId: string;
+    readonly dshTreeId: string;
+    readonly treeTitle: string;
+    readonly metrics: TimelineMeasureDto | null;
+    readonly syncedAt: string;
+  }>;
+  readonly presence: readonly PresenceDto[];
+  readonly scopeOverlaps: readonly ScopeOverlapDto[];
+  readonly rooms: readonly RoomDto[];
+}
+
+export interface BotBriefDto {
+  readonly botId: string;
+  readonly name: string;
+  readonly isFlagship: boolean;
+  readonly status: string;
+}
+
+export interface DocContentDto {
+  readonly doc: DocRecordDto;
+  readonly content: string;
+  readonly diff?: ReadonlyArray<{ readonly kind: "same" | "add" | "remove"; readonly text: string }>;
+}
+
 export type FetchResult<T> =
   | { readonly ok: true; readonly data: T; readonly durationMs: number; readonly ts: string }
   | { readonly ok: false; readonly code: string; readonly message: string };

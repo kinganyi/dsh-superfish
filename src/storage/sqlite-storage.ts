@@ -17,10 +17,25 @@ import { nextId, nowIso } from "../domain/ids.ts";
 import type {
   AppendAuditParams,
   AppendEventParams,
+  CreateProjectInput,
+  PostRoomMessageInput,
   StoragePort,
+  UpsertSessionInput,
 } from "../domain/storage-port.ts";
+import type {
+  DocRecordView,
+  PresenceView,
+  ProjectDetailView,
+  ProjectSummaryView,
+  RoomMessageView,
+  RoomView,
+  SessionView,
+  TimelineLinkView,
+} from "../domain/projects.ts";
+import type { TimelineMeasure } from "../domain/timeline.ts";
 import type { DbMigrationHealth, OverviewSummary } from "../domain/types.ts";
 import { DirLock } from "./dir-lock.ts";
+import { M1ProjectsStore } from "./m1-projects-store.ts";
 import { ensureMigrations, verifyMigrations } from "./migrator.ts";
 import { inImmediateTx, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
 import { VersionedFileStore } from "./versioned-file-store.ts";
@@ -36,6 +51,7 @@ export class SqliteStorage implements StoragePort {
   readonly memoryDb: SqlDatabase;
   readonly corpusDb: SqlDatabase;
   readonly files: VersionedFileStore;
+  private readonly m1: M1ProjectsStore;
   private readonly dirLock: DirLock | null;
   private closed = false;
 
@@ -51,6 +67,7 @@ export class SqliteStorage implements StoragePort {
     this.memoryDb = memoryDb;
     this.corpusDb = corpusDb;
     this.files = new VersionedFileStore(dataDir);
+    this.m1 = new M1ProjectsStore(controlDb, this.files);
     this.dirLock = dirLock;
   }
 
@@ -296,6 +313,46 @@ export class SqliteStorage implements StoragePort {
       )
       .run(key, JSON.stringify(value), nowIso(), updatedBy);
   }
+
+  // ── M1 delegates ──────────────────────────────────────────────────────────
+  getFlagshipBot() { return this.m1.getFlagshipBot(); }
+  listBotsBrief() { return this.m1.listBotsBrief(); }
+  listProjects(): readonly ProjectSummaryView[] { return this.m1.listProjects(); }
+  getProjectDetail(projectKey: string): ProjectDetailView | null { return this.m1.getProjectDetail(projectKey); }
+  createProject(input: CreateProjectInput): ProjectSummaryView { return this.m1.createProject(input); }
+  bindProjectRoot(projectKey: string, rootPath: string | null): ProjectSummaryView | null { return this.m1.bindProjectRoot(projectKey, rootPath); }
+  saveProjectGoal(projectKey: string, title: string, content: string, author: string): DocRecordView | null { return this.m1.saveProjectGoal(projectKey, title, content, author); }
+  readDocContent(docId: string): { readonly doc: DocRecordView; readonly content: string } | null { return this.m1.readDocContent(docId); }
+  updateStreamWeight(projectKey: string, streamId: string, weight: number, updatedBy: string): boolean { return this.m1.updateStreamWeight(projectKey, streamId, weight, updatedBy); }
+
+  upsertSession(input: UpsertSessionInput): SessionView { return this.m1.upsertSession(input); }
+  getSessionByUid(sessionUid: string): SessionView | null { return this.m1.getSessionByUid(sessionUid); }
+  getSessionByHostId(host: string, hostSessionId: string): SessionView | null { return this.m1.getSessionByHostId(host, hostSessionId); }
+  listSessions(filter?: { readonly projectId?: string | null; readonly unassignedOnly?: boolean }): readonly SessionView[] { return this.m1.listSessions(filter); }
+  claimSessionToProject(sessionUid: string, projectId: string, streamId?: string | null): SessionView | null { return this.m1.claimSessionToProject(sessionUid, projectId, streamId); }
+  switchSessionBot(sessionUid: string, botId: string): SessionView | null { return this.m1.switchSessionBot(sessionUid, botId); }
+  upsertTimelineLink(params: {
+    readonly dshSessionId: string;
+    readonly dshTreeId: string;
+    readonly treeTitle: string;
+    readonly treeCreatedAt?: string | null;
+    readonly treeUpdatedAt?: string | null;
+    readonly metrics: TimelineMeasure;
+  }): TimelineLinkView { return this.m1.upsertTimelineLink(params); }
+
+  upsertPresence(params: {
+    readonly sessionUid: string;
+    readonly writeScopes?: readonly string[];
+    readonly activeFiles?: readonly string[];
+    readonly status?: "active" | "idle" | "ended";
+  }): PresenceView | null { return this.m1.upsertPresence(params); }
+  getPresenceBySession(sessionUid: string): PresenceView | null { return this.m1.getPresenceBySession(sessionUid); }
+  listPresence(projectId?: string | null): readonly PresenceView[] { return this.m1.listPresence(projectId); }
+
+  createRoom(projectId: string | null, name: string, topic: string, createdBy: string): RoomView { return this.m1.createRoom(projectId, name, topic, createdBy); }
+  listRooms(projectId?: string | null): readonly RoomView[] { return this.m1.listRooms(projectId); }
+  postRoomMessage(input: PostRoomMessageInput): RoomMessageView | null { return this.m1.postRoomMessage(input); }
+  listRoomMessages(roomId: string, limit?: number): readonly RoomMessageView[] { return this.m1.listRoomMessages(roomId, limit); }
 
   close(): void {
     if (this.closed) return;

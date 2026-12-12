@@ -2,16 +2,22 @@
  * SuperFish v2.1 DSH 0.3.0-alpha.1 Host Plugin Entrypoint (`lib/index.js`).
  *
  * Hard Cordis 4.x lifecycle contracts:
- *  - `apply(ctx, config)` MUST return `undefined` (void) — returning a non-function object
- *    causes Cordis `_execute -> safeCollect` to throw `Invalid effect`.
- *  - ALL teardown (routes, outbox, SQLite connections, DirLock) is registered via `ctx.effect()`.
+ *  - `apply(ctx, config)` MUST return `undefined` (void).
+ *  - ALL teardown (routes, SessionRuntime, agent scope guards, outbox, SQLite connections, DirLock)
+ *    is registered via `ctx.effect()`.
  *  - `applyForTest()` is exported separately for deterministic in-process tests.
  */
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { EffectsOutbox } from "../app/effects-outbox.ts";
-import { SuperfishEngine, type EngineForPanel } from "../domain/engine.ts";
+import { SessionRuntime } from "../app/session-runtime.ts";
+import {
+  SuperfishEngine,
+  type EngineForPanel,
+  type EngineForRuntime,
+} from "../domain/engine.ts";
 import { SqliteStorage } from "../storage/sqlite-storage.ts";
+import { installAgentScopeGuards } from "./agent-scope-guard.ts";
 import { type HostContextLike } from "./host-ctx.ts";
 import {
   createPanelRequestHandler,
@@ -22,7 +28,23 @@ import {
 export { runEtlFromFrozen, type EtlOptions, type EtlReceipt } from "../storage/etl-from-frozen.ts";
 export { VersionedFileStore } from "../storage/versioned-file-store.ts";
 export { openSqlite, backupSqlite } from "../storage/sqlite-engine.ts";
-export { SuperfishEngine, type EngineForTools, type EngineForPanel, type EngineForRuntime, type EngineForWorker } from "../domain/engine.ts";
+export {
+  SuperfishEngine,
+  type EngineForTools,
+  type EngineForPanel,
+  type EngineForRuntime,
+  type EngineForWorker,
+} from "../domain/engine.ts";
+export { measureAll, type TimelineTaskInput, type TimelineMeasure } from "../domain/timeline.ts";
+export {
+  evaluateWriteScope,
+  detectScopeOverlaps,
+  isWriteToolName,
+  extractTargetPathsFromArgs,
+} from "../domain/presence-scope.ts";
+export { computeLineDiff, matchProjectByCwd, normalizePathString, computeHonestProgress } from "../domain/projects.ts";
+export { SessionRuntime, SESSION_EVENT_WHITELIST } from "../app/session-runtime.ts";
+export { installAgentScopeGuards } from "./agent-scope-guard.ts";
 export { SqliteStorage } from "../storage/sqlite-storage.ts";
 export { DirLock, DirLockError } from "../storage/dir-lock.ts";
 export { verifyEventChain, computeEventHash, canonicalJson, GENESIS_HASH } from "../domain/events-hashchain.ts";
@@ -51,12 +73,14 @@ export interface SuperfishPluginConfig {
   readonly panelApiPrefix?: string;
   readonly aiWorkerEnabled?: boolean;
   readonly quietMode?: boolean;
+  readonly sessionBatchDelayMs?: number;
 }
 
 export interface SuperfishRuntimeHandle {
   readonly dataDir: string;
   readonly engine: SuperfishEngine;
   readonly outbox: EffectsOutbox;
+  readonly sessionRuntime: SessionRuntime;
   readonly panelHandler: ReturnType<typeof createPanelRequestHandler>;
   dispose(): void;
 }
@@ -71,7 +95,6 @@ export function resolveDefaultDataDir(explicit?: string): string {
   }
   const dshHome = process.env.DSH_HOME;
   if (typeof dshHome === "string" && dshHome.trim().length > 0) {
-    // Convention: DSH_HOME = <root>/home -> data at <root>/.dsh-data/superfish
     const parent = dirname(resolve(dshHome));
     return join(parent, ".dsh-data", "superfish");
   }
@@ -89,6 +112,15 @@ function bootRuntime(
   const engine = new SuperfishEngine(storage);
   const outbox = new EffectsOutbox();
   const panelEngine: EngineForPanel = engine;
+  const runtimeEngine: EngineForRuntime = engine;
+
+  const sessionRuntime = new SessionRuntime({
+    engine: runtimeEngine,
+    outbox,
+    batchDelayMs: config.sessionBatchDelayMs,
+  });
+  const disposeSessionRuntime = sessionRuntime.attach(ctx);
+  const disposeAgentGuards = installAgentScopeGuards({ ctx, engine: runtimeEngine });
 
   const disposeRoutes = installPanelRoutes({
     prefix,
@@ -108,6 +140,8 @@ function bootRuntime(
     if (disposed) return;
     disposed = true;
     try { disposeRoutes(); } catch { /* ignore */ }
+    try { disposeAgentGuards(); } catch { /* ignore */ }
+    try { disposeSessionRuntime(); } catch { /* ignore */ }
     try { outbox.clear(); } catch { /* ignore */ }
     try { engine.close(); } catch { /* ignore */ }
   };
@@ -118,7 +152,7 @@ function bootRuntime(
     }, "dsh-superfish:runtime");
   }
 
-  return { dataDir, engine, outbox, panelHandler, dispose };
+  return { dataDir, engine, outbox, sessionRuntime, panelHandler, dispose };
 }
 
 /**
