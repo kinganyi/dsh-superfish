@@ -1,0 +1,205 @@
+{
+  "$doc": "SuperFish v2.1 host upgrade contract for DSH 0.3.0-alpha.1. Every entry is verified against real DSH source files with word-boundary precision and mutation self-tests.",
+  "schema": "dsh-superfish/host-upgrade-contract@2",
+  "asOf": "2026-12-12",
+  "hostChecked": "0.3.0-alpha.1",
+  "entries": [
+    {
+      "id": "service.agents",
+      "level": "P0",
+      "kind": "service",
+      "package": "@deepseek-ai/dsh-agent",
+      "evidenceFile": "packages/core/agent/src/index.ts",
+      "member": "agents",
+      "aliases": ["agents"],
+      "description": "ctx.agents: agent creation lifecycle & agent.ctx scoped registration."
+    },
+    {
+      "id": "service.sessions",
+      "level": "P0",
+      "kind": "service",
+      "package": "@deepseek-ai/dsh-session-store",
+      "evidenceFile": "packages/core/session-store/src/index.ts",
+      "member": "sessions",
+      "aliases": ["sessions"],
+      "description": "ctx.sessions: SessionStore moved to packages/core/session-store in DSH 0.3.0."
+    },
+    {
+      "id": "service.sessionController",
+      "level": "P0",
+      "kind": "service",
+      "package": "@deepseek-ai/dsh-api-session-controller",
+      "evidenceFile": "packages/api/session-controller/src/index.ts",
+      "member": "sessionController",
+      "aliases": ["sessionController"],
+      "description": "ctx.sessionController: session-level actions & orchestration."
+    },
+    {
+      "id": "service.tools",
+      "level": "P0",
+      "kind": "service",
+      "package": "@deepseek-ai/dsh-tools",
+      "evidenceFile": "packages/core/tools/src/index.ts",
+      "member": "tools",
+      "aliases": ["tools"],
+      "description": "ctx.tools: SuperFish tool registration & guard() write-scope enforcement."
+    },
+    {
+      "id": "tools.getAll",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-tools",
+      "evidenceFile": "packages/core/tools/src/index.ts",
+      "container": "ToolsService",
+      "member": "getAll",
+      "aliases": ["getAll"],
+      "description": "ToolsService.getAll(scope): replaces removed schemas()/definitions() in DSH 0.3.0."
+    },
+    {
+      "id": "tools.get",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-tools",
+      "evidenceFile": "packages/core/tools/src/index.ts",
+      "container": "ToolsService",
+      "member": "get",
+      "aliases": ["get"],
+      "description": "ToolsService.get(name, scope): single-tool lookup."
+    },
+    {
+      "id": "service.systemPrompt",
+      "level": "P0",
+      "kind": "service",
+      "package": "@deepseek-ai/dsh-system-prompt",
+      "evidenceFile": "packages/core/system-prompt/src/index.ts",
+      "member": "systemPrompt",
+      "aliases": ["systemPrompt"],
+      "description": "ctx.systemPrompt: KV-cache prefix-safe context injection."
+    },
+    {
+      "id": "service.skills",
+      "level": "P0",
+      "kind": "service",
+      "package": "@deepseek-ai/dsh-skill",
+      "evidenceFile": "packages/skill/skill/src/index.ts",
+      "member": "skills",
+      "aliases": ["skills"],
+      "description": "ctx.skills: native skill provider registry for published SuperFish functions."
+    },
+    {
+      "id": "skills.registerProvider",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-skill",
+      "evidenceFile": "packages/skill/skill/src/index.ts",
+      "container": "SkillRegistry",
+      "member": "registerProvider",
+      "aliases": ["registerProvider"],
+      "description": "SkillRegistry.registerProvider: dynamic live exposure of sffunction@1 catalog."
+    },
+    {
+      "id": "service.sessionQuery",
+      "level": "P1",
+      "kind": "service",
+      "package": "@deepseek-ai/dsh-session-query",
+      "evidenceFile": "packages/session-query/session-query/src/index.ts",
+      "member": "sessionQuery",
+      "aliases": ["sessionQuery"],
+      "description": "ctx.sessionQuery: live session full-text search federation."
+    },
+    {
+      "id": "service.actionCards",
+      "level": "P0",
+      "kind": "service",
+      "package": "@deepseek-ai/dsh-action-cards",
+      "evidenceFile": "packages/interaction/action-cards/src/index.ts",
+      "member": "actionCards",
+      "aliases": ["actionCards"],
+      "description": "ctx.actionCards: L1 in-session ready-only decision cards."
+    },
+    {
+      "id": "service.userQuestions",
+      "level": "P0",
+      "kind": "service",
+      "package": "@deepseek-ai/dsh-user-questions",
+      "evidenceFile": "packages/interaction/user-questions/src/index.ts",
+      "member": "userQuestions",
+      "aliases": ["userQuestions"],
+      "description": "ctx.userQuestions: human question waterfall interception."
+    },
+    {
+      "id": "service.webServer",
+      "level": "P0",
+      "kind": "service",
+      "package": "@deepseek-ai/dsh-host-webserver",
+      "evidenceFile": "packages/host/webserver/src/index.ts",
+      "member": "webServer",
+      "aliases": ["webServer"],
+      "description": "ctx.webServer: serves /superfish/api/* routes."
+    },
+    {
+      "id": "webServer.register",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-host-webserver",
+      "evidenceFile": "packages/host/webserver/src/index.ts",
+      "container": "WebServer",
+      "member": "register",
+      "aliases": ["register"],
+      "description": "WebServer.register: exact word-boundary check (not registerUpgrade/registerFallback)."
+    },
+    {
+      "id": "service.settings",
+      "level": "P0",
+      "kind": "service",
+      "package": "@deepseek-ai/dsh-settings",
+      "evidenceFile": "packages/settings/settings/src/index.ts",
+      "member": "settings",
+      "aliases": ["settings"],
+      "description": "ctx.settings: host settings forms integration."
+    },
+    {
+      "id": "service.llm",
+      "level": "P0",
+      "kind": "service",
+      "package": "@deepseek-ai/dsh-llm",
+      "evidenceFile": "packages/llm/llm/src/index.ts",
+      "member": "llm",
+      "aliases": ["llm"],
+      "description": "ctx.llm: provider-neutral LLM runtime for AiTaskWorker."
+    },
+    {
+      "id": "llm.stream",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-llm",
+      "evidenceFile": "packages/llm/llm/src/index.ts",
+      "container": "LlmRuntime",
+      "member": "stream",
+      "aliases": ["stream"],
+      "description": "LlmRuntime.stream: streaming LLM call entrypoint."
+    },
+    {
+      "id": "ctx.waterfall",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/cordis",
+      "evidenceFile": "vendor/cordis/src/events.ts",
+      "container": "EventsService",
+      "member": "waterfall",
+      "aliases": ["waterfall"],
+      "description": "EventsService.waterfall: prepend interception for user-questions/request."
+    },
+    {
+      "id": "ctx.slots.register",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-client-ui-slots",
+      "evidenceFile": "packages/client/ui-slots/src/client/index.ts",
+      "container": "SlotCore",
+      "member": "register",
+      "aliases": ["register"],
+      "description": "SlotCore.register moved to packages/client/ui-slots/src/client/index.ts in DSH 0.3.0."
+    }
+  ]
+}

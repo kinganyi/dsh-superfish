@@ -1,0 +1,52 @@
+{
+  "name": "dsh-superfish",
+  "version": "2.1.0",
+  "type": "module",
+  "description": "SuperFish v2.1 unified DSH 0.3.0-alpha.1 plugin: Human + AI Second Brain, BOT × Function Ontology, Ready-Only Decision Hub & Self-Evolution Engine",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "src",
+    "cordis.patch.yml",
+    "package.json"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-session-panel",
+        "@deepseek-ai/dsh-client-ui-action-cards",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "node scripts/typecheck.mjs",
+    "verify:contract": "node scripts/host-upgrade-check.mjs",
+    "verify:contract:self-test": "node scripts/host-upgrade-check.mjs --self-test",
+    "verify:boundary": "node scripts/boundary-check.mjs",
+    "verify:artifacts": "node scripts/build-artifact-check.mjs",
+    "verify:m0": "node scripts/verify-m0.mjs",
+    "verify:all": "node scripts/verify-all.mjs",
+    "etl": "node scripts/run-etl.mjs"
+  },
+  "engines": {
+    "node": ">=24.22.3"
+  }
+}

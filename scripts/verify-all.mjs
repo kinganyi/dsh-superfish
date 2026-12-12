@@ -1,0 +1,43 @@
+#!/usr/bin/env node
+/**
+ * Master verification runner (`scripts/verify-all.mjs`).
+ * Executes every static & dynamic gate sequentially; any failure exits 1 immediately.
+ */
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
+import { PLUGIN_DIR, resolveDshElectronNode } from "./toolchain.mjs";
+
+const steps = [
+  { name: "typecheck (strict 0 errors)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "typecheck.mjs")] },
+  { name: "boundary-check (5-layer & security)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "boundary-check.mjs")] },
+  { name: "host-upgrade-check (DSH 0.3.0)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "host-upgrade-check.mjs")] },
+  { name: "host-upgrade-check --self-test", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "host-upgrade-check.mjs"), "--self-test"] },
+  { name: "build + build-artifact-check", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "build.mjs")] },
+  { name: "verify-m0 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-m0.mjs")] },
+];
+
+const electronExe = resolveDshElectronNode();
+if (electronExe) {
+  steps.push({
+    name: "verify-m0 (DSH Electron Node v24.22.3)",
+    cmd: electronExe,
+    args: [join(PLUGIN_DIR, "scripts", "verify-m0.mjs")],
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+  });
+}
+
+for (const step of steps) {
+  console.log(`\n=== [${step.name}] ===`);
+  const res = spawnSync(step.cmd, step.args, {
+    cwd: PLUGIN_DIR,
+    stdio: "inherit",
+    env: step.env ?? process.env,
+  });
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    console.error(`\nverify-all FAILED at step: ${step.name} (exit ${String(res.status)})`);
+    process.exit(res.status ?? 1);
+  }
+}
+
+console.log(`\n✓ verify-all PASSED (${steps.length}/${steps.length} gates green)`);

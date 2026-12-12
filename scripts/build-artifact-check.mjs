@@ -1,0 +1,116 @@
+#!/usr/bin/env node
+/**
+ * Build artifact integrity & purity gate (`scripts/build-artifact-check.mjs`).
+ *
+ * Verifies:
+ *  1. `lib/index.js`, `lib/client.js`, `lib/index.d.ts`, `lib/migrations/**` exist & are non-empty.
+ *  2. `lib/build-stamp.json` matches current `src/**` & `lib/*` SHA-256 fingerprints.
+ *  3. `lib/client.js` has `__ModuleLoader__.load` + `id: "dsh-superfish"` + `return module.exports`,
+ *     is CJS (no ESM `export`), contains ZERO `node:sqlite`/`node:fs`/`node:child_process`,
+ *     contains ZERO `@deepseek-ai/dsh-client-ui-primitives`, and preserves `sidebar.panellist` + `"superfish"`.
+ *  4. `lib/index.js` is ESM and exports `apply` + `name`.
+ */
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { PLUGIN_DIR } from "./toolchain.mjs";
+import { artifactFingerprints, sourceTreeFingerprint } from "./fingerprint.mjs";
+
+const LIB = join(PLUGIN_DIR, "lib");
+const STAMP_PATH = join(LIB, "build-stamp.json");
+const ID = "dsh-superfish";
+const failures = [];
+
+function check(label, ok, detail = "") {
+  if (ok) {
+    console.log(`  ✓ ${label}`);
+  } else {
+    const msg = `${label}${detail ? ` — ${detail}` : ""}`;
+    failures.push(msg);
+    console.error(`  ✗ ${msg}`);
+  }
+}
+
+function sizeOf(p) {
+  try {
+    return statSync(p).size;
+  } catch {
+    return -1;
+  }
+}
+
+console.log("[build-artifact-check]");
+
+const hostPath = join(LIB, "index.js");
+const clientPath = join(LIB, "client.js");
+const dtsPath = join(LIB, "index.d.ts");
+
+check("lib/index.js exists & non-empty", sizeOf(hostPath) > 0, `size=${sizeOf(hostPath)}`);
+check("lib/client.js exists & non-empty", sizeOf(clientPath) > 0, `size=${sizeOf(clientPath)}`);
+check("lib/index.d.ts exists & non-empty", sizeOf(dtsPath) > 0, `size=${sizeOf(dtsPath)}`);
+
+const requiredMigrations = [
+  "migrations/control/0001_v21_control.sql",
+  "migrations/memory/0001_v21_memory.sql",
+  "migrations/corpus/0001_v21_corpus.sql",
+];
+for (const m of requiredMigrations) {
+  check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);
+}
+
+const clientText = existsSync(clientPath) ? readFileSync(clientPath, "utf8") : "";
+const hostText = existsSync(hostPath) ? readFileSync(hostPath, "utf8") : "";
+
+check(
+  "client bundle carries __ModuleLoader__ envelope",
+  clientText.includes("window.__ModuleLoader__.load")
+    && clientText.includes(`id: "${ID}"`)
+    && clientText.includes("return module.exports"),
+);
+check(
+  "client bundle is CJS factory (no top-level ESM export)",
+  !/^\s*export\s+/m.test(clientText),
+);
+check(
+  "client bundle preserves sidebar.panellist + superfish key",
+  clientText.includes("sidebar.panellist") && /["']superfish["']/.test(clientText),
+);
+check(
+  "client bundle has ZERO node:sqlite / node:fs / node:child_process imports",
+  !/["']node:(sqlite|fs|child_process)["']/.test(clientText),
+  "Node builtin leaked into browser bundle",
+);
+check(
+  "client bundle has ZERO @deepseek-ai/dsh-client-ui-primitives imports",
+  !clientText.includes("@deepseek-ai/dsh-client-ui-primitives"),
+  "Forbidden private DSH UI primitives package referenced",
+);
+check(
+  "host bundle is ESM exporting apply and name",
+  /\bexport\b/.test(hostText) && hostText.includes("apply") && hostText.includes("name"),
+);
+
+// Verify build-stamp.json freshness
+if (!existsSync(STAMP_PATH)) {
+  check("lib/build-stamp.json exists", false, "missing build-stamp.json");
+} else {
+  const stamp = JSON.parse(readFileSync(STAMP_PATH, "utf8"));
+  const currentSrc = sourceTreeFingerprint(PLUGIN_DIR);
+  check(
+    "build-stamp src SHA-256 matches current src/**",
+    stamp.src?.sha256 === currentSrc.sha256,
+    `stamp=${stamp.src?.sha256?.slice(0, 12)} current=${currentSrc.sha256.slice(0, 12)}`,
+  );
+  const currentArtifacts = artifactFingerprints(LIB, Object.keys(stamp.artifacts ?? {}));
+  for (const [name, expectedSha] of Object.entries(stamp.artifacts ?? {})) {
+    check(
+      `artifact fingerprint matches: lib/${name}`,
+      expectedSha !== null && currentArtifacts[name] === expectedSha,
+    );
+  }
+}
+
+if (failures.length > 0) {
+  console.error(`\nbuild-artifact-check FAILED (${failures.length} issues)`);
+  process.exit(1);
+}
+console.log("build-artifact-check PASS");

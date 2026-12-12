@@ -1,0 +1,91 @@
+/**
+ * Core domain types, Result envelope, and Effects union for SuperFish v2.1.
+ */
+
+export type Effect =
+  | { readonly kind: "invalidate_skills"; readonly reason: string }
+  | { readonly kind: "schedule_ai_task"; readonly taskId: string; readonly taskKind: string }
+  | { readonly kind: "refresh_panel"; readonly scope: "overview" | "projects" | "bots" | "memory" | "evolution" | "settings" }
+  | { readonly kind: "emit_notification"; readonly level: "info" | "warn"; readonly message: string };
+
+export type DomainResult<T> =
+  | { readonly ok: true; readonly data: T; readonly effects: readonly Effect[] }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly message: string;
+      readonly detail?: Readonly<Record<string, unknown>>;
+      readonly effects: readonly Effect[];
+    };
+
+export function okResult<T>(data: T, effects: readonly Effect[] = []): DomainResult<T> {
+  return { ok: true, data, effects };
+}
+
+export function errResult<T = never>(
+  code: string,
+  message: string,
+  detail?: Readonly<Record<string, unknown>>,
+): DomainResult<T> {
+  return { ok: false, code, message, detail, effects: [] };
+}
+
+export interface DbMigrationHealth {
+  readonly db: "control" | "memory" | "corpus";
+  readonly ok: boolean;
+  readonly version: number;
+  readonly migrationsApplied: number;
+  readonly journalMode: string;
+  readonly foreignKeys: boolean;
+  readonly detail: string;
+}
+
+export interface OverviewSummary {
+  readonly schemaEdition: string;
+  readonly dataDir: string;
+  readonly flagshipBot: { readonly botId: string; readonly name: string } | null;
+  readonly counts: {
+    readonly projects: number;
+    readonly streams: number;
+    readonly docs: number;
+    readonly bots: number;
+    readonly functions: number;
+    readonly functionSteps: number;
+    readonly functionCases: number;
+    readonly sessions: number;
+    readonly activeSessions: number;
+    readonly events: number;
+    readonly audits: number;
+    readonly memories: number;
+    readonly vaultDocs: number;
+    readonly vaultBrokenLinks: number;
+    readonly readyDecisions: number;
+    readonly brewingDecisions: number;
+    readonly executors: number;
+  };
+}
+
+export interface DoctorReport {
+  readonly ok: boolean;
+  readonly checkedAt: string;
+  readonly databases: {
+    readonly control: DbMigrationHealth;
+    readonly memory: DbMigrationHealth;
+    readonly corpus: DbMigrationHealth;
+  };
+  readonly hashCaliber: {
+    readonly ok: boolean;
+    readonly contentVectorOk: boolean;
+    readonly bodyVectorOk: boolean;
+  };
+  readonly eventChain: {
+    readonly ok: boolean;
+    readonly total: number;
+    readonly verified: number;
+    readonly headSeq: number;
+    readonly firstBrokenSeq: number | null;
+    readonly reason: string | null;
+  };
+  readonly etlReceiptPresent: boolean;
+  readonly notes: readonly string[];
+}

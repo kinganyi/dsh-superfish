@@ -1,0 +1,12 @@
+# Build outputs (verified via lib/build-stamp.json fingerprint)
+lib/
+dist/
+node_modules/
+
+# Temporary / test scratch
+.selftest-tmp/
+.tmp/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
