@@ -38,6 +38,7 @@ import { DirLock } from "./dir-lock.ts";
 import { M1ProjectsStore } from "./m1-projects-store.ts";
 import { M2BotsFunctionsStore } from "./m2-bots-functions-store.ts";
 import { M3MemoryVaultStore } from "./m3-memory-vault-store.ts";
+import { M4DecisionEvolutionStore } from "./m4-decision-evolution-store.ts";
 import { ensureMigrations, verifyMigrations } from "./migrator.ts";
 import { inImmediateTx, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
 import { VersionedFileStore } from "./versioned-file-store.ts";
@@ -56,6 +57,7 @@ export class SqliteStorage implements StoragePort {
   private readonly m1: M1ProjectsStore;
   private readonly m2: M2BotsFunctionsStore;
   private readonly m3: M3MemoryVaultStore;
+  private readonly m4: M4DecisionEvolutionStore;
   private readonly dirLock: DirLock | null;
   private closed = false;
 
@@ -74,6 +76,7 @@ export class SqliteStorage implements StoragePort {
     this.m1 = new M1ProjectsStore(controlDb, this.files);
     this.m2 = new M2BotsFunctionsStore(controlDb, this.files);
     this.m3 = new M3MemoryVaultStore({ controlDb, memoryDb, corpusDb, files: this.files });
+    this.m4 = new M4DecisionEvolutionStore({ controlDb, memoryDb, m3: this.m3 });
     this.dirLock = dirLock;
   }
 
@@ -397,6 +400,21 @@ export class SqliteStorage implements StoragePort {
   rollbackVaultImportBatch(batchId: string, reason: string) { return this.m3.rollbackVaultImportBatch(batchId, reason); }
   assembleInjectContext(params: Parameters<M3MemoryVaultStore["assembleInjectContext"]>[0]) { return this.m3.assembleInjectContext(params); }
   evaluatePushCandidates(params: Parameters<M3MemoryVaultStore["evaluatePushCandidates"]>[0]) { return this.m3.evaluatePushCandidates(params); }
+
+  // ── M4 delegates ──────────────────────────────────────────────────────────
+  createProposal(input: Parameters<M4DecisionEvolutionStore["createProposal"]>[0]) { return this.m4.createProposal(input); }
+  runPreflightForProposal(proposalId: string) { return this.m4.runPreflightForProposal(proposalId); }
+  getProposal(proposalId: string) { return this.m4.getProposal(proposalId); }
+  getEvolutionInbox() { return this.m4.getEvolutionInbox(); }
+  adoptProposal(params: Parameters<M4DecisionEvolutionStore["adoptProposal"]>[0]) { return this.m4.adoptProposal(params); }
+  rejectProposal(params: Parameters<M4DecisionEvolutionStore["rejectProposal"]>[0]) { return this.m4.rejectProposal(params); }
+  snoozeProposal(params: Parameters<M4DecisionEvolutionStore["snoozeProposal"]>[0]) { return this.m4.snoozeProposal(params); }
+  recordConversationCaseTag(params: Parameters<M4DecisionEvolutionStore["recordConversationCaseTag"]>[0]) { return this.m4.recordConversationCaseTag(params); }
+  enqueueAiTask(params: Parameters<M4DecisionEvolutionStore["enqueueAiTask"]>[0]) { return this.m4.enqueueAiTask(params); }
+  listAiTasks(limit?: number) { return this.m4.listAiTasks(limit); }
+  leaseNextAiTask() { return this.m4.leaseNextAiTask(); }
+  completeAiTask(taskId: string, actualUnits: number, result: Record<string, unknown>) { return this.m4.completeAiTask(taskId, actualUnits, result); }
+  parkAiTask(taskId: string, reasonCode: string, detail: Record<string, unknown>) { return this.m4.parkAiTask(taskId, reasonCode, detail); }
 
   close(): void {
     if (this.closed) return;

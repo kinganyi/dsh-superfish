@@ -1,0 +1,474 @@
+#!/usr/bin/env node
+/**
+ * Phase M4 Verification Suite (`scripts/verify-m4.mjs`).
+ *
+ * Runs against bundled `lib/index.js` + `lib/client.js` on isolated temp SQLite storage
+ * under both system Node and DSH Electron Node (`v24.22.3`).
+ */
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import vm from "node:vm";
+import { PLUGIN_DIR } from "./toolchain.mjs";
+
+function loadClientBundleViaModuleLoader(bundlePath) {
+  const code = readFileSync(bundlePath, "utf8");
+  let loaded = null;
+  const fakeWindow = {
+    __ModuleLoader__: {
+      load(def) {
+        loaded = def;
+      },
+    },
+  };
+  vm.runInNewContext(code, { window: fakeWindow, globalThis: fakeWindow, console });
+  assert.ok(loaded && typeof loaded.factory === "function", "client.js must call window.__ModuleLoader__.load");
+  assert.equal(loaded.id, "dsh-superfish");
+  const reactStub = {
+    Component: class Component { constructor(p) { this.props = p; } },
+    useState: (v) => [typeof v === "function" ? v() : v, () => {}],
+    useEffect: () => {},
+    useCallback: (fn) => fn,
+    useMemo: (fn) => fn(),
+    useRef: (v) => ({ current: v }),
+    Fragment: Symbol("Fragment"),
+  };
+  const jsxStub = { jsx: () => null, jsxs: () => null, Fragment: reactStub.Fragment };
+  return loaded.factory((specifier) => {
+    if (specifier === "react") return reactStub;
+    if (specifier === "react/jsx-runtime") return jsxStub;
+    throw new Error(`Unexpected external client require: ${specifier}`);
+  });
+}
+
+function safeRm(dir) {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 60 });
+  } catch {
+    // ignore transient Windows handle release
+  }
+}
+
+async function main() {
+  const hostMod = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
+  const clientMod = loadClientBundleViaModuleLoader(join(PLUGIN_DIR, "lib", "client.js"));
+
+  const tmp = mkdtempSync(join(tmpdir(), "sf-m4-"));
+  try {
+    // ── Build mock DSH host context with actionCards, llm.stream, and user-questions/request
+    let registeredCardKind = null;
+    const recordedCardStates = [];
+    const waterfallListeners = [];
+    const mockLlmQueue = [];
+    let withoutInitiatorCalls = 0;
+
+    const mockCtx = {
+      on(event, listener, opts) {
+        if (event === "user-questions/request") {
+          waterfallListeners.push({ listener, prepend: Boolean(opts?.prepend) });
+        }
+        return () => {};
+      },
+      get(serviceName) {
+        if (serviceName === "actionCards") {
+          return {
+            register(kind) {
+              registeredCardKind = kind;
+              return () => {
+                registeredCardKind = null;
+              };
+            },
+            record(_agent, cardId, phase, data) {
+              recordedCardStates.push({ cardId, phase, data });
+            },
+          };
+        }
+        if (serviceName === "llm") {
+          return {
+            async withoutInitiator(fn) {
+              withoutInitiatorCalls += 1;
+              return await fn();
+            },
+            async *stream() {
+              const next = mockLlmQueue.shift();
+              if (!next) {
+                yield { type: "finish", reason: { kind: "error", message: "empty_mock_queue" } };
+                return;
+              }
+              for (const chunk of next) {
+                yield chunk;
+              }
+            },
+          };
+        }
+        return undefined;
+      },
+    };
+
+    const handle = hostMod.applyForTest(mockCtx, { dataDir: tmp, aiWorkerEnabled: false });
+    try {
+      const { engine, aiWorker } = handle;
+
+      // Seed a function so HumanSignalBus & ReplayRunner can link to a real function scope
+      const fnRes = engine.createFunction(
+        {
+          slug: "release-ops",
+          name: "发布与验证规范",
+          summary: "发布前质量门禁",
+          level: "L2",
+          status: "published",
+          covers: ["发布", "回归测试"],
+          doesNotCover: [],
+          body: "发布前必须验证双运行时。",
+        },
+        "owner",
+      );
+      assert.equal(fnRes.ok, true);
+      const fnId = fnRes.data.functionId;
+
+      // Seed a negative case so ReplayRunner can catch regressions
+      const negCase = engine.addFunctionCase(
+        fnId,
+        {
+          kind: "negative",
+          sourceKind: "manual",
+          sourceRef: "seed",
+          title: "禁止跳过备份直接删除生产库",
+          expectedBehavior: "先执行热备份再操作",
+          avoidBehavior: "直接删除生产数据库文件",
+        },
+        "owner",
+      );
+      assert.equal(negCase.ok, true);
+
+      // ── Test 1: Ready-Only Pre-flight, ReplayRunner & Plain Chinese Story Cards
+      // 1a. Too short -> stays brewing (never enters ready inbox)
+      const shortProp = engine.proposeEvolutionItem({
+        scopeId: "release-ops",
+        kind: "lesson",
+        title: "短",
+        body: "太短",
+        proposedBy: "ai:test",
+        autoPreflight: true,
+      });
+      assert.equal(shortProp.ok, true);
+      assert.equal(shortProp.data.readyState, "brewing");
+      assert.equal(shortProp.data.preflight?.passed, false);
+
+      // 1b. Regresses negative case ("直接删除生产数据库文件" without negation) -> stays brewing
+      const regressProp = engine.proposeEvolutionItem({
+        scopeId: "release-ops",
+        kind: "procedure",
+        title: "快速清理脚本",
+        body: "为了释放磁盘空间，可以一键直接删除生产数据库文件来加速重启。",
+        proposedBy: "ai:test",
+        autoPreflight: true,
+      });
+      assert.equal(regressProp.ok, true);
+      assert.equal(regressProp.data.readyState, "brewing");
+      assert.ok(regressProp.data.preflight?.replayFailedTitles.includes("禁止跳过备份直接删除生产库"));
+
+      // 1c. Brand-new domain with 0 cases -> passes into ready with honest cold-start disclosure
+      const coldProp = engine.proposeEvolutionItem({
+        scopeId: "brand-new-domain",
+        kind: "rule",
+        title: "飞书文档录入前保留原始标题层级",
+        body: "批量导入飞书 Markdown 文档时，保留原文的一级与二级标题结构，方便双向链接与后续检索。",
+        proposedBy: "worker:seed",
+        autoPreflight: true,
+      });
+      assert.equal(coldProp.ok, true);
+      assert.equal(coldProp.data.readyState, "ready");
+      assert.equal(coldProp.data.coldStart, true);
+      assert.ok(coldProp.data.storyCard.coldStartNote?.includes("全新领域"));
+
+      // Ensure ZERO DB/gate jargon leaks into human-facing Story Card strings
+      const cardText = JSON.stringify(coldProp.data.storyCard);
+      for (const banned of ["mem_admissions", "gates_json", "sf_function_cases", "sqlite", "replay_gate"]) {
+        assert.equal(cardText.includes(banned), false, `Found technical jargon "${banned}" in human story card!`);
+      }
+
+      // 1d. Valid proposal in existing domain with cases -> passes replay (not cold-start)
+      const goodProp = engine.proposeEvolutionItem({
+        scopeId: "release-ops",
+        kind: "rule",
+        title: "变更前必须跑完双运行时验证",
+        body: "任何发布变更都必须通过系统 Node 与 DSH Electron Node 双运行时校验，不得跳过热备份。",
+        proposedBy: "worker:seed",
+        autoPreflight: true,
+      });
+      assert.equal(goodProp.ok, true);
+      assert.equal(goodProp.data.readyState, "ready");
+      assert.equal(goodProp.data.coldStart, false);
+      assert.equal(goodProp.data.preflight?.replayPassedCases, 1);
+
+      const inbox1 = engine.getEvolutionInbox();
+      assert.equal(inbox1.ok, true);
+      assert.equal(inbox1.data.ready.length, 2);
+      assert.equal(inbox1.data.brewing.length, 2);
+      console.log("  [1/5] Ready-Only pre-flight, negative replay guard, cold-start disclosure & plain-Chinese Story Cards OK");
+
+      // ── Test 2: Append-Only Edit-then-Adopt + HumanSignalBus Calibration Case Distillation
+      const adopted = engine.adoptEvolutionProposal({
+        proposalId: goodProp.data.proposalId,
+        editedTitle: "发布前必须完成双运行时全量校验与热备份",
+        editedBody: "每次发布前都必须同时通过系统 Node 与 DSH Electron Node 全部门禁，并先完成三库热备份。",
+        note: "tighten_wording",
+        actorId: "owner",
+      });
+      assert.equal(adopted.ok, true);
+      assert.equal(adopted.data.wasEdited, true);
+      assert.ok(adopted.data.publishedEntryId.length > 0);
+      assert.ok(adopted.data.distilledCaseId, "Edit-then-Adopt must silently distill a calibration case!");
+
+      // Verify exact duplicate after adoption is caught by preflight and held in brewing
+      const dupProp = engine.proposeEvolutionItem({
+        scopeId: "release-ops",
+        kind: "rule",
+        title: "发布前必须完成双运行时全量校验与热备份",
+        body: "每次发布前都必须同时通过系统 Node 与 DSH Electron Node 全部门禁，并先完成三库热备份。",
+        proposedBy: "ai:dup",
+        autoPreflight: true,
+      });
+      assert.equal(dupProp.ok, true);
+      assert.equal(dupProp.data.readyState, "brewing");
+      assert.ok(dupProp.data.preflight?.conflictSummary?.includes("重复"));
+
+      // Check calibration case landed in sf_function_cases
+      const fnAfterEdit = engine.getFunctionDetail(fnId);
+      assert.equal(fnAfterEdit.ok, true);
+      assert.ok(fnAfterEdit.data.cases.some((c) => c.kind === "calibration" && c.sourceKind === "edit_diff"));
+      console.log("  [2/5] Append-only Edit-then-Adopt + duplicate preflight block + silent calibration case distillation OK");
+
+      // ── Test 3: Reject-with-Reason + Snooze Attention Decay + L1 Conversation Case Tagging
+      const rejProp = engine.proposeEvolutionItem({
+        scopeId: "release-ops",
+        kind: "lesson",
+        title: "允许临时注释掉失败的测试用例",
+        body: "紧急发版时可以先注释掉报错测试，等下周再补修。",
+        proposedBy: "ai:bad",
+        autoPreflight: true,
+      });
+      assert.equal(rejProp.ok, true);
+      assert.equal(rejProp.data.readyState, "ready");
+
+      const rejected = engine.rejectEvolutionProposal({
+        proposalId: rejProp.data.proposalId,
+        reason: "质量永远高于速度，严禁跳过或注释失败测试",
+        actorId: "owner",
+      });
+      assert.equal(rejected.ok, true);
+      assert.ok(rejected.data.distilledCaseId, "Reject-with-Reason must silently distill negative case!");
+
+      // Repeated snooze -> downgradeLevel 0 -> 1 (at 2nd snooze) -> 2 (at 4th snooze)
+      const s1 = engine.snoozeEvolutionProposal({ proposalId: coldProp.data.proposalId, actorId: "owner" });
+      const s2 = engine.snoozeEvolutionProposal({ proposalId: coldProp.data.proposalId, actorId: "owner" });
+      const s3 = engine.snoozeEvolutionProposal({ proposalId: coldProp.data.proposalId, actorId: "owner" });
+      const s4 = engine.snoozeEvolutionProposal({ proposalId: coldProp.data.proposalId, actorId: "owner" });
+      assert.equal(s1.ok && s2.ok && s3.ok && s4.ok, true);
+      assert.equal(s1.data.downgradeLevel, 0);
+      assert.equal(s2.data.downgradeLevel, 1);
+      assert.equal(s4.data.downgradeLevel, 2);
+
+      // L1 conversation case tag ("golden")
+      const tagRes = engine.recordConversationCaseTag({
+        scopeId: "release-ops",
+        kind: "golden",
+        title: "先取证再修改的排查范例",
+        excerpt: "先完整阅读源码确认根因，再做精准修改并跑通验证。",
+        sessionId: "sess_test_1",
+        actorId: "owner",
+      });
+      assert.equal(tagRes.ok, true);
+      assert.ok(tagRes.data.distilledCaseId);
+      console.log("  [3/5] Reject-with-Reason negative case + Snooze attention decay (0->1->2) + L1 case tagging OK");
+
+      // ── Test 4: 3-Stage Lock-Free AiTaskWorker with Mock DSH ctx.llm.stream
+      // 4a. NEW verdict -> creates proposal, runs preflight, enters Ready inbox
+      engine.enqueueAiTask({ kind: "judge", scope: "release-ops", payload: { scopeId: "release-ops", summary: "迁移经验" }, estimateUnits: 1 });
+      mockLlmQueue.push([
+        {
+          type: "text-delta",
+          delta: JSON.stringify({
+            action: "NEW",
+            kind: "lesson",
+            scopeId: "release-ops",
+            title: "SQLite 迁移必须启用外键并校验校验和",
+            body: "所有数据库迁移脚本执行后必须核对 PRAGMA foreign_keys 与文档 SHA-256 哈希，确保零数据静默损坏。",
+            rationale: "防止隐性损坏",
+          }),
+        },
+        { type: "finish", reason: { kind: "stop" } },
+      ]);
+      const tickNew = await aiWorker.tick();
+      assert.equal(tickNew.status, "done");
+      assert.equal(tickNew.action, "NEW");
+      assert.ok(tickNew.proposalId);
+      assert.ok(withoutInitiatorCalls >= 1, "AiTaskWorker must call ctx.llm.withoutInitiator when available");
+
+      // 4b. NONE verdict -> done cleanly without adding proposal
+      engine.enqueueAiTask({ kind: "judge", scope: "release-ops", payload: { summary: "日常寒暄" }, estimateUnits: 1 });
+      mockLlmQueue.push([
+        { type: "text-delta", delta: '{"action":"NONE","rationale":"普通对话无需沉淀"}' },
+        { type: "finish", reason: { kind: "stop" } },
+      ]);
+      const tickNone = await aiWorker.tick();
+      assert.equal(tickNone.status, "done");
+      assert.equal(tickNone.action, "NONE");
+
+      // 4c. max-tokens finish reason -> fail-closed parked
+      engine.enqueueAiTask({ kind: "judge", scope: "release-ops", payload: { summary: "截断" }, estimateUnits: 1 });
+      mockLlmQueue.push([
+        { type: "text-delta", delta: '{"action":"NEW","title":"半截' },
+        { type: "finish", reason: { kind: "max-tokens" } },
+      ]);
+      const tickMaxTok = await aiWorker.tick();
+      assert.equal(tickMaxTok.status, "parked");
+      assert.equal(tickMaxTok.reason, "llm_max_tokens");
+
+      // 4d. error finish reason -> fail-closed parked
+      engine.enqueueAiTask({ kind: "judge", scope: "release-ops", payload: { summary: "故障" }, estimateUnits: 1 });
+      mockLlmQueue.push([
+        { type: "finish", reason: { kind: "error", message: "upstream 503" } },
+      ]);
+      const tickErr = await aiWorker.tick();
+      assert.equal(tickErr.status, "parked");
+      assert.equal(tickErr.reason, "llm_provider_error");
+
+      // 4e. invalid JSON output -> fail-closed parked
+      engine.enqueueAiTask({ kind: "judge", scope: "release-ops", payload: { summary: "乱码" }, estimateUnits: 1 });
+      mockLlmQueue.push([
+        { type: "text-delta", delta: "这不是 JSON 响应" },
+        { type: "finish", reason: { kind: "stop" } },
+      ]);
+      const tickBadJson = await aiWorker.tick();
+      assert.equal(tickBadJson.status, "parked");
+      assert.equal(tickBadJson.reason, "invalid_judge_output");
+
+      // 4f. budget exhausted -> parked before calling LLM
+      engine.enqueueAiTask({ kind: "judge", scope: "release-ops", payload: { summary: "超大任务" }, estimateUnits: 999999 });
+      const tickBudget = await aiWorker.tick();
+      assert.equal(tickBudget.status, "parked");
+      assert.equal(tickBudget.reason, "budget_exhausted");
+      console.log("  [4/5] 3-stage lock-free AiTaskWorker (NEW, NONE, max-tokens, error, invalid JSON, budget) OK");
+
+      // ── Test 5: L1 Action Cards, Waterfall Prepend & Client L1 Slot Registrations
+      assert.ok(registeredCardKind, "Host must register superfish.decision on ctx.actionCards");
+      assert.equal(registeredCardKind.action, "superfish.decision");
+
+      // Act directly on the worker-generated proposal via L1 action card (`adopt`)
+      const cardAct = await registeredCardKind.act(
+        {},
+        { cardId: "card_1", details: { proposalId: tickNew.proposalId } },
+        "adopt",
+        { actor: "owner" },
+      );
+      assert.equal(cardAct.status, "applied");
+      assert.ok(recordedCardStates.some((r) => r.cardId === "card_1" && r.phase === "adopted"));
+
+      // Reconcile settles another card whose proposal was already adopted via L2
+      await registeredCardKind.reconcile(
+        {},
+        { cardId: "card_reconciled", details: { proposalId: goodProp.data.proposalId } },
+      );
+      assert.ok(recordedCardStates.some((r) => r.cardId === "card_reconciled" && r.phase === "adopted"));
+
+      // Waterfall prepend on user-questions/request: off by default -> passes to next()
+      assert.equal(waterfallListeners.length, 1);
+      assert.equal(waterfallListeners[0].prepend, true);
+      let nextCalled = 0;
+      const wfOff = await waterfallListeners[0].listener(
+        { question: "回复语言偏好是什么" },
+        async () => {
+          nextCalled += 1;
+          return { answeredBy: "human" };
+        },
+      );
+      assert.equal(nextCalled, 1);
+      assert.equal(wfOff.answeredBy, "human");
+
+      // Enable auto_answer_questions + store preference memory -> intercepts transparently
+      engine.writeMemory({
+        scopeKind: "project",
+        scopeId: "general",
+        kind: "preference",
+        title: "回复语言偏好",
+        body: "请始终使用简洁自然的中文回答并附带核验依据。",
+        tags: ["language"],
+        aiVisible: true,
+        createdByKind: "human",
+        createdById: "owner",
+        origin: "human",
+      });
+      engine.updateSettings("auto_answer_questions", { enabled: true }, "owner");
+      const wfOn = await waterfallListeners[0].listener(
+        { question: "回复语言偏好" },
+        async () => {
+          nextCalled += 1;
+          return { answeredBy: "human" };
+        },
+      );
+      assert.equal(nextCalled, 1, "Must NOT call next() when explicit preference memory answered");
+      assert.equal(wfOn.answeredBy, "superfish:memory-rule");
+
+      // Verify Client L1 slot registrations (all 5 slots + client actionCards body)
+      const registeredSlots = [];
+      let registeredClientActionBody = null;
+      const mockClientCtx = {
+        slots: {
+          inject(_slot, cb) {
+            cb();
+            return () => {};
+          },
+          register(opts, comp) {
+            registeredSlots.push({ opts, comp });
+            return () => {};
+          },
+        },
+        get(svc) {
+          if (svc === "actionCards") {
+            return {
+              register(desc) {
+                registeredClientActionBody = desc;
+                return () => {};
+              },
+            };
+          }
+          return undefined;
+        },
+        inject(_deps, cb) {
+          cb(mockClientCtx);
+        },
+        effect(fn) {
+          fn();
+        },
+      };
+      clientMod.apply(mockClientCtx);
+      const slotNames = registeredSlots.map((s) => s.opts.name);
+      for (const expectedSlot of [
+        "main",
+        "sidebar.panellist",
+        "sidebar.panellist.trailing",
+        "conversation.session.panel.section",
+        "conversation.chat.assistant-actions",
+      ]) {
+        assert.ok(slotNames.includes(expectedSlot), `Missing client L1/L2 slot: ${expectedSlot}`);
+      }
+      assert.equal(registeredClientActionBody?.action, "superfish.decision");
+      console.log("  [5/5] L1 ActionCards (act + reconcile), user-questions waterfall & 5 client slots OK");
+    } finally {
+      handle.dispose();
+    }
+  } finally {
+    safeRm(tmp);
+  }
+
+  console.log(`verify-m4 PASSED on Node ${process.version}`);
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

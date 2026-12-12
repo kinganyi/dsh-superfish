@@ -8,6 +8,13 @@
  */
 import { Component, type ReactNode } from "react";
 import { SuperfishBrandMark, SuperfishMainPanel } from "./App.tsx";
+import {
+  SuperfishAssistantCaseTagger,
+  SuperfishDecisionCardBody,
+  SuperfishSessionPanelSection,
+  SuperfishSidebarBadge,
+  type ActionCardBodyProps,
+} from "./l1-slots.tsx";
 
 export const name = "dsh-superfish";
 export const inject: readonly string[] = ["slots"];
@@ -25,9 +32,19 @@ export interface UiWorkspacePort {
   openSession?(sessionId: string): void;
 }
 
+export interface ClientActionCardsPort {
+  register?(descriptor: {
+    readonly action: string;
+    readonly locale: string;
+    readonly Body: (props: ActionCardBodyProps) => ReactNode;
+  }): () => void;
+}
+
 export interface ClientContext {
   slots: SlotsPort;
   get?(name: string): unknown;
+  effect?(callback: () => (() => void) | void, label?: string): void;
+  inject?(deps: readonly string[], callback: (inner: ClientContext) => void): void;
 }
 
 interface BoundaryProps {
@@ -87,11 +104,11 @@ function SuperfishRailIcon(props: { readonly size?: number; readonly active?: bo
   );
 }
 
-function wrap(
+function wrap<P extends object>(
   label: string,
-  Inner: (props: { size?: number; active?: boolean }) => ReactNode,
-): (props: { size?: number; active?: boolean }) => ReactNode {
-  return function Wrapped(props: { size?: number; active?: boolean }): ReactNode {
+  Inner: (props: P) => ReactNode,
+): (props: P) => ReactNode {
+  return function Wrapped(props: P): ReactNode {
     return (
       <PanelErrorBoundary label={`${label}（${PANEL_ID}）`}>
         <Inner {...props} />
@@ -130,4 +147,69 @@ export function apply(ctx: ClientContext): void {
       wrap("SuperFish 侧栏图标", SuperfishRailIcon),
     ),
   );
+
+  // L1 Slot #1: Quiet ready-decision counter on the sidebar rail entry (shows only when > 0)
+  ctx.slots.inject("sidebar.panellist.trailing", () =>
+    ctx.slots.register(
+      { name: "sidebar.panellist.trailing", id: PANEL_ID },
+      wrap("SuperFish 侧栏徽标", SuperfishSidebarBadge),
+    ),
+  );
+
+  // L1 Slot #2: Compact SuperFish context card in the right-hand Chat session panel
+  ctx.slots.inject("conversation.session.panel.section", () =>
+    ctx.slots.register(
+      {
+        name: "conversation.session.panel.section",
+        id: "superfish-context",
+        order: 40,
+        label: () => "SuperFish 上下文",
+        inject: (sessionId: string) => ({ sessionId }),
+      },
+      wrap("SuperFish 会话上下文", SuperfishSessionPanelSection),
+    ),
+  );
+
+  // L1 Slot #3: Quiet "好案例" / "反例" tagging on assistant replies -> HumanSignalBus
+  ctx.slots.inject("conversation.chat.assistant-actions", () =>
+    ctx.slots.register(
+      {
+        name: "conversation.chat.assistant-actions",
+        id: "superfish-case-tag",
+        order: 30,
+        inject: (sessionId: string) => ({ sessionId }),
+      },
+      wrap("SuperFish 案例标注", SuperfishAssistantCaseTagger),
+    ),
+  );
+
+  // L1 Slot #4: Optional client ActionCard body for `superfish.decision` (lazy when `actionCards` plugin loads)
+  const registerDecisionCardBody = (targetCtx: ClientContext): void => {
+    try {
+      const cards = typeof targetCtx.get === "function"
+        ? (targetCtx.get("actionCards") as ClientActionCardsPort | undefined)
+        : undefined;
+      if (!cards || typeof cards.register !== "function") return;
+      const WrappedBody = wrap("SuperFish 决策卡", SuperfishDecisionCardBody);
+      const register = (): (() => void) =>
+        cards.register!({
+          action: "superfish.decision",
+          locale: "actionCards",
+          Body: WrappedBody,
+        });
+      if (typeof targetCtx.effect === "function") {
+        targetCtx.effect(register, "dsh-superfish: action-card body");
+      } else {
+        register();
+      }
+    } catch {
+      // Never block SuperFish client activation if optional action-cards client service is unavailable
+    }
+  };
+
+  if (typeof ctx.inject === "function") {
+    ctx.inject(["actionCards"], (inner) => registerDecisionCardBody(inner));
+  } else {
+    registerDecisionCardBody(ctx);
+  }
 }

@@ -168,6 +168,7 @@ export function createPanelRequestHandler(deps: {
   readonly engine: EngineForPanel;
   readonly ctx: HostContextLike;
   readonly outbox: EffectsOutbox;
+  readonly triggerWorkerTick?: () => Promise<unknown>;
 }): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const started = Date.now();
@@ -943,6 +944,140 @@ export function createPanelRequestHandler(deps: {
         return;
       }
 
+      // ── M4 DecisionHub (Ready-Only), HumanSignalBus & AiTaskWorker ───────
+      if (method === "GET" && parsed.subpath === "/evolution/inbox") {
+        await respondDomain(deps.engine.getEvolutionInbox());
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/evolution/proposals") {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const kind = ["rule", "lesson", "procedure", "preference"].includes(String(b.kind))
+          ? (String(b.kind) as "rule" | "lesson" | "procedure" | "preference")
+          : "lesson";
+        await respondDomain(
+          deps.engine.proposeEvolutionItem({
+            scopeId: String(b.scopeId ?? "general"),
+            kind,
+            title: String(b.title ?? ""),
+            body: String(b.body ?? ""),
+            proposedBy: typeof b.proposedBy === "string" ? b.proposedBy : `human:${actorFromBody(b)}`,
+            autoPreflight: b.autoPreflight !== false,
+          }),
+          201,
+        );
+        return;
+      }
+
+      if (
+        method === "POST"
+        && seg.length === 4
+        && seg[0] === "evolution"
+        && seg[1] === "proposals"
+        && SAFE_ID_RE.test(seg[2]!)
+      ) {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const proposalId = seg[2]!;
+        if (seg[3] === "preflight") {
+          await respondDomain(deps.engine.preflightEvolutionProposal(proposalId));
+          return;
+        }
+        if (seg[3] === "adopt") {
+          await respondDomain(
+            deps.engine.adoptEvolutionProposal({
+              proposalId,
+              editedTitle: typeof b.title === "string" ? b.title : undefined,
+              editedBody: typeof b.body === "string" ? b.body : undefined,
+              note: typeof b.note === "string" ? b.note : undefined,
+              actorId: actorFromBody(b),
+            }),
+          );
+          return;
+        }
+        if (seg[3] === "reject") {
+          await respondDomain(
+            deps.engine.rejectEvolutionProposal({
+              proposalId,
+              reason: String(b.reason ?? ""),
+              actorId: actorFromBody(b),
+            }),
+          );
+          return;
+        }
+        if (seg[3] === "snooze") {
+          await respondDomain(
+            deps.engine.snoozeEvolutionProposal({
+              proposalId,
+              reason: typeof b.reason === "string" ? b.reason : undefined,
+              actorId: actorFromBody(b),
+            }),
+          );
+          return;
+        }
+      }
+
+      if (method === "POST" && parsed.subpath === "/evolution/signals/case-tag") {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        await respondDomain(
+          deps.engine.recordConversationCaseTag({
+            scopeId: String(b.scopeId ?? "general"),
+            kind: b.kind === "negative" ? "negative" : "golden",
+            title: String(b.title ?? ""),
+            excerpt: String(b.excerpt ?? ""),
+            note: typeof b.note === "string" ? b.note : undefined,
+            sessionId: typeof b.sessionId === "string" ? b.sessionId : undefined,
+            actorId: actorFromBody(b),
+          }),
+          201,
+        );
+        return;
+      }
+
+      if (method === "GET" && parsed.subpath === "/evolution/tasks") {
+        await respondDomain(deps.engine.listAiTasks(40));
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/evolution/tasks/enqueue") {
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        await respondDomain(
+          deps.engine.enqueueAiTask({
+            kind: String(b.kind ?? "judge"),
+            scope: typeof b.scope === "string" ? b.scope : "global",
+            payload: (b.payload && typeof b.payload === "object" ? b.payload : {}) as Record<string, unknown>,
+            estimateUnits: typeof b.estimateUnits === "number" ? b.estimateUnits : 1,
+          }),
+          201,
+        );
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/evolution/tasks/tick") {
+        const outcome = deps.triggerWorkerTick ? await deps.triggerWorkerTick() : { status: "idle" };
+        sendJson(res, 200, envelope(true, outcome, null));
+        return;
+      }
+
       sendJson(
         res,
         404,
@@ -969,6 +1104,7 @@ export function installPanelRoutes(deps: {
   readonly engine: EngineForPanel;
   readonly ctx: HostContextLike;
   readonly outbox: EffectsOutbox;
+  readonly triggerWorkerTick?: () => Promise<unknown>;
 }): () => void {
   const webServer = safeService<WebServerLike>(deps.ctx, "webServer");
   if (!webServer || typeof webServer.register !== "function") {

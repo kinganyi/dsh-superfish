@@ -489,6 +489,94 @@ export interface ProvenanceGraphDto {
   readonly hop2: readonly ProvenanceEdgeDto[];
 }
 
+export interface PreflightCheckDto {
+  readonly passed: boolean;
+  readonly structureOk: boolean;
+  readonly sizeOk: boolean;
+  readonly conflictCount: number;
+  readonly conflictSummary: string | null;
+  readonly replayTotalCases: number;
+  readonly replayPassedCases: number;
+  readonly replayFailedTitles: readonly string[];
+  readonly coldStart: boolean;
+  readonly blockingReason: string | null;
+}
+
+export interface HumanStoryCardDto {
+  readonly headline: string;
+  readonly originStory: string;
+  readonly proposedTitle: string;
+  readonly proposedBody: string;
+  readonly impactSummary: string;
+  readonly safetyBadge: string;
+  readonly coldStartNote: string | null;
+  readonly provenanceKind: "memory" | "function" | "vault_doc";
+  readonly provenanceId: string;
+}
+
+export interface DecisionProposalDto {
+  readonly proposalId: string;
+  readonly scopeId: string;
+  readonly kind: "rule" | "lesson" | "procedure" | "preference";
+  readonly title: string;
+  readonly body: string;
+  readonly status: "proposed" | "admitted" | "rejected" | "published" | "withdrawn";
+  readonly readyState: "brewing" | "ready" | "decided" | "archived";
+  readonly coldStart: boolean;
+  readonly preflight: PreflightCheckDto | null;
+  readonly storyCard: HumanStoryCardDto;
+  readonly editCount: number;
+  readonly adoptedEditId: string | null;
+  readonly publishedEntryId: string | null;
+  readonly proposedBy: string;
+  readonly proposedAt: string;
+  readonly decidedBy: string | null;
+  readonly decidedAt: string | null;
+}
+
+export interface HumanSignalDto {
+  readonly signalId: string;
+  readonly kind: "edit_diff" | "reject_reason" | "snooze" | "case_tag" | "outcome_ack";
+  readonly targetKind: string;
+  readonly targetId: string;
+  readonly actor: string;
+  readonly summary: string;
+  readonly distilledStatus: "pending" | "distilled" | "skipped";
+  readonly distilledCaseId: string | null;
+  readonly createdAt: string;
+}
+
+export interface EvolutionMetricsDto {
+  readonly readyCount: number;
+  readonly brewingCount: number;
+  readonly adoptedTotal: number;
+  readonly editAdoptedTotal: number;
+  readonly rejectedTotal: number;
+  readonly signalsDistilled: number;
+  readonly activeCases: number;
+}
+
+export interface EvolutionInboxDto {
+  readonly ready: readonly DecisionProposalDto[];
+  readonly brewing: readonly DecisionProposalDto[];
+  readonly metrics: EvolutionMetricsDto;
+  readonly recentSignals: readonly HumanSignalDto[];
+}
+
+export interface AiTaskDto {
+  readonly taskId: string;
+  readonly kind: string;
+  readonly scope: string;
+  readonly status: "queued" | "running" | "parked" | "done" | "failed" | "expired";
+  readonly estimateUnits: number;
+  readonly actualUnits: number | null;
+  readonly deciderId: string | null;
+  readonly targetRef: string | null;
+  readonly parkReason: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
 export type FetchResult<T> =
   | { readonly ok: true; readonly data: T; readonly durationMs: number; readonly ts: string }
   | { readonly ok: false; readonly code: string; readonly message: string };

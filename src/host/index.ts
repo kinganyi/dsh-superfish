@@ -9,17 +9,21 @@
  */
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { AiTaskWorker, type DshLlmRuntimeLike } from "../app/ai-task-worker.ts";
 import { EffectsOutbox } from "../app/effects-outbox.ts";
 import { SessionRuntime } from "../app/session-runtime.ts";
 import {
   SuperfishEngine,
   type EngineForPanel,
   type EngineForRuntime,
+  type EngineForWorker,
 } from "../domain/engine.ts";
 import { SqliteStorage } from "../storage/sqlite-storage.ts";
 import { installAgentScopeGuards } from "./agent-scope-guard.ts";
+import { installL1ActionCards } from "./l1-action-cards.ts";
+import { installQuestionWaterfall } from "./question-waterfall.ts";
 import { installSuperfishSkillsProvider } from "./skills-provider.ts";
-import { type HostContextLike } from "./host-ctx.ts";
+import { safeService, type HostContextLike } from "./host-ctx.ts";
 import {
   createPanelRequestHandler,
   DEFAULT_PANEL_API_PREFIX,
@@ -50,6 +54,10 @@ export { installSuperfishSkillsProvider, SUPERFISH_SKILL_PROVIDER_NAME } from ".
 export { parseFunctionPackage, serializeFunctionPackage, renderFunctionAsSkillMarkdown, planDynamicDelegation } from "../domain/bots-functions.ts";
 export { tokenize, ftsTerms, tokensColumn, buildMatchPlan, passesCoverageFilter } from "../domain/search-provenance.ts";
 export { parseVaultMarkdown, buildKvCacheSafePrompt } from "../domain/vault-push.ts";
+export { runBackgroundPreflight, buildHumanStoryCard, distillEditPreference, parseJudgeVerdict } from "../domain/decision-evolution.ts";
+export { AiTaskWorker } from "../app/ai-task-worker.ts";
+export { installL1ActionCards, SUPERFISH_DECISION_ACTION } from "./l1-action-cards.ts";
+export { installQuestionWaterfall } from "./question-waterfall.ts";
 export { SqliteStorage } from "../storage/sqlite-storage.ts";
 export { DirLock, DirLockError } from "../storage/dir-lock.ts";
 export { verifyEventChain, computeEventHash, canonicalJson, GENESIS_HASH } from "../domain/events-hashchain.ts";
@@ -86,6 +94,7 @@ export interface SuperfishRuntimeHandle {
   readonly engine: SuperfishEngine;
   readonly outbox: EffectsOutbox;
   readonly sessionRuntime: SessionRuntime;
+  readonly aiWorker: AiTaskWorker;
   readonly panelHandler: ReturnType<typeof createPanelRequestHandler>;
   dispose(): void;
 }
@@ -118,34 +127,48 @@ function bootRuntime(
   const outbox = new EffectsOutbox();
   const panelEngine: EngineForPanel = engine;
   const runtimeEngine: EngineForRuntime = engine;
+  const workerEngine: EngineForWorker = engine;
 
   const sessionRuntime = new SessionRuntime({
     engine: runtimeEngine,
     outbox,
     batchDelayMs: config.sessionBatchDelayMs,
   });
+  const llmSvc = safeService<DshLlmRuntimeLike>(ctx, "llm");
+  const aiWorker = new AiTaskWorker({
+    engine: workerEngine,
+    llm: llmSvc,
+    outbox,
+  });
+
   const disposeSessionRuntime = sessionRuntime.attach(ctx);
   const disposeAgentGuards = installAgentScopeGuards({ ctx, engine: runtimeEngine });
   const disposeSkills = installSuperfishSkillsProvider({ ctx, engine: runtimeEngine, outbox });
+  const disposeActionCards = installL1ActionCards({ ctx, engine: panelEngine, outbox });
+  const disposeQuestionWaterfall = installQuestionWaterfall({ ctx, engine: runtimeEngine });
+  const disposeWorkerPoll = config.aiWorkerEnabled === true && llmSvc
+    ? aiWorker.startPolling(15_000)
+    : () => {};
 
-  const disposeRoutes = installPanelRoutes({
+  const routeDeps = {
     prefix,
     engine: panelEngine,
     ctx,
     outbox,
-  });
-  const panelHandler = createPanelRequestHandler({
-    prefix,
-    engine: panelEngine,
-    ctx,
-    outbox,
-  });
+    triggerWorkerTick: () => aiWorker.tick(),
+  };
+  const disposeRoutes = installPanelRoutes(routeDeps);
+  const panelHandler = createPanelRequestHandler(routeDeps);
 
   let disposed = false;
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
     try { disposeRoutes(); } catch { /* ignore */ }
+    try { disposeWorkerPoll(); } catch { /* ignore */ }
+    try { aiWorker.dispose(); } catch { /* ignore */ }
+    try { disposeQuestionWaterfall(); } catch { /* ignore */ }
+    try { disposeActionCards(); } catch { /* ignore */ }
     try { disposeSkills(); } catch { /* ignore */ }
     try { disposeAgentGuards(); } catch { /* ignore */ }
     try { disposeSessionRuntime(); } catch { /* ignore */ }
@@ -159,7 +182,7 @@ function bootRuntime(
     }, "dsh-superfish:runtime");
   }
 
-  return { dataDir, engine, outbox, sessionRuntime, panelHandler, dispose };
+  return { dataDir, engine, outbox, sessionRuntime, aiWorker, panelHandler, dispose };
 }
 
 /**

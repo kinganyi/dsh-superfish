@@ -1,0 +1,796 @@
+/**
+ * M4 Storage Delegate — DecisionHub (Ready-Only Admissions + Append-Only Edits),
+ * HumanSignalBus (`mem_outcome_signals` -> silent calibration/negative cases + attention decay),
+ * and 3-Stage Lock-Free `sf_ai_tasks` Queue.
+ */
+import {
+  buildHumanStoryCard,
+  distillEditPreference,
+  runBackgroundPreflight,
+  type DecisionProposalView,
+  type EvolutionInboxView,
+  type HumanSignalView,
+  type PreflightCheckSummary,
+  type ReplayCaseInput,
+} from "../domain/decision-evolution.ts";
+import { contentHash } from "../domain/hashing.ts";
+import { nextId, nowIso } from "../domain/ids.ts";
+import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
+import type { M3MemoryVaultStore } from "./m3-memory-vault-store.ts";
+
+function parseJsonSafe<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== "string" || raw.length === 0) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function strOrNull(v: unknown): string | null {
+  return v === null || v === undefined ? null : String(v);
+}
+
+export interface AiTaskRowView {
+  readonly taskId: string;
+  readonly kind: string;
+  readonly scope: string;
+  readonly payload: Record<string, unknown>;
+  readonly status: "queued" | "running" | "parked" | "done" | "failed" | "expired";
+  readonly estimateUnits: number;
+  readonly actualUnits: number | null;
+  readonly deciderId: string | null;
+  readonly targetRef: string | null;
+  readonly parkReason: string | null;
+  readonly result: Record<string, unknown>;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export class M4DecisionEvolutionStore {
+  private readonly controlDb: SqlDatabase;
+  private readonly memoryDb: SqlDatabase;
+  private readonly m3: M3MemoryVaultStore;
+
+  constructor(deps: {
+    readonly controlDb: SqlDatabase;
+    readonly memoryDb: SqlDatabase;
+    readonly m3: M3MemoryVaultStore;
+  }) {
+    this.controlDb = deps.controlDb;
+    this.memoryDb = deps.memoryDb;
+    this.m3 = deps.m3;
+  }
+
+  private findLinkedFunction(scopeId: string): { readonly functionId: string; readonly name: string } | null {
+    const r = this.controlDb
+      .prepare("SELECT function_id, name FROM sf_functions WHERE slug = ? OR origin_role_key = ? OR function_id = ? LIMIT 1")
+      .get(scopeId, scopeId, scopeId);
+    return r ? { functionId: String(r.function_id), name: String(r.name) } : null;
+  }
+
+  private getCasesForScope(scopeId: string): {
+    readonly fn: { readonly functionId: string; readonly name: string } | null;
+    readonly cases: readonly ReplayCaseInput[];
+  } {
+    const fn = this.findLinkedFunction(scopeId);
+    if (!fn) return { fn: null, cases: [] };
+    const rows = this.controlDb
+      .prepare("SELECT case_id, kind, title, expected_behavior, avoid_behavior FROM sf_function_cases WHERE function_id = ? AND status = 'active'")
+      .all(fn.functionId);
+    return {
+      fn,
+      cases: rows.map((r) => ({
+        caseId: String(r.case_id),
+        kind: String(r.kind),
+        title: String(r.title),
+        expectedBehavior: String(r.expected_behavior ?? ""),
+        avoidBehavior: String(r.avoid_behavior ?? ""),
+      })),
+    };
+  }
+
+  private mapProposalRow(r: Record<string, unknown>): DecisionProposalView {
+    const proposalId = String(r.proposal_id);
+    const scopeId = String(r.scope_id);
+    const preflight = parseJsonSafe<PreflightCheckSummary | null>(r.preflight_json, null);
+    const hasPreflight = preflight !== null && typeof preflight.passed === "boolean";
+    const storedCard = parseJsonSafe<DecisionProposalView["storyCard"] | null>(r.story_card_json, null);
+    const fn = this.findLinkedFunction(scopeId);
+    const storyCard =
+      storedCard && typeof storedCard.headline === "string"
+        ? storedCard
+        : buildHumanStoryCard({
+            proposalId,
+            scopeId,
+            kind: String(r.kind),
+            title: String(r.title),
+            body: String(r.body),
+            proposedBy: String(r.proposed_by),
+            preflight: hasPreflight ? preflight : null,
+            linkedFunctionName: fn?.name ?? null,
+            linkedFunctionId: fn?.functionId ?? null,
+          });
+    const editCount = Number(
+      this.memoryDb
+        .prepare("SELECT count(*) AS n FROM mem_admission_edits WHERE proposal_id = ? AND revision > 0")
+        .get(proposalId)?.n ?? 0,
+    );
+
+    const adoptedEditId = strOrNull(r.adopted_edit_id);
+    const adoptedEdit = adoptedEditId
+      ? this.memoryDb
+          .prepare("SELECT title, body FROM mem_admission_edits WHERE edit_id = ?")
+          .get(adoptedEditId)
+      : undefined;
+    const displayTitle = adoptedEdit ? String(adoptedEdit.title) : String(r.title);
+    const displayBody = adoptedEdit ? String(adoptedEdit.body) : String(r.body);
+
+    return {
+      proposalId,
+      scopeId,
+      kind: String(r.kind) as DecisionProposalView["kind"],
+      title: displayTitle,
+      body: displayBody,
+      status: String(r.status) as DecisionProposalView["status"],
+      readyState: String(r.ready_state ?? "brewing") as DecisionProposalView["readyState"],
+      coldStart: Number(r.cold_start_flag ?? 0) === 1,
+      preflight: hasPreflight ? preflight : null,
+      storyCard,
+      editCount,
+      adoptedEditId,
+      publishedEntryId: strOrNull(r.published_entry_id),
+      proposedBy: String(r.proposed_by),
+      proposedAt: String(r.proposed_at),
+      decidedBy: strOrNull(r.decided_by),
+      decidedAt: strOrNull(r.decided_at),
+    };
+  }
+
+  // ── Propose + Background Preflight (Ready-Only Gatekeeper) ────────────────
+
+  createProposal(input: {
+    readonly scopeId: string;
+    readonly kind: "rule" | "lesson" | "procedure" | "preference";
+    readonly title: string;
+    readonly body: string;
+    readonly proposedBy: string;
+    readonly autoPreflight?: boolean;
+  }): DecisionProposalView {
+    const proposalId = nextId("admission");
+    const now = nowIso();
+    const hash = contentHash(input.title, input.body);
+    this.memoryDb
+      .prepare(
+        `INSERT INTO mem_admissions
+         (proposal_id, scope_id, kind, title, body, content_hash, status, ready_state, gates_json,
+          story_card_json, cold_start_flag, preflight_json, proposed_by, proposed_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'proposed', 'brewing', '{}', '{}', 0, '{}', ?, ?)`,
+      )
+      .run(proposalId, input.scopeId.trim(), input.kind, input.title.trim(), input.body, hash, input.proposedBy, now);
+
+    if (input.autoPreflight !== false) {
+      return this.runPreflightForProposal(proposalId)!;
+    }
+    const row = this.memoryDb.prepare("SELECT * FROM mem_admissions WHERE proposal_id = ?").get(proposalId)!;
+    return this.mapProposalRow(row);
+  }
+
+  runPreflightForProposal(proposalId: string): DecisionProposalView | null {
+    const row = this.memoryDb.prepare("SELECT * FROM mem_admissions WHERE proposal_id = ?").get(proposalId);
+    if (!row) return null;
+    if (String(row.status) !== "proposed") return this.mapProposalRow(row);
+
+    const scopeId = String(row.scope_id);
+    const title = String(row.title);
+    const body = String(row.body);
+    const hash = String(row.content_hash);
+
+    const existingEntries = this.memoryDb
+      .prepare("SELECT entry_id, title, content_hash FROM mem_entries WHERE scope_id = ? AND status = 'active'")
+      .all(scopeId)
+      .map((e) => ({
+        entryId: String(e.entry_id),
+        title: String(e.title),
+        contentHash: String(e.content_hash),
+      }));
+
+    const { fn, cases } = this.getCasesForScope(scopeId);
+    const preflight = runBackgroundPreflight({
+      title,
+      body,
+      existingScopeEntries: existingEntries,
+      contentHash: hash,
+      cases,
+    });
+    const storyCard = buildHumanStoryCard({
+      proposalId,
+      scopeId,
+      kind: String(row.kind),
+      title,
+      body,
+      proposedBy: String(row.proposed_by),
+      preflight,
+      linkedFunctionName: fn?.name ?? null,
+      linkedFunctionId: fn?.functionId ?? null,
+    });
+    const nextReadyState = preflight.passed ? "ready" : "brewing";
+
+    this.memoryDb
+      .prepare(
+        `UPDATE mem_admissions
+         SET ready_state = ?, preflight_json = ?, story_card_json = ?, cold_start_flag = ?
+         WHERE proposal_id = ?`,
+      )
+      .run(
+        nextReadyState,
+        JSON.stringify(preflight),
+        JSON.stringify(storyCard),
+        preflight.coldStart ? 1 : 0,
+        proposalId,
+      );
+
+    const updated = this.memoryDb.prepare("SELECT * FROM mem_admissions WHERE proposal_id = ?").get(proposalId)!;
+    return this.mapProposalRow(updated);
+  }
+
+  getProposal(proposalId: string): DecisionProposalView | null {
+    const row = this.memoryDb.prepare("SELECT * FROM mem_admissions WHERE proposal_id = ?").get(proposalId);
+    return row ? this.mapProposalRow(row) : null;
+  }
+
+  getEvolutionInbox(): EvolutionInboxView {
+    const readyRows = this.memoryDb
+      .prepare("SELECT * FROM mem_admissions WHERE status = 'proposed' AND ready_state = 'ready' ORDER BY proposed_at DESC LIMIT 60")
+      .all();
+    const brewingRows = this.memoryDb
+      .prepare("SELECT * FROM mem_admissions WHERE status = 'proposed' AND ready_state = 'brewing' ORDER BY proposed_at DESC LIMIT 40")
+      .all();
+
+    const adoptedTotal = Number(
+      this.memoryDb.prepare("SELECT count(*) AS n FROM mem_admissions WHERE status IN ('admitted','published')").get()?.n ?? 0,
+    );
+    const editAdoptedTotal = Number(
+      this.memoryDb.prepare("SELECT count(*) AS n FROM mem_admissions WHERE status IN ('admitted','published') AND adopted_edit_id IS NOT NULL").get()?.n ?? 0,
+    );
+    const rejectedTotal = Number(
+      this.memoryDb.prepare("SELECT count(*) AS n FROM mem_admissions WHERE status = 'rejected'").get()?.n ?? 0,
+    );
+    const signalsDistilled = Number(
+      this.memoryDb.prepare("SELECT count(*) AS n FROM mem_outcome_signals WHERE distilled_status = 'distilled'").get()?.n ?? 0,
+    );
+    const activeCases = Number(
+      this.controlDb.prepare("SELECT count(*) AS n FROM sf_function_cases WHERE status = 'active'").get()?.n ?? 0,
+    );
+
+    const recentSignals: HumanSignalView[] = this.memoryDb
+      .prepare("SELECT * FROM mem_outcome_signals ORDER BY created_at DESC LIMIT 20")
+      .all()
+      .map((s) => {
+        const p = parseJsonSafe<Record<string, unknown>>(s.payload_json, {});
+        return {
+          signalId: String(s.signal_id),
+          kind: String(s.kind) as HumanSignalView["kind"],
+          targetKind: String(s.target_kind),
+          targetId: String(s.target_id),
+          actor: String(s.actor),
+          summary: String(p.summary ?? p.reason ?? `${String(s.kind)} on ${String(s.target_id)}`),
+          distilledStatus: String(s.distilled_status) as HumanSignalView["distilledStatus"],
+          distilledCaseId: strOrNull(s.distilled_case_id),
+          createdAt: String(s.created_at),
+        };
+      });
+
+    return {
+      ready: readyRows.map((r) => this.mapProposalRow(r)),
+      brewing: brewingRows.map((r) => this.mapProposalRow(r)),
+      metrics: {
+        readyCount: readyRows.length,
+        brewingCount: brewingRows.length,
+        adoptedTotal,
+        editAdoptedTotal,
+        rejectedTotal,
+        signalsDistilled,
+        activeCases,
+      },
+      recentSignals,
+    };
+  }
+
+  // ── Adopt / Edit-then-Adopt + HumanSignalBus Silent Distillation ──────────
+
+  private ensureCalibrationFunction(scopeId: string): string {
+    const existing = this.findLinkedFunction(scopeId);
+    if (existing) return existing.functionId;
+    const anyFn = this.controlDb.prepare("SELECT function_id FROM sf_functions ORDER BY created_at ASC LIMIT 1").get();
+    if (anyFn) return String(anyFn.function_id);
+    // Bootstrap a general calibration bucket if DB has 0 functions
+    const fnId = "fn_general_calibration";
+    const now = nowIso();
+    this.controlDb
+      .prepare(
+        `INSERT OR IGNORE INTO sf_functions
+         (function_id, slug, name, summary, level, status, revision, created_at, updated_at)
+         VALUES (?, 'general-calibration', '通用协作偏好校准', '沉淀用户在日常审批中反馈的通用偏好与反例', 'L1', 'published', 1, ?, ?)`,
+      )
+      .run(fnId, now, now);
+    return fnId;
+  }
+
+  private recordSignalAndDistill(params: {
+    readonly kind: HumanSignalView["kind"];
+    readonly targetKind: string;
+    readonly targetId: string;
+    readonly scopeId: string;
+    readonly actor: string;
+    readonly payload: Record<string, unknown>;
+    readonly silentCase?: {
+      readonly kind: "golden" | "negative" | "calibration";
+      readonly sourceKind: "edit_diff" | "reject_reason" | "human_tag";
+      readonly title: string;
+      readonly expectedBehavior: string;
+      readonly avoidBehavior: string;
+    };
+  }): { readonly signalId: string; readonly distilledCaseId: string | null } {
+    const signalId = nextId("signal");
+    const now = nowIso();
+    let distilledCaseId: string | null = null;
+    let distilledStatus: "pending" | "distilled" | "skipped" = "skipped";
+
+    if (params.silentCase) {
+      const fnId = this.ensureCalibrationFunction(params.scopeId);
+      distilledCaseId = nextId("funcCase");
+      this.controlDb
+        .prepare(
+          `INSERT INTO sf_function_cases
+           (case_id, function_id, kind, source_kind, source_ref, title, input_json, expected_behavior, avoid_behavior, status, created_by, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, '{}', ?, ?, 'active', ?, ?, ?)`,
+        )
+        .run(
+          distilledCaseId,
+          fnId,
+          params.silentCase.kind,
+          params.silentCase.sourceKind,
+          params.targetId,
+          params.silentCase.title.slice(0, 120),
+          params.silentCase.expectedBehavior,
+          params.silentCase.avoidBehavior,
+          params.actor,
+          now,
+          now,
+        );
+      distilledStatus = "distilled";
+    }
+
+    this.memoryDb
+      .prepare(
+        `INSERT INTO mem_outcome_signals
+         (signal_id, kind, target_kind, target_id, actor, payload_json, distilled_status, distilled_case_id, created_at, distilled_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        signalId,
+        params.kind,
+        params.targetKind,
+        params.targetId,
+        params.actor,
+        JSON.stringify(params.payload),
+        distilledStatus,
+        distilledCaseId,
+        now,
+        distilledCaseId ? now : null,
+      );
+
+    return { signalId, distilledCaseId };
+  }
+
+  private bumpAttentionDecay(topicKey: string, step: number = 1): number {
+    const now = nowIso();
+    const existing = this.controlDb
+      .prepare("SELECT consecutive_dismissals FROM sf_attention_states WHERE target_kind = 'human' AND target_id = 'owner' AND topic_key = ?")
+      .get(topicKey);
+    const nextDismissals = Number(existing?.consecutive_dismissals ?? 0) + step;
+    const downgrade = nextDismissals >= 4 ? 2 : nextDismissals >= 2 ? 1 : 0;
+    this.controlDb
+      .prepare(
+        `INSERT INTO sf_attention_states (target_kind, target_id, topic_key, consecutive_dismissals, last_dismissed_at, downgrade_level, updated_at)
+         VALUES ('human', 'owner', ?, ?, ?, ?, ?)
+         ON CONFLICT(target_kind, target_id, topic_key) DO UPDATE SET
+           consecutive_dismissals = excluded.consecutive_dismissals,
+           last_dismissed_at = excluded.last_dismissed_at,
+           downgrade_level = excluded.downgrade_level,
+           updated_at = excluded.updated_at`,
+      )
+      .run(topicKey, nextDismissals, now, downgrade, now);
+    return downgrade;
+  }
+
+  adoptProposal(params: {
+    readonly proposalId: string;
+    readonly editedTitle?: string;
+    readonly editedBody?: string;
+    readonly note?: string;
+    readonly actorId: string;
+  }): {
+    readonly ok: true;
+    readonly proposal: DecisionProposalView;
+    readonly publishedEntryId: string;
+    readonly wasEdited: boolean;
+    readonly signalId: string;
+    readonly distilledCaseId: string | null;
+  } | {
+    readonly ok: false;
+    readonly code: string;
+    readonly message: string;
+  } {
+    const row = this.memoryDb.prepare("SELECT * FROM mem_admissions WHERE proposal_id = ?").get(params.proposalId);
+    if (!row) return { ok: false, code: "PROPOSAL_NOT_FOUND", message: `Proposal not found: ${params.proposalId}` };
+    if (String(row.status) !== "proposed") {
+      return { ok: false, code: "PROPOSAL_ALREADY_DECIDED", message: `Proposal is already ${String(row.status)}` };
+    }
+
+    const origTitle = String(row.title);
+    const origBody = String(row.body);
+    const finalTitle = params.editedTitle !== undefined && params.editedTitle.trim().length > 0 ? params.editedTitle.trim() : origTitle;
+    const finalBody = params.editedBody !== undefined && params.editedBody.trim().length > 0 ? params.editedBody : origBody;
+    const finalHash = contentHash(finalTitle, finalBody);
+    const wasEdited = finalTitle !== origTitle || finalBody !== origBody;
+    const now = nowIso();
+    let adoptedEditId: string | null = null;
+
+    if (wasEdited) {
+      inImmediateTx(this.memoryDb, () => {
+        // Backfill revision 0 with original proposal verbatim (append-only invariant!)
+        const hasRev0 = this.memoryDb
+          .prepare("SELECT edit_id FROM mem_admission_edits WHERE proposal_id = ? AND revision = 0")
+          .get(params.proposalId);
+        if (!hasRev0) {
+          this.memoryDb
+            .prepare(
+              `INSERT INTO mem_admission_edits (edit_id, proposal_id, revision, title, body, content_hash, editor, edited_at, note)
+               VALUES (?, ?, 0, ?, ?, ?, ?, ?, 'original proposal snapshot')`,
+            )
+            .run(nextId("admissionEdit"), params.proposalId, origTitle, origBody, String(row.content_hash), String(row.proposed_by), String(row.proposed_at));
+        }
+        const maxRevRow = this.memoryDb
+          .prepare("SELECT MAX(revision) AS mv FROM mem_admission_edits WHERE proposal_id = ?")
+          .get(params.proposalId);
+        const nextRev = Number(maxRevRow?.mv ?? 0) + 1;
+        adoptedEditId = nextId("admissionEdit");
+        this.memoryDb
+          .prepare(
+            `INSERT INTO mem_admission_edits (edit_id, proposal_id, revision, title, body, content_hash, editor, edited_at, note)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(adoptedEditId, params.proposalId, nextRev, finalTitle, finalBody, finalHash, params.actorId, now, params.note ?? "edit-then-adopt");
+      });
+    }
+
+    // Publish directly into active MemoryDB (`mem_entries`)
+    const scopeId = String(row.scope_id);
+    const writeRes = this.m3.writeMemory({
+      scopeKind: "role",
+      scopeId,
+      kind: String(row.kind) as "rule" | "lesson" | "procedure" | "preference",
+      title: finalTitle,
+      body: finalBody,
+      sourceRefs: [{ kind: "admission", id: params.proposalId }],
+      aiVisible: true,
+      createdByKind: "human",
+      createdById: params.actorId,
+      origin: "human",
+    });
+    if (!writeRes.ok) return writeRes;
+
+    // Preserve original proposal title/body/content_hash on `mem_admissions` (append-only audit invariant);
+    // edited wording lives in `mem_admission_edits` (`adopted_edit_id`) and published `mem_entries`!
+    this.memoryDb
+      .prepare(
+        `UPDATE mem_admissions
+         SET status = 'published', ready_state = 'decided',
+             adopted_edit_id = COALESCE(?, adopted_edit_id),
+             decided_by = ?, decided_at = ?, published_entry_id = ?
+         WHERE proposal_id = ?`,
+      )
+      .run(adoptedEditId, params.actorId, now, writeRes.entry.entryId, params.proposalId);
+
+    // Fire HumanSignalBus!
+    let signalInfo: { readonly signalId: string; readonly distilledCaseId: string | null };
+    if (wasEdited) {
+      const pref = distillEditPreference(origBody, finalBody);
+      signalInfo = this.recordSignalAndDistill({
+        kind: "edit_diff",
+        targetKind: "admission",
+        targetId: params.proposalId,
+        scopeId,
+        actor: params.actorId,
+        payload: {
+          summary: `改后采纳「${finalTitle}」并静默沉淀校准偏好`,
+          addedLines: pref.addedLines,
+          removedLines: pref.removedLines,
+        },
+        silentCase: {
+          kind: "calibration",
+          sourceKind: "edit_diff",
+          title: `口味校准：${finalTitle}`,
+          expectedBehavior: pref.distilledExpected,
+          avoidBehavior: pref.distilledAvoid,
+        },
+      });
+    } else {
+      signalInfo = this.recordSignalAndDistill({
+        kind: "outcome_ack",
+        targetKind: "admission",
+        targetId: params.proposalId,
+        scopeId,
+        actor: params.actorId,
+        payload: { summary: `直接采纳「${finalTitle}」`, publishedEntryId: writeRes.entry.entryId },
+      });
+    }
+
+    return {
+      ok: true,
+      proposal: this.getProposal(params.proposalId)!,
+      publishedEntryId: writeRes.entry.entryId,
+      wasEdited,
+      signalId: signalInfo.signalId,
+      distilledCaseId: signalInfo.distilledCaseId,
+    };
+  }
+
+  rejectProposal(params: {
+    readonly proposalId: string;
+    readonly reason: string;
+    readonly actorId: string;
+  }): {
+    readonly ok: true;
+    readonly proposal: DecisionProposalView;
+    readonly signalId: string;
+    readonly distilledCaseId: string | null;
+    readonly downgradeLevel: number;
+  } | {
+    readonly ok: false;
+    readonly code: string;
+    readonly message: string;
+  } {
+    const row = this.memoryDb.prepare("SELECT * FROM mem_admissions WHERE proposal_id = ?").get(params.proposalId);
+    if (!row) return { ok: false, code: "PROPOSAL_NOT_FOUND", message: `Proposal not found: ${params.proposalId}` };
+    if (String(row.status) !== "proposed") {
+      return { ok: false, code: "PROPOSAL_ALREADY_DECIDED", message: `Proposal is already ${String(row.status)}` };
+    }
+    const now = nowIso();
+    const scopeId = String(row.scope_id);
+    const title = String(row.title);
+    const reason = params.reason.trim() || "不符合当前工作口径";
+
+    this.memoryDb
+      .prepare("UPDATE mem_admissions SET status = 'rejected', ready_state = 'decided', decided_by = ?, decided_at = ? WHERE proposal_id = ?")
+      .run(params.actorId, now, params.proposalId);
+
+    const sig = this.recordSignalAndDistill({
+      kind: "reject_reason",
+      targetKind: "admission",
+      targetId: params.proposalId,
+      scopeId,
+      actor: params.actorId,
+      payload: { summary: `拒绝「${title}」：${reason}`, reason },
+      silentCase: {
+        kind: "negative",
+        sourceKind: "reject_reason",
+        title: `拒绝反例：${title}`,
+        expectedBehavior: `遵循用户反馈：${reason}`,
+        avoidBehavior: String(row.body).slice(0, 220),
+      },
+    });
+    const downgradeLevel = this.bumpAttentionDecay(`scope:${scopeId}`, 1);
+
+    return {
+      ok: true,
+      proposal: this.getProposal(params.proposalId)!,
+      signalId: sig.signalId,
+      distilledCaseId: sig.distilledCaseId,
+      downgradeLevel,
+    };
+  }
+
+  snoozeProposal(params: {
+    readonly proposalId: string;
+    readonly reason?: string;
+    readonly actorId: string;
+  }): {
+    readonly ok: true;
+    readonly signalId: string;
+    readonly downgradeLevel: number;
+  } | {
+    readonly ok: false;
+    readonly code: string;
+    readonly message: string;
+  } {
+    const row = this.memoryDb.prepare("SELECT * FROM mem_admissions WHERE proposal_id = ?").get(params.proposalId);
+    if (!row) return { ok: false, code: "PROPOSAL_NOT_FOUND", message: `Proposal not found: ${params.proposalId}` };
+    const scopeId = String(row.scope_id);
+    const sig = this.recordSignalAndDistill({
+      kind: "snooze",
+      targetKind: "admission",
+      targetId: params.proposalId,
+      scopeId,
+      actor: params.actorId,
+      payload: { summary: `暂缓「${String(row.title)}」`, reason: params.reason ?? "snoozed" },
+    });
+    const downgradeLevel = this.bumpAttentionDecay(`scope:${scopeId}`, 1);
+    return { ok: true, signalId: sig.signalId, downgradeLevel };
+  }
+
+  recordConversationCaseTag(params: {
+    readonly scopeId: string;
+    readonly kind: "golden" | "negative";
+    readonly title: string;
+    readonly excerpt: string;
+    readonly note?: string;
+    readonly sessionId?: string;
+    readonly actorId: string;
+  }): { readonly signalId: string; readonly distilledCaseId: string } {
+    const sig = this.recordSignalAndDistill({
+      kind: "case_tag",
+      targetKind: "conversation",
+      targetId: params.sessionId ?? "chat",
+      scopeId: params.scopeId,
+      actor: params.actorId,
+      payload: {
+        summary: `会话内标记${params.kind === "golden" ? "好案例" : "反例"}：${params.title}`,
+        excerpt: params.excerpt.slice(0, 400),
+      },
+      silentCase: {
+        kind: params.kind,
+        sourceKind: "human_tag",
+        title: params.title,
+        expectedBehavior: params.kind === "golden" ? params.excerpt.slice(0, 320) : (params.note || "避免重复该问题"),
+        avoidBehavior: params.kind === "negative" ? params.excerpt.slice(0, 320) : "",
+      },
+    });
+    return { signalId: sig.signalId, distilledCaseId: sig.distilledCaseId! };
+  }
+
+  // ── 3-Stage Lock-Free `sf_ai_tasks` Queue Operations ──────────────────────
+
+  private ensureDefaultDecider(): { readonly deciderId: string; readonly targetKind: string; readonly targetRef: string } {
+    const existing = this.controlDb.prepare("SELECT * FROM sf_deciders WHERE enabled = 1 ORDER BY created_at ASC LIMIT 1").get();
+    if (existing) {
+      return {
+        deciderId: String(existing.decider_id),
+        targetKind: String(existing.target_kind),
+        targetRef: String(existing.target_ref),
+      };
+    }
+    const deciderId = nextId("decider");
+    const now = nowIso();
+    this.controlDb
+      .prepare(
+        `INSERT INTO sf_deciders (decider_id, kind, tier_tag, target_kind, target_ref, enabled, created_at, updated_at)
+         VALUES (?, 'judge', 'standard', 'model', 'model:dsh-default', 1, ?, ?)`,
+      )
+      .run(deciderId, now, now);
+    return { deciderId, targetKind: "model", targetRef: "model:dsh-default" };
+  }
+
+  private mapAiTask(r: Record<string, unknown>): AiTaskRowView {
+    return {
+      taskId: String(r.task_id),
+      kind: String(r.kind),
+      scope: String(r.scope),
+      payload: parseJsonSafe<Record<string, unknown>>(r.payload_json, {}),
+      status: String(r.status) as AiTaskRowView["status"],
+      estimateUnits: Number(r.estimate_units),
+      actualUnits: r.actual_units === null || r.actual_units === undefined ? null : Number(r.actual_units),
+      deciderId: strOrNull(r.decider_id),
+      targetRef: strOrNull(r.target_ref),
+      parkReason: strOrNull(r.park_reason),
+      result: parseJsonSafe<Record<string, unknown>>(r.result_json, {}),
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  enqueueAiTask(params: {
+    readonly kind: string;
+    readonly scope?: string;
+    readonly payload: Record<string, unknown>;
+    readonly estimateUnits?: number;
+  }): AiTaskRowView {
+    const taskId = nextId("aiTask");
+    const now = nowIso();
+    const scope = params.scope ?? "global";
+    const units = Math.max(1, Math.floor(params.estimateUnits ?? 1));
+    this.controlDb
+      .prepare(
+        `INSERT INTO sf_ai_tasks (task_id, kind, scope, payload_json, status, estimate_units, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'queued', ?, ?, ?)`,
+      )
+      .run(taskId, params.kind, scope, JSON.stringify(params.payload), units, now, now);
+    const row = this.controlDb.prepare("SELECT * FROM sf_ai_tasks WHERE task_id = ?").get(taskId)!;
+    return this.mapAiTask(row);
+  }
+
+  listAiTasks(limit: number = 40): readonly AiTaskRowView[] {
+    return this.controlDb
+      .prepare("SELECT * FROM sf_ai_tasks ORDER BY created_at DESC LIMIT ?")
+      .all(Math.max(1, Math.min(100, limit)))
+      .map((r) => this.mapAiTask(r));
+  }
+
+  /** Stage 1 (sync short tx): leases next queued task or parks it on budget exhaustion. */
+  leaseNextAiTask(): { readonly leased: AiTaskRowView | null; readonly parkedTaskId?: string } {
+    return inImmediateTx(this.controlDb, () => {
+      const next = this.controlDb
+        .prepare("SELECT * FROM sf_ai_tasks WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1")
+        .get();
+      if (!next) return { leased: null };
+
+      const taskId = String(next.task_id);
+      const scope = String(next.scope);
+      const estimate = Number(next.estimate_units);
+      const now = nowIso();
+
+      // Check sf_ai_budget (default limit 8 if not configured)
+      const budgetRow =
+        this.controlDb.prepare("SELECT limit_units FROM sf_ai_budget WHERE scope = ?").get(scope)
+        ?? this.controlDb.prepare("SELECT limit_units FROM sf_ai_budget WHERE scope = 'global'").get();
+      const limitUnits = budgetRow ? Number(budgetRow.limit_units) : 8;
+      const inFlightRow = this.controlDb
+        .prepare("SELECT COALESCE(SUM(estimate_units), 0) AS used FROM sf_ai_tasks WHERE status = 'running'")
+        .get();
+      const inFlight = Number(inFlightRow?.used ?? 0);
+
+      if (inFlight + estimate > limitUnits) {
+        this.controlDb
+          .prepare("UPDATE sf_ai_tasks SET status = 'parked', park_reason = 'budget_exhausted', parked_at = ?, updated_at = ? WHERE task_id = ?")
+          .run(now, now, taskId);
+        return { leased: null, parkedTaskId: taskId };
+      }
+
+      const decider = this.ensureDefaultDecider();
+      this.controlDb
+        .prepare(
+          `UPDATE sf_ai_tasks
+           SET status = 'running', decider_id = ?, target_kind = ?, target_ref = ?, started_at = ?, updated_at = ?
+           WHERE task_id = ?`,
+        )
+        .run(decider.deciderId, decider.targetKind, decider.targetRef, now, now, taskId);
+
+      const row = this.controlDb.prepare("SELECT * FROM sf_ai_tasks WHERE task_id = ?").get(taskId)!;
+      return { leased: this.mapAiTask(row) };
+    });
+  }
+
+  /** Stage 3a (sync short tx): settles completed task. */
+  completeAiTask(taskId: string, actualUnits: number, result: Record<string, unknown>): void {
+    const now = nowIso();
+    this.controlDb
+      .prepare(
+        `UPDATE sf_ai_tasks
+         SET status = 'done', actual_units = ?, finished_at = ?, result_json = ?, updated_at = ?
+         WHERE task_id = ?`,
+      )
+      .run(Math.max(0, Math.floor(actualUnits)), now, JSON.stringify(result), now, taskId);
+  }
+
+  /** Stage 3b (sync short tx): fail-closed parking + pending diagnostic record. */
+  parkAiTask(taskId: string, reasonCode: string, detail: Record<string, unknown>): void {
+    const now = nowIso();
+    inImmediateTx(this.controlDb, () => {
+      this.controlDb
+        .prepare(
+          `UPDATE sf_ai_tasks
+           SET status = 'parked', park_reason = ?, parked_at = ?, updated_at = ?
+           WHERE task_id = ?`,
+        )
+        .run(reasonCode, now, now, taskId);
+      this.controlDb
+        .prepare(
+          `INSERT INTO sf_ai_pending (pending_id, task_id, kind, reason_code, detail_json, status, created_at)
+           VALUES (?, ?, 'judge', ?, ?, 'open', ?)`,
+        )
+        .run(nextId("aiPending"), taskId, reasonCode, JSON.stringify(detail), now);
+    });
+  }
+}

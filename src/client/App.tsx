@@ -18,7 +18,6 @@ import {
 import {
   Badge,
   ErrorBanner,
-  MetricCard,
   SectionHeader,
   StatusDot,
 } from "./components/Primitives.tsx";
@@ -32,6 +31,7 @@ import {
 import { ProjectsPage } from "./pages/ProjectsPage.tsx";
 import { BotsFunctionsPage } from "./pages/BotsFunctionsPage.tsx";
 import { MemoryVaultPage } from "./pages/MemoryVaultPage.tsx";
+import { EvolutionPage } from "./pages/EvolutionPage.tsx";
 import { CommandPalette } from "./components/CommandPalette.tsx";
 import { ProvenanceDrawer } from "./components/ProvenanceDrawer.tsx";
 
@@ -231,30 +231,10 @@ export function SuperfishMainPanel(props: {
           )}
 
           {activeTab === "evolution" && (
-            <>
-              <SectionHeader
-                title="进化"
-                subtitle="仅呈现已完成后台预检与回放的「就绪决策」故事卡；您的每次编辑、拒绝与暂缓都会持续反哺系统进化。"
-              />
-              <div className="sf-grid-3">
-                <MetricCard
-                  label="待您拍板（就绪）"
-                  value={overview?.counts.readyDecisions ?? "—"}
-                  tone={readyCount > 0 ? "warn" : "ok"}
-                  hint="前置校验全部通过，只缺您的确认"
-                />
-                <MetricCard
-                  label="后台酝酿中"
-                  value={overview?.counts.brewingDecisions ?? "—"}
-                  hint="后台自动执行冲突扫描与用例回放"
-                />
-                <MetricCard
-                  label="审计记录"
-                  value={overview?.counts.audits ?? "—"}
-                  hint="所有决策与门禁操作全程留痕"
-                />
-              </div>
-            </>
+            <EvolutionPage
+              onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
+              onOverviewChanged={() => void refreshCore()}
+            />
           )}
 
           {activeTab === "settings" && (

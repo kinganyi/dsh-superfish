@@ -281,6 +281,15 @@ export const SCOPED_PANEL_CSS = `
   filter: brightness(1.06);
   background: var(--sf-accent);
 }
+.sf-btn-danger {
+  background: var(--sf-danger);
+  border-color: var(--sf-danger);
+  color: var(--sf-ink-inv);
+}
+.sf-btn-danger:hover:not(:disabled) {
+  filter: brightness(1.06);
+  background: var(--sf-danger);
+}
 .sf-num {
   font-variant-numeric: tabular-nums;
 }

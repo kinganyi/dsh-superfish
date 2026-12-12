@@ -27,6 +27,10 @@ import type {
   TimelineLinkView,
 } from "./projects.ts";
 import type {
+  DecisionProposalView,
+  EvolutionInboxView,
+} from "./decision-evolution.ts";
+import type {
   FederatedSearchHit,
   FederatedSearchResponse,
   ProvenanceGraph,
@@ -304,6 +308,120 @@ export interface StoragePort {
     readonly projectId?: string | null;
     readonly query?: string;
   }): readonly PushCandidate[];
+
+  // ── M4: DecisionHub, HumanSignalBus & AiTaskWorker Queue ────────────────
+  createProposal(input: {
+    readonly scopeId: string;
+    readonly kind: "rule" | "lesson" | "procedure" | "preference";
+    readonly title: string;
+    readonly body: string;
+    readonly proposedBy: string;
+    readonly autoPreflight?: boolean;
+  }): DecisionProposalView;
+  runPreflightForProposal(proposalId: string): DecisionProposalView | null;
+  getProposal(proposalId: string): DecisionProposalView | null;
+  getEvolutionInbox(): EvolutionInboxView;
+  adoptProposal(params: {
+    readonly proposalId: string;
+    readonly editedTitle?: string;
+    readonly editedBody?: string;
+    readonly note?: string;
+    readonly actorId: string;
+  }):
+    | {
+        readonly ok: true;
+        readonly proposal: DecisionProposalView;
+        readonly publishedEntryId: string;
+        readonly wasEdited: boolean;
+        readonly signalId: string;
+        readonly distilledCaseId: string | null;
+      }
+    | { readonly ok: false; readonly code: string; readonly message: string };
+  rejectProposal(params: {
+    readonly proposalId: string;
+    readonly reason: string;
+    readonly actorId: string;
+  }):
+    | {
+        readonly ok: true;
+        readonly proposal: DecisionProposalView;
+        readonly signalId: string;
+        readonly distilledCaseId: string | null;
+        readonly downgradeLevel: number;
+      }
+    | { readonly ok: false; readonly code: string; readonly message: string };
+  snoozeProposal(params: {
+    readonly proposalId: string;
+    readonly reason?: string;
+    readonly actorId: string;
+  }):
+    | { readonly ok: true; readonly signalId: string; readonly downgradeLevel: number }
+    | { readonly ok: false; readonly code: string; readonly message: string };
+  recordConversationCaseTag(params: {
+    readonly scopeId: string;
+    readonly kind: "golden" | "negative";
+    readonly title: string;
+    readonly excerpt: string;
+    readonly note?: string;
+    readonly sessionId?: string;
+    readonly actorId: string;
+  }): { readonly signalId: string; readonly distilledCaseId: string };
+
+  enqueueAiTask(params: {
+    readonly kind: string;
+    readonly scope?: string;
+    readonly payload: Record<string, unknown>;
+    readonly estimateUnits?: number;
+  }): {
+    readonly taskId: string;
+    readonly kind: string;
+    readonly scope: string;
+    readonly payload: Record<string, unknown>;
+    readonly status: "queued" | "running" | "parked" | "done" | "failed" | "expired";
+    readonly estimateUnits: number;
+    readonly actualUnits: number | null;
+    readonly deciderId: string | null;
+    readonly targetRef: string | null;
+    readonly parkReason: string | null;
+    readonly result: Record<string, unknown>;
+    readonly createdAt: string;
+    readonly updatedAt: string;
+  };
+  listAiTasks(limit?: number): ReadonlyArray<{
+    readonly taskId: string;
+    readonly kind: string;
+    readonly scope: string;
+    readonly payload: Record<string, unknown>;
+    readonly status: "queued" | "running" | "parked" | "done" | "failed" | "expired";
+    readonly estimateUnits: number;
+    readonly actualUnits: number | null;
+    readonly deciderId: string | null;
+    readonly targetRef: string | null;
+    readonly parkReason: string | null;
+    readonly result: Record<string, unknown>;
+    readonly createdAt: string;
+    readonly updatedAt: string;
+  }>;
+  leaseNextAiTask(): {
+    readonly leased: {
+      readonly taskId: string;
+      readonly kind: string;
+      readonly scope: string;
+      readonly payload: Record<string, unknown>;
+      readonly status: "queued" | "running" | "parked" | "done" | "failed" | "expired";
+      readonly estimateUnits: number;
+      readonly actualUnits: number | null;
+      readonly deciderId: string | null;
+      readonly targetRef: string | null;
+      readonly parkReason: string | null;
+      readonly result: Record<string, unknown>;
+      readonly createdAt: string;
+      readonly updatedAt: string;
+    } | null;
+    readonly parkedTaskId?: string;
+  };
+  completeAiTask(taskId: string, actualUnits: number, result: Record<string, unknown>): void;
+  parkAiTask(taskId: string, reasonCode: string, detail: Record<string, unknown>): void;
 
   close(): void;
 }

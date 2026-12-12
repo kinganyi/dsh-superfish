@@ -53,6 +53,10 @@ import type {
   UpsertSessionInput,
 } from "./storage-port.ts";
 import type {
+  DecisionProposalView,
+  EvolutionInboxView,
+} from "./decision-evolution.ts";
+import type {
   FederatedSearchHit,
   FederatedSearchResponse,
   ProvenanceGraph,
@@ -1146,6 +1150,219 @@ export class SuperfishEngine {
     return okResult(this.storage.evaluatePushCandidates(params));
   }
 
+  // ── M4: DecisionHub (Ready-Only), HumanSignalBus & AiTaskWorker ──────────
+
+  proposeEvolutionItem(
+    input: Parameters<StoragePort["createProposal"]>[0],
+  ): DomainResult<DecisionProposalView> {
+    if (!input.title || input.title.trim().length === 0) {
+      return errResult("INVALID_PROPOSAL_TITLE", "Proposal title is required");
+    }
+    if (!input.body || input.body.trim().length === 0) {
+      return errResult("INVALID_PROPOSAL_BODY", "Proposal body is required");
+    }
+    try {
+      const created = this.storage.createProposal(input);
+      this.storage.appendEvent({
+        type: "evolution.proposed",
+        actor: { kind: input.proposedBy.startsWith("human:") ? "human" : "worker", id: input.proposedBy },
+        subject: { kind: "admission", id: created.proposalId },
+        payload: { scopeId: created.scopeId, kind: created.kind, readyState: created.readyState, coldStart: created.coldStart },
+        refs: [{ kind: "admission", id: created.proposalId }],
+        traceId: nextId("trace"),
+      });
+      return okResult(created, [{ kind: "refresh_panel", scope: "evolution" }]);
+    } catch (err) {
+      return errResult("PROPOSAL_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  preflightEvolutionProposal(proposalId: string): DomainResult<DecisionProposalView> {
+    const res = this.storage.runPreflightForProposal(proposalId);
+    if (!res) return errResult("PROPOSAL_NOT_FOUND", `Proposal not found: ${proposalId}`);
+    return okResult(res, [{ kind: "refresh_panel", scope: "evolution" }]);
+  }
+
+  getEvolutionProposal(proposalId: string): DomainResult<DecisionProposalView> {
+    const p = this.storage.getProposal(proposalId);
+    if (!p) return errResult("PROPOSAL_NOT_FOUND", `Proposal not found: ${proposalId}`);
+    return okResult(p);
+  }
+
+  getEvolutionInbox(): DomainResult<EvolutionInboxView> {
+    return okResult(this.storage.getEvolutionInbox());
+  }
+
+  /** Human Gate ONLY (NOT exposed on `EngineForTools`). */
+  adoptEvolutionProposal(params: {
+    readonly proposalId: string;
+    readonly editedTitle?: string;
+    readonly editedBody?: string;
+    readonly note?: string;
+    readonly actorId: string;
+  }): DomainResult<{
+    readonly proposal: DecisionProposalView;
+    readonly publishedEntryId: string;
+    readonly wasEdited: boolean;
+    readonly signalId: string;
+    readonly distilledCaseId: string | null;
+  }> {
+    const res = this.storage.adoptProposal(params);
+    if (!res.ok) return errResult(res.code, res.message);
+    const traceId = nextId("trace");
+    const evt = this.storage.appendEvent({
+      type: res.wasEdited ? "evolution.edit_adopted" : "evolution.adopted",
+      actor: { kind: "human", id: params.actorId },
+      subject: { kind: "admission", id: params.proposalId },
+      payload: {
+        publishedEntryId: res.publishedEntryId,
+        wasEdited: res.wasEdited,
+        signalId: res.signalId,
+        distilledCaseId: res.distilledCaseId,
+      },
+      refs: [
+        { kind: "admission", id: params.proposalId },
+        { kind: "memory", id: res.publishedEntryId },
+      ],
+      traceId,
+    });
+    this.storage.appendAudit({
+      actorKind: "human",
+      actorId: params.actorId,
+      action: res.wasEdited ? "evolution.edit_adopt" : "evolution.adopt",
+      targetKind: "admission",
+      targetId: params.proposalId,
+      decision: "allow",
+      reason: params.note ?? "human_decision",
+      traceId,
+      eventId: evt.eventId,
+    });
+    return okResult(
+      {
+        proposal: res.proposal,
+        publishedEntryId: res.publishedEntryId,
+        wasEdited: res.wasEdited,
+        signalId: res.signalId,
+        distilledCaseId: res.distilledCaseId,
+      },
+      [
+        { kind: "invalidate_skills", reason: `evolution_adopted:${params.proposalId}` },
+        { kind: "refresh_panel", scope: "evolution" },
+      ],
+    );
+  }
+
+  /** Human Gate ONLY (NOT exposed on `EngineForTools`). */
+  rejectEvolutionProposal(params: {
+    readonly proposalId: string;
+    readonly reason: string;
+    readonly actorId: string;
+  }): DomainResult<{
+    readonly proposal: DecisionProposalView;
+    readonly signalId: string;
+    readonly distilledCaseId: string | null;
+    readonly downgradeLevel: number;
+  }> {
+    const res = this.storage.rejectProposal(params);
+    if (!res.ok) return errResult(res.code, res.message);
+    const traceId = nextId("trace");
+    const evt = this.storage.appendEvent({
+      type: "evolution.rejected",
+      actor: { kind: "human", id: params.actorId },
+      subject: { kind: "admission", id: params.proposalId },
+      payload: {
+        reason: params.reason,
+        signalId: res.signalId,
+        distilledCaseId: res.distilledCaseId,
+        downgradeLevel: res.downgradeLevel,
+      },
+      refs: [{ kind: "admission", id: params.proposalId }],
+      traceId,
+    });
+    this.storage.appendAudit({
+      actorKind: "human",
+      actorId: params.actorId,
+      action: "evolution.reject",
+      targetKind: "admission",
+      targetId: params.proposalId,
+      decision: "deny",
+      reason: params.reason || "human_rejected",
+      traceId,
+      eventId: evt.eventId,
+    });
+    return okResult(
+      {
+        proposal: res.proposal,
+        signalId: res.signalId,
+        distilledCaseId: res.distilledCaseId,
+        downgradeLevel: res.downgradeLevel,
+      },
+      [{ kind: "refresh_panel", scope: "evolution" }],
+    );
+  }
+
+  /** Human Gate ONLY (NOT exposed on `EngineForTools`). */
+  snoozeEvolutionProposal(params: {
+    readonly proposalId: string;
+    readonly reason?: string;
+    readonly actorId: string;
+  }): DomainResult<{ readonly signalId: string; readonly downgradeLevel: number }> {
+    const res = this.storage.snoozeProposal(params);
+    if (!res.ok) return errResult(res.code, res.message);
+    return okResult(
+      { signalId: res.signalId, downgradeLevel: res.downgradeLevel },
+      [{ kind: "refresh_panel", scope: "evolution" }],
+    );
+  }
+
+  recordConversationCaseTag(
+    params: Parameters<StoragePort["recordConversationCaseTag"]>[0],
+  ): DomainResult<{ readonly signalId: string; readonly distilledCaseId: string }> {
+    if (!params.title || params.title.trim().length === 0) {
+      return errResult("INVALID_TAG_TITLE", "Case tag title is required");
+    }
+    const res = this.storage.recordConversationCaseTag(params);
+    this.storage.appendEvent({
+      type: "evolution.case_tagged",
+      actor: { kind: "human", id: params.actorId },
+      subject: { kind: "case", id: res.distilledCaseId },
+      payload: { kind: params.kind, scopeId: params.scopeId, title: params.title },
+      refs: [{ kind: "case", id: res.distilledCaseId }],
+      traceId: nextId("trace"),
+    });
+    return okResult(res, [
+      { kind: "invalidate_skills", reason: `case_tagged:${res.distilledCaseId}` },
+      { kind: "refresh_panel", scope: "evolution" },
+    ]);
+  }
+
+  enqueueAiTask(params: Parameters<StoragePort["enqueueAiTask"]>[0]): DomainResult<ReturnType<StoragePort["enqueueAiTask"]>> {
+    try {
+      const task = this.storage.enqueueAiTask(params);
+      return okResult(task, [{ kind: "schedule_ai_task", taskId: task.taskId, taskKind: task.kind }]);
+    } catch (err) {
+      return errResult("AI_TASK_ENQUEUE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listAiTasks(limit?: number): DomainResult<ReturnType<StoragePort["listAiTasks"]>> {
+    return okResult(this.storage.listAiTasks(limit));
+  }
+
+  leaseNextAiTask(): DomainResult<ReturnType<StoragePort["leaseNextAiTask"]>> {
+    return okResult(this.storage.leaseNextAiTask());
+  }
+
+  completeAiTask(taskId: string, actualUnits: number, result: Record<string, unknown>): DomainResult<true> {
+    this.storage.completeAiTask(taskId, actualUnits, result);
+    return okResult(true);
+  }
+
+  parkAiTask(taskId: string, reasonCode: string, detail: Record<string, unknown>): DomainResult<true> {
+    this.storage.parkAiTask(taskId, reasonCode, detail);
+    return okResult(true);
+  }
+
   close(): void {
     this.storage.close();
   }
@@ -1189,6 +1406,9 @@ export type EngineForTools = Pick<
   | "ingestVaultBatch"
   | "assembleInjectContext"
   | "evaluatePushCandidates"
+  | "proposeEvolutionItem"
+  | "getEvolutionInbox"
+  | "recordConversationCaseTag"
 >;
 
 export type EngineForPanel = Pick<
@@ -1250,6 +1470,16 @@ export type EngineForPanel = Pick<
   | "rollbackImportBatch"
   | "assembleInjectContext"
   | "evaluatePushCandidates"
+  | "proposeEvolutionItem"
+  | "preflightEvolutionProposal"
+  | "getEvolutionProposal"
+  | "getEvolutionInbox"
+  | "adoptEvolutionProposal"
+  | "rejectEvolutionProposal"
+  | "snoozeEvolutionProposal"
+  | "recordConversationCaseTag"
+  | "enqueueAiTask"
+  | "listAiTasks"
 >;
 
 export type EngineForRuntime = Pick<
@@ -1265,9 +1495,19 @@ export type EngineForRuntime = Pick<
   | "listPublishedFunctionsForSkills"
   | "getFunctionDetail"
   | "acquireBotWriter"
+  | "searchFederated"
+  | "assembleInjectContext"
 >;
 
 export type EngineForWorker = Pick<
   SuperfishEngine,
-  "getOverview" | "getHealth" | "getSetting" | "listFunctions" | "getFunctionDetail"
+  | "getOverview"
+  | "getHealth"
+  | "getSetting"
+  | "listFunctions"
+  | "getFunctionDetail"
+  | "leaseNextAiTask"
+  | "completeAiTask"
+  | "parkAiTask"
+  | "proposeEvolutionItem"
 >;
