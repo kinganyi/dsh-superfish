@@ -8,6 +8,8 @@
  *    `publish.external`, `memory.forget`) ALWAYS require explicit verified human gate approval.
  *  - Executor command validation blocks shell metacharacters before `execFile` is ever called.
  */
+import { nowIso } from "./ids.ts";
+import { hasPathTraversal, normalizeConstraintPathKey } from "./path-utils.ts";
 
 export type ExecutorKind = "cli_codex" | "cli_kimi" | "cli_claude" | "cli_custom" | "channel_webhook";
 export type ExecutorCwdPolicy = "project_root" | "explicit" | "readonly";
@@ -168,6 +170,27 @@ export interface BackupManifestView {
   readonly files: readonly BackupEntryView[];
 }
 
+export interface BackupCorpusVolumeSummary {
+  readonly volumeId: string;
+  readonly fileName: string;
+  readonly sha256: string;
+  readonly status: string;
+}
+
+export interface RunOnlineBackupOptions {
+  readonly includeCorpus?: boolean;
+  readonly corpusDbPath?: string;
+  readonly corpusVolumesSummary?: readonly BackupCorpusVolumeSummary[];
+}
+
+export interface TieredBackupManifestView extends BackupManifestView {
+  readonly mode?: "fast" | "full";
+  readonly includeCorpus?: boolean;
+  readonly skippedDatabases?: readonly string[];
+  readonly corpusDbPath?: string | null;
+  readonly corpusVolumesSummary?: readonly BackupCorpusVolumeSummary[];
+}
+
 export const HUMAN_GATED_CAPABILITIES = new Set<string>([
   "function.publish",
   "function.criteria.approve",
@@ -245,10 +268,6 @@ function isPolicyActive(p: PolicyView, nowIso: string): boolean {
   return true;
 }
 
-function normalizeConstraintPath(value: string): string {
-  return value.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "").toLowerCase();
-}
-
 /**
  * Evaluates structured `PolicyView.constraints` on an allow policy:
  *  - `requireReason: true` -> `input.reason` must be non-empty.
@@ -273,7 +292,7 @@ function evaluatePolicyConstraints(
       typeof input.scopeDepth === "number" && Number.isFinite(input.scopeDepth)
         ? Math.max(0, Math.floor(input.scopeDepth))
         : typeof input.targetPath === "string" && input.targetPath.trim().length > 0
-          ? normalizeConstraintPath(input.targetPath).split("/").filter(Boolean).length
+          ? normalizeConstraintPathKey(input.targetPath).split("/").filter(Boolean).length
           : 0;
     if (observedDepth > maxDepth) {
       return {
@@ -286,9 +305,16 @@ function evaluatePolicyConstraints(
   if (Array.isArray(constraints.allowedPaths) && constraints.allowedPaths.length > 0) {
     const allowedPrefixes = constraints.allowedPaths
       .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
-      .map((v) => normalizeConstraintPath(v.trim()));
+      .map((v) => normalizeConstraintPathKey(v.trim()));
     if (allowedPrefixes.length > 0) {
-      const target = typeof input.targetPath === "string" ? normalizeConstraintPath(input.targetPath.trim()) : "";
+      const rawTarget = typeof input.targetPath === "string" ? input.targetPath.trim() : "";
+      if (rawTarget && hasPathTraversal(rawTarget)) {
+        return {
+          ok: false,
+          reason: `目标路径「${input.targetPath}」包含非法父目录穿越段（..）或 NUL 字节，已拒绝`,
+        };
+      }
+      const target = rawTarget ? normalizeConstraintPathKey(rawTarget) : "";
       if (!target) {
         return { ok: false, reason: "策略约束 allowedPaths 要求提供目标路径" };
       }
@@ -326,7 +352,7 @@ export function evaluateSixLayerPolicy(
   policies: readonly PolicyView[],
   input: SixLayerPolicyInput,
 ): SixLayerPolicyVerdict {
-  const now = input.nowIso ?? new Date().toISOString();
+  const now = input.nowIso ?? nowIso();
   const actorId = input.actorId.trim();
 
   // Layer 1: Identity sanity — reject empty identity or spoofed `human:` prefix from non-human actors

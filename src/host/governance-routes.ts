@@ -27,8 +27,8 @@ import type {
   ProjectMemberRole,
 } from "../domain/project-governance.ts";
 import type { DomainResult } from "../domain/types.ts";
-
-const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+import { readArchivedSessionSet } from "./host-ctx.ts";
+import { SAFE_ID_RE } from "./route-helpers.ts";
 
 export interface GovernanceRouteContext {
   readonly req: IncomingMessage;
@@ -67,18 +67,6 @@ const VALID_PROPOSAL_STATUSES: ReadonlySet<string> = new Set([
   "withdrawn",
 ]);
 
-function readArchivedSessionSet(getWsReg?: () => DshWorkspaceRegistryFullLike | null): ReadonlySet<string> {
-  try {
-    const wsReg = getWsReg?.();
-    if (wsReg && Array.isArray(wsReg.archivedSessionIds)) {
-      return new Set(wsReg.archivedSessionIds.map((id) => String(id)));
-    }
-  } catch {
-    /* ignore */
-  }
-  return new Set();
-}
-
 export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Promise<boolean> {
   const { method, seg, sp, isOwner, engine, outbox, steeringDispatcher } = gctx;
   if (seg.length < 3 || seg[0] !== "projects" || !SAFE_ID_RE.test(seg[1]!)) {
@@ -97,7 +85,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     const includeInactive = sp.get("includeInactive") === "1";
     const memRes = engine.listProjectMemberships(detail.project.projectId, { includeInactive });
     const propRes = engine.listGoalProposals(detail.project.projectId);
-    const archivedSet = readArchivedSessionSet(gctx.getWorkspaceRegistry);
+    const archivedSet = readArchivedSessionSet(gctx.getWorkspaceRegistry?.());
     const rawMemberships = memRes.ok ? memRes.data : (detail.memberships ?? []);
     const memberships = rawMemberships.map((m) => ({
       ...m,

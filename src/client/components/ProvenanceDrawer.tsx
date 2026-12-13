@@ -18,6 +18,8 @@ import {
   labelProvenanceRel,
   PROVENANCE_KIND_ZH,
 } from "../i18n-labels.ts";
+import { formatIso } from "../utils/format.ts";
+import { isImeComposing } from "../utils/keyboard.ts";
 import { Badge } from "./Primitives.tsx";
 
 const FULL_TEXT_PREVIEW_CHARS = 420;
@@ -32,11 +34,6 @@ function normalizeProvenanceTarget(target: {
   return target;
 }
 
-function formatTs(raw: string | null | undefined): string {
-  if (!raw) return "";
-  return raw.slice(0, 19).replace("T", " ");
-}
-
 function readCorpusMeta(
   meta: Readonly<Record<string, unknown>> | undefined,
 ): CorpusSegmentProvenanceMetaDto | null {
@@ -49,6 +46,42 @@ function readNeighborList(raw: unknown): readonly CorpusNeighborSegmentDto[] {
   return raw.filter(
     (item): item is CorpusNeighborSegmentDto =>
       Boolean(item && typeof item === "object" && typeof (item as { id?: unknown }).id === "number"),
+  );
+}
+
+function NeighborSegmentButton(props: {
+  readonly direction: "before" | "after";
+  readonly seg: CorpusNeighborSegmentDto;
+  readonly onNavigate: (kind: string, id: string) => void;
+}): ReactNode {
+  const { seg, direction } = props;
+  return (
+    <button
+      type="button"
+      className="sf-list-item"
+      style={{
+        padding: "7px 10px",
+        border: "1px solid var(--sf-border)",
+        background: "var(--sf-surface)",
+      }}
+      onClick={() => props.onNavigate("corpus_segment", String(seg.id))}
+    >
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, width: "100%" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          <Badge tone={direction === "before" ? "neutral" : "accent"}>
+            {direction === "before" ? "上文" : "下文"}
+          </Badge>
+          <Badge tone="neutral">{CORPUS_ROLE_ZH[seg.role] ?? seg.role}</Badge>
+          <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>{seg.loc}</span>
+        </div>
+        <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+          {formatIso(seg.occurredAt, "datetime", "")}
+        </span>
+      </div>
+      <div style={{ fontSize: 12, color: "var(--sf-ink-2)", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+        {seg.text.length > 180 ? `${seg.text.slice(0, 180)}…` : seg.text}
+      </div>
+    </button>
   );
 }
 
@@ -94,7 +127,7 @@ export function ProvenanceDrawer(props: {
   useEffect(() => {
     if (!props.target) return;
     const onKey = (e: KeyboardEvent): void => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (isImeComposing(e)) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -241,7 +274,7 @@ export function ProvenanceDrawer(props: {
                         {(corpusMeta.occurredAt || graph.root.timestamp) && (
                           <span className="sf-num">
                             <strong>发生时间：</strong>
-                            {formatTs(corpusMeta.occurredAt ?? graph.root.timestamp)}
+                            {formatIso(corpusMeta.occurredAt ?? graph.root.timestamp, "datetime", "")}
                           </span>
                         )}
                       </div>
@@ -304,31 +337,12 @@ export function ProvenanceDrawer(props: {
                         {showNeighbors && (
                           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                             {contextBefore.map((seg) => (
-                              <button
+                              <NeighborSegmentButton
                                 key={`before:${seg.id}`}
-                                type="button"
-                                className="sf-list-item"
-                                style={{
-                                  padding: "7px 10px",
-                                  border: "1px solid var(--sf-border)",
-                                  background: "var(--sf-surface)",
-                                }}
-                                onClick={() => props.onNavigate("corpus_segment", String(seg.id))}
-                              >
-                                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, width: "100%" }}>
-                                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                                    <Badge tone="neutral">上文</Badge>
-                                    <Badge tone="neutral">{CORPUS_ROLE_ZH[seg.role] ?? seg.role}</Badge>
-                                    <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>{seg.loc}</span>
-                                  </div>
-                                  <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
-                                    {formatTs(seg.occurredAt)}
-                                  </span>
-                                </div>
-                                <div style={{ fontSize: 12, color: "var(--sf-ink-2)", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
-                                  {seg.text.length > 180 ? `${seg.text.slice(0, 180)}…` : seg.text}
-                                </div>
-                              </button>
+                                direction="before"
+                                seg={seg}
+                                onNavigate={props.onNavigate}
+                              />
                             ))}
 
                             <div
@@ -344,31 +358,12 @@ export function ProvenanceDrawer(props: {
                             </div>
 
                             {contextAfter.map((seg) => (
-                              <button
+                              <NeighborSegmentButton
                                 key={`after:${seg.id}`}
-                                type="button"
-                                className="sf-list-item"
-                                style={{
-                                  padding: "7px 10px",
-                                  border: "1px solid var(--sf-border)",
-                                  background: "var(--sf-surface)",
-                                }}
-                                onClick={() => props.onNavigate("corpus_segment", String(seg.id))}
-                              >
-                                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, width: "100%" }}>
-                                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                                    <Badge tone="accent">下文</Badge>
-                                    <Badge tone="neutral">{CORPUS_ROLE_ZH[seg.role] ?? seg.role}</Badge>
-                                    <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>{seg.loc}</span>
-                                  </div>
-                                  <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
-                                    {formatTs(seg.occurredAt)}
-                                  </span>
-                                </div>
-                                <div style={{ fontSize: 12, color: "var(--sf-ink-2)", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
-                                  {seg.text.length > 180 ? `${seg.text.slice(0, 180)}…` : seg.text}
-                                </div>
-                              </button>
+                                direction="after"
+                                seg={seg}
+                                onNavigate={props.onNavigate}
+                              />
                             ))}
                           </div>
                         )}

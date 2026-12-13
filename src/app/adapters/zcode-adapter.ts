@@ -22,11 +22,13 @@ import {
 import { openSqlite, type SqlDatabase } from "../../storage/sqlite-engine.ts";
 import {
   DEFAULT_BATCH_SEGMENT_LIMIT,
+  emptyScanResult,
   existingPathsOnly,
   extractErrorCode,
   isSqliteBusyError,
   isWithinMaxAge,
   normalizeTimestampIso,
+  readNonEmptyStr as readStr,
   sameMtimeNs,
   statFileBigInt,
   summarizeToolArgs,
@@ -39,10 +41,6 @@ import {
 interface ZCodeTaskMeta {
   readonly title: string | null;
   readonly cwd: string | null;
-}
-
-function readStr(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
 function resolveZCodeHome(config?: CorpusAdapterConfig): string {
@@ -156,30 +154,12 @@ export class ZCodeAdapter implements CorpusAdapter {
     const warnings: string[] = [];
     const { mainDbPath, tasksIndexPath } = resolveZCodeDbPaths(ctx.config);
     if (!mainDbPath) {
-      return {
-        adapterId: this.id,
-        filesScanned: 0,
-        filesSkipped: 0,
-        sessionsTouched: 0,
-        segmentsEmitted: 0,
-        degradedCount: 0,
-        warnings,
-        aborted: false,
-      };
+      return emptyScanResult(this.id, warnings);
     }
 
     const st = statFileBigInt(mainDbPath);
     if (!st) {
-      return {
-        adapterId: this.id,
-        filesScanned: 0,
-        filesSkipped: 0,
-        sessionsTouched: 0,
-        segmentsEmitted: 0,
-        degradedCount: 0,
-        warnings,
-        aborted: false,
-      };
+      return emptyScanResult(this.id, warnings);
     }
 
     const tasksMeta = loadZCodeTasksMetadata(tasksIndexPath);

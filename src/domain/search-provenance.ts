@@ -132,7 +132,8 @@ export function splitBodyIntoChunks(body: string, maxTokens: number = MAX_CHUNK_
   return chunks;
 }
 
-function quoteFtsToken(token: string): string {
+/** Quotes a single FTS5 token/term as a safe string literal (inner quotes doubled). */
+export function quoteFtsToken(token: string): string {
   return `"${token.replace(/"/g, '""')}"`;
 }
 

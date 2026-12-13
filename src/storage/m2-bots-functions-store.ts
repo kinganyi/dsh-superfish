@@ -31,20 +31,8 @@ import {
 } from "../domain/bots-functions.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
+import { parseJsonSafe, strOrNull } from "./store-helpers.ts";
 import type { VersionedFileStore } from "./versioned-file-store.ts";
-
-function parseJsonSafe<T>(raw: unknown, fallback: T): T {
-  if (typeof raw !== "string" || raw.length === 0) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function strOrNull(v: unknown): string | null {
-  return v === null || v === undefined ? null : String(v);
-}
 
 export interface CreateBotInput {
   readonly name: string;

@@ -27,6 +27,7 @@ import {
 import type { CorpusDegradedInput } from "../../storage/corpus-v3-store.ts";
 import { openSqlite, type SqlDatabase } from "../../storage/sqlite-engine.ts";
 import {
+  emptyScanResult,
   existingPathsOnly,
   isSqliteBusyError,
   isWithinMaxAge,
@@ -53,7 +54,6 @@ export interface ProtobufField {
 
 export const MAX_PROTOBUF_DEPTH = 6;
 const UTF8_DECODER_FATAL = new TextDecoder("utf-8", { fatal: true });
-const UTF8_DECODER_LENIENT = new TextDecoder("utf-8", { fatal: false });
 
 function readVarint(
   buf: Uint8Array,
@@ -587,11 +587,6 @@ function resolveAntigravitySources(config?: CorpusAdapterConfig): AntigravitySou
   return specs;
 }
 
-// Keep lenient decoder referenced for diagnostic fallback utility
-export function decodeProtobufUtf8Lossy(bytes: Uint8Array): string {
-  return UTF8_DECODER_LENIENT.decode(bytes);
-}
-
 // ── Main Adapter ─────────────────────────────────────────────────────────────
 
 export class AntigravityAdapter implements CorpusAdapter {
@@ -608,16 +603,7 @@ export class AntigravityAdapter implements CorpusAdapter {
     const warnings: string[] = [];
     const specs = resolveAntigravitySources(ctx.config);
     if (specs.length === 0) {
-      return {
-        adapterId: this.id,
-        filesScanned: 0,
-        filesSkipped: 0,
-        sessionsTouched: 0,
-        segmentsEmitted: 0,
-        degradedCount: 0,
-        warnings,
-        aborted: false,
-      };
+      return emptyScanResult(this.id, warnings);
     }
 
     const workItems: Array<{

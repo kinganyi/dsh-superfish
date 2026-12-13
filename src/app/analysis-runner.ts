@@ -1,29 +1,30 @@
 /**
  * Layer 3 — 3-Stage Lock-Free `AnalysisRunner` (`src/app/analysis-runner.ts`).
  *
- * Drives real background DSH `ctx.llm.stream` execution for the three resumable
- * analysis groups (`vault_analysis`, `corpus_triage`, `corpus_distill`):
- *  - Stage 1 (sync short DB tx): reap stale orphaned `running` batches + mark current label/model.
- *  - Stage 2 (async LLM OUTSIDE SQLite): call DSH `ctx.llm.stream(...)` (wrapped in
- *    `ctx.agents.withoutInitiator`) per small chunk with per-call timeout and per-batch AbortSignal.
- *  - Stage 3 (sync short DB tx): incrementally commit chunk results (`sf_vault_doc_meta`,
- *    `sf_corpus_triage`, Ready-Only `mem_admissions`) and live progress into `sf_analysis_batches.summary_json`,
- *    then finalize `status='done'` via `reportAnalysisBatch`.
+ * Drives real background DSH `ctx.llm.stream` execution for resumable analysis groups
+ * (`vault_analysis`, `corpus_triage`, `corpus_distill`, plus Phase C `memory_consolidate`
+ * via the `AnalysisGroupHandler` strategy registry):
+ *  - Stage 1 (sync short DB tx): reap stale orphaned `running` batches + prepare optional context + mark label/model.
+ *  - Stage 2 (async LLM OUTSIDE SQLite): delegate streaming to `llm-runtime-helper.ts` (`streamLlmText`)
+ *    with per-call timeout, `withoutInitiator`, and self-healing auto-halving on `max-tokens`/truncated JSON.
+ *  - Stage 3 (sync short DB tx): incrementally commit chunk results via `handler.commitChunk` and finalize
+ *    `status='done'` via `reportAnalysisBatch`.
  *
- * Strictly read-only on `corpus.sqlite`; zero mutation of source archives.
+ * Strictly read-only on `corpus.sqlite`; zero mutation of source archives; zero lateral import of `ai-task-worker.ts`.
  */
 import type { AnalysisBatchView } from "../domain/decision-evolution.ts";
 import type { EngineForWorker } from "../domain/engine.ts";
 import { nowIso } from "../domain/ids.ts";
+import type { EffectsOutbox } from "./effects-outbox.ts";
 import {
-  createCombinedAbortSignal,
+  extractJsonObject,
+  normalizeScopeIdZh,
   resolveLlmRoute,
+  streamLlmText,
   type DshAgentDefaultModelLike,
   type DshAgentsRuntimeLike,
-  type DshFinishReasonKind,
   type DshLlmRuntimeLike,
-} from "./ai-task-worker.ts";
-import type { EffectsOutbox } from "./effects-outbox.ts";
+} from "./llm-runtime-helper.ts";
 
 export interface AnalysisRunOutcome {
   readonly batchId: string;
@@ -38,6 +39,37 @@ export interface AnalysisAbortResult {
   readonly abortedLive: boolean;
   readonly batch?: AnalysisBatchView;
   readonly message?: string;
+}
+
+export interface AnalysisChunkPrompt {
+  readonly system: string;
+  readonly prompt: string;
+  readonly maxTokens: number;
+}
+
+export interface AnalysisGroupHandler<TContext = unknown, TAcc = unknown> {
+  readonly groupKind: string;
+  readonly preferredModelKinds: readonly string[];
+  readonly defaultChunkSize: number;
+  formatItemLabel(chunk: ReadonlyArray<Record<string, unknown>>): string;
+  prepareContext?(engine: EngineForWorker, batch: AnalysisBatchView): TContext;
+  createAccumulator?(): TAcc;
+  buildPrompt(
+    chunk: ReadonlyArray<Record<string, unknown>>,
+    context: TContext,
+  ): AnalysisChunkPrompt;
+  commitChunk(params: {
+    readonly engine: EngineForWorker;
+    readonly batchId: string;
+    readonly chunk: ReadonlyArray<Record<string, unknown>>;
+    readonly parsedObj: Record<string, unknown>;
+    readonly processedCount: number;
+    readonly totalItems: number;
+    readonly currentLabel: string;
+    readonly modelUsed: string;
+    readonly acc: TAcc;
+  }): ReturnType<EngineForWorker["updateAnalysisBatchProgress"]>;
+  finalizeArgs?(acc: TAcc): Partial<Parameters<EngineForWorker["reportAnalysisBatch"]>[0]>;
 }
 
 const DEFAULT_ANALYSIS_TIMEOUT_MS = 60_000;
@@ -63,81 +95,50 @@ const CORPUS_DISTILL_SYSTEM_PROMPT =
   "必须仅输出严格 JSON（不要输出额外说明）：" +
   '{"proposals":[{"scopeId":"通用经验","kind":"rule"|"lesson"|"procedure"|"preference","title":"一句话标题","body":"具体做法、边界与依据","segmentIds":[123]}]}';
 
-function extractJsonObject(rawText: string): Record<string, unknown> | null {
-  const trimmed = rawText.trim();
-  if (!trimmed) return null;
-  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  const candidate = fenced ? fenced[1]!.trim() : trimmed;
-  try {
-    const parsed = JSON.parse(candidate) as unknown;
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch {
-    // fallback to outermost braces extraction
-  }
-  const firstBrace = candidate.indexOf("{");
-  const lastBrace = candidate.lastIndexOf("}");
-  if (firstBrace >= 0 && lastBrace > firstBrace) {
-    try {
-      const parsed = JSON.parse(candidate.slice(firstBrace, lastBrace + 1)) as unknown;
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    } catch {
-      return null;
-    }
-  }
-  return null;
+type ProposalKind = "rule" | "lesson" | "procedure" | "preference";
+
+interface NormalizedProposalBase {
+  readonly scopeId: string;
+  readonly kind: ProposalKind;
+  readonly title: string;
+  readonly body: string;
+}
+
+function normalizeProposalBase(obj: Record<string, unknown>): NormalizedProposalBase | null {
+  const title = typeof obj.title === "string" ? obj.title.trim() : "";
+  const body = typeof obj.body === "string" ? obj.body.trim() : "";
+  if (title.length < 2 || body.length < 8) return null;
+  const rawKind = typeof obj.kind === "string" ? obj.kind.trim() : "lesson";
+  const kind = (["rule", "lesson", "procedure", "preference"].includes(rawKind)
+    ? rawKind
+    : "lesson") as ProposalKind;
+  return {
+    scopeId: normalizeScopeIdZh(obj.scopeId),
+    kind,
+    title: title.slice(0, 120),
+    body: body.slice(0, 4000),
+  };
 }
 
 function sanitizeProposals(
   raw: unknown,
   fallbackSourceRefs?: readonly unknown[],
-): ReadonlyArray<{
-  readonly scopeId: string;
-  readonly kind: "rule" | "lesson" | "procedure" | "preference";
-  readonly title: string;
-  readonly body: string;
-  readonly sourceRefs?: readonly unknown[];
-}> {
+): ReadonlyArray<NormalizedProposalBase & { readonly sourceRefs?: readonly unknown[] }> {
   if (!Array.isArray(raw)) return [];
-  const out: Array<{
-    readonly scopeId: string;
-    readonly kind: "rule" | "lesson" | "procedure" | "preference";
-    readonly title: string;
-    readonly body: string;
-    readonly sourceRefs?: readonly unknown[];
-  }> = [];
+  const out: Array<NormalizedProposalBase & { readonly sourceRefs?: readonly unknown[] }> = [];
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
-    const obj = item as Record<string, unknown>;
-    const title = typeof obj.title === "string" ? obj.title.trim() : "";
-    const body = typeof obj.body === "string" ? obj.body.trim() : "";
-    if (title.length < 2 || body.length < 8) continue;
-    const rawKind = typeof obj.kind === "string" ? obj.kind.trim() : "lesson";
-    const kind = (["rule", "lesson", "procedure", "preference"].includes(rawKind)
-      ? rawKind
-      : "lesson") as "rule" | "lesson" | "procedure" | "preference";
-    const rawScope = typeof obj.scopeId === "string" ? obj.scopeId.trim() : "";
-    const scopeId =
-      !rawScope || /^(general|default|global|all)$/i.test(rawScope) ? "通用经验" : rawScope;
+    const base = normalizeProposalBase(item as Record<string, unknown>);
+    if (!base) continue;
     out.push({
-      scopeId,
-      kind,
-      title: title.slice(0, 120),
-      body: body.slice(0, 4000),
+      ...base,
       ...(fallbackSourceRefs && fallbackSourceRefs.length > 0 ? { sourceRefs: fallbackSourceRefs } : {}),
     });
   }
   return out;
 }
 
-interface CorpusDistillProposal {
-  readonly scopeId: string;
-  readonly kind: "rule" | "lesson" | "procedure" | "preference";
-  readonly title: string;
-  readonly body: string;
+interface CorpusDistillProposal extends NormalizedProposalBase {
   readonly segmentIds: readonly number[];
   readonly sourceRefs: ReadonlyArray<{
     readonly kind: "corpus_segment";
@@ -187,9 +188,8 @@ function sanitizeDistillProposals(
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const obj = item as Record<string, unknown>;
-    const title = typeof obj.title === "string" ? obj.title.trim() : "";
-    const body = typeof obj.body === "string" ? obj.body.trim() : "";
-    if (title.length < 2 || body.length < 8) continue;
+    const base = normalizeProposalBase(obj);
+    if (!base) continue;
 
     const rawSegIds: unknown[] = Array.isArray(obj.segmentIds)
       ? obj.segmentIds
@@ -207,13 +207,6 @@ function sanitizeDistillProposals(
     // Strict provenance guard: reject proposals without any real in-chunk `segmentId`!
     if (validSegIds.length === 0) continue;
 
-    const rawKind = typeof obj.kind === "string" ? obj.kind.trim() : "lesson";
-    const kind = (["rule", "lesson", "procedure", "preference"].includes(rawKind)
-      ? rawKind
-      : "lesson") as "rule" | "lesson" | "procedure" | "preference";
-    const rawScope = typeof obj.scopeId === "string" ? obj.scopeId.trim() : "";
-    const scopeId =
-      !rawScope || /^(general|default|global|all)$/i.test(rawScope) ? "通用经验" : rawScope;
     const sourceRefs = validSegIds.map((segId) => {
       const info = chunkBySegId.get(segId)!;
       return {
@@ -223,10 +216,7 @@ function sanitizeDistillProposals(
       };
     });
     out.push({
-      scopeId,
-      kind,
-      title: title.slice(0, 120),
-      body: body.slice(0, 4000),
+      ...base,
       segmentIds: validSegIds,
       sourceRefs,
     });
@@ -243,23 +233,193 @@ function chunkArray<T>(items: readonly T[], size: number): T[][] {
   return chunks;
 }
 
-function itemDisplayLabel(
-  groupKind: AnalysisBatchView["groupKind"],
-  chunk: ReadonlyArray<Record<string, unknown>>,
-): string {
+function formatCorpusItemLabel(chunk: ReadonlyArray<Record<string, unknown>>): string {
   const first = chunk[0];
   if (!first) return "正在准备分析样本…";
-  if (groupKind === "vault_analysis") {
-    const rel = typeof first.relPath === "string" && first.relPath.trim() ? first.relPath.trim() : "";
-    const title = typeof first.title === "string" && first.title.trim() ? first.title.trim() : "";
-    const head = rel || title || String(first.docId ?? "文档");
-    return chunk.length > 1 ? `${head} 等 ${chunk.length} 篇文档` : head;
-  }
   const segId = first.segmentId !== undefined ? `#${String(first.segmentId)}` : "语料段";
   const excerpt = typeof first.excerpt === "string" ? first.excerpt.replace(/\s+/g, " ").trim().slice(0, 32) : "";
   const prefix = excerpt ? `${segId}「${excerpt}${excerpt.length >= 32 ? "…" : ""}」` : segId;
   return chunk.length > 1 ? `${prefix} 等 ${chunk.length} 段语料` : prefix;
 }
+
+function normalizeClassifications(
+  raw: unknown,
+  chunk: ReadonlyArray<Record<string, unknown>>,
+): ReadonlyArray<{ readonly docId: string; readonly category: string; readonly summary: string }> {
+  const validDocIds = new Set(chunk.map((it) => String(it.docId ?? "")).filter(Boolean));
+  const byDocId = new Map<string, { readonly docId: string; readonly category: string; readonly summary: string }>();
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      const docId = typeof obj.docId === "string" ? obj.docId.trim() : "";
+      if (!docId || !validDocIds.has(docId)) continue;
+      const category = typeof obj.category === "string" && obj.category.trim() ? obj.category.trim().slice(0, 40) : "未分类";
+      const summary = typeof obj.summary === "string" ? obj.summary.trim().slice(0, 260) : "";
+      byDocId.set(docId, { docId, category, summary });
+    }
+  }
+  // Ensure every doc in chunk gets a meta entry so cursor/resumption never stalls on an omitted doc
+  for (const it of chunk) {
+    const docId = String(it.docId ?? "");
+    if (docId && !byDocId.has(docId)) {
+      byDocId.set(docId, {
+        docId,
+        category: "未分类",
+        summary: typeof it.title === "string" ? it.title.slice(0, 120) : "",
+      });
+    }
+  }
+  return [...byDocId.values()];
+}
+
+function normalizeTriageVerdicts(
+  raw: unknown,
+  chunk: ReadonlyArray<Record<string, unknown>>,
+): ReadonlyArray<{
+  readonly segmentId: number;
+  readonly verdict: "high_value" | "junk" | "skip";
+  readonly reason: string;
+}> {
+  const validSegIds = new Set(chunk.map((it) => Number(it.segmentId)).filter((n) => Number.isFinite(n)));
+  const bySegId = new Map<
+    number,
+    { readonly segmentId: number; readonly verdict: "high_value" | "junk" | "skip"; readonly reason: string }
+  >();
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      const segId = Number(obj.segmentId);
+      if (!Number.isFinite(segId) || !validSegIds.has(segId)) continue;
+      const rawVerdict = typeof obj.verdict === "string" ? obj.verdict.trim() : "skip";
+      const verdict = (rawVerdict === "high_value" || rawVerdict === "junk" ? rawVerdict : "skip") as
+        | "high_value"
+        | "junk"
+        | "skip";
+      const reason = typeof obj.reason === "string" ? obj.reason.trim().slice(0, 200) : "";
+      bySegId.set(segId, { segmentId: Math.floor(segId), verdict, reason });
+    }
+  }
+  for (const it of chunk) {
+    const segId = Number(it.segmentId);
+    if (Number.isFinite(segId) && !bySegId.has(segId)) {
+      bySegId.set(segId, { segmentId: Math.floor(segId), verdict: "skip", reason: "模型未返回明确判定，默认跳过" });
+    }
+  }
+  return [...bySegId.values()];
+}
+
+const VAULT_ANALYSIS_HANDLER: AnalysisGroupHandler<void, void> = {
+  groupKind: "vault_analysis",
+  preferredModelKinds: ["distill", "extract", "review"],
+  defaultChunkSize: 2,
+  formatItemLabel(chunk) {
+    const first = chunk[0];
+    if (!first) return "正在准备分析样本…";
+    const rel = typeof first.relPath === "string" && first.relPath.trim() ? first.relPath.trim() : "";
+    const title = typeof first.title === "string" && first.title.trim() ? first.title.trim() : "";
+    const head = rel || title || String(first.docId ?? "文档");
+    return chunk.length > 1 ? `${head} 等 ${chunk.length} 篇文档` : head;
+  },
+  buildPrompt(chunk) {
+    const docsPayload = chunk.map((it) => ({
+      docId: String(it.docId ?? ""),
+      relPath: String(it.relPath ?? ""),
+      title: String(it.title ?? ""),
+      excerpt: String(it.excerpt ?? "").slice(0, 1100),
+    }));
+    return {
+      system: VAULT_SYSTEM_PROMPT,
+      prompt: `请分析以下 ${docsPayload.length} 篇个人知识库文档，严格按 JSON 格式返回每篇的 docId/category/summary 及可选高价值 proposals：\n${JSON.stringify(docsPayload, null, 2)}`,
+      maxTokens: 4096,
+    };
+  },
+  commitChunk({ engine, batchId, chunk, parsedObj, processedCount, totalItems, currentLabel, modelUsed }) {
+    const classifications = normalizeClassifications(parsedObj.classifications, chunk);
+    const chunkDocRefs = chunk
+      .map((it) => String(it.docId ?? "").trim())
+      .filter(Boolean)
+      .map((docId) => ({ kind: "vault_doc" as const, id: docId }));
+    const proposals = sanitizeProposals(parsedObj.proposals, chunkDocRefs);
+    return engine.updateAnalysisBatchProgress(batchId, {
+      processedCount,
+      phase: processedCount >= totalItems ? "reporting" : "running_llm",
+      currentLabel: processedCount >= totalItems ? "正在汇总批次结果…" : currentLabel,
+      modelUsed,
+      classifications,
+      proposals,
+    });
+  },
+};
+
+const CORPUS_TRIAGE_HANDLER: AnalysisGroupHandler<void, void> = {
+  groupKind: "corpus_triage",
+  preferredModelKinds: ["extract", "review"],
+  defaultChunkSize: 6,
+  formatItemLabel: formatCorpusItemLabel,
+  buildPrompt(chunk) {
+    const segsPayload = chunk.map((it) => ({
+      segmentId: Number(it.segmentId),
+      role: String(it.role ?? ""),
+      occurredAt: String(it.occurredAt ?? ""),
+      excerpt: String(it.excerpt ?? "").slice(0, 360),
+    }));
+    return {
+      system: CORPUS_TRIAGE_SYSTEM_PROMPT,
+      prompt: `请对以下 ${segsPayload.length} 条历史对话片段执行一阶粗筛，严格按 JSON 格式为每条 segmentId 输出 verdict (high_value|junk|skip) 与 25 字以内中文 reason：\n${JSON.stringify(segsPayload, null, 2)}`,
+      maxTokens: 4096,
+    };
+  },
+  commitChunk({ engine, batchId, chunk, parsedObj, processedCount, totalItems, currentLabel, modelUsed }) {
+    const triageVerdicts = normalizeTriageVerdicts(parsedObj.triageVerdicts, chunk);
+    return engine.updateAnalysisBatchProgress(batchId, {
+      processedCount,
+      phase: processedCount >= totalItems ? "reporting" : "running_llm",
+      currentLabel: processedCount >= totalItems ? "正在汇总批次结果…" : currentLabel,
+      modelUsed,
+      triageVerdicts,
+    });
+  },
+};
+
+const CORPUS_DISTILL_HANDLER: AnalysisGroupHandler<void, CorpusDistillProposal[]> = {
+  groupKind: "corpus_distill",
+  preferredModelKinds: ["distill", "extract", "review"],
+  defaultChunkSize: 4,
+  formatItemLabel: formatCorpusItemLabel,
+  createAccumulator: () => [],
+  buildPrompt(chunk) {
+    const distillPayload = chunk.map((it) => ({
+      segmentId: Number(it.segmentId),
+      host: String(it.host ?? ""),
+      sessionId: String(it.sessionId ?? ""),
+      loc: String(it.loc ?? ""),
+      role: String(it.role ?? ""),
+      occurredAt: String(it.occurredAt ?? ""),
+      triageReason: String(it.triageReason ?? ""),
+      excerpt: String(it.text ?? it.excerpt ?? "").slice(0, 1000),
+    }));
+    return {
+      system: CORPUS_DISTILL_SYSTEM_PROMPT,
+      prompt: `请对以下 ${distillPayload.length} 条高价值历史对话片段进行二阶深炼，提炼真正可复用的候选经验提案（每条必须附带 segmentIds 数组引用真实输入 segmentId）：\n${JSON.stringify(distillPayload, null, 2)}`,
+      maxTokens: 4096,
+    };
+  },
+  commitChunk({ engine, batchId, chunk, parsedObj, processedCount, totalItems, currentLabel, modelUsed, acc }) {
+    const validatedDistill = sanitizeDistillProposals(parsedObj.proposals, chunk);
+    acc.push(...validatedDistill);
+    return engine.updateAnalysisBatchProgress(batchId, {
+      processedCount,
+      phase: processedCount >= totalItems ? "reporting" : "running_llm",
+      currentLabel: processedCount >= totalItems ? "正在汇总批次结果…" : currentLabel,
+      modelUsed,
+    });
+  },
+  finalizeArgs(acc) {
+    return acc.length > 0 ? { proposals: acc } : {};
+  },
+};
 
 export class AnalysisRunner {
   private readonly engine: EngineForWorker;
@@ -269,6 +429,7 @@ export class AnalysisRunner {
   private readonly outbox: EffectsOutbox;
   private readonly streamTimeoutMs: number;
   private readonly staleMs: number;
+  private readonly handlers = new Map<string, AnalysisGroupHandler<unknown, unknown>>();
   private readonly activeRuns = new Map<
     string,
     { readonly controller: AbortController; readonly promise: Promise<AnalysisRunOutcome> }
@@ -283,6 +444,7 @@ export class AnalysisRunner {
     readonly outbox: EffectsOutbox;
     readonly streamTimeoutMs?: number;
     readonly staleMs?: number;
+    readonly handlers?: readonly AnalysisGroupHandler<unknown, unknown>[];
   }) {
     this.engine = deps.engine;
     this.llm = deps.llm;
@@ -297,6 +459,27 @@ export class AnalysisRunner {
       typeof deps.staleMs === "number" && Number.isFinite(deps.staleMs) && deps.staleMs > 0
         ? deps.staleMs
         : STALE_RUNNING_MS;
+
+    // Built-in strategy table (Phase C `memory_consolidate` plugs in via `registerHandler` or `deps.handlers`)
+    this.registerHandler(VAULT_ANALYSIS_HANDLER as AnalysisGroupHandler<unknown, unknown>);
+    this.registerHandler(CORPUS_TRIAGE_HANDLER as AnalysisGroupHandler<unknown, unknown>);
+    this.registerHandler(CORPUS_DISTILL_HANDLER as AnalysisGroupHandler<unknown, unknown>);
+    if (deps.handlers) {
+      for (const h of deps.handlers) {
+        this.registerHandler(h);
+      }
+    }
+  }
+
+  registerHandler(handler: AnalysisGroupHandler<unknown, unknown>): void {
+    this.handlers.set(handler.groupKind, handler);
+  }
+
+  private resolveHandler(groupKind: string): AnalysisGroupHandler<unknown, unknown> {
+    return (
+      this.handlers.get(groupKind)
+      ?? (CORPUS_DISTILL_HANDLER as AnalysisGroupHandler<unknown, unknown>)
+    );
   }
 
   getActiveBatchIds(): ReadonlySet<string> {
@@ -426,94 +609,6 @@ export class AnalysisRunner {
     this.activeRuns.clear();
   }
 
-  private async streamOnce(params: {
-    readonly provider: string;
-    readonly model: string;
-    readonly system: string;
-    readonly prompt: string;
-    readonly signal: AbortSignal;
-    readonly maxTokens: number;
-  }): Promise<{
-    readonly ok: boolean;
-    readonly text: string;
-    readonly finishKind: DshFinishReasonKind;
-    readonly errorMsg?: string;
-  }> {
-    const { signal: combinedSignal, cleanup } = createCombinedAbortSignal(params.signal, this.streamTimeoutMs);
-    const runStream = async (): Promise<{
-      readonly ok: boolean;
-      readonly text: string;
-      readonly finishKind: DshFinishReasonKind;
-      readonly errorMsg?: string;
-    }> => {
-      let collected = "";
-      let finishKind: DshFinishReasonKind = "stop";
-      let errorMsg: string | undefined;
-
-      const iterable = this.llm!.stream!({
-        provider: params.provider,
-        model: params.model,
-        system: params.system,
-        messages: [
-          {
-            role: "user",
-            content: [{ type: "text", text: params.prompt }],
-          },
-        ],
-        signal: combinedSignal,
-        maxTokens: params.maxTokens,
-      });
-
-      for await (const chunk of iterable) {
-        if (chunk.type === "text-delta" || chunk.type === "text" || chunk.type === "delta") {
-          collected += chunk.delta ?? chunk.text ?? "";
-        } else if (chunk.type === "finish") {
-          finishKind = chunk.reason?.kind ?? "stop";
-          if (finishKind === "error") {
-            errorMsg =
-              chunk.reason?.failure?.message
-              ?? chunk.reason?.message
-              ?? chunk.error?.message
-              ?? "模型返回错误终止";
-          }
-        } else if (chunk.type === "error") {
-          finishKind = "error";
-          errorMsg = chunk.error?.message ?? "模型流式响应异常";
-        }
-      }
-      return {
-        ok: finishKind === "stop" || finishKind === "tool-calls",
-        text: collected,
-        finishKind,
-        errorMsg,
-      };
-    };
-
-    try {
-      const withoutInitiator =
-        typeof this.agents?.withoutInitiator === "function"
-          ? this.agents.withoutInitiator.bind(this.agents)
-          : typeof this.llm?.withoutInitiator === "function"
-            ? this.llm.withoutInitiator.bind(this.llm)
-            : null;
-      return withoutInitiator ? await withoutInitiator(runStream) : await runStream();
-    } catch (err) {
-      const timedOut = combinedSignal.aborted && !params.signal.aborted;
-      return {
-        ok: false,
-        text: "",
-        finishKind: params.signal.aborted ? "aborted" : "error",
-        errorMsg: timedOut
-          ? `模型调用超时（>${Math.round(this.streamTimeoutMs / 1000)} 秒）`
-          : err instanceof Error
-            ? err.message
-            : String(err),
-      };
-    } finally {
-      cleanup();
-    }
-  }
-
   private async executeBatchInternal(
     batch: AnalysisBatchView,
     items: ReadonlyArray<Record<string, unknown>>,
@@ -538,13 +633,16 @@ export class AnalysisRunner {
       return { batchId, status: "failed", processedCount: 0, modelUsed: "", errorMessage: msg };
     }
 
-    const preferredKinds =
-      batch.groupKind === "corpus_triage" ? ["extract", "review"] : ["distill", "extract", "review"];
+    const handler = this.resolveHandler(batch.groupKind);
+    // Stage 1 optional cognitive context prefetch BEFORE leaving SQLite (Phase C slot)
+    const context = handler.prepareContext ? handler.prepareContext(this.engine, batch) : undefined;
+    const acc = handler.createAccumulator ? handler.createAccumulator() : undefined;
+
     const route = await resolveLlmRoute({
       engine: this.engine,
       llm: this.llm,
       agentDefaultModel: this.agentDefaultModel,
-      preferredKinds,
+      preferredKinds: handler.preferredModelKinds,
     });
     if (this.disposed || controller.signal.aborted) {
       const msg = this.disposed ? "插件已卸载，分析批次已中止" : "已由用户手动中止";
@@ -559,11 +657,8 @@ export class AnalysisRunner {
 
     const modelUsed = `${route.provider}/${route.model}`;
     const startedAt = batch.startedAt ?? nowIso();
-    const chunkSize =
-      batch.groupKind === "vault_analysis" ? 2 : batch.groupKind === "corpus_triage" ? 6 : 4;
-    const queue = chunkArray(items, chunkSize);
+    const queue = chunkArray(items, handler.defaultChunkSize);
     let processedCount = 0;
-    const collectedDistillProposals: CorpusDistillProposal[] = [];
 
     while (queue.length > 0) {
       const chunk = queue.shift()!;
@@ -573,7 +668,7 @@ export class AnalysisRunner {
         return { batchId, status: "aborted", processedCount, modelUsed, errorMessage: msg };
       }
 
-      const currentLabel = itemDisplayLabel(batch.groupKind, chunk);
+      const currentLabel = handler.formatItemLabel(chunk);
       // Stage 1: short sync progress update BEFORE leaving SQLite
       const progStart = this.engine.updateAnalysisBatchProgress(batchId, {
         processedCount,
@@ -597,15 +692,21 @@ export class AnalysisRunner {
       }
 
       // Stage 2: async LLM streaming OUTSIDE SQLite
-      const { system, prompt, maxTokens } = buildChunkPrompt(batch.groupKind, chunk);
-      const streamRes = await this.streamOnce({
-        provider: route.provider,
-        model: route.model,
-        system,
-        prompt,
-        signal: controller.signal,
-        maxTokens,
-      });
+      const { system, prompt, maxTokens } = handler.buildPrompt(chunk, context);
+      const streamRes = await streamLlmText(
+        { llm: this.llm, agents: this.agents },
+        {
+          provider: route.provider,
+          model: route.model,
+          system,
+          prompt,
+          signal: controller.signal,
+          timeoutMs: this.streamTimeoutMs,
+          maxTokens,
+          defaultFinishErrorMsg: "模型返回错误终止",
+          defaultStreamErrorMsg: "模型流式响应异常",
+        },
+      );
 
       if (this.disposed || controller.signal.aborted || streamRes.finishKind === "aborted") {
         const msg = this.disposed ? "插件已卸载，分析批次已中止" : "已由用户手动中止";
@@ -648,10 +749,12 @@ export class AnalysisRunner {
           if (!this.disposed) this.engine.failAnalysisBatch(batchId, msg, processedCount, "aborted");
           return { batchId, status: "aborted", processedCount, modelUsed, errorMessage: msg };
         }
-        const errText =
-          hitMaxTokens
-            ? `单条样本模型输出仍达上限（${modelUsed}，maxTokens=${maxTokens}），建议在「设置 → 模型与预算」为该用途切换非长思考快速模型`
-            : `模型调用失败（${modelUsed}）：${streamRes.errorMsg ?? streamRes.finishKind}`;
+        const errDetail = streamRes.timedOut
+          ? `模型调用超时（>${Math.round(this.streamTimeoutMs / 1000)} 秒）`
+          : (streamRes.errorMsg ?? streamRes.finishKind);
+        const errText = hitMaxTokens
+          ? `单条样本模型输出仍达上限（${modelUsed}，maxTokens=${maxTokens}），建议在「设置 → 模型与预算」为该用途切换非长思考快速模型`
+          : `模型调用失败（${modelUsed}）：${errDetail}`;
         this.engine.failAnalysisBatch(batchId, errText, processedCount, "failed");
         return { batchId, status: "failed", processedCount, modelUsed, errorMessage: errText };
       }
@@ -675,75 +778,28 @@ export class AnalysisRunner {
       }
 
       processedCount += chunk.length;
-      if (batch.groupKind === "vault_analysis") {
-        const classifications = normalizeClassifications(parsedObj.classifications, chunk);
-        const chunkDocRefs = chunk
-          .map((it) => String(it.docId ?? "").trim())
-          .filter(Boolean)
-          .map((docId) => ({ kind: "vault_doc" as const, id: docId }));
-        const proposals = sanitizeProposals(parsedObj.proposals, chunkDocRefs);
-        const progRes = this.engine.updateAnalysisBatchProgress(batchId, {
+      const progRes = handler.commitChunk({
+        engine: this.engine,
+        batchId,
+        chunk,
+        parsedObj,
+        processedCount,
+        totalItems: items.length,
+        currentLabel,
+        modelUsed,
+        acc,
+      });
+      if (progRes.ok && progRes.data.status !== "running") {
+        return {
+          batchId,
+          status: progRes.data.phase === "aborted" ? "aborted" : "failed",
           processedCount,
-          phase: processedCount >= items.length ? "reporting" : "running_llm",
-          currentLabel: processedCount >= items.length ? "正在汇总批次结果…" : currentLabel,
           modelUsed,
-          classifications,
-          proposals,
-        });
-        if (progRes.ok && progRes.data.status !== "running") {
-          return {
-            batchId,
-            status: progRes.data.phase === "aborted" ? "aborted" : "failed",
-            processedCount,
-            modelUsed,
-            errorMessage: progRes.data.errorMessage ?? "分析批次已被中止",
-          };
-        }
-        if (progRes.ok && progRes.effects.length > 0 && !this.disposed) {
-          await this.outbox.flush(progRes.effects);
-        }
-      } else if (batch.groupKind === "corpus_triage") {
-        const triageVerdicts = normalizeTriageVerdicts(parsedObj.triageVerdicts, chunk);
-        const progRes = this.engine.updateAnalysisBatchProgress(batchId, {
-          processedCount,
-          phase: processedCount >= items.length ? "reporting" : "running_llm",
-          currentLabel: processedCount >= items.length ? "正在汇总批次结果…" : currentLabel,
-          modelUsed,
-          triageVerdicts,
-        });
-        if (progRes.ok && progRes.data.status !== "running") {
-          return {
-            batchId,
-            status: progRes.data.phase === "aborted" ? "aborted" : "failed",
-            processedCount,
-            modelUsed,
-            errorMessage: progRes.data.errorMessage ?? "分析批次已被中止",
-          };
-        }
-        if (progRes.ok && progRes.effects.length > 0 && !this.disposed) {
-          await this.outbox.flush(progRes.effects);
-        }
-      } else {
-        const validatedDistill = sanitizeDistillProposals(parsedObj.proposals, chunk);
-        collectedDistillProposals.push(...validatedDistill);
-        const progRes = this.engine.updateAnalysisBatchProgress(batchId, {
-          processedCount,
-          phase: processedCount >= items.length ? "reporting" : "running_llm",
-          currentLabel: processedCount >= items.length ? "正在汇总批次结果…" : currentLabel,
-          modelUsed,
-        });
-        if (progRes.ok && progRes.data.status !== "running") {
-          return {
-            batchId,
-            status: progRes.data.phase === "aborted" ? "aborted" : "failed",
-            processedCount,
-            modelUsed,
-            errorMessage: progRes.data.errorMessage ?? "分析批次已被中止",
-          };
-        }
-        if (progRes.ok && progRes.effects.length > 0 && !this.disposed) {
-          await this.outbox.flush(progRes.effects);
-        }
+          errorMessage: progRes.data.errorMessage ?? "分析批次已被中止",
+        };
+      }
+      if (progRes.ok && progRes.effects.length > 0 && !this.disposed) {
+        await this.outbox.flush(progRes.effects);
       }
     }
 
@@ -755,9 +811,10 @@ export class AnalysisRunner {
     }
 
     // Finalize batch status -> 'done' and emit `analysis.batch_reported` event
+    const extraFinalize = handler.finalizeArgs ? handler.finalizeArgs(acc) : {};
     const finalized = this.engine.reportAnalysisBatch({
       batchId,
-      ...(collectedDistillProposals.length > 0 ? { proposals: collectedDistillProposals } : {}),
+      ...extraFinalize,
       actorId: `analysis-runner:${modelUsed}`,
     });
     if (!finalized.ok) {
@@ -778,119 +835,4 @@ export class AnalysisRunner {
     }
     return { batchId, status: "done", processedCount, modelUsed, errorMessage: null };
   }
-}
-
-function buildChunkPrompt(
-  groupKind: AnalysisBatchView["groupKind"],
-  chunk: ReadonlyArray<Record<string, unknown>>,
-): { readonly system: string; readonly prompt: string; readonly maxTokens: number } {
-  if (groupKind === "vault_analysis") {
-    const docsPayload = chunk.map((it) => ({
-      docId: String(it.docId ?? ""),
-      relPath: String(it.relPath ?? ""),
-      title: String(it.title ?? ""),
-      excerpt: String(it.excerpt ?? "").slice(0, 1100),
-    }));
-    return {
-      system: VAULT_SYSTEM_PROMPT,
-      prompt: `请分析以下 ${docsPayload.length} 篇个人知识库文档，严格按 JSON 格式返回每篇的 docId/category/summary 及可选高价值 proposals：\n${JSON.stringify(docsPayload, null, 2)}`,
-      maxTokens: 4096,
-    };
-  }
-  if (groupKind === "corpus_triage") {
-    const segsPayload = chunk.map((it) => ({
-      segmentId: Number(it.segmentId),
-      role: String(it.role ?? ""),
-      occurredAt: String(it.occurredAt ?? ""),
-      excerpt: String(it.excerpt ?? "").slice(0, 360),
-    }));
-    return {
-      system: CORPUS_TRIAGE_SYSTEM_PROMPT,
-      prompt: `请对以下 ${segsPayload.length} 条历史对话片段执行一阶粗筛，严格按 JSON 格式为每条 segmentId 输出 verdict (high_value|junk|skip) 与 25 字以内中文 reason：\n${JSON.stringify(segsPayload, null, 2)}`,
-      maxTokens: 4096,
-    };
-  }
-  const distillPayload = chunk.map((it) => ({
-    segmentId: Number(it.segmentId),
-    host: String(it.host ?? ""),
-    sessionId: String(it.sessionId ?? ""),
-    loc: String(it.loc ?? ""),
-    role: String(it.role ?? ""),
-    occurredAt: String(it.occurredAt ?? ""),
-    triageReason: String(it.triageReason ?? ""),
-    excerpt: String(it.text ?? it.excerpt ?? "").slice(0, 1000),
-  }));
-  return {
-    system: CORPUS_DISTILL_SYSTEM_PROMPT,
-    prompt: `请对以下 ${distillPayload.length} 条高价值历史对话片段进行二阶深炼，提炼真正可复用的候选经验提案（每条必须附带 segmentIds 数组引用真实输入 segmentId）：\n${JSON.stringify(distillPayload, null, 2)}`,
-    maxTokens: 4096,
-  };
-}
-
-function normalizeClassifications(
-  raw: unknown,
-  chunk: ReadonlyArray<Record<string, unknown>>,
-): ReadonlyArray<{ readonly docId: string; readonly category: string; readonly summary: string }> {
-  const validDocIds = new Set(chunk.map((it) => String(it.docId ?? "")).filter(Boolean));
-  const byDocId = new Map<string, { readonly docId: string; readonly category: string; readonly summary: string }>();
-  if (Array.isArray(raw)) {
-    for (const item of raw) {
-      if (!item || typeof item !== "object") continue;
-      const obj = item as Record<string, unknown>;
-      const docId = typeof obj.docId === "string" ? obj.docId.trim() : "";
-      if (!docId || !validDocIds.has(docId)) continue;
-      const category = typeof obj.category === "string" && obj.category.trim() ? obj.category.trim().slice(0, 40) : "未分类";
-      const summary = typeof obj.summary === "string" ? obj.summary.trim().slice(0, 260) : "";
-      byDocId.set(docId, { docId, category, summary });
-    }
-  }
-  // Ensure every doc in chunk gets a meta entry so cursor/resumption never stalls on an omitted doc
-  for (const it of chunk) {
-    const docId = String(it.docId ?? "");
-    if (docId && !byDocId.has(docId)) {
-      byDocId.set(docId, {
-        docId,
-        category: "未分类",
-        summary: typeof it.title === "string" ? it.title.slice(0, 120) : "",
-      });
-    }
-  }
-  return [...byDocId.values()];
-}
-
-function normalizeTriageVerdicts(
-  raw: unknown,
-  chunk: ReadonlyArray<Record<string, unknown>>,
-): ReadonlyArray<{
-  readonly segmentId: number;
-  readonly verdict: "high_value" | "junk" | "skip";
-  readonly reason: string;
-}> {
-  const validSegIds = new Set(chunk.map((it) => Number(it.segmentId)).filter((n) => Number.isFinite(n)));
-  const bySegId = new Map<
-    number,
-    { readonly segmentId: number; readonly verdict: "high_value" | "junk" | "skip"; readonly reason: string }
-  >();
-  if (Array.isArray(raw)) {
-    for (const item of raw) {
-      if (!item || typeof item !== "object") continue;
-      const obj = item as Record<string, unknown>;
-      const segId = Number(obj.segmentId);
-      if (!Number.isFinite(segId) || !validSegIds.has(segId)) continue;
-      const rawVerdict = typeof obj.verdict === "string" ? obj.verdict.trim() : "skip";
-      const verdict = (rawVerdict === "high_value" || rawVerdict === "junk" ? rawVerdict : "skip") as
-        | "high_value"
-        | "junk"
-        | "skip";
-      const reason = typeof obj.reason === "string" ? obj.reason.trim().slice(0, 200) : "";
-      bySegId.set(segId, { segmentId: Math.floor(segId), verdict, reason });
-    }
-  }
-  for (const it of chunk) {
-    const segId = Number(it.segmentId);
-    if (Number.isFinite(segId) && !bySegId.has(segId)) {
-      bySegId.set(segId, { segmentId: Math.floor(segId), verdict: "skip", reason: "模型未返回明确判定，默认跳过" });
-    }
-  }
-  return [...bySegId.values()];
 }

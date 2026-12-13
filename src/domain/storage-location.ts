@@ -4,6 +4,13 @@
  *
  * Pure domain layer: zero `node:*` / SQLite / HTTP / host imports, zero hardcoded drive paths.
  */
+import {
+  hasPathTraversal,
+  isAbsolutePathString,
+  isSameOrSubPathKey,
+  WIN_DRIVE_PATH_RE,
+  WIN_UNC_PREFIX_RE,
+} from "./path-utils.ts";
 
 export type ManagedStorageKind = "corpus" | "vault";
 
@@ -119,9 +126,6 @@ export interface RelocationPathValidationResult {
   readonly issues: readonly string[];
 }
 
-const WIN_DRIVE_RE = /^([A-Za-z]):[\\/]/;
-const UNC_PREFIX_RE = /^\/\/[^/]+\/[^/]+/;
-
 const PROTECTED_POSIX_ROOTS = new Set([
   "/",
   "/etc",
@@ -146,12 +150,6 @@ const PROTECTED_WIN_SUBDIRS = new Set([
   "system volume information",
 ]);
 
-function isAbsolutePathString(raw: string): boolean {
-  if (raw.startsWith("/") || WIN_DRIVE_RE.test(raw)) return true;
-  if (raw.startsWith("\\\\") && /^\\\\[^\\]+\\[^\\]+/.test(raw)) return true;
-  return false;
-}
-
 function normalizeForCompare(raw: string): {
   readonly normalized: string;
   readonly compareKey: string;
@@ -161,7 +159,7 @@ function normalizeForCompare(raw: string): {
 } {
   const trimmed = raw.trim();
   const isUnc = trimmed.startsWith("\\\\") || trimmed.startsWith("//");
-  const isDrive = WIN_DRIVE_RE.test(trimmed);
+  const isDrive = WIN_DRIVE_PATH_RE.test(trimmed);
   const isWindows = isDrive || isUnc;
 
   let slashPath = trimmed.replace(/\\/g, "/");
@@ -203,12 +201,6 @@ function normalizeForCompare(raw: string): {
   };
 }
 
-function isSameOrSubPath(candidateKey: string, rootKey: string): boolean {
-  if (candidateKey === rootKey) return true;
-  const prefix = rootKey.endsWith("/") ? rootKey : `${rootKey}/`;
-  return candidateKey.startsWith(prefix);
-}
-
 function checkProtectedPath(
   label: string,
   info: ReturnType<typeof normalizeForCompare>,
@@ -221,7 +213,7 @@ function checkProtectedPath(
 
   if (info.isWindows) {
     const firstSeg = (info.segments[0] ?? "").toLowerCase();
-    if (WIN_DRIVE_RE.test(info.normalized) && PROTECTED_WIN_SUBDIRS.has(firstSeg)) {
+    if (WIN_DRIVE_PATH_RE.test(info.normalized) && PROTECTED_WIN_SUBDIRS.has(firstSeg)) {
       issues.push(`${label} points inside a protected system directory (${info.normalized})`);
     }
   } else if (PROTECTED_POSIX_ROOTS.has(info.compareKey)) {
@@ -264,13 +256,10 @@ export function validateRelocationPathPair(
     issues.push("Paths must not contain NUL bytes");
   }
 
-  const hasTraversal = (p: string): boolean =>
-    p.split(/[\\/]+/).some((seg) => seg === "..");
-
-  if (rawSource.length > 0 && hasTraversal(rawSource)) {
+  if (rawSource.length > 0 && hasPathTraversal(rawSource.replace(/\0/g, ""))) {
     issues.push("sourcePath must not contain parent traversal ('..') segments");
   }
-  if (rawTarget.length > 0 && hasTraversal(rawTarget)) {
+  if (rawTarget.length > 0 && hasPathTraversal(rawTarget.replace(/\0/g, ""))) {
     issues.push("targetPath must not contain parent traversal ('..') segments");
   }
 
@@ -294,8 +283,8 @@ export function validateRelocationPathPair(
   const dst = normalizeForCompare(rawTarget);
 
   if (
-    (src.normalized.startsWith("//") && !UNC_PREFIX_RE.test(src.normalized))
-    || (dst.normalized.startsWith("//") && !UNC_PREFIX_RE.test(dst.normalized))
+    (src.normalized.startsWith("//") && !WIN_UNC_PREFIX_RE.test(src.normalized))
+    || (dst.normalized.startsWith("//") && !WIN_UNC_PREFIX_RE.test(dst.normalized))
   ) {
     issues.push("UNC path must specify both server and share");
   }
@@ -305,9 +294,9 @@ export function validateRelocationPathPair(
 
   if (src.compareKey === dst.compareKey) {
     issues.push("sourcePath and targetPath must be different directories");
-  } else if (isSameOrSubPath(dst.compareKey, src.compareKey)) {
+  } else if (isSameOrSubPathKey(dst.compareKey, src.compareKey)) {
     issues.push("targetPath cannot be inside sourcePath (would cause recursive copy)");
-  } else if (isSameOrSubPath(src.compareKey, dst.compareKey)) {
+  } else if (isSameOrSubPathKey(src.compareKey, dst.compareKey)) {
     issues.push("sourcePath cannot be inside targetPath (overlapping parent directory)");
   }
 
@@ -315,9 +304,9 @@ export function validateRelocationPathPair(
     if (typeof forbidden !== "string" || forbidden.trim().length === 0) continue;
     if (!isAbsolutePathString(forbidden.trim())) continue;
     const fInfo = normalizeForCompare(forbidden);
-    if (isSameOrSubPath(dst.compareKey, fInfo.compareKey)) {
+    if (isSameOrSubPathKey(dst.compareKey, fInfo.compareKey)) {
       issues.push(`targetPath falls inside forbidden root (${fInfo.normalized})`);
-    } else if (isSameOrSubPath(fInfo.compareKey, dst.compareKey)) {
+    } else if (isSameOrSubPathKey(fInfo.compareKey, dst.compareKey)) {
       issues.push(`targetPath encloses forbidden root (${fInfo.normalized})`);
     }
   }

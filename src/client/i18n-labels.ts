@@ -30,6 +30,17 @@ export const MEMORY_KIND_ZH: Readonly<Record<string, string>> = {
   artifact: "产物",
 };
 
+export const MEMORY_KIND_LONG_ZH: Readonly<Record<string, string>> = {
+  fact: "事实",
+  rule: "长期规则",
+  lesson: "实战教训",
+  procedure: "标准流程",
+  preference: "个人偏好",
+  episode: "片段",
+  identity: "身份",
+  artifact: "产物",
+};
+
 export const SUBJECT_KIND_ZH: Readonly<Record<string, string>> = {
   human: "人类所有者",
   principal: "授权主体",
@@ -59,13 +70,135 @@ export const DECISION_ZH: Readonly<Record<string, string>> = {
   deny: "拦截",
 };
 
+export const FUNCTION_STATUS_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "danger" | "neutral" }>
+> = {
+  published: { label: "已上线 · 可调用技能", tone: "ok" },
+  review: { label: "审阅中", tone: "warn" },
+  draft: { label: "草稿", tone: "neutral" },
+  blocked: { label: "已熔断", tone: "danger" },
+  deprecated: { label: "已弃用", tone: "neutral" },
+  retired: { label: "已退役", tone: "neutral" },
+};
+
 export const FUNCTION_STATUS_ZH: Readonly<Record<string, string>> = {
-  published: "已上线 · 可调用技能",
-  review: "审阅中",
-  draft: "草稿",
-  blocked: "已熔断",
-  deprecated: "已弃用",
-  retired: "已退役",
+  published: FUNCTION_STATUS_META.published!.label,
+  review: FUNCTION_STATUS_META.review!.label,
+  draft: FUNCTION_STATUS_META.draft!.label,
+  blocked: FUNCTION_STATUS_META.blocked!.label,
+  deprecated: FUNCTION_STATUS_META.deprecated!.label,
+  retired: FUNCTION_STATUS_META.retired!.label,
+};
+
+export const CASE_KIND_ZH: Readonly<Record<string, string>> = {
+  golden: "正例",
+  negative: "反例",
+  calibration: "定稿对照",
+  regression: "回归用例",
+};
+
+export const CASE_SOURCE_ZH: Readonly<Record<string, string>> = {
+  manual: "手动录入",
+  human_tag: "会话标注",
+  edit_diff: "改后采纳留档",
+  reject_reason: "拒绝负反馈",
+  replay: "后台回放",
+};
+
+export const RISK_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "neutral" | "warn" | "danger" }>
+> = {
+  low: { label: "低风险 · 经验/偏好", tone: "neutral" },
+  medium: { label: "中风险 · 规则/流程", tone: "warn" },
+  high: { label: "高风险 · 独立确认", tone: "danger" },
+};
+
+export const SIGNAL_KIND_LABELS: Readonly<Record<string, string>> = {
+  edit_diff: "改后定稿留档",
+  reject_reason: "拒绝负反馈",
+  snooze: "注意力降温",
+  case_tag: "对话案例标注",
+  outcome_ack: "采纳确认",
+};
+
+export const ANALYSIS_GROUP_ZH: Readonly<Record<string, string>> = {
+  vault_analysis: "知识库分析组",
+  corpus_triage: "全域语料一阶粗筛",
+  corpus_distill: "全域语料二阶深炼",
+  memory_consolidate: "记忆整理与职能打磨组",
+};
+
+export const ANALYSIS_PHASE_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "neutral" | "accent" | "warn" | "danger" | "ok" }>
+> = {
+  queued: { label: "已排队", tone: "neutral" },
+  running_llm: { label: "模型分析中", tone: "accent" },
+  reporting: { label: "汇总落库中", tone: "accent" },
+  done: { label: "已完成", tone: "ok" },
+  failed: { label: "执行失败", tone: "danger" },
+  aborted: { label: "已中止", tone: "warn" },
+};
+
+export const EXECUTOR_KIND_LABEL: Readonly<Record<string, string>> = {
+  cli_codex: "Codex 命令行",
+  cli_claude: "Claude Code 命令行",
+  cli_kimi: "Kimi 命令行",
+  cli_custom: "自定义本地命令行",
+  channel_webhook: "对外消息通道",
+};
+
+export const EXECUTOR_PROBE_STATUS_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "neutral" }>
+> = {
+  ready: { label: "已就绪", tone: "ok" },
+  unavailable: { label: "未检出/关闭", tone: "warn" },
+  unknown: { label: "尚未探测", tone: "neutral" },
+};
+
+export const EXECUTOR_CWD_POLICY_ZH: Readonly<Record<string, string>> = {
+  project_root: "跟随项目目录",
+  readonly: "只读隔离",
+  explicit: "显式指定",
+};
+
+export const TIER_ZH: Readonly<Record<string, string>> = {
+  fast: "轻量档",
+  standard: "标准档",
+  strong: "深度档",
+};
+
+export const MSG_KIND_LABEL: Readonly<
+  Record<string, { readonly label: string; readonly tone: "neutral" | "accent" | "ok" | "warn" }>
+> = {
+  broadcast: { label: "推进讨论", tone: "neutral" },
+  decision: { label: "目标拍板", tone: "accent" },
+  handoff: { label: "跨组交接", tone: "warn" },
+  status: { label: "进度同步", tone: "ok" },
+};
+
+export const HOST_SERVICE_ZH: Readonly<Record<string, string>> = {
+  agents: "智能体运行时",
+  sessions: "会话生命周期钩子",
+  sessionController: "会话调度控制器",
+  sessionPersistence: "会话持久化存储服务",
+  tools: "原生工具注册表",
+  systemPrompt: "系统提示词注入器",
+  skills: "技能动态注入目录",
+  sessionQuery: "原生会话检索服务",
+  actionCards: "对话内决策卡服务",
+  userQuestions: "执行提问拦截网关",
+  webServer: "内嵌控制台接口服务",
+  settings: "宿主配置存储服务",
+  llm: "宿主大模型推理服务",
+  agentDefaultModel: "默认模型路由服务",
+  connector: "外部渠道连接器服务",
+  timelines: "时间线任务树服务",
+};
+
+export const DB_LABEL_ZH: Readonly<Record<"control" | "memory" | "corpus", string>> = {
+  control: "控制与治理库",
+  memory: "记忆与知识库",
+  corpus: "全域语料热库",
 };
 
 export const CAPABILITY_ZH: Readonly<Record<string, string>> = {

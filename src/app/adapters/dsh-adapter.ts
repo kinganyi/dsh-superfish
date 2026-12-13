@@ -30,9 +30,12 @@ import {
 } from "../../domain/corpus-v3.ts";
 import {
   DEFAULT_BATCH_SEGMENT_LIMIT,
+  emptyScanResult,
   existingPathsOnly,
   extractErrorCode,
   normalizeTimestampIso,
+  readNonEmptyStr,
+  readNonNegInt,
   summarizeToolArgs,
   type CorpusAdapter,
   type CorpusAdapterConfig,
@@ -174,17 +177,6 @@ export interface DshLiveExtractResult {
 // ── Internal Extraction Helpers ──────────────────────────────────────────────
 
 const ANALYST_PRESET_ID = "superfish-analyst";
-
-function readNonEmptyStr(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
-}
-
-function readNonNegInt(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
-    return Math.trunc(value);
-  }
-  return null;
-}
 
 function parseSurfaceOp(raw: DshSurfaceOpLike): {
   readonly op: "append" | "replace" | "other";
@@ -870,32 +862,18 @@ export class DshBackfillAdapter implements CorpusAdapter {
   async scanIncremental(ctx: CorpusAdapterContext): Promise<CorpusAdapterScanResult> {
     const warnings: string[] = [];
     if (!this.sessionPersistence && !this.sessionQuery) {
-      return {
-        adapterId: this.id,
-        filesScanned: 0,
-        filesSkipped: 0,
-        sessionsTouched: 0,
-        segmentsEmitted: 0,
-        degradedCount: 0,
-        warnings: ["DSH persistence/sessionQuery provider not attached; backfill skipped."],
-        aborted: false,
-      };
+      return emptyScanResult(this.id, [
+        "DSH persistence/sessionQuery provider not attached; backfill skipped.",
+      ]);
     }
 
     let listed: readonly DshListedSessionLike[];
     try {
       listed = await this.listAllSessions();
     } catch (err) {
-      return {
-        adapterId: this.id,
-        filesScanned: 0,
-        filesSkipped: 0,
-        sessionsTouched: 0,
-        segmentsEmitted: 0,
-        degradedCount: 0,
-        warnings: [`DSH session list failed: ${err instanceof Error ? err.message : String(err)}`],
-        aborted: false,
-      };
+      return emptyScanResult(this.id, [
+        `DSH session list failed: ${err instanceof Error ? err.message : String(err)}`,
+      ]);
     }
 
     const headerMap = new Map<string, DshSessionHeaderLike | null>();

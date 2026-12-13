@@ -17,16 +17,8 @@ import type {
   SessionView,
 } from "../domain/projects.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
-import type { M1ProjectsStore } from "./m1-projects-store.ts";
-
-function parseJsonSafe<T>(raw: unknown, fallback: T): T {
-  if (typeof raw !== "string" || raw.length === 0) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
+import { mapRoomMessageRow, type M1ProjectsStore } from "./m1-projects-store.ts";
+import { parseJsonSafe } from "./store-helpers.ts";
 
 export function mapMembershipRow(r: Record<string, unknown>): ProjectMembershipView {
   return {
@@ -75,25 +67,6 @@ export function mapGoalProposalRow(r: Record<string, unknown>): GoalProposalView
   };
 }
 
-function mapRoomMessageRow(r: Record<string, unknown>): RoomMessageView {
-  return {
-    messageId: String(r.message_id),
-    roomId: String(r.room_id),
-    sessionUid: r.session_uid === null || r.session_uid === undefined ? null : String(r.session_uid),
-    botId: r.bot_id === null || r.bot_id === undefined ? null : String(r.bot_id),
-    botName: r.bot_name === null || r.bot_name === undefined ? null : String(r.bot_name),
-    actor: String(r.actor),
-    kind: String(r.kind) as RoomMessageView["kind"],
-    body: String(r.body),
-    refs: parseJsonSafe<string[]>(r.refs_json, []),
-    threadId: r.thread_id === null || r.thread_id === undefined ? null : String(r.thread_id),
-    hopCount: Number(r.hop_count ?? 0),
-    mentions: parseJsonSafe<string[]>(r.mentions_json, []),
-    deliveryStatus: (r.delivery_status ? String(r.delivery_status) : "recorded") as RoomMessageDeliveryStatus,
-    deliveryDetail: parseJsonSafe<Record<string, unknown>>(r.delivery_detail_json, {}),
-    createdAt: String(r.created_at),
-  };
-}
 
 export interface AssignProjectRoleStoreParams {
   readonly projectKey: string;

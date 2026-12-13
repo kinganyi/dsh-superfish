@@ -24,26 +24,19 @@ import {
   type GovernanceAction,
   type ProjectMemberRole,
 } from "../domain/project-governance.ts";
-import type {
-  DshJsonSchemaNode,
-  DshTextContentBlock,
-  DshToolDefinitionLike,
-  DshToolExecContextLike,
-} from "./steering-tools.ts";
-import { resolveTrustedToolActor, toLosslessJsonObject } from "./steering-tools.ts";
+import {
+  DEFAULT_TOOL_OUTPUT,
+  resolveTrustedToolActor,
+  toLosslessJsonObject,
+  toolErrorResponse,
+  type DshToolDefinitionLike,
+  type DshToolExecContextLike,
+} from "./tool-primitives.ts";
 
 export interface GovernanceToolsDeps {
   readonly engine: EngineForTools;
   readonly steeringDispatcher?: SteeringDispatcher;
   readonly outbox?: EffectsOutbox;
-}
-
-const OBJECT_OUTPUT_SCHEMA: DshJsonSchemaNode & { readonly type: "object" } = {
-  type: "object",
-};
-
-function renderJsonText(_args: unknown, value: unknown): DshTextContentBlock[] {
-  return [{ type: "text", text: JSON.stringify(value, null, 2) }];
 }
 
 function checkGovernancePermission(params: {
@@ -77,17 +70,12 @@ function checkGovernancePermission(params: {
     params.exec,
     params.claimedCallerBotId,
     params.toolName,
-    { sensitive: false, defaultFallback: "pm_bot" },
+    { sensitive: true, defaultFallback: "pm_bot" },
   );
   if (!actor.ok) {
     return {
       ok: false,
-      response: toLosslessJsonObject({
-        ok: false,
-        error: actor.error,
-        message: actor.message,
-        recordedBy: `tool:${params.toolName}`,
-      }),
+      response: toolErrorResponse(params.toolName, actor.error, actor.message),
     };
   }
 
@@ -161,10 +149,7 @@ function checkGovernancePermission(params: {
 export function buildGovernanceToolDefinitions(
   deps: GovernanceToolsDeps,
 ): readonly DshToolDefinitionLike[] {
-  const defaultOutput = {
-    schema: OBJECT_OUTPUT_SCHEMA,
-    render: renderJsonText,
-  };
+  const defaultOutput = DEFAULT_TOOL_OUTPUT;
 
   return [
     {

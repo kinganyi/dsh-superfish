@@ -16,11 +16,13 @@ import {
   type OverviewDto,
   type SettingsOverviewDto,
 } from "./api.ts";
+import { SuperfishBrandMark } from "./components/Icons.tsx";
 import {
   Badge,
   ErrorBanner,
   StatusDot,
 } from "./components/Primitives.tsx";
+import { isImeComposing } from "./utils/keyboard.ts";
 import {
   detectDshDarkMode,
   resolvePalette,
@@ -46,20 +48,7 @@ export const CONSOLE_TABS = [
 
 export type ConsoleTabId = (typeof CONSOLE_TABS)[number]["id"];
 
-export function SuperfishBrandMark(props: { readonly size?: number }): ReactNode {
-  const s = props.size ?? 18;
-  return (
-    <svg width={s} height={s} viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <path
-        d="M3.5 12C5.8 7.5 10.2 5.5 15 6.3C17.4 6.7 19.6 8.2 21 10.1L18.6 12L21 13.9C19.6 15.8 17.4 17.3 15 17.7C10.2 18.5 5.8 16.5 3.5 12Z"
-        stroke="currentColor"
-        strokeWidth="1.8"
-        strokeLinejoin="round"
-      />
-      <circle cx="9.2" cy="11.2" r="1.35" fill="currentColor" />
-    </svg>
-  );
-}
+export { SuperfishBrandMark };
 
 export function SuperfishMainPanel(props: {
   readonly openSession?: (sessionId: string) => void;
@@ -91,7 +80,7 @@ export function SuperfishMainPanel(props: {
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onKeyDown = (e: KeyboardEvent): void => {
-      if (e.isComposing || e.keyCode === 229) return;
+      if (isImeComposing(e)) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setSearchOpen((prev) => {
@@ -223,7 +212,7 @@ export function SuperfishMainPanel(props: {
   const palette = resolvePalette(themeMode, hostDark);
   const readyCount = overview?.counts.readyDecisions ?? 0;
   const allDbOk = Boolean(health?.ok);
-  const editionBadge = overview?.schemaEdition ?? health?.edition ?? "v2.3";
+  const editionBadge = overview?.schemaEdition ?? health?.edition ?? "v2.5";
   const hasOpenOverlay = searchOpen || provenanceTarget !== null;
 
   return (

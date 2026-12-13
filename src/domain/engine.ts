@@ -112,6 +112,7 @@ import {
   distillEditPreference,
   type AnalysisBatchProgressPatch,
   type AnalysisBatchView,
+  type AnalysisGroupKind,
   type AnalysisOverviewView,
   type DecisionProposalView,
   type EvolutionInboxView,
@@ -158,6 +159,7 @@ import type {
   VaultImportBatchView,
 } from "./vault-push.ts";
 import { resolveMemoryScope, type MemoryScopeKind } from "./memory-scope.ts";
+import { hasPathTraversal } from "./path-utils.ts";
 import { measureAll, type TimelineTaskInput } from "./timeline.ts";
 import {
   errResult,
@@ -735,7 +737,7 @@ export class SuperfishEngine {
     readonly attribution?: Partial<AttributionEnvelope>;
   }): DomainResult<ProjectRootView> {
     const actorKind: ActorKind = params.actorKind ?? "bot";
-    if (!params.path || params.path.trim().length === 0 || /(^|[\\/])\.\.([\\/]|$)|\0/.test(params.path)) {
+    if (!params.path || params.path.trim().length === 0 || hasPathTraversal(params.path)) {
       return errResult("INVALID_ROOT_PATH", "目录路径无效或包含非法穿越段");
     }
     const attr = resolveAttributionEnvelope({
@@ -1254,7 +1256,7 @@ export class SuperfishEngine {
     actorId: string,
     options?: CallAttributionOptions,
   ): DomainResult<ProjectSummaryView> {
-    if (rootPath && /(^|[\\/])\.\.([\\/]|$)|\0/.test(rootPath)) {
+    if (rootPath && hasPathTraversal(rootPath)) {
       return errResult("INVALID_ROOT_PATH", "root_path cannot contain traversal segments or null bytes");
     }
     const attr = resolveAttributionEnvelope({
@@ -1263,7 +1265,32 @@ export class SuperfishEngine {
       recordedBy: "panel:projects",
       override: options?.attribution,
     });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
     try {
+      const trimmedRoot = typeof rootPath === "string" ? rootPath.trim() : "";
+      if (trimmedRoot.length > 0) {
+        const detail = this.storage.getProjectDetail(projectKey);
+        if (!detail) return errResult("PROJECT_NOT_FOUND", `Project not found: ${projectKey}`);
+        const check = this.evaluatePolicy({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          capability: "project.root.bind",
+          scopeKind: "project",
+          scopeId: detail.project.projectId,
+          targetPath: trimmedRoot,
+          reason: "bind_project_root",
+          auditAction: "project.root.bind",
+          auditTargetKind: "project",
+          auditTargetId: detail.project.projectId,
+          attribution: attr,
+        });
+        if (!check.ok || !check.data.allowed) {
+          return errResult("POLICY_DENIED", check.ok ? check.data.reason : check.message);
+        }
+      }
       const updated = this.storage.runControlTx(() => {
         const proj = this.storage.bindProjectRoot(projectKey, rootPath);
         if (!proj) return null;
@@ -4054,7 +4081,7 @@ export class SuperfishEngine {
   }
 
   pullNextAnalysisBatch(params: {
-    readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
+    readonly groupKind: AnalysisGroupKind;
     readonly batchSize?: number;
     readonly analystSessionUid?: string | null;
     readonly order?: "newest" | "oldest";
@@ -5567,85 +5594,11 @@ export class SuperfishEngine {
 
 /**
  * Compile-time narrowed engine ports (`Pick<SuperfishEngine, ...>`).
- * `EngineForTools` physically CANNOT access Human Gates (`freezeAvoid`, `setFlagshipBot`,
- * `transferWriter`, `takeoverWriter`, `setFunctionStatus`), project root mutation, or admin settings.
+ * `EngineForTools` is derived from the single-source-of-truth `ENGINE_FOR_TOOLS_METHODS` allowlist
+ * and physically CANNOT access Human Gates (`freezeAvoid`, `setFlagshipBot`, `transferWriter`,
+ * `takeoverWriter`, `setFunctionStatus`), destructive admin mutations, or global settings.
+ * (`addProjectRoot` is exposed under 6-layer `project.root.bind` policy enforcement.)
  */
-export type EngineForTools = Pick<
-  SuperfishEngine,
-  | "getOverview"
-  | "getHealth"
-  | "getSetting"
-  | "listProjects"
-  | "getProjectDetail"
-  | "addProjectRoot"
-  | "createStream"
-  | "updateStreamWeight"
-  | "upsertKeyResult"
-  | "patrolProject"
-  | "listProjectMemberships"
-  | "findMembershipsBySessionUid"
-  | "assignProjectRole"
-  | "bindMembershipSession"
-  | "removeProjectMembership"
-  | "proposeGoalChange"
-  | "listGoalProposals"
-  | "getGoalProposal"
-  | "listQuestionTickets"
-  | "getQuestionTicket"
-  | "escalateQuestionTicket"
-  | "resolveQuestionTicket"
-  | "readDocContent"
-  | "upsertSession"
-  | "getSessionByHostId"
-  | "getSessionByUid"
-  | "listSessions"
-  | "listSessionsByBot"
-  | "listPresence"
-  | "getRoomById"
-  | "listRooms"
-  | "listRoomMessages"
-  | "getRoomSteeringHopStats"
-  | "getRoomMessage"
-  | "postRoomMessage"
-  | "upsertPresence"
-  | "listBots"
-  | "getBotDetail"
-  | "listFunctions"
-  | "getFunctionDetail"
-  | "exportFunctionPackage"
-  | "recordFunctionOutcome"
-  | "addFunctionCase"
-  | "planDelegation"
-  | "writeMemory"
-  | "listMemories"
-  | "listBotSharedMemories"
-  | "getMemoryDetail"
-  | "searchFederated"
-  | "resolveProvenance2Hop"
-  | "listVaultDocs"
-  | "getVaultDocDetail"
-  | "listVaultBrokenLinks"
-  | "ingestVaultBatch"
-  | "assembleInjectContext"
-  | "evaluatePushCandidates"
-  | "proposeEvolutionItem"
-  | "getEvolutionInbox"
-  | "recordConversationCaseTag"
-  | "getAnalysisOverview"
-  | "pullNextAnalysisBatch"
-  | "getAnalysisBatchOwner"
-  | "markSessionAnalyst"
-  | "reportAnalysisBatch"
-  | "recordToolSpoofAudit"
-  | "enqueueAttentionNotification"
-  | "listAttentionItems"
-  | "evaluatePolicy"
-  | "requestOutboundApproval"
-  | "recordCorpusAccess"
-  | "resolveProjectIdByCwd"
-  | "isAnalystSessionId"
->;
-
 export const ENGINE_FOR_TOOLS_METHODS = [
   "getOverview",
   "getHealth",
@@ -5719,7 +5672,9 @@ export const ENGINE_FOR_TOOLS_METHODS = [
   "recordCorpusAccess",
   "resolveProjectIdByCwd",
   "isAnalystSessionId",
-] as const satisfies ReadonlyArray<keyof EngineForTools>;
+] as const satisfies ReadonlyArray<keyof SuperfishEngine>;
+
+export type EngineForTools = Pick<SuperfishEngine, (typeof ENGINE_FOR_TOOLS_METHODS)[number]>;
 
 const ENGINE_FOR_TOOLS_METHOD_SET: ReadonlySet<string> = new Set(ENGINE_FOR_TOOLS_METHODS);
 

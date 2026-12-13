@@ -1,7 +1,7 @@
 /**
  * Self-contained SuperFish UI primitives (zero external DSH UI primitive package imports).
  */
-import type { ReactNode } from "react";
+import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 
 export type Tone = "neutral" | "accent" | "ok" | "warn" | "danger";
 
@@ -184,5 +184,173 @@ export function ErrorBanner(props: {
         </button>
       )}
     </div>
+  );
+}
+
+export function NoticeBanner(props: {
+  readonly message: string;
+  readonly onDismiss: () => void;
+  readonly dismissLabel?: string;
+}): ReactNode {
+  return (
+    <div
+      role="status"
+      style={{
+        padding: "8px 12px",
+        borderRadius: 8,
+        background: "var(--sf-ok-soft)",
+        border: "1px solid var(--sf-ok-border)",
+        color: "var(--sf-ok)",
+        fontSize: 12.5,
+        display: "flex",
+        justifyContent: "space-between",
+        alignItems: "center",
+        gap: 10,
+      }}
+    >
+      <span>{props.message}</span>
+      <button type="button" className="sf-btn" onClick={props.onDismiss}>
+        {props.dismissLabel ?? "关闭"}
+      </button>
+    </div>
+  );
+}
+
+export function LinearProgressBar(props: {
+  readonly percent: number;
+  readonly height?: number;
+  readonly minPercent?: number;
+  readonly tone?: Tone;
+}): ReactNode {
+  const minPct = props.minPercent ?? 0;
+  const clamped = Math.min(100, Math.max(minPct, Math.round(props.percent)));
+  const fillMap: Readonly<Record<Tone, string>> = {
+    accent: "var(--sf-accent)",
+    ok: "var(--sf-ok)",
+    warn: "var(--sf-warn)",
+    danger: "var(--sf-danger)",
+    neutral: "var(--sf-ink-3)",
+  };
+  return (
+    <div
+      style={{
+        height: props.height ?? 6,
+        borderRadius: 999,
+        background: "var(--sf-border)",
+        overflow: "hidden",
+      }}
+    >
+      <div
+        style={{
+          height: "100%",
+          width: `${clamped}%`,
+          borderRadius: 999,
+          background: fillMap[props.tone ?? "accent"],
+          transition: "width 240ms ease",
+        }}
+      />
+    </div>
+  );
+}
+
+export function InlineConfirmButton(props: {
+  readonly label: string;
+  readonly confirmLabel: string;
+  readonly cancelLabel?: string;
+  readonly busyLabel?: string;
+  readonly busy?: boolean;
+  readonly disabled?: boolean;
+  readonly confirming?: boolean;
+  readonly onConfirmingChange?: (next: boolean) => void;
+  readonly onConfirm: () => Promise<void> | void;
+  readonly buttonStyle?: CSSProperties;
+}): ReactNode {
+  const [localConfirming, setLocalConfirming] = useState(false);
+  const controlled = props.confirming !== undefined;
+  const isConfirming = controlled ? props.confirming : localConfirming;
+
+  const setConfirming = (next: boolean): void => {
+    if (!controlled) setLocalConfirming(next);
+    props.onConfirmingChange?.(next);
+  };
+
+  if (isConfirming) {
+    return (
+      <span style={{ display: "inline-flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+        <button
+          type="button"
+          className="sf-btn sf-btn-danger"
+          style={props.buttonStyle}
+          disabled={props.busy}
+          onClick={() => {
+            void Promise.resolve(props.onConfirm()).finally(() => {
+              if (!controlled) setLocalConfirming(false);
+            });
+          }}
+        >
+          {props.busy ? (props.busyLabel ?? "处理中…") : props.confirmLabel}
+        </button>
+        <button
+          type="button"
+          className="sf-btn"
+          style={props.buttonStyle}
+          disabled={props.busy}
+          onClick={() => setConfirming(false)}
+        >
+          {props.cancelLabel ?? "取消"}
+        </button>
+      </span>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className="sf-btn"
+      style={props.buttonStyle}
+      disabled={props.disabled || props.busy}
+      onClick={() => setConfirming(true)}
+    >
+      {props.label}
+    </button>
+  );
+}
+
+export function CopyButton(props: {
+  readonly text: string;
+  readonly label?: string;
+  readonly copiedLabel?: string;
+  readonly primary?: boolean;
+  readonly style?: CSSProperties;
+  readonly onFallback?: () => void;
+}): ReactNode {
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    setCopied(false);
+  }, [props.text]);
+
+  const handleCopy = async (): Promise<void> => {
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(props.text);
+        setCopied(true);
+        return;
+      }
+    } catch {
+      // Clipboard API unavailable or blocked; fall back to caller notice
+    }
+    props.onFallback?.();
+  };
+
+  return (
+    <button
+      type="button"
+      className={`sf-btn ${props.primary ? "sf-btn-primary" : ""}`}
+      style={props.style}
+      onClick={() => void handleCopy()}
+    >
+      {copied ? (props.copiedLabel ?? "已复制") : (props.label ?? "复制")}
+    </button>
   );
 }

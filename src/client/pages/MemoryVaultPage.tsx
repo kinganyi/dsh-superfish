@@ -6,9 +6,10 @@
  *  - Zero silent error swallowing across privacy toggles, batch rollback, and doc detail loads.
  *  - ARIA `role="tablist"` / `role="tab"` on sub-tabs, natural Chinese scope placeholder.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
+  jsonRequestInit,
   superfishApi,
   type MemoryEntryDto,
   type StorageReconcileOverviewDto,
@@ -16,11 +17,14 @@ import {
   type VaultDocDetailDto,
   type VaultDocSummaryDto,
   type VaultImportBatchDto,
-  type VaultMissingDocDto,
 } from "../api.ts";
-import { Badge, ErrorBanner } from "../components/Primitives.tsx";
+import { ChevronRightIcon, FolderIcon } from "../components/Icons.tsx";
+import { Badge, ErrorBanner, NoticeBanner } from "../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
-import { MEMORY_KIND_ZH } from "../i18n-labels.ts";
+import { MissingVaultDocsPanel } from "../components/managed-storage/MissingVaultDocsPanel.tsx";
+import { useRequestGuard } from "../hooks/useRequestGuard.ts";
+import { MEMORY_KIND_LONG_ZH, MEMORY_KIND_ZH } from "../i18n-labels.ts";
+import { formatIso } from "../utils/format.ts";
 
 type SubTab = "memories" | "vault" | "ingest" | "broken_links";
 
@@ -91,13 +95,9 @@ function ancestorFolderPaths(relPath: string): string[] {
   return res;
 }
 
-const MEM_KIND_OPTIONS: readonly SfSelectOption[] = [
-  { value: "fact", label: "事实" },
-  { value: "rule", label: "长期规则" },
-  { value: "lesson", label: "实战教训" },
-  { value: "procedure", label: "标准流程" },
-  { value: "preference", label: "个人偏好" },
-];
+const MEM_KIND_OPTIONS: readonly SfSelectOption[] = (
+  ["fact", "rule", "lesson", "procedure", "preference"] as const
+).map((value) => ({ value, label: MEMORY_KIND_LONG_ZH[value] ?? value }));
 
 const BATCH_SOURCE_OPTIONS: readonly SfSelectOption<"feishu" | "markdown" | "ai_ingest">[] = [
   { value: "feishu", label: "飞书文档" },
@@ -143,10 +143,8 @@ export function MemoryVaultPage(props: {
   const [reconcileData, setReconcileData] = useState<StorageReconcileOverviewDto | null>(null);
   const [reconciling, setReconciling] = useState<boolean>(false);
   const [showReconcilePanel, setShowReconcilePanel] = useState<boolean>(false);
-  const [reconcileBusyId, setReconcileBusyId] = useState<string | null>(null);
-  const [confirmDeleteDocId, setConfirmDeleteDocId] = useState<string | null>(null);
 
-  const docReqSeqRef = useRef<number>(0);
+  const docGuard = useRequestGuard();
 
   const runVaultReconcile = useCallback(async (showFeedback: boolean) => {
     setReconciling(true);
@@ -202,19 +200,19 @@ export function MemoryVaultPage(props: {
   }, []);
 
   const loadDocDetail = useCallback(async (docId: string) => {
-    const mySeq = ++docReqSeqRef.current;
+    const req = docGuard.next();
     if (!docId) {
       setDocDetail(null);
       return;
     }
     const res = await fetchSuperfish<VaultDocDetailDto>(`/vault/docs/${encodeURIComponent(docId)}`);
-    if (mySeq !== docReqSeqRef.current) return;
+    if (!req.isCurrent()) return;
     if (!res.ok) {
       setError({ code: res.code, message: `文档正文加载失败：${res.message}` });
       return;
     }
     setDocDetail(res.data);
-  }, []);
+  }, [docGuard]);
 
   useEffect(() => {
     void loadData();
@@ -284,10 +282,9 @@ export function MemoryVaultPage(props: {
 
   const handleCreateMemory = async (): Promise<void> => {
     setError(null);
-    const res = await fetchSuperfish<{ readonly entry: MemoryEntryDto }>("/memories", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
+    const res = await fetchSuperfish<{ readonly entry: MemoryEntryDto }>(
+      "/memories",
+      jsonRequestInit({
         scopeKind: "project",
         scopeId: memScopeId.trim() || "default",
         kind: memKind,
@@ -295,7 +292,7 @@ export function MemoryVaultPage(props: {
         body: memBody.trim(),
         aiVisible: memAiVisible,
       }),
-    });
+    );
     if (!res.ok) {
       setError({ code: res.code, message: res.message });
       return;
@@ -312,11 +309,7 @@ export function MemoryVaultPage(props: {
     setError(null);
     const res = await fetchSuperfish<MemoryEntryDto>(
       `/memories/${encodeURIComponent(m.entryId)}/visibility`,
-      {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ aiVisible: !m.aiVisible }),
-      },
+      jsonRequestInit({ aiVisible: !m.aiVisible }, "PATCH"),
     );
     if (!res.ok) {
       setError({ code: res.code, message: `切换记忆可见性失败：${res.message}` });
@@ -330,11 +323,7 @@ export function MemoryVaultPage(props: {
     setError(null);
     const res = await fetchSuperfish<VaultDocDetailDto>(
       `/vault/docs/${encodeURIComponent(doc.docId)}/visibility`,
-      {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ aiVisible: !doc.aiVisible }),
-      },
+      jsonRequestInit({ aiVisible: !doc.aiVisible }, "PATCH"),
     );
     if (!res.ok) {
       setError({ code: res.code, message: `切换文档可见性失败：${res.message}` });
@@ -347,10 +336,9 @@ export function MemoryVaultPage(props: {
 
   const handleIngestBatch = async (): Promise<void> => {
     setError(null);
-    const res = await fetchSuperfish<VaultImportBatchDto>("/vault/ingest", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
+    const res = await fetchSuperfish<VaultImportBatchDto>(
+      "/vault/ingest",
+      jsonRequestInit({
         sourceKind: batchSourceKind,
         sourceLabel: batchLabel.trim() || "飞书文档录入",
         files: [
@@ -361,7 +349,7 @@ export function MemoryVaultPage(props: {
           },
         ],
       }),
-    });
+    );
     if (!res.ok) {
       setError({ code: res.code, message: res.message });
       return;
@@ -377,11 +365,7 @@ export function MemoryVaultPage(props: {
     setError(null);
     const res = await fetchSuperfish<VaultImportBatchDto>(
       `/vault/batches/${encodeURIComponent(batchId)}/rollback`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ reason: "owner_console_rollback" }),
-      },
+      jsonRequestInit({ reason: "owner_console_rollback" }),
     );
     if (!res.ok) {
       setError({ code: res.code, message: `整批回滚失败：${res.message}` });
@@ -389,36 +373,6 @@ export function MemoryVaultPage(props: {
     }
     setNotice("已整批回滚，对应磁盘 Markdown 文件与索引已撤回");
     await loadData();
-    props.onOverviewChanged?.();
-  };
-
-  const handleRestoreMissingDoc = async (doc: VaultMissingDocDto): Promise<void> => {
-    setReconcileBusyId(`restore:${doc.docId}`);
-    setError(null);
-    const res = await superfishApi.restoreMissingVaultDoc(doc.docId);
-    setReconcileBusyId(null);
-    if (!res.ok) {
-      setError({ code: res.code, message: `从快照还原「${doc.title}」失败：${res.message}` });
-      return;
-    }
-    setConfirmDeleteDocId(null);
-    setNotice(`已从历史快照 v${res.data.restoredVersion} 一键还原「${doc.title}」至磁盘（${res.data.relPath}），全文索引已恢复。`);
-    await Promise.all([loadData(), runVaultReconcile(false)]);
-    props.onOverviewChanged?.();
-  };
-
-  const handleConfirmDeleteMissingDoc = async (doc: VaultMissingDocDto): Promise<void> => {
-    setReconcileBusyId(`delete:${doc.docId}`);
-    setError(null);
-    const res = await superfishApi.confirmDeleteMissingVaultDoc(doc.docId, "owner_confirmed_delete");
-    setReconcileBusyId(null);
-    setConfirmDeleteDocId(null);
-    if (!res.ok) {
-      setError({ code: res.code, message: `确认永久删除「${doc.title}」失败：${res.message}` });
-      return;
-    }
-    setNotice(`已确认永久删除「${doc.title}」（${res.data.relPath}）并登记防复活墓碑。`);
-    await Promise.all([loadData(), runVaultReconcile(false)]);
     props.onOverviewChanged?.();
   };
 
@@ -459,24 +413,8 @@ export function MemoryVaultPage(props: {
                 }}
               >
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                  <svg
-                    width={12}
-                    height={12}
-                    viewBox="0 0 16 16"
-                    fill="none"
-                    aria-hidden="true"
-                    style={{
-                      flexShrink: 0,
-                      color: "var(--sf-ink-3)",
-                      transform: isOpen ? "rotate(90deg)" : "none",
-                      transition: "transform 110ms ease",
-                    }}
-                  >
-                    <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
-                  </svg>
-                  <svg width={14} height={14} viewBox="0 0 20 20" fill="none" aria-hidden="true" style={{ flexShrink: 0, color: "var(--sf-accent)" }}>
-                    <path d="M2.5 5.5A1.5 1.5 0 0 1 4 4h3.4l1.8 2H16a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 16 16H4a1.5 1.5 0 0 1-1.5-1.5v-9Z" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" />
-                  </svg>
+                  <ChevronRightIcon rotated={isOpen} />
+                  <FolderIcon />
                   <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{folder.name}</span>
                 </span>
                 <span className="sf-num" style={{ fontSize: 11, color: "var(--sf-ink-3)", flexShrink: 0 }}>
@@ -518,24 +456,7 @@ export function MemoryVaultPage(props: {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void loadData()} />}
-      {notice && (
-        <div
-          style={{
-            padding: "8px 12px",
-            borderRadius: 8,
-            background: "var(--sf-ok-soft)",
-            border: "1px solid var(--sf-ok-border)",
-            color: "var(--sf-ok)",
-            fontSize: 12.5,
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-          }}
-        >
-          <span>{notice}</span>
-          <button type="button" className="sf-btn" onClick={() => setNotice(null)}>关闭</button>
-        </div>
-      )}
+      {notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />}
 
       {/* Top sub-tabs + instant Cmd+K launcher */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
@@ -655,89 +576,17 @@ export function MemoryVaultPage(props: {
                     </div>
                   )}
 
-                  {missingVaultDocs.length > 0 && (
-                    <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 240 }}>
-                      {missingVaultDocs.map((doc) => {
-                        const isRestoring = reconcileBusyId === `restore:${doc.docId}`;
-                        const isDeleting = reconcileBusyId === `delete:${doc.docId}`;
-                        const isConfirming = confirmDeleteDocId === doc.docId;
-                        return (
-                          <div
-                            key={doc.docId}
-                            style={{
-                              padding: "8px 11px",
-                              borderRadius: 8,
-                              background: "var(--sf-surface)",
-                              border: "1px solid var(--sf-border)",
-                              display: "flex",
-                              justifyContent: "space-between",
-                              alignItems: "center",
-                              gap: 10,
-                              flexWrap: "wrap",
-                            }}
-                          >
-                            <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
-                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                                <strong style={{ fontSize: 13 }}>{doc.title}</strong>
-                                <Badge tone="neutral">v{doc.currentVersion}</Badge>
-                                <Badge tone={doc.hasSnapshot ? "ok" : "warn"}>
-                                  {doc.hasSnapshot ? "有历史快照可还原" : "无快照"}
-                                </Badge>
-                              </div>
-                              <div className="sf-mono" style={{ fontSize: 11.5, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
-                                {doc.relPath}
-                                {doc.missingSince ? ` · 首次检测缺失：${doc.missingSince.slice(0, 19).replace("T", " ")}` : ""}
-                              </div>
-                            </div>
-
-                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", flexShrink: 0 }}>
-                              <button
-                                type="button"
-                                className="sf-btn sf-btn-primary"
-                                style={{ fontSize: 12 }}
-                                disabled={!doc.hasSnapshot || isRestoring || isDeleting}
-                                onClick={() => void handleRestoreMissingDoc(doc)}
-                              >
-                                {isRestoring ? "还原中…" : "从快照一键还原"}
-                              </button>
-                              {isConfirming ? (
-                                <>
-                                  <button
-                                    type="button"
-                                    className="sf-btn sf-btn-danger"
-                                    style={{ fontSize: 12 }}
-                                    disabled={isDeleting}
-                                    onClick={() => void handleConfirmDeleteMissingDoc(doc)}
-                                  >
-                                    {isDeleting ? "删除中…" : "确认写入墓碑并永久删除"}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="sf-btn"
-                                    style={{ fontSize: 12 }}
-                                    disabled={isDeleting}
-                                    onClick={() => setConfirmDeleteDocId(null)}
-                                  >
-                                    取消
-                                  </button>
-                                </>
-                              ) : (
-                                <button
-                                  type="button"
-                                  className="sf-btn"
-                                  style={{ fontSize: 12 }}
-                                  disabled={isRestoring || isDeleting}
-                                  onClick={() => setConfirmDeleteDocId(doc.docId)}
-                                >
-                                  确认永久删除（防复活）
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
+                  <MissingVaultDocsPanel
+                    missingDocs={missingVaultDocs}
+                    maxHeight={240}
+                    cardTone="surface"
+                    onError={setError}
+                    onNotice={setNotice}
+                    onChanged={async () => {
+                      await Promise.all([loadData(), runVaultReconcile(false)]);
+                      props.onOverviewChanged?.();
+                    }}
+                  />
                 </div>
               )}
             </div>
@@ -1024,7 +873,7 @@ export function MemoryVaultPage(props: {
                       )}
                     </div>
                     <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
-                      共 {b.files.length} 个文件 · {b.createdAt.slice(0, 19).replace("T", " ")}
+                      共 {b.files.length} 个文件 · {formatIso(b.createdAt, "datetime")}
                     </div>
                   </div>
                 ))

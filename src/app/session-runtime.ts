@@ -17,6 +17,10 @@ import type { TimelineTaskInput, TimelineTaskStatus } from "../domain/timeline.t
 import type { Effect } from "../domain/types.ts";
 import type { DshEventLike, DshSessionMetaLike } from "./adapters/dsh-adapter.ts";
 import type { EffectsOutbox } from "./effects-outbox.ts";
+import {
+  detectSubagentFromHostRecord,
+  extractHostSessionId,
+} from "./host-session-identity.ts";
 
 /** O(1) whitelist of DSH session event types we care about (all token streams skipped). */
 export const SESSION_EVENT_WHITELIST: ReadonlySet<string> = new Set([
@@ -144,40 +148,8 @@ function readNonNegInt(value: unknown): number | undefined {
   return undefined;
 }
 
-function extractSessionId(session: unknown): string | null {
-  if (typeof session === "string" && session.length > 0) return session;
-  if (!session || typeof session !== "object") return null;
-  const s = session as DshSessionLike & { readonly session?: DshSessionLike | string };
-  if (typeof s.id === "string" && s.id.length > 0) return s.id;
-  if (typeof s.sessionId === "string" && s.sessionId.length > 0) return s.sessionId;
-  if (s.session) return extractSessionId(s.session);
-  return null;
-}
-
 function detectSubagentSession(session: unknown): boolean {
-  if (!session || typeof session !== "object") return false;
-  const raw = session as DshSessionLike & { readonly session?: DshSessionLike };
-  const inner = raw.session && typeof raw.session === "object" ? raw.session : null;
-  const originCandidates = [
-    raw.header?.origin,
-    raw.origin,
-    inner?.header?.origin,
-    inner?.origin,
-  ];
-  for (const cand of originCandidates) {
-    const norm = readNonEmptyString(cand)?.toLowerCase();
-    if (norm === "subagent" || norm === "side") return true;
-  }
-  const depthCandidates = [
-    raw.header?.delegationDepth,
-    raw.delegationDepth,
-    inner?.header?.delegationDepth,
-    inner?.delegationDepth,
-  ];
-  for (const depth of depthCandidates) {
-    if (typeof depth === "number" && Number.isFinite(depth) && depth > 0) return true;
-  }
-  return false;
+  return detectSubagentFromHostRecord(session).isSubagent;
 }
 
 function parseTimelinePayload(data: Record<string, unknown>): PendingSessionPatch["timeline"] | undefined {
@@ -420,7 +392,7 @@ export class SessionRuntime {
 
   onSessionCreated(session: unknown): void {
     if (this.disposed) return;
-    const id = extractSessionId(session);
+    const id = extractHostSessionId(session);
     if (!id) return;
     const raw = (session && typeof session === "object" ? session : {}) as DshSessionLike & {
       readonly session?: DshSessionLike;
@@ -446,10 +418,10 @@ export class SessionRuntime {
     if (payload && typeof payload === "object") {
       const rec = payload as Record<string, unknown>;
       hostSessionId =
-        extractSessionId(rec.agent)
-        ?? extractSessionId(rec.session)
-        ?? extractSessionId(rec.sessionId)
-        ?? extractSessionId(payload);
+        extractHostSessionId(rec.agent)
+        ?? extractHostSessionId(rec.session)
+        ?? extractHostSessionId(rec.sessionId)
+        ?? extractHostSessionId(payload);
       if (rawStatus === undefined) rawStatus = rec.status;
     } else if (typeof payload === "string") {
       hostSessionId = payload;
@@ -480,7 +452,7 @@ export class SessionRuntime {
       return;
     }
 
-    const id = extractSessionId(session);
+    const id = extractHostSessionId(session);
     if (!id) return;
     const data = (ev.data && typeof ev.data === "object" ? ev.data : {}) as Record<string, unknown>;
     const meta = this.upsertCachedSessionMeta(id, session);
@@ -565,7 +537,7 @@ export class SessionRuntime {
 
   onSessionDisposed(session: unknown): void {
     if (this.disposed) return;
-    const id = extractSessionId(session);
+    const id = extractHostSessionId(session);
     if (!id) return;
     this.enqueue({
       hostSessionId: id,

@@ -12,6 +12,7 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
+  jsonRequestInit,
   superfishApi,
   type AiTaskDto,
   type AnalysisBatchDto,
@@ -20,66 +21,43 @@ import {
   type DecisionProposalDto,
   type EvolutionInboxDto,
 } from "../api.ts";
-import { Badge, ErrorBanner, MetricCard, SectionHeader } from "../components/Primitives.tsx";
+import {
+  Badge,
+  ErrorBanner,
+  LinearProgressBar,
+  MetricCard,
+  NoticeBanner,
+  SectionHeader,
+} from "../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
+import { CorpusBackfillBanner } from "../components/managed-storage/CorpusBackfillBanner.tsx";
+import { usePolling } from "../hooks/usePolling.ts";
 import {
   AI_TASK_STATUS_META,
+  ANALYSIS_GROUP_ZH,
+  ANALYSIS_PHASE_META,
   labelAiTaskKind,
-  labelCorpusAdapter,
   labelParkReason,
   labelRequestedBy,
   labelScopeShort,
+  MEMORY_KIND_LONG_ZH,
+  RISK_META,
+  SIGNAL_KIND_LABELS,
 } from "../i18n-labels.ts";
-
-const KIND_LABELS: Readonly<Record<string, string>> = {
-  rule: "长期规则",
-  lesson: "实战教训",
-  procedure: "标准流程",
-  preference: "个人偏好",
-};
+import { formatIso } from "../utils/format.ts";
+import { createEnterHandler, isImeComposing } from "../utils/keyboard.ts";
 
 const KIND_OPTIONS: readonly SfSelectOption<"rule" | "lesson" | "procedure" | "preference">[] = [
-  { value: "lesson", label: "实战教训（低风险）" },
-  { value: "preference", label: "个人偏好（低风险）" },
-  { value: "rule", label: "长期规则（中风险）" },
-  { value: "procedure", label: "标准流程（中风险）" },
+  { value: "lesson", label: `${MEMORY_KIND_LONG_ZH.lesson}（低风险）` },
+  { value: "preference", label: `${MEMORY_KIND_LONG_ZH.preference}（低风险）` },
+  { value: "rule", label: `${MEMORY_KIND_LONG_ZH.rule}（中风险）` },
+  { value: "procedure", label: `${MEMORY_KIND_LONG_ZH.procedure}（中风险）` },
 ];
-
-const RISK_META: Readonly<Record<string, { readonly label: string; readonly tone: "neutral" | "warn" | "danger" }>> = {
-  low: { label: "低风险 · 经验/偏好", tone: "neutral" },
-  medium: { label: "中风险 · 规则/流程", tone: "warn" },
-  high: { label: "高风险 · 独立确认", tone: "danger" },
-};
-
-const SIGNAL_KIND_LABELS: Readonly<Record<string, string>> = {
-  edit_diff: "改后定稿留档",
-  reject_reason: "拒绝负反馈",
-  snooze: "注意力降温",
-  case_tag: "对话案例标注",
-  outcome_ack: "采纳确认",
-};
-
-const ANALYSIS_GROUP_ZH: Readonly<Record<string, string>> = {
-  vault_analysis: "知识库分析组",
-  corpus_triage: "全域语料一阶粗筛",
-  corpus_distill: "全域语料二阶深炼",
-};
 
 const CORPUS_ORDER_OPTIONS: readonly SfSelectOption<"newest" | "oldest">[] = [
   { value: "newest", label: "最新对话优先（默认）", hint: "优先筛查刚收录的近期对话" },
   { value: "oldest", label: "历史存量续跑", hint: "从较早未筛查的历史对话续跑" },
 ];
-
-const ANALYSIS_PHASE_META: Readonly<
-  Record<string, { readonly label: string; readonly tone: "neutral" | "accent" | "warn" | "danger" | "ok" }>
-> = {
-  queued: { label: "已排队", tone: "neutral" },
-  running_llm: { label: "模型分析中", tone: "accent" },
-  reporting: { label: "汇总落库中", tone: "accent" },
-  done: { label: "已完成", tone: "ok" },
-  failed: { label: "执行失败", tone: "danger" },
-  aborted: { label: "已中止", tone: "warn" },
-};
 
 const REJECT_PRESETS = [
   "表述过于宽泛，缺乏具体边界",
@@ -87,11 +65,6 @@ const REJECT_PRESETS = [
   "仅属一次性个案，不适合固化为长期经验",
   "与现有经验重复或已过时",
 ];
-
-type PreflightWithSnooze = NonNullable<DecisionProposalDto["preflight"]> & {
-  readonly snoozed?: boolean;
-  readonly snoozedAt?: string | null;
-};
 
 function countChangedUnits(origTitle: string, origBody: string, nextTitle: string, nextBody: string): number {
   let count = origTitle.trim() !== nextTitle.trim() ? 1 : 0;
@@ -213,18 +186,15 @@ export function EvolutionPage(props: {
   );
   const isBackfillRunning = corpusOverview?.backfill.running === true;
 
-  // Live 1500ms polling while any analysis batch or corpus backfill is actively running (zero timer leak on stop/unmount)
-  useEffect(() => {
-    if (!hasRunningBatch && !isBackfillRunning) return;
-    let cancelled = false;
-    const poll = async (): Promise<void> => {
+  // Live serialized 1500ms polling while any analysis batch or corpus backfill is running
+  usePolling(
+    async () => {
       if (hasRunningBatch) {
         const [ovRes, inboxRes, corpusRes] = await Promise.all([
           fetchSuperfish<AnalysisOverviewDto>("/analysis/overview"),
           fetchSuperfish<EvolutionInboxDto>("/evolution/inbox"),
           superfishApi.getCorpusOverview(),
         ]);
-        if (cancelled) return;
         if (inboxRes.ok) {
           setInbox(
             ovRes.ok
@@ -240,21 +210,14 @@ export function EvolutionPage(props: {
         }
       } else {
         const corpusRes = await superfishApi.getCorpusOverview();
-        if (cancelled) return;
         if (corpusRes.ok) {
           setCorpusOverview(corpusRes.data);
           setCorpusOverviewUpdatedAt(corpusRes.ts || new Date().toISOString());
         }
       }
-    };
-    const timer = setInterval(() => {
-      void poll();
-    }, 1500);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [hasRunningBatch, isBackfillRunning]);
+    },
+    { enabled: hasRunningBatch || isBackfillRunning, intervalMs: 1500 },
+  );
 
   const startEdit = useCallback((p: DecisionProposalDto) => {
     setRejectingId(null);
@@ -275,11 +238,7 @@ export function EvolutionPage(props: {
         readonly publishedEntryId: string;
         readonly wasEdited: boolean;
         readonly distilledCaseId: string | null;
-      }>(`/evolution/proposals/${encodeURIComponent(p.proposalId)}/adopt`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+      }>(`/evolution/proposals/${encodeURIComponent(p.proposalId)}/adopt`, jsonRequestInit(payload));
       setBusyId(null);
       if (!res.ok) {
         setError({ code: res.code, message: res.message });
@@ -305,11 +264,7 @@ export function EvolutionPage(props: {
       setError(null);
       const res = await fetchSuperfish<{ readonly distilledCaseId: string | null }>(
         `/evolution/proposals/${encodeURIComponent(p.proposalId)}/reject`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ reason: reasonText.trim() || "不符合当前工作偏好", actor: "owner" }),
-        },
+        jsonRequestInit({ reason: reasonText.trim() || "不符合当前工作偏好", actor: "owner" }),
       );
       setBusyId(null);
       if (!res.ok) {
@@ -439,11 +394,10 @@ export function EvolutionPage(props: {
   const abortAnalysisBatch = async (batchId: string): Promise<void> => {
     setBusyId(`abort:${batchId}`);
     setError(null);
-    const res = await fetchSuperfish<{ readonly ok: boolean }>(`/analysis/batches/${encodeURIComponent(batchId)}/abort`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: "{}",
-    });
+    const res = await fetchSuperfish<{ readonly ok: boolean }>(
+      `/analysis/batches/${encodeURIComponent(batchId)}/abort`,
+      jsonRequestInit({}),
+    );
     setBusyId(null);
     if (!res.ok) {
       setError({ code: res.code, message: `中止分析批次失败：${res.message}` });
@@ -460,7 +414,7 @@ export function EvolutionPage(props: {
       setError(null);
       const res = await fetchSuperfish<DecisionProposalDto>(
         `/evolution/proposals/${encodeURIComponent(proposalId)}/preflight`,
-        { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
+        jsonRequestInit({}),
       );
       setBusyId(null);
       if (!res.ok) {
@@ -483,10 +437,9 @@ export function EvolutionPage(props: {
     setBusyId("__new__");
     setNotice(null);
     setError(null);
-    const res = await fetchSuperfish<DecisionProposalDto>("/evolution/proposals", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
+    const res = await fetchSuperfish<DecisionProposalDto>(
+      "/evolution/proposals",
+      jsonRequestInit({
         scopeId: newScope.trim() || "通用经验",
         kind: newKind,
         title: newTitle.trim(),
@@ -494,7 +447,7 @@ export function EvolutionPage(props: {
         autoPreflight: true,
         actor: "owner",
       }),
-    });
+    );
     setBusyId(null);
     if (!res.ok) {
       setError({ code: res.code, message: res.message });
@@ -517,7 +470,7 @@ export function EvolutionPage(props: {
     setError(null);
     const res = await fetchSuperfish<{ readonly status: string; readonly reason?: string }>(
       "/evolution/tasks/tick",
-      { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
+      jsonRequestInit({}),
     );
     setTicking(false);
     if (!res.ok) {
@@ -541,7 +494,7 @@ export function EvolutionPage(props: {
     if (typeof window === "undefined") return;
     const onKeyDown = (e: KeyboardEvent): void => {
       if (props.hasOpenOverlay) return;
-      if (e.isComposing || e.keyCode === 229) return;
+      if (isImeComposing(e)) return;
       if (typeof document !== "undefined" && document.querySelector(".sf-select-menu")) return;
       if (!focused) return;
 
@@ -616,23 +569,7 @@ export function EvolutionPage(props: {
       {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void loadAll()} />}
 
       {notice && (
-        <div
-          className="sf-card"
-          style={{
-            padding: "9px 13px",
-            borderColor: "var(--sf-ok)",
-            background: "var(--sf-ok-soft)",
-            color: "var(--sf-ink)",
-            fontSize: 13,
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: 12,
-          }}
-        >
-          <span>{notice}</span>
-          <button type="button" className="sf-btn" onClick={() => setNotice(null)}>知道了</button>
-        </div>
+        <NoticeBanner message={notice} onDismiss={() => setNotice(null)} dismissLabel="知道了" />
       )}
 
       {/* Optional manual proposal composer */}
@@ -723,7 +660,7 @@ export function EvolutionPage(props: {
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div style={{ fontWeight: 600, fontSize: 13.5 }}>{ap.headline}</div>
                   <div style={{ fontSize: 12, color: "var(--sf-ink-3)", marginTop: 2 }}>
-                    发起方：{labelRequestedBy(ap.requestedBy)} · {ap.requestedAt.slice(0, 16).replace("T", " ")}
+                    发起方：{labelRequestedBy(ap.requestedBy)} · {formatIso(ap.requestedAt, "minute")}
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
@@ -836,7 +773,7 @@ export function EvolutionPage(props: {
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     <Badge tone={riskMeta.tone}>{riskMeta.label}</Badge>
-                    <Badge tone="accent">{KIND_LABELS[p.kind] ?? "新经验"}</Badge>
+                    <Badge tone="accent">{MEMORY_KIND_LONG_ZH[p.kind] ?? "新经验"}</Badge>
                     <Badge tone={p.coldStart ? "warn" : "ok"}>{p.storyCard.safetyBadge}</Badge>
                     {p.editCount > 0 && <Badge tone="neutral">已修订 {p.editCount} 次</Badge>}
                   </div>
@@ -962,13 +899,10 @@ export function EvolutionPage(props: {
                       className="sf-input"
                       value={rejectReason}
                       onChange={(e) => setRejectReason(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                        if (e.key === "Enter" && !isBusy) {
-                          e.preventDefault();
-                          void rejectCard(p, rejectReason);
-                        }
-                      }}
+                      onKeyDown={createEnterHandler(
+                        () => void rejectCard(p, rejectReason),
+                        { guard: () => !isBusy },
+                      )}
                       placeholder="或输入自定义原因…"
                     />
                     <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
@@ -1068,74 +1002,13 @@ export function EvolutionPage(props: {
 
                 {/* Live Realtime Corpus Ingestion Overview */}
                 {corpusOverview && (
-                  <div
-                    style={{
-                      padding: "8px 10px",
-                      borderRadius: 8,
-                      background: "var(--sf-surface)",
-                      border: "1px solid var(--sf-border)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 6,
-                      fontSize: 12,
-                    }}
-                  >
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <span className="sf-num" style={{ color: "var(--sf-ink-2)" }}>
-                        实时收录：对话 <strong>{corpusOverview.dialogueSegments}</strong> 段 · 工具摘要 <strong>{corpusOverview.toolSummarySegments}</strong> 段 · 会话 <strong>{corpusOverview.totalSessions}</strong> 个 · L2 冷分卷 <strong>{corpusOverview.coldVolumes.length}</strong> 个
-                      </span>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <Badge tone={corpusOverview.backfill.running ? "accent" : "ok"}>
-                          {corpusOverview.backfill.running
-                            ? `14 天断层补采中 ${corpusOverview.backfill.processedFiles}/${corpusOverview.backfill.totalFiles}`
-                            : "实时收录就绪"}
-                        </Badge>
-                        <button
-                          type="button"
-                          className="sf-btn"
-                          style={{ padding: "2px 8px", fontSize: 11 }}
-                          disabled={busyId === "corpus:backfill" || corpusOverview.backfill.running}
-                          onClick={() => void triggerQuickBackfill()}
-                        >
-                          {busyId === "corpus:backfill" || corpusOverview.backfill.running ? "补采中…" : "立即补采"}
-                        </button>
-                      </div>
-                    </div>
-
-                    {corpusOverview.backfill.running && corpusOverview.backfill.totalFiles > 0 && (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                        <div style={{ height: 5, borderRadius: 999, background: "var(--sf-border)", overflow: "hidden" }}>
-                          <div
-                            style={{
-                              height: "100%",
-                              width: `${Math.min(100, Math.round((corpusOverview.backfill.processedFiles / Math.max(1, corpusOverview.backfill.totalFiles)) * 100))}%`,
-                              borderRadius: 999,
-                              background: "var(--sf-accent)",
-                              transition: "width 240ms ease",
-                            }}
-                          />
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--sf-ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {corpusOverview.backfill.currentAdapter ? `当前来源：${labelCorpusAdapter(corpusOverview.backfill.currentAdapter)} · ` : ""}
-                          新增 {corpusOverview.backfill.totalSegmentsAdded} 段
-                          {corpusOverview.backfill.currentFile ? ` · ${corpusOverview.backfill.currentFile}` : ""}
-                        </div>
-                      </div>
-                    )}
-
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, fontSize: 11, color: "var(--sf-ink-3)", flexWrap: "wrap" }}>
-                      <span>
-                        {corpusOverview.backfill.lastCompletedAt
-                          ? `最近补采完成：${corpusOverview.backfill.lastCompletedAt.slice(0, 19).replace("T", " ")}`
-                          : "仅在启动延后或手动触发时做 14 天断层补采"}
-                      </span>
-                      {corpusOverviewUpdatedAt && (
-                        <span className="sf-mono">
-                          实时同步：{corpusOverviewUpdatedAt.slice(11, 19)}
-                        </span>
-                      )}
-                    </div>
-                  </div>
+                  <CorpusBackfillBanner
+                    corpusOverview={corpusOverview}
+                    density="compact"
+                    updatedAt={corpusOverviewUpdatedAt}
+                    triggerBusy={busyId === "corpus:backfill"}
+                    onTriggerBackfill={triggerQuickBackfill}
+                  />
                 )}
 
                 {/* Exact Triage Breakdown Counters */}
@@ -1275,29 +1148,11 @@ export function EvolutionPage(props: {
                       </div>
 
                       {/* Progress Bar */}
-                      <div
-                        style={{
-                          height: 6,
-                          borderRadius: 999,
-                          background: "var(--sf-border)",
-                          overflow: "hidden",
-                        }}
-                      >
-                        <div
-                          style={{
-                            height: "100%",
-                            width: `${pct}%`,
-                            borderRadius: 999,
-                            background:
-                              b.status === "done"
-                                ? "var(--sf-ok)"
-                                : isFailed
-                                  ? "var(--sf-danger)"
-                                  : "var(--sf-accent)",
-                            transition: "width 240ms ease",
-                          }}
-                        />
-                      </div>
+                      <LinearProgressBar
+                        percent={pct}
+                        height={6}
+                        tone={b.status === "done" ? "ok" : isFailed ? "danger" : "accent"}
+                      />
 
                       {/* Current item + Model info + Live counters */}
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 11.5, color: "var(--sf-ink-2)" }}>
@@ -1323,7 +1178,7 @@ export function EvolutionPage(props: {
                         )}
                         <span>产出候选提案：{b.proposalsCreated} 条</span>
                         <span className="sf-mono" style={{ marginLeft: "auto" }}>
-                          {b.updatedAt.slice(5, 19).replace("T", " ")}
+                          {formatIso(b.updatedAt, "datetime").slice(5)}
                         </span>
                       </div>
 
@@ -1357,7 +1212,7 @@ export function EvolutionPage(props: {
             ) : (
               <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 7, maxHeight: 220 }}>
                 {brewingList.map((b) => {
-                  const isSnoozed = (b.preflight as PreflightWithSnooze | null)?.snoozed === true;
+                  const isSnoozed = b.preflight?.snoozed === true;
                   return (
                     <div
                       key={b.proposalId}
@@ -1375,7 +1230,7 @@ export function EvolutionPage(props: {
                       <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0, flex: 1 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                           <strong style={{ fontSize: 13 }}>{b.title}</strong>
-                          <Badge tone="neutral">{KIND_LABELS[b.kind] ?? b.kind}</Badge>
+                          <Badge tone="neutral">{MEMORY_KIND_LONG_ZH[b.kind] ?? b.kind}</Badge>
                           {isSnoozed && <Badge tone="neutral">已暂缓</Badge>}
                           {!isSnoozed && b.preflight?.rateLimited && <Badge tone="warn">同领域限流排队中</Badge>}
                         </div>
@@ -1453,7 +1308,7 @@ export function EvolutionPage(props: {
                     <span style={{ color: "var(--sf-ink)", wordBreak: "break-word" }}>{sig.summary}</span>
                   </div>
                   <span className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)", whiteSpace: "nowrap", flexShrink: 0 }}>
-                    {sig.createdAt.slice(0, 16).replace("T", " ")}
+                    {formatIso(sig.createdAt, "minute")}
                   </span>
                 </div>
               ))

@@ -5,9 +5,10 @@
  */
 import { existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
-import type {
-  CorpusTieringConfig,
-  CorpusVolumeView,
+import {
+  formatCorpusPointer,
+  type CorpusTieringConfig,
+  type CorpusVolumeView,
 } from "../domain/corpus-v3.ts";
 import {
   canonicalJson,
@@ -18,19 +19,18 @@ import {
   type StoredEventRow,
 } from "../domain/events-hashchain.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
-import {
-  matchProjectRootByCwd,
-  type DeleteProjectResult,
-  type DocRecordView,
-  type PresenceView,
-  type ProjectDetailView,
-  type ProjectSummaryView,
-  type RoomMessageDeliveryStatus,
-  type RoomMessageView,
-  type RoomView,
-  type SessionView,
-  type TimelineLinkView,
-  type UpdateProjectInput,
+import type {
+  DeleteProjectResult,
+  DocRecordView,
+  PresenceView,
+  ProjectDetailView,
+  ProjectSummaryView,
+  RoomMessageDeliveryStatus,
+  RoomMessageView,
+  RoomView,
+  SessionView,
+  TimelineLinkView,
+  UpdateProjectInput,
 } from "../domain/projects.ts";
 import type {
   GoalProposalStatus,
@@ -75,6 +75,7 @@ import { M2BotsFunctionsStore } from "./m2-bots-functions-store.ts";
 import { M3MemoryVaultStore } from "./m3-memory-vault-store.ts";
 import { M4DecisionEvolutionStore } from "./m4-decision-evolution-store.ts";
 import { M5AttentionStore } from "./m5-attention-store.ts";
+import { M5CorpusGovernanceStore } from "./m5-corpus-governance-store.ts";
 import { M5ExecutorsPolicyStore } from "./m5-executors-policy-store.ts";
 import { ensureMigrations, hasPendingMigrations, verifyMigrations } from "./migrator.ts";
 import { inImmediateTx, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
@@ -170,6 +171,7 @@ export class SqliteStorage implements StoragePort {
   private readonly m4: M4DecisionEvolutionStore;
   private readonly m5: M5ExecutorsPolicyStore;
   private readonly m5Attention: M5AttentionStore;
+  private readonly m5Corpus: M5CorpusGovernanceStore;
   private readonly dirLock: DirLock | null;
   private corpusRelocationHooks: CorpusRelocationExternalHooks | null = null;
   private closed = false;
@@ -219,13 +221,15 @@ export class SqliteStorage implements StoragePort {
       vaultFiles: this.vaultFiles,
       vaultRootPath: vaultRoot,
     });
+    this.m5Corpus = new M5CorpusGovernanceStore(controlDb);
     this.m4 = new M4DecisionEvolutionStore({
       controlDb,
       memoryDb,
       corpusDb: dynamicCorpusDb,
       m3: this.m3,
+      corpusGov: this.m5Corpus,
     });
-    this.m5 = new M5ExecutorsPolicyStore({ controlDb, memoryDb, corpusDb, dataDir });
+    this.m5 = new M5ExecutorsPolicyStore({ controlDb, memoryDb, corpusDb: dynamicCorpusDb, dataDir });
     this.m5Attention = new M5AttentionStore(controlDb);
     this.locationManager = new StorageLocationManager({
       dataDir,
@@ -848,7 +852,7 @@ export class SqliteStorage implements StoragePort {
     if (volumes.length === 0) {
       return { hits: [], warnings: [] };
     }
-    const cascade = this._corpusV3.searchCascade(params);
+    const cascade = this._corpusV3.searchCascade({ ...params, includeHot: false });
     const coldHits: FederatedSearchHit[] = [];
     for (const h of cascade.hits) {
       if (h.volumeId === "hot") continue;
@@ -871,7 +875,7 @@ export class SqliteStorage implements StoragePort {
           occurredAt: h.occurredAt,
           privacyTier: h.privacyTier,
           projectId: h.projectId,
-          pointer: `corpus:${h.host}:${h.sessionId}#${h.loc}${h.part > 0 ? `.${String(h.part)}` : ""}`,
+          pointer: formatCorpusPointer(h.host, h.sessionId, h.loc, h.part, "corpus"),
           volumeId: h.volumeId,
         },
       });
@@ -956,59 +960,42 @@ export class SqliteStorage implements StoragePort {
   resolveProjectIdByCwd(cwd: string | null | undefined): string | null {
     if (typeof cwd !== "string" || cwd.trim().length === 0) return null;
     try {
-      const multiRoots = this.controlDb
-        .prepare(
-          `SELECT r.project_id, r.stream_id, r.path
-           FROM sf_project_roots r
-           JOIN sf_projects p ON p.project_id = r.project_id
-           WHERE p.status <> 'archived'`,
-        )
-        .all()
-        .map((r) => ({
-          projectId: String(r.project_id),
-          streamId: r.stream_id === null || r.stream_id === undefined ? null : String(r.stream_id),
-          path: String(r.path),
-        }));
-      const legacyRoots = this.controlDb
-        .prepare("SELECT project_id, root_path FROM sf_projects WHERE root_path IS NOT NULL AND status <> 'archived'")
-        .all()
-        .map((r) => ({ projectId: String(r.project_id), streamId: null, path: String(r.root_path) }));
-      const matched = matchProjectRootByCwd([...multiRoots, ...legacyRoots], cwd);
+      const matched = this.m1.resolveProjectByCwd(cwd);
       return matched ? matched.projectId : null;
     } catch {
       return null;
     }
   }
 
-  recordCorpusAccess(input: Parameters<M4DecisionEvolutionStore["recordCorpusAccess"]>[0]) {
-    return this.m4.recordCorpusAccess(input);
+  recordCorpusAccess(input: Parameters<M5CorpusGovernanceStore["recordCorpusAccess"]>[0]) {
+    return this.m5Corpus.recordCorpusAccess(input);
   }
   listCorpusAccessLogs(
     limit?: number,
-    filter?: Parameters<M4DecisionEvolutionStore["listCorpusAccessLogs"]>[1],
+    filter?: Parameters<M5CorpusGovernanceStore["listCorpusAccessLogs"]>[1],
   ) {
-    return this.m4.listCorpusAccessLogs(limit, filter);
+    return this.m5Corpus.listCorpusAccessLogs(limit, filter);
   }
-  createIngestToken(input: Parameters<M4DecisionEvolutionStore["createIngestToken"]>[0]) {
-    return this.m4.createIngestToken(input);
+  createIngestToken(input: Parameters<M5CorpusGovernanceStore["createIngestToken"]>[0]) {
+    return this.m5Corpus.createIngestToken(input);
   }
   listIngestTokens() {
-    return this.m4.listIngestTokens();
+    return this.m5Corpus.listIngestTokens();
   }
   revokeIngestToken(tokenId: string) {
-    return this.m4.revokeIngestToken(tokenId);
+    return this.m5Corpus.revokeIngestToken(tokenId);
   }
   verifyIngestToken(
     plainToken: string,
-    options?: Parameters<M4DecisionEvolutionStore["verifyIngestToken"]>[1],
+    options?: Parameters<M5CorpusGovernanceStore["verifyIngestToken"]>[1],
   ) {
-    return this.m4.verifyIngestToken(plainToken, options);
+    return this.m5Corpus.verifyIngestToken(plainToken, options);
   }
-  upsertAdapterState(input: Parameters<M4DecisionEvolutionStore["upsertAdapterState"]>[0]) {
-    return this.m4.upsertAdapterState(input);
+  upsertAdapterState(input: Parameters<M5CorpusGovernanceStore["upsertAdapterState"]>[0]) {
+    return this.m5Corpus.upsertAdapterState(input);
   }
   listAdapterStates() {
-    return this.m4.listAdapterStates();
+    return this.m5Corpus.listAdapterStates();
   }
 
   // ── v2.5 Managed Storage Locations, Relocation & Disk Self-Healing ───────

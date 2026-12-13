@@ -50,6 +50,7 @@ export type { DeleteProjectImpact, DeleteProjectResult, UpdateProjectInput };
 import type {
   AiBudgetView,
   AuditRowView,
+  BackupCorpusVolumeSummary,
   BackupManifestView,
   DeciderView,
   ExecutorCapabilityTier,
@@ -58,13 +59,17 @@ import type {
   ExecutorProbeStatus,
   ExecutorView,
   PolicyView,
+  RunOnlineBackupOptions,
+  TieredBackupManifestView,
 } from "./executors-policy.ts";
 import type {
   AnalysisBatchProgressPatch,
   AnalysisBatchView,
+  AnalysisGroupKind,
   AnalysisOverviewView,
   DecisionProposalView,
   EvolutionInboxView,
+  MarkSessionAnalystResult,
   PendingApprovalCardView,
 } from "./decision-evolution.ts";
 import type {
@@ -88,13 +93,22 @@ import type { DbMigrationHealth, OverviewSummary } from "./types.ts";
 import type {
   CorpusAccessAction,
   CorpusAccessLogView,
+  CorpusAdapterStateRow,
+  CorpusCascadeHit,
+  CorpusCascadeSearchParams,
+  CorpusCascadeSearchResult,
   CorpusChannelKind,
+  CorpusFtsIntegrityResult,
   CorpusIngestMode,
   CorpusIngestTokenChannelKind,
   CorpusIngestTokenView,
   CorpusPrivacyTier,
   CorpusRecordKind,
   CorpusRole,
+  CorpusSegmentDetail,
+  CorpusSegmentWithContext,
+  CorpusSourceWatermarkView,
+  CorpusStorageStats,
   CorpusTieringConfig,
   CorpusVolumeView,
   CreatedCorpusIngestToken,
@@ -287,175 +301,21 @@ export interface ListAttentionFilter {
 }
 
 // ── v2.5 Corpus v3 & Managed Storage Port DTOs ───────────────────────────────
-
-export interface CorpusCascadeSearchPortParams {
-  readonly query: string;
-  readonly limit?: number;
-  readonly excludeAnalyst?: boolean;
-  readonly includeSubagents?: boolean;
-  readonly host?: string;
-  readonly projectId?: string;
-  readonly botId?: string;
-  readonly privacyTiers?: readonly CorpusPrivacyTier[];
-  readonly recordKinds?: readonly CorpusRecordKind[];
-}
-
-export interface CorpusCascadeHitView {
-  readonly volumeId: string;
-  readonly segmentId: number;
-  readonly host: string;
-  readonly sessionId: string;
-  readonly sessionTitle: string | null;
-  readonly loc: string;
-  readonly part: number;
-  readonly pointer: string;
-  readonly role: CorpusRole;
-  readonly recordKind: CorpusRecordKind;
-  readonly occurredAt: string;
-  readonly text: string;
-  readonly snippet: string;
-  readonly chars: number;
-  readonly score: number;
-  readonly projectId: string | null;
-  readonly botId: string | null;
-  readonly sessionUid: string | null;
-  readonly channelKind: CorpusChannelKind;
-  readonly privacyTier: CorpusPrivacyTier;
-  readonly origin: string;
-  readonly isAnalyst: boolean;
-}
-
-export interface CorpusCascadeSearchPortResult {
-  readonly query: string;
-  readonly hits: readonly CorpusCascadeHitView[];
-  readonly warnings: readonly string[];
-  readonly volumesSearched: readonly string[];
-}
-
-export interface CorpusSegmentDetailView {
-  readonly volumeId: string;
-  readonly segmentId: number;
-  readonly host: string;
-  readonly sessionId: string;
-  readonly loc: string;
-  readonly part: number;
-  readonly pointer: string;
-  readonly role: CorpusRole;
-  readonly recordKind: CorpusRecordKind;
-  readonly occurredAt: string;
-  readonly text: string;
-  readonly chars: number;
-  readonly redactedCount: number;
-  readonly rawSha256: string;
-  readonly storedSha256: string;
-  readonly shadowed: boolean;
-  readonly speakerId: string | null;
-  readonly speakerName: string | null;
-  readonly toolName: string | null;
-  readonly toolStatus: string | null;
-  readonly ingestMode: CorpusIngestMode;
-}
-
-export interface CorpusSegmentWithContextView {
-  readonly volumeId: string;
-  readonly sessionTitle: string | null;
-  readonly host: string;
-  readonly sessionId: string;
-  readonly projectId: string | null;
-  readonly botId: string | null;
-  readonly privacyTier: CorpusPrivacyTier;
-  readonly segment: CorpusSegmentDetailView;
-  readonly before: readonly CorpusSegmentDetailView[];
-  readonly after: readonly CorpusSegmentDetailView[];
-}
-
-export interface CorpusStorageStatsView {
-  readonly corpusRoot: string;
-  readonly hotDbPath: string;
-  readonly hotDbBytes: number;
-  readonly hotMaxBytes: number;
-  readonly hotUsageRatio: number;
-  readonly dialogueSegments: number;
-  readonly toolSummarySegments: number;
-  readonly reasoningSegments: number;
-  readonly totalSessions: number;
-  readonly coldVolumes: readonly CorpusVolumeView[];
-  readonly missingVolumesCount: number;
-  readonly degradedCount: number;
-  readonly tombstonesCount: number;
-  readonly tieringConfig: CorpusTieringConfig;
-}
-
-export interface CorpusFtsIntegrityView {
-  readonly ok: boolean;
-  readonly expectedDialogueRows: number;
-  readonly ftsDocsizeRows: number;
-  readonly delta: number;
-  readonly detail: string;
-}
-
-export interface CorpusSourceWatermarkPortView {
-  readonly host: string;
-  readonly sessionId: string;
-  readonly path: string;
-  readonly format: string;
-  readonly bytesTotal: number;
-  readonly mtimeNs: string;
-  readonly eventsSeen: number;
-  readonly segmentsKept: number;
-  readonly status: string;
-  readonly sourceKey: string;
-  readonly lastSeqSeen: number | null;
-  readonly lastLineSeen: number | null;
-  readonly lastStepIdx: number | null;
-  readonly revisionToken: string;
-  readonly degradedReason: string;
-  readonly firstIngestedAt: string;
-  readonly lastIngestedAt: string;
-}
-
-export interface CorpusAdapterStateView {
-  readonly adapterId: string;
-  readonly displayName: string;
-  readonly channelKind: string;
-  readonly enabled: boolean;
-  readonly config: Record<string, unknown>;
-  readonly status: string;
-  readonly lastSyncAt: string | null;
-  readonly lastError: string;
-  readonly sessionsTracked: number;
-  readonly segmentsIngested: number;
-  readonly updatedAt: string;
-}
-
-export interface MarkSessionAnalystPortResult {
-  readonly sessionUid: string;
-  readonly host: string;
-  readonly sessionId: string;
-  readonly created: boolean;
-  readonly corpusMirrored: boolean;
-}
-
-export interface BackupCorpusVolumeSummaryView {
-  readonly volumeId: string;
-  readonly fileName: string;
-  readonly sha256: string;
-  readonly status: string;
-}
-
-export interface RunOnlineBackupPortOptions {
-  readonly includeCorpus?: boolean;
-  readonly corpusDbPath?: string;
-  readonly corpusVolumesSummary?: readonly BackupCorpusVolumeSummaryView[];
-}
-
-export interface TieredBackupManifestPortView extends BackupManifestView {
-  readonly mode?: "fast" | "full";
-  readonly includeCorpus?: boolean;
-  readonly skippedDatabases?: readonly string[];
-  readonly corpusDbPath?: string | null;
-  readonly corpusVolumesSummary?: readonly BackupCorpusVolumeSummaryView[];
-}
+// Canonical DTOs live in `corpus-v3.ts`, `decision-evolution.ts`, and `executors-policy.ts`;
+// keep port aliases exported for 100% backward compatibility with zero mirrored definitions.
+export type CorpusCascadeSearchPortParams = CorpusCascadeSearchParams;
+export type CorpusCascadeHitView = CorpusCascadeHit;
+export type CorpusCascadeSearchPortResult = CorpusCascadeSearchResult;
+export type CorpusSegmentDetailView = CorpusSegmentDetail;
+export type CorpusSegmentWithContextView = CorpusSegmentWithContext;
+export type CorpusStorageStatsView = CorpusStorageStats;
+export type CorpusFtsIntegrityView = CorpusFtsIntegrityResult;
+export type CorpusSourceWatermarkPortView = CorpusSourceWatermarkView;
+export type CorpusAdapterStateView = CorpusAdapterStateRow;
+export type MarkSessionAnalystPortResult = MarkSessionAnalystResult;
+export type BackupCorpusVolumeSummaryView = BackupCorpusVolumeSummary;
+export type RunOnlineBackupPortOptions = RunOnlineBackupOptions;
+export type TieredBackupManifestPortView = TieredBackupManifestView;
 
 export type StartRelocationPortResult =
   | { readonly ok: true; readonly job: RelocationJobView }
@@ -961,7 +821,7 @@ export interface StoragePort {
   }): boolean;
   getAnalysisOverview(): AnalysisOverviewView;
   pullNextAnalysisBatch(params: {
-    readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
+    readonly groupKind: AnalysisGroupKind;
     readonly batchSize?: number;
     readonly analystSessionUid?: string | null;
     readonly order?: "newest" | "oldest";

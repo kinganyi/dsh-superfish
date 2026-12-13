@@ -5,6 +5,8 @@
  */
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { fetchSuperfish, type SearchHitDto, type SearchResponseDto } from "../api.ts";
+import { useRequestGuard } from "../hooks/useRequestGuard.ts";
+import { isImeComposing } from "../utils/keyboard.ts";
 import { Badge } from "./Primitives.tsx";
 
 export function CommandPalette(props: {
@@ -19,44 +21,43 @@ export function CommandPalette(props: {
   const [searchError, setSearchError] = useState<string | null>(null);
   const [activeIdx, setActiveIdx] = useState<number>(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const reqSeqRef = useRef<number>(0);
+  const searchGuard = useRequestGuard();
 
   useEffect(() => {
     if (props.open) {
       const id = setTimeout(() => inputRef.current?.focus(), 20);
       return () => clearTimeout(id);
     }
-    reqSeqRef.current += 1;
+    searchGuard.invalidate();
     setQuery("");
     setResult(null);
     setSearchError(null);
     setLoading(false);
     setActiveIdx(0);
     return undefined;
-  }, [props.open]);
+  }, [props.open, searchGuard]);
 
   useEffect(() => {
     if (!props.open) return;
     const trimmed = query.trim();
     if (!trimmed) {
-      reqSeqRef.current += 1;
+      searchGuard.invalidate();
       setResult(null);
       setSearchError(null);
       setLoading(false);
       return;
     }
 
-    const controller = new AbortController();
-    const mySeq = ++reqSeqRef.current;
+    const token = searchGuard.next({ abortable: true });
 
     const timer = setTimeout(() => {
       setLoading(true);
       setSearchError(null);
       void fetchSuperfish<SearchResponseDto>(
         `/search?q=${encodeURIComponent(trimmed)}&includeCorpus=${includeCorpus ? "1" : "0"}&limit=15`,
-        { signal: controller.signal },
+        { signal: token.signal },
       ).then((res) => {
-        if (controller.signal.aborted || mySeq !== reqSeqRef.current) return;
+        if (!token.isCurrent()) return;
         setLoading(false);
         if (res.ok) {
           setResult(res.data);
@@ -71,9 +72,9 @@ export function CommandPalette(props: {
 
     return () => {
       clearTimeout(timer);
-      controller.abort();
+      searchGuard.invalidate();
     };
-  }, [props.open, query, includeCorpus]);
+  }, [props.open, query, includeCorpus, searchGuard]);
 
   if (!props.open) return null;
 
@@ -122,7 +123,7 @@ export function CommandPalette(props: {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (isImeComposing(e)) return;
               if (e.key === "Escape") {
                 e.preventDefault();
                 e.stopPropagation();

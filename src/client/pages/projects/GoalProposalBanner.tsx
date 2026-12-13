@@ -8,9 +8,10 @@
  * Returns `null` when no pending proposals exist (zero vertical footprint).
  */
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { fetchSuperfish, type GoalProposalDto } from "../../api.ts";
+import { fetchSuperfish, jsonRequestInit, type GoalProposalDto } from "../../api.ts";
 import { Badge } from "../../components/Primitives.tsx";
 import { GOAL_PROPOSAL_STATUS_META, SUBJECT_ID_ZH, SUBJECT_KIND_ZH } from "../../i18n-labels.ts";
+import { formatIso } from "../../utils/format.ts";
 
 function formatProposer(p: GoalProposalDto): string {
   if (p.proposedByKind === "human") {
@@ -56,11 +57,7 @@ export function GoalProposalBanner(props: {
     const note = (notes[proposal.proposalId] ?? "").trim();
     const res = await fetchSuperfish(
       `/projects/${encodeURIComponent(props.projectKey)}/goal-proposals/${encodeURIComponent(proposal.proposalId)}/${action}`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(note ? { note } : {}),
-      },
+      jsonRequestInit(note ? { note } : {}),
     );
     setBusyId(null);
     if (!res.ok) {
@@ -124,7 +121,7 @@ export function GoalProposalBanner(props: {
                   <span style={{ fontWeight: 600, color: "var(--sf-ink)" }}>草案标题：{p.title}</span>
                   <span style={{ color: "var(--sf-ink-2)" }}>起草人：{formatProposer(p)}</span>
                   <span style={{ color: "var(--sf-ink-3)" }}>
-                    {p.createdAt.slice(5, 16).replace("T", " ")}
+                    {formatIso(p.createdAt, "short")}
                   </span>
                 </div>
                 {p.rationale && (

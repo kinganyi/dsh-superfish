@@ -3,12 +3,12 @@
  * Immutable Audits (`sf_audit`), Budgets & Deciders (`sf_ai_budget`, `sf_deciders`),
  * Layer 5/6 Outbound Approvals (`sf_approvals`), and 3-DB Online Hot Backup (`backupSqlite`).
  */
-import { createHash } from "node:crypto";
-import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type {
   AiBudgetView,
   AuditRowView,
+  BackupCorpusVolumeSummary,
   BackupEntryView,
   BackupManifestView,
   DeciderView,
@@ -18,60 +18,19 @@ import type {
   ExecutorProbeStatus,
   ExecutorView,
   PolicyView,
+  RunOnlineBackupOptions,
+  TieredBackupManifestView,
 } from "../domain/executors-policy.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
 import { backupSqlite, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
+import { parseJsonSafe, sha256FileStream, strOrNull } from "./store-helpers.ts";
 import { atomicWriteFile } from "./versioned-file-store.ts";
 
-export interface BackupCorpusVolumeSummary {
-  readonly volumeId: string;
-  readonly fileName: string;
-  readonly sha256: string;
-  readonly status: string;
-}
-
-export interface RunOnlineBackupOptions {
-  readonly includeCorpus?: boolean;
-  readonly corpusDbPath?: string;
-  readonly corpusVolumesSummary?: readonly BackupCorpusVolumeSummary[];
-}
-
-export interface TieredBackupManifestView extends BackupManifestView {
-  readonly mode?: "fast" | "full";
-  readonly includeCorpus?: boolean;
-  readonly skippedDatabases?: readonly string[];
-  readonly corpusDbPath?: string | null;
-  readonly corpusVolumesSummary?: readonly BackupCorpusVolumeSummary[];
-}
-
-function parseJsonSafe<T>(raw: unknown, fallback: T): T {
-  if (typeof raw !== "string" || raw.length === 0) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function strOrNull(v: unknown): string | null {
-  return v === null || v === undefined ? null : String(v);
-}
-
-function sha256File(filePath: string): Promise<string> {
-  return new Promise((resolveHash, rejectHash) => {
-    const hash = createHash("sha256");
-    const stream = createReadStream(filePath, { highWaterMark: 4 * 1024 * 1024 });
-    stream.on("data", (chunk) => {
-      hash.update(chunk);
-    });
-    stream.on("error", (err) => {
-      rejectHash(err);
-    });
-    stream.on("end", () => {
-      resolveHash(hash.digest("hex"));
-    });
-  });
-}
+export type {
+  BackupCorpusVolumeSummary,
+  RunOnlineBackupOptions,
+  TieredBackupManifestView,
+};
 
 export class M5ExecutorsPolicyStore {
   private readonly controlDb: SqlDatabase;
@@ -473,7 +432,7 @@ export class M5ExecutorsPolicyStore {
         files.push({
           name: t.name,
           sizeBytes: st.size,
-          sha256: await sha256File(dest),
+          sha256: await sha256FileStream(dest),
         });
       }
 

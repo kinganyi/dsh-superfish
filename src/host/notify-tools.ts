@@ -11,45 +11,29 @@
  */
 import type { EngineForTools } from "../domain/engine.ts";
 import type { AttentionKind } from "../domain/storage-port.ts";
-import { ChannelNotifier, type NotificationStyle } from "./channel-notifier.ts";
-import type {
-  DshJsonSchemaNode,
-  DshTextContentBlock,
-  DshToolDefinitionLike,
-  DshToolExecContextLike,
-} from "./steering-tools.ts";
-import { resolveTrustedToolActor, toLosslessJsonObject } from "./steering-tools.ts";
+import {
+  ChannelNotifier,
+  VALID_ATTENTION_KINDS,
+  type NotificationStyle,
+} from "./channel-notifier.ts";
+import {
+  DEFAULT_TOOL_OUTPUT,
+  resolveTrustedToolActor,
+  toLosslessJsonObject,
+  toolErrorResponse,
+  type DshToolDefinitionLike,
+  type DshToolExecContextLike,
+} from "./tool-primitives.ts";
 
 export interface NotifyToolsDeps {
   readonly engine: EngineForTools;
   readonly channelNotifier?: ChannelNotifier;
 }
 
-const OBJECT_OUTPUT_SCHEMA: DshJsonSchemaNode & { readonly type: "object" } = {
-  type: "object",
-};
-
-const VALID_ATTENTION_KINDS: ReadonlySet<string> = new Set([
-  "stuck",
-  "ready",
-  "done",
-  "review",
-  "approval",
-  "alert",
-  "digest",
-]);
-
-function renderJsonText(_args: unknown, value: unknown): DshTextContentBlock[] {
-  return [{ type: "text", text: JSON.stringify(value, null, 2) }];
-}
-
 export function buildNotifyToolDefinitions(
   deps: NotifyToolsDeps,
 ): readonly DshToolDefinitionLike[] {
-  const defaultOutput = {
-    schema: OBJECT_OUTPUT_SCHEMA,
-    render: renderJsonText,
-  };
+  const defaultOutput = DEFAULT_TOOL_OUTPUT;
   const fallbackNotifier = deps.channelNotifier ?? new ChannelNotifier({ engine: deps.engine });
 
   return [
@@ -116,12 +100,7 @@ export function buildNotifyToolDefinitions(
           { sensitive: true, defaultFallback: "notify_bot" },
         );
         if (!actor.ok) {
-          return toLosslessJsonObject({
-            ok: false,
-            error: actor.error,
-            message: actor.message,
-            recordedBy: "tool:superfish_notify",
-          });
+          return toolErrorResponse("superfish_notify", actor.error, actor.message);
         }
 
         const channel = String(args.channel ?? "").trim().toLowerCase();

@@ -11,11 +11,11 @@
  *  - Supports `notify` (structured card text) and `direct` (concise plain text) styles,
  *    `dryRun` preview, injectable `fetchImpl` for offline tests, and `registerAdapter(...)`.
  */
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { homedir } from "node:os";
+import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { SuperfishEngine } from "../domain/engine.ts";
 import type { ActorKind, AttributionEnvelope } from "../domain/executors-policy.ts";
+import { resolveDshHomeDir } from "./host-ctx.ts";
 import { nowIso } from "../domain/ids.ts";
 import type {
   AttentionDeliveryMode,
@@ -129,23 +129,21 @@ export interface ChannelNotifierOptions {
 const DEFAULT_HTTP_TIMEOUT_MS = 10_000;
 const VALID_HTTPS_URL_RE = /^https:\/\/[^\s]+$/i;
 
+export const VALID_ATTENTION_KINDS: ReadonlySet<string> = new Set([
+  "stuck",
+  "ready",
+  "done",
+  "review",
+  "approval",
+  "alert",
+  "digest",
+]);
+
 function resolveCredentialsYamlPath(explicit?: string): string {
   if (typeof explicit === "string" && explicit.trim().length > 0) {
     return resolve(explicit.trim());
   }
-  const envHome = process.env.DSH_HOME;
-  if (typeof envHome === "string" && envHome.trim().length > 0) {
-    return join(resolve(envHome.trim()), ".credentials.yaml");
-  }
-  try {
-    const realDshDir = realpathSync(join(homedir(), ".dsh"));
-    if (realDshDir) {
-      return join(realDshDir, ".credentials.yaml");
-    }
-  } catch {
-    /* fallback to homedir */
-  }
-  return join(homedir(), ".dsh", ".credentials.yaml");
+  return join(resolveDshHomeDir(), ".credentials.yaml");
 }
 
 /**

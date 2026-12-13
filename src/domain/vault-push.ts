@@ -2,6 +2,7 @@
  * M3 Domain Core — Personal Knowledge Base (Vault), AI Batch Ingestion,
  * KV-Cache-Safe `InjectAssembler`, and `PushEngine`.
  */
+import { parseYamlFrontmatter } from "./frontmatter.ts";
 
 export interface MemoryEntryView {
   readonly entryId: string;
@@ -116,107 +117,18 @@ export interface ParsedMarkdownDoc {
   readonly wikilinks: ReadonlyArray<{ readonly lineNo: number; readonly targetRaw: string; readonly targetNorm: string }>;
 }
 
-function unquoteYamlScalar(raw: string): string {
-  const val = raw.trim();
-  if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
-    try {
-      const parsed = JSON.parse(val);
-      if (typeof parsed === "string") return parsed;
-    } catch {
-      // fall through
-    }
-    return val.slice(1, -1);
-  }
-  if (val.startsWith("'") && val.endsWith("'") && val.length >= 2) {
-    return val.slice(1, -1).replace(/''/g, "'");
-  }
-  return val;
-}
-
 /**
  * Extracts title, YAML frontmatter (including multiline lists/blocks), and `[[wikilink]]` references
  * with line numbers (skipping fenced code blocks and inline code spans).
  */
 export function parseVaultMarkdown(relPath: string, body: string): ParsedMarkdownDoc {
-  const frontmatter: Record<string, unknown> = {};
-  let contentStartLine = 1;
+  const parsedFm = parseYamlFrontmatter(body, {
+    lowercaseKeys: false,
+    acceptDotClose: true,
+  });
+  const frontmatter = parsedFm.data;
+  const contentStartLine = parsedFm.contentStartLine;
   const lines = body.replace(/\r\n/g, "\n").split("\n");
-
-  if (lines[0]?.trim() === "---") {
-    let closingIdx = -1;
-    for (let i = 1; i < lines.length; i += 1) {
-      const t = lines[i]?.trim();
-      if (t === "---" || t === "...") {
-        closingIdx = i;
-        break;
-      }
-    }
-    if (closingIdx > 0) {
-      contentStartLine = closingIdx + 2;
-      let activeKey: string | null = null;
-      let activeMode: "list" | "block" | null = null;
-      let blockBuf: string[] = [];
-
-      const flushBlock = (): void => {
-        if (activeKey && activeMode === "block") {
-          frontmatter[activeKey] = blockBuf.join("\n").trim();
-        }
-        activeKey = null;
-        activeMode = null;
-        blockBuf = [];
-      };
-
-      for (let i = 1; i < closingIdx; i += 1) {
-        const rawLine = lines[i] ?? "";
-        if (activeKey && activeMode === "list") {
-          const itemMatch = rawLine.match(/^\s+-\s+(.*)$/);
-          if (itemMatch) {
-            const arr = Array.isArray(frontmatter[activeKey]) ? (frontmatter[activeKey] as string[]) : [];
-            arr.push(unquoteYamlScalar(itemMatch[1]!));
-            frontmatter[activeKey] = arr;
-            continue;
-          }
-          if (rawLine.trim().length === 0) continue;
-          flushBlock();
-        } else if (activeKey && activeMode === "block") {
-          if (/^\s+/.test(rawLine) || rawLine.trim().length === 0) {
-            blockBuf.push(rawLine.replace(/^\s{2}/, ""));
-            continue;
-          }
-          flushBlock();
-        }
-
-        const m = rawLine.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
-        if (!m) continue;
-        const key = m[1]!;
-        const rest = m[2]!.trim();
-        if (rest === "" || rest === "|" || rest === ">" || rest === "|-" || rest === ">-") {
-          activeKey = key;
-          if (rest === "") {
-            activeMode = "list";
-            frontmatter[key] = [];
-          } else {
-            activeMode = "block";
-            blockBuf = [];
-          }
-        } else if (rest.startsWith("[") && rest.endsWith("]")) {
-          try {
-            const parsed = JSON.parse(rest);
-            frontmatter[key] = Array.isArray(parsed) ? parsed.map(String) : unquoteYamlScalar(rest);
-          } catch {
-            frontmatter[key] = rest
-              .slice(1, -1)
-              .split(",")
-              .map((s) => unquoteYamlScalar(s))
-              .filter(Boolean);
-          }
-        } else {
-          frontmatter[key] = unquoteYamlScalar(rest);
-        }
-      }
-      flushBlock();
-    }
-  }
 
   let headingTitle = "";
   const wikilinks: Array<{ readonly lineNo: number; readonly targetRaw: string; readonly targetNorm: string }> = [];

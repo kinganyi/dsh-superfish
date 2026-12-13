@@ -24,6 +24,7 @@ import {
 } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
+import { nowIso } from "../domain/ids.ts";
 
 export interface LockRecord {
   readonly pid: number;
@@ -90,7 +91,7 @@ function formatHolderInfo(holder: LockRecord | null): string {
 }
 
 function tryAcquireReapClaim(claimPath: string, claimStaleMs: number): boolean {
-  const claimPayload = `${JSON.stringify({ pid: process.pid, host: hostname(), at: new Date().toISOString() })}\n`;
+  const claimPayload = `${JSON.stringify({ pid: process.pid, host: hostname(), at: nowIso() })}\n`;
   for (let i = 0; i < 2; i += 1) {
     try {
       const fd = openSync(claimPath, "wx", 0o600);
@@ -219,7 +220,7 @@ export class DirLock {
       pid: process.pid,
       host: hostname(),
       token: randomBytes(16).toString("hex"),
-      acquiredAt: new Date().toISOString(),
+      acquiredAt: nowIso(),
     };
     const payload = `${JSON.stringify(record)}\n`;
 

@@ -8,7 +8,9 @@
  *  4. `ctx.actionCards` client body for `superfish.decision` — strict `ActionCardResult` verification, full terminal phases, theme-safe inputs.
  */
 import { useCallback, useEffect, useState, type MouseEvent, type ReactNode } from "react";
-import { fetchSuperfish, type DecisionProposalDto, type OverviewDto, type SessionDto } from "./api.ts";
+import { fetchSuperfish, jsonRequestInit, type DecisionProposalDto, type OverviewDto, type SessionDto } from "./api.ts";
+import { usePolling } from "./hooks/usePolling.ts";
+import { createEnterHandler } from "./utils/keyboard.ts";
 
 /** In-memory cache backing `SuperfishAssistantCaseTagger` across virtual-list unmounts. */
 const taggedCaseMemory = new Map<string, "golden" | "negative">();
@@ -76,22 +78,15 @@ export function SuperfishSidebarBadge(props: {
 } = {}): ReactNode {
   const [count, setCount] = useState<number>(0);
 
-  useEffect(() => {
-    let active = true;
-    const poll = async (): Promise<void> => {
-      if (typeof document !== "undefined" && document.hidden) return;
+  usePolling(
+    async () => {
       const res = await fetchSuperfish<OverviewDto>("/overview");
-      if (active && res.ok) {
+      if (res.ok) {
         setCount(res.data.counts.readyDecisions);
       }
-    };
-    void poll();
-    const timer = setInterval(() => void poll(), 30_000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, []);
+    },
+    { enabled: true, intervalMs: 30_000, immediate: true },
+  );
 
   if (count <= 0) return null;
 
@@ -325,10 +320,9 @@ export function SuperfishAssistantCaseTagger(props: {
       setSaving(kind);
       setErrMsg(null);
       const { titleHint, excerpt } = resolveContextExcerpt(e.currentTarget);
-      const res = await fetchSuperfish<{ readonly signalId: string }>("/evolution/signals/case-tag", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
+      const res = await fetchSuperfish<{ readonly signalId: string }>(
+        "/evolution/signals/case-tag",
+        jsonRequestInit({
           scopeId: "general",
           kind,
           title: kind === "golden" ? `对话好案例：${titleHint}` : `对话反例：${titleHint}`,
@@ -336,7 +330,7 @@ export function SuperfishAssistantCaseTagger(props: {
           sessionId: props.sessionId,
           actor: "owner",
         }),
-      });
+      );
       setSaving(null);
       if (res.ok) {
         writePersistedCaseTag(props.sessionId, props.messageId, kind);
@@ -657,13 +651,10 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
           <input
             value={reason}
             onChange={(e) => setReason(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-              if (e.key === "Enter" && !busy) {
-                e.preventDefault();
-                void runVerb("reject", { reason }, "已拒绝并沉淀为反例。");
-              }
-            }}
+            onKeyDown={createEnterHandler(
+              () => void runVerb("reject", { reason }, "已拒绝并沉淀为反例。"),
+              { guard: () => !busy },
+            )}
             placeholder="一句话说明原因（静默沉淀为反例）"
             style={{ ...L1_INPUT_STYLE, flex: 1, minWidth: 160 }}
           />

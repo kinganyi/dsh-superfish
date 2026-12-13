@@ -9,9 +9,10 @@
  *  - Delegation plan result displays full `candidates` scoring breakdown and `mountedFunctions`.
  *  - Complete ARIA `role="tablist"` / `role="tab"` / `aria-selected` semantics.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
+  jsonRequestInit,
   type BotDetailDto,
   type DelegationPlanDto,
   type FunctionBriefDto,
@@ -20,38 +21,27 @@ import {
   type SessionDto,
 } from "../api.ts";
 import {
+  CASE_KIND_ZH,
+  CASE_SOURCE_ZH,
+  FUNCTION_STATUS_META,
   labelSubject,
   MEMORY_KIND_ZH,
   SESSION_STATUS_META,
 } from "../i18n-labels.ts";
-import { Badge, ErrorBanner, StatusDot } from "../components/Primitives.tsx";
+import {
+  Badge,
+  CopyButton,
+  ErrorBanner,
+  InlineConfirmButton,
+  NoticeBanner,
+  StatusDot,
+} from "../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
+import { useRequestGuard } from "../hooks/useRequestGuard.ts";
+import { formatIso } from "../utils/format.ts";
+import { createEnterHandler } from "../utils/keyboard.ts";
 
 type SubView = "bots" | "functions" | "delegation";
-
-const STATUS_META: Readonly<Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "danger" | "neutral" }>> = {
-  published: { label: "已上线 · 可调用技能", tone: "ok" },
-  review: { label: "审阅中", tone: "warn" },
-  draft: { label: "草稿", tone: "neutral" },
-  blocked: { label: "已熔断", tone: "danger" },
-  deprecated: { label: "已弃用", tone: "neutral" },
-  retired: { label: "已退役", tone: "neutral" },
-};
-
-const CASE_KIND_ZH: Readonly<Record<string, string>> = {
-  golden: "正例",
-  negative: "反例",
-  calibration: "定稿对照",
-  regression: "回归用例",
-};
-
-const CASE_SOURCE_ZH: Readonly<Record<string, string>> = {
-  manual: "手动录入",
-  human_tag: "会话标注",
-  edit_diff: "改后采纳留档",
-  reject_reason: "拒绝负反馈",
-  replay: "后台回放",
-};
 
 const FN_FILTER_OPTIONS: readonly SfSelectOption<"all" | "published" | "review" | "draft">[] = [
   { value: "all", label: "全部状态" },
@@ -64,11 +54,6 @@ const CASE_KIND_OPTIONS: readonly SfSelectOption<"golden" | "negative">[] = [
   { value: "golden", label: "正例（希望保持的做法）" },
   { value: "negative", label: "反例（必须避免的做法）" },
 ];
-
-function formatShortTimestamp(iso: string | null | undefined): string {
-  if (!iso) return "—";
-  return iso.length >= 16 ? iso.slice(5, 16).replace("T", " ") : iso;
-}
 
 function resolveMemoryOriginLabel(
   mem: MemoryEntryDto,
@@ -159,8 +144,8 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
   const [botExtrasLoading, setBotExtrasLoading] = useState<boolean>(false);
   const [botExtrasError, setBotExtrasError] = useState<{ readonly code: string; readonly message: string } | null>(null);
 
-  const fnReqSeqRef = useRef<number>(0);
-  const botExtrasReqSeqRef = useRef<number>(0);
+  const fnGuard = useRequestGuard();
+  const botExtrasGuard = useRequestGuard();
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -196,13 +181,13 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
   }, []);
 
   const loadFnDetail = useCallback(async (id: string) => {
-    const mySeq = ++fnReqSeqRef.current;
+    const req = fnGuard.next();
     if (!id) {
       setFnDetail(null);
       return;
     }
     const res = await fetchSuperfish<FunctionDetailDto>(`/functions/${encodeURIComponent(id)}`);
-    if (mySeq !== fnReqSeqRef.current) return;
+    if (!req.isCurrent()) return;
     if (!res.ok) {
       setError({ code: res.code, message: `加载职能详情失败：${res.message}` });
       return;
@@ -210,10 +195,10 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
     setFnDetail(res.data);
     setExportedMd(null);
     setAddingCase(false);
-  }, []);
+  }, [fnGuard]);
 
   const loadBotExtras = useCallback(async (botId: string) => {
-    const mySeq = ++botExtrasReqSeqRef.current;
+    const req = botExtrasGuard.next();
     if (!botId) {
       setBotSessions([]);
       setBotMemories([]);
@@ -227,7 +212,7 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
       fetchSuperfish<readonly SessionDto[]>(`/bots/${encodeURIComponent(botId)}/sessions`),
       fetchSuperfish<readonly MemoryEntryDto[]>(`/bots/${encodeURIComponent(botId)}/memories?limit=50`),
     ]);
-    if (mySeq !== botExtrasReqSeqRef.current) return;
+    if (!req.isCurrent()) return;
     if (sessRes.ok) {
       setBotSessions(sessRes.data);
     } else {
@@ -248,7 +233,7 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
       });
     }
     setBotExtrasLoading(false);
-  }, []);
+  }, [botExtrasGuard]);
 
   useEffect(() => {
     void loadAll();
@@ -338,7 +323,7 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
     setError(null);
     const res = await fetchSuperfish<BotDetailDto>(
       `/bots/${encodeURIComponent(selectedBot.botId)}/freeze-avoid`,
-      { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
+      jsonRequestInit({}),
     );
     if (!res.ok) {
       setError({ code: res.code, message: res.message });
@@ -523,17 +508,13 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
     setError(null);
     const res = await fetchSuperfish<FunctionDetailDto>(
       `/functions/${encodeURIComponent(fnDetail.functionId)}/status`,
-      {
-        method: "PATCH",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ status, reason: "owner_console_transition" }),
-      },
+      jsonRequestInit({ status, reason: "owner_console_transition" }, "PATCH"),
     );
     if (!res.ok) {
       setError({ code: res.code, message: `变更职能状态失败：${res.message}` });
       return;
     }
-    setNotice(`职能「${res.data.name}」状态已更新为 ${STATUS_META[status]?.label ?? status}`);
+    setNotice(`职能「${res.data.name}」状态已更新为 ${FUNCTION_STATUS_META[status]?.label ?? status}`);
     await loadAll();
     await loadFnDetail(fnDetail.functionId);
   };
@@ -644,24 +625,7 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void loadAll()} />}
-      {notice && (
-        <div
-          style={{
-            padding: "8px 12px",
-            borderRadius: 8,
-            background: "var(--sf-ok-soft)",
-            border: "1px solid var(--sf-ok-border)",
-            color: "var(--sf-ok)",
-            fontSize: 12.5,
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-          }}
-        >
-          <span>{notice}</span>
-          <button type="button" className="sf-btn" onClick={() => setNotice(null)}>关闭</button>
-        </div>
-      )}
+      {notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />}
 
       {/* Top sub-view switcher */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
@@ -790,9 +754,9 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
                                 || selectedBot.activeWriter.sessionUid.slice(0, 14)}
                             </strong>
                             <span style={{ color: "var(--sf-ink-3)", marginLeft: 6 }}>
-                              （获锁于 {selectedBot.activeWriter.acquiredAt.slice(5, 16).replace("T", " ")}
+                              （获锁于 {formatIso(selectedBot.activeWriter.acquiredAt, "short")}
                               {selectedBot.activeWriter.expiresAt
-                                ? ` · 租约至 ${selectedBot.activeWriter.expiresAt.slice(11, 16)}`
+                                ? ` · 租约至 ${formatIso(selectedBot.activeWriter.expiresAt, "time").slice(0, 5)}`
                                 : ""}）
                             </span>
                           </span>
@@ -895,20 +859,14 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
                           红线禁忌{selectedBot.avoidFrozen ? "（已锁定）" : ""}
                         </span>
                         {!selectedBot.avoidFrozen && (
-                          confirmFreeze ? (
-                            <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
-                              <button type="button" className="sf-btn sf-btn-danger" style={{ padding: "2px 7px", fontSize: 11.5 }} onClick={() => void handleFreezeAvoid()}>
-                                确认永久冻结
-                              </button>
-                              <button type="button" className="sf-btn" style={{ padding: "2px 7px", fontSize: 11.5 }} onClick={() => setConfirmFreeze(false)}>
-                                取消
-                              </button>
-                            </div>
-                          ) : (
-                            <button type="button" className="sf-btn" style={{ padding: "2px 7px", fontSize: 11.5 }} onClick={() => setConfirmFreeze(true)}>
-                              永久冻结
-                            </button>
-                          )
+                          <InlineConfirmButton
+                            label="永久冻结"
+                            confirmLabel="确认永久冻结"
+                            confirming={confirmFreeze}
+                            onConfirmingChange={setConfirmFreeze}
+                            onConfirm={handleFreezeAvoid}
+                            buttonStyle={{ padding: "2px 7px", fontSize: 11.5 }}
+                          />
                         )}
                       </div>
                       <textarea
@@ -986,7 +944,7 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
                   <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 290 }}>
                     {filteredCatalog.map((f) => {
                       const mounted = mountedSet.has(f.functionId);
-                      const meta = STATUS_META[f.status] ?? { label: f.status, tone: "neutral" as const };
+                      const meta = FUNCTION_STATUS_META[f.status] ?? { label: f.status, tone: "neutral" as const };
                       return (
                         <div
                           key={f.functionId}
@@ -1111,7 +1069,7 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
                               </div>
                             </div>
                             <div style={{ fontSize: 11.5, color: "var(--sf-ink-3)", whiteSpace: "nowrap", flexShrink: 0 }}>
-                              活跃：{formatShortTimestamp(sess.lastSeenAt ?? sess.openedAt)}
+                              活跃：{formatIso(sess.lastSeenAt ?? sess.openedAt, "short")}
                             </div>
                           </div>
                         );
@@ -1172,7 +1130,7 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
                                 {!mem.aiVisible && <Badge tone="warn">仅人类可见</Badge>}
                               </div>
                               <span style={{ fontSize: 11.5, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>
-                                更新：{formatShortTimestamp(mem.updatedAt)}
+                                更新：{formatIso(mem.updatedAt, "short")}
                               </span>
                             </div>
                             <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)", lineHeight: 1.5 }}>
@@ -1265,8 +1223,8 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
                     <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         <h3 style={{ margin: 0, fontSize: 17 }}>{fnDetail.name}</h3>
-                        <Badge tone={STATUS_META[fnDetail.status]?.tone ?? "neutral"}>
-                          {STATUS_META[fnDetail.status]?.label ?? fnDetail.status}
+                        <Badge tone={FUNCTION_STATUS_META[fnDetail.status]?.tone ?? "neutral"}>
+                          {FUNCTION_STATUS_META[fnDetail.status]?.label ?? fnDetail.status}
                         </Badge>
                         <Badge tone="neutral">成熟度 {fnDetail.level} · v{fnDetail.revision}</Badge>
                         <Badge tone="accent">验收标准与等级仅所有者可定</Badge>
@@ -1375,7 +1333,15 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
 
                   {exportedMd && (
                     <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                      <strong style={{ fontSize: 12.5 }}>导出的标准技能包（Markdown 格式，可直接跨设备分享或复用）</strong>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <strong style={{ fontSize: 12.5 }}>导出的标准技能包（Markdown 格式，可直接跨设备分享或复用）</strong>
+                        <CopyButton
+                          text={exportedMd}
+                          label="复制 Markdown"
+                          style={{ fontSize: 11.5, padding: "2px 8px" }}
+                          onFallback={() => setNotice("请手动选中下方 Markdown 内容复制。")}
+                        />
+                      </div>
                       <pre className="sf-pre sf-mono" style={{ maxHeight: 220 }}>{exportedMd}</pre>
                     </div>
                   )}
@@ -1482,13 +1448,7 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
               placeholder="输入一个真实任务（如：给 AI 漫剧第一集写分镜提示词并核查违禁词）…"
               value={delegationTask}
               onChange={(e) => setDelegationTask(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  void handlePlanDelegation();
-                }
-              }}
+              onKeyDown={createEnterHandler(() => void handlePlanDelegation())}
             />
             <button type="button" className="sf-btn sf-btn-primary" disabled={!delegationTask.trim()} onClick={() => void handlePlanDelegation()}>
               试算最佳人选

@@ -3,10 +3,11 @@
  * Mounted with `key={projectKey}` to guarantee zero cross-project draft bleed,
  * with request-sequence race protection and explicit error reporting.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { fetchSuperfish, type DocContentDto, type DocRecordDto, type ProjectDetailDto } from "../../api.ts";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { fetchSuperfish, jsonRequestInit, type DocContentDto, type DocRecordDto, type ProjectDetailDto } from "../../api.ts";
 import { Badge } from "../../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
+import { useRequestGuard } from "../../hooks/useRequestGuard.ts";
 
 export function GoalBlock(props: {
   readonly projectKey: string;
@@ -23,34 +24,34 @@ export function GoalBlock(props: {
   const [draftContent, setDraftContent] = useState<string>(props.goalDoc?.content ?? "");
   const [saving, setSaving] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<{ readonly ok: boolean; readonly text: string } | null>(null);
-  const versionReqSeqRef = useRef<number>(0);
+  const versionGuard = useRequestGuard();
 
   useEffect(() => {
-    versionReqSeqRef.current += 1;
+    versionGuard.invalidate();
     setSelectedDocId(props.goalDoc?.docId ?? "");
     setDraftTitle(props.goalDoc?.title ?? `${props.projectName} 目标`);
     setDraftContent(props.goalDoc?.content ?? "");
     setLoadedDoc(null);
     setShowDiff(false);
     setEditing(false);
-  }, [props.goalDoc, props.projectName]);
+  }, [props.goalDoc, props.projectName, versionGuard]);
 
   const loadVersionContent = useCallback(
     async (docId: string, diffMode: boolean) => {
       if (!docId) return;
-      const mySeq = ++versionReqSeqRef.current;
+      const req = versionGuard.next();
       const idx = versions.findIndex((v) => v.docId === docId);
       const prevDoc = idx >= 0 && idx + 1 < versions.length ? versions[idx + 1] : null;
       const qs = diffMode && prevDoc ? `?compareTo=${encodeURIComponent(prevDoc.docId)}` : "";
       const res = await fetchSuperfish<DocContentDto>(`/docs/${encodeURIComponent(docId)}/content${qs}`);
-      if (mySeq !== versionReqSeqRef.current) return;
+      if (!req.isCurrent()) return;
       if (!res.ok) {
         setFeedback({ ok: false, text: `读取目标版本失败：${res.message}` });
         return;
       }
       setLoadedDoc(res.data);
     },
-    [versions],
+    [versions, versionGuard],
   );
 
   const handleVersionChange = (nextId: string): void => {
@@ -72,11 +73,7 @@ export function GoalBlock(props: {
     setFeedback(null);
     const res = await fetchSuperfish<DocRecordDto>(
       `/projects/${encodeURIComponent(props.projectKey)}/goal`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ title: draftTitle, content: draftContent }),
-      },
+      jsonRequestInit({ title: draftTitle, content: draftContent }),
     );
     setSaving(false);
     if (!res.ok) {

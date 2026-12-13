@@ -15,6 +15,7 @@
  *   so BOTH `'agent/disposed'` AND plugin teardown (`ctx.effect`) clean up 100% of guards/listeners
  *   with zero leaked references!
  */
+import { extractHostSessionId } from "../app/host-session-identity.ts";
 import type { EngineForRuntime } from "../domain/engine.ts";
 import {
   extractTargetPathsFromArgs,
@@ -56,15 +57,7 @@ interface AgentsListLike {
 }
 
 function resolveSessionId(execAgent: AgentRefLike | undefined, fallbackAgent: AgentRefLike | undefined): string {
-  return (
-    execAgent?.id
-    ?? execAgent?.session?.id
-    ?? execAgent?.sessionId
-    ?? fallbackAgent?.id
-    ?? fallbackAgent?.session?.id
-    ?? fallbackAgent?.sessionId
-    ?? ""
-  );
+  return extractHostSessionId(execAgent) ?? extractHostSessionId(fallbackAgent) ?? "";
 }
 
 function extractRawArgs(exec: ToolExecutionLike): unknown {
@@ -92,7 +85,7 @@ export function installAgentScopeGuards(deps: {
   const attachAgent = (agent: AgentLike | undefined): void => {
     if (!agent || !agent.ctx) return;
 
-    const agentKey = agent.id ?? agent.session?.id ?? agent.sessionId ?? `agent_${++fallbackCounter}`;
+    const agentKey = extractHostSessionId(agent) ?? `agent_${++fallbackCounter}`;
     disposeAgentKey(agentKey);
 
     const localCleanups: Array<() => void> = [];
@@ -193,7 +186,7 @@ export function installAgentScopeGuards(deps: {
           : payload
       ) as AgentLike | undefined;
       if (!agent) return;
-      const key = agent.id ?? agent.session?.id ?? agent.sessionId;
+      const key = extractHostSessionId(agent);
       if (key) disposeAgentKey(key);
     });
   }

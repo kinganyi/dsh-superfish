@@ -4,6 +4,7 @@
  */
 import type { TimelineMeasure } from "./timeline.ts";
 import type { GoalProposalView, ProjectMembershipView } from "./project-governance.ts";
+import { isSameOrSubPathKey, normalizePathKey } from "./path-utils.ts";
 
 export interface ProjectRootView {
   readonly rootId: string;
@@ -400,51 +401,25 @@ export interface DiffLine {
 
 /**
  * Pure cross-platform path normalization (handles Windows drive case & slashes without `node:fs`).
+ * Delegates to the single canonical implementation in `./path-utils.ts`.
  */
 export function normalizePathString(raw: string): string {
-  const trimmed = raw.trim().replace(/\\/g, "/");
-  if (trimmed.length === 0) return "";
-  // Collapse duplicate slashes except leading UNC `//`
-  const collapsed = trimmed.startsWith("//")
-    ? `//${trimmed.slice(2).replace(/\/+/g, "/")}`
-    : trimmed.replace(/\/+/g, "/");
-  // Drop trailing slash except root `/` or `c:/`
-  const withoutTrailing =
-    collapsed.length > 1 && !/^[A-Za-z]:\/$/.test(collapsed)
-      ? collapsed.replace(/\/+$/, "")
-      : collapsed;
-  // Normalize Windows drive letter to lowercase for deterministic matching
-  if (/^[A-Za-z]:/.test(withoutTrailing)) {
-    return withoutTrailing.toLowerCase();
-  }
-  return withoutTrailing;
+  return normalizePathKey(raw);
 }
 
 /**
  * Matches a session `cwd` against project `root_path` bindings using longest-prefix win.
+ * @deprecated Prefer `matchProjectRootByCwd` (multi-root + stream-level binding). Retained for backward compatibility.
  */
 export function matchProjectByCwd(
   projects: ReadonlyArray<{ readonly projectId: string; readonly rootPath: string | null }>,
   cwd: string | null | undefined,
 ): string | null {
-  if (!cwd || cwd.trim().length === 0) return null;
-  const normCwd = normalizePathString(cwd);
-  if (!normCwd) return null;
-
-  let bestId: string | null = null;
-  let bestLen = -1;
-  for (const p of projects) {
-    if (!p.rootPath) continue;
-    const normRoot = normalizePathString(p.rootPath);
-    if (!normRoot) continue;
-    const exact = normCwd === normRoot;
-    const child = normCwd.startsWith(normRoot.endsWith("/") ? normRoot : `${normRoot}/`);
-    if ((exact || child) && normRoot.length > bestLen) {
-      bestLen = normRoot.length;
-      bestId = p.projectId;
-    }
-  }
-  return bestId;
+  const matched = matchProjectRootByCwd(
+    projects.map((p) => ({ projectId: p.projectId, path: p.rootPath })),
+    cwd,
+  );
+  return matched ? matched.projectId : null;
 }
 
 /**
@@ -557,11 +532,9 @@ export function matchProjectRootByCwd(
   let bestLen = -1;
   for (const r of roots) {
     if (!r.path) continue;
-    const normRoot = normalizePathString(r.path);
+    const normRoot = normalizePathKey(r.path);
     if (!normRoot) continue;
-    const exact = normCwd === normRoot;
-    const child = normCwd.startsWith(normRoot.endsWith("/") ? normRoot : `${normRoot}/`);
-    if ((exact || child) && normRoot.length > bestLen) {
+    if (isSameOrSubPathKey(normCwd, normRoot) && normRoot.length > bestLen) {
       bestLen = normRoot.length;
       best = { projectId: r.projectId, streamId: r.streamId ?? null };
     }

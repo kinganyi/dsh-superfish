@@ -13,7 +13,7 @@
  *  - IME composition guards on all Enter handlers and zero silent error swallowing.
  *  - Complete ARIA `role="tablist"` / `role="tab"` / `aria-selected` semantics.
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
   type BotBriefDto,
@@ -30,9 +30,17 @@ import {
   type SessionDto,
   type SyncHostSessionsDto,
 } from "../api.ts";
-import { Badge, ErrorBanner, StatusDot } from "../components/Primitives.tsx";
+import { Badge, CopyButton, ErrorBanner, NoticeBanner, StatusDot } from "../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
-import { KR_STATUS_META, PROJECT_STATUS_ZH, PROJECT_TYPE_ZH } from "../i18n-labels.ts";
+import { usePolling } from "../hooks/usePolling.ts";
+import { useRequestGuard } from "../hooks/useRequestGuard.ts";
+import {
+  KR_STATUS_META,
+  PROJECT_STATUS_ZH,
+  PROJECT_TYPE_ZH,
+  SESSION_STATUS_META,
+} from "../i18n-labels.ts";
+import { createEnterHandler, isImeComposing } from "../utils/keyboard.ts";
 import { GoalBlock } from "./projects/GoalBlock.tsx";
 import { GoalProposalBanner } from "./projects/GoalProposalBanner.tsx";
 import { HonestProgressBar, TimelineBar } from "./projects/ProgressBars.tsx";
@@ -43,10 +51,10 @@ import { SteeringConsole } from "./projects/SteeringConsole.tsx";
 type ProjectSubTab = "steering" | "streams" | "goals";
 
 const PROJECT_TYPE_OPTIONS: readonly SfSelectOption<"code" | "content" | "ops" | "mixed">[] = [
-  { value: "code", label: "软件研发", hint: "代码仓库、工程与发布交付" },
-  { value: "content", label: "内容创作", hint: "视频、漫剧、课程与文章系列" },
-  { value: "ops", label: "运营推进", hint: "增长、发布、复盘与协作事项" },
-  { value: "mixed", label: "综合项目", hint: "跨研发、设计与内容的多线协作" },
+  { value: "code", label: PROJECT_TYPE_ZH.code!, hint: "代码仓库、工程与发布交付" },
+  { value: "content", label: PROJECT_TYPE_ZH.content!, hint: "视频、漫剧、课程与文章系列" },
+  { value: "ops", label: PROJECT_TYPE_ZH.ops!, hint: "增长、发布、复盘与协作事项" },
+  { value: "mixed", label: PROJECT_TYPE_ZH.mixed!, hint: "跨研发、设计与内容的多线协作" },
 ];
 
 const CONTENT_KIND_OPTIONS: readonly SfSelectOption<"" | "video" | "article">[] = [
@@ -56,16 +64,16 @@ const CONTENT_KIND_OPTIONS: readonly SfSelectOption<"" | "video" | "article">[] 
 ];
 
 const PROJECT_STATUS_OPTIONS: readonly SfSelectOption<"active" | "paused" | "archived">[] = [
-  { value: "active", label: "推进中" },
-  { value: "paused", label: "已暂停" },
-  { value: "archived", label: "已归档" },
+  { value: "active", label: PROJECT_STATUS_ZH.active! },
+  { value: "paused", label: PROJECT_STATUS_ZH.paused! },
+  { value: "archived", label: PROJECT_STATUS_ZH.archived! },
 ];
 
 const KR_STATUS_OPTIONS: readonly SfSelectOption<"pending" | "in_progress" | "at_risk" | "achieved">[] = [
-  { value: "pending", label: "未启动" },
-  { value: "in_progress", label: "推进中" },
-  { value: "at_risk", label: "有风险" },
-  { value: "achieved", label: "已达成" },
+  { value: "pending", label: KR_STATUS_META.pending!.label },
+  { value: "in_progress", label: KR_STATUS_META.in_progress!.label },
+  { value: "at_risk", label: KR_STATUS_META.at_risk!.label },
+  { value: "achieved", label: KR_STATUS_META.achieved!.label },
 ];
 
 export function ProjectsPage(props: {
@@ -135,11 +143,11 @@ export function ProjectsPage(props: {
   const [krOwnerDraft, setKrOwnerDraft] = useState<string>("");
   const [previewDoc, setPreviewDoc] = useState<DocContentDto | null>(null);
 
-  // Race-condition sequence refs
-  const detailReqSeqRef = useRef<number>(0);
-  const roomReqSeqRef = useRef<number>(0);
-  const rosterReqSeqRef = useRef<number>(0);
-  const previewDocReqSeqRef = useRef<number>(0);
+  // Race-condition request guards
+  const detailGuard = useRequestGuard();
+  const roomGuard = useRequestGuard();
+  const rosterGuard = useRequestGuard();
+  const previewDocGuard = useRequestGuard();
 
   const resetProjectDrafts = useCallback(() => {
     setEditingProject(false);
@@ -203,7 +211,7 @@ export function ProjectsPage(props: {
   }, []);
 
   const loadRoster = useCallback(async (key: string, silent = false): Promise<ProjectRosterDto | null> => {
-    const mySeq = ++rosterReqSeqRef.current;
+    const req = rosterGuard.next();
     if (!key) {
       setRoster(null);
       return null;
@@ -211,7 +219,7 @@ export function ProjectsPage(props: {
     const res = await fetchSuperfish<ProjectRosterDto>(
       `/projects/${encodeURIComponent(key)}/roster`,
     );
-    if (mySeq !== rosterReqSeqRef.current) return null;
+    if (!req.isCurrent()) return null;
     if (!res.ok) {
       if (!silent) {
         setError({ code: res.code, message: `岗位花名册加载失败：${res.message}` });
@@ -220,10 +228,10 @@ export function ProjectsPage(props: {
     }
     setRoster(res.data);
     return res.data;
-  }, []);
+  }, [rosterGuard]);
 
   const loadRoomMessages = useCallback(async (roomId: string, silent = false): Promise<void> => {
-    const mySeq = ++roomReqSeqRef.current;
+    const req = roomGuard.next();
     if (!roomId) {
       setRoomMessages([]);
       return;
@@ -231,7 +239,7 @@ export function ProjectsPage(props: {
     const res = await fetchSuperfish<readonly RoomMessageDto[]>(
       `/rooms/${encodeURIComponent(roomId)}/messages`,
     );
-    if (mySeq !== roomReqSeqRef.current) return;
+    if (!req.isCurrent()) return;
     if (!res.ok) {
       if (!silent) {
         setError({ code: res.code, message: `讨论组消息加载失败：${res.message}` });
@@ -239,10 +247,10 @@ export function ProjectsPage(props: {
       return;
     }
     setRoomMessages(res.data);
-  }, []);
+  }, [roomGuard]);
 
   const loadDetail = useCallback(async (key: string) => {
-    const mySeq = ++detailReqSeqRef.current;
+    const req = detailGuard.next();
     if (!key) {
       setDetail(null);
       setRoster(null);
@@ -254,7 +262,7 @@ export function ProjectsPage(props: {
       fetchSuperfish<ProjectDetailDto>(`/projects/${encodeURIComponent(key)}`),
       loadRoster(key, true),
     ]);
-    if (mySeq !== detailReqSeqRef.current) return;
+    if (!req.isCurrent()) return;
     if (!res.ok) {
       setError({ code: res.code, message: res.message });
       return;
@@ -278,7 +286,7 @@ export function ProjectsPage(props: {
       setSelectedRoomId(null);
       setRoomMessages([]);
     }
-  }, [loadRoster]);
+  }, [loadRoster, detailGuard]);
 
   useEffect(() => {
     void loadList();
@@ -289,43 +297,37 @@ export function ProjectsPage(props: {
     setSelectedRoomId(null);
     setRoomMessages([]);
     setRoster(null);
-    previewDocReqSeqRef.current += 1;
-    roomReqSeqRef.current += 1;
-    rosterReqSeqRef.current += 1;
+    previewDocGuard.invalidate();
+    roomGuard.invalidate();
+    rosterGuard.invalidate();
     if (selectedKey) void loadDetail(selectedKey);
     else setDetail(null);
-  }, [selectedKey, loadDetail, resetProjectDrafts]);
+  }, [selectedKey, loadDetail, resetProjectDrafts, previewDocGuard, roomGuard, rosterGuard]);
 
   useEffect(() => {
     if (!selectedRoomId) {
-      roomReqSeqRef.current += 1;
+      roomGuard.invalidate();
       setRoomMessages([]);
       return;
     }
     void loadRoomMessages(selectedRoomId, false);
-  }, [selectedRoomId, loadRoomMessages]);
+  }, [selectedRoomId, loadRoomMessages, roomGuard]);
 
-  // Gentle 4-second polling while in Steering sub-tab to sync live BOT replies, receipts & goal proposals
-  useEffect(() => {
-    if (subTab !== "steering" || !selectedKey) return;
-    let active = true;
-    const timer = window.setInterval(() => {
-      if (!active) return;
-      void loadRoster(selectedKey, true).then((data) => {
-        if (!active || !data) return;
-        const mainRoomId = data.steeringRoom?.roomId ?? null;
-        if (mainRoomId && selectedRoomId === mainRoomId) {
-          setRoomMessages(data.steeringMessages);
-        } else if (selectedRoomId) {
-          void loadRoomMessages(selectedRoomId, true);
-        }
-      });
-    }, 4000);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [subTab, selectedKey, selectedRoomId, loadRoster, loadRoomMessages]);
+  // Gentle serialized 4-second polling while in Steering sub-tab to sync live BOT replies, receipts & goal proposals
+  usePolling(
+    async () => {
+      if (!selectedKey) return;
+      const data = await loadRoster(selectedKey, true);
+      if (!data) return;
+      const mainRoomId = data.steeringRoom?.roomId ?? null;
+      if (mainRoomId && selectedRoomId === mainRoomId) {
+        setRoomMessages(data.steeringMessages);
+      } else if (selectedRoomId) {
+        await loadRoomMessages(selectedRoomId, true);
+      }
+    },
+    { enabled: subTab === "steering" && Boolean(selectedKey), intervalMs: 4000 },
+  );
 
   const botSelectOptions: SfSelectOption[] = useMemo(
     () => [
@@ -815,10 +817,10 @@ export function ProjectsPage(props: {
   };
 
   const handlePreviewDoc = async (docId: string): Promise<void> => {
-    const mySeq = ++previewDocReqSeqRef.current;
+    const req = previewDocGuard.next();
     setError(null);
     const res = await fetchSuperfish<DocContentDto>(`/docs/${encodeURIComponent(docId)}/content`);
-    if (mySeq !== previewDocReqSeqRef.current) return;
+    if (!req.isCurrent()) return;
     if (!res.ok) {
       setError({ code: res.code, message: `预览文档失败：${res.message}` });
       return;
@@ -879,24 +881,7 @@ export function ProjectsPage(props: {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void loadList()} />}
-      {notice && (
-        <div
-          style={{
-            padding: "8px 12px",
-            borderRadius: 8,
-            background: "var(--sf-ok-soft)",
-            border: "1px solid var(--sf-ok-border)",
-            color: "var(--sf-ok)",
-            fontSize: 12.5,
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-          }}
-        >
-          <span>{notice}</span>
-          <button type="button" className="sf-btn" onClick={() => setNotice(null)}>关闭</button>
-        </div>
-      )}
+      {notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />}
 
       <div className="sf-split">
         {/* Left Project Rail (Viewport-Bounded) */}
@@ -941,13 +926,10 @@ export function ProjectsPage(props: {
                 placeholder="项目名称（如 AI 漫剧第一季）"
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                  if (e.key === "Enter" && newName.trim()) {
-                    e.preventDefault();
-                    void handleCreateProject();
-                  }
-                }}
+                onKeyDown={createEnterHandler(
+                  () => void handleCreateProject(),
+                  { guard: () => Boolean(newName.trim()) },
+                )}
               />
               <SfSelect
                 ariaLabel="项目类型"
@@ -1190,13 +1172,10 @@ export function ProjectsPage(props: {
                       placeholder="项目名称"
                       value={editNameDraft}
                       onChange={(e) => setEditNameDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                        if (e.key === "Enter" && editNameDraft.trim()) {
-                          e.preventDefault();
-                          void handleSaveProjectEdit();
-                        }
-                      }}
+                      onKeyDown={createEnterHandler(
+                        () => void handleSaveProjectEdit(),
+                        { guard: () => Boolean(editNameDraft.trim()) },
+                      )}
                     />
                     <SfSelect
                       ariaLabel="编辑项目类型"
@@ -1347,13 +1326,10 @@ export function ProjectsPage(props: {
                       placeholder="本地目录路径（如工作区或代码仓绝对路径）"
                       value={rootPathDraft}
                       onChange={(e) => setRootPathDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                        if (e.key === "Enter" && rootPathDraft.trim()) {
-                          e.preventDefault();
-                          void handleAddRoot();
-                        }
-                      }}
+                      onKeyDown={createEnterHandler(
+                        () => void handleAddRoot(),
+                        { guard: () => Boolean(rootPathDraft.trim()) },
+                      )}
                     />
                     <input
                       className="sf-input"
@@ -1361,13 +1337,10 @@ export function ProjectsPage(props: {
                       placeholder="备注（如 前端仓库）"
                       value={rootLabelDraft}
                       onChange={(e) => setRootLabelDraft(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                        if (e.key === "Enter" && rootPathDraft.trim()) {
-                          e.preventDefault();
-                          void handleAddRoot();
-                        }
-                      }}
+                      onKeyDown={createEnterHandler(
+                        () => void handleAddRoot(),
+                        { guard: () => Boolean(rootPathDraft.trim()) },
+                      )}
                     />
                     <SfSelect
                       ariaLabel="关联到工作线"
@@ -1810,7 +1783,7 @@ export function ProjectsPage(props: {
                             >
                               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                                 <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
-                                  <StatusDot tone={sess.status === "active" ? "ok" : sess.status === "idle" ? "warn" : "neutral"} />
+                                  <StatusDot tone={SESSION_STATUS_META[sess.status]?.tone ?? "neutral"} />
                                   <strong style={{ fontSize: 13 }}>{sess.title || "未命名会话"}</strong>
                                   {streamName && <Badge tone="accent">{streamName}</Badge>}
                                 </div>
@@ -1898,7 +1871,7 @@ export function ProjectsPage(props: {
                           value={unassignedQuery}
                           onChange={(e) => setUnassignedQuery(e.target.value)}
                           onKeyDown={(e) => {
-                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                            if (isImeComposing(e)) return;
                             if (e.key === "Escape" && unassignedQuery) {
                               e.preventDefault();
                               setUnassignedQuery("");
@@ -2121,7 +2094,14 @@ export function ProjectsPage(props: {
                         <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
                           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                             <strong style={{ fontSize: 13 }}>{previewDoc.doc.title}（v{previewDoc.doc.version}）</strong>
-                            <button type="button" className="sf-btn" onClick={() => setPreviewDoc(null)}>关闭预览</button>
+                            <div style={{ display: "flex", gap: 6 }}>
+                              <CopyButton
+                                text={previewDoc.content}
+                                label="复制正文"
+                                onFallback={() => setNotice("请手动选中下方预览正文复制。")}
+                              />
+                              <button type="button" className="sf-btn" onClick={() => setPreviewDoc(null)}>关闭预览</button>
+                            </div>
                           </div>
                           <pre className="sf-pre" style={{ maxHeight: 240 }}>{previewDoc.content}</pre>
                         </div>

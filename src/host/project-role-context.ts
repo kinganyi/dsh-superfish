@@ -8,9 +8,16 @@
  *  - KV-Cache stability iron rule: ZERO dynamic timestamps (`nowIso()` / `Date.now()`) or random IDs in output;
  *    identical state produces byte-for-byte identical text; non-project sessions receive `""` (zero noise).
  */
+import { extractHostSessionId } from "../app/host-session-identity.ts";
 import type { EngineForRuntime } from "../domain/engine.ts";
 import type { ProjectMemberRole, ProjectMembershipView } from "../domain/project-governance.ts";
-import { safeService, type CordisDisposerLike, type HostContextLike } from "./host-ctx.ts";
+import {
+  disposeCordisHandle,
+  mountOptionalService,
+  safeService,
+  type CordisDisposerLike,
+  type HostContextLike,
+} from "./host-ctx.ts";
 import type {
   DshSystemPromptServiceLike,
   SystemPromptAssembleContextLike,
@@ -38,26 +45,6 @@ export interface InstallProjectRoleContextOptions {
     | "listRoomMessages"
   >;
   readonly logger?: ProjectRoleContextLoggerLike | null;
-}
-
-function disposeCordisHandle(handle: CordisDisposerLike): void {
-  if (typeof handle === "function") {
-    handle();
-  } else if (handle && typeof handle === "object" && typeof handle.dispose === "function") {
-    handle.dispose();
-  }
-}
-
-function extractHostSessionId(context: unknown): string | null {
-  if (!context || typeof context !== "object") return null;
-  const rec = context as SystemPromptAssembleContextLike;
-  const candidates = [rec.session?.id, rec.agent?.id, rec.agent?.session?.id];
-  for (const candidate of candidates) {
-    if (typeof candidate === "string" && candidate.trim().length > 0) {
-      return candidate.trim();
-    }
-  }
-  return null;
 }
 
 function roleLabelZh(role: ProjectMemberRole): string {
@@ -184,21 +171,6 @@ export function installProjectRoleContext(
     }
   };
 
-  let disposed = false;
-  let activeCleanup: (() => void) | null = null;
-  let injectHandle: CordisDisposerLike = undefined;
-
-  const runCleanup = (): void => {
-    if (!activeCleanup) return;
-    const fn = activeCleanup;
-    activeCleanup = null;
-    try {
-      fn();
-    } catch {
-      /* ignore */
-    }
-  };
-
   const mount = (targetCtx: HostContextLike): (() => void) => {
     const systemPrompt = safeService<DshSystemPromptServiceLike>(targetCtx, "systemPrompt");
     if (!systemPrompt || typeof systemPrompt.context !== "function") {
@@ -229,35 +201,5 @@ export function installProjectRoleContext(
     };
   };
 
-  if (typeof options.ctx.inject === "function") {
-    injectHandle = options.ctx.inject(["systemPrompt"], (subCtx: HostContextLike) => {
-      if (disposed) return;
-      runCleanup();
-      activeCleanup = mount(subCtx);
-      if (typeof subCtx.effect === "function") {
-        subCtx.effect(() => () => {
-          runCleanup();
-        });
-      }
-      return () => {
-        runCleanup();
-      };
-    });
-  } else if (safeService(options.ctx, "systemPrompt") !== null) {
-    activeCleanup = mount(options.ctx);
-  }
-
-  return () => {
-    disposed = true;
-    runCleanup();
-    if (injectHandle) {
-      const h = injectHandle;
-      injectHandle = undefined;
-      try {
-        disposeCordisHandle(h);
-      } catch {
-        /* ignore */
-      }
-    }
-  };
+  return mountOptionalService(options.ctx, "systemPrompt", mount);
 }

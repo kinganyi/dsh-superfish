@@ -30,6 +30,13 @@ import {
 } from "../domain/project-governance.ts";
 import type { RoomMessageDeliveryStatus } from "../domain/projects.ts";
 import type { EffectsOutbox } from "./effects-outbox.ts";
+import {
+  detectSubagentFromHostRecord,
+  extractHostSessionId,
+  hostRecordMatchesSessionId,
+  readArchivedSessionSet,
+} from "./host-session-identity.ts";
+import { runWithoutInitiator as runWithAgentsInitiator } from "./llm-runtime-helper.ts";
 
 export interface DshSessionPromptRequestLike {
   readonly requestId: string;
@@ -307,105 +314,13 @@ export function truncateUtf8Bytes(raw: string, maxBytes: number = MAX_TITLE_UTF8
 }
 
 function extractCreatedHostSessionId(created: DshSessionCreateResultLike | string | void): string | null {
-  if (typeof created === "string" && created.trim().length > 0) {
-    return created.trim();
-  }
-  if (!created || typeof created !== "object") return null;
-  const candidates = [
-    created.sessionId,
-    created.id,
-    created.session?.sessionId,
-    created.session?.id,
-  ];
-  for (const c of candidates) {
-    if (typeof c === "string" && c.trim().length > 0) return c.trim();
-  }
-  return null;
+  return extractHostSessionId(created);
 }
 
 function roleLabelZh(role: ProjectMemberRole): string {
   if (role === "pm") return "项目经理";
   if (role === "leader") return "工作线负责人";
   return "执行成员";
-}
-
-function detectSubagentFromHostRecord(rec: unknown): {
-  readonly isSubagent: boolean;
-  readonly origin: string | null;
-} {
-  if (!rec || typeof rec !== "object") {
-    return { isSubagent: false, origin: null };
-  }
-  const obj = rec as Record<string, unknown>;
-  const session =
-    obj.session && typeof obj.session === "object"
-      ? (obj.session as Record<string, unknown>)
-      : null;
-  const header =
-    obj.header && typeof obj.header === "object"
-      ? (obj.header as Record<string, unknown>)
-      : null;
-  const sessionHeader =
-    session && session.header && typeof session.header === "object"
-      ? (session.header as Record<string, unknown>)
-      : null;
-
-  let resolvedOrigin: string | null = null;
-  const originCandidates = [
-    obj.origin,
-    header?.origin,
-    session?.origin,
-    sessionHeader?.origin,
-  ];
-  for (const cand of originCandidates) {
-    if (typeof cand === "string" && cand.trim().length > 0) {
-      const norm = cand.trim().toLowerCase();
-      if (resolvedOrigin === null) resolvedOrigin = norm;
-      if (norm === "subagent" || norm === "side") {
-        return { isSubagent: true, origin: norm };
-      }
-    }
-  }
-
-  const depthCandidates = [
-    obj.delegationDepth,
-    header?.delegationDepth,
-    session?.delegationDepth,
-    sessionHeader?.delegationDepth,
-  ];
-  for (const depth of depthCandidates) {
-    if (typeof depth === "number" && Number.isFinite(depth) && depth > 0) {
-      return { isSubagent: true, origin: resolvedOrigin ?? "subagent" };
-    }
-  }
-
-  return { isSubagent: false, origin: resolvedOrigin };
-}
-
-function hostRecordMatchesSessionId(rec: unknown, hostSessionId: string): boolean {
-  if (!rec || typeof rec !== "object") return false;
-  const obj = rec as Record<string, unknown>;
-  const session =
-    obj.session && typeof obj.session === "object"
-      ? (obj.session as Record<string, unknown>)
-      : null;
-  const header =
-    obj.header && typeof obj.header === "object"
-      ? (obj.header as Record<string, unknown>)
-      : null;
-  const sessionHeader =
-    session && session.header && typeof session.header === "object"
-      ? (session.header as Record<string, unknown>)
-      : null;
-  const ids = [
-    obj.sessionId,
-    obj.id,
-    header?.id,
-    session?.sessionId,
-    session?.id,
-    sessionHeader?.id,
-  ];
-  return ids.some((id) => typeof id === "string" && id.trim() === hostSessionId);
 }
 
 export class SteeringDispatcher {
@@ -445,11 +360,7 @@ export class SteeringDispatcher {
   }
 
   private async runWithoutInitiator<T>(fn: () => Promise<T>): Promise<T> {
-    const agents = this.getAgents();
-    if (agents && typeof agents.withoutInitiator === "function") {
-      return await agents.withoutInitiator(fn);
-    }
-    return await fn();
+    return await runWithAgentsInitiator({ agents: this.getAgents() }, fn);
   }
 
   private createTimedController(timeoutMs: number): {
@@ -477,23 +388,11 @@ export class SteeringDispatcher {
 
   isSessionArchived(hostSessionId: string): boolean {
     if (!hostSessionId) return false;
-    try {
-      const wsReg = this.getWorkspaceRegistry();
-      if (!wsReg || !Array.isArray(wsReg.archivedSessionIds)) return false;
-      return wsReg.archivedSessionIds.includes(hostSessionId);
-    } catch {
-      return false;
-    }
+    return readArchivedSessionSet(this.getWorkspaceRegistry()).has(hostSessionId);
   }
 
   getArchivedSessionIds(): ReadonlySet<string> {
-    try {
-      const wsReg = this.getWorkspaceRegistry();
-      if (!wsReg || !Array.isArray(wsReg.archivedSessionIds)) return new Set();
-      return new Set(wsReg.archivedSessionIds.map((id) => String(id)));
-    } catch {
-      return new Set();
-    }
+    return readArchivedSessionSet(this.getWorkspaceRegistry());
   }
 
   async inspectTargetSessionOrigin(hostSessionId: string): Promise<TargetSessionOriginInfo> {

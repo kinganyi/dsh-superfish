@@ -85,10 +85,19 @@ export interface PendingApprovalCardView {
 }
 
 export type AnalysisBatchPhase = "queued" | "running_llm" | "reporting" | "done" | "failed" | "aborted";
+export type AnalysisGroupKind = "vault_analysis" | "corpus_triage" | "corpus_distill";
+
+export interface MarkSessionAnalystResult {
+  readonly sessionUid: string;
+  readonly host: string;
+  readonly sessionId: string;
+  readonly created: boolean;
+  readonly corpusMirrored: boolean;
+}
 
 export interface AnalysisBatchView {
   readonly batchId: string;
-  readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
+  readonly groupKind: AnalysisGroupKind;
   readonly stage: number;
   readonly cursorStart: number;
   readonly cursorEnd: number;

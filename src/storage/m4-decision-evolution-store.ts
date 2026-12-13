@@ -3,14 +3,12 @@
  * HumanSignalBus (`mem_outcome_signals` -> silent calibration/negative cases + attention decay),
  * and 3-Stage Lock-Free `sf_ai_tasks` Queue.
  */
-import { randomBytes, timingSafeEqual } from "node:crypto";
-import type {
-  CorpusAccessAction,
-  CorpusAccessLogView,
-  CorpusIngestTokenChannelKind,
-  CorpusIngestTokenView,
-  CorpusPrivacyTier,
-  CreatedCorpusIngestToken,
+import {
+  formatCorpusPointer,
+  type CorpusAccessLogView,
+  type CorpusAdapterStateRow,
+  type CorpusIngestTokenView,
+  type CreatedCorpusIngestToken,
 } from "../domain/corpus-v3.ts";
 import {
   buildHumanStoryCard,
@@ -21,31 +19,24 @@ import {
   type AnalysisBatchPhase,
   type AnalysisBatchProgressPatch,
   type AnalysisBatchView,
+  type AnalysisGroupKind,
   type AnalysisOverviewView,
   type DecisionProposalView,
   type EvolutionInboxView,
   type HumanSignalView,
+  type MarkSessionAnalystResult,
   type PendingApprovalCardView,
   type PreflightCheckSummary,
   type ReplayCaseInput,
 } from "../domain/decision-evolution.ts";
-import { contentHash, sha256Hex } from "../domain/hashing.ts";
+import { contentHash } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
 import type { M3MemoryVaultStore } from "./m3-memory-vault-store.ts";
+import { M5CorpusGovernanceStore } from "./m5-corpus-governance-store.ts";
+import { loadAnalystSessionIds, parseJsonSafe, strOrNull } from "./store-helpers.ts";
 
-function parseJsonSafe<T>(raw: unknown, fallback: T): T {
-  if (typeof raw !== "string" || raw.length === 0) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function strOrNull(v: unknown): string | null {
-  return v === null || v === undefined ? null : String(v);
-}
+export type { CorpusAdapterStateRow, MarkSessionAnalystResult };
 
 export const DEFAULT_AI_TASK_STALE_LEASE_MS = 180_000;
 const ZOMBIE_ANALYSIS_BATCH_MS = 30 * 60_000;
@@ -53,10 +44,10 @@ const EXTERNAL_BOT_STALE_MIN_MS = 60 * 60_000;
 
 export class AnalysisBatchConflictError extends Error {
   readonly code = "ANALYSIS_BATCH_CONFLICT";
-  readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
+  readonly groupKind: AnalysisGroupKind;
   readonly activeBatchId: string;
 
-  constructor(groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill", activeBatchId: string) {
+  constructor(groupKind: AnalysisGroupKind, activeBatchId: string) {
     super(`ANALYSIS_BATCH_CONFLICT: 分析组「${groupKind}」已有运行中批次（${activeBatchId}），请等待完成或先中止后再拉取`);
     this.name = "AnalysisBatchConflictError";
     this.groupKind = groupKind;
@@ -77,33 +68,6 @@ export type M4AnalysisBatchProgressPatch = Omit<AnalysisBatchProgressPatch, "pro
   readonly managedBy?: "analysis_runner" | "external_bot";
   readonly distilledSegmentIds?: readonly number[];
 };
-
-export interface MarkSessionAnalystResult {
-  readonly sessionUid: string;
-  readonly host: string;
-  readonly sessionId: string;
-  readonly created: boolean;
-  readonly corpusMirrored: boolean;
-}
-
-export interface CorpusAdapterStateRow {
-  readonly adapterId: string;
-  readonly displayName: string;
-  readonly channelKind: string;
-  readonly enabled: boolean;
-  readonly config: Record<string, unknown>;
-  readonly status: string;
-  readonly lastSyncAt: string | null;
-  readonly lastError: string;
-  readonly sessionsTracked: number;
-  readonly segmentsIngested: number;
-  readonly updatedAt: string;
-}
-
-function formatCorpusSourcePointer(host: string, sessionId: string, loc: string, part?: number): string {
-  const suffix = part != null && Number.isInteger(part) && part > 0 ? `.${String(part)}` : "";
-  return `corpus:${host.trim()}:${sessionId.trim()}#${loc.trim()}${suffix}`;
-}
 
 function mergeUniqueSourceRefs(primary: readonly unknown[], extra: readonly unknown[]): unknown[] {
   const out: unknown[] = [];
@@ -150,17 +114,20 @@ export class M4DecisionEvolutionStore {
   private readonly memoryDb: SqlDatabase;
   private readonly corpusDb: SqlDatabase;
   private readonly m3: M3MemoryVaultStore;
+  private readonly corpusGov: M5CorpusGovernanceStore;
 
   constructor(deps: {
     readonly controlDb: SqlDatabase;
     readonly memoryDb: SqlDatabase;
     readonly corpusDb: SqlDatabase;
     readonly m3: M3MemoryVaultStore;
+    readonly corpusGov?: M5CorpusGovernanceStore;
   }) {
     this.controlDb = deps.controlDb;
     this.memoryDb = deps.memoryDb;
     this.corpusDb = deps.corpusDb;
     this.m3 = deps.m3;
+    this.corpusGov = deps.corpusGov ?? new M5CorpusGovernanceStore(deps.controlDb);
   }
 
   private resolveMemoryScopeKind(scopeId: string): "project" | "role" | "bot" | "session" {
@@ -173,7 +140,7 @@ export class M4DecisionEvolutionStore {
     const bot = this.controlDb
       .prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ? LIMIT 1")
       .get(clean);
-    if (bot) return "role";
+    if (bot) return "bot";
     const sess = this.controlDb
       .prepare("SELECT session_uid FROM sf_sessions WHERE session_uid = ? OR session_id = ? LIMIT 1")
       .get(clean, clean);
@@ -1423,18 +1390,9 @@ export class M4DecisionEvolutionStore {
       };
     }
 
-    let corpusMirrored = false;
-    try {
-      const info = this.corpusDb
-        .prepare("UPDATE corpus_session SET is_analyst = 1 WHERE session_uid = ? OR (host = ? AND session_id = ?) OR session_id = ?")
-        .run(result.sessionUid, result.host, result.sessionId, result.sessionId);
-      corpusMirrored = Number(info.changes ?? 0) > 0;
-    } catch {
-      // Expected when `corpusDb` is opened read-only; caller mirrors via corpus worker
-      corpusMirrored = false;
-    }
-
-    return { ...result, corpusMirrored };
+    // Main thread keeps `corpusDb` strictly read-only; corpus mirroring is performed asynchronously
+    // via the single-writer corpus worker (never attempt speculative UPDATE against RO corpusDb).
+    return { ...result, corpusMirrored: false };
   }
 
   private releaseBatchClaimedItems(batchId: string, now: string): number {
@@ -1449,7 +1407,7 @@ export class M4DecisionEvolutionStore {
   }
 
   pullNextAnalysisBatch(params: {
-    readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
+    readonly groupKind: AnalysisGroupKind;
     readonly batchSize?: number;
     readonly analystSessionUid?: string | null;
     readonly order?: "newest" | "oldest";
@@ -1590,11 +1548,7 @@ export class M4DecisionEvolutionStore {
         const limit = Math.max(1, Math.min(200, Math.floor(params.batchSize ?? 50)));
         const order: "newest" | "oldest" = params.order === "oldest" ? "oldest" : "newest";
         const includeSubagents = params.includeSubagents === true;
-        const analystHostIds = new Set<string>();
-        for (const r of this.controlDb.prepare("SELECT session_id, session_uid FROM sf_sessions WHERE is_analyst = 1").all()) {
-          analystHostIds.add(String(r.session_id));
-          analystHostIds.add(String(r.session_uid));
-        }
+        const analystHostIds = loadAnalystSessionIds(this.controlDb, { includeSessionUids: true });
         const triagedSet = new Set<number>(
           this.controlDb
             .prepare("SELECT segment_id FROM sf_corpus_triage")
@@ -1659,7 +1613,7 @@ export class M4DecisionEvolutionStore {
               role: String(r.role),
               occurredAt: String(r.occurred_at),
               sessionTitle: strOrNull(r.session_title),
-              pointer: formatCorpusSourcePointer(host, hostSid, loc, part),
+              pointer: formatCorpusPointer(host, hostSid, loc, part, "corpus"),
               excerpt: String(r.text ?? "").slice(0, 500),
             });
             claimedItems.push({ itemKey: `seg:${segId}`, segmentId: segId, docId: null });
@@ -1673,11 +1627,7 @@ export class M4DecisionEvolutionStore {
         stage = 2;
         const limit = Math.max(1, Math.min(50, Math.floor(params.batchSize ?? 20)));
         const orderDir = params.order === "newest" ? "DESC" : "ASC";
-        const analystHostIds = new Set<string>();
-        for (const r of this.controlDb.prepare("SELECT session_id, session_uid FROM sf_sessions WHERE is_analyst = 1").all()) {
-          analystHostIds.add(String(r.session_id));
-          analystHostIds.add(String(r.session_uid));
-        }
+        const analystHostIds = loadAnalystSessionIds(this.controlDb, { includeSessionUids: true });
 
         const pageSize = Math.max(limit * 2, 50);
         let lastSegCursor: number | null = null;
@@ -1744,7 +1694,7 @@ export class M4DecisionEvolutionStore {
               role: String(seg.role),
               occurredAt: String(seg.occurred_at),
               sessionTitle: strOrNull(seg.session_title),
-              pointer: formatCorpusSourcePointer(host, hostSid, loc, part),
+              pointer: formatCorpusPointer(host, hostSid, loc, part, "corpus"),
               triageReason: String(hv.reason ?? ""),
               text: fullText,
               excerpt: fullText.slice(0, 1200),
@@ -1841,6 +1791,129 @@ export class M4DecisionEvolutionStore {
     });
   }
 
+  /**
+   * Shared transactional persistence for classifications, triage verdicts, and distilled stamps
+   * inside `controlDb`. Caller must already hold an active `inImmediateTx(this.controlDb, ...)`.
+   */
+  private applyAnalysisBatchItemsTx(
+    batchId: string,
+    now: string,
+    input: {
+      readonly classifications?: ReadonlyArray<{
+        readonly docId: string;
+        readonly category: string;
+        readonly summary?: string;
+      }>;
+      readonly triageVerdicts?: ReadonlyArray<{
+        readonly segmentId: number;
+        readonly verdict: "high_value" | "junk" | "skip";
+        readonly reason?: string;
+        readonly botId?: string | null;
+      }>;
+      readonly distilledSegmentIds?: readonly number[];
+    },
+  ): {
+    readonly classificationsAdded: number;
+    readonly triageAdded: number;
+    readonly keptAdded: number;
+    readonly junkAdded: number;
+  } {
+    let classificationsAdded = 0;
+    let triageAdded = 0;
+    let keptAdded = 0;
+    let junkAdded = 0;
+
+    const markDocDone = this.controlDb.prepare(
+      "UPDATE sf_analysis_batch_items SET status = 'done', updated_at = ? WHERE batch_id = ? AND doc_id = ? AND status = 'claimed'",
+    );
+    const markSegDone = this.controlDb.prepare(
+      "UPDATE sf_analysis_batch_items SET status = 'done', updated_at = ? WHERE batch_id = ? AND segment_id = ? AND status = 'claimed'",
+    );
+
+    for (const c of input.classifications ?? []) {
+      if (!c.docId || !c.category.trim()) continue;
+      this.controlDb
+        .prepare(
+          `INSERT INTO sf_vault_doc_meta (doc_id, category, summary, analyzed_batch_id, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(doc_id) DO UPDATE SET
+             category = excluded.category,
+             summary = excluded.summary,
+             analyzed_batch_id = excluded.analyzed_batch_id,
+             updated_at = excluded.updated_at`,
+        )
+        .run(c.docId, c.category.trim(), (c.summary ?? "").trim(), batchId, now);
+      markDocDone.run(now, batchId, c.docId);
+      classificationsAdded += 1;
+    }
+
+    for (const t of input.triageVerdicts ?? []) {
+      if (!Number.isFinite(t.segmentId)) continue;
+      const segId = Math.floor(t.segmentId);
+      const verdict = t.verdict === "high_value" || t.verdict === "junk" ? t.verdict : "skip";
+      if (verdict === "high_value") keptAdded += 1;
+      if (verdict === "junk") junkAdded += 1;
+      this.controlDb
+        .prepare(
+          `INSERT INTO sf_corpus_triage (segment_id, batch_id, verdict, reason, bot_id, triaged_at)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(segment_id) DO UPDATE SET
+             batch_id = excluded.batch_id,
+             verdict = excluded.verdict,
+             reason = excluded.reason,
+             bot_id = excluded.bot_id,
+             triaged_at = excluded.triaged_at`,
+        )
+        .run(segId, batchId, verdict, (t.reason ?? "").trim(), t.botId ?? null, now);
+      markSegDone.run(now, batchId, segId);
+      triageAdded += 1;
+    }
+
+    for (const rawSegId of input.distilledSegmentIds ?? []) {
+      if (!Number.isFinite(rawSegId)) continue;
+      const segId = Math.floor(rawSegId);
+      this.controlDb
+        .prepare(
+          `UPDATE sf_corpus_triage
+           SET distilled_at = COALESCE(distilled_at, ?),
+               distilled_batch_id = COALESCE(distilled_batch_id, ?)
+           WHERE segment_id = ?`,
+        )
+        .run(now, batchId, segId);
+      markSegDone.run(now, batchId, segId);
+    }
+
+    return { classificationsAdded, triageAdded, keptAdded, junkAdded };
+  }
+
+  /**
+   * Routes analysis-batch proposals exclusively through Ready-Only DecisionHub (never directly to `mem_entries`).
+   */
+  private ingestBatchProposals(
+    batchId: string,
+    proposals: readonly AnalysisProposalInput[] | undefined,
+  ): number {
+    let added = 0;
+    for (const p of proposals ?? []) {
+      if (!p.title.trim() || !p.body.trim()) continue;
+      try {
+        this.createProposal({
+          scopeId: p.scopeId.trim() || "通用经验",
+          kind: p.kind,
+          title: p.title.trim(),
+          body: p.body.trim(),
+          proposedBy: `analysis:${batchId}`,
+          autoPreflight: true,
+          sourceRefs: p.sourceRefs,
+        });
+        added += 1;
+      } catch {
+        // Ignore exact content-hash duplicate proposals cleanly
+      }
+    }
+    return added;
+  }
+
   updateAnalysisBatchProgress(batchId: string, patch: M4AnalysisBatchProgressPatch): AnalysisBatchView | null {
     const existing = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(batchId);
     if (!existing) return null;
@@ -1855,7 +1928,6 @@ export class M4DecisionEvolutionStore {
     let triageAdded = 0;
     let keptAdded = 0;
     let junkAdded = 0;
-    let proposalsAdded = 0;
 
     const hasControlUpdates =
       (patch.classifications && patch.classifications.length > 0)
@@ -1863,85 +1935,20 @@ export class M4DecisionEvolutionStore {
       || (patch.distilledSegmentIds && patch.distilledSegmentIds.length > 0);
 
     if (hasControlUpdates) {
-      inImmediateTx(this.controlDb, () => {
-        const markDocDone = this.controlDb.prepare(
-          "UPDATE sf_analysis_batch_items SET status = 'done', updated_at = ? WHERE batch_id = ? AND doc_id = ? AND status = 'claimed'",
-        );
-        const markSegDone = this.controlDb.prepare(
-          "UPDATE sf_analysis_batch_items SET status = 'done', updated_at = ? WHERE batch_id = ? AND segment_id = ? AND status = 'claimed'",
-        );
-        for (const c of patch.classifications ?? []) {
-          if (!c.docId || !c.category.trim()) continue;
-          this.controlDb
-            .prepare(
-              `INSERT INTO sf_vault_doc_meta (doc_id, category, summary, analyzed_batch_id, updated_at)
-               VALUES (?, ?, ?, ?, ?)
-               ON CONFLICT(doc_id) DO UPDATE SET
-                 category = excluded.category,
-                 summary = excluded.summary,
-                 analyzed_batch_id = excluded.analyzed_batch_id,
-                 updated_at = excluded.updated_at`,
-            )
-            .run(c.docId, c.category.trim(), (c.summary ?? "").trim(), batchId, now);
-          markDocDone.run(now, batchId, c.docId);
-          classificationsAdded += 1;
-        }
-
-        for (const t of patch.triageVerdicts ?? []) {
-          if (!Number.isFinite(t.segmentId)) continue;
-          const segId = Math.floor(t.segmentId);
-          const verdict = t.verdict === "high_value" || t.verdict === "junk" ? t.verdict : "skip";
-          if (verdict === "high_value") keptAdded += 1;
-          if (verdict === "junk") junkAdded += 1;
-          this.controlDb
-            .prepare(
-              `INSERT INTO sf_corpus_triage (segment_id, batch_id, verdict, reason, bot_id, triaged_at)
-               VALUES (?, ?, ?, ?, ?, ?)
-               ON CONFLICT(segment_id) DO UPDATE SET
-                 batch_id = excluded.batch_id,
-                 verdict = excluded.verdict,
-                 reason = excluded.reason,
-                 bot_id = excluded.bot_id,
-                 triaged_at = excluded.triaged_at`,
-            )
-            .run(segId, batchId, verdict, (t.reason ?? "").trim(), t.botId ?? null, now);
-          markSegDone.run(now, batchId, segId);
-          triageAdded += 1;
-        }
-
-        for (const rawSegId of patch.distilledSegmentIds ?? []) {
-          if (!Number.isFinite(rawSegId)) continue;
-          const segId = Math.floor(rawSegId);
-          this.controlDb
-            .prepare(
-              `UPDATE sf_corpus_triage
-               SET distilled_at = COALESCE(distilled_at, ?),
-                   distilled_batch_id = COALESCE(distilled_batch_id, ?)
-               WHERE segment_id = ?`,
-            )
-            .run(now, batchId, segId);
-          markSegDone.run(now, batchId, segId);
-        }
-      });
+      const delta = inImmediateTx(this.controlDb, () =>
+        this.applyAnalysisBatchItemsTx(batchId, now, {
+          classifications: patch.classifications,
+          triageVerdicts: patch.triageVerdicts,
+          distilledSegmentIds: patch.distilledSegmentIds,
+        }),
+      );
+      classificationsAdded = delta.classificationsAdded;
+      triageAdded = delta.triageAdded;
+      keptAdded = delta.keptAdded;
+      junkAdded = delta.junkAdded;
     }
 
-    for (const p of patch.proposals ?? []) {
-      if (!p.title.trim() || !p.body.trim()) continue;
-      try {
-        this.createProposal({
-          scopeId: p.scopeId.trim() || "通用经验",
-          kind: p.kind,
-          title: p.title.trim(),
-          body: p.body.trim(),
-          proposedBy: `analysis:${batchId}`,
-          autoPreflight: true,
-          sourceRefs: p.sourceRefs,
-        });
-        proposalsAdded += 1;
-      } catch {
-        // Ignore exact content-hash duplicate proposals cleanly
-      }
-    }
+    const proposalsAdded = this.ingestBatchProposals(batchId, patch.proposals);
 
     const prevClassSaved = Number(prevSummary.classificationsSaved ?? 0);
     const prevTriageSaved = Number(prevSummary.triageSaved ?? 0);
@@ -2104,6 +2111,7 @@ export class M4DecisionEvolutionStore {
     return reaped;
   }
 
+  /** @deprecated Prefer `reapStaleAnalysisBatches`. Retained as backward-compatible wrapper. */
   reapStaleRunningBatches(
     staleMs: number = 10 * 60_000,
     options?: { readonly onlyBackendRunner?: boolean; readonly activeBatchIds?: ReadonlySet<string> },
@@ -2166,7 +2174,6 @@ export class M4DecisionEvolutionStore {
     let triageSaved = 0;
     let keptCount = 0;
     let junkCount = 0;
-    let proposalsCreated = 0;
 
     const committedControl = inImmediateTx(this.controlDb, (): boolean => {
       // Re-check status inside IMMEDIATE tx to prevent TOCTOU race with concurrent abort!
@@ -2175,51 +2182,14 @@ export class M4DecisionEvolutionStore {
         .get(params.batchId);
       if (!fresh || String(fresh.status) !== "running") return false;
 
-      const markDocDone = this.controlDb.prepare(
-        "UPDATE sf_analysis_batch_items SET status = 'done', updated_at = ? WHERE batch_id = ? AND doc_id = ? AND status = 'claimed'",
-      );
-      const markSegDone = this.controlDb.prepare(
-        "UPDATE sf_analysis_batch_items SET status = 'done', updated_at = ? WHERE batch_id = ? AND segment_id = ? AND status = 'claimed'",
-      );
-
-      for (const c of params.classifications ?? []) {
-        if (!c.docId || !c.category.trim()) continue;
-        this.controlDb
-          .prepare(
-            `INSERT INTO sf_vault_doc_meta (doc_id, category, summary, analyzed_batch_id, updated_at)
-             VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(doc_id) DO UPDATE SET
-               category = excluded.category,
-               summary = excluded.summary,
-               analyzed_batch_id = excluded.analyzed_batch_id,
-               updated_at = excluded.updated_at`,
-          )
-          .run(c.docId, c.category.trim(), (c.summary ?? "").trim(), params.batchId, now);
-        markDocDone.run(now, params.batchId, c.docId);
-        classificationsSaved += 1;
-      }
-
-      for (const t of params.triageVerdicts ?? []) {
-        if (!Number.isFinite(t.segmentId)) continue;
-        const segId = Math.floor(t.segmentId);
-        const verdict = t.verdict === "high_value" || t.verdict === "junk" ? t.verdict : "skip";
-        if (verdict === "high_value") keptCount += 1;
-        if (verdict === "junk") junkCount += 1;
-        this.controlDb
-          .prepare(
-            `INSERT INTO sf_corpus_triage (segment_id, batch_id, verdict, reason, bot_id, triaged_at)
-             VALUES (?, ?, ?, ?, ?, ?)
-             ON CONFLICT(segment_id) DO UPDATE SET
-               batch_id = excluded.batch_id,
-               verdict = excluded.verdict,
-               reason = excluded.reason,
-               bot_id = excluded.bot_id,
-               triaged_at = excluded.triaged_at`,
-          )
-          .run(segId, params.batchId, verdict, (t.reason ?? "").trim(), t.botId ?? null, now);
-        markSegDone.run(now, params.batchId, segId);
-        triageSaved += 1;
-      }
+      const delta = this.applyAnalysisBatchItemsTx(params.batchId, now, {
+        classifications: params.classifications,
+        triageVerdicts: params.triageVerdicts,
+      });
+      classificationsSaved = delta.classificationsAdded;
+      triageSaved = delta.triageAdded;
+      keptCount = delta.keptAdded;
+      junkCount = delta.junkAdded;
 
       // Stage 2 distillation completion: stamp `distilled_at` & `distilled_batch_id` on every claimed segment
       if (groupKind === "corpus_distill") {
@@ -2257,23 +2227,7 @@ export class M4DecisionEvolutionStore {
     }
 
     // Proposals ALWAYS flow through Ready-Only DecisionHub (NEVER directly into mem_entries!)
-    for (const p of params.proposals ?? []) {
-      if (!p.title.trim() || !p.body.trim()) continue;
-      try {
-        this.createProposal({
-          scopeId: p.scopeId.trim() || "通用经验",
-          kind: p.kind,
-          title: p.title.trim(),
-          body: p.body.trim(),
-          proposedBy: `analysis:${params.batchId}`,
-          autoPreflight: true,
-          sourceRefs: p.sourceRefs,
-        });
-        proposalsCreated += 1;
-      } catch {
-        // Ignore exact content-hash duplicate proposals cleanly
-      }
-    }
+    const proposalsCreated = this.ingestBatchProposals(params.batchId, params.proposals);
 
     const totalClassSaved = prevClassSaved + classificationsSaved;
     const totalTriageSaved = prevTriageSaved + triageSaved;
@@ -2326,336 +2280,36 @@ export class M4DecisionEvolutionStore {
     };
   }
 
-  // ── v2.5 Corpus Governance: Access Audit Log, External Ingest Tokens & Adapters ─
+  // ── v2.5 Corpus Governance thin compatibility delegates (canonical store: M5CorpusGovernanceStore) ─
 
-  private mapCorpusAccessLogRow(r: Record<string, unknown>): CorpusAccessLogView {
-    const rawTier = String(r.privacy_tier ?? "owner_private");
-    const privacyTier: CorpusPrivacyTier =
-      rawTier === "project_shared" || rawTier === "external_shared" ? rawTier : "owner_private";
-    return {
-      accessId: String(r.access_id),
-      actorKind: String(r.actor_kind),
-      actorId: String(r.actor_id),
-      botId: strOrNull(r.bot_id),
-      sessionUid: strOrNull(r.session_uid),
-      action: String(r.action) as CorpusAccessAction,
-      targetKind: String(r.target_kind),
-      targetRef: String(r.target_ref),
-      privacyTier,
-      decision: String(r.decision) === "deny" ? "deny" : "allow",
-      reason: String(r.reason ?? ""),
-      createdAt: String(r.created_at),
-    };
+  recordCorpusAccess(input: Parameters<M5CorpusGovernanceStore["recordCorpusAccess"]>[0]): CorpusAccessLogView {
+    return this.corpusGov.recordCorpusAccess(input);
   }
-
-  recordCorpusAccess(input: {
-    readonly actorKind: string;
-    readonly actorId: string;
-    readonly botId?: string | null;
-    readonly sessionUid?: string | null;
-    readonly action: CorpusAccessAction;
-    readonly targetKind: string;
-    readonly targetRef: string;
-    readonly privacyTier?: CorpusPrivacyTier;
-    readonly decision: "allow" | "deny";
-    readonly reason?: string;
-  }): CorpusAccessLogView {
-    const accessId = nextId("corpusAccess");
-    const now = nowIso();
-    const privacyTier: CorpusPrivacyTier = input.privacyTier ?? "owner_private";
-    this.controlDb
-      .prepare(
-        `INSERT INTO sf_corpus_access_log
-         (access_id, actor_kind, actor_id, bot_id, session_uid, action, target_kind, target_ref, privacy_tier, decision, reason, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        accessId,
-        input.actorKind.trim() || "unknown",
-        input.actorId.trim() || "unknown",
-        input.botId ?? null,
-        input.sessionUid ?? null,
-        input.action,
-        input.targetKind.trim() || "corpus_segment",
-        input.targetRef.trim() || "",
-        privacyTier,
-        input.decision,
-        (input.reason ?? "").trim(),
-        now,
-      );
-    const row = this.controlDb.prepare("SELECT * FROM sf_corpus_access_log WHERE access_id = ?").get(accessId)!;
-    return this.mapCorpusAccessLogRow(row);
-  }
-
   listCorpusAccessLogs(
-    limit: number = 100,
-    filter?: {
-      readonly actorId?: string;
-      readonly botId?: string;
-      readonly action?: CorpusAccessAction;
-    },
+    limit?: number,
+    filter?: Parameters<M5CorpusGovernanceStore["listCorpusAccessLogs"]>[1],
   ): readonly CorpusAccessLogView[] {
-    const conds: string[] = [];
-    const sqlParams: unknown[] = [];
-    if (filter?.actorId && filter.actorId.trim().length > 0) {
-      conds.push("actor_id = ?");
-      sqlParams.push(filter.actorId.trim());
-    }
-    if (filter?.botId && filter.botId.trim().length > 0) {
-      conds.push("bot_id = ?");
-      sqlParams.push(filter.botId.trim());
-    }
-    if (filter?.action) {
-      conds.push("action = ?");
-      sqlParams.push(filter.action);
-    }
-    const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
-    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
-    sqlParams.push(safeLimit);
-    return this.controlDb
-      .prepare(`SELECT * FROM sf_corpus_access_log ${where} ORDER BY created_at DESC LIMIT ?`)
-      .all(...sqlParams)
-      .map((r) => this.mapCorpusAccessLogRow(r));
+    return this.corpusGov.listCorpusAccessLogs(limit, filter);
   }
-
-  private mapIngestTokenRow(r: Record<string, unknown>): CorpusIngestTokenView {
-    return {
-      tokenId: String(r.token_id),
-      name: String(r.name),
-      botId: strOrNull(r.bot_id),
-      channelKind: String(r.channel_kind) as CorpusIngestTokenChannelKind,
-      allowedHosts: parseJsonSafe<string[]>(r.allowed_hosts_json, ["*"]),
-      tokenPrefix: String(r.token_prefix),
-      scopes: parseJsonSafe<string[]>(r.scopes_json, ["corpus.ingest"]),
-      enabled: Number(r.enabled ?? 0) === 1,
-      lastUsedAt: strOrNull(r.last_used_at),
-      createdAt: String(r.created_at),
-      revokedAt: strOrNull(r.revoked_at),
-    };
+  createIngestToken(input: Parameters<M5CorpusGovernanceStore["createIngestToken"]>[0]): CreatedCorpusIngestToken {
+    return this.corpusGov.createIngestToken(input);
   }
-
-  /**
-   * Creates a new external corpus ingest token (`sfct_<random>`).
-   * Persists ONLY `token_prefix` and `token_sha256` (NEVER plaintext!).
-   * Returns `plainToken` ONCE in the creation receipt.
-   */
-  createIngestToken(input: {
-    readonly name: string;
-    readonly botId?: string | null;
-    readonly channelKind: CorpusIngestTokenChannelKind;
-    readonly allowedHosts?: readonly string[];
-    readonly scopes?: readonly string[];
-    readonly createdBy: string;
-  }): CreatedCorpusIngestToken {
-    const cleanName = input.name.trim();
-    if (!cleanName) {
-      throw new Error("INVALID_TOKEN_NAME: 令牌名称不能为空");
-    }
-    const tokenId = nextId("ingestToken");
-    const plainToken = `sfct_${randomBytes(24).toString("hex")}`;
-    const tokenPrefix = plainToken.slice(0, 12);
-    const tokenSha256 = sha256Hex(plainToken);
-    const allowedHosts =
-      input.allowedHosts && input.allowedHosts.length > 0
-        ? input.allowedHosts.map((h) => h.trim()).filter(Boolean)
-        : ["*"];
-    const scopes =
-      input.scopes && input.scopes.length > 0
-        ? input.scopes.map((s) => s.trim()).filter(Boolean)
-        : ["corpus.ingest"];
-    const now = nowIso();
-
-    this.controlDb
-      .prepare(
-        `INSERT INTO sf_corpus_ingest_tokens
-         (token_id, name, bot_id, channel_kind, allowed_hosts_json, token_prefix, token_sha256, scopes_json, enabled, created_by, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
-      )
-      .run(
-        tokenId,
-        cleanName,
-        input.botId ?? null,
-        input.channelKind,
-        JSON.stringify(allowedHosts),
-        tokenPrefix,
-        tokenSha256,
-        JSON.stringify(scopes),
-        input.createdBy.trim() || "owner",
-        now,
-      );
-
-    const row = this.controlDb.prepare("SELECT * FROM sf_corpus_ingest_tokens WHERE token_id = ?").get(tokenId)!;
-    return {
-      ...this.mapIngestTokenRow(row),
-      plainToken,
-    };
-  }
-
   listIngestTokens(): readonly CorpusIngestTokenView[] {
-    return this.controlDb
-      .prepare("SELECT * FROM sf_corpus_ingest_tokens ORDER BY created_at DESC")
-      .all()
-      .map((r) => this.mapIngestTokenRow(r));
+    return this.corpusGov.listIngestTokens();
   }
-
   revokeIngestToken(tokenId: string): CorpusIngestTokenView | null {
-    const now = nowIso();
-    const info = this.controlDb
-      .prepare(
-        `UPDATE sf_corpus_ingest_tokens
-         SET enabled = 0, revoked_at = COALESCE(revoked_at, ?)
-         WHERE token_id = ?`,
-      )
-      .run(now, tokenId);
-    if (Number(info.changes ?? 0) === 0) return null;
-    const row = this.controlDb.prepare("SELECT * FROM sf_corpus_ingest_tokens WHERE token_id = ?").get(tokenId);
-    return row ? this.mapIngestTokenRow(row) : null;
+    return this.corpusGov.revokeIngestToken(tokenId);
   }
-
   verifyIngestToken(
     plainToken: string,
-    options?: { readonly host?: string; readonly requiredScope?: string },
-  ):
-    | { readonly ok: true; readonly token: CorpusIngestTokenView }
-    | { readonly ok: false; readonly code: string; readonly message: string } {
-    const trimmed = typeof plainToken === "string" ? plainToken.trim() : "";
-    if (!trimmed.startsWith("sfct_") || trimmed.length < 16) {
-      return { ok: false, code: "INVALID_TOKEN", message: "无效的收录令牌格式" };
-    }
-    const candidateHash = sha256Hex(trimmed);
-    const row = this.controlDb
-      .prepare("SELECT * FROM sf_corpus_ingest_tokens WHERE token_sha256 = ? LIMIT 1")
-      .get(candidateHash);
-    if (!row) {
-      return { ok: false, code: "TOKEN_NOT_FOUND", message: "未匹配到有效的收录令牌" };
-    }
-    const storedBuf = Buffer.from(String(row.token_sha256), "utf8");
-    const candBuf = Buffer.from(candidateHash, "utf8");
-    if (storedBuf.length !== candBuf.length || !timingSafeEqual(storedBuf, candBuf)) {
-      return { ok: false, code: "TOKEN_MISMATCH", message: "令牌校验未通过" };
-    }
-    if (Number(row.enabled ?? 0) !== 1 || row.revoked_at !== null) {
-      return { ok: false, code: "TOKEN_REVOKED", message: "该收录令牌已被吊销或停用" };
-    }
-
-    const view = this.mapIngestTokenRow(row);
-    if (options?.host && options.host.trim().length > 0) {
-      const host = options.host.trim();
-      const hostAllowed = view.allowedHosts.includes("*") || view.allowedHosts.includes(host);
-      if (!hostAllowed) {
-        return { ok: false, code: "TOKEN_HOST_FORBIDDEN", message: `该令牌未授权写入来源宿主「${host}」` };
-      }
-    }
-    if (options?.requiredScope && options.requiredScope.trim().length > 0) {
-      const reqScope = options.requiredScope.trim();
-      const scopeAllowed = view.scopes.includes("*") || view.scopes.includes(reqScope);
-      if (!scopeAllowed) {
-        return { ok: false, code: "TOKEN_SCOPE_FORBIDDEN", message: `该令牌缺少权限范围「${reqScope}」` };
-      }
-    }
-
-    const now = nowIso();
-    this.controlDb
-      .prepare("UPDATE sf_corpus_ingest_tokens SET last_used_at = ? WHERE token_id = ?")
-      .run(now, view.tokenId);
-
-    return { ok: true, token: { ...view, lastUsedAt: now } };
+    options?: Parameters<M5CorpusGovernanceStore["verifyIngestToken"]>[1],
+  ) {
+    return this.corpusGov.verifyIngestToken(plainToken, options);
   }
-
-  private mapAdapterStateRow(r: Record<string, unknown>): CorpusAdapterStateRow {
-    return {
-      adapterId: String(r.adapter_id),
-      displayName: String(r.display_name),
-      channelKind: String(r.channel_kind),
-      enabled: Number(r.enabled ?? 1) === 1,
-      config: parseJsonSafe<Record<string, unknown>>(r.config_json, {}),
-      status: String(r.status ?? "idle"),
-      lastSyncAt: strOrNull(r.last_sync_at),
-      lastError: String(r.last_error ?? ""),
-      sessionsTracked: Number(r.sessions_tracked ?? 0),
-      segmentsIngested: Number(r.segments_ingested ?? 0),
-      updatedAt: String(r.updated_at),
-    };
+  upsertAdapterState(input: Parameters<M5CorpusGovernanceStore["upsertAdapterState"]>[0]): CorpusAdapterStateRow {
+    return this.corpusGov.upsertAdapterState(input);
   }
-
-  upsertAdapterState(input: {
-    readonly adapterId: string;
-    readonly displayName: string;
-    readonly channelKind: string;
-    readonly enabled?: boolean;
-    readonly config?: Record<string, unknown>;
-    readonly status?: string;
-    readonly lastSyncAt?: string | null;
-    readonly lastError?: string;
-    readonly sessionsTracked?: number;
-    readonly segmentsIngested?: number;
-  }): CorpusAdapterStateRow {
-    const now = nowIso();
-    const existing = this.controlDb
-      .prepare("SELECT * FROM sf_corpus_adapters WHERE adapter_id = ?")
-      .get(input.adapterId);
-    const enabled = input.enabled !== undefined ? (input.enabled ? 1 : 0) : existing ? Number(existing.enabled ?? 1) : 1;
-    const configJson =
-      input.config !== undefined
-        ? JSON.stringify(input.config)
-        : existing
-          ? String(existing.config_json ?? "{}")
-          : "{}";
-    const status = input.status ?? (existing ? String(existing.status ?? "idle") : "idle");
-    const lastSyncAt = input.lastSyncAt !== undefined ? input.lastSyncAt : existing ? strOrNull(existing.last_sync_at) : null;
-    const lastError = input.lastError !== undefined ? input.lastError : existing ? String(existing.last_error ?? "") : "";
-    const sessionsTracked =
-      input.sessionsTracked !== undefined
-        ? Math.max(0, Math.floor(input.sessionsTracked))
-        : existing
-          ? Number(existing.sessions_tracked ?? 0)
-          : 0;
-    const segmentsIngested =
-      input.segmentsIngested !== undefined
-        ? Math.max(0, Math.floor(input.segmentsIngested))
-        : existing
-          ? Number(existing.segments_ingested ?? 0)
-          : 0;
-
-    this.controlDb
-      .prepare(
-        `INSERT INTO sf_corpus_adapters
-         (adapter_id, display_name, channel_kind, enabled, config_json, status, last_sync_at, last_error, sessions_tracked, segments_ingested, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(adapter_id) DO UPDATE SET
-           display_name = excluded.display_name,
-           channel_kind = excluded.channel_kind,
-           enabled = excluded.enabled,
-           config_json = excluded.config_json,
-           status = excluded.status,
-           last_sync_at = excluded.last_sync_at,
-           last_error = excluded.last_error,
-           sessions_tracked = excluded.sessions_tracked,
-           segments_ingested = excluded.segments_ingested,
-           updated_at = excluded.updated_at`,
-      )
-      .run(
-        input.adapterId.trim(),
-        input.displayName.trim() || input.adapterId.trim(),
-        input.channelKind.trim() || "host_native",
-        enabled,
-        configJson,
-        status,
-        lastSyncAt,
-        lastError,
-        sessionsTracked,
-        segmentsIngested,
-        now,
-      );
-
-    const row = this.controlDb.prepare("SELECT * FROM sf_corpus_adapters WHERE adapter_id = ?").get(input.adapterId.trim())!;
-    return this.mapAdapterStateRow(row);
-  }
-
   listAdapterStates(): readonly CorpusAdapterStateRow[] {
-    return this.controlDb
-      .prepare("SELECT * FROM sf_corpus_adapters ORDER BY adapter_id ASC")
-      .all()
-      .map((r) => this.mapAdapterStateRow(r));
+    return this.corpusGov.listAdapterStates();
   }
 }

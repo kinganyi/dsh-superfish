@@ -9,8 +9,9 @@
  *  - `required: false`, `interpolate: false` so muting/config-off never resurrects during `refreshContext`.
  *  - Default mode `"off"` performs ZERO registrations (byte-for-byte zero interference while `dsh-hive` is active).
  */
+import { extractHostSessionId } from "../app/host-session-identity.ts";
 import type { EngineForRuntime } from "../domain/engine.ts";
-import { safeService, type CordisDisposerLike, type HostContextLike } from "./host-ctx.ts";
+import { mountOptionalService, safeService, type HostContextLike } from "./host-ctx.ts";
 
 export const SHARED_MEMORY_CONTEXT_NAME = "superfish:bot-shared";
 export const SHARED_MEMORY_CONTEXT_ORDER = 520;
@@ -48,18 +49,6 @@ export interface InstallSharedMemoryContextOptions {
   readonly logger?: SharedMemoryLoggerLike | null;
 }
 
-function extractHostSessionId(context: unknown): string | null {
-  if (!context || typeof context !== "object") return null;
-  const rec = context as SystemPromptAssembleContextLike;
-  const candidates = [rec.session?.id, rec.agent?.id, rec.agent?.session?.id];
-  for (const candidate of candidates) {
-    if (typeof candidate === "string" && candidate.trim().length > 0) {
-      return candidate.trim();
-    }
-  }
-  return null;
-}
-
 function normalizeMode(raw?: string): SharedMemoryInjectionMode {
   if (raw === "bot-only" || raw === "full") return raw;
   return "off";
@@ -82,29 +71,6 @@ export function installSharedMemoryContext(
       }
     } catch {
       // Never allow logger errors to break prompt assembly
-    }
-  };
-
-  let disposed = false;
-  let activeCleanup: (() => void) | null = null;
-  let injectHandle: CordisDisposerLike = undefined;
-
-  const disposeHandle = (handle: CordisDisposerLike): void => {
-    if (typeof handle === "function") {
-      handle();
-    } else if (handle && typeof handle === "object" && typeof handle.dispose === "function") {
-      handle.dispose();
-    }
-  };
-
-  const runCleanup = (): void => {
-    if (!activeCleanup) return;
-    const fn = activeCleanup;
-    activeCleanup = null;
-    try {
-      fn();
-    } catch {
-      // ignore teardown errors
     }
   };
 
@@ -179,35 +145,5 @@ export function installSharedMemoryContext(
     return typeof off === "function" ? off : () => {};
   };
 
-  if (typeof options.ctx.inject === "function") {
-    injectHandle = options.ctx.inject(["systemPrompt"], (subCtx: HostContextLike) => {
-      if (disposed) return;
-      runCleanup();
-      activeCleanup = mount(subCtx);
-      if (typeof subCtx.effect === "function") {
-        subCtx.effect(() => () => {
-          runCleanup();
-        });
-      }
-      return () => {
-        runCleanup();
-      };
-    });
-  } else if (safeService(options.ctx, "systemPrompt") !== null) {
-    activeCleanup = mount(options.ctx);
-  }
-
-  return () => {
-    disposed = true;
-    runCleanup();
-    if (injectHandle) {
-      const h = injectHandle;
-      injectHandle = undefined;
-      try {
-        disposeHandle(h);
-      } catch {
-        // ignore teardown errors
-      }
-    }
-  };
+  return mountOptionalService(options.ctx, "systemPrompt", mount);
 }

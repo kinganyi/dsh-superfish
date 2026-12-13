@@ -495,16 +495,13 @@ export interface FunctionBriefDto {
   readonly updatedAt: string;
 }
 
-export interface BotDetailDto {
-  readonly botId: string;
-  readonly name: string;
+export interface BotDetailDto extends BotBriefDto {
   readonly roleKey: string | null;
   readonly scopeKind: "project" | "org";
   readonly scopeId: string;
   readonly personaRef: string | null;
   readonly memoryScope: string | null;
   readonly status: "active" | "paused" | "retired";
-  readonly isFlagship: boolean;
   readonly activeVersion: number;
   readonly avoidFrozen: boolean;
   readonly avoidFrozenAt: string | null;
@@ -516,6 +513,20 @@ export interface BotDetailDto {
   readonly mountedFunctions: readonly FunctionBriefDto[];
 }
 
+export interface FunctionRevisionDto {
+  readonly revisionId: string;
+  readonly functionId: string;
+  readonly revision: number;
+  readonly status: "draft" | "proposed" | "published" | "rejected" | "superseded";
+  readonly body: string;
+  readonly covers?: readonly string[];
+  readonly doesNotCover?: readonly string[];
+  readonly whyChange?: string | null;
+  readonly createdBy?: string;
+  readonly createdAt: string;
+  readonly updatedAt?: string;
+}
+
 export interface FunctionDetailDto {
   readonly functionId: string;
   readonly slug: string;
@@ -524,10 +535,12 @@ export interface FunctionDetailDto {
   readonly level: "L1" | "L2" | "L3";
   readonly status: "draft" | "review" | "published" | "blocked" | "deprecated" | "retired";
   readonly revision: number;
+  readonly currentRevisionId?: string | null;
   readonly covers: readonly string[];
   readonly doesNotCover: readonly string[];
   readonly skillRef: string | null;
   readonly originRoleKey: string | null;
+  readonly ownerBotId?: string | null;
   readonly failureStreak: number;
   readonly blockedReason: string | null;
   readonly body: string;
@@ -550,6 +563,8 @@ export interface FunctionDetailDto {
     readonly createdAt: string;
   }>;
   readonly mountedBots: ReadonlyArray<{ readonly botId: string; readonly name: string; readonly isFlagship: boolean }>;
+  readonly revisions?: readonly FunctionRevisionDto[];
+  readonly createdAt?: string;
   readonly updatedAt: string;
 }
 
@@ -582,9 +597,14 @@ export interface MemoryEntryDto {
   readonly body: string;
   readonly tags: readonly string[];
   readonly sourceRefs?: readonly unknown[];
+  readonly trust?: string;
+  readonly visibility?: string;
   readonly aiVisible: boolean;
   readonly status: string;
+  readonly contentHash?: string;
   readonly confidence: number;
+  readonly decayClass?: string;
+  readonly supersedesEntryId?: string | null;
   readonly createdByKind?: string;
   readonly createdById?: string;
   readonly createdAt: string;
@@ -738,6 +758,10 @@ export interface PreflightCheckDto {
   readonly replayFailedTitles: readonly string[];
   readonly coldStart: boolean;
   readonly rateLimited?: boolean;
+  readonly snoozed?: boolean;
+  readonly snoozedAt?: string | null;
+  readonly replayUnverifiedCount?: number;
+  readonly replayNote?: string | null;
   readonly blockingReason: string | null;
 }
 
@@ -749,6 +773,8 @@ export interface HumanStoryCardDto {
   readonly proposedBody: string;
   readonly impactSummary: string;
   readonly safetyBadge: string;
+  readonly preflightBadge?: string;
+  readonly preflightSummary?: string;
   readonly coldStartNote: string | null;
   readonly provenanceKind: "admission" | "memory" | "function" | "vault_doc";
   readonly provenanceId: string;
@@ -958,12 +984,10 @@ export interface DeciderDto {
   readonly enabled: boolean;
 }
 
-export interface BackupCorpusVolumeSummaryDto {
-  readonly volumeId: string;
-  readonly fileName: string;
-  readonly sha256: string;
-  readonly status: string;
-}
+export type BackupCorpusVolumeSummaryDto = Pick<
+  CorpusVolumeDto,
+  "volumeId" | "fileName" | "sha256" | "status"
+>;
 
 export interface BackupManifestDto {
   readonly backupId: string;
@@ -1064,18 +1088,21 @@ export interface BackfillProgressDto {
   readonly lastError: string | null;
 }
 
-export interface CorpusAdapterStatusDto {
-  readonly adapterId: CorpusAdapterIdDto;
+export interface CorpusAdapterBaseDto {
   readonly displayName: string;
-  readonly channelKind: CorpusChannelKindDto;
   readonly enabled: boolean;
-  readonly detectedPaths: readonly string[];
-  readonly status: CorpusAdapterStateDto;
   readonly sessionsTracked: number;
   readonly segmentsIngested: number;
-  readonly degradedCount: number;
   readonly lastSyncAt: string | null;
   readonly lastError: string | null;
+}
+
+export interface CorpusAdapterStatusDto extends CorpusAdapterBaseDto {
+  readonly adapterId: CorpusAdapterIdDto;
+  readonly channelKind: CorpusChannelKindDto;
+  readonly detectedPaths: readonly string[];
+  readonly status: CorpusAdapterStateDto;
+  readonly degradedCount: number;
   readonly backfillProgress: BackfillProgressDto | null;
 }
 
@@ -1097,17 +1124,12 @@ export interface CorpusStorageOverviewDto {
   readonly backfill: BackfillProgressDto;
 }
 
-export interface CorpusAdapterPersistedStateDto {
+export interface CorpusAdapterPersistedStateDto extends CorpusAdapterBaseDto {
   readonly adapterId: string;
-  readonly displayName: string;
   readonly channelKind: string;
-  readonly enabled: boolean;
   readonly config: Record<string, unknown>;
   readonly status: string;
-  readonly lastSyncAt: string | null;
   readonly lastError: string;
-  readonly sessionsTracked: number;
-  readonly segmentsIngested: number;
   readonly updatedAt: string;
 }
 
@@ -1138,6 +1160,16 @@ export interface RollColdVolumeResultDto {
   readonly sessionsMoved: number;
   readonly segmentsMoved: number;
   readonly hotDeletedSegments: number;
+  readonly segmentsBeforeTotal?: number;
+  readonly segmentsCopiedByKind?: {
+    readonly dialogue: number;
+    readonly toolSummary: number;
+    readonly reasoning: number;
+  };
+  readonly hotRemainingSegments?: number;
+  readonly foldedToolSummarySegments?: number;
+  readonly conserved?: boolean;
+  readonly conservationDetail?: string;
 }
 
 export type UpdateCorpusTieringResultDto =
@@ -1367,6 +1399,90 @@ export interface SettingsOverviewDto {
   readonly backups: readonly BackupManifestDto[];
 }
 
+// ── M5 Attention Queue & Unified Channel Notification DTOs ───────────────────
+
+export type AttentionKindDto =
+  | "stuck"
+  | "ready"
+  | "done"
+  | "review"
+  | "approval"
+  | "alert"
+  | "digest";
+
+export type AttentionTargetKindDto = "human" | "bot" | "router" | "session" | "panel";
+
+export type AttentionStatusDto =
+  | "open"
+  | "delivered"
+  | "acked"
+  | "snoozed"
+  | "dismissed"
+  | "escalated"
+  | "expired"
+  | "suppressed";
+
+export type AttentionDeliveryModeDto = "immediate" | "digest" | "silent";
+
+export interface AttentionItemDto {
+  readonly attentionId: string;
+  readonly kind: AttentionKindDto;
+  readonly targetKind: AttentionTargetKindDto;
+  readonly targetId: string;
+  readonly sourceKind: string;
+  readonly sourceId: string;
+  readonly projectId: string | null;
+  readonly priority: number;
+  readonly status: AttentionStatusDto;
+  readonly deliveryMode: AttentionDeliveryModeDto;
+  readonly reason: string;
+  readonly dedupKey: string;
+  readonly dedupCount: number;
+  readonly topicKey: string;
+  readonly createdAt: string;
+  readonly dueAt: string | null;
+  readonly deliveredAt: string | null;
+  readonly ackedAt: string | null;
+  readonly expiresAt: string | null;
+  readonly digestId: string | null;
+}
+
+export type NotificationStyleDto = "notify" | "direct";
+
+export interface ChannelNotifyRequestDto {
+  readonly channel?: string;
+  readonly style?: NotificationStyleDto;
+  readonly title: string;
+  readonly content: string;
+  readonly topicKey?: string;
+  readonly projectKey?: string;
+  readonly projectId?: string;
+  readonly kind?: AttentionKindDto;
+  readonly actorKind?: "human" | "principal" | "citizen" | "bot" | "worker" | "plugin" | "panel";
+  readonly actor?: string;
+  readonly humanApprovalId?: string;
+  readonly humanConfirmed?: boolean;
+  readonly dryRun?: boolean;
+}
+
+export interface ChannelDispatchResultDto {
+  readonly ok: boolean;
+  readonly code: string;
+  readonly message: string;
+  readonly channel: string;
+  readonly style: NotificationStyleDto;
+  readonly delivered: boolean;
+  readonly attentionId?: string;
+  readonly attentionStatus?: AttentionStatusDto;
+  readonly deliveryMode?: AttentionDeliveryModeDto;
+  readonly downgradeLevel?: number;
+  readonly deduplicated?: boolean;
+  readonly approvalId?: string;
+  readonly policyLayer?: string;
+  readonly externalMessageId?: string | null;
+  readonly dryRun?: boolean;
+}
+
 export type FetchResult<T> =
   | { readonly ok: true; readonly data: T; readonly durationMs: number; readonly ts: string }
   | { readonly ok: false; readonly code: string; readonly message: string; readonly detailData?: unknown };
@@ -1420,7 +1536,10 @@ export async function fetchSuperfish<T>(
 
 type SuperfishFetcher = <T>(path: string, init?: RequestInit) => Promise<FetchResult<T>>;
 
-function jsonPostInit(body: unknown, method: "POST" | "DELETE" = "POST"): RequestInit {
+export function jsonRequestInit(
+  body: unknown,
+  method: "POST" | "PATCH" | "PUT" | "DELETE" = "POST",
+): RequestInit {
   return {
     method,
     headers: { "content-type": "application/json" },
@@ -1518,6 +1637,23 @@ export interface SuperfishApiClient {
     readonly includeCorpus?: boolean;
     readonly actor?: string;
   }): Promise<FetchResult<BackupManifestDto>>;
+  listAttentionItems(filters?: {
+    readonly status?: AttentionStatusDto;
+    readonly projectId?: string;
+    readonly topicKey?: string;
+    readonly limit?: number;
+  }): Promise<FetchResult<readonly AttentionItemDto[]>>;
+  ackAttentionItem(
+    attentionId: string,
+    actor?: string,
+  ): Promise<FetchResult<AttentionItemDto>>;
+  dismissAttentionItem(
+    attentionId: string,
+    actor?: string,
+  ): Promise<FetchResult<AttentionItemDto>>;
+  dispatchNotification(
+    body: ChannelNotifyRequestDto,
+  ): Promise<FetchResult<ChannelDispatchResultDto>>;
 }
 
 export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): SuperfishApiClient {
@@ -1528,7 +1664,7 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
     triggerCorpusBackfill(adapterIds, options) {
       return fetcher<CorpusBackfillTriggerResultDto>(
         "/corpus/backfill/trigger",
-        jsonPostInit({
+        jsonRequestInit({
           ...(adapterIds && adapterIds.length > 0 ? { adapterIds } : {}),
           ...(options?.maxAgeDays !== undefined ? { maxAgeDays: options.maxAgeDays } : {}),
           ...(options?.wait === true ? { wait: true } : {}),
@@ -1538,13 +1674,13 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
     updateCorpusAdapter(adapterId, body) {
       return fetcher<CorpusAdapterPersistedStateDto>(
         `/corpus/adapters/${encodeURIComponent(adapterId)}`,
-        jsonPostInit(body),
+        jsonRequestInit(body),
       );
     },
     updateCorpusTiering(body) {
       return fetcher<UpdateCorpusTieringResultDto>(
         "/corpus/tiering",
-        jsonPostInit({ actor: "owner", ...body }),
+        jsonRequestInit({ actor: "owner", ...body }),
       );
     },
     listCorpusTokens() {
@@ -1553,7 +1689,7 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
     createCorpusToken(body) {
       return fetcher<CreatedCorpusIngestTokenDto>(
         "/corpus/tokens",
-        jsonPostInit({ actor: "owner", ...body }),
+        jsonRequestInit({ actor: "owner", ...body }),
       );
     },
     revokeCorpusToken(tokenId) {
@@ -1576,7 +1712,7 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
     deleteCorpusSession(host, sessionId, reason) {
       return fetcher<DeleteCorpusSessionResultDto>(
         `/corpus/sessions/${encodeURIComponent(host)}/${encodeURIComponent(sessionId)}`,
-        jsonPostInit({ actor: "owner", ...(reason ? { reason } : {}) }, "DELETE"),
+        jsonRequestInit({ actor: "owner", ...(reason ? { reason } : {}) }, "DELETE"),
       );
     },
     getStorageLocations() {
@@ -1585,13 +1721,13 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
     preflightStorageRelocation(body) {
       return fetcher<RelocationPreflightResultDto>(
         "/storage/relocate/preflight",
-        jsonPostInit(body),
+        jsonRequestInit(body),
       );
     },
     startStorageRelocation(body) {
       return fetcher<StartStorageRelocationResultDto>(
         "/storage/relocate/start",
-        jsonPostInit({ actor: "owner", ...body }),
+        jsonRequestInit({ actor: "owner", ...body }),
       );
     },
     getStorageRelocationJob(jobId) {
@@ -1603,36 +1739,65 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
     restoreMissingVaultDoc(docId) {
       return fetcher<RestoreMissingVaultDocResultDto>(
         `/storage/vault/missing/${encodeURIComponent(docId)}/restore`,
-        jsonPostInit({ actor: "owner" }),
+        jsonRequestInit({ actor: "owner" }),
       );
     },
     confirmDeleteMissingVaultDoc(docId, reason) {
       return fetcher<ConfirmDeleteMissingVaultDocResultDto>(
         `/storage/vault/missing/${encodeURIComponent(docId)}/confirm-delete`,
-        jsonPostInit({ actor: "owner", ...(reason ? { reason } : {}) }),
+        jsonRequestInit({ actor: "owner", ...(reason ? { reason } : {}) }),
       );
     },
     rebindMissingVaultRoot(body) {
       return fetcher<RebindMissingVaultRootResultDto>(
         "/storage/vault/rebind-root",
-        jsonPostInit({ actor: "owner", ...body }),
+        jsonRequestInit({ actor: "owner", ...body }),
       );
     },
     pullAnalysisBatch(body) {
       return fetcher<PullAnalysisBatchResponseDto>(
         "/analysis/batches/pull",
-        jsonPostInit(body),
+        jsonRequestInit(body),
       );
     },
     runBackup(options) {
       return fetcher<BackupManifestDto>(
         "/backup/run",
-        jsonPostInit({
+        jsonRequestInit({
           actor: options?.actor ?? "owner",
           ...(typeof options?.includeCorpus === "boolean"
             ? { includeCorpus: options.includeCorpus }
             : {}),
         }),
+      );
+    },
+    listAttentionItems(filters) {
+      const qs = new URLSearchParams();
+      if (filters?.status) qs.set("status", filters.status);
+      if (filters?.projectId) qs.set("projectId", filters.projectId);
+      if (filters?.topicKey) qs.set("topicKey", filters.topicKey);
+      if (typeof filters?.limit === "number" && Number.isFinite(filters.limit) && filters.limit > 0) {
+        qs.set("limit", String(Math.trunc(filters.limit)));
+      }
+      const suffix = qs.toString();
+      return fetcher<readonly AttentionItemDto[]>(`/attention${suffix ? `?${suffix}` : ""}`);
+    },
+    ackAttentionItem(attentionId, actor = "owner") {
+      return fetcher<AttentionItemDto>(
+        `/attention/${encodeURIComponent(attentionId)}/ack`,
+        jsonRequestInit({ actor }),
+      );
+    },
+    dismissAttentionItem(attentionId, actor = "owner") {
+      return fetcher<AttentionItemDto>(
+        `/attention/${encodeURIComponent(attentionId)}/dismiss`,
+        jsonRequestInit({ actor }),
+      );
+    },
+    dispatchNotification(body) {
+      return fetcher<ChannelDispatchResultDto>(
+        "/notify",
+        jsonRequestInit({ actor: "owner", ...body }),
       );
     },
   };

@@ -19,11 +19,9 @@
  *  - NEVER imports `node:sqlite` directly; all DB access routes through `./sqlite-engine.ts`.
  *  - All reads touching `corpus_source.mtime_ns` use `prepareBigIntSafe` or `CAST(mtime_ns AS TEXT)`.
  */
-import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
-  readFileSync,
   renameSync,
   rmSync,
   statSync,
@@ -33,14 +31,22 @@ import { dirname, join, resolve } from "node:path";
 import {
   DEFAULT_CORPUS_TIERING_CONFIG,
   formatCorpusPointer,
+  type CorpusCascadeHit,
+  type CorpusCascadeSearchParams,
+  type CorpusCascadeSearchResult,
   type CorpusChannelKind,
+  type CorpusFtsIntegrityResult,
   type CorpusIngestBatchResult,
   type CorpusIngestMode,
   type CorpusIngestTurnInput,
   type CorpusPrivacyTier,
   type CorpusRecordKind,
   type CorpusRole,
+  type CorpusSegmentDetail,
+  type CorpusSegmentWithContext,
+  type CorpusSourceWatermarkView,
   type CorpusStorageOverview,
+  type CorpusStorageStats,
   type CorpusTieringConfig,
   type CorpusVolumeStatus,
   type CorpusVolumeView,
@@ -52,6 +58,7 @@ import {
   buildMatchPlan,
   ftsTerms,
   passesCoverageFilter,
+  quoteFtsToken,
   tokenize,
 } from "../domain/search-provenance.ts";
 import { ensureMigrations } from "./migrator.ts";
@@ -61,6 +68,24 @@ import {
   prepareBigIntSafe,
   type SqlDatabase,
 } from "./sqlite-engine.ts";
+import {
+  escapeLikePattern,
+  makeSnippet,
+  numOrNull,
+  sha256FileSync,
+  strOrNull,
+} from "./store-helpers.ts";
+
+export type {
+  CorpusCascadeHit,
+  CorpusCascadeSearchParams,
+  CorpusCascadeSearchResult,
+  CorpusFtsIntegrityResult,
+  CorpusSegmentDetail,
+  CorpusSegmentWithContext,
+  CorpusSourceWatermarkView,
+  CorpusStorageStats,
+};
 
 // ── Public Types ─────────────────────────────────────────────────────────────
 
@@ -155,106 +180,6 @@ export interface RollColdVolumeResult {
   readonly conservationDetail: string;
 }
 
-export interface CorpusCascadeSearchParams {
-  readonly query: string;
-  readonly limit?: number;
-  readonly excludeAnalyst?: boolean;
-  readonly includeSubagents?: boolean;
-  readonly host?: string;
-  readonly projectId?: string;
-  readonly botId?: string;
-  readonly privacyTiers?: readonly CorpusPrivacyTier[];
-  readonly recordKinds?: readonly CorpusRecordKind[];
-}
-
-export interface CorpusCascadeHit {
-  readonly volumeId: string;
-  readonly segmentId: number;
-  readonly host: string;
-  readonly sessionId: string;
-  readonly sessionTitle: string | null;
-  readonly loc: string;
-  readonly part: number;
-  readonly pointer: string;
-  readonly role: CorpusRole;
-  readonly recordKind: CorpusRecordKind;
-  readonly occurredAt: string;
-  readonly text: string;
-  readonly snippet: string;
-  readonly chars: number;
-  readonly score: number;
-  readonly projectId: string | null;
-  readonly botId: string | null;
-  readonly sessionUid: string | null;
-  readonly channelKind: CorpusChannelKind;
-  readonly privacyTier: CorpusPrivacyTier;
-  readonly origin: string;
-  readonly isAnalyst: boolean;
-}
-
-export interface CorpusCascadeSearchResult {
-  readonly query: string;
-  readonly hits: readonly CorpusCascadeHit[];
-  readonly warnings: readonly string[];
-  readonly volumesSearched: readonly string[];
-}
-
-export interface CorpusSegmentDetail {
-  readonly volumeId: string;
-  readonly segmentId: number;
-  readonly host: string;
-  readonly sessionId: string;
-  readonly loc: string;
-  readonly part: number;
-  readonly pointer: string;
-  readonly role: CorpusRole;
-  readonly recordKind: CorpusRecordKind;
-  readonly occurredAt: string;
-  readonly text: string;
-  readonly chars: number;
-  readonly redactedCount: number;
-  readonly rawSha256: string;
-  readonly storedSha256: string;
-  readonly shadowed: boolean;
-  readonly speakerId: string | null;
-  readonly speakerName: string | null;
-  readonly toolName: string | null;
-  readonly toolStatus: string | null;
-  readonly ingestMode: CorpusIngestMode;
-}
-
-export interface CorpusSegmentWithContext {
-  readonly volumeId: string;
-  readonly sessionTitle: string | null;
-  readonly host: string;
-  readonly sessionId: string;
-  readonly projectId: string | null;
-  readonly botId: string | null;
-  readonly privacyTier: CorpusPrivacyTier;
-  readonly segment: CorpusSegmentDetail;
-  readonly before: readonly CorpusSegmentDetail[];
-  readonly after: readonly CorpusSegmentDetail[];
-}
-
-export interface CorpusStorageStats
-  extends Omit<CorpusStorageOverview, "adapters" | "backfill"> {
-  readonly reasoningSegments: number;
-}
-
-export interface CorpusFtsIntegrityResult {
-  readonly ok: boolean;
-  readonly expectedDialogueRows: number;
-  readonly ftsDocsizeRows: number;
-  readonly delta: number;
-  readonly detail: string;
-  /** Number of dialogue rows probed with a live token MATCH (0 when the table is empty). */
-  readonly sampledRows: number;
-  /** Ids whose own first `fts_tokens` term failed to match the inverted index (bounded to 5). */
-  readonly unmatchedSampleIds: readonly number[];
-  /** RW mode: result of the FTS5 `integrity-check` command; RO mode: `"skipped_read_only"`. */
-  readonly ftsIntegrityCheck: string;
-}
-
 export interface CorpusFtsRepairResult {
   readonly ok: boolean;
   readonly repaired: boolean;
@@ -263,26 +188,6 @@ export interface CorpusFtsRepairResult {
   readonly ftsDocsizeRows: number;
   readonly delta: number;
   readonly detail: string;
-}
-
-export interface CorpusSourceWatermarkView {
-  readonly host: string;
-  readonly sessionId: string;
-  readonly path: string;
-  readonly format: string;
-  readonly bytesTotal: number;
-  readonly mtimeNs: string;
-  readonly eventsSeen: number;
-  readonly segmentsKept: number;
-  readonly status: string;
-  readonly sourceKey: string;
-  readonly lastSeqSeen: number | null;
-  readonly lastLineSeen: number | null;
-  readonly lastStepIdx: number | null;
-  readonly revisionToken: string;
-  readonly degradedReason: string;
-  readonly firstIngestedAt: string;
-  readonly lastIngestedAt: string;
 }
 
 // ── Internal Helpers ─────────────────────────────────────────────────────────
@@ -306,21 +211,6 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const OK_TOOL_STATUSES = new Set<string>(["", "ok", "success", "succeeded", "0"]);
 /** How many random dialogue rows `checkFtsIntegrity()` re-queries with a live MATCH. */
 const FTS_SAMPLE_PROBE_LIMIT = 20;
-
-/** Quotes one stored `fts_tokens` term as an FTS5 string literal (inner quotes doubled). */
-function ftsMatchPhrase(term: string): string {
-  return `"${term.replace(/"/g, '""')}"`;
-}
-
-function strOrNull(v: unknown): string | null {
-  return v === null || v === undefined ? null : String(v);
-}
-
-function numOrNull(v: unknown): number | null {
-  if (v === null || v === undefined) return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
-}
 
 function normalizeRole(raw: unknown): CorpusRole | null {
   const s = typeof raw === "string" ? raw.trim() : "";
@@ -358,11 +248,6 @@ function toSqlInt64Param(v: number | bigint | undefined | null): number | bigint
   return Number.isFinite(v) ? Math.trunc(v) : 0;
 }
 
-function makeSnippet(text: string, maxLen: number = 200): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen)}…`;
-}
-
 function bm25ToScore(rawBm25: unknown): number {
   const val = Number(rawBm25 ?? 0);
   if (!Number.isFinite(val)) return 0.5;
@@ -378,11 +263,6 @@ function fileSizeSafe(absPath: string): number {
   } catch {
     return 0;
   }
-}
-
-function fileSha256Hex(absPath: string): string {
-  const buf = readFileSync(absPath);
-  return createHash("sha256").update(buf).digest("hex");
 }
 
 function cleanupTempSqlite(tmpPath: string): void {
@@ -515,10 +395,6 @@ function rowToSegmentDetail(row: Record<string, unknown>, volumeId: string): Cor
     toolStatus: strOrNull(row.tool_status),
     ingestMode: normalizeIngestMode(row.ingest_mode),
   };
-}
-
-function escapeLikePattern(raw: string): string {
-  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 
 // ── Main Store Implementation ────────────────────────────────────────────────
@@ -1731,7 +1607,7 @@ export class CorpusV3Store {
       }
 
       const sizeBytes = fileSizeSafe(tmpPath);
-      const sha256 = fileSha256Hex(tmpPath);
+      const sha256 = sha256FileSync(tmpPath);
       renameSync(tmpPath, finalPath);
       renamedFinal = true;
 
@@ -2020,7 +1896,7 @@ export class CorpusV3Store {
         recordKind: normalizeRecordKind(row.record_kind),
         occurredAt: String(row.occurred_at ?? ""),
         text,
-        snippet: makeSnippet(text),
+        snippet: makeSnippet(text, 200),
         chars: Number(row.chars ?? text.length),
         score: bm25ToScore(row.rank_score),
         projectId: strOrNull(row.project_id),
@@ -2115,7 +1991,7 @@ export class CorpusV3Store {
         recordKind: normalizeRecordKind(row.record_kind),
         occurredAt: String(row.occurred_at ?? ""),
         text,
-        snippet: makeSnippet(text),
+        snippet: makeSnippet(text, 200),
         chars: Number(row.chars ?? text.length),
         score: 0.4,
         projectId: strOrNull(row.project_id),
@@ -2169,36 +2045,38 @@ export class CorpusV3Store {
     const warnings: string[] = [];
     const volumesSearched: string[] = [];
 
-    // 1. L1 Hot DB
-    try {
-      if (wantDialogue) {
-        allHits.push(
-          ...this.querySingleDbFts(
-            this.db,
-            "hot",
-            plan.matchExpr,
-            plan.coverageTerms,
-            plan.minMatches,
-            params,
-            fetchCap,
-          ),
-        );
+    // 1. L1 Hot DB (skipped when `includeHot === false`, e.g., cold-only federated cascade)
+    if (params.includeHot !== false) {
+      try {
+        if (wantDialogue) {
+          allHits.push(
+            ...this.querySingleDbFts(
+              this.db,
+              "hot",
+              plan.matchExpr,
+              plan.coverageTerms,
+              plan.minMatches,
+              params,
+              fetchCap,
+            ),
+          );
+        }
+        if (nonDialogueKinds.length > 0) {
+          allHits.push(
+            ...this.querySingleDbNonDialogueLike(
+              this.db,
+              "hot",
+              query,
+              nonDialogueKinds,
+              params,
+              limit,
+            ),
+          );
+        }
+        volumesSearched.push("hot");
+      } catch (err) {
+        warnings.push(`Hot corpus query failed: ${err instanceof Error ? err.message : String(err)}`);
       }
-      if (nonDialogueKinds.length > 0) {
-        allHits.push(
-          ...this.querySingleDbNonDialogueLike(
-            this.db,
-            "hot",
-            query,
-            nonDialogueKinds,
-            params,
-            limit,
-          ),
-        );
-      }
-      volumesSearched.push("hot");
-    } catch (err) {
-      warnings.push(`Hot corpus query failed: ${err instanceof Error ? err.message : String(err)}`);
     }
 
     // 2. L2 Sealed Cold Volumes (transparent RO cascade)
@@ -2624,7 +2502,7 @@ export class CorpusV3Store {
         sampled += 1;
         const firstTerm = String(row.fts_tokens ?? "").trim().split(/\s+/)[0] ?? "";
         if (!firstTerm) continue;
-        const hit = matchProbe.get(ftsMatchPhrase(firstTerm), id);
+        const hit = matchProbe.get(quoteFtsToken(firstTerm), id);
         if (!hit) unmatchedIds.push(id);
       }
     } catch (err) {

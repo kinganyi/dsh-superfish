@@ -12,7 +12,6 @@
  *    `~/.claude/projects/**\/*.jsonl`. Streams JSONL with BigInt mtime + byte/line
  *    watermarks, parsing `user` / `assistant` messages, `text`, `tool_use`, `tool_result`.
  */
-import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import {
@@ -27,85 +26,27 @@ import type { CorpusDegradedInput } from "../../storage/corpus-v3-store.ts";
 import {
   DEFAULT_BATCH_SEGMENT_LIMIT,
   DEFAULT_MAX_LINE_BYTES,
+  emptyScanResult,
   existingPathsOnly,
+  extractContentTextBlocks,
   extractErrorCode,
   isWithinMaxAge,
   normalizeTimestampIso,
+  readNonEmptyStr as readStr,
   sameMtimeNs,
   statFileBigInt,
   streamJsonlLines,
   stripSystemReminders,
   summarizeToolArgs,
+  walkFilesByExtension,
   type CorpusAdapter,
   type CorpusAdapterConfig,
   type CorpusAdapterContext,
   type CorpusAdapterScanResult,
 } from "./types.ts";
 
-function readStr(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
-}
-
 function walkJsonlFiles(roots: readonly string[], maxDepth: number = 6): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-
-  for (const root of roots) {
-    if (!existsSync(root)) continue;
-    const walk = (dir: string, depth: number): void => {
-      if (depth > maxDepth) return;
-      let entries;
-      try {
-        entries = readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const entry of entries) {
-        const full = join(dir, entry.name);
-        if (entry.isDirectory()) {
-          walk(full, depth + 1);
-          continue;
-        }
-        if (!entry.isFile()) continue;
-        const lower = entry.name.toLowerCase();
-        if (!lower.endsWith(".jsonl")) continue;
-        if (!seen.has(full)) {
-          seen.add(full);
-          out.push(full);
-        }
-      }
-    };
-    walk(root, 0);
-  }
-  return out;
-}
-
-function extractTextParts(content: unknown): string[] {
-  const parts: string[] = [];
-  if (typeof content === "string") {
-    const cleaned = stripSystemReminders(content);
-    if (cleaned) parts.push(cleaned);
-    return parts;
-  }
-  if (Array.isArray(content)) {
-    for (const item of content) {
-      if (typeof item === "string") {
-        const cleaned = stripSystemReminders(item);
-        if (cleaned) parts.push(cleaned);
-        continue;
-      }
-      if (!item || typeof item !== "object") continue;
-      const rec = item as Record<string, unknown>;
-      const type = String(rec.type ?? "text").trim().toLowerCase();
-      if (type === "text" || type === "input_text" || type === "output_text" || type === "") {
-        const rawText = readStr(rec.text) ?? readStr(rec.content);
-        if (!rawText) continue;
-        const cleaned = stripSystemReminders(rawText);
-        if (cleaned) parts.push(cleaned);
-      }
-    }
-  }
-  return parts;
+  return walkFilesByExtension(roots, { ext: ".jsonl", maxDepth }).map((entry) => entry.filePath);
 }
 
 // ── 1. Codex CLI Adapter ─────────────────────────────────────────────────────
@@ -138,16 +79,7 @@ export class CodexAdapter implements CorpusAdapter {
     const warnings: string[] = [];
     const roots = this.detectPaths(ctx.config);
     if (roots.length === 0) {
-      return {
-        adapterId: this.id,
-        filesScanned: 0,
-        filesSkipped: 0,
-        sessionsTouched: 0,
-        segmentsEmitted: 0,
-        degradedCount: 0,
-        warnings,
-        aborted: false,
-      };
+      return emptyScanResult(this.id, warnings);
     }
 
     const files = walkJsonlFiles(roots, 6);
@@ -360,7 +292,7 @@ export class CodexAdapter implements CorpusAdapter {
                 const rawRole = String(payload.role ?? "").trim().toLowerCase();
                 if (rawRole === "user" || rawRole === "assistant") {
                   const role: CorpusRole = rawRole;
-                  const texts = extractTextParts(payload.content);
+                  const texts = extractContentTextBlocks(payload.content);
                   for (let partIdx = 0; partIdx < texts.length; partIdx += 1) {
                     pendingSegments.push({
                       host: "codex",
@@ -521,16 +453,7 @@ export class ClaudeCodeAdapter implements CorpusAdapter {
     const warnings: string[] = [];
     const roots = this.detectPaths(ctx.config);
     if (roots.length === 0) {
-      return {
-        adapterId: this.id,
-        filesScanned: 0,
-        filesSkipped: 0,
-        sessionsTouched: 0,
-        segmentsEmitted: 0,
-        degradedCount: 0,
-        warnings,
-        aborted: false,
-      };
+      return emptyScanResult(this.id, warnings);
     }
 
     const files = walkJsonlFiles(roots, 5);

@@ -9,6 +9,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
+  jsonRequestInit,
   type BotBriefDto,
   type ProjectMemberRole,
   type ProjectMembershipDto,
@@ -133,16 +134,15 @@ export function ProjectRosterBar(props: {
     const res = await fetchSuperfish<{
       readonly membership?: ProjectMembershipDto;
       readonly spawn?: { readonly ok: boolean; readonly message?: string; readonly presetId?: string };
-    }>(`/projects/${encodeURIComponent(props.projectKey)}/memberships`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
+    }>(
+      `/projects/${encodeURIComponent(props.projectKey)}/memberships`,
+      jsonRequestInit({
         role: roleDraft,
         botId: botIdDraft,
         streamId: roleDraft === "pm" ? null : (streamIdDraft || null),
         autoSpawn,
       }),
-    });
+    );
     setSubmittingAssign(false);
     if (!res.ok) {
       props.onError({ code: res.code, message: `指派项目岗位失败：${res.message}` });
@@ -172,11 +172,7 @@ export function ProjectRosterBar(props: {
       readonly presetFallbackFrom?: string | null;
     }>(
       `/projects/${encodeURIComponent(props.projectKey)}/memberships/${encodeURIComponent(m.membershipId)}/spawn`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({}),
-      },
+      jsonRequestInit({}),
     );
     setSpawningId(null);
     if (!res.ok) {

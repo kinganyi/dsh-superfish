@@ -5,6 +5,7 @@
  *
  * ZERO hardcoded legacy 8-member role names; works dynamically for any BOT and Function.
  */
+import { parseYamlFrontmatter, unquoteYamlScalar } from "./frontmatter.ts";
 import { bodyHash, sha256Hex } from "./hashing.ts";
 
 export type FunctionLevel = "L1" | "L2" | "L3";
@@ -250,23 +251,6 @@ export function serializeFunctionPackage(fn: FunctionDetailView): {
   return { markdown, json: pkg };
 }
 
-function unquoteFrontmatterScalar(raw: string): string {
-  const val = raw.trim();
-  if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
-    try {
-      const parsed = JSON.parse(val);
-      if (typeof parsed === "string") return parsed;
-    } catch {
-      // fall back to simple strip
-    }
-    return val.slice(1, -1);
-  }
-  if (val.startsWith("'") && val.endsWith("'") && val.length >= 2) {
-    return val.slice(1, -1).replace(/''/g, "'");
-  }
-  return val;
-}
-
 function parseEvidenceFlag(raw: string): boolean {
   const normalized = raw.trim().toLowerCase();
   if (normalized === "否" || normalized === "false" || normalized === "no" || normalized === "0" || normalized === "不需要") {
@@ -322,63 +306,13 @@ export function parseFunctionPackage(raw: string):
   }
 
   // 2. Markdown with YAML frontmatter (supports both sffunction@1 and standard DSH SKILL.md)
-  const fmMatch = trimmed.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
-  const meta: Record<string, string> = {};
-  const metaLists: Record<string, string[]> = {};
-  let body = trimmed;
-  if (fmMatch) {
-    const fmLines = fmMatch[1]!.split(/\r?\n/);
-    let activeListKey: string | null = null;
-    let activeBlockKey: string | null = null;
-    let blockLines: string[] = [];
-
-    const flushBlock = (): void => {
-      if (activeBlockKey) {
-        meta[activeBlockKey] = blockLines.join("\n").trim();
-        activeBlockKey = null;
-        blockLines = [];
-      }
-    };
-
-    for (const line of fmLines) {
-      if (activeListKey) {
-        const listItem = line.match(/^\s+-\s+(.*)$/);
-        if (listItem) {
-          const cleaned = unquoteFrontmatterScalar(listItem[1]!);
-          if (cleaned.length > 0) {
-            metaLists[activeListKey] = [...(metaLists[activeListKey] ?? []), cleaned];
-          }
-          continue;
-        }
-        if (line.trim().length === 0) continue;
-        activeListKey = null;
-      }
-      if (activeBlockKey) {
-        if (/^\s+/.test(line) || line.trim().length === 0) {
-          blockLines.push(line.replace(/^\s{2}/, ""));
-          continue;
-        }
-        flushBlock();
-      }
-      const m = line.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
-      if (!m) continue;
-      const key = m[1]!.toLowerCase();
-      const rawVal = m[2]!.trim();
-      if (rawVal === "") {
-        activeListKey = key;
-        if (!metaLists[key]) metaLists[key] = [];
-        continue;
-      }
-      if (rawVal === "|" || rawVal === ">" || rawVal === "|-" || rawVal === ">-") {
-        activeBlockKey = key;
-        blockLines = [];
-        continue;
-      }
-      meta[key] = unquoteFrontmatterScalar(rawVal);
-    }
-    flushBlock();
-    body = fmMatch[2]!.trim();
-  }
+  const parsedFm = parseYamlFrontmatter(trimmed, {
+    lowercaseKeys: true,
+    acceptDotClose: false,
+  });
+  const meta = parsedFm.scalars;
+  const metaLists = parsedFm.lists;
+  const body = parsedFm.hasFrontmatter ? parsedFm.body.trim() : trimmed;
 
   const headingMatch = body.match(/^#\s+(.+)$/m);
   const rawSlug = meta.slug || meta.name || headingMatch?.[1] || "";
@@ -407,7 +341,7 @@ export function parseFunctionPackage(raw: string):
     return rawList
       .replace(/^\[|\]$/g, "")
       .split(/[,，]/)
-      .map((x) => unquoteFrontmatterScalar(x))
+      .map((x) => unquoteYamlScalar(x))
       .filter(Boolean);
   };
 

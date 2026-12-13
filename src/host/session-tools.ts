@@ -17,6 +17,10 @@
  *  - `EngineForTools` narrow port (zero `approve`/`reject` methods).
  *  - Root-only guard on `spawn` & `wake` (`ROOT_SESSION_REQUIRED` + audit on subagent calls).
  */
+import {
+  isSubagentExecContext,
+  readArchivedSessionSet,
+} from "../app/host-session-identity.ts";
 import type {
   DshWorkspaceRegistryFullLike,
   SteeringDispatcher,
@@ -24,23 +28,20 @@ import type {
 import { truncateUtf8Bytes } from "../app/steering-dispatcher.ts";
 import type { EngineForTools } from "../domain/engine.ts";
 import type { SessionView } from "../domain/projects.ts";
-import type {
-  DshJsonSchemaNode,
-  DshTextContentBlock,
-  DshToolDefinitionLike,
-  DshToolExecContextLike,
-} from "./steering-tools.ts";
-import { resolveTrustedToolActor, toLosslessJsonObject } from "./steering-tools.ts";
+import {
+  DEFAULT_TOOL_OUTPUT,
+  resolveTrustedToolActor,
+  toLosslessJsonObject,
+  toolErrorResponse,
+  type DshToolDefinitionLike,
+  type DshToolExecContextLike,
+} from "./tool-primitives.ts";
 
 export interface SessionToolsDeps {
   readonly engine: EngineForTools;
   readonly steeringDispatcher?: SteeringDispatcher;
   readonly getWorkspaceRegistry?: () => DshWorkspaceRegistryFullLike | null;
 }
-
-const OBJECT_OUTPUT_SCHEMA: DshJsonSchemaNode & { readonly type: "object" } = {
-  type: "object",
-};
 
 const VALID_SESSION_STATUSES: ReadonlySet<string> = new Set([
   "opening",
@@ -49,18 +50,6 @@ const VALID_SESSION_STATUSES: ReadonlySet<string> = new Set([
   "closed",
   "lost",
 ]);
-
-function renderJsonText(_args: unknown, value: unknown): DshTextContentBlock[] {
-  return [{ type: "text", text: JSON.stringify(value, null, 2) }];
-}
-
-function isSubagentExecContext(exec: DshToolExecContextLike | undefined): boolean {
-  if (!exec || typeof exec !== "object") return false;
-  if (exec.origin === "subagent") return true;
-  if (exec.agent?.origin === "subagent") return true;
-  if (exec.agent?.session?.header?.origin === "subagent") return true;
-  return false;
-}
 
 function extractExecCwd(exec: DshToolExecContextLike | undefined): string | null {
   const candidates = [
@@ -78,15 +67,7 @@ function readArchivedSet(deps: SessionToolsDeps): ReadonlySet<string> {
   if (deps.steeringDispatcher) {
     return deps.steeringDispatcher.getArchivedSessionIds();
   }
-  try {
-    const wsReg = deps.getWorkspaceRegistry?.();
-    if (wsReg && Array.isArray(wsReg.archivedSessionIds)) {
-      return new Set(wsReg.archivedSessionIds.map((id) => String(id)));
-    }
-  } catch {
-    /* ignore */
-  }
-  return new Set();
+  return readArchivedSessionSet(deps.getWorkspaceRegistry?.());
 }
 
 function formatSessionSummary(s: SessionView, archivedSet: ReadonlySet<string>): Record<string, unknown> {
@@ -130,10 +111,7 @@ function lookupSessionByAnyId(engine: EngineForTools, rawId: string): SessionVie
 export function buildSessionToolDefinitions(
   deps: SessionToolsDeps,
 ): readonly DshToolDefinitionLike[] {
-  const defaultOutput = {
-    schema: OBJECT_OUTPUT_SCHEMA,
-    render: renderJsonText,
-  };
+  const defaultOutput = DEFAULT_TOOL_OUTPUT;
 
   return [
     {
@@ -178,15 +156,10 @@ export function buildSessionToolDefinitions(
           exec,
           undefined,
           "superfish_session_spawn",
-          { sensitive: false, defaultFallback: "root_session" },
+          { sensitive: true, defaultFallback: "root_session" },
         );
         if (!actor.ok) {
-          return toLosslessJsonObject({
-            ok: false,
-            error: actor.error,
-            message: actor.message,
-            recordedBy: "tool:superfish_session_spawn",
-          });
+          return toolErrorResponse("superfish_session_spawn", actor.error, actor.message);
         }
 
         // Hard subagent recursion guard (Plan §3.2)
@@ -321,15 +294,10 @@ export function buildSessionToolDefinitions(
           exec,
           undefined,
           "superfish_session_wake",
-          { sensitive: false, defaultFallback: "root_session" },
+          { sensitive: true, defaultFallback: "root_session" },
         );
         if (!actor.ok) {
-          return toLosslessJsonObject({
-            ok: false,
-            error: actor.error,
-            message: actor.message,
-            recordedBy: "tool:superfish_session_wake",
-          });
+          return toolErrorResponse("superfish_session_wake", actor.error, actor.message);
         }
 
         if (isSubagentExecContext(exec)) {

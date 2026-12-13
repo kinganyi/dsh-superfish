@@ -42,16 +42,8 @@ import type {
 import type { TimelineMeasure } from "../domain/timeline.ts";
 import { mapGoalProposalRow, mapMembershipRow } from "./m1-governance-store.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
+import { parseJsonSafe, strOrNull } from "./store-helpers.ts";
 import type { VersionedFileStore } from "./versioned-file-store.ts";
-
-function parseJsonSafe<T>(raw: unknown, fallback: T): T {
-  if (typeof raw !== "string" || raw.length === 0) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
 
 function parseTimelineMeasure(raw: unknown): TimelineMeasure | null {
   const parsed = parseJsonSafe<Partial<TimelineMeasure> | null>(raw, null);
@@ -94,6 +86,26 @@ function mapSessionRow(r: Record<string, unknown>): SessionView {
     openedAt: String(r.opened_at),
     lastSeenAt: r.last_seen_at === null || r.last_seen_at === undefined ? null : String(r.last_seen_at),
     closedAt: r.closed_at === null || r.closed_at === undefined ? null : String(r.closed_at),
+  };
+}
+
+export function mapRoomMessageRow(r: Record<string, unknown>): RoomMessageView {
+  return {
+    messageId: String(r.message_id),
+    roomId: String(r.room_id),
+    sessionUid: strOrNull(r.session_uid),
+    botId: strOrNull(r.bot_id),
+    botName: strOrNull(r.bot_name),
+    actor: String(r.actor),
+    kind: String(r.kind) as RoomMessageView["kind"],
+    body: String(r.body),
+    refs: parseJsonSafe<string[]>(r.refs_json, []),
+    threadId: strOrNull(r.thread_id),
+    hopCount: Number(r.hop_count ?? 0),
+    mentions: parseJsonSafe<string[]>(r.mentions_json, []),
+    deliveryStatus: (r.delivery_status ? String(r.delivery_status) : "recorded") as RoomMessageDeliveryStatus,
+    deliveryDetail: parseJsonSafe<Record<string, unknown>>(r.delivery_detail_json, {}),
+    createdAt: String(r.created_at),
   };
 }
 
@@ -1433,6 +1445,34 @@ export class M1ProjectsStore {
     return true;
   }
 
+  /**
+   * Single source of truth for matching a local `cwd` against active project/stream roots
+   * (`sf_project_roots` + legacy `sf_projects.root_path`) using longest-prefix win.
+   */
+  resolveProjectByCwd(
+    cwd: string | null | undefined,
+  ): { readonly projectId: string; readonly streamId: string | null } | null {
+    if (typeof cwd !== "string" || cwd.trim().length === 0) return null;
+    const multiRoots = this.db
+      .prepare(
+        `SELECT r.project_id, r.stream_id, r.path
+         FROM sf_project_roots r
+         JOIN sf_projects p ON p.project_id = r.project_id
+         WHERE p.status <> 'archived'`,
+      )
+      .all()
+      .map((r) => ({
+        projectId: String(r.project_id),
+        streamId: strOrNull(r.stream_id),
+        path: String(r.path),
+      }));
+    const legacyRoots = this.db
+      .prepare("SELECT project_id, root_path FROM sf_projects WHERE root_path IS NOT NULL AND status <> 'archived'")
+      .all()
+      .map((r) => ({ projectId: String(r.project_id), streamId: null, path: String(r.root_path) }));
+    return matchProjectRootByCwd([...multiRoots, ...legacyRoots], cwd);
+  }
+
   upsertSession(input: UpsertSessionInput): SessionView {
     const now = nowIso();
     const sessionUid = inImmediateTx(this.db, () => {
@@ -1453,24 +1493,7 @@ export class M1ProjectsStore {
         streamId = null;
       }
       if (!input.skipAutoMatch && !hasExplicitProject && !projectId && input.cwd) {
-        const multiRoots = this.db
-          .prepare(
-            `SELECT r.project_id, r.stream_id, r.path
-             FROM sf_project_roots r
-             JOIN sf_projects p ON p.project_id = r.project_id
-             WHERE p.status <> 'archived'`,
-          )
-          .all()
-          .map((r) => ({
-            projectId: String(r.project_id),
-            streamId: r.stream_id === null || r.stream_id === undefined ? null : String(r.stream_id),
-            path: String(r.path),
-          }));
-        const legacyRoots = this.db
-          .prepare("SELECT project_id, root_path FROM sf_projects WHERE root_path IS NOT NULL AND status <> 'archived'")
-          .all()
-          .map((r) => ({ projectId: String(r.project_id), streamId: null, path: String(r.root_path) }));
-        const matched = matchProjectRootByCwd([...multiRoots, ...legacyRoots], input.cwd);
+        const matched = this.resolveProjectByCwd(input.cwd);
         if (matched) {
           projectId = matched.projectId;
           if (!hasExplicitStream && !streamId && matched.streamId) streamId = matched.streamId;
@@ -2061,23 +2084,7 @@ export class M1ProjectsStore {
              ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?`,
           )
           .all(roomId, clamped);
-    return rows.reverse().map((r) => ({
-      messageId: String(r.message_id),
-      roomId: String(r.room_id),
-      sessionUid: r.session_uid === null ? null : String(r.session_uid),
-      botId: r.bot_id === null ? null : String(r.bot_id),
-      botName: r.bot_name === null || r.bot_name === undefined ? null : String(r.bot_name),
-      actor: String(r.actor),
-      kind: String(r.kind) as RoomMessageView["kind"],
-      body: String(r.body),
-      refs: parseJsonSafe<string[]>(r.refs_json, []),
-      threadId: r.thread_id === null || r.thread_id === undefined ? null : String(r.thread_id),
-      hopCount: Number(r.hop_count ?? 0),
-      mentions: parseJsonSafe<string[]>(r.mentions_json, []),
-      deliveryStatus: (r.delivery_status ? String(r.delivery_status) : "recorded") as RoomMessageDeliveryStatus,
-      deliveryDetail: parseJsonSafe<Record<string, unknown>>(r.delivery_detail_json, {}),
-      createdAt: String(r.created_at),
-    }));
+    return rows.reverse().map((r) => mapRoomMessageRow(r));
   }
 
   /**
@@ -2103,30 +2110,33 @@ export class M1ProjectsStore {
       }
     }
 
+    const rawOriginExpr = `CASE WHEN json_valid(delivery_detail_json) AND json_type(delivery_detail_json, '$.senderOrigin') = 'text' THEN lower(trim(json_extract(delivery_detail_json, '$.senderOrigin'))) ELSE NULL END`;
+    const safeMentionsJsonExpr = `CASE WHEN json_valid(mentions_json) AND json_type(mentions_json) = 'array' THEN mentions_json ELSE '[]' END`;
+
     const humanResetCond = `(
       bot_id IS NULL
       AND session_uid IS NULL
-      AND hop_count = 0
-      AND COALESCE(
-        lower(json_extract(delivery_detail_json, '$.senderOrigin')),
-        CASE WHEN trim(actor) = 'owner' OR lower(trim(actor)) LIKE 'human:%' THEN 'human_owner' ELSE 'system' END
-      ) = 'human_owner'
+      AND COALESCE(hop_count, 0) = 0
+      AND (
+        ${rawOriginExpr} = 'human_owner'
+        OR (
+          ${rawOriginExpr} IS NULL
+          AND (trim(actor) = 'owner' OR lower(trim(actor)) LIKE 'human:%')
+        )
+      )
     )`;
 
     const botCountableCond = `(
-      (
-        COALESCE(lower(json_extract(delivery_detail_json, '$.senderOrigin')), '') = 'bot'
-        OR (
-          COALESCE(lower(json_extract(delivery_detail_json, '$.senderOrigin')), '') NOT IN ('system', 'human_owner')
-          AND (bot_id IS NOT NULL OR session_uid IS NOT NULL)
-        )
-      )
+      NOT ${humanResetCond}
+      AND COALESCE(${rawOriginExpr}, '') <> 'system'
       AND NOT (
-        delivery_status = 'recorded'
+        COALESCE(NULLIF(delivery_status, ''), 'recorded') = 'recorded'
         AND (
-          mentions_json = '["none"]'
-          OR instr(mentions_json, '"none"') > 0
-          OR (mentions_json = '[]' AND hop_count = 0)
+          EXISTS (SELECT 1 FROM json_each(${safeMentionsJsonExpr}) WHERE value = 'none' AND type = 'text')
+          OR (
+            json_array_length(${safeMentionsJsonExpr}) = 0
+            AND COALESCE(hop_count, 0) = 0
+          )
         )
       )
     )`;

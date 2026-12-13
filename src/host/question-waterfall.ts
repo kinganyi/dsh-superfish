@@ -20,6 +20,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
+import { extractHostSessionId } from "../app/host-session-identity.ts";
 import type { SteeringDispatcher } from "../app/steering-dispatcher.ts";
 import type { EngineForRuntime } from "../domain/engine.ts";
 import type { AttributionEnvelope } from "../domain/executors-policy.ts";
@@ -112,27 +113,6 @@ function findExactAgentByHostId(
   return undefined;
 }
 
-function extractDisposedHostSessionId(payload: unknown): string | null {
-  if (typeof payload === "string" && payload.length > 0) return payload;
-  if (!payload || typeof payload !== "object") return null;
-  const rec = payload as {
-    readonly id?: unknown;
-    readonly sessionId?: unknown;
-    readonly agent?: DshAgentLike;
-    readonly session?: { readonly id?: unknown; readonly sessionId?: unknown };
-  };
-  if (rec.agent) {
-    return rec.agent.id ?? rec.agent.session?.id ?? rec.agent.sessionId ?? null;
-  }
-  if (typeof rec.id === "string" && rec.id.length > 0) return rec.id;
-  if (typeof rec.sessionId === "string" && rec.sessionId.length > 0) return rec.sessionId;
-  if (rec.session && typeof rec.session.id === "string" && rec.session.id.length > 0) return rec.session.id;
-  if (rec.session && typeof rec.session.sessionId === "string" && rec.session.sessionId.length > 0) {
-    return rec.session.sessionId;
-  }
-  return null;
-}
-
 export class QuestionRouterController {
   private readonly engine: EngineForRuntime;
   private readonly ctx: HostContextLike;
@@ -181,7 +161,7 @@ export class QuestionRouterController {
           }
 
           // ── Path A: 4-Tier Governance Escalation Interception (`Worker -> Leader -> PM -> Human`) ──
-          const hostSessionId = req.agent?.id ?? req.agent?.session?.id ?? req.agent?.sessionId ?? req.sessionId ?? "";
+          const hostSessionId = extractHostSessionId(req) ?? "";
           if (dshQuestions && dshQuestions.length > 0 && hostSessionId) {
             const routed = this.tryRouteQuestion(req, hostSessionId, dshQuestions);
             if (routed) {
@@ -242,7 +222,7 @@ export class QuestionRouterController {
     if (typeof offRequest === "function") this.disposers.push(offRequest);
 
     const handleDisposed = (payload: unknown): void => {
-      const disposedId = extractDisposedHostSessionId(payload);
+      const disposedId = extractHostSessionId(payload);
       if (!disposedId) return;
       this.abortPendingForSession(disposedId);
     };

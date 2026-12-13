@@ -3,84 +3,47 @@
  *
  * Strictly obeys the 3-stage SQLite lock discipline:
  *   Stage 1 (sync short DB tx): lease next queued `sf_ai_tasks` row (respecting `sf_ai_budget`) and release SQLite.
- *   Stage 2 (async LLM OUTSIDE SQLite): resolve `provider` + `model` (payload -> sf_deciders -> agentDefaultModel -> listProviders/listModels),
- *           call DSH 0.3.0 `ctx.llm.stream(...)` (via `ctx.agents.withoutInitiator` when present) with stream timeout,
- *           handle ALL 5 DSH 0.3.0 `FinishReason` kinds (`stop | tool-calls | max-tokens | aborted | error`),
- *           and parse strict Judge verdict (`NONE | NEW | REVISE`).
- *   Stage 3 (sync short DB tx): commit proposal + run Ready-Only background pre-flight OR fail-closed to `parked`.
+ *   Stage 2 (async LLM OUTSIDE SQLite): resolve `provider` + `model` via `llm-runtime-helper.ts`,
+ *           stream via `streamLlmText` (inside `withoutInitiator`, handling all 5 `FinishReason` kinds),
+ *           and parse via the registered `AiTaskHandler` strategy.
+ *   Stage 3 (sync short DB tx): commit via `handler.commitResult` OR fail-closed to `parked`.
  *
+ * Strategy registry (`AiTaskHandler` map) allows Phase C `function_draft` (and future task kinds)
+ * to plug in cleanly with zero changes to the 3-stage lock-free core.
  * Strictly display-only stream weights are never consulted by this worker.
  */
+import { parseJudgeVerdict, type JudgeVerdict } from "../domain/decision-evolution.ts";
 import type { EngineForWorker } from "../domain/engine.ts";
-import { parseJudgeVerdict } from "../domain/decision-evolution.ts";
-import type { DeciderView } from "../domain/executors-policy.ts";
+import type { Effect } from "../domain/types.ts";
 import type { EffectsOutbox } from "./effects-outbox.ts";
+import {
+  createCombinedAbortSignal,
+  resolveLlmRoute,
+  splitProviderModelRef,
+  streamLlmText,
+  type DshAgentDefaultModelLike,
+  type DshAgentsRuntimeLike,
+  type DshFinishReasonKind,
+  type DshLlmGenerateOptions,
+  type DshLlmRuntimeLike,
+  type DshLlmStreamChunk,
+} from "./llm-runtime-helper.ts";
 
-export type DshFinishReasonKind = "stop" | "tool-calls" | "max-tokens" | "aborted" | "error";
+export {
+  createCombinedAbortSignal,
+  resolveLlmRoute,
+  splitProviderModelRef,
+  type DshAgentDefaultModelLike,
+  type DshAgentsRuntimeLike,
+  type DshFinishReasonKind,
+  type DshLlmGenerateOptions,
+  type DshLlmRuntimeLike,
+  type DshLlmStreamChunk,
+};
 
-export interface DshLlmStreamChunk {
-  readonly type: string;
-  readonly text?: string;
-  readonly delta?: string;
-  readonly reason?: {
-    readonly kind?: DshFinishReasonKind;
-    readonly message?: string;
-    readonly failure?: { readonly message?: string; readonly code?: string };
-  };
-  readonly error?: { readonly message?: string; readonly code?: string };
-}
-
-export interface DshLlmGenerateOptions {
-  readonly provider: string;
-  readonly model: string;
-  readonly system?: string;
-  readonly messages: ReadonlyArray<{
-    readonly role: "user" | "assistant";
-    readonly content: ReadonlyArray<{ readonly type: "text"; readonly text: string }>;
-  }>;
-  readonly signal?: AbortSignal;
-  readonly maxTokens?: number;
-}
-
-export interface DshLlmRuntimeLike {
-  stream?(request: DshLlmGenerateOptions): AsyncIterable<DshLlmStreamChunk>;
-  listProviders?():
-    | ReadonlyArray<string | { readonly id?: string; readonly name?: string }>
-    | Promise<ReadonlyArray<string | { readonly id?: string; readonly name?: string }>>;
-  listModels?(provider?: string):
-    | ReadonlyArray<
-        | string
-        | {
-            readonly id?: string;
-            readonly model?: string;
-            readonly name?: string;
-            readonly description?: string;
-            readonly provider?: string;
-          }
-      >
-    | Promise<
-        ReadonlyArray<
-          | string
-          | {
-              readonly id?: string;
-              readonly model?: string;
-              readonly name?: string;
-              readonly description?: string;
-              readonly provider?: string;
-            }
-        >
-      >;
-  /** @deprecated Legacy fallback when `agents.withoutInitiator` is not injected. */
-  withoutInitiator?<T>(fn: () => Promise<T>): Promise<T>;
-}
-
-export interface DshAgentsRuntimeLike {
-  withoutInitiator?<T>(fn: () => Promise<T>): Promise<T>;
-}
-
-export interface DshAgentDefaultModelLike {
-  currentSelection?(): { readonly provider?: string; readonly model?: string } | null | undefined;
-}
+export type LeasedAiTask = NonNullable<
+  Extract<ReturnType<EngineForWorker["leaseNextAiTask"]>, { readonly ok: true }>["data"]["leased"]
+>;
 
 export interface WorkerTickOutcome {
   readonly status: "idle" | "done" | "parked";
@@ -88,6 +51,39 @@ export interface WorkerTickOutcome {
   readonly action?: string;
   readonly proposalId?: string;
   readonly reason?: string;
+}
+
+export interface AiTaskPromptSpec {
+  readonly system: string;
+  readonly prompt: string;
+  readonly maxTokens?: number;
+}
+
+export interface AiTaskCommitOutcome {
+  readonly ok: boolean;
+  readonly action?: string;
+  readonly proposalId?: string;
+  readonly parkReason?: string;
+  readonly parkMeta?: Record<string, unknown>;
+  readonly effects?: readonly Effect[];
+}
+
+export interface AiTaskHandler<TParsed = unknown> {
+  readonly kind: string;
+  preferredModelKinds(payload: Record<string, unknown>): readonly string[];
+  buildPrompt(task: LeasedAiTask, engine: EngineForWorker): AiTaskPromptSpec;
+  parseAndValidate(
+    rawText: string,
+    task: LeasedAiTask,
+  ):
+    | { readonly ok: true; readonly data: TParsed }
+    | { readonly ok: false; readonly parkReason?: string; readonly reason: string };
+  commitResult(
+    engine: EngineForWorker,
+    task: LeasedAiTask,
+    parsed: TParsed,
+    route: { readonly provider: string; readonly model: string },
+  ): AiTaskCommitOutcome;
 }
 
 const DEFAULT_STREAM_TIMEOUT_MS = 60_000;
@@ -105,177 +101,103 @@ const TASTE_DISTILL_SYSTEM_PROMPT =
   "仅输出严格 JSON（不加额外说明）：" +
   '{"action":"NONE"|"NEW","kind":"preference","scopeId":"通用经验","title":"...","body":"...","rationale":"..."}';
 
-const PLACEHOLDER_MODEL_REFS = new Set(["model:dsh-default", "dsh-default", "default", "auto"]);
-
-export function splitProviderModelRef(ref: string): { readonly provider?: string; readonly model?: string } {
-  let trimmed = ref.trim();
-  if (!trimmed) return {};
-  if (PLACEHOLDER_MODEL_REFS.has(trimmed.toLowerCase())) return {};
-  if (trimmed.toLowerCase().startsWith("model:")) {
-    trimmed = trimmed.slice(6).trim();
-    if (!trimmed || PLACEHOLDER_MODEL_REFS.has(trimmed.toLowerCase())) return {};
+function commitJudgeVerdict(
+  engine: EngineForWorker,
+  task: LeasedAiTask,
+  verdict: JudgeVerdict,
+  route: { readonly provider: string; readonly model: string },
+  forceProposalKind?: "preference",
+): AiTaskCommitOutcome {
+  if (verdict.action === "NONE") {
+    engine.completeAiTask(task.taskId, task.estimateUnits, {
+      action: "NONE",
+      provider: route.provider,
+      model: route.model,
+      rationale: verdict.rationale ?? "",
+    });
+    return { ok: true, action: "NONE" };
   }
-  const slash = trimmed.indexOf("/");
-  if (slash > 0 && slash < trimmed.length - 1) {
+
+  const scopeId = verdict.scopeId ?? String(task.payload.scopeId ?? "通用经验");
+  const proposalKind = forceProposalKind ?? verdict.kind ?? "lesson";
+  let proposalBody = verdict.body!;
+  if (verdict.action === "REVISE") {
+    const refId =
+      verdict.targetProposalId
+      ?? (typeof task.payload.proposalId === "string" && task.payload.proposalId.trim()
+        ? task.payload.proposalId.trim()
+        : null);
+    const revNote = [
+      refId ? `【修订参考提案】${refId}` : "【修订建议】",
+      verdict.rationale?.trim() ? `修订理由：${verdict.rationale.trim()}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    if (revNote && !proposalBody.includes(revNote)) {
+      proposalBody = `${revNote}\n\n${proposalBody}`;
+    }
+  }
+
+  const proposed = engine.proposeEvolutionItem({
+    scopeId,
+    kind: proposalKind,
+    title: verdict.title!,
+    body: proposalBody,
+    proposedBy: `worker:${task.taskId}`,
+    proposerKind: "worker",
+    autoPreflight: true,
+  });
+
+  if (!proposed.ok) {
     return {
-      provider: trimmed.slice(0, slash).trim(),
-      model: trimmed.slice(slash + 1).trim(),
+      ok: false,
+      parkReason: "proposal_insert_failed",
+      parkMeta: {
+        code: proposed.code,
+        message: proposed.message,
+      },
     };
   }
-  return { model: trimmed };
-}
 
-export function createCombinedAbortSignal(
-  base: AbortSignal,
-  timeoutMs: number,
-): { readonly signal: AbortSignal; readonly cleanup: () => void } {
-  const safeTimeout = Math.max(1_000, Math.floor(timeoutMs));
-  if (typeof AbortSignal.any === "function" && typeof AbortSignal.timeout === "function") {
-    return {
-      signal: AbortSignal.any([base, AbortSignal.timeout(safeTimeout)]),
-      cleanup: () => {},
-    };
-  }
-  const ctrl = new AbortController();
-  const onBaseAbort = (): void => ctrl.abort(base.reason);
-  if (base.aborted) {
-    ctrl.abort(base.reason);
-    return { signal: ctrl.signal, cleanup: () => {} };
-  }
-  base.addEventListener("abort", onBaseAbort, { once: true });
-  const timer = setTimeout(() => {
-    ctrl.abort(new Error(`LLM stream timed out after ${safeTimeout}ms`));
-  }, safeTimeout);
-  (timer as { unref?: () => void }).unref?.();
+  engine.completeAiTask(task.taskId, task.estimateUnits, {
+    action: verdict.action,
+    provider: route.provider,
+    model: route.model,
+    proposalId: proposed.data.proposalId,
+    readyState: proposed.data.readyState,
+  });
+
   return {
-    signal: ctrl.signal,
-    cleanup: () => {
-      clearTimeout(timer);
-      base.removeEventListener("abort", onBaseAbort);
-    },
+    ok: true,
+    action: verdict.action,
+    proposalId: proposed.data.proposalId,
+    effects: proposed.effects,
   };
 }
 
-export async function resolveLlmRoute(deps: {
-  readonly engine: Pick<EngineForWorker, "listDeciders">;
-  readonly llm: DshLlmRuntimeLike | null;
-  readonly agentDefaultModel: DshAgentDefaultModelLike | null;
-  readonly preferredKinds: readonly string[];
-  readonly explicitProvider?: string;
-  readonly explicitModel?: string;
-}): Promise<{ readonly provider: string; readonly model: string } | null> {
-  let provider = typeof deps.explicitProvider === "string" && deps.explicitProvider.trim() ? deps.explicitProvider.trim() : "";
-  let model = typeof deps.explicitModel === "string" && deps.explicitModel.trim() ? deps.explicitModel.trim() : "";
-  if (!provider && model.includes("/")) {
-    const split = splitProviderModelRef(model);
-    provider = split.provider ?? "";
-    model = split.model ?? model;
-  }
-  if (provider && model) return { provider, model };
-
-  // 2. Check enabled sf_deciders routing
-  try {
-    const decidersRes = typeof deps.engine.listDeciders === "function" ? deps.engine.listDeciders() : null;
-    if (decidersRes && decidersRes.ok) {
-      const enabledModels: readonly DeciderView[] = decidersRes.data.filter(
-        (d) => d.enabled && d.targetKind === "model" && d.targetRef.trim().length > 0,
-      );
-      let chosen: DeciderView | undefined;
-      for (const k of deps.preferredKinds) {
-        chosen = enabledModels.find((d) => d.kind === k);
-        if (chosen) break;
+function createJudgeTaskHandler(options: {
+  readonly kind: string;
+  readonly isTasteDistill: boolean;
+}): AiTaskHandler<JudgeVerdict> {
+  return {
+    kind: options.kind,
+    preferredModelKinds: () =>
+      options.isTasteDistill ? ["taste_distill", "distill", "review"] : [options.kind, "review"],
+    buildPrompt: (task) => ({
+      system: options.isTasteDistill ? TASTE_DISTILL_SYSTEM_PROMPT : DEFAULT_JUDGE_SYSTEM_PROMPT,
+      prompt: buildJudgePrompt(task.kind, task.payload),
+      maxTokens: 1200,
+    }),
+    parseAndValidate: (rawText) => {
+      const parsed = parseJudgeVerdict(rawText);
+      if (!parsed.ok) {
+        return { ok: false, parkReason: "invalid_judge_output", reason: parsed.reason };
       }
-      if (chosen) {
-        const split = splitProviderModelRef(chosen.targetRef);
-        if (!provider && split.provider) provider = split.provider;
-        if (!model && split.model) model = split.model;
-      }
-    }
-  } catch {
-    // ignore decider lookup error; continue to fallback
-  }
-  if (provider && model) return { provider, model };
-
-  // 3. Fallback to DSH agentDefaultModel.currentSelection()
-  try {
-    const sel = deps.agentDefaultModel?.currentSelection?.();
-    if (sel) {
-      if (!provider && typeof sel.provider === "string" && sel.provider.trim()) {
-        provider = sel.provider.trim();
-      }
-      if (!model && typeof sel.model === "string" && sel.model.trim()) {
-        if (provider) {
-          // Preserve model IDs containing slashes (e.g. `aimxapi/gemini-4-neon-t`) when provider is already known
-          model = sel.model.trim();
-        } else {
-          const split = splitProviderModelRef(sel.model);
-          if (split.provider) provider = split.provider;
-          model = split.model ?? sel.model.trim();
-        }
-      }
-    }
-  } catch {
-    // continue to provider/model discovery
-  }
-  if (provider && model) return { provider, model };
-
-  // 4. Fallback to llm.listProviders() / llm.listModels()
-  if (deps.llm) {
-    try {
-      const candidateProviders: string[] = [];
-      if (provider) {
-        candidateProviders.push(provider);
-      } else if (typeof deps.llm.listProviders === "function") {
-        const providers = await deps.llm.listProviders();
-        for (const p of providers) {
-          const id = typeof p === "string" ? p.trim() : String(p?.id ?? p?.name ?? "").trim();
-          if (id) candidateProviders.push(id);
-        }
-      }
-      if (!provider && candidateProviders.length > 0) {
-        provider = candidateProviders[0]!;
-      }
-      if (!model && typeof deps.llm.listModels === "function") {
-        const tryList = candidateProviders.length > 0 ? candidateProviders : [undefined];
-        for (const prov of tryList) {
-          try {
-            const models = await deps.llm.listModels(prov);
-            for (const m of models) {
-              if (typeof m === "string" && m.trim()) {
-                if (prov) {
-                  if (!provider) provider = prov;
-                  model = m.trim();
-                } else {
-                  const split = splitProviderModelRef(m);
-                  if (!provider && split.provider) provider = split.provider;
-                  model = split.model ?? m.trim();
-                }
-                break;
-              }
-              if (m && typeof m === "object") {
-                const mProvider = typeof m.provider === "string" ? m.provider.trim() : "";
-                const mId = String(m.id ?? m.model ?? "").trim();
-                if (mId) {
-                  if (!provider && mProvider) provider = mProvider;
-                  else if (prov) provider = prov;
-                  model = mId;
-                  break;
-                }
-              }
-            }
-            if (provider && model) break;
-          } catch {
-            // continue to next provider
-          }
-        }
-      }
-    } catch {
-      // ignore discovery error; fail closed below
-    }
-  }
-
-  if (provider && model) return { provider, model };
-  return null;
+      return { ok: true, data: parsed.verdict };
+    },
+    commitResult: (engine, task, verdict, route) =>
+      commitJudgeVerdict(engine, task, verdict, route, options.isTasteDistill ? "preference" : undefined),
+  };
 }
 
 export class AiTaskWorker {
@@ -285,6 +207,7 @@ export class AiTaskWorker {
   private readonly agents: DshAgentsRuntimeLike | null;
   private readonly agentDefaultModel: DshAgentDefaultModelLike | null;
   private readonly streamTimeoutMs: number;
+  private readonly handlers = new Map<string, AiTaskHandler>();
   private readonly abortController = new AbortController();
   private running = false;
   private disposed = false;
@@ -298,6 +221,7 @@ export class AiTaskWorker {
     readonly agents?: DshAgentsRuntimeLike | null;
     readonly agentDefaultModel?: DshAgentDefaultModelLike | null;
     readonly streamTimeoutMs?: number;
+    readonly handlers?: readonly AiTaskHandler[];
   }) {
     this.engine = deps.engine;
     this.llm = deps.llm;
@@ -308,6 +232,22 @@ export class AiTaskWorker {
       typeof deps.streamTimeoutMs === "number" && Number.isFinite(deps.streamTimeoutMs) && deps.streamTimeoutMs > 0
         ? deps.streamTimeoutMs
         : DEFAULT_STREAM_TIMEOUT_MS;
+
+    // Built-in strategy handlers (Phase C `function_draft` plugs in via `registerHandler` or `deps.handlers`)
+    this.registerHandler(createJudgeTaskHandler({ kind: "taste_distill", isTasteDistill: true }));
+    if (deps.handlers) {
+      for (const h of deps.handlers) {
+        this.registerHandler(h);
+      }
+    }
+  }
+
+  registerHandler(handler: AiTaskHandler): void {
+    this.handlers.set(handler.kind, handler);
+  }
+
+  private resolveHandler(taskKind: string): AiTaskHandler {
+    return this.handlers.get(taskKind) ?? createJudgeTaskHandler({ kind: taskKind, isTasteDistill: false });
   }
 
   startPolling(intervalMs: number = 15_000): () => void {
@@ -330,22 +270,6 @@ export class AiTaskWorker {
     }
   }
 
-  private async resolveLlmRoute(
-    taskKind: string,
-    payload: Record<string, unknown>,
-  ): Promise<{ readonly provider: string; readonly model: string } | null> {
-    const preferredKinds =
-      taskKind === "taste_distill" ? ["taste_distill", "distill", "review"] : [taskKind, "review"];
-    return resolveLlmRoute({
-      engine: this.engine,
-      llm: this.llm,
-      agentDefaultModel: this.agentDefaultModel,
-      preferredKinds,
-      explicitProvider: typeof payload.provider === "string" ? payload.provider : undefined,
-      explicitModel: typeof payload.model === "string" ? payload.model : undefined,
-    });
-  }
-
   async tick(): Promise<WorkerTickOutcome> {
     if (this.running || this.disposed || this.abortController.signal.aborted) {
       return { status: "idle" };
@@ -364,7 +288,7 @@ export class AiTaskWorker {
   }
 
   private async runTickInternal(): Promise<WorkerTickOutcome> {
-    // ── Stage 1: short synchronous DB lease ──────────────────────────────
+    // ── Stage 1: short synchronous DB lease & prompt preparation ─────────
     if (this.disposed) return { status: "idle" };
     const leaseRes = this.engine.leaseNextAiTask();
     if (!leaseRes.ok) return { status: "idle", reason: leaseRes.message };
@@ -376,8 +300,8 @@ export class AiTaskWorker {
     }
 
     const task = leaseRes.data.leased;
+    const handler = this.resolveHandler(task.kind);
 
-    // ── Stage 2: async LLM streaming OUTSIDE SQLite ──────────────────────
     if (!this.llm || typeof this.llm.stream !== "function") {
       if (this.disposed) return { status: "idle", taskId: task.taskId, reason: "worker_disposed" };
       this.engine.parkAiTask(task.taskId, "llm_service_unavailable", {
@@ -386,7 +310,18 @@ export class AiTaskWorker {
       return { status: "parked", taskId: task.taskId, reason: "llm_service_unavailable" };
     }
 
-    const route = await this.resolveLlmRoute(task.kind, task.payload);
+    // Build prompt synchronously while Stage 1 DB reads are cheap & lock-free
+    const promptSpec = handler.buildPrompt(task, this.engine);
+
+    // ── Stage 2: async LLM streaming OUTSIDE SQLite ──────────────────────
+    const route = await resolveLlmRoute({
+      engine: this.engine,
+      llm: this.llm,
+      agentDefaultModel: this.agentDefaultModel,
+      preferredKinds: handler.preferredModelKinds(task.payload),
+      explicitProvider: typeof task.payload.provider === "string" ? task.payload.provider : undefined,
+      explicitModel: typeof task.payload.model === "string" ? task.payload.model : undefined,
+    });
     if (this.disposed) return { status: "idle", taskId: task.taskId, reason: "worker_disposed" };
     if (!route) {
       this.engine.parkAiTask(task.taskId, "llm_route_unavailable", {
@@ -396,89 +331,20 @@ export class AiTaskWorker {
       return { status: "parked", taskId: task.taskId, reason: "llm_route_unavailable" };
     }
 
-    const systemPrompt = task.kind === "taste_distill" ? TASTE_DISTILL_SYSTEM_PROMPT : DEFAULT_JUDGE_SYSTEM_PROMPT;
-    const prompt = buildJudgePrompt(task.kind, task.payload);
-    const { signal: combinedSignal, cleanup: cleanupSignal } = createCombinedAbortSignal(
-      this.abortController.signal,
-      this.streamTimeoutMs,
+    const streamOutcome = await streamLlmText(
+      { llm: this.llm, agents: this.agents },
+      {
+        provider: route.provider,
+        model: route.model,
+        system: promptSpec.system,
+        prompt: promptSpec.prompt,
+        signal: this.abortController.signal,
+        timeoutMs: this.streamTimeoutMs,
+        maxTokens: promptSpec.maxTokens ?? 1200,
+        defaultFinishErrorMsg: "llm_finish_error",
+        defaultStreamErrorMsg: "llm_stream_error",
+      },
     );
-
-    const runStream = async (): Promise<{
-      readonly ok: boolean;
-      readonly text: string;
-      readonly finishKind: DshFinishReasonKind;
-      readonly errorMsg?: string;
-    }> => {
-      let collected = "";
-      let finishKind: DshFinishReasonKind = "stop";
-      let errorMsg: string | undefined;
-
-      const iterable = this.llm!.stream!({
-        provider: route.provider,
-        model: route.model,
-        system: systemPrompt,
-        messages: [
-          {
-            role: "user",
-            content: [{ type: "text", text: prompt }],
-          },
-        ],
-        signal: combinedSignal,
-        maxTokens: 1200,
-      });
-
-      for await (const chunk of iterable) {
-        if (chunk.type === "text-delta" || chunk.type === "text" || chunk.type === "delta") {
-          collected += chunk.delta ?? chunk.text ?? "";
-        } else if (chunk.type === "finish") {
-          finishKind = chunk.reason?.kind ?? "stop";
-          if (finishKind === "error") {
-            errorMsg =
-              chunk.reason?.failure?.message
-              ?? chunk.reason?.message
-              ?? chunk.error?.message
-              ?? "llm_finish_error";
-          }
-        } else if (chunk.type === "error") {
-          finishKind = "error";
-          errorMsg = chunk.error?.message ?? "llm_stream_error";
-        }
-      }
-      return {
-        ok: finishKind === "stop" || finishKind === "tool-calls",
-        text: collected,
-        finishKind,
-        errorMsg,
-      };
-    };
-
-    let streamOutcome: {
-      readonly ok: boolean;
-      readonly text: string;
-      readonly finishKind: DshFinishReasonKind;
-      readonly errorMsg?: string;
-    };
-    try {
-      const withoutInitiator =
-        typeof this.agents?.withoutInitiator === "function"
-          ? this.agents.withoutInitiator.bind(this.agents)
-          : typeof this.llm.withoutInitiator === "function"
-            ? this.llm.withoutInitiator.bind(this.llm)
-            : null;
-      streamOutcome = withoutInitiator ? await withoutInitiator(runStream) : await runStream();
-    } catch (err) {
-      if (this.disposed) return { status: "idle", taskId: task.taskId, reason: "worker_disposed" };
-      const timedOut = combinedSignal.aborted && !this.abortController.signal.aborted;
-      const reasonCode = timedOut ? "llm_timeout" : "llm_exception";
-      this.engine.parkAiTask(task.taskId, reasonCode, {
-        provider: route.provider,
-        model: route.model,
-        message: err instanceof Error ? err.message : String(err),
-      });
-      return { status: "parked", taskId: task.taskId, reason: reasonCode };
-    } finally {
-      cleanupSignal();
-    }
 
     // Guard against dispose race before touching SQLite in Stage 3
     if (this.disposed) {
@@ -486,6 +352,15 @@ export class AiTaskWorker {
     }
 
     if (!streamOutcome.ok) {
+      if (streamOutcome.threw) {
+        const reasonCode = streamOutcome.timedOut ? "llm_timeout" : "llm_exception";
+        this.engine.parkAiTask(task.taskId, reasonCode, {
+          provider: route.provider,
+          model: route.model,
+          message: streamOutcome.errorMsg ?? "",
+        });
+        return { status: "parked", taskId: task.taskId, reason: reasonCode };
+      }
       const code =
         streamOutcome.finishKind === "max-tokens"
           ? "llm_max_tokens"
@@ -501,84 +376,36 @@ export class AiTaskWorker {
       return { status: "parked", taskId: task.taskId, reason: code };
     }
 
-    const parsed = parseJudgeVerdict(streamOutcome.text);
+    const parsed = handler.parseAndValidate(streamOutcome.text, task);
     if (!parsed.ok) {
-      this.engine.parkAiTask(task.taskId, "invalid_judge_output", {
+      const parkReason = parsed.parkReason ?? "invalid_judge_output";
+      this.engine.parkAiTask(task.taskId, parkReason, {
         parseError: parsed.reason,
         excerpt: streamOutcome.text.slice(0, 160),
       });
-      return { status: "parked", taskId: task.taskId, reason: "invalid_judge_output" };
+      return { status: "parked", taskId: task.taskId, reason: parkReason };
     }
 
     // ── Stage 3: short synchronous DB settle ─────────────────────────────
     if (this.disposed) {
       return { status: "idle", taskId: task.taskId, reason: "worker_disposed" };
     }
-    const verdict = parsed.verdict;
-    if (verdict.action === "NONE") {
-      this.engine.completeAiTask(task.taskId, task.estimateUnits, {
-        action: "NONE",
-        provider: route.provider,
-        model: route.model,
-        rationale: verdict.rationale ?? "",
-      });
-      return { status: "done", taskId: task.taskId, action: "NONE" };
+    const commit = handler.commitResult(this.engine, task, parsed.data, route);
+    if (!commit.ok) {
+      const parkReason = commit.parkReason ?? "proposal_insert_failed";
+      this.engine.parkAiTask(task.taskId, parkReason, commit.parkMeta ?? {});
+      return { status: "parked", taskId: task.taskId, reason: parkReason };
     }
 
-    const scopeId = verdict.scopeId ?? String(task.payload.scopeId ?? "通用经验");
-    const proposalKind = task.kind === "taste_distill" ? "preference" : (verdict.kind ?? "lesson");
-    let proposalBody = verdict.body!;
-    if (verdict.action === "REVISE") {
-      const refId =
-        verdict.targetProposalId
-        ?? (typeof task.payload.proposalId === "string" && task.payload.proposalId.trim()
-          ? task.payload.proposalId.trim()
-          : null);
-      const revNote = [
-        refId ? `【修订参考提案】${refId}` : "【修订建议】",
-        verdict.rationale?.trim() ? `修订理由：${verdict.rationale.trim()}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n");
-      if (revNote && !proposalBody.includes(revNote)) {
-        proposalBody = `${revNote}\n\n${proposalBody}`;
-      }
-    }
-
-    const proposed = this.engine.proposeEvolutionItem({
-      scopeId,
-      kind: proposalKind,
-      title: verdict.title!,
-      body: proposalBody,
-      proposedBy: `worker:${task.taskId}`,
-      proposerKind: "worker",
-      autoPreflight: true,
-    });
-
-    if (!proposed.ok) {
-      this.engine.parkAiTask(task.taskId, "proposal_insert_failed", {
-        code: proposed.code,
-        message: proposed.message,
-      });
-      return { status: "parked", taskId: task.taskId, reason: "proposal_insert_failed" };
-    }
-
-    this.engine.completeAiTask(task.taskId, task.estimateUnits, {
-      action: verdict.action,
-      provider: route.provider,
-      model: route.model,
-      proposalId: proposed.data.proposalId,
-      readyState: proposed.data.readyState,
-    });
-    if (proposed.effects.length > 0 && !this.disposed) {
-      await this.outbox.flush(proposed.effects);
+    if (commit.effects && commit.effects.length > 0 && !this.disposed) {
+      await this.outbox.flush(commit.effects);
     }
 
     return {
       status: "done",
       taskId: task.taskId,
-      action: verdict.action,
-      proposalId: proposed.data.proposalId,
+      ...(commit.action !== undefined ? { action: commit.action } : {}),
+      ...(commit.proposalId !== undefined ? { proposalId: commit.proposalId } : {}),
     };
   }
 

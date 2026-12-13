@@ -18,8 +18,7 @@
  *       - `mem_meta` dual hash vectors verified against TS `verifyHashCaliber`.
  *  5. Writes `etl-receipt.json` atomically.
  */
-import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { verifyEventChain, type StoredEventRow } from "../domain/events-hashchain.ts";
 import { bodyHash, sha256Hex, verifyHashCaliber } from "../domain/hashing.ts";
@@ -31,6 +30,7 @@ import {
   openSqlite,
   type SqlDatabase,
 } from "./sqlite-engine.ts";
+import { numOrNull, sha256FileSync, strOrNull } from "./store-helpers.ts";
 import {
   atomicWriteFile,
   canonicalTargetDocRelPath,
@@ -94,22 +94,6 @@ const FROZEN_WATCH_FILES = [
   "data/corpus.sqlite-wal",
 ] as const;
 
-function streamFileSha256(absPath: string): string {
-  const hash = createHash("sha256");
-  const fd = openSync(absPath, "r");
-  const chunk = Buffer.allocUnsafe(4 * 1024 * 1024);
-  try {
-    let bytesRead = 0;
-    do {
-      bytesRead = readSync(fd, chunk, 0, chunk.length, null);
-      if (bytesRead > 0) hash.update(chunk.subarray(0, bytesRead));
-    } while (bytesRead > 0);
-  } finally {
-    closeSync(fd);
-  }
-  return hash.digest("hex");
-}
-
 function snapshotFrozenFiles(frozenRoot: string, includeCorpusSha: boolean): FileSnapshot[] {
   return FROZEN_WATCH_FILES.map((rel) => {
     const abs = join(frozenRoot, rel);
@@ -118,7 +102,7 @@ function snapshotFrozenFiles(frozenRoot: string, includeCorpusSha: boolean): Fil
     }
     const st = statSync(abs);
     const shouldHash = includeCorpusSha || !rel.includes("corpus.sqlite");
-    const sha = shouldHash ? streamFileSha256(abs) : `stat:${st.size}:${st.mtimeMs}`;
+    const sha = shouldHash ? sha256FileSync(abs) : `stat:${st.size}:${st.mtimeMs}`;
     return {
       relPath: rel,
       exists: true,
@@ -159,14 +143,6 @@ function makeUniqueSlug(preferred: string, used: Set<string>, fallbackId: string
   candidate = `${candidate}-${n}`;
   used.add(candidate);
   return candidate;
-}
-
-function strOrNull(v: unknown): string | null {
-  return v === null || v === undefined ? null : String(v);
-}
-
-function numOrNull(v: unknown): number | null {
-  return v === null || v === undefined ? null : Number(v);
 }
 
 function int64OrNull(v: unknown): bigint | number | null {

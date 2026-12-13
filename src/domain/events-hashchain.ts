@@ -7,7 +7,7 @@
  *   (no ASCII escaping — matches Python `json.dumps(..., sort_keys=True, separators=(",", ":"), ensure_ascii=False)`).
  * - `computeEventHash`: `"sha256:" + sha256(canonicalJson(material))`
  */
-import { createHash } from "node:crypto";
+import { sha256Hex } from "./hashing.ts";
 
 export const GENESIS_HASH = `sha256:${"0".repeat(64)}`;
 export const EVENT_SCHEMA = "sfevt@1";
@@ -120,7 +120,7 @@ export function computeEventHash(input: EventHashInput): string {
     prev_hash: input.prev_hash,
   };
   const serialized = canonicalJson(material);
-  const digest = createHash("sha256").update(Buffer.from(serialized, "utf8")).digest("hex");
+  const digest = sha256Hex(Buffer.from(serialized, "utf8"));
   return `sha256:${digest}`;
 }
 

@@ -26,15 +26,19 @@ import type { CorpusDegradedInput } from "../../storage/corpus-v3-store.ts";
 import {
   DEFAULT_BATCH_SEGMENT_LIMIT,
   DEFAULT_MAX_LINE_BYTES,
+  emptyScanResult,
   existingPathsOnly,
+  extractContentTextBlocks,
   extractErrorCode,
   isWithinMaxAge,
   normalizeTimestampIso,
+  readNonEmptyStr as readStr,
   sameMtimeNs,
   statFileBigInt,
   streamJsonlLines,
   stripSystemReminders,
   summarizeToolArgs,
+  walkFilesByExtension,
   type CorpusAdapter,
   type CorpusAdapterConfig,
   type CorpusAdapterContext,
@@ -54,10 +58,6 @@ interface DiscoveredWorkBuddyFile {
   readonly origin: "main" | "subagent";
   readonly parentSession: string | null;
   readonly delegationDepth: number;
-}
-
-function readStr(value: unknown): string | null {
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
 function resolveWorkBuddyBase(config?: CorpusAdapterConfig): string {
@@ -113,54 +113,37 @@ function loadTeamRoles(baseDir: string): Map<string, TeamRoleMemo> {
 
 function discoverWorkBuddyJsonlFiles(roots: readonly string[]): DiscoveredWorkBuddyFile[] {
   const results: DiscoveredWorkBuddyFile[] = [];
+  const walked = walkFilesByExtension(roots, {
+    ext: ".jsonl",
+    excludeExts: [".zstd"],
+    maxDepth: 6,
+  });
 
-  for (const root of roots) {
-    if (!existsSync(root)) continue;
-    const walk = (dir: string, depth: number): void => {
-      if (depth > 6) return;
-      let entries;
-      try {
-        entries = readdirSync(dir, { withFileTypes: true });
-      } catch {
-        return;
-      }
-      for (const entry of entries) {
-        const full = join(dir, entry.name);
-        if (entry.isDirectory()) {
-          walk(full, depth + 1);
-          continue;
-        }
-        if (!entry.isFile()) continue;
-        const lower = entry.name.toLowerCase();
-        if (!lower.endsWith(".jsonl") || lower.endsWith(".zstd")) continue;
+  for (const { root, filePath, name } of walked) {
+    const rel = relative(root, filePath).split(sep);
+    const fileStem = basename(name, ".jsonl");
+    let workspaceKey = rel.length > 1 ? rel[0]! : "";
+    let origin: "main" | "subagent" = "main";
+    let parentSession: string | null = null;
+    let delegationDepth = 0;
 
-        const rel = relative(root, full).split(sep);
-        const fileStem = basename(entry.name, ".jsonl");
-        let workspaceKey = rel.length > 1 ? rel[0]! : "";
-        let origin: "main" | "subagent" = "main";
-        let parentSession: string | null = null;
-        let delegationDepth = 0;
+    // Detect `<ws>/<parent>/subagents/agent-*.jsonl`
+    const subIdx = rel.findIndex((seg) => seg.toLowerCase() === "subagents");
+    if (subIdx >= 1) {
+      origin = "subagent";
+      parentSession = rel[subIdx - 1] ?? null;
+      delegationDepth = 1;
+      workspaceKey = subIdx >= 2 ? rel[0]! : workspaceKey;
+    }
 
-        // Detect `<ws>/<parent>/subagents/agent-*.jsonl`
-        const subIdx = rel.findIndex((seg) => seg.toLowerCase() === "subagents");
-        if (subIdx >= 1) {
-          origin = "subagent";
-          parentSession = rel[subIdx - 1] ?? null;
-          delegationDepth = 1;
-          workspaceKey = subIdx >= 2 ? rel[0]! : workspaceKey;
-        }
-
-        results.push({
-          filePath: full,
-          workspaceKey,
-          sessionId: fileStem,
-          origin,
-          parentSession,
-          delegationDepth,
-        });
-      }
-    };
-    walk(root, 0);
+    results.push({
+      filePath,
+      workspaceKey,
+      sessionId: fileStem,
+      origin,
+      parentSession,
+      delegationDepth,
+    });
   }
 
   return results;
@@ -171,34 +154,6 @@ function normalizeWorkBuddyRole(raw: unknown): CorpusRole | null {
   if (s === "user" || s === "human") return "user";
   if (s === "assistant" || s === "ai") return "assistant";
   return null;
-}
-
-function extractMessageTextBlocks(content: unknown): string[] {
-  const blocks: string[] = [];
-  if (typeof content === "string") {
-    const cleaned = stripSystemReminders(content);
-    if (cleaned) blocks.push(cleaned);
-    return blocks;
-  }
-  if (Array.isArray(content)) {
-    for (const item of content) {
-      if (typeof item === "string") {
-        const cleaned = stripSystemReminders(item);
-        if (cleaned) blocks.push(cleaned);
-        continue;
-      }
-      if (!item || typeof item !== "object") continue;
-      const rec = item as Record<string, unknown>;
-      const type = String(rec.type ?? "text").trim().toLowerCase();
-      if (type === "text" || type === "input_text" || type === "output_text" || type === "") {
-        const rawText = readStr(rec.text) ?? readStr(rec.content);
-        if (!rawText) continue;
-        const cleaned = stripSystemReminders(rawText);
-        if (cleaned) blocks.push(cleaned);
-      }
-    }
-  }
-  return blocks;
 }
 
 export class WorkBuddyAdapter implements CorpusAdapter {
@@ -220,16 +175,7 @@ export class WorkBuddyAdapter implements CorpusAdapter {
     const baseDir = resolveWorkBuddyBase(ctx.config);
     const roots = this.detectPaths(ctx.config);
     if (roots.length === 0) {
-      return {
-        adapterId: this.id,
-        filesScanned: 0,
-        filesSkipped: 0,
-        sessionsTouched: 0,
-        segmentsEmitted: 0,
-        degradedCount: 0,
-        warnings,
-        aborted: false,
-      };
+      return emptyScanResult(this.id, warnings);
     }
 
     const teamRoles = loadTeamRoles(baseDir);
@@ -485,7 +431,7 @@ export class WorkBuddyAdapter implements CorpusAdapter {
                   : obj;
               const role = normalizeWorkBuddyRole(obj.role ?? msgObj.role);
               if (role) {
-                const blocks = extractMessageTextBlocks(obj.content ?? msgObj.content);
+                const blocks = extractContentTextBlocks(obj.content ?? msgObj.content);
                 for (let partIdx = 0; partIdx < blocks.length; partIdx += 1) {
                   pendingSegments.push({
                     host: "workbuddy",

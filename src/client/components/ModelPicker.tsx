@@ -11,6 +11,9 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { LlmModelsCatalogDto } from "../api.ts";
+import { useFloatingPopover } from "../hooks/useFloatingPopover.ts";
+import { createEnterHandler, isImeComposing } from "../utils/keyboard.ts";
+import { CheckMarkIcon, ChevronDownIcon } from "./Icons.tsx";
 
 export interface ResolvedModelDisplay {
   readonly label: string;
@@ -89,39 +92,6 @@ export function resolveModelDisplayInfo(
   };
 }
 
-interface PopoverCoords {
-  readonly left: number;
-  readonly width: number;
-  readonly maxHeight: number;
-  readonly top?: number;
-  readonly bottom?: number;
-}
-
-function computePopoverCoords(el: HTMLElement): PopoverCoords {
-  const rect = el.getBoundingClientRect();
-  const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
-  const vh = typeof window !== "undefined" ? window.innerHeight : 800;
-  const width = Math.min(vw - 16, Math.max(rect.width, 340));
-  const left = Math.max(8, Math.min(rect.left, vw - width - 8));
-  const spaceBelow = vh - rect.bottom - 12;
-  const spaceAbove = rect.top - 12;
-
-  if (spaceBelow < 240 && spaceAbove > spaceBelow) {
-    return {
-      left,
-      width,
-      bottom: vh - rect.top + 4,
-      maxHeight: Math.min(400, Math.max(180, spaceAbove)),
-    };
-  }
-  return {
-    left,
-    width,
-    top: rect.bottom + 4,
-    maxHeight: Math.min(400, Math.max(180, spaceBelow)),
-  };
-}
-
 export function ModelPicker(props: {
   readonly value: string;
   readonly catalog: LlmModelsCatalogDto | null;
@@ -132,7 +102,6 @@ export function ModelPicker(props: {
   readonly ariaLabel?: string;
 }): ReactNode {
   const [open, setOpen] = useState(false);
-  const [coords, setCoords] = useState<PopoverCoords | null>(null);
   const [query, setQuery] = useState("");
   const [showCustom, setShowCustom] = useState(false);
   const [customDraft, setCustomDraft] = useState("");
@@ -147,15 +116,28 @@ export function ModelPicker(props: {
     [props.value, props.catalog],
   );
 
+  const closeMenu = useCallback(() => setOpen(false), []);
+
+  const { coords, recompute } = useFloatingPopover({
+    open,
+    onClose: closeMenu,
+    rootRef,
+    triggerRef,
+    menuRef,
+    minWidth: 340,
+    clampWidthToViewport: true,
+    flipThreshold: 240,
+    minHeight: 180,
+    maxHeight: 400,
+  });
+
   const openMenu = useCallback(() => {
     if (props.disabled) return;
-    if (triggerRef.current) {
-      setCoords(computePopoverCoords(triggerRef.current));
-    }
+    recompute();
     setQuery("");
     setCustomDraft(props.value);
     setOpen(true);
-  }, [props.disabled, props.value]);
+  }, [props.disabled, props.value, recompute]);
 
   const toggleOpen = useCallback(() => {
     if (props.disabled) return;
@@ -177,57 +159,8 @@ export function ModelPicker(props: {
     const focusTimer = setTimeout(() => {
       searchInputRef.current?.focus();
     }, 10);
-
-    const updatePosition = (): void => {
-      const trigger = triggerRef.current;
-      if (!trigger) return;
-      const rect = trigger.getBoundingClientRect();
-      if (rect.bottom < 0 || rect.top > window.innerHeight) {
-        setOpen(false);
-        return;
-      }
-      setCoords(computePopoverCoords(trigger));
-    };
-
-    const onDocDown = (e: MouseEvent): void => {
-      const target = e.target as Node | null;
-      if (
-        target
-        && ((rootRef.current && rootRef.current.contains(target))
-          || (menuRef.current && menuRef.current.contains(target)))
-      ) {
-        return;
-      }
-      setOpen(false);
-    };
-
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    };
-
-    const onScroll = (e: Event): void => {
-      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
-        return;
-      }
-      updatePosition();
-    };
-
-    document.addEventListener("mousedown", onDocDown);
-    document.addEventListener("keydown", onKey, true);
-    window.addEventListener("resize", updatePosition);
-    window.addEventListener("scroll", onScroll, true);
     return () => {
       clearTimeout(focusTimer);
-      document.removeEventListener("mousedown", onDocDown);
-      document.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("resize", updatePosition);
-      window.removeEventListener("scroll", onScroll, true);
     };
   }, [open]);
 
@@ -316,27 +249,7 @@ export function ModelPicker(props: {
             {currentInfo.label}
           </span>
         </span>
-        <svg
-          width={14}
-          height={14}
-          viewBox="0 0 20 20"
-          fill="none"
-          aria-hidden="true"
-          style={{
-            flexShrink: 0,
-            color: "var(--sf-ink-3)",
-            transform: open ? "rotate(180deg)" : "none",
-            transition: "transform 140ms ease",
-          }}
-        >
-          <path
-            d="M5.5 7.75L10 12.25L14.5 7.75"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        </svg>
+        <ChevronDownIcon rotated={open} />
       </button>
 
       {open && coords && (
@@ -366,7 +279,7 @@ export function ModelPicker(props: {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (isImeComposing(e)) return;
               if (e.key === "Escape") {
                 e.preventDefault();
                 e.stopPropagation();
@@ -408,7 +321,7 @@ export function ModelPicker(props: {
                     </span>
                     <span style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>{defSelectionText}</span>
                   </div>
-                  {defaultSelected && <CheckMark />}
+                  {defaultSelected && <CheckMarkIcon />}
                 </button>
                 <button
                   type="button"
@@ -426,7 +339,7 @@ export function ModelPicker(props: {
                       零模型消耗，仅走确定性本地规则
                     </span>
                   </div>
-                  {builtinSelected && <CheckMark />}
+                  {builtinSelected && <CheckMarkIcon />}
                 </button>
               </div>
             )}
@@ -495,7 +408,7 @@ export function ModelPicker(props: {
                             {m.description ? `${m.id} · ${m.description}` : m.id}
                           </span>
                         </div>
-                        {isSelected && <CheckMark />}
+                        {isSelected && <CheckMarkIcon />}
                       </button>
                     );
                   })}
@@ -529,13 +442,10 @@ export function ModelPicker(props: {
                   style={{ flex: 1, fontSize: 12, padding: "4px 8px" }}
                   value={customDraft}
                   onChange={(e) => setCustomDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                    if (e.key === "Enter" && customDraft.trim()) {
-                      e.preventDefault();
-                      pickValue(customDraft.trim());
-                    }
-                  }}
+                  onKeyDown={createEnterHandler(
+                    () => pickValue(customDraft.trim()),
+                    { guard: () => Boolean(customDraft.trim()) },
+                  )}
                   placeholder="如 model:provider/model-id"
                 />
                 <button
@@ -553,26 +463,5 @@ export function ModelPicker(props: {
         </div>
       )}
     </div>
-  );
-}
-
-function CheckMark(): ReactNode {
-  return (
-    <svg
-      width={14}
-      height={14}
-      viewBox="0 0 20 20"
-      fill="none"
-      aria-hidden="true"
-      style={{ flexShrink: 0, color: "var(--sf-accent)" }}
-    >
-      <path
-        d="M4.5 10.5L8.2 14.2L15.5 6.5"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
   );
 }

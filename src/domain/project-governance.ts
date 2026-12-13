@@ -275,6 +275,9 @@ export function resolveCallerProjectRole(params: {
  *  1. Thread-level streak since the latest human message in that thread.
  *  2. Room-level streak since the latest human message anywhere in the steering room.
  *  3. Monotonic upward-only clamp for any caller-supplied `explicitHop`.
+ *
+ * @deprecated Prefer full-room SQL aggregation (`getRoomSteeringHopStats` + `computeHopFromStats`)
+ * to avoid `LIMIT 50` window truncation. Retained for backward-compatible exports.
  */
 export function computeEffectiveBotHop(params: {
   readonly roomMessages: readonly RoomMessageView[];

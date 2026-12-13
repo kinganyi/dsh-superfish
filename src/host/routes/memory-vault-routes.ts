@@ -1,0 +1,238 @@
+/**
+ * Search, 2-Hop Provenance, Memories, Personal Vault, Inject Preview & Push Evaluate HTTP Routes
+ * (`src/host/routes/memory-vault-routes.ts`).
+ */
+import type { ProvenanceNodeKind } from "../../domain/search-provenance.ts";
+import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
+
+const VALID_PROVENANCE_KINDS: readonly ProvenanceNodeKind[] = [
+  "memory",
+  "vault_doc",
+  "corpus_segment",
+  "event",
+  "doc",
+  "function",
+  "session",
+  "project",
+  "bot",
+  "admission",
+];
+
+export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<boolean> {
+  const { method, subpath, seg, sp, isOwner, deps } = rctx;
+
+  if (method === "GET" && subpath === "/search") {
+    const q = sp.get("q") ?? "";
+    const caller = sp.get("caller") === "ai" ? "ai" : "human";
+    const includeCorpus = sp.get("includeCorpus") !== "0";
+    const limit = Number(sp.get("limit") ?? 20);
+    await rctx.respondDomain(
+      deps.engine.searchFederated({
+        query: q,
+        caller,
+        includeCorpus,
+        scopeKind: sp.get("scopeKind") ?? undefined,
+        scopeId: sp.get("scopeId") ?? undefined,
+        limit: Number.isFinite(limit) ? limit : 20,
+      }),
+    );
+    return true;
+  }
+
+  if (method === "GET" && seg.length === 3 && seg[0] === "provenance" && SAFE_ID_RE.test(seg[2]!)) {
+    if (!VALID_PROVENANCE_KINDS.includes(seg[1]! as ProvenanceNodeKind)) {
+      rctx.sendJson(400, false, null, { code: "INVALID_PROVENANCE_KIND", message: `Unsupported kind: ${seg[1]}` });
+      return true;
+    }
+    await rctx.respondDomain(deps.engine.resolveProvenance2Hop(seg[1]! as ProvenanceNodeKind, seg[2]!));
+    return true;
+  }
+
+  if (method === "GET" && subpath === "/memories") {
+    const limit = Number(sp.get("limit") ?? 80);
+    await rctx.respondDomain(
+      deps.engine.listMemories({
+        scopeKind: sp.get("scopeKind") ?? undefined,
+        kind: sp.get("kind") ?? undefined,
+        aiVisibleOnly: sp.get("aiVisibleOnly") === "1",
+        limit: Number.isFinite(limit) ? limit : 80,
+      }),
+    );
+    return true;
+  }
+
+  if (method === "POST" && subpath === "/memories") {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const actor = rctx.actorFromBody(b, isOwner);
+    const scopeKind = ["project", "role", "bot", "session"].includes(String(b.scopeKind))
+      ? (String(b.scopeKind) as "project" | "role" | "bot" | "session")
+      : "project";
+    const kind = ["fact", "rule", "lesson", "procedure", "episode", "identity", "artifact", "preference"].includes(String(b.kind))
+      ? (String(b.kind) as "fact" | "rule" | "lesson" | "procedure" | "episode" | "identity" | "artifact" | "preference")
+      : "fact";
+    await rctx.respondDomain(
+      deps.engine.writeMemory({
+        scopeKind,
+        scopeId: String(b.scopeId ?? "default"),
+        kind,
+        title: String(b.title ?? ""),
+        body: String(b.body ?? ""),
+        tags: Array.isArray(b.tags) ? b.tags.map(String) : [],
+        aiVisible: b.aiVisible !== false,
+        createdByKind: isOwner ? "human" : "worker",
+        createdById: actor,
+        origin: isOwner ? "human" : "import",
+      }),
+      201,
+    );
+    return true;
+  }
+
+  if (method === "PATCH" && seg.length === 3 && seg[0] === "memories" && seg[2] === "visibility" && SAFE_ID_RE.test(seg[1]!)) {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const actor = rctx.actorFromBody(parsedBody.body, isOwner);
+    await rctx.respondDomain(
+      deps.engine.setMemoryAiVisible(seg[1]!, parsedBody.body.aiVisible === true, actor, rctx.panelAttribution(isOwner, actor)),
+    );
+    return true;
+  }
+
+  if (method === "GET" && subpath === "/vault/docs") {
+    const limit = Number(sp.get("limit") ?? 150);
+    await rctx.respondDomain(
+      deps.engine.listVaultDocs({
+        query: sp.get("q") ?? undefined,
+        aiVisibleOnly: sp.get("aiVisibleOnly") === "1",
+        limit: Number.isFinite(limit) ? limit : 150,
+      }),
+    );
+    return true;
+  }
+
+  if (method === "GET" && seg.length === 3 && seg[0] === "vault" && seg[1] === "docs" && SAFE_ID_RE.test(seg[2]!)) {
+    await rctx.respondDomain(deps.engine.getVaultDocDetail(seg[2]!));
+    return true;
+  }
+
+  if (
+    method === "PATCH"
+    && seg.length === 4
+    && seg[0] === "vault"
+    && seg[1] === "docs"
+    && seg[3] === "visibility"
+    && SAFE_ID_RE.test(seg[2]!)
+  ) {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const actor = rctx.actorFromBody(parsedBody.body, isOwner);
+    await rctx.respondDomain(
+      deps.engine.setVaultDocAiVisible(seg[2]!, parsedBody.body.aiVisible === true, actor, rctx.panelAttribution(isOwner, actor)),
+    );
+    return true;
+  }
+
+  if (method === "GET" && subpath === "/vault/broken-links") {
+    await rctx.respondDomain(deps.engine.listVaultBrokenLinks());
+    return true;
+  }
+
+  if (method === "GET" && subpath === "/vault/batches") {
+    await rctx.respondDomain(deps.engine.listVaultImportBatches());
+    return true;
+  }
+
+  if (method === "POST" && subpath === "/vault/ingest") {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const actor = rctx.actorFromBody(b, isOwner);
+    const attr = rctx.panelAttribution(isOwner, actor);
+    const sourceKind = ["feishu", "markdown", "folder", "ai_ingest"].includes(String(b.sourceKind))
+      ? (String(b.sourceKind) as "feishu" | "markdown" | "folder" | "ai_ingest")
+      : "feishu";
+    const files = Array.isArray(b.files)
+      ? b.files
+          .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === "object"))
+          .map((f) => ({
+            relPath: String(f.relPath ?? ""),
+            content: String(f.content ?? ""),
+            aiVisible: f.aiVisible !== false,
+          }))
+      : [];
+    await rctx.respondDomain(
+      deps.engine.ingestVaultBatch({
+        sourceKind,
+        sourceLabel: String(b.sourceLabel ?? "批量录入"),
+        files,
+        actorKind: attr.actorKind,
+        actorId: actor,
+        attribution: attr.attribution,
+      }),
+      201,
+    );
+    return true;
+  }
+
+  if (
+    method === "POST"
+    && seg.length === 4
+    && seg[0] === "vault"
+    && seg[1] === "batches"
+    && seg[3] === "rollback"
+    && SAFE_ID_RE.test(seg[2]!)
+  ) {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const actor = rctx.actorFromBody(parsedBody.body, isOwner);
+    await rctx.respondDomain(
+      deps.engine.rollbackImportBatch(
+        seg[2]!,
+        String(parsedBody.body.reason ?? "owner_rollback"),
+        actor,
+        rctx.panelAttribution(isOwner, actor),
+      ),
+    );
+    return true;
+  }
+
+  // Read-only POST computations (exempt from non-GET owner gate)
+  if (method === "POST" && subpath === "/inject/preview") {
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    await rctx.respondDomain(
+      deps.engine.assembleInjectContext({
+        botId: String(b.botId ?? ""),
+        projectId: typeof b.projectId === "string" ? b.projectId : null,
+        sessionUid: typeof b.sessionUid === "string" ? b.sessionUid : null,
+        query: typeof b.query === "string" ? b.query : undefined,
+        maxMemories: typeof b.maxMemories === "number" ? b.maxMemories : 5,
+      }),
+    );
+    return true;
+  }
+
+  if (method === "POST" && subpath === "/push/evaluate") {
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    await rctx.respondDomain(
+      deps.engine.evaluatePushCandidates({
+        sessionUid: typeof b.sessionUid === "string" ? b.sessionUid : undefined,
+        projectId: typeof b.projectId === "string" ? b.projectId : null,
+        query: typeof b.query === "string" ? b.query : undefined,
+      }),
+    );
+    return true;
+  }
+
+  return false;
+}

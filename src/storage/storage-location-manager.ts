@@ -43,6 +43,7 @@ import {
   type VaultMissingDocView,
 } from "../domain/storage-location.ts";
 import { inImmediateTx, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
+import { parseJsonSafe, strOrNull } from "./store-helpers.ts";
 import {
   atomicWriteFile,
   normalizePathForCompare,
@@ -232,19 +233,6 @@ function isFileSafe(absPath: string): boolean {
   } catch {
     return false;
   }
-}
-
-function parseJsonSafe<T>(raw: unknown, fallback: T): T {
-  if (typeof raw !== "string" || raw.length === 0) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function strOrNull(v: unknown): string | null {
-  return v === null || v === undefined ? null : String(v);
 }
 
 function isExcludedVaultEntry(name: string, isDir: boolean): boolean {

@@ -4,9 +4,10 @@
  * Project Steering Group sidebar, with IME composition guard on Enter submission.
  */
 import { useState, type ReactNode } from "react";
-import { fetchSuperfish, type QuestionTicketDto } from "../../api.ts";
+import { fetchSuperfish, jsonRequestInit, type QuestionTicketDto } from "../../api.ts";
 import { Badge } from "../../components/Primitives.tsx";
 import { TICKET_STATUS_META } from "../../i18n-labels.ts";
+import { createEnterHandler } from "../../utils/keyboard.ts";
 
 export function QuestionTicketCard(props: {
   readonly ticket: QuestionTicketDto;
@@ -54,11 +55,10 @@ export function QuestionTicketCard(props: {
       return;
     }
     setSubmitting(true);
-    const res = await fetchSuperfish(`/questions/${encodeURIComponent(ticket.ticketId)}/answer`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ actorKind: "human", answers }),
-    });
+    const res = await fetchSuperfish(
+      `/questions/${encodeURIComponent(ticket.ticketId)}/answer`,
+      jsonRequestInit({ actorKind: "human", answers }),
+    );
     setSubmitting(false);
     if (!res.ok) {
       props.onError({ code: res.code, message: res.message });
@@ -139,13 +139,7 @@ export function QuestionTicketCard(props: {
                   placeholder="输入您的答复或补充要求…"
                   value={customMap[q.id] ?? ""}
                   onChange={(e) => setCustomMap((prev) => ({ ...prev, [q.id]: e.target.value }))}
-                  onKeyDown={(e) => {
-                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      void handleSubmit();
-                    }
-                  }}
+                  onKeyDown={createEnterHandler(() => void handleSubmit())}
                 />
               </>
             )}

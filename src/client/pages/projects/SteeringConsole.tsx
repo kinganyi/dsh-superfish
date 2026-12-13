@@ -14,6 +14,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
+  jsonRequestInit,
   type ProjectMembershipDto,
   type RoomDto,
   type RoomMessageDto,
@@ -22,21 +23,16 @@ import {
 } from "../../api.ts";
 import { Badge, type Tone } from "../../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
-import { DELIVERY_STATUS_META, PROJECT_ROLE_META } from "../../i18n-labels.ts";
+import { DELIVERY_STATUS_META, MSG_KIND_LABEL, PROJECT_ROLE_META } from "../../i18n-labels.ts";
+import { formatIso } from "../../utils/format.ts";
+import { createEnterHandler } from "../../utils/keyboard.ts";
 
 const MSG_KIND_OPTIONS: readonly SfSelectOption<"broadcast" | "decision" | "handoff" | "status">[] = [
-  { value: "broadcast", label: "推进讨论" },
+  { value: "broadcast", label: MSG_KIND_LABEL.broadcast!.label },
   { value: "decision", label: "目标/权重拍板" },
-  { value: "handoff", label: "跨组交接" },
-  { value: "status", label: "进度同步" },
+  { value: "handoff", label: MSG_KIND_LABEL.handoff!.label },
+  { value: "status", label: MSG_KIND_LABEL.status!.label },
 ];
-
-const MSG_KIND_LABEL: Readonly<Record<string, { readonly label: string; readonly tone: "neutral" | "accent" | "ok" | "warn" }>> = {
-  broadcast: { label: "推进讨论", tone: "neutral" },
-  decision: { label: "目标拍板", tone: "accent" },
-  handoff: { label: "跨组交接", tone: "warn" },
-  status: { label: "进度同步", tone: "ok" },
-};
 
 function shortThreadTag(threadId: string): string {
   const clean = threadId.trim();
@@ -248,16 +244,15 @@ export function SteeringConsole(props: {
   const handleCreateRoom = async (): Promise<void> => {
     if (!newRoomName.trim() || submittingRoom) return;
     setSubmittingRoom(true);
-    const res = await fetchSuperfish<RoomDto>("/rooms", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
+    const res = await fetchSuperfish<RoomDto>(
+      "/rooms",
+      jsonRequestInit({
         projectId: props.projectId,
         name: newRoomName.trim(),
         topic: newRoomTopic.trim(),
         actor: "owner",
       }),
-    });
+    );
     setSubmittingRoom(false);
     if (!res.ok) {
       props.onError({ code: res.code, message: `新建讨论组失败：${res.message}` });
@@ -293,11 +288,7 @@ export function SteeringConsole(props: {
 
       const res = await fetchSuperfish<RoomMessageDto>(
         `/projects/${encodeURIComponent(props.projectKey)}/steering/post`,
-        {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(payload),
-        },
+        jsonRequestInit(payload),
       );
       setSending(false);
       if (!res.ok) {
@@ -312,11 +303,7 @@ export function SteeringConsole(props: {
     // Secondary sub-room fallback
     const res = await fetchSuperfish<RoomMessageDto>(
       `/rooms/${encodeURIComponent(props.selectedRoomId)}/messages`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ body: trimmed, kind: msgKind }),
-      },
+      jsonRequestInit({ body: trimmed, kind: msgKind }),
     );
     setSending(false);
     if (!res.ok) {
@@ -332,11 +319,7 @@ export function SteeringConsole(props: {
     setRetryingId(messageId);
     const res = await fetchSuperfish(
       `/projects/${encodeURIComponent(props.projectKey)}/steering/${encodeURIComponent(messageId)}/retry`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: "{}",
-      },
+      jsonRequestInit({}),
     );
     setRetryingId(null);
     if (!res.ok) {
@@ -417,13 +400,10 @@ export function SteeringConsole(props: {
             placeholder="讨论组名称（如 联调专项组）"
             value={newRoomName}
             onChange={(e) => setNewRoomName(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-              if (e.key === "Enter" && newRoomName.trim()) {
-                e.preventDefault();
-                void handleCreateRoom();
-              }
-            }}
+            onKeyDown={createEnterHandler(
+              () => void handleCreateRoom(),
+              { guard: () => Boolean(newRoomName.trim()) },
+            )}
           />
           <input
             className="sf-input"
@@ -431,13 +411,10 @@ export function SteeringConsole(props: {
             placeholder="议题说明（可选）"
             value={newRoomTopic}
             onChange={(e) => setNewRoomTopic(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-              if (e.key === "Enter" && newRoomName.trim()) {
-                e.preventDefault();
-                void handleCreateRoom();
-              }
-            }}
+            onKeyDown={createEnterHandler(
+              () => void handleCreateRoom(),
+              { guard: () => Boolean(newRoomName.trim()) },
+            )}
           />
           <button
             type="button"
@@ -544,7 +521,7 @@ export function SteeringConsole(props: {
                     )}
                   </div>
                   <span style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>
-                    {m.createdAt.slice(5, 16).replace("T", " ")}
+                    {formatIso(m.createdAt, "short")}
                   </span>
                 </div>
 
@@ -741,13 +718,10 @@ export function SteeringConsole(props: {
             value={msgBody}
             disabled={sending}
             onChange={(e) => setMsgBody(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                void handleSend();
-              }
-            }}
+            onKeyDown={createEnterHandler(
+              () => void handleSend(),
+              { allowShiftNewline: true },
+            )}
           />
           <button
             type="button"

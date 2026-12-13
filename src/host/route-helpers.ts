@@ -1,0 +1,474 @@
+/**
+ * Shared HTTP Route Helpers & Context Primitives (`src/host/route-helpers.ts`).
+ *
+ * Single canonical HTTP infrastructure for `/superfish/api/*` routes (`panel-routes.ts`,
+ * `governance-routes.ts`, and `src/host/routes/*.ts`):
+ *  - Path traversal guard (`parseSafeSubpath`) & identifier regex (`SAFE_ID_RE`)
+ *  - 1 MiB capped JSON body reader (`readJsonBody`, `readJsonBodyOrReply`)
+ *  - Owner authentication (`isVerifiedHumanOwner`, `requireOwner`) & 4-slot attribution (`panelAttribution`)
+ *  - Bearer token & HMAC-SHA256 verification (`extractBearerToken`, `verifyHmacSha256Signature`)
+ *  - Unified envelope & domain response helper (`sendJson`, `createEnvelope`, `respondDomain`)
+ */
+import { createHmac, timingSafeEqual } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { AnalysisRunner } from "../app/analysis-runner.ts";
+import type { CorpusBackfillScheduler } from "../app/corpus-backfill-scheduler.ts";
+import type { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
+import type { EffectsOutbox } from "../app/effects-outbox.ts";
+import type {
+  DshAgentDefaultModelLike,
+  DshLlmRuntimeLike,
+} from "../app/llm-runtime-helper.ts";
+import type {
+  DshWorkspaceRegistryFullLike,
+  SteeringDispatcher,
+} from "../app/steering-dispatcher.ts";
+import type { CallAttributionOptions, EngineForPanel } from "../domain/engine.ts";
+import type { ActorKind } from "../domain/executors-policy.ts";
+import { nowIso } from "../domain/ids.ts";
+import type { DomainResult } from "../domain/types.ts";
+import type { ChannelNotifier } from "./channel-notifier.ts";
+import type { ExternalExecutorRunner } from "./external-executor-runner.ts";
+import type { HostContextLike } from "./host-ctx.ts";
+import type { QuestionRouterController } from "./question-waterfall.ts";
+
+export const DEFAULT_PANEL_API_PREFIX = "/superfish/api";
+export const MAX_JSON_BODY_BYTES = 1024 * 1024;
+export const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+export interface WebServerPeerLike {
+  readonly id?: string;
+  readonly principal?: {
+    readonly kind?: string;
+    readonly id?: string;
+  };
+}
+
+export type PanelRequestHandler = (
+  req: IncomingMessage,
+  res: ServerResponse,
+  peer?: WebServerPeerLike,
+) => Promise<void>;
+
+export interface WebServerLike {
+  register(route: {
+    kind: "exact" | "prefix";
+    path: string;
+    handler: (req: IncomingMessage, res: ServerResponse, peer?: WebServerPeerLike) => void | Promise<void>;
+    auth?: "anonymous" | "required" | "deny";
+  }): () => void;
+}
+
+export interface ApiEnvelope<T = unknown> {
+  readonly ok: boolean;
+  readonly data: T | null;
+  readonly error: { readonly code: string; readonly message: string } | null;
+  readonly meta: { readonly ts: string; readonly durationMs: number };
+}
+
+export type JsonBodyResult =
+  | { readonly ok: true; readonly body: Record<string, unknown>; readonly rawText: string }
+  | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string };
+
+export interface PanelRouteDeps {
+  readonly prefix: string;
+  readonly engine: EngineForPanel;
+  readonly ctx: HostContextLike;
+  readonly outbox: EffectsOutbox;
+  readonly triggerWorkerTick?: () => Promise<unknown>;
+  readonly analysisRunner?: AnalysisRunner;
+  readonly llm?: DshLlmRuntimeLike | null;
+  readonly agentDefaultModel?: DshAgentDefaultModelLike | null;
+  readonly syncHostSessions?: () => Promise<{
+    readonly synced: number;
+    readonly skippedArchived: number;
+    readonly skippedSubagentOrBlank: number;
+  }>;
+  readonly executorRunner?: ExternalExecutorRunner;
+  readonly channelNotifier?: ChannelNotifier;
+  readonly questionRouter?: QuestionRouterController;
+  readonly steeringDispatcher?: SteeringDispatcher;
+  readonly getWorkspaceRegistry?: () => DshWorkspaceRegistryFullLike | null;
+  readonly corpusIngestClient?: CorpusIngestClient;
+  readonly backfillScheduler?: CorpusBackfillScheduler;
+  readonly onAnalystSessionMarked?: (info: {
+    readonly host: string;
+    readonly sessionId: string;
+    readonly sessionUid: string | null;
+  }) => void;
+  readonly allowUnauthenticatedLocalOwner?: boolean;
+}
+
+export interface RouteContext {
+  readonly req: IncomingMessage;
+  readonly res: ServerResponse;
+  readonly peer: WebServerPeerLike | undefined;
+  readonly method: string;
+  readonly subpath: string;
+  readonly seg: readonly string[];
+  readonly sp: URLSearchParams;
+  readonly isOwner: boolean;
+  readonly deps: PanelRouteDeps;
+  readonly engine: EngineForPanel;
+  readonly outbox: EffectsOutbox;
+  readonly steeringDispatcher?: SteeringDispatcher;
+  readonly getWorkspaceRegistry?: () => DshWorkspaceRegistryFullLike | null;
+  readonly readJsonBody: (req: IncomingMessage) => Promise<JsonBodyResult>;
+  readonly readJsonBodyOrReply: () => Promise<
+    { readonly body: Record<string, unknown>; readonly rawText: string } | null
+  >;
+  readonly envelope: <T>(
+    ok: boolean,
+    data: T | null,
+    error: { readonly code: string; readonly message: string } | null,
+  ) => ApiEnvelope<T>;
+  readonly sendJson: (
+    statusCode: number,
+    ok: boolean,
+    data: unknown,
+    error: { readonly code: string; readonly message: string } | null,
+  ) => void;
+  readonly denyOwnerRequired: () => void;
+  readonly requireOwner: () => boolean;
+  readonly respondDomain: <T>(result: DomainResult<T>, okStatus?: number) => Promise<void>;
+  readonly actorFromBody: (body: Record<string, unknown>, isOwner: boolean) => string;
+  readonly panelAttribution: (
+    isOwner: boolean,
+    actorId: string,
+    delegationRef?: string | null,
+  ) => CallAttributionOptions;
+}
+
+/**
+ * Verifies whether the HTTP request comes from a verified human owner.
+ * When DSH supplies `peer`, ONLY `peer.principal?.kind === "owner"` is accepted.
+ * When `peer` is absent (e.g., offline `preview-server`), access requires explicit
+ * `allowLocalUnauthenticatedOwner === true`.
+ */
+export function isVerifiedHumanOwner(
+  peer: WebServerPeerLike | undefined,
+  allowLocalUnauthenticatedOwner: boolean = false,
+): boolean {
+  if (peer !== undefined) {
+    return peer.principal?.kind === "owner";
+  }
+  return allowLocalUnauthenticatedOwner === true;
+}
+
+export function parseSafeSubpath(rawUrl: string, prefix: string): {
+  readonly ok: true;
+  readonly subpath: string;
+  readonly segments: readonly string[];
+  readonly searchParams: URLSearchParams;
+} | {
+  readonly ok: false;
+  readonly code: string;
+  readonly message: string;
+} {
+  if (!rawUrl || rawUrl.includes("\0")) {
+    return { ok: false, code: "INVALID_PATH", message: "Empty or null-byte URL rejected" };
+  }
+  const qIdx = rawUrl.indexOf("?");
+  const rawPathname = qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl;
+  const rawQuery = qIdx >= 0 ? rawUrl.slice(qIdx + 1) : "";
+
+  if (/(%2e|%2f|%5c|\\)/i.test(rawPathname)) {
+    return { ok: false, code: "PATH_TRAVERSAL_REJECTED", message: "Encoded dot/slash or backslash rejected" };
+  }
+
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawPathname);
+  } catch {
+    return { ok: false, code: "INVALID_URL_ENCODING", message: "Malformed percent encoding" };
+  }
+
+  const normalizedPrefix = prefix.replace(/\/+$/, "");
+  if (decoded !== normalizedPrefix && !decoded.startsWith(`${normalizedPrefix}/`)) {
+    return { ok: false, code: "PREFIX_MISMATCH", message: `Path does not match prefix ${normalizedPrefix}` };
+  }
+
+  const tail = decoded.slice(normalizedPrefix.length) || "/";
+  const segments = tail.split("/").filter((s) => s.length > 0);
+  for (const seg of segments) {
+    if (seg === "." || seg === ".." || seg.includes("\\") || seg.includes("\0")) {
+      return { ok: false, code: "PATH_TRAVERSAL_REJECTED", message: `Illegal path segment: ${seg}` };
+    }
+  }
+
+  return {
+    ok: true,
+    subpath: segments.length === 0 ? "/" : `/${segments.join("/")}`,
+    segments,
+    searchParams: new URLSearchParams(rawQuery),
+  };
+}
+
+export async function readJsonBody(req: IncomingMessage): Promise<JsonBodyResult> {
+  // Support mock test requests passing pre-parsed body directly
+  const pre = (req as unknown as { body?: unknown }).body;
+  if (pre !== undefined) {
+    if (typeof pre === "object" && pre !== null && !Array.isArray(pre)) {
+      return { ok: true, body: pre as Record<string, unknown>, rawText: JSON.stringify(pre) };
+    }
+    return { ok: false, status: 400, code: "INVALID_JSON", message: "Request body must be a JSON object" };
+  }
+
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    const detach = (): void => {
+      if (typeof req.removeListener === "function") {
+        req.removeListener("data", onData);
+        req.removeListener("error", onError);
+        req.removeListener("end", onEnd);
+      }
+    };
+
+    const finish = (val: JsonBodyResult): void => {
+      if (settled) return;
+      settled = true;
+      detach();
+      resolve(val);
+    };
+
+    const onData = (chunk: Buffer | string): void => {
+      if (settled) return;
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      total += buf.length;
+      if (total > MAX_JSON_BODY_BYTES) {
+        if (typeof req.pause === "function") req.pause();
+        finish({ ok: false, status: 413, code: "BODY_TOO_LARGE", message: "JSON body exceeds 1 MiB limit" });
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onError = (err: Error): void => {
+      finish({ ok: false, status: 400, code: "BODY_READ_ERROR", message: err.message });
+    };
+
+    const onEnd = (): void => {
+      if (settled) return;
+      if (total === 0) {
+        finish({ ok: true, body: {}, rawText: "" });
+        return;
+      }
+      try {
+        const rawText = Buffer.concat(chunks).toString("utf8");
+        const parsed = JSON.parse(rawText) as unknown;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          finish({ ok: false, status: 400, code: "INVALID_JSON", message: "JSON body must be an object" });
+          return;
+        }
+        finish({ ok: true, body: parsed as Record<string, unknown>, rawText });
+      } catch {
+        finish({ ok: false, status: 400, code: "INVALID_JSON", message: "Malformed JSON payload" });
+      }
+    };
+
+    if (typeof req.on !== "function") {
+      finish({ ok: true, body: {}, rawText: "" });
+      return;
+    }
+
+    req.on("data", onData);
+    req.on("error", onError);
+    req.on("end", onEnd);
+  });
+}
+
+export function readHeaderString(req: IncomingMessage, name: string): string {
+  const headers = (req as { headers?: Record<string, string | string[] | undefined> }).headers;
+  if (!headers) return "";
+  const raw = headers[name.toLowerCase()] ?? headers[name];
+  if (typeof raw === "string") return raw.trim();
+  if (Array.isArray(raw) && raw.length > 0 && typeof raw[0] === "string") return raw[0].trim();
+  return "";
+}
+
+export function extractBearerToken(req: IncomingMessage): string | null {
+  const auth = readHeaderString(req, "authorization");
+  if (!auth) return null;
+  const m = /^Bearer\s+(\S+)$/i.exec(auth);
+  return m ? m[1]!.trim() : null;
+}
+
+export function verifyHmacSha256Signature(rawText: string, secret: string, providedSig: string): boolean {
+  const cleanSig = providedSig.trim().replace(/^sha256=/i, "");
+  if (!/^[0-9a-f]{64}$/i.test(cleanSig)) return false;
+  const expected = createHmac("sha256", secret).update(rawText, "utf8").digest("hex");
+  const a = Buffer.from(expected.toLowerCase(), "utf8");
+  const b = Buffer.from(cleanSig.toLowerCase(), "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export function sendJson(res: ServerResponse, statusCode: number, body: ApiEnvelope): void {
+  const payload = JSON.stringify(body);
+  res.writeHead(statusCode, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    "x-content-type-options": "nosniff",
+  });
+  res.end(payload);
+}
+
+export function envelope<T>(
+  startedMs: number,
+  ok: boolean,
+  data: T | null,
+  error: { readonly code: string; readonly message: string } | null,
+): ApiEnvelope<T> {
+  return {
+    ok,
+    data,
+    error,
+    meta: { ts: nowIso(), durationMs: Math.max(0, Date.now() - startedMs) },
+  };
+}
+
+export function actorFromBody(body: Record<string, unknown>, isOwner: boolean): string {
+  const raw = typeof body.actor === "string" && body.actor.trim().length > 0 ? body.actor.trim() : "";
+  if (raw.length > 0) {
+    const clean = raw.slice(0, 64);
+    if (!isOwner && /^human:/i.test(clean)) {
+      return `viewer:${clean.replace(/^human:/i, "") || "guest"}`;
+    }
+    return clean;
+  }
+  return isOwner ? "owner" : "viewer";
+}
+
+export function panelAttribution(
+  isOwner: boolean,
+  actorId: string,
+  delegationRef: string | null = null,
+): CallAttributionOptions {
+  const actorKind: ActorKind = isOwner ? "human" : "panel";
+  return {
+    actorKind,
+    humanApprovalVerified: isOwner,
+    attribution: {
+      actorKind,
+      actorId,
+      onBehalfOf: isOwner ? "human:owner" : null,
+      recordedBy: "panel:http",
+      delegationRef,
+    },
+  };
+}
+
+export async function readJsonBodyOrReply(
+  req: IncomingMessage,
+  res: ServerResponse,
+  startedMs: number,
+): Promise<{ readonly body: Record<string, unknown>; readonly rawText: string } | null> {
+  const bodyRes = await readJsonBody(req);
+  if (!bodyRes.ok) {
+    sendJson(
+      res,
+      bodyRes.status,
+      envelope(startedMs, false, null, { code: bodyRes.code, message: bodyRes.message }),
+    );
+    return null;
+  }
+  return { body: bodyRes.body, rawText: bodyRes.rawText };
+}
+
+export function requireOwner(
+  isOwner: boolean,
+  denyOwnerRequired: () => void,
+): boolean {
+  if (!isOwner) {
+    denyOwnerRequired();
+    return false;
+  }
+  return true;
+}
+
+export async function respondDomain<T>(
+  res: ServerResponse,
+  outbox: EffectsOutbox,
+  startedMs: number,
+  result: DomainResult<T>,
+  okStatus: number = 200,
+): Promise<void> {
+  if (!result.ok) {
+    const codeStatus =
+      result.code.endsWith("NOT_FOUND")
+        ? 404
+        : result.code === "POLICY_DENIED" || result.code === "HUMAN_GATE_REQUIRED" || result.code === "HUMAN_GATE_VIOLATION"
+          ? 403
+          : 400;
+    sendJson(res, codeStatus, envelope(startedMs, false, null, { code: result.code, message: result.message }));
+    return;
+  }
+  if (result.effects.length > 0) {
+    await outbox.flush(result.effects);
+  }
+  sendJson(res, okStatus, envelope(startedMs, true, result.data, null));
+}
+
+export function createRouteContext(params: {
+  readonly req: IncomingMessage;
+  readonly res: ServerResponse;
+  readonly peer: WebServerPeerLike | undefined;
+  readonly method: string;
+  readonly subpath: string;
+  readonly seg: readonly string[];
+  readonly sp: URLSearchParams;
+  readonly isOwner: boolean;
+  readonly startedMs: number;
+  readonly deps: PanelRouteDeps;
+}): RouteContext {
+  const { req, res, peer, method, subpath, seg, sp, isOwner, startedMs, deps } = params;
+  const makeEnvelope = <T>(
+    ok: boolean,
+    data: T | null,
+    error: { readonly code: string; readonly message: string } | null,
+  ): ApiEnvelope<T> => envelope(startedMs, ok, data, error);
+
+  const sendReply = (
+    statusCode: number,
+    ok: boolean,
+    data: unknown,
+    error: { readonly code: string; readonly message: string } | null,
+  ): void => {
+    sendJson(res, statusCode, makeEnvelope(ok, data, error));
+  };
+
+  const denyOwnerRequired = (): void => {
+    sendReply(403, false, null, {
+      code: "OWNER_REQUIRED",
+      message: "该接口仅限宿主所有者（owner）访问与操作",
+    });
+  };
+
+  return {
+    req,
+    res,
+    peer,
+    method,
+    subpath,
+    seg,
+    sp,
+    isOwner,
+    deps,
+    engine: deps.engine,
+    outbox: deps.outbox,
+    steeringDispatcher: deps.steeringDispatcher,
+    getWorkspaceRegistry: deps.getWorkspaceRegistry,
+    readJsonBody,
+    readJsonBodyOrReply: () => readJsonBodyOrReply(req, res, startedMs),
+    envelope: makeEnvelope,
+    sendJson: sendReply,
+    denyOwnerRequired,
+    requireOwner: () => requireOwner(isOwner, denyOwnerRequired),
+    respondDomain: <T>(result: DomainResult<T>, okStatus = 200) =>
+      respondDomain(res, deps.outbox, startedMs, result, okStatus),
+    actorFromBody,
+    panelAttribution,
+  };
+}

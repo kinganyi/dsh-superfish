@@ -3,7 +3,12 @@
  * Personal Knowledge Base (Vault) AI Batch Ingestion & Rollback, InjectAssembler, & PushEngine.
  */
 import { join } from "node:path";
-import type { CorpusPrivacyTier } from "../domain/corpus-v3.ts";
+import {
+  formatCorpusPointer,
+  matchesCorpusSourceRef,
+  parseCorpusPointer,
+  type CorpusPrivacyTier,
+} from "../domain/corpus-v3.ts";
 import { bodyHash, contentHash, sha256Hex } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
 import type { InjectContextMode, MemoryScopeKind } from "../domain/memory-scope.ts";
@@ -17,6 +22,7 @@ import {
   tokensColumn,
   type FederatedSearchHit,
   type FederatedSearchResponse,
+  type MatchPlan,
   type ProvenanceEdge,
   type ProvenanceGraph,
   type ProvenanceNodeKind,
@@ -35,103 +41,18 @@ import {
   type VaultImportBatchView,
 } from "../domain/vault-push.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
+import {
+  escapeLikePattern,
+  loadAnalystSessionIds,
+  makeSnippet,
+  parseJsonSafe,
+  strOrNull,
+} from "./store-helpers.ts";
 import { PathSecurityError, VersionedFileStore } from "./versioned-file-store.ts";
-
-function parseJsonSafe<T>(raw: unknown, fallback: T): T {
-  if (typeof raw !== "string" || raw.length === 0) return fallback;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
-}
-
-function strOrNull(v: unknown): string | null {
-  return v === null || v === undefined ? null : String(v);
-}
-
-function makeSnippet(text: string, maxLen: number = 180): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen)}…`;
-}
-
-function escapeLikePattern(raw: string): string {
-  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
-}
-
-function formatCorpusSourcePointer(host: string, sessionId: string, loc: string, part?: number): string {
-  const suffix = part != null && Number.isInteger(part) && part > 0 ? `.${String(part)}` : "";
-  return `corpus:${host.trim()}:${sessionId.trim()}#${loc.trim()}${suffix}`;
-}
-
-function parseCorpusPointerString(raw: string): {
-  readonly host: string;
-  readonly sessionId: string;
-  readonly loc: string;
-  readonly part: number | null;
-} | null {
-  const trimmed = raw.trim();
-  const m = /^(?:corpus|log):([^:]+):([^#]+)#(.+)$/.exec(trimmed);
-  if (!m) return null;
-  const host = m[1]!.trim();
-  const sessionId = m[2]!.trim();
-  const locWithPart = m[3]!.trim();
-  if (!host || !sessionId || !locWithPart) return null;
-  const dotMatch = /^(.+)\.(\d+)$/.exec(locWithPart);
-  if (dotMatch) {
-    return {
-      host,
-      sessionId,
-      loc: dotMatch[1]!,
-      part: Number.parseInt(dotMatch[2]!, 10),
-    };
-  }
-  return { host, sessionId, loc: locWithPart, part: null };
-}
 
 function toVaultRelativePath(storageRel: string): string {
   const norm = storageRel.replace(/\\/g, "/").replace(/^\/+/, "");
   return norm.startsWith("vault/") ? norm.slice("vault/".length) : norm;
-}
-
-function matchesCorpusSourceRef(
-  sr: unknown,
-  segId: number,
-  host: string,
-  sessionId: string,
-  loc: string,
-): boolean {
-  const segStr = String(segId);
-  const corpusPtr = `corpus:${host}:${sessionId}#${loc}`;
-  const logPtr = `log:${host}:${sessionId}#${loc}`;
-  if (typeof sr === "string") {
-    const s = sr.trim();
-    return (
-      s === corpusPtr
-      || s.startsWith(`${corpusPtr}.`)
-      || s === logPtr
-      || s.startsWith(`${logPtr}.`)
-      || s === `corpus_segment:${segStr}`
-    );
-  }
-  if (!sr || typeof sr !== "object") return false;
-  const obj = sr as Record<string, unknown>;
-  const kind = typeof obj.kind === "string" ? obj.kind.trim() : "";
-  if (kind === "corpus_segment") {
-    const idVal = obj.id ?? obj.segmentId ?? obj.segment_id;
-    if (idVal !== undefined && idVal !== null && String(idVal) === segStr) {
-      return true;
-    }
-  } else if (obj.segmentId !== undefined && obj.segmentId !== null && String(obj.segmentId) === segStr) {
-    return true;
-  }
-  const ptr = typeof obj.pointer === "string" ? obj.pointer.trim() : typeof obj.ref === "string" ? obj.ref.trim() : "";
-  if (ptr) {
-    if (ptr === corpusPtr || ptr.startsWith(`${corpusPtr}.`) || ptr === logPtr || ptr.startsWith(`${logPtr}.`)) {
-      return true;
-    }
-  }
-  return false;
 }
 
 interface ScopeNameCache {
@@ -581,6 +502,85 @@ export class M3MemoryVaultStore {
 
   // ── Federated Bigram Search (Memory + Vault + Corpus, KB-10 Isolated) ─────
 
+  /**
+   * Shared `mem_fts` + `mem_chunk_fts` union query with TS `Set` coverage filtering
+   * and best-score-per-entry deduplication. Used by both `searchFederated` and `assembleInjectContext`.
+   */
+  private queryMemoryFtsUnion(
+    plan: MatchPlan,
+    whereSql: string,
+    whereParams: readonly unknown[],
+    fetchLimit: number,
+    options?: {
+      readonly filterRow?: (row: Record<string, unknown>) => boolean;
+      readonly warnings?: string[];
+    },
+  ): {
+    readonly entries: ReadonlyArray<{
+      readonly row: Record<string, unknown>;
+      readonly score: number;
+      readonly updatedAt: string;
+    }>;
+    readonly rawRows: readonly Record<string, unknown>[];
+  } {
+    if (!plan.matchExpr) return { entries: [], rawRows: [] };
+    const memRows = this.memoryDb
+      .prepare(
+        `SELECT e.entry_id, e.title, e.body, e.kind, e.scope_kind, e.scope_id, e.ai_visible, e.updated_at,
+                mem_fts.tokens AS indexed_tokens, mem_fts.rank AS rank
+         FROM mem_fts
+         JOIN mem_entries e ON e.entry_id = mem_fts.entry_id
+         WHERE mem_fts MATCH ? AND ${whereSql}
+         ORDER BY mem_fts.rank LIMIT ?`,
+      )
+      .all(plan.matchExpr, ...whereParams, fetchLimit);
+
+    let chunkRows: Array<Record<string, unknown>> = [];
+    try {
+      chunkRows = this.memoryDb
+        .prepare(
+          `SELECT e.entry_id, e.title, e.body, e.kind, e.scope_kind, e.scope_id, e.ai_visible, e.updated_at,
+                  mem_chunk_fts.tokens_title, mem_chunk_fts.tokens_body,
+                  bm25(mem_chunk_fts, 0.0, 0.0, 0.0, 2.0, 1.0) AS rank
+           FROM mem_chunk_fts
+           JOIN mem_entries e ON e.entry_id = mem_chunk_fts.entry_id
+           WHERE mem_chunk_fts MATCH ? AND ${whereSql}
+           ORDER BY rank LIMIT ?`,
+        )
+        .all(plan.matchExpr, ...whereParams, fetchLimit);
+    } catch (err) {
+      options?.warnings?.push(`mem_chunk_fts_unavailable: ${err instanceof Error ? err.message : String(err)}`);
+    }
+
+    const bestByEntryId = new Map<
+      string,
+      { readonly row: Record<string, unknown>; readonly score: number; readonly updatedAt: string }
+    >();
+    const consider = (r: Record<string, unknown>, indexedTokens: string): void => {
+      if (options?.filterRow && !options.filterRow(r)) return;
+      if (!passesCoverageFilter(indexedTokens, plan.coverageTerms, plan.minMatches)) return;
+      const entryId = String(r.entry_id);
+      const score = Math.abs(Number(r.rank ?? 0));
+      const updatedAt = String(r.updated_at ?? "");
+      const existing = bestByEntryId.get(entryId);
+      if (!existing || score > existing.score) {
+        bestByEntryId.set(entryId, { row: r, score, updatedAt });
+      }
+    };
+
+    for (const r of memRows) {
+      consider(r, String(r.indexed_tokens ?? ""));
+    }
+    for (const r of chunkRows) {
+      consider(r, `${String(r.tokens_title ?? "")} ${String(r.tokens_body ?? "")}`);
+    }
+
+    return {
+      entries: [...bestByEntryId.values()],
+      rawRows: [...memRows, ...chunkRows],
+    };
+  }
+
   searchFederated(params: {
     readonly query: string;
     readonly caller: "human" | "ai";
@@ -641,84 +641,34 @@ export class M3MemoryVaultStore {
     }
     const memFilterSql = memFilterConds.join(" AND ");
 
-    const memRows = this.memoryDb
-      .prepare(
-        `SELECT e.entry_id, e.title, e.body, e.kind, e.scope_kind, e.scope_id, e.ai_visible,
-                mem_fts.tokens AS indexed_tokens, mem_fts.rank AS rank
-         FROM mem_fts
-         JOIN mem_entries e ON e.entry_id = mem_fts.entry_id
-         WHERE mem_fts MATCH ? AND ${memFilterSql}
-         ORDER BY mem_fts.rank LIMIT ?`,
-      )
-      .all(plan.matchExpr, ...memFilterParams, limit * 4);
-
-    let chunkRows: Array<Record<string, unknown>> = [];
-    try {
-      chunkRows = this.memoryDb
-        .prepare(
-          `SELECT e.entry_id, e.title, e.body, e.kind, e.scope_kind, e.scope_id, e.ai_visible,
-                  mem_chunk_fts.tokens_title, mem_chunk_fts.tokens_body,
-                  bm25(mem_chunk_fts, 0.0, 0.0, 0.0, 2.0, 1.0) AS rank
-           FROM mem_chunk_fts
-           JOIN mem_entries e ON e.entry_id = mem_chunk_fts.entry_id
-           WHERE mem_chunk_fts MATCH ? AND ${memFilterSql}
-           ORDER BY rank LIMIT ?`,
-        )
-        .all(plan.matchExpr, ...memFilterParams, limit * 4);
-    } catch (err) {
-      warnings.push(`mem_chunk_fts_unavailable: ${err instanceof Error ? err.message : String(err)}`);
-    }
-
+    const memUnion = this.queryMemoryFtsUnion(plan, memFilterSql, memFilterParams, limit * 4, {
+      warnings,
+    });
     const sessionScopeIds = new Set<string>();
-    for (const r of [...memRows, ...chunkRows]) {
+    for (const r of memUnion.rawRows) {
       if (String(r.scope_kind) === "session") sessionScopeIds.add(String(r.scope_id));
     }
     const scopeCache = this.buildScopeNameCache(sessionScopeIds);
 
-    const bestMemByEntryId = new Map<string, FederatedSearchHit>();
-    for (const r of memRows) {
-      if (!passesCoverageFilter(String(r.indexed_tokens ?? ""), plan.coverageTerms, plan.minMatches)) continue;
-      const entryId = String(r.entry_id);
-      const k = String(r.kind);
-      const score = Math.abs(Number(r.rank ?? 0));
-      const existing = bestMemByEntryId.get(entryId);
-      if (!existing || score > existing.score) {
-        bestMemByEntryId.set(entryId, {
-          source: "memory",
-          authoritative: true,
-          id: entryId,
-          title: String(r.title),
-          snippet: makeSnippet(String(r.body)),
-          scopeLabel: `${this.resolveScopeDisplayName(String(r.scope_kind), String(r.scope_id), scopeCache)} · ${kindZh[k] ?? k}`,
-          aiVisible: Number(r.ai_visible ?? 1) === 1,
-          score,
-          provenanceKind: "memory",
-        });
-      }
-    }
-    for (const r of chunkRows) {
-      const combinedTokens = `${String(r.tokens_title ?? "")} ${String(r.tokens_body ?? "")}`;
-      if (!passesCoverageFilter(combinedTokens, plan.coverageTerms, plan.minMatches)) continue;
-      const entryId = String(r.entry_id);
-      const k = String(r.kind);
-      const score = Math.abs(Number(r.rank ?? 0));
-      const existing = bestMemByEntryId.get(entryId);
-      if (!existing || score > existing.score) {
-        bestMemByEntryId.set(entryId, {
-          source: "memory",
-          authoritative: true,
-          id: entryId,
-          title: String(r.title),
-          snippet: makeSnippet(String(r.body)),
-          scopeLabel: `${this.resolveScopeDisplayName(String(r.scope_kind), String(r.scope_id), scopeCache)} · ${kindZh[k] ?? k}`,
-          aiVisible: Number(r.ai_visible ?? 1) === 1,
-          score,
-          provenanceKind: "memory",
-        });
-      }
-    }
     memHits.push(
-      ...[...bestMemByEntryId.values()].sort((a, b) => b.score - a.score).slice(0, limit),
+      ...memUnion.entries
+        .slice()
+        .sort((a, b) => b.score - a.score)
+        .slice(0, limit)
+        .map(({ row: r, score }): FederatedSearchHit => {
+          const k = String(r.kind);
+          return {
+          source: "memory",
+          authoritative: true,
+          id: String(r.entry_id),
+          title: String(r.title),
+          snippet: makeSnippet(String(r.body)),
+          scopeLabel: `${this.resolveScopeDisplayName(String(r.scope_kind), String(r.scope_id), scopeCache)} · ${kindZh[k] ?? k}`,
+          aiVisible: Number(r.ai_visible ?? 1) === 1,
+          score,
+          provenanceKind: "memory",
+          };
+        }),
     );
 
     // 2. VaultDB search (Personal Knowledge Base)
@@ -761,12 +711,7 @@ export class M3MemoryVaultStore {
     // 3. CorpusDB search (strictly KB-10 isolated: authoritative = false!)
     if (params.includeCorpus !== false) {
       try {
-        const analystSessionIds = new Set(
-          this.controlDb
-            .prepare("SELECT session_id FROM sf_sessions WHERE is_analyst = 1")
-            .all()
-            .map((r) => String(r.session_id)),
-        );
+        const analystSessionIds = loadAnalystSessionIds(this.controlDb);
         const corpusConds: string[] = [
           "corpus_segment_fts MATCH ?",
           "c.shadowed = 0",
@@ -804,7 +749,7 @@ export class M3MemoryVaultStore {
           const segIdStr = String(r.id);
           const loc = String(r.loc ?? "");
           const part = Number(r.part ?? 0);
-          const pointer = formatCorpusSourcePointer(String(r.host), hostSid, loc, part);
+          const pointer = formatCorpusPointer(String(r.host), hostSid, loc, part, "corpus");
           seenCorpusKeys.add(segIdStr);
           seenCorpusKeys.add(pointer);
           corpusHits.push({
@@ -1018,7 +963,7 @@ export class M3MemoryVaultStore {
 
   private resolveSourceRefNode(sr: unknown): ProvenanceRef | null {
     if (typeof sr === "string") {
-      const parsedPtr = parseCorpusPointerString(sr);
+      const parsedPtr = parseCorpusPointer(sr);
       if (parsedPtr) {
         const row = parsedPtr.part !== null
           ? this.corpusDb
@@ -1094,7 +1039,7 @@ export class M3MemoryVaultStore {
       const part = Number(r.part ?? 0);
       const fullText = String(r.text ?? "");
       const summary = makeSnippet(fullText, 220);
-      const pointer = formatCorpusSourcePointer(host, sessionId, loc, part);
+      const pointer = formatCorpusPointer(host, sessionId, loc, part, "corpus");
       const contextBefore = this.corpusDb
         .prepare(
           `SELECT id, role, loc, occurred_at, text
@@ -2246,66 +2191,17 @@ export class M3MemoryVaultStore {
       const plan = buildMatchPlan(trimmedQuery);
       if (plan.ok && !plan.empty && plan.matchExpr) {
         const ftsLimit = Math.max(maxMem * 4, 20);
-        const memRows = this.memoryDb
-          .prepare(
-            `SELECT e.entry_id, e.kind, e.title, e.body, e.scope_kind, e.scope_id, e.updated_at,
-                    mem_fts.tokens AS indexed_tokens, mem_fts.rank AS rank
-             FROM mem_fts
-             JOIN mem_entries e ON e.entry_id = mem_fts.entry_id
-             WHERE mem_fts MATCH ?
-               AND e.status = 'active' AND e.ai_visible = 1
-               AND ${scopeWhereSql}
-             ORDER BY mem_fts.rank
-             LIMIT ?`,
-          )
-          .all(plan.matchExpr, ...scopeSqlParams, ftsLimit);
-
-        let chunkRows: Array<Record<string, unknown>> = [];
-        try {
-          chunkRows = this.memoryDb
-            .prepare(
-              `SELECT e.entry_id, e.kind, e.title, e.body, e.scope_kind, e.scope_id, e.updated_at,
-                      mem_chunk_fts.tokens_title, mem_chunk_fts.tokens_body,
-                      bm25(mem_chunk_fts, 0.0, 0.0, 0.0, 2.0, 1.0) AS rank
-               FROM mem_chunk_fts
-               JOIN mem_entries e ON e.entry_id = mem_chunk_fts.entry_id
-               WHERE mem_chunk_fts MATCH ?
-                 AND e.status = 'active' AND e.ai_visible = 1
-                 AND ${scopeWhereSql}
-               ORDER BY rank
-               LIMIT ?`,
-            )
-            .all(plan.matchExpr, ...scopeSqlParams, ftsLimit);
-        } catch {
-          // mem_chunk_fts fallback best-effort; mem_fts + LIKE fallback still cover recall
-        }
-
-        const rankedByEntryId = new Map<
-          string,
-          { readonly item: SelectedInjectMemory; readonly score: number; readonly updatedAt: string }
-        >();
-        const considerRow = (r: Record<string, unknown>, indexedTokens: string): void => {
-          const scopeKind = String(r.scope_kind);
-          const scopeId = String(r.scope_id);
-          if (!isAllowedInScope(scopeKind, scopeId)) return;
-          if (!passesCoverageFilter(indexedTokens, plan.coverageTerms, plan.minMatches)) return;
-          const entryId = String(r.entry_id);
-          const score = Math.abs(Number(r.rank ?? 0));
-          const updatedAt = String(r.updated_at ?? "");
-          const existing = rankedByEntryId.get(entryId);
-          if (!existing || score > existing.score) {
-            rankedByEntryId.set(entryId, { item: toSelectedMemory(r), score, updatedAt });
-          }
-        };
-
-        for (const r of memRows) {
-          considerRow(r, String(r.indexed_tokens ?? ""));
-        }
-        for (const r of chunkRows) {
-          considerRow(r, `${String(r.tokens_title ?? "")} ${String(r.tokens_body ?? "")}`);
-        }
-
-        selectedMemories = [...rankedByEntryId.values()]
+        const memUnion = this.queryMemoryFtsUnion(
+          plan,
+          `e.status = 'active' AND e.ai_visible = 1 AND ${scopeWhereSql}`,
+          scopeSqlParams,
+          ftsLimit,
+          {
+            filterRow: (r) => isAllowedInScope(String(r.scope_kind), String(r.scope_id)),
+          },
+        );
+        selectedMemories = memUnion.entries
+          .map((e) => ({ item: toSelectedMemory(e.row), score: e.score, updatedAt: e.updatedAt }))
           .sort(
             (a, b) =>
               b.score - a.score

@@ -11,15 +11,8 @@
  *    is registered via `ctx.effect()`.
  *  - `applyForTest()` is exported separately for deterministic in-process tests.
  */
-import { realpathSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import {
-  AiTaskWorker,
-  type DshAgentDefaultModelLike,
-  type DshAgentsRuntimeLike,
-  type DshLlmRuntimeLike,
-} from "../app/ai-task-worker.ts";
+import { AiTaskWorker } from "../app/ai-task-worker.ts";
 import { AnalysisRunner } from "../app/analysis-runner.ts";
 import {
   createDefaultHostAdapters,
@@ -33,6 +26,12 @@ import {
 import { CorpusBackfillScheduler } from "../app/corpus-backfill-scheduler.ts";
 import { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
 import { EffectsOutbox } from "../app/effects-outbox.ts";
+import { detectSubagentFromHostRecord } from "../app/host-session-identity.ts";
+import type {
+  DshAgentDefaultModelLike,
+  DshAgentsRuntimeLike,
+  DshLlmRuntimeLike,
+} from "../app/llm-runtime-helper.ts";
 import { SessionRuntime } from "../app/session-runtime.ts";
 import {
   SteeringDispatcher,
@@ -69,14 +68,20 @@ import {
   type SharedMemoryInjectionMode,
 } from "./shared-memory-context.ts";
 import { installSuperfishSkillsProvider } from "./skills-provider.ts";
-import { installSteeringTools } from "./steering-tools.ts";
-import { safeService, type CordisDisposerLike, type HostContextLike } from "./host-ctx.ts";
+import {
+  mountOptionalService,
+  readArchivedSessionSet,
+  resolveDshHomeDir,
+  safeService,
+  type HostContextLike,
+} from "./host-ctx.ts";
 import {
   createPanelRequestHandler,
   DEFAULT_PANEL_API_PREFIX,
   installPanelRoutes,
   type PanelRequestHandler,
 } from "./panel-routes.ts";
+import { installSuperfishTools } from "./tool-registry.ts";
 
 export { runEtlFromFrozen, type EtlOptions, type EtlReceipt } from "../storage/etl-from-frozen.ts";
 export {
@@ -188,6 +193,7 @@ export { AnalysisRunner } from "../app/analysis-runner.ts";
 export { installL1ActionCards, SUPERFISH_DECISION_ACTION } from "./l1-action-cards.ts";
 export { installQuestionWaterfall, QuestionRouterController } from "./question-waterfall.ts";
 export { installSteeringTools, buildSteeringToolDefinitions, resolveTrustedToolActor } from "./steering-tools.ts";
+export { installSuperfishTools, buildAllSuperfishToolDefinitions } from "./tool-registry.ts";
 export { ExternalExecutorRunner, buildSanitizedEnv } from "./external-executor-runner.ts";
 export { evaluateSixLayerPolicy, validateExecutorCommand, HUMAN_GATED_CAPABILITIES } from "../domain/executors-policy.ts";
 export { FLAGSHIP_PM_FUNCTION_PACKAGE, DEFAULT_EXECUTOR_SEEDS } from "../domain/flagship-preset.ts";
@@ -273,7 +279,20 @@ export interface DshSessionListItemLike {
   readonly cwd?: string;
   readonly blank?: boolean;
   readonly origin?: string;
+  readonly delegationDepth?: number;
   readonly running?: boolean;
+  readonly header?: {
+    readonly origin?: string;
+    readonly delegationDepth?: number;
+  };
+  readonly session?: {
+    readonly origin?: string;
+    readonly delegationDepth?: number;
+    readonly header?: {
+      readonly origin?: string;
+      readonly delegationDepth?: number;
+    };
+  };
   readonly projections?: {
     readonly values?: {
       readonly title?: string | null;
@@ -312,11 +331,7 @@ export async function syncExistingHostSessions(
     return { synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0 };
   }
   const workspaceRegistry = safeService<DshWorkspaceRegistryLike>(ctx, "workspaceRegistry");
-  const archivedSet = new Set(
-    Array.isArray(workspaceRegistry?.archivedSessionIds)
-      ? workspaceRegistry.archivedSessionIds.map((id) => String(id))
-      : [],
-  );
+  const archivedSet = readArchivedSessionSet(workspaceRegistry);
 
   let rawRes: { readonly items?: readonly DshSessionListItemLike[] } | readonly DshSessionListItemLike[];
   try {
@@ -343,7 +358,7 @@ export async function syncExistingHostSessions(
     if (!item || typeof item !== "object") continue;
     const sid = typeof item.sessionId === "string" ? item.sessionId.trim() : "";
     if (!sid) continue;
-    if (item.blank === true || item.origin === "subagent" || item.origin === "side") {
+    if (item.blank === true || detectSubagentFromHostRecord(item).isSubagent) {
       skippedSubagentOrBlank += 1;
       continue;
     }
@@ -384,85 +399,7 @@ export function resolveDefaultDataDir(explicit?: string): string {
   if (typeof envDir === "string" && envDir.trim().length > 0) {
     return resolve(envDir);
   }
-  const dshHome = process.env.DSH_HOME;
-  if (typeof dshHome === "string" && dshHome.trim().length > 0) {
-    const parent = dirname(resolve(dshHome));
-    return join(parent, ".dsh-data", "superfish");
-  }
-  try {
-    const realDshDir = realpathSync(join(homedir(), ".dsh"));
-    if (realDshDir) {
-      return join(dirname(realDshDir), ".dsh-data", "superfish");
-    }
-  } catch {
-    // `~/.dsh` absent or unreadable; fall back to homedir
-  }
-  return join(homedir(), ".dsh-data", "superfish");
-}
-
-function disposeCordisHandle(handle: CordisDisposerLike): void {
-  if (typeof handle === "function") {
-    handle();
-  } else if (handle && typeof handle === "object" && typeof handle.dispose === "function") {
-    handle.dispose();
-  }
-}
-
-function mountOptionalService(
-  ctx: HostContextLike,
-  serviceName: string,
-  mount: (targetCtx: HostContextLike) => () => void,
-  isDisposed: () => boolean,
-): () => void {
-  let activeCleanup: (() => void) | null = null;
-  let injectHandle: CordisDisposerLike = undefined;
-
-  const runCleanup = (): void => {
-    if (activeCleanup) {
-      const fn = activeCleanup;
-      activeCleanup = null;
-      try {
-        fn();
-      } catch {
-        /* ignore */
-      }
-    }
-  };
-
-  if (typeof ctx.inject === "function") {
-    injectHandle = ctx.inject([serviceName], (subCtx: HostContextLike) => {
-      if (isDisposed()) return;
-      runCleanup();
-      activeCleanup = mount(subCtx);
-      if (typeof subCtx.effect === "function") {
-        subCtx.effect(() => () => {
-          runCleanup();
-        });
-      }
-      return () => {
-        runCleanup();
-      };
-    });
-  } else if (safeService(ctx, serviceName) !== null) {
-    activeCleanup = mount(ctx);
-  }
-
-  return () => {
-    runCleanup();
-    if (injectHandle) {
-      const h = injectHandle;
-      injectHandle = undefined;
-      try {
-        disposeCordisHandle(h);
-      } catch {
-        /* ignore */
-      }
-    }
-  };
-}
-
-interface DshConnectorServiceLike {
-  on?(event: string, listener: (...args: unknown[]) => unknown): (() => void) | void;
+  return join(dirname(resolveDshHomeDir()), ".dsh-data", "superfish");
 }
 
 function bootRuntime(
@@ -923,10 +860,31 @@ function bootRuntime(
       return safeService(ctx, name);
     },
   };
-  const syncHostSessions = (): Promise<SyncHostSessionsResult> =>
-    disposed
-      ? Promise.resolve({ synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0 })
-      : syncExistingHostSessions(syncCtxProxy, runtimeEngine, sessionSyncAbort.signal);
+  let inFlightSessionSync: Promise<SyncHostSessionsResult> | null = null;
+  let pendingSessionResync = false;
+  const syncHostSessions = (scheduleFollowUpOnBusy: boolean = false): Promise<SyncHostSessionsResult> => {
+    if (disposed) {
+      return Promise.resolve({ synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0 });
+    }
+    if (inFlightSessionSync) {
+      if (scheduleFollowUpOnBusy) pendingSessionResync = true;
+      return inFlightSessionSync;
+    }
+    const run = (async (): Promise<SyncHostSessionsResult> => {
+      let latest = await syncExistingHostSessions(syncCtxProxy, runtimeEngine, sessionSyncAbort.signal);
+      while (pendingSessionResync && !disposed && !sessionSyncAbort.signal.aborted) {
+        pendingSessionResync = false;
+        latest = await syncExistingHostSessions(syncCtxProxy, runtimeEngine, sessionSyncAbort.signal);
+      }
+      return latest;
+    })().finally(() => {
+      if (inFlightSessionSync === run) {
+        inFlightSessionSync = null;
+      }
+    });
+    inFlightSessionSync = run;
+    return run;
+  };
 
   const disposeSessionRuntime = sessionRuntime.attach(ctx);
   const disposeAgentGuards = installAgentScopeGuards({ ctx, engine: runtimeEngine });
@@ -937,7 +895,7 @@ function bootRuntime(
     steeringDispatcher,
     pendingTimeoutMs: config.pendingQuestionTimeoutMs,
   });
-  const disposeSteeringTools = installSteeringTools({
+  const disposeSteeringTools = installSuperfishTools({
     ctx,
     engine: toolsEngineProxy,
     questionRouter,
@@ -1076,9 +1034,9 @@ function bootRuntime(
     (subCtx) => {
       liveWorkspaceRegistry = safeService<DshWorkspaceRegistryFullLike>(subCtx, "workspaceRegistry");
       // Fix startup sync race: if sessionController arrived before workspaceRegistry, re-sync now
-      // with complete `archivedSessionIds` filtering.
+      // with complete `archivedSessionIds` filtering (coalesced through single-flight `syncHostSessions`).
       if (liveSessionController && !disposed) {
-        void syncHostSessions().catch(() => {});
+        void syncHostSessions(true).catch(() => {});
       }
       return () => {
         liveWorkspaceRegistry = null;
@@ -1091,20 +1049,8 @@ function bootRuntime(
     "sessionController",
     (subCtx) => {
       liveSessionController = safeService<DshSessionControllerFullLike>(subCtx, "sessionController");
-      const mountCtrl = new AbortController();
-      void syncExistingHostSessions(
-        {
-          get(name: string): unknown {
-            if (name === "sessionController") return liveSessionController ?? safeService(subCtx, "sessionController");
-            if (name === "workspaceRegistry") return liveWorkspaceRegistry ?? safeService(ctx, "workspaceRegistry");
-            return safeService(subCtx, name);
-          },
-        },
-        runtimeEngine,
-        mountCtrl.signal,
-      ).catch(() => {});
+      void syncHostSessions().catch(() => {});
       return () => {
-        mountCtrl.abort();
         liveSessionController = null;
       };
     },
@@ -1133,69 +1079,8 @@ function bootRuntime(
     },
     isDisposed,
   );
-  const disposeConnectorMount = mountOptionalService(
-    ctx,
-    "connector",
-    (subCtx) => {
-      const connector = safeService<DshConnectorServiceLike>(subCtx, "connector");
-      if (!connector || typeof connector.on !== "function") {
-        return () => {};
-      }
-      const off = connector.on("message", (rawMsg: unknown) => {
-        if (disposed || !rawMsg || typeof rawMsg !== "object") return;
-        const m = rawMsg as Record<string, unknown>;
-        const channel = typeof m.channel === "string" ? m.channel.trim().toLowerCase() : "";
-        const threadId =
-          (typeof m.threadId === "string" && m.threadId.trim())
-          || (typeof m.chatId === "string" && m.chatId.trim())
-          || "";
-        const text = typeof m.text === "string" ? m.text.trim() : "";
-        if (!channel || !threadId || !text) return;
-        const occurredAt =
-          typeof m.occurredAt === "string" && m.occurredAt.trim() ? m.occurredAt.trim() : new Date().toISOString();
-        const msgId = typeof m.messageId === "string" && m.messageId.trim() ? m.messageId.trim() : `c_${String(Date.now())}`;
-        void corpusIngestClient
-          .enqueueLive({
-            session: {
-              host: `im:${channel}`,
-              sessionId: threadId,
-              title: typeof m.title === "string" ? m.title : `${channel} ${threadId.slice(0, 12)}`,
-              channelKind: "im_channel",
-              externalThreadId: threadId,
-              privacyTier: "external_shared",
-              isAnalyst: false,
-              startedAt: occurredAt,
-              lastEventAt: occurredAt,
-            },
-            segments: [
-              {
-                host: `im:${channel}`,
-                sessionId: threadId,
-                loc: `msg=${msgId}`,
-                part: 0,
-                role: m.role === "assistant" ? "assistant" : "user",
-                msgId,
-                occurredAt,
-                text,
-                recordKind: "dialogue",
-                sourceKind: `connector_${channel}`,
-                speakerId: typeof m.senderId === "string" ? m.senderId : null,
-                speakerName: typeof m.senderName === "string" ? m.senderName : null,
-                ingestMode: "live",
-              },
-            ],
-            ingestMode: "live",
-          })
-          .catch(() => {});
-      });
-      return () => {
-        if (typeof off === "function") {
-          try { off(); } catch { /* ignore */ }
-        }
-      };
-    },
-    isDisposed,
-  );
+  // Note: DSH 0.3.0-alpha.1 has no `connector` Cordis service (its IM bridge is `imConnector` with a
+  // different contract). IM corpus messages are ingested via official `POST /superfish/api/corpus/im-webhook/:ch`.
 
   // Schedule non-blocking startup gap backfill + low-frequency periodic watch in production mode
   if (config.corpusBackfillOnBoot !== false) {
@@ -1208,6 +1093,16 @@ function bootRuntime(
   }
 
   let disposePromise: Promise<void> | null = null;
+  let shutdownStarted = false;
+  let storageClosed = false;
+  let pendingDrainPromise: Promise<void> | null = null;
+
+  const closeStorageOnce = (): void => {
+    if (storageClosed) return;
+    storageClosed = true;
+    try { storage.setCorpusRelocationHooks(null); } catch { /* ignore */ }
+    try { engine.close(); } catch { /* ignore */ }
+  };
 
   const teardownServicesSync = (): void => {
     try { sessionSyncAbort.abort(); } catch { /* ignore */ }
@@ -1216,7 +1111,6 @@ function bootRuntime(
     try { disposeDispatchSteering(); } catch { /* ignore */ }
     try { disposeNotifyEscalated(); } catch { /* ignore */ }
     try { steeringDispatcher.dispose(); } catch { /* ignore */ }
-    try { disposeConnectorMount(); } catch { /* ignore */ }
     try { disposeSessionQueryMount(); } catch { /* ignore */ }
     try { disposeSessionPersistenceMount(); } catch { /* ignore */ }
     try { disposeSessionControllerMount(); } catch { /* ignore */ }
@@ -1235,32 +1129,54 @@ function bootRuntime(
     try { outbox.clear(); } catch { /* ignore */ }
   };
 
-  const disposeAsync = async (): Promise<void> => {
-    if (disposePromise) return disposePromise;
+  const beginShutdownOnce = (): Promise<void> => {
+    if (shutdownStarted && pendingDrainPromise) {
+      return pendingDrainPromise;
+    }
+    shutdownStarted = true;
     disposed = true;
     teardownServicesSync();
-    // Strict LIFO shutdown order:
-    // backfillScheduler -> analysisRunner -> sessionRuntime.flushNow -> corpusIngestClient -> storage.close
-    // Synchronous phase stops all timers/listeners, persists analysis & session state, and releases DirLock
-    // immediately; returned Promise finishes draining/terminating background backfill & corpus worker.
     const backfillDone = backfillScheduler.dispose().catch(() => {});
     try { analysisRunner.dispose(); } catch { /* ignore */ }
     try { sessionRuntime.flushNow(); } catch { /* ignore */ }
     try { disposeSessionRuntime(); } catch { /* ignore */ }
     const ingestDone = corpusIngestClient.dispose().catch(() => {});
-    try { storage.setCorpusRelocationHooks(null); } catch { /* ignore */ }
-    try { engine.close(); } catch { /* ignore */ }
-    disposePromise = Promise.all([backfillDone, ingestDone]).then(() => undefined);
+    pendingDrainPromise = Promise.allSettled([backfillDone, ingestDone]).then(() => undefined);
+    return pendingDrainPromise;
+  };
+
+  const disposeAsync = async (): Promise<void> => {
+    if (disposePromise) return disposePromise;
+    const drain = beginShutdownOnce();
+    // Cordis async teardown waits up to 3s for backfill & corpus worker drain BEFORE closing SQLite/DirLock
+    // so adapter tail callbacks never hit a closed DatabaseSync.
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<void>((resolveTimer) => {
+      timer = setTimeout(resolveTimer, 3_000);
+      (timer as { unref?: () => void }).unref?.();
+    });
+    disposePromise = Promise.race([drain, timeout])
+      .finally(() => {
+        if (timer) clearTimeout(timer);
+        closeStorageOnce();
+      })
+      .then(() => undefined);
     return disposePromise;
   };
 
   const dispose = (): void => {
-    void disposeAsync().catch(() => {});
+    // Synchronous teardown closes SQLite & DirLock immediately (preserves Windows sync test rmSync safety)
+    const drain = beginShutdownOnce();
+    closeStorageOnce();
+    if (!disposePromise) {
+      disposePromise = drain;
+    }
   };
 
   if (typeof ctx.effect === "function") {
     ctx.effect(() => () => {
-      return disposeAsync();
+      dispose();
+      return disposePromise ?? Promise.resolve();
     }, "dsh-superfish:runtime");
   }
 

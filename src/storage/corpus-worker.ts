@@ -17,6 +17,7 @@ import {
   type CorpusTieringConfig,
   type CorpusVolumeView,
 } from "../domain/corpus-v3.ts";
+import { nowIso } from "../domain/ids.ts";
 import {
   CorpusV3Store,
   type CorpusIngestBatchInput,
@@ -162,7 +163,7 @@ export function createCorpusWorkerHeartbeat(): CorpusWorkerHeartbeat {
     ready: true,
     pid: process.pid,
     threadId,
-    ts: new Date().toISOString(),
+    ts: nowIso(),
   };
 }
 

@@ -7,7 +7,7 @@
  *    driving automatic downgrade (`consecutive_dismissals >= 2 -> level 1 / digest`,
  *    `>= 4 -> level 2 / silent + suppressed`).
  */
-import { createHash } from "node:crypto";
+import { sha256Hex } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
 import type {
   AttentionDeliveryMode,
@@ -22,6 +22,7 @@ import type {
   UpdateAttentionStatusPatch,
 } from "../domain/storage-port.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
+import { strOrNull } from "./store-helpers.ts";
 
 export type {
   AttentionDeliveryMode,
@@ -37,10 +38,6 @@ export type {
 };
 
 const DEDUP_WINDOW_MS = 24 * 60 * 60 * 1000;
-
-function strOrNull(v: unknown): string | null {
-  return v === null || v === undefined ? null : String(v);
-}
 
 function mapAttentionRow(r: Record<string, unknown>): AttentionItemView {
   return {
@@ -87,7 +84,7 @@ function computeDefaultDedupKey(input: {
   readonly reason: string;
 }): string {
   const raw = `${input.targetKind}|${input.targetId}|${input.topicKey}|${input.kind}|${input.reason}`;
-  return createHash("sha256").update(raw, "utf8").digest("hex").slice(0, 32);
+  return sha256Hex(raw).slice(0, 32);
 }
 
 export class M5AttentionStore {
