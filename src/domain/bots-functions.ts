@@ -56,6 +56,8 @@ export interface FunctionBriefView {
   readonly executionCount: number;
   readonly successCount: number;
   readonly updatedAt: string;
+  readonly covers?: readonly string[];
+  readonly doesNotCover?: readonly string[];
 }
 
 export interface BotDetailView {
@@ -248,6 +250,31 @@ export function serializeFunctionPackage(fn: FunctionDetailView): {
   return { markdown, json: pkg };
 }
 
+function unquoteFrontmatterScalar(raw: string): string {
+  const val = raw.trim();
+  if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
+    try {
+      const parsed = JSON.parse(val);
+      if (typeof parsed === "string") return parsed;
+    } catch {
+      // fall back to simple strip
+    }
+    return val.slice(1, -1);
+  }
+  if (val.startsWith("'") && val.endsWith("'") && val.length >= 2) {
+    return val.slice(1, -1).replace(/''/g, "'");
+  }
+  return val;
+}
+
+function parseEvidenceFlag(raw: string): boolean {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "否" || normalized === "false" || normalized === "no" || normalized === "0" || normalized === "不需要") {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Parses either a JSON `sffunction@1` manifest OR a Markdown `SKILL.md` / `sffunction@1` document.
  */
@@ -297,18 +324,59 @@ export function parseFunctionPackage(raw: string):
   // 2. Markdown with YAML frontmatter (supports both sffunction@1 and standard DSH SKILL.md)
   const fmMatch = trimmed.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/);
   const meta: Record<string, string> = {};
+  const metaLists: Record<string, string[]> = {};
   let body = trimmed;
   if (fmMatch) {
     const fmLines = fmMatch[1]!.split(/\r?\n/);
+    let activeListKey: string | null = null;
+    let activeBlockKey: string | null = null;
+    let blockLines: string[] = [];
+
+    const flushBlock = (): void => {
+      if (activeBlockKey) {
+        meta[activeBlockKey] = blockLines.join("\n").trim();
+        activeBlockKey = null;
+        blockLines = [];
+      }
+    };
+
     for (const line of fmLines) {
+      if (activeListKey) {
+        const listItem = line.match(/^\s+-\s+(.*)$/);
+        if (listItem) {
+          const cleaned = unquoteFrontmatterScalar(listItem[1]!);
+          if (cleaned.length > 0) {
+            metaLists[activeListKey] = [...(metaLists[activeListKey] ?? []), cleaned];
+          }
+          continue;
+        }
+        if (line.trim().length === 0) continue;
+        activeListKey = null;
+      }
+      if (activeBlockKey) {
+        if (/^\s+/.test(line) || line.trim().length === 0) {
+          blockLines.push(line.replace(/^\s{2}/, ""));
+          continue;
+        }
+        flushBlock();
+      }
       const m = line.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
       if (!m) continue;
-      let val = m[2]!.trim();
-      if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-        val = val.slice(1, -1);
+      const key = m[1]!.toLowerCase();
+      const rawVal = m[2]!.trim();
+      if (rawVal === "") {
+        activeListKey = key;
+        if (!metaLists[key]) metaLists[key] = [];
+        continue;
       }
-      meta[m[1]!.toLowerCase()] = val;
+      if (rawVal === "|" || rawVal === ">" || rawVal === "|-" || rawVal === ">-") {
+        activeBlockKey = key;
+        blockLines = [];
+        continue;
+      }
+      meta[key] = unquoteFrontmatterScalar(rawVal);
     }
+    flushBlock();
     body = fmMatch[2]!.trim();
   }
 
@@ -323,7 +391,12 @@ export function parseFunctionPackage(raw: string):
   const lvlRaw = (meta.level || "L2").toUpperCase();
   const level: FunctionLevel = lvlRaw === "L1" || lvlRaw === "L2" || lvlRaw === "L3" ? lvlRaw : "L2";
 
-  const parseList = (rawList: string | undefined): string[] => {
+  const parseList = (key: string): string[] => {
+    const blockItems = metaLists[key];
+    if (blockItems && blockItems.length > 0) {
+      return blockItems;
+    }
+    const rawList = meta[key];
     if (!rawList) return [];
     try {
       const parsed = JSON.parse(rawList) as unknown;
@@ -334,7 +407,7 @@ export function parseFunctionPackage(raw: string):
     return rawList
       .replace(/^\[|\]$/g, "")
       .split(/[,，]/)
-      .map((x) => x.trim().replace(/^["']|["']$/g, ""))
+      .map((x) => unquoteFrontmatterScalar(x))
       .filter(Boolean);
   };
 
@@ -347,13 +420,23 @@ export function parseFunctionPackage(raw: string):
     const start = cur.index! + cur[0].length;
     const end = i + 1 < matches.length ? matches[i + 1]!.index! : body.length;
     const block = body.slice(start, end).trim();
-    const accMatch = block.match(/验收(?:标准)?[：:]\s*(.+)/);
+    const accMatch = block.match(/^(?:-\s*)?(?:\*\*)?验收(?:标准)?(?:\*\*)?\s*[：:]\s*(.+)$/m);
+    const evMatch = block.match(/^(?:-\s*)?(?:\*\*)?需要证据(?:\*\*)?\s*[：:]\s*(.+)$/m);
+    const instructionLines = block
+      .split(/\r?\n/)
+      .filter(
+        (line) =>
+          !/^(?:-\s*)?(?:\*\*)?验收(?:标准)?(?:\*\*)?\s*[：:]/.test(line.trim()) &&
+          !/^(?:-\s*)?(?:\*\*)?需要证据(?:\*\*)?\s*[：:]/.test(line.trim()),
+      )
+      .join("\n")
+      .trim();
     steps.push({
       ordinal: Number(cur[1]),
       title: cur[2]!.trim().slice(0, 200),
-      instruction: block || cur[2]!.trim(),
+      instruction: instructionLines || block || cur[2]!.trim(),
       acceptance: accMatch ? accMatch[1]!.trim() : "步骤已完成且有可核查产物",
-      evidenceRequired: true,
+      evidenceRequired: evMatch ? parseEvidenceFlag(evMatch[1]!) : true,
     });
   }
 
@@ -365,12 +448,54 @@ export function parseFunctionPackage(raw: string):
       name,
       summary,
       level,
-      covers: parseList(meta.covers),
-      doesNotCover: parseList(meta.does_not_cover),
+      covers: parseList("covers"),
+      doesNotCover: parseList("does_not_cover"),
       body,
       steps,
     },
   };
+}
+
+/**
+ * Projects one or more functions' `does_not_cover` boundaries into deduplicated BOT `avoidText` red lines.
+ */
+export function buildAvoidFromDoesNotCover(
+  sources: ReadonlyArray<string | { readonly name?: string; readonly doesNotCover?: readonly string[] }>,
+  existingAvoidText: string = "",
+): string {
+  const lines: string[] = [];
+  const seen = new Set<string>();
+
+  const pushLine = (raw: string): void => {
+    const cleaned = raw.trim();
+    if (!cleaned) return;
+    const key = cleaned.replace(/^[-•*]\s*/, "").toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    lines.push(cleaned);
+  };
+
+  if (existingAvoidText.trim().length > 0) {
+    for (const line of existingAvoidText.replace(/\r\n/g, "\n").split("\n")) {
+      pushLine(line);
+    }
+  }
+
+  for (const src of sources) {
+    if (typeof src === "string") {
+      const trimmed = src.trim();
+      if (trimmed) pushLine(`禁止越界承接：${trimmed}`);
+      continue;
+    }
+    const fnLabel = src.name?.trim();
+    for (const item of src.doesNotCover ?? []) {
+      const trimmed = item.trim();
+      if (!trimmed) continue;
+      pushLine(fnLabel ? `禁止越界（${fnLabel}）：${trimmed}` : `禁止越界承接：${trimmed}`);
+    }
+  }
+
+  return lines.join("\n");
 }
 
 /**
@@ -391,7 +516,8 @@ export function renderFunctionAsSkillMarkdown(fn: FunctionDetailView): string {
   if (fn.body.trim().length > 0) {
     lines.push("", fn.body.trim());
   }
-  if (fn.steps.length > 0) {
+  const hasInlineSteps = /^#{2,3}\s+Step\s*\d+\s*[:：]/im.test(fn.body);
+  if (fn.steps.length > 0 && !hasInlineSteps) {
     lines.push("", "## 执行步骤与验收口径");
     for (const st of fn.steps) {
       lines.push(
@@ -438,10 +564,14 @@ export function planDynamicDelegation(params: {
   readonly preferredBotId?: string | null;
   readonly excludeBotIds?: readonly string[];
   readonly bots: readonly BotDetailView[];
+  readonly functionDetailsById?: Readonly<
+    Record<string, { readonly covers?: readonly string[]; readonly doesNotCover?: readonly string[] }>
+  >;
 }): DelegationPlanResult {
   const excluded = new Set(params.excludeBotIds ?? []);
   const requiredSlugs = new Set((params.requiredFunctionSlugs ?? []).map(normalizeSkillSlug).filter(Boolean));
   const queryTokens = tokenizeSimple(params.taskSummary);
+  const queryTokenSet = new Set(queryTokens);
 
   const scored: Array<{
     readonly bot: BotDetailView;
@@ -479,7 +609,10 @@ export function planDynamicDelegation(params: {
       bot.name,
       bot.currentVersion?.whenText ?? "",
       bot.currentVersion?.expectedText ?? "",
-      ...usableFunctions.map((f) => `${f.name} ${f.summary} ${f.slug}`),
+      ...usableFunctions.map((f) => {
+        const covers = f.covers ?? params.functionDetailsById?.[f.functionId]?.covers ?? [];
+        return `${f.name} ${f.summary} ${f.slug} ${covers.join(" ")}`;
+      }),
     ].join(" ");
     const botTokens = new Set(tokenizeSimple(botCorpus));
     let overlap = 0;
@@ -490,6 +623,34 @@ export function planDynamicDelegation(params: {
       const add = Math.min(25, overlap * 3);
       score += add;
       reasons.push(`任务语义命中 ${overlap} 个特征词`);
+    }
+
+    // Penalize if taskSummary matches a mounted function's `does_not_cover` exclusion boundaries
+    for (const fn of usableFunctions) {
+      const exclusions = fn.doesNotCover ?? params.functionDetailsById?.[fn.functionId]?.doesNotCover ?? [];
+      if (exclusions.length === 0) continue;
+      let matchedExclusionHits = 0;
+      const matchedItems: string[] = [];
+      for (const ex of exclusions) {
+        const exToks = tokenizeSimple(ex);
+        if (exToks.length === 0) continue;
+        let hits = 0;
+        for (const t of exToks) {
+          if (queryTokenSet.has(t)) hits += 1;
+        }
+        const ratio = hits / exToks.length;
+        if (hits >= 3 || (hits >= 2 && ratio >= 0.2) || (exToks.length <= 2 && hits === exToks.length)) {
+          matchedExclusionHits += hits;
+          matchedItems.push(ex.slice(0, 32));
+        }
+      }
+      if (matchedExclusionHits > 0) {
+        const penalty = Math.min(35, 12 + matchedExclusionHits * 3);
+        score -= penalty;
+        reasons.push(
+          `警示：任务命中职能「${fn.name}」的排除边界（does_not_cover：${matchedItems.slice(0, 2).join("；")}），已扣 ${penalty} 分`,
+        );
+      }
     }
 
     if (bot.isFlagship) {

@@ -9,6 +9,9 @@
  *      recursive_triggers = ON
  *      busy_timeout = 5000
  *  - Every RO connection passes `{ readOnly: true }` and NEVER runs write PRAGMAs or creates files.
+ *  - `readPragmaString` / `readPragmaInt` enforce a strict `/^[a-z_]+$/i` identifier whitelist.
+ *  - `prepareBigIntSafe` enables `setReadBigInts(true)` so tables containing 64-bit `*_mtime_ns`
+ *    columns never throw `RangeError` on `node:sqlite`.
  *  - `backupSqlite` awaits `node:sqlite`'s async `backup()` before closing or returning.
  *  - `inImmediateTx` uses `BEGIN IMMEDIATE` (with nested savepoint support) to avoid SQLITE_BUSY upgrades.
  */
@@ -47,7 +50,15 @@ export interface OpenSqliteOptions {
   readonly busyTimeoutMs?: number;
 }
 
+const PRAGMA_NAME_RE = /^[a-z_]+$/i;
 const txDepthMap = new WeakMap<SqlDatabase, number>();
+
+function assertSafePragmaName(pragma: string): string {
+  if (typeof pragma !== "string" || !PRAGMA_NAME_RE.test(pragma)) {
+    throw new Error(`INVALID_PRAGMA_NAME: PRAGMA identifier must match /^[a-z_]+$/i, got ${JSON.stringify(pragma)}`);
+  }
+  return pragma;
+}
 
 export function openSqlite(dbPath: string, options: OpenSqliteOptions = {}): SqlDatabase {
   const readOnly = options.readOnly === true;
@@ -70,15 +81,40 @@ export function openSqlite(dbPath: string, options: OpenSqliteOptions = {}): Sql
   return db;
 }
 
+/**
+ * Prepares a statement with `setReadBigInts(true)` enabled so rows containing 64-bit integers
+ * (such as `observed_mtime_ns` / `mtime_ns` exceeding `Number.MAX_SAFE_INTEGER`) are read cleanly
+ * without `node:sqlite` throwing `RangeError`.
+ */
+export function prepareBigIntSafe(db: SqlDatabase, sql: string): SqlStatement {
+  const stmt = db.prepare(sql);
+  stmt.setReadBigInts?.(true);
+  return stmt;
+}
+
+/**
+ * Safely converts an integer/bigint SQLite column value into a JS number when within safe bounds,
+ * or returns `null` when absent. Throws/clamps never occur silently for `*_mtime_ns` if caller uses
+ * `int64ColumnValue`.
+ */
+export function int64ColumnValue(value: unknown): bigint | number | null {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "bigint") return value;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
 export function readPragmaString(db: SqlDatabase, pragma: string): string {
-  const row = db.prepare(`PRAGMA ${pragma}`).get();
+  const safePragma = assertSafePragmaName(pragma);
+  const row = db.prepare(`PRAGMA ${safePragma}`).get();
   if (!row) return "";
   const first = Object.values(row)[0];
   return first === undefined || first === null ? "" : String(first);
 }
 
 export function readPragmaInt(db: SqlDatabase, pragma: string): number {
-  const row = db.prepare(`PRAGMA ${pragma}`).get();
+  const safePragma = assertSafePragmaName(pragma);
+  const row = db.prepare(`PRAGMA ${safePragma}`).get();
   if (!row) return 0;
   const first = Object.values(row)[0];
   return Number(first ?? 0);

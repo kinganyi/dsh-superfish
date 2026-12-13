@@ -6,9 +6,10 @@
 import { randomBytes } from "node:crypto";
 
 const CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const MAX_RAND_80 = (1n << 80n) - 1n;
 
 let lastMs = -1;
-let lastSeq = 0;
+let lastRand = 0n;
 
 function encodeBase32(value: bigint, length: number): string {
   let v = value;
@@ -20,22 +21,31 @@ function encodeBase32(value: bigint, length: number): string {
   return chars.join("");
 }
 
-export function generateUlid(nowMs: number = Date.now()): string {
-  if (nowMs === lastMs) {
-    lastSeq += 1;
-  } else {
-    lastMs = nowMs;
-    lastSeq = 0;
-  }
-  const timePart = encodeBase32(BigInt(nowMs), 10);
+function random80Bit(): bigint {
   const rand = randomBytes(10);
-  // Mix monotonic counter into low 16 bits to guarantee ordering within same ms.
-  let randBig = 0n;
+  let acc = 0n;
   for (const byte of rand) {
-    randBig = (randBig << 8n) | BigInt(byte);
+    acc = (acc << 8n) | BigInt(byte);
   }
-  randBig = (randBig & ~0xffffn) | BigInt(lastSeq & 0xffff);
-  const randPart = encodeBase32(randBig, 16);
+  return acc;
+}
+
+export function generateUlid(nowMs: number = Date.now()): string {
+  const safeNow = Number.isFinite(nowMs) ? Math.max(0, Math.floor(nowMs)) : Date.now();
+  if (safeNow <= lastMs) {
+    // Same millisecond or clock rollback: clamp timestamp and monotonically increment 80-bit random payload
+    if (lastRand >= MAX_RAND_80) {
+      lastMs += 1;
+      lastRand = 0n;
+    } else {
+      lastRand += 1n;
+    }
+  } else {
+    lastMs = safeNow;
+    lastRand = random80Bit();
+  }
+  const timePart = encodeBase32(BigInt(lastMs), 10);
+  const randPart = encodeBase32(lastRand, 16);
   return `${timePart}${randPart}`;
 }
 

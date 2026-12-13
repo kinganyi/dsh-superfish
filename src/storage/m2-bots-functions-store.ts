@@ -82,6 +82,23 @@ export interface AddFunctionCaseInput {
   readonly avoidBehavior?: string;
 }
 
+interface FunctionBriefStatsBatch {
+  readonly stepCountByRevId: Map<string, number>;
+  readonly caseCountByFnId: Map<string, number>;
+  readonly mountedBotCountByFnId: Map<string, number>;
+  readonly totalMountedEverByFnId: Map<string, number>;
+  readonly unmountCountByFnId: Map<string, number>;
+  readonly execStatsByFnId: Map<string, { readonly executionCount: number; readonly successCount: number }>;
+}
+
+interface BotListBatchContext {
+  readonly versionsByBotId: Map<string, Record<string, unknown>[]>;
+  readonly docPathById: Map<string, string>;
+  readonly activeWriterByBotId: Map<string, BotWriterView>;
+  readonly mountedFunctionsByBotId: Map<string, Record<string, unknown>[]>;
+  readonly fnStats: FunctionBriefStatsBatch;
+}
+
 export class M2BotsFunctionsStore {
   private readonly db: SqlDatabase;
   private readonly files: VersionedFileStore;
@@ -93,12 +110,146 @@ export class M2BotsFunctionsStore {
 
   // ── BOT Queries & Mutations ────────────────────────────────────────────────
 
-  private mapBotVersion(r: Record<string, unknown>): BotVersionView {
+  private loadFunctionBriefStatsBatch(): FunctionBriefStatsBatch {
+    const stepCountByRevId = new Map<string, number>();
+    for (const r of this.db.prepare("SELECT revision_id, count(*) AS n FROM sf_function_steps GROUP BY revision_id").all()) {
+      stepCountByRevId.set(String(r.revision_id), Number(r.n ?? 0));
+    }
+
+    const caseCountByFnId = new Map<string, number>();
+    for (const r of this.db.prepare("SELECT function_id, count(*) AS n FROM sf_function_cases WHERE status = 'active' GROUP BY function_id").all()) {
+      caseCountByFnId.set(String(r.function_id), Number(r.n ?? 0));
+    }
+
+    const mountedBotCountByFnId = new Map<string, number>();
+    const totalMountedEverByFnId = new Map<string, number>();
+    const unmountCountByFnId = new Map<string, number>();
+    for (const r of this.db
+      .prepare(
+        `SELECT function_id,
+                count(DISTINCT CASE WHEN unmounted_at IS NULL THEN bot_id END) AS active_bots,
+                count(DISTINCT bot_id) AS total_bots,
+                sum(CASE WHEN unmounted_at IS NOT NULL THEN 1 ELSE 0 END) AS unmounts
+         FROM sf_bot_functions
+         GROUP BY function_id`,
+      )
+      .all()) {
+      const fnId = String(r.function_id);
+      mountedBotCountByFnId.set(fnId, Number(r.active_bots ?? 0));
+      totalMountedEverByFnId.set(fnId, Number(r.total_bots ?? 0));
+      unmountCountByFnId.set(fnId, Number(r.unmounts ?? 0));
+    }
+
+    const execStatsByFnId = new Map<string, { readonly executionCount: number; readonly successCount: number }>();
+    for (const r of this.db
+      .prepare(
+        `SELECT function_id,
+                count(*) AS exec_cnt,
+                sum(CASE WHEN payload_json LIKE '%"outcome":"success"%' THEN 1 ELSE 0 END) AS ok_cnt
+         FROM sf_function_ops
+         WHERE op = 'circuit_break' OR (op = 'update' AND payload_json LIKE '%"outcome"%')
+         GROUP BY function_id`,
+      )
+      .all()) {
+      execStatsByFnId.set(String(r.function_id), {
+        executionCount: Number(r.exec_cnt ?? 0),
+        successCount: Number(r.ok_cnt ?? 0),
+      });
+    }
+
+    return {
+      stepCountByRevId,
+      caseCountByFnId,
+      mountedBotCountByFnId,
+      totalMountedEverByFnId,
+      unmountCountByFnId,
+      execStatsByFnId,
+    };
+  }
+
+  private loadBotListBatchContext(): BotListBatchContext {
+    const versionsByBotId = new Map<string, Record<string, unknown>[]>();
+    const promptDocIds = new Set<string>();
+    for (const v of this.db.prepare("SELECT * FROM sf_bot_versions ORDER BY version DESC").all()) {
+      const bid = String(v.bot_id);
+      const arr = versionsByBotId.get(bid) ?? [];
+      arr.push(v);
+      versionsByBotId.set(bid, arr);
+      const pid = strOrNull(v.prompt_doc_id);
+      if (pid) promptDocIds.add(pid);
+    }
+
+    const docPathById = new Map<string, string>();
+    if (promptDocIds.size > 0) {
+      const ids = [...promptDocIds];
+      const placeholders = ids.map(() => "?").join(", ");
+      for (const d of this.db.prepare(`SELECT doc_id, path FROM sf_docs WHERE doc_id IN (${placeholders})`).all(...ids)) {
+        docPathById.set(String(d.doc_id), String(d.path));
+      }
+    }
+
+    const activeWriterByBotId = new Map<string, BotWriterView>();
+    for (const r of this.db
+      .prepare(
+        `SELECT w.*, s.session_id AS host_session_id
+         FROM sf_bot_writers w
+         LEFT JOIN sf_sessions s ON s.session_uid = w.session_uid
+         WHERE w.status = 'active'`,
+      )
+      .all()) {
+      const botId = String(r.bot_id);
+      if (!activeWriterByBotId.has(botId)) {
+        activeWriterByBotId.set(botId, {
+          writerId: String(r.writer_id),
+          botId,
+          sessionUid: String(r.session_uid),
+          hostSessionId: strOrNull(r.host_session_id),
+          status: String(r.status) as "active" | "transferred_out",
+          acquiredAt: String(r.acquired_at),
+          heartbeatAt: strOrNull(r.heartbeat_at),
+          expiresAt: strOrNull(r.expires_at),
+          releasedAt: strOrNull(r.released_at),
+          releaseReason: strOrNull(r.release_reason),
+        });
+      }
+    }
+
+    const mountedFunctionsByBotId = new Map<string, Record<string, unknown>[]>();
+    for (const f of this.db
+      .prepare(
+        `SELECT bf.bot_id AS mount_bot_id, f.*
+         FROM sf_functions f
+         JOIN sf_bot_functions bf ON bf.function_id = f.function_id
+         WHERE bf.unmounted_at IS NULL
+         ORDER BY f.name ASC`,
+      )
+      .all()) {
+      const bid = String(f.mount_bot_id);
+      const arr = mountedFunctionsByBotId.get(bid) ?? [];
+      arr.push(f);
+      mountedFunctionsByBotId.set(bid, arr);
+    }
+
+    return {
+      versionsByBotId,
+      docPathById,
+      activeWriterByBotId,
+      mountedFunctionsByBotId,
+      fnStats: this.loadFunctionBriefStatsBatch(),
+    };
+  }
+
+  private mapBotVersion(r: Record<string, unknown>, docPathById?: Map<string, string>): BotVersionView {
     const promptDocId = strOrNull(r.prompt_doc_id);
     let promptText = "";
     if (promptDocId) {
-      const docRow = this.db.prepare("SELECT path FROM sf_docs WHERE doc_id = ?").get(promptDocId);
-      if (docRow) promptText = this.files.readText(String(docRow.path)) ?? "";
+      const path = docPathById
+        ? docPathById.get(promptDocId)
+        : (() => {
+            const docRow = this.db.prepare("SELECT path FROM sf_docs WHERE doc_id = ?").get(promptDocId);
+            return docRow ? String(docRow.path) : undefined;
+          })();
+      if (path) promptText = this.files.readText(path) ?? "";
     }
     return {
       versionId: String(r.version_id),
@@ -139,33 +290,52 @@ export class M2BotsFunctionsStore {
     };
   }
 
-  private mapFunctionBrief(r: Record<string, unknown>): FunctionBriefView {
+  private mapFunctionBrief(r: Record<string, unknown>, stats?: FunctionBriefStatsBatch): FunctionBriefView {
     const fnId = String(r.function_id);
     const revId = strOrNull(r.current_revision_id);
-    const stepCount = revId
-      ? Number(this.db.prepare("SELECT count(*) AS n FROM sf_function_steps WHERE revision_id = ?").get(revId)?.n ?? 0)
-      : 0;
-    const caseCount = Number(
-      this.db.prepare("SELECT count(*) AS n FROM sf_function_cases WHERE function_id = ? AND status = 'active'").get(fnId)?.n ?? 0,
-    );
-    const mountedBotCount = Number(
-      this.db.prepare("SELECT count(DISTINCT bot_id) AS n FROM sf_bot_functions WHERE function_id = ? AND unmounted_at IS NULL").get(fnId)?.n ?? 0,
-    );
-    const totalMountedEver = Number(
-      this.db
-        .prepare("SELECT count(DISTINCT bot_id) AS n FROM sf_bot_functions WHERE function_id = ?")
-        .get(fnId)?.n ?? 0,
-    );
-    const unmountCount = Number(
-      this.db
-        .prepare("SELECT count(*) AS n FROM sf_bot_functions WHERE function_id = ? AND unmounted_at IS NOT NULL")
-        .get(fnId)?.n ?? 0,
-    );
-    const execRows = this.db
-      .prepare("SELECT op, payload_json FROM sf_function_ops WHERE function_id = ? AND (op = 'circuit_break' OR (op = 'update' AND payload_json LIKE '%\"outcome\"%'))")
-      .all(fnId);
-    const executionCount = execRows.length;
-    const successCount = execRows.filter((er) => String(er.payload_json).includes('"outcome":"success"')).length;
+    let stepCount: number;
+    let caseCount: number;
+    let mountedBotCount: number;
+    let totalMountedEver: number;
+    let unmountCount: number;
+    let executionCount: number;
+    let successCount: number;
+
+    if (stats) {
+      stepCount = revId ? (stats.stepCountByRevId.get(revId) ?? 0) : 0;
+      caseCount = stats.caseCountByFnId.get(fnId) ?? 0;
+      mountedBotCount = stats.mountedBotCountByFnId.get(fnId) ?? 0;
+      totalMountedEver = stats.totalMountedEverByFnId.get(fnId) ?? 0;
+      unmountCount = stats.unmountCountByFnId.get(fnId) ?? 0;
+      const ex = stats.execStatsByFnId.get(fnId);
+      executionCount = ex?.executionCount ?? 0;
+      successCount = ex?.successCount ?? 0;
+    } else {
+      stepCount = revId
+        ? Number(this.db.prepare("SELECT count(*) AS n FROM sf_function_steps WHERE revision_id = ?").get(revId)?.n ?? 0)
+        : 0;
+      caseCount = Number(
+        this.db.prepare("SELECT count(*) AS n FROM sf_function_cases WHERE function_id = ? AND status = 'active'").get(fnId)?.n ?? 0,
+      );
+      mountedBotCount = Number(
+        this.db.prepare("SELECT count(DISTINCT bot_id) AS n FROM sf_bot_functions WHERE function_id = ? AND unmounted_at IS NULL").get(fnId)?.n ?? 0,
+      );
+      totalMountedEver = Number(
+        this.db
+          .prepare("SELECT count(DISTINCT bot_id) AS n FROM sf_bot_functions WHERE function_id = ?")
+          .get(fnId)?.n ?? 0,
+      );
+      unmountCount = Number(
+        this.db
+          .prepare("SELECT count(*) AS n FROM sf_bot_functions WHERE function_id = ? AND unmounted_at IS NOT NULL")
+          .get(fnId)?.n ?? 0,
+      );
+      const execRows = this.db
+        .prepare("SELECT op, payload_json FROM sf_function_ops WHERE function_id = ? AND (op = 'circuit_break' OR (op = 'update' AND payload_json LIKE '%\"outcome\"%'))")
+        .all(fnId);
+      executionCount = execRows.length;
+      successCount = execRows.filter((er) => String(er.payload_json).includes('"outcome":"success"')).length;
+    }
 
     return {
       functionId: fnId,
@@ -187,26 +357,38 @@ export class M2BotsFunctionsStore {
     };
   }
 
-  private buildBotDetail(r: Record<string, unknown>): BotDetailView {
+  private buildBotDetail(r: Record<string, unknown>, batch?: BotListBatchContext): BotDetailView {
     const botId = String(r.bot_id);
     const activeVersion = Number(r.active_version ?? 1);
-    const verRow =
-      this.db
-        .prepare("SELECT * FROM sf_bot_versions WHERE bot_id = ? AND version = ?")
-        .get(botId, activeVersion)
-      ?? this.db
-        .prepare("SELECT * FROM sf_bot_versions WHERE bot_id = ? ORDER BY version DESC LIMIT 1")
-        .get(botId);
+    let verRow: Record<string, unknown> | undefined;
+    let mountedRows: Record<string, unknown>[];
+    let activeWriter: BotWriterView | null;
 
-    const mountedRows = this.db
-      .prepare(
-        `SELECT f.*
-         FROM sf_functions f
-         JOIN sf_bot_functions bf ON bf.function_id = f.function_id
-         WHERE bf.bot_id = ? AND bf.unmounted_at IS NULL
-         ORDER BY f.name ASC`,
-      )
-      .all(botId);
+    if (batch) {
+      const botVersions = batch.versionsByBotId.get(botId) ?? [];
+      verRow = botVersions.find((v) => Number(v.version) === activeVersion) ?? botVersions[0];
+      mountedRows = batch.mountedFunctionsByBotId.get(botId) ?? [];
+      activeWriter = batch.activeWriterByBotId.get(botId) ?? null;
+    } else {
+      verRow =
+        this.db
+          .prepare("SELECT * FROM sf_bot_versions WHERE bot_id = ? AND version = ?")
+          .get(botId, activeVersion)
+        ?? this.db
+          .prepare("SELECT * FROM sf_bot_versions WHERE bot_id = ? ORDER BY version DESC LIMIT 1")
+          .get(botId);
+
+      mountedRows = this.db
+        .prepare(
+          `SELECT f.*
+           FROM sf_functions f
+           JOIN sf_bot_functions bf ON bf.function_id = f.function_id
+           WHERE bf.bot_id = ? AND bf.unmounted_at IS NULL
+           ORDER BY f.name ASC`,
+        )
+        .all(botId);
+      activeWriter = this.getActiveWriter(botId);
+    }
 
     return {
       botId,
@@ -225,9 +407,9 @@ export class M2BotsFunctionsStore {
       owner: strOrNull(r.owner),
       createdAt: String(r.created_at),
       lastSeenAt: strOrNull(r.last_seen_at),
-      currentVersion: verRow ? this.mapBotVersion(verRow) : null,
-      activeWriter: this.getActiveWriter(botId),
-      mountedFunctions: mountedRows.map((f) => this.mapFunctionBrief(f)),
+      currentVersion: verRow ? this.mapBotVersion(verRow, batch?.docPathById) : null,
+      activeWriter,
+      mountedFunctions: mountedRows.map((f) => this.mapFunctionBrief(f, batch?.fnStats)),
     };
   }
 
@@ -238,7 +420,9 @@ export class M2BotsFunctionsStore {
          ORDER BY is_flagship DESC, CASE status WHEN 'active' THEN 0 WHEN 'paused' THEN 1 ELSE 2 END, created_at ASC`,
       )
       .all();
-    return rows.map((r) => this.buildBotDetail(r));
+    if (rows.length === 0) return [];
+    const batch = this.loadBotListBatchContext();
+    return rows.map((r) => this.buildBotDetail(r, batch));
   }
 
   getBotDetail(botId: string): BotDetailView | null {
@@ -263,7 +447,7 @@ export class M2BotsFunctionsStore {
             `INSERT INTO sf_docs (doc_id, project_id, scope_kind, scope_id, path, title, kind, version, sha256, status, created_at, updated_at)
              VALUES (?, NULL, 'bot', ?, ?, ?, 'skill', 1, ?, 'active', ?, ?)`,
           )
-          .run(promptDocId, botId, relPath, `${input.name.trim()} 人格提示词`, written.lfSha256, now, now);
+          .run(promptDocId, botId, relPath, `${input.name.trim()} 人格提示词`, written.rawSha256, now, now);
       }
 
       this.db
@@ -330,7 +514,7 @@ export class M2BotsFunctionsStore {
             `INSERT INTO sf_docs (doc_id, project_id, scope_kind, scope_id, path, title, kind, version, sha256, status, created_at, updated_at)
              VALUES (?, NULL, 'bot', ?, ?, ?, 'skill', ?, ?, 'active', ?, ?)`,
           )
-          .run(promptDocId, botId, relPath, `${existing.name} 人格提示词 v${nextVersion}`, nextVersion, written.lfSha256, now, now);
+          .run(promptDocId, botId, relPath, `${existing.name} 人格提示词 v${nextVersion}`, nextVersion, written.rawSha256, now, now);
       }
 
       this.db
@@ -540,7 +724,9 @@ export class M2BotsFunctionsStore {
       : `SELECT * FROM sf_functions
          ORDER BY CASE status WHEN 'published' THEN 0 WHEN 'review' THEN 1 WHEN 'draft' THEN 2 WHEN 'blocked' THEN 3 ELSE 4 END, updated_at DESC`;
     const rows = filter?.status ? this.db.prepare(sql).all(filter.status) : this.db.prepare(sql).all();
-    return rows.map((r) => this.mapFunctionBrief(r));
+    if (rows.length === 0) return [];
+    const stats = this.loadFunctionBriefStatsBatch();
+    return rows.map((r) => this.mapFunctionBrief(r, stats));
   }
 
   getFunctionDetail(functionIdOrSlug: string): FunctionDetailView | null {

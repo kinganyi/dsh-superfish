@@ -35,6 +35,8 @@ function strOrNull(v: unknown): string | null {
   return v === null || v === undefined ? null : String(v);
 }
 
+export const DEFAULT_AI_TASK_STALE_LEASE_MS = 180_000;
+
 export interface AiTaskRowView {
   readonly taskId: string;
   readonly kind: string;
@@ -49,6 +51,12 @@ export interface AiTaskRowView {
   readonly result: Record<string, unknown>;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+interface ProposalBatchContext {
+  readonly fnByKey: Map<string, { readonly functionId: string; readonly name: string }>;
+  readonly editCountByProposalId: Map<string, number>;
+  readonly adoptedEditById: Map<string, { readonly title: string; readonly body: string }>;
 }
 
 export class M4DecisionEvolutionStore {
@@ -67,6 +75,74 @@ export class M4DecisionEvolutionStore {
     this.memoryDb = deps.memoryDb;
     this.corpusDb = deps.corpusDb;
     this.m3 = deps.m3;
+  }
+
+  private resolveMemoryScopeKind(scopeId: string): "project" | "role" | "bot" | "session" {
+    const clean = scopeId.trim();
+    if (!clean) return "role";
+    const proj = this.controlDb
+      .prepare("SELECT project_id FROM sf_projects WHERE project_id = ? OR key = ? LIMIT 1")
+      .get(clean, clean);
+    if (proj) return "project";
+    const bot = this.controlDb
+      .prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ? LIMIT 1")
+      .get(clean);
+    if (bot) return "role";
+    const sess = this.controlDb
+      .prepare("SELECT session_uid FROM sf_sessions WHERE session_uid = ? OR session_id = ? LIMIT 1")
+      .get(clean, clean);
+    if (sess) return "session";
+    return "role";
+  }
+
+  private loadProposalBatchContext(rows: readonly Record<string, unknown>[]): ProposalBatchContext {
+    const fnByKey = new Map<string, { readonly functionId: string; readonly name: string }>();
+    for (const f of this.controlDb.prepare("SELECT function_id, slug, origin_role_key, name FROM sf_functions").all()) {
+      const info = { functionId: String(f.function_id), name: String(f.name) };
+      fnByKey.set(info.functionId, info);
+      fnByKey.set(String(f.slug), info);
+      if (f.origin_role_key !== null && f.origin_role_key !== undefined && String(f.origin_role_key).trim()) {
+        fnByKey.set(String(f.origin_role_key), info);
+      }
+    }
+
+    const editCountByProposalId = new Map<string, number>();
+    const adoptedEditById = new Map<string, { readonly title: string; readonly body: string }>();
+    const proposalIds = rows.map((r) => String(r.proposal_id));
+    if (proposalIds.length > 0) {
+      const ph = proposalIds.map(() => "?").join(", ");
+      for (const e of this.memoryDb
+        .prepare(
+          `SELECT proposal_id, count(*) AS n
+           FROM mem_admission_edits
+           WHERE proposal_id IN (${ph}) AND revision > 0
+           GROUP BY proposal_id`,
+        )
+        .all(...proposalIds)) {
+        editCountByProposalId.set(String(e.proposal_id), Number(e.n ?? 0));
+      }
+    }
+
+    const adoptedEditIds = [
+      ...new Set(
+        rows
+          .map((r) => strOrNull(r.adopted_edit_id))
+          .filter((id): id is string => id !== null && id.length > 0),
+      ),
+    ];
+    if (adoptedEditIds.length > 0) {
+      const ph = adoptedEditIds.map(() => "?").join(", ");
+      for (const e of this.memoryDb
+        .prepare(`SELECT edit_id, title, body FROM mem_admission_edits WHERE edit_id IN (${ph})`)
+        .all(...adoptedEditIds)) {
+        adoptedEditById.set(String(e.edit_id), {
+          title: String(e.title),
+          body: String(e.body),
+        });
+      }
+    }
+
+    return { fnByKey, editCountByProposalId, adoptedEditById };
   }
 
   getMaxReadyPerScope(): number {
@@ -108,13 +184,13 @@ export class M4DecisionEvolutionStore {
     };
   }
 
-  private mapProposalRow(r: Record<string, unknown>): DecisionProposalView {
+  private mapProposalRow(r: Record<string, unknown>, batch?: ProposalBatchContext): DecisionProposalView {
     const proposalId = String(r.proposal_id);
     const scopeId = String(r.scope_id);
     const preflight = parseJsonSafe<PreflightCheckSummary | null>(r.preflight_json, null);
     const hasPreflight = preflight !== null && typeof preflight.passed === "boolean";
     const storedCard = parseJsonSafe<DecisionProposalView["storyCard"] | null>(r.story_card_json, null);
-    const fn = this.findLinkedFunction(scopeId);
+    const fn = batch ? (batch.fnByKey.get(scopeId) ?? null) : this.findLinkedFunction(scopeId);
     const fallbackCard = buildHumanStoryCard({
       proposalId,
       scopeId,
@@ -136,20 +212,27 @@ export class M4DecisionEvolutionStore {
                 : fallbackCard.evidenceBasis,
           }
         : fallbackCard;
-    const editCount = Number(
-      this.memoryDb
-        .prepare("SELECT count(*) AS n FROM mem_admission_edits WHERE proposal_id = ? AND revision > 0")
-        .get(proposalId)?.n ?? 0,
-    );
+    const editCount = batch
+      ? (batch.editCountByProposalId.get(proposalId) ?? 0)
+      : Number(
+          this.memoryDb
+            .prepare("SELECT count(*) AS n FROM mem_admission_edits WHERE proposal_id = ? AND revision > 0")
+            .get(proposalId)?.n ?? 0,
+        );
 
     const adoptedEditId = strOrNull(r.adopted_edit_id);
     const adoptedEdit = adoptedEditId
-      ? this.memoryDb
-          .prepare("SELECT title, body FROM mem_admission_edits WHERE edit_id = ?")
-          .get(adoptedEditId)
+      ? batch
+        ? batch.adoptedEditById.get(adoptedEditId)
+        : (() => {
+            const row = this.memoryDb
+              .prepare("SELECT title, body FROM mem_admission_edits WHERE edit_id = ?")
+              .get(adoptedEditId);
+            return row ? { title: String(row.title), body: String(row.body) } : undefined;
+          })()
       : undefined;
-    const displayTitle = adoptedEdit ? String(adoptedEdit.title) : String(r.title);
-    const displayBody = adoptedEdit ? String(adoptedEdit.body) : String(r.body);
+    const displayTitle = adoptedEdit ? adoptedEdit.title : String(r.title);
+    const displayBody = adoptedEdit ? adoptedEdit.body : String(r.body);
     const kind = String(r.kind) as DecisionProposalView["kind"];
 
     return {
@@ -285,19 +368,20 @@ export class M4DecisionEvolutionStore {
   }
 
   private promoteNextRateLimited(scopeId: string): void {
-    const candidates = this.memoryDb
+    const candidate = this.memoryDb
       .prepare(
         `SELECT proposal_id, preflight_json FROM mem_admissions
-         WHERE status = 'proposed' AND ready_state = 'brewing' AND scope_id = ?
-         ORDER BY proposed_at ASC LIMIT 10`,
+         WHERE status = 'proposed'
+           AND ready_state = 'brewing'
+           AND scope_id = ?
+           AND json_extract(preflight_json, '$.rateLimited') = 1
+         ORDER BY proposed_at ASC LIMIT 1`,
       )
-      .all(scopeId);
-    for (const c of candidates) {
-      const pf = parseJsonSafe<PreflightCheckSummary | null>(c.preflight_json, null);
-      if (pf && pf.passed && pf.rateLimited) {
-        this.runPreflightForProposal(String(c.proposal_id));
-        break;
-      }
+      .get(scopeId);
+    if (!candidate) return;
+    const pf = parseJsonSafe<PreflightCheckSummary | null>(candidate.preflight_json, null);
+    if (pf && pf.passed && pf.rateLimited) {
+      this.runPreflightForProposal(String(candidate.proposal_id));
     }
   }
 
@@ -348,9 +432,11 @@ export class M4DecisionEvolutionStore {
         };
       });
 
+    const batchCtx = this.loadProposalBatchContext([...readyRows, ...brewingRows]);
+
     return {
-      ready: readyRows.map((r) => this.mapProposalRow(r)),
-      brewing: brewingRows.map((r) => this.mapProposalRow(r)),
+      ready: readyRows.map((r) => this.mapProposalRow(r, batchCtx)),
+      brewing: brewingRows.map((r) => this.mapProposalRow(r, batchCtx)),
       highRiskApprovals: this.listPendingHighRiskApprovals(),
       metrics: {
         readyCount: readyRows.length,
@@ -536,10 +622,11 @@ export class M4DecisionEvolutionStore {
       });
     }
 
-    // Publish directly into active MemoryDB (`mem_entries`)
+    // Publish directly into active MemoryDB (`mem_entries`) with dynamically resolved scopeKind
     const scopeId = String(row.scope_id);
+    const scopeKind = this.resolveMemoryScopeKind(scopeId);
     const writeRes = this.m3.writeMemory({
-      scopeKind: "role",
+      scopeKind,
       scopeId,
       kind: String(row.kind) as "rule" | "lesson" | "procedure" | "preference",
       title: finalTitle,
@@ -796,18 +883,42 @@ export class M4DecisionEvolutionStore {
       .map((r) => this.mapAiTask(r));
   }
 
-  /** Stage 1 (sync short tx): leases next queued task or parks it on budget exhaustion. */
-  leaseNextAiTask(): { readonly leased: AiTaskRowView | null; readonly parkedTaskId?: string } {
+  /**
+   * Stage 1 (sync short tx): first reclaims any expired stale `running` leases (preventing permanent
+   * budget deadlock after crash/restart), then leases the next queued task or parks it on budget exhaustion.
+   */
+  leaseNextAiTask(options?: { readonly staleLeaseMs?: number }): {
+    readonly leased: AiTaskRowView | null;
+    readonly parkedTaskId?: string;
+    readonly reclaimedExpiredCount?: number;
+  } {
     return inImmediateTx(this.controlDb, () => {
+      const staleLeaseMs =
+        typeof options?.staleLeaseMs === "number"
+        && Number.isFinite(options.staleLeaseMs)
+        && options.staleLeaseMs > 0
+          ? Math.floor(options.staleLeaseMs)
+          : DEFAULT_AI_TASK_STALE_LEASE_MS;
+      const now = nowIso();
+      const cutoffIso = new Date(Date.now() - staleLeaseMs).toISOString();
+
+      const reclaimed = this.controlDb
+        .prepare(
+          `UPDATE sf_ai_tasks
+           SET status = 'expired', finished_at = ?, park_reason = 'lease_expired', updated_at = ?
+           WHERE status = 'running' AND started_at IS NOT NULL AND started_at < ?`,
+        )
+        .run(now, now, cutoffIso);
+      const reclaimedExpiredCount = Number(reclaimed.changes ?? 0);
+
       const next = this.controlDb
         .prepare("SELECT * FROM sf_ai_tasks WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1")
         .get();
-      if (!next) return { leased: null };
+      if (!next) return { leased: null, reclaimedExpiredCount };
 
       const taskId = String(next.task_id);
       const scope = String(next.scope);
       const estimate = Number(next.estimate_units);
-      const now = nowIso();
 
       // Check sf_ai_budget (default limit 8 if not configured)
       const budgetRow =
@@ -823,7 +934,7 @@ export class M4DecisionEvolutionStore {
         this.controlDb
           .prepare("UPDATE sf_ai_tasks SET status = 'parked', park_reason = 'budget_exhausted', parked_at = ?, updated_at = ? WHERE task_id = ?")
           .run(now, now, taskId);
-        return { leased: null, parkedTaskId: taskId };
+        return { leased: null, parkedTaskId: taskId, reclaimedExpiredCount };
       }
 
       const decider = this.ensureDefaultDecider();
@@ -836,7 +947,7 @@ export class M4DecisionEvolutionStore {
         .run(decider.deciderId, decider.targetKind, decider.targetRef, now, now, taskId);
 
       const row = this.controlDb.prepare("SELECT * FROM sf_ai_tasks WHERE task_id = ?").get(taskId)!;
-      return { leased: this.mapAiTask(row) };
+      return { leased: this.mapAiTask(row), reclaimedExpiredCount };
     });
   }
 
@@ -1030,30 +1141,65 @@ export class M4DecisionEvolutionStore {
           .all()
           .map((r) => String(r.doc_id)),
       );
-      // Explicit non-ns columns only (prevents 64-bit mtime_ns BigInt RangeError!)
-      const candidates = this.memoryDb
+      // Step 1: Lightweight metadata scan only (NEVER load all vault_version.body rows into memory!)
+      const metaRows = this.memoryDb
         .prepare(
-          `SELECT d.doc_id, d.rel_path, d.title, d.current_version, d.ai_visible, v.body
-           FROM vault_doc d
-           LEFT JOIN vault_version v ON v.doc_id = d.doc_id AND v.version = d.current_version
-           ORDER BY d.rel_path ASC`,
+          `SELECT doc_id, rel_path, title, current_version, ai_visible
+           FROM vault_doc
+           ORDER BY rel_path ASC`,
         )
         .all();
+      const selectedMeta: Array<{
+        readonly docId: string;
+        readonly relPath: string;
+        readonly title: string;
+        readonly currentVersion: number;
+        readonly aiVisible: boolean;
+      }> = [];
       let idx = 0;
-      for (const row of candidates) {
+      for (const row of metaRows) {
         idx += 1;
         const docId = String(row.doc_id);
         if (analyzedSet.has(docId)) continue;
-        if (items.length === 0) cursorStart = idx;
+        if (selectedMeta.length === 0) cursorStart = idx;
         cursorEnd = idx;
-        items.push({
+        selectedMeta.push({
           docId,
           relPath: String(row.rel_path),
           title: String(row.title || row.rel_path),
+          currentVersion: Number(row.current_version ?? 0),
           aiVisible: Number(row.ai_visible ?? 1) === 1,
-          excerpt: String(row.body ?? "").slice(0, 1200),
         });
-        if (items.length >= limit) break;
+        if (selectedMeta.length >= limit) break;
+      }
+
+      // Step 2: Fetch `vault_version.body` ONLY for the selected batch of N doc_ids
+      const bodyByDocVer = new Map<string, string>();
+      if (selectedMeta.length > 0) {
+        const docIds = selectedMeta.map((m) => m.docId);
+        const ph = docIds.map(() => "?").join(", ");
+        const verRows = this.memoryDb
+          .prepare(
+            `SELECT v.doc_id, v.version, v.body
+             FROM vault_version v
+             JOIN vault_doc d ON d.doc_id = v.doc_id AND d.current_version = v.version
+             WHERE v.doc_id IN (${ph})`,
+          )
+          .all(...docIds);
+        for (const v of verRows) {
+          bodyByDocVer.set(`${String(v.doc_id)}:${String(v.version)}`, String(v.body ?? ""));
+        }
+      }
+
+      for (const meta of selectedMeta) {
+        const body = bodyByDocVer.get(`${meta.docId}:${String(meta.currentVersion)}`) ?? "";
+        items.push({
+          docId: meta.docId,
+          relPath: meta.relPath,
+          title: meta.title,
+          aiVisible: meta.aiVisible,
+          excerpt: body.slice(0, 1200),
+        });
       }
     } else if (params.groupKind === "corpus_triage") {
       const limit = Math.max(1, Math.min(200, Math.floor(params.batchSize ?? 50)));
@@ -1117,23 +1263,32 @@ export class M4DecisionEvolutionStore {
            ORDER BY segment_id ASC LIMIT ?`,
         )
         .all(afterId, limit);
-      for (const hv of hvRows) {
-        const segId = Number(hv.segment_id);
-        const seg = this.corpusDb
-          .prepare("SELECT id, host, session_id, role, occurred_at, text FROM corpus_segment WHERE id = ?")
-          .get(segId);
-        if (!seg) continue;
-        if (items.length === 0) cursorStart = segId;
-        cursorEnd = segId;
-        items.push({
-          segmentId: segId,
-          host: String(seg.host),
-          sessionId: String(seg.session_id),
-          role: String(seg.role),
-          occurredAt: String(seg.occurred_at),
-          triageReason: String(hv.reason ?? ""),
-          excerpt: String(seg.text ?? "").slice(0, 1200),
-        });
+      if (hvRows.length > 0) {
+        const segIds = hvRows.map((hv) => Number(hv.segment_id));
+        const ph = segIds.map(() => "?").join(", ");
+        const segRows = this.corpusDb
+          .prepare(`SELECT id, host, session_id, role, occurred_at, text FROM corpus_segment WHERE id IN (${ph})`)
+          .all(...segIds);
+        const segMap = new Map<number, Record<string, unknown>>();
+        for (const sr of segRows) {
+          segMap.set(Number(sr.id), sr);
+        }
+        for (const hv of hvRows) {
+          const segId = Number(hv.segment_id);
+          const seg = segMap.get(segId);
+          if (!seg) continue;
+          if (items.length === 0) cursorStart = segId;
+          cursorEnd = segId;
+          items.push({
+            segmentId: segId,
+            host: String(seg.host),
+            sessionId: String(seg.session_id),
+            role: String(seg.role),
+            occurredAt: String(seg.occurred_at),
+            triageReason: String(hv.reason ?? ""),
+            excerpt: String(seg.text ?? "").slice(0, 1200),
+          });
+        }
       }
     }
 

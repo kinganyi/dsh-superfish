@@ -7,22 +7,44 @@
  * from DSH's pnpm store (100% offline, zero external CDN).
  *
  * Usage:
- *   node scripts/preview-server.mjs [--port 41973] [--data-dir <dir>]
+ *   node scripts/preview-server.mjs [--port 41973] --data-dir <isolated-dir>
+ *   node scripts/preview-server.mjs --allow-live-write   # explicit opt-in for live prod dir
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { PLUGIN_DIR, resolveDshSourceRoot } from "./toolchain.mjs";
+import { dshHomeDir, PLUGIN_DIR, resolveDshSourceRoot } from "./toolchain.mjs";
 
 function parseArgs(argv) {
   let port = 41973;
   let dataDir = "";
+  let allowLiveWrite = false;
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === "--port" && argv[i + 1]) port = Number(argv[++i]);
     else if (argv[i] === "--data-dir" && argv[i + 1]) dataDir = resolve(argv[++i]);
+    else if (argv[i] === "--allow-live-write") allowLiveWrite = true;
   }
-  return { port, dataDir };
+  return { port, dataDir, allowLiveWrite };
+}
+
+function normalizePathKey(p) {
+  const resolved = resolve(p).replace(/\\/g, "/");
+  const trimmed = resolved.length > 3 ? resolved.replace(/\/+$/, "") : resolved;
+  return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+}
+
+function collectProductionDataDirKeys(hostDefaultDataDir) {
+  const keys = new Set();
+  if (typeof hostDefaultDataDir === "string" && hostDefaultDataDir.length > 0) {
+    keys.add(normalizePathKey(hostDefaultDataDir));
+  }
+  const home = dshHomeDir();
+  const dshSiblingProd = join(dirname(home), ".dsh-data", "superfish");
+  keys.add(normalizePathKey(dshSiblingProd));
+  const explicitProd = join(dirname(PLUGIN_DIR), "DSH-Home", ".dsh-data", "superfish");
+  keys.add(normalizePathKey(explicitProd));
+  return keys;
 }
 
 function findPnpmPkg(pnpmDir, prefix) {
@@ -39,7 +61,29 @@ function wrapCjsModule(id, code) {
 }
 
 async function main() {
-  const { port, dataDir } = parseArgs(process.argv.slice(2));
+  const { port, dataDir, allowLiveWrite } = parseArgs(process.argv.slice(2));
+  const hostMod = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
+  const defaultProdDir = hostMod.resolveDefaultDataDir();
+  const resolvedDataDir = dataDir || defaultProdDir;
+  const prodKeys = collectProductionDataDirKeys(defaultProdDir);
+
+  if (prodKeys.has(normalizePathKey(resolvedDataDir)) && !allowLiveWrite) {
+    console.error(
+      [
+        "======================================================================",
+        "【安全拦截】preview-server 默认拒绝直接打开 SuperFish 生产数据目录！",
+        `目标目录：${resolvedDataDir}`,
+        "原因：预览服务会持有 .superfish.lock 目录锁并可能向 SQLite 写入数据，",
+        "      与运行中的 DSH 桌面端冲突或导致生产库锁死。",
+        "安全用法：请先拷贝一份隔离目录，或指定临时目录启动预览：",
+        "  node scripts/preview-server.mjs --data-dir <隔离副本目录>",
+        "如确需在停止 DSH 后直连生产库，请显式追加 --allow-live-write 参数。",
+        "======================================================================",
+      ].join("\n"),
+    );
+    process.exit(2);
+  }
+
   const dshRoot = resolveDshSourceRoot();
   if (!dshRoot) throw new Error("Cannot locate DSH source root for offline React 19 modules");
   const pnpmDir = join(dshRoot.root, "node_modules", ".pnpm");
@@ -62,9 +106,11 @@ async function main() {
     if (!existsSync(p)) throw new Error(`Missing vendor file for ${k}: ${p}`);
   }
 
-  const hostMod = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
-  const resolvedDataDir = dataDir || hostMod.resolveDefaultDataDir();
-  const handle = hostMod.applyForTest({}, { dataDir: resolvedDataDir, aiWorkerEnabled: false });
+  const handle = hostMod.applyForTest({}, {
+    dataDir: resolvedDataDir,
+    aiWorkerEnabled: false,
+    allowUnauthenticatedLocalOwner: true,
+  });
 
   const vendorBundle = Object.entries(vendorFiles)
     .map(([id, filePath]) => wrapCjsModule(id, readFileSync(filePath, "utf8")))
@@ -75,7 +121,7 @@ async function main() {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>SuperFish v2.2 — Live Console Preview</title>
+  <title>SuperFish v2.3 — Live Console Preview</title>
   <style>
     html, body, #root { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
   </style>

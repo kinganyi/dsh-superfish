@@ -115,6 +115,7 @@ export function resolveTsc() {
 export function resolveTypeRoots() {
   const roots = [];
   const seen = new Set();
+  let reactAdded = false;
   for (const { root } of dshRootCandidates()) {
     const direct = join(root, "node_modules", "@types");
     if (existsSync(direct) && !seen.has(direct.toLowerCase())) {
@@ -125,13 +126,19 @@ export function resolveTypeRoots() {
     const pnpmDir = join(root, "node_modules", ".pnpm");
     if (existsSync(pnpmDir)) {
       try {
-        for (const entry of readdirSync(pnpmDir)) {
-          if (entry.startsWith("@types+react@") || entry.startsWith("@types+node@")) {
-            const candidate = join(pnpmDir, entry, "node_modules", "@types");
-            if (existsSync(candidate) && !seen.has(candidate.toLowerCase())) {
-              seen.add(candidate.toLowerCase());
-              roots.push(candidate);
-            }
+        const entries = readdirSync(pnpmDir).sort().reverse();
+        const react19 = entries.filter((e) => e.startsWith("@types+react@19."));
+        const reactOther = entries.filter((e) => e.startsWith("@types+react@") && !e.startsWith("@types+react@19."));
+        const nodeTypes = entries.filter((e) => e.startsWith("@types+node@"));
+        // Prefer @types/react@19.x exclusively; once React 19 types are registered, never mix React 18 from older roots
+        const reactPicked = reactAdded ? [] : (react19.length > 0 ? react19 : reactOther);
+        if (react19.length > 0) reactAdded = true;
+        const selected = [...reactPicked, ...nodeTypes];
+        for (const entry of selected) {
+          const candidate = join(pnpmDir, entry, "node_modules", "@types");
+          if (existsSync(candidate) && !seen.has(candidate.toLowerCase())) {
+            seen.add(candidate.toLowerCase());
+            roots.push(candidate);
           }
         }
       } catch {
@@ -147,13 +154,16 @@ export function resolveReactTypePaths() {
     const pnpmDir = join(root, "node_modules", ".pnpm");
     if (!existsSync(pnpmDir)) continue;
     try {
-      const entries = readdirSync(pnpmDir);
-      const reactDir = entries.find((e) => e.startsWith("@types+react@"));
+      const entries = readdirSync(pnpmDir).sort().reverse();
+      const reactDir =
+        entries.find((e) => e.startsWith("@types+react@19."))
+        ?? entries.find((e) => e.startsWith("@types+react@"));
       if (reactDir) {
         const idx = join(pnpmDir, reactDir, "node_modules", "@types", "react", "index.d.ts");
         const jsx = join(pnpmDir, reactDir, "node_modules", "@types", "react", "jsx-runtime.d.ts");
         if (existsSync(idx)) {
           return {
+            version: reactDir,
             react: idx,
             jsxRuntime: existsSync(jsx) ? jsx : idx,
           };

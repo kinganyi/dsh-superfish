@@ -1,8 +1,8 @@
 {
   "name": "dsh-superfish",
-  "version": "2.1.0",
+  "version": "2.3.0",
   "type": "module",
-  "description": "SuperFish v2.1 unified DSH 0.3.0-alpha.1 plugin: Human + AI Second Brain, BOT × Function Ontology, Ready-Only Decision Hub & Self-Evolution Engine",
+  "description": "SuperFish v2.3 unified DSH 0.3.0-alpha.1 plugin: Human + AI Second Brain, BOT × Function Ontology, Ready-Only Decision Hub & Self-Evolution Engine",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
   "exports": {
@@ -47,6 +47,7 @@
     "etl": "node scripts/run-etl.mjs"
   },
   "engines": {
-    "node": ">=24.22.3"
+    "node": ">=24.22.3",
+    "dsh": "^0.3.0-alpha.1"
   }
 }

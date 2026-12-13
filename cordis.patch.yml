@@ -1,4 +1,4 @@
-# SuperFish v2.1 DSH 0.3.0-alpha.1 plugin mount patch.
+# SuperFish v2.3 DSH 0.3.0-alpha.1 plugin mount patch.
 # CRITICAL RULE: NEVER write bare `- id: superfish` without `name: dsh-superfish`.
 - insert:
     - id: superfish

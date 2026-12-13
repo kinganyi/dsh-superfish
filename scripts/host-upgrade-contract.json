@@ -1,7 +1,7 @@
 {
-  "$doc": "SuperFish v2.1 host upgrade contract for DSH 0.3.0-alpha.1. Every entry is verified against real DSH source files with word-boundary precision and mutation self-tests.",
-  "schema": "dsh-superfish/host-upgrade-contract@2",
-  "asOf": "2026-12-12",
+  "$doc": "SuperFish v2.3 static regex & brace-block host upgrade contract for DSH 0.3.0-alpha.1. Checks service registrations, class/interface/function source patterns, and event literals against DSH source via regex matching (NOT full TypeScript AST type-checking), paired with --self-test mutation verification.",
+  "schema": "dsh-superfish/host-upgrade-contract@3",
+  "asOf": "2026-12-13",
   "hostChecked": "0.3.0-alpha.1",
   "entries": [
     {
@@ -200,6 +200,96 @@
       "member": "register",
       "aliases": ["register"],
       "description": "SlotCore.register moved to packages/client/ui-slots/src/client/index.ts in DSH 0.3.0."
+    },
+    {
+      "id": "tools.assertToolDefinition.outputRender",
+      "level": "P0",
+      "kind": "function-contract",
+      "package": "@deepseek-ai/dsh-tools",
+      "evidenceFile": "packages/core/tools/src/entries.ts",
+      "member": "assertToolDefinition",
+      "bodyPatterns": [
+        "typeof\\s+output\\.render\\s*!==\\s*['\"]function['\"]",
+        "assertSupportedJsonSchema\\s*\\(\\s*output\\.schema\\s*\\)"
+      ],
+      "description": "assertToolDefinition strictly requires output.render function and supported output.schema."
+    },
+    {
+      "id": "tools.executionInput.arguments",
+      "level": "P0",
+      "kind": "interface-member",
+      "package": "@deepseek-ai/dsh-tools",
+      "evidenceFile": "packages/core/tools/src/contracts.ts",
+      "container": "ToolExecutionInput",
+      "member": "arguments",
+      "pattern": "readonly\\s+arguments\\s*:\\s*unknown\\b",
+      "description": "ToolExecutionInput exposes parsed tool arguments under `readonly arguments: unknown` (not `args`)."
+    },
+    {
+      "id": "actionCards.record.signature",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-action-cards",
+      "evidenceFile": "packages/interaction/action-cards/src/index.ts",
+      "container": "ActionCards",
+      "member": "record",
+      "aliases": ["record"],
+      "signaturePattern": "\\brecord\\s*\\(\\s*agent\\s*:\\s*Agent\\s*,\\s*decision\\s*:\\s*ActionCardDecision\\s*\\)",
+      "description": "ActionCards.record uses the exact 2-argument signature record(agent: Agent, decision: ActionCardDecision)."
+    },
+    {
+      "id": "actionCards.result.settled",
+      "level": "P0",
+      "kind": "source-pattern",
+      "package": "@deepseek-ai/dsh-action-cards",
+      "evidenceFile": "packages/interaction/action-cards/src/types.ts",
+      "member": "status:'settled'",
+      "pattern": "readonly\\s+status\\s*:\\s*'settled'\\s*;\\s*readonly\\s+decision\\s*:\\s*ActionCardDecision",
+      "description": "ActionCardResult uses status: 'settled' with decision (never 'applied')."
+    },
+    {
+      "id": "agents.list",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-agent",
+      "evidenceFile": "packages/core/agent/src/index.ts",
+      "container": "AgentRegistry",
+      "member": "list",
+      "aliases": ["list"],
+      "signaturePattern": "\\blist\\s*\\(\\s*\\)\\s*:\\s*Agent\\[\\]",
+      "description": "AgentRegistry.list(): Agent[] enumerates all live agents (no .values())."
+    },
+    {
+      "id": "agents.withoutInitiator",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-agent",
+      "evidenceFile": "packages/core/agent/src/index.ts",
+      "container": "AgentRegistry",
+      "member": "withoutInitiator",
+      "aliases": ["withoutInitiator"],
+      "signaturePattern": "\\bwithoutInitiator\\s*<\\s*T\\s*>\\s*\\(\\s*operation\\s*:\\s*\\(\\)\\s*=>\\s*T\\s*\\)\\s*:\\s*T",
+      "description": "AgentRegistry.withoutInitiator clears inherited initiator for background LLM work (lives on ctx.agents, not ctx.llm)."
+    },
+    {
+      "id": "session.event.workspaceRootChange",
+      "level": "P0",
+      "kind": "source-pattern",
+      "package": "@deepseek-ai/dsh-working-directory",
+      "evidenceFile": "packages/session/working-directory/src/index.ts",
+      "member": "workspace-root/change",
+      "pattern": "'workspace-root/change'\\s*:",
+      "description": "WorkingDirectoryService records session cwd transitions as 'workspace-root/change'."
+    },
+    {
+      "id": "timeline.event.pluginPrefix",
+      "level": "P0",
+      "kind": "source-pattern",
+      "package": "@deepseek-ai/dsh-timeline",
+      "evidenceFile": "packages/experimental/timeline/src/projection.ts",
+      "member": "plugin:timeline/",
+      "pattern": "'plugin:timeline/'",
+      "description": "Timeline projection records plugin-namespaced events with prefix 'plugin:timeline/'."
     }
   ]
 }

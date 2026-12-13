@@ -74,9 +74,9 @@ class PanelErrorBoundary extends Component<BoundaryProps, BoundaryState> {
             padding: 16,
             margin: 12,
             borderRadius: 10,
-            border: "1px solid #fecaca",
-            background: "#fef2f2",
-            color: "#b42318",
+            border: "1px solid rgba(220, 38, 38, 0.42)",
+            background: "rgba(220, 38, 38, 0.12)",
+            color: "inherit",
             fontSize: 13,
           }}
         >
@@ -164,7 +164,6 @@ export function apply(ctx: ClientContext): void {
         id: "superfish-context",
         order: 40,
         label: () => "SuperFish 上下文",
-        inject: (sessionId: string) => ({ sessionId }),
       },
       wrap("SuperFish 会话上下文", SuperfishSessionPanelSection),
     ),
@@ -177,7 +176,6 @@ export function apply(ctx: ClientContext): void {
         name: "conversation.chat.assistant-actions",
         id: "superfish-case-tag",
         order: 30,
-        inject: (sessionId: string) => ({ sessionId }),
       },
       wrap("SuperFish 案例标注", SuperfishAssistantCaseTagger),
     ),

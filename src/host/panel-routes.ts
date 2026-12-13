@@ -3,15 +3,19 @@
  *
  * Security & contract invariants:
  *  - Strictly rejects `.` / `..` / `%2e` / `%2f` / `%5c` / `\` / null bytes BEFORE route dispatch.
- *  - Strict 1 MiB body size cap on JSON write endpoints.
- *  - Unified JSON envelope: `{ ok, data, error, meta: { ts, durationMs } }`.
- *  - Always sends `cache-control: no-store`.
+ *  - Owner authentication via DSH `peer?.principal?.kind === "owner"` (non-owner gets `403 OWNER_REQUIRED`
+ *    on high-risk write endpoints; offline local preview only allowed via explicit `allowUnauthenticatedLocalOwner`).
+ *  - Strict 1 MiB body size cap on JSON write endpoints: immediately pauses stream and replies `413`.
+ *  - Full 4-slot attribution (`recordedBy: "panel:http"`, `onBehalfOf: "human:owner"`) on write endpoints.
+ *  - Unified JSON envelope: `{ ok, data, error, meta: { ts, durationMs } }` + `cache-control: no-store`.
  *  - Accepts ONLY `EngineForPanel` (compile-time narrowed port).
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { EngineForPanel } from "../domain/engine.ts";
+import type { CallAttributionOptions, EngineForPanel } from "../domain/engine.ts";
+import type { ActorKind } from "../domain/executors-policy.ts";
 import { nowIso } from "../domain/ids.ts";
-import type { DomainResult } from "../domain/types.ts";
+import type { ProvenanceNodeKind } from "../domain/search-provenance.ts";
+import type { DomainResult, Effect } from "../domain/types.ts";
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
 import type { ExternalExecutorRunner } from "./external-executor-runner.ts";
 import type { QuestionRouterController } from "./question-waterfall.ts";
@@ -22,11 +26,25 @@ export const DEFAULT_PANEL_API_PREFIX = "/superfish/api";
 const MAX_JSON_BODY_BYTES = 1024 * 1024;
 const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
+export interface WebServerPeerLike {
+  readonly id?: string;
+  readonly principal?: {
+    readonly kind?: string;
+    readonly id?: string;
+  };
+}
+
+export type PanelRequestHandler = (
+  req: IncomingMessage,
+  res: ServerResponse,
+  peer?: WebServerPeerLike,
+) => Promise<void>;
+
 export interface WebServerLike {
   register(route: {
     kind: "exact" | "prefix";
     path: string;
-    handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
+    handler: (req: IncomingMessage, res: ServerResponse, peer?: WebServerPeerLike) => void | Promise<void>;
     auth?: "anonymous" | "required" | "deny";
   }): () => void;
 }
@@ -36,6 +54,22 @@ export interface ApiEnvelope<T = unknown> {
   readonly data: T | null;
   readonly error: { readonly code: string; readonly message: string } | null;
   readonly meta: { readonly ts: string; readonly durationMs: number };
+}
+
+/**
+ * Verifies whether the HTTP request comes from a verified human owner.
+ * When DSH supplies `peer`, ONLY `peer.principal?.kind === "owner"` is accepted.
+ * When `peer` is absent (e.g., offline `preview-server`), access requires explicit
+ * `allowLocalUnauthenticatedOwner === true`.
+ */
+export function isVerifiedHumanOwner(
+  peer: WebServerPeerLike | undefined,
+  allowLocalUnauthenticatedOwner: boolean = false,
+): boolean {
+  if (peer !== undefined) {
+    return peer.principal?.kind === "owner";
+  }
+  return allowLocalUnauthenticatedOwner === true;
 }
 
 export function parseSafeSubpath(rawUrl: string, prefix: string): {
@@ -104,6 +138,15 @@ async function readJsonBody(req: IncomingMessage): Promise<
     const chunks: Buffer[] = [];
     let total = 0;
     let settled = false;
+
+    const detach = (): void => {
+      if (typeof req.removeListener === "function") {
+        req.removeListener("data", onData);
+        req.removeListener("error", onError);
+        req.removeListener("end", onEnd);
+      }
+    };
+
     const finish = (
       val:
         | { readonly ok: true; readonly body: Record<string, unknown> }
@@ -111,27 +154,28 @@ async function readJsonBody(req: IncomingMessage): Promise<
     ): void => {
       if (settled) return;
       settled = true;
+      detach();
       resolve(val);
     };
 
-    if (typeof req.on !== "function") {
-      finish({ ok: true, body: {} });
-      return;
-    }
-
-    req.on("data", (chunk: Buffer | string) => {
+    const onData = (chunk: Buffer | string): void => {
+      if (settled) return;
       const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
       total += buf.length;
       if (total > MAX_JSON_BODY_BYTES) {
+        if (typeof req.pause === "function") req.pause();
         finish({ ok: false, status: 413, code: "BODY_TOO_LARGE", message: "JSON body exceeds 1 MiB limit" });
         return;
       }
       chunks.push(buf);
-    });
-    req.on("error", (err: Error) => {
+    };
+
+    const onError = (err: Error): void => {
       finish({ ok: false, status: 400, code: "BODY_READ_ERROR", message: err.message });
-    });
-    req.on("end", () => {
+    };
+
+    const onEnd = (): void => {
+      if (settled) return;
       if (total === 0) {
         finish({ ok: true, body: {} });
         return;
@@ -146,7 +190,16 @@ async function readJsonBody(req: IncomingMessage): Promise<
       } catch {
         finish({ ok: false, status: 400, code: "INVALID_JSON", message: "Malformed JSON payload" });
       }
-    });
+    };
+
+    if (typeof req.on !== "function") {
+      finish({ ok: true, body: {} });
+      return;
+    }
+
+    req.on("data", onData);
+    req.on("error", onError);
+    req.on("end", onEnd);
   });
 }
 
@@ -160,12 +213,38 @@ function sendJson(res: ServerResponse, statusCode: number, body: ApiEnvelope): v
   res.end(payload);
 }
 
-function actorFromBody(body: Record<string, unknown>): string {
-  const raw = typeof body.actor === "string" && body.actor.trim().length > 0 ? body.actor.trim() : "owner";
-  return raw.slice(0, 64);
+function actorFromBody(body: Record<string, unknown>, isOwner: boolean): string {
+  const raw = typeof body.actor === "string" && body.actor.trim().length > 0 ? body.actor.trim() : "";
+  if (raw.length > 0) {
+    const clean = raw.slice(0, 64);
+    if (!isOwner && /^human:/i.test(clean)) {
+      return `viewer:${clean.replace(/^human:/i, "") || "guest"}`;
+    }
+    return clean;
+  }
+  return isOwner ? "owner" : "viewer";
 }
 
-export function createPanelRequestHandler(deps: {
+function panelAttribution(
+  isOwner: boolean,
+  actorId: string,
+  delegationRef: string | null = null,
+): CallAttributionOptions {
+  const actorKind: ActorKind = isOwner ? "human" : "panel";
+  return {
+    actorKind,
+    humanApprovalVerified: isOwner,
+    attribution: {
+      actorKind,
+      actorId,
+      onBehalfOf: isOwner ? "human:owner" : null,
+      recordedBy: "panel:http",
+      delegationRef,
+    },
+  };
+}
+
+export interface PanelRouteDeps {
   readonly prefix: string;
   readonly engine: EngineForPanel;
   readonly ctx: HostContextLike;
@@ -173,11 +252,18 @@ export function createPanelRequestHandler(deps: {
   readonly triggerWorkerTick?: () => Promise<unknown>;
   readonly executorRunner?: ExternalExecutorRunner;
   readonly questionRouter?: QuestionRouterController;
-}): (req: IncomingMessage, res: ServerResponse) => Promise<void> {
-  return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+  readonly allowUnauthenticatedLocalOwner?: boolean;
+}
+
+export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHandler {
+  const allowLocalOwner = deps.allowUnauthenticatedLocalOwner === true;
+  let inFlightVerifyChainDoctor: Promise<ReturnType<EngineForPanel["runDoctor"]>> | null = null;
+
+  return async (req: IncomingMessage, res: ServerResponse, peer?: WebServerPeerLike): Promise<void> => {
     const started = Date.now();
     const method = (req.method ?? "GET").toUpperCase();
     const parsed = parseSafeSubpath(req.url ?? "", deps.prefix);
+    const isOwner = isVerifiedHumanOwner(peer, allowLocalOwner);
 
     const envelope = <T>(
       ok: boolean,
@@ -190,9 +276,25 @@ export function createPanelRequestHandler(deps: {
       meta: { ts: nowIso(), durationMs: Math.max(0, Date.now() - started) },
     });
 
+    const denyOwnerRequired = (): void => {
+      sendJson(
+        res,
+        403,
+        envelope(false, null, {
+          code: "OWNER_REQUIRED",
+          message: "该接口仅限宿主所有者（owner）访问与操作",
+        }),
+      );
+    };
+
     const respondDomain = async <T>(result: DomainResult<T>, okStatus = 200): Promise<void> => {
       if (!result.ok) {
-        const codeStatus = result.code.endsWith("NOT_FOUND") ? 404 : 400;
+        const codeStatus =
+          result.code.endsWith("NOT_FOUND")
+            ? 404
+            : result.code === "POLICY_DENIED" || result.code === "HUMAN_GATE_REQUIRED" || result.code === "HUMAN_GATE_VIOLATION"
+              ? 403
+              : 400;
         sendJson(res, codeStatus, envelope(false, null, { code: result.code, message: result.message }));
         return;
       }
@@ -240,6 +342,13 @@ export function createPanelRequestHandler(deps: {
         return;
       }
 
+      // Defense-in-depth: whenever DSH provides an authenticated `peer`, non-owner principals
+      // are denied on ALL read (GET) and write endpoints except `/health`.
+      if (peer !== undefined && !isOwner) {
+        denyOwnerRequired();
+        return;
+      }
+
       if (method === "GET" && parsed.subpath === "/overview") {
         await respondDomain(deps.engine.getOverview());
         return;
@@ -247,7 +356,21 @@ export function createPanelRequestHandler(deps: {
 
       if (method === "GET" && parsed.subpath === "/doctor") {
         const verifyChain = sp.get("verifyChain") === "1";
-        await respondDomain(deps.engine.runDoctor({ verifyEventChain: verifyChain }));
+        if (verifyChain) {
+          // Yield to event loop before full event hash-chain scan and coalesce concurrent scans
+          if (!inFlightVerifyChainDoctor) {
+            inFlightVerifyChainDoctor = new Promise<ReturnType<EngineForPanel["runDoctor"]>>((resolve) => {
+              setImmediate(() => {
+                resolve(deps.engine.runDoctor({ verifyEventChain: true }));
+              });
+            }).finally(() => {
+              inFlightVerifyChainDoctor = null;
+            });
+          }
+          await respondDomain(await inFlightVerifyChainDoctor);
+          return;
+        }
+        await respondDomain(deps.engine.runDoctor({ verifyEventChain: false }));
         return;
       }
 
@@ -274,6 +397,7 @@ export function createPanelRequestHandler(deps: {
           sendJson(res, 400, envelope(false, null, { code: "INVALID_TYPE", message: "Invalid project type" }));
           return;
         }
+        const actor = actorFromBody(b, isOwner);
         await respondDomain(
           deps.engine.createProject(
             {
@@ -284,7 +408,8 @@ export function createPanelRequestHandler(deps: {
               rootPath: typeof b.rootPath === "string" ? b.rootPath : null,
               defaultBotId: typeof b.defaultBotId === "string" && b.defaultBotId.trim() ? b.defaultBotId.trim() : null,
             },
-            actorFromBody(b),
+            actor,
+            panelAttribution(isOwner, actor),
           ),
           201,
         );
@@ -297,13 +422,20 @@ export function createPanelRequestHandler(deps: {
       }
 
       if (method === "PATCH" && seg.length === 3 && seg[0] === "projects" && seg[2] === "root" && SAFE_ID_RE.test(seg[1]!)) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
           return;
         }
+        const actor = actorFromBody(bodyRes.body, isOwner);
         const rootPath = bodyRes.body.rootPath === null ? null : String(bodyRes.body.rootPath ?? "");
-        await respondDomain(deps.engine.bindProjectRoot(seg[1]!, rootPath, actorFromBody(bodyRes.body)));
+        await respondDomain(
+          deps.engine.bindProjectRoot(seg[1]!, rootPath, actor, panelAttribution(isOwner, actor)),
+        );
         return;
       }
 
@@ -314,17 +446,29 @@ export function createPanelRequestHandler(deps: {
           return;
         }
         const b = bodyRes.body;
-        const actorKind = ["human", "bot", "worker", "panel"].includes(String(b.actorKind))
+        const requestedKind = ["human", "bot", "worker", "panel"].includes(String(b.actorKind))
           ? (String(b.actorKind) as "human" | "bot" | "worker" | "panel")
-          : "human";
+          : (isOwner ? "human" : "panel");
+        if (requestedKind === "human" && !isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const actor = actorFromBody(b, isOwner);
         await respondDomain(
           deps.engine.addProjectRoot({
             projectKey: seg[1]!,
             path: String(b.path ?? ""),
             label: typeof b.label === "string" ? b.label : undefined,
             streamId: typeof b.streamId === "string" && b.streamId.trim() ? b.streamId.trim() : null,
-            actorKind,
-            actorId: actorFromBody(b),
+            actorKind: requestedKind,
+            actorId: actor,
+            attribution: {
+              actorKind: requestedKind,
+              actorId: actor,
+              onBehalfOf: requestedKind === "human" ? "human:owner" : null,
+              recordedBy: "panel:http",
+              delegationRef: null,
+            },
           }),
           201,
         );
@@ -339,7 +483,13 @@ export function createPanelRequestHandler(deps: {
         && SAFE_ID_RE.test(seg[1]!)
         && SAFE_ID_RE.test(seg[3]!)
       ) {
-        await respondDomain(deps.engine.removeProjectRoot(seg[1]!, seg[3]!, "owner"));
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        await respondDomain(
+          deps.engine.removeProjectRoot(seg[1]!, seg[3]!, "owner", panelAttribution(isOwner, "owner")),
+        );
         return;
       }
 
@@ -350,6 +500,8 @@ export function createPanelRequestHandler(deps: {
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
+        const attr = panelAttribution(isOwner, actor);
         await respondDomain(
           deps.engine.createStream({
             projectKey: seg[1]!,
@@ -357,7 +509,9 @@ export function createPanelRequestHandler(deps: {
             description: typeof b.description === "string" ? b.description : undefined,
             leaderBotId: typeof b.leaderBotId === "string" && b.leaderBotId.trim() ? b.leaderBotId.trim() : null,
             weight: typeof b.weight === "number" ? b.weight : undefined,
-            actorId: actorFromBody(b),
+            actorKind: attr.actorKind,
+            actorId: actor,
+            attribution: attr.attribution,
           }),
           201,
         );
@@ -379,21 +533,34 @@ export function createPanelRequestHandler(deps: {
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
         const leaderBotId = typeof b.leaderBotId === "string" && b.leaderBotId.trim() ? b.leaderBotId.trim() : null;
         const leaderSessionUid = typeof b.leaderSessionUid === "string" && b.leaderSessionUid.trim() ? b.leaderSessionUid.trim() : undefined;
         await respondDomain(
-          deps.engine.updateStreamLeader(seg[1]!, seg[3]!, leaderBotId, actorFromBody(b), leaderSessionUid),
+          deps.engine.updateStreamLeader(
+            seg[1]!,
+            seg[3]!,
+            leaderBotId,
+            actor,
+            leaderSessionUid,
+            panelAttribution(isOwner, actor),
+          ),
         );
         return;
       }
 
       if (method === "PATCH" && seg.length === 3 && seg[0] === "projects" && seg[2] === "governance" && SAFE_ID_RE.test(seg[1]!)) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
         await respondDomain(
           deps.engine.setProjectGovernance(
             seg[1]!,
@@ -405,7 +572,8 @@ export function createPanelRequestHandler(deps: {
                 ? { leaderQuestionIntercept: b.leaderQuestionIntercept }
                 : {}),
             },
-            actorFromBody(b),
+            actor,
+            panelAttribution(isOwner, actor),
           ),
         );
         return;
@@ -418,6 +586,8 @@ export function createPanelRequestHandler(deps: {
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
+        const attr = panelAttribution(isOwner, actor);
         const st = ["pending", "in_progress", "at_risk", "achieved"].includes(String(b.status))
           ? (String(b.status) as "pending" | "in_progress" | "at_risk" | "achieved")
           : "pending";
@@ -431,7 +601,9 @@ export function createPanelRequestHandler(deps: {
             status: st,
             ownerBotId: typeof b.ownerBotId === "string" && b.ownerBotId.trim() ? b.ownerBotId.trim() : null,
             progressPct: typeof b.progressPct === "number" ? b.progressPct : undefined,
-            actorId: actorFromBody(b),
+            actorKind: attr.actorKind,
+            actorId: actor,
+            attribution: attr.attribution,
           }),
           201,
         );
@@ -475,22 +647,38 @@ export function createPanelRequestHandler(deps: {
         const answers = rawAnswers
           .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === "object"))
           .map((a) => ({
-            id: String(a.id ?? "q1"),
+            id: typeof a.id === "string" ? a.id : "",
             selected: Array.isArray(a.selected) ? a.selected.map(String) : [],
             ...(typeof a.custom === "string" ? { custom: a.custom } : {}),
           }));
-        const actorKind = ["human", "bot", "worker", "panel"].includes(String(b.actorKind))
+        const requestedKind = ["human", "bot", "worker", "panel"].includes(String(b.actorKind))
           ? (String(b.actorKind) as "human" | "bot" | "worker" | "panel")
-          : "human";
+          : (isOwner ? "human" : "panel");
+        if (requestedKind === "human" && !isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const actor = actorFromBody(b, isOwner);
+        const attribution = {
+          actorKind: requestedKind,
+          actorId: actor,
+          onBehalfOf: requestedKind === "human" ? "human:owner" : null,
+          recordedBy: "panel:http",
+          delegationRef: null,
+        };
         if (deps.questionRouter) {
           const out = deps.questionRouter.answerTicket({
             ticketId: seg[1]!,
             answers,
-            actorKind,
-            actorId: actorFromBody(b),
+            actorKind: requestedKind,
+            actorId: actor,
+            recordedBy: "panel:http",
+            onBehalfOf: requestedKind === "human" ? "human:owner" : null,
+            attribution,
           });
           if (!out.ok) {
-            sendJson(res, 400, envelope(false, null, { code: out.code, message: out.message }));
+            const st = out.code === "HUMAN_GATE_REQUIRED" || out.code === "HUMAN_GATE_VIOLATION" ? 403 : 400;
+            sendJson(res, st, envelope(false, null, { code: out.code, message: out.message }));
             return;
           }
           sendJson(res, 200, envelope(true, out, null));
@@ -501,8 +689,9 @@ export function createPanelRequestHandler(deps: {
             ticketId: seg[1]!,
             status: "answered",
             answers,
-            handledByKind: actorKind,
-            handledById: actorFromBody(b),
+            handledByKind: requestedKind,
+            handledById: actor,
+            attribution,
           }),
         );
         return;
@@ -522,7 +711,7 @@ export function createPanelRequestHandler(deps: {
             leaderContext: String(b.leaderContext ?? ""),
             recommendation: typeof b.recommendation === "string" ? b.recommendation : undefined,
             actorKind: typeof b.actorKind === "string" ? b.actorKind : "bot",
-            actorId: actorFromBody(b),
+            actorId: actorFromBody(b, isOwner),
           }),
         );
         return;
@@ -535,8 +724,15 @@ export function createPanelRequestHandler(deps: {
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
         await respondDomain(
-          deps.engine.saveProjectGoal(seg[1]!, String(b.title ?? ""), String(b.content ?? ""), actorFromBody(b)),
+          deps.engine.saveProjectGoal(
+            seg[1]!,
+            String(b.title ?? ""),
+            String(b.content ?? ""),
+            actor,
+            panelAttribution(isOwner, actor),
+          ),
           201,
         );
         return;
@@ -557,8 +753,9 @@ export function createPanelRequestHandler(deps: {
           return;
         }
         const weight = Number(bodyRes.body.weight);
+        const actor = actorFromBody(bodyRes.body, isOwner);
         await respondDomain(
-          deps.engine.updateStreamWeight(seg[1]!, seg[3]!, weight, actorFromBody(bodyRes.body)),
+          deps.engine.updateStreamWeight(seg[1]!, seg[3]!, weight, actor, panelAttribution(isOwner, actor)),
         );
         return;
       }
@@ -584,12 +781,14 @@ export function createPanelRequestHandler(deps: {
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
         await respondDomain(
           deps.engine.claimSessionToProject(
             seg[1]!,
             String(b.projectId ?? ""),
             typeof b.streamId === "string" ? b.streamId : null,
-            actorFromBody(b),
+            actor,
+            panelAttribution(isOwner, actor),
           ),
         );
         return;
@@ -602,7 +801,10 @@ export function createPanelRequestHandler(deps: {
           return;
         }
         const b = bodyRes.body;
-        await respondDomain(deps.engine.switchSessionBot(seg[1]!, String(b.botId ?? ""), actorFromBody(b)));
+        const actor = actorFromBody(b, isOwner);
+        await respondDomain(
+          deps.engine.switchSessionBot(seg[1]!, String(b.botId ?? ""), actor, panelAttribution(isOwner, actor)),
+        );
         return;
       }
 
@@ -624,12 +826,14 @@ export function createPanelRequestHandler(deps: {
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
         await respondDomain(
           deps.engine.createRoom(
             typeof b.projectId === "string" && b.projectId.length > 0 ? b.projectId : null,
             String(b.name ?? ""),
             String(b.topic ?? ""),
-            actorFromBody(b),
+            actor,
+            panelAttribution(isOwner, actor),
           ),
           201,
         );
@@ -658,7 +862,7 @@ export function createPanelRequestHandler(deps: {
             roomId: seg[1]!,
             sessionUid: typeof b.sessionUid === "string" ? b.sessionUid : null,
             botId: typeof b.botId === "string" ? b.botId : null,
-            actor: actorFromBody(b),
+            actor: actorFromBody(b, isOwner),
             kind: validKind,
             body: String(b.body ?? ""),
             refs: Array.isArray(b.refs) ? b.refs.map(String) : [],
@@ -681,6 +885,7 @@ export function createPanelRequestHandler(deps: {
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
         await respondDomain(
           deps.engine.createBot(
             {
@@ -693,7 +898,8 @@ export function createPanelRequestHandler(deps: {
               avoidText: typeof b.avoidText === "string" ? b.avoidText : "",
               promptContent: typeof b.promptContent === "string" ? b.promptContent : undefined,
             },
-            actorFromBody(b),
+            actor,
+            panelAttribution(isOwner, actor),
           ),
           201,
         );
@@ -712,6 +918,7 @@ export function createPanelRequestHandler(deps: {
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
         await respondDomain(
           deps.engine.updateBotVersion(
             seg[1]!,
@@ -722,29 +929,55 @@ export function createPanelRequestHandler(deps: {
               promptContent: typeof b.promptContent === "string" ? b.promptContent : undefined,
               personaRef: typeof b.personaRef === "string" ? b.personaRef : undefined,
             },
-            actorFromBody(b),
+            actor,
+            panelAttribution(isOwner, actor),
           ),
         );
         return;
       }
 
-      if (method === "POST" && seg.length === 3 && seg[0] === "bots" && seg[2] === "freeze-avoid" && SAFE_ID_RE.test(seg[1]!)) {
+      // Support both `/bots/:id/freeze-avoid` (client route) and `/bots/:id/avoid/freeze` (canonical REST)
+      if (
+        method === "POST"
+        && seg[0] === "bots"
+        && SAFE_ID_RE.test(seg[1] ?? "")
+        && ((seg.length === 3 && seg[2] === "freeze-avoid")
+          || (seg.length === 4 && seg[2] === "avoid" && seg[3] === "freeze"))
+      ) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
           return;
         }
-        await respondDomain(deps.engine.freezeAvoid(seg[1]!, actorFromBody(bodyRes.body)));
+        const actor = actorFromBody(bodyRes.body, isOwner);
+        await respondDomain(
+          deps.engine.freezeAvoid(
+            seg[1]!,
+            actor,
+            panelAttribution(isOwner, actor, "human_gate:bot.avoid.freeze"),
+          ),
+        );
         return;
       }
 
       if (method === "POST" && seg.length === 3 && seg[0] === "bots" && seg[2] === "flagship" && SAFE_ID_RE.test(seg[1]!)) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
           return;
         }
-        await respondDomain(deps.engine.setFlagshipBot(seg[1]!, actorFromBody(bodyRes.body)));
+        const actor = actorFromBody(bodyRes.body, isOwner);
+        await respondDomain(
+          deps.engine.setFlagshipBot(seg[1]!, actor, panelAttribution(isOwner, actor)),
+        );
         return;
       }
 
@@ -762,25 +995,34 @@ export function createPanelRequestHandler(deps: {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
           return;
         }
+        const actor = actorFromBody(bodyRes.body, isOwner);
+        const attr = panelAttribution(isOwner, actor);
         if (method === "POST") {
           await respondDomain(
-            deps.engine.mountBotFunction(seg[1]!, seg[3]!, String(bodyRes.body.note ?? ""), actorFromBody(bodyRes.body)),
+            deps.engine.mountBotFunction(seg[1]!, seg[3]!, String(bodyRes.body.note ?? ""), actor, attr),
           );
         } else {
-          await respondDomain(deps.engine.unmountBotFunction(seg[1]!, seg[3]!, actorFromBody(bodyRes.body)));
+          await respondDomain(deps.engine.unmountBotFunction(seg[1]!, seg[3]!, actor, attr));
         }
         return;
       }
 
       if (method === "POST" && seg.length === 4 && seg[0] === "bots" && seg[2] === "writer" && SAFE_ID_RE.test(seg[1]!)) {
+        if ((seg[3] === "takeover" || seg[3] === "transfer") && !isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
         if (seg[3] === "acquire") {
-          await respondDomain(deps.engine.acquireBotWriter(seg[1]!, String(b.sessionUid ?? ""), typeof b.ttlMs === "number" ? b.ttlMs : undefined));
+          await respondDomain(
+            deps.engine.acquireBotWriter(seg[1]!, String(b.sessionUid ?? ""), typeof b.ttlMs === "number" ? b.ttlMs : undefined),
+          );
           return;
         }
         if (seg[3] === "transfer") {
@@ -790,7 +1032,8 @@ export function createPanelRequestHandler(deps: {
               String(b.fromSessionUid ?? ""),
               String(b.toSessionUid ?? ""),
               String(b.reason ?? ""),
-              actorFromBody(b),
+              actor,
+              panelAttribution(isOwner, actor),
             ),
           );
           return;
@@ -801,8 +1044,9 @@ export function createPanelRequestHandler(deps: {
               seg[1]!,
               String(b.toSessionUid ?? ""),
               String(b.reason ?? ""),
-              actorFromBody(b),
+              actor,
               b.force === true,
+              panelAttribution(isOwner, actor, "human_gate:bot.writer.takeover"),
             ),
           );
           return;
@@ -829,6 +1073,11 @@ export function createPanelRequestHandler(deps: {
         const lvl = b.level === "L1" || b.level === "L2" || b.level === "L3" ? b.level : "L2";
         const st =
           b.status === "draft" || b.status === "review" || b.status === "published" ? b.status : "draft";
+        if (st === "published" && !isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const actor = actorFromBody(b, isOwner);
         await respondDomain(
           deps.engine.createFunction(
             {
@@ -841,7 +1090,8 @@ export function createPanelRequestHandler(deps: {
               doesNotCover: Array.isArray(b.doesNotCover) ? b.doesNotCover.map(String) : [],
               body: typeof b.body === "string" ? b.body : undefined,
             },
-            actorFromBody(b),
+            actor,
+            panelAttribution(isOwner, actor, st === "published" ? "human_gate:function.publish" : null),
           ),
           201,
         );
@@ -855,8 +1105,19 @@ export function createPanelRequestHandler(deps: {
           return;
         }
         const b = bodyRes.body;
+        const publish = b.publish === true;
+        if (publish && !isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const actor = actorFromBody(b, isOwner);
         await respondDomain(
-          deps.engine.importFunctionPackage(String(b.raw ?? ""), actorFromBody(b), b.publish === true),
+          deps.engine.importFunctionPackage(
+            String(b.raw ?? ""),
+            actor,
+            publish,
+            panelAttribution(isOwner, actor, publish ? "human_gate:function.publish" : null),
+          ),
           201,
         );
         return;
@@ -872,7 +1133,18 @@ export function createPanelRequestHandler(deps: {
         return;
       }
 
-      if (method === "PATCH" && seg.length === 3 && seg[0] === "functions" && seg[2] === "status" && SAFE_ID_RE.test(seg[1]!)) {
+      // Support both `PATCH` and `POST` on `/functions/:id/status` (owner-gated!)
+      if (
+        (method === "PATCH" || method === "POST")
+        && seg.length === 3
+        && seg[0] === "functions"
+        && seg[2] === "status"
+        && SAFE_ID_RE.test(seg[1]!)
+      ) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
@@ -884,12 +1156,14 @@ export function createPanelRequestHandler(deps: {
           sendJson(res, 400, envelope(false, null, { code: "INVALID_STATUS", message: `Invalid function status: ${st}` }));
           return;
         }
+        const actor = actorFromBody(b, isOwner);
         await respondDomain(
           deps.engine.setFunctionStatus(
             seg[1]!,
             st as "draft" | "review" | "published" | "blocked" | "deprecated" | "retired",
-            actorFromBody(b),
+            actor,
             typeof b.reason === "string" ? b.reason : undefined,
+            panelAttribution(isOwner, actor, st === "published" ? "human_gate:function.publish" : null),
           ),
         );
         return;
@@ -902,6 +1176,7 @@ export function createPanelRequestHandler(deps: {
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
         const kind = ["golden", "negative", "calibration", "regression"].includes(String(b.kind))
           ? (String(b.kind) as "golden" | "negative" | "calibration" | "regression")
           : "golden";
@@ -919,7 +1194,8 @@ export function createPanelRequestHandler(deps: {
               expectedBehavior: String(b.expectedBehavior ?? ""),
               avoidBehavior: typeof b.avoidBehavior === "string" ? b.avoidBehavior : "",
             },
-            actorFromBody(b),
+            actor,
+            panelAttribution(isOwner, actor),
           ),
           201,
         );
@@ -964,17 +1240,23 @@ export function createPanelRequestHandler(deps: {
       }
 
       if (method === "GET" && seg.length === 3 && seg[0] === "provenance" && SAFE_ID_RE.test(seg[2]!)) {
-        const validKinds = ["memory", "vault_doc", "corpus_segment", "event", "doc", "function", "session", "project", "bot"];
-        if (!validKinds.includes(seg[1]!)) {
+        const validKinds: readonly ProvenanceNodeKind[] = [
+          "memory",
+          "vault_doc",
+          "corpus_segment",
+          "event",
+          "doc",
+          "function",
+          "session",
+          "project",
+          "bot",
+          "admission",
+        ];
+        if (!validKinds.includes(seg[1]! as ProvenanceNodeKind)) {
           sendJson(res, 400, envelope(false, null, { code: "INVALID_PROVENANCE_KIND", message: `Unsupported kind: ${seg[1]}` }));
           return;
         }
-        await respondDomain(
-          deps.engine.resolveProvenance2Hop(
-            seg[1]! as "memory" | "vault_doc" | "corpus_segment" | "event" | "doc" | "function" | "session" | "project" | "bot",
-            seg[2]!,
-          ),
-        );
+        await respondDomain(deps.engine.resolveProvenance2Hop(seg[1]! as ProvenanceNodeKind, seg[2]!));
         return;
       }
 
@@ -998,6 +1280,7 @@ export function createPanelRequestHandler(deps: {
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
         const scopeKind = ["project", "role", "bot", "session"].includes(String(b.scopeKind))
           ? (String(b.scopeKind) as "project" | "role" | "bot" | "session")
           : "project";
@@ -1013,9 +1296,9 @@ export function createPanelRequestHandler(deps: {
             body: String(b.body ?? ""),
             tags: Array.isArray(b.tags) ? b.tags.map(String) : [],
             aiVisible: b.aiVisible !== false,
-            createdByKind: "human",
-            createdById: actorFromBody(b),
-            origin: "human",
+            createdByKind: isOwner ? "human" : "worker",
+            createdById: actor,
+            origin: isOwner ? "human" : "import",
           }),
           201,
         );
@@ -1028,8 +1311,9 @@ export function createPanelRequestHandler(deps: {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
           return;
         }
+        const actor = actorFromBody(bodyRes.body, isOwner);
         await respondDomain(
-          deps.engine.setMemoryAiVisible(seg[1]!, bodyRes.body.aiVisible === true, actorFromBody(bodyRes.body)),
+          deps.engine.setMemoryAiVisible(seg[1]!, bodyRes.body.aiVisible === true, actor, panelAttribution(isOwner, actor)),
         );
         return;
       }
@@ -1064,8 +1348,9 @@ export function createPanelRequestHandler(deps: {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
           return;
         }
+        const actor = actorFromBody(bodyRes.body, isOwner);
         await respondDomain(
-          deps.engine.setVaultDocAiVisible(seg[2]!, bodyRes.body.aiVisible === true, actorFromBody(bodyRes.body)),
+          deps.engine.setVaultDocAiVisible(seg[2]!, bodyRes.body.aiVisible === true, actor, panelAttribution(isOwner, actor)),
         );
         return;
       }
@@ -1087,6 +1372,8 @@ export function createPanelRequestHandler(deps: {
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
+        const attr = panelAttribution(isOwner, actor);
         const sourceKind = ["feishu", "markdown", "folder", "ai_ingest"].includes(String(b.sourceKind))
           ? (String(b.sourceKind) as "feishu" | "markdown" | "folder" | "ai_ingest")
           : "feishu";
@@ -1104,7 +1391,9 @@ export function createPanelRequestHandler(deps: {
             sourceKind,
             sourceLabel: String(b.sourceLabel ?? "批量录入"),
             files,
-            actorId: actorFromBody(b),
+            actorKind: attr.actorKind,
+            actorId: actor,
+            attribution: attr.attribution,
           }),
           201,
         );
@@ -1119,16 +1408,22 @@ export function createPanelRequestHandler(deps: {
         && seg[3] === "rollback"
         && SAFE_ID_RE.test(seg[2]!)
       ) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
           return;
         }
+        const actor = actorFromBody(bodyRes.body, isOwner);
         await respondDomain(
           deps.engine.rollbackImportBatch(
             seg[2]!,
             String(bodyRes.body.reason ?? "owner_rollback"),
-            actorFromBody(bodyRes.body),
+            actor,
+            panelAttribution(isOwner, actor),
           ),
         );
         return;
@@ -1186,13 +1481,23 @@ export function createPanelRequestHandler(deps: {
         const kind = ["rule", "lesson", "procedure", "preference"].includes(String(b.kind))
           ? (String(b.kind) as "rule" | "lesson" | "procedure" | "preference")
           : "lesson";
+        const actor = actorFromBody(b, isOwner);
+        const rawProposedBy = typeof b.proposedBy === "string" && b.proposedBy.trim().length > 0 ? b.proposedBy.trim() : "";
+        // NEVER trust client-supplied `"human:..."` prefix to escalate proposerKind!
+        const safeProposedBy = isOwner
+          ? (rawProposedBy || `human:${actor}`)
+          : (rawProposedBy && !/^human:/i.test(rawProposedBy)
+              ? rawProposedBy
+              : `panel:${actor.replace(/^human:/i, "")}`);
         await respondDomain(
           deps.engine.proposeEvolutionItem({
             scopeId: String(b.scopeId ?? "general"),
             kind,
             title: String(b.title ?? ""),
             body: String(b.body ?? ""),
-            proposedBy: typeof b.proposedBy === "string" ? b.proposedBy : `human:${actorFromBody(b)}`,
+            proposedBy: safeProposedBy,
+            proposerKind: isOwner ? "human" : "panel",
+            attribution: panelAttribution(isOwner, actor).attribution,
             autoPreflight: b.autoPreflight !== false,
           }),
           201,
@@ -1207,6 +1512,10 @@ export function createPanelRequestHandler(deps: {
         && seg[1] === "proposals"
         && SAFE_ID_RE.test(seg[2]!)
       ) {
+        if ((seg[3] === "adopt" || seg[3] === "reject" || seg[3] === "snooze") && !isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
@@ -1214,6 +1523,8 @@ export function createPanelRequestHandler(deps: {
         }
         const b = bodyRes.body;
         const proposalId = seg[2]!;
+        const actor = actorFromBody(b, isOwner);
+        const attr = panelAttribution(isOwner, actor);
         if (seg[3] === "preflight") {
           await respondDomain(deps.engine.preflightEvolutionProposal(proposalId));
           return;
@@ -1225,7 +1536,9 @@ export function createPanelRequestHandler(deps: {
               editedTitle: typeof b.title === "string" ? b.title : undefined,
               editedBody: typeof b.body === "string" ? b.body : undefined,
               note: typeof b.note === "string" ? b.note : undefined,
-              actorId: actorFromBody(b),
+              actorKind: attr.actorKind,
+              actorId: actor,
+              attribution: attr.attribution,
             }),
           );
           return;
@@ -1235,7 +1548,9 @@ export function createPanelRequestHandler(deps: {
             deps.engine.rejectEvolutionProposal({
               proposalId,
               reason: String(b.reason ?? ""),
-              actorId: actorFromBody(b),
+              actorKind: attr.actorKind,
+              actorId: actor,
+              attribution: attr.attribution,
             }),
           );
           return;
@@ -1245,7 +1560,7 @@ export function createPanelRequestHandler(deps: {
             deps.engine.snoozeEvolutionProposal({
               proposalId,
               reason: typeof b.reason === "string" ? b.reason : undefined,
-              actorId: actorFromBody(b),
+              actorId: actor,
             }),
           );
           return;
@@ -1259,6 +1574,8 @@ export function createPanelRequestHandler(deps: {
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
+        const attr = panelAttribution(isOwner, actor);
         await respondDomain(
           deps.engine.recordConversationCaseTag({
             scopeId: String(b.scopeId ?? "general"),
@@ -1267,7 +1584,9 @@ export function createPanelRequestHandler(deps: {
             excerpt: String(b.excerpt ?? ""),
             note: typeof b.note === "string" ? b.note : undefined,
             sessionId: typeof b.sessionId === "string" ? b.sessionId : undefined,
-            actorId: actorFromBody(b),
+            actorKind: attr.actorKind,
+            actorId: actor,
+            attribution: attr.attribution,
           }),
           201,
         );
@@ -1305,18 +1624,26 @@ export function createPanelRequestHandler(deps: {
       }
 
       if (method === "POST" && seg.length === 3 && seg[0] === "approvals" && seg[2] === "decide" && SAFE_ID_RE.test(seg[1]!)) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
+        const attr = panelAttribution(isOwner, actor, `approval:${seg[1]!}`);
         await respondDomain(
           deps.engine.decideHighRiskApproval({
             approvalId: seg[1]!,
             decision: b.decision === "approved" ? "approved" : "rejected",
-            actorId: actorFromBody(b),
+            actorKind: attr.actorKind,
+            actorId: actor,
             note: typeof b.note === "string" ? b.note : undefined,
+            attribution: attr.attribution,
           }),
         );
         return;
@@ -1399,7 +1726,7 @@ export function createPanelRequestHandler(deps: {
             classifications,
             triageVerdicts,
             proposals,
-            actorId: actorFromBody(b),
+            actorId: actorFromBody(b, isOwner),
           }),
         );
         return;
@@ -1440,46 +1767,87 @@ export function createPanelRequestHandler(deps: {
       }
 
       if (method === "POST" && parsed.subpath === "/settings/prefs") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
           return;
         }
         const b = bodyRes.body;
-        const actor = actorFromBody(b);
+        const actor = actorFromBody(b, isOwner);
+        const attr = panelAttribution(isOwner, actor);
+        const collectedEffects: Effect[] = [];
+
         if (typeof b.quietMode === "boolean") {
-          deps.engine.updateSettings("quiet_mode", { enabled: b.quietMode }, actor);
+          const r = deps.engine.updateSettings("quiet_mode", { enabled: b.quietMode }, actor, attr);
+          if (!r.ok) {
+            await respondDomain(r);
+            return;
+          }
+          collectedEffects.push(...r.effects);
         }
         if (typeof b.autoAnswerQuestions === "boolean") {
-          deps.engine.updateSettings("auto_answer_questions", { enabled: b.autoAnswerQuestions }, actor);
+          const r = deps.engine.updateSettings("auto_answer_questions", { enabled: b.autoAnswerQuestions }, actor, attr);
+          if (!r.ok) {
+            await respondDomain(r);
+            return;
+          }
+          collectedEffects.push(...r.effects);
         }
         if (b.themeMode === "auto" || b.themeMode === "light" || b.themeMode === "dark") {
-          deps.engine.updateSettings("theme_mode", { mode: b.themeMode }, actor);
+          const r = deps.engine.updateSettings("theme_mode", { mode: b.themeMode }, actor, attr);
+          if (!r.ok) {
+            await respondDomain(r);
+            return;
+          }
+          collectedEffects.push(...r.effects);
+        }
+
+        if (collectedEffects.length > 0) {
+          await deps.outbox.flush(collectedEffects);
         }
         sendJson(res, 200, envelope(true, { saved: true }, null));
         return;
       }
 
       if (method === "POST" && parsed.subpath === "/settings/budget") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
         await respondDomain(
-          deps.engine.setBudgetLimit(String(b.scope ?? "global"), Number(b.limitUnits ?? 8), actorFromBody(b)),
+          deps.engine.setBudgetLimit(
+            String(b.scope ?? "global"),
+            Number(b.limitUnits ?? 8),
+            actor,
+            panelAttribution(isOwner, actor),
+          ),
         );
         return;
       }
 
       if (method === "POST" && parsed.subpath === "/settings/deciders") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
         await respondDomain(
           deps.engine.upsertDecider(
             {
@@ -1490,7 +1858,8 @@ export function createPanelRequestHandler(deps: {
               targetRef: String(b.targetRef ?? ""),
               enabled: b.enabled !== false,
             },
-            actorFromBody(b),
+            actor,
+            panelAttribution(isOwner, actor),
           ),
           201,
         );
@@ -1503,12 +1872,17 @@ export function createPanelRequestHandler(deps: {
       }
 
       if (method === "POST" && parsed.subpath === "/executors") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
         const kind = ["cli_codex", "cli_kimi", "cli_claude", "cli_custom", "channel_webhook"].includes(String(b.kind))
           ? (String(b.kind) as "cli_codex" | "cli_kimi" | "cli_claude" | "cli_custom" | "channel_webhook")
           : "cli_custom";
@@ -1531,7 +1905,8 @@ export function createPanelRequestHandler(deps: {
               enabled: b.enabled !== false,
               config: (b.config && typeof b.config === "object" ? b.config : {}) as Record<string, unknown>,
             },
-            actorFromBody(b),
+            actor,
+            panelAttribution(isOwner, actor),
           ),
           201,
         );
@@ -1549,6 +1924,10 @@ export function createPanelRequestHandler(deps: {
       }
 
       if (method === "POST" && seg.length === 3 && seg[0] === "executors" && seg[2] === "dispatch" && SAFE_ID_RE.test(seg[1]!)) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         if (!deps.executorRunner) {
           sendJson(res, 503, envelope(false, null, { code: "RUNNER_UNAVAILABLE", message: "Executor runner not attached" }));
           return;
@@ -1560,25 +1939,40 @@ export function createPanelRequestHandler(deps: {
         }
         const b = bodyRes.body;
         const actorKind = ["human", "principal", "citizen", "bot", "worker", "plugin", "panel"].includes(String(b.actorKind))
-          ? (String(b.actorKind) as "human" | "principal" | "citizen" | "bot" | "worker" | "plugin" | "panel")
+          ? (String(b.actorKind) as ActorKind)
           : "human";
+        const actor = actorFromBody(b, isOwner);
         const out = await deps.executorRunner.dispatch({
           executorId: seg[1]!,
           actorKind,
-          actorId: actorFromBody(b),
+          actorId: actor,
           cwd: typeof b.cwd === "string" ? b.cwd : undefined,
           extraArgs: Array.isArray(b.extraArgs) ? b.extraArgs.map(String) : undefined,
           dryRun: b.dryRun !== false,
           humanApprovalId: typeof b.humanApprovalId === "string" ? b.humanApprovalId : undefined,
           humanConfirmed: b.humanConfirmed === true,
+          verifiedHumanOwner: isOwner,
           summary: typeof b.summary === "string" ? b.summary : undefined,
+          attribution: {
+            actorKind,
+            actorId: actor,
+            onBehalfOf: isOwner ? "human:owner" : null,
+            recordedBy: "panel:http",
+            delegationRef: typeof b.humanApprovalId === "string" ? b.humanApprovalId : null,
+          },
         });
         sendJson(res, out.ok ? 200 : 403, envelope(out.ok, out, out.ok ? null : { code: out.code, message: out.message }));
         return;
       }
 
       if (method === "DELETE" && seg.length === 2 && seg[0] === "executors" && SAFE_ID_RE.test(seg[1]!)) {
-        await respondDomain(deps.engine.deleteExecutor(seg[1]!, "owner"));
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        await respondDomain(
+          deps.engine.deleteExecutor(seg[1]!, "owner", panelAttribution(isOwner, "owner")),
+        );
         return;
       }
 
@@ -1588,12 +1982,18 @@ export function createPanelRequestHandler(deps: {
       }
 
       if (method === "POST" && parsed.subpath === "/policies") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
           return;
         }
         const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
+        const attr = panelAttribution(isOwner, actor);
         const subjectKind = ["principal", "citizen", "bot", "worker", "plugin", "panel"].includes(String(b.subjectKind))
           ? (String(b.subjectKind) as "principal" | "citizen" | "bot" | "worker" | "plugin" | "panel")
           : "bot";
@@ -1608,25 +2008,37 @@ export function createPanelRequestHandler(deps: {
             scopeKind,
             scopeId: typeof b.scopeId === "string" ? b.scopeId : "*",
             effect: b.effect === "deny" ? "deny" : "allow",
-            grantedBy: actorFromBody(b),
+            grantedBy: actor,
             reason: typeof b.reason === "string" ? b.reason : "",
+            actorKind: attr.actorKind,
+            attribution: attr.attribution,
           }),
           201,
         );
         return;
       }
 
-      if (method === "POST" && seg.length === 3 && seg[0] === "policies" && seg[2] === "revoke" && SAFE_ID_RE.test(seg[1]!)) {
+      // Support both `DELETE /policies/:id` and `POST /policies/:id/revoke` (owner-gated!)
+      if (
+        ((method === "DELETE" && seg.length === 2 && seg[0] === "policies" && SAFE_ID_RE.test(seg[1]!))
+          || (method === "POST" && seg.length === 3 && seg[0] === "policies" && seg[2] === "revoke" && SAFE_ID_RE.test(seg[1]!)))
+      ) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
           return;
         }
+        const actor = actorFromBody(bodyRes.body, isOwner);
         await respondDomain(
           deps.engine.revokePolicy(
             seg[1]!,
-            actorFromBody(bodyRes.body),
+            actor,
             typeof bodyRes.body.reason === "string" ? bodyRes.body.reason : undefined,
+            panelAttribution(isOwner, actor),
           ),
         );
         return;
@@ -1640,7 +2052,7 @@ export function createPanelRequestHandler(deps: {
         }
         const b = bodyRes.body;
         const actorKind = ["human", "principal", "citizen", "bot", "worker", "plugin", "panel"].includes(String(b.actorKind))
-          ? (String(b.actorKind) as "human" | "principal" | "citizen" | "bot" | "worker" | "plugin" | "panel")
+          ? (String(b.actorKind) as ActorKind)
           : "bot";
         const scopeKind = ["project", "stream", "repo", "worktree", "doc", "session", "memory_scope", "channel", "host", "global"].includes(String(b.scopeKind))
           ? (String(b.scopeKind) as "project" | "stream" | "repo" | "worktree" | "doc" | "session" | "memory_scope" | "channel" | "host" | "global")
@@ -1652,25 +2064,42 @@ export function createPanelRequestHandler(deps: {
             capability: String(b.capability ?? ""),
             scopeKind,
             scopeId: String(b.scopeId ?? "*"),
-            humanApprovalVerified: b.humanApprovalVerified === true,
+            humanApprovalVerified: isOwner && b.humanApprovalVerified === true,
             writeAudit: b.writeAudit !== false,
+            attribution: {
+              actorKind,
+              actorId: String(b.actorId ?? "unknown"),
+              onBehalfOf: isOwner ? "human:owner" : null,
+              recordedBy: "panel:http",
+              delegationRef: null,
+            },
           }),
         );
         return;
       }
 
       if (method === "POST" && parsed.subpath === "/backup/run") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
-        const actor = bodyRes.ok ? actorFromBody(bodyRes.body) : "owner";
-        const backupRes = await deps.engine.runBackup(actor);
+        const actor = bodyRes.ok ? actorFromBody(bodyRes.body, isOwner) : "owner";
+        const backupRes = await deps.engine.runBackup(actor, panelAttribution(isOwner, actor));
         await respondDomain(backupRes, 201);
         return;
       }
 
       if (method === "POST" && parsed.subpath === "/flagship/apply-preset") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
-        const actor = bodyRes.ok ? actorFromBody(bodyRes.body) : "owner";
-        await respondDomain(deps.engine.applyFlagshipPreset(actor));
+        const actor = bodyRes.ok ? actorFromBody(bodyRes.body, isOwner) : "owner";
+        await respondDomain(
+          deps.engine.applyFlagshipPreset(actor, panelAttribution(isOwner, actor)),
+        );
         return;
       }
 
@@ -1695,20 +2124,14 @@ export function createPanelRequestHandler(deps: {
   };
 }
 
-export function installPanelRoutes(deps: {
-  readonly prefix: string;
-  readonly engine: EngineForPanel;
-  readonly ctx: HostContextLike;
-  readonly outbox: EffectsOutbox;
-  readonly triggerWorkerTick?: () => Promise<unknown>;
-  readonly executorRunner?: ExternalExecutorRunner;
-  readonly questionRouter?: QuestionRouterController;
-}): () => void {
+export function installPanelRoutes(
+  deps: PanelRouteDeps & { readonly handler?: PanelRequestHandler },
+): () => void {
   const webServer = safeService<WebServerLike>(deps.ctx, "webServer");
   if (!webServer || typeof webServer.register !== "function") {
     return () => {};
   }
-  const handler = createPanelRequestHandler(deps);
+  const handler = deps.handler ?? createPanelRequestHandler(deps);
   return webServer.register({
     kind: "prefix",
     path: deps.prefix.replace(/\/+$/, ""),

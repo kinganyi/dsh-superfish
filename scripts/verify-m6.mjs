@@ -49,13 +49,72 @@ async function main() {
   const registeredTools = new Map();
   let capturedQuestionHook = null;
   let capturedQuestionOpts = null;
+  const eventListeners = new Map();
+  const liveAgents = new Map();
+
+  // Real DSH 0.3.0-alpha.1 assertToolDefinition + supported JSON Schema verifier
+  const SUPPORTED_SCHEMA_KEYS = new Set([
+    "type", "oneOf", "properties", "required", "additionalProperties",
+    "items", "enum", "const", "description", "title", "default",
+  ]);
+  function assertSupportedJsonSchema(node, path = "$") {
+    assert.ok(node && typeof node === "object" && !Array.isArray(node), `${path}: schema must be object`);
+    for (const key of Object.keys(node)) {
+      assert.ok(SUPPORTED_SCHEMA_KEYS.has(key), `${path}: unsupported JSON Schema keyword "${key}"`);
+    }
+    if (node.properties) {
+      for (const [k, v] of Object.entries(node.properties)) {
+        assertSupportedJsonSchema(v, `${path}.properties.${k}`);
+      }
+    }
+    if (node.items) assertSupportedJsonSchema(node.items, `${path}.items`);
+    if (Array.isArray(node.oneOf)) {
+      node.oneOf.forEach((branch, idx) => assertSupportedJsonSchema(branch, `${path}.oneOf[${idx}]`));
+    }
+  }
+  function assertRealDshToolDefinition(def) {
+    assert.equal(typeof def.name, "string");
+    assert.ok(def.name.length > 0 && def.name !== "run_code");
+    assert.equal(typeof def.description, "string");
+    assert.ok(def.description.length > 0);
+    assert.equal(def.parameters?.type, "object", `tool ${def.name} parameters must be JSON Schema object`);
+    assertSupportedJsonSchema(def.parameters, `${def.name}.parameters`);
+    assert.ok(def.output && typeof def.output === "object", `tool ${def.name} must declare output`);
+    assert.equal(typeof def.output.render, "function", `tool ${def.name} must declare output.render`);
+    assertSupportedJsonSchema(def.output.schema, `${def.name}.output.schema`);
+    assert.equal(typeof def.execute, "function");
+  }
+  async function invokeToolReal(toolName, args) {
+    const def = registeredTools.get(toolName);
+    assert.ok(def, `Tool ${toolName} not registered`);
+    const value = await def.execute(args);
+    assert.ok(value && typeof value === "object" && !Array.isArray(value), `tool ${toolName} execute() must return plain JSON object`);
+    assert.equal("content" in value && Array.isArray(value.content), false, `tool ${toolName} must NOT return legacy { content: [...] } wrapper`);
+    const blocks = def.output.render(args, value);
+    assert.ok(Array.isArray(blocks) && blocks.length > 0 && blocks[0].type === "text");
+    assert.deepEqual(JSON.parse(blocks[0].text), value, `tool ${toolName} output.render must round-trip execute() value`);
+    return value;
+  }
+
   const mockCtx = {
     get(name) {
       if (name === "tools") {
         return {
           register(def) {
+            assertRealDshToolDefinition(def);
             registeredTools.set(def.name, def);
             return () => registeredTools.delete(def.name);
+          },
+        };
+      }
+      if (name === "agents") {
+        // Real DSH 0.3.0 AgentRegistry surface: ONLY get() and list() (NO .values())
+        return {
+          get(id) {
+            return liveAgents.get(id);
+          },
+          list() {
+            return [...liveAgents.values()];
           },
         };
       }
@@ -66,9 +125,17 @@ async function main() {
         capturedQuestionHook = handler;
         capturedQuestionOpts = opts;
       }
-      return () => {};
+      let set = eventListeners.get(eventName);
+      if (!set) { set = new Set(); eventListeners.set(eventName, set); }
+      set.add(handler);
+      return () => { set.delete(handler); };
     },
   };
+  function emitHostEvent(eventName, payload) {
+    const set = eventListeners.get(eventName);
+    if (!set) return;
+    for (const fn of [...set]) fn(payload);
+  }
 
   try {
     const handle = hostMod.applyForTest(mockCtx, { dataDir: tmp, aiWorkerEnabled: false });
@@ -78,7 +145,8 @@ async function main() {
     try {
       const { engine, panelHandler } = handle;
 
-      // Verify all 7 steering + analysis tools registered & waterfall hook has { prepend: true, global: true }
+      // Verify all 7 steering + analysis tools passed real assertToolDefinition with 0 registration errors
+      assert.equal(handle.toolRegistrationErrors.length, 0, `Tool registration errors: ${handle.toolRegistrationErrors.join("; ")}`);
       for (const toolName of [
         "superfish_patrol_project",
         "superfish_bind_project_root",
@@ -93,10 +161,27 @@ async function main() {
       assert.equal(capturedQuestionOpts?.prepend, true, "user-questions/request hook must set prepend: true");
       assert.equal(capturedQuestionOpts?.global, true, "user-questions/request hook must set global: true");
 
-      // ── Test 1: Schema v2.2 + Auto-Derived Key + Multi-Directory Roots + Policy-Gated BOT Binding
+      // Verify runtime EngineForTools Proxy physically blocks privileged methods
+      const toolsProxy = hostMod.createToolsEngineProxy(engine);
+      for (const forbidden of [
+        "adoptEvolutionProposal",
+        "rejectEvolutionProposal",
+        "freezeAvoid",
+        "updateSettings",
+        "createPolicy",
+        "revokePolicy",
+        "rollbackVaultImportBatch",
+        "runHotBackup",
+      ]) {
+        assert.throws(() => toolsProxy[forbidden], /ENGINE_SCOPE_VIOLATION/, `EngineForTools proxy must block ${forbidden}`);
+      }
+      assert.throws(() => { toolsProxy.patrolProject = () => {}; }, /ENGINE_SCOPE_VIOLATION/);
+
+      // ── Test 1: Schema v2.3 (control v3 / memory v2) + Auto-Derived Key + Multi-Directory Roots + Policy-Gated BOT Binding
       const health = engine.getHealth();
       assert.equal(health.ok, true);
-      assert.equal(health.data.databases.control.version, 2);
+      assert.equal(health.data.databases.control.version, 3);
+      assert.equal(health.data.databases.memory.version, 2);
 
       const pmBot = engine.createBot({ name: "超级项目经理", whenText: "统筹总目标" }, "owner").data;
       const leaderA = engine.createBot({ name: "内容线负责人", whenText: "推进漫剧内容" }, "owner").data;
@@ -132,11 +217,22 @@ async function main() {
       }).data;
 
       // Bind project-level root + stream-level sub-root
+      // Hardening check: omitting actorKind (even with actorId="owner") defaults to "bot" and fails closed!
+      const spoofedRootBind = engine.addProjectRoot({
+        projectKey: proj.data.key,
+        path: "I:/work/manju-spoof",
+        label: "未声明身份尝试",
+        actorId: "owner",
+      });
+      assert.equal(spoofedRootBind.ok, false, "Omitting actorKind must default-deny (never infer human from actorId='owner')");
+      assert.equal(spoofedRootBind.code, "POLICY_DENIED");
+
       assert.equal(
         engine.addProjectRoot({
           projectKey: proj.data.key,
           path: "I:/work/manju",
           label: "主仓库",
+          actorKind: "human",
           actorId: "owner",
         }).ok,
         true,
@@ -147,6 +243,7 @@ async function main() {
           path: "I:/work/manju/render-pipeline",
           label: "渲染工具目录",
           streamId: stB.streamId,
+          actorKind: "human",
           actorId: "owner",
         }).ok,
         true,
@@ -164,14 +261,12 @@ async function main() {
       assert.equal(autoSess.streamId, stB.streamId);
 
       // Policy-gated BOT root binding via tool: DENIED before grant, ALLOWED after grant
-      const bindTool = registeredTools.get("superfish_bind_project_root");
-      const deniedBindRaw = await bindTool.execute({
+      const deniedBind = await invokeToolReal("superfish_bind_project_root", {
         projectKey: proj.data.key,
         path: "I:/work/manju-assets",
         label: "素材库",
         botId: pmBot.botId,
       });
-      const deniedBind = JSON.parse(deniedBindRaw.content[0].text);
       assert.equal(deniedBind.error, "POLICY_DENIED");
 
       engine.createPolicy({
@@ -184,15 +279,14 @@ async function main() {
         grantedBy: "owner",
         reason: "授权项目经理自动挂载目录",
       });
-      const okBindRaw = await bindTool.execute({
+      const okBind = await invokeToolReal("superfish_bind_project_root", {
         projectKey: proj.data.key,
         path: "I:/work/manju-assets",
         label: "素材库",
         botId: pmBot.botId,
       });
-      const okBind = JSON.parse(okBindRaw.content[0].text);
       assert.equal(okBind.path.toLowerCase(), "i:/work/manju-assets");
-      console.log("  [1/5] Schema v2.2, auto-key, multi-directory longest-prefix & policy-gated BOT root bind OK");
+      console.log("  [1/5] Schema v2.3, EngineForTools proxy, assertToolDefinition, auto-key, multi-dir & policy-gated root bind OK");
 
       // ── Test 2: Two-Level Weighted Timeline Rollup + Key Results + PM Patrol
       const execSessA = engine.upsertSession({
@@ -264,8 +358,7 @@ async function main() {
       // Two-level weighted rollup: (0.5 * 70 + 1.0 * 30) / 100 = 0.65 (65%)!
       assert.equal(Math.round((detail1.project.progress.fraction ?? 0) * 100), 65);
 
-      const patrolTool = registeredTools.get("superfish_patrol_project");
-      const patrol = JSON.parse((await patrolTool.execute({ projectKey: proj.data.key })).content[0].text);
+      const patrol = await invokeToolReal("superfish_patrol_project", { projectKey: proj.data.key });
       assert.equal(patrol.keyResultsSummary.total, 2);
       assert.equal(patrol.keyResultsSummary.achieved, 1);
       assert.equal(patrol.keyResultsSummary.atRisk, 1);
@@ -277,6 +370,13 @@ async function main() {
       server = createServer((req, res) => void panelHandler(req, res));
       await new Promise((r) => server.listen(0, "127.0.0.1", r));
       const baseUrl = `http://127.0.0.1:${server.address().port}/superfish/api`;
+
+      // Register an unrelated online session -> MUST NEVER receive misdirected steer when leader has no bound session!
+      const unrelatedSteers = [];
+      liveAgents.set("dsh_unrelated_99", {
+        id: "dsh_unrelated_99",
+        steer(msg) { unrelatedSteers.push(msg); },
+      });
 
       // 3a. Execution BOT asks -> Promise suspends -> Team Leader answers -> Promise resolves!
       let nextCalled3a = false;
@@ -302,12 +402,12 @@ async function main() {
       // Give microtask a tick; verify Promise is still pending and ticket is `routed_to_leader`
       await new Promise((r) => setTimeout(r, 25));
       assert.equal(nextCalled3a, false, "Intercepted execution question must NOT fall through to human immediately");
+      assert.equal(unrelatedSteers.length, 0, "MUST NEVER steer an unrelated online session when leaderSessionUid is unset!");
       const openTickets3a = engine.listQuestionTickets({ projectId: proj.data.projectId, status: "routed_to_leader" }).data;
       assert.equal(openTickets3a.length, 1);
       const t3a = openTickets3a[0];
 
-      const answerTool = registeredTools.get("superfish_answer_question");
-      await answerTool.execute({
+      await invokeToolReal("superfish_answer_question", {
         ticketId: t3a.ticketId,
         botId: leaderA.botId,
         answers: [{ id: "q_stack", selected: ["PNG 无损"], custom: "保持后期调色精度" }],
@@ -315,6 +415,25 @@ async function main() {
       const resolved3a = await p3a;
       assert.deepEqual(resolved3a.answers[0].selected, ["PNG 无损"]);
       assert.equal(resolved3a.answers[0].custom, "保持后期调色精度");
+
+      // Bind real leader session to stA & mount live agent -> verify exact leader match + valid DSH UserMessage
+      const leaderSessA = engine.upsertSession({
+        host: "dsh",
+        sessionId: "dsh_leader_a",
+        botId: leaderA.botId,
+        projectId: proj.data.projectId,
+        streamId: stA.streamId,
+        title: "内容线负责人会话",
+      }).data;
+      assert.equal(
+        engine.updateStreamLeader(proj.data.key, stA.streamId, leaderA.botId, "owner", leaderSessA.sessionUid).ok,
+        true,
+      );
+      const leaderSteers = [];
+      liveAgents.set("dsh_leader_a", {
+        id: "dsh_leader_a",
+        steer(msg) { leaderSteers.push(msg); },
+      });
 
       // 3b. Leader escalates to Human (`awaiting_human`) -> stays blocked -> Human HTTP answers -> unblocks!
       let settled3b = false;
@@ -338,11 +457,17 @@ async function main() {
       });
 
       await new Promise((r) => setTimeout(r, 25));
+      assert.equal(unrelatedSteers.length, 0, "Unrelated session must STILL receive 0 steers");
+      assert.equal(leaderSteers.length, 1, "Exact matched leader agent must receive steer via agents.get()/list()");
+      assert.ok(leaderSteers[0].id?.startsWith("msg_sf_"), "Steer UserMessage must have valid msg_sf_ id");
+      assert.equal(leaderSteers[0].role, "user");
+      assert.equal(leaderSteers[0].source?.kind, "user");
+      assert.equal(leaderSteers[0].content?.[0]?.type, "text");
+
       const t3b = engine.listQuestionTickets({ projectId: proj.data.projectId, status: "routed_to_leader" }).data[0];
       assert.ok(t3b);
 
-      const escalateTool = registeredTools.get("superfish_escalate_question");
-      await escalateTool.execute({
+      await invokeToolReal("superfish_escalate_question", {
         ticketId: t3b.ticketId,
         target: "human",
         leaderContext: "这会影响整季 IP 视觉调性，需要您亲自定调",
@@ -384,7 +509,54 @@ async function main() {
       );
       assert.equal(nextCalled3c, true, "High-risk approval questions MUST bypass leader interception straight to human");
       assert.deepEqual(res3c.answers[0].selected, ["拒绝"]);
-      console.log("  [3/5] DSH 0.3.0 tiered question interception (Leader direct / Human blocking / approval carve-out) OK");
+
+      // 3d. agent/disposed cleanup prevents pending map leak!
+      const p3d = capturedQuestionHook(
+        {
+          agent: { id: execSessA.sessionId },
+          wait: { callId: "call_3d" },
+          questions: [{ id: "q_disp", question: "会话被销毁时挂起清理测试？" }],
+        },
+        async () => ({ answers: [] }),
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(handle.questionRouter.getPendingCount(), 1);
+      emitHostEvent("agent/disposed", { agent: { id: execSessA.sessionId } });
+      await assert.rejects(() => p3d, (err) => err?.code === "ASK_ABORTED");
+      assert.equal(handle.questionRouter.getPendingCount(), 0, "agent/disposed must clean up pending map");
+
+      // 3e. Short pendingTimeoutMs auto-escalates to awaiting_human, falls through to human, and cleans pending map!
+      let timeoutHook = null;
+      const shortRouter = hostMod.installQuestionWaterfall({
+        ctx: {
+          on(ev, fn) {
+            if (ev === "user-questions/request") timeoutHook = fn;
+            return () => {};
+          },
+        },
+        engine,
+        pendingTimeoutMs: 60,
+      });
+      try {
+        let fallbackCalled = false;
+        const res3e = await timeoutHook(
+          {
+            agent: { id: execSessA.sessionId },
+            wait: { callId: "call_3e" },
+            questions: [{ id: "q_to", question: "超时释放防泄漏测试？" }],
+          },
+          async () => {
+            fallbackCalled = true;
+            return { answers: [{ id: "q_to", selected: ["人类超时兜底"] }] };
+          },
+        );
+        assert.equal(fallbackCalled, true, "Timeout must release suspension and fall back to human next()");
+        assert.deepEqual(res3e.answers[0].selected, ["人类超时兜底"]);
+        assert.equal(shortRouter.getPendingCount(), 0, "Timeout must clean up pending map");
+      } finally {
+        shortRouter.dispose();
+      }
+      console.log("  [3/5] DSH 0.3.0 tiered question interception (exact leader / no missteer / dispose & timeout cleanup) OK");
 
       // ── Test 4: All 7 Archival Governance Mechanisms
       // 4a + 4f: Pure factual Edit-then-Adopt + explicit evidenceBasis
@@ -491,31 +663,25 @@ async function main() {
         ],
         actorId: "owner",
       });
-      const pullVaultTool = registeredTools.get("superfish_pull_analysis_batch");
-      const reportBatchTool = registeredTools.get("superfish_report_analysis_batch");
-      const pulledVault = JSON.parse((await pullVaultTool.execute({ groupKind: "vault_analysis", batchSize: 10 })).content[0].text);
+      const pulledVault = await invokeToolReal("superfish_pull_analysis_batch", { groupKind: "vault_analysis", batchSize: 10 });
       assert.equal(pulledVault.items.length, 2);
 
       const memCountBeforeAnalysis = engine.listMemories().data.length;
-      const reportedVault = JSON.parse(
-        (
-          await reportBatchTool.execute({
-            batchId: pulledVault.batch.batchId,
-            classifications: [
-              { docId: pulledVault.items[0].docId, category: "漫剧方法论", summary: "分镜与镜头运动规范" },
-            ],
-            proposals: [
-              {
-                scopeId: "storyboard-qc",
-                kind: "lesson",
-                title: "漫剧微表情先定情绪曲线",
-                body: "写分镜提示词前先标明角色情绪转折点，避免面部僵硬。",
-              },
-            ],
-            actorId: "vault_analyst_bot",
-          })
-        ).content[0].text,
-      );
+      const reportedVault = await invokeToolReal("superfish_report_analysis_batch", {
+        batchId: pulledVault.batch.batchId,
+        classifications: [
+          { docId: pulledVault.items[0].docId, category: "漫剧方法论", summary: "分镜与镜头运动规范" },
+        ],
+        proposals: [
+          {
+            scopeId: "storyboard-qc",
+            kind: "lesson",
+            title: "漫剧微表情先定情绪曲线",
+            body: "写分镜提示词前先标明角色情绪转折点，避免面部僵硬。",
+          },
+        ],
+        actorId: "vault_analyst_bot",
+      });
       assert.equal(reportedVault.classificationsSaved, 1);
       assert.equal(reportedVault.proposalsCreated, 1);
       // Verify category wrote back cleanly AND proposal did NOT bypass DecisionHub into mem_entries!
@@ -546,39 +712,29 @@ async function main() {
       insSeg.run("dsh", "host_analyst_01", "L1", "分析会话自己的内部对话绝不能被再次分析");
       insSeg.run("dsh", "host_analyst_01", "L2", "分析会话递归测试第二段");
 
-      const pulledCorpus = JSON.parse(
-        (
-          await pullVaultTool.execute({
-            groupKind: "corpus_triage",
-            batchSize: 50,
-            analystSessionUid: analystSess.sessionUid,
-          })
-        ).content[0].text,
-      );
+      const pulledCorpus = await invokeToolReal("superfish_pull_analysis_batch", {
+        groupKind: "corpus_triage",
+        batchSize: 50,
+        analystSessionUid: analystSess.sessionUid,
+      });
       // MUST exclude both segments from host_analyst_01!
       assert.equal(pulledCorpus.items.length, 2, "Recursion guard must exclude analyst session segments!");
       assert.ok(pulledCorpus.items.every((it) => it.sessionId === "host_normal_01"));
 
-      const repCorpus = JSON.parse(
-        (
-          await reportBatchTool.execute({
-            batchId: pulledCorpus.batch.batchId,
-            triageVerdicts: [
-              { segmentId: pulledCorpus.items[0].segmentId, verdict: "high_value", reason: "有方法论沉淀" },
-              { segmentId: pulledCorpus.items[1].segmentId, verdict: "junk", reason: "寒暄噪音" },
-            ],
-            actorId: "corpus_analyst_bot",
-          })
-        ).content[0].text,
-      );
+      const repCorpus = await invokeToolReal("superfish_report_analysis_batch", {
+        batchId: pulledCorpus.batch.batchId,
+        triageVerdicts: [
+          { segmentId: pulledCorpus.items[0].segmentId, verdict: "high_value", reason: "有方法论沉淀" },
+          { segmentId: pulledCorpus.items[1].segmentId, verdict: "junk", reason: "寒暄噪音" },
+        ],
+        actorId: "corpus_analyst_bot",
+      });
       assert.equal(repCorpus.triageSaved, 2);
       // corpus.sqlite still untouched (4 original segments)
       assert.equal(Number(corpusDb.prepare("SELECT count(*) AS n FROM corpus_segment").get().n), 4);
 
       // Stage 2 deep distill pulls ONLY high_value (1 segment)
-      const pulledDistill = JSON.parse(
-        (await pullVaultTool.execute({ groupKind: "corpus_distill", batchSize: 20 })).content[0].text,
-      );
+      const pulledDistill = await invokeToolReal("superfish_pull_analysis_batch", { groupKind: "corpus_distill", batchSize: 20 });
       assert.equal(pulledDistill.items.length, 1);
       assert.equal(pulledDistill.items[0].segmentId, pulledCorpus.items[0].segmentId);
       console.log("  [4/5] All 7 archival governance mechanisms & resumable analysis groups OK");

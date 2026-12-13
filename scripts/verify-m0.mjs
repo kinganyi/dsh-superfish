@@ -15,7 +15,7 @@
  *  - Full read-only ETL verification against frozen repo (if present) into an isolated temp dir
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PLUGIN_DIR } from "./toolchain.mjs";
@@ -115,11 +115,32 @@ await test("2. Event hash chain appends, verifies, redacts secrets, and catches 
   }
 });
 
-await test("3. DB-level triggers enforce immutability, avoid_frozen, single-writer, bot memory isolation, strict UTC", () => {
+await test("3. Control v3 / Memory v2 schemas, corpus RO, triggers & 4-slot audit columns", () => {
   const dir = makeTempDir("triggers");
   const st = SqliteStorage.open({ dataDir: dir });
   try {
     const now = "2026-12-12T15:30:00.000Z";
+    // 3.0 Verify Control v3 & Memory v2 schema migrations + corpus physical read-only
+    const migHealth = st.getMigrationHealth();
+    assert.equal(migHealth.control.version, 3, "Control DB must be at schema v3");
+    assert.equal(migHealth.memory.version, 2, "Memory DB must be at schema v2");
+    const leasesTable = st.controlDb
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sf_leases'")
+      .get();
+    assert.equal(leasesTable, undefined, "Legacy sf_leases table MUST be dropped in Control v3");
+    const auditCols = st.controlDb.prepare("PRAGMA table_info(sf_audit)").all().map((r) => String(r.name));
+    for (const col of ["on_behalf_of", "recorded_by", "delegation_ref"]) {
+      assert.ok(auditCols.includes(col), `sf_audit must include v3 attribution column: ${col}`);
+    }
+    const batchCols = st.memoryDb.prepare("PRAGMA table_info(vault_import_batches)").all().map((r) => String(r.name));
+    assert.ok(batchCols.includes("overwritten_docs_json"), "vault_import_batches must include overwritten_docs_json in Memory v2");
+    // corpus.sqlite MUST be physically read-only at runtime
+    assert.throws(
+      () => st.corpusDb.exec("INSERT INTO corpus_session (host, session_id, sid8, title) VALUES ('dsh', 'ro_test', 'ro123456', 'ro')"),
+      /readonly/i,
+      "corpus.sqlite must reject runtime writes",
+    );
+
     // 3a. sf_events immutable
     st.appendEvent({
       type: "test.immut",
@@ -132,11 +153,16 @@ await test("3. DB-level triggers enforce immutability, avoid_frozen, single-writ
     assert.throws(() => st.controlDb.exec("UPDATE sf_events SET type = 'hacked'"), /SF_EVENTS_IMMUTABLE/);
     assert.throws(() => st.controlDb.exec("DELETE FROM sf_events"), /SF_EVENTS_IMMUTABLE/);
 
-    // 3b. sf_audit immutable
+    // 3b. sf_audit immutable & 4-slot attribution persistence
     st.appendAudit({
       actorKind: "human", actorId: "owner", action: "test", targetKind: "sys", targetId: "1",
       decision: "allow", reason: "ok", traceId: "trc_1",
+      onBehalfOf: "human:owner", recordedBy: "verify:m0", delegationRef: "dlg_m0_1",
     });
+    const auditRow = st.controlDb.prepare("SELECT on_behalf_of, recorded_by, delegation_ref FROM sf_audit LIMIT 1").get();
+    assert.equal(auditRow.on_behalf_of, "human:owner");
+    assert.equal(auditRow.recorded_by, "verify:m0");
+    assert.equal(auditRow.delegation_ref, "dlg_m0_1");
     assert.throws(() => st.controlDb.exec("UPDATE sf_audit SET decision = 'deny'"), /SF_AUDIT_IMMUTABLE/);
     assert.throws(() => st.controlDb.exec("DELETE FROM sf_audit"), /SF_AUDIT_IMMUTABLE/);
 
@@ -205,6 +231,24 @@ await test("3. DB-level triggers enforce immutability, avoid_frozen, single-writ
         `INSERT INTO mem_entries (entry_id, scope_kind, scope_id, kind, title, body, content_hash, created_by_kind, created_by_id, created_at, updated_at, trace_id)
          VALUES ('mem_bad', 'bot', 'bot_a', 'fact', 't', 'b', ?, 'bot', 'bot_b', ?, ?, 'trc_1')`,
       ).run(contentHash("t", "b"), now, now),
+    );
+
+    // 3e-2. Memory v2 MEM_ADMISSION_EDITS_IMMUTABLE trigger (UPDATE & DELETE blocked)
+    st.memoryDb.prepare(
+      `INSERT INTO mem_admissions (proposal_id, scope_id, kind, title, body, content_hash, status, ready_state, proposed_by, proposed_at)
+       VALUES ('adm_imm_1', 'general', 'rule', 'T', 'B', ?, 'proposed', 'ready', 'owner', ?)`,
+    ).run(contentHash("T", "B"), now);
+    st.memoryDb.prepare(
+      `INSERT INTO mem_admission_edits (edit_id, proposal_id, revision, title, body, content_hash, editor, edited_at, note)
+       VALUES ('edt_imm_1', 'adm_imm_1', 1, 'T1', 'B1', ?, 'owner', ?, 'init')`,
+    ).run(contentHash("T1", "B1"), now);
+    assert.throws(
+      () => st.memoryDb.exec("UPDATE mem_admission_edits SET body = 'tampered' WHERE edit_id = 'edt_imm_1'"),
+      /MEM_ADMISSION_EDITS_IMMUTABLE/,
+    );
+    assert.throws(
+      () => st.memoryDb.exec("DELETE FROM mem_admission_edits WHERE edit_id = 'edt_imm_1'"),
+      /MEM_ADMISSION_EDITS_IMMUTABLE/,
     );
 
     // 3f. sf_ai_tasks strict UTC timestamp check
@@ -384,11 +428,30 @@ if (existsSync(join(frozenCandidate, "data", "superfish.sqlite"))) {
   await test("8. Read-Only ETL dry-run from frozen repo: zero mutation, 20/20 docs, 32743/32743 events, 17 functions, 9 steps", async () => {
     const dir = makeTempDir("etl-dryrun");
     try {
+      const frozenDataFiles = [
+        "superfish.sqlite",
+        "superfish.sqlite-wal",
+        "memory.sqlite",
+        "memory.sqlite-wal",
+        "corpus.sqlite",
+        "corpus.sqlite-wal",
+      ].map((f) => join(frozenCandidate, "data", f));
+      const snapFile = (p) => {
+        if (!existsSync(p)) return { exists: false, size: -1, mtimeMs: -1 };
+        const s = statSync(p);
+        return { exists: true, size: s.size, mtimeMs: s.mtimeMs };
+      };
+      const beforeSnaps = frozenDataFiles.map((p) => [p, snapFile(p)]);
+
       const receipt = await runEtlFromFrozen({
         frozenRepoDir: frozenCandidate,
         targetDataDir: dir,
         skipCorpusBackup: true,
       });
+      for (const [p, before] of beforeSnaps) {
+        const after = snapFile(p);
+        assert.deepEqual(after, before, `Frozen repo file mutated during RO ETL: ${p}`);
+      }
       assert.equal(receipt.frozenImmutabilityVerified, true);
       assert.equal(receipt.docsVerification.total, 20);
       assert.equal(receipt.docsVerification.verified, 20);
@@ -414,6 +477,8 @@ if (existsSync(join(frozenCandidate, "data", "superfish.sqlite"))) {
       const doc = eng.runDoctor({ verifyEventChain: true });
       assert.equal(doc.ok, true);
       assert.equal(doc.data.ok, true);
+      assert.equal(doc.data.databases.control.version, 3);
+      assert.equal(doc.data.databases.memory.version, 2);
       assert.equal(doc.data.eventChain.verified, 32743);
       assert.equal(doc.data.hashCaliber.ok, true);
       eng.close();

@@ -1,11 +1,11 @@
 /**
- * tsdown dual-bundle configuration for SuperFish v2.1 (`dsh-superfish`).
+ * tsdown dual-bundle configuration for SuperFish v2.3 (`dsh-superfish`).
  *
  * - Host bundle (`lib/index.js` + `lib/index.d.ts`): ESM for Node >= 24.22.3,
  *   never bundles `@deepseek-ai/*` or `node:*` builtins.
  * - Client bundle (`lib/client.js`): CJS factory wrapped for DSH
- *   `window.__ModuleLoader__.load`, externalizing ONLY verified `PLATFORM_MODULES`
- *   (deliberately excluding `@deepseek-ai/dsh-client-ui-primitives`) + `dsh.client.inject`.
+ *   `window.__ModuleLoader__.load`, externalizing ONLY verified core React
+ *   `PLATFORM_MODULES` (never non-module-table UI rows or private primitives).
  *
  * Zero runtime imports from `tsdown` so this file works cleanly with zero local `node_modules`.
  */
@@ -14,34 +14,17 @@ import type { UserConfig } from "tsdown";
 const ID = "dsh-superfish";
 
 /**
- * Verified DSH 0.3.0-alpha.1 browser PLATFORM_MODULES (`packages/client/web/src/platform.ts`),
- * intentionally excluding `@deepseek-ai/dsh-client-ui-primitives` (forbidden for external plugins).
+ * Verified DSH 0.3.0-alpha.1 browser `PLATFORM_MODULES` required by `src/client/**`.
+ * Non-module-table `CLIENT_ROWS` are deliberately excluded so nothing non-provided
+ * can ever be externalized into a broken `require(...)` at runtime.
  */
-const ALLOWED_PLATFORM_MODULES = [
+const CLIENT_MODULE_TABLE = [
   "react",
-  "react/jsx-runtime",
   "react-dom",
   "react-dom/client",
-  "@deepseek-ai/cordis",
-  "zod",
-  "@tanstack/react-virtual",
-  "@deepseek-ai/dsh-client-store",
-  "@deepseek-ai/dsh-client-ui-slots",
-  "@deepseek-ai/dsh-client-ui-slots/client",
-  "@deepseek-ai/dsh-client-ui-dockkit",
+  "react/jsx-runtime",
+  "react/jsx-dev-runtime",
 ];
-
-/** Matches `package.json` `dsh.client.inject` in exact order. */
-const CLIENT_ROWS = [
-  "@deepseek-ai/dsh-client-ui-layout",
-  "@deepseek-ai/dsh-client-ui-sidebar",
-  "@deepseek-ai/dsh-client-ui-conversation",
-  "@deepseek-ai/dsh-client-ui-session-panel",
-  "@deepseek-ai/dsh-client-ui-action-cards",
-  "@deepseek-ai/dsh-client-ui-workspace",
-];
-
-const CLIENT_MODULE_TABLE = [...ALLOWED_PLATFORM_MODULES, ...CLIENT_ROWS];
 
 const host: UserConfig = {
   name: ID,

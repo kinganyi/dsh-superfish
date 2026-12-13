@@ -1,5 +1,5 @@
 /**
- * Self-contained SuperFish UI primitives (zero `@deepseek-ai/dsh-client-ui-primitives` imports).
+ * Self-contained SuperFish UI primitives (zero external DSH UI primitive package imports).
  */
 import type { ReactNode } from "react";
 
@@ -41,11 +41,12 @@ export function Badge(props: {
   );
 }
 
-export function StatusDot(props: { readonly tone: "ok" | "warn" | "danger" | "neutral" }): ReactNode {
-  const colorMap = {
+export function StatusDot(props: { readonly tone: Tone }): ReactNode {
+  const colorMap: Readonly<Record<Tone, string>> = {
     ok: "var(--sf-ok)",
     warn: "var(--sf-warn)",
     danger: "var(--sf-danger)",
+    accent: "var(--sf-accent)",
     neutral: "var(--sf-ink-3)",
   };
   return (
@@ -73,7 +74,7 @@ export function MetricCard(props: {
     <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
         <span style={{ fontSize: 12.5, color: "var(--sf-ink-2)", fontWeight: 500 }}>{props.label}</span>
-        {props.tone && props.tone !== "neutral" && <StatusDot tone={props.tone === "accent" ? "neutral" : props.tone} />}
+        {props.tone && props.tone !== "neutral" && <StatusDot tone={props.tone} />}
       </div>
       <div
         className="sf-num"
@@ -122,11 +123,42 @@ export function SectionHeader(props: {
   );
 }
 
+function errorBannerHeading(code: string): string {
+  const upper = code.toUpperCase();
+  if (
+    upper === "NETWORK_UNREACHABLE"
+    || upper === "TIMEOUT"
+    || upper === "FETCH_ERROR"
+    || upper === "HTTP_502"
+    || upper === "HTTP_503"
+    || upper === "HTTP_504"
+    || upper === "RUNNER_UNAVAILABLE"
+  ) {
+    return "连接异常";
+  }
+  if (
+    upper === "FORBIDDEN"
+    || upper === "UNAUTHORIZED"
+    || upper === "POLICY_DENIED"
+    || upper === "HUMAN_GATE_REQUIRED"
+    || upper === "OWNER_REQUIRED"
+    || upper === "HTTP_401"
+    || upper === "HTTP_403"
+  ) {
+    return "权限或审批未通过";
+  }
+  if (upper === "NOT_FOUND" || upper === "HTTP_404" || upper.endsWith("_NOT_FOUND")) {
+    return "未找到目标对象";
+  }
+  return "操作未通过";
+}
+
 export function ErrorBanner(props: {
   readonly code: string;
   readonly message: string;
   readonly onRetry?: () => void;
 }): ReactNode {
+  const heading = errorBannerHeading(props.code);
   return (
     <div
       role="alert"
@@ -143,7 +175,7 @@ export function ErrorBanner(props: {
       }}
     >
       <div>
-        <div style={{ fontWeight: 650, fontSize: 13 }}>连接异常（{props.code}）</div>
+        <div style={{ fontWeight: 650, fontSize: 13 }} title={props.code}>{heading}</div>
         <div style={{ fontSize: 12.5, marginTop: 2 }}>{props.message}</div>
       </div>
       {props.onRetry && (

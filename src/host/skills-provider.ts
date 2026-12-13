@@ -1,10 +1,15 @@
 /**
  * DSH 0.3.0-alpha.1 Native `ctx.skills` Provider Bridge (`src/host/skills-provider.ts`).
  *
- * Dynamically projects every `status === 'published'` SuperFish `sf_functions` entry
+ * Dynamically projects every valid `status === 'published'` SuperFish `sf_functions` entry
  * into DSH's native `SkillRegistry` (`ctx.skills.registerProvider`), and wires
  * `EffectsOutbox('invalidate_skills')` -> `control.invalidate()` so publishing,
  * updating, or circuit-breaking a function updates DSH's skill catalog live!
+ *
+ * Hard DSH 0.3.0-alpha.1 Resilience Guard (`packages/skill/skill/src/index.ts:627-642`):
+ *   Host `validateCandidate` runs OUTSIDE the provider `try/catch`, so a single invalid
+ *   candidate would crash the entire host `ctx.skills.list()`. Therefore we strictly filter
+ *   out any non-kebab-case `slug` and enforce a guaranteed non-empty `description`.
  */
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
 import {
@@ -54,6 +59,15 @@ export interface DshSkillsServiceLike {
 
 export const SUPERFISH_SKILL_PROVIDER_NAME = "superfish-functions";
 export const SUPERFISH_SKILL_RANK = 350;
+export const VALID_SKILL_NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+function safeSkillDescription(fn: Pick<FunctionDetailView, "summary" | "name" | "slug">): string {
+  const s = typeof fn.summary === "string" ? fn.summary.trim() : "";
+  if (s.length > 0) return s;
+  const n = typeof fn.name === "string" ? fn.name.trim() : "";
+  if (n.length > 0) return n;
+  return fn.slug.trim();
+}
 
 export function installSuperfishSkillsProvider(deps: {
   readonly ctx: HostContextLike;
@@ -75,22 +89,31 @@ export function installSuperfishSkillsProvider(deps: {
         if (control.signal.aborted) return [];
         const res = deps.engine.listPublishedFunctionsForSkills();
         if (!res.ok) return [];
-        return res.data.map((fn: FunctionDetailView): DshSkillCandidate => ({
-          name: fn.slug,
-          description: fn.summary,
-          whenToUse: fn.covers.length > 0 ? `适用于：${fn.covers.join("、")}` : undefined,
-          invocation: { modelInvocable: true, userInvocable: true },
-          source: "custom",
-          provider: SUPERFISH_SKILL_PROVIDER_NAME,
-          rank: SUPERFISH_SKILL_RANK,
-          locator: { functionId: fn.functionId, revision: fn.revision },
-          metadata: {
-            functionId: fn.functionId,
-            level: fn.level,
-            revision: fn.revision,
-            stepCount: fn.steps.length,
-          },
-        }));
+        const candidates: DshSkillCandidate[] = [];
+        for (const fn of res.data) {
+          const slug = typeof fn.slug === "string" ? fn.slug.trim() : "";
+          if (!VALID_SKILL_NAME_RE.test(slug)) continue;
+          const description = safeSkillDescription(fn);
+          if (description.length === 0) continue;
+          const whenToUse = fn.covers.length > 0 ? `适用于：${fn.covers.join("、")}` : undefined;
+          candidates.push({
+            name: slug,
+            description,
+            ...(whenToUse ? { whenToUse } : {}),
+            invocation: { modelInvocable: true, userInvocable: true },
+            source: "custom",
+            provider: SUPERFISH_SKILL_PROVIDER_NAME,
+            rank: SUPERFISH_SKILL_RANK,
+            locator: { functionId: fn.functionId, revision: fn.revision },
+            metadata: {
+              functionId: fn.functionId,
+              level: fn.level,
+              revision: fn.revision,
+              stepCount: fn.steps.length,
+            },
+          });
+        }
+        return candidates;
       },
       async get(candidate: DshSkillCandidate): Promise<DshSkillDefinition | undefined> {
         if (control.signal.aborted) return undefined;
@@ -99,10 +122,15 @@ export function installSuperfishSkillsProvider(deps: {
         const res = deps.engine.getFunctionDetail(key);
         if (!res.ok || res.data.status !== "published") return undefined;
         const fn = res.data;
+        const slug = typeof fn.slug === "string" ? fn.slug.trim() : "";
+        if (!VALID_SKILL_NAME_RE.test(slug)) return undefined;
+        const description = safeSkillDescription(fn);
+        if (description.length === 0) return undefined;
+        const whenToUse = fn.covers.length > 0 ? `适用于：${fn.covers.join("、")}` : undefined;
         return {
-          name: fn.slug,
-          description: fn.summary,
-          whenToUse: fn.covers.length > 0 ? `适用于：${fn.covers.join("、")}` : undefined,
+          name: slug,
+          description,
+          ...(whenToUse ? { whenToUse } : {}),
           invocation: { modelInvocable: true, userInvocable: true },
           source: "custom",
           provider: SUPERFISH_SKILL_PROVIDER_NAME,
@@ -124,7 +152,15 @@ export function installSuperfishSkillsProvider(deps: {
 
   return () => {
     invalidateFn = null;
-    try { undoOutbox(); } catch { /* ignore */ }
-    try { undoProvider(); } catch { /* ignore */ }
+    try {
+      undoOutbox();
+    } catch {
+      /* ignore */
+    }
+    try {
+      undoProvider();
+    } catch {
+      /* ignore */
+    }
   };
 }

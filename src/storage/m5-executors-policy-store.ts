@@ -4,7 +4,7 @@
  * Layer 5/6 Outbound Approvals (`sf_approvals`), and 3-DB Online Hot Backup (`backupSqlite`).
  */
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type {
   AiBudgetView,
@@ -21,6 +21,7 @@ import type {
 } from "../domain/executors-policy.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
 import { backupSqlite, type SqlDatabase } from "./sqlite-engine.ts";
+import { atomicWriteFile } from "./versioned-file-store.ts";
 
 function parseJsonSafe<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== "string" || raw.length === 0) return fallback;
@@ -35,8 +36,20 @@ function strOrNull(v: unknown): string | null {
   return v === null || v === undefined ? null : String(v);
 }
 
-function sha256File(filePath: string): string {
-  return createHash("sha256").update(readFileSync(filePath)).digest("hex");
+function sha256File(filePath: string): Promise<string> {
+  return new Promise((resolveHash, rejectHash) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(filePath, { highWaterMark: 4 * 1024 * 1024 });
+    stream.on("data", (chunk) => {
+      hash.update(chunk);
+    });
+    stream.on("error", (err) => {
+      rejectHash(err);
+    });
+    stream.on("end", () => {
+      resolveHash(hash.digest("hex"));
+    });
+  });
 }
 
 export class M5ExecutorsPolicyStore {
@@ -256,6 +269,9 @@ export class M5ExecutorsPolicyStore {
       reason: String(r.reason ?? ""),
       traceId: String(r.trace_id),
       eventId: strOrNull(r.event_id),
+      onBehalfOf: strOrNull(r.on_behalf_of),
+      recordedBy: r.recorded_by === null || r.recorded_by === undefined ? "dsh-superfish" : String(r.recorded_by),
+      delegationRef: strOrNull(r.delegation_ref),
     }));
   }
 
@@ -403,7 +419,7 @@ export class M5ExecutorsPolicyStore {
       files.push({
         name: t.name,
         sizeBytes: st.size,
-        sha256: sha256File(dest),
+        sha256: await sha256File(dest),
       });
     }
 
@@ -413,7 +429,7 @@ export class M5ExecutorsPolicyStore {
       createdAt: now,
       files,
     };
-    writeFileSync(join(backupDir, "backup-manifest.json"), JSON.stringify(manifest, null, 2), "utf8");
+    atomicWriteFile(join(backupDir, "backup-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
     return manifest;
   }
 

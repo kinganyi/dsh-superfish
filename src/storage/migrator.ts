@@ -1,5 +1,5 @@
 /**
- * Checksummed SQLite migration runner & verifier for SuperFish v2.1's 3 physical databases:
+ * Checksummed SQLite migration runner & verifier for SuperFish's 3 physical databases:
  *  - `control` (`sf_migrations`)
  *  - `memory` (`mem_migrations`)
  *  - `corpus` (`corpus_migrations`)
@@ -73,32 +73,64 @@ function tableExists(db: SqlDatabase, tableName: string): boolean {
   return row !== undefined;
 }
 
-export function ensureMigrations(db: SqlDatabase, kind: DbKind): {
-  readonly applied: number;
-  readonly version: number;
-} {
-  const table = MIGRATION_TABLE[kind];
-  const migrations = loadMigrations(kind);
-
-  const existing = new Map<number, { name: string; checksum: string }>();
+function readExistingMigrations(
+  db: SqlDatabase,
+  table: string,
+): Map<number, { readonly name: string; readonly checksum: string }> {
+  const existing = new Map<number, { readonly name: string; readonly checksum: string }>();
   if (tableExists(db, table)) {
     const rows = db.prepare(`SELECT version, name, checksum FROM ${table} ORDER BY version ASC`).all();
     for (const r of rows) {
       existing.set(Number(r.version), { name: String(r.name), checksum: String(r.checksum) });
     }
   }
+  return existing;
+}
+
+/**
+ * Pure read-only check: returns true if the given DB still needs one or more migrations applied.
+ * Used by `SqliteStorage.open()` to decide whether `corpus.sqlite` can stay strictly read-only.
+ */
+export function hasPendingMigrations(db: SqlDatabase, kind: DbKind): boolean {
+  const table = MIGRATION_TABLE[kind];
+  const migrations = loadMigrations(kind);
+  if (!tableExists(db, table)) return migrations.length > 0;
+  const existing = readExistingMigrations(db, table);
+  const isLegacyCorpusBaseline =
+    kind === "corpus" && existing.size > 0 && tableExists(db, "corpus_segment_fts");
+  const currentVersion = existing.size > 0 ? Math.max(...existing.keys()) : 0;
+
+  for (const mig of migrations) {
+    if (isLegacyCorpusBaseline && mig.version <= currentVersion) {
+      continue;
+    }
+    if (!existing.has(mig.version)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function ensureMigrations(db: SqlDatabase, kind: DbKind): {
+  readonly applied: number;
+  readonly version: number;
+} {
+  const table = MIGRATION_TABLE[kind];
+  const migrations = loadMigrations(kind);
+  const existing = readExistingMigrations(db, table);
 
   // If corpus DB was restored via backup from frozen v1 (versions 1 & 2 already present in corpus_migrations),
-  // recognize compatible pre-existing corpus baseline cleanly without re-running CREATE TABLE.
-  if (kind === "corpus" && existing.size > 0 && tableExists(db, "corpus_segment_fts")) {
-    const maxVer = Math.max(...existing.keys());
-    const userVer = readPragmaInt(db, "user_version");
-    if (userVer < maxVer) db.exec(`PRAGMA user_version = ${String(maxVer)}`);
-    return { applied: 0, version: maxVer };
-  }
+  // skip ONLY versions `<= currentVersion` so pre-existing baseline tables are preserved while future 0003+
+  // migrations still execute normally!
+  const isLegacyCorpusBaseline =
+    kind === "corpus" && existing.size > 0 && tableExists(db, "corpus_segment_fts");
+  const currentVersion = existing.size > 0 ? Math.max(...existing.keys()) : 0;
 
   let applied = 0;
   for (const mig of migrations) {
+    if (isLegacyCorpusBaseline && mig.version <= currentVersion) {
+      continue;
+    }
     const prev = existing.get(mig.version);
     if (prev) {
       if (prev.checksum !== mig.checksum) {
@@ -115,14 +147,25 @@ export function ensureMigrations(db: SqlDatabase, kind: DbKind): {
       ).run(mig.version, mig.name, mig.checksum, nowIso());
       db.exec(`PRAGMA user_version = ${String(mig.version)}`);
     });
+    existing.set(mig.version, { name: mig.name, checksum: mig.checksum });
     applied += 1;
   }
 
-  const finalVer = migrations.length > 0 ? migrations[migrations.length - 1]!.version : 0;
+  const maxExisting = existing.size > 0 ? Math.max(...existing.keys()) : 0;
+  const maxMig = migrations.length > 0 ? migrations[migrations.length - 1]!.version : 0;
+  const finalVer = Math.max(maxExisting, maxMig);
+  const userVer = readPragmaInt(db, "user_version");
+  if (userVer < finalVer) {
+    db.exec(`PRAGMA user_version = ${String(finalVer)}`);
+  }
   return { applied, version: finalVer };
 }
 
-export function verifyMigrations(db: SqlDatabase, kind: DbKind): DbMigrationHealth {
+export function verifyMigrations(
+  db: SqlDatabase,
+  kind: DbKind,
+  options: { readonly readOnly?: boolean } = {},
+): DbMigrationHealth {
   const table = MIGRATION_TABLE[kind];
   const journalMode = readPragmaString(db, "journal_mode").toLowerCase();
   const foreignKeys = readPragmaInt(db, "foreign_keys") === 1;
@@ -144,35 +187,26 @@ export function verifyMigrations(db: SqlDatabase, kind: DbKind): DbMigrationHeal
     .prepare(`SELECT version, name, checksum FROM ${table} ORDER BY version ASC`)
     .all();
 
-  if (kind === "corpus" && tableExists(db, "corpus_segment") && tableExists(db, "corpus_segment_fts")) {
-    const maxVer = appliedRows.reduce((acc, r) => Math.max(acc, Number(r.version)), 0);
-    return {
-      db: kind,
-      ok: appliedRows.length > 0 && journalMode === "wal",
-      version: Math.max(userVersion, maxVer),
-      migrationsApplied: appliedRows.length,
-      journalMode,
-      foreignKeys,
-      detail:
-        journalMode === "wal"
-          ? `ok (${appliedRows.length} migrations, corpus_segment_fts present)`
-          : `journal_mode=${journalMode} (expected wal)`,
-    };
-  }
-
   const expected = loadMigrations(kind);
   const byVer = new Map<number, { name: string; checksum: string }>();
   for (const r of appliedRows) {
     byVer.set(Number(r.version), { name: String(r.name), checksum: String(r.checksum) });
   }
 
+  const isLegacyCorpusBaseline =
+    kind === "corpus" && appliedRows.length > 0 && tableExists(db, "corpus_segment") && tableExists(db, "corpus_segment_fts");
+  const maxAppliedVer = appliedRows.reduce((acc, r) => Math.max(acc, Number(r.version)), 0);
+
   for (const mig of expected) {
+    if (isLegacyCorpusBaseline && mig.version <= maxAppliedVer) {
+      continue;
+    }
     const row = byVer.get(mig.version);
     if (!row) {
       return {
         db: kind,
         ok: false,
-        version: userVersion,
+        version: Math.max(userVersion, maxAppliedVer),
         migrationsApplied: appliedRows.length,
         journalMode,
         foreignKeys,
@@ -183,7 +217,7 @@ export function verifyMigrations(db: SqlDatabase, kind: DbKind): DbMigrationHeal
       return {
         db: kind,
         ok: false,
-        version: userVersion,
+        version: Math.max(userVersion, maxAppliedVer),
         migrationsApplied: appliedRows.length,
         journalMode,
         foreignKeys,
@@ -192,16 +226,26 @@ export function verifyMigrations(db: SqlDatabase, kind: DbKind): DbMigrationHeal
     }
   }
 
-  const ok = journalMode === "wal" && foreignKeys;
+  // Read-only connections (e.g. runtime corpus.sqlite) do not issue `PRAGMA foreign_keys = ON` on open
+  // and may be opened on WAL-mode files; validate journal_mode === 'wal' (and FK for RW connections).
+  const ok = options.readOnly === true || kind === "corpus"
+    ? appliedRows.length > 0 && journalMode === "wal"
+    : journalMode === "wal" && foreignKeys;
+
+  const finalVersion = Math.max(userVersion, maxAppliedVer, expected[expected.length - 1]?.version ?? 0);
   return {
     db: kind,
     ok,
-    version: Math.max(userVersion, expected[expected.length - 1]?.version ?? 0),
+    version: finalVersion,
     migrationsApplied: appliedRows.length,
     journalMode,
     foreignKeys,
     detail: ok
-      ? `ok (v${expected[expected.length - 1]?.version ?? 0}, WAL+FK)`
+      ? options.readOnly === true
+        ? `ok (v${finalVersion}, WAL, readOnly)`
+        : kind === "corpus"
+          ? `ok (${appliedRows.length} migrations, corpus_segment_fts present)`
+          : `ok (v${finalVersion}, WAL+FK)`
       : `pragma check failed: journal_mode=${journalMode}, foreign_keys=${String(foreignKeys)}`,
   };
 }

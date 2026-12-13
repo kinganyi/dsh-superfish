@@ -1,6 +1,7 @@
 /**
  * Global `Cmd/Ctrl+K` Instant Federated Search Palette (`src/client/components/CommandPalette.tsx`).
- * Searches MemoryDB + Personal Vault + CorpusDB (strict KB-10 labeling) in real time.
+ * Searches MemoryDB + Personal Vault + CorpusDB (strict KB-10 labeling) in real time
+ * with request-sequence race protection, IME composition guards, and explicit error display.
  */
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { fetchSuperfish, type SearchHitDto, type SearchResponseDto } from "../api.ts";
@@ -15,39 +16,63 @@ export function CommandPalette(props: {
   const [includeCorpus, setIncludeCorpus] = useState<boolean>(true);
   const [result, setResult] = useState<SearchResponseDto | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
   const [activeIdx, setActiveIdx] = useState<number>(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const reqSeqRef = useRef<number>(0);
 
   useEffect(() => {
     if (props.open) {
-      setTimeout(() => inputRef.current?.focus(), 20);
-    } else {
-      setQuery("");
-      setResult(null);
-      setActiveIdx(0);
+      const id = setTimeout(() => inputRef.current?.focus(), 20);
+      return () => clearTimeout(id);
     }
+    reqSeqRef.current += 1;
+    setQuery("");
+    setResult(null);
+    setSearchError(null);
+    setLoading(false);
+    setActiveIdx(0);
+    return undefined;
   }, [props.open]);
 
   useEffect(() => {
     if (!props.open) return;
     const trimmed = query.trim();
     if (!trimmed) {
+      reqSeqRef.current += 1;
       setResult(null);
+      setSearchError(null);
+      setLoading(false);
       return;
     }
+
+    const controller = new AbortController();
+    const mySeq = ++reqSeqRef.current;
+
     const timer = setTimeout(() => {
       setLoading(true);
+      setSearchError(null);
       void fetchSuperfish<SearchResponseDto>(
         `/search?q=${encodeURIComponent(trimmed)}&includeCorpus=${includeCorpus ? "1" : "0"}&limit=15`,
+        { signal: controller.signal },
       ).then((res) => {
+        if (controller.signal.aborted || mySeq !== reqSeqRef.current) return;
         setLoading(false);
         if (res.ok) {
           setResult(res.data);
+          setSearchError(null);
           setActiveIdx(0);
+        } else {
+          setResult(null);
+          setSearchError(res.message || "检索服务暂不可用，请稍后重试");
         }
       });
     }, 140);
-    return () => clearTimeout(timer);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [props.open, query, includeCorpus]);
 
   if (!props.open) return null;
@@ -93,11 +118,14 @@ export function CommandPalette(props: {
             ref={inputRef}
             className="sf-input"
             style={{ flex: 1, border: "none", boxShadow: "none", fontSize: 14.5, padding: "4px 6px" }}
-            placeholder="联合搜索记忆、个人知识库与历史会话语料…（中文 bigram / 关键词）"
+            placeholder="搜索项目、记忆、个人知识库、BOT 与职能（支持中文语义分词）…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
                 props.onClose();
               } else if (e.key === "ArrowDown" && hits.length > 0) {
                 e.preventDefault();
@@ -126,6 +154,10 @@ export function CommandPalette(props: {
           ) : loading ? (
             <div style={{ padding: "18px 12px", fontSize: 13, color: "var(--sf-ink-3)", textAlign: "center" }}>
               检索中…
+            </div>
+          ) : searchError ? (
+            <div role="alert" style={{ padding: "18px 12px", fontSize: 13, color: "var(--sf-danger)", textAlign: "center" }}>
+              检索失败：{searchError}
             </div>
           ) : hits.length === 0 ? (
             <div style={{ padding: "18px 12px", fontSize: 13, color: "var(--sf-ink-3)", textAlign: "center" }}>

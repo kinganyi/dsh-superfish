@@ -50,6 +50,78 @@ export interface QuestionAnswerItem {
   readonly custom?: string;
 }
 
+export function validateAndNormalizeAnswers(
+  questions: readonly QuestionItemSpec[],
+  provided: readonly QuestionAnswerItem[],
+):
+  | { readonly ok: true; readonly answers: readonly QuestionAnswerItem[] }
+  | { readonly ok: false; readonly code: "INCOMPLETE_ANSWERS"; readonly message: string } {
+  if (!Array.isArray(questions) || questions.length === 0) {
+    return {
+      ok: false,
+      code: "INCOMPLETE_ANSWERS",
+      message: "必须完整回答全部问题（缺失或无效题号：工单无有效问题），系统严禁替人合成默认答复",
+    };
+  }
+  if (!Array.isArray(provided) || provided.length === 0) {
+    const missing = questions.map((q) => q.id).join("、");
+    return {
+      ok: false,
+      code: "INCOMPLETE_ANSWERS",
+      message: `必须完整回答全部问题（缺失或无效题号：${missing}），系统严禁替人合成默认答复`,
+    };
+  }
+
+  const validIds = new Set(questions.map((q) => q.id));
+  const byId = new Map<string, QuestionAnswerItem>();
+  const invalidReasons: string[] = [];
+
+  for (const ans of provided) {
+    const id = typeof ans?.id === "string" ? ans.id.trim() : "";
+    if (!id || !validIds.has(id)) {
+      invalidReasons.push(`未知题号:${id || "<空>"}`);
+      continue;
+    }
+    if (byId.has(id)) {
+      invalidReasons.push(`重复题号:${id}`);
+      continue;
+    }
+    byId.set(id, ans);
+  }
+
+  const normalized: QuestionAnswerItem[] = [];
+  for (const q of questions) {
+    const found = byId.get(q.id);
+    if (!found) {
+      invalidReasons.push(`缺失:${q.id}`);
+      continue;
+    }
+    const selected = Array.isArray(found.selected)
+      ? found.selected.map((s) => String(s).trim()).filter((s) => s.length > 0)
+      : [];
+    const custom = typeof found.custom === "string" ? found.custom.trim() : "";
+    if (selected.length === 0 && custom.length === 0) {
+      invalidReasons.push(`未作答:${q.id}`);
+      continue;
+    }
+    normalized.push({
+      id: q.id,
+      selected,
+      ...(custom.length > 0 ? { custom } : {}),
+    });
+  }
+
+  if (invalidReasons.length > 0) {
+    return {
+      ok: false,
+      code: "INCOMPLETE_ANSWERS",
+      message: `必须完整回答全部问题（缺失或无效题号：${invalidReasons.join("、")}），系统严禁替人合成默认答复`,
+    };
+  }
+
+  return { ok: true, answers: normalized };
+}
+
 export type QuestionTicketStatus =
   | "routed_to_leader"
   | "escalated_to_pm"
@@ -342,16 +414,21 @@ export function computeHonestProgress(
   let doneLeaves = 0;
   let activeLeaves = 0;
   let blockedLeaves = 0;
-  let weightedSum = 0;
+  let leafWeightedSum = 0;
+  let treeMeanSum = 0;
   let treeCount = 0;
 
   for (const t of timelines) {
     if (!t.metrics || t.metrics.totalLeaves === 0) continue;
-    totalLeaves += t.metrics.totalLeaves;
+    const leaves = Number.isFinite(t.metrics.totalLeaves) && t.metrics.totalLeaves > 0 ? t.metrics.totalLeaves : 0;
+    if (leaves === 0) continue;
+    const prog = Number.isFinite(t.metrics.progress) ? Math.max(0, Math.min(1, t.metrics.progress)) : 0;
+    totalLeaves += leaves;
     doneLeaves += t.metrics.parts.done.leaves;
     activeLeaves += t.metrics.parts.active.leaves;
     blockedLeaves += t.metrics.parts.blocked.leaves;
-    weightedSum += t.metrics.progress;
+    leafWeightedSum += prog * leaves;
+    treeMeanSum += prog;
     treeCount += 1;
   }
 
@@ -367,7 +444,8 @@ export function computeHonestProgress(
     };
   }
 
-  const fraction = Math.max(0, Math.min(1, weightedSum / treeCount));
+  const rawFraction = totalLeaves > 0 ? leafWeightedSum / totalLeaves : treeMeanSum / treeCount;
+  const fraction = Math.max(0, Math.min(1, rawFraction));
   const pct = Math.round(fraction * 100);
   if (doneLeaves === totalLeaves) {
     return {
@@ -396,20 +474,27 @@ export function computeHonestProgress(
  * so humans NEVER have to invent English machine keys.
  */
 export function deriveProjectKey(name: string, suffixSeed?: string): string {
-  const ascii = name
-    .trim()
+  const trimmed = name.trim();
+  const ascii = trimmed
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
     .slice(0, 28);
-  if (ascii.length >= 2) return ascii;
   let hash = 2166136261;
-  const src = `${name.trim()}#${suffixSeed ?? ""}`;
+  const src = `${trimmed}#${suffixSeed ?? ""}`;
   for (let i = 0; i < src.length; i += 1) {
     hash ^= src.charCodeAt(i);
     hash = Math.imul(hash, 16777619);
   }
-  return `p-${(hash >>> 0).toString(36).slice(0, 7)}`;
+  const shortHash = (hash >>> 0).toString(36).padStart(5, "0").slice(0, 7);
+  const hasNonAscii = /[^\x20-\x7e]/.test(trimmed);
+  if (ascii.length >= 2) {
+    if (hasNonAscii || ascii.length < 4 || (suffixSeed && suffixSeed.trim().length > 0)) {
+      return `${ascii.slice(0, 21)}-${shortHash.slice(0, 6)}`;
+    }
+    return ascii;
+  }
+  return `p-${shortHash}`;
 }
 
 /**
@@ -512,14 +597,37 @@ export function computeWeightedStreamProgress(
 export function computeLineDiff(beforeText: string, afterText: string): readonly DiffLine[] {
   const a = beforeText.replace(/\r\n/g, "\n").split("\n");
   const b = afterText.replace(/\r\n/g, "\n").split("\n");
-  const m = a.length;
-  const n = b.length;
+
+  // Strip common prefix and suffix first for O(N) fast-path and truthful large-doc diffs
+  let prefixLen = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (prefixLen < minLen && a[prefixLen] === b[prefixLen]) {
+    prefixLen += 1;
+  }
+  let suffixLen = 0;
+  while (
+    suffixLen < minLen - prefixLen &&
+    a[a.length - 1 - suffixLen] === b[b.length - 1 - suffixLen]
+  ) {
+    suffixLen += 1;
+  }
+
+  const prefixLines: DiffLine[] = a.slice(0, prefixLen).map((text) => ({ kind: "same", text }));
+  const suffixLines: DiffLine[] =
+    suffixLen > 0 ? a.slice(a.length - suffixLen).map((text) => ({ kind: "same", text })) : [];
+  const midA = a.slice(prefixLen, a.length - suffixLen);
+  const midB = b.slice(prefixLen, b.length - suffixLen);
+  const m = midA.length;
+  const n = midB.length;
+
+  if (m === 0 && n === 0) return [...prefixLines, ...suffixLines];
 
   // Guard very large docs (> 1500 lines) with linear prefix/suffix fallback
   if (m * n > 2_000_000) {
-    const out: DiffLine[] = [];
-    for (const line of a) out.push({ kind: "remove", text: line });
-    for (const line of b) out.push({ kind: "add", text: line });
+    const out: DiffLine[] = [...prefixLines];
+    for (const line of midA) out.push({ kind: "remove", text: line });
+    for (const line of midB) out.push({ kind: "add", text: line });
+    out.push(...suffixLines);
     return out;
   }
 
@@ -528,33 +636,34 @@ export function computeLineDiff(beforeText: string, afterText: string): readonly
     const row = dp[i]!;
     const nextRow = dp[i + 1]!;
     for (let j = n - 1; j >= 0; j -= 1) {
-      row[j] = a[i] === b[j] ? nextRow[j + 1]! + 1 : Math.max(nextRow[j]!, row[j + 1]!);
+      row[j] = midA[i] === midB[j] ? nextRow[j + 1]! + 1 : Math.max(nextRow[j]!, row[j + 1]!);
     }
   }
 
-  const out: DiffLine[] = [];
+  const out: DiffLine[] = [...prefixLines];
   let i = 0;
   let j = 0;
   while (i < m && j < n) {
-    if (a[i] === b[j]) {
-      out.push({ kind: "same", text: a[i]! });
+    if (midA[i] === midB[j]) {
+      out.push({ kind: "same", text: midA[i]! });
       i += 1;
       j += 1;
     } else if (dp[i + 1]![j]! >= dp[i]![j + 1]!) {
-      out.push({ kind: "remove", text: a[i]! });
+      out.push({ kind: "remove", text: midA[i]! });
       i += 1;
     } else {
-      out.push({ kind: "add", text: b[j]! });
+      out.push({ kind: "add", text: midB[j]! });
       j += 1;
     }
   }
   while (i < m) {
-    out.push({ kind: "remove", text: a[i]! });
+    out.push({ kind: "remove", text: midA[i]! });
     i += 1;
   }
   while (j < n) {
-    out.push({ kind: "add", text: b[j]! });
+    out.push({ kind: "add", text: midB[j]! });
     j += 1;
   }
+  out.push(...suffixLines);
   return out;
 }

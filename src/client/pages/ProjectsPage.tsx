@@ -1,38 +1,33 @@
 /**
- * SuperFish v2.2 `项目` (Projects Governance & Steering) Console Page.
+ * SuperFish v2.3 `项目` (Projects Governance & Steering) Console Page.
  *
- * Product & Architecture Craft:
- *  - Projects & Streams sit above DSH workspaces/folders; supports Multi-Directory bindings
- *    (project-level or stream-level, manageable by Owner or policy-authorized BOTs).
- *  - Zero native `<select>` (100% custom theme-aware `<SfSelect>`).
- *  - Zero raw machine IDs (`prj_...`, `key`, `root_path`) exposed in primary UI.
- *  - One-Screen Viewport-Bounded Shell (`.sf-pane-scroll`) with 3 crisp sub-tabs:
- *      1. `推进小组 & 提问` — Shared Steering Group (Owner + PM BOT + Team Leaders)
- *         + Right-hand「现场提问聚合栏」with blocking Human Required cards & folded Leader audit.
- *      2. `工作线与进度` — Two-level weighted Timeline rollup per Stream, Team Leader assignment,
- *         PM Patrol Report, active sessions + write-scope overlap alerts + claim unassigned sessions.
- *      3. `目标、关键成果与文档` — Structured Key Results (KR), `key={projectKey}` GoalBlock with diff,
- *         Multi-Directory root manager & Project Docs preview.
+ * v2.3 Hardening Upgrades:
+ *  - Modularized sub-components under `src/client/pages/projects/` (`ProgressBars`, `QuestionTicketCard`, `GoalBlock`).
+ *  - Request-sequence race protection across `loadDetail`, room message polling, and doc preview.
+ *  - Full cross-project draft reset when switching projects (zero draft bleed).
+ *  - Adds「新建讨论组」UI entry (`POST /rooms`) and responsive `.sf-steering-grid` breakpoint.
+ *  - IME composition guards on all Enter handlers and zero silent error swallowing.
+ *  - Complete ARIA `role="tablist"` / `role="tab"` / `aria-selected` semantics.
  */
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
   type BotBriefDto,
   type DocContentDto,
-  type DocRecordDto,
-  type HonestProgressDto,
   type ProjectDetailDto,
   type ProjectKeyResultDto,
   type ProjectPatrolReportDto,
   type ProjectSummaryDto,
-  type QuestionTicketDto,
+  type RoomDto,
   type RoomMessageDto,
   type SessionDto,
-  type TimelineMeasureDto,
 } from "../api.ts";
 import { Badge, ErrorBanner, StatusDot } from "../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
-import { KR_STATUS_META, PROJECT_TYPE_ZH, TICKET_STATUS_META } from "../i18n-labels.ts";
+import { KR_STATUS_META, PROJECT_TYPE_ZH } from "../i18n-labels.ts";
+import { GoalBlock } from "./projects/GoalBlock.tsx";
+import { HonestProgressBar, TimelineBar } from "./projects/ProgressBars.tsx";
+import { QuestionTicketCard } from "./projects/QuestionTicketCard.tsx";
 
 type ProjectSubTab = "steering" | "streams" | "goals";
 
@@ -64,446 +59,6 @@ const KR_STATUS_OPTIONS: readonly SfSelectOption<"pending" | "in_progress" | "at
   { value: "achieved", label: "已达成" },
 ];
 
-function HonestProgressBar(props: { readonly progress: HonestProgressDto; readonly compact?: boolean }): ReactNode {
-  const { progress } = props;
-  const pct = progress.fraction === null ? 0 : Math.round(progress.fraction * 100);
-  const donePct = progress.totalLeaves > 0 ? (progress.doneLeaves / progress.totalLeaves) * 100 : 0;
-  const activePct = progress.totalLeaves > 0 ? (progress.activeLeaves / progress.totalLeaves) * 100 : 0;
-  const blockedPct = progress.totalLeaves > 0 ? (progress.blockedLeaves / progress.totalLeaves) * 100 : 0;
-
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-      <div
-        style={{
-          height: props.compact ? 6 : 7,
-          borderRadius: 999,
-          overflow: "hidden",
-          display: "flex",
-          background: "var(--sf-bg)",
-          border: "1px solid var(--sf-border)",
-        }}
-      >
-        {progress.state !== "not_started" && (
-          <>
-            {donePct > 0 && <div style={{ width: `${donePct}%`, background: "var(--sf-ok)" }} />}
-            {activePct > 0 && <div style={{ width: `${activePct}%`, background: "var(--sf-accent)" }} />}
-            {blockedPct > 0 && <div style={{ width: `${blockedPct}%`, background: "var(--sf-danger)" }} />}
-            {donePct === 0 && activePct === 0 && blockedPct === 0 && pct > 0 && (
-              <div style={{ width: `${pct}%`, background: "var(--sf-ok)" }} />
-            )}
-          </>
-        )}
-      </div>
-      {!props.compact && (
-        <div className="sf-num" style={{ display: "flex", gap: 10, fontSize: 11.5, color: "var(--sf-ink-3)", flexWrap: "wrap" }}>
-          <span>{progress.label}</span>
-          {progress.totalLeaves > 0 && (
-            <span>完成 {progress.doneLeaves}/{progress.totalLeaves}</span>
-          )}
-          {progress.activeLeaves > 0 && <span style={{ color: "var(--sf-accent)" }}>进行中 {progress.activeLeaves}</span>}
-          {progress.blockedLeaves > 0 && <span style={{ color: "var(--sf-danger)" }}>阻塞 {progress.blockedLeaves}</span>}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function TimelineBar(props: { readonly metrics: TimelineMeasureDto }): ReactNode {
-  const { parts, progress, totalLeaves } = props.metrics;
-  const pct = Math.round(progress * 100);
-  return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-      <div
-        style={{
-          height: 6,
-          borderRadius: 999,
-          overflow: "hidden",
-          display: "flex",
-          background: "var(--sf-bg)",
-          border: "1px solid var(--sf-border)",
-        }}
-      >
-        {parts.done.fraction > 0 && <div style={{ width: `${parts.done.fraction * 100}%`, background: "var(--sf-ok)" }} />}
-        {parts.active.fraction > 0 && <div style={{ width: `${parts.active.fraction * 100}%`, background: "var(--sf-accent)" }} />}
-        {parts.blocked.fraction > 0 && <div style={{ width: `${parts.blocked.fraction * 100}%`, background: "var(--sf-danger)" }} />}
-      </div>
-      <div className="sf-num" style={{ display: "flex", gap: 10, fontSize: 11.5, color: "var(--sf-ink-3)", flexWrap: "wrap" }}>
-        <span>进度 {pct}%</span>
-        <span>完成 {parts.done.leaves}/{totalLeaves}</span>
-        {parts.active.leaves > 0 && <span style={{ color: "var(--sf-accent)" }}>进行中 {parts.active.leaves}</span>}
-        {parts.blocked.leaves > 0 && <span style={{ color: "var(--sf-danger)" }}>阻塞 {parts.blocked.leaves}</span>}
-      </div>
-    </div>
-  );
-}
-
-/**
- * Interactive Question Answer Card — lets Owner answer an escalated/blocking execution BOT question
- * directly from the Project Steering Group sidebar, physically unblocking the DSH session!
- */
-function QuestionTicketCard(props: {
-  readonly ticket: QuestionTicketDto;
-  readonly onAnswered: () => Promise<void>;
-  readonly onError: (err: { readonly code: string; readonly message: string }) => void;
-}): ReactNode {
-  const { ticket } = props;
-  const isHumanRequired = ticket.status === "awaiting_human";
-  const isOpen = ticket.status === "awaiting_human" || ticket.status === "routed_to_leader" || ticket.status === "escalated_to_pm";
-  const [expandedAnswer, setExpandedAnswer] = useState<boolean>(isHumanRequired);
-  const [selectedMap, setSelectedMap] = useState<Record<string, string[]>>({});
-  const [customMap, setCustomMap] = useState<Record<string, string>>({});
-  const [submitting, setSubmitting] = useState<boolean>(false);
-
-  const toggleOption = (qId: string, label: string, multi?: boolean): void => {
-    setSelectedMap((prev) => {
-      const cur = prev[qId] ?? [];
-      if (multi) {
-        return { ...prev, [qId]: cur.includes(label) ? cur.filter((x) => x !== label) : [...cur, label] };
-      }
-      return { ...prev, [qId]: cur.includes(label) ? [] : [label] };
-    });
-  };
-
-  const handleSubmit = async (): Promise<void> => {
-    const answers = ticket.questions.map((q) => ({
-      id: q.id,
-      selected: selectedMap[q.id] ?? [],
-      custom: (customMap[q.id] ?? "").trim() || undefined,
-    }));
-    const hasAny = answers.some((a) => a.selected.length > 0 || (a.custom && a.custom.length > 0));
-    if (!hasAny) return;
-    setSubmitting(true);
-    const res = await fetchSuperfish(`/questions/${encodeURIComponent(ticket.ticketId)}/answer`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ actorKind: "human", answers }),
-    });
-    setSubmitting(false);
-    if (!res.ok) {
-      props.onError({ code: res.code, message: res.message });
-      return;
-    }
-    await props.onAnswered();
-  };
-
-  const statusMeta = TICKET_STATUS_META[ticket.status] ?? { label: ticket.status, tone: "neutral" as const };
-
-  return (
-    <div
-      style={{
-        padding: "11px 12px",
-        borderRadius: 9,
-        background: isHumanRequired ? "var(--sf-danger-soft)" : "var(--sf-surface-subtle)",
-        border: `1px solid ${isHumanRequired ? "var(--sf-danger-border)" : "var(--sf-border)"}`,
-        display: "flex",
-        flexDirection: "column",
-        gap: 8,
-      }}
-    >
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
-          {ticket.streamName && <Badge tone="neutral">{ticket.streamName}</Badge>}
-        </div>
-        <span style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>
-          提问者：{ticket.sourceBotName ?? "执行成员"}
-          {ticket.leaderBotName ? ` → ${ticket.leaderBotName}` : ""}
-        </span>
-      </div>
-
-      {ticket.leaderContext && (
-        <div style={{ fontSize: 12.5, color: "var(--sf-ink)", background: "var(--sf-surface)", padding: "7px 9px", borderRadius: 7, border: "1px solid var(--sf-border)" }}>
-          <strong style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>负责人背景说明：</strong>
-          <div>{ticket.leaderContext}</div>
-          {ticket.recommendation && (
-            <div style={{ marginTop: 4, color: "var(--sf-accent)" }}>建议方案：{ticket.recommendation}</div>
-          )}
-        </div>
-      )}
-
-      {ticket.questions.map((q) => {
-        const picked = selectedMap[q.id] ?? [];
-        return (
-          <div key={q.id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <div style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink)" }}>
-              {q.header ? `【${q.header}】` : ""}
-              {q.question}
-            </div>
-            {isOpen && expandedAnswer && (
-              <>
-                {q.options && q.options.length > 0 && (
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {q.options.map((opt) => {
-                      const active = picked.includes(opt.label);
-                      return (
-                        <button
-                          key={opt.label}
-                          type="button"
-                          className={`sf-btn ${active ? "sf-btn-primary" : ""}`}
-                          style={{ fontSize: 12 }}
-                          onClick={() => toggleOption(q.id, opt.label, q.multiSelect)}
-                          title={opt.description}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-                <input
-                  className="sf-input"
-                  placeholder="输入您的答复或补充要求…"
-                  value={customMap[q.id] ?? ""}
-                  onChange={(e) => setCustomMap((prev) => ({ ...prev, [q.id]: e.target.value }))}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void handleSubmit();
-                  }}
-                />
-              </>
-            )}
-          </div>
-        );
-      })}
-
-      {isOpen ? (
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-          {!isHumanRequired && (
-            <button type="button" className="sf-btn" onClick={() => setExpandedAnswer((v) => !v)}>
-              {expandedAnswer ? "收起" : "由我直接代答"}
-            </button>
-          )}
-          {expandedAnswer && (
-            <button
-              type="button"
-              className="sf-btn sf-btn-primary"
-              disabled={submitting}
-              onClick={() => void handleSubmit()}
-            >
-              {submitting ? "提交中…" : "提交答复并恢复执行"}
-            </button>
-          )}
-        </div>
-      ) : (
-        ticket.answers && ticket.answers.length > 0 && (
-          <div style={{ fontSize: 12, color: "var(--sf-ok)", background: "var(--sf-ok-soft)", padding: "6px 9px", borderRadius: 6 }}>
-            已由 {ticket.handledByKind === "human" ? "您（所有者）" : (ticket.leaderBotName ?? "负责人")} 答复：
-            {ticket.answers.map((a) => [...a.selected, ...(a.custom ? [a.custom] : [])].join(" / ")).filter(Boolean).join("；")}
-          </div>
-        )
-      )}
-    </div>
-  );
-}
-
-/**
- * Isolated GoalBlock mounted with `key={projectKey}` to guarantee zero cross-project draft bleed.
- * Uses `<SfSelect>` for version selector (zero native `<select>`!).
- */
-function GoalBlock(props: {
-  readonly projectKey: string;
-  readonly projectName: string;
-  readonly goalDoc: ProjectDetailDto["goalDoc"];
-  readonly onSaved: () => Promise<void>;
-}): ReactNode {
-  const versions = props.goalDoc?.versions ?? [];
-  const [selectedDocId, setSelectedDocId] = useState<string>(props.goalDoc?.docId ?? "");
-  const [showDiff, setShowDiff] = useState<boolean>(false);
-  const [loadedDoc, setLoadedDoc] = useState<DocContentDto | null>(null);
-  const [editing, setEditing] = useState<boolean>(false);
-  const [draftTitle, setDraftTitle] = useState<string>(props.goalDoc?.title ?? `${props.projectName} 目标`);
-  const [draftContent, setDraftContent] = useState<string>(props.goalDoc?.content ?? "");
-  const [saving, setSaving] = useState<boolean>(false);
-  const [feedback, setFeedback] = useState<string | null>(null);
-
-  useEffect(() => {
-    setSelectedDocId(props.goalDoc?.docId ?? "");
-    setDraftTitle(props.goalDoc?.title ?? `${props.projectName} 目标`);
-    setDraftContent(props.goalDoc?.content ?? "");
-    setLoadedDoc(null);
-    setShowDiff(false);
-    setEditing(false);
-  }, [props.goalDoc, props.projectName]);
-
-  const loadVersionContent = useCallback(
-    async (docId: string, diffMode: boolean) => {
-      if (!docId) return;
-      const idx = versions.findIndex((v) => v.docId === docId);
-      const prevDoc = idx >= 0 && idx + 1 < versions.length ? versions[idx + 1] : null;
-      const qs = diffMode && prevDoc ? `?compareTo=${encodeURIComponent(prevDoc.docId)}` : "";
-      const res = await fetchSuperfish<DocContentDto>(`/docs/${encodeURIComponent(docId)}/content${qs}`);
-      if (res.ok) setLoadedDoc(res.data);
-    },
-    [versions],
-  );
-
-  const handleVersionChange = (nextId: string): void => {
-    setSelectedDocId(nextId);
-    void loadVersionContent(nextId, showDiff);
-  };
-
-  const handleToggleDiff = (): void => {
-    const next = !showDiff;
-    setShowDiff(next);
-    if (selectedDocId) void loadVersionContent(selectedDocId, next);
-  };
-
-  const handleSaveGoal = async (): Promise<void> => {
-    if (!draftContent.trim()) return;
-    setSaving(true);
-    setFeedback(null);
-    const res = await fetchSuperfish<DocRecordDto>(
-      `/projects/${encodeURIComponent(props.projectKey)}/goal`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ title: draftTitle, content: draftContent }),
-      },
-    );
-    setSaving(false);
-    if (!res.ok) {
-      setFeedback(`保存失败：${res.message}`);
-      return;
-    }
-    setEditing(false);
-    setFeedback(`已原子保存为第 ${res.data.version} 版`);
-    await props.onSaved();
-  };
-
-  const versionOptions: SfSelectOption[] = useMemo(
-    () =>
-      versions.map((v) => ({
-        value: v.docId,
-        label: `第 ${v.version} 版 ${v.status === "active" ? "（当前）" : "（历史）"}`,
-      })),
-    [versions],
-  );
-
-  const displayContent = loadedDoc ? loadedDoc.content : (props.goalDoc?.content ?? "");
-  const displayVersion = loadedDoc ? loadedDoc.doc.version : props.goalDoc?.version;
-
-  return (
-    <section className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <strong style={{ fontSize: 14 }}>项目总目标说明</strong>
-          {displayVersion !== undefined && <Badge tone="accent">v{displayVersion}</Badge>}
-          {versions.length > 1 && (
-            <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>共 {versions.length} 个版本</span>
-          )}
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          {versions.length > 1 && !editing && (
-            <>
-              <SfSelect
-                ariaLabel="选择目标版本"
-                value={selectedDocId}
-                options={versionOptions}
-                onChange={handleVersionChange}
-                style={{ minWidth: 142 }}
-              />
-              <button
-                type="button"
-                className={`sf-btn ${showDiff ? "sf-btn-primary" : ""}`}
-                onClick={handleToggleDiff}
-              >
-                {showDiff ? "退出对比" : "对比上一版"}
-              </button>
-            </>
-          )}
-          <button
-            type="button"
-            className="sf-btn"
-            onClick={() => {
-              setEditing((prev) => !prev);
-              setFeedback(null);
-            }}
-          >
-            {editing ? "取消编辑" : props.goalDoc ? "修订目标" : "撰写目标"}
-          </button>
-        </div>
-      </div>
-
-      {feedback && (
-        <div style={{ fontSize: 12.5, color: feedback.startsWith("保存失败") ? "var(--sf-danger)" : "var(--sf-ok)" }}>
-          {feedback}
-        </div>
-      )}
-
-      {editing ? (
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-          <input
-            type="text"
-            className="sf-input"
-            value={draftTitle}
-            onChange={(e) => setDraftTitle(e.target.value)}
-            placeholder="目标文档标题"
-          />
-          <textarea
-            className="sf-textarea"
-            rows={8}
-            value={draftContent}
-            onChange={(e) => setDraftContent(e.target.value)}
-            placeholder="用自然语言描述本项目要达成的总目标、阶段边界与不可妥协红线…"
-          />
-          <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-            <button type="button" className="sf-btn" onClick={() => setEditing(false)}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="sf-btn sf-btn-primary"
-              disabled={saving || !draftContent.trim()}
-              onClick={() => void handleSaveGoal()}
-            >
-              {saving ? "保存中…" : "保存为新版本"}
-            </button>
-          </div>
-        </div>
-      ) : !props.goalDoc ? (
-        <div style={{ fontSize: 13, color: "var(--sf-ink-3)", padding: "6px 0" }}>
-          尚未撰写项目总目标。建议与项目经理 BOT 对齐后点击「撰写目标」定稿。
-        </div>
-      ) : showDiff && loadedDoc?.diff ? (
-        <div
-          className="sf-pane-scroll"
-          style={{
-            border: "1px solid var(--sf-border)",
-            borderRadius: 8,
-            maxHeight: 280,
-            background: "var(--sf-surface-subtle)",
-          }}
-        >
-          {loadedDoc.diff.map((line, i) => (
-            <div
-              key={i}
-              className="sf-diff-line"
-              style={{
-                background:
-                  line.kind === "add"
-                    ? "var(--sf-ok-soft)"
-                    : line.kind === "remove"
-                      ? "var(--sf-danger-soft)"
-                      : "transparent",
-                color:
-                  line.kind === "add"
-                    ? "var(--sf-ok)"
-                    : line.kind === "remove"
-                      ? "var(--sf-danger)"
-                      : "var(--sf-ink-2)",
-              }}
-            >
-              {line.kind === "add" ? "+ " : line.kind === "remove" ? "- " : "  "}
-              {line.text}
-            </div>
-          ))}
-        </div>
-      ) : (
-        <pre className="sf-pre" style={{ maxHeight: 260 }}>{displayContent || "（文档内容为空）"}</pre>
-      )}
-    </section>
-  );
-}
-
 export function ProjectsPage(props: {
   readonly openSession?: (sessionId: string) => void;
   readonly onOverviewChanged?: () => void;
@@ -520,7 +75,7 @@ export function ProjectsPage(props: {
   const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Clean project creation form (ZERO key or root_path jargon!)
+  // Clean project creation form
   const [creatingProject, setCreatingProject] = useState<boolean>(false);
   const [newName, setNewName] = useState<string>("");
   const [newType, setNewType] = useState<"code" | "content" | "ops" | "mixed">("code");
@@ -545,11 +100,14 @@ export function ProjectsPage(props: {
   // PM Patrol report
   const [patrolReport, setPatrolReport] = useState<ProjectPatrolReportDto | null>(null);
 
-  // Steering Group & Question sidebar
+  // Steering Group, New Room & Question sidebar
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
   const [roomMessages, setRoomMessages] = useState<readonly RoomMessageDto[]>([]);
   const [newMsgBody, setNewMsgBody] = useState<string>("");
   const [newMsgKind, setNewMsgKind] = useState<"broadcast" | "decision" | "handoff" | "status">("broadcast");
+  const [creatingRoom, setCreatingRoom] = useState<boolean>(false);
+  const [newRoomName, setNewRoomName] = useState<string>("");
+  const [newRoomTopic, setNewRoomTopic] = useState<string>("");
   const [showLeaderAudit, setShowLeaderAudit] = useState<boolean>(false);
 
   // Key Results & Docs
@@ -559,6 +117,39 @@ export function ProjectsPage(props: {
   const [krStreamDraft, setKrStreamDraft] = useState<string>("");
   const [krOwnerDraft, setKrOwnerDraft] = useState<string>("");
   const [previewDoc, setPreviewDoc] = useState<DocContentDto | null>(null);
+
+  // Race-condition sequence refs
+  const detailReqSeqRef = useRef<number>(0);
+  const roomReqSeqRef = useRef<number>(0);
+  const previewDocReqSeqRef = useRef<number>(0);
+
+  const resetProjectDrafts = useCallback(() => {
+    setAddingRoot(false);
+    setRootPathDraft("");
+    setRootLabelDraft("");
+    setRootStreamDraft("");
+    setCreatingStream(false);
+    setStreamNameDraft("");
+    setStreamDescDraft("");
+    setStreamLeaderDraft("");
+    setStreamWeightDraft("50");
+    setEditingWeightId(null);
+    setWeightDraft("");
+    setClaimStreamId("");
+    setPatrolReport(null);
+    setCreatingRoom(false);
+    setNewRoomName("");
+    setNewRoomTopic("");
+    setNewMsgBody("");
+    setNewMsgKind("broadcast");
+    setShowLeaderAudit(false);
+    setAddingKr(false);
+    setKrTitleDraft("");
+    setKrAcceptDraft("");
+    setKrStreamDraft("");
+    setKrOwnerDraft("");
+    setPreviewDoc(null);
+  }, []);
 
   const loadList = useCallback(async () => {
     setLoadingList(true);
@@ -572,7 +163,8 @@ export function ProjectsPage(props: {
       setLoadingList(false);
       return;
     }
-    setError(null);
+    const partialErr = !bRes.ok ? bRes : !uRes.ok ? uRes : null;
+    setError(partialErr ? { code: partialErr.code, message: partialErr.message } : null);
     setProjects(pRes.data);
     if (bRes.ok) setBots(bRes.data);
     if (uRes.ok) setUnassigned(uRes.data);
@@ -588,19 +180,20 @@ export function ProjectsPage(props: {
   }, []);
 
   const loadDetail = useCallback(async (key: string) => {
+    const mySeq = ++detailReqSeqRef.current;
     if (!key) {
       setDetail(null);
+      setSelectedRoomId(null);
+      setRoomMessages([]);
       return;
     }
     const res = await fetchSuperfish<ProjectDetailDto>(`/projects/${encodeURIComponent(key)}`);
+    if (mySeq !== detailReqSeqRef.current) return;
     if (!res.ok) {
       setError({ code: res.code, message: res.message });
       return;
     }
     setDetail(res.data);
-    setAddingRoot(false);
-    setPatrolReport(null);
-    setPreviewDoc(null);
     const preferredRoom = res.data.steeringRoom ?? res.data.rooms[0] ?? null;
     if (preferredRoom) {
       setSelectedRoomId((prev) =>
@@ -617,10 +210,17 @@ export function ProjectsPage(props: {
   }, [loadList]);
 
   useEffect(() => {
+    resetProjectDrafts();
+    setSelectedRoomId(null);
+    setRoomMessages([]);
+    previewDocReqSeqRef.current += 1;
+    roomReqSeqRef.current += 1;
     if (selectedKey) void loadDetail(selectedKey);
-  }, [selectedKey, loadDetail]);
+    else setDetail(null);
+  }, [selectedKey, loadDetail, resetProjectDrafts]);
 
   useEffect(() => {
+    const mySeq = ++roomReqSeqRef.current;
     if (!selectedRoomId) {
       setRoomMessages([]);
       return;
@@ -628,7 +228,12 @@ export function ProjectsPage(props: {
     void fetchSuperfish<readonly RoomMessageDto[]>(
       `/rooms/${encodeURIComponent(selectedRoomId)}/messages`,
     ).then((res) => {
-      if (res.ok) setRoomMessages(res.data);
+      if (mySeq !== roomReqSeqRef.current) return;
+      if (!res.ok) {
+        setError({ code: res.code, message: `讨论组消息加载失败：${res.message}` });
+        return;
+      }
+      setRoomMessages(res.data);
     });
   }, [selectedRoomId]);
 
@@ -666,6 +271,7 @@ export function ProjectsPage(props: {
 
   const handleCreateProject = async (): Promise<void> => {
     if (!newName.trim()) return;
+    setError(null);
     const res = await fetchSuperfish<ProjectSummaryDto>("/projects", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -693,6 +299,7 @@ export function ProjectsPage(props: {
     readonly leaderQuestionIntercept?: boolean;
   }): Promise<void> => {
     if (!detail) return;
+    setError(null);
     const res = await fetchSuperfish<ProjectSummaryDto>(
       `/projects/${encodeURIComponent(detail.project.key)}/governance`,
       {
@@ -710,6 +317,7 @@ export function ProjectsPage(props: {
 
   const handleAddRoot = async (): Promise<void> => {
     if (!detail || !rootPathDraft.trim()) return;
+    setError(null);
     const res = await fetchSuperfish(
       `/projects/${encodeURIComponent(detail.project.key)}/roots`,
       {
@@ -736,15 +344,21 @@ export function ProjectsPage(props: {
 
   const handleRemoveRoot = async (rootId: string): Promise<void> => {
     if (!detail) return;
+    setError(null);
     const res = await fetchSuperfish(
       `/projects/${encodeURIComponent(detail.project.key)}/roots/${encodeURIComponent(rootId)}`,
       { method: "DELETE" },
     );
-    if (res.ok) await Promise.all([loadList(), loadDetail(detail.project.key)]);
+    if (!res.ok) {
+      setError({ code: res.code, message: `解除目录关联失败：${res.message}` });
+      return;
+    }
+    await Promise.all([loadList(), loadDetail(detail.project.key)]);
   };
 
   const handleCreateStream = async (): Promise<void> => {
     if (!detail || !streamNameDraft.trim()) return;
+    setError(null);
     const res = await fetchSuperfish(
       `/projects/${encodeURIComponent(detail.project.key)}/streams`,
       {
@@ -772,6 +386,7 @@ export function ProjectsPage(props: {
 
   const handleAssignStreamLeader = async (streamId: string, leaderBotId: string): Promise<void> => {
     if (!detail) return;
+    setError(null);
     const res = await fetchSuperfish(
       `/projects/${encodeURIComponent(detail.project.key)}/streams/${encodeURIComponent(streamId)}/leader`,
       {
@@ -780,13 +395,18 @@ export function ProjectsPage(props: {
         body: JSON.stringify({ leaderBotId: leaderBotId || null }),
       },
     );
-    if (res.ok) await loadDetail(detail.project.key);
+    if (!res.ok) {
+      setError({ code: res.code, message: `调整工作线负责人失败：${res.message}` });
+      return;
+    }
+    await loadDetail(detail.project.key);
   };
 
   const handleSaveWeight = async (streamId: string): Promise<void> => {
     if (!detail) return;
     const val = Number(weightDraft);
     if (!Number.isFinite(val)) return;
+    setError(null);
     const res = await fetchSuperfish(
       `/projects/${encodeURIComponent(detail.project.key)}/streams/${encodeURIComponent(streamId)}/weight`,
       {
@@ -805,37 +425,77 @@ export function ProjectsPage(props: {
 
   const handleRunPatrol = async (): Promise<void> => {
     if (!detail) return;
+    setError(null);
     const res = await fetchSuperfish<ProjectPatrolReportDto>(
       `/projects/${encodeURIComponent(detail.project.key)}/patrol`,
     );
-    if (res.ok) setPatrolReport(res.data);
+    if (!res.ok) {
+      setError({ code: res.code, message: `项目巡视失败：${res.message}` });
+      return;
+    }
+    setPatrolReport(res.data);
   };
 
   const handleClaimSession = async (sessionUid: string): Promise<void> => {
     if (!detail) return;
+    setError(null);
     const res = await fetchSuperfish(`/sessions/${encodeURIComponent(sessionUid)}/claim`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ projectId: detail.project.projectId, streamId: claimStreamId || null }),
     });
-    if (res.ok) {
-      await Promise.all([loadList(), loadDetail(detail.project.key)]);
-      props.onOverviewChanged?.();
+    if (!res.ok) {
+      setError({ code: res.code, message: `认领会话失败：${res.message}` });
+      return;
     }
+    setNotice("已将该会话归入本项目");
+    await Promise.all([loadList(), loadDetail(detail.project.key)]);
+    props.onOverviewChanged?.();
   };
 
   const handleSwitchBot = async (sessionUid: string, botId: string): Promise<void> => {
     if (!detail || !botId) return;
+    setError(null);
     const res = await fetchSuperfish(`/sessions/${encodeURIComponent(sessionUid)}/bot`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ botId }),
     });
-    if (res.ok) await loadDetail(detail.project.key);
+    if (!res.ok) {
+      setError({ code: res.code, message: `切换会话执行 BOT 失败：${res.message}` });
+      return;
+    }
+    await loadDetail(detail.project.key);
+  };
+
+  const handleCreateRoom = async (): Promise<void> => {
+    if (!detail || !newRoomName.trim()) return;
+    setError(null);
+    const res = await fetchSuperfish<RoomDto>("/rooms", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        projectId: detail.project.projectId,
+        name: newRoomName.trim(),
+        topic: newRoomTopic.trim(),
+        actor: "owner",
+      }),
+    });
+    if (!res.ok) {
+      setError({ code: res.code, message: `新建讨论组失败：${res.message}` });
+      return;
+    }
+    setCreatingRoom(false);
+    setNewRoomName("");
+    setNewRoomTopic("");
+    setNotice(`已新建讨论组「${res.data.name}」`);
+    await loadDetail(detail.project.key);
+    setSelectedRoomId(res.data.roomId);
   };
 
   const handlePostMessage = async (): Promise<void> => {
     if (!selectedRoomId || !newMsgBody.trim()) return;
+    setError(null);
     const res = await fetchSuperfish<RoomMessageDto>(
       `/rooms/${encodeURIComponent(selectedRoomId)}/messages`,
       {
@@ -844,14 +504,17 @@ export function ProjectsPage(props: {
         body: JSON.stringify({ body: newMsgBody.trim(), kind: newMsgKind }),
       },
     );
-    if (res.ok) {
-      setNewMsgBody("");
-      setRoomMessages((prev) => [...prev, res.data]);
+    if (!res.ok) {
+      setError({ code: res.code, message: `发言发送失败：${res.message}` });
+      return;
     }
+    setNewMsgBody("");
+    setRoomMessages((prev) => [...prev, res.data]);
   };
 
   const handleSaveKr = async (): Promise<void> => {
     if (!detail || !krTitleDraft.trim()) return;
+    setError(null);
     const res = await fetchSuperfish<ProjectKeyResultDto>(
       `/projects/${encodeURIComponent(detail.project.key)}/key-results`,
       {
@@ -880,6 +543,7 @@ export function ProjectsPage(props: {
 
   const handleUpdateKrStatus = async (kr: ProjectKeyResultDto, status: ProjectKeyResultDto["status"]): Promise<void> => {
     if (!detail) return;
+    setError(null);
     const progressPct = status === "achieved" ? 100 : status === "pending" ? 0 : Math.max(kr.progressPct, 30);
     const res = await fetchSuperfish(
       `/projects/${encodeURIComponent(detail.project.key)}/key-results`,
@@ -897,18 +561,34 @@ export function ProjectsPage(props: {
         }),
       },
     );
-    if (res.ok) await loadDetail(detail.project.key);
+    if (!res.ok) {
+      setError({ code: res.code, message: `更新关键成果状态失败：${res.message}` });
+      return;
+    }
+    await loadDetail(detail.project.key);
   };
 
   const handleDeleteKr = async (krId: string): Promise<void> => {
     if (!detail) return;
+    setError(null);
     const res = await fetchSuperfish(`/key-results/${encodeURIComponent(krId)}`, { method: "DELETE" });
-    if (res.ok) await Promise.all([loadList(), loadDetail(detail.project.key)]);
+    if (!res.ok) {
+      setError({ code: res.code, message: `移除关键成果失败：${res.message}` });
+      return;
+    }
+    await Promise.all([loadList(), loadDetail(detail.project.key)]);
   };
 
   const handlePreviewDoc = async (docId: string): Promise<void> => {
+    const mySeq = ++previewDocReqSeqRef.current;
+    setError(null);
     const res = await fetchSuperfish<DocContentDto>(`/docs/${encodeURIComponent(docId)}/content`);
-    if (res.ok) setPreviewDoc(res.data);
+    if (mySeq !== previewDocReqSeqRef.current) return;
+    if (!res.ok) {
+      setError({ code: res.code, message: `预览文档失败：${res.message}` });
+      return;
+    }
+    setPreviewDoc(res.data);
   };
 
   const totalWeight = useMemo(
@@ -1228,7 +908,7 @@ export function ProjectsPage(props: {
                     <input
                       className="sf-input sf-mono"
                       style={{ flex: 2, minWidth: 200 }}
-                      placeholder="本地目录路径（如 I:/app/my-repo）"
+                      placeholder="本地目录路径（如工作区或代码仓绝对路径）"
                       value={rootPathDraft}
                       onChange={(e) => setRootPathDraft(e.target.value)}
                     />
@@ -1258,6 +938,7 @@ export function ProjectsPage(props: {
                     <button
                       type="button"
                       role="tab"
+                      aria-selected={subTab === "steering"}
                       className="sf-subtab"
                       data-active={subTab === "steering"}
                       onClick={() => setSubTab("steering")}
@@ -1270,6 +951,7 @@ export function ProjectsPage(props: {
                     <button
                       type="button"
                       role="tab"
+                      aria-selected={subTab === "streams"}
                       className="sf-subtab"
                       data-active={subTab === "streams"}
                       onClick={() => setSubTab("streams")}
@@ -1279,6 +961,7 @@ export function ProjectsPage(props: {
                     <button
                       type="button"
                       role="tab"
+                      aria-selected={subTab === "goals"}
                       className="sf-subtab"
                       data-active={subTab === "goals"}
                       onClick={() => setSubTab("goals")}
@@ -1291,14 +974,7 @@ export function ProjectsPage(props: {
 
               {/* ── Sub-Tab 1: Project Steering Group + Live Question Sidebar ── */}
               {subTab === "steering" && (
-                <div
-                  style={{
-                    display: "grid",
-                    gridTemplateColumns: "minmax(0, 1.15fr) minmax(300px, 0.85fr)",
-                    gap: 12,
-                    alignItems: "start",
-                  }}
-                >
+                <div className="sf-steering-grid">
                   {/* Left: Project Steering Group Chat */}
                   <section className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -1308,16 +984,66 @@ export function ProjectsPage(props: {
                           您、项目经理与各工作线负责人的共享对齐空间，用来共同校准总目标、关键成果与工作线权重
                         </div>
                       </div>
-                      {detail.rooms.length > 1 && selectedRoomId && (
-                        <SfSelect
-                          ariaLabel="切换讨论组"
-                          value={selectedRoomId}
-                          options={roomOptions}
-                          onChange={setSelectedRoomId}
-                          style={{ minWidth: 160 }}
-                        />
-                      )}
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        {detail.rooms.length > 1 && selectedRoomId && (
+                          <SfSelect
+                            ariaLabel="切换讨论组"
+                            value={selectedRoomId}
+                            options={roomOptions}
+                            onChange={setSelectedRoomId}
+                            style={{ minWidth: 155 }}
+                          />
+                        )}
+                        <button
+                          type="button"
+                          className="sf-btn"
+                          onClick={() => setCreatingRoom((v) => !v)}
+                        >
+                          {creatingRoom ? "取消" : "+ 新建讨论组"}
+                        </button>
+                      </div>
                     </div>
+
+                    {creatingRoom && (
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", padding: "8px 10px", borderRadius: 8, background: "var(--sf-bg)" }}>
+                        <input
+                          className="sf-input"
+                          style={{ flex: 1, minWidth: 140 }}
+                          placeholder="讨论组名称（如 联调专项组）"
+                          value={newRoomName}
+                          onChange={(e) => setNewRoomName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                            if (e.key === "Enter" && newRoomName.trim()) {
+                              e.preventDefault();
+                              void handleCreateRoom();
+                            }
+                          }}
+                        />
+                        <input
+                          className="sf-input"
+                          style={{ flex: 1.3, minWidth: 150 }}
+                          placeholder="议题说明（可选）"
+                          value={newRoomTopic}
+                          onChange={(e) => setNewRoomTopic(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                            if (e.key === "Enter" && newRoomName.trim()) {
+                              e.preventDefault();
+                              void handleCreateRoom();
+                            }
+                          }}
+                        />
+                        <button
+                          type="button"
+                          className="sf-btn sf-btn-primary"
+                          disabled={!newRoomName.trim()}
+                          onClick={() => void handleCreateRoom()}
+                        >
+                          创建讨论组
+                        </button>
+                      </div>
+                    )}
 
                     <div
                       className="sf-pane-scroll"
@@ -1380,7 +1106,11 @@ export function ProjectsPage(props: {
                         value={newMsgBody}
                         onChange={(e) => setNewMsgBody(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter") void handlePostMessage();
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void handlePostMessage();
+                          }
                         }}
                       />
                       <button

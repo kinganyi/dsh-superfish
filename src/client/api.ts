@@ -615,7 +615,7 @@ export interface HumanStoryCardDto {
   readonly impactSummary: string;
   readonly safetyBadge: string;
   readonly coldStartNote: string | null;
-  readonly provenanceKind: "memory" | "function" | "vault_doc";
+  readonly provenanceKind: "admission" | "memory" | "function" | "vault_doc";
   readonly provenanceId: string;
 }
 
@@ -761,6 +761,19 @@ export interface AuditRowDto {
   readonly targetId: string;
   readonly decision: "allow" | "deny";
   readonly reason: string;
+  readonly onBehalfOf?: string | null;
+  readonly recordedBy?: string | null;
+  readonly delegationRef?: string | null;
+}
+
+export interface ExecutorDispatchResultDto {
+  readonly ok: boolean;
+  readonly code: string;
+  readonly message: string;
+  readonly approvalId?: string;
+  readonly stdout?: string;
+  readonly stderr?: string;
+  readonly dryRun?: boolean;
 }
 
 export interface AiBudgetDto {
@@ -805,7 +818,7 @@ export interface SettingsOverviewDto {
 
 export type FetchResult<T> =
   | { readonly ok: true; readonly data: T; readonly durationMs: number; readonly ts: string }
-  | { readonly ok: false; readonly code: string; readonly message: string };
+  | { readonly ok: false; readonly code: string; readonly message: string; readonly detailData?: unknown };
 
 export async function fetchSuperfish<T>(
   path: string,
@@ -831,16 +844,17 @@ export async function fetchSuperfish<T>(
         message: `非 JSON 响应 (HTTP ${res.status})`,
       };
     }
-    if (!res.ok || !parsed.ok || parsed.data === null) {
+    if (!res.ok || !parsed.ok || parsed.data === undefined) {
       return {
         ok: false,
         code: parsed.error?.code ?? `HTTP_${res.status}`,
         message: parsed.error?.message ?? `请求失败 (HTTP ${res.status})`,
+        ...(parsed.data !== null && parsed.data !== undefined ? { detailData: parsed.data } : {}),
       };
     }
     return {
       ok: true,
-      data: parsed.data,
+      data: parsed.data as T,
       durationMs: parsed.meta?.durationMs ?? 0,
       ts: parsed.meta?.ts ?? "",
     };

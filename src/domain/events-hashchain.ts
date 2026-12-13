@@ -29,11 +29,10 @@ export const SECRET_KEY_NAMES: ReadonlySet<string> = new Set([
   "credentials",
 ]);
 
-/**
- * Canonical JSON serialization matching Python `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`.
- * Note: JSON numbers match standard finite JS/Python serialization; strings preserve UTF-8 verbatim.
- */
-export function canonicalJson(value: unknown): string {
+const SECRET_KEY_PATTERN =
+  /secret|token|password|passwd|api[_-]?key|private[_-]?key|credential|authorization|bearer|cookie/i;
+
+function canonicalJsonInner(value: unknown, seen: WeakSet<object>): string {
   if (value === null || value === undefined) return "null";
   if (typeof value === "boolean") return value ? "true" : "false";
   if (typeof value === "number") {
@@ -43,19 +42,37 @@ export function canonicalJson(value: unknown): string {
     return JSON.stringify(value);
   }
   if (typeof value === "string") return JSON.stringify(value);
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
-  }
   if (typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    const keys = Object.keys(record).sort();
-    const parts: string[] = [];
-    for (const k of keys) {
-      parts.push(`${JSON.stringify(k)}:${canonicalJson(record[k])}`);
+    if (seen.has(value)) {
+      throw new Error("canonicalJson: circular reference detected");
     }
-    return `{${parts.join(",")}}`;
+    seen.add(value);
+    try {
+      if (Array.isArray(value)) {
+        return `[${value.map((item) => canonicalJsonInner(item, seen)).join(",")}]`;
+      }
+      const record = value as Record<string, unknown>;
+      const keys = Object.keys(record).sort();
+      const parts: string[] = [];
+      for (const k of keys) {
+        if (record[k] === undefined) continue;
+        parts.push(`${JSON.stringify(k)}:${canonicalJsonInner(record[k], seen)}`);
+      }
+      return `{${parts.join(",")}}`;
+    } finally {
+      seen.delete(value);
+    }
   }
   throw new Error(`canonicalJson: unsupported type ${typeof value}`);
+}
+
+/**
+ * Canonical JSON serialization matching Python `json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`.
+ * Note: JSON numbers match standard finite JS/Python serialization; strings preserve UTF-8 verbatim.
+ * Object keys with `undefined` values are omitted (matching `JSON.stringify`); circular references throw.
+ */
+export function canonicalJson(value: unknown): string {
+  return canonicalJsonInner(value, new WeakSet<object>());
 }
 
 export interface EventHashInput {
@@ -191,18 +208,28 @@ export function verifyEventChain(rows: Iterable<StoredEventRow>): HashChainVerif
   };
 }
 
-export function redactSecrets<T>(value: T): T {
+function redactSecretsInner(value: unknown, seen: WeakSet<object>): unknown {
   if (value === null || value === undefined || typeof value !== "object") return value;
-  if (Array.isArray(value)) {
-    return value.map((item) => redactSecrets(item)) as unknown as T;
-  }
-  const out: Record<string, unknown> = {};
-  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-    if (SECRET_KEY_NAMES.has(key.toLowerCase())) {
-      out[key] = "[REDACTED]";
-    } else {
-      out[key] = redactSecrets(val);
+  if (seen.has(value)) return "[Circular]";
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => redactSecretsInner(item, seen));
     }
+    const out: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+      if (SECRET_KEY_NAMES.has(key.toLowerCase()) || SECRET_KEY_PATTERN.test(key)) {
+        out[key] = "[REDACTED]";
+      } else {
+        out[key] = redactSecretsInner(val, seen);
+      }
+    }
+    return out;
+  } finally {
+    seen.delete(value);
   }
-  return out as T;
+}
+
+export function redactSecrets<T>(value: T): T {
+  return redactSecretsInner(value, new WeakSet<object>()) as T;
 }

@@ -1,11 +1,13 @@
 /**
  * DSH 0.3.0-alpha.1 Native L1 Action Cards Host Handler (`src/host/l1-action-cards.ts`).
  *
- * Registers action kind `"superfish.decision"` on `ctx.actionCards`:
- *  - `reconcile(agent, proposal)`: checks SuperFish `DecisionHub` state so decisions made in L2 Console
- *    automatically settle any matching L1 card in the conversation!
- *  - `act(agent, proposal, verb, payload)`: executes `adopt`, `edit_adopt`, `reject`, `snooze` directly
- *    from the chat stream and routes every interaction through `HumanSignalBus`!
+ * Strictly aligns with `packages/interaction/action-cards/src/{index,types}.ts`:
+ *  - `actionCards.record(agent, decision)` uses the exact 2-argument signature where
+ *    `decision = { cardId, action: SUPERFISH_DECISION_ACTION, phase, data }`.
+ *  - `act(...)` returns a valid `ActionCardResult`:
+ *    `{ status: "settled", decision }` or `{ status: "refused", reason }` (NEVER `"applied"`).
+ *  - Passes full 4-slot attribution (`recordedBy: "l1:action-card"`, `onBehalfOf: "human:owner"`,
+ *    `delegationRef: proposal.cardId`) to engine mutations.
  */
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
 import type { EngineForPanel } from "../domain/engine.ts";
@@ -18,24 +20,42 @@ export interface SuperfishDecisionCardDetails {
   readonly headline?: string;
 }
 
+export interface ActionCardDecisionLike {
+  readonly cardId: string;
+  readonly action: string;
+  readonly phase: string;
+  readonly data?: Readonly<Record<string, unknown>>;
+}
+
+export type ActionCardResultLike =
+  | { readonly status: "accepted" }
+  | { readonly status: "settled"; readonly decision: ActionCardDecisionLike }
+  | { readonly status: "refused"; readonly reason: string }
+  | { readonly status: "unconfirmed"; readonly reason: string };
+
 interface ActionCardsServiceLike {
   register?(kind: {
     readonly action: string;
     readonly details: {
-      safeParse(input: unknown): { readonly success: true; readonly data: SuperfishDecisionCardDetails } | { readonly success: false };
+      safeParse(
+        input: unknown,
+      ): { readonly success: true; readonly data: SuperfishDecisionCardDetails } | { readonly success: false };
     };
     readonly verbs: Readonly<Record<string, Record<string, unknown>>>;
     readonly openPhases?: readonly string[];
     readonly statusGuidance?: string;
-    readonly reconcile?: (agent: unknown, proposal: { readonly cardId: string; readonly details: SuperfishDecisionCardDetails }) => Promise<void>;
+    readonly reconcile?: (
+      agent: unknown,
+      proposal: { readonly cardId: string; readonly details: SuperfishDecisionCardDetails },
+    ) => Promise<void>;
     readonly act: (
       agent: unknown,
       proposal: { readonly cardId: string; readonly details: SuperfishDecisionCardDetails },
       verb: string,
       payload: Record<string, unknown> | undefined,
-    ) => Promise<{ readonly status: string; readonly reason?: string; readonly data?: Record<string, unknown> }>;
+    ) => Promise<ActionCardResultLike>;
   }): () => void;
-  record?(agent: unknown, cardId: string, phase: string, data?: Record<string, unknown>): void;
+  record?(agent: unknown, decision: ActionCardDecisionLike): void;
 }
 
 const detailsValidator = {
@@ -56,6 +76,14 @@ const detailsValidator = {
     };
   },
 };
+
+function sanitizeCardData(raw: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (v !== undefined) out[k] = v;
+  }
+  return out;
+}
 
 export function installL1ActionCards(deps: {
   readonly ctx: HostContextLike;
@@ -83,17 +111,34 @@ export function installL1ActionCards(deps: {
       if (!res.ok) return;
       const p = res.data;
       if (p.status === "published" || p.status === "admitted") {
-        actionCards.record?.(agent, proposal.cardId, "adopted", {
-          proposalId: p.proposalId,
-          publishedEntryId: p.publishedEntryId,
+        actionCards.record?.(agent, {
+          cardId: proposal.cardId,
+          action: SUPERFISH_DECISION_ACTION,
+          phase: "adopted",
+          data: sanitizeCardData({
+            proposalId: p.proposalId,
+            publishedEntryId: p.publishedEntryId,
+          }),
         });
       } else if (p.status === "rejected") {
-        actionCards.record?.(agent, proposal.cardId, "rejected", { proposalId: p.proposalId });
+        actionCards.record?.(agent, {
+          cardId: proposal.cardId,
+          action: SUPERFISH_DECISION_ACTION,
+          phase: "rejected",
+          data: sanitizeCardData({ proposalId: p.proposalId }),
+        });
       }
     },
-    async act(agent, proposal, verb, payload) {
+    async act(agent, proposal, verb, payload): Promise<ActionCardResultLike> {
       const id = proposal.details.proposalId;
       const actor = typeof payload?.actor === "string" && payload.actor.trim() ? payload.actor.trim() : "owner";
+      const attribution = {
+        actorKind: "human" as const,
+        actorId: actor,
+        onBehalfOf: "human:owner",
+        recordedBy: "l1:action-card",
+        delegationRef: proposal.cardId,
+      };
 
       if (verb === "adopt" || verb === "edit_adopt") {
         const res = deps.engine.adoptEvolutionProposal({
@@ -101,37 +146,51 @@ export function installL1ActionCards(deps: {
           editedTitle: typeof payload?.title === "string" ? payload.title : undefined,
           editedBody: typeof payload?.body === "string" ? payload.body : undefined,
           note: typeof payload?.note === "string" ? payload.note : "l1_action_card",
+          actorKind: "human",
           actorId: actor,
+          attribution,
         });
         if (!res.ok) return { status: "refused", reason: res.message };
         if (res.effects.length > 0) await deps.outbox.flush(res.effects);
-        actionCards.record?.(agent, proposal.cardId, "adopted", {
-          proposalId: id,
-          publishedEntryId: res.data.publishedEntryId,
-          wasEdited: res.data.wasEdited,
-          distilledCaseId: res.data.distilledCaseId,
-        });
-        return {
-          status: "applied",
-          data: {
+        const decision: ActionCardDecisionLike = {
+          cardId: proposal.cardId,
+          action: SUPERFISH_DECISION_ACTION,
+          phase: "adopted",
+          data: sanitizeCardData({
+            proposalId: id,
             publishedEntryId: res.data.publishedEntryId,
             wasEdited: res.data.wasEdited,
             distilledCaseId: res.data.distilledCaseId,
-          },
+            tasteTaskId: res.data.tasteTaskId ?? null,
+          }),
         };
+        actionCards.record?.(agent, decision);
+        return { status: "settled", decision };
       }
 
       if (verb === "reject") {
         const reason = typeof payload?.reason === "string" ? payload.reason : "不符合预期";
-        const res = deps.engine.rejectEvolutionProposal({ proposalId: id, reason, actorId: actor });
-        if (!res.ok) return { status: "refused", reason: res.message };
-        if (res.effects.length > 0) await deps.outbox.flush(res.effects);
-        actionCards.record?.(agent, proposal.cardId, "rejected", {
+        const res = deps.engine.rejectEvolutionProposal({
           proposalId: id,
           reason,
-          distilledCaseId: res.data.distilledCaseId,
+          actorKind: "human",
+          actorId: actor,
+          attribution,
         });
-        return { status: "applied", data: { distilledCaseId: res.data.distilledCaseId } };
+        if (!res.ok) return { status: "refused", reason: res.message };
+        if (res.effects.length > 0) await deps.outbox.flush(res.effects);
+        const decision: ActionCardDecisionLike = {
+          cardId: proposal.cardId,
+          action: SUPERFISH_DECISION_ACTION,
+          phase: "rejected",
+          data: sanitizeCardData({
+            proposalId: id,
+            reason,
+            distilledCaseId: res.data.distilledCaseId,
+          }),
+        };
+        actionCards.record?.(agent, decision);
+        return { status: "settled", decision };
       }
 
       if (verb === "snooze") {
@@ -141,11 +200,18 @@ export function installL1ActionCards(deps: {
           actorId: actor,
         });
         if (!res.ok) return { status: "refused", reason: res.message };
-        actionCards.record?.(agent, proposal.cardId, "snoozed", {
-          proposalId: id,
-          downgradeLevel: res.data.downgradeLevel,
-        });
-        return { status: "applied", data: { downgradeLevel: res.data.downgradeLevel } };
+        if (res.effects.length > 0) await deps.outbox.flush(res.effects);
+        const decision: ActionCardDecisionLike = {
+          cardId: proposal.cardId,
+          action: SUPERFISH_DECISION_ACTION,
+          phase: "snoozed",
+          data: sanitizeCardData({
+            proposalId: id,
+            downgradeLevel: res.data.downgradeLevel,
+          }),
+        };
+        actionCards.record?.(agent, decision);
+        return { status: "settled", decision };
       }
 
       return { status: "refused", reason: `unsupported_verb:${verb}` };

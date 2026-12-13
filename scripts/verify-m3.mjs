@@ -3,7 +3,7 @@
  * Phase M3 Comprehensive Verification & Mutation Test Suite (`scripts/verify-m3.mjs`).
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -191,6 +191,58 @@ await test("3. Vault AI batch ingestion to disk, wikilink + broken-link + 2-hop 
     assert.equal(existsSync(join(dir, "vault", "feishu", "arch-overview.md")), false);
     const docsAfter = await callApi(h, "GET", "/superfish/api/vault/docs");
     assert.equal(docsAfter.json.data.length, 0);
+
+    // Overwrite-then-rollback protection: batch B overwrites an existing doc from batch A + adds a new doc
+    const origContent = "# 原始重要档案\n\n这段原始正文绝不能被后续批次的回滚误删。";
+    const batchA = await callApi(h, "POST", "/superfish/api/vault/ingest", {
+      sourceKind: "feishu",
+      sourceLabel: "首批原始档案",
+      files: [{ relPath: "feishu/keep-me.md", content: origContent, aiVisible: true }],
+    });
+    assert.equal(batchA.statusCode, 201);
+
+    const batchB = await callApi(h, "POST", "/superfish/api/vault/ingest", {
+      sourceKind: "feishu",
+      sourceLabel: "二次覆盖批次",
+      files: [
+        { relPath: "feishu/keep-me.md", content: "# 覆盖后的临时版本\n\n稍后会被回滚。", aiVisible: true },
+        { relPath: "feishu/new-only.md", content: "# 仅属于批次 B 的新文档", aiVisible: true },
+      ],
+    });
+    assert.equal(batchB.statusCode, 201);
+    const keepPath = join(dir, "vault", "feishu", "keep-me.md");
+    const newOnlyPath = join(dir, "vault", "feishu", "new-only.md");
+    assert.equal(existsSync(keepPath), true);
+    assert.equal(existsSync(newOnlyPath), true);
+
+    const rbB = await callApi(h, "POST", `/superfish/api/vault/batches/${batchB.json.data.batchId}/rollback`, {
+      reason: "verify_overwrite_restore",
+    });
+    assert.equal(rbB.statusCode, 200);
+    // Newly created file is deleted, while pre-existing file is RESTORED verbatim on disk & in DB!
+    assert.equal(existsSync(newOnlyPath), false, "Newly created file in rolled-back batch must be removed");
+    assert.equal(existsSync(keepPath), true, "Pre-existing overwritten file MUST NOT be deleted on rollback");
+    assert.equal(readFileSync(keepPath, "utf8"), origContent);
+    const docsAfterRbB = await callApi(h, "GET", "/superfish/api/vault/docs");
+    assert.equal(docsAfterRbB.json.data.length, 1);
+    assert.equal(docsAfterRbB.json.data[0].relPath, "feishu/keep-me.md");
+    assert.equal(docsAfterRbB.json.data[0].currentVersion, 1);
+
+    // Admission 2-hop provenance route (`GET /superfish/api/provenance/admission/:id`) must return 200 (never 404)
+    const prop = handle.engine.proposeEvolutionItem({
+      scopeId: "general",
+      kind: "rule",
+      title: "溯源测试规则条目",
+      body: "用于验证进化提案的二跳溯源接口能够正常解析并返回完整节点信息。",
+      proposedBy: "worker:verify-m3",
+      autoPreflight: true,
+    });
+    assert.equal(prop.ok, true);
+    const admProv = await callApi(h, "GET", `/superfish/api/provenance/admission/${prop.data.proposalId}`);
+    assert.equal(admProv.statusCode, 200, "GET /provenance/admission/:id must return 200, not 404");
+    assert.equal(admProv.json.ok, true);
+    assert.equal(admProv.json.data.root.kind, "admission");
+    assert.equal(admProv.json.data.root.id, prop.data.proposalId);
   } finally {
     handle.dispose();
     safeRm(dir);

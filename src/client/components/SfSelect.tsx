@@ -1,14 +1,48 @@
 /**
  * Custom Theme-Aware Dropdown (`<SfSelect>`).
- * Replaces ugly OS/browser native `<select>` elements across the entire SuperFish Console
- * with a clean, keyboard-accessible, Light/Dark synced popover menu.
+ * Replaces browser native dropdown controls across the entire SuperFish Console
+ * with a keyboard-accessible, Light/Dark synced, fixed-positioned popover menu
+ * that never gets clipped inside `.sf-pane-scroll` containers.
  */
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 
 export interface SfSelectOption<T extends string = string> {
   readonly value: T;
   readonly label: string;
   readonly hint?: string;
+}
+
+interface MenuCoords {
+  readonly left: number;
+  readonly minWidth: number;
+  readonly maxHeight: number;
+  readonly top?: number;
+  readonly bottom?: number;
+}
+
+function computeMenuCoords(el: HTMLElement): MenuCoords {
+  const rect = el.getBoundingClientRect();
+  const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+  const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+  const minWidth = Math.max(rect.width, 132);
+  const left = Math.max(8, Math.min(rect.left, vw - minWidth - 8));
+  const spaceBelow = vh - rect.bottom - 12;
+  const spaceAbove = rect.top - 12;
+
+  if (spaceBelow < 180 && spaceAbove > spaceBelow) {
+    return {
+      left,
+      minWidth,
+      bottom: vh - rect.top + 4,
+      maxHeight: Math.min(260, Math.max(110, spaceAbove)),
+    };
+  }
+  return {
+    left,
+    minWidth,
+    top: rect.bottom + 4,
+    maxHeight: Math.min(260, Math.max(110, spaceBelow)),
+  };
 }
 
 export function SfSelect<T extends string = string>(props: {
@@ -22,51 +56,114 @@ export function SfSelect<T extends string = string>(props: {
 }): ReactNode {
   const [open, setOpen] = useState(false);
   const [activeIdx, setActiveIdx] = useState(-1);
+  const [coords, setCoords] = useState<MenuCoords | null>(null);
+
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  // Refs keep document listeners stable without churning on every parent re-render
+  const optionsRef = useRef(props.options);
+  optionsRef.current = props.options;
+  const onChangeRef = useRef(props.onChange);
+  onChangeRef.current = props.onChange;
+  const activeIdxRef = useRef(activeIdx);
+  activeIdxRef.current = activeIdx;
 
   const selected = props.options.find((o) => o.value === props.value);
 
+  const openMenu = useCallback(() => {
+    if (props.disabled) return;
+    if (triggerRef.current) {
+      setCoords(computeMenuCoords(triggerRef.current));
+    }
+    const idx = optionsRef.current.findIndex((o) => o.value === props.value);
+    setActiveIdx(idx >= 0 ? idx : 0);
+    setOpen(true);
+  }, [props.disabled, props.value]);
+
+  const toggleOpen = useCallback(() => {
+    if (props.disabled) return;
+    if (open) {
+      setOpen(false);
+    } else {
+      openMenu();
+    }
+  }, [open, openMenu, props.disabled]);
+
   useEffect(() => {
     if (!open) return;
-    const onDocDown = (e: MouseEvent): void => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+
+    const updatePosition = (): void => {
+      const trigger = triggerRef.current;
+      if (!trigger) return;
+      const rect = trigger.getBoundingClientRect();
+      if (rect.bottom < 0 || rect.top > window.innerHeight) {
         setOpen(false);
+        return;
       }
+      setCoords(computeMenuCoords(trigger));
     };
+
+    const onDocDown = (e: MouseEvent): void => {
+      const target = e.target as Node | null;
+      if (
+        target
+        && ((rootRef.current && rootRef.current.contains(target))
+          || (menuRef.current && menuRef.current.contains(target)))
+      ) {
+        return;
+      }
+      setOpen(false);
+    };
+
     const onKey = (e: KeyboardEvent): void => {
+      if (e.isComposing || e.keyCode === 229) return;
+      const opts = optionsRef.current;
       if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      } else if (e.key === "Tab") {
         setOpen(false);
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
-        setActiveIdx((i) => Math.min(props.options.length - 1, i + 1));
+        setActiveIdx((i) => Math.min(Math.max(opts.length - 1, 0), i + 1));
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         setActiveIdx((i) => Math.max(0, i - 1));
-      } else if (e.key === "Enter" && activeIdx >= 0 && props.options[activeIdx]) {
-        e.preventDefault();
-        props.onChange(props.options[activeIdx]!.value);
-        setOpen(false);
+      } else if (e.key === "Enter") {
+        const cur = activeIdxRef.current;
+        if (cur >= 0 && opts[cur]) {
+          e.preventDefault();
+          e.stopPropagation();
+          onChangeRef.current(opts[cur]!.value);
+          setOpen(false);
+          triggerRef.current?.focus();
+        }
       }
     };
+
+    const onScroll = (e: Event): void => {
+      // Ignore scrolling inside the dropdown menu itself
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
+        return;
+      }
+      updatePosition();
+    };
+
     document.addEventListener("mousedown", onDocDown);
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", onScroll, true);
     return () => {
       document.removeEventListener("mousedown", onDocDown);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", onScroll, true);
     };
-  }, [activeIdx, open, props]);
-
-  const toggleOpen = (): void => {
-    if (props.disabled) return;
-    setOpen((prev) => {
-      const next = !prev;
-      if (next) {
-        const idx = props.options.findIndex((o) => o.value === props.value);
-        setActiveIdx(idx >= 0 ? idx : 0);
-      }
-      return next;
-    });
-  };
+  }, [open]);
 
   return (
     <div
@@ -75,6 +172,7 @@ export function SfSelect<T extends string = string>(props: {
       style={{ position: "relative", display: "inline-block", ...props.style }}
     >
       <button
+        ref={triggerRef}
         type="button"
         className="sf-select-trigger"
         aria-haspopup="listbox"
@@ -82,6 +180,13 @@ export function SfSelect<T extends string = string>(props: {
         aria-label={props.ariaLabel}
         disabled={props.disabled}
         onClick={toggleOpen}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (!open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+            e.preventDefault();
+            openMenu();
+          }
+        }}
         style={{ width: "100%" }}
       >
         <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -110,8 +215,20 @@ export function SfSelect<T extends string = string>(props: {
         </svg>
       </button>
 
-      {open && (
-        <div role="listbox" className="sf-select-menu">
+      {open && coords && (
+        <div
+          ref={menuRef}
+          role="listbox"
+          className="sf-select-menu"
+          style={{
+            position: "fixed",
+            left: coords.left,
+            minWidth: coords.minWidth,
+            maxHeight: coords.maxHeight,
+            ...(coords.top !== undefined ? { top: coords.top } : {}),
+            ...(coords.bottom !== undefined ? { bottom: coords.bottom } : {}),
+          }}
+        >
           {props.options.map((opt, idx) => {
             const isSelected = opt.value === props.value;
             const isActive = idx === activeIdx;

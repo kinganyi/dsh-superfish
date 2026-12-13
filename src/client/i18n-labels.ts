@@ -2,8 +2,8 @@
  * Unified 100% Natural Chinese Semantic Layer (`src/client/i18n-labels.ts`).
  *
  * Ensures every user-facing label, status badge, capability name, policy effect,
- * and audit summary speaks plain natural Chinese — zero raw machine codes or English jargon
- * unless the user explicitly expands technical details.
+ * provenance edge, background AI task, and audit summary speaks plain natural Chinese —
+ * zero raw machine codes or English jargon unless the user explicitly expands technical details.
  */
 
 export const PROJECT_TYPE_ZH: Readonly<Record<string, string>> = {
@@ -39,6 +39,7 @@ export const SUBJECT_ID_ZH: Readonly<Record<string, string>> = {
   owner: "您（所有者）",
   "dsh-superfish-panel": "SuperFish 控制台",
   "panel-main": "本地预览控制台",
+  "ai-task-worker": "后台复盘调度器",
 };
 
 export const EFFECT_ZH: Readonly<Record<string, string>> = {
@@ -51,17 +52,43 @@ export const DECISION_ZH: Readonly<Record<string, string>> = {
   deny: "拦截",
 };
 
+export const FUNCTION_STATUS_ZH: Readonly<Record<string, string>> = {
+  published: "已上线 · 可调用技能",
+  review: "审阅中",
+  draft: "草稿",
+  blocked: "已熔断",
+  deprecated: "已弃用",
+  retired: "已退役",
+};
+
 export const CAPABILITY_ZH: Readonly<Record<string, string>> = {
   "*": "全部能力",
   "panel.read": "查看控制台概览",
   "doctor.read": "读取系统体检状态",
   "bot.read": "查看 BOT 成员信息",
+  "bot.write": "编辑 BOT 成员配置",
+  "bot.avoid.freeze": "永久冻结 BOT 红线禁忌",
+  "bot.writer.acquire": "获取 BOT 单写者写权",
+  "bot.writer.transfer": "移交 BOT 单写者写权",
+  "bot.writer.takeover": "接管 BOT 单写者写权",
+  "function.read": "查看职能与标准流程",
+  "function.write": "编辑职能与标准流程",
+  "function.mount": "为 BOT 挂载职能",
+  "function.unmount": "从 BOT 卸载职能",
+  "function.status": "变更职能生命周期状态",
+  "function.status.draft": "将职能设为草稿",
+  "function.status.review": "将职能退回审阅",
+  "function.status.published": "发布上线职能（人工审批）",
+  "function.status.blocked": "熔断停用职能",
+  "function.status.deprecated": "标记职能已弃用",
+  "function.status.retired": "退役下线职能",
   "project.read": "查看项目与进度",
   "project.write": "编辑项目目标与内容",
   "project.root.bind": "绑定项目工作文件夹",
   "project.root.unbind": "解绑项目工作文件夹",
   "project.create": "创建新项目",
   "project.governance.update": "调整项目治理配置",
+  "room.create": "新建项目讨论组",
   "role.read": "读取历史角色配置",
   "procedure.read": "查看标准流程定义",
   "outcome.read": "读取结果评估记录",
@@ -72,6 +99,8 @@ export const CAPABILITY_ZH: Readonly<Record<string, string>> = {
   "channel.send": "对外发送消息（需人工审批）",
   "publish.external": "公开发布内容（需人工审批）",
   "memory.forget": "永久遗忘记忆（需人工审批）",
+  "vault.ingest": "批量录入个人知识库",
+  "vault.rollback": "整批回滚知识库导入",
   "policy.create": "新增安全授权策略",
   "policy.revoke": "吊销安全授权策略",
   "budget.update": "调整后台复盘预算",
@@ -80,10 +109,13 @@ export const CAPABILITY_ZH: Readonly<Record<string, string>> = {
   "evolution.adopt": "采纳经验上线",
   "evolution.edit_adopt": "修订后采纳经验上线",
   "evolution.reject": "拒绝经验并沉淀反例",
+  "evolution.taste_distill": "后台品味偏好剖析",
 };
 
 export const SCOPE_KIND_ZH: Readonly<Record<string, string>> = {
   global: "全局范围",
+  general: "全局通用",
+  default: "默认范围",
   project: "指定项目",
   stream: "指定工作线",
   repo: "代码仓库",
@@ -120,8 +152,89 @@ export const POLICY_LAYER_ZH: Readonly<Record<string, string>> = {
   L6_allowed_audited: "第 6 层 · 校验通过并已审计留痕",
 };
 
+export const AI_TASK_KIND_ZH: Readonly<Record<string, string>> = {
+  taste_distill: "品味偏好剖析",
+  distill: "经验提炼",
+  extract: "知识抽取",
+  review: "质量评审",
+  assign: "派工研判",
+  function_candidate: "职能候选发现",
+  judge: "历史复盘评审",
+  preflight: "提案冲突预检",
+};
+
+export const AI_TASK_STATUS_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "danger" | "accent" | "neutral" }>
+> = {
+  done: { label: "已完成", tone: "ok" },
+  parked: { label: "已暂存待命", tone: "warn" },
+  running: { label: "运行中", tone: "accent" },
+  queued: { label: "排队中", tone: "neutral" },
+  failed: { label: "执行失败", tone: "danger" },
+  expired: { label: "已超时", tone: "danger" },
+  idle: { label: "空闲", tone: "neutral" },
+};
+
+export const PARK_REASON_ZH: Readonly<Record<string, string>> = {
+  llm_service_unavailable: "宿主大模型服务暂不可用",
+  llm_route_unavailable: "尚未找到可用的模型路由",
+  budget_exhausted: "本周期复盘预算已用尽",
+  llm_timeout: "大模型调用超时，已安全暂存",
+  timeout: "任务执行超时，已安全暂存",
+  rate_limited: "已触发限流保护，稍后自动续跑",
+  worker_disposed: "后台工作线程已停止，待下次恢复",
+  no_model_configured: "未配置可用模型",
+  stream_error: "大模型流式响应中断",
+};
+
+export const PROVENANCE_KIND_ZH: Readonly<Record<string, string>> = {
+  admission: "进化提案",
+  memory: "记忆",
+  vault_doc: "知识库文档",
+  corpus_segment: "历史语料",
+  event: "账本事件",
+  doc: "项目文档",
+  function: "职能",
+  session: "会话",
+  project: "项目",
+  bot: "BOT",
+};
+
+export const PROVENANCE_REL_ZH: Readonly<Record<string, string>> = {
+  belongs_to_project: "归属项目",
+  belongs_to_bot: "归属 BOT",
+  source_ref: "原始出处",
+  wikilink: "双向引用",
+  backlink: "被文档引用",
+  published_memory: "已发布为记忆",
+  linked_function: "关联职能",
+  proposed_by: "提案来源",
+  derived_from: "派生自",
+  adopted_from: "采纳自进化提案",
+  mounted_on: "挂载于 BOT",
+  has_function: "装配职能",
+  active_session: "关联会话",
+  case_source: "案例来源",
+  related_memory: "关联记忆",
+  related_doc: "关联文档",
+};
+
+export const RECORDED_BY_ZH: Readonly<Record<string, string>> = {
+  "panel:http": "控制台界面",
+  "l1:action-card": "对话内决策卡",
+  "worker:ai-task": "后台复盘任务",
+  "runtime:session": "会话运行时",
+  "host:executor": "外部执行器网关",
+  "host:question-router": "分级提问路由",
+};
+
 export function labelCapability(cap: string): string {
-  return CAPABILITY_ZH[cap] ?? cap;
+  if (cap in CAPABILITY_ZH) return CAPABILITY_ZH[cap]!;
+  if (cap.startsWith("function.status.")) {
+    const st = cap.slice("function.status.".length);
+    return `变更职能状态为「${FUNCTION_STATUS_ZH[st] ?? st}」`;
+  }
+  return cap;
 }
 
 export function labelSubject(kind: string, id: string): string {
@@ -132,19 +245,88 @@ export function labelSubject(kind: string, id: string): string {
   return `${kindText} · ${idText}`;
 }
 
+export function labelRequestedBy(raw: string): string {
+  if (!raw) return "未知发起方";
+  const trimmed = raw.trim();
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx > 0) {
+    const kind = trimmed.slice(0, colonIdx);
+    const id = trimmed.slice(colonIdx + 1);
+    return labelSubject(kind, id);
+  }
+  return SUBJECT_ID_ZH[trimmed] ?? SUBJECT_KIND_ZH[trimmed] ?? trimmed;
+}
+
+export function labelRecordedBy(raw: string): string {
+  if (!raw) return "未登记";
+  if (raw in RECORDED_BY_ZH) return RECORDED_BY_ZH[raw]!;
+  if (raw.startsWith("tool:")) return `内置工具（${raw.slice(5)}）`;
+  return raw;
+}
+
 export function labelScope(scopeKind: string, scopeId: string): string {
   const k = SCOPE_KIND_ZH[scopeKind] ?? scopeKind;
-  if (scopeKind === "global" || scopeId === "*" || scopeId === "global") return k;
+  if (scopeKind === "global" || scopeId === "*" || scopeId === "global" || scopeId === "general" || scopeId === "default") {
+    return k;
+  }
   return `${k}（${scopeId}）`;
+}
+
+export function labelScopeShort(scope: string): string {
+  if (!scope || scope === "global" || scope === "general" || scope === "default" || scope === "*") {
+    return "全局通用";
+  }
+  return scope;
+}
+
+export function labelAiTaskKind(kind: string): string {
+  return AI_TASK_KIND_ZH[kind] ?? kind;
+}
+
+export function labelParkReason(reason: string | null | undefined): string {
+  if (!reason) return "";
+  const trimmed = reason.trim();
+  if (trimmed in PARK_REASON_ZH) return PARK_REASON_ZH[trimmed]!;
+  for (const [k, v] of Object.entries(PARK_REASON_ZH)) {
+    if (trimmed.startsWith(`${k}:`)) {
+      return `${v}（${trimmed.slice(k.length + 1).trim()}）`;
+    }
+  }
+  return trimmed;
+}
+
+export function labelProvenanceRel(rel: string): string {
+  if (!rel) return "关联";
+  if (rel in PROVENANCE_REL_ZH) return PROVENANCE_REL_ZH[rel]!;
+  if (rel.startsWith("event:")) {
+    const ev = rel.slice("event:".length);
+    return `账本事件 · ${labelCapability(ev)}`;
+  }
+  return rel;
 }
 
 export function labelAuditReason(reason: string): string {
   if (!reason) return "无附加说明";
   const trimmed = reason.trim();
-  if (trimmed === "owner_action") return "所有者手动操作";
-  if (trimmed === "owner_policy_grant") return "所有者手动新增策略";
-  if (trimmed === "owner_policy_revoke" || trimmed === "owner_revoked_from_settings") return "所有者手动吊销策略";
-  if (trimmed === "local preview browser") return "本地预览界面只读访问";
+  const exactMap: Readonly<Record<string, string>> = {
+    owner_action: "所有者手动操作",
+    owner_policy_grant: "所有者手动新增策略",
+    owner_policy_revoke: "所有者手动吊销策略",
+    owner_revoked_from_settings: "所有者在设置页吊销策略",
+    owner_console_transition: "所有者在控制台变更状态",
+    owner_status_change: "所有者手动调整状态",
+    layer5_human_gate_approved: "第 5 层人工审批门已确认放行",
+    inline_edit_adopt: "修订后采纳上线",
+    direct_adopt: "直接采纳上线",
+    owner_console_rollback: "所有者在控制台整批回滚",
+    owner_rollback: "所有者手动回滚",
+    taste_distill: "后台品味偏好剖析",
+    panel_toggle: "控制台挂载切换",
+    owner_panel_transfer: "控制台移交单写者写权",
+    owner_panel_takeover: "控制台强制接管单写者写权",
+    "local preview browser": "本地预览界面只读访问",
+  };
+  if (trimmed in exactMap) return exactMap[trimmed]!;
   if (trimmed.includes("read migration versions")) return "控制台体检页只读检查数据库版本";
   if (trimmed.startsWith("bound_dir:")) return `已绑定工作目录 ${trimmed.slice(10)}`;
   if (trimmed.startsWith("limit_units=")) return `预算上限调整为 ${trimmed.slice(12)} 单位`;

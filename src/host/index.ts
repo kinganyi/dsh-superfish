@@ -1,23 +1,36 @@
 /**
- * SuperFish v2.1 DSH 0.3.0-alpha.1 Host Plugin Entrypoint (`lib/index.js`).
+ * SuperFish v2.3 DSH 0.3.0-alpha.1 Host Plugin Entrypoint (`lib/index.js`).
  *
  * Hard Cordis 4.x lifecycle contracts:
  *  - `apply(ctx, config)` MUST return `undefined` (void).
+ *  - Narrow top-level `inject` (`agents`, `sessions`, `tools`, `userQuestions`) so headless
+ *    hosts without `webServer` / `skills` / `actionCards` / `llm` never block startup;
+ *    optional services mount progressively via `ctx.inject([...], ...)`.
+ *  - `createToolsEngineProxy(engine)` physically isolates `EngineForTools` at runtime.
  *  - ALL teardown (routes, SessionRuntime, agent scope guards, outbox, SQLite connections, DirLock)
  *    is registered via `ctx.effect()`.
  *  - `applyForTest()` is exported separately for deterministic in-process tests.
  */
+import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { AiTaskWorker, type DshLlmRuntimeLike } from "../app/ai-task-worker.ts";
+import {
+  AiTaskWorker,
+  type DshAgentDefaultModelLike,
+  type DshAgentsRuntimeLike,
+  type DshLlmRuntimeLike,
+} from "../app/ai-task-worker.ts";
 import { EffectsOutbox } from "../app/effects-outbox.ts";
 import { SessionRuntime } from "../app/session-runtime.ts";
 import {
+  createToolsEngineProxy,
+  ENGINE_FOR_TOOLS_METHODS,
   SuperfishEngine,
   type EngineForPanel,
   type EngineForRuntime,
   type EngineForWorker,
 } from "../domain/engine.ts";
+import { DirLockError } from "../storage/dir-lock.ts";
 import { SqliteStorage } from "../storage/sqlite-storage.ts";
 import { installAgentScopeGuards } from "./agent-scope-guard.ts";
 import { ExternalExecutorRunner } from "./external-executor-runner.ts";
@@ -30,13 +43,20 @@ import {
   createPanelRequestHandler,
   DEFAULT_PANEL_API_PREFIX,
   installPanelRoutes,
+  type PanelRequestHandler,
 } from "./panel-routes.ts";
 
 export { runEtlFromFrozen, type EtlOptions, type EtlReceipt } from "../storage/etl-from-frozen.ts";
-export { VersionedFileStore } from "../storage/versioned-file-store.ts";
+export {
+  VersionedFileStore,
+  OptimisticLockError,
+  PathSecurityError,
+} from "../storage/versioned-file-store.ts";
 export { openSqlite, backupSqlite } from "../storage/sqlite-engine.ts";
 export {
   SuperfishEngine,
+  createToolsEngineProxy,
+  ENGINE_FOR_TOOLS_METHODS,
   type EngineForTools,
   type EngineForPanel,
   type EngineForRuntime,
@@ -52,7 +72,11 @@ export {
 export { computeLineDiff, matchProjectByCwd, normalizePathString, computeHonestProgress } from "../domain/projects.ts";
 export { SessionRuntime, SESSION_EVENT_WHITELIST } from "../app/session-runtime.ts";
 export { installAgentScopeGuards } from "./agent-scope-guard.ts";
-export { installSuperfishSkillsProvider, SUPERFISH_SKILL_PROVIDER_NAME } from "./skills-provider.ts";
+export {
+  installSuperfishSkillsProvider,
+  SUPERFISH_SKILL_PROVIDER_NAME,
+  VALID_SKILL_NAME_RE,
+} from "./skills-provider.ts";
 export { parseFunctionPackage, serializeFunctionPackage, renderFunctionAsSkillMarkdown, planDynamicDelegation } from "../domain/bots-functions.ts";
 export { tokenize, ftsTerms, tokensColumn, buildMatchPlan, passesCoverageFilter } from "../domain/search-provenance.ts";
 export { parseVaultMarkdown, buildKvCacheSafePrompt } from "../domain/vault-push.ts";
@@ -60,29 +84,28 @@ export { runBackgroundPreflight, buildHumanStoryCard, distillEditPreference, par
 export { AiTaskWorker } from "../app/ai-task-worker.ts";
 export { installL1ActionCards, SUPERFISH_DECISION_ACTION } from "./l1-action-cards.ts";
 export { installQuestionWaterfall, QuestionRouterController } from "./question-waterfall.ts";
-export { installSteeringTools } from "./steering-tools.ts";
-export { ExternalExecutorRunner } from "./external-executor-runner.ts";
+export { installSteeringTools, buildSteeringToolDefinitions, resolveTrustedToolActor } from "./steering-tools.ts";
+export { ExternalExecutorRunner, buildSanitizedEnv } from "./external-executor-runner.ts";
 export { evaluateSixLayerPolicy, validateExecutorCommand, HUMAN_GATED_CAPABILITIES } from "../domain/executors-policy.ts";
 export { FLAGSHIP_PM_FUNCTION_PACKAGE, DEFAULT_EXECUTOR_SEEDS } from "../domain/flagship-preset.ts";
 export { SqliteStorage } from "../storage/sqlite-storage.ts";
 export { DirLock, DirLockError } from "../storage/dir-lock.ts";
 export { verifyEventChain, computeEventHash, canonicalJson, GENESIS_HASH } from "../domain/events-hashchain.ts";
 export { contentHash, bodyHash, normalizeText, verifyHashCaliber } from "../domain/hashing.ts";
-export { parseSafeSubpath, createPanelRequestHandler } from "./panel-routes.ts";
+export { parseSafeSubpath, createPanelRequestHandler, isVerifiedHumanOwner } from "./panel-routes.ts";
 export { listToolsSafe, hasToolSafe } from "./tool-presence.ts";
 
 export const name = "dsh-superfish";
 
+/**
+ * Narrow required host services; optional services (`webServer`, `skills`, `actionCards`, `llm`,
+ * `agentDefaultModel`) attach progressively via `ctx.inject([...], ...)` when available.
+ */
 export const inject = [
   "agents",
   "sessions",
-  "sessionController",
   "tools",
-  "systemPrompt",
   "userQuestions",
-  "webServer",
-  "settings",
-  "llm",
 ] as const;
 
 export interface SuperfishPluginConfig {
@@ -93,6 +116,8 @@ export interface SuperfishPluginConfig {
   readonly aiWorkerEnabled?: boolean;
   readonly quietMode?: boolean;
   readonly sessionBatchDelayMs?: number;
+  readonly pendingQuestionTimeoutMs?: number;
+  readonly allowUnauthenticatedLocalOwner?: boolean;
 }
 
 export interface SuperfishRuntimeHandle {
@@ -103,10 +128,20 @@ export interface SuperfishRuntimeHandle {
   readonly aiWorker: AiTaskWorker;
   readonly executorRunner: ExternalExecutorRunner;
   readonly questionRouter: QuestionRouterController;
-  readonly panelHandler: ReturnType<typeof createPanelRequestHandler>;
+  readonly panelHandler: PanelRequestHandler;
+  readonly toolRegistrationErrors: readonly string[];
   dispose(): void;
 }
 
+/**
+ * Resolves the canonical SuperFish data directory without splitting across junctioned home paths:
+ *  1. explicit `config.dataDir`
+ *  2. `process.env.SUPERFISH_DATA_DIR`
+ *  3. `process.env.DSH_HOME` -> `join(dirname(resolve(DSH_HOME)), ".dsh-data", "superfish")`
+ *  4. `realpathSync(join(homedir(), ".dsh"))` -> `join(dirname(realDshDir), ".dsh-data", "superfish")`
+ *     (automatically follows `~/.dsh` NTFS junction to the real DSH root parent)
+ *  5. fallback `join(homedir(), ".dsh-data", "superfish")`
+ */
 export function resolveDefaultDataDir(explicit?: string): string {
   if (typeof explicit === "string" && explicit.trim().length > 0) {
     return resolve(explicit);
@@ -120,46 +155,173 @@ export function resolveDefaultDataDir(explicit?: string): string {
     const parent = dirname(resolve(dshHome));
     return join(parent, ".dsh-data", "superfish");
   }
+  try {
+    const realDshDir = realpathSync(join(homedir(), ".dsh"));
+    if (realDshDir) {
+      return join(dirname(realDshDir), ".dsh-data", "superfish");
+    }
+  } catch {
+    // `~/.dsh` absent or unreadable; fall back to homedir
+  }
   return join(homedir(), ".dsh-data", "superfish");
+}
+
+function mountOptionalService(
+  ctx: HostContextLike,
+  serviceName: string,
+  mount: (targetCtx: HostContextLike) => () => void,
+  isDisposed: () => boolean,
+): () => void {
+  let activeCleanup: (() => void) | null = null;
+  let injectCleanup: (() => void) | null = null;
+
+  const runCleanup = (): void => {
+    if (activeCleanup) {
+      const fn = activeCleanup;
+      activeCleanup = null;
+      try {
+        fn();
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+
+  if (typeof ctx.inject === "function") {
+    const off = ctx.inject([serviceName], (subCtx: HostContextLike) => {
+      if (isDisposed()) return;
+      runCleanup();
+      activeCleanup = mount(subCtx);
+      return () => {
+        runCleanup();
+      };
+    });
+    if (typeof off === "function") {
+      injectCleanup = off;
+    }
+  } else if (safeService(ctx, serviceName) !== null) {
+    activeCleanup = mount(ctx);
+  }
+
+  return () => {
+    runCleanup();
+    if (injectCleanup) {
+      const fn = injectCleanup;
+      injectCleanup = null;
+      try {
+        fn();
+      } catch {
+        /* ignore */
+      }
+    }
+  };
 }
 
 function bootRuntime(
   ctx: HostContextLike,
   config: SuperfishPluginConfig = {},
+  defaultAllowLocalOwner: boolean = false,
 ): SuperfishRuntimeHandle {
   const dataDir = resolveDefaultDataDir(config.dataDir);
   const prefix = config.panelApiPrefix ?? DEFAULT_PANEL_API_PREFIX;
+  const allowUnauthenticatedLocalOwner =
+    config.allowUnauthenticatedLocalOwner ?? defaultAllowLocalOwner;
 
-  const storage = SqliteStorage.open({ dataDir });
+  let storage: SqliteStorage;
+  try {
+    storage = SqliteStorage.open({ dataDir });
+  } catch (err) {
+    if (err instanceof DirLockError) {
+      const holderPid = err.holder?.pid ?? "未知";
+      const holderHost = err.holder?.host ?? "未知";
+      const holderAt = err.holder?.acquiredAt ?? "未知";
+      const hint =
+        `[dsh-superfish] 数据目录锁冲突（${dataDir}）：当前被另一进程占用（PID=${String(holderPid)}，主机=${holderHost}，加锁时间=${holderAt}）。`
+        + `请先关闭占用该目录的其他 DSH / 预览进程，避免双进程并发写库损坏数据。`;
+      if (typeof ctx.logger?.error === "function") {
+        ctx.logger.error(hint);
+      } else {
+        console.error(hint);
+      }
+    }
+    throw err;
+  }
+
+  let disposed = false;
+  const isDisposed = (): boolean => disposed;
+
   const engine = new SuperfishEngine(storage);
   const outbox = new EffectsOutbox();
   const panelEngine: EngineForPanel = engine;
   const runtimeEngine: EngineForRuntime = engine;
   const workerEngine: EngineForWorker = engine;
+  const toolsEngineProxy = createToolsEngineProxy(engine);
 
   const sessionRuntime = new SessionRuntime({
     engine: runtimeEngine,
     outbox,
     batchDelayMs: config.sessionBatchDelayMs,
   });
-  const llmSvc = safeService<DshLlmRuntimeLike>(ctx, "llm");
+
+  // Dynamic service holders so `AiTaskWorker` works seamlessly whether `llm` / `agentDefaultModel`
+  // are present synchronously at boot or injected lazily via `ctx.inject(...)`.
+  let liveLlm: DshLlmRuntimeLike | null = safeService<DshLlmRuntimeLike>(ctx, "llm");
+  let liveDefaultModel: DshAgentDefaultModelLike | null = safeService<DshAgentDefaultModelLike>(ctx, "agentDefaultModel");
+  const agentsSvc = safeService<DshAgentsRuntimeLike>(ctx, "agents");
+
+  const dynamicLlm: DshLlmRuntimeLike = {
+    get stream() {
+      return typeof liveLlm?.stream === "function" ? liveLlm.stream.bind(liveLlm) : undefined;
+    },
+    get listProviders() {
+      return typeof liveLlm?.listProviders === "function" ? liveLlm.listProviders.bind(liveLlm) : undefined;
+    },
+    get listModels() {
+      return typeof liveLlm?.listModels === "function" ? liveLlm.listModels.bind(liveLlm) : undefined;
+    },
+    get withoutInitiator() {
+      return typeof liveLlm?.withoutInitiator === "function" ? liveLlm.withoutInitiator.bind(liveLlm) : undefined;
+    },
+  };
+
+  const dynamicDefaultModel: DshAgentDefaultModelLike = {
+    get currentSelection() {
+      return typeof liveDefaultModel?.currentSelection === "function"
+        ? liveDefaultModel.currentSelection.bind(liveDefaultModel)
+        : undefined;
+    },
+  };
+
   const aiWorker = new AiTaskWorker({
     engine: workerEngine,
-    llm: llmSvc,
+    llm: dynamicLlm,
+    agents: agentsSvc,
+    agentDefaultModel: dynamicDefaultModel,
     outbox,
   });
+
   const executorRunner = new ExternalExecutorRunner(panelEngine);
 
   const disposeSessionRuntime = sessionRuntime.attach(ctx);
   const disposeAgentGuards = installAgentScopeGuards({ ctx, engine: runtimeEngine });
-  const disposeSkills = installSuperfishSkillsProvider({ ctx, engine: runtimeEngine, outbox });
-  const disposeActionCards = installL1ActionCards({ ctx, engine: panelEngine, outbox });
-  const questionRouter = installQuestionWaterfall({ ctx, engine: runtimeEngine });
-  const disposeSteeringTools = installSteeringTools({ ctx, engine, questionRouter });
-  const disposeWorkerPoll = config.aiWorkerEnabled === true && llmSvc
-    ? aiWorker.startPolling(15_000)
-    : () => {};
+  const questionRouter = installQuestionWaterfall({
+    ctx,
+    engine: runtimeEngine,
+    pendingTimeoutMs: config.pendingQuestionTimeoutMs,
+  });
+  const disposeSteeringTools = installSteeringTools({
+    ctx,
+    engine: toolsEngineProxy,
+    questionRouter,
+  });
 
+  // Immediate wake-up on `schedule_ai_task` (e.g. `taste_distill` queued by edit-adopt)
+  const disposeScheduleAiTask = outbox.on("schedule_ai_task", () => {
+    if (disposed || config.aiWorkerEnabled === false) return;
+    void aiWorker.tick().catch(() => {});
+  });
+
+  // Build single shared `panelHandler` instance (zero duplicate construction)
   const routeDeps = {
     prefix,
     engine: panelEngine,
@@ -168,16 +330,68 @@ function bootRuntime(
     triggerWorkerTick: () => aiWorker.tick(),
     executorRunner,
     questionRouter,
+    allowUnauthenticatedLocalOwner,
   };
-  const disposeRoutes = installPanelRoutes(routeDeps);
   const panelHandler = createPanelRequestHandler(routeDeps);
 
-  let disposed = false;
+  // Progressive optional service mounting (eliminates startup ordering races & headless blocks)
+  const disposeRoutes = mountOptionalService(
+    ctx,
+    "webServer",
+    (subCtx) => installPanelRoutes({ ...routeDeps, ctx: subCtx, handler: panelHandler }),
+    isDisposed,
+  );
+  const disposeSkills = mountOptionalService(
+    ctx,
+    "skills",
+    (subCtx) => installSuperfishSkillsProvider({ ctx: subCtx, engine: runtimeEngine, outbox }),
+    isDisposed,
+  );
+  const disposeActionCards = mountOptionalService(
+    ctx,
+    "actionCards",
+    (subCtx) => installL1ActionCards({ ctx: subCtx, engine: panelEngine, outbox }),
+    isDisposed,
+  );
+  const disposeDefaultModel = mountOptionalService(
+    ctx,
+    "agentDefaultModel",
+    (subCtx) => {
+      liveDefaultModel = safeService<DshAgentDefaultModelLike>(subCtx, "agentDefaultModel");
+      return () => {
+        liveDefaultModel = null;
+      };
+    },
+    isDisposed,
+  );
+  const disposeLlmMount = mountOptionalService(
+    ctx,
+    "llm",
+    (subCtx) => {
+      liveLlm = safeService<DshLlmRuntimeLike>(subCtx, "llm");
+      const stopPoll =
+        config.aiWorkerEnabled === true && liveLlm
+          ? aiWorker.startPolling(15_000)
+          : () => {};
+      return () => {
+        liveLlm = null;
+        try {
+          stopPoll();
+        } catch {
+          /* ignore */
+        }
+      };
+    },
+    isDisposed,
+  );
+
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
     try { disposeRoutes(); } catch { /* ignore */ }
-    try { disposeWorkerPoll(); } catch { /* ignore */ }
+    try { disposeScheduleAiTask(); } catch { /* ignore */ }
+    try { disposeLlmMount(); } catch { /* ignore */ }
+    try { disposeDefaultModel(); } catch { /* ignore */ }
     try { aiWorker.dispose(); } catch { /* ignore */ }
     try { disposeSteeringTools(); } catch { /* ignore */ }
     try { questionRouter.dispose(); } catch { /* ignore */ }
@@ -195,22 +409,33 @@ function bootRuntime(
     }, "dsh-superfish:runtime");
   }
 
-  return { dataDir, engine, outbox, sessionRuntime, aiWorker, executorRunner, questionRouter, panelHandler, dispose };
+  return {
+    dataDir,
+    engine,
+    outbox,
+    sessionRuntime,
+    aiWorker,
+    executorRunner,
+    questionRouter,
+    panelHandler,
+    toolRegistrationErrors: disposeSteeringTools.registrationErrors,
+    dispose,
+  };
 }
 
 /**
  * Cordis 4.x plugin entrypoint. MUST return `undefined` (void).
  */
 export function apply(ctx: HostContextLike, config?: SuperfishPluginConfig): void {
-  bootRuntime(ctx, config);
+  bootRuntime(ctx, config, false);
 }
 
 /**
- * Test-only entrypoint returning the full runtime handle for deterministic verification.
+ * Test & offline-preview entrypoint returning the full runtime handle for deterministic verification.
  */
 export function applyForTest(
   ctx: HostContextLike,
   config?: SuperfishPluginConfig,
 ): SuperfishRuntimeHandle {
-  return bootRuntime(ctx, config);
+  return bootRuntime(ctx, config, true);
 }

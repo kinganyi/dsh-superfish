@@ -13,19 +13,33 @@
  *    and automatically matches `project_id` from `cwd` via longest-prefix `root_path` matching.
  */
 import type { EngineForRuntime } from "../domain/engine.ts";
-import type { TimelineTaskInput } from "../domain/timeline.ts";
+import type { TimelineTaskInput, TimelineTaskStatus } from "../domain/timeline.ts";
+import type { Effect } from "../domain/types.ts";
 import type { EffectsOutbox } from "./effects-outbox.ts";
 
 /** O(1) whitelist of DSH session event types we care about (all token streams skipped). */
 export const SESSION_EVENT_WHITELIST: ReadonlySet<string> = new Set([
   "session/title",
+  "workspace-root/change",
   "session/cwd",
-  "session/status",
   "turn/start",
   "turn/end",
+  "plugin:timeline/tree",
+  "plugin:timeline/import",
+  "plugin:timeline/import-ready",
+  "plugin:timeline/remove",
   "timeline/tree",
   "timeline/checkpoint",
   "timeline/tasks",
+]);
+
+const VALID_TIMELINE_STATUSES: ReadonlySet<TimelineTaskStatus> = new Set<TimelineTaskStatus>([
+  "pending",
+  "active",
+  "done",
+  "blocked",
+  "paused",
+  "retired",
 ]);
 
 export interface DshSessionLike {
@@ -34,6 +48,13 @@ export interface DshSessionLike {
   readonly cwd?: string;
   readonly title?: string;
   readonly parentSessionId?: string;
+  readonly parentSession?: string;
+  readonly header?: {
+    readonly cwd?: string;
+    readonly title?: string;
+    readonly parentSession?: string;
+    readonly parentSessionId?: string;
+  };
 }
 
 export interface DshSessionEventLike {
@@ -45,6 +66,7 @@ interface PendingSessionPatch {
   readonly hostSessionId: string;
   cwd?: string;
   title?: string;
+  parentHostSessionId?: string | null;
   status?: "opening" | "active" | "idle" | "closed" | "lost";
   closeReason?: string;
   timeline?: {
@@ -59,12 +81,17 @@ export interface SessionBusHostLike {
   on?(event: string, listener: (...args: unknown[]) => unknown): () => void;
 }
 
+function readNonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
 function extractSessionId(session: unknown): string | null {
   if (typeof session === "string" && session.length > 0) return session;
   if (!session || typeof session !== "object") return null;
-  const s = session as DshSessionLike;
+  const s = session as DshSessionLike & { readonly session?: DshSessionLike | string };
   if (typeof s.id === "string" && s.id.length > 0) return s.id;
   if (typeof s.sessionId === "string" && s.sessionId.length > 0) return s.sessionId;
+  if (s.session) return extractSessionId(s.session);
   return null;
 }
 
@@ -79,17 +106,29 @@ function parseTimelinePayload(data: Record<string, unknown>): PendingSessionPatc
     if (!item || typeof item !== "object") continue;
     const t = item as Record<string, unknown>;
     if (typeof t.id !== "string" || typeof t.title !== "string") continue;
-    const status = typeof t.status === "string" ? t.status : "pending";
-    const doneRaw = Array.isArray(t.done) && t.done.length === 2
-      ? ([Number(t.done[0]), Number(t.done[1])] as const)
-      : undefined;
+    const rawStatus = typeof t.status === "string" ? t.status : "pending";
+    const status: TimelineTaskStatus = VALID_TIMELINE_STATUSES.has(rawStatus as TimelineTaskStatus)
+      ? (rawStatus as TimelineTaskStatus)
+      : "pending";
+    let doneRaw: readonly [number, number] | undefined;
+    if (Array.isArray(t.done) && t.done.length === 2) {
+      const d0 = Number(t.done[0]);
+      const d1 = Number(t.done[1]);
+      if (Number.isFinite(d0) && Number.isFinite(d1)) {
+        doneRaw = [Math.max(0, d0), Math.max(1, d1)] as const;
+      }
+    }
+    const timeShare =
+      typeof t.timeShare === "number" && Number.isFinite(t.timeShare) && t.timeShare > 0
+        ? t.timeShare
+        : 1;
     tasks.push({
       id: t.id,
       parent: typeof t.parent === "string" ? t.parent : null,
       title: t.title,
-      status: status as TimelineTaskInput["status"],
+      status,
       done: doneRaw,
-      timeShare: typeof t.timeShare === "number" ? t.timeShare : 1,
+      timeShare,
     });
   }
   return {
@@ -146,6 +185,11 @@ export class SessionRuntime {
         this.flushNow();
       }),
     );
+    this.disposers.push(
+      ctx.on("agent/status", (payload: unknown, maybeStatus?: unknown) => {
+        this.onAgentStatus(payload, maybeStatus);
+      }),
+    );
 
     return () => this.dispose();
   }
@@ -155,11 +199,43 @@ export class SessionRuntime {
     const id = extractSessionId(session);
     if (!id) return;
     const s = (session && typeof session === "object" ? session : {}) as DshSessionLike;
+    const cwd = readNonEmptyString(s.header?.cwd) ?? readNonEmptyString(s.cwd);
+    const title = readNonEmptyString(s.header?.title) ?? readNonEmptyString(s.title);
+    const parentHostSessionId =
+      readNonEmptyString(s.header?.parentSession)
+      ?? readNonEmptyString(s.header?.parentSessionId)
+      ?? readNonEmptyString(s.parentSession)
+      ?? readNonEmptyString(s.parentSessionId);
     this.enqueue({
       hostSessionId: id,
-      cwd: typeof s.cwd === "string" ? s.cwd : undefined,
-      title: typeof s.title === "string" ? s.title : undefined,
+      cwd,
+      title,
+      ...(parentHostSessionId ? { parentHostSessionId } : {}),
       status: "active",
+    });
+  }
+
+  onAgentStatus(payload: unknown, maybeStatus?: unknown): void {
+    if (this.disposed) return;
+    let hostSessionId: string | null = null;
+    let rawStatus: unknown = maybeStatus;
+    if (payload && typeof payload === "object") {
+      const rec = payload as Record<string, unknown>;
+      hostSessionId =
+        extractSessionId(rec.agent)
+        ?? extractSessionId(rec.session)
+        ?? extractSessionId(rec.sessionId)
+        ?? extractSessionId(payload);
+      if (rawStatus === undefined) rawStatus = rec.status;
+    } else if (typeof payload === "string") {
+      hostSessionId = payload;
+    }
+    if (!hostSessionId) return;
+    const statusStr = typeof rawStatus === "string" ? rawStatus.trim().toLowerCase() : "";
+    if (statusStr !== "running" && statusStr !== "idle") return;
+    this.enqueue({
+      hostSessionId,
+      status: statusStr === "running" ? "active" : "idle",
     });
   }
 
@@ -184,13 +260,20 @@ export class SessionRuntime {
 
     if (type === "session/title" && typeof data.title === "string") {
       patch.title = data.title;
-    } else if (type === "session/cwd" && typeof data.cwd === "string") {
-      patch.cwd = data.cwd;
+    } else if (type === "workspace-root/change" || type === "session/cwd") {
+      const nextCwd =
+        readNonEmptyString(data.cwd)
+        ?? readNonEmptyString(data.root)
+        ?? readNonEmptyString(data.path);
+      if (nextCwd) patch.cwd = nextCwd;
     } else if (type === "turn/start") {
       patch.status = "active";
     } else if (type === "turn/end") {
       patch.status = "idle";
-    } else if (type.startsWith("timeline/")) {
+    } else if (type === "plugin:timeline/remove") {
+      // Tree removal notification; no task sync payload required
+      return;
+    } else if (type.startsWith("plugin:timeline/") || type.startsWith("timeline/")) {
       patch.timeline = parseTimelinePayload(data);
     }
 
@@ -215,6 +298,7 @@ export class SessionRuntime {
     if (existing) {
       if (patch.cwd !== undefined) existing.cwd = patch.cwd;
       if (patch.title !== undefined) existing.title = patch.title;
+      if (patch.parentHostSessionId !== undefined) existing.parentHostSessionId = patch.parentHostSessionId;
       if (patch.status !== undefined) existing.status = patch.status;
       if (patch.closeReason !== undefined) existing.closeReason = patch.closeReason;
       if (patch.timeline !== undefined) existing.timeline = patch.timeline;
@@ -226,6 +310,7 @@ export class SessionRuntime {
         this.timer = null;
         this.flushNow();
       }, this.batchDelayMs);
+      (this.timer as { unref?: () => void }).unref?.();
     }
   }
 
@@ -240,48 +325,74 @@ export class SessionRuntime {
     this.pending.clear();
     this.flushedBatches += 1;
 
-    const allEffects = [];
+    const allEffects: Effect[] = [];
     for (const item of batch) {
-      const sessRes = this.engine.upsertSession({
-        host: "dsh",
-        sessionId: item.hostSessionId,
-        cwd: item.cwd,
-        title: item.title,
-        status: item.status,
-        closeReason: item.closeReason,
-      });
-      if (sessRes.ok) {
-        allEffects.push(...sessRes.effects);
-        if (item.status === "closed") {
-          this.engine.upsertPresence({
-            sessionUid: sessRes.data.sessionUid,
-            status: "ended",
-          });
+      try {
+        let resolvedParentUid: string | undefined;
+        if (item.parentHostSessionId) {
+          const parentRes = this.engine.getSessionByHostId("dsh", item.parentHostSessionId);
+          if (parentRes.ok && parentRes.data) {
+            resolvedParentUid = parentRes.data.sessionUid;
+          }
         }
-      }
-      if (item.timeline) {
-        const tlRes = this.engine.syncTimelineTree({
-          dshSessionId: item.hostSessionId,
-          dshTreeId: item.timeline.treeId,
-          treeTitle: item.timeline.treeTitle,
-          treeUpdatedAt: item.timeline.updatedAt,
-          tasks: item.timeline.tasks,
+        const sessRes = this.engine.upsertSession({
+          host: "dsh",
+          sessionId: item.hostSessionId,
+          cwd: item.cwd,
+          title: item.title,
+          ...(resolvedParentUid ? { parentSessionUid: resolvedParentUid } : {}),
+          status: item.status,
+          closeReason: item.closeReason,
         });
-        if (tlRes.ok) allEffects.push(...tlRes.effects);
+        if (sessRes.ok) {
+          allEffects.push(...sessRes.effects);
+          if (item.status === "closed") {
+            this.engine.upsertPresence({
+              sessionUid: sessRes.data.sessionUid,
+              status: "ended",
+            });
+          }
+        }
+        if (item.timeline) {
+          const tlRes = this.engine.syncTimelineTree({
+            dshSessionId: item.hostSessionId,
+            dshTreeId: item.timeline.treeId,
+            treeTitle: item.timeline.treeTitle,
+            treeUpdatedAt: item.timeline.updatedAt,
+            tasks: item.timeline.tasks,
+          });
+          if (tlRes.ok) allEffects.push(...tlRes.effects);
+        }
+      } catch {
+        // Isolate per-session errors so one bad patch never aborts the rest of the batch
       }
     }
     if (allEffects.length > 0) {
-      void this.outbox.flush(allEffects);
+      const deduped: Effect[] = [];
+      const seenPanels = new Set<string>();
+      for (const eff of allEffects) {
+        if (eff.kind === "refresh_panel") {
+          if (seenPanels.has(eff.scope)) continue;
+          seenPanels.add(eff.scope);
+        }
+        deduped.push(eff);
+      }
+      void this.outbox.flush(deduped).catch(() => {});
     }
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.flushNow();
-    for (const d of this.disposers) {
-      try { d(); } catch { /* ignore */ }
+    try {
+      this.flushNow();
+    } catch {
+      // Ensure all host listeners are still unsubscribed even if flushNow throws
+    } finally {
+      for (const d of this.disposers) {
+        try { d(); } catch { /* ignore */ }
+      }
+      this.disposers.length = 0;
     }
-    this.disposers.length = 0;
   }
 }

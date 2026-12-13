@@ -1,5 +1,5 @@
 /**
- * SuperFish v2.1 Main Console Shell (5 Conventional Chinese Tabs).
+ * SuperFish v2.3 Main Console Shell (5 Conventional Chinese Tabs).
  *
  * Tabs:
  *   1. 项目 (projects)
@@ -8,12 +8,13 @@
  *   4. 进化 (evolution)
  *   5. 设置 (settings — includes live System Health & Diagnostics)
  */
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
   type DoctorDto,
   type HealthDto,
   type OverviewDto,
+  type SettingsOverviewDto,
 } from "./api.ts";
 import {
   Badge,
@@ -73,40 +74,96 @@ export function SuperfishMainPanel(props: {
   const [loading, setLoading] = useState<boolean>(true);
   const [verifyingChain, setVerifyingChain] = useState<boolean>(false);
   const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
+  const [partialWarnings, setPartialWarnings] = useState<
+    ReadonlyArray<{ readonly code: string; readonly text: string }>
+  >([]);
+  const [doctorError, setDoctorError] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const [provenanceTarget, setProvenanceTarget] = useState<{ readonly kind: string; readonly id: string } | null>(null);
+  const themeHydratedRef = useRef<boolean>(false);
+
+  const openSearchPalette = useCallback((): void => {
+    setProvenanceTarget(null);
+    setSearchOpen(true);
+  }, []);
 
   // Global Cmd/Ctrl+K shortcut for instant federated search
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.isComposing || e.keyCode === 229) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setSearchOpen((prev) => !prev);
+        setSearchOpen((prev) => {
+          const next = !prev;
+          if (next) setProvenanceTarget(null);
+          return next;
+        });
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  // Sync live with DSH document.body[data-ds-dark-theme]
+  // Sync live with DSH document.body[data-ds-dark-theme], documentElement[data-ds-theme-source,style], and OS matchMedia
   useEffect(() => {
-    if (typeof document === "undefined" || !document.body) return;
+    if (typeof document === "undefined") return;
     const sync = (): void => setHostDark(detectDshDarkMode());
     sync();
-    const obs = new MutationObserver(sync);
-    obs.observe(document.body, { attributes: true, attributeFilter: ["data-ds-dark-theme"] });
-    return () => obs.disconnect();
+
+    const bodyObs = document.body ? new MutationObserver(sync) : null;
+    if (bodyObs && document.body) {
+      bodyObs.observe(document.body, { attributes: true, attributeFilter: ["data-ds-dark-theme"] });
+    }
+
+    const docObs = document.documentElement ? new MutationObserver(sync) : null;
+    if (docObs && document.documentElement) {
+      docObs.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-ds-theme-source", "style"],
+      });
+    }
+
+    const mq =
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-color-scheme: dark)")
+        : null;
+    if (mq) {
+      if (typeof mq.addEventListener === "function") {
+        mq.addEventListener("change", sync);
+      } else if (typeof mq.addListener === "function") {
+        mq.addListener(sync);
+      }
+    }
+
+    return () => {
+      bodyObs?.disconnect();
+      docObs?.disconnect();
+      if (mq) {
+        if (typeof mq.removeEventListener === "function") {
+          mq.removeEventListener("change", sync);
+        } else if (typeof mq.removeListener === "function") {
+          mq.removeListener(sync);
+        }
+      }
+    };
   }, []);
 
   const refreshCore = useCallback(async () => {
     setLoading(true);
     setError(null);
-    const [hRes, oRes, dRes] = await Promise.all([
+    setPartialWarnings([]);
+    setDoctorError(null);
+
+    const [hRes, oRes, dRes, sRes] = await Promise.all([
       fetchSuperfish<HealthDto>("/health"),
       fetchSuperfish<OverviewDto>("/overview"),
       fetchSuperfish<DoctorDto>("/doctor?verifyChain=0"),
+      !themeHydratedRef.current
+        ? fetchSuperfish<SettingsOverviewDto>("/settings/overview")
+        : Promise.resolve(null),
     ]);
+
     if (!hRes.ok) {
       setHealth(null);
       setOverview(null);
@@ -115,17 +172,47 @@ export function SuperfishMainPanel(props: {
       setLoading(false);
       return;
     }
+
+    const warnings: Array<{ readonly code: string; readonly text: string }> = [];
     setHealth(hRes.data);
-    setOverview(oRes.ok ? oRes.data : null);
-    setDoctor(dRes.ok ? dRes.data : null);
+
+    if (oRes.ok) {
+      setOverview(oRes.data);
+    } else {
+      warnings.push({ code: oRes.code, text: `总览计数读取失败：${oRes.message}` });
+    }
+
+    if (dRes.ok) {
+      setDoctor(dRes.data);
+      setDoctorError(null);
+    } else {
+      setDoctor(null);
+      setDoctorError(dRes.message);
+      warnings.push({ code: dRes.code, text: `系统体检读取失败：${dRes.message}` });
+    }
+
+    if (sRes && sRes.ok) {
+      themeHydratedRef.current = true;
+      const persistedMode = sRes.data.prefs?.themeMode;
+      if (persistedMode === "auto" || persistedMode === "light" || persistedMode === "dark") {
+        setThemeMode(persistedMode);
+      }
+    }
+
+    setPartialWarnings(warnings);
     setLoading(false);
   }, []);
 
   const runFullChainVerify = useCallback(async () => {
     setVerifyingChain(true);
+    setDoctorError(null);
     const res = await fetchSuperfish<DoctorDto>("/doctor?verifyChain=1");
-    if (res.ok) setDoctor(res.data);
-    else setError({ code: res.code, message: res.message });
+    if (res.ok) {
+      setDoctor(res.data);
+    } else {
+      setDoctorError(res.message);
+      setError({ code: res.code, message: res.message });
+    }
     setVerifyingChain(false);
   }, []);
 
@@ -136,6 +223,8 @@ export function SuperfishMainPanel(props: {
   const palette = resolvePalette(themeMode, hostDark);
   const readyCount = overview?.counts.readyDecisions ?? 0;
   const allDbOk = Boolean(health?.ok);
+  const editionBadge = overview?.schemaEdition ?? health?.edition ?? "v2.3";
+  const hasOpenOverlay = searchOpen || provenanceTarget !== null;
 
   return (
     <div className="sf-root" style={tokensToCssVars(palette)}>
@@ -147,7 +236,7 @@ export function SuperfishMainPanel(props: {
             <SuperfishBrandMark size={20} />
           </span>
           <span>SuperFish</span>
-          <Badge tone="accent">v2.2</Badge>
+          <Badge tone="accent">{editionBadge}</Badge>
         </div>
 
         <nav className="sf-tabs" role="tablist" aria-label="SuperFish 主导航">
@@ -175,7 +264,7 @@ export function SuperfishMainPanel(props: {
           <button
             type="button"
             className="sf-btn"
-            onClick={() => setSearchOpen(true)}
+            onClick={openSearchPalette}
             title="全局联合检索（Cmd/Ctrl + K）"
           >
             <span>检索</span>
@@ -211,6 +300,30 @@ export function SuperfishMainPanel(props: {
             />
           )}
 
+          {partialWarnings.length > 0 && !error && (
+            <div
+              role="alert"
+              title={partialWarnings.map((w) => w.code).join(", ")}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                padding: "9px 13px",
+                borderRadius: 9,
+                background: "var(--sf-warn-soft)",
+                border: "1px solid var(--sf-warn-border)",
+                color: "var(--sf-warn)",
+                fontSize: 12.5,
+              }}
+            >
+              <span>部分运行指标读取未完成：{partialWarnings.map((w) => w.text).join("；")}</span>
+              <button type="button" className="sf-btn" onClick={() => void refreshCore()}>
+                重新读取
+              </button>
+            </div>
+          )}
+
           {activeTab === "projects" && (
             <ProjectsPage
               openSession={props.openSession}
@@ -225,13 +338,14 @@ export function SuperfishMainPanel(props: {
           {activeTab === "memory" && (
             <MemoryVaultPage
               onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
-              onOpenSearch={() => setSearchOpen(true)}
+              onOpenSearch={openSearchPalette}
               onOverviewChanged={() => void refreshCore()}
             />
           )}
 
           {activeTab === "evolution" && (
             <EvolutionPage
+              hasOpenOverlay={hasOpenOverlay}
               onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
               onOverviewChanged={() => void refreshCore()}
             />
@@ -241,6 +355,7 @@ export function SuperfishMainPanel(props: {
             <SettingsPage
               health={health}
               doctor={doctor}
+              doctorError={doctorError}
               themeMode={themeMode}
               onThemeModeChange={setThemeMode}
               verifyingChain={verifyingChain}

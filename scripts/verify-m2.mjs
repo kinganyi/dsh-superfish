@@ -8,7 +8,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const hostBundle = await import(new URL("../lib/index.js", import.meta.url).href);
-const { applyForTest, parseFunctionPackage } = hostBundle;
+const {
+  applyForTest,
+  parseFunctionPackage,
+  serializeFunctionPackage,
+  FLAGSHIP_PM_FUNCTION_PACKAGE,
+  VALID_SKILL_NAME_RE,
+  openSqlite,
+} = hostBundle;
 
 const results = [];
 async function test(name, fn) {
@@ -229,12 +236,59 @@ await test("3. sffunction@1 / SKILL.md import/export, live ctx.skills provider &
     const afterUnblockList = await registeredProvider.list();
     assert.equal(afterUnblockList.length, 1);
 
+    // Invalid non-kebab-case slug directly in DB must be filtered out safely (never crashes host validateCandidate!)
+    const rawDb = openSqlite(join(dir, "control.sqlite"));
+    try {
+      const now = "2026-12-13T00:00:00.000Z";
+      rawDb
+        .prepare(
+          `INSERT INTO sf_functions (function_id, slug, name, summary, level, status, covers_json, does_not_cover_json, created_at, updated_at)
+           VALUES ('fn_bad_slug', 'Bad_Slug_UPPER!', '非法Slug测试', '描述', 'L1', 'published', '[]', '[]', ?, ?)`,
+        )
+        .run(now, now);
+    } finally {
+      rawDb.close();
+    }
+    const filteredList = await registeredProvider.list();
+    assert.equal(filteredList.length, 1);
+    assert.ok(filteredList.every((c) => VALID_SKILL_NAME_RE.test(c.name) && c.description.trim().length > 0));
+    assert.equal(filteredList[0].name, "dsh-super-pm");
+
     handle.dispose();
     assert.equal(disposedProvider, true);
   } finally {
     handle.dispose();
     safeRm(dir);
   }
+});
+
+await test("3b. Multiline YAML FLAGSHIP_PM_FUNCTION_PACKAGE (6 covers + 3 doesNotCover) & sffunction@1 round-trip", () => {
+  const parsed = parseFunctionPackage(FLAGSHIP_PM_FUNCTION_PACKAGE);
+  assert.equal(parsed.ok, true, `Failed to parse flagship package: ${parsed.ok ? "" : parsed.message}`);
+  assert.equal(parsed.pkg.slug, "super-agent-pm");
+  assert.equal(parsed.pkg.level, "L3");
+  assert.equal(parsed.pkg.covers.length, 6, `Expected 6 covers, got ${parsed.pkg.covers.length}`);
+  assert.equal(parsed.pkg.doesNotCover.length, 3, `Expected 3 doesNotCover, got ${parsed.pkg.doesNotCover.length}`);
+  assert.equal(parsed.pkg.steps.length, 4, `Expected 4 steps, got ${parsed.pkg.steps.length}`);
+
+  // Serialize -> re-parse round-trip must preserve every single list entry & step!
+  const { markdown, json } = serializeFunctionPackage(parsed.pkg);
+  const reparsed = parseFunctionPackage(markdown);
+  assert.equal(reparsed.ok, true);
+  assert.equal(reparsed.pkg.slug, parsed.pkg.slug);
+  assert.equal(reparsed.pkg.name, parsed.pkg.name);
+  assert.equal(reparsed.pkg.summary, parsed.pkg.summary);
+  assert.equal(reparsed.pkg.level, parsed.pkg.level);
+  assert.deepEqual(reparsed.pkg.covers, parsed.pkg.covers);
+  assert.deepEqual(reparsed.pkg.doesNotCover, parsed.pkg.doesNotCover);
+  assert.equal(reparsed.pkg.steps.length, parsed.pkg.steps.length);
+
+  // JSON sffunction@1 round-trip fidelity
+  const reparsedJson = parseFunctionPackage(JSON.stringify(json));
+  assert.equal(reparsedJson.ok, true);
+  assert.deepEqual(reparsedJson.pkg.covers, parsed.pkg.covers);
+  assert.deepEqual(reparsedJson.pkg.doesNotCover, parsed.pkg.doesNotCover);
+  assert.equal(reparsedJson.pkg.steps.length, parsed.pkg.steps.length);
 });
 
 await test("4. Dynamic BOT x Function mount, cases & zero-hardcode delegation planner via HTTP", async () => {

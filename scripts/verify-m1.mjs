@@ -94,7 +94,7 @@ await test("1. measureAll() faithful rollup skips retired tasks & computes weigh
   assert.equal(root.parts.blocked.leaves, 1);
 });
 
-await test("2. SessionRuntime O(1) whitelist, flagship silent binding, longest-prefix cwd match & timeline sync", () => {
+await test("2. SessionRuntime real DSH 0.3.0 header.cwd, workspace-root/change, plugin:timeline/tree & agent/status", () => {
   const dir = makeTempDir("runtime");
   const hub = createEventHub();
   const handle = applyForTest(
@@ -122,23 +122,34 @@ await test("2. SessionRuntime O(1) whitelist, flagship silent binding, longest-p
     assert.equal(handle.sessionRuntime.ignoredEvents, 500);
     assert.equal(handle.sessionRuntime.flushedBatches, 0);
 
-    // Create session inside nested repo path -> auto-matches deepest project & flagship bot!
-    hub.emit("session/created", { id: "dsh-s1", cwd: "I:\\repos\\mono\\apps\\web\\src", title: "Web Sprint" });
+    // Real DSH 0.3.0 session/created shape: `session.header.cwd` + `session.header.title`
+    hub.emit("session/created", {
+      id: "dsh-s1",
+      header: { cwd: "I:\\repos\\mono", title: "Web Sprint" },
+    });
+    // Real DSH 0.3.0 `workspace-root/change` moves session into deepest project (`mono-web`)
     hub.emit("session/event", { id: "dsh-s1" }, {
-      type: "timeline/tree",
+      type: "workspace-root/change",
+      data: { cwd: "I:\\repos\\mono\\apps\\web\\src" },
+    });
+    // Real DSH 0.3.0 `plugin:timeline/tree` with NaN / invalid-status sanitization check
+    hub.emit("session/event", { id: "dsh-s1" }, {
+      type: "plugin:timeline/tree",
       data: {
         tree: {
           id: "tree-1",
           title: "Web Sprint Tree",
           tasks: [
-            { id: "t1", parent: null, title: "Build UI", status: "done" },
-            { id: "t2", parent: null, title: "Write tests", status: "active", done: [1, 2] },
+            { id: "t1", parent: null, title: "Build UI", status: "done", timeShare: 1 },
+            { id: "t2", parent: null, title: "Write tests", status: "active", done: [1, 2], timeShare: Number.NaN },
           ],
         },
       },
     });
+    // Real DSH 0.3.0 root `agent/status` transitions status active <-> idle
+    hub.emit("agent/status", { agent: { id: "dsh-s1" }, status: "idle" });
     // Create unmatched session -> goes to unassigned list, still bound to flagship bot!
-    hub.emit("session/created", { id: "dsh-s2", cwd: "D:\\random\\place", title: "Ad-hoc Chat" });
+    hub.emit("session/created", { id: "dsh-s2", header: { cwd: "D:\\random\\place", title: "Ad-hoc Chat" } });
     hub.emit("session/flush");
 
     assert.equal(handle.sessionRuntime.flushedBatches, 1);
@@ -147,8 +158,14 @@ await test("2. SessionRuntime O(1) whitelist, flagship silent binding, longest-p
     assert.equal(detail.ok, true);
     assert.equal(detail.data.sessions.length, 1);
     assert.equal(detail.data.sessions[0].botName, "超级肥鱼");
+    assert.equal(detail.data.sessions[0].status, "idle");
     assert.equal(detail.data.project.progress.state, "in_progress");
     assert.equal(detail.data.project.progress.label, "75%（1/2）");
+
+    // agent/status running -> active
+    hub.emit("agent/status", { agent: { id: "dsh-s1" }, status: "running" });
+    hub.emit("session/flush");
+    assert.equal(handle.engine.getProjectDetail("mono-web").data.sessions[0].status, "active");
 
     const unassigned = handle.engine.listSessions({ unassignedOnly: true });
     assert.equal(unassigned.ok, true);
@@ -161,17 +178,34 @@ await test("2. SessionRuntime O(1) whitelist, flagship silent binding, longest-p
   }
 });
 
-await test("3. Physical write-scope guard blocks escapes, projects disk evidence, and honors Dual-Ownership teardown", () => {
+await test("3. Physical write-scope guard: real exec.arguments, agent.id, write/edit/apply_patch, fail-closed & startup attach", () => {
   const dir = makeTempDir("guard");
   const rootHub = createEventHub();
+  // Pre-existing live agent already registered before plugin startup (`ctx.agents.list()`)
+  let preGuard = null;
+  const preHub = createEventHub();
+  const preAgent = {
+    id: "sess-pre",
+    ctx: {
+      tools: {
+        guard(fn) {
+          preGuard = fn;
+          return () => { preGuard = null; };
+        },
+      },
+      on: preHub.on,
+    },
+  };
   const handle = applyForTest(
     {
       on: rootHub.on,
+      agents: { list: () => [preAgent] },
       webServer: { register: () => () => {} },
     },
     { dataDir: dir },
   );
   try {
+    assert.ok(preGuard !== null, "Startup must retroactively attach scope guard via ctx.agents.list()");
     const p = handle.engine.createProject({ key: "app", name: "App", type: "code", rootPath: "I:/work/app" }, "owner");
     const s1 = handle.engine.upsertSession({ host: "dsh", sessionId: "sess-1", projectId: p.data.projectId, title: "S1" });
     const s2 = handle.engine.upsertSession({ host: "dsh", sessionId: "sess-2", projectId: p.data.projectId, title: "S2" });
@@ -185,7 +219,7 @@ await test("3. Physical write-scope guard blocks escapes, projects disk evidence
     assert.equal(pres.ok, true);
     assert.equal(pres.data.overlaps.length, 1);
 
-    // Mount agent.ctx with guard & tools/result spy
+    // Mount agent.ctx with real DSH 0.3.0 `agent.id` (no fake sessionId field)
     let installedGuard = null;
     let guardDisposed = false;
     const agentHub = createEventHub();
@@ -201,29 +235,54 @@ await test("3. Physical write-scope guard blocks escapes, projects disk evidence
       },
       on: agentHub.on,
     };
-    rootHub.emit("agent/created", { agent: { id: "ag-1", sessionId: "sess-1", ctx: agentCtx } });
+    rootHub.emit("agent/created", { agent: { id: "sess-1", ctx: agentCtx } });
     assert.ok(installedGuard !== null);
     assert.equal(agentHub.listenerCount("tools/result"), 1);
 
-    // Inside scope -> allowed (returns undefined)
+    // Native DSH `write` with real `exec.arguments` inside scope -> allowed (returns undefined)
     assert.equal(
-      installedGuard({ name: "write_file", args: { path: "I:\\work\\app\\src\\main.ts" }, agent: { sessionId: "sess-1" } }),
+      installedGuard({ name: "write", arguments: { file_path: "I:\\work\\app\\src\\main.ts", content: "ok" }, agent: { id: "sess-1" } }),
       undefined,
     );
     // Read tool outside scope -> allowed (not a write tool)
     assert.equal(
-      installedGuard({ name: "read_file", args: { path: "I:\\work\\app\\package.json" }, agent: { sessionId: "sess-1" } }),
+      installedGuard({ name: "read", arguments: { file_path: "I:\\work\\app\\package.json" }, agent: { id: "sess-1" } }),
       undefined,
     );
-    // Write outside scope -> DENIED
-    const denyOut = installedGuard({ name: "edit_file", args: { path: "I:/work/app/package.json" }, agent: { sessionId: "sess-1" } });
+    // Native DSH `edit` outside scope -> DENIED
+    const denyOut = installedGuard({ name: "edit", arguments: { file_path: "I:/work/app/package.json" }, agent: { id: "sess-1" } });
     assert.ok(denyOut && typeof denyOut.reason === "string");
     // Traversal escape -> DENIED
-    const denyTrav = installedGuard({ name: "write_file", args: { path: "I:/work/app/src/../../secret.txt" }, agent: { sessionId: "sess-1" } });
+    const denyTrav = installedGuard({ name: "write", arguments: { file_path: "I:/work/app/src/../../secret.txt" }, agent: { id: "sess-1" } });
     assert.ok(denyTrav && typeof denyTrav.reason === "string");
+    // Native DSH `apply_patch` inside scope -> allowed
+    assert.equal(
+      installedGuard({
+        name: "apply_patch",
+        arguments: { input: "*** Begin Patch\n*** Update File: I:/work/app/src/ok.ts\n@@\n-a\n+b\n*** End Patch" },
+        agent: { id: "sess-1" },
+      }),
+      undefined,
+    );
+    // Native DSH `apply_patch` targeting outside scope (or Move to outside) -> DENIED
+    const denyPatchOut = installedGuard({
+      name: "apply_patch",
+      arguments: {
+        input: "*** Begin Patch\n*** Update File: I:/work/app/src/ok.ts\n*** Move to: I:/work/app/escaped.ts\n*** End Patch",
+      },
+      agent: { id: "sess-1" },
+    });
+    assert.ok(denyPatchOut && typeof denyPatchOut.reason === "string", "apply_patch Move to outside scope must be denied");
+    // Fail-closed: known write tool with empty/unparseable path args while scopes declared -> DENIED!
+    const denyEmptyPath = installedGuard({
+      name: "write",
+      arguments: { content: "no path provided" },
+      agent: { id: "sess-1" },
+    });
+    assert.ok(denyEmptyPath && typeof denyEmptyPath.reason === "string", "Pathless write tool must fail-closed when scopes are declared");
 
-    // Disk evidence projection on tools/result
-    agentHub.emit("tools/result", { name: "write_file", args: { path: "I:/work/app/src/main.ts" }, agent: { sessionId: "sess-1" } }, { isError: false });
+    // Disk evidence projection on tools/result with real `exec.arguments` & native `write`
+    agentHub.emit("tools/result", { name: "write", arguments: { file_path: "I:/work/app/src/main.ts" }, agent: { id: "sess-1" } }, { isError: false });
     const afterPres = handle.engine.listPresence(p.data.projectId);
     const s1Pres = afterPres.data.entries.find((e) => e.sessionUid === s1.data.sessionUid);
     assert.ok(s1Pres.activeFiles.includes("I:/work/app/src/main.ts"));

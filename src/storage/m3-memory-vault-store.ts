@@ -31,7 +31,7 @@ import {
   type VaultImportBatchView,
 } from "../domain/vault-push.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
-import type { VersionedFileStore } from "./versioned-file-store.ts";
+import { PathSecurityError, type VersionedFileStore } from "./versioned-file-store.ts";
 
 function parseJsonSafe<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== "string" || raw.length === 0) return fallback;
@@ -49,6 +49,30 @@ function strOrNull(v: unknown): string | null {
 function makeSnippet(text: string, maxLen: number = 180): string {
   const clean = text.replace(/\s+/g, " ").trim();
   return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen)}…`;
+}
+
+function escapeLikePattern(raw: string): string {
+  return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+interface ScopeNameCache {
+  readonly projectsByKeyOrId: Map<string, string>;
+  readonly botsByIdOrName: Map<string, string>;
+  readonly botsByRoleKey: Map<string, string>;
+  readonly functionsByKey: Map<string, string>;
+  readonly sessionsById: Map<string, string>;
+}
+
+interface OverwrittenVaultDocRecord {
+  readonly docId: string;
+  readonly relPath: string;
+  readonly storageRel: string;
+  readonly prevVersion: number;
+  readonly prevTitle: string;
+  readonly prevAiVisible: number;
+  readonly prevSha256: string | null;
+  readonly prevSize: number | null;
+  readonly prevContent: string;
 }
 
 export interface WriteMemoryInput {
@@ -93,16 +117,80 @@ export class M3MemoryVaultStore {
   // ── Memory CRUD & Privacy Toggle ──────────────────────────────────────────
 
   /**
+   * Builds a single-batch lookup cache from `controlDb` to eliminate N+1 scope display queries
+   * inside `listMemories()` and `searchFederated()`.
+   */
+  private buildScopeNameCache(sessionIds?: ReadonlySet<string>): ScopeNameCache {
+    const projectsByKeyOrId = new Map<string, string>();
+    for (const r of this.controlDb.prepare("SELECT project_id, key, name FROM sf_projects").all()) {
+      const name = String(r.name ?? "").trim();
+      if (!name) continue;
+      projectsByKeyOrId.set(String(r.project_id), name);
+      projectsByKeyOrId.set(String(r.key), name);
+    }
+
+    const botsByIdOrName = new Map<string, string>();
+    const botsByRoleKey = new Map<string, string>();
+    for (const r of this.controlDb.prepare("SELECT bot_id, name, role_key FROM sf_bots").all()) {
+      const name = String(r.name ?? "").trim();
+      if (!name) continue;
+      botsByIdOrName.set(String(r.bot_id), name);
+      botsByIdOrName.set(name, name);
+      if (r.role_key !== null && r.role_key !== undefined && String(r.role_key).trim()) {
+        botsByRoleKey.set(String(r.role_key), name);
+      }
+      botsByRoleKey.set(String(r.bot_id), name);
+    }
+
+    const functionsByKey = new Map<string, string>();
+    for (const r of this.controlDb.prepare("SELECT function_id, slug, origin_role_key, name FROM sf_functions").all()) {
+      const name = String(r.name ?? "").trim();
+      if (!name) continue;
+      functionsByKey.set(String(r.function_id), name);
+      functionsByKey.set(String(r.slug), name);
+      if (r.origin_role_key !== null && r.origin_role_key !== undefined && String(r.origin_role_key).trim()) {
+        functionsByKey.set(String(r.origin_role_key), name);
+      }
+    }
+
+    const sessionsById = new Map<string, string>();
+    if (sessionIds && sessionIds.size > 0) {
+      const ids = [...sessionIds].filter((id) => id.trim().length > 0);
+      if (ids.length > 0) {
+        const placeholders = ids.map(() => "?").join(", ");
+        const rows = this.controlDb
+          .prepare(
+            `SELECT session_uid, session_id, title FROM sf_sessions
+             WHERE session_uid IN (${placeholders}) OR session_id IN (${placeholders})`,
+          )
+          .all(...ids, ...ids);
+        for (const r of rows) {
+          const title = r.title !== null && r.title !== undefined ? String(r.title).trim() : "";
+          if (!title) continue;
+          sessionsById.set(String(r.session_uid), title);
+          sessionsById.set(String(r.session_id), title);
+        }
+      }
+    }
+
+    return { projectsByKeyOrId, botsByIdOrName, botsByRoleKey, functionsByKey, sessionsById };
+  }
+
+  /**
    * Dynamically resolves any scope reference (`project`, `bot`, `role`, `session`)
    * into a human-readable Chinese display label directly from live database tables.
    * ZERO hardcoded ID mappings!
    */
-  private resolveScopeDisplayName(scopeKind: string, scopeId: string): string {
+  private resolveScopeDisplayName(scopeKind: string, scopeId: string, cache?: ScopeNameCache): string {
     const cleanId = scopeId.trim();
     if (!cleanId || cleanId === "default" || cleanId === "general" || cleanId === "global") {
       return "全局通用";
     }
     if (scopeKind === "project") {
+      if (cache) {
+        const hit = cache.projectsByKeyOrId.get(cleanId);
+        return hit ? `项目 · ${hit}` : "项目 · 未归档项目";
+      }
       const r = this.controlDb
         .prepare("SELECT name FROM sf_projects WHERE project_id = ? OR key = ? LIMIT 1")
         .get(cleanId, cleanId);
@@ -110,6 +198,10 @@ export class M3MemoryVaultStore {
       return "项目 · 未归档项目";
     }
     if (scopeKind === "bot") {
+      if (cache) {
+        const hit = cache.botsByIdOrName.get(cleanId);
+        return hit ? `BOT · ${hit}` : "BOT · 未命名成员";
+      }
       const r = this.controlDb
         .prepare("SELECT name FROM sf_bots WHERE bot_id = ? OR name = ? LIMIT 1")
         .get(cleanId, cleanId);
@@ -117,6 +209,13 @@ export class M3MemoryVaultStore {
       return "BOT · 未命名成员";
     }
     if (scopeKind === "role") {
+      if (cache) {
+        const fnHit = cache.functionsByKey.get(cleanId);
+        if (fnHit) return `职能 · ${fnHit}`;
+        const botHit = cache.botsByRoleKey.get(cleanId);
+        if (botHit) return `职能 · ${botHit}`;
+        return `领域 · ${cleanId}`;
+      }
       const fn = this.controlDb
         .prepare("SELECT name FROM sf_functions WHERE slug = ? OR origin_role_key = ? OR function_id = ? LIMIT 1")
         .get(cleanId, cleanId, cleanId);
@@ -128,6 +227,10 @@ export class M3MemoryVaultStore {
       return `领域 · ${cleanId}`;
     }
     if (scopeKind === "session") {
+      if (cache) {
+        const hit = cache.sessionsById.get(cleanId);
+        return hit ? `会话 · ${hit}` : "历史会话";
+      }
       const s = this.controlDb
         .prepare("SELECT title FROM sf_sessions WHERE session_uid = ? OR session_id = ? LIMIT 1")
         .get(cleanId, cleanId);
@@ -137,14 +240,14 @@ export class M3MemoryVaultStore {
     return cleanId;
   }
 
-  private mapMemoryRow(r: Record<string, unknown>): MemoryEntryView {
+  private mapMemoryRow(r: Record<string, unknown>, cache?: ScopeNameCache): MemoryEntryView {
     const scopeKind = String(r.scope_kind) as MemoryEntryView["scopeKind"];
     const scopeId = String(r.scope_id);
     return {
       entryId: String(r.entry_id),
       scopeKind,
       scopeId,
-      scopeDisplayName: this.resolveScopeDisplayName(scopeKind, scopeId),
+      scopeDisplayName: this.resolveScopeDisplayName(scopeKind, scopeId, cache),
       kind: String(r.kind) as MemoryEntryView["kind"],
       title: String(r.title),
       body: String(r.body),
@@ -312,7 +415,12 @@ export class M3MemoryVaultStore {
          ORDER BY e.updated_at DESC LIMIT ?`,
       )
       .all(...params);
-    return rows.map((r) => this.mapMemoryRow(r));
+    const sessionIds = new Set<string>();
+    for (const r of rows) {
+      if (String(r.scope_kind) === "session") sessionIds.add(String(r.scope_id));
+    }
+    const cache = this.buildScopeNameCache(sessionIds);
+    return rows.map((r) => this.mapMemoryRow(r, cache));
   }
 
   setMemoryAiVisible(entryId: string, aiVisible: boolean): MemoryEntryView | null {
@@ -352,20 +460,32 @@ export class M3MemoryVaultStore {
     const memHits: FederatedSearchHit[] = [];
     const vaultHits: FederatedSearchHit[] = [];
     const corpusHits: FederatedSearchHit[] = [];
+    const warnings: string[] = [];
 
-    // 1. MemoryDB search (FTS5 + TS Set coverage filter — immune to MAX_EXPR_DEPTH)
-    const memConds = ["mem_fts MATCH ?", "e.status = 'active'"];
-    const memParams: unknown[] = [plan.matchExpr];
-    if (aiOnly) memConds.push("e.ai_visible = 1");
+    const kindZh: Record<string, string> = {
+      fact: "事实",
+      rule: "规则",
+      lesson: "教训",
+      procedure: "流程",
+      episode: "片段",
+      identity: "身份",
+      artifact: "产物",
+      preference: "偏好",
+    };
+
+    // 1. MemoryDB search (`mem_fts` + `mem_chunk_fts` union for long-memory recall + TS Set coverage filter)
+    const memFilterConds = ["e.status = 'active'"];
+    const memFilterParams: unknown[] = [];
+    if (aiOnly) memFilterConds.push("e.ai_visible = 1");
     if (params.scopeKind) {
-      memConds.push("e.scope_kind = ?");
-      memParams.push(params.scopeKind);
+      memFilterConds.push("e.scope_kind = ?");
+      memFilterParams.push(params.scopeKind);
     }
     if (params.scopeId) {
-      memConds.push("e.scope_id = ?");
-      memParams.push(params.scopeId);
+      memFilterConds.push("e.scope_id = ?");
+      memFilterParams.push(params.scopeId);
     }
-    memParams.push(limit * 4);
+    const memFilterSql = memFilterConds.join(" AND ");
 
     const memRows = this.memoryDb
       .prepare(
@@ -373,37 +493,79 @@ export class M3MemoryVaultStore {
                 mem_fts.tokens AS indexed_tokens, mem_fts.rank AS rank
          FROM mem_fts
          JOIN mem_entries e ON e.entry_id = mem_fts.entry_id
-         WHERE ${memConds.join(" AND ")}
+         WHERE mem_fts MATCH ? AND ${memFilterSql}
          ORDER BY mem_fts.rank LIMIT ?`,
       )
-      .all(...memParams);
+      .all(plan.matchExpr, ...memFilterParams, limit * 4);
 
-    for (const r of memRows) {
-      if (!passesCoverageFilter(String(r.indexed_tokens), plan.coverageTerms, plan.minMatches)) continue;
-      const kindZh: Record<string, string> = {
-        fact: "事实",
-        rule: "规则",
-        lesson: "教训",
-        procedure: "流程",
-        episode: "片段",
-        identity: "身份",
-        artifact: "产物",
-        preference: "偏好",
-      };
-      const k = String(r.kind);
-      memHits.push({
-        source: "memory",
-        authoritative: true,
-        id: String(r.entry_id),
-        title: String(r.title),
-        snippet: makeSnippet(String(r.body)),
-        scopeLabel: `${this.resolveScopeDisplayName(String(r.scope_kind), String(r.scope_id))} · ${kindZh[k] ?? k}`,
-        aiVisible: Number(r.ai_visible ?? 1) === 1,
-        score: Math.abs(Number(r.rank ?? 0)),
-        provenanceKind: "memory",
-      });
-      if (memHits.length >= limit) break;
+    let chunkRows: Array<Record<string, unknown>> = [];
+    try {
+      chunkRows = this.memoryDb
+        .prepare(
+          `SELECT e.entry_id, e.title, e.body, e.kind, e.scope_kind, e.scope_id, e.ai_visible,
+                  mem_chunk_fts.tokens_title, mem_chunk_fts.tokens_body,
+                  bm25(mem_chunk_fts, 0.0, 0.0, 0.0, 2.0, 1.0) AS rank
+           FROM mem_chunk_fts
+           JOIN mem_entries e ON e.entry_id = mem_chunk_fts.entry_id
+           WHERE mem_chunk_fts MATCH ? AND ${memFilterSql}
+           ORDER BY rank LIMIT ?`,
+        )
+        .all(plan.matchExpr, ...memFilterParams, limit * 4);
+    } catch (err) {
+      warnings.push(`mem_chunk_fts_unavailable: ${err instanceof Error ? err.message : String(err)}`);
     }
+
+    const sessionScopeIds = new Set<string>();
+    for (const r of [...memRows, ...chunkRows]) {
+      if (String(r.scope_kind) === "session") sessionScopeIds.add(String(r.scope_id));
+    }
+    const scopeCache = this.buildScopeNameCache(sessionScopeIds);
+
+    const bestMemByEntryId = new Map<string, FederatedSearchHit>();
+    for (const r of memRows) {
+      if (!passesCoverageFilter(String(r.indexed_tokens ?? ""), plan.coverageTerms, plan.minMatches)) continue;
+      const entryId = String(r.entry_id);
+      const k = String(r.kind);
+      const score = Math.abs(Number(r.rank ?? 0));
+      const existing = bestMemByEntryId.get(entryId);
+      if (!existing || score > existing.score) {
+        bestMemByEntryId.set(entryId, {
+          source: "memory",
+          authoritative: true,
+          id: entryId,
+          title: String(r.title),
+          snippet: makeSnippet(String(r.body)),
+          scopeLabel: `${this.resolveScopeDisplayName(String(r.scope_kind), String(r.scope_id), scopeCache)} · ${kindZh[k] ?? k}`,
+          aiVisible: Number(r.ai_visible ?? 1) === 1,
+          score,
+          provenanceKind: "memory",
+        });
+      }
+    }
+    for (const r of chunkRows) {
+      const combinedTokens = `${String(r.tokens_title ?? "")} ${String(r.tokens_body ?? "")}`;
+      if (!passesCoverageFilter(combinedTokens, plan.coverageTerms, plan.minMatches)) continue;
+      const entryId = String(r.entry_id);
+      const k = String(r.kind);
+      const score = Math.abs(Number(r.rank ?? 0));
+      const existing = bestMemByEntryId.get(entryId);
+      if (!existing || score > existing.score) {
+        bestMemByEntryId.set(entryId, {
+          source: "memory",
+          authoritative: true,
+          id: entryId,
+          title: String(r.title),
+          snippet: makeSnippet(String(r.body)),
+          scopeLabel: `${this.resolveScopeDisplayName(String(r.scope_kind), String(r.scope_id), scopeCache)} · ${kindZh[k] ?? k}`,
+          aiVisible: Number(r.ai_visible ?? 1) === 1,
+          score,
+          provenanceKind: "memory",
+        });
+      }
+    }
+    memHits.push(
+      ...[...bestMemByEntryId.values()].sort((a, b) => b.score - a.score).slice(0, limit),
+    );
 
     // 2. VaultDB search (Personal Knowledge Base)
     const vaultConds = ["vault_fts MATCH ?"];
@@ -473,8 +635,10 @@ export class M3MemoryVaultStore {
           });
           if (corpusHits.length >= Math.min(10, limit)) break;
         }
-      } catch {
-        // Corpus FTS optional if empty/rebuilding; never fail primary memory+vault search
+      } catch (err) {
+        // Corpus FTS optional if empty/rebuilding; never fail primary memory+vault search,
+        // but surface a structured warning instead of swallowing silently.
+        warnings.push(`corpus_search_unavailable: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
@@ -493,6 +657,7 @@ export class M3MemoryVaultStore {
           corpus: corpusHits.length,
           liveSession: liveHits.length,
         },
+        ...(warnings.length > 0 ? { warnings } : {}),
       },
     };
   }
@@ -609,6 +774,26 @@ export class M3MemoryVaultStore {
         timestamp: String(r.created_at),
       };
     }
+    if (kind === "admission") {
+      const r = this.memoryDb.prepare("SELECT * FROM mem_admissions WHERE proposal_id = ?").get(id);
+      if (!r) return null;
+      return {
+        kind: "admission",
+        id: String(r.proposal_id),
+        title: String(r.title),
+        excerpt: makeSnippet(String(r.body), 220),
+        timestamp: strOrNull(r.decided_at) ?? String(r.proposed_at),
+        meta: {
+          scopeId: String(r.scope_id),
+          kind: String(r.kind),
+          status: String(r.status),
+          readyState: String(r.ready_state ?? "brewing"),
+          proposedBy: String(r.proposed_by),
+          decidedBy: strOrNull(r.decided_by),
+          publishedEntryId: strOrNull(r.published_entry_id),
+        },
+      };
+    }
     return null;
   }
 
@@ -643,8 +828,8 @@ export class M3MemoryVaultStore {
           if (sr && typeof sr === "object") {
             const ref = sr as Record<string, unknown>;
             const rKind = String(ref.kind ?? "") as ProvenanceNodeKind;
-            const rId = String(ref.id ?? ref.doc_id ?? ref.entry_id ?? "");
-            if (rId && ["vault_doc", "doc", "memory", "session", "event", "corpus_segment"].includes(rKind)) {
+            const rId = String(ref.id ?? ref.doc_id ?? ref.entry_id ?? ref.proposal_id ?? "");
+            if (rId && ["vault_doc", "doc", "memory", "session", "event", "corpus_segment", "admission", "function"].includes(rKind)) {
               const target = this.loadProvenanceNode(rKind, rId);
               if (target) edges.push({ rel: "source_ref", direction: "upstream", node: target });
             }
@@ -665,9 +850,40 @@ export class M3MemoryVaultStore {
           if (s) edges.push({ rel: "backlink", direction: "upstream", node: s });
         }
       }
+    } else if (node.kind === "admission") {
+      const adm = this.memoryDb.prepare("SELECT * FROM mem_admissions WHERE proposal_id = ?").get(node.id);
+      if (adm) {
+        const publishedEntryId = strOrNull(adm.published_entry_id);
+        if (publishedEntryId) {
+          const memNode = this.loadProvenanceNode("memory", publishedEntryId);
+          if (memNode) edges.push({ rel: "published_memory", direction: "downstream", node: memNode });
+        }
+        const scopeId = String(adm.scope_id ?? "").trim();
+        if (scopeId) {
+          const fnRow = this.controlDb
+            .prepare("SELECT function_id FROM sf_functions WHERE slug = ? OR origin_role_key = ? OR function_id = ? LIMIT 1")
+            .get(scopeId, scopeId, scopeId);
+          if (fnRow) {
+            const fnNode = this.loadProvenanceNode("function", String(fnRow.function_id));
+            if (fnNode) edges.push({ rel: "linked_function", direction: "related", node: fnNode });
+          }
+          const projNode = this.loadProvenanceNode("project", scopeId);
+          if (projNode) edges.push({ rel: "belongs_to_project", direction: "upstream", node: projNode });
+          const botNode = this.loadProvenanceNode("bot", scopeId);
+          if (botNode) edges.push({ rel: "belongs_to_bot", direction: "upstream", node: botNode });
+        }
+        // Check story_card_json for explicit linkedFunctionId if different from scope lookup
+        const card = parseJsonSafe<Record<string, unknown>>(adm.story_card_json, {});
+        const cardFnId = typeof card.linkedFunctionId === "string" ? card.linkedFunctionId.trim() : "";
+        if (cardFnId) {
+          const fnNode = this.loadProvenanceNode("function", cardFnId);
+          if (fnNode) edges.push({ rel: "linked_function", direction: "related", node: fnNode });
+        }
+      }
     }
 
     // Cross-cutting event ledger refs (links any node to up to 6 audit/history events)
+    const seenEventIds = new Set<string>();
     const evRefs = this.controlDb
       .prepare(
         `SELECT e.event_id, e.type, e.ts, e.seq, e.payload, e.hash
@@ -678,17 +894,46 @@ export class M3MemoryVaultStore {
       )
       .all(node.id);
     for (const ev of evRefs) {
+      const evId = String(ev.event_id);
+      seenEventIds.add(evId);
       edges.push({
         rel: `event:${String(ev.type)}`,
         direction: "related",
         node: {
           kind: "event",
-          id: String(ev.event_id),
+          id: evId,
           title: `账本事件 ${String(ev.type)} (#${String(ev.seq)})`,
           excerpt: makeSnippet(String(ev.payload), 160),
           timestamp: String(ev.ts),
         },
       });
+    }
+    if (seenEventIds.size < 6) {
+      const subjEvents = this.controlDb
+        .prepare(
+          `SELECT event_id, type, ts, seq, payload, hash
+           FROM sf_events
+           WHERE subject_id = ?
+           ORDER BY seq DESC LIMIT 6`,
+        )
+        .all(node.id);
+      for (const ev of subjEvents) {
+        const evId = String(ev.event_id);
+        if (seenEventIds.has(evId)) continue;
+        seenEventIds.add(evId);
+        edges.push({
+          rel: `event:${String(ev.type)}`,
+          direction: "related",
+          node: {
+            kind: "event",
+            id: evId,
+            title: `账本事件 ${String(ev.type)} (#${String(ev.seq)})`,
+            excerpt: makeSnippet(String(ev.payload), 160),
+            timestamp: String(ev.ts),
+          },
+        });
+        if (seenEventIds.size >= 6) break;
+      }
     }
 
     return edges;
@@ -743,8 +988,8 @@ export class M3MemoryVaultStore {
     const params: unknown[] = [];
     if (filter?.aiVisibleOnly) conds.push("d.ai_visible = 1");
     if (filter?.query && filter.query.trim().length > 0) {
-      conds.push("(d.title LIKE ? OR d.rel_path LIKE ?)");
-      const like = `%${filter.query.trim()}%`;
+      conds.push("(d.title LIKE ? ESCAPE '\\' OR d.rel_path LIKE ? ESCAPE '\\')");
+      const like = `%${escapeLikePattern(filter.query.trim())}%`;
       params.push(like, like);
     }
     const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
@@ -895,6 +1140,10 @@ export class M3MemoryVaultStore {
    * Controlled AI Batch Ingestion into Personal Knowledge Base (File-over-App).
    * Writes standard Markdown files atomically under `vault/<relPath>` via `VersionedFileStore`
    * and logs a rollback-capable `vault_import_batches` record.
+   *
+   * Pre-existing documents overwritten by this batch are snapshotted BEFORE writing to disk
+   * into `overwritten_docs_json`, so `rollbackVaultImportBatch()` restores them cleanly instead
+   * of deleting pre-existing user files.
    */
   ingestVaultBatch(params: {
     readonly sourceKind: VaultImportBatchView["sourceKind"];
@@ -902,146 +1151,279 @@ export class M3MemoryVaultStore {
     readonly files: readonly VaultIngestFileInput[];
     readonly actorId: string;
   }): VaultImportBatchView {
-    const rootFp = this.ensureDefaultVaultRoot();
-    const batchId = nextId("vaultBatch");
-    const now = nowIso();
-    const writtenRelPaths: string[] = [];
-    const createdDocIds: string[] = [];
-
-    // Pre-write all Markdown files atomically to disk (`vault/<relPath>`)
-    const prepared = params.files.map((item) => {
-      const cleanRel = item.relPath.replace(/\\/g, "/").replace(/^\/+/, "");
+    // Phase 0: Full pre-validation (ZERO disk writes or DB mutations before every path passes!)
+    const validatedFiles: Array<{
+      readonly cleanRel: string;
+      readonly storageRel: string;
+      readonly content: string;
+      readonly aiVisible: number;
+    }> = [];
+    const seenCleanRel = new Set<string>();
+    for (const item of params.files) {
+      const rawRel = typeof item.relPath === "string" ? item.relPath : "";
+      if (rawRel.trim().length === 0) {
+        throw new PathSecurityError("EMPTY_PATH", "Vault file relative path cannot be empty");
+      }
+      if (rawRel.includes("\0") || /^[A-Za-z]:/.test(rawRel) || rawRel.startsWith("\\\\") || rawRel.startsWith("//")) {
+        // Trigger canonical path security error before stripping leading slashes
+        this.files.resolvePath(rawRel);
+      }
+      const cleanRel = rawRel.replace(/\\/g, "/").replace(/^\/+/, "");
+      if (cleanRel.length === 0) {
+        throw new PathSecurityError("EMPTY_PATH", "Vault file relative path cannot be empty");
+      }
+      if (seenCleanRel.has(cleanRel)) {
+        throw new Error(`DUPLICATE_VAULT_REL_PATH: 同一批次存在重复文件路径 ${cleanRel}`);
+      }
+      seenCleanRel.add(cleanRel);
       const storageRel = `vault/${cleanRel}`;
-      const writeRes = this.files.write(storageRel, item.content);
-      const parsed = parseVaultMarkdown(cleanRel, item.content);
-      writtenRelPaths.push(storageRel);
-      return {
+      // Pre-validate against `..`, `.`, drive letters, UNC, root escape, and symlink/junction escapes
+      this.files.resolvePath(storageRel);
+      validatedFiles.push({
         cleanRel,
         storageRel,
         content: item.content,
         aiVisible: item.aiVisible === false ? 0 : 1,
-        writeRes,
-        parsed,
-      };
-    });
+      });
+    }
 
-    inImmediateTx(this.memoryDb, () => {
-      // Build stem lookup for resolving wikilinks inside vault
-      const existingDocs = this.memoryDb
-        .prepare("SELECT doc_id, rel_path, title FROM vault_doc WHERE root_fingerprint = ?")
-        .all(rootFp);
-      const stemToDocIds = new Map<string, string[]>();
-      const addStem = (relPath: string, docId: string): void => {
-        const stem = relPath.split("/").pop()!.replace(/\.md$/i, "").toLowerCase();
-        const arr = stemToDocIds.get(stem) ?? [];
-        if (!arr.includes(docId)) arr.push(docId);
-        stemToDocIds.set(stem, arr);
-      };
-      for (const ed of existingDocs) addStem(String(ed.rel_path), String(ed.doc_id));
+    const rootFp = this.ensureDefaultVaultRoot();
+    const batchId = nextId("vaultBatch");
+    const now = nowIso();
+    const createdFiles: string[] = [];
+    const createdDocIds: string[] = [];
+    const overwrittenDocs: OverwrittenVaultDocRecord[] = [];
+    const overwrittenByRel = new Map<string, OverwrittenVaultDocRecord>();
 
-      const docRecords: Array<{ docId: string; versionId: string; parsed: ReturnType<typeof parseVaultMarkdown> }> = [];
+    // Snapshot any pre-existing vault_doc / disk content BEFORE mutating disk files!
+    const preWriteSnapshots = new Map<
+      string,
+      {
+        readonly docId: string;
+        readonly prevVersion: number;
+        readonly prevTitle: string;
+        readonly prevAiVisible: number;
+        readonly prevSha256: string | null;
+        readonly prevSize: number | null;
+        readonly prevContent: string;
+      }
+    >();
 
-      for (const item of prepared) {
-        const prev = this.memoryDb
-          .prepare("SELECT doc_id, current_version FROM vault_doc WHERE root_fingerprint = ? AND rel_path = ?")
-          .get(rootFp, item.cleanRel);
-        const docId = prev ? String(prev.doc_id) : nextId("vaultDoc");
-        const nextVer = prev ? Number(prev.current_version) + 1 : 1;
-        const versionId = nextId("vaultVersion");
+    for (const item of validatedFiles) {
+      const { cleanRel, storageRel } = item;
+      if (preWriteSnapshots.has(cleanRel)) continue;
+      const existingDoc = this.memoryDb
+        .prepare(
+          `SELECT doc_id, current_version, title, ai_visible, observed_sha256, observed_size
+           FROM vault_doc
+           WHERE root_fingerprint = ? AND rel_path = ?`,
+        )
+        .get(rootFp, cleanRel);
+      if (existingDoc) {
+        const docId = String(existingDoc.doc_id);
+        const prevVersion = Number(existingDoc.current_version ?? 0);
+        const diskContent = this.files.readText(storageRel);
+        let prevContent = diskContent;
+        if (prevContent === null && prevVersion > 0) {
+          const prevVerRow = this.memoryDb
+            .prepare("SELECT body FROM vault_version WHERE doc_id = ? AND version = ?")
+            .get(docId, prevVersion);
+          prevContent = prevVerRow ? String(prevVerRow.body ?? "") : "";
+        }
+        preWriteSnapshots.set(cleanRel, {
+          docId,
+          prevVersion,
+          prevTitle: String(existingDoc.title ?? ""),
+          prevAiVisible: Number(existingDoc.ai_visible ?? 1),
+          prevSha256: strOrNull(existingDoc.observed_sha256),
+          prevSize:
+            existingDoc.observed_size === null || existingDoc.observed_size === undefined
+              ? null
+              : Number(existingDoc.observed_size),
+          prevContent: prevContent ?? "",
+        });
+      }
+    }
 
-        if (prev) {
+    // Phase 1 & 2: Reversible disk writes + atomic SQLite commit with full compensating rollback on any error
+    const writtenThisBatch: Array<{
+      readonly storageRel: string;
+      readonly existedBefore: boolean;
+      readonly prevBuffer: Buffer | null;
+    }> = [];
+
+    try {
+      const prepared = validatedFiles.map((item) => {
+        const prevBuffer = this.files.readBuffer(item.storageRel);
+        const existedBefore = prevBuffer !== null;
+        const writeRes = this.files.write(item.storageRel, item.content);
+        writtenThisBatch.push({
+          storageRel: item.storageRel,
+          existedBefore,
+          prevBuffer,
+        });
+        const parsed = parseVaultMarkdown(item.cleanRel, item.content);
+        return {
+          cleanRel: item.cleanRel,
+          storageRel: item.storageRel,
+          content: item.content,
+          aiVisible: item.aiVisible,
+          writeRes,
+          parsed,
+        };
+      });
+
+      inImmediateTx(this.memoryDb, () => {
+        // Build stem lookup for resolving wikilinks inside vault
+        const existingDocs = this.memoryDb
+          .prepare("SELECT doc_id, rel_path, title FROM vault_doc WHERE root_fingerprint = ?")
+          .all(rootFp);
+        const stemToDocIds = new Map<string, string[]>();
+        const addStem = (relPath: string, docId: string): void => {
+          const stem = relPath.split("/").pop()!.replace(/\.md$/i, "").toLowerCase();
+          const arr = stemToDocIds.get(stem) ?? [];
+          if (!arr.includes(docId)) arr.push(docId);
+          stemToDocIds.set(stem, arr);
+        };
+        for (const ed of existingDocs) addStem(String(ed.rel_path), String(ed.doc_id));
+
+        const docRecords: Array<{ docId: string; versionId: string; parsed: ReturnType<typeof parseVaultMarkdown> }> = [];
+
+        for (const item of prepared) {
+          const prev = this.memoryDb
+            .prepare("SELECT doc_id, current_version FROM vault_doc WHERE root_fingerprint = ? AND rel_path = ?")
+            .get(rootFp, item.cleanRel);
+          const docId = prev ? String(prev.doc_id) : nextId("vaultDoc");
+          const nextVer = prev ? Number(prev.current_version) + 1 : 1;
+          const versionId = nextId("vaultVersion");
+
+          if (prev) {
+            const snap = preWriteSnapshots.get(item.cleanRel);
+            if (snap && !overwrittenByRel.has(item.cleanRel)) {
+              const ovRec: OverwrittenVaultDocRecord = {
+                docId: snap.docId,
+                relPath: item.cleanRel,
+                storageRel: item.storageRel,
+                prevVersion: snap.prevVersion,
+                prevTitle: snap.prevTitle,
+                prevAiVisible: snap.prevAiVisible,
+                prevSha256: snap.prevSha256,
+                prevSize: snap.prevSize,
+                prevContent: snap.prevContent,
+              };
+              overwrittenByRel.set(item.cleanRel, ovRec);
+              overwrittenDocs.push(ovRec);
+            }
+            this.memoryDb
+              .prepare(
+                `UPDATE vault_doc
+                 SET title = ?, current_version = ?, presence = 'present', ai_visible = ?,
+                     observed_sha256 = ?, observed_size = ?, updated_at = ?
+                 WHERE doc_id = ?`,
+              )
+              .run(item.parsed.title, nextVer, item.aiVisible, item.writeRes.rawSha256, item.writeRes.sizeBytes, now, docId);
+          } else {
+            this.memoryDb
+              .prepare(
+                `INSERT INTO vault_doc
+                 (doc_id, root_fingerprint, rel_path, title, current_version, presence, ai_visible,
+                  observed_sha256, observed_size, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, 1, 'present', ?, ?, ?, ?, ?)`,
+              )
+              .run(docId, rootFp, item.cleanRel, item.parsed.title, item.aiVisible, item.writeRes.rawSha256, item.writeRes.sizeBytes, now, now);
+            createdDocIds.push(docId);
+            createdFiles.push(item.storageRel);
+          }
+
           this.memoryDb
             .prepare(
-              `UPDATE vault_doc
-               SET title = ?, current_version = ?, presence = 'present', ai_visible = ?,
-                   observed_sha256 = ?, observed_size = ?, updated_at = ?
-               WHERE doc_id = ?`,
+              `INSERT INTO vault_version
+               (version_id, doc_id, version, body, source_sha256, body_sha256, size_bytes, frontmatter_json, captured_at, captured_by)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
             )
-            .run(item.parsed.title, nextVer, item.aiVisible, item.writeRes.rawSha256, item.writeRes.sizeBytes, now, docId);
-        } else {
+            .run(
+              versionId,
+              docId,
+              nextVer,
+              item.content,
+              item.writeRes.rawSha256,
+              bodyHash(item.content),
+              item.writeRes.sizeBytes,
+              JSON.stringify(item.parsed.frontmatter),
+              now,
+              params.actorId,
+            );
+
+          // Update vault_fts
+          this.memoryDb.prepare("DELETE FROM vault_fts WHERE doc_id = ?").run(docId);
           this.memoryDb
-            .prepare(
-              `INSERT INTO vault_doc
-               (doc_id, root_fingerprint, rel_path, title, current_version, presence, ai_visible,
-                observed_sha256, observed_size, created_at, updated_at)
-               VALUES (?, ?, ?, ?, 1, 'present', ?, ?, ?, ?, ?)`,
-            )
-            .run(docId, rootFp, item.cleanRel, item.parsed.title, item.aiVisible, item.writeRes.rawSha256, item.writeRes.sizeBytes, now, now);
-          createdDocIds.push(docId);
+            .prepare("INSERT INTO vault_fts (doc_id, version, tokens_title, tokens_body) VALUES (?, ?, ?, ?)")
+            .run(docId, nextVer, ftsTerms(tokenize(item.parsed.title)).join(" "), ftsTerms(tokenize(item.content)).join(" "));
+
+          addStem(item.cleanRel, docId);
+          docRecords.push({ docId, versionId, parsed: item.parsed });
+        }
+
+        // Resolve wikilinks
+        const insLink = this.memoryDb.prepare(
+          `INSERT OR IGNORE INTO vault_link
+           (link_id, version_id, doc_id, line_no, target_raw, target_norm, resolution, resolved_doc_id, candidates_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (const rec of docRecords) {
+          for (const wl of rec.parsed.wikilinks) {
+            const hits = stemToDocIds.get(wl.targetNorm) ?? [];
+            if (hits.length === 1) {
+              insLink.run(nextId("link"), rec.versionId, rec.docId, wl.lineNo, wl.targetRaw, wl.targetNorm, "resolved", hits[0]!, "[]");
+            } else if (hits.length >= 2) {
+              insLink.run(nextId("link"), rec.versionId, rec.docId, wl.lineNo, wl.targetRaw, wl.targetNorm, "ambiguous", null, JSON.stringify(hits));
+            } else {
+              insLink.run(nextId("link"), rec.versionId, rec.docId, wl.lineNo, wl.targetRaw, wl.targetNorm, "missing", null, "[]");
+            }
+          }
         }
 
         this.memoryDb
           .prepare(
-            `INSERT INTO vault_version
-             (version_id, doc_id, version, body, source_sha256, body_sha256, size_bytes, frontmatter_json, captured_at, captured_by)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO vault_import_batches
+             (batch_id, root_fingerprint, source_kind, source_label, files_json, doc_ids_json, overwritten_docs_json, status, created_by, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'committed', ?, ?)`,
           )
           .run(
-            versionId,
-            docId,
-            nextVer,
-            item.content,
-            item.writeRes.rawSha256,
-            bodyHash(item.content),
-            item.writeRes.sizeBytes,
-            JSON.stringify(item.parsed.frontmatter),
-            now,
+            batchId,
+            rootFp,
+            params.sourceKind,
+            params.sourceLabel.trim(),
+            JSON.stringify(createdFiles),
+            JSON.stringify(createdDocIds),
+            JSON.stringify(overwrittenDocs),
             params.actorId,
+            now,
           );
-
-        // Update vault_fts
-        this.memoryDb.prepare("DELETE FROM vault_fts WHERE doc_id = ?").run(docId);
-        this.memoryDb
-          .prepare("INSERT INTO vault_fts (doc_id, version, tokens_title, tokens_body) VALUES (?, ?, ?, ?)")
-          .run(docId, nextVer, ftsTerms(tokenize(item.parsed.title)).join(" "), ftsTerms(tokenize(item.content)).join(" "));
-
-        addStem(item.cleanRel, docId);
-        docRecords.push({ docId, versionId, parsed: item.parsed });
-      }
-
-      // Resolve wikilinks
-      const insLink = this.memoryDb.prepare(
-        `INSERT OR IGNORE INTO vault_link
-         (link_id, version_id, doc_id, line_no, target_raw, target_norm, resolution, resolved_doc_id, candidates_json)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      );
-      for (const rec of docRecords) {
-        for (const wl of rec.parsed.wikilinks) {
-          const hits = stemToDocIds.get(wl.targetNorm) ?? [];
-          if (hits.length === 1) {
-            insLink.run(nextId("link"), rec.versionId, rec.docId, wl.lineNo, wl.targetRaw, wl.targetNorm, "resolved", hits[0]!, "[]");
-          } else if (hits.length >= 2) {
-            insLink.run(nextId("link"), rec.versionId, rec.docId, wl.lineNo, wl.targetRaw, wl.targetNorm, "ambiguous", null, JSON.stringify(hits));
+      });
+    } catch (err) {
+      // Compensating rollback in reverse write order: guarantee zero orphan files & byte-exact restoration
+      for (let i = writtenThisBatch.length - 1; i >= 0; i -= 1) {
+        const entry = writtenThisBatch[i]!;
+        try {
+          if (entry.existedBefore && entry.prevBuffer !== null) {
+            this.files.write(entry.storageRel, entry.prevBuffer);
           } else {
-            insLink.run(nextId("link"), rec.versionId, rec.docId, wl.lineNo, wl.targetRaw, wl.targetNorm, "missing", null, "[]");
+            this.files.remove(entry.storageRel);
           }
+        } catch {
+          // Best-effort rollback so every remaining file is still restored
         }
       }
-
-      this.memoryDb
-        .prepare(
-          `INSERT INTO vault_import_batches
-           (batch_id, root_fingerprint, source_kind, source_label, files_json, doc_ids_json, status, created_by, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'committed', ?, ?)`,
-        )
-        .run(
-          batchId,
-          rootFp,
-          params.sourceKind,
-          params.sourceLabel.trim(),
-          JSON.stringify(writtenRelPaths),
-          JSON.stringify(createdDocIds),
-          params.actorId,
-          now,
-        );
-    });
+      throw err;
+    }
 
     return {
       batchId,
       rootFingerprint: rootFp,
       sourceKind: params.sourceKind,
       sourceLabel: params.sourceLabel.trim(),
-      files: writtenRelPaths,
+      files: createdFiles,
       docIds: createdDocIds,
       status: "committed",
       createdBy: params.actorId,
@@ -1074,22 +1456,73 @@ export class M3MemoryVaultStore {
     const row = this.memoryDb.prepare("SELECT * FROM vault_import_batches WHERE batch_id = ?").get(batchId);
     if (!row || String(row.status) === "rolled_back") return null;
 
-    const files = parseJsonSafe<string[]>(row.files_json, []);
-    const docIds = parseJsonSafe<string[]>(row.doc_ids_json, []);
+    const createdFiles = parseJsonSafe<string[]>(row.files_json, []);
+    const createdDocIds = parseJsonSafe<string[]>(row.doc_ids_json, []);
+    const overwrittenDocs = parseJsonSafe<OverwrittenVaultDocRecord[]>(row.overwritten_docs_json, []);
+    const overwrittenPaths = new Set(overwrittenDocs.map((ov) => ov.storageRel));
     const now = nowIso();
 
     inImmediateTx(this.memoryDb, () => {
-      for (const docId of docIds) {
+      // 1. Delete ONLY newly created docs belonging to this batch
+      for (const docId of createdDocIds) {
         this.memoryDb.prepare("DELETE FROM vault_fts WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_version WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_doc WHERE doc_id = ?").run(docId);
       }
+
+      // 2. Restore every pre-existing overwritten doc back to its pre-batch version & FTS index
+      for (const ov of overwrittenDocs) {
+        this.memoryDb
+          .prepare("DELETE FROM vault_version WHERE doc_id = ? AND version > ?")
+          .run(ov.docId, ov.prevVersion);
+
+        this.memoryDb
+          .prepare(
+            `UPDATE vault_doc
+             SET title = ?, current_version = ?, presence = 'present', ai_visible = ?,
+                 observed_sha256 = ?, observed_size = ?, updated_at = ?
+             WHERE doc_id = ?`,
+          )
+          .run(
+            ov.prevTitle,
+            ov.prevVersion,
+            ov.prevAiVisible,
+            ov.prevSha256,
+            ov.prevSize,
+            now,
+            ov.docId,
+          );
+
+        this.memoryDb.prepare("DELETE FROM vault_fts WHERE doc_id = ?").run(ov.docId);
+        if (ov.prevVersion > 0) {
+          this.memoryDb
+            .prepare("INSERT INTO vault_fts (doc_id, version, tokens_title, tokens_body) VALUES (?, ?, ?, ?)")
+            .run(
+              ov.docId,
+              ov.prevVersion,
+              ftsTerms(tokenize(ov.prevTitle)).join(" "),
+              ftsTerms(tokenize(ov.prevContent)).join(" "),
+            );
+        }
+      }
+
       this.memoryDb
         .prepare("UPDATE vault_import_batches SET status = 'rolled_back', rolled_back_at = ?, rollback_reason = ? WHERE batch_id = ?")
         .run(now, reason || "owner_rollback", batchId);
     });
 
-    for (const rel of files) {
+    // 3. Restore overwritten disk files atomically (NEVER delete them!)
+    for (const ov of overwrittenDocs) {
+      try {
+        this.files.write(ov.storageRel, ov.prevContent);
+      } catch {
+        // best-effort disk restore after DB rollback
+      }
+    }
+
+    // 4. Remove ONLY newly created disk files (guard against any overlap with overwritten files)
+    for (const rel of createdFiles) {
+      if (overwrittenPaths.has(rel)) continue;
       try {
         this.files.remove(rel);
       } catch {
@@ -1170,19 +1603,24 @@ export class M3MemoryVaultStore {
       }));
     }
 
-    // Log mem_access ('inject') & increment access_count
+    // Log mem_access ('inject') & increment access_count inside one atomic transaction
     const now = nowIso();
     const traceId = nextId("trace");
-    const insAccess = this.memoryDb.prepare(
-      `INSERT INTO mem_access (access_id, entry_id, actor_kind, actor_id, session_uid, action, ts, trace_id, context_json)
-       VALUES (?, ?, 'bot', ?, ?, 'inject', ?, ?, ?)`,
-    );
-    const incCount = this.memoryDb.prepare(
-      "UPDATE mem_entries SET access_count = access_count + 1, last_accessed_at = ? WHERE entry_id = ?",
-    );
-    for (const m of selectedMemories) {
-      insAccess.run(nextId("access"), m.entryId, params.botId, params.sessionUid ?? null, now, traceId, JSON.stringify({ projectId: params.projectId ?? null }));
-      incCount.run(now, m.entryId);
+    if (selectedMemories.length > 0) {
+      inImmediateTx(this.memoryDb, () => {
+        const insAccess = this.memoryDb.prepare(
+          `INSERT INTO mem_access (access_id, entry_id, actor_kind, actor_id, session_uid, action, ts, trace_id, context_json)
+           VALUES (?, ?, 'bot', ?, ?, 'inject', ?, ?, ?)`,
+        );
+        const incCount = this.memoryDb.prepare(
+          "UPDATE mem_entries SET access_count = access_count + 1, last_accessed_at = ? WHERE entry_id = ?",
+        );
+        const ctxJson = JSON.stringify({ projectId: params.projectId ?? null });
+        for (const m of selectedMemories) {
+          insAccess.run(nextId("access"), m.entryId, params.botId, params.sessionUid ?? null, now, traceId, ctxJson);
+          incCount.run(now, m.entryId);
+        }
+      });
     }
 
     return buildKvCacheSafePrompt({
@@ -1317,12 +1755,16 @@ export class M3MemoryVaultStore {
     }
 
     const sorted = raw.sort((a, b) => b.score - a.score).slice(0, 5);
-    const insLog = this.memoryDb.prepare(
-      `INSERT INTO mem_push_log (push_id, dedup_key, session_uid, category, entry_id, score, status, delivered_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'delivered', ?)`,
-    );
-    for (const item of sorted) {
-      insLog.run(item.pushId, item.dedupKey, params.sessionUid ?? "", item.category, item.provenanceId ?? item.dedupKey, item.score, now);
+    if (sorted.length > 0) {
+      inImmediateTx(this.memoryDb, () => {
+        const insLog = this.memoryDb.prepare(
+          `INSERT INTO mem_push_log (push_id, dedup_key, session_uid, category, entry_id, score, status, delivered_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'delivered', ?)`,
+        );
+        for (const item of sorted) {
+          insLog.run(item.pushId, item.dedupKey, params.sessionUid ?? "", item.category, item.provenanceId ?? item.dedupKey, item.score, now);
+        }
+      });
     }
     return sorted;
   }

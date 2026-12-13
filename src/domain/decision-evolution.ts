@@ -14,6 +14,7 @@
  */
 import { computeLineDiff } from "./projects.ts";
 import { tokenize } from "./search-provenance.ts";
+import type { ActorKind } from "./executors-policy.ts";
 
 export const MAX_PROPOSAL_BODY_BYTES = 32_768;
 
@@ -30,6 +31,8 @@ export interface PreflightCheckSummary {
   readonly replayFailedTitles: readonly string[];
   readonly coldStart: boolean;
   readonly rateLimited?: boolean;
+  readonly replayUnverifiedCount?: number;
+  readonly replayNote?: string | null;
   readonly blockingReason: string | null;
 }
 
@@ -41,8 +44,10 @@ export interface HumanStoryCard {
   readonly proposedBody: string;
   readonly impactSummary: string;
   readonly safetyBadge: string;
+  readonly preflightBadge?: string;
+  readonly preflightSummary?: string;
   readonly coldStartNote: string | null;
-  readonly provenanceKind: "memory" | "function" | "vault_doc";
+  readonly provenanceKind: "admission" | "memory" | "function" | "vault_doc";
   readonly provenanceId: string;
 }
 
@@ -135,9 +140,28 @@ export interface EvolutionInboxView {
   readonly maxReadyPerScope: number;
 }
 
-export function classifyProposalRiskTier(kind: string): ProposalRiskTier {
-  if (kind === "procedure") return "medium";
-  if (kind === "rule") return "medium";
+const HIGH_RISK_SIGNAL_RE =
+  /(外发|对外发布|公开发布|飞书发送|webhook|硬删除|硬删|不可恢复|清空数据|删改生产|生产库|生产表|drop\s+table|rm\s+-rf|权限|授权策略|人门|human[\s_-]?gate|跳过审批|绕过审批|冻结红线|avoid_frozen|强制接管|takeover|凭证|密钥|api[_-]?key|token)/i;
+
+export function classifyProposalRiskTier(
+  kind: string,
+  title?: string,
+  body?: string,
+): ProposalRiskTier {
+  const normalizedKind = kind.trim().toLowerCase();
+  if (
+    normalizedKind === "outbound" ||
+    normalizedKind === "policy" ||
+    normalizedKind === "destructive" ||
+    normalizedKind === "high_risk"
+  ) {
+    return "high";
+  }
+  const material = `${title ?? ""}\n${body ?? ""}`.trim();
+  if (material.length > 0 && HIGH_RISK_SIGNAL_RE.test(material)) {
+    return "high";
+  }
+  if (normalizedKind === "procedure" || normalizedKind === "rule") return "medium";
   return "low";
 }
 
@@ -181,23 +205,77 @@ export function runBackgroundPreflight(params: {
   const activeCases = params.cases;
   const coldStart = activeCases.length === 0;
   const bodyTokens = new Set(tokenize(`${titleTrim} ${bodyTrim}`));
+  const clauses = `${titleTrim}\n${bodyTrim}`
+    .split(/[。\n！？!?;；]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const NEGATION_RE = /(不要|禁止|避免|切忌|绝不|不得|严禁|切勿|杜绝|不可|禁用|勿)/;
+
   const failedTitles: string[] = [];
   let passedCases = 0;
+  let unverifiedPositiveCases = 0;
 
   for (const c of activeCases) {
     if (c.kind === "negative" && c.avoidBehavior.trim().length > 0) {
-      // Negative regression guard: check if proposal explicitly recommends an avoided behavior without negation
+      // Local clause-level negative regression guard: unrelated negation elsewhere in body never exempts an affirmative violation
       const avoidToks = tokenize(c.avoidBehavior);
-      const hitCount = avoidToks.filter((t) => bodyTokens.has(t)).length;
-      const ratio = avoidToks.length > 0 ? hitCount / avoidToks.length : 0;
-      const hasNegation = /(不要|禁止|避免|切忌|绝不|不得)/.test(bodyTrim);
-      if (ratio >= 0.7 && !hasNegation) {
+      let violated = false;
+      if (avoidToks.length > 0) {
+        for (const clause of clauses) {
+          const clauseToks = new Set(tokenize(clause));
+          const clauseHits = avoidToks.filter((t) => clauseToks.has(t)).length;
+          const clauseRatio = clauseHits / avoidToks.length;
+          if (clauseRatio >= 0.55 && !NEGATION_RE.test(clause)) {
+            violated = true;
+            break;
+          }
+        }
+        if (!violated) {
+          const totalHits = avoidToks.filter((t) => bodyTokens.has(t)).length;
+          const totalRatio = totalHits / avoidToks.length;
+          if (totalRatio >= 0.7) {
+            const matchingClauses = clauses.filter((clause) => {
+              const clauseToks = new Set(tokenize(clause));
+              return avoidToks.some((t) => clauseToks.has(t));
+            });
+            const allProtected =
+              matchingClauses.length > 0 && matchingClauses.every((clause) => NEGATION_RE.test(clause));
+            if (!allProtected) {
+              violated = true;
+            }
+          }
+        }
+      }
+      if (violated) {
         failedTitles.push(c.title);
         continue;
       }
+      passedCases += 1;
+      continue;
     }
-    passedCases += 1;
+
+    // Non-negative (`golden` / `calibration` / `regression`) cases: only count passed when expected behavior tokens actually match
+    const expectedToks = tokenize(c.expectedBehavior);
+    if (expectedToks.length > 0) {
+      const hits = expectedToks.filter((t) => bodyTokens.has(t)).length;
+      const ratio = hits / expectedToks.length;
+      if (hits >= 2 || ratio >= 0.35 || (expectedToks.length === 1 && hits === 1)) {
+        passedCases += 1;
+      } else {
+        unverifiedPositiveCases += 1;
+      }
+    } else {
+      unverifiedPositiveCases += 1;
+    }
   }
+
+  const replayNote = coldStart
+    ? null
+    : unverifiedPositiveCases > 0
+      ? passedCases === 0
+        ? `纯静态文本预检：未命中 ${activeCases.length} 条历史正向用例关键词（零命中，未虚报通过率）`
+        : `纯静态文本预检：特征命中 ${passedCases}/${activeCases.length} 条用例，另有 ${unverifiedPositiveCases} 条未命中待人工复核`
+      : `纯静态文本预检：${passedCases}/${activeCases.length} 条历史用例对照通过`;
 
   let blockingReason: string | null = null;
   if (!structureOk) blockingReason = "标题或正文过于简略，后台需补充完整上下文";
@@ -215,6 +293,8 @@ export function runBackgroundPreflight(params: {
     replayPassedCases: passedCases,
     replayFailedTitles: failedTitles,
     coldStart,
+    replayUnverifiedCount: unverifiedPositiveCases,
+    replayNote,
     blockingReason,
   };
 }
@@ -237,13 +317,15 @@ export function buildHumanStoryCard(params: {
   readonly title: string;
   readonly body: string;
   readonly proposedBy: string;
+  readonly proposerKind?: ActorKind;
   readonly preflight: PreflightCheckSummary | null;
   readonly linkedFunctionName?: string | null;
   readonly linkedFunctionId?: string | null;
 }): HumanStoryCard {
   const kindText = KIND_HUMAN_LABEL[params.kind] ?? "一条新经验";
   const domainName = params.linkedFunctionName || params.scopeId;
-  const originBy = params.proposedBy.startsWith("human:")
+  const isVerifiedHuman = params.proposerKind === "human";
+  const originBy = isVerifiedHuman
     ? "您此前提交的草稿"
     : params.proposedBy.startsWith("worker") || params.proposedBy.startsWith("ai")
       ? "后台智能复盘从近期协作中提炼"
@@ -253,20 +335,43 @@ export function buildHumanStoryCard(params: {
   const impactSummary = `采纳后，后续涉及「${domainName}」的工作会自动参考这条经验，减少重复沟通与返工。`;
 
   let safetyBadge = "后台正在自动核查冲突与历史案例…";
+  let preflightBadge = safetyBadge;
+  let preflightSummary = "后台尚未完成预检。";
   let coldStartNote: string | null = null;
 
   if (params.preflight) {
-    if (!params.preflight.passed) {
+    if (params.preflight.rateLimited === true) {
+      safetyBadge = "预检已通过 · 限流排队等候中";
+      preflightBadge = safetyBadge;
+      preflightSummary =
+        params.preflight.blockingReason
+        ?? "当前领域待拍板数量已达上限，本条已通过核查并排队等候自动顶上。";
+    } else if (!params.preflight.passed) {
       safetyBadge = `后台核查未通过：${params.preflight.blockingReason ?? "需进一步整理"}`;
+      preflightBadge = "核查未通过";
+      preflightSummary = params.preflight.blockingReason ?? "后台预检未通过，需进一步整理后再呈批。";
     } else if (params.preflight.coldStart) {
       safetyBadge = "格式与冲突核查通过（全新领域）";
+      preflightBadge = safetyBadge;
+      preflightSummary = "格式与冲突核查通过，当前领域暂无历史对照用例。";
       coldStartNote = "全新领域、尚无历史对照，采纳后系统将自动跟踪实战效果并逐步建立基线。";
+    } else if (
+      (params.preflight.replayUnverifiedCount ?? 0) > 0 ||
+      params.preflight.replayPassedCases < params.preflight.replayTotalCases
+    ) {
+      safetyBadge = `静态预检通过 · 特征命中 ${params.preflight.replayPassedCases}/${params.preflight.replayTotalCases} 条用例`;
+      preflightBadge = safetyBadge;
+      preflightSummary =
+        params.preflight.replayNote
+        ?? `纯静态文本对照命中 ${params.preflight.replayPassedCases}/${params.preflight.replayTotalCases} 条用例，无冲突。`;
     } else {
       safetyBadge = `已完成 ${params.preflight.replayPassedCases}/${params.preflight.replayTotalCases} 条历史对照验证，无冲突`;
+      preflightBadge = safetyBadge;
+      preflightSummary = params.preflight.replayNote ?? safetyBadge;
     }
   }
 
-  const evidenceBasis = params.proposedBy.startsWith("human:")
+  const evidenceBasis = isVerifiedHuman
     ? "依据：由您本人直接录入，并已通过格式与冲突核查。"
     : params.proposedBy.startsWith("analysis:")
       ? `依据：由后台分析批次（${params.proposedBy.slice(9)}）从真实文档/语料片段中提取并附带溯源指针。`
@@ -282,8 +387,10 @@ export function buildHumanStoryCard(params: {
     proposedBody: params.body,
     impactSummary,
     safetyBadge,
+    preflightBadge,
+    preflightSummary,
     coldStartNote,
-    provenanceKind: params.linkedFunctionId ? "function" : "memory",
+    provenanceKind: params.linkedFunctionId ? "function" : "admission",
     provenanceId: params.linkedFunctionId ?? params.proposalId,
   };
 }
@@ -338,6 +445,7 @@ export interface JudgeVerdict {
   readonly title?: string;
   readonly body?: string;
   readonly rationale?: string;
+  readonly targetProposalId?: string;
 }
 
 export function parseJudgeVerdict(rawText: string):
@@ -356,29 +464,96 @@ export function parseJudgeVerdict(rawText: string):
     return { ok: false, reason: "not_an_object" };
   }
   const obj = parsed as Record<string, unknown>;
-  const action = String(obj.action ?? "").toUpperCase();
+
+  // Support `taste_distill` preference draft JSON envelopes
+  const nestedDraft =
+    (obj.preferenceDraft && typeof obj.preferenceDraft === "object" && !Array.isArray(obj.preferenceDraft)
+      ? (obj.preferenceDraft as Record<string, unknown>)
+      : obj.draft && typeof obj.draft === "object" && !Array.isArray(obj.draft)
+        ? (obj.draft as Record<string, unknown>)
+        : null);
+
+  if (obj.action === undefined && (obj.hasPreference === false || obj.preferenceDraft === null)) {
+    return {
+      ok: true,
+      verdict: {
+        action: "NONE",
+        rationale: typeof obj.rationale === "string" ? obj.rationale : typeof obj.reason === "string" ? obj.reason : "",
+      },
+    };
+  }
+
+  const sourceObj = nestedDraft ?? obj;
+  const rawAction =
+    typeof obj.action === "string" && obj.action.trim().length > 0
+      ? obj.action.trim().toUpperCase()
+      : nestedDraft || obj.hasPreference === true || (typeof obj.preference === "string" && obj.preference.trim().length > 0)
+        ? "NEW"
+        : "";
+  const action = rawAction;
   if (action !== "NONE" && action !== "NEW" && action !== "REVISE") {
     return { ok: false, reason: `invalid_action:${action}` };
   }
   if (action === "NONE") {
-    return { ok: true, verdict: { action: "NONE", rationale: typeof obj.rationale === "string" ? obj.rationale : "" } };
+    return {
+      ok: true,
+      verdict: {
+        action: "NONE",
+        rationale: typeof obj.rationale === "string" ? obj.rationale : typeof obj.reason === "string" ? obj.reason : "",
+      },
+    };
   }
-  const title = typeof obj.title === "string" ? obj.title.trim() : "";
-  const body = typeof obj.body === "string" ? obj.body.trim() : "";
+  const title =
+    typeof sourceObj.title === "string"
+      ? sourceObj.title.trim()
+      : typeof obj.title === "string"
+        ? obj.title.trim()
+        : "";
+  const body =
+    typeof sourceObj.body === "string"
+      ? sourceObj.body.trim()
+      : typeof sourceObj.preference === "string"
+        ? sourceObj.preference.trim()
+        : typeof obj.body === "string"
+          ? obj.body.trim()
+          : typeof obj.preference === "string"
+            ? obj.preference.trim()
+            : "";
   if (!title || !body) {
     return { ok: false, reason: "missing_title_or_body" };
   }
-  const rawKind = String(obj.kind ?? "lesson");
+  const rawKind = String(sourceObj.kind ?? obj.kind ?? (nestedDraft || obj.hasPreference === true ? "preference" : "lesson"));
   const kind = (["rule", "lesson", "procedure", "preference"].includes(rawKind) ? rawKind : "lesson") as JudgeVerdict["kind"];
+  const scopeCandidate =
+    typeof sourceObj.scopeId === "string" && sourceObj.scopeId.trim()
+      ? sourceObj.scopeId.trim()
+      : typeof obj.scopeId === "string" && obj.scopeId.trim()
+        ? obj.scopeId.trim()
+        : "general";
+  const rationale =
+    typeof sourceObj.rationale === "string"
+      ? sourceObj.rationale
+      : typeof obj.rationale === "string"
+        ? obj.rationale
+        : typeof obj.reason === "string"
+          ? obj.reason
+          : "";
+  const targetProposalId =
+    typeof sourceObj.targetProposalId === "string" && sourceObj.targetProposalId.trim()
+      ? sourceObj.targetProposalId.trim()
+      : typeof obj.targetProposalId === "string" && obj.targetProposalId.trim()
+        ? obj.targetProposalId.trim()
+        : undefined;
   return {
     ok: true,
     verdict: {
       action,
       kind,
-      scopeId: typeof obj.scopeId === "string" && obj.scopeId.trim() ? obj.scopeId.trim() : "general",
+      scopeId: scopeCandidate,
       title,
       body,
-      rationale: typeof obj.rationale === "string" ? obj.rationale : "",
+      rationale,
+      ...(targetProposalId ? { targetProposalId } : {}),
     },
   };
 }

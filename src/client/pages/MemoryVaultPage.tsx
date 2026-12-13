@@ -1,16 +1,12 @@
 /**
- * SuperFish v2.2 `记忆与知识` (Human + AI Shared Second Brain) Console Page.
+ * SuperFish v2.3 `记忆与知识` (Human + AI Shared Second Brain) Console Page.
  *
- * v2.2 Upgrades:
- *  - Multi-Level Collapsible Folder Tree for Personal Knowledge Base (296+ docs parsed from `relPath`):
- *    folders with doc counts, smooth chevrons, collapse/expand all, search auto-expand, and
- *    organic Vault Analysis category filter pills!
- *  - Zero native `<select>` (100% `<SfSelect>`).
- *  - Zero raw machine IDs (`m.scopeDisplayName` dynamically resolved from live DB tables!).
- *  - 100% idiomatic Chinese privacy controls (`AI 可见 / 仅自己可见` + `对 AI 隐藏 / 对 AI 开放`),
- *    non-wrapping action button layout, and viewport-bounded `.sf-pane-scroll` panes.
+ * v2.3 Hardening Upgrades:
+ *  - Request-sequence race protection on `loadDocDetail` so slow responses never overwrite current doc.
+ *  - Zero silent error swallowing across privacy toggles, batch rollback, and doc detail loads.
+ *  - ARIA `role="tablist"` / `role="tab"` on sub-tabs, natural Chinese scope placeholder.
  */
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
   type MemoryEntryDto,
@@ -129,7 +125,7 @@ export function MemoryVaultPage(props: {
   const [creatingMem, setCreatingMem] = useState<boolean>(false);
   const [memTitle, setMemTitle] = useState<string>("");
   const [memBody, setMemBody] = useState<string>("");
-  const [memScopeId, setMemScopeId] = useState<string>("default");
+  const [memScopeId, setMemScopeId] = useState<string>("");
   const [memKind, setMemKind] = useState<string>("fact");
   const [memAiVisible, setMemAiVisible] = useState<boolean>(true);
 
@@ -139,6 +135,8 @@ export function MemoryVaultPage(props: {
   const [batchFilePath, setBatchFilePath] = useState<string>("inbox/飞书笔记.md");
   const [batchContent, setBatchContent] = useState<string>("");
   const [batchAiVisible, setBatchAiVisible] = useState<boolean>(true);
+
+  const docReqSeqRef = useRef<number>(0);
 
   const loadData = useCallback(async () => {
     const [mRes, vRes, blRes, btRes] = await Promise.all([
@@ -151,7 +149,8 @@ export function MemoryVaultPage(props: {
       setError({ code: vRes.code, message: vRes.message });
       return;
     }
-    setError(null);
+    const partialErr = !mRes.ok ? mRes : !blRes.ok ? blRes : !btRes.ok ? btRes : null;
+    setError(partialErr ? { code: partialErr.code, message: partialErr.message } : null);
     if (mRes.ok) setMemories(mRes.data);
     setVaultDocs(vRes.data);
     if (blRes.ok) setBrokenLinks(blRes.data);
@@ -164,12 +163,18 @@ export function MemoryVaultPage(props: {
   }, []);
 
   const loadDocDetail = useCallback(async (docId: string) => {
+    const mySeq = ++docReqSeqRef.current;
     if (!docId) {
       setDocDetail(null);
       return;
     }
     const res = await fetchSuperfish<VaultDocDetailDto>(`/vault/docs/${encodeURIComponent(docId)}`);
-    if (res.ok) setDocDetail(res.data);
+    if (mySeq !== docReqSeqRef.current) return;
+    if (!res.ok) {
+      setError({ code: res.code, message: `文档正文加载失败：${res.message}` });
+      return;
+    }
+    setDocDetail(res.data);
   }, []);
 
   useEffect(() => {
@@ -178,6 +183,7 @@ export function MemoryVaultPage(props: {
 
   useEffect(() => {
     if (selectedDocId) void loadDocDetail(selectedDocId);
+    else setDocDetail(null);
   }, [selectedDocId, loadDocDetail]);
 
   const categories = useMemo(() => {
@@ -237,6 +243,7 @@ export function MemoryVaultPage(props: {
   };
 
   const handleCreateMemory = async (): Promise<void> => {
+    setError(null);
     const res = await fetchSuperfish<{ readonly entry: MemoryEntryDto }>("/memories", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -262,6 +269,7 @@ export function MemoryVaultPage(props: {
   };
 
   const handleToggleMemoryPrivacy = async (m: MemoryEntryDto): Promise<void> => {
+    setError(null);
     const res = await fetchSuperfish<MemoryEntryDto>(
       `/memories/${encodeURIComponent(m.entryId)}/visibility`,
       {
@@ -270,13 +278,16 @@ export function MemoryVaultPage(props: {
         body: JSON.stringify({ aiVisible: !m.aiVisible }),
       },
     );
-    if (res.ok) {
-      setNotice(`记忆「${m.title}」已设为「${!m.aiVisible ? "AI 可见" : "仅自己可见"}」`);
-      await loadData();
+    if (!res.ok) {
+      setError({ code: res.code, message: `切换记忆可见性失败：${res.message}` });
+      return;
     }
+    setNotice(`记忆「${m.title}」已设为「${!m.aiVisible ? "AI 可见" : "仅自己可见"}」`);
+    await loadData();
   };
 
   const handleToggleDocPrivacy = async (doc: VaultDocDetailDto): Promise<void> => {
+    setError(null);
     const res = await fetchSuperfish<VaultDocDetailDto>(
       `/vault/docs/${encodeURIComponent(doc.docId)}/visibility`,
       {
@@ -285,14 +296,17 @@ export function MemoryVaultPage(props: {
         body: JSON.stringify({ aiVisible: !doc.aiVisible }),
       },
     );
-    if (res.ok) {
-      setDocDetail(res.data);
-      setNotice(`文档「${doc.title}」已设为「${res.data.aiVisible ? "AI 可见" : "仅自己可见"}」`);
-      await loadData();
+    if (!res.ok) {
+      setError({ code: res.code, message: `切换文档可见性失败：${res.message}` });
+      return;
     }
+    setDocDetail(res.data);
+    setNotice(`文档「${doc.title}」已设为「${res.data.aiVisible ? "AI 可见" : "仅自己可见"}」`);
+    await loadData();
   };
 
   const handleIngestBatch = async (): Promise<void> => {
+    setError(null);
     const res = await fetchSuperfish<VaultImportBatchDto>("/vault/ingest", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -320,6 +334,7 @@ export function MemoryVaultPage(props: {
   };
 
   const handleRollbackBatch = async (batchId: string): Promise<void> => {
+    setError(null);
     const res = await fetchSuperfish<VaultImportBatchDto>(
       `/vault/batches/${encodeURIComponent(batchId)}/rollback`,
       {
@@ -328,11 +343,13 @@ export function MemoryVaultPage(props: {
         body: JSON.stringify({ reason: "owner_console_rollback" }),
       },
     );
-    if (res.ok) {
-      setNotice("已整批回滚，对应磁盘 Markdown 文件与索引已撤回");
-      await loadData();
-      props.onOverviewChanged?.();
+    if (!res.ok) {
+      setError({ code: res.code, message: `整批回滚失败：${res.message}` });
+      return;
     }
+    setNotice("已整批回滚，对应磁盘 Markdown 文件与索引已撤回");
+    await loadData();
+    props.onOverviewChanged?.();
   };
 
   const renderFolderTree = (node: VaultFolderNode, depth: number): ReactNode => {
@@ -444,17 +461,17 @@ export function MemoryVaultPage(props: {
 
       {/* Top sub-tabs + instant Cmd+K launcher */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-        <div className="sf-tabs">
-          <button type="button" className="sf-tab" aria-selected={subTab === "vault"} onClick={() => setSubTab("vault")}>
+        <div className="sf-tabs" role="tablist" aria-label="记忆与知识子视图">
+          <button type="button" role="tab" className="sf-tab" aria-selected={subTab === "vault"} onClick={() => setSubTab("vault")}>
             个人知识库 ({vaultDocs.length})
           </button>
-          <button type="button" className="sf-tab" aria-selected={subTab === "memories"} onClick={() => setSubTab("memories")}>
+          <button type="button" role="tab" className="sf-tab" aria-selected={subTab === "memories"} onClick={() => setSubTab("memories")}>
             记忆条目 ({memories.length})
           </button>
-          <button type="button" className="sf-tab" aria-selected={subTab === "ingest"} onClick={() => setSubTab("ingest")}>
+          <button type="button" role="tab" className="sf-tab" aria-selected={subTab === "ingest"} onClick={() => setSubTab("ingest")}>
             批量录入 ({batches.length})
           </button>
-          <button type="button" className="sf-tab" aria-selected={subTab === "broken_links"} onClick={() => setSubTab("broken_links")}>
+          <button type="button" role="tab" className="sf-tab" aria-selected={subTab === "broken_links"} onClick={() => setSubTab("broken_links")}>
             断链巡检 {brokenLinks.length > 0 && <Badge tone="warn">{brokenLinks.length}</Badge>}
           </button>
         </div>
@@ -497,7 +514,6 @@ export function MemoryVaultPage(props: {
               </div>
             </div>
 
-            {/* Organic Vault Analysis Category Filter Pills (appears once Vault Analysis Group classifies docs) */}
             {categories.length > 0 && (
               <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
                 <button
@@ -575,7 +591,6 @@ export function MemoryVaultPage(props: {
                 </div>
               </div>
 
-              {/* Reserved Future Native Collaborative Editor Slot */}
               {props.extensions?.DocumentEditorSlot ? (
                 props.extensions.DocumentEditorSlot({ doc: docDetail })
               ) : (
@@ -628,7 +643,7 @@ export function MemoryVaultPage(props: {
         </div>
       )}
 
-      {/* ── SubTab 2: Structured Memories (100% Human Labels & Non-Wrapping Actions) ── */}
+      {/* ── SubTab 2: Structured Memories ── */}
       {subTab === "memories" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
@@ -651,7 +666,7 @@ export function MemoryVaultPage(props: {
                   onChange={setMemKind}
                   style={{ minWidth: 130 }}
                 />
-                <input className="sf-input" style={{ width: 160 }} placeholder="归属范围（默认全局）" value={memScopeId} onChange={(e) => setMemScopeId(e.target.value)} />
+                <input className="sf-input" style={{ width: 195 }} placeholder="归属范围（留空默认全局）" value={memScopeId} onChange={(e) => setMemScopeId(e.target.value)} />
               </div>
               <textarea className="sf-textarea" rows={4} placeholder="记忆正文（支持 Markdown）" value={memBody} onChange={(e) => setMemBody(e.target.value)} />
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>

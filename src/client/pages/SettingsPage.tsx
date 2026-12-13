@@ -1,18 +1,22 @@
 /**
- * SuperFish v2.2 `设置` Tab — 100% Natural Chinese 5-Group Unified Settings Console.
+ * SuperFish v2.3 `设置` Tab — 100% Natural Chinese 5-Group Unified Settings Console.
  *
- * v2.2 Upgrades:
- *  - Zero native `<select>` (100% custom theme-aware `<SfSelect>`).
- *  - 100% Plain Natural Chinese across ALL policies, audit entries, decider kinds, and capabilities
- *    (with an opt-in "查看底层技术编码" toggle when power users want to inspect raw identifiers).
- *  - Controlled `DECIDER_KINDS` (`distill | extract | review | assign | function_candidate`) rendered
- *    as clear Chinese choices.
+ * v2.3 Hardening Upgrades:
+ *  - Zero native dropdown controls (100% custom theme-aware `<SfSelect>`).
+ *  - Syncs persisted `prefs.themeMode` back to `App` on load.
+ *  - Covers ALL 12 backend `DIAGNOSTIC_SERVICES` in `HOST_SERVICE_ZH` with zero raw English.
+ *  - Adds External Executor 「策略干跑测试」 (`POST /executors/:id/dispatch` with `dryRun: true`)
+ *    and 「删除」 (`DELETE /executors/:id` with 2-step inline confirmation).
+ *  - Displays 4-field attribution (`onBehalfOf`, `recordedBy`, `delegationRef`) in security audit log.
+ *  - Zero silent error swallowing on policy evaluation, policy revocation, or executor actions.
+ *  - Honest doctor rendering: never shows「检测到偏差」when `/doctor` failed or is loading.
  */
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
   type BackupManifestDto,
   type DoctorDto,
+  type ExecutorDispatchResultDto,
   type ExecutorDto,
   type HealthDto,
   type SettingsOverviewDto,
@@ -24,7 +28,10 @@ import {
   EFFECT_ZH,
   labelAuditReason,
   labelCapability,
+  labelRecordedBy,
+  labelRequestedBy,
   labelScope,
+  labelScopeShort,
   labelSubject,
   POLICY_LAYER_ZH,
 } from "../i18n-labels.ts";
@@ -34,9 +41,9 @@ type SettingsGroupId = "models" | "executors" | "prefs" | "security" | "health";
 
 const GROUPS: ReadonlyArray<{ readonly id: SettingsGroupId; readonly label: string; readonly desc: string }> = [
   { id: "models", label: "模型与预算", desc: "后台复盘预算、受控决策模型与限额" },
-  { id: "executors", label: "对外执行器与指挥", desc: "CLI 探测、外发人工审批与主脑预设" },
+  { id: "executors", label: "对外执行器与指挥", desc: "CLI 探测、策略干跑测试、外发人工审批与主脑预设" },
   { id: "prefs", label: "外观与轻触点偏好", desc: "主题、静默免打扰与偏好自动代答" },
-  { id: "security", label: "权限与安全审计", desc: "6 层策略试算、中文授权管理与审计轨迹" },
+  { id: "security", label: "权限与安全审计", desc: "6 层策略试算、中文授权管理与四格留痕审计" },
   { id: "health", label: "系统健康与备份", desc: "三库状态、全量哈希链核验与在线热备份" },
 ];
 
@@ -49,10 +56,10 @@ const EXECUTOR_KIND_OPTIONS: readonly SfSelectOption<ExecutorDto["kind"]>[] = [
 ];
 
 const EXECUTOR_KIND_LABEL: Readonly<Record<string, string>> = {
-  cli_codex: "Codex CLI",
-  cli_claude: "Claude Code CLI",
-  cli_kimi: "Kimi CLI",
-  cli_custom: "自定义本地 CLI",
+  cli_codex: "Codex 命令行",
+  cli_claude: "Claude Code 命令行",
+  cli_kimi: "Kimi 命令行",
+  cli_custom: "自定义本地命令行",
   channel_webhook: "对外消息通道",
 };
 
@@ -62,6 +69,7 @@ const DECIDER_KIND_OPTIONS: readonly SfSelectOption[] = [
   { value: "review", label: "质量评审", hint: "后台复盘与回归核查" },
   { value: "assign", label: "派工研判", hint: "评估任务与 BOT 职能匹配" },
   { value: "function_candidate", label: "职能候选发现", hint: "识别可沉淀为标准技能的重复套路" },
+  { value: "taste_distill", label: "品味偏好剖析", hint: "异步分析改后采纳中的写作与协作偏好" },
 ];
 
 const DECIDER_KIND_ZH: Readonly<Record<string, string>> = {
@@ -70,6 +78,7 @@ const DECIDER_KIND_ZH: Readonly<Record<string, string>> = {
   review: "质量评审",
   assign: "派工研判",
   function_candidate: "职能候选发现",
+  taste_distill: "品味偏好剖析",
   judge: "历史复盘评审",
 };
 
@@ -116,12 +125,19 @@ const CAPABILITY_OPTIONS: readonly SfSelectOption[] = [
 ];
 
 const HOST_SERVICE_ZH: Readonly<Record<string, string>> = {
-  webServer: "内嵌控制台接口服务",
-  tools: "原生工具注册表",
-  skills: "技能动态注入目录",
+  agents: "智能体运行时",
   sessions: "会话生命周期钩子",
-  timelines: "时间线任务树服务",
+  sessionController: "会话调度控制器",
+  tools: "原生工具注册表",
+  systemPrompt: "系统提示词注入器",
+  skills: "技能动态注入目录",
+  sessionQuery: "原生会话检索服务",
+  actionCards: "对话内决策卡服务",
   userQuestions: "执行提问拦截网关",
+  webServer: "内嵌控制台接口服务",
+  settings: "宿主配置存储服务",
+  llm: "宿主大模型推理服务",
+  timelines: "时间线任务树服务",
 };
 
 function formatBytes(bytes: number): string {
@@ -133,6 +149,7 @@ function formatBytes(bytes: number): string {
 export function SettingsPage(props: {
   readonly health: HealthDto | null;
   readonly doctor: DoctorDto | null;
+  readonly doctorError?: string | null;
   readonly themeMode: ThemeMode;
   readonly onThemeModeChange: (mode: ThemeMode) => void;
   readonly verifyingChain: boolean;
@@ -148,18 +165,22 @@ export function SettingsPage(props: {
   const [showTechIds, setShowTechIds] = useState<boolean>(false);
 
   // Budget form
-  const [budgetScope, setBudgetScope] = useState("global");
+  const [budgetScope, setBudgetScope] = useState("");
   const [budgetLimit, setBudgetLimit] = useState("8");
 
-  // New decider form (controlled DECIDER_KINDS!)
+  // New decider form
   const [decKind, setDecKind] = useState("review");
   const [decTier, setDecTier] = useState("standard");
   const [decRef, setDecRef] = useState("model:deepseek-chat");
 
-  // New executor form
+  // New executor form + dry-run / delete state
   const [execName, setExecName] = useState("");
   const [execKind, setExecKind] = useState<ExecutorDto["kind"]>("cli_custom");
   const [execCmd, setExecCmd] = useState("");
+  const [confirmDeleteExecId, setConfirmDeleteExecId] = useState<string | null>(null);
+  const [dryRunResultByExec, setDryRunResultByExec] = useState<
+    Readonly<Record<string, { readonly ok: boolean; readonly text: string }>>
+  >({});
 
   // Policy tester form
   const [testActorKind, setTestActorKind] = useState<"human" | "bot" | "worker" | "panel">("bot");
@@ -178,6 +199,8 @@ export function SettingsPage(props: {
   const [polEffect, setPolEffect] = useState<"allow" | "deny">("allow");
   const [polReason, setPolReason] = useState("");
 
+  const { onThemeModeChange } = props;
+
   const loadSettings = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -188,10 +211,17 @@ export function SettingsPage(props: {
       return;
     }
     setData(res.data);
+    if (
+      res.data.prefs.themeMode === "auto"
+      || res.data.prefs.themeMode === "light"
+      || res.data.prefs.themeMode === "dark"
+    ) {
+      onThemeModeChange(res.data.prefs.themeMode);
+    }
     const globalBudget = res.data.budgets.find((b) => b.scope === "global");
     if (globalBudget) setBudgetLimit(String(globalBudget.limitUnits));
     setLoading(false);
-  }, []);
+  }, [onThemeModeChange]);
 
   useEffect(() => {
     void loadSettings();
@@ -199,6 +229,7 @@ export function SettingsPage(props: {
 
   const savePrefs = async (patch: Partial<SettingsOverviewDto["prefs"]>): Promise<void> => {
     setBusyKey("prefs");
+    setError(null);
     const res = await fetchSuperfish<{ readonly saved: boolean }>("/settings/prefs", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -216,23 +247,26 @@ export function SettingsPage(props: {
 
   const saveBudget = async (): Promise<void> => {
     setBusyKey("budget");
+    setError(null);
+    const normalizedScope = budgetScope.trim() || "global";
     const res = await fetchSuperfish("/settings/budget", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ scope: budgetScope, limitUnits: Number(budgetLimit) || 0, actor: "owner" }),
+      body: JSON.stringify({ scope: normalizedScope, limitUnits: Number(budgetLimit) || 0, actor: "owner" }),
     });
     setBusyKey(null);
     if (!res.ok) {
       setError({ code: res.code, message: res.message });
       return;
     }
-    setNotice(`预算上限已更新为 ${Number(budgetLimit) || 0} 单位。`);
+    setNotice(`「${labelScopeShort(normalizedScope)}」预算上限已更新为 ${Number(budgetLimit) || 0} 单位。`);
     await loadSettings();
   };
 
   const addDecider = async (): Promise<void> => {
     if (!decRef.trim()) return;
     setBusyKey("decider");
+    setError(null);
     const res = await fetchSuperfish("/settings/deciders", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -257,6 +291,7 @@ export function SettingsPage(props: {
   const applyFlagshipPreset = async (): Promise<void> => {
     setBusyKey("preset");
     setNotice(null);
+    setError(null);
     const res = await fetchSuperfish<{
       readonly botName: string;
       readonly functionId: string;
@@ -280,6 +315,7 @@ export function SettingsPage(props: {
 
   const probeExecutor = async (executorId: string): Promise<void> => {
     setBusyKey(`probe:${executorId}`);
+    setError(null);
     const res = await fetchSuperfish<{ readonly status: string; readonly detail: string }>(
       `/executors/${encodeURIComponent(executorId)}/probe`,
       { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
@@ -293,9 +329,59 @@ export function SettingsPage(props: {
     await loadSettings();
   };
 
+  const dryRunExecutor = async (ex: ExecutorDto): Promise<void> => {
+    setBusyKey(`dryrun:${ex.executorId}`);
+    setError(null);
+    const res = await fetchSuperfish<ExecutorDispatchResultDto>(
+      `/executors/${encodeURIComponent(ex.executorId)}/dispatch`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          dryRun: true,
+          actorKind: "human",
+          actor: "owner",
+          summary: `控制台策略干跑测试：${ex.name}`,
+        }),
+      },
+    );
+    setBusyKey(null);
+    if (res.ok) {
+      const msg = res.data.message || "干跑校验通过，当前策略允许调度";
+      setDryRunResultByExec((prev) => ({ ...prev, [ex.executorId]: { ok: true, text: `通过：${msg}` } }));
+      setNotice(`「${ex.name}」策略干跑通过：${msg}`);
+      await loadSettings();
+      return;
+    }
+    const detail = res.detailData as ExecutorDispatchResultDto | undefined;
+    const approvalHint = detail?.approvalId ? `（已生成待审批单，可在「进化」页高风险区独立确认）` : "";
+    const text = `拦截（${res.code}）：${res.message}${approvalHint}`;
+    setDryRunResultByExec((prev) => ({ ...prev, [ex.executorId]: { ok: false, text } }));
+    setError({ code: res.code, message: `「${ex.name}」策略干跑未放行：${res.message}${approvalHint}` });
+    await loadSettings();
+  };
+
+  const deleteExecutor = async (ex: ExecutorDto): Promise<void> => {
+    setBusyKey(`delExec:${ex.executorId}`);
+    setError(null);
+    const res = await fetchSuperfish(`/executors/${encodeURIComponent(ex.executorId)}`, {
+      method: "DELETE",
+    });
+    setBusyKey(null);
+    setConfirmDeleteExecId(null);
+    if (!res.ok) {
+      setError({ code: res.code, message: res.message });
+      return;
+    }
+    setNotice(`已删除外部执行器「${ex.name}」并记录审计。`);
+    await loadSettings();
+    props.onOverviewChanged?.();
+  };
+
   const addExecutor = async (): Promise<void> => {
     if (!execName.trim()) return;
     setBusyKey("addExec");
+    setError(null);
     const res = await fetchSuperfish("/executors", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -323,6 +409,7 @@ export function SettingsPage(props: {
 
   const evaluatePolicyTest = async (): Promise<void> => {
     setBusyKey("evalPol");
+    setError(null);
     const res = await fetchSuperfish<{ readonly allowed: boolean; readonly layer: string; readonly reason: string }>(
       "/policies/evaluate",
       {
@@ -339,15 +426,18 @@ export function SettingsPage(props: {
       },
     );
     setBusyKey(null);
-    if (res.ok) {
-      setTestResult(res.data);
-      await loadSettings();
+    if (!res.ok) {
+      setError({ code: res.code, message: res.message });
+      return;
     }
+    setTestResult(res.data);
+    await loadSettings();
   };
 
   const addPolicy = async (): Promise<void> => {
     if (!polSubjectId.trim() || !polCap.trim()) return;
     setBusyKey("addPol");
+    setError(null);
     const res = await fetchSuperfish("/policies", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -374,21 +464,25 @@ export function SettingsPage(props: {
 
   const revokePolicy = async (policyId: string): Promise<void> => {
     setBusyKey(`rev:${policyId}`);
+    setError(null);
     const res = await fetchSuperfish(`/policies/${encodeURIComponent(policyId)}/revoke`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ reason: "owner_revoked_from_settings", actor: "owner" }),
     });
     setBusyKey(null);
-    if (res.ok) {
-      setNotice("策略已吊销并留痕。");
-      await loadSettings();
+    if (!res.ok) {
+      setError({ code: res.code, message: res.message });
+      return;
     }
+    setNotice("策略已吊销并留痕。");
+    await loadSettings();
   };
 
   const runHotBackup = async (): Promise<void> => {
     setBusyKey("backup");
     setNotice(null);
+    setError(null);
     const res = await fetchSuperfish<BackupManifestDto>("/backup/run", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -433,11 +527,18 @@ export function SettingsPage(props: {
 
       <div className="sf-split">
         {/* Left Navigation Groups */}
-        <aside className="sf-card" style={{ padding: 10, display: "flex", flexDirection: "column", gap: 4 }}>
+        <aside
+          className="sf-card"
+          role="tablist"
+          aria-label="设置分组导航"
+          style={{ padding: 10, display: "flex", flexDirection: "column", gap: 4 }}
+        >
           {GROUPS.map((g) => (
             <button
               key={g.id}
               type="button"
+              role="tab"
+              aria-selected={group === g.id}
               className="sf-list-item"
               data-active={group === g.id ? "true" : "false"}
               onClick={() => setGroup(g.id)}
@@ -456,15 +557,15 @@ export function SettingsPage(props: {
               <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <strong style={{ fontSize: 14.5 }}>后台复盘预算上限</strong>
                 <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)" }}>
-                  控制后台分析与复盘任务在单周期内的最大消耗单位；超预算任务会自动进入安全暂停，绝不静默超支。
+                  控制后台分析与复盘任务在单周期内的最大消耗单位；超预算任务会自动进入安全暂存，绝不静默超支。
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                   <input
                     className="sf-input"
-                    style={{ width: 160 }}
+                    style={{ width: 195 }}
                     value={budgetScope}
                     onChange={(e) => setBudgetScope(e.target.value)}
-                    placeholder="作用范围（默认全局）"
+                    placeholder="作用范围（留空默认全局）"
                   />
                   <input
                     className="sf-input sf-num"
@@ -486,7 +587,7 @@ export function SettingsPage(props: {
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                   {(data?.budgets ?? []).map((b) => (
                     <Badge key={b.scope} tone="accent">
-                      {b.scope === "global" ? "全局范围" : b.scope}：{b.limitUnits} 单位
+                      {labelScopeShort(b.scope)}：{b.limitUnits} 单位
                     </Badge>
                   ))}
                 </div>
@@ -496,7 +597,7 @@ export function SettingsPage(props: {
                 <div>
                   <strong style={{ fontSize: 14.5 }}>后台决策模型路由（受控用途枚举）</strong>
                   <div style={{ fontSize: 12, color: "var(--sf-ink-3)", marginTop: 2 }}>
-                    仅为 5 类受控后台研判用途指定模型或内置实现，防止模型配置失控扩散。
+                    仅为受控后台研判用途指定模型或内置实现，防止模型配置失控扩散。
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -591,63 +692,121 @@ export function SettingsPage(props: {
                     尚未配置外部执行器；可点击上方「应用旗舰主脑预设」一键初始化，或在下方手动新增。
                   </div>
                 ) : (
-                  <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 280 }}>
-                    {data!.executors.map((ex) => (
-                      <div
-                        key={ex.executorId}
-                        style={{
-                          padding: "10px 12px",
-                          borderRadius: 9,
-                          border: "1px solid var(--sf-border)",
-                          background: "var(--sf-surface-subtle)",
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          gap: 10,
-                          flexWrap: "wrap",
-                        }}
-                      >
-                        <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0, flex: 1 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            <strong style={{ fontSize: 13.5 }}>{ex.name}</strong>
-                            <Badge tone="neutral">{EXECUTOR_KIND_LABEL[ex.kind] ?? ex.kind}</Badge>
-                            <Badge
-                              tone={
-                                ex.lastProbeStatus === "ready"
-                                  ? "ok"
-                                  : ex.lastProbeStatus === "unavailable"
-                                    ? "warn"
-                                    : "neutral"
-                              }
+                  <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 320 }}>
+                    {data!.executors.map((ex) => {
+                      const dryRes = dryRunResultByExec[ex.executorId];
+                      const confirmingDel = confirmDeleteExecId === ex.executorId;
+                      return (
+                        <div
+                          key={ex.executorId}
+                          style={{
+                            padding: "10px 12px",
+                            borderRadius: 9,
+                            border: "1px solid var(--sf-border)",
+                            background: "var(--sf-surface-subtle)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                          }}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                            <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0, flex: 1 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <strong style={{ fontSize: 13.5 }}>{ex.name}</strong>
+                                <Badge tone="neutral">{EXECUTOR_KIND_LABEL[ex.kind] ?? ex.kind}</Badge>
+                                <Badge
+                                  tone={
+                                    ex.lastProbeStatus === "ready"
+                                      ? "ok"
+                                      : ex.lastProbeStatus === "unavailable"
+                                        ? "warn"
+                                        : "neutral"
+                                  }
+                                >
+                                  {ex.lastProbeStatus === "ready"
+                                    ? "已就绪"
+                                    : ex.lastProbeStatus === "unavailable"
+                                      ? "未检出/关闭"
+                                      : "尚未探测"}
+                                </Badge>
+                                {(ex.kind === "channel_webhook" || ex.capabilityTier === "remote") && (
+                                  <Badge tone="warn">外发人工审批保护</Badge>
+                                )}
+                              </div>
+                              <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
+                                命令：{ex.command || "（未配置）"} · 工作目录策略：
+                                {ex.cwdPolicy === "project_root" ? "跟随项目目录" : ex.cwdPolicy === "readonly" ? "只读隔离" : "显式指定"}
+                              </div>
+                              {ex.lastProbeDetail && (
+                                <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>{ex.lastProbeDetail}</div>
+                              )}
+                            </div>
+
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", flexShrink: 0 }}>
+                              <button
+                                type="button"
+                                className="sf-btn"
+                                disabled={busyKey === `probe:${ex.executorId}`}
+                                onClick={() => void probeExecutor(ex.executorId)}
+                              >
+                                {busyKey === `probe:${ex.executorId}` ? "探测中…" : "探测可用性"}
+                              </button>
+                              <button
+                                type="button"
+                                className="sf-btn"
+                                disabled={busyKey === `dryrun:${ex.executorId}`}
+                                onClick={() => void dryRunExecutor(ex)}
+                                title="不实际执行命令，仅演练 6 层权限与人工审批门"
+                              >
+                                {busyKey === `dryrun:${ex.executorId}` ? "测试中…" : "策略干跑测试"}
+                              </button>
+                              {confirmingDel ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="sf-btn sf-btn-danger"
+                                    disabled={busyKey === `delExec:${ex.executorId}`}
+                                    onClick={() => void deleteExecutor(ex)}
+                                  >
+                                    {busyKey === `delExec:${ex.executorId}` ? "删除中…" : "确认删除"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="sf-btn"
+                                    onClick={() => setConfirmDeleteExecId(null)}
+                                  >
+                                    取消
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="sf-btn"
+                                  onClick={() => setConfirmDeleteExecId(ex.executorId)}
+                                >
+                                  删除
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {dryRes && (
+                            <div
+                              style={{
+                                fontSize: 12,
+                                padding: "5px 9px",
+                                borderRadius: 6,
+                                background: dryRes.ok ? "var(--sf-ok-soft)" : "var(--sf-warn-soft)",
+                                border: `1px solid ${dryRes.ok ? "var(--sf-ok-border)" : "var(--sf-warn-border)"}`,
+                                color: dryRes.ok ? "var(--sf-ok)" : "var(--sf-warn)",
+                              }}
                             >
-                              {ex.lastProbeStatus === "ready"
-                                ? "已就绪"
-                                : ex.lastProbeStatus === "unavailable"
-                                  ? "未检出/关闭"
-                                  : "尚未探测"}
-                            </Badge>
-                            {(ex.kind === "channel_webhook" || ex.capabilityTier === "remote") && (
-                              <Badge tone="warn">外发人工审批保护</Badge>
-                            )}
-                          </div>
-                          <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
-                            命令：{ex.command || "（未配置）"} · 工作目录策略：
-                            {ex.cwdPolicy === "project_root" ? "跟随项目目录" : ex.cwdPolicy === "readonly" ? "只读隔离" : "显式指定"}
-                          </div>
-                          {ex.lastProbeDetail && (
-                            <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>{ex.lastProbeDetail}</div>
+                              策略干跑结果：{dryRes.text}
+                            </div>
                           )}
                         </div>
-                        <button
-                          type="button"
-                          className="sf-btn"
-                          disabled={busyKey === `probe:${ex.executorId}`}
-                          onClick={() => void probeExecutor(ex.executorId)}
-                        >
-                          {busyKey === `probe:${ex.executorId}` ? "探测中…" : "探测可用性"}
-                        </button>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
 
@@ -696,7 +855,7 @@ export function SettingsPage(props: {
                 <div>
                   <strong style={{ fontSize: 14 }}>界面主题</strong>
                   <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
-                    默认实时同步 DSH 宿主的浅色与深色模式切换。
+                    默认实时同步 DSH 宿主的浅色与深色模式切换（自动持久化）。
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 6 }}>
@@ -705,6 +864,7 @@ export function SettingsPage(props: {
                       key={m}
                       type="button"
                       className={`sf-btn ${props.themeMode === m ? "sf-btn-primary" : ""}`}
+                      disabled={busyKey === "prefs"}
                       onClick={() => void savePrefs({ themeMode: m })}
                     >
                       {m === "auto" ? "跟随宿主" : m === "light" ? "浅色" : "深色"}
@@ -910,36 +1070,44 @@ export function SettingsPage(props: {
               </div>
 
               <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                <strong style={{ fontSize: 14.5 }}>最近安全审计轨迹（不可篡改 · {data?.audits.length ?? 0} 条）</strong>
-                <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 5, maxHeight: 240 }}>
+                <strong style={{ fontSize: 14.5 }}>最近安全审计轨迹（不可篡改 · 四格留痕 · {data?.audits.length ?? 0} 条）</strong>
+                <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 5, maxHeight: 260 }}>
                   {(data?.audits ?? []).slice(0, 30).map((a) => (
                     <div
                       key={a.auditId}
                       style={{
                         display: "flex",
-                        justifyContent: "space-between",
-                        alignItems: "center",
-                        gap: 8,
+                        flexDirection: "column",
+                        gap: 3,
                         fontSize: 12,
-                        padding: "6px 9px",
+                        padding: "7px 10px",
                         borderRadius: 6,
                         background: "var(--sf-surface-subtle)",
                       }}
                     >
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
-                        <Badge tone={a.decision === "allow" ? "ok" : "danger"}>{DECISION_ZH[a.decision] ?? a.decision}</Badge>
-                        <span>{labelSubject(a.actorKind, a.actorId)}</span>
-                        <strong>{labelCapability(a.action)}</strong>
-                        <span style={{ color: "var(--sf-ink-3)" }}>· {labelAuditReason(a.reason)}</span>
-                        {showTechIds && (
-                          <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
-                            [{a.actorKind}:{a.actorId} / {a.action}]
-                          </span>
-                        )}
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
+                          <Badge tone={a.decision === "allow" ? "ok" : "danger"}>{DECISION_ZH[a.decision] ?? a.decision}</Badge>
+                          <span>执行者：{labelSubject(a.actorKind, a.actorId)}</span>
+                          <strong>{labelCapability(a.action)}</strong>
+                          <span style={{ color: "var(--sf-ink-3)" }}>· {labelAuditReason(a.reason)}</span>
+                        </div>
+                        <span className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)", whiteSpace: "nowrap", flexShrink: 0 }}>
+                          {a.ts.slice(0, 19).replace("T", " ")}
+                        </span>
                       </div>
-                      <span className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)", whiteSpace: "nowrap", flexShrink: 0 }}>
-                        {a.ts.slice(0, 19).replace("T", " ")}
-                      </span>
+                      {(a.onBehalfOf || a.recordedBy || a.delegationRef || showTechIds) && (
+                        <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: 11, color: "var(--sf-ink-3)" }}>
+                          {a.onBehalfOf && <span>代签授权：{labelRequestedBy(a.onBehalfOf)}</span>}
+                          {a.recordedBy && <span>留痕通道：{labelRecordedBy(a.recordedBy)}</span>}
+                          {a.delegationRef && <span>授权凭据：{a.delegationRef}</span>}
+                          {showTechIds && (
+                            <span className="sf-mono">
+                              [{a.actorKind}:{a.actorId} / {a.action}]
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -962,7 +1130,9 @@ export function SettingsPage(props: {
                     <div key={dbKey} className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                         <strong style={{ fontSize: 13.5 }}>{labelMap[dbKey]}</strong>
-                        <Badge tone={info?.ok ? "ok" : "danger"}>{info?.ok ? "健康" : "异常"}</Badge>
+                        <Badge tone={!info ? "neutral" : info.ok ? "ok" : "danger"}>
+                          {!info ? "检测中" : info.ok ? "健康" : "异常"}
+                        </Badge>
                       </div>
                       <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
                         架构版本 v{info?.version ?? "?"} · 并发模式 {info?.journalMode?.toUpperCase() ?? "?"} ·{" "}
@@ -987,30 +1157,48 @@ export function SettingsPage(props: {
                       {props.verifyingChain ? "核验全量事件链…" : "全量哈希链核验"}
                     </button>
                   </div>
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13 }}>
-                    <div>
-                      内容哈希校准：{" "}
-                      <Badge tone={props.doctor?.hashCaliber.ok ? "ok" : "danger"}>
-                        {props.doctor?.hashCaliber.ok ? "全部一致通过" : "检测到偏差"}
-                      </Badge>
+                  {props.doctorError ? (
+                    <div
+                      role="alert"
+                      style={{
+                        padding: "8px 10px",
+                        borderRadius: 7,
+                        background: "var(--sf-warn-soft)",
+                        border: "1px solid var(--sf-warn-border)",
+                        color: "var(--sf-warn)",
+                        fontSize: 12.5,
+                      }}
+                    >
+                      体检数据暂未就绪（{props.doctorError}），请点击右侧按钮重新核验。
                     </div>
-                    <div>
-                      事件哈希链：{" "}
-                      <Badge tone={props.doctor?.eventChain.ok ? "ok" : "danger"}>
-                        {props.doctor?.eventChain.verified
-                          ? `${props.doctor.eventChain.verified}/${props.doctor.eventChain.total} 全部通过`
-                          : `共 ${props.doctor?.eventChain.total ?? 0} 条（点击右侧执行全量校验）`}
-                      </Badge>
+                  ) : !props.doctor ? (
+                    <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>正在读取数据完整性校验状态…</div>
+                  ) : (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13 }}>
+                      <div>
+                        内容哈希校准：{" "}
+                        <Badge tone={props.doctor.hashCaliber.ok ? "ok" : "danger"}>
+                          {props.doctor.hashCaliber.ok ? "全部一致通过" : "检测到偏差"}
+                        </Badge>
+                      </div>
+                      <div>
+                        事件哈希链：{" "}
+                        <Badge tone={props.doctor.eventChain.ok ? "ok" : "danger"}>
+                          {props.doctor.eventChain.verified
+                            ? `${props.doctor.eventChain.verified}/${props.doctor.eventChain.total} 全部通过`
+                            : `共 ${props.doctor.eventChain.total} 条（点击右侧执行全量校验）`}
+                        </Badge>
+                      </div>
+                      <div>
+                        历史迁移回执：{" "}
+                        <Badge tone={props.doctor.etlReceiptPresent ? "ok" : "neutral"}>
+                          {props.doctor.etlReceiptPresent ? "已完整归档" : "全新数据目录"}
+                        </Badge>
+                      </div>
                     </div>
-                    <div>
-                      历史迁移回执：{" "}
-                      <Badge tone={props.doctor?.etlReceiptPresent ? "ok" : "neutral"}>
-                        {props.doctor?.etlReceiptPresent ? "已完整归档" : "全新数据目录"}
-                      </Badge>
-                    </div>
-                    <div className="sf-mono" style={{ color: "var(--sf-ink-3)", wordBreak: "break-all", fontSize: 11.5 }}>
-                      数据路径：{props.health?.dataDir ?? "—"}
-                    </div>
+                  )}
+                  <div className="sf-mono" style={{ color: "var(--sf-ink-3)", wordBreak: "break-all", fontSize: 11.5 }}>
+                    数据路径：{props.health?.dataDir ?? "—"}
                   </div>
                 </div>
 

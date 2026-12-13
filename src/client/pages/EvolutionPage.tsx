@@ -1,17 +1,13 @@
 /**
- * SuperFish v2.2 `进化` Tab — Focused DecisionHub, Risk-Tiered Queues & Resumable Analysis Engine.
+ * SuperFish v2.3 `进化` Tab — Focused DecisionHub, Risk-Tiered Queues & Resumable Analysis Engine.
  *
- * v2.2 Governance Upgrades:
- *  - Zero native `<select>` (100% `<SfSelect>`).
- *  - 3 Risk-Tiered Queues:
- *      1. 高风险独立确认 (`sf_approvals` outbound / irreversible — NEVER batchable)
- *      2. 中风险 (`procedure` / `rule`)
- *      3. 低风险 (`lesson` / `preference`)
- *  - Soft Rate-Limiting disclosure (`每领域同屏待拍板上限 N 条，防橡皮图章疲劳`).
- *  - Pure Factual Edit-then-Adopt counter (`保存修订并采纳（已改 N 处）`) — zero AI fabrication!
- *  - Explicit `evidenceBasis` ("为什么 AI 会这么判断？") on every Story Card.
- *  - Folded「后台酝酿与分析引擎」Drawer housing both「知识库分析组」and「历史语料分析组」
- *    with resumable batch pulling and automatic recursion guard status!
+ * v2.3 Hardening Upgrades:
+ *  - Zero native dropdown controls (100% `<SfSelect>`).
+ *  - Accurate `admission` 2-hop provenance routing (eliminates 404 on unpublished proposals).
+ *  - Overlay / `<SfSelect>` / IME composition guards on all global single-key shortcuts.
+ *  - Complete Chinese background task status (`done`/`parked`/`running`/`queued`/`failed`/`expired`),
+ *    task kinds (including `taste_distill`), park reasons, and requester labels — zero raw tool names.
+ *  - Zero silent error swallowing on worker tick and all proposal actions.
  */
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
@@ -23,6 +19,13 @@ import {
 } from "../api.ts";
 import { Badge, ErrorBanner, MetricCard, SectionHeader } from "../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
+import {
+  AI_TASK_STATUS_META,
+  labelAiTaskKind,
+  labelParkReason,
+  labelRequestedBy,
+  labelScopeShort,
+} from "../i18n-labels.ts";
 
 const KIND_LABELS: Readonly<Record<string, string>> = {
   rule: "长期规则",
@@ -82,7 +85,20 @@ function isTypingTarget(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
 }
 
+function resolveProposalProvenance(p: DecisionProposalDto): { readonly kind: string; readonly id: string } {
+  const rawKind = p.storyCard.provenanceKind;
+  const rawId = p.storyCard.provenanceId || p.proposalId;
+  if (rawKind === "admission" || rawId.startsWith("adm_")) {
+    return { kind: "admission", id: rawId };
+  }
+  if (rawKind === "memory" && !p.publishedEntryId) {
+    return { kind: "admission", id: p.proposalId };
+  }
+  return { kind: rawKind, id: rawId };
+}
+
 export function EvolutionPage(props: {
+  readonly hasOpenOverlay?: boolean;
   readonly onInspectProvenance: (kind: string, id: string) => void;
   readonly onOverviewChanged?: () => void;
 }): ReactNode {
@@ -106,7 +122,7 @@ export function EvolutionPage(props: {
   const [showBrewing, setShowBrewing] = useState(false);
   const [showSignals, setShowSignals] = useState(false);
   const [showComposer, setShowComposer] = useState(false);
-  const [newScope, setNewScope] = useState("general");
+  const [newScope, setNewScope] = useState("");
   const [newKind, setNewKind] = useState<"rule" | "lesson" | "procedure" | "preference">("lesson");
   const [newTitle, setNewTitle] = useState("");
   const [newBody, setNewBody] = useState("");
@@ -129,7 +145,11 @@ export function EvolutionPage(props: {
       return;
     }
     setInbox(inboxRes.data);
-    setTasks(tasksRes.ok ? tasksRes.data : []);
+    if (tasksRes.ok) {
+      setTasks(tasksRes.data);
+    } else {
+      setError({ code: tasksRes.code, message: `后台任务列表读取失败：${tasksRes.message}` });
+    }
     setFocusIdx((prev) => {
       const len = inboxRes.data.ready.length;
       if (len === 0) return 0;
@@ -164,6 +184,7 @@ export function EvolutionPage(props: {
     async (p: DecisionProposalDto, useEdits: boolean) => {
       setBusyId(p.proposalId);
       setNotice(null);
+      setError(null);
       const payload = useEdits
         ? { title: editTitle, body: editBody, note: "inline_edit_adopt", actor: "owner" }
         : { note: "direct_adopt", actor: "owner" };
@@ -185,7 +206,7 @@ export function EvolutionPage(props: {
       setRejectingId(null);
       setNotice(
         res.data.wasEdited
-          ? "已按您的修订版采纳上线，原稿与定稿差异已客观留档，绝不擅自脑补泛化规则。"
+          ? "已按您的修订版采纳上线：原稿与定稿差异已客观留档，并已异步排队后台品味偏好剖析（剖析草稿需您确认后生效）。"
           : "已采纳上线，后续相关协作会自动参考这条经验。",
       );
       await loadAll();
@@ -198,6 +219,7 @@ export function EvolutionPage(props: {
     async (p: DecisionProposalDto, reasonText: string) => {
       setBusyId(p.proposalId);
       setNotice(null);
+      setError(null);
       const res = await fetchSuperfish<{ readonly distilledCaseId: string | null }>(
         `/evolution/proposals/${encodeURIComponent(p.proposalId)}/reject`,
         {
@@ -224,6 +246,7 @@ export function EvolutionPage(props: {
     async (p: DecisionProposalDto) => {
       setBusyId(p.proposalId);
       setNotice(null);
+      setError(null);
       const res = await fetchSuperfish<{ readonly downgradeLevel: number }>(
         `/evolution/proposals/${encodeURIComponent(p.proposalId)}/snooze`,
         {
@@ -251,6 +274,7 @@ export function EvolutionPage(props: {
 
   const decideHighRisk = async (approvalId: string, decision: "approved" | "rejected"): Promise<void> => {
     setBusyId(approvalId);
+    setError(null);
     const res = await fetchSuperfish(`/approvals/${encodeURIComponent(approvalId)}/decide`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -271,6 +295,7 @@ export function EvolutionPage(props: {
     batchSize: number,
   ): Promise<void> => {
     setBusyId(`pull:${groupKind}`);
+    setError(null);
     const res = await fetchSuperfish<{
       readonly batch: AnalysisBatchDto;
       readonly items: ReadonlyArray<Record<string, unknown>>;
@@ -297,6 +322,7 @@ export function EvolutionPage(props: {
     async (proposalId: string) => {
       setBusyId(proposalId);
       setNotice(null);
+      setError(null);
       const res = await fetchSuperfish<DecisionProposalDto>(
         `/evolution/proposals/${encodeURIComponent(proposalId)}/preflight`,
         { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
@@ -321,6 +347,7 @@ export function EvolutionPage(props: {
     if (!newTitle.trim() || !newBody.trim()) return;
     setBusyId("__new__");
     setNotice(null);
+    setError(null);
     const res = await fetchSuperfish<DecisionProposalDto>("/evolution/proposals", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -352,26 +379,35 @@ export function EvolutionPage(props: {
 
   const runWorkerTick = useCallback(async () => {
     setTicking(true);
+    setError(null);
     const res = await fetchSuperfish<{ readonly status: string; readonly reason?: string }>(
       "/evolution/tasks/tick",
       { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
     );
     setTicking(false);
-    if (res.ok) {
-      setNotice(
-        res.data.status === "idle"
-          ? "后台复盘队列当前空闲，暂无待处理任务。"
-          : `后台复盘已执行一步（${res.data.status}${res.data.reason ? ` · ${res.data.reason}` : ""}）。`,
-      );
-      await loadAll();
+    if (!res.ok) {
+      setError({ code: res.code, message: res.message });
+      return;
     }
+    const statusLabel = AI_TASK_STATUS_META[res.data.status]?.label ?? res.data.status;
+    const reasonLabel = res.data.reason ? labelParkReason(res.data.reason) : "";
+    setNotice(
+      res.data.status === "idle"
+        ? "后台复盘队列当前空闲，暂无待处理任务。"
+        : `后台复盘已执行一步（${statusLabel}${reasonLabel ? ` · ${reasonLabel}` : ""}）。`,
+    );
+    await loadAll();
   }, [loadAll]);
 
-  // Superhuman-style keyboard shortcuts
+  // Superhuman-style keyboard shortcuts (strictly muted when overlays, dropdowns, or IME are active)
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onKeyDown = (e: KeyboardEvent): void => {
+      if (props.hasOpenOverlay) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      if (typeof document !== "undefined" && document.querySelector(".sf-select-menu")) return;
       if (!focused) return;
+
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
         if (editingId === focused.proposalId) {
           e.preventDefault();
@@ -402,7 +438,8 @@ export function EvolutionPage(props: {
         void snoozeCard(focused);
       } else if (k === "o") {
         e.preventDefault();
-        props.onInspectProvenance(focused.storyCard.provenanceKind, focused.storyCard.provenanceId);
+        const target = resolveProposalProvenance(focused);
+        props.onInspectProvenance(target.kind, target.id);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -461,7 +498,7 @@ export function EvolutionPage(props: {
         </div>
       )}
 
-      {/* Optional manual proposal composer (uses <SfSelect>!) */}
+      {/* Optional manual proposal composer */}
       {showComposer && (
         <div
           className="sf-card"
@@ -481,7 +518,7 @@ export function EvolutionPage(props: {
               style={{ flex: 1, minWidth: 160 }}
               value={newScope}
               onChange={(e) => setNewScope(e.target.value)}
-              placeholder="适用领域或职能名称（默认通用）"
+              placeholder="适用领域或职能名称（留空默认全局通用）"
             />
           </div>
           <input
@@ -549,7 +586,7 @@ export function EvolutionPage(props: {
                 <div style={{ minWidth: 0, flex: 1 }}>
                   <div style={{ fontWeight: 600, fontSize: 13.5 }}>{ap.headline}</div>
                   <div style={{ fontSize: 12, color: "var(--sf-ink-3)", marginTop: 2 }}>
-                    发起方：{ap.requestedBy} · {ap.requestedAt.slice(0, 16).replace("T", " ")}
+                    发起方：{labelRequestedBy(ap.requestedBy)} · {ap.requestedAt.slice(0, 16).replace("T", " ")}
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
@@ -578,11 +615,13 @@ export function EvolutionPage(props: {
         {/* Risk Filter Bar + Keyboard Hints */}
         {(inbox?.ready.length ?? 0) > 0 && (
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <div className="sf-subtabs">
+            <div className="sf-subtabs" role="tablist" aria-label="按风险等级筛选待拍板提案">
               {(["all", "medium", "low"] as const).map((tier) => (
                 <button
                   key={tier}
                   type="button"
+                  role="tab"
+                  aria-selected={riskFilter === tier}
                   className="sf-subtab"
                   data-active={riskFilter === tier}
                   onClick={() => {
@@ -630,7 +669,7 @@ export function EvolutionPage(props: {
             </div>
             <div className="sf-grid-4" style={{ width: "100%", marginTop: 4, textAlign: "left" }}>
               <MetricCard label="累计采纳" value={metrics?.adoptedTotal ?? 0} tone="ok" hint="已正式生效的经验" />
-              <MetricCard label="改后采纳" value={metrics?.editAdoptedTotal ?? 0} tone="accent" hint="客观留档原稿与定稿" />
+              <MetricCard label="改后采纳" value={metrics?.editAdoptedTotal ?? 0} tone="accent" hint="留档对照并异步剖析偏好" />
               <MetricCard label="已拒绝" value={metrics?.rejectedTotal ?? 0} hint="已转为反例并降权" />
               <MetricCard label="进化信号" value={metrics?.signalsDistilled ?? 0} tone="ok" hint={`活跃对照案例 ${metrics?.activeCases ?? 0} 条`} />
             </div>
@@ -670,7 +709,8 @@ export function EvolutionPage(props: {
                     style={{ fontSize: 12, padding: "4px 9px" }}
                     onClick={(e) => {
                       e.stopPropagation();
-                      props.onInspectProvenance(p.storyCard.provenanceKind, p.storyCard.provenanceId);
+                      const target = resolveProposalProvenance(p);
+                      props.onInspectProvenance(target.kind, target.id);
                     }}
                   >
                     查看来龙去脉 (O)
@@ -714,13 +754,13 @@ export function EvolutionPage(props: {
                     onClick={(e) => e.stopPropagation()}
                   >
                     <div style={{ fontSize: 12, color: "var(--sf-accent)", fontWeight: 600 }}>
-                      就地修订（系统只客观留档原稿与您的定稿差异，绝不擅自替您总结或脑补泛化规则）
+                      就地修订（采纳后将客观留档原稿与定稿对照，并在后台异步剖析您的偏好草稿供后续确认）
                     </div>
                     <input className="sf-input" value={editTitle} onChange={(e) => setEditTitle(e.target.value)} placeholder="经验标题" />
                     <textarea className="sf-textarea" rows={5} value={editBody} onChange={(e) => setEditBody(e.target.value)} placeholder="按您希望的方式直接修改正文…" />
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
-                        {changedCount > 0 ? `已检测到 ${changedCount} 处修订，采纳后将客观留档原稿 vs 定稿对照` : "当前内容与原稿一致"}
+                        {changedCount > 0 ? `已检测到 ${changedCount} 处修订，采纳后将客观留档并排队后台偏好剖析` : "当前内容与原稿一致"}
                       </span>
                       <div style={{ display: "flex", gap: 8 }}>
                         <button type="button" className="sf-btn" onClick={() => setEditingId(null)}>取消编辑</button>
@@ -781,7 +821,19 @@ export function EvolutionPage(props: {
                         </button>
                       ))}
                     </div>
-                    <input className="sf-input" value={rejectReason} onChange={(e) => setRejectReason(e.target.value)} placeholder="或输入自定义原因…" />
+                    <input
+                      className="sf-input"
+                      value={rejectReason}
+                      onChange={(e) => setRejectReason(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === "Enter" && !isBusy) {
+                          e.preventDefault();
+                          void rejectCard(p, rejectReason);
+                        }
+                      }}
+                      placeholder="或输入自定义原因…"
+                    />
                     <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
                       <button type="button" className="sf-btn" onClick={() => setRejectingId(null)}>取消</button>
                       <button type="button" className="sf-btn sf-btn-danger" disabled={isBusy} onClick={() => void rejectCard(p, rejectReason)}>
@@ -901,7 +953,7 @@ export function EvolutionPage(props: {
           {lastPulledBatch && (
             <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--sf-accent-soft)", border: "1px solid var(--sf-accent-border)", fontSize: 12.5 }}>
               <strong>最新拉取批次：</strong>
-              {ANALYSIS_GROUP_ZH[lastPulledBatch.batch.groupKind]} · 含 {lastPulledBatch.items.length} 条只读样本（分析组 BOT 可通过 `superfish_report_analysis_batch` 回传分类与候选提案）
+              {ANALYSIS_GROUP_ZH[lastPulledBatch.batch.groupKind]} · 含 {lastPulledBatch.items.length} 条只读样本（分析组 BOT 完成审阅后将自动回传分类结果与候选提案）
             </div>
           )}
 
@@ -953,17 +1005,19 @@ export function EvolutionPage(props: {
           {tasks.length > 0 && (
             <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 5 }}>
               <div style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink-2)" }}>最近后台复盘任务 ({tasks.length})</div>
-              {tasks.slice(0, 5).map((t) => (
-                <div key={t.taskId} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12, color: "var(--sf-ink-2)" }}>
-                  <span>
-                    {t.kind} · {t.scope}
-                    {t.parkReason ? `（暂停原因：${t.parkReason}）` : ""}
-                  </span>
-                  <Badge tone={t.status === "done" ? "ok" : t.status === "parked" || t.status === "failed" ? "warn" : "neutral"}>
-                    {t.status === "done" ? "已完成" : t.status === "parked" ? "已暂停" : t.status === "running" ? "执行中" : "排队中"}
-                  </Badge>
-                </div>
-              ))}
+              {tasks.slice(0, 6).map((t) => {
+                const statusMeta = AI_TASK_STATUS_META[t.status] ?? { label: t.status, tone: "neutral" as const };
+                const reasonText = labelParkReason(t.parkReason);
+                return (
+                  <div key={t.taskId} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 12, color: "var(--sf-ink-2)" }}>
+                    <span style={{ minWidth: 0 }}>
+                      {labelAiTaskKind(t.kind)} · {labelScopeShort(t.scope)}
+                      {reasonText ? `（说明：${reasonText}）` : ""}
+                    </span>
+                    <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

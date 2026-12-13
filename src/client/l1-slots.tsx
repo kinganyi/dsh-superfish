@@ -2,19 +2,78 @@
  * DSH 0.3.0-alpha.1 Native L1 Light Touchpoints (`src/client/l1-slots.tsx`).
  *
  * Registers strictly verified, non-intrusive L1 slots in DSH:
- *  1. `sidebar.panellist.trailing` — quiet numeric badge ONLY when `readyDecisions > 0`.
- *  2. `conversation.session.panel.section` — compact SuperFish session context card (auto-hides if empty).
- *  3. `conversation.chat.assistant-actions` — quiet "好案例" / "反例" tagging feeding `HumanSignalBus`.
- *  4. `ctx.actionCards` client body for `superfish.decision` — inline edit-then-adopt Story Card in chat!
+ *  1. `sidebar.panellist.trailing` — quiet dot (collapsed rail) or numeric pill (wide rail) ONLY when `readyDecisions > 0`.
+ *  2. `conversation.session.panel.section` — compact SuperFish session context card (theme-safe, resets cleanly on session change).
+ *  3. `conversation.chat.assistant-actions` — quiet "好案例" / "反例" tagging feeding `HumanSignalBus`, persisted across virtual list unmounts.
+ *  4. `ctx.actionCards` client body for `superfish.decision` — strict `ActionCardResult` verification, full terminal phases, theme-safe inputs.
  */
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useState, type MouseEvent, type ReactNode } from "react";
 import { fetchSuperfish, type DecisionProposalDto, type OverviewDto, type SessionDto } from "./api.ts";
 
+/** In-memory cache backing `SuperfishAssistantCaseTagger` across virtual-list unmounts. */
+const taggedCaseMemory = new Map<string, "golden" | "negative">();
+
+function caseTagStorageKey(sessionId: string | undefined, messageId: string): string {
+  return `sf:case-tag:${sessionId ?? "default"}:${messageId}`;
+}
+
+function readPersistedCaseTag(sessionId: string | undefined, messageId: string | undefined): "golden" | "negative" | null {
+  if (!messageId) return null;
+  const key = caseTagStorageKey(sessionId, messageId);
+  const mem = taggedCaseMemory.get(key);
+  if (mem) return mem;
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      const saved = sessionStorage.getItem(key);
+      if (saved === "golden" || saved === "negative") {
+        taggedCaseMemory.set(key, saved);
+        return saved;
+      }
+    }
+  } catch {
+    // Ignore storage quota or sandbox restriction
+  }
+  return null;
+}
+
+function writePersistedCaseTag(sessionId: string | undefined, messageId: string, kind: "golden" | "negative"): void {
+  const key = caseTagStorageKey(sessionId, messageId);
+  taggedCaseMemory.set(key, kind);
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      sessionStorage.setItem(key, kind);
+    }
+  } catch {
+    // Ignore storage quota or sandbox restriction
+  }
+}
+
+function extractTextFromUnknown(val: unknown): string {
+  if (typeof val === "string") return val.trim();
+  if (Array.isArray(val)) {
+    return val
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object" && "text" in item && typeof (item as { text?: unknown }).text === "string") {
+          return (item as { text: string }).text;
+        }
+        return "";
+      })
+      .filter(Boolean)
+      .join(" ")
+      .trim();
+  }
+  return "";
+}
+
 /**
- * 1. Sidebar trailing badge: quiet ready-decision count on the SuperFish rail entry.
- * Renders null when 0 so the rail stays visually calm.
+ * 1. Sidebar trailing badge: quiet ready-decision indicator on the SuperFish rail entry.
+ * Renders null when 0. Collapsed rail (`wide === false`) renders a compact dot so the icon is never obscured.
  */
-export function SuperfishSidebarBadge(): ReactNode {
+export function SuperfishSidebarBadge(props: {
+  readonly wide?: boolean;
+  readonly active?: boolean;
+} = {}): ReactNode {
   const [count, setCount] = useState<number>(0);
 
   useEffect(() => {
@@ -35,9 +94,50 @@ export function SuperfishSidebarBadge(): ReactNode {
   }, []);
 
   if (count <= 0) return null;
+
+  const label = `SuperFish 有 ${count} 条已就绪待拍板决策`;
+
+  if (props.wide === false) {
+    return (
+      <span
+        title={label}
+        aria-label={label}
+        role="status"
+        style={{
+          display: "inline-flex",
+          alignItems: "center",
+          justifyContent: "center",
+          width: 7,
+          height: 7,
+          borderRadius: "50%",
+          background: "#d97706",
+          boxShadow: "0 0 0 1.5px rgba(217, 119, 6, 0.25)",
+          flexShrink: 0,
+        }}
+      >
+        <span
+          style={{
+            position: "absolute",
+            width: 1,
+            height: 1,
+            padding: 0,
+            margin: -1,
+            overflow: "hidden",
+            clip: "rect(0, 0, 0, 0)",
+            whiteSpace: "nowrap",
+            border: 0,
+          }}
+        >
+          {label}
+        </span>
+      </span>
+    );
+  }
+
   return (
     <span
-      title={`SuperFish 有 ${count} 条已就绪待拍板决策`}
+      title={label}
+      aria-label={label}
       style={{
         display: "inline-flex",
         alignItems: "center",
@@ -51,6 +151,7 @@ export function SuperfishSidebarBadge(): ReactNode {
         background: "#d97706",
         color: "#ffffff",
         lineHeight: 1,
+        flexShrink: 0,
       }}
     >
       {count > 99 ? "99+" : count}
@@ -60,7 +161,7 @@ export function SuperfishSidebarBadge(): ReactNode {
 
 /**
  * 2. Session Panel Section: compact SuperFish context card in the right-hand Chat session panel.
- * Respects DSH contract: returns null when there is nothing meaningful to show.
+ * Respects DSH contract: clears stale session state when `sessionId` changes and uses theme-safe contrast.
  */
 export function SuperfishSessionPanelSection(props: { readonly sessionId?: string }): ReactNode {
   const [overview, setOverview] = useState<OverviewDto | null>(null);
@@ -68,6 +169,9 @@ export function SuperfishSessionPanelSection(props: { readonly sessionId?: strin
 
   useEffect(() => {
     let active = true;
+    // Immediately clear stale session info when switching conversations
+    setSession(null);
+
     const load = async (): Promise<void> => {
       const [oRes, sRes] = await Promise.all([
         fetchSuperfish<OverviewDto>("/overview"),
@@ -75,9 +179,16 @@ export function SuperfishSessionPanelSection(props: { readonly sessionId?: strin
       ]);
       if (!active) return;
       if (oRes.ok) setOverview(oRes.data);
-      if (sRes.ok && props.sessionId) {
-        const matched = sRes.data.find((s) => s.sessionId === props.sessionId || s.sessionUid === props.sessionId) ?? null;
-        setSession(matched);
+      if (sRes.ok) {
+        if (props.sessionId) {
+          const matched =
+            sRes.data.find((s) => s.sessionId === props.sessionId || s.sessionUid === props.sessionId) ?? null;
+          setSession(matched);
+        } else {
+          setSession(null);
+        }
+      } else {
+        setSession(null);
       }
     };
     void load();
@@ -97,6 +208,7 @@ export function SuperfishSessionPanelSection(props: { readonly sessionId?: strin
         padding: "6px 8px",
         fontSize: 12,
         lineHeight: 1.5,
+        color: "inherit",
       }}
     >
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -117,14 +229,28 @@ export function SuperfishSessionPanelSection(props: { readonly sessionId?: strin
         <div
           style={{
             marginTop: 2,
-            padding: "4px 8px",
+            padding: "5px 8px",
             borderRadius: 6,
             background: "rgba(217, 119, 6, 0.14)",
-            color: "#b45309",
+            border: "1px solid rgba(217, 119, 6, 0.36)",
+            color: "inherit",
             fontWeight: 500,
+            display: "flex",
+            alignItems: "center",
+            gap: 6,
           }}
         >
-          有 {overview.counts.readyDecisions} 条经验已就绪，待您拍板
+          <span
+            aria-hidden="true"
+            style={{
+              width: 6.5,
+              height: 6.5,
+              borderRadius: "50%",
+              background: "#f59e0b",
+              flexShrink: 0,
+            }}
+          />
+          <span>有 {overview.counts.readyDecisions} 条经验已就绪，待您拍板</span>
         </div>
       )}
     </div>
@@ -133,35 +259,93 @@ export function SuperfishSessionPanelSection(props: { readonly sessionId?: strin
 
 /**
  * 3. Assistant Message Actions: quiet "好案例" / "反例" tagging directly in chat.
- * Uses DSH `data-action-ongoing` so hover-revealed action rows remain visible while saving.
+ * Uses DSH `data-action-ongoing` so hover-revealed action rows remain visible while saving,
+ * remembers tagged state in `sessionStorage` + memory Map, and surfaces real errors on failure.
  */
 export function SuperfishAssistantCaseTagger(props: {
   readonly messageId?: string;
   readonly sessionId?: string;
+  readonly text?: string;
+  readonly content?: unknown;
+  readonly title?: string;
+  readonly message?: {
+    readonly content?: unknown;
+    readonly text?: string;
+    readonly title?: string;
+  };
 }): ReactNode {
   const [saving, setSaving] = useState<"golden" | "negative" | null>(null);
-  const [tagged, setTagged] = useState<"golden" | "negative" | null>(null);
+  const [tagged, setTagged] = useState<"golden" | "negative" | null>(() =>
+    readPersistedCaseTag(props.sessionId, props.messageId),
+  );
+  const [errMsg, setErrMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setTagged(readPersistedCaseTag(props.sessionId, props.messageId));
+    setErrMsg(null);
+  }, [props.sessionId, props.messageId]);
+
+  const resolveContextExcerpt = useCallback(
+    (btnEl: HTMLElement | null): { readonly titleHint: string; readonly excerpt: string } => {
+      const fromProps =
+        (typeof props.text === "string" && props.text.trim())
+        || extractTextFromUnknown(props.content)
+        || (typeof props.message?.text === "string" && props.message.text.trim())
+        || extractTextFromUnknown(props.message?.content)
+        || "";
+      const titleProp =
+        (typeof props.title === "string" && props.title.trim())
+        || (typeof props.message?.title === "string" && props.message.title.trim())
+        || "";
+
+      let rawText = fromProps;
+      if (!rawText && btnEl && typeof btnEl.closest === "function") {
+        const container = btnEl.closest("[data-message-id], article, [role='article']");
+        if (container) {
+          const clonedText = (container.textContent ?? "").replace(/\s+/g, " ").trim();
+          if (clonedText.length > 0) {
+            rawText = clonedText;
+          }
+        }
+      }
+
+      const compact = rawText.replace(/\s+/g, " ").trim();
+      const excerpt = compact
+        ? compact.slice(0, 280)
+        : `来自会话 ${props.sessionId ?? "当前会话"} 的助手回复（${props.messageId?.slice(0, 12) ?? ""}）`;
+      const titleHint = titleProp || (compact ? compact.slice(0, 28) : (props.messageId?.slice(0, 12) ?? ""));
+      return { titleHint, excerpt };
+    },
+    [props.content, props.message, props.messageId, props.sessionId, props.text, props.title],
+  );
 
   const tagMessage = useCallback(
-    async (kind: "golden" | "negative") => {
+    async (kind: "golden" | "negative", e: MouseEvent<HTMLButtonElement>) => {
       if (!props.messageId || saving) return;
       setSaving(kind);
+      setErrMsg(null);
+      const { titleHint, excerpt } = resolveContextExcerpt(e.currentTarget);
       const res = await fetchSuperfish<{ readonly signalId: string }>("/evolution/signals/case-tag", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           scopeId: "general",
           kind,
-          title: kind === "golden" ? `对话好案例 (${props.messageId.slice(0, 12)})` : `对话反例 (${props.messageId.slice(0, 12)})`,
-          excerpt: `来自会话 ${props.sessionId ?? "unknown"} 消息 ${props.messageId}`,
+          title: kind === "golden" ? `对话好案例：${titleHint}` : `对话反例：${titleHint}`,
+          excerpt,
           sessionId: props.sessionId,
           actor: "owner",
         }),
       });
       setSaving(null);
-      if (res.ok) setTagged(kind);
+      if (res.ok) {
+        writePersistedCaseTag(props.sessionId, props.messageId, kind);
+        setTagged(kind);
+      } else {
+        setErrMsg(res.message || "标注失败，请重试");
+      }
     },
-    [props.messageId, props.sessionId, saving],
+    [props.messageId, props.sessionId, resolveContextExcerpt, saving],
   );
 
   if (!props.messageId) return null;
@@ -171,8 +355,9 @@ export function SuperfishAssistantCaseTagger(props: {
       <span
         style={{
           fontSize: 11.5,
-          opacity: 0.8,
+          opacity: 0.85,
           padding: "2px 6px",
+          color: "inherit",
         }}
       >
         {tagged === "golden" ? "✓ 已记为好案例" : "✓ 已记为反例"}
@@ -182,13 +367,13 @@ export function SuperfishAssistantCaseTagger(props: {
 
   return (
     <span
-      data-action-ongoing={saving ? "true" : undefined}
-      style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
+      data-action-ongoing={saving || errMsg ? "true" : undefined}
+      style={{ display: "inline-flex", alignItems: "center", gap: 4, color: "inherit" }}
     >
       <button
         type="button"
         disabled={saving !== null}
-        onClick={() => void tagMessage("golden")}
+        onClick={(e) => void tagMessage("golden", e)}
         title="将此回答静默沉淀为好案例，供后续自动对照"
         style={{
           fontSize: 11.5,
@@ -197,8 +382,8 @@ export function SuperfishAssistantCaseTagger(props: {
           border: "1px solid currentColor",
           background: "transparent",
           color: "inherit",
-          opacity: saving === "golden" ? 0.5 : 0.72,
-          cursor: "pointer",
+          opacity: saving === "golden" ? 0.5 : 0.78,
+          cursor: saving !== null ? "not-allowed" : "pointer",
         }}
       >
         {saving === "golden" ? "记录中…" : "好案例"}
@@ -206,7 +391,7 @@ export function SuperfishAssistantCaseTagger(props: {
       <button
         type="button"
         disabled={saving !== null}
-        onClick={() => void tagMessage("negative")}
+        onClick={(e) => void tagMessage("negative", e)}
         title="将此回答静默记为反例，避免以后再犯"
         style={{
           fontSize: 11.5,
@@ -215,12 +400,28 @@ export function SuperfishAssistantCaseTagger(props: {
           border: "1px solid currentColor",
           background: "transparent",
           color: "inherit",
-          opacity: saving === "negative" ? 0.5 : 0.72,
-          cursor: "pointer",
+          opacity: saving === "negative" ? 0.5 : 0.78,
+          cursor: saving !== null ? "not-allowed" : "pointer",
         }}
       >
         {saving === "negative" ? "记录中…" : "反例"}
       </button>
+      {errMsg && (
+        <span
+          role="alert"
+          title={errMsg}
+          style={{
+            fontSize: 11,
+            padding: "2px 6px",
+            borderRadius: 5,
+            background: "rgba(220, 38, 38, 0.14)",
+            border: "1px solid rgba(220, 38, 38, 0.36)",
+            color: "inherit",
+          }}
+        >
+          标注失败：{errMsg}
+        </span>
+      )}
     </span>
   );
 }
@@ -229,6 +430,12 @@ export function SuperfishAssistantCaseTagger(props: {
  * 4. Client Action Card Body for `superfish.decision`:
  * Lets the user Adopt, Inline-Edit-then-Adopt, Reject-with-Reason, or Snooze directly inside chat!
  */
+export interface ActionCardResultLike {
+  readonly status: "settled" | "accepted" | "refused" | "unconfirmed";
+  readonly reason?: string;
+  readonly decision?: unknown;
+}
+
 export interface ActionCardBodyProps {
   readonly proposal: {
     readonly cardId: string;
@@ -238,11 +445,52 @@ export interface ActionCardBodyProps {
     readonly details: Record<string, unknown>;
   };
   readonly decision?: { readonly phase?: string } | undefined;
-  readonly act: (verb: string, payload?: Record<string, unknown>) => Promise<unknown>;
+  readonly sessionId?: string;
+  readonly summary?: ReactNode;
+  readonly fallback?: ReactNode;
+  readonly act: (
+    verb: string,
+    payload?: Record<string, unknown>,
+  ) => Promise<ActionCardResultLike | undefined>;
 }
 
+function isSuccessfulActionResult(res: ActionCardResultLike | undefined): boolean {
+  return Boolean(res && (res.status === "settled" || res.status === "accepted"));
+}
+
+const L1_INPUT_STYLE = {
+  padding: "6px 8px",
+  borderRadius: 6,
+  border: "1px solid rgba(128, 128, 128, 0.38)",
+  background: "transparent",
+  color: "inherit",
+  fontSize: 13,
+  outline: "none",
+} as const;
+
+const L1_BTN_STYLE = {
+  padding: "5px 10px",
+  borderRadius: 6,
+  border: "1px solid rgba(128, 128, 128, 0.35)",
+  background: "rgba(128, 128, 128, 0.12)",
+  color: "inherit",
+  fontSize: 12.5,
+  cursor: "pointer",
+} as const;
+
+const L1_PRIMARY_BTN_STYLE = {
+  padding: "5px 11px",
+  borderRadius: 6,
+  border: "1px solid #2557d6",
+  background: "#2557d6",
+  color: "#ffffff",
+  fontSize: 12.5,
+  fontWeight: 600,
+  cursor: "pointer",
+} as const;
+
 export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode {
-  const proposalId = typeof props.proposal.details.proposalId === "string" ? props.proposal.details.proposalId : "";
+  const proposalId = typeof props.proposal.details?.proposalId === "string" ? props.proposal.details.proposalId : "";
   const [live, setLive] = useState<DecisionProposalDto | null>(null);
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(props.proposal.title);
@@ -251,6 +499,15 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
   const [reason, setReason] = useState("");
   const [busy, setBusy] = useState(false);
   const [doneText, setDoneText] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setTitle(props.proposal.title);
+    setBody(props.proposal.brief);
+    setLive(null);
+    setActionError(null);
+    setDoneText(null);
+  }, [props.proposal.cardId, props.proposal.title, props.proposal.brief]);
 
   useEffect(() => {
     if (!proposalId) return;
@@ -271,33 +528,92 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
     };
   }, [proposalId]);
 
+  // Missing proposalId -> delegate cleanly to DSH fallback body when provided
+  if (!proposalId && props.fallback !== undefined) {
+    return props.fallback;
+  }
+
   const phase = props.decision?.phase;
-  if (phase === "adopted" || phase === "rejected" || doneText) {
+  const terminalLabel =
+    doneText
+    ?? (phase === "adopted"
+      ? "✓ 已采纳并同步到 SuperFish 共享大脑。"
+      : phase === "rejected"
+        ? "已拒绝，系统已记录反例。"
+        : phase === "dismissed"
+          ? "已忽略此提案卡片。"
+          : phase === "snoozed"
+            ? "已暂缓处理，稍后再在合适时机提醒。"
+            : null);
+
+  if (terminalLabel !== null) {
     return (
-      <div style={{ padding: "8px 10px", fontSize: 12.5, opacity: 0.85 }}>
-        {doneText ?? (phase === "adopted" ? "✓ 已采纳并同步到 SuperFish 共享大脑。" : "已拒绝，系统已记录反例。")}
+      <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "6px 2px", fontSize: 12.5, color: "inherit" }}>
+        {props.summary && <div>{props.summary}</div>}
+        <div role="status" style={{ opacity: 0.85 }}>{terminalLabel}</div>
       </div>
     );
   }
 
   const runVerb = async (verb: string, payload?: Record<string, unknown>, message?: string): Promise<void> => {
     setBusy(true);
+    setActionError(null);
     try {
-      await props.act(verb, payload);
-      setDoneText(message ?? "已处理");
+      const res = await props.act(verb, payload);
+      if (isSuccessfulActionResult(res)) {
+        setDoneText(message ?? "已处理");
+        setEditing(false);
+        setRejecting(false);
+      } else {
+        const failReason =
+          res && typeof res.reason === "string" && res.reason.trim().length > 0
+            ? res.reason.trim()
+            : "操作未能确认，请重试或前往 SuperFish 控制台处理";
+        setActionError(failReason);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error && err.message ? err.message : "操作未能确认，请重试或前往 SuperFish 控制台处理");
     } finally {
       setBusy(false);
     }
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "6px 2px", fontSize: 13 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "6px 2px", fontSize: 13, color: "inherit" }}>
+      {props.summary && <div>{props.summary}</div>}
+
       {live?.storyCard.originStory && (
-        <div style={{ fontSize: 12, opacity: 0.78 }}>{live.storyCard.originStory}</div>
+        <div style={{ fontSize: 12, opacity: 0.8 }}>{live.storyCard.originStory}</div>
       )}
       {live?.storyCard.coldStartNote && (
-        <div style={{ fontSize: 12, padding: "6px 8px", borderRadius: 6, background: "rgba(217,119,6,0.12)" }}>
+        <div
+          style={{
+            fontSize: 12,
+            padding: "6px 8px",
+            borderRadius: 6,
+            background: "rgba(217, 119, 6, 0.14)",
+            border: "1px solid rgba(217, 119, 6, 0.36)",
+            color: "inherit",
+          }}
+        >
           {live.storyCard.coldStartNote}
+        </div>
+      )}
+
+      {actionError && (
+        <div
+          role="alert"
+          style={{
+            fontSize: 12,
+            padding: "6px 9px",
+            borderRadius: 6,
+            background: "rgba(220, 38, 38, 0.14)",
+            border: "1px solid rgba(220, 38, 38, 0.42)",
+            color: "inherit",
+          }}
+        >
+          <strong>操作未完成：</strong>
+          {actionError}
         </div>
       )}
 
@@ -306,49 +622,61 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
           <input
             value={title}
             onChange={(e) => setTitle(e.target.value)}
-            style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid rgba(128,128,128,0.35)", fontSize: 13 }}
+            placeholder="经验标题"
+            style={L1_INPUT_STYLE}
           />
           <textarea
             rows={4}
             value={body}
             onChange={(e) => setBody(e.target.value)}
-            style={{ padding: "6px 8px", borderRadius: 6, border: "1px solid rgba(128,128,128,0.35)", fontSize: 13 }}
+            placeholder="经验正文"
+            style={L1_INPUT_STYLE}
           />
           <div style={{ display: "flex", gap: 6 }}>
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || !title.trim() || !body.trim()}
               onClick={() =>
-                void runVerb("edit_adopt", { title, body }, "✓ 已按您的修订采纳上线，并静默记住您的偏好。")
+                void runVerb("edit_adopt", { title, body }, "✓ 已按您的修订采纳上线，并静默记录您的偏好。")
               }
-              style={{ padding: "5px 10px", borderRadius: 6, cursor: "pointer" }}
+              style={{ ...L1_PRIMARY_BTN_STYLE, opacity: busy ? 0.6 : 1 }}
             >
-              保存修订并采纳
+              {busy ? "提交中…" : "保存修订并采纳"}
             </button>
-            <button type="button" onClick={() => setEditing(false)} style={{ padding: "5px 10px", borderRadius: 6 }}>
+            <button type="button" disabled={busy} onClick={() => setEditing(false)} style={L1_BTN_STYLE}>
               取消
             </button>
           </div>
         </div>
-      ) : (
+      ) : (!props.summary || (live && live.body && live.body !== props.proposal.brief)) ? (
         <div style={{ whiteSpace: "pre-wrap", lineHeight: 1.55 }}>{body}</div>
-      )}
+      ) : null}
 
       {rejecting && (
-        <div style={{ display: "flex", gap: 6 }}>
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
           <input
             value={reason}
             onChange={(e) => setReason(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Enter" && !busy) {
+                e.preventDefault();
+                void runVerb("reject", { reason }, "已拒绝并沉淀为反例。");
+              }
+            }}
             placeholder="一句话说明原因（静默沉淀为反例）"
-            style={{ flex: 1, padding: "5px 8px", borderRadius: 6, border: "1px solid rgba(128,128,128,0.35)" }}
+            style={{ ...L1_INPUT_STYLE, flex: 1, minWidth: 160 }}
           />
           <button
             type="button"
             disabled={busy}
             onClick={() => void runVerb("reject", { reason }, "已拒绝并沉淀为反例。")}
-            style={{ padding: "5px 10px", borderRadius: 6 }}
+            style={L1_PRIMARY_BTN_STYLE}
           >
-            确认拒绝
+            {busy ? "提交中…" : "确认拒绝"}
+          </button>
+          <button type="button" disabled={busy} onClick={() => setRejecting(false)} style={L1_BTN_STYLE}>
+            取消
           </button>
         </div>
       )}
@@ -359,15 +687,18 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
             type="button"
             disabled={busy}
             onClick={() => void runVerb("adopt", undefined, "✓ 已采纳上线。")}
-            style={{ padding: "5px 11px", borderRadius: 6, fontWeight: 600, cursor: "pointer" }}
+            style={{ ...L1_PRIMARY_BTN_STYLE, opacity: busy ? 0.6 : 1 }}
           >
-            采纳上线
+            {busy ? "处理中…" : "采纳上线"}
           </button>
           <button
             type="button"
             disabled={busy}
-            onClick={() => setEditing(true)}
-            style={{ padding: "5px 10px", borderRadius: 6, cursor: "pointer" }}
+            onClick={() => {
+              setActionError(null);
+              setEditing(true);
+            }}
+            style={L1_BTN_STYLE}
           >
             改几句再采纳
           </button>
@@ -375,15 +706,18 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
             type="button"
             disabled={busy}
             onClick={() => void runVerb("snooze", undefined, "已暂缓处理。")}
-            style={{ padding: "5px 10px", borderRadius: 6, cursor: "pointer" }}
+            style={L1_BTN_STYLE}
           >
             先放着
           </button>
           <button
             type="button"
             disabled={busy}
-            onClick={() => setRejecting(true)}
-            style={{ padding: "5px 10px", borderRadius: 6, cursor: "pointer" }}
+            onClick={() => {
+              setActionError(null);
+              setRejecting(true);
+            }}
+            style={L1_BTN_STYLE}
           >
             不采纳
           </button>

@@ -61,6 +61,12 @@ function remainderBucket(status: TimelineTaskStatus): "active" | "pending" | "bl
   return "pending";
 }
 
+function safeTimeShare(raw: number | undefined): number {
+  return typeof raw === "number" && Number.isFinite(raw) && raw > 0
+    ? Math.max(0.001, raw)
+    : 1;
+}
+
 function deriveCompositeStatus(children: readonly TimelineTaskStatus[]): TimelineTaskStatus {
   if (children.length === 0) return "pending";
   if (children.every((s) => s === "done")) return "done";
@@ -91,11 +97,14 @@ export function measureAll(tasks: readonly TimelineTaskInput[]): Map<string | nu
         return { progress: 0, status: "pending", totalLeaves: 0, parts };
       }
       const doneTuple = selfTask.done ?? [selfTask.status === "done" ? 1 : 0, 1];
-      const denom = Math.max(1, doneTuple[1]);
+      const rawNum = Number(doneTuple[0]);
+      const rawDen = Number(doneTuple[1]);
+      const safeNum = Number.isFinite(rawNum) ? Math.max(0, rawNum) : 0;
+      const denom = Number.isFinite(rawDen) && rawDen > 0 ? rawDen : 1;
       const progress =
         selfTask.status === "done"
           ? 1
-          : Math.max(0, Math.min(1, doneTuple[0] / denom));
+          : Math.max(0, Math.min(1, safeNum / denom));
       const rem = Math.max(0, 1 - progress);
       if (progress > 0) {
         parts.done.fraction = progress;
@@ -118,7 +127,7 @@ export function measureAll(tasks: readonly TimelineTaskInput[]): Map<string | nu
       };
     }
 
-    const totalShare = children.reduce((acc, c) => acc + Math.max(0.001, c.timeShare ?? 1), 0);
+    const totalShare = children.reduce((acc, c) => acc + safeTimeShare(c.timeShare), 0);
     const parts = emptyParts();
     let progress = 0;
     let totalLeaves = 0;
@@ -131,7 +140,7 @@ export function measureAll(tasks: readonly TimelineTaskInput[]): Map<string | nu
       visiting.delete(child.id);
       out.set(child.id, childMeasure);
 
-      const weight = Math.max(0.001, child.timeShare ?? 1) / totalShare;
+      const weight = safeTimeShare(child.timeShare) / totalShare;
       progress += childMeasure.progress * weight;
       totalLeaves += childMeasure.totalLeaves;
       childStatuses.push(childMeasure.status);

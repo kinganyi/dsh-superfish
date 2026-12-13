@@ -1,22 +1,22 @@
 /**
- * SuperFish v2.2 `BOT 与职能` (BOT × Function Binary Ontology) Console Page.
+ * SuperFish v2.3 `BOT 与职能` (BOT × Function Binary Ontology) Console Page.
  *
- * v2.2 Upgrades:
- *  - Zero native `<select>` (100% custom theme-aware `<SfSelect>`).
- *  - One-Screen Bounded Layout: mounted functions pinned as compact chips + searchable/scrollable
- *    catalog (`max-height: 290px`, `.sf-pane-scroll`) so long function lists never stretch the page.
- *  - 100% Natural Chinese copy (`导入技能包`, `导出技能包`, `派工匹配测试`, Chinese case types).
- *  - Archival Mechanism #4: real maturity stats (`曾挂 X 只 BOT · 实战 Y 次 · 主动卸载 Z 次`),
- *    owner-only lock badge on criteria/level, unmount feedback note, and 1-click `does_not_cover`
- *    boundary projection onto a BOT's hard `avoid` redline!
+ * v2.3 Hardening Upgrades:
+ *  - Request-sequence race protection on `loadFnDetail`.
+ *  - Zero silent error swallowing across all BOT/function/delegation/writer operations.
+ *  - IME composition guard on delegation tester Enter.
+ *  - Complete Single-Writer management UI (active lock holder + Transfer / Force Takeover).
+ *  - Delegation plan result displays full `candidates` scoring breakdown and `mountedFunctions`.
+ *  - Complete ARIA `role="tablist"` / `role="tab"` / `aria-selected` semantics.
  */
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
   type BotDetailDto,
   type DelegationPlanDto,
   type FunctionBriefDto,
   type FunctionDetailDto,
+  type SessionDto,
 } from "../api.ts";
 import { Badge, ErrorBanner, StatusDot } from "../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
@@ -63,6 +63,7 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
   const [subView, setSubView] = useState<SubView>("bots");
   const [bots, setBots] = useState<readonly BotDetailDto[]>([]);
   const [functions, setFunctions] = useState<readonly FunctionBriefDto[]>([]);
+  const [sessions, setSessions] = useState<readonly SessionDto[]>([]);
   const [selectedBotId, setSelectedBotId] = useState<string>("");
   const [selectedFnId, setSelectedFnId] = useState<string>("");
   const [fnDetail, setFnDetail] = useState<FunctionDetailDto | null>(null);
@@ -87,6 +88,12 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
   const [avoidDraft, setAvoidDraft] = useState<string>("");
   const [confirmFreeze, setConfirmFreeze] = useState<boolean>(false);
 
+  // Single-writer management form
+  const [managingWriter, setManagingWriter] = useState<boolean>(false);
+  const [writerTargetSession, setWriterTargetSession] = useState<string>("");
+  const [writerReason, setWriterReason] = useState<string>("");
+  const [writerBusy, setWriterBusy] = useState<boolean>(false);
+
   // Import / Export skill package
   const [importingFn, setImportingFn] = useState<boolean>(false);
   const [importRaw, setImportRaw] = useState<string>("");
@@ -107,20 +114,25 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
   const [delegationTask, setDelegationTask] = useState<string>("");
   const [delegationPlan, setDelegationPlan] = useState<DelegationPlanDto | null>(null);
 
+  const fnReqSeqRef = useRef<number>(0);
+
   const loadAll = useCallback(async () => {
     setLoading(true);
-    const [bRes, fRes] = await Promise.all([
+    const [bRes, fRes, sRes] = await Promise.all([
       fetchSuperfish<readonly BotDetailDto[]>("/bots"),
       fetchSuperfish<readonly FunctionBriefDto[]>("/functions"),
+      fetchSuperfish<readonly SessionDto[]>("/sessions"),
     ]);
     if (!bRes.ok) {
       setError({ code: bRes.code, message: bRes.message });
       setLoading(false);
       return;
     }
-    setError(null);
+    const partialErr = !fRes.ok ? fRes : !sRes.ok ? sRes : null;
+    setError(partialErr ? { code: partialErr.code, message: partialErr.message } : null);
     setBots(bRes.data);
     if (fRes.ok) setFunctions(fRes.data);
+    if (sRes.ok) setSessions(sRes.data);
     setSelectedBotId((prev) =>
       prev && bRes.data.some((b) => b.botId === prev) ? prev : (bRes.data[0]?.botId ?? ""),
     );
@@ -138,16 +150,20 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
   }, []);
 
   const loadFnDetail = useCallback(async (id: string) => {
+    const mySeq = ++fnReqSeqRef.current;
     if (!id) {
       setFnDetail(null);
       return;
     }
     const res = await fetchSuperfish<FunctionDetailDto>(`/functions/${encodeURIComponent(id)}`);
-    if (res.ok) {
-      setFnDetail(res.data);
-      setExportedMd(null);
-      setAddingCase(false);
+    if (mySeq !== fnReqSeqRef.current) return;
+    if (!res.ok) {
+      setError({ code: res.code, message: `加载职能详情失败：${res.message}` });
+      return;
     }
+    setFnDetail(res.data);
+    setExportedMd(null);
+    setAddingCase(false);
   }, []);
 
   useEffect(() => {
@@ -170,13 +186,17 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
     setExpectedDraft(selectedBot.currentVersion?.expectedText ?? "");
     setAvoidDraft(selectedBot.currentVersion?.avoidText ?? "");
     setConfirmFreeze(false);
+    setManagingWriter(false);
+    setWriterReason("");
   }, [selectedBot]);
 
   useEffect(() => {
     if (selectedFnId) void loadFnDetail(selectedFnId);
+    else setFnDetail(null);
   }, [selectedFnId, loadFnDetail]);
 
   const handleCreateBot = async (): Promise<void> => {
+    setError(null);
     const res = await fetchSuperfish<BotDetailDto>("/bots", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -204,6 +224,7 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
 
   const handleSaveBotVersion = async (): Promise<void> => {
     if (!selectedBot) return;
+    setError(null);
     const res = await fetchSuperfish<BotDetailDto>(
       `/bots/${encodeURIComponent(selectedBot.botId)}/version`,
       {
@@ -226,6 +247,7 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
 
   const handleFreezeAvoid = async (): Promise<void> => {
     if (!selectedBot) return;
+    setError(null);
     const res = await fetchSuperfish<BotDetailDto>(
       `/bots/${encodeURIComponent(selectedBot.botId)}/freeze-avoid`,
       { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
@@ -241,19 +263,90 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
 
   const handleSetFlagship = async (): Promise<void> => {
     if (!selectedBot) return;
+    setError(null);
     const res = await fetchSuperfish<BotDetailDto>(
       `/bots/${encodeURIComponent(selectedBot.botId)}/flagship`,
       { method: "POST", headers: { "content-type": "application/json" }, body: "{}" },
     );
-    if (res.ok) {
-      setNotice(`已将「${res.data.name}」设为默认旗舰主脑`);
-      await loadAll();
-      props.onOverviewChanged?.();
+    if (!res.ok) {
+      setError({ code: res.code, message: `设置默认旗舰主脑失败：${res.message}` });
+      return;
     }
+    setNotice(`已将「${res.data.name}」设为默认旗舰主脑`);
+    await loadAll();
+    props.onOverviewChanged?.();
+  };
+
+  const handleWriterTransfer = async (): Promise<void> => {
+    if (!selectedBot || !selectedBot.activeWriter || !writerTargetSession.trim()) return;
+    setWriterBusy(true);
+    setError(null);
+    const res = await fetchSuperfish(
+      `/bots/${encodeURIComponent(selectedBot.botId)}/writer/transfer`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          fromSessionUid: selectedBot.activeWriter.sessionUid,
+          toSessionUid: writerTargetSession.trim(),
+          reason: writerReason.trim() || "owner_panel_transfer",
+          actor: "owner",
+        }),
+      },
+    );
+    setWriterBusy(false);
+    if (!res.ok) {
+      setError({ code: res.code, message: `移交单写者写权失败：${res.message}` });
+      return;
+    }
+    setManagingWriter(false);
+    setWriterReason("");
+    setNotice(`已将「${selectedBot.name}」的单写者写权移交至指定会话。`);
+    await loadAll();
+  };
+
+  const handleWriterTakeover = async (mode: "takeover" | "release"): Promise<void> => {
+    if (!selectedBot) return;
+    const targetUid =
+      mode === "release"
+        ? `panel-released-${Date.now()}`
+        : writerTargetSession.trim();
+    if (!targetUid) return;
+    setWriterBusy(true);
+    setError(null);
+    const res = await fetchSuperfish(
+      `/bots/${encodeURIComponent(selectedBot.botId)}/writer/takeover`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          toSessionUid: targetUid,
+          reason:
+            writerReason.trim()
+            || (mode === "release" ? "所有者在控制台强制释放原会话写权" : "owner_panel_takeover"),
+          actor: "owner",
+          force: true,
+        }),
+      },
+    );
+    setWriterBusy(false);
+    if (!res.ok) {
+      setError({ code: res.code, message: `接管/释放单写者写权失败：${res.message}` });
+      return;
+    }
+    setManagingWriter(false);
+    setWriterReason("");
+    setNotice(
+      mode === "release"
+        ? `已强制解除原会话对「${selectedBot.name}」的写权独占并记入审计。`
+        : `已将「${selectedBot.name}」的单写者写权强制接管至目标会话并记入审计。`,
+    );
+    await loadAll();
   };
 
   const handleToggleMount = async (fnId: string, mounted: boolean): Promise<void> => {
     if (!selectedBot) return;
+    setError(null);
     const res = await fetchSuperfish(
       `/bots/${encodeURIComponent(selectedBot.botId)}/functions/${encodeURIComponent(fnId)}/mount`,
       {
@@ -262,13 +355,15 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
         body: JSON.stringify({ note: "panel_toggle" }),
       },
     );
-    if (res.ok) {
-      if (mounted) {
-        setNotice("已卸载该职能，并自动作为负反馈信号沉淀至进化闭环");
-      }
-      await loadAll();
-      if (selectedFnId === fnId) await loadFnDetail(fnId);
+    if (!res.ok) {
+      setError({ code: res.code, message: `${mounted ? "卸载" : "挂载"}职能失败：${res.message}` });
+      return;
     }
+    if (mounted) {
+      setNotice("已卸载该职能，并自动作为负反馈信号沉淀至进化闭环");
+    }
+    await loadAll();
+    if (selectedFnId === fnId) await loadFnDetail(fnId);
   };
 
   const handleProjectBoundaryToBot = async (boundaryText: string): Promise<void> => {
@@ -285,6 +380,7 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
       return;
     }
     const nextAvoid = existing ? `${existing}\n${line}` : line;
+    setError(null);
     const res = await fetchSuperfish<BotDetailDto>(
       `/bots/${encodeURIComponent(targetBot.botId)}/version`,
       {
@@ -302,6 +398,7 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
   };
 
   const handleImportPackage = async (): Promise<void> => {
+    setError(null);
     const res = await fetchSuperfish<FunctionDetailDto>("/functions/import", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -322,14 +419,20 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
 
   const handleExportPackage = async (): Promise<void> => {
     if (!fnDetail) return;
+    setError(null);
     const res = await fetchSuperfish<{ readonly markdown: string }>(
       `/functions/${encodeURIComponent(fnDetail.functionId)}/export`,
     );
-    if (res.ok) setExportedMd(res.data.markdown);
+    if (!res.ok) {
+      setError({ code: res.code, message: `导出技能包失败：${res.message}` });
+      return;
+    }
+    setExportedMd(res.data.markdown);
   };
 
   const handleFnStatus = async (status: "draft" | "review" | "published"): Promise<void> => {
     if (!fnDetail) return;
+    setError(null);
     const res = await fetchSuperfish<FunctionDetailDto>(
       `/functions/${encodeURIComponent(fnDetail.functionId)}/status`,
       {
@@ -338,15 +441,18 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
         body: JSON.stringify({ status, reason: "owner_console_transition" }),
       },
     );
-    if (res.ok) {
-      setNotice(`职能「${res.data.name}」状态已更新为 ${STATUS_META[status]?.label ?? status}`);
-      await loadAll();
-      await loadFnDetail(fnDetail.functionId);
+    if (!res.ok) {
+      setError({ code: res.code, message: `变更职能状态失败：${res.message}` });
+      return;
     }
+    setNotice(`职能「${res.data.name}」状态已更新为 ${STATUS_META[status]?.label ?? status}`);
+    await loadAll();
+    await loadFnDetail(fnDetail.functionId);
   };
 
   const handleAddCase = async (): Promise<void> => {
     if (!fnDetail || !caseTitle.trim()) return;
+    setError(null);
     const res = await fetchSuperfish(
       `/functions/${encodeURIComponent(fnDetail.functionId)}/cases`,
       {
@@ -361,24 +467,32 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
         }),
       },
     );
-    if (res.ok) {
-      setAddingCase(false);
-      setCaseTitle("");
-      setCaseExpected("");
-      setCaseAvoid("");
-      await loadAll();
-      await loadFnDetail(fnDetail.functionId);
+    if (!res.ok) {
+      setError({ code: res.code, message: `添加校准用例失败：${res.message}` });
+      return;
     }
+    setAddingCase(false);
+    setCaseTitle("");
+    setCaseExpected("");
+    setCaseAvoid("");
+    setNotice("已保存实战校准用例");
+    await loadAll();
+    await loadFnDetail(fnDetail.functionId);
   };
 
   const handlePlanDelegation = async (): Promise<void> => {
     if (!delegationTask.trim()) return;
+    setError(null);
     const res = await fetchSuperfish<DelegationPlanDto>("/delegation/plan", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ taskSummary: delegationTask.trim() }),
     });
-    if (res.ok) setDelegationPlan(res.data);
+    if (!res.ok) {
+      setError({ code: res.code, message: `派工匹配试算失败：${res.message}` });
+      return;
+    }
+    setDelegationPlan(res.data);
   };
 
   const fnGroups = useMemo(() => {
@@ -409,6 +523,23 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
     [bots],
   );
 
+  const sessionOptions: SfSelectOption[] = useMemo(() => {
+    const activeUid = selectedBot?.activeWriter?.sessionUid;
+    return sessions
+      .filter((s) => s.sessionUid !== activeUid)
+      .map((s) => ({
+        value: s.sessionUid,
+        label: s.title ? `${s.title}（${s.botName}）` : `${s.botName} · ${s.sessionId.slice(0, 12)}`,
+        hint: s.projectKey ? `项目：${s.projectKey}` : undefined,
+      }));
+  }, [selectedBot?.activeWriter?.sessionUid, sessions]);
+
+  const activeWriterSession = useMemo(() => {
+    const writer = selectedBot?.activeWriter;
+    if (!writer) return null;
+    return sessions.find((s) => s.sessionUid === writer.sessionUid || s.sessionId === writer.hostSessionId) ?? null;
+  }, [selectedBot?.activeWriter, sessions]);
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void loadAll()} />}
@@ -433,14 +564,14 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
 
       {/* Top sub-view switcher */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-        <div className="sf-tabs">
-          <button type="button" className="sf-tab" aria-selected={subView === "bots"} onClick={() => setSubView("bots")}>
+        <div className="sf-tabs" role="tablist" aria-label="BOT 与职能子视图">
+          <button type="button" role="tab" className="sf-tab" aria-selected={subView === "bots"} onClick={() => setSubView("bots")}>
             BOT 编队 ({bots.length})
           </button>
-          <button type="button" className="sf-tab" aria-selected={subView === "functions"} onClick={() => setSubView("functions")}>
+          <button type="button" role="tab" className="sf-tab" aria-selected={subView === "functions"} onClick={() => setSubView("functions")}>
             职能模块 ({functions.length})
           </button>
-          <button type="button" className="sf-tab" aria-selected={subView === "delegation"} onClick={() => setSubView("delegation")}>
+          <button type="button" role="tab" className="sf-tab" aria-selected={subView === "delegation"} onClick={() => setSubView("delegation")}>
             派工匹配测试
           </button>
         </div>
@@ -533,19 +664,118 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
                     </div>
                   </div>
 
-                  {selectedBot.activeWriter && (
-                    <div
-                      style={{
-                        padding: "7px 10px",
-                        borderRadius: 8,
-                        background: "var(--sf-accent-soft)",
-                        border: "1px solid var(--sf-accent-border)",
-                        fontSize: 12.5,
-                      }}
-                    >
-                      当前由活跃会话独占更新记忆与身份状态，避免并发改写冲突。
+                  {/* Single-Writer Lock Status & Transfer / Force Takeover Management */}
+                  <div
+                    style={{
+                      padding: "9px 11px",
+                      borderRadius: 8,
+                      background: selectedBot.activeWriter ? "var(--sf-accent-soft)" : "var(--sf-surface-subtle)",
+                      border: `1px solid ${selectedBot.activeWriter ? "var(--sf-accent-border)" : "var(--sf-border)"}`,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                      fontSize: 12.5,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <StatusDot tone={selectedBot.activeWriter ? "accent" : "neutral"} />
+                        {selectedBot.activeWriter ? (
+                          <span>
+                            单写者持锁会话：
+                            <strong>
+                              {activeWriterSession?.title
+                                || selectedBot.activeWriter.hostSessionId?.slice(0, 14)
+                                || selectedBot.activeWriter.sessionUid.slice(0, 14)}
+                            </strong>
+                            <span style={{ color: "var(--sf-ink-3)", marginLeft: 6 }}>
+                              （获锁于 {selectedBot.activeWriter.acquiredAt.slice(5, 16).replace("T", " ")}
+                              {selectedBot.activeWriter.expiresAt
+                                ? ` · 租约至 ${selectedBot.activeWriter.expiresAt.slice(11, 16)}`
+                                : ""}）
+                            </span>
+                          </span>
+                        ) : (
+                          <span style={{ color: "var(--sf-ink-2)" }}>当前无会话持锁，任一活跃会话可按需独占获取写权。</span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="sf-btn"
+                        style={{ padding: "3px 9px", fontSize: 12 }}
+                        onClick={() => {
+                          setManagingWriter((v) => !v);
+                          if (!writerTargetSession && sessionOptions[0]) {
+                            setWriterTargetSession(sessionOptions[0].value);
+                          }
+                        }}
+                      >
+                        {managingWriter ? "收起写权管理" : selectedBot.activeWriter ? "管理写权（释放 / 移交 / 接管）" : "指定写权会话"}
+                      </button>
                     </div>
-                  )}
+
+                    {managingWriter && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8, paddingTop: 6, borderTop: "1px solid var(--sf-border)" }}>
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                          {sessionOptions.length > 0 ? (
+                            <SfSelect
+                              ariaLabel="目标接管会话"
+                              value={writerTargetSession}
+                              options={sessionOptions}
+                              onChange={setWriterTargetSession}
+                              placeholder="选择目标会话…"
+                              style={{ flex: 1, minWidth: 200 }}
+                            />
+                          ) : (
+                            <input
+                              className="sf-input"
+                              style={{ flex: 1, minWidth: 200 }}
+                              placeholder="输入目标会话标识（sessionUid）"
+                              value={writerTargetSession}
+                              onChange={(e) => setWriterTargetSession(e.target.value)}
+                            />
+                          )}
+                          <input
+                            className="sf-input"
+                            style={{ flex: 1, minWidth: 160 }}
+                            placeholder="变更原因（留档审计）"
+                            value={writerReason}
+                            onChange={(e) => setWriterReason(e.target.value)}
+                          />
+                        </div>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                          {selectedBot.activeWriter && (
+                            <>
+                              <button
+                                type="button"
+                                className="sf-btn"
+                                disabled={writerBusy}
+                                onClick={() => void handleWriterTakeover("release")}
+                              >
+                                {writerBusy ? "处理中…" : "强制释放当前持锁"}
+                              </button>
+                              <button
+                                type="button"
+                                className="sf-btn sf-btn-primary"
+                                disabled={writerBusy || !writerTargetSession.trim()}
+                                onClick={() => void handleWriterTransfer()}
+                              >
+                                {writerBusy ? "处理中…" : "平滑移交写权"}
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            className="sf-btn sf-btn-danger"
+                            disabled={writerBusy || !writerTargetSession.trim()}
+                            onClick={() => void handleWriterTakeover("takeover")}
+                          >
+                            {writerBusy ? "处理中…" : "强制接管写权"}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
 
                   <div className="sf-grid-3" style={{ gap: 10 }}>
                     <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
@@ -649,7 +879,7 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
                     />
                   </div>
 
-                  {/* Strictly Viewport-Bounded Scrollable Catalog (Never Stretches Whole Console!) */}
+                  {/* Strictly Viewport-Bounded Scrollable Catalog */}
                   <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 290 }}>
                     {filteredCatalog.map((f) => {
                       const mounted = mountedSet.has(f.functionId);
@@ -774,7 +1004,6 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
                         <Badge tone="neutral">成熟度 {fnDetail.level} · v{fnDetail.revision}</Badge>
                         <Badge tone="accent">验收标准与等级仅所有者可定</Badge>
                       </div>
-                      {/* Real Operational Maturity Stats Strip */}
                       {selectedFnBrief && (
                         <div className="sf-num" style={{ display: "flex", gap: 12, fontSize: 12, color: "var(--sf-ink-3)", flexWrap: "wrap" }}>
                           <span>曾挂 {selectedFnBrief.totalMountedEver} 只 BOT（当前 {selectedFnBrief.mountedBotCount}）</span>
@@ -832,7 +1061,6 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
                     </div>
                   )}
 
-                  {/* Boundary Guardrails: does_not_cover -> 1-click project to BOT hard avoid */}
                   {fnDetail.doesNotCover.length > 0 && (
                     <div
                       style={{
@@ -988,7 +1216,11 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
               value={delegationTask}
               onChange={(e) => setDelegationTask(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") void handlePlanDelegation();
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void handlePlanDelegation();
+                }
               }}
             />
             <button type="button" className="sf-btn sf-btn-primary" disabled={!delegationTask.trim()} onClick={() => void handlePlanDelegation()}>
@@ -1000,16 +1232,65 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               {delegationPlan.recommendedBot ? (
                 <>
-                  <div style={{ padding: "12px 14px", borderRadius: 9, background: "var(--sf-accent-soft)", border: "1px solid var(--sf-accent-border)" }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <div style={{ padding: "12px 14px", borderRadius: 9, background: "var(--sf-accent-soft)", border: "1px solid var(--sf-accent-border)", display: "flex", flexDirection: "column", gap: 6 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <StatusDot tone="ok" />
                       <strong>推荐人选：{delegationPlan.recommendedBot.name}</strong>
+                      {delegationPlan.recommendedBot.isFlagship && <Badge tone="accent">默认主脑</Badge>}
                       <Badge tone="accent">匹配度 {delegationPlan.recommendedBot.score}</Badge>
                     </div>
-                    <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)", marginTop: 4 }}>
-                      推荐理由：{delegationPlan.recommendedBot.matchReasons.join(" · ")}
+                    <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)" }}>
+                      推荐理由：{delegationPlan.recommendedBot.matchReasons.join(" · ") || "综合能力最匹配"}
                     </div>
+                    {delegationPlan.mountedFunctions.length > 0 && (
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingTop: 2 }}>
+                        <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>将调用已装配职能：</span>
+                        {delegationPlan.mountedFunctions.map((fn) => (
+                          <Badge key={fn.functionId} tone="ok">{fn.name}</Badge>
+                        ))}
+                      </div>
+                    )}
                   </div>
+
+                  {delegationPlan.candidates.length > 0 && (
+                    <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <strong style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
+                        候选成员评分对照 ({delegationPlan.candidates.length})
+                      </strong>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                        {delegationPlan.candidates.map((cand) => {
+                          const isWinner = cand.botId === delegationPlan.recommendedBot?.botId;
+                          return (
+                            <div
+                              key={cand.botId}
+                              style={{
+                                padding: "8px 11px",
+                                borderRadius: 8,
+                                background: isWinner ? "var(--sf-accent-soft)" : "var(--sf-surface-subtle)",
+                                border: `1px solid ${isWinner ? "var(--sf-accent-border)" : "var(--sf-border)"}`,
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                gap: 10,
+                                flexWrap: "wrap",
+                                fontSize: 12.5,
+                              }}
+                            >
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <strong>{cand.name}</strong>
+                                {isWinner && <Badge tone="ok">首选</Badge>}
+                                <span style={{ color: "var(--sf-ink-3)" }}>
+                                  {cand.reasons.length > 0 ? cand.reasons.join(" · ") : "未命中显式关键词，按默认兜底"}
+                                </span>
+                              </div>
+                              <Badge tone={isWinner ? "accent" : "neutral"}>得分 {cand.score}</Badge>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   <pre className="sf-pre">{delegationPlan.handoffPrompt}</pre>
                 </>
               ) : (

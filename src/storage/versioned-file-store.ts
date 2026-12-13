@@ -7,8 +7,10 @@
  *  - Exported `sffunction@1` skill packages & ETL receipt files
  *
  * Security invariants:
- *  - Rejects `..`, null bytes, drive-letter prefixes, UNC paths, and symlink/root escapes.
+ *  - Rejects `..`, null bytes, drive-letter prefixes, UNC paths, and symlink/Junction root escapes
+ *    (verified via `realpathSync` on the deepest existing ancestor).
  *  - Atomic write: temp sibling file -> write -> fsync -> renameSync.
+ *  - Optional optimistic concurrency check (`expectedRawSha256`) throws `OptimisticLockError`.
  *  - Computes both raw byte SHA-256 and LF-normalized UTF-8 SHA-256 using `domain/hashing.ts`.
  */
 import { randomBytes } from "node:crypto";
@@ -19,6 +21,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -37,6 +40,33 @@ export class PathSecurityError extends Error {
   }
 }
 
+export class OptimisticLockError extends Error {
+  readonly code = "OPTIMISTIC_LOCK_CONFLICT";
+  readonly relPath: string;
+  readonly expectedRawSha256: string | null;
+  readonly actualRawSha256: string | null;
+
+  constructor(relPath: string, expectedRawSha256: string | null, actualRawSha256: string | null) {
+    super(
+      `[OPTIMISTIC_LOCK_CONFLICT] File "${relPath}" changed concurrently: expected=${expectedRawSha256 ?? "<absent>"} actual=${actualRawSha256 ?? "<absent>"}`,
+    );
+    this.name = "OptimisticLockError";
+    this.relPath = relPath;
+    this.expectedRawSha256 = expectedRawSha256;
+    this.actualRawSha256 = actualRawSha256;
+  }
+}
+
+export interface FileWriteOptions {
+  /**
+   * Optimistic concurrency guard on raw file bytes:
+   *  - Pass a 64-char SHA-256 hex string to require the existing file's raw hash to match.
+   *  - Pass `null` to require the file to NOT exist yet.
+   *  - Omit (`undefined`) to skip the concurrency check.
+   */
+  readonly expectedRawSha256?: string | null;
+}
+
 /**
  * Normalizes a Windows or POSIX path for safe comparison (lowercase drive letter, forward slashes, no trailing slash).
  */
@@ -46,9 +76,28 @@ export function normalizePathForCompare(input: string): string {
   return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
 }
 
+function isWithinRoot(rootPath: string, candidatePath: string): boolean {
+  const rel = relative(rootPath, candidatePath);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function findDeepestExistingAncestor(targetPath: string, stopAt: string): string | null {
+  let cursor = targetPath;
+  while (true) {
+    if (existsSync(cursor)) return cursor;
+    const parent = dirname(cursor);
+    if (parent === cursor) return null;
+    if (normalizePathForCompare(cursor) === normalizePathForCompare(stopAt)) {
+      return existsSync(stopAt) ? stopAt : null;
+    }
+    cursor = parent;
+  }
+}
+
 /**
  * Validates and resolves a relative path inside `rootDir`.
- * Rejects absolute paths, drive letters, null bytes, backslashes attempting escape, or `..` traversal.
+ * Rejects absolute paths, drive letters, null bytes, backslashes attempting escape, `..` traversal,
+ * and symlinks / NTFS junctions pointing outside `rootDir`.
  */
 export function resolveSafeSubpath(rootDir: string, relPath: string): string {
   if (typeof relPath !== "string" || relPath.trim().length === 0) {
@@ -68,10 +117,25 @@ export function resolveSafeSubpath(rootDir: string, relPath: string): string {
   }
   const absRoot = resolve(rootDir);
   const absTarget = resolve(absRoot, normalize(segments.join(sep)));
-  const rel = relative(absRoot, absTarget);
-  if (rel.startsWith("..") || isAbsolute(rel)) {
+  if (!isWithinRoot(absRoot, absTarget)) {
     throw new PathSecurityError("ROOT_ESCAPE", `Resolved path escapes root: ${relPath}`);
   }
+
+  // Symlink / Junction escape check: resolve realpath of rootDir and deepest existing ancestor of target
+  if (existsSync(absRoot)) {
+    const realRoot = realpathSync(absRoot);
+    const existingAncestor = findDeepestExistingAncestor(absTarget, absRoot);
+    if (existingAncestor) {
+      const realAncestor = realpathSync(existingAncestor);
+      if (!isWithinRoot(realRoot, realAncestor)) {
+        throw new PathSecurityError(
+          "SYMLINK_ESCAPE",
+          `Symlink/junction escapes root directory for path: ${relPath}`,
+        );
+      }
+    }
+  }
+
   return absTarget;
 }
 
@@ -157,8 +221,14 @@ export class VersionedFileStore {
     return resolveSafeSubpath(this.rootDir, relPath);
   }
 
-  write(relPath: string, content: string | Buffer): AtomicWriteResult {
+  write(relPath: string, content: string | Buffer, options?: FileWriteOptions): AtomicWriteResult {
     const absPath = this.resolvePath(relPath);
+    if (options && options.expectedRawSha256 !== undefined) {
+      const actualSha = existsSync(absPath) ? sha256Hex(readFileSync(absPath)) : null;
+      if (actualSha !== options.expectedRawSha256) {
+        throw new OptimisticLockError(relPath, options.expectedRawSha256, actualSha);
+      }
+    }
     return atomicWriteFile(absPath, content);
   }
 

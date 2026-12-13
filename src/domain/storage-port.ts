@@ -91,6 +91,9 @@ export interface AppendAuditParams {
   readonly reason: string;
   readonly traceId: string;
   readonly eventId?: string | null;
+  readonly onBehalfOf?: string | null;
+  readonly recordedBy?: string;
+  readonly delegationRef?: string | null;
 }
 
 export interface CreateProjectInput {
@@ -138,6 +141,8 @@ export interface StoragePort {
   hasEtlReceipt(): boolean;
   appendEvent(params: AppendEventParams): { readonly seq: number; readonly eventId: string; readonly hash: string };
   appendAudit(params: AppendAuditParams): { readonly auditId: string };
+  runControlTx<T>(fn: () => T): T;
+  runMemoryTx<T>(fn: () => T): T;
   getSetting(key: string): Record<string, unknown> | null;
   setSetting(key: string, value: Record<string, unknown>, updatedBy: string): void;
 
@@ -225,6 +230,7 @@ export interface StoragePort {
   upsertSession(input: UpsertSessionInput): SessionView;
   getSessionByUid(sessionUid: string): SessionView | null;
   getSessionByHostId(host: string, hostSessionId: string): SessionView | null;
+  getHostSessionIdByUid(sessionUid: string): string | null;
   listSessions(filter?: { readonly projectId?: string | null; readonly unassignedOnly?: boolean }): readonly SessionView[];
   claimSessionToProject(sessionUid: string, projectId: string, streamId?: string | null): SessionView | null;
   switchSessionBot(sessionUid: string, botId: string): SessionView | null;
@@ -496,7 +502,7 @@ export interface StoragePort {
     readonly createdAt: string;
     readonly updatedAt: string;
   }>;
-  leaseNextAiTask(): {
+  leaseNextAiTask(options?: { readonly staleLeaseMs?: number }): {
     readonly leased: {
       readonly taskId: string;
       readonly kind: string;
@@ -513,6 +519,7 @@ export interface StoragePort {
       readonly updatedAt: string;
     } | null;
     readonly parkedTaskId?: string;
+    readonly reclaimedExpiredCount?: number;
   };
   completeAiTask(taskId: string, actualUnits: number, result: Record<string, unknown>): void;
   parkAiTask(taskId: string, reasonCode: string, detail: Record<string, unknown>): void;

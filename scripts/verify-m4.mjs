@@ -62,6 +62,7 @@ async function main() {
     const recordedCardStates = [];
     const waterfallListeners = [];
     const mockLlmQueue = [];
+    const capturedStreamRequests = [];
     let withoutInitiatorCalls = 0;
 
     const mockCtx = {
@@ -80,21 +81,56 @@ async function main() {
                 registeredCardKind = null;
               };
             },
-            record(_agent, cardId, phase, data) {
-              recordedCardStates.push({ cardId, phase, data });
+            // Real DSH 0.3.0-alpha.1 2-arg signature: record(agent, decision)
+            record(_agent, decision) {
+              assert.equal(arguments.length, 2, "actionCards.record MUST use 2-arg signature (agent, decision)");
+              assert.ok(decision && typeof decision === "object", "decision must be an ActionCardDecision object");
+              assert.equal(decision.action, "superfish.decision", "decision.action must be superfish.decision");
+              assert.equal(typeof decision.cardId, "string");
+              assert.equal(typeof decision.phase, "string");
+              recordedCardStates.push({ cardId: decision.cardId, action: decision.action, phase: decision.phase, data: decision.data });
+            },
+          };
+        }
+        if (serviceName === "agents") {
+          return {
+            // Real DSH 0.3.0-alpha.1: withoutInitiator lives on ctx.agents (NOT ctx.llm)
+            async withoutInitiator(fn) {
+              withoutInitiatorCalls += 1;
+              return await fn();
+            },
+            list() {
+              return [];
+            },
+          };
+        }
+        if (serviceName === "agentDefaultModel") {
+          return {
+            currentSelection() {
+              return { provider: "deepseek-account", model: "deepseek-flash" };
             },
           };
         }
         if (serviceName === "llm") {
           return {
-            async withoutInitiator(fn) {
-              withoutInitiatorCalls += 1;
-              return await fn();
-            },
-            async *stream() {
+            async *stream(options) {
+              // Real DSH 0.3.0-alpha.1 GenerateOptions assertions
+              assert.equal(typeof options.provider, "string", "GenerateOptions.provider must be non-empty string");
+              assert.ok(options.provider.length > 0, "GenerateOptions.provider must be non-empty");
+              assert.equal(typeof options.model, "string", "GenerateOptions.model must be non-empty string");
+              assert.ok(options.model.length > 0, "GenerateOptions.model must be non-empty");
+              assert.equal(typeof options.system, "string", "GenerateOptions.system must be top-level string");
+              assert.ok(options.system.length > 0);
+              assert.ok(Array.isArray(options.messages) && options.messages.length >= 1, "GenerateOptions.messages required");
+              const firstMsg = options.messages[0];
+              assert.equal(firstMsg.role, "user");
+              assert.ok(Array.isArray(firstMsg.content), "GenerateOptions.messages[].content must be ContentBlock[]");
+              assert.equal(firstMsg.content[0]?.type, "text");
+              assert.equal(typeof firstMsg.content[0]?.text, "string");
+              capturedStreamRequests.push(options);
               const next = mockLlmQueue.shift();
               if (!next) {
-                yield { type: "finish", reason: { kind: "error", message: "empty_mock_queue" } };
+                yield { type: "finish", reason: { kind: "error", failure: { message: "empty_mock_queue" } } };
                 return;
               }
               for (const chunk of next) {
@@ -222,6 +258,39 @@ async function main() {
       assert.equal(adopted.data.wasEdited, true);
       assert.ok(adopted.data.publishedEntryId.length > 0);
       assert.ok(adopted.data.distilledCaseId, "Edit-then-Adopt must silently distill a calibration case!");
+      assert.ok(adopted.data.tasteTaskId, "Edit-then-Adopt must enqueue a background taste_distill AI task!");
+      assert.ok(
+        adopted.effects.some((e) => e.kind === "schedule_ai_task" && e.taskKind === "taste_distill" && e.taskId === adopted.data.tasteTaskId),
+        "Edit-then-Adopt must emit schedule_ai_task outbox effect for taste_distill",
+      );
+
+      // Consume the queued taste_distill task via AiTaskWorker & verify it produces a preference proposal
+      mockLlmQueue.push([
+        {
+          type: "text-delta",
+          delta: JSON.stringify({
+            action: "NEW",
+            kind: "preference",
+            scopeId: "release-ops",
+            title: "发布规范表述强调全量门禁与热备份前置",
+            body: "在撰写发布检查规则时，明确列出系统 Node 与 Electron Node 全量门禁，并把三库热备份放在变更之前。",
+            rationale: "用户修订同时强化了全量门禁和三库热备份前置",
+          }),
+        },
+        { type: "finish", reason: { kind: "stop" } },
+      ]);
+      const tickTaste = await aiWorker.tick();
+      assert.equal(tickTaste.status, "done");
+      assert.equal(tickTaste.taskId, adopted.data.tasteTaskId);
+      assert.equal(tickTaste.action, "NEW");
+      assert.ok(tickTaste.proposalId);
+      const tasteProp = engine.getEvolutionProposal(tickTaste.proposalId);
+      assert.equal(tasteProp.ok, true);
+      assert.equal(tasteProp.data.kind, "preference");
+      assert.ok(
+        capturedStreamRequests.at(-1)?.system?.includes("品味剖析"),
+        "taste_distill task must use taste-distillation system prompt",
+      );
 
       // Verify exact duplicate after adoption is caught by preflight and held in brewing
       const dupProp = engine.proposeEvolutionItem({
@@ -306,7 +375,7 @@ async function main() {
       assert.equal(tickNew.status, "done");
       assert.equal(tickNew.action, "NEW");
       assert.ok(tickNew.proposalId);
-      assert.ok(withoutInitiatorCalls >= 1, "AiTaskWorker must call ctx.llm.withoutInitiator when available");
+      assert.ok(withoutInitiatorCalls >= 1, "AiTaskWorker must call ctx.agents.withoutInitiator when available");
 
       // 4b. NONE verdict -> done cleanly without adding proposal
       engine.enqueueAiTask({ kind: "judge", scope: "release-ops", payload: { summary: "日常寒暄" }, estimateUnits: 1 });
@@ -328,14 +397,22 @@ async function main() {
       assert.equal(tickMaxTok.status, "parked");
       assert.equal(tickMaxTok.reason, "llm_max_tokens");
 
-      // 4d. error finish reason -> fail-closed parked
+      // 4d. error finish reason (real DSH `chunk.reason.failure.message`) -> fail-closed parked
       engine.enqueueAiTask({ kind: "judge", scope: "release-ops", payload: { summary: "故障" }, estimateUnits: 1 });
       mockLlmQueue.push([
-        { type: "finish", reason: { kind: "error", message: "upstream 503" } },
+        { type: "finish", reason: { kind: "error", failure: { message: "upstream 503", code: "UPSTREAM_503" } } },
       ]);
       const tickErr = await aiWorker.tick();
       assert.equal(tickErr.status, "parked");
       assert.equal(tickErr.reason, "llm_provider_error");
+      const roCtrl = hostMod.openSqlite(join(tmp, "control.sqlite"), { readOnly: true });
+      try {
+        const pendRow = roCtrl.prepare("SELECT reason_code, detail_json FROM sf_ai_pending WHERE task_id = ?").get(tickErr.taskId);
+        assert.equal(pendRow?.reason_code, "llm_provider_error");
+        assert.ok(String(pendRow?.detail_json ?? "").includes("upstream 503"), `Expected chunk.reason.failure.message in sf_ai_pending, got: ${pendRow?.detail_json}`);
+      } finally {
+        roCtrl.close();
+      }
 
       // 4e. invalid JSON output -> fail-closed parked
       engine.enqueueAiTask({ kind: "judge", scope: "release-ops", payload: { summary: "乱码" }, estimateUnits: 1 });
@@ -365,8 +442,21 @@ async function main() {
         "adopt",
         { actor: "owner" },
       );
-      assert.equal(cardAct.status, "applied");
+      assert.equal(cardAct.status, "settled", "DSH 0.3.0 ActionCardResult MUST return status='settled'");
+      assert.equal(cardAct.decision?.cardId, "card_1");
+      assert.equal(cardAct.decision?.action, "superfish.decision");
+      assert.equal(cardAct.decision?.phase, "adopted");
       assert.ok(recordedCardStates.some((r) => r.cardId === "card_1" && r.phase === "adopted"));
+
+      // Invalid verb returns `{ status: "refused", reason }`
+      const cardRefused = await registeredCardKind.act(
+        {},
+        { cardId: "card_1", details: { proposalId: tickNew.proposalId } },
+        "unknown_verb",
+        { actor: "owner" },
+      );
+      assert.equal(cardRefused.status, "refused");
+      assert.ok(typeof cardRefused.reason === "string" && cardRefused.reason.length > 0);
 
       // Reconcile settles another card whose proposal was already adopted via L2
       await registeredCardKind.reconcile(
@@ -457,7 +547,75 @@ async function main() {
         assert.ok(slotNames.includes(expectedSlot), `Missing client L1/L2 slot: ${expectedSlot}`);
       }
       assert.equal(registeredClientActionBody?.action, "superfish.decision");
-      console.log("  [5/5] L1 ActionCards (act + reconcile), user-questions waterfall & 5 client slots OK");
+
+      // ── Test 6: End-to-end outbox("schedule_ai_task") automatic wake-up for edit-adopt taste_distill
+      const tmpWake = mkdtempSync(join(tmpdir(), "sf-m4-wake-"));
+      let wakeStreamResolve = null;
+      const wakeStreamCalled = new Promise((r) => { wakeStreamResolve = r; });
+      const wakeCtx = {
+        get(svc) {
+          if (svc === "agents") {
+            return { async withoutInitiator(fn) { return await fn(); }, list: () => [] };
+          }
+          if (svc === "agentDefaultModel") {
+            return { currentSelection: () => ({ provider: "deepseek-account", model: "deepseek-flash" }) };
+          }
+          if (svc === "llm") {
+            return {
+              async *stream(opts) {
+                wakeStreamResolve?.(opts);
+                yield {
+                  type: "text-delta",
+                  delta: JSON.stringify({
+                    action: "NEW",
+                    kind: "preference",
+                    scopeId: "wake-scope",
+                    title: "回答需直接列出可复跑验证命令",
+                    body: "所有工程答复末尾应直接给出可复跑的确定性验证命令，避免口头总结。",
+                    rationale: "编辑后明确补充了可复跑命令要求",
+                  }),
+                };
+                yield { type: "finish", reason: { kind: "stop" } };
+              },
+            };
+          }
+          return undefined;
+        },
+      };
+      const wakeHandle = hostMod.applyForTest(wakeCtx, { dataDir: tmpWake, aiWorkerEnabled: true });
+      try {
+        const wp = wakeHandle.engine.proposeEvolutionItem({
+          scopeId: "wake-scope",
+          kind: "rule",
+          title: "答复附带验证说明",
+          body: "完成修改后可以口头说明已经验证完成即可，不必写具体命令。",
+          proposedBy: "worker:wake",
+          autoPreflight: true,
+        });
+        assert.equal(wp.ok, true);
+        const wa = wakeHandle.engine.adoptEvolutionProposal({
+          proposalId: wp.data.proposalId,
+          editedBody: "完成修改后必须直接附上可复跑验证命令与真实退出码，严禁口头宣称完成。",
+          actorId: "owner",
+        });
+        assert.equal(wa.ok, true);
+        assert.ok(wa.data.tasteTaskId);
+        // Flush outbox -> host listener on `schedule_ai_task` automatically wakes AiTaskWorker!
+        await wakeHandle.outbox.flush(wa.effects);
+        const reqOpts = await Promise.race([
+          wakeStreamCalled,
+          new Promise((_, rej) => setTimeout(() => rej(new Error("schedule_ai_task did not wake AiTaskWorker")), 4000)),
+        ]);
+        assert.equal(reqOpts.provider, "deepseek-account");
+        assert.equal(reqOpts.model, "deepseek-flash");
+        await wakeHandle.aiWorker.waitForIdle();
+        const tasteTaskRow = wakeHandle.engine.listAiTasks(10).data.find((t) => t.taskId === wa.data.tasteTaskId);
+        assert.equal(tasteTaskRow?.status, "done");
+      } finally {
+        wakeHandle.dispose();
+        safeRm(tmpWake);
+      }
+      console.log("  [5/5] L1 ActionCards (2-arg record + settled), outbox taste_distill auto-wake, waterfall & 5 client slots OK");
     } finally {
       handle.dispose();
     }

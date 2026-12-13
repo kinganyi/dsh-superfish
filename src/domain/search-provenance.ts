@@ -187,11 +187,23 @@ export function buildMatchPlan(query: string, maxBytes: number = MAX_QUERY_BYTES
   const boundedForSql = uniqueTokens.slice(0, MAX_FTS_MATCH_TERMS);
   const joiner = isShort ? " AND " : " OR ";
   const matchExpr = boundedForSql.map(quoteFtsToken).join(joiner);
+
+  // Align coverage denominator with the exact terms actually sent into SQLite FTS5
+  // so long queries (> MAX_FTS_MATCH_TERMS tokens) never suffer recall drop.
+  const sqlTerms: string[] = [];
+  const seenSqlTerm = new Set<string>();
+  for (const term of ftsTerms(boundedForSql)) {
+    if (!seenSqlTerm.has(term)) {
+      seenSqlTerm.add(term);
+      sqlTerms.push(term);
+    }
+  }
+  const effectiveCoverageTerms = sqlTerms.length > 0 ? sqlTerms : coverageTerms;
   const minMatches = isShort
-    ? coverageTerms.length
+    ? effectiveCoverageTerms.length
     : Math.min(
-        coverageTerms.length,
-        Math.max(COVERAGE_MIN_MATCHES, Math.ceil(COVERAGE_THRESHOLD * coverageTerms.length)),
+        effectiveCoverageTerms.length,
+        Math.max(COVERAGE_MIN_MATCHES, Math.ceil(COVERAGE_THRESHOLD * effectiveCoverageTerms.length)),
       );
 
   return {
@@ -199,7 +211,7 @@ export function buildMatchPlan(query: string, maxBytes: number = MAX_QUERY_BYTES
     empty: false,
     isShort,
     matchExpr,
-    coverageTerms,
+    coverageTerms: effectiveCoverageTerms,
     minMatches,
   };
 }
@@ -252,6 +264,8 @@ export interface FederatedSearchResponse {
     readonly corpus: number;
     readonly liveSession: number;
   };
+  /** Non-fatal degradation warnings (e.g., optional corpus FTS unavailable). */
+  readonly warnings?: readonly string[];
 }
 
 export type ProvenanceNodeKind =
@@ -263,7 +277,8 @@ export type ProvenanceNodeKind =
   | "function"
   | "session"
   | "project"
-  | "bot";
+  | "bot"
+  | "admission";
 
 export interface ProvenanceRef {
   readonly kind: ProvenanceNodeKind;

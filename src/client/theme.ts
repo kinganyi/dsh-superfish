@@ -5,7 +5,7 @@
  *  - Role-based token naming (`--sf-surface`, `--sf-ink`, never `--white`).
  *  - WCAG >= 4.5:1 verified text contrast in both Light and Dark themes.
  *  - Auto-tracks DSH `document.body[data-ds-dark-theme]` + OS `prefers-color-scheme`.
- *  - Zero CSS `color-mix()` (deterministic TS hex mixing for full Electron compatibility).
+ *  - Zero dynamic CSS color-mixing functions (deterministic TS hex palettes for full Electron compatibility).
  *  - Zero global `:root` pollution: all custom properties live on `.sf-root` inline styles.
  */
 import type { CSSProperties } from "react";
@@ -96,6 +96,13 @@ export const DARK_TOKENS: ThemeTokens = Object.freeze({
 export function detectDshDarkMode(): boolean {
   if (typeof document === "undefined") return false;
   if (document.body?.hasAttribute("data-ds-dark-theme")) return true;
+  const docEl = document.documentElement;
+  const themeSource = docEl?.getAttribute("data-ds-theme-source");
+  if (themeSource === "light") return false;
+  if (themeSource === "dark") return true;
+  const colorScheme = docEl?.style?.colorScheme;
+  if (colorScheme === "light") return false;
+  if (colorScheme === "dark") return true;
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
     return window.matchMedia("(prefers-color-scheme: dark)").matches;
   }
@@ -282,7 +289,7 @@ export const SCOPED_PANEL_CSS = `
   font-weight: 600;
   box-shadow: var(--sf-shadow-sm);
 }
-/* Custom <SfSelect> dropdown replacing ugly browser native <select> */
+/* Custom <SfSelect> dropdown replacing browser native dropdowns */
 .sf-select-trigger {
   appearance: none;
   font: inherit;
@@ -314,13 +321,9 @@ export const SCOPED_PANEL_CSS = `
   cursor: not-allowed;
 }
 .sf-select-menu {
-  position: absolute;
-  top: calc(100% + 4px);
-  left: 0;
-  min-width: 100%;
   max-height: 260px;
   overflow-y: auto;
-  z-index: 60;
+  z-index: 90;
   background: var(--sf-surface);
   border: 1px solid var(--sf-border-strong);
   border-radius: 10px;
@@ -428,7 +431,7 @@ export const SCOPED_PANEL_CSS = `
   font-family: var(--sf-font-mono);
   font-size: 12px;
 }
-.sf-input, .sf-select, .sf-textarea {
+.sf-input, .sf-textarea {
   font: inherit;
   font-size: 13px;
   min-width: 0;
@@ -440,7 +443,7 @@ export const SCOPED_PANEL_CSS = `
   outline: none;
   transition: border-color 120ms ease, box-shadow 120ms ease;
 }
-.sf-input:focus, .sf-select:focus, .sf-textarea:focus {
+.sf-input:focus, .sf-textarea:focus {
   border-color: var(--sf-accent);
   box-shadow: 0 0 0 2px var(--sf-accent-soft);
 }
@@ -459,6 +462,17 @@ export const SCOPED_PANEL_CSS = `
 }
 @media (max-width: 920px) {
   .sf-split {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.sf-steering-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(300px, 0.85fr);
+  gap: 12px;
+  align-items: start;
+}
+@media (max-width: 1080px) {
+  .sf-steering-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }

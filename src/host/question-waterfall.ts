@@ -1,23 +1,30 @@
 /**
  * DSH 0.3.0-alpha.1 Tiered Question Interception & Steering Router (`src/host/question-waterfall.ts`).
  *
- * Matches exact DSH `UserQuestionService` contract (`packages/interaction/user-questions/src/index.ts`):
+ * Matches exact DSH 0.3.0-alpha.1 `UserQuestionService` & `AgentRegistry` contracts:
  *  - Listens on `user-questions/request` with `{ prepend: true, global: true }`.
  *  - Hard Security Carve-out: `intent.kind === 'approval'` or `'plan-review'` ALWAYS passes directly to `next()`.
- *  - Execution BOT Interception:
- *      When an execution session inside a project stream (with an assigned Team Leader BOT and
- *      `leaderQuestionIntercept === true`) calls `ask_user_question`:
- *      1. Creates an `sf_question_tickets` row (`routed_to_leader`) & posts to Project Steering Group.
- *      2. Physically suspends the execution BOT's tool Promise (zero further execution until answered!).
- *      3. Notifies the Team Leader BOT (if live via `ctx.agents`).
- *      4. Team Leader either answers directly via `answerTicket(...)` (resolving Promise immediately with
- *         zero human interruption) OR escalates via `escalateTicket(..., target: "human")` so it pins as
- *         a blocking Human Required card inside the Project Steering Group!
- *  - Also supports DSH `timed` continued-question settlement via `ctx.userQuestions.answer(agent, callId, answer)`.
+ *  - Precise Leader Routing: resolves `leaderSessionUid` -> `leaderHostSessionId` via
+ *    `engine.getHostSessionIdByUid`, looks up via `ctx.agents.get(leaderHostSessionId)` / `ctx.agents.list()`,
+ *    and NEVER steers an unrelated online session when leader is missing or offline.
+ *  - Valid DSH `UserMessage`: every `agent.steer(...)` payload includes a unique `id: "msg_sf_..."`,
+ *    `role: "user"`, `source: { kind: "user" }`, and `content: [{ type: "text", text }]`.
+ *  - Zero Pending Memory Leaks:
+ *      1. Subscribes to `agent/disposed` and `session/disposed` to abort & clean up matching pending tickets.
+ *      2. Enforces configurable `pendingTimeoutMs` (default 30 min, `.unref?.()`) that escalates
+ *         to `awaiting_human` (or marks `timed_out`) and releases memory references.
  */
+import { randomUUID } from "node:crypto";
 import type { EngineForRuntime } from "../domain/engine.ts";
-import type { QuestionAnswerItem, QuestionItemSpec } from "../domain/projects.ts";
+import type { AttributionEnvelope } from "../domain/executors-policy.ts";
+import {
+  validateAndNormalizeAnswers,
+  type QuestionAnswerItem,
+  type QuestionItemSpec,
+} from "../domain/projects.ts";
 import { safeService, type HostContextLike } from "./host-ctx.ts";
+
+export const DEFAULT_PENDING_QUESTION_TIMEOUT_MS = 30 * 60 * 1000;
 
 export interface DshQuestionItemLike {
   readonly id: string;
@@ -30,6 +37,7 @@ export interface DshQuestionItemLike {
 
 export interface DshAgentLike {
   readonly id?: string;
+  readonly sessionId?: string;
   readonly session?: { readonly id?: string; readonly header?: { readonly origin?: string } };
   steer?(message: unknown): void;
 }
@@ -51,6 +59,8 @@ export interface AskUserQuestionAnswerPayload {
 
 interface AgentsRegistryLike {
   get?(id: string): DshAgentLike | undefined;
+  list?(): readonly DshAgentLike[];
+  /** @deprecated Legacy test mock fallback only; real DSH 0.3.0 uses `get()` / `list()`. */
   values?(): Iterable<DshAgentLike>;
 }
 
@@ -60,6 +70,7 @@ interface UserQuestionsServiceLike {
 
 interface PendingSuspension {
   readonly ticketId: string;
+  readonly sourceHostSessionId: string;
   readonly agent?: DshAgentLike;
   readonly callId?: string;
   readonly resolve: (value: AskUserQuestionAnswerPayload) => void;
@@ -67,44 +78,76 @@ interface PendingSuspension {
   readonly cleanup: () => void;
 }
 
-function normalizeAnswers(
-  questions: readonly QuestionItemSpec[],
-  provided: readonly QuestionAnswerItem[],
-): readonly QuestionAnswerItem[] {
-  const byId = new Map(provided.map((a) => [a.id, a]));
-  return questions.map((q) => {
-    const found = byId.get(q.id);
-    if (found) {
-      return {
-        id: q.id,
-        selected: [...found.selected],
-        ...(found.custom !== undefined ? { custom: found.custom } : {}),
-      };
+function findExactAgentByHostId(
+  agents: AgentsRegistryLike | null,
+  hostSessionId: string,
+): DshAgentLike | undefined {
+  if (!agents || !hostSessionId) return undefined;
+  if (typeof agents.get === "function") {
+    const direct = agents.get(hostSessionId);
+    if (direct) return direct;
+  }
+  const iterable: Iterable<DshAgentLike> =
+    typeof agents.list === "function"
+      ? agents.list()
+      : typeof agents.values === "function"
+        ? agents.values()
+        : [];
+  for (const ag of iterable) {
+    if (ag.id === hostSessionId || ag.session?.id === hostSessionId || ag.sessionId === hostSessionId) {
+      return ag;
     }
-    const fallback = provided[0];
-    return {
-      id: q.id,
-      selected: fallback ? [...fallback.selected] : [],
-      ...(fallback?.custom !== undefined ? { custom: fallback.custom } : { custom: "已确认继续" }),
-    };
-  });
+  }
+  return undefined;
+}
+
+function extractDisposedHostSessionId(payload: unknown): string | null {
+  if (typeof payload === "string" && payload.length > 0) return payload;
+  if (!payload || typeof payload !== "object") return null;
+  const rec = payload as {
+    readonly id?: unknown;
+    readonly sessionId?: unknown;
+    readonly agent?: DshAgentLike;
+    readonly session?: { readonly id?: unknown; readonly sessionId?: unknown };
+  };
+  if (rec.agent) {
+    return rec.agent.id ?? rec.agent.session?.id ?? rec.agent.sessionId ?? null;
+  }
+  if (typeof rec.id === "string" && rec.id.length > 0) return rec.id;
+  if (typeof rec.sessionId === "string" && rec.sessionId.length > 0) return rec.sessionId;
+  if (rec.session && typeof rec.session.id === "string" && rec.session.id.length > 0) return rec.session.id;
+  if (rec.session && typeof rec.session.sessionId === "string" && rec.session.sessionId.length > 0) {
+    return rec.session.sessionId;
+  }
+  return null;
 }
 
 export class QuestionRouterController {
   private readonly engine: EngineForRuntime;
   private readonly ctx: HostContextLike;
+  private readonly pendingTimeoutMs: number;
   private readonly pending = new Map<string, PendingSuspension>();
-  private disposeListener: (() => void) | null = null;
+  private readonly disposers: Array<() => void> = [];
 
-  constructor(deps: { readonly ctx: HostContextLike; readonly engine: EngineForRuntime }) {
+  constructor(deps: {
+    readonly ctx: HostContextLike;
+    readonly engine: EngineForRuntime;
+    readonly pendingTimeoutMs?: number;
+  }) {
     this.ctx = deps.ctx;
     this.engine = deps.engine;
+    this.pendingTimeoutMs =
+      typeof deps.pendingTimeoutMs === "number"
+      && Number.isFinite(deps.pendingTimeoutMs)
+      && deps.pendingTimeoutMs > 0
+        ? deps.pendingTimeoutMs
+        : DEFAULT_PENDING_QUESTION_TIMEOUT_MS;
   }
 
   attach(): () => void {
     if (typeof this.ctx.on !== "function") return () => {};
 
-    this.disposeListener = this.ctx.on(
+    const offRequest = this.ctx.on(
       "user-questions/request",
       async (request: unknown, next: unknown) => {
         const proceed = typeof next === "function" ? (next as () => Promise<unknown>) : async () => undefined;
@@ -121,7 +164,7 @@ export class QuestionRouterController {
           }
 
           // ── Path A: Tiered Team Leader Interception for Subordinate Execution BOTs ──
-          const hostSessionId = req.agent?.session?.id ?? req.agent?.id ?? req.sessionId ?? "";
+          const hostSessionId = req.agent?.id ?? req.agent?.session?.id ?? req.agent?.sessionId ?? req.sessionId ?? "";
           if (dshQuestions && dshQuestions.length > 0 && hostSessionId) {
             const routed = this.tryRouteToStreamLeader(req, hostSessionId, dshQuestions);
             if (routed) {
@@ -180,8 +223,47 @@ export class QuestionRouterController {
       },
       { prepend: true, global: true } as Record<string, unknown>,
     );
+    if (typeof offRequest === "function") this.disposers.push(offRequest);
+
+    const handleDisposed = (payload: unknown): void => {
+      const disposedId = extractDisposedHostSessionId(payload);
+      if (!disposedId) return;
+      this.abortPendingForSession(disposedId);
+    };
+
+    const offAgentDisposed = this.ctx.on("agent/disposed", handleDisposed);
+    if (typeof offAgentDisposed === "function") this.disposers.push(offAgentDisposed);
+
+    const offSessionDisposed = this.ctx.on("session/disposed", handleDisposed);
+    if (typeof offSessionDisposed === "function") this.disposers.push(offSessionDisposed);
 
     return () => this.dispose();
+  }
+
+  private abortPendingForSession(hostSessionId: string): void {
+    for (const [ticketId, susp] of [...this.pending.entries()]) {
+      if (susp.sourceHostSessionId !== hostSessionId) continue;
+      this.pending.delete(ticketId);
+      susp.cleanup();
+      this.engine.resolveQuestionTicket({
+        ticketId,
+        status: "aborted",
+        handledByKind: "worker",
+        handledById: "question-waterfall",
+        attribution: {
+          actorKind: "worker",
+          actorId: "question-waterfall",
+          onBehalfOf: null,
+          recordedBy: "runtime:question-waterfall",
+          delegationRef: null,
+        },
+      });
+      const err = new Error(`Execution BOT session "${hostSessionId}" disposed while question was pending`) as Error & {
+        code?: string;
+      };
+      err.code = "ASK_ABORTED";
+      susp.reject(err);
+    }
   }
 
   private tryRouteToStreamLeader(
@@ -239,14 +321,69 @@ export class QuestionRouterController {
     this.notifyLeaderIfLive(ticket.ticketId, stream.leaderSessionUid, stream.leaderBotName ?? "团队负责人", specs);
 
     return new Promise<AskUserQuestionAnswerPayload>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let settled = false;
+
+      const clearResources = (): void => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        req.signal?.removeEventListener("abort", onAbort);
+      };
+
       const onAbort = (): void => {
+        if (settled) return;
+        settled = true;
         this.pending.delete(ticket.ticketId);
+        clearResources();
         this.engine.resolveQuestionTicket({
           ticketId: ticket.ticketId,
           status: "aborted",
+          handledByKind: "worker",
+          handledById: "question-waterfall",
+          attribution: {
+            actorKind: "worker",
+            actorId: "question-waterfall",
+            onBehalfOf: null,
+            recordedBy: "runtime:question-waterfall",
+            delegationRef: null,
+          },
         });
         const err = new Error("Execution BOT question was aborted before settlement") as Error & { code?: string };
         err.code = "ASK_ABORTED";
+        reject(err);
+      };
+
+      const onTimeout = (): void => {
+        if (settled) return;
+        settled = true;
+        this.pending.delete(ticket.ticketId);
+        clearResources();
+        const escalated = this.engine.escalateQuestionTicket({
+          ticketId: ticket.ticketId,
+          target: "human",
+          leaderContext: `等待团队负责人答复已超时（${Math.round(this.pendingTimeoutMs / 1000)}s），已自动升级为人类必答并释放挂起状态。`,
+          actorKind: "worker",
+          actorId: "question-waterfall",
+        });
+        if (!escalated.ok) {
+          this.engine.resolveQuestionTicket({
+            ticketId: ticket.ticketId,
+            status: "timed_out",
+            handledByKind: "worker",
+            handledById: "question-waterfall",
+            attribution: {
+              actorKind: "worker",
+              actorId: "question-waterfall",
+              onBehalfOf: null,
+              recordedBy: "runtime:question-waterfall",
+              delegationRef: null,
+            },
+          });
+        }
+        const err = new Error("Execution BOT question timed out waiting for leader") as Error & { code?: string };
+        err.code = "ASK_TIMED_OUT";
         reject(err);
       };
 
@@ -256,15 +393,25 @@ export class QuestionRouterController {
       }
       req.signal?.addEventListener("abort", onAbort, { once: true });
 
+      timer = setTimeout(onTimeout, this.pendingTimeoutMs);
+      (timer as { unref?: () => void }).unref?.();
+
       this.pending.set(ticket.ticketId, {
         ticketId: ticket.ticketId,
+        sourceHostSessionId: hostSessionId,
         agent: req.agent,
         callId: req.wait?.callId,
-        resolve,
-        reject,
-        cleanup: () => {
-          req.signal?.removeEventListener("abort", onAbort);
+        resolve: (value) => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
         },
+        reject: (reason) => {
+          if (settled) return;
+          settled = true;
+          reject(reason);
+        },
+        cleanup: clearResources,
       });
     });
   }
@@ -275,26 +422,30 @@ export class QuestionRouterController {
     leaderName: string,
     questions: readonly QuestionItemSpec[],
   ): void {
+    // Strictly require an explicit leaderSessionUid resolved to a concrete hostSessionId.
+    // NEVER broadcast/steer arbitrary online sessions when leaderSessionUid is null/unmapped!
+    if (!leaderSessionUid || leaderSessionUid.trim().length === 0) return;
+
     try {
+      const leaderHostSessionId = this.engine.getHostSessionIdByUid(leaderSessionUid);
+      if (!leaderHostSessionId) return;
+
       const agents = safeService<AgentsRegistryLike>(this.ctx, "agents");
-      if (!agents || typeof agents.values !== "function") return;
+      const targetAgent = findExactAgentByHostId(agents, leaderHostSessionId);
+      if (!targetAgent || typeof targetAgent.steer !== "function") return;
+
       const summary = questions.map((q) => `- [${q.id}] ${q.question}`).join("\n");
-      for (const agent of agents.values()) {
-        if (!leaderSessionUid || agent.session?.id === leaderSessionUid) {
-          if (typeof agent.steer === "function") {
-            agent.steer({
-              role: "user",
-              content: [
-                {
-                  type: "text",
-                  text: `[SuperFish 提问路由 · ${leaderName}] 下级执行会话发来提问（单号 ${ticketId}），执行已暂停等待答复：\n${summary}\n若您可直接裁决，请调用 superfish_answer_question；若需人类拍板，请调用 superfish_escalate_question(target="human")。`,
-                },
-              ],
-            });
-            break;
-          }
-        }
-      }
+      targetAgent.steer({
+        id: `msg_sf_${randomUUID()}`,
+        role: "user",
+        source: { kind: "user" },
+        content: [
+          {
+            type: "text",
+            text: `[SuperFish 提问路由 · ${leaderName}] 下级执行会话发来提问（单号 ${ticketId}），执行已暂停等待答复：\n${summary}\n若您可直接裁决，请调用 superfish_answer_question；若需人类拍板，请调用 superfish_escalate_question(target="human")。`,
+          },
+        ],
+      });
     } catch {
       // Fail-open: ticket is already persisted in DB & Steering Group sidebar even if live steer isn't available
     }
@@ -309,17 +460,35 @@ export class QuestionRouterController {
     readonly answers: readonly QuestionAnswerItem[];
     readonly actorKind: "human" | "bot" | "worker" | "panel";
     readonly actorId: string;
+    readonly recordedBy?: string;
+    readonly onBehalfOf?: string | null;
+    readonly delegationRef?: string | null;
+    readonly attribution?: Partial<AttributionEnvelope>;
   }): { readonly ok: true; readonly unblockedLive: boolean } | { readonly ok: false; readonly code: string; readonly message: string } {
     const existing = this.engine.getQuestionTicket(params.ticketId);
     if (!existing.ok) return { ok: false, code: existing.code, message: existing.message };
 
-    const normalized = normalizeAnswers(existing.data.questions, params.answers);
+    const validated = validateAndNormalizeAnswers(existing.data.questions, params.answers);
+    if (!validated.ok) {
+      return { ok: false, code: validated.code, message: validated.message };
+    }
+    const normalized = validated.answers;
+    const attribution: Partial<AttributionEnvelope> = {
+      actorKind: params.actorKind,
+      actorId: params.actorId,
+      ...(params.onBehalfOf !== undefined ? { onBehalfOf: params.onBehalfOf } : {}),
+      ...(params.recordedBy ? { recordedBy: params.recordedBy } : {}),
+      ...(params.delegationRef !== undefined ? { delegationRef: params.delegationRef } : {}),
+      ...(params.attribution ?? {}),
+    };
+
     const resolved = this.engine.resolveQuestionTicket({
       ticketId: params.ticketId,
       status: "answered",
       answers: normalized,
       handledByKind: params.actorKind,
       handledById: params.actorId,
+      attribution,
     });
     if (!resolved.ok) return { ok: false, code: resolved.code, message: resolved.message };
 
@@ -337,13 +506,10 @@ export class QuestionRouterController {
       try {
         const uq = safeService<UserQuestionsServiceLike>(this.ctx, "userQuestions");
         const agents = safeService<AgentsRegistryLike>(this.ctx, "agents");
-        if (uq?.answer && agents?.values) {
-          for (const ag of agents.values()) {
-            if (ag.session?.id === existing.data.sourceHostSessionId) {
-              const accepted = uq.answer(ag, existing.data.dshCallId, payload);
-              return { ok: true, unblockedLive: accepted };
-            }
-          }
+        const targetAgent = findExactAgentByHostId(agents, existing.data.sourceHostSessionId);
+        if (uq?.answer && targetAgent) {
+          const accepted = uq.answer(targetAgent, existing.data.dshCallId, payload);
+          return { ok: true, unblockedLive: accepted };
         }
       } catch {
         // Ignore if session already closed
@@ -358,16 +524,21 @@ export class QuestionRouterController {
   }
 
   dispose(): void {
-    if (this.disposeListener) {
-      try { this.disposeListener(); } catch { /* ignore */ }
-      this.disposeListener = null;
+    for (const off of this.disposers.reverse()) {
+      try {
+        off();
+      } catch {
+        /* ignore */
+      }
     }
-    for (const [id, susp] of this.pending.entries()) {
+    this.disposers.length = 0;
+
+    for (const [id, susp] of [...this.pending.entries()]) {
+      this.pending.delete(id);
       susp.cleanup();
       const err = new Error("SuperFish unloaded while question was pending") as Error & { code?: string };
       err.code = "ASK_ABORTED";
       susp.reject(err);
-      this.pending.delete(id);
     }
   }
 }
@@ -375,6 +546,7 @@ export class QuestionRouterController {
 export function installQuestionWaterfall(deps: {
   readonly ctx: HostContextLike;
   readonly engine: EngineForRuntime;
+  readonly pendingTimeoutMs?: number;
 }): QuestionRouterController {
   const controller = new QuestionRouterController(deps);
   controller.attach();

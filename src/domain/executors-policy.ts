@@ -47,6 +47,66 @@ export interface PolicyView {
   readonly reason: string | null;
 }
 
+export type ActorKind = "human" | "principal" | "citizen" | "bot" | "worker" | "plugin" | "panel";
+
+export interface AttributionEnvelope {
+  readonly actorKind: ActorKind;
+  readonly actorId: string;
+  readonly onBehalfOf: string | null;
+  readonly recordedBy: string;
+  readonly delegationRef: string | null;
+}
+
+export interface AttributionValidationResult {
+  readonly ok: boolean;
+  readonly reason?: string;
+  readonly missingSlots?: readonly string[];
+}
+
+/**
+ * Validates the 4-slot attribution contract (`actor`, `onBehalfOf`, `recordedBy`, `delegationRef`).
+ * When `requireAllFourSlots` is true (e.g., high-risk/human-gated approvals or delegated overrides),
+ * every slot must be non-empty.
+ */
+export function validateAttributionEnvelope(
+  envelope: Partial<AttributionEnvelope> | null | undefined,
+  options: { readonly requireAllFourSlots?: boolean } = {},
+): AttributionValidationResult {
+  if (!envelope) {
+    return {
+      ok: false,
+      reason: "缺少四格归属留痕信封（actor / onBehalfOf / recordedBy / delegationRef）",
+      missingSlots: ["actorId", "onBehalfOf", "recordedBy", "delegationRef"],
+    };
+  }
+  const missing: string[] = [];
+  const actorId = typeof envelope.actorId === "string" ? envelope.actorId.trim() : "";
+  const recordedBy = typeof envelope.recordedBy === "string" ? envelope.recordedBy.trim() : "";
+  const onBehalfOf = typeof envelope.onBehalfOf === "string" ? envelope.onBehalfOf.trim() : "";
+  const delegationRef = typeof envelope.delegationRef === "string" ? envelope.delegationRef.trim() : "";
+
+  if (!actorId) missing.push("actorId");
+  if (!recordedBy) missing.push("recordedBy");
+  if (options.requireAllFourSlots) {
+    if (!onBehalfOf) missing.push("onBehalfOf");
+    if (!delegationRef) missing.push("delegationRef");
+  }
+  if (envelope.actorKind && envelope.actorKind !== "human" && /^human:/i.test(actorId)) {
+    return {
+      ok: false,
+      reason: "检测到非人类主体伪造 human: 前缀身份，按安全策略拒绝",
+    };
+  }
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      reason: `四格归属留痕缺失必填字段：${missing.join(", ")}`,
+      missingSlots: missing,
+    };
+  }
+  return { ok: true };
+}
+
 export interface AuditRowView {
   readonly auditId: string;
   readonly ts: string;
@@ -59,6 +119,9 @@ export interface AuditRowView {
   readonly reason: string;
   readonly traceId: string;
   readonly eventId: string | null;
+  readonly onBehalfOf?: string | null;
+  readonly recordedBy?: string;
+  readonly delegationRef?: string | null;
 }
 
 export interface AiBudgetView {
@@ -106,13 +169,19 @@ export interface BackupManifestView {
 }
 
 export const HUMAN_GATED_CAPABILITIES = new Set<string>([
+  "function.publish",
+  "function.criteria.approve",
+  "bot.avoid.freeze",
+  "bot.writer.takeover",
+  "policy.manage",
   "executor.outbound",
   "channel.send",
   "publish.external",
   "memory.forget",
+  "destructive.intent.execute",
 ]);
 
-const MUTATING_OR_EXEC_RE = /\.(write|exec|dispatch|outbound|send|delete|forget|publish|admin)$/i;
+const MUTATING_OR_EXEC_RE = /\.(write|exec|dispatch|outbound|send|delete|forget|publish|admin|freeze|takeover|manage)$/i;
 const SHELL_META_RE = /[;&|`$><\r\n]/;
 
 export function validateExecutorCommand(kind: ExecutorKind, command: string): {
@@ -141,7 +210,7 @@ export function validateExecutorCommand(kind: ExecutorKind, command: string): {
 
 export interface SixLayerPolicyInput {
   /** Verified actor category from transport/host layer (NEVER parsed from actorId prefix!). */
-  readonly actorKind: "human" | "principal" | "citizen" | "bot" | "worker" | "plugin" | "panel";
+  readonly actorKind: ActorKind;
   readonly actorId: string;
   readonly capability: string;
   readonly scopeKind: PolicyView["scopeKind"];
@@ -150,6 +219,10 @@ export interface SixLayerPolicyInput {
   /** True ONLY when backed by an approved human gate record or direct verified owner confirmation. */
   readonly humanApprovalVerified?: boolean;
   readonly nowIso?: string;
+  /** Optional evaluation context checked against `PolicyView.constraints` when present. */
+  readonly targetPath?: string | null;
+  readonly scopeDepth?: number;
+  readonly reason?: string;
 }
 
 export interface SixLayerPolicyVerdict {
@@ -170,6 +243,68 @@ function isPolicyActive(p: PolicyView, nowIso: string): boolean {
   if (p.revokedAt !== null) return false;
   if (p.expiresAt !== null && p.expiresAt <= nowIso) return false;
   return true;
+}
+
+function normalizeConstraintPath(value: string): string {
+  return value.replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "").toLowerCase();
+}
+
+/**
+ * Evaluates structured `PolicyView.constraints` on an allow policy:
+ *  - `requireReason: true` -> `input.reason` must be non-empty.
+ *  - `maxScopeDepth: number` -> `input.scopeDepth` (or slash-depth of `targetPath`) must be `<= maxScopeDepth`.
+ *  - `allowedPaths: string[]` -> `input.targetPath` must be provided and match at least one prefix.
+ */
+function evaluatePolicyConstraints(
+  constraints: Record<string, unknown> | null | undefined,
+  input: SixLayerPolicyInput,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  if (!constraints || typeof constraints !== "object") return { ok: true };
+
+  if (constraints.requireReason === true) {
+    if (typeof input.reason !== "string" || input.reason.trim().length === 0) {
+      return { ok: false, reason: "策略约束 requireReason=true，必须提供非空操作原因" };
+    }
+  }
+
+  if (typeof constraints.maxScopeDepth === "number" && Number.isFinite(constraints.maxScopeDepth)) {
+    const maxDepth = Math.max(0, Math.floor(constraints.maxScopeDepth));
+    const observedDepth =
+      typeof input.scopeDepth === "number" && Number.isFinite(input.scopeDepth)
+        ? Math.max(0, Math.floor(input.scopeDepth))
+        : typeof input.targetPath === "string" && input.targetPath.trim().length > 0
+          ? normalizeConstraintPath(input.targetPath).split("/").filter(Boolean).length
+          : 0;
+    if (observedDepth > maxDepth) {
+      return {
+        ok: false,
+        reason: `路径/作用域深度 ${observedDepth} 超过策略约束上限 maxScopeDepth=${maxDepth}`,
+      };
+    }
+  }
+
+  if (Array.isArray(constraints.allowedPaths) && constraints.allowedPaths.length > 0) {
+    const allowedPrefixes = constraints.allowedPaths
+      .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      .map((v) => normalizeConstraintPath(v.trim()));
+    if (allowedPrefixes.length > 0) {
+      const target = typeof input.targetPath === "string" ? normalizeConstraintPath(input.targetPath.trim()) : "";
+      if (!target) {
+        return { ok: false, reason: "策略约束 allowedPaths 要求提供目标路径" };
+      }
+      const matched = allowedPrefixes.some(
+        (prefix) => prefix === "*" || target === prefix || target.startsWith(`${prefix}/`),
+      );
+      if (!matched) {
+        return {
+          ok: false,
+          reason: `目标路径「${input.targetPath}」不在策略约束 allowedPaths 允许范围内`,
+        };
+      }
+    }
+  }
+
+  return { ok: true };
 }
 
 function matchesPolicy(p: PolicyView, input: SixLayerPolicyInput): boolean {
@@ -262,8 +397,8 @@ export function evaluateSixLayerPolicy(
     };
   }
 
-  const allowMatch = active.find((p) => p.effect === "allow" && matchesPolicy(p, input));
-  if (!allowMatch) {
+  const allowCandidates = active.filter((p) => p.effect === "allow" && matchesPolicy(p, input));
+  if (allowCandidates.length === 0) {
     return {
       allowed: false,
       layer: "L3_grant_match",
@@ -273,11 +408,28 @@ export function evaluateSixLayerPolicy(
     };
   }
 
+  let firstConstraintFailure: { readonly policyId: string; readonly reason: string } | null = null;
+  for (const candidate of allowCandidates) {
+    const check = evaluatePolicyConstraints(candidate.constraints, input);
+    if (check.ok) {
+      return {
+        allowed: true,
+        layer: "L6_allowed_audited",
+        reason: candidate.reason || `已命中策略授权 ${candidate.policyId}`,
+        matchedPolicyId: candidate.policyId,
+        requiresHumanGate: false,
+      };
+    }
+    if (!firstConstraintFailure) {
+      firstConstraintFailure = { policyId: candidate.policyId, reason: check.reason };
+    }
+  }
+
   return {
-    allowed: true,
-    layer: "L6_allowed_audited",
-    reason: allowMatch.reason || `已命中策略授权 ${allowMatch.policyId}`,
-    matchedPolicyId: allowMatch.policyId,
+    allowed: false,
+    layer: "L3_grant_match",
+    reason: `授权策略 ${firstConstraintFailure!.policyId} 约束未满足：${firstConstraintFailure!.reason}`,
+    matchedPolicyId: firstConstraintFailure!.policyId,
     requiresHumanGate: false,
   };
 }

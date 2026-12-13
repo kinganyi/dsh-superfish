@@ -116,8 +116,26 @@ export interface ParsedMarkdownDoc {
   readonly wikilinks: ReadonlyArray<{ readonly lineNo: number; readonly targetRaw: string; readonly targetNorm: string }>;
 }
 
+function unquoteYamlScalar(raw: string): string {
+  const val = raw.trim();
+  if (val.startsWith('"') && val.endsWith('"') && val.length >= 2) {
+    try {
+      const parsed = JSON.parse(val);
+      if (typeof parsed === "string") return parsed;
+    } catch {
+      // fall through
+    }
+    return val.slice(1, -1);
+  }
+  if (val.startsWith("'") && val.endsWith("'") && val.length >= 2) {
+    return val.slice(1, -1).replace(/''/g, "'");
+  }
+  return val;
+}
+
 /**
- * Extracts title, simple YAML frontmatter, and `[[wikilink]]` references with line numbers.
+ * Extracts title, YAML frontmatter (including multiline lists/blocks), and `[[wikilink]]` references
+ * with line numbers (skipping fenced code blocks and inline code spans).
  */
 export function parseVaultMarkdown(relPath: string, body: string): ParsedMarkdownDoc {
   const frontmatter: Record<string, unknown> = {};
@@ -125,34 +143,111 @@ export function parseVaultMarkdown(relPath: string, body: string): ParsedMarkdow
   const lines = body.replace(/\r\n/g, "\n").split("\n");
 
   if (lines[0]?.trim() === "---") {
+    let closingIdx = -1;
     for (let i = 1; i < lines.length; i += 1) {
-      if (lines[i]?.trim() === "---") {
-        contentStartLine = i + 2;
+      const t = lines[i]?.trim();
+      if (t === "---" || t === "...") {
+        closingIdx = i;
         break;
       }
-      const m = lines[i]?.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
-      if (m) {
-        let val = m[2]!.trim();
-        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
-          val = val.slice(1, -1);
+    }
+    if (closingIdx > 0) {
+      contentStartLine = closingIdx + 2;
+      let activeKey: string | null = null;
+      let activeMode: "list" | "block" | null = null;
+      let blockBuf: string[] = [];
+
+      const flushBlock = (): void => {
+        if (activeKey && activeMode === "block") {
+          frontmatter[activeKey] = blockBuf.join("\n").trim();
         }
-        frontmatter[m[1]!] = val;
+        activeKey = null;
+        activeMode = null;
+        blockBuf = [];
+      };
+
+      for (let i = 1; i < closingIdx; i += 1) {
+        const rawLine = lines[i] ?? "";
+        if (activeKey && activeMode === "list") {
+          const itemMatch = rawLine.match(/^\s+-\s+(.*)$/);
+          if (itemMatch) {
+            const arr = Array.isArray(frontmatter[activeKey]) ? (frontmatter[activeKey] as string[]) : [];
+            arr.push(unquoteYamlScalar(itemMatch[1]!));
+            frontmatter[activeKey] = arr;
+            continue;
+          }
+          if (rawLine.trim().length === 0) continue;
+          flushBlock();
+        } else if (activeKey && activeMode === "block") {
+          if (/^\s+/.test(rawLine) || rawLine.trim().length === 0) {
+            blockBuf.push(rawLine.replace(/^\s{2}/, ""));
+            continue;
+          }
+          flushBlock();
+        }
+
+        const m = rawLine.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
+        if (!m) continue;
+        const key = m[1]!;
+        const rest = m[2]!.trim();
+        if (rest === "" || rest === "|" || rest === ">" || rest === "|-" || rest === ">-") {
+          activeKey = key;
+          if (rest === "") {
+            activeMode = "list";
+            frontmatter[key] = [];
+          } else {
+            activeMode = "block";
+            blockBuf = [];
+          }
+        } else if (rest.startsWith("[") && rest.endsWith("]")) {
+          try {
+            const parsed = JSON.parse(rest);
+            frontmatter[key] = Array.isArray(parsed) ? parsed.map(String) : unquoteYamlScalar(rest);
+          } catch {
+            frontmatter[key] = rest
+              .slice(1, -1)
+              .split(",")
+              .map((s) => unquoteYamlScalar(s))
+              .filter(Boolean);
+          }
+        } else {
+          frontmatter[key] = unquoteYamlScalar(rest);
+        }
       }
+      flushBlock();
     }
   }
 
   let headingTitle = "";
   const wikilinks: Array<{ readonly lineNo: number; readonly targetRaw: string; readonly targetNorm: string }> = [];
+  let inFence = false;
+  let fenceMarker = "";
 
   for (let i = contentStartLine - 1; i < lines.length; i += 1) {
     const line = lines[i] ?? "";
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1]![0]!;
+      if (!inFence) {
+        inFence = true;
+        fenceMarker = marker;
+      } else if (marker === fenceMarker) {
+        inFence = false;
+        fenceMarker = "";
+      }
+      continue;
+    }
+    if (inFence) continue;
+
     if (!headingTitle) {
       const h = line.match(/^#\s+(.+)$/);
       if (h) headingTitle = h[1]!.trim();
     }
+    // Strip inline code spans before scanning for wikilinks
+    const strippedLine = line.replace(/`+[^`]*`+/g, "");
     const re = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/g;
     let match: RegExpExecArray | null;
-    while ((match = re.exec(line)) !== null) {
+    while ((match = re.exec(strippedLine)) !== null) {
       const raw = match[1]!.trim();
       if (raw && !/^https?:\/\//i.test(raw)) {
         wikilinks.push({
@@ -164,7 +259,7 @@ export function parseVaultMarkdown(relPath: string, body: string): ParsedMarkdow
     }
   }
 
-  const fileStem = relPath.split("/").pop()?.replace(/\.md$/i, "") ?? relPath;
+  const fileStem = relPath.split(/[/\\]/).pop()?.replace(/\.md$/i, "") ?? relPath;
   const title =
     (typeof frontmatter.title === "string" && frontmatter.title.trim())
     || headingTitle
@@ -197,10 +292,11 @@ export function buildKvCacheSafePrompt(params: {
   ].filter(Boolean);
 
   if (params.functions.length > 0) {
+    const sortedFunctions = [...params.functions].sort((a, b) => a.slug.localeCompare(b.slug));
     staticLines.push(
       "",
       "## 已挂载上线职能",
-      ...params.functions.map((f) => `- **${f.name}** (\`skill:${f.slug}\`): ${f.summary}`),
+      ...sortedFunctions.map((f) => `- **${f.name}** (\`skill:${f.slug}\`): ${f.summary}`),
     );
   }
 

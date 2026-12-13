@@ -32,9 +32,8 @@ export function readerOf(root) {
   };
 }
 
-export function classBodyOf(text, container) {
-  const decl = new RegExp(`(?:^|\\n)(?:export\\s+)?(?:abstract\\s+)?class\\s+${container}\\b`);
-  const m = decl.exec(text);
+function bracedBlockAfter(text, headerRe) {
+  const m = headerRe.exec(text);
   if (!m) return null;
   const start = text.indexOf("{", m.index + m[0].length);
   if (start < 0) return null;
@@ -50,6 +49,27 @@ export function classBodyOf(text, container) {
   return null;
 }
 
+export function classBodyOf(text, container) {
+  return bracedBlockAfter(
+    text,
+    new RegExp(`(?:^|\\n)(?:export\\s+)?(?:abstract\\s+)?class\\s+${container}\\b`),
+  );
+}
+
+export function interfaceBodyOf(text, container) {
+  return bracedBlockAfter(
+    text,
+    new RegExp(`(?:^|\\n)(?:export\\s+)?interface\\s+${container}\\b`),
+  );
+}
+
+export function functionBlockOf(text, fnName) {
+  return bracedBlockAfter(
+    text,
+    new RegExp(`(?:^|\\n)(?:export\\s+)?(?:async\\s+)?function\\s+${fnName}\\s*(?:<[^>]*>)?\\s*\\([^)]*\\)`),
+  );
+}
+
 export function serviceSiteOf(text, name) {
   return new RegExp(`super\\(\\s*[A-Za-z_$][\\w$]*\\s*,\\s*['"]${name}['"]\\s*[,)]`).test(text);
 }
@@ -61,12 +81,34 @@ export function memberPattern(member) {
 export function preciseMatch(entry, text) {
   const names = Array.isArray(entry.aliases) && entry.aliases.length > 0 ? entry.aliases : [entry.member];
   if (entry.kind === "service") return names.some((n) => serviceSiteOf(text, n));
-  const scoped = classBodyOf(text, entry.container);
-  if (!scoped) return false;
-  return names.some((n) => memberPattern(n).test(scoped.body));
+  if (entry.kind === "class-member") {
+    const scoped = classBodyOf(text, entry.container);
+    if (!scoped) return false;
+    const hasMember = names.some((n) => memberPattern(n).test(scoped.body));
+    if (!hasMember) return false;
+    if (typeof entry.signaturePattern === "string" && entry.signaturePattern.length > 0) {
+      return new RegExp(entry.signaturePattern, "m").test(scoped.body);
+    }
+    return true;
+  }
+  if (entry.kind === "function-contract") {
+    const fn = functionBlockOf(text, entry.member);
+    if (!fn) return false;
+    const patterns = Array.isArray(entry.bodyPatterns) ? entry.bodyPatterns : [];
+    return patterns.every((p) => new RegExp(p, "m").test(fn.body));
+  }
+  if (entry.kind === "interface-member") {
+    const scoped = interfaceBodyOf(text, entry.container);
+    if (!scoped) return false;
+    return new RegExp(entry.pattern, "m").test(scoped.body);
+  }
+  if (entry.kind === "source-pattern") {
+    return new RegExp(entry.pattern, "m").test(text);
+  }
+  return false;
 }
 
-export function mutate(entry, text) {
+export function mutateCases(entry, text) {
   const names = Array.isArray(entry.aliases) && entry.aliases.length > 0 ? entry.aliases : [entry.member];
   if (entry.kind === "service") {
     let replaced = 0;
@@ -80,19 +122,94 @@ export function mutate(entry, text) {
         },
       );
     }
-    return { text: out, replaced };
+    return [{ label: `${entry.id}#service`, text: out, replaced }];
   }
-  const scoped = classBodyOf(text, entry.container);
-  if (!scoped) return { text, replaced: 0 };
-  let body = scoped.body;
-  let replaced = 0;
-  for (const n of names) {
-    body = body.replace(new RegExp(`(^|[^A-Za-z0-9_$])${n}(\\s*[<(])`, "g"), (_all, head, tail) => {
-      replaced += 1;
-      return `${head}${SENTINEL}${tail}`;
+  if (entry.kind === "class-member") {
+    const scoped = classBodyOf(text, entry.container);
+    if (!scoped) return [{ label: `${entry.id}#member`, text, replaced: 0 }];
+    const cases = [];
+    let body = scoped.body;
+    let replaced = 0;
+    for (const n of names) {
+      body = body.replace(new RegExp(`(^|[^A-Za-z0-9_$])${n}(\\s*[<(])`, "g"), (_all, head, tail) => {
+        replaced += 1;
+        return `${head}${SENTINEL}${tail}`;
+      });
+    }
+    cases.push({
+      label: `${entry.id}#member`,
+      text: text.slice(0, scoped.start) + body + text.slice(scoped.end),
+      replaced,
     });
+    if (typeof entry.signaturePattern === "string" && entry.signaturePattern.length > 0) {
+      let sigReplaced = 0;
+      const sigBody = scoped.body.replace(new RegExp(entry.signaturePattern, "gm"), () => {
+        sigReplaced += 1;
+        return `${entry.member}(/* ${SENTINEL} */)`;
+      });
+      cases.push({
+        label: `${entry.id}#signature`,
+        text: text.slice(0, scoped.start) + sigBody + text.slice(scoped.end),
+        replaced: sigReplaced,
+      });
+    }
+    return cases;
   }
-  return { text: text.slice(0, scoped.start) + body + text.slice(scoped.end), replaced };
+  if (entry.kind === "function-contract") {
+    const fn = functionBlockOf(text, entry.member);
+    if (!fn) return [{ label: `${entry.id}#fn`, text, replaced: 0 }];
+    const cases = [];
+    let fnNameReplaced = 0;
+    const renamedText = text.replace(
+      new RegExp(`((?:export\\s+)?(?:async\\s+)?function\\s+)${entry.member}(\\s*[<(])`, "g"),
+      (_all, head, tail) => {
+        fnNameReplaced += 1;
+        return `${head}${SENTINEL}${tail}`;
+      },
+    );
+    cases.push({ label: `${entry.id}#fnName`, text: renamedText, replaced: fnNameReplaced });
+    const patterns = Array.isArray(entry.bodyPatterns) ? entry.bodyPatterns : [];
+    for (let idx = 0; idx < patterns.length; idx += 1) {
+      let pReplaced = 0;
+      const bodyMutated = fn.body.replace(new RegExp(patterns[idx], "gm"), () => {
+        pReplaced += 1;
+        return SENTINEL;
+      });
+      cases.push({
+        label: `${entry.id}#bodyPattern[${idx}]`,
+        text: text.slice(0, fn.start) + bodyMutated + text.slice(fn.end),
+        replaced: pReplaced,
+      });
+    }
+    return cases;
+  }
+  if (entry.kind === "interface-member") {
+    const scoped = interfaceBodyOf(text, entry.container);
+    if (!scoped) return [{ label: `${entry.id}#field`, text, replaced: 0 }];
+    let replaced = 0;
+    const body = scoped.body.replace(new RegExp(entry.pattern, "gm"), () => {
+      replaced += 1;
+      return `readonly ${SENTINEL}: unknown`;
+    });
+    return [{
+      label: `${entry.id}#field`,
+      text: text.slice(0, scoped.start) + body + text.slice(scoped.end),
+      replaced,
+    }];
+  }
+  if (entry.kind === "source-pattern") {
+    let replaced = 0;
+    const out = text.replace(new RegExp(entry.pattern, "gm"), () => {
+      replaced += 1;
+      return SENTINEL;
+    });
+    return [{ label: `${entry.id}#pattern`, text: out, replaced }];
+  }
+  return [{ label: `${entry.id}#unknown`, text, replaced: 0 }];
+}
+
+export function mutate(entry, text) {
+  return mutateCases(entry, text)[0];
 }
 
 export function evaluate(entry, read) {
@@ -103,6 +220,9 @@ export function evaluate(entry, read) {
   }
   if (entry.kind === "class-member" && classBodyOf(text, entry.container) === null) {
     return { ...base, state: "unknown", detail: `Container class ${entry.container} not found` };
+  }
+  if (entry.kind === "interface-member" && interfaceBodyOf(text, entry.container) === null) {
+    return { ...base, state: "unknown", detail: `Container interface ${entry.container} not found` };
   }
   if (preciseMatch(entry, text)) {
     return { ...base, state: "ok", detail: `${entry.id} verified` };
@@ -135,21 +255,26 @@ function runSelfTest(contract, root) {
     failures.push("unknown-must-fail check did not return exitCode=1");
   }
 
-  // 3. Every single entry mutated must turn missing
+  // 3. Every single entry (and every signature/bodyPattern sub-mutation) must turn missing
+  let totalMutationsCaught = 0;
   for (const entry of contract.entries) {
     const raw = read(entry.evidenceFile);
     if (!raw) {
       failures.push(`cannot read ${entry.evidenceFile} for mutation`);
       continue;
     }
-    const mutated = mutate(entry, raw);
-    if (mutated.replaced < 1) {
-      failures.push(`mutation replaced 0 sites for ${entry.id}`);
-      continue;
-    }
-    const res = evaluate(entry, (f) => (f === entry.evidenceFile ? mutated.text : read(f)));
-    if (res.state !== "missing") {
-      failures.push(`mutation did not fail ${entry.id}: got ${res.state}`);
+    const cases = mutateCases(entry, raw);
+    for (const mutated of cases) {
+      if (mutated.replaced < 1) {
+        failures.push(`mutation replaced 0 sites for ${mutated.label}`);
+        continue;
+      }
+      const res = evaluate(entry, (f) => (f === entry.evidenceFile ? mutated.text : read(f)));
+      if (res.state !== "missing") {
+        failures.push(`mutation did not fail ${mutated.label}: got ${res.state}`);
+      } else {
+        totalMutationsCaught += 1;
+      }
     }
   }
 
@@ -161,7 +286,7 @@ function runSelfTest(contract, root) {
     JSON.stringify({
       selfTest: "PASS",
       entriesVerified: contract.entries.length,
-      mutationsCaught: contract.entries.length,
+      mutationsCaught: totalMutationsCaught,
       unknownFailClosed: true,
     }),
   );

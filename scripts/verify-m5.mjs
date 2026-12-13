@@ -146,7 +146,25 @@ async function main() {
       const audits = engine.listAudits(50);
       assert.equal(audits.ok, true);
       assert.ok(audits.data.length >= 6);
-      console.log("  [1/4] Strict 6-layer policy engine (anti-spoof L1, L2 deny, L3 grant, L4 tier, L5 Human Gate, L6 audit) OK");
+      // Verify v2.3 4-slot attribution columns stored in sf_audit
+      const attrPolicy = engine.evaluatePolicy({
+        actorKind: "human",
+        actorId: "owner",
+        capability: "project.read",
+        scopeKind: "global",
+        scopeId: "*",
+        attribution: {
+          onBehalfOf: "human:anyi",
+          recordedBy: "verify:m5",
+          delegationRef: "dlg_m5_audit",
+        },
+      });
+      assert.equal(attrPolicy.ok, true);
+      const latestAudit = engine.listAudits(1).data[0];
+      assert.equal(latestAudit.onBehalfOf, "human:anyi");
+      assert.equal(latestAudit.recordedBy, "verify:m5");
+      assert.equal(latestAudit.delegationRef, "dlg_m5_audit");
+      console.log("  [1/4] Strict 6-layer policy engine (anti-spoof L1, L2 deny, L3 grant, L4 tier, L5 Human Gate, L6 audit + 4-slot) OK");
 
       // ── Test 2: ExternalExecutorRunner Command Safety, Live Probe & Layer 5/6 Outbound Gate
       const badCmd = engine.upsertExecutor(
@@ -205,7 +223,59 @@ async function main() {
         dryRun: true,
       });
       assert.equal(dispApproved.ok, true);
-      console.log("  [2/4] ExternalExecutorRunner safe validation, live CLI probe & Layer 5/6 outbound approval handshake OK");
+
+      // Verify buildSanitizedEnv + live child dispatch strips ELECTRON_RUN_AS_NODE, DSH_*, and secret keys
+      const cleanEnv = hostMod.buildSanitizedEnv({
+        PATH: process.env.PATH ?? "",
+        ELECTRON_RUN_AS_NODE: "1",
+        DSH_SESSION_ID: "ses_secret",
+        OPENAI_API_KEY: "sk-leak-test",
+        MY_BEARER_TOKEN: "tok-leak",
+        DB_PASSWORD: "pw-leak",
+        SAFE_CUSTOM_VAR: "keep-me",
+      });
+      assert.equal("ELECTRON_RUN_AS_NODE" in cleanEnv, false, "ELECTRON_RUN_AS_NODE must be stripped");
+      assert.equal("DSH_SESSION_ID" in cleanEnv, false, "DSH_* must be stripped");
+      assert.equal("OPENAI_API_KEY" in cleanEnv, false, "API_KEY must be stripped");
+      assert.equal("MY_BEARER_TOKEN" in cleanEnv, false, "TOKEN must be stripped");
+      assert.equal("DB_PASSWORD" in cleanEnv, false, "PASSWORD must be stripped");
+      assert.equal(cleanEnv.SAFE_CUSTOM_VAR, "keep-me");
+
+      const prevApiKey = process.env.SUPERFISH_TEST_SECRET_KEY;
+      const prevElectron = process.env.ELECTRON_RUN_AS_NODE;
+      process.env.SUPERFISH_TEST_SECRET_KEY = "must-not-leak-to-child";
+      process.env.ELECTRON_RUN_AS_NODE = "1";
+      try {
+        const envCheckExec = engine.upsertExecutor(
+          {
+            kind: "cli_custom",
+            name: "Node Env Scrub Check",
+            command: "node",
+            args: ["-e", "process.stdout.write(JSON.stringify({e:process.env.ELECTRON_RUN_AS_NODE??null,s:process.env.SUPERFISH_TEST_SECRET_KEY??null}))"],
+            cwdPolicy: "project_root",
+            capabilityTier: "local",
+            enabled: true,
+          },
+          "owner",
+        );
+        assert.equal(envCheckExec.ok, true);
+        const liveDispatch = await executorRunner.dispatch({
+          executorId: envCheckExec.data.executorId,
+          actorKind: "human",
+          actorId: "owner",
+          dryRun: false,
+        });
+        assert.equal(liveDispatch.ok, true, `live dispatch failed: ${liveDispatch.message}`);
+        const childEnvSeen = JSON.parse(liveDispatch.stdout.trim());
+        assert.equal(childEnvSeen.e, null, "Spawned child must NOT inherit ELECTRON_RUN_AS_NODE");
+        assert.equal(childEnvSeen.s, null, "Spawned child must NOT inherit *_SECRET_KEY");
+      } finally {
+        if (prevApiKey === undefined) delete process.env.SUPERFISH_TEST_SECRET_KEY;
+        else process.env.SUPERFISH_TEST_SECRET_KEY = prevApiKey;
+        if (prevElectron === undefined) delete process.env.ELECTRON_RUN_AS_NODE;
+        else process.env.ELECTRON_RUN_AS_NODE = prevElectron;
+      }
+      console.log("  [2/4] ExternalExecutorRunner validation, live CLI probe, env scrubbing & Layer 5/6 outbound gate OK");
 
       // ── Test 3: Flagship Main-Brain Preset (`超级肥鱼` + `super-agent-pm` + avoid_frozen respect)
       const preset1 = engine.applyFlagshipPreset("owner");
@@ -225,6 +295,47 @@ async function main() {
       console.log("  [3/4] Flagship Main-Brain Preset (超级肥鱼 + super-agent-pm 4 steps + avoid_frozen safety) OK");
 
       // ── Test 4: 3-DB Online Hot Backup (`sqlite.backup`) & Live M5 HTTP Endpoints
+      // 4a. Non-owner Peer MUST be rejected with 403 OWNER_REQUIRED on high-risk routes!
+      const callDirectWithPeer = async (method, url, body, peer) => {
+        let statusCode = 0;
+        let raw = "";
+        const req = { method, url, ...(body !== undefined ? { body } : {}) };
+        const res = {
+          writeHead(code) { statusCode = code; },
+          end(chunk) { raw = String(chunk ?? ""); },
+        };
+        await panelHandler(req, res, peer);
+        return { statusCode, json: JSON.parse(raw) };
+      };
+      const guestPeer = { id: "peer-guest", principal: { kind: "guest", id: "guest:1" } };
+      for (const [m, path, payload] of [
+        ["GET", "/superfish/api/overview", undefined],
+        ["GET", "/superfish/api/projects", undefined],
+        ["GET", "/superfish/api/memories", undefined],
+        ["POST", "/superfish/api/backup/run", { actor: "human:owner" }],
+        ["POST", "/superfish/api/settings/prefs", { quietMode: true }],
+        ["POST", "/superfish/api/settings/budget", { scope: "global", limitUnits: 10 }],
+        ["POST", "/superfish/api/policies", { subjectKind: "bot", subjectId: "b1", capability: "x", scopeKind: "global", scopeId: "*", effect: "allow" }],
+      ]) {
+        const denied = await callDirectWithPeer(m, path, payload, guestPeer);
+        assert.equal(denied.statusCode, 403, `Non-owner peer MUST get 403 on ${m} ${path}`);
+        assert.equal(denied.json.ok, false);
+        assert.equal(denied.json.error?.code, "OWNER_REQUIRED");
+      }
+      // `/health` stays accessible even for non-owner peer
+      const guestHealth = await callDirectWithPeer("GET", "/superfish/api/health", undefined, guestPeer);
+      assert.equal(guestHealth.statusCode, 200, "GET /health must remain accessible");
+      // Verified owner peer succeeds & writes 4-slot attribution (`recordedBy: "panel:http"`)
+      const ownerPeer = { id: "peer-owner", principal: { kind: "owner", id: "owner" } };
+      const ownerPolRes = await callDirectWithPeer(
+        "POST",
+        "/superfish/api/policies",
+        { subjectKind: "bot", subjectId: "bot_peer_check", capability: "project.read", scopeKind: "global", scopeId: "*", effect: "allow", reason: "peer-owner-grant" },
+        ownerPeer,
+      );
+      assert.equal(ownerPolRes.statusCode, 201);
+      assert.equal(ownerPolRes.json.ok, true);
+
       server = createServer((req, res) => {
         void panelHandler(req, res);
       });

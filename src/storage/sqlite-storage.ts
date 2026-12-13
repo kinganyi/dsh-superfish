@@ -40,7 +40,7 @@ import { M2BotsFunctionsStore } from "./m2-bots-functions-store.ts";
 import { M3MemoryVaultStore } from "./m3-memory-vault-store.ts";
 import { M4DecisionEvolutionStore } from "./m4-decision-evolution-store.ts";
 import { M5ExecutorsPolicyStore } from "./m5-executors-policy-store.ts";
-import { ensureMigrations, verifyMigrations } from "./migrator.ts";
+import { ensureMigrations, hasPendingMigrations, verifyMigrations } from "./migrator.ts";
 import { inImmediateTx, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
 import { VersionedFileStore } from "./versioned-file-store.ts";
 
@@ -98,8 +98,36 @@ export class SqliteStorage implements StoragePort {
       memoryDb = openSqlite(join(dataDir, "memory.sqlite"));
       ensureMigrations(memoryDb, "memory");
 
-      corpusDb = openSqlite(join(dataDir, "corpus.sqlite"));
-      ensureMigrations(corpusDb, "corpus");
+      const corpusPath = join(dataDir, "corpus.sqlite");
+      if (existsSync(corpusPath)) {
+        const probeCorpus = openSqlite(corpusPath, { readOnly: true });
+        let needsMigrate = false;
+        try {
+          needsMigrate = hasPendingMigrations(probeCorpus, "corpus");
+        } catch {
+          needsMigrate = true;
+        }
+        if (needsMigrate) {
+          probeCorpus.close();
+          const rwCorpus = openSqlite(corpusPath);
+          try {
+            ensureMigrations(rwCorpus, "corpus");
+          } finally {
+            rwCorpus.close();
+          }
+          corpusDb = openSqlite(corpusPath, { readOnly: true });
+        } else {
+          corpusDb = probeCorpus;
+        }
+      } else {
+        const rwCorpus = openSqlite(corpusPath);
+        try {
+          ensureMigrations(rwCorpus, "corpus");
+        } finally {
+          rwCorpus.close();
+        }
+        corpusDb = openSqlite(corpusPath, { readOnly: true });
+      }
 
       return new SqliteStorage(dataDir, controlDb, memoryDb, corpusDb, dirLock);
     } catch (err) {
@@ -124,7 +152,7 @@ export class SqliteStorage implements StoragePort {
     return {
       control: verifyMigrations(this.controlDb, "control"),
       memory: verifyMigrations(this.memoryDb, "memory"),
-      corpus: verifyMigrations(this.corpusDb, "corpus"),
+      corpus: verifyMigrations(this.corpusDb, "corpus", { readOnly: true }),
     };
   }
 
@@ -224,6 +252,14 @@ export class SqliteStorage implements StoragePort {
     return existsSync(join(this.dataDir, "etl-receipt.json"));
   }
 
+  runControlTx<T>(fn: () => T): T {
+    return inImmediateTx(this.controlDb, fn);
+  }
+
+  runMemoryTx<T>(fn: () => T): T {
+    return inImmediateTx(this.memoryDb, fn);
+  }
+
   appendEvent(params: AppendEventParams): { readonly seq: number; readonly eventId: string; readonly hash: string } {
     if (!params.refs || params.refs.length === 0) {
       throw new Error("appendEvent: refs must contain at least 1 reference");
@@ -236,18 +272,26 @@ export class SqliteStorage implements StoragePort {
       const eventId = nextId("event");
       const ts = nowIso();
       const sanitizedPayload = redactSecrets(params.payload);
-      const traceObj = { trace_id: params.traceId };
+      const sanitizedTrace = redactSecrets({ trace_id: params.traceId });
+      const sanitizedRefs = redactSecrets(params.refs);
+
+      const payloadJson = canonicalJson(sanitizedPayload);
+      const traceJson = canonicalJson(sanitizedTrace);
+      const refsJson = canonicalJson(sanitizedRefs);
+      const actorJson = canonicalJson(params.actor);
+      const subjectJson = canonicalJson(params.subject);
+
       const hash = computeEventHash({
         event_id: eventId,
         ts,
         type: params.type,
-        actor: params.actor,
-        subject: params.subject,
-        payload: sanitizedPayload,
+        actor: JSON.parse(actorJson),
+        subject: JSON.parse(subjectJson),
+        payload: JSON.parse(payloadJson),
         cause_event_id: params.causeEventId ?? null,
-        refs: params.refs,
+        refs: JSON.parse(refsJson),
         schema: EVENT_SCHEMA,
-        trace: traceObj,
+        trace: JSON.parse(traceJson),
         prev_hash: prevHash,
       });
 
@@ -260,22 +304,22 @@ export class SqliteStorage implements StoragePort {
           eventId,
           ts,
           params.type,
-          canonicalJson(sanitizedPayload),
+          payloadJson,
           params.causeEventId ?? null,
-          canonicalJson(params.refs),
+          refsJson,
           EVENT_SCHEMA,
-          canonicalJson(traceObj),
+          traceJson,
           prevHash,
           hash,
-          canonicalJson(params.actor),
-          canonicalJson(params.subject),
+          actorJson,
+          subjectJson,
         );
 
       const seq = Number(res.lastInsertRowid);
       const refStmt = this.controlDb.prepare(
         "INSERT OR IGNORE INTO sf_event_refs (event_seq, ref_kind, ref_id) VALUES (?, ?, ?)",
       );
-      for (const ref of params.refs) {
+      for (const ref of sanitizedRefs) {
         refStmt.run(seq, ref.kind, ref.id);
       }
       return { seq, eventId, hash };
@@ -284,10 +328,13 @@ export class SqliteStorage implements StoragePort {
 
   appendAudit(params: AppendAuditParams): { readonly auditId: string } {
     const auditId = nextId("audit");
+    const recordedBy = params.recordedBy && params.recordedBy.trim().length > 0 ? params.recordedBy.trim() : "dsh-superfish";
     this.controlDb
       .prepare(
-        `INSERT INTO sf_audit (audit_id, ts, actor_kind, actor_id, action, target_kind, target_id, decision, reason, trace_id, event_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO sf_audit
+         (audit_id, ts, actor_kind, actor_id, action, target_kind, target_id, decision, reason, trace_id, event_id,
+          on_behalf_of, recorded_by, delegation_ref)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         auditId,
@@ -301,6 +348,9 @@ export class SqliteStorage implements StoragePort {
         params.reason,
         params.traceId,
         params.eventId ?? null,
+        params.onBehalfOf ?? null,
+        recordedBy,
+        params.delegationRef ?? null,
       );
     return { auditId };
   }
@@ -360,6 +410,7 @@ export class SqliteStorage implements StoragePort {
   upsertSession(input: UpsertSessionInput): SessionView { return this.m1.upsertSession(input); }
   getSessionByUid(sessionUid: string): SessionView | null { return this.m1.getSessionByUid(sessionUid); }
   getSessionByHostId(host: string, hostSessionId: string): SessionView | null { return this.m1.getSessionByHostId(host, hostSessionId); }
+  getHostSessionIdByUid(sessionUid: string): string | null { return this.m1.getHostSessionIdByUid(sessionUid); }
   listSessions(filter?: { readonly projectId?: string | null; readonly unassignedOnly?: boolean }): readonly SessionView[] { return this.m1.listSessions(filter); }
   claimSessionToProject(sessionUid: string, projectId: string, streamId?: string | null): SessionView | null { return this.m1.claimSessionToProject(sessionUid, projectId, streamId); }
   switchSessionBot(sessionUid: string, botId: string): SessionView | null { return this.m1.switchSessionBot(sessionUid, botId); }
@@ -435,7 +486,9 @@ export class SqliteStorage implements StoragePort {
   recordConversationCaseTag(params: Parameters<M4DecisionEvolutionStore["recordConversationCaseTag"]>[0]) { return this.m4.recordConversationCaseTag(params); }
   enqueueAiTask(params: Parameters<M4DecisionEvolutionStore["enqueueAiTask"]>[0]) { return this.m4.enqueueAiTask(params); }
   listAiTasks(limit?: number) { return this.m4.listAiTasks(limit); }
-  leaseNextAiTask() { return this.m4.leaseNextAiTask(); }
+  leaseNextAiTask(options?: Parameters<M4DecisionEvolutionStore["leaseNextAiTask"]>[0]) {
+    return this.m4.leaseNextAiTask(options);
+  }
   completeAiTask(taskId: string, actualUnits: number, result: Record<string, unknown>) { return this.m4.completeAiTask(taskId, actualUnits, result); }
   parkAiTask(taskId: string, reasonCode: string, detail: Record<string, unknown>) { return this.m4.parkAiTask(taskId, reasonCode, detail); }
   recordUnmountFeedbackSignal(botId: string, functionId: string, actorId: string) { return this.m4.recordUnmountFeedbackSignal(botId, functionId, actorId); }

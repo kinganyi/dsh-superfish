@@ -5,6 +5,10 @@
 export interface HostContextLike {
   get?(name: string): unknown;
   effect?(fn: () => void | (() => void | Promise<void>), label?: string): (() => void) | void;
+  inject?(
+    deps: readonly string[],
+    callback: (subCtx: HostContextLike) => void | (() => void),
+  ): (() => void) | void;
   on?(event: string, listener: (...args: unknown[]) => unknown, options?: unknown): () => void;
   logger?: {
     info?(...args: unknown[]): void;
@@ -27,6 +31,7 @@ export const DIAGNOSTIC_SERVICES = [
   "webServer",
   "settings",
   "llm",
+  "agentDefaultModel",
 ] as const;
 
 export type DiagnosticServiceName = (typeof DIAGNOSTIC_SERVICES)[number];
