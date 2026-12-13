@@ -36,6 +36,8 @@ export interface HealthDto {
     readonly count: number;
     readonly reason: string | null;
   };
+  readonly corpusMissingOnBoot?: boolean;
+  readonly storageLocations?: StorageLocationsConfigDto;
 }
 
 export interface OverviewDto {
@@ -86,6 +88,9 @@ export interface DoctorDto {
   };
   readonly etlReceiptPresent: boolean;
   readonly notes: readonly string[];
+  readonly corpusFtsOk?: boolean;
+  readonly corpusDegradedCount?: number;
+  readonly storageReconcile?: StorageReconcileReportDto | null;
 }
 
 export interface HonestProgressDto {
@@ -588,12 +593,41 @@ export interface SearchResponseDto {
   };
 }
 
+export interface CorpusNeighborSegmentDto {
+  readonly id: number;
+  readonly role: string;
+  readonly loc: string;
+  readonly occurredAt: string;
+  readonly text: string;
+}
+
+export interface CorpusSegmentProvenanceMetaDto {
+  readonly host?: string;
+  readonly sessionId?: string;
+  readonly sessionUid?: string | null;
+  readonly title?: string | null;
+  readonly loc?: string;
+  readonly part?: number;
+  readonly occurredAt?: string;
+  readonly role?: string;
+  readonly pointer?: string;
+  readonly fullText?: string;
+  readonly summary?: string;
+  readonly contextBefore?: readonly CorpusNeighborSegmentDto[];
+  readonly contextAfter?: readonly CorpusNeighborSegmentDto[];
+  readonly projectId?: string | null;
+  readonly botId?: string | null;
+  readonly privacyTier?: string;
+  readonly authoritative?: boolean;
+}
+
 export interface ProvenanceRefDto {
   readonly kind: string;
   readonly id: string;
   readonly title: string;
   readonly excerpt: string;
   readonly timestamp?: string | null;
+  readonly meta?: Readonly<Record<string, unknown>>;
 }
 
 export interface ProvenanceEdgeDto {
@@ -839,15 +873,399 @@ export interface DeciderDto {
   readonly enabled: boolean;
 }
 
+export interface BackupCorpusVolumeSummaryDto {
+  readonly volumeId: string;
+  readonly fileName: string;
+  readonly sha256: string;
+  readonly status: string;
+}
+
 export interface BackupManifestDto {
   readonly backupId: string;
   readonly backupDir: string;
   readonly createdAt: string;
+  readonly mode?: "fast" | "full";
+  readonly includeCorpus?: boolean;
+  readonly skippedDatabases?: readonly string[];
+  readonly corpusDbPath?: string | null;
+  readonly corpusVolumesSummary?: readonly BackupCorpusVolumeSummaryDto[];
   readonly files: ReadonlyArray<{
     readonly name: string;
     readonly sizeBytes: number;
     readonly sha256: string;
   }>;
+}
+
+// ── v2.5 Corpus v3 & Managed Storage Location DTOs (Pure TS, zero Node imports) ──
+
+export type CorpusAdapterIdDto =
+  | "dsh"
+  | "workbuddy"
+  | "antigravity"
+  | "zcode"
+  | "codex"
+  | "claude"
+  | "cli_executor"
+  | "protocol_bot"
+  | "im_channel";
+
+export type CorpusChannelKindDto =
+  | "host_native"
+  | "cli_executor"
+  | "protocol_bot"
+  | "im_channel";
+
+export type CorpusPrivacyTierDto =
+  | "owner_private"
+  | "project_shared"
+  | "external_shared";
+
+export type CorpusVolumeStatusDto = "active" | "sealed" | "missing" | "corrupted";
+
+export type CorpusAdapterStateDto =
+  | "idle"
+  | "watching"
+  | "backfilling"
+  | "unavailable"
+  | "error";
+
+export type CorpusAccessActionDto =
+  | "search"
+  | "read"
+  | "triage_pull"
+  | "distill_pull"
+  | "inject"
+  | "provenance"
+  | "export";
+
+export type CorpusIngestTokenChannelKindDto =
+  | "protocol_bot"
+  | "im_channel"
+  | "cli_executor";
+
+export interface CorpusTieringConfigDto {
+  readonly hotRetentionDays: number;
+  readonly hotMaxBytes: number;
+  readonly toolSummaryRetentionDays: number;
+  readonly includeReasoning: boolean;
+}
+
+export interface CorpusVolumeDto {
+  readonly volumeId: string;
+  readonly label: string;
+  readonly fileName: string;
+  readonly absPath: string;
+  readonly status: CorpusVolumeStatusDto;
+  readonly minOccurredAt: string | null;
+  readonly maxOccurredAt: string | null;
+  readonly sessionCount: number;
+  readonly segmentCount: number;
+  readonly sizeBytes: number;
+  readonly sha256: string;
+  readonly sealedAt: string;
+  readonly checkedAt: string;
+}
+
+export interface BackfillProgressDto {
+  readonly running: boolean;
+  readonly totalFiles: number;
+  readonly processedFiles: number;
+  readonly totalSegmentsAdded: number;
+  readonly currentAdapter: CorpusAdapterIdDto | null;
+  readonly currentFile: string | null;
+  readonly startedAt: string | null;
+  readonly updatedAt: string | null;
+  readonly lastCompletedAt: string | null;
+  readonly lastError: string | null;
+}
+
+export interface CorpusAdapterStatusDto {
+  readonly adapterId: CorpusAdapterIdDto;
+  readonly displayName: string;
+  readonly channelKind: CorpusChannelKindDto;
+  readonly enabled: boolean;
+  readonly detectedPaths: readonly string[];
+  readonly status: CorpusAdapterStateDto;
+  readonly sessionsTracked: number;
+  readonly segmentsIngested: number;
+  readonly degradedCount: number;
+  readonly lastSyncAt: string | null;
+  readonly lastError: string | null;
+  readonly backfillProgress: BackfillProgressDto | null;
+}
+
+export interface CorpusStorageOverviewDto {
+  readonly corpusRoot: string;
+  readonly hotDbPath: string;
+  readonly hotDbBytes: number;
+  readonly hotMaxBytes: number;
+  readonly hotUsageRatio: number;
+  readonly dialogueSegments: number;
+  readonly toolSummarySegments: number;
+  readonly totalSessions: number;
+  readonly coldVolumes: readonly CorpusVolumeDto[];
+  readonly missingVolumesCount: number;
+  readonly degradedCount: number;
+  readonly tombstonesCount: number;
+  readonly tieringConfig: CorpusTieringConfigDto;
+  readonly adapters: readonly CorpusAdapterStatusDto[];
+  readonly backfill: BackfillProgressDto;
+}
+
+export interface CorpusAdapterPersistedStateDto {
+  readonly adapterId: string;
+  readonly displayName: string;
+  readonly channelKind: string;
+  readonly enabled: boolean;
+  readonly config: Record<string, unknown>;
+  readonly status: string;
+  readonly lastSyncAt: string | null;
+  readonly lastError: string;
+  readonly sessionsTracked: number;
+  readonly segmentsIngested: number;
+  readonly updatedAt: string;
+}
+
+export interface CorpusBackfillTriggerResultDto {
+  readonly triggered: boolean;
+  readonly skippedReason?: string | null;
+  readonly summary?: {
+    readonly startedAt: string;
+    readonly finishedAt: string;
+    readonly skippedReason: string | null;
+    readonly aborted: boolean;
+    readonly totalSegmentsAdded: number;
+    readonly totalDegraded: number;
+  };
+  readonly progress: BackfillProgressDto;
+}
+
+export interface FoldToolSummariesResultDto {
+  readonly cutoffIso: string;
+  readonly sessionsUpdated: number;
+  readonly segmentsDeleted: number;
+}
+
+export interface RollColdVolumeResultDto {
+  readonly rolled: boolean;
+  readonly reason: string;
+  readonly volume: CorpusVolumeDto | null;
+  readonly sessionsMoved: number;
+  readonly segmentsMoved: number;
+  readonly hotDeletedSegments: number;
+}
+
+export type UpdateCorpusTieringResultDto =
+  | CorpusTieringConfigDto
+  | { readonly action: "fold_tools"; readonly result: FoldToolSummariesResultDto }
+  | { readonly action: "roll_volume"; readonly result: RollColdVolumeResultDto };
+
+export interface CorpusIngestTokenDto {
+  readonly tokenId: string;
+  readonly name: string;
+  readonly botId: string | null;
+  readonly channelKind: CorpusIngestTokenChannelKindDto;
+  readonly allowedHosts: readonly string[];
+  readonly tokenPrefix: string;
+  readonly scopes: readonly string[];
+  readonly enabled: boolean;
+  readonly lastUsedAt: string | null;
+  readonly createdAt: string;
+  readonly revokedAt: string | null;
+}
+
+export interface CreatedCorpusIngestTokenDto extends CorpusIngestTokenDto {
+  readonly plainToken: string;
+}
+
+export interface CorpusAccessLogDto {
+  readonly accessId: string;
+  readonly actorKind: string;
+  readonly actorId: string;
+  readonly botId: string | null;
+  readonly sessionUid: string | null;
+  readonly action: CorpusAccessActionDto;
+  readonly targetKind: string;
+  readonly targetRef: string;
+  readonly privacyTier: CorpusPrivacyTierDto;
+  readonly decision: "allow" | "deny";
+  readonly reason: string;
+  readonly createdAt: string;
+}
+
+export interface DeleteCorpusSessionResultDto {
+  readonly host: string;
+  readonly sessionId: string;
+  readonly tombstoneId: string;
+  readonly deletedSegments: number;
+  readonly deletedSources: number;
+  readonly deletedSessions: number;
+}
+
+export type ManagedStorageKindDto = "corpus" | "vault";
+
+export interface StorageLocationsConfigDto {
+  readonly schema: "superfish/storage-locations@1";
+  readonly corpusRoot: string;
+  readonly vaultRoot: string;
+  readonly updatedAt: string;
+  readonly updatedBy: string;
+}
+
+export type RelocationPhaseDto =
+  | "idle"
+  | "preflight"
+  | "quiescing"
+  | "copying"
+  | "verifying"
+  | "switching"
+  | "cleanup"
+  | "done"
+  | "failed"
+  | "aborted";
+
+export type RelocationJobStatusDto = "running" | "done" | "failed" | "aborted";
+
+export interface RelocationJobDto {
+  readonly jobId: string;
+  readonly kind: ManagedStorageKindDto;
+  readonly sourcePath: string;
+  readonly targetPath: string;
+  readonly phase: RelocationPhaseDto;
+  readonly status: RelocationJobStatusDto;
+  readonly totalFiles: number;
+  readonly copiedFiles: number;
+  readonly verifiedFiles: number;
+  readonly totalBytes: number;
+  readonly copiedBytes: number;
+  readonly percent: number;
+  readonly currentFile: string | null;
+  readonly cleanupSource: boolean;
+  readonly startedAt: string;
+  readonly updatedAt: string;
+  readonly finishedAt: string | null;
+  readonly errorCode: string | null;
+  readonly errorMessage: string | null;
+  readonly warnings: readonly string[];
+}
+
+export interface StorageLocationsOverviewDto {
+  readonly locations: StorageLocationsConfigDto;
+  readonly activeJob: RelocationJobDto | null;
+  readonly history: readonly RelocationJobDto[];
+}
+
+export interface RelocationPreflightResultDto {
+  readonly ok: boolean;
+  readonly sourcePath: string;
+  readonly targetPath: string;
+  readonly targetExists: boolean;
+  readonly targetNonEmpty: boolean;
+  readonly totalFiles: number;
+  readonly totalBytes: number;
+  readonly requiredBytes: number;
+  readonly availableBytes: number;
+  readonly issues: readonly string[];
+}
+
+export interface StartStorageRelocationResultDto {
+  readonly jobId: string;
+  readonly job: RelocationJobDto;
+}
+
+export type DiskReconcileIssueCodeDto =
+  | "vault_file_missing"
+  | "vault_root_missing"
+  | "corpus_hot_missing"
+  | "corpus_volume_missing"
+  | "corpus_source_deleted"
+  | "corpus_blob_missing";
+
+export interface DiskReconcileIssueDto {
+  readonly issueId: string;
+  readonly kind: ManagedStorageKindDto;
+  readonly code: DiskReconcileIssueCodeDto;
+  readonly severity: "info" | "warn" | "error";
+  readonly targetId: string;
+  readonly relPath: string;
+  readonly absPath: string;
+  readonly detail: string;
+  readonly canRestoreFromSnapshot: boolean;
+  readonly detectedAt: string;
+}
+
+export interface StorageReconcileReportDto {
+  readonly checkedAt: string;
+  readonly corpusRoot: string;
+  readonly vaultRoot: string;
+  readonly corpusHotPresent: boolean;
+  readonly vaultRootPresent: boolean;
+  readonly vaultMissingDocsCount: number;
+  readonly corpusMissingVolumesCount: number;
+  readonly corpusDeletedSourcesCount: number;
+  readonly issues: readonly DiskReconcileIssueDto[];
+}
+
+export interface VaultMissingDocDto {
+  readonly docId: string;
+  readonly relPath: string;
+  readonly title: string;
+  readonly currentVersion: number;
+  readonly missingSince: string | null;
+  readonly hasSnapshot: boolean;
+  readonly lastCheckedAt: string | null;
+}
+
+export interface StorageReconcileOverviewDto {
+  readonly report: StorageReconcileReportDto;
+  readonly missingVaultDocs: readonly VaultMissingDocDto[];
+}
+
+export interface RestoreMissingVaultDocResultDto {
+  readonly ok: true;
+  readonly docId: string;
+  readonly relPath: string;
+  readonly absPath: string;
+  readonly restoredVersion: number;
+  readonly sizeBytes: number;
+  readonly rawSha256: string;
+  readonly restoredBy: string;
+  readonly restoredAt: string;
+}
+
+export interface ConfirmDeleteMissingVaultDocResultDto {
+  readonly ok: true;
+  readonly docId: string;
+  readonly rootFingerprint: string;
+  readonly relPath: string;
+  readonly reason: string;
+  readonly deletedBy: string;
+  readonly tombstonedAt: string;
+}
+
+export interface RebindMissingVaultRootResultDto {
+  readonly ok: true;
+  readonly rootFingerprint: string;
+  readonly newRootPath: string;
+  readonly status: "active";
+  readonly reboundBy: string;
+  readonly reboundAt: string;
+  readonly reconcileReport: StorageReconcileReportDto;
+}
+
+export interface PullAnalysisBatchRequestDto {
+  readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
+  readonly batchSize?: number;
+  readonly autoRun?: boolean;
+  readonly analystSessionUid?: string | null;
+  readonly order?: "newest" | "oldest";
+  readonly includeSubagents?: boolean;
+}
+
+export interface PullAnalysisBatchResponseDto {
+  readonly batch: AnalysisBatchDto;
+  readonly items: ReadonlyArray<Record<string, unknown>>;
+  readonly running?: boolean;
 }
 
 export interface SettingsOverviewDto {
@@ -914,3 +1332,225 @@ export async function fetchSuperfish<T>(
     };
   }
 }
+
+type SuperfishFetcher = <T>(path: string, init?: RequestInit) => Promise<FetchResult<T>>;
+
+function jsonPostInit(body: unknown, method: "POST" | "DELETE" = "POST"): RequestInit {
+  return {
+    method,
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  };
+}
+
+export interface SuperfishApiClient {
+  getCorpusOverview(): Promise<FetchResult<CorpusStorageOverviewDto>>;
+  triggerCorpusBackfill(
+    adapterIds?: readonly CorpusAdapterIdDto[],
+    options?: { readonly maxAgeDays?: number | null; readonly wait?: boolean },
+  ): Promise<FetchResult<CorpusBackfillTriggerResultDto>>;
+  updateCorpusAdapter(
+    adapterId: CorpusAdapterIdDto,
+    body: {
+      readonly enabled?: boolean;
+      readonly customPaths?: readonly string[];
+      readonly displayName?: string;
+      readonly channelKind?: CorpusChannelKindDto;
+      readonly config?: Record<string, unknown>;
+    },
+  ): Promise<FetchResult<CorpusAdapterPersistedStateDto>>;
+  updateCorpusTiering(
+    body:
+      | {
+          readonly action?: "save";
+          readonly hotRetentionDays?: number;
+          readonly hotMaxBytes?: number;
+          readonly toolSummaryRetentionDays?: number;
+          readonly includeReasoning?: boolean;
+          readonly actor?: string;
+        }
+      | {
+          readonly action: "fold_tools";
+          readonly toolSummaryRetentionDays?: number;
+          readonly actor?: string;
+        }
+      | {
+          readonly action: "roll_volume";
+          readonly force?: boolean;
+          readonly actor?: string;
+        },
+  ): Promise<FetchResult<UpdateCorpusTieringResultDto>>;
+  listCorpusTokens(): Promise<FetchResult<readonly CorpusIngestTokenDto[]>>;
+  createCorpusToken(body: {
+    readonly name: string;
+    readonly botId?: string | null;
+    readonly channelKind?: CorpusIngestTokenChannelKindDto;
+    readonly allowedHosts?: readonly string[];
+    readonly scopes?: readonly string[];
+    readonly actor?: string;
+  }): Promise<FetchResult<CreatedCorpusIngestTokenDto>>;
+  revokeCorpusToken(tokenId: string): Promise<FetchResult<CorpusIngestTokenDto>>;
+  listCorpusAccessLogs(
+    limit?: number,
+    filters?: {
+      readonly actorId?: string;
+      readonly botId?: string;
+      readonly action?: CorpusAccessActionDto;
+    },
+  ): Promise<FetchResult<readonly CorpusAccessLogDto[]>>;
+  deleteCorpusSession(
+    host: string,
+    sessionId: string,
+    reason?: string,
+  ): Promise<FetchResult<DeleteCorpusSessionResultDto>>;
+  getStorageLocations(): Promise<FetchResult<StorageLocationsOverviewDto>>;
+  preflightStorageRelocation(body: {
+    readonly kind: ManagedStorageKindDto;
+    readonly targetPath: string;
+  }): Promise<FetchResult<RelocationPreflightResultDto>>;
+  startStorageRelocation(body: {
+    readonly kind: ManagedStorageKindDto;
+    readonly targetPath: string;
+    readonly cleanupSource?: boolean;
+    readonly actor?: string;
+  }): Promise<FetchResult<StartStorageRelocationResultDto>>;
+  getStorageRelocationJob(jobId: string): Promise<FetchResult<RelocationJobDto>>;
+  reconcileStorage(): Promise<FetchResult<StorageReconcileOverviewDto>>;
+  restoreMissingVaultDoc(docId: string): Promise<FetchResult<RestoreMissingVaultDocResultDto>>;
+  confirmDeleteMissingVaultDoc(
+    docId: string,
+    reason?: string,
+  ): Promise<FetchResult<ConfirmDeleteMissingVaultDocResultDto>>;
+  rebindMissingVaultRoot(body: {
+    readonly rootFingerprint: string;
+    readonly newRootPath: string;
+    readonly actor?: string;
+  }): Promise<FetchResult<RebindMissingVaultRootResultDto>>;
+  pullAnalysisBatch(
+    body: PullAnalysisBatchRequestDto,
+  ): Promise<FetchResult<PullAnalysisBatchResponseDto>>;
+  runBackup(options?: {
+    readonly includeCorpus?: boolean;
+    readonly actor?: string;
+  }): Promise<FetchResult<BackupManifestDto>>;
+}
+
+export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): SuperfishApiClient {
+  return {
+    getCorpusOverview() {
+      return fetcher<CorpusStorageOverviewDto>("/corpus/overview");
+    },
+    triggerCorpusBackfill(adapterIds, options) {
+      return fetcher<CorpusBackfillTriggerResultDto>(
+        "/corpus/backfill/trigger",
+        jsonPostInit({
+          ...(adapterIds && adapterIds.length > 0 ? { adapterIds } : {}),
+          ...(options?.maxAgeDays !== undefined ? { maxAgeDays: options.maxAgeDays } : {}),
+          ...(options?.wait === true ? { wait: true } : {}),
+        }),
+      );
+    },
+    updateCorpusAdapter(adapterId, body) {
+      return fetcher<CorpusAdapterPersistedStateDto>(
+        `/corpus/adapters/${encodeURIComponent(adapterId)}`,
+        jsonPostInit(body),
+      );
+    },
+    updateCorpusTiering(body) {
+      return fetcher<UpdateCorpusTieringResultDto>(
+        "/corpus/tiering",
+        jsonPostInit({ actor: "owner", ...body }),
+      );
+    },
+    listCorpusTokens() {
+      return fetcher<readonly CorpusIngestTokenDto[]>("/corpus/tokens");
+    },
+    createCorpusToken(body) {
+      return fetcher<CreatedCorpusIngestTokenDto>(
+        "/corpus/tokens",
+        jsonPostInit({ actor: "owner", ...body }),
+      );
+    },
+    revokeCorpusToken(tokenId) {
+      return fetcher<CorpusIngestTokenDto>(
+        `/corpus/tokens/${encodeURIComponent(tokenId)}`,
+        { method: "DELETE" },
+      );
+    },
+    listCorpusAccessLogs(limit = 60, filters) {
+      const qs = new URLSearchParams();
+      if (Number.isFinite(limit) && limit > 0) qs.set("limit", String(Math.trunc(limit)));
+      if (filters?.actorId) qs.set("actorId", filters.actorId);
+      if (filters?.botId) qs.set("botId", filters.botId);
+      if (filters?.action) qs.set("action", filters.action);
+      const suffix = qs.toString();
+      return fetcher<readonly CorpusAccessLogDto[]>(
+        `/corpus/access-logs${suffix ? `?${suffix}` : ""}`,
+      );
+    },
+    deleteCorpusSession(host, sessionId, reason) {
+      return fetcher<DeleteCorpusSessionResultDto>(
+        `/corpus/sessions/${encodeURIComponent(host)}/${encodeURIComponent(sessionId)}`,
+        jsonPostInit({ actor: "owner", ...(reason ? { reason } : {}) }, "DELETE"),
+      );
+    },
+    getStorageLocations() {
+      return fetcher<StorageLocationsOverviewDto>("/storage/locations");
+    },
+    preflightStorageRelocation(body) {
+      return fetcher<RelocationPreflightResultDto>(
+        "/storage/relocate/preflight",
+        jsonPostInit(body),
+      );
+    },
+    startStorageRelocation(body) {
+      return fetcher<StartStorageRelocationResultDto>(
+        "/storage/relocate/start",
+        jsonPostInit({ actor: "owner", ...body }),
+      );
+    },
+    getStorageRelocationJob(jobId) {
+      return fetcher<RelocationJobDto>(`/storage/relocate/jobs/${encodeURIComponent(jobId)}`);
+    },
+    reconcileStorage() {
+      return fetcher<StorageReconcileOverviewDto>("/storage/reconcile");
+    },
+    restoreMissingVaultDoc(docId) {
+      return fetcher<RestoreMissingVaultDocResultDto>(
+        `/storage/vault/missing/${encodeURIComponent(docId)}/restore`,
+        jsonPostInit({ actor: "owner" }),
+      );
+    },
+    confirmDeleteMissingVaultDoc(docId, reason) {
+      return fetcher<ConfirmDeleteMissingVaultDocResultDto>(
+        `/storage/vault/missing/${encodeURIComponent(docId)}/confirm-delete`,
+        jsonPostInit({ actor: "owner", ...(reason ? { reason } : {}) }),
+      );
+    },
+    rebindMissingVaultRoot(body) {
+      return fetcher<RebindMissingVaultRootResultDto>(
+        "/storage/vault/rebind-root",
+        jsonPostInit({ actor: "owner", ...body }),
+      );
+    },
+    pullAnalysisBatch(body) {
+      return fetcher<PullAnalysisBatchResponseDto>(
+        "/analysis/batches/pull",
+        jsonPostInit(body),
+      );
+    },
+    runBackup(options) {
+      return fetcher<BackupManifestDto>(
+        "/backup/run",
+        jsonPostInit({
+          actor: options?.actor ?? "owner",
+          ...(typeof options?.includeCorpus === "boolean"
+            ? { includeCorpus: options.includeCorpus }
+            : {}),
+        }),
+      );
+    },
+  };
+}
+
+export const superfishApi: SuperfishApiClient = createSuperfishApi();

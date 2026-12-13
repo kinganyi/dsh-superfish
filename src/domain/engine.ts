@@ -59,11 +59,40 @@ import {
   type UpdateProjectInput,
 } from "./projects.ts";
 import type {
+  CorpusAdapterStateView,
+  CorpusCascadeSearchPortParams,
+  CorpusCascadeSearchPortResult,
+  CorpusFtsIntegrityView,
+  CorpusSegmentWithContextView,
+  CorpusSourceWatermarkPortView,
+  CorpusStorageStatsView,
   CreateProjectInput,
+  MarkSessionAnalystPortResult,
   PostRoomMessageInput,
+  RunOnlineBackupPortOptions,
   StoragePort,
+  TieredBackupManifestPortView,
   UpsertSessionInput,
 } from "./storage-port.ts";
+import {
+  DEFAULT_CORPUS_TIERING_CONFIG,
+  type CorpusAccessAction,
+  type CorpusAccessLogView,
+  type CorpusIngestTokenChannelKind,
+  type CorpusIngestTokenView,
+  type CorpusPrivacyTier,
+  type CorpusTieringConfig,
+  type CorpusVolumeView,
+  type CreatedCorpusIngestToken,
+} from "./corpus-v3.ts";
+import type {
+  ManagedStorageKind,
+  RelocationJobView,
+  RelocationPreflightResult,
+  StorageLocationsConfig,
+  StorageReconcileReport,
+  VaultMissingDocView,
+} from "./storage-location.ts";
 import {
   distillEditPreference,
   type AnalysisBatchProgressPatch,
@@ -188,7 +217,7 @@ export class SuperfishEngine {
       const ok = databases.control.ok && databases.memory.ok && databases.corpus.ok;
       return okResult({
         ok,
-        edition: "v2.1-unified",
+        edition: this.storage.getOverviewCounts().schemaEdition || "v2.5-unified",
         dataDir: this.storage.dataDir,
         checkedAt: nowIso(),
         databases,
@@ -219,12 +248,74 @@ export class SuperfishEngine {
       if (!caliber.ok) notes.push("mem_meta hash caliber self-verification failed");
       if (!chain.ok) notes.push(`sf_events hash chain broken at seq=${String(chain.firstBrokenSeq)}`);
 
+      // 1. Corpus FTS5 external-content integrity check (genuine corruption affects `ok`)
+      let corpusFtsOk = true;
+      try {
+        const fts = this.storage.checkCorpusFtsIntegrity();
+        if (!fts.ok) {
+          corpusFtsOk = false;
+          notes.push(`corpusFtsIntegrity: ${fts.detail}`);
+        } else {
+          notes.push(`corpusFtsIntegrity: ok (${fts.detail})`);
+        }
+      } catch (err) {
+        corpusFtsOk = false;
+        notes.push(`corpusFtsIntegrity: failed (${err instanceof Error ? err.message : String(err)})`);
+      }
+
+      // 2. Corpus degraded records count (advisory only — never flips `ok`)
+      try {
+        const stats = this.storage.getCorpusStorageStats(this.readEffectiveTieringConfig());
+        if (stats.degradedCount > 0) {
+          notes.push(`corpusDegradedCount=${String(stats.degradedCount)}（存在降级/截断语料记录，详见 corpus_degraded）`);
+        }
+      } catch (err) {
+        notes.push(`corpusDegradedCount: unavailable (${err instanceof Error ? err.message : String(err)})`);
+      }
+
+      // 3. Managed storage disk reconciliation summary (advisory only — missing optional cold volumes never flip `ok`)
+      try {
+        if (this.storage.corpusMissingOnBoot) {
+          notes.push("storageReconcile: corpusMissingOnBoot=true（启动时目标目录缺失 corpus.sqlite，已降级初始化）");
+        }
+        const rec = this.storage.reconcileManagedStorage();
+        if (
+          !rec.corpusHotPresent
+          || !rec.vaultRootPresent
+          || rec.vaultMissingDocsCount > 0
+          || rec.corpusMissingVolumesCount > 0
+          || rec.corpusDeletedSourcesCount > 0
+        ) {
+          notes.push(
+            `storageReconcile: corpusHotPresent=${String(rec.corpusHotPresent)}, vaultRootPresent=${String(rec.vaultRootPresent)}, vaultMissingDocs=${String(rec.vaultMissingDocsCount)}, corpusMissingVolumes=${String(rec.corpusMissingVolumesCount)}, corpusDeletedSources=${String(rec.corpusDeletedSourcesCount)}`,
+          );
+        } else {
+          notes.push("storageReconcile: ok（托管语料库与知识库盘面一致）");
+        }
+      } catch (err) {
+        notes.push(`storageReconcile: unavailable (${err instanceof Error ? err.message : String(err)})`);
+      }
+
+      // 4. Corpus freshness summary (advisory only)
+      try {
+        const latestAt = this.storage.getCorpusLatestEventAt();
+        if (latestAt) {
+          const ageHours = Math.max(0, Math.round((Date.now() - Date.parse(latestAt)) / 3_600_000));
+          notes.push(`corpusFreshness: latestEventAt=${latestAt} (ageHours=${String(Number.isFinite(ageHours) ? ageHours : 0)})`);
+        } else {
+          notes.push("corpusFreshness: empty（暂无已采集语料事件）");
+        }
+      } catch (err) {
+        notes.push(`corpusFreshness: unavailable (${err instanceof Error ? err.message : String(err)})`);
+      }
+
       const ok =
         databases.control.ok
         && databases.memory.ok
         && databases.corpus.ok
         && caliber.ok
-        && chain.ok;
+        && chain.ok
+        && corpusFtsOk;
 
       return okResult({
         ok,
@@ -2681,10 +2772,57 @@ export class SuperfishEngine {
     readonly scopeId?: string;
     readonly limit?: number;
     readonly liveSessionHits?: readonly FederatedSearchHit[];
+    readonly extraCorpusHits?: readonly FederatedSearchHit[];
+    readonly allowOwnerPrivateCorpus?: boolean;
+    readonly actorId?: string | null;
+    readonly botId?: string | null;
+    readonly sessionUid?: string | null;
   }): DomainResult<FederatedSearchResponse> {
     try {
-      const res = this.storage.searchFederated(params);
+      const extraCorpusHits: FederatedSearchHit[] = [...(params.extraCorpusHits ?? [])];
+      const coldWarnings: string[] = [];
+
+      if (params.includeCorpus !== false) {
+        try {
+          const coldRes = this.storage.searchColdCorpusVolumes({
+            query: params.query,
+            limit: params.limit,
+            excludeAnalyst: true,
+            projectId:
+              params.scopeKind === "project" && typeof params.scopeId === "string" && params.scopeId.trim().length > 0
+                ? params.scopeId.trim()
+                : undefined,
+            privacyTiers:
+              params.caller === "ai" && params.allowOwnerPrivateCorpus !== true
+                ? ["project_shared", "external_shared"]
+                : undefined,
+            recordKinds: ["dialogue"],
+          });
+          if (coldRes.hits.length > 0) {
+            extraCorpusHits.push(...coldRes.hits);
+          }
+          if (coldRes.warnings.length > 0) {
+            coldWarnings.push(...coldRes.warnings);
+          }
+        } catch (err) {
+          coldWarnings.push(
+            `cold_corpus_search_unavailable: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      const res = this.storage.searchFederated({
+        ...params,
+        ...(extraCorpusHits.length > 0 ? { extraCorpusHits } : {}),
+      });
       if (!res.ok) return errResult(res.code, res.message);
+      if (coldWarnings.length > 0) {
+        const mergedWarnings = [...new Set([...(res.data.warnings ?? []), ...coldWarnings])];
+        return okResult({
+          ...res.data,
+          warnings: mergedWarnings,
+        });
+      }
       return okResult(res.data);
     } catch (err) {
       return errResult("SEARCH_FAILED", err instanceof Error ? err.message : String(err));
@@ -3275,6 +3413,9 @@ export class SuperfishEngine {
     readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
     readonly batchSize?: number;
     readonly analystSessionUid?: string | null;
+    readonly order?: "newest" | "oldest";
+    readonly includeSubagents?: boolean;
+    readonly source?: "backend_runner" | "external_bot";
   }): DomainResult<{ readonly batch: AnalysisBatchView; readonly items: ReadonlyArray<Record<string, unknown>> }> {
     try {
       const out = this.storage.pullNextAnalysisBatch(params);
@@ -3284,8 +3425,35 @@ export class SuperfishEngine {
     }
   }
 
+  getAnalysisBatchOwner(batchId: string): DomainResult<{
+    readonly batchId: string;
+    readonly analystSessionUid: string | null;
+    readonly status: string;
+  } | null> {
+    try {
+      return okResult(this.storage.getAnalysisBatchOwner(batchId));
+    } catch (err) {
+      return errResult("BATCH_OWNER_READ_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  markSessionAnalyst(
+    sessionUidOrHostSid: string,
+    options?: { readonly host?: string; readonly botId?: string | null },
+  ): DomainResult<MarkSessionAnalystPortResult> {
+    try {
+      const res = this.storage.markSessionAnalyst(sessionUidOrHostSid, options);
+      return okResult(res);
+    } catch (err) {
+      return errResult("MARK_ANALYST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   reportAnalysisBatch(
-    params: Parameters<StoragePort["reportAnalysisBatch"]>[0],
+    params: Parameters<StoragePort["reportAnalysisBatch"]>[0] & {
+      readonly expectedSessionUid?: string | null;
+      readonly expectedHostSessionId?: string | null;
+    },
   ): DomainResult<{
     readonly batch: AnalysisBatchView;
     readonly classificationsSaved: number;
@@ -3293,6 +3461,39 @@ export class SuperfishEngine {
     readonly proposalsCreated: number;
   }> {
     try {
+      // Batch ownership verification when caller supplies a trusted host session
+      const expectedUid = typeof params.expectedSessionUid === "string" ? params.expectedSessionUid.trim() : "";
+      const expectedHostSid = typeof params.expectedHostSessionId === "string" ? params.expectedHostSessionId.trim() : "";
+      if (expectedUid || expectedHostSid) {
+        const ownerInfo = this.storage.getAnalysisBatchOwner(params.batchId);
+        if (ownerInfo && ownerInfo.analystSessionUid && ownerInfo.analystSessionUid.trim().length > 0) {
+          const registeredOwner = ownerInfo.analystSessionUid.trim();
+          const ownerHostSid = this.storage.getHostSessionIdByUid(registeredOwner) ?? "";
+          const matches =
+            (expectedUid.length > 0 && registeredOwner === expectedUid)
+            || (expectedHostSid.length > 0 && (registeredOwner === expectedHostSid || ownerHostSid === expectedHostSid));
+          if (!matches) {
+            this.storage.appendAudit({
+              actorKind: "bot",
+              actorId: params.actorId || "unknown",
+              action: "analysis.batch.report_owner_mismatch",
+              targetKind: "analysis_batch",
+              targetId: params.batchId,
+              decision: "deny",
+              reason: `批次 ${params.batchId} 归属会话 ${registeredOwner}，拒绝越权回写（caller=${expectedUid || expectedHostSid}）`,
+              traceId: nextId("trace"),
+              onBehalfOf: null,
+              recordedBy: "domain:analysis_report",
+              delegationRef: expectedHostSid || expectedUid,
+            });
+            return errResult(
+              "BATCH_OWNER_MISMATCH",
+              `该分析批次归属于其他分析会话，禁止越权回写结果`,
+            );
+          }
+        }
+      }
+
       const res = this.storage.reportAnalysisBatch(params);
       if (!res.ok) return errResult(res.code, res.message);
       this.storage.appendEvent({
@@ -3324,7 +3525,7 @@ export class SuperfishEngine {
 
   updateAnalysisBatchProgress(
     batchId: string,
-    patch: AnalysisBatchProgressPatch,
+    patch: Parameters<StoragePort["updateAnalysisBatchProgress"]>[1],
   ): DomainResult<AnalysisBatchView> {
     try {
       const updated = this.storage.updateAnalysisBatchProgress(batchId, patch);
@@ -3350,11 +3551,26 @@ export class SuperfishEngine {
     }
   }
 
-  reapStaleAnalysisBatches(activeBatchIds: ReadonlySet<string>, staleMs?: number): DomainResult<number> {
+  reapStaleAnalysisBatches(
+    activeBatchIds: ReadonlySet<string>,
+    staleMs?: number,
+    options?: { readonly onlyBackendRunner?: boolean },
+  ): DomainResult<number> {
     try {
-      return okResult(this.storage.reapStaleAnalysisBatches(activeBatchIds, staleMs));
+      return okResult(this.storage.reapStaleAnalysisBatches(activeBatchIds, staleMs, options));
     } catch (err) {
       return errResult("ANALYSIS_REAP_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  interruptRunningBatchesOnDispose(
+    activeBatchIds?: ReadonlySet<string>,
+    reason?: string,
+  ): DomainResult<number> {
+    try {
+      return okResult(this.storage.interruptRunningBatchesOnDispose(activeBatchIds, reason));
+    } catch (err) {
+      return errResult("ANALYSIS_INTERRUPT_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -3811,8 +4027,8 @@ export class SuperfishEngine {
 
   async runBackup(
     actorId: string,
-    options?: CallAttributionOptions,
-  ): Promise<DomainResult<BackupManifestView>> {
+    options?: CallAttributionOptions & RunOnlineBackupPortOptions,
+  ): Promise<DomainResult<TieredBackupManifestPortView>> {
     const attr = resolveAttributionEnvelope({
       actorKind: options?.actorKind ?? "human",
       actorId,
@@ -3820,7 +4036,11 @@ export class SuperfishEngine {
       override: options?.attribution,
     });
     try {
-      const manifest = await this.storage.runOnlineBackup();
+      const manifest = await this.storage.runOnlineBackup({
+        includeCorpus: options?.includeCorpus,
+        corpusDbPath: options?.corpusDbPath,
+        corpusVolumesSummary: options?.corpusVolumesSummary,
+      });
       this.storage.runControlTx(() => {
         const traceId = nextId("trace");
         const evt = this.storage.appendEvent({
@@ -3830,6 +4050,8 @@ export class SuperfishEngine {
           payload: {
             backupId: manifest.backupId,
             fileCount: manifest.files.length,
+            includeCorpus: manifest.includeCorpus !== false,
+            mode: manifest.mode ?? "full",
             totalBytes: manifest.files.reduce((sum, f) => sum + f.sizeBytes, 0),
           },
           refs: [{ kind: "backup", id: manifest.backupId }],
@@ -3842,7 +4064,7 @@ export class SuperfishEngine {
           targetKind: "backup",
           targetId: manifest.backupId,
           decision: "allow",
-          reason: `3-db online sqlite.backup (${manifest.files.length} files)`,
+          reason: `online sqlite.backup (${manifest.files.length} files, mode=${manifest.mode ?? "full"})`,
           traceId,
           eventId: evt.eventId,
           onBehalfOf: attr.onBehalfOf,
@@ -3856,11 +4078,538 @@ export class SuperfishEngine {
     }
   }
 
-  listBackups(): DomainResult<readonly BackupManifestView[]> {
+  listBackups(): DomainResult<readonly TieredBackupManifestPortView[]> {
     try {
       return okResult(this.storage.listBackups());
     } catch (err) {
       return errResult("BACKUP_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // ── v2.5 Corpus v3 Governance, Access Audit, Ingest Tokens & Adapters ────
+
+  private readEffectiveTieringConfig(): CorpusTieringConfig {
+    try {
+      const raw = this.storage.getSetting("corpus_tiering");
+      if (!raw) return DEFAULT_CORPUS_TIERING_CONFIG;
+      const hotRetentionDays = Number(raw.hotRetentionDays);
+      const hotMaxBytes = Number(raw.hotMaxBytes);
+      const toolSummaryRetentionDays = Number(raw.toolSummaryRetentionDays);
+      return {
+        hotRetentionDays:
+          Number.isFinite(hotRetentionDays) && hotRetentionDays >= 7 && hotRetentionDays <= 3650
+            ? Math.trunc(hotRetentionDays)
+            : DEFAULT_CORPUS_TIERING_CONFIG.hotRetentionDays,
+        hotMaxBytes:
+          Number.isFinite(hotMaxBytes) && hotMaxBytes >= 16 * 1024 * 1024
+            ? Math.trunc(hotMaxBytes)
+            : DEFAULT_CORPUS_TIERING_CONFIG.hotMaxBytes,
+        toolSummaryRetentionDays:
+          Number.isFinite(toolSummaryRetentionDays) && toolSummaryRetentionDays >= 1 && toolSummaryRetentionDays <= 3650
+            ? Math.trunc(toolSummaryRetentionDays)
+            : DEFAULT_CORPUS_TIERING_CONFIG.toolSummaryRetentionDays,
+        includeReasoning: raw.includeReasoning === true,
+      };
+    } catch {
+      return DEFAULT_CORPUS_TIERING_CONFIG;
+    }
+  }
+
+  getCorpusTieringConfig(): DomainResult<CorpusTieringConfig> {
+    return okResult(this.readEffectiveTieringConfig());
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  updateCorpusTieringConfig(
+    patch: Partial<CorpusTieringConfig>,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<CorpusTieringConfig> {
+    const cur = this.readEffectiveTieringConfig();
+    const next: CorpusTieringConfig = {
+      hotRetentionDays:
+        patch.hotRetentionDays !== undefined && Number.isFinite(patch.hotRetentionDays)
+          ? Math.max(7, Math.min(3650, Math.trunc(patch.hotRetentionDays)))
+          : cur.hotRetentionDays,
+      hotMaxBytes:
+        patch.hotMaxBytes !== undefined && Number.isFinite(patch.hotMaxBytes)
+          ? Math.max(16 * 1024 * 1024, Math.trunc(patch.hotMaxBytes))
+          : cur.hotMaxBytes,
+      toolSummaryRetentionDays:
+        patch.toolSummaryRetentionDays !== undefined && Number.isFinite(patch.toolSummaryRetentionDays)
+          ? Math.max(1, Math.min(3650, Math.trunc(patch.toolSummaryRetentionDays)))
+          : cur.toolSummaryRetentionDays,
+      includeReasoning:
+        typeof patch.includeReasoning === "boolean" ? patch.includeReasoning : cur.includeReasoning,
+    };
+    const res = this.updateSettings("corpus_tiering", { ...next }, actorId, options);
+    if (!res.ok) return errResult(res.code, res.message);
+    return okResult(next, res.effects);
+  }
+
+  searchCorpusCascade(params: CorpusCascadeSearchPortParams): DomainResult<CorpusCascadeSearchPortResult> {
+    try {
+      return okResult(this.storage.searchCorpusCascade(params));
+    } catch (err) {
+      return errResult("CORPUS_SEARCH_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  readCorpusSegmentWithContext(
+    segmentId: number,
+    volumeId?: string,
+    contextRadius?: number,
+  ): DomainResult<CorpusSegmentWithContextView> {
+    try {
+      const detail = this.storage.readCorpusSegmentWithContext(segmentId, volumeId, contextRadius);
+      if (!detail) return errResult("CORPUS_SEGMENT_NOT_FOUND", `未找到语料片段：${String(segmentId)}`);
+      return okResult(detail);
+    } catch (err) {
+      return errResult("CORPUS_READ_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getCorpusStorageStats(tieringConfig?: CorpusTieringConfig): DomainResult<CorpusStorageStatsView> {
+    try {
+      return okResult(this.storage.getCorpusStorageStats(tieringConfig ?? this.readEffectiveTieringConfig()));
+    } catch (err) {
+      return errResult("CORPUS_STATS_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listCorpusVolumes(): DomainResult<readonly CorpusVolumeView[]> {
+    try {
+      return okResult(this.storage.listCorpusVolumesWithDiskCheck());
+    } catch (err) {
+      return errResult("CORPUS_VOLUMES_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  checkCorpusFtsIntegrity(): DomainResult<CorpusFtsIntegrityView> {
+    try {
+      return okResult(this.storage.checkCorpusFtsIntegrity());
+    } catch (err) {
+      return errResult("CORPUS_FTS_CHECK_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listCorpusSourceWatermarks(host?: string): DomainResult<readonly CorpusSourceWatermarkPortView[]> {
+    try {
+      return okResult(this.storage.listCorpusSourceWatermarks(host));
+    } catch (err) {
+      return errResult("CORPUS_WATERMARKS_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  isCorpusSessionTombstoned(host: string, sessionId: string): boolean {
+    try {
+      return this.storage.isCorpusSessionTombstoned(host, sessionId);
+    } catch {
+      return false;
+    }
+  }
+
+  isAnalystSessionId(sessionIdOrUid: string): boolean {
+    try {
+      return this.storage.isAnalystSessionId(sessionIdOrUid);
+    } catch {
+      return false;
+    }
+  }
+
+  resolveProjectIdByCwd(cwd: string | null | undefined): string | null {
+    try {
+      return this.storage.resolveProjectIdByCwd(cwd);
+    } catch {
+      return null;
+    }
+  }
+
+  recordCorpusAccess(input: {
+    readonly actorKind: string;
+    readonly actorId: string;
+    readonly botId?: string | null;
+    readonly sessionUid?: string | null;
+    readonly action: CorpusAccessAction;
+    readonly targetKind: string;
+    readonly targetRef: string;
+    readonly privacyTier?: CorpusPrivacyTier;
+    readonly decision: "allow" | "deny";
+    readonly reason?: string;
+  }): DomainResult<CorpusAccessLogView> {
+    try {
+      return okResult(this.storage.recordCorpusAccess(input));
+    } catch (err) {
+      return errResult("CORPUS_ACCESS_LOG_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listCorpusAccessLogs(
+    limit?: number,
+    filter?: {
+      readonly actorId?: string;
+      readonly botId?: string;
+      readonly action?: CorpusAccessAction;
+    },
+  ): DomainResult<readonly CorpusAccessLogView[]> {
+    try {
+      return okResult(this.storage.listCorpusAccessLogs(limit, filter));
+    } catch (err) {
+      return errResult("CORPUS_ACCESS_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  createIngestToken(
+    input: {
+      readonly name: string;
+      readonly botId?: string | null;
+      readonly channelKind: CorpusIngestTokenChannelKind;
+      readonly allowedHosts?: readonly string[];
+      readonly scopes?: readonly string[];
+    },
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<CreatedCorpusIngestToken> {
+    if (!input.name || input.name.trim().length === 0) {
+      return errResult("INVALID_TOKEN_NAME", "令牌名称不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:corpus_tokens",
+      override: options?.attribution,
+    });
+    try {
+      const created = this.storage.runControlTx(() => {
+        const tok = this.storage.createIngestToken({ ...input, createdBy: attr.actorId });
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "corpus.token.created",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "ingest_token", id: tok.tokenId },
+          payload: { name: tok.name, channelKind: tok.channelKind, tokenPrefix: tok.tokenPrefix },
+          refs: [{ kind: "ingest_token", id: tok.tokenId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "corpus.token.create",
+          targetKind: "ingest_token",
+          targetId: tok.tokenId,
+          decision: "allow",
+          reason: `channel=${tok.channelKind}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return tok;
+      });
+      return okResult(created, [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("TOKEN_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  listIngestTokens(): DomainResult<readonly CorpusIngestTokenView[]> {
+    try {
+      return okResult(this.storage.listIngestTokens());
+    } catch (err) {
+      return errResult("TOKEN_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  revokeIngestToken(
+    tokenId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<CorpusIngestTokenView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:corpus_tokens",
+      override: options?.attribution,
+    });
+    try {
+      const revoked = this.storage.runControlTx(() => {
+        const tok = this.storage.revokeIngestToken(tokenId);
+        if (!tok) return null;
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "corpus.token.revoke",
+          targetKind: "ingest_token",
+          targetId: tokenId,
+          decision: "allow",
+          reason: "owner_revoked_token",
+          traceId: nextId("trace"),
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return tok;
+      });
+      if (!revoked) return errResult("TOKEN_NOT_FOUND", `未找到收录令牌：${tokenId}`);
+      return okResult(revoked, [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("TOKEN_REVOKE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  verifyIngestToken(
+    plainToken: string,
+    options?: { readonly host?: string; readonly requiredScope?: string },
+  ): DomainResult<CorpusIngestTokenView> {
+    try {
+      const res = this.storage.verifyIngestToken(plainToken, options);
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(res.token);
+    } catch (err) {
+      return errResult("TOKEN_VERIFY_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  upsertAdapterState(
+    input: Parameters<StoragePort["upsertAdapterState"]>[0],
+  ): DomainResult<CorpusAdapterStateView> {
+    try {
+      return okResult(this.storage.upsertAdapterState(input), [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("ADAPTER_STATE_UPSERT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listAdapterStates(): DomainResult<readonly CorpusAdapterStateView[]> {
+    try {
+      return okResult(this.storage.listAdapterStates());
+    } catch (err) {
+      return errResult("ADAPTER_STATE_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // ── v2.5 Managed Storage Locations, Relocation & Disk Self-Healing ───────
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  getStorageLocations(): DomainResult<StorageLocationsConfig> {
+    try {
+      return okResult(this.storage.getStorageLocations());
+    } catch (err) {
+      return errResult("STORAGE_LOCATIONS_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  preflightStorageRelocation(
+    kind: ManagedStorageKind,
+    targetPath: string,
+  ): DomainResult<RelocationPreflightResult> {
+    try {
+      return okResult(this.storage.preflightStorageRelocation(kind, targetPath));
+    } catch (err) {
+      return errResult("STORAGE_PREFLIGHT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  startStorageRelocation(
+    params: {
+      readonly kind: ManagedStorageKind;
+      readonly targetPath: string;
+      readonly cleanupSource?: boolean;
+      readonly actorId: string;
+    },
+    options?: CallAttributionOptions,
+  ): DomainResult<RelocationJobView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId: params.actorId,
+      recordedBy: "panel:storage_relocate",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.startStorageRelocation({ ...params, actorId: attr.actorId });
+      if (!res.ok) return errResult(res.code, res.message, res.issues ? { issues: res.issues } : undefined);
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: `storage.relocate.${params.kind}`,
+        targetKind: "storage",
+        targetId: res.job.jobId,
+        decision: "allow",
+        reason: `${res.job.sourcePath} -> ${res.job.targetPath}`,
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return okResult(res.job, [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("STORAGE_RELOCATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  getStorageRelocationJob(jobId: string): DomainResult<RelocationJobView> {
+    try {
+      const job = this.storage.getStorageRelocationJob(jobId);
+      if (!job) return errResult("RELOCATION_JOB_NOT_FOUND", `未找到存储迁移任务：${jobId}`);
+      return okResult(job);
+    } catch (err) {
+      return errResult("STORAGE_JOB_READ_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  getActiveStorageRelocationJob(): DomainResult<RelocationJobView | null> {
+    try {
+      return okResult(this.storage.getActiveStorageRelocationJob());
+    } catch (err) {
+      return errResult("STORAGE_JOB_READ_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  listStorageRelocationJobs(limit?: number): DomainResult<readonly RelocationJobView[]> {
+    try {
+      return okResult(this.storage.listStorageRelocationJobs(limit));
+    } catch (err) {
+      return errResult("STORAGE_JOBS_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  async waitForStorageRelocation(jobId?: string): Promise<DomainResult<RelocationJobView | null>> {
+    try {
+      return okResult(await this.storage.waitForStorageRelocation(jobId));
+    } catch (err) {
+      return errResult("STORAGE_WAIT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  reconcileManagedStorage(): DomainResult<StorageReconcileReport> {
+    try {
+      return okResult(this.storage.reconcileManagedStorage());
+    } catch (err) {
+      return errResult("STORAGE_RECONCILE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  listMissingVaultDocs(): DomainResult<readonly VaultMissingDocView[]> {
+    try {
+      return okResult(this.storage.listMissingVaultDocs());
+    } catch (err) {
+      return errResult("VAULT_MISSING_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  restoreMissingVaultDoc(
+    docId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<Extract<ReturnType<StoragePort["restoreMissingVaultDoc"]>, { readonly ok: true }>> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:storage_reconcile",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.restoreMissingVaultDoc(docId, attr.actorId);
+      if (!res.ok) return errResult(res.code, res.message);
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "vault.doc.restore",
+        targetKind: "vault_doc",
+        targetId: docId,
+        decision: "allow",
+        reason: `restored v${String(res.restoredVersion)} -> ${res.relPath}`,
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return okResult(res, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_RESTORE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  confirmDeleteMissingVaultDoc(
+    docId: string,
+    reason: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<Extract<ReturnType<StoragePort["confirmDeleteMissingVaultDoc"]>, { readonly ok: true }>> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:storage_reconcile",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.confirmDeleteMissingVaultDoc(docId, reason, attr.actorId);
+      if (!res.ok) return errResult(res.code, res.message);
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "vault.doc.confirm_delete",
+        targetKind: "vault_doc",
+        targetId: docId,
+        decision: "allow",
+        reason: res.reason,
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return okResult(res, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_CONFIRM_DELETE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  rebindMissingVaultRoot(
+    rootFingerprint: string,
+    newRootPath: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<Extract<ReturnType<StoragePort["rebindMissingVaultRoot"]>, { readonly ok: true }>> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:storage_reconcile",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.rebindMissingVaultRoot(rootFingerprint, newRootPath, attr.actorId);
+      if (!res.ok) return errResult(res.code, res.message);
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "vault.root.rebind",
+        targetKind: "vault_root",
+        targetId: rootFingerprint,
+        decision: "allow",
+        reason: `rebound -> ${res.newRootPath}`,
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return okResult(res, [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("VAULT_REBIND_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -4037,8 +4786,13 @@ export type EngineForTools = Pick<
   | "recordConversationCaseTag"
   | "getAnalysisOverview"
   | "pullNextAnalysisBatch"
+  | "getAnalysisBatchOwner"
+  | "markSessionAnalyst"
   | "reportAnalysisBatch"
   | "recordToolSpoofAudit"
+  | "recordCorpusAccess"
+  | "resolveProjectIdByCwd"
+  | "isAnalystSessionId"
 >;
 
 export const ENGINE_FOR_TOOLS_METHODS = [
@@ -4089,8 +4843,13 @@ export const ENGINE_FOR_TOOLS_METHODS = [
   "recordConversationCaseTag",
   "getAnalysisOverview",
   "pullNextAnalysisBatch",
+  "getAnalysisBatchOwner",
+  "markSessionAnalyst",
   "reportAnalysisBatch",
   "recordToolSpoofAudit",
+  "recordCorpusAccess",
+  "resolveProjectIdByCwd",
+  "isAnalystSessionId",
 ] as const satisfies ReadonlyArray<keyof EngineForTools>;
 
 const ENGINE_FOR_TOOLS_METHOD_SET: ReadonlySet<string> = new Set(ENGINE_FOR_TOOLS_METHODS);
@@ -4231,10 +4990,13 @@ export type EngineForPanel = Pick<
   | "decideHighRiskApproval"
   | "getAnalysisOverview"
   | "pullNextAnalysisBatch"
+  | "getAnalysisBatchOwner"
+  | "markSessionAnalyst"
   | "reportAnalysisBatch"
   | "updateAnalysisBatchProgress"
   | "failAnalysisBatch"
   | "reapStaleAnalysisBatches"
+  | "interruptRunningBatchesOnDispose"
   | "enqueueAiTask"
   | "listAiTasks"
   | "listExecutors"
@@ -4257,6 +5019,37 @@ export type EngineForPanel = Pick<
   | "runBackup"
   | "listBackups"
   | "applyFlagshipPreset"
+  | "getCorpusTieringConfig"
+  | "updateCorpusTieringConfig"
+  | "searchCorpusCascade"
+  | "readCorpusSegmentWithContext"
+  | "getCorpusStorageStats"
+  | "listCorpusVolumes"
+  | "checkCorpusFtsIntegrity"
+  | "listCorpusSourceWatermarks"
+  | "isCorpusSessionTombstoned"
+  | "isAnalystSessionId"
+  | "resolveProjectIdByCwd"
+  | "recordCorpusAccess"
+  | "listCorpusAccessLogs"
+  | "createIngestToken"
+  | "listIngestTokens"
+  | "revokeIngestToken"
+  | "verifyIngestToken"
+  | "upsertAdapterState"
+  | "listAdapterStates"
+  | "getStorageLocations"
+  | "preflightStorageRelocation"
+  | "startStorageRelocation"
+  | "getStorageRelocationJob"
+  | "getActiveStorageRelocationJob"
+  | "listStorageRelocationJobs"
+  | "waitForStorageRelocation"
+  | "reconcileManagedStorage"
+  | "listMissingVaultDocs"
+  | "restoreMissingVaultDoc"
+  | "confirmDeleteMissingVaultDoc"
+  | "rebindMissingVaultRoot"
 >;
 
 export type EngineForRuntime = Pick<
@@ -4283,6 +5076,9 @@ export type EngineForRuntime = Pick<
   | "listBotSharedMemories"
   | "searchFederated"
   | "assembleInjectContext"
+  | "isAnalystSessionId"
+  | "resolveProjectIdByCwd"
+  | "markSessionAnalyst"
 >;
 
 export type EngineForWorker = Pick<
@@ -4302,4 +5098,5 @@ export type EngineForWorker = Pick<
   | "reportAnalysisBatch"
   | "failAnalysisBatch"
   | "reapStaleAnalysisBatches"
+  | "interruptRunningBatchesOnDispose"
 >;

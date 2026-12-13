@@ -10,14 +10,31 @@
  *  - Unified JSON envelope: `{ ok, data, error, meta: { ts, durationMs } }` + `cache-control: no-store`.
  *  - Accepts ONLY `EngineForPanel` (compile-time narrowed port).
  */
+import { createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type {
+  BackfillProgressView,
+  CorpusAccessAction,
+  CorpusAdapterId,
+  CorpusAdapterStatusView,
+  CorpusChannelKind,
+  CorpusIngestTokenChannelKind,
+  CorpusPrivacyTier,
+  CorpusRecordKind,
+  CorpusRole,
+  CorpusSegmentInput,
+  CorpusStorageOverview,
+} from "../domain/corpus-v3.ts";
 import type { CallAttributionOptions, EngineForPanel } from "../domain/engine.ts";
 import type { ActorKind } from "../domain/executors-policy.ts";
 import { nowIso } from "../domain/ids.ts";
 import type { ProvenanceNodeKind } from "../domain/search-provenance.ts";
+import type { ManagedStorageKind } from "../domain/storage-location.ts";
 import type { DomainResult, Effect } from "../domain/types.ts";
 import type { DshAgentDefaultModelLike, DshLlmRuntimeLike } from "../app/ai-task-worker.ts";
 import type { AnalysisRunner } from "../app/analysis-runner.ts";
+import type { CorpusBackfillScheduler } from "../app/corpus-backfill-scheduler.ts";
+import type { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
 import type { ExternalExecutorRunner } from "./external-executor-runner.ts";
 import type { QuestionRouterController } from "./question-waterfall.ts";
@@ -27,6 +44,27 @@ import { listToolsSafe, type DshToolsServiceLike } from "./tool-presence.ts";
 export const DEFAULT_PANEL_API_PREFIX = "/superfish/api";
 const MAX_JSON_BODY_BYTES = 1024 * 1024;
 const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const VALID_IM_CHANNELS = new Set(["feishu", "wecom", "weixin", "qq"]);
+const VALID_ADAPTER_IDS = new Set<CorpusAdapterId>([
+  "dsh",
+  "workbuddy",
+  "antigravity",
+  "zcode",
+  "codex",
+  "claude",
+  "cli_executor",
+  "protocol_bot",
+  "im_channel",
+]);
+const VALID_CORPUS_ACTIONS = new Set<CorpusAccessAction>([
+  "search",
+  "read",
+  "triage_pull",
+  "distill_pull",
+  "inject",
+  "provenance",
+  "export",
+]);
 
 export interface WebServerPeerLike {
   readonly id?: string;
@@ -124,14 +162,14 @@ export function parseSafeSubpath(rawUrl: string, prefix: string): {
 }
 
 async function readJsonBody(req: IncomingMessage): Promise<
-  | { readonly ok: true; readonly body: Record<string, unknown> }
+  | { readonly ok: true; readonly body: Record<string, unknown>; readonly rawText: string }
   | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string }
 > {
   // Support mock test requests passing pre-parsed body directly
   const pre = (req as unknown as { body?: unknown }).body;
   if (pre !== undefined) {
     if (typeof pre === "object" && pre !== null && !Array.isArray(pre)) {
-      return { ok: true, body: pre as Record<string, unknown> };
+      return { ok: true, body: pre as Record<string, unknown>, rawText: JSON.stringify(pre) };
     }
     return { ok: false, status: 400, code: "INVALID_JSON", message: "Request body must be a JSON object" };
   }
@@ -151,7 +189,7 @@ async function readJsonBody(req: IncomingMessage): Promise<
 
     const finish = (
       val:
-        | { readonly ok: true; readonly body: Record<string, unknown> }
+        | { readonly ok: true; readonly body: Record<string, unknown>; readonly rawText: string }
         | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string },
     ): void => {
       if (settled) return;
@@ -179,23 +217,24 @@ async function readJsonBody(req: IncomingMessage): Promise<
     const onEnd = (): void => {
       if (settled) return;
       if (total === 0) {
-        finish({ ok: true, body: {} });
+        finish({ ok: true, body: {}, rawText: "" });
         return;
       }
       try {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+        const rawText = Buffer.concat(chunks).toString("utf8");
+        const parsed = JSON.parse(rawText) as unknown;
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
           finish({ ok: false, status: 400, code: "INVALID_JSON", message: "JSON body must be an object" });
           return;
         }
-        finish({ ok: true, body: parsed as Record<string, unknown> });
+        finish({ ok: true, body: parsed as Record<string, unknown>, rawText });
       } catch {
         finish({ ok: false, status: 400, code: "INVALID_JSON", message: "Malformed JSON payload" });
       }
     };
 
     if (typeof req.on !== "function") {
-      finish({ ok: true, body: {} });
+      finish({ ok: true, body: {}, rawText: "" });
       return;
     }
 
@@ -203,6 +242,31 @@ async function readJsonBody(req: IncomingMessage): Promise<
     req.on("error", onError);
     req.on("end", onEnd);
   });
+}
+
+function readHeaderString(req: IncomingMessage, name: string): string {
+  const headers = (req as { headers?: Record<string, string | string[] | undefined> }).headers;
+  if (!headers) return "";
+  const raw = headers[name.toLowerCase()] ?? headers[name];
+  if (typeof raw === "string") return raw.trim();
+  if (Array.isArray(raw) && raw.length > 0 && typeof raw[0] === "string") return raw[0].trim();
+  return "";
+}
+
+function extractBearerToken(req: IncomingMessage): string | null {
+  const auth = readHeaderString(req, "authorization");
+  if (!auth) return null;
+  const m = /^Bearer\s+(\S+)$/i.exec(auth);
+  return m ? m[1]!.trim() : null;
+}
+
+function verifyHmacSha256Signature(rawText: string, secret: string, providedSig: string): boolean {
+  const cleanSig = providedSig.trim().replace(/^sha256=/i, "");
+  if (!/^[0-9a-f]{64}$/i.test(cleanSig)) return false;
+  const expected = createHmac("sha256", secret).update(rawText, "utf8").digest("hex");
+  const a = Buffer.from(expected.toLowerCase(), "utf8");
+  const b = Buffer.from(cleanSig.toLowerCase(), "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: ApiEnvelope): void {
@@ -262,6 +326,13 @@ export interface PanelRouteDeps {
   }>;
   readonly executorRunner?: ExternalExecutorRunner;
   readonly questionRouter?: QuestionRouterController;
+  readonly corpusIngestClient?: CorpusIngestClient;
+  readonly backfillScheduler?: CorpusBackfillScheduler;
+  readonly onAnalystSessionMarked?: (info: {
+    readonly host: string;
+    readonly sessionId: string;
+    readonly sessionUid: string | null;
+  }) => void;
   readonly allowUnauthenticatedLocalOwner?: boolean;
 }
 
@@ -352,6 +423,340 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
         return;
       }
 
+      // ── External Token / Webhook Ingest Endpoints (exempt from owner-only peer gate; use own token/HMAC auth) ──
+      if (method === "POST" && parsed.subpath === "/corpus/ingest") {
+        if (!deps.corpusIngestClient) {
+          sendJson(res, 503, envelope(false, null, { code: "CORPUS_INGEST_UNAVAILABLE", message: "实时语料写入管线未挂载" }));
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const sessionObj = (b.session && typeof b.session === "object" ? b.session : {}) as Record<string, unknown>;
+        const rawHost =
+          (typeof b.host === "string" && b.host.trim())
+          || (typeof sessionObj.host === "string" && sessionObj.host.trim())
+          || "protocol_bot";
+        const host = rawHost.slice(0, 64);
+        const sessionId = (
+          (typeof b.sessionId === "string" && b.sessionId.trim())
+          || (typeof sessionObj.sessionId === "string" && sessionObj.sessionId.trim())
+          || ""
+        ).slice(0, 160);
+
+        const bearer = extractBearerToken(req);
+        let actorKind = "human";
+        let actorId = "owner";
+        let boundBotId: string | null = null;
+        let channelKind: CorpusChannelKind = "protocol_bot";
+
+        if (bearer) {
+          const verified = deps.engine.verifyIngestToken(bearer, { host, requiredScope: "corpus.ingest" });
+          if (!verified.ok) {
+            const status = verified.code === "TOKEN_HOST_FORBIDDEN" || verified.code === "TOKEN_SCOPE_FORBIDDEN" ? 403 : 401;
+            sendJson(res, status, envelope(false, null, { code: verified.code, message: verified.message }));
+            return;
+          }
+          actorKind = "bot";
+          boundBotId = verified.data.botId;
+          actorId = verified.data.botId ?? `token:${verified.data.tokenId}`;
+          channelKind = verified.data.channelKind;
+        } else if (isOwner) {
+          actorKind = "human";
+          actorId = actorFromBody(b, true);
+          boundBotId = typeof b.botId === "string" && b.botId.trim() ? b.botId.trim() : null;
+          const reqChannel = String(b.channelKind ?? sessionObj.channelKind ?? "protocol_bot");
+          channelKind = (["host_native", "cli_executor", "protocol_bot", "im_channel"].includes(reqChannel)
+            ? reqChannel
+            : "protocol_bot") as CorpusChannelKind;
+        } else {
+          sendJson(
+            res,
+            401,
+            envelope(false, null, {
+              code: "UNAUTHORIZED",
+              message: "需要有效的 Bearer 收录令牌（sfct_...）或本地所有者身份方可上报语料",
+            }),
+          );
+          return;
+        }
+
+        if (!sessionId) {
+          sendJson(res, 400, envelope(false, null, { code: "INVALID_SESSION_ID", message: "sessionId 不能为空" }));
+          return;
+        }
+        const rawSegments = Array.isArray(b.segments) ? b.segments : [];
+        const now = nowIso();
+        const segments: CorpusSegmentInput[] = [];
+        for (const item of rawSegments.slice(0, 200)) {
+          if (!item || typeof item !== "object") continue;
+          const rec = item as Record<string, unknown>;
+          const loc = typeof rec.loc === "string" ? rec.loc.trim() : "";
+          const role = ["user", "assistant", "system", "tool"].includes(String(rec.role))
+            ? (String(rec.role) as CorpusRole)
+            : null;
+          const text = typeof rec.text === "string" ? rec.text : "";
+          if (!loc || !role || !text.trim()) continue;
+          const recordKind: CorpusRecordKind =
+            rec.recordKind === "tool_summary"
+              ? "tool_summary"
+              : rec.recordKind === "reasoning"
+                ? "reasoning"
+                : "dialogue";
+          segments.push({
+            host,
+            sessionId,
+            loc,
+            part: typeof rec.part === "number" && Number.isInteger(rec.part) && rec.part >= 0 ? rec.part : 0,
+            role,
+            occurredAt:
+              typeof rec.occurredAt === "string" && rec.occurredAt.trim().length > 0
+                ? rec.occurredAt.trim()
+                : now,
+            text,
+            recordKind,
+            sourceKind: typeof rec.sourceKind === "string" ? rec.sourceKind : "http_protocol",
+            speakerId: typeof rec.speakerId === "string" ? rec.speakerId : actorId,
+            speakerName: typeof rec.speakerName === "string" ? rec.speakerName : null,
+            toolName: typeof rec.toolName === "string" ? rec.toolName : null,
+            toolStatus: typeof rec.toolStatus === "string" ? rec.toolStatus : null,
+            ingestMode: "protocol",
+          });
+        }
+        if (segments.length === 0) {
+          sendJson(
+            res,
+            400,
+            envelope(false, null, { code: "EMPTY_SEGMENTS", message: "segments 至少需包含 1 条有效片段（loc/role/text）" }),
+          );
+          return;
+        }
+
+        const cwd =
+          (typeof b.cwd === "string" && b.cwd.trim())
+          || (typeof sessionObj.cwd === "string" && sessionObj.cwd.trim())
+          || null;
+        const projectId =
+          (typeof b.projectId === "string" && b.projectId.trim())
+          || (typeof sessionObj.projectId === "string" && sessionObj.projectId.trim())
+          || deps.engine.resolveProjectIdByCwd(cwd);
+        const rawTier = String(b.privacyTier ?? sessionObj.privacyTier ?? "project_shared");
+        const privacyTier: CorpusPrivacyTier =
+          rawTier === "owner_private" || rawTier === "external_shared" ? rawTier : "project_shared";
+
+        const ingestPromise = deps.corpusIngestClient.enqueueLive({
+          session: {
+            host,
+            sessionId,
+            title:
+              typeof b.title === "string"
+                ? b.title
+                : typeof sessionObj.title === "string"
+                  ? sessionObj.title
+                  : null,
+            cwd,
+            projectId,
+            botId: boundBotId,
+            channelKind,
+            externalThreadId:
+              typeof b.externalThreadId === "string"
+                ? b.externalThreadId
+                : typeof sessionObj.externalThreadId === "string"
+                  ? sessionObj.externalThreadId
+                  : null,
+            privacyTier,
+            isAnalyst: false,
+            startedAt: segments[0]!.occurredAt,
+            lastEventAt: segments[segments.length - 1]!.occurredAt,
+          },
+          segments,
+          ingestMode: "protocol",
+        });
+        await deps.corpusIngestClient.flushNow();
+        const ingestRes = await ingestPromise;
+        deps.engine.recordCorpusAccess({
+          actorKind,
+          actorId,
+          botId: boundBotId,
+          action: "inject",
+          targetKind: "corpus_ingest",
+          targetRef: `${host}:${sessionId}`,
+          privacyTier,
+          decision: "allow",
+          reason: `http_ingest(accepted=${String(ingestRes.accepted)},inserted=${String(ingestRes.inserted)})`,
+        });
+        sendJson(res, 201, envelope(true, ingestRes, null));
+        return;
+      }
+
+      if (
+        method === "POST"
+        && seg.length === 3
+        && seg[0] === "corpus"
+        && seg[1] === "im-webhook"
+        && SAFE_ID_RE.test(seg[2]!)
+      ) {
+        const channel = seg[2]!.toLowerCase();
+        if (!VALID_IM_CHANNELS.has(channel)) {
+          sendJson(
+            res,
+            400,
+            envelope(false, null, {
+              code: "INVALID_IM_CHANNEL",
+              message: `不支持的 IM 渠道「${seg[2]!}」，仅支持 feishu / wecom / weixin / qq`,
+            }),
+          );
+          return;
+        }
+        if (!deps.corpusIngestClient) {
+          sendJson(res, 503, envelope(false, null, { code: "CORPUS_INGEST_UNAVAILABLE", message: "实时语料写入管线未挂载" }));
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const host = `im:${channel}`;
+        const bearer = extractBearerToken(req);
+        const sigHeader =
+          readHeaderString(req, "x-superfish-signature") || readHeaderString(req, "x-hub-signature-256");
+        let actorKind = "bot";
+        let actorId = `im:${channel}`;
+        let boundBotId: string | null = null;
+
+        if (bearer) {
+          const verified = deps.engine.verifyIngestToken(bearer, { host, requiredScope: "corpus.ingest" });
+          if (!verified.ok) {
+            const status = verified.code === "TOKEN_HOST_FORBIDDEN" || verified.code === "TOKEN_SCOPE_FORBIDDEN" ? 403 : 401;
+            sendJson(res, status, envelope(false, null, { code: verified.code, message: verified.message }));
+            return;
+          }
+          boundBotId = verified.data.botId;
+          actorId = verified.data.botId ?? `token:${verified.data.tokenId}`;
+        } else if (sigHeader) {
+          const secretsSetting = deps.engine.getSetting("im_webhook_secrets");
+          const channelSecret =
+            secretsSetting.ok && secretsSetting.data && typeof secretsSetting.data[channel] === "string"
+              ? String(secretsSetting.data[channel]).trim()
+              : (process.env.SUPERFISH_IM_WEBHOOK_SECRET ?? "").trim();
+          if (!channelSecret || !verifyHmacSha256Signature(bodyRes.rawText, channelSecret, sigHeader)) {
+            sendJson(
+              res,
+              401,
+              envelope(false, null, { code: "INVALID_SIGNATURE", message: "IM Webhook HMAC-SHA256 签名校验失败" }),
+            );
+            return;
+          }
+          actorId = `im-webhook:${channel}`;
+        } else if (isOwner) {
+          actorKind = "human";
+          actorId = actorFromBody(b, true);
+          boundBotId = typeof b.botId === "string" && b.botId.trim() ? b.botId.trim() : null;
+        } else {
+          sendJson(
+            res,
+            401,
+            envelope(false, null, {
+              code: "UNAUTHORIZED",
+              message: "IM Webhook 需提供有效 Bearer 收录令牌（sfct_...）或 HMAC-SHA256 签名",
+            }),
+          );
+          return;
+        }
+
+        const externalThreadId = (
+          (typeof b.externalThreadId === "string" && b.externalThreadId.trim())
+          || (typeof b.threadId === "string" && b.threadId.trim())
+          || ""
+        ).slice(0, 160);
+        const text = typeof b.text === "string" ? b.text.trim() : "";
+        if (!externalThreadId || !text) {
+          sendJson(
+            res,
+            400,
+            envelope(false, null, {
+              code: "INVALID_IM_PAYLOAD",
+              message: "externalThreadId（或 threadId）与 text 不能为空",
+            }),
+          );
+          return;
+        }
+        const occurredAt =
+          typeof b.occurredAt === "string" && b.occurredAt.trim().length > 0 ? b.occurredAt.trim() : nowIso();
+        const messageId =
+          typeof b.messageId === "string" && b.messageId.trim().length > 0
+            ? b.messageId.trim()
+            : `msg_${String(Date.now())}`;
+        const speakerId =
+          (typeof b.speakerId === "string" && b.speakerId.trim())
+          || (typeof b.senderId === "string" && b.senderId.trim())
+          || null;
+        const speakerName =
+          (typeof b.speakerName === "string" && b.speakerName.trim())
+          || (typeof b.senderName === "string" && b.senderName.trim())
+          || null;
+        const role: CorpusRole =
+          b.role === "assistant" || b.role === "system" ? b.role : "user";
+        const rawTier = String(b.privacyTier ?? "external_shared");
+        const privacyTier: CorpusPrivacyTier =
+          rawTier === "owner_private" || rawTier === "project_shared" ? rawTier : "external_shared";
+        const projectId = typeof b.projectId === "string" && b.projectId.trim() ? b.projectId.trim() : null;
+
+        const ingestPromise = deps.corpusIngestClient.enqueueLive({
+          session: {
+            host,
+            sessionId: externalThreadId,
+            title: typeof b.title === "string" && b.title.trim() ? b.title.trim() : `${channel} 会话 ${externalThreadId.slice(0, 12)}`,
+            projectId,
+            botId: boundBotId,
+            channelKind: "im_channel",
+            externalThreadId,
+            privacyTier,
+            isAnalyst: false,
+            startedAt: occurredAt,
+            lastEventAt: occurredAt,
+          },
+          segments: [
+            {
+              host,
+              sessionId: externalThreadId,
+              loc: `msg=${messageId}`,
+              part: 0,
+              role,
+              msgId: messageId,
+              occurredAt,
+              text,
+              recordKind: "dialogue",
+              sourceKind: `im_${channel}`,
+              speakerId,
+              speakerName,
+              ingestMode: "protocol",
+            },
+          ],
+          ingestMode: "protocol",
+        });
+        await deps.corpusIngestClient.flushNow();
+        const ingestRes = await ingestPromise;
+        deps.engine.recordCorpusAccess({
+          actorKind,
+          actorId,
+          botId: boundBotId,
+          action: "inject",
+          targetKind: "im_webhook",
+          targetRef: `${host}:${externalThreadId}`,
+          privacyTier,
+          decision: "allow",
+          reason: `im_webhook(${channel},inserted=${String(ingestRes.inserted)})`,
+        });
+        sendJson(res, 201, envelope(true, { channel, host, externalThreadId, ...ingestRes }, null));
+        return;
+      }
+
       // Defense-in-depth: whenever DSH provides an authenticated `peer`, non-owner principals
       // are denied on ALL read (GET) and write endpoints except `/health`.
       if (peer !== undefined && !isOwner) {
@@ -396,6 +801,10 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
       }
 
       if (method === "POST" && parsed.subpath === "/projects") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
@@ -1408,6 +1817,10 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
       }
 
       if (method === "POST" && parsed.subpath === "/memories") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
@@ -1500,6 +1913,10 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
       }
 
       if (method === "POST" && parsed.subpath === "/vault/ingest") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
@@ -1791,6 +2208,10 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
       }
 
       if (method === "POST" && parsed.subpath === "/analysis/batches/pull") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
@@ -1800,14 +2221,26 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
         const gk = ["vault_analysis", "corpus_triage", "corpus_distill"].includes(String(b.groupKind))
           ? (String(b.groupKind) as "vault_analysis" | "corpus_triage" | "corpus_distill")
           : "vault_analysis";
+        const order = b.order === "oldest" ? "oldest" : "newest";
+        const includeSubagents = b.includeSubagents === true;
+        const analystSessionUid = typeof b.analystSessionUid === "string" ? b.analystSessionUid : null;
         const pulled = deps.engine.pullNextAnalysisBatch({
           groupKind: gk,
           batchSize: typeof b.batchSize === "number" ? b.batchSize : undefined,
-          analystSessionUid: typeof b.analystSessionUid === "string" ? b.analystSessionUid : null,
+          analystSessionUid,
+          order,
+          includeSubagents,
         });
         if (!pulled.ok) {
           await respondDomain(pulled);
           return;
+        }
+        if (analystSessionUid && analystSessionUid.trim().length > 0) {
+          deps.onAnalystSessionMarked?.({
+            host: "dsh",
+            sessionId: analystSessionUid.trim(),
+            sessionUid: analystSessionUid.trim(),
+          });
         }
         const shouldAutoRun = b.autoRun === true && pulled.data.items.length > 0 && Boolean(deps.analysisRunner);
         if (shouldAutoRun && deps.analysisRunner) {
@@ -1868,6 +2301,10 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
         && seg[3] === "report"
         && SAFE_ID_RE.test(seg[2]!)
       ) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
           sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
@@ -2182,6 +2619,10 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
       }
 
       if (method === "POST" && seg.length === 3 && seg[0] === "executors" && seg[2] === "probe" && SAFE_ID_RE.test(seg[1]!)) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
         if (!deps.executorRunner) {
           sendJson(res, 503, envelope(false, null, { code: "RUNNER_UNAVAILABLE", message: "Executor runner not attached" }));
           return;
@@ -2353,7 +2794,14 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
         }
         const bodyRes = await readJsonBody(req);
         const actor = bodyRes.ok ? actorFromBody(bodyRes.body, isOwner) : "owner";
-        const backupRes = await deps.engine.runBackup(actor, panelAttribution(isOwner, actor));
+        const includeCorpus =
+          bodyRes.ok && typeof bodyRes.body.includeCorpus === "boolean"
+            ? bodyRes.body.includeCorpus
+            : undefined;
+        const backupRes = await deps.engine.runBackup(actor, {
+          ...panelAttribution(isOwner, actor),
+          ...(includeCorpus !== undefined ? { includeCorpus } : {}),
+        });
         await respondDomain(backupRes, 201);
         return;
       }
@@ -2367,6 +2815,539 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
         const actor = bodyRes.ok ? actorFromBody(bodyRes.body, isOwner) : "owner";
         await respondDomain(
           deps.engine.applyFlagshipPreset(actor, panelAttribution(isOwner, actor)),
+        );
+        return;
+      }
+
+      // ── v2.5 Corpus v3 Governance, Tiering, Backfill, Tokens & Audit API ──
+      if (method === "GET" && parsed.subpath === "/corpus/overview") {
+        const statsRes = deps.engine.getCorpusStorageStats();
+        if (!statsRes.ok) {
+          await respondDomain(statsRes);
+          return;
+        }
+        const liveAdapters: readonly CorpusAdapterStatusView[] =
+          deps.backfillScheduler?.getAdapterStatuses() ?? [];
+        const persistedRes = deps.engine.listAdapterStates();
+        const persistedById = new Map(
+          (persistedRes.ok ? persistedRes.data : []).map((row) => [row.adapterId, row]),
+        );
+        const adapters: CorpusAdapterStatusView[] = liveAdapters.map((a) => {
+          const saved = persistedById.get(a.adapterId);
+          return {
+            ...a,
+            sessionsTracked: Math.max(a.sessionsTracked, saved?.sessionsTracked ?? 0),
+            segmentsIngested: Math.max(a.segmentsIngested, saved?.segmentsIngested ?? 0),
+            lastSyncAt: a.lastSyncAt ?? saved?.lastSyncAt ?? null,
+          };
+        });
+        const emptyProgress: BackfillProgressView = {
+          running: false,
+          totalFiles: 0,
+          processedFiles: 0,
+          totalSegmentsAdded: 0,
+          currentAdapter: null,
+          currentFile: null,
+          startedAt: null,
+          updatedAt: null,
+          lastCompletedAt: null,
+          lastError: null,
+        };
+        const overview: CorpusStorageOverview = {
+          corpusRoot: statsRes.data.corpusRoot,
+          hotDbPath: statsRes.data.hotDbPath,
+          hotDbBytes: statsRes.data.hotDbBytes,
+          hotMaxBytes: statsRes.data.hotMaxBytes,
+          hotUsageRatio: statsRes.data.hotUsageRatio,
+          dialogueSegments: statsRes.data.dialogueSegments,
+          toolSummarySegments: statsRes.data.toolSummarySegments,
+          totalSessions: statsRes.data.totalSessions,
+          coldVolumes: statsRes.data.coldVolumes,
+          missingVolumesCount: statsRes.data.missingVolumesCount,
+          degradedCount: statsRes.data.degradedCount,
+          tombstonesCount: statsRes.data.tombstonesCount,
+          tieringConfig: statsRes.data.tieringConfig,
+          adapters,
+          backfill: deps.backfillScheduler?.getProgress() ?? emptyProgress,
+        };
+        sendJson(res, 200, envelope(true, overview, null));
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/corpus/backfill/trigger") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        if (!deps.backfillScheduler) {
+          sendJson(
+            res,
+            503,
+            envelope(false, null, { code: "BACKFILL_UNAVAILABLE", message: "后台语料补采调度器未挂载" }),
+          );
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const adapterIds = Array.isArray(b.adapterIds)
+          ? b.adapterIds
+              .map((v) => String(v).trim() as CorpusAdapterId)
+              .filter((id) => VALID_ADAPTER_IDS.has(id))
+          : undefined;
+        const maxAgeDays =
+          b.maxAgeDays === null
+            ? null
+            : typeof b.maxAgeDays === "number" && Number.isFinite(b.maxAgeDays)
+              ? b.maxAgeDays
+              : undefined;
+
+        if (b.wait === true) {
+          const summary = await deps.backfillScheduler.triggerBackfillNow(adapterIds, { maxAgeDays });
+          sendJson(
+            res,
+            200,
+            envelope(true, { triggered: summary.skippedReason === null, summary, progress: deps.backfillScheduler.getProgress() }, null),
+          );
+          return;
+        }
+        if (deps.backfillScheduler.isRunning()) {
+          sendJson(
+            res,
+            200,
+            envelope(true, { triggered: false, skippedReason: "already_running", progress: deps.backfillScheduler.getProgress() }, null),
+          );
+          return;
+        }
+        void deps.backfillScheduler.triggerBackfillNow(adapterIds, { maxAgeDays }).catch(() => {});
+        sendJson(res, 202, envelope(true, { triggered: true, progress: deps.backfillScheduler.getProgress() }, null));
+        return;
+      }
+
+      if (
+        method === "POST"
+        && seg.length === 3
+        && seg[0] === "corpus"
+        && seg[1] === "adapters"
+        && SAFE_ID_RE.test(seg[2]!)
+      ) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const adapterId = seg[2]! as CorpusAdapterId;
+        if (!VALID_ADAPTER_IDS.has(adapterId)) {
+          sendJson(res, 400, envelope(false, null, { code: "INVALID_ADAPTER_ID", message: `未知适配器标识：${seg[2]!}` }));
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        if (typeof b.enabled === "boolean") {
+          deps.backfillScheduler?.setAdapterEnabled(adapterId, b.enabled);
+        }
+        const customPaths = Array.isArray(b.customPaths)
+          ? b.customPaths.map((p) => String(p).trim()).filter(Boolean)
+          : undefined;
+        if (customPaths && deps.backfillScheduler) {
+          deps.backfillScheduler.updateConfig({
+            customPaths: { [adapterId]: customPaths },
+          });
+        }
+        const live = deps.backfillScheduler?.getAdapterStatuses().find((a) => a.adapterId === adapterId);
+        const saved = deps.engine.upsertAdapterState({
+          adapterId,
+          displayName: typeof b.displayName === "string" && b.displayName.trim() ? b.displayName.trim() : (live?.displayName ?? adapterId),
+          channelKind: typeof b.channelKind === "string" && b.channelKind.trim() ? b.channelKind.trim() : (live?.channelKind ?? "host_native"),
+          enabled: typeof b.enabled === "boolean" ? b.enabled : live?.enabled,
+          config: {
+            ...(b.config && typeof b.config === "object" && !Array.isArray(b.config)
+              ? (b.config as Record<string, unknown>)
+              : {}),
+            ...(customPaths ? { customPaths } : {}),
+          },
+          status: live?.status,
+          lastSyncAt: live?.lastSyncAt,
+          lastError: live?.lastError ?? undefined,
+          sessionsTracked: live?.sessionsTracked,
+          segmentsIngested: live?.segmentsIngested,
+        });
+        await respondDomain(saved);
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/corpus/tiering") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const action = typeof b.action === "string" ? b.action.trim() : "save";
+        const actor = actorFromBody(b, isOwner);
+
+        if (action === "fold_tools") {
+          if (!deps.corpusIngestClient) {
+            sendJson(res, 503, envelope(false, null, { code: "CORPUS_INGEST_UNAVAILABLE", message: "实时语料写入管线未挂载" }));
+            return;
+          }
+          const curCfg = deps.engine.getCorpusTieringConfig();
+          const retentionDays =
+            typeof b.toolSummaryRetentionDays === "number" && Number.isFinite(b.toolSummaryRetentionDays)
+              ? b.toolSummaryRetentionDays
+              : (curCfg.ok ? curCfg.data.toolSummaryRetentionDays : 90);
+          const result = await deps.corpusIngestClient.foldExpiredToolSummaries(retentionDays);
+          sendJson(res, 200, envelope(true, { action: "fold_tools", result }, null));
+          return;
+        }
+
+        if (action === "roll_volume") {
+          if (!deps.corpusIngestClient) {
+            sendJson(res, 503, envelope(false, null, { code: "CORPUS_INGEST_UNAVAILABLE", message: "实时语料写入管线未挂载" }));
+            return;
+          }
+          const curCfg = deps.engine.getCorpusTieringConfig();
+          const result = await deps.corpusIngestClient.rollColdVolume(
+            curCfg.ok ? curCfg.data : undefined,
+            { force: b.force === true },
+          );
+          sendJson(res, 200, envelope(true, { action: "roll_volume", result }, null));
+          return;
+        }
+
+        const saved = deps.engine.updateCorpusTieringConfig(
+          {
+            ...(typeof b.hotRetentionDays === "number" ? { hotRetentionDays: b.hotRetentionDays } : {}),
+            ...(typeof b.hotMaxBytes === "number" ? { hotMaxBytes: b.hotMaxBytes } : {}),
+            ...(typeof b.toolSummaryRetentionDays === "number"
+              ? { toolSummaryRetentionDays: b.toolSummaryRetentionDays }
+              : {}),
+            ...(typeof b.includeReasoning === "boolean" ? { includeReasoning: b.includeReasoning } : {}),
+          },
+          actor,
+          panelAttribution(isOwner, actor),
+        );
+        if (saved.ok) {
+          deps.backfillScheduler?.updateConfig({ includeReasoning: saved.data.includeReasoning });
+        }
+        await respondDomain(saved);
+        return;
+      }
+
+      if (method === "GET" && parsed.subpath === "/corpus/tokens") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        await respondDomain(deps.engine.listIngestTokens());
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/corpus/tokens") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
+        const channelKind = (["protocol_bot", "im_channel", "cli_executor"].includes(String(b.channelKind))
+          ? String(b.channelKind)
+          : "protocol_bot") as CorpusIngestTokenChannelKind;
+        await respondDomain(
+          deps.engine.createIngestToken(
+            {
+              name: String(b.name ?? ""),
+              botId: typeof b.botId === "string" && b.botId.trim() ? b.botId.trim() : null,
+              channelKind,
+              allowedHosts: Array.isArray(b.allowedHosts) ? b.allowedHosts.map(String) : undefined,
+              scopes: Array.isArray(b.scopes) ? b.scopes.map(String) : undefined,
+            },
+            actor,
+            panelAttribution(isOwner, actor),
+          ),
+          201,
+        );
+        return;
+      }
+
+      if (
+        method === "DELETE"
+        && seg.length === 3
+        && seg[0] === "corpus"
+        && seg[1] === "tokens"
+        && SAFE_ID_RE.test(seg[2]!)
+      ) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        await respondDomain(
+          deps.engine.revokeIngestToken(seg[2]!, "owner", panelAttribution(isOwner, "owner")),
+        );
+        return;
+      }
+
+      if (method === "GET" && parsed.subpath === "/corpus/access-logs") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const limit = Number(sp.get("limit") ?? 100);
+        const rawAction = sp.get("action") ?? "";
+        const action = VALID_CORPUS_ACTIONS.has(rawAction as CorpusAccessAction)
+          ? (rawAction as CorpusAccessAction)
+          : undefined;
+        await respondDomain(
+          deps.engine.listCorpusAccessLogs(Number.isFinite(limit) ? limit : 100, {
+            actorId: sp.get("actorId") ?? undefined,
+            botId: sp.get("botId") ?? undefined,
+            action,
+          }),
+        );
+        return;
+      }
+
+      if (
+        method === "DELETE"
+        && seg.length === 4
+        && seg[0] === "corpus"
+        && seg[1] === "sessions"
+        && SAFE_ID_RE.test(seg[2]!)
+        && SAFE_ID_RE.test(seg[3]!)
+      ) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        if (!deps.corpusIngestClient) {
+          sendJson(res, 503, envelope(false, null, { code: "CORPUS_INGEST_UNAVAILABLE", message: "实时语料写入管线未挂载" }));
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        const actor = bodyRes.ok ? actorFromBody(bodyRes.body, isOwner) : "owner";
+        const reason =
+          bodyRes.ok && typeof bodyRes.body.reason === "string" && bodyRes.body.reason.trim()
+            ? bodyRes.body.reason.trim()
+            : "owner_deleted";
+        const deleted = await deps.corpusIngestClient.deleteSessionWithTombstone(
+          seg[2]!,
+          seg[3]!,
+          reason,
+          actor,
+        );
+        sendJson(res, 200, envelope(true, { host: seg[2]!, sessionId: seg[3]!, ...deleted }, null));
+        return;
+      }
+
+      // ── v2.5 Managed Storage Locations, Relocation & Disk Self-Healing API ─
+      if (method === "GET" && parsed.subpath === "/storage/locations") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const locRes = deps.engine.getStorageLocations();
+        if (!locRes.ok) {
+          await respondDomain(locRes);
+          return;
+        }
+        const activeRes = deps.engine.getActiveStorageRelocationJob();
+        const historyRes = deps.engine.listStorageRelocationJobs(20);
+        sendJson(
+          res,
+          200,
+          envelope(
+            true,
+            {
+              locations: locRes.data,
+              activeJob: activeRes.ok ? activeRes.data : null,
+              history: historyRes.ok ? historyRes.data : [],
+            },
+            null,
+          ),
+        );
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/storage/relocate/preflight") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        if (b.kind !== "corpus" && b.kind !== "vault") {
+          sendJson(res, 400, envelope(false, null, { code: "INVALID_STORAGE_KIND", message: "kind 必须为 corpus 或 vault" }));
+          return;
+        }
+        await respondDomain(
+          deps.engine.preflightStorageRelocation(b.kind as ManagedStorageKind, String(b.targetPath ?? "")),
+        );
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/storage/relocate/start") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        if (b.kind !== "corpus" && b.kind !== "vault") {
+          sendJson(res, 400, envelope(false, null, { code: "INVALID_STORAGE_KIND", message: "kind 必须为 corpus 或 vault" }));
+          return;
+        }
+        const actor = actorFromBody(b, isOwner);
+        const startedRes = deps.engine.startStorageRelocation(
+          {
+            kind: b.kind as ManagedStorageKind,
+            targetPath: String(b.targetPath ?? ""),
+            cleanupSource: b.cleanupSource === true,
+            actorId: actor,
+          },
+          panelAttribution(isOwner, actor),
+        );
+        if (!startedRes.ok) {
+          const status = startedRes.code === "RELOCATION_IN_PROGRESS" ? 409 : 400;
+          sendJson(res, status, envelope(false, null, { code: startedRes.code, message: startedRes.message }));
+          return;
+        }
+        if (startedRes.effects.length > 0) {
+          await deps.outbox.flush(startedRes.effects);
+        }
+        sendJson(res, 202, envelope(true, { jobId: startedRes.data.jobId, job: startedRes.data }, null));
+        return;
+      }
+
+      if (
+        method === "GET"
+        && seg.length === 4
+        && seg[0] === "storage"
+        && seg[1] === "relocate"
+        && seg[2] === "jobs"
+        && SAFE_ID_RE.test(seg[3]!)
+      ) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        await respondDomain(deps.engine.getStorageRelocationJob(seg[3]!));
+        return;
+      }
+
+      if (method === "GET" && parsed.subpath === "/storage/reconcile") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const reportRes = deps.engine.reconcileManagedStorage();
+        if (!reportRes.ok) {
+          await respondDomain(reportRes);
+          return;
+        }
+        const missingRes = deps.engine.listMissingVaultDocs();
+        sendJson(
+          res,
+          200,
+          envelope(
+            true,
+            {
+              report: reportRes.data,
+              missingVaultDocs: missingRes.ok ? missingRes.data : [],
+            },
+            null,
+          ),
+        );
+        return;
+      }
+
+      if (
+        method === "POST"
+        && seg.length === 5
+        && seg[0] === "storage"
+        && seg[1] === "vault"
+        && seg[2] === "missing"
+        && seg[4] === "restore"
+        && SAFE_ID_RE.test(seg[3]!)
+      ) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        const actor = bodyRes.ok ? actorFromBody(bodyRes.body, isOwner) : "owner";
+        await respondDomain(
+          deps.engine.restoreMissingVaultDoc(seg[3]!, actor, panelAttribution(isOwner, actor)),
+        );
+        return;
+      }
+
+      if (
+        method === "POST"
+        && seg.length === 5
+        && seg[0] === "storage"
+        && seg[1] === "vault"
+        && seg[2] === "missing"
+        && seg[4] === "confirm-delete"
+        && SAFE_ID_RE.test(seg[3]!)
+      ) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        const actor = bodyRes.ok ? actorFromBody(bodyRes.body, isOwner) : "owner";
+        const reason =
+          bodyRes.ok && typeof bodyRes.body.reason === "string" && bodyRes.body.reason.trim()
+            ? bodyRes.body.reason.trim()
+            : "user_confirmed_delete";
+        await respondDomain(
+          deps.engine.confirmDeleteMissingVaultDoc(seg[3]!, reason, actor, panelAttribution(isOwner, actor)),
+        );
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/storage/vault/rebind-root") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const actor = actorFromBody(b, isOwner);
+        await respondDomain(
+          deps.engine.rebindMissingVaultRoot(
+            String(b.rootFingerprint ?? ""),
+            String(b.newRootPath ?? ""),
+            actor,
+            panelAttribution(isOwner, actor),
+          ),
         );
         return;
       }

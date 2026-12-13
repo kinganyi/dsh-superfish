@@ -8,7 +8,9 @@
  *      foreign_keys = ON
  *      recursive_triggers = ON
  *      busy_timeout = 5000
- *  - Every RO connection passes `{ readOnly: true }` and NEVER runs write PRAGMAs or creates files.
+ *  - Every RO connection passes `{ readOnly: true }`, sets connection-local `PRAGMA busy_timeout`
+ *    (so concurrent RW writers never trigger immediate `SQLITE_BUSY`), and NEVER runs write PRAGMAs
+ *    or creates/modifies files on disk.
  *  - `readPragmaString` / `readPragmaInt` enforce a strict `/^[a-z_]+$/i` identifier whitelist.
  *  - `prepareBigIntSafe` enables `setReadBigInts(true)` so tables containing 64-bit `*_mtime_ns`
  *    columns never throw `RangeError` on `node:sqlite`.
@@ -68,14 +70,16 @@ export function openSqlite(dbPath: string, options: OpenSqliteOptions = {}): Sql
   const db = readOnly
     ? new DatabaseSyncCtor(dbPath, { readOnly: true })
     : new DatabaseSyncCtor(dbPath);
-  if (!readOnly) {
-    const busyMs = options.busyTimeoutMs ?? 5000;
+  const busyMs = Math.max(100, Math.floor(options.busyTimeoutMs ?? 5000));
+  if (readOnly) {
+    db.exec(`PRAGMA busy_timeout = ${String(busyMs)};`);
+  } else {
     db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
       PRAGMA recursive_triggers = ON;
-      PRAGMA busy_timeout = ${String(Math.max(100, Math.floor(busyMs)))};
+      PRAGMA busy_timeout = ${String(busyMs)};
     `);
   }
   return db;

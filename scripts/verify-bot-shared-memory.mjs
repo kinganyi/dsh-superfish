@@ -677,7 +677,7 @@ await test("10. Concurrent same-BOT duplicate writes dedup to 1 row (bypassing s
       st = SqliteStorage.open({ dataDir: copyDir });
       const health = st.getMigrationHealth();
       assert.equal(health.memory.ok, true, `Memory v3 health failed: ${JSON.stringify(health.memory)}`);
-      assert.equal(health.memory.version, 3, "Migrated prod copy memory.sqlite must be v3");
+      assert.ok(health.memory.version >= 3, `Migrated prod copy memory.sqlite must be >= v3, got ${health.memory.version}`);
 
       const uqIdx = st.memoryDb
         .prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='uq_mem_entries_dedup'")

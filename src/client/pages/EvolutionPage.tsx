@@ -12,9 +12,11 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
+  superfishApi,
   type AiTaskDto,
   type AnalysisBatchDto,
   type AnalysisOverviewDto,
+  type CorpusStorageOverviewDto,
   type DecisionProposalDto,
   type EvolutionInboxDto,
 } from "../api.ts";
@@ -23,6 +25,7 @@ import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
 import {
   AI_TASK_STATUS_META,
   labelAiTaskKind,
+  labelCorpusAdapter,
   labelParkReason,
   labelRequestedBy,
   labelScopeShort,
@@ -58,9 +61,14 @@ const SIGNAL_KIND_LABELS: Readonly<Record<string, string>> = {
 
 const ANALYSIS_GROUP_ZH: Readonly<Record<string, string>> = {
   vault_analysis: "知识库分析组",
-  corpus_triage: "语料一阶粗筛",
-  corpus_distill: "语料二阶深炼",
+  corpus_triage: "全域语料一阶粗筛",
+  corpus_distill: "全域语料二阶深炼",
 };
+
+const CORPUS_ORDER_OPTIONS: readonly SfSelectOption<"newest" | "oldest">[] = [
+  { value: "newest", label: "最新对话优先（默认）", hint: "优先筛查刚收录的近期对话" },
+  { value: "oldest", label: "历史存量续跑", hint: "从较早未筛查的历史对话续跑" },
+];
 
 const ANALYSIS_PHASE_META: Readonly<
   Record<string, { readonly label: string; readonly tone: "neutral" | "accent" | "warn" | "danger" | "ok" }>
@@ -121,6 +129,10 @@ export function EvolutionPage(props: {
 }): ReactNode {
   const [inbox, setInbox] = useState<EvolutionInboxDto | null>(null);
   const [tasks, setTasks] = useState<readonly AiTaskDto[]>([]);
+  const [corpusOverview, setCorpusOverview] = useState<CorpusStorageOverviewDto | null>(null);
+  const [corpusOverviewUpdatedAt, setCorpusOverviewUpdatedAt] = useState<string | null>(null);
+  const [corpusOrder, setCorpusOrder] = useState<"newest" | "oldest">("newest");
+  const [includeSubagents, setIncludeSubagents] = useState<boolean>(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -153,9 +165,10 @@ export function EvolutionPage(props: {
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError(null);
-    const [inboxRes, tasksRes] = await Promise.all([
+    const [inboxRes, tasksRes, corpusRes] = await Promise.all([
       fetchSuperfish<EvolutionInboxDto>("/evolution/inbox"),
       fetchSuperfish<readonly AiTaskDto[]>("/evolution/tasks"),
+      superfishApi.getCorpusOverview(),
     ]);
     if (!inboxRes.ok) {
       setError({ code: inboxRes.code, message: inboxRes.message });
@@ -167,6 +180,10 @@ export function EvolutionPage(props: {
       setTasks(tasksRes.data);
     } else {
       setError({ code: tasksRes.code, message: `后台任务列表读取失败：${tasksRes.message}` });
+    }
+    if (corpusRes.ok) {
+      setCorpusOverview(corpusRes.data);
+      setCorpusOverviewUpdatedAt(corpusRes.ts || new Date().toISOString());
     }
     setFocusIdx((prev) => {
       const len = inboxRes.data.ready.length;
@@ -194,25 +211,40 @@ export function EvolutionPage(props: {
     () => (analysis?.recentBatches ?? []).some((b) => b.status === "running"),
     [analysis?.recentBatches],
   );
+  const isBackfillRunning = corpusOverview?.backfill.running === true;
 
-  // Live 1500ms polling while any analysis batch is actively running (zero timer leak on stop/unmount)
+  // Live 1500ms polling while any analysis batch or corpus backfill is actively running (zero timer leak on stop/unmount)
   useEffect(() => {
-    if (!hasRunningBatch) return;
+    if (!hasRunningBatch && !isBackfillRunning) return;
     let cancelled = false;
     const poll = async (): Promise<void> => {
-      const [ovRes, inboxRes] = await Promise.all([
-        fetchSuperfish<AnalysisOverviewDto>("/analysis/overview"),
-        fetchSuperfish<EvolutionInboxDto>("/evolution/inbox"),
-      ]);
-      if (cancelled) return;
-      if (inboxRes.ok) {
-        setInbox(
-          ovRes.ok
-            ? { ...inboxRes.data, analysisOverview: ovRes.data }
-            : inboxRes.data,
-        );
-      } else if (ovRes.ok) {
-        setInbox((prev) => (prev ? { ...prev, analysisOverview: ovRes.data } : prev));
+      if (hasRunningBatch) {
+        const [ovRes, inboxRes, corpusRes] = await Promise.all([
+          fetchSuperfish<AnalysisOverviewDto>("/analysis/overview"),
+          fetchSuperfish<EvolutionInboxDto>("/evolution/inbox"),
+          superfishApi.getCorpusOverview(),
+        ]);
+        if (cancelled) return;
+        if (inboxRes.ok) {
+          setInbox(
+            ovRes.ok
+              ? { ...inboxRes.data, analysisOverview: ovRes.data }
+              : inboxRes.data,
+          );
+        } else if (ovRes.ok) {
+          setInbox((prev) => (prev ? { ...prev, analysisOverview: ovRes.data } : prev));
+        }
+        if (corpusRes.ok) {
+          setCorpusOverview(corpusRes.data);
+          setCorpusOverviewUpdatedAt(corpusRes.ts || new Date().toISOString());
+        }
+      } else {
+        const corpusRes = await superfishApi.getCorpusOverview();
+        if (cancelled) return;
+        if (corpusRes.ok) {
+          setCorpusOverview(corpusRes.data);
+          setCorpusOverviewUpdatedAt(corpusRes.ts || new Date().toISOString());
+        }
       }
     };
     const timer = setInterval(() => {
@@ -222,7 +254,7 @@ export function EvolutionPage(props: {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [hasRunningBatch]);
+  }, [hasRunningBatch, isBackfillRunning]);
 
   const startEdit = useCallback((p: DecisionProposalDto) => {
     setRejectingId(null);
@@ -358,14 +390,12 @@ export function EvolutionPage(props: {
   ): Promise<void> => {
     setBusyId(`pull:${groupKind}`);
     setError(null);
-    const res = await fetchSuperfish<{
-      readonly batch: AnalysisBatchDto;
-      readonly items: ReadonlyArray<Record<string, unknown>>;
-      readonly running?: boolean;
-    }>("/analysis/batches/pull", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ groupKind, batchSize, autoRun: true }),
+    const isCorpusGroup = groupKind === "corpus_triage" || groupKind === "corpus_distill";
+    const res = await superfishApi.pullAnalysisBatch({
+      groupKind,
+      batchSize,
+      autoRun: true,
+      ...(isCorpusGroup ? { order: corpusOrder, includeSubagents } : {}),
     });
     setBusyId(null);
     if (!res.ok) {
@@ -376,11 +406,34 @@ export function EvolutionPage(props: {
     setNotice(
       res.data.items.length > 0
         ? res.data.running
-          ? `已启动「${ANALYSIS_GROUP_ZH[groupKind]}」后台分析（共 ${res.data.items.length} 条样本），实时进度将在下方持续刷新。`
+          ? `已启动「${ANALYSIS_GROUP_ZH[groupKind]}」后台分析（共 ${res.data.items.length} 条样本${isCorpusGroup ? ` · ${corpusOrder === "newest" ? "最新对话优先" : "历史存量续跑"}${includeSubagents ? " · 含子代理" : " · 仅主会话"}` : ""}），实时进度将在下方持续刷新。`
           : `已为「${ANALYSIS_GROUP_ZH[groupKind]}」拉取新批次（共 ${res.data.items.length} 条只读样本，可断点续跑）。`
         : `「${ANALYSIS_GROUP_ZH[groupKind]}」当前没有待处理的未扫描样本。`,
     );
     await loadAll();
+  };
+
+  const triggerQuickBackfill = async (): Promise<void> => {
+    setBusyId("corpus:backfill");
+    setError(null);
+    const res = await superfishApi.triggerCorpusBackfill();
+    setBusyId(null);
+    if (!res.ok) {
+      setError({ code: res.code, message: `触发全域语料补采失败：${res.message}` });
+      return;
+    }
+    if (res.data.triggered) {
+      setNotice("已触发后台限流断层补采，新收录的对话段将自动汇入全域语料库。");
+    } else if (res.data.skippedReason === "already_running") {
+      setNotice("后台断层补采已在运行中，实时进度会自动刷新。");
+    } else {
+      setNotice("已完成补采状态检查。");
+    }
+    const ov = await superfishApi.getCorpusOverview();
+    if (ov.ok) {
+      setCorpusOverview(ov.data);
+      setCorpusOverviewUpdatedAt(ov.ts || new Date().toISOString());
+    }
   };
 
   const abortAnalysisBatch = async (batchId: string): Promise<void> => {
@@ -1002,33 +1055,149 @@ export function EvolutionPage(props: {
                 </button>
               </div>
 
-              <div style={{ padding: 12, borderRadius: 9, background: "var(--sf-surface-subtle)", border: "1px solid var(--sf-border)", display: "flex", flexDirection: "column", gap: 8 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <strong style={{ fontSize: 13.5 }}>历史语料分析组</strong>
-                  <Badge tone="neutral">
+              <div style={{ padding: 12, borderRadius: 9, background: "var(--sf-surface-subtle)", border: "1px solid var(--sf-border)", display: "flex", flexDirection: "column", gap: 9 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <strong style={{ fontSize: 13.5 }}>全域语料分析组</strong>
+                    <Badge tone="neutral">纯手工触发 · 零自动消耗</Badge>
+                  </div>
+                  <Badge tone="accent">
                     已粗筛 {analysis.corpusTriagedSegments} / {analysis.corpusTotalSegments} 段
                   </Badge>
                 </div>
-                <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
-                  高价值 {analysis.corpusHighValueSegments} 段 · 跳过噪音 {analysis.corpusJunkSegments} 段 · 自动防递归排除 {analysis.analystSessionsExcluded} 个分析会话（绝不污染原库）。
+
+                {/* Live Realtime Corpus Ingestion Overview */}
+                {corpusOverview && (
+                  <div
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      background: "var(--sf-surface)",
+                      border: "1px solid var(--sf-border)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 6,
+                      fontSize: 12,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <span className="sf-num" style={{ color: "var(--sf-ink-2)" }}>
+                        实时收录：对话 <strong>{corpusOverview.dialogueSegments}</strong> 段 · 工具摘要 <strong>{corpusOverview.toolSummarySegments}</strong> 段 · 会话 <strong>{corpusOverview.totalSessions}</strong> 个 · L2 冷分卷 <strong>{corpusOverview.coldVolumes.length}</strong> 个
+                      </span>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <Badge tone={corpusOverview.backfill.running ? "accent" : "ok"}>
+                          {corpusOverview.backfill.running
+                            ? `14 天断层补采中 ${corpusOverview.backfill.processedFiles}/${corpusOverview.backfill.totalFiles}`
+                            : "实时收录就绪"}
+                        </Badge>
+                        <button
+                          type="button"
+                          className="sf-btn"
+                          style={{ padding: "2px 8px", fontSize: 11 }}
+                          disabled={busyId === "corpus:backfill" || corpusOverview.backfill.running}
+                          onClick={() => void triggerQuickBackfill()}
+                        >
+                          {busyId === "corpus:backfill" || corpusOverview.backfill.running ? "补采中…" : "立即补采"}
+                        </button>
+                      </div>
+                    </div>
+
+                    {corpusOverview.backfill.running && corpusOverview.backfill.totalFiles > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                        <div style={{ height: 5, borderRadius: 999, background: "var(--sf-border)", overflow: "hidden" }}>
+                          <div
+                            style={{
+                              height: "100%",
+                              width: `${Math.min(100, Math.round((corpusOverview.backfill.processedFiles / Math.max(1, corpusOverview.backfill.totalFiles)) * 100))}%`,
+                              borderRadius: 999,
+                              background: "var(--sf-accent)",
+                              transition: "width 240ms ease",
+                            }}
+                          />
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--sf-ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {corpusOverview.backfill.currentAdapter ? `当前来源：${labelCorpusAdapter(corpusOverview.backfill.currentAdapter)} · ` : ""}
+                          新增 {corpusOverview.backfill.totalSegmentsAdded} 段
+                          {corpusOverview.backfill.currentFile ? ` · ${corpusOverview.backfill.currentFile}` : ""}
+                        </div>
+                      </div>
+                    )}
+
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, fontSize: 11, color: "var(--sf-ink-3)", flexWrap: "wrap" }}>
+                      <span>
+                        {corpusOverview.backfill.lastCompletedAt
+                          ? `最近补采完成：${corpusOverview.backfill.lastCompletedAt.slice(0, 19).replace("T", " ")}`
+                          : "仅在启动延后或手动触发时做 14 天断层补采"}
+                      </span>
+                      {corpusOverviewUpdatedAt && (
+                        <span className="sf-mono">
+                          实时同步：{corpusOverviewUpdatedAt.slice(11, 19)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Exact Triage Breakdown Counters */}
+                <div style={{ fontSize: 12, color: "var(--sf-ink-2)", lineHeight: 1.5 }}>
+                  高价值 <strong>{analysis.corpusHighValueSegments}</strong> 段 · 跳过噪音{" "}
+                  <strong>{analysis.corpusJunkSegments}</strong> 段 · 普通略过{" "}
+                  <strong>
+                    {Math.max(
+                      0,
+                      analysis.corpusTriagedSegments - analysis.corpusHighValueSegments - analysis.corpusJunkSegments,
+                    )}
+                  </strong>{" "}
+                  段 · 防递归排除 <strong>{analysis.analystSessionsExcluded}</strong> 个分析会话（绝不污染原库）。
                 </div>
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="sf-btn sf-btn-primary"
-                    disabled={busyId === "pull:corpus_triage"}
-                    onClick={() => void pullAnalysisBatch("corpus_triage", 50)}
-                  >
-                    一阶粗筛 (50 段)
-                  </button>
-                  <button
-                    type="button"
-                    className="sf-btn"
-                    disabled={busyId === "pull:corpus_distill" || analysis.corpusHighValueSegments === 0}
-                    onClick={() => void pullAnalysisBatch("corpus_distill", 20)}
-                  >
-                    二阶深炼 (20 段)
-                  </button>
+
+                {/* Manual-Only Analysis Controls (Order SfSelect + Subagent Toggle) */}
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                    <SfSelect
+                      ariaLabel="语料分析排序策略"
+                      value={corpusOrder}
+                      options={CORPUS_ORDER_OPTIONS}
+                      onChange={setCorpusOrder}
+                      style={{ minWidth: 190 }}
+                    />
+                    <label
+                      style={{
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                        fontSize: 12,
+                        color: "var(--sf-ink-2)",
+                        cursor: "pointer",
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={includeSubagents}
+                        onChange={(e) => setIncludeSubagents(e.target.checked)}
+                      />
+                      纳入子代理对话（默认仅筛主会话）
+                    </label>
+                  </div>
+
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="sf-btn sf-btn-primary"
+                      disabled={busyId === "pull:corpus_triage"}
+                      onClick={() => void pullAnalysisBatch("corpus_triage", 50)}
+                    >
+                      {busyId === "pull:corpus_triage" ? "启动中…" : "一阶粗筛 (50 段)"}
+                    </button>
+                    <button
+                      type="button"
+                      className="sf-btn"
+                      disabled={busyId === "pull:corpus_distill" || analysis.corpusHighValueSegments === 0}
+                      onClick={() => void pullAnalysisBatch("corpus_distill", 20)}
+                    >
+                      {busyId === "pull:corpus_distill" ? "启动中…" : "二阶深炼 (20 段)"}
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>

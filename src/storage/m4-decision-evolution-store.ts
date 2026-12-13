@@ -3,6 +3,15 @@
  * HumanSignalBus (`mem_outcome_signals` -> silent calibration/negative cases + attention decay),
  * and 3-Stage Lock-Free `sf_ai_tasks` Queue.
  */
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import type {
+  CorpusAccessAction,
+  CorpusAccessLogView,
+  CorpusIngestTokenChannelKind,
+  CorpusIngestTokenView,
+  CorpusPrivacyTier,
+  CreatedCorpusIngestToken,
+} from "../domain/corpus-v3.ts";
 import {
   buildHumanStoryCard,
   classifyProposalRiskTier,
@@ -20,7 +29,7 @@ import {
   type PreflightCheckSummary,
   type ReplayCaseInput,
 } from "../domain/decision-evolution.ts";
-import { contentHash } from "../domain/hashing.ts";
+import { contentHash, sha256Hex } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
 import type { M3MemoryVaultStore } from "./m3-memory-vault-store.ts";
@@ -39,6 +48,80 @@ function strOrNull(v: unknown): string | null {
 }
 
 export const DEFAULT_AI_TASK_STALE_LEASE_MS = 180_000;
+const ZOMBIE_ANALYSIS_BATCH_MS = 30 * 60_000;
+const EXTERNAL_BOT_STALE_MIN_MS = 60 * 60_000;
+
+export class AnalysisBatchConflictError extends Error {
+  readonly code = "ANALYSIS_BATCH_CONFLICT";
+  readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
+  readonly activeBatchId: string;
+
+  constructor(groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill", activeBatchId: string) {
+    super(`ANALYSIS_BATCH_CONFLICT: 分析组「${groupKind}」已有运行中批次（${activeBatchId}），请等待完成或先中止后再拉取`);
+    this.name = "AnalysisBatchConflictError";
+    this.groupKind = groupKind;
+    this.activeBatchId = activeBatchId;
+  }
+}
+
+export interface AnalysisProposalInput {
+  readonly scopeId: string;
+  readonly kind: "rule" | "lesson" | "procedure" | "preference";
+  readonly title: string;
+  readonly body: string;
+  readonly sourceRefs?: readonly unknown[];
+}
+
+export type M4AnalysisBatchProgressPatch = Omit<AnalysisBatchProgressPatch, "proposals"> & {
+  readonly proposals?: readonly AnalysisProposalInput[];
+  readonly managedBy?: "analysis_runner" | "external_bot";
+  readonly distilledSegmentIds?: readonly number[];
+};
+
+export interface MarkSessionAnalystResult {
+  readonly sessionUid: string;
+  readonly host: string;
+  readonly sessionId: string;
+  readonly created: boolean;
+  readonly corpusMirrored: boolean;
+}
+
+export interface CorpusAdapterStateRow {
+  readonly adapterId: string;
+  readonly displayName: string;
+  readonly channelKind: string;
+  readonly enabled: boolean;
+  readonly config: Record<string, unknown>;
+  readonly status: string;
+  readonly lastSyncAt: string | null;
+  readonly lastError: string;
+  readonly sessionsTracked: number;
+  readonly segmentsIngested: number;
+  readonly updatedAt: string;
+}
+
+function formatCorpusSourcePointer(host: string, sessionId: string, loc: string, part?: number): string {
+  const suffix = part != null && Number.isInteger(part) && part > 0 ? `.${String(part)}` : "";
+  return `corpus:${host.trim()}:${sessionId.trim()}#${loc.trim()}${suffix}`;
+}
+
+function mergeUniqueSourceRefs(primary: readonly unknown[], extra: readonly unknown[]): unknown[] {
+  const out: unknown[] = [];
+  const seen = new Set<string>();
+  for (const item of [...primary, ...extra]) {
+    if (item === null || item === undefined) continue;
+    let key: string;
+    try {
+      key = typeof item === "string" ? `str:${item}` : `json:${JSON.stringify(item)}`;
+    } catch {
+      key = String(item);
+    }
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
 
 export interface AiTaskRowView {
   readonly taskId: string;
@@ -271,18 +354,30 @@ export class M4DecisionEvolutionStore {
     readonly body: string;
     readonly proposedBy: string;
     readonly autoPreflight?: boolean;
+    readonly sourceRefs?: readonly unknown[];
   }): DecisionProposalView {
     const proposalId = nextId("admission");
     const now = nowIso();
     const hash = contentHash(input.title, input.body);
+    const sourceRefsJson = JSON.stringify(input.sourceRefs ?? []);
     this.memoryDb
       .prepare(
         `INSERT INTO mem_admissions
          (proposal_id, scope_id, kind, title, body, content_hash, status, ready_state, gates_json,
-          story_card_json, cold_start_flag, preflight_json, proposed_by, proposed_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'proposed', 'brewing', '{}', '{}', 0, '{}', ?, ?)`,
+          story_card_json, cold_start_flag, preflight_json, source_refs_json, proposed_by, proposed_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'proposed', 'brewing', '{}', '{}', 0, '{}', ?, ?, ?)`,
       )
-      .run(proposalId, input.scopeId.trim(), input.kind, input.title.trim(), input.body, hash, input.proposedBy, now);
+      .run(
+        proposalId,
+        input.scopeId.trim(),
+        input.kind,
+        input.title.trim(),
+        input.body,
+        hash,
+        sourceRefsJson,
+        input.proposedBy,
+        now,
+      );
 
     if (input.autoPreflight !== false) {
       return this.runPreflightForProposal(proposalId)!;
@@ -631,13 +726,18 @@ export class M4DecisionEvolutionStore {
     // Publish directly into active MemoryDB (`mem_entries`) with dynamically resolved scopeKind
     const scopeId = String(row.scope_id);
     const scopeKind = this.resolveMemoryScopeKind(scopeId);
+    const admissionSourceRefs = parseJsonSafe<unknown[]>(row.source_refs_json, []);
+    const mergedSourceRefs = mergeUniqueSourceRefs(
+      [{ kind: "admission", id: params.proposalId }],
+      admissionSourceRefs,
+    );
     const writeRes = this.m3.writeMemory({
       scopeKind,
       scopeId,
       kind: String(row.kind) as "rule" | "lesson" | "procedure" | "preference",
       title: finalTitle,
       body: finalBody,
-      sourceRefs: [{ kind: "admission", id: params.proposalId }],
+      sourceRefs: mergedSourceRefs,
       aiVisible: true,
       createdByKind: "human",
       createdById: params.actorId,
@@ -1196,9 +1296,23 @@ export class M4DecisionEvolutionStore {
   getAnalysisOverview(): AnalysisOverviewView {
     const vaultTotalDocs = Number(this.memoryDb.prepare("SELECT count(*) AS n FROM vault_doc").get()?.n ?? 0);
     const vaultAnalyzedDocs = Number(this.controlDb.prepare("SELECT count(*) AS n FROM sf_vault_doc_meta").get()?.n ?? 0);
-    const corpusTotalSegments = Number(
-      this.corpusDb.prepare("SELECT count(*) AS n FROM corpus_segment WHERE shadowed = 0").get()?.n ?? 0,
-    );
+    let corpusTotalSegments = 0;
+    try {
+      corpusTotalSegments = Number(
+        this.corpusDb
+          .prepare(
+            `SELECT count(*) AS n
+             FROM corpus_segment c
+             JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
+             WHERE c.shadowed = 0 AND c.record_kind = 'dialogue' AND COALESCE(s.is_analyst, 0) = 0`,
+          )
+          .get()?.n ?? 0,
+      );
+    } catch {
+      corpusTotalSegments = Number(
+        this.corpusDb.prepare("SELECT count(*) AS n FROM corpus_segment WHERE shadowed = 0").get()?.n ?? 0,
+      );
+    }
     const corpusTriagedSegments = Number(
       this.controlDb.prepare("SELECT count(*) AS n FROM sf_corpus_triage").get()?.n ?? 0,
     );
@@ -1228,242 +1342,512 @@ export class M4DecisionEvolutionStore {
     };
   }
 
+  /**
+   * Anti-Recursion Gate (Gate 1/3): atomically UPSERTs `sf_sessions.is_analyst = 1`
+   * even if `SessionRuntime`'s 150ms micro-batch has not yet flushed the session row!
+   * Also attempts best-effort mirror onto `corpus_session` if writable, returning coordinates
+   * for upper-layer mirroring when `corpusDb` is read-only.
+   */
+  markSessionAnalyst(
+    sessionUidOrHostSid: string,
+    options?: { readonly host?: string; readonly botId?: string | null },
+  ): MarkSessionAnalystResult {
+    const clean = sessionUidOrHostSid.trim();
+    if (!clean) {
+      throw new Error("INVALID_ANALYST_SESSION: sessionUidOrHostSid cannot be empty");
+    }
+    const now = nowIso();
+    let result: { sessionUid: string; host: string; sessionId: string; created: boolean };
+
+    const existing = this.controlDb
+      .prepare("SELECT session_uid, host, session_id FROM sf_sessions WHERE session_uid = ? OR session_id = ? LIMIT 1")
+      .get(clean, clean);
+    if (existing) {
+      const sessionUid = String(existing.session_uid);
+      const host = String(existing.host);
+      const sessionId = String(existing.session_id);
+      this.controlDb
+        .prepare("UPDATE sf_sessions SET is_analyst = 1, last_seen_at = COALESCE(last_seen_at, ?) WHERE session_uid = ?")
+        .run(now, sessionUid);
+      result = { sessionUid, host, sessionId, created: false };
+    } else {
+      // Resolve a valid FK `bot_id` from `sf_bots` (never fail FK on empty DB!)
+      let resolvedBotId: string | null = null;
+      if (options?.botId && options.botId.trim().length > 0) {
+        const b = this.controlDb.prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ? LIMIT 1").get(options.botId.trim());
+        if (b) resolvedBotId = String(b.bot_id);
+      }
+      if (!resolvedBotId) {
+        const flagship = this.controlDb
+          .prepare("SELECT bot_id FROM sf_bots WHERE is_flagship = 1 AND status = 'active' LIMIT 1")
+          .get();
+        if (flagship) resolvedBotId = String(flagship.bot_id);
+      }
+      if (!resolvedBotId) {
+        const anyBot = this.controlDb.prepare("SELECT bot_id FROM sf_bots ORDER BY created_at ASC LIMIT 1").get();
+        if (anyBot) resolvedBotId = String(anyBot.bot_id);
+      }
+      if (!resolvedBotId) {
+        resolvedBotId = "bot_analyst_guard";
+        this.controlDb
+          .prepare(
+            `INSERT OR IGNORE INTO sf_bots (bot_id, name, scope_kind, scope_id, status, active_version, is_flagship, created_at)
+             VALUES (?, '分析防递归守护', 'org', 'org', 'active', 1, 0, ?)`,
+          )
+          .run(resolvedBotId, now);
+      }
+
+      const host = options?.host?.trim() || "dsh";
+      const isUidForm = clean.startsWith("ses_");
+      const sessionUid = isUidForm ? clean : nextId("session");
+      const sessionId = clean;
+      this.controlDb
+        .prepare(
+          `INSERT INTO sf_sessions
+           (session_uid, host, session_id, bot_id, title, status, opened_at, last_seen_at, is_analyst)
+           VALUES (?, ?, ?, ?, '分析组会话（防递归标记）', 'active', ?, ?, 1)
+           ON CONFLICT(host, session_id) DO UPDATE SET
+             is_analyst = 1,
+             last_seen_at = excluded.last_seen_at`,
+        )
+        .run(sessionUid, host, sessionId, resolvedBotId, now, now);
+
+      const row = this.controlDb
+        .prepare("SELECT session_uid, host, session_id FROM sf_sessions WHERE host = ? AND session_id = ? LIMIT 1")
+        .get(host, sessionId);
+      result = {
+        sessionUid: row ? String(row.session_uid) : sessionUid,
+        host,
+        sessionId,
+        created: true,
+      };
+    }
+
+    let corpusMirrored = false;
+    try {
+      const info = this.corpusDb
+        .prepare("UPDATE corpus_session SET is_analyst = 1 WHERE session_uid = ? OR (host = ? AND session_id = ?) OR session_id = ?")
+        .run(result.sessionUid, result.host, result.sessionId, result.sessionId);
+      corpusMirrored = Number(info.changes ?? 0) > 0;
+    } catch {
+      // Expected when `corpusDb` is opened read-only; caller mirrors via corpus worker
+      corpusMirrored = false;
+    }
+
+    return { ...result, corpusMirrored };
+  }
+
+  private releaseBatchClaimedItems(batchId: string, now: string): number {
+    const info = this.controlDb
+      .prepare(
+        `UPDATE sf_analysis_batch_items
+         SET status = 'released', updated_at = ?
+         WHERE batch_id = ? AND status = 'claimed'`,
+      )
+      .run(now, batchId);
+    return Number(info.changes ?? 0);
+  }
+
   pullNextAnalysisBatch(params: {
     readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
     readonly batchSize?: number;
     readonly analystSessionUid?: string | null;
+    readonly order?: "newest" | "oldest";
+    readonly includeSubagents?: boolean;
+    readonly source?: "backend_runner" | "external_bot";
   }): {
     readonly batch: AnalysisBatchView;
     readonly items: ReadonlyArray<Record<string, unknown>>;
   } {
     const now = nowIso();
-    // Recursion Guard: immediately flag the analyst session so its own dialogue NEVER re-enters corpus analysis!
-    if (params.analystSessionUid && params.analystSessionUid.trim().length > 0) {
-      const sid = params.analystSessionUid.trim();
-      this.controlDb
-        .prepare("UPDATE sf_sessions SET is_analyst = 1 WHERE session_uid = ? OR session_id = ?")
-        .run(sid, sid);
-    }
+    const nowMs = Date.now();
 
-    const batchId = nextId("analysisBatch");
-    const items: Array<Record<string, unknown>> = [];
-    let stage = 1;
-    let cursorStart = 0;
-    let cursorEnd = 0;
-
-    if (params.groupKind === "vault_analysis") {
-      const limit = Math.max(1, Math.min(30, Math.floor(params.batchSize ?? 10)));
-      const analyzedSet = new Set(
-        this.controlDb
-          .prepare("SELECT doc_id FROM sf_vault_doc_meta")
-          .all()
-          .map((r) => String(r.doc_id)),
-      );
-      // Step 1: Lightweight metadata scan only (NEVER load all vault_version.body rows into memory!)
-      const metaRows = this.memoryDb
-        .prepare(
-          `SELECT doc_id, rel_path, title, current_version, ai_visible
-           FROM vault_doc
-           ORDER BY rel_path ASC`,
-        )
-        .all();
-      const selectedMeta: Array<{
-        readonly docId: string;
-        readonly relPath: string;
-        readonly title: string;
-        readonly currentVersion: number;
-        readonly aiVisible: boolean;
-      }> = [];
-      let idx = 0;
-      for (const row of metaRows) {
-        idx += 1;
-        const docId = String(row.doc_id);
-        if (analyzedSet.has(docId)) continue;
-        if (selectedMeta.length === 0) cursorStart = idx;
-        cursorEnd = idx;
-        selectedMeta.push({
-          docId,
-          relPath: String(row.rel_path),
-          title: String(row.title || row.rel_path),
-          currentVersion: Number(row.current_version ?? 0),
-          aiVisible: Number(row.ai_visible ?? 1) === 1,
-        });
-        if (selectedMeta.length >= limit) break;
+    return inImmediateTx(this.controlDb, () => {
+      // 1. Atomic Anti-Recursion Guard: UPSERT `sf_sessions.is_analyst = 1` immediately!
+      const cleanAnalystSid =
+        typeof params.analystSessionUid === "string" && params.analystSessionUid.trim().length > 0
+          ? params.analystSessionUid.trim()
+          : null;
+      if (cleanAnalystSid) {
+        this.markSessionAnalyst(cleanAnalystSid);
       }
 
-      // Step 2: Fetch `vault_version.body` ONLY for the selected batch of N doc_ids
-      const bodyByDocVer = new Map<string, string>();
-      if (selectedMeta.length > 0) {
-        const docIds = selectedMeta.map((m) => m.docId);
-        const ph = docIds.map(() => "?").join(", ");
-        const verRows = this.memoryDb
-          .prepare(
-            `SELECT v.doc_id, v.version, v.body
-             FROM vault_version v
-             JOIN vault_doc d ON d.doc_id = v.doc_id AND d.current_version = v.version
-             WHERE v.doc_id IN (${ph})`,
-          )
-          .all(...docIds);
-        for (const v of verRows) {
-          bodyByDocVer.set(`${String(v.doc_id)}:${String(v.version)}`, String(v.body ?? ""));
+      // 2. Same-`groupKind` Concurrency Protection (auto-reap genuine zombies >= 30min; reject active duplicate pulls!)
+      const activeRows = this.controlDb
+        .prepare(
+          `SELECT batch_id, updated_at, summary_json FROM sf_analysis_batches
+           WHERE group_kind = ? AND status = 'running'
+           ORDER BY created_at DESC`,
+        )
+        .all(params.groupKind);
+      for (const active of activeRows) {
+        const activeId = String(active.batch_id);
+        const updatedMs = Date.parse(String(active.updated_at ?? ""));
+        const isZombie = Number.isFinite(updatedMs) && nowMs - updatedMs >= ZOMBIE_ANALYSIS_BATCH_MS;
+        if (isZombie) {
+          const prevSum = parseJsonSafe<Record<string, unknown>>(active.summary_json, {});
+          this.controlDb
+            .prepare("UPDATE sf_analysis_batches SET status = 'failed', summary_json = ?, updated_at = ? WHERE batch_id = ?")
+            .run(
+              JSON.stringify({
+                ...prevSum,
+                phase: "failed",
+                errorMessage: "检测到超时僵尸批次，已自动回收并释放未完成样本",
+                finishedAt: now,
+              }),
+              now,
+              activeId,
+            );
+          this.releaseBatchClaimedItems(activeId, now);
+          continue;
         }
+        throw new AnalysisBatchConflictError(params.groupKind, activeId);
       }
 
-      for (const meta of selectedMeta) {
-        const body = bodyByDocVer.get(`${meta.docId}:${String(meta.currentVersion)}`) ?? "";
-        items.push({
-          docId: meta.docId,
-          relPath: meta.relPath,
-          title: meta.title,
-          aiVisible: meta.aiVisible,
-          excerpt: body.slice(0, 1200),
-        });
-      }
-    } else if (params.groupKind === "corpus_triage") {
-      const limit = Math.max(1, Math.min(200, Math.floor(params.batchSize ?? 50)));
-      const analystHostIds = new Set(
-        this.controlDb
-          .prepare("SELECT session_id FROM sf_sessions WHERE is_analyst = 1")
-          .all()
-          .map((r) => String(r.session_id)),
-      );
-      const maxTriaged = Number(
-        this.controlDb.prepare("SELECT COALESCE(MAX(segment_id), 0) AS mx FROM sf_corpus_triage").get()?.mx ?? 0,
-      );
-      const maxRunningEnd = Number(
-        this.controlDb
-          .prepare(
-            "SELECT COALESCE(MAX(cursor_end), 0) AS mx FROM sf_analysis_batches WHERE group_kind = 'corpus_triage' AND status IN ('running', 'done')",
-          )
-          .get()?.mx ?? 0,
-      );
-      const afterId = Math.max(maxTriaged, maxRunningEnd);
-      const rows = this.corpusDb
-        .prepare(
-          `SELECT id, host, session_id, role, occurred_at, text
-           FROM corpus_segment
-           WHERE shadowed = 0 AND id > ?
-           ORDER BY id ASC LIMIT ?`,
-        )
-        .all(afterId, limit * 3);
+      const batchId = nextId("analysisBatch");
+      const items: Array<Record<string, unknown>> = [];
+      const claimedItems: Array<{ readonly itemKey: string; readonly segmentId: number | null; readonly docId: string | null }> = [];
+      let stage = 1;
+      let cursorStart = 0;
+      let cursorEnd = 0;
 
-      for (const r of rows) {
-        const hostSid = String(r.session_id);
-        if (analystHostIds.has(hostSid)) continue;
-        const segId = Number(r.id);
-        if (items.length === 0) cursorStart = segId;
-        cursorEnd = segId;
-        items.push({
-          segmentId: segId,
-          host: String(r.host),
-          sessionId: hostSid,
-          role: String(r.role),
-          occurredAt: String(r.occurred_at),
-          excerpt: String(r.text ?? "").slice(0, 500),
-        });
-        if (items.length >= limit) break;
-      }
-    } else {
-      // Stage 2: Deep Distillation over high_value triaged segments (read-only on corpus.sqlite!)
-      stage = 2;
-      const limit = Math.max(1, Math.min(50, Math.floor(params.batchSize ?? 20)));
-      const afterId = Number(
-        this.controlDb
+      if (params.groupKind === "vault_analysis") {
+        const limit = Math.max(1, Math.min(30, Math.floor(params.batchSize ?? 10)));
+        const analyzedSet = new Set(
+          this.controlDb
+            .prepare("SELECT doc_id FROM sf_vault_doc_meta")
+            .all()
+            .map((r) => String(r.doc_id)),
+        );
+        const claimedDocSet = new Set(
+          this.controlDb
+            .prepare("SELECT doc_id FROM sf_analysis_batch_items WHERE doc_id IS NOT NULL AND status = 'claimed'")
+            .all()
+            .map((r) => String(r.doc_id)),
+        );
+        // Step 1: Lightweight metadata scan only (NEVER load all vault_version.body rows into memory!)
+        const metaRows = this.memoryDb
           .prepare(
-            "SELECT COALESCE(MAX(cursor_end), 0) AS mx FROM sf_analysis_batches WHERE group_kind = 'corpus_distill' AND status IN ('running', 'done')",
+            `SELECT doc_id, rel_path, title, current_version, ai_visible
+             FROM vault_doc
+             ORDER BY rel_path ASC`,
           )
-          .get()?.mx ?? 0,
-      );
-      const hvRows = this.controlDb
-        .prepare(
-          `SELECT segment_id, reason, bot_id FROM sf_corpus_triage
-           WHERE verdict = 'high_value' AND segment_id > ?
-           ORDER BY segment_id ASC LIMIT ?`,
-        )
-        .all(afterId, limit);
-      if (hvRows.length > 0) {
-        const segIds = hvRows.map((hv) => Number(hv.segment_id));
-        const ph = segIds.map(() => "?").join(", ");
-        const segRows = this.corpusDb
-          .prepare(`SELECT id, host, session_id, role, occurred_at, text FROM corpus_segment WHERE id IN (${ph})`)
-          .all(...segIds);
-        const segMap = new Map<number, Record<string, unknown>>();
-        for (const sr of segRows) {
-          segMap.set(Number(sr.id), sr);
-        }
-        for (const hv of hvRows) {
-          const segId = Number(hv.segment_id);
-          const seg = segMap.get(segId);
-          if (!seg) continue;
-          if (items.length === 0) cursorStart = segId;
-          cursorEnd = segId;
-          items.push({
-            segmentId: segId,
-            host: String(seg.host),
-            sessionId: String(seg.session_id),
-            role: String(seg.role),
-            occurredAt: String(seg.occurred_at),
-            triageReason: String(hv.reason ?? ""),
-            excerpt: String(seg.text ?? "").slice(0, 1200),
+          .all();
+        const selectedMeta: Array<{
+          readonly docId: string;
+          readonly relPath: string;
+          readonly title: string;
+          readonly currentVersion: number;
+          readonly aiVisible: boolean;
+        }> = [];
+        let idx = 0;
+        for (const row of metaRows) {
+          idx += 1;
+          const docId = String(row.doc_id);
+          if (analyzedSet.has(docId) || claimedDocSet.has(docId)) continue;
+          if (selectedMeta.length === 0) cursorStart = idx;
+          cursorEnd = idx;
+          selectedMeta.push({
+            docId,
+            relPath: String(row.rel_path),
+            title: String(row.title || row.rel_path),
+            currentVersion: Number(row.current_version ?? 0),
+            aiVisible: Number(row.ai_visible ?? 1) === 1,
           });
+          if (selectedMeta.length >= limit) break;
+        }
+
+        // Step 2: Fetch `vault_version.body` ONLY for the selected batch of N doc_ids
+        const bodyByDocVer = new Map<string, string>();
+        if (selectedMeta.length > 0) {
+          const docIds = selectedMeta.map((m) => m.docId);
+          const ph = docIds.map(() => "?").join(", ");
+          const verRows = this.memoryDb
+            .prepare(
+              `SELECT v.doc_id, v.version, v.body
+               FROM vault_version v
+               JOIN vault_doc d ON d.doc_id = v.doc_id AND d.current_version = v.version
+               WHERE v.doc_id IN (${ph})`,
+            )
+            .all(...docIds);
+          for (const v of verRows) {
+            bodyByDocVer.set(`${String(v.doc_id)}:${String(v.version)}`, String(v.body ?? ""));
+          }
+        }
+
+        for (const meta of selectedMeta) {
+          const body = bodyByDocVer.get(`${meta.docId}:${String(meta.currentVersion)}`) ?? "";
+          items.push({
+            docId: meta.docId,
+            relPath: meta.relPath,
+            title: meta.title,
+            aiVisible: meta.aiVisible,
+            excerpt: body.slice(0, 1200),
+          });
+          claimedItems.push({ itemKey: `doc:${meta.docId}`, segmentId: null, docId: meta.docId });
+        }
+      } else if (params.groupKind === "corpus_triage") {
+        const limit = Math.max(1, Math.min(200, Math.floor(params.batchSize ?? 50)));
+        const order: "newest" | "oldest" = params.order === "oldest" ? "oldest" : "newest";
+        const includeSubagents = params.includeSubagents === true;
+        const analystHostIds = new Set<string>();
+        for (const r of this.controlDb.prepare("SELECT session_id, session_uid FROM sf_sessions WHERE is_analyst = 1").all()) {
+          analystHostIds.add(String(r.session_id));
+          analystHostIds.add(String(r.session_uid));
+        }
+        const triagedSet = new Set<number>(
+          this.controlDb
+            .prepare("SELECT segment_id FROM sf_corpus_triage")
+            .all()
+            .map((r) => Number(r.segment_id)),
+        );
+        const claimedSegSet = new Set<number>(
+          this.controlDb
+            .prepare("SELECT segment_id FROM sf_analysis_batch_items WHERE segment_id IS NOT NULL AND status = 'claimed'")
+            .all()
+            .map((r) => Number(r.segment_id)),
+        );
+
+        // Paginated SQL scan with direct SQL filtering (`shadowed=0`, `record_kind='dialogue'`, `is_analyst=0`, `origin='main'`)
+        // Eliminates >150 consecutive analyst/triaged segments stalling bug AND zero MAX(cursor_end) holes!
+        const pageSize = Math.max(limit * 3, 200);
+        let pageCursor: number | null = null;
+        const originClause = includeSubagents ? "" : "AND s.origin = 'main'";
+        const orderDir = order === "oldest" ? "ASC" : "DESC";
+        const maxPages = 500;
+
+        for (let page = 0; page < maxPages && items.length < limit; page += 1) {
+          const cursorCond =
+            pageCursor === null
+              ? ""
+              : order === "oldest"
+                ? "AND c.id > ?"
+                : "AND c.id < ?";
+          const sql = `SELECT c.id, c.host, c.session_id, c.loc, c.part, c.role, c.occurred_at, c.text,
+                              s.title AS session_title, s.privacy_tier
+                       FROM corpus_segment c
+                       JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
+                       WHERE c.shadowed = 0
+                         AND c.record_kind = 'dialogue'
+                         AND COALESCE(s.is_analyst, 0) = 0
+                         ${originClause}
+                         ${cursorCond}
+                       ORDER BY c.id ${orderDir}
+                       LIMIT ?`;
+          const rows: Record<string, unknown>[] = pageCursor === null
+            ? this.corpusDb.prepare(sql).all(pageSize)
+            : this.corpusDb.prepare(sql).all(pageCursor, pageSize);
+          if (rows.length === 0) break;
+
+          for (const r of rows) {
+            const segId = Number(r.id);
+            pageCursor = segId;
+            const hostSid = String(r.session_id);
+            if (analystHostIds.has(hostSid)) continue;
+            if (triagedSet.has(segId) || claimedSegSet.has(segId)) continue;
+            if (cursorStart === 0 || segId < cursorStart) cursorStart = segId;
+            if (segId > cursorEnd) cursorEnd = segId;
+            const host = String(r.host);
+            const loc = String(r.loc ?? "");
+            const part = Number(r.part ?? 0);
+            items.push({
+              segmentId: segId,
+              host,
+              sessionId: hostSid,
+              loc,
+              part,
+              role: String(r.role),
+              occurredAt: String(r.occurred_at),
+              sessionTitle: strOrNull(r.session_title),
+              pointer: formatCorpusSourcePointer(host, hostSid, loc, part),
+              excerpt: String(r.text ?? "").slice(0, 500),
+            });
+            claimedItems.push({ itemKey: `seg:${segId}`, segmentId: segId, docId: null });
+            if (items.length >= limit) break;
+          }
+
+          if (rows.length < pageSize) break;
+        }
+      } else {
+        // Stage 2: Deep Distillation over `high_value` AND `distilled_at IS NULL` triaged segments
+        stage = 2;
+        const limit = Math.max(1, Math.min(50, Math.floor(params.batchSize ?? 20)));
+        const orderDir = params.order === "newest" ? "DESC" : "ASC";
+        const analystHostIds = new Set<string>();
+        for (const r of this.controlDb.prepare("SELECT session_id, session_uid FROM sf_sessions WHERE is_analyst = 1").all()) {
+          analystHostIds.add(String(r.session_id));
+          analystHostIds.add(String(r.session_uid));
+        }
+
+        const pageSize = Math.max(limit * 2, 50);
+        let lastSegCursor: number | null = null;
+        for (let page = 0; page < 200 && items.length < limit; page += 1) {
+          const cursorCond =
+            lastSegCursor === null
+              ? ""
+              : orderDir === "ASC"
+                ? "AND t.segment_id > ?"
+                : "AND t.segment_id < ?";
+          const hvSql = `SELECT t.segment_id, t.reason, t.bot_id
+                         FROM sf_corpus_triage t
+                         WHERE t.verdict = 'high_value'
+                           AND t.distilled_at IS NULL
+                           AND NOT EXISTS (
+                             SELECT 1 FROM sf_analysis_batch_items bi
+                             WHERE bi.segment_id = t.segment_id AND bi.status = 'claimed'
+                           )
+                           ${cursorCond}
+                         ORDER BY t.segment_id ${orderDir}
+                         LIMIT ?`;
+          const hvRows: Record<string, unknown>[] = lastSegCursor === null
+            ? this.controlDb.prepare(hvSql).all(pageSize)
+            : this.controlDb.prepare(hvSql).all(lastSegCursor, pageSize);
+          if (hvRows.length === 0) break;
+
+          const segIds = hvRows.map((hv) => Number(hv.segment_id));
+          lastSegCursor = segIds[segIds.length - 1]!;
+          const ph = segIds.map(() => "?").join(", ");
+          const segRows = this.corpusDb
+            .prepare(
+              `SELECT c.id, c.host, c.session_id, c.loc, c.part, c.role, c.occurred_at, c.text,
+                      s.title AS session_title
+               FROM corpus_segment c
+               JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
+               WHERE c.id IN (${ph})
+                 AND c.shadowed = 0
+                 AND c.record_kind = 'dialogue'
+                 AND COALESCE(s.is_analyst, 0) = 0`,
+            )
+            .all(...segIds);
+          const segMap = new Map<number, Record<string, unknown>>();
+          for (const sr of segRows) {
+            segMap.set(Number(sr.id), sr);
+          }
+          for (const hv of hvRows) {
+            const segId = Number(hv.segment_id);
+            const seg = segMap.get(segId);
+            if (!seg) continue;
+            const hostSid = String(seg.session_id);
+            if (analystHostIds.has(hostSid)) continue;
+            if (cursorStart === 0 || segId < cursorStart) cursorStart = segId;
+            if (segId > cursorEnd) cursorEnd = segId;
+            const host = String(seg.host);
+            const loc = String(seg.loc ?? "");
+            const part = Number(seg.part ?? 0);
+            const fullText = String(seg.text ?? "");
+            items.push({
+              segmentId: segId,
+              host,
+              sessionId: hostSid,
+              loc,
+              part,
+              role: String(seg.role),
+              occurredAt: String(seg.occurred_at),
+              sessionTitle: strOrNull(seg.session_title),
+              pointer: formatCorpusSourcePointer(host, hostSid, loc, part),
+              triageReason: String(hv.reason ?? ""),
+              text: fullText,
+              excerpt: fullText.slice(0, 1200),
+            });
+            claimedItems.push({ itemKey: `seg:${segId}`, segmentId: segId, docId: null });
+            if (items.length >= limit) break;
+          }
+          if (hvRows.length < pageSize) break;
         }
       }
-    }
 
-    const status = items.length > 0 ? "running" : "done";
-    const initialSummary = items.length > 0
-      ? {
-          processedCount: 0,
-          phase: "queued",
-          currentLabel: "已拉取样本，等待后台分析执行…",
-          modelUsed: "",
-          errorMessage: null,
-          startedAt: now,
-          finishedAt: null,
-          classificationsSaved: 0,
-          triageSaved: 0,
-          proposalsCreated: 0,
+      const status = items.length > 0 ? "running" : "done";
+      const managedBy = params.source ?? (cleanAnalystSid ? "external_bot" : "backend_runner");
+      const initialSummary = items.length > 0
+        ? {
+            processedCount: 0,
+            phase: "queued",
+            currentLabel: "已拉取样本，等待后台分析执行…",
+            modelUsed: "",
+            errorMessage: null,
+            startedAt: now,
+            finishedAt: null,
+            classificationsSaved: 0,
+            triageSaved: 0,
+            proposalsCreated: 0,
+            managedBy,
+          }
+        : {
+            processedCount: 0,
+            phase: "done",
+            currentLabel: "当前无待分析样本",
+            modelUsed: "",
+            errorMessage: null,
+            startedAt: now,
+            finishedAt: now,
+            classificationsSaved: 0,
+            triageSaved: 0,
+            proposalsCreated: 0,
+            managedBy,
+          };
+      this.controlDb
+        .prepare(
+          `INSERT INTO sf_analysis_batches
+           (batch_id, group_kind, stage, cursor_start, cursor_end, item_count, status, analyst_session_uid,
+            kept_count, junk_count, proposals_created, summary_json, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?)`,
+        )
+        .run(
+          batchId,
+          params.groupKind,
+          stage,
+          cursorStart,
+          cursorEnd,
+          items.length,
+          status,
+          cleanAnalystSid,
+          JSON.stringify(initialSummary),
+          now,
+          now,
+        );
+
+      if (claimedItems.length > 0) {
+        const insClaim = this.controlDb.prepare(
+          `INSERT INTO sf_analysis_batch_items (batch_id, item_key, segment_id, doc_id, status, updated_at)
+           VALUES (?, ?, ?, ?, 'claimed', ?)`,
+        );
+        for (const ci of claimedItems) {
+          insClaim.run(batchId, ci.itemKey, ci.segmentId, ci.docId, now);
         }
-      : {
-          processedCount: 0,
-          phase: "done",
-          currentLabel: "当前无待分析样本",
-          modelUsed: "",
-          errorMessage: null,
-          startedAt: now,
-          finishedAt: now,
-          classificationsSaved: 0,
-          triageSaved: 0,
-          proposalsCreated: 0,
-        };
-    this.controlDb
-      .prepare(
-        `INSERT INTO sf_analysis_batches
-         (batch_id, group_kind, stage, cursor_start, cursor_end, item_count, status, analyst_session_uid,
-          kept_count, junk_count, proposals_created, summary_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?)`,
-      )
-      .run(
-        batchId,
-        params.groupKind,
-        stage,
-        cursorStart,
-        cursorEnd,
-        items.length,
-        status,
-        params.analystSessionUid ?? null,
-        JSON.stringify(initialSummary),
-        now,
-        now,
-      );
+      }
 
-    const row = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(batchId)!;
-    return { batch: this.mapAnalysisBatch(row), items };
+      // Record corpus access audit when pulling corpus batches
+      if (items.length > 0 && (params.groupKind === "corpus_triage" || params.groupKind === "corpus_distill")) {
+        this.controlDb
+          .prepare(
+            `INSERT INTO sf_corpus_access_log
+             (access_id, actor_kind, actor_id, bot_id, session_uid, action, target_kind, target_ref, privacy_tier, decision, reason, created_at)
+             VALUES (?, ?, ?, NULL, ?, ?, 'analysis_batch', ?, 'owner_private', 'allow', ?, ?)`,
+          )
+          .run(
+            nextId("corpusAccess"),
+            cleanAnalystSid ? "bot" : "worker",
+            cleanAnalystSid ?? "analysis-runner",
+            cleanAnalystSid,
+            params.groupKind === "corpus_triage" ? "triage_pull" : "distill_pull",
+            batchId,
+            `pulled=${items.length}`,
+            now,
+          );
+      }
+
+      const row = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(batchId)!;
+      return { batch: this.mapAnalysisBatch(row), items };
+    });
   }
 
-  updateAnalysisBatchProgress(batchId: string, patch: AnalysisBatchProgressPatch): AnalysisBatchView | null {
+  updateAnalysisBatchProgress(batchId: string, patch: M4AnalysisBatchProgressPatch): AnalysisBatchView | null {
     const existing = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(batchId);
     if (!existing) return null;
+    // State-machine race guard: never overwrite an already finished/aborted/failed batch!
+    if (String(existing.status) !== "running") {
+      return this.mapAnalysisBatch(existing);
+    }
     const now = nowIso();
     const prevSummary = parseJsonSafe<Record<string, unknown>>(existing.summary_json, {});
 
@@ -1473,8 +1857,19 @@ export class M4DecisionEvolutionStore {
     let junkAdded = 0;
     let proposalsAdded = 0;
 
-    if ((patch.classifications && patch.classifications.length > 0) || (patch.triageVerdicts && patch.triageVerdicts.length > 0)) {
+    const hasControlUpdates =
+      (patch.classifications && patch.classifications.length > 0)
+      || (patch.triageVerdicts && patch.triageVerdicts.length > 0)
+      || (patch.distilledSegmentIds && patch.distilledSegmentIds.length > 0);
+
+    if (hasControlUpdates) {
       inImmediateTx(this.controlDb, () => {
+        const markDocDone = this.controlDb.prepare(
+          "UPDATE sf_analysis_batch_items SET status = 'done', updated_at = ? WHERE batch_id = ? AND doc_id = ? AND status = 'claimed'",
+        );
+        const markSegDone = this.controlDb.prepare(
+          "UPDATE sf_analysis_batch_items SET status = 'done', updated_at = ? WHERE batch_id = ? AND segment_id = ? AND status = 'claimed'",
+        );
         for (const c of patch.classifications ?? []) {
           if (!c.docId || !c.category.trim()) continue;
           this.controlDb
@@ -1488,11 +1883,13 @@ export class M4DecisionEvolutionStore {
                  updated_at = excluded.updated_at`,
             )
             .run(c.docId, c.category.trim(), (c.summary ?? "").trim(), batchId, now);
+          markDocDone.run(now, batchId, c.docId);
           classificationsAdded += 1;
         }
 
         for (const t of patch.triageVerdicts ?? []) {
           if (!Number.isFinite(t.segmentId)) continue;
+          const segId = Math.floor(t.segmentId);
           const verdict = t.verdict === "high_value" || t.verdict === "junk" ? t.verdict : "skip";
           if (verdict === "high_value") keptAdded += 1;
           if (verdict === "junk") junkAdded += 1;
@@ -1507,8 +1904,23 @@ export class M4DecisionEvolutionStore {
                  bot_id = excluded.bot_id,
                  triaged_at = excluded.triaged_at`,
             )
-            .run(Math.floor(t.segmentId), batchId, verdict, (t.reason ?? "").trim(), t.botId ?? null, now);
+            .run(segId, batchId, verdict, (t.reason ?? "").trim(), t.botId ?? null, now);
+          markSegDone.run(now, batchId, segId);
           triageAdded += 1;
+        }
+
+        for (const rawSegId of patch.distilledSegmentIds ?? []) {
+          if (!Number.isFinite(rawSegId)) continue;
+          const segId = Math.floor(rawSegId);
+          this.controlDb
+            .prepare(
+              `UPDATE sf_corpus_triage
+               SET distilled_at = COALESCE(distilled_at, ?),
+                   distilled_batch_id = COALESCE(distilled_batch_id, ?)
+               WHERE segment_id = ?`,
+            )
+            .run(now, batchId, segId);
+          markSegDone.run(now, batchId, segId);
         }
       });
     }
@@ -1523,6 +1935,7 @@ export class M4DecisionEvolutionStore {
           body: p.body.trim(),
           proposedBy: `analysis:${batchId}`,
           autoPreflight: true,
+          sourceRefs: p.sourceRefs,
         });
         proposalsAdded += 1;
       } catch {
@@ -1545,6 +1958,7 @@ export class M4DecisionEvolutionStore {
       ...(patch.errorMessage !== undefined ? { errorMessage: patch.errorMessage } : {}),
       ...(patch.startedAt !== undefined ? { startedAt: patch.startedAt } : {}),
       ...(patch.finishedAt !== undefined ? { finishedAt: patch.finishedAt } : {}),
+      managedBy: patch.managedBy ?? (typeof prevSummary.managedBy === "string" ? prevSummary.managedBy : "analysis_runner"),
       classificationsSaved: prevClassSaved + classificationsAdded,
       triageSaved: prevTriageSaved + triageAdded,
       proposalsCreated: prevProposals + proposalsAdded,
@@ -1554,7 +1968,7 @@ export class M4DecisionEvolutionStore {
       .prepare(
         `UPDATE sf_analysis_batches
          SET kept_count = ?, junk_count = ?, proposals_created = ?, summary_json = ?, updated_at = ?
-         WHERE batch_id = ?`,
+         WHERE batch_id = ? AND status = 'running'`,
       )
       .run(
         prevKept + keptAdded,
@@ -1575,44 +1989,128 @@ export class M4DecisionEvolutionStore {
     processedCount?: number,
     phase: "failed" | "aborted" = "failed",
   ): AnalysisBatchView | null {
-    const existing = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(batchId);
-    if (!existing) return null;
-    const now = nowIso();
-    const prevSummary = parseJsonSafe<Record<string, unknown>>(existing.summary_json, {});
-    const nextSummary: Record<string, unknown> = {
-      ...prevSummary,
-      ...(processedCount !== undefined ? { processedCount: Math.max(0, Math.floor(processedCount)) } : {}),
-      phase,
-      errorMessage: errorMessage.trim() || (phase === "aborted" ? "已由用户手动中止" : "后台分析执行失败"),
-      finishedAt: now,
-    };
-    this.controlDb
-      .prepare(
-        `UPDATE sf_analysis_batches
-         SET status = 'failed', summary_json = ?, updated_at = ?
-         WHERE batch_id = ?`,
-      )
-      .run(JSON.stringify(nextSummary), now, batchId);
-    const updated = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(batchId)!;
-    return this.mapAnalysisBatch(updated);
+    return inImmediateTx(this.controlDb, () => {
+      const existing = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(batchId);
+      if (!existing) return null;
+      // Never clobber an already completed batch
+      if (String(existing.status) === "done") {
+        return this.mapAnalysisBatch(existing);
+      }
+      const now = nowIso();
+      const prevSummary = parseJsonSafe<Record<string, unknown>>(existing.summary_json, {});
+      const nextSummary: Record<string, unknown> = {
+        ...prevSummary,
+        ...(processedCount !== undefined ? { processedCount: Math.max(0, Math.floor(processedCount)) } : {}),
+        phase,
+        errorMessage: errorMessage.trim() || (phase === "aborted" ? "已由用户手动中止" : "后台分析执行失败"),
+        finishedAt: now,
+      };
+      this.controlDb
+        .prepare(
+          `UPDATE sf_analysis_batches
+           SET status = 'failed', summary_json = ?, updated_at = ?
+           WHERE batch_id = ? AND status IN ('queued', 'running')`,
+        )
+        .run(JSON.stringify(nextSummary), now, batchId);
+      // Zero cursor holes: immediately release every unprocessed 'claimed' item back to the pullable pool!
+      this.releaseBatchClaimedItems(batchId, now);
+      const updated = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(batchId)!;
+      return this.mapAnalysisBatch(updated);
+    });
   }
 
-  reapStaleAnalysisBatches(activeBatchIds: ReadonlySet<string>, staleMs: number = 10 * 60_000): number {
+  markAnalysisBatchAborted(
+    batchId: string,
+    reason: string = "已由用户手动中止",
+    processedCount?: number,
+  ): AnalysisBatchView | null {
+    return this.failAnalysisBatch(batchId, reason, processedCount, "aborted");
+  }
+
+  /**
+   * Synchronously marks active in-flight running batches as aborted and releases their claimed items
+   * during host/plugin shutdown so restart can resume immediately without waiting 10 minutes.
+   */
+  interruptRunningBatchesOnDispose(
+    activeBatchIds?: ReadonlySet<string>,
+    reason: string = "宿主退出或插件卸载，批次已安全中止并释放未完成样本",
+  ): number {
+    return inImmediateTx(this.controlDb, () => {
+      const rows = this.controlDb
+        .prepare("SELECT batch_id, analyst_session_uid, summary_json FROM sf_analysis_batches WHERE status = 'running'")
+        .all();
+      let interrupted = 0;
+      const now = nowIso();
+      for (const r of rows) {
+        const batchId = String(r.batch_id);
+        if (activeBatchIds) {
+          if (!activeBatchIds.has(batchId)) continue;
+        } else {
+          const summary = parseJsonSafe<Record<string, unknown>>(r.summary_json, {});
+          const isExternalBot = Boolean(r.analyst_session_uid) && summary.managedBy !== "analysis_runner";
+          if (isExternalBot) continue;
+        }
+        const prevSummary = parseJsonSafe<Record<string, unknown>>(r.summary_json, {});
+        this.controlDb
+          .prepare(
+            `UPDATE sf_analysis_batches
+             SET status = 'failed', summary_json = ?, updated_at = ?
+             WHERE batch_id = ? AND status = 'running'`,
+          )
+          .run(
+            JSON.stringify({
+              ...prevSummary,
+              phase: "aborted",
+              errorMessage: reason,
+              finishedAt: now,
+            }),
+            now,
+            batchId,
+          );
+        this.releaseBatchClaimedItems(batchId, now);
+        interrupted += 1;
+      }
+      return interrupted;
+    });
+  }
+
+  reapStaleAnalysisBatches(
+    activeBatchIds: ReadonlySet<string>,
+    staleMs: number = 10 * 60_000,
+    options?: { readonly onlyBackendRunner?: boolean },
+  ): number {
     const safeStaleMs = Math.max(1_000, Math.floor(staleMs));
     const nowMs = Date.now();
     const rows = this.controlDb
-      .prepare("SELECT batch_id, updated_at FROM sf_analysis_batches WHERE status = 'running'")
+      .prepare("SELECT batch_id, analyst_session_uid, summary_json, updated_at FROM sf_analysis_batches WHERE status = 'running'")
       .all();
     let reaped = 0;
     for (const r of rows) {
       const batchId = String(r.batch_id);
       if (activeBatchIds.has(batchId)) continue;
+      const summary = parseJsonSafe<Record<string, unknown>>(r.summary_json, {});
+      const isBackendRunner = summary.managedBy === "analysis_runner" || !r.analyst_session_uid;
+      if (options?.onlyBackendRunner === true && !isBackendRunner) continue;
+      // Protect long-running external BOT batches from premature reaping by backend 10-min reaper
+      const effectiveStaleMs =
+        !isBackendRunner && options?.onlyBackendRunner !== false
+          ? Math.max(safeStaleMs * 6, EXTERNAL_BOT_STALE_MIN_MS)
+          : safeStaleMs;
       const updatedMs = Date.parse(String(r.updated_at ?? ""));
-      if (Number.isFinite(updatedMs) && nowMs - updatedMs < safeStaleMs) continue;
+      if (Number.isFinite(updatedMs) && nowMs - updatedMs < effectiveStaleMs) continue;
       this.failAnalysisBatch(batchId, "上次宿主退出时未完成，可重新拉取继续", undefined, "failed");
       reaped += 1;
     }
     return reaped;
+  }
+
+  reapStaleRunningBatches(
+    staleMs: number = 10 * 60_000,
+    options?: { readonly onlyBackendRunner?: boolean; readonly activeBatchIds?: ReadonlySet<string> },
+  ): number {
+    return this.reapStaleAnalysisBatches(options?.activeBatchIds ?? new Set<string>(), staleMs, {
+      onlyBackendRunner: options?.onlyBackendRunner,
+    });
   }
 
   reportAnalysisBatch(params: {
@@ -1628,12 +2126,7 @@ export class M4DecisionEvolutionStore {
       readonly reason?: string;
       readonly botId?: string | null;
     }>;
-    readonly proposals?: ReadonlyArray<{
-      readonly scopeId: string;
-      readonly kind: "rule" | "lesson" | "procedure" | "preference";
-      readonly title: string;
-      readonly body: string;
-    }>;
+    readonly proposals?: readonly AnalysisProposalInput[];
     readonly actorId: string;
   }): {
     readonly ok: true;
@@ -1650,6 +2143,15 @@ export class M4DecisionEvolutionStore {
     if (!existing) {
       return { ok: false, code: "BATCH_NOT_FOUND", message: `未找到分析批次：${params.batchId}` };
     }
+    // State-machine guard: refuse overwriting aborted / failed / already-done batches!
+    const existingStatus = String(existing.status);
+    if (existingStatus !== "running") {
+      return {
+        ok: false,
+        code: "BATCH_STATE_CONFLICT",
+        message: `分析批次 ${params.batchId} 当前状态为 ${existingStatus}（非 running），拒绝覆写结果`,
+      };
+    }
     const now = nowIso();
     const prevSummary = parseJsonSafe<Record<string, unknown>>(existing.summary_json, {});
     const prevClassSaved = Number(prevSummary.classificationsSaved ?? 0);
@@ -1658,6 +2160,7 @@ export class M4DecisionEvolutionStore {
     const prevJunk = Number(existing.junk_count ?? 0);
     const prevProposals = Number(existing.proposals_created ?? 0);
     const itemCount = Number(existing.item_count ?? 0);
+    const groupKind = String(existing.group_kind);
 
     let classificationsSaved = 0;
     let triageSaved = 0;
@@ -1665,7 +2168,20 @@ export class M4DecisionEvolutionStore {
     let junkCount = 0;
     let proposalsCreated = 0;
 
-    inImmediateTx(this.controlDb, () => {
+    const committedControl = inImmediateTx(this.controlDb, (): boolean => {
+      // Re-check status inside IMMEDIATE tx to prevent TOCTOU race with concurrent abort!
+      const fresh = this.controlDb
+        .prepare("SELECT status FROM sf_analysis_batches WHERE batch_id = ?")
+        .get(params.batchId);
+      if (!fresh || String(fresh.status) !== "running") return false;
+
+      const markDocDone = this.controlDb.prepare(
+        "UPDATE sf_analysis_batch_items SET status = 'done', updated_at = ? WHERE batch_id = ? AND doc_id = ? AND status = 'claimed'",
+      );
+      const markSegDone = this.controlDb.prepare(
+        "UPDATE sf_analysis_batch_items SET status = 'done', updated_at = ? WHERE batch_id = ? AND segment_id = ? AND status = 'claimed'",
+      );
+
       for (const c of params.classifications ?? []) {
         if (!c.docId || !c.category.trim()) continue;
         this.controlDb
@@ -1679,11 +2195,13 @@ export class M4DecisionEvolutionStore {
                updated_at = excluded.updated_at`,
           )
           .run(c.docId, c.category.trim(), (c.summary ?? "").trim(), params.batchId, now);
+        markDocDone.run(now, params.batchId, c.docId);
         classificationsSaved += 1;
       }
 
       for (const t of params.triageVerdicts ?? []) {
         if (!Number.isFinite(t.segmentId)) continue;
+        const segId = Math.floor(t.segmentId);
         const verdict = t.verdict === "high_value" || t.verdict === "junk" ? t.verdict : "skip";
         if (verdict === "high_value") keptCount += 1;
         if (verdict === "junk") junkCount += 1;
@@ -1698,10 +2216,45 @@ export class M4DecisionEvolutionStore {
                bot_id = excluded.bot_id,
                triaged_at = excluded.triaged_at`,
           )
-          .run(Math.floor(t.segmentId), params.batchId, verdict, (t.reason ?? "").trim(), t.botId ?? null, now);
+          .run(segId, params.batchId, verdict, (t.reason ?? "").trim(), t.botId ?? null, now);
+        markSegDone.run(now, params.batchId, segId);
         triageSaved += 1;
       }
+
+      // Stage 2 distillation completion: stamp `distilled_at` & `distilled_batch_id` on every claimed segment
+      if (groupKind === "corpus_distill") {
+        const claimedSegs = this.controlDb
+          .prepare(
+            `SELECT segment_id FROM sf_analysis_batch_items
+             WHERE batch_id = ? AND segment_id IS NOT NULL AND status IN ('claimed', 'done')`,
+          )
+          .all(params.batchId);
+        const stampDistilled = this.controlDb.prepare(
+          `UPDATE sf_corpus_triage
+           SET distilled_at = COALESCE(distilled_at, ?),
+               distilled_batch_id = COALESCE(distilled_batch_id, ?)
+           WHERE segment_id = ?`,
+        );
+        for (const cs of claimedSegs) {
+          stampDistilled.run(now, params.batchId, Number(cs.segment_id));
+        }
+        this.controlDb
+          .prepare("UPDATE sf_analysis_batch_items SET status = 'done', updated_at = ? WHERE batch_id = ? AND status = 'claimed'")
+          .run(now, params.batchId);
+      } else {
+        // Release any items that were claimed in this batch but not reported (zero orphaned claims!)
+        this.releaseBatchClaimedItems(params.batchId, now);
+      }
+      return true;
     });
+
+    if (!committedControl) {
+      return {
+        ok: false,
+        code: "BATCH_STATE_CONFLICT",
+        message: `分析批次 ${params.batchId} 在提交前已变更状态，已拒绝覆写`,
+      };
+    }
 
     // Proposals ALWAYS flow through Ready-Only DecisionHub (NEVER directly into mem_entries!)
     for (const p of params.proposals ?? []) {
@@ -1714,6 +2267,7 @@ export class M4DecisionEvolutionStore {
           body: p.body.trim(),
           proposedBy: `analysis:${params.batchId}`,
           autoPreflight: true,
+          sourceRefs: p.sourceRefs,
         });
         proposalsCreated += 1;
       } catch {
@@ -1739,12 +2293,12 @@ export class M4DecisionEvolutionStore {
       actorId: params.actorId,
     };
 
-    this.controlDb
+    const finalizeInfo = this.controlDb
       .prepare(
         `UPDATE sf_analysis_batches
          SET status = 'done', kept_count = ?, junk_count = ?, proposals_created = ?,
              summary_json = ?, updated_at = ?
-         WHERE batch_id = ?`,
+         WHERE batch_id = ? AND status = 'running'`,
       )
       .run(
         totalKept,
@@ -1754,6 +2308,13 @@ export class M4DecisionEvolutionStore {
         now,
         params.batchId,
       );
+    if (Number(finalizeInfo.changes ?? 0) === 0) {
+      return {
+        ok: false,
+        code: "BATCH_STATE_CONFLICT",
+        message: `分析批次 ${params.batchId} 已被并发中止或修改，未写入 done 状态`,
+      };
+    }
 
     const updated = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(params.batchId)!;
     return {
@@ -1763,5 +2324,338 @@ export class M4DecisionEvolutionStore {
       triageSaved,
       proposalsCreated,
     };
+  }
+
+  // ── v2.5 Corpus Governance: Access Audit Log, External Ingest Tokens & Adapters ─
+
+  private mapCorpusAccessLogRow(r: Record<string, unknown>): CorpusAccessLogView {
+    const rawTier = String(r.privacy_tier ?? "owner_private");
+    const privacyTier: CorpusPrivacyTier =
+      rawTier === "project_shared" || rawTier === "external_shared" ? rawTier : "owner_private";
+    return {
+      accessId: String(r.access_id),
+      actorKind: String(r.actor_kind),
+      actorId: String(r.actor_id),
+      botId: strOrNull(r.bot_id),
+      sessionUid: strOrNull(r.session_uid),
+      action: String(r.action) as CorpusAccessAction,
+      targetKind: String(r.target_kind),
+      targetRef: String(r.target_ref),
+      privacyTier,
+      decision: String(r.decision) === "deny" ? "deny" : "allow",
+      reason: String(r.reason ?? ""),
+      createdAt: String(r.created_at),
+    };
+  }
+
+  recordCorpusAccess(input: {
+    readonly actorKind: string;
+    readonly actorId: string;
+    readonly botId?: string | null;
+    readonly sessionUid?: string | null;
+    readonly action: CorpusAccessAction;
+    readonly targetKind: string;
+    readonly targetRef: string;
+    readonly privacyTier?: CorpusPrivacyTier;
+    readonly decision: "allow" | "deny";
+    readonly reason?: string;
+  }): CorpusAccessLogView {
+    const accessId = nextId("corpusAccess");
+    const now = nowIso();
+    const privacyTier: CorpusPrivacyTier = input.privacyTier ?? "owner_private";
+    this.controlDb
+      .prepare(
+        `INSERT INTO sf_corpus_access_log
+         (access_id, actor_kind, actor_id, bot_id, session_uid, action, target_kind, target_ref, privacy_tier, decision, reason, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        accessId,
+        input.actorKind.trim() || "unknown",
+        input.actorId.trim() || "unknown",
+        input.botId ?? null,
+        input.sessionUid ?? null,
+        input.action,
+        input.targetKind.trim() || "corpus_segment",
+        input.targetRef.trim() || "",
+        privacyTier,
+        input.decision,
+        (input.reason ?? "").trim(),
+        now,
+      );
+    const row = this.controlDb.prepare("SELECT * FROM sf_corpus_access_log WHERE access_id = ?").get(accessId)!;
+    return this.mapCorpusAccessLogRow(row);
+  }
+
+  listCorpusAccessLogs(
+    limit: number = 100,
+    filter?: {
+      readonly actorId?: string;
+      readonly botId?: string;
+      readonly action?: CorpusAccessAction;
+    },
+  ): readonly CorpusAccessLogView[] {
+    const conds: string[] = [];
+    const sqlParams: unknown[] = [];
+    if (filter?.actorId && filter.actorId.trim().length > 0) {
+      conds.push("actor_id = ?");
+      sqlParams.push(filter.actorId.trim());
+    }
+    if (filter?.botId && filter.botId.trim().length > 0) {
+      conds.push("bot_id = ?");
+      sqlParams.push(filter.botId.trim());
+    }
+    if (filter?.action) {
+      conds.push("action = ?");
+      sqlParams.push(filter.action);
+    }
+    const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
+    const safeLimit = Math.max(1, Math.min(500, Math.floor(limit)));
+    sqlParams.push(safeLimit);
+    return this.controlDb
+      .prepare(`SELECT * FROM sf_corpus_access_log ${where} ORDER BY created_at DESC LIMIT ?`)
+      .all(...sqlParams)
+      .map((r) => this.mapCorpusAccessLogRow(r));
+  }
+
+  private mapIngestTokenRow(r: Record<string, unknown>): CorpusIngestTokenView {
+    return {
+      tokenId: String(r.token_id),
+      name: String(r.name),
+      botId: strOrNull(r.bot_id),
+      channelKind: String(r.channel_kind) as CorpusIngestTokenChannelKind,
+      allowedHosts: parseJsonSafe<string[]>(r.allowed_hosts_json, ["*"]),
+      tokenPrefix: String(r.token_prefix),
+      scopes: parseJsonSafe<string[]>(r.scopes_json, ["corpus.ingest"]),
+      enabled: Number(r.enabled ?? 0) === 1,
+      lastUsedAt: strOrNull(r.last_used_at),
+      createdAt: String(r.created_at),
+      revokedAt: strOrNull(r.revoked_at),
+    };
+  }
+
+  /**
+   * Creates a new external corpus ingest token (`sfct_<random>`).
+   * Persists ONLY `token_prefix` and `token_sha256` (NEVER plaintext!).
+   * Returns `plainToken` ONCE in the creation receipt.
+   */
+  createIngestToken(input: {
+    readonly name: string;
+    readonly botId?: string | null;
+    readonly channelKind: CorpusIngestTokenChannelKind;
+    readonly allowedHosts?: readonly string[];
+    readonly scopes?: readonly string[];
+    readonly createdBy: string;
+  }): CreatedCorpusIngestToken {
+    const cleanName = input.name.trim();
+    if (!cleanName) {
+      throw new Error("INVALID_TOKEN_NAME: 令牌名称不能为空");
+    }
+    const tokenId = nextId("ingestToken");
+    const plainToken = `sfct_${randomBytes(24).toString("hex")}`;
+    const tokenPrefix = plainToken.slice(0, 12);
+    const tokenSha256 = sha256Hex(plainToken);
+    const allowedHosts =
+      input.allowedHosts && input.allowedHosts.length > 0
+        ? input.allowedHosts.map((h) => h.trim()).filter(Boolean)
+        : ["*"];
+    const scopes =
+      input.scopes && input.scopes.length > 0
+        ? input.scopes.map((s) => s.trim()).filter(Boolean)
+        : ["corpus.ingest"];
+    const now = nowIso();
+
+    this.controlDb
+      .prepare(
+        `INSERT INTO sf_corpus_ingest_tokens
+         (token_id, name, bot_id, channel_kind, allowed_hosts_json, token_prefix, token_sha256, scopes_json, enabled, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      )
+      .run(
+        tokenId,
+        cleanName,
+        input.botId ?? null,
+        input.channelKind,
+        JSON.stringify(allowedHosts),
+        tokenPrefix,
+        tokenSha256,
+        JSON.stringify(scopes),
+        input.createdBy.trim() || "owner",
+        now,
+      );
+
+    const row = this.controlDb.prepare("SELECT * FROM sf_corpus_ingest_tokens WHERE token_id = ?").get(tokenId)!;
+    return {
+      ...this.mapIngestTokenRow(row),
+      plainToken,
+    };
+  }
+
+  listIngestTokens(): readonly CorpusIngestTokenView[] {
+    return this.controlDb
+      .prepare("SELECT * FROM sf_corpus_ingest_tokens ORDER BY created_at DESC")
+      .all()
+      .map((r) => this.mapIngestTokenRow(r));
+  }
+
+  revokeIngestToken(tokenId: string): CorpusIngestTokenView | null {
+    const now = nowIso();
+    const info = this.controlDb
+      .prepare(
+        `UPDATE sf_corpus_ingest_tokens
+         SET enabled = 0, revoked_at = COALESCE(revoked_at, ?)
+         WHERE token_id = ?`,
+      )
+      .run(now, tokenId);
+    if (Number(info.changes ?? 0) === 0) return null;
+    const row = this.controlDb.prepare("SELECT * FROM sf_corpus_ingest_tokens WHERE token_id = ?").get(tokenId);
+    return row ? this.mapIngestTokenRow(row) : null;
+  }
+
+  verifyIngestToken(
+    plainToken: string,
+    options?: { readonly host?: string; readonly requiredScope?: string },
+  ):
+    | { readonly ok: true; readonly token: CorpusIngestTokenView }
+    | { readonly ok: false; readonly code: string; readonly message: string } {
+    const trimmed = typeof plainToken === "string" ? plainToken.trim() : "";
+    if (!trimmed.startsWith("sfct_") || trimmed.length < 16) {
+      return { ok: false, code: "INVALID_TOKEN", message: "无效的收录令牌格式" };
+    }
+    const candidateHash = sha256Hex(trimmed);
+    const row = this.controlDb
+      .prepare("SELECT * FROM sf_corpus_ingest_tokens WHERE token_sha256 = ? LIMIT 1")
+      .get(candidateHash);
+    if (!row) {
+      return { ok: false, code: "TOKEN_NOT_FOUND", message: "未匹配到有效的收录令牌" };
+    }
+    const storedBuf = Buffer.from(String(row.token_sha256), "utf8");
+    const candBuf = Buffer.from(candidateHash, "utf8");
+    if (storedBuf.length !== candBuf.length || !timingSafeEqual(storedBuf, candBuf)) {
+      return { ok: false, code: "TOKEN_MISMATCH", message: "令牌校验未通过" };
+    }
+    if (Number(row.enabled ?? 0) !== 1 || row.revoked_at !== null) {
+      return { ok: false, code: "TOKEN_REVOKED", message: "该收录令牌已被吊销或停用" };
+    }
+
+    const view = this.mapIngestTokenRow(row);
+    if (options?.host && options.host.trim().length > 0) {
+      const host = options.host.trim();
+      const hostAllowed = view.allowedHosts.includes("*") || view.allowedHosts.includes(host);
+      if (!hostAllowed) {
+        return { ok: false, code: "TOKEN_HOST_FORBIDDEN", message: `该令牌未授权写入来源宿主「${host}」` };
+      }
+    }
+    if (options?.requiredScope && options.requiredScope.trim().length > 0) {
+      const reqScope = options.requiredScope.trim();
+      const scopeAllowed = view.scopes.includes("*") || view.scopes.includes(reqScope);
+      if (!scopeAllowed) {
+        return { ok: false, code: "TOKEN_SCOPE_FORBIDDEN", message: `该令牌缺少权限范围「${reqScope}」` };
+      }
+    }
+
+    const now = nowIso();
+    this.controlDb
+      .prepare("UPDATE sf_corpus_ingest_tokens SET last_used_at = ? WHERE token_id = ?")
+      .run(now, view.tokenId);
+
+    return { ok: true, token: { ...view, lastUsedAt: now } };
+  }
+
+  private mapAdapterStateRow(r: Record<string, unknown>): CorpusAdapterStateRow {
+    return {
+      adapterId: String(r.adapter_id),
+      displayName: String(r.display_name),
+      channelKind: String(r.channel_kind),
+      enabled: Number(r.enabled ?? 1) === 1,
+      config: parseJsonSafe<Record<string, unknown>>(r.config_json, {}),
+      status: String(r.status ?? "idle"),
+      lastSyncAt: strOrNull(r.last_sync_at),
+      lastError: String(r.last_error ?? ""),
+      sessionsTracked: Number(r.sessions_tracked ?? 0),
+      segmentsIngested: Number(r.segments_ingested ?? 0),
+      updatedAt: String(r.updated_at),
+    };
+  }
+
+  upsertAdapterState(input: {
+    readonly adapterId: string;
+    readonly displayName: string;
+    readonly channelKind: string;
+    readonly enabled?: boolean;
+    readonly config?: Record<string, unknown>;
+    readonly status?: string;
+    readonly lastSyncAt?: string | null;
+    readonly lastError?: string;
+    readonly sessionsTracked?: number;
+    readonly segmentsIngested?: number;
+  }): CorpusAdapterStateRow {
+    const now = nowIso();
+    const existing = this.controlDb
+      .prepare("SELECT * FROM sf_corpus_adapters WHERE adapter_id = ?")
+      .get(input.adapterId);
+    const enabled = input.enabled !== undefined ? (input.enabled ? 1 : 0) : existing ? Number(existing.enabled ?? 1) : 1;
+    const configJson =
+      input.config !== undefined
+        ? JSON.stringify(input.config)
+        : existing
+          ? String(existing.config_json ?? "{}")
+          : "{}";
+    const status = input.status ?? (existing ? String(existing.status ?? "idle") : "idle");
+    const lastSyncAt = input.lastSyncAt !== undefined ? input.lastSyncAt : existing ? strOrNull(existing.last_sync_at) : null;
+    const lastError = input.lastError !== undefined ? input.lastError : existing ? String(existing.last_error ?? "") : "";
+    const sessionsTracked =
+      input.sessionsTracked !== undefined
+        ? Math.max(0, Math.floor(input.sessionsTracked))
+        : existing
+          ? Number(existing.sessions_tracked ?? 0)
+          : 0;
+    const segmentsIngested =
+      input.segmentsIngested !== undefined
+        ? Math.max(0, Math.floor(input.segmentsIngested))
+        : existing
+          ? Number(existing.segments_ingested ?? 0)
+          : 0;
+
+    this.controlDb
+      .prepare(
+        `INSERT INTO sf_corpus_adapters
+         (adapter_id, display_name, channel_kind, enabled, config_json, status, last_sync_at, last_error, sessions_tracked, segments_ingested, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(adapter_id) DO UPDATE SET
+           display_name = excluded.display_name,
+           channel_kind = excluded.channel_kind,
+           enabled = excluded.enabled,
+           config_json = excluded.config_json,
+           status = excluded.status,
+           last_sync_at = excluded.last_sync_at,
+           last_error = excluded.last_error,
+           sessions_tracked = excluded.sessions_tracked,
+           segments_ingested = excluded.segments_ingested,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        input.adapterId.trim(),
+        input.displayName.trim() || input.adapterId.trim(),
+        input.channelKind.trim() || "host_native",
+        enabled,
+        configJson,
+        status,
+        lastSyncAt,
+        lastError,
+        sessionsTracked,
+        segmentsIngested,
+        now,
+      );
+
+    const row = this.controlDb.prepare("SELECT * FROM sf_corpus_adapters WHERE adapter_id = ?").get(input.adapterId.trim())!;
+    return this.mapAdapterStateRow(row);
+  }
+
+  listAdapterStates(): readonly CorpusAdapterStateRow[] {
+    return this.controlDb
+      .prepare("SELECT * FROM sf_corpus_adapters ORDER BY adapter_id ASC")
+      .all()
+      .map((r) => this.mapAdapterStateRow(r));
   }
 }

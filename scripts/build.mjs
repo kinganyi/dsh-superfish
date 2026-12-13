@@ -105,7 +105,7 @@ if (result.status !== 0) {
 const copiedMigrations = copyMigrations();
 console.log(`✓ copied ${copiedMigrations.length} SQL migrations into lib/migrations/`);
 
-const artifactNames = ["index.js", "client.js", "index.d.ts", ...copiedMigrations];
+const artifactNames = ["index.js", "client.js", "index.d.ts", "corpus-worker.js", ...copiedMigrations];
 const sourceFp = sourceTreeFingerprint(PLUGIN_DIR);
 const stamp = {
   version: 2,

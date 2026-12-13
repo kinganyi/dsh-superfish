@@ -362,9 +362,9 @@ if (existsSync(prodControl) && existsSync(prodMemory)) {
 
       const health = st.getMigrationHealth();
       assert.equal(health.control.ok, true, `Control migration health failed: ${JSON.stringify(health.control)}`);
-      assert.equal(health.control.version, 3, "Migrated prod copy control.sqlite must be v3");
+      assert.ok(health.control.version >= 3, `Migrated prod copy control.sqlite must be >= v3, got ${health.control.version}`);
       assert.equal(health.memory.ok, true, `Memory migration health failed: ${JSON.stringify(health.memory)}`);
-      assert.equal(health.memory.version, 3, "Migrated prod copy memory.sqlite must be v3");
+      assert.ok(health.memory.version >= 3, `Migrated prod copy memory.sqlite must be >= v3, got ${health.memory.version}`);
 
       // Verify v3 / v2 structural invariants
       assert.equal(
@@ -410,7 +410,7 @@ if (existsSync(prodControl) && existsSync(prodMemory)) {
       const roCtrl = openSqlite(join(copyDir, "control.sqlite"), { readOnly: true });
       try {
         const metaEdition = roCtrl.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get();
-        assert.equal(metaEdition?.value, "v2.3-unified");
+        assert.match(String(metaEdition?.value ?? ""), /^v2\.(?:3|4|5)-unified$/);
       } finally {
         roCtrl.close();
       }

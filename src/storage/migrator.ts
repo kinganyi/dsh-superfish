@@ -28,6 +28,13 @@ const MIGRATION_TABLE: Readonly<Record<DbKind, string>> = {
   corpus: "corpus_migrations",
 };
 
+/**
+ * Frozen v1/v2 corpus backups carry legacy migration versions 1..2 with distinct filenames/checksums.
+ * Only versions <= 2 may be skipped on detected legacy corpus baselines; 0003+ ALWAYS execute and
+ * ALWAYS enforce strict SHA-256 checksum verification.
+ */
+const LEGACY_CORPUS_MAX_VERSION = 2;
+
 export interface MigrationFile {
   readonly version: number;
   readonly name: string;
@@ -63,7 +70,7 @@ export function loadMigrations(kind: DbKind): MigrationFile[] {
       sql: normalizedSql,
       checksum: sha256Hex(normalizedSql),
     };
-  });
+  }).sort((a, b) => a.version - b.version);
 }
 
 function tableExists(db: SqlDatabase, tableName: string): boolean {
@@ -98,10 +105,9 @@ export function hasPendingMigrations(db: SqlDatabase, kind: DbKind): boolean {
   const existing = readExistingMigrations(db, table);
   const isLegacyCorpusBaseline =
     kind === "corpus" && existing.size > 0 && tableExists(db, "corpus_segment_fts");
-  const currentVersion = existing.size > 0 ? Math.max(...existing.keys()) : 0;
 
   for (const mig of migrations) {
-    if (isLegacyCorpusBaseline && mig.version <= currentVersion) {
+    if (isLegacyCorpusBaseline && mig.version <= LEGACY_CORPUS_MAX_VERSION) {
       continue;
     }
     if (!existing.has(mig.version)) {
@@ -119,16 +125,15 @@ export function ensureMigrations(db: SqlDatabase, kind: DbKind): {
   const migrations = loadMigrations(kind);
   const existing = readExistingMigrations(db, table);
 
-  // If corpus DB was restored via backup from frozen v1 (versions 1 & 2 already present in corpus_migrations),
-  // skip ONLY versions `<= currentVersion` so pre-existing baseline tables are preserved while future 0003+
-  // migrations still execute normally!
+  // If corpus DB was restored via backup from frozen v1/v2 (versions 1..2 already present in corpus_migrations),
+  // skip ONLY versions `<= LEGACY_CORPUS_MAX_VERSION` (2) so pre-existing baseline tables are preserved
+  // while 0003+ migrations ALWAYS execute and enforce strict checksum verification!
   const isLegacyCorpusBaseline =
     kind === "corpus" && existing.size > 0 && tableExists(db, "corpus_segment_fts");
-  const currentVersion = existing.size > 0 ? Math.max(...existing.keys()) : 0;
 
   let applied = 0;
   for (const mig of migrations) {
-    if (isLegacyCorpusBaseline && mig.version <= currentVersion) {
+    if (isLegacyCorpusBaseline && mig.version <= LEGACY_CORPUS_MAX_VERSION) {
       continue;
     }
     const prev = existing.get(mig.version);
@@ -145,7 +150,9 @@ export function ensureMigrations(db: SqlDatabase, kind: DbKind): {
       db.prepare(
         `INSERT INTO ${table} (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)`,
       ).run(mig.version, mig.name, mig.checksum, nowIso());
-      db.exec(`PRAGMA user_version = ${String(mig.version)}`);
+      if (mig.version > readPragmaInt(db, "user_version")) {
+        db.exec(`PRAGMA user_version = ${String(mig.version)}`);
+      }
     });
     existing.set(mig.version, { name: mig.name, checksum: mig.checksum });
     applied += 1;
@@ -198,7 +205,7 @@ export function verifyMigrations(
   const maxAppliedVer = appliedRows.reduce((acc, r) => Math.max(acc, Number(r.version)), 0);
 
   for (const mig of expected) {
-    if (isLegacyCorpusBaseline && mig.version <= maxAppliedVer) {
+    if (isLegacyCorpusBaseline && mig.version <= LEGACY_CORPUS_MAX_VERSION) {
       continue;
     }
     const row = byVer.get(mig.version);
@@ -226,11 +233,11 @@ export function verifyMigrations(
     }
   }
 
-  // Read-only connections (e.g. runtime corpus.sqlite) do not issue `PRAGMA foreign_keys = ON` on open
-  // and may be opened on WAL-mode files; validate journal_mode === 'wal' (and FK for RW connections).
-  const ok = options.readOnly === true || kind === "corpus"
+  // Read-only connections do not issue `PRAGMA foreign_keys = ON` on open;
+  // RW connections (including RW corpus.sqlite) MUST pass both WAL and foreign_keys = ON.
+  const ok = options.readOnly === true
     ? appliedRows.length > 0 && journalMode === "wal"
-    : journalMode === "wal" && foreignKeys;
+    : appliedRows.length > 0 && journalMode === "wal" && foreignKeys;
 
   const finalVersion = Math.max(userVersion, maxAppliedVer, expected[expected.length - 1]?.version ?? 0);
   return {
@@ -243,9 +250,7 @@ export function verifyMigrations(
     detail: ok
       ? options.readOnly === true
         ? `ok (v${finalVersion}, WAL, readOnly)`
-        : kind === "corpus"
-          ? `ok (${appliedRows.length} migrations, corpus_segment_fts present)`
-          : `ok (v${finalVersion}, WAL+FK)`
+        : `ok (v${finalVersion}, WAL+FK)`
       : `pragma check failed: journal_mode=${journalMode}, foreign_keys=${String(foreignKeys)}`,
   };
 }

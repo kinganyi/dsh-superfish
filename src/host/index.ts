@@ -21,8 +21,24 @@ import {
   type DshLlmRuntimeLike,
 } from "../app/ai-task-worker.ts";
 import { AnalysisRunner } from "../app/analysis-runner.ts";
+import {
+  createDefaultHostAdapters,
+  extractDshLiveEvent,
+  type DshEventLike,
+  type DshSessionMetaLike,
+  type DshSessionPersistenceLike,
+  type DshSessionQueryLike,
+  type DshToolCallMemo,
+} from "../app/adapters/index.ts";
+import { CorpusBackfillScheduler } from "../app/corpus-backfill-scheduler.ts";
+import { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
 import { EffectsOutbox } from "../app/effects-outbox.ts";
 import { SessionRuntime } from "../app/session-runtime.ts";
+import {
+  formatToolSummaryText,
+  type CorpusAdapterId,
+  type CorpusSegmentInput,
+} from "../domain/corpus-v3.ts";
 import {
   createToolsEngineProxy,
   ENGINE_FOR_TOOLS_METHODS,
@@ -34,7 +50,10 @@ import {
 import { DirLockError } from "../storage/dir-lock.ts";
 import { SqliteStorage } from "../storage/sqlite-storage.ts";
 import { installAgentScopeGuards } from "./agent-scope-guard.ts";
-import { ExternalExecutorRunner } from "./external-executor-runner.ts";
+import {
+  ExternalExecutorRunner,
+  type ExecutorCaptureRecord,
+} from "./external-executor-runner.ts";
 import { installL1ActionCards } from "./l1-action-cards.ts";
 import { installQuestionWaterfall, type QuestionRouterController } from "./question-waterfall.ts";
 import {
@@ -114,6 +133,22 @@ export { verifyEventChain, computeEventHash, canonicalJson, GENESIS_HASH } from 
 export { contentHash, bodyHash, normalizeText, verifyHashCaliber } from "../domain/hashing.ts";
 export { parseSafeSubpath, createPanelRequestHandler, isVerifiedHumanOwner } from "./panel-routes.ts";
 export { listToolsSafe, hasToolSafe } from "./tool-presence.ts";
+export {
+  DEFAULT_CORPUS_TIERING_CONFIG,
+  formatToolSummaryText,
+  formatCorpusPointer,
+} from "../domain/corpus-v3.ts";
+export { redactCorpusText, redactMetaString, REDACT_RULES } from "../domain/redact.ts";
+export { validateRelocationPathPair } from "../domain/storage-location.ts";
+export { CorpusV3Store } from "../storage/corpus-v3-store.ts";
+export {
+  StorageLocationManager,
+  loadStorageLocations,
+  saveStorageLocationsAtomic,
+} from "../storage/storage-location-manager.ts";
+export { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
+export { CorpusBackfillScheduler } from "../app/corpus-backfill-scheduler.ts";
+export { createDefaultHostAdapters, extractDshLiveEvent } from "../app/adapters/index.ts";
 
 export const name = "dsh-superfish";
 
@@ -140,6 +175,14 @@ export interface SuperfishPluginConfig {
   readonly allowUnauthenticatedLocalOwner?: boolean;
   readonly sharedMemoryInjection?: SharedMemoryInjectionMode;
   readonly sharedMemoryMaxItems?: number;
+  /** Whether to schedule startup gap backfill + periodic watch (default true in production, false in `applyForTest`). */
+  readonly corpusBackfillOnBoot?: boolean;
+  /** Delay in ms before startup backfill begins (default 3000). */
+  readonly corpusBackfillDelayMs?: number;
+  /** Use in-process single-writer fallback instead of spawning worker_threads (default false in production, true in `applyForTest`). */
+  readonly corpusPreferDirect?: boolean;
+  /** Strictly require >= 1 registered project root for `cwd_policy=project_root` executors (default true in production, false in `applyForTest`). */
+  readonly strictExecutorProjectRoots?: boolean;
 }
 
 export interface SuperfishRuntimeHandle {
@@ -152,8 +195,11 @@ export interface SuperfishRuntimeHandle {
   readonly executorRunner: ExternalExecutorRunner;
   readonly questionRouter: QuestionRouterController;
   readonly panelHandler: PanelRequestHandler;
+  readonly corpusIngestClient: CorpusIngestClient;
+  readonly backfillScheduler: CorpusBackfillScheduler;
   readonly toolRegistrationErrors: readonly string[];
   dispose(): void;
+  disposeAsync(): Promise<void>;
 }
 
 export interface DshSessionListItemLike {
@@ -339,6 +385,10 @@ function mountOptionalService(
   };
 }
 
+interface DshConnectorServiceLike {
+  on?(event: string, listener: (...args: unknown[]) => unknown): (() => void) | void;
+}
+
 function bootRuntime(
   ctx: HostContextLike,
   config: SuperfishPluginConfig = {},
@@ -379,11 +429,218 @@ function bootRuntime(
   const workerEngine: EngineForWorker = engine;
   const toolsEngineProxy = createToolsEngineProxy(engine);
 
+  // ── Corpus v3 Single-Writer Client & Multi-Host Backfill Scheduler ────────
+  const initialLocations = storage.getStorageLocations();
+  const corpusIngestClient = new CorpusIngestClient({
+    corpusRoot: initialLocations.corpusRoot,
+    preferDirect: config.corpusPreferDirect === true,
+  });
+
+  let liveSessionPersistence: DshSessionPersistenceLike | null =
+    safeService<DshSessionPersistenceLike>(ctx, "sessionPersistence");
+  let liveSessionQuery: DshSessionQueryLike | null =
+    safeService<DshSessionQueryLike>(ctx, "sessionQuery");
+
+  const dynamicSessionPersistence: DshSessionPersistenceLike = {
+    list() {
+      if (liveSessionPersistence && typeof liveSessionPersistence.list === "function") {
+        return liveSessionPersistence.list();
+      }
+      return [];
+    },
+    open(sessionId: string, mode?: "read" | "write" | string) {
+      if (liveSessionPersistence && typeof liveSessionPersistence.open === "function") {
+        return liveSessionPersistence.open(sessionId, mode);
+      }
+      return null;
+    },
+  };
+
+  const dynamicSessionQuery: DshSessionQueryLike = {
+    listSessions() {
+      if (liveSessionQuery && typeof liveSessionQuery.listSessions === "function") {
+        return liveSessionQuery.listSessions();
+      }
+      return [];
+    },
+    observeSession(sessionId: string, options?: { readonly projectionMode?: string }) {
+      if (liveSessionQuery && typeof liveSessionQuery.observeSession === "function") {
+        return liveSessionQuery.observeSession(sessionId, options);
+      }
+      return null;
+    },
+  };
+
+  const savedTieringRes = panelEngine.getCorpusTieringConfig();
+  const initialTiering = savedTieringRes.ok ? savedTieringRes.data : undefined;
+  const savedAdaptersRes = panelEngine.listAdapterStates();
+  const persistedAdapterStates = savedAdaptersRes.ok ? savedAdaptersRes.data : [];
+  const persistedCustomPaths: Partial<Record<CorpusAdapterId, readonly string[]>> = {};
+  const disabledAdapterIds = new Set<string>();
+  for (const row of persistedAdapterStates) {
+    if (!row.enabled) disabledAdapterIds.add(row.adapterId);
+    const rawPaths = row.config?.customPaths;
+    if (Array.isArray(rawPaths) && rawPaths.length > 0) {
+      persistedCustomPaths[row.adapterId as CorpusAdapterId] = rawPaths.map(String).filter(Boolean);
+    }
+  }
+
+  const defaultHostAdapters = createDefaultHostAdapters({
+    dsh: {
+      sessionPersistence: dynamicSessionPersistence,
+      sessionQuery: dynamicSessionQuery,
+    },
+  });
+  const initialEnabledAdapters = defaultHostAdapters
+    .map((a) => a.id)
+    .filter((id) => !disabledAdapterIds.has(id));
+
+  const backfillScheduler = new CorpusBackfillScheduler(
+    {
+      adapters: defaultHostAdapters,
+      resolveProjectIdByCwd: (cwd) => storage.resolveProjectIdByCwd(cwd),
+      isAnalystSession: (_host, sessionId, parentSessionId) =>
+        storage.isAnalystSessionId(sessionId)
+        || (parentSessionId ? storage.isAnalystSessionId(parentSessionId) : false),
+      isTombstoned: (host, sessionId) => storage.isCorpusSessionTombstoned(host, sessionId),
+      listWatermarks: (host) => storage.listCorpusSourceWatermarks(host),
+      emitBatch: (batch, priority) =>
+        priority === "live"
+          ? corpusIngestClient.enqueueLive(batch)
+          : corpusIngestClient.enqueueBackfill(batch),
+      markSessionShadowed: (host, sessionId, locs) =>
+        corpusIngestClient.markSessionShadowed(host, sessionId, locs),
+    },
+    {
+      config: {
+        includeReasoning: initialTiering?.includeReasoning ?? false,
+        includeToolSummaries: true,
+        customPaths: persistedCustomPaths,
+      },
+      enabledAdapters: initialEnabledAdapters,
+    },
+  );
+
+  // Wire managed storage relocation hooks so moving `corpusRoot` cleanly quiesces
+  // both backfill scheduler and single-writer worker with zero file lock contention.
+  storage.setCorpusRelocationHooks({
+    onQuiesce: async () => {
+      await backfillScheduler.pauseForRelocation();
+      await corpusIngestClient.pauseAndCloseForRelocation();
+    },
+    onResume: async (newCorpusRoot: string) => {
+      await corpusIngestClient.resumeAtNewRoot(newCorpusRoot);
+      backfillScheduler.resumeAfterRelocation();
+    },
+  });
+
+  // Per-session ephemeral live extraction state (capped to prevent unbounded memory growth)
+  const liveToolCallCaches = new Map<string, Map<string, DshToolCallMemo>>();
+  const liveToolResultSeqs = new Map<string, Set<number>>();
+  const liveDialogueSeqs = new Map<string, Set<number>>();
+  const getLiveSessionState = (sessionId: string): {
+    readonly toolCallCache: Map<string, DshToolCallMemo>;
+    readonly toolResultSeqs: Set<number>;
+    readonly dialogueSeqs: Set<number>;
+  } => {
+    let toolCallCache = liveToolCallCaches.get(sessionId);
+    if (!toolCallCache) {
+      if (liveToolCallCaches.size >= 500) {
+        const oldest = liveToolCallCaches.keys().next().value;
+        if (oldest !== undefined) {
+          liveToolCallCaches.delete(oldest);
+          liveToolResultSeqs.delete(oldest);
+          liveDialogueSeqs.delete(oldest);
+        }
+      }
+      toolCallCache = new Map();
+      liveToolCallCaches.set(sessionId, toolCallCache);
+      liveToolResultSeqs.set(sessionId, new Set());
+      liveDialogueSeqs.set(sessionId, new Set());
+    }
+    return {
+      toolCallCache,
+      toolResultSeqs: liveToolResultSeqs.get(sessionId)!,
+      dialogueSeqs: liveDialogueSeqs.get(sessionId)!,
+    };
+  };
+
   const sessionRuntime = new SessionRuntime({
     engine: runtimeEngine,
     outbox,
     batchDelayMs: config.sessionBatchDelayMs,
+    logger: ctx.logger,
+    isAnalystSession: (hostSid, parentHostSid) =>
+      storage.isAnalystSessionId(hostSid)
+      || (parentHostSid ? storage.isAnalystSessionId(parentHostSid) : false),
+    onCorpusLiveEvent: (sessionMeta: DshSessionMetaLike, event: DshEventLike) => {
+      if (disposed) return;
+      const sid = sessionMeta.sessionId.trim();
+      if (!sid || storage.isCorpusSessionTombstoned("dsh", sid)) return;
+      const { toolCallCache, toolResultSeqs, dialogueSeqs } = getLiveSessionState(sid);
+      const tierCfg = panelEngine.getCorpusTieringConfig();
+      const includeReasoning = tierCfg.ok ? tierCfg.data.includeReasoning : false;
+      const extracted = extractDshLiveEvent(sessionMeta, event, {
+        includeReasoning,
+        includeToolSummaries: true,
+        ingestMode: "live",
+        toolCallCache,
+        toolResultSeqs,
+        dialogueSeqs,
+      });
+      if (extracted.shadowLocs.length > 0) {
+        void corpusIngestClient.markSessionShadowed("dsh", sid, extracted.shadowLocs).catch((err) => {
+          ctx.logger?.warn?.(
+            `[dsh-superfish] markSessionShadowed failed (${sid}): ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      }
+      if (extracted.segments.length === 0) return;
+      const sessView = runtimeEngine.getSessionByHostId("dsh", sid);
+      const liveSess = sessView.ok ? sessView.data : null;
+      const resolvedCwd = extracted.cwdUpdate ?? sessionMeta.cwd ?? liveSess?.cwd ?? null;
+      const resolvedProjectId = liveSess?.projectId ?? storage.resolveProjectIdByCwd(resolvedCwd);
+      void corpusIngestClient
+        .enqueueLive({
+          session: {
+            host: "dsh",
+            sessionId: sid,
+            title: extracted.titleUpdate ?? sessionMeta.title ?? liveSess?.title ?? null,
+            cwd: resolvedCwd,
+            projectId: resolvedProjectId,
+            botId: liveSess?.botId ?? null,
+            sessionUid: liveSess?.sessionUid ?? null,
+            origin: sessionMeta.origin ?? (sessionMeta.parentSession ? "subagent" : "main"),
+            parentSession: sessionMeta.parentSession ?? null,
+            delegationDepth: sessionMeta.delegationDepth ?? (sessionMeta.parentSession ? 1 : 0),
+            channelKind: "host_native",
+            privacyTier: "owner_private",
+            isAnalyst: false,
+            startedAt: sessionMeta.createdAt ?? extracted.segments[0]!.occurredAt,
+            lastEventAt: extracted.segments[extracted.segments.length - 1]!.occurredAt,
+          },
+          segments: extracted.segments,
+          ingestMode: "live",
+        })
+        .catch((err) => {
+          ctx.logger?.warn?.(
+            `[dsh-superfish] live corpus enqueue failed (${sid}): ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+    },
   });
+
+  const onAnalystSessionMarked = (info: {
+    readonly host: string;
+    readonly sessionId: string;
+    readonly sessionUid: string | null;
+  }): void => {
+    sessionRuntime.markAnalystSessionInMemory(info.sessionId);
+    if (info.sessionUid) sessionRuntime.markAnalystSessionInMemory(info.sessionUid);
+    void corpusIngestClient
+      .markSessionAnalystMirror(info.host || "dsh", info.sessionId, true)
+      .catch(() => {});
+  };
 
   // Dynamic service holders so `AiTaskWorker` works seamlessly whether `llm` / `agentDefaultModel`
   // are present synchronously at boot or injected lazily via `ctx.inject(...)`.
@@ -432,7 +689,126 @@ function bootRuntime(
   // Reap any orphaned `running` batches left behind by a prior host exit
   analysisRunner.reapStaleRunningBatches();
 
-  const executorRunner = new ExternalExecutorRunner(panelEngine);
+  const collectAllowedProjectRoots = (): readonly string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const pushRoot = (p: string | null | undefined): void => {
+      const clean = typeof p === "string" ? p.trim() : "";
+      if (!clean || seen.has(clean)) return;
+      seen.add(clean);
+      out.push(clean);
+    };
+    const projsRes = panelEngine.listProjects();
+    if (projsRes.ok) {
+      for (const proj of projsRes.data) {
+        pushRoot(proj.rootPath);
+        const detail = panelEngine.getProjectDetail(proj.key);
+        if (detail.ok) {
+          for (const root of detail.data.roots ?? []) {
+            pushRoot(root.path);
+          }
+        }
+      }
+    }
+    return out;
+  };
+
+  const captureExecutorTurnToCorpus = (record: ExecutorCaptureRecord): void => {
+    if (disposed) return;
+    const host = `cli:${record.kind}`;
+    const sessionId = `exec_${record.executorId}_${record.traceId}`;
+    const projectId = storage.resolveProjectIdByCwd(record.cwd);
+    const segments: CorpusSegmentInput[] = [];
+
+    const cmdText = [record.command, ...record.args].join(" ").trim();
+    if (cmdText) {
+      segments.push({
+        host,
+        sessionId,
+        loc: "cmd=1",
+        part: 0,
+        role: "user",
+        occurredAt: record.startedAt,
+        text: `CLI 执行器派发指令：${cmdText}`,
+        recordKind: "dialogue",
+        sourceKind: "cli_dispatch",
+        speakerId: record.actorId,
+        ingestMode: "live",
+      });
+    }
+    const outputParts: string[] = [];
+    if (record.stdout.trim()) outputParts.push(record.stdout.trim());
+    if (record.stderr.trim()) outputParts.push(`[stderr]\n${record.stderr.trim()}`);
+    const combinedOutput = outputParts.join("\n\n").trim();
+    if (combinedOutput) {
+      segments.push({
+        host,
+        sessionId,
+        loc: "out=1",
+        part: 0,
+        role: "assistant",
+        occurredAt: record.finishedAt,
+        text: combinedOutput,
+        recordKind: "dialogue",
+        sourceKind: "cli_output",
+        speakerId: record.executorId,
+        ingestMode: "live",
+      });
+    }
+    segments.push({
+      host,
+      sessionId,
+      loc: "tool=1",
+      part: 0,
+      role: "tool",
+      occurredAt: record.finishedAt,
+      text: formatToolSummaryText({
+        toolName: record.kind,
+        status: record.exitCode === 0 ? "ok" : "error",
+        target: record.cwd ?? record.command,
+        argsSummary: record.args.join(" "),
+        resultSummary: combinedOutput.slice(0, 100) || null,
+        durationMs: record.durationMs,
+        errorCode: record.exitCode !== null && record.exitCode !== 0 ? `exit_${String(record.exitCode)}` : null,
+      }),
+      recordKind: "tool_summary",
+      sourceKind: "cli_executor",
+      toolName: record.kind,
+      toolStatus: record.exitCode === 0 ? "ok" : "error",
+      ingestMode: "live",
+    });
+
+    void corpusIngestClient
+      .enqueueLive({
+        session: {
+          host,
+          sessionId,
+          title: `外部执行器 ${record.executorId}`,
+          cwd: record.cwd,
+          projectId,
+          botId: record.actorId,
+          channelKind: "cli_executor",
+          privacyTier: "project_shared",
+          isAnalyst: false,
+          startedAt: record.startedAt,
+          lastEventAt: record.finishedAt,
+        },
+        segments,
+        ingestMode: "live",
+      })
+      .catch((err) => {
+        ctx.logger?.warn?.(
+          `[dsh-superfish] CLI executor corpus capture failed (${record.executorId}): ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+  };
+
+  const executorRunner = new ExternalExecutorRunner(panelEngine, {
+    ...(config.strictExecutorProjectRoots !== false
+      ? { allowedProjectRoots: collectAllowedProjectRoots }
+      : {}),
+    onExecutionComplete: captureExecutorTurnToCorpus,
+  });
   let liveSessionController: DshSessionControllerLike | null = safeService<DshSessionControllerLike>(ctx, "sessionController");
   let liveWorkspaceRegistry: DshWorkspaceRegistryLike | null = safeService<DshWorkspaceRegistryLike>(ctx, "workspaceRegistry");
   const sessionSyncAbort = new AbortController();
@@ -459,6 +835,19 @@ function bootRuntime(
     ctx,
     engine: toolsEngineProxy,
     questionRouter,
+    corpusIngestClient,
+    onAnalystSessionMarked,
+    canReadOwnerPrivateCorpus: (actorId: string) => {
+      const check = panelEngine.evaluatePolicy({
+        actorKind: "bot",
+        actorId,
+        capability: "corpus.read.owner_private",
+        scopeKind: "global",
+        scopeId: "*",
+        writeAudit: false,
+      });
+      return check.ok && check.data.allowed;
+    },
   });
   const disposeSharedMemoryContext = installSharedMemoryContext({
     ctx,
@@ -487,6 +876,9 @@ function bootRuntime(
     syncHostSessions,
     executorRunner,
     questionRouter,
+    corpusIngestClient,
+    backfillScheduler,
+    onAnalystSessionMarked,
     allowUnauthenticatedLocalOwner,
   };
   const panelHandler = createPanelRequestHandler(routeDeps);
@@ -546,6 +938,11 @@ function bootRuntime(
     "workspaceRegistry",
     (subCtx) => {
       liveWorkspaceRegistry = safeService<DshWorkspaceRegistryLike>(subCtx, "workspaceRegistry");
+      // Fix startup sync race: if sessionController arrived before workspaceRegistry, re-sync now
+      // with complete `archivedSessionIds` filtering.
+      if (liveSessionController && !disposed) {
+        void syncHostSessions().catch(() => {});
+      }
       return () => {
         liveWorkspaceRegistry = null;
       };
@@ -577,17 +974,115 @@ function bootRuntime(
     isDisposed,
   );
 
-  const dispose = (): void => {
-    if (disposed) return;
-    disposed = true;
+  const disposeSessionPersistenceMount = mountOptionalService(
+    ctx,
+    "sessionPersistence",
+    (subCtx) => {
+      liveSessionPersistence = safeService<DshSessionPersistenceLike>(subCtx, "sessionPersistence");
+      return () => {
+        liveSessionPersistence = null;
+      };
+    },
+    isDisposed,
+  );
+  const disposeSessionQueryMount = mountOptionalService(
+    ctx,
+    "sessionQuery",
+    (subCtx) => {
+      liveSessionQuery = safeService<DshSessionQueryLike>(subCtx, "sessionQuery");
+      return () => {
+        liveSessionQuery = null;
+      };
+    },
+    isDisposed,
+  );
+  const disposeConnectorMount = mountOptionalService(
+    ctx,
+    "connector",
+    (subCtx) => {
+      const connector = safeService<DshConnectorServiceLike>(subCtx, "connector");
+      if (!connector || typeof connector.on !== "function") {
+        return () => {};
+      }
+      const off = connector.on("message", (rawMsg: unknown) => {
+        if (disposed || !rawMsg || typeof rawMsg !== "object") return;
+        const m = rawMsg as Record<string, unknown>;
+        const channel = typeof m.channel === "string" ? m.channel.trim().toLowerCase() : "";
+        const threadId =
+          (typeof m.threadId === "string" && m.threadId.trim())
+          || (typeof m.chatId === "string" && m.chatId.trim())
+          || "";
+        const text = typeof m.text === "string" ? m.text.trim() : "";
+        if (!channel || !threadId || !text) return;
+        const occurredAt =
+          typeof m.occurredAt === "string" && m.occurredAt.trim() ? m.occurredAt.trim() : new Date().toISOString();
+        const msgId = typeof m.messageId === "string" && m.messageId.trim() ? m.messageId.trim() : `c_${String(Date.now())}`;
+        void corpusIngestClient
+          .enqueueLive({
+            session: {
+              host: `im:${channel}`,
+              sessionId: threadId,
+              title: typeof m.title === "string" ? m.title : `${channel} ${threadId.slice(0, 12)}`,
+              channelKind: "im_channel",
+              externalThreadId: threadId,
+              privacyTier: "external_shared",
+              isAnalyst: false,
+              startedAt: occurredAt,
+              lastEventAt: occurredAt,
+            },
+            segments: [
+              {
+                host: `im:${channel}`,
+                sessionId: threadId,
+                loc: `msg=${msgId}`,
+                part: 0,
+                role: m.role === "assistant" ? "assistant" : "user",
+                msgId,
+                occurredAt,
+                text,
+                recordKind: "dialogue",
+                sourceKind: `connector_${channel}`,
+                speakerId: typeof m.senderId === "string" ? m.senderId : null,
+                speakerName: typeof m.senderName === "string" ? m.senderName : null,
+                ingestMode: "live",
+              },
+            ],
+            ingestMode: "live",
+          })
+          .catch(() => {});
+      });
+      return () => {
+        if (typeof off === "function") {
+          try { off(); } catch { /* ignore */ }
+        }
+      };
+    },
+    isDisposed,
+  );
+
+  // Schedule non-blocking startup gap backfill + low-frequency periodic watch in production mode
+  if (config.corpusBackfillOnBoot !== false) {
+    const delayMs =
+      typeof config.corpusBackfillDelayMs === "number" && Number.isFinite(config.corpusBackfillDelayMs)
+        ? Math.max(0, Math.trunc(config.corpusBackfillDelayMs))
+        : 3_000;
+    backfillScheduler.scheduleStartupBackfill(delayMs);
+    backfillScheduler.startPeriodicWatch(60_000);
+  }
+
+  let disposePromise: Promise<void> | null = null;
+
+  const teardownServicesSync = (): void => {
     try { sessionSyncAbort.abort(); } catch { /* ignore */ }
     try { disposeRoutes(); } catch { /* ignore */ }
     try { disposeScheduleAiTask(); } catch { /* ignore */ }
+    try { disposeConnectorMount(); } catch { /* ignore */ }
+    try { disposeSessionQueryMount(); } catch { /* ignore */ }
+    try { disposeSessionPersistenceMount(); } catch { /* ignore */ }
     try { disposeSessionControllerMount(); } catch { /* ignore */ }
     try { disposeWorkspaceRegistryMount(); } catch { /* ignore */ }
     try { disposeLlmMount(); } catch { /* ignore */ }
     try { disposeDefaultModel(); } catch { /* ignore */ }
-    try { analysisRunner.dispose(); } catch { /* ignore */ }
     try { aiWorker.dispose(); } catch { /* ignore */ }
     try { disposeSteeringTools(); } catch { /* ignore */ }
     try { questionRouter.dispose(); } catch { /* ignore */ }
@@ -595,14 +1090,35 @@ function bootRuntime(
     try { disposeSkills(); } catch { /* ignore */ }
     try { disposeSharedMemoryContext(); } catch { /* ignore */ }
     try { disposeAgentGuards(); } catch { /* ignore */ }
-    try { disposeSessionRuntime(); } catch { /* ignore */ }
     try { outbox.clear(); } catch { /* ignore */ }
+  };
+
+  const disposeAsync = async (): Promise<void> => {
+    if (disposePromise) return disposePromise;
+    disposed = true;
+    teardownServicesSync();
+    // Strict LIFO shutdown order:
+    // backfillScheduler -> analysisRunner -> sessionRuntime.flushNow -> corpusIngestClient -> storage.close
+    // Synchronous phase stops all timers/listeners, persists analysis & session state, and releases DirLock
+    // immediately; returned Promise finishes draining/terminating background backfill & corpus worker.
+    const backfillDone = backfillScheduler.dispose().catch(() => {});
+    try { analysisRunner.dispose(); } catch { /* ignore */ }
+    try { sessionRuntime.flushNow(); } catch { /* ignore */ }
+    try { disposeSessionRuntime(); } catch { /* ignore */ }
+    const ingestDone = corpusIngestClient.dispose().catch(() => {});
+    try { storage.setCorpusRelocationHooks(null); } catch { /* ignore */ }
     try { engine.close(); } catch { /* ignore */ }
+    disposePromise = Promise.all([backfillDone, ingestDone]).then(() => undefined);
+    return disposePromise;
+  };
+
+  const dispose = (): void => {
+    void disposeAsync().catch(() => {});
   };
 
   if (typeof ctx.effect === "function") {
     ctx.effect(() => () => {
-      dispose();
+      return disposeAsync();
     }, "dsh-superfish:runtime");
   }
 
@@ -616,8 +1132,11 @@ function bootRuntime(
     executorRunner,
     questionRouter,
     panelHandler,
+    corpusIngestClient,
+    backfillScheduler,
     toolRegistrationErrors: disposeSteeringTools.registrationErrors,
     dispose,
+    disposeAsync,
   };
 }
 
@@ -635,5 +1154,14 @@ export function applyForTest(
   ctx: HostContextLike,
   config?: SuperfishPluginConfig,
 ): SuperfishRuntimeHandle {
-  return bootRuntime(ctx, config, true);
+  return bootRuntime(
+    ctx,
+    {
+      corpusBackfillOnBoot: false,
+      corpusPreferDirect: true,
+      strictExecutorProjectRoots: false,
+      ...config,
+    },
+    true,
+  );
 }

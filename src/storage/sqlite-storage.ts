@@ -5,6 +5,10 @@
  */
 import { existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
+import type {
+  CorpusTieringConfig,
+  CorpusVolumeView,
+} from "../domain/corpus-v3.ts";
 import {
   canonicalJson,
   computeEventHash,
@@ -14,28 +18,47 @@ import {
   type StoredEventRow,
 } from "../domain/events-hashchain.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
+import {
+  matchProjectRootByCwd,
+  type DeleteProjectResult,
+  type DocRecordView,
+  type PresenceView,
+  type ProjectDetailView,
+  type ProjectSummaryView,
+  type RoomMessageView,
+  type RoomView,
+  type SessionView,
+  type TimelineLinkView,
+  type UpdateProjectInput,
+} from "../domain/projects.ts";
+import type { FederatedSearchHit } from "../domain/search-provenance.ts";
+import type {
+  ManagedStorageKind,
+  RelocationJobView,
+  RelocationPreflightResult,
+  StorageLocationsConfig,
+  StorageReconcileReport,
+  VaultMissingDocView,
+} from "../domain/storage-location.ts";
 import type {
   AppendAuditParams,
   AppendEventParams,
+  CorpusCascadeSearchPortParams,
+  CorpusCascadeSearchPortResult,
+  CorpusFtsIntegrityView,
+  CorpusSegmentWithContextView,
+  CorpusSourceWatermarkPortView,
+  CorpusStorageStatsView,
   CreateProjectInput,
   PostRoomMessageInput,
+  RunOnlineBackupPortOptions,
   StoragePort,
+  TieredBackupManifestPortView,
   UpsertSessionInput,
 } from "../domain/storage-port.ts";
-import type {
-  DeleteProjectResult,
-  DocRecordView,
-  PresenceView,
-  ProjectDetailView,
-  ProjectSummaryView,
-  RoomMessageView,
-  RoomView,
-  SessionView,
-  TimelineLinkView,
-  UpdateProjectInput,
-} from "../domain/projects.ts";
 import type { TimelineMeasure } from "../domain/timeline.ts";
 import type { DbMigrationHealth, OverviewSummary } from "../domain/types.ts";
+import { CorpusV3Store } from "./corpus-v3-store.ts";
 import { DirLock } from "./dir-lock.ts";
 import { M1ProjectsStore } from "./m1-projects-store.ts";
 import { M2BotsFunctionsStore } from "./m2-bots-functions-store.ts";
@@ -44,44 +67,178 @@ import { M4DecisionEvolutionStore } from "./m4-decision-evolution-store.ts";
 import { M5ExecutorsPolicyStore } from "./m5-executors-policy-store.ts";
 import { ensureMigrations, hasPendingMigrations, verifyMigrations } from "./migrator.ts";
 import { inImmediateTx, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
-import { VersionedFileStore } from "./versioned-file-store.ts";
+import {
+  loadStorageLocations,
+  StorageLocationManager,
+} from "./storage-location-manager.ts";
+import {
+  normalizePathForCompare,
+  VersionedFileStore,
+} from "./versioned-file-store.ts";
 
 export interface OpenStorageOptions {
   readonly dataDir: string;
   readonly lock?: boolean;
 }
 
+export interface CorpusRelocationExternalHooks {
+  readonly onQuiesce?: () => Promise<void> | void;
+  readonly onResume?: (newCorpusRoot: string) => Promise<void> | void;
+}
+
+function openAndMigrateCorpusReadOnly(
+  corpusRoot: string,
+  dataDir: string,
+): { readonly db: SqlDatabase; readonly missingOnBoot: boolean } {
+  const corpusPath = join(corpusRoot, "corpus.sqlite");
+  const isRelocated = normalizePathForCompare(corpusRoot) !== normalizePathForCompare(dataDir);
+
+  if (existsSync(corpusPath)) {
+    const probe = openSqlite(corpusPath, { readOnly: true });
+    let needsMigrate = false;
+    try {
+      needsMigrate = hasPendingMigrations(probe, "corpus");
+    } catch {
+      needsMigrate = true;
+    }
+    if (!needsMigrate) {
+      return { db: probe, missingOnBoot: false };
+    }
+    probe.close();
+    const rw = openSqlite(corpusPath);
+    try {
+      ensureMigrations(rw, "corpus");
+    } finally {
+      rw.close();
+    }
+    return { db: openSqlite(corpusPath, { readOnly: true }), missingOnBoot: false };
+  }
+
+  if (isRelocated) {
+    // Relocated corpusRoot is missing corpus.sqlite (e.g. unplugged drive or deleted file).
+    // Mark `missingOnBoot = true` honestly and safely initialize or degrade to `:memory:` without crashing.
+    try {
+      mkdirSync(corpusRoot, { recursive: true });
+      const rw = openSqlite(corpusPath);
+      try {
+        ensureMigrations(rw, "corpus");
+      } finally {
+        rw.close();
+      }
+      return { db: openSqlite(corpusPath, { readOnly: true }), missingOnBoot: true };
+    } catch {
+      const fallbackMem = openSqlite(":memory:");
+      ensureMigrations(fallbackMem, "corpus");
+      return { db: fallbackMem, missingOnBoot: true };
+    }
+  }
+
+  const rw = openSqlite(corpusPath);
+  try {
+    ensureMigrations(rw, "corpus");
+  } finally {
+    rw.close();
+  }
+  return { db: openSqlite(corpusPath, { readOnly: true }), missingOnBoot: false };
+}
+
 export class SqliteStorage implements StoragePort {
   readonly dataDir: string;
   readonly controlDb: SqlDatabase;
   readonly memoryDb: SqlDatabase;
-  readonly corpusDb: SqlDatabase;
+  private _corpusDb: SqlDatabase;
+  private _corpusV3: CorpusV3Store;
+  readonly corpusMissingOnBoot: boolean;
   readonly files: VersionedFileStore;
+  private vaultFiles: VersionedFileStore;
+  private readonly locationManager: StorageLocationManager;
   private readonly m1: M1ProjectsStore;
   private readonly m2: M2BotsFunctionsStore;
   private readonly m3: M3MemoryVaultStore;
   private readonly m4: M4DecisionEvolutionStore;
   private readonly m5: M5ExecutorsPolicyStore;
   private readonly dirLock: DirLock | null;
+  private corpusRelocationHooks: CorpusRelocationExternalHooks | null = null;
   private closed = false;
+
+  get corpusDb(): SqlDatabase {
+    return this._corpusDb;
+  }
+
+  get corpusV3(): CorpusV3Store {
+    return this._corpusV3;
+  }
 
   private constructor(
     dataDir: string,
     controlDb: SqlDatabase,
     memoryDb: SqlDatabase,
     corpusDb: SqlDatabase,
+    corpusRoot: string,
+    vaultRoot: string,
+    corpusMissingOnBoot: boolean,
     dirLock: DirLock | null,
   ) {
     this.dataDir = dataDir;
     this.controlDb = controlDb;
     this.memoryDb = memoryDb;
-    this.corpusDb = corpusDb;
+    this._corpusDb = corpusDb;
+    this.corpusMissingOnBoot = corpusMissingOnBoot;
+    this._corpusV3 = new CorpusV3Store({ corpusRoot, db: this._corpusDb, readOnly: true });
     this.files = new VersionedFileStore(dataDir);
+    this.vaultFiles = new VersionedFileStore(vaultRoot);
+
+    // Dynamic read-only facade so m3/m4 transparently follow hot-swapped corpusDb handles after relocation.
+    const dynamicCorpusDb: SqlDatabase = {
+      exec: (sql: string) => this._corpusDb.exec(sql),
+      prepare: (sql: string) => this._corpusDb.prepare(sql),
+      close: () => this._corpusDb.close(),
+    };
+
     this.m1 = new M1ProjectsStore(controlDb, this.files);
     this.m2 = new M2BotsFunctionsStore(controlDb, this.files);
-    this.m3 = new M3MemoryVaultStore({ controlDb, memoryDb, corpusDb, files: this.files });
-    this.m4 = new M4DecisionEvolutionStore({ controlDb, memoryDb, corpusDb, m3: this.m3 });
+    this.m3 = new M3MemoryVaultStore({
+      controlDb,
+      memoryDb,
+      corpusDb: dynamicCorpusDb,
+      files: this.files,
+      vaultFiles: this.vaultFiles,
+      vaultRootPath: vaultRoot,
+    });
+    this.m4 = new M4DecisionEvolutionStore({
+      controlDb,
+      memoryDb,
+      corpusDb: dynamicCorpusDb,
+      m3: this.m3,
+    });
     this.m5 = new M5ExecutorsPolicyStore({ controlDb, memoryDb, corpusDb, dataDir });
+    this.locationManager = new StorageLocationManager({
+      dataDir,
+      controlDb,
+      memoryDb,
+      getCorpusDb: () => this._corpusDb,
+      hooks: {
+        onQuiesce: async (kind: ManagedStorageKind) => {
+          if (kind === "corpus") {
+            if (this.corpusRelocationHooks?.onQuiesce) {
+              await this.corpusRelocationHooks.onQuiesce();
+            }
+            this.closeCorpusReadHandle();
+          }
+        },
+        onResume: async (kind: ManagedStorageKind, newRoot: string) => {
+          if (kind === "corpus") {
+            this.reopenCorpusReadHandle(newRoot);
+            if (this.corpusRelocationHooks?.onResume) {
+              await this.corpusRelocationHooks.onResume(newRoot);
+            }
+          } else if (kind === "vault") {
+            this.vaultFiles = new VersionedFileStore(newRoot);
+            this.m3.rebindVaultFiles(this.vaultFiles, newRoot);
+          }
+        },
+      },
+    });
     this.dirLock = dirLock;
   }
 
@@ -100,38 +257,20 @@ export class SqliteStorage implements StoragePort {
       memoryDb = openSqlite(join(dataDir, "memory.sqlite"));
       ensureMigrations(memoryDb, "memory");
 
-      const corpusPath = join(dataDir, "corpus.sqlite");
-      if (existsSync(corpusPath)) {
-        const probeCorpus = openSqlite(corpusPath, { readOnly: true });
-        let needsMigrate = false;
-        try {
-          needsMigrate = hasPendingMigrations(probeCorpus, "corpus");
-        } catch {
-          needsMigrate = true;
-        }
-        if (needsMigrate) {
-          probeCorpus.close();
-          const rwCorpus = openSqlite(corpusPath);
-          try {
-            ensureMigrations(rwCorpus, "corpus");
-          } finally {
-            rwCorpus.close();
-          }
-          corpusDb = openSqlite(corpusPath, { readOnly: true });
-        } else {
-          corpusDb = probeCorpus;
-        }
-      } else {
-        const rwCorpus = openSqlite(corpusPath);
-        try {
-          ensureMigrations(rwCorpus, "corpus");
-        } finally {
-          rwCorpus.close();
-        }
-        corpusDb = openSqlite(corpusPath, { readOnly: true });
-      }
+      const locations = loadStorageLocations(dataDir, controlDb);
+      const openedCorpus = openAndMigrateCorpusReadOnly(locations.corpusRoot, dataDir);
+      corpusDb = openedCorpus.db;
 
-      return new SqliteStorage(dataDir, controlDb, memoryDb, corpusDb, dirLock);
+      return new SqliteStorage(
+        dataDir,
+        controlDb,
+        memoryDb,
+        corpusDb,
+        locations.corpusRoot,
+        locations.vaultRoot,
+        openedCorpus.missingOnBoot,
+        dirLock,
+      );
     } catch (err) {
       try { controlDb?.close(); } catch { /* ignore */ }
       try { memoryDb?.close(); } catch { /* ignore */ }
@@ -139,6 +278,33 @@ export class SqliteStorage implements StoragePort {
       dirLock?.release();
       throw err;
     }
+  }
+
+  /** Registers external corpus single-writer / backfill hooks for zero-lock relocation hot-swapping. */
+  setCorpusRelocationHooks(hooks: CorpusRelocationExternalHooks | null): void {
+    this.corpusRelocationHooks = hooks;
+  }
+
+  /** Closes main-thread read-only `corpus.sqlite` handle prior to managed relocation or teardown. */
+  closeCorpusReadHandle(): void {
+    try {
+      this._corpusDb.close();
+    } catch {
+      // Already closed
+    }
+  }
+
+  /** Reopens main-thread read-only `corpus.sqlite` and `CorpusV3Store` at `newCorpusRoot`. */
+  reopenCorpusReadHandle(newCorpusRoot: string): void {
+    const resolvedRoot = resolve(newCorpusRoot);
+    this.closeCorpusReadHandle();
+    const reopened = openAndMigrateCorpusReadOnly(resolvedRoot, this.dataDir);
+    this._corpusDb = reopened.db;
+    this._corpusV3 = new CorpusV3Store({
+      corpusRoot: resolvedRoot,
+      db: this._corpusDb,
+      readOnly: true,
+    });
   }
 
   private count(db: SqlDatabase, sql: string, ...params: unknown[]): number {
@@ -503,6 +669,30 @@ export class SqliteStorage implements StoragePort {
   decideHighRiskApproval(params: Parameters<M4DecisionEvolutionStore["decideHighRiskApproval"]>[0]) { return this.m4.decideHighRiskApproval(params); }
   getAnalysisOverview() { return this.m4.getAnalysisOverview(); }
   pullNextAnalysisBatch(params: Parameters<M4DecisionEvolutionStore["pullNextAnalysisBatch"]>[0]) { return this.m4.pullNextAnalysisBatch(params); }
+  getAnalysisBatchOwner(batchId: string): {
+    readonly batchId: string;
+    readonly analystSessionUid: string | null;
+    readonly status: string;
+  } | null {
+    const row = this.controlDb
+      .prepare("SELECT batch_id, analyst_session_uid, status FROM sf_analysis_batches WHERE batch_id = ? LIMIT 1")
+      .get(batchId);
+    if (!row) return null;
+    return {
+      batchId: String(row.batch_id),
+      analystSessionUid:
+        row.analyst_session_uid === null || row.analyst_session_uid === undefined
+          ? null
+          : String(row.analyst_session_uid),
+      status: String(row.status ?? ""),
+    };
+  }
+  markSessionAnalyst(
+    sessionUidOrHostSid: string,
+    options?: Parameters<M4DecisionEvolutionStore["markSessionAnalyst"]>[1],
+  ) {
+    return this.m4.markSessionAnalyst(sessionUidOrHostSid, options);
+  }
   reportAnalysisBatch(params: Parameters<M4DecisionEvolutionStore["reportAnalysisBatch"]>[0]) { return this.m4.reportAnalysisBatch(params); }
   updateAnalysisBatchProgress(batchId: string, patch: Parameters<M4DecisionEvolutionStore["updateAnalysisBatchProgress"]>[1]) {
     return this.m4.updateAnalysisBatchProgress(batchId, patch);
@@ -515,8 +705,18 @@ export class SqliteStorage implements StoragePort {
   ) {
     return this.m4.failAnalysisBatch(batchId, errorMessage, processedCount, phase);
   }
-  reapStaleAnalysisBatches(activeBatchIds: ReadonlySet<string>, staleMs?: number) {
-    return this.m4.reapStaleAnalysisBatches(activeBatchIds, staleMs);
+  reapStaleAnalysisBatches(
+    activeBatchIds: ReadonlySet<string>,
+    staleMs?: number,
+    options?: { readonly onlyBackendRunner?: boolean },
+  ) {
+    return this.m4.reapStaleAnalysisBatches(activeBatchIds, staleMs, options);
+  }
+  interruptRunningBatchesOnDispose(
+    activeBatchIds?: ReadonlySet<string>,
+    reason?: string,
+  ): number {
+    return this.m4.interruptRunningBatchesOnDispose(activeBatchIds, reason);
   }
 
   // ── M5 delegates ──────────────────────────────────────────────────────────
@@ -540,15 +740,249 @@ export class SqliteStorage implements StoragePort {
   setBudgetLimit(scope: string, limitUnits: number) { return this.m5.setBudgetLimit(scope, limitUnits); }
   listDeciders() { return this.m5.listDeciders(); }
   upsertDecider(input: Parameters<M5ExecutorsPolicyStore["upsertDecider"]>[0]) { return this.m5.upsertDecider(input); }
-  runOnlineBackup() { return this.m5.runOnlineBackup(); }
-  listBackups() { return this.m5.listBackups(); }
+  runOnlineBackup(options?: RunOnlineBackupPortOptions): Promise<TieredBackupManifestPortView> {
+    const volumes = this._corpusV3.listVolumesWithDiskCheck();
+    const summary = volumes.map((v) => ({
+      volumeId: v.volumeId,
+      fileName: v.fileName,
+      sha256: v.sha256,
+      status: v.status,
+    }));
+    return this.m5.runOnlineBackup({
+      includeCorpus: options?.includeCorpus,
+      corpusDbPath: options?.corpusDbPath ?? this._corpusV3.hotDbPath,
+      corpusVolumesSummary: options?.corpusVolumesSummary ?? summary,
+    });
+  }
+  listBackups(): readonly TieredBackupManifestPortView[] {
+    return this.m5.listBackups();
+  }
+
+  // ── v2.5 Corpus v3 Read-Only Queries, Governance, Tokens & Adapters ──────
+  searchCorpusCascade(params: CorpusCascadeSearchPortParams): CorpusCascadeSearchPortResult {
+    return this._corpusV3.searchCascade(params);
+  }
+
+  searchColdCorpusVolumes(params: CorpusCascadeSearchPortParams): {
+    readonly hits: readonly FederatedSearchHit[];
+    readonly warnings: readonly string[];
+  } {
+    const volumes = this._corpusV3.listVolumesWithDiskCheck();
+    if (volumes.length === 0) {
+      return { hits: [], warnings: [] };
+    }
+    const cascade = this._corpusV3.searchCascade(params);
+    const coldHits: FederatedSearchHit[] = [];
+    for (const h of cascade.hits) {
+      if (h.volumeId === "hot") continue;
+      coldHits.push({
+        source: "corpus",
+        authoritative: false,
+        id: String(h.segmentId),
+        title: h.sessionTitle || `历史会话 ${h.sessionId.slice(0, 8)}`,
+        snippet: h.snippet,
+        scopeLabel: `历史语料（冷卷 ${h.volumeId}）· ${h.host} · ${h.role}`,
+        aiVisible: true,
+        score: h.score,
+        provenanceKind: "corpus_segment",
+        meta: {
+          host: h.host,
+          sessionId: h.sessionId,
+          loc: h.loc,
+          part: h.part,
+          role: h.role,
+          occurredAt: h.occurredAt,
+          privacyTier: h.privacyTier,
+          projectId: h.projectId,
+          pointer: `corpus:${h.host}:${h.sessionId}#${h.loc}${h.part > 0 ? `.${String(h.part)}` : ""}`,
+          volumeId: h.volumeId,
+        },
+      });
+    }
+    return { hits: coldHits, warnings: cascade.warnings };
+  }
+
+  readCorpusSegmentWithContext(
+    segmentId: number,
+    volumeId: string = "hot",
+    contextRadius: number = 2,
+  ): CorpusSegmentWithContextView | null {
+    return this._corpusV3.readSegmentWithContext(segmentId, volumeId, contextRadius);
+  }
+
+  getCorpusStorageStats(tieringConfig?: CorpusTieringConfig): CorpusStorageStatsView {
+    return this._corpusV3.getStorageStats(tieringConfig);
+  }
+
+  listCorpusVolumesWithDiskCheck(): readonly CorpusVolumeView[] {
+    return this._corpusV3.listVolumesWithDiskCheck();
+  }
+
+  checkCorpusFtsIntegrity(): CorpusFtsIntegrityView {
+    return this._corpusV3.checkFtsIntegrity();
+  }
+
+  listCorpusSourceWatermarks(host?: string): readonly CorpusSourceWatermarkPortView[] {
+    return this._corpusV3.listSourceWatermarks(host);
+  }
+
+  isCorpusSessionTombstoned(host: string, sessionId: string): boolean {
+    return this._corpusV3.isTombstoned(host, sessionId);
+  }
+
+  isAnalystSessionId(sessionIdOrUid: string): boolean {
+    const clean = typeof sessionIdOrUid === "string" ? sessionIdOrUid.trim() : "";
+    if (!clean) return false;
+    try {
+      const ctrlRow = this.controlDb
+        .prepare(
+          "SELECT 1 AS hit FROM sf_sessions WHERE is_analyst = 1 AND (session_id = ? OR session_uid = ?) LIMIT 1",
+        )
+        .get(clean, clean);
+      if (ctrlRow) return true;
+    } catch {
+      // ignore
+    }
+    try {
+      const corpRow = this._corpusDb
+        .prepare(
+          "SELECT 1 AS hit FROM corpus_session WHERE is_analyst = 1 AND (session_id = ? OR session_uid = ?) LIMIT 1",
+        )
+        .get(clean, clean);
+      if (corpRow) return true;
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+
+  getCorpusLatestEventAt(): string | null {
+    try {
+      const row = this._corpusDb
+        .prepare("SELECT MAX(COALESCE(last_event_at, started_at)) AS latest FROM corpus_session")
+        .get();
+      if (row && typeof row.latest === "string" && row.latest.trim().length > 0) {
+        return row.latest.trim();
+      }
+      const segRow = this._corpusDb
+        .prepare("SELECT MAX(occurred_at) AS latest FROM corpus_segment")
+        .get();
+      if (segRow && typeof segRow.latest === "string" && segRow.latest.trim().length > 0) {
+        return segRow.latest.trim();
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  resolveProjectIdByCwd(cwd: string | null | undefined): string | null {
+    if (typeof cwd !== "string" || cwd.trim().length === 0) return null;
+    try {
+      const multiRoots = this.controlDb
+        .prepare(
+          `SELECT r.project_id, r.stream_id, r.path
+           FROM sf_project_roots r
+           JOIN sf_projects p ON p.project_id = r.project_id
+           WHERE p.status <> 'archived'`,
+        )
+        .all()
+        .map((r) => ({
+          projectId: String(r.project_id),
+          streamId: r.stream_id === null || r.stream_id === undefined ? null : String(r.stream_id),
+          path: String(r.path),
+        }));
+      const legacyRoots = this.controlDb
+        .prepare("SELECT project_id, root_path FROM sf_projects WHERE root_path IS NOT NULL AND status <> 'archived'")
+        .all()
+        .map((r) => ({ projectId: String(r.project_id), streamId: null, path: String(r.root_path) }));
+      const matched = matchProjectRootByCwd([...multiRoots, ...legacyRoots], cwd);
+      return matched ? matched.projectId : null;
+    } catch {
+      return null;
+    }
+  }
+
+  recordCorpusAccess(input: Parameters<M4DecisionEvolutionStore["recordCorpusAccess"]>[0]) {
+    return this.m4.recordCorpusAccess(input);
+  }
+  listCorpusAccessLogs(
+    limit?: number,
+    filter?: Parameters<M4DecisionEvolutionStore["listCorpusAccessLogs"]>[1],
+  ) {
+    return this.m4.listCorpusAccessLogs(limit, filter);
+  }
+  createIngestToken(input: Parameters<M4DecisionEvolutionStore["createIngestToken"]>[0]) {
+    return this.m4.createIngestToken(input);
+  }
+  listIngestTokens() {
+    return this.m4.listIngestTokens();
+  }
+  revokeIngestToken(tokenId: string) {
+    return this.m4.revokeIngestToken(tokenId);
+  }
+  verifyIngestToken(
+    plainToken: string,
+    options?: Parameters<M4DecisionEvolutionStore["verifyIngestToken"]>[1],
+  ) {
+    return this.m4.verifyIngestToken(plainToken, options);
+  }
+  upsertAdapterState(input: Parameters<M4DecisionEvolutionStore["upsertAdapterState"]>[0]) {
+    return this.m4.upsertAdapterState(input);
+  }
+  listAdapterStates() {
+    return this.m4.listAdapterStates();
+  }
+
+  // ── v2.5 Managed Storage Locations, Relocation & Disk Self-Healing ───────
+  getStorageLocations(): StorageLocationsConfig {
+    return this.locationManager.getLocations();
+  }
+  preflightStorageRelocation(kind: ManagedStorageKind, targetPath: string): RelocationPreflightResult {
+    return this.locationManager.preflightRelocation(kind, targetPath);
+  }
+  startStorageRelocation(params: {
+    readonly kind: ManagedStorageKind;
+    readonly targetPath: string;
+    readonly cleanupSource?: boolean;
+    readonly actorId: string;
+  }) {
+    return this.locationManager.startRelocation(params);
+  }
+  getStorageRelocationJob(jobId: string): RelocationJobView | null {
+    return this.locationManager.getRelocationJob(jobId);
+  }
+  getActiveStorageRelocationJob(): RelocationJobView | null {
+    return this.locationManager.getActiveRelocationJob();
+  }
+  listStorageRelocationJobs(limit?: number): readonly RelocationJobView[] {
+    return this.locationManager.listRelocationJobs(limit);
+  }
+  waitForStorageRelocation(jobId?: string): Promise<RelocationJobView | null> {
+    return this.locationManager.waitForRelocation(jobId);
+  }
+  reconcileManagedStorage(): StorageReconcileReport {
+    return this.locationManager.reconcileManagedStorage();
+  }
+  listMissingVaultDocs(): readonly VaultMissingDocView[] {
+    return this.locationManager.listMissingVaultDocs();
+  }
+  restoreMissingVaultDoc(docId: string, actorId: string) {
+    return this.locationManager.restoreMissingVaultDoc(docId, actorId);
+  }
+  confirmDeleteMissingVaultDoc(docId: string, reason: string, actorId: string) {
+    return this.locationManager.confirmDeleteMissingVaultDoc(docId, reason, actorId);
+  }
+  rebindMissingVaultRoot(rootFingerprint: string, newRootPath: string, actorId: string) {
+    return this.locationManager.rebindMissingVaultRoot(rootFingerprint, newRootPath, actorId);
+  }
 
   close(): void {
     if (this.closed) return;
     this.closed = true;
     try { this.controlDb.close(); } catch { /* ignore */ }
     try { this.memoryDb.close(); } catch { /* ignore */ }
-    try { this.corpusDb.close(); } catch { /* ignore */ }
+    try { this._corpusDb.close(); } catch { /* ignore */ }
     this.dirLock?.release();
   }
 }

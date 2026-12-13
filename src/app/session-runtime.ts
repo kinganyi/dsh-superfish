@@ -15,6 +15,7 @@
 import type { EngineForRuntime } from "../domain/engine.ts";
 import type { TimelineTaskInput, TimelineTaskStatus } from "../domain/timeline.ts";
 import type { Effect } from "../domain/types.ts";
+import type { DshEventLike, DshSessionMetaLike } from "./adapters/dsh-adapter.ts";
 import type { EffectsOutbox } from "./effects-outbox.ts";
 
 /** O(1) whitelist of DSH session event types we care about (all token streams skipped). */
@@ -33,6 +34,20 @@ export const SESSION_EVENT_WHITELIST: ReadonlySet<string> = new Set([
   "timeline/tasks",
 ]);
 
+/** O(1) whitelist of terminal DSH events forwarded to real-time Corpus v3 capture. */
+export const CORPUS_LIVE_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "user/message",
+  "assistant/message",
+  "tool/result",
+  "compaction/prune",
+  "compaction/summary",
+  "model/selection",
+  "agent-preset/selected",
+]);
+
+const ANALYST_PRESET_ID = "superfish-analyst";
+const MAX_SESSION_META_CACHE = 2000;
+
 const VALID_TIMELINE_STATUSES: ReadonlySet<TimelineTaskStatus> = new Set<TimelineTaskStatus>([
   "pending",
   "active",
@@ -49,17 +64,52 @@ export interface DshSessionLike {
   readonly title?: string;
   readonly parentSessionId?: string;
   readonly parentSession?: string;
+  readonly origin?: string;
+  readonly delegationDepth?: number;
+  readonly inheritedEventCount?: number;
+  readonly agentPreset?: string;
+  readonly createdAt?: string;
   readonly header?: {
     readonly cwd?: string;
     readonly title?: string;
     readonly parentSession?: string;
     readonly parentSessionId?: string;
+    readonly origin?: string;
+    readonly delegationDepth?: number;
+    readonly inheritedEventCount?: number;
+    readonly agentPreset?: string;
+    readonly createdAt?: string;
   };
 }
 
 export interface DshSessionEventLike {
+  readonly seq?: number;
   readonly type?: string;
+  readonly timestamp?: unknown;
+  readonly createdAt?: unknown;
+  readonly occurredAt?: unknown;
+  readonly turn?: number | null;
+  readonly step?: number | null;
+  readonly id?: string | null;
+  readonly msgId?: string | null;
+  readonly surfaceOp?: DshEventLike["surfaceOp"];
   readonly data?: Record<string, unknown>;
+}
+
+export interface SessionRuntimeLoggerLike {
+  warn?(...args: unknown[]): void;
+}
+
+interface MutableSessionMeta {
+  readonly sessionId: string;
+  cwd: string | null;
+  title: string | null;
+  parentSession: string | null;
+  delegationDepth: number;
+  inheritedEventCount: number;
+  agentPreset: string | null;
+  origin: string;
+  createdAt: string | null;
 }
 
 interface PendingSessionPatch {
@@ -83,6 +133,13 @@ export interface SessionBusHostLike {
 
 function readNonEmptyString(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function readNonNegInt(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+    return Math.trunc(value);
+  }
+  return undefined;
 }
 
 function extractSessionId(session: unknown): string | null {
@@ -143,7 +200,12 @@ export class SessionRuntime {
   private readonly engine: EngineForRuntime;
   private readonly outbox: EffectsOutbox;
   private readonly batchDelayMs: number;
+  private readonly onCorpusLiveEvent?: (sessionMeta: DshSessionMetaLike, event: DshEventLike) => void;
+  private readonly isAnalystSessionFn?: (hostSid: string, parentHostSid?: string | null) => boolean;
+  private readonly logger?: SessionRuntimeLoggerLike;
   private readonly pending = new Map<string, PendingSessionPatch>();
+  private readonly sessionMetaCache = new Map<string, MutableSessionMeta>();
+  private readonly analystMemoryBlacklist = new Set<string>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private readonly disposers: Array<() => void> = [];
   private disposed = false;
@@ -156,10 +218,110 @@ export class SessionRuntime {
     readonly engine: EngineForRuntime;
     readonly outbox: EffectsOutbox;
     readonly batchDelayMs?: number;
+    readonly onCorpusLiveEvent?: (sessionMeta: DshSessionMetaLike, event: DshEventLike) => void;
+    readonly isAnalystSession?: (hostSid: string, parentHostSid?: string | null) => boolean;
+    readonly logger?: SessionRuntimeLoggerLike;
   }) {
     this.engine = deps.engine;
     this.outbox = deps.outbox;
     this.batchDelayMs = deps.batchDelayMs ?? 150;
+    this.onCorpusLiveEvent = deps.onCorpusLiveEvent;
+    this.isAnalystSessionFn = deps.isAnalystSession;
+    this.logger = deps.logger;
+  }
+
+  /** Immediately stamps a session ID in the in-memory anti-recursion blacklist (zero DB lag). */
+  markAnalystSessionInMemory(sessionIdOrUid: string): void {
+    const clean = typeof sessionIdOrUid === "string" ? sessionIdOrUid.trim() : "";
+    if (clean) {
+      this.analystMemoryBlacklist.add(clean);
+    }
+  }
+
+  private upsertCachedSessionMeta(hostSessionId: string, session: unknown): MutableSessionMeta {
+    const s = (session && typeof session === "object" ? session : {}) as DshSessionLike;
+    const existing = this.sessionMetaCache.get(hostSessionId);
+    const cwd = readNonEmptyString(s.header?.cwd) ?? readNonEmptyString(s.cwd);
+    const title = readNonEmptyString(s.header?.title) ?? readNonEmptyString(s.title);
+    const parentSession =
+      readNonEmptyString(s.header?.parentSession)
+      ?? readNonEmptyString(s.header?.parentSessionId)
+      ?? readNonEmptyString(s.parentSession)
+      ?? readNonEmptyString(s.parentSessionId);
+    const rawOrigin = readNonEmptyString(s.header?.origin) ?? readNonEmptyString(s.origin);
+    const inheritedEventCount =
+      readNonNegInt(s.header?.inheritedEventCount) ?? readNonNegInt(s.inheritedEventCount);
+    const rawDepth = readNonNegInt(s.header?.delegationDepth) ?? readNonNegInt(s.delegationDepth);
+    const agentPreset = readNonEmptyString(s.header?.agentPreset) ?? readNonEmptyString(s.agentPreset);
+    const createdAt = readNonEmptyString(s.header?.createdAt) ?? readNonEmptyString(s.createdAt);
+
+    if (existing) {
+      if (cwd !== undefined) existing.cwd = cwd;
+      if (title !== undefined) existing.title = title;
+      if (parentSession !== undefined) existing.parentSession = parentSession;
+      if (rawOrigin !== undefined) existing.origin = rawOrigin;
+      else if (parentSession && existing.origin === "main") existing.origin = "subagent";
+      if (inheritedEventCount !== undefined) existing.inheritedEventCount = inheritedEventCount;
+      if (rawDepth !== undefined) existing.delegationDepth = rawDepth;
+      else if (parentSession && existing.delegationDepth === 0) existing.delegationDepth = 1;
+      if (agentPreset !== undefined) existing.agentPreset = agentPreset;
+      if (createdAt !== undefined) existing.createdAt = createdAt;
+      if (existing.agentPreset === ANALYST_PRESET_ID) {
+        this.analystMemoryBlacklist.add(hostSessionId);
+      }
+      return existing;
+    }
+
+    if (this.sessionMetaCache.size >= MAX_SESSION_META_CACHE) {
+      const oldestKey = this.sessionMetaCache.keys().next().value;
+      if (oldestKey !== undefined) this.sessionMetaCache.delete(oldestKey);
+    }
+
+    const resolvedParent = parentSession ?? null;
+    const resolvedOrigin = rawOrigin ?? (resolvedParent ? "subagent" : "main");
+    const resolvedDepth = rawDepth ?? (resolvedParent ? 1 : 0);
+    const created: MutableSessionMeta = {
+      sessionId: hostSessionId,
+      cwd: cwd ?? null,
+      title: title ?? null,
+      parentSession: resolvedParent,
+      delegationDepth: resolvedDepth,
+      inheritedEventCount: inheritedEventCount ?? 0,
+      agentPreset: agentPreset ?? null,
+      origin: resolvedOrigin,
+      createdAt: createdAt ?? null,
+    };
+    this.sessionMetaCache.set(hostSessionId, created);
+    if (created.agentPreset === ANALYST_PRESET_ID) {
+      this.analystMemoryBlacklist.add(hostSessionId);
+    }
+    return created;
+  }
+
+  private isAnalystOrDescendant(hostSessionId: string, meta: MutableSessionMeta): boolean {
+    const visited = new Set<string>();
+    let curId: string | null = hostSessionId;
+    let curMeta: MutableSessionMeta | undefined = meta;
+    let depth = 0;
+
+    while (curId && depth < 16 && !visited.has(curId)) {
+      visited.add(curId);
+      const parentId = curMeta?.parentSession ?? null;
+      if (
+        curMeta?.agentPreset === ANALYST_PRESET_ID
+        || this.analystMemoryBlacklist.has(curId)
+        || this.isAnalystSessionFn?.(curId, parentId) === true
+        || this.engine.isAnalystSessionId(curId)
+      ) {
+        this.analystMemoryBlacklist.add(hostSessionId);
+        return true;
+      }
+      if (!parentId) break;
+      curId = parentId;
+      curMeta = this.sessionMetaCache.get(parentId);
+      depth += 1;
+    }
+    return false;
   }
 
   attach(ctx: SessionBusHostLike): () => void {
@@ -198,19 +360,12 @@ export class SessionRuntime {
     if (this.disposed) return;
     const id = extractSessionId(session);
     if (!id) return;
-    const s = (session && typeof session === "object" ? session : {}) as DshSessionLike;
-    const cwd = readNonEmptyString(s.header?.cwd) ?? readNonEmptyString(s.cwd);
-    const title = readNonEmptyString(s.header?.title) ?? readNonEmptyString(s.title);
-    const parentHostSessionId =
-      readNonEmptyString(s.header?.parentSession)
-      ?? readNonEmptyString(s.header?.parentSessionId)
-      ?? readNonEmptyString(s.parentSession)
-      ?? readNonEmptyString(s.parentSessionId);
+    const meta = this.upsertCachedSessionMeta(id, session);
     this.enqueue({
       hostSessionId: id,
-      cwd,
-      title,
-      ...(parentHostSessionId ? { parentHostSessionId } : {}),
+      cwd: meta.cwd ?? undefined,
+      title: meta.title ?? undefined,
+      ...(meta.parentSession ? { parentHostSessionId: meta.parentSession } : {}),
       status: "active",
     });
   }
@@ -247,8 +402,11 @@ export class SessionRuntime {
     }
     const ev = event as DshSessionEventLike;
     const type = typeof ev.type === "string" ? ev.type : "";
-    // O(1) whitelist check — immediately drop noisy stream/delta events
-    if (!SESSION_EVENT_WHITELIST.has(type)) {
+    const inStructural = SESSION_EVENT_WHITELIST.has(type);
+    const inCorpusLive = CORPUS_LIVE_EVENT_TYPES.has(type);
+
+    // O(1) whitelist check — immediately drop noisy stream/delta events (e.g. agent/assistant-stream)
+    if (!inStructural && !inCorpusLive) {
       this.ignoredEvents += 1;
       return;
     }
@@ -256,6 +414,59 @@ export class SessionRuntime {
     const id = extractSessionId(session);
     if (!id) return;
     const data = (ev.data && typeof ev.data === "object" ? ev.data : {}) as Record<string, unknown>;
+    const meta = this.upsertCachedSessionMeta(id, session);
+
+    if (type === "session/title" && typeof data.title === "string" && data.title.trim().length > 0) {
+      meta.title = data.title.trim();
+    } else if (type === "workspace-root/change" || type === "session/cwd") {
+      const nextCwd =
+        readNonEmptyString(data.cwd)
+        ?? readNonEmptyString(data.root)
+        ?? readNonEmptyString(data.path);
+      if (nextCwd) meta.cwd = nextCwd;
+    } else if (type === "agent-preset/selected") {
+      const preset =
+        readNonEmptyString(data.presetId)
+        ?? readNonEmptyString(data.agentPreset)
+        ?? readNonEmptyString(data.preset)
+        ?? readNonEmptyString(data.id);
+      if (preset) {
+        meta.agentPreset = preset;
+        if (preset === ANALYST_PRESET_ID) {
+          this.analystMemoryBlacklist.add(id);
+        }
+      }
+    }
+
+    // Real-time Corpus v3 live capture (strictly gated by anti-recursion blacklist BEFORE forwarding)
+    if (
+      this.onCorpusLiveEvent
+      && (inCorpusLive || type === "session/title" || type === "workspace-root/change" || type === "session/cwd")
+    ) {
+      if (!this.isAnalystOrDescendant(id, meta)) {
+        const snapshot: DshSessionMetaLike = {
+          sessionId: meta.sessionId,
+          cwd: meta.cwd,
+          title: meta.title,
+          parentSession: meta.parentSession,
+          delegationDepth: meta.delegationDepth,
+          inheritedEventCount: meta.inheritedEventCount,
+          agentPreset: meta.agentPreset,
+          origin: meta.origin,
+          createdAt: meta.createdAt,
+        };
+        try {
+          this.onCorpusLiveEvent(snapshot, ev);
+        } catch (err) {
+          this.logger?.warn?.(
+            `[dsh-superfish] SessionRuntime onCorpusLiveEvent failed (${id}/${type}): ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+    }
+
+    if (!inStructural) return;
+
     const patch: PendingSessionPatch = { hostSessionId: id };
 
     if (type === "session/title" && typeof data.title === "string") {
@@ -363,8 +574,12 @@ export class SessionRuntime {
           });
           if (tlRes.ok) allEffects.push(...tlRes.effects);
         }
-      } catch {
-        // Isolate per-session errors so one bad patch never aborts the rest of the batch
+      } catch (err) {
+        // Isolate per-session errors so one bad patch never aborts the rest of the batch,
+        // while keeping failures visible in host logs instead of silently swallowing.
+        this.logger?.warn?.(
+          `[dsh-superfish] SessionRuntime.flushNow failed for session ${item.hostSessionId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
       }
     }
     if (allEffects.length > 0) {

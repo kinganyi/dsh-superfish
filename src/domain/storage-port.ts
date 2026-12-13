@@ -77,6 +77,28 @@ import type {
 import type { InjectContextMode, MemoryScopeKind } from "./memory-scope.ts";
 import type { TimelineMeasure } from "./timeline.ts";
 import type { DbMigrationHealth, OverviewSummary } from "./types.ts";
+import type {
+  CorpusAccessAction,
+  CorpusAccessLogView,
+  CorpusChannelKind,
+  CorpusIngestMode,
+  CorpusIngestTokenChannelKind,
+  CorpusIngestTokenView,
+  CorpusPrivacyTier,
+  CorpusRecordKind,
+  CorpusRole,
+  CorpusTieringConfig,
+  CorpusVolumeView,
+  CreatedCorpusIngestToken,
+} from "./corpus-v3.ts";
+import type {
+  ManagedStorageKind,
+  RelocationJobView,
+  RelocationPreflightResult,
+  StorageLocationsConfig,
+  StorageReconcileReport,
+  VaultMissingDocView,
+} from "./storage-location.ts";
 
 export interface AppendEventParams {
   readonly type: string;
@@ -134,6 +156,225 @@ export interface PostRoomMessageInput {
   readonly body: string;
   readonly refs?: readonly string[];
 }
+
+// ── v2.5 Corpus v3 & Managed Storage Port DTOs ───────────────────────────────
+
+export interface CorpusCascadeSearchPortParams {
+  readonly query: string;
+  readonly limit?: number;
+  readonly excludeAnalyst?: boolean;
+  readonly includeSubagents?: boolean;
+  readonly host?: string;
+  readonly projectId?: string;
+  readonly botId?: string;
+  readonly privacyTiers?: readonly CorpusPrivacyTier[];
+  readonly recordKinds?: readonly CorpusRecordKind[];
+}
+
+export interface CorpusCascadeHitView {
+  readonly volumeId: string;
+  readonly segmentId: number;
+  readonly host: string;
+  readonly sessionId: string;
+  readonly sessionTitle: string | null;
+  readonly loc: string;
+  readonly part: number;
+  readonly pointer: string;
+  readonly role: CorpusRole;
+  readonly recordKind: CorpusRecordKind;
+  readonly occurredAt: string;
+  readonly text: string;
+  readonly snippet: string;
+  readonly chars: number;
+  readonly score: number;
+  readonly projectId: string | null;
+  readonly botId: string | null;
+  readonly sessionUid: string | null;
+  readonly channelKind: CorpusChannelKind;
+  readonly privacyTier: CorpusPrivacyTier;
+  readonly origin: string;
+  readonly isAnalyst: boolean;
+}
+
+export interface CorpusCascadeSearchPortResult {
+  readonly query: string;
+  readonly hits: readonly CorpusCascadeHitView[];
+  readonly warnings: readonly string[];
+  readonly volumesSearched: readonly string[];
+}
+
+export interface CorpusSegmentDetailView {
+  readonly volumeId: string;
+  readonly segmentId: number;
+  readonly host: string;
+  readonly sessionId: string;
+  readonly loc: string;
+  readonly part: number;
+  readonly pointer: string;
+  readonly role: CorpusRole;
+  readonly recordKind: CorpusRecordKind;
+  readonly occurredAt: string;
+  readonly text: string;
+  readonly chars: number;
+  readonly redactedCount: number;
+  readonly rawSha256: string;
+  readonly storedSha256: string;
+  readonly shadowed: boolean;
+  readonly speakerId: string | null;
+  readonly speakerName: string | null;
+  readonly toolName: string | null;
+  readonly toolStatus: string | null;
+  readonly ingestMode: CorpusIngestMode;
+}
+
+export interface CorpusSegmentWithContextView {
+  readonly volumeId: string;
+  readonly sessionTitle: string | null;
+  readonly host: string;
+  readonly sessionId: string;
+  readonly projectId: string | null;
+  readonly botId: string | null;
+  readonly privacyTier: CorpusPrivacyTier;
+  readonly segment: CorpusSegmentDetailView;
+  readonly before: readonly CorpusSegmentDetailView[];
+  readonly after: readonly CorpusSegmentDetailView[];
+}
+
+export interface CorpusStorageStatsView {
+  readonly corpusRoot: string;
+  readonly hotDbPath: string;
+  readonly hotDbBytes: number;
+  readonly hotMaxBytes: number;
+  readonly hotUsageRatio: number;
+  readonly dialogueSegments: number;
+  readonly toolSummarySegments: number;
+  readonly reasoningSegments: number;
+  readonly totalSessions: number;
+  readonly coldVolumes: readonly CorpusVolumeView[];
+  readonly missingVolumesCount: number;
+  readonly degradedCount: number;
+  readonly tombstonesCount: number;
+  readonly tieringConfig: CorpusTieringConfig;
+}
+
+export interface CorpusFtsIntegrityView {
+  readonly ok: boolean;
+  readonly expectedDialogueRows: number;
+  readonly ftsDocsizeRows: number;
+  readonly delta: number;
+  readonly detail: string;
+}
+
+export interface CorpusSourceWatermarkPortView {
+  readonly host: string;
+  readonly sessionId: string;
+  readonly path: string;
+  readonly format: string;
+  readonly bytesTotal: number;
+  readonly mtimeNs: string;
+  readonly eventsSeen: number;
+  readonly segmentsKept: number;
+  readonly status: string;
+  readonly sourceKey: string;
+  readonly lastSeqSeen: number | null;
+  readonly lastLineSeen: number | null;
+  readonly lastStepIdx: number | null;
+  readonly revisionToken: string;
+  readonly degradedReason: string;
+  readonly firstIngestedAt: string;
+  readonly lastIngestedAt: string;
+}
+
+export interface CorpusAdapterStateView {
+  readonly adapterId: string;
+  readonly displayName: string;
+  readonly channelKind: string;
+  readonly enabled: boolean;
+  readonly config: Record<string, unknown>;
+  readonly status: string;
+  readonly lastSyncAt: string | null;
+  readonly lastError: string;
+  readonly sessionsTracked: number;
+  readonly segmentsIngested: number;
+  readonly updatedAt: string;
+}
+
+export interface MarkSessionAnalystPortResult {
+  readonly sessionUid: string;
+  readonly host: string;
+  readonly sessionId: string;
+  readonly created: boolean;
+  readonly corpusMirrored: boolean;
+}
+
+export interface BackupCorpusVolumeSummaryView {
+  readonly volumeId: string;
+  readonly fileName: string;
+  readonly sha256: string;
+  readonly status: string;
+}
+
+export interface RunOnlineBackupPortOptions {
+  readonly includeCorpus?: boolean;
+  readonly corpusDbPath?: string;
+  readonly corpusVolumesSummary?: readonly BackupCorpusVolumeSummaryView[];
+}
+
+export interface TieredBackupManifestPortView extends BackupManifestView {
+  readonly mode?: "fast" | "full";
+  readonly includeCorpus?: boolean;
+  readonly skippedDatabases?: readonly string[];
+  readonly corpusDbPath?: string | null;
+  readonly corpusVolumesSummary?: readonly BackupCorpusVolumeSummaryView[];
+}
+
+export type StartRelocationPortResult =
+  | { readonly ok: true; readonly job: RelocationJobView }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly message: string;
+      readonly activeJobId?: string;
+      readonly issues?: readonly string[];
+    };
+
+export type RestoreMissingVaultDocPortResult =
+  | {
+      readonly ok: true;
+      readonly docId: string;
+      readonly relPath: string;
+      readonly absPath: string;
+      readonly restoredVersion: number;
+      readonly sizeBytes: number;
+      readonly rawSha256: string;
+      readonly restoredBy: string;
+      readonly restoredAt: string;
+    }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+export type ConfirmDeleteMissingVaultDocPortResult =
+  | {
+      readonly ok: true;
+      readonly docId: string;
+      readonly rootFingerprint: string;
+      readonly relPath: string;
+      readonly reason: string;
+      readonly deletedBy: string;
+      readonly tombstonedAt: string;
+    }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+export type RebindMissingVaultRootPortResult =
+  | {
+      readonly ok: true;
+      readonly rootFingerprint: string;
+      readonly newRootPath: string;
+      readonly status: "active";
+      readonly reboundBy: string;
+      readonly reboundAt: string;
+      readonly reconcileReport: StorageReconcileReport;
+    }
+  | { readonly ok: false; readonly code: string; readonly message: string };
 
 export interface StoragePort {
   readonly dataDir: string;
@@ -386,6 +627,11 @@ export interface StoragePort {
     readonly scopeId?: string;
     readonly limit?: number;
     readonly liveSessionHits?: readonly FederatedSearchHit[];
+    readonly extraCorpusHits?: readonly FederatedSearchHit[];
+    readonly allowOwnerPrivateCorpus?: boolean;
+    readonly actorId?: string | null;
+    readonly botId?: string | null;
+    readonly sessionUid?: string | null;
   }):
     | { readonly ok: true; readonly data: FederatedSearchResponse }
     | { readonly ok: false; readonly code: string; readonly message: string };
@@ -552,10 +798,22 @@ export interface StoragePort {
     readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
     readonly batchSize?: number;
     readonly analystSessionUid?: string | null;
+    readonly order?: "newest" | "oldest";
+    readonly includeSubagents?: boolean;
+    readonly source?: "backend_runner" | "external_bot";
   }): {
     readonly batch: AnalysisBatchView;
     readonly items: ReadonlyArray<Record<string, unknown>>;
   };
+  getAnalysisBatchOwner(batchId: string): {
+    readonly batchId: string;
+    readonly analystSessionUid: string | null;
+    readonly status: string;
+  } | null;
+  markSessionAnalyst(
+    sessionUidOrHostSid: string,
+    options?: { readonly host?: string; readonly botId?: string | null },
+  ): MarkSessionAnalystPortResult;
   reportAnalysisBatch(params: {
     readonly batchId: string;
     readonly classifications?: ReadonlyArray<{
@@ -574,6 +832,7 @@ export interface StoragePort {
       readonly kind: "rule" | "lesson" | "procedure" | "preference";
       readonly title: string;
       readonly body: string;
+      readonly sourceRefs?: readonly unknown[];
     }>;
     readonly actorId: string;
   }):
@@ -585,14 +844,28 @@ export interface StoragePort {
         readonly proposalsCreated: number;
       }
     | { readonly ok: false; readonly code: string; readonly message: string };
-  updateAnalysisBatchProgress(batchId: string, patch: AnalysisBatchProgressPatch): AnalysisBatchView | null;
+  updateAnalysisBatchProgress(
+    batchId: string,
+    patch: AnalysisBatchProgressPatch & {
+      readonly managedBy?: "analysis_runner" | "external_bot";
+      readonly distilledSegmentIds?: readonly number[];
+    },
+  ): AnalysisBatchView | null;
   failAnalysisBatch(
     batchId: string,
     errorMessage: string,
     processedCount?: number,
     phase?: "failed" | "aborted",
   ): AnalysisBatchView | null;
-  reapStaleAnalysisBatches(activeBatchIds: ReadonlySet<string>, staleMs?: number): number;
+  reapStaleAnalysisBatches(
+    activeBatchIds: ReadonlySet<string>,
+    staleMs?: number,
+    options?: { readonly onlyBackendRunner?: boolean },
+  ): number;
+  interruptRunningBatchesOnDispose(
+    activeBatchIds?: ReadonlySet<string>,
+    reason?: string,
+  ): number;
 
   // ── M5: External Executors, 6-Layer Policies, Audits, Budgets & Hot Backup ─
   listExecutors(): readonly ExecutorView[];
@@ -647,8 +920,106 @@ export interface StoragePort {
     readonly enabled?: boolean;
   }): DeciderView;
 
-  runOnlineBackup(): Promise<BackupManifestView>;
-  listBackups(): readonly BackupManifestView[];
+  runOnlineBackup(options?: RunOnlineBackupPortOptions): Promise<TieredBackupManifestPortView>;
+  listBackups(): readonly TieredBackupManifestPortView[];
+
+  // ── v2.5 Corpus v3 Read-Only Queries, Governance, Tokens & Adapters ──────
+  readonly corpusMissingOnBoot: boolean;
+  searchCorpusCascade(params: CorpusCascadeSearchPortParams): CorpusCascadeSearchPortResult;
+  searchColdCorpusVolumes(params: CorpusCascadeSearchPortParams): {
+    readonly hits: readonly FederatedSearchHit[];
+    readonly warnings: readonly string[];
+  };
+  readCorpusSegmentWithContext(
+    segmentId: number,
+    volumeId?: string,
+    contextRadius?: number,
+  ): CorpusSegmentWithContextView | null;
+  getCorpusStorageStats(tieringConfig?: CorpusTieringConfig): CorpusStorageStatsView;
+  listCorpusVolumesWithDiskCheck(): readonly CorpusVolumeView[];
+  checkCorpusFtsIntegrity(): CorpusFtsIntegrityView;
+  listCorpusSourceWatermarks(host?: string): readonly CorpusSourceWatermarkPortView[];
+  isCorpusSessionTombstoned(host: string, sessionId: string): boolean;
+  isAnalystSessionId(sessionIdOrUid: string): boolean;
+  getCorpusLatestEventAt(): string | null;
+  resolveProjectIdByCwd(cwd: string | null | undefined): string | null;
+
+  recordCorpusAccess(input: {
+    readonly actorKind: string;
+    readonly actorId: string;
+    readonly botId?: string | null;
+    readonly sessionUid?: string | null;
+    readonly action: CorpusAccessAction;
+    readonly targetKind: string;
+    readonly targetRef: string;
+    readonly privacyTier?: CorpusPrivacyTier;
+    readonly decision: "allow" | "deny";
+    readonly reason?: string;
+  }): CorpusAccessLogView;
+  listCorpusAccessLogs(
+    limit?: number,
+    filter?: {
+      readonly actorId?: string;
+      readonly botId?: string;
+      readonly action?: CorpusAccessAction;
+    },
+  ): readonly CorpusAccessLogView[];
+  createIngestToken(input: {
+    readonly name: string;
+    readonly botId?: string | null;
+    readonly channelKind: CorpusIngestTokenChannelKind;
+    readonly allowedHosts?: readonly string[];
+    readonly scopes?: readonly string[];
+    readonly createdBy: string;
+  }): CreatedCorpusIngestToken;
+  listIngestTokens(): readonly CorpusIngestTokenView[];
+  revokeIngestToken(tokenId: string): CorpusIngestTokenView | null;
+  verifyIngestToken(
+    plainToken: string,
+    options?: { readonly host?: string; readonly requiredScope?: string },
+  ):
+    | { readonly ok: true; readonly token: CorpusIngestTokenView }
+    | { readonly ok: false; readonly code: string; readonly message: string };
+  upsertAdapterState(input: {
+    readonly adapterId: string;
+    readonly displayName: string;
+    readonly channelKind: string;
+    readonly enabled?: boolean;
+    readonly config?: Record<string, unknown>;
+    readonly status?: string;
+    readonly lastSyncAt?: string | null;
+    readonly lastError?: string;
+    readonly sessionsTracked?: number;
+    readonly segmentsIngested?: number;
+  }): CorpusAdapterStateView;
+  listAdapterStates(): readonly CorpusAdapterStateView[];
+
+  // ── v2.5 Managed Storage Locations, Relocation & Disk Self-Healing ───────
+  getStorageLocations(): StorageLocationsConfig;
+  preflightStorageRelocation(kind: ManagedStorageKind, targetPath: string): RelocationPreflightResult;
+  startStorageRelocation(params: {
+    readonly kind: ManagedStorageKind;
+    readonly targetPath: string;
+    readonly cleanupSource?: boolean;
+    readonly actorId: string;
+  }): StartRelocationPortResult;
+  getStorageRelocationJob(jobId: string): RelocationJobView | null;
+  getActiveStorageRelocationJob(): RelocationJobView | null;
+  listStorageRelocationJobs(limit?: number): readonly RelocationJobView[];
+  waitForStorageRelocation(jobId?: string): Promise<RelocationJobView | null>;
+  reconcileManagedStorage(): StorageReconcileReport;
+  listMissingVaultDocs(): readonly VaultMissingDocView[];
+  restoreMissingVaultDoc(docId: string, actorId: string): RestoreMissingVaultDocPortResult;
+  confirmDeleteMissingVaultDoc(
+    docId: string,
+    reason: string,
+    actorId: string,
+  ): ConfirmDeleteMissingVaultDocPortResult;
+  rebindMissingVaultRoot(
+    rootFingerprint: string,
+    newRootPath: string,
+    actorId: string,
+  ): RebindMissingVaultRootPortResult;
 
   close(): void;
 }
