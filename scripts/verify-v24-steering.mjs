@@ -1233,14 +1233,33 @@ await test("T7. Goal change human gate: ToolsProxy block, 13 tools real assertTo
     assert.throws(() => proxy.approveGoalProposal, /ENGINE_SCOPE_VIOLATION/);
     assert.throws(() => proxy.rejectGoalProposal, /ENGINE_SCOPE_VIOLATION/);
 
-    // 7b. All 13 tools pass REAL DSH `assertToolDefinition` + `assertSupportedJsonSchema`, ZERO approve/reject tool
+    // 7b. All registered tools (7 base + 6 v2.4 governance + hive-retire session/notify tools) pass REAL DSH `assertToolDefinition` + `assertSupportedJsonSchema`, ZERO approve/reject tool
     const allTools = buildSteeringToolDefinitions({
       engine: proxy,
       questionRouter,
       steeringDispatcher,
       outbox,
     });
-    assert.equal(allTools.length, 13, `Expected 13 tools (7 base + 6 v2.4 governance), got ${allTools.length}`);
+    const requiredBaseAndV24Tools = [
+      "superfish_patrol_project",
+      "superfish_bind_project_root",
+      "superfish_answer_question",
+      "superfish_escalate_question",
+      "superfish_post_steering",
+      "superfish_pull_analysis_batch",
+      "superfish_report_analysis_batch",
+      "superfish_get_project_roster",
+      "superfish_assign_project_role",
+      "superfish_manage_project",
+      "superfish_spawn_project_session",
+      "superfish_propose_goal_change",
+      "superfish_read_steering",
+    ];
+    const toolNameSet = new Set(allTools.map((t) => t.name));
+    assert.ok(allTools.length >= 13, `Expected >= 13 tools, got ${allTools.length}`);
+    for (const reqName of requiredBaseAndV24Tools) {
+      assert.ok(toolNameSet.has(reqName), `Missing expected base/v2.4 tool: ${reqName}`);
+    }
     assert.equal(handle.toolRegistrationErrors.length, 0);
     for (const def of allTools) {
       assert.equal(/(approve|reject)/i.test(def.name), false, `AI tool MUST NOT expose approve/reject: ${def.name}`);

@@ -16,7 +16,9 @@
  *  6. Wrap all background host calls in `agents.withoutInitiator(...)` and NEVER `await` inside SQLite tx.
  */
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import type { EngineForRuntime } from "../domain/engine.ts";
 import { nowIso } from "../domain/ids.ts";
 import {
@@ -77,6 +79,14 @@ export interface DshAgentPresetsLike {
 
 export interface DshAgentsInitiatorLike {
   withoutInitiator?<T>(fn: () => Promise<T>): Promise<T>;
+  get?(id: string): unknown;
+  list?(): unknown;
+}
+
+export interface TargetSessionOriginInfo {
+  readonly isSubagent: boolean;
+  readonly origin: string | null;
+  readonly source: "agents" | "resolveAgent" | "sessionList" | "none";
 }
 
 export interface SteeringDispatcherLoggerLike {
@@ -153,6 +163,54 @@ export type SpawnRoleSessionResult =
       readonly message: string;
     };
 
+export interface SpawnGeneralSessionParams {
+  readonly parentSessionUid?: string | null;
+  readonly parentHostSessionId?: string | null;
+  readonly parentCwd?: string | null;
+  readonly parentBotId?: string | null;
+  readonly botId?: string | null;
+  readonly projectKey?: string | null;
+  readonly projectId?: string | null;
+  readonly title?: string | null;
+  readonly cwd?: string | null;
+  readonly agentPreset?: string | null;
+  readonly initialPrompt?: string | null;
+}
+
+export type SpawnGeneralSessionResult =
+  | {
+      readonly ok: true;
+      readonly sessionUid: string;
+      readonly hostSessionId: string;
+      readonly parentSessionUid: string | null;
+      readonly botId: string;
+      readonly projectId: string | null;
+      readonly presetId: string;
+      readonly title: string;
+      readonly workspaceId: string | null;
+      readonly cwd: string | null;
+      readonly initialPromptDelivery?: PromptSessionResult;
+    }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly message: string;
+      readonly availablePresets?: readonly string[];
+    };
+
+export type RenameSessionResult =
+  | {
+      readonly ok: true;
+      readonly hostSessionId: string;
+      readonly title: string;
+      readonly hostRenamed: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly message: string;
+    };
+
 export interface TargetDispatchReceipt {
   readonly membershipId: string;
   readonly botId: string;
@@ -185,6 +243,53 @@ export interface NotifyEscalatedTicketResult {
 
 const DEFAULT_PROMPT_TIMEOUT_MS = 30_000;
 const MAX_TITLE_UTF8_BYTES = 80;
+export const AGENT_PRESET_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+
+/**
+ * Resolves the local DSH `.agent-presets` bridge directory without hardcoding any drive letter:
+ *  1. `process.env.DSH_HOME` -> `<DSH_HOME>/.agent-presets`
+ *  2. `realpathSync(join(homedir(), ".dsh"))` -> `<realDshDir>/.agent-presets`
+ *  3. fallback `join(homedir(), ".dsh", ".agent-presets")`
+ */
+export function resolveAgentPresetsDir(): string {
+  const envHome = process.env.DSH_HOME;
+  if (typeof envHome === "string" && envHome.trim().length > 0) {
+    return join(resolve(envHome.trim()), ".agent-presets");
+  }
+  try {
+    const realDshDir = realpathSync(join(homedir(), ".dsh"));
+    if (realDshDir) {
+      return join(realDshDir, ".agent-presets");
+    }
+  } catch {
+    /* fall back to homedir */
+  }
+  return join(homedir(), ".dsh", ".agent-presets");
+}
+
+export function listPresetsOnDisk(): string[] {
+  const presetsDir = resolveAgentPresetsDir();
+  if (!existsSync(presetsDir)) return [];
+  try {
+    return readdirSync(presetsDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && AGENT_PRESET_ID_RE.test(entry.name))
+      .map((entry) => entry.name)
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+export function presetExistsOnDisk(presetId: string): boolean {
+  const clean = typeof presetId === "string" ? presetId.trim() : "";
+  if (!AGENT_PRESET_ID_RE.test(clean)) return false;
+  const target = join(resolveAgentPresetsDir(), clean);
+  try {
+    return existsSync(target) && statSync(target).isDirectory();
+  } catch {
+    return false;
+  }
+}
 
 export function truncateUtf8Bytes(raw: string, maxBytes: number = MAX_TITLE_UTF8_BYTES): string {
   const clean = raw.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
@@ -222,6 +327,85 @@ function roleLabelZh(role: ProjectMemberRole): string {
   if (role === "pm") return "项目经理";
   if (role === "leader") return "工作线负责人";
   return "执行成员";
+}
+
+function detectSubagentFromHostRecord(rec: unknown): {
+  readonly isSubagent: boolean;
+  readonly origin: string | null;
+} {
+  if (!rec || typeof rec !== "object") {
+    return { isSubagent: false, origin: null };
+  }
+  const obj = rec as Record<string, unknown>;
+  const session =
+    obj.session && typeof obj.session === "object"
+      ? (obj.session as Record<string, unknown>)
+      : null;
+  const header =
+    obj.header && typeof obj.header === "object"
+      ? (obj.header as Record<string, unknown>)
+      : null;
+  const sessionHeader =
+    session && session.header && typeof session.header === "object"
+      ? (session.header as Record<string, unknown>)
+      : null;
+
+  let resolvedOrigin: string | null = null;
+  const originCandidates = [
+    obj.origin,
+    header?.origin,
+    session?.origin,
+    sessionHeader?.origin,
+  ];
+  for (const cand of originCandidates) {
+    if (typeof cand === "string" && cand.trim().length > 0) {
+      const norm = cand.trim().toLowerCase();
+      if (resolvedOrigin === null) resolvedOrigin = norm;
+      if (norm === "subagent" || norm === "side") {
+        return { isSubagent: true, origin: norm };
+      }
+    }
+  }
+
+  const depthCandidates = [
+    obj.delegationDepth,
+    header?.delegationDepth,
+    session?.delegationDepth,
+    sessionHeader?.delegationDepth,
+  ];
+  for (const depth of depthCandidates) {
+    if (typeof depth === "number" && Number.isFinite(depth) && depth > 0) {
+      return { isSubagent: true, origin: resolvedOrigin ?? "subagent" };
+    }
+  }
+
+  return { isSubagent: false, origin: resolvedOrigin };
+}
+
+function hostRecordMatchesSessionId(rec: unknown, hostSessionId: string): boolean {
+  if (!rec || typeof rec !== "object") return false;
+  const obj = rec as Record<string, unknown>;
+  const session =
+    obj.session && typeof obj.session === "object"
+      ? (obj.session as Record<string, unknown>)
+      : null;
+  const header =
+    obj.header && typeof obj.header === "object"
+      ? (obj.header as Record<string, unknown>)
+      : null;
+  const sessionHeader =
+    session && session.header && typeof session.header === "object"
+      ? (session.header as Record<string, unknown>)
+      : null;
+  const ids = [
+    obj.sessionId,
+    obj.id,
+    header?.id,
+    session?.sessionId,
+    session?.id,
+    sessionHeader?.id,
+  ];
+  return ids.some((id) => typeof id === "string" && id.trim() === hostSessionId);
 }
 
 export class SteeringDispatcher {
@@ -300,6 +484,496 @@ export class SteeringDispatcher {
     } catch {
       return false;
     }
+  }
+
+  getArchivedSessionIds(): ReadonlySet<string> {
+    try {
+      const wsReg = this.getWorkspaceRegistry();
+      if (!wsReg || !Array.isArray(wsReg.archivedSessionIds)) return new Set();
+      return new Set(wsReg.archivedSessionIds.map((id) => String(id)));
+    } catch {
+      return new Set();
+    }
+  }
+
+  async inspectTargetSessionOrigin(hostSessionId: string): Promise<TargetSessionOriginInfo> {
+    const cleanId = typeof hostSessionId === "string" ? hostSessionId.trim() : "";
+    if (!cleanId) {
+      return { isSubagent: false, origin: null, source: "none" };
+    }
+
+    // 1. Live `agents` registry probe (`agents.get` / `agents.list`)
+    const agents = this.getAgents();
+    if (agents) {
+      if (typeof agents.get === "function") {
+        try {
+          const found = agents.get(cleanId);
+          const detected = detectSubagentFromHostRecord(found);
+          if (detected.isSubagent) {
+            return { isSubagent: true, origin: detected.origin, source: "agents" };
+          }
+        } catch {
+          /* fall through */
+        }
+      }
+      if (typeof agents.list === "function") {
+        try {
+          const listed = agents.list();
+          const items: unknown[] = Array.isArray(listed)
+            ? listed
+            : listed && typeof (listed as Iterable<unknown>)[Symbol.iterator] === "function"
+              ? [...(listed as Iterable<unknown>)]
+              : [];
+          for (const item of items) {
+            if (!hostRecordMatchesSessionId(item, cleanId)) continue;
+            const detected = detectSubagentFromHostRecord(item);
+            if (detected.isSubagent) {
+              return { isSubagent: true, origin: detected.origin, source: "agents" };
+            }
+          }
+        } catch {
+          /* fall through */
+        }
+      }
+    }
+
+    const controller = this.getSessionController();
+    if (!controller) {
+      return { isSubagent: false, origin: null, source: "none" };
+    }
+
+    const probeTimeoutMs = Math.min(this.promptTimeoutMs, 5_000);
+
+    // 2. Host `sessionController.resolveAgent(hostSessionId, signal)` inside `withoutInitiator`
+    if (typeof controller.resolveAgent === "function") {
+      const timed = this.createTimedController(probeTimeoutMs);
+      try {
+        const resolved = await this.runWithoutInitiator(async () => {
+          return await controller.resolveAgent!(cleanId, timed.controller.signal);
+        });
+        const detected = detectSubagentFromHostRecord(resolved);
+        if (detected.isSubagent) {
+          return { isSubagent: true, origin: detected.origin, source: "resolveAgent" };
+        }
+      } catch {
+        /* fall through */
+      } finally {
+        timed.cleanup();
+      }
+    }
+
+    // 3. Host `sessionController.list({}, signal)` inside `withoutInitiator`
+    if (typeof controller.list === "function") {
+      const timed = this.createTimedController(probeTimeoutMs);
+      try {
+        const rawList = await this.runWithoutInitiator(async () => {
+          return await controller.list!({}, timed.controller.signal);
+        });
+        const items = Array.isArray(rawList)
+          ? rawList
+          : rawList && typeof rawList === "object" && Array.isArray((rawList as { readonly items?: unknown }).items)
+            ? (rawList as { readonly items: readonly Record<string, unknown>[] }).items
+            : [];
+        for (const item of items) {
+          if (!hostRecordMatchesSessionId(item, cleanId)) continue;
+          const detected = detectSubagentFromHostRecord(item);
+          if (detected.isSubagent) {
+            return { isSubagent: true, origin: detected.origin, source: "sessionList" };
+          }
+        }
+      } catch {
+        /* fall through */
+      } finally {
+        timed.cleanup();
+      }
+    }
+
+    return { isSubagent: false, origin: null, source: "none" };
+  }
+
+  presetExistsOnDisk(presetId: string): boolean {
+    return presetExistsOnDisk(presetId);
+  }
+
+  async validateGeneralAgentPreset(
+    rawPresetId?: string | null,
+  ): Promise<
+    | { readonly ok: true; readonly presetId: string }
+    | {
+        readonly ok: false;
+        readonly code: "INVALID_AGENT_PRESET";
+        readonly message: string;
+        readonly availablePresets: readonly string[];
+      }
+  > {
+    const requested =
+      typeof rawPresetId === "string" && rawPresetId.trim().length > 0
+        ? rawPresetId.trim()
+        : "standard";
+
+    const presets = this.getAgentPresets();
+    const collectAvailable = async (): Promise<string[]> => {
+      const found = new Set<string>();
+      if (presets && typeof presets.list === "function") {
+        try {
+          const items = await presets.list();
+          if (Array.isArray(items)) {
+            for (const entry of items) {
+              if (typeof entry === "string" && AGENT_PRESET_ID_RE.test(entry.trim())) {
+                found.add(entry.trim());
+              } else if (entry && typeof entry === "object") {
+                const id = typeof entry.id === "string" ? entry.id.trim() : "";
+                const name = typeof entry.name === "string" ? entry.name.trim() : "";
+                if (AGENT_PRESET_ID_RE.test(id)) found.add(id);
+                else if (AGENT_PRESET_ID_RE.test(name)) found.add(name);
+              }
+            }
+          }
+        } catch {
+          /* fall through to disk scan */
+        }
+      }
+      if (found.size === 0) {
+        for (const p of listPresetsOnDisk()) found.add(p);
+      }
+      return [...found].sort();
+    };
+
+    if (!AGENT_PRESET_ID_RE.test(requested)) {
+      const availablePresets = await collectAvailable();
+      return {
+        ok: false,
+        code: "INVALID_AGENT_PRESET",
+        message: `预设 ID「${requested}」格式不合法，必须匹配 /^[a-z0-9][a-z0-9-]{0,63}$/`,
+        availablePresets,
+      };
+    }
+
+    let existsInService: boolean | null = null;
+    if (presets) {
+      try {
+        if (typeof presets.has === "function") {
+          existsInService = Boolean(await presets.has(requested));
+        } else if (typeof presets.get === "function") {
+          existsInService = Boolean(await presets.get(requested));
+        } else if (typeof presets.list === "function") {
+          const items = await presets.list();
+          existsInService =
+            Array.isArray(items)
+            && items.some((entry) => {
+              if (typeof entry === "string") return entry.trim() === requested;
+              if (entry && typeof entry === "object") {
+                return entry.id === requested || entry.name === requested;
+              }
+              return false;
+            });
+        }
+      } catch {
+        existsInService = null;
+      }
+    }
+
+    if (existsInService === true) {
+      return { ok: true, presetId: requested };
+    }
+    if (existsInService === null && presetExistsOnDisk(requested)) {
+      return { ok: true, presetId: requested };
+    }
+
+    const availablePresets = await collectAvailable();
+    return {
+      ok: false,
+      code: "INVALID_AGENT_PRESET",
+      message: `未找到可用的 Agent 预设「${requested}」，拒绝创建会话`,
+      availablePresets,
+    };
+  }
+
+  async renameSession(hostSessionId: string, newTitle: string): Promise<RenameSessionResult> {
+    const cleanSessionId = typeof hostSessionId === "string" ? hostSessionId.trim() : "";
+    if (!cleanSessionId) {
+      return { ok: false, code: "INVALID_SESSION_ID", message: "缺少目标宿主会话 ID" };
+    }
+    const safeTitle = truncateUtf8Bytes(newTitle, MAX_TITLE_UTF8_BYTES);
+    if (!safeTitle) {
+      return { ok: false, code: "INVALID_TITLE", message: "新标题不能为空" };
+    }
+    if (this.disposed) {
+      return { ok: false, code: "DISPATCHER_DISPOSED", message: "调度器已释放，无法改名" };
+    }
+    let hostRenamed = false;
+    const controller = this.getSessionController();
+    if (controller && typeof controller.rename === "function") {
+      try {
+        await this.runWithoutInitiator(async () => {
+          await controller.rename!({ sessionId: cleanSessionId, title: safeTitle });
+        });
+        hostRenamed = true;
+      } catch (err) {
+        this.warn(`renameSession(${cleanSessionId}) host rename failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    const updated = this.engine.upsertSession({
+      host: "dsh",
+      sessionId: cleanSessionId,
+      title: safeTitle,
+      skipAutoMatch: true,
+    });
+    if (!updated.ok) {
+      return { ok: false, code: updated.code, message: updated.message };
+    }
+    return {
+      ok: true,
+      hostSessionId: cleanSessionId,
+      title: safeTitle,
+      hostRenamed,
+    };
+  }
+
+  async spawnGeneralSession(params: SpawnGeneralSessionParams): Promise<SpawnGeneralSessionResult> {
+    if (this.disposed) {
+      return { ok: false, code: "DISPATCHER_DISPOSED", message: "调度器已释放，无法创建会话" };
+    }
+    const sessionController = this.getSessionController();
+    if (!sessionController || typeof sessionController.create !== "function") {
+      return {
+        ok: false,
+        code: "SESSION_CONTROLLER_UNAVAILABLE",
+        message: "宿主未提供 sessionController.create，无法拉起原生 DSH 根会话",
+      };
+    }
+
+    // 1. Hard preset whitelist validation (format + host service / disk bridge)
+    const presetCheck = await this.validateGeneralAgentPreset(params.agentPreset);
+    if (!presetCheck.ok) {
+      return presetCheck;
+    }
+    const presetId = presetCheck.presetId;
+
+    // 2. Validate explicit cwd (never silently create missing directory)
+    const explicitCwd =
+      typeof params.cwd === "string" && params.cwd.trim().length > 0 ? params.cwd.trim() : null;
+    if (explicitCwd) {
+      let isDir = false;
+      try {
+        isDir = existsSync(explicitCwd) && statSync(explicitCwd).isDirectory();
+      } catch {
+        isDir = false;
+      }
+      if (!isDir) {
+        return {
+          ok: false,
+          code: "INVALID_CWD",
+          message: `指定的工作目录不存在或不是目录：${explicitCwd}（系统不会静默新建目录）`,
+        };
+      }
+    }
+
+    // 3. Optional project resolution
+    let canonicalProjectId: string | null = null;
+    let projectFirstRoot: string | null = null;
+    const projectLookup = (params.projectKey ?? params.projectId ?? "").trim();
+    if (projectLookup) {
+      const projRes = this.engine.getProjectDetail(projectLookup);
+      if (!projRes.ok) {
+        return { ok: false, code: projRes.code, message: projRes.message };
+      }
+      canonicalProjectId = projRes.data.project.projectId;
+      projectFirstRoot = projRes.data.roots[0]?.path ?? projRes.data.project.rootPath ?? null;
+    }
+
+    // 4. Persist parent lineage (`parent_session_uid`) before child insert so FK is always satisfied
+    let resolvedParentUid: string | null = null;
+    const explicitParentUid =
+      typeof params.parentSessionUid === "string" && params.parentSessionUid.trim().length > 0
+        ? params.parentSessionUid.trim()
+        : null;
+    if (explicitParentUid) {
+      const parentByUid = this.engine.getSessionByUid(explicitParentUid);
+      if (parentByUid.ok && parentByUid.data) {
+        resolvedParentUid = parentByUid.data.sessionUid;
+      }
+    }
+    if (!resolvedParentUid) {
+      const parentHostId =
+        typeof params.parentHostSessionId === "string" && params.parentHostSessionId.trim().length > 0
+          ? params.parentHostSessionId.trim()
+          : null;
+      if (parentHostId) {
+        const existingParent = this.engine.getSessionByHostId("dsh", parentHostId);
+        if (existingParent.ok && existingParent.data) {
+          resolvedParentUid = existingParent.data.sessionUid;
+        } else {
+          const createdParent = this.engine.upsertSession({
+            host: "dsh",
+            sessionId: parentHostId,
+            botId: params.parentBotId?.trim() || undefined,
+            cwd: params.parentCwd?.trim() || undefined,
+            status: "active",
+          });
+          if (!createdParent.ok) {
+            return { ok: false, code: createdParent.code, message: createdParent.message };
+          }
+          resolvedParentUid = createdParent.data.sessionUid;
+        }
+      }
+    }
+
+    // 5. Select candidate cwd (`explicit > parentCwd > projectFirstRoot`) and enforce workspaceId XOR cwd
+    const parentCwd =
+      typeof params.parentCwd === "string" && params.parentCwd.trim().length > 0
+        ? params.parentCwd.trim()
+        : null;
+    const candidateCwd = explicitCwd ?? parentCwd ?? projectFirstRoot ?? null;
+
+    let resolvedWorkspaceId: string | null = null;
+    let resolvedCwdForCreate: string | null = null;
+    if (candidateCwd) {
+      const wsReg = this.getWorkspaceRegistry();
+      let resolveByPathThrew = false;
+      if (wsReg && typeof wsReg.resolveByPath === "function") {
+        try {
+          const ws = await this.runWithoutInitiator(async () => await wsReg.resolveByPath!(candidateCwd));
+          if (ws && typeof ws === "object" && typeof ws.id === "string" && ws.id.trim().length > 0) {
+            resolvedWorkspaceId = ws.id.trim();
+          }
+        } catch {
+          resolveByPathThrew = true;
+        }
+      }
+      if (!resolvedWorkspaceId && !resolveByPathThrew && existsSync(candidateCwd)) {
+        resolvedCwdForCreate = candidateCwd;
+      }
+    }
+
+    const fallbackTitleFromPrompt =
+      typeof params.initialPrompt === "string" && params.initialPrompt.trim().length > 0
+        ? params.initialPrompt.trim().split(/\r?\n/)[0] ?? ""
+        : "";
+    const safeTitle =
+      truncateUtf8Bytes(
+        params.title?.trim() || fallbackTitleFromPrompt || "SuperFish 独立会话",
+        MAX_TITLE_UTF8_BYTES,
+      ) || "SuperFish 独立会话";
+
+    const requestedBotId =
+      typeof params.botId === "string" && params.botId.trim().length > 0 ? params.botId.trim() : undefined;
+
+    // 6. Pre-mint hostSessionId & pre-upsert BEFORE `create()` to preserve lineage & avoid race
+    const preMintedHostSessionId = `session-${randomUUID()}`;
+    const preUpsert = this.engine.upsertSession({
+      host: "dsh",
+      sessionId: preMintedHostSessionId,
+      parentSessionUid: resolvedParentUid,
+      botId: requestedBotId,
+      projectId: canonicalProjectId ?? undefined,
+      title: safeTitle,
+      cwd: candidateCwd,
+      status: "active",
+      skipAutoMatch: canonicalProjectId !== null,
+    });
+    if (!preUpsert.ok) {
+      return { ok: false, code: preUpsert.code, message: preUpsert.message };
+    }
+
+    const createReq: Record<string, unknown> = {
+      sessionId: preMintedHostSessionId,
+      agentPreset: presetId,
+    };
+    if (resolvedWorkspaceId) {
+      createReq.workspaceId = resolvedWorkspaceId;
+    } else if (resolvedCwdForCreate) {
+      createReq.cwd = resolvedCwdForCreate;
+    }
+
+    const timed = this.createTimedController(this.promptTimeoutMs);
+    let createdRaw: DshSessionCreateResultLike | string | void;
+    try {
+      createdRaw = await this.runWithoutInitiator(async () => {
+        return await sessionController.create!(createReq, timed.controller.signal);
+      });
+    } catch (err) {
+      this.engine.upsertSession({
+        host: "dsh",
+        sessionId: preMintedHostSessionId,
+        botId: preUpsert.data.botId,
+        projectId: null,
+        streamId: null,
+        status: "closed",
+        closeReason: "spawn_create_failed",
+        skipAutoMatch: true,
+      });
+      const message = err instanceof Error ? err.message : String(err);
+      this.warn(`spawnGeneralSession create() failed: ${message}`);
+      return { ok: false, code: "SESSION_CREATE_FAILED", message };
+    } finally {
+      timed.cleanup();
+    }
+
+    const hostSessionId = extractCreatedHostSessionId(createdRaw) ?? preMintedHostSessionId;
+    let finalSession = preUpsert.data;
+    if (hostSessionId !== preMintedHostSessionId) {
+      this.engine.upsertSession({
+        host: "dsh",
+        sessionId: preMintedHostSessionId,
+        botId: preUpsert.data.botId,
+        projectId: null,
+        streamId: null,
+        status: "closed",
+        closeReason: "spawn_id_remapped",
+        skipAutoMatch: true,
+      });
+      const actualUpsert = this.engine.upsertSession({
+        host: "dsh",
+        sessionId: hostSessionId,
+        parentSessionUid: resolvedParentUid,
+        botId: requestedBotId,
+        projectId: canonicalProjectId ?? undefined,
+        title: safeTitle,
+        cwd: candidateCwd,
+        status: "active",
+        skipAutoMatch: canonicalProjectId !== null,
+      });
+      if (!actualUpsert.ok) {
+        return { ok: false, code: actualUpsert.code, message: actualUpsert.message };
+      }
+      finalSession = actualUpsert.data;
+    }
+
+    // 7. Pin safe title (UTF-8 <= 80 bytes)
+    if (typeof sessionController.rename === "function") {
+      try {
+        await this.runWithoutInitiator(async () => {
+          await sessionController.rename!({ sessionId: hostSessionId, title: safeTitle });
+        });
+      } catch (err) {
+        this.warn(`spawnGeneralSession rename(${hostSessionId}) ignored error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    // 8. Deliver initial prompt via queue mode
+    let initialPromptDelivery: PromptSessionResult | undefined;
+    if (typeof params.initialPrompt === "string" && params.initialPrompt.trim().length > 0) {
+      initialPromptDelivery = await this.promptSession({
+        hostSessionId,
+        text: params.initialPrompt.trim(),
+        mode: "queue",
+      });
+    }
+
+    return {
+      ok: true,
+      sessionUid: finalSession.sessionUid,
+      hostSessionId,
+      parentSessionUid: finalSession.parentSessionUid,
+      botId: finalSession.botId,
+      projectId: finalSession.projectId,
+      presetId,
+      title: safeTitle,
+      workspaceId: resolvedWorkspaceId,
+      cwd: resolvedCwdForCreate ?? candidateCwd,
+      ...(initialPromptDelivery ? { initialPromptDelivery } : {}),
+    };
   }
 
   private async resolveAvailablePreset(

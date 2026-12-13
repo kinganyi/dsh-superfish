@@ -45,11 +45,16 @@ const VALID_TIMELINE_STATUSES: ReadonlySet<TimelineTaskStatus> = new Set<Timelin
 export interface DshSessionLike {
   readonly id?: string;
   readonly sessionId?: string;
+  readonly host?: string;
+  readonly origin?: string;
+  readonly delegationDepth?: number;
   readonly cwd?: string;
   readonly title?: string;
   readonly parentSessionId?: string;
   readonly parentSession?: string;
   readonly header?: {
+    readonly origin?: string;
+    readonly delegationDepth?: number;
     readonly cwd?: string;
     readonly title?: string;
     readonly parentSession?: string;
@@ -64,6 +69,7 @@ export interface DshSessionEventLike {
 
 interface PendingSessionPatch {
   readonly hostSessionId: string;
+  host?: string;
   cwd?: string;
   title?: string;
   parentHostSessionId?: string | null;
@@ -93,6 +99,32 @@ function extractSessionId(session: unknown): string | null {
   if (typeof s.sessionId === "string" && s.sessionId.length > 0) return s.sessionId;
   if (s.session) return extractSessionId(s.session);
   return null;
+}
+
+function detectSubagentSession(session: unknown): boolean {
+  if (!session || typeof session !== "object") return false;
+  const raw = session as DshSessionLike & { readonly session?: DshSessionLike };
+  const inner = raw.session && typeof raw.session === "object" ? raw.session : null;
+  const originCandidates = [
+    raw.header?.origin,
+    raw.origin,
+    inner?.header?.origin,
+    inner?.origin,
+  ];
+  for (const cand of originCandidates) {
+    const norm = readNonEmptyString(cand)?.toLowerCase();
+    if (norm === "subagent" || norm === "side") return true;
+  }
+  const depthCandidates = [
+    raw.header?.delegationDepth,
+    raw.delegationDepth,
+    inner?.header?.delegationDepth,
+    inner?.delegationDepth,
+  ];
+  for (const depth of depthCandidates) {
+    if (typeof depth === "number" && Number.isFinite(depth) && depth > 0) return true;
+  }
+  return false;
 }
 
 function parseTimelinePayload(data: Record<string, unknown>): PendingSessionPatch["timeline"] | undefined {
@@ -198,16 +230,34 @@ export class SessionRuntime {
     if (this.disposed) return;
     const id = extractSessionId(session);
     if (!id) return;
-    const s = (session && typeof session === "object" ? session : {}) as DshSessionLike;
-    const cwd = readNonEmptyString(s.header?.cwd) ?? readNonEmptyString(s.cwd);
-    const title = readNonEmptyString(s.header?.title) ?? readNonEmptyString(s.title);
+    const raw = (session && typeof session === "object" ? session : {}) as DshSessionLike & {
+      readonly session?: DshSessionLike;
+    };
+    const s = raw.session && typeof raw.session === "object" ? raw.session : raw;
+    const cwd =
+      readNonEmptyString(s.header?.cwd)
+      ?? readNonEmptyString(s.cwd)
+      ?? readNonEmptyString(raw.header?.cwd)
+      ?? readNonEmptyString(raw.cwd);
+    const title =
+      readNonEmptyString(s.header?.title)
+      ?? readNonEmptyString(s.title)
+      ?? readNonEmptyString(raw.header?.title)
+      ?? readNonEmptyString(raw.title);
     const parentHostSessionId =
       readNonEmptyString(s.header?.parentSession)
       ?? readNonEmptyString(s.header?.parentSessionId)
       ?? readNonEmptyString(s.parentSession)
-      ?? readNonEmptyString(s.parentSessionId);
+      ?? readNonEmptyString(s.parentSessionId)
+      ?? readNonEmptyString(raw.header?.parentSession)
+      ?? readNonEmptyString(raw.header?.parentSessionId)
+      ?? readNonEmptyString(raw.parentSession)
+      ?? readNonEmptyString(raw.parentSessionId);
+    const explicitHost = readNonEmptyString(s.host) ?? readNonEmptyString(raw.host);
+    const host = detectSubagentSession(session) ? "subagent" : (explicitHost ?? "dsh");
     this.enqueue({
       hostSessionId: id,
+      host,
       cwd,
       title,
       ...(parentHostSessionId ? { parentHostSessionId } : {}),
@@ -257,6 +307,9 @@ export class SessionRuntime {
     if (!id) return;
     const data = (ev.data && typeof ev.data === "object" ? ev.data : {}) as Record<string, unknown>;
     const patch: PendingSessionPatch = { hostSessionId: id };
+    if (detectSubagentSession(session)) {
+      patch.host = "subagent";
+    }
 
     if (type === "session/title" && typeof data.title === "string") {
       patch.title = data.title;
@@ -286,6 +339,7 @@ export class SessionRuntime {
     if (!id) return;
     this.enqueue({
       hostSessionId: id,
+      ...(detectSubagentSession(session) ? { host: "subagent" } : {}),
       status: "closed",
       closeReason: "session_disposed",
     });
@@ -296,6 +350,9 @@ export class SessionRuntime {
   private enqueue(patch: PendingSessionPatch): void {
     const existing = this.pending.get(patch.hostSessionId);
     if (existing) {
+      if (patch.host !== undefined && (existing.host !== "subagent" || patch.host === "subagent")) {
+        existing.host = patch.host;
+      }
       if (patch.cwd !== undefined) existing.cwd = patch.cwd;
       if (patch.title !== undefined) existing.title = patch.title;
       if (patch.parentHostSessionId !== undefined) existing.parentHostSessionId = patch.parentHostSessionId;
@@ -335,8 +392,13 @@ export class SessionRuntime {
             resolvedParentUid = parentRes.data.sessionUid;
           }
         }
+        let targetHost = item.host;
+        if (!targetHost) {
+          const existingSub = this.engine.getSessionByHostId("subagent", item.hostSessionId);
+          targetHost = existingSub.ok && existingSub.data ? "subagent" : "dsh";
+        }
         const sessRes = this.engine.upsertSession({
-          host: "dsh",
+          host: targetHost,
           sessionId: item.hostSessionId,
           cwd: item.cwd,
           title: item.title,

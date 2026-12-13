@@ -263,8 +263,13 @@ export interface PresenceView {
   readonly writeScopes: readonly string[];
   readonly activeFiles: readonly string[];
   readonly status: "active" | "idle" | "ended";
+  readonly state?: "working" | "idle" | "ended";
   readonly lastActivityAt: string;
   readonly updatedAt: string;
+  readonly sessionStatus?: SessionView["status"];
+  readonly lastSeenAt?: string | null;
+  readonly sessionTitle?: string | null;
+  readonly cwd?: string | null;
 }
 
 export interface ScopeOverlapWarning {

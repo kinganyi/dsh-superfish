@@ -1792,10 +1792,61 @@ export class M1ProjectsStore {
     return ok ? this.getPresenceBySession(params.sessionUid) : null;
   }
 
+  private mapPresenceRow(r: Record<string, unknown>): PresenceView {
+    const sessionStatus = String(r.session_status ?? "active") as SessionView["status"];
+    const hasPresenceRow = r.presence_status !== null && r.presence_status !== undefined;
+    const status: PresenceView["status"] = hasPresenceRow
+      ? (String(r.presence_status) as PresenceView["status"])
+      : sessionStatus === "active" || sessionStatus === "opening"
+        ? "active"
+        : sessionStatus === "idle"
+          ? "idle"
+          : "ended";
+    const state: NonNullable<PresenceView["state"]> =
+      status === "active" ? "working" : status === "idle" ? "idle" : "ended";
+    const lastSeenAt =
+      r.session_last_seen_at === null || r.session_last_seen_at === undefined
+        ? null
+        : String(r.session_last_seen_at);
+    const fallbackTs = lastSeenAt ?? String(r.session_opened_at ?? "");
+    const lastActivityAt =
+      r.presence_last_activity_at !== null && r.presence_last_activity_at !== undefined
+        ? String(r.presence_last_activity_at)
+        : fallbackTs;
+    const updatedAt =
+      r.presence_updated_at !== null && r.presence_updated_at !== undefined
+        ? String(r.presence_updated_at)
+        : fallbackTs;
+
+    return {
+      sessionUid: String(r.session_uid),
+      hostSessionId: String(r.host_session_id),
+      projectId: r.project_id === null || r.project_id === undefined ? null : String(r.project_id),
+      botId: String(r.bot_id),
+      botName: String(r.bot_name ?? r.bot_id),
+      writeScopes: parseJsonSafe<string[]>(r.write_scopes_json, []),
+      activeFiles: parseJsonSafe<string[]>(r.active_files_json, []),
+      status,
+      state,
+      lastActivityAt,
+      updatedAt,
+      sessionStatus,
+      lastSeenAt,
+      sessionTitle:
+        r.session_title === null || r.session_title === undefined ? null : String(r.session_title),
+      cwd: r.session_cwd === null || r.session_cwd === undefined ? null : String(r.session_cwd),
+    };
+  }
+
   getPresenceBySession(sessionUid: string): PresenceView | null {
     const r = this.db
       .prepare(
-        `SELECT pr.*, s.session_id AS host_session_id, b.name AS bot_name
+        `SELECT pr.session_uid, s.session_id AS host_session_id, pr.project_id, pr.bot_id,
+                b.name AS bot_name, pr.write_scopes_json, pr.active_files_json,
+                pr.status AS presence_status, pr.last_activity_at AS presence_last_activity_at,
+                pr.updated_at AS presence_updated_at,
+                s.status AS session_status, s.last_seen_at AS session_last_seen_at,
+                s.opened_at AS session_opened_at, s.title AS session_title, s.cwd AS session_cwd
          FROM sf_session_presence pr
          JOIN sf_sessions s ON s.session_uid = pr.session_uid
          LEFT JOIN sf_bots b ON b.bot_id = pr.bot_id
@@ -1803,46 +1854,46 @@ export class M1ProjectsStore {
       )
       .get(sessionUid);
     if (!r) return null;
-    return {
-      sessionUid: String(r.session_uid),
-      hostSessionId: String(r.host_session_id),
-      projectId: r.project_id === null ? null : String(r.project_id),
-      botId: String(r.bot_id),
-      botName: String(r.bot_name ?? r.bot_id),
-      writeScopes: parseJsonSafe<string[]>(r.write_scopes_json, []),
-      activeFiles: parseJsonSafe<string[]>(r.active_files_json, []),
-      status: String(r.status) as PresenceView["status"],
-      lastActivityAt: String(r.last_activity_at),
-      updatedAt: String(r.updated_at),
-    };
+    return this.mapPresenceRow(r);
   }
 
   listPresence(projectId?: string | null): readonly PresenceView[] {
-    const sql = projectId
-      ? `SELECT pr.*, s.session_id AS host_session_id, b.name AS bot_name
-         FROM sf_session_presence pr
-         JOIN sf_sessions s ON s.session_uid = pr.session_uid
-         LEFT JOIN sf_bots b ON b.bot_id = pr.bot_id
-         WHERE pr.project_id = ?
-         ORDER BY pr.last_activity_at DESC`
-      : `SELECT pr.*, s.session_id AS host_session_id, b.name AS bot_name
-         FROM sf_session_presence pr
-         JOIN sf_sessions s ON s.session_uid = pr.session_uid
-         LEFT JOIN sf_bots b ON b.bot_id = pr.bot_id
-         ORDER BY pr.last_activity_at DESC LIMIT 100`;
-    const rows = projectId ? this.db.prepare(sql).all(projectId) : this.db.prepare(sql).all();
-    return rows.map((r) => ({
-      sessionUid: String(r.session_uid),
-      hostSessionId: String(r.host_session_id),
-      projectId: r.project_id === null ? null : String(r.project_id),
-      botId: String(r.bot_id),
-      botName: String(r.bot_name ?? r.bot_id),
-      writeScopes: parseJsonSafe<string[]>(r.write_scopes_json, []),
-      activeFiles: parseJsonSafe<string[]>(r.active_files_json, []),
-      status: String(r.status) as PresenceView["status"],
-      lastActivityAt: String(r.last_activity_at),
-      updatedAt: String(r.updated_at),
-    }));
+    const cleanProjectId = typeof projectId === "string" && projectId.trim().length > 0 ? projectId.trim() : null;
+    const baseSelect = `SELECT s.session_uid,
+                s.session_id AS host_session_id,
+                COALESCE(pr.project_id, s.project_id) AS project_id,
+                COALESCE(pr.bot_id, s.bot_id) AS bot_id,
+                b.name AS bot_name,
+                pr.write_scopes_json,
+                pr.active_files_json,
+                pr.status AS presence_status,
+                pr.last_activity_at AS presence_last_activity_at,
+                pr.updated_at AS presence_updated_at,
+                s.status AS session_status,
+                s.last_seen_at AS session_last_seen_at,
+                s.opened_at AS session_opened_at,
+                s.title AS session_title,
+                s.cwd AS session_cwd
+         FROM sf_sessions s
+         LEFT JOIN sf_session_presence pr ON pr.session_uid = s.session_uid
+         LEFT JOIN sf_bots b ON b.bot_id = COALESCE(pr.bot_id, s.bot_id)`;
+    const orderClause = `ORDER BY CASE COALESCE(
+           pr.status,
+           CASE WHEN s.status IN ('opening', 'active') THEN 'active'
+                WHEN s.status = 'idle' THEN 'idle'
+                ELSE 'ended' END
+         ) WHEN 'active' THEN 0 WHEN 'idle' THEN 1 ELSE 2 END ASC,
+         COALESCE(pr.updated_at, s.last_seen_at, s.opened_at) DESC`;
+    const sql = cleanProjectId
+      ? `${baseSelect}
+         WHERE (s.status IN ('opening', 'active', 'idle') OR pr.session_uid IS NOT NULL)
+           AND COALESCE(pr.project_id, s.project_id) = ?
+         ${orderClause}`
+      : `${baseSelect}
+         WHERE (s.status IN ('opening', 'active', 'idle') OR pr.session_uid IS NOT NULL)
+         ${orderClause} LIMIT 100`;
+    const rows = cleanProjectId ? this.db.prepare(sql).all(cleanProjectId) : this.db.prepare(sql).all();
+    return rows.map((r) => this.mapPresenceRow(r));
   }
 
   createRoom(projectId: string | null, name: string, topic: string, createdBy: string): RoomView {

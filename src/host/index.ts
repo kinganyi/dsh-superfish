@@ -40,6 +40,7 @@ import {
 import { DirLockError } from "../storage/dir-lock.ts";
 import { SqliteStorage } from "../storage/sqlite-storage.ts";
 import { installAgentScopeGuards } from "./agent-scope-guard.ts";
+import { ChannelNotifier } from "./channel-notifier.ts";
 import { ExternalExecutorRunner } from "./external-executor-runner.ts";
 import { installL1ActionCards } from "./l1-action-cards.ts";
 import { installProjectRoleContext } from "./project-role-context.ts";
@@ -115,6 +116,10 @@ export {
 export {
   SteeringDispatcher,
   truncateUtf8Bytes,
+  presetExistsOnDisk,
+  resolveAgentPresetsDir,
+  listPresetsOnDisk,
+  AGENT_PRESET_ID_RE,
   type DshSessionControllerFullLike,
   type DshWorkspaceRegistryFullLike,
   type DshAgentPresetsLike,
@@ -122,6 +127,9 @@ export {
   type SteeringDispatcherOptions,
   type SpawnRoleSessionParams,
   type SpawnRoleSessionResult,
+  type SpawnGeneralSessionParams,
+  type SpawnGeneralSessionResult,
+  type RenameSessionResult,
   type PromptSessionParams,
   type PromptSessionResult,
   type DispatchSteeringResult,
@@ -140,6 +148,21 @@ export {
   assertRoleCanPerformGovernance,
 } from "../domain/project-governance.ts";
 export { buildGovernanceToolDefinitions, type GovernanceToolsDeps } from "./governance-tools.ts";
+export { buildSessionToolDefinitions, type SessionToolsDeps } from "./session-tools.ts";
+export {
+  ChannelNotifier,
+  formatNotificationBody,
+  type ChannelAdapter,
+  type ChannelDispatchRequest,
+  type ChannelDispatchResult,
+  type ChannelNotifierEngineLike,
+  type ChannelNotifierOptions,
+  type ChannelSendRequest,
+  type ChannelSendResult,
+  type FetchLike,
+  type NotificationStyle,
+} from "./channel-notifier.ts";
+export { buildNotifyToolDefinitions, type NotifyToolsDeps } from "./notify-tools.ts";
 export { runBackgroundPreflight, buildHumanStoryCard, distillEditPreference, parseJudgeVerdict } from "../domain/decision-evolution.ts";
 export { AiTaskWorker } from "../app/ai-task-worker.ts";
 export { AnalysisRunner } from "../app/analysis-runner.ts";
@@ -192,6 +215,7 @@ export interface SuperfishRuntimeHandle {
   readonly aiWorker: AiTaskWorker;
   readonly analysisRunner: AnalysisRunner;
   readonly executorRunner: ExternalExecutorRunner;
+  readonly channelNotifier: ChannelNotifier;
   readonly questionRouter: QuestionRouterController;
   readonly panelHandler: PanelRequestHandler;
   readonly toolRegistrationErrors: readonly string[];
@@ -485,6 +509,7 @@ function bootRuntime(
   analysisRunner.reapStaleRunningBatches();
 
   const executorRunner = new ExternalExecutorRunner(panelEngine);
+  const channelNotifier = new ChannelNotifier({ engine: panelEngine });
   let liveSessionController: DshSessionControllerFullLike | null = safeService<DshSessionControllerFullLike>(
     ctx,
     "sessionController",
@@ -541,6 +566,8 @@ function bootRuntime(
     engine: toolsEngineProxy,
     questionRouter,
     steeringDispatcher,
+    channelNotifier,
+    getWorkspaceRegistry,
     outbox,
   });
   const disposeSharedMemoryContext = installSharedMemoryContext({
@@ -582,6 +609,7 @@ function bootRuntime(
     agentDefaultModel: dynamicDefaultModel,
     syncHostSessions,
     executorRunner,
+    channelNotifier,
     questionRouter,
     steeringDispatcher,
     getWorkspaceRegistry,
@@ -729,6 +757,7 @@ function bootRuntime(
     aiWorker,
     analysisRunner,
     executorRunner,
+    channelNotifier,
     questionRouter,
     panelHandler,
     toolRegistrationErrors: disposeSteeringTools.registrationErrors,

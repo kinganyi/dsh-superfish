@@ -15,11 +15,13 @@ import type { CallAttributionOptions, EngineForPanel } from "../domain/engine.ts
 import type { ActorKind } from "../domain/executors-policy.ts";
 import { nowIso } from "../domain/ids.ts";
 import type { ProvenanceNodeKind } from "../domain/search-provenance.ts";
+import type { AttentionKind, AttentionStatus } from "../domain/storage-port.ts";
 import type { DomainResult, Effect } from "../domain/types.ts";
 import type { DshAgentDefaultModelLike, DshLlmRuntimeLike } from "../app/ai-task-worker.ts";
 import type { AnalysisRunner } from "../app/analysis-runner.ts";
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
 import type { DshWorkspaceRegistryFullLike, SteeringDispatcher } from "../app/steering-dispatcher.ts";
+import type { ChannelNotifier, NotificationStyle } from "./channel-notifier.ts";
 import type { ExternalExecutorRunner } from "./external-executor-runner.ts";
 import { tryHandleGovernanceRoute } from "./governance-routes.ts";
 import type { QuestionRouterController } from "./question-waterfall.ts";
@@ -263,6 +265,7 @@ export interface PanelRouteDeps {
     readonly skippedSubagentOrBlank: number;
   }>;
   readonly executorRunner?: ExternalExecutorRunner;
+  readonly channelNotifier?: ChannelNotifier;
   readonly questionRouter?: QuestionRouterController;
   readonly steeringDispatcher?: SteeringDispatcher;
   readonly getWorkspaceRegistry?: () => DshWorkspaceRegistryFullLike | null;
@@ -2450,6 +2453,136 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
         const actor = bodyRes.ok ? actorFromBody(bodyRes.body, isOwner) : "owner";
         await respondDomain(
           deps.engine.applyFlagshipPreset(actor, panelAttribution(isOwner, actor)),
+        );
+        return;
+      }
+
+      // ── M5 Attention Queue & Unified Channel Notification (`sf_attention`) ─
+      if (method === "GET" && parsed.subpath === "/attention") {
+        const rawStatus = sp.get("status")?.trim() ?? "";
+        const validStatuses: ReadonlySet<string> = new Set([
+          "open",
+          "delivered",
+          "acked",
+          "snoozed",
+          "dismissed",
+          "escalated",
+          "expired",
+          "suppressed",
+        ]);
+        const status = validStatuses.has(rawStatus) ? (rawStatus as AttentionStatus) : undefined;
+        const projectId = sp.get("projectId")?.trim() || undefined;
+        const topicKey = sp.get("topicKey")?.trim() || undefined;
+        const rawLimit = Number(sp.get("limit"));
+        const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : undefined;
+        await respondDomain(
+          deps.engine.listAttentionItems({
+            status,
+            projectId,
+            topicKey,
+            limit,
+          }),
+        );
+        return;
+      }
+
+      if (
+        method === "POST"
+        && seg.length === 3
+        && seg[0] === "attention"
+        && (seg[2] === "ack" || seg[2] === "dismiss")
+        && SAFE_ID_RE.test(seg[1]!)
+      ) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const actor = actorFromBody(bodyRes.body, isOwner);
+        const attr = panelAttribution(isOwner, actor);
+        const resDomain =
+          seg[2] === "ack"
+            ? deps.engine.ackAttentionItem(seg[1]!, actor, attr)
+            : deps.engine.dismissAttentionItem(seg[1]!, actor, attr);
+        await respondDomain(resDomain);
+        return;
+      }
+
+      if (method === "POST" && parsed.subpath === "/notify") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        if (!deps.channelNotifier) {
+          sendJson(
+            res,
+            503,
+            envelope(false, null, {
+              code: "NOTIFIER_UNAVAILABLE",
+              message: "ChannelNotifier not attached",
+            }),
+          );
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const actorKind = ["human", "principal", "citizen", "bot", "worker", "plugin", "panel"].includes(
+          String(b.actorKind),
+        )
+          ? (String(b.actorKind) as ActorKind)
+          : "human";
+        const actor = actorFromBody(b, isOwner);
+        const style: NotificationStyle = b.style === "direct" ? "direct" : "notify";
+        const validKinds: ReadonlySet<string> = new Set([
+          "stuck",
+          "ready",
+          "done",
+          "review",
+          "approval",
+          "alert",
+          "digest",
+        ]);
+        const kind = validKinds.has(String(b.kind)) ? (String(b.kind) as AttentionKind) : "alert";
+        const out = await deps.channelNotifier.dispatch({
+          channel: String(b.channel ?? "web"),
+          style,
+          title: String(b.title ?? ""),
+          content: String(b.content ?? ""),
+          topicKey: typeof b.topicKey === "string" ? b.topicKey : undefined,
+          projectKey: typeof b.projectKey === "string" ? b.projectKey : undefined,
+          projectId: typeof b.projectId === "string" ? b.projectId : undefined,
+          kind,
+          actorKind,
+          actorId: actor,
+          humanApprovalId: typeof b.humanApprovalId === "string" ? b.humanApprovalId : undefined,
+          humanConfirmed: b.humanConfirmed === true,
+          verifiedHumanOwner: isOwner,
+          dryRun: b.dryRun === true,
+          attribution: {
+            actorKind,
+            actorId: actor,
+            onBehalfOf: isOwner ? "human:owner" : null,
+            recordedBy: "panel:http",
+            delegationRef: typeof b.humanApprovalId === "string" ? b.humanApprovalId : null,
+          },
+        });
+        const statusCode = out.ok
+          ? 200
+          : out.code === "POLICY_DENIED" || out.code === "HUMAN_APPROVAL_REQUIRED" || out.code === "OWNER_REQUIRED"
+            ? 403
+            : 400;
+        sendJson(
+          res,
+          statusCode,
+          envelope(out.ok, out, out.ok ? null : { code: out.code, message: out.message }),
         );
         return;
       }

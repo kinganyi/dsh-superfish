@@ -171,6 +171,99 @@ export interface CreateGoalProposalInput {
   readonly proposedById: string;
 }
 
+export type AttentionKind =
+  | "stuck"
+  | "ready"
+  | "done"
+  | "review"
+  | "approval"
+  | "alert"
+  | "digest";
+
+export type AttentionTargetKind = "human" | "bot" | "router" | "session" | "panel";
+
+export type AttentionStatus =
+  | "open"
+  | "delivered"
+  | "acked"
+  | "snoozed"
+  | "dismissed"
+  | "escalated"
+  | "expired"
+  | "suppressed";
+
+export type AttentionDeliveryMode = "immediate" | "digest" | "silent";
+
+export interface AttentionItemView {
+  readonly attentionId: string;
+  readonly kind: AttentionKind;
+  readonly targetKind: AttentionTargetKind;
+  readonly targetId: string;
+  readonly sourceKind: string;
+  readonly sourceId: string;
+  readonly projectId: string | null;
+  readonly priority: number;
+  readonly status: AttentionStatus;
+  readonly deliveryMode: AttentionDeliveryMode;
+  readonly reason: string;
+  readonly dedupKey: string;
+  readonly dedupCount: number;
+  readonly topicKey: string;
+  readonly createdAt: string;
+  readonly dueAt: string | null;
+  readonly deliveredAt: string | null;
+  readonly ackedAt: string | null;
+  readonly expiresAt: string | null;
+  readonly digestId: string | null;
+}
+
+export interface AttentionStateView {
+  readonly targetKind: AttentionTargetKind;
+  readonly targetId: string;
+  readonly topicKey: string;
+  readonly consecutiveDismissals: number;
+  readonly lastDismissedAt: string | null;
+  readonly downgradeLevel: number;
+  readonly updatedAt: string;
+}
+
+export interface EnqueueAttentionInput {
+  readonly kind: AttentionKind;
+  readonly targetKind: AttentionTargetKind;
+  readonly targetId: string;
+  readonly sourceKind?: string;
+  readonly sourceId?: string;
+  readonly projectId?: string | null;
+  readonly priority?: number;
+  readonly deliveryMode?: AttentionDeliveryMode;
+  readonly reason: string;
+  readonly dedupKey?: string;
+  readonly topicKey?: string;
+  readonly dueAt?: string | null;
+  readonly expiresAt?: string | null;
+}
+
+export interface EnqueueAttentionResult {
+  readonly item: AttentionItemView;
+  readonly downgradeLevel: number;
+  readonly deduplicated: boolean;
+}
+
+export interface UpdateAttentionStatusPatch {
+  readonly reason?: string;
+  readonly deliveryMode?: AttentionDeliveryMode;
+  readonly digestId?: string | null;
+}
+
+export interface ListAttentionFilter {
+  readonly status?: AttentionStatus;
+  readonly projectId?: string | null;
+  readonly targetKind?: AttentionTargetKind;
+  readonly targetId?: string;
+  readonly topicKey?: string;
+  readonly limit?: number;
+}
+
 export interface StoragePort {
   readonly dataDir: string;
   getMigrationHealth(): {
@@ -722,6 +815,21 @@ export interface StoragePort {
 
   runOnlineBackup(): Promise<BackupManifestView>;
   listBackups(): readonly BackupManifestView[];
+
+  // ── M5 Attention Queue & Downgrade State (`sf_attention`, `sf_attention_states`) ──
+  enqueueAttention(input: EnqueueAttentionInput): EnqueueAttentionResult;
+  getAttentionItem(attentionId: string): AttentionItemView | null;
+  updateAttentionStatus(
+    attentionId: string,
+    status: AttentionStatus,
+    patch?: UpdateAttentionStatusPatch,
+  ): { readonly item: AttentionItemView; readonly downgradeLevel: number } | null;
+  listAttentionItems(filter?: ListAttentionFilter): readonly AttentionItemView[];
+  getAttentionState(
+    targetKind: AttentionTargetKind,
+    targetId: string,
+    topicKey: string,
+  ): AttentionStateView | null;
 
   close(): void;
 }
