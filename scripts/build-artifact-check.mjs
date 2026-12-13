@@ -43,20 +43,25 @@ console.log("[build-artifact-check]");
 const hostPath = join(LIB, "index.js");
 const clientPath = join(LIB, "client.js");
 const dtsPath = join(LIB, "index.d.ts");
+const corpusWorkerPath = join(LIB, "corpus-worker.js");
 
 check("lib/index.js exists & non-empty", sizeOf(hostPath) > 0, `size=${sizeOf(hostPath)}`);
 check("lib/client.js exists & non-empty", sizeOf(clientPath) > 0, `size=${sizeOf(clientPath)}`);
 check("lib/index.d.ts exists & non-empty", sizeOf(dtsPath) > 0, `size=${sizeOf(dtsPath)}`);
+check("lib/corpus-worker.js exists & non-empty", sizeOf(corpusWorkerPath) > 0, `size=${sizeOf(corpusWorkerPath)}`);
 
 const requiredMigrations = [
   "migrations/control/0001_v21_control.sql",
   "migrations/control/0002_v22_project_governance.sql",
   "migrations/control/0003_v23_hardening.sql",
   "migrations/control/0004_v24_project_roles_and_steering.sql",
+  "migrations/control/0005_v25_corpus_governance.sql",
   "migrations/memory/0001_v21_memory.sql",
   "migrations/memory/0002_v23_memory_hardening.sql",
   "migrations/memory/0003_v24_memory_sharing.sql",
+  "migrations/memory/0004_v25_memory_provenance_vault_loc.sql",
   "migrations/corpus/0001_v21_corpus.sql",
+  "migrations/corpus/0003_v3_corpus_realtime_tiered.sql",
 ];
 for (const m of requiredMigrations) {
   check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);
@@ -64,6 +69,7 @@ for (const m of requiredMigrations) {
 
 const clientText = existsSync(clientPath) ? readFileSync(clientPath, "utf8") : "";
 const hostText = existsSync(hostPath) ? readFileSync(hostPath, "utf8") : "";
+const corpusWorkerText = existsSync(corpusWorkerPath) ? readFileSync(corpusWorkerPath, "utf8") : "";
 
 check(
   "client bundle carries __ModuleLoader__ envelope",
@@ -92,6 +98,10 @@ check(
 check(
   "host bundle is ESM exporting apply and name",
   /\bexport\b/.test(hostText) && hostText.includes("apply") && hostText.includes("name"),
+);
+check(
+  "corpus-worker bundle is ESM exporting protocol version",
+  /\bexport\b/.test(corpusWorkerText) && corpusWorkerText.includes("CORPUS_WORKER_PROTOCOL_VERSION"),
 );
 
 // Verify build-stamp.json freshness

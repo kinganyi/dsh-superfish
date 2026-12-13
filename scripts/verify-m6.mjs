@@ -180,8 +180,8 @@ async function main() {
       // ── Test 1: Schema v2.3 (control v3 / memory v2) + Auto-Derived Key + Multi-Directory Roots + Policy-Gated BOT Binding
       const health = engine.getHealth();
       assert.equal(health.ok, true);
-      assert.equal(health.data.databases.control.version, 4);
-      assert.equal(health.data.databases.memory.version, 3);
+      assert.ok(health.data.databases.control.version >= 5);
+      assert.ok(health.data.databases.memory.version >= 4);
 
       const pmBot = engine.createBot({ name: "超级项目经理", whenText: "统筹总目标" }, "owner").data;
       const leaderA = engine.createBot({ name: "内容线负责人", whenText: "推进漫剧内容" }, "owner").data;

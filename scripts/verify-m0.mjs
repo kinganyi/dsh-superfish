@@ -120,10 +120,11 @@ await test("3. Control v3 / Memory v2 schemas, corpus RO, triggers & 4-slot audi
   const st = SqliteStorage.open({ dataDir: dir });
   try {
     const now = "2026-12-12T15:30:00.000Z";
-    // 3.0 Verify Control v3 & Memory v2 schema migrations + corpus physical read-only
+    // 3.0 Verify Control (>= v5), Memory (>= v4), Corpus (>= v3) schema migrations + corpus physical read-only
     const migHealth = st.getMigrationHealth();
-    assert.equal(migHealth.control.version, 4, "Control DB must be at schema v4");
-    assert.equal(migHealth.memory.version, 3, "Memory DB must be at schema v3");
+    assert.ok(migHealth.control.version >= 5, `Control DB must be >= v5, got ${migHealth.control.version}`);
+    assert.ok(migHealth.memory.version >= 4, `Memory DB must be >= v4, got ${migHealth.memory.version}`);
+    assert.ok(migHealth.corpus.version >= 3, `Corpus DB must be >= v3, got ${migHealth.corpus.version}`);
     const leasesTable = st.controlDb
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sf_leases'")
       .get();
@@ -477,8 +478,9 @@ if (existsSync(join(frozenCandidate, "data", "superfish.sqlite"))) {
       const doc = eng.runDoctor({ verifyEventChain: true });
       assert.equal(doc.ok, true);
       assert.equal(doc.data.ok, true);
-      assert.equal(doc.data.databases.control.version, 4);
-      assert.equal(doc.data.databases.memory.version, 3);
+      assert.ok(doc.data.databases.control.version >= 5);
+      assert.ok(doc.data.databases.memory.version >= 4);
+      assert.ok(doc.data.databases.corpus.version >= 3);
       assert.equal(doc.data.eventChain.verified, 32743);
       assert.equal(doc.data.hashCaliber.ok, true);
       eng.close();
@@ -487,6 +489,180 @@ if (existsSync(join(frozenCandidate, "data", "superfish.sqlite"))) {
     }
   });
 }
+
+// 9. Phase 0 Corpus v3 / Control v2.5 (non-contiguous 1,2,3,5) / Memory v2.5 + Legacy Corpus v1/v2 Upgrade
+await test("9. Phase 0 migrations (fresh + legacy v1/v2 corpus upgrade + conditional FTS5 triggers)", () => {
+  const dir = makeTempDir("p0-mig");
+  try {
+    const now = "2026-12-13T10:00:00.000Z";
+    // 9a. Fresh DB open verifies non-contiguous control (1,2,3,5), memory (1..4), corpus (1,3)
+    const st = SqliteStorage.open({ dataDir: dir });
+    try {
+      const health = st.getMigrationHealth();
+      assert.equal(health.control.ok, true);
+      assert.equal(health.memory.ok, true);
+      assert.equal(health.corpus.ok, true);
+      assert.ok(health.control.version >= 5);
+      assert.ok(health.memory.version >= 4);
+      assert.ok(health.corpus.version >= 3);
+
+      // Control v2.5 tables & columns
+      for (const tbl of [
+        "sf_analysis_batch_items",
+        "sf_corpus_access_log",
+        "sf_corpus_ingest_tokens",
+        "sf_corpus_adapters",
+        "sf_storage_relocations",
+      ]) {
+        const found = st.controlDb
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?")
+          .get(tbl);
+        assert.ok(found, `Missing control v2.5 table: ${tbl}`);
+      }
+      const triageCols = st.controlDb.prepare("PRAGMA table_info(sf_corpus_triage)").all().map((r) => String(r.name));
+      assert.ok(triageCols.includes("distilled_at"));
+      assert.ok(triageCols.includes("distilled_batch_id"));
+
+      // Memory v2.5 tables & columns
+      const admCols = st.memoryDb.prepare("PRAGMA table_info(mem_admissions)").all().map((r) => String(r.name));
+      assert.ok(admCols.includes("source_refs_json"));
+      const vRootCols = st.memoryDb.prepare("PRAGMA table_info(vault_root)").all().map((r) => String(r.name));
+      assert.ok(vRootCols.includes("root_path"));
+      const vDocCols = st.memoryDb.prepare("PRAGMA table_info(vault_doc)").all().map((r) => String(r.name));
+      assert.ok(vDocCols.includes("missing_since"));
+      assert.ok(
+        st.memoryDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='vault_tombstones'").get(),
+      );
+    } finally {
+      st.close();
+    }
+
+    // 9b. RW corpus conditional FTS5 triggers (dialogue vs tool_summary, shadowed 0->1->0, update, delete)
+    const rwCorpus = openSqlite(join(dir, "corpus.sqlite"));
+    try {
+      rwCorpus.prepare(
+        `INSERT INTO corpus_session (host, session_id, sid8, title, project_id, bot_id, channel_kind, privacy_tier)
+         VALUES ('dsh', 's_fts_1', 'sfts1234', 'FTS Trigger Test', 'prj_1', 'bot_1', 'host_native', 'owner_private')`,
+      ).run();
+
+      // Dialogue segment enters FTS5
+      rwCorpus.prepare(
+        `INSERT INTO corpus_segment (
+           host, session_id, loc, part, role, occurred_at, text, chars,
+           raw_sha256, stored_sha256, byte_from, byte_to, offset_space, shadowed, ingested_at,
+           fts_tokens, record_kind, ingest_mode
+         ) VALUES (
+           'dsh', 's_fts_1', 'seq=1', 0, 'user', ?, 'hello dialogue alpha', 20,
+           'a', 'a', 0, 20, 'line', 0, ?, 'hello dialogue alpha', 'dialogue', 'live'
+         )`,
+      ).run(now, now);
+
+      // Tool summary segment MUST NOT enter FTS5
+      rwCorpus.prepare(
+        `INSERT INTO corpus_segment (
+           host, session_id, loc, part, role, occurred_at, text, chars,
+           raw_sha256, stored_sha256, byte_from, byte_to, offset_space, shadowed, ingested_at,
+           fts_tokens, record_kind, tool_name, tool_status, ingest_mode
+         ) VALUES (
+           'dsh', 's_fts_1', 'seq=2', 0, 'tool', ?, '[tool:read] ok', 14,
+           'b', 'b', 20, 34, 'line', 0, ?, 'toolonlymarker', 'tool_summary', 'read', 'ok', 'live'
+         )`,
+      ).run(now, now);
+
+      const hitDialogue = rwCorpus.prepare("SELECT rowid FROM corpus_segment_fts WHERE corpus_segment_fts MATCH 'alpha'").all();
+      assert.equal(hitDialogue.length, 1, "dialogue segment must be indexed in FTS5");
+      const hitTool = rwCorpus.prepare("SELECT rowid FROM corpus_segment_fts WHERE corpus_segment_fts MATCH 'toolonlymarker'").all();
+      assert.equal(hitTool.length, 0, "tool_summary segment must NOT enter FTS5");
+
+      // Shadow 0 -> 1 removes from FTS5
+      rwCorpus.exec("UPDATE corpus_segment SET shadowed = 1 WHERE loc = 'seq=1'");
+      assert.equal(
+        rwCorpus.prepare("SELECT rowid FROM corpus_segment_fts WHERE corpus_segment_fts MATCH 'alpha'").all().length,
+        0,
+      );
+      // Shadow 1 -> 0 restores to FTS5
+      rwCorpus.exec("UPDATE corpus_segment SET shadowed = 0 WHERE loc = 'seq=1'");
+      assert.equal(
+        rwCorpus.prepare("SELECT rowid FROM corpus_segment_fts WHERE corpus_segment_fts MATCH 'alpha'").all().length,
+        1,
+      );
+      // Update fts_tokens swaps index cleanly
+      rwCorpus.exec("UPDATE corpus_segment SET fts_tokens = 'hello dialogue beta' WHERE loc = 'seq=1'");
+      assert.equal(
+        rwCorpus.prepare("SELECT rowid FROM corpus_segment_fts WHERE corpus_segment_fts MATCH 'alpha'").all().length,
+        0,
+      );
+      assert.equal(
+        rwCorpus.prepare("SELECT rowid FROM corpus_segment_fts WHERE corpus_segment_fts MATCH 'beta'").all().length,
+        1,
+      );
+      // Delete removes from FTS5 without corruption
+      rwCorpus.exec("DELETE FROM corpus_segment WHERE loc = 'seq=1'");
+      assert.equal(
+        rwCorpus.prepare("SELECT rowid FROM corpus_segment_fts WHERE corpus_segment_fts MATCH 'beta'").all().length,
+        0,
+      );
+      // FTS5 internal integrity check
+      rwCorpus.exec("INSERT INTO corpus_segment_fts (corpus_segment_fts) VALUES ('integrity-check')");
+    } finally {
+      rwCorpus.close();
+    }
+
+    // 9c. Simulated legacy corpus DB (versions 1 & 2 with legacy checksums) must auto-apply 0003 and verify v3 checksum strictly
+    const legacyDir = makeTempDir("p0-legacy");
+    try {
+      const legacyCorpusPath = join(legacyDir, "corpus.sqlite");
+      const legacyDb = openSqlite(legacyCorpusPath);
+      try {
+        legacyDb.exec(`
+          CREATE TABLE corpus_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL);
+          CREATE TABLE corpus_session (host TEXT NOT NULL, session_id TEXT NOT NULL, sid8 TEXT NOT NULL, title TEXT, cwd TEXT, workspace TEXT NOT NULL DEFAULT '', project TEXT NOT NULL DEFAULT '', project_source TEXT NOT NULL DEFAULT '', citizen_id TEXT, origin TEXT NOT NULL DEFAULT 'main', parent_session TEXT, delegation_depth INTEGER NOT NULL DEFAULT 0, conversation_type TEXT NOT NULL DEFAULT 'unknown', started_at TEXT, last_event_at TEXT, segments INTEGER NOT NULL DEFAULT 0, shadowed INTEGER NOT NULL DEFAULT 0, extra TEXT, PRIMARY KEY (host, session_id));
+          CREATE TABLE corpus_segment (id INTEGER PRIMARY KEY AUTOINCREMENT, host TEXT NOT NULL, session_id TEXT NOT NULL, loc TEXT NOT NULL, part INTEGER NOT NULL DEFAULT 0, role TEXT NOT NULL, msg_id TEXT, turn INTEGER, step INTEGER, occurred_at TEXT NOT NULL, text TEXT NOT NULL, chars INTEGER NOT NULL, redacted_count INTEGER NOT NULL DEFAULT 0, raw_sha256 TEXT NOT NULL, stored_sha256 TEXT NOT NULL, byte_from INTEGER NOT NULL, byte_to INTEGER NOT NULL, offset_space TEXT NOT NULL, shadowed INTEGER NOT NULL DEFAULT 0, ingested_at TEXT NOT NULL, fts_tokens TEXT NOT NULL DEFAULT '', UNIQUE (host, session_id, loc, part));
+          CREATE VIRTUAL TABLE corpus_segment_fts USING fts5 (fts_tokens, content='corpus_segment', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
+          CREATE TABLE corpus_source (host TEXT NOT NULL, session_id TEXT NOT NULL, path TEXT NOT NULL, format TEXT NOT NULL, bytes_total INTEGER NOT NULL DEFAULT 0, mtime_ns INTEGER NOT NULL DEFAULT 0, events_seen INTEGER NOT NULL DEFAULT 0, segments_kept INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'ok', first_ingested_at TEXT NOT NULL, last_ingested_at TEXT NOT NULL, PRIMARY KEY (host, session_id));
+          INSERT INTO corpus_migrations VALUES (1, 'legacy_0001.sql', '${"1".repeat(64)}', '${now}');
+          INSERT INTO corpus_migrations VALUES (2, 'legacy_0002.sql', '${"2".repeat(64)}', '${now}');
+        `);
+      } finally {
+        legacyDb.close();
+      }
+
+      // Opening via SqliteStorage must detect pending 0003 and apply it automatically
+      const upgraded = SqliteStorage.open({ dataDir: legacyDir });
+      try {
+        const h = upgraded.getMigrationHealth();
+        assert.equal(h.corpus.ok, true, `Legacy corpus upgrade failed: ${JSON.stringify(h.corpus)}`);
+        assert.ok(h.corpus.version >= 3);
+        const volTbl = upgraded.corpusDb
+          .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='corpus_volumes'")
+          .get();
+        assert.ok(volTbl, "0003 migration must create corpus_volumes on legacy corpus DB");
+      } finally {
+        upgraded.close();
+      }
+
+      // Tampering v3 checksum on upgraded legacy corpus DB MUST fail verification (not skipped by legacy rule!)
+      const tamperDb = openSqlite(legacyCorpusPath);
+      try {
+        tamperDb.prepare("UPDATE corpus_migrations SET checksum = ? WHERE version = 3").run("f".repeat(64));
+      } finally {
+        tamperDb.close();
+      }
+      const checkTampered = SqliteStorage.open({ dataDir: legacyDir });
+      try {
+        const hBad = checkTampered.getMigrationHealth();
+        assert.equal(hBad.corpus.ok, false, "Tampered v3 checksum on legacy corpus MUST fail verifyMigrations");
+        assert.match(hBad.corpus.detail, /Checksum mismatch at v3/);
+      } finally {
+        checkTampered.close();
+      }
+    } finally {
+      safeRm(legacyDir);
+    }
+  } finally {
+    safeRm(dir);
+  }
+});
 
 const failed = results.filter((r) => r.status === "FAIL");
 console.log(`\n[verify-m0] ${results.length - failed.length}/${results.length} PASS`);

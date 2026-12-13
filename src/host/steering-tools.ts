@@ -15,7 +15,15 @@ import type {
   DshWorkspaceRegistryFullLike,
   SteeringDispatcher,
 } from "../app/steering-dispatcher.ts";
+import type { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
+import type {
+  CorpusPrivacyTier,
+  CorpusRecordKind,
+  CorpusRole,
+  CorpusSegmentInput,
+} from "../domain/corpus-v3.ts";
 import type { EngineForTools } from "../domain/engine.ts";
+import { nowIso } from "../domain/ids.ts";
 import {
   computeHopFromStats,
   MAX_STEERING_HOPS,
@@ -233,14 +241,23 @@ export function toLosslessJsonObject(data: unknown): Record<string, unknown> {
   return { result: parsed };
 }
 
-export function buildSteeringToolDefinitions(deps: {
+export interface SteeringToolsDeps {
   readonly engine: EngineForTools;
   readonly questionRouter: QuestionRouterController;
   readonly steeringDispatcher?: SteeringDispatcher;
   readonly channelNotifier?: ChannelNotifier;
   readonly getWorkspaceRegistry?: () => DshWorkspaceRegistryFullLike | null;
   readonly outbox?: EffectsOutbox;
-}): readonly DshToolDefinitionLike[] {
+  readonly corpusIngestClient?: CorpusIngestClient;
+  readonly onAnalystSessionMarked?: (info: {
+    readonly host: string;
+    readonly sessionId: string;
+    readonly sessionUid: string | null;
+  }) => void;
+  readonly canReadOwnerPrivateCorpus?: (actorId: string) => boolean;
+}
+
+export function buildSteeringToolDefinitions(deps: SteeringToolsDeps): readonly DshToolDefinitionLike[] {
   const defaultOutput = {
     schema: OBJECT_OUTPUT_SCHEMA,
     render: renderJsonText,
@@ -789,6 +806,51 @@ export function buildSteeringToolDefinitions(deps: {
             recordedBy: "tool:superfish_post_steering",
           });
         }
+        const claimedActor = typeof args.actor === "string" ? args.actor.trim() : "";
+        if (claimedActor && HUMAN_SPOOF_RE.test(claimedActor)) {
+          deps.engine.recordToolSpoofAudit({
+            toolName: "superfish_post_steering",
+            hostSessionId: actor.hostSessionId,
+            actualBotId: actor.actorId,
+            claimedBotId: claimedActor,
+            delegationRef: actor.delegationRef,
+            reason: `superfish_post_steering 禁止发言人冒充人类身份（actor=${claimedActor}）`,
+          });
+          return toLosslessJsonObject({
+            ok: false,
+            error: "ACTOR_SPOOFING_DENIED",
+            message: "禁止冒充人类身份（human:*）向项目推进小组发言",
+            recordedBy: "tool:superfish_post_steering",
+          });
+        }
+
+        const botsRes = deps.engine.listBots();
+        const registeredBots = botsRes.ok ? botsRes.data : [];
+        const trustedBot = registeredBots.find((b) => b.botId === actor.actorId) ?? null;
+        if (actor.hostSessionId && claimedActor) {
+          const impersonated = registeredBots.find(
+            (b) =>
+              b.botId !== actor.actorId
+              && (b.botId === claimedActor || b.name.trim().toLowerCase() === claimedActor.toLowerCase()),
+          );
+          if (impersonated) {
+            deps.engine.recordToolSpoofAudit({
+              toolName: "superfish_post_steering",
+              hostSessionId: actor.hostSessionId,
+              actualBotId: actor.actorId,
+              claimedBotId: claimedActor,
+              delegationRef: actor.delegationRef,
+              reason: `宿主会话 ${actor.hostSessionId} 真实归属 ${actor.actorId}，拒绝冒充已登记 BOT「${impersonated.name}」(${impersonated.botId})发言`,
+            });
+            return toLosslessJsonObject({
+              ok: false,
+              error: "ACTOR_SPOOFING_DENIED",
+              message: `禁止冒充其他已登记 BOT（${impersonated.name}）在项目推进小组发言`,
+              recordedBy: "tool:superfish_post_steering",
+            });
+          }
+        }
+
         const detail = deps.engine.getProjectDetail(String(args.projectKey ?? ""));
         if (!detail.ok || !detail.data.steeringRoom) {
           return toLosslessJsonObject({
@@ -845,15 +907,11 @@ export function buildSteeringToolDefinitions(deps: {
             }
           : { senderOrigin: "bot" };
 
-        const resolvedBotId = actor.hostSessionId
-          ? actor.actorId
-          : (typeof args.botId === "string" && args.botId.trim().length > 0 ? args.botId.trim() : null);
-
         const res = deps.engine.postRoomMessage({
           roomId,
           sessionUid: actor.sessionUid,
-          botId: resolvedBotId,
-          actor: String(args.actor ?? "BOT"),
+          botId: trustedBot ? trustedBot.botId : null,
+          actor: claimedActor || trustedBot?.name || actor.actorId || "BOT",
           kind,
           body: String(args.body ?? ""),
           threadId,
@@ -891,6 +949,15 @@ export function buildSteeringToolDefinitions(deps: {
           },
           batchSize: { type: "integer", description: "单批样本数量（知识库建议 10，语料粗筛建议 50）" },
           analystSessionUid: { type: "string", description: "当前分析者会话 ID，系统将自动标记防递归" },
+          order: {
+            type: "string",
+            enum: ["newest", "oldest"],
+            description: "可选：语料拉取排序（newest=最新优先，默认；oldest=最旧优先）",
+          },
+          includeSubagents: {
+            type: "boolean",
+            description: "可选：是否包含子代理会话片段（默认 false）",
+          },
         },
         required: ["groupKind"],
       },
@@ -914,15 +981,69 @@ export function buildSteeringToolDefinitions(deps: {
         const gk = ["vault_analysis", "corpus_triage", "corpus_distill"].includes(String(args.groupKind))
           ? (String(args.groupKind) as "vault_analysis" | "corpus_triage" | "corpus_distill")
           : "vault_analysis";
-        const resolvedAnalystUid =
+        // Security invariant: when host context provides a trusted session, FORCE bind to it!
+        // Never trust caller-supplied `analystSessionUid` to poison another normal session with `is_analyst=1`.
+        const trustedHostSid = actor.sessionUid ?? actor.hostSessionId;
+        const claimedAnalystSid =
           typeof args.analystSessionUid === "string" && args.analystSessionUid.trim().length > 0
             ? args.analystSessionUid.trim()
-            : (actor.sessionUid ?? actor.hostSessionId);
+            : null;
+        if (
+          trustedHostSid
+          && claimedAnalystSid
+          && claimedAnalystSid !== actor.sessionUid
+          && claimedAnalystSid !== actor.hostSessionId
+        ) {
+          deps.engine.recordToolSpoofAudit({
+            toolName: "superfish_pull_analysis_batch",
+            hostSessionId: actor.hostSessionId,
+            actualBotId: actor.actorId,
+            claimedBotId: claimedAnalystSid,
+            delegationRef: actor.delegationRef,
+            reason: `忽略伪造的 analystSessionUid=${claimedAnalystSid}，强制绑定宿主真实会话 ${trustedHostSid}`,
+          });
+        }
+        const resolvedAnalystUid = trustedHostSid ?? claimedAnalystSid;
+
+        const order = args.order === "oldest" ? "oldest" : "newest";
+        const includeSubagents = args.includeSubagents === true;
         const res = deps.engine.pullNextAnalysisBatch({
           groupKind: gk,
           batchSize: typeof args.batchSize === "number" ? args.batchSize : undefined,
           analystSessionUid: resolvedAnalystUid,
+          order,
+          includeSubagents,
+          source: "external_bot",
         });
+        if (res.ok) {
+          if (resolvedAnalystUid) {
+            const markRes = deps.engine.markSessionAnalyst(resolvedAnalystUid, {
+              host: "dsh",
+              botId: actor.actorId,
+            });
+            const hostSidToMirror =
+              (markRes.ok ? markRes.data.sessionId : null) ?? actor.hostSessionId ?? resolvedAnalystUid;
+            deps.onAnalystSessionMarked?.({
+              host: markRes.ok ? markRes.data.host : "dsh",
+              sessionId: hostSidToMirror,
+              sessionUid: markRes.ok ? markRes.data.sessionUid : actor.sessionUid,
+            });
+          }
+          if (gk === "corpus_triage" || gk === "corpus_distill") {
+            deps.engine.recordCorpusAccess({
+              actorKind: "bot",
+              actorId: actor.actorId,
+              botId: actor.actorId,
+              sessionUid: resolvedAnalystUid,
+              action: gk === "corpus_triage" ? "triage_pull" : "distill_pull",
+              targetKind: "analysis_batch",
+              targetRef: res.data.batch.batchId,
+              privacyTier: "owner_private",
+              decision: "allow",
+              reason: `tool_pull(items=${String(res.data.items.length)},order=${order},subagents=${String(includeSubagents)})`,
+            });
+          }
+        }
         return toLosslessJsonObject(
           res.ok
             ? { ...res.data, recordedBy: "tool:superfish_pull_analysis_batch", delegationRef: actor.delegationRef }
@@ -1039,6 +1160,8 @@ export function buildSteeringToolDefinitions(deps: {
           triageVerdicts,
           proposals,
           actorId: actor.actorId,
+          expectedSessionUid: actor.sessionUid,
+          expectedHostSessionId: actor.hostSessionId,
         });
         return toLosslessJsonObject(
           res.ok
@@ -1061,6 +1184,294 @@ export function buildSteeringToolDefinitions(deps: {
       engine: deps.engine,
       channelNotifier: deps.channelNotifier,
     }),
+    {
+      name: "superfish_ingest_corpus_turn",
+      description: "由已接入的外部 Agent 或 BOT 主动上报一段标准化对话或工具摘要上下文至 SuperFish 实时语料库（强绑定可信 BOT 身份并自动脱敏）。",
+      parameters: {
+        type: "object",
+        properties: {
+          host: { type: "string", description: "来源标识（默认 protocol_bot）" },
+          sessionId: { type: "string", description: "会话或线程唯一标识" },
+          title: { type: "string", description: "可选：会话标题" },
+          cwd: { type: "string", description: "可选：工作目录路径（用于自动归属项目）" },
+          projectId: { type: "string", description: "可选：显式指定项目 ID" },
+          privacyTier: {
+            type: "string",
+            enum: ["owner_private", "project_shared", "external_shared"],
+            description: "隐私分级（默认 project_shared）",
+          },
+          botId: { type: "string", description: "可选：发起上报的 BOT ID（须与当前宿主会话一致）" },
+          segments: {
+            type: "array",
+            description: "标准化片段列表 [{ loc, role, text, occurredAt?, recordKind?, toolName?, toolStatus? }]",
+            items: {
+              type: "object",
+              properties: {
+                loc: { type: "string", description: "会话内定位键（如 turn=1）" },
+                role: { type: "string", enum: ["user", "assistant", "system", "tool"] },
+                text: { type: "string", description: "正文内容（入库前自动执行 11 条凭证脱敏）" },
+                occurredAt: { type: "string", description: "可选：ISO8601 UTC 时间戳" },
+                recordKind: { type: "string", enum: ["dialogue", "tool_summary"] },
+                toolName: { type: "string" },
+                toolStatus: { type: "string" },
+                speakerId: { type: "string" },
+                speakerName: { type: "string" },
+              },
+              required: ["loc", "role", "text"],
+            },
+          },
+        },
+        required: ["sessionId", "segments"],
+      },
+      output: defaultOutput,
+      async execute(args: Record<string, unknown>, exec?: DshToolExecContextLike) {
+        const actor = resolveTrustedToolActor(
+          deps.engine,
+          exec,
+          args.botId,
+          "superfish_ingest_corpus_turn",
+          { defaultFallback: "protocol_bot" },
+        );
+        if (!actor.ok) {
+          return toLosslessJsonObject({
+            ok: false,
+            error: actor.error,
+            message: actor.message,
+            recordedBy: "tool:superfish_ingest_corpus_turn",
+          });
+        }
+        if (!deps.corpusIngestClient) {
+          return toLosslessJsonObject({
+            ok: false,
+            error: "CORPUS_INGEST_UNAVAILABLE",
+            message: "实时语料写入管线当前未挂载",
+            recordedBy: "tool:superfish_ingest_corpus_turn",
+          });
+        }
+        const host =
+          typeof args.host === "string" && args.host.trim().length > 0
+            ? args.host.trim().slice(0, 64)
+            : "protocol_bot";
+        const sessionId = typeof args.sessionId === "string" ? args.sessionId.trim().slice(0, 160) : "";
+        if (!sessionId) {
+          return toLosslessJsonObject({
+            ok: false,
+            error: "INVALID_SESSION_ID",
+            message: "sessionId 不能为空",
+            recordedBy: "tool:superfish_ingest_corpus_turn",
+          });
+        }
+        if (deps.engine.isAnalystSessionId(sessionId) || (actor.hostSessionId && deps.engine.isAnalystSessionId(actor.hostSessionId))) {
+          return toLosslessJsonObject({
+            ok: true,
+            skipped: "analyst_recursion_guard",
+            accepted: 0,
+            inserted: 0,
+            recordedBy: "tool:superfish_ingest_corpus_turn",
+          });
+        }
+
+        const rawSegments = Array.isArray(args.segments) ? args.segments : [];
+        const now = nowIso();
+        const segments: CorpusSegmentInput[] = [];
+        for (const item of rawSegments.slice(0, 100)) {
+          if (!item || typeof item !== "object") continue;
+          const rec = item as Record<string, unknown>;
+          const loc = typeof rec.loc === "string" ? rec.loc.trim() : "";
+          const role = ["user", "assistant", "system", "tool"].includes(String(rec.role))
+            ? (String(rec.role) as CorpusRole)
+            : null;
+          const text = typeof rec.text === "string" ? rec.text : "";
+          if (!loc || !role || !text.trim()) continue;
+          const recordKind: CorpusRecordKind =
+            rec.recordKind === "tool_summary" ? "tool_summary" : "dialogue";
+          segments.push({
+            host,
+            sessionId,
+            loc,
+            part: 0,
+            role,
+            occurredAt:
+              typeof rec.occurredAt === "string" && rec.occurredAt.trim().length > 0
+                ? rec.occurredAt.trim()
+                : now,
+            text,
+            recordKind,
+            sourceKind: "protocol_tool",
+            speakerId: typeof rec.speakerId === "string" ? rec.speakerId : actor.actorId,
+            speakerName: typeof rec.speakerName === "string" ? rec.speakerName : null,
+            toolName: typeof rec.toolName === "string" ? rec.toolName : null,
+            toolStatus: typeof rec.toolStatus === "string" ? rec.toolStatus : null,
+            ingestMode: "protocol",
+          });
+        }
+
+        if (segments.length === 0) {
+          return toLosslessJsonObject({
+            ok: false,
+            error: "EMPTY_SEGMENTS",
+            message: "segments 至少需包含 1 条有效片段（loc/role/text）",
+            recordedBy: "tool:superfish_ingest_corpus_turn",
+          });
+        }
+
+        const cwd = typeof args.cwd === "string" && args.cwd.trim().length > 0 ? args.cwd.trim() : null;
+        const projectId =
+          typeof args.projectId === "string" && args.projectId.trim().length > 0
+            ? args.projectId.trim()
+            : deps.engine.resolveProjectIdByCwd(cwd);
+        const privacyTier: CorpusPrivacyTier =
+          args.privacyTier === "owner_private" || args.privacyTier === "external_shared"
+            ? args.privacyTier
+            : "project_shared";
+
+        const ingestPromise = deps.corpusIngestClient.enqueueLive({
+          session: {
+            host,
+            sessionId,
+            title: typeof args.title === "string" ? args.title : null,
+            cwd,
+            projectId,
+            botId: actor.actorId,
+            sessionUid: actor.sessionUid,
+            channelKind: "protocol_bot",
+            privacyTier,
+            isAnalyst: false,
+            startedAt: segments[0]!.occurredAt,
+            lastEventAt: segments[segments.length - 1]!.occurredAt,
+          },
+          segments,
+          ingestMode: "protocol",
+        });
+        await deps.corpusIngestClient.flushNow();
+        const result = await ingestPromise;
+        return toLosslessJsonObject({
+          ok: true,
+          ...result,
+          recordedBy: "tool:superfish_ingest_corpus_turn",
+          delegationRef: actor.delegationRef,
+        });
+      },
+    },
+    {
+      name: "superfish_search_corpus",
+      description: "在隐私分级与逐笔审计留痕保护下检索历史语料（默认禁止 AI 读取 owner_private 私有语料，除非策略明确放行）。",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "检索关键词" },
+          projectId: { type: "string", description: "可选：限定项目 ID" },
+          host: { type: "string", description: "可选：限定来源宿主（如 dsh / workbuddy / im:feishu）" },
+          limit: { type: "integer", description: "返回条数上限（默认 10，最多 30）" },
+          includeOwnerPrivate: {
+            type: "boolean",
+            description: "可选：请求检索 owner_private 私有语料（默认 false，须经安全策略明确授权）",
+          },
+          botId: { type: "string", description: "可选：调用方 BOT ID" },
+        },
+        required: ["query"],
+      },
+      output: defaultOutput,
+      async execute(args: Record<string, unknown>, exec?: DshToolExecContextLike) {
+        const actor = resolveTrustedToolActor(
+          deps.engine,
+          exec,
+          args.botId,
+          "superfish_search_corpus",
+          { defaultFallback: "bot" },
+        );
+        if (!actor.ok) {
+          return toLosslessJsonObject({
+            ok: false,
+            error: actor.error,
+            message: actor.message,
+            recordedBy: "tool:superfish_search_corpus",
+          });
+        }
+        const query = typeof args.query === "string" ? args.query.trim() : "";
+        if (!query) {
+          return toLosslessJsonObject({
+            ok: false,
+            error: "EMPTY_QUERY",
+            message: "检索关键词不能为空",
+            recordedBy: "tool:superfish_search_corpus",
+          });
+        }
+        const wantsOwnerPrivate = args.includeOwnerPrivate === true;
+        const allowedOwnerPrivate = wantsOwnerPrivate && deps.canReadOwnerPrivateCorpus?.(actor.actorId) === true;
+        if (wantsOwnerPrivate && !allowedOwnerPrivate) {
+          deps.engine.recordCorpusAccess({
+            actorKind: "bot",
+            actorId: actor.actorId,
+            botId: actor.actorId,
+            sessionUid: actor.sessionUid,
+            action: "search",
+            targetKind: "corpus_query",
+            targetRef: query.slice(0, 160),
+            privacyTier: "owner_private",
+            decision: "deny",
+            reason: "policy_denied_owner_private_corpus",
+          });
+          return toLosslessJsonObject({
+            ok: false,
+            error: "POLICY_DENIED",
+            message: "当前 BOT 未获授权检索 owner_private 私有语料，已按默认拒绝拦截并写入访问留痕",
+            recordedBy: "tool:superfish_search_corpus",
+          });
+        }
+
+        const limit =
+          typeof args.limit === "number" && Number.isFinite(args.limit) && args.limit > 0
+            ? Math.min(30, Math.trunc(args.limit))
+            : 10;
+        const projectId =
+          typeof args.projectId === "string" && args.projectId.trim().length > 0
+            ? args.projectId.trim()
+            : undefined;
+        const hostFilter =
+          typeof args.host === "string" && args.host.trim().length > 0 ? args.host.trim() : null;
+
+        const searchRes = deps.engine.searchFederated({
+          query,
+          caller: "ai",
+          includeCorpus: true,
+          allowOwnerPrivateCorpus: allowedOwnerPrivate,
+          scopeKind: projectId ? "project" : undefined,
+          scopeId: projectId,
+          limit: Math.max(limit * 2, 20),
+          actorId: actor.actorId,
+          botId: actor.actorId,
+          sessionUid: actor.sessionUid,
+        });
+        if (!searchRes.ok) {
+          return toLosslessJsonObject({
+            ok: false,
+            error: searchRes.code,
+            message: searchRes.message,
+            recordedBy: "tool:superfish_search_corpus",
+          });
+        }
+        const corpusHits = searchRes.data.hits
+          .filter((h) => {
+            if (h.source !== "corpus") return false;
+            if (!hostFilter) return true;
+            const m = (h.meta ?? {}) as Record<string, unknown>;
+            return String(m.host ?? "") === hostFilter;
+          })
+          .slice(0, limit);
+        return toLosslessJsonObject({
+          ok: true,
+          query,
+          total: corpusHits.length,
+          hits: corpusHits,
+          ...(searchRes.data.warnings && searchRes.data.warnings.length > 0
+            ? { warnings: searchRes.data.warnings }
+            : {}),
+          recordedBy: "tool:superfish_search_corpus",
+          delegationRef: actor.delegationRef,
+        });
+      },
+    },
   ];
 }
 
@@ -1072,6 +1483,9 @@ export function installSteeringTools(deps: {
   readonly channelNotifier?: ChannelNotifier;
   readonly getWorkspaceRegistry?: () => DshWorkspaceRegistryFullLike | null;
   readonly outbox?: EffectsOutbox;
+  readonly corpusIngestClient?: CorpusIngestClient;
+  readonly onAnalystSessionMarked?: SteeringToolsDeps["onAnalystSessionMarked"];
+  readonly canReadOwnerPrivateCorpus?: SteeringToolsDeps["canReadOwnerPrivateCorpus"];
 }): SteeringToolsDisposer {
   const registrationErrors: string[] = [];
   const tools = safeService<ToolsRegisterLike>(deps.ctx, "tools");
@@ -1093,6 +1507,9 @@ export function installSteeringTools(deps: {
     channelNotifier: deps.channelNotifier,
     getWorkspaceRegistry: deps.getWorkspaceRegistry,
     outbox: deps.outbox,
+    corpusIngestClient: deps.corpusIngestClient,
+    onAnalystSessionMarked: deps.onAnalystSessionMarked,
+    canReadOwnerPrivateCorpus: deps.canReadOwnerPrivateCorpus,
   });
 
   for (const def of definitions) {

@@ -2,6 +2,8 @@
  * M3 Storage Delegate — Memory CRUD, Federated Bigram Search, 2-Hop Provenance,
  * Personal Knowledge Base (Vault) AI Batch Ingestion & Rollback, InjectAssembler, & PushEngine.
  */
+import { join } from "node:path";
+import type { CorpusPrivacyTier } from "../domain/corpus-v3.ts";
 import { bodyHash, contentHash, sha256Hex } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
 import type { InjectContextMode, MemoryScopeKind } from "../domain/memory-scope.ts";
@@ -33,7 +35,7 @@ import {
   type VaultImportBatchView,
 } from "../domain/vault-push.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
-import { PathSecurityError, type VersionedFileStore } from "./versioned-file-store.ts";
+import { PathSecurityError, VersionedFileStore } from "./versioned-file-store.ts";
 
 function parseJsonSafe<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== "string" || raw.length === 0) return fallback;
@@ -55,6 +57,81 @@ function makeSnippet(text: string, maxLen: number = 180): string {
 
 function escapeLikePattern(raw: string): string {
   return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+function formatCorpusSourcePointer(host: string, sessionId: string, loc: string, part?: number): string {
+  const suffix = part != null && Number.isInteger(part) && part > 0 ? `.${String(part)}` : "";
+  return `corpus:${host.trim()}:${sessionId.trim()}#${loc.trim()}${suffix}`;
+}
+
+function parseCorpusPointerString(raw: string): {
+  readonly host: string;
+  readonly sessionId: string;
+  readonly loc: string;
+  readonly part: number | null;
+} | null {
+  const trimmed = raw.trim();
+  const m = /^(?:corpus|log):([^:]+):([^#]+)#(.+)$/.exec(trimmed);
+  if (!m) return null;
+  const host = m[1]!.trim();
+  const sessionId = m[2]!.trim();
+  const locWithPart = m[3]!.trim();
+  if (!host || !sessionId || !locWithPart) return null;
+  const dotMatch = /^(.+)\.(\d+)$/.exec(locWithPart);
+  if (dotMatch) {
+    return {
+      host,
+      sessionId,
+      loc: dotMatch[1]!,
+      part: Number.parseInt(dotMatch[2]!, 10),
+    };
+  }
+  return { host, sessionId, loc: locWithPart, part: null };
+}
+
+function toVaultRelativePath(storageRel: string): string {
+  const norm = storageRel.replace(/\\/g, "/").replace(/^\/+/, "");
+  return norm.startsWith("vault/") ? norm.slice("vault/".length) : norm;
+}
+
+function matchesCorpusSourceRef(
+  sr: unknown,
+  segId: number,
+  host: string,
+  sessionId: string,
+  loc: string,
+): boolean {
+  const segStr = String(segId);
+  const corpusPtr = `corpus:${host}:${sessionId}#${loc}`;
+  const logPtr = `log:${host}:${sessionId}#${loc}`;
+  if (typeof sr === "string") {
+    const s = sr.trim();
+    return (
+      s === corpusPtr
+      || s.startsWith(`${corpusPtr}.`)
+      || s === logPtr
+      || s.startsWith(`${logPtr}.`)
+      || s === `corpus_segment:${segStr}`
+    );
+  }
+  if (!sr || typeof sr !== "object") return false;
+  const obj = sr as Record<string, unknown>;
+  const kind = typeof obj.kind === "string" ? obj.kind.trim() : "";
+  if (kind === "corpus_segment") {
+    const idVal = obj.id ?? obj.segmentId ?? obj.segment_id;
+    if (idVal !== undefined && idVal !== null && String(idVal) === segStr) {
+      return true;
+    }
+  } else if (obj.segmentId !== undefined && obj.segmentId !== null && String(obj.segmentId) === segStr) {
+    return true;
+  }
+  const ptr = typeof obj.pointer === "string" ? obj.pointer.trim() : typeof obj.ref === "string" ? obj.ref.trim() : "";
+  if (ptr) {
+    if (ptr === corpusPtr || ptr.startsWith(`${corpusPtr}.`) || ptr === logPtr || ptr.startsWith(`${logPtr}.`)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 interface ScopeNameCache {
@@ -103,17 +180,45 @@ export class M3MemoryVaultStore {
   private readonly memoryDb: SqlDatabase;
   private readonly corpusDb: SqlDatabase;
   private readonly files: VersionedFileStore;
+  private vaultFiles: VersionedFileStore;
+  private vaultRootPath: string;
 
   constructor(deps: {
     readonly controlDb: SqlDatabase;
     readonly memoryDb: SqlDatabase;
     readonly corpusDb: SqlDatabase;
     readonly files: VersionedFileStore;
+    readonly vaultFiles?: VersionedFileStore;
+    readonly vaultRootPath?: string;
   }) {
     this.controlDb = deps.controlDb;
     this.memoryDb = deps.memoryDb;
     this.corpusDb = deps.corpusDb;
     this.files = deps.files;
+    const defaultVaultRoot = deps.vaultRootPath ?? deps.vaultFiles?.rootDir ?? join(deps.files.rootDir, "vault");
+    this.vaultRootPath = defaultVaultRoot;
+    this.vaultFiles = deps.vaultFiles ?? new VersionedFileStore(defaultVaultRoot);
+  }
+
+  /**
+   * Hot-rebinds the Personal Knowledge Base (Vault) file store to a relocated `vaultRoot`
+   * without restarting the DSH host.
+   */
+  rebindVaultFiles(newVaultFileStore: VersionedFileStore, newVaultRootPath: string): void {
+    const cleanRoot = newVaultRootPath.trim() || newVaultFileStore.rootDir;
+    this.vaultFiles = newVaultFileStore;
+    this.vaultRootPath = cleanRoot;
+    try {
+      this.memoryDb
+        .prepare("UPDATE vault_root SET root_path = ?, updated_at = ? WHERE status = 'active'")
+        .run(cleanRoot, nowIso());
+    } catch {
+      // Ignore on legacy memory DBs without `root_path` column
+    }
+  }
+
+  getVaultRootPath(): string {
+    return this.vaultRootPath;
   }
 
   // ── Memory CRUD & Privacy Toggle ──────────────────────────────────────────
@@ -484,6 +589,11 @@ export class M3MemoryVaultStore {
     readonly scopeId?: string;
     readonly limit?: number;
     readonly liveSessionHits?: readonly FederatedSearchHit[];
+    readonly extraCorpusHits?: readonly FederatedSearchHit[];
+    readonly allowOwnerPrivateCorpus?: boolean;
+    readonly actorId?: string | null;
+    readonly botId?: string | null;
+    readonly sessionUid?: string | null;
   }): { readonly ok: true; readonly data: FederatedSearchResponse } | { readonly ok: false; readonly code: string; readonly message: string } {
     const plan = buildMatchPlan(params.query);
     if (!plan.ok) return plan;
@@ -651,33 +761,104 @@ export class M3MemoryVaultStore {
     // 3. CorpusDB search (strictly KB-10 isolated: authoritative = false!)
     if (params.includeCorpus !== false) {
       try {
+        const analystSessionIds = new Set(
+          this.controlDb
+            .prepare("SELECT session_id FROM sf_sessions WHERE is_analyst = 1")
+            .all()
+            .map((r) => String(r.session_id)),
+        );
+        const corpusConds: string[] = [
+          "corpus_segment_fts MATCH ?",
+          "c.shadowed = 0",
+          "c.record_kind = 'dialogue'",
+          "COALESCE(s.is_analyst, 0) = 0",
+        ];
+        const corpusSqlParams: unknown[] = [plan.matchExpr];
+        if (aiOnly && params.allowOwnerPrivateCorpus !== true) {
+          corpusConds.push("COALESCE(s.privacy_tier, 'owner_private') <> 'owner_private'");
+        }
+        const cleanScopeId = typeof params.scopeId === "string" ? params.scopeId.trim() : "";
+        if (params.scopeKind === "project" && cleanScopeId.length > 0) {
+          corpusConds.push("s.project_id = ?");
+          corpusSqlParams.push(cleanScopeId);
+        }
+        corpusSqlParams.push(limit * 4);
+
         const corpusRows = this.corpusDb
           .prepare(
-            `SELECT c.id, c.host, c.session_id, c.role, c.occurred_at, c.text, c.fts_tokens,
-                    s.title AS session_title, corpus_segment_fts.rank AS rank
+            `SELECT c.id, c.host, c.session_id, c.loc, c.part, c.role, c.occurred_at, c.text, c.fts_tokens,
+                    s.title AS session_title, s.privacy_tier, s.project_id, corpus_segment_fts.rank AS rank
              FROM corpus_segment_fts
              JOIN corpus_segment c ON c.id = corpus_segment_fts.rowid
-             LEFT JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
-             WHERE corpus_segment_fts MATCH ? AND c.shadowed = 0
+             JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
+             WHERE ${corpusConds.join(" AND ")}
              ORDER BY corpus_segment_fts.rank LIMIT ?`,
           )
-          .all(plan.matchExpr, limit * 3);
+          .all(...corpusSqlParams);
 
+        const seenCorpusKeys = new Set<string>();
         for (const r of corpusRows) {
+          const hostSid = String(r.session_id);
+          if (analystSessionIds.has(hostSid)) continue;
           if (!passesCoverageFilter(String(r.fts_tokens ?? ""), plan.coverageTerms, plan.minMatches)) continue;
+          const segIdStr = String(r.id);
+          const loc = String(r.loc ?? "");
+          const part = Number(r.part ?? 0);
+          const pointer = formatCorpusSourcePointer(String(r.host), hostSid, loc, part);
+          seenCorpusKeys.add(segIdStr);
+          seenCorpusKeys.add(pointer);
           corpusHits.push({
             source: "corpus",
             authoritative: false, // KB-10 hard isolation!
-            id: String(r.id),
-            title: String(r.session_title || `历史会话 ${String(r.session_id).slice(0, 8)}`),
+            id: segIdStr,
+            title: String(r.session_title || `历史会话 ${hostSid.slice(0, 8)}`),
             snippet: makeSnippet(String(r.text ?? "")),
             scopeLabel: `历史语料（参考）· ${String(r.host)} · ${String(r.role)}`,
             aiVisible: true,
             score: Math.abs(Number(r.rank ?? 0)),
             provenanceKind: "corpus_segment",
-            meta: { host: String(r.host), sessionId: String(r.session_id), occurredAt: String(r.occurred_at) },
+            meta: {
+              host: String(r.host),
+              sessionId: hostSid,
+              loc,
+              part,
+              role: String(r.role),
+              occurredAt: String(r.occurred_at),
+              privacyTier: String(r.privacy_tier ?? "owner_private"),
+              projectId: strOrNull(r.project_id),
+              pointer,
+            },
           });
           if (corpusHits.length >= Math.min(10, limit)) break;
+        }
+
+        // Transparently cascade optional L2 read-only cold volume hits (strictly KB-10 isolated!)
+        if (params.extraCorpusHits && params.extraCorpusHits.length > 0) {
+          for (const extra of params.extraCorpusHits) {
+            const extraMeta = (extra.meta ?? {}) as Record<string, unknown>;
+            const extraSid = typeof extraMeta.sessionId === "string" ? extraMeta.sessionId : "";
+            if (extraSid && analystSessionIds.has(extraSid)) continue;
+            const extraPrivacy = typeof extraMeta.privacyTier === "string" ? extraMeta.privacyTier : "owner_private";
+            if (aiOnly && params.allowOwnerPrivateCorpus !== true && extraPrivacy === "owner_private") continue;
+            if (params.scopeKind === "project" && cleanScopeId.length > 0) {
+              const extraProj = typeof extraMeta.projectId === "string" ? extraMeta.projectId.trim() : "";
+              if (extraProj !== cleanScopeId) continue;
+            }
+            const extraPtr = typeof extraMeta.pointer === "string" ? extraMeta.pointer : "";
+            if (seenCorpusKeys.has(extra.id) || (extraPtr && seenCorpusKeys.has(extraPtr))) continue;
+            seenCorpusKeys.add(extra.id);
+            if (extraPtr) seenCorpusKeys.add(extraPtr);
+            corpusHits.push({
+              ...extra,
+              source: "corpus",
+              authoritative: false, // KB-10 hard isolation!
+              provenanceKind: "corpus_segment",
+            });
+          }
+          corpusHits.sort((a, b) => b.score - a.score);
+          if (corpusHits.length > Math.min(10, limit)) {
+            corpusHits.length = Math.min(10, limit);
+          }
         }
       } catch (err) {
         // Corpus FTS optional if empty/rebuilding; never fail primary memory+vault search,
@@ -687,7 +868,134 @@ export class M3MemoryVaultStore {
     }
 
     const liveHits = [...(params.liveSessionHits ?? [])];
-    const combined = [...memHits, ...vaultHits, ...liveHits, ...corpusHits].slice(0, limit * 2);
+    const maxTotal = limit * 2;
+    const buckets: Array<{ readonly key: "memory" | "vault" | "live" | "corpus"; readonly items: FederatedSearchHit[]; taken: FederatedSearchHit[] }> = [
+      { key: "memory", items: memHits, taken: [] },
+      { key: "vault", items: vaultHits, taken: [] },
+      { key: "live", items: liveHits, taken: [] },
+      { key: "corpus", items: corpusHits, taken: [] },
+    ];
+    const nonEmptyBuckets = buckets.filter((b) => b.items.length > 0);
+    let remaining = maxTotal;
+    if (nonEmptyBuckets.length > 0) {
+      const baseQuota = Math.max(1, Math.floor(maxTotal / nonEmptyBuckets.length));
+      for (const b of nonEmptyBuckets) {
+        if (remaining <= 0) break;
+        const takeN = Math.min(b.items.length, baseQuota, remaining);
+        b.taken = b.items.slice(0, takeN);
+        remaining -= takeN;
+      }
+      for (const b of nonEmptyBuckets) {
+        if (remaining <= 0) break;
+        const extraAvail = b.items.length - b.taken.length;
+        if (extraAvail <= 0) continue;
+        const takeMore = Math.min(extraAvail, remaining);
+        b.taken.push(...b.items.slice(b.taken.length, b.taken.length + takeMore));
+        remaining -= takeMore;
+      }
+    }
+    const combined: FederatedSearchHit[] = [
+      ...buckets[0]!.taken,
+      ...buckets[1]!.taken,
+      ...buckets[2]!.taken,
+      ...buckets[3]!.taken,
+    ];
+
+    let memoryCount = 0;
+    let vaultCount = 0;
+    let corpusCount = 0;
+    let liveSessionCount = 0;
+    for (const h of combined) {
+      if (h.source === "memory") memoryCount += 1;
+      else if (h.source === "vault") vaultCount += 1;
+      else if (h.source === "corpus") corpusCount += 1;
+      else if (h.source === "live_session") liveSessionCount += 1;
+    }
+
+    // Access Audit Trail: record `mem_access` ('search_hit') & `sf_corpus_access_log` ('search')
+    const explicitActor = typeof params.actorId === "string" && params.actorId.trim().length > 0 ? params.actorId.trim() : null;
+    const explicitBot = typeof params.botId === "string" && params.botId.trim().length > 0 ? params.botId.trim() : null;
+    const shouldAudit = params.caller === "ai" || explicitActor !== null || explicitBot !== null;
+    if (shouldAudit) {
+      const now = nowIso();
+      const traceId = nextId("trace");
+      const actorKind = params.caller === "ai" ? (explicitBot ? "bot" : "ai") : "human";
+      const actorId = explicitActor ?? explicitBot ?? (params.caller === "ai" ? "ai:search" : "owner");
+      const sessionUid = typeof params.sessionUid === "string" && params.sessionUid.trim().length > 0 ? params.sessionUid.trim() : null;
+      const finalMemHits = combined.filter((h) => h.source === "memory");
+      if (finalMemHits.length > 0) {
+        try {
+          inImmediateTx(this.memoryDb, () => {
+            const insMemAccess = this.memoryDb.prepare(
+              `INSERT INTO mem_access (access_id, entry_id, actor_kind, actor_id, session_uid, action, ts, trace_id, context_json)
+               VALUES (?, ?, ?, ?, ?, 'search_hit', ?, ?, ?)`,
+            );
+            const ctxJson = JSON.stringify({
+              query: params.query.slice(0, 160),
+              caller: params.caller,
+              scopeKind: params.scopeKind ?? null,
+              scopeId: params.scopeId ?? null,
+            });
+            for (const h of finalMemHits) {
+              insMemAccess.run(nextId("access"), h.id, actorKind, actorId, sessionUid, now, traceId, ctxJson);
+            }
+          });
+        } catch (err) {
+          warnings.push(`mem_access_audit_failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+
+      if (params.includeCorpus !== false) {
+        const finalCorpusHits = combined.filter((h) => h.source === "corpus");
+        try {
+          inImmediateTx(this.controlDb, () => {
+            const insCorpusAccess = this.controlDb.prepare(
+              `INSERT INTO sf_corpus_access_log
+               (access_id, actor_kind, actor_id, bot_id, session_uid, action, target_kind, target_ref, privacy_tier, decision, reason, created_at)
+               VALUES (?, ?, ?, ?, ?, 'search', ?, ?, ?, 'allow', ?, ?)`,
+            );
+            if (finalCorpusHits.length > 0) {
+              for (const h of finalCorpusHits) {
+                const meta = (h.meta ?? {}) as Record<string, unknown>;
+                const targetRef = typeof meta.pointer === "string" && meta.pointer.length > 0
+                  ? meta.pointer
+                  : `corpus_segment:${h.id}`;
+                const rawTier = typeof meta.privacyTier === "string" ? meta.privacyTier : "owner_private";
+                const privacyTier: CorpusPrivacyTier =
+                  rawTier === "project_shared" || rawTier === "external_shared" ? rawTier : "owner_private";
+                insCorpusAccess.run(
+                  nextId("corpusAccess"),
+                  actorKind,
+                  actorId,
+                  explicitBot,
+                  sessionUid,
+                  "corpus_segment",
+                  targetRef,
+                  privacyTier,
+                  `search_hit:${params.query.slice(0, 80)}`,
+                  now,
+                );
+              }
+            } else {
+              insCorpusAccess.run(
+                nextId("corpusAccess"),
+                actorKind,
+                actorId,
+                explicitBot,
+                sessionUid,
+                "corpus_query",
+                params.query.slice(0, 160),
+                params.allowOwnerPrivateCorpus === true || !aiOnly ? "owner_private" : "project_shared",
+                "search_hits=0",
+                now,
+              );
+            }
+          });
+        } catch (err) {
+          warnings.push(`corpus_access_audit_failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
 
     return {
       ok: true,
@@ -696,10 +1004,10 @@ export class M3MemoryVaultStore {
         total: combined.length,
         hits: combined,
         countsBySource: {
-          memory: memHits.length,
-          vault: vaultHits.length,
-          corpus: corpusHits.length,
-          liveSession: liveHits.length,
+          memory: memoryCount,
+          vault: vaultCount,
+          corpus: corpusCount,
+          liveSession: liveSessionCount,
         },
         ...(warnings.length > 0 ? { warnings } : {}),
       },
@@ -707,6 +1015,41 @@ export class M3MemoryVaultStore {
   }
 
   // ── Unified 2-Hop Provenance Graph Resolver ───────────────────────────────
+
+  private resolveSourceRefNode(sr: unknown): ProvenanceRef | null {
+    if (typeof sr === "string") {
+      const parsedPtr = parseCorpusPointerString(sr);
+      if (parsedPtr) {
+        const row = parsedPtr.part !== null
+          ? this.corpusDb
+              .prepare("SELECT id FROM corpus_segment WHERE host = ? AND session_id = ? AND loc = ? AND part = ? LIMIT 1")
+              .get(parsedPtr.host, parsedPtr.sessionId, parsedPtr.loc, parsedPtr.part)
+          : this.corpusDb
+              .prepare("SELECT id FROM corpus_segment WHERE host = ? AND session_id = ? AND loc = ? ORDER BY part ASC LIMIT 1")
+              .get(parsedPtr.host, parsedPtr.sessionId, parsedPtr.loc);
+        if (row) return this.loadProvenanceNode("corpus_segment", String(row.id));
+      }
+      const segPrefix = /^corpus_segment:(\d+)$/.exec(sr.trim());
+      if (segPrefix) {
+        return this.loadProvenanceNode("corpus_segment", segPrefix[1]!);
+      }
+      return null;
+    }
+    if (!sr || typeof sr !== "object") return null;
+    const ref = sr as Record<string, unknown>;
+    const rKind = String(ref.kind ?? "") as ProvenanceNodeKind;
+    const rawId = ref.id ?? ref.segmentId ?? ref.segment_id ?? ref.docId ?? ref.doc_id ?? ref.entry_id ?? ref.proposal_id;
+    const rId = rawId !== undefined && rawId !== null ? String(rawId).trim() : "";
+    if (rId && ["vault_doc", "doc", "memory", "session", "event", "corpus_segment", "admission", "function"].includes(rKind)) {
+      const node = this.loadProvenanceNode(rKind, rId);
+      if (node) return node;
+    }
+    const ptr = typeof ref.pointer === "string" ? ref.pointer : typeof ref.ref === "string" ? ref.ref : "";
+    if (ptr) {
+      return this.resolveSourceRefNode(ptr);
+    }
+    return null;
+  }
 
   private loadProvenanceNode(kind: ProvenanceNodeKind, id: string): ProvenanceRef | null {
     if (kind === "memory") {
@@ -735,16 +1078,81 @@ export class M3MemoryVaultStore {
     }
     if (kind === "corpus_segment") {
       const r = this.corpusDb
-        .prepare("SELECT id, host, session_id, role, occurred_at, text FROM corpus_segment WHERE id = ?")
+        .prepare(
+          `SELECT c.id, c.host, c.session_id, c.loc, c.part, c.role, c.occurred_at, c.text, c.record_kind, c.shadowed,
+                  s.title AS session_title, s.session_uid, s.project_id, s.bot_id, s.privacy_tier
+           FROM corpus_segment c
+           LEFT JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
+           WHERE c.id = ?`,
+        )
         .get(Number(id));
       if (!r) return null;
+      const segId = Number(r.id);
+      const host = String(r.host);
+      const sessionId = String(r.session_id);
+      const loc = String(r.loc ?? "");
+      const part = Number(r.part ?? 0);
+      const fullText = String(r.text ?? "");
+      const summary = makeSnippet(fullText, 220);
+      const pointer = formatCorpusSourcePointer(host, sessionId, loc, part);
+      const contextBefore = this.corpusDb
+        .prepare(
+          `SELECT id, role, loc, occurred_at, text
+           FROM corpus_segment
+           WHERE host = ? AND session_id = ? AND shadowed = 0 AND record_kind = 'dialogue' AND id < ?
+           ORDER BY id DESC LIMIT 2`,
+        )
+        .all(host, sessionId, segId)
+        .reverse()
+        .map((n) => ({
+          id: Number(n.id),
+          role: String(n.role),
+          loc: String(n.loc),
+          occurredAt: String(n.occurred_at),
+          text: String(n.text ?? ""),
+        }));
+      const contextAfter = this.corpusDb
+        .prepare(
+          `SELECT id, role, loc, occurred_at, text
+           FROM corpus_segment
+           WHERE host = ? AND session_id = ? AND shadowed = 0 AND record_kind = 'dialogue' AND id > ?
+           ORDER BY id ASC LIMIT 2`,
+        )
+        .all(host, sessionId, segId)
+        .map((n) => ({
+          id: Number(n.id),
+          role: String(n.role),
+          loc: String(n.loc),
+          occurredAt: String(n.occurred_at),
+          text: String(n.text ?? ""),
+        }));
       return {
         kind: "corpus_segment",
-        id: String(r.id),
-        title: `历史语料 #${String(r.id)} (${String(r.role)})`,
-        excerpt: makeSnippet(String(r.text), 220),
+        id: String(segId),
+        title: r.session_title
+          ? `${String(r.session_title)} · 语料 #${String(segId)} (${String(r.role)})`
+          : `历史语料 #${String(segId)} (${String(r.role)})`,
+        excerpt: summary,
         timestamp: String(r.occurred_at),
-        meta: { host: String(r.host), sessionId: String(r.session_id), authoritative: false },
+        meta: {
+          host,
+          sessionId,
+          sessionUid: strOrNull(r.session_uid),
+          title: strOrNull(r.session_title),
+          loc,
+          part,
+          occurredAt: String(r.occurred_at),
+          role: String(r.role),
+          pointer,
+          fullText,
+          summary,
+          contextBefore,
+          contextAfter,
+          projectId: strOrNull(r.project_id),
+          botId: strOrNull(r.bot_id),
+          privacyTier: String(r.privacy_tier ?? "owner_private"),
+          authoritative: false,
+        },
       };
     }
     if (kind === "doc") {
@@ -786,14 +1194,43 @@ export class M3MemoryVaultStore {
     }
     if (kind === "session") {
       const r = this.controlDb.prepare("SELECT * FROM sf_sessions WHERE session_uid = ? OR session_id = ?").get(id, id);
-      if (!r) return null;
+      if (r) {
+        return {
+          kind: "session",
+          id: String(r.session_uid),
+          title: String(r.title || r.session_id),
+          excerpt: `状态: ${String(r.status)} · cwd: ${String(r.cwd ?? "—")}`,
+          timestamp: strOrNull(r.last_seen_at) ?? String(r.opened_at),
+          meta: {
+            host: String(r.host),
+            hostSessionId: String(r.session_id),
+            botId: String(r.bot_id),
+            projectId: strOrNull(r.project_id),
+          },
+        };
+      }
+      const cs = this.corpusDb
+        .prepare(
+          `SELECT host, session_id, sid8, title, cwd, project_id, bot_id, session_uid, started_at, last_event_at
+           FROM corpus_session
+           WHERE session_uid = ? OR session_id = ? OR (host || ':' || session_id) = ?
+           LIMIT 1`,
+        )
+        .get(id, id, id);
+      if (!cs) return null;
       return {
         kind: "session",
-        id: String(r.session_uid),
-        title: String(r.title || r.session_id),
-        excerpt: `状态: ${String(r.status)} · cwd: ${String(r.cwd ?? "—")}`,
-        timestamp: strOrNull(r.last_seen_at) ?? String(r.opened_at),
-        meta: { hostSessionId: String(r.session_id), botId: String(r.bot_id) },
+        id: strOrNull(cs.session_uid) ?? `${String(cs.host)}:${String(cs.session_id)}`,
+        title: String(cs.title || cs.session_id),
+        excerpt: `历史语料会话 · ${String(cs.host)} · cwd: ${String(cs.cwd ?? "—")}`,
+        timestamp: strOrNull(cs.last_event_at) ?? strOrNull(cs.started_at),
+        meta: {
+          host: String(cs.host),
+          hostSessionId: String(cs.session_id),
+          botId: strOrNull(cs.bot_id),
+          projectId: strOrNull(cs.project_id),
+          fromCorpus: true,
+        },
       };
     }
     if (kind === "project") {
@@ -835,6 +1272,7 @@ export class M3MemoryVaultStore {
           proposedBy: String(r.proposed_by),
           decidedBy: strOrNull(r.decided_by),
           publishedEntryId: strOrNull(r.published_entry_id),
+          sourceRefs: parseJsonSafe<unknown[]>(r.source_refs_json, []),
         },
       };
     }
@@ -869,14 +1307,106 @@ export class M3MemoryVaultStore {
           if (b) edges.push({ rel: "belongs_to_bot", direction: "upstream", node: b });
         }
         for (const sr of mem.sourceRefs.slice(0, 6)) {
-          if (sr && typeof sr === "object") {
-            const ref = sr as Record<string, unknown>;
-            const rKind = String(ref.kind ?? "") as ProvenanceNodeKind;
-            const rId = String(ref.id ?? ref.doc_id ?? ref.entry_id ?? ref.proposal_id ?? "");
-            if (rId && ["vault_doc", "doc", "memory", "session", "event", "corpus_segment", "admission", "function"].includes(rKind)) {
-              const target = this.loadProvenanceNode(rKind, rId);
-              if (target) edges.push({ rel: "source_ref", direction: "upstream", node: target });
-            }
+          const target = this.resolveSourceRefNode(sr);
+          if (target) edges.push({ rel: "source_ref", direction: "upstream", node: target });
+        }
+      }
+    } else if (node.kind === "corpus_segment") {
+      const segId = Number(node.id);
+      const meta = (node.meta ?? {}) as Record<string, unknown>;
+      const host = typeof meta.host === "string" ? meta.host : "";
+      const sessionId = typeof meta.sessionId === "string" ? meta.sessionId : "";
+      const loc = typeof meta.loc === "string" ? meta.loc : "";
+      const sessionUid = typeof meta.sessionUid === "string" ? meta.sessionUid : "";
+
+      // 1. Upstream session (`sf_sessions` first, fallback to `corpus_session`)
+      let sessNode: ProvenanceRef | null = null;
+      if (sessionUid) {
+        sessNode = this.loadProvenanceNode("session", sessionUid);
+      }
+      if (!sessNode && sessionId) {
+        sessNode = this.loadProvenanceNode("session", sessionId);
+      }
+      if (!sessNode && host && sessionId) {
+        sessNode = this.loadProvenanceNode("session", `${host}:${sessionId}`);
+      }
+      if (sessNode) {
+        edges.push({ rel: "belongs_to_session", direction: "upstream", node: sessNode });
+      }
+
+      // 2. Archive-beside triage verdict & distillation state (`sf_corpus_triage`)
+      if (Number.isFinite(segId)) {
+        const triage = this.controlDb
+          .prepare(
+            `SELECT segment_id, batch_id, verdict, reason, bot_id, triaged_at, distilled_at, distilled_batch_id
+             FROM sf_corpus_triage WHERE segment_id = ?`,
+          )
+          .get(segId);
+        if (triage) {
+          edges.push({
+            rel: `corpus_triage:${String(triage.verdict)}`,
+            direction: "downstream",
+            node: {
+              kind: "event",
+              id: `triage:${String(triage.batch_id)}:${String(segId)}`,
+              title: `语料粗筛：${String(triage.verdict)}（批次 ${String(triage.batch_id)}）`,
+              excerpt: String(triage.reason || `粗筛结论 ${String(triage.verdict)}`),
+              timestamp: String(triage.triaged_at),
+              meta: {
+                segmentId: segId,
+                batchId: String(triage.batch_id),
+                verdict: String(triage.verdict),
+                reason: String(triage.reason ?? ""),
+                botId: strOrNull(triage.bot_id),
+                distilledAt: strOrNull(triage.distilled_at),
+                distilledBatchId: strOrNull(triage.distilled_batch_id),
+              },
+            },
+          });
+        }
+
+        // 3. Downstream derived `mem_admissions` referencing this segment or its `corpus:` pointer
+        const segPattern = `%${escapeLikePattern(String(segId))}%`;
+        const ptrPattern = host && sessionId && loc
+          ? `%${escapeLikePattern(`${host}:${sessionId}#${loc}`)}%`
+          : segPattern;
+        const admRows = this.memoryDb
+          .prepare(
+            `SELECT proposal_id, source_refs_json FROM mem_admissions
+             WHERE source_refs_json LIKE ? ESCAPE '\\' OR source_refs_json LIKE ? ESCAPE '\\'
+             ORDER BY proposed_at DESC LIMIT 24`,
+          )
+          .all(segPattern, ptrPattern);
+        let admAdded = 0;
+        for (const adm of admRows) {
+          const refs = parseJsonSafe<unknown[]>(adm.source_refs_json, []);
+          if (!refs.some((sr) => matchesCorpusSourceRef(sr, segId, host, sessionId, loc))) continue;
+          const admNode = this.loadProvenanceNode("admission", String(adm.proposal_id));
+          if (admNode) {
+            edges.push({ rel: "derived_admission", direction: "downstream", node: admNode });
+            admAdded += 1;
+            if (admAdded >= 10) break;
+          }
+        }
+
+        // 4. Downstream derived `mem_entries` referencing this segment or its `corpus:` pointer
+        const memRows = this.memoryDb
+          .prepare(
+            `SELECT entry_id, source_refs_json FROM mem_entries
+             WHERE status = 'active'
+               AND (source_refs_json LIKE ? ESCAPE '\\' OR source_refs_json LIKE ? ESCAPE '\\')
+             ORDER BY updated_at DESC LIMIT 24`,
+          )
+          .all(segPattern, ptrPattern);
+        let memAdded = 0;
+        for (const mem of memRows) {
+          const refs = parseJsonSafe<unknown[]>(mem.source_refs_json, []);
+          if (!refs.some((sr) => matchesCorpusSourceRef(sr, segId, host, sessionId, loc))) continue;
+          const memNode = this.loadProvenanceNode("memory", String(mem.entry_id));
+          if (memNode) {
+            edges.push({ rel: "derived_memory", direction: "downstream", node: memNode });
+            memAdded += 1;
+            if (memAdded >= 10) break;
           }
         }
       }
@@ -922,6 +1452,12 @@ export class M3MemoryVaultStore {
         if (cardFnId) {
           const fnNode = this.loadProvenanceNode("function", cardFnId);
           if (fnNode) edges.push({ rel: "linked_function", direction: "related", node: fnNode });
+        }
+        // Expand persisted `mem_admissions.source_refs_json` -> original `corpus_segment` / `vault_doc` provenance!
+        const admRefs = parseJsonSafe<unknown[]>(adm.source_refs_json, []);
+        for (const sr of admRefs.slice(0, 12)) {
+          const target = this.resolveSourceRefNode(sr);
+          if (target) edges.push({ rel: "source_ref", direction: "upstream", node: target });
         }
       }
     }
@@ -1010,16 +1546,38 @@ export class M3MemoryVaultStore {
   // ── Personal Knowledge Base (Vault) + AI Batch Ingestion & Rollback ──────
 
   private ensureDefaultVaultRoot(): string {
-    const existing = this.memoryDb.prepare("SELECT root_fingerprint FROM vault_root ORDER BY created_at ASC LIMIT 1").get();
-    if (existing) return String(existing.root_fingerprint);
+    const existing = this.memoryDb.prepare("SELECT root_fingerprint, root_path FROM vault_root ORDER BY created_at ASC LIMIT 1").get();
+    if (existing) {
+      const fp = String(existing.root_fingerprint);
+      const curPath = typeof existing.root_path === "string" ? existing.root_path.trim() : "";
+      if (!curPath && this.vaultRootPath) {
+        try {
+          this.memoryDb
+            .prepare("UPDATE vault_root SET root_path = ?, updated_at = ? WHERE root_fingerprint = ?")
+            .run(this.vaultRootPath, nowIso(), fp);
+        } catch {
+          // ignore if legacy schema
+        }
+      }
+      return fp;
+    }
     const fp = sha256Hex("superfish-personal-vault").slice(0, 16);
     const now = nowIso();
-    this.memoryDb
-      .prepare(
-        `INSERT INTO vault_root (root_fingerprint, display_name, kind, materialize_policy, status, created_at, updated_at)
-         VALUES (?, '个人知识库', 'folder', 'mirror_on_write', 'active', ?, ?)`,
-      )
-      .run(fp, now, now);
+    try {
+      this.memoryDb
+        .prepare(
+          `INSERT INTO vault_root (root_fingerprint, display_name, kind, materialize_policy, status, root_path, created_at, updated_at)
+           VALUES (?, '个人知识库', 'folder', 'mirror_on_write', 'active', ?, ?, ?)`,
+        )
+        .run(fp, this.vaultRootPath, now, now);
+    } catch {
+      this.memoryDb
+        .prepare(
+          `INSERT INTO vault_root (root_fingerprint, display_name, kind, materialize_policy, status, created_at, updated_at)
+           VALUES (?, '个人知识库', 'folder', 'mirror_on_write', 'active', ?, ?)`,
+        )
+        .run(fp, now, now);
+    }
     return fp;
   }
 
@@ -1210,7 +1768,7 @@ export class M3MemoryVaultStore {
       }
       if (rawRel.includes("\0") || /^[A-Za-z]:/.test(rawRel) || rawRel.startsWith("\\\\") || rawRel.startsWith("//")) {
         // Trigger canonical path security error before stripping leading slashes
-        this.files.resolvePath(rawRel);
+        this.vaultFiles.resolvePath(rawRel);
       }
       const cleanRel = rawRel.replace(/\\/g, "/").replace(/^\/+/, "");
       if (cleanRel.length === 0) {
@@ -1222,7 +1780,7 @@ export class M3MemoryVaultStore {
       seenCleanRel.add(cleanRel);
       const storageRel = `vault/${cleanRel}`;
       // Pre-validate against `..`, `.`, drive letters, UNC, root escape, and symlink/junction escapes
-      this.files.resolvePath(storageRel);
+      this.vaultFiles.resolvePath(cleanRel);
       validatedFiles.push({
         cleanRel,
         storageRel,
@@ -1254,7 +1812,7 @@ export class M3MemoryVaultStore {
     >();
 
     for (const item of validatedFiles) {
-      const { cleanRel, storageRel } = item;
+      const { cleanRel } = item;
       if (preWriteSnapshots.has(cleanRel)) continue;
       const existingDoc = this.memoryDb
         .prepare(
@@ -1266,7 +1824,7 @@ export class M3MemoryVaultStore {
       if (existingDoc) {
         const docId = String(existingDoc.doc_id);
         const prevVersion = Number(existingDoc.current_version ?? 0);
-        const diskContent = this.files.readText(storageRel);
+        const diskContent = this.vaultFiles.readText(cleanRel);
         let prevContent = diskContent;
         if (prevContent === null && prevVersion > 0) {
           const prevVerRow = this.memoryDb
@@ -1291,6 +1849,7 @@ export class M3MemoryVaultStore {
 
     // Phase 1 & 2: Reversible disk writes + atomic SQLite commit with full compensating rollback on any error
     const writtenThisBatch: Array<{
+      readonly cleanRel: string;
       readonly storageRel: string;
       readonly existedBefore: boolean;
       readonly prevBuffer: Buffer | null;
@@ -1298,10 +1857,11 @@ export class M3MemoryVaultStore {
 
     try {
       const prepared = validatedFiles.map((item) => {
-        const prevBuffer = this.files.readBuffer(item.storageRel);
+        const prevBuffer = this.vaultFiles.readBuffer(item.cleanRel);
         const existedBefore = prevBuffer !== null;
-        const writeRes = this.files.write(item.storageRel, item.content);
+        const writeRes = this.vaultFiles.write(item.cleanRel, item.content);
         writtenThisBatch.push({
+          cleanRel: item.cleanRel,
           storageRel: item.storageRel,
           existedBefore,
           prevBuffer,
@@ -1451,9 +2011,9 @@ export class M3MemoryVaultStore {
         const entry = writtenThisBatch[i]!;
         try {
           if (entry.existedBefore && entry.prevBuffer !== null) {
-            this.files.write(entry.storageRel, entry.prevBuffer);
+            this.vaultFiles.write(entry.cleanRel, entry.prevBuffer);
           } else {
-            this.files.remove(entry.storageRel);
+            this.vaultFiles.remove(entry.cleanRel);
           }
         } catch {
           // Best-effort rollback so every remaining file is still restored
@@ -1558,7 +2118,7 @@ export class M3MemoryVaultStore {
     // 3. Restore overwritten disk files atomically (NEVER delete them!)
     for (const ov of overwrittenDocs) {
       try {
-        this.files.write(ov.storageRel, ov.prevContent);
+        this.vaultFiles.write(toVaultRelativePath(ov.storageRel), ov.prevContent);
       } catch {
         // best-effort disk restore after DB rollback
       }
@@ -1568,7 +2128,7 @@ export class M3MemoryVaultStore {
     for (const rel of createdFiles) {
       if (overwrittenPaths.has(rel)) continue;
       try {
-        this.files.remove(rel);
+        this.vaultFiles.remove(toVaultRelativePath(rel));
       } catch {
         // best-effort file removal after DB rollback
       }

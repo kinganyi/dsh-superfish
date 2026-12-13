@@ -65,4 +65,20 @@ const client: UserConfig = {
   },
 };
 
-export default [host, client] satisfies UserConfig[];
+const corpusWorker: UserConfig = {
+  name: `${ID}/corpus-worker`,
+  entry: { "corpus-worker": "src/storage/corpus-worker.ts" },
+  outDir: "lib",
+  format: ["esm"],
+  platform: "node",
+  target: "es2024",
+  fixedExtension: false,
+  dts: false,
+  sourcemap: true,
+  clean: false,
+  deps: {
+    neverBundle: [/^@deepseek-ai\//, /^node:/],
+  },
+};
+
+export default [host, client, corpusWorker] satisfies UserConfig[];

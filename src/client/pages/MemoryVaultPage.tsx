@@ -9,11 +9,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
+  superfishApi,
   type MemoryEntryDto,
+  type StorageReconcileOverviewDto,
   type VaultBrokenLinkDto,
   type VaultDocDetailDto,
   type VaultDocSummaryDto,
   type VaultImportBatchDto,
+  type VaultMissingDocDto,
 } from "../api.ts";
 import { Badge, ErrorBanner } from "../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
@@ -136,7 +139,43 @@ export function MemoryVaultPage(props: {
   const [batchContent, setBatchContent] = useState<string>("");
   const [batchAiVisible, setBatchAiVisible] = useState<boolean>(true);
 
+  // Disk reconcile & missing vault doc self-healing
+  const [reconcileData, setReconcileData] = useState<StorageReconcileOverviewDto | null>(null);
+  const [reconciling, setReconciling] = useState<boolean>(false);
+  const [showReconcilePanel, setShowReconcilePanel] = useState<boolean>(false);
+  const [reconcileBusyId, setReconcileBusyId] = useState<string | null>(null);
+  const [confirmDeleteDocId, setConfirmDeleteDocId] = useState<string | null>(null);
+
   const docReqSeqRef = useRef<number>(0);
+
+  const runVaultReconcile = useCallback(async (showFeedback: boolean) => {
+    setReconciling(true);
+    const res = await superfishApi.reconcileStorage();
+    setReconciling(false);
+    if (!res.ok) {
+      if (showFeedback) {
+        setError({ code: res.code, message: `磁盘对账失败：${res.message}` });
+      }
+      return;
+    }
+    setReconcileData(res.data);
+    const missingCount = res.data.missingVaultDocs.length;
+    const rootMissing =
+      !res.data.report.vaultRootPresent
+      || res.data.report.issues.some((i) => i.code === "vault_root_missing");
+    if (missingCount > 0 || rootMissing) {
+      setShowReconcilePanel(true);
+    }
+    if (showFeedback) {
+      setNotice(
+        rootMissing
+          ? "磁盘对账完成：检测到知识库根目录缺失，请前往「设置 → 存储与语料」重绑目录。"
+          : missingCount > 0
+            ? `磁盘对账完成：检测到 ${missingCount} 篇知识库文档在磁盘缺失，可一键还原或确认永久删除。`
+            : "磁盘对账完成：个人知识库所有文档均与磁盘一致。",
+      );
+    }
+  }, []);
 
   const loadData = useCallback(async () => {
     const [mRes, vRes, blRes, btRes] = await Promise.all([
@@ -179,7 +218,8 @@ export function MemoryVaultPage(props: {
 
   useEffect(() => {
     void loadData();
-  }, [loadData]);
+    void runVaultReconcile(false);
+  }, [loadData, runVaultReconcile]);
 
   useEffect(() => {
     if (selectedDocId) void loadDocDetail(selectedDocId);
@@ -352,6 +392,44 @@ export function MemoryVaultPage(props: {
     props.onOverviewChanged?.();
   };
 
+  const handleRestoreMissingDoc = async (doc: VaultMissingDocDto): Promise<void> => {
+    setReconcileBusyId(`restore:${doc.docId}`);
+    setError(null);
+    const res = await superfishApi.restoreMissingVaultDoc(doc.docId);
+    setReconcileBusyId(null);
+    if (!res.ok) {
+      setError({ code: res.code, message: `从快照还原「${doc.title}」失败：${res.message}` });
+      return;
+    }
+    setConfirmDeleteDocId(null);
+    setNotice(`已从历史快照 v${res.data.restoredVersion} 一键还原「${doc.title}」至磁盘（${res.data.relPath}），全文索引已恢复。`);
+    await Promise.all([loadData(), runVaultReconcile(false)]);
+    props.onOverviewChanged?.();
+  };
+
+  const handleConfirmDeleteMissingDoc = async (doc: VaultMissingDocDto): Promise<void> => {
+    setReconcileBusyId(`delete:${doc.docId}`);
+    setError(null);
+    const res = await superfishApi.confirmDeleteMissingVaultDoc(doc.docId, "owner_confirmed_delete");
+    setReconcileBusyId(null);
+    setConfirmDeleteDocId(null);
+    if (!res.ok) {
+      setError({ code: res.code, message: `确认永久删除「${doc.title}」失败：${res.message}` });
+      return;
+    }
+    setNotice(`已确认永久删除「${doc.title}」（${res.data.relPath}）并登记防复活墓碑。`);
+    await Promise.all([loadData(), runVaultReconcile(false)]);
+    props.onOverviewChanged?.();
+  };
+
+  const missingVaultDocs = reconcileData?.missingVaultDocs ?? [];
+  const missingRootIssues = useMemo(
+    () => (reconcileData?.report.issues ?? []).filter((i) => i.code === "vault_root_missing"),
+    [reconcileData?.report.issues],
+  );
+  const vaultRootMissing =
+    Boolean(reconcileData && !reconcileData.report.vaultRootPresent) || missingRootIssues.length > 0;
+
   const renderFolderTree = (node: VaultFolderNode, depth: number): ReactNode => {
     return (
       <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
@@ -475,14 +553,197 @@ export function MemoryVaultPage(props: {
             断链巡检 {brokenLinks.length > 0 && <Badge tone="warn">{brokenLinks.length}</Badge>}
           </button>
         </div>
-        <button type="button" className="sf-btn" onClick={props.onOpenSearch}>
-          联合检索（⌘K / Ctrl+K）
-        </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className="sf-btn"
+            disabled={reconciling}
+            onClick={() => void runVaultReconcile(true)}
+            title="核对知识库文档与本地磁盘状态，支持缺失文档还原或确认永久删除"
+          >
+            {reconciling ? "对账中…" : "磁盘对账"}
+            {(missingVaultDocs.length > 0 || vaultRootMissing) && (
+              <Badge tone={vaultRootMissing ? "danger" : "warn"}>
+                {vaultRootMissing ? "目录缺失" : `${missingVaultDocs.length} 缺失`}
+              </Badge>
+            )}
+          </button>
+          <button type="button" className="sf-btn" onClick={props.onOpenSearch}>
+            联合检索（⌘K / Ctrl+K）
+          </button>
+        </div>
       </div>
 
       {/* ── SubTab 1: Personal Knowledge Base (Multi-Level Collapsible Folder Tree) ── */}
       {subTab === "vault" && (
-        <div className="sf-split">
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {/* Non-intrusive Disk Reconciliation & Self-Healing Banner */}
+          {(vaultRootMissing || missingVaultDocs.length > 0) && (
+            <div
+              className="sf-card"
+              style={{
+                padding: "11px 14px",
+                borderColor: vaultRootMissing ? "var(--sf-danger-border)" : "var(--sf-warn-border)",
+                background: vaultRootMissing ? "var(--sf-danger-soft)" : "var(--sf-warn-soft)",
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
+                  <Badge tone={vaultRootMissing ? "danger" : "warn"}>
+                    {vaultRootMissing ? "知识库整目录缺失" : `磁盘对账发现 ${missingVaultDocs.length} 篇文档缺失`}
+                  </Badge>
+                  <span style={{ fontSize: 12.5, color: "var(--sf-ink)" }}>
+                    {vaultRootMissing
+                      ? "当前托管或绑定的知识库目录在磁盘上不存在，请前往「设置 → 存储与语料」重绑新目录，库内历史快照不会丢失。"
+                      : "检测到以下知识库文件已从磁盘删除（已自动移出全文检索）；可从库内历史快照一键还原，或确认永久删除写入防复活墓碑。"}
+                  </span>
+                </div>
+                <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                  <button
+                    type="button"
+                    className="sf-btn"
+                    style={{ fontSize: 11.5, padding: "3px 9px" }}
+                    disabled={reconciling}
+                    onClick={() => void runVaultReconcile(true)}
+                  >
+                    {reconciling ? "扫描中…" : "重新对账"}
+                  </button>
+                  <button
+                    type="button"
+                    className="sf-btn"
+                    style={{ fontSize: 11.5, padding: "3px 9px" }}
+                    onClick={() => setShowReconcilePanel((v) => !v)}
+                  >
+                    {showReconcilePanel ? "收起详情" : "展开处理"}
+                  </button>
+                </div>
+              </div>
+
+              {showReconcilePanel && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {vaultRootMissing && (
+                    <div
+                      style={{
+                        padding: "8px 11px",
+                        borderRadius: 8,
+                        background: "var(--sf-surface)",
+                        border: "1px solid var(--sf-danger-border)",
+                        fontSize: 12,
+                        color: "var(--sf-ink-2)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 4,
+                      }}
+                    >
+                      <strong style={{ color: "var(--sf-danger)" }}>
+                        整目录缺失提醒：请前往「设置 → 存储与语料 → 托管存储位置与磁盘自愈」重绑新目录
+                      </strong>
+                      {missingRootIssues.length > 0 ? (
+                        missingRootIssues.map((iss) => (
+                          <div key={iss.issueId} className="sf-mono" style={{ fontSize: 11.5, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
+                            缺失目录：{iss.absPath}
+                          </div>
+                        ))
+                      ) : (
+                        <div className="sf-mono" style={{ fontSize: 11.5, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
+                          当前托管路径：{reconcileData?.report.vaultRoot}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {missingVaultDocs.length > 0 && (
+                    <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 240 }}>
+                      {missingVaultDocs.map((doc) => {
+                        const isRestoring = reconcileBusyId === `restore:${doc.docId}`;
+                        const isDeleting = reconcileBusyId === `delete:${doc.docId}`;
+                        const isConfirming = confirmDeleteDocId === doc.docId;
+                        return (
+                          <div
+                            key={doc.docId}
+                            style={{
+                              padding: "8px 11px",
+                              borderRadius: 8,
+                              background: "var(--sf-surface)",
+                              border: "1px solid var(--sf-border)",
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              gap: 10,
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <strong style={{ fontSize: 13 }}>{doc.title}</strong>
+                                <Badge tone="neutral">v{doc.currentVersion}</Badge>
+                                <Badge tone={doc.hasSnapshot ? "ok" : "warn"}>
+                                  {doc.hasSnapshot ? "有历史快照可还原" : "无快照"}
+                                </Badge>
+                              </div>
+                              <div className="sf-mono" style={{ fontSize: 11.5, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
+                                {doc.relPath}
+                                {doc.missingSince ? ` · 首次检测缺失：${doc.missingSince.slice(0, 19).replace("T", " ")}` : ""}
+                              </div>
+                            </div>
+
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", flexShrink: 0 }}>
+                              <button
+                                type="button"
+                                className="sf-btn sf-btn-primary"
+                                style={{ fontSize: 12 }}
+                                disabled={!doc.hasSnapshot || isRestoring || isDeleting}
+                                onClick={() => void handleRestoreMissingDoc(doc)}
+                              >
+                                {isRestoring ? "还原中…" : "从快照一键还原"}
+                              </button>
+                              {isConfirming ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="sf-btn sf-btn-danger"
+                                    style={{ fontSize: 12 }}
+                                    disabled={isDeleting}
+                                    onClick={() => void handleConfirmDeleteMissingDoc(doc)}
+                                  >
+                                    {isDeleting ? "删除中…" : "确认写入墓碑并永久删除"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="sf-btn"
+                                    style={{ fontSize: 12 }}
+                                    disabled={isDeleting}
+                                    onClick={() => setConfirmDeleteDocId(null)}
+                                  >
+                                    取消
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="sf-btn"
+                                  style={{ fontSize: 12 }}
+                                  disabled={isRestoring || isDeleting}
+                                  onClick={() => setConfirmDeleteDocId(doc.docId)}
+                                >
+                                  确认永久删除（防复活）
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="sf-split">
           <aside
             className="sf-card"
             style={{
@@ -640,6 +901,7 @@ export function MemoryVaultPage(props: {
               请从左侧目录树中选择一篇知识库文档阅读。
             </div>
           )}
+          </div>
         </div>
       )}
 

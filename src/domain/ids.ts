@@ -97,6 +97,12 @@ export const ID_PREFIX = Object.freeze({
   vaultScan: "vsc",
   vaultBatch: "vbt",
   analysisBatch: "anb",
+  corpusVolume: "cvol",
+  corpusAccess: "cac",
+  ingestToken: "ctk",
+  relocation: "rel",
+  reconcileIssue: "ris",
+  tombstone: "tmb",
   trace: "trc",
 } as const);
 

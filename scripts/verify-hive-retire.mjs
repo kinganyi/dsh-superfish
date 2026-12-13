@@ -616,9 +616,9 @@ await test("T2. K0 shared-memory-context switch (off=0 reg, bot-only=520/0 warn)
   }
 });
 
-// ── T3: All 18 superfish_* native tools real host validation & zero approve/reject exposure ──
-await test("T3. All 18 superfish_* native tools pass real DSH assertToolDefinition/JsonSchema & zero approve/reject exposure", async () => {
-  const dir = makeTempDir("t3-tools-18");
+// ── T3: All 20 superfish_* native tools real host validation & zero approve/reject exposure ──
+await test("T3. All 20 superfish_* native tools pass real DSH assertToolDefinition/JsonSchema & zero approve/reject exposure", async () => {
+  const dir = makeTempDir("t3-tools-20");
   const host = createMockHost({ validateToolsWithRealHost: true });
   const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
   try {
@@ -631,7 +631,7 @@ await test("T3. All 18 superfish_* native tools pass real DSH assertToolDefiniti
       outbox: handle.outbox,
     });
 
-    const expected18 = [
+    const expected20 = [
       "superfish_patrol_project",
       "superfish_bind_project_root",
       "superfish_answer_question",
@@ -650,13 +650,15 @@ await test("T3. All 18 superfish_* native tools pass real DSH assertToolDefiniti
       "superfish_session_list",
       "superfish_session_status",
       "superfish_notify",
+      "superfish_ingest_corpus_turn",
+      "superfish_search_corpus",
     ].sort();
 
     const actualNames = defs.map((d) => d.name).sort();
-    assert.equal(defs.length, 18, `Expected exactly 18 tools, got ${defs.length}: ${actualNames.join(", ")}`);
-    assert.deepEqual(actualNames, expected18);
+    assert.equal(defs.length, 20, `Expected exactly 20 tools, got ${defs.length}: ${actualNames.join(", ")}`);
+    assert.deepEqual(actualNames, expected20);
     assert.equal(handle.toolRegistrationErrors.length, 0);
-    assert.equal(host.registeredTools.size, 18);
+    assert.equal(host.registeredTools.size, 20);
 
     for (const def of defs) {
       assert.equal(/(approve|reject)/i.test(def.name), false, `Tool must not expose approve/reject: ${def.name}`);

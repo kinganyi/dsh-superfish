@@ -20,8 +20,29 @@ import type {
   PolicyView,
 } from "../domain/executors-policy.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
-import { backupSqlite, type SqlDatabase } from "./sqlite-engine.ts";
+import { backupSqlite, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
 import { atomicWriteFile } from "./versioned-file-store.ts";
+
+export interface BackupCorpusVolumeSummary {
+  readonly volumeId: string;
+  readonly fileName: string;
+  readonly sha256: string;
+  readonly status: string;
+}
+
+export interface RunOnlineBackupOptions {
+  readonly includeCorpus?: boolean;
+  readonly corpusDbPath?: string;
+  readonly corpusVolumesSummary?: readonly BackupCorpusVolumeSummary[];
+}
+
+export interface TieredBackupManifestView extends BackupManifestView {
+  readonly mode?: "fast" | "full";
+  readonly includeCorpus?: boolean;
+  readonly skippedDatabases?: readonly string[];
+  readonly corpusDbPath?: string | null;
+  readonly corpusVolumesSummary?: readonly BackupCorpusVolumeSummary[];
+}
 
 function parseJsonSafe<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== "string" || raw.length === 0) return fallback;
@@ -395,9 +416,26 @@ export class M5ExecutorsPolicyStore {
     return this.listDeciders().find((d) => d.deciderId === id)!;
   }
 
-  // ── 3-DB Online Hot Backup (`sqlite.backup`) ──────────────────────────────
+  // ── Tiered Online Hot Backup (`sqlite.backup`) ────────────────────────────
 
-  async runOnlineBackup(): Promise<BackupManifestView> {
+  private readCorpusVolumesSummary(db: SqlDatabase): readonly BackupCorpusVolumeSummary[] {
+    try {
+      const rows = db
+        .prepare("SELECT volume_id, file_name, sha256, status FROM corpus_volumes ORDER BY sealed_at DESC")
+        .all();
+      return rows.map((r) => ({
+        volumeId: String(r.volume_id),
+        fileName: String(r.file_name),
+        sha256: String(r.sha256 ?? ""),
+        status: String(r.status ?? "sealed"),
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  async runOnlineBackup(options?: RunOnlineBackupOptions): Promise<TieredBackupManifestView> {
+    const includeCorpus = options?.includeCorpus !== false;
     const now = nowIso();
     const stamp = now.replace(/[:.]/g, "-").replace("T", "_").replace("Z", "");
     const backupId = `bkp_${stamp}`;
@@ -405,35 +443,82 @@ export class M5ExecutorsPolicyStore {
     const backupDir = join(backupsRoot, backupId);
     mkdirSync(backupDir, { recursive: true });
 
-    const targets: ReadonlyArray<{ readonly name: BackupEntryView["name"]; readonly db: SqlDatabase }> = [
+    const targets: Array<{ readonly name: BackupEntryView["name"]; readonly db: SqlDatabase }> = [
       { name: "control.sqlite", db: this.controlDb },
       { name: "memory.sqlite", db: this.memoryDb },
-      { name: "corpus.sqlite", db: this.corpusDb },
     ];
 
-    const files: BackupEntryView[] = [];
-    for (const t of targets) {
-      const dest = join(backupDir, t.name);
-      await backupSqlite(t.db, dest);
-      const st = statSync(dest);
-      files.push({
-        name: t.name,
-        sizeBytes: st.size,
-        sha256: await sha256File(dest),
-      });
-    }
+    const customCorpusPath =
+      typeof options?.corpusDbPath === "string" && options.corpusDbPath.trim().length > 0
+        ? options.corpusDbPath.trim()
+        : null;
 
-    const manifest: BackupManifestView = {
-      backupId,
-      backupDir,
-      createdAt: now,
-      files,
-    };
-    atomicWriteFile(join(backupDir, "backup-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
-    return manifest;
+    const needCorpusHandle = includeCorpus || options?.corpusVolumesSummary === undefined;
+    const tempCorpusDb: SqlDatabase | null =
+      needCorpusHandle && customCorpusPath && existsSync(customCorpusPath)
+        ? openSqlite(customCorpusPath, { readOnly: true })
+        : null;
+    try {
+      const effectiveCorpusDb = tempCorpusDb ?? this.corpusDb;
+
+      if (includeCorpus) {
+        targets.push({ name: "corpus.sqlite", db: effectiveCorpusDb });
+      }
+
+      const files: BackupEntryView[] = [];
+      for (const t of targets) {
+        const dest = join(backupDir, t.name);
+        await backupSqlite(t.db, dest);
+        const st = statSync(dest);
+        files.push({
+          name: t.name,
+          sizeBytes: st.size,
+          sha256: await sha256File(dest),
+        });
+      }
+
+      const corpusVolumesSummary: readonly BackupCorpusVolumeSummary[] =
+        options?.corpusVolumesSummary !== undefined
+          ? options.corpusVolumesSummary.map((v) => ({
+              volumeId: v.volumeId,
+              fileName: v.fileName,
+              sha256: v.sha256,
+              status: v.status,
+            }))
+          : this.readCorpusVolumesSummary(effectiveCorpusDb);
+
+      const skippedDatabases: readonly string[] = includeCorpus ? [] : ["corpus.sqlite"];
+
+      const manifest: TieredBackupManifestView = {
+        backupId,
+        backupDir,
+        createdAt: now,
+        mode: includeCorpus ? "full" : "fast",
+        includeCorpus,
+        files,
+        skippedDatabases,
+        ...(customCorpusPath ? { corpusDbPath: customCorpusPath } : {}),
+        corpusVolumesSummary,
+      };
+      atomicWriteFile(join(backupDir, "backup-manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+      return manifest;
+    } finally {
+      if (tempCorpusDb) {
+        try {
+          tempCorpusDb.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
 
-  listBackups(): readonly BackupManifestView[] {
+  /** Alias for `runOnlineBackup` with identical tiered options & manifest semantics. */
+  runHotBackup(options?: RunOnlineBackupOptions): Promise<TieredBackupManifestView> {
+    return this.runOnlineBackup(options);
+  }
+
+  listBackups(): readonly TieredBackupManifestView[] {
     const backupsRoot = join(this.dataDir, "backups");
     if (!existsSync(backupsRoot)) return [];
     const entries = readdirSync(backupsRoot, { withFileTypes: true })
@@ -442,12 +527,12 @@ export class M5ExecutorsPolicyStore {
       .sort()
       .reverse();
 
-    const manifests: BackupManifestView[] = [];
+    const manifests: TieredBackupManifestView[] = [];
     for (const name of entries.slice(0, 20)) {
       const mPath = join(backupsRoot, name, "backup-manifest.json");
       if (!existsSync(mPath)) continue;
       try {
-        manifests.push(JSON.parse(readFileSync(mPath, "utf8")) as BackupManifestView);
+        manifests.push(JSON.parse(readFileSync(mPath, "utf8")) as TieredBackupManifestView);
       } catch {
         // skip unreadable manifest
       }

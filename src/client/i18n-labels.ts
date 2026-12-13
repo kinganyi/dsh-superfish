@@ -120,6 +120,13 @@ export const CAPABILITY_ZH: Readonly<Record<string, string>> = {
   "memory.forget": "永久遗忘记忆（需人工审批）",
   "vault.ingest": "批量录入个人知识库",
   "vault.rollback": "整批回滚知识库导入",
+  "vault.doc.restore": "从快照还原缺失知识库文档",
+  "vault.doc.confirm_delete": "确认永久删除缺失知识库文档",
+  "vault.root.rebind": "重绑知识库根目录",
+  "corpus.tiering.update": "调整语料分层与容量策略",
+  "corpus.token.create": "签发外部语料收录令牌",
+  "corpus.token.revoke": "吊销外部语料收录令牌",
+  "storage.relocate.start": "启动托管存储整体迁移",
   "policy.create": "新增安全授权策略",
   "policy.revoke": "吊销安全授权策略",
   "budget.update": "调整后台并发上限",
@@ -405,4 +412,150 @@ export function labelAuditReason(reason: string): string {
     if (m) return `${POLICY_LAYER_ZH[m[1]!] ?? m[1]}：${m[2]}`;
   }
   return trimmed;
+}
+
+// ── v2.5 Corpus v3 & Managed Storage Chinese Semantic Labels ─────────────────
+
+export const CORPUS_ADAPTER_ZH: Readonly<Record<string, string>> = {
+  dsh: "DSH 本机宿主",
+  workbuddy: "WorkBuddy 对话宿主",
+  antigravity: "Antigravity 智能体宿主",
+  zcode: "ZCode 编程宿主",
+  codex: "Codex CLI 执行器",
+  claude: "Claude Code 执行器",
+  cli_executor: "通用 CLI 执行器",
+  protocol_bot: "协议接入 Bot",
+  im_channel: "IM 渠道桥接",
+};
+
+export const CORPUS_CHANNEL_KIND_ZH: Readonly<Record<string, string>> = {
+  host_native: "本地宿主",
+  cli_executor: "外部 CLI 执行器",
+  protocol_bot: "协议接入 Bot",
+  im_channel: "IM 渠道桥接",
+};
+
+export const CORPUS_ADAPTER_STATE_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "ok" | "accent" | "warn" | "danger" | "neutral" }>
+> = {
+  watching: { label: "实时监听中", tone: "ok" },
+  backfilling: { label: "断层补采中", tone: "accent" },
+  idle: { label: "空闲待命", tone: "neutral" },
+  unavailable: { label: "未探测到目录", tone: "warn" },
+  error: { label: "采集异常", tone: "danger" },
+};
+
+export const CORPUS_VOLUME_STATUS_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "ok" | "accent" | "warn" | "danger" | "neutral" }>
+> = {
+  active: { label: "活跃热库", tone: "accent" },
+  sealed: { label: "已封卷", tone: "ok" },
+  missing: { label: "磁盘缺失", tone: "warn" },
+  corrupted: { label: "校验异常", tone: "danger" },
+};
+
+export const CORPUS_PRIVACY_TIER_ZH: Readonly<Record<string, string>> = {
+  owner_private: "仅所有者私密",
+  project_shared: "项目内共享",
+  external_shared: "外部协作共享",
+};
+
+export const CORPUS_ROLE_ZH: Readonly<Record<string, string>> = {
+  user: "用户",
+  assistant: "助手",
+  system: "系统",
+  tool: "工具摘要",
+};
+
+export const CORPUS_ACCESS_ACTION_ZH: Readonly<Record<string, string>> = {
+  search: "检索语料",
+  read: "读取正文",
+  triage_pull: "一阶粗筛拉取",
+  distill_pull: "二阶深炼拉取",
+  inject: "语料写入 / 上下文注入",
+  provenance: "两跳血缘溯源",
+  export: "语料导出",
+};
+
+export const RELOCATION_PHASE_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "ok" | "accent" | "warn" | "danger" | "neutral" }>
+> = {
+  idle: { label: "空闲待命", tone: "neutral" },
+  preflight: { label: "空间与路径预检", tone: "accent" },
+  quiescing: { label: "静默刷盘让锁", tone: "accent" },
+  copying: { label: "流式复制数据", tone: "accent" },
+  verifying: { label: "SHA-256 逐字节校验", tone: "accent" },
+  switching: { label: "原子切换托管路径", tone: "accent" },
+  cleanup: { label: "清理旧路径文件", tone: "accent" },
+  done: { label: "迁移完成", tone: "ok" },
+  failed: { label: "迁移失败（已安全回滚）", tone: "danger" },
+  aborted: { label: "已中止", tone: "warn" },
+};
+
+export const DISK_RECONCILE_ISSUE_ZH: Readonly<
+  Record<string, { readonly title: string; readonly hint: string; readonly tone: "warn" | "danger" | "neutral" }>
+> = {
+  vault_file_missing: {
+    title: "知识库文档在磁盘消失",
+    hint: "已自动从全文索引移出；库内保留历史版本快照，可一键还原或确认永久删除防复活。",
+    tone: "warn",
+  },
+  vault_root_missing: {
+    title: "知识库根目录在磁盘消失",
+    hint: "整目录可能被移动、改名或卸除，可前往重绑新的目录路径，已入库快照不受损。",
+    tone: "danger",
+  },
+  corpus_hot_missing: {
+    title: "L1 热语料库文件缺失",
+    hint: "当前托管路径下未找到 corpus.sqlite，可从历史备份恢复或触发断层补采重建。",
+    tone: "danger",
+  },
+  corpus_volume_missing: {
+    title: "L2 只读冷分卷文件缺失",
+    hint: "该历史冷分卷已自动降级跳过，不影响热库检索与其他分卷，放回文件后对账即恢复。",
+    tone: "warn",
+  },
+  corpus_source_deleted: {
+    title: "外部宿主源日志文件已移除",
+    hint: "已入库的历史语料全文 100% 安全保留在 SuperFish 语料库中，仅标记源端已清理。",
+    tone: "neutral",
+  },
+  corpus_blob_missing: {
+    title: "语料外部大对象文件缺失",
+    hint: "关联正文快照仍保留摘要记录，建议核对磁盘目录或从备份补齐。",
+    tone: "warn",
+  },
+};
+
+export function labelCorpusAdapter(adapterId: string): string {
+  return CORPUS_ADAPTER_ZH[adapterId] ?? adapterId;
+}
+
+export function labelCorpusChannelKind(kind: string): string {
+  return CORPUS_CHANNEL_KIND_ZH[kind] ?? kind;
+}
+
+export function labelCorpusAccessAction(action: string): string {
+  return CORPUS_ACCESS_ACTION_ZH[action] ?? action;
+}
+
+export function labelRelocationPhase(phase: string): {
+  readonly label: string;
+  readonly tone: "ok" | "accent" | "warn" | "danger" | "neutral";
+} {
+  return RELOCATION_PHASE_META[phase] ?? { label: phase, tone: "neutral" };
+}
+
+export function labelDiskReconcileIssue(code: string): {
+  readonly title: string;
+  readonly hint: string;
+  readonly tone: "warn" | "danger" | "neutral";
+} {
+  return (
+    DISK_RECONCILE_ISSUE_ZH[code] ?? {
+      title: code,
+      hint: "请根据详情核对托管目录状态。",
+      tone: "warn",
+    }
+  );
 }

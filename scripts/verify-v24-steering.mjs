@@ -352,6 +352,12 @@ function createMockHost(opts = {}) {
     currentSelection: () => null,
   };
 
+  const sessionPersistence = {};
+  const sessionQuery = {};
+  const connector = {
+    on: () => () => {},
+  };
+
   const serviceMap = {
     agents,
     tools,
@@ -361,6 +367,9 @@ function createMockHost(opts = {}) {
     actionCards,
     llm,
     agentDefaultModel,
+    sessionPersistence,
+    sessionQuery,
+    connector,
     workspaceRegistry,
     get sessionController() {
       return state.sessionControllerEnabled ? sessionController : undefined;
@@ -611,12 +620,12 @@ await test("T1. Control v4 Schema, CHECK/partial UNIQUE constraints & sf_meta v2
   try {
     const mig = st.getMigrationHealth();
     assert.equal(mig.control.ok, true);
-    assert.equal(mig.control.version, 4, "Control DB must be migrated to v4");
+    assert.ok(mig.control.version >= 4, `Control DB must be migrated to >= v4, got ${mig.control.version}`);
 
     const edition = st.controlDb
       .prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'")
       .get();
-    assert.equal(edition?.value, "v2.4-unified");
+    assert.match(String(edition?.value ?? ""), /^v2\.(?:4|5)-unified$/);
 
     // Verify sf_project_memberships & sf_goal_proposals exist
     const tables = st.controlDb
@@ -781,7 +790,7 @@ await test("T2. Isolated prod control.sqlite v3->v4 lossless migration & SuperFi
     st = SqliteStorage.open({ dataDir: copyDir });
     const mig = st.getMigrationHealth();
     assert.equal(mig.control.ok, true);
-    assert.equal(mig.control.version, 4, "Migrated prod copy must reach Control DB v4");
+    assert.ok(mig.control.version >= 4, `Migrated prod copy must reach Control DB >= v4, got ${mig.control.version}`);
 
     const fk = st.controlDb.prepare("PRAGMA foreign_key_check").all();
     assert.equal(fk.length, 0, `foreign_key_check must be empty: ${JSON.stringify(fk.slice(0, 5))}`);
@@ -794,7 +803,7 @@ await test("T2. Isolated prod control.sqlite v3->v4 lossless migration & SuperFi
     assert.equal(chain.verified, chain.total);
 
     const edition = st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get();
-    assert.equal(edition?.value, "v2.4-unified");
+    assert.match(String(edition?.value ?? ""), /^v2\.(?:4|5)-unified$/);
 
     // Verify `SuperFish自进化` PM auto-backfilled into `sf_project_memberships`
     const sfProj = st.controlDb
