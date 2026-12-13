@@ -181,7 +181,7 @@ async function main() {
       const health = engine.getHealth();
       assert.equal(health.ok, true);
       assert.equal(health.data.databases.control.version, 3);
-      assert.equal(health.data.databases.memory.version, 2);
+      assert.equal(health.data.databases.memory.version, 3);
 
       const pmBot = engine.createBot({ name: "超级项目经理", whenText: "统筹总目标" }, "owner").data;
       const leaderA = engine.createBot({ name: "内容线负责人", whenText: "推进漫剧内容" }, "owner").data;
@@ -617,7 +617,7 @@ async function main() {
       assert.equal(decideRes.status, 200);
       assert.equal(engine.getEvolutionInbox().data.highRiskApprovals.some((a) => a.approvalId === outApr.approvalId), false);
 
-      // 4d: Function maturity stats + Unmount strongest negative feedback signal
+      // 4d: Function maturity stats + Unmount is a normal operation (NO negative feedback or auto-case)
       const fnCreated = engine.createFunction({
         slug: "storyboard-qc",
         name: "分镜质检",
@@ -629,16 +629,20 @@ async function main() {
       engine.recordFunctionOutcome(fnCreated.functionId, true, "首集通过", "owner");
       const unmountRes = engine.unmountBotFunction(execBot.botId, fnCreated.functionId, "owner");
       assert.equal(unmountRes.ok, true);
-      assert.ok(unmountRes.data.signalId, "Unmount must record strongest negative signal on HumanSignalBus!");
+      assert.equal(unmountRes.data.signalId, null, "Unmount must NOT emit a negative feedback signal");
       const fnBrief = engine.listFunctions().data.find((f) => f.functionId === fnCreated.functionId);
       assert.equal(fnBrief.totalMountedEver, 1);
       assert.equal(fnBrief.unmountCount, 1);
       assert.equal(fnBrief.executionCount, 1);
       assert.equal(fnBrief.successCount, 1);
-      const unmountSig = memDb
-        .prepare("SELECT target_kind, target_id FROM mem_outcome_signals WHERE signal_id = ?")
-        .get(unmountRes.data.signalId);
-      assert.equal(String(unmountSig.target_kind), "bot_function_unmount");
+      const unmountSigCount = Number(
+        memDb
+          .prepare("SELECT count(*) AS n FROM mem_outcome_signals WHERE target_kind = 'bot_function_unmount'")
+          .get()?.n ?? 0,
+      );
+      assert.equal(unmountSigCount, 0, "Unmount must NOT write bot_function_unmount rows to mem_outcome_signals");
+      const fnDetailAfterUnmount = engine.getFunctionDetail(fnCreated.functionId).data;
+      assert.equal(fnDetailAfterUnmount.cases.length, 0, "Unmount must NOT auto-create negative cases in sf_function_cases");
 
       // 4e: Controlled DECIDER_KINDS validation
       const badDec = engine.upsertDecider(

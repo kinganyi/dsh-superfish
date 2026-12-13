@@ -17,6 +17,8 @@ import type {
   FunctionStepDraft,
 } from "./bots-functions.ts";
 import type {
+  DeleteProjectImpact,
+  DeleteProjectResult,
   DocRecordView,
   PresenceView,
   ProjectDetailView,
@@ -33,7 +35,10 @@ import type {
   SessionView,
   StreamView,
   TimelineLinkView,
+  UpdateProjectInput,
 } from "./projects.ts";
+
+export type { DeleteProjectImpact, DeleteProjectResult, UpdateProjectInput };
 import type {
   AiBudgetView,
   AuditRowView,
@@ -47,6 +52,7 @@ import type {
   PolicyView,
 } from "./executors-policy.ts";
 import type {
+  AnalysisBatchProgressPatch,
   AnalysisBatchView,
   AnalysisOverviewView,
   DecisionProposalView,
@@ -68,6 +74,7 @@ import type {
   VaultDocSummaryView,
   VaultImportBatchView,
 } from "./vault-push.ts";
+import type { InjectContextMode, MemoryScopeKind } from "./memory-scope.ts";
 import type { TimelineMeasure } from "./timeline.ts";
 import type { DbMigrationHealth, OverviewSummary } from "./types.ts";
 
@@ -152,6 +159,8 @@ export interface StoragePort {
   listProjects(): readonly ProjectSummaryView[];
   getProjectDetail(projectKey: string): ProjectDetailView | null;
   createProject(input: CreateProjectInput): ProjectSummaryView;
+  updateProject(projectKey: string, patch: UpdateProjectInput): ProjectSummaryView | null;
+  deleteProject(projectKey: string): DeleteProjectResult | null;
   bindProjectRoot(projectKey: string, rootPath: string | null): ProjectSummaryView | null;
   listProjectRoots(projectId: string): readonly ProjectRootView[];
   addProjectRoot(params: {
@@ -232,7 +241,9 @@ export interface StoragePort {
   getSessionByHostId(host: string, hostSessionId: string): SessionView | null;
   getHostSessionIdByUid(sessionUid: string): string | null;
   listSessions(filter?: { readonly projectId?: string | null; readonly unassignedOnly?: boolean }): readonly SessionView[];
+  listSessionsByBot(botId: string): readonly SessionView[];
   claimSessionToProject(sessionUid: string, projectId: string, streamId?: string | null): SessionView | null;
+  unclaimSessionFromProject(sessionUid: string): SessionView | null;
   switchSessionBot(sessionUid: string, botId: string): SessionView | null;
   upsertTimelineLink(params: {
     readonly dshSessionId: string;
@@ -342,7 +353,7 @@ export interface StoragePort {
 
   // ── M3: Search, 2-Hop Provenance, Memory Privacy, Vault Batch & Push ────
   writeMemory(input: {
-    readonly scopeKind: "project" | "role" | "bot" | "session";
+    readonly scopeKind: MemoryScopeKind;
     readonly scopeId: string;
     readonly kind: MemoryEntryView["kind"];
     readonly title: string;
@@ -364,6 +375,7 @@ export interface StoragePort {
     readonly aiVisibleOnly?: boolean;
     readonly limit?: number;
   }): readonly MemoryEntryView[];
+  listBotSharedMemories(botId: string, limit?: number): readonly MemoryEntryView[];
   setMemoryAiVisible(entryId: string, aiVisible: boolean): MemoryEntryView | null;
 
   searchFederated(params: {
@@ -402,6 +414,7 @@ export interface StoragePort {
     readonly sessionUid?: string | null;
     readonly query?: string;
     readonly maxMemories?: number;
+    readonly mode?: InjectContextMode;
   }): InjectContextBundle | null;
   evaluatePushCandidates(params: {
     readonly sessionUid?: string;
@@ -572,6 +585,14 @@ export interface StoragePort {
         readonly proposalsCreated: number;
       }
     | { readonly ok: false; readonly code: string; readonly message: string };
+  updateAnalysisBatchProgress(batchId: string, patch: AnalysisBatchProgressPatch): AnalysisBatchView | null;
+  failAnalysisBatch(
+    batchId: string,
+    errorMessage: string,
+    processedCount?: number,
+    phase?: "failed" | "aborted",
+  ): AnalysisBatchView | null;
+  reapStaleAnalysisBatches(activeBatchIds: ReadonlySet<string>, staleMs?: number): number;
 
   // ── M5: External Executors, 6-Layer Policies, Audits, Budgets & Hot Backup ─
   listExecutors(): readonly ExecutorView[];

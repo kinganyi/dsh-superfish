@@ -20,6 +20,7 @@ import {
   type DshAgentsRuntimeLike,
   type DshLlmRuntimeLike,
 } from "../app/ai-task-worker.ts";
+import { AnalysisRunner } from "../app/analysis-runner.ts";
 import { EffectsOutbox } from "../app/effects-outbox.ts";
 import { SessionRuntime } from "../app/session-runtime.ts";
 import {
@@ -36,6 +37,10 @@ import { installAgentScopeGuards } from "./agent-scope-guard.ts";
 import { ExternalExecutorRunner } from "./external-executor-runner.ts";
 import { installL1ActionCards } from "./l1-action-cards.ts";
 import { installQuestionWaterfall, type QuestionRouterController } from "./question-waterfall.ts";
+import {
+  installSharedMemoryContext,
+  type SharedMemoryInjectionMode,
+} from "./shared-memory-context.ts";
 import { installSuperfishSkillsProvider } from "./skills-provider.ts";
 import { installSteeringTools } from "./steering-tools.ts";
 import { safeService, type HostContextLike } from "./host-ctx.ts";
@@ -80,8 +85,23 @@ export {
 export { parseFunctionPackage, serializeFunctionPackage, renderFunctionAsSkillMarkdown, planDynamicDelegation } from "../domain/bots-functions.ts";
 export { tokenize, ftsTerms, tokensColumn, buildMatchPlan, passesCoverageFilter } from "../domain/search-provenance.ts";
 export { parseVaultMarkdown, buildKvCacheSafePrompt } from "../domain/vault-push.ts";
+export {
+  resolveMemoryScope,
+  type InjectContextMode,
+  type MemoryScopeKind,
+  type ResolveMemoryScopeInput,
+  type ResolveMemoryScopeResult,
+} from "../domain/memory-scope.ts";
+export {
+  installSharedMemoryContext,
+  SHARED_MEMORY_CONTEXT_NAME,
+  SHARED_MEMORY_CONTEXT_ORDER,
+  type SharedMemoryInjectionMode,
+  type InstallSharedMemoryContextOptions,
+} from "./shared-memory-context.ts";
 export { runBackgroundPreflight, buildHumanStoryCard, distillEditPreference, parseJudgeVerdict } from "../domain/decision-evolution.ts";
 export { AiTaskWorker } from "../app/ai-task-worker.ts";
+export { AnalysisRunner } from "../app/analysis-runner.ts";
 export { installL1ActionCards, SUPERFISH_DECISION_ACTION } from "./l1-action-cards.ts";
 export { installQuestionWaterfall, QuestionRouterController } from "./question-waterfall.ts";
 export { installSteeringTools, buildSteeringToolDefinitions, resolveTrustedToolActor } from "./steering-tools.ts";
@@ -118,6 +138,8 @@ export interface SuperfishPluginConfig {
   readonly sessionBatchDelayMs?: number;
   readonly pendingQuestionTimeoutMs?: number;
   readonly allowUnauthenticatedLocalOwner?: boolean;
+  readonly sharedMemoryInjection?: SharedMemoryInjectionMode;
+  readonly sharedMemoryMaxItems?: number;
 }
 
 export interface SuperfishRuntimeHandle {
@@ -126,11 +148,111 @@ export interface SuperfishRuntimeHandle {
   readonly outbox: EffectsOutbox;
   readonly sessionRuntime: SessionRuntime;
   readonly aiWorker: AiTaskWorker;
+  readonly analysisRunner: AnalysisRunner;
   readonly executorRunner: ExternalExecutorRunner;
   readonly questionRouter: QuestionRouterController;
   readonly panelHandler: PanelRequestHandler;
   readonly toolRegistrationErrors: readonly string[];
   dispose(): void;
+}
+
+export interface DshSessionListItemLike {
+  readonly sessionId?: string;
+  readonly cwd?: string;
+  readonly blank?: boolean;
+  readonly origin?: string;
+  readonly running?: boolean;
+  readonly projections?: {
+    readonly values?: {
+      readonly title?: string | null;
+    };
+  };
+}
+
+export interface DshSessionControllerLike {
+  list?(
+    filter?: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<{ readonly items?: readonly DshSessionListItemLike[] } | readonly DshSessionListItemLike[]>;
+}
+
+export interface DshWorkspaceRegistryLike {
+  readonly archivedSessionIds?: readonly string[];
+}
+
+export interface SyncHostSessionsResult {
+  readonly synced: number;
+  readonly skippedArchived: number;
+  readonly skippedSubagentOrBlank: number;
+}
+
+/**
+ * Synchronizes existing unarchived normal DSH primary sessions into SuperFish (read-only on DSH,
+ * never wakes agents). Excludes blank, subagent, side, and archived sessions to match the DSH sidebar.
+ */
+export async function syncExistingHostSessions(
+  ctx: HostContextLike,
+  engine: Pick<EngineForRuntime, "upsertSession">,
+  signal?: AbortSignal,
+): Promise<SyncHostSessionsResult> {
+  const sessionController = safeService<DshSessionControllerLike>(ctx, "sessionController");
+  if (!sessionController || typeof sessionController.list !== "function") {
+    return { synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0 };
+  }
+  const workspaceRegistry = safeService<DshWorkspaceRegistryLike>(ctx, "workspaceRegistry");
+  const archivedSet = new Set(
+    Array.isArray(workspaceRegistry?.archivedSessionIds)
+      ? workspaceRegistry.archivedSessionIds.map((id) => String(id))
+      : [],
+  );
+
+  let rawRes: { readonly items?: readonly DshSessionListItemLike[] } | readonly DshSessionListItemLike[];
+  try {
+    rawRes = await sessionController.list({}, signal);
+  } catch {
+    return { synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0 };
+  }
+  if (signal?.aborted) {
+    return { synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0 };
+  }
+
+  const items: readonly DshSessionListItemLike[] = Array.isArray(rawRes)
+    ? rawRes
+    : rawRes && typeof rawRes === "object" && "items" in rawRes && Array.isArray(rawRes.items)
+      ? rawRes.items
+      : [];
+
+  let synced = 0;
+  let skippedArchived = 0;
+  let skippedSubagentOrBlank = 0;
+
+  for (const item of items) {
+    if (signal?.aborted) break;
+    if (!item || typeof item !== "object") continue;
+    const sid = typeof item.sessionId === "string" ? item.sessionId.trim() : "";
+    if (!sid) continue;
+    if (item.blank === true || item.origin === "subagent" || item.origin === "side") {
+      skippedSubagentOrBlank += 1;
+      continue;
+    }
+    if (archivedSet.has(sid)) {
+      skippedArchived += 1;
+      continue;
+    }
+    const rawTitle = item.projections?.values?.title;
+    const title = typeof rawTitle === "string" && rawTitle.trim().length > 0 ? rawTitle.trim() : undefined;
+    const cwd = typeof item.cwd === "string" && item.cwd.trim().length > 0 ? item.cwd.trim() : undefined;
+    const res = engine.upsertSession({
+      host: "dsh",
+      sessionId: sid,
+      cwd,
+      title,
+      status: item.running ? "active" : "idle",
+    });
+    if (res.ok) synced += 1;
+  }
+
+  return { synced, skippedArchived, skippedSubagentOrBlank };
 }
 
 /**
@@ -300,7 +422,31 @@ function bootRuntime(
     outbox,
   });
 
+  const analysisRunner = new AnalysisRunner({
+    engine: workerEngine,
+    llm: dynamicLlm,
+    agents: agentsSvc,
+    agentDefaultModel: dynamicDefaultModel,
+    outbox,
+  });
+  // Reap any orphaned `running` batches left behind by a prior host exit
+  analysisRunner.reapStaleRunningBatches();
+
   const executorRunner = new ExternalExecutorRunner(panelEngine);
+  let liveSessionController: DshSessionControllerLike | null = safeService<DshSessionControllerLike>(ctx, "sessionController");
+  let liveWorkspaceRegistry: DshWorkspaceRegistryLike | null = safeService<DshWorkspaceRegistryLike>(ctx, "workspaceRegistry");
+  const sessionSyncAbort = new AbortController();
+  const syncCtxProxy: HostContextLike = {
+    get(name: string): unknown {
+      if (name === "sessionController") return liveSessionController ?? safeService(ctx, "sessionController");
+      if (name === "workspaceRegistry") return liveWorkspaceRegistry ?? safeService(ctx, "workspaceRegistry");
+      return safeService(ctx, name);
+    },
+  };
+  const syncHostSessions = (): Promise<SyncHostSessionsResult> =>
+    disposed
+      ? Promise.resolve({ synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0 })
+      : syncExistingHostSessions(syncCtxProxy, runtimeEngine, sessionSyncAbort.signal);
 
   const disposeSessionRuntime = sessionRuntime.attach(ctx);
   const disposeAgentGuards = installAgentScopeGuards({ ctx, engine: runtimeEngine });
@@ -313,6 +459,13 @@ function bootRuntime(
     ctx,
     engine: toolsEngineProxy,
     questionRouter,
+  });
+  const disposeSharedMemoryContext = installSharedMemoryContext({
+    ctx,
+    engine: runtimeEngine,
+    mode: config.sharedMemoryInjection ?? "off",
+    maxMemories: config.sharedMemoryMaxItems,
+    logger: ctx.logger,
   });
 
   // Immediate wake-up on `schedule_ai_task` (e.g. `taste_distill` queued by edit-adopt)
@@ -328,6 +481,10 @@ function bootRuntime(
     ctx,
     outbox,
     triggerWorkerTick: () => aiWorker.tick(),
+    analysisRunner,
+    llm: dynamicLlm,
+    agentDefaultModel: dynamicDefaultModel,
+    syncHostSessions,
     executorRunner,
     questionRouter,
     allowUnauthenticatedLocalOwner,
@@ -384,19 +541,59 @@ function bootRuntime(
     },
     isDisposed,
   );
+  const disposeWorkspaceRegistryMount = mountOptionalService(
+    ctx,
+    "workspaceRegistry",
+    (subCtx) => {
+      liveWorkspaceRegistry = safeService<DshWorkspaceRegistryLike>(subCtx, "workspaceRegistry");
+      return () => {
+        liveWorkspaceRegistry = null;
+      };
+    },
+    isDisposed,
+  );
+  const disposeSessionControllerMount = mountOptionalService(
+    ctx,
+    "sessionController",
+    (subCtx) => {
+      liveSessionController = safeService<DshSessionControllerLike>(subCtx, "sessionController");
+      const mountCtrl = new AbortController();
+      void syncExistingHostSessions(
+        {
+          get(name: string): unknown {
+            if (name === "sessionController") return liveSessionController ?? safeService(subCtx, "sessionController");
+            if (name === "workspaceRegistry") return liveWorkspaceRegistry ?? safeService(ctx, "workspaceRegistry");
+            return safeService(subCtx, name);
+          },
+        },
+        runtimeEngine,
+        mountCtrl.signal,
+      ).catch(() => {});
+      return () => {
+        mountCtrl.abort();
+        liveSessionController = null;
+      };
+    },
+    isDisposed,
+  );
 
   const dispose = (): void => {
     if (disposed) return;
     disposed = true;
+    try { sessionSyncAbort.abort(); } catch { /* ignore */ }
     try { disposeRoutes(); } catch { /* ignore */ }
     try { disposeScheduleAiTask(); } catch { /* ignore */ }
+    try { disposeSessionControllerMount(); } catch { /* ignore */ }
+    try { disposeWorkspaceRegistryMount(); } catch { /* ignore */ }
     try { disposeLlmMount(); } catch { /* ignore */ }
     try { disposeDefaultModel(); } catch { /* ignore */ }
+    try { analysisRunner.dispose(); } catch { /* ignore */ }
     try { aiWorker.dispose(); } catch { /* ignore */ }
     try { disposeSteeringTools(); } catch { /* ignore */ }
     try { questionRouter.dispose(); } catch { /* ignore */ }
     try { disposeActionCards(); } catch { /* ignore */ }
     try { disposeSkills(); } catch { /* ignore */ }
+    try { disposeSharedMemoryContext(); } catch { /* ignore */ }
     try { disposeAgentGuards(); } catch { /* ignore */ }
     try { disposeSessionRuntime(); } catch { /* ignore */ }
     try { outbox.clear(); } catch { /* ignore */ }
@@ -415,6 +612,7 @@ function bootRuntime(
     outbox,
     sessionRuntime,
     aiWorker,
+    analysisRunner,
     executorRunner,
     questionRouter,
     panelHandler,

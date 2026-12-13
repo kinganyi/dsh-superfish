@@ -177,6 +177,19 @@ export interface ProjectSummaryDto {
   readonly updatedAt: string;
 }
 
+export interface DeleteProjectResultDto {
+  readonly projectId: string;
+  readonly key: string;
+  readonly name: string;
+  readonly detachedSessions: number;
+  readonly removedStreams: number;
+  readonly detachedDocs: number;
+  readonly removedRoots: number;
+  readonly removedKeyResults: number;
+  readonly archivedRooms: number;
+  readonly detachedTickets: number;
+}
+
 export interface StreamDto {
   readonly streamId: string;
   readonly projectId: string;
@@ -478,9 +491,12 @@ export interface MemoryEntryDto {
   readonly title: string;
   readonly body: string;
   readonly tags: readonly string[];
+  readonly sourceRefs?: readonly unknown[];
   readonly aiVisible: boolean;
   readonly status: string;
   readonly confidence: number;
+  readonly createdByKind?: string;
+  readonly createdById?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly accessCount: number;
@@ -661,8 +677,40 @@ export interface AnalysisBatchDto {
   readonly keptCount: number;
   readonly junkCount: number;
   readonly proposalsCreated: number;
+  readonly processedCount: number;
+  readonly phase: "queued" | "running_llm" | "reporting" | "done" | "failed" | "aborted";
+  readonly currentLabel: string;
+  readonly modelUsed: string;
+  readonly errorMessage: string | null;
+  readonly startedAt: string | null;
+  readonly finishedAt: string | null;
+  readonly classificationsSaved?: number;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export interface LlmModelCatalogItemDto {
+  readonly id: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly ref: string;
+}
+
+export interface LlmProviderCatalogDto {
+  readonly id: string;
+  readonly name: string;
+  readonly models: readonly LlmModelCatalogItemDto[];
+}
+
+export interface LlmModelsCatalogDto {
+  readonly defaultSelection: { readonly provider: string; readonly model: string } | null;
+  readonly providers: readonly LlmProviderCatalogDto[];
+}
+
+export interface SyncHostSessionsDto {
+  readonly synced: number;
+  readonly skippedArchived: number;
+  readonly skippedSubagentOrBlank: number;
 }
 
 export interface AnalysisOverviewDto {

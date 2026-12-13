@@ -31,6 +31,8 @@ export interface PreflightCheckSummary {
   readonly replayFailedTitles: readonly string[];
   readonly coldStart: boolean;
   readonly rateLimited?: boolean;
+  readonly snoozed?: boolean;
+  readonly snoozedAt?: string | null;
   readonly replayUnverifiedCount?: number;
   readonly replayNote?: string | null;
   readonly blockingReason: string | null;
@@ -82,6 +84,8 @@ export interface PendingApprovalCardView {
   readonly note: string;
 }
 
+export type AnalysisBatchPhase = "queued" | "running_llm" | "reporting" | "done" | "failed" | "aborted";
+
 export interface AnalysisBatchView {
   readonly batchId: string;
   readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
@@ -93,8 +97,43 @@ export interface AnalysisBatchView {
   readonly keptCount: number;
   readonly junkCount: number;
   readonly proposalsCreated: number;
+  readonly processedCount: number;
+  readonly phase: AnalysisBatchPhase;
+  readonly currentLabel: string;
+  readonly modelUsed: string;
+  readonly errorMessage: string | null;
+  readonly startedAt: string | null;
+  readonly finishedAt: string | null;
+  readonly classificationsSaved?: number;
   readonly createdAt: string;
   readonly updatedAt: string;
+}
+
+export interface AnalysisBatchProgressPatch {
+  readonly processedCount?: number;
+  readonly phase?: AnalysisBatchPhase;
+  readonly currentLabel?: string;
+  readonly modelUsed?: string;
+  readonly errorMessage?: string | null;
+  readonly startedAt?: string | null;
+  readonly finishedAt?: string | null;
+  readonly classifications?: ReadonlyArray<{
+    readonly docId: string;
+    readonly category: string;
+    readonly summary?: string;
+  }>;
+  readonly triageVerdicts?: ReadonlyArray<{
+    readonly segmentId: number;
+    readonly verdict: "high_value" | "junk" | "skip";
+    readonly reason?: string;
+    readonly botId?: string | null;
+  }>;
+  readonly proposals?: ReadonlyArray<{
+    readonly scopeId: string;
+    readonly kind: "rule" | "lesson" | "procedure" | "preference";
+    readonly title: string;
+    readonly body: string;
+  }>;
 }
 
 export interface AnalysisOverviewView {
@@ -306,6 +345,42 @@ const KIND_HUMAN_LABEL: Readonly<Record<string, string>> = {
   preference: "一条您的个人偏好",
 };
 
+const SCOPE_DISPLAY_ZH: Readonly<Record<string, string>> = {
+  general: "通用经验",
+  default: "通用经验",
+  global: "通用经验",
+  all: "通用经验",
+  "ai-manju": "AI 漫剧",
+  "ppt-master": "PPT 制作",
+  "super-agent-pm": "项目总控",
+  video: "视频创作",
+  work: "日常工作",
+  life: "个人生活",
+  code: "软件研发",
+  ops: "运营推进",
+};
+
+const LEGACY_SCOPE_QUOTE_RE = /「(general|default|global)」/gi;
+
+/**
+ * Maps raw scope identifiers (e.g. `general`, `ai-manju`, `code`) to natural Chinese display names.
+ */
+export function formatScopeDisplayName(
+  scopeId: string,
+  linkedFunctionName?: string | null,
+): string {
+  const linked = typeof linkedFunctionName === "string" ? linkedFunctionName.trim() : "";
+  if (linked.length > 0) return linked;
+  const trimmed = typeof scopeId === "string" ? scopeId.trim() : "";
+  if (!trimmed) return "通用经验";
+  const mapped = SCOPE_DISPLAY_ZH[trimmed.toLowerCase()];
+  return mapped ?? trimmed;
+}
+
+export function localizeLegacyStoryCardScope(text: string): string {
+  return text.replace(LEGACY_SCOPE_QUOTE_RE, "「通用经验」");
+}
+
 /**
  * Translates any proposal + preflight summary into a 100% plain natural Chinese Story Card.
  * ZERO table names, ZERO gate codes, ZERO technical jargon.
@@ -323,7 +398,7 @@ export function buildHumanStoryCard(params: {
   readonly linkedFunctionId?: string | null;
 }): HumanStoryCard {
   const kindText = KIND_HUMAN_LABEL[params.kind] ?? "一条新经验";
-  const domainName = params.linkedFunctionName || params.scopeId;
+  const domainName = formatScopeDisplayName(params.scopeId, params.linkedFunctionName);
   const isVerifiedHuman = params.proposerKind === "human";
   const originBy = isVerifiedHuman
     ? "您此前提交的草稿"
@@ -340,7 +415,13 @@ export function buildHumanStoryCard(params: {
   let coldStartNote: string | null = null;
 
   if (params.preflight) {
-    if (params.preflight.rateLimited === true) {
+    if (params.preflight.snoozed === true) {
+      safetyBadge = "已暂缓 · 已收起至后台酝酿区";
+      preflightBadge = "已暂缓";
+      preflightSummary =
+        params.preflight.blockingReason
+        ?? "已由您暂缓处理（已收起至后台酝酿区，随时可点「重新呈批」恢复）";
+    } else if (params.preflight.rateLimited === true) {
       safetyBadge = "预检已通过 · 限流排队等候中";
       preflightBadge = safetyBadge;
       preflightSummary =
@@ -529,7 +610,7 @@ export function parseJudgeVerdict(rawText: string):
       ? sourceObj.scopeId.trim()
       : typeof obj.scopeId === "string" && obj.scopeId.trim()
         ? obj.scopeId.trim()
-        : "general";
+        : "通用经验";
   const rationale =
     typeof sourceObj.rationale === "string"
       ? sourceObj.rationale

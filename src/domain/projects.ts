@@ -330,6 +330,29 @@ export interface ProjectSummaryView {
   readonly updatedAt: string;
 }
 
+export interface UpdateProjectInput {
+  readonly name?: string;
+  readonly type?: "code" | "content" | "ops" | "mixed";
+  readonly contentKind?: "video" | "article" | null;
+  readonly status?: "active" | "paused" | "archived";
+}
+
+export interface DeleteProjectImpact {
+  readonly detachedSessions: number;
+  readonly removedStreams: number;
+  readonly detachedDocs: number;
+  readonly removedRoots: number;
+  readonly removedKeyResults: number;
+  readonly archivedRooms: number;
+  readonly detachedTickets: number;
+}
+
+export interface DeleteProjectResult extends DeleteProjectImpact {
+  readonly projectId: string;
+  readonly key: string;
+  readonly name: string;
+}
+
 export interface ProjectDetailView {
   readonly project: ProjectSummaryView;
   readonly goalDoc: (DocRecordView & {

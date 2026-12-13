@@ -14,6 +14,7 @@ import {
   fetchSuperfish,
   type AiTaskDto,
   type AnalysisBatchDto,
+  type AnalysisOverviewDto,
   type DecisionProposalDto,
   type EvolutionInboxDto,
 } from "../api.ts";
@@ -49,7 +50,7 @@ const RISK_META: Readonly<Record<string, { readonly label: string; readonly tone
 
 const SIGNAL_KIND_LABELS: Readonly<Record<string, string>> = {
   edit_diff: "改后定稿留档",
-  reject_reason: "拒绝/卸载负反馈",
+  reject_reason: "拒绝负反馈",
   snooze: "注意力降温",
   case_tag: "对话案例标注",
   outcome_ack: "采纳确认",
@@ -61,12 +62,28 @@ const ANALYSIS_GROUP_ZH: Readonly<Record<string, string>> = {
   corpus_distill: "语料二阶深炼",
 };
 
+const ANALYSIS_PHASE_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "neutral" | "accent" | "warn" | "danger" | "ok" }>
+> = {
+  queued: { label: "已排队", tone: "neutral" },
+  running_llm: { label: "模型分析中", tone: "accent" },
+  reporting: { label: "汇总落库中", tone: "accent" },
+  done: { label: "已完成", tone: "ok" },
+  failed: { label: "执行失败", tone: "danger" },
+  aborted: { label: "已中止", tone: "warn" },
+};
+
 const REJECT_PRESETS = [
   "表述过于宽泛，缺乏具体边界",
   "与我当前的个人工作习惯不符",
   "仅属一次性个案，不适合固化为长期经验",
   "与现有经验重复或已过时",
 ];
+
+type PreflightWithSnooze = NonNullable<DecisionProposalDto["preflight"]> & {
+  readonly snoozed?: boolean;
+  readonly snoozedAt?: string | null;
+};
 
 function countChangedUnits(origTitle: string, origBody: string, nextTitle: string, nextBody: string): number {
   let count = origTitle.trim() !== nextTitle.trim() ? 1 : 0;
@@ -130,6 +147,7 @@ export function EvolutionPage(props: {
   const [lastPulledBatch, setLastPulledBatch] = useState<{
     readonly batch: AnalysisBatchDto;
     readonly items: ReadonlyArray<Record<string, unknown>>;
+    readonly running?: boolean;
   } | null>(null);
 
   const loadAll = useCallback(async () => {
@@ -172,6 +190,39 @@ export function EvolutionPage(props: {
   const highRiskApprovals = inbox?.highRiskApprovals ?? [];
   const analysis = inbox?.analysisOverview;
   const focused: DecisionProposalDto | undefined = readyList[focusIdx];
+  const hasRunningBatch = useMemo(
+    () => (analysis?.recentBatches ?? []).some((b) => b.status === "running"),
+    [analysis?.recentBatches],
+  );
+
+  // Live 1500ms polling while any analysis batch is actively running (zero timer leak on stop/unmount)
+  useEffect(() => {
+    if (!hasRunningBatch) return;
+    let cancelled = false;
+    const poll = async (): Promise<void> => {
+      const [ovRes, inboxRes] = await Promise.all([
+        fetchSuperfish<AnalysisOverviewDto>("/analysis/overview"),
+        fetchSuperfish<EvolutionInboxDto>("/evolution/inbox"),
+      ]);
+      if (cancelled) return;
+      if (inboxRes.ok) {
+        setInbox(
+          ovRes.ok
+            ? { ...inboxRes.data, analysisOverview: ovRes.data }
+            : inboxRes.data,
+        );
+      } else if (ovRes.ok) {
+        setInbox((prev) => (prev ? { ...prev, analysisOverview: ovRes.data } : prev));
+      }
+    };
+    const timer = setInterval(() => {
+      void poll();
+    }, 1500);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [hasRunningBatch]);
 
   const startEdit = useCallback((p: DecisionProposalDto) => {
     setRejectingId(null);
@@ -262,14 +313,25 @@ export function EvolutionPage(props: {
       }
       setEditingId(null);
       setRejectingId(null);
+      // Immediately remove from Ready stream so double-click is impossible while refresh runs
+      setInbox((prev) =>
+        prev
+          ? {
+              ...prev,
+              ready: prev.ready.filter((item) => item.proposalId !== p.proposalId),
+              metrics: { ...prev.metrics, readyCount: Math.max(0, prev.metrics.readyCount - 1) },
+            }
+          : prev,
+      );
       setNotice(
         res.data.downgradeLevel >= 2
-          ? "已暂缓。该领域近期多次暂缓，系统已自动调低提醒存在感，改由后台静默整理。"
-          : "已暂缓，稍后在合适时机再请您确认。",
+          ? "已暂缓并收起至「后台酝酿与分析组」（该领域多次暂缓，已调低提醒频率），随时可恢复。"
+          : "已暂缓并收起至「后台酝酿与分析组」，随时可恢复。",
       );
       await loadAll();
+      props.onOverviewChanged?.();
     },
-    [loadAll],
+    [loadAll, props],
   );
 
   const decideHighRisk = async (approvalId: string, decision: "approved" | "rejected"): Promise<void> => {
@@ -299,10 +361,11 @@ export function EvolutionPage(props: {
     const res = await fetchSuperfish<{
       readonly batch: AnalysisBatchDto;
       readonly items: ReadonlyArray<Record<string, unknown>>;
+      readonly running?: boolean;
     }>("/analysis/batches/pull", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ groupKind, batchSize }),
+      body: JSON.stringify({ groupKind, batchSize, autoRun: true }),
     });
     setBusyId(null);
     if (!res.ok) {
@@ -312,9 +375,28 @@ export function EvolutionPage(props: {
     setLastPulledBatch(res.data);
     setNotice(
       res.data.items.length > 0
-        ? `已为「${ANALYSIS_GROUP_ZH[groupKind]}」拉取新批次（共 ${res.data.items.length} 条只读样本，可断点续跑）。`
+        ? res.data.running
+          ? `已启动「${ANALYSIS_GROUP_ZH[groupKind]}」后台分析（共 ${res.data.items.length} 条样本），实时进度将在下方持续刷新。`
+          : `已为「${ANALYSIS_GROUP_ZH[groupKind]}」拉取新批次（共 ${res.data.items.length} 条只读样本，可断点续跑）。`
         : `「${ANALYSIS_GROUP_ZH[groupKind]}」当前没有待处理的未扫描样本。`,
     );
+    await loadAll();
+  };
+
+  const abortAnalysisBatch = async (batchId: string): Promise<void> => {
+    setBusyId(`abort:${batchId}`);
+    setError(null);
+    const res = await fetchSuperfish<{ readonly ok: boolean }>(`/analysis/batches/${encodeURIComponent(batchId)}/abort`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    setBusyId(null);
+    if (!res.ok) {
+      setError({ code: res.code, message: `中止分析批次失败：${res.message}` });
+      return;
+    }
+    setNotice("已中止该分析批次，已完成的条目结果已安全保留。");
     await loadAll();
   };
 
@@ -352,7 +434,7 @@ export function EvolutionPage(props: {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        scopeId: newScope.trim() || "general",
+        scopeId: newScope.trim() || "通用经验",
         kind: newKind,
         title: newTitle.trim(),
         body: newBody.trim(),
@@ -393,11 +475,13 @@ export function EvolutionPage(props: {
     const reasonLabel = res.data.reason ? labelParkReason(res.data.reason) : "";
     setNotice(
       res.data.status === "idle"
-        ? "后台复盘队列当前空闲，暂无待处理任务。"
+        ? brewingList.length > 0
+          ? `后台复盘队列当前空闲（待处理模型任务 0 条）；下方另有 ${brewingList.length} 条酝酿/限流提案，可点「重新预检」刷新状态。`
+          : "后台复盘队列当前空闲，暂无待执行的异步复盘任务。"
         : `后台复盘已执行一步（${statusLabel}${reasonLabel ? ` · ${reasonLabel}` : ""}）。`,
     );
     await loadAll();
-  }, [loadAll]);
+  }, [brewingList.length, loadAll]);
 
   // Superhuman-style keyboard shortcuts (strictly muted when overlays, dropdowns, or IME are active)
   useEffect(() => {
@@ -463,7 +547,7 @@ export function EvolutionPage(props: {
               className={`sf-btn ${showBrewing ? "sf-btn-primary" : ""}`}
               onClick={() => setShowBrewing((v) => !v)}
             >
-              后台酝酿与分析组 ({brewingList.length})
+              后台酝酿与分析组 ({brewingList.length}){hasRunningBatch ? " · 分析中" : ""}
             </button>
             <button
               type="button"
@@ -518,7 +602,7 @@ export function EvolutionPage(props: {
               style={{ flex: 1, minWidth: 160 }}
               value={newScope}
               onChange={(e) => setNewScope(e.target.value)}
-              placeholder="适用领域或职能名称（留空默认全局通用）"
+              placeholder="适用领域或职能名称（留空默认通用经验）"
             />
           </div>
           <input
@@ -914,7 +998,7 @@ export function EvolutionPage(props: {
                   disabled={busyId === "pull:vault_analysis"}
                   onClick={() => void pullAnalysisBatch("vault_analysis", 10)}
                 >
-                  {busyId === "pull:vault_analysis" ? "拉取中…" : "拉取下一批知识库样本 (10 篇)"}
+                  {busyId === "pull:vault_analysis" ? "启动中…" : "拉取并分析知识库 (10 篇)"}
                 </button>
               </div>
 
@@ -952,8 +1036,147 @@ export function EvolutionPage(props: {
 
           {lastPulledBatch && (
             <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--sf-accent-soft)", border: "1px solid var(--sf-accent-border)", fontSize: 12.5 }}>
-              <strong>最新拉取批次：</strong>
-              {ANALYSIS_GROUP_ZH[lastPulledBatch.batch.groupKind]} · 含 {lastPulledBatch.items.length} 条只读样本（分析组 BOT 完成审阅后将自动回传分类结果与候选提案）
+              <strong>最新触发批次：</strong>
+              {ANALYSIS_GROUP_ZH[lastPulledBatch.batch.groupKind]} · 含 {lastPulledBatch.items.length} 条样本
+              {lastPulledBatch.running ? "（后台已自动调用 DSH 模型推进，进度每秒实时更新）" : "（已完成检查）"}
+            </div>
+          )}
+
+          {/* Real-Time Analysis Batch Progress Section */}
+          {analysis && analysis.recentBatches.length > 0 && (
+            <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                <strong style={{ fontSize: 13 }}>实时分析任务进度 ({analysis.recentBatches.length})</strong>
+                {hasRunningBatch && <Badge tone="accent">自动刷新中 · 1.5s</Badge>}
+              </div>
+              <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 280 }}>
+                {analysis.recentBatches.slice(0, 6).map((b) => {
+                  const total = Math.max(0, b.itemCount);
+                  const processed = Math.min(total > 0 ? total : b.processedCount, Math.max(0, b.processedCount));
+                  const pct = total > 0 ? Math.min(100, Math.round((processed / total) * 100)) : b.status === "done" ? 100 : 0;
+                  const phaseMeta = ANALYSIS_PHASE_META[b.phase] ?? ANALYSIS_PHASE_META[b.status] ?? { label: b.status, tone: "neutral" as const };
+                  const isRunning = b.status === "running";
+                  const isFailed = b.status === "failed";
+                  const retrySize = b.groupKind === "vault_analysis" ? 10 : b.groupKind === "corpus_triage" ? 50 : 20;
+                  return (
+                    <div
+                      key={b.batchId}
+                      style={{
+                        padding: "10px 12px",
+                        borderRadius: 9,
+                        border: `1px solid ${isRunning ? "var(--sf-accent-border)" : isFailed ? "var(--sf-danger-border)" : "var(--sf-border)"}`,
+                        background: isRunning ? "var(--sf-accent-soft)" : "var(--sf-surface-subtle)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <strong style={{ fontSize: 12.5 }}>{ANALYSIS_GROUP_ZH[b.groupKind] ?? b.groupKind}</strong>
+                          <Badge tone={phaseMeta.tone}>{phaseMeta.label}</Badge>
+                          <span className="sf-num" style={{ fontSize: 12, color: "var(--sf-ink-2)", fontWeight: 600 }}>
+                            已处理 {processed} / {total}（{pct}%）
+                          </span>
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          {isRunning && (
+                            <button
+                              type="button"
+                              className="sf-btn sf-btn-danger"
+                              style={{ padding: "3px 9px", fontSize: 11.5 }}
+                              disabled={busyId === `abort:${b.batchId}`}
+                              onClick={() => void abortAnalysisBatch(b.batchId)}
+                            >
+                              {busyId === `abort:${b.batchId}` ? "中止中…" : "中止"}
+                            </button>
+                          )}
+                          {isFailed && (
+                            <button
+                              type="button"
+                              className="sf-btn"
+                              style={{ padding: "3px 9px", fontSize: 11.5 }}
+                              disabled={busyId === `pull:${b.groupKind}`}
+                              onClick={() => void pullAnalysisBatch(b.groupKind, retrySize)}
+                            >
+                              重试一批
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Progress Bar */}
+                      <div
+                        style={{
+                          height: 6,
+                          borderRadius: 999,
+                          background: "var(--sf-border)",
+                          overflow: "hidden",
+                        }}
+                      >
+                        <div
+                          style={{
+                            height: "100%",
+                            width: `${pct}%`,
+                            borderRadius: 999,
+                            background:
+                              b.status === "done"
+                                ? "var(--sf-ok)"
+                                : isFailed
+                                  ? "var(--sf-danger)"
+                                  : "var(--sf-accent)",
+                            transition: "width 240ms ease",
+                          }}
+                        />
+                      </div>
+
+                      {/* Current item + Model info + Live counters */}
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 11.5, color: "var(--sf-ink-2)" }}>
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "65%" }}>
+                          {b.currentLabel || (b.status === "done" ? "批次已完成" : "准备中…")}
+                        </span>
+                        {b.modelUsed && (
+                          <span className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>
+                            模型：{b.modelUsed}
+                          </span>
+                        )}
+                      </div>
+
+                      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+                        {b.groupKind === "vault_analysis" && (
+                          <span>已归类：{b.classificationsSaved ?? processed} 篇</span>
+                        )}
+                        {b.groupKind === "corpus_triage" && (
+                          <>
+                            <span>高价值：{b.keptCount} 段</span>
+                            <span>跳过噪音：{b.junkCount} 段</span>
+                          </>
+                        )}
+                        <span>产出候选提案：{b.proposalsCreated} 条</span>
+                        <span className="sf-mono" style={{ marginLeft: "auto" }}>
+                          {b.updatedAt.slice(5, 19).replace("T", " ")}
+                        </span>
+                      </div>
+
+                      {b.errorMessage && (
+                        <div
+                          role="alert"
+                          style={{
+                            fontSize: 12,
+                            padding: "6px 9px",
+                            borderRadius: 6,
+                            background: "var(--sf-danger-soft)",
+                            border: "1px solid var(--sf-danger-border)",
+                            color: "var(--sf-danger)",
+                          }}
+                        >
+                          {b.errorMessage}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           )}
 
@@ -964,40 +1187,44 @@ export function EvolutionPage(props: {
               <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>后台酝酿区目前为空。</div>
             ) : (
               <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 7, maxHeight: 220 }}>
-                {brewingList.map((b) => (
-                  <div
-                    key={b.proposalId}
-                    style={{
-                      padding: "9px 11px",
-                      borderRadius: 8,
-                      border: "1px solid var(--sf-border)",
-                      background: "var(--sf-surface-subtle)",
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "flex-start",
-                      gap: 10,
-                    }}
-                  >
-                    <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0, flex: 1 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <strong style={{ fontSize: 13 }}>{b.title}</strong>
-                        <Badge tone="neutral">{KIND_LABELS[b.kind] ?? b.kind}</Badge>
-                        {b.preflight?.rateLimited && <Badge tone="warn">同领域限流排队中</Badge>}
-                      </div>
-                      <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
-                        {b.preflight?.blockingReason ?? b.storyCard.safetyBadge}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="sf-btn"
-                      disabled={busyId === b.proposalId}
-                      onClick={() => void preflightBrewing(b.proposalId)}
+                {brewingList.map((b) => {
+                  const isSnoozed = (b.preflight as PreflightWithSnooze | null)?.snoozed === true;
+                  return (
+                    <div
+                      key={b.proposalId}
+                      style={{
+                        padding: "9px 11px",
+                        borderRadius: 8,
+                        border: "1px solid var(--sf-border)",
+                        background: "var(--sf-surface-subtle)",
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "flex-start",
+                        gap: 10,
+                      }}
                     >
-                      {busyId === b.proposalId ? "预检中…" : "重新预检"}
-                    </button>
-                  </div>
-                ))}
+                      <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0, flex: 1 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <strong style={{ fontSize: 13 }}>{b.title}</strong>
+                          <Badge tone="neutral">{KIND_LABELS[b.kind] ?? b.kind}</Badge>
+                          {isSnoozed && <Badge tone="neutral">已暂缓</Badge>}
+                          {!isSnoozed && b.preflight?.rateLimited && <Badge tone="warn">同领域限流排队中</Badge>}
+                        </div>
+                        <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
+                          {b.preflight?.blockingReason ?? b.storyCard.safetyBadge}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="sf-btn"
+                        disabled={busyId === b.proposalId}
+                        onClick={() => void preflightBrewing(b.proposalId)}
+                      >
+                        {busyId === b.proposalId ? "处理中…" : isSnoozed ? "重新呈批" : "重新预检"}
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -1033,7 +1260,7 @@ export function EvolutionPage(props: {
           <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 260 }}>
             {!inbox || inbox.recentSignals.length === 0 ? (
               <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-                尚未记录进化信号。当您改后采纳、拒绝卡片、主动卸载职能或在对话中标注案例时，系统会客观记录于此。
+                尚未记录进化信号。当您改后采纳、拒绝卡片或在对话中标注案例时，系统会客观记录于此。
               </div>
             ) : (
               inbox.recentSignals.map((sig) => (

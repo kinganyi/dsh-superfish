@@ -9,3 +9,4 @@
         panelApiPrefix: "/superfish/api"
         aiWorkerEnabled: true
         quietMode: false
+        sharedMemoryInjection: "off"

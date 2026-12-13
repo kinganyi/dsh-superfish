@@ -13,6 +13,12 @@ export const PROJECT_TYPE_ZH: Readonly<Record<string, string>> = {
   mixed: "综合项目",
 };
 
+export const PROJECT_STATUS_ZH: Readonly<Record<string, string>> = {
+  active: "推进中",
+  paused: "已暂停",
+  archived: "已归档",
+};
+
 export const MEMORY_KIND_ZH: Readonly<Record<string, string>> = {
   fact: "事实",
   rule: "规则",
@@ -30,6 +36,7 @@ export const SUBJECT_KIND_ZH: Readonly<Record<string, string>> = {
   citizen: "协作席位",
   bot: "智能体 BOT",
   worker: "后台复盘任务",
+  system: "系统自动",
   plugin: "扩展插件",
   panel: "控制台面板",
 };
@@ -87,7 +94,13 @@ export const CAPABILITY_ZH: Readonly<Record<string, string>> = {
   "project.root.bind": "绑定项目工作文件夹",
   "project.root.unbind": "解绑项目工作文件夹",
   "project.create": "创建新项目",
+  "project.updated": "编辑项目信息",
+  "project.archived": "归档项目",
+  "project.restored": "恢复推进项目",
+  "project.deleted": "彻底删除项目",
+  "project.delete": "彻底删除项目（不可逆·需人工确认）",
   "project.governance.update": "调整项目治理配置",
+  "session.unclaimed": "将会话移出项目",
   "room.create": "新建项目讨论组",
   "role.read": "读取历史角色配置",
   "procedure.read": "查看标准流程定义",
@@ -103,7 +116,7 @@ export const CAPABILITY_ZH: Readonly<Record<string, string>> = {
   "vault.rollback": "整批回滚知识库导入",
   "policy.create": "新增安全授权策略",
   "policy.revoke": "吊销安全授权策略",
-  "budget.update": "调整后台复盘预算",
+  "budget.update": "调整后台并发上限",
   "decider.upsert": "更新决策模型路由",
   "system.backup": "执行三库在线热备份",
   "evolution.adopt": "采纳经验上线",
@@ -114,9 +127,10 @@ export const CAPABILITY_ZH: Readonly<Record<string, string>> = {
 
 export const SCOPE_KIND_ZH: Readonly<Record<string, string>> = {
   global: "全局范围",
-  general: "全局通用",
+  general: "通用经验",
   default: "默认范围",
   project: "指定项目",
+  bot: "BOT 共享",
   stream: "指定工作线",
   repo: "代码仓库",
   worktree: "独立工作树",
@@ -125,6 +139,16 @@ export const SCOPE_KIND_ZH: Readonly<Record<string, string>> = {
   memory_scope: "记忆分区",
   channel: "外发通道",
   host: "本机执行器",
+};
+
+export const SESSION_STATUS_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "ok" | "accent" | "warn" | "danger" | "neutral" }>
+> = {
+  active: { label: "运行中", tone: "ok" },
+  opening: { label: "启动中", tone: "accent" },
+  idle: { label: "空闲待命", tone: "neutral" },
+  closed: { label: "已结束", tone: "neutral" },
+  lost: { label: "连接中断", tone: "warn" },
 };
 
 export const KR_STATUS_META: Readonly<Record<string, { readonly label: string; readonly tone: "neutral" | "accent" | "warn" | "ok" }>> = {
@@ -178,7 +202,7 @@ export const AI_TASK_STATUS_META: Readonly<
 export const PARK_REASON_ZH: Readonly<Record<string, string>> = {
   llm_service_unavailable: "宿主大模型服务暂不可用",
   llm_route_unavailable: "尚未找到可用的模型路由",
-  budget_exhausted: "本周期复盘预算已用尽",
+  budget_exhausted: "后台并发上限已满，任务已安全暂存",
   llm_timeout: "大模型调用超时，已安全暂存",
   timeout: "任务执行超时，已安全暂存",
   rate_limited: "已触发限流保护，稍后自动续跑",
@@ -274,7 +298,7 @@ export function labelScope(scopeKind: string, scopeId: string): string {
 
 export function labelScopeShort(scope: string): string {
   if (!scope || scope === "global" || scope === "general" || scope === "default" || scope === "*") {
-    return "全局通用";
+    return "通用经验";
   }
   return scope;
 }
@@ -324,12 +348,18 @@ export function labelAuditReason(reason: string): string {
     panel_toggle: "控制台挂载切换",
     owner_panel_transfer: "控制台移交单写者写权",
     owner_panel_takeover: "控制台强制接管单写者写权",
+    owner_updated_project: "所有者更新项目信息",
+    owner_archived_project: "所有者归档项目",
+    owner_restored_project: "所有者恢复推进项目",
+    owner_unclaimed_session: "所有者将会话移出项目",
     "local preview browser": "本地预览界面只读访问",
   };
   if (trimmed in exactMap) return exactMap[trimmed]!;
   if (trimmed.includes("read migration versions")) return "控制台体检页只读检查数据库版本";
   if (trimmed.startsWith("bound_dir:")) return `已绑定工作目录 ${trimmed.slice(10)}`;
-  if (trimmed.startsWith("limit_units=")) return `预算上限调整为 ${trimmed.slice(12)} 单位`;
+  if (trimmed.startsWith("limit_units=")) return `后台并发上限调整为 ${trimmed.slice(12)}`;
+  if (trimmed.startsWith("unclaimed_from:")) return `已从项目 ${trimmed.slice(15)} 移出会话`;
+  if (trimmed.startsWith("owner_deleted_project(")) return "所有者经二次确认彻底删除项目（已解绑会话并保留记忆）";
   if (trimmed.startsWith("[L")) {
     const m = trimmed.match(/^\[(L\d_[a-z_]+)\]\s*(.*)$/);
     if (m) return `${POLICY_LAYER_ZH[m[1]!] ?? m[1]}：${m[2]}`;

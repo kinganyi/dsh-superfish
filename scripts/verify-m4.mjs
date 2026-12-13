@@ -331,14 +331,49 @@ async function main() {
       assert.equal(rejected.ok, true);
       assert.ok(rejected.data.distilledCaseId, "Reject-with-Reason must silently distill negative case!");
 
-      // Repeated snooze -> downgradeLevel 0 -> 1 (at 2nd snooze) -> 2 (at 4th snooze)
+      // Snooze collapses card out of inbox.ready into inbox.brewing (preflight.snoozed=true)
+      // and duplicate snooze on an already-snoozed card is idempotent (no duplicate signal).
       const s1 = engine.snoozeEvolutionProposal({ proposalId: coldProp.data.proposalId, actorId: "owner" });
-      const s2 = engine.snoozeEvolutionProposal({ proposalId: coldProp.data.proposalId, actorId: "owner" });
-      const s3 = engine.snoozeEvolutionProposal({ proposalId: coldProp.data.proposalId, actorId: "owner" });
-      const s4 = engine.snoozeEvolutionProposal({ proposalId: coldProp.data.proposalId, actorId: "owner" });
-      assert.equal(s1.ok && s2.ok && s3.ok && s4.ok, true);
+      assert.equal(s1.ok, true);
       assert.equal(s1.data.downgradeLevel, 0);
+
+      const inboxAfterSnooze = engine.getEvolutionInbox();
+      assert.equal(inboxAfterSnooze.ok, true);
+      assert.equal(
+        inboxAfterSnooze.data.ready.some((p) => p.proposalId === coldProp.data.proposalId),
+        false,
+        "Snoozed proposal must leave inbox.ready immediately",
+      );
+      const snoozedInBrewing = inboxAfterSnooze.data.brewing.find((p) => p.proposalId === coldProp.data.proposalId);
+      assert.ok(snoozedInBrewing, "Snoozed proposal must appear in inbox.brewing");
+      assert.equal(snoozedInBrewing.preflight?.snoozed, true);
+
+      const sDup = engine.snoozeEvolutionProposal({ proposalId: coldProp.data.proposalId, actorId: "owner" });
+      assert.equal(sDup.ok, true);
+      assert.equal(sDup.data.signalId, s1.data.signalId, "Duplicate snooze must return existing signal idempotently");
+      assert.equal(sDup.data.downgradeLevel, 0, "Duplicate snooze must NOT bump attention decay");
+      const snoozeSignalsForCold = engine
+        .getEvolutionInbox()
+        .data.recentSignals.filter((sig) => sig.kind === "snooze" && sig.targetId === coldProp.data.proposalId);
+      assert.equal(snoozeSignalsForCold.length, 1, "Duplicate snooze must NOT insert a second snooze signal");
+
+      // Re-preflight restores card to ready; repeated genuine snoozes drive decay 0 -> 1 -> 2
+      const restored2 = engine.preflightEvolutionProposal(coldProp.data.proposalId);
+      assert.equal(restored2.ok, true);
+      assert.equal(restored2.data.readyState, "ready");
+      const s2 = engine.snoozeEvolutionProposal({ proposalId: coldProp.data.proposalId, actorId: "owner" });
+      assert.equal(s2.ok, true);
       assert.equal(s2.data.downgradeLevel, 1);
+
+      const restored3 = engine.preflightEvolutionProposal(coldProp.data.proposalId);
+      assert.equal(restored3.ok, true);
+      const s3 = engine.snoozeEvolutionProposal({ proposalId: coldProp.data.proposalId, actorId: "owner" });
+      assert.equal(s3.ok, true);
+
+      const restored4 = engine.preflightEvolutionProposal(coldProp.data.proposalId);
+      assert.equal(restored4.ok, true);
+      const s4 = engine.snoozeEvolutionProposal({ proposalId: coldProp.data.proposalId, actorId: "owner" });
+      assert.equal(s4.ok, true);
       assert.equal(s4.data.downgradeLevel, 2);
 
       // L1 conversation case tag ("golden")

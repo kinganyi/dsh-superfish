@@ -4,6 +4,7 @@
  */
 import { bodyHash, contentHash, sha256Hex } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
+import type { InjectContextMode, MemoryScopeKind } from "../domain/memory-scope.ts";
 import { detectScopeOverlaps } from "../domain/presence-scope.ts";
 import {
   buildMatchPlan,
@@ -76,7 +77,7 @@ interface OverwrittenVaultDocRecord {
 }
 
 export interface WriteMemoryInput {
-  readonly scopeKind: "project" | "role" | "bot" | "session";
+  readonly scopeKind: MemoryScopeKind;
   readonly scopeId: string;
   readonly kind: MemoryEntryView["kind"];
   readonly title: string;
@@ -284,64 +285,91 @@ export class M3MemoryVaultStore {
     readonly message: string;
   } {
     const hash = contentHash(input.title, input.body);
-
-    // Tombstone protection: never silently re-write forgotten memory
-    const tomb = this.memoryDb
-      .prepare("SELECT entry_id, reason FROM mem_tombstones WHERE content_hash = ? AND scope_kind = ? AND scope_id = ? LIMIT 1")
-      .get(hash, input.scopeKind, input.scopeId);
-    if (tomb) {
-      return {
-        ok: false,
-        code: "MEM_TOMBSTONED",
-        message: `该记忆已被用户明确遗忘（${String(tomb.entry_id)}），拒绝原样写回`,
-      };
-    }
-
-    // Content-hash dedup inside same scope
-    const dup = this.memoryDb
-      .prepare("SELECT entry_id FROM mem_entries WHERE content_hash = ? AND scope_kind = ? AND scope_id = ? AND status = 'active' LIMIT 1")
-      .get(hash, input.scopeKind, input.scopeId);
-    if (dup) {
-      const existing = this.getMemoryDetail(String(dup.entry_id))!;
-      return { ok: true, entry: existing, deduplicated: true };
-    }
-
     const entryId = nextId("memory");
     const now = nowIso();
     const traceId = input.traceId ?? nextId("trace");
     const aiVisible = input.aiVisible === false ? 0 : 1;
 
-    inImmediateTx(this.memoryDb, () => {
-      this.memoryDb
-        .prepare(
-          `INSERT INTO mem_entries
-           (entry_id, scope_kind, scope_id, kind, title, body, body_format, tags_json, source_refs_json,
-            trust, visibility, ai_visible, status, content_hash, confidence, decay_class,
-            created_by_kind, created_by_id, created_at, updated_at, origin, trace_id)
-           VALUES (?, ?, ?, ?, ?, ?, 'md', ?, ?, 'trusted', 'scope', ?, 'active', ?, 0.7, 'slow', ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          entryId,
-          input.scopeKind,
-          input.scopeId,
-          input.kind,
-          input.title.trim(),
-          input.body,
-          JSON.stringify(input.tags ?? []),
-          JSON.stringify(input.sourceRefs ?? []),
-          aiVisible,
-          hash,
-          input.createdByKind,
-          input.createdById,
-          now,
-          now,
-          input.origin ?? (input.createdByKind === "human" ? "human" : "bot"),
-          traceId,
-        );
+    const txOutcome = inImmediateTx(
+      this.memoryDb,
+      ():
+        | { readonly status: "tombstoned"; readonly tombEntryId: string }
+        | { readonly status: "dedup"; readonly existingEntryId: string }
+        | { readonly status: "inserted"; readonly entryId: string } => {
+        // Tombstone protection: never silently re-write forgotten memory
+        const tomb = this.memoryDb
+          .prepare("SELECT entry_id, reason FROM mem_tombstones WHERE content_hash = ? AND scope_kind = ? AND scope_id = ? LIMIT 1")
+          .get(hash, input.scopeKind, input.scopeId);
+        if (tomb) {
+          return { status: "tombstoned", tombEntryId: String(tomb.entry_id) };
+        }
 
-      this.memoryDb.prepare("INSERT INTO mem_utility (entry_id) VALUES (?)").run(entryId);
-      this.indexMemoryEntry(entryId, input.title, input.body);
-    });
+        // Atomic content-hash dedup inside the same IMMEDIATE transaction
+        const dup = this.memoryDb
+          .prepare("SELECT entry_id FROM mem_entries WHERE content_hash = ? AND scope_kind = ? AND scope_id = ? AND status = 'active' LIMIT 1")
+          .get(hash, input.scopeKind, input.scopeId);
+        if (dup) {
+          return { status: "dedup", existingEntryId: String(dup.entry_id) };
+        }
+
+        try {
+          this.memoryDb
+            .prepare(
+              `INSERT INTO mem_entries
+               (entry_id, scope_kind, scope_id, kind, title, body, body_format, tags_json, source_refs_json,
+                trust, visibility, ai_visible, status, content_hash, confidence, decay_class,
+                created_by_kind, created_by_id, created_at, updated_at, origin, trace_id)
+               VALUES (?, ?, ?, ?, ?, ?, 'md', ?, ?, 'trusted', 'scope', ?, 'active', ?, 0.7, 'slow', ?, ?, ?, ?, ?, ?)`,
+            )
+            .run(
+              entryId,
+              input.scopeKind,
+              input.scopeId,
+              input.kind,
+              input.title.trim(),
+              input.body,
+              JSON.stringify(input.tags ?? []),
+              JSON.stringify(input.sourceRefs ?? []),
+              aiVisible,
+              hash,
+              input.createdByKind,
+              input.createdById,
+              now,
+              now,
+              input.origin ?? (input.createdByKind === "human" ? "human" : "bot"),
+              traceId,
+            );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          // Only handle active-row UNIQUE race; NEVER swallow CHECK constraint violations!
+          if (/UNIQUE constraint failed/i.test(msg)) {
+            const raced = this.memoryDb
+              .prepare("SELECT entry_id FROM mem_entries WHERE content_hash = ? AND scope_kind = ? AND scope_id = ? AND status = 'active' LIMIT 1")
+              .get(hash, input.scopeKind, input.scopeId);
+            if (raced) {
+              return { status: "dedup", existingEntryId: String(raced.entry_id) };
+            }
+          }
+          throw err;
+        }
+
+        this.memoryDb.prepare("INSERT INTO mem_utility (entry_id) VALUES (?)").run(entryId);
+        this.indexMemoryEntry(entryId, input.title, input.body);
+        return { status: "inserted", entryId };
+      },
+    );
+
+    if (txOutcome.status === "tombstoned") {
+      return {
+        ok: false,
+        code: "MEM_TOMBSTONED",
+        message: `该记忆已被用户明确遗忘（${txOutcome.tombEntryId}），拒绝原样写回`,
+      };
+    }
+    if (txOutcome.status === "dedup") {
+      const existing = this.getMemoryDetail(txOutcome.existingEntryId)!;
+      return { ok: true, entry: existing, deduplicated: true };
+    }
 
     // Mirror lightweight ref in control.sqlite
     this.controlDb
@@ -420,6 +448,21 @@ export class M3MemoryVaultStore {
       if (String(r.scope_kind) === "session") sessionIds.add(String(r.scope_id));
     }
     const cache = this.buildScopeNameCache(sessionIds);
+    return rows.map((r) => this.mapMemoryRow(r, cache));
+  }
+
+  listBotSharedMemories(botId: string, limit: number = 50): readonly MemoryEntryView[] {
+    const clamped = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.memoryDb
+      .prepare(
+        `SELECT e.*, u.uses, u.successes, u.failures, u.failure_streak
+         FROM mem_entries e
+         LEFT JOIN mem_utility u ON u.entry_id = e.entry_id
+         WHERE e.scope_kind = 'bot' AND e.scope_id = ? AND e.status = 'active'
+         ORDER BY e.updated_at DESC LIMIT ?`,
+      )
+      .all(botId, clamped);
+    const cache = this.buildScopeNameCache();
     return rows.map((r) => this.mapMemoryRow(r, cache));
   }
 
@@ -1541,7 +1584,9 @@ export class M3MemoryVaultStore {
     readonly sessionUid?: string | null;
     readonly query?: string;
     readonly maxMemories?: number;
+    readonly mode?: InjectContextMode;
   }): InjectContextBundle | null {
+    const mode: InjectContextMode = params.mode ?? "full";
     const bot = this.controlDb.prepare("SELECT * FROM sf_bots WHERE bot_id = ?").get(params.botId);
     if (!bot) return null;
     const ver = this.controlDb
@@ -1560,16 +1605,25 @@ export class M3MemoryVaultStore {
 
     let projectName: string | null = null;
     let projectGoalExcerpt: string | null = null;
-    if (params.projectId) {
-      const p = this.controlDb.prepare("SELECT name, key FROM sf_projects WHERE project_id = ?").get(params.projectId);
+    const projectScopeIds = new Set<string>();
+    if (mode !== "bot-only" && params.projectId && params.projectId.trim().length > 0) {
+      const cleanProj = params.projectId.trim();
+      projectScopeIds.add(cleanProj);
+      const p = this.controlDb
+        .prepare("SELECT project_id, name, key FROM sf_projects WHERE project_id = ? OR key = ? LIMIT 1")
+        .get(cleanProj, cleanProj);
       if (p) {
         projectName = String(p.name);
+        projectScopeIds.add(String(p.project_id));
+        if (p.key) projectScopeIds.add(String(p.key));
         const g = this.controlDb
           .prepare("SELECT path FROM sf_docs WHERE project_id = ? AND status = 'active' AND path LIKE '%goal.v%.md' ORDER BY version DESC LIMIT 1")
-          .get(params.projectId);
+          .get(String(p.project_id));
         if (g) projectGoalExcerpt = this.files.readText(String(g.path));
       }
     }
+
+    const cleanSessionUid = typeof params.sessionUid === "string" ? params.sessionUid.trim() : "";
 
     const excludedPrivateCount = Number(
       this.memoryDb.prepare("SELECT count(*) AS n FROM mem_entries WHERE status = 'active' AND ai_visible = 0").get()?.n ?? 0,
@@ -1577,30 +1631,100 @@ export class M3MemoryVaultStore {
 
     const maxMem = Math.max(1, Math.min(12, params.maxMemories ?? 5));
     let selectedMemories: Array<{ readonly entryId: string; readonly kind: string; readonly title: string; readonly body: string }> = [];
+    const trimmedQuery = typeof params.query === "string" ? params.query.trim() : "";
 
-    if (params.query && params.query.trim().length > 0) {
-      const search = this.searchFederated({
-        query: params.query,
-        caller: "ai", // STRICTLY enforces ai_visible = 1!
-        includeCorpus: false,
-        limit: maxMem,
-      });
-      if (search.ok) {
-        for (const h of search.data.hits) {
-          if (h.source !== "memory") continue;
-          const m = this.getMemoryDetail(h.id);
-          if (m && m.aiVisible) {
-            selectedMemories.push({ entryId: m.entryId, kind: m.kind, title: m.title, body: m.body });
+    if (mode === "bot-only") {
+      if (trimmedQuery.length > 0) {
+        const search = this.searchFederated({
+          query: trimmedQuery,
+          caller: "ai", // STRICTLY enforces ai_visible = 1!
+          includeCorpus: false,
+          scopeKind: "bot",
+          scopeId: params.botId,
+          limit: maxMem,
+        });
+        if (search.ok) {
+          for (const h of search.data.hits) {
+            if (h.source !== "memory") continue;
+            const m = this.getMemoryDetail(h.id);
+            if (m && m.aiVisible && m.scopeKind === "bot" && m.scopeId === params.botId) {
+              selectedMemories.push({ entryId: m.entryId, kind: m.kind, title: m.title, body: m.body });
+              if (selectedMemories.length >= maxMem) break;
+            }
           }
         }
+      } else {
+        const rows = this.memoryDb
+          .prepare(
+            `SELECT entry_id, kind, title, body
+             FROM mem_entries
+             WHERE status = 'active' AND ai_visible = 1
+               AND scope_kind = 'bot' AND scope_id = ?
+             ORDER BY updated_at DESC
+             LIMIT ?`,
+          )
+          .all(params.botId, maxMem);
+        selectedMemories = rows.map((r) => ({
+          entryId: String(r.entry_id),
+          kind: String(r.kind),
+          title: String(r.title),
+          body: String(r.body),
+        }));
       }
     } else {
-      selectedMemories = this.listMemories({ aiVisibleOnly: true, limit: maxMem }).map((m) => ({
-        entryId: m.entryId,
-        kind: m.kind,
-        title: m.title,
-        body: m.body,
-      }));
+      if (trimmedQuery.length > 0) {
+        const search = this.searchFederated({
+          query: trimmedQuery,
+          caller: "ai", // STRICTLY enforces ai_visible = 1!
+          includeCorpus: false,
+          limit: Math.max(maxMem * 3, 15),
+        });
+        if (search.ok) {
+          for (const h of search.data.hits) {
+            if (h.source !== "memory") continue;
+            const m = this.getMemoryDetail(h.id);
+            if (!m || !m.aiVisible) continue;
+            // Strict boundary isolation: never leak another BOT's or another session's memory
+            if (m.scopeKind === "bot" && m.scopeId !== params.botId) continue;
+            if (m.scopeKind === "session" && (!cleanSessionUid || m.scopeId !== cleanSessionUid)) continue;
+            if (m.scopeKind === "project" && projectScopeIds.size > 0 && !projectScopeIds.has(m.scopeId)) continue;
+            selectedMemories.push({ entryId: m.entryId, kind: m.kind, title: m.title, body: m.body });
+            if (selectedMemories.length >= maxMem) break;
+          }
+        }
+      } else {
+        // Never degrade to global recent-5 dump! Strictly scope to (botId | sessionUid | projectId/key)
+        const scopeClauses: string[] = ["(scope_kind = 'bot' AND scope_id = ?)"];
+        const sqlParams: unknown[] = [params.botId];
+        if (cleanSessionUid.length > 0) {
+          scopeClauses.push("(scope_kind = 'session' AND scope_id = ?)");
+          sqlParams.push(cleanSessionUid);
+        }
+        if (projectScopeIds.size > 0) {
+          const ids = [...projectScopeIds];
+          const placeholders = ids.map(() => "?").join(", ");
+          scopeClauses.push(`(scope_kind = 'project' AND scope_id IN (${placeholders}))`);
+          sqlParams.push(...ids);
+        }
+        sqlParams.push(maxMem);
+        const rows = this.memoryDb
+          .prepare(
+            `SELECT entry_id, kind, title, body
+             FROM mem_entries
+             WHERE status = 'active' AND ai_visible = 1
+               AND (${scopeClauses.join(" OR ")})
+             ORDER BY CASE scope_kind WHEN 'bot' THEN 0 WHEN 'session' THEN 1 WHEN 'project' THEN 2 ELSE 3 END,
+                      updated_at DESC
+             LIMIT ?`,
+          )
+          .all(...sqlParams);
+        selectedMemories = rows.map((r) => ({
+          entryId: String(r.entry_id),
+          kind: String(r.kind),
+          title: String(r.title),
+          body: String(r.body),
+        }));
+      }
     }
 
     // Log mem_access ('inject') & increment access_count inside one atomic transaction

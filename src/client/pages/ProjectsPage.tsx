@@ -13,6 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import {
   fetchSuperfish,
   type BotBriefDto,
+  type DeleteProjectResultDto,
   type DocContentDto,
   type ProjectDetailDto,
   type ProjectKeyResultDto,
@@ -21,10 +22,11 @@ import {
   type RoomDto,
   type RoomMessageDto,
   type SessionDto,
+  type SyncHostSessionsDto,
 } from "../api.ts";
 import { Badge, ErrorBanner, StatusDot } from "../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
-import { KR_STATUS_META, PROJECT_TYPE_ZH } from "../i18n-labels.ts";
+import { KR_STATUS_META, PROJECT_STATUS_ZH, PROJECT_TYPE_ZH } from "../i18n-labels.ts";
 import { GoalBlock } from "./projects/GoalBlock.tsx";
 import { HonestProgressBar, TimelineBar } from "./projects/ProgressBars.tsx";
 import { QuestionTicketCard } from "./projects/QuestionTicketCard.tsx";
@@ -36,6 +38,18 @@ const PROJECT_TYPE_OPTIONS: readonly SfSelectOption<"code" | "content" | "ops" |
   { value: "content", label: "内容创作", hint: "视频、漫剧、课程与文章系列" },
   { value: "ops", label: "运营推进", hint: "增长、发布、复盘与协作事项" },
   { value: "mixed", label: "综合项目", hint: "跨研发、设计与内容的多线协作" },
+];
+
+const CONTENT_KIND_OPTIONS: readonly SfSelectOption<"" | "video" | "article">[] = [
+  { value: "", label: "不细分内容形态" },
+  { value: "video", label: "视频 / 漫剧", hint: "短片、系列漫剧、课程视频" },
+  { value: "article", label: "图文 / 文章", hint: "专栏、公众号与图文内容" },
+];
+
+const PROJECT_STATUS_OPTIONS: readonly SfSelectOption<"active" | "paused" | "archived">[] = [
+  { value: "active", label: "推进中" },
+  { value: "paused", label: "已暂停" },
+  { value: "archived", label: "已归档" },
 ];
 
 const MSG_KIND_OPTIONS: readonly SfSelectOption<"broadcast" | "decision" | "handoff" | "status">[] = [
@@ -70,7 +84,7 @@ export function ProjectsPage(props: {
   const [detail, setDetail] = useState<ProjectDetailDto | null>(null);
   const [subTab, setSubTab] = useState<ProjectSubTab>("steering");
   const [filterText, setFilterText] = useState<string>("");
-  const [statusFilter, setStatusFilter] = useState<"all" | "active" | "paused">("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | "active" | "paused" | "archived">("all");
   const [loadingList, setLoadingList] = useState<boolean>(true);
   const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -80,6 +94,16 @@ export function ProjectsPage(props: {
   const [newName, setNewName] = useState<string>("");
   const [newType, setNewType] = useState<"code" | "content" | "ops" | "mixed">("code");
   const [newPmBotId, setNewPmBotId] = useState<string>("");
+
+  // Project inline edit & double-confirmed delete state
+  const [editingProject, setEditingProject] = useState<boolean>(false);
+  const [editNameDraft, setEditNameDraft] = useState<string>("");
+  const [editTypeDraft, setEditTypeDraft] = useState<"code" | "content" | "ops" | "mixed">("code");
+  const [editContentKindDraft, setEditContentKindDraft] = useState<"" | "video" | "article">("");
+  const [editStatusDraft, setEditStatusDraft] = useState<"active" | "paused" | "archived">("active");
+  const [savingProjectEdit, setSavingProjectEdit] = useState<boolean>(false);
+  const [confirmingDelete, setConfirmingDelete] = useState<boolean>(false);
+  const [deletingProject, setDeletingProject] = useState<boolean>(false);
 
   // Multi-directory root binding
   const [addingRoot, setAddingRoot] = useState<boolean>(false);
@@ -96,6 +120,8 @@ export function ProjectsPage(props: {
   const [editingWeightId, setEditingWeightId] = useState<string | null>(null);
   const [weightDraft, setWeightDraft] = useState<string>("");
   const [claimStreamId, setClaimStreamId] = useState<string>("");
+  const [unassignedQuery, setUnassignedQuery] = useState<string>("");
+  const [syncingSessions, setSyncingSessions] = useState<boolean>(false);
 
   // PM Patrol report
   const [patrolReport, setPatrolReport] = useState<ProjectPatrolReportDto | null>(null);
@@ -124,6 +150,14 @@ export function ProjectsPage(props: {
   const previewDocReqSeqRef = useRef<number>(0);
 
   const resetProjectDrafts = useCallback(() => {
+    setEditingProject(false);
+    setEditNameDraft("");
+    setEditTypeDraft("code");
+    setEditContentKindDraft("");
+    setEditStatusDraft("active");
+    setSavingProjectEdit(false);
+    setConfirmingDelete(false);
+    setDeletingProject(false);
     setAddingRoot(false);
     setRootPathDraft("");
     setRootLabelDraft("");
@@ -170,10 +204,12 @@ export function ProjectsPage(props: {
     if (uRes.ok) setUnassigned(uRes.data);
     setSelectedKey((prev) => {
       if (prev && pRes.data.some((p) => p.key === prev)) return prev;
+      const nonArchived = pRes.data.filter((p) => p.status !== "archived");
+      const pool = nonArchived.length > 0 ? nonArchived : pRes.data;
       const preferred =
-        pRes.data.find((p) => p.openHumanQuestions > 0)
-        ?? pRes.data.find((p) => p.streamCount > 0 || p.docCount > 0)
-        ?? pRes.data[0];
+        pool.find((p) => p.openHumanQuestions > 0)
+        ?? pool.find((p) => p.streamCount > 0 || p.docCount > 0)
+        ?? pool[0];
       return preferred?.key ?? "";
     });
     setLoadingList(false);
@@ -263,11 +299,47 @@ export function ProjectsPage(props: {
   const filteredProjects = useMemo(() => {
     const q = filterText.trim().toLowerCase();
     return projects.filter((p) => {
-      if (statusFilter !== "all" && p.status !== statusFilter) return false;
+      if (statusFilter === "all") {
+        if (p.status === "archived") return false;
+      } else if (p.status !== statusFilter) {
+        return false;
+      }
       if (!q) return true;
       return p.name.toLowerCase().includes(q);
     });
   }, [projects, filterText, statusFilter]);
+
+  const archivedCount = useMemo(
+    () => projects.filter((p) => p.status === "archived").length,
+    [projects],
+  );
+
+  const filteredUnassigned = useMemo(() => {
+    const q = unassignedQuery.trim().toLowerCase();
+    if (!q) return unassigned;
+    return unassigned.filter((u) => {
+      const title = (u.title ?? "").toLowerCase();
+      const cwd = (u.cwd ?? "").toLowerCase();
+      const sid = (u.sessionId ?? "").toLowerCase();
+      return title.includes(q) || cwd.includes(q) || sid.includes(q);
+    });
+  }, [unassigned, unassignedQuery]);
+
+  const reassignProjectOptions: SfSelectOption[] = useMemo(() => {
+    const nonArchived = projects.filter((p) => p.status !== "archived");
+    const list: SfSelectOption[] = nonArchived.map((p) => ({
+      value: p.projectId,
+      label: p.name,
+      hint: PROJECT_TYPE_ZH[p.type] ?? p.type,
+    }));
+    if (detail && detail.project.status === "archived" && !nonArchived.some((p) => p.projectId === detail.project.projectId)) {
+      list.unshift({
+        value: detail.project.projectId,
+        label: `${detail.project.name}（已归档）`,
+      });
+    }
+    return list;
+  }, [projects, detail]);
 
   const handleCreateProject = async (): Promise<void> => {
     if (!newName.trim()) return;
@@ -291,6 +363,103 @@ export function ProjectsPage(props: {
     setNotice(`已创建项目「${res.data.name}」，并自动建立「项目推进小组」`);
     await loadList();
     setSelectedKey(res.data.key);
+    props.onOverviewChanged?.();
+  };
+
+  const openEditProject = (): void => {
+    if (!detail) return;
+    setConfirmingDelete(false);
+    setEditNameDraft(detail.project.name);
+    setEditTypeDraft(detail.project.type);
+    setEditContentKindDraft(detail.project.contentKind ?? "");
+    setEditStatusDraft(detail.project.status);
+    setEditingProject(true);
+  };
+
+  const handleSaveProjectEdit = async (): Promise<void> => {
+    if (!detail || !editNameDraft.trim() || savingProjectEdit) return;
+    setError(null);
+    setSavingProjectEdit(true);
+    const res = await fetchSuperfish<ProjectSummaryDto>(
+      `/projects/${encodeURIComponent(detail.project.key)}`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name: editNameDraft.trim(),
+          type: editTypeDraft,
+          contentKind: editTypeDraft === "content" ? (editContentKindDraft || null) : null,
+          status: editStatusDraft,
+        }),
+      },
+    );
+    setSavingProjectEdit(false);
+    if (!res.ok) {
+      setError({ code: res.code, message: `保存项目信息失败：${res.message}` });
+      return;
+    }
+    setEditingProject(false);
+    setNotice(`已更新项目「${res.data.name}」`);
+    await Promise.all([loadList(), loadDetail(detail.project.key)]);
+    props.onOverviewChanged?.();
+  };
+
+  const handleToggleArchiveProject = async (): Promise<void> => {
+    if (!detail) return;
+    const nextStatus: "active" | "archived" = detail.project.status === "archived" ? "active" : "archived";
+    setError(null);
+    const res = await fetchSuperfish<ProjectSummaryDto>(
+      `/projects/${encodeURIComponent(detail.project.key)}`,
+      {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ status: nextStatus }),
+      },
+    );
+    if (!res.ok) {
+      setError({
+        code: res.code,
+        message: `${nextStatus === "archived" ? "归档项目" : "恢复推进项目"}失败：${res.message}`,
+      });
+      return;
+    }
+    setEditingProject(false);
+    setConfirmingDelete(false);
+    setNotice(
+      nextStatus === "archived"
+        ? `已归档项目「${res.data.name}」，可随时在左侧「已归档」筛选中恢复推进`
+        : `已恢复推进项目「${res.data.name}」`,
+    );
+    await Promise.all([loadList(), loadDetail(detail.project.key)]);
+    props.onOverviewChanged?.();
+  };
+
+  const handleDeleteProject = async (): Promise<void> => {
+    if (!detail || deletingProject) return;
+    setError(null);
+    setDeletingProject(true);
+    const targetKey = detail.project.key;
+    const res = await fetchSuperfish<DeleteProjectResultDto>(
+      `/projects/${encodeURIComponent(targetKey)}`,
+      {
+        method: "DELETE",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ confirmed: true }),
+      },
+    );
+    setDeletingProject(false);
+    if (!res.ok) {
+      setError({ code: res.code, message: `彻底删除项目失败：${res.message}` });
+      return;
+    }
+    setConfirmingDelete(false);
+    setEditingProject(false);
+    setDetail(null);
+    setSelectedKey("");
+    setNotice(
+      `已彻底删除项目「${res.data.name}」（解绑 ${res.data.detachedSessions} 个会话至待认领列表，历史记忆资产已完整保留）`,
+    );
+    await loadList();
     props.onOverviewChanged?.();
   };
 
@@ -449,6 +618,62 @@ export function ProjectsPage(props: {
       return;
     }
     setNotice("已将该会话归入本项目");
+    await Promise.all([loadList(), loadDetail(detail.project.key)]);
+    props.onOverviewChanged?.();
+  };
+
+  const handleSyncHostSessions = async (): Promise<void> => {
+    if (syncingSessions) return;
+    setSyncingSessions(true);
+    setError(null);
+    const res = await fetchSuperfish<SyncHostSessionsDto>("/sessions/sync", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    setSyncingSessions(false);
+    if (!res.ok) {
+      setError({ code: res.code, message: `同步 DSH 现有会话失败：${res.message}` });
+      return;
+    }
+    setNotice(
+      `已同步 DSH ${res.data.synced} 条未归档主会话（已自动跳过 ${res.data.skippedArchived} 条已归档、${res.data.skippedSubagentOrBlank} 条子代理/空白会话）`,
+    );
+    await Promise.all([loadList(), ...(detail ? [loadDetail(detail.project.key)] : [])]);
+    props.onOverviewChanged?.();
+  };
+
+  const handleReassignSessionProject = async (sessionUid: string, targetProjectId: string): Promise<void> => {
+    if (!detail || !targetProjectId || targetProjectId === detail.project.projectId) return;
+    setError(null);
+    const res = await fetchSuperfish<SessionDto>(`/sessions/${encodeURIComponent(sessionUid)}/claim`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ projectId: targetProjectId, streamId: null }),
+    });
+    if (!res.ok) {
+      setError({ code: res.code, message: `改归属会话失败：${res.message}` });
+      return;
+    }
+    const targetProj = projects.find((p) => p.projectId === targetProjectId);
+    setNotice(`已将会话改归属至「${targetProj?.name ?? targetProjectId}」`);
+    await Promise.all([loadList(), loadDetail(detail.project.key)]);
+    props.onOverviewChanged?.();
+  };
+
+  const handleUnclaimSession = async (sessionUid: string): Promise<void> => {
+    if (!detail) return;
+    setError(null);
+    const res = await fetchSuperfish<SessionDto>(`/sessions/${encodeURIComponent(sessionUid)}/unclaim`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    if (!res.ok) {
+      setError({ code: res.code, message: `移出会话失败：${res.message}` });
+      return;
+    }
+    setNotice("已将会话移出当前项目，已退回待认领列表");
     await Promise.all([loadList(), loadDetail(detail.project.key)]);
     props.onOverviewChanged?.();
   };
@@ -681,6 +906,13 @@ export function ProjectsPage(props: {
                 placeholder="项目名称（如 AI 漫剧第一季）"
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Enter" && newName.trim()) {
+                    e.preventDefault();
+                    void handleCreateProject();
+                  }
+                }}
               />
               <SfSelect
                 ariaLabel="项目类型"
@@ -716,15 +948,23 @@ export function ProjectsPage(props: {
           />
 
           <div style={{ display: "flex", gap: 4 }}>
-            {(["all", "active", "paused"] as const).map((st) => (
+            {(["all", "active", "paused", "archived"] as const).map((st) => (
               <button
                 key={st}
                 type="button"
                 className={`sf-btn ${statusFilter === st ? "sf-btn-primary" : ""}`}
-                style={{ flex: 1, justifyContent: "center", padding: "4px 6px", fontSize: 12 }}
+                style={{ flex: 1, justifyContent: "center", padding: "4px 4px", fontSize: 11.5 }}
                 onClick={() => setStatusFilter(st)}
               >
-                {st === "all" ? "全部" : st === "active" ? "推进中" : "已暂停"}
+                {st === "all"
+                  ? "全部"
+                  : st === "active"
+                    ? "推进中"
+                    : st === "paused"
+                      ? "已暂停"
+                      : archivedCount > 0
+                        ? `已归档 (${archivedCount})`
+                        : "已归档"}
               </button>
             ))}
           </div>
@@ -753,6 +993,8 @@ export function ProjectsPage(props: {
                         {p.openHumanQuestions > 0 && (
                           <Badge tone="danger">{p.openHumanQuestions} 必答</Badge>
                         )}
+                        {p.status === "archived" && <Badge tone="neutral">已归档</Badge>}
+                        {p.status === "paused" && <Badge tone="warn">已暂停</Badge>}
                         <Badge tone={p.activeSessionCount > 0 ? "ok" : "neutral"}>
                           {PROJECT_TYPE_ZH[p.type] ?? p.type}
                         </Badge>
@@ -805,6 +1047,13 @@ export function ProjectsPage(props: {
                         {detail.project.name}
                       </h2>
                       <Badge tone="accent">{PROJECT_TYPE_ZH[detail.project.type] ?? detail.project.type}</Badge>
+                      {detail.project.status === "archived" && <Badge tone="neutral">已归档</Badge>}
+                      {detail.project.status === "paused" && <Badge tone="warn">已暂停</Badge>}
+                      {detail.project.type === "content" && detail.project.contentKind && (
+                        <Badge tone="neutral">
+                          {detail.project.contentKind === "video" ? "视频 / 漫剧" : "图文 / 文章"}
+                        </Badge>
+                      )}
                       <Badge
                         tone={
                           detail.project.progress.state === "done"
@@ -825,7 +1074,7 @@ export function ProjectsPage(props: {
                     <HonestProgressBar progress={detail.project.progress} compact={detail.project.progress.totalLeaves === 0} />
                   </div>
 
-                  {/* PM BOT + Leader Intercept Controls */}
+                  {/* PM BOT + Leader Intercept + Project Lifecycle Controls */}
                   <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                       <span style={{ fontSize: 12, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>项目经理：</span>
@@ -850,8 +1099,160 @@ export function ProjectsPage(props: {
                       <StatusDot tone={detail.project.leaderQuestionIntercept ? "ok" : "neutral"} />
                       <span>负责人现场代答：{detail.project.leaderQuestionIntercept ? "已开启" : "已关闭"}</span>
                     </button>
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <button
+                        type="button"
+                        className={`sf-btn ${editingProject ? "sf-btn-primary" : ""}`}
+                        onClick={() => (editingProject ? setEditingProject(false) : openEditProject())}
+                      >
+                        {editingProject ? "收起编辑" : "编辑"}
+                      </button>
+                      <button
+                        type="button"
+                        className="sf-btn"
+                        onClick={() => void handleToggleArchiveProject()}
+                        title={detail.project.status === "archived" ? "恢复项目至推进中状态" : "归档后从日常列表收起，可随时恢复"}
+                      >
+                        {detail.project.status === "archived" ? "恢复推进" : "归档"}
+                      </button>
+                      <button
+                        type="button"
+                        className="sf-btn"
+                        style={{
+                          color: "var(--sf-danger)",
+                          borderColor: confirmingDelete ? "var(--sf-danger)" : "var(--sf-danger-border)",
+                          background: confirmingDelete ? "var(--sf-danger-soft)" : "var(--sf-surface)",
+                        }}
+                        onClick={() => {
+                          setEditingProject(false);
+                          setConfirmingDelete((v) => !v);
+                        }}
+                      >
+                        删除
+                      </button>
+                    </div>
                   </div>
                 </div>
+
+                {/* Inline Project Edit Strip */}
+                {editingProject && (
+                  <div
+                    style={{
+                      display: "flex",
+                      gap: 8,
+                      flexWrap: "wrap",
+                      alignItems: "center",
+                      padding: "10px 12px",
+                      borderRadius: 9,
+                      background: "var(--sf-bg)",
+                      border: "1px solid var(--sf-border)",
+                    }}
+                  >
+                    <input
+                      className="sf-input"
+                      style={{ flex: 1.4, minWidth: 180 }}
+                      aria-label="编辑项目名称"
+                      placeholder="项目名称"
+                      value={editNameDraft}
+                      onChange={(e) => setEditNameDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === "Enter" && editNameDraft.trim()) {
+                          e.preventDefault();
+                          void handleSaveProjectEdit();
+                        }
+                      }}
+                    />
+                    <SfSelect
+                      ariaLabel="编辑项目类型"
+                      value={editTypeDraft}
+                      options={PROJECT_TYPE_OPTIONS}
+                      onChange={(v) => {
+                        setEditTypeDraft(v);
+                        if (v !== "content") setEditContentKindDraft("");
+                      }}
+                      style={{ minWidth: 130 }}
+                    />
+                    {editTypeDraft === "content" && (
+                      <SfSelect
+                        ariaLabel="编辑内容子类型"
+                        value={editContentKindDraft}
+                        options={CONTENT_KIND_OPTIONS}
+                        onChange={setEditContentKindDraft}
+                        style={{ minWidth: 145 }}
+                      />
+                    )}
+                    <SfSelect
+                      ariaLabel="编辑项目状态"
+                      value={editStatusDraft}
+                      options={PROJECT_STATUS_OPTIONS}
+                      onChange={setEditStatusDraft}
+                      style={{ minWidth: 112 }}
+                    />
+                    <button
+                      type="button"
+                      className="sf-btn sf-btn-primary"
+                      disabled={!editNameDraft.trim() || savingProjectEdit}
+                      onClick={() => void handleSaveProjectEdit()}
+                    >
+                      {savingProjectEdit ? "保存中…" : "保存修改"}
+                    </button>
+                    <button
+                      type="button"
+                      className="sf-btn"
+                      disabled={savingProjectEdit}
+                      onClick={() => setEditingProject(false)}
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
+
+                {/* Double-Confirmed Delete Panel */}
+                {confirmingDelete && (
+                  <div
+                    role="alert"
+                    style={{
+                      padding: "11px 13px",
+                      borderRadius: 9,
+                      background: "var(--sf-danger-soft)",
+                      border: "1px solid var(--sf-danger-border)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                      <strong style={{ fontSize: 13.5, color: "var(--sf-danger)" }}>
+                        二次确认：彻底删除项目「{detail.project.name}」（状态：{PROJECT_STATUS_ZH[detail.project.status] ?? detail.project.status}）
+                      </strong>
+                    </div>
+                    <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)" }}>
+                      当前受影响明细：工作线 <strong>{detail.streams.length}</strong> 条、关联会话 <strong>{detail.sessions.length}</strong> 个、关联文档 <strong>{detail.docs.length}</strong> 份、关联目录 <strong>{detail.roots.length}</strong> 个、关键成果 <strong>{detail.keyResults.length}</strong> 条、讨论组 <strong>{detail.rooms.length}</strong> 个。
+                    </div>
+                    <div style={{ fontSize: 12.5, color: "var(--sf-danger)" }}>
+                      确认后将永久删除该项目记录，关联会话自动退回待认领未归属列表，记忆库中的历史记忆资产完整保留。
+                    </div>
+                    <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                      <button
+                        type="button"
+                        className="sf-btn sf-btn-danger"
+                        disabled={deletingProject}
+                        onClick={() => void handleDeleteProject()}
+                      >
+                        {deletingProject ? "正在删除…" : "确认彻底删除"}
+                      </button>
+                      <button
+                        type="button"
+                        className="sf-btn"
+                        disabled={deletingProject}
+                        onClick={() => setConfirmingDelete(false)}
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Multi-Directory Roots Strip */}
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingTop: 4, borderTop: "1px solid var(--sf-border)" }}>
@@ -911,6 +1312,13 @@ export function ProjectsPage(props: {
                       placeholder="本地目录路径（如工作区或代码仓绝对路径）"
                       value={rootPathDraft}
                       onChange={(e) => setRootPathDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === "Enter" && rootPathDraft.trim()) {
+                          e.preventDefault();
+                          void handleAddRoot();
+                        }
+                      }}
                     />
                     <input
                       className="sf-input"
@@ -918,6 +1326,13 @@ export function ProjectsPage(props: {
                       placeholder="备注（如 前端仓库）"
                       value={rootLabelDraft}
                       onChange={(e) => setRootLabelDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === "Enter" && rootPathDraft.trim()) {
+                          e.preventDefault();
+                          void handleAddRoot();
+                        }
+                      }}
                     />
                     <SfSelect
                       ariaLabel="关联到工作线"
@@ -1451,7 +1866,7 @@ export function ProjectsPage(props: {
                                   <strong style={{ fontSize: 13 }}>{sess.title || "未命名会话"}</strong>
                                   {streamName && <Badge tone="accent">{streamName}</Badge>}
                                 </div>
-                                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                                   <SfSelect
                                     ariaLabel="切换执行 BOT"
                                     value={sess.botId}
@@ -1459,6 +1874,23 @@ export function ProjectsPage(props: {
                                     onChange={(v) => void handleSwitchBot(sess.sessionUid, v)}
                                     style={{ minWidth: 130 }}
                                   />
+                                  {reassignProjectOptions.length > 0 && (
+                                    <SfSelect
+                                      ariaLabel="改归属项目"
+                                      value={detail.project.projectId}
+                                      options={reassignProjectOptions}
+                                      onChange={(v) => void handleReassignSessionProject(sess.sessionUid, v)}
+                                      style={{ minWidth: 140 }}
+                                    />
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="sf-btn"
+                                    onClick={() => void handleUnclaimSession(sess.sessionUid)}
+                                    title="将该会话移出当前项目，退回下方待认领列表"
+                                  >
+                                    移出项目
+                                  </button>
                                   {props.openSession && (
                                     <button type="button" className="sf-btn" onClick={() => props.openSession!(sess.sessionId)}>
                                       跳转会话
@@ -1478,10 +1910,27 @@ export function ProjectsPage(props: {
                       )}
                     </div>
 
-                    {unassigned.length > 0 && (
-                      <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                          <strong style={{ fontSize: 13, color: "var(--sf-warn)" }}>待认领的未归属会话 ({unassigned.length})</strong>
+                    <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <strong style={{ fontSize: 13, color: unassigned.length > 0 ? "var(--sf-warn)" : "var(--sf-ink-2)" }}>
+                            待认领的未归属会话
+                          </strong>
+                          <span className="sf-num" style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
+                            {unassignedQuery.trim()
+                              ? `匹配 ${filteredUnassigned.length} / 共 ${unassigned.length} 条`
+                              : `共 ${unassigned.length} 条`}
+                          </span>
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <button
+                            type="button"
+                            className="sf-btn"
+                            disabled={syncingSessions}
+                            onClick={() => void handleSyncHostSessions()}
+                          >
+                            {syncingSessions ? "同步中…" : "同步 DSH 现有会话"}
+                          </button>
                           {detail.streams.length > 0 && (
                             <SfSelect
                               ariaLabel="认领目标工作线"
@@ -1492,31 +1941,72 @@ export function ProjectsPage(props: {
                             />
                           )}
                         </div>
-                        {unassigned.slice(0, 6).map((u) => (
-                          <div
-                            key={u.sessionUid}
-                            style={{
-                              display: "flex",
-                              justifyContent: "space-between",
-                              alignItems: "center",
-                              gap: 8,
-                              padding: "7px 10px",
-                              borderRadius: 7,
-                              background: "var(--sf-surface-subtle)",
-                              border: "1px solid var(--sf-border)",
-                            }}
-                          >
-                            <div style={{ minWidth: 0 }}>
-                              <div style={{ fontSize: 12.5, fontWeight: 500 }}>{u.title || "未命名会话"}</div>
-                              {u.cwd && <div className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>{u.cwd}</div>}
-                            </div>
-                            <button type="button" className="sf-btn sf-btn-primary" onClick={() => void handleClaimSession(u.sessionUid)}>
-                              归入本项目
-                            </button>
-                          </div>
-                        ))}
                       </div>
-                    )}
+
+                      {unassigned.length > 0 && (
+                        <input
+                          className="sf-input"
+                          placeholder="按会话标题或工作目录路径搜索过滤…"
+                          value={unassignedQuery}
+                          onChange={(e) => setUnassignedQuery(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                            if (e.key === "Escape" && unassignedQuery) {
+                              e.preventDefault();
+                              setUnassignedQuery("");
+                            }
+                          }}
+                        />
+                      )}
+
+                      {unassigned.length === 0 ? (
+                        <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
+                          当前没有未归属会话。可点击右上角「同步 DSH 现有会话」从左侧栏拉取未归档主会话。
+                        </div>
+                      ) : filteredUnassigned.length === 0 ? (
+                        <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
+                          未找到匹配「{unassignedQuery.trim()}」的未归属会话。
+                        </div>
+                      ) : (
+                        <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 280 }}>
+                          {filteredUnassigned.map((u) => (
+                            <div
+                              key={u.sessionUid}
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                gap: 8,
+                                padding: "7px 10px",
+                                borderRadius: 7,
+                                background: "var(--sf-surface-subtle)",
+                                border: "1px solid var(--sf-border)",
+                              }}
+                            >
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                  {u.title || "未命名会话"}
+                                </div>
+                                {u.cwd && (
+                                  <div className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                    {u.cwd}
+                                  </div>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                className="sf-btn sf-btn-primary"
+                                disabled={detail.project.status === "archived"}
+                                title={detail.project.status === "archived" ? "已归档项目不支持认领新会话，请先恢复推进" : undefined}
+                                onClick={() => void handleClaimSession(u.sessionUid)}
+                              >
+                                归入本项目
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </section>
                 </div>
               )}

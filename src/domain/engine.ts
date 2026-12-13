@@ -37,6 +37,7 @@ import {
 import {
   computeLineDiff,
   validateAndNormalizeAnswers,
+  type DeleteProjectResult,
   type DiffLine,
   type DocRecordView,
   type PresenceView,
@@ -55,6 +56,7 @@ import {
   type SessionView,
   type StreamView,
   type TimelineLinkView,
+  type UpdateProjectInput,
 } from "./projects.ts";
 import type {
   CreateProjectInput,
@@ -64,6 +66,7 @@ import type {
 } from "./storage-port.ts";
 import {
   distillEditPreference,
+  type AnalysisBatchProgressPatch,
   type AnalysisBatchView,
   type AnalysisOverviewView,
   type DecisionProposalView,
@@ -110,6 +113,7 @@ import type {
   VaultDocSummaryView,
   VaultImportBatchView,
 } from "./vault-push.ts";
+import { resolveMemoryScope, type MemoryScopeKind } from "./memory-scope.ts";
 import { measureAll, type TimelineTaskInput } from "./timeline.ts";
 import {
   errResult,
@@ -397,6 +401,217 @@ export class SuperfishEngine {
       return okResult(created, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
       return errResult("PROJECT_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Panel / Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  updateProject(
+    projectKey: string,
+    patch: UpdateProjectInput,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<ProjectSummaryView> {
+    if (!projectKey || projectKey.trim().length === 0) {
+      return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    }
+    if (patch.name !== undefined && patch.name.trim().length === 0) {
+      return errResult("INVALID_PROJECT_NAME", "项目名称不能为空");
+    }
+    if (patch.type !== undefined && !["code", "content", "ops", "mixed"].includes(patch.type)) {
+      return errResult("INVALID_PROJECT_TYPE", `不支持的项目类型：${String(patch.type)}`);
+    }
+    if (
+      patch.contentKind !== undefined
+      && patch.contentKind !== null
+      && patch.contentKind !== "video"
+      && patch.contentKind !== "article"
+    ) {
+      return errResult("INVALID_CONTENT_KIND", `不支持的内容子类型：${String(patch.contentKind)}`);
+    }
+    if (patch.status !== undefined && !["active", "paused", "archived"].includes(patch.status)) {
+      return errResult("INVALID_PROJECT_STATUS", `不支持的项目状态：${String(patch.status)}`);
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:projects",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const prevDetail = this.storage.getProjectDetail(projectKey.trim());
+        if (!prevDetail) return null;
+        const prevStatus = prevDetail.project.status;
+        const proj = this.storage.updateProject(projectKey.trim(), patch);
+        if (!proj) return null;
+        const eventType =
+          prevStatus !== "archived" && proj.status === "archived"
+            ? "project.archived"
+            : prevStatus === "archived" && proj.status !== "archived"
+              ? "project.restored"
+              : "project.updated";
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: eventType,
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "project", id: proj.projectId },
+          payload: {
+            key: proj.key,
+            name: proj.name,
+            type: proj.type,
+            contentKind: proj.contentKind,
+            previousStatus: prevStatus,
+            status: proj.status,
+          },
+          refs: [{ kind: "project", id: proj.projectId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: eventType,
+          targetKind: "project",
+          targetId: proj.projectId,
+          decision: "allow",
+          reason:
+            eventType === "project.archived"
+              ? "owner_archived_project"
+              : eventType === "project.restored"
+                ? "owner_restored_project"
+                : "owner_updated_project",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return proj;
+      });
+      if (!updated) return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("PROJECT_UPDATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Human Gate ONLY (NOT exposed on `EngineForTools`). Permanently deletes project record while detaching sessions and preserving memories. */
+  deleteProject(
+    projectKey: string,
+    params: {
+      readonly confirmed: boolean;
+      readonly actorId?: string;
+      readonly actorKind?: ActorKind;
+      readonly humanApprovalVerified?: boolean;
+      readonly attribution?: Partial<AttributionEnvelope>;
+    },
+  ): DomainResult<DeleteProjectResult> {
+    if (!projectKey || projectKey.trim().length === 0) {
+      return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    }
+    if (params?.confirmed !== true) {
+      return errResult(
+        "CONFIRMATION_REQUIRED",
+        "彻底删除项目属于不可逆操作，必须经二次确认（confirmed=true）后执行",
+      );
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId: params.actorId ?? "owner",
+      recordedBy: "panel:human_gate",
+      delegationRef: "human_gate:project.delete",
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) {
+      return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const existing = this.storage.getProjectDetail(projectKey.trim());
+      if (!existing) {
+        return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
+      }
+      const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
+      if (attr.actorKind !== "human" || humanVerified !== true) {
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.delete",
+          targetKind: "project",
+          targetId: existing.project.projectId,
+          decision: "deny",
+          reason: "彻底删除项目属于不可逆人门边界，必须由已验人类所有者显式确认",
+          traceId: nextId("trace"),
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return errResult("HUMAN_GATE_REQUIRED", "彻底删除项目属于不可逆操作，必须由已验人类所有者显式确认");
+      }
+
+      const policyRes = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "project.delete",
+        scopeKind: "project",
+        scopeId: existing.project.projectId,
+        humanApprovalVerified: humanVerified,
+        auditAction: "project.delete",
+        auditTargetKind: "project",
+        auditTargetId: existing.project.projectId,
+        attribution: attr,
+      });
+      if (!policyRes.ok || !policyRes.data.allowed) {
+        return errResult("POLICY_DENIED", policyRes.ok ? policyRes.data.reason : policyRes.message);
+      }
+
+      const deleted = this.storage.runControlTx(() => {
+        const res = this.storage.deleteProject(projectKey.trim());
+        if (!res) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.deleted",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "project", id: res.projectId },
+          payload: {
+            projectId: res.projectId,
+            key: res.key,
+            name: res.name,
+            detachedSessions: res.detachedSessions,
+            removedStreams: res.removedStreams,
+            detachedDocs: res.detachedDocs,
+            removedRoots: res.removedRoots,
+            removedKeyResults: res.removedKeyResults,
+            archivedRooms: res.archivedRooms,
+            detachedTickets: res.detachedTickets,
+            memoriesPreserved: true,
+          },
+          refs: [{ kind: "project", id: res.projectId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.deleted",
+          targetKind: "project",
+          targetId: res.projectId,
+          decision: "allow",
+          reason: `owner_deleted_project(sessions=${res.detachedSessions},streams=${res.removedStreams},docs=${res.detachedDocs},roots=${res.removedRoots},krs=${res.removedKeyResults},rooms=${res.archivedRooms},tickets=${res.detachedTickets})`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return res;
+      });
+      if (!deleted) return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
+      return okResult(deleted, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("PROJECT_DELETE_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -1104,6 +1319,18 @@ export class SuperfishEngine {
     }
   }
 
+  listSessionsByBot(botId: string): DomainResult<readonly SessionView[]> {
+    const cleanBotId = typeof botId === "string" ? botId.trim() : "";
+    if (cleanBotId.length === 0) {
+      return errResult("INVALID_BOT_ID", "BOT 标识不能为空");
+    }
+    try {
+      return okResult(this.storage.listSessionsByBot(cleanBotId));
+    } catch (err) {
+      return errResult("BOT_SESSIONS_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   claimSessionToProject(
     sessionUid: string,
     projectId: string,
@@ -1137,7 +1364,78 @@ export class SuperfishEngine {
       if (!updated) return errResult("CLAIM_FAILED", "Session or project not found");
       return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
-      return errResult("CLAIM_FAILED", err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("PROJECT_ARCHIVED:")) {
+        return errResult("PROJECT_ARCHIVED", msg.slice("PROJECT_ARCHIVED:".length).trim());
+      }
+      if (msg.startsWith("INVALID_STREAM:")) {
+        return errResult("INVALID_STREAM", msg.slice("INVALID_STREAM:".length).trim());
+      }
+      return errResult("CLAIM_FAILED", msg);
+    }
+  }
+
+  /** Panel / Owner Gate ONLY (NOT exposed on `EngineForTools`). Detaches a session from its project back to unassigned pool. */
+  unclaimSessionFromProject(
+    sessionUid: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<SessionView> {
+    if (!sessionUid || sessionUid.trim().length === 0) {
+      return errResult("INVALID_SESSION_UID", "会话标识不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:sessions",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const prev = this.storage.getSessionByUid(sessionUid.trim());
+        if (!prev) return null;
+        const sess = this.storage.unclaimSessionFromProject(sessionUid.trim());
+        if (!sess) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "session.unclaimed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "session", id: sess.sessionUid },
+          payload: {
+            previousProjectId: prev.projectId,
+            previousProjectKey: prev.projectKey,
+            previousStreamId: prev.streamId,
+          },
+          refs: [
+            { kind: "session", id: sess.sessionUid },
+            ...(prev.projectId ? [{ kind: "project", id: prev.projectId }] : []),
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "session.unclaimed",
+          targetKind: "session",
+          targetId: sess.sessionUid,
+          decision: "allow",
+          reason: prev.projectKey ? `unclaimed_from:${prev.projectKey}` : "owner_unclaimed_session",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return sess;
+      });
+      if (!updated) return errResult("SESSION_NOT_FOUND", `未找到会话：${sessionUid}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("UNCLAIM_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -1747,7 +2045,7 @@ export class SuperfishEngine {
     functionId: string,
     actorId: string,
     options?: CallAttributionOptions,
-  ): DomainResult<{ readonly botId: string; readonly functionId: string; readonly signalId: string }> {
+  ): DomainResult<{ readonly botId: string; readonly functionId: string; readonly signalId: string | null }> {
     const attr = resolveAttributionEnvelope({
       actorKind: options?.actorKind ?? "human",
       actorId,
@@ -1755,20 +2053,22 @@ export class SuperfishEngine {
       override: options?.attribution,
     });
     try {
-      const ok = this.storage.unmountBotFunction(botId, functionId, attr.actorId);
-      if (!ok) return errResult("UNMOUNT_FAILED", "Active mount not found");
-      // Strongest negative feedback signal: actively unmounting a function feeds HumanSignalBus!
-      const sig = this.storage.recordUnmountFeedbackSignal(botId, functionId, attr.actorId);
-      this.storage.appendEvent({
-        type: "bot.function_unmounted",
-        actor: { kind: attr.actorKind, id: attr.actorId },
-        subject: { kind: "bot", id: botId },
-        payload: { botId, functionId, signalId: sig.signalId, distilledCaseId: sig.distilledCaseId },
-        refs: [{ kind: "bot", id: botId }, { kind: "function", id: functionId }],
-        traceId: nextId("trace"),
+      const ok = this.storage.runControlTx(() => {
+        const unmounted = this.storage.unmountBotFunction(botId, functionId, attr.actorId);
+        if (!unmounted) return false;
+        this.storage.appendEvent({
+          type: "bot.function_unmounted",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "bot", id: botId },
+          payload: { botId, functionId },
+          refs: [{ kind: "bot", id: botId }, { kind: "function", id: functionId }],
+          traceId: nextId("trace"),
+        });
+        return true;
       });
+      if (!ok) return errResult("UNMOUNT_FAILED", "Active mount not found");
       return okResult(
-        { botId, functionId, signalId: sig.signalId },
+        { botId, functionId, signalId: null },
         [
           { kind: "invalidate_skills", reason: `unmounted:${botId}:${functionId}` },
           { kind: "refresh_panel", scope: "bots" },
@@ -2242,7 +2542,20 @@ export class SuperfishEngine {
 
   // ── M3: Search, 2-Hop Provenance, Memory, Vault Batch, Inject & Push ─────
 
-  writeMemory(input: Parameters<StoragePort["writeMemory"]>[0]): DomainResult<{
+  /**
+   * Append-only memory write (does NOT acquire or check `sf_bot_writers`).
+   * Scope resolution follows `resolveMemoryScope`: explicit `session` / `project` / `role`
+   * scopes are respected; omitted or `bot` defaults to the caller's `botId`; missing both
+   * fails loudly with `MEMORY_SCOPE_UNRESOLVED` and writes zero rows.
+   */
+  writeMemory(
+    input: Omit<Parameters<StoragePort["writeMemory"]>[0], "scopeKind" | "scopeId"> & {
+      readonly scopeKind?: MemoryScopeKind | null;
+      readonly scopeId?: string | null;
+      readonly botId?: string | null;
+      readonly sessionUid?: string | null;
+    },
+  ): DomainResult<{
     readonly entry: MemoryEntryView;
     readonly deduplicated: boolean;
   }> {
@@ -2252,15 +2565,42 @@ export class SuperfishEngine {
     if (!input.body || input.body.trim().length === 0) {
       return errResult("INVALID_MEMORY_BODY", "Memory body is required");
     }
+    const resolvedScope = resolveMemoryScope({
+      scopeKind: input.scopeKind,
+      scopeId: input.scopeId,
+      botId: input.botId,
+      sessionUid: input.sessionUid,
+    });
+    if (!resolvedScope.ok) {
+      return errResult(resolvedScope.code, resolvedScope.message);
+    }
     try {
-      const res = this.storage.writeMemory(input);
+      const res = this.storage.writeMemory({
+        scopeKind: resolvedScope.scopeKind,
+        scopeId: resolvedScope.scopeId,
+        kind: input.kind,
+        title: input.title,
+        body: input.body,
+        tags: input.tags,
+        sourceRefs: input.sourceRefs,
+        aiVisible: input.aiVisible,
+        createdByKind: input.createdByKind,
+        createdById: input.createdById,
+        origin: input.origin,
+        traceId: input.traceId,
+      });
       if (!res.ok) return errResult(res.code, res.message);
       if (!res.deduplicated) {
         this.storage.appendEvent({
           type: "memory.written",
           actor: { kind: input.createdByKind, id: input.createdById },
           subject: { kind: "memory", id: res.entry.entryId },
-          payload: { scopeKind: input.scopeKind, scopeId: input.scopeId, kind: input.kind, aiVisible: res.entry.aiVisible },
+          payload: {
+            scopeKind: resolvedScope.scopeKind,
+            scopeId: resolvedScope.scopeId,
+            kind: input.kind,
+            aiVisible: res.entry.aiVisible,
+          },
           refs: [{ kind: "memory", id: res.entry.entryId }],
           traceId: input.traceId ?? nextId("trace"),
         });
@@ -2279,6 +2619,18 @@ export class SuperfishEngine {
       return okResult(this.storage.listMemories(filter));
     } catch (err) {
       return errResult("MEMORY_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listBotSharedMemories(botId: string, limit?: number): DomainResult<readonly MemoryEntryView[]> {
+    const cleanBotId = typeof botId === "string" ? botId.trim() : "";
+    if (cleanBotId.length === 0) {
+      return errResult("INVALID_BOT_ID", "BOT 标识不能为空");
+    }
+    try {
+      return okResult(this.storage.listBotSharedMemories(cleanBotId, limit));
+    } catch (err) {
+      return errResult("BOT_MEMORIES_LIST_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -2970,6 +3322,42 @@ export class SuperfishEngine {
     }
   }
 
+  updateAnalysisBatchProgress(
+    batchId: string,
+    patch: AnalysisBatchProgressPatch,
+  ): DomainResult<AnalysisBatchView> {
+    try {
+      const updated = this.storage.updateAnalysisBatchProgress(batchId, patch);
+      if (!updated) return errResult("BATCH_NOT_FOUND", `未找到分析批次：${batchId}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "evolution" }]);
+    } catch (err) {
+      return errResult("ANALYSIS_PROGRESS_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  failAnalysisBatch(
+    batchId: string,
+    errorMessage: string,
+    processedCount?: number,
+    phase: "failed" | "aborted" = "failed",
+  ): DomainResult<AnalysisBatchView> {
+    try {
+      const updated = this.storage.failAnalysisBatch(batchId, errorMessage, processedCount, phase);
+      if (!updated) return errResult("BATCH_NOT_FOUND", `未找到分析批次：${batchId}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "evolution" }]);
+    } catch (err) {
+      return errResult("ANALYSIS_FAIL_UPDATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  reapStaleAnalysisBatches(activeBatchIds: ReadonlySet<string>, staleMs?: number): DomainResult<number> {
+    try {
+      return okResult(this.storage.reapStaleAnalysisBatches(activeBatchIds, staleMs));
+    } catch (err) {
+      return errResult("ANALYSIS_REAP_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   // ── M5: External Executors, 6-Layer Policies, Budgets, Backups & Flagship Preset
 
   listExecutors(): DomainResult<readonly ExecutorView[]> {
@@ -3618,6 +4006,7 @@ export type EngineForTools = Pick<
   | "readDocContent"
   | "getSessionByHostId"
   | "listSessions"
+  | "listSessionsByBot"
   | "listPresence"
   | "listRooms"
   | "listRoomMessages"
@@ -3633,6 +4022,7 @@ export type EngineForTools = Pick<
   | "planDelegation"
   | "writeMemory"
   | "listMemories"
+  | "listBotSharedMemories"
   | "getMemoryDetail"
   | "searchFederated"
   | "resolveProvenance2Hop"
@@ -3668,6 +4058,7 @@ export const ENGINE_FOR_TOOLS_METHODS = [
   "readDocContent",
   "getSessionByHostId",
   "listSessions",
+  "listSessionsByBot",
   "listPresence",
   "listRooms",
   "listRoomMessages",
@@ -3683,6 +4074,7 @@ export const ENGINE_FOR_TOOLS_METHODS = [
   "planDelegation",
   "writeMemory",
   "listMemories",
+  "listBotSharedMemories",
   "getMemoryDetail",
   "searchFederated",
   "resolveProvenance2Hop",
@@ -3761,6 +4153,8 @@ export type EngineForPanel = Pick<
   | "listProjects"
   | "getProjectDetail"
   | "createProject"
+  | "updateProject"
+  | "deleteProject"
   | "bindProjectRoot"
   | "addProjectRoot"
   | "removeProjectRoot"
@@ -3779,7 +4173,9 @@ export type EngineForPanel = Pick<
   | "readDocContent"
   | "updateStreamWeight"
   | "listSessions"
+  | "listSessionsByBot"
   | "claimSessionToProject"
+  | "unclaimSessionFromProject"
   | "switchSessionBot"
   | "listPresence"
   | "upsertPresence"
@@ -3810,6 +4206,7 @@ export type EngineForPanel = Pick<
   | "buildAvoidDraftFromMountedFunctions"
   | "writeMemory"
   | "listMemories"
+  | "listBotSharedMemories"
   | "getMemoryDetail"
   | "setMemoryAiVisible"
   | "searchFederated"
@@ -3835,6 +4232,9 @@ export type EngineForPanel = Pick<
   | "getAnalysisOverview"
   | "pullNextAnalysisBatch"
   | "reportAnalysisBatch"
+  | "updateAnalysisBatchProgress"
+  | "failAnalysisBatch"
+  | "reapStaleAnalysisBatches"
   | "enqueueAiTask"
   | "listAiTasks"
   | "listExecutors"
@@ -3879,6 +4279,8 @@ export type EngineForRuntime = Pick<
   | "listPublishedFunctionsForSkills"
   | "getFunctionDetail"
   | "acquireBotWriter"
+  | "listSessionsByBot"
+  | "listBotSharedMemories"
   | "searchFederated"
   | "assembleInjectContext"
 >;
@@ -3895,4 +4297,9 @@ export type EngineForWorker = Pick<
   | "completeAiTask"
   | "parkAiTask"
   | "proposeEvolutionItem"
+  | "getAnalysisOverview"
+  | "updateAnalysisBatchProgress"
+  | "reportAnalysisBatch"
+  | "failAnalysisBatch"
+  | "reapStaleAnalysisBatches"
 >;

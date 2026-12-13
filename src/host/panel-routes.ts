@@ -16,6 +16,8 @@ import type { ActorKind } from "../domain/executors-policy.ts";
 import { nowIso } from "../domain/ids.ts";
 import type { ProvenanceNodeKind } from "../domain/search-provenance.ts";
 import type { DomainResult, Effect } from "../domain/types.ts";
+import type { DshAgentDefaultModelLike, DshLlmRuntimeLike } from "../app/ai-task-worker.ts";
+import type { AnalysisRunner } from "../app/analysis-runner.ts";
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
 import type { ExternalExecutorRunner } from "./external-executor-runner.ts";
 import type { QuestionRouterController } from "./question-waterfall.ts";
@@ -250,6 +252,14 @@ export interface PanelRouteDeps {
   readonly ctx: HostContextLike;
   readonly outbox: EffectsOutbox;
   readonly triggerWorkerTick?: () => Promise<unknown>;
+  readonly analysisRunner?: AnalysisRunner;
+  readonly llm?: DshLlmRuntimeLike | null;
+  readonly agentDefaultModel?: DshAgentDefaultModelLike | null;
+  readonly syncHostSessions?: () => Promise<{
+    readonly synced: number;
+    readonly skippedArchived: number;
+    readonly skippedSubagentOrBlank: number;
+  }>;
   readonly executorRunner?: ExternalExecutorRunner;
   readonly questionRouter?: QuestionRouterController;
   readonly allowUnauthenticatedLocalOwner?: boolean;
@@ -418,6 +428,79 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
 
       if (method === "GET" && seg.length === 2 && seg[0] === "projects" && SAFE_ID_RE.test(seg[1]!)) {
         await respondDomain(deps.engine.getProjectDetail(seg[1]!));
+        return;
+      }
+
+      if (method === "PATCH" && seg.length === 2 && seg[0] === "projects" && SAFE_ID_RE.test(seg[1]!)) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        if (b.type !== undefined && !["code", "content", "ops", "mixed"].includes(String(b.type))) {
+          sendJson(res, 400, envelope(false, null, { code: "INVALID_PROJECT_TYPE", message: `不支持的项目类型：${String(b.type)}` }));
+          return;
+        }
+        if (
+          b.contentKind !== undefined
+          && b.contentKind !== null
+          && b.contentKind !== "video"
+          && b.contentKind !== "article"
+        ) {
+          sendJson(res, 400, envelope(false, null, { code: "INVALID_CONTENT_KIND", message: `不支持的内容子类型：${String(b.contentKind)}` }));
+          return;
+        }
+        if (b.status !== undefined && !["active", "paused", "archived"].includes(String(b.status))) {
+          sendJson(res, 400, envelope(false, null, { code: "INVALID_PROJECT_STATUS", message: `不支持的项目状态：${String(b.status)}` }));
+          return;
+        }
+        const actor = actorFromBody(b, isOwner);
+        await respondDomain(
+          deps.engine.updateProject(
+            seg[1]!,
+            {
+              ...(typeof b.name === "string" ? { name: b.name } : {}),
+              ...(b.type !== undefined ? { type: String(b.type) as "code" | "content" | "ops" | "mixed" } : {}),
+              ...(b.contentKind !== undefined
+                ? { contentKind: b.contentKind === "video" || b.contentKind === "article" ? b.contentKind : null }
+                : {}),
+              ...(b.status !== undefined ? { status: String(b.status) as "active" | "paused" | "archived" } : {}),
+            },
+            actor,
+            panelAttribution(isOwner, actor),
+          ),
+        );
+        return;
+      }
+
+      if (method === "DELETE" && seg.length === 2 && seg[0] === "projects" && SAFE_ID_RE.test(seg[1]!)) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const b = bodyRes.body;
+        const confirmed = b.confirmed === true || sp.get("confirm") === "1";
+        const actor = actorFromBody(b, isOwner);
+        const attr = panelAttribution(isOwner, actor, "human_gate:project.delete");
+        await respondDomain(
+          deps.engine.deleteProject(seg[1]!, {
+            confirmed,
+            actorId: actor,
+            actorKind: attr.actorKind,
+            humanApprovalVerified: attr.humanApprovalVerified,
+            attribution: attr.attribution,
+          }),
+        );
         return;
       }
 
@@ -774,6 +857,18 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
         return;
       }
 
+      if (method === "POST" && parsed.subpath === "/sessions/sync") {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const stats = deps.syncHostSessions
+          ? await deps.syncHostSessions()
+          : { synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0 };
+        sendJson(res, 200, envelope(true, stats, null));
+        return;
+      }
+
       if (method === "POST" && seg.length === 3 && seg[0] === "sessions" && seg[2] === "claim" && SAFE_ID_RE.test(seg[1]!)) {
         const bodyRes = await readJsonBody(req);
         if (!bodyRes.ok) {
@@ -790,6 +885,23 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
             actor,
             panelAttribution(isOwner, actor),
           ),
+        );
+        return;
+      }
+
+      if (method === "POST" && seg.length === 3 && seg[0] === "sessions" && seg[2] === "unclaim" && SAFE_ID_RE.test(seg[1]!)) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const bodyRes = await readJsonBody(req);
+        if (!bodyRes.ok) {
+          sendJson(res, bodyRes.status, envelope(false, null, { code: bodyRes.code, message: bodyRes.message }));
+          return;
+        }
+        const actor = actorFromBody(bodyRes.body, isOwner);
+        await respondDomain(
+          deps.engine.unclaimSessionFromProject(seg[1]!, actor, panelAttribution(isOwner, actor)),
         );
         return;
       }
@@ -908,6 +1020,28 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
 
       if (method === "GET" && seg.length === 2 && seg[0] === "bots" && SAFE_ID_RE.test(seg[1]!)) {
         await respondDomain(deps.engine.getBotDetail(seg[1]!));
+        return;
+      }
+
+      if (method === "GET" && seg.length === 3 && seg[0] === "bots" && seg[2] === "sessions" && SAFE_ID_RE.test(seg[1]!)) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        await respondDomain(deps.engine.listSessionsByBot(seg[1]!));
+        return;
+      }
+
+      if (method === "GET" && seg.length === 3 && seg[0] === "bots" && seg[2] === "memories" && SAFE_ID_RE.test(seg[1]!)) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const rawLimit = sp.get("limit");
+        const parsedLimit = rawLimit !== null ? Number(rawLimit) : 50;
+        await respondDomain(
+          deps.engine.listBotSharedMemories(seg[1]!, Number.isFinite(parsedLimit) ? parsedLimit : 50),
+        );
         return;
       }
 
@@ -1467,6 +1601,7 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
 
       // ── M4 DecisionHub (Ready-Only), HumanSignalBus & AiTaskWorker ───────
       if (method === "GET" && parsed.subpath === "/evolution/inbox") {
+        deps.analysisRunner?.reapStaleRunningBatches();
         await respondDomain(deps.engine.getEvolutionInbox());
         return;
       }
@@ -1650,6 +1785,7 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
       }
 
       if (method === "GET" && parsed.subpath === "/analysis/overview") {
+        deps.analysisRunner?.reapStaleRunningBatches();
         await respondDomain(deps.engine.getAnalysisOverview());
         return;
       }
@@ -1664,13 +1800,62 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
         const gk = ["vault_analysis", "corpus_triage", "corpus_distill"].includes(String(b.groupKind))
           ? (String(b.groupKind) as "vault_analysis" | "corpus_triage" | "corpus_distill")
           : "vault_analysis";
-        await respondDomain(
-          deps.engine.pullNextAnalysisBatch({
-            groupKind: gk,
-            batchSize: typeof b.batchSize === "number" ? b.batchSize : undefined,
-            analystSessionUid: typeof b.analystSessionUid === "string" ? b.analystSessionUid : null,
-          }),
+        const pulled = deps.engine.pullNextAnalysisBatch({
+          groupKind: gk,
+          batchSize: typeof b.batchSize === "number" ? b.batchSize : undefined,
+          analystSessionUid: typeof b.analystSessionUid === "string" ? b.analystSessionUid : null,
+        });
+        if (!pulled.ok) {
+          await respondDomain(pulled);
+          return;
+        }
+        const shouldAutoRun = b.autoRun === true && pulled.data.items.length > 0 && Boolean(deps.analysisRunner);
+        if (shouldAutoRun && deps.analysisRunner) {
+          deps.analysisRunner.startBatch(pulled.data.batch, pulled.data.items);
+        }
+        if (pulled.effects.length > 0) {
+          await deps.outbox.flush(pulled.effects);
+        }
+        sendJson(
+          res,
           201,
+          envelope(
+            true,
+            {
+              batch: pulled.data.batch,
+              items: pulled.data.items,
+              running: shouldAutoRun,
+            },
+            null,
+          ),
+        );
+        return;
+      }
+
+      if (
+        method === "POST"
+        && seg.length === 4
+        && seg[0] === "analysis"
+        && seg[1] === "batches"
+        && seg[3] === "abort"
+        && SAFE_ID_RE.test(seg[2]!)
+      ) {
+        if (!isOwner) {
+          denyOwnerRequired();
+          return;
+        }
+        const batchId = seg[2]!;
+        if (deps.analysisRunner) {
+          const aborted = deps.analysisRunner.abortBatch(batchId);
+          if (!aborted.ok) {
+            sendJson(res, 404, envelope(false, null, { code: "BATCH_NOT_FOUND", message: aborted.message ?? `未找到分析批次：${batchId}` }));
+            return;
+          }
+          sendJson(res, 200, envelope(true, aborted, null));
+          return;
+        }
+        await respondDomain(
+          deps.engine.failAnalysisBatch(batchId, "已由用户手动中止", undefined, "aborted"),
         );
         return;
       }
@@ -1733,6 +1918,89 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
       }
 
       // ── M5 Settings, Executors, 6-Layer Policies, Budgets, Backups & Flagship Preset
+      if (method === "GET" && parsed.subpath === "/llm/models") {
+        const llmSvc = deps.llm ?? safeService<DshLlmRuntimeLike>(deps.ctx, "llm");
+        const defaultModelSvc =
+          deps.agentDefaultModel ?? safeService<DshAgentDefaultModelLike>(deps.ctx, "agentDefaultModel");
+
+        let defaultSelection: { readonly provider: string; readonly model: string } | null = null;
+        try {
+          const sel = defaultModelSvc?.currentSelection?.();
+          if (
+            sel
+            && typeof sel.provider === "string"
+            && sel.provider.trim().length > 0
+            && typeof sel.model === "string"
+            && sel.model.trim().length > 0
+          ) {
+            defaultSelection = { provider: sel.provider.trim(), model: sel.model.trim() };
+          }
+        } catch {
+          defaultSelection = null;
+        }
+
+        const providers: Array<{
+          readonly id: string;
+          readonly name: string;
+          readonly models: ReadonlyArray<{
+            readonly id: string;
+            readonly name: string;
+            readonly description?: string;
+            readonly ref: string;
+          }>;
+        }> = [];
+
+        if (llmSvc && typeof llmSvc.listProviders === "function") {
+          try {
+            const rawProviders = await llmSvc.listProviders();
+            for (const p of rawProviders) {
+              const pId = typeof p === "string" ? p.trim() : String(p?.id ?? "").trim();
+              if (!pId) continue;
+              const pName = typeof p === "string" ? pId : (String(p?.name ?? "").trim() || pId);
+              const models: Array<{
+                readonly id: string;
+                readonly name: string;
+                readonly description?: string;
+                readonly ref: string;
+              }> = [];
+              if (typeof llmSvc.listModels === "function") {
+                try {
+                  const rawModels = await llmSvc.listModels(pId);
+                  for (const m of rawModels) {
+                    if (typeof m === "string" && m.trim()) {
+                      const mId = m.trim();
+                      models.push({ id: mId, name: mId, ref: `model:${pId}/${mId}` });
+                    } else if (m && typeof m === "object") {
+                      const mId = String(m.id ?? m.model ?? "").trim();
+                      if (!mId) continue;
+                      const mName = typeof m.name === "string" && m.name.trim() ? m.name.trim() : mId;
+                      const desc =
+                        typeof m.description === "string" && m.description.trim()
+                          ? m.description.trim()
+                          : undefined;
+                      models.push({
+                        id: mId,
+                        name: mName,
+                        ...(desc ? { description: desc } : {}),
+                        ref: `model:${pId}/${mId}`,
+                      });
+                    }
+                  }
+                } catch {
+                  // Single provider catalog error must not block other providers
+                }
+              }
+              providers.push({ id: pId, name: pName, models });
+            }
+          } catch {
+            // Graceful fallback when llm service throws
+          }
+        }
+
+        sendJson(res, 200, envelope(true, { defaultSelection, providers }, null));
+        return;
+      }
+
       if (method === "GET" && parsed.subpath === "/settings/overview") {
         const quietSetting = deps.engine.getSetting("quiet_mode");
         const autoAnswerSetting = deps.engine.getSetting("auto_answer_questions");

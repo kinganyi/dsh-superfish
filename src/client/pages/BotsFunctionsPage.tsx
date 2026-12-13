@@ -16,8 +16,14 @@ import {
   type DelegationPlanDto,
   type FunctionBriefDto,
   type FunctionDetailDto,
+  type MemoryEntryDto,
   type SessionDto,
 } from "../api.ts";
+import {
+  labelSubject,
+  MEMORY_KIND_ZH,
+  SESSION_STATUS_META,
+} from "../i18n-labels.ts";
 import { Badge, ErrorBanner, StatusDot } from "../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
 
@@ -43,7 +49,7 @@ const CASE_SOURCE_ZH: Readonly<Record<string, string>> = {
   manual: "手动录入",
   human_tag: "会话标注",
   edit_diff: "改后采纳留档",
-  reject_reason: "拒绝/卸载负反馈",
+  reject_reason: "拒绝负反馈",
   replay: "后台回放",
 };
 
@@ -58,6 +64,39 @@ const CASE_KIND_OPTIONS: readonly SfSelectOption<"golden" | "negative">[] = [
   { value: "golden", label: "正例（希望保持的做法）" },
   { value: "negative", label: "反例（必须避免的做法）" },
 ];
+
+function formatShortTimestamp(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  return iso.length >= 16 ? iso.slice(5, 16).replace("T", " ") : iso;
+}
+
+function resolveMemoryOriginLabel(
+  mem: MemoryEntryDto,
+  sessionsById: ReadonlyMap<string, SessionDto>,
+  botName: string,
+): string {
+  if (Array.isArray(mem.sourceRefs)) {
+    for (const rawRef of mem.sourceRefs) {
+      if (!rawRef || typeof rawRef !== "object") continue;
+      const ref = rawRef as Record<string, unknown>;
+      const refKind = typeof ref.kind === "string" ? ref.kind : "";
+      const refId = typeof ref.id === "string" ? ref.id.trim() : "";
+      if (refKind === "session" && refId) {
+        const matched = sessionsById.get(refId);
+        return matched?.title
+          ? `来自会话「${matched.title}」`
+          : `来自会话 ${refId.slice(0, 14)}`;
+      }
+    }
+  }
+  const kind = mem.createdByKind ?? "";
+  const id = mem.createdById ?? "";
+  if (kind === "bot") {
+    return id === mem.scopeId ? `由 ${botName} 沉淀` : `由 ${labelSubject(kind, id)} 沉淀`;
+  }
+  if (kind) return `来源：${labelSubject(kind, id || "unknown")}`;
+  return "BOT 共享经验";
+}
 
 export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => void }): ReactNode {
   const [subView, setSubView] = useState<SubView>("bots");
@@ -114,7 +153,14 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
   const [delegationTask, setDelegationTask] = useState<string>("");
   const [delegationPlan, setDelegationPlan] = useState<DelegationPlanDto | null>(null);
 
+  // Selected BOT's sessions & shared BOT-scope memories (race-protected)
+  const [botSessions, setBotSessions] = useState<readonly SessionDto[]>([]);
+  const [botMemories, setBotMemories] = useState<readonly MemoryEntryDto[]>([]);
+  const [botExtrasLoading, setBotExtrasLoading] = useState<boolean>(false);
+  const [botExtrasError, setBotExtrasError] = useState<{ readonly code: string; readonly message: string } | null>(null);
+
   const fnReqSeqRef = useRef<number>(0);
+  const botExtrasReqSeqRef = useRef<number>(0);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -166,6 +212,44 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
     setAddingCase(false);
   }, []);
 
+  const loadBotExtras = useCallback(async (botId: string) => {
+    const mySeq = ++botExtrasReqSeqRef.current;
+    if (!botId) {
+      setBotSessions([]);
+      setBotMemories([]);
+      setBotExtrasError(null);
+      setBotExtrasLoading(false);
+      return;
+    }
+    setBotExtrasLoading(true);
+    setBotExtrasError(null);
+    const [sessRes, memRes] = await Promise.all([
+      fetchSuperfish<readonly SessionDto[]>(`/bots/${encodeURIComponent(botId)}/sessions`),
+      fetchSuperfish<readonly MemoryEntryDto[]>(`/bots/${encodeURIComponent(botId)}/memories?limit=50`),
+    ]);
+    if (mySeq !== botExtrasReqSeqRef.current) return;
+    if (sessRes.ok) {
+      setBotSessions(sessRes.data);
+    } else {
+      setBotSessions([]);
+    }
+    if (memRes.ok) {
+      setBotMemories(memRes.data);
+    } else {
+      setBotMemories([]);
+    }
+    if (!sessRes.ok || !memRes.ok) {
+      const errParts: string[] = [];
+      if (!sessRes.ok) errParts.push(`会话列表：${sessRes.message}`);
+      if (!memRes.ok) errParts.push(`共享经验：${memRes.message}`);
+      setBotExtrasError({
+        code: !sessRes.ok ? sessRes.code : (!memRes.ok ? memRes.code : "LOAD_FAILED"),
+        message: `加载该 BOT 关联数据失败（${errParts.join("；")}）`,
+      });
+    }
+    setBotExtrasLoading(false);
+  }, []);
+
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
@@ -194,6 +278,10 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
     if (selectedFnId) void loadFnDetail(selectedFnId);
     else setFnDetail(null);
   }, [selectedFnId, loadFnDetail]);
+
+  useEffect(() => {
+    void loadBotExtras(selectedBotId);
+  }, [selectedBotId, loadBotExtras]);
 
   const handleCreateBot = async (): Promise<void> => {
     setError(null);
@@ -360,7 +448,7 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
       return;
     }
     if (mounted) {
-      setNotice("已卸载该职能，并自动作为负反馈信号沉淀至进化闭环");
+      setNotice("已卸载该职能，并同步更新 DSH 技能目录");
     }
     await loadAll();
     if (selectedFnId === fnId) await loadFnDetail(fnId);
@@ -540,6 +628,19 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
     return sessions.find((s) => s.sessionUid === writer.sessionUid || s.sessionId === writer.hostSessionId) ?? null;
   }, [selectedBot?.activeWriter, sessions]);
 
+  const sessionsLookupMap = useMemo(() => {
+    const map = new Map<string, SessionDto>();
+    for (const s of sessions) {
+      map.set(s.sessionUid, s);
+      map.set(s.sessionId, s);
+    }
+    for (const s of botSessions) {
+      map.set(s.sessionUid, s);
+      map.set(s.sessionId, s);
+    }
+    return map;
+  }, [sessions, botSessions]);
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void loadAll()} />}
@@ -696,7 +797,9 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
                             </span>
                           </span>
                         ) : (
-                          <span style={{ color: "var(--sf-ink-2)" }}>当前无会话持锁，任一活跃会话可按需独占获取写权。</span>
+                          <span style={{ color: "var(--sf-ink-2)" }}>
+                            当前无会话持锁（单写者仅保护人格/红线/职能等整包配置；记忆采用追加式写入，多会话无需抢锁）。
+                          </span>
                         )}
                       </div>
                       <button
@@ -825,7 +928,7 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
                     <div>
                       <strong style={{ fontSize: 14 }}>装配职能（已挂载 {selectedBot.mountedFunctions.length} / {functions.length}）</strong>
                       <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
-                        挂载变更会实时同步至 DSH 技能目录；主动卸载会自动记录为负反馈信号
+                        挂载或卸载变更会实时同步至 DSH 技能目录
                       </div>
                     </div>
                   </div>
@@ -920,6 +1023,170 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
                       );
                     })}
                   </div>
+                </section>
+
+                {botExtrasError && (
+                  <ErrorBanner
+                    code={botExtrasError.code}
+                    message={botExtrasError.message}
+                    onRetry={() => void loadBotExtras(selectedBot.botId)}
+                  />
+                )}
+
+                {/* Selected BOT's Multi-Session Overview */}
+                <section className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <div>
+                      <strong style={{ fontSize: 14 }}>该 BOT 名下的会话 ({botSessions.length})</strong>
+                      <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
+                        同一 BOT 在不同会话中各自保持独立对话上下文，但共享人格、能力与下方 BOT 级经验
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="sf-btn"
+                      style={{ padding: "3px 9px", fontSize: 12 }}
+                      disabled={botExtrasLoading}
+                      onClick={() => void loadBotExtras(selectedBot.botId)}
+                    >
+                      {botExtrasLoading ? "刷新中…" : "刷新"}
+                    </button>
+                  </div>
+
+                  {botExtrasLoading && botSessions.length === 0 ? (
+                    <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)", padding: "6px 2px" }}>正在加载会话列表…</div>
+                  ) : botSessions.length === 0 ? (
+                    <div
+                      style={{
+                        padding: "12px 14px",
+                        borderRadius: 8,
+                        background: "var(--sf-surface-subtle)",
+                        border: "1px dashed var(--sf-border)",
+                        fontSize: 12.5,
+                        color: "var(--sf-ink-3)",
+                      }}
+                    >
+                      该 BOT 暂无登记在册的会话。在 DSH 打开会话并绑定到「{selectedBot.name}」后，将自动出现在这里。
+                    </div>
+                  ) : (
+                    <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 220 }}>
+                      {botSessions.map((sess) => {
+                        const statusMeta = SESSION_STATUS_META[sess.status] ?? { label: sess.status, tone: "neutral" as const };
+                        return (
+                          <div
+                            key={sess.sessionUid}
+                            style={{
+                              display: "flex",
+                              justifyContent: "space-between",
+                              alignItems: "center",
+                              gap: 10,
+                              padding: "8px 11px",
+                              borderRadius: 8,
+                              background: "var(--sf-surface-subtle)",
+                              border: "1px solid var(--sf-border)",
+                            }}
+                          >
+                            <div style={{ minWidth: 0, flex: 1, display: "flex", flexDirection: "column", gap: 3 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <StatusDot tone={statusMeta.tone} />
+                                <strong style={{ fontSize: 13 }}>
+                                  {sess.title?.trim() || `会话 ${sess.sessionId.slice(0, 12)}`}
+                                </strong>
+                                <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
+                                <Badge tone={sess.projectKey ? "accent" : "neutral"}>
+                                  {sess.projectKey ? `项目 · ${sess.projectKey}` : "未归属项目"}
+                                </Badge>
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: 11.5,
+                                  color: "var(--sf-ink-3)",
+                                  whiteSpace: "nowrap",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                }}
+                                title={sess.cwd ?? undefined}
+                              >
+                                {sess.cwd ? `目录：${sess.cwd}` : "目录：未记录"}
+                              </div>
+                            </div>
+                            <div style={{ fontSize: 11.5, color: "var(--sf-ink-3)", whiteSpace: "nowrap", flexShrink: 0 }}>
+                              活跃：{formatShortTimestamp(sess.lastSeenAt ?? sess.openedAt)}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+
+                {/* Selected BOT's Shared Memories */}
+                <section className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <div>
+                      <strong style={{ fontSize: 14 }}>该 BOT 共享经验 ({botMemories.length})</strong>
+                      <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
+                        同一 BOT 的多会话自动共享此处经验，追加式写入无需抢锁
+                      </div>
+                    </div>
+                  </div>
+
+                  {botExtrasLoading && botMemories.length === 0 ? (
+                    <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)", padding: "6px 2px" }}>正在加载共享经验…</div>
+                  ) : botMemories.length === 0 ? (
+                    <div
+                      style={{
+                        padding: "12px 14px",
+                        borderRadius: 8,
+                        background: "var(--sf-surface-subtle)",
+                        border: "1px dashed var(--sf-border)",
+                        fontSize: 12.5,
+                        color: "var(--sf-ink-3)",
+                      }}
+                    >
+                      该 BOT 暂未沉淀共享经验。任一属于「{selectedBot.name}」的会话默认写入记忆后，会自动汇总于此并对其他会话可见。
+                    </div>
+                  ) : (
+                    <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 280 }}>
+                      {botMemories.map((mem) => {
+                        const kindLabel = MEMORY_KIND_ZH[mem.kind] ?? mem.kind;
+                        const excerpt = mem.body.replace(/\s+/g, " ").trim();
+                        const originLabel = resolveMemoryOriginLabel(mem, sessionsLookupMap, selectedBot.name);
+                        return (
+                          <div
+                            key={mem.entryId}
+                            style={{
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 4,
+                              padding: "9px 11px",
+                              borderRadius: 8,
+                              background: "var(--sf-surface-subtle)",
+                              border: "1px solid var(--sf-border)",
+                            }}
+                          >
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <Badge tone="accent">{kindLabel}</Badge>
+                                <strong style={{ fontSize: 13 }}>{mem.title}</strong>
+                                {!mem.aiVisible && <Badge tone="warn">仅人类可见</Badge>}
+                              </div>
+                              <span style={{ fontSize: 11.5, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>
+                                更新：{formatShortTimestamp(mem.updatedAt)}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)", lineHeight: 1.5 }}>
+                              {excerpt.length > 180 ? `${excerpt.slice(0, 180)}…` : excerpt}
+                            </div>
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+                              <span>{originLabel}</span>
+                              <span>召回 {mem.accessCount} 次</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
                 </section>
               </div>
             )}
@@ -1175,7 +1442,7 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
                   )}
                   {fnDetail.cases.length === 0 ? (
                     <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
-                      尚无历史用例（全新领域将触发诚实冷启动提示；您在进化页的改后采纳、拒绝与主动卸载都会自动沉淀对照用例）。
+                      尚无历史用例（全新领域将触发诚实冷启动提示；您在进化页的改后采纳、拒绝与对话标注都会自动沉淀对照用例）。
                     </div>
                   ) : (
                     <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 240 }}>

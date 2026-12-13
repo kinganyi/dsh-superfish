@@ -10,6 +10,7 @@ import {
   deriveProjectKey,
   matchProjectRootByCwd,
   normalizePathString,
+  type DeleteProjectResult,
   type DocRecordView,
   type PresenceView,
   type ProjectDetailView,
@@ -26,6 +27,7 @@ import {
   type SessionView,
   type StreamView,
   type TimelineLinkView,
+  type UpdateProjectInput,
 } from "../domain/projects.ts";
 import type {
   CreateProjectInput,
@@ -706,6 +708,158 @@ export class M1ProjectsStore {
     return this.buildProjectSummary(row);
   }
 
+  updateProject(projectKey: string, patch: UpdateProjectInput): ProjectSummaryView | null {
+    const now = nowIso();
+    const projectId = inImmediateTx(this.db, () => {
+      const existing = this.db
+        .prepare("SELECT * FROM sf_projects WHERE key = ? OR project_id = ?")
+        .get(projectKey, projectKey);
+      if (!existing) return null;
+      const pid = String(existing.project_id);
+
+      let nextName = String(existing.name);
+      if (patch.name !== undefined) {
+        const trimmed = patch.name.trim();
+        if (trimmed.length === 0) {
+          throw new Error("INVALID_PROJECT_NAME: 项目名称不能为空");
+        }
+        nextName = trimmed;
+      }
+
+      let nextType = String(existing.type) as "code" | "content" | "ops" | "mixed";
+      if (patch.type !== undefined) {
+        if (!["code", "content", "ops", "mixed"].includes(patch.type)) {
+          throw new Error(`INVALID_PROJECT_TYPE: 不支持的项目类型 ${String(patch.type)}`);
+        }
+        nextType = patch.type;
+      }
+
+      let nextContentKind: "video" | "article" | null = null;
+      if (nextType === "content") {
+        if (patch.contentKind !== undefined) {
+          nextContentKind =
+            patch.contentKind === "video" || patch.contentKind === "article"
+              ? patch.contentKind
+              : null;
+        } else {
+          const existingKind = existing.content_kind;
+          nextContentKind =
+            existingKind === "video" || existingKind === "article" ? existingKind : null;
+        }
+      }
+
+      let nextStatus = String(existing.status) as "active" | "paused" | "archived";
+      if (patch.status !== undefined) {
+        if (!["active", "paused", "archived"].includes(patch.status)) {
+          throw new Error(`INVALID_PROJECT_STATUS: 不支持的项目状态 ${String(patch.status)}`);
+        }
+        nextStatus = patch.status;
+      }
+
+      const nextArchivedAt =
+        nextStatus === "archived"
+          ? (String(existing.status) === "archived" && existing.archived_at ? String(existing.archived_at) : now)
+          : null;
+
+      this.db
+        .prepare(
+          `UPDATE sf_projects
+           SET name = ?, type = ?, content_kind = ?, status = ?, archived_at = ?, updated_at = ?
+           WHERE project_id = ?`,
+        )
+        .run(nextName, nextType, nextContentKind, nextStatus, nextArchivedAt, now, pid);
+      return pid;
+    });
+    if (!projectId) return null;
+    const updated = this.db.prepare("SELECT * FROM sf_projects WHERE project_id = ?").get(projectId)!;
+    return this.buildProjectSummary(updated);
+  }
+
+  deleteProject(projectKey: string): DeleteProjectResult | null {
+    const now = nowIso();
+    return inImmediateTx(this.db, () => {
+      const proj = this.db
+        .prepare("SELECT project_id, key, name FROM sf_projects WHERE key = ? OR project_id = ?")
+        .get(projectKey, projectKey);
+      if (!proj) return null;
+      const projectId = String(proj.project_id);
+      const key = String(proj.key);
+      const name = String(proj.name);
+
+      // Ordered FK-safe cleanup across all 11 tables referencing sf_projects (ZERO memory.sqlite deletion!)
+      const sessRes = this.db
+        .prepare("UPDATE sf_sessions SET project_id = NULL, stream_id = NULL, last_seen_at = ? WHERE project_id = ?")
+        .run(now, projectId);
+      this.db
+        .prepare(
+          `UPDATE sf_sessions SET stream_id = NULL, last_seen_at = ?
+           WHERE stream_id IN (SELECT stream_id FROM sf_streams WHERE project_id = ?)`,
+        )
+        .run(now, projectId);
+
+      this.db
+        .prepare("UPDATE sf_session_presence SET project_id = NULL, updated_at = ? WHERE project_id = ?")
+        .run(now, projectId);
+
+      const docRes = this.db
+        .prepare("UPDATE sf_docs SET project_id = NULL, updated_at = ? WHERE project_id = ?")
+        .run(now, projectId);
+
+      const roomRes = this.db
+        .prepare("UPDATE sf_rooms SET project_id = NULL, status = 'archived', updated_at = ? WHERE project_id = ?")
+        .run(now, projectId);
+
+      this.db
+        .prepare("UPDATE sf_approvals SET project_id = NULL WHERE project_id = ?")
+        .run(projectId);
+
+      this.db
+        .prepare("UPDATE sf_attention SET project_id = NULL WHERE project_id = ?")
+        .run(projectId);
+
+      const ticketRes = this.db
+        .prepare("UPDATE sf_question_tickets SET project_id = NULL, stream_id = NULL WHERE project_id = ?")
+        .run(projectId);
+      this.db
+        .prepare(
+          `UPDATE sf_question_tickets SET stream_id = NULL
+           WHERE stream_id IN (SELECT stream_id FROM sf_streams WHERE project_id = ?)`,
+        )
+        .run(projectId);
+
+      const rootRes = this.db
+        .prepare("DELETE FROM sf_project_roots WHERE project_id = ?")
+        .run(projectId);
+      const krRes = this.db
+        .prepare("DELETE FROM sf_project_key_results WHERE project_id = ?")
+        .run(projectId);
+
+      this.db
+        .prepare("DELETE FROM sf_stream_progress_weights WHERE project_id = ?")
+        .run(projectId);
+      const streamRes = this.db
+        .prepare("DELETE FROM sf_streams WHERE project_id = ?")
+        .run(projectId);
+
+      this.db
+        .prepare("DELETE FROM sf_projects WHERE project_id = ?")
+        .run(projectId);
+
+      return {
+        projectId,
+        key,
+        name,
+        detachedSessions: Number(sessRes.changes),
+        removedStreams: Number(streamRes.changes),
+        detachedDocs: Number(docRes.changes),
+        removedRoots: Number(rootRes.changes),
+        removedKeyResults: Number(krRes.changes),
+        archivedRooms: Number(roomRes.changes),
+        detachedTickets: Number(ticketRes.changes),
+      };
+    });
+  }
+
   bindProjectRoot(projectKey: string, rootPath: string | null): ProjectSummaryView | null {
     const normalized = rootPath && rootPath.trim().length > 0 ? normalizePathString(rootPath) : null;
     const now = nowIso();
@@ -1280,18 +1434,60 @@ export class M1ProjectsStore {
     return this.db.prepare(sql).all(...params).map(mapSessionRow);
   }
 
+  listSessionsByBot(botId: string): readonly SessionView[] {
+    const rows = this.db
+      .prepare(
+        `SELECT s.*, b.name AS bot_name, p.key AS project_key
+         FROM sf_sessions s
+         LEFT JOIN sf_bots b ON b.bot_id = s.bot_id
+         LEFT JOIN sf_projects p ON p.project_id = s.project_id
+         WHERE s.bot_id = ?
+         ORDER BY COALESCE(s.last_seen_at, s.opened_at) DESC`,
+      )
+      .all(botId);
+    return rows.map(mapSessionRow);
+  }
+
   claimSessionToProject(sessionUid: string, projectId: string, streamId?: string | null): SessionView | null {
     const ok = inImmediateTx(this.db, () => {
       const sess = this.db.prepare("SELECT session_uid FROM sf_sessions WHERE session_uid = ?").get(sessionUid);
-      const proj = this.db.prepare("SELECT project_id FROM sf_projects WHERE project_id = ?").get(projectId);
+      const proj = this.db.prepare("SELECT project_id, status FROM sf_projects WHERE project_id = ?").get(projectId);
       if (!sess || !proj) return false;
+      if (String(proj.status) === "archived") {
+        throw new Error("PROJECT_ARCHIVED: 不能将会话归属到已归档的项目，请先恢复项目状态或选择其他项目");
+      }
+      const normalizedStreamId = streamId && streamId.trim().length > 0 ? streamId.trim() : null;
+      if (normalizedStreamId) {
+        const st = this.db
+          .prepare("SELECT stream_id FROM sf_streams WHERE stream_id = ? AND project_id = ?")
+          .get(normalizedStreamId, projectId);
+        if (!st) {
+          throw new Error("INVALID_STREAM: 所选工作线不属于目标项目");
+        }
+      }
       const now = nowIso();
       this.db
         .prepare("UPDATE sf_sessions SET project_id = ?, stream_id = ?, last_seen_at = ? WHERE session_uid = ?")
-        .run(projectId, streamId ?? null, now, sessionUid);
+        .run(projectId, normalizedStreamId, now, sessionUid);
       this.db
         .prepare("UPDATE sf_session_presence SET project_id = ?, updated_at = ? WHERE session_uid = ?")
         .run(projectId, now, sessionUid);
+      return true;
+    });
+    return ok ? this.getSessionByUid(sessionUid) : null;
+  }
+
+  unclaimSessionFromProject(sessionUid: string): SessionView | null {
+    const ok = inImmediateTx(this.db, () => {
+      const sess = this.db.prepare("SELECT session_uid FROM sf_sessions WHERE session_uid = ?").get(sessionUid);
+      if (!sess) return false;
+      const now = nowIso();
+      this.db
+        .prepare("UPDATE sf_sessions SET project_id = NULL, stream_id = NULL, last_seen_at = ? WHERE session_uid = ?")
+        .run(now, sessionUid);
+      this.db
+        .prepare("UPDATE sf_session_presence SET project_id = NULL, updated_at = ? WHERE session_uid = ?")
+        .run(now, sessionUid);
       return true;
     });
     return ok ? this.getSessionByUid(sessionUid) : null;

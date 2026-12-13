@@ -7,7 +7,10 @@ import {
   buildHumanStoryCard,
   classifyProposalRiskTier,
   distillEditPreference,
+  localizeLegacyStoryCardScope,
   runBackgroundPreflight,
+  type AnalysisBatchPhase,
+  type AnalysisBatchProgressPatch,
   type AnalysisBatchView,
   type AnalysisOverviewView,
   type DecisionProposalView,
@@ -206,9 +209,11 @@ export class M4DecisionEvolutionStore {
       storedCard && typeof storedCard.headline === "string"
         ? {
             ...storedCard,
+            originStory: localizeLegacyStoryCardScope(String(storedCard.originStory ?? fallbackCard.originStory)),
+            impactSummary: localizeLegacyStoryCardScope(String(storedCard.impactSummary ?? fallbackCard.impactSummary)),
             evidenceBasis:
               typeof storedCard.evidenceBasis === "string" && storedCard.evidenceBasis.trim().length > 0
-                ? storedCard.evidenceBasis
+                ? localizeLegacyStoryCardScope(storedCard.evidenceBasis)
                 : fallbackCard.evidenceBasis,
           }
         : fallbackCard;
@@ -375,12 +380,13 @@ export class M4DecisionEvolutionStore {
            AND ready_state = 'brewing'
            AND scope_id = ?
            AND json_extract(preflight_json, '$.rateLimited') = 1
+           AND COALESCE(json_extract(preflight_json, '$.snoozed'), 0) <> 1
          ORDER BY proposed_at ASC LIMIT 1`,
       )
       .get(scopeId);
     if (!candidate) return;
     const pf = parseJsonSafe<PreflightCheckSummary | null>(candidate.preflight_json, null);
-    if (pf && pf.passed && pf.rateLimited) {
+    if (pf && pf.passed && pf.rateLimited && pf.snoozed !== true) {
       this.runPreflightForProposal(String(candidate.proposal_id));
     }
   }
@@ -771,19 +777,88 @@ export class M4DecisionEvolutionStore {
     readonly code: string;
     readonly message: string;
   } {
-    const row = this.memoryDb.prepare("SELECT * FROM mem_admissions WHERE proposal_id = ?").get(params.proposalId);
-    if (!row) return { ok: false, code: "PROPOSAL_NOT_FOUND", message: `Proposal not found: ${params.proposalId}` };
-    const scopeId = String(row.scope_id);
-    const sig = this.recordSignalAndDistill({
-      kind: "snooze",
-      targetKind: "admission",
-      targetId: params.proposalId,
-      scopeId,
-      actor: params.actorId,
-      payload: { summary: `暂缓「${String(row.title)}」`, reason: params.reason ?? "snoozed" },
+    const txResult = inImmediateTx(this.memoryDb, () => {
+      const row = this.memoryDb.prepare("SELECT * FROM mem_admissions WHERE proposal_id = ?").get(params.proposalId);
+      if (!row) {
+        return { found: false as const };
+      }
+      const scopeId = String(row.scope_id);
+      const currentReadyState = String(row.ready_state ?? "brewing");
+      if (currentReadyState !== "ready") {
+        // Idempotent guard: already snoozed/brewing/decided -> never insert duplicate snooze signal
+        const existingSig = this.memoryDb
+          .prepare(
+            `SELECT signal_id FROM mem_outcome_signals
+             WHERE target_kind = 'admission' AND target_id = ? AND kind = 'snooze'
+             ORDER BY created_at DESC LIMIT 1`,
+          )
+          .get(params.proposalId);
+        return {
+          found: true as const,
+          idempotent: true as const,
+          scopeId,
+          signalId: existingSig ? String(existingSig.signal_id) : "",
+        };
+      }
+
+      const existingPreflight = parseJsonSafe<Record<string, unknown>>(row.preflight_json, {});
+      const snoozedAt = nowIso();
+      const nextPreflight: PreflightCheckSummary = {
+        passed: typeof existingPreflight.passed === "boolean" ? existingPreflight.passed : true,
+        structureOk: typeof existingPreflight.structureOk === "boolean" ? existingPreflight.structureOk : true,
+        sizeOk: typeof existingPreflight.sizeOk === "boolean" ? existingPreflight.sizeOk : true,
+        conflictCount: Number(existingPreflight.conflictCount ?? 0),
+        conflictSummary:
+          typeof existingPreflight.conflictSummary === "string" ? existingPreflight.conflictSummary : null,
+        replayTotalCases: Number(existingPreflight.replayTotalCases ?? 0),
+        replayPassedCases: Number(existingPreflight.replayPassedCases ?? 0),
+        replayFailedTitles: Array.isArray(existingPreflight.replayFailedTitles)
+          ? (existingPreflight.replayFailedTitles as string[])
+          : [],
+        coldStart: Boolean(existingPreflight.coldStart ?? false),
+        ...existingPreflight,
+        rateLimited: false,
+        snoozed: true,
+        snoozedAt,
+        blockingReason: "已由您暂缓处理（已收起至后台酝酿区，随时可点「重新呈批」恢复）",
+      };
+
+      this.memoryDb
+        .prepare(
+          `UPDATE mem_admissions
+           SET ready_state = 'brewing', preflight_json = ?
+           WHERE proposal_id = ?`,
+        )
+        .run(JSON.stringify(nextPreflight), params.proposalId);
+
+      const sig = this.recordSignalAndDistill({
+        kind: "snooze",
+        targetKind: "admission",
+        targetId: params.proposalId,
+        scopeId,
+        actor: params.actorId,
+        payload: { summary: `暂缓「${String(row.title)}」`, reason: params.reason ?? "snoozed" },
+      });
+      return { found: true as const, idempotent: false as const, scopeId, signalId: sig.signalId };
     });
-    const downgradeLevel = this.bumpAttentionDecay(`scope:${scopeId}`, 1);
-    return { ok: true, signalId: sig.signalId, downgradeLevel };
+
+    if (!txResult.found) {
+      return { ok: false, code: "PROPOSAL_NOT_FOUND", message: `Proposal not found: ${params.proposalId}` };
+    }
+    if (txResult.idempotent) {
+      const existingDecay = this.controlDb
+        .prepare(
+          "SELECT downgrade_level FROM sf_attention_states WHERE target_kind = 'human' AND target_id = 'owner' AND topic_key = ?",
+        )
+        .get(`scope:${txResult.scopeId}`);
+      return {
+        ok: true,
+        signalId: txResult.signalId,
+        downgradeLevel: Number(existingDecay?.downgrade_level ?? 0),
+      };
+    }
+    const downgradeLevel = this.bumpAttentionDecay(`scope:${txResult.scopeId}`, 1);
+    return { ok: true, signalId: txResult.signalId, downgradeLevel };
   }
 
   recordConversationCaseTag(params: {
@@ -1059,17 +1134,60 @@ export class M4DecisionEvolutionStore {
   // ── v2.2 Externalized Resumable Vault & Corpus Analysis Group Engine ──────
 
   private mapAnalysisBatch(r: Record<string, unknown>): AnalysisBatchView {
+    const status = String(r.status) as AnalysisBatchView["status"];
+    const itemCount = Number(r.item_count ?? 0);
+    const summary = parseJsonSafe<Record<string, unknown>>(r.summary_json, {});
+    const validPhases: readonly AnalysisBatchPhase[] = [
+      "queued",
+      "running_llm",
+      "reporting",
+      "done",
+      "failed",
+      "aborted",
+    ];
+    const rawPhase = typeof summary.phase === "string" ? summary.phase : "";
+    const defaultPhase: AnalysisBatchPhase =
+      status === "done"
+        ? "done"
+        : status === "failed"
+          ? "failed"
+          : status === "running"
+            ? "running_llm"
+            : "queued";
+    const phase: AnalysisBatchPhase = validPhases.includes(rawPhase as AnalysisBatchPhase)
+      ? (rawPhase as AnalysisBatchPhase)
+      : defaultPhase;
+    const rawProcessed = Number(summary.processedCount);
+    const processedCount = Number.isFinite(rawProcessed) && rawProcessed >= 0
+      ? Math.min(itemCount > 0 ? itemCount : rawProcessed, Math.floor(rawProcessed))
+      : status === "done"
+        ? itemCount
+        : 0;
+    const rawClassifications = Number(summary.classificationsSaved);
+    const classificationsSaved = Number.isFinite(rawClassifications) && rawClassifications >= 0
+      ? Math.floor(rawClassifications)
+      : undefined;
     return {
       batchId: String(r.batch_id),
       groupKind: String(r.group_kind) as AnalysisBatchView["groupKind"],
       stage: Number(r.stage ?? 1),
       cursorStart: Number(r.cursor_start ?? 0),
       cursorEnd: Number(r.cursor_end ?? 0),
-      itemCount: Number(r.item_count ?? 0),
-      status: String(r.status) as AnalysisBatchView["status"],
+      itemCount,
+      status,
       keptCount: Number(r.kept_count ?? 0),
       junkCount: Number(r.junk_count ?? 0),
       proposalsCreated: Number(r.proposals_created ?? 0),
+      processedCount,
+      phase,
+      currentLabel: typeof summary.currentLabel === "string" ? summary.currentLabel : "",
+      modelUsed: typeof summary.modelUsed === "string" ? summary.modelUsed : "",
+      errorMessage: typeof summary.errorMessage === "string" && summary.errorMessage.trim().length > 0
+        ? summary.errorMessage.trim()
+        : null,
+      startedAt: typeof summary.startedAt === "string" ? summary.startedAt : strOrNull(r.created_at),
+      finishedAt: typeof summary.finishedAt === "string" ? summary.finishedAt : (status === "done" || status === "failed" ? strOrNull(r.updated_at) : null),
+      ...(classificationsSaved !== undefined ? { classificationsSaved } : {}),
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
     };
@@ -1293,12 +1411,37 @@ export class M4DecisionEvolutionStore {
     }
 
     const status = items.length > 0 ? "running" : "done";
+    const initialSummary = items.length > 0
+      ? {
+          processedCount: 0,
+          phase: "queued",
+          currentLabel: "已拉取样本，等待后台分析执行…",
+          modelUsed: "",
+          errorMessage: null,
+          startedAt: now,
+          finishedAt: null,
+          classificationsSaved: 0,
+          triageSaved: 0,
+          proposalsCreated: 0,
+        }
+      : {
+          processedCount: 0,
+          phase: "done",
+          currentLabel: "当前无待分析样本",
+          modelUsed: "",
+          errorMessage: null,
+          startedAt: now,
+          finishedAt: now,
+          classificationsSaved: 0,
+          triageSaved: 0,
+          proposalsCreated: 0,
+        };
     this.controlDb
       .prepare(
         `INSERT INTO sf_analysis_batches
          (batch_id, group_kind, stage, cursor_start, cursor_end, item_count, status, analyst_session_uid,
           kept_count, junk_count, proposals_created, summary_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, '{}', ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?)`,
       )
       .run(
         batchId,
@@ -1309,12 +1452,167 @@ export class M4DecisionEvolutionStore {
         items.length,
         status,
         params.analystSessionUid ?? null,
+        JSON.stringify(initialSummary),
         now,
         now,
       );
 
     const row = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(batchId)!;
     return { batch: this.mapAnalysisBatch(row), items };
+  }
+
+  updateAnalysisBatchProgress(batchId: string, patch: AnalysisBatchProgressPatch): AnalysisBatchView | null {
+    const existing = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(batchId);
+    if (!existing) return null;
+    const now = nowIso();
+    const prevSummary = parseJsonSafe<Record<string, unknown>>(existing.summary_json, {});
+
+    let classificationsAdded = 0;
+    let triageAdded = 0;
+    let keptAdded = 0;
+    let junkAdded = 0;
+    let proposalsAdded = 0;
+
+    if ((patch.classifications && patch.classifications.length > 0) || (patch.triageVerdicts && patch.triageVerdicts.length > 0)) {
+      inImmediateTx(this.controlDb, () => {
+        for (const c of patch.classifications ?? []) {
+          if (!c.docId || !c.category.trim()) continue;
+          this.controlDb
+            .prepare(
+              `INSERT INTO sf_vault_doc_meta (doc_id, category, summary, analyzed_batch_id, updated_at)
+               VALUES (?, ?, ?, ?, ?)
+               ON CONFLICT(doc_id) DO UPDATE SET
+                 category = excluded.category,
+                 summary = excluded.summary,
+                 analyzed_batch_id = excluded.analyzed_batch_id,
+                 updated_at = excluded.updated_at`,
+            )
+            .run(c.docId, c.category.trim(), (c.summary ?? "").trim(), batchId, now);
+          classificationsAdded += 1;
+        }
+
+        for (const t of patch.triageVerdicts ?? []) {
+          if (!Number.isFinite(t.segmentId)) continue;
+          const verdict = t.verdict === "high_value" || t.verdict === "junk" ? t.verdict : "skip";
+          if (verdict === "high_value") keptAdded += 1;
+          if (verdict === "junk") junkAdded += 1;
+          this.controlDb
+            .prepare(
+              `INSERT INTO sf_corpus_triage (segment_id, batch_id, verdict, reason, bot_id, triaged_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(segment_id) DO UPDATE SET
+                 batch_id = excluded.batch_id,
+                 verdict = excluded.verdict,
+                 reason = excluded.reason,
+                 bot_id = excluded.bot_id,
+                 triaged_at = excluded.triaged_at`,
+            )
+            .run(Math.floor(t.segmentId), batchId, verdict, (t.reason ?? "").trim(), t.botId ?? null, now);
+          triageAdded += 1;
+        }
+      });
+    }
+
+    for (const p of patch.proposals ?? []) {
+      if (!p.title.trim() || !p.body.trim()) continue;
+      try {
+        this.createProposal({
+          scopeId: p.scopeId.trim() || "通用经验",
+          kind: p.kind,
+          title: p.title.trim(),
+          body: p.body.trim(),
+          proposedBy: `analysis:${batchId}`,
+          autoPreflight: true,
+        });
+        proposalsAdded += 1;
+      } catch {
+        // Ignore exact content-hash duplicate proposals cleanly
+      }
+    }
+
+    const prevClassSaved = Number(prevSummary.classificationsSaved ?? 0);
+    const prevTriageSaved = Number(prevSummary.triageSaved ?? 0);
+    const prevProposals = Number(existing.proposals_created ?? 0);
+    const prevKept = Number(existing.kept_count ?? 0);
+    const prevJunk = Number(existing.junk_count ?? 0);
+
+    const nextSummary: Record<string, unknown> = {
+      ...prevSummary,
+      ...(patch.processedCount !== undefined ? { processedCount: Math.max(0, Math.floor(patch.processedCount)) } : {}),
+      ...(patch.phase !== undefined ? { phase: patch.phase } : {}),
+      ...(patch.currentLabel !== undefined ? { currentLabel: patch.currentLabel } : {}),
+      ...(patch.modelUsed !== undefined ? { modelUsed: patch.modelUsed } : {}),
+      ...(patch.errorMessage !== undefined ? { errorMessage: patch.errorMessage } : {}),
+      ...(patch.startedAt !== undefined ? { startedAt: patch.startedAt } : {}),
+      ...(patch.finishedAt !== undefined ? { finishedAt: patch.finishedAt } : {}),
+      classificationsSaved: prevClassSaved + classificationsAdded,
+      triageSaved: prevTriageSaved + triageAdded,
+      proposalsCreated: prevProposals + proposalsAdded,
+    };
+
+    this.controlDb
+      .prepare(
+        `UPDATE sf_analysis_batches
+         SET kept_count = ?, junk_count = ?, proposals_created = ?, summary_json = ?, updated_at = ?
+         WHERE batch_id = ?`,
+      )
+      .run(
+        prevKept + keptAdded,
+        prevJunk + junkAdded,
+        prevProposals + proposalsAdded,
+        JSON.stringify(nextSummary),
+        now,
+        batchId,
+      );
+
+    const updated = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(batchId)!;
+    return this.mapAnalysisBatch(updated);
+  }
+
+  failAnalysisBatch(
+    batchId: string,
+    errorMessage: string,
+    processedCount?: number,
+    phase: "failed" | "aborted" = "failed",
+  ): AnalysisBatchView | null {
+    const existing = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(batchId);
+    if (!existing) return null;
+    const now = nowIso();
+    const prevSummary = parseJsonSafe<Record<string, unknown>>(existing.summary_json, {});
+    const nextSummary: Record<string, unknown> = {
+      ...prevSummary,
+      ...(processedCount !== undefined ? { processedCount: Math.max(0, Math.floor(processedCount)) } : {}),
+      phase,
+      errorMessage: errorMessage.trim() || (phase === "aborted" ? "已由用户手动中止" : "后台分析执行失败"),
+      finishedAt: now,
+    };
+    this.controlDb
+      .prepare(
+        `UPDATE sf_analysis_batches
+         SET status = 'failed', summary_json = ?, updated_at = ?
+         WHERE batch_id = ?`,
+      )
+      .run(JSON.stringify(nextSummary), now, batchId);
+    const updated = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(batchId)!;
+    return this.mapAnalysisBatch(updated);
+  }
+
+  reapStaleAnalysisBatches(activeBatchIds: ReadonlySet<string>, staleMs: number = 10 * 60_000): number {
+    const safeStaleMs = Math.max(1_000, Math.floor(staleMs));
+    const nowMs = Date.now();
+    const rows = this.controlDb
+      .prepare("SELECT batch_id, updated_at FROM sf_analysis_batches WHERE status = 'running'")
+      .all();
+    let reaped = 0;
+    for (const r of rows) {
+      const batchId = String(r.batch_id);
+      if (activeBatchIds.has(batchId)) continue;
+      const updatedMs = Date.parse(String(r.updated_at ?? ""));
+      if (Number.isFinite(updatedMs) && nowMs - updatedMs < safeStaleMs) continue;
+      this.failAnalysisBatch(batchId, "上次宿主退出时未完成，可重新拉取继续", undefined, "failed");
+      reaped += 1;
+    }
+    return reaped;
   }
 
   reportAnalysisBatch(params: {
@@ -1353,6 +1651,14 @@ export class M4DecisionEvolutionStore {
       return { ok: false, code: "BATCH_NOT_FOUND", message: `未找到分析批次：${params.batchId}` };
     }
     const now = nowIso();
+    const prevSummary = parseJsonSafe<Record<string, unknown>>(existing.summary_json, {});
+    const prevClassSaved = Number(prevSummary.classificationsSaved ?? 0);
+    const prevTriageSaved = Number(prevSummary.triageSaved ?? 0);
+    const prevKept = Number(existing.kept_count ?? 0);
+    const prevJunk = Number(existing.junk_count ?? 0);
+    const prevProposals = Number(existing.proposals_created ?? 0);
+    const itemCount = Number(existing.item_count ?? 0);
+
     let classificationsSaved = 0;
     let triageSaved = 0;
     let keptCount = 0;
@@ -1402,7 +1708,7 @@ export class M4DecisionEvolutionStore {
       if (!p.title.trim() || !p.body.trim()) continue;
       try {
         this.createProposal({
-          scopeId: p.scopeId.trim() || "general",
+          scopeId: p.scopeId.trim() || "通用经验",
           kind: p.kind,
           title: p.title.trim(),
           body: p.body.trim(),
@@ -1415,6 +1721,24 @@ export class M4DecisionEvolutionStore {
       }
     }
 
+    const totalClassSaved = prevClassSaved + classificationsSaved;
+    const totalTriageSaved = prevTriageSaved + triageSaved;
+    const totalKept = prevKept + keptCount;
+    const totalJunk = prevJunk + junkCount;
+    const totalProposals = prevProposals + proposalsCreated;
+    const finalSummary: Record<string, unknown> = {
+      ...prevSummary,
+      processedCount: itemCount > 0 ? itemCount : Math.max(Number(prevSummary.processedCount ?? 0), totalClassSaved, totalTriageSaved),
+      phase: "done",
+      currentLabel: "本批次分析已完成",
+      errorMessage: null,
+      finishedAt: now,
+      classificationsSaved: totalClassSaved,
+      triageSaved: totalTriageSaved,
+      proposalsCreated: totalProposals,
+      actorId: params.actorId,
+    };
+
     this.controlDb
       .prepare(
         `UPDATE sf_analysis_batches
@@ -1423,10 +1747,10 @@ export class M4DecisionEvolutionStore {
          WHERE batch_id = ?`,
       )
       .run(
-        keptCount,
-        junkCount,
-        proposalsCreated,
-        JSON.stringify({ classificationsSaved, triageSaved, proposalsCreated, actorId: params.actorId }),
+        totalKept,
+        totalJunk,
+        totalProposals,
+        JSON.stringify(finalSummary),
         now,
         params.batchId,
       );

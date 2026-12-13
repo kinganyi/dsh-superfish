@@ -16,6 +16,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createServer } from "node:http";
 import {
   copyFileSync,
   existsSync,
@@ -44,9 +45,11 @@ const {
   SqliteStorage,
   SuperfishEngine,
   applyForTest,
+  buildHumanStoryCard,
   canonicalJson,
   verifyEventChain,
   openSqlite,
+  syncExistingHostSessions,
 } = hostBundle;
 
 const results = [];
@@ -291,7 +294,7 @@ await test("3. canonicalJson skips object undefined + sf_events chain intact + c
 await test("4. preview-server.mjs defaults to refusing live production dir (EXIT 2)", () => {
   const prodDir = resolveProdDataDir();
   const prodLock = join(prodDir, ".superfish.lock");
-  assert.equal(existsSync(prodLock), false, "Precondition: production .superfish.lock must not exist");
+  const lockBefore = snapFile(prodLock);
 
   const scriptPath = join(PLUGIN_DIR, "scripts", "preview-server.mjs");
 
@@ -317,7 +320,11 @@ await test("4. preview-server.mjs defaults to refusing live production dir (EXIT
     env: { ...process.env },
   });
   assert.equal(resExplicit.status, 2, `Expected EXIT 2 for explicit normalized prod dir, got ${resExplicit.status}`);
-  assert.equal(existsSync(prodLock), false, "preview-server must never create .superfish.lock in prod dir");
+  assert.deepEqual(
+    snapFile(prodLock),
+    lockBefore,
+    "preview-server must never create, modify, or remove .superfish.lock in prod dir",
+  );
 });
 
 // ── 5. Real production DB copy migration rehearsal (Control v2->v3, Memory v1->v2, 32,746 events)
@@ -357,7 +364,7 @@ if (existsSync(prodControl) && existsSync(prodMemory)) {
       assert.equal(health.control.ok, true, `Control migration health failed: ${JSON.stringify(health.control)}`);
       assert.equal(health.control.version, 3, "Migrated prod copy control.sqlite must be v3");
       assert.equal(health.memory.ok, true, `Memory migration health failed: ${JSON.stringify(health.memory)}`);
-      assert.equal(health.memory.version, 2, "Migrated prod copy memory.sqlite must be v2");
+      assert.equal(health.memory.version, 3, "Migrated prod copy memory.sqlite must be v3");
 
       // Verify v3 / v2 structural invariants
       assert.equal(
@@ -394,7 +401,7 @@ if (existsSync(prodControl) && existsSync(prodMemory)) {
       assert.equal(chain.ok, true, `Migrated prod event chain broken: ${chain.reason}`);
       assert.ok(chain.verified >= 32743, `Expected >= 32743 verified events, got ${chain.verified}`);
       assert.equal(chain.verified, chain.total);
-      console.log(`    ↳ prod-copy rehearsal verified: control v3, memory v2, events=${chain.verified}/${chain.total}, fk=0, integrity=ok`);
+      console.log(`    ↳ prod-copy rehearsal verified: control v3, memory v3, events=${chain.verified}/${chain.total}, fk=0, integrity=ok`);
 
       st.close();
       st = null;
@@ -993,6 +1000,662 @@ await test("10. O2 Negative: ingestVaultBatch leaves 0 orphan files on path erro
     assert.equal(ev.data.activeFiles[ev.data.activeFiles.length - 1], "src/file_119.ts");
   } finally {
     engine.close();
+    safeRm(dir);
+  }
+});
+
+// ── 11. T11: AnalysisRunner real 3-stage lock-free execution, incremental persistence, no-route fail & abort
+await test("11. T11: AnalysisRunner real 3-stage LLM execution, progress lifecycle, no-route fail & abort", async () => {
+  const dir = makeTempDir("t11-analysis-runner");
+  let withoutInitiatorCount = 0;
+  const streamCalls = [];
+
+  const mockCtx = {
+    get(name) {
+      if (name === "agents") {
+        return {
+          async withoutInitiator(fn) {
+            withoutInitiatorCount += 1;
+            return await fn();
+          },
+          list() {
+            return [];
+          },
+        };
+      }
+      if (name === "agentDefaultModel") {
+        return {
+          currentSelection() {
+            return { provider: "magpie", model: "aimxapi/gemini-4-neon-t" };
+          },
+        };
+      }
+      if (name === "llm") {
+        return {
+          async *stream(opts) {
+            assert.equal(typeof opts.provider, "string");
+            assert.equal(typeof opts.model, "string");
+            assert.ok(Array.isArray(opts.messages) && opts.messages[0]?.role === "user");
+            assert.ok(Array.isArray(opts.messages[0]?.content) && opts.messages[0].content[0]?.type === "text");
+            streamCalls.push({ provider: opts.provider, model: opts.model, system: opts.system });
+            const promptText = opts.messages[0].content[0].text;
+
+            // If prompt contains the abort sentinel, wait until AbortSignal fires
+            if (promptText.includes("ABORT_SENTINEL_DOC")) {
+              await new Promise((resolve, reject) => {
+                if (opts.signal?.aborted) {
+                  reject(new Error("ABORTED"));
+                  return;
+                }
+                const onAbort = () => reject(new Error("ABORTED"));
+                opts.signal?.addEventListener("abort", onAbort, { once: true });
+                setTimeout(() => {
+                  opts.signal?.removeEventListener("abort", onAbort);
+                  resolve();
+                }, 5_000);
+              });
+            }
+
+            if (opts.system.includes("个人知识库分析")) {
+              const jsonSlice = promptText.slice(promptText.indexOf("["));
+              const docs = JSON.parse(jsonSlice);
+              const payload = {
+                classifications: docs.map((d) => ({
+                  docId: d.docId,
+                  category: d.relPath.includes("漫剧") ? "AI漫剧" : "工程脚本",
+                  summary: `自动摘要：${d.title}`,
+                })),
+                proposals: docs.some((d) => d.relPath.includes("漫剧"))
+                  ? [
+                      {
+                        scopeId: "general",
+                        kind: "lesson",
+                        title: "分镜镜头切换先定情绪节拍",
+                        body: "在编写 AI 漫剧分镜提示词前，先锁定每一镜的情绪节拍与景别切换，避免画面跳跃。",
+                      },
+                    ]
+                  : [],
+              };
+              yield { type: "text-delta", delta: "```json\n" + JSON.stringify(payload) + "\n```" };
+              yield { type: "finish", reason: { kind: "stop" } };
+              return;
+            }
+
+            // Corpus triage
+            const jsonSlice = promptText.slice(promptText.indexOf("["));
+            const segs = JSON.parse(jsonSlice);
+            const payload = {
+              triageVerdicts: segs.map((s) => ({
+                segmentId: s.segmentId,
+                verdict: s.excerpt.includes("方法论") ? "high_value" : "junk",
+                reason: s.excerpt.includes("方法论") ? "包含可复用方法论" : "纯寒暄噪音",
+              })),
+            };
+            yield { type: "text-delta", delta: JSON.stringify(payload) };
+            yield { type: "finish", reason: { kind: "stop" } };
+          },
+        };
+      }
+      return undefined;
+    },
+    on() {
+      return () => {};
+    },
+  };
+
+  const handle = applyForTest(mockCtx, { dataDir: dir, aiWorkerEnabled: false });
+  const server = createServer((req, res) => {
+    void handle.panelHandler(req, res);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const baseUrl = `http://127.0.0.1:${port}/superfish/api`;
+
+  let rwCorpus = null;
+  try {
+    const { engine, analysisRunner } = handle;
+
+    // 11a. Seed 3 vault docs -> vault_analysis runs 2 chunks (2 + 1)
+    const ingestRes = engine.ingestVaultBatch({
+      sourceKind: "markdown",
+      sourceLabel: "T11知识库",
+      files: [
+        { relPath: "10-漫剧/镜头语言.md", content: "# 镜头语言\n推拉摇移与情绪曲线方法论。" },
+        { relPath: "10-漫剧/角色一致性.md", content: "# 角色一致性\n多镜人物服装锚定清单。" },
+        { relPath: "80-资料库/构建脚本.md", content: "# 构建脚本\nNode 构建与体检命令记录。" },
+      ],
+      actorId: "owner",
+    });
+    assert.equal(ingestRes.ok, true);
+
+    const memCountBefore = engine.listMemories().data.length;
+    const pullVaultHttp = await fetch(`${baseUrl}/analysis/batches/pull`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ groupKind: "vault_analysis", batchSize: 10, autoRun: true }),
+    });
+    assert.equal(pullVaultHttp.status, 201);
+    const pullVaultJson = await pullVaultHttp.json();
+    assert.equal(pullVaultJson.ok, true);
+    assert.equal(pullVaultJson.data.running, true);
+    assert.equal(pullVaultJson.data.items.length, 3);
+
+    await analysisRunner.waitForAll();
+
+    const ovVault = engine.getAnalysisOverview().data;
+    const vaultBatch = ovVault.recentBatches.find((b) => b.batchId === pullVaultJson.data.batch.batchId);
+    assert.ok(vaultBatch, "vault batch must appear in overview");
+    assert.equal(vaultBatch.status, "done");
+    assert.equal(vaultBatch.phase, "done");
+    assert.equal(vaultBatch.processedCount, 3);
+    assert.equal(vaultBatch.itemCount, 3);
+    assert.equal(vaultBatch.modelUsed, "magpie/aimxapi/gemini-4-neon-t");
+    assert.equal(vaultBatch.errorMessage, null);
+    assert.ok(ovVault.vaultAnalyzedDocs >= 3, "all 3 vault docs must persist in sf_vault_doc_meta");
+    assert.equal(engine.listMemories().data.length, memCountBefore, "proposals must stay in Ready-Only mem_admissions");
+    assert.ok(withoutInitiatorCount >= 2, "must call agents.withoutInitiator for each chunk");
+
+    // 11b. Seed corpus.sqlite (read-only invariant!) -> corpus_triage
+    rwCorpus = openSqlite(join(dir, "corpus.sqlite"));
+    rwCorpus
+      .prepare("INSERT INTO corpus_session (host, session_id, sid8, title) VALUES ('dsh', 'sess_t11', 't11s0001', 'T11会话')")
+      .run();
+    const insSeg = rwCorpus.prepare(
+      `INSERT INTO corpus_segment
+       (host, session_id, loc, part, role, occurred_at, text, chars, raw_sha256, stored_sha256, byte_from, byte_to, offset_space, ingested_at, fts_tokens)
+       VALUES ('dsh', 'sess_t11', ?, 0, 'user', '2026-12-13T00:00:00.000Z', ?, 12, '0000', '0000', 0, 12, 'utf8', '2026-12-13T00:00:00.000Z', '')`,
+    );
+    insSeg.run("L1", "今天总结了一套三段无锁异步写库方法论，必须沉淀下来");
+    insSeg.run("L2", "嗯嗯好的收到");
+    rwCorpus.close();
+    rwCorpus = null;
+
+    const pullCorpus = engine.pullNextAnalysisBatch({ groupKind: "corpus_triage", batchSize: 10 }).data;
+    assert.equal(pullCorpus.items.length, 2);
+    const triageOutcome = await analysisRunner.runBatch(pullCorpus.batch, pullCorpus.items);
+    assert.equal(triageOutcome.status, "done");
+    assert.equal(triageOutcome.processedCount, 2);
+
+    const ovCorpus = engine.getAnalysisOverview().data;
+    assert.equal(ovCorpus.corpusTriagedSegments, 2);
+    assert.equal(ovCorpus.corpusHighValueSegments, 1);
+    assert.equal(ovCorpus.corpusJunkSegments, 1);
+    const roCorpus = openSqlite(join(dir, "corpus.sqlite"), { readOnly: true });
+    try {
+      assert.equal(Number(roCorpus.prepare("SELECT count(*) AS n FROM corpus_segment").get().n), 2, "corpus.sqlite must remain untouched");
+    } finally {
+      roCorpus.close();
+    }
+
+    // 11c. Abort in-flight batch via HTTP POST /analysis/batches/:id/abort
+    engine.ingestVaultBatch({
+      sourceKind: "markdown",
+      sourceLabel: "T11中止测试",
+      files: [{ relPath: "99-test/abort.md", content: "# ABORT_SENTINEL_DOC\n用于测试手动中止" }],
+      actorId: "owner",
+    });
+    const pullAbortHttp = await fetch(`${baseUrl}/analysis/batches/pull`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ groupKind: "vault_analysis", batchSize: 10, autoRun: true }),
+    });
+    const pullAbortJson = await pullAbortHttp.json();
+    const abortBatchId = pullAbortJson.data.batch.batchId;
+    await new Promise((r) => setTimeout(r, 25));
+    const abortHttp = await fetch(`${baseUrl}/analysis/batches/${encodeURIComponent(abortBatchId)}/abort`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(abortHttp.status, 200);
+    await analysisRunner.waitForAll();
+    const abortedBatch = engine.getAnalysisOverview().data.recentBatches.find((b) => b.batchId === abortBatchId);
+    assert.equal(abortedBatch?.status, "failed");
+    assert.equal(abortedBatch?.phase, "aborted");
+    assert.ok(abortedBatch?.errorMessage?.includes("中止"));
+  } finally {
+    try { rwCorpus?.close(); } catch { /* ignore */ }
+    await new Promise((r) => server.close(r));
+    handle.dispose();
+    safeRm(dir);
+  }
+
+  // 11d. Separate instance with NO LLM route -> must fail honestly with Chinese error (never stuck running)
+  const dirNoLlm = makeTempDir("t11-no-llm");
+  const handleNoLlm = applyForTest({ get: () => undefined, on: () => () => {} }, { dataDir: dirNoLlm, aiWorkerEnabled: false });
+  try {
+    handleNoLlm.engine.ingestVaultBatch({
+      sourceKind: "markdown",
+      sourceLabel: "无模型测试",
+      files: [{ relPath: "notes/no-model.md", content: "# 无模型测试\n检查无路由诚实报错。" }],
+      actorId: "owner",
+    });
+    const pulled = handleNoLlm.engine.pullNextAnalysisBatch({ groupKind: "vault_analysis", batchSize: 10 }).data;
+    const outcome = await handleNoLlm.analysisRunner.runBatch(pulled.batch, pulled.items);
+    assert.equal(outcome.status, "failed");
+    assert.ok(outcome.errorMessage?.includes("未检测到可用 DSH 模型路由"));
+    const batchView = handleNoLlm.engine.getAnalysisOverview().data.recentBatches.find((b) => b.batchId === pulled.batch.batchId);
+    assert.equal(batchView?.status, "failed");
+    assert.ok(batchView?.errorMessage?.includes("未检测到可用 DSH 模型路由"));
+  } finally {
+    handleNoLlm.dispose();
+    safeRm(dirNoLlm);
+  }
+});
+
+// ── 12. T12: GET /superfish/api/llm/models grouped catalog + single-provider fault tolerance
+await test("12. T12: GET /superfish/api/llm/models returns grouped provider catalog & tolerates single-provider error", async () => {
+  const dir = makeTempDir("t12-llm-models");
+  const mockCtx = {
+    get(name) {
+      if (name === "agentDefaultModel") {
+        return {
+          currentSelection() {
+            return { provider: "deepseek-account", model: "deepseek-flash" };
+          },
+        };
+      }
+      if (name === "llm") {
+        return {
+          listProviders() {
+            return [
+              { id: "deepseek-account", name: "DeepSeek 官方账号" },
+              { id: "broken-provider", name: "故障供应商" },
+              { id: "magpie", name: "Magpie 网关" },
+            ];
+          },
+          async listModels(provider) {
+            if (provider === "broken-provider") {
+              throw new Error("Simulated provider catalog failure");
+            }
+            if (provider === "deepseek-account") {
+              return [
+                { provider, id: "deepseek-flash", name: "DeepSeek-V41-Flash", description: "高速多模态" },
+              ];
+            }
+            return [
+              { provider, id: "aimxapi/gemini-4-neon-t", name: "Gemini 4 Neon" },
+            ];
+          },
+        };
+      }
+      return undefined;
+    },
+    on() {
+      return () => {};
+    },
+  };
+  const handle = applyForTest(mockCtx, { dataDir: dir, aiWorkerEnabled: false });
+  const server = createServer((req, res) => {
+    void handle.panelHandler(req, res);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/superfish/api`;
+  try {
+    const res = await fetch(`${baseUrl}/llm/models`);
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.ok, true);
+    assert.deepEqual(json.data.defaultSelection, { provider: "deepseek-account", model: "deepseek-flash" });
+    assert.equal(json.data.providers.length, 3);
+    const ds = json.data.providers.find((p) => p.id === "deepseek-account");
+    const broken = json.data.providers.find((p) => p.id === "broken-provider");
+    const magpie = json.data.providers.find((p) => p.id === "magpie");
+    assert.equal(ds.models[0].ref, "model:deepseek-account/deepseek-flash");
+    assert.equal(ds.models[0].name, "DeepSeek-V41-Flash");
+    assert.equal(broken.models.length, 0, "Failing provider must gracefully degrade to empty models without breaking response");
+    assert.equal(magpie.models[0].ref, "model:magpie/aimxapi/gemini-4-neon-t");
+  } finally {
+    await new Promise((r) => server.close(r));
+    handle.dispose();
+    safeRm(dir);
+  }
+
+  // Offline host without `llm` service -> graceful empty catalog
+  const dirOffline = makeTempDir("t12-llm-offline");
+  const handleOffline = applyForTest({ get: () => undefined, on: () => () => {} }, { dataDir: dirOffline, aiWorkerEnabled: false });
+  const serverOffline = createServer((req, res) => {
+    void handleOffline.panelHandler(req, res);
+  });
+  await new Promise((resolve) => serverOffline.listen(0, "127.0.0.1", resolve));
+  try {
+    const res = await fetch(`http://127.0.0.1:${serverOffline.address().port}/superfish/api/llm/models`);
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.ok, true);
+    assert.deepEqual(json.data, { defaultSelection: null, providers: [] });
+  } finally {
+    await new Promise((r) => serverOffline.close(r));
+    handleOffline.dispose();
+    safeRm(dirOffline);
+  }
+});
+
+// ── 13. T13: syncExistingHostSessions + POST /superfish/api/sessions/sync filtering & idempotency
+await test("13. T13: syncExistingHostSessions filters blank/subagent/side/archived & preserves manual project_id", async () => {
+  const dir = makeTempDir("t13-session-sync");
+  const mockSessions = [
+    { sessionId: "s_blank", blank: true, cwd: "/work/proj-a", projections: { values: { title: "空白会话" } } },
+    { sessionId: "s_sub", origin: "subagent", cwd: "/work/proj-a", projections: { values: { title: "子代理会话" } } },
+    { sessionId: "s_side", origin: "side", cwd: "/work/proj-a", projections: { values: { title: "侧栏会话" } } },
+    { sessionId: "s_archived", cwd: "/work/proj-a", projections: { values: { title: "已归档会话" } } },
+    { sessionId: "s_matched", cwd: "/work/proj-a/sub", running: true, projections: { values: { title: "命中目录主会话" } } },
+    { sessionId: "s_unassigned", cwd: "/work/other-dir", running: false, projections: { values: { title: "未命中待认领会话" } } },
+  ];
+  const mockCtx = {
+    get(name) {
+      if (name === "sessionController") {
+        return {
+          async list() {
+            return { items: mockSessions };
+          },
+        };
+      }
+      if (name === "workspaceRegistry") {
+        return { archivedSessionIds: ["s_archived"] };
+      }
+      return undefined;
+    },
+    on() {
+      return () => {};
+    },
+  };
+
+  const handle = applyForTest(mockCtx, { dataDir: dir, aiWorkerEnabled: false });
+  const server = createServer((req, res) => {
+    void handle.panelHandler(req, res);
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}/superfish/api`;
+  try {
+    const { engine } = handle;
+    const projA = engine.createProject({ name: "项目甲", type: "code", rootPath: "/work/proj-a" }, "owner").data;
+    const projB = engine.createProject({ name: "项目乙", type: "ops" }, "owner").data;
+
+    // Direct helper invocation
+    const syncRes = await syncExistingHostSessions(mockCtx, engine);
+    assert.equal(syncRes.synced, 2);
+    assert.equal(syncRes.skippedArchived, 1);
+    assert.equal(syncRes.skippedSubagentOrBlank, 3);
+
+    const allSessions = engine.listSessions().data;
+    assert.equal(allSessions.length, 2, "Only 2 unarchived primary sessions should be synced");
+    const matched = allSessions.find((s) => s.sessionId === "s_matched");
+    const unassigned = allSessions.find((s) => s.sessionId === "s_unassigned");
+    assert.equal(matched?.title, "命中目录主会话");
+    assert.equal(matched?.projectId, projA.projectId);
+    assert.equal(matched?.status, "active");
+    assert.equal(unassigned?.title, "未命中待认领会话");
+    assert.equal(unassigned?.projectId, null);
+    assert.equal(unassigned?.status, "idle");
+
+    // Manually claim s_unassigned -> projB, then trigger HTTP POST /sessions/sync again
+    const claimed = engine.claimSessionToProject(unassigned.sessionUid, projB.projectId, null, "owner");
+    assert.equal(claimed.ok, true);
+
+    const httpSync = await fetch(`${baseUrl}/sessions/sync`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    assert.equal(httpSync.status, 200);
+    const httpJson = await httpSync.json();
+    assert.equal(httpJson.ok, true);
+    assert.equal(httpJson.data.synced, 2);
+
+    const afterReSync = engine.listSessions().data;
+    assert.equal(afterReSync.length, 2, "Re-sync must be idempotent");
+    const stillClaimed = afterReSync.find((s) => s.sessionId === "s_unassigned");
+    assert.equal(stillClaimed?.projectId, projB.projectId, "Re-sync must NEVER overwrite manually claimed project_id");
+  } finally {
+    await new Promise((r) => server.close(r));
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── 14. T14: UX 3-Bug Root-Cause Regression (Idempotent Snooze + Auto-Halving AnalysisRunner + Chinese Scope Labels)
+await test("14. T14: Idempotent snooze collapse, AnalysisRunner 6->3+3 max-tokens self-heal & zero 「general」 leak", async () => {
+  const dir = makeTempDir("t14-ux-polish");
+  const observedCalls = [];
+
+  const mockCtx = {
+    get(name) {
+      if (name === "agents") {
+        return {
+          async withoutInitiator(fn) {
+            return await fn();
+          },
+          list() {
+            return [];
+          },
+        };
+      }
+      if (name === "agentDefaultModel") {
+        return {
+          currentSelection() {
+            return { provider: "deepseek-account", model: "deepseek-flash" };
+          },
+        };
+      }
+      if (name === "llm") {
+        return {
+          async *stream(opts) {
+            const promptText = opts.messages[0].content[0].text;
+            const jsonSlice = promptText.slice(promptText.indexOf("["));
+            const segs = JSON.parse(jsonSlice);
+            observedCalls.push({ count: segs.length, maxTokens: opts.maxTokens });
+
+            // Simulate reasoning model exhausting output budget on a 6-segment chunk
+            if (segs.length >= 6) {
+              yield { type: "text-delta", delta: '{"triageVerdicts":[{"segmentId":' };
+              yield { type: "finish", reason: { kind: "max-tokens" } };
+              return;
+            }
+
+            // Single-item sentinel to verify accurate Chinese error copy when even chunk.length===1 hits max-tokens
+            if (segs.length === 1 && String(segs[0]?.excerpt ?? "").includes("FORCE_SINGLE_MAX_TOKENS")) {
+              yield { type: "text-delta", delta: '{"triageVerdicts":[' };
+              yield { type: "finish", reason: { kind: "max-tokens" } };
+              return;
+            }
+
+            const payload = {
+              triageVerdicts: segs.map((s) => ({
+                segmentId: s.segmentId,
+                verdict: s.segmentId % 2 === 1 ? "high_value" : "junk",
+                reason: s.segmentId % 2 === 1 ? "含可复用经验" : "纯寒暄",
+              })),
+            };
+            yield { type: "text-delta", delta: JSON.stringify(payload) };
+            yield { type: "finish", reason: { kind: "stop" } };
+          },
+        };
+      }
+      return undefined;
+    },
+    on() {
+      return () => {};
+    },
+  };
+
+  const handle = applyForTest(mockCtx, { dataDir: dir, aiWorkerEnabled: false });
+  let rwCorpus = null;
+  let rwMem = null;
+  try {
+    const { engine, analysisRunner } = handle;
+
+    // ── 14a. Snooze collapses out of ready -> brewing (snoozed=true), idempotent on repeat, never auto-promoted, restores on preflight
+    const pA = engine.proposeEvolutionItem({
+      scopeId: "t14-snooze-scope",
+      kind: "lesson",
+      title: "T14 暂缓验证提案一",
+      body: "用于验证点击暂缓后立即移出就绪列表并防连点重复记信号。",
+      proposedBy: "worker:t14",
+      autoPreflight: true,
+    });
+    assert.equal(pA.ok, true);
+    assert.equal(pA.data.readyState, "ready");
+
+    const pB = engine.proposeEvolutionItem({
+      scopeId: "t14-snooze-scope",
+      kind: "lesson",
+      title: "T14 同领域活跃提案二",
+      body: "用于验证采纳其他提案时不会把人工暂缓条目重新顶回就绪区。",
+      proposedBy: "worker:t14",
+      autoPreflight: true,
+    });
+    assert.equal(pB.ok, true);
+    assert.equal(pB.data.readyState, "ready");
+
+    const sn1 = engine.snoozeEvolutionProposal({ proposalId: pA.data.proposalId, actorId: "owner" });
+    assert.equal(sn1.ok, true);
+    const inboxAfterSn1 = engine.getEvolutionInbox().data;
+    assert.equal(inboxAfterSn1.ready.some((p) => p.proposalId === pA.data.proposalId), false, "Snoozed item must leave inbox.ready");
+    const brewingItem = inboxAfterSn1.brewing.find((p) => p.proposalId === pA.data.proposalId);
+    assert.ok(brewingItem, "Snoozed item must enter inbox.brewing");
+    assert.equal(brewingItem.preflight?.snoozed, true, "Snoozed item must carry preflight.snoozed === true");
+    assert.ok(typeof brewingItem.preflight?.snoozedAt === "string" && brewingItem.preflight.snoozedAt.length > 0);
+
+    // Repeat snooze 3 times -> idempotent, ZERO additional snooze signals!
+    const sn2 = engine.snoozeEvolutionProposal({ proposalId: pA.data.proposalId, actorId: "owner" });
+    const sn3 = engine.snoozeEvolutionProposal({ proposalId: pA.data.proposalId, actorId: "owner" });
+    assert.equal(sn2.ok && sn3.ok, true);
+    assert.equal(sn2.data.signalId, sn1.data.signalId);
+    assert.equal(sn3.data.signalId, sn1.data.signalId);
+    const roMemCheck = openSqlite(join(dir, "memory.sqlite"), { readOnly: true });
+    try {
+      const sigCount = Number(
+        roMemCheck
+          .prepare("SELECT count(*) AS n FROM mem_outcome_signals WHERE kind = 'snooze' AND target_id = ?")
+          .get(pA.data.proposalId)?.n ?? 0,
+      );
+      assert.equal(sigCount, 1, `Expected exactly 1 snooze signal after repeat clicks, got ${sigCount}`);
+    } finally {
+      roMemCheck.close();
+    }
+
+    // Adopting another proposal in the same scope must NOT promote the manually snoozed item back into ready
+    const adoptB = engine.adoptEvolutionProposal({ proposalId: pB.data.proposalId, actorId: "owner" });
+    assert.equal(adoptB.ok, true);
+    const stillSnoozed = engine.getEvolutionProposal(pA.data.proposalId).data;
+    assert.equal(stillSnoozed.readyState, "brewing", "promoteNextRateLimited must NEVER promote a manually snoozed proposal");
+    assert.equal(stillSnoozed.preflight?.snoozed, true);
+
+    // Explicit re-preflight restores proposal back to ready and clears snoozed
+    const rePreflight = engine.preflightEvolutionProposal(pA.data.proposalId);
+    assert.equal(rePreflight.ok, true);
+    assert.equal(rePreflight.data.readyState, "ready");
+    assert.notEqual(rePreflight.data.preflight?.snoozed, true);
+    assert.equal(engine.getEvolutionInbox().data.ready.some((p) => p.proposalId === pA.data.proposalId), true);
+
+    // ── 14b. AnalysisRunner auto-halves 6-segment chunk on max-tokens -> 3 + 3 -> done 6/6
+    rwCorpus = openSqlite(join(dir, "corpus.sqlite"));
+    rwCorpus
+      .prepare("INSERT INTO corpus_session (host, session_id, sid8, title) VALUES ('dsh', 'sess_t14', 't14s0001', 'T14语料会话')")
+      .run();
+    const insSeg = rwCorpus.prepare(
+      `INSERT INTO corpus_segment
+       (host, session_id, loc, part, role, occurred_at, text, chars, raw_sha256, stored_sha256, byte_from, byte_to, offset_space, ingested_at, fts_tokens)
+       VALUES ('dsh', 'sess_t14', ?, 0, 'user', '2026-12-13T00:00:00.000Z', ?, 20, '0000', '0000', 0, 20, 'utf8', '2026-12-13T00:00:00.000Z', '')`,
+    );
+    for (let i = 1; i <= 6; i += 1) {
+      insSeg.run(`L${i}`, `第 ${i} 段历史语料：验证自动折半重试自愈逻辑。`);
+    }
+    rwCorpus.close();
+    rwCorpus = null;
+
+    const pulled6 = engine.pullNextAnalysisBatch({ groupKind: "corpus_triage", batchSize: 6 }).data;
+    assert.equal(pulled6.items.length, 6);
+    const out6 = await analysisRunner.runBatch(pulled6.batch, pulled6.items);
+    assert.equal(out6.status, "done", `Expected auto-halved batch to succeed, got ${out6.status}: ${out6.errorMessage}`);
+    assert.equal(out6.processedCount, 6);
+    assert.deepEqual(
+      observedCalls.map((c) => c.count),
+      [6, 3, 3],
+      `Expected chunk sizes [6, 3, 3] after auto-halving retry, got ${JSON.stringify(observedCalls)}`,
+    );
+    assert.ok(observedCalls.every((c) => c.maxTokens === 4096), "corpus_triage must use maxTokens=4096");
+    const ovAfter6 = engine.getAnalysisOverview().data;
+    assert.equal(ovAfter6.corpusTriagedSegments, 6);
+    assert.equal(ovAfter6.corpusHighValueSegments, 3);
+    assert.equal(ovAfter6.corpusJunkSegments, 3);
+
+    // Verify single-item max-tokens still fails cleanly with accurate Chinese guidance
+    rwCorpus = openSqlite(join(dir, "corpus.sqlite"));
+    rwCorpus
+      .prepare(
+        `INSERT INTO corpus_segment
+         (host, session_id, loc, part, role, occurred_at, text, chars, raw_sha256, stored_sha256, byte_from, byte_to, offset_space, ingested_at, fts_tokens)
+         VALUES ('dsh', 'sess_t14', 'L7', 0, 'user', '2026-12-13T00:00:00.000Z', 'FORCE_SINGLE_MAX_TOKENS 单条超长', 30, '0000', '0000', 0, 30, 'utf8', '2026-12-13T00:00:00.000Z', '')`,
+      )
+      .run();
+    rwCorpus.close();
+    rwCorpus = null;
+    const pulled1 = engine.pullNextAnalysisBatch({ groupKind: "corpus_triage", batchSize: 1 }).data;
+    const out1 = await analysisRunner.runBatch(pulled1.batch, pulled1.items);
+    assert.equal(out1.status, "failed");
+    assert.ok(
+      out1.errorMessage?.includes("单条样本模型输出仍达上限") && out1.errorMessage?.includes("非长思考快速模型"),
+      `Expected accurate Chinese error message on single-item max-tokens, got: ${out1.errorMessage}`,
+    );
+
+    // ── 14c. buildHumanStoryCard & legacy DB story_card_json map `general` -> `通用经验` with ZERO 「general」 leak
+    const freshCard = buildHumanStoryCard({
+      proposalId: "adm_t14_card",
+      scopeId: "general",
+      kind: "lesson",
+      title: "验证通用领域中文显示",
+      body: "所有面向人类的进化卡片必须以自然中文呈现领域名称。",
+      proposedBy: "worker:t14",
+      preflight: null,
+    });
+    assert.ok(freshCard.originStory.includes("「通用经验」"), `originStory should use 通用经验: ${freshCard.originStory}`);
+    assert.ok(freshCard.impactSummary.includes("「通用经验」"), `impactSummary should use 通用经验: ${freshCard.impactSummary}`);
+    assert.equal(JSON.stringify(freshCard).includes("「general」"), false, "Fresh storyCard must not contain 「general」");
+
+    const mappedAiManju = buildHumanStoryCard({
+      proposalId: "adm_t14_manju",
+      scopeId: "ai-manju",
+      kind: "rule",
+      title: "漫剧分镜规则",
+      body: "分镜需锁定景别与情绪节拍。",
+      proposedBy: "worker:t14",
+      preflight: null,
+    });
+    assert.ok(mappedAiManju.originStory.includes("「AI 漫剧」"), `Expected AI 漫剧 mapping: ${mappedAiManju.originStory}`);
+
+    // Legacy DB row with pre-existing raw 「general」 in story_card_json MUST be localized on read!
+    const legacyProp = engine.proposeEvolutionItem({
+      scopeId: "general",
+      kind: "lesson",
+      title: "历史遗留 general 卡片测试",
+      body: "模拟旧版本已落库的 story_card_json 含英文 general 标签。",
+      proposedBy: "worker:legacy",
+      autoPreflight: true,
+    }).data;
+    rwMem = openSqlite(join(dir, "memory.sqlite"));
+    rwMem
+      .prepare("UPDATE mem_admissions SET story_card_json = ? WHERE proposal_id = ?")
+      .run(
+        JSON.stringify({
+          ...legacyProp.storyCard,
+          originStory: "后台智能复盘从近期协作中提炼，建议为「general」沉淀一条实战教训。",
+          impactSummary: "采纳后，后续涉及「general」的工作会自动参考这条经验，减少重复沟通与返工。",
+        }),
+        legacyProp.proposalId,
+      );
+    rwMem.close();
+    rwMem = null;
+
+    const readBackLegacy = engine.getEvolutionProposal(legacyProp.proposalId).data;
+    assert.ok(readBackLegacy.storyCard.originStory.includes("「通用经验」"), `Legacy originStory not localized: ${readBackLegacy.storyCard.originStory}`);
+    assert.ok(readBackLegacy.storyCard.impactSummary.includes("「通用经验」"), `Legacy impactSummary not localized: ${readBackLegacy.storyCard.impactSummary}`);
+    assert.equal(JSON.stringify(readBackLegacy.storyCard).includes("「general」"), false, "Legacy storyCard must have ZERO 「general」");
+  } finally {
+    try { rwCorpus?.close(); } catch { /* ignore */ }
+    try { rwMem?.close(); } catch { /* ignore */ }
+    handle.dispose();
     safeRm(dir);
   }
 });

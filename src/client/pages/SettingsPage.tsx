@@ -15,12 +15,15 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
   type BackupManifestDto,
+  type DeciderDto,
   type DoctorDto,
   type ExecutorDispatchResultDto,
   type ExecutorDto,
   type HealthDto,
+  type LlmModelsCatalogDto,
   type SettingsOverviewDto,
 } from "../api.ts";
+import { ModelPicker, resolveModelDisplayInfo } from "../components/ModelPicker.tsx";
 import { Badge, ErrorBanner, SectionHeader, StatusDot } from "../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
 import {
@@ -40,7 +43,7 @@ import type { ThemeMode } from "../theme.ts";
 type SettingsGroupId = "models" | "executors" | "prefs" | "security" | "health";
 
 const GROUPS: ReadonlyArray<{ readonly id: SettingsGroupId; readonly label: string; readonly desc: string }> = [
-  { id: "models", label: "模型与预算", desc: "后台复盘预算、受控决策模型与限额" },
+  { id: "models", label: "模型与并发", desc: "后台并发上限与按供应商分组的模型路由" },
   { id: "executors", label: "对外执行器与指挥", desc: "CLI 探测、策略干跑测试、外发人工审批与主脑预设" },
   { id: "prefs", label: "外观与轻触点偏好", desc: "主题、静默免打扰与偏好自动代答" },
   { id: "security", label: "权限与安全审计", desc: "6 层策略试算、中文授权管理与四格留痕审计" },
@@ -171,7 +174,9 @@ export function SettingsPage(props: {
   // New decider form
   const [decKind, setDecKind] = useState("review");
   const [decTier, setDecTier] = useState("standard");
-  const [decRef, setDecRef] = useState("model:deepseek-chat");
+  const [decRef, setDecRef] = useState("model:dsh-default");
+  const [llmCatalog, setLlmCatalog] = useState<LlmModelsCatalogDto | null>(null);
+  const [loadingModels, setLoadingModels] = useState<boolean>(false);
 
   // New executor form + dry-run / delete state
   const [execName, setExecName] = useState("");
@@ -203,8 +208,16 @@ export function SettingsPage(props: {
 
   const loadSettings = useCallback(async () => {
     setLoading(true);
+    setLoadingModels(true);
     setError(null);
-    const res = await fetchSuperfish<SettingsOverviewDto>("/settings/overview");
+    const [res, modelsRes] = await Promise.all([
+      fetchSuperfish<SettingsOverviewDto>("/settings/overview"),
+      fetchSuperfish<LlmModelsCatalogDto>("/llm/models"),
+    ]);
+    setLoadingModels(false);
+    if (modelsRes.ok) {
+      setLlmCatalog(modelsRes.data);
+    }
     if (!res.ok) {
       setError({ code: res.code, message: res.message });
       setLoading(false);
@@ -259,7 +272,7 @@ export function SettingsPage(props: {
       setError({ code: res.code, message: res.message });
       return;
     }
-    setNotice(`「${labelScopeShort(normalizedScope)}」预算上限已更新为 ${Number(budgetLimit) || 0} 单位。`);
+    setNotice(`「${labelScopeShort(normalizedScope)}」后台并发上限已更新为 ${Number(budgetLimit) || 0}。`);
     await loadSettings();
   };
 
@@ -284,7 +297,33 @@ export function SettingsPage(props: {
       setError({ code: res.code, message: res.message });
       return;
     }
-    setNotice(`已保存「${DECIDER_KIND_ZH[decKind] ?? decKind}」决策模型配置。`);
+    const disp = resolveModelDisplayInfo(decRef.trim(), llmCatalog);
+    setNotice(`已保存「${DECIDER_KIND_ZH[decKind] ?? decKind}」模型路由 → ${disp.label}。`);
+    await loadSettings();
+  };
+
+  const toggleDeciderEnabled = async (d: DeciderDto): Promise<void> => {
+    setBusyKey(`dec:${d.deciderId}`);
+    setError(null);
+    const res = await fetchSuperfish("/settings/deciders", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        deciderId: d.deciderId,
+        kind: d.kind,
+        tierTag: d.tierTag,
+        targetKind: d.targetKind,
+        targetRef: d.targetRef,
+        enabled: !d.enabled,
+        actor: "owner",
+      }),
+    });
+    setBusyKey(null);
+    if (!res.ok) {
+      setError({ code: res.code, message: res.message });
+      return;
+    }
+    setNotice(`已${d.enabled ? "停用" : "启用"}「${DECIDER_KIND_ZH[d.kind] ?? d.kind}」模型路由。`);
     await loadSettings();
   };
 
@@ -502,7 +541,7 @@ export function SettingsPage(props: {
     <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       <SectionHeader
         title="设置"
-        subtitle="集中管理后台复盘预算与受控模型、对外执行器与旗舰主脑预设、界面偏好、中文安全策略审计及三库在线热备份。"
+        subtitle="集中管理后台并发上限与模型路由、对外执行器与旗舰主脑预设、界面偏好、中文安全策略审计及三库在线热备份。"
       />
 
       {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void loadSettings()} />}
@@ -555,9 +594,9 @@ export function SettingsPage(props: {
           {group === "models" && (
             <>
               <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                <strong style={{ fontSize: 14.5 }}>后台复盘预算上限</strong>
+                <strong style={{ fontSize: 14.5 }}>后台并发上限</strong>
                 <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)" }}>
-                  控制后台分析与复盘任务在单周期内的最大消耗单位；超预算任务会自动进入安全暂存，绝不静默超支。
+                  控制后台同时运行的分析与复盘任务上限，满额自动暂存。
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                   <input
@@ -581,13 +620,13 @@ export function SettingsPage(props: {
                     disabled={busyKey === "budget"}
                     onClick={() => void saveBudget()}
                   >
-                    保存预算上限
+                    保存上限
                   </button>
                 </div>
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
                   {(data?.budgets ?? []).map((b) => (
                     <Badge key={b.scope} tone="accent">
-                      {labelScopeShort(b.scope)}：{b.limitUnits} 单位
+                      {labelScopeShort(b.scope)}：{b.limitUnits}
                     </Badge>
                   ))}
                 </div>
@@ -597,7 +636,7 @@ export function SettingsPage(props: {
                 <div>
                   <strong style={{ fontSize: 14.5 }}>后台决策模型路由（受控用途枚举）</strong>
                   <div style={{ fontSize: 12, color: "var(--sf-ink-3)", marginTop: 2 }}>
-                    仅为受控后台研判用途指定模型或内置实现，防止模型配置失控扩散。
+                    按供应商菜单式选择 DSH 已配置模型，为后台知识库分析、语料筛选与复盘任务指定默认路由。
                   </div>
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -615,12 +654,13 @@ export function SettingsPage(props: {
                     onChange={setDecTier}
                     style={{ minWidth: 185 }}
                   />
-                  <input
-                    className="sf-input"
-                    style={{ flex: 1, minWidth: 180 }}
+                  <ModelPicker
+                    ariaLabel="选择后台决策模型"
                     value={decRef}
-                    onChange={(e) => setDecRef(e.target.value)}
-                    placeholder="例如 model:deepseek-chat 或 impl:builtin"
+                    catalog={llmCatalog}
+                    loading={loadingModels}
+                    onChange={setDecRef}
+                    style={{ flex: 1, minWidth: 230 }}
                   />
                   <button
                     type="button"
@@ -637,26 +677,50 @@ export function SettingsPage(props: {
                   </div>
                 ) : (
                   <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 220 }}>
-                    {data!.deciders.map((d) => (
-                      <div
-                        key={d.deciderId}
-                        style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          padding: "8px 10px",
-                          borderRadius: 8,
-                          background: "var(--sf-surface-subtle)",
-                          fontSize: 12.5,
-                        }}
-                      >
-                        <span>
-                          <strong>{DECIDER_KIND_ZH[d.kind] ?? d.kind}</strong> · {TIER_ZH[d.tierTag] ?? d.tierTag} →{" "}
-                          <span className="sf-mono">{d.targetRef}</span>
-                        </span>
-                        <Badge tone={d.enabled ? "ok" : "neutral"}>{d.enabled ? "已启用" : "已停用"}</Badge>
-                      </div>
-                    ))}
+                    {data!.deciders.map((d) => {
+                      const disp = resolveModelDisplayInfo(d.targetRef, llmCatalog);
+                      return (
+                        <div
+                          key={d.deciderId}
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: 10,
+                            padding: "8px 10px",
+                            borderRadius: 8,
+                            background: "var(--sf-surface-subtle)",
+                            border: "1px solid var(--sf-border)",
+                            fontSize: 12.5,
+                            opacity: d.enabled ? 1 : 0.65,
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
+                            <strong>{DECIDER_KIND_ZH[d.kind] ?? d.kind}</strong>
+                            <span style={{ color: "var(--sf-ink-3)" }}>· {TIER_ZH[d.tierTag] ?? d.tierTag} →</span>
+                            {disp.providerBadge && <Badge tone="accent">{disp.providerBadge}</Badge>}
+                            <span style={{ fontWeight: 500 }}>{disp.label}</span>
+                            {disp.subLabel && (
+                              <span className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>
+                                ({disp.subLabel})
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                            <Badge tone={d.enabled ? "ok" : "neutral"}>{d.enabled ? "已启用" : "已停用"}</Badge>
+                            <button
+                              type="button"
+                              className="sf-btn"
+                              style={{ padding: "3px 8px", fontSize: 11.5 }}
+                              disabled={busyKey === `dec:${d.deciderId}`}
+                              onClick={() => void toggleDeciderEnabled(d)}
+                            >
+                              {d.enabled ? "停用" : "启用"}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>

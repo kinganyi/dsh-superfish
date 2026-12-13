@@ -48,8 +48,28 @@ export interface DshLlmRuntimeLike {
     | ReadonlyArray<string | { readonly id?: string; readonly name?: string }>
     | Promise<ReadonlyArray<string | { readonly id?: string; readonly name?: string }>>;
   listModels?(provider?: string):
-    | ReadonlyArray<string | { readonly id?: string; readonly model?: string; readonly provider?: string }>
-    | Promise<ReadonlyArray<string | { readonly id?: string; readonly model?: string; readonly provider?: string }>>;
+    | ReadonlyArray<
+        | string
+        | {
+            readonly id?: string;
+            readonly model?: string;
+            readonly name?: string;
+            readonly description?: string;
+            readonly provider?: string;
+          }
+      >
+    | Promise<
+        ReadonlyArray<
+          | string
+          | {
+              readonly id?: string;
+              readonly model?: string;
+              readonly name?: string;
+              readonly description?: string;
+              readonly provider?: string;
+            }
+        >
+      >;
   /** @deprecated Legacy fallback when `agents.withoutInitiator` is not injected. */
   withoutInitiator?<T>(fn: () => Promise<T>): Promise<T>;
 }
@@ -73,19 +93,21 @@ export interface WorkerTickOutcome {
 const DEFAULT_STREAM_TIMEOUT_MS = 60_000;
 
 const DEFAULT_JUDGE_SYSTEM_PROMPT =
-  "You are SuperFish Evolution Judge. Respond ONLY with strict JSON: " +
-  '{"action":"NONE"|"NEW"|"REVISE","kind":"rule"|"lesson"|"procedure"|"preference","scopeId":"...","title":"...","body":"...","rationale":"..."}';
+  "你是 SuperFish 进化评审助手。scopeId 请使用简洁中文领域名（如「通用经验」「AI漫剧」「软件研发」「内容运营」「个人偏好」，或沿用输入指定的职能/领域标识），严禁随意输出英文 general。" +
+  "仅输出严格 JSON（不要附加解释）：" +
+  '{"action":"NONE"|"NEW"|"REVISE","kind":"rule"|"lesson"|"procedure"|"preference","scopeId":"通用经验","title":"...","body":"...","rationale":"..."}';
 
 const TASTE_DISTILL_SYSTEM_PROMPT =
   "你是 SuperFish 的「改后采纳」品味剖析器。请严格基于人类对同一条提案的「修改前原文」与「修改后定稿」之间的客观差异，" +
   "判断是否体现了可复用、可验证的表达或决策偏好。严禁臆造原文与定稿中未出现的新规则或扩大适用范围；" +
   "若仅属偶发笔误、局部措辞微调或无法归纳出稳定偏好，必须返回 NONE。" +
+  "scopeId 请沿用原提案领域或使用简洁中文领域名（如「通用经验」「AI漫剧」「软件研发」「内容运营」「个人偏好」），严禁随意输出英文 general。" +
   "仅输出严格 JSON（不加额外说明）：" +
-  '{"action":"NONE"|"NEW","kind":"preference","scopeId":"...","title":"...","body":"...","rationale":"..."}';
+  '{"action":"NONE"|"NEW","kind":"preference","scopeId":"通用经验","title":"...","body":"...","rationale":"..."}';
 
 const PLACEHOLDER_MODEL_REFS = new Set(["model:dsh-default", "dsh-default", "default", "auto"]);
 
-function splitProviderModelRef(ref: string): { readonly provider?: string; readonly model?: string } {
+export function splitProviderModelRef(ref: string): { readonly provider?: string; readonly model?: string } {
   let trimmed = ref.trim();
   if (!trimmed) return {};
   if (PLACEHOLDER_MODEL_REFS.has(trimmed.toLowerCase())) return {};
@@ -103,7 +125,7 @@ function splitProviderModelRef(ref: string): { readonly provider?: string; reado
   return { model: trimmed };
 }
 
-function createCombinedAbortSignal(
+export function createCombinedAbortSignal(
   base: AbortSignal,
   timeoutMs: number,
 ): { readonly signal: AbortSignal; readonly cleanup: () => void } {
@@ -132,6 +154,128 @@ function createCombinedAbortSignal(
       base.removeEventListener("abort", onBaseAbort);
     },
   };
+}
+
+export async function resolveLlmRoute(deps: {
+  readonly engine: Pick<EngineForWorker, "listDeciders">;
+  readonly llm: DshLlmRuntimeLike | null;
+  readonly agentDefaultModel: DshAgentDefaultModelLike | null;
+  readonly preferredKinds: readonly string[];
+  readonly explicitProvider?: string;
+  readonly explicitModel?: string;
+}): Promise<{ readonly provider: string; readonly model: string } | null> {
+  let provider = typeof deps.explicitProvider === "string" && deps.explicitProvider.trim() ? deps.explicitProvider.trim() : "";
+  let model = typeof deps.explicitModel === "string" && deps.explicitModel.trim() ? deps.explicitModel.trim() : "";
+  if (!provider && model.includes("/")) {
+    const split = splitProviderModelRef(model);
+    provider = split.provider ?? "";
+    model = split.model ?? model;
+  }
+  if (provider && model) return { provider, model };
+
+  // 2. Check enabled sf_deciders routing
+  try {
+    const decidersRes = typeof deps.engine.listDeciders === "function" ? deps.engine.listDeciders() : null;
+    if (decidersRes && decidersRes.ok) {
+      const enabledModels: readonly DeciderView[] = decidersRes.data.filter(
+        (d) => d.enabled && d.targetKind === "model" && d.targetRef.trim().length > 0,
+      );
+      let chosen: DeciderView | undefined;
+      for (const k of deps.preferredKinds) {
+        chosen = enabledModels.find((d) => d.kind === k);
+        if (chosen) break;
+      }
+      if (chosen) {
+        const split = splitProviderModelRef(chosen.targetRef);
+        if (!provider && split.provider) provider = split.provider;
+        if (!model && split.model) model = split.model;
+      }
+    }
+  } catch {
+    // ignore decider lookup error; continue to fallback
+  }
+  if (provider && model) return { provider, model };
+
+  // 3. Fallback to DSH agentDefaultModel.currentSelection()
+  try {
+    const sel = deps.agentDefaultModel?.currentSelection?.();
+    if (sel) {
+      if (!provider && typeof sel.provider === "string" && sel.provider.trim()) {
+        provider = sel.provider.trim();
+      }
+      if (!model && typeof sel.model === "string" && sel.model.trim()) {
+        if (provider) {
+          // Preserve model IDs containing slashes (e.g. `aimxapi/gemini-4-neon-t`) when provider is already known
+          model = sel.model.trim();
+        } else {
+          const split = splitProviderModelRef(sel.model);
+          if (split.provider) provider = split.provider;
+          model = split.model ?? sel.model.trim();
+        }
+      }
+    }
+  } catch {
+    // continue to provider/model discovery
+  }
+  if (provider && model) return { provider, model };
+
+  // 4. Fallback to llm.listProviders() / llm.listModels()
+  if (deps.llm) {
+    try {
+      const candidateProviders: string[] = [];
+      if (provider) {
+        candidateProviders.push(provider);
+      } else if (typeof deps.llm.listProviders === "function") {
+        const providers = await deps.llm.listProviders();
+        for (const p of providers) {
+          const id = typeof p === "string" ? p.trim() : String(p?.id ?? p?.name ?? "").trim();
+          if (id) candidateProviders.push(id);
+        }
+      }
+      if (!provider && candidateProviders.length > 0) {
+        provider = candidateProviders[0]!;
+      }
+      if (!model && typeof deps.llm.listModels === "function") {
+        const tryList = candidateProviders.length > 0 ? candidateProviders : [undefined];
+        for (const prov of tryList) {
+          try {
+            const models = await deps.llm.listModels(prov);
+            for (const m of models) {
+              if (typeof m === "string" && m.trim()) {
+                if (prov) {
+                  if (!provider) provider = prov;
+                  model = m.trim();
+                } else {
+                  const split = splitProviderModelRef(m);
+                  if (!provider && split.provider) provider = split.provider;
+                  model = split.model ?? m.trim();
+                }
+                break;
+              }
+              if (m && typeof m === "object") {
+                const mProvider = typeof m.provider === "string" ? m.provider.trim() : "";
+                const mId = String(m.id ?? m.model ?? "").trim();
+                if (mId) {
+                  if (!provider && mProvider) provider = mProvider;
+                  else if (prov) provider = prov;
+                  model = mId;
+                  break;
+                }
+              }
+            }
+            if (provider && model) break;
+          } catch {
+            // continue to next provider
+          }
+        }
+      }
+    } catch {
+      // ignore discovery error; fail closed below
+    }
+  }
+
+  if (provider && model) return { provider, model };
+  return null;
 }
 
 export class AiTaskWorker {
@@ -190,98 +334,16 @@ export class AiTaskWorker {
     taskKind: string,
     payload: Record<string, unknown>,
   ): Promise<{ readonly provider: string; readonly model: string } | null> {
-    let provider = typeof payload.provider === "string" && payload.provider.trim() ? payload.provider.trim() : "";
-    let model = typeof payload.model === "string" && payload.model.trim() ? payload.model.trim() : "";
-    if (!provider && model.includes("/")) {
-      const split = splitProviderModelRef(model);
-      provider = split.provider ?? "";
-      model = split.model ?? model;
-    }
-    if (provider && model) return { provider, model };
-
-    // 2. Check enabled sf_deciders routing
-    try {
-      const decidersRes = typeof this.engine.listDeciders === "function" ? this.engine.listDeciders() : null;
-      if (decidersRes && decidersRes.ok) {
-        const enabledModels: readonly DeciderView[] = decidersRes.data.filter(
-          (d) => d.enabled && d.targetKind === "model" && d.targetRef.trim().length > 0,
-        );
-        const preferredKinds =
-          taskKind === "taste_distill" ? ["taste_distill", "distill", "review"] : [taskKind, "review"];
-        let chosen: DeciderView | undefined;
-        for (const k of preferredKinds) {
-          chosen = enabledModels.find((d) => d.kind === k);
-          if (chosen) break;
-        }
-        if (chosen) {
-          const split = splitProviderModelRef(chosen.targetRef);
-          if (!provider && split.provider) provider = split.provider;
-          if (!model && split.model) model = split.model;
-        }
-      }
-    } catch {
-      // ignore decider lookup error; continue to fallback
-    }
-    if (provider && model) return { provider, model };
-
-    // 3. Fallback to DSH agentDefaultModel.currentSelection()
-    try {
-      const sel = this.agentDefaultModel?.currentSelection?.();
-      if (sel) {
-        if (!provider && typeof sel.provider === "string" && sel.provider.trim()) {
-          provider = sel.provider.trim();
-        }
-        if (!model && typeof sel.model === "string" && sel.model.trim()) {
-          const split = splitProviderModelRef(sel.model);
-          if (!provider && split.provider) provider = split.provider;
-          model = split.model ?? sel.model.trim();
-        }
-      }
-    } catch {
-      // continue to provider/model discovery
-    }
-    if (provider && model) return { provider, model };
-
-    // 4. Fallback to llm.listProviders() / llm.listModels()
-    if (this.llm) {
-      try {
-        if (!provider && typeof this.llm.listProviders === "function") {
-          const providers = await this.llm.listProviders();
-          for (const p of providers) {
-            const id = typeof p === "string" ? p.trim() : String(p?.id ?? p?.name ?? "").trim();
-            if (id) {
-              provider = id;
-              break;
-            }
-          }
-        }
-        if (!model && typeof this.llm.listModels === "function") {
-          const models = await this.llm.listModels(provider || undefined);
-          for (const m of models) {
-            if (typeof m === "string" && m.trim()) {
-              const split = splitProviderModelRef(m);
-              if (!provider && split.provider) provider = split.provider;
-              model = split.model ?? m.trim();
-              break;
-            }
-            if (m && typeof m === "object") {
-              const mProvider = typeof m.provider === "string" ? m.provider.trim() : "";
-              const mId = String(m.id ?? m.model ?? "").trim();
-              if (mId) {
-                if (!provider && mProvider) provider = mProvider;
-                model = mId;
-                break;
-              }
-            }
-          }
-        }
-      } catch {
-        // ignore discovery error; fail closed below
-      }
-    }
-
-    if (provider && model) return { provider, model };
-    return null;
+    const preferredKinds =
+      taskKind === "taste_distill" ? ["taste_distill", "distill", "review"] : [taskKind, "review"];
+    return resolveLlmRoute({
+      engine: this.engine,
+      llm: this.llm,
+      agentDefaultModel: this.agentDefaultModel,
+      preferredKinds,
+      explicitProvider: typeof payload.provider === "string" ? payload.provider : undefined,
+      explicitModel: typeof payload.model === "string" ? payload.model : undefined,
+    });
   }
 
   async tick(): Promise<WorkerTickOutcome> {
@@ -463,7 +525,7 @@ export class AiTaskWorker {
       return { status: "done", taskId: task.taskId, action: "NONE" };
     }
 
-    const scopeId = verdict.scopeId ?? String(task.payload.scopeId ?? "general");
+    const scopeId = verdict.scopeId ?? String(task.payload.scopeId ?? "通用经验");
     const proposalKind = task.kind === "taste_distill" ? "preference" : (verdict.kind ?? "lesson");
     let proposalBody = verdict.body!;
     if (verdict.action === "REVISE") {
@@ -531,7 +593,7 @@ export class AiTaskWorker {
 }
 
 function buildJudgePrompt(kind: string, payload: Record<string, unknown>): string {
-  const scope = typeof payload.scopeId === "string" ? payload.scopeId : "general";
+  const scope = typeof payload.scopeId === "string" && payload.scopeId.trim() ? payload.scopeId.trim() : "通用经验";
   if (kind === "taste_distill") {
     const origTitle = typeof payload.originalTitle === "string" ? payload.originalTitle : "";
     const editedTitle = typeof payload.editedTitle === "string" ? payload.editedTitle : "";

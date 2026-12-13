@@ -1,6 +1,14 @@
 /**
  * M2 Storage Delegate — BOT Registry, Versions, Single-Writer, avoid_frozen,
  * Function Registry, Revisions, Steps, Cases, Circuit-Breaker & Mounts.
+ *
+ * Single-Writer (`sf_bot_writers`) Scope Boundary (v2.4):
+ * `sf_bot_writers` ONLY protects whole-package overwrite mutations on a BOT:
+ *   - BOT persona / red-line (`avoid`) edits & BOT version switches;
+ *   - Function mount / unmount mutations;
+ *   - Flagship main-brain BOT switches.
+ * Memory writes (`mem_entries`) are append-only + content-hash deduplicated and
+ * MUST NOT acquire or check `sf_bot_writers`.
  */
 import {
   CIRCUIT_BREAKER_THRESHOLD,
@@ -575,6 +583,11 @@ export class M2BotsFunctionsStore {
 
   // ── Single-Writer Operations ───────────────────────────────────────────────
 
+  /**
+   * Acquires or renews the single-writer lease for whole-package BOT configuration mutations
+   * (persona/red-line edits, function mount/unmount, BOT version switch, flagship switch).
+   * Memory writes are append-only and intentionally bypass `sf_bot_writers`.
+   */
   acquireBotWriter(botId: string, sessionUid: string, ttlMs: number = 30 * 60 * 1000): {
     readonly ok: true;
     readonly writer: BotWriterView;

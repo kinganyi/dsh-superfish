@@ -54,6 +54,7 @@ const requiredMigrations = [
   "migrations/control/0003_v23_hardening.sql",
   "migrations/memory/0001_v21_memory.sql",
   "migrations/memory/0002_v23_memory_hardening.sql",
+  "migrations/memory/0003_v24_memory_sharing.sql",
   "migrations/corpus/0001_v21_corpus.sql",
 ];
 for (const m of requiredMigrations) {

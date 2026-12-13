@@ -23,6 +23,7 @@ import type {
   UpsertSessionInput,
 } from "../domain/storage-port.ts";
 import type {
+  DeleteProjectResult,
   DocRecordView,
   PresenceView,
   ProjectDetailView,
@@ -31,6 +32,7 @@ import type {
   RoomView,
   SessionView,
   TimelineLinkView,
+  UpdateProjectInput,
 } from "../domain/projects.ts";
 import type { TimelineMeasure } from "../domain/timeline.ts";
 import type { DbMigrationHealth, OverviewSummary } from "../domain/types.ts";
@@ -382,6 +384,8 @@ export class SqliteStorage implements StoragePort {
   listProjects(): readonly ProjectSummaryView[] { return this.m1.listProjects(); }
   getProjectDetail(projectKey: string): ProjectDetailView | null { return this.m1.getProjectDetail(projectKey); }
   createProject(input: CreateProjectInput): ProjectSummaryView { return this.m1.createProject(input); }
+  updateProject(projectKey: string, patch: UpdateProjectInput): ProjectSummaryView | null { return this.m1.updateProject(projectKey, patch); }
+  deleteProject(projectKey: string): DeleteProjectResult | null { return this.m1.deleteProject(projectKey); }
   bindProjectRoot(projectKey: string, rootPath: string | null): ProjectSummaryView | null { return this.m1.bindProjectRoot(projectKey, rootPath); }
   listProjectRoots(projectId: string) { return this.m1.listProjectRoots(projectId); }
   addProjectRoot(params: Parameters<M1ProjectsStore["addProjectRoot"]>[0]) { return this.m1.addProjectRoot(params); }
@@ -412,7 +416,9 @@ export class SqliteStorage implements StoragePort {
   getSessionByHostId(host: string, hostSessionId: string): SessionView | null { return this.m1.getSessionByHostId(host, hostSessionId); }
   getHostSessionIdByUid(sessionUid: string): string | null { return this.m1.getHostSessionIdByUid(sessionUid); }
   listSessions(filter?: { readonly projectId?: string | null; readonly unassignedOnly?: boolean }): readonly SessionView[] { return this.m1.listSessions(filter); }
+  listSessionsByBot(botId: string): readonly SessionView[] { return this.m1.listSessionsByBot(botId); }
   claimSessionToProject(sessionUid: string, projectId: string, streamId?: string | null): SessionView | null { return this.m1.claimSessionToProject(sessionUid, projectId, streamId); }
+  unclaimSessionFromProject(sessionUid: string): SessionView | null { return this.m1.unclaimSessionFromProject(sessionUid); }
   switchSessionBot(sessionUid: string, botId: string): SessionView | null { return this.m1.switchSessionBot(sessionUid, botId); }
   upsertTimelineLink(params: {
     readonly dshSessionId: string;
@@ -462,6 +468,7 @@ export class SqliteStorage implements StoragePort {
   writeMemory(input: Parameters<M3MemoryVaultStore["writeMemory"]>[0]) { return this.m3.writeMemory(input); }
   getMemoryDetail(entryId: string) { return this.m3.getMemoryDetail(entryId); }
   listMemories(filter?: Parameters<M3MemoryVaultStore["listMemories"]>[0]) { return this.m3.listMemories(filter); }
+  listBotSharedMemories(botId: string, limit?: number) { return this.m3.listBotSharedMemories(botId, limit); }
   setMemoryAiVisible(entryId: string, aiVisible: boolean) { return this.m3.setMemoryAiVisible(entryId, aiVisible); }
   searchFederated(params: Parameters<M3MemoryVaultStore["searchFederated"]>[0]) { return this.m3.searchFederated(params); }
   resolveProvenance2Hop(kind: Parameters<M3MemoryVaultStore["resolveProvenance2Hop"]>[0], id: string) { return this.m3.resolveProvenance2Hop(kind, id); }
@@ -497,6 +504,20 @@ export class SqliteStorage implements StoragePort {
   getAnalysisOverview() { return this.m4.getAnalysisOverview(); }
   pullNextAnalysisBatch(params: Parameters<M4DecisionEvolutionStore["pullNextAnalysisBatch"]>[0]) { return this.m4.pullNextAnalysisBatch(params); }
   reportAnalysisBatch(params: Parameters<M4DecisionEvolutionStore["reportAnalysisBatch"]>[0]) { return this.m4.reportAnalysisBatch(params); }
+  updateAnalysisBatchProgress(batchId: string, patch: Parameters<M4DecisionEvolutionStore["updateAnalysisBatchProgress"]>[1]) {
+    return this.m4.updateAnalysisBatchProgress(batchId, patch);
+  }
+  failAnalysisBatch(
+    batchId: string,
+    errorMessage: string,
+    processedCount?: number,
+    phase?: "failed" | "aborted",
+  ) {
+    return this.m4.failAnalysisBatch(batchId, errorMessage, processedCount, phase);
+  }
+  reapStaleAnalysisBatches(activeBatchIds: ReadonlySet<string>, staleMs?: number) {
+    return this.m4.reapStaleAnalysisBatches(activeBatchIds, staleMs);
+  }
 
   // ── M5 delegates ──────────────────────────────────────────────────────────
   listExecutors() { return this.m5.listExecutors(); }

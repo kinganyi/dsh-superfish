@@ -255,7 +255,7 @@ export class M5ExecutorsPolicyStore {
 
   listAudits(limit: number = 60): readonly AuditRowView[] {
     const rows = this.controlDb
-      .prepare("SELECT * FROM sf_audit ORDER BY ts DESC LIMIT ?")
+      .prepare("SELECT * FROM sf_audit ORDER BY ts DESC, rowid DESC LIMIT ?")
       .all(Math.max(1, Math.min(200, limit)));
     return rows.map((r) => ({
       auditId: String(r.audit_id),
