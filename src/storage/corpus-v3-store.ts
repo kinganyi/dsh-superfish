@@ -211,6 +211,19 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
 const OK_TOOL_STATUSES = new Set<string>(["", "ok", "success", "succeeded", "0"]);
 /** How many random dialogue rows `checkFtsIntegrity()` re-queries with a live MATCH. */
 const FTS_SAMPLE_PROBE_LIMIT = 20;
+/** How many random dialogue rows `checkFtsIntegrity({ quick: true })` re-queries with a live MATCH. */
+const FTS_QUICK_SAMPLE_PROBE_LIMIT = 5;
+
+/**
+ * Primary-key-anchored random dialogue seek SQL for `probeFtsSamples`.
+ * Unary `+` prevents SQLite from mis-selecting `ix_cseg_kind_time` (which causes a full scan +
+ * `USE TEMP B-TREE FOR ORDER BY` on 100k+ row tables) and forces `INTEGER PRIMARY KEY (rowid>=?)`.
+ */
+export const CORPUS_FTS_SAMPLE_SEEK_SQL = `SELECT id, fts_tokens FROM corpus_segment
+         WHERE id >= ?
+           AND +record_kind = 'dialogue' AND +shadowed = 0 AND length(fts_tokens) > 0
+         ORDER BY id ASC
+         LIMIT 1`;
 
 function normalizeRole(raw: unknown): CorpusRole | null {
   const s = typeof raw === "string" ? raw.trim() : "";
@@ -400,6 +413,8 @@ function rowToSegmentDetail(row: Record<string, unknown>, volumeId: string): Cor
 // ── Main Store Implementation ────────────────────────────────────────────────
 
 export class CorpusV3Store {
+  static readonly FTS_SAMPLE_SEEK_SQL = CORPUS_FTS_SAMPLE_SEEK_SQL;
+
   readonly corpusRoot: string;
   readonly hotDbPath: string;
   readonly archiveDir: string;
@@ -2304,6 +2319,11 @@ export class CorpusV3Store {
     };
   }
 
+  /** Fast O(1)-scale count of `corpus_degraded` rows for quick doctor checks. */
+  getDegradedCount(): number {
+    return this.count(this.db, "SELECT COUNT(*) AS n FROM corpus_degraded");
+  }
+
   /**
    * FTS5 integrity verification for Doctor checks.
    *
@@ -2316,13 +2336,8 @@ export class CorpusV3Store {
    *   (c) RW mode additionally runs the FTS5 `integrity-check` command and captures failures.
    * Read-only stores skip (c) and never write.
    */
-  checkFtsIntegrity(): CorpusFtsIntegrityResult {
-    const expectedDialogueRows = this.count(
-      this.db,
-      `SELECT COUNT(*) AS n
-       FROM corpus_segment
-       WHERE record_kind = 'dialogue' AND shadowed = 0 AND length(fts_tokens) > 0`,
-    );
+  checkFtsIntegrity(options?: { readonly quick?: boolean }): CorpusFtsIntegrityResult {
+    const quick = options?.quick === true;
     const problems: string[] = [];
 
     let ftsDocsizeRows = 0;
@@ -2336,6 +2351,66 @@ export class CorpusV3Store {
       docsizeError = err instanceof Error ? err.message : String(err);
       problems.push(`docsize unreadable: ${docsizeError}`);
     }
+
+    if (quick) {
+      let expectedDialogueRows = ftsDocsizeRows;
+      if (docsizeError === null && ftsDocsizeRows === 0) {
+        try {
+          const anyEligible = this.db
+            .prepare(
+              `SELECT 1 AS hit FROM corpus_segment
+               WHERE +record_kind = 'dialogue' AND +shadowed = 0 AND length(fts_tokens) > 0
+               LIMIT 1`,
+            )
+            .get();
+          if (anyEligible) {
+            expectedDialogueRows = 1;
+            problems.push("docsize empty while eligible dialogue rows exist");
+          }
+        } catch (err) {
+          problems.push(
+            `eligible row probe failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+      const delta = ftsDocsizeRows - expectedDialogueRows;
+      const sample = this.probeFtsSamples(ftsDocsizeRows, FTS_QUICK_SAMPLE_PROBE_LIMIT);
+      if (sample.error) {
+        problems.push(`sample MATCH probe failed: ${sample.error}`);
+      }
+      if (sample.unmatchedIds.length > 0) {
+        problems.push(
+          `sample MATCH missed rowids=[${sample.unmatchedIds.slice(0, 5).join(", ")}] (${String(sample.unmatchedIds.length)}/${String(sample.sampled)} probes)`,
+        );
+      }
+      const ftsIntegrityCheck = "skipped_quick_probe";
+      const ok =
+        docsizeError === null
+        && delta === 0
+        && sample.unmatchedIds.length === 0
+        && sample.error === null
+        && problems.length === 0;
+      const detail = ok
+        ? `quick probe ok (${String(ftsDocsizeRows)} docsize rows; ${String(sample.sampled)} MATCH samples verified)`
+        : `FTS5 quick probe drift detected: docsize=${String(ftsDocsizeRows)}, delta=${String(delta)}, sampled=${String(sample.sampled)}, unmatched=${String(sample.unmatchedIds.length)}${problems.length > 0 ? `; ${problems.join("; ")}` : ""}`;
+      return {
+        ok,
+        expectedDialogueRows,
+        ftsDocsizeRows,
+        delta,
+        detail,
+        sampledRows: sample.sampled,
+        unmatchedSampleIds: sample.unmatchedIds.slice(0, 5),
+        ftsIntegrityCheck,
+      };
+    }
+
+    const expectedDialogueRows = this.count(
+      this.db,
+      `SELECT COUNT(*) AS n
+       FROM corpus_segment
+       WHERE record_kind = 'dialogue' AND shadowed = 0 AND length(fts_tokens) > 0`,
+    );
     const delta = ftsDocsizeRows - expectedDialogueRows;
 
     const sample = this.probeFtsSamples(expectedDialogueRows, FTS_SAMPLE_PROBE_LIMIT);
@@ -2479,13 +2554,7 @@ export class CorpusV3Store {
         return { sampled: 0, unmatchedIds, error: null };
       }
 
-      const seek = this.db.prepare(
-        `SELECT id, fts_tokens FROM corpus_segment
-         WHERE id >= ?
-           AND record_kind = 'dialogue' AND shadowed = 0 AND length(fts_tokens) > 0
-         ORDER BY id ASC
-         LIMIT 1`,
-      );
+      const seek = this.db.prepare(CORPUS_FTS_SAMPLE_SEEK_SQL);
       const matchProbe = this.db.prepare(
         "SELECT rowid FROM corpus_segment_fts WHERE corpus_segment_fts MATCH ? AND rowid = ? LIMIT 1",
       );

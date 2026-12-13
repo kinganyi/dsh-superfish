@@ -72,9 +72,14 @@ const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
   tryHandleCorpusStorageRoutes,
 ];
 
+const FAST_DOCTOR_CACHE_TTL_MS = 15_000;
+
 export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHandler {
   const allowLocalOwner = deps.allowUnauthenticatedLocalOwner === true;
-  let inFlightVerifyChainDoctor: Promise<ReturnType<EngineForPanel["runDoctor"]>> | null = null;
+  type DoctorRunResult = ReturnType<EngineForPanel["runDoctor"]>;
+  let inFlightVerifyChainDoctor: Promise<DoctorRunResult> | null = null;
+  let inFlightFastDoctor: Promise<DoctorRunResult> | null = null;
+  let fastDoctorCache: { readonly expiresAt: number; readonly result: DoctorRunResult } | null = null;
 
   return async (req: IncomingMessage, res: ServerResponse, peer?: WebServerPeerLike): Promise<void> => {
     const startedMs = Date.now();
@@ -151,11 +156,14 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
 
       if (method === "GET" && parsed.subpath === "/doctor") {
         const verifyChain = rctx.sp.get("verifyChain") === "1";
+        const fast = !verifyChain && rctx.sp.get("fast") === "1";
         if (verifyChain) {
           if (!inFlightVerifyChainDoctor) {
-            inFlightVerifyChainDoctor = new Promise<ReturnType<EngineForPanel["runDoctor"]>>((resolve) => {
+            inFlightVerifyChainDoctor = new Promise<DoctorRunResult>((resolve) => {
               setImmediate(() => {
-                resolve(deps.engine.runDoctor({ verifyEventChain: true }));
+                const res = deps.engine.runDoctor({ verifyEventChain: true });
+                fastDoctorCache = null;
+                resolve(res);
               });
             }).finally(() => {
               inFlightVerifyChainDoctor = null;
@@ -164,6 +172,28 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
           await rctx.respondDomain(await inFlightVerifyChainDoctor);
           return;
         }
+        if (fast) {
+          if (fastDoctorCache && fastDoctorCache.expiresAt > Date.now()) {
+            await rctx.respondDomain(fastDoctorCache.result);
+            return;
+          }
+          if (!inFlightFastDoctor) {
+            inFlightFastDoctor = new Promise<DoctorRunResult>((resolve) => {
+              setImmediate(() => {
+                const res = deps.engine.runDoctor({ verifyEventChain: false, fast: true });
+                if (res.ok) {
+                  fastDoctorCache = { expiresAt: Date.now() + FAST_DOCTOR_CACHE_TTL_MS, result: res };
+                }
+                resolve(res);
+              });
+            }).finally(() => {
+              inFlightFastDoctor = null;
+            });
+          }
+          await rctx.respondDomain(await inFlightFastDoctor);
+          return;
+        }
+        fastDoctorCache = null;
         await rctx.respondDomain(deps.engine.runDoctor({ verifyEventChain: false }));
         return;
       }

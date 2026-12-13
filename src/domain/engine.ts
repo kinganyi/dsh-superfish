@@ -260,12 +260,31 @@ export class SuperfishEngine {
     }
   }
 
-  runDoctor(options: { readonly verifyEventChain?: boolean } = {}): DomainResult<DoctorReport> {
+  private runCorpusFtsIntegrityCheck(
+    options?: { readonly quick?: boolean },
+  ): CorpusFtsIntegrityView {
+    if (options?.quick) {
+      const withCorpusV3 = this.storage as StoragePort & {
+        readonly corpusV3?: {
+          readonly checkFtsIntegrity?: (opts?: { readonly quick?: boolean }) => CorpusFtsIntegrityView;
+        };
+      };
+      if (typeof withCorpusV3.corpusV3?.checkFtsIntegrity === "function") {
+        return withCorpusV3.corpusV3.checkFtsIntegrity({ quick: true });
+      }
+    }
+    return this.storage.checkCorpusFtsIntegrity();
+  }
+
+  runDoctor(
+    options: { readonly verifyEventChain?: boolean; readonly fast?: boolean } = {},
+  ): DomainResult<DoctorReport> {
     try {
       const databases = this.storage.getMigrationHealth();
       const vectors = this.storage.getMemoryHashVectors();
       const caliber = verifyHashCaliber(vectors.contentVector, vectors.bodyVector);
       const shouldVerifyChain = options.verifyEventChain ?? true;
+      const fastMode = options.fast === true && !shouldVerifyChain;
       const chain = shouldVerifyChain
         ? verifyEventChain(this.storage.iterateAllEvents())
         : {
@@ -284,7 +303,7 @@ export class SuperfishEngine {
       // 1. Corpus FTS5 external-content integrity check (genuine corruption affects `ok`)
       let corpusFtsOk = true;
       try {
-        const fts = this.storage.checkCorpusFtsIntegrity();
+        const fts = this.runCorpusFtsIntegrityCheck({ quick: fastMode });
         if (!fts.ok) {
           corpusFtsOk = false;
           notes.push(`corpusFtsIntegrity: ${fts.detail}`);
@@ -298,9 +317,22 @@ export class SuperfishEngine {
 
       // 2. Corpus degraded records count (advisory only — never flips `ok`)
       try {
-        const stats = this.storage.getCorpusStorageStats(this.readEffectiveTieringConfig());
-        if (stats.degradedCount > 0) {
-          notes.push(`corpusDegradedCount=${String(stats.degradedCount)}（存在降级/截断语料记录，详见 corpus_degraded）`);
+        let degradedCount: number;
+        if (fastMode) {
+          const withCorpusV3 = this.storage as StoragePort & {
+            readonly corpusV3?: { readonly getDegradedCount?: () => number };
+          };
+          degradedCount =
+            typeof withCorpusV3.corpusV3?.getDegradedCount === "function"
+              ? withCorpusV3.corpusV3.getDegradedCount()
+              : this.storage.getCorpusStorageStats(this.readEffectiveTieringConfig()).degradedCount;
+        } else {
+          degradedCount = this.storage.getCorpusStorageStats(
+            this.readEffectiveTieringConfig(),
+          ).degradedCount;
+        }
+        if (degradedCount > 0) {
+          notes.push(`corpusDegradedCount=${String(degradedCount)}（存在降级/截断语料记录，详见 corpus_degraded）`);
         }
       } catch (err) {
         notes.push(`corpusDegradedCount: unavailable (${err instanceof Error ? err.message : String(err)})`);
@@ -311,19 +343,23 @@ export class SuperfishEngine {
         if (this.storage.corpusMissingOnBoot) {
           notes.push("storageReconcile: corpusMissingOnBoot=true（启动时目标目录缺失 corpus.sqlite，已降级初始化）");
         }
-        const rec = this.storage.reconcileManagedStorage();
-        if (
-          !rec.corpusHotPresent
-          || !rec.vaultRootPresent
-          || rec.vaultMissingDocsCount > 0
-          || rec.corpusMissingVolumesCount > 0
-          || rec.corpusDeletedSourcesCount > 0
-        ) {
-          notes.push(
-            `storageReconcile: corpusHotPresent=${String(rec.corpusHotPresent)}, vaultRootPresent=${String(rec.vaultRootPresent)}, vaultMissingDocs=${String(rec.vaultMissingDocsCount)}, corpusMissingVolumes=${String(rec.corpusMissingVolumesCount)}, corpusDeletedSources=${String(rec.corpusDeletedSourcesCount)}`,
-          );
+        if (fastMode) {
+          notes.push("storageReconcile: deferred (quick_doctor)");
         } else {
-          notes.push("storageReconcile: ok（托管语料库与知识库盘面一致）");
+          const rec = this.storage.reconcileManagedStorage();
+          if (
+            !rec.corpusHotPresent
+            || !rec.vaultRootPresent
+            || rec.vaultMissingDocsCount > 0
+            || rec.corpusMissingVolumesCount > 0
+            || rec.corpusDeletedSourcesCount > 0
+          ) {
+            notes.push(
+              `storageReconcile: corpusHotPresent=${String(rec.corpusHotPresent)}, vaultRootPresent=${String(rec.vaultRootPresent)}, vaultMissingDocs=${String(rec.vaultMissingDocsCount)}, corpusMissingVolumes=${String(rec.corpusMissingVolumesCount)}, corpusDeletedSources=${String(rec.corpusDeletedSourcesCount)}`,
+            );
+          } else {
+            notes.push("storageReconcile: ok（托管语料库与知识库盘面一致）");
+          }
         }
       } catch (err) {
         notes.push(`storageReconcile: unavailable (${err instanceof Error ? err.message : String(err)})`);
@@ -5603,9 +5639,11 @@ export class SuperfishEngine {
     }
   }
 
-  checkCorpusFtsIntegrity(): DomainResult<CorpusFtsIntegrityView> {
+  checkCorpusFtsIntegrity(
+    options?: { readonly quick?: boolean },
+  ): DomainResult<CorpusFtsIntegrityView> {
     try {
-      return okResult(this.storage.checkCorpusFtsIntegrity());
+      return okResult(this.runCorpusFtsIntegrityCheck(options));
     } catch (err) {
       return errResult("CORPUS_FTS_CHECK_FAILED", err instanceof Error ? err.message : String(err));
     }

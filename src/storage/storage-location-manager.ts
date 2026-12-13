@@ -1944,19 +1944,26 @@ export class StorageLocationManager {
       }
 
       // Scenario 5: External host raw source files (NEVER deletes ingested corpus_segment!)
+      // Avoid a correlated NOT EXISTS over all corpus_segment rows (which scans 100k+ rows on large
+      // corpora): read recent local-format corpus_source rows first, check disk presence, and only
+      // run a single-row live-segment check when a source is missing or transitioning back from deleted.
       try {
         const srcRows = corpusDb
           .prepare(
-            `SELECT cs.host, cs.session_id, cs.path, cs.format, cs.status
-             FROM corpus_source cs
-             WHERE NOT EXISTS (
-               SELECT 1 FROM corpus_segment s
-               WHERE s.host = cs.host AND s.session_id = cs.session_id AND s.offset_space = 'live'
-             )
-             ORDER BY cs.last_ingested_at DESC
+            `SELECT host, session_id, path, format, status
+             FROM corpus_source
+             WHERE lower(format) NOT IN ('live', 'protocol', 'webhook', 'im', 'memory')
+               AND length(trim(path)) > 0
+             ORDER BY last_ingested_at DESC
              LIMIT 1000`,
           )
           .all();
+
+        const hasLiveSegmentStmt = corpusDb.prepare(
+          `SELECT 1 AS hit FROM corpus_segment
+           WHERE host = ? AND session_id = ? AND offset_space = 'live'
+           LIMIT 1`,
+        );
 
         for (const s of srcRows) {
           const host = String(s.host);
@@ -1970,6 +1977,7 @@ export class StorageLocationManager {
 
           const exists = existsSync(srcPath);
           if (!exists) {
+            if (hasLiveSegmentStmt.get(host, sessionId)) continue;
             corpusDeletedSourcesCount += 1;
             if (status !== "source_deleted") {
               corpusSourcesToMarkDeleted.push({ host, sessionId });
@@ -1987,6 +1995,7 @@ export class StorageLocationManager {
               detectedAt: checkedAt,
             });
           } else if (status === "source_deleted") {
+            if (hasLiveSegmentStmt.get(host, sessionId)) continue;
             corpusSourcesToMarkOk.push({ host, sessionId });
           }
         }

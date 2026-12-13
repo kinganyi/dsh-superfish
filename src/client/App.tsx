@@ -70,6 +70,16 @@ export function SuperfishMainPanel(props: {
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const [provenanceTarget, setProvenanceTarget] = useState<{ readonly kind: string; readonly id: string } | null>(null);
   const themeHydratedRef = useRef<boolean>(false);
+  const refreshSeqRef = useRef<number>(0);
+  const doctorSeqRef = useRef<number>(0);
+  const mountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const openSearchPalette = useCallback((): void => {
     setProvenanceTarget(null);
@@ -139,19 +149,25 @@ export function SuperfishMainPanel(props: {
   }, []);
 
   const refreshCore = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
+    const docSeq = ++doctorSeqRef.current;
     setLoading(true);
     setError(null);
     setPartialWarnings([]);
     setDoctorError(null);
 
-    const [hRes, oRes, dRes, sRes] = await Promise.all([
+    // Fire lightweight quick-doctor independently so slow diagnostics never block first paint.
+    const doctorPromise = fetchSuperfish<DoctorDto>("/doctor?verifyChain=0&fast=1");
+
+    const [hRes, oRes, sRes] = await Promise.all([
       fetchSuperfish<HealthDto>("/health"),
       fetchSuperfish<OverviewDto>("/overview"),
-      fetchSuperfish<DoctorDto>("/doctor?verifyChain=0"),
       !themeHydratedRef.current
         ? fetchSuperfish<SettingsOverviewDto>("/settings/overview")
         : Promise.resolve(null),
     ]);
+
+    if (!mountedRef.current || refreshSeqRef.current !== seq) return;
 
     if (!hRes.ok) {
       setHealth(null);
@@ -162,22 +178,13 @@ export function SuperfishMainPanel(props: {
       return;
     }
 
-    const warnings: Array<{ readonly code: string; readonly text: string }> = [];
+    const baseWarnings: Array<{ readonly code: string; readonly text: string }> = [];
     setHealth(hRes.data);
 
     if (oRes.ok) {
       setOverview(oRes.data);
     } else {
-      warnings.push({ code: oRes.code, text: `总览计数读取失败：${oRes.message}` });
-    }
-
-    if (dRes.ok) {
-      setDoctor(dRes.data);
-      setDoctorError(null);
-    } else {
-      setDoctor(null);
-      setDoctorError(dRes.message);
-      warnings.push({ code: dRes.code, text: `系统体检读取失败：${dRes.message}` });
+      baseWarnings.push({ code: oRes.code, text: `总览计数读取失败：${oRes.message}` });
     }
 
     if (sRes && sRes.ok) {
@@ -188,21 +195,42 @@ export function SuperfishMainPanel(props: {
       }
     }
 
-    setPartialWarnings(warnings);
+    setPartialWarnings(baseWarnings);
     setLoading(false);
+
+    void doctorPromise.then((dRes) => {
+      if (!mountedRef.current || doctorSeqRef.current !== docSeq) return;
+      if (dRes.ok) {
+        setDoctor(dRes.data);
+        setDoctorError(null);
+      } else {
+        setDoctor(null);
+        setDoctorError(dRes.message);
+        setPartialWarnings((prev) => [
+          ...prev.filter((w) => !w.text.startsWith("系统体检读取失败：")),
+          { code: dRes.code, text: `系统体检读取失败：${dRes.message}` },
+        ]);
+      }
+    });
   }, []);
 
   const runFullChainVerify = useCallback(async () => {
+    const docSeq = ++doctorSeqRef.current;
     setVerifyingChain(true);
     setDoctorError(null);
-    const res = await fetchSuperfish<DoctorDto>("/doctor?verifyChain=1");
-    if (res.ok) {
-      setDoctor(res.data);
-    } else {
-      setDoctorError(res.message);
-      setError({ code: res.code, message: res.message });
+    try {
+      const res = await fetchSuperfish<DoctorDto>("/doctor?verifyChain=1");
+      if (!mountedRef.current || doctorSeqRef.current !== docSeq) return;
+      if (res.ok) {
+        setDoctor(res.data);
+        setPartialWarnings((prev) => prev.filter((w) => !w.text.startsWith("系统体检读取失败：")));
+      } else {
+        setDoctorError(res.message);
+        setError({ code: res.code, message: res.message });
+      }
+    } finally {
+      if (mountedRef.current) setVerifyingChain(false);
     }
-    setVerifyingChain(false);
   }, []);
 
   useEffect(() => {

@@ -3358,6 +3358,128 @@ await test("T16. Handshake-timeout fallback awaits the old worker exit & records
   }
 });
 
+// ============================================================================
+// T17 · v2.5.1 Doctor & FTS Sample Seek Performance Regression Locks
+// ============================================================================
+await test("T17. v2.5.1 regression locks: probeFtsSamples EXPLAIN QUERY PLAN + GET /doctor?verifyChain=0&fast=1 vs deep", async () => {
+  const dir = makeTempDir("t17-v251-perf-locks");
+  const handle = applyForTest(
+    { webServer: { register: () => () => {} } },
+    {
+      dataDir: dir,
+      corpusPreferDirect: true,
+      allowUnauthenticatedLocalOwner: true,
+    },
+  );
+  const http = await startPanelHttpServer(handle.panelHandler);
+  try {
+    // Seed 30 dialogue rows across a session so SQLite optimizer has realistic stats on all indexes
+    const seedSegments = [];
+    for (let i = 1; i <= 30; i += 1) {
+      seedSegments.push({
+        host: "dsh",
+        sessionId: "sess-t17-perf",
+        loc: `seq=${String(i)}`,
+        part: 0,
+        role: i % 2 === 1 ? "user" : "assistant",
+        occurredAt: isoDaysAgo(0, i),
+        text: `第 ${String(i)} 条回归防线验证语料 银河索引计划校验`,
+        recordKind: "dialogue",
+      });
+    }
+    const ingestPromise = handle.corpusIngestClient.enqueueLive({
+      session: {
+        host: "dsh",
+        sessionId: "sess-t17-perf",
+        title: "T17 索引计划与快速体检回归防线",
+        privacyTier: "project_shared",
+      },
+      segments: seedSegments,
+    });
+    await handle.corpusIngestClient.flushNow();
+    await ingestPromise;
+
+    // 1. SQL Query Plan anti-regression lock: MUST use INTEGER PRIMARY KEY, NEVER TEMP B-TREE or ix_cseg_kind_time
+    const seekSql = CorpusV3Store.FTS_SAMPLE_SEEK_SQL;
+    assert.equal(typeof seekSql, "string");
+    assert.ok(seekSql.includes("+record_kind"), "FTS_SAMPLE_SEEK_SQL must unary-guard +record_kind");
+    assert.ok(seekSql.includes("+shadowed"), "FTS_SAMPLE_SEEK_SQL must unary-guard +shadowed");
+
+    const roCorpus = openSqlite(join(dir, "corpus.sqlite"), { readOnly: true });
+    try {
+      const planRows = roCorpus.prepare(`EXPLAIN QUERY PLAN ${seekSql}`).all(1);
+      const planText = planRows
+        .map((r) => String(r.detail ?? Object.values(r).join(" ")))
+        .join(" | ");
+      assert.match(
+        planText,
+        /INTEGER PRIMARY KEY/i,
+        `probeFtsSamples seek SQL must hit INTEGER PRIMARY KEY, got plan: ${planText}`,
+      );
+      assert.doesNotMatch(
+        planText,
+        /TEMP B-TREE/i,
+        `probeFtsSamples seek SQL must NOT build a TEMP B-TREE, got plan: ${planText}`,
+      );
+      assert.doesNotMatch(
+        planText,
+        /ix_cseg_kind_time/i,
+        `probeFtsSamples seek SQL must NOT choose ix_cseg_kind_time, got plan: ${planText}`,
+      );
+
+      // Quick probe check on healthy store
+      const storeRo = new CorpusV3Store({ corpusRoot: dir, db: roCorpus, readOnly: true });
+      const quickFts = storeRo.checkFtsIntegrity({ quick: true });
+      assert.equal(quickFts.ok, true, `Quick FTS probe must pass on healthy DB: ${quickFts.detail}`);
+      assert.match(quickFts.detail, /quick probe/i);
+      assert.ok(quickFts.sampledRows >= 1 && quickFts.sampledRows <= 5);
+    } finally {
+      roCorpus.close();
+    }
+
+    // 2. HTTP GET /superfish/api/doctor?verifyChain=0&fast=1 (lightweight + 15s TTL cache)
+    const fastRes1 = await http.request("GET", "/doctor?verifyChain=0&fast=1");
+    assert.equal(fastRes1.status, 200);
+    assert.equal(fastRes1.json.ok, true);
+    assert.equal(fastRes1.json.data.ok, true, `Fast doctor failed: ${JSON.stringify(fastRes1.json.data.notes)}`);
+    assert.equal(fastRes1.json.data.databases.control.ok, true);
+    assert.equal(fastRes1.json.data.databases.memory.ok, true);
+    assert.equal(fastRes1.json.data.databases.corpus.ok, true);
+    assert.equal(fastRes1.json.data.hashCaliber.ok, true);
+    assert.ok(
+      fastRes1.json.data.notes.some((n) => n.includes("corpusFtsIntegrity: ok") && n.includes("quick probe")),
+      `Fast doctor must run quick FTS probe, got notes: ${JSON.stringify(fastRes1.json.data.notes)}`,
+    );
+    assert.ok(
+      fastRes1.json.data.notes.some((n) => n.includes("storageReconcile: deferred (quick_doctor)")),
+      `Fast doctor must defer full disk reconciliation, got notes: ${JSON.stringify(fastRes1.json.data.notes)}`,
+    );
+
+    // Immediate second fast call reuses the short TTL cache
+    const fastRes2 = await http.request("GET", "/doctor?verifyChain=0&fast=1");
+    assert.equal(fastRes2.status, 200);
+    assert.equal(fastRes2.json.data.checkedAt, fastRes1.json.data.checkedAt);
+
+    // 3. HTTP GET /superfish/api/doctor?verifyChain=0 (deep mode remains full check & bypasses fast cache)
+    const deepRes = await http.request("GET", "/doctor?verifyChain=0");
+    assert.equal(deepRes.status, 200);
+    assert.equal(deepRes.json.ok, true);
+    assert.equal(deepRes.json.data.ok, true, `Deep doctor failed: ${JSON.stringify(deepRes.json.data.notes)}`);
+    assert.ok(
+      deepRes.json.data.notes.some((n) => n.includes("corpusFtsIntegrity: ok") && n.includes("docsize aligned")),
+      `Deep doctor must run full docsize parity + 20-sample MATCH check, got notes: ${JSON.stringify(deepRes.json.data.notes)}`,
+    );
+    assert.ok(
+      !deepRes.json.data.notes.some((n) => n.includes("storageReconcile: deferred")),
+      `Deep doctor must execute full disk reconciliation, got notes: ${JSON.stringify(deepRes.json.data.notes)}`,
+    );
+  } finally {
+    await http.close();
+    await handle.disposeAsync();
+    safeRm(dir);
+  }
+});
+
 // ── Summary & Exit Code ──────────────────────────────────────────────────────
 const passed = results.filter((r) => r.status === "PASS").length;
 const failed = results.filter((r) => r.status === "FAIL").length;
