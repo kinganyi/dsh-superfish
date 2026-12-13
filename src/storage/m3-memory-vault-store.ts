@@ -23,6 +23,7 @@ import {
 import {
   buildKvCacheSafePrompt,
   parseVaultMarkdown,
+  resolveInjectMemoryScopeLabel,
   type InjectContextBundle,
   type MemoryEntryView,
   type PushCandidate,
@@ -1630,101 +1631,181 @@ export class M3MemoryVaultStore {
     );
 
     const maxMem = Math.max(1, Math.min(12, params.maxMemories ?? 5));
-    let selectedMemories: Array<{ readonly entryId: string; readonly kind: string; readonly title: string; readonly body: string }> = [];
+    type SelectedInjectMemory = {
+      readonly entryId: string;
+      readonly kind: string;
+      readonly title: string;
+      readonly body: string;
+      readonly scopeKind: string;
+      readonly scopeLabel: string;
+    };
+    let selectedMemories: SelectedInjectMemory[] = [];
     const trimmedQuery = typeof params.query === "string" ? params.query.trim() : "";
 
-    if (mode === "bot-only") {
-      if (trimmedQuery.length > 0) {
-        const search = this.searchFederated({
-          query: trimmedQuery,
-          caller: "ai", // STRICTLY enforces ai_visible = 1!
-          includeCorpus: false,
-          scopeKind: "bot",
-          scopeId: params.botId,
-          limit: maxMem,
-        });
-        if (search.ok) {
-          for (const h of search.data.hits) {
-            if (h.source !== "memory") continue;
-            const m = this.getMemoryDetail(h.id);
-            if (m && m.aiVisible && m.scopeKind === "bot" && m.scopeId === params.botId) {
-              selectedMemories.push({ entryId: m.entryId, kind: m.kind, title: m.title, body: m.body });
-              if (selectedMemories.length >= maxMem) break;
-            }
-          }
-        }
-      } else {
-        const rows = this.memoryDb
+    // Unified SQL scope pushdown for both `bot-only` and `full` modes (empty & non-empty query)
+    const scopeClauses: string[] = ["(e.scope_kind = 'bot' AND e.scope_id = ?)"];
+    const scopeSqlParams: unknown[] = [params.botId];
+    if (mode !== "bot-only") {
+      if (cleanSessionUid.length > 0) {
+        scopeClauses.push("(e.scope_kind = 'session' AND e.scope_id = ?)");
+        scopeSqlParams.push(cleanSessionUid);
+      }
+      if (projectScopeIds.size > 0) {
+        const ids = [...projectScopeIds];
+        const placeholders = ids.map(() => "?").join(", ");
+        scopeClauses.push(`(e.scope_kind = 'project' AND e.scope_id IN (${placeholders}))`);
+        scopeSqlParams.push(...ids);
+      }
+    }
+    const scopeWhereSql = `(${scopeClauses.join(" OR ")})`;
+
+    // Defense-in-depth fail-closed scope guard (project empty-set strictly rejected!)
+    const isAllowedInScope = (scopeKind: string, scopeId: string): boolean => {
+      if (mode === "bot-only") {
+        return scopeKind === "bot" && scopeId === params.botId;
+      }
+      if (scopeKind === "bot") return scopeId === params.botId;
+      if (scopeKind === "session") return cleanSessionUid.length > 0 && scopeId === cleanSessionUid;
+      if (scopeKind === "project") return projectScopeIds.size > 0 && projectScopeIds.has(scopeId);
+      return false;
+    };
+
+    const toSelectedMemory = (r: Record<string, unknown>): SelectedInjectMemory => {
+      const scopeKind = String(r.scope_kind);
+      return {
+        entryId: String(r.entry_id),
+        kind: String(r.kind),
+        title: String(r.title),
+        body: String(r.body),
+        scopeKind,
+        scopeLabel: resolveInjectMemoryScopeLabel(scopeKind) ?? scopeKind,
+      };
+    };
+
+    if (trimmedQuery.length > 0) {
+      const plan = buildMatchPlan(trimmedQuery);
+      if (plan.ok && !plan.empty && plan.matchExpr) {
+        const ftsLimit = Math.max(maxMem * 4, 20);
+        const memRows = this.memoryDb
           .prepare(
-            `SELECT entry_id, kind, title, body
-             FROM mem_entries
-             WHERE status = 'active' AND ai_visible = 1
-               AND scope_kind = 'bot' AND scope_id = ?
-             ORDER BY updated_at DESC
+            `SELECT e.entry_id, e.kind, e.title, e.body, e.scope_kind, e.scope_id, e.updated_at,
+                    mem_fts.tokens AS indexed_tokens, mem_fts.rank AS rank
+             FROM mem_fts
+             JOIN mem_entries e ON e.entry_id = mem_fts.entry_id
+             WHERE mem_fts MATCH ?
+               AND e.status = 'active' AND e.ai_visible = 1
+               AND ${scopeWhereSql}
+             ORDER BY mem_fts.rank
              LIMIT ?`,
           )
-          .all(params.botId, maxMem);
-        selectedMemories = rows.map((r) => ({
-          entryId: String(r.entry_id),
-          kind: String(r.kind),
-          title: String(r.title),
-          body: String(r.body),
-        }));
+          .all(plan.matchExpr, ...scopeSqlParams, ftsLimit);
+
+        let chunkRows: Array<Record<string, unknown>> = [];
+        try {
+          chunkRows = this.memoryDb
+            .prepare(
+              `SELECT e.entry_id, e.kind, e.title, e.body, e.scope_kind, e.scope_id, e.updated_at,
+                      mem_chunk_fts.tokens_title, mem_chunk_fts.tokens_body,
+                      bm25(mem_chunk_fts, 0.0, 0.0, 0.0, 2.0, 1.0) AS rank
+               FROM mem_chunk_fts
+               JOIN mem_entries e ON e.entry_id = mem_chunk_fts.entry_id
+               WHERE mem_chunk_fts MATCH ?
+                 AND e.status = 'active' AND e.ai_visible = 1
+                 AND ${scopeWhereSql}
+               ORDER BY rank
+               LIMIT ?`,
+            )
+            .all(plan.matchExpr, ...scopeSqlParams, ftsLimit);
+        } catch {
+          // mem_chunk_fts fallback best-effort; mem_fts + LIKE fallback still cover recall
+        }
+
+        const rankedByEntryId = new Map<
+          string,
+          { readonly item: SelectedInjectMemory; readonly score: number; readonly updatedAt: string }
+        >();
+        const considerRow = (r: Record<string, unknown>, indexedTokens: string): void => {
+          const scopeKind = String(r.scope_kind);
+          const scopeId = String(r.scope_id);
+          if (!isAllowedInScope(scopeKind, scopeId)) return;
+          if (!passesCoverageFilter(indexedTokens, plan.coverageTerms, plan.minMatches)) return;
+          const entryId = String(r.entry_id);
+          const score = Math.abs(Number(r.rank ?? 0));
+          const updatedAt = String(r.updated_at ?? "");
+          const existing = rankedByEntryId.get(entryId);
+          if (!existing || score > existing.score) {
+            rankedByEntryId.set(entryId, { item: toSelectedMemory(r), score, updatedAt });
+          }
+        };
+
+        for (const r of memRows) {
+          considerRow(r, String(r.indexed_tokens ?? ""));
+        }
+        for (const r of chunkRows) {
+          considerRow(r, `${String(r.tokens_title ?? "")} ${String(r.tokens_body ?? "")}`);
+        }
+
+        selectedMemories = [...rankedByEntryId.values()]
+          .sort(
+            (a, b) =>
+              b.score - a.score
+              || b.updatedAt.localeCompare(a.updatedAt)
+              || a.item.entryId.localeCompare(b.item.entryId),
+          )
+          .slice(0, maxMem)
+          .map((entry) => entry.item);
       }
-    } else {
-      if (trimmedQuery.length > 0) {
-        const search = this.searchFederated({
-          query: trimmedQuery,
-          caller: "ai", // STRICTLY enforces ai_visible = 1!
-          includeCorpus: false,
-          limit: Math.max(maxMem * 3, 15),
-        });
-        if (search.ok) {
-          for (const h of search.data.hits) {
-            if (h.source !== "memory") continue;
-            const m = this.getMemoryDetail(h.id);
-            if (!m || !m.aiVisible) continue;
-            // Strict boundary isolation: never leak another BOT's or another session's memory
-            if (m.scopeKind === "bot" && m.scopeId !== params.botId) continue;
-            if (m.scopeKind === "session" && (!cleanSessionUid || m.scopeId !== cleanSessionUid)) continue;
-            if (m.scopeKind === "project" && projectScopeIds.size > 0 && !projectScopeIds.has(m.scopeId)) continue;
-            selectedMemories.push({ entryId: m.entryId, kind: m.kind, title: m.title, body: m.body });
+
+      // Scoped SQL LIKE fallback when FTS yields 0 hits (strictly bounded & scope-pushed-down)
+      if (selectedMemories.length === 0 && Buffer.byteLength(trimmedQuery, "utf8") <= 256) {
+        const likeTerms = trimmedQuery
+          .split(/\s+/)
+          .map((t) => t.trim())
+          .filter((t) => t.length > 0)
+          .slice(0, 4);
+        if (likeTerms.length > 0) {
+          const likeConds = likeTerms.map(() => "(e.title LIKE ? ESCAPE '\\' OR e.body LIKE ? ESCAPE '\\')");
+          const likeParams: unknown[] = [];
+          for (const term of likeTerms) {
+            const pat = `%${escapeLikePattern(term)}%`;
+            likeParams.push(pat, pat);
+          }
+          const likeRows = this.memoryDb
+            .prepare(
+              `SELECT e.entry_id, e.kind, e.title, e.body, e.scope_kind, e.scope_id
+               FROM mem_entries e
+               WHERE e.status = 'active' AND e.ai_visible = 1
+                 AND ${scopeWhereSql}
+                 AND (${likeConds.join(" AND ")})
+               ORDER BY CASE e.scope_kind WHEN 'bot' THEN 0 WHEN 'session' THEN 1 WHEN 'project' THEN 2 ELSE 3 END,
+                        e.updated_at DESC, e.entry_id ASC
+               LIMIT ?`,
+            )
+            .all(...scopeSqlParams, ...likeParams, maxMem);
+          for (const r of likeRows) {
+            if (!isAllowedInScope(String(r.scope_kind), String(r.scope_id))) continue;
+            selectedMemories.push(toSelectedMemory(r));
             if (selectedMemories.length >= maxMem) break;
           }
         }
-      } else {
-        // Never degrade to global recent-5 dump! Strictly scope to (botId | sessionUid | projectId/key)
-        const scopeClauses: string[] = ["(scope_kind = 'bot' AND scope_id = ?)"];
-        const sqlParams: unknown[] = [params.botId];
-        if (cleanSessionUid.length > 0) {
-          scopeClauses.push("(scope_kind = 'session' AND scope_id = ?)");
-          sqlParams.push(cleanSessionUid);
-        }
-        if (projectScopeIds.size > 0) {
-          const ids = [...projectScopeIds];
-          const placeholders = ids.map(() => "?").join(", ");
-          scopeClauses.push(`(scope_kind = 'project' AND scope_id IN (${placeholders}))`);
-          sqlParams.push(...ids);
-        }
-        sqlParams.push(maxMem);
-        const rows = this.memoryDb
-          .prepare(
-            `SELECT entry_id, kind, title, body
-             FROM mem_entries
-             WHERE status = 'active' AND ai_visible = 1
-               AND (${scopeClauses.join(" OR ")})
-             ORDER BY CASE scope_kind WHEN 'bot' THEN 0 WHEN 'session' THEN 1 WHEN 'project' THEN 2 ELSE 3 END,
-                      updated_at DESC
-             LIMIT ?`,
-          )
-          .all(...sqlParams);
-        selectedMemories = rows.map((r) => ({
-          entryId: String(r.entry_id),
-          kind: String(r.kind),
-          title: String(r.title),
-          body: String(r.body),
-        }));
       }
+    } else {
+      // Never degrade to global recent-5 dump! Strictly scope to (botId | sessionUid | projectId/key)
+      const rows = this.memoryDb
+        .prepare(
+          `SELECT e.entry_id, e.kind, e.title, e.body, e.scope_kind, e.scope_id
+           FROM mem_entries e
+           WHERE e.status = 'active' AND e.ai_visible = 1
+             AND ${scopeWhereSql}
+           ORDER BY CASE e.scope_kind WHEN 'bot' THEN 0 WHEN 'session' THEN 1 WHEN 'project' THEN 2 ELSE 3 END,
+                    e.updated_at DESC, e.entry_id ASC
+           LIMIT ?`,
+        )
+        .all(...scopeSqlParams, maxMem);
+      selectedMemories = rows
+        .filter((r) => isAllowedInScope(String(r.scope_kind), String(r.scope_id)))
+        .slice(0, maxMem)
+        .map(toSelectedMemory);
     }
 
     // Log mem_access ('inject') & increment access_count inside one atomic transaction

@@ -11,7 +11,10 @@
  *  - Never silently swallows registration errors: collects `registrationErrors` & logs warnings.
  */
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
-import type { SteeringDispatcher } from "../app/steering-dispatcher.ts";
+import type {
+  DshWorkspaceRegistryFullLike,
+  SteeringDispatcher,
+} from "../app/steering-dispatcher.ts";
 import type { EngineForTools } from "../domain/engine.ts";
 import {
   computeHopFromStats,
@@ -19,9 +22,12 @@ import {
   resolveCallerProjectRole,
 } from "../domain/project-governance.ts";
 import type { QuestionAnswerItem } from "../domain/projects.ts";
+import type { ChannelNotifier } from "./channel-notifier.ts";
 import { buildGovernanceToolDefinitions } from "./governance-tools.ts";
 import { safeService, type HostContextLike } from "./host-ctx.ts";
+import { buildNotifyToolDefinitions } from "./notify-tools.ts";
 import type { QuestionRouterController } from "./question-waterfall.ts";
+import { buildSessionToolDefinitions } from "./session-tools.ts";
 
 export interface DshTextContentBlock {
   readonly type: "text";
@@ -55,9 +61,19 @@ export interface DshToolDefinitionLike {
 
 export interface DshToolExecContextLike {
   readonly callId?: string;
+  readonly origin?: string;
   readonly agent?: {
     readonly id?: string;
-    readonly session?: { readonly id?: string };
+    readonly origin?: string;
+    readonly cwd?: string;
+    readonly session?: {
+      readonly id?: string;
+      readonly cwd?: string;
+      readonly header?: {
+        readonly origin?: string;
+        readonly cwd?: string;
+      };
+    };
   };
 }
 
@@ -221,6 +237,8 @@ export function buildSteeringToolDefinitions(deps: {
   readonly engine: EngineForTools;
   readonly questionRouter: QuestionRouterController;
   readonly steeringDispatcher?: SteeringDispatcher;
+  readonly channelNotifier?: ChannelNotifier;
+  readonly getWorkspaceRegistry?: () => DshWorkspaceRegistryFullLike | null;
   readonly outbox?: EffectsOutbox;
 }): readonly DshToolDefinitionLike[] {
   const defaultOutput = {
@@ -1034,6 +1052,15 @@ export function buildSteeringToolDefinitions(deps: {
       steeringDispatcher: deps.steeringDispatcher,
       outbox: deps.outbox,
     }),
+    ...buildSessionToolDefinitions({
+      engine: deps.engine,
+      steeringDispatcher: deps.steeringDispatcher,
+      getWorkspaceRegistry: deps.getWorkspaceRegistry,
+    }),
+    ...buildNotifyToolDefinitions({
+      engine: deps.engine,
+      channelNotifier: deps.channelNotifier,
+    }),
   ];
 }
 
@@ -1042,6 +1069,8 @@ export function installSteeringTools(deps: {
   readonly engine: EngineForTools;
   readonly questionRouter: QuestionRouterController;
   readonly steeringDispatcher?: SteeringDispatcher;
+  readonly channelNotifier?: ChannelNotifier;
+  readonly getWorkspaceRegistry?: () => DshWorkspaceRegistryFullLike | null;
   readonly outbox?: EffectsOutbox;
 }): SteeringToolsDisposer {
   const registrationErrors: string[] = [];
@@ -1061,6 +1090,8 @@ export function installSteeringTools(deps: {
     engine: deps.engine,
     questionRouter: deps.questionRouter,
     steeringDispatcher: deps.steeringDispatcher,
+    channelNotifier: deps.channelNotifier,
+    getWorkspaceRegistry: deps.getWorkspaceRegistry,
     outbox: deps.outbox,
   });
 

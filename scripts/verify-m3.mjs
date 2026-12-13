@@ -287,13 +287,21 @@ await test("4. KV-cache-safe InjectAssembler staticPrefix invariance & PushEngin
       createdById: "owner",
     });
 
-    const inj1 = handle.engine.assembleInjectContext({ botId: bot.data.botId, query: "部署 备份" });
-    const inj2 = handle.engine.assembleInjectContext({ botId: bot.data.botId, query: "完全不相关的词" });
+    const inj1 = handle.engine.assembleInjectContext({ botId: bot.data.botId, projectId: "p1", query: "部署 备份" });
+    const inj2 = handle.engine.assembleInjectContext({ botId: bot.data.botId, projectId: "p1", query: "完全不相关的词" });
     assert.equal(inj1.ok && inj2.ok, true);
     // KV-cache prefix MUST be byte-for-byte identical across different turn queries!
     assert.equal(inj1.data.staticPrefix, inj2.data.staticPrefix);
     assert.equal(inj1.data.excludedPrivateCount, 1);
     assert.equal(inj1.data.injectedMemoryIds.length, 1);
+
+    // Negative fail-closed guard (K0): omitting projectId MUST NOT leak any project-scoped memory!
+    const injNoProject = handle.engine.assembleInjectContext({ botId: bot.data.botId, query: "部署 备份" });
+    assert.equal(injNoProject.ok, true);
+    assert.equal(injNoProject.data.staticPrefix, inj1.data.staticPrefix);
+    assert.equal(injNoProject.data.injectedMemoryIds.length, 0);
+    assert.equal(injNoProject.data.dynamicContext.includes("部署前必须备份"), false);
+    assert.equal(injNoProject.data.excludedPrivateCount, 1);
 
     // Trigger circuit-break on function + active scope overlap -> PushEngine emits both, then 24h dedups!
     handle.engine.recordFunctionOutcome(fn.data.functionId, false, "e1", "sys");

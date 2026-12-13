@@ -269,6 +269,21 @@ export function parseVaultMarkdown(relPath: string, body: string): ParsedMarkdow
 }
 
 /**
+ * Maps a memory scopeKind to a deterministic human-readable Chinese badge label
+ * for prompt injection (KV-Cache safe, zero dynamic values).
+ */
+export function resolveInjectMemoryScopeLabel(scopeKind?: string | null): string | null {
+  const clean = typeof scopeKind === "string" ? scopeKind.trim().toLowerCase() : "";
+  if (!clean) return null;
+  if (clean === "bot") return "BOT共享";
+  if (clean === "project") return "项目记忆";
+  if (clean === "session") return "当前会话";
+  if (clean === "general" || clean === "global") return "通用记忆";
+  if (clean === "role") return "职能记忆";
+  return scopeKind!.trim();
+}
+
+/**
  * Assembles KV-Cache-friendly prompt prefix + dynamic context suffix.
  * Static prefix is strictly invariant across turns for the same BOT + mounted functions!
  */
@@ -281,7 +296,14 @@ export function buildKvCacheSafePrompt(params: {
   readonly functions: ReadonlyArray<{ readonly name: string; readonly slug: string; readonly summary: string }>;
   readonly projectName?: string | null;
   readonly projectGoalExcerpt?: string | null;
-  readonly memories: ReadonlyArray<{ readonly entryId: string; readonly kind: string; readonly title: string; readonly body: string }>;
+  readonly memories: ReadonlyArray<{
+    readonly entryId: string;
+    readonly kind: string;
+    readonly title: string;
+    readonly body: string;
+    readonly scopeKind?: string;
+    readonly scopeLabel?: string;
+  }>;
   readonly excludedPrivateCount: number;
 }): InjectContextBundle {
   const staticLines = [
@@ -310,7 +332,10 @@ export function buildKvCacheSafePrompt(params: {
   if (params.memories.length > 0) {
     dynLines.push("", "## 相关历史记忆（仅 AI 可见条目）");
     for (const m of params.memories) {
-      dynLines.push(`- [${m.kind}] **${m.title}** (\`${m.entryId}\`)：${m.body.slice(0, 260)}`);
+      const explicitLabel = typeof m.scopeLabel === "string" ? m.scopeLabel.trim() : "";
+      const scopeTag = explicitLabel || resolveInjectMemoryScopeLabel(m.scopeKind) || "";
+      const badge = scopeTag ? `${scopeTag} · ${m.kind}` : m.kind;
+      dynLines.push(`- [${badge}] **${m.title}** (\`${m.entryId}\`)：${m.body.slice(0, 260)}`);
     }
   }
 

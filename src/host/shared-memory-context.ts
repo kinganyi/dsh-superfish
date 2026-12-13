@@ -128,28 +128,37 @@ export function installSharedMemoryContext(
           }
 
           const sessRes = options.engine.getSessionByHostId("dsh", hostSessionId);
-          if (!sessRes || !sessRes.ok) {
+          if (!sessRes || typeof sessRes !== "object" || !sessRes.ok) {
             warn(
-              `shared-memory injection failed to lookup session ${hostSessionId}: ${sessRes && !sessRes.ok ? sessRes.message : "empty result"}`,
+              `shared-memory injection failed to lookup session ${hostSessionId}: ${
+                sessRes && typeof sessRes === "object" && !sessRes.ok ? sessRes.message : "empty result"
+              }`,
             );
             return "";
           }
           if (!sessRes.data) {
-            warn(`shared-memory injection skipped: session ${hostSessionId} is not bound to any BOT`);
+            // Normal unbound session (not yet registered in sf_sessions): stay quiet to avoid log noise
             return "";
           }
 
           const sess = sessRes.data;
+          const botId = typeof sess.botId === "string" ? sess.botId.trim() : "";
+          if (botId.length === 0) {
+            return "";
+          }
+
           const injectRes = options.engine.assembleInjectContext({
-            botId: sess.botId,
+            botId,
             projectId: mode === "bot-only" ? null : sess.projectId,
             sessionUid: sess.sessionUid,
             mode,
             maxMemories: options.maxMemories,
           });
-          if (!injectRes || !injectRes.ok || !injectRes.data) {
+          if (!injectRes || typeof injectRes !== "object" || !injectRes.ok || !injectRes.data) {
             warn(
-              `shared-memory injection failed for bot=${sess.botId} session=${hostSessionId}: ${injectRes && !injectRes.ok ? injectRes.message : "empty bundle"}`,
+              `shared-memory injection failed for bot=${botId} session=${hostSessionId}: ${
+                injectRes && typeof injectRes === "object" && !injectRes.ok ? injectRes.message : "empty bundle"
+              }`,
             );
             return "";
           }
@@ -157,7 +166,7 @@ export function installSharedMemoryContext(
           const parts = [injectRes.data.staticPrefix, injectRes.data.dynamicContext]
             .map((part) => (typeof part === "string" ? part.trim() : ""))
             .filter((part) => part.length > 0);
-          return parts.join("\n\n");
+          return parts.length > 0 ? parts.join("\n\n") : "";
         } catch (err) {
           warn(
             `shared-memory injection threw unexpected error: ${err instanceof Error ? err.message : String(err)}`,

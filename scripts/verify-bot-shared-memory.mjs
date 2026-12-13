@@ -493,11 +493,17 @@ await test("7, 8 & 9. sharedMemoryInjection 'off' (0 reg), 'bot-only' (1 reg, or
         "bot-only MUST NOT inject project goal/header block",
       );
 
-      // Criterion 7a: Unbound host session returns "" cleanly and logs warning
+      // Criterion 7a: Normal unbound host session returns "" silently with 0 logger.warn (Plan §5 P1)
       const warnCountBefore = fake.warnings.length;
       const missingOut = entry.text({ session: { id: "nonexistent-session-999" } });
       assert.equal(missingOut, "");
-      assert.ok(fake.warnings.length > warnCountBefore, "Unbound session must record a logger.warn");
+      assert.equal(fake.warnings.length, warnCountBefore, "Normal unbound session must stay quiet (0 logger.warn)");
+
+      // Missing host session id in AssembleContext still degrades cleanly with logger.warn >= 1
+      const warnBeforeMissingId = fake.warnings.length;
+      const noIdOut = entry.text({});
+      assert.equal(noIdOut, "");
+      assert.ok(fake.warnings.length > warnBeforeMissingId, "Missing sessionId must record a logger.warn");
 
       // Sanity: ensure session uid binding was used cleanly
       assert.ok(sessB.sessionUid.length > 0);

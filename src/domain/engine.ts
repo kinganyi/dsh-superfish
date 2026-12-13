@@ -68,10 +68,15 @@ import type {
 } from "./project-governance.ts";
 import type {
   AssignProjectRoleInput,
+  AttentionItemView,
   CreateGoalProposalInput,
   CreateProjectInput,
+  EnqueueAttentionInput,
+  EnqueueAttentionResult,
+  ListAttentionFilter,
   PostRoomMessageInput,
   StoragePort,
+  UpdateAttentionStatusPatch,
   UpsertSessionInput,
 } from "./storage-port.ts";
 import {
@@ -1322,6 +1327,18 @@ export class SuperfishEngine {
   getSessionByHostId(host: string, hostSessionId: string): DomainResult<SessionView | null> {
     try {
       return okResult(this.storage.getSessionByHostId(host, hostSessionId));
+    } catch (err) {
+      return errResult("SESSION_READ_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getSessionByUid(sessionUid: string): DomainResult<SessionView | null> {
+    const clean = typeof sessionUid === "string" ? sessionUid.trim() : "";
+    if (!clean) {
+      return errResult("INVALID_SESSION_UID", "sessionUid is required");
+    }
+    try {
+      return okResult(this.storage.getSessionByUid(clean));
     } catch (err) {
       return errResult("SESSION_READ_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -4331,6 +4348,195 @@ export class SuperfishEngine {
     }
   }
 
+  // ── M5 Attention Queue & Downgrade Lifecycle ─────────────────────────────
+
+  enqueueAttentionNotification(
+    input: EnqueueAttentionInput,
+  ): DomainResult<EnqueueAttentionResult> {
+    if (!input.targetId || input.targetId.trim().length === 0) {
+      return errResult("INVALID_ATTENTION_TARGET", "targetId is required");
+    }
+    try {
+      const res = this.storage.enqueueAttention(input);
+      return okResult(res, [{ kind: "refresh_panel", scope: "overview" }]);
+    } catch (err) {
+      return errResult(
+        "ATTENTION_ENQUEUE_FAILED",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  getAttentionItem(attentionId: string): DomainResult<AttentionItemView | null> {
+    const cleanId = typeof attentionId === "string" ? attentionId.trim() : "";
+    if (!cleanId) {
+      return errResult("INVALID_ATTENTION_ID", "attentionId is required");
+    }
+    try {
+      return okResult(this.storage.getAttentionItem(cleanId));
+    } catch (err) {
+      return errResult(
+        "ATTENTION_READ_FAILED",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  listAttentionItems(
+    filter?: ListAttentionFilter,
+  ): DomainResult<readonly AttentionItemView[]> {
+    try {
+      return okResult(this.storage.listAttentionItems(filter));
+    } catch (err) {
+      return errResult(
+        "ATTENTION_LIST_FAILED",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  markAttentionDelivered(
+    attentionId: string,
+    patch?: UpdateAttentionStatusPatch,
+  ): DomainResult<{ readonly item: AttentionItemView; readonly downgradeLevel: number }> {
+    const cleanId = typeof attentionId === "string" ? attentionId.trim() : "";
+    if (!cleanId) {
+      return errResult("INVALID_ATTENTION_ID", "attentionId is required");
+    }
+    try {
+      const updated = this.storage.updateAttentionStatus(cleanId, "delivered", patch);
+      if (!updated) {
+        return errResult("ATTENTION_NOT_FOUND", `Attention item not found: ${cleanId}`);
+      }
+      return okResult(updated, [{ kind: "refresh_panel", scope: "overview" }]);
+    } catch (err) {
+      return errResult(
+        "ATTENTION_UPDATE_FAILED",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  ackAttentionItem(
+    attentionId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly item: AttentionItemView; readonly downgradeLevel: number }> {
+    const cleanId = typeof attentionId === "string" ? attentionId.trim() : "";
+    if (!cleanId) {
+      return errResult("INVALID_ATTENTION_ID", "attentionId is required");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:attention",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const res = this.storage.updateAttentionStatus(cleanId, "acked");
+        if (!res) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "attention.acked",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "attention", id: cleanId },
+          payload: { topicKey: res.item.topicKey, downgradeLevel: res.downgradeLevel },
+          refs: [{ kind: "attention", id: cleanId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "attention.ack",
+          targetKind: "attention",
+          targetId: cleanId,
+          decision: "allow",
+          reason: "attention_acked_by_owner",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return res;
+      });
+      if (!updated) {
+        return errResult("ATTENTION_NOT_FOUND", `Attention item not found: ${cleanId}`);
+      }
+      return okResult(updated, [{ kind: "refresh_panel", scope: "overview" }]);
+    } catch (err) {
+      return errResult(
+        "ATTENTION_ACK_FAILED",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  dismissAttentionItem(
+    attentionId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly item: AttentionItemView; readonly downgradeLevel: number }> {
+    const cleanId = typeof attentionId === "string" ? attentionId.trim() : "";
+    if (!cleanId) {
+      return errResult("INVALID_ATTENTION_ID", "attentionId is required");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:attention",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const res = this.storage.updateAttentionStatus(cleanId, "dismissed");
+        if (!res) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "attention.dismissed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "attention", id: cleanId },
+          payload: { topicKey: res.item.topicKey, downgradeLevel: res.downgradeLevel },
+          refs: [{ kind: "attention", id: cleanId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "attention.dismiss",
+          targetKind: "attention",
+          targetId: cleanId,
+          decision: "allow",
+          reason: `attention_dismissed_downgrade_level_${res.downgradeLevel}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return res;
+      });
+      if (!updated) {
+        return errResult("ATTENTION_NOT_FOUND", `Attention item not found: ${cleanId}`);
+      }
+      return okResult(updated, [{ kind: "refresh_panel", scope: "overview" }]);
+    } catch (err) {
+      return errResult(
+        "ATTENTION_DISMISS_FAILED",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
   listAudits(limit?: number): DomainResult<readonly AuditRowView[]> {
     try {
       return okResult(this.storage.listAudits(limit));
@@ -4642,6 +4848,7 @@ export type EngineForTools = Pick<
   | "readDocContent"
   | "upsertSession"
   | "getSessionByHostId"
+  | "getSessionByUid"
   | "listSessions"
   | "listSessionsByBot"
   | "listPresence"
@@ -4679,6 +4886,10 @@ export type EngineForTools = Pick<
   | "pullNextAnalysisBatch"
   | "reportAnalysisBatch"
   | "recordToolSpoofAudit"
+  | "enqueueAttentionNotification"
+  | "listAttentionItems"
+  | "evaluatePolicy"
+  | "requestOutboundApproval"
 >;
 
 export const ENGINE_FOR_TOOLS_METHODS = [
@@ -4707,6 +4918,7 @@ export const ENGINE_FOR_TOOLS_METHODS = [
   "readDocContent",
   "upsertSession",
   "getSessionByHostId",
+  "getSessionByUid",
   "listSessions",
   "listSessionsByBot",
   "listPresence",
@@ -4744,6 +4956,10 @@ export const ENGINE_FOR_TOOLS_METHODS = [
   "pullNextAnalysisBatch",
   "reportAnalysisBatch",
   "recordToolSpoofAudit",
+  "enqueueAttentionNotification",
+  "listAttentionItems",
+  "evaluatePolicy",
+  "requestOutboundApproval",
 ] as const satisfies ReadonlyArray<keyof EngineForTools>;
 
 const ENGINE_FOR_TOOLS_METHOD_SET: ReadonlySet<string> = new Set(ENGINE_FOR_TOOLS_METHODS);
@@ -4827,6 +5043,8 @@ export type EngineForPanel = Pick<
   | "updateStreamWeight"
   | "listSessions"
   | "listSessionsByBot"
+  | "getSessionByUid"
+  | "getSessionByHostId"
   | "claimSessionToProject"
   | "unclaimSessionFromProject"
   | "switchSessionBot"
@@ -4916,6 +5134,12 @@ export type EngineForPanel = Pick<
   | "requestOutboundApproval"
   | "approveOutboundRequest"
   | "verifyOutboundApproval"
+  | "enqueueAttentionNotification"
+  | "getAttentionItem"
+  | "listAttentionItems"
+  | "markAttentionDelivered"
+  | "ackAttentionItem"
+  | "dismissAttentionItem"
   | "listAudits"
   | "listBudgets"
   | "setBudgetLimit"
@@ -4939,6 +5163,7 @@ export type EngineForRuntime = Pick<
   | "listGoalProposals"
   | "getGoalProposal"
   | "getSessionByHostId"
+  | "getSessionByUid"
   | "getHostSessionIdByUid"
   | "createQuestionTicket"
   | "getQuestionTicket"

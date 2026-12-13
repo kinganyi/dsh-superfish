@@ -51,6 +51,7 @@ import { M1ProjectsStore } from "./m1-projects-store.ts";
 import { M2BotsFunctionsStore } from "./m2-bots-functions-store.ts";
 import { M3MemoryVaultStore } from "./m3-memory-vault-store.ts";
 import { M4DecisionEvolutionStore } from "./m4-decision-evolution-store.ts";
+import { M5AttentionStore } from "./m5-attention-store.ts";
 import { M5ExecutorsPolicyStore } from "./m5-executors-policy-store.ts";
 import { ensureMigrations, hasPendingMigrations, verifyMigrations } from "./migrator.ts";
 import { inImmediateTx, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
@@ -73,6 +74,7 @@ export class SqliteStorage implements StoragePort {
   private readonly m3: M3MemoryVaultStore;
   private readonly m4: M4DecisionEvolutionStore;
   private readonly m5: M5ExecutorsPolicyStore;
+  private readonly m5Attention: M5AttentionStore;
   private readonly dirLock: DirLock | null;
   private closed = false;
 
@@ -94,6 +96,7 @@ export class SqliteStorage implements StoragePort {
     this.m3 = new M3MemoryVaultStore({ controlDb, memoryDb, corpusDb, files: this.files });
     this.m4 = new M4DecisionEvolutionStore({ controlDb, memoryDb, corpusDb, m3: this.m3 });
     this.m5 = new M5ExecutorsPolicyStore({ controlDb, memoryDb, corpusDb, dataDir });
+    this.m5Attention = new M5AttentionStore(controlDb);
     this.dirLock = dirLock;
   }
 
@@ -616,6 +619,31 @@ export class SqliteStorage implements StoragePort {
   upsertDecider(input: Parameters<M5ExecutorsPolicyStore["upsertDecider"]>[0]) { return this.m5.upsertDecider(input); }
   runOnlineBackup() { return this.m5.runOnlineBackup(); }
   listBackups() { return this.m5.listBackups(); }
+
+  // ── M5 Attention delegates ────────────────────────────────────────────────
+  enqueueAttention(input: Parameters<M5AttentionStore["enqueueAttention"]>[0]) {
+    return this.m5Attention.enqueueAttention(input);
+  }
+  getAttentionItem(attentionId: string) {
+    return this.m5Attention.getAttentionItem(attentionId);
+  }
+  updateAttentionStatus(
+    attentionId: string,
+    status: Parameters<M5AttentionStore["updateAttentionStatus"]>[1],
+    patch?: Parameters<M5AttentionStore["updateAttentionStatus"]>[2],
+  ) {
+    return this.m5Attention.updateAttentionStatus(attentionId, status, patch);
+  }
+  listAttentionItems(filter?: Parameters<M5AttentionStore["listAttentionItems"]>[0]) {
+    return this.m5Attention.listAttentionItems(filter);
+  }
+  getAttentionState(
+    targetKind: Parameters<M5AttentionStore["getAttentionState"]>[0],
+    targetId: string,
+    topicKey: string,
+  ) {
+    return this.m5Attention.getAttentionState(targetKind, targetId, topicKey);
+  }
 
   close(): void {
     if (this.closed) return;
