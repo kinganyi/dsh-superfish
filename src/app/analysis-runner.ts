@@ -12,7 +12,15 @@
  *
  * Strictly read-only on `corpus.sqlite`; zero mutation of source archives; zero lateral import of `ai-task-worker.ts`.
  */
-import type { AnalysisBatchView } from "../domain/decision-evolution.ts";
+import type {
+  FunctionBriefView,
+  FunctionProposalKind,
+  FunctionStepDraft,
+} from "../domain/bots-functions.ts";
+import type {
+  AnalysisBatchView,
+  VaultCategoryVocabularyItem,
+} from "../domain/decision-evolution.ts";
 import type { EngineForWorker } from "../domain/engine.ts";
 import { nowIso } from "../domain/ids.ts";
 import type { EffectsOutbox } from "./effects-outbox.ts";
@@ -67,6 +75,7 @@ export interface AnalysisGroupHandler<TContext = unknown, TAcc = unknown> {
     readonly totalItems: number;
     readonly currentLabel: string;
     readonly modelUsed: string;
+    readonly context: TContext;
     readonly acc: TAcc;
   }): ReturnType<EngineForWorker["updateAnalysisBatchProgress"]>;
   finalizeArgs?(acc: TAcc): Partial<Parameters<EngineForWorker["reportAnalysisBatch"]>[0]>;
@@ -76,24 +85,131 @@ const DEFAULT_ANALYSIS_TIMEOUT_MS = 60_000;
 const STALE_RUNNING_MS = 10 * 60_000;
 
 const VAULT_SYSTEM_PROMPT =
-  "你是 SuperFish 个人知识库分析助手。请基于提供的 Markdown 文档摘要，为每篇文档输出简洁中文主题分类（如「AI漫剧」「软件研发」「产品方法论」「生活笔记」「运营复盘」等）和一句话中文核心摘要；仅当文档中包含高度可复用、明确可执行的长期方法论/规则/避坑经验时，才附带 0–1 条候选经验提案（宁缺毋滥）。" +
+  "你是 SuperFish 个人知识库分析助手。请基于提供的 Markdown 文档摘要，为每篇文档输出简洁中文主题分类和一句话中文核心摘要；" +
+  "如输入提供了已有分类词表（existingCategories），请优先从已有词表选择分类，确需新建时才起新名并输出 tags。" +
+  "仅当文档中包含高度可复用、明确可执行的长期方法论/规则/避坑经验时，才附带 0–1 条候选经验提案（宁缺毋滥）。" +
+  "若候选结论与已有记忆（existingMemories）语义重复，请返回 verdict='duplicate' 而不要生成重复提案；若是对已有记忆的修订升级，可填写 supersedesEntryId。" +
   "提案的 scopeId 必须使用简洁中文领域名（如「通用经验」「AI漫剧」「软件研发」「内容运营」「个人偏好」），严禁输出英文 general。" +
   "必须仅输出严格 JSON（不要输出解释性文字）：" +
-  '{"classifications":[{"docId":"...","category":"中文分类","summary":"一句话中文摘要"}],"proposals":[{"scopeId":"通用经验","kind":"rule"|"lesson"|"procedure"|"preference","title":"标题","body":"具体可执行正文"}]}';
+  '{"classifications":[{"docId":"...","category":"中文分类","summary":"一句话中文摘要","tags":["标签"]}],"proposals":[{"scopeId":"通用经验","kind":"rule"|"lesson"|"procedure"|"preference","title":"标题","body":"具体可执行正文","tags":["标签"],"supersedesEntryId":null,"verdict":"new"|"duplicate"}]}';
 
 const CORPUS_TRIAGE_SYSTEM_PROMPT =
   "你是 SuperFish 历史语料一阶粗筛助手。请判断每条历史对话片段是否值得沉淀长期经验：" +
-  "high_value=包含明确决策、踩坑教训、方法论、工作偏好或可复用流程；junk=纯寒暄、确认词（如好的/收到/ok）、工具噪音或无信息量碎片；skip=普通上下文背景无需沉淀。" +
+  "high_value=包含明确决策、踩坑教训、方法论、工作偏好或可复用流程；junk=纯寒暄、确认词（如好的/收到/ok）、工具噪音或无信息量碎片；skip=普通上下文背景无需沉淀；" +
+  "duplicate=内容与已有记忆（existingMemories）语义重复，无需再次提炼。" +
   "每条 reason 必须精炼，严格控制在 25 字以内。" +
   "必须仅输出严格 JSON（不要输出额外说明）：" +
-  '{"triageVerdicts":[{"segmentId":123,"verdict":"high_value"|"junk"|"skip","reason":"25字以内中文理由"}]}';
+  '{"triageVerdicts":[{"segmentId":123,"verdict":"high_value"|"junk"|"skip"|"duplicate","reason":"25字以内中文理由"}]}';
 
 const CORPUS_DISTILL_SYSTEM_PROMPT =
   "你是 SuperFish 高价值语料二阶深炼助手。请将输入的高价值对话片段提炼为清晰、可验证、可直接复用的中文候选经验提案（规则/教训/流程/偏好），严禁编造片段中不存在的事实；若片段不足以提炼稳定经验则 proposals 返回空数组。" +
+  "若候选结论与已有记忆（existingMemories）语义重复，请标记 verdict='duplicate' 而不要提出重复提案；若是对某条已有记忆的修订/取代，可附带 supersedesEntryId。" +
   "每条提案必须附带 segmentIds 数组（例如 [123]），严格引用本批输入片段中支撑该提案的真实 segmentId，严禁编造或遗漏 segmentIds。" +
   "提案的 scopeId 必须使用简洁中文领域名（如「通用经验」「AI漫剧」「软件研发」「内容运营」「个人偏好」），严禁输出英文 general。" +
   "必须仅输出严格 JSON（不要输出额外说明）：" +
-  '{"proposals":[{"scopeId":"通用经验","kind":"rule"|"lesson"|"procedure"|"preference","title":"一句话标题","body":"具体做法、边界与依据","segmentIds":[123]}]}';
+  '{"proposals":[{"scopeId":"通用经验","kind":"rule"|"lesson"|"procedure"|"preference","title":"一句话标题","body":"具体做法、边界与依据","tags":["标签"],"supersedesEntryId":null,"verdict":"new"|"duplicate","segmentIds":[123]}]}';
+
+const MEMORY_CONSOLIDATE_SYSTEM_PROMPT =
+  "你是 SuperFish 记忆整理与职能打磨分析助手。请审视输入的一批活跃记忆条目（mem_entries），对照当前已存在的活跃职能列表（existingFunctions）与既有记忆摘要（existingMemories），产出两类待人工审核的提案（严禁宣称直接生效）：" +
+  "1) proposals：记忆合并、精炼或修订提案（若取代旧条目，务必填写 supersedesEntryId；可附 tags 与 sourceRefs；若与已有记忆重复则跳过或标 verdict='duplicate'）；" +
+  "2) functionProposals：四类职能演化提案：improve（改进已有职能）、deprecate（建议废弃过时职能）、merge（合并多个职能，强制标注 mergeStrategy='deep_copy' 与非空 mergeSourceIds）、create（沉淀新职能草案）。" +
+  "每条 functionProposal 必须填写非空 prediction 对象（预期收益与观测指标），且仅进入 proposed 待审态，绝不自动发布。" +
+  "必须仅输出严格 JSON（不要输出解释文字）：" +
+  '{"proposals":[{"scopeId":"通用经验","kind":"rule"|"lesson"|"procedure"|"preference","title":"标题","body":"正文","tags":["标签"],"supersedesEntryId":"mem_xxx","sourceRefs":["mem_xxx"]}],"functionProposals":[{"proposalKind":"improve"|"deprecate"|"merge"|"create","functionId":"func_xxx","slug":"optional-slug","name":"职能名","body":"修订正文","covers":["职责"],"doesNotCover":["排除边界"],"steps":[{"title":"步骤","instruction":"说明","acceptance":"验收标准","evidenceRequired":true}],"whyChange":"为何变更","rootCause":"根因","prediction":{"expectedImpact":"预期收益","metrics":["指标"]},"mergeStrategy":"deep_copy","mergeSourceIds":["func_src"],"memEntryIds":["mem_xxx"]}]}';
+
+interface ExistingMemoryDigest {
+  readonly entryId: string;
+  readonly title: string;
+  readonly kind: string;
+  readonly summary: string;
+}
+
+interface BaseAnalysisContext {
+  readonly existingMemories: readonly ExistingMemoryDigest[];
+}
+
+interface VaultAnalysisContext extends BaseAnalysisContext {
+  readonly categoryVocabulary: readonly VaultCategoryVocabularyItem[];
+}
+
+interface FunctionSummaryDigest {
+  readonly functionId: string;
+  readonly slug: string;
+  readonly name: string;
+  readonly status: string;
+  readonly covers: readonly string[];
+}
+
+interface MemoryConsolidateContext extends BaseAnalysisContext {
+  readonly existingFunctions: readonly FunctionSummaryDigest[];
+}
+
+function prefetchExistingMemories(engine: EngineForWorker, limit = 15): readonly ExistingMemoryDigest[] {
+  try {
+    const res = engine.listMemories({ limit });
+    if (!res.ok) return [];
+    return res.data.slice(0, limit).map((m) => ({
+      entryId: m.entryId,
+      title: m.title,
+      kind: m.kind,
+      summary: (m.body ?? "").replace(/\s+/g, " ").trim().slice(0, 160),
+    }));
+  } catch {
+    return [];
+  }
+}
+
+function prefetchVaultCategories(
+  engine: EngineForWorker,
+  limit = 30,
+): readonly VaultCategoryVocabularyItem[] {
+  try {
+    const res = engine.getVaultCategoryVocabulary(limit);
+    if (!res.ok) return [];
+    return res.data.slice(0, limit);
+  } catch {
+    return [];
+  }
+}
+
+function prefetchActiveFunctions(engine: EngineForWorker): readonly FunctionSummaryDigest[] {
+  try {
+    const res = engine.listFunctions();
+    if (!res.ok) return [];
+    return res.data
+      .filter((f: FunctionBriefView) => f.status !== "retired" && f.status !== "deprecated")
+      .slice(0, 40)
+      .map((f: FunctionBriefView) => ({
+        functionId: f.functionId,
+        slug: f.slug,
+        name: f.name,
+        status: f.status,
+        covers: Array.isArray(f.covers) ? f.covers.slice(0, 8) : [],
+      }));
+  } catch {
+    return [];
+  }
+}
+
+function formatExistingMemoriesBlock(memories: readonly ExistingMemoryDigest[]): string {
+  if (memories.length === 0) return "";
+  const lines = memories.map(
+    (m) => `- [${m.entryId}] (${m.kind}) ${m.title}：${m.summary}`,
+  );
+  return (
+    "\n\n【已有活跃记忆 Top-15（去重参照：若候选结论与以下任一条语义重复，请返回 duplicate 判定而非新提案）】\n"
+    + lines.join("\n")
+  );
+}
+
+function formatCategoryVocabularyBlock(vocab: readonly VaultCategoryVocabularyItem[]): string {
+  if (vocab.length === 0) return "";
+  const formatted = vocab.map((v) => `${v.category} (${v.count})`).join("、");
+  return (
+    "\n\n【已有分类词表（请优先从下列已有分类中选择，确需新建时才起新名并输出 tags）】\n"
+    + formatted
+  );
+}
 
 type ProposalKind = "rule" | "lesson" | "procedure" | "preference";
 
@@ -102,9 +218,55 @@ interface NormalizedProposalBase {
   readonly kind: ProposalKind;
   readonly title: string;
   readonly body: string;
+  readonly tags?: readonly string[];
+  readonly supersedesEntryId?: string | null;
+  readonly sourceRefs?: readonly unknown[];
+}
+
+function sanitizeStringTags(raw: unknown): readonly string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const clean = item.trim().slice(0, 48);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 16) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function sanitizeSourceRefs(raw: unknown): readonly unknown[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: unknown[] = [];
+  for (const item of raw) {
+    if (item === null || item === undefined) continue;
+    if (typeof item === "string") {
+      const clean = item.trim();
+      if (clean) out.push(clean);
+    } else if (typeof item === "object") {
+      out.push(item);
+    }
+    if (out.length >= 20) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function isDuplicateMarked(obj: Record<string, unknown>): boolean {
+  if (obj.duplicate === true || obj.isDuplicate === true) return true;
+  const verdict = typeof obj.verdict === "string" ? obj.verdict.trim().toLowerCase() : "";
+  if (verdict === "duplicate") return true;
+  const status = typeof obj.status === "string" ? obj.status.trim().toLowerCase() : "";
+  if (status === "duplicate") return true;
+  return false;
 }
 
 function normalizeProposalBase(obj: Record<string, unknown>): NormalizedProposalBase | null {
+  if (isDuplicateMarked(obj)) return null;
   const title = typeof obj.title === "string" ? obj.title.trim() : "";
   const body = typeof obj.body === "string" ? obj.body.trim() : "";
   if (title.length < 2 || body.length < 8) return null;
@@ -112,27 +274,42 @@ function normalizeProposalBase(obj: Record<string, unknown>): NormalizedProposal
   const kind = (["rule", "lesson", "procedure", "preference"].includes(rawKind)
     ? rawKind
     : "lesson") as ProposalKind;
+  const tags = sanitizeStringTags(obj.tags);
+  const supersedesEntryId =
+    typeof obj.supersedesEntryId === "string" && obj.supersedesEntryId.trim().length > 0
+      ? obj.supersedesEntryId.trim()
+      : undefined;
+  const sourceRefs = sanitizeSourceRefs(obj.sourceRefs);
   return {
     scopeId: normalizeScopeIdZh(obj.scopeId),
     kind,
     title: title.slice(0, 120),
     body: body.slice(0, 4000),
+    ...(tags ? { tags } : {}),
+    ...(supersedesEntryId ? { supersedesEntryId } : {}),
+    ...(sourceRefs ? { sourceRefs } : {}),
   };
 }
 
 function sanitizeProposals(
   raw: unknown,
   fallbackSourceRefs?: readonly unknown[],
-): ReadonlyArray<NormalizedProposalBase & { readonly sourceRefs?: readonly unknown[] }> {
+): ReadonlyArray<NormalizedProposalBase> {
   if (!Array.isArray(raw)) return [];
-  const out: Array<NormalizedProposalBase & { readonly sourceRefs?: readonly unknown[] }> = [];
+  const out: NormalizedProposalBase[] = [];
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const base = normalizeProposalBase(item as Record<string, unknown>);
     if (!base) continue;
+    const mergedRefs =
+      base.sourceRefs && base.sourceRefs.length > 0
+        ? base.sourceRefs
+        : fallbackSourceRefs && fallbackSourceRefs.length > 0
+          ? fallbackSourceRefs
+          : undefined;
     out.push({
       ...base,
-      ...(fallbackSourceRefs && fallbackSourceRefs.length > 0 ? { sourceRefs: fallbackSourceRefs } : {}),
+      ...(mergedRefs ? { sourceRefs: mergedRefs } : {}),
     });
   }
   return out;
@@ -293,11 +470,17 @@ function normalizeTriageVerdicts(
       const segId = Number(obj.segmentId);
       if (!Number.isFinite(segId) || !validSegIds.has(segId)) continue;
       const rawVerdict = typeof obj.verdict === "string" ? obj.verdict.trim() : "skip";
+      const isDup = rawVerdict === "duplicate";
       const verdict = (rawVerdict === "high_value" || rawVerdict === "junk" ? rawVerdict : "skip") as
         | "high_value"
         | "junk"
         | "skip";
-      const reason = typeof obj.reason === "string" ? obj.reason.trim().slice(0, 200) : "";
+      const rawReason = typeof obj.reason === "string" ? obj.reason.trim().slice(0, 200) : "";
+      const reason = isDup
+        ? rawReason
+          ? `[duplicate] ${rawReason}`.slice(0, 200)
+          : "[duplicate] 与已有记忆语义重复，跳过"
+        : rawReason;
       bySegId.set(segId, { segmentId: Math.floor(segId), verdict, reason });
     }
   }
@@ -310,7 +493,7 @@ function normalizeTriageVerdicts(
   return [...bySegId.values()];
 }
 
-const VAULT_ANALYSIS_HANDLER: AnalysisGroupHandler<void, void> = {
+const VAULT_ANALYSIS_HANDLER: AnalysisGroupHandler<VaultAnalysisContext, void> = {
   groupKind: "vault_analysis",
   preferredModelKinds: ["distill", "extract", "review"],
   defaultChunkSize: 2,
@@ -322,16 +505,26 @@ const VAULT_ANALYSIS_HANDLER: AnalysisGroupHandler<void, void> = {
     const head = rel || title || String(first.docId ?? "文档");
     return chunk.length > 1 ? `${head} 等 ${chunk.length} 篇文档` : head;
   },
-  buildPrompt(chunk) {
+  prepareContext(engine) {
+    return {
+      existingMemories: prefetchExistingMemories(engine, 15),
+      categoryVocabulary: prefetchVaultCategories(engine, 30),
+    };
+  },
+  buildPrompt(chunk, context) {
     const docsPayload = chunk.map((it) => ({
       docId: String(it.docId ?? ""),
       relPath: String(it.relPath ?? ""),
       title: String(it.title ?? ""),
       excerpt: String(it.excerpt ?? "").slice(0, 1100),
     }));
+    const vocabBlock = formatCategoryVocabularyBlock(context.categoryVocabulary);
+    const memBlock = formatExistingMemoriesBlock(context.existingMemories);
     return {
       system: VAULT_SYSTEM_PROMPT,
-      prompt: `请分析以下 ${docsPayload.length} 篇个人知识库文档，严格按 JSON 格式返回每篇的 docId/category/summary 及可选高价值 proposals：\n${JSON.stringify(docsPayload, null, 2)}`,
+      prompt:
+        `请分析以下 ${docsPayload.length} 篇个人知识库文档，严格按 JSON 格式返回每篇的 docId/category/summary/tags 及可选高价值 proposals（与已有记忆重复时标 duplicate）：${vocabBlock}${memBlock}\n\n`
+        + JSON.stringify(docsPayload, null, 2),
       maxTokens: 4096,
     };
   },
@@ -353,21 +546,29 @@ const VAULT_ANALYSIS_HANDLER: AnalysisGroupHandler<void, void> = {
   },
 };
 
-const CORPUS_TRIAGE_HANDLER: AnalysisGroupHandler<void, void> = {
+const CORPUS_TRIAGE_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, void> = {
   groupKind: "corpus_triage",
   preferredModelKinds: ["extract", "review"],
   defaultChunkSize: 6,
   formatItemLabel: formatCorpusItemLabel,
-  buildPrompt(chunk) {
+  prepareContext(engine) {
+    return {
+      existingMemories: prefetchExistingMemories(engine, 15),
+    };
+  },
+  buildPrompt(chunk, context) {
     const segsPayload = chunk.map((it) => ({
       segmentId: Number(it.segmentId),
       role: String(it.role ?? ""),
       occurredAt: String(it.occurredAt ?? ""),
       excerpt: String(it.excerpt ?? "").slice(0, 360),
     }));
+    const memBlock = formatExistingMemoriesBlock(context.existingMemories);
     return {
       system: CORPUS_TRIAGE_SYSTEM_PROMPT,
-      prompt: `请对以下 ${segsPayload.length} 条历史对话片段执行一阶粗筛，严格按 JSON 格式为每条 segmentId 输出 verdict (high_value|junk|skip) 与 25 字以内中文 reason：\n${JSON.stringify(segsPayload, null, 2)}`,
+      prompt:
+        `请对以下 ${segsPayload.length} 条历史对话片段执行一阶粗筛，严格按 JSON 格式为每条 segmentId 输出 verdict (high_value|junk|skip|duplicate) 与 25 字以内中文 reason：${memBlock}\n\n`
+        + JSON.stringify(segsPayload, null, 2),
       maxTokens: 4096,
     };
   },
@@ -383,13 +584,18 @@ const CORPUS_TRIAGE_HANDLER: AnalysisGroupHandler<void, void> = {
   },
 };
 
-const CORPUS_DISTILL_HANDLER: AnalysisGroupHandler<void, CorpusDistillProposal[]> = {
+const CORPUS_DISTILL_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, CorpusDistillProposal[]> = {
   groupKind: "corpus_distill",
   preferredModelKinds: ["distill", "extract", "review"],
   defaultChunkSize: 4,
   formatItemLabel: formatCorpusItemLabel,
+  prepareContext(engine) {
+    return {
+      existingMemories: prefetchExistingMemories(engine, 15),
+    };
+  },
   createAccumulator: () => [],
-  buildPrompt(chunk) {
+  buildPrompt(chunk, context) {
     const distillPayload = chunk.map((it) => ({
       segmentId: Number(it.segmentId),
       host: String(it.host ?? ""),
@@ -400,9 +606,12 @@ const CORPUS_DISTILL_HANDLER: AnalysisGroupHandler<void, CorpusDistillProposal[]
       triageReason: String(it.triageReason ?? ""),
       excerpt: String(it.text ?? it.excerpt ?? "").slice(0, 1000),
     }));
+    const memBlock = formatExistingMemoriesBlock(context.existingMemories);
     return {
       system: CORPUS_DISTILL_SYSTEM_PROMPT,
-      prompt: `请对以下 ${distillPayload.length} 条高价值历史对话片段进行二阶深炼，提炼真正可复用的候选经验提案（每条必须附带 segmentIds 数组引用真实输入 segmentId）：\n${JSON.stringify(distillPayload, null, 2)}`,
+      prompt:
+        `请对以下 ${distillPayload.length} 条高价值历史对话片段进行二阶深炼，提炼真正可复用的候选经验提案（每条必须附带 segmentIds 数组引用真实输入 segmentId；若与已有记忆重复请标 verdict='duplicate'）：${memBlock}\n\n`
+        + JSON.stringify(distillPayload, null, 2),
       maxTokens: 4096,
     };
   },
@@ -418,6 +627,254 @@ const CORPUS_DISTILL_HANDLER: AnalysisGroupHandler<void, CorpusDistillProposal[]
   },
   finalizeArgs(acc) {
     return acc.length > 0 ? { proposals: acc } : {};
+  },
+};
+
+function normalizeFunctionSteps(raw: unknown): readonly FunctionStepDraft[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: FunctionStepDraft[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const item = raw[i];
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const title = typeof obj.title === "string" ? obj.title.trim() : "";
+    const instruction = typeof obj.instruction === "string" ? obj.instruction.trim() : "";
+    if (!title && !instruction) continue;
+    out.push({
+      ordinal: typeof obj.ordinal === "number" && Number.isFinite(obj.ordinal) ? Math.floor(obj.ordinal) : i + 1,
+      title: (title || `步骤 ${i + 1}`).slice(0, 160),
+      instruction: (instruction || title).slice(0, 2000),
+      acceptance:
+        typeof obj.acceptance === "string" && obj.acceptance.trim().length > 0
+          ? obj.acceptance.trim().slice(0, 500)
+          : "步骤完成并留存可核查证据",
+      evidenceRequired: obj.evidenceRequired !== false,
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function normalizePredictionObject(
+  raw: unknown,
+  fallbackWhy: string,
+): Record<string, unknown> {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const rec = raw as Record<string, unknown>;
+    const hasNonEmpty = Object.values(rec).some((v) => {
+      if (v === null || v === undefined) return false;
+      if (typeof v === "string") return v.trim().length > 0;
+      if (Array.isArray(v)) return v.length > 0;
+      if (typeof v === "object") return Object.keys(v as Record<string, unknown>).length > 0;
+      return true;
+    });
+    if (hasNonEmpty) return rec;
+  }
+  return {
+    expectedImpact: fallbackWhy || "由记忆整理批次归纳，预期提升对应职能命中率与稳定性，待人工复核",
+  };
+}
+
+function processConsolidateFunctionProposals(params: {
+  readonly engine: EngineForWorker;
+  readonly raw: unknown;
+  readonly chunk: ReadonlyArray<Record<string, unknown>>;
+  readonly context: MemoryConsolidateContext;
+  readonly modelUsed: string;
+}): readonly NormalizedProposalBase[] {
+  const fallbackCreateProposals: NormalizedProposalBase[] = [];
+  if (!Array.isArray(params.raw)) return fallbackCreateProposals;
+
+  const fnById = new Map<string, FunctionSummaryDigest>();
+  const fnBySlug = new Map<string, FunctionSummaryDigest>();
+  for (const fn of params.context.existingFunctions) {
+    fnById.set(fn.functionId, fn);
+    fnBySlug.set(fn.slug.toLowerCase(), fn);
+  }
+  const chunkEntryIds = params.chunk
+    .map((it) => (typeof it.entryId === "string" ? it.entryId.trim() : ""))
+    .filter(Boolean);
+  const actorId = `analysis-runner:memory_consolidate:${params.modelUsed}`;
+
+  for (const item of params.raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    const rawKind = typeof obj.proposalKind === "string" ? obj.proposalKind.trim().toLowerCase() : "improve";
+    const proposalKind: FunctionProposalKind = (["create", "improve", "deprecate", "merge"].includes(rawKind)
+      ? rawKind
+      : "improve") as FunctionProposalKind;
+
+    const body = typeof obj.body === "string" ? obj.body.trim() : "";
+    const whyChange = typeof obj.whyChange === "string" ? obj.whyChange.trim() : "";
+    const rootCause = typeof obj.rootCause === "string" ? obj.rootCause.trim() : "";
+    const covers = Array.isArray(obj.covers)
+      ? obj.covers.map((c) => String(c).trim()).filter(Boolean)
+      : undefined;
+    const doesNotCover = Array.isArray(obj.doesNotCover)
+      ? obj.doesNotCover.map((c) => String(c).trim()).filter(Boolean)
+      : undefined;
+    const steps = normalizeFunctionSteps(obj.steps);
+    const rawMemIds = Array.isArray(obj.memEntryIds)
+      ? obj.memEntryIds.map((m) => String(m).trim()).filter(Boolean)
+      : chunkEntryIds;
+    const memEntryIds = rawMemIds.length > 0 ? rawMemIds : chunkEntryIds;
+    const firstMemId = memEntryIds[0] ?? null;
+
+    const rawFnId = typeof obj.functionId === "string" ? obj.functionId.trim() : "";
+    const rawSlug = typeof obj.slug === "string" ? obj.slug.trim().toLowerCase() : "";
+    const matchedFn =
+      (rawFnId ? fnById.get(rawFnId) : undefined)
+      ?? (rawSlug ? fnBySlug.get(rawSlug) : undefined)
+      ?? null;
+    const targetFunctionId = matchedFn?.functionId ?? (rawFnId || "");
+
+    // New function creation proposal without an existing target function:
+    // route to Ready-Only DecisionHub (`mem_admissions`) for human review; NEVER auto-create/publish.
+    if (proposalKind === "create" && !targetFunctionId) {
+      const title = typeof obj.name === "string" && obj.name.trim().length >= 2
+        ? `新职能提案：${obj.name.trim()}`
+        : typeof obj.title === "string" && obj.title.trim().length >= 2
+          ? obj.title.trim()
+          : "";
+      const fullBody = [
+        body,
+        whyChange ? `变更动机：${whyChange}` : "",
+        covers && covers.length > 0 ? `覆盖范围：${covers.join("、")}` : "",
+        doesNotCover && doesNotCover.length > 0 ? `排除边界：${doesNotCover.join("、")}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+      if (title.length >= 2 && fullBody.length >= 8) {
+        fallbackCreateProposals.push({
+          scopeId: "职能演化",
+          kind: "procedure",
+          title: title.slice(0, 120),
+          body: fullBody.slice(0, 4000),
+          tags: ["function_proposal:create", ...(rawSlug ? [rawSlug] : [])],
+          sourceRefs: memEntryIds.map((id) => ({ kind: "memory", id })),
+        });
+      }
+      continue;
+    }
+
+    if (!targetFunctionId) continue;
+    const effectiveBody =
+      body
+      || (proposalKind === "deprecate"
+        ? `建议废弃该职能。原因：${whyChange || rootCause || "相关记忆已过时或被替代"}`
+        : "");
+    if (!effectiveBody) continue;
+
+    let mergeSourceIds: readonly string[] | undefined;
+    let mergeStrategy: "deep_copy" | undefined;
+    if (proposalKind === "merge") {
+      const sources = Array.isArray(obj.mergeSourceIds)
+        ? obj.mergeSourceIds
+            .map((id) => String(id).trim())
+            .filter((id) => id.length > 0 && id !== targetFunctionId)
+        : [];
+      if (sources.length === 0) continue; // Strict guard: merge proposals MUST cite non-empty sources
+      mergeSourceIds = sources;
+      mergeStrategy = "deep_copy"; // Decision A hard requirement
+    }
+
+    const predictionJson = normalizePredictionObject(
+      obj.predictionJson ?? obj.prediction,
+      whyChange || `${proposalKind} 职能修订待审`,
+    );
+
+    // Strict Human-Gate boundary: draft -> submit to `proposed` ONLY; NEVER publish or merge!
+    const draftRes = params.engine.createFunctionRevisionDraft(
+      targetFunctionId,
+      {
+        body: effectiveBody,
+        steps,
+        covers,
+        doesNotCover,
+        whyChange: whyChange || `由记忆整理组提出（${proposalKind}）`,
+        rootCause,
+        predictionJson,
+        memEntryId: firstMemId,
+        memEntryIds,
+        proposalKind,
+        mergeStrategy,
+        mergeSourceIds,
+      },
+      actorId,
+    );
+    if (draftRes.ok) {
+      params.engine.submitFunctionRevisionProposal(draftRes.data.revisionId, actorId);
+    }
+  }
+
+  return fallbackCreateProposals;
+}
+
+const MEMORY_CONSOLIDATE_HANDLER: AnalysisGroupHandler<MemoryConsolidateContext, void> = {
+  groupKind: "memory_consolidate",
+  preferredModelKinds: ["analysis_distill", "analysis_vault", "judge", "default"],
+  defaultChunkSize: 6,
+  formatItemLabel(chunk) {
+    const first = chunk[0];
+    if (!first) return "正在准备记忆整理样本…";
+    const title = typeof first.title === "string" && first.title.trim() ? first.title.trim().slice(0, 32) : "";
+    const id = typeof first.entryId === "string" && first.entryId.trim() ? first.entryId.trim() : "记忆条目";
+    const head = title ? `${id}「${title}」` : id;
+    return chunk.length > 1 ? `${head} 等 ${chunk.length} 条记忆` : head;
+  },
+  prepareContext(engine) {
+    return {
+      existingMemories: prefetchExistingMemories(engine, 15),
+      existingFunctions: prefetchActiveFunctions(engine),
+    };
+  },
+  buildPrompt(chunk, context) {
+    const memPayload = chunk.map((it) => ({
+      entryId: String(it.entryId ?? ""),
+      scopeKind: String(it.scopeKind ?? ""),
+      scopeId: String(it.scopeId ?? ""),
+      kind: String(it.kind ?? ""),
+      title: String(it.title ?? ""),
+      excerpt: String(it.excerpt ?? it.body ?? "").slice(0, 800),
+      tags: Array.isArray(it.tags) ? it.tags : [],
+      supersedesEntryId: it.supersedesEntryId ?? null,
+      updatedAt: String(it.updatedAt ?? ""),
+    }));
+    const fnBlock =
+      context.existingFunctions.length > 0
+        ? "\n\n【当前活跃职能清单（existingFunctions）】\n"
+          + JSON.stringify(context.existingFunctions, null, 2)
+        : "\n\n【当前活跃职能清单】暂无活跃职能";
+    const memBlock = formatExistingMemoriesBlock(context.existingMemories);
+    return {
+      system: MEMORY_CONSOLIDATE_SYSTEM_PROMPT,
+      prompt:
+        `请整理以下 ${memPayload.length} 条活跃记忆，产出待审的记忆整合提案（proposals，可带 supersedesEntryId/tags）`
+        + `与职能打磨提案（functionProposals：improve/deprecate/merge[mergeStrategy='deep_copy']/create，必填非空 prediction）：`
+        + `${fnBlock}${memBlock}\n\n【本批待整理记忆】\n${JSON.stringify(memPayload, null, 2)}`,
+      maxTokens: 4096,
+    };
+  },
+  commitChunk({ engine, batchId, chunk, parsedObj, processedCount, totalItems, currentLabel, modelUsed, context }) {
+    const chunkMemRefs = chunk
+      .map((it) => String(it.entryId ?? "").trim())
+      .filter(Boolean)
+      .map((id) => ({ kind: "memory" as const, id }));
+    const memProposals = sanitizeProposals(parsedObj.proposals, chunkMemRefs);
+    const createFnProposals = processConsolidateFunctionProposals({
+      engine,
+      raw: parsedObj.functionProposals,
+      chunk,
+      context,
+      modelUsed,
+    });
+    const combinedProposals = [...memProposals, ...createFnProposals];
+    return engine.updateAnalysisBatchProgress(batchId, {
+      processedCount,
+      phase: processedCount >= totalItems ? "reporting" : "running_llm",
+      currentLabel: processedCount >= totalItems ? "正在汇总记忆整理批次…" : currentLabel,
+      modelUsed,
+      proposals: combinedProposals,
+    });
   },
 };
 
@@ -460,10 +917,11 @@ export class AnalysisRunner {
         ? deps.staleMs
         : STALE_RUNNING_MS;
 
-    // Built-in strategy table (Phase C `memory_consolidate` plugs in via `registerHandler` or `deps.handlers`)
+    // Built-in 4-group strategy table (vault_analysis, corpus_triage, corpus_distill, memory_consolidate)
     this.registerHandler(VAULT_ANALYSIS_HANDLER as AnalysisGroupHandler<unknown, unknown>);
     this.registerHandler(CORPUS_TRIAGE_HANDLER as AnalysisGroupHandler<unknown, unknown>);
     this.registerHandler(CORPUS_DISTILL_HANDLER as AnalysisGroupHandler<unknown, unknown>);
+    this.registerHandler(MEMORY_CONSOLIDATE_HANDLER as AnalysisGroupHandler<unknown, unknown>);
     if (deps.handlers) {
       for (const h of deps.handlers) {
         this.registerHandler(h);
@@ -787,6 +1245,7 @@ export class AnalysisRunner {
         totalItems: items.length,
         currentLabel,
         modelUsed,
+        context,
         acc,
       });
       if (progRes.ok && progRes.data.status !== "running") {

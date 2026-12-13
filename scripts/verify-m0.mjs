@@ -120,10 +120,10 @@ await test("3. Control v3 / Memory v2 schemas, corpus RO, triggers & 4-slot audi
   const st = SqliteStorage.open({ dataDir: dir });
   try {
     const now = "2026-12-12T15:30:00.000Z";
-    // 3.0 Verify Control (>= v5), Memory (>= v4), Corpus (>= v3) schema migrations + corpus physical read-only
+    // 3.0 Verify Control (>= v6), Memory (>= v5), Corpus (>= v3) schema migrations + corpus physical read-only
     const migHealth = st.getMigrationHealth();
-    assert.ok(migHealth.control.version >= 5, `Control DB must be >= v5, got ${migHealth.control.version}`);
-    assert.ok(migHealth.memory.version >= 4, `Memory DB must be >= v4, got ${migHealth.memory.version}`);
+    assert.ok(migHealth.control.version >= 6, `Control DB must be >= v6, got ${migHealth.control.version}`);
+    assert.ok(migHealth.memory.version >= 5, `Memory DB must be >= v5, got ${migHealth.memory.version}`);
     assert.ok(migHealth.corpus.version >= 3, `Corpus DB must be >= v3, got ${migHealth.corpus.version}`);
     const leasesTable = st.controlDb
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sf_leases'")
@@ -478,8 +478,8 @@ if (existsSync(join(frozenCandidate, "data", "superfish.sqlite"))) {
       const doc = eng.runDoctor({ verifyEventChain: true });
       assert.equal(doc.ok, true);
       assert.equal(doc.data.ok, true);
-      assert.ok(doc.data.databases.control.version >= 5);
-      assert.ok(doc.data.databases.memory.version >= 4);
+      assert.ok(doc.data.databases.control.version >= 6);
+      assert.ok(doc.data.databases.memory.version >= 5);
       assert.ok(doc.data.databases.corpus.version >= 3);
       assert.equal(doc.data.eventChain.verified, 32743);
       assert.equal(doc.data.hashCaliber.ok, true);
@@ -502,8 +502,8 @@ await test("9. Phase 0 migrations (fresh + legacy v1/v2 corpus upgrade + conditi
       assert.equal(health.control.ok, true);
       assert.equal(health.memory.ok, true);
       assert.equal(health.corpus.ok, true);
-      assert.ok(health.control.version >= 5);
-      assert.ok(health.memory.version >= 4);
+      assert.ok(health.control.version >= 6);
+      assert.ok(health.memory.version >= 5);
       assert.ok(health.corpus.version >= 3);
 
       // Control v2.5 tables & columns

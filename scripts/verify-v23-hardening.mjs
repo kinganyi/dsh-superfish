@@ -365,9 +365,9 @@ if (existsSync(prodControl) && existsSync(prodMemory)) {
 
       const health = st.getMigrationHealth();
       assert.equal(health.control.ok, true, `Control migration health failed: ${JSON.stringify(health.control)}`);
-      assert.ok(health.control.version >= 5, `Migrated prod copy control.sqlite must be >= v5, got ${health.control.version}`);
+      assert.ok(health.control.version >= 6, `Migrated prod copy control.sqlite must be >= v6, got ${health.control.version}`);
       assert.equal(health.memory.ok, true, `Memory migration health failed: ${JSON.stringify(health.memory)}`);
-      assert.ok(health.memory.version >= 4, `Migrated prod copy memory.sqlite must be >= v4, got ${health.memory.version}`);
+      assert.ok(health.memory.version >= 5, `Migrated prod copy memory.sqlite must be >= v5, got ${health.memory.version}`);
 
       // Verify v3 / v2 structural invariants
       assert.equal(
@@ -404,7 +404,7 @@ if (existsSync(prodControl) && existsSync(prodMemory)) {
       assert.equal(chain.ok, true, `Migrated prod event chain broken: ${chain.reason}`);
       assert.ok(chain.verified >= 32743, `Expected >= 32743 verified events, got ${chain.verified}`);
       assert.equal(chain.verified, chain.total);
-      console.log(`    ↳ prod-copy rehearsal verified: control v4, memory v3, events=${chain.verified}/${chain.total}, fk=0, integrity=ok`);
+      console.log(`    ↳ prod-copy rehearsal verified: control v${health.control.version}, memory v${health.memory.version}, events=${chain.verified}/${chain.total}, fk=0, integrity=ok`);
 
       st.close();
       st = null;
@@ -413,7 +413,7 @@ if (existsSync(prodControl) && existsSync(prodMemory)) {
       const roCtrl = openSqlite(join(copyDir, "control.sqlite"), { readOnly: true });
       try {
         const metaEdition = roCtrl.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get();
-        assert.match(String(metaEdition?.value ?? ""), /^v2\.(?:3|4|5)-unified$/);
+        assert.equal(String(metaEdition?.value ?? ""), "v2.5-unified");
       } finally {
         roCtrl.close();
       }
@@ -1060,9 +1060,13 @@ await test("11. T11: AnalysisRunner real 3-stage LLM execution, progress lifecyc
               });
             }
 
+            const extractPromptArray = (txt) => {
+              const idx = txt.lastIndexOf("\n[");
+              return JSON.parse(idx >= 0 ? txt.slice(idx + 1) : txt.slice(txt.indexOf("[")));
+            };
+
             if (opts.system.includes("个人知识库分析")) {
-              const jsonSlice = promptText.slice(promptText.indexOf("["));
-              const docs = JSON.parse(jsonSlice);
+              const docs = extractPromptArray(promptText);
               const payload = {
                 classifications: docs.map((d) => ({
                   docId: d.docId,
@@ -1086,8 +1090,7 @@ await test("11. T11: AnalysisRunner real 3-stage LLM execution, progress lifecyc
             }
 
             // Corpus triage
-            const jsonSlice = promptText.slice(promptText.indexOf("["));
-            const segs = JSON.parse(jsonSlice);
+            const segs = extractPromptArray(promptText);
             const payload = {
               triageVerdicts: segs.map((s) => ({
                 segmentId: s.segmentId,
@@ -1446,7 +1449,8 @@ await test("14. T14: Idempotent snooze collapse, AnalysisRunner 6->3+3 max-token
         return {
           async *stream(opts) {
             const promptText = opts.messages[0].content[0].text;
-            const jsonSlice = promptText.slice(promptText.indexOf("["));
+            const arrStart = promptText.lastIndexOf("\n[");
+            const jsonSlice = arrStart >= 0 ? promptText.slice(arrStart + 1) : promptText.slice(promptText.indexOf("["));
             const segs = JSON.parse(jsonSlice);
             observedCalls.push({ count: segs.length, maxTokens: opts.maxTokens });
 

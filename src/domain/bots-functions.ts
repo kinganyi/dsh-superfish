@@ -10,6 +10,16 @@ import { bodyHash, sha256Hex } from "./hashing.ts";
 
 export type FunctionLevel = "L1" | "L2" | "L3";
 export type FunctionStatus = "draft" | "review" | "published" | "blocked" | "deprecated" | "retired";
+export type FunctionRevisionStatus =
+  | "draft"
+  | "proposed"
+  | "admitted"
+  | "published"
+  | "superseded"
+  | "rolled_back"
+  | "rejected"
+  | "withdrawn";
+export type FunctionProposalKind = "create" | "improve" | "deprecate" | "merge";
 export type FunctionCaseKind = "golden" | "negative" | "calibration" | "regression";
 export type FunctionCaseSource = "manual" | "human_tag" | "edit_diff" | "reject_reason" | "replay";
 
@@ -108,6 +118,30 @@ export interface FunctionCaseView {
   readonly createdAt: string;
 }
 
+export interface FunctionRevisionView {
+  readonly revisionId: string;
+  readonly functionId: string;
+  readonly revision: number;
+  readonly status: FunctionRevisionStatus;
+  readonly body: string;
+  readonly whyChange: string;
+  readonly rootCause: string;
+  readonly gatesJson: Record<string, unknown>;
+  readonly predictionJson: Record<string, unknown>;
+  readonly observedJson: Record<string, unknown>;
+  readonly contextJson: Record<string, unknown>;
+  readonly utilityJson: Record<string, unknown>;
+  readonly memEntryId: string | null;
+  readonly admissionId: string | null;
+  readonly approvalId: string | null;
+  readonly proposedBy: string;
+  readonly createdAt: string;
+  readonly decidedBy: string | null;
+  readonly decidedAt: string | null;
+  readonly publishedAt: string | null;
+  readonly steps: readonly FunctionStepView[];
+}
+
 export interface FunctionDetailView {
   readonly functionId: string;
   readonly slug: string;
@@ -128,6 +162,7 @@ export interface FunctionDetailView {
   readonly steps: readonly FunctionStepView[];
   readonly cases: readonly FunctionCaseView[];
   readonly mountedBots: ReadonlyArray<{ readonly botId: string; readonly name: string; readonly isFlagship: boolean }>;
+  readonly revisions?: readonly FunctionRevisionView[];
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -138,6 +173,58 @@ export interface FunctionStepDraft {
   readonly instruction: string;
   readonly acceptance: string;
   readonly evidenceRequired?: boolean;
+}
+
+export interface CreateFunctionRevisionDraftInput {
+  readonly body: string;
+  readonly steps?: readonly FunctionStepDraft[];
+  readonly covers?: readonly string[];
+  readonly doesNotCover?: readonly string[];
+  readonly whyChange?: string;
+  readonly rootCause?: string;
+  readonly predictionJson?: Record<string, unknown>;
+  readonly gatesJson?: Record<string, unknown>;
+  readonly memEntryId?: string | null;
+  readonly contextJson?: Record<string, unknown>;
+  readonly proposalKind?: FunctionProposalKind;
+  readonly mergeSourceIds?: readonly string[];
+  readonly mergeStrategy?: "deep_copy";
+  readonly memEntryIds?: readonly string[];
+}
+
+export interface UpdateFunctionRevisionDraftPatch {
+  readonly body?: string;
+  readonly steps?: readonly FunctionStepDraft[];
+  readonly covers?: readonly string[];
+  readonly doesNotCover?: readonly string[];
+  readonly whyChange?: string;
+  readonly rootCause?: string;
+  readonly predictionJson?: Record<string, unknown>;
+  readonly gatesJson?: Record<string, unknown>;
+  readonly contextJson?: Record<string, unknown>;
+}
+
+export interface MergeFunctionsInput {
+  readonly targetFunctionId: string;
+  readonly sourceFunctionIds: readonly string[];
+  readonly title?: string;
+  readonly summary?: string;
+  readonly body?: string;
+  readonly steps?: readonly FunctionStepDraft[];
+  readonly covers?: readonly string[];
+  readonly doesNotCover?: readonly string[];
+  readonly whyChange?: string;
+  readonly predictionJson?: Record<string, unknown>;
+  readonly targetStatus?: "published" | "proposed";
+  readonly actorId: string;
+}
+
+export interface MergeFunctionsResult {
+  readonly target: FunctionDetailView;
+  readonly revision: FunctionRevisionView;
+  readonly deprecatedSourceIds: readonly string[];
+  readonly copiedStepCount: number;
+  readonly copiedCaseCount: number;
 }
 
 export interface FunctionPackage {

@@ -1,7 +1,31 @@
 /**
  * BOTs, Functions (`sffunction@1`), Writers & Dynamic Delegation HTTP Routes (`src/host/routes/bots-functions-routes.ts`).
  */
+import type {
+  FunctionProposalKind,
+  FunctionStepDraft,
+} from "../../domain/bots-functions.ts";
 import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
+
+function parseFunctionStepsInput(raw: unknown): readonly FunctionStepDraft[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw
+    .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === "object"))
+    .map((s, idx) => ({
+      ordinal: typeof s.ordinal === "number" && Number.isFinite(s.ordinal) ? Math.floor(s.ordinal) : idx + 1,
+      title: String(s.title ?? `Step ${idx + 1}`).trim(),
+      instruction: String(s.instruction ?? "").trim() || String(s.title ?? "执行步骤").trim(),
+      acceptance: String(s.acceptance ?? "完成并留存产出证据").trim(),
+      evidenceRequired: s.evidenceRequired !== false,
+    }));
+}
+
+function parseOptionalRecord(raw: unknown): Record<string, unknown> | undefined {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  return undefined;
+}
 
 export async function tryHandleBotsFunctionsRoutes(rctx: RouteContext): Promise<boolean> {
   const { method, subpath, seg, sp, isOwner, deps } = rctx;
@@ -233,6 +257,198 @@ export async function tryHandleBotsFunctionsRoutes(rctx: RouteContext): Promise<
       ),
       201,
     );
+    return true;
+  }
+
+  if (method === "POST" && subpath === "/functions/merge") {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const actor = rctx.actorFromBody(b, isOwner);
+    const targetFunctionId = typeof b.targetFunctionId === "string" ? b.targetFunctionId.trim() : "";
+    const sourceFunctionIds = Array.isArray(b.sourceFunctionIds)
+      ? b.sourceFunctionIds.map((id) => String(id).trim()).filter(Boolean)
+      : [];
+    const targetStatus =
+      b.targetStatus === "proposed" || b.targetStatus === "published" ? b.targetStatus : undefined;
+    await rctx.respondDomain(
+      deps.engine.mergeFunctions(
+        {
+          targetFunctionId,
+          sourceFunctionIds,
+          title: typeof b.title === "string" ? b.title : undefined,
+          summary: typeof b.summary === "string" ? b.summary : undefined,
+          body: typeof b.body === "string" ? b.body : undefined,
+          steps: parseFunctionStepsInput(b.steps),
+          covers: Array.isArray(b.covers) ? b.covers.map(String) : undefined,
+          doesNotCover: Array.isArray(b.doesNotCover) ? b.doesNotCover.map(String) : undefined,
+          whyChange: typeof b.whyChange === "string" ? b.whyChange : undefined,
+          predictionJson: parseOptionalRecord(b.predictionJson),
+          targetStatus,
+          actorId: actor,
+        },
+        rctx.panelAttribution(isOwner, actor, "human_gate:function.merge"),
+      ),
+    );
+    return true;
+  }
+
+  if (
+    method === "PATCH"
+    && seg.length === 3
+    && seg[0] === "functions"
+    && seg[1] === "revisions"
+    && SAFE_ID_RE.test(seg[2]!)
+  ) {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const actor = rctx.actorFromBody(b, isOwner);
+    await rctx.respondDomain(
+      deps.engine.updateFunctionRevisionDraft(
+        seg[2]!,
+        {
+          body: typeof b.body === "string" ? b.body : undefined,
+          steps: parseFunctionStepsInput(b.steps),
+          covers: Array.isArray(b.covers) ? b.covers.map(String) : undefined,
+          doesNotCover: Array.isArray(b.doesNotCover) ? b.doesNotCover.map(String) : undefined,
+          whyChange: typeof b.whyChange === "string" ? b.whyChange : undefined,
+          rootCause: typeof b.rootCause === "string" ? b.rootCause : undefined,
+          predictionJson: parseOptionalRecord(b.predictionJson),
+          gatesJson: parseOptionalRecord(b.gatesJson),
+          contextJson: parseOptionalRecord(b.contextJson),
+        },
+        actor,
+        rctx.panelAttribution(isOwner, actor),
+      ),
+    );
+    return true;
+  }
+
+  if (
+    method === "POST"
+    && seg.length === 4
+    && seg[0] === "functions"
+    && seg[1] === "revisions"
+    && SAFE_ID_RE.test(seg[2]!)
+    && (seg[3] === "submit" || seg[3] === "publish")
+  ) {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const revId = seg[2]!;
+    const actor = rctx.actorFromBody(b, isOwner);
+    if (seg[3] === "submit") {
+      await rctx.respondDomain(
+        deps.engine.submitFunctionRevisionProposal(revId, actor, rctx.panelAttribution(isOwner, actor)),
+      );
+      return true;
+    }
+    const approvalId =
+      typeof b.approvalId === "string" && b.approvalId.trim().length > 0 ? b.approvalId.trim() : null;
+    await rctx.respondDomain(
+      deps.engine.publishFunctionRevision(
+        revId,
+        actor,
+        approvalId,
+        rctx.panelAttribution(
+          isOwner,
+          actor,
+          approvalId ? `approval:${approvalId}` : "human_gate:function.publish",
+        ),
+      ),
+    );
+    return true;
+  }
+
+  if (
+    method === "POST"
+    && seg.length === 3
+    && seg[0] === "functions"
+    && seg[1] !== "revisions"
+    && seg[2] === "revisions"
+    && SAFE_ID_RE.test(seg[1]!)
+  ) {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const actor = rctx.actorFromBody(b, isOwner);
+    const rawProposalKind =
+      typeof b.proposalKind === "string" ? b.proposalKind.trim().toLowerCase() : undefined;
+    const proposalKind: FunctionProposalKind | undefined =
+      rawProposalKind === "create"
+      || rawProposalKind === "improve"
+      || rawProposalKind === "deprecate"
+      || rawProposalKind === "merge"
+        ? rawProposalKind
+        : undefined;
+    await rctx.respondDomain(
+      deps.engine.createFunctionRevisionDraft(
+        seg[1]!,
+        {
+          body: String(b.body ?? ""),
+          steps: parseFunctionStepsInput(b.steps),
+          covers: Array.isArray(b.covers) ? b.covers.map(String) : undefined,
+          doesNotCover: Array.isArray(b.doesNotCover) ? b.doesNotCover.map(String) : undefined,
+          whyChange: typeof b.whyChange === "string" ? b.whyChange : undefined,
+          rootCause: typeof b.rootCause === "string" ? b.rootCause : undefined,
+          predictionJson: parseOptionalRecord(b.predictionJson),
+          gatesJson: parseOptionalRecord(b.gatesJson),
+          memEntryId: typeof b.memEntryId === "string" ? b.memEntryId : null,
+          contextJson: parseOptionalRecord(b.contextJson),
+          proposalKind,
+          mergeSourceIds: Array.isArray(b.mergeSourceIds) ? b.mergeSourceIds.map(String) : undefined,
+          mergeStrategy: b.mergeStrategy === "deep_copy" ? "deep_copy" : undefined,
+          memEntryIds: Array.isArray(b.memEntryIds) ? b.memEntryIds.map(String) : undefined,
+        },
+        actor,
+        rctx.panelAttribution(isOwner, actor),
+      ),
+      201,
+    );
+    return true;
+  }
+
+  if (
+    method === "POST"
+    && seg.length === 3
+    && seg[0] === "functions"
+    && seg[1] !== "revisions"
+    && seg[2] === "draft-ai"
+    && SAFE_ID_RE.test(seg[1]!)
+  ) {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const fnId = seg[1]!;
+    const fnCheck = deps.engine.getFunctionDetail(fnId);
+    if (!fnCheck.ok) {
+      await rctx.respondDomain(fnCheck);
+      return true;
+    }
+    const enqueued = deps.engine.enqueueAiTask({
+      kind: "function_draft",
+      scope: `function:${fnId}`,
+      payload: {
+        subjectKind: "function",
+        subjectId: fnId,
+        functionId: fnId,
+        whyChange: typeof b.whyChange === "string" ? b.whyChange : "",
+        memEntryIds: Array.isArray(b.memEntryIds) ? b.memEntryIds.map(String) : [],
+        proposalKind: typeof b.proposalKind === "string" ? b.proposalKind : "improve",
+        ...(Array.isArray(b.mergeSourceIds) ? { mergeSourceIds: b.mergeSourceIds.map(String) } : {}),
+      },
+      estimateUnits: 2,
+    });
+    if (enqueued.ok && deps.triggerWorkerTick) {
+      void deps.triggerWorkerTick().catch(() => {});
+    }
+    await rctx.respondDomain(enqueued, 202);
     return true;
   }
 

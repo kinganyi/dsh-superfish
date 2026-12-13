@@ -476,6 +476,17 @@ export const SCOPED_PANEL_CSS = `
     grid-template-columns: minmax(0, 1fr);
   }
 }
+.sf-brain-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  align-items: stretch;
+}
+@media (max-width: 1020px) {
+  .sf-brain-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
 .sf-list-item {
   width: 100%;
   text-align: left;

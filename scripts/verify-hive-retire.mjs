@@ -616,9 +616,9 @@ await test("T2. K0 shared-memory-context switch (off=0 reg, bot-only=520/0 warn)
   }
 });
 
-// ── T3: All 20 superfish_* native tools real host validation & zero approve/reject exposure ──
-await test("T3. All 20 superfish_* native tools pass real DSH assertToolDefinition/JsonSchema & zero approve/reject exposure", async () => {
-  const dir = makeTempDir("t3-tools-20");
+// ── T3: All 21 superfish_* native tools real host validation & zero approve/reject exposure ──
+await test("T3. All 21 superfish_* native tools pass real DSH assertToolDefinition/JsonSchema & zero approve/reject exposure", async () => {
+  const dir = makeTempDir("t3-tools-21");
   const host = createMockHost({ validateToolsWithRealHost: true });
   const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
   try {
@@ -631,7 +631,7 @@ await test("T3. All 20 superfish_* native tools pass real DSH assertToolDefiniti
       outbox: handle.outbox,
     });
 
-    const expected20 = [
+    const expected21 = [
       "superfish_patrol_project",
       "superfish_bind_project_root",
       "superfish_answer_question",
@@ -652,13 +652,14 @@ await test("T3. All 20 superfish_* native tools pass real DSH assertToolDefiniti
       "superfish_notify",
       "superfish_ingest_corpus_turn",
       "superfish_search_corpus",
+      "superfish_remember",
     ].sort();
 
     const actualNames = defs.map((d) => d.name).sort();
-    assert.equal(defs.length, 20, `Expected exactly 20 tools, got ${defs.length}: ${actualNames.join(", ")}`);
-    assert.deepEqual(actualNames, expected20);
+    assert.equal(defs.length, 21, `Expected exactly 21 tools, got ${defs.length}: ${actualNames.join(", ")}`);
+    assert.deepEqual(actualNames, expected21);
     assert.equal(handle.toolRegistrationErrors.length, 0);
-    assert.equal(host.registeredTools.size, 20);
+    assert.equal(host.registeredTools.size, 21);
 
     for (const def of defs) {
       assert.equal(/(approve|reject)/i.test(def.name), false, `Tool must not expose approve/reject: ${def.name}`);

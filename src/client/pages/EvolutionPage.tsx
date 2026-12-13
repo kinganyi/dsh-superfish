@@ -16,10 +16,12 @@ import {
   superfishApi,
   type AiTaskDto,
   type AnalysisBatchDto,
+  type AnalysisGroupKindDto,
   type AnalysisOverviewDto,
   type CorpusStorageOverviewDto,
   type DecisionProposalDto,
   type EvolutionInboxDto,
+  type OverviewDto,
 } from "../api.ts";
 import {
   Badge,
@@ -102,6 +104,7 @@ export function EvolutionPage(props: {
 }): ReactNode {
   const [inbox, setInbox] = useState<EvolutionInboxDto | null>(null);
   const [tasks, setTasks] = useState<readonly AiTaskDto[]>([]);
+  const [systemOverview, setSystemOverview] = useState<OverviewDto | null>(null);
   const [corpusOverview, setCorpusOverview] = useState<CorpusStorageOverviewDto | null>(null);
   const [corpusOverviewUpdatedAt, setCorpusOverviewUpdatedAt] = useState<string | null>(null);
   const [corpusOrder, setCorpusOrder] = useState<"newest" | "oldest">("newest");
@@ -138,10 +141,11 @@ export function EvolutionPage(props: {
   const loadAll = useCallback(async () => {
     setLoading(true);
     setError(null);
-    const [inboxRes, tasksRes, corpusRes] = await Promise.all([
+    const [inboxRes, tasksRes, corpusRes, ovRes] = await Promise.all([
       fetchSuperfish<EvolutionInboxDto>("/evolution/inbox"),
       fetchSuperfish<readonly AiTaskDto[]>("/evolution/tasks"),
       superfishApi.getCorpusOverview(),
+      fetchSuperfish<OverviewDto>("/overview"),
     ]);
     if (!inboxRes.ok) {
       setError({ code: inboxRes.code, message: inboxRes.message });
@@ -157,6 +161,9 @@ export function EvolutionPage(props: {
     if (corpusRes.ok) {
       setCorpusOverview(corpusRes.data);
       setCorpusOverviewUpdatedAt(corpusRes.ts || new Date().toISOString());
+    }
+    if (ovRes.ok) {
+      setSystemOverview(ovRes.data);
     }
     setFocusIdx((prev) => {
       const len = inboxRes.data.ready.length;
@@ -340,18 +347,22 @@ export function EvolutionPage(props: {
   };
 
   const pullAnalysisBatch = async (
-    groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill",
+    groupKind: AnalysisGroupKindDto,
     batchSize: number,
   ): Promise<void> => {
     setBusyId(`pull:${groupKind}`);
     setError(null);
     const isCorpusGroup = groupKind === "corpus_triage" || groupKind === "corpus_distill";
-    const res = await superfishApi.pullAnalysisBatch({
+    const payload = {
       groupKind,
       batchSize,
       autoRun: true,
       ...(isCorpusGroup ? { order: corpusOrder, includeSubagents } : {}),
-    });
+    };
+    const res =
+      groupKind === "memory_consolidate"
+        ? await superfishApi.runAnalysisBatch(payload)
+        : await superfishApi.pullAnalysisBatch(payload);
     setBusyId(null);
     if (!res.ok) {
       setError({ code: res.code, message: res.message });
@@ -776,6 +787,9 @@ export function EvolutionPage(props: {
                     <Badge tone="accent">{MEMORY_KIND_LONG_ZH[p.kind] ?? "新经验"}</Badge>
                     <Badge tone={p.coldStart ? "warn" : "ok"}>{p.storyCard.safetyBadge}</Badge>
                     {p.editCount > 0 && <Badge tone="neutral">已修订 {p.editCount} 次</Badge>}
+                    {p.supersedesEntryId && (
+                      <Badge tone="warn">将取代旧记忆</Badge>
+                    )}
                   </div>
                   <button
                     type="button"
@@ -798,6 +812,34 @@ export function EvolutionPage(props: {
                     <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>{p.storyCard.evidenceBasis}</div>
                   )}
                 </div>
+
+                {((p.tags && p.tags.length > 0) || p.supersedesEntryId) && (
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    {p.supersedesEntryId && (
+                      <button
+                        type="button"
+                        className="sf-btn"
+                        style={{
+                          padding: "2px 8px",
+                          fontSize: 11.5,
+                          background: "var(--sf-warn-soft)",
+                          borderColor: "var(--sf-warn-border)",
+                          color: "var(--sf-warn)",
+                        }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          props.onInspectProvenance("memory", p.supersedesEntryId!);
+                        }}
+                        title={`点击溯源被取代的旧记忆 ${p.supersedesEntryId}`}
+                      >
+                        将取代旧记忆 {p.supersedesEntryId.slice(0, 14)}
+                      </button>
+                    )}
+                    {(p.tags ?? []).map((tag) => (
+                      <Badge key={tag} tone="neutral">#{tag}</Badge>
+                    ))}
+                  </div>
+                )}
 
                 {p.storyCard.coldStartNote && (
                   <div
@@ -1073,6 +1115,92 @@ export function EvolutionPage(props: {
                   </div>
                 </div>
               </div>
+
+              {/* 4th Analysis Group: Memory Consolidation & Function Polishing */}
+              {(() => {
+                const latestConsolidate =
+                  (analysis.recentBatches ?? []).find((b) => b.groupKind === "memory_consolidate") ?? null;
+                const cTotal = latestConsolidate ? Math.max(0, latestConsolidate.itemCount) : 0;
+                const cProcessed = latestConsolidate
+                  ? Math.min(cTotal > 0 ? cTotal : latestConsolidate.processedCount, Math.max(0, latestConsolidate.processedCount))
+                  : 0;
+                const cPct =
+                  cTotal > 0
+                    ? Math.min(100, Math.round((cProcessed / cTotal) * 100))
+                    : latestConsolidate?.status === "done"
+                      ? 100
+                      : 0;
+                const cPhaseMeta = latestConsolidate
+                  ? ANALYSIS_PHASE_META[latestConsolidate.phase]
+                    ?? ANALYSIS_PHASE_META[latestConsolidate.status]
+                    ?? { label: latestConsolidate.status, tone: "neutral" as const }
+                  : null;
+                const activeMemoryCount = systemOverview?.counts.memories ?? 0;
+                const activeFunctionCount = systemOverview?.counts.functions ?? 0;
+                return (
+                  <div
+                    style={{
+                      gridColumn: "1 / -1",
+                      padding: 12,
+                      borderRadius: 9,
+                      background: "var(--sf-surface-subtle)",
+                      border: `1px solid ${latestConsolidate?.status === "running" ? "var(--sf-accent-border)" : "var(--sf-border)"}`,
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <strong style={{ fontSize: 13.5 }}>{ANALYSIS_GROUP_ZH.memory_consolidate}</strong>
+                        <Badge tone="accent">
+                          活跃记忆 {activeMemoryCount} 条 · 职能 {activeFunctionCount} 项
+                        </Badge>
+                        {cPhaseMeta && <Badge tone={cPhaseMeta.tone}>最近批次：{cPhaseMeta.label}</Badge>}
+                      </div>
+                      <button
+                        type="button"
+                        className="sf-btn sf-btn-primary"
+                        disabled={busyId === "pull:memory_consolidate" || latestConsolidate?.status === "running"}
+                        onClick={() => void pullAnalysisBatch("memory_consolidate", 20)}
+                      >
+                        {busyId === "pull:memory_consolidate"
+                          ? "启动中…"
+                          : latestConsolidate?.status === "running"
+                            ? "整理打磨运行中…"
+                            : "运行记忆整理与职能打磨"}
+                      </button>
+                    </div>
+
+                    <div style={{ fontSize: 12, color: "var(--sf-ink-2)", lineHeight: 1.5 }}>
+                      离线整理零散记忆（去重归并、标注取代关系与主题标签），并自动为需要迭代的职能起草修订草案或提炼提案，全部产出均需您审核拍板后生效。
+                    </div>
+
+                    {latestConsolidate && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                        <LinearProgressBar
+                          percent={cPct}
+                          height={6}
+                          tone={
+                            latestConsolidate.status === "done"
+                              ? "ok"
+                              : latestConsolidate.status === "failed"
+                                ? "danger"
+                                : "accent"
+                          }
+                        />
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+                          <span>
+                            进度 {cProcessed} / {cTotal}（{cPct}%）· 产出候选提案 {latestConsolidate.proposalsCreated} 条
+                            {latestConsolidate.currentLabel ? ` · ${latestConsolidate.currentLabel}` : ""}
+                          </span>
+                          <span className="sf-mono">{formatIso(latestConsolidate.updatedAt, "datetime").slice(5)}</span>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
             </div>
           )}
 
@@ -1099,7 +1227,12 @@ export function EvolutionPage(props: {
                   const phaseMeta = ANALYSIS_PHASE_META[b.phase] ?? ANALYSIS_PHASE_META[b.status] ?? { label: b.status, tone: "neutral" as const };
                   const isRunning = b.status === "running";
                   const isFailed = b.status === "failed";
-                  const retrySize = b.groupKind === "vault_analysis" ? 10 : b.groupKind === "corpus_triage" ? 50 : 20;
+                  const retrySize =
+                    b.groupKind === "vault_analysis"
+                      ? 10
+                      : b.groupKind === "corpus_triage"
+                        ? 50
+                        : 20;
                   return (
                     <div
                       key={b.batchId}
@@ -1233,6 +1366,12 @@ export function EvolutionPage(props: {
                           <Badge tone="neutral">{MEMORY_KIND_LONG_ZH[b.kind] ?? b.kind}</Badge>
                           {isSnoozed && <Badge tone="neutral">已暂缓</Badge>}
                           {!isSnoozed && b.preflight?.rateLimited && <Badge tone="warn">同领域限流排队中</Badge>}
+                          {b.supersedesEntryId && (
+                            <Badge tone="warn">将取代旧记忆 {b.supersedesEntryId.slice(0, 12)}</Badge>
+                          )}
+                          {(b.tags ?? []).slice(0, 4).map((tag) => (
+                            <Badge key={tag} tone="neutral">#{tag}</Badge>
+                          ))}
                         </div>
                         <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
                           {b.preflight?.blockingReason ?? b.storyCard.safetyBadge}

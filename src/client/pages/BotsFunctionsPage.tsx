@@ -40,6 +40,7 @@ import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
 import { useRequestGuard } from "../hooks/useRequestGuard.ts";
 import { formatIso } from "../utils/format.ts";
 import { createEnterHandler } from "../utils/keyboard.ts";
+import { FunctionDraftEditor } from "./bots/FunctionDraftEditor.tsx";
 
 type SubView = "bots" | "functions" | "delegation";
 
@@ -83,7 +84,10 @@ function resolveMemoryOriginLabel(
   return "BOT 共享经验";
 }
 
-export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => void }): ReactNode {
+export function BotsFunctionsPage(props: {
+  readonly onInspectProvenance?: (kind: string, id: string) => void;
+  readonly onOverviewChanged?: () => void;
+}): ReactNode {
   const [subView, setSubView] = useState<SubView>("bots");
   const [bots, setBots] = useState<readonly BotDetailDto[]>([]);
   const [functions, setFunctions] = useState<readonly FunctionBriefDto[]>([]);
@@ -1348,6 +1352,21 @@ export function BotsFunctionsPage(props: { readonly onOverviewChanged?: () => vo
                 </section>
 
                 {/* Structured Executable Steps */}
+                <FunctionDraftEditor
+                  fnDetail={fnDetail}
+                  allFunctions={functions}
+                  onError={setError}
+                  onNotice={setNotice}
+                  onInspectProvenance={props.onInspectProvenance}
+                  onReload={async (focusFnId) => {
+                    await loadAll();
+                    const targetId = focusFnId || fnDetail.functionId;
+                    setSelectedFnId(targetId);
+                    await loadFnDetail(targetId);
+                    props.onOverviewChanged?.();
+                  }}
+                />
+
                 {fnDetail.steps.length > 0 && (
                   <section className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                     <strong style={{ fontSize: 14 }}>标准执行步骤与验收口径 ({fnDetail.steps.length})</strong>

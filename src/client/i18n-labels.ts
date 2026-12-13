@@ -90,6 +90,45 @@ export const FUNCTION_STATUS_ZH: Readonly<Record<string, string>> = {
   retired: FUNCTION_STATUS_META.retired!.label,
 };
 
+export const FUNCTION_REVISION_STATUS_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "danger" | "accent" | "neutral" }>
+> = {
+  draft: { label: "草稿", tone: "neutral" },
+  proposed: { label: "待审阅", tone: "warn" },
+  admitted: { label: "已准入", tone: "accent" },
+  published: { label: "已上线", tone: "ok" },
+  superseded: { label: "已被取代", tone: "neutral" },
+  rolled_back: { label: "已回滚", tone: "warn" },
+  rejected: { label: "已退回", tone: "danger" },
+  withdrawn: { label: "已撤回", tone: "neutral" },
+};
+
+export const FUNCTION_PROPOSAL_KIND_ZH: Readonly<Record<string, string>> = {
+  improve: "改进",
+  deprecate: "废弃",
+  merge: "合并",
+  create: "新建",
+};
+
+export const MEMORY_LINK_REL_ZH: Readonly<Record<string, string>> = {
+  related: "相关关联",
+  supersedes: "版本取代",
+  derived_from: "派生来源",
+  contradicts: "观点冲突",
+  part_of: "从属组成",
+  caused_by: "因果归因",
+  same_scope: "同域共现",
+  semantic: "语义相似",
+  provenance: "血缘溯源",
+};
+
+export const BRAIN_DEPTH_OPTIONS = [
+  { value: "1", label: "1 跳", hint: "核心与直接相邻节点" },
+  { value: "2", label: "2 跳", hint: "扩展至二级关联脉络" },
+  { value: "3", label: "3 跳", hint: "展开三级知识网络" },
+  { value: "all", label: "全图", hint: "展示全部已加载节点" },
+] as const;
+
 export const CASE_KIND_ZH: Readonly<Record<string, string>> = {
   golden: "正例",
   negative: "反例",
@@ -365,6 +404,8 @@ export const AI_TASK_KIND_ZH: Readonly<Record<string, string>> = {
   function_candidate: "职能候选发现",
   judge: "历史复盘评审",
   preflight: "提案冲突预检",
+  function_draft: "职能修订起草",
+  memory_consolidate: "记忆整理与职能打磨",
 };
 
 export const AI_TASK_STATUS_META: Readonly<
@@ -501,12 +542,27 @@ export function labelParkReason(reason: string | null | undefined): string {
 
 export function labelProvenanceRel(rel: string): string {
   if (!rel) return "关联";
+  if (rel in MEMORY_LINK_REL_ZH) return MEMORY_LINK_REL_ZH[rel]!;
   if (rel in PROVENANCE_REL_ZH) return PROVENANCE_REL_ZH[rel]!;
   if (rel.startsWith("event:")) {
     const ev = rel.slice("event:".length);
     return `账本事件 · ${labelCapability(ev)}`;
   }
   return rel;
+}
+
+export function labelGraphEdgeRel(rel: string): string {
+  if (!rel) return "关联";
+  if (rel in MEMORY_LINK_REL_ZH) return MEMORY_LINK_REL_ZH[rel]!;
+  const graphExtra: Readonly<Record<string, string>> = {
+    vault_link: "知识双链",
+    function_memory: "职能记忆联动",
+    function_relation: "职能协同弱边",
+    shared_bot: "共挂同 BOT",
+    shared_scope: "同域弱关联",
+  };
+  if (rel in graphExtra) return graphExtra[rel]!;
+  return labelProvenanceRel(rel);
 }
 
 export function labelAuditReason(reason: string): string {

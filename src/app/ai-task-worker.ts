@@ -12,12 +12,14 @@
  * to plug in cleanly with zero changes to the 3-stage lock-free core.
  * Strictly display-only stream weights are never consulted by this worker.
  */
+import type { FunctionProposalKind, FunctionStepDraft } from "../domain/bots-functions.ts";
 import { parseJudgeVerdict, type JudgeVerdict } from "../domain/decision-evolution.ts";
 import type { EngineForWorker } from "../domain/engine.ts";
 import type { Effect } from "../domain/types.ts";
 import type { EffectsOutbox } from "./effects-outbox.ts";
 import {
   createCombinedAbortSignal,
+  extractJsonObject,
   resolveLlmRoute,
   splitProviderModelRef,
   streamLlmText,
@@ -100,6 +102,277 @@ const TASTE_DISTILL_SYSTEM_PROMPT =
   "scopeId 请沿用原提案领域或使用简洁中文领域名（如「通用经验」「AI漫剧」「软件研发」「内容运营」「个人偏好」），严禁随意输出英文 general。" +
   "仅输出严格 JSON（不加额外说明）：" +
   '{"action":"NONE"|"NEW","kind":"preference","scopeId":"通用经验","title":"...","body":"...","rationale":"..."}';
+
+const FUNCTION_DRAFT_SYSTEM_PROMPT =
+  "你是 SuperFish 职能修订起草助手。请结合给定职能的当前版本正文、步骤、边界（covers / doesNotCover）、修订动机（whyChange）以及相关活跃记忆，起草一份高质量的职能修订草案（仅进入 proposed 待审态，绝不宣称已发布）。" +
+  "必须输出非空 prediction 对象（包含预期改善效果与可观测指标）。" +
+  "必须仅输出严格 JSON（不要输出解释性文字）：" +
+  '{"body":"修订后的完整职能正文（Markdown）","covers":["覆盖范围1"],"doesNotCover":["明确排除边界1"],"steps":[{"title":"步骤标题","instruction":"具体执行说明","acceptance":"验收标准","evidenceRequired":true}],"whyChange":"本次修订原因","rootCause":"问题根因分析","prediction":{"expectedImpact":"预期收益说明","metrics":["可观测指标1"]}}';
+
+interface ParsedFunctionDraft {
+  readonly body: string;
+  readonly covers?: readonly string[];
+  readonly doesNotCover?: readonly string[];
+  readonly steps?: readonly FunctionStepDraft[];
+  readonly whyChange: string;
+  readonly rootCause: string;
+  readonly prediction: Record<string, unknown>;
+}
+
+function hasNonEmptyPredictionValue(obj: unknown): obj is Record<string, unknown> {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+  const rec = obj as Record<string, unknown>;
+  return Object.values(rec).some((v) => {
+    if (v === null || v === undefined) return false;
+    if (typeof v === "string") return v.trim().length > 0;
+    if (Array.isArray(v)) return v.length > 0;
+    if (typeof v === "object") return Object.keys(v as Record<string, unknown>).length > 0;
+    return true;
+  });
+}
+
+function parseFunctionDraftOutput(rawText: string):
+  | { readonly ok: true; readonly data: ParsedFunctionDraft }
+  | { readonly ok: false; readonly parkReason: string; readonly reason: string } {
+  const obj = extractJsonObject(rawText);
+  if (!obj) {
+    return {
+      ok: false,
+      parkReason: "invalid_function_draft_output",
+      reason: "模型输出无法解析为合法 JSON 对象",
+    };
+  }
+  const body = typeof obj.body === "string" ? obj.body.trim() : "";
+  if (body.length < 8) {
+    return {
+      ok: false,
+      parkReason: "invalid_function_draft_output",
+      reason: "function_draft 缺少有效的 body 正文（至少 8 字符）",
+    };
+  }
+  const rawPrediction = obj.prediction ?? obj.predictionJson;
+  if (!hasNonEmptyPredictionValue(rawPrediction)) {
+    return {
+      ok: false,
+      parkReason: "invalid_function_draft_output",
+      reason: "function_draft 必须包含非空 prediction 对象（禁止空预测提交审核）",
+    };
+  }
+
+  const covers = Array.isArray(obj.covers)
+    ? obj.covers.map((c) => String(c).trim()).filter(Boolean)
+    : undefined;
+  const doesNotCover = Array.isArray(obj.doesNotCover)
+    ? obj.doesNotCover.map((c) => String(c).trim()).filter(Boolean)
+    : undefined;
+
+  let steps: FunctionStepDraft[] | undefined;
+  if (Array.isArray(obj.steps)) {
+    const parsedSteps: FunctionStepDraft[] = [];
+    for (let i = 0; i < obj.steps.length; i += 1) {
+      const item = obj.steps[i];
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const title = typeof rec.title === "string" ? rec.title.trim() : "";
+      const instruction = typeof rec.instruction === "string" ? rec.instruction.trim() : "";
+      if (!title && !instruction) continue;
+      parsedSteps.push({
+        ordinal:
+          typeof rec.ordinal === "number" && Number.isFinite(rec.ordinal)
+            ? Math.floor(rec.ordinal)
+            : i + 1,
+        title: (title || `步骤 ${i + 1}`).slice(0, 160),
+        instruction: (instruction || title).slice(0, 2000),
+        acceptance:
+          typeof rec.acceptance === "string" && rec.acceptance.trim().length > 0
+            ? rec.acceptance.trim().slice(0, 500)
+            : "步骤完成并留存可核查产物证据",
+        evidenceRequired: rec.evidenceRequired !== false,
+      });
+    }
+    if (parsedSteps.length > 0) steps = parsedSteps;
+  }
+
+  const whyChange = typeof obj.whyChange === "string" ? obj.whyChange.trim().slice(0, 1000) : "";
+  const rootCause = typeof obj.rootCause === "string" ? obj.rootCause.trim().slice(0, 1000) : "";
+
+  return {
+    ok: true,
+    data: {
+      body: body.slice(0, 16_000),
+      ...(covers ? { covers } : {}),
+      ...(doesNotCover ? { doesNotCover } : {}),
+      ...(steps ? { steps } : {}),
+      whyChange,
+      rootCause,
+      prediction: rawPrediction,
+    },
+  };
+}
+
+function createFunctionDraftTaskHandler(): AiTaskHandler<ParsedFunctionDraft> {
+  return {
+    kind: "function_draft",
+    preferredModelKinds: () => ["function_draft", "distill", "review", "default"],
+    buildPrompt(task, engine) {
+      const functionId =
+        typeof task.payload.functionId === "string" && task.payload.functionId.trim().length > 0
+          ? task.payload.functionId.trim()
+          : "";
+      const whyChange = typeof task.payload.whyChange === "string" ? task.payload.whyChange.trim() : "";
+      const proposalKind =
+        typeof task.payload.proposalKind === "string" && task.payload.proposalKind.trim().length > 0
+          ? task.payload.proposalKind.trim()
+          : "improve";
+      const explicitMemIds = Array.isArray(task.payload.memEntryIds)
+        ? task.payload.memEntryIds.map((m) => String(m).trim()).filter(Boolean)
+        : [];
+
+      // Stage 1 sync read: load current function detail + top-12 active memories
+      const fnRes = functionId ? engine.getFunctionDetail(functionId) : null;
+      const fn = fnRes && fnRes.ok ? fnRes.data : null;
+      const memRes = engine.listMemories({ limit: 12 });
+      const allMems = memRes.ok ? memRes.data : [];
+      const memDigest = allMems.slice(0, 12).map((m) => ({
+        entryId: m.entryId,
+        kind: m.kind,
+        scope: `${m.scopeKind}:${m.scopeId}`,
+        title: m.title,
+        excerpt: (m.body ?? "").replace(/\s+/g, " ").trim().slice(0, 220),
+        priority: explicitMemIds.includes(m.entryId) ? "referenced" : "context",
+      }));
+
+      const fnSection = fn
+        ? JSON.stringify(
+            {
+              functionId: fn.functionId,
+              slug: fn.slug,
+              name: fn.name,
+              summary: fn.summary,
+              level: fn.level,
+              status: fn.status,
+              revision: fn.revision,
+              covers: fn.covers,
+              doesNotCover: fn.doesNotCover,
+              body: fn.body.slice(0, 4000),
+              steps: fn.steps.map((s) => ({
+                ordinal: s.ordinal,
+                title: s.title,
+                instruction: s.instruction,
+                acceptance: s.acceptance,
+                evidenceRequired: s.evidenceRequired,
+              })),
+            },
+            null,
+            2,
+          )
+        : `未找到现有职能详情（functionId=${functionId || "unknown"}）`;
+
+      return {
+        system: FUNCTION_DRAFT_SYSTEM_PROMPT,
+        prompt: [
+          `任务类型: function_draft（提案类型: ${proposalKind}）`,
+          `目标职能 ID: ${functionId || "未指定"}`,
+          whyChange ? `修订动机 / 人类要求: ${whyChange}` : "",
+          explicitMemIds.length > 0 ? `重点参考记忆 ID: ${explicitMemIds.join(", ")}` : "",
+          `--- 当前职能详情 ---\n${fnSection}`,
+          `--- 相关活跃记忆（Top-12） ---\n${JSON.stringify(memDigest, null, 2)}`,
+          "请输出严格 JSON 格式的修订草案（body, covers, doesNotCover, steps, whyChange, rootCause, prediction）。",
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
+        maxTokens: 4096,
+      };
+    },
+    parseAndValidate(rawText) {
+      return parseFunctionDraftOutput(rawText);
+    },
+    commitResult(engine, task, parsed, route) {
+      const functionId =
+        typeof task.payload.functionId === "string" && task.payload.functionId.trim().length > 0
+          ? task.payload.functionId.trim()
+          : "";
+      if (!functionId) {
+        return {
+          ok: false,
+          parkReason: "missing_function_id",
+          parkMeta: { message: "function_draft 任务缺少有效 payload.functionId" },
+        };
+      }
+      const memEntryIds = Array.isArray(task.payload.memEntryIds)
+        ? task.payload.memEntryIds.map((m) => String(m).trim()).filter(Boolean)
+        : [];
+      const firstMemId = memEntryIds[0] ?? null;
+      const rawProposalKind =
+        typeof task.payload.proposalKind === "string" ? task.payload.proposalKind.trim().toLowerCase() : "improve";
+      const proposalKind: FunctionProposalKind = (["create", "improve", "deprecate", "merge"].includes(
+        rawProposalKind,
+      )
+        ? rawProposalKind
+        : "improve") as FunctionProposalKind;
+      const mergeSourceIds =
+        proposalKind === "merge" && Array.isArray(task.payload.mergeSourceIds)
+          ? task.payload.mergeSourceIds.map((id) => String(id).trim()).filter(Boolean)
+          : undefined;
+      const mergeStrategy = proposalKind === "merge" ? ("deep_copy" as const) : undefined;
+      const payloadWhy = typeof task.payload.whyChange === "string" ? task.payload.whyChange.trim() : "";
+
+      // Stage 3 sync short tx: create draft -> submit to `proposed` (NEVER auto-publish!)
+      const draftRes = engine.createFunctionRevisionDraft(
+        functionId,
+        {
+          body: parsed.body,
+          steps: parsed.steps,
+          covers: parsed.covers,
+          doesNotCover: parsed.doesNotCover,
+          whyChange: parsed.whyChange || payloadWhy || "由 AI 起草职能修订提案",
+          rootCause: parsed.rootCause,
+          predictionJson: parsed.prediction,
+          memEntryId: firstMemId,
+          memEntryIds: memEntryIds.length > 0 ? memEntryIds : undefined,
+          proposalKind,
+          mergeSourceIds,
+          mergeStrategy,
+        },
+        "ai-task-worker",
+      );
+      if (!draftRes.ok) {
+        return {
+          ok: false,
+          parkReason: "function_draft_create_failed",
+          parkMeta: { code: draftRes.code, message: draftRes.message, functionId },
+        };
+      }
+
+      const revisionId = draftRes.data.revisionId;
+      const submitRes = engine.submitFunctionRevisionProposal(revisionId, "ai-task-worker");
+      if (!submitRes.ok) {
+        return {
+          ok: false,
+          parkReason: "function_draft_submit_failed",
+          parkMeta: { code: submitRes.code, message: submitRes.message, functionId, revisionId },
+        };
+      }
+
+      engine.completeAiTask(task.taskId, task.estimateUnits, {
+        action: "FUNCTION_DRAFT_PROPOSED",
+        provider: route.provider,
+        model: route.model,
+        functionId,
+        revisionId: submitRes.data.revisionId,
+        revision: submitRes.data.revision,
+        status: submitRes.data.status,
+      });
+
+      return {
+        ok: true,
+        action: "FUNCTION_DRAFT_PROPOSED",
+        proposalId: submitRes.data.revisionId,
+        effects: [...draftRes.effects, ...submitRes.effects],
+      };
+    },
+  };
+}
 
 function commitJudgeVerdict(
   engine: EngineForWorker,
@@ -233,8 +506,9 @@ export class AiTaskWorker {
         ? deps.streamTimeoutMs
         : DEFAULT_STREAM_TIMEOUT_MS;
 
-    // Built-in strategy handlers (Phase C `function_draft` plugs in via `registerHandler` or `deps.handlers`)
+    // Built-in strategy handlers (`taste_distill` + Phase C `function_draft`)
     this.registerHandler(createJudgeTaskHandler({ kind: "taste_distill", isTasteDistill: true }));
+    this.registerHandler(createFunctionDraftTaskHandler());
     if (deps.handlers) {
       for (const h of deps.handlers) {
         this.registerHandler(h);

@@ -6,8 +6,7 @@
  *  - Strictly rejects `.` / `..` / `%2e` / `%2f` / `%5c` / `\` / null bytes BEFORE route dispatch.
  *  - Default-deny owner gate on ALL non-GET write endpoints, with an explicit minimal whitelist:
  *      * Token / HMAC-authenticated ingest: `POST /corpus/ingest`, `POST /corpus/im-webhook/:ch`
- *      * Read-only POST computations: `POST /delegation/plan`, `POST /inject/preview`,
- *        `POST /push/evaluate`, `POST /policies/evaluate`
+ *      * Strictly zero-DB-write read-only POST computations: `POST /delegation/plan`
  *  - When DSH supplies an authenticated `peer`, non-owner principals are also denied on all GETs except `/health`.
  *  - Unified JSON envelope `{ ok, data, error, meta: { ts, durationMs } }` + `cache-control: no-store`.
  *  - Accepts ONLY `EngineForPanel` (compile-time narrowed port).
@@ -52,11 +51,11 @@ export {
   type WebServerPeerLike,
 };
 
+// Strictly zero-side-effect read-only POST routes only.
+// `/policies/evaluate` (may write `sf_audit`), `/inject/preview`, and `/push/evaluate`
+// (writes `mem_push_log`) are deliberately EXCLUDED and enforced by the owner gate.
 const READONLY_POST_PATHS: ReadonlySet<string> = new Set([
   "/delegation/plan",
-  "/inject/preview",
-  "/push/evaluate",
-  "/policies/evaluate",
 ]);
 
 type DomainRouteHandler = (rctx: RouteContext) => Promise<boolean>;

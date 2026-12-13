@@ -55,6 +55,19 @@ function resolveMigrationsDir(kind: DbKind): string {
   throw new Error(`Migrations directory not found for db=${kind}. Searched: ${candidates.join(", ")}`);
 }
 
+function hasDisableForeignKeysDirective(sql: string): boolean {
+  const lines = sql.split("\n");
+  for (let i = 0; i < Math.min(lines.length, 10); i += 1) {
+    const trimmed = (lines[i] ?? "").trim();
+    if (trimmed.length === 0) continue;
+    if (/^--\s*@disable-foreign-keys\b/i.test(trimmed)) {
+      return true;
+    }
+    if (!trimmed.startsWith("--")) break;
+  }
+  return false;
+}
+
 export function loadMigrations(kind: DbKind): MigrationFile[] {
   const dir = resolveMigrationsDir(kind);
   const files = readdirSync(dir)
@@ -145,7 +158,7 @@ export function ensureMigrations(db: SqlDatabase, kind: DbKind): {
       }
       continue;
     }
-    inImmediateTx(db, () => {
+    const applyInTx = (): void => {
       db.exec(mig.sql);
       db.prepare(
         `INSERT INTO ${table} (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)`,
@@ -153,7 +166,32 @@ export function ensureMigrations(db: SqlDatabase, kind: DbKind): {
       if (mig.version > readPragmaInt(db, "user_version")) {
         db.exec(`PRAGMA user_version = ${String(mig.version)}`);
       }
-    });
+    };
+
+    if (hasDisableForeignKeysDirective(mig.sql)) {
+      // PRAGMA foreign_keys MUST be toggled outside any transaction; restore & verify immediately after.
+      db.exec("PRAGMA foreign_keys = OFF;");
+      const fkRow = db.prepare("PRAGMA foreign_keys").get() as Record<string, unknown> | undefined;
+      const fkState = fkRow ? Number(Object.values(fkRow)[0] ?? -1) : -1;
+      if (fkState !== 0) {
+        throw new Error(
+          `MIGRATION_FK_DISABLE_FAILED: PRAGMA foreign_keys remained ${String(fkState)} before ${kind} v${mig.version} (${mig.name}); ensureMigrations must not run inside an outer transaction`,
+        );
+      }
+      try {
+        inImmediateTx(db, applyInTx);
+      } finally {
+        db.exec("PRAGMA foreign_keys = ON;");
+      }
+      const fkViolations = db.prepare("PRAGMA foreign_key_check").all();
+      if (fkViolations.length > 0) {
+        throw new Error(
+          `Foreign key check failed after ${kind} v${mig.version} (${mig.name}): ${fkViolations.length} violation(s), sample=${JSON.stringify(fkViolations.slice(0, 5))}`,
+        );
+      }
+    } else {
+      inImmediateTx(db, applyInTx);
+    }
     existing.set(mig.version, { name: mig.name, checksum: mig.checksum });
     applied += 1;
   }

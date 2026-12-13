@@ -25,8 +25,9 @@ import { MissingVaultDocsPanel } from "../components/managed-storage/MissingVaul
 import { useRequestGuard } from "../hooks/useRequestGuard.ts";
 import { MEMORY_KIND_LONG_ZH, MEMORY_KIND_ZH } from "../i18n-labels.ts";
 import { formatIso } from "../utils/format.ts";
+import { DualBrainGraphTab } from "./memory/graph/DualBrainGraphTab.tsx";
 
-type SubTab = "memories" | "vault" | "ingest" | "broken_links";
+type SubTab = "memories" | "vault" | "graph" | "ingest" | "broken_links";
 
 /** Reserved extension points for future native collaborative writing & task dispatch. */
 export interface VaultExtensionSlots {
@@ -467,6 +468,9 @@ export function MemoryVaultPage(props: {
           <button type="button" role="tab" className="sf-tab" aria-selected={subTab === "memories"} onClick={() => setSubTab("memories")}>
             记忆条目 ({memories.length})
           </button>
+          <button type="button" role="tab" className="sf-tab" aria-selected={subTab === "graph"} onClick={() => setSubTab("graph")}>
+            双脑图谱
+          </button>
           <button type="button" role="tab" className="sf-tab" aria-selected={subTab === "ingest"} onClick={() => setSubTab("ingest")}>
             批量录入 ({batches.length})
           </button>
@@ -818,6 +822,16 @@ export function MemoryVaultPage(props: {
             ))}
           </div>
         </div>
+      )}
+
+      {/* ── SubTab 2.5: Dual-Brain Configurable Depth Knowledge Graph ───────── */}
+      {subTab === "graph" && (
+        <DualBrainGraphTab
+          onOpenProvenance={props.onInspectProvenance}
+          onError={setError}
+          onNotice={setNotice}
+          onOverviewChanged={props.onOverviewChanged}
+        />
       )}
 
       {/* ── SubTab 3: AI Batch Ingestion & Rollback ───────────────────────── */}

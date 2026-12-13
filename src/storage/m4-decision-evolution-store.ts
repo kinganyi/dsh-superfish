@@ -28,6 +28,7 @@ import {
   type PendingApprovalCardView,
   type PreflightCheckSummary,
   type ReplayCaseInput,
+  type VaultCategoryVocabularyItem,
 } from "../domain/decision-evolution.ts";
 import { contentHash } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
@@ -60,7 +61,9 @@ export interface AnalysisProposalInput {
   readonly kind: "rule" | "lesson" | "procedure" | "preference";
   readonly title: string;
   readonly body: string;
+  readonly tags?: readonly string[];
   readonly sourceRefs?: readonly unknown[];
+  readonly supersedesEntryId?: string | null;
 }
 
 export type M4AnalysisBatchProgressPatch = Omit<AnalysisBatchProgressPatch, "proposals"> & {
@@ -305,6 +308,8 @@ export class M4DecisionEvolutionStore {
       editCount,
       adoptedEditId,
       publishedEntryId: strOrNull(r.published_entry_id),
+      tags: parseJsonSafe<string[]>(r.tags_json, []),
+      supersedesEntryId: strOrNull(r.supersedes_entry_id),
       proposedBy: String(r.proposed_by),
       proposedAt: String(r.proposed_at),
       decidedBy: strOrNull(r.decided_by),
@@ -321,18 +326,30 @@ export class M4DecisionEvolutionStore {
     readonly body: string;
     readonly proposedBy: string;
     readonly autoPreflight?: boolean;
+    readonly tags?: readonly string[];
     readonly sourceRefs?: readonly unknown[];
+    readonly supersedesEntryId?: string | null;
   }): DecisionProposalView {
     const proposalId = nextId("admission");
     const now = nowIso();
     const hash = contentHash(input.title, input.body);
     const sourceRefsJson = JSON.stringify(input.sourceRefs ?? []);
+    const tagsJson = JSON.stringify(
+      (input.tags ?? [])
+        .map((t) => String(t).trim())
+        .filter(Boolean),
+    );
+    const supersedesEntryId =
+      typeof input.supersedesEntryId === "string" && input.supersedesEntryId.trim().length > 0
+        ? input.supersedesEntryId.trim()
+        : null;
     this.memoryDb
       .prepare(
         `INSERT INTO mem_admissions
          (proposal_id, scope_id, kind, title, body, content_hash, status, ready_state, gates_json,
-          story_card_json, cold_start_flag, preflight_json, source_refs_json, proposed_by, proposed_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'proposed', 'brewing', '{}', '{}', 0, '{}', ?, ?, ?)`,
+          story_card_json, cold_start_flag, preflight_json, source_refs_json, tags_json, supersedes_entry_id,
+          proposed_by, proposed_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'proposed', 'brewing', '{}', '{}', 0, '{}', ?, ?, ?, ?, ?)`,
       )
       .run(
         proposalId,
@@ -342,6 +359,8 @@ export class M4DecisionEvolutionStore {
         input.body,
         hash,
         sourceRefsJson,
+        tagsJson,
+        supersedesEntryId,
         input.proposedBy,
         now,
       );
@@ -692,8 +711,18 @@ export class M4DecisionEvolutionStore {
 
     // Publish directly into active MemoryDB (`mem_entries`) with dynamically resolved scopeKind
     const scopeId = String(row.scope_id);
-    const scopeKind = this.resolveMemoryScopeKind(scopeId);
+    let scopeKind = this.resolveMemoryScopeKind(scopeId);
     const admissionSourceRefs = parseJsonSafe<unknown[]>(row.source_refs_json, []);
+    const admissionTags = parseJsonSafe<string[]>(row.tags_json, []);
+    const admissionSupersedesId = strOrNull(row.supersedes_entry_id);
+    if (admissionSupersedesId) {
+      const targetRow = this.memoryDb
+        .prepare("SELECT scope_kind, scope_id FROM mem_entries WHERE entry_id = ? LIMIT 1")
+        .get(admissionSupersedesId);
+      if (targetRow && String(targetRow.scope_id) === scopeId) {
+        scopeKind = String(targetRow.scope_kind) as "project" | "role" | "bot" | "session";
+      }
+    }
     const mergedSourceRefs = mergeUniqueSourceRefs(
       [{ kind: "admission", id: params.proposalId }],
       admissionSourceRefs,
@@ -704,7 +733,9 @@ export class M4DecisionEvolutionStore {
       kind: String(row.kind) as "rule" | "lesson" | "procedure" | "preference",
       title: finalTitle,
       body: finalBody,
+      tags: admissionTags,
       sourceRefs: mergedSourceRefs,
+      supersedesEntryId: admissionSupersedesId,
       aiVisible: true,
       createdByKind: "human",
       createdById: params.actorId,
@@ -1260,6 +1291,24 @@ export class M4DecisionEvolutionStore {
     };
   }
 
+  getVaultCategoryVocabulary(limit: number = 30): readonly VaultCategoryVocabularyItem[] {
+    const clamped = Math.max(1, Math.min(200, Math.floor(limit)));
+    return this.controlDb
+      .prepare(
+        `SELECT trim(category) AS category, count(*) AS cnt
+         FROM sf_vault_doc_meta
+         WHERE length(trim(category)) > 0
+         GROUP BY trim(category)
+         ORDER BY cnt DESC, category ASC
+         LIMIT ?`,
+      )
+      .all(clamped)
+      .map((r) => ({
+        category: String(r.category),
+        count: Number(r.cnt ?? 0),
+      }));
+  }
+
   getAnalysisOverview(): AnalysisOverviewView {
     const vaultTotalDocs = Number(this.memoryDb.prepare("SELECT count(*) AS n FROM vault_doc").get()?.n ?? 0);
     const vaultAnalyzedDocs = Number(this.controlDb.prepare("SELECT count(*) AS n FROM sf_vault_doc_meta").get()?.n ?? 0);
@@ -1622,6 +1671,60 @@ export class M4DecisionEvolutionStore {
 
           if (rows.length < pageSize) break;
         }
+      } else if (params.groupKind === "memory_consolidate") {
+        // Memory Consolidation Group: claim active `mem_entries` grouped by `(scope_kind, scope_id, kind)`
+        stage = 1;
+        const limit = Math.max(1, Math.min(80, Math.floor(params.batchSize ?? 25)));
+        const orderDir = params.order === "oldest" ? "ASC" : "DESC";
+
+        const claimedMemKeys = new Set<string>(
+          this.controlDb
+            .prepare(
+              `SELECT item_key FROM sf_analysis_batch_items
+               WHERE item_key LIKE 'mem:%' AND status IN ('claimed', 'done')`,
+            )
+            .all()
+            .map((r) => String(r.item_key)),
+        );
+
+        const memRows = this.memoryDb
+          .prepare(
+            `SELECT entry_id, scope_kind, scope_id, kind, title, body, tags_json,
+                    source_refs_json, decay_class, status, access_count, supersedes_entry_id, updated_at
+             FROM mem_entries
+             WHERE status = 'active'
+             ORDER BY scope_kind ASC, scope_id ASC, kind ASC, updated_at ${orderDir}`,
+          )
+          .all();
+
+        let idx = 0;
+        for (const row of memRows) {
+          idx += 1;
+          const entryId = String(row.entry_id);
+          const itemKey = `mem:${entryId}`;
+          if (claimedMemKeys.has(itemKey)) continue;
+          if (items.length === 0) cursorStart = idx;
+          cursorEnd = idx;
+          const body = String(row.body ?? "");
+          items.push({
+            entryId,
+            scopeKind: String(row.scope_kind),
+            scopeId: String(row.scope_id),
+            kind: String(row.kind),
+            title: String(row.title ?? ""),
+            body,
+            excerpt: body.slice(0, 800),
+            tags: parseJsonSafe<string[]>(row.tags_json, []),
+            sourceRefs: parseJsonSafe<unknown[]>(row.source_refs_json, []),
+            decayClass: String(row.decay_class ?? "slow"),
+            status: String(row.status),
+            accessCount: Number(row.access_count ?? 0),
+            supersedesEntryId: strOrNull(row.supersedes_entry_id),
+            updatedAt: String(row.updated_at ?? ""),
+          });
+          claimedItems.push({ itemKey, segmentId: null, docId: null });
+          if (items.length >= limit) break;
+        }
       } else {
         // Stage 2: Deep Distillation over `high_value` AND `distilled_at IS NULL` triaged segments
         stage = 2;
@@ -1904,7 +2007,9 @@ export class M4DecisionEvolutionStore {
           body: p.body.trim(),
           proposedBy: `analysis:${batchId}`,
           autoPreflight: true,
+          tags: p.tags,
           sourceRefs: p.sourceRefs,
+          supersedesEntryId: p.supersedesEntryId ?? null,
         });
         added += 1;
       } catch {
@@ -2208,6 +2313,11 @@ export class M4DecisionEvolutionStore {
         for (const cs of claimedSegs) {
           stampDistilled.run(now, params.batchId, Number(cs.segment_id));
         }
+        this.controlDb
+          .prepare("UPDATE sf_analysis_batch_items SET status = 'done', updated_at = ? WHERE batch_id = ? AND status = 'claimed'")
+          .run(now, params.batchId);
+      } else if (groupKind === "memory_consolidate") {
+        // Mark claimed memory items as done upon consolidation report so subsequent sweeps advance cleanly
         this.controlDb
           .prepare("UPDATE sf_analysis_batch_items SET status = 'done', updated_at = ? WHERE batch_id = ? AND status = 'claimed'")
           .run(now, params.batchId);

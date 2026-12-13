@@ -40,7 +40,7 @@ import type {
   UpsertSessionInput,
 } from "../domain/storage-port.ts";
 import type { TimelineMeasure } from "../domain/timeline.ts";
-import { mapGoalProposalRow, mapMembershipRow } from "./m1-governance-store.ts";
+import { mapGoalProposalRow, mapMembershipRow, mapRoomMessageRow } from "./m1-shared.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
 import { parseJsonSafe, strOrNull } from "./store-helpers.ts";
 import type { VersionedFileStore } from "./versioned-file-store.ts";
@@ -89,25 +89,7 @@ function mapSessionRow(r: Record<string, unknown>): SessionView {
   };
 }
 
-export function mapRoomMessageRow(r: Record<string, unknown>): RoomMessageView {
-  return {
-    messageId: String(r.message_id),
-    roomId: String(r.room_id),
-    sessionUid: strOrNull(r.session_uid),
-    botId: strOrNull(r.bot_id),
-    botName: strOrNull(r.bot_name),
-    actor: String(r.actor),
-    kind: String(r.kind) as RoomMessageView["kind"],
-    body: String(r.body),
-    refs: parseJsonSafe<string[]>(r.refs_json, []),
-    threadId: strOrNull(r.thread_id),
-    hopCount: Number(r.hop_count ?? 0),
-    mentions: parseJsonSafe<string[]>(r.mentions_json, []),
-    deliveryStatus: (r.delivery_status ? String(r.delivery_status) : "recorded") as RoomMessageDeliveryStatus,
-    deliveryDetail: parseJsonSafe<Record<string, unknown>>(r.delivery_detail_json, {}),
-    createdAt: String(r.created_at),
-  };
-}
+export { mapRoomMessageRow };
 
 interface ProjectBatchContext {
   readonly streamsByProject: Map<string, StreamView[]>;

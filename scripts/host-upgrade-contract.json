@@ -1,7 +1,7 @@
 {
-  "$doc": "SuperFish v2.3 static regex & brace-block host upgrade contract for DSH 0.3.0-alpha.1. Checks service registrations, class/interface/function source patterns, and event literals against DSH source via regex matching (NOT full TypeScript AST type-checking), paired with --self-test mutation verification.",
+  "$doc": "SuperFish v2.5 static regex & brace-block host upgrade contract for DSH 0.3.0-alpha.1. Checks service registrations, class/interface/function source patterns, and event literals against DSH source via regex matching (NOT full TypeScript AST type-checking), paired with --self-test mutation verification.",
   "schema": "dsh-superfish/host-upgrade-contract@3",
-  "asOf": "2026-12-13",
+  "asOf": "2026-12-14",
   "hostChecked": "0.3.0-alpha.1",
   "entries": [
     {
@@ -382,6 +382,100 @@
       "aliases": ["list"],
       "signaturePattern": "\\blist\\s*\\(\\s*\\)\\s*:\\s*Promise<\\s*AgentPreset\\[\\]\\s*>",
       "description": "AgentPresetRegistry.list(): discovers declared presets for role session preset availability probing."
+    },
+    {
+      "id": "sessionController.resolveAgent",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-api-session-controller",
+      "evidenceFile": "packages/api/session-controller/src/index.ts",
+      "container": "SessionController",
+      "member": "resolveAgent",
+      "aliases": ["resolveAgent"],
+      "signaturePattern": "\\bresolveAgent\\s*\\(\\s*sessionId\\s*:\\s*SessionId\\s*\\)\\s*:\\s*Promise<\\s*ApiSessionAgentResult\\s*>",
+      "description": "SessionController.resolveAgent(sessionId): resolves or cold-resumes a session agent for subagent guards & wake checks."
+    },
+    {
+      "id": "sessionController.list",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-api-session-controller",
+      "evidenceFile": "packages/api/session-controller/src/index.ts",
+      "container": "SessionController",
+      "member": "list",
+      "aliases": ["list"],
+      "signaturePattern": "\\blist\\s*\\(\\s*_request\\s*:\\s*SessionListRequest\\s*,\\s*signal\\s*:\\s*AbortSignal\\s*\\)\\s*:\\s*Promise<\\s*SessionListValue\\s*>",
+      "description": "SessionController.list(_request, signal): enumerates visible sessions without resuming agents."
+    },
+    {
+      "id": "systemPrompt.context",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-system-prompt",
+      "evidenceFile": "packages/core/system-prompt/src/index.ts",
+      "container": "SystemPrompt",
+      "member": "context",
+      "aliases": ["context"],
+      "signaturePattern": "\\bcontext\\s*\\(\\s*context\\s*:\\s*PromptContext\\s*\\)\\s*:\\s*\\(\\s*\\)\\s*=>\\s*void\\b",
+      "description": "SystemPrompt.context(context): registers ordered dynamic runtime context snapshots (shared memory & project role)."
+    },
+    {
+      "id": "service.agentDefaultModel",
+      "level": "P0",
+      "kind": "service",
+      "package": "@deepseek-ai/dsh-agent-default-model",
+      "evidenceFile": "packages/core/agent-default-model/src/index.ts",
+      "member": "agentDefaultModel",
+      "aliases": ["agentDefaultModel"],
+      "description": "ctx.agentDefaultModel: deployment default model selection used by AnalysisRunner & AiTaskWorker."
+    },
+    {
+      "id": "agentDefaultModel.currentSelection",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-agent-default-model",
+      "evidenceFile": "packages/core/agent-default-model/src/index.ts",
+      "container": "AgentDefaultModelConfig",
+      "member": "currentSelection",
+      "aliases": ["currentSelection"],
+      "signaturePattern": "\\bcurrentSelection\\s*\\(\\s*\\)\\s*:\\s*ModelSelection\\b",
+      "description": "AgentDefaultModelConfig.currentSelection(): returns detached default provider/model route."
+    },
+    {
+      "id": "tools.register",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-tools",
+      "evidenceFile": "packages/core/tools/src/index.ts",
+      "container": "ToolsService",
+      "member": "register",
+      "aliases": ["register"],
+      "signaturePattern": "\\bregister\\s*\\(\\s*tool\\s*:\\s*ToolDefinition\\s*\\)\\s*:\\s*\\(\\s*\\)\\s*=>\\s*void\\b",
+      "description": "ToolsService.register(tool): registers SuperFish native tools in the calling scope."
+    },
+    {
+      "id": "tools.guard",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-tools",
+      "evidenceFile": "packages/core/tools/src/index.ts",
+      "container": "ToolsService",
+      "member": "guard",
+      "aliases": ["guard"],
+      "signaturePattern": "\\bguard\\s*\\(\\s*guard\\s*:\\s*ToolGuard\\s*\\)\\s*:\\s*\\(\\s*\\)\\s*=>\\s*void\\b",
+      "description": "ToolsService.guard(guard): installs monotonic write-scope enforcement on agent.ctx."
+    },
+    {
+      "id": "agents.get",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-agent",
+      "evidenceFile": "packages/core/agent/src/index.ts",
+      "container": "AgentRegistry",
+      "member": "get",
+      "aliases": ["get"],
+      "signaturePattern": "\\bget\\s*\\(\\s*id\\s*:\\s*SessionId\\s*\\)\\s*:\\s*Agent\\s*\\|\\s*undefined\\b",
+      "description": "AgentRegistry.get(id): looks up a live agent by SessionId."
     }
   ]
 }

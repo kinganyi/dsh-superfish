@@ -707,6 +707,31 @@ export class SqliteStorage implements StoragePort {
   listPublishedFunctionsDetailed() { return this.m2.listPublishedFunctionsDetailed(); }
   createFunction(input: Parameters<M2BotsFunctionsStore["createFunction"]>[0], actorId: string) { return this.m2.createFunction(input, actorId); }
   importFunctionPackage(pkg: Parameters<M2BotsFunctionsStore["importFunctionPackage"]>[0], actorId: string, publishImmediately?: boolean) { return this.m2.importFunctionPackage(pkg, actorId, publishImmediately); }
+  getFunctionRevision(revisionId: string) { return this.m2.getFunctionRevision(revisionId); }
+  findFunctionsReferencingMemory(entryId: string) { return this.m2.findFunctionsReferencingMemory(entryId); }
+  createFunctionRevisionDraft(
+    functionId: string,
+    input: Parameters<M2BotsFunctionsStore["createFunctionRevisionDraft"]>[1],
+    actorId: string,
+  ) {
+    return this.m2.createFunctionRevisionDraft(functionId, input, actorId);
+  }
+  updateFunctionRevisionDraft(
+    revisionId: string,
+    patch: Parameters<M2BotsFunctionsStore["updateFunctionRevisionDraft"]>[1],
+    actorId: string,
+  ) {
+    return this.m2.updateFunctionRevisionDraft(revisionId, patch, actorId);
+  }
+  submitFunctionRevisionProposal(revisionId: string, actorId: string) {
+    return this.m2.submitFunctionRevisionProposal(revisionId, actorId);
+  }
+  publishFunctionRevision(revisionId: string, actorId: string, approvalId?: string | null) {
+    return this.m2.publishFunctionRevision(revisionId, actorId, approvalId);
+  }
+  mergeFunctions(input: Parameters<M2BotsFunctionsStore["mergeFunctions"]>[0]) {
+    return this.m2.mergeFunctions(input);
+  }
   setFunctionStatus(functionId: string, status: Parameters<M2BotsFunctionsStore["setFunctionStatus"]>[1], actorId: string, reason?: string) { return this.m2.setFunctionStatus(functionId, status, actorId, reason); }
   recordFunctionOutcome(functionId: string, success: boolean, note: string, actor: string) { return this.m2.recordFunctionOutcome(functionId, success, note, actor); }
   addFunctionCase(functionId: string, input: Parameters<M2BotsFunctionsStore["addFunctionCase"]>[1], actorId: string) { return this.m2.addFunctionCase(functionId, input, actorId); }
@@ -726,6 +751,11 @@ export class SqliteStorage implements StoragePort {
   ingestVaultBatch(params: Parameters<M3MemoryVaultStore["ingestVaultBatch"]>[0]) { return this.m3.ingestVaultBatch(params); }
   listVaultImportBatches() { return this.m3.listVaultImportBatches(); }
   rollbackVaultImportBatch(batchId: string, reason: string) { return this.m3.rollbackVaultImportBatch(batchId, reason); }
+  listVaultTags(limit?: number) { return this.m3.listVaultTags(limit); }
+  backfillVaultTags() { return this.m3.backfillVaultTags(); }
+  linkMemories(input: Parameters<M3MemoryVaultStore["linkMemories"]>[0]) { return this.m3.linkMemories(input); }
+  buildMemoryLinksBatch(input?: Parameters<M3MemoryVaultStore["buildMemoryLinksBatch"]>[0]) { return this.m3.buildMemoryLinksBatch(input); }
+  getDualBrainGraph(params?: Parameters<M3MemoryVaultStore["getDualBrainGraph"]>[0]) { return this.m3.getDualBrainGraph(params); }
   assembleInjectContext(params: Parameters<M3MemoryVaultStore["assembleInjectContext"]>[0]) { return this.m3.assembleInjectContext(params); }
   evaluatePushCandidates(params: Parameters<M3MemoryVaultStore["evaluatePushCandidates"]>[0]) { return this.m3.evaluatePushCandidates(params); }
 
@@ -748,6 +778,7 @@ export class SqliteStorage implements StoragePort {
   recordUnmountFeedbackSignal(botId: string, functionId: string, actorId: string) { return this.m4.recordUnmountFeedbackSignal(botId, functionId, actorId); }
   listPendingHighRiskApprovals() { return this.m4.listPendingHighRiskApprovals(); }
   decideHighRiskApproval(params: Parameters<M4DecisionEvolutionStore["decideHighRiskApproval"]>[0]) { return this.m4.decideHighRiskApproval(params); }
+  getVaultCategoryVocabulary(limit?: number) { return this.m4.getVaultCategoryVocabulary(limit); }
   getAnalysisOverview() { return this.m4.getAnalysisOverview(); }
   pullNextAnalysisBatch(params: Parameters<M4DecisionEvolutionStore["pullNextAnalysisBatch"]>[0]) { return this.m4.pullNextAnalysisBatch(params); }
   getAnalysisBatchOwner(batchId: string): {

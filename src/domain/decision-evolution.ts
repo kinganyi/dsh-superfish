@@ -68,6 +68,8 @@ export interface DecisionProposalView {
   readonly editCount: number;
   readonly adoptedEditId: string | null;
   readonly publishedEntryId: string | null;
+  readonly tags?: readonly string[];
+  readonly supersedesEntryId?: string | null;
   readonly proposedBy: string;
   readonly proposedAt: string;
   readonly decidedBy: string | null;
@@ -85,7 +87,12 @@ export interface PendingApprovalCardView {
 }
 
 export type AnalysisBatchPhase = "queued" | "running_llm" | "reporting" | "done" | "failed" | "aborted";
-export type AnalysisGroupKind = "vault_analysis" | "corpus_triage" | "corpus_distill";
+export type AnalysisGroupKind = "vault_analysis" | "corpus_triage" | "corpus_distill" | "memory_consolidate";
+
+export interface VaultCategoryVocabularyItem {
+  readonly category: string;
+  readonly count: number;
+}
 
 export interface MarkSessionAnalystResult {
   readonly sessionUid: string;
@@ -142,6 +149,9 @@ export interface AnalysisBatchProgressPatch {
     readonly kind: "rule" | "lesson" | "procedure" | "preference";
     readonly title: string;
     readonly body: string;
+    readonly tags?: readonly string[];
+    readonly sourceRefs?: readonly unknown[];
+    readonly supersedesEntryId?: string | null;
   }>;
 }
 

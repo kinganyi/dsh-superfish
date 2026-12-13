@@ -2,7 +2,7 @@
  * M3 Domain Core — Personal Knowledge Base (Vault), AI Batch Ingestion,
  * KV-Cache-Safe `InjectAssembler`, and `PushEngine`.
  */
-import { parseYamlFrontmatter } from "./frontmatter.ts";
+import { extractFrontmatterTags, parseYamlFrontmatter } from "./frontmatter.ts";
 
 export interface MemoryEntryView {
   readonly entryId: string;
@@ -18,6 +18,7 @@ export interface MemoryEntryView {
   readonly visibility: string;
   readonly aiVisible: boolean;
   readonly status: string;
+  readonly supersedesEntryId?: string | null;
   readonly contentHash: string;
   readonly confidence: number;
   readonly decayClass: string;
@@ -45,6 +46,7 @@ export interface VaultDocSummaryView {
   readonly brokenLinkCount: number;
   readonly category?: string;
   readonly analysisSummary?: string;
+  readonly tags?: readonly string[];
   readonly updatedAt: string;
 }
 
@@ -111,15 +113,30 @@ export interface PushCandidate {
   readonly provenanceId?: string;
 }
 
+export interface ExtractedVaultTag {
+  readonly tag: string;
+  readonly source: "frontmatter" | "inline";
+}
+
 export interface ParsedMarkdownDoc {
   readonly title: string;
   readonly frontmatter: Record<string, unknown>;
   readonly wikilinks: ReadonlyArray<{ readonly lineNo: number; readonly targetRaw: string; readonly targetNorm: string }>;
+  readonly extractedTags: readonly ExtractedVaultTag[];
+}
+
+const PURE_NUMBER_RE = /^\d+$/;
+const HEX_COLOR_RE = /^(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+const INLINE_TAG_RE = /(?:^|[\s,，;；(（[【「『])#([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9_\-/\u4e00-\u9fff]{0,63})/g;
+
+function normalizeVaultTag(raw: string): string {
+  return raw.trim().replace(/^#+/, "").replace(/\/+$/, "").trim();
 }
 
 /**
- * Extracts title, YAML frontmatter (including multiline lists/blocks), and `[[wikilink]]` references
- * with line numbers (skipping fenced code blocks and inline code spans).
+ * Extracts title, YAML frontmatter (including multiline lists/blocks), `[[wikilink]]` references
+ * with line numbers, and deduplicated `frontmatter` + inline `#tag` entries
+ * (skipping fenced code blocks, inline code spans, Markdown headings, URL anchors, pure digits & hex colors).
  */
 export function parseVaultMarkdown(relPath: string, body: string): ParsedMarkdownDoc {
   const parsedFm = parseYamlFrontmatter(body, {
@@ -129,6 +146,22 @@ export function parseVaultMarkdown(relPath: string, body: string): ParsedMarkdow
   const frontmatter = parsedFm.data;
   const contentStartLine = parsedFm.contentStartLine;
   const lines = body.replace(/\r\n/g, "\n").split("\n");
+
+  const extractedTags: ExtractedVaultTag[] = [];
+  const seenTagKeys = new Set<string>();
+  const recordTag = (raw: string, source: "frontmatter" | "inline"): void => {
+    const cleaned = normalizeVaultTag(raw);
+    if (!cleaned || cleaned.length > 64) return;
+    if (PURE_NUMBER_RE.test(cleaned) || HEX_COLOR_RE.test(cleaned)) return;
+    const key = cleaned.toLowerCase();
+    if (seenTagKeys.has(key)) return;
+    seenTagKeys.add(key);
+    extractedTags.push({ tag: cleaned, source });
+  };
+
+  for (const fmTag of extractFrontmatterTags(frontmatter)) {
+    recordTag(fmTag, "frontmatter");
+  }
 
   let headingTitle = "";
   const wikilinks: Array<{ readonly lineNo: number; readonly targetRaw: string; readonly targetNorm: string }> = [];
@@ -151,11 +184,16 @@ export function parseVaultMarkdown(relPath: string, body: string): ParsedMarkdow
     }
     if (inFence) continue;
 
+    // Skip CommonMark 4-space or Tab indented code block lines while preserving nested list items.
+    if (/^(?: {4}|\t)/.test(line) && !/^(?: {4}|\t)+\s*(?:[-*+]\s|\d+[.)]\s)/.test(line)) {
+      continue;
+    }
+
     if (!headingTitle) {
       const h = line.match(/^#\s+(.+)$/);
       if (h) headingTitle = h[1]!.trim();
     }
-    // Strip inline code spans before scanning for wikilinks
+    // Strip inline code spans before scanning for wikilinks and inline tags
     const strippedLine = line.replace(/`+[^`]*`+/g, "");
     const re = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/g;
     let match: RegExpExecArray | null;
@@ -169,6 +207,20 @@ export function parseVaultMarkdown(relPath: string, body: string): ParsedMarkdow
         });
       }
     }
+
+    // Inline Obsidian #tag extraction:
+    // Exclude ATX headings (`# Heading`), URL anchors, Markdown links `](...)`, and `[[wikilink#heading]]`.
+    if (!/^\s*#{1,6}\s/.test(strippedLine)) {
+      const tagScanLine = strippedLine
+        .replace(/\[\[[^\]]+\]\]/g, " ")
+        .replace(/\]\([^)]*\)/g, " ")
+        .replace(/https?:\/\/\S+/gi, " ");
+      INLINE_TAG_RE.lastIndex = 0;
+      let tagMatch: RegExpExecArray | null;
+      while ((tagMatch = INLINE_TAG_RE.exec(tagScanLine)) !== null) {
+        recordTag(tagMatch[1]!, "inline");
+      }
+    }
   }
 
   const fileStem = relPath.split(/[/\\]/).pop()?.replace(/\.md$/i, "") ?? relPath;
@@ -177,7 +229,7 @@ export function parseVaultMarkdown(relPath: string, body: string): ParsedMarkdow
     || headingTitle
     || fileStem;
 
-  return { title, frontmatter, wikilinks };
+  return { title, frontmatter, wikilinks, extractedTags };
 }
 
 /**

@@ -56,10 +56,12 @@ const requiredMigrations = [
   "migrations/control/0003_v23_hardening.sql",
   "migrations/control/0004_v24_project_roles_and_steering.sql",
   "migrations/control/0005_v25_corpus_governance.sql",
+  "migrations/control/0006_v25_memory_consolidate.sql",
   "migrations/memory/0001_v21_memory.sql",
   "migrations/memory/0002_v23_memory_hardening.sql",
   "migrations/memory/0003_v24_memory_sharing.sql",
   "migrations/memory/0004_v25_memory_provenance_vault_loc.sql",
+  "migrations/memory/0005_v25_cognitive_graph.sql",
   "migrations/corpus/0001_v21_corpus.sql",
   "migrations/corpus/0003_v3_corpus_realtime_tiered.sql",
 ];
@@ -86,8 +88,8 @@ check(
   clientText.includes("sidebar.panellist") && /["']superfish["']/.test(clientText),
 );
 check(
-  "client bundle has ZERO node:sqlite / node:fs / node:child_process imports",
-  !/["']node:(sqlite|fs|child_process)["']/.test(clientText),
+  "client bundle has ZERO node:sqlite / fs / child_process / worker_threads / crypto / http imports",
+  !/["']node:(sqlite|fs|child_process|worker_threads|crypto|http)["']/.test(clientText),
   "Node builtin leaked into browser bundle",
 );
 check(

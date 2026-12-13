@@ -119,11 +119,25 @@ export { tokenize, ftsTerms, tokensColumn, buildMatchPlan, passesCoverageFilter 
 export { parseVaultMarkdown, buildKvCacheSafePrompt } from "../domain/vault-push.ts";
 export {
   resolveMemoryScope,
+  AI_REMEMBER_ALLOWED_KINDS,
+  isAiRememberAllowedKind,
+  defaultDecayClassForMemoryKind,
+  type AiRememberAllowedKind,
+  type MemoryDecayClass,
   type InjectContextMode,
   type MemoryScopeKind,
   type ResolveMemoryScopeInput,
   type ResolveMemoryScopeResult,
 } from "../domain/memory-scope.ts";
+export {
+  MEMORY_LINK_RELS,
+  isValidMemoryLinkRel,
+  normalizeBrainGraphDepth,
+  type MemoryLinkRel,
+  type BrainGraphDepth,
+  type DualBrainGraphParams,
+  type DualBrainGraphView,
+} from "../domain/cognitive-graph.ts";
 export {
   installSharedMemoryContext,
   SHARED_MEMORY_CONTEXT_NAME,
@@ -173,6 +187,7 @@ export {
 } from "../domain/project-governance.ts";
 export { buildGovernanceToolDefinitions, type GovernanceToolsDeps } from "./governance-tools.ts";
 export { buildSessionToolDefinitions, type SessionToolsDeps } from "./session-tools.ts";
+export { buildMemoryToolDefinitions, type MemoryToolsDeps } from "./memory-tools.ts";
 export {
   ChannelNotifier,
   formatNotificationBody,

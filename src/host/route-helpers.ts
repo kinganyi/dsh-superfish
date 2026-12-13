@@ -401,6 +401,8 @@ export async function respondDomain<T>(
         ? 404
         : result.code === "POLICY_DENIED" || result.code === "HUMAN_GATE_REQUIRED" || result.code === "HUMAN_GATE_VIOLATION"
           ? 403
+          : result.code === "PUBLISHED_REVISION_IMMUTABLE"
+            ? 409
           : 400;
     sendJson(res, codeStatus, envelope(startedMs, false, null, { code: result.code, message: result.message }));
     return;

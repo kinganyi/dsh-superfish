@@ -16,6 +16,7 @@ import {
   serializeFunctionPackage,
   type BotDetailView,
   type BotWriterView,
+  type CreateFunctionRevisionDraftInput,
   type DelegationPlanResult,
   type FunctionBriefView,
   type FunctionCaseKind,
@@ -24,9 +25,23 @@ import {
   type FunctionDetailView,
   type FunctionLevel,
   type FunctionPackage,
+  type FunctionRevisionView,
   type FunctionStatus,
   type FunctionStepDraft,
+  type MergeFunctionsInput,
+  type MergeFunctionsResult,
+  type UpdateFunctionRevisionDraftPatch,
 } from "./bots-functions.ts";
+import type {
+  BuildMemoryLinksBatchInput,
+  BuildMemoryLinksBatchResult,
+  DualBrainGraphParams,
+  DualBrainGraphView,
+  LinkMemoriesInput,
+  MemoryLinkView,
+  VaultTagBackfillResult,
+  VaultTagStatView,
+} from "./cognitive-graph.ts";
 import { verifyHashCaliber } from "./hashing.ts";
 import { nextId, nowIso } from "./ids.ts";
 import {
@@ -116,6 +131,7 @@ import {
   type AnalysisOverviewView,
   type DecisionProposalView,
   type EvolutionInboxView,
+  type VaultCategoryVocabularyItem,
 } from "./decision-evolution.ts";
 import {
   DECIDER_KINDS,
@@ -3149,6 +3165,400 @@ export class SuperfishEngine {
     }
   }
 
+  getFunctionRevision(revisionId: string): DomainResult<FunctionRevisionView> {
+    if (!revisionId || revisionId.trim().length === 0) {
+      return errResult("INVALID_REVISION_ID", "修订版本 ID 不能为空");
+    }
+    try {
+      const rev = this.storage.getFunctionRevision(revisionId.trim());
+      if (!rev) return errResult("REVISION_NOT_FOUND", `未找到职能修订版本：${revisionId}`);
+      return okResult(rev);
+    } catch (err) {
+      return errResult("REVISION_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Creates a new `draft` revision on an existing function without touching live `current_revision_id`.
+   * Safe for Worker & Panel drafting; cannot publish or mutate live skills.
+   */
+  createFunctionRevisionDraft(
+    functionId: string,
+    input: CreateFunctionRevisionDraftInput,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<FunctionRevisionView> {
+    if (!functionId || functionId.trim().length === 0) {
+      return errResult("INVALID_FUNCTION_ID", "职能 ID 不能为空");
+    }
+    if (!input.body || input.body.trim().length === 0) {
+      return errResult("EMPTY_REVISION_BODY", "职能修订正文不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "worker",
+      actorId: actorId || "system",
+      recordedBy: options?.actorKind === "human" ? "panel:functions" : "worker:function_draft",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const created = this.storage.runControlTx(() => {
+        const rev = this.storage.createFunctionRevisionDraft(functionId.trim(), input, attr.actorId);
+        if (!rev) return null;
+        this.storage.appendEvent({
+          type: "function.revision_drafted",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "function_revision", id: rev.revisionId },
+          payload: {
+            functionId: rev.functionId,
+            revision: rev.revision,
+            proposalKind: input.proposalKind ?? "improve",
+            memEntryId: rev.memEntryId,
+          },
+          refs: [
+            { kind: "function", id: rev.functionId },
+            { kind: "function_revision", id: rev.revisionId },
+          ],
+          traceId: nextId("trace"),
+        });
+        return rev;
+      });
+      if (!created) return errResult("FUNCTION_NOT_FOUND", `未找到职能：${functionId}`);
+      return okResult(created, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("FUNCTION_REVISION_DRAFT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Panel / Human Owner ONLY (NEVER exposed on `EngineForTools` or `EngineForWorker`). */
+  updateFunctionRevisionDraft(
+    revisionId: string,
+    patch: UpdateFunctionRevisionDraftPatch,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<FunctionRevisionView> {
+    if (!revisionId || revisionId.trim().length === 0) {
+      return errResult("INVALID_REVISION_ID", "修订版本 ID 不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId: actorId || "owner",
+      recordedBy: "panel:functions",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const res = this.storage.runControlTx(() => {
+        const updated = this.storage.updateFunctionRevisionDraft(revisionId.trim(), patch, attr.actorId);
+        if (!updated.ok) return updated;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "function.revision_edited",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "function_revision", id: updated.revision.revisionId },
+          payload: {
+            functionId: updated.revision.functionId,
+            revision: updated.revision.revision,
+            status: updated.revision.status,
+          },
+          refs: [
+            { kind: "function", id: updated.revision.functionId },
+            { kind: "function_revision", id: updated.revision.revisionId },
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "function.revision.edit",
+          targetKind: "function_revision",
+          targetId: updated.revision.revisionId,
+          decision: "allow",
+          reason: "human_draft_edit",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return updated;
+      });
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(res.revision, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("FUNCTION_REVISION_EDIT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Submits a `draft` revision for human review (`draft -> proposed`).
+   * Enforces non-empty `predictionJson` inside storage. Safe for Worker & Panel; NEVER publishes.
+   */
+  submitFunctionRevisionProposal(
+    revisionId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<FunctionRevisionView> {
+    if (!revisionId || revisionId.trim().length === 0) {
+      return errResult("INVALID_REVISION_ID", "修订版本 ID 不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "worker",
+      actorId: actorId || "system",
+      recordedBy: options?.actorKind === "human" ? "panel:functions" : "worker:function_propose",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const res = this.storage.runControlTx(() => {
+        const submitted = this.storage.submitFunctionRevisionProposal(revisionId.trim(), attr.actorId);
+        if (!submitted.ok) return submitted;
+        this.storage.appendEvent({
+          type: "function.revision_proposed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "function_revision", id: submitted.revision.revisionId },
+          payload: {
+            functionId: submitted.revision.functionId,
+            revision: submitted.revision.revision,
+          },
+          refs: [
+            { kind: "function", id: submitted.revision.functionId },
+            { kind: "function_revision", id: submitted.revision.revisionId },
+          ],
+          traceId: nextId("trace"),
+        });
+        return submitted;
+      });
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(res.revision, [
+        { kind: "refresh_panel", scope: "bots" },
+        { kind: "refresh_panel", scope: "evolution" },
+      ]);
+    } catch (err) {
+      return errResult("FUNCTION_REVISION_PROPOSE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Human Gate ONLY (ONLY exposed on `EngineForPanel`, NEVER on `EngineForTools` or `EngineForWorker`). */
+  publishFunctionRevision(
+    revisionId: string,
+    actorId: string,
+    approvalId?: string | null,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly detail: FunctionDetailView; readonly revision: FunctionRevisionView }> {
+    if (!revisionId || revisionId.trim().length === 0) {
+      return errResult("INVALID_REVISION_ID", "修订版本 ID 不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: approvalId ? `approval:${approvalId}` : "human_gate:function.publish",
+      override: options?.attribution,
+    });
+    const humanVerified = options?.humanApprovalVerified ?? (attr.actorKind === "human");
+    if (
+      attr.actorKind !== "human"
+      || humanVerified !== true
+      || attr.recordedBy.startsWith("tool:")
+      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
+    ) {
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "function.revision.publish",
+        targetKind: "function_revision",
+        targetId: revisionId.trim(),
+        decision: "deny",
+        reason: "职能发布生效属于不可代人门，禁止 AI 或非人类主体签发上线",
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return errResult("HUMAN_GATE_REQUIRED", "职能发布属于不可代人门，必须由已验人类所有者在面板显式批准生效");
+    }
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+
+    try {
+      const pubCheck = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "function.publish",
+        scopeKind: "global",
+        scopeId: revisionId.trim(),
+        humanApprovalVerified: humanVerified,
+        auditAction: "function.revision.publish",
+        auditTargetKind: "function_revision",
+        auditTargetId: revisionId.trim(),
+        attribution: attr,
+      });
+      if (!pubCheck.ok || !pubCheck.data.allowed) {
+        return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
+      }
+
+      const res = this.storage.runControlTx(() => {
+        const published = this.storage.publishFunctionRevision(revisionId.trim(), attr.actorId, approvalId ?? null);
+        if (!published.ok) return published;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "function.revision_published",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "function", id: published.detail.functionId },
+          payload: {
+            slug: published.detail.slug,
+            revisionId: published.revision.revisionId,
+            revision: published.revision.revision,
+            approvalId: approvalId ?? null,
+          },
+          refs: [
+            { kind: "function", id: published.detail.functionId },
+            { kind: "function_revision", id: published.revision.revisionId },
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "function.revision.publish",
+          targetKind: "function_revision",
+          targetId: published.revision.revisionId,
+          decision: "allow",
+          reason: `owner_published_rev_${published.revision.revision}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return published;
+      });
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(
+        { detail: res.detail, revision: res.revision },
+        [
+          { kind: "invalidate_skills", reason: `revision_published:${res.detail.slug}:v${res.revision.revision}` },
+          { kind: "refresh_panel", scope: "bots" },
+          { kind: "refresh_panel", scope: "evolution" },
+        ],
+      );
+    } catch (err) {
+      return errResult("FUNCTION_REVISION_PUBLISH_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Human Gate ONLY (ONLY exposed on `EngineForPanel`, NEVER on `EngineForTools` or `EngineForWorker`).
+   * Executes Decision A deep-copy merge: copies steps & cases into a new revision of target function
+   * and marks all merged source functions `deprecated` (read-only archive).
+   */
+  mergeFunctions(
+    input: MergeFunctionsInput,
+    options?: CallAttributionOptions,
+  ): DomainResult<MergeFunctionsResult> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId: input.actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: "human_gate:function.merge",
+      override: options?.attribution,
+    });
+    const humanVerified = options?.humanApprovalVerified ?? (attr.actorKind === "human");
+    if (
+      attr.actorKind !== "human"
+      || humanVerified !== true
+      || attr.recordedBy.startsWith("tool:")
+      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
+    ) {
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "function.merge",
+        targetKind: "function",
+        targetId: input.targetFunctionId,
+        decision: "deny",
+        reason: "职能合并与归档属于不可代人门，禁止 AI 或非人类主体直接执行",
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return errResult("HUMAN_GATE_REQUIRED", "职能合并属于不可代人门，必须由已验人类所有者在面板显式批准执行");
+    }
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+
+    try {
+      const pubCheck = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "function.publish",
+        scopeKind: "global",
+        scopeId: input.targetFunctionId,
+        humanApprovalVerified: humanVerified,
+        auditAction: "function.merge",
+        auditTargetKind: "function",
+        auditTargetId: input.targetFunctionId,
+        attribution: attr,
+      });
+      if (!pubCheck.ok || !pubCheck.data.allowed) {
+        return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
+      }
+
+      const res = this.storage.runControlTx(() => {
+        const merged = this.storage.mergeFunctions({ ...input, actorId: attr.actorId });
+        if (!merged.ok) return merged;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "function.merged",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "function", id: merged.result.target.functionId },
+          payload: {
+            targetFunctionId: merged.result.target.functionId,
+            revisionId: merged.result.revision.revisionId,
+            revision: merged.result.revision.revision,
+            deprecatedSourceIds: merged.result.deprecatedSourceIds,
+            copiedStepCount: merged.result.copiedStepCount,
+            copiedCaseCount: merged.result.copiedCaseCount,
+            mergeStrategy: "deep_copy",
+          },
+          refs: [
+            { kind: "function", id: merged.result.target.functionId },
+            ...merged.result.deprecatedSourceIds.map((id) => ({ kind: "function", id })),
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "function.merge",
+          targetKind: "function",
+          targetId: merged.result.target.functionId,
+          decision: "allow",
+          reason: `deep_copy_merged(${merged.result.deprecatedSourceIds.join(",")})`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return merged;
+      });
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(res.result, [
+        { kind: "invalidate_skills", reason: `merged:${res.result.target.slug}` },
+        { kind: "refresh_panel", scope: "bots" },
+        { kind: "refresh_panel", scope: "evolution" },
+      ]);
+    } catch (err) {
+      return errResult("FUNCTION_MERGE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   recordFunctionOutcome(
     functionId: string,
     success: boolean,
@@ -3320,6 +3730,7 @@ export class SuperfishEngine {
   ): DomainResult<{
     readonly entry: MemoryEntryView;
     readonly deduplicated: boolean;
+    readonly affectedFunctionIds?: readonly string[];
   }> {
     if (!input.title || input.title.trim().length === 0) {
       return errResult("INVALID_MEMORY_TITLE", "Memory title is required");
@@ -3332,10 +3743,15 @@ export class SuperfishEngine {
       scopeId: input.scopeId,
       botId: input.botId,
       sessionUid: input.sessionUid,
+      allowExplicitBotScope: input.createdByKind === "human",
     });
     if (!resolvedScope.ok) {
       return errResult(resolvedScope.code, resolvedScope.message);
     }
+    const cleanSupersedesId =
+      typeof input.supersedesEntryId === "string" && input.supersedesEntryId.trim().length > 0
+        ? input.supersedesEntryId.trim()
+        : null;
     try {
       const res = this.storage.writeMemory({
         scopeKind: resolvedScope.scopeKind,
@@ -3346,13 +3762,39 @@ export class SuperfishEngine {
         tags: input.tags,
         sourceRefs: input.sourceRefs,
         aiVisible: input.aiVisible,
+        supersedesEntryId: cleanSupersedesId,
+        decayClass: input.decayClass,
         createdByKind: input.createdByKind,
         createdById: input.createdById,
         origin: input.origin,
         traceId: input.traceId,
       });
       if (!res.ok) return errResult(res.code, res.message);
+
+      let affectedFunctionIds: readonly string[] = [];
       if (!res.deduplicated) {
+        if (cleanSupersedesId) {
+          try {
+            affectedFunctionIds = this.storage.findFunctionsReferencingMemory(cleanSupersedesId);
+            for (const fnId of affectedFunctionIds) {
+              // Non-blocking review hint ONLY — never unpublishes or breaks live published skills!
+              this.storage.enqueueAttention({
+                kind: "review",
+                targetKind: "human",
+                targetId: "owner",
+                sourceKind: "memory_supersede",
+                sourceId: res.entry.entryId,
+                priority: 75,
+                reason: `原料记忆 ${cleanSupersedesId} 已被 ${res.entry.entryId} 取代，受影响职能 ${fnId} 建议复审（已上线技能保持可用）`,
+                dedupKey: `fn_mem_stale:${fnId}:${res.entry.entryId}`,
+                topicKey: `function_review:${fnId}`,
+              });
+            }
+          } catch {
+            // Non-fatal: never fail memory write when review hint fails
+          }
+        }
+
         this.storage.appendEvent({
           type: "memory.written",
           actor: { kind: input.createdByKind, id: input.createdById },
@@ -3362,14 +3804,28 @@ export class SuperfishEngine {
             scopeId: resolvedScope.scopeId,
             kind: input.kind,
             aiVisible: res.entry.aiVisible,
+            decayClass: res.entry.decayClass,
+            ...(cleanSupersedesId ? { supersedesEntryId: cleanSupersedesId } : {}),
+            ...(affectedFunctionIds.length > 0 ? { affectedFunctionIds } : {}),
           },
-          refs: [{ kind: "memory", id: res.entry.entryId }],
+          refs: [
+            { kind: "memory", id: res.entry.entryId },
+            ...(cleanSupersedesId ? [{ kind: "memory", id: cleanSupersedesId }] : []),
+            ...affectedFunctionIds.map((fnId) => ({ kind: "function", id: fnId })),
+          ],
           traceId: input.traceId ?? nextId("trace"),
         });
       }
       return okResult(
-        { entry: res.entry, deduplicated: res.deduplicated },
-        [{ kind: "refresh_panel", scope: "memory" }],
+        {
+          entry: res.entry,
+          deduplicated: res.deduplicated,
+          ...(affectedFunctionIds.length > 0 ? { affectedFunctionIds } : {}),
+        },
+        [
+          { kind: "refresh_panel", scope: "memory" },
+          ...(affectedFunctionIds.length > 0 ? [{ kind: "refresh_panel" as const, scope: "bots" as const }] : []),
+        ],
       );
     } catch (err) {
       return errResult("MEMORY_WRITE_FAILED", err instanceof Error ? err.message : String(err));
@@ -3654,7 +4110,101 @@ export class SuperfishEngine {
     }
   }
 
-  assembleInjectContext(params: Parameters<StoragePort["assembleInjectContext"]>[0]): DomainResult<InjectContextBundle> {
+  listVaultTags(limit?: number): DomainResult<readonly VaultTagStatView[]> {
+    try {
+      return okResult(this.storage.listVaultTags(limit));
+    } catch (err) {
+      return errResult("VAULT_TAGS_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Panel / Admin ONLY (NOT exposed on `EngineForTools`). */
+  backfillVaultTags(
+    actorId: string = "owner",
+    options?: CallAttributionOptions,
+  ): DomainResult<VaultTagBackfillResult> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:memory",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.backfillVaultTags();
+      this.storage.appendEvent({
+        type: "vault.tags_backfilled",
+        actor: { kind: attr.actorKind, id: attr.actorId },
+        subject: { kind: "vault", id: "vault_tag" },
+        payload: { docsScanned: res.docsScanned, tagsInserted: res.tagsInserted },
+        refs: [{ kind: "vault", id: "vault_tag" }],
+        traceId: nextId("trace"),
+      });
+      return okResult(res, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_TAGS_BACKFILL_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  linkMemories(
+    input: LinkMemoriesInput,
+  ): DomainResult<{ readonly created: boolean; readonly duplicate: boolean; readonly link: MemoryLinkView }> {
+    try {
+      const res = this.storage.linkMemories(input);
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(
+        { created: res.created, duplicate: res.duplicate, link: res.link },
+        res.created ? [{ kind: "refresh_panel", scope: "memory" }] : [],
+      );
+    } catch (err) {
+      return errResult("MEMORY_LINK_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Panel / Admin ONLY (NOT exposed on `EngineForTools`). */
+  buildMemoryLinksBatch(
+    input?: BuildMemoryLinksBatchInput,
+    actorId: string = "owner",
+    options?: CallAttributionOptions,
+  ): DomainResult<BuildMemoryLinksBatchResult> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:memory",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.buildMemoryLinksBatch(input);
+      this.storage.appendEvent({
+        type: "memory.links_batch_built",
+        actor: { kind: attr.actorKind, id: attr.actorId },
+        subject: { kind: "memory_graph", id: "mem_links" },
+        payload: {
+          entriesScanned: res.entriesScanned,
+          createdTotal: res.createdTotal,
+          byRel: res.byRel,
+        },
+        refs: [{ kind: "memory_graph", id: "mem_links" }],
+        traceId: nextId("trace"),
+      });
+      return okResult(res, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("MEMORY_LINKS_BATCH_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getDualBrainGraph(params?: DualBrainGraphParams): DomainResult<DualBrainGraphView> {
+    try {
+      return okResult(this.storage.getDualBrainGraph(params));
+    } catch (err) {
+      return errResult("DUAL_BRAIN_GRAPH_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  assembleInjectContext(
+    params: Parameters<StoragePort["assembleInjectContext"]>[0] & {
+      readonly recordAccess?: boolean;
+    },
+  ): DomainResult<InjectContextBundle> {
     try {
       const bundle = this.storage.assembleInjectContext(params);
       if (!bundle) return errResult("BOT_NOT_FOUND", `BOT not found: ${params.botId}`);
@@ -4069,6 +4619,14 @@ export class SuperfishEngine {
       );
     } catch (err) {
       return errResult("APPROVAL_DECIDE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getVaultCategoryVocabulary(limit?: number): DomainResult<readonly VaultCategoryVocabularyItem[]> {
+    try {
+      return okResult(this.storage.getVaultCategoryVocabulary(limit));
+    } catch (err) {
+      return errResult("VAULT_VOCABULARY_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -5654,11 +6212,14 @@ export const ENGINE_FOR_TOOLS_METHODS = [
   "getVaultDocDetail",
   "listVaultBrokenLinks",
   "ingestVaultBatch",
+  "listVaultTags",
+  "getDualBrainGraph",
   "assembleInjectContext",
   "evaluatePushCandidates",
   "proposeEvolutionItem",
   "getEvolutionInbox",
   "recordConversationCaseTag",
+  "getVaultCategoryVocabulary",
   "getAnalysisOverview",
   "pullNextAnalysisBatch",
   "getAnalysisBatchOwner",
@@ -5798,6 +6359,12 @@ export type EngineForPanel = Pick<
   | "createFunction"
   | "importFunctionPackage"
   | "exportFunctionPackage"
+  | "getFunctionRevision"
+  | "createFunctionRevisionDraft"
+  | "updateFunctionRevisionDraft"
+  | "submitFunctionRevisionProposal"
+  | "publishFunctionRevision"
+  | "mergeFunctions"
   | "setFunctionStatus"
   | "recordFunctionOutcome"
   | "addFunctionCase"
@@ -5817,6 +6384,11 @@ export type EngineForPanel = Pick<
   | "ingestVaultBatch"
   | "listVaultImportBatches"
   | "rollbackImportBatch"
+  | "listVaultTags"
+  | "backfillVaultTags"
+  | "linkMemories"
+  | "buildMemoryLinksBatch"
+  | "getDualBrainGraph"
   | "assembleInjectContext"
   | "evaluatePushCandidates"
   | "proposeEvolutionItem"
@@ -5828,6 +6400,7 @@ export type EngineForPanel = Pick<
   | "snoozeEvolutionProposal"
   | "recordConversationCaseTag"
   | "decideHighRiskApproval"
+  | "getVaultCategoryVocabulary"
   | "getAnalysisOverview"
   | "pullNextAnalysisBatch"
   | "getAnalysisBatchOwner"
@@ -5947,11 +6520,16 @@ export type EngineForWorker = Pick<
   | "getSetting"
   | "listFunctions"
   | "getFunctionDetail"
+  | "createFunctionRevisionDraft"
+  | "submitFunctionRevisionProposal"
+  | "listMemories"
+  | "linkMemories"
   | "listDeciders"
   | "leaseNextAiTask"
   | "completeAiTask"
   | "parkAiTask"
   | "proposeEvolutionItem"
+  | "getVaultCategoryVocabulary"
   | "getAnalysisOverview"
   | "updateAnalysisBatchProgress"
   | "reportAnalysisBatch"

@@ -30,6 +30,7 @@ import type { ChannelNotifier } from "./channel-notifier.ts";
 import { buildCorpusToolDefinitions } from "./corpus-tools.ts";
 import { buildGovernanceToolDefinitions } from "./governance-tools.ts";
 import type { HostContextLike } from "./host-ctx.ts";
+import { buildMemoryToolDefinitions } from "./memory-tools.ts";
 import { buildNotifyToolDefinitions } from "./notify-tools.ts";
 import type { QuestionRouterController } from "./question-waterfall.ts";
 import { buildSessionToolDefinitions } from "./session-tools.ts";
@@ -716,7 +717,7 @@ export function buildSteeringCoreToolDefinitions(
 }
 
 /**
- * Backward-compatible composite builder returning all 20 built-in SuperFish tools.
+ * Backward-compatible composite builder returning all 21 built-in SuperFish tools.
  * New code should prefer `buildAllSuperfishToolDefinitions` in `src/host/tool-registry.ts`.
  */
 export function buildSteeringToolDefinitions(deps: SteeringToolsDeps): readonly DshToolDefinitionLike[] {
@@ -748,6 +749,10 @@ export function buildSteeringToolDefinitions(deps: SteeringToolsDeps): readonly 
       engine: deps.engine,
       corpusIngestClient: deps.corpusIngestClient,
       canReadOwnerPrivateCorpus: deps.canReadOwnerPrivateCorpus,
+    }),
+    ...buildMemoryToolDefinitions({
+      engine: deps.engine,
+      outbox: deps.outbox,
     }),
   ];
 }

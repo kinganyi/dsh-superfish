@@ -6,6 +6,7 @@ import type { StoredEventRow } from "./events-hashchain.ts";
 import type {
   BotDetailView,
   BotWriterView,
+  CreateFunctionRevisionDraftInput,
   FunctionBriefView,
   FunctionCaseKind,
   FunctionCaseSource,
@@ -13,9 +14,23 @@ import type {
   FunctionDetailView,
   FunctionLevel,
   FunctionPackage,
+  FunctionRevisionView,
   FunctionStatus,
   FunctionStepDraft,
+  MergeFunctionsInput,
+  MergeFunctionsResult,
+  UpdateFunctionRevisionDraftPatch,
 } from "./bots-functions.ts";
+import type {
+  BuildMemoryLinksBatchInput,
+  BuildMemoryLinksBatchResult,
+  DualBrainGraphParams,
+  DualBrainGraphView,
+  LinkMemoriesInput,
+  LinkMemoriesResult,
+  VaultTagBackfillResult,
+  VaultTagStatView,
+} from "./cognitive-graph.ts";
 import type {
   DeleteProjectImpact,
   DeleteProjectResult,
@@ -71,6 +86,7 @@ import type {
   EvolutionInboxView,
   MarkSessionAnalystResult,
   PendingApprovalCardView,
+  VaultCategoryVocabularyItem,
 } from "./decision-evolution.ts";
 import type {
   FederatedSearchHit,
@@ -87,7 +103,7 @@ import type {
   VaultDocSummaryView,
   VaultImportBatchView,
 } from "./vault-push.ts";
-import type { InjectContextMode, MemoryScopeKind } from "./memory-scope.ts";
+import type { InjectContextMode, MemoryDecayClass, MemoryScopeKind } from "./memory-scope.ts";
 import type { TimelineMeasure } from "./timeline.ts";
 import type { DbMigrationHealth, OverviewSummary } from "./types.ts";
 import type {
@@ -597,6 +613,38 @@ export interface StoragePort {
     actorId: string,
   ): FunctionDetailView;
   importFunctionPackage(pkg: FunctionPackage, actorId: string, publishImmediately?: boolean): FunctionDetailView;
+  getFunctionRevision(revisionId: string): FunctionRevisionView | null;
+  findFunctionsReferencingMemory(entryId: string): readonly string[];
+  createFunctionRevisionDraft(
+    functionId: string,
+    input: CreateFunctionRevisionDraftInput,
+    actorId: string,
+  ): FunctionRevisionView | null;
+  updateFunctionRevisionDraft(
+    revisionId: string,
+    patch: UpdateFunctionRevisionDraftPatch,
+    actorId: string,
+  ):
+    | { readonly ok: true; readonly revision: FunctionRevisionView }
+    | { readonly ok: false; readonly code: string; readonly message: string };
+  submitFunctionRevisionProposal(
+    revisionId: string,
+    actorId: string,
+  ):
+    | { readonly ok: true; readonly revision: FunctionRevisionView }
+    | { readonly ok: false; readonly code: string; readonly message: string };
+  publishFunctionRevision(
+    revisionId: string,
+    actorId: string,
+    approvalId?: string | null,
+  ):
+    | { readonly ok: true; readonly detail: FunctionDetailView; readonly revision: FunctionRevisionView }
+    | { readonly ok: false; readonly code: string; readonly message: string };
+  mergeFunctions(
+    input: MergeFunctionsInput,
+  ):
+    | { readonly ok: true; readonly result: MergeFunctionsResult }
+    | { readonly ok: false; readonly code: string; readonly message: string };
   setFunctionStatus(functionId: string, status: FunctionStatus, actorId: string, reason?: string): FunctionDetailView | null;
   recordFunctionOutcome(
     functionId: string,
@@ -628,6 +676,8 @@ export interface StoragePort {
     readonly tags?: readonly string[];
     readonly sourceRefs?: readonly unknown[];
     readonly aiVisible?: boolean;
+    readonly supersedesEntryId?: string | null;
+    readonly decayClass?: MemoryDecayClass;
     readonly createdByKind: "human" | "bot" | "worker" | "system";
     readonly createdById: string;
     readonly origin?: "human" | "bot" | "import";
@@ -679,6 +729,11 @@ export interface StoragePort {
   }): VaultImportBatchView;
   listVaultImportBatches(): readonly VaultImportBatchView[];
   rollbackVaultImportBatch(batchId: string, reason: string): VaultImportBatchView | null;
+  listVaultTags(limit?: number): readonly VaultTagStatView[];
+  backfillVaultTags(): VaultTagBackfillResult;
+  linkMemories(input: LinkMemoriesInput): LinkMemoriesResult;
+  buildMemoryLinksBatch(input?: BuildMemoryLinksBatchInput): BuildMemoryLinksBatchResult;
+  getDualBrainGraph(params?: DualBrainGraphParams): DualBrainGraphView;
 
   assembleInjectContext(params: {
     readonly botId: string;
@@ -702,6 +757,9 @@ export interface StoragePort {
     readonly body: string;
     readonly proposedBy: string;
     readonly autoPreflight?: boolean;
+    readonly tags?: readonly string[];
+    readonly sourceRefs?: readonly unknown[];
+    readonly supersedesEntryId?: string | null;
   }): DecisionProposalView;
   runPreflightForProposal(proposalId: string): DecisionProposalView | null;
   getProposal(proposalId: string): DecisionProposalView | null;
@@ -819,6 +877,7 @@ export interface StoragePort {
     readonly actorId: string;
     readonly note?: string;
   }): boolean;
+  getVaultCategoryVocabulary(limit?: number): readonly VaultCategoryVocabularyItem[];
   getAnalysisOverview(): AnalysisOverviewView;
   pullNextAnalysisBatch(params: {
     readonly groupKind: AnalysisGroupKind;
@@ -858,7 +917,9 @@ export interface StoragePort {
       readonly kind: "rule" | "lesson" | "procedure" | "preference";
       readonly title: string;
       readonly body: string;
+      readonly tags?: readonly string[];
       readonly sourceRefs?: readonly unknown[];
+      readonly supersedesEntryId?: string | null;
     }>;
     readonly actorId: string;
   }):

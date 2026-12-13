@@ -321,7 +321,10 @@ export function SuperfishMainPanel(props: {
           )}
 
           {activeTab === "bots" && (
-            <BotsFunctionsPage onOverviewChanged={() => void refreshCore()} />
+            <BotsFunctionsPage
+              onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
+              onOverviewChanged={() => void refreshCore()}
+            />
           )}
 
           {activeTab === "memory" && (

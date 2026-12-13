@@ -1,8 +1,8 @@
 /**
  * Unified SuperFish Native Tool Registry (`src/host/tool-registry.ts`).
  *
- * Single acyclic aggregation point composing all domain tool modules (currently 20 tools)
- * with a clean plug-in slot (`memoryTools`) pre-reserved for Phase C `src/host/memory-tools.ts`.
+ * Single acyclic aggregation point composing all domain tool modules (21 built-in tools,
+ * including Phase C `src/host/memory-tools.ts` `superfish_remember`).
  */
 import type { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
@@ -16,6 +16,7 @@ import type { ChannelNotifier } from "./channel-notifier.ts";
 import { buildCorpusToolDefinitions } from "./corpus-tools.ts";
 import { buildGovernanceToolDefinitions } from "./governance-tools.ts";
 import type { HostContextLike } from "./host-ctx.ts";
+import { buildMemoryToolDefinitions } from "./memory-tools.ts";
 import { buildNotifyToolDefinitions } from "./notify-tools.ts";
 import type { QuestionRouterController } from "./question-waterfall.ts";
 import { buildSessionToolDefinitions } from "./session-tools.ts";
@@ -25,6 +26,8 @@ import {
   type DshToolDefinitionLike,
   type SteeringToolsDisposer,
 } from "./tool-primitives.ts";
+
+export { buildMemoryToolDefinitions } from "./memory-tools.ts";
 
 export interface SuperfishToolsRegistryDeps {
   readonly engine: EngineForTools;
@@ -40,7 +43,7 @@ export interface SuperfishToolsRegistryDeps {
     readonly sessionUid: string | null;
   }) => void;
   readonly canReadOwnerPrivateCorpus?: (actorId: string) => boolean;
-  /** Phase C plug-in slot for `src/host/memory-tools.ts` (`superfish_remember`, etc.). */
+  /** Optional override for Phase C memory tools (defaults to `buildMemoryToolDefinitions`). */
   readonly memoryTools?: readonly DshToolDefinitionLike[];
 }
 
@@ -76,7 +79,11 @@ export function buildAllSuperfishToolDefinitions(
       corpusIngestClient: deps.corpusIngestClient,
       canReadOwnerPrivateCorpus: deps.canReadOwnerPrivateCorpus,
     }),
-    ...(deps.memoryTools ?? []),
+    ...(deps.memoryTools
+      ?? buildMemoryToolDefinitions({
+        engine: deps.engine,
+        outbox: deps.outbox,
+      })),
   ];
 }
 

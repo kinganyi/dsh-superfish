@@ -18,6 +18,7 @@ import {
   type BotDetailView,
   type BotVersionView,
   type BotWriterView,
+  type CreateFunctionRevisionDraftInput,
   type FunctionBriefView,
   type FunctionCaseKind,
   type FunctionCaseSource,
@@ -25,13 +26,18 @@ import {
   type FunctionDetailView,
   type FunctionLevel,
   type FunctionPackage,
+  type FunctionRevisionStatus,
+  type FunctionRevisionView,
   type FunctionStatus,
   type FunctionStepDraft,
   type FunctionStepView,
+  type MergeFunctionsInput,
+  type MergeFunctionsResult,
+  type UpdateFunctionRevisionDraftPatch,
 } from "../domain/bots-functions.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
-import { parseJsonSafe, strOrNull } from "./store-helpers.ts";
+import { escapeLikePattern, parseJsonSafe, strOrNull } from "./store-helpers.ts";
 import type { VersionedFileStore } from "./versioned-file-store.ts";
 
 export interface CreateBotInput {
@@ -719,6 +725,180 @@ export class M2BotsFunctionsStore {
 
   // ── Function Queries & Mutations ──────────────────────────────────────────
 
+  private loadRevisionSteps(revisionId: string): FunctionStepView[] {
+    return this.db
+      .prepare("SELECT * FROM sf_function_steps WHERE revision_id = ? ORDER BY ordinal ASC")
+      .all(revisionId)
+      .map((s) => ({
+        stepId: String(s.step_id),
+        revisionId: String(s.revision_id),
+        ordinal: Number(s.ordinal),
+        title: String(s.title),
+        instruction: String(s.instruction),
+        acceptance: String(s.acceptance),
+        evidenceRequired: Number(s.evidence_required) === 1,
+      }));
+  }
+
+  private mapRevisionRow(
+    r: Record<string, unknown>,
+    steps?: readonly FunctionStepView[],
+  ): FunctionRevisionView {
+    const revisionId = String(r.revision_id);
+    return {
+      revisionId,
+      functionId: String(r.function_id),
+      revision: Number(r.revision),
+      status: String(r.status) as FunctionRevisionStatus,
+      body: String(r.body ?? ""),
+      whyChange: String(r.why_change ?? ""),
+      rootCause: String(r.root_cause ?? ""),
+      gatesJson: parseJsonSafe<Record<string, unknown>>(r.gates_json, {}),
+      predictionJson: parseJsonSafe<Record<string, unknown>>(r.prediction_json, {}),
+      observedJson: parseJsonSafe<Record<string, unknown>>(r.observed_json, {}),
+      contextJson: parseJsonSafe<Record<string, unknown>>(r.context_json, {}),
+      utilityJson: parseJsonSafe<Record<string, unknown>>(r.utility_json, {}),
+      memEntryId: strOrNull(r.mem_entry_id),
+      admissionId: strOrNull(r.admission_id),
+      approvalId: strOrNull(r.approval_id),
+      proposedBy: String(r.proposed_by ?? "system"),
+      createdAt: String(r.proposed_at),
+      decidedBy: strOrNull(r.decided_by),
+      decidedAt: strOrNull(r.decided_at),
+      publishedAt: strOrNull(r.published_at),
+      steps: steps ?? this.loadRevisionSteps(revisionId),
+    };
+  }
+
+  private insertStepsForRevision(revisionId: string, steps: readonly FunctionStepDraft[]): void {
+    const insStep = this.db.prepare(
+      `INSERT INTO sf_function_steps (step_id, revision_id, ordinal, title, instruction, acceptance, evidence_required)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    const usedOrdinals = new Set<number>();
+    let nextAutoOrdinal = 1;
+    for (let i = 0; i < steps.length; i += 1) {
+      const s = steps[i]!;
+      let ord = typeof s.ordinal === "number" && Number.isFinite(s.ordinal) && s.ordinal >= 1
+        ? Math.floor(s.ordinal)
+        : nextAutoOrdinal;
+      while (usedOrdinals.has(ord)) ord += 1;
+      usedOrdinals.add(ord);
+      nextAutoOrdinal = Math.max(nextAutoOrdinal, ord + 1);
+      const title = s.title.trim().slice(0, 200) || `Step ${ord}`;
+      const instruction = s.instruction.trim() || title;
+      const acceptance = s.acceptance.trim() || "步骤已完成且有可核查产物";
+      insStep.run(
+        nextId("funcStep"),
+        revisionId,
+        ord,
+        title,
+        instruction,
+        acceptance,
+        s.evidenceRequired !== false ? 1 : 0,
+      );
+    }
+  }
+
+  /**
+   * Shared transactional helper inserting a `sf_function_revisions` row and all its `sf_function_steps`.
+   * Caller must hold an active transaction on `this.db`.
+   */
+  private insertRevisionWithSteps(params: {
+    readonly revisionId?: string;
+    readonly functionId: string;
+    readonly revision: number;
+    readonly body: string;
+    readonly steps: readonly FunctionStepDraft[];
+    readonly status: FunctionRevisionStatus;
+    readonly actorId: string;
+    readonly now: string;
+    readonly whyChange?: string;
+    readonly rootCause?: string;
+    readonly predictionJson?: Record<string, unknown>;
+    readonly gatesJson?: Record<string, unknown>;
+    readonly contextJson?: Record<string, unknown>;
+    readonly memEntryId?: string | null;
+    readonly approvalId?: string | null;
+    readonly publishedAt?: string | null;
+    readonly decidedBy?: string | null;
+    readonly decidedAt?: string | null;
+  }): string {
+    const revId = params.revisionId ?? nextId("funcRevision");
+    this.db
+      .prepare(
+        `INSERT INTO sf_function_revisions
+         (revision_id, function_id, revision, body, body_hash, steps_hash, status,
+          gates_json, root_cause, why_change, prediction_json, observed_json, context_json, utility_json,
+          approval_id, mem_entry_id, proposed_by, proposed_at, decided_by, decided_at, published_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, '{}', ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        revId,
+        params.functionId,
+        params.revision,
+        params.body,
+        computeRevisionBodyHash(params.body),
+        computeStepsHash(params.steps),
+        params.status,
+        JSON.stringify(params.gatesJson ?? {}),
+        (params.rootCause ?? "").trim(),
+        (params.whyChange ?? "").trim(),
+        JSON.stringify(params.predictionJson ?? {}),
+        JSON.stringify(params.contextJson ?? {}),
+        params.approvalId ?? null,
+        params.memEntryId ?? null,
+        params.actorId,
+        params.now,
+        params.decidedBy ?? null,
+        params.decidedAt ?? null,
+        params.publishedAt ?? null,
+      );
+
+    this.insertStepsForRevision(revId, params.steps);
+    return revId;
+  }
+
+  getFunctionRevision(revisionId: string): FunctionRevisionView | null {
+    const row = this.db
+      .prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ?")
+      .get(revisionId);
+    return row ? this.mapRevisionRow(row) : null;
+  }
+
+  /**
+   * Returns active/review/published function IDs whose revisions reference `entryId`
+   * via `mem_entry_id` or `context_json.memEntryIds`.
+   */
+  findFunctionsReferencingMemory(entryId: string): readonly string[] {
+    const clean = entryId.trim();
+    if (!clean) return [];
+    const likePattern = `%${escapeLikePattern(clean)}%`;
+    const rows = this.db
+      .prepare(
+        `SELECT DISTINCT f.function_id, r.mem_entry_id, r.context_json
+         FROM sf_functions f
+         JOIN sf_function_revisions r ON r.function_id = f.function_id
+         WHERE f.status IN ('published', 'review', 'draft')
+           AND (r.mem_entry_id = ? OR r.context_json LIKE ? ESCAPE '\\')`,
+      )
+      .all(clean, likePattern);
+
+    const matched = new Set<string>();
+    for (const r of rows) {
+      if (strOrNull(r.mem_entry_id) === clean) {
+        matched.add(String(r.function_id));
+        continue;
+      }
+      const ctx = parseJsonSafe<Record<string, unknown>>(r.context_json, {});
+      const list = Array.isArray(ctx.memEntryIds) ? ctx.memEntryIds : [];
+      if (list.some((id) => String(id).trim() === clean)) {
+        matched.add(String(r.function_id));
+      }
+    }
+    return [...matched];
+  }
+
   listFunctions(filter?: { readonly status?: FunctionStatus }): readonly FunctionBriefView[] {
     const sql = filter?.status
       ? "SELECT * FROM sf_functions WHERE status = ? ORDER BY updated_at DESC"
@@ -738,24 +918,41 @@ export class M2BotsFunctionsStore {
 
     const fnId = String(r.function_id);
     const revId = strOrNull(r.current_revision_id);
+    const revRows = this.db
+      .prepare("SELECT * FROM sf_function_revisions WHERE function_id = ? ORDER BY revision DESC")
+      .all(fnId);
+    const revStepsByRevId = new Map<string, FunctionStepView[]>();
+    if (revRows.length > 0) {
+      const revIds = revRows.map((rr) => String(rr.revision_id));
+      const ph = revIds.map(() => "?").join(", ");
+      for (const s of this.db
+        .prepare(`SELECT * FROM sf_function_steps WHERE revision_id IN (${ph}) ORDER BY revision_id ASC, ordinal ASC`)
+        .all(...revIds)) {
+        const rid = String(s.revision_id);
+        const arr = revStepsByRevId.get(rid) ?? [];
+        arr.push({
+          stepId: String(s.step_id),
+          revisionId: rid,
+          ordinal: Number(s.ordinal),
+          title: String(s.title),
+          instruction: String(s.instruction),
+          acceptance: String(s.acceptance),
+          evidenceRequired: Number(s.evidence_required) === 1,
+        });
+        revStepsByRevId.set(rid, arr);
+      }
+    }
+    const revisions: FunctionRevisionView[] = revRows.map((rr) =>
+      this.mapRevisionRow(rr, revStepsByRevId.get(String(rr.revision_id)) ?? []),
+    );
+
     const revRow = revId
-      ? this.db.prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ?").get(revId)
-      : this.db.prepare("SELECT * FROM sf_function_revisions WHERE function_id = ? ORDER BY revision DESC LIMIT 1").get(fnId);
+      ? revRows.find((rr) => String(rr.revision_id) === revId)
+      : revRows[0];
 
     const effectiveRevId = revRow ? String(revRow.revision_id) : revId;
     const steps: FunctionStepView[] = effectiveRevId
-      ? this.db
-          .prepare("SELECT * FROM sf_function_steps WHERE revision_id = ? ORDER BY ordinal ASC")
-          .all(effectiveRevId)
-          .map((s) => ({
-            stepId: String(s.step_id),
-            revisionId: String(s.revision_id),
-            ordinal: Number(s.ordinal),
-            title: String(s.title),
-            instruction: String(s.instruction),
-            acceptance: String(s.acceptance),
-            evidenceRequired: Number(s.evidence_required) === 1,
-          }))
+      ? (revStepsByRevId.get(effectiveRevId) ?? this.loadRevisionSteps(effectiveRevId))
       : [];
 
     const cases: FunctionCaseView[] = this.db
@@ -811,6 +1008,7 @@ export class M2BotsFunctionsStore {
       steps,
       cases,
       mountedBots,
+      revisions,
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
     };
@@ -862,40 +1060,19 @@ export class M2BotsFunctionsStore {
           now,
         );
 
-      this.db
-        .prepare(
-          `INSERT INTO sf_function_revisions
-           (revision_id, function_id, revision, body, body_hash, steps_hash, status, proposed_by, proposed_at, published_at)
-           VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          revId,
-          fnId,
-          body,
-          computeRevisionBodyHash(body),
-          computeStepsHash(steps),
-          status === "published" ? "published" : "draft",
-          actorId,
-          now,
-          status === "published" ? now : null,
-        );
-
-      const insStep = this.db.prepare(
-        `INSERT INTO sf_function_steps (step_id, revision_id, ordinal, title, instruction, acceptance, evidence_required)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      );
-      for (let i = 0; i < steps.length; i += 1) {
-        const s = steps[i]!;
-        insStep.run(
-          nextId("funcStep"),
-          revId,
-          s.ordinal ?? i + 1,
-          s.title.trim().slice(0, 200),
-          s.instruction.trim(),
-          s.acceptance.trim(),
-          s.evidenceRequired !== false ? 1 : 0,
-        );
-      }
+      this.insertRevisionWithSteps({
+        revisionId: revId,
+        functionId: fnId,
+        revision: 1,
+        body,
+        steps,
+        status: status === "published" ? "published" : "draft",
+        actorId,
+        now,
+        publishedAt: status === "published" ? now : null,
+        decidedBy: status === "published" ? actorId : null,
+        decidedAt: status === "published" ? now : null,
+      });
 
       this.db
         .prepare(
@@ -928,47 +1105,34 @@ export class M2BotsFunctionsStore {
     }
 
     const fnId = String(existing.function_id);
-    const nextRev = Number(existing.revision) + 1;
+    const maxRevRow = this.db
+      .prepare("SELECT MAX(revision) AS mv FROM sf_function_revisions WHERE function_id = ?")
+      .get(fnId);
+    const nextRev = Math.max(Number(existing.revision ?? 0), Number(maxRevRow?.mv ?? 0)) + 1;
     const revId = nextId("funcRevision");
     const now = nowIso();
     const nextStatus: FunctionStatus = publishImmediately ? "published" : (String(existing.status) as FunctionStatus);
 
     inImmediateTx(this.db, () => {
-      this.db
-        .prepare(
-          `INSERT INTO sf_function_revisions
-           (revision_id, function_id, revision, body, body_hash, steps_hash, status, proposed_by, proposed_at, published_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          revId,
-          fnId,
-          nextRev,
-          pkg.body,
-          computeRevisionBodyHash(pkg.body),
-          computeStepsHash(pkg.steps),
-          nextStatus === "published" ? "published" : "draft",
-          actorId,
-          now,
-          nextStatus === "published" ? now : null,
-        );
-
-      const insStep = this.db.prepare(
-        `INSERT INTO sf_function_steps (step_id, revision_id, ordinal, title, instruction, acceptance, evidence_required)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      );
-      for (let i = 0; i < pkg.steps.length; i += 1) {
-        const s = pkg.steps[i]!;
-        insStep.run(
-          nextId("funcStep"),
-          revId,
-          s.ordinal ?? i + 1,
-          s.title.trim().slice(0, 200),
-          s.instruction.trim(),
-          s.acceptance.trim(),
-          s.evidenceRequired !== false ? 1 : 0,
-        );
+      if (nextStatus === "published") {
+        this.db
+          .prepare("UPDATE sf_function_revisions SET status = 'superseded' WHERE function_id = ? AND status = 'published'")
+          .run(fnId);
       }
+
+      this.insertRevisionWithSteps({
+        revisionId: revId,
+        functionId: fnId,
+        revision: nextRev,
+        body: pkg.body,
+        steps: pkg.steps,
+        status: nextStatus === "published" ? "published" : "draft",
+        actorId,
+        now,
+        publishedAt: nextStatus === "published" ? now : null,
+        decidedBy: nextStatus === "published" ? actorId : null,
+        decidedAt: nextStatus === "published" ? now : null,
+      });
 
       this.db
         .prepare(
@@ -1001,10 +1165,682 @@ export class M2BotsFunctionsStore {
     return this.getFunctionDetail(fnId)!;
   }
 
+  /**
+   * Creates a new `draft` revision (`MAX(revision) + 1`) on an existing function
+   * WITHOUT altering the currently live `current_revision_id` or `sf_functions.status`.
+   */
+  createFunctionRevisionDraft(
+    functionId: string,
+    input: CreateFunctionRevisionDraftInput,
+    actorId: string,
+  ): FunctionRevisionView | null {
+    const fn = this.db.prepare("SELECT * FROM sf_functions WHERE function_id = ?").get(functionId);
+    if (!fn) return null;
+    const now = nowIso();
+    const maxRevRow = this.db
+      .prepare("SELECT MAX(revision) AS mv FROM sf_function_revisions WHERE function_id = ?")
+      .get(functionId);
+    const nextRev = Math.max(Number(fn.revision ?? 0), Number(maxRevRow?.mv ?? 0)) + 1;
+
+    const cleanMemEntryIds = (input.memEntryIds ?? [])
+      .map((id) => String(id).trim())
+      .filter(Boolean);
+    const memEntryId =
+      typeof input.memEntryId === "string" && input.memEntryId.trim().length > 0
+        ? input.memEntryId.trim()
+        : (cleanMemEntryIds[0] ?? null);
+    const mergedContext: Record<string, unknown> = {
+      ...(input.contextJson ?? {}),
+      ...(input.proposalKind ? { proposalKind: input.proposalKind } : {}),
+      ...(input.mergeSourceIds && input.mergeSourceIds.length > 0 ? { mergeSourceIds: [...input.mergeSourceIds] } : {}),
+      ...(input.mergeStrategy ? { mergeStrategy: input.mergeStrategy } : {}),
+      ...(cleanMemEntryIds.length > 0 ? { memEntryIds: cleanMemEntryIds } : {}),
+      ...(input.covers !== undefined ? { covers: [...input.covers] } : {}),
+      ...(input.doesNotCover !== undefined ? { doesNotCover: [...input.doesNotCover] } : {}),
+    };
+
+    const revId = inImmediateTx(this.db, () => {
+      const createdRevId = this.insertRevisionWithSteps({
+        functionId,
+        revision: nextRev,
+        body: input.body,
+        steps: input.steps ?? [],
+        status: "draft",
+        actorId,
+        now,
+        whyChange: input.whyChange,
+        rootCause: input.rootCause,
+        predictionJson: input.predictionJson,
+        gatesJson: input.gatesJson,
+        contextJson: mergedContext,
+        memEntryId,
+      });
+
+      this.db
+        .prepare(
+          `INSERT INTO sf_function_ops (op_id, function_id, op, actor, revision, payload_json, at)
+           VALUES (?, ?, 'update', ?, ?, ?, ?)`,
+        )
+        .run(
+          nextId("funcOp"),
+          functionId,
+          actorId,
+          nextRev,
+          JSON.stringify({
+            action: "revision_draft_created",
+            revisionId: createdRevId,
+            revision: nextRev,
+            proposalKind: input.proposalKind ?? "improve",
+            memEntryId,
+          }),
+          now,
+        );
+      return createdRevId;
+    });
+
+    return this.getFunctionRevision(revId);
+  }
+
+  /**
+   * Full-field human edit of a `draft` or `proposed` revision (`body`, `steps`, `covers`,
+   * `doesNotCover`, `whyChange`, `rootCause`, `predictionJson`, `gatesJson`, `contextJson`).
+   * Hard-rejects editing `published` (or any non-editable) revisions with `PUBLISHED_REVISION_IMMUTABLE`.
+   */
+  updateFunctionRevisionDraft(
+    revisionId: string,
+    patch: UpdateFunctionRevisionDraftPatch,
+    actorId: string,
+  ):
+    | { readonly ok: true; readonly revision: FunctionRevisionView }
+    | { readonly ok: false; readonly code: string; readonly message: string } {
+    const revRow = this.db
+      .prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ?")
+      .get(revisionId);
+    if (!revRow) {
+      return { ok: false, code: "REVISION_NOT_FOUND", message: `未找到职能修订版本：${revisionId}` };
+    }
+    const status = String(revRow.status);
+    if (status !== "draft" && status !== "proposed") {
+      return {
+        ok: false,
+        code: "PUBLISHED_REVISION_IMMUTABLE",
+        message: `职能修订版本 ${revisionId} 当前状态为 ${status}（不可直接原地编辑，请先新建草案修订）`,
+      };
+    }
+
+    const now = nowIso();
+    const fnId = String(revRow.function_id);
+    const revNum = Number(revRow.revision);
+    const nextBody = patch.body !== undefined ? patch.body : String(revRow.body ?? "");
+    const nextWhy = patch.whyChange !== undefined ? patch.whyChange.trim() : String(revRow.why_change ?? "");
+    const nextRootCause = patch.rootCause !== undefined ? patch.rootCause.trim() : String(revRow.root_cause ?? "");
+    const nextPrediction = patch.predictionJson !== undefined
+      ? patch.predictionJson
+      : parseJsonSafe<Record<string, unknown>>(revRow.prediction_json, {});
+    const nextGates = patch.gatesJson !== undefined
+      ? patch.gatesJson
+      : parseJsonSafe<Record<string, unknown>>(revRow.gates_json, {});
+    const prevContext = parseJsonSafe<Record<string, unknown>>(revRow.context_json, {});
+    const nextContext: Record<string, unknown> = {
+      ...prevContext,
+      ...(patch.contextJson ?? {}),
+      ...(patch.covers !== undefined ? { covers: [...patch.covers] } : {}),
+      ...(patch.doesNotCover !== undefined ? { doesNotCover: [...patch.doesNotCover] } : {}),
+      lastEditedBy: actorId,
+      lastEditedAt: now,
+    };
+
+    const existingSteps = this.loadRevisionSteps(revisionId);
+    const nextStepsForHash: readonly FunctionStepDraft[] =
+      patch.steps !== undefined
+        ? patch.steps
+        : existingSteps.map((s) => ({
+            ordinal: s.ordinal,
+            title: s.title,
+            instruction: s.instruction,
+            acceptance: s.acceptance,
+            evidenceRequired: s.evidenceRequired,
+          }));
+
+    inImmediateTx(this.db, () => {
+      this.db
+        .prepare(
+          `UPDATE sf_function_revisions
+           SET body = ?, body_hash = ?, steps_hash = ?, why_change = ?, root_cause = ?,
+               prediction_json = ?, gates_json = ?, context_json = ?
+           WHERE revision_id = ?`,
+        )
+        .run(
+          nextBody,
+          computeRevisionBodyHash(nextBody),
+          computeStepsHash(nextStepsForHash),
+          nextWhy,
+          nextRootCause,
+          JSON.stringify(nextPrediction),
+          JSON.stringify(nextGates),
+          JSON.stringify(nextContext),
+          revisionId,
+        );
+
+      if (patch.steps !== undefined) {
+        this.db.prepare("DELETE FROM sf_function_steps WHERE revision_id = ?").run(revisionId);
+        this.insertStepsForRevision(revisionId, patch.steps);
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO sf_function_ops (op_id, function_id, op, actor, revision, payload_json, at)
+           VALUES (?, ?, 'update', ?, ?, ?, ?)`,
+        )
+        .run(
+          nextId("funcOp"),
+          fnId,
+          actorId,
+          revNum,
+          JSON.stringify({
+            action: "revision_draft_updated",
+            revisionId,
+            editedSteps: patch.steps !== undefined,
+            editedBody: patch.body !== undefined,
+            editedCovers: patch.covers !== undefined,
+            editedDoesNotCover: patch.doesNotCover !== undefined,
+          }),
+          now,
+        );
+    });
+
+    return { ok: true, revision: this.getFunctionRevision(revisionId)! };
+  }
+
+  /**
+   * Promotes a `draft` revision to `proposed` after enforcing non-empty `prediction_json`
+   * (and merge strategy declaration when `proposalKind === "merge"`).
+   */
+  submitFunctionRevisionProposal(
+    revisionId: string,
+    actorId: string,
+  ):
+    | { readonly ok: true; readonly revision: FunctionRevisionView }
+    | { readonly ok: false; readonly code: string; readonly message: string } {
+    const revRow = this.db
+      .prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ?")
+      .get(revisionId);
+    if (!revRow) {
+      return { ok: false, code: "REVISION_NOT_FOUND", message: `未找到职能修订版本：${revisionId}` };
+    }
+    const status = String(revRow.status);
+    if (status !== "draft") {
+      return {
+        ok: false,
+        code: "REVISION_NOT_DRAFT",
+        message: `仅 draft 状态的修订可提交审核（当前状态：${status}）`,
+      };
+    }
+
+    const prediction = parseJsonSafe<Record<string, unknown>>(revRow.prediction_json, {});
+    const hasNonEmptyPrediction = Object.values(prediction).some((v) => {
+      if (v === null || v === undefined) return false;
+      if (typeof v === "string") return v.trim().length > 0;
+      if (Array.isArray(v)) return v.length > 0;
+      if (typeof v === "object") return Object.keys(v as Record<string, unknown>).length > 0;
+      return true;
+    });
+    if (!hasNonEmptyPrediction) {
+      return {
+        ok: false,
+        code: "PREDICTION_REQUIRED",
+        message: "提交职能修订提案前必须填写非空的 predictionJson（预测收益/观测指标），拒绝空预测上线",
+      };
+    }
+
+    const ctx = parseJsonSafe<Record<string, unknown>>(revRow.context_json, {});
+    if (ctx.proposalKind === "merge") {
+      const mergeStrategy = typeof ctx.mergeStrategy === "string" ? ctx.mergeStrategy.trim() : "";
+      const mergeSources = Array.isArray(ctx.mergeSourceIds) ? ctx.mergeSourceIds.filter(Boolean) : [];
+      if (mergeStrategy !== "deep_copy" || mergeSources.length === 0) {
+        return {
+          ok: false,
+          code: "MERGE_STRATEGY_REQUIRED",
+          message: "合并提案必须显式声明 mergeStrategy='deep_copy' 及非空 mergeSourceIds",
+        };
+      }
+    }
+
+    const now = nowIso();
+    const fnId = String(revRow.function_id);
+    const revNum = Number(revRow.revision);
+    inImmediateTx(this.db, () => {
+      this.db
+        .prepare("UPDATE sf_function_revisions SET status = 'proposed' WHERE revision_id = ? AND status = 'draft'")
+        .run(revisionId);
+      this.db
+        .prepare(
+          `INSERT INTO sf_function_ops (op_id, function_id, op, actor, revision, payload_json, at)
+           VALUES (?, ?, 'update', ?, ?, ?, ?)`,
+        )
+        .run(
+          nextId("funcOp"),
+          fnId,
+          actorId,
+          revNum,
+          JSON.stringify({ action: "revision_proposed", revisionId }),
+          now,
+        );
+    });
+
+    return { ok: true, revision: this.getFunctionRevision(revisionId)! };
+  }
+
+  /**
+   * Human-Gate ONLY publish transition: promotes a revision to `published`, supersedes any prior
+   * `published` revision, and syncs `sf_functions` (`current_revision_id`, `revision`, `covers_json`,
+   * `does_not_cover_json`, `status = 'published'`).
+   */
+  publishFunctionRevision(
+    revisionId: string,
+    actorId: string,
+    approvalId?: string | null,
+  ):
+    | { readonly ok: true; readonly detail: FunctionDetailView; readonly revision: FunctionRevisionView }
+    | { readonly ok: false; readonly code: string; readonly message: string } {
+    const revRow = this.db
+      .prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ?")
+      .get(revisionId);
+    if (!revRow) {
+      return { ok: false, code: "REVISION_NOT_FOUND", message: `未找到职能修订版本：${revisionId}` };
+    }
+    const status = String(revRow.status);
+    if (status !== "draft" && status !== "proposed" && status !== "admitted" && status !== "published") {
+      return {
+        ok: false,
+        code: "REVISION_NOT_PUBLISHABLE",
+        message: `修订版本 ${revisionId} 当前状态为 ${status}，不可直接发布`,
+      };
+    }
+
+    const fnId = String(revRow.function_id);
+    const fnRow = this.db.prepare("SELECT * FROM sf_functions WHERE function_id = ?").get(fnId);
+    if (!fnRow) {
+      return { ok: false, code: "FUNCTION_NOT_FOUND", message: `未找到所属职能：${fnId}` };
+    }
+
+    const revNum = Number(revRow.revision);
+    const now = nowIso();
+    const ctx = parseJsonSafe<Record<string, unknown>>(revRow.context_json, {});
+    const nextCovers = Array.isArray(ctx.covers)
+      ? ctx.covers.map(String)
+      : parseJsonSafe<string[]>(fnRow.covers_json, []);
+    const nextDoesNotCover = Array.isArray(ctx.doesNotCover)
+      ? ctx.doesNotCover.map(String)
+      : parseJsonSafe<string[]>(fnRow.does_not_cover_json, []);
+
+    inImmediateTx(this.db, () => {
+      this.db
+        .prepare(
+          `UPDATE sf_function_revisions
+           SET status = 'superseded'
+           WHERE function_id = ? AND status = 'published' AND revision_id <> ?`,
+        )
+        .run(fnId, revisionId);
+
+      this.db
+        .prepare(
+          `UPDATE sf_function_revisions
+           SET status = 'published',
+               approval_id = COALESCE(?, approval_id),
+               decided_by = ?,
+               decided_at = ?,
+               published_at = ?
+           WHERE revision_id = ?`,
+        )
+        .run(approvalId ?? null, actorId, now, now, revisionId);
+
+      this.db
+        .prepare(
+          `UPDATE sf_functions
+           SET status = 'published',
+               revision = ?,
+               current_revision_id = ?,
+               covers_json = ?,
+               does_not_cover_json = ?,
+               failure_streak = 0,
+               blocked_reason = NULL,
+               updated_at = ?
+           WHERE function_id = ?`,
+        )
+        .run(
+          revNum,
+          revisionId,
+          JSON.stringify(nextCovers),
+          JSON.stringify(nextDoesNotCover),
+          now,
+          fnId,
+        );
+
+      this.db
+        .prepare(
+          `INSERT INTO sf_function_ops (op_id, function_id, op, actor, revision, payload_json, at)
+           VALUES (?, ?, 'status', ?, ?, ?, ?)`,
+        )
+        .run(
+          nextId("funcOp"),
+          fnId,
+          actorId,
+          revNum,
+          JSON.stringify({
+            action: "revision_published",
+            revisionId,
+            revision: revNum,
+            approvalId: approvalId ?? null,
+          }),
+          now,
+        );
+    });
+
+    return {
+      ok: true,
+      detail: this.getFunctionDetail(fnId)!,
+      revision: this.getFunctionRevision(revisionId)!,
+    };
+  }
+
+  /**
+   * Human-Gate ONLY deep-copy function merge (Decision A):
+   * Deep-copies `sf_function_steps` and active `sf_function_cases` from all `sourceFunctionIds`
+   * into a new revision of `targetFunctionId`, records `mergedFrom` provenance, and marks every
+   * source function `deprecated` (read-only archived) with a `superseded_by` relation.
+   */
+  mergeFunctions(
+    input: MergeFunctionsInput,
+  ):
+    | { readonly ok: true; readonly result: MergeFunctionsResult }
+    | { readonly ok: false; readonly code: string; readonly message: string } {
+    const targetId = input.targetFunctionId.trim();
+    const uniqueSourceIds = [
+      ...new Set(input.sourceFunctionIds.map((id) => id.trim()).filter(Boolean)),
+    ];
+    if (!targetId) {
+      return { ok: false, code: "INVALID_TARGET_FUNCTION", message: "目标职能 ID 不能为空" };
+    }
+    if (uniqueSourceIds.length === 0) {
+      return { ok: false, code: "EMPTY_SOURCE_FUNCTIONS", message: "至少需要指定一个待合并来源职能" };
+    }
+    if (uniqueSourceIds.includes(targetId)) {
+      return { ok: false, code: "MERGE_SELF_FORBIDDEN", message: "来源职能列表不得包含目标职能自身" };
+    }
+
+    const targetDetail = this.getFunctionDetail(targetId);
+    if (!targetDetail) {
+      return { ok: false, code: "FUNCTION_NOT_FOUND", message: `未找到目标职能：${targetId}` };
+    }
+
+    const sourceDetails: FunctionDetailView[] = [];
+    for (const srcId of uniqueSourceIds) {
+      const sd = this.getFunctionDetail(srcId);
+      if (!sd) {
+        return { ok: false, code: "SOURCE_FUNCTION_NOT_FOUND", message: `未找到来源职能：${srcId}` };
+      }
+      sourceDetails.push(sd);
+    }
+
+    const now = nowIso();
+    const targetStatus: "published" | "proposed" = input.targetStatus === "proposed" ? "proposed" : "published";
+
+    // Build merged steps: custom override OR ordered deep-copy deduplicated from target + sources
+    let finalSteps: FunctionStepDraft[];
+    let copiedStepCount = 0;
+    if (input.steps !== undefined) {
+      finalSteps = input.steps.map((s, idx) => ({
+        ordinal: idx + 1,
+        title: s.title,
+        instruction: s.instruction,
+        acceptance: s.acceptance,
+        evidenceRequired: s.evidenceRequired,
+      }));
+      copiedStepCount = finalSteps.length;
+    } else {
+      finalSteps = [];
+      const seenStepKey = new Set<string>();
+      const pushStep = (st: FunctionStepView, fromSource: boolean): void => {
+        const key = `${st.title.trim().toLowerCase()}\n${st.instruction.trim().toLowerCase()}`;
+        if (seenStepKey.has(key)) return;
+        seenStepKey.add(key);
+        finalSteps.push({
+          ordinal: finalSteps.length + 1,
+          title: st.title,
+          instruction: st.instruction,
+          acceptance: st.acceptance,
+          evidenceRequired: st.evidenceRequired,
+        });
+        if (fromSource) copiedStepCount += 1;
+      };
+      for (const st of targetDetail.steps) pushStep(st, false);
+      for (const sd of sourceDetails) {
+        for (const st of sd.steps) pushStep(st, true);
+      }
+    }
+
+    // Merge covers / doesNotCover deduplicated
+    const mergeStrings = (lists: ReadonlyArray<readonly string[]>): string[] => {
+      const out: string[] = [];
+      const seen = new Set<string>();
+      for (const list of lists) {
+        for (const item of list) {
+          const clean = item.trim();
+          if (!clean) continue;
+          const k = clean.toLowerCase();
+          if (seen.has(k)) continue;
+          seen.add(k);
+          out.push(clean);
+        }
+      }
+      return out;
+    };
+    const mergedCovers = input.covers !== undefined
+      ? [...input.covers]
+      : mergeStrings([targetDetail.covers, ...sourceDetails.map((s) => s.covers)]);
+    const mergedDoesNotCover = input.doesNotCover !== undefined
+      ? [...input.doesNotCover]
+      : mergeStrings([targetDetail.doesNotCover, ...sourceDetails.map((s) => s.doesNotCover)]);
+
+    const mergedBody =
+      typeof input.body === "string" && input.body.trim().length > 0
+        ? input.body
+        : [
+            targetDetail.body.trim(),
+            ...sourceDetails
+              .filter((s) => s.body.trim().length > 0)
+              .map((s) => `## 合并自职能：${s.name} (${s.slug})\n\n${s.body.trim()}`),
+          ]
+            .filter(Boolean)
+            .join("\n\n");
+
+    const nextTitle =
+      typeof input.title === "string" && input.title.trim().length > 0
+        ? input.title.trim().slice(0, 64)
+        : targetDetail.name;
+    const nextSummary =
+      typeof input.summary === "string" && input.summary.trim().length > 0
+        ? input.summary.trim()
+        : targetDetail.summary;
+
+    const { newRevId, copiedCaseCount } = inImmediateTx(this.db, () => {
+      // Deep-copy active cases from every source function into targetFunctionId
+      const existingCaseKeys = new Set<string>(
+        targetDetail.cases.map((c) => `${c.kind}:${c.title.trim().toLowerCase()}`),
+      );
+      const insCase = this.db.prepare(
+        `INSERT INTO sf_function_cases
+         (case_id, function_id, kind, source_kind, source_ref, title, input_json,
+          expected_behavior, avoid_behavior, status, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+      );
+      let casesCopied = 0;
+      for (const sd of sourceDetails) {
+        const srcCases = this.db
+          .prepare("SELECT * FROM sf_function_cases WHERE function_id = ? AND status = 'active' ORDER BY created_at ASC")
+          .all(sd.functionId);
+        for (const sc of srcCases) {
+          const title = String(sc.title ?? "").trim();
+          const kind = String(sc.kind ?? "calibration");
+          const key = `${kind}:${title.toLowerCase()}`;
+          if (existingCaseKeys.has(key)) continue;
+          existingCaseKeys.add(key);
+          const origRef = String(sc.source_ref ?? "").trim();
+          const nextRef = origRef || `merged_from:${sd.functionId}:${String(sc.case_id)}`;
+          insCase.run(
+            nextId("funcCase"),
+            targetId,
+            kind,
+            String(sc.source_kind ?? "manual"),
+            nextRef,
+            title,
+            String(sc.input_json ?? "{}"),
+            String(sc.expected_behavior ?? ""),
+            String(sc.avoid_behavior ?? ""),
+            input.actorId,
+            now,
+            now,
+          );
+          casesCopied += 1;
+        }
+      }
+
+      const maxRevRow = this.db
+        .prepare("SELECT MAX(revision) AS mv FROM sf_function_revisions WHERE function_id = ?")
+        .get(targetId);
+      const nextRev = Math.max(targetDetail.revision, Number(maxRevRow?.mv ?? 0)) + 1;
+
+      if (targetStatus === "published") {
+        this.db
+          .prepare("UPDATE sf_function_revisions SET status = 'superseded' WHERE function_id = ? AND status = 'published'")
+          .run(targetId);
+      }
+
+      const revContext: Record<string, unknown> = {
+        proposalKind: "merge",
+        mergeStrategy: "deep_copy",
+        mergedFrom: uniqueSourceIds,
+        mergedFromSlugs: sourceDetails.map((s) => s.slug),
+        copiedStepCount,
+        copiedCaseCount: casesCopied,
+        covers: mergedCovers,
+        doesNotCover: mergedDoesNotCover,
+      };
+
+      const createdRevId = this.insertRevisionWithSteps({
+        functionId: targetId,
+        revision: nextRev,
+        body: mergedBody,
+        steps: finalSteps,
+        status: targetStatus,
+        actorId: input.actorId,
+        now,
+        whyChange: input.whyChange ?? `深拷贝合并职能：${sourceDetails.map((s) => s.name).join("、")}`,
+        predictionJson: input.predictionJson ?? { expectedImpact: "收敛重叠职能并保留全部历史案例与步骤" },
+        contextJson: revContext,
+        publishedAt: targetStatus === "published" ? now : null,
+        decidedBy: targetStatus === "published" ? input.actorId : null,
+        decidedAt: targetStatus === "published" ? now : null,
+      });
+
+      if (targetStatus === "published") {
+        this.db
+          .prepare(
+            `UPDATE sf_functions
+             SET name = ?, summary = ?, status = 'published', revision = ?, current_revision_id = ?,
+                 covers_json = ?, does_not_cover_json = ?, failure_streak = 0, blocked_reason = NULL, updated_at = ?
+             WHERE function_id = ?`,
+          )
+          .run(
+            nextTitle,
+            nextSummary,
+            nextRev,
+            createdRevId,
+            JSON.stringify(mergedCovers),
+            JSON.stringify(mergedDoesNotCover),
+            now,
+            targetId,
+          );
+      } else {
+        this.db
+          .prepare("UPDATE sf_functions SET updated_at = ? WHERE function_id = ?")
+          .run(now, targetId);
+      }
+
+      // Deprecate every source function as read-only archive + write `superseded_by` relation + op log
+      const depStmt = this.db.prepare(
+        "UPDATE sf_functions SET status = 'deprecated', updated_at = ? WHERE function_id = ?",
+      );
+      const relStmt = this.db.prepare(
+        `INSERT OR IGNORE INTO sf_function_relations (from_id, rel, to_id, created_at, created_by)
+         VALUES (?, 'superseded_by', ?, ?, ?)`,
+      );
+      const opStmt = this.db.prepare(
+        `INSERT INTO sf_function_ops (op_id, function_id, op, actor, revision, payload_json, at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      );
+
+      for (const sd of sourceDetails) {
+        depStmt.run(now, sd.functionId);
+        relStmt.run(sd.functionId, targetId, now, input.actorId);
+        opStmt.run(
+          nextId("funcOp"),
+          sd.functionId,
+          "status",
+          input.actorId,
+          sd.revision,
+          JSON.stringify({
+            from: sd.status,
+            to: "deprecated",
+            reason: `merged_into:${targetId}`,
+            mergedInto: targetId,
+            targetRevisionId: createdRevId,
+            mergeStrategy: "deep_copy",
+          }),
+          now,
+        );
+      }
+
+      opStmt.run(
+        nextId("funcOp"),
+        targetId,
+        "update",
+        input.actorId,
+        nextRev,
+        JSON.stringify({
+          action: "functions_merged",
+          mergedFrom: uniqueSourceIds,
+          mergeStrategy: "deep_copy",
+          revisionId: createdRevId,
+          revision: nextRev,
+          copiedStepCount,
+          copiedCaseCount: casesCopied,
+          targetStatus,
+        }),
+        now,
+      );
+
+      return { newRevId: createdRevId, copiedCaseCount: casesCopied };
+    });
+
+    return {
+      ok: true,
+      result: {
+        target: this.getFunctionDetail(targetId)!,
+        revision: this.getFunctionRevision(newRevId)!,
+        deprecatedSourceIds: uniqueSourceIds,
+        copiedStepCount,
+        copiedCaseCount,
+      },
+    };
+  }
+
   setFunctionStatus(functionId: string, status: FunctionStatus, actorId: string, reason?: string): FunctionDetailView | null {
     const existing = this.db.prepare("SELECT * FROM sf_functions WHERE function_id = ?").get(functionId);
     if (!existing) return null;
     const now = nowIso();
+    const curRevId = strOrNull(existing.current_revision_id);
     inImmediateTx(this.db, () => {
       this.db
         .prepare(
@@ -1016,6 +1852,26 @@ export class M2BotsFunctionsStore {
            WHERE function_id = ?`,
         )
         .run(status, status, status, reason ?? null, now, functionId);
+
+      if (status === "published" && curRevId) {
+        this.db
+          .prepare(
+            `UPDATE sf_function_revisions
+             SET status = 'superseded'
+             WHERE function_id = ? AND status = 'published' AND revision_id <> ?`,
+          )
+          .run(functionId, curRevId);
+        this.db
+          .prepare(
+            `UPDATE sf_function_revisions
+             SET status = 'published',
+                 decided_by = COALESCE(decided_by, ?),
+                 decided_at = COALESCE(decided_at, ?),
+                 published_at = COALESCE(published_at, ?)
+             WHERE revision_id = ?`,
+          )
+          .run(actorId, now, now, curRevId);
+      }
 
       this.db
         .prepare(

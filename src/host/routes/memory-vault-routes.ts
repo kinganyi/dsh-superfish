@@ -2,6 +2,11 @@
  * Search, 2-Hop Provenance, Memories, Personal Vault, Inject Preview & Push Evaluate HTTP Routes
  * (`src/host/routes/memory-vault-routes.ts`).
  */
+import {
+  isValidMemoryLinkRel,
+  normalizeBrainGraphDepth,
+} from "../../domain/cognitive-graph.ts";
+import type { MemoryDecayClass } from "../../domain/memory-scope.ts";
 import type { ProvenanceNodeKind } from "../../domain/search-provenance.ts";
 import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
 
@@ -24,6 +29,7 @@ export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<bo
   if (method === "GET" && subpath === "/search") {
     const q = sp.get("q") ?? "";
     const caller = sp.get("caller") === "ai" ? "ai" : "human";
+    if (caller === "ai" && !rctx.requireOwner()) return true;
     const includeCorpus = sp.get("includeCorpus") !== "0";
     const limit = Number(sp.get("limit") ?? 20);
     await rctx.respondDomain(
@@ -73,6 +79,15 @@ export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<bo
     const kind = ["fact", "rule", "lesson", "procedure", "episode", "identity", "artifact", "preference"].includes(String(b.kind))
       ? (String(b.kind) as "fact" | "rule" | "lesson" | "procedure" | "episode" | "identity" | "artifact" | "preference")
       : "fact";
+    const supersedesEntryId =
+      typeof b.supersedesEntryId === "string" && b.supersedesEntryId.trim().length > 0
+        ? b.supersedesEntryId.trim()
+        : undefined;
+    const rawDecay = typeof b.decayClass === "string" ? b.decayClass.trim().toLowerCase() : "";
+    const decayClass: MemoryDecayClass | undefined =
+      rawDecay === "permanent" || rawDecay === "slow" || rawDecay === "fast"
+        ? rawDecay
+        : undefined;
     await rctx.respondDomain(
       deps.engine.writeMemory({
         scopeKind,
@@ -82,11 +97,116 @@ export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<bo
         body: String(b.body ?? ""),
         tags: Array.isArray(b.tags) ? b.tags.map(String) : [],
         aiVisible: b.aiVisible !== false,
+        ...(supersedesEntryId ? { supersedesEntryId } : {}),
+        ...(decayClass ? { decayClass } : {}),
         createdByKind: isOwner ? "human" : "worker",
         createdById: actor,
         origin: isOwner ? "human" : "import",
       }),
       201,
+    );
+    return true;
+  }
+
+  if (method === "POST" && subpath === "/memories/links") {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const fromEntryId = typeof b.fromEntryId === "string" ? b.fromEntryId.trim() : "";
+    const toEntryId = typeof b.toEntryId === "string" ? b.toEntryId.trim() : "";
+    const rawRel = typeof b.rel === "string" ? b.rel.trim() : "";
+    if (!fromEntryId || !toEntryId) {
+      rctx.sendJson(400, false, null, {
+        code: "INVALID_LINK_ENDPOINTS",
+        message: "fromEntryId 与 toEntryId 均不能为空",
+      });
+      return true;
+    }
+    if (!isValidMemoryLinkRel(rawRel)) {
+      rctx.sendJson(400, false, null, {
+        code: "INVALID_MEMORY_LINK_REL",
+        message: `不支持的记忆关联类型：${rawRel || "(empty)"}`,
+      });
+      return true;
+    }
+    const actor = rctx.actorFromBody(b, isOwner);
+    const weight =
+      typeof b.weight === "number" && Number.isFinite(b.weight)
+        ? b.weight
+        : undefined;
+    await rctx.respondDomain(
+      deps.engine.linkMemories({
+        fromEntryId,
+        toEntryId,
+        rel: rawRel,
+        ...(weight !== undefined ? { weight } : {}),
+        createdBy: actor,
+      }),
+    );
+    return true;
+  }
+
+  if (method === "GET" && subpath === "/graph/dual-brain") {
+    const humanDepth = normalizeBrainGraphDepth(sp.get("humanDepth"), 1);
+    const aiDepth = normalizeBrainGraphDepth(sp.get("aiDepth"), 1);
+    const humanFocusId = sp.get("humanFocusId") ?? undefined;
+    const aiFocusId = sp.get("aiFocusId") ?? undefined;
+    const rawMax = sp.get("maxNodesPerSide");
+    const parsedMax = rawMax !== null ? Number(rawMax) : undefined;
+    await rctx.respondDomain(
+      deps.engine.getDualBrainGraph({
+        humanDepth,
+        aiDepth,
+        ...(humanFocusId ? { humanFocusId } : {}),
+        ...(aiFocusId ? { aiFocusId } : {}),
+        ...(parsedMax !== undefined && Number.isFinite(parsedMax) ? { maxNodesPerSide: parsedMax } : {}),
+      }),
+    );
+    return true;
+  }
+
+  if (method === "POST" && subpath === "/graph/backfill-tags") {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const actor = rctx.actorFromBody(parsedBody.body, isOwner);
+    await rctx.respondDomain(
+      deps.engine.backfillVaultTags(actor, rctx.panelAttribution(isOwner, actor)),
+    );
+    return true;
+  }
+
+  if (method === "POST" && subpath === "/graph/build-links") {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const actor = rctx.actorFromBody(b, isOwner);
+    await rctx.respondDomain(
+      deps.engine.buildMemoryLinksBatch(
+        {
+          scopeKind: typeof b.scopeKind === "string" && b.scopeKind.trim() ? b.scopeKind.trim() : undefined,
+          scopeId: typeof b.scopeId === "string" && b.scopeId.trim() ? b.scopeId.trim() : undefined,
+          maxSemanticPerEntry:
+            typeof b.maxSemanticPerEntry === "number" && Number.isFinite(b.maxSemanticPerEntry)
+              ? b.maxSemanticPerEntry
+              : undefined,
+        },
+        actor,
+        rctx.panelAttribution(isOwner, actor),
+      ),
+    );
+    return true;
+  }
+
+  if (method === "GET" && subpath === "/vault/tags") {
+    const rawLimit = sp.get("limit");
+    const parsedLimit = rawLimit !== null ? Number(rawLimit) : undefined;
+    await rctx.respondDomain(
+      deps.engine.listVaultTags(
+        parsedLimit !== undefined && Number.isFinite(parsedLimit) ? parsedLimit : undefined,
+      ),
     );
     return true;
   }
@@ -203,8 +323,9 @@ export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<bo
     return true;
   }
 
-  // Read-only POST computations (exempt from non-GET owner gate)
+  // Owner-gated inject preview (strictly zero DB side effects: recordAccess=false)
   if (method === "POST" && subpath === "/inject/preview") {
+    if (!rctx.requireOwner()) return true;
     const parsedBody = await rctx.readJsonBodyOrReply();
     if (!parsedBody) return true;
     const b = parsedBody.body;
@@ -215,12 +336,15 @@ export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<bo
         sessionUid: typeof b.sessionUid === "string" ? b.sessionUid : null,
         query: typeof b.query === "string" ? b.query : undefined,
         maxMemories: typeof b.maxMemories === "number" ? b.maxMemories : 5,
+        recordAccess: false,
       }),
     );
     return true;
   }
 
+  // Owner-gated push evaluation (persists `mem_push_log` entries)
   if (method === "POST" && subpath === "/push/evaluate") {
+    if (!rctx.requireOwner()) return true;
     const parsedBody = await rctx.readJsonBodyOrReply();
     if (!parsedBody) return true;
     const b = parsedBody.body;

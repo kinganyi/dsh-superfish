@@ -5,6 +5,7 @@
  *  - `superfish_pull_analysis_batch`
  *  - `superfish_report_analysis_batch`
  */
+import type { AnalysisGroupKind } from "../domain/decision-evolution.ts";
 import type { EngineForTools } from "../domain/engine.ts";
 import {
   DEFAULT_TOOL_OUTPUT,
@@ -24,6 +25,13 @@ export interface AnalysisToolsDeps {
   }) => void;
 }
 
+const VALID_TOOL_ANALYSIS_GROUPS: readonly AnalysisGroupKind[] = [
+  "vault_analysis",
+  "corpus_triage",
+  "corpus_distill",
+  "memory_consolidate",
+];
+
 export function buildAnalysisToolDefinitions(
   deps: AnalysisToolsDeps,
 ): readonly DshToolDefinitionLike[] {
@@ -31,14 +39,15 @@ export function buildAnalysisToolDefinitions(
     {
       name: "superfish_pull_analysis_batch",
       description:
-        "为「知识库分析组」或「语料分析组」拉取下一批断点可续的只读样本（自动标记当前分析会话防递归，绝不修改原始档案库）。",
+        "为「知识库分析组」「语料分析组」或「记忆整理与职能打磨组」拉取下一批断点可续的只读样本（自动标记当前分析会话防递归，绝不修改原始档案库）。",
       parameters: {
         type: "object",
         properties: {
           groupKind: {
             type: "string",
-            enum: ["vault_analysis", "corpus_triage", "corpus_distill"],
-            description: "vault_analysis（知识库分类与提炼）| corpus_triage（语料一阶粗筛）| corpus_distill（高价值二阶深炼）",
+            enum: ["vault_analysis", "corpus_triage", "corpus_distill", "memory_consolidate"],
+            description:
+              "vault_analysis（知识库分类与提炼）| corpus_triage（语料一阶粗筛）| corpus_distill（高价值二阶深炼）| memory_consolidate（记忆整理与职能打磨）",
           },
           batchSize: { type: "integer", description: "单批样本数量（知识库建议 10，语料粗筛建议 50）" },
           analystSessionUid: { type: "string", description: "当前分析者会话 ID，系统将自动标记防递归" },
@@ -66,8 +75,9 @@ export function buildAnalysisToolDefinitions(
         if (!actor.ok) {
           return toolErrorResponse("superfish_pull_analysis_batch", actor.error, actor.message);
         }
-        const gk = ["vault_analysis", "corpus_triage", "corpus_distill"].includes(String(args.groupKind))
-          ? (String(args.groupKind) as "vault_analysis" | "corpus_triage" | "corpus_distill")
+        const rawGk = String(args.groupKind ?? "");
+        const gk: AnalysisGroupKind = VALID_TOOL_ANALYSIS_GROUPS.includes(rawGk as AnalysisGroupKind)
+          ? (rawGk as AnalysisGroupKind)
           : "vault_analysis";
         // Security invariant: when host context provides a trusted session, FORCE bind to it!
         // Never trust caller-supplied `analystSessionUid` to poison another normal session with `is_analyst=1`.
@@ -175,7 +185,8 @@ export function buildAnalysisToolDefinitions(
           },
           proposals: {
             type: "array",
-            description: "提炼候选提案 [{ scopeId, kind: rule|lesson|procedure|preference, title, body }]",
+            description:
+              "提炼候选提案 [{ scopeId, kind: rule|lesson|procedure|preference, title, body, tags?, supersedesEntryId?, sourceRefs? }]",
             items: {
               type: "object",
               properties: {
@@ -183,6 +194,20 @@ export function buildAnalysisToolDefinitions(
                 kind: { type: "string", enum: ["rule", "lesson", "procedure", "preference"] },
                 title: { type: "string" },
                 body: { type: "string" },
+                tags: {
+                  type: "array",
+                  description: "可选：标签数组",
+                  items: { type: "string" },
+                },
+                supersedesEntryId: {
+                  type: "string",
+                  description: "可选：被该提案修订/取代的既有记忆 ID",
+                },
+                sourceRefs: {
+                  type: "array",
+                  description: "可选：溯源引用列表",
+                  items: { type: "string" },
+                },
               },
               required: ["title", "body"],
             },
@@ -228,17 +253,34 @@ export function buildAnalysisToolDefinitions(
         const proposals = Array.isArray(args.proposals)
           ? args.proposals
               .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
-              .map((x) => ({
-                scopeId:
-                  typeof x.scopeId === "string" && x.scopeId.trim().length > 0
-                    ? x.scopeId.trim()
-                    : "通用经验",
-                kind: (["rule", "lesson", "procedure", "preference"].includes(String(x.kind))
-                  ? String(x.kind)
-                  : "lesson") as "rule" | "lesson" | "procedure" | "preference",
-                title: String(x.title ?? ""),
-                body: String(x.body ?? ""),
-              }))
+              .map((x) => {
+                const tags = Array.isArray(x.tags)
+                  ? x.tags
+                      .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+                      .map((t) => t.trim().slice(0, 48))
+                  : undefined;
+                const supersedesEntryId =
+                  typeof x.supersedesEntryId === "string" && x.supersedesEntryId.trim().length > 0
+                    ? x.supersedesEntryId.trim()
+                    : undefined;
+                const sourceRefs = Array.isArray(x.sourceRefs)
+                  ? x.sourceRefs.filter((r) => r !== null && r !== undefined && String(r).trim().length > 0)
+                  : undefined;
+                return {
+                  scopeId:
+                    typeof x.scopeId === "string" && x.scopeId.trim().length > 0
+                      ? x.scopeId.trim()
+                      : "通用经验",
+                  kind: (["rule", "lesson", "procedure", "preference"].includes(String(x.kind))
+                    ? String(x.kind)
+                    : "lesson") as "rule" | "lesson" | "procedure" | "preference",
+                  title: String(x.title ?? ""),
+                  body: String(x.body ?? ""),
+                  ...(tags && tags.length > 0 ? { tags } : {}),
+                  ...(supersedesEntryId ? { supersedesEntryId } : {}),
+                  ...(sourceRefs && sourceRefs.length > 0 ? { sourceRefs } : {}),
+                };
+              })
           : undefined;
         const res = deps.engine.reportAnalysisBatch({
           batchId: String(args.batchId ?? ""),

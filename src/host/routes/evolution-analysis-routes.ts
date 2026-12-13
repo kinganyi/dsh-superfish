@@ -3,7 +3,22 @@
  * (`src/host/routes/evolution-analysis-routes.ts`).
  */
 import { normalizeScopeIdZh } from "../../app/llm-runtime-helper.ts";
+import type { AnalysisGroupKind } from "../../domain/decision-evolution.ts";
 import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
+
+const VALID_ANALYSIS_GROUP_KINDS: readonly AnalysisGroupKind[] = [
+  "vault_analysis",
+  "corpus_triage",
+  "corpus_distill",
+  "memory_consolidate",
+];
+
+function parseAnalysisGroupKind(raw: unknown): AnalysisGroupKind {
+  const s = String(raw ?? "");
+  return VALID_ANALYSIS_GROUP_KINDS.includes(s as AnalysisGroupKind)
+    ? (s as AnalysisGroupKind)
+    : "vault_analysis";
+}
 
 export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Promise<boolean> {
   const { method, subpath, seg, isOwner, deps } = rctx;
@@ -181,14 +196,12 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
     return true;
   }
 
-  if (method === "POST" && subpath === "/analysis/batches/pull") {
+  if (method === "POST" && (subpath === "/analysis/batches/pull" || subpath === "/analysis/batches/run")) {
     if (!rctx.requireOwner()) return true;
     const parsedBody = await rctx.readJsonBodyOrReply();
     if (!parsedBody) return true;
     const b = parsedBody.body;
-    const gk = ["vault_analysis", "corpus_triage", "corpus_distill"].includes(String(b.groupKind))
-      ? (String(b.groupKind) as "vault_analysis" | "corpus_triage" | "corpus_distill")
-      : "vault_analysis";
+    const gk = parseAnalysisGroupKind(b.groupKind);
     const order = b.order === "oldest" ? "oldest" : "newest";
     const includeSubagents = b.includeSubagents === true;
     const analystSessionUid = typeof b.analystSessionUid === "string" ? b.analystSessionUid : null;
@@ -210,7 +223,8 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
         sessionUid: analystSessionUid.trim(),
       });
     }
-    const shouldAutoRun = b.autoRun === true && pulled.data.items.length > 0 && Boolean(deps.analysisRunner);
+    const wantsAutoRun = subpath === "/analysis/batches/run" ? b.autoRun !== false : b.autoRun === true;
+    const shouldAutoRun = wantsAutoRun && pulled.data.items.length > 0 && Boolean(deps.analysisRunner);
     if (shouldAutoRun && deps.analysisRunner) {
       deps.analysisRunner.startBatch(pulled.data.batch, pulled.data.items);
     }
@@ -287,14 +301,31 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
     const proposals = Array.isArray(b.proposals)
       ? b.proposals
           .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
-          .map((x) => ({
-            scopeId: normalizeScopeIdZh(x.scopeId),
-            kind: (["rule", "lesson", "procedure", "preference"].includes(String(x.kind))
-              ? String(x.kind)
-              : "lesson") as "rule" | "lesson" | "procedure" | "preference",
-            title: String(x.title ?? ""),
-            body: String(x.body ?? ""),
-          }))
+          .map((x) => {
+            const tags = Array.isArray(x.tags)
+              ? x.tags
+                  .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
+                  .map((t) => t.trim().slice(0, 48))
+              : undefined;
+            const supersedesEntryId =
+              typeof x.supersedesEntryId === "string" && x.supersedesEntryId.trim().length > 0
+                ? x.supersedesEntryId.trim()
+                : undefined;
+            const sourceRefs = Array.isArray(x.sourceRefs)
+              ? x.sourceRefs.filter((r) => r !== null && r !== undefined && String(r).trim().length > 0)
+              : undefined;
+            return {
+              scopeId: normalizeScopeIdZh(x.scopeId),
+              kind: (["rule", "lesson", "procedure", "preference"].includes(String(x.kind))
+                ? String(x.kind)
+                : "lesson") as "rule" | "lesson" | "procedure" | "preference",
+              title: String(x.title ?? ""),
+              body: String(x.body ?? ""),
+              ...(tags && tags.length > 0 ? { tags } : {}),
+              ...(supersedesEntryId ? { supersedesEntryId } : {}),
+              ...(sourceRefs && sourceRefs.length > 0 ? { sourceRefs } : {}),
+            };
+          })
       : undefined;
     await rctx.respondDomain(
       deps.engine.reportAnalysisBatch({

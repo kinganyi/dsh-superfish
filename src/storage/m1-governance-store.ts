@@ -14,59 +14,13 @@ import type {
   DocRecordView,
   RoomMessageDeliveryStatus,
   RoomMessageView,
-  SessionView,
 } from "../domain/projects.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
-import { mapRoomMessageRow, type M1ProjectsStore } from "./m1-projects-store.ts";
+import type { M1ProjectsStore } from "./m1-projects-store.ts";
+import { mapGoalProposalRow, mapMembershipRow, mapRoomMessageRow } from "./m1-shared.ts";
 import { parseJsonSafe } from "./store-helpers.ts";
 
-export function mapMembershipRow(r: Record<string, unknown>): ProjectMembershipView {
-  return {
-    membershipId: String(r.membership_id),
-    projectId: String(r.project_id),
-    streamId: r.stream_id === null || r.stream_id === undefined ? null : String(r.stream_id),
-    streamName: r.stream_name === null || r.stream_name === undefined ? null : String(r.stream_name),
-    botId: String(r.bot_id),
-    botName: String(r.bot_name ?? r.bot_id),
-    role: String(r.role) as ProjectMemberRole,
-    sessionUid: r.session_uid === null || r.session_uid === undefined ? null : String(r.session_uid),
-    hostSessionId: r.host_session_id === null || r.host_session_id === undefined ? null : String(r.host_session_id),
-    sessionTitle: r.session_title === null || r.session_title === undefined ? null : String(r.session_title),
-    sessionStatus:
-      r.session_status === null || r.session_status === undefined
-        ? null
-        : (String(r.session_status) as SessionView["status"]),
-    presetId: String(r.preset_id ?? "standard"),
-    title: String(r.title ?? ""),
-    status: String(r.status) as "active" | "inactive",
-    assignedBy: String(r.assigned_by ?? "owner"),
-    createdAt: String(r.created_at),
-    updatedAt: String(r.updated_at),
-  };
-}
-
-export function mapGoalProposalRow(r: Record<string, unknown>): GoalProposalView {
-  return {
-    proposalId: String(r.proposal_id),
-    projectId: String(r.project_id),
-    baseDocId: r.base_doc_id === null || r.base_doc_id === undefined ? null : String(r.base_doc_id),
-    baseVersion: Number(r.base_version ?? 0),
-    title: String(r.title),
-    proposedContent: String(r.proposed_content),
-    rationale: String(r.rationale ?? ""),
-    sourceMessageId: r.source_message_id === null || r.source_message_id === undefined ? null : String(r.source_message_id),
-    proposedByKind: String(r.proposed_by_kind) as "bot" | "human" | "panel",
-    proposedById: String(r.proposed_by_id),
-    status: String(r.status) as GoalProposalStatus,
-    appliedDocId: r.applied_doc_id === null || r.applied_doc_id === undefined ? null : String(r.applied_doc_id),
-    decidedBy: r.decided_by === null || r.decided_by === undefined ? null : String(r.decided_by),
-    decidedAt: r.decided_at === null || r.decided_at === undefined ? null : String(r.decided_at),
-    decisionNote: String(r.decision_note ?? ""),
-    createdAt: String(r.created_at),
-    updatedAt: String(r.updated_at),
-  };
-}
-
+export { mapGoalProposalRow, mapMembershipRow };
 
 export interface AssignProjectRoleStoreParams {
   readonly projectKey: string;

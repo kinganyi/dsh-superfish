@@ -290,8 +290,9 @@ export async function tryHandleSettingsExecutorsRoutes(rctx: RouteContext): Prom
     return true;
   }
 
-  // Read-only POST computation (exempt from non-GET owner gate)
+  // Owner-gated policy evaluation; defaults to pure evaluation (writeAudit=false) unless owner explicitly opts in.
   if (method === "POST" && subpath === "/policies/evaluate") {
+    if (!rctx.requireOwner()) return true;
     const parsedBody = await rctx.readJsonBodyOrReply();
     if (!parsedBody) return true;
     const b = parsedBody.body;
@@ -309,7 +310,7 @@ export async function tryHandleSettingsExecutorsRoutes(rctx: RouteContext): Prom
         scopeKind,
         scopeId: String(b.scopeId ?? "*"),
         humanApprovalVerified: isOwner && b.humanApprovalVerified === true,
-        writeAudit: b.writeAudit !== false,
+        writeAudit: isOwner && b.writeAudit === true,
         attribution: {
           actorKind,
           actorId: String(b.actorId ?? "unknown"),

@@ -513,18 +513,89 @@ export interface BotDetailDto extends BotBriefDto {
   readonly mountedFunctions: readonly FunctionBriefDto[];
 }
 
+export type FunctionRevisionStatusDto =
+  | "draft"
+  | "proposed"
+  | "admitted"
+  | "published"
+  | "superseded"
+  | "rolled_back"
+  | "rejected"
+  | "withdrawn";
+
+export type FunctionProposalKindDto = "create" | "improve" | "deprecate" | "merge";
+
+export interface FunctionStepDto {
+  readonly stepId: string;
+  readonly revisionId?: string;
+  readonly ordinal: number;
+  readonly title: string;
+  readonly instruction: string;
+  readonly acceptance: string;
+  readonly evidenceRequired: boolean;
+}
+
+export interface FunctionStepDraftDto {
+  readonly ordinal?: number;
+  readonly title: string;
+  readonly instruction: string;
+  readonly acceptance: string;
+  readonly evidenceRequired?: boolean;
+}
+
 export interface FunctionRevisionDto {
   readonly revisionId: string;
   readonly functionId: string;
   readonly revision: number;
-  readonly status: "draft" | "proposed" | "published" | "rejected" | "superseded";
+  readonly status: FunctionRevisionStatusDto;
   readonly body: string;
   readonly covers?: readonly string[];
   readonly doesNotCover?: readonly string[];
   readonly whyChange?: string | null;
+  readonly rootCause?: string | null;
+  readonly gatesJson?: Readonly<Record<string, unknown>>;
+  readonly predictionJson?: Readonly<Record<string, unknown>>;
+  readonly observedJson?: Readonly<Record<string, unknown>>;
+  readonly contextJson?: Readonly<Record<string, unknown>>;
+  readonly utilityJson?: Readonly<Record<string, unknown>>;
+  readonly memEntryId?: string | null;
+  readonly admissionId?: string | null;
+  readonly approvalId?: string | null;
+  readonly proposedBy?: string;
   readonly createdBy?: string;
   readonly createdAt: string;
   readonly updatedAt?: string;
+  readonly decidedBy?: string | null;
+  readonly decidedAt?: string | null;
+  readonly publishedAt?: string | null;
+  readonly steps?: readonly FunctionStepDto[];
+}
+
+export interface MergeFunctionsPayload {
+  readonly targetFunctionId: string;
+  readonly sourceFunctionIds: readonly string[];
+  readonly title?: string;
+  readonly summary?: string;
+  readonly body?: string;
+  readonly steps?: readonly FunctionStepDraftDto[];
+  readonly covers?: readonly string[];
+  readonly doesNotCover?: readonly string[];
+  readonly whyChange?: string;
+  readonly predictionJson?: Readonly<Record<string, unknown>>;
+  readonly targetStatus?: "published" | "proposed";
+}
+
+export interface MergeFunctionsResultDto {
+  readonly target: FunctionDetailDto;
+  readonly revision: FunctionRevisionDto;
+  readonly deprecatedSourceIds: readonly string[];
+  readonly copiedStepCount: number;
+  readonly copiedCaseCount: number;
+}
+
+export interface PublishFunctionRevisionResultDto {
+  readonly detail: FunctionDetailDto;
+  readonly revision: FunctionRevisionDto;
 }
 
 export interface FunctionDetailDto {
@@ -544,14 +615,7 @@ export interface FunctionDetailDto {
   readonly failureStreak: number;
   readonly blockedReason: string | null;
   readonly body: string;
-  readonly steps: ReadonlyArray<{
-    readonly stepId: string;
-    readonly ordinal: number;
-    readonly title: string;
-    readonly instruction: string;
-    readonly acceptance: string;
-    readonly evidenceRequired: boolean;
-  }>;
+  readonly steps: readonly FunctionStepDto[];
   readonly cases: ReadonlyArray<{
     readonly caseId: string;
     readonly kind: "golden" | "negative" | "calibration" | "regression";
@@ -795,6 +859,8 @@ export interface DecisionProposalDto {
   readonly editCount: number;
   readonly adoptedEditId: string | null;
   readonly publishedEntryId: string | null;
+  readonly tags?: readonly string[];
+  readonly supersedesEntryId?: string | null;
   readonly proposedBy: string;
   readonly proposedAt: string;
   readonly decidedBy: string | null;
@@ -811,9 +877,15 @@ export interface PendingApprovalCardDto {
   readonly note: string;
 }
 
+export type AnalysisGroupKindDto =
+  | "vault_analysis"
+  | "corpus_triage"
+  | "corpus_distill"
+  | "memory_consolidate";
+
 export interface AnalysisBatchDto {
   readonly batchId: string;
-  readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
+  readonly groupKind: AnalysisGroupKindDto;
   readonly stage: number;
   readonly cursorStart: number;
   readonly cursorEnd: number;
@@ -1371,7 +1443,7 @@ export interface RebindMissingVaultRootResultDto {
 }
 
 export interface PullAnalysisBatchRequestDto {
-  readonly groupKind: "vault_analysis" | "corpus_triage" | "corpus_distill";
+  readonly groupKind: AnalysisGroupKindDto;
   readonly batchSize?: number;
   readonly autoRun?: boolean;
   readonly analystSessionUid?: string | null;
@@ -1481,6 +1553,76 @@ export interface ChannelDispatchResultDto {
   readonly policyLayer?: string;
   readonly externalMessageId?: string | null;
   readonly dryRun?: boolean;
+}
+
+// ── Phase C Cognitive Dual-Brain Graph & Memory Link DTOs ────────────────────
+
+export type BrainGraphDepth = 1 | 2 | 3 | "all";
+export type BrainGraphNodeKind = "vault_doc" | "function" | "memory";
+
+export interface BrainGraphNodeDto {
+  readonly id: string;
+  readonly label: string;
+  readonly kind: BrainGraphNodeKind;
+  readonly groupKey: string;
+  readonly colorTag: string;
+  readonly degree: number;
+  readonly hop: number;
+  readonly meta: Readonly<Record<string, unknown>>;
+}
+
+export interface BrainGraphEdgeDto {
+  readonly id: string;
+  readonly from: string;
+  readonly to: string;
+  readonly rel: string;
+  readonly weight: number;
+  readonly dashed: boolean;
+}
+
+export interface BrainGraphSideDto {
+  readonly nodes: readonly BrainGraphNodeDto[];
+  readonly edges: readonly BrainGraphEdgeDto[];
+  readonly availableTags: readonly string[];
+  readonly depth: BrainGraphDepth;
+  readonly totalNodesInDb: number;
+  readonly truncated: boolean;
+}
+
+export interface DualBrainGraphDto {
+  readonly human: BrainGraphSideDto;
+  readonly ai: BrainGraphSideDto;
+  readonly stats: {
+    readonly humanTotalDocs: number;
+    readonly humanTotalLinks: number;
+    readonly humanTotalTags: number;
+    readonly aiTotalFunctions: number;
+    readonly aiPublishedFunctions: number;
+    readonly aiTotalMemories: number;
+    readonly aiTotalLinks: number;
+  };
+}
+
+export interface VaultTagStatDto {
+  readonly tag: string;
+  readonly count: number;
+  readonly sources: readonly ("frontmatter" | "inline")[];
+}
+
+export interface VaultTagBackfillDto {
+  readonly docsScanned: number;
+  readonly tagsInserted: number;
+}
+
+export interface BuildMemoryLinksBatchDto {
+  readonly entriesScanned: number;
+  readonly createdTotal: number;
+  readonly byRel: {
+    readonly supersedes: number;
+    readonly provenance: number;
+    readonly semantic: number;
+    readonly same_scope: number;
+  };
 }
 
 export type FetchResult<T> =
@@ -1654,6 +1796,68 @@ export interface SuperfishApiClient {
   dispatchNotification(
     body: ChannelNotifyRequestDto,
   ): Promise<FetchResult<ChannelDispatchResultDto>>;
+  getDualBrainGraph(params?: {
+    readonly humanDepth?: BrainGraphDepth;
+    readonly aiDepth?: BrainGraphDepth;
+    readonly humanFocusId?: string | null;
+    readonly aiFocusId?: string | null;
+    readonly maxNodesPerSide?: number;
+  }): Promise<FetchResult<DualBrainGraphDto>>;
+  listVaultTags(limit?: number): Promise<FetchResult<readonly VaultTagStatDto[]>>;
+  backfillVaultTags(): Promise<FetchResult<VaultTagBackfillDto>>;
+  buildMemoryLinks(body?: {
+    readonly scopeKind?: string;
+    readonly scopeId?: string;
+    readonly maxSemanticPerEntry?: number;
+  }): Promise<FetchResult<BuildMemoryLinksBatchDto>>;
+  createFunctionRevision(
+    functionId: string,
+    body: {
+      readonly body: string;
+      readonly steps?: readonly FunctionStepDraftDto[];
+      readonly covers?: readonly string[];
+      readonly doesNotCover?: readonly string[];
+      readonly whyChange?: string;
+      readonly rootCause?: string;
+      readonly predictionJson?: Readonly<Record<string, unknown>>;
+      readonly gatesJson?: Readonly<Record<string, unknown>>;
+      readonly contextJson?: Readonly<Record<string, unknown>>;
+      readonly proposalKind?: FunctionProposalKindDto;
+    },
+  ): Promise<FetchResult<FunctionRevisionDto>>;
+  updateFunctionRevision(
+    revisionId: string,
+    patch: {
+      readonly body?: string;
+      readonly steps?: readonly FunctionStepDraftDto[];
+      readonly covers?: readonly string[];
+      readonly doesNotCover?: readonly string[];
+      readonly whyChange?: string;
+      readonly rootCause?: string;
+      readonly predictionJson?: Readonly<Record<string, unknown>>;
+      readonly gatesJson?: Readonly<Record<string, unknown>>;
+      readonly contextJson?: Readonly<Record<string, unknown>>;
+    },
+  ): Promise<FetchResult<FunctionRevisionDto>>;
+  submitFunctionRevision(revisionId: string): Promise<FetchResult<FunctionRevisionDto>>;
+  publishFunctionRevision(
+    revisionId: string,
+    body?: { readonly approvalId?: string | null },
+  ): Promise<FetchResult<PublishFunctionRevisionResultDto>>;
+  mergeFunctions(
+    body: MergeFunctionsPayload,
+  ): Promise<FetchResult<MergeFunctionsResultDto>>;
+  draftFunctionWithAi(
+    functionId: string,
+    body?: {
+      readonly whyChange?: string;
+      readonly memEntryIds?: readonly string[];
+      readonly proposalKind?: FunctionProposalKindDto;
+    },
+  ): Promise<FetchResult<AiTaskDto>>;
+  runAnalysisBatch(
+    body: PullAnalysisBatchRequestDto,
+  ): Promise<FetchResult<PullAnalysisBatchResponseDto>>;
 }
 
 export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): SuperfishApiClient {
@@ -1798,6 +2002,75 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
       return fetcher<ChannelDispatchResultDto>(
         "/notify",
         jsonRequestInit({ actor: "owner", ...body }),
+      );
+    },
+    getDualBrainGraph(params) {
+      const qs = new URLSearchParams();
+      if (params?.humanDepth !== undefined) qs.set("humanDepth", String(params.humanDepth));
+      if (params?.aiDepth !== undefined) qs.set("aiDepth", String(params.aiDepth));
+      if (params?.humanFocusId) qs.set("humanFocusId", params.humanFocusId);
+      if (params?.aiFocusId) qs.set("aiFocusId", params.aiFocusId);
+      if (typeof params?.maxNodesPerSide === "number" && Number.isFinite(params.maxNodesPerSide)) {
+        qs.set("maxNodesPerSide", String(Math.trunc(params.maxNodesPerSide)));
+      }
+      const suffix = qs.toString();
+      return fetcher<DualBrainGraphDto>(`/graph/dual-brain${suffix ? `?${suffix}` : ""}`);
+    },
+    listVaultTags(limit = 50) {
+      const qs = new URLSearchParams();
+      if (Number.isFinite(limit) && limit > 0) qs.set("limit", String(Math.trunc(limit)));
+      const suffix = qs.toString();
+      return fetcher<readonly VaultTagStatDto[]>(`/vault/tags${suffix ? `?${suffix}` : ""}`);
+    },
+    backfillVaultTags() {
+      return fetcher<VaultTagBackfillDto>("/graph/backfill-tags", jsonRequestInit({ actor: "owner" }));
+    },
+    buildMemoryLinks(body) {
+      return fetcher<BuildMemoryLinksBatchDto>(
+        "/graph/build-links",
+        jsonRequestInit({ actor: "owner", ...(body ?? {}) }),
+      );
+    },
+    createFunctionRevision(functionId, body) {
+      return fetcher<FunctionRevisionDto>(
+        `/functions/${encodeURIComponent(functionId)}/revisions`,
+        jsonRequestInit({ actor: "owner", ...body }),
+      );
+    },
+    updateFunctionRevision(revisionId, patch) {
+      return fetcher<FunctionRevisionDto>(
+        `/functions/revisions/${encodeURIComponent(revisionId)}`,
+        jsonRequestInit({ actor: "owner", ...patch }, "PATCH"),
+      );
+    },
+    submitFunctionRevision(revisionId) {
+      return fetcher<FunctionRevisionDto>(
+        `/functions/revisions/${encodeURIComponent(revisionId)}/submit`,
+        jsonRequestInit({ actor: "owner" }),
+      );
+    },
+    publishFunctionRevision(revisionId, body) {
+      return fetcher<PublishFunctionRevisionResultDto>(
+        `/functions/revisions/${encodeURIComponent(revisionId)}/publish`,
+        jsonRequestInit({ actor: "owner", ...(body ?? {}) }),
+      );
+    },
+    mergeFunctions(body) {
+      return fetcher<MergeFunctionsResultDto>(
+        "/functions/merge",
+        jsonRequestInit({ actor: "owner", ...body }),
+      );
+    },
+    draftFunctionWithAi(functionId, body) {
+      return fetcher<AiTaskDto>(
+        `/functions/${encodeURIComponent(functionId)}/draft-ai`,
+        jsonRequestInit({ actor: "owner", ...(body ?? {}) }),
+      );
+    },
+    runAnalysisBatch(body) {
+      return fetcher<PullAnalysisBatchResponseDto>(
+        "/analysis/batches/run",
+        jsonRequestInit({ autoRun: true, ...body }),
       );
     },
   };

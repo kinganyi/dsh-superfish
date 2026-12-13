@@ -4,14 +4,36 @@
  */
 import { join } from "node:path";
 import {
+  isValidMemoryLinkRel,
+  normalizeBrainGraphDepth,
+  type BrainGraphEdge,
+  type BrainGraphNode,
+  type BuildMemoryLinksBatchInput,
+  type BuildMemoryLinksBatchResult,
+  type DualBrainGraphParams,
+  type DualBrainGraphView,
+  type LinkMemoriesInput,
+  type LinkMemoriesResult,
+  type MemoryLinkRel,
+  type MemoryLinkView,
+  type VaultTagBackfillResult,
+  type VaultTagStatView,
+} from "../domain/cognitive-graph.ts";
+import {
   formatCorpusPointer,
   matchesCorpusSourceRef,
   parseCorpusPointer,
   type CorpusPrivacyTier,
 } from "../domain/corpus-v3.ts";
+import { extractFrontmatterTags } from "../domain/frontmatter.ts";
 import { bodyHash, contentHash, sha256Hex } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
-import type { InjectContextMode, MemoryScopeKind } from "../domain/memory-scope.ts";
+import {
+  defaultDecayClassForMemoryKind,
+  type InjectContextMode,
+  type MemoryDecayClass,
+  type MemoryScopeKind,
+} from "../domain/memory-scope.ts";
 import { detectScopeOverlaps } from "../domain/presence-scope.ts";
 import {
   buildMatchPlan,
@@ -32,6 +54,7 @@ import {
   buildKvCacheSafePrompt,
   parseVaultMarkdown,
   resolveInjectMemoryScopeLabel,
+  type ExtractedVaultTag,
   type InjectContextBundle,
   type MemoryEntryView,
   type PushCandidate,
@@ -84,6 +107,8 @@ export interface WriteMemoryInput {
   readonly tags?: readonly string[];
   readonly sourceRefs?: readonly unknown[];
   readonly aiVisible?: boolean;
+  readonly supersedesEntryId?: string | null;
+  readonly decayClass?: MemoryDecayClass;
   readonly createdByKind: "human" | "bot" | "worker" | "system";
   readonly createdById: string;
   readonly origin?: "human" | "bot" | "import";
@@ -285,6 +310,7 @@ export class M3MemoryVaultStore {
       visibility: String(r.visibility),
       aiVisible: Number(r.ai_visible ?? 1) === 1,
       status: String(r.status),
+      supersedesEntryId: strOrNull(r.supersedes_entry_id),
       contentHash: String(r.content_hash),
       confidence: Number(r.confidence ?? 0.5),
       decayClass: String(r.decay_class ?? "slow"),
@@ -302,6 +328,45 @@ export class M3MemoryVaultStore {
     };
   }
 
+  private mapMemoryLinkRow(r: Record<string, unknown>): MemoryLinkView {
+    return {
+      linkId: String(r.link_id),
+      fromEntryId: String(r.from_entry_id),
+      toEntryId: String(r.to_entry_id),
+      rel: String(r.rel) as MemoryLinkRel,
+      weight: Number(r.weight ?? 1.0),
+      createdBy: String(r.created_by ?? ""),
+      createdAt: String(r.created_at),
+    };
+  }
+
+  /**
+   * Internal transactional edge writer for `mem_links`.
+   * Caller must hold an active transaction on `this.memoryDb`.
+   */
+  private linkMemoriesInTx(
+    fromEntryId: string,
+    toEntryId: string,
+    rel: MemoryLinkRel,
+    weight: number,
+    createdBy: string,
+    now: string,
+  ): { readonly created: boolean; readonly link: MemoryLinkView } {
+    const safeWeight = Number.isFinite(weight) ? Math.max(0.01, Math.min(1.0, weight)) : 1.0;
+    const linkId = nextId("link");
+    const info = this.memoryDb
+      .prepare(
+        `INSERT OR IGNORE INTO mem_links (link_id, from_entry_id, to_entry_id, rel, weight, created_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(linkId, fromEntryId, toEntryId, rel, safeWeight, createdBy, now);
+    const created = Number(info.changes ?? 0) > 0;
+    const row = this.memoryDb
+      .prepare("SELECT * FROM mem_links WHERE from_entry_id = ? AND to_entry_id = ? AND rel = ? LIMIT 1")
+      .get(fromEntryId, toEntryId, rel)!;
+    return { created, link: this.mapMemoryLinkRow(row) };
+  }
+
   writeMemory(input: WriteMemoryInput): {
     readonly ok: true;
     readonly entry: MemoryEntryView;
@@ -316,19 +381,45 @@ export class M3MemoryVaultStore {
     const now = nowIso();
     const traceId = input.traceId ?? nextId("trace");
     const aiVisible = input.aiVisible === false ? 0 : 1;
+    const decayClass: MemoryDecayClass = input.decayClass ?? defaultDecayClassForMemoryKind(input.kind);
+    const cleanSupersedesId =
+      typeof input.supersedesEntryId === "string" && input.supersedesEntryId.trim().length > 0
+        ? input.supersedesEntryId.trim()
+        : null;
 
     const txOutcome = inImmediateTx(
       this.memoryDb,
       ():
         | { readonly status: "tombstoned"; readonly tombEntryId: string }
+        | { readonly status: "supersede_not_found"; readonly targetId: string }
+        | { readonly status: "supersede_scope_mismatch"; readonly targetId: string; readonly expectedScope: string }
         | { readonly status: "dedup"; readonly existingEntryId: string }
-        | { readonly status: "inserted"; readonly entryId: string } => {
+        | { readonly status: "inserted"; readonly entryId: string; readonly supersededId: string | null } => {
         // Tombstone protection: never silently re-write forgotten memory
         const tomb = this.memoryDb
           .prepare("SELECT entry_id, reason FROM mem_tombstones WHERE content_hash = ? AND scope_kind = ? AND scope_id = ? LIMIT 1")
           .get(hash, input.scopeKind, input.scopeId);
         if (tomb) {
           return { status: "tombstoned", tombEntryId: String(tomb.entry_id) };
+        }
+
+        // Validate supersedes target (must exist AND belong to the exact same scopeKind + scopeId)
+        if (cleanSupersedesId) {
+          const oldEntry = this.memoryDb
+            .prepare("SELECT entry_id, scope_kind, scope_id, status FROM mem_entries WHERE entry_id = ? LIMIT 1")
+            .get(cleanSupersedesId);
+          if (!oldEntry) {
+            return { status: "supersede_not_found", targetId: cleanSupersedesId };
+          }
+          const oldScopeKind = String(oldEntry.scope_kind);
+          const oldScopeId = String(oldEntry.scope_id);
+          if (oldScopeKind !== input.scopeKind || oldScopeId !== input.scopeId) {
+            return {
+              status: "supersede_scope_mismatch",
+              targetId: cleanSupersedesId,
+              expectedScope: `${oldScopeKind}:${oldScopeId}`,
+            };
+          }
         }
 
         // Atomic content-hash dedup inside the same IMMEDIATE transaction
@@ -344,9 +435,9 @@ export class M3MemoryVaultStore {
             .prepare(
               `INSERT INTO mem_entries
                (entry_id, scope_kind, scope_id, kind, title, body, body_format, tags_json, source_refs_json,
-                trust, visibility, ai_visible, status, content_hash, confidence, decay_class,
+                trust, visibility, ai_visible, status, supersedes_entry_id, content_hash, confidence, decay_class,
                 created_by_kind, created_by_id, created_at, updated_at, origin, trace_id)
-               VALUES (?, ?, ?, ?, ?, ?, 'md', ?, ?, 'trusted', 'scope', ?, 'active', ?, 0.7, 'slow', ?, ?, ?, ?, ?, ?)`,
+               VALUES (?, ?, ?, ?, ?, ?, 'md', ?, ?, 'trusted', 'scope', ?, 'active', ?, ?, 0.7, ?, ?, ?, ?, ?, ?, ?)`,
             )
             .run(
               entryId,
@@ -358,7 +449,9 @@ export class M3MemoryVaultStore {
               JSON.stringify(input.tags ?? []),
               JSON.stringify(input.sourceRefs ?? []),
               aiVisible,
+              cleanSupersedesId,
               hash,
+              decayClass,
               input.createdByKind,
               input.createdById,
               now,
@@ -380,9 +473,16 @@ export class M3MemoryVaultStore {
           throw err;
         }
 
+        if (cleanSupersedesId) {
+          this.memoryDb
+            .prepare("UPDATE mem_entries SET status = 'superseded', updated_at = ? WHERE entry_id = ? AND status = 'active'")
+            .run(now, cleanSupersedesId);
+          this.linkMemoriesInTx(entryId, cleanSupersedesId, "supersedes", 1.0, input.createdById, now);
+        }
+
         this.memoryDb.prepare("INSERT INTO mem_utility (entry_id) VALUES (?)").run(entryId);
         this.indexMemoryEntry(entryId, input.title, input.body);
-        return { status: "inserted", entryId };
+        return { status: "inserted", entryId, supersededId: cleanSupersedesId };
       },
     );
 
@@ -393,18 +493,39 @@ export class M3MemoryVaultStore {
         message: `该记忆已被用户明确遗忘（${txOutcome.tombEntryId}），拒绝原样写回`,
       };
     }
+    if (txOutcome.status === "supersede_not_found") {
+      return {
+        ok: false,
+        code: "SUPERSEDE_TARGET_NOT_FOUND",
+        message: `待取代的旧记忆不存在：${txOutcome.targetId}`,
+      };
+    }
+    if (txOutcome.status === "supersede_scope_mismatch") {
+      return {
+        ok: false,
+        code: "SUPERSEDE_SCOPE_MISMATCH",
+        message: `禁止跨归属域取代记忆：目标 ${txOutcome.targetId} 属于 ${txOutcome.expectedScope}，与当前写入域 ${input.scopeKind}:${input.scopeId} 不一致`,
+      };
+    }
     if (txOutcome.status === "dedup") {
       const existing = this.getMemoryDetail(txOutcome.existingEntryId)!;
       return { ok: true, entry: existing, deduplicated: true };
     }
 
-    // Mirror lightweight ref in control.sqlite
-    this.controlDb
-      .prepare(
-        `INSERT OR REPLACE INTO sf_memory_refs (memory_id, scope_kind, scope_id, kind, content_hash, status, created_at)
-         VALUES (?, ?, ?, ?, ?, 'active', ?)`,
-      )
-      .run(entryId, input.scopeKind, input.scopeId, input.kind, hash, now);
+    // Mirror lightweight ref in control.sqlite & sync superseded ref status
+    inImmediateTx(this.controlDb, () => {
+      this.controlDb
+        .prepare(
+          `INSERT OR REPLACE INTO sf_memory_refs (memory_id, scope_kind, scope_id, kind, content_hash, status, created_at)
+           VALUES (?, ?, ?, ?, ?, 'active', ?)`,
+        )
+        .run(entryId, input.scopeKind, input.scopeId, input.kind, hash, now);
+      if (txOutcome.supersededId) {
+        this.controlDb
+          .prepare("UPDATE sf_memory_refs SET status = 'superseded' WHERE memory_id = ?")
+          .run(txOutcome.supersededId);
+      }
+    });
 
     return { ok: true, entry: this.getMemoryDetail(entryId)!, deduplicated: false };
   }
@@ -1568,9 +1689,25 @@ export class M3MemoryVaultStore {
       });
     }
 
+    const tagsByDocId = new Map<string, string[]>();
+    try {
+      const tagRows = this.memoryDb
+        .prepare("SELECT doc_id, tag FROM vault_tag ORDER BY CASE source WHEN 'frontmatter' THEN 0 ELSE 1 END, tag ASC")
+        .all();
+      for (const tr of tagRows) {
+        const did = String(tr.doc_id);
+        const arr = tagsByDocId.get(did) ?? [];
+        arr.push(String(tr.tag));
+        tagsByDocId.set(did, arr);
+      }
+    } catch {
+      // Ignore if running against a pre-v5 memory DB without `vault_tag`
+    }
+
     return rows.map((r) => {
       const docId = String(r.doc_id);
       const meta = metaMap.get(docId);
+      const tags = tagsByDocId.get(docId);
       return {
         docId,
         rootFingerprint: String(r.root_fingerprint),
@@ -1582,6 +1719,7 @@ export class M3MemoryVaultStore {
         brokenLinkCount: Number(r.broken_links ?? 0),
         ...(meta && meta.category ? { category: meta.category } : {}),
         ...(meta && meta.summary ? { analysisSummary: meta.summary } : {}),
+        ...(tags && tags.length > 0 ? { tags } : {}),
         updatedAt: String(r.updated_at),
       };
     });
@@ -1633,6 +1771,16 @@ export class M3MemoryVaultStore {
       .prepare("SELECT category, summary FROM sf_vault_doc_meta WHERE doc_id = ?")
       .get(docId);
 
+    let docTags: string[] = [];
+    try {
+      docTags = this.memoryDb
+        .prepare("SELECT tag FROM vault_tag WHERE doc_id = ? ORDER BY CASE source WHEN 'frontmatter' THEN 0 ELSE 1 END, tag ASC")
+        .all(docId)
+        .map((tr) => String(tr.tag));
+    } catch {
+      // Ignore if running against a pre-v5 memory DB without `vault_tag`
+    }
+
     return {
       docId: String(r.doc_id),
       rootFingerprint: String(r.root_fingerprint),
@@ -1644,6 +1792,7 @@ export class M3MemoryVaultStore {
       brokenLinkCount: outgoingLinks.filter((l) => l.resolution === "missing" || l.resolution === "ambiguous").length,
       ...(meta && String(meta.category ?? "") ? { category: String(meta.category) } : {}),
       ...(meta && String(meta.summary ?? "") ? { analysisSummary: String(meta.summary) } : {}),
+      ...(docTags.length > 0 ? { tags: docTags } : {}),
       updatedAt: String(r.updated_at),
       body: ver ? String(ver.body) : "",
       frontmatter: ver ? parseJsonSafe<Record<string, unknown>>(ver.frontmatter_json, {}) : {},
@@ -1681,6 +1830,26 @@ export class M3MemoryVaultStore {
       resolution: String(r.resolution) as "missing" | "ambiguous",
       candidates: parseJsonSafe<string[]>(r.candidates_json, []),
     }));
+  }
+
+  private replaceVaultDocTagsInTx(
+    docId: string,
+    tags: readonly ExtractedVaultTag[],
+    now: string,
+  ): number {
+    this.memoryDb.prepare("DELETE FROM vault_tag WHERE doc_id = ?").run(docId);
+    if (tags.length === 0) return 0;
+    const ins = this.memoryDb.prepare(
+      "INSERT OR IGNORE INTO vault_tag (doc_id, tag, source, created_at) VALUES (?, ?, ?, ?)",
+    );
+    let inserted = 0;
+    for (const t of tags) {
+      const clean = t.tag.trim();
+      if (!clean) continue;
+      const info = ins.run(docId, clean, t.source, now);
+      if (Number(info.changes ?? 0) > 0) inserted += 1;
+    }
+    return inserted;
   }
 
   /**
@@ -1903,11 +2072,12 @@ export class M3MemoryVaultStore {
               params.actorId,
             );
 
-          // Update vault_fts
+          // Update vault_fts & vault_tag synchronously inside the same transaction
           this.memoryDb.prepare("DELETE FROM vault_fts WHERE doc_id = ?").run(docId);
           this.memoryDb
             .prepare("INSERT INTO vault_fts (doc_id, version, tokens_title, tokens_body) VALUES (?, ?, ?, ?)")
             .run(docId, nextVer, ftsTerms(tokenize(item.parsed.title)).join(" "), ftsTerms(tokenize(item.content)).join(" "));
+          this.replaceVaultDocTagsInTx(docId, item.parsed.extractedTags, now);
 
           addStem(item.cleanRel, docId);
           docRecords.push({ docId, versionId, parsed: item.parsed });
@@ -2012,14 +2182,15 @@ export class M3MemoryVaultStore {
     const now = nowIso();
 
     inImmediateTx(this.memoryDb, () => {
-      // 1. Delete ONLY newly created docs belonging to this batch
+      // 1. Delete ONLY newly created docs belonging to this batch (`vault_tag` cascades too)
       for (const docId of createdDocIds) {
         this.memoryDb.prepare("DELETE FROM vault_fts WHERE doc_id = ?").run(docId);
+        this.memoryDb.prepare("DELETE FROM vault_tag WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_version WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_doc WHERE doc_id = ?").run(docId);
       }
 
-      // 2. Restore every pre-existing overwritten doc back to its pre-batch version & FTS index
+      // 2. Restore every pre-existing overwritten doc back to its pre-batch version, FTS & tags
       for (const ov of overwrittenDocs) {
         this.memoryDb
           .prepare("DELETE FROM vault_version WHERE doc_id = ? AND version > ?")
@@ -2052,6 +2223,10 @@ export class M3MemoryVaultStore {
               ftsTerms(tokenize(ov.prevTitle)).join(" "),
               ftsTerms(tokenize(ov.prevContent)).join(" "),
             );
+          const parsedPrev = parseVaultMarkdown(ov.relPath, ov.prevContent);
+          this.replaceVaultDocTagsInTx(ov.docId, parsedPrev.extractedTags, now);
+        } else {
+          this.memoryDb.prepare("DELETE FROM vault_tag WHERE doc_id = ?").run(ov.docId);
         }
       }
 
@@ -2082,6 +2257,964 @@ export class M3MemoryVaultStore {
     return this.listVaultImportBatches().find((b) => b.batchId === batchId) ?? null;
   }
 
+  // ── Phase C2: Vault Tag Queries/Backfill, Memory Links & Dual-Brain Graph ──
+
+  listVaultTags(limit: number = 100): readonly VaultTagStatView[] {
+    const clamped = Math.max(1, Math.min(500, Math.floor(limit)));
+    const rows = this.memoryDb
+      .prepare(
+        `SELECT tag, count(*) AS cnt, group_concat(DISTINCT source) AS sources
+         FROM vault_tag
+         GROUP BY tag
+         ORDER BY cnt DESC, tag ASC
+         LIMIT ?`,
+      )
+      .all(clamped);
+    return rows.map((r) => {
+      const rawSources = String(r.sources ?? "")
+        .split(",")
+        .filter((s): s is "frontmatter" | "inline" => s === "frontmatter" || s === "inline");
+      return {
+        tag: String(r.tag),
+        count: Number(r.cnt ?? 0),
+        sources: rawSources,
+      };
+    });
+  }
+
+  /**
+   * Idempotently backfills `vault_tag` across all active (`presence <> 'missing'`) `vault_doc` rows
+   * using their latest `vault_version` (body + frontmatter_json) or read-only disk fallback.
+   */
+  backfillVaultTags(): VaultTagBackfillResult {
+    const docs = this.memoryDb
+      .prepare(
+        `SELECT d.doc_id, d.rel_path, d.current_version, v.body, v.frontmatter_json
+         FROM vault_doc d
+         LEFT JOIN vault_version v ON v.doc_id = d.doc_id AND v.version = d.current_version
+         WHERE d.presence <> 'missing'
+         ORDER BY d.rel_path ASC`,
+      )
+      .all();
+
+    const now = nowIso();
+    let docsScanned = 0;
+    let tagsInserted = 0;
+
+    inImmediateTx(this.memoryDb, () => {
+      for (const row of docs) {
+        const docId = String(row.doc_id);
+        const relPath = String(row.rel_path);
+        let body = typeof row.body === "string" ? row.body : "";
+        if (!body) {
+          try {
+            body = this.vaultFiles.readText(relPath) ?? "";
+          } catch {
+            body = "";
+          }
+        }
+        docsScanned += 1;
+
+        const parsed = parseVaultMarkdown(relPath, body);
+        const merged: ExtractedVaultTag[] = [...parsed.extractedTags];
+        const seen = new Set<string>(merged.map((t) => t.tag.toLowerCase()));
+
+        // Also harvest tags stored inside `vault_version.frontmatter_json` (covers ETL docs whose body omits YAML header)
+        const storedFm = parseJsonSafe<Record<string, unknown>>(row.frontmatter_json, {});
+        for (const fmTag of extractFrontmatterTags(storedFm)) {
+          const clean = fmTag.trim().replace(/^#+/, "").replace(/\/+$/, "").trim();
+          if (!clean || clean.length > 64) continue;
+          const k = clean.toLowerCase();
+          if (seen.has(k)) continue;
+          seen.add(k);
+          merged.push({ tag: clean, source: "frontmatter" });
+        }
+
+        tagsInserted += this.replaceVaultDocTagsInTx(docId, merged, now);
+      }
+    });
+
+    return { docsScanned, tagsInserted };
+  }
+
+  /**
+   * Creates a typed directed edge in `mem_links`. Rejects self-loops and invalid relations;
+   * respects `UNIQUE(from_entry_id, to_entry_id, rel)` and reports `{ created: false, duplicate: true }`
+   * cleanly when the exact edge already exists.
+   */
+  linkMemories(input: LinkMemoriesInput): LinkMemoriesResult {
+    const fromId = input.fromEntryId.trim();
+    const toId = input.toEntryId.trim();
+    if (!fromId || !toId) {
+      return { ok: false, code: "INVALID_LINK_ENDPOINT", message: "记忆连边的起点与终点 ID 均不能为空" };
+    }
+    if (fromId === toId) {
+      return { ok: false, code: "SELF_LINK_FORBIDDEN", message: "禁止对同一条记忆建立自环连边" };
+    }
+    if (!isValidMemoryLinkRel(input.rel)) {
+      return { ok: false, code: "INVALID_LINK_REL", message: `不支持的记忆连边关系类型：${String(input.rel)}` };
+    }
+
+    const fromRow = this.memoryDb.prepare("SELECT entry_id FROM mem_entries WHERE entry_id = ? LIMIT 1").get(fromId);
+    if (!fromRow) {
+      return { ok: false, code: "MEMORY_NOT_FOUND", message: `起点记忆不存在：${fromId}` };
+    }
+    const toRow = this.memoryDb.prepare("SELECT entry_id FROM mem_entries WHERE entry_id = ? LIMIT 1").get(toId);
+    if (!toRow) {
+      return { ok: false, code: "MEMORY_NOT_FOUND", message: `终点记忆不存在：${toId}` };
+    }
+
+    const now = nowIso();
+    const weight = typeof input.weight === "number" && Number.isFinite(input.weight) ? input.weight : 1.0;
+    const createdBy = (input.createdBy ?? "system").trim() || "system";
+
+    const res = inImmediateTx(this.memoryDb, () =>
+      this.linkMemoriesInTx(fromId, toId, input.rel, weight, createdBy, now),
+    );
+    return {
+      ok: true,
+      created: res.created,
+      duplicate: !res.created,
+      link: res.link,
+    };
+  }
+
+  /**
+   * Scans active `mem_entries` and builds all 4 algorithmic edge families idempotently:
+   *  1. `supersedes` (`supersedes_entry_id` -> target, weight 1.0)
+   *  2. `provenance` (shared `corpus_segment:` / `vault_doc:` in `source_refs_json`, weight 0.85)
+   *  3. `semantic` (top-K `mem_chunk_fts` BM25 neighbors via `buildMatchPlan`, weight 0.40–0.90)
+   *  4. `same_scope` (bounded local clustering within `(scope_kind, scope_id, kind)`, weight 0.25)
+   */
+  buildMemoryLinksBatch(input?: BuildMemoryLinksBatchInput): BuildMemoryLinksBatchResult {
+    const conds = ["status = 'active'"];
+    const params: unknown[] = [];
+    if (input?.scopeKind && input.scopeKind.trim().length > 0) {
+      conds.push("scope_kind = ?");
+      params.push(input.scopeKind.trim());
+    }
+    if (input?.scopeId && input.scopeId.trim().length > 0) {
+      conds.push("scope_id = ?");
+      params.push(input.scopeId.trim());
+    }
+    const maxSemanticK = Math.max(1, Math.min(8, Math.floor(input?.maxSemanticPerEntry ?? 3)));
+
+    const entries = this.memoryDb
+      .prepare(
+        `SELECT entry_id, scope_kind, scope_id, kind, title, body, source_refs_json, supersedes_entry_id, updated_at
+         FROM mem_entries
+         WHERE ${conds.join(" AND ")}
+         ORDER BY updated_at DESC, entry_id ASC`,
+      )
+      .all(...params)
+      .map((r) => ({
+        entryId: String(r.entry_id),
+        scopeKind: String(r.scope_kind),
+        scopeId: String(r.scope_id),
+        kind: String(r.kind),
+        title: String(r.title ?? ""),
+        body: String(r.body ?? ""),
+        sourceRefs: parseJsonSafe<unknown[]>(r.source_refs_json, []),
+        supersedesEntryId: strOrNull(r.supersedes_entry_id),
+        updatedAt: String(r.updated_at ?? ""),
+      }));
+
+    if (entries.length === 0) {
+      return {
+        entriesScanned: 0,
+        createdTotal: 0,
+        byRel: { supersedes: 0, provenance: 0, semantic: 0, same_scope: 0 },
+      };
+    }
+
+    const allExistingIds = new Set<string>(
+      this.memoryDb
+        .prepare("SELECT entry_id FROM mem_entries")
+        .all()
+        .map((r) => String(r.entry_id)),
+    );
+
+    const plannedEdges: Array<{
+      readonly fromEntryId: string;
+      readonly toEntryId: string;
+      readonly rel: "supersedes" | "provenance" | "semantic" | "same_scope";
+      readonly weight: number;
+    }> = [];
+
+    // 1. `supersedes` edges (also scan superseded entries if they carry `supersedes_entry_id`)
+    const supRows = this.memoryDb
+      .prepare("SELECT entry_id, supersedes_entry_id FROM mem_entries WHERE supersedes_entry_id IS NOT NULL AND length(trim(supersedes_entry_id)) > 0")
+      .all();
+    for (const sr of supRows) {
+      const fromId = String(sr.entry_id);
+      const toId = String(sr.supersedes_entry_id).trim();
+      if (fromId && toId && fromId !== toId && allExistingIds.has(toId)) {
+        plannedEdges.push({ fromEntryId: fromId, toEntryId: toId, rel: "supersedes", weight: 1.0 });
+      }
+    }
+
+    // 2. `provenance` edges (shared corpus_segment / vault_doc references)
+    const extractProvenanceKeys = (refs: readonly unknown[]): string[] => {
+      const keys = new Set<string>();
+      for (const sr of refs) {
+        if (typeof sr === "string") {
+          const clean = sr.trim();
+          if (
+            clean.startsWith("corpus_segment:")
+            || clean.startsWith("vault_doc:")
+            || clean.startsWith("corpus:")
+          ) {
+            keys.add(clean);
+          }
+          continue;
+        }
+        if (sr && typeof sr === "object") {
+          const obj = sr as Record<string, unknown>;
+          const k = typeof obj.kind === "string" ? obj.kind.trim() : "";
+          const rawId = obj.id ?? obj.segmentId ?? obj.segment_id ?? obj.docId ?? obj.doc_id;
+          if ((k === "corpus_segment" || k === "vault_doc") && rawId !== undefined && rawId !== null) {
+            const idStr = String(rawId).trim();
+            if (idStr) keys.add(`${k}:${idStr}`);
+          } else if (typeof obj.pointer === "string" && obj.pointer.trim().length > 0) {
+            keys.add(obj.pointer.trim());
+          }
+        }
+      }
+      return [...keys];
+    };
+
+    const entriesByProvKey = new Map<string, string[]>();
+    for (const e of entries) {
+      for (const pk of extractProvenanceKeys(e.sourceRefs)) {
+        const list = entriesByProvKey.get(pk) ?? [];
+        if (list.length < 20 && !list.includes(e.entryId)) {
+          list.push(e.entryId);
+          entriesByProvKey.set(pk, list);
+        }
+      }
+    }
+    for (const group of entriesByProvKey.values()) {
+      if (group.length < 2) continue;
+      // Bounded pair linking within shared provenance group (chain + hub to keep O(N) density clean)
+      for (let i = 0; i < group.length; i += 1) {
+        for (let j = i + 1; j < Math.min(group.length, i + 4); j += 1) {
+          plannedEdges.push({
+            fromEntryId: group[i]!,
+            toEntryId: group[j]!,
+            rel: "provenance",
+            weight: 0.85,
+          });
+        }
+      }
+    }
+
+    // 3. `semantic` edges via `mem_chunk_fts` BM25 + `buildMatchPlan` (MAX_EXPR_DEPTH safe!)
+    const chunkSearchStmt = this.memoryDb.prepare(
+      `SELECT e.entry_id, mem_chunk_fts.tokens_title, mem_chunk_fts.tokens_body,
+              bm25(mem_chunk_fts, 0.0, 0.0, 0.0, 2.0, 1.0) AS rank
+       FROM mem_chunk_fts
+       JOIN mem_entries e ON e.entry_id = mem_chunk_fts.entry_id
+       WHERE mem_chunk_fts MATCH ? AND e.status = 'active' AND e.entry_id <> ?
+       ORDER BY rank LIMIT ?`,
+    );
+
+    for (const e of entries) {
+      const seedText = `${e.title} ${e.body.slice(0, 220)}`.trim();
+      if (seedText.length < 4) continue;
+      const plan = buildMatchPlan(seedText);
+      if (!plan.ok || plan.empty || !plan.matchExpr) continue;
+      try {
+        const rows = chunkSearchStmt.all(plan.matchExpr, e.entryId, maxSemanticK * 5);
+        const bestByNeighbor = new Map<string, number>();
+        for (const r of rows) {
+          const nid = String(r.entry_id);
+          if (nid === e.entryId) continue;
+          const indexed = `${String(r.tokens_title ?? "")} ${String(r.tokens_body ?? "")}`;
+          if (!passesCoverageFilter(indexed, plan.coverageTerms, plan.minMatches)) continue;
+          const rawScore = Math.abs(Number(r.rank ?? 0));
+          const prev = bestByNeighbor.get(nid);
+          if (prev === undefined || rawScore > prev) {
+            bestByNeighbor.set(nid, rawScore);
+          }
+        }
+        const ranked = [...bestByNeighbor.entries()]
+          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+          .slice(0, maxSemanticK);
+        const maxScore = ranked[0]?.[1] ?? 1;
+        for (const [nid, rawScore] of ranked) {
+          const ratio = maxScore > 0 ? Math.min(1, rawScore / maxScore) : 0.5;
+          const weight = Number((0.4 + 0.5 * ratio).toFixed(3));
+          plannedEdges.push({
+            fromEntryId: e.entryId,
+            toEntryId: nid,
+            rel: "semantic",
+            weight,
+          });
+        }
+      } catch {
+        // Ignore FTS hiccups on malformed/empty chunk rows
+      }
+    }
+
+    // 4. `same_scope` edges: bounded local clustering per `(scope_kind, scope_id, kind)` (O(N), no quadratic blowup!)
+    const scopeGroups = new Map<string, string[]>();
+    for (const e of entries) {
+      const gk = `${e.scopeKind}\0${e.scopeId}\0${e.kind}`;
+      const list = scopeGroups.get(gk) ?? [];
+      list.push(e.entryId);
+      scopeGroups.set(gk, list);
+    }
+    for (const group of scopeGroups.values()) {
+      if (group.length < 2) continue;
+      for (let i = 0; i < group.length; i += 1) {
+        const next1 = group[i + 1];
+        if (next1) {
+          plannedEdges.push({
+            fromEntryId: group[i]!,
+            toEntryId: next1,
+            rel: "same_scope",
+            weight: 0.25,
+          });
+        }
+        const next2 = group[i + 2];
+        if (next2 && group.length <= 24) {
+          plannedEdges.push({
+            fromEntryId: group[i]!,
+            toEntryId: next2,
+            rel: "same_scope",
+            weight: 0.25,
+          });
+        }
+      }
+    }
+
+    const now = nowIso();
+    const byRel = { supersedes: 0, provenance: 0, semantic: 0, same_scope: 0 };
+    inImmediateTx(this.memoryDb, () => {
+      for (const edge of plannedEdges) {
+        const res = this.linkMemoriesInTx(
+          edge.fromEntryId,
+          edge.toEntryId,
+          edge.rel,
+          edge.weight,
+          "batch:cognitive_graph",
+          now,
+        );
+        if (res.created) {
+          byRel[edge.rel] += 1;
+        }
+      }
+    });
+
+    const createdTotal = byRel.supersedes + byRel.provenance + byRel.semantic + byRel.same_scope;
+    return {
+      entriesScanned: entries.length,
+      createdTotal,
+      byRel,
+    };
+  }
+
+  /**
+   * Dual-Brain Cognitive Graph Query (`human` left brain = Vault Docs + Wikilinks + Tags;
+   * `ai` right brain = Functions + Linked/Matched Memories + `mem_links` + dashed function weak edges).
+   * Supports independent depth (`1 | 2 | 3 | "all"`) and focus node per side.
+   */
+  getDualBrainGraph(params?: DualBrainGraphParams): DualBrainGraphView {
+    const humanDepth = normalizeBrainGraphDepth(params?.humanDepth, 1);
+    const aiDepth = normalizeBrainGraphDepth(params?.aiDepth, 1);
+    const maxNodes = Math.max(12, Math.min(500, Math.floor(params?.maxNodesPerSide ?? 160)));
+    const humanFocusId = typeof params?.humanFocusId === "string" && params.humanFocusId.trim().length > 0
+      ? params.humanFocusId.trim()
+      : null;
+    const aiFocusId = typeof params?.aiFocusId === "string" && params.aiFocusId.trim().length > 0
+      ? params.aiFocusId.trim()
+      : null;
+
+    // ── Left Brain: Human Personal Knowledge Base (Vault) ───────────────────
+    const vaultDocsRaw = this.memoryDb
+      .prepare(
+        `SELECT doc_id, rel_path, title, current_version, presence, ai_visible, updated_at
+         FROM vault_doc
+         WHERE presence <> 'missing'
+         ORDER BY updated_at DESC`,
+      )
+      .all();
+
+    const docInfoById = new Map<
+      string,
+      {
+        readonly docId: string;
+        readonly relPath: string;
+        readonly title: string;
+        readonly aiVisible: boolean;
+        readonly updatedAt: string;
+      }
+    >();
+    for (const d of vaultDocsRaw) {
+      const docId = String(d.doc_id);
+      docInfoById.set(docId, {
+        docId,
+        relPath: String(d.rel_path),
+        title: String(d.title || d.rel_path),
+        aiVisible: Number(d.ai_visible ?? 1) === 1,
+        updatedAt: String(d.updated_at ?? ""),
+      });
+    }
+
+    const vaultMetaById = new Map<string, { readonly category: string; readonly summary: string }>();
+    for (const m of this.controlDb.prepare("SELECT doc_id, category, summary FROM sf_vault_doc_meta").all()) {
+      vaultMetaById.set(String(m.doc_id), {
+        category: String(m.category ?? "").trim(),
+        summary: String(m.summary ?? "").trim(),
+      });
+    }
+
+    const vaultTagsByDocId = new Map<string, string[]>();
+    const humanTagFreq = new Map<string, number>();
+    let humanTotalTags = 0;
+    try {
+      const tagRows = this.memoryDb
+        .prepare("SELECT doc_id, tag FROM vault_tag ORDER BY CASE source WHEN 'frontmatter' THEN 0 ELSE 1 END, tag ASC")
+        .all();
+      humanTotalTags = tagRows.length;
+      for (const tr of tagRows) {
+        const docId = String(tr.doc_id);
+        const tag = String(tr.tag);
+        const list = vaultTagsByDocId.get(docId) ?? [];
+        list.push(tag);
+        vaultTagsByDocId.set(docId, list);
+        humanTagFreq.set(tag, (humanTagFreq.get(tag) ?? 0) + 1);
+      }
+    } catch {
+      // Ignore if pre-v5 memory DB
+    }
+
+    const vaultLinksRaw = this.memoryDb
+      .prepare(
+        `SELECT l.link_id, l.doc_id, l.resolved_doc_id
+         FROM vault_link l
+         JOIN vault_doc d ON d.doc_id = l.doc_id
+         JOIN vault_version v ON v.version_id = l.version_id AND v.version = d.current_version
+         WHERE l.resolution = 'resolved' AND l.resolved_doc_id IS NOT NULL`,
+      )
+      .all();
+
+    const humanAdj = new Map<string, Set<string>>();
+    const humanEdgesAll: Array<{ readonly id: string; readonly from: string; readonly to: string }> = [];
+    const seenHumanEdgePair = new Set<string>();
+    for (const l of vaultLinksRaw) {
+      const from = String(l.doc_id);
+      const to = String(l.resolved_doc_id);
+      if (from === to || !docInfoById.has(from) || !docInfoById.has(to)) continue;
+      const pairKey = `${from}\0${to}`;
+      if (seenHumanEdgePair.has(pairKey)) continue;
+      seenHumanEdgePair.add(pairKey);
+      humanEdgesAll.push({ id: String(l.link_id), from, to });
+      if (!humanAdj.has(from)) humanAdj.set(from, new Set());
+      if (!humanAdj.has(to)) humanAdj.set(to, new Set());
+      humanAdj.get(from)!.add(to);
+      humanAdj.get(to)!.add(from);
+    }
+
+    const humanDegreeOf = (id: string): number => humanAdj.get(id)?.size ?? 0;
+    const allHumanDocIdsSorted = [...docInfoById.keys()].sort(
+      (a, b) => humanDegreeOf(b) - humanDegreeOf(a) || a.localeCompare(b),
+    );
+
+    const humanHopById = new Map<string, number>();
+    let humanTruncated = false;
+    if (allHumanDocIdsSorted.length > 0) {
+      if (humanDepth === "all" && !humanFocusId) {
+        const picked = allHumanDocIdsSorted.slice(0, maxNodes);
+        humanTruncated = allHumanDocIdsSorted.length > maxNodes;
+        for (const id of picked) humanHopById.set(id, 0);
+      } else {
+        const maxHops = humanDepth === "all" ? 16 : humanDepth;
+        const seeds = humanFocusId && docInfoById.has(humanFocusId)
+          ? [humanFocusId]
+          : allHumanDocIdsSorted.slice(0, Math.min(allHumanDocIdsSorted.length, Math.max(5, Math.min(12, Math.floor(maxNodes / 8)))));
+        const queue: Array<{ readonly id: string; readonly hop: number }> = [];
+        for (const s of seeds) {
+          if (humanHopById.size >= maxNodes) {
+            humanTruncated = true;
+            break;
+          }
+          if (!humanHopById.has(s)) {
+            humanHopById.set(s, 0);
+            queue.push({ id: s, hop: 0 });
+          }
+        }
+        let qHead = 0;
+        while (qHead < queue.length) {
+          const cur = queue[qHead++]!;
+          if (cur.hop >= maxHops) continue;
+          const neighbors = [...(humanAdj.get(cur.id) ?? [])].sort(
+            (a, b) => humanDegreeOf(b) - humanDegreeOf(a) || a.localeCompare(b),
+          );
+          for (const nb of neighbors) {
+            if (humanHopById.has(nb)) continue;
+            if (humanHopById.size >= maxNodes) {
+              humanTruncated = true;
+              break;
+            }
+            humanHopById.set(nb, cur.hop + 1);
+            queue.push({ id: nb, hop: cur.hop + 1 });
+          }
+          if (humanTruncated) break;
+        }
+      }
+    }
+
+    const humanNodes: BrainGraphNode[] = [...humanHopById.entries()]
+      .map(([id, hop]) => {
+        const info = docInfoById.get(id)!;
+        const tags = vaultTagsByDocId.get(id) ?? [];
+        const meta = vaultMetaById.get(id);
+        const colorTag = tags[0] || meta?.category || "未分类";
+        return {
+          id,
+          label: info.title,
+          kind: "vault_doc" as const,
+          groupKey: colorTag,
+          colorTag,
+          degree: humanDegreeOf(id),
+          hop,
+          meta: {
+            relPath: info.relPath,
+            category: meta?.category || "未分类",
+            tags,
+            aiVisible: info.aiVisible,
+          },
+        };
+      })
+      .sort((a, b) => a.hop - b.hop || b.degree - a.degree || a.id.localeCompare(b.id));
+
+    const humanEdges: BrainGraphEdge[] = humanEdgesAll
+      .filter((e) => humanHopById.has(e.from) && humanHopById.has(e.to))
+      .map((e) => ({
+        id: e.id,
+        from: e.from,
+        to: e.to,
+        rel: "wikilink",
+        weight: 1,
+        dashed: false,
+      }));
+
+    const humanAvailableTags = [...humanTagFreq.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 40)
+      .map(([tag]) => tag);
+
+    // ── Right Brain: AI Functions + Memories + mem_links + Dashed Weak Edges ─
+    const fnRows = this.controlDb
+      .prepare(
+        `SELECT function_id, slug, name, summary, level, status, covers_json, origin_role_key, current_revision_id
+         FROM sf_functions
+         WHERE status <> 'retired'
+         ORDER BY CASE status WHEN 'published' THEN 0 WHEN 'review' THEN 1 WHEN 'draft' THEN 2 WHEN 'blocked' THEN 3 ELSE 4 END,
+                  updated_at DESC`,
+      )
+      .all();
+
+    const fnInfoById = new Map<
+      string,
+      {
+        readonly functionId: string;
+        readonly slug: string;
+        readonly name: string;
+        readonly summary: string;
+        readonly level: string;
+        readonly status: string;
+        readonly covers: readonly string[];
+        readonly originRoleKey: string | null;
+      }
+    >();
+    let aiPublishedFunctions = 0;
+    for (const f of fnRows) {
+      const fnId = String(f.function_id);
+      const status = String(f.status);
+      if (status === "published") aiPublishedFunctions += 1;
+      fnInfoById.set(fnId, {
+        functionId: fnId,
+        slug: String(f.slug),
+        name: String(f.name),
+        summary: String(f.summary ?? ""),
+        level: String(f.level ?? "L2"),
+        status,
+        covers: parseJsonSafe<string[]>(f.covers_json, []),
+        originRoleKey: strOrNull(f.origin_role_key),
+      });
+    }
+
+    const mountedBotsByFnId = new Map<string, Set<string>>();
+    for (const bf of this.controlDb
+      .prepare("SELECT bot_id, function_id FROM sf_bot_functions WHERE unmounted_at IS NULL")
+      .all()) {
+      const fnId = String(bf.function_id);
+      if (!fnInfoById.has(fnId)) continue;
+      if (!mountedBotsByFnId.has(fnId)) mountedBotsByFnId.set(fnId, new Set());
+      mountedBotsByFnId.get(fnId)!.add(String(bf.bot_id));
+    }
+
+    const explicitMemIdsByFnId = new Map<string, Set<string>>();
+    for (const rev of this.controlDb
+      .prepare("SELECT function_id, mem_entry_id, context_json FROM sf_function_revisions")
+      .all()) {
+      const fnId = String(rev.function_id);
+      if (!fnInfoById.has(fnId)) continue;
+      const set = explicitMemIdsByFnId.get(fnId) ?? new Set<string>();
+      const mid = strOrNull(rev.mem_entry_id);
+      if (mid) set.add(mid);
+      const ctx = parseJsonSafe<Record<string, unknown>>(rev.context_json, {});
+      if (Array.isArray(ctx.memEntryIds)) {
+        for (const item of ctx.memEntryIds) {
+          const clean = String(item ?? "").trim();
+          if (clean) set.add(clean);
+        }
+      }
+      if (set.size > 0) explicitMemIdsByFnId.set(fnId, set);
+    }
+
+    const memRows = this.memoryDb
+      .prepare(
+        `SELECT entry_id, scope_kind, scope_id, kind, title, body, tags_json, ai_visible, decay_class, status, updated_at
+         FROM mem_entries
+         WHERE status = 'active'
+         ORDER BY updated_at DESC`,
+      )
+      .all();
+
+    const memInfoById = new Map<
+      string,
+      {
+        readonly entryId: string;
+        readonly scopeKind: string;
+        readonly scopeId: string;
+        readonly kind: string;
+        readonly title: string;
+        readonly body: string;
+        readonly tags: readonly string[];
+        readonly aiVisible: boolean;
+        readonly decayClass: string;
+        readonly tokenSet: Set<string>;
+      }
+    >();
+    const aiTagFreq = new Map<string, number>();
+    for (const m of memRows) {
+      const entryId = String(m.entry_id);
+      const tags = parseJsonSafe<string[]>(m.tags_json, []);
+      for (const t of tags) {
+        const clean = t.trim();
+        if (clean) aiTagFreq.set(clean, (aiTagFreq.get(clean) ?? 0) + 1);
+      }
+      const title = String(m.title ?? "");
+      const body = String(m.body ?? "");
+      const tokenSet = new Set(tokenize(`${title} ${tags.join(" ")} ${body.slice(0, 160)}`));
+      memInfoById.set(entryId, {
+        entryId,
+        scopeKind: String(m.scope_kind),
+        scopeId: String(m.scope_id),
+        kind: String(m.kind),
+        title,
+        body,
+        tags,
+        aiVisible: Number(m.ai_visible ?? 1) === 1,
+        decayClass: String(m.decay_class ?? "slow"),
+        tokenSet,
+      });
+    }
+
+    const memLinksRaw = this.memoryDb
+      .prepare("SELECT link_id, from_entry_id, to_entry_id, rel, weight FROM mem_links")
+      .all();
+
+    const aiEdgesAll: BrainGraphEdge[] = [];
+    const aiAdj = new Map<string, Set<string>>();
+    const aiEdgeKeySet = new Set<string>();
+    const addAiEdge = (edge: BrainGraphEdge): void => {
+      const key = `${edge.from}\0${edge.to}\0${edge.rel}`;
+      if (aiEdgeKeySet.has(key)) return;
+      aiEdgeKeySet.add(key);
+      aiEdgesAll.push(edge);
+      if (!aiAdj.has(edge.from)) aiAdj.set(edge.from, new Set());
+      if (!aiAdj.has(edge.to)) aiAdj.set(edge.to, new Set());
+      aiAdj.get(edge.from)!.add(edge.to);
+      aiAdj.get(edge.to)!.add(edge.from);
+    };
+
+    // 1) Memory <-> Memory edges from `mem_links`
+    for (const ml of memLinksRaw) {
+      const from = String(ml.from_entry_id);
+      const to = String(ml.to_entry_id);
+      if (from === to || !memInfoById.has(from) || !memInfoById.has(to)) continue;
+      addAiEdge({
+        id: String(ml.link_id),
+        from,
+        to,
+        rel: String(ml.rel),
+        weight: Number(ml.weight ?? 1.0),
+        dashed: false,
+      });
+    }
+
+    // 2) Function <-> Memory edges (explicit revision refs > role scope match > covers keyword fallback)
+    const fnCoverTokensById = new Map<string, Set<string>>();
+    for (const fn of fnInfoById.values()) {
+      const fnToks = new Set(tokenize(`${fn.name} ${fn.slug} ${fn.covers.join(" ")}`));
+      fnCoverTokensById.set(fn.functionId, fnToks);
+
+      const linkedMemIds = new Set<string>();
+      for (const mid of explicitMemIdsByFnId.get(fn.functionId) ?? []) {
+        if (memInfoById.has(mid)) {
+          linkedMemIds.add(mid);
+          addAiEdge({
+            id: `fn_mem_ref:${fn.functionId}:${mid}`,
+            from: fn.functionId,
+            to: mid,
+            rel: "derived_from",
+            weight: 1.0,
+            dashed: false,
+          });
+        }
+      }
+
+      // Role scope matches (`scope_kind = 'role'` matching slug / functionId / originRoleKey)
+      const roleAliases = new Set(
+        [fn.slug, fn.functionId, fn.originRoleKey ?? ""].map((s) => s.trim().toLowerCase()).filter(Boolean),
+      );
+      for (const m of memInfoById.values()) {
+        if (linkedMemIds.has(m.entryId)) continue;
+        if (m.scopeKind === "role" && roleAliases.has(m.scopeId.trim().toLowerCase())) {
+          linkedMemIds.add(m.entryId);
+          addAiEdge({
+            id: `fn_mem_scope:${fn.functionId}:${m.entryId}`,
+            from: fn.functionId,
+            to: m.entryId,
+            rel: "function_memory",
+            weight: 0.85,
+            dashed: false,
+          });
+        }
+      }
+
+      // Keyword fallback on `covers_json` when explicit/role links are sparse (< 6)
+      if (linkedMemIds.size < 6 && fnToks.size > 0) {
+        const candidates: Array<{ readonly entryId: string; readonly score: number }> = [];
+        for (const m of memInfoById.values()) {
+          if (linkedMemIds.has(m.entryId)) continue;
+          let hits = 0;
+          for (const t of fnToks) {
+            if (m.tokenSet.has(t)) hits += 1;
+          }
+          if (hits >= 2) {
+            const score = hits / Math.max(2, Math.min(fnToks.size, 8));
+            candidates.push({ entryId: m.entryId, score });
+          }
+        }
+        candidates.sort((a, b) => b.score - a.score || a.entryId.localeCompare(b.entryId));
+        for (const c of candidates.slice(0, 6 - linkedMemIds.size)) {
+          linkedMemIds.add(c.entryId);
+          addAiEdge({
+            id: `fn_mem_cov:${fn.functionId}:${c.entryId}`,
+            from: fn.functionId,
+            to: c.entryId,
+            rel: "covers_match",
+            weight: Number(Math.min(0.8, 0.35 + c.score * 0.45).toFixed(3)),
+            dashed: false,
+          });
+        }
+      }
+    }
+
+    // 3) Function <-> Function dashed weak structural edges (shared mounted `bot_id` + `covers_json` overlap)
+    const fnList = [...fnInfoById.values()];
+    for (let i = 0; i < fnList.length; i += 1) {
+      const a = fnList[i]!;
+      const botsA = mountedBotsByFnId.get(a.functionId) ?? new Set<string>();
+      const toksA = fnCoverTokensById.get(a.functionId) ?? new Set<string>();
+      for (let j = i + 1; j < fnList.length; j += 1) {
+        const b = fnList[j]!;
+        const botsB = mountedBotsByFnId.get(b.functionId) ?? new Set<string>();
+        const toksB = fnCoverTokensById.get(b.functionId) ?? new Set<string>();
+        let sharedBots = 0;
+        for (const bid of botsA) {
+          if (botsB.has(bid)) sharedBots += 1;
+        }
+        let sharedToks = 0;
+        for (const t of toksA) {
+          if (toksB.has(t)) sharedToks += 1;
+        }
+        const denom = Math.max(1, Math.min(toksA.size, toksB.size));
+        const coverRatio = sharedToks / denom;
+        if (sharedBots > 0 || (sharedToks >= 2 && coverRatio >= 0.15)) {
+          const weight = Number(Math.min(0.75, sharedBots * 0.25 + coverRatio * 0.4).toFixed(3));
+          addAiEdge({
+            id: `fn_weak:${a.functionId}:${b.functionId}`,
+            from: a.functionId,
+            to: b.functionId,
+            rel: "shared_structure",
+            weight: Math.max(0.15, weight),
+            dashed: true,
+          });
+        }
+      }
+    }
+
+    const aiDegreeOf = (id: string): number => aiAdj.get(id)?.size ?? 0;
+    const aiHopById = new Map<string, number>();
+    let aiTruncated = false;
+
+    const aiSeedIds: string[] = [];
+    if (aiFocusId && (fnInfoById.has(aiFocusId) || memInfoById.has(aiFocusId))) {
+      aiSeedIds.push(aiFocusId);
+    } else if (fnList.length > 0) {
+      // Anchor on active functions (published prioritized)
+      for (const fn of fnList) aiSeedIds.push(fn.functionId);
+    } else {
+      // Fallback when 0 functions exist: anchor on top-degree memories
+      const topMems = [...memInfoById.keys()]
+        .sort((a, b) => aiDegreeOf(b) - aiDegreeOf(a) || a.localeCompare(b))
+        .slice(0, Math.min(12, maxNodes));
+      aiSeedIds.push(...topMems);
+    }
+
+    const aiMaxHops = aiDepth === "all" ? 16 : aiDepth;
+    const aiQueue: Array<{ readonly id: string; readonly hop: number }> = [];
+    for (const s of aiSeedIds) {
+      if (aiHopById.size >= maxNodes) {
+        aiTruncated = true;
+        break;
+      }
+      if (!aiHopById.has(s)) {
+        aiHopById.set(s, 0);
+        aiQueue.push({ id: s, hop: 0 });
+      }
+    }
+    let aiQHead = 0;
+    while (aiQHead < aiQueue.length) {
+      const cur = aiQueue[aiQHead++]!;
+      if (cur.hop >= aiMaxHops) continue;
+      const neighbors = [...(aiAdj.get(cur.id) ?? [])].sort(
+        (a, b) => aiDegreeOf(b) - aiDegreeOf(a) || a.localeCompare(b),
+      );
+      for (const nb of neighbors) {
+        if (aiHopById.has(nb)) continue;
+        if (aiHopById.size >= maxNodes) {
+          aiTruncated = true;
+          break;
+        }
+        aiHopById.set(nb, cur.hop + 1);
+        aiQueue.push({ id: nb, hop: cur.hop + 1 });
+      }
+      if (aiTruncated) break;
+    }
+
+    // In `aiDepth === "all"` mode without focus, include unlinked high-degree memories up to `maxNodes`
+    if (aiDepth === "all" && !aiFocusId && aiHopById.size < maxNodes) {
+      const remainingMems = [...memInfoById.keys()]
+        .filter((id) => !aiHopById.has(id))
+        .sort((a, b) => aiDegreeOf(b) - aiDegreeOf(a) || a.localeCompare(b));
+      for (const mid of remainingMems) {
+        if (aiHopById.size >= maxNodes) {
+          aiTruncated = true;
+          break;
+        }
+        aiHopById.set(mid, 3);
+      }
+    }
+
+    const aiTotalNodesInDb = fnInfoById.size + memInfoById.size;
+    if (aiHopById.size < aiTotalNodesInDb && aiDepth === "all" && !aiFocusId) {
+      aiTruncated = true;
+    }
+
+    const aiNodes: BrainGraphNode[] = [...aiHopById.entries()]
+      .map(([id, hop]) => {
+        const fn = fnInfoById.get(id);
+        if (fn) {
+          const colorTag = fn.status === "published" ? "已发布职能" : `职能:${fn.status}`;
+          return {
+            id,
+            label: fn.name,
+            kind: "function" as const,
+            groupKey: fn.slug,
+            colorTag,
+            degree: aiDegreeOf(id),
+            hop,
+            meta: {
+              slug: fn.slug,
+              status: fn.status,
+              level: fn.level,
+              covers: fn.covers,
+              mountedBots: [...(mountedBotsByFnId.get(id) ?? [])],
+            },
+          };
+        }
+        const m = memInfoById.get(id)!;
+        const colorTag = m.tags[0] || m.kind;
+        return {
+          id,
+          label: m.title,
+          kind: "memory" as const,
+          groupKey: `${m.scopeKind}:${m.scopeId}`,
+          colorTag,
+          degree: aiDegreeOf(id),
+          hop,
+          meta: {
+            kind: m.kind,
+            scopeKind: m.scopeKind,
+            scopeId: m.scopeId,
+            tags: m.tags,
+            decayClass: m.decayClass,
+            aiVisible: m.aiVisible,
+          },
+        };
+      })
+      .sort((a, b) => a.hop - b.hop || b.degree - a.degree || a.id.localeCompare(b.id));
+
+    const aiEdges: BrainGraphEdge[] = aiEdgesAll.filter(
+      (e) => aiHopById.has(e.from) && aiHopById.has(e.to),
+    );
+
+    const aiAvailableTags = [
+      ...[...aiTagFreq.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 32)
+        .map(([tag]) => tag),
+      ...["rule", "lesson", "procedure", "preference", "identity", "artifact", "fact", "episode"].filter(
+        (k) => !aiTagFreq.has(k),
+      ),
+    ];
+
+    return {
+      human: {
+        nodes: humanNodes,
+        edges: humanEdges,
+        availableTags: humanAvailableTags,
+        depth: humanDepth,
+        totalNodesInDb: docInfoById.size,
+        truncated: humanTruncated,
+      },
+      ai: {
+        nodes: aiNodes,
+        edges: aiEdges,
+        availableTags: aiAvailableTags,
+        depth: aiDepth,
+        totalNodesInDb: aiTotalNodesInDb,
+        truncated: aiTruncated,
+      },
+      stats: {
+        humanTotalDocs: docInfoById.size,
+        humanTotalLinks: humanEdgesAll.length,
+        humanTotalTags,
+        aiTotalFunctions: fnInfoById.size,
+        aiPublishedFunctions,
+        aiTotalMemories: memInfoById.size,
+        aiTotalLinks: memLinksRaw.length,
+      },
+    };
+  }
+
   // ── InjectAssembler (KV-Cache Safe) + mem_access Logging ─────────────────
 
   assembleInjectContext(params: {
@@ -2091,6 +3224,8 @@ export class M3MemoryVaultStore {
     readonly query?: string;
     readonly maxMemories?: number;
     readonly mode?: InjectContextMode;
+    /** Set to `false` for pure read-only preview (skips `mem_access` insert & `access_count` increment). Default `true`. */
+    readonly recordAccess?: boolean;
   }): InjectContextBundle | null {
     const mode: InjectContextMode = params.mode ?? "full";
     const bot = this.controlDb.prepare("SELECT * FROM sf_bots WHERE bot_id = ?").get(params.botId);
@@ -2264,10 +3399,10 @@ export class M3MemoryVaultStore {
         .map(toSelectedMemory);
     }
 
-    // Log mem_access ('inject') & increment access_count inside one atomic transaction
+    // Log mem_access ('inject') & increment access_count inside one atomic transaction (unless pure preview)
     const now = nowIso();
     const traceId = nextId("trace");
-    if (selectedMemories.length > 0) {
+    if (params.recordAccess !== false && selectedMemories.length > 0) {
       inImmediateTx(this.memoryDb, () => {
         const insAccess = this.memoryDb.prepare(
           `INSERT INTO mem_access (access_id, entry_id, actor_kind, actor_id, session_uid, action, ts, trace_id, context_json)
