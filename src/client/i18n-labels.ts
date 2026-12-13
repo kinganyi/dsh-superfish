@@ -100,6 +100,12 @@ export const CAPABILITY_ZH: Readonly<Record<string, string>> = {
   "project.deleted": "彻底删除项目",
   "project.delete": "彻底删除项目（不可逆·需人工确认）",
   "project.governance.update": "调整项目治理配置",
+  "project.role.assign": "指派项目岗位",
+  "project.role.remove": "停用移除项目岗位",
+  "project.goal.propose": "起草项目总目标变更草案",
+  "project.goal.approve": "审批生效项目总目标（人工确认）",
+  "project.goal.reject": "退回项目总目标草案（人工确认）",
+  "project.session.spawn": "为岗位拉起原生会话",
   "session.unclaimed": "将会话移出项目",
   "room.create": "新建项目讨论组",
   "role.read": "读取历史角色配置",
@@ -165,6 +171,40 @@ export const TICKET_STATUS_META: Readonly<Record<string, { readonly label: strin
   answered: { label: "已答复恢复", tone: "ok" },
   aborted: { label: "已取消", tone: "neutral" },
   timed_out: { label: "已超时", tone: "neutral" },
+};
+
+export const PROJECT_ROLE_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "accent" | "ok" | "neutral" }>
+> = {
+  pm: { label: "项目经理", tone: "accent" },
+  leader: { label: "工作线负责人", tone: "ok" },
+  worker: { label: "执行成员", tone: "neutral" },
+};
+
+export const DELIVERY_STATUS_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "neutral" | "accent" | "ok" | "warn" | "danger" }>
+> = {
+  recorded: { label: "仅留痕", tone: "neutral" },
+  pending: { label: "投递中", tone: "accent" },
+  delivered: { label: "已送达", tone: "ok" },
+  partial: { label: "部分送达", tone: "warn" },
+  skipped: { label: "已熔断/未唤醒", tone: "warn" },
+  failed: { label: "投递失败", tone: "danger" },
+};
+
+export const GOAL_PROPOSAL_STATUS_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "neutral" | "accent" | "ok" | "warn" | "danger" }>
+> = {
+  proposed: { label: "待您确认", tone: "warn" },
+  approved: { label: "已生效", tone: "ok" },
+  rejected: { label: "已退回", tone: "danger" },
+  superseded: { label: "已由新草案替代", tone: "neutral" },
+  withdrawn: { label: "已撤回", tone: "neutral" },
+};
+
+export const PRESET_LABEL_ZH: Readonly<Record<string, string>> = {
+  "super-agent-pm": "项目统筹预设 super-agent-pm",
+  standard: "一线执行预设 standard",
 };
 
 export const POLICY_LAYER_ZH: Readonly<Record<string, string>> = {

@@ -22,6 +22,7 @@ const steps = [
   { name: "verify-m6 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-m6.mjs")] },
   { name: "verify-v23-hardening (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v23-hardening.mjs")] },
   { name: "verify-bot-shared-memory (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-bot-shared-memory.mjs")] },
+  { name: "verify-v24-steering (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v24-steering.mjs")] },
 ];
 
 const electronExe = resolveDshElectronNode();
@@ -78,6 +79,12 @@ if (electronExe) {
     name: "verify-bot-shared-memory (DSH Electron Node v24.22.3)",
     cmd: electronExe,
     args: [join(PLUGIN_DIR, "scripts", "verify-bot-shared-memory.mjs")],
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+  });
+  steps.push({
+    name: "verify-v24-steering (DSH Electron Node v24.22.3)",
+    cmd: electronExe,
+    args: [join(PLUGIN_DIR, "scripts", "verify-v24-steering.mjs")],
     env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
   });
 }

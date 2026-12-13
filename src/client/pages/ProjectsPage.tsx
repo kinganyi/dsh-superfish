@@ -1,11 +1,15 @@
 /**
- * SuperFish v2.3 `项目` (Projects Governance & Steering) Console Page.
+ * SuperFish v2.4 `项目` (Projects Governance & Live Steering Console) Page.
  *
- * v2.3 Hardening Upgrades:
- *  - Modularized sub-components under `src/client/pages/projects/` (`ProgressBars`, `QuestionTicketCard`, `GoalBlock`).
- *  - Request-sequence race protection across `loadDetail`, room message polling, and doc preview.
+ * v2.4 Upgrades:
+ *  - Modularized sub-components under `src/client/pages/projects/`:
+ *    `GoalProposalBanner` (human owner gate for PM goal drafts),
+ *    `ProjectRosterBar` (PM / Leader / Worker roster & native DSH session launcher),
+ *    `SteeringConsole` (live multi-session steering command deck with delivery receipts & retry),
+ *    `ProgressBars`, `QuestionTicketCard`, `GoalBlock`.
+ *  - Request-sequence race protection across `loadDetail`, `GET /projects/:key/roster` 4s polling,
+ *    room message fetches, and doc preview.
  *  - Full cross-project draft reset when switching projects (zero draft bleed).
- *  - Adds「新建讨论组」UI entry (`POST /rooms`) and responsive `.sf-steering-grid` breakpoint.
  *  - IME composition guards on all Enter handlers and zero silent error swallowing.
  *  - Complete ARIA `role="tablist"` / `role="tab"` / `aria-selected` semantics.
  */
@@ -15,11 +19,13 @@ import {
   type BotBriefDto,
   type DeleteProjectResultDto,
   type DocContentDto,
+  type GoalProposalDto,
   type ProjectDetailDto,
   type ProjectKeyResultDto,
+  type ProjectMembershipDto,
   type ProjectPatrolReportDto,
+  type ProjectRosterDto,
   type ProjectSummaryDto,
-  type RoomDto,
   type RoomMessageDto,
   type SessionDto,
   type SyncHostSessionsDto,
@@ -28,8 +34,11 @@ import { Badge, ErrorBanner, StatusDot } from "../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
 import { KR_STATUS_META, PROJECT_STATUS_ZH, PROJECT_TYPE_ZH } from "../i18n-labels.ts";
 import { GoalBlock } from "./projects/GoalBlock.tsx";
+import { GoalProposalBanner } from "./projects/GoalProposalBanner.tsx";
 import { HonestProgressBar, TimelineBar } from "./projects/ProgressBars.tsx";
+import { ProjectRosterBar } from "./projects/ProjectRosterBar.tsx";
 import { QuestionTicketCard } from "./projects/QuestionTicketCard.tsx";
+import { SteeringConsole } from "./projects/SteeringConsole.tsx";
 
 type ProjectSubTab = "steering" | "streams" | "goals";
 
@@ -51,20 +60,6 @@ const PROJECT_STATUS_OPTIONS: readonly SfSelectOption<"active" | "paused" | "arc
   { value: "paused", label: "已暂停" },
   { value: "archived", label: "已归档" },
 ];
-
-const MSG_KIND_OPTIONS: readonly SfSelectOption<"broadcast" | "decision" | "handoff" | "status">[] = [
-  { value: "broadcast", label: "推进讨论" },
-  { value: "decision", label: "目标/权重拍板" },
-  { value: "handoff", label: "跨组交接" },
-  { value: "status", label: "进度同步" },
-];
-
-const MSG_KIND_LABEL: Readonly<Record<string, { readonly label: string; readonly tone: "neutral" | "accent" | "ok" | "warn" }>> = {
-  broadcast: { label: "讨论", tone: "neutral" },
-  decision: { label: "拍板", tone: "accent" },
-  handoff: { label: "交接", tone: "warn" },
-  status: { label: "进度", tone: "ok" },
-};
 
 const KR_STATUS_OPTIONS: readonly SfSelectOption<"pending" | "in_progress" | "at_risk" | "achieved">[] = [
   { value: "pending", label: "未启动" },
@@ -126,14 +121,10 @@ export function ProjectsPage(props: {
   // PM Patrol report
   const [patrolReport, setPatrolReport] = useState<ProjectPatrolReportDto | null>(null);
 
-  // Steering Group, New Room & Question sidebar
+  // Steering Group, Roster & Question sidebar
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
   const [roomMessages, setRoomMessages] = useState<readonly RoomMessageDto[]>([]);
-  const [newMsgBody, setNewMsgBody] = useState<string>("");
-  const [newMsgKind, setNewMsgKind] = useState<"broadcast" | "decision" | "handoff" | "status">("broadcast");
-  const [creatingRoom, setCreatingRoom] = useState<boolean>(false);
-  const [newRoomName, setNewRoomName] = useState<string>("");
-  const [newRoomTopic, setNewRoomTopic] = useState<string>("");
+  const [roster, setRoster] = useState<ProjectRosterDto | null>(null);
   const [showLeaderAudit, setShowLeaderAudit] = useState<boolean>(false);
 
   // Key Results & Docs
@@ -147,6 +138,7 @@ export function ProjectsPage(props: {
   // Race-condition sequence refs
   const detailReqSeqRef = useRef<number>(0);
   const roomReqSeqRef = useRef<number>(0);
+  const rosterReqSeqRef = useRef<number>(0);
   const previewDocReqSeqRef = useRef<number>(0);
 
   const resetProjectDrafts = useCallback(() => {
@@ -171,11 +163,6 @@ export function ProjectsPage(props: {
     setWeightDraft("");
     setClaimStreamId("");
     setPatrolReport(null);
-    setCreatingRoom(false);
-    setNewRoomName("");
-    setNewRoomTopic("");
-    setNewMsgBody("");
-    setNewMsgKind("broadcast");
     setShowLeaderAudit(false);
     setAddingKr(false);
     setKrTitleDraft("");
@@ -215,15 +202,58 @@ export function ProjectsPage(props: {
     setLoadingList(false);
   }, []);
 
+  const loadRoster = useCallback(async (key: string, silent = false): Promise<ProjectRosterDto | null> => {
+    const mySeq = ++rosterReqSeqRef.current;
+    if (!key) {
+      setRoster(null);
+      return null;
+    }
+    const res = await fetchSuperfish<ProjectRosterDto>(
+      `/projects/${encodeURIComponent(key)}/roster`,
+    );
+    if (mySeq !== rosterReqSeqRef.current) return null;
+    if (!res.ok) {
+      if (!silent) {
+        setError({ code: res.code, message: `岗位花名册加载失败：${res.message}` });
+      }
+      return null;
+    }
+    setRoster(res.data);
+    return res.data;
+  }, []);
+
+  const loadRoomMessages = useCallback(async (roomId: string, silent = false): Promise<void> => {
+    const mySeq = ++roomReqSeqRef.current;
+    if (!roomId) {
+      setRoomMessages([]);
+      return;
+    }
+    const res = await fetchSuperfish<readonly RoomMessageDto[]>(
+      `/rooms/${encodeURIComponent(roomId)}/messages`,
+    );
+    if (mySeq !== roomReqSeqRef.current) return;
+    if (!res.ok) {
+      if (!silent) {
+        setError({ code: res.code, message: `讨论组消息加载失败：${res.message}` });
+      }
+      return;
+    }
+    setRoomMessages(res.data);
+  }, []);
+
   const loadDetail = useCallback(async (key: string) => {
     const mySeq = ++detailReqSeqRef.current;
     if (!key) {
       setDetail(null);
+      setRoster(null);
       setSelectedRoomId(null);
       setRoomMessages([]);
       return;
     }
-    const res = await fetchSuperfish<ProjectDetailDto>(`/projects/${encodeURIComponent(key)}`);
+    const [res, rosterData] = await Promise.all([
+      fetchSuperfish<ProjectDetailDto>(`/projects/${encodeURIComponent(key)}`),
+      loadRoster(key, true),
+    ]);
     if (mySeq !== detailReqSeqRef.current) return;
     if (!res.ok) {
       setError({ code: res.code, message: res.message });
@@ -232,14 +262,23 @@ export function ProjectsPage(props: {
     setDetail(res.data);
     const preferredRoom = res.data.steeringRoom ?? res.data.rooms[0] ?? null;
     if (preferredRoom) {
-      setSelectedRoomId((prev) =>
-        prev && res.data.rooms.some((r) => r.roomId === prev) ? prev : preferredRoom.roomId,
-      );
+      setSelectedRoomId((prev) => {
+        const nextRoomId =
+          prev && res.data.rooms.some((r) => r.roomId === prev) ? prev : preferredRoom.roomId;
+        if (
+          rosterData
+          && res.data.steeringRoom
+          && nextRoomId === res.data.steeringRoom.roomId
+        ) {
+          setRoomMessages(rosterData.steeringMessages);
+        }
+        return nextRoomId;
+      });
     } else {
       setSelectedRoomId(null);
       setRoomMessages([]);
     }
-  }, []);
+  }, [loadRoster]);
 
   useEffect(() => {
     void loadList();
@@ -249,29 +288,44 @@ export function ProjectsPage(props: {
     resetProjectDrafts();
     setSelectedRoomId(null);
     setRoomMessages([]);
+    setRoster(null);
     previewDocReqSeqRef.current += 1;
     roomReqSeqRef.current += 1;
+    rosterReqSeqRef.current += 1;
     if (selectedKey) void loadDetail(selectedKey);
     else setDetail(null);
   }, [selectedKey, loadDetail, resetProjectDrafts]);
 
   useEffect(() => {
-    const mySeq = ++roomReqSeqRef.current;
     if (!selectedRoomId) {
+      roomReqSeqRef.current += 1;
       setRoomMessages([]);
       return;
     }
-    void fetchSuperfish<readonly RoomMessageDto[]>(
-      `/rooms/${encodeURIComponent(selectedRoomId)}/messages`,
-    ).then((res) => {
-      if (mySeq !== roomReqSeqRef.current) return;
-      if (!res.ok) {
-        setError({ code: res.code, message: `讨论组消息加载失败：${res.message}` });
-        return;
-      }
-      setRoomMessages(res.data);
-    });
-  }, [selectedRoomId]);
+    void loadRoomMessages(selectedRoomId, false);
+  }, [selectedRoomId, loadRoomMessages]);
+
+  // Gentle 4-second polling while in Steering sub-tab to sync live BOT replies, receipts & goal proposals
+  useEffect(() => {
+    if (subTab !== "steering" || !selectedKey) return;
+    let active = true;
+    const timer = window.setInterval(() => {
+      if (!active) return;
+      void loadRoster(selectedKey, true).then((data) => {
+        if (!active || !data) return;
+        const mainRoomId = data.steeringRoom?.roomId ?? null;
+        if (mainRoomId && selectedRoomId === mainRoomId) {
+          setRoomMessages(data.steeringMessages);
+        } else if (selectedRoomId) {
+          void loadRoomMessages(selectedRoomId, true);
+        }
+      });
+    }, 4000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [subTab, selectedKey, selectedRoomId, loadRoster, loadRoomMessages]);
 
   const botSelectOptions: SfSelectOption[] = useMemo(
     () => [
@@ -693,50 +747,6 @@ export function ProjectsPage(props: {
     await loadDetail(detail.project.key);
   };
 
-  const handleCreateRoom = async (): Promise<void> => {
-    if (!detail || !newRoomName.trim()) return;
-    setError(null);
-    const res = await fetchSuperfish<RoomDto>("/rooms", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        projectId: detail.project.projectId,
-        name: newRoomName.trim(),
-        topic: newRoomTopic.trim(),
-        actor: "owner",
-      }),
-    });
-    if (!res.ok) {
-      setError({ code: res.code, message: `新建讨论组失败：${res.message}` });
-      return;
-    }
-    setCreatingRoom(false);
-    setNewRoomName("");
-    setNewRoomTopic("");
-    setNotice(`已新建讨论组「${res.data.name}」`);
-    await loadDetail(detail.project.key);
-    setSelectedRoomId(res.data.roomId);
-  };
-
-  const handlePostMessage = async (): Promise<void> => {
-    if (!selectedRoomId || !newMsgBody.trim()) return;
-    setError(null);
-    const res = await fetchSuperfish<RoomMessageDto>(
-      `/rooms/${encodeURIComponent(selectedRoomId)}/messages`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ body: newMsgBody.trim(), kind: newMsgKind }),
-      },
-    );
-    if (!res.ok) {
-      setError({ code: res.code, message: `发言发送失败：${res.message}` });
-      return;
-    }
-    setNewMsgBody("");
-    setRoomMessages((prev) => [...prev, res.data]);
-  };
-
   const handleSaveKr = async (): Promise<void> => {
     if (!detail || !krTitleDraft.trim()) return;
     setError(null);
@@ -836,10 +846,35 @@ export function ProjectsPage(props: {
     };
   }, [detail?.questionTickets]);
 
-  const roomOptions: SfSelectOption[] = useMemo(
-    () => (detail?.rooms ?? []).map((r) => ({ value: r.roomId, label: r.name })),
-    [detail?.rooms],
+  const effectiveMemberships: readonly ProjectMembershipDto[] = useMemo(() => {
+    if (roster && detail && roster.projectKey === detail.project.key) {
+      return roster.memberships;
+    }
+    return detail?.memberships ?? [];
+  }, [roster, detail]);
+
+  const effectiveGoalProposals: readonly GoalProposalDto[] = useMemo(() => {
+    if (roster && detail && roster.projectKey === detail.project.key) {
+      return roster.goalProposals;
+    }
+    return detail?.goalProposals ?? [];
+  }, [roster, detail]);
+
+  const pendingProposalCount = useMemo(
+    () => effectiveGoalProposals.filter((p) => p.status === "proposed").length,
+    [effectiveGoalProposals],
   );
+
+  const handleRefreshMessages = useCallback(async () => {
+    if (!detail) return;
+    const data = await loadRoster(detail.project.key, true);
+    const mainRoomId = detail.steeringRoom?.roomId ?? data?.steeringRoom?.roomId ?? null;
+    if (data && mainRoomId && selectedRoomId === mainRoomId) {
+      setRoomMessages(data.steeringMessages);
+    } else if (selectedRoomId) {
+      await loadRoomMessages(selectedRoomId, false);
+    }
+  }, [detail, selectedRoomId, loadRoster, loadRoomMessages]);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -1382,166 +1417,65 @@ export function ProjectsPage(props: {
                       onClick={() => setSubTab("goals")}
                     >
                       <span>目标、关键成果与文档</span>
+                      {pendingProposalCount > 0 && (
+                        <Badge tone="warn">{pendingProposalCount} 待确认</Badge>
+                      )}
                     </button>
                   </div>
                 </div>
               </section>
 
-              {/* ── Sub-Tab 1: Project Steering Group + Live Question Sidebar ── */}
+              {/* ── Sub-Tab 1: Live Steering Console + Roster + Goal Proposal Gate + Question Sidebar ── */}
               {subTab === "steering" && (
-                <div className="sf-steering-grid">
-                  {/* Left: Project Steering Group Chat */}
-                  <section className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                      <div>
-                        <strong style={{ fontSize: 14 }}>项目推进小组</strong>
-                        <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
-                          您、项目经理与各工作线负责人的共享对齐空间，用来共同校准总目标、关键成果与工作线权重
-                        </div>
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        {detail.rooms.length > 1 && selectedRoomId && (
-                          <SfSelect
-                            ariaLabel="切换讨论组"
-                            value={selectedRoomId}
-                            options={roomOptions}
-                            onChange={setSelectedRoomId}
-                            style={{ minWidth: 155 }}
-                          />
-                        )}
-                        <button
-                          type="button"
-                          className="sf-btn"
-                          onClick={() => setCreatingRoom((v) => !v)}
-                        >
-                          {creatingRoom ? "取消" : "+ 新建讨论组"}
-                        </button>
-                      </div>
-                    </div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <GoalProposalBanner
+                    projectKey={detail.project.key}
+                    proposals={effectiveGoalProposals}
+                    currentGoalContent={detail.goalDoc?.content}
+                    onChanged={async () => {
+                      await Promise.all([loadList(), loadDetail(detail.project.key)]);
+                    }}
+                    onError={setError}
+                    onNotice={setNotice}
+                  />
 
-                    {creatingRoom && (
-                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", padding: "8px 10px", borderRadius: 8, background: "var(--sf-bg)" }}>
-                        <input
-                          className="sf-input"
-                          style={{ flex: 1, minWidth: 140 }}
-                          placeholder="讨论组名称（如 联调专项组）"
-                          value={newRoomName}
-                          onChange={(e) => setNewRoomName(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                            if (e.key === "Enter" && newRoomName.trim()) {
-                              e.preventDefault();
-                              void handleCreateRoom();
-                            }
-                          }}
-                        />
-                        <input
-                          className="sf-input"
-                          style={{ flex: 1.3, minWidth: 150 }}
-                          placeholder="议题说明（可选）"
-                          value={newRoomTopic}
-                          onChange={(e) => setNewRoomTopic(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                            if (e.key === "Enter" && newRoomName.trim()) {
-                              e.preventDefault();
-                              void handleCreateRoom();
-                            }
-                          }}
-                        />
-                        <button
-                          type="button"
-                          className="sf-btn sf-btn-primary"
-                          disabled={!newRoomName.trim()}
-                          onClick={() => void handleCreateRoom()}
-                        >
-                          创建讨论组
-                        </button>
-                      </div>
-                    )}
+                  <ProjectRosterBar
+                    projectKey={detail.project.key}
+                    memberships={effectiveMemberships}
+                    streams={detail.streams}
+                    bots={bots}
+                    openSession={props.openSession}
+                    onChanged={async () => {
+                      await Promise.all([loadList(), loadDetail(detail.project.key)]);
+                      props.onOverviewChanged?.();
+                    }}
+                    onError={setError}
+                    onNotice={setNotice}
+                  />
 
-                    <div
-                      className="sf-pane-scroll"
-                      style={{
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 8,
-                        height: 360,
-                        padding: 10,
-                        borderRadius: 9,
-                        background: "var(--sf-surface-subtle)",
-                        border: "1px solid var(--sf-border)",
+                  <div className="sf-steering-grid">
+                    {/* Left: Live Project Steering Console */}
+                    <SteeringConsole
+                      projectKey={detail.project.key}
+                      projectId={detail.project.projectId}
+                      rooms={detail.rooms}
+                      selectedRoomId={selectedRoomId}
+                      onSelectRoom={setSelectedRoomId}
+                      steeringRoomId={detail.steeringRoom?.roomId ?? null}
+                      memberships={effectiveMemberships}
+                      streams={detail.streams}
+                      messages={roomMessages}
+                      onMessagesChanged={handleRefreshMessages}
+                      onProjectChanged={async () => {
+                        await loadDetail(detail.project.key);
                       }}
-                    >
-                      {roomMessages.length === 0 ? (
-                        <div style={{ color: "var(--sf-ink-3)", fontSize: 12.5, padding: "24px 12px", textAlign: "center" }}>
-                          推进小组尚无讨论记录。您可以在这里和项目经理 BOT 一言一语敲定总目标、拆解关键成果并划分各工作线权重。
-                        </div>
-                      ) : (
-                        roomMessages.map((m) => {
-                          const km = MSG_KIND_LABEL[m.kind] ?? { label: m.kind, tone: "neutral" as const };
-                          return (
-                            <div
-                              key={m.messageId}
-                              style={{
-                                padding: "8px 11px",
-                                borderRadius: 8,
-                                background: m.kind === "decision" ? "var(--sf-accent-soft)" : "var(--sf-surface)",
-                                border: `1px solid ${m.kind === "decision" ? "var(--sf-accent-border)" : "var(--sf-border)"}`,
-                              }}
-                            >
-                              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 4 }}>
-                                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                                  <strong style={{ fontSize: 12.5 }}>{m.botName || (m.actor === "owner" ? "您" : m.actor)}</strong>
-                                  <Badge tone={km.tone}>{km.label}</Badge>
-                                </div>
-                                <span style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>
-                                  {m.createdAt.slice(5, 16).replace("T", " ")}
-                                </span>
-                              </div>
-                              <div style={{ fontSize: 13, whiteSpace: "pre-wrap", color: "var(--sf-ink)" }}>{m.body}</div>
-                            </div>
-                          );
-                        })
-                      )}
-                    </div>
+                      openSession={props.openSession}
+                      onError={setError}
+                      onNotice={setNotice}
+                    />
 
-                    <div style={{ display: "flex", gap: 8, alignItems: "center", minWidth: 0 }}>
-                      <SfSelect
-                        ariaLabel="消息类型"
-                        value={newMsgKind}
-                        options={MSG_KIND_OPTIONS}
-                        onChange={setNewMsgKind}
-                        style={{ width: 112, flexShrink: 0 }}
-                      />
-                      <input
-                        className="sf-input"
-                        style={{ flex: 1, minWidth: 0 }}
-                        placeholder="在推进小组发言（对齐目标、关键成果或权重）…"
-                        value={newMsgBody}
-                        onChange={(e) => setNewMsgBody(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                          if (e.key === "Enter") {
-                            e.preventDefault();
-                            void handlePostMessage();
-                          }
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className="sf-btn sf-btn-primary"
-                        style={{ flexShrink: 0 }}
-                        disabled={!newMsgBody.trim() || !selectedRoomId}
-                        onClick={() => void handlePostMessage()}
-                      >
-                        发送
-                      </button>
-                    </div>
-                  </section>
-
-                  {/* Right: Live Tiered Question Aggregation Sidebar */}
-                  <section className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    {/* Right: Live Tiered Question Aggregation Sidebar */}
+                    <section className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                       <div>
                         <strong style={{ fontSize: 14 }}>现场提问聚合栏</strong>
@@ -1629,12 +1563,26 @@ export function ProjectsPage(props: {
                       )}
                     </div>
                   </section>
+                  </div>
                 </div>
               )}
 
               {/* ── Sub-Tab 2: Streams, Team Leaders, Two-Level Progress & Sessions ── */}
               {subTab === "streams" && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <ProjectRosterBar
+                    projectKey={detail.project.key}
+                    memberships={effectiveMemberships}
+                    streams={detail.streams}
+                    bots={bots}
+                    openSession={props.openSession}
+                    onChanged={async () => {
+                      await Promise.all([loadList(), loadDetail(detail.project.key)]);
+                      props.onOverviewChanged?.();
+                    }}
+                    onError={setError}
+                    onNotice={setNotice}
+                  />
                   <section className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <div>
@@ -2014,6 +1962,16 @@ export function ProjectsPage(props: {
               {/* ── Sub-Tab 3: Key Results (KR), Goal Document & Project Docs ── */}
               {subTab === "goals" && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <GoalProposalBanner
+                    projectKey={detail.project.key}
+                    proposals={effectiveGoalProposals}
+                    currentGoalContent={detail.goalDoc?.content}
+                    onChanged={async () => {
+                      await Promise.all([loadList(), loadDetail(detail.project.key)]);
+                    }}
+                    onError={setError}
+                    onNotice={setNotice}
+                  />
                   {/* Structured Key Results */}
                   <section className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>

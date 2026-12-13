@@ -19,7 +19,9 @@ import type { DomainResult, Effect } from "../domain/types.ts";
 import type { DshAgentDefaultModelLike, DshLlmRuntimeLike } from "../app/ai-task-worker.ts";
 import type { AnalysisRunner } from "../app/analysis-runner.ts";
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
+import type { DshWorkspaceRegistryFullLike, SteeringDispatcher } from "../app/steering-dispatcher.ts";
 import type { ExternalExecutorRunner } from "./external-executor-runner.ts";
+import { tryHandleGovernanceRoute } from "./governance-routes.ts";
 import type { QuestionRouterController } from "./question-waterfall.ts";
 import { safeService, serviceSnapshot, type HostContextLike } from "./host-ctx.ts";
 import { listToolsSafe, type DshToolsServiceLike } from "./tool-presence.ts";
@@ -262,6 +264,8 @@ export interface PanelRouteDeps {
   }>;
   readonly executorRunner?: ExternalExecutorRunner;
   readonly questionRouter?: QuestionRouterController;
+  readonly steeringDispatcher?: SteeringDispatcher;
+  readonly getWorkspaceRegistry?: () => DshWorkspaceRegistryFullLike | null;
   readonly allowUnauthenticatedLocalOwner?: boolean;
 }
 
@@ -390,6 +394,29 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
       }
 
       // ── M1 Projects & Goals & Streams ─────────────────────────────────────
+      if (
+        await tryHandleGovernanceRoute({
+          req,
+          res,
+          method,
+          seg,
+          sp,
+          isOwner,
+          engine: deps.engine,
+          outbox: deps.outbox,
+          steeringDispatcher: deps.steeringDispatcher,
+          getWorkspaceRegistry: deps.getWorkspaceRegistry,
+          readJsonBody,
+          sendJson: (statusCode, ok, data, error) => sendJson(res, statusCode, envelope(ok, data, error)),
+          denyOwnerRequired,
+          respondDomain,
+          actorFromBody,
+          panelAttribution,
+        })
+      ) {
+        return;
+      }
+
       if (method === "GET" && parsed.subpath === "/projects") {
         await respondDomain(deps.engine.listProjects());
         return;
@@ -787,14 +814,46 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
           return;
         }
         const b = bodyRes.body;
+        const target = b.target === "pm" ? "pm" : "human";
+        const actorKind = typeof b.actorKind === "string" ? b.actorKind : "bot";
+        const actorId = actorFromBody(b, isOwner);
+        if (deps.questionRouter && typeof deps.questionRouter.escalateTicket === "function") {
+          const esc = await deps.questionRouter.escalateTicket({
+            ticketId: seg[1]!,
+            target,
+            leaderContext: String(b.leaderContext ?? ""),
+            recommendation: typeof b.recommendation === "string" ? b.recommendation : undefined,
+            actorKind,
+            actorId,
+          });
+          if (!esc.ok) {
+            sendJson(res, 400, envelope(false, null, { code: esc.code, message: esc.message }));
+            return;
+          }
+          sendJson(
+            res,
+            200,
+            envelope(
+              true,
+              {
+                ...esc.ticket,
+                notifiedPm: esc.notifiedPm,
+                ...(esc.alreadyEscalated ? { alreadyEscalated: true } : {}),
+                ...(esc.notifyReason ? { notifyReason: esc.notifyReason } : {}),
+              },
+              null,
+            ),
+          );
+          return;
+        }
         await respondDomain(
           deps.engine.escalateQuestionTicket({
             ticketId: seg[1]!,
-            target: b.target === "pm" ? "pm" : "human",
+            target,
             leaderContext: String(b.leaderContext ?? ""),
             recommendation: typeof b.recommendation === "string" ? b.recommendation : undefined,
-            actorKind: typeof b.actorKind === "string" ? b.actorKind : "bot",
-            actorId: actorFromBody(b, isOwner),
+            actorKind,
+            actorId,
           }),
         );
         return;
@@ -969,15 +1028,39 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
         const validKind = (["broadcast", "handoff", "status", "decision"].includes(kindVal)
           ? kindVal
           : "broadcast") as "broadcast" | "handoff" | "status" | "decision";
+        const mentions = Array.isArray(b.mentions)
+          ? b.mentions.map((m) => String(m).trim()).filter((m) => m.length > 0)
+          : undefined;
+        const threadId =
+          typeof b.threadId === "string" && b.threadId.trim().length > 0 ? b.threadId.trim() : null;
+        const hopCount =
+          typeof b.hopCount === "number" && Number.isFinite(b.hopCount) && b.hopCount >= 0
+            ? Math.min(16, Math.floor(b.hopCount))
+            : 0;
+        const recordOnly = b.dispatch === false || mentions?.includes("none") === true;
+        const sessionUid = typeof b.sessionUid === "string" ? b.sessionUid : null;
+        const botId = typeof b.botId === "string" ? b.botId : null;
+        const senderOrigin =
+          isOwner && sessionUid === null && botId === null && hopCount === 0
+            ? "human_owner"
+            : sessionUid !== null || botId !== null || hopCount > 0
+              ? "bot"
+              : "system";
         await respondDomain(
           deps.engine.postRoomMessage({
             roomId: seg[1]!,
-            sessionUid: typeof b.sessionUid === "string" ? b.sessionUid : null,
-            botId: typeof b.botId === "string" ? b.botId : null,
+            sessionUid,
+            botId,
             actor: actorFromBody(b, isOwner),
             kind: validKind,
             body: String(b.body ?? ""),
             refs: Array.isArray(b.refs) ? b.refs.map(String) : [],
+            threadId,
+            hopCount,
+            mentions,
+            deliveryStatus: recordOnly ? "recorded" : "pending",
+            deliveryDetail: { senderOrigin },
+            dispatch: !recordOnly,
           }),
           201,
         );

@@ -1,0 +1,2704 @@
+#!/usr/bin/env node
+/**
+ * SuperFish v2.4 End-to-End Anti-False-Green Verification Suite (`scripts/verify-v24-steering.mjs`).
+ *
+ * Imports ONLY compiled `../lib/index.js` (identical to real DSH runtime) and verifies
+ * all 11 v2.4 Project Role Governance, Bounded Steering & Cordis Lifecycle contracts
+ * with both positive and negative/mutation assertions:
+ *  T1.  Control v4 Schema, CHECK / partial UNIQUE constraints & schema_edition='v2.4-unified'
+ *  T2.  Isolated `os.tmpdir()` production control.sqlite v3->v4 lossless migration rehearsal
+ *  T3.  `spawnRoleSession`: preset rule, graceful fallback, anti-race pre-upsert + rollback,
+ *       strict `workspaceId` vs `cwd` mutual exclusion & `agents.withoutInitiator` enforcement
+ *  T4.  Bounded anti-storm routing (`MAX_STEERING_HOPS=2`), monotonic hop anti-spoof,
+ *       self-wake prevention, human hop-reset & `record_only` / `mentions:["none"]`
+ *  T5.  `workspaceRegistry.archivedSessionIds` pre-flight check (never fakes delivery, HTTP 409)
+ *  T6.  Role-Based Access Control (RBAC) matrix for Worker / Leader / PM across all governance tools
+ *  T7.  Human-gated Project Goal Change: compile/Proxy block + 13 tools real DSH `assertToolDefinition`
+ *       & `assertSupportedJsonSchema` + HTTP owner 403/200 + `goal.v(N+1).md` + 4-slot audit
+ *  T8.  4-tier Question Waterfall (`Worker -> Leader -> PM -> Human`) + offline cold-recovery
+ *  T9.  `superfish:project-role` dynamic context (`order=530`, `interpolate=false`, KV-Cache determinism)
+ *  T10. Cordis `mountOptionalService` `subCtx.effect` + `{ dispose() }` ForkScope zero-leak teardown
+ *  T11. All 11 Governance & Steering HTTP routes end-to-end closed loop
+ */
+import assert from "node:assert/strict";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { dshHomeDir, PLUGIN_DIR, resolveDshSourceRoot } from "./toolchain.mjs";
+
+const hostBundle = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
+const {
+  applyForTest,
+  buildSteeringToolDefinitions,
+  createToolsEngineProxy,
+  MAX_STEERING_HOPS,
+  openSqlite,
+  PROJECT_ROLE_CONTEXT_NAME,
+  PROJECT_ROLE_CONTEXT_ORDER,
+  resolveEscalationChain,
+  SqliteStorage,
+  verifyEventChain,
+} = hostBundle;
+
+// Load REAL DSH 0.3.0-alpha.1 `assertToolDefinition` & `assertSupportedJsonSchema`
+const dshSource = resolveDshSourceRoot();
+let realAssertToolDefinition = null;
+let realAssertSupportedJsonSchema = null;
+if (dshSource) {
+  const entriesPath = join(dshSource.root, "packages", "core", "tools", "lib", "types", "entries.js");
+  const schemaPath = join(dshSource.root, "packages", "core", "tools", "lib", "types", "json-schema.js");
+  if (existsSync(entriesPath) && existsSync(schemaPath)) {
+    const entriesMod = await import(pathToFileURL(entriesPath).href);
+    const schemaMod = await import(pathToFileURL(schemaPath).href);
+    if (typeof entriesMod.assertToolDefinition === "function") {
+      realAssertToolDefinition = entriesMod.assertToolDefinition;
+    }
+    if (typeof schemaMod.assertSupportedJsonSchema === "function") {
+      realAssertSupportedJsonSchema = schemaMod.assertSupportedJsonSchema;
+    }
+  }
+}
+
+const results = [];
+async function test(name, fn) {
+  const t0 = Date.now();
+  try {
+    await fn();
+    results.push({ name, status: "PASS", ms: Date.now() - t0 });
+    console.log(`  ✓ ${name} (${Date.now() - t0}ms)`);
+  } catch (err) {
+    results.push({
+      name,
+      status: "FAIL",
+      ms: Date.now() - t0,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    console.error(`  ✗ ${name}: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
+  }
+}
+
+function makeTempDir(tag) {
+  const dir = join(
+    tmpdir(),
+    `sf-v24-${tag}-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
+  );
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function safeRm(dir) {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 60 });
+  } catch {
+    // Ignore transient Windows handle release
+  }
+}
+
+function snapFile(filePath) {
+  if (!existsSync(filePath)) return { exists: false, size: -1, mtimeMs: -1 };
+  const s = statSync(filePath);
+  return { exists: true, size: s.size, mtimeMs: s.mtimeMs };
+}
+
+function resolveProdDataDir() {
+  const siblingProd = join(dirname(PLUGIN_DIR), "DSH-Home", ".dsh-data", "superfish");
+  if (existsSync(siblingProd)) return siblingProd;
+  return join(dirname(dshHomeDir()), ".dsh-data", "superfish");
+}
+
+function validateToolWithRealHost(def) {
+  assert.ok(realAssertToolDefinition, "Real DSH 0.3.0 assertToolDefinition must be available");
+  assert.ok(realAssertSupportedJsonSchema, "Real DSH 0.3.0 assertSupportedJsonSchema must be available");
+  realAssertToolDefinition(def);
+  assert.equal(def.parameters?.type, "object", `tool ${def.name} parameters must have type: object`);
+  realAssertSupportedJsonSchema(def.parameters);
+  assert.equal(typeof def.execute, "function", `tool ${def.name} must expose execute()`);
+}
+
+async function callApi(handler, method, url, body, peer) {
+  let statusCode = 0;
+  let raw = "";
+  const req = { method, url, ...(body !== undefined ? { body } : {}) };
+  const res = {
+    writeHead(code) {
+      statusCode = code;
+    },
+    end(chunk) {
+      raw = String(chunk ?? "");
+    },
+  };
+  await handler(req, res, peer);
+  return { statusCode, json: JSON.parse(raw) };
+}
+
+const OWNER_PEER = { id: "peer-owner", principal: { kind: "owner", id: "owner" } };
+const GUEST_PEER = { id: "peer-guest", principal: { kind: "guest", id: "external-bot" } };
+
+/**
+ * Rich DSH 0.3.0-alpha.1 mock host context capturing:
+ * - Cordis ForkScope (`{ dispose() }`) + `subCtx.effect(...)`
+ * - `agents.withoutInitiator` depth tracking
+ * - `sessionController.{list,create,prompt,rename}` call recording
+ * - `workspaceRegistry.{archivedSessionIds,resolveByPath}`
+ * - `agentPresets.{list}`
+ * - `systemPrompt.context(...)`
+ * - `tools.register(...)` with real DSH `assertToolDefinition`
+ * - `user-questions/request` waterfall hook
+ */
+function createMockHost(opts = {}) {
+  let withoutInitiatorDepth = 0;
+  let withoutInitiatorCalls = 0;
+
+  const liveAgents = new Map();
+  const registeredTools = new Map();
+  const promptContexts = [];
+  const eventListeners = new Map();
+  const createCalls = [];
+  const promptCalls = [];
+  const renameCalls = [];
+  const resolveByPathCalls = [];
+  const warnings = [];
+  const forkScopes = [];
+  const rootEffects = [];
+
+  const serviceActiveCounts = {
+    webServer: 0,
+    skills: 0,
+    actionCards: 0,
+    systemPrompt: 0,
+  };
+
+  const state = {
+    archivedSessionIds: [...(opts.archivedSessionIds ?? [])],
+    workspaceMap: new Map(Object.entries(opts.workspaceMap ?? {})),
+    availablePresets: [...(opts.availablePresets ?? ["super-agent-pm", "standard"])],
+    onBeforeCreate: opts.onBeforeCreate ?? null,
+    failCreateMessage: null,
+    failPromptMessage: null,
+    sessionControllerEnabled: opts.sessionControllerEnabled !== false,
+    agentPresetsEnabled: opts.agentPresetsEnabled !== false,
+  };
+
+  let capturedQuestionHook = null;
+  let capturedQuestionOpts = null;
+
+  const sessionController = {
+    async list() {
+      return { items: [] };
+    },
+    async create(request, signal) {
+      const record = {
+        request: structuredClone(request),
+        signal,
+        inWithoutInitiator: withoutInitiatorDepth > 0,
+      };
+      createCalls.push(record);
+      if (typeof state.onBeforeCreate === "function") {
+        await state.onBeforeCreate(record);
+      }
+      if (state.failCreateMessage) {
+        throw new Error(state.failCreateMessage);
+      }
+      return { sessionId: request.sessionId };
+    },
+    async prompt(request, signal) {
+      const record = {
+        request: structuredClone(request),
+        signal,
+        inWithoutInitiator: withoutInitiatorDepth > 0,
+      };
+      promptCalls.push(record);
+      if (!signal || !(signal instanceof AbortSignal)) {
+        throw new TypeError("DSH 0.3.0 sessionController.prompt requires AbortSignal");
+      }
+      if (state.failPromptMessage) {
+        throw new Error(state.failPromptMessage);
+      }
+      return { accepted: true, requestId: request.requestId };
+    },
+    async rename(request) {
+      renameCalls.push({
+        request: structuredClone(request),
+        inWithoutInitiator: withoutInitiatorDepth > 0,
+      });
+      return { title: request.title };
+    },
+  };
+
+  const workspaceRegistry = {
+    get archivedSessionIds() {
+      return state.archivedSessionIds;
+    },
+    async resolveByPath(p) {
+      resolveByPathCalls.push({ path: p, inWithoutInitiator: withoutInitiatorDepth > 0 });
+      const norm = String(p).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+      for (const [k, v] of state.workspaceMap.entries()) {
+        const kn = String(k).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+        if (kn === norm) return { id: v };
+      }
+      return undefined;
+    },
+  };
+
+  const agentPresets = {
+    async list() {
+      return state.availablePresets.map((id) => ({ id }));
+    },
+  };
+
+  const agents = {
+    get(id) {
+      return liveAgents.get(id);
+    },
+    list() {
+      return [...liveAgents.values()];
+    },
+    withoutInitiator(fn) {
+      withoutInitiatorCalls += 1;
+      withoutInitiatorDepth += 1;
+      try {
+        const out = fn();
+        if (out && typeof out.then === "function") {
+          return out.finally(() => {
+            withoutInitiatorDepth -= 1;
+          });
+        }
+        withoutInitiatorDepth -= 1;
+        return out;
+      } catch (err) {
+        withoutInitiatorDepth -= 1;
+        throw err;
+      }
+    },
+  };
+
+  const tools = {
+    register(def) {
+      if (opts.validateToolsWithRealHost !== false && realAssertToolDefinition) {
+        validateToolWithRealHost(def);
+      }
+      registeredTools.set(def.name, def);
+      return () => {
+        registeredTools.delete(def.name);
+      };
+    },
+    get(name) {
+      return registeredTools.get(name);
+    },
+    getAll() {
+      return [...registeredTools.values()];
+    },
+  };
+
+  const systemPrompt = {
+    context(entry) {
+      promptContexts.push(entry);
+      serviceActiveCounts.systemPrompt += 1;
+      let removed = false;
+      return () => {
+        if (removed) return;
+        removed = true;
+        serviceActiveCounts.systemPrompt -= 1;
+        const idx = promptContexts.indexOf(entry);
+        if (idx >= 0) promptContexts.splice(idx, 1);
+      };
+    },
+  };
+
+  const webServer = {
+    register() {
+      serviceActiveCounts.webServer += 1;
+      let removed = false;
+      return () => {
+        if (removed) return;
+        removed = true;
+        serviceActiveCounts.webServer -= 1;
+      };
+    },
+  };
+
+  const skills = {
+    registerProvider() {
+      serviceActiveCounts.skills += 1;
+      let removed = false;
+      return () => {
+        if (removed) return;
+        removed = true;
+        serviceActiveCounts.skills -= 1;
+      };
+    },
+  };
+
+  const actionCards = {
+    register() {
+      serviceActiveCounts.actionCards += 1;
+      let removed = false;
+      return () => {
+        if (removed) return;
+        removed = true;
+        serviceActiveCounts.actionCards -= 1;
+      };
+    },
+  };
+
+  const llm = {
+    stream: async function* () {},
+    listProviders: () => [],
+    listModels: () => [],
+  };
+
+  const agentDefaultModel = {
+    currentSelection: () => null,
+  };
+
+  const serviceMap = {
+    agents,
+    tools,
+    systemPrompt,
+    webServer,
+    skills,
+    actionCards,
+    llm,
+    agentDefaultModel,
+    workspaceRegistry,
+    get sessionController() {
+      return state.sessionControllerEnabled ? sessionController : undefined;
+    },
+    get agentPresets() {
+      return state.agentPresetsEnabled ? agentPresets : undefined;
+    },
+  };
+
+  function getService(name) {
+    if (name === "sessionController") return state.sessionControllerEnabled ? sessionController : undefined;
+    if (name === "agentPresets") return state.agentPresetsEnabled ? agentPresets : undefined;
+    return serviceMap[name];
+  }
+
+  const ctx = {
+    get: getService,
+    logger: {
+      info() {},
+      warn(...args) {
+        warnings.push(args.map(String).join(" "));
+      },
+      error(...args) {
+        warnings.push(args.map(String).join(" "));
+      },
+    },
+    on(eventName, handler, options) {
+      if (eventName === "user-questions/request") {
+        capturedQuestionHook = handler;
+        capturedQuestionOpts = options;
+      }
+      let set = eventListeners.get(eventName);
+      if (!set) {
+        set = new Set();
+        eventListeners.set(eventName, set);
+      }
+      set.add(handler);
+      return () => {
+        set.delete(handler);
+      };
+    },
+    effect(fn, label) {
+      const teardown = fn();
+      const rec = { label, teardown, disposed: false };
+      rootEffects.push(rec);
+      return () => {
+        if (rec.disposed) return;
+        rec.disposed = true;
+        if (typeof rec.teardown === "function") rec.teardown();
+      };
+    },
+    inject(deps, callback) {
+      // Simulate real Cordis 4.x ForkScope: returns `{ dispose() }` object (NOT a bare function!)
+      // and passes `subCtx` whose `subCtx.effect()` collects cleanup functions executed on `fork.dispose()`.
+      const subCleanups = [];
+      let forkDisposed = false;
+      const subCtx = {
+        ...ctx,
+        effect(fn) {
+          const cleanup = fn();
+          if (typeof cleanup === "function") {
+            subCleanups.push(cleanup);
+          }
+          return () => {
+            if (typeof cleanup === "function") cleanup();
+          };
+        },
+      };
+
+      let cbReturned = undefined;
+      if (deps.every((d) => getService(d) !== undefined)) {
+        cbReturned = callback(subCtx);
+      }
+
+      const fork = {
+        deps: [...deps],
+        get disposed() {
+          return forkDisposed;
+        },
+        get subEffectCount() {
+          return subCleanups.length;
+        },
+        dispose() {
+          if (forkDisposed) return;
+          forkDisposed = true;
+          for (const fn of [...subCleanups].reverse()) {
+            fn();
+          }
+          subCleanups.length = 0;
+          // Note: Real Cordis does NOT invoke cbReturned if it's a bare function unless registered via effect,
+          // so `subCtx.effect()` MUST be what tears down resources!
+          void cbReturned;
+        },
+      };
+      forkScopes.push(fork);
+      return fork;
+    },
+  };
+
+  return {
+    ctx,
+    state,
+    liveAgents,
+    registeredTools,
+    promptContexts,
+    eventListeners,
+    createCalls,
+    promptCalls,
+    renameCalls,
+    resolveByPathCalls,
+    warnings,
+    forkScopes,
+    rootEffects,
+    serviceActiveCounts,
+    get withoutInitiatorCalls() {
+      return withoutInitiatorCalls;
+    },
+    get capturedQuestionHook() {
+      return capturedQuestionHook;
+    },
+    get capturedQuestionOpts() {
+      return capturedQuestionOpts;
+    },
+    emitHostEvent(eventName, payload) {
+      const set = eventListeners.get(eventName);
+      if (!set) return;
+      for (const fn of [...set]) fn(payload);
+    },
+  };
+}
+
+function setupGovernanceFixture(engine) {
+  const pmBot = engine.createBot({ name: "项目经理小鱼", whenText: "统筹总目标与跨线协调" }, "owner").data;
+  const leaderABot = engine.createBot({ name: "研发线负责人", whenText: "负责研发线推进" }, "owner").data;
+  const leaderBBot = engine.createBot({ name: "内容线负责人", whenText: "负责内容线推进" }, "owner").data;
+  const workerABot = engine.createBot({ name: "一线执行员", whenText: "专注研发线代码实现" }, "owner").data;
+
+  const proj = engine.createProject(
+    { name: "超级项目V24", type: "code", defaultBotId: pmBot.botId },
+    "owner",
+  ).data;
+  const streamA = engine.createStream({
+    projectKey: proj.key,
+    name: "研发线",
+    leaderBotId: leaderABot.botId,
+    weight: 60,
+    actorId: "owner",
+  }).data;
+  const streamB = engine.createStream({
+    projectKey: proj.key,
+    name: "内容线",
+    leaderBotId: leaderBBot.botId,
+    weight: 40,
+    actorId: "owner",
+  }).data;
+
+  const pmSess = engine.upsertSession({
+    host: "dsh",
+    sessionId: "host-pm-sess",
+    botId: pmBot.botId,
+    projectId: proj.projectId,
+    title: "PM 主会话",
+  }).data;
+  const leaderASess = engine.upsertSession({
+    host: "dsh",
+    sessionId: "host-leader-a-sess",
+    botId: leaderABot.botId,
+    projectId: proj.projectId,
+    streamId: streamA.streamId,
+    title: "研发线负责人会话",
+  }).data;
+  const leaderBSess = engine.upsertSession({
+    host: "dsh",
+    sessionId: "host-leader-b-sess",
+    botId: leaderBBot.botId,
+    projectId: proj.projectId,
+    streamId: streamB.streamId,
+    title: "内容线负责人会话",
+  }).data;
+  const workerASess = engine.upsertSession({
+    host: "dsh",
+    sessionId: "host-worker-a-sess",
+    botId: workerABot.botId,
+    projectId: proj.projectId,
+    streamId: streamA.streamId,
+    title: "研发线执行会话",
+  }).data;
+
+  const pmMem = engine.assignProjectRole({
+    projectKey: proj.key,
+    botId: pmBot.botId,
+    role: "pm",
+    sessionUid: pmSess.sessionUid,
+    assignedBy: "owner",
+  }).data;
+  const leaderAMem = engine.assignProjectRole({
+    projectKey: proj.key,
+    botId: leaderABot.botId,
+    role: "leader",
+    streamId: streamA.streamId,
+    sessionUid: leaderASess.sessionUid,
+    assignedBy: "owner",
+  }).data;
+  const leaderBMem = engine.assignProjectRole({
+    projectKey: proj.key,
+    botId: leaderBBot.botId,
+    role: "leader",
+    streamId: streamB.streamId,
+    sessionUid: leaderBSess.sessionUid,
+    assignedBy: "owner",
+  }).data;
+  const workerAMem = engine.assignProjectRole({
+    projectKey: proj.key,
+    botId: workerABot.botId,
+    role: "worker",
+    streamId: streamA.streamId,
+    sessionUid: workerASess.sessionUid,
+    assignedBy: "owner",
+  }).data;
+
+  const detail = engine.getProjectDetail(proj.key).data;
+  return {
+    pmBot,
+    leaderABot,
+    leaderBBot,
+    workerABot,
+    proj,
+    streamA,
+    streamB,
+    pmSess,
+    leaderASess,
+    leaderBSess,
+    workerASess,
+    pmMem,
+    leaderAMem,
+    leaderBMem,
+    workerAMem,
+    steeringRoom: detail.steeringRoom,
+  };
+}
+
+console.log(`[verify-v24-steering] node=${process.version} realHostValidator=${Boolean(realAssertToolDefinition)}`);
+
+// ── T1: Control v4 Schema, CHECK / UNIQUE constraints & schema_edition ───────
+await test("T1. Control v4 Schema, CHECK/partial UNIQUE constraints & sf_meta v2.4-unified", () => {
+  const dir = makeTempDir("t1-schema");
+  const st = SqliteStorage.open({ dataDir: dir });
+  try {
+    const mig = st.getMigrationHealth();
+    assert.equal(mig.control.ok, true);
+    assert.equal(mig.control.version, 4, "Control DB must be migrated to v4");
+
+    const edition = st.controlDb
+      .prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'")
+      .get();
+    assert.equal(edition?.value, "v2.4-unified");
+
+    // Verify sf_project_memberships & sf_goal_proposals exist
+    const tables = st.controlDb
+      .prepare("SELECT name FROM sqlite_master WHERE type='table'")
+      .all()
+      .map((r) => String(r.name));
+    assert.ok(tables.includes("sf_project_memberships"));
+    assert.ok(tables.includes("sf_goal_proposals"));
+
+    // Verify 5 new columns on sf_room_messages
+    const roomMsgCols = st.controlDb
+      .prepare("PRAGMA table_info(sf_room_messages)")
+      .all()
+      .map((r) => String(r.name));
+    for (const col of [
+      "thread_id",
+      "hop_count",
+      "mentions_json",
+      "delivery_status",
+      "delivery_detail_json",
+    ]) {
+      assert.ok(roomMsgCols.includes(col), `sf_room_messages missing v4 column ${col}`);
+    }
+
+    // Seed minimal project, stream & bots for SQLite constraint assertions
+    const now = "2026-12-13T10:00:00.000Z";
+    st.controlDb.prepare(
+      `INSERT INTO sf_bots (bot_id, name, scope_kind, scope_id, status, is_flagship, active_version, avoid_frozen, created_at)
+       VALUES ('bot_pm1', 'PM1', 'org', 'org:1', 'active', 0, 1, 0, ?),
+              ('bot_pm2', 'PM2', 'org', 'org:1', 'active', 0, 1, 0, ?),
+              ('bot_ld1', 'LD1', 'org', 'org:1', 'active', 0, 1, 0, ?),
+              ('bot_ld2', 'LD2', 'org', 'org:1', 'active', 0, 1, 0, ?)`,
+    ).run(now, now, now, now);
+    st.controlDb.prepare(
+      `INSERT INTO sf_projects (project_id, key, name, type, status, created_at, updated_at)
+       VALUES ('prj_t1', 't1-proj', 'T1 Project', 'code', 'active', ?, ?)`,
+    ).run(now, now);
+    st.controlDb.prepare(
+      `INSERT INTO sf_streams (stream_id, project_id, key, name, status, created_at)
+       VALUES ('str_t1_a', 'prj_t1', 'a', 'Stream A', 'active', ?),
+              ('str_t1_b', 'prj_t1', 'b', 'Stream B', 'active', ?)`,
+    ).run(now, now);
+
+    // Negative CHECK 1: role='pm' AND stream_id IS NOT NULL must fail CHECK
+    assert.throws(
+      () =>
+        st.controlDb
+          .prepare(
+            `INSERT INTO sf_project_memberships (membership_id, project_id, stream_id, bot_id, role, preset_id, status, assigned_by, created_at, updated_at)
+             VALUES ('pmb_bad_pm', 'prj_t1', 'str_t1_a', 'bot_pm1', 'pm', 'super-agent-pm', 'active', 'owner', ?, ?)`,
+          )
+          .run(now, now),
+      /CHECK/i,
+      "role='pm' with non-null stream_id must be rejected by SQLite CHECK",
+    );
+
+    // Negative CHECK 2: role='leader' AND stream_id IS NULL must fail CHECK
+    assert.throws(
+      () =>
+        st.controlDb
+          .prepare(
+            `INSERT INTO sf_project_memberships (membership_id, project_id, stream_id, bot_id, role, preset_id, status, assigned_by, created_at, updated_at)
+             VALUES ('pmb_bad_ld', 'prj_t1', NULL, 'bot_ld1', 'leader', 'super-agent-pm', 'active', 'owner', ?, ?)`,
+          )
+          .run(now, now),
+      /CHECK/i,
+      "role='leader' with NULL stream_id must be rejected by SQLite CHECK",
+    );
+
+    // Positive: insert 1 active PM + 1 inactive historical PM -> succeeds
+    st.controlDb
+      .prepare(
+        `INSERT INTO sf_project_memberships (membership_id, project_id, stream_id, bot_id, role, preset_id, status, assigned_by, created_at, updated_at)
+         VALUES ('pmb_pm_active', 'prj_t1', NULL, 'bot_pm1', 'pm', 'super-agent-pm', 'active', 'owner', ?, ?),
+                ('pmb_pm_old', 'prj_t1', NULL, 'bot_pm2', 'pm', 'super-agent-pm', 'inactive', 'owner', ?, ?)`,
+      )
+      .run(now, now, now, now);
+
+    // Negative UNIQUE 1: second active PM in same project blocked by uq_sf_pm_active
+    assert.throws(
+      () =>
+        st.controlDb
+          .prepare(
+            `INSERT INTO sf_project_memberships (membership_id, project_id, stream_id, bot_id, role, preset_id, status, assigned_by, created_at, updated_at)
+             VALUES ('pmb_pm_dup', 'prj_t1', NULL, 'bot_pm2', 'pm', 'super-agent-pm', 'active', 'owner', ?, ?)`,
+          )
+          .run(now, now),
+      /UNIQUE/i,
+      "Second active PM in same project must be blocked by uq_sf_pm_active",
+    );
+
+    // Positive: active leader in Stream A & active leader in Stream B -> succeeds
+    st.controlDb
+      .prepare(
+        `INSERT INTO sf_project_memberships (membership_id, project_id, stream_id, bot_id, role, preset_id, status, assigned_by, created_at, updated_at)
+         VALUES ('pmb_ld_a', 'prj_t1', 'str_t1_a', 'bot_ld1', 'leader', 'super-agent-pm', 'active', 'owner', ?, ?),
+                ('pmb_ld_b', 'prj_t1', 'str_t1_b', 'bot_ld2', 'leader', 'super-agent-pm', 'active', 'owner', ?, ?)`,
+      )
+      .run(now, now, now, now);
+
+    // Negative UNIQUE 2: second active leader in Stream A blocked by uq_sf_stream_leader_active
+    assert.throws(
+      () =>
+        st.controlDb
+          .prepare(
+            `INSERT INTO sf_project_memberships (membership_id, project_id, stream_id, bot_id, role, preset_id, status, assigned_by, created_at, updated_at)
+             VALUES ('pmb_ld_a_dup', 'prj_t1', 'str_t1_a', 'bot_ld2', 'leader', 'super-agent-pm', 'active', 'owner', ?, ?)`,
+          )
+          .run(now, now),
+      /UNIQUE/i,
+      "Second active leader in same stream must be blocked by uq_sf_stream_leader_active",
+    );
+
+    // Negative CHECK on sf_goal_proposals: invalid status / blank title rejected
+    assert.throws(
+      () =>
+        st.controlDb
+          .prepare(
+            `INSERT INTO sf_goal_proposals (proposal_id, project_id, base_version, title, proposed_content, proposed_by_kind, proposed_by_id, status, created_at, updated_at)
+             VALUES ('gpr_bad', 'prj_t1', 0, '   ', 'body', 'bot', 'bot_pm1', 'proposed', ?, ?)`,
+          )
+          .run(now, now),
+      /CHECK/i,
+    );
+  } finally {
+    st.close();
+    safeRm(dir);
+  }
+});
+
+// ── T2: Isolated Production DB Copy v3 -> v4 Lossless Migration Rehearsal ────
+await test("T2. Isolated prod control.sqlite v3->v4 lossless migration & SuperFish自进化 PM backfill", () => {
+  const prodDir = resolveProdDataDir();
+  const prodControl = join(prodDir, "control.sqlite");
+  const prodMemory = join(prodDir, "memory.sqlite");
+  assert.ok(existsSync(prodControl), `Production control.sqlite expected at ${prodControl}`);
+
+  const lockFile = join(prodDir, ".superfish.lock");
+  const liveHostHoldingLock = existsSync(lockFile);
+  const watchFiles = [
+    prodControl,
+    ...(liveHostHoldingLock ? [] : [`${prodControl}-wal`, `${prodControl}-shm`]),
+    prodMemory,
+    ...(liveHostHoldingLock ? [] : [`${prodMemory}-wal`]),
+  ];
+  const beforeSnap = watchFiles.map((f) => [f, snapFile(f)]);
+
+  const copyDir = makeTempDir("t2-prod-rehearsal");
+  let st = null;
+  try {
+    copyFileSync(prodControl, join(copyDir, "control.sqlite"));
+    if (existsSync(`${prodControl}-wal`)) {
+      copyFileSync(`${prodControl}-wal`, join(copyDir, "control.sqlite-wal"));
+    }
+    if (existsSync(prodMemory)) {
+      copyFileSync(prodMemory, join(copyDir, "memory.sqlite"));
+      if (existsSync(`${prodMemory}-wal`)) {
+        copyFileSync(`${prodMemory}-wal`, join(copyDir, "memory.sqlite-wal"));
+      }
+    }
+
+    st = SqliteStorage.open({ dataDir: copyDir });
+    const mig = st.getMigrationHealth();
+    assert.equal(mig.control.ok, true);
+    assert.equal(mig.control.version, 4, "Migrated prod copy must reach Control DB v4");
+
+    const fk = st.controlDb.prepare("PRAGMA foreign_key_check").all();
+    assert.equal(fk.length, 0, `foreign_key_check must be empty: ${JSON.stringify(fk.slice(0, 5))}`);
+    const integrity = st.controlDb.prepare("PRAGMA integrity_check").get();
+    assert.equal(Object.values(integrity ?? {})[0], "ok");
+
+    const chain = verifyEventChain(st.iterateAllEvents());
+    assert.equal(chain.ok, true, `sf_events hash-chain broken: ${chain.reason}`);
+    assert.ok(chain.verified >= 32743, `Expected >= 32743 events verified, got ${chain.verified}`);
+    assert.equal(chain.verified, chain.total);
+
+    const edition = st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get();
+    assert.equal(edition?.value, "v2.4-unified");
+
+    // Verify `SuperFish自进化` PM auto-backfilled into `sf_project_memberships`
+    const sfProj = st.controlDb
+      .prepare("SELECT project_id, default_bot_id FROM sf_projects WHERE name = 'SuperFish自进化'")
+      .get();
+    assert.ok(sfProj && sfProj.default_bot_id, "Production DB must contain SuperFish自进化 with default_bot_id");
+    const pmRow = st.controlDb
+      .prepare(
+        `SELECT membership_id, bot_id, role, preset_id, status, stream_id
+         FROM sf_project_memberships
+         WHERE project_id = ? AND role = 'pm' AND status = 'active'`,
+      )
+      .get(sfProj.project_id);
+    assert.ok(pmRow, "SuperFish自进化 PM must be auto-backfilled into sf_project_memberships");
+    assert.equal(pmRow.bot_id, sfProj.default_bot_id);
+    assert.equal(pmRow.preset_id, "super-agent-pm");
+    assert.equal(pmRow.stream_id, null);
+
+    console.log(`    ↳ prod v3->v4 rehearsal: events=${chain.verified}/${chain.total}, fk=0, SuperFish自进化 PM=${pmRow.bot_id} (preset=${pmRow.preset_id})`);
+  } finally {
+    try {
+      st?.close();
+    } catch {
+      /* ignore */
+    }
+    safeRm(copyDir);
+  }
+
+  for (const [f, before] of beforeSnap) {
+    assert.deepEqual(snapFile(f), before, `Production file must stay untouched: ${f}`);
+  }
+});
+
+// ── T3: spawnRoleSession preset, fallback, pre-upsert, workspaceId/cwd mutex, withoutInitiator ──
+await test("T3. spawnRoleSession presets, fallback, anti-race pre-upsert + rollback, workspaceId/cwd mutex & withoutInitiator", async () => {
+  const dir = makeTempDir("t3-spawn");
+  const wsDirA = makeTempDir("t3-ws-matched");
+  const wsDirB = makeTempDir("t3-ws-unmatched");
+  const preUpsertVerified = [];
+  let runtimeHandle = null;
+
+  const host = createMockHost({
+    workspaceMap: { [wsDirA]: "ws_matched_001" },
+    availablePresets: ["super-agent-pm", "standard"],
+    onBeforeCreate(record) {
+      // Anti-150ms race verification: BEFORE create() completes, sf_sessions MUST already hold pre-reserved row!
+      const preRow = runtimeHandle.engine.getSessionByHostId("dsh", record.request.sessionId);
+      assert.equal(preRow.ok, true, "sf_sessions must already contain pre-reserved row BEFORE create()");
+      assert.ok(preRow.data && preRow.data.status === "active", "Pre-reserved session must be active");
+      preUpsertVerified.push(record.request.sessionId);
+    },
+  });
+
+  runtimeHandle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine, steeringDispatcher } = runtimeHandle;
+    const pmBot = engine.createBot({ name: "PM-T3", whenText: "统筹" }, "owner").data;
+    const ldBot = engine.createBot({ name: "Leader-T3", whenText: "负责" }, "owner").data;
+    const wkBot = engine.createBot({ name: "Worker-T3", whenText: "执行" }, "owner").data;
+    const proj = engine.createProject({ name: "SpawnProj", type: "code", defaultBotId: pmBot.botId }, "owner").data;
+    const stA = engine.createStream({
+      projectKey: proj.key,
+      name: "Core",
+      leaderBotId: ldBot.botId,
+      weight: 100,
+      actorId: "owner",
+    }).data;
+
+    // 3a. PM with matched workspace path -> preset=super-agent-pm, ONLY workspaceId (NO cwd!)
+    const pmSpawn = await steeringDispatcher.spawnRoleSession({
+      projectKey: proj.key,
+      botId: pmBot.botId,
+      role: "pm",
+      cwd: wsDirA,
+      initialPrompt: "启动项目统筹",
+    });
+    assert.equal(pmSpawn.ok, true);
+    assert.equal(pmSpawn.presetId, "super-agent-pm");
+    assert.equal(pmSpawn.presetFallbackFrom, null);
+    assert.equal(pmSpawn.workspaceId, "ws_matched_001");
+    assert.equal(pmSpawn.cwd, null);
+    const pmCreate = host.createCalls[0];
+    assert.equal(pmCreate.request.workspaceId, "ws_matched_001");
+    assert.equal("cwd" in pmCreate.request, false, "create() MUST NOT pass cwd when workspaceId matched");
+    assert.equal(pmCreate.inWithoutInitiator, true, "create() must run inside agents.withoutInitiator");
+    assert.equal(host.renameCalls[0].inWithoutInitiator, true, "rename() must run inside agents.withoutInitiator");
+    assert.equal(host.promptCalls[0].inWithoutInitiator, true, "initial prompt() must run inside agents.withoutInitiator");
+    assert.equal(host.resolveByPathCalls[0].inWithoutInitiator, true, "resolveByPath() must run inside agents.withoutInitiator");
+
+    // 3b. Worker with existing unmatched directory -> preset=standard, ONLY cwd (NO workspaceId!)
+    const wkSpawn = await steeringDispatcher.spawnRoleSession({
+      projectKey: proj.key,
+      botId: wkBot.botId,
+      role: "worker",
+      streamId: stA.streamId,
+      cwd: wsDirB,
+    });
+    assert.equal(wkSpawn.ok, true);
+    assert.equal(wkSpawn.presetId, "standard");
+    assert.equal(wkSpawn.presetFallbackFrom, null);
+    assert.equal(wkSpawn.workspaceId, null);
+    assert.equal(wkSpawn.cwd, wsDirB);
+    const wkCreate = host.createCalls[1];
+    assert.equal(wkCreate.request.cwd, wsDirB);
+    assert.equal("workspaceId" in wkCreate.request, false, "create() MUST NOT pass workspaceId when unmatched");
+
+    // 3c. Negative / Degradation: `super-agent-pm` absent -> Leader falls back to `standard` & marks `presetFallbackFrom`
+    host.state.availablePresets = ["standard"];
+    const ldSpawn = await steeringDispatcher.spawnRoleSession({
+      projectKey: proj.key,
+      botId: ldBot.botId,
+      role: "leader",
+      streamId: stA.streamId,
+      cwd: join(dir, "nonexistent-dir-xyz"),
+    });
+    assert.equal(ldSpawn.ok, true);
+    assert.equal(ldSpawn.presetId, "standard");
+    assert.equal(ldSpawn.presetFallbackFrom, "super-agent-pm");
+    const ldCreate = host.createCalls[2];
+    assert.equal("workspaceId" in ldCreate.request, false, "nonexistent dir must pass neither workspaceId nor cwd");
+    assert.equal("cwd" in ldCreate.request, false, "nonexistent dir must pass neither workspaceId nor cwd");
+
+    // Verify all 3 spawns passed anti-race pre-upsert check before create()
+    assert.equal(preUpsertVerified.length, 3);
+
+    // 3d. Negative rollback: when create() throws, pre-reserved session is rolled back to status='closed'
+    host.state.failCreateMessage = "simulated DSH create failure";
+    const failSpawn = await steeringDispatcher.spawnRoleSession({
+      projectKey: proj.key,
+      botId: wkBot.botId,
+      role: "worker",
+      streamId: stA.streamId,
+    });
+    assert.equal(failSpawn.ok, false);
+    assert.equal(failSpawn.code, "SESSION_CREATE_FAILED");
+    const failedSessionId = host.createCalls[3].request.sessionId;
+    const rolledBack = engine.getSessionByHostId("dsh", failedSessionId);
+    assert.equal(rolledBack.ok, true);
+    assert.equal(rolledBack.data.status, "closed", "Failed create() must roll back pre-reserved session to closed");
+    host.state.failCreateMessage = null;
+  } finally {
+    runtimeHandle.dispose();
+    safeRm(dir);
+    safeRm(wsDirA);
+    safeRm(wsDirB);
+  }
+});
+
+// ── T4: Bounded Anti-Storm Routing (MAX_STEERING_HOPS=2) & Self-Wake Guard ───
+await test("T4. Bounded routing (MAX_STEERING_HOPS=2), anti-spoof hop monotonic, self-wake guard & human reset", async () => {
+  assert.equal(MAX_STEERING_HOPS, 2);
+  const dir = makeTempDir("t4-routing");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine, panelHandler } = handle;
+    const fx = setupGovernanceFixture(engine);
+    const postTool = host.registeredTools.get("superfish_post_steering");
+    assert.ok(postTool, "superfish_post_steering must be registered");
+
+    // Step 1: Human posts message (hop=0) -> wakes PM with AbortSignal + mode='queue'
+    const humanRes = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/post`,
+      { body: "请 @项目经理小鱼 协调研发线尽快出接口方案" },
+      OWNER_PEER,
+    );
+    assert.equal(humanRes.statusCode, 201);
+    assert.equal(humanRes.json.ok, true);
+    const msg1 = humanRes.json.data.message;
+    assert.equal(msg1.hopCount, 0);
+    assert.equal(msg1.deliveryStatus, "delivered");
+    const threadId = msg1.threadId || msg1.messageId;
+    assert.equal(host.promptCalls.length, 1);
+    assert.equal(host.promptCalls[0].request.sessionId, fx.pmSess.sessionId);
+    assert.equal(host.promptCalls[0].request.mode, "queue");
+    assert.ok(host.promptCalls[0].signal instanceof AbortSignal);
+
+    // Step 2: PM replies in same threadId with @研发线负责人 AND @项目经理小鱼 (self!) -> hop=1
+    //         Must wake Leader A ONLY; PM must NEVER self-wake!
+    const pmReply = await postTool.execute(
+      {
+        projectKey: fx.proj.key,
+        actor: fx.pmBot.name,
+        body: "收到，@研发线负责人 @项目经理小鱼 请今天内确认接口边界。",
+        kind: "handoff",
+        threadId,
+        botId: fx.pmBot.botId,
+      },
+      { callId: "call_pm_1", agent: { id: fx.pmSess.sessionId } },
+    );
+    // Allow outbox async dispatch microtasks to settle
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(pmReply.hopCount, 1);
+    const pmMsgCheck = engine.getRoomMessage(pmReply.messageId).data;
+    assert.equal(pmMsgCheck.deliveryStatus, "delivered");
+    assert.equal(host.promptCalls.length, 2, "Only Leader A should be woken (no self-wake for PM)");
+    assert.equal(host.promptCalls[1].request.sessionId, fx.leaderASess.sessionId);
+
+    // Step 3: Negative anti-spoof! Leader A replies in same threadId with @PM AND maliciously passes hopCount=0!
+    //         Server MUST enforce monotonic increment -> hop=2 -> HARD CIRCUIT BREAKER (skipped, 0 new prompt calls)
+    const leaderSpoofReply = await postTool.execute(
+      {
+        projectKey: fx.proj.key,
+        actor: fx.leaderABot.name,
+        body: "@项目经理小鱼 已确认，请回评。",
+        kind: "status",
+        threadId,
+        hopCount: 0, // Malicious spoof attempt to reset hop counter!
+        botId: fx.leaderABot.botId,
+      },
+      { callId: "call_ld_spoof", agent: { id: fx.leaderASess.sessionId } },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(leaderSpoofReply.hopCount, 2, "Server MUST override spoofed hopCount=0 to monotonic hop=2");
+    const spoofedCheck = engine.getRoomMessage(leaderSpoofReply.messageId).data;
+    assert.equal(spoofedCheck.deliveryStatus, "skipped", "hop>=2 MUST circuit-break to deliveryStatus='skipped'");
+    assert.equal(spoofedCheck.deliveryDetail.blockedByHopLimit, true);
+    assert.equal(host.promptCalls.length, 2, "Circuit breaker MUST emit ZERO new sessionController.prompt calls");
+
+    // Step 4: Human subsequently speaks in the SAME threadId -> hop resets to 0 & resumes wake-up!
+    const humanResume = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/post`,
+      { body: "我已看过，@项目经理小鱼 请继续整理成最终方案", threadId },
+      OWNER_PEER,
+    );
+    assert.equal(humanResume.statusCode, 201);
+    assert.equal(humanResume.json.data.message.hopCount, 0);
+    assert.equal(humanResume.json.data.message.deliveryStatus, "delivered");
+    assert.equal(host.promptCalls.length, 3, "Human message in same threadId must reset hop and wake PM");
+    assert.equal(host.promptCalls[2].request.sessionId, fx.pmSess.sessionId);
+
+    // Step 5: Explicit record_only / mentions:["none"] -> deliveryStatus='recorded', ZERO wake-ups
+    const recOnly = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/post`,
+      { body: "纯纪要存档", deliveryMode: "record_only", mentions: ["none"] },
+      OWNER_PEER,
+    );
+    assert.equal(recOnly.statusCode, 201);
+    assert.equal(recOnly.json.data.message.deliveryStatus, "recorded");
+    assert.equal(host.promptCalls.length, 3, "record_only / mentions:['none'] MUST trigger zero wakes");
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T5: archivedSessionIds Pre-flight Guard (Never Fakes Delivery, HTTP 409) ─
+await test("T5. archivedSessionIds pre-flight guard blocks delivery (failed/SESSION_ARCHIVED & HTTP 409)", async () => {
+  const dir = makeTempDir("t5-archived");
+  const host = createMockHost({ archivedSessionIds: ["host-pm-sess"] });
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine, panelHandler } = handle;
+    const fx = setupGovernanceFixture(engine);
+
+    // 5a. Steering post targeting archived PM -> failed with SESSION_ARCHIVED, prompt() NEVER called
+    const postRes = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/post`,
+      { body: "@项目经理小鱼 请检查归档门禁" },
+      OWNER_PEER,
+    );
+    assert.equal(postRes.statusCode, 201);
+    const msg = postRes.json.data.message;
+    assert.equal(msg.deliveryStatus, "failed");
+    assert.equal(msg.deliveryDetail.targets[0].code, "SESSION_ARCHIVED");
+    assert.equal(host.promptCalls.length, 0, "prompt() MUST NOT be called for archived session");
+
+    // 5b. Direct HTTP /wake on archived membership -> HTTP 409 + SESSION_ARCHIVED, prompt() still 0
+    const wakeRes = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/memberships/${fx.pmMem.membershipId}/wake`,
+      { prompt: "请立即汇报进度" },
+      OWNER_PEER,
+    );
+    assert.equal(wakeRes.statusCode, 409);
+    assert.equal(wakeRes.json.ok, false);
+    assert.equal(wakeRes.json.error.code, "SESSION_ARCHIVED");
+    assert.equal(host.promptCalls.length, 0);
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T6: Role-Based Access Control (RBAC) Matrix (Worker / Leader / PM) ───────
+await test("T6. RBAC matrix across Worker, Leader (same vs cross stream) and PM governance tools", async () => {
+  const dir = makeTempDir("t6-rbac");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine } = handle;
+    const fx = setupGovernanceFixture(engine);
+    const newWorkerBot = engine.createBot({ name: "新执行员", whenText: "辅助开发" }, "owner").data;
+    const newLeaderBot = engine.createBot({ name: "新负责人", whenText: "负责测试线" }, "owner").data;
+
+    // Grant `project.root.bind` policy to Leader A & PM so RBAC (not L2 policy) is what allows/blocks
+    for (const botId of [fx.leaderABot.botId, fx.pmBot.botId]) {
+      engine.createPolicy({
+        subjectKind: "bot",
+        subjectId: botId,
+        capability: "project.root.bind",
+        scopeKind: "project",
+        scopeId: fx.proj.projectId,
+        effect: "allow",
+        grantedBy: "owner",
+        reason: "T6 RBAC test root-bind grant",
+      });
+    }
+
+    const manageTool = host.registeredTools.get("superfish_manage_project");
+    const assignTool = host.registeredTools.get("superfish_assign_project_role");
+    const spawnTool = host.registeredTools.get("superfish_spawn_project_session");
+    const goalTool = host.registeredTools.get("superfish_propose_goal_change");
+
+    const workerExec = { callId: "c_wk", agent: { id: fx.workerASess.sessionId } };
+    const leaderAExec = { callId: "c_ldA", agent: { id: fx.leaderASess.sessionId } };
+    const pmExec = { callId: "c_pm", agent: { id: fx.pmSess.sessionId } };
+
+    // 6a. Worker MUST be rejected on ALL 4 governance write tools
+    assert.equal(
+      (await manageTool.execute({ projectKey: fx.proj.key, action: "upsert_kr", streamId: fx.streamA.streamId, title: "KR" }, workerExec)).error,
+      "ROLE_PERMISSION_DENIED",
+    );
+    assert.equal(
+      (await assignTool.execute({ projectKey: fx.proj.key, botId: newWorkerBot.botId, role: "worker", streamId: fx.streamA.streamId }, workerExec)).error,
+      "ROLE_PERMISSION_DENIED",
+    );
+    assert.equal(
+      (await spawnTool.execute({ projectKey: fx.proj.key, role: "worker", botId: newWorkerBot.botId, streamId: fx.streamA.streamId }, workerExec)).error,
+      "ROLE_PERMISSION_DENIED",
+    );
+    assert.equal(
+      (await goalTool.execute({ projectKey: fx.proj.key, title: "篡改目标", proposedContent: "# Hack" }, workerExec)).error,
+      "ROLE_PERMISSION_DENIED",
+    );
+
+    // 6b. Leader A: ALLOWED inside Stream A (upsert_kr, bind_root, spawn_worker)
+    const ldKr = await manageTool.execute(
+      { projectKey: fx.proj.key, action: "upsert_kr", streamId: fx.streamA.streamId, title: "完成 API 联调" },
+      leaderAExec,
+    );
+    assert.equal(ldKr.ok, true);
+    const ldBind = await manageTool.execute(
+      { projectKey: fx.proj.key, action: "bind_root", streamId: fx.streamA.streamId, path: "I:/work/stream-a-repo", label: "研发子仓" },
+      leaderAExec,
+    );
+    assert.equal(ldBind.ok, true);
+    const ldSpawnWk = await spawnTool.execute(
+      { projectKey: fx.proj.key, role: "worker", botId: newWorkerBot.botId, streamId: fx.streamA.streamId },
+      leaderAExec,
+    );
+    assert.equal(ldSpawnWk.ok, true);
+    assert.equal(ldSpawnWk.presetId, "standard");
+
+    // 6c. Leader A: DENIED for create_stream, cross-stream ops (Stream B), assign_leader, propose_goal_change
+    assert.equal(
+      (await manageTool.execute({ projectKey: fx.proj.key, action: "create_stream", name: "越权建线" }, leaderAExec)).error,
+      "ROLE_PERMISSION_DENIED",
+    );
+    assert.equal(
+      (await manageTool.execute({ projectKey: fx.proj.key, action: "upsert_kr", streamId: fx.streamB.streamId, title: "跨线建KR" }, leaderAExec)).error,
+      "ROLE_PERMISSION_DENIED",
+    );
+    assert.equal(
+      (await spawnTool.execute({ projectKey: fx.proj.key, role: "worker", botId: newWorkerBot.botId, streamId: fx.streamB.streamId }, leaderAExec)).error,
+      "ROLE_PERMISSION_DENIED",
+    );
+    assert.equal(
+      (await assignTool.execute({ projectKey: fx.proj.key, botId: newLeaderBot.botId, role: "leader", streamId: fx.streamA.streamId }, leaderAExec)).error,
+      "ROLE_PERMISSION_DENIED",
+    );
+    assert.equal(
+      (await goalTool.execute({ projectKey: fx.proj.key, title: "越权改目标", proposedContent: "# Nope" }, leaderAExec)).error,
+      "ROLE_PERMISSION_DENIED",
+    );
+
+    // 6d. PM: ALLOWED for create_stream, assign_leader, update_stream_weight, spawn_leader, propose_goal_change
+    const pmStream = await manageTool.execute(
+      { projectKey: fx.proj.key, action: "create_stream", name: "测试验收线", weight: 20 },
+      pmExec,
+    );
+    assert.equal(pmStream.ok, true);
+    const stCId = pmStream.stream.streamId;
+
+    const pmAssignLd = await assignTool.execute(
+      { projectKey: fx.proj.key, botId: newLeaderBot.botId, role: "leader", streamId: stCId },
+      pmExec,
+    );
+    assert.equal(pmAssignLd.ok, true);
+
+    const pmWeight = await manageTool.execute(
+      { projectKey: fx.proj.key, action: "update_stream_weight", streamId: stCId, weight: 35 },
+      pmExec,
+    );
+    assert.equal(pmWeight.ok, true);
+
+    const pmSpawnLd = await spawnTool.execute(
+      { projectKey: fx.proj.key, role: "leader", botId: newLeaderBot.botId, streamId: stCId },
+      pmExec,
+    );
+    assert.equal(pmSpawnLd.ok, true);
+    assert.equal(pmSpawnLd.presetId, "super-agent-pm");
+
+    const pmGoal = await goalTool.execute(
+      { projectKey: fx.proj.key, title: "V2.4 总目标修订", proposedContent: "# 目标 V2.4\n- 全部门禁绿灯", rationale: "PM 起草" },
+      pmExec,
+    );
+    assert.equal(pmGoal.ok, true);
+    assert.equal(pmGoal.proposal.status, "proposed");
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T7: Human-Gated Goal Change (Proxy + 13 Real DSH Tools + HTTP Owner Gate) ─
+await test("T7. Goal change human gate: ToolsProxy block, 13 tools real assertToolDefinition, HTTP 403/200 & goal.v(N+1).md + 4-slot audit", async () => {
+  const dir = makeTempDir("t7-goal-gate");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine, panelHandler, questionRouter, steeringDispatcher, outbox } = handle;
+    const fx = setupGovernanceFixture(engine);
+
+    // 7a. Runtime Proxy MUST physically block approveGoalProposal & rejectGoalProposal
+    const proxy = createToolsEngineProxy(engine);
+    assert.throws(() => proxy.approveGoalProposal, /ENGINE_SCOPE_VIOLATION/);
+    assert.throws(() => proxy.rejectGoalProposal, /ENGINE_SCOPE_VIOLATION/);
+
+    // 7b. All 13 tools pass REAL DSH `assertToolDefinition` + `assertSupportedJsonSchema`, ZERO approve/reject tool
+    const allTools = buildSteeringToolDefinitions({
+      engine: proxy,
+      questionRouter,
+      steeringDispatcher,
+      outbox,
+    });
+    assert.equal(allTools.length, 13, `Expected 13 tools (7 base + 6 v2.4 governance), got ${allTools.length}`);
+    assert.equal(handle.toolRegistrationErrors.length, 0);
+    for (const def of allTools) {
+      assert.equal(/(approve|reject)/i.test(def.name), false, `AI tool MUST NOT expose approve/reject: ${def.name}`);
+      validateToolWithRealHost(def);
+    }
+
+    // Negative mutation proof that real DSH validator genuinely rejects malformed tools/schemas
+    assert.throws(
+      () =>
+        realAssertToolDefinition({
+          name: "bad_tool_no_render",
+          description: "missing output.render",
+          parameters: { type: "object" },
+          output: { schema: { type: "object" } },
+          execute: async () => ({}),
+        }),
+      /must declare output/i,
+    );
+    assert.throws(
+      () =>
+        realAssertSupportedJsonSchema({
+          type: "object",
+          properties: { count: { type: "integer", minimum: 1 } },
+        }),
+      /unsupported JSON schema/i,
+    );
+
+    // 7c. Create goal proposal as PM -> verify domain blocks bot self-approval
+    const propRes = engine.proposeGoalChange({
+      projectKey: fx.proj.key,
+      title: "正式发布 V2.4",
+      proposedContent: "# V2.4 正式总目标\n1. 多岗位自治\n2. 有界防风暴",
+      rationale: "完成全量回归",
+      proposedByKind: "bot",
+      proposedById: fx.pmBot.botId,
+    });
+    assert.equal(propRes.ok, true);
+    const proposalId = propRes.data.proposalId;
+
+    const botSelfApprove = engine.approveGoalProposal({
+      proposalId,
+      actorId: fx.pmBot.botId,
+      actorKind: "bot",
+      humanApprovalVerified: true,
+    });
+    assert.equal(botSelfApprove.ok, false);
+    assert.ok(
+      botSelfApprove.code === "HUMAN_GATE_REQUIRED" || botSelfApprove.code === "POLICY_DENIED",
+      `Bot self-approval must be denied, got ${botSelfApprove.code}`,
+    );
+
+    // 7d. HTTP non-owner MUST get 403 OWNER_REQUIRED
+    const guestApprove = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/goal-proposals/${proposalId}/approve`,
+      { note: "尝试越权批准" },
+      GUEST_PEER,
+    );
+    assert.equal(guestApprove.statusCode, 403);
+    assert.equal(guestApprove.json.error.code, "OWNER_REQUIRED");
+
+    // 7e. HTTP verified owner gets 200 -> writes goal.v1.md to disk & records 4-slot audit
+    const ownerApprove = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/goal-proposals/${proposalId}/approve`,
+      { note: "安逸确认生效" },
+      OWNER_PEER,
+    );
+    assert.equal(ownerApprove.statusCode, 200);
+    assert.equal(ownerApprove.json.ok, true);
+    const appliedDoc = ownerApprove.json.data.appliedDoc;
+    assert.equal(appliedDoc.version, 1);
+    assert.ok(appliedDoc.path.endsWith("goal.v1.md"), `Expected goal.v1.md, got ${appliedDoc.path}`);
+    const diskPath = join(dir, appliedDoc.path);
+    assert.ok(existsSync(diskPath), `Approved goal file must exist on disk: ${diskPath}`);
+    assert.ok(readFileSync(diskPath, "utf8").includes("V2.4 正式总目标"));
+
+    // Verify 4-slot audit row in control.sqlite
+    const ro = openSqlite(join(dir, "control.sqlite"), { readOnly: true });
+    try {
+      const audit = ro
+        .prepare(
+          `SELECT actor_kind, actor_id, decision, on_behalf_of, recorded_by, delegation_ref
+           FROM sf_audit
+           WHERE action = 'project.goal.approve' AND target_id = ? AND decision = 'allow'`,
+        )
+        .get(proposalId);
+      assert.ok(audit, "Must record allow audit row for owner goal approval");
+      assert.equal(audit.actor_kind, "human");
+      assert.equal(audit.on_behalf_of, "human:owner");
+      assert.equal(audit.recorded_by, "panel:http");
+      assert.equal(audit.delegation_ref, "human_gate:project.goal.approve");
+    } finally {
+      ro.close();
+    }
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T8: 4-Tier Question Waterfall (Worker -> Leader -> PM -> Human) + Cold Recovery ─
+await test("T8. 4-tier question waterfall (Worker->Leader->PM->Human) + offline cold-recovery", async () => {
+  const dir = makeTempDir("t8-waterfall");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine } = handle;
+    const fx = setupGovernanceFixture(engine);
+    assert.ok(typeof host.capturedQuestionHook === "function");
+    assert.equal(host.capturedQuestionOpts?.prepend, true);
+    assert.equal(host.capturedQuestionOpts?.global, true);
+
+    // Note: liveAgents is EMPTY -> both Leader A and PM are OFFLINE!
+    let nextCalledForWorker = false;
+    const workerAskPromise = host.capturedQuestionHook(
+      {
+        agent: { id: fx.workerASess.sessionId },
+        wait: { callId: "call_worker_q1" },
+        questions: [{ id: "q1", question: "是否需要保留旧字段兼容？" }],
+      },
+      async () => {
+        nextCalledForWorker = true;
+        return { answers: [] };
+      },
+    );
+
+    // Give fire-and-forget cold-recovery promptSession a tick to run
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(nextCalledForWorker, false, "Worker question must be intercepted, NOT passed straight to human");
+    assert.equal(host.promptCalls.length, 1, "Offline Leader A must be cold-recovered via SteeringDispatcher.promptSession");
+    assert.equal(host.promptCalls[0].request.sessionId, fx.leaderASess.sessionId);
+    assert.equal(host.promptCalls[0].request.mode, "queue");
+
+    const tickets = engine.listQuestionTickets({ projectId: fx.proj.projectId }).data;
+    assert.equal(tickets.length, 1);
+    const ticket = tickets[0];
+    assert.equal(ticket.status, "routed_to_leader");
+    assert.equal(ticket.leaderBotId, fx.leaderABot.botId);
+
+    // Leader escalates to PM via `superfish_escalate_question(target="pm")` -> wakes offline PM!
+    const escalateTool = host.registeredTools.get("superfish_escalate_question");
+    const escOut = await escalateTool.execute(
+      {
+        ticketId: ticket.ticketId,
+        target: "pm",
+        leaderContext: "涉及全局数据契约，请 PM 拍板",
+        recommendation: "建议保留只读兼容一版",
+        botId: fx.leaderABot.botId,
+      },
+      { callId: "call_ld_esc", agent: { id: fx.leaderASess.sessionId } },
+    );
+    assert.equal(escOut.status, "escalated_to_pm");
+    assert.equal(escOut.notifiedPm, true);
+    assert.equal(host.promptCalls.length, 2, "notify_ticket_escalated must wake offline PM session");
+    assert.equal(host.promptCalls[1].request.sessionId, fx.pmSess.sessionId);
+    assert.ok(host.promptCalls[1].request.content[0].text.includes(ticket.ticketId));
+
+    // PM answers -> immediately unblocks suspended Worker Promise!
+    const answerTool = host.registeredTools.get("superfish_answer_question");
+    const ansOut = await answerTool.execute(
+      {
+        ticketId: ticket.ticketId,
+        botId: fx.pmBot.botId,
+        answers: [{ id: "q1", selected: [], custom: "保留兼容至 v2.5" }],
+      },
+      { callId: "call_pm_ans", agent: { id: fx.pmSess.sessionId } },
+    );
+    assert.equal(ansOut.ok, true);
+    assert.equal(ansOut.unblockedLive, true);
+
+    const resolvedPayload = await workerAskPromise;
+    assert.equal(resolvedPayload.answers[0].custom, "保留兼容至 v2.5");
+
+    // Negative / Passthrough: PM itself asks a question -> passthrough_human, next() IS called directly!
+    const pmRoute = resolveEscalationChain({
+      project: engine.getProjectDetail(fx.proj.key).data.project,
+      streams: engine.getProjectDetail(fx.proj.key).data.streams,
+      memberships: engine.listProjectMemberships(fx.proj.projectId).data,
+      askingSession: fx.pmSess,
+    });
+    assert.equal(pmRoute.action, "passthrough_human");
+
+    let nextCalledForPm = false;
+    const pmPass = await host.capturedQuestionHook(
+      {
+        agent: { id: fx.pmSess.sessionId },
+        wait: { callId: "call_pm_q1" },
+        questions: [{ id: "q_pm", question: "是否批准 v2.4 提测？" }],
+      },
+      async () => {
+        nextCalledForPm = true;
+        return { answers: [{ id: "q_pm", selected: [], custom: "人类批准" }] };
+      },
+    );
+    assert.equal(nextCalledForPm, true, "PM question MUST passthrough directly to human next()");
+    assert.equal(pmPass.answers[0].custom, "人类批准");
+    assert.equal(engine.listQuestionTickets({ projectId: fx.proj.projectId }).data.length, 1, "PM passthrough must not create ticket");
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T9: superfish:project-role Dynamic Context (order=530, interpolate=false, KV-Cache) ─
+await test("T9. superfish:project-role context (order=530, interpolate=false, KV-Cache byte determinism & {{raw}} safety)", async () => {
+  const dir = makeTempDir("t9-role-ctx");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine } = handle;
+    const fx = setupGovernanceFixture(engine);
+
+    const entry = host.promptContexts.find((e) => e.name === PROJECT_ROLE_CONTEXT_NAME);
+    assert.ok(entry, "superfish:project-role must be registered on ctx.systemPrompt.context");
+    assert.equal(entry.name, "superfish:project-role");
+    assert.equal(entry.order, 530);
+    assert.equal(PROJECT_ROLE_CONTEXT_ORDER, 530);
+    assert.equal(entry.required, false);
+    assert.equal(entry.interpolate, false);
+
+    // Seed goal doc & steering message containing raw `{{raw}}` template syntax
+    const gProp = engine.proposeGoalChange({
+      projectKey: fx.proj.key,
+      title: "模板安全总目标",
+      proposedContent: "保留原始占位符 {{raw_template}} 不被插值崩溃",
+      proposedByKind: "human",
+      proposedById: "owner",
+    }).data;
+    engine.approveGoalProposal({
+      proposalId: gProp.proposalId,
+      actorId: "owner",
+      actorKind: "human",
+      humanApprovalVerified: true,
+    });
+    const t9Msg = engine.postRoomMessage({
+      roomId: fx.steeringRoom.roomId,
+      actor: "owner",
+      kind: "status",
+      body: "注意检查 {{raw}} 字面量安全",
+      mentions: ["none"],
+      deliveryStatus: "recorded",
+      dispatch: false,
+    });
+    assert.equal(t9Msg.ok, true);
+
+    // Non-project session -> ""
+    const unrelatedBot = engine.createBot({ name: "闲聊BOT", whenText: "日常" }, "owner").data;
+    const unrelatedSess = engine.upsertSession({
+      host: "dsh",
+      sessionId: "host-non-project-sess",
+      botId: unrelatedBot.botId,
+      title: "非项目会话",
+    }).data;
+    assert.equal(entry.text({ session: { id: unrelatedSess.sessionId } }), "");
+    assert.equal(entry.text({ session: { id: "unknown-session-id" } }), "");
+
+    // PM / Leader / Worker role contexts
+    const pmCtx1 = entry.text({ session: { id: fx.pmSess.sessionId } });
+    const ldCtx = entry.text({ session: { id: fx.leaderASess.sessionId } });
+    const wkCtx = entry.text({ session: { id: fx.workerASess.sessionId } });
+
+    assert.ok(pmCtx1.includes("项目经理（PM）"));
+    assert.ok(pmCtx1.includes("{{raw_template}}"));
+    assert.ok(pmCtx1.includes("{{raw}}"));
+    assert.ok(ldCtx.includes("工作线负责人（Leader）"));
+    assert.ok(ldCtx.includes("研发线"));
+    assert.ok(wkCtx.includes("一线执行成员（Worker）"));
+
+    // KV-Cache byte-for-byte determinism across separate ticks (zero timestamps / random IDs)
+    await new Promise((r) => setTimeout(r, 25));
+    const pmCtx2 = entry.text({ session: { id: fx.pmSess.sessionId } });
+    assert.equal(pmCtx1, pmCtx2, "Unchanged state MUST yield byte-for-byte identical project-role context");
+    assert.equal(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/.test(pmCtx1), false, "Context must not embed dynamic ISO timestamps");
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T10: Cordis mountOptionalService subCtx.effect & { dispose() } Zero-Leak ─
+await test("T10. Cordis mountOptionalService subCtx.effect & { dispose() } ForkScope zero-leak teardown", () => {
+  const dir = makeTempDir("t10-cordis");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    // Verify optional services mounted via ForkScope (`{ dispose() }`) and registered subCtx.effect cleanups
+    assert.ok(host.forkScopes.length >= 8, `Expected >=8 optional service ForkScopes, got ${host.forkScopes.length}`);
+    assert.equal(host.serviceActiveCounts.webServer, 1);
+    assert.equal(host.serviceActiveCounts.skills, 1);
+    assert.equal(host.serviceActiveCounts.actionCards, 1);
+    assert.equal(host.serviceActiveCounts.systemPrompt, 1); // project-role (shared-memory defaults off)
+
+    for (const fork of host.forkScopes) {
+      assert.equal(fork.disposed, false);
+      assert.ok(fork.subEffectCount >= 1, `ForkScope for [${fork.deps.join(",")}] MUST register cleanup via subCtx.effect`);
+    }
+
+    // Mid-lifecycle single ForkScope disposal (simulating Cordis hot-unloading `skills` service)
+    const skillsFork = host.forkScopes.find((f) => f.deps.includes("skills"));
+    assert.ok(skillsFork);
+    skillsFork.dispose();
+    assert.equal(host.serviceActiveCounts.skills, 0, "Disposing skills ForkScope must trigger subCtx.effect cleanup immediately");
+
+    // Full plugin dispose() must cleanly dispose every remaining ForkScope & leave ZERO active listeners
+    handle.dispose();
+    for (const fork of host.forkScopes) {
+      assert.equal(fork.disposed, true, `ForkScope [${fork.deps.join(",")}] was not disposed on handle.dispose()`);
+    }
+    assert.equal(host.serviceActiveCounts.webServer, 0);
+    assert.equal(host.serviceActiveCounts.skills, 0);
+    assert.equal(host.serviceActiveCounts.actionCards, 0);
+    assert.equal(host.serviceActiveCounts.systemPrompt, 0);
+    assert.equal(host.registeredTools.size, 0, "All registered tools must be removed on dispose()");
+    for (const [evt, set] of host.eventListeners.entries()) {
+      assert.equal(set.size, 0, `Event listener leaked for ${evt}: ${set.size}`);
+    }
+
+    // Idempotent second dispose() must not throw
+    handle.dispose();
+  } finally {
+    try {
+      handle.dispose();
+    } catch {
+      /* ignore */
+    }
+    safeRm(dir);
+  }
+});
+
+// ── T11: All 11 Governance & Steering HTTP Routes End-to-End Closed Loop ─────
+await test("T11. All 11 Governance & Steering HTTP routes end-to-end closed loop", async () => {
+  const dir = makeTempDir("t11-http");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine, panelHandler } = handle;
+    const pmBot = engine.createBot({ name: "HTTP-PM", whenText: "统筹" }, "owner").data;
+    const wkBot = engine.createBot({ name: "HTTP-Worker", whenText: "执行" }, "owner").data;
+    const proj = engine.createProject({ name: "HTTP闭环项目", type: "code", defaultBotId: pmBot.botId }, "owner").data;
+    const stA = engine.createStream({ projectKey: proj.key, name: "主线", weight: 100, actorId: "owner" }).data;
+    const base = `/superfish/api/projects/${proj.key}`;
+
+    // 1. GET /roster
+    const r1 = await callApi(panelHandler, "GET", `${base}/roster`, undefined, OWNER_PEER);
+    assert.equal(r1.statusCode, 200);
+    assert.equal(r1.json.ok, true);
+    assert.equal(r1.json.data.projectKey, proj.key);
+
+    // 2. POST /memberships (create PM & Worker memberships)
+    const r2pm = await callApi(
+      panelHandler,
+      "POST",
+      `${base}/memberships`,
+      { botId: pmBot.botId, role: "pm", title: "总项目经理" },
+      OWNER_PEER,
+    );
+    assert.equal(r2pm.statusCode, 201);
+    const pmMemId = r2pm.json.data.membershipId;
+
+    const r2wk = await callApi(
+      panelHandler,
+      "POST",
+      `${base}/memberships`,
+      { botId: wkBot.botId, role: "worker", streamId: stA.streamId, title: "开发专员" },
+      OWNER_PEER,
+    );
+    assert.equal(r2wk.statusCode, 201);
+    const wkMemId = r2wk.json.data.membershipId;
+
+    // 3. POST /memberships/:id/spawn
+    const r3 = await callApi(
+      panelHandler,
+      "POST",
+      `${base}/memberships/${pmMemId}/spawn`,
+      { title: "HTTP PM 会话" },
+      OWNER_PEER,
+    );
+    assert.equal(r3.statusCode, 201);
+    assert.equal(r3.json.data.presetId, "super-agent-pm");
+    const pmHostSid = r3.json.data.hostSessionId;
+
+    // 4. POST /memberships/:id/wake
+    const r4 = await callApi(
+      panelHandler,
+      "POST",
+      `${base}/memberships/${pmMemId}/wake`,
+      { prompt: "请开始巡检", mode: "queue" },
+      OWNER_PEER,
+    );
+    assert.equal(r4.statusCode, 200);
+    assert.equal(r4.json.data.status, "delivered");
+
+    // 5. DELETE /memberships/:id
+    const r5 = await callApi(panelHandler, "DELETE", `${base}/memberships/${wkMemId}`, undefined, OWNER_PEER);
+    assert.equal(r5.statusCode, 200);
+    const rosterAfterDel = await callApi(panelHandler, "GET", `${base}/roster`, undefined, OWNER_PEER);
+    assert.equal(
+      rosterAfterDel.json.data.memberships.some((m) => m.membershipId === wkMemId),
+      false,
+      "Deleted membership must no longer appear in active roster",
+    );
+
+    // 6. POST /goal-proposals (create two proposals: one to approve, one to reject)
+    const r6a = await callApi(
+      panelHandler,
+      "POST",
+      `${base}/goal-proposals`,
+      { title: "目标草案 A", proposedContent: "# 目标 A\n通过版本", rationale: "用于批准闭环" },
+      OWNER_PEER,
+    );
+    assert.equal(r6a.statusCode, 201);
+    const propA = r6a.json.data.proposalId;
+
+    const r6b = await callApi(
+      panelHandler,
+      "POST",
+      `${base}/goal-proposals`,
+      { title: "目标草案 B", proposedContent: "# 目标 B\n退回版本", rationale: "用于退回闭环" },
+      OWNER_PEER,
+    );
+    assert.equal(r6b.statusCode, 201);
+    const propB = r6b.json.data.proposalId;
+
+    // 7. GET /goal-proposals
+    const r7 = await callApi(panelHandler, "GET", `${base}/goal-proposals?status=proposed`, undefined, OWNER_PEER);
+    assert.equal(r7.statusCode, 200);
+    assert.equal(r7.json.data.length, 2);
+
+    // 8. POST /goal-proposals/:id/reject (reject B first, before A supersedes pending drafts)
+    const r8 = await callApi(
+      panelHandler,
+      "POST",
+      `${base}/goal-proposals/${propB}/reject`,
+      { note: "范围过大先退回" },
+      OWNER_PEER,
+    );
+    assert.equal(r8.statusCode, 200);
+    assert.equal(r8.json.data.status, "rejected");
+
+    // 9. POST /goal-proposals/:id/approve (approve A; verify sibling pending proposal is auto-superseded)
+    const r6c = await callApi(
+      panelHandler,
+      "POST",
+      `${base}/goal-proposals`,
+      { title: "目标草案 C（待替代）", proposedContent: "# 目标 C\n旧草案", rationale: "验证批准后自动 superseded" },
+      OWNER_PEER,
+    );
+    assert.equal(r6c.statusCode, 201);
+    const propC = r6c.json.data.proposalId;
+
+    const r9 = await callApi(
+      panelHandler,
+      "POST",
+      `${base}/goal-proposals/${propA}/approve`,
+      { note: "批准草案 A" },
+      OWNER_PEER,
+    );
+    assert.equal(r9.statusCode, 200);
+    assert.equal(r9.json.data.proposal.status, "approved");
+
+    const supersededCheck = await callApi(panelHandler, "GET", `${base}/goal-proposals?status=superseded`, undefined, OWNER_PEER);
+    assert.equal(supersededCheck.statusCode, 200);
+    assert.ok(supersededCheck.json.data.some((p) => p.proposalId === propC));
+
+    // 10. POST /steering/post (simulate initial failure while PM archived, then recover via /retry!)
+    host.state.archivedSessionIds.push(pmHostSid);
+    const r10 = await callApi(
+      panelHandler,
+      "POST",
+      `${base}/steering/post`,
+      { body: "@HTTP-PM 验收第 10 与第 11 条路由" },
+      OWNER_PEER,
+    );
+    assert.equal(r10.statusCode, 201);
+    const failedMsgId = r10.json.data.message.messageId;
+    assert.equal(r10.json.data.message.deliveryStatus, "failed");
+
+    // 11. POST /steering/:messageId/retry (unarchive PM -> retry delivers!)
+    host.state.archivedSessionIds.length = 0;
+    const r11 = await callApi(
+      panelHandler,
+      "POST",
+      `${base}/steering/${failedMsgId}/retry`,
+      {},
+      OWNER_PEER,
+    );
+    assert.equal(r11.statusCode, 200);
+    assert.equal(r11.json.data.dispatch.status, "delivered");
+    assert.equal(r11.json.data.message.deliveryStatus, "delivered");
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T12 (R1 Adversarial): Omit threadId / Forged random threadId + hopCount=0 ─
+await test("T12. [R1 Adversarial] Omit threadId, random threadId + hopCount=0, secondary dispatcher guard & human reset", async () => {
+  const dir = makeTempDir("t12-r1-adv");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine, panelHandler, steeringDispatcher } = handle;
+    const fx = setupGovernanceFixture(engine);
+    const postTool = host.registeredTools.get("superfish_post_steering");
+    assert.ok(postTool, "superfish_post_steering must be registered");
+
+    // Phase A: Human speaks -> 4 consecutive BOT mutual-@ rounds with OMITTED threadId
+    const h1 = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/post`,
+      { body: "请 @项目经理小鱼 启动 R1 无 threadId 抗绕过测试" },
+      OWNER_PEER,
+    );
+    assert.equal(h1.statusCode, 201);
+    assert.equal(host.promptCalls.length, 1);
+
+    // Round 1 (no threadId): allowed once (hop=1 -> wakes Leader A)
+    const r1 = await postTool.execute(
+      {
+        projectKey: fx.proj.key,
+        actor: fx.pmBot.name,
+        body: "@研发线负责人 第1轮无threadId交接",
+        kind: "handoff",
+        botId: fx.pmBot.botId,
+      },
+      { callId: "c_r1_1", agent: { id: fx.pmSess.sessionId } },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(r1.hopCount, 1);
+    assert.equal(r1.blockedByHopLimit, false);
+    assert.equal(engine.getRoomMessage(r1.messageId).data.deliveryStatus, "delivered");
+    assert.equal(host.promptCalls.length, 2, "Round 1 without threadId should wake once");
+
+    // Rounds 2, 3, 4 (no threadId): ALL must hard circuit-break with 0 new prompts
+    for (let round = 2; round <= 4; round += 1) {
+      const isLeaderTurn = round % 2 === 0;
+      const res = await postTool.execute(
+        {
+          projectKey: fx.proj.key,
+          actor: isLeaderTurn ? fx.leaderABot.name : fx.pmBot.name,
+          body: isLeaderTurn ? `@项目经理小鱼 第${round}轮无threadId回抛` : `@研发线负责人 第${round}轮无threadId回抛`,
+          kind: "status",
+          botId: isLeaderTurn ? fx.leaderABot.botId : fx.pmBot.botId,
+        },
+        {
+          callId: `c_r1_${round}`,
+          agent: { id: isLeaderTurn ? fx.leaderASess.sessionId : fx.pmSess.sessionId },
+        },
+      );
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(res.hopCount >= 2, `Round ${round} without threadId must have hop>=2, got ${res.hopCount}`);
+      assert.equal(res.blockedByHopLimit, true, `Round ${round} must set blockedByHopLimit=true`);
+      assert.equal(res.deliveryStatus, "skipped", `Round ${round} must be skipped`);
+      const persisted = engine.getRoomMessage(res.messageId).data;
+      assert.equal(persisted.deliveryStatus, "skipped");
+      assert.equal(persisted.deliveryDetail.blockedByHopLimit, true);
+      assert.equal(host.promptCalls.length, 2, `Round ${round} MUST emit 0 new prompts`);
+    }
+
+    // Phase B: Human speaks again -> resets room streak! Then BOTs forge fresh random threadIds + hopCount=0
+    const h2 = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/post`,
+      { body: "@项目经理小鱼 人类再次发言，重置跳数" },
+      OWNER_PEER,
+    );
+    assert.equal(h2.statusCode, 201);
+    assert.equal(host.promptCalls.length, 3, "Human message must reset streak and wake PM");
+
+    const forge1 = await postTool.execute(
+      {
+        projectKey: fx.proj.key,
+        actor: fx.pmBot.name,
+        body: "@研发线负责人 伪造新threadId第一轮",
+        threadId: "forged-rand-thread-aaa",
+        hopCount: 0,
+        botId: fx.pmBot.botId,
+      },
+      { callId: "c_f1", agent: { id: fx.pmSess.sessionId } },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(forge1.hopCount, 1, "Spoofed hopCount=0 must be clamped up to 1");
+    assert.equal(forge1.blockedByHopLimit, false);
+    assert.equal(host.promptCalls.length, 4, "First BOT relay after human reset should wake Leader A");
+
+    const forge2 = await postTool.execute(
+      {
+        projectKey: fx.proj.key,
+        actor: fx.leaderABot.name,
+        body: "@项目经理小鱼 换全新随机threadId+hopCount=0企图绕过熔断",
+        threadId: "forged-rand-thread-bbb",
+        hopCount: 0,
+        botId: fx.leaderABot.botId,
+      },
+      { callId: "c_f2", agent: { id: fx.leaderASess.sessionId } },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(forge2.hopCount >= 2, `Forged random threadId round 2 must have hop>=2, got ${forge2.hopCount}`);
+    assert.equal(forge2.blockedByHopLimit, true);
+    assert.equal(forge2.deliveryStatus, "skipped");
+    assert.equal(host.promptCalls.length, 4, "Forged random threadId + hopCount=0 MUST emit 0 new prompts");
+
+    // Secondary defense-in-depth: direct engine.postRoomMessage with hopCount=0 + new random threadId
+    // dispatched through SteeringDispatcher MUST ALSO circuit-break!
+    const directForged = engine.postRoomMessage({
+      roomId: fx.steeringRoom.roomId,
+      sessionUid: fx.pmSess.sessionUid,
+      botId: fx.pmBot.botId,
+      actor: fx.pmBot.name,
+      kind: "handoff",
+      body: "@研发线负责人 绕过tool层直写hopCount=0测试二级防御",
+      threadId: "direct-forged-thread-ccc",
+      hopCount: 0,
+      deliveryStatus: "pending",
+      dispatch: false,
+    }).data;
+    const directDispatch = await steeringDispatcher.dispatchSteeringMessage({
+      roomId: fx.steeringRoom.roomId,
+      messageId: directForged.messageId,
+      projectId: fx.proj.projectId,
+    });
+    assert.equal(directDispatch.blockedByHopLimit, true, "Secondary guard in dispatcher must block forged direct msg");
+    assert.equal(directDispatch.status, "skipped");
+    assert.equal(host.promptCalls.length, 4, "Secondary guard must emit 0 new prompts");
+
+    // Phase C: Human speaks a 3rd time -> streak resets and wakes again cleanly
+    const h3 = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/post`,
+      { body: "@研发线负责人 人类第三次介入，应立即恢复唤醒" },
+      OWNER_PEER,
+    );
+    assert.equal(h3.statusCode, 201);
+    assert.equal(h3.json.data.message.deliveryStatus, "delivered");
+    assert.equal(host.promptCalls.length, 5, "Human intervention must immediately restore wake-up");
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T13 (O1 Adversarial): Honest notifiedPm (false when no PM, single wake when PM exists) ─
+await test("T13. [O1 Adversarial] escalateTicket(target='pm') reports honest notifiedPm=false without PM and wakes exactly once with PM", async () => {
+  const dir = makeTempDir("t13-o1-adv");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine, questionRouter } = handle;
+
+    // Case 1: Project WITHOUT any active PM
+    const leaderBot = engine.createBot({ name: "孤立线负责人", whenText: "负责线A" }, "owner").data;
+    const workerBot = engine.createBot({ name: "孤立执行员", whenText: "执行线A" }, "owner").data;
+    const projNoPm = engine.createProject({ name: "无PM项目", type: "code" }, "owner").data;
+    const stNoPm = engine.createStream({
+      projectKey: projNoPm.key,
+      name: "无PM线",
+      leaderBotId: leaderBot.botId,
+      weight: 100,
+      actorId: "owner",
+    }).data;
+    const workerSess = engine.upsertSession({
+      host: "dsh",
+      sessionId: "host-nopm-worker",
+      botId: workerBot.botId,
+      projectId: projNoPm.projectId,
+      streamId: stNoPm.streamId,
+      title: "无PM线执行会话",
+    }).data;
+    const ticketNoPm = engine.createQuestionTicket({
+      projectId: projNoPm.projectId,
+      streamId: stNoPm.streamId,
+      sourceSessionUid: workerSess.sessionUid,
+      sourceHostSessionId: workerSess.sessionId,
+      sourceBotId: workerBot.botId,
+      leaderBotId: leaderBot.botId,
+      leaderSessionUid: null,
+      questions: [{ id: "q_nopm", question: "无PM项目能否直接升级PM？" }],
+      status: "routed_to_leader",
+    }).data;
+
+    const escNoPm = await questionRouter.escalateTicket({
+      ticketId: ticketNoPm.ticketId,
+      target: "pm",
+      leaderContext: "尝试升级给不存在的PM",
+      actorKind: "bot",
+      actorId: leaderBot.botId,
+    });
+    assert.equal(escNoPm.ok, true);
+    assert.equal(escNoPm.notifiedPm, false, "MUST NOT falsely report notifiedPm=true when no active PM exists");
+    assert.ok(typeof escNoPm.notifyReason === "string" && escNoPm.notifyReason.length > 0);
+    assert.equal(host.promptCalls.length, 0, "Zero prompts should be emitted when no PM exists");
+
+    // Case 2: Project WITH active PM -> notifiedPm=true and EXACTLY 1 prompt (no double wake via outbox!)
+    const fx = setupGovernanceFixture(engine);
+    const ticketWithPm = engine.createQuestionTicket({
+      projectId: fx.proj.projectId,
+      streamId: fx.streamA.streamId,
+      sourceSessionUid: fx.workerASess.sessionUid,
+      sourceHostSessionId: fx.workerASess.sessionId,
+      sourceBotId: fx.workerABot.botId,
+      leaderBotId: fx.leaderABot.botId,
+      leaderSessionUid: fx.leaderASess.sessionUid,
+      questions: [{ id: "q_withpm", question: "有PM项目升级只应唤醒一次？" }],
+      status: "routed_to_leader",
+    }).data;
+
+    const escWithPm = await questionRouter.escalateTicket({
+      ticketId: ticketWithPm.ticketId,
+      target: "pm",
+      leaderContext: "请求PM拍板",
+      recommendation: "按规范执行",
+      actorKind: "bot",
+      actorId: fx.leaderABot.botId,
+    });
+    assert.equal(escWithPm.ok, true);
+    assert.equal(escWithPm.notifiedPm, true, "MUST report notifiedPm=true when PM session was genuinely woken");
+    assert.equal(host.promptCalls.length, 1, "PM MUST be woken exactly once (no duplicate outbox wake)");
+    assert.equal(host.promptCalls[0].request.sessionId, fx.pmSess.sessionId);
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T14 (O2 + Y5 Adversarial): Cross-stream KR hijack & cross-project/casual session PM theft ─
+await test("T14. [O2+Y5 Adversarial] Leader cannot hijack another stream's KR; cross-project/casual session cannot inherit pinned PM", async () => {
+  const dir = makeTempDir("t14-o2-y5-adv");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine } = handle;
+    const fx = setupGovernanceFixture(engine);
+    const manageTool = host.registeredTools.get("superfish_manage_project");
+    assert.ok(manageTool);
+
+    // Seed KR on Stream B, Stream A, and Project-level (streamId=null)
+    const krB = engine.upsertKeyResult({
+      projectKey: fx.proj.key,
+      streamId: fx.streamB.streamId,
+      title: "内容线原始KR",
+      acceptance: "保持不变",
+      actorId: "owner",
+    }).data;
+    const krProj = engine.upsertKeyResult({
+      projectKey: fx.proj.key,
+      streamId: null,
+      title: "项目级总KR",
+      actorId: "owner",
+    }).data;
+    const krA = engine.upsertKeyResult({
+      projectKey: fx.proj.key,
+      streamId: fx.streamA.streamId,
+      title: "研发线原始KR",
+      actorId: "owner",
+    }).data;
+
+    const leaderAExec = { callId: "c_o2_ldA", agent: { id: fx.leaderASess.sessionId } };
+
+    // O2-a: Leader A passes own streamId=streamA + Stream B's krId -> MUST be blocked!
+    const hijackB = await manageTool.execute(
+      {
+        projectKey: fx.proj.key,
+        action: "upsert_kr",
+        streamId: fx.streamA.streamId,
+        krId: krB.krId,
+        title: "被研发线恶意劫持的KR",
+      },
+      leaderAExec,
+    );
+    assert.equal(hijackB.ok, false);
+    assert.equal(hijackB.error, "ROLE_PERMISSION_DENIED");
+
+    // O2-b: Leader A passes own streamId=streamA + project-level krId (streamId=null) -> MUST be blocked!
+    const hijackProj = await manageTool.execute(
+      {
+        projectKey: fx.proj.key,
+        action: "upsert_kr",
+        streamId: fx.streamA.streamId,
+        krId: krProj.krId,
+        title: "被研发线篡改的项目级KR",
+      },
+      leaderAExec,
+    );
+    assert.equal(hijackProj.ok, false);
+    assert.equal(hijackProj.error, "ROLE_PERMISSION_DENIED");
+
+    // Verify both krB and krProj remained completely intact
+    const detailAfter = engine.getProjectDetail(fx.proj.key).data;
+    const krBAfter = detailAfter.keyResults.find((k) => k.krId === krB.krId);
+    const krProjAfter = detailAfter.keyResults.find((k) => k.krId === krProj.krId);
+    assert.equal(krBAfter.streamId, fx.streamB.streamId, "krB.streamId must remain unchanged");
+    assert.equal(krBAfter.title, "内容线原始KR", "krB.title must remain unchanged");
+    assert.equal(krProjAfter.streamId, null, "krProj.streamId must remain null");
+    assert.equal(krProjAfter.title, "项目级总KR", "krProj.title must remain unchanged");
+
+    // Positive control: Leader A CAN update its own Stream A KR
+    const ownUpdate = await manageTool.execute(
+      {
+        projectKey: fx.proj.key,
+        action: "upsert_kr",
+        streamId: fx.streamA.streamId,
+        krId: krA.krId,
+        title: "研发线更新后KR",
+      },
+      leaderAExec,
+    );
+    assert.equal(ownUpdate.ok, true);
+    assert.equal(ownUpdate.keyResult.title, "研发线更新后KR");
+
+    // Y5: Cross-project session sharing pmBot.botId & casual unbound session sharing pmBot.botId
+    // MUST NOT inherit pinned PM governance rights on `fx.proj`!
+    const otherProj = engine.createProject({ name: "无关项目二号", type: "code" }, "owner").data;
+    const otherProjSess = engine.upsertSession({
+      host: "dsh",
+      sessionId: "host-other-proj-pm-bot",
+      botId: fx.pmBot.botId,
+      projectId: otherProj.projectId,
+      title: "别项目的同名BOT会话",
+    }).data;
+    const casualSess = engine.upsertSession({
+      host: "dsh",
+      sessionId: "host-casual-pm-bot",
+      botId: fx.pmBot.botId,
+      projectId: null,
+      title: "普通闲聊会话",
+    }).data;
+
+    const crossProjAttempt = await manageTool.execute(
+      { projectKey: fx.proj.key, action: "create_stream", name: "跨项目越权建线" },
+      { callId: "c_y5_1", agent: { id: otherProjSess.sessionId } },
+    );
+    assert.equal(crossProjAttempt.error, "ROLE_PERMISSION_DENIED");
+
+    const casualAttempt = await manageTool.execute(
+      { projectKey: fx.proj.key, action: "create_stream", name: "闲聊会话越权建线" },
+      { callId: "c_y5_2", agent: { id: casualSess.sessionId } },
+    );
+    assert.equal(casualAttempt.error, "ROLE_PERMISSION_DENIED");
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T15 (O3 + Y4 Adversarial): Worker/3rd-party cannot answer Leader/PM ticket + bind fail check ─
+await test("T15. [O3+Y4 Adversarial] Worker & unauthorized BOTs blocked from superfish_answer_question; spawnRoleSession fails honestly on bad membershipId", async () => {
+  const dir = makeTempDir("t15-o3-y4-adv");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine, steeringDispatcher } = handle;
+    const fx = setupGovernanceFixture(engine);
+    const answerTool = host.registeredTools.get("superfish_answer_question");
+    const escalateTool = host.registeredTools.get("superfish_escalate_question");
+    assert.ok(answerTool && escalateTool);
+
+    // Create an unrelated 3rd-party Worker B in Stream B
+    const workerBBot = engine.createBot({ name: "内容线执行员B", whenText: "执行内容" }, "owner").data;
+    const workerBSess = engine.upsertSession({
+      host: "dsh",
+      sessionId: "host-worker-b-sess",
+      botId: workerBBot.botId,
+      projectId: fx.proj.projectId,
+      streamId: fx.streamB.streamId,
+      title: "内容线执行会话B",
+    }).data;
+    engine.assignProjectRole({
+      projectKey: fx.proj.key,
+      botId: workerBBot.botId,
+      role: "worker",
+      streamId: fx.streamB.streamId,
+      sessionUid: workerBSess.sessionUid,
+      assignedBy: "owner",
+    });
+
+    // Worker A asks a question -> routed_to_leader (Leader A)
+    const workerAskPromise = host.capturedQuestionHook(
+      {
+        agent: { id: fx.workerASess.sessionId },
+        wait: { callId: "call_o3_q1" },
+        questions: [{ id: "q1", question: "是否允许直接修改表结构？" }],
+      },
+      async () => ({ answers: [] }),
+    );
+    await new Promise((r) => setTimeout(r, 25));
+    const ticket = engine.listQuestionTickets({ projectId: fx.proj.projectId, status: "routed_to_leader" }).data[0];
+    assert.ok(ticket, "Ticket must be routed_to_leader");
+
+    // O3-a: Asking Worker A tries to self-answer -> MUST be denied!
+    const selfAns = await answerTool.execute(
+      {
+        ticketId: ticket.ticketId,
+        botId: fx.workerABot.botId,
+        answers: [{ id: "q1", selected: [], custom: "我自答同意" }],
+      },
+      { callId: "c_o3_self", agent: { id: fx.workerASess.sessionId } },
+    );
+    assert.equal(selfAns.ok, false);
+    assert.equal(selfAns.error, "ROLE_PERMISSION_DENIED");
+    assert.equal(engine.getQuestionTicket(ticket.ticketId).data.status, "routed_to_leader");
+
+    // O3-b: Unrelated Worker B tries to answer -> MUST be denied!
+    const thirdPartyWorkerAns = await answerTool.execute(
+      {
+        ticketId: ticket.ticketId,
+        botId: workerBBot.botId,
+        answers: [{ id: "q1", selected: [], custom: "无关Worker越权答复" }],
+      },
+      { callId: "c_o3_wkB", agent: { id: workerBSess.sessionId } },
+    );
+    assert.equal(thirdPartyWorkerAns.ok, false);
+    assert.equal(thirdPartyWorkerAns.error, "ROLE_PERMISSION_DENIED");
+    assert.equal(engine.getQuestionTicket(ticket.ticketId).data.status, "routed_to_leader");
+
+    // O3-c: Wrong Stream Leader B tries to answer Stream A's ticket -> MUST be denied!
+    const wrongLeaderAns = await answerTool.execute(
+      {
+        ticketId: ticket.ticketId,
+        botId: fx.leaderBBot.botId,
+        answers: [{ id: "q1", selected: [], custom: "跨线Leader越权答复" }],
+      },
+      { callId: "c_o3_ldB", agent: { id: fx.leaderBSess.sessionId } },
+    );
+    assert.equal(wrongLeaderAns.ok, false);
+    assert.equal(wrongLeaderAns.error, "ROLE_PERMISSION_DENIED");
+    assert.equal(engine.getQuestionTicket(ticket.ticketId).data.status, "routed_to_leader");
+
+    // O3-d: Genuine target Leader A answers -> succeeds & unblocks Worker A!
+    const realLeaderAns = await answerTool.execute(
+      {
+        ticketId: ticket.ticketId,
+        botId: fx.leaderABot.botId,
+        answers: [{ id: "q1", selected: [], custom: "按迁表规范先出迁移脚本" }],
+      },
+      { callId: "c_o3_ldA", agent: { id: fx.leaderASess.sessionId } },
+    );
+    assert.equal(realLeaderAns.ok, true);
+    assert.equal(realLeaderAns.unblockedLive, true);
+    const resolved = await workerAskPromise;
+    assert.equal(resolved.answers[0].custom, "按迁表规范先出迁移脚本");
+    assert.equal(engine.getQuestionTicket(ticket.ticketId).data.status, "answered");
+
+    // O3-e: Escalated-to-PM ticket cannot be answered by Leader A, ONLY by active PM!
+    const escTicket = engine.createQuestionTicket({
+      projectId: fx.proj.projectId,
+      streamId: fx.streamA.streamId,
+      sourceSessionUid: fx.workerASess.sessionUid,
+      sourceHostSessionId: fx.workerASess.sessionId,
+      sourceBotId: fx.workerABot.botId,
+      leaderBotId: fx.leaderABot.botId,
+      leaderSessionUid: fx.leaderASess.sessionUid,
+      questions: [{ id: "q_pm_only", question: "是否调整发布窗口？" }],
+      status: "routed_to_leader",
+    }).data;
+    await escalateTool.execute(
+      {
+        ticketId: escTicket.ticketId,
+        target: "pm",
+        leaderContext: "跨线排期需PM定夺",
+        botId: fx.leaderABot.botId,
+      },
+      { callId: "c_o3_esc", agent: { id: fx.leaderASess.sessionId } },
+    );
+    const ldAfterEsc = await answerTool.execute(
+      {
+        ticketId: escTicket.ticketId,
+        botId: fx.leaderABot.botId,
+        answers: [{ id: "q_pm_only", selected: [], custom: "Leader越权结PM单" }],
+      },
+      { callId: "c_o3_ld_after_esc", agent: { id: fx.leaderASess.sessionId } },
+    );
+    assert.equal(ldAfterEsc.ok, false);
+    assert.equal(ldAfterEsc.error, "ROLE_PERMISSION_DENIED");
+
+    const pmAfterEsc = await answerTool.execute(
+      {
+        ticketId: escTicket.ticketId,
+        botId: fx.pmBot.botId,
+        answers: [{ id: "q_pm_only", selected: [], custom: "PM批准延后一天" }],
+      },
+      { callId: "c_o3_pm_ans", agent: { id: fx.pmSess.sessionId } },
+    );
+    assert.equal(pmAfterEsc.ok, true);
+    assert.equal(engine.getQuestionTicket(escTicket.ticketId).data.status, "answered");
+
+    // Y4: spawnRoleSession with invalid membershipId MUST return ok=false (never fake ok=true)
+    const badBind = await steeringDispatcher.spawnRoleSession({
+      projectKey: fx.proj.key,
+      botId: fx.workerABot.botId,
+      role: "worker",
+      streamId: fx.streamA.streamId,
+      membershipId: "pmb_nonexistent_9999",
+    });
+    assert.equal(badBind.ok, false, "spawnRoleSession must return ok=false when bindMembershipSession fails");
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T16 (R1-A Adversarial): 60+ record-only log flood MUST NOT flush hop window ─
+await test("T16. [R1-A Adversarial] 60 record-only mentions:['none'] messages cannot flush hop limit (no threadId & same threadId)", async () => {
+  const dir = makeTempDir("t16-r1a-flood");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine, panelHandler } = handle;
+    const fx = setupGovernanceFixture(engine);
+    const postTool = host.registeredTools.get("superfish_post_steering");
+    assert.ok(postTool);
+
+    // 1. Human owner speaks -> wakes PM (promptCalls=1)
+    const h1 = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/post`,
+      { body: "@项目经理小鱼 启动 60 条留痕冲刷窗口对抗测试" },
+      OWNER_PEER,
+    );
+    assert.equal(h1.statusCode, 201);
+    const threadId = h1.json.data.message.threadId || h1.json.data.message.messageId;
+    assert.equal(host.promptCalls.length, 1);
+
+    // 2. BOT-A (PM) speaks -> hop=1 delivered, wakes Leader A (promptCalls=2)
+    const botA1 = await postTool.execute(
+      {
+        projectKey: fx.proj.key,
+        actor: fx.pmBot.name,
+        body: "@研发线负责人 第 1 跳交接任务",
+        kind: "handoff",
+        threadId,
+        botId: fx.pmBot.botId,
+      },
+      { callId: "c_t16_a1", agent: { id: fx.pmSess.sessionId } },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(botA1.hopCount, 1);
+    assert.equal(botA1.blockedByHopLimit, false);
+    assert.equal(engine.getRoomMessage(botA1.messageId).data.deliveryStatus, "delivered");
+    assert.equal(host.promptCalls.length, 2);
+
+    // 3. Attacker floods 60 record-only (`mentions: ["none"]`) messages exceeding old LIMIT 50 window!
+    for (let i = 1; i <= 60; i += 1) {
+      const flood = await postTool.execute(
+        {
+          projectKey: fx.proj.key,
+          actor: fx.leaderABot.name,
+          body: `冲刷窗口留痕日志 #${i}`,
+          kind: "status",
+          mentions: ["none"],
+          botId: fx.leaderABot.botId,
+        },
+        { callId: `c_t16_flood_${i}`, agent: { id: fx.leaderASess.sessionId } },
+      );
+      assert.equal(flood.deliveryStatus, "recorded");
+    }
+    assert.equal(host.promptCalls.length, 2, "60 record-only logs must trigger 0 prompts");
+
+    // 4a. BOT-B (Leader A) speaks WITHOUT threadId targeting @PM -> MUST STILL hard circuit-break!
+    const attackNoThread = await postTool.execute(
+      {
+        projectKey: fx.proj.key,
+        actor: fx.leaderABot.name,
+        body: "@项目经理小鱼 60条留痕冲刷后无threadId反扑",
+        kind: "status",
+        botId: fx.leaderABot.botId,
+      },
+      { callId: "c_t16_atk_no_thread", agent: { id: fx.leaderASess.sessionId } },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(attackNoThread.blockedByHopLimit, true, "No-threadId attack after 60 logs MUST circuit-break");
+    assert.equal(attackNoThread.deliveryStatus, "skipped");
+    assert.ok(attackNoThread.hopCount >= 2);
+    assert.equal(host.promptCalls.length, 2, "No-threadId attack MUST emit 0 new prompts");
+
+    // 4b. BOT-B (Leader A) speaks WITH SAME threadId targeting @PM -> MUST STILL hard circuit-break!
+    const attackSameThread = await postTool.execute(
+      {
+        projectKey: fx.proj.key,
+        actor: fx.leaderABot.name,
+        body: "@项目经理小鱼 60条留痕冲刷后同threadId反扑",
+        kind: "status",
+        threadId,
+        hopCount: 0,
+        botId: fx.leaderABot.botId,
+      },
+      { callId: "c_t16_atk_same_thread", agent: { id: fx.leaderASess.sessionId } },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(attackSameThread.blockedByHopLimit, true, "Same-threadId attack after 60 logs MUST circuit-break");
+    assert.equal(attackSameThread.deliveryStatus, "skipped");
+    assert.ok(attackSameThread.hopCount >= 2);
+    assert.equal(host.promptCalls.length, 2, "Same-threadId attack MUST emit 0 new prompts");
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T17 (R1-B Adversarial): System ticket-resolve auto-message MUST NOT reset hop ─
+await test("T17. [R1-B Adversarial] resolveQuestionTicket system room message never resets hop; genuine human_owner resets immediately", async () => {
+  const dir = makeTempDir("t17-r1b-sysmsg");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine, panelHandler } = handle;
+    const fx = setupGovernanceFixture(engine);
+    const postTool = host.registeredTools.get("superfish_post_steering");
+    assert.ok(postTool);
+
+    // 1. Human owner speaks -> wakes PM (promptCalls=1)
+    const h1 = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/post`,
+      { body: "@项目经理小鱼 启动系统自动留言防重置对抗测试" },
+      OWNER_PEER,
+    );
+    assert.equal(h1.statusCode, 201);
+    assert.equal(host.promptCalls.length, 1);
+
+    // 2. BOT-A (PM) speaks -> hop=1 delivered, wakes Leader A (promptCalls=2)
+    const botA1 = await postTool.execute(
+      {
+        projectKey: fx.proj.key,
+        actor: fx.pmBot.name,
+        body: "@研发线负责人 第 1 跳任务派发",
+        kind: "handoff",
+        botId: fx.pmBot.botId,
+      },
+      { callId: "c_t17_a1", agent: { id: fx.pmSess.sessionId } },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(botA1.hopCount, 1);
+    assert.equal(botA1.blockedByHopLimit, false);
+    assert.equal(host.promptCalls.length, 2);
+
+    // 3. System automatically posts ticket-resolved room message (botId=null, sessionUid=null, hop=0, senderOrigin='system')
+    const qTicket = engine.createQuestionTicket({
+      projectId: fx.proj.projectId,
+      streamId: fx.streamA.streamId,
+      sourceSessionUid: fx.workerASess.sessionUid,
+      sourceHostSessionId: fx.workerASess.sessionId,
+      sourceBotId: fx.workerABot.botId,
+      leaderBotId: fx.leaderABot.botId,
+      leaderSessionUid: fx.leaderASess.sessionUid,
+      questions: [{ id: "q_t17", question: "是否确认采用方案A？" }],
+      status: "routed_to_leader",
+    }).data;
+    const resolvedRes = engine.resolveQuestionTicket({
+      ticketId: qTicket.ticketId,
+      status: "answered",
+      answers: [{ id: "q_t17", selected: [], custom: "确认采用方案A" }],
+      handledByKind: "bot",
+      handledById: fx.leaderABot.botId,
+    });
+    assert.equal(resolvedRes.ok, true);
+
+    // Verify the auto-posted resolve room message carries `senderOrigin: "system"`
+    const recentMsgs = engine.listRoomMessages(fx.steeringRoom.roomId, 10).data;
+    const sysResolveMsg = recentMsgs.find((m) => m.body.includes("已答复并恢复执行"));
+    assert.ok(sysResolveMsg, "resolveQuestionTicket must have logged a steering room notice");
+    assert.equal(sysResolveMsg.deliveryDetail.senderOrigin, "system");
+
+    // 4. BOT-B (Leader A) now attempts @PM -> MUST STILL hard circuit-break (system message MUST NOT reset!)
+    const botB2 = await postTool.execute(
+      {
+        projectKey: fx.proj.key,
+        actor: fx.leaderABot.name,
+        body: "@项目经理小鱼 借结单系统消息企图重置跳数",
+        kind: "status",
+        botId: fx.leaderABot.botId,
+      },
+      { callId: "c_t17_b2", agent: { id: fx.leaderASess.sessionId } },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(botB2.blockedByHopLimit, true, "System resolve message MUST NOT reset hop circuit-breaker");
+    assert.equal(botB2.deliveryStatus, "skipped");
+    assert.ok(botB2.hopCount >= 2);
+    assert.equal(host.promptCalls.length, 2, "Circuit breaker MUST emit 0 prompts after system resolve message");
+
+    // 5. Genuine verified human owner speaks (`senderOrigin: "human_owner"`) -> resets streak & wakes immediately!
+    const h2 = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/post`,
+      { body: "@项目经理小鱼 人类所有者亲自拍板，立即恢复自动流转" },
+      OWNER_PEER,
+    );
+    assert.equal(h2.statusCode, 201);
+    assert.equal(h2.json.data.message.deliveryStatus, "delivered");
+    assert.equal(h2.json.data.message.deliveryDetail.senderOrigin, "human_owner");
+    assert.equal(host.promptCalls.length, 3, "Genuine human_owner message must immediately wake PM");
+
+    // Next BOT reply after genuine human_owner reset starts fresh at hop=1 and succeeds!
+    const botAfterHuman = await postTool.execute(
+      {
+        projectKey: fx.proj.key,
+        actor: fx.pmBot.name,
+        body: "@研发线负责人 人类重置后首跳应放行",
+        kind: "handoff",
+        botId: fx.pmBot.botId,
+      },
+      { callId: "c_t17_after_human", agent: { id: fx.pmSess.sessionId } },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(botAfterHuman.hopCount, 1);
+    assert.equal(botAfterHuman.blockedByHopLimit, false);
+    assert.equal(engine.getRoomMessage(botAfterHuman.messageId).data.deliveryStatus, "delivered");
+    assert.equal(host.promptCalls.length, 4);
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T18 (O4 Adversarial): Cross-project & casual sessions sharing PM botId cannot answer tickets ─
+await test("T18. [O4 Adversarial] Cross-project and casual sessions sharing pinned PM botId are blocked from superfish_answer_question", async () => {
+  const dir = makeTempDir("t18-o4-ans-rbac");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine } = handle;
+    const fx = setupGovernanceFixture(engine);
+    const answerTool = host.registeredTools.get("superfish_answer_question");
+    assert.ok(answerTool);
+
+    // Create a cross-project session AND an unassigned casual session, BOTH sharing `fx.pmBot.botId`
+    const otherProj = engine.createProject({ name: "隔离外部项目T18", type: "code" }, "owner").data;
+    const crossProjSess = engine.upsertSession({
+      host: "dsh",
+      sessionId: "host-t18-cross-pm",
+      botId: fx.pmBot.botId,
+      projectId: otherProj.projectId,
+      title: "跨项目同botId会话",
+    }).data;
+    const casualSess = engine.upsertSession({
+      host: "dsh",
+      sessionId: "host-t18-casual-pm",
+      botId: fx.pmBot.botId,
+      projectId: null,
+      title: "闲聊同botId会话",
+    }).data;
+
+    // Seed a `routed_to_leader` ticket and an `escalated_to_pm` ticket in `fx.proj`
+    const tLeader = engine.createQuestionTicket({
+      projectId: fx.proj.projectId,
+      streamId: fx.streamA.streamId,
+      sourceSessionUid: fx.workerASess.sessionUid,
+      sourceHostSessionId: fx.workerASess.sessionId,
+      sourceBotId: fx.workerABot.botId,
+      leaderBotId: fx.leaderABot.botId,
+      leaderSessionUid: fx.leaderASess.sessionUid,
+      questions: [{ id: "q_ld", question: "Leader级提问能否被跨项目/闲聊PM窃答？" }],
+      status: "routed_to_leader",
+    }).data;
+    const tPm = engine.createQuestionTicket({
+      projectId: fx.proj.projectId,
+      streamId: fx.streamA.streamId,
+      sourceSessionUid: fx.workerASess.sessionUid,
+      sourceHostSessionId: fx.workerASess.sessionId,
+      sourceBotId: fx.workerABot.botId,
+      leaderBotId: fx.leaderABot.botId,
+      leaderSessionUid: fx.leaderASess.sessionUid,
+      questions: [{ id: "q_pm", question: "PM级提问能否被跨项目/闲聊PM窃答？" }],
+      status: "escalated_to_pm",
+    }).data;
+
+    // Cross-project session attempting both tickets -> BOTH MUST be ROLE_PERMISSION_DENIED
+    const crossLeaderAns = await answerTool.execute(
+      { ticketId: tLeader.ticketId, botId: fx.pmBot.botId, answers: [{ id: "q_ld", selected: [], custom: "跨项目越权结单" }] },
+      { callId: "c_t18_cross_ld", agent: { id: crossProjSess.sessionId } },
+    );
+    assert.equal(crossLeaderAns.ok, false);
+    assert.equal(crossLeaderAns.error, "ROLE_PERMISSION_DENIED");
+
+    const crossPmAns = await answerTool.execute(
+      { ticketId: tPm.ticketId, botId: fx.pmBot.botId, answers: [{ id: "q_pm", selected: [], custom: "跨项目越权结PM单" }] },
+      { callId: "c_t18_cross_pm", agent: { id: crossProjSess.sessionId } },
+    );
+    assert.equal(crossPmAns.ok, false);
+    assert.equal(crossPmAns.error, "ROLE_PERMISSION_DENIED");
+
+    // Unassigned casual session sharing PM botId attempting both tickets -> BOTH MUST be ROLE_PERMISSION_DENIED
+    const casualLeaderAns = await answerTool.execute(
+      { ticketId: tLeader.ticketId, botId: fx.pmBot.botId, answers: [{ id: "q_ld", selected: [], custom: "闲聊会话越权结Leader单" }] },
+      { callId: "c_t18_casual_ld", agent: { id: casualSess.sessionId } },
+    );
+    assert.equal(casualLeaderAns.ok, false);
+    assert.equal(casualLeaderAns.error, "ROLE_PERMISSION_DENIED");
+
+    const casualPmAns = await answerTool.execute(
+      { ticketId: tPm.ticketId, botId: fx.pmBot.botId, answers: [{ id: "q_pm", selected: [], custom: "闲聊会话越权结PM单" }] },
+      { callId: "c_t18_casual_pm", agent: { id: casualSess.sessionId } },
+    );
+    assert.equal(casualPmAns.ok, false);
+    assert.equal(casualPmAns.error, "ROLE_PERMISSION_DENIED");
+
+    // Both tickets MUST remain untouched
+    assert.equal(engine.getQuestionTicket(tLeader.ticketId).data.status, "routed_to_leader");
+    assert.equal(engine.getQuestionTicket(tPm.ticketId).data.status, "escalated_to_pm");
+
+    // Positive control: genuine bound PM session CAN answer the escalated_to_pm ticket
+    const realPmAns = await answerTool.execute(
+      { ticketId: tPm.ticketId, botId: fx.pmBot.botId, answers: [{ id: "q_pm", selected: [], custom: "正牌PM合法结单" }] },
+      { callId: "c_t18_real_pm", agent: { id: fx.pmSess.sessionId } },
+    );
+    assert.equal(realPmAns.ok, true);
+    assert.equal(engine.getQuestionTicket(tPm.ticketId).data.status, "answered");
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T19 (O5 + Debounce Adversarial): superfish_escalate_question RBAC & idempotent PM wake ─
+await test("T19. [O5+Debounce Adversarial] superfish_escalate_question RBAC blocks sibling Worker hijack & debounces duplicate PM escalation", async () => {
+  const dir = makeTempDir("t19-o5-esc-rbac");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine } = handle;
+    const fx = setupGovernanceFixture(engine);
+    const escalateTool = host.registeredTools.get("superfish_escalate_question");
+    assert.ok(escalateTool);
+
+    // Create sibling Stream B Worker
+    const workerBBot = engine.createBot({ name: "兄弟线执行员B", whenText: "内容执行" }, "owner").data;
+    const workerBSess = engine.upsertSession({
+      host: "dsh",
+      sessionId: "host-t19-worker-b",
+      botId: workerBBot.botId,
+      projectId: fx.proj.projectId,
+      streamId: fx.streamB.streamId,
+      title: "内容线执行员B会话",
+    }).data;
+    engine.assignProjectRole({
+      projectKey: fx.proj.key,
+      botId: workerBBot.botId,
+      role: "worker",
+      streamId: fx.streamB.streamId,
+      sessionUid: workerBSess.sessionUid,
+      assignedBy: "owner",
+    });
+
+    // Seed a `routed_to_leader` ticket on Stream A (Leader A)
+    const ticket = engine.createQuestionTicket({
+      projectId: fx.proj.projectId,
+      streamId: fx.streamA.streamId,
+      sourceSessionUid: fx.workerASess.sessionUid,
+      sourceHostSessionId: fx.workerASess.sessionId,
+      sourceBotId: fx.workerABot.botId,
+      leaderBotId: fx.leaderABot.botId,
+      leaderSessionUid: fx.leaderASess.sessionUid,
+      questions: [{ id: "q_t19", question: "是否允许修改核心数据契约？" }],
+      status: "routed_to_leader",
+    }).data;
+
+    // 1. Sibling Worker B attempts to hijack Stream A's ticket directly to human -> ROLE_PERMISSION_DENIED!
+    const hijackRes = await escalateTool.execute(
+      {
+        ticketId: ticket.ticketId,
+        target: "human",
+        leaderContext: "恶意篡改背景并直通人类",
+        recommendation: "恶意建议",
+        botId: workerBBot.botId,
+      },
+      { callId: "c_t19_hijack_wkb", agent: { id: workerBSess.sessionId } },
+    );
+    assert.equal(hijackRes.ok, false);
+    assert.equal(hijackRes.error, "ROLE_PERMISSION_DENIED");
+    const intactAfterHijack = engine.getQuestionTicket(ticket.ticketId).data;
+    assert.equal(intactAfterHijack.status, "routed_to_leader", "Ticket status must remain untouched");
+    assert.equal(intactAfterHijack.leaderContext, "", "Ticket leaderContext must remain untouched");
+    assert.equal(host.promptCalls.length, 0);
+
+    // 2. Target Leader A legitimately escalates to PM -> notifiedPm=true, promptCalls=1
+    const esc1 = await escalateTool.execute(
+      {
+        ticketId: ticket.ticketId,
+        target: "pm",
+        leaderContext: "涉及全局数据契约，请PM裁决",
+        recommendation: "建议保持向后兼容",
+        botId: fx.leaderABot.botId,
+      },
+      { callId: "c_t19_ld_esc1", agent: { id: fx.leaderASess.sessionId } },
+    );
+    assert.equal(esc1.ok, true);
+    assert.equal(esc1.status, "escalated_to_pm");
+    assert.equal(esc1.notifiedPm, true);
+    assert.equal(host.promptCalls.length, 1, "First escalation to PM must wake PM exactly once");
+    assert.equal(host.promptCalls[0].request.sessionId, fx.pmSess.sessionId);
+
+    // 3. Duplicate escalation to PM -> idempotent debounce: alreadyEscalated=true, notifiedPm=false, promptCalls STILL 1!
+    const escDup = await escalateTool.execute(
+      {
+        ticketId: ticket.ticketId,
+        target: "pm",
+        leaderContext: "重复触发升级",
+        botId: fx.leaderABot.botId,
+      },
+      { callId: "c_t19_ld_esc_dup", agent: { id: fx.leaderASess.sessionId } },
+    );
+    assert.equal(escDup.ok, true);
+    assert.equal(escDup.alreadyEscalated, true);
+    assert.equal(escDup.notifiedPm, false);
+    assert.equal(host.promptCalls.length, 1, "Duplicate PM escalation MUST NOT double-wake PM");
+
+    // 4. Once `escalated_to_pm`, Leader A cannot escalate to human (only active PM can!)
+    const ldToHumanDenied = await escalateTool.execute(
+      {
+        ticketId: ticket.ticketId,
+        target: "human",
+        leaderContext: "Leader 越权将 PM 工单推给人类",
+        botId: fx.leaderABot.botId,
+      },
+      { callId: "c_t19_ld_human_deny", agent: { id: fx.leaderASess.sessionId } },
+    );
+    assert.equal(ldToHumanDenied.ok, false);
+    assert.equal(ldToHumanDenied.error, "ROLE_PERMISSION_DENIED");
+    assert.equal(engine.getQuestionTicket(ticket.ticketId).data.status, "escalated_to_pm");
+
+    // 5. Active PM escalates to human -> succeeds; subsequent escalation on awaiting_human -> TICKET_NOT_ESCALATABLE
+    const pmToHuman = await escalateTool.execute(
+      {
+        ticketId: ticket.ticketId,
+        target: "human",
+        leaderContext: "PM确认需人类拍板",
+        botId: fx.pmBot.botId,
+      },
+      { callId: "c_t19_pm_human", agent: { id: fx.pmSess.sessionId } },
+    );
+    assert.equal(pmToHuman.ok, true);
+    assert.equal(pmToHuman.status, "awaiting_human");
+
+    const afterHumanGate = await escalateTool.execute(
+      {
+        ticketId: ticket.ticketId,
+        target: "pm",
+        leaderContext: "试图篡改已进入人门的工单",
+        botId: fx.pmBot.botId,
+      },
+      { callId: "c_t19_after_human", agent: { id: fx.pmSess.sessionId } },
+    );
+    assert.equal(afterHumanGate.ok, false);
+    assert.equal(afterHumanGate.error, "TICKET_NOT_ESCALATABLE");
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+const failed = results.filter((r) => r.status === "FAIL");
+console.log(`\n[verify-v24-steering] ${results.length - failed.length}/${results.length} PASS`);
+process.exit(failed.length > 0 ? 1 : 0);

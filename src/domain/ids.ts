@@ -52,6 +52,8 @@ export function generateUlid(nowMs: number = Date.now()): string {
 export const ID_PREFIX = Object.freeze({
   project: "prj",
   projectRoot: "prt",
+  projectMembership: "pmb",
+  goalProposal: "gpr",
   keyResult: "kr",
   questionTicket: "qtk",
   stream: "strm",
@@ -68,6 +70,7 @@ export const ID_PREFIX = Object.freeze({
   session: "ses",
   room: "rm",
   roomMessage: "msg",
+  roomThread: "thr",
   timelineLink: "tml",
   executor: "exe",
   event: "evt",

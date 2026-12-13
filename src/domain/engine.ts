@@ -50,6 +50,7 @@ import {
   type QuestionItemSpec,
   type QuestionTicketStatus,
   type QuestionTicketView,
+  type RoomMessageDeliveryStatus,
   type RoomMessageView,
   type RoomView,
   type ScopeOverlapWarning,
@@ -59,6 +60,15 @@ import {
   type UpdateProjectInput,
 } from "./projects.ts";
 import type {
+  GoalProposalStatus,
+  GoalProposalView,
+  ProjectMemberRole,
+  ProjectMembershipView,
+  RoomSteeringHopStats,
+} from "./project-governance.ts";
+import type {
+  AssignProjectRoleInput,
+  CreateGoalProposalInput,
   CreateProjectInput,
   PostRoomMessageInput,
   StoragePort,
@@ -942,6 +952,9 @@ export class SuperfishEngine {
             kind: ticket.status === "awaiting_human" ? "decision" : "status",
             body: summary,
             refs: [ticket.ticketId],
+            mentions: ["none"],
+            deliveryStatus: "recorded",
+            deliveryDetail: { senderOrigin: "system" },
           });
         }
         return ticket;
@@ -999,12 +1012,24 @@ export class SuperfishEngine {
                 ? `【升级至人类必答 · 执行已阻塞】原问题：${firstQ}\n负责人背景说明：${params.leaderContext}${params.recommendation ? `\n建议方案：${params.recommendation}` : ""}`
                 : `【升级至项目经理】原问题：${firstQ}\n背景说明：${params.leaderContext}`,
             refs: [ticket.ticketId],
+            mentions: ["none"],
+            deliveryStatus: "recorded",
+            deliveryDetail: { senderOrigin: "system" },
           });
         }
         return ticket;
       });
       if (!updated) return errResult("TICKET_NOT_OPEN", "该提问单已处理完成或不存在");
-      return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+      const effects: Effect[] = [{ kind: "refresh_panel", scope: "projects" }];
+      if (params.target === "pm") {
+        effects.push({
+          kind: "notify_ticket_escalated",
+          ticketId: updated.ticketId,
+          projectId: updated.projectId,
+          target: "pm",
+        });
+      }
+      return okResult(updated, effects);
     } catch (err) {
       return errResult("TICKET_ESCALATE_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -1100,6 +1125,9 @@ export class SuperfishEngine {
             kind: "decision",
             body: `【已答复并恢复执行】答复人：${byLabel} → ${ansPreview}`,
             refs: [ticket.ticketId],
+            mentions: ["none"],
+            deliveryStatus: "recorded",
+            deliveryDetail: { senderOrigin: "system" },
           });
         }
         this.storage.appendAudit({
@@ -1629,6 +1657,17 @@ export class SuperfishEngine {
     }
   }
 
+  getRoomById(roomId: string): DomainResult<RoomView | null> {
+    if (!roomId || roomId.trim().length === 0) {
+      return errResult("INVALID_ROOM_ID", "Room ID is required");
+    }
+    try {
+      return okResult(this.storage.getRoomById(roomId.trim()));
+    } catch (err) {
+      return errResult("ROOM_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   postRoomMessage(input: PostRoomMessageInput): DomainResult<RoomMessageView> {
     if (!input.body || input.body.trim().length === 0) {
       return errResult("EMPTY_MESSAGE", "Message body cannot be empty");
@@ -1636,17 +1675,605 @@ export class SuperfishEngine {
     try {
       const msg = this.storage.postRoomMessage(input);
       if (!msg) return errResult("ROOM_NOT_FOUND", `Room not found: ${input.roomId}`);
-      return okResult(msg, [{ kind: "refresh_panel", scope: "projects" }]);
+      const effects: Effect[] = [{ kind: "refresh_panel", scope: "projects" }];
+      if (
+        input.dispatch !== false
+        && msg.deliveryStatus !== "skipped"
+        && !msg.mentions.includes("none")
+      ) {
+        const room = this.storage.getRoomById(msg.roomId);
+        if (room && room.projectId !== null) {
+          effects.push({
+            kind: "dispatch_steering_message",
+            roomId: msg.roomId,
+            messageId: msg.messageId,
+            projectId: room.projectId,
+          });
+        }
+      }
+      return okResult(msg, effects);
     } catch (err) {
       return errResult("ROOM_POST_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
-  listRoomMessages(roomId: string, limit?: number): DomainResult<readonly RoomMessageView[]> {
+  listRoomMessages(
+    roomId: string,
+    limit?: number,
+    options?: { readonly threadId?: string | null },
+  ): DomainResult<readonly RoomMessageView[]> {
     try {
-      return okResult(this.storage.listRoomMessages(roomId, limit));
+      return okResult(this.storage.listRoomMessages(roomId, limit, options));
     } catch (err) {
       return errResult("ROOM_MESSAGES_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getRoomSteeringHopStats(
+    roomId: string,
+    threadId?: string | null,
+    beforeMessageId?: string | null,
+  ): DomainResult<RoomSteeringHopStats> {
+    if (!roomId || roomId.trim().length === 0) {
+      return errResult("INVALID_ROOM_ID", "Room ID is required");
+    }
+    try {
+      return okResult(
+        this.storage.getRoomSteeringHopStats(roomId.trim(), threadId ?? null, beforeMessageId ?? null),
+      );
+    } catch (err) {
+      return errResult("ROOM_HOP_STATS_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getRoomMessage(messageId: string): DomainResult<RoomMessageView | null> {
+    if (!messageId || messageId.trim().length === 0) {
+      return errResult("INVALID_MESSAGE_ID", "Message ID is required");
+    }
+    try {
+      return okResult(this.storage.getRoomMessage(messageId.trim()));
+    } catch (err) {
+      return errResult("ROOM_MESSAGE_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  updateRoomMessageDelivery(
+    messageId: string,
+    deliveryStatus: RoomMessageDeliveryStatus,
+    deliveryDetail: Record<string, unknown>,
+  ): DomainResult<RoomMessageView> {
+    if (!messageId || messageId.trim().length === 0) {
+      return errResult("INVALID_MESSAGE_ID", "Message ID is required");
+    }
+    try {
+      const updated = this.storage.updateRoomMessageDelivery(messageId.trim(), deliveryStatus, deliveryDetail);
+      if (!updated) return errResult("MESSAGE_NOT_FOUND", `Room message not found: ${messageId}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("ROOM_DELIVERY_UPDATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // ── M1 Governance: Project Role Memberships & Human-Gated Goal Proposals ──
+
+  listProjectMemberships(
+    projectKeyOrId: string,
+    options?: { readonly includeInactive?: boolean },
+  ): DomainResult<readonly ProjectMembershipView[]> {
+    if (!projectKeyOrId || projectKeyOrId.trim().length === 0) {
+      return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    }
+    try {
+      return okResult(this.storage.listProjectMemberships(projectKeyOrId.trim(), options));
+    } catch (err) {
+      return errResult("MEMBERSHIP_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  findMembershipsBySessionUid(sessionUid: string): DomainResult<readonly ProjectMembershipView[]> {
+    if (!sessionUid || sessionUid.trim().length === 0) {
+      return okResult([]);
+    }
+    try {
+      return okResult(this.storage.findMembershipsBySessionUid(sessionUid.trim()));
+    } catch (err) {
+      return errResult("MEMBERSHIP_LOOKUP_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  assignProjectRole(
+    params: AssignProjectRoleInput & CallAttributionOptions,
+  ): DomainResult<ProjectMembershipView> {
+    if (!params.projectKey || params.projectKey.trim().length === 0) {
+      return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    }
+    if (!params.botId || params.botId.trim().length === 0) {
+      return errResult("INVALID_BOT_ID", "BOT 标识不能为空");
+    }
+    const validRoles: readonly ProjectMemberRole[] = ["pm", "leader", "worker"];
+    if (!validRoles.includes(params.role)) {
+      return errResult("INVALID_ROLE", `不支持的项目岗位角色：${String(params.role)}`);
+    }
+    if (params.role === "leader" && (!params.streamId || params.streamId.trim().length === 0)) {
+      return errResult("STREAM_REQUIRED", "指派工作线负责人（leader）必须指定 streamId");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId: params.assignedBy || "owner",
+      recordedBy: params.actorKind === "bot" ? "tool:assign_project_role" : "panel:projects",
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const assigned = this.storage.runControlTx(() => {
+        const member = this.storage.assignProjectRole({
+          projectKey: params.projectKey.trim(),
+          botId: params.botId.trim(),
+          role: params.role,
+          streamId: params.streamId ?? null,
+          sessionUid: params.sessionUid,
+          presetId: params.presetId,
+          title: params.title,
+          assignedBy: attr.actorId,
+        });
+        if (!member) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.role_assigned",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "project_membership", id: member.membershipId },
+          payload: {
+            projectId: member.projectId,
+            streamId: member.streamId,
+            botId: member.botId,
+            role: member.role,
+            presetId: member.presetId,
+            sessionUid: member.sessionUid,
+          },
+          refs: [
+            { kind: "project", id: member.projectId },
+            { kind: "bot", id: member.botId },
+            ...(member.streamId ? [{ kind: "stream", id: member.streamId }] : []),
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.role.assign",
+          targetKind: "project_membership",
+          targetId: member.membershipId,
+          decision: "allow",
+          reason: `role=${member.role},bot=${member.botId}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return member;
+      });
+      if (!assigned) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+      return okResult(assigned, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("BOT_NOT_FOUND:")) return errResult("BOT_NOT_FOUND", msg.slice("BOT_NOT_FOUND:".length).trim());
+      if (msg.startsWith("STREAM_NOT_FOUND:")) return errResult("STREAM_NOT_FOUND", msg.slice("STREAM_NOT_FOUND:".length).trim());
+      if (msg.startsWith("STREAM_REQUIRED:")) return errResult("STREAM_REQUIRED", msg.slice("STREAM_REQUIRED:".length).trim());
+      if (msg.startsWith("SESSION_NOT_FOUND:")) return errResult("SESSION_NOT_FOUND", msg.slice("SESSION_NOT_FOUND:".length).trim());
+      return errResult("ROLE_ASSIGN_FAILED", msg);
+    }
+  }
+
+  bindMembershipSession(
+    membershipId: string,
+    sessionUid: string | null,
+    actorId: string = "system",
+    options?: CallAttributionOptions,
+  ): DomainResult<ProjectMembershipView> {
+    if (!membershipId || membershipId.trim().length === 0) {
+      return errResult("INVALID_MEMBERSHIP_ID", "岗位标识不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "plugin",
+      actorId,
+      recordedBy: "runtime:membership_session_bind",
+      override: options?.attribution,
+    });
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const member = this.storage.bindMembershipSession(membershipId.trim(), sessionUid);
+        if (!member) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.membership_session_bound",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "project_membership", id: member.membershipId },
+          payload: {
+            projectId: member.projectId,
+            role: member.role,
+            sessionUid: member.sessionUid,
+          },
+          refs: [
+            { kind: "project", id: member.projectId },
+            ...(member.sessionUid ? [{ kind: "session", id: member.sessionUid }] : []),
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.membership.bind_session",
+          targetKind: "project_membership",
+          targetId: member.membershipId,
+          decision: "allow",
+          reason: member.sessionUid ? `bound:${member.sessionUid}` : "unbound_session",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return member;
+      });
+      if (!updated) return errResult("MEMBERSHIP_NOT_FOUND", `未找到岗位记录：${membershipId}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("MEMBERSHIP_BIND_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  removeProjectMembership(
+    projectKeyOrId: string,
+    membershipId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly removed: boolean }> {
+    if (!projectKeyOrId || projectKeyOrId.trim().length === 0) {
+      return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    }
+    if (!membershipId || membershipId.trim().length === 0) {
+      return errResult("INVALID_MEMBERSHIP_ID", "岗位标识不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:projects",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const removed = this.storage.runControlTx(() => {
+        const existing = this.storage.getProjectMembership(membershipId.trim());
+        const ok = this.storage.removeProjectMembership(projectKeyOrId.trim(), membershipId.trim());
+        if (!ok) return false;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.membership_removed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "project_membership", id: membershipId.trim() },
+          payload: {
+            projectKey: projectKeyOrId.trim(),
+            role: existing?.role ?? null,
+            botId: existing?.botId ?? null,
+          },
+          refs: [
+            { kind: "project_membership", id: membershipId.trim() },
+            ...(existing ? [{ kind: "project", id: existing.projectId }] : []),
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.membership.remove",
+          targetKind: "project_membership",
+          targetId: membershipId.trim(),
+          decision: "allow",
+          reason: "membership_deactivated",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return true;
+      });
+      if (!removed) return errResult("MEMBERSHIP_NOT_FOUND", `未找到岗位记录：${membershipId}`);
+      return okResult({ removed: true }, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("MEMBERSHIP_REMOVE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listGoalProposals(
+    projectKeyOrId: string,
+    status?: GoalProposalStatus,
+  ): DomainResult<readonly GoalProposalView[]> {
+    if (!projectKeyOrId || projectKeyOrId.trim().length === 0) {
+      return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    }
+    try {
+      return okResult(this.storage.listGoalProposals(projectKeyOrId.trim(), status));
+    } catch (err) {
+      return errResult("GOAL_PROPOSAL_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getGoalProposal(proposalId: string): DomainResult<GoalProposalView> {
+    if (!proposalId || proposalId.trim().length === 0) {
+      return errResult("INVALID_PROPOSAL_ID", "草案标识不能为空");
+    }
+    try {
+      const prop = this.storage.getGoalProposal(proposalId.trim());
+      if (!prop) return errResult("PROPOSAL_NOT_FOUND", `未找到目标变更草案：${proposalId}`);
+      return okResult(prop);
+    } catch (err) {
+      return errResult("GOAL_PROPOSAL_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  proposeGoalChange(
+    params: CreateGoalProposalInput & CallAttributionOptions,
+  ): DomainResult<GoalProposalView> {
+    if (!params.projectKey || params.projectKey.trim().length === 0) {
+      return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    }
+    if (!params.proposedContent || params.proposedContent.trim().length === 0) {
+      return errResult("EMPTY_GOAL_CONTENT", "提议的新目标正文不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? (params.proposedByKind === "human" ? "human" : "bot"),
+      actorId: params.proposedById || "system",
+      recordedBy: params.proposedByKind === "human" ? "panel:projects" : "tool:propose_goal_change",
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const created = this.storage.runControlTx(() => {
+        const prop = this.storage.createGoalProposal({
+          projectKey: params.projectKey.trim(),
+          title: params.title,
+          proposedContent: params.proposedContent,
+          rationale: params.rationale,
+          sourceMessageId: params.sourceMessageId,
+          proposedByKind: params.proposedByKind ?? (attr.actorKind === "human" ? "human" : "bot"),
+          proposedById: attr.actorId,
+        });
+        if (!prop) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.goal_proposed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "goal_proposal", id: prop.proposalId },
+          payload: {
+            projectId: prop.projectId,
+            baseVersion: prop.baseVersion,
+            title: prop.title,
+            rationale: prop.rationale,
+          },
+          refs: [
+            { kind: "project", id: prop.projectId },
+            { kind: "goal_proposal", id: prop.proposalId },
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.goal.propose",
+          targetKind: "goal_proposal",
+          targetId: prop.proposalId,
+          decision: "allow",
+          reason: `base_v${prop.baseVersion}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return prop;
+      });
+      if (!created) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+      return okResult(created, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("GOAL_PROPOSE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Human Gate ONLY (ONLY exposed on `EngineForPanel`, NEVER on `EngineForTools`). */
+  approveGoalProposal(params: {
+    readonly proposalId: string;
+    readonly actorId: string;
+    readonly note?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<{ readonly proposal: GoalProposalView; readonly appliedDoc: DocRecordView }> {
+    if (!params.proposalId || params.proposalId.trim().length === 0) {
+      return errResult("INVALID_PROPOSAL_ID", "草案标识不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId: params.actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: "human_gate:project.goal.approve",
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) {
+      return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
+    if (
+      attr.actorKind !== "human"
+      || humanVerified !== true
+      || attr.recordedBy.startsWith("tool:")
+      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
+    ) {
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "project.goal.approve",
+        targetKind: "goal_proposal",
+        targetId: params.proposalId.trim(),
+        decision: "deny",
+        reason: "项目总目标变更属于不可代人门，禁止 AI 或非人类主体直接批准生效",
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return errResult("HUMAN_GATE_REQUIRED", "项目总目标变更属于不可代人门，必须由已验人类所有者在面板显式确认生效");
+    }
+    try {
+      const settled = this.storage.runControlTx(() => {
+        const res = this.storage.settleGoalProposal(params.proposalId.trim(), "approved", attr.actorId, params.note);
+        if (!res || !res.appliedDoc) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.goal_proposal_approved",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "goal_proposal", id: res.proposal.proposalId },
+          payload: {
+            projectId: res.proposal.projectId,
+            appliedDocId: res.appliedDoc.docId,
+            version: res.appliedDoc.version,
+            path: res.appliedDoc.path,
+            sha256: res.appliedDoc.sha256,
+            note: res.proposal.decisionNote,
+          },
+          refs: [
+            { kind: "project", id: res.proposal.projectId },
+            { kind: "goal_proposal", id: res.proposal.proposalId },
+            { kind: "doc", id: res.appliedDoc.docId },
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.goal.approve",
+          targetKind: "goal_proposal",
+          targetId: res.proposal.proposalId,
+          decision: "allow",
+          reason: `owner_approved_goal_v${res.appliedDoc.version}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return { proposal: res.proposal, appliedDoc: res.appliedDoc };
+      });
+      if (!settled) return errResult("PROPOSAL_NOT_FOUND", `未找到目标变更草案：${params.proposalId}`);
+      return okResult(settled, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("PROPOSAL_NOT_PENDING:")) {
+        return errResult("PROPOSAL_NOT_PENDING", msg.slice("PROPOSAL_NOT_PENDING:".length).trim());
+      }
+      return errResult("GOAL_APPROVE_FAILED", msg);
+    }
+  }
+
+  /** Human Gate ONLY (ONLY exposed on `EngineForPanel`, NEVER on `EngineForTools`). */
+  rejectGoalProposal(params: {
+    readonly proposalId: string;
+    readonly actorId: string;
+    readonly note?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<GoalProposalView> {
+    if (!params.proposalId || params.proposalId.trim().length === 0) {
+      return errResult("INVALID_PROPOSAL_ID", "草案标识不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId: params.actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: "human_gate:project.goal.reject",
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) {
+      return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
+    if (
+      attr.actorKind !== "human"
+      || humanVerified !== true
+      || attr.recordedBy.startsWith("tool:")
+      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
+    ) {
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "project.goal.reject",
+        targetKind: "goal_proposal",
+        targetId: params.proposalId.trim(),
+        decision: "deny",
+        reason: "项目总目标变更裁决属于不可代人门，禁止 AI 或非人类主体驳回",
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return errResult("HUMAN_GATE_REQUIRED", "项目总目标变更裁决属于不可代人门，必须由已验人类所有者操作");
+    }
+    try {
+      const settled = this.storage.runControlTx(() => {
+        const res = this.storage.settleGoalProposal(params.proposalId.trim(), "rejected", attr.actorId, params.note);
+        if (!res) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.goal_proposal_rejected",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "goal_proposal", id: res.proposal.proposalId },
+          payload: {
+            projectId: res.proposal.projectId,
+            note: res.proposal.decisionNote,
+          },
+          refs: [
+            { kind: "project", id: res.proposal.projectId },
+            { kind: "goal_proposal", id: res.proposal.proposalId },
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.goal.reject",
+          targetKind: "goal_proposal",
+          targetId: res.proposal.proposalId,
+          decision: "allow",
+          reason: res.proposal.decisionNote || "owner_rejected_goal_proposal",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return res.proposal;
+      });
+      if (!settled) return errResult("PROPOSAL_NOT_FOUND", `未找到目标变更草案：${params.proposalId}`);
+      return okResult(settled, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("PROPOSAL_NOT_PENDING:")) {
+        return errResult("PROPOSAL_NOT_PENDING", msg.slice("PROPOSAL_NOT_PENDING:".length).trim());
+      }
+      return errResult("GOAL_REJECT_FAILED", msg);
     }
   }
 
@@ -3997,19 +4624,32 @@ export type EngineForTools = Pick<
   | "getProjectDetail"
   | "addProjectRoot"
   | "createStream"
+  | "updateStreamWeight"
   | "upsertKeyResult"
   | "patrolProject"
+  | "listProjectMemberships"
+  | "findMembershipsBySessionUid"
+  | "assignProjectRole"
+  | "bindMembershipSession"
+  | "removeProjectMembership"
+  | "proposeGoalChange"
+  | "listGoalProposals"
+  | "getGoalProposal"
   | "listQuestionTickets"
   | "getQuestionTicket"
   | "escalateQuestionTicket"
   | "resolveQuestionTicket"
   | "readDocContent"
+  | "upsertSession"
   | "getSessionByHostId"
   | "listSessions"
   | "listSessionsByBot"
   | "listPresence"
+  | "getRoomById"
   | "listRooms"
   | "listRoomMessages"
+  | "getRoomSteeringHopStats"
+  | "getRoomMessage"
   | "postRoomMessage"
   | "upsertPresence"
   | "listBots"
@@ -4049,19 +4689,32 @@ export const ENGINE_FOR_TOOLS_METHODS = [
   "getProjectDetail",
   "addProjectRoot",
   "createStream",
+  "updateStreamWeight",
   "upsertKeyResult",
   "patrolProject",
+  "listProjectMemberships",
+  "findMembershipsBySessionUid",
+  "assignProjectRole",
+  "bindMembershipSession",
+  "removeProjectMembership",
+  "proposeGoalChange",
+  "listGoalProposals",
+  "getGoalProposal",
   "listQuestionTickets",
   "getQuestionTicket",
   "escalateQuestionTicket",
   "resolveQuestionTicket",
   "readDocContent",
+  "upsertSession",
   "getSessionByHostId",
   "listSessions",
   "listSessionsByBot",
   "listPresence",
+  "getRoomById",
   "listRooms",
   "listRoomMessages",
+  "getRoomSteeringHopStats",
+  "getRoomMessage",
   "postRoomMessage",
   "upsertPresence",
   "listBots",
@@ -4180,9 +4833,23 @@ export type EngineForPanel = Pick<
   | "listPresence"
   | "upsertPresence"
   | "createRoom"
+  | "getRoomById"
   | "listRooms"
   | "postRoomMessage"
   | "listRoomMessages"
+  | "getRoomSteeringHopStats"
+  | "getRoomMessage"
+  | "updateRoomMessageDelivery"
+  | "listProjectMemberships"
+  | "findMembershipsBySessionUid"
+  | "assignProjectRole"
+  | "bindMembershipSession"
+  | "removeProjectMembership"
+  | "listGoalProposals"
+  | "getGoalProposal"
+  | "proposeGoalChange"
+  | "approveGoalProposal"
+  | "rejectGoalProposal"
   | "listBots"
   | "getBotDetail"
   | "createBot"
@@ -4265,6 +4932,12 @@ export type EngineForRuntime = Pick<
   | "getHealth"
   | "getSetting"
   | "getProjectDetail"
+  | "listProjectMemberships"
+  | "findMembershipsBySessionUid"
+  | "assignProjectRole"
+  | "bindMembershipSession"
+  | "listGoalProposals"
+  | "getGoalProposal"
   | "getSessionByHostId"
   | "getHostSessionIdByUid"
   | "createQuestionTicket"
@@ -4272,6 +4945,12 @@ export type EngineForRuntime = Pick<
   | "escalateQuestionTicket"
   | "resolveQuestionTicket"
   | "upsertSession"
+  | "getRoomById"
+  | "listRoomMessages"
+  | "getRoomSteeringHopStats"
+  | "getRoomMessage"
+  | "postRoomMessage"
+  | "updateRoomMessageDelivery"
   | "syncTimelineTree"
   | "upsertPresence"
   | "checkSessionWriteScope"

@@ -3,6 +3,7 @@
  * Pure TypeScript (ZERO node:sqlite / @deepseek-ai/* imports).
  */
 import type { TimelineMeasure } from "./timeline.ts";
+import type { GoalProposalView, ProjectMembershipView } from "./project-governance.ts";
 
 export interface ProjectRootView {
   readonly rootId: string;
@@ -286,6 +287,14 @@ export interface RoomView {
   readonly createdAt: string;
 }
 
+export type RoomMessageDeliveryStatus =
+  | "recorded"
+  | "pending"
+  | "delivered"
+  | "partial"
+  | "skipped"
+  | "failed";
+
 export interface RoomMessageView {
   readonly messageId: string;
   readonly roomId: string;
@@ -296,6 +305,11 @@ export interface RoomMessageView {
   readonly kind: "broadcast" | "handoff" | "status" | "decision";
   readonly body: string;
   readonly refs: readonly string[];
+  readonly threadId: string | null;
+  readonly hopCount: number;
+  readonly mentions: readonly string[];
+  readonly deliveryStatus: RoomMessageDeliveryStatus;
+  readonly deliveryDetail: Record<string, unknown>;
   readonly createdAt: string;
 }
 
@@ -370,6 +384,8 @@ export interface ProjectDetailView {
   readonly rooms: readonly RoomView[];
   readonly steeringRoom: RoomView | null;
   readonly questionTickets: readonly QuestionTicketView[];
+  readonly memberships?: readonly ProjectMembershipView[];
+  readonly goalProposals?: readonly GoalProposalView[];
 }
 
 export interface DiffLine {

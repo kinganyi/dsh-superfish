@@ -17,6 +17,8 @@ import { nextId, nowIso } from "../domain/ids.ts";
 import type {
   AppendAuditParams,
   AppendEventParams,
+  AssignProjectRoleInput,
+  CreateGoalProposalInput,
   CreateProjectInput,
   PostRoomMessageInput,
   StoragePort,
@@ -28,15 +30,23 @@ import type {
   PresenceView,
   ProjectDetailView,
   ProjectSummaryView,
+  RoomMessageDeliveryStatus,
   RoomMessageView,
   RoomView,
   SessionView,
   TimelineLinkView,
   UpdateProjectInput,
 } from "../domain/projects.ts";
+import type {
+  GoalProposalStatus,
+  GoalProposalView,
+  ProjectMembershipView,
+  RoomSteeringHopStats,
+} from "../domain/project-governance.ts";
 import type { TimelineMeasure } from "../domain/timeline.ts";
 import type { DbMigrationHealth, OverviewSummary } from "../domain/types.ts";
 import { DirLock } from "./dir-lock.ts";
+import { M1GovernanceStore } from "./m1-governance-store.ts";
 import { M1ProjectsStore } from "./m1-projects-store.ts";
 import { M2BotsFunctionsStore } from "./m2-bots-functions-store.ts";
 import { M3MemoryVaultStore } from "./m3-memory-vault-store.ts";
@@ -58,6 +68,7 @@ export class SqliteStorage implements StoragePort {
   readonly corpusDb: SqlDatabase;
   readonly files: VersionedFileStore;
   private readonly m1: M1ProjectsStore;
+  private readonly m1Gov: M1GovernanceStore;
   private readonly m2: M2BotsFunctionsStore;
   private readonly m3: M3MemoryVaultStore;
   private readonly m4: M4DecisionEvolutionStore;
@@ -78,6 +89,7 @@ export class SqliteStorage implements StoragePort {
     this.corpusDb = corpusDb;
     this.files = new VersionedFileStore(dataDir);
     this.m1 = new M1ProjectsStore(controlDb, this.files);
+    this.m1Gov = new M1GovernanceStore(controlDb, this.m1);
     this.m2 = new M2BotsFunctionsStore(controlDb, this.files);
     this.m3 = new M3MemoryVaultStore({ controlDb, memoryDb, corpusDb, files: this.files });
     this.m4 = new M4DecisionEvolutionStore({ controlDb, memoryDb, corpusDb, m3: this.m3 });
@@ -439,9 +451,71 @@ export class SqliteStorage implements StoragePort {
   listPresence(projectId?: string | null): readonly PresenceView[] { return this.m1.listPresence(projectId); }
 
   createRoom(projectId: string | null, name: string, topic: string, createdBy: string): RoomView { return this.m1.createRoom(projectId, name, topic, createdBy); }
+  getRoomById(roomId: string): RoomView | null { return this.m1.getRoomById(roomId); }
   listRooms(projectId?: string | null): readonly RoomView[] { return this.m1.listRooms(projectId); }
   postRoomMessage(input: PostRoomMessageInput): RoomMessageView | null { return this.m1.postRoomMessage(input); }
-  listRoomMessages(roomId: string, limit?: number): readonly RoomMessageView[] { return this.m1.listRoomMessages(roomId, limit); }
+  listRoomMessages(
+    roomId: string,
+    limit?: number,
+    options?: { readonly threadId?: string | null },
+  ): readonly RoomMessageView[] {
+    return this.m1.listRoomMessages(roomId, limit, options);
+  }
+  getRoomSteeringHopStats(
+    roomId: string,
+    threadId?: string | null,
+    beforeMessageId?: string | null,
+  ): RoomSteeringHopStats {
+    return this.m1.getRoomSteeringHopStats(roomId, threadId, beforeMessageId);
+  }
+  getRoomMessage(messageId: string): RoomMessageView | null { return this.m1Gov.getRoomMessage(messageId); }
+  updateRoomMessageDelivery(
+    messageId: string,
+    deliveryStatus: RoomMessageDeliveryStatus,
+    deliveryDetail: Record<string, unknown>,
+  ): RoomMessageView | null {
+    return this.m1Gov.updateRoomMessageDelivery(messageId, deliveryStatus, deliveryDetail);
+  }
+
+  // ── M1 Governance delegates ───────────────────────────────────────────────
+  listProjectMemberships(
+    projectKeyOrId: string,
+    options?: { readonly includeInactive?: boolean },
+  ): readonly ProjectMembershipView[] {
+    return this.m1Gov.listProjectMemberships(projectKeyOrId, options);
+  }
+  getProjectMembership(membershipId: string): ProjectMembershipView | null {
+    return this.m1Gov.getProjectMembership(membershipId);
+  }
+  findMembershipsBySessionUid(sessionUid: string): readonly ProjectMembershipView[] {
+    return this.m1Gov.findMembershipsBySessionUid(sessionUid);
+  }
+  assignProjectRole(params: AssignProjectRoleInput): ProjectMembershipView | null {
+    return this.m1Gov.assignProjectRole(params);
+  }
+  bindMembershipSession(membershipId: string, sessionUid: string | null): ProjectMembershipView | null {
+    return this.m1Gov.bindMembershipSession(membershipId, sessionUid);
+  }
+  removeProjectMembership(projectKeyOrId: string, membershipId: string): boolean {
+    return this.m1Gov.removeProjectMembership(projectKeyOrId, membershipId);
+  }
+  listGoalProposals(projectKeyOrId: string, status?: GoalProposalStatus): readonly GoalProposalView[] {
+    return this.m1Gov.listGoalProposals(projectKeyOrId, status);
+  }
+  getGoalProposal(proposalId: string): GoalProposalView | null {
+    return this.m1Gov.getGoalProposal(proposalId);
+  }
+  createGoalProposal(params: CreateGoalProposalInput): GoalProposalView | null {
+    return this.m1Gov.createGoalProposal(params);
+  }
+  settleGoalProposal(
+    proposalId: string,
+    decision: "approved" | "rejected",
+    actorId: string,
+    note?: string,
+  ): { readonly proposal: GoalProposalView; readonly appliedDoc: DocRecordView | null } | null {
+    return this.m1Gov.settleGoalProposal(proposalId, decision, actorId, note);
+  }
 
   // ── M2 delegates ──────────────────────────────────────────────────────────
   listBots() { return this.m2.listBots(); }

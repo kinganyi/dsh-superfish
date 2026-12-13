@@ -360,7 +360,7 @@ export function SuperfishAssistantCaseTagger(props: {
           color: "inherit",
         }}
       >
-        {tagged === "golden" ? "✓ 已记为好案例" : "✓ 已记为反例"}
+        {tagged === "golden" ? "已记为好案例" : "已记为反例"}
       </span>
     );
   }
@@ -537,7 +537,7 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
   const terminalLabel =
     doneText
     ?? (phase === "adopted"
-      ? "✓ 已采纳并同步到 SuperFish 共享大脑。"
+      ? "已采纳并同步到 SuperFish 共享大脑。"
       : phase === "rejected"
         ? "已拒绝，系统已记录反例。"
         : phase === "dismissed"
@@ -637,7 +637,7 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
               type="button"
               disabled={busy || !title.trim() || !body.trim()}
               onClick={() =>
-                void runVerb("edit_adopt", { title, body }, "✓ 已按您的修订采纳上线，并静默记录您的偏好。")
+                void runVerb("edit_adopt", { title, body }, "已按您的修订采纳上线，并静默记录您的偏好。")
               }
               style={{ ...L1_PRIMARY_BTN_STYLE, opacity: busy ? 0.6 : 1 }}
             >
@@ -686,7 +686,7 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
           <button
             type="button"
             disabled={busy}
-            onClick={() => void runVerb("adopt", undefined, "✓ 已采纳上线。")}
+            onClick={() => void runVerb("adopt", undefined, "已采纳上线。")}
             style={{ ...L1_PRIMARY_BTN_STYLE, opacity: busy ? 0.6 : 1 }}
           >
             {busy ? "处理中…" : "采纳上线"}

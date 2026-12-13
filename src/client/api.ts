@@ -287,6 +287,60 @@ export interface RoomDto {
   readonly createdAt: string;
 }
 
+export type ProjectMemberRole = "pm" | "leader" | "worker";
+export type ProjectMemberStatus = "active" | "inactive";
+
+export interface ProjectMembershipDto {
+  readonly membershipId: string;
+  readonly projectId: string;
+  readonly streamId: string | null;
+  readonly streamName: string | null;
+  readonly botId: string;
+  readonly botName: string;
+  readonly role: ProjectMemberRole;
+  readonly sessionUid: string | null;
+  readonly hostSessionId: string | null;
+  readonly sessionTitle: string | null;
+  readonly sessionStatus: SessionDto["status"] | null;
+  readonly presetId: string;
+  readonly title: string;
+  readonly status: ProjectMemberStatus;
+  readonly assignedBy: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly archived?: boolean;
+}
+
+export type GoalProposalStatus = "proposed" | "approved" | "rejected" | "superseded" | "withdrawn";
+
+export interface GoalProposalDto {
+  readonly proposalId: string;
+  readonly projectId: string;
+  readonly baseDocId: string | null;
+  readonly baseVersion: number;
+  readonly title: string;
+  readonly proposedContent: string;
+  readonly rationale: string;
+  readonly sourceMessageId: string | null;
+  readonly proposedByKind: "bot" | "human" | "panel";
+  readonly proposedById: string;
+  readonly status: GoalProposalStatus;
+  readonly appliedDocId: string | null;
+  readonly decidedBy: string | null;
+  readonly decidedAt: string | null;
+  readonly decisionNote: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export type RoomMessageDeliveryStatus =
+  | "recorded"
+  | "pending"
+  | "delivered"
+  | "partial"
+  | "skipped"
+  | "failed";
+
 export interface RoomMessageDto {
   readonly messageId: string;
   readonly roomId: string;
@@ -297,7 +351,36 @@ export interface RoomMessageDto {
   readonly kind: "broadcast" | "handoff" | "status" | "decision";
   readonly body: string;
   readonly refs: readonly string[];
+  readonly threadId?: string | null;
+  readonly hopCount?: number;
+  readonly mentions?: readonly string[];
+  readonly deliveryStatus?: RoomMessageDeliveryStatus;
+  readonly deliveryDetail?: Record<string, unknown>;
   readonly createdAt: string;
+}
+
+export interface SteeringTargetReceiptDto {
+  readonly membershipId: string;
+  readonly botId: string;
+  readonly botName: string;
+  readonly role: ProjectMemberRole;
+  readonly hostSessionId: string | null;
+  readonly autoSpawned: boolean;
+  readonly status: "delivered" | "failed" | "skipped";
+  readonly code?: string;
+  readonly reason?: string;
+  readonly requestId?: string;
+}
+
+export interface ProjectRosterDto {
+  readonly projectId: string;
+  readonly projectKey: string;
+  readonly projectName: string;
+  readonly memberships: readonly ProjectMembershipDto[];
+  readonly streams: readonly StreamDto[];
+  readonly goalProposals: readonly GoalProposalDto[];
+  readonly steeringRoom: RoomDto | null;
+  readonly steeringMessages: readonly RoomMessageDto[];
 }
 
 export interface ProjectPatrolReportDto {
@@ -347,6 +430,8 @@ export interface ProjectDetailDto {
   readonly rooms: readonly RoomDto[];
   readonly steeringRoom: RoomDto | null;
   readonly questionTickets: readonly QuestionTicketDto[];
+  readonly memberships?: readonly ProjectMembershipDto[];
+  readonly goalProposals?: readonly GoalProposalDto[];
 }
 
 export interface BotBriefDto {

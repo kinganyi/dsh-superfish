@@ -2,13 +2,15 @@
  * Safe DSH 0.3.0-alpha.1 Cordis context service access & diagnostics.
  */
 
+export type CordisDisposerLike = (() => void) | { readonly dispose?: () => void } | void;
+
 export interface HostContextLike {
   get?(name: string): unknown;
-  effect?(fn: () => void | (() => void | Promise<void>), label?: string): (() => void) | void;
+  effect?(fn: () => void | (() => void | Promise<void>), label?: string): CordisDisposerLike;
   inject?(
     deps: readonly string[],
     callback: (subCtx: HostContextLike) => void | (() => void),
-  ): (() => void) | void;
+  ): CordisDisposerLike;
   on?(event: string, listener: (...args: unknown[]) => unknown, options?: unknown): () => void;
   logger?: {
     info?(...args: unknown[]): void;

@@ -333,11 +333,14 @@ const prodControl = join(prodDir, "control.sqlite");
 const prodMemory = join(prodDir, "memory.sqlite");
 if (existsSync(prodControl) && existsSync(prodMemory)) {
   await test("5. Isolated prod DB copy migration (Control v2->v3, Memory v1->v2), full event-chain verify & integrity_check=ok", () => {
+    // When a live DSH host holds `.superfish.lock`, its active WAL receives normal session heartbeats
+    // concurrently; still assert the main SQLite files & lock file remain untouched by our sandbox copy.
+    const liveHostHoldingLock = existsSync(join(prodDir, ".superfish.lock"));
     const prodWatchFiles = [
       "control.sqlite",
-      "control.sqlite-wal",
+      ...(liveHostHoldingLock ? [] : ["control.sqlite-wal"]),
       "memory.sqlite",
-      "memory.sqlite-wal",
+      ...(liveHostHoldingLock ? [] : ["memory.sqlite-wal"]),
       "corpus.sqlite",
       "corpus.sqlite-wal",
       ".superfish.lock",
@@ -362,7 +365,7 @@ if (existsSync(prodControl) && existsSync(prodMemory)) {
 
       const health = st.getMigrationHealth();
       assert.equal(health.control.ok, true, `Control migration health failed: ${JSON.stringify(health.control)}`);
-      assert.equal(health.control.version, 3, "Migrated prod copy control.sqlite must be v3");
+      assert.equal(health.control.version, 4, "Migrated prod copy control.sqlite must be v4");
       assert.equal(health.memory.ok, true, `Memory migration health failed: ${JSON.stringify(health.memory)}`);
       assert.equal(health.memory.version, 3, "Migrated prod copy memory.sqlite must be v3");
 
@@ -401,7 +404,7 @@ if (existsSync(prodControl) && existsSync(prodMemory)) {
       assert.equal(chain.ok, true, `Migrated prod event chain broken: ${chain.reason}`);
       assert.ok(chain.verified >= 32743, `Expected >= 32743 verified events, got ${chain.verified}`);
       assert.equal(chain.verified, chain.total);
-      console.log(`    ↳ prod-copy rehearsal verified: control v3, memory v3, events=${chain.verified}/${chain.total}, fk=0, integrity=ok`);
+      console.log(`    ↳ prod-copy rehearsal verified: control v4, memory v3, events=${chain.verified}/${chain.total}, fk=0, integrity=ok`);
 
       st.close();
       st = null;
@@ -410,7 +413,7 @@ if (existsSync(prodControl) && existsSync(prodMemory)) {
       const roCtrl = openSqlite(join(copyDir, "control.sqlite"), { readOnly: true });
       try {
         const metaEdition = roCtrl.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get();
-        assert.equal(metaEdition?.value, "v2.3-unified");
+        assert.equal(metaEdition?.value, "v2.4-unified");
       } finally {
         roCtrl.close();
       }
@@ -591,14 +594,14 @@ await test("6. Client lib/client.js: DecisionCardBody strict act() validation, 5
   const textUndef = collectText(treeUndef);
   assert.ok(findNode(treeUndef, (n) => n.props?.role === "alert"), "act()=undefined must render role=alert");
   assert.ok(textUndef.includes("操作未完成") && textUndef.includes("操作未能确认"), `Expected error copy, got: ${textUndef}`);
-  assert.equal(textUndef.includes("✓ 已采纳"), false, "act()=undefined MUST NOT claim success!");
+  assert.equal(textUndef.includes("已采纳"), false, "act()=undefined MUST NOT claim success!");
 
   // 6d. act() returns { status: "refused", reason: "仅限主人操作" } -> MUST show real refusal reason, NEVER fake success!
   const treeRefused = await testDecisionActOutcome(async () => ({ status: "refused", reason: "仅限主人操作" }));
   const textRefused = collectText(treeRefused);
   assert.ok(findNode(treeRefused, (n) => n.props?.role === "alert"), "act()=refused must render role=alert");
   assert.ok(textRefused.includes("仅限主人操作"), `Expected refusal reason, got: ${textRefused}`);
-  assert.equal(textRefused.includes("✓ 已采纳"), false, "act()=refused MUST NOT claim success!");
+  assert.equal(textRefused.includes("已采纳"), false, "act()=refused MUST NOT claim success!");
 
   // 6e. act() returns { status: "settled", decision } -> MUST show success and NO alert!
   const treeSettled = await testDecisionActOutcome(async () => ({
@@ -607,7 +610,8 @@ await test("6. Client lib/client.js: DecisionCardBody strict act() validation, 5
   }));
   const textSettled = collectText(treeSettled);
   assert.equal(findNode(treeSettled, (n) => n.props?.role === "alert"), null, "settled result must not render alert");
-  assert.ok(textSettled.includes("✓ 已采纳上线"), `Expected settled success text, got: ${textSettled}`);
+  assert.ok(textSettled.includes("已采纳上线"), `Expected settled success text, got: ${textSettled}`);
+  assert.equal(/[✓✗]/.test(textSettled), false, `Client copy must not contain ✓/✗ decorative glyphs: ${textSettled}`);
 
   // 6f. Terminal phases (`dismissed` / `snoozed`) + missing proposalId fallback
   hookStates = [];

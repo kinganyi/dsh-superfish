@@ -1,0 +1,604 @@
+/**
+ * SuperFish v2.4 Project Governance & Steering Console HTTP Routes (`src/host/governance-routes.ts`).
+ *
+ * Delegated from `src/host/panel-routes.ts` to keep routing modular and concise.
+ * Endpoints:
+ *  - GET    /projects/:key/roster
+ *  - POST   /projects/:key/memberships
+ *  - DELETE /projects/:key/memberships/:membershipId
+ *  - POST   /projects/:key/memberships/:membershipId/spawn
+ *  - POST   /projects/:key/memberships/:membershipId/wake
+ *  - GET    /projects/:key/goal-proposals
+ *  - POST   /projects/:key/goal-proposals
+ *  - POST   /projects/:key/goal-proposals/:proposalId/approve   (STRICT human owner gate)
+ *  - POST   /projects/:key/goal-proposals/:proposalId/reject    (STRICT human owner gate)
+ *  - POST   /projects/:key/steering/post
+ *  - POST   /projects/:key/steering/:messageId/retry
+ */
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { EffectsOutbox } from "../app/effects-outbox.ts";
+import type {
+  DshWorkspaceRegistryFullLike,
+  SteeringDispatcher,
+} from "../app/steering-dispatcher.ts";
+import type { CallAttributionOptions, EngineForPanel } from "../domain/engine.ts";
+import type {
+  GoalProposalStatus,
+  ProjectMemberRole,
+} from "../domain/project-governance.ts";
+import type { DomainResult } from "../domain/types.ts";
+
+const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+export interface GovernanceRouteContext {
+  readonly req: IncomingMessage;
+  readonly res: ServerResponse;
+  readonly method: string;
+  readonly seg: readonly string[];
+  readonly sp: URLSearchParams;
+  readonly isOwner: boolean;
+  readonly engine: EngineForPanel;
+  readonly outbox: EffectsOutbox;
+  readonly steeringDispatcher?: SteeringDispatcher;
+  readonly getWorkspaceRegistry?: () => DshWorkspaceRegistryFullLike | null;
+  readonly readJsonBody: (
+    req: IncomingMessage,
+  ) => Promise<
+    | { readonly ok: true; readonly body: Record<string, unknown> }
+    | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string }
+  >;
+  readonly sendJson: (statusCode: number, ok: boolean, data: unknown, error: { readonly code: string; readonly message: string } | null) => void;
+  readonly denyOwnerRequired: () => void;
+  readonly respondDomain: <T>(result: DomainResult<T>, okStatus?: number) => Promise<void>;
+  readonly actorFromBody: (body: Record<string, unknown>, isOwner: boolean) => string;
+  readonly panelAttribution: (
+    isOwner: boolean,
+    actorId: string,
+    delegationRef?: string | null,
+  ) => CallAttributionOptions;
+}
+
+const VALID_ROLES: ReadonlySet<string> = new Set(["pm", "leader", "worker"]);
+const VALID_PROPOSAL_STATUSES: ReadonlySet<string> = new Set([
+  "proposed",
+  "approved",
+  "rejected",
+  "superseded",
+  "withdrawn",
+]);
+
+function readArchivedSessionSet(getWsReg?: () => DshWorkspaceRegistryFullLike | null): ReadonlySet<string> {
+  try {
+    const wsReg = getWsReg?.();
+    if (wsReg && Array.isArray(wsReg.archivedSessionIds)) {
+      return new Set(wsReg.archivedSessionIds.map((id) => String(id)));
+    }
+  } catch {
+    /* ignore */
+  }
+  return new Set();
+}
+
+export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Promise<boolean> {
+  const { method, seg, sp, isOwner, engine, outbox, steeringDispatcher } = gctx;
+  if (seg.length < 3 || seg[0] !== "projects" || !SAFE_ID_RE.test(seg[1]!)) {
+    return false;
+  }
+  const projectKey = seg[1]!;
+
+  // ── GET /projects/:key/roster ────────────────────────────────────────────
+  if (method === "GET" && seg.length === 3 && seg[2] === "roster") {
+    const detailRes = engine.getProjectDetail(projectKey);
+    if (!detailRes.ok) {
+      await gctx.respondDomain(detailRes);
+      return true;
+    }
+    const detail = detailRes.data;
+    const includeInactive = sp.get("includeInactive") === "1";
+    const memRes = engine.listProjectMemberships(detail.project.projectId, { includeInactive });
+    const propRes = engine.listGoalProposals(detail.project.projectId);
+    const archivedSet = readArchivedSessionSet(gctx.getWorkspaceRegistry);
+    const rawMemberships = memRes.ok ? memRes.data : (detail.memberships ?? []);
+    const memberships = rawMemberships.map((m) => ({
+      ...m,
+      archived: Boolean(m.hostSessionId && archivedSet.has(m.hostSessionId)),
+    }));
+    const msgLimitRaw = Number(sp.get("limit") ?? 60);
+    const msgLimit = Number.isFinite(msgLimitRaw) ? Math.max(1, Math.min(200, Math.floor(msgLimitRaw))) : 60;
+    const threadFilter = sp.get("threadId");
+    const steeringMessages = detail.steeringRoom
+      ? (() => {
+          const r = engine.listRoomMessages(detail.steeringRoom.roomId, msgLimit, {
+            threadId: threadFilter || null,
+          });
+          return r.ok ? r.data : [];
+        })()
+      : [];
+
+    gctx.sendJson(200, true, {
+      projectId: detail.project.projectId,
+      projectKey: detail.project.key,
+      projectName: detail.project.name,
+      memberships,
+      streams: detail.streams,
+      goalProposals: propRes.ok ? propRes.data : (detail.goalProposals ?? []),
+      steeringRoom: detail.steeringRoom,
+      steeringMessages,
+    }, null);
+    return true;
+  }
+
+  // ── POST /projects/:key/memberships ──────────────────────────────────────
+  if (method === "POST" && seg.length === 3 && seg[2] === "memberships") {
+    if (!isOwner) {
+      gctx.denyOwnerRequired();
+      return true;
+    }
+    const bodyRes = await gctx.readJsonBody(gctx.req);
+    if (!bodyRes.ok) {
+      gctx.sendJson(bodyRes.status, false, null, { code: bodyRes.code, message: bodyRes.message });
+      return true;
+    }
+    const b = bodyRes.body;
+    const roleRaw = String(b.role ?? "");
+    if (!VALID_ROLES.has(roleRaw)) {
+      gctx.sendJson(400, false, null, { code: "INVALID_ROLE", message: `不支持的项目岗位角色：${roleRaw}` });
+      return true;
+    }
+    const role = roleRaw as ProjectMemberRole;
+    const actor = gctx.actorFromBody(b, isOwner);
+    const attr = gctx.panelAttribution(isOwner, actor);
+    const assignRes = engine.assignProjectRole({
+      projectKey,
+      botId: String(b.botId ?? "").trim(),
+      role,
+      streamId: typeof b.streamId === "string" && b.streamId.trim() ? b.streamId.trim() : null,
+      sessionUid:
+        b.sessionUid === null
+          ? null
+          : typeof b.sessionUid === "string" && b.sessionUid.trim()
+            ? b.sessionUid.trim()
+            : undefined,
+      presetId: typeof b.presetId === "string" && b.presetId.trim() ? b.presetId.trim() : undefined,
+      title: typeof b.title === "string" ? b.title : undefined,
+      assignedBy: actor,
+      actorKind: attr.actorKind,
+      attribution: attr.attribution,
+    });
+    if (!assignRes.ok) {
+      await gctx.respondDomain(assignRes);
+      return true;
+    }
+    if (assignRes.effects.length > 0) {
+      await outbox.flush(assignRes.effects);
+    }
+
+    let membership = assignRes.data;
+    let spawnResult: unknown = undefined;
+    if (b.autoSpawn === true && steeringDispatcher) {
+      const spawned = await steeringDispatcher.spawnRoleSession({
+        projectId: membership.projectId,
+        projectKey,
+        botId: membership.botId,
+        role: membership.role,
+        streamId: membership.streamId,
+        membershipId: membership.membershipId,
+        presetId: membership.presetId,
+        title: typeof b.sessionTitle === "string" ? b.sessionTitle : undefined,
+        cwd: typeof b.cwd === "string" ? b.cwd : undefined,
+        initialPrompt: typeof b.initialPrompt === "string" ? b.initialPrompt : undefined,
+        actorId: actor,
+      });
+      spawnResult = spawned;
+      if (spawned.ok) {
+        const refreshed = engine.listProjectMemberships(membership.projectId, { includeInactive: true });
+        if (refreshed.ok) {
+          membership = refreshed.data.find((m) => m.membershipId === membership.membershipId) ?? membership;
+        }
+      }
+    }
+
+    gctx.sendJson(
+      201,
+      true,
+      spawnResult !== undefined ? { ...membership, membership, spawn: spawnResult } : membership,
+      null,
+    );
+    return true;
+  }
+
+  // ── DELETE /projects/:key/memberships/:membershipId ──────────────────────
+  if (
+    method === "DELETE"
+    && seg.length === 4
+    && seg[2] === "memberships"
+    && SAFE_ID_RE.test(seg[3]!)
+  ) {
+    if (!isOwner) {
+      gctx.denyOwnerRequired();
+      return true;
+    }
+    const actor = "owner";
+    await gctx.respondDomain(
+      engine.removeProjectMembership(projectKey, seg[3]!, actor, gctx.panelAttribution(isOwner, actor)),
+    );
+    return true;
+  }
+
+  // ── POST /projects/:key/memberships/:membershipId/spawn ──────────────────
+  if (
+    method === "POST"
+    && seg.length === 5
+    && seg[2] === "memberships"
+    && seg[4] === "spawn"
+    && SAFE_ID_RE.test(seg[3]!)
+  ) {
+    if (!isOwner) {
+      gctx.denyOwnerRequired();
+      return true;
+    }
+    if (!steeringDispatcher) {
+      gctx.sendJson(503, false, null, {
+        code: "DISPATCHER_UNAVAILABLE",
+        message: "宿主会话编排器未就绪，无法拉起原生会话",
+      });
+      return true;
+    }
+    const bodyRes = await gctx.readJsonBody(gctx.req);
+    if (!bodyRes.ok) {
+      gctx.sendJson(bodyRes.status, false, null, { code: bodyRes.code, message: bodyRes.message });
+      return true;
+    }
+    const b = bodyRes.body;
+    const memListRes = engine.listProjectMemberships(projectKey, { includeInactive: false });
+    if (!memListRes.ok) {
+      await gctx.respondDomain(memListRes);
+      return true;
+    }
+    const member = memListRes.data.find((m) => m.membershipId === seg[3]!);
+    if (!member) {
+      gctx.sendJson(404, false, null, {
+        code: "MEMBERSHIP_NOT_FOUND",
+        message: `未找到活跃岗位记录：${seg[3]!}`,
+      });
+      return true;
+    }
+
+    const actor = gctx.actorFromBody(b, isOwner);
+    const spawned = await steeringDispatcher.spawnRoleSession({
+      projectId: member.projectId,
+      projectKey,
+      botId: member.botId,
+      role: member.role,
+      streamId: member.streamId,
+      membershipId: member.membershipId,
+      presetId: typeof b.presetId === "string" && b.presetId.trim() ? b.presetId.trim() : member.presetId,
+      title: typeof b.title === "string" ? b.title : undefined,
+      cwd: typeof b.cwd === "string" ? b.cwd : undefined,
+      initialPrompt: typeof b.initialPrompt === "string" ? b.initialPrompt : undefined,
+      actorId: actor,
+    });
+    if (!spawned.ok) {
+      const st = spawned.code === "SESSION_CONTROLLER_UNAVAILABLE" ? 503 : 400;
+      gctx.sendJson(st, false, null, { code: spawned.code, message: spawned.message });
+      return true;
+    }
+    gctx.sendJson(201, true, spawned, null);
+    return true;
+  }
+
+  // ── POST /projects/:key/memberships/:membershipId/wake ───────────────────
+  if (
+    method === "POST"
+    && seg.length === 5
+    && seg[2] === "memberships"
+    && seg[4] === "wake"
+    && SAFE_ID_RE.test(seg[3]!)
+  ) {
+    if (!isOwner) {
+      gctx.denyOwnerRequired();
+      return true;
+    }
+    if (!steeringDispatcher) {
+      gctx.sendJson(503, false, null, {
+        code: "DISPATCHER_UNAVAILABLE",
+        message: "宿主会话编排器未就绪，无法唤醒会话",
+      });
+      return true;
+    }
+    const bodyRes = await gctx.readJsonBody(gctx.req);
+    if (!bodyRes.ok) {
+      gctx.sendJson(bodyRes.status, false, null, { code: bodyRes.code, message: bodyRes.message });
+      return true;
+    }
+    const b = bodyRes.body;
+    const text = String(b.prompt ?? b.text ?? b.message ?? "").trim();
+    if (!text) {
+      gctx.sendJson(400, false, null, { code: "EMPTY_PROMPT", message: "唤醒提示词不能为空" });
+      return true;
+    }
+
+    const memListRes = engine.listProjectMemberships(projectKey, { includeInactive: false });
+    if (!memListRes.ok) {
+      await gctx.respondDomain(memListRes);
+      return true;
+    }
+    const member = memListRes.data.find((m) => m.membershipId === seg[3]!);
+    if (!member) {
+      gctx.sendJson(404, false, null, {
+        code: "MEMBERSHIP_NOT_FOUND",
+        message: `未找到活跃岗位记录：${seg[3]!}`,
+      });
+      return true;
+    }
+    if (!member.hostSessionId) {
+      gctx.sendJson(400, false, null, {
+        code: "NO_BOUND_SESSION",
+        message: "该岗位尚未绑定宿主会话，请先点击拉起会话",
+      });
+      return true;
+    }
+
+    const mode = b.mode === "steer" ? "steer" : "queue";
+    const delivered = await steeringDispatcher.promptSession({
+      hostSessionId: member.hostSessionId,
+      text,
+      mode,
+    });
+    if (!delivered.ok) {
+      const st = delivered.code === "SESSION_ARCHIVED" ? 409 : delivered.status === "skipped" ? 503 : 500;
+      gctx.sendJson(st, false, delivered, { code: delivered.code, message: delivered.reason });
+      return true;
+    }
+    gctx.sendJson(200, true, delivered, null);
+    return true;
+  }
+
+  // ── GET /projects/:key/goal-proposals ────────────────────────────────────
+  if (method === "GET" && seg.length === 3 && seg[2] === "goal-proposals") {
+    const rawStatus = sp.get("status");
+    const status =
+      rawStatus && VALID_PROPOSAL_STATUSES.has(rawStatus)
+        ? (rawStatus as GoalProposalStatus)
+        : undefined;
+    await gctx.respondDomain(engine.listGoalProposals(projectKey, status));
+    return true;
+  }
+
+  // ── POST /projects/:key/goal-proposals ───────────────────────────────────
+  if (method === "POST" && seg.length === 3 && seg[2] === "goal-proposals") {
+    if (!isOwner) {
+      gctx.denyOwnerRequired();
+      return true;
+    }
+    const bodyRes = await gctx.readJsonBody(gctx.req);
+    if (!bodyRes.ok) {
+      gctx.sendJson(bodyRes.status, false, null, { code: bodyRes.code, message: bodyRes.message });
+      return true;
+    }
+    const b = bodyRes.body;
+    const actor = gctx.actorFromBody(b, isOwner);
+    const attr = gctx.panelAttribution(isOwner, actor);
+    await gctx.respondDomain(
+      engine.proposeGoalChange({
+        projectKey,
+        title: String(b.title ?? ""),
+        proposedContent: String(b.proposedContent ?? b.content ?? ""),
+        rationale: typeof b.rationale === "string" ? b.rationale : undefined,
+        sourceMessageId:
+          typeof b.sourceMessageId === "string" && b.sourceMessageId.trim() ? b.sourceMessageId.trim() : null,
+        proposedByKind: "human",
+        proposedById: actor,
+        actorKind: attr.actorKind,
+        attribution: attr.attribution,
+      }),
+      201,
+    );
+    return true;
+  }
+
+  // ── POST /projects/:key/goal-proposals/:proposalId/approve (STRICT OWNER) ─
+  if (
+    method === "POST"
+    && seg.length === 5
+    && seg[2] === "goal-proposals"
+    && seg[4] === "approve"
+    && SAFE_ID_RE.test(seg[3]!)
+  ) {
+    if (!isOwner) {
+      gctx.denyOwnerRequired();
+      return true;
+    }
+    const bodyRes = await gctx.readJsonBody(gctx.req);
+    if (!bodyRes.ok) {
+      gctx.sendJson(bodyRes.status, false, null, { code: bodyRes.code, message: bodyRes.message });
+      return true;
+    }
+    const b = bodyRes.body;
+    const actor = gctx.actorFromBody(b, isOwner);
+    const attr = gctx.panelAttribution(isOwner, actor, "human_gate:project.goal.approve");
+    await gctx.respondDomain(
+      engine.approveGoalProposal({
+        proposalId: seg[3]!,
+        actorId: actor,
+        note: typeof b.note === "string" ? b.note : undefined,
+        actorKind: attr.actorKind,
+        humanApprovalVerified: isOwner,
+        attribution: attr.attribution,
+      }),
+    );
+    return true;
+  }
+
+  // ── POST /projects/:key/goal-proposals/:proposalId/reject (STRICT OWNER) ──
+  if (
+    method === "POST"
+    && seg.length === 5
+    && seg[2] === "goal-proposals"
+    && seg[4] === "reject"
+    && SAFE_ID_RE.test(seg[3]!)
+  ) {
+    if (!isOwner) {
+      gctx.denyOwnerRequired();
+      return true;
+    }
+    const bodyRes = await gctx.readJsonBody(gctx.req);
+    if (!bodyRes.ok) {
+      gctx.sendJson(bodyRes.status, false, null, { code: bodyRes.code, message: bodyRes.message });
+      return true;
+    }
+    const b = bodyRes.body;
+    const actor = gctx.actorFromBody(b, isOwner);
+    const attr = gctx.panelAttribution(isOwner, actor, "human_gate:project.goal.reject");
+    await gctx.respondDomain(
+      engine.rejectGoalProposal({
+        proposalId: seg[3]!,
+        actorId: actor,
+        note: typeof b.note === "string" ? b.note : undefined,
+        actorKind: attr.actorKind,
+        humanApprovalVerified: isOwner,
+        attribution: attr.attribution,
+      }),
+    );
+    return true;
+  }
+
+  // ── POST /projects/:key/steering/post ────────────────────────────────────
+  if (method === "POST" && seg.length === 4 && seg[2] === "steering" && seg[3] === "post") {
+    if (!isOwner) {
+      gctx.denyOwnerRequired();
+      return true;
+    }
+    const bodyRes = await gctx.readJsonBody(gctx.req);
+    if (!bodyRes.ok) {
+      gctx.sendJson(bodyRes.status, false, null, { code: bodyRes.code, message: bodyRes.message });
+      return true;
+    }
+    const detailRes = engine.getProjectDetail(projectKey);
+    if (!detailRes.ok) {
+      await gctx.respondDomain(detailRes);
+      return true;
+    }
+    const room = detailRes.data.steeringRoom;
+    if (!room) {
+      gctx.sendJson(404, false, null, {
+        code: "STEERING_ROOM_NOT_FOUND",
+        message: "该项目尚未初始化推进小组房间",
+      });
+      return true;
+    }
+
+    const b = bodyRes.body;
+    const kindVal = String(b.kind ?? "broadcast");
+    const validKind = (["broadcast", "handoff", "status", "decision"].includes(kindVal)
+      ? kindVal
+      : "broadcast") as "broadcast" | "handoff" | "status" | "decision";
+    const mentions = Array.isArray(b.mentions)
+      ? b.mentions.map((m) => String(m).trim()).filter((m) => m.length > 0)
+      : undefined;
+    const threadId =
+      typeof b.threadId === "string" && b.threadId.trim().length > 0 ? b.threadId.trim() : null;
+    const recordOnly = b.deliveryMode === "record_only" || mentions?.includes("none") === true;
+    const actor = gctx.actorFromBody(b, isOwner);
+
+    // Human message ALWAYS resets hopCount = 0
+    const posted = engine.postRoomMessage({
+      roomId: room.roomId,
+      sessionUid: null,
+      botId: null,
+      actor,
+      kind: validKind,
+      body: String(b.body ?? ""),
+      refs: Array.isArray(b.refs) ? b.refs.map(String) : [],
+      threadId,
+      hopCount: 0,
+      mentions: recordOnly ? ["none"] : mentions,
+      deliveryStatus: recordOnly ? "recorded" : "pending",
+      deliveryDetail: { senderOrigin: "human_owner" },
+      dispatch: !recordOnly,
+    });
+    if (!posted.ok) {
+      await gctx.respondDomain(posted);
+      return true;
+    }
+
+    if (posted.effects.length > 0) {
+      await outbox.flush(posted.effects);
+    }
+
+    // Re-read message after outbox dispatch so frontend immediately receives final deliveryStatus & detail
+    let latestMsg = posted.data;
+    const refreshed = engine.getRoomMessage(posted.data.messageId);
+    if (refreshed.ok && refreshed.data) {
+      latestMsg = refreshed.data;
+    }
+    // Fallback if panelHandler was mounted standalone without outbox listener
+    if (!recordOnly && latestMsg.deliveryStatus === "pending" && steeringDispatcher) {
+      await steeringDispatcher.dispatchSteeringMessage({
+        roomId: room.roomId,
+        messageId: latestMsg.messageId,
+        projectId: detailRes.data.project.projectId,
+      });
+      const afterFallback = engine.getRoomMessage(latestMsg.messageId);
+      if (afterFallback.ok && afterFallback.data) {
+        latestMsg = afterFallback.data;
+      }
+    }
+
+    gctx.sendJson(201, true, { message: latestMsg, ...latestMsg }, null);
+    return true;
+  }
+
+  // ── POST /projects/:key/steering/:messageId/retry ────────────────────────
+  if (
+    method === "POST"
+    && seg.length === 5
+    && seg[2] === "steering"
+    && seg[4] === "retry"
+    && SAFE_ID_RE.test(seg[3]!)
+  ) {
+    if (!isOwner) {
+      gctx.denyOwnerRequired();
+      return true;
+    }
+    if (!steeringDispatcher) {
+      gctx.sendJson(503, false, null, {
+        code: "DISPATCHER_UNAVAILABLE",
+        message: "宿主会话编排器未就绪，无法重试投递",
+      });
+      return true;
+    }
+    const detailRes = engine.getProjectDetail(projectKey);
+    if (!detailRes.ok) {
+      await gctx.respondDomain(detailRes);
+      return true;
+    }
+    const msgRes = engine.getRoomMessage(seg[3]!);
+    if (!msgRes.ok || !msgRes.data) {
+      gctx.sendJson(404, false, null, {
+        code: "MESSAGE_NOT_FOUND",
+        message: `未找到推进小组消息：${seg[3]!}`,
+      });
+      return true;
+    }
+
+    const dispatch = await steeringDispatcher.dispatchSteeringMessage({
+      roomId: msgRes.data.roomId,
+      messageId: msgRes.data.messageId,
+      projectId: detailRes.data.project.projectId,
+    });
+    const refreshed = engine.getRoomMessage(msgRes.data.messageId);
+    gctx.sendJson(
+      200,
+      true,
+      {
+        message: refreshed.ok && refreshed.data ? refreshed.data : msgRes.data,
+        dispatch,
+      },
+      null,
+    );
+    return true;
+  }
+
+  return false;
+}

@@ -10,8 +10,16 @@
  *  - Injects 4-slot attribution (`recordedBy: "tool:<toolName>"`) on every audited write path.
  *  - Never silently swallows registration errors: collects `registrationErrors` & logs warnings.
  */
+import type { EffectsOutbox } from "../app/effects-outbox.ts";
+import type { SteeringDispatcher } from "../app/steering-dispatcher.ts";
 import type { EngineForTools } from "../domain/engine.ts";
+import {
+  computeHopFromStats,
+  MAX_STEERING_HOPS,
+  resolveCallerProjectRole,
+} from "../domain/project-governance.ts";
 import type { QuestionAnswerItem } from "../domain/projects.ts";
+import { buildGovernanceToolDefinitions } from "./governance-tools.ts";
 import { safeService, type HostContextLike } from "./host-ctx.ts";
 import type { QuestionRouterController } from "./question-waterfall.ts";
 
@@ -27,6 +35,7 @@ export interface DshJsonSchemaNode {
   readonly additionalProperties?: boolean;
   readonly items?: DshJsonSchemaNode;
   readonly enum?: ReadonlyArray<string | number | boolean | null>;
+  readonly const?: string | number | boolean | null;
   readonly description?: string;
 }
 
@@ -189,7 +198,7 @@ function renderJsonText(_args: unknown, value: unknown): DshTextContentBlock[] {
  * Strips `undefined` values, normalizes `-0` / non-finite numbers, and guarantees
  * a plain lossless-JSON object accepted by DSH's `validateJsonSchemaValue` & `isJsonValue`.
  */
-function toLosslessJsonObject(data: unknown): Record<string, unknown> {
+export function toLosslessJsonObject(data: unknown): Record<string, unknown> {
   if (data === null || data === undefined || typeof data !== "object" || Array.isArray(data)) {
     return { result: data === undefined ? null : data };
   }
@@ -211,6 +220,8 @@ function toLosslessJsonObject(data: unknown): Record<string, unknown> {
 export function buildSteeringToolDefinitions(deps: {
   readonly engine: EngineForTools;
   readonly questionRouter: QuestionRouterController;
+  readonly steeringDispatcher?: SteeringDispatcher;
+  readonly outbox?: EffectsOutbox;
 }): readonly DshToolDefinitionLike[] {
   const defaultOutput = {
     schema: OBJECT_OUTPUT_SCHEMA,
@@ -328,6 +339,137 @@ export function buildSteeringToolDefinitions(deps: {
             recordedBy: "tool:superfish_answer_question",
           });
         }
+        const ticketId = String(args.ticketId ?? "").trim();
+        const ticketRes = deps.engine.getQuestionTicket(ticketId);
+        if (!ticketRes.ok) {
+          return toLosslessJsonObject({
+            ok: false,
+            error: ticketRes.code,
+            message: ticketRes.message,
+            recordedBy: "tool:superfish_answer_question",
+          });
+        }
+        const ticket = ticketRes.data;
+        if (ticket.status === "awaiting_human") {
+          return toLosslessJsonObject({
+            ok: false,
+            error: "HUMAN_ANSWER_REQUIRED",
+            message: "该提问单处于等待人类必答态（awaiting_human），禁止 BOT 代答结单",
+            recordedBy: "tool:superfish_answer_question",
+          });
+        }
+        if (
+          (ticket.sourceSessionUid && actor.sessionUid && ticket.sourceSessionUid === actor.sessionUid)
+          || (ticket.sourceBotId && actor.actorId === ticket.sourceBotId)
+        ) {
+          return toLosslessJsonObject({
+            ok: false,
+            error: "ROLE_PERMISSION_DENIED",
+            message: "提问发起者禁止自问自答结单，请等待对应负责人或项目经理答复",
+            recordedBy: "tool:superfish_answer_question",
+          });
+        }
+        if (ticket.projectId) {
+          const callerSessRes = actor.hostSessionId
+            ? deps.engine.getSessionByHostId("dsh", actor.hostSessionId)
+            : null;
+          const callerSessionProjectId =
+            callerSessRes?.ok && callerSessRes.data ? callerSessRes.data.projectId : null;
+
+          // Cross-project boundary: host session belonging to another project NEVER answers here
+          if (
+            actor.hostSessionId !== null
+            && callerSessionProjectId !== null
+            && callerSessionProjectId !== ticket.projectId
+          ) {
+            return toLosslessJsonObject({
+              ok: false,
+              error: "ROLE_PERMISSION_DENIED",
+              message: "跨项目会话禁止越权答复本项目的执行提问单",
+              recordedBy: "tool:superfish_answer_question",
+            });
+          }
+
+          const memRes = deps.engine.listProjectMemberships(ticket.projectId);
+          const memberships = memRes.ok ? memRes.data : [];
+          const projRes = deps.engine.getProjectDetail(ticket.projectId);
+          const defaultBotId = projRes.ok ? projRes.data.project.defaultBotId : null;
+          const claimedBotStr = typeof args.botId === "string" ? args.botId.trim() : "";
+
+          const caller = resolveCallerProjectRole({
+            memberships,
+            defaultBotId,
+            targetProjectId: ticket.projectId,
+            callerSessionProjectId,
+            actorId: actor.actorId,
+            sessionUid: actor.sessionUid,
+            hostSessionId: actor.hostSessionId,
+            hasHostExec: exec !== undefined,
+            claimedCallerBotId: claimedBotStr,
+            allowUnverifiedDefaultPm: false,
+          });
+
+          const isActivePm = caller.role === "pm";
+          const isStreamLeader =
+            caller.role === "leader"
+            && (ticket.streamId === null || caller.streamId === ticket.streamId);
+
+          // Designated leader target: if ticket or leader slot is pinned to a specific sessionUid,
+          // an unrelated casual session sharing the same botId CANNOT impersonate it.
+          const isDesignatedTarget = (() => {
+            if (
+              ticket.leaderSessionUid !== null
+              && actor.sessionUid !== null
+              && ticket.leaderSessionUid === actor.sessionUid
+            ) {
+              return true;
+            }
+            if (ticket.leaderBotId !== null && ticket.leaderBotId === actor.actorId) {
+              if (actor.hostSessionId !== null) {
+                if (ticket.leaderSessionUid !== null && actor.sessionUid !== ticket.leaderSessionUid) {
+                  return false;
+                }
+                const pinnedLeaderSlot = memberships.find(
+                  (m) =>
+                    m.status === "active"
+                    && m.role === "leader"
+                    && m.botId === actor.actorId
+                    && (ticket.streamId === null || m.streamId === ticket.streamId)
+                    && m.sessionUid !== null,
+                );
+                if (
+                  pinnedLeaderSlot
+                  && actor.sessionUid !== pinnedLeaderSlot.sessionUid
+                  && callerSessionProjectId !== ticket.projectId
+                ) {
+                  return false;
+                }
+              }
+              return true;
+            }
+            return false;
+          })();
+
+          if (ticket.status === "routed_to_leader") {
+            if (!isDesignatedTarget && !isStreamLeader && !isActivePm) {
+              return toLosslessJsonObject({
+                ok: false,
+                error: "ROLE_PERMISSION_DENIED",
+                message: "仅该工单指定的工作线负责人或项目经理（PM）有权答复结单，普通执行成员或无关 BOT 禁止越权答复",
+                recordedBy: "tool:superfish_answer_question",
+              });
+            }
+          } else if (ticket.status === "escalated_to_pm") {
+            if (!isActivePm) {
+              return toLosslessJsonObject({
+                ok: false,
+                error: "ROLE_PERMISSION_DENIED",
+                message: "该工单已升级至项目经理（PM），仅该项目活跃项目经理有权答复结单，跨项目/闲聊会话、工作线负责人或执行成员禁止越权答复",
+                recordedBy: "tool:superfish_answer_question",
+              });
+            }
+          }
+        }
         const raw = Array.isArray(args.answers) ? args.answers : [];
         const answers: QuestionAnswerItem[] = raw
           .filter((a): a is Record<string, unknown> => Boolean(a && typeof a === "object"))
@@ -337,7 +479,7 @@ export function buildSteeringToolDefinitions(deps: {
             ...(typeof a.custom === "string" ? { custom: a.custom } : {}),
           }));
         const out = deps.questionRouter.answerTicket({
-          ticketId: String(args.ticketId ?? ""),
+          ticketId,
           answers,
           actorKind: "bot",
           actorId: actor.actorId,
@@ -382,24 +524,205 @@ export function buildSteeringToolDefinitions(deps: {
             recordedBy: "tool:superfish_escalate_question",
           });
         }
+        const ticketId = String(args.ticketId ?? "").trim();
+        const ticketRes = deps.engine.getQuestionTicket(ticketId);
+        if (!ticketRes.ok) {
+          return toLosslessJsonObject({
+            ok: false,
+            error: ticketRes.code,
+            message: ticketRes.message,
+            recordedBy: "tool:superfish_escalate_question",
+          });
+        }
+        const ticket = ticketRes.data;
+        if (
+          ticket.status === "awaiting_human"
+          || ticket.status === "answered"
+          || ticket.status === "aborted"
+          || ticket.status === "timed_out"
+        ) {
+          return toLosslessJsonObject({
+            ok: false,
+            error: "TICKET_NOT_ESCALATABLE",
+            message: `提问单当前状态为 ${ticket.status}，不可再升级或篡改`,
+            recordedBy: "tool:superfish_escalate_question",
+          });
+        }
+
+        const target = args.target === "pm" ? "pm" : "human";
+
+        if (ticket.projectId) {
+          const callerSessRes = actor.hostSessionId
+            ? deps.engine.getSessionByHostId("dsh", actor.hostSessionId)
+            : null;
+          const callerSessionProjectId =
+            callerSessRes?.ok && callerSessRes.data ? callerSessRes.data.projectId : null;
+
+          if (
+            actor.hostSessionId !== null
+            && callerSessionProjectId !== null
+            && callerSessionProjectId !== ticket.projectId
+          ) {
+            return toLosslessJsonObject({
+              ok: false,
+              error: "ROLE_PERMISSION_DENIED",
+              message: "跨项目会话禁止越权升级本项目的执行提问单",
+              recordedBy: "tool:superfish_escalate_question",
+            });
+          }
+
+          const memRes = deps.engine.listProjectMemberships(ticket.projectId);
+          const memberships = memRes.ok ? memRes.data : [];
+          const projRes = deps.engine.getProjectDetail(ticket.projectId);
+          const defaultBotId = projRes.ok ? projRes.data.project.defaultBotId : null;
+          const claimedBotStr = typeof args.botId === "string" ? args.botId.trim() : "";
+
+          const caller = resolveCallerProjectRole({
+            memberships,
+            defaultBotId,
+            targetProjectId: ticket.projectId,
+            callerSessionProjectId,
+            actorId: actor.actorId,
+            sessionUid: actor.sessionUid,
+            hostSessionId: actor.hostSessionId,
+            hasHostExec: exec !== undefined,
+            claimedCallerBotId: claimedBotStr,
+            allowUnverifiedDefaultPm: false,
+          });
+
+          const isSourceAsker =
+            (ticket.sourceSessionUid !== null
+              && actor.sessionUid !== null
+              && ticket.sourceSessionUid === actor.sessionUid)
+            || (ticket.sourceBotId !== null && ticket.sourceBotId === actor.actorId);
+          const isActivePm = caller.role === "pm";
+          const isStreamLeader =
+            caller.role === "leader"
+            && (ticket.streamId === null || caller.streamId === ticket.streamId);
+          const isDesignatedLeader = (() => {
+            if (isSourceAsker) return false;
+            if (
+              ticket.leaderSessionUid !== null
+              && actor.sessionUid !== null
+              && ticket.leaderSessionUid === actor.sessionUid
+            ) {
+              return true;
+            }
+            if (ticket.leaderBotId !== null && ticket.leaderBotId === actor.actorId) {
+              if (actor.hostSessionId !== null) {
+                if (ticket.leaderSessionUid !== null && actor.sessionUid !== ticket.leaderSessionUid) {
+                  return false;
+                }
+                const pinnedLeaderSlot = memberships.find(
+                  (m) =>
+                    m.status === "active"
+                    && m.role === "leader"
+                    && m.botId === actor.actorId
+                    && (ticket.streamId === null || m.streamId === ticket.streamId)
+                    && m.sessionUid !== null,
+                );
+                if (
+                  pinnedLeaderSlot
+                  && actor.sessionUid !== pinnedLeaderSlot.sessionUid
+                  && callerSessionProjectId !== ticket.projectId
+                ) {
+                  return false;
+                }
+              }
+              return true;
+            }
+            return false;
+          })();
+
+          if (ticket.status === "routed_to_leader") {
+            if (isSourceAsker || (!isDesignatedLeader && !isStreamLeader && !isActivePm)) {
+              return toLosslessJsonObject({
+                ok: false,
+                error: "ROLE_PERMISSION_DENIED",
+                message: "仅该工单目标工作线负责人或项目经理（PM）有权升级，一线执行成员或无关会话禁止越权操作",
+                recordedBy: "tool:superfish_escalate_question",
+              });
+            }
+          } else if (ticket.status === "escalated_to_pm") {
+            if (target === "human") {
+              if (!isActivePm) {
+                return toLosslessJsonObject({
+                  ok: false,
+                  error: "ROLE_PERMISSION_DENIED",
+                  message: "工单已处于待项目经理处理态，仅该项目活跃项目经理（PM）有权升级给人类所有者",
+                  recordedBy: "tool:superfish_escalate_question",
+                });
+              }
+            } else if (!isDesignatedLeader && !isStreamLeader && !isActivePm) {
+              return toLosslessJsonObject({
+                ok: false,
+                error: "ROLE_PERMISSION_DENIED",
+                message: "无权操作该已升级提问单",
+                recordedBy: "tool:superfish_escalate_question",
+              });
+            }
+          }
+        }
+
+        // Idempotent debounce for repeated escalation to PM
+        if (ticket.status === "escalated_to_pm" && target === "pm") {
+          return toLosslessJsonObject({
+            ok: true,
+            ...ticket,
+            ticket,
+            alreadyEscalated: true,
+            notifiedPm: false,
+            notifyReason: "工单已处于待项目经理处理状态，跳过重复唤醒",
+            recordedBy: "tool:superfish_escalate_question",
+            delegationRef: actor.delegationRef,
+          });
+        }
+
+        if (typeof deps.questionRouter.escalateTicket === "function") {
+          const esc = await deps.questionRouter.escalateTicket({
+            ticketId,
+            target,
+            leaderContext: String(args.leaderContext ?? ""),
+            recommendation: typeof args.recommendation === "string" ? args.recommendation : undefined,
+            actorKind: "bot",
+            actorId: actor.actorId,
+          });
+          return toLosslessJsonObject(
+            esc.ok
+              ? {
+                  ok: true,
+                  ...esc.ticket,
+                  notifiedPm: esc.notifiedPm,
+                  ...(esc.alreadyEscalated ? { alreadyEscalated: true } : {}),
+                  ...(esc.notifyReason ? { notifyReason: esc.notifyReason } : {}),
+                  recordedBy: "tool:superfish_escalate_question",
+                  delegationRef: actor.delegationRef,
+                }
+              : { ok: false, error: esc.code, message: esc.message, recordedBy: "tool:superfish_escalate_question" },
+          );
+        }
         const res = deps.engine.escalateQuestionTicket({
-          ticketId: String(args.ticketId ?? ""),
-          target: args.target === "pm" ? "pm" : "human",
+          ticketId,
+          target,
           leaderContext: String(args.leaderContext ?? ""),
           recommendation: typeof args.recommendation === "string" ? args.recommendation : undefined,
           actorKind: "bot",
           actorId: actor.actorId,
         });
+        if (res.ok && deps.outbox && res.effects.length > 0) {
+          void deps.outbox.flush(res.effects).catch(() => {});
+        }
         return toLosslessJsonObject(
           res.ok
-            ? { ...res.data, recordedBy: "tool:superfish_escalate_question", delegationRef: actor.delegationRef }
-            : { error: res.code, message: res.message, recordedBy: "tool:superfish_escalate_question" },
+            ? { ok: true, ...res.data, recordedBy: "tool:superfish_escalate_question", delegationRef: actor.delegationRef }
+            : { ok: false, error: res.code, message: res.message, recordedBy: "tool:superfish_escalate_question" },
         );
       },
     },
     {
       name: "superfish_post_steering",
-      description: "向指定项目的「项目推进小组」发言，汇报工作线进展、提议关键成果或发起对齐讨论。",
+      description:
+        "向指定项目的「项目推进小组」发言，汇报工作线进展、提议关键成果、定向 @ 协作成员或回复已有讨论串（自动递增 hop 防循环风暴）。",
       parameters: {
         type: "object",
         properties: {
@@ -410,6 +733,23 @@ export function buildSteeringToolDefinitions(deps: {
             type: "string",
             enum: ["broadcast", "handoff", "status", "decision"],
             description: "消息类型：broadcast | handoff | status | decision",
+          },
+          mentions: {
+            type: "array",
+            description: "可选：定向唤醒目标列表（如 [\"all\"] / [\"role:pm\"] / [\"bot:<id>\"] / [\"stream:<id>\"] / [\"none\"]）",
+            items: { type: "string" },
+          },
+          threadId: {
+            type: "string",
+            description: "可选：讨论串 ID，回复推进小组已有消息时务必携带相同 threadId",
+          },
+          hopCount: {
+            type: "integer",
+            description: "可选：流转跳数（回复已有讨论串时系统自动按最新消息递增防伪造归零）",
+          },
+          botId: {
+            type: "string",
+            description: "可选：发言 BOT ID（宿主会话自动校对防冒充）",
           },
         },
         required: ["projectKey", "actor", "body"],
@@ -439,20 +779,83 @@ export function buildSteeringToolDefinitions(deps: {
             recordedBy: "tool:superfish_post_steering",
           });
         }
+        const roomId = detail.data.steeringRoom.roomId;
         const kind = ["broadcast", "handoff", "status", "decision"].includes(String(args.kind))
           ? (String(args.kind) as "broadcast" | "handoff" | "status" | "decision")
           : "status";
+        const mentions = Array.isArray(args.mentions)
+          ? args.mentions.map((m) => String(m).trim()).filter((m) => m.length > 0)
+          : undefined;
+        const threadId =
+          typeof args.threadId === "string" && args.threadId.trim().length > 0
+            ? args.threadId.trim()
+            : null;
+        const explicitHop =
+          typeof args.hopCount === "number" && Number.isFinite(args.hopCount) && args.hopCount >= 0
+            ? Math.min(16, Math.floor(args.hopCount))
+            : null;
+
+        // Enforce full-room SQL-aggregated dual room-level + thread-level monotonic hop ceiling
+        // (ZERO LIMIT 50 window, immune to 60+ record-only log flooding and system auto-messages!)
+        const hopStatsRes = deps.engine.getRoomSteeringHopStats(roomId, threadId);
+        const hopCalc = computeHopFromStats(
+          hopStatsRes.ok
+            ? hopStatsRes.data
+            : { roomBotStreak: 0, roomMaxHop: 0, threadBotStreak: 0, threadMaxHop: 0 },
+          explicitHop,
+          MAX_STEERING_HOPS,
+        );
+        const resolvedHop = hopCalc.effectiveHop;
+        const isRecordOnly = mentions?.includes("none") === true;
+        const blockedByHopLimit = !isRecordOnly && hopCalc.blockedByHopLimit;
+        const deliveryStatus = isRecordOnly
+          ? "recorded"
+          : blockedByHopLimit
+            ? "skipped"
+            : "pending";
+        const deliveryDetail = blockedByHopLimit
+          ? {
+              senderOrigin: "bot",
+              reason: hopCalc.reason,
+              blockedByHopLimit: true,
+              hopCount: resolvedHop,
+              threadHop: hopCalc.threadHop,
+              roomHop: hopCalc.roomHop,
+              nextHop: resolvedHop + 1,
+              threadId,
+              targets: [],
+            }
+          : { senderOrigin: "bot" };
+
+        const resolvedBotId = actor.hostSessionId
+          ? actor.actorId
+          : (typeof args.botId === "string" && args.botId.trim().length > 0 ? args.botId.trim() : null);
+
         const res = deps.engine.postRoomMessage({
-          roomId: detail.data.steeringRoom.roomId,
+          roomId,
           sessionUid: actor.sessionUid,
-          botId: actor.hostSessionId ? actor.actorId : null,
+          botId: resolvedBotId,
           actor: String(args.actor ?? "BOT"),
           kind,
           body: String(args.body ?? ""),
+          threadId,
+          hopCount: resolvedHop,
+          mentions,
+          deliveryStatus,
+          deliveryDetail,
+          dispatch: !isRecordOnly && !blockedByHopLimit,
         });
+        if (res.ok && deps.outbox && res.effects.length > 0) {
+          void deps.outbox.flush(res.effects).catch(() => {});
+        }
         return toLosslessJsonObject(
           res.ok
-            ? { ...res.data, recordedBy: "tool:superfish_post_steering", delegationRef: actor.delegationRef }
+            ? {
+                ...res.data,
+                blockedByHopLimit,
+                recordedBy: "tool:superfish_post_steering",
+                delegationRef: actor.delegationRef,
+              }
             : { error: res.code, message: res.message, recordedBy: "tool:superfish_post_steering" },
         );
       },
@@ -626,6 +1029,11 @@ export function buildSteeringToolDefinitions(deps: {
         );
       },
     },
+    ...buildGovernanceToolDefinitions({
+      engine: deps.engine,
+      steeringDispatcher: deps.steeringDispatcher,
+      outbox: deps.outbox,
+    }),
   ];
 }
 
@@ -633,6 +1041,8 @@ export function installSteeringTools(deps: {
   readonly ctx: HostContextLike;
   readonly engine: EngineForTools;
   readonly questionRouter: QuestionRouterController;
+  readonly steeringDispatcher?: SteeringDispatcher;
+  readonly outbox?: EffectsOutbox;
 }): SteeringToolsDisposer {
   const registrationErrors: string[] = [];
   const tools = safeService<ToolsRegisterLike>(deps.ctx, "tools");
@@ -650,6 +1060,8 @@ export function installSteeringTools(deps: {
   const definitions = buildSteeringToolDefinitions({
     engine: deps.engine,
     questionRouter: deps.questionRouter,
+    steeringDispatcher: deps.steeringDispatcher,
+    outbox: deps.outbox,
   });
 
   for (const def of definitions) {

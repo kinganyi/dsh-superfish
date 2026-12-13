@@ -1,0 +1,1033 @@
+/**
+ * Layer 3 — SteeringDispatcher (`src/app/steering-dispatcher.ts`).
+ *
+ * Orchestrates native DSH 0.3.0-alpha.1 root sessions for Project PM / Leader / Worker roles
+ * and performs bounded, loop-safe Steering Room dispatch + PM escalation wake-ups.
+ *
+ * Hard DSH 0.3.0-alpha.1 contracts enforced here:
+ *  1. Preset rule: `pm` & `leader` -> `"super-agent-pm"` (fallback `"standard"` if unavailable);
+ *     `worker` -> `"standard"`.
+ *  2. Race prevention: pre-mint `session-${randomUUID()}` and `upsertSession` BEFORE `create()`;
+ *     roll back (`status: "closed"`) on failure.
+ *  3. Strict mutual exclusion of `workspaceId` vs `cwd`: probe `workspaceRegistry.resolveByPath(cwd)`
+ *     first; pass `workspaceId` if matched, else `cwd` if directory exists, else neither.
+ *  4. Mandatory `AbortSignal` on every `sessionController.prompt(request, signal)` call (with `.unref?.()`).
+ *  5. Pre-flight `workspaceRegistry.archivedSessionIds` check before every `prompt()` — never fake success.
+ *  6. Wrap all background host calls in `agents.withoutInitiator(...)` and NEVER `await` inside SQLite tx.
+ */
+import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import type { EngineForRuntime } from "../domain/engine.ts";
+import { nowIso } from "../domain/ids.ts";
+import {
+  computeHopFromStats,
+  defaultPresetForProjectRole,
+  MAX_STEERING_HOPS,
+  resolveSteeringRecipients,
+  type ProjectMemberRole,
+} from "../domain/project-governance.ts";
+import type { RoomMessageDeliveryStatus } from "../domain/projects.ts";
+import type { EffectsOutbox } from "./effects-outbox.ts";
+
+export interface DshSessionPromptRequestLike {
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly mode?: "queue" | "steer";
+  readonly content: ReadonlyArray<{ readonly type: "text"; readonly text: string }>;
+}
+
+export interface DshSessionCreateResultLike {
+  readonly sessionId?: string;
+  readonly id?: string;
+  readonly session?: {
+    readonly id?: string;
+    readonly sessionId?: string;
+  };
+}
+
+export interface DshSessionControllerFullLike {
+  list?(
+    filter?: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<{ readonly items?: readonly Record<string, unknown>[] } | readonly Record<string, unknown>[]>;
+  create?(
+    request: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<DshSessionCreateResultLike | string | void>;
+  prompt?(request: DshSessionPromptRequestLike, signal: AbortSignal): Promise<unknown>;
+  rename?(request: { readonly sessionId: string; readonly title: string }, signal?: AbortSignal): Promise<unknown>;
+  resolveAgent?(sessionId: string, signal?: AbortSignal): Promise<unknown>;
+}
+
+export interface DshWorkspaceRegistryFullLike {
+  readonly archivedSessionIds?: readonly string[];
+  resolveByPath?(
+    path: string,
+  ): Promise<{ readonly id?: string } | null | undefined> | { readonly id?: string } | null | undefined;
+  list?(): Promise<readonly Record<string, unknown>[]> | readonly Record<string, unknown>[];
+}
+
+export interface DshAgentPresetsLike {
+  list?():
+    | Promise<ReadonlyArray<string | { readonly id?: string; readonly name?: string }>>
+    | ReadonlyArray<string | { readonly id?: string; readonly name?: string }>;
+  get?(id: string): Promise<unknown> | unknown;
+  has?(id: string): Promise<boolean> | boolean;
+}
+
+export interface DshAgentsInitiatorLike {
+  withoutInitiator?<T>(fn: () => Promise<T>): Promise<T>;
+}
+
+export interface SteeringDispatcherLoggerLike {
+  info?(...args: unknown[]): void;
+  warn?(...args: unknown[]): void;
+  error?(...args: unknown[]): void;
+}
+
+export interface SteeringDispatcherOptions {
+  readonly getSessionController: () => DshSessionControllerFullLike | null;
+  readonly getWorkspaceRegistry?: () => DshWorkspaceRegistryFullLike | null;
+  readonly getAgentPresets?: () => DshAgentPresetsLike | null;
+  readonly getAgents?: () => DshAgentsInitiatorLike | null;
+  readonly engine: EngineForRuntime;
+  readonly outbox?: EffectsOutbox;
+  readonly promptTimeoutMs?: number;
+  readonly logger?: SteeringDispatcherLoggerLike | null;
+}
+
+export interface PromptSessionParams {
+  readonly hostSessionId: string;
+  readonly text: string;
+  readonly mode?: "queue" | "steer";
+  readonly timeoutMs?: number;
+}
+
+export type PromptSessionResult =
+  | {
+      readonly ok: true;
+      readonly status: "delivered";
+      readonly requestId: string;
+      readonly hostSessionId: string;
+    }
+  | {
+      readonly ok: false;
+      readonly status: "failed" | "skipped";
+      readonly code: string;
+      readonly reason: string;
+      readonly requestId?: string;
+      readonly hostSessionId: string;
+    };
+
+export interface SpawnRoleSessionParams {
+  readonly projectId?: string;
+  readonly projectKey?: string;
+  readonly botId: string;
+  readonly role: ProjectMemberRole;
+  readonly streamId?: string | null;
+  readonly membershipId?: string | null;
+  readonly title?: string;
+  readonly cwd?: string | null;
+  readonly presetId?: string | null;
+  readonly initialPrompt?: string | null;
+  readonly actorId?: string;
+  readonly bindToRole?: boolean;
+}
+
+export type SpawnRoleSessionResult =
+  | {
+      readonly ok: true;
+      readonly sessionUid: string;
+      readonly hostSessionId: string;
+      readonly membershipId: string | null;
+      readonly presetId: string;
+      readonly presetFallbackFrom: string | null;
+      readonly title: string;
+      readonly workspaceId: string | null;
+      readonly cwd: string | null;
+      readonly initialPromptDelivery?: PromptSessionResult;
+    }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly message: string;
+    };
+
+export interface TargetDispatchReceipt {
+  readonly membershipId: string;
+  readonly botId: string;
+  readonly botName: string;
+  readonly role: ProjectMemberRole;
+  readonly hostSessionId: string | null;
+  readonly autoSpawned: boolean;
+  readonly status: "delivered" | "failed" | "skipped";
+  readonly code?: string;
+  readonly reason?: string;
+  readonly requestId?: string;
+}
+
+export interface DispatchSteeringResult {
+  readonly messageId: string;
+  readonly status: RoomMessageDeliveryStatus;
+  readonly blockedByHopLimit: boolean;
+  readonly nextHop: number;
+  readonly targets: readonly TargetDispatchReceipt[];
+  readonly reason: string | null;
+}
+
+export interface NotifyEscalatedTicketResult {
+  readonly ok: boolean;
+  readonly status: "delivered" | "failed" | "skipped";
+  readonly code?: string;
+  readonly reason?: string;
+  readonly hostSessionId?: string | null;
+}
+
+const DEFAULT_PROMPT_TIMEOUT_MS = 30_000;
+const MAX_TITLE_UTF8_BYTES = 80;
+
+export function truncateUtf8Bytes(raw: string, maxBytes: number = MAX_TITLE_UTF8_BYTES): string {
+  const clean = raw.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  if (clean.length === 0) return "";
+  if (Buffer.byteLength(clean, "utf8") <= maxBytes) return clean;
+  let out = "";
+  let used = 0;
+  for (const ch of clean) {
+    const chBytes = Buffer.byteLength(ch, "utf8");
+    if (used + chBytes > maxBytes) break;
+    out += ch;
+    used += chBytes;
+  }
+  return out.trim();
+}
+
+function extractCreatedHostSessionId(created: DshSessionCreateResultLike | string | void): string | null {
+  if (typeof created === "string" && created.trim().length > 0) {
+    return created.trim();
+  }
+  if (!created || typeof created !== "object") return null;
+  const candidates = [
+    created.sessionId,
+    created.id,
+    created.session?.sessionId,
+    created.session?.id,
+  ];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim().length > 0) return c.trim();
+  }
+  return null;
+}
+
+function roleLabelZh(role: ProjectMemberRole): string {
+  if (role === "pm") return "项目经理";
+  if (role === "leader") return "工作线负责人";
+  return "执行成员";
+}
+
+export class SteeringDispatcher {
+  private readonly getSessionController: () => DshSessionControllerFullLike | null;
+  private readonly getWorkspaceRegistry: () => DshWorkspaceRegistryFullLike | null;
+  private readonly getAgentPresets: () => DshAgentPresetsLike | null;
+  private readonly getAgents: () => DshAgentsInitiatorLike | null;
+  private readonly engine: EngineForRuntime;
+  private readonly outbox?: EffectsOutbox;
+  private readonly promptTimeoutMs: number;
+  private readonly logger: SteeringDispatcherLoggerLike | null;
+  private readonly activeControllers = new Set<AbortController>();
+  private disposed = false;
+
+  constructor(options: SteeringDispatcherOptions) {
+    this.getSessionController = options.getSessionController;
+    this.getWorkspaceRegistry = options.getWorkspaceRegistry ?? (() => null);
+    this.getAgentPresets = options.getAgentPresets ?? (() => null);
+    this.getAgents = options.getAgents ?? (() => null);
+    this.engine = options.engine;
+    this.outbox = options.outbox;
+    this.promptTimeoutMs =
+      typeof options.promptTimeoutMs === "number"
+      && Number.isFinite(options.promptTimeoutMs)
+      && options.promptTimeoutMs > 0
+        ? options.promptTimeoutMs
+        : DEFAULT_PROMPT_TIMEOUT_MS;
+    this.logger = options.logger ?? null;
+  }
+
+  private warn(msg: string): void {
+    try {
+      this.logger?.warn?.(`[dsh-superfish:steering-dispatcher] ${msg}`);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private async runWithoutInitiator<T>(fn: () => Promise<T>): Promise<T> {
+    const agents = this.getAgents();
+    if (agents && typeof agents.withoutInitiator === "function") {
+      return await agents.withoutInitiator(fn);
+    }
+    return await fn();
+  }
+
+  private createTimedController(timeoutMs: number): {
+    readonly controller: AbortController;
+    readonly cleanup: () => void;
+  } {
+    const controller = new AbortController();
+    this.activeControllers.add(controller);
+    const timer = setTimeout(() => {
+      try {
+        controller.abort(new Error(`SuperFish prompt timed out after ${timeoutMs}ms`));
+      } catch {
+        /* ignore */
+      }
+    }, timeoutMs);
+    (timer as { unref?: () => void }).unref?.();
+    return {
+      controller,
+      cleanup: () => {
+        clearTimeout(timer);
+        this.activeControllers.delete(controller);
+      },
+    };
+  }
+
+  isSessionArchived(hostSessionId: string): boolean {
+    if (!hostSessionId) return false;
+    try {
+      const wsReg = this.getWorkspaceRegistry();
+      if (!wsReg || !Array.isArray(wsReg.archivedSessionIds)) return false;
+      return wsReg.archivedSessionIds.includes(hostSessionId);
+    } catch {
+      return false;
+    }
+  }
+
+  private async resolveAvailablePreset(
+    role: ProjectMemberRole,
+    explicitPresetId?: string | null,
+  ): Promise<{ readonly presetId: string; readonly presetFallbackFrom: string | null }> {
+    const requested =
+      typeof explicitPresetId === "string" && explicitPresetId.trim().length > 0
+        ? explicitPresetId.trim()
+        : defaultPresetForProjectRole(role);
+
+    if (requested === "standard") {
+      return { presetId: "standard", presetFallbackFrom: null };
+    }
+
+    const presets = this.getAgentPresets();
+    if (!presets) {
+      return { presetId: requested, presetFallbackFrom: null };
+    }
+
+    try {
+      if (typeof presets.has === "function") {
+        const exists = await presets.has(requested);
+        if (exists) return { presetId: requested, presetFallbackFrom: null };
+        return { presetId: "standard", presetFallbackFrom: requested };
+      }
+      if (typeof presets.get === "function") {
+        const found = await presets.get(requested);
+        if (found) return { presetId: requested, presetFallbackFrom: null };
+        return { presetId: "standard", presetFallbackFrom: requested };
+      }
+      if (typeof presets.list === "function") {
+        const items = await presets.list();
+        const found = Array.isArray(items)
+          && items.some((entry) => {
+            if (typeof entry === "string") return entry.trim() === requested;
+            if (entry && typeof entry === "object") {
+              return entry.id === requested || entry.name === requested;
+            }
+            return false;
+          });
+        if (found) return { presetId: requested, presetFallbackFrom: null };
+        return { presetId: "standard", presetFallbackFrom: requested };
+      }
+    } catch {
+      return { presetId: "standard", presetFallbackFrom: requested };
+    }
+
+    return { presetId: requested, presetFallbackFrom: null };
+  }
+
+  async promptSession(params: PromptSessionParams): Promise<PromptSessionResult> {
+    const hostSessionId = typeof params.hostSessionId === "string" ? params.hostSessionId.trim() : "";
+    const text = typeof params.text === "string" ? params.text.trim() : "";
+    if (!hostSessionId) {
+      return {
+        ok: false,
+        status: "failed",
+        code: "INVALID_SESSION_ID",
+        reason: "缺少目标宿主会话 ID",
+        hostSessionId: "",
+      };
+    }
+    if (!text) {
+      return {
+        ok: false,
+        status: "failed",
+        code: "EMPTY_PROMPT",
+        reason: "投递消息正文不能为空",
+        hostSessionId,
+      };
+    }
+    if (this.disposed) {
+      return {
+        ok: false,
+        status: "skipped",
+        code: "DISPATCHER_DISPOSED",
+        reason: "调度器已释放，停止投递",
+        hostSessionId,
+      };
+    }
+
+    // Hard DSH 0.3.0-alpha.1 pre-check: archived sessions silently block after cold restore!
+    if (this.isSessionArchived(hostSessionId)) {
+      return {
+        ok: false,
+        status: "failed",
+        code: "SESSION_ARCHIVED",
+        reason: "目标会话已归档，无法投递消息",
+        hostSessionId,
+      };
+    }
+
+    const controller = this.getSessionController();
+    if (!controller || typeof controller.prompt !== "function") {
+      return {
+        ok: false,
+        status: "skipped",
+        code: "SESSION_CONTROLLER_UNAVAILABLE",
+        reason: "宿主未提供 sessionController.prompt，暂无法自动投递消息",
+        hostSessionId,
+      };
+    }
+
+    const timeoutMs =
+      typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
+        ? params.timeoutMs
+        : this.promptTimeoutMs;
+    const requestId = `sf-${randomUUID()}`;
+    const timed = this.createTimedController(timeoutMs);
+
+    try {
+      await this.runWithoutInitiator(async () => {
+        await controller.prompt!(
+          {
+            requestId,
+            sessionId: hostSessionId,
+            mode: params.mode ?? "queue",
+            content: [{ type: "text", text }],
+          },
+          timed.controller.signal,
+        );
+      });
+      return {
+        ok: true,
+        status: "delivered",
+        requestId,
+        hostSessionId,
+      };
+    } catch (err) {
+      const aborted = timed.controller.signal.aborted;
+      const reason = err instanceof Error ? err.message : String(err);
+      this.warn(`promptSession(${hostSessionId}) failed: ${reason}`);
+      return {
+        ok: false,
+        status: "failed",
+        code: aborted ? "PROMPT_TIMEOUT" : "PROMPT_FAILED",
+        reason,
+        requestId,
+        hostSessionId,
+      };
+    } finally {
+      timed.cleanup();
+    }
+  }
+
+  async spawnRoleSession(params: SpawnRoleSessionParams): Promise<SpawnRoleSessionResult> {
+    if (this.disposed) {
+      return { ok: false, code: "DISPATCHER_DISPOSED", message: "调度器已释放，无法创建会话" };
+    }
+    const sessionController = this.getSessionController();
+    if (!sessionController || typeof sessionController.create !== "function") {
+      return {
+        ok: false,
+        code: "SESSION_CONTROLLER_UNAVAILABLE",
+        message: "宿主未提供 sessionController.create，无法拉起原生 DSH 会话",
+      };
+    }
+
+    const projectLookup = (params.projectKey ?? params.projectId ?? "").trim();
+    if (!projectLookup) {
+      return { ok: false, code: "INVALID_PROJECT_KEY", message: "缺少项目标识" };
+    }
+    const projRes = this.engine.getProjectDetail(projectLookup);
+    if (!projRes.ok) {
+      return { ok: false, code: projRes.code, message: projRes.message };
+    }
+    const detail = projRes.data;
+    const canonicalProjectId = detail.project.projectId;
+    const normalizedStreamId = params.role === "pm" ? null : (params.streamId?.trim() || null);
+    const streamObj = normalizedStreamId
+      ? detail.streams.find((s) => s.streamId === normalizedStreamId) ?? null
+      : null;
+
+    // Resolve preset with hard role rule (`pm`/`leader` -> `super-agent-pm`, `worker` -> `standard`)
+    const { presetId, presetFallbackFrom } = await this.resolveAvailablePreset(params.role, params.presetId);
+
+    // Choose safe title (UTF-8 <= 80 bytes)
+    const defaultTitle = streamObj
+      ? `${detail.project.name} · ${streamObj.name} ${roleLabelZh(params.role)}`
+      : `${detail.project.name} · ${roleLabelZh(params.role)}`;
+    const safeTitle = truncateUtf8Bytes(params.title?.trim() || defaultTitle, MAX_TITLE_UTF8_BYTES) || "SuperFish 会话";
+
+    // Select candidate cwd (explicit -> stream root -> first project root -> legacy rootPath)
+    const explicitCwd =
+      typeof params.cwd === "string" && params.cwd.trim().length > 0 ? params.cwd.trim() : null;
+    const streamRootPath = normalizedStreamId
+      ? (detail.roots.find((r) => r.streamId === normalizedStreamId)?.path ?? null)
+      : null;
+    const firstRootPath = detail.roots.length > 0 ? detail.roots[0]!.path : null;
+    const candidateCwd: string | null =
+      explicitCwd ?? streamRootPath ?? firstRootPath ?? detail.project.rootPath ?? null;
+
+    // Strictly mutually exclusive `workspaceId` vs `cwd`
+    let resolvedWorkspaceId: string | null = null;
+    let resolvedCwdForCreate: string | null = null;
+    if (candidateCwd) {
+      const wsReg = this.getWorkspaceRegistry();
+      let resolveByPathThrew = false;
+      if (wsReg && typeof wsReg.resolveByPath === "function") {
+        try {
+          const ws = await this.runWithoutInitiator(async () => await wsReg.resolveByPath!(candidateCwd));
+          if (ws && typeof ws === "object" && typeof ws.id === "string" && ws.id.trim().length > 0) {
+            resolvedWorkspaceId = ws.id.trim();
+          }
+        } catch {
+          resolveByPathThrew = true;
+        }
+      }
+      if (!resolvedWorkspaceId && !resolveByPathThrew && existsSync(candidateCwd)) {
+        resolvedCwdForCreate = candidateCwd;
+      }
+    }
+
+    // Pre-mint hostSessionId & pre-upsert BEFORE `create()` to eliminate SessionRuntime 150ms race!
+    const preMintedHostSessionId = `session-${randomUUID()}`;
+    const preUpsert = this.engine.upsertSession({
+      host: "dsh",
+      sessionId: preMintedHostSessionId,
+      botId: params.botId,
+      projectId: canonicalProjectId,
+      streamId: normalizedStreamId,
+      title: safeTitle,
+      cwd: candidateCwd,
+      status: "active",
+      skipAutoMatch: true,
+    });
+    if (!preUpsert.ok) {
+      return { ok: false, code: preUpsert.code, message: preUpsert.message };
+    }
+
+    const createReq: Record<string, unknown> = {
+      sessionId: preMintedHostSessionId,
+      agentPreset: presetId,
+    };
+    if (resolvedWorkspaceId) {
+      createReq.workspaceId = resolvedWorkspaceId;
+    } else if (resolvedCwdForCreate) {
+      createReq.cwd = resolvedCwdForCreate;
+    }
+
+    const timed = this.createTimedController(this.promptTimeoutMs);
+    let createdRaw: DshSessionCreateResultLike | string | void;
+    try {
+      createdRaw = await this.runWithoutInitiator(async () => {
+        return await sessionController.create!(createReq, timed.controller.signal);
+      });
+    } catch (err) {
+      // Roll back pre-reserved session row (never bind to membership!)
+      this.engine.upsertSession({
+        host: "dsh",
+        sessionId: preMintedHostSessionId,
+        botId: params.botId,
+        projectId: null,
+        streamId: null,
+        status: "closed",
+        closeReason: "spawn_create_failed",
+        skipAutoMatch: true,
+      });
+      const message = err instanceof Error ? err.message : String(err);
+      this.warn(`spawnRoleSession create() failed: ${message}`);
+      return { ok: false, code: "SESSION_CREATE_FAILED", message };
+    } finally {
+      timed.cleanup();
+    }
+
+    const hostSessionId = extractCreatedHostSessionId(createdRaw) ?? preMintedHostSessionId;
+    let finalSessionUid = preUpsert.data.sessionUid;
+    if (hostSessionId !== preMintedHostSessionId) {
+      // Remap if host assigned a different ID
+      this.engine.upsertSession({
+        host: "dsh",
+        sessionId: preMintedHostSessionId,
+        botId: params.botId,
+        projectId: null,
+        streamId: null,
+        status: "closed",
+        closeReason: "spawn_id_remapped",
+        skipAutoMatch: true,
+      });
+      const actualUpsert = this.engine.upsertSession({
+        host: "dsh",
+        sessionId: hostSessionId,
+        botId: params.botId,
+        projectId: canonicalProjectId,
+        streamId: normalizedStreamId,
+        title: safeTitle,
+        cwd: candidateCwd,
+        status: "active",
+        skipAutoMatch: true,
+      });
+      if (!actualUpsert.ok) {
+        return { ok: false, code: actualUpsert.code, message: actualUpsert.message };
+      }
+      finalSessionUid = actualUpsert.data.sessionUid;
+    }
+
+    // Pin user title safely (UTF-8 <= 80 bytes)
+    if (typeof sessionController.rename === "function") {
+      try {
+        await this.runWithoutInitiator(async () => {
+          await sessionController.rename!({ sessionId: hostSessionId, title: safeTitle });
+        });
+      } catch (err) {
+        this.warn(`rename(${hostSessionId}) ignored error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
+    // Bind session to membership
+    let boundMembershipId: string | null = params.membershipId?.trim() || null;
+    if (boundMembershipId) {
+      const bindRes = this.engine.bindMembershipSession(
+        boundMembershipId,
+        finalSessionUid,
+        params.actorId ?? "steering-dispatcher",
+      );
+      if (!bindRes.ok) {
+        this.warn(`bindMembershipSession(${boundMembershipId}) failed: ${bindRes.code} ${bindRes.message}`);
+        return {
+          ok: false,
+          code: bindRes.code,
+          message: bindRes.message,
+        };
+      }
+      if (this.outbox && bindRes.effects.length > 0) {
+        await this.outbox.flush(bindRes.effects);
+      }
+    } else if (params.bindToRole !== false) {
+      const assignRes = this.engine.assignProjectRole({
+        projectKey: canonicalProjectId,
+        botId: params.botId,
+        role: params.role,
+        streamId: normalizedStreamId,
+        sessionUid: finalSessionUid,
+        presetId,
+        title: safeTitle,
+        assignedBy: params.actorId ?? "steering-dispatcher",
+      });
+      if (assignRes.ok) {
+        boundMembershipId = assignRes.data.membershipId;
+        if (this.outbox && assignRes.effects.length > 0) {
+          await this.outbox.flush(assignRes.effects);
+        }
+      }
+    }
+
+    // Deliver optional initial prompt
+    let initialPromptDelivery: PromptSessionResult | undefined;
+    if (typeof params.initialPrompt === "string" && params.initialPrompt.trim().length > 0) {
+      initialPromptDelivery = await this.promptSession({
+        hostSessionId,
+        text: params.initialPrompt.trim(),
+        mode: "queue",
+      });
+    }
+
+    return {
+      ok: true,
+      sessionUid: finalSessionUid,
+      hostSessionId,
+      membershipId: boundMembershipId,
+      presetId,
+      presetFallbackFrom,
+      title: safeTitle,
+      workspaceId: resolvedWorkspaceId,
+      cwd: resolvedCwdForCreate,
+      ...(initialPromptDelivery ? { initialPromptDelivery } : {}),
+    };
+  }
+
+  async dispatchSteeringMessage(params: {
+    readonly roomId: string;
+    readonly messageId: string;
+    readonly projectId: string | null;
+  }): Promise<DispatchSteeringResult> {
+    if (this.disposed) {
+      return {
+        messageId: params.messageId,
+        status: "skipped",
+        blockedByHopLimit: false,
+        nextHop: 0,
+        targets: [],
+        reason: "dispatcher_disposed",
+      };
+    }
+
+    const msgRes = this.engine.getRoomMessage(params.messageId);
+    if (!msgRes.ok || !msgRes.data) {
+      return {
+        messageId: params.messageId,
+        status: "skipped",
+        blockedByHopLimit: false,
+        nextHop: 0,
+        targets: [],
+        reason: "message_not_found",
+      };
+    }
+    const msg = msgRes.data;
+
+    let projectId = params.projectId;
+    if (!projectId) {
+      const roomRes = this.engine.getRoomById(msg.roomId);
+      projectId = roomRes.ok && roomRes.data ? roomRes.data.projectId : null;
+    }
+    if (!projectId) {
+      return {
+        messageId: msg.messageId,
+        status: "recorded",
+        blockedByHopLimit: false,
+        nextHop: msg.hopCount,
+        targets: [],
+        reason: "room_not_bound_to_project",
+      };
+    }
+
+    const projRes = this.engine.getProjectDetail(projectId);
+    if (!projRes.ok) {
+      return {
+        messageId: msg.messageId,
+        status: "failed",
+        blockedByHopLimit: false,
+        nextHop: msg.hopCount,
+        targets: [],
+        reason: projRes.message,
+      };
+    }
+    const detail = projRes.data;
+    const memRes = this.engine.listProjectMemberships(detail.project.projectId);
+    const memberships = memRes.ok ? memRes.data : (detail.memberships ?? []);
+
+    const rawSenderOrigin =
+      msg.deliveryDetail && typeof msg.deliveryDetail.senderOrigin === "string"
+        ? msg.deliveryDetail.senderOrigin.trim().toLowerCase()
+        : undefined;
+    const senderKind: "human" | "bot" | "system" =
+      rawSenderOrigin === "system"
+        ? "system"
+        : rawSenderOrigin === "bot" || msg.botId || msg.sessionUid || msg.hopCount > 0
+          ? "bot"
+          : rawSenderOrigin === "human_owner"
+            ? "human"
+            : msg.actor.trim() === "owner" || /^human:/i.test(msg.actor.trim())
+              ? "human"
+              : "system";
+
+    // Secondary defense-in-depth full-room SQL hop recomputation (ZERO LIMIT 50 window!)
+    let effectiveHop = msg.hopCount;
+    if (senderKind !== "human") {
+      const statsRes = this.engine.getRoomSteeringHopStats(msg.roomId, msg.threadId, msg.messageId);
+      if (statsRes.ok) {
+        const hopCheck = computeHopFromStats(statsRes.data, msg.hopCount, MAX_STEERING_HOPS);
+        effectiveHop = Math.max(msg.hopCount, hopCheck.effectiveHop);
+      }
+    }
+
+    const resolution = resolveSteeringRecipients({
+      senderKind,
+      senderBotId: msg.botId,
+      senderSessionUid: msg.sessionUid,
+      explicitMentions: msg.mentions,
+      body: msg.body,
+      hopCount: effectiveHop,
+      memberships,
+      streams: detail.streams,
+      maxHops: MAX_STEERING_HOPS,
+    });
+
+    const effectiveThreadId = msg.threadId || msg.messageId;
+
+    // Hard hop circuit-breaker
+    if (resolution.blockedByHopLimit) {
+      this.engine.updateRoomMessageDelivery(msg.messageId, "skipped", {
+        reason: resolution.reason,
+        blockedByHopLimit: true,
+        hopCount: effectiveHop,
+        nextHop: resolution.nextHop,
+        threadId: effectiveThreadId,
+        targets: [],
+        dispatchedAt: nowIso(),
+      });
+      return {
+        messageId: msg.messageId,
+        status: "skipped",
+        blockedByHopLimit: true,
+        nextHop: resolution.nextHop,
+        targets: [],
+        reason: resolution.reason,
+      };
+    }
+
+    if (resolution.targets.length === 0) {
+      const emptyStatus: RoomMessageDeliveryStatus =
+        resolution.mentions.includes("none") || senderKind !== "human" ? "recorded" : "skipped";
+      this.engine.updateRoomMessageDelivery(msg.messageId, emptyStatus, {
+        reason: resolution.reason,
+        blockedByHopLimit: false,
+        hopCount: effectiveHop,
+        nextHop: resolution.nextHop,
+        threadId: effectiveThreadId,
+        targets: [],
+        dispatchedAt: nowIso(),
+      });
+      return {
+        messageId: msg.messageId,
+        status: emptyStatus,
+        blockedByHopLimit: false,
+        nextHop: resolution.nextHop,
+        targets: [],
+        reason: resolution.reason,
+      };
+    }
+
+    const promptText = [
+      `[SuperFish 项目推进小组消息]`,
+      `项目：${detail.project.name}（${detail.project.key}）`,
+      `推进小组房间：${msg.roomId}｜讨论串 threadId：${effectiveThreadId}｜当前跳数：${effectiveHop}/${MAX_STEERING_HOPS}`,
+      `发送人：${msg.actor}（${msg.kind}）`,
+      `正文：`,
+      msg.body,
+      ``,
+      `操作指引：如需回复，请调用 superfish_post_steering 并携带相同的 threadId="${effectiveThreadId}"；仅在确需下游岗位介入时使用 @ 点名，切勿无故循环点名。`,
+    ].join("\n");
+
+    const sessionController = this.getSessionController();
+    const receipts: TargetDispatchReceipt[] = [];
+
+    for (const target of resolution.targets) {
+      let hostSessionId = target.hostSessionId;
+      let autoSpawned = false;
+
+      if (!hostSessionId) {
+        if (sessionController && typeof sessionController.create === "function") {
+          const roleTitle =
+            target.role === "pm"
+              ? `${detail.project.name} · 项目经理 · ${target.botName}`
+              : target.streamName
+                ? `${detail.project.name} · ${target.streamName}负责人 · ${target.botName}`
+                : `${detail.project.name} · ${roleLabelZh(target.role)} · ${target.botName}`;
+          const spawned = await this.spawnRoleSession({
+            projectId: detail.project.projectId,
+            botId: target.botId,
+            role: target.role,
+            streamId: target.streamId,
+            membershipId: target.membershipId,
+            presetId: target.presetId,
+            title: roleTitle,
+            actorId: "steering-dispatcher",
+          });
+          if (!spawned.ok) {
+            receipts.push({
+              membershipId: target.membershipId,
+              botId: target.botId,
+              botName: target.botName,
+              role: target.role,
+              hostSessionId: null,
+              autoSpawned: false,
+              status: "failed",
+              code: spawned.code,
+              reason: spawned.message,
+            });
+            continue;
+          }
+          hostSessionId = spawned.hostSessionId;
+          autoSpawned = true;
+        } else {
+          receipts.push({
+            membershipId: target.membershipId,
+            botId: target.botId,
+            botName: target.botName,
+            role: target.role,
+            hostSessionId: null,
+            autoSpawned: false,
+            status: "skipped",
+            code: "NO_HOST_SESSION",
+            reason: "no_host_session_and_no_controller",
+          });
+          continue;
+        }
+      }
+
+      const delivered = await this.promptSession({
+        hostSessionId,
+        text: promptText,
+        mode: "queue",
+      });
+      receipts.push({
+        membershipId: target.membershipId,
+        botId: target.botId,
+        botName: target.botName,
+        role: target.role,
+        hostSessionId,
+        autoSpawned,
+        status: delivered.status,
+        ...(delivered.ok ? { requestId: delivered.requestId } : { code: delivered.code, reason: delivered.reason }),
+      });
+    }
+
+    const deliveredCount = receipts.filter((r) => r.status === "delivered").length;
+    const failedCount = receipts.filter((r) => r.status === "failed").length;
+    let finalStatus: RoomMessageDeliveryStatus;
+    if (deliveredCount === receipts.length) {
+      finalStatus = "delivered";
+    } else if (deliveredCount > 0) {
+      finalStatus = "partial";
+    } else if (failedCount > 0) {
+      finalStatus = "failed";
+    } else {
+      finalStatus = "skipped";
+    }
+
+    this.engine.updateRoomMessageDelivery(msg.messageId, finalStatus, {
+      targets: receipts,
+      nextHop: resolution.nextHop,
+      hopCount: effectiveHop,
+      threadId: effectiveThreadId,
+      blockedByHopLimit: false,
+      dispatchedAt: nowIso(),
+    });
+
+    return {
+      messageId: msg.messageId,
+      status: finalStatus,
+      blockedByHopLimit: false,
+      nextHop: resolution.nextHop,
+      targets: receipts,
+      reason: finalStatus === "delivered" ? null : receipts.map((r) => r.reason).filter(Boolean).join("；") || null,
+    };
+  }
+
+  async notifyEscalatedTicket(params: {
+    readonly ticketId: string;
+    readonly projectId: string | null;
+    readonly target: "pm" | "human";
+  }): Promise<NotifyEscalatedTicketResult> {
+    if (this.disposed) {
+      return { ok: false, status: "skipped", code: "DISPATCHER_DISPOSED", reason: "调度器已释放" };
+    }
+    if (params.target !== "pm") {
+      return { ok: true, status: "skipped", reason: "target_is_human" };
+    }
+    if (!params.projectId) {
+      return { ok: false, status: "skipped", code: "MISSING_PROJECT", reason: "工单未关联项目" };
+    }
+
+    const ticketRes = this.engine.getQuestionTicket(params.ticketId);
+    if (!ticketRes.ok) {
+      return { ok: false, status: "failed", code: ticketRes.code, reason: ticketRes.message };
+    }
+    const ticket = ticketRes.data;
+
+    const projRes = this.engine.getProjectDetail(params.projectId);
+    if (!projRes.ok) {
+      return { ok: false, status: "failed", code: projRes.code, reason: projRes.message };
+    }
+    const detail = projRes.data;
+    const memRes = this.engine.listProjectMemberships(detail.project.projectId);
+    const memberships = memRes.ok ? memRes.data : (detail.memberships ?? []);
+    const pmMember = memberships.find((m) => m.role === "pm" && m.status === "active") ?? null;
+
+    if (!pmMember) {
+      return { ok: false, status: "skipped", code: "NO_ACTIVE_PM", reason: "项目尚未指派活跃项目经理（PM）" };
+    }
+
+    const questionLines = ticket.questions.map((q) => `- [${q.id}] ${q.question}`).join("\n");
+    const promptText = [
+      `[SuperFish 升级工单 · 待项目经理（PM）处理]`,
+      `项目：${detail.project.name}（${detail.project.key}）｜工单号：${ticket.ticketId}`,
+      ...(ticket.streamName ? [`来源工作线：${ticket.streamName}`] : []),
+      ...(ticket.sourceBotName ? [`提问成员：${ticket.sourceBotName}`] : []),
+      `待决问题：`,
+      questionLines,
+      ...(ticket.leaderContext ? [`负责人背景说明：${ticket.leaderContext}`] : []),
+      ...(ticket.recommendation ? [`负责人建议方案：${ticket.recommendation}`] : []),
+      ``,
+      `操作指引：若您可直接裁决，请调用 superfish_answer_question(ticketId="${ticket.ticketId}", ...)；若涉及项目总目标或需人类所有者最终拍板，请调用 superfish_escalate_question(ticketId="${ticket.ticketId}", target="human", ...)。`,
+    ].join("\n");
+
+    let hostSessionId = pmMember.hostSessionId;
+    if (!hostSessionId) {
+      const controller = this.getSessionController();
+      if (controller && typeof controller.create === "function") {
+        const spawned = await this.spawnRoleSession({
+          projectId: detail.project.projectId,
+          botId: pmMember.botId,
+          role: "pm",
+          membershipId: pmMember.membershipId,
+          presetId: pmMember.presetId,
+          title: `${detail.project.name} · 项目经理 · ${pmMember.botName}`,
+          actorId: "steering-dispatcher",
+        });
+        if (!spawned.ok) {
+          return { ok: false, status: "failed", code: spawned.code, reason: spawned.message, hostSessionId: null };
+        }
+        hostSessionId = spawned.hostSessionId;
+      } else {
+        return {
+          ok: false,
+          status: "skipped",
+          code: "PM_NO_SESSION",
+          reason: "PM 岗位尚未绑定会话且宿主无 sessionController",
+          hostSessionId: null,
+        };
+      }
+    }
+
+    const delivered = await this.promptSession({
+      hostSessionId,
+      text: promptText,
+      mode: "queue",
+    });
+    return {
+      ok: delivered.ok,
+      status: delivered.status,
+      ...(delivered.ok ? {} : { code: delivered.code, reason: delivered.reason }),
+      hostSessionId,
+    };
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const ctrl of [...this.activeControllers]) {
+      try {
+        ctrl.abort(new Error("SteeringDispatcher disposed"));
+      } catch {
+        /* ignore */
+      }
+    }
+    this.activeControllers.clear();
+  }
+}

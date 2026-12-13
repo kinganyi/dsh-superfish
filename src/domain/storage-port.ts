@@ -30,6 +30,7 @@ import type {
   QuestionItemSpec,
   QuestionTicketStatus,
   QuestionTicketView,
+  RoomMessageDeliveryStatus,
   RoomMessageView,
   RoomView,
   SessionView,
@@ -37,6 +38,13 @@ import type {
   TimelineLinkView,
   UpdateProjectInput,
 } from "./projects.ts";
+import type {
+  GoalProposalStatus,
+  GoalProposalView,
+  ProjectMemberRole,
+  ProjectMembershipView,
+  RoomSteeringHopStats,
+} from "./project-governance.ts";
 
 export type { DeleteProjectImpact, DeleteProjectResult, UpdateProjectInput };
 import type {
@@ -123,6 +131,7 @@ export interface UpsertSessionInput {
   readonly title?: string | null;
   readonly status?: "opening" | "active" | "idle" | "closed" | "lost";
   readonly closeReason?: string | null;
+  readonly skipAutoMatch?: boolean;
 }
 
 export interface PostRoomMessageInput {
@@ -133,6 +142,33 @@ export interface PostRoomMessageInput {
   readonly kind?: "broadcast" | "handoff" | "status" | "decision";
   readonly body: string;
   readonly refs?: readonly string[];
+  readonly threadId?: string | null;
+  readonly hopCount?: number;
+  readonly mentions?: readonly string[];
+  readonly deliveryStatus?: RoomMessageDeliveryStatus;
+  readonly deliveryDetail?: Record<string, unknown>;
+  readonly dispatch?: boolean;
+}
+
+export interface AssignProjectRoleInput {
+  readonly projectKey: string;
+  readonly botId: string;
+  readonly role: ProjectMemberRole;
+  readonly streamId?: string | null;
+  readonly sessionUid?: string | null;
+  readonly presetId?: string | null;
+  readonly title?: string;
+  readonly assignedBy: string;
+}
+
+export interface CreateGoalProposalInput {
+  readonly projectKey: string;
+  readonly title: string;
+  readonly proposedContent: string;
+  readonly rationale?: string;
+  readonly sourceMessageId?: string | null;
+  readonly proposedByKind?: "bot" | "human" | "panel";
+  readonly proposedById: string;
 }
 
 export interface StoragePort {
@@ -264,9 +300,46 @@ export interface StoragePort {
   listPresence(projectId?: string | null): readonly PresenceView[];
 
   createRoom(projectId: string | null, name: string, topic: string, createdBy: string): RoomView;
+  getRoomById(roomId: string): RoomView | null;
   listRooms(projectId?: string | null): readonly RoomView[];
   postRoomMessage(input: PostRoomMessageInput): RoomMessageView | null;
-  listRoomMessages(roomId: string, limit?: number): readonly RoomMessageView[];
+  listRoomMessages(
+    roomId: string,
+    limit?: number,
+    options?: { readonly threadId?: string | null },
+  ): readonly RoomMessageView[];
+  getRoomSteeringHopStats(
+    roomId: string,
+    threadId?: string | null,
+    beforeMessageId?: string | null,
+  ): RoomSteeringHopStats;
+  getRoomMessage(messageId: string): RoomMessageView | null;
+  updateRoomMessageDelivery(
+    messageId: string,
+    deliveryStatus: RoomMessageDeliveryStatus,
+    deliveryDetail: Record<string, unknown>,
+  ): RoomMessageView | null;
+
+  // ── M1 Governance: Project Role Memberships & Human-Gated Goal Proposals ──
+  listProjectMemberships(
+    projectKeyOrId: string,
+    options?: { readonly includeInactive?: boolean },
+  ): readonly ProjectMembershipView[];
+  getProjectMembership(membershipId: string): ProjectMembershipView | null;
+  findMembershipsBySessionUid(sessionUid: string): readonly ProjectMembershipView[];
+  assignProjectRole(params: AssignProjectRoleInput): ProjectMembershipView | null;
+  bindMembershipSession(membershipId: string, sessionUid: string | null): ProjectMembershipView | null;
+  removeProjectMembership(projectKeyOrId: string, membershipId: string): boolean;
+
+  listGoalProposals(projectKeyOrId: string, status?: GoalProposalStatus): readonly GoalProposalView[];
+  getGoalProposal(proposalId: string): GoalProposalView | null;
+  createGoalProposal(params: CreateGoalProposalInput): GoalProposalView | null;
+  settleGoalProposal(
+    proposalId: string,
+    decision: "approved" | "rejected",
+    actorId: string,
+    note?: string,
+  ): { readonly proposal: GoalProposalView; readonly appliedDoc: DocRecordView | null } | null;
 
   // ── M2: BOT x Function Binary Ontology, Writers, Cases & Skills ─────────
   listBots(): readonly BotDetailView[];

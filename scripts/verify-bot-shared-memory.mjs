@@ -406,13 +406,14 @@ await test("5 & 6. Cross-BOT spoof write rejected by DB CHECK & unresolved scope
 
 // ── Criteria 7, 8 & 9: systemPrompt.context modes & fail-safe degradation ────
 await test("7, 8 & 9. sharedMemoryInjection 'off' (0 reg), 'bot-only' (1 reg, order=520, no project leak) & error fallback", async () => {
-  // Criterion 8: default & explicit 'off' -> 0 registrations
+  // Criterion 8: default & explicit 'off' -> 0 `superfish:bot-shared` registrations (project-role order=530 is independent)
   {
     const dir = makeTempDir("cfg-off");
     const fake1 = createFakeHostCtx();
     const hDefault = applyForTest(fake1.ctx, { dataDir: dir });
     try {
-      assert.equal(fake1.registeredPrompts.length, 0, "Default config must perform 0 systemPrompt registrations");
+      const sharedRegs = fake1.registeredPrompts.filter((p) => p.name === SHARED_MEMORY_CONTEXT_NAME);
+      assert.equal(sharedRegs.length, 0, "Default config must perform 0 superfish:bot-shared registrations");
     } finally {
       hDefault.dispose();
     }
@@ -420,7 +421,8 @@ await test("7, 8 & 9. sharedMemoryInjection 'off' (0 reg), 'bot-only' (1 reg, or
     const fake2 = createFakeHostCtx();
     const hOff = applyForTest(fake2.ctx, { dataDir: dir, sharedMemoryInjection: "off" });
     try {
-      assert.equal(fake2.registeredPrompts.length, 0, "sharedMemoryInjection='off' must perform 0 registrations");
+      const sharedRegs = fake2.registeredPrompts.filter((p) => p.name === SHARED_MEMORY_CONTEXT_NAME);
+      assert.equal(sharedRegs.length, 0, "sharedMemoryInjection='off' must perform 0 superfish:bot-shared registrations");
     } finally {
       hOff.dispose();
       safeRm(dir);
@@ -437,8 +439,9 @@ await test("7, 8 & 9. sharedMemoryInjection 'off' (0 reg), 'bot-only' (1 reg, or
       sharedMemoryMaxItems: 5,
     });
     try {
-      assert.equal(fake.registeredPrompts.length, 1, "bot-only must register exactly 1 systemPrompt context");
-      const entry = fake.registeredPrompts[0];
+      const sharedRegs = fake.registeredPrompts.filter((p) => p.name === SHARED_MEMORY_CONTEXT_NAME);
+      assert.equal(sharedRegs.length, 1, "bot-only must register exactly 1 superfish:bot-shared systemPrompt context");
+      const entry = sharedRegs[0];
       assert.equal(entry.name, SHARED_MEMORY_CONTEXT_NAME);
       assert.equal(entry.name, "superfish:bot-shared");
       assert.equal(entry.order, SHARED_MEMORY_CONTEXT_ORDER);

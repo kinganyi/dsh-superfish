@@ -24,6 +24,12 @@ import { AnalysisRunner } from "../app/analysis-runner.ts";
 import { EffectsOutbox } from "../app/effects-outbox.ts";
 import { SessionRuntime } from "../app/session-runtime.ts";
 import {
+  SteeringDispatcher,
+  type DshAgentPresetsLike,
+  type DshSessionControllerFullLike,
+  type DshWorkspaceRegistryFullLike,
+} from "../app/steering-dispatcher.ts";
+import {
   createToolsEngineProxy,
   ENGINE_FOR_TOOLS_METHODS,
   SuperfishEngine,
@@ -36,6 +42,7 @@ import { SqliteStorage } from "../storage/sqlite-storage.ts";
 import { installAgentScopeGuards } from "./agent-scope-guard.ts";
 import { ExternalExecutorRunner } from "./external-executor-runner.ts";
 import { installL1ActionCards } from "./l1-action-cards.ts";
+import { installProjectRoleContext } from "./project-role-context.ts";
 import { installQuestionWaterfall, type QuestionRouterController } from "./question-waterfall.ts";
 import {
   installSharedMemoryContext,
@@ -43,7 +50,7 @@ import {
 } from "./shared-memory-context.ts";
 import { installSuperfishSkillsProvider } from "./skills-provider.ts";
 import { installSteeringTools } from "./steering-tools.ts";
-import { safeService, type HostContextLike } from "./host-ctx.ts";
+import { safeService, type CordisDisposerLike, type HostContextLike } from "./host-ctx.ts";
 import {
   createPanelRequestHandler,
   DEFAULT_PANEL_API_PREFIX,
@@ -99,6 +106,40 @@ export {
   type SharedMemoryInjectionMode,
   type InstallSharedMemoryContextOptions,
 } from "./shared-memory-context.ts";
+export {
+  installProjectRoleContext,
+  PROJECT_ROLE_CONTEXT_NAME,
+  PROJECT_ROLE_CONTEXT_ORDER,
+  type InstallProjectRoleContextOptions,
+} from "./project-role-context.ts";
+export {
+  SteeringDispatcher,
+  truncateUtf8Bytes,
+  type DshSessionControllerFullLike,
+  type DshWorkspaceRegistryFullLike,
+  type DshAgentPresetsLike,
+  type DshAgentsInitiatorLike,
+  type SteeringDispatcherOptions,
+  type SpawnRoleSessionParams,
+  type SpawnRoleSessionResult,
+  type PromptSessionParams,
+  type PromptSessionResult,
+  type DispatchSteeringResult,
+  type NotifyEscalatedTicketResult,
+} from "../app/steering-dispatcher.ts";
+export {
+  MAX_STEERING_HOPS,
+  defaultPresetForProjectRole,
+  isHumanResetMessage,
+  computeEffectiveBotHop,
+  computeHopFromStats,
+  resolveCallerProjectRole,
+  parseSteeringMentions,
+  resolveSteeringRecipients,
+  resolveEscalationChain,
+  assertRoleCanPerformGovernance,
+} from "../domain/project-governance.ts";
+export { buildGovernanceToolDefinitions, type GovernanceToolsDeps } from "./governance-tools.ts";
 export { runBackgroundPreflight, buildHumanStoryCard, distillEditPreference, parseJudgeVerdict } from "../domain/decision-evolution.ts";
 export { AiTaskWorker } from "../app/ai-task-worker.ts";
 export { AnalysisRunner } from "../app/analysis-runner.ts";
@@ -147,6 +188,7 @@ export interface SuperfishRuntimeHandle {
   readonly engine: SuperfishEngine;
   readonly outbox: EffectsOutbox;
   readonly sessionRuntime: SessionRuntime;
+  readonly steeringDispatcher: SteeringDispatcher;
   readonly aiWorker: AiTaskWorker;
   readonly analysisRunner: AnalysisRunner;
   readonly executorRunner: ExternalExecutorRunner;
@@ -288,6 +330,14 @@ export function resolveDefaultDataDir(explicit?: string): string {
   return join(homedir(), ".dsh-data", "superfish");
 }
 
+function disposeCordisHandle(handle: CordisDisposerLike): void {
+  if (typeof handle === "function") {
+    handle();
+  } else if (handle && typeof handle === "object" && typeof handle.dispose === "function") {
+    handle.dispose();
+  }
+}
+
 function mountOptionalService(
   ctx: HostContextLike,
   serviceName: string,
@@ -295,7 +345,7 @@ function mountOptionalService(
   isDisposed: () => boolean,
 ): () => void {
   let activeCleanup: (() => void) | null = null;
-  let injectCleanup: (() => void) | null = null;
+  let injectHandle: CordisDisposerLike = undefined;
 
   const runCleanup = (): void => {
     if (activeCleanup) {
@@ -310,28 +360,30 @@ function mountOptionalService(
   };
 
   if (typeof ctx.inject === "function") {
-    const off = ctx.inject([serviceName], (subCtx: HostContextLike) => {
+    injectHandle = ctx.inject([serviceName], (subCtx: HostContextLike) => {
       if (isDisposed()) return;
       runCleanup();
       activeCleanup = mount(subCtx);
+      if (typeof subCtx.effect === "function") {
+        subCtx.effect(() => () => {
+          runCleanup();
+        });
+      }
       return () => {
         runCleanup();
       };
     });
-    if (typeof off === "function") {
-      injectCleanup = off;
-    }
   } else if (safeService(ctx, serviceName) !== null) {
     activeCleanup = mount(ctx);
   }
 
   return () => {
     runCleanup();
-    if (injectCleanup) {
-      const fn = injectCleanup;
-      injectCleanup = null;
+    if (injectHandle) {
+      const h = injectHandle;
+      injectHandle = undefined;
       try {
-        fn();
+        disposeCordisHandle(h);
       } catch {
         /* ignore */
       }
@@ -433,13 +485,40 @@ function bootRuntime(
   analysisRunner.reapStaleRunningBatches();
 
   const executorRunner = new ExternalExecutorRunner(panelEngine);
-  let liveSessionController: DshSessionControllerLike | null = safeService<DshSessionControllerLike>(ctx, "sessionController");
-  let liveWorkspaceRegistry: DshWorkspaceRegistryLike | null = safeService<DshWorkspaceRegistryLike>(ctx, "workspaceRegistry");
+  let liveSessionController: DshSessionControllerFullLike | null = safeService<DshSessionControllerFullLike>(
+    ctx,
+    "sessionController",
+  );
+  let liveWorkspaceRegistry: DshWorkspaceRegistryFullLike | null = safeService<DshWorkspaceRegistryFullLike>(
+    ctx,
+    "workspaceRegistry",
+  );
+  let liveAgentPresets: DshAgentPresetsLike | null = safeService<DshAgentPresetsLike>(ctx, "agentPresets");
+
+  const getSessionController = (): DshSessionControllerFullLike | null =>
+    liveSessionController ?? safeService<DshSessionControllerFullLike>(ctx, "sessionController");
+  const getWorkspaceRegistry = (): DshWorkspaceRegistryFullLike | null =>
+    liveWorkspaceRegistry ?? safeService<DshWorkspaceRegistryFullLike>(ctx, "workspaceRegistry");
+  const getAgentPresets = (): DshAgentPresetsLike | null =>
+    liveAgentPresets ?? safeService<DshAgentPresetsLike>(ctx, "agentPresets");
+  const getAgents = (): DshAgentsRuntimeLike | null =>
+    agentsSvc ?? safeService<DshAgentsRuntimeLike>(ctx, "agents");
+
+  const steeringDispatcher = new SteeringDispatcher({
+    getSessionController,
+    getWorkspaceRegistry,
+    getAgentPresets,
+    getAgents,
+    engine: runtimeEngine,
+    outbox,
+    logger: ctx.logger,
+  });
+
   const sessionSyncAbort = new AbortController();
   const syncCtxProxy: HostContextLike = {
     get(name: string): unknown {
-      if (name === "sessionController") return liveSessionController ?? safeService(ctx, "sessionController");
-      if (name === "workspaceRegistry") return liveWorkspaceRegistry ?? safeService(ctx, "workspaceRegistry");
+      if (name === "sessionController") return getSessionController();
+      if (name === "workspaceRegistry") return getWorkspaceRegistry();
       return safeService(ctx, name);
     },
   };
@@ -453,12 +532,16 @@ function bootRuntime(
   const questionRouter = installQuestionWaterfall({
     ctx,
     engine: runtimeEngine,
+    outbox,
+    steeringDispatcher,
     pendingTimeoutMs: config.pendingQuestionTimeoutMs,
   });
   const disposeSteeringTools = installSteeringTools({
     ctx,
     engine: toolsEngineProxy,
     questionRouter,
+    steeringDispatcher,
+    outbox,
   });
   const disposeSharedMemoryContext = installSharedMemoryContext({
     ctx,
@@ -467,11 +550,24 @@ function bootRuntime(
     maxMemories: config.sharedMemoryMaxItems,
     logger: ctx.logger,
   });
+  const disposeProjectRoleContext = installProjectRoleContext({
+    ctx,
+    engine: runtimeEngine,
+    logger: ctx.logger,
+  });
 
   // Immediate wake-up on `schedule_ai_task` (e.g. `taste_distill` queued by edit-adopt)
   const disposeScheduleAiTask = outbox.on("schedule_ai_task", () => {
     if (disposed || config.aiWorkerEnabled === false) return;
     void aiWorker.tick().catch(() => {});
+  });
+  const disposeDispatchSteering = outbox.on("dispatch_steering_message", async (eff) => {
+    if (disposed) return;
+    await steeringDispatcher.dispatchSteeringMessage(eff);
+  });
+  const disposeNotifyEscalated = outbox.on("notify_ticket_escalated", async (eff) => {
+    if (disposed) return;
+    await steeringDispatcher.notifyEscalatedTicket(eff);
   });
 
   // Build single shared `panelHandler` instance (zero duplicate construction)
@@ -487,6 +583,8 @@ function bootRuntime(
     syncHostSessions,
     executorRunner,
     questionRouter,
+    steeringDispatcher,
+    getWorkspaceRegistry,
     allowUnauthenticatedLocalOwner,
   };
   const panelHandler = createPanelRequestHandler(routeDeps);
@@ -541,11 +639,22 @@ function bootRuntime(
     },
     isDisposed,
   );
+  const disposeAgentPresetsMount = mountOptionalService(
+    ctx,
+    "agentPresets",
+    (subCtx) => {
+      liveAgentPresets = safeService<DshAgentPresetsLike>(subCtx, "agentPresets");
+      return () => {
+        liveAgentPresets = null;
+      };
+    },
+    isDisposed,
+  );
   const disposeWorkspaceRegistryMount = mountOptionalService(
     ctx,
     "workspaceRegistry",
     (subCtx) => {
-      liveWorkspaceRegistry = safeService<DshWorkspaceRegistryLike>(subCtx, "workspaceRegistry");
+      liveWorkspaceRegistry = safeService<DshWorkspaceRegistryFullLike>(subCtx, "workspaceRegistry");
       return () => {
         liveWorkspaceRegistry = null;
       };
@@ -556,7 +665,7 @@ function bootRuntime(
     ctx,
     "sessionController",
     (subCtx) => {
-      liveSessionController = safeService<DshSessionControllerLike>(subCtx, "sessionController");
+      liveSessionController = safeService<DshSessionControllerFullLike>(subCtx, "sessionController");
       const mountCtrl = new AbortController();
       void syncExistingHostSessions(
         {
@@ -583,8 +692,12 @@ function bootRuntime(
     try { sessionSyncAbort.abort(); } catch { /* ignore */ }
     try { disposeRoutes(); } catch { /* ignore */ }
     try { disposeScheduleAiTask(); } catch { /* ignore */ }
+    try { disposeDispatchSteering(); } catch { /* ignore */ }
+    try { disposeNotifyEscalated(); } catch { /* ignore */ }
+    try { steeringDispatcher.dispose(); } catch { /* ignore */ }
     try { disposeSessionControllerMount(); } catch { /* ignore */ }
     try { disposeWorkspaceRegistryMount(); } catch { /* ignore */ }
+    try { disposeAgentPresetsMount(); } catch { /* ignore */ }
     try { disposeLlmMount(); } catch { /* ignore */ }
     try { disposeDefaultModel(); } catch { /* ignore */ }
     try { analysisRunner.dispose(); } catch { /* ignore */ }
@@ -593,6 +706,7 @@ function bootRuntime(
     try { questionRouter.dispose(); } catch { /* ignore */ }
     try { disposeActionCards(); } catch { /* ignore */ }
     try { disposeSkills(); } catch { /* ignore */ }
+    try { disposeProjectRoleContext(); } catch { /* ignore */ }
     try { disposeSharedMemoryContext(); } catch { /* ignore */ }
     try { disposeAgentGuards(); } catch { /* ignore */ }
     try { disposeSessionRuntime(); } catch { /* ignore */ }
@@ -611,6 +725,7 @@ function bootRuntime(
     engine,
     outbox,
     sessionRuntime,
+    steeringDispatcher,
     aiWorker,
     analysisRunner,
     executorRunner,

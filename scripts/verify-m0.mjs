@@ -122,7 +122,7 @@ await test("3. Control v3 / Memory v2 schemas, corpus RO, triggers & 4-slot audi
     const now = "2026-12-12T15:30:00.000Z";
     // 3.0 Verify Control v3 & Memory v2 schema migrations + corpus physical read-only
     const migHealth = st.getMigrationHealth();
-    assert.equal(migHealth.control.version, 3, "Control DB must be at schema v3");
+    assert.equal(migHealth.control.version, 4, "Control DB must be at schema v4");
     assert.equal(migHealth.memory.version, 3, "Memory DB must be at schema v3");
     const leasesTable = st.controlDb
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='sf_leases'")
@@ -477,7 +477,7 @@ if (existsSync(join(frozenCandidate, "data", "superfish.sqlite"))) {
       const doc = eng.runDoctor({ verifyEventChain: true });
       assert.equal(doc.ok, true);
       assert.equal(doc.data.ok, true);
-      assert.equal(doc.data.databases.control.version, 3);
+      assert.equal(doc.data.databases.control.version, 4);
       assert.equal(doc.data.databases.memory.version, 3);
       assert.equal(doc.data.eventChain.verified, 32743);
       assert.equal(doc.data.hashCaliber.ok, true);

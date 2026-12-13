@@ -10,7 +10,7 @@
  *  - Default mode `"off"` performs ZERO registrations (byte-for-byte zero interference while `dsh-hive` is active).
  */
 import type { EngineForRuntime } from "../domain/engine.ts";
-import { safeService, type HostContextLike } from "./host-ctx.ts";
+import { safeService, type CordisDisposerLike, type HostContextLike } from "./host-ctx.ts";
 
 export const SHARED_MEMORY_CONTEXT_NAME = "superfish:bot-shared";
 export const SHARED_MEMORY_CONTEXT_ORDER = 520;
@@ -87,7 +87,15 @@ export function installSharedMemoryContext(
 
   let disposed = false;
   let activeCleanup: (() => void) | null = null;
-  let injectCleanup: (() => void) | null = null;
+  let injectHandle: CordisDisposerLike = undefined;
+
+  const disposeHandle = (handle: CordisDisposerLike): void => {
+    if (typeof handle === "function") {
+      handle();
+    } else if (handle && typeof handle === "object" && typeof handle.dispose === "function") {
+      handle.dispose();
+    }
+  };
 
   const runCleanup = (): void => {
     if (!activeCleanup) return;
@@ -163,17 +171,19 @@ export function installSharedMemoryContext(
   };
 
   if (typeof options.ctx.inject === "function") {
-    const off = options.ctx.inject(["systemPrompt"], (subCtx: HostContextLike) => {
+    injectHandle = options.ctx.inject(["systemPrompt"], (subCtx: HostContextLike) => {
       if (disposed) return;
       runCleanup();
       activeCleanup = mount(subCtx);
+      if (typeof subCtx.effect === "function") {
+        subCtx.effect(() => () => {
+          runCleanup();
+        });
+      }
       return () => {
         runCleanup();
       };
     });
-    if (typeof off === "function") {
-      injectCleanup = off;
-    }
   } else if (safeService(options.ctx, "systemPrompt") !== null) {
     activeCleanup = mount(options.ctx);
   }
@@ -181,11 +191,11 @@ export function installSharedMemoryContext(
   return () => {
     disposed = true;
     runCleanup();
-    if (injectCleanup) {
-      const fn = injectCleanup;
-      injectCleanup = null;
+    if (injectHandle) {
+      const h = injectHandle;
+      injectHandle = undefined;
       try {
-        fn();
+        disposeHandle(h);
       } catch {
         // ignore teardown errors
       }

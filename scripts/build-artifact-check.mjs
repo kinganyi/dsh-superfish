@@ -52,6 +52,7 @@ const requiredMigrations = [
   "migrations/control/0001_v21_control.sql",
   "migrations/control/0002_v22_project_governance.sql",
   "migrations/control/0003_v23_hardening.sql",
+  "migrations/control/0004_v24_project_roles_and_steering.sql",
   "migrations/memory/0001_v21_memory.sql",
   "migrations/memory/0002_v23_memory_hardening.sql",
   "migrations/memory/0003_v24_memory_sharing.sql",

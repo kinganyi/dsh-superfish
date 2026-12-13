@@ -22,6 +22,7 @@ import {
   type QuestionItemSpec,
   type QuestionTicketStatus,
   type QuestionTicketView,
+  type RoomMessageDeliveryStatus,
   type RoomMessageView,
   type RoomView,
   type SessionView,
@@ -29,12 +30,17 @@ import {
   type TimelineLinkView,
   type UpdateProjectInput,
 } from "../domain/projects.ts";
+import {
+  defaultPresetForProjectRole,
+  type RoomSteeringHopStats,
+} from "../domain/project-governance.ts";
 import type {
   CreateProjectInput,
   PostRoomMessageInput,
   UpsertSessionInput,
 } from "../domain/storage-port.ts";
 import type { TimelineMeasure } from "../domain/timeline.ts";
+import { mapGoalProposalRow, mapMembershipRow } from "./m1-governance-store.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
 import type { VersionedFileStore } from "./versioned-file-store.ts";
 
@@ -630,6 +636,27 @@ export class M1ProjectsStore {
     const steeringRoom = this.ensureSteeringRoom(projectId, "system");
     const rooms = this.listRooms(projectId);
     const questionTickets = this.listQuestionTickets({ projectId, limit: 50 });
+    const memberships = this.db
+      .prepare(
+        `SELECT m.*, b.name AS bot_name, st.name AS stream_name,
+                s.session_id AS host_session_id, s.title AS session_title, s.status AS session_status
+         FROM sf_project_memberships m
+         LEFT JOIN sf_bots b ON b.bot_id = m.bot_id
+         LEFT JOIN sf_streams st ON st.stream_id = m.stream_id
+         LEFT JOIN sf_sessions s ON s.session_uid = m.session_uid
+         WHERE m.project_id = ? AND m.status = 'active'
+         ORDER BY CASE m.role WHEN 'pm' THEN 0 WHEN 'leader' THEN 1 ELSE 2 END, m.created_at ASC`,
+      )
+      .all(projectId)
+      .map(mapMembershipRow);
+    const goalProposals = this.db
+      .prepare(
+        `SELECT * FROM sf_goal_proposals
+         WHERE project_id = ?
+         ORDER BY CASE status WHEN 'proposed' THEN 0 ELSE 1 END, created_at DESC`,
+      )
+      .all(projectId)
+      .map(mapGoalProposalRow);
 
     return {
       project,
@@ -645,6 +672,8 @@ export class M1ProjectsStore {
       rooms,
       steeringRoom,
       questionTickets,
+      memberships,
+      goalProposals,
     };
   }
 
@@ -700,6 +729,15 @@ export class M1ProjectsStore {
              VALUES (?, ?, NULL, ?, '主工作目录', 'owner', ?)`,
           )
           .run(nextId("projectRoot"), projectId, normRoot, now);
+      }
+      if (defaultBotId) {
+        this.db
+          .prepare(
+            `INSERT INTO sf_project_memberships
+             (membership_id, project_id, stream_id, bot_id, role, session_uid, preset_id, title, status, assigned_by, created_at, updated_at)
+             VALUES (?, ?, NULL, ?, 'pm', NULL, ?, '项目经理', 'active', 'owner', ?, ?)`,
+          )
+          .run(nextId("projectMembership"), projectId, defaultBotId, defaultPresetForProjectRole("pm"), now, now);
       }
       this.ensureSteeringRoom(projectId, "system");
     });
@@ -833,6 +871,12 @@ export class M1ProjectsStore {
       const krRes = this.db
         .prepare("DELETE FROM sf_project_key_results WHERE project_id = ?")
         .run(projectId);
+      this.db
+        .prepare("DELETE FROM sf_goal_proposals WHERE project_id = ?")
+        .run(projectId);
+      this.db
+        .prepare("DELETE FROM sf_project_memberships WHERE project_id = ?")
+        .run(projectId);
 
       this.db
         .prepare("DELETE FROM sf_stream_progress_weights WHERE project_id = ?")
@@ -955,6 +999,27 @@ export class M1ProjectsStore {
            VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`,
         )
         .run(streamId, projectId, key, params.name.trim(), (params.description ?? "").trim(), params.leaderBotId ?? null, now);
+      if (params.leaderBotId && params.leaderBotId.trim().length > 0) {
+        const leaderId = params.leaderBotId.trim();
+        this.assertBotExists(leaderId);
+        this.db
+          .prepare(
+            `INSERT INTO sf_project_memberships
+             (membership_id, project_id, stream_id, bot_id, role, session_uid, preset_id, title, status, assigned_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'leader', NULL, ?, ?, 'active', ?, ?, ?)`,
+          )
+          .run(
+            nextId("projectMembership"),
+            projectId,
+            streamId,
+            leaderId,
+            defaultPresetForProjectRole("leader"),
+            `${params.name.trim()} 负责人`,
+            params.actorId,
+            now,
+            now,
+          );
+      }
       if (typeof params.weight === "number" && params.weight >= 0) {
         this.db
           .prepare(
@@ -968,16 +1033,85 @@ export class M1ProjectsStore {
   }
 
   updateStreamLeader(projectKey: string, streamId: string, leaderBotId: string | null, leaderSessionUid?: string | null): StreamView | null {
-    const proj = this.db.prepare("SELECT project_id FROM sf_projects WHERE key = ? OR project_id = ?").get(projectKey, projectKey);
-    if (!proj) return null;
-    const projectId = String(proj.project_id);
-    const res = this.db
-      .prepare(
-        `UPDATE sf_streams SET leader_bot_id = ?, leader_session_uid = COALESCE(?, leader_session_uid)
-         WHERE stream_id = ? AND project_id = ?`,
-      )
-      .run(leaderBotId, leaderSessionUid ?? null, streamId, projectId);
-    if (Number(res.changes) === 0) return null;
+    const now = nowIso();
+    const projectId = inImmediateTx(this.db, () => {
+      const proj = this.db.prepare("SELECT project_id FROM sf_projects WHERE key = ? OR project_id = ?").get(projectKey, projectKey);
+      if (!proj) return null;
+      const pid = String(proj.project_id);
+      const existingStream = this.db
+        .prepare("SELECT stream_id, name, leader_bot_id, leader_session_uid FROM sf_streams WHERE stream_id = ? AND project_id = ?")
+        .get(streamId, pid);
+      if (!existingStream) return null;
+
+      const cleanBotId = leaderBotId && leaderBotId.trim().length > 0 ? leaderBotId.trim() : null;
+      if (cleanBotId) {
+        this.assertBotExists(cleanBotId);
+      }
+      const prevBotId = existingStream.leader_bot_id ? String(existingStream.leader_bot_id) : null;
+      const prevSessUid = existingStream.leader_session_uid ? String(existingStream.leader_session_uid) : null;
+      const nextSessionUid =
+        cleanBotId === null
+          ? null
+          : leaderSessionUid !== undefined
+            ? leaderSessionUid
+            : (prevBotId === cleanBotId ? prevSessUid : null);
+
+      this.db
+        .prepare(
+          `UPDATE sf_streams SET leader_bot_id = ?, leader_session_uid = ?
+           WHERE stream_id = ? AND project_id = ?`,
+        )
+        .run(cleanBotId, nextSessionUid, streamId, pid);
+
+      // Dual-write sync to `sf_project_memberships`
+      if (cleanBotId === null) {
+        this.db
+          .prepare(
+            "UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE project_id = ? AND stream_id = ? AND role = 'leader' AND status = 'active'",
+          )
+          .run(now, pid, streamId);
+      } else {
+        const activeLeader = this.db
+          .prepare(
+            "SELECT membership_id, bot_id FROM sf_project_memberships WHERE project_id = ? AND stream_id = ? AND role = 'leader' AND status = 'active' LIMIT 1",
+          )
+          .get(pid, streamId);
+        if (activeLeader && String(activeLeader.bot_id) === cleanBotId) {
+          this.db
+            .prepare("UPDATE sf_project_memberships SET session_uid = ?, updated_at = ? WHERE membership_id = ?")
+            .run(nextSessionUid, now, String(activeLeader.membership_id));
+        } else {
+          this.db
+            .prepare(
+              "UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE project_id = ? AND stream_id = ? AND role = 'leader' AND status = 'active'",
+            )
+            .run(now, pid, streamId);
+          const validSess =
+            nextSessionUid && this.db.prepare("SELECT session_uid FROM sf_sessions WHERE session_uid = ?").get(nextSessionUid)
+              ? nextSessionUid
+              : null;
+          this.db
+            .prepare(
+              `INSERT INTO sf_project_memberships
+               (membership_id, project_id, stream_id, bot_id, role, session_uid, preset_id, title, status, assigned_by, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'leader', ?, ?, ?, 'active', 'owner', ?, ?)`,
+            )
+            .run(
+              nextId("projectMembership"),
+              pid,
+              streamId,
+              cleanBotId,
+              validSess,
+              defaultPresetForProjectRole("leader"),
+              `${String(existingStream.name)} 负责人`,
+              now,
+              now,
+            );
+        }
+      }
+      return pid;
+    });
+    if (!projectId) return null;
     return this.buildStreamsForProject(projectId).find((s) => s.streamId === streamId) ?? null;
   }
 
@@ -985,6 +1119,7 @@ export class M1ProjectsStore {
     projectKey: string,
     patch: { readonly defaultBotId?: string | null; readonly leaderQuestionIntercept?: boolean },
   ): ProjectSummaryView | null {
+    const now = nowIso();
     const projectId = inImmediateTx(this.db, () => {
       const proj = this.db.prepare("SELECT * FROM sf_projects WHERE key = ? OR project_id = ?").get(projectKey, projectKey);
       if (!proj) return null;
@@ -1003,7 +1138,36 @@ export class M1ProjectsStore {
           : Number(proj.leader_question_intercept ?? 1);
       this.db
         .prepare("UPDATE sf_projects SET default_bot_id = ?, leader_question_intercept = ?, updated_at = ? WHERE project_id = ?")
-        .run(nextBot, nextIntercept, nowIso(), pid);
+        .run(nextBot, nextIntercept, now, pid);
+
+      // Dual-write sync to `sf_project_memberships` when defaultBotId changes
+      if (patch.defaultBotId !== undefined) {
+        if (nextBot === null) {
+          this.db
+            .prepare(
+              "UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE project_id = ? AND role = 'pm' AND status = 'active'",
+            )
+            .run(now, pid);
+        } else {
+          const activePm = this.db
+            .prepare("SELECT membership_id, bot_id FROM sf_project_memberships WHERE project_id = ? AND role = 'pm' AND status = 'active' LIMIT 1")
+            .get(pid);
+          if (!activePm || String(activePm.bot_id) !== nextBot) {
+            this.db
+              .prepare(
+                "UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE project_id = ? AND role = 'pm' AND status = 'active'",
+              )
+              .run(now, pid);
+            this.db
+              .prepare(
+                `INSERT INTO sf_project_memberships
+                 (membership_id, project_id, stream_id, bot_id, role, session_uid, preset_id, title, status, assigned_by, created_at, updated_at)
+                 VALUES (?, ?, NULL, ?, 'pm', NULL, ?, '项目经理', 'active', 'owner', ?, ?)`,
+              )
+              .run(nextId("projectMembership"), pid, nextBot, defaultPresetForProjectRole("pm"), now, now);
+          }
+        }
+      }
       return pid;
     });
     if (!projectId) return null;
@@ -1188,9 +1352,10 @@ export class M1ProjectsStore {
   }
 
   saveProjectGoal(projectKey: string, title: string, content: string, author: string): DocRecordView | null {
-    const proj = this.db.prepare("SELECT * FROM sf_projects WHERE key = ?").get(projectKey);
+    const proj = this.db.prepare("SELECT * FROM sf_projects WHERE key = ? OR project_id = ?").get(projectKey, projectKey);
     if (!proj) return null;
     const projectId = String(proj.project_id);
+    const canonicalKey = String(proj.key);
     const now = nowIso();
 
     const maxVerRow = this.db
@@ -1199,9 +1364,9 @@ export class M1ProjectsStore {
          WHERE (project_id = ? OR (scope_kind = 'project' AND scope_id = ?))
            AND path LIKE 'docs/projects/%/goal.v%.md'`,
       )
-      .get(projectId, projectKey);
+      .get(projectId, canonicalKey);
     const nextVersion = Number(maxVerRow?.mv ?? 0) + 1;
-    const relPath = `docs/projects/${projectKey}/goal.v${nextVersion}.md`;
+    const relPath = `docs/projects/${canonicalKey}/goal.v${nextVersion}.md`;
     const written = this.files.write(relPath, content);
     const docId = nextId("doc");
 
@@ -1213,7 +1378,7 @@ export class M1ProjectsStore {
            WHERE (project_id = ? OR (scope_kind = 'project' AND scope_id = ?))
              AND path LIKE 'docs/projects/%/goal.v%.md' AND status = 'active'`,
         )
-        .run(now, projectId, projectKey);
+        .run(now, projectId, canonicalKey);
 
       this.db
         .prepare(
@@ -1221,7 +1386,7 @@ export class M1ProjectsStore {
            (doc_id, project_id, scope_kind, scope_id, path, title, kind, version, sha256, status, created_at, updated_at)
            VALUES (?, ?, 'project', ?, ?, ?, 'prd', ?, ?, 'active', ?, ?)`,
         )
-        .run(docId, projectId, projectKey, relPath, title.trim() || `${String(proj.name)} 目标 v${nextVersion}`, nextVersion, written.rawSha256, now, now);
+        .run(docId, projectId, canonicalKey, relPath, title.trim() || `${String(proj.name)} 目标 v${nextVersion}`, nextVersion, written.rawSha256, now, now);
 
       this.db
         .prepare(
@@ -1247,7 +1412,7 @@ export class M1ProjectsStore {
   }
 
   updateStreamWeight(projectKey: string, streamId: string, weight: number, updatedBy: string): boolean {
-    const proj = this.db.prepare("SELECT project_id FROM sf_projects WHERE key = ?").get(projectKey);
+    const proj = this.db.prepare("SELECT project_id FROM sf_projects WHERE key = ? OR project_id = ?").get(projectKey, projectKey);
     if (!proj) return false;
     const projectId = String(proj.project_id);
     const stream = this.db
@@ -1275,10 +1440,19 @@ export class M1ProjectsStore {
         .prepare("SELECT * FROM sf_sessions WHERE host = ? AND session_id = ?")
         .get(input.host, input.sessionId);
 
-      // Resolve projectId & optional streamId via longest-prefix match across ALL `sf_project_roots`
-      let projectId = input.projectId ?? (existing?.project_id ? String(existing.project_id) : null);
-      let streamId = input.streamId ?? (existing?.stream_id ? String(existing.stream_id) : null);
-      if (!projectId && input.cwd) {
+      // Distinguish `undefined` (keep existing) from explicit `null` (clear binding) so PM sessions can detach streamId.
+      const hasExplicitProject = input.projectId !== undefined;
+      const hasExplicitStream = input.streamId !== undefined;
+      let projectId: string | null = hasExplicitProject
+        ? (input.projectId ?? null)
+        : (existing?.project_id ? String(existing.project_id) : null);
+      let streamId: string | null = hasExplicitStream
+        ? (input.streamId ?? null)
+        : (existing?.stream_id ? String(existing.stream_id) : null);
+      if (hasExplicitProject && projectId === null && !hasExplicitStream) {
+        streamId = null;
+      }
+      if (!input.skipAutoMatch && !hasExplicitProject && !projectId && input.cwd) {
         const multiRoots = this.db
           .prepare(
             `SELECT r.project_id, r.stream_id, r.path
@@ -1299,7 +1473,7 @@ export class M1ProjectsStore {
         const matched = matchProjectRootByCwd([...multiRoots, ...legacyRoots], input.cwd);
         if (matched) {
           projectId = matched.projectId;
-          if (!streamId && matched.streamId) streamId = matched.streamId;
+          if (!hasExplicitStream && !streamId && matched.streamId) streamId = matched.streamId;
         }
       }
 
@@ -1332,7 +1506,7 @@ export class M1ProjectsStore {
             `UPDATE sf_sessions SET
                bot_id = ?,
                project_id = ?,
-               stream_id = COALESCE(?, stream_id),
+               stream_id = ?,
                cwd = COALESCE(?, cwd),
                title = COALESCE(?, title),
                status = ?,
@@ -1344,7 +1518,7 @@ export class M1ProjectsStore {
           .run(
             botId,
             projectId,
-            streamId ?? null,
+            streamId,
             input.cwd ?? null,
             input.title ?? null,
             status,
@@ -1720,18 +1894,52 @@ export class M1ProjectsStore {
     }));
   }
 
+  getRoomById(roomId: string): RoomView | null {
+    const r = this.db
+      .prepare(
+        `SELECT r.*,
+                (SELECT count(*) FROM sf_room_messages m WHERE m.room_id = r.room_id) AS msg_count,
+                (SELECT MAX(m.created_at) FROM sf_room_messages m WHERE m.room_id = r.room_id) AS last_msg_at
+         FROM sf_rooms r
+         WHERE r.room_id = ?`,
+      )
+      .get(roomId);
+    if (!r) return null;
+    return {
+      roomId: String(r.room_id),
+      projectId: r.project_id === null || r.project_id === undefined ? null : String(r.project_id),
+      name: String(r.name),
+      topic: String(r.topic ?? ""),
+      status: String(r.status) as "active" | "archived",
+      messageCount: Number(r.msg_count ?? 0),
+      lastMessageAt: r.last_msg_at === null || r.last_msg_at === undefined ? null : String(r.last_msg_at),
+      createdBy: String(r.created_by),
+      createdAt: String(r.created_at),
+    };
+  }
+
   postRoomMessage(input: PostRoomMessageInput): RoomMessageView | null {
     const messageId = nextId("roomMessage");
     const now = nowIso();
     const kind = input.kind ?? "broadcast";
     const refs = input.refs ?? [];
+    const threadId = input.threadId && input.threadId.trim().length > 0 ? input.threadId.trim() : null;
+    const rawHop = typeof input.hopCount === "number" && Number.isFinite(input.hopCount) ? Math.floor(input.hopCount) : 0;
+    const hopCount = Math.max(0, Math.min(16, rawHop));
+    const mentions = Array.isArray(input.mentions)
+      ? [...new Set(input.mentions.map((m) => String(m).trim()).filter((m) => m.length > 0))]
+      : [];
+    const deliveryStatus: RoomMessageDeliveryStatus = input.deliveryStatus ?? "recorded";
+    const deliveryDetail: Record<string, unknown> = input.deliveryDetail ?? {};
     const posted = inImmediateTx(this.db, () => {
       const room = this.db.prepare("SELECT room_id FROM sf_rooms WHERE room_id = ?").get(input.roomId);
       if (!room) return false;
       this.db
         .prepare(
-          `INSERT INTO sf_room_messages (message_id, room_id, session_uid, bot_id, actor, kind, body, refs_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO sf_room_messages
+           (message_id, room_id, session_uid, bot_id, actor, kind, body, refs_json,
+            thread_id, hop_count, mentions_json, delivery_status, delivery_detail_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           messageId,
@@ -1742,6 +1950,11 @@ export class M1ProjectsStore {
           kind,
           input.body.trim(),
           JSON.stringify(refs),
+          threadId,
+          hopCount,
+          JSON.stringify(mentions),
+          deliveryStatus,
+          JSON.stringify(deliveryDetail),
           now,
         );
       this.db.prepare("UPDATE sf_rooms SET updated_at = ? WHERE room_id = ?").run(now, input.roomId);
@@ -1762,21 +1975,41 @@ export class M1ProjectsStore {
       kind,
       body: input.body.trim(),
       refs,
+      threadId,
+      hopCount,
+      mentions,
+      deliveryStatus,
+      deliveryDetail,
       createdAt: now,
     };
   }
 
-  listRoomMessages(roomId: string, limit: number = 60): readonly RoomMessageView[] {
+  listRoomMessages(
+    roomId: string,
+    limit: number = 60,
+    options?: { readonly threadId?: string | null },
+  ): readonly RoomMessageView[] {
     const clamped = Math.max(1, Math.min(200, Math.floor(limit)));
-    const rows = this.db
-      .prepare(
-        `SELECT m.*, b.name AS bot_name
-         FROM sf_room_messages m
-         LEFT JOIN sf_bots b ON b.bot_id = m.bot_id
-         WHERE m.room_id = ?
-         ORDER BY m.created_at DESC LIMIT ?`,
-      )
-      .all(roomId, clamped);
+    const threadFilter = options?.threadId && options.threadId.trim().length > 0 ? options.threadId.trim() : null;
+    const rows = threadFilter
+      ? this.db
+          .prepare(
+            `SELECT m.*, b.name AS bot_name
+             FROM sf_room_messages m
+             LEFT JOIN sf_bots b ON b.bot_id = m.bot_id
+             WHERE m.room_id = ? AND m.thread_id = ?
+             ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?`,
+          )
+          .all(roomId, threadFilter, clamped)
+      : this.db
+          .prepare(
+            `SELECT m.*, b.name AS bot_name
+             FROM sf_room_messages m
+             LEFT JOIN sf_bots b ON b.bot_id = m.bot_id
+             WHERE m.room_id = ?
+             ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?`,
+          )
+          .all(roomId, clamped);
     return rows.reverse().map((r) => ({
       messageId: String(r.message_id),
       roomId: String(r.room_id),
@@ -1787,7 +2020,114 @@ export class M1ProjectsStore {
       kind: String(r.kind) as RoomMessageView["kind"],
       body: String(r.body),
       refs: parseJsonSafe<string[]>(r.refs_json, []),
+      threadId: r.thread_id === null || r.thread_id === undefined ? null : String(r.thread_id),
+      hopCount: Number(r.hop_count ?? 0),
+      mentions: parseJsonSafe<string[]>(r.mentions_json, []),
+      deliveryStatus: (r.delivery_status ? String(r.delivery_status) : "recorded") as RoomMessageDeliveryStatus,
+      deliveryDetail: parseJsonSafe<Record<string, unknown>>(r.delivery_detail_json, {}),
       createdAt: String(r.created_at),
     }));
+  }
+
+  /**
+   * Full-room SQL aggregation for bounded steering hop enforcement (ZERO LIMIT 50 window).
+   * Mirrors `isHumanResetMessage` and `countsTowardBotRelayStreak` 1-to-1 in SQLite.
+   */
+  getRoomSteeringHopStats(
+    roomId: string,
+    threadId?: string | null,
+    beforeMessageId?: string | null,
+  ): RoomSteeringHopStats {
+    const cleanThreadId = typeof threadId === "string" && threadId.trim().length > 0 ? threadId.trim() : null;
+    const cleanBeforeId =
+      typeof beforeMessageId === "string" && beforeMessageId.trim().length > 0 ? beforeMessageId.trim() : null;
+
+    let cutoffRowid: number | null = null;
+    if (cleanBeforeId) {
+      const cutoffRow = this.db
+        .prepare("SELECT rowid AS rid FROM sf_room_messages WHERE room_id = ? AND message_id = ?")
+        .get(roomId, cleanBeforeId);
+      if (cutoffRow && cutoffRow.rid !== null && cutoffRow.rid !== undefined) {
+        cutoffRowid = Number(cutoffRow.rid);
+      }
+    }
+
+    const humanResetCond = `(
+      bot_id IS NULL
+      AND session_uid IS NULL
+      AND hop_count = 0
+      AND COALESCE(
+        lower(json_extract(delivery_detail_json, '$.senderOrigin')),
+        CASE WHEN trim(actor) = 'owner' OR lower(trim(actor)) LIKE 'human:%' THEN 'human_owner' ELSE 'system' END
+      ) = 'human_owner'
+    )`;
+
+    const botCountableCond = `(
+      (
+        COALESCE(lower(json_extract(delivery_detail_json, '$.senderOrigin')), '') = 'bot'
+        OR (
+          COALESCE(lower(json_extract(delivery_detail_json, '$.senderOrigin')), '') NOT IN ('system', 'human_owner')
+          AND (bot_id IS NOT NULL OR session_uid IS NOT NULL)
+        )
+      )
+      AND NOT (
+        delivery_status = 'recorded'
+        AND (
+          mentions_json = '["none"]'
+          OR instr(mentions_json, '"none"') > 0
+          OR (mentions_json = '[]' AND hop_count = 0)
+        )
+      )
+    )`;
+
+    const cutoffSql = cutoffRowid !== null ? " AND rowid < ?" : "";
+    const cutoffArgs = cutoffRowid !== null ? [cutoffRowid] : [];
+
+    // 1. Room-level full-table aggregation (no LIMIT!)
+    const lastRoomHumanRow = this.db
+      .prepare(`SELECT COALESCE(MAX(rowid), 0) AS last_rid FROM sf_room_messages WHERE room_id = ?${cutoffSql} AND ${humanResetCond}`)
+      .get(roomId, ...cutoffArgs);
+    const lastRoomHumanRid = Number(lastRoomHumanRow?.last_rid ?? 0);
+
+    const roomStatsRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, COALESCE(MAX(hop_count), 0) AS max_hop
+         FROM sf_room_messages
+         WHERE room_id = ? AND rowid > ?${cutoffSql} AND ${botCountableCond}`,
+      )
+      .get(roomId, lastRoomHumanRid, ...cutoffArgs);
+    const roomBotStreak = Number(roomStatsRow?.cnt ?? 0);
+    const roomMaxHop = Number(roomStatsRow?.max_hop ?? 0);
+
+    // 2. Thread-level full-table aggregation (no LIMIT!)
+    let threadBotStreak = 0;
+    let threadMaxHop = 0;
+    if (cleanThreadId) {
+      const lastThreadHumanRow = this.db
+        .prepare(
+          `SELECT COALESCE(MAX(rowid), 0) AS last_rid
+           FROM sf_room_messages
+           WHERE room_id = ? AND (thread_id = ? OR message_id = ?)${cutoffSql} AND ${humanResetCond}`,
+        )
+        .get(roomId, cleanThreadId, cleanThreadId, ...cutoffArgs);
+      const lastThreadHumanRid = Number(lastThreadHumanRow?.last_rid ?? 0);
+
+      const threadStatsRow = this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt, COALESCE(MAX(hop_count), 0) AS max_hop
+           FROM sf_room_messages
+           WHERE room_id = ? AND (thread_id = ? OR message_id = ?) AND rowid > ?${cutoffSql} AND ${botCountableCond}`,
+        )
+        .get(roomId, cleanThreadId, cleanThreadId, lastThreadHumanRid, ...cutoffArgs);
+      threadBotStreak = Number(threadStatsRow?.cnt ?? 0);
+      threadMaxHop = Number(threadStatsRow?.max_hop ?? 0);
+    }
+
+    return {
+      roomBotStreak,
+      roomMaxHop,
+      threadBotStreak,
+      threadMaxHop,
+    };
   }
 }

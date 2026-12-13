@@ -290,6 +290,98 @@
       "member": "plugin:timeline/",
       "pattern": "'plugin:timeline/'",
       "description": "Timeline projection records plugin-namespaced events with prefix 'plugin:timeline/'."
+    },
+    {
+      "id": "sessionController.create",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-api-session-controller",
+      "evidenceFile": "packages/api/session-controller/src/index.ts",
+      "container": "SessionController",
+      "member": "create",
+      "aliases": ["create"],
+      "signaturePattern": "\\bcreate\\s*\\(\\s*request\\s*:\\s*SessionCreateRequest\\s*\\)\\s*:\\s*Promise<\\s*SessionCreateValue\\s*>",
+      "description": "SessionController.create(request): native root session spawning for Project PM/Leader/Worker roles."
+    },
+    {
+      "id": "sessionController.prompt",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-api-session-controller",
+      "evidenceFile": "packages/api/session-controller/src/index.ts",
+      "container": "SessionController",
+      "member": "prompt",
+      "aliases": ["prompt"],
+      "signaturePattern": "\\bprompt\\s*\\(\\s*request\\s*:\\s*SessionPromptRequest\\s*,\\s*signal\\s*:\\s*AbortSignal\\s*\\)\\s*:\\s*Promise<\\s*SessionPromptValue\\s*>",
+      "description": "SessionController.prompt(request, signal): bounded Steering Room message delivery & cold-restore wake-up."
+    },
+    {
+      "id": "sessionController.rename",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-api-session-controller",
+      "evidenceFile": "packages/api/session-controller/src/index.ts",
+      "container": "SessionController",
+      "member": "rename",
+      "aliases": ["rename"],
+      "signaturePattern": "\\brename\\s*\\(\\s*request\\s*:\\s*SessionRenameRequest\\s*\\)\\s*:\\s*Promise<\\s*SessionRenameValue\\s*>",
+      "description": "SessionController.rename(request): pins human-readable role title after spawning a project session."
+    },
+    {
+      "id": "service.workspaceRegistry",
+      "level": "P0",
+      "kind": "service",
+      "package": "@deepseek-ai/dsh-workspace",
+      "evidenceFile": "packages/workspace/workspace/src/index.ts",
+      "member": "workspaceRegistry",
+      "aliases": ["workspaceRegistry"],
+      "description": "ctx.workspaceRegistry: workspace resolution and archivedSessionIds pre-flight gate."
+    },
+    {
+      "id": "workspaceRegistry.archivedSessionIds",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-workspace",
+      "evidenceFile": "packages/workspace/workspace/src/index.ts",
+      "container": "WorkspaceRegistry",
+      "member": "archivedSessionIds",
+      "aliases": ["archivedSessionIds"],
+      "signaturePattern": "\\bget\\s+archivedSessionIds\\s*\\(\\s*\\)\\s*:\\s*readonly\\s+SessionId\\[\\]",
+      "description": "WorkspaceRegistry.archivedSessionIds: pre-flight guard preventing silent blocked delivery to archived sessions."
+    },
+    {
+      "id": "workspaceRegistry.resolveByPath",
+      "level": "P0",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-workspace",
+      "evidenceFile": "packages/workspace/workspace/src/index.ts",
+      "container": "WorkspaceRegistry",
+      "member": "resolveByPath",
+      "aliases": ["resolveByPath"],
+      "signaturePattern": "\\bresolveByPath\\s*\\(\\s*path\\s*:\\s*string\\s*\\)\\s*:\\s*Promise<\\s*Workspace\\s*\\|\\s*undefined\\s*>",
+      "description": "WorkspaceRegistry.resolveByPath(path): resolves workspaceId so create() never passes both workspaceId and cwd."
+    },
+    {
+      "id": "service.agentPresets",
+      "level": "P1",
+      "kind": "service",
+      "package": "@deepseek-ai/dsh-agent-preset-registry",
+      "evidenceFile": "packages/preset/agent-preset-registry/src/index.ts",
+      "member": "agentPresets",
+      "aliases": ["agentPresets"],
+      "description": "ctx.agentPresets: checks availability of super-agent-pm preset with graceful fallback to standard."
+    },
+    {
+      "id": "agentPresets.list",
+      "level": "P1",
+      "kind": "class-member",
+      "package": "@deepseek-ai/dsh-agent-preset-registry",
+      "evidenceFile": "packages/preset/agent-preset-registry/src/index.ts",
+      "container": "AgentPresetRegistry",
+      "member": "list",
+      "aliases": ["list"],
+      "signaturePattern": "\\blist\\s*\\(\\s*\\)\\s*:\\s*Promise<\\s*AgentPreset\\[\\]\\s*>",
+      "description": "AgentPresetRegistry.list(): discovers declared presets for role session preset availability probing."
     }
   ]
 }
