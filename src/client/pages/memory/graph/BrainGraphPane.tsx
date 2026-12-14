@@ -20,6 +20,7 @@ import { BRAIN_DEPTH_OPTIONS, labelGraphEdgeRel } from "../../../i18n-labels.ts"
 import { isImeComposing } from "../../../utils/keyboard.ts";
 
 import { arrange, captions, VIEW_W, VIEW_H, CENTER_X, CENTER_Y } from "./constellation.ts";
+import { NodeInspector } from "./NodeInspector.tsx";
 import { TidalField } from "./TidalField.tsx";
 const ZOOM_MIN = 50;
 const ZOOM_MAX = 300;
@@ -86,13 +87,15 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
   const [hovered, setHovered] = useState("");
   const [selectedNodeId, setSelectedNodeId] = useState<string>("");
 
+  const [expanded, setExpanded] = useState(false);
   const dragOriginRef = useRef<{
+    moved: boolean;
     readonly startX: number;
     readonly startY: number;
     readonly basePanX: number;
     readonly basePanY: number;
   } | null>(null);
-  const [dragging, setDragging] = useState<boolean>(false);
+  const [dragging, setDragging] = useState(false);
   /** SVG group whose `transform` is written directly during a drag (zero React work). */
   const gRef = useRef<SVGGElement | null>(null);
   /** Live pan while dragging; `null` when the state value is authoritative. */
@@ -110,7 +113,13 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
     return "";
   }, [layout.byId, selectedNodeId]);
 
-  const selectedNode = effectiveSelectedId ? (layout.byId.get(effectiveSelectedId)?.node ?? null) : null;
+  const selectedPoint = layout.byId.get(effectiveSelectedId);
+  useEffect(() => {
+    if (selectedNodeId && !selectedPoint) {
+      setSelectedNodeId("");
+      setExpanded(false);
+    }
+  }, [selectedNodeId, selectedPoint]);
 
   const { neighborIds, incidentEdges } = useMemo(() => {
     const neighbors = new Set<string>();
@@ -170,18 +179,24 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
     if (!e.isPrimary) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     dragOriginRef.current = {
+      moved: false,
       startX: e.clientX,
       startY: e.clientY,
       basePanX: pan.x,
       basePanY: pan.y,
     };
     livePanRef.current = pan;
-    setDragging(true);
+    e.currentTarget.focus({preventScroll:true});
   };
 
   const handleSvgMouseMove = (e: ReactPointerEvent<SVGSVGElement>): void => {
     const origin = dragOriginRef.current;
     if (!origin || !e.isPrimary) return;
+    if (!origin.moved) {
+      if (Math.hypot(e.clientX - origin.startX, e.clientY - origin.startY) <= 4) return;
+      origin.moved = true;
+      setDragging(true);
+    }
     const matrix = e.currentTarget.getScreenCTM();
     const dx = (e.clientX - origin.startX) / (zoomScale * (matrix?.a || 1));
     const dy = (e.clientY - origin.startY) / (zoomScale * (matrix?.d || 1));
@@ -191,8 +206,12 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
     writeTransform(next, zoomScale);
   };
 
-  const stopDragging = (): void => {
-    if (!dragOriginRef.current) return;
+  const stopDragging = (e: ReactPointerEvent<SVGSVGElement>): void => {
+    const origin = dragOriginRef.current;
+    if (!origin || !e.isPrimary) return;
+    // A small tap clears selection. Dragging and pointer cancellation preserve it.
+    if (e.type === "pointerup" && !origin.moved &&
+        Math.hypot(e.clientX-origin.startX, e.clientY-origin.startY) <= 4) dismiss(false);
     dragOriginRef.current = null;
     const finalPan = livePanRef.current;
     livePanRef.current = null;
@@ -205,32 +224,54 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
     return layout.byId.get(focusId)?.node.label ?? focusId;
   }, [focusId, layout.byId]);
 
-  const detailRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (effectiveSelectedId) detailRef.current?.scrollIntoView({block:"nearest", inline:"nearest"});
-  },[effectiveSelectedId]);
   const ai = sideKey === "ai";
   const backdrop = useMemo(() => <TidalField ai={ai} />, [ai]);
   const hover = layout.byId.get(hovered)?.node;
   const lit = effectiveSelectedId || hover?.id || "";
-  const labels = useMemo(() => captions(layout.positioned, lit, matchingTagIds),
-    [layout, lit, matchingTagIds]);
+  const labels = useMemo(() => effectiveSelectedId ? [] : captions(layout.positioned, lit, matchingTagIds),
+    [layout, lit, matchingTagIds, effectiveSelectedId]);
   const uid = useId().replace(/:/g,"");
   const marker = `url(#${uid}-arrow)`;
   const halo = `url(#${uid}-halo)`;
-  const select = (id:string) => setSelectedNodeId(prev => prev === id ? "" : id);
+  const focusNode = (index:number) => {
+    gRef.current?.querySelectorAll<SVGGElement>("[data-graph-node]")[index]?.focus({preventScroll:true});
+  };
+  const dismiss = (restore = true) => {
+    if (restore && selectedPoint) focusNode(layout.positioned.indexOf(selectedPoint));
+    setSelectedNodeId("");
+    setExpanded(false);
+    setHovered("");
+  };
+  const select = (id:string) => {
+    if (id === effectiveSelectedId) return dismiss();
+    const i = layout.positioned.findIndex(p => p.node.id === id);
+    if (i < 0) return;
+    setCursor(i);
+    focusNode(i);
+    setHovered("");
+    setSelectedNodeId(id);
+    setExpanded(false);
+  };
   const [cursor,setCursor] = useState(0);
   const [query,setQuery] = useState("");
   const hits = query.trim() ? nodes.filter(n=>n.label.toLowerCase().includes(query.trim().toLowerCase())) : [];
   const center = (id:string) => {
     const point = layout.byId.get(id);
     if (!point) return;
-    setSelectedNodeId(id);
+    if (id !== effectiveSelectedId) select(id);
+    else { setExpanded(false); focusNode(layout.positioned.indexOf(point)); }
     setPan({x:CENTER_X-point.x, y:CENTER_Y-point.y});
     setQuery("");
   };
   return (
-    <section className="atlas-brain" aria-busy={loading} data-side={sideKey} aria-label={props.title}>
+    <section className="atlas-brain" aria-busy={loading} data-side={sideKey} aria-label={props.title}
+      onKeyDown={e=>{
+        if (e.key !== "Escape" || e.defaultPrevented || isImeComposing(e) || !selectedPoint) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (expanded) { setExpanded(false); focusNode(layout.positioned.indexOf(selectedPoint)); }
+        else dismiss();
+      }}>
       <div className="atlas-brain-head">
         <div className="atlas-split">
           <div className="atlas-row">
@@ -260,7 +301,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
             <input value={query} type="search" onChange={e=>setQuery(e.target.value)}
               onKeyDown={e=>{
                 if(isImeComposing(e)) return;
-                if(e.key==="Escape") setQuery("");
+                if(e.key==="Escape" && query) { e.stopPropagation(); setQuery(""); }
                 if(e.key==="Enter" && hits[0]) center(hits[0].id);
               }}
               aria-label={`在${props.title}中定位节点`} placeholder="定位节点" />
@@ -272,13 +313,13 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
           </div>
         </div>
       </div>
-      <div className="atlas-sonar">
+      <div className="atlas-sonar" data-dragging={dragging} onClick={e=>e.stopPropagation()}>
         {!nodes.length ? <div role="status" className="atlas-no-nodes">
           {loading ? "正在构建图谱…" : !side ? "未加载图谱，请刷新重试" :
             ai ? "暂无节点，可新建记忆与职能，再构建关联边。" : "暂无节点，可录入知识库文档或回填知识库标签。"}
         </div> : (
           <svg viewBox={`0 0 ${VIEW_W} ${VIEW_H}`} width="100%" height="100%"
-            role="group" aria-label={`${props.title}交互式知识图谱`}
+            role="group" tabIndex={-1} aria-label={`${props.title}交互式知识图谱`}
             onPointerDown={handleSvgMouseDown} onPointerMove={handleSvgMouseMove}
             onPointerUp={stopDragging} onPointerCancel={stopDragging} onLostPointerCapture={stopDragging}
             style={{touchAction:"none",cursor:dragging ? "grabbing" : "grab"}}>
@@ -324,16 +365,15 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
                   aria-pressed={selected} aria-label={`${node.label}（${NODE_KIND_ZH[node.kind]}，连接度 ${node.degree}）`}
                   onMouseEnter={()=>setHovered(node.id)} onMouseLeave={()=>setHovered("")}
                   onFocus={()=>{setCursor(i);setHovered(node.id)}} onBlur={()=>setHovered("")}
-                  onClick={()=>{setCursor(i); select(node.id)}}
+                  onClick={()=>select(node.id)}
                   onKeyDown={ev=>{
                     if(isImeComposing(ev)) return;
                     if (ev.key==="Enter" || ev.key===" ") { ev.preventDefault(); select(node.id); }
-                    if (ev.key==="Escape") setSelectedNodeId("");
                     if (ev.key.startsWith("Arrow")) {
                       ev.preventDefault();
                       const step = ev.key==="ArrowLeft" || ev.key==="ArrowUp" ? -1 : 1;
                       const index = (i+step+nodes.length)%nodes.length;
-                      gRef.current?.querySelectorAll<SVGGElement>("[data-graph-node]")[index]?.focus();
+                      focusNode(index);
                     }
                   }} opacity={muted && !active ? .2 : 1}>
                   <title>{node.label} · {node.colorTag || NODE_KIND_ZH[node.kind]} · {node.hop} 跳 · 连接度 {node.degree}</title>
@@ -358,7 +398,18 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
             </g>
           </svg>
         )}
-        {hover && <div className="atlas-hover-label">{hover.label} · {NODE_KIND_ZH[hover.kind]} · 连接度 {hover.degree}</div>}
+        {selectedPoint && <NodeInspector key={selectedPoint.node.id}
+          point={selectedPoint} scale={zoomScale} pan={pan} kind={NODE_KIND_ZH[selectedPoint.node.kind]}
+          label={id=>layout.byId.get(id)?.node.label ?? id} edges={incidentEdges}
+          expanded={expanded} focused={focusId === effectiveSelectedId}
+          onExpand={()=>setExpanded(value=>!value)} onDismiss={()=>dismiss()} onSelect={center}
+          onFocus={()=>{
+            handleResetView();
+            setExpanded(false);
+            props.onFocusChange(focusId === effectiveSelectedId ? null : effectiveSelectedId);
+          }}
+          onTrace={()=>props.onOpenProvenance(selectedPoint.node.kind, effectiveSelectedId)} />}
+        {hover && hover.id !== effectiveSelectedId && !dragging && <div className="atlas-hover-label">{hover.label} · {NODE_KIND_ZH[hover.kind]} · 连接度 {hover.degree}</div>}
       </div>
       <div className="atlas-brain-foot">
         <div className="atlas-split">
@@ -382,36 +433,6 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
           {side?.truncated && <span> · 共 {side.totalNodesInDb} 个节点，按连接度截取</span>}
         </div>
       </div>
-      {selectedNode && (
-        <div className="atlas-detail" ref={detailRef}>
-          <div className="atlas-split"><strong>{selectedNode.label}</strong><button type="button" className="atlas-wiki" onClick={()=>setSelectedNodeId("")}>取消选择</button></div>
-          <span className="atlas-meta">
-            {NODE_KIND_ZH[selectedNode.kind]} · {selectedNode.colorTag || "无标签"} · {selectedNode.hop} 跳 · 连接度 {selectedNode.degree}
-          </span>
-          <div className="atlas-row">
-            <button type="button" className="sf-btn sf-btn-primary sf-btn-sm"
-              disabled={focusId === selectedNode.id}
-              onClick={() => { handleResetView(); props.onFocusChange(selectedNode.id); }}>
-              {focusId === selectedNode.id ? "已是聚焦中心" : "设为聚焦中心"}
-            </button>
-            <button type="button" className="sf-btn sf-btn-sm"
-              onClick={() => props.onOpenProvenance(selectedNode.kind, selectedNode.id)}>
-              查看两跳溯源
-            </button>
-          </div>
-          <details key={selectedNode.id}>
-            <summary>相邻关系 {incidentEdges.length} 条</summary>
-            <div className="atlas-relations">
-            {incidentEdges.map((edge) => {
-              const other = edge.from === selectedNode.id ? edge.to : edge.from;
-              return <button key={edge.id} className="atlas-wiki" type="button" onClick={() => center(other)}>
-                {edge.from === selectedNode.id ? "→ " : "← "}{labelGraphEdgeRel(edge.rel)}{edge.dashed && " · 虚线"} · {layout.byId.get(other)?.node.label ?? other}
-              </button>;
-            })}
-            </div>
-          </details>
-        </div>
-      )}
     </section>
   );
 }

@@ -92,13 +92,20 @@ export function DualBrainGraphTab(props: DualBrainGraphTabProps): ReactNode {
   };
 
   const [solo, setSolo] = useState<"ai" | "human" | null>(null);
+  const [narrowView, setNarrowView] = useState<"human" | "ai" | "both">("human");
   const stats = graph?.stats;
 
   return (
     <div className="atlas-graph">
       <style>{graphStyle}</style>
       <div className="atlas-split">
-        <div className="atlas-meta">拖动平移 · 选择节点查看关系 · 方向键切换节点</div>
+        <div className="atlas-meta">拖动平移 · 方向键切换节点 · 点空白取消选择 · Esc 返回</div>
+        <div className="atlas-pane-switch" role="group" aria-label="图谱布局">
+          {([["human","人类大脑"],["ai","AI 大脑"],["both","上下对照"]] as const).map(([id, label]) =>
+            <button type="button" key={id} aria-pressed={(solo ?? narrowView) === id}
+              onClick={()=>{setSolo(null); setNarrowView(id);}}>{label}</button>
+          )}
+        </div>
         <div className="atlas-row">
           <button type="button" className="sf-btn sf-btn-sm" disabled={backfillingTags || loading}
             onClick={() => void handleBackfillTags()}>
@@ -114,7 +121,7 @@ export function DualBrainGraphTab(props: DualBrainGraphTabProps): ReactNode {
           </button>
         </div>
       </div>
-      <div className="atlas-brains" data-solo={solo}>
+      <div className="atlas-brains" data-narrow={narrowView} data-solo={solo}>
         <BrainGraphPane
           sideKey="human"
           solo={solo === "human"} onSolo={()=>setSolo(solo ? null : "human")}

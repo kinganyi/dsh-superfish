@@ -802,7 +802,7 @@ export function MemoryVaultPage(props: {
         </section>
       )}
       {graphVisited && (
-        <section aria-label="双脑认知图谱" hidden={view !== "graph"}>
+        <section className="atlas-graph-page" aria-label="双脑认知图谱" hidden={view !== "graph"}>
           <DualBrainGraphTab onOpenProvenance={onInspectProvenance} onError={setError}
             onNotice={setNotice} onOverviewChanged={() => {
               onOverviewChanged?.();
