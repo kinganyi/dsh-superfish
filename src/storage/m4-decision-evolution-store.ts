@@ -213,9 +213,34 @@ export class M4DecisionEvolutionStore {
   }
 
   private findLinkedFunction(scopeId: string): { readonly functionId: string; readonly name: string } | null {
+    const clean = scopeId.trim();
+    if (clean.length === 0) return null;
+    // v2.7 A1 — alias table FIRST (data-driven, see control/0008).
+    // The legacy three-column equality below can never match a Chinese scope: `fn_role_ai_manju`
+    // carries slug='ai-manju' / origin_role_key='ai-manju', never 'AI漫剧'. Before this, every miss
+    // fell through to the caller's `ORDER BY created_at ASC LIMIT 1`, silently piling unrelated
+    // domains' calibration cases onto whichever Function happened to be created first (measured:
+    // 30 cases from 5 domains on one Function; the 36 「AI漫剧」 proposals never ran a single case).
+    try {
+      const byAlias = this.controlDb
+        .prepare(
+          `SELECT f.function_id, f.name
+             FROM sf_function_scope_aliases a
+             JOIN sf_functions f ON f.function_id = a.function_id
+            WHERE a.alias = ?
+            ORDER BY CASE a.origin WHEN 'manual' THEN 0 ELSE 1 END, a.created_at ASC
+            LIMIT 1`,
+        )
+        .get(clean);
+      if (byAlias) return { functionId: String(byAlias.function_id), name: String(byAlias.name) };
+    } catch {
+      // Pre-v8 database (control/0008 not applied yet): degrade to legacy matching instead of
+      // failing the whole read path. The migrator upgrades to v8 on startup, so this is transient.
+    }
+    // Legacy exact match (ASCII slugs / role keys / raw ids) retained for backward compatibility.
     const r = this.controlDb
       .prepare("SELECT function_id, name FROM sf_functions WHERE slug = ? OR origin_role_key = ? OR function_id = ? LIMIT 1")
-      .get(scopeId, scopeId, scopeId);
+      .get(clean, clean, clean);
     return r ? { functionId: String(r.function_id), name: String(r.name) } : null;
   }
 
@@ -226,7 +251,9 @@ export class M4DecisionEvolutionStore {
     const fn = this.findLinkedFunction(scopeId);
     if (!fn) return { fn: null, cases: [] };
     const rows = this.controlDb
-      .prepare("SELECT case_id, kind, title, expected_behavior, avoid_behavior FROM sf_function_cases WHERE function_id = ? AND status = 'active'")
+      .prepare(
+        "SELECT case_id, kind, title, expected_behavior, avoid_behavior, input_json FROM sf_function_cases WHERE function_id = ? AND status = 'active'",
+      )
       .all(fn.functionId);
     return {
       fn,
@@ -236,6 +263,9 @@ export class M4DecisionEvolutionStore {
         title: String(r.title),
         expectedBehavior: String(r.expected_behavior ?? ""),
         avoidBehavior: String(r.avoid_behavior ?? ""),
+        // v2.7 A6: carry the captured input through instead of discarding it at this boundary.
+        // It is intentionally not scored by the replay matcher (see ReplayCaseInput.input docs).
+        input: parseJsonSafe<Record<string, unknown>>(r.input_json, {}),
       })),
     };
   }
@@ -542,11 +572,24 @@ export class M4DecisionEvolutionStore {
 
   // ── Adopt / Edit-then-Adopt + HumanSignalBus Silent Distillation ──────────
 
-  private ensureCalibrationFunction(scopeId: string): string {
+  /**
+   * Resolve the calibration bucket for a scope.
+   *
+   * v2.7 A1: returns `null` when the scope has no confirmed Function. Callers MUST skip the case in
+   * that situation rather than attach it to some Function. The previous implementation did
+   * `ORDER BY created_at ASC LIMIT 1`, which is exactly how 30 cases from 5 unrelated domains ended
+   * up on `fn_role_ai_manju`. "Unknown" has to stay unknown — swapping one wrong bucket for another
+   * would not fix the pollution, it would only move it.
+   *
+   * v2.7 C3: the bootstrap row below is created as `draft`, never `published` (docs/01 拍板 5).
+   */
+  private ensureCalibrationFunction(scopeId: string): string | null {
     const existing = this.findLinkedFunction(scopeId);
     if (existing) return existing.functionId;
-    const anyFn = this.controlDb.prepare("SELECT function_id FROM sf_functions ORDER BY created_at ASC LIMIT 1").get();
-    if (anyFn) return String(anyFn.function_id);
+    // No confirmed mapping. Bootstrap a bucket ONLY when the DB holds zero Functions, so a fresh
+    // install still has somewhere to put signals; otherwise return null and let the caller skip.
+    const anyFn = this.controlDb.prepare("SELECT function_id FROM sf_functions LIMIT 1").get();
+    if (anyFn) return null;
     // Bootstrap a general calibration bucket if DB has 0 functions.
     //
     // v2.7 C3 hard rule (docs/01 拍板 5「BOT 是提案人不是签字人」):
@@ -588,27 +631,32 @@ export class M4DecisionEvolutionStore {
 
     if (params.silentCase) {
       const fnId = this.ensureCalibrationFunction(params.scopeId);
-      distilledCaseId = nextId("funcCase");
-      this.controlDb
-        .prepare(
-          `INSERT INTO sf_function_cases
-           (case_id, function_id, kind, source_kind, source_ref, title, input_json, expected_behavior, avoid_behavior, status, created_by, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, '{}', ?, ?, 'active', ?, ?, ?)`,
-        )
-        .run(
-          distilledCaseId,
-          fnId,
-          params.silentCase.kind,
-          params.silentCase.sourceKind,
-          params.targetId,
-          params.silentCase.title.slice(0, 120),
-          params.silentCase.expectedBehavior,
-          params.silentCase.avoidBehavior,
-          params.actor,
-          now,
-          now,
-        );
-      distilledStatus = "distilled";
+      // v2.7 A1: an unmapped scope yields `null` and NO case is created. The signal row is still
+      // written below — it simply carries no calibration case, instead of polluting a Function that
+      // has nothing to do with this domain.
+      if (fnId !== null) {
+        distilledCaseId = nextId("funcCase");
+        this.controlDb
+          .prepare(
+            `INSERT INTO sf_function_cases
+             (case_id, function_id, kind, source_kind, source_ref, title, input_json, expected_behavior, avoid_behavior, status, created_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, '{}', ?, ?, 'active', ?, ?, ?)`,
+          )
+          .run(
+            distilledCaseId,
+            fnId,
+            params.silentCase.kind,
+            params.silentCase.sourceKind,
+            params.targetId,
+            params.silentCase.title.slice(0, 120),
+            params.silentCase.expectedBehavior,
+            params.silentCase.avoidBehavior,
+            params.actor,
+            now,
+            now,
+          );
+        distilledStatus = "distilled";
+      }
     }
 
     this.memoryDb

@@ -164,7 +164,7 @@ async function main() {
     assert.equal(accepted.ok, true, "C4 inverse: a ready proposal MUST still be adoptable");
     assert.ok(accepted.data.publishedEntryId.length > 0, "adoption must publish a real memory entry");
 
-    console.log("  [1/2] C4 ready-gate OK (brewing rejected with PROPOSAL_NOT_READY, ready accepted)");
+    console.log("  [1/4] C4 ready-gate OK (brewing rejected with PROPOSAL_NOT_READY, ready accepted)");
 
     // ── Test 3 (C3): calibration bootstrap must never auto-publish ─────────────────
     const m4Src = readFileSync(join(PLUGIN_DIR, "src", "storage", "m4-decision-evolution-store.ts"), "utf8");
@@ -180,8 +180,67 @@ async function main() {
       "C3 mutation self-proof: the predicate must reject a 'published' bootstrap",
     );
 
-    console.log("  [2/2] C3 no-auto-publish OK (bootstrap is draft; published variant rejected by mutation proof)");
-    console.log("v2.7 scorecard-governance suite (W1: C3+C4) PASS");
+    console.log("  [2/4] C3 no-auto-publish OK (bootstrap is draft; published variant rejected by mutation proof)");
+
+    // ── Test 4 (A1): an UNMAPPED scope must stay unknown — no silent case attribution ──────────
+    // Before v2.7 a scope with no matching Function fell through to `ORDER BY created_at ASC LIMIT 1`
+    // and its distilled calibration case landed on whichever Function was created first. That is how
+    // 30 cases from 5 unrelated domains piled onto `fn_role_ai_manju`. Now the signal is still
+    // recorded, but NO case may be created.
+    const unmappedScope = "brand-new-domain-cn";
+    const unmappedProp = engine.proposeEvolutionItem({
+      scopeId: unmappedScope,
+      kind: "rule",
+      title: "飞书文档录入前保留原始标题层级",
+      body: "批量导入飞书 Markdown 文档时，保留原文的一级与二级标题结构，方便双向链接与后续检索。",
+      proposedBy: "worker:seed",
+      autoPreflight: true,
+    });
+    assert.equal(unmappedProp.ok, true, "A1: proposing in an unmapped scope must succeed");
+    assert.equal(unmappedProp.data.readyState, "ready", "A1: cold-start scope should still become ready");
+
+    const unmappedAdopt = engine.adoptEvolutionProposal({
+      proposalId: unmappedProp.data.proposalId,
+      editedTitle: "飞书文档录入前必须保留原始标题层级",
+      editedBody: "批量导入飞书 Markdown 文档时，必须原样保留一二级标题结构，便于双向链接与检索。",
+      note: "tighten_wording",
+      actorId: "owner",
+    });
+    assert.equal(unmappedAdopt.ok, true, "A1: a ready proposal in an unmapped scope must still be adoptable");
+    assert.equal(
+      unmappedAdopt.data.distilledCaseId,
+      null,
+      "A1: an unmapped scope MUST NOT create a calibration case "
+        + "(silently attributing it to an arbitrary Function is exactly the bug being fixed)",
+    );
+
+    // A1 source-level guard: the alias lookup must be attempted BEFORE the legacy equality match,
+    // otherwise a Chinese scope still misses first and falls through to whatever comes next.
+    const aliasIdx = m4Src.indexOf("sf_function_scope_aliases");
+    const legacyIdx = m4Src.indexOf("WHERE slug = ? OR origin_role_key = ? OR function_id = ?");
+    assert.ok(aliasIdx > 0, "A1: findLinkedFunction must query sf_function_scope_aliases");
+    assert.ok(legacyIdx > 0, "A1: the legacy exact match must remain for ASCII slugs / role keys");
+    assert.ok(
+      aliasIdx < legacyIdx,
+      "A1: the alias lookup MUST run before the legacy equality match, else Chinese scopes still miss",
+    );
+
+    console.log("  [3/4] A1 unknown-scope isolation OK (no silent case attribution)");
+
+    // ── Test 5 (A6): a case's captured input_json must be plumbed through, not dropped ──────────
+    // The replay matcher deliberately does NOT score free-form input (that would silently change
+    // gate outcomes), so the guarantee here is the contract + data path, not a behaviour change.
+    assert.ok(
+      m4Src.includes("avoid_behavior, input_json FROM sf_function_cases"),
+      "A6: getCasesForScope must SELECT input_json",
+    );
+    assert.ok(
+      m4Src.includes("input: parseJsonSafe<Record<string, unknown>>(r.input_json, {})"),
+      "A6: the replay case mapping must carry input through instead of discarding it",
+    );
+    console.log("  [4/4] A6 input_json plumbing OK (contract extended, data path wired)");
+
+    console.log("v2.7 scorecard-governance suite (W1: C3+C4, W2: A1+A6) PASS");
   } finally {
     safeRm(tmp);
   }

@@ -229,6 +229,17 @@ export interface ReplayCaseInput {
   readonly title: string;
   readonly expectedBehavior: string;
   readonly avoidBehavior: string;
+  /**
+   * Structured input context recorded when the case was captured (`sf_function_cases.input_json`).
+   *
+   * v2.7 A6: plumbed through so a case's actual input is no longer discarded at the store boundary.
+   * Note this is deliberately NOT consumed by `runBackgroundPreflight`'s replay matcher yet: that
+   * matcher is a deterministic token-coverage check over `expectedBehavior` / `avoidBehavior`, and
+   * letting free-form input text score against it would silently change gate outcomes. Defining
+   * "how should the case's input constrain replay" is a product decision, not a plumbing fix.
+   * Until that is specified, this field travels intact and stays visible to callers.
+   */
+  readonly input?: Readonly<Record<string, unknown>>;
 }
 
 /**
