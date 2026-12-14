@@ -63,6 +63,14 @@ export interface CorpusBackfillSchedulerDeps {
    * `` `${host}\0${sessionId}` ``. Absent ⇒ fallback to `isTombstoned`.
    */
   readonly getTombstoneKeySet?: () => ReadonlySet<string>;
+  /**
+   * v2.7 optional adapter-stats persistence hook, invoked after an adapter round finishes.
+   *
+   * Throttled by `statsPersistIntervalMs` (default 60 s) so the watch loop does not issue a
+   * write on every tick. Implementations MUST NOT throw: a persistence failure must never break
+   * a scan. Absent means the scheduler keeps counters in memory only (v2.6 behaviour).
+   */
+  readonly onAdapterStatsPersist?: (snapshot: CorpusAdapterStatsSnapshot) => void;
   readonly listWatermarks: (host?: string) => readonly CorpusSourceWatermark[];
   readonly emitBatch: (
     batch: CorpusIngestBatchInput,
@@ -90,6 +98,11 @@ export interface CorpusBackfillSchedulerOptions {
   readonly config?: CorpusAdapterConfig;
   /** Optional initial enabled adapter IDs (default: all registered adapters enabled). */
   readonly enabledAdapters?: readonly CorpusAdapterId[];
+  /**
+   * v2.7 minimum gap between two `onAdapterStatsPersist` calls for the same adapter
+   * (default 60 000 ms). Set to 0 to persist on every completed round.
+   */
+  readonly statsPersistIntervalMs?: number;
 }
 
 export interface BackfillTriggerOptions {
@@ -112,6 +125,26 @@ export interface BackfillRunSummary {
   readonly totalDegraded: number;
 }
 
+/**
+ * v2.7 Adapter runtime snapshot handed to `onAdapterStatsPersist`.
+ *
+ * These are exactly the counters the settings panel renders. Before v2.7 they lived only in
+ * memory (`sf_corpus_adapters` was written solely when a human edited adapter config), so a
+ * restart silently reset every "segments ingested / last sync" reading back to zero even though
+ * the adapters had been scanning continuously.
+ */
+export interface CorpusAdapterStatsSnapshot {
+  readonly adapterId: string;
+  readonly displayName: string;
+  readonly channelKind: string;
+  readonly sessionsTracked: number;
+  readonly segmentsIngested: number;
+  readonly degradedCount: number;
+  readonly lastSyncAt: string | null;
+  readonly status: CorpusAdapterState;
+  readonly lastError: string | null;
+}
+
 // ── Internal Token Bucket & Per-Adapter Mutable State ────────────────────────
 
 const DEFAULT_WATCH_INTERVAL_MS = 60_000;
@@ -119,6 +152,8 @@ const DEFAULT_BATCH_YIELD_MS = 40;
 const DEFAULT_MAX_BATCHES_PER_SECOND = 20;
 const DEFAULT_BUCKET_BURST = 4;
 const DEFAULT_GAP_BACKFILL_DAYS = 14;
+/** v2.7 default gap between persisted adapter-stats writes for one adapter. */
+const DEFAULT_STATS_PERSIST_INTERVAL_MS = 60_000;
 /** A panel HTTP interaction this recent makes an automatic round step aside (v2.6). */
 const PANEL_ACTIVITY_QUIET_MS = 5_000;
 /** Granularity of the UI-priority back-off (v2.6). */
@@ -222,6 +257,9 @@ export class CorpusBackfillScheduler {
   private readonly batchYieldMs: number;
   private readonly defaultGapBackfillDays: number;
   private readonly tokenBucket: AsyncTokenBucket;
+  /** v2.7 throttled adapter-stats persistence. */
+  private readonly statsPersistIntervalMs: number;
+  private readonly lastStatsPersistAtMs = new Map<CorpusAdapterId, number>();
 
   private config: CorpusAdapterConfig;
   private readonly records = new Map<CorpusAdapterId, AdapterRuntimeRecord>();
@@ -261,6 +299,10 @@ export class CorpusBackfillScheduler {
       options.maxBatchesPerSecond ?? DEFAULT_MAX_BATCHES_PER_SECOND,
       options.bucketBurst ?? DEFAULT_BUCKET_BURST,
     );
+    this.statsPersistIntervalMs =
+      options.statsPersistIntervalMs != null && options.statsPersistIntervalMs >= 0
+        ? Math.trunc(options.statsPersistIntervalMs)
+        : DEFAULT_STATS_PERSIST_INTERVAL_MS;
     this.config = { ...(options.config ?? {}) };
 
     const enabledSet = options.enabledAdapters
@@ -306,6 +348,37 @@ export class CorpusBackfillScheduler {
       } else if (rec.status !== "backfilling" && rec.detectedPaths.length === 0) {
         rec.status = "unavailable";
       }
+    }
+  }
+
+  /**
+   * v2.7: persist an adapter's runtime counters through the optional hook, throttled per adapter.
+   *
+   * Failures are swallowed deliberately — losing a stats write is strictly better than aborting a
+   * scan that has already ingested real segments.
+   */
+  private maybePersistAdapterStats(rec: AdapterRuntimeRecord, finishedAt: string): void {
+    const hook = this.deps.onAdapterStatsPersist;
+    if (!hook) return;
+    const parsed = Date.parse(finishedAt);
+    const nowMs = Number.isFinite(parsed) ? parsed : Date.now();
+    const lastMs = this.lastStatsPersistAtMs.get(rec.adapter.id) ?? 0;
+    if (this.statsPersistIntervalMs > 0 && nowMs - lastMs < this.statsPersistIntervalMs) return;
+    this.lastStatsPersistAtMs.set(rec.adapter.id, nowMs);
+    try {
+      hook({
+        adapterId: rec.adapter.id,
+        displayName: rec.adapter.displayName,
+        channelKind: rec.adapter.channelKind,
+        sessionsTracked: rec.sessionsTracked,
+        segmentsIngested: rec.segmentsIngested,
+        degradedCount: rec.degradedCount,
+        lastSyncAt: rec.lastSyncAt,
+        status: rec.status,
+        lastError: rec.lastError,
+      });
+    } catch {
+      // Stats persistence must never break a scan.
     }
   }
 
@@ -814,6 +887,7 @@ export class CorpusBackfillScheduler {
         rec.lastSyncAt = finishedAt;
         rec.lastError = res.warnings.length > 0 ? res.warnings[res.warnings.length - 1]! : null;
         rec.status = this.watchTimer && rec.enabled ? "watching" : "idle";
+        this.maybePersistAdapterStats(rec, finishedAt);
         rec.backfillProgress = {
           running: false,
           totalFiles: adapterTotalFiles,

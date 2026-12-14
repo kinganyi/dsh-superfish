@@ -1545,10 +1545,13 @@ export class M4DecisionEvolutionStore {
             .map((r) => String(r.doc_id)),
         );
         // Step 1: Lightweight metadata scan only (NEVER load all vault_version.body rows into memory!)
+        // `ai_visible = 1` 是隐私红线：私密文档的正文摘录绝不允许进入 LLM 提示词。
+        // 与检索路径（m3-memory-vault-store 的 searchFederated）保持同一过滤口径。
         const metaRows = this.memoryDb
           .prepare(
             `SELECT doc_id, rel_path, title, current_version, ai_visible
              FROM vault_doc
+             WHERE ai_visible = 1
              ORDER BY rel_path ASC`,
           )
           .all();
@@ -1586,7 +1589,7 @@ export class M4DecisionEvolutionStore {
               `SELECT v.doc_id, v.version, v.body
                FROM vault_version v
                JOIN vault_doc d ON d.doc_id = v.doc_id AND d.current_version = v.version
-               WHERE v.doc_id IN (${ph})`,
+               WHERE v.doc_id IN (${ph}) AND d.ai_visible = 1`,
             )
             .all(...docIds);
           for (const v of verRows) {

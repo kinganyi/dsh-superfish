@@ -24,6 +24,9 @@ import {
   type DshToolCallMemo,
 } from "../app/adapters/index.ts";
 import { CorpusBackfillScheduler } from "../app/corpus-backfill-scheduler.ts";
+import { CorpusTieringScheduler } from "../app/corpus-tiering-scheduler.ts";
+// Local import (the `export { … } from` block below only re-exports; it does not bind locally).
+import { DEFAULT_CORPUS_TIERING_CONFIG } from "../domain/corpus-v3.ts";
 import { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
 import { EffectsOutbox } from "../app/effects-outbox.ts";
 import { detectSubagentFromHostRecord } from "../app/host-session-identity.ts";
@@ -233,6 +236,7 @@ export {
 } from "../storage/storage-location-manager.ts";
 export { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
 export { CorpusBackfillScheduler } from "../app/corpus-backfill-scheduler.ts";
+export { CorpusTieringScheduler } from "../app/corpus-tiering-scheduler.ts";
 export { createDefaultHostAdapters, extractDshLiveEvent } from "../app/adapters/index.ts";
 
 export const name = "dsh-superfish";
@@ -622,6 +626,21 @@ function bootRuntime(
           : corpusIngestClient.enqueueBackfill(batch),
       markSessionShadowed: (host, sessionId, locs) =>
         corpusIngestClient.markSessionShadowed(host, sessionId, locs),
+      // v2.7: persist per-adapter runtime counters. Before this, `sf_corpus_adapters` was written
+      // only when a human edited adapter config, so every restart reset the panel's
+      // "segments ingested / last sync" readings to zero while adapters kept scanning.
+      onAdapterStatsPersist: (snap) => {
+        panelEngine.upsertAdapterState({
+          adapterId: snap.adapterId,
+          displayName: snap.displayName,
+          channelKind: snap.channelKind,
+          status: snap.status,
+          lastSyncAt: snap.lastSyncAt,
+          lastError: snap.lastError ?? undefined,
+          sessionsTracked: snap.sessionsTracked,
+          segmentsIngested: snap.segmentsIngested,
+        });
+      },
     },
     {
       config: {
@@ -633,16 +652,48 @@ function bootRuntime(
     },
   );
 
+  // v2.7: the missing executor for Route A's four-tier storage. `foldExpiredToolSummaries()` and
+  // `rollColdVolume()` were only reachable through the human-triggered `POST /corpus/tiering`
+  // route, so `corpus_volumes` stayed at 0 rows and no cold volume was ever sealed. This drives
+  // the same primitives on a low-priority timer through the single-writer ingest client.
+  const tieringScheduler = new CorpusTieringScheduler(
+    {
+      ingestClient: corpusIngestClient,
+      getConfig: () => {
+        const res = panelEngine.getCorpusTieringConfig();
+        return res.ok ? res.data : DEFAULT_CORPUS_TIERING_CONFIG;
+      },
+      warn: (message) => {
+        ctx.logger?.warn?.(message);
+      },
+      onRoundComplete: (summary) => {
+        ctx.logger?.info?.(
+          `[corpus-tiering] rolled=${summary.rolled?.rolled === true}`
+            + ` volume=${summary.rolled?.volume?.volumeId ?? "-"}`
+            + ` foldedSegments=${summary.folded?.segmentsDeleted ?? 0}`
+            + (summary.failure ? ` failure=${summary.failure}` : ""),
+        );
+      },
+    },
+    {
+      enabled: true,
+    },
+  );
+
   // Wire managed storage relocation hooks so moving `corpusRoot` cleanly quiesces
   // both backfill scheduler and single-writer worker with zero file lock contention.
   storage.setCorpusRelocationHooks({
     onQuiesce: async () => {
       await backfillScheduler.pauseForRelocation();
+      // Stop tiering before the single writer closes: an in-flight cold-volume copy owns the
+      // worker, so quiescing order matters (schedulers first, writer last).
+      await tieringScheduler.pauseForRelocation();
       await corpusIngestClient.pauseAndCloseForRelocation();
     },
     onResume: async (newCorpusRoot: string) => {
       await corpusIngestClient.resumeAtNewRoot(newCorpusRoot);
       backfillScheduler.resumeAfterRelocation();
+      tieringScheduler.resumeAfterRelocation();
     },
   });
 
@@ -1196,6 +1247,10 @@ function bootRuntime(
     backfillScheduler.startPeriodicWatch(DEFAULT_BACKFILL_WATCH_INTERVAL_MS);
   }
 
+  // v2.7: automatic four-tier housekeeping runs independently of the backfill switch —
+  // sealing cold volumes and folding expired tool summaries are separate concerns.
+  tieringScheduler.start();
+
   let disposePromise: Promise<void> | null = null;
   let shutdownStarted = false;
   let storageClosed = false;
@@ -1241,11 +1296,13 @@ function bootRuntime(
     disposed = true;
     teardownServicesSync();
     const backfillDone = backfillScheduler.dispose().catch(() => {});
+    // Tiering must settle BEFORE the ingest client is disposed (it drives the single writer).
+    const tieringDone = tieringScheduler.dispose().catch(() => {});
     try { analysisRunner.dispose(); } catch { /* ignore */ }
     try { sessionRuntime.flushNow(); } catch { /* ignore */ }
     try { disposeSessionRuntime(); } catch { /* ignore */ }
     const ingestDone = corpusIngestClient.dispose().catch(() => {});
-    pendingDrainPromise = Promise.allSettled([backfillDone, ingestDone]).then(() => undefined);
+    pendingDrainPromise = Promise.allSettled([backfillDone, tieringDone, ingestDone]).then(() => undefined);
     return pendingDrainPromise;
   };
 

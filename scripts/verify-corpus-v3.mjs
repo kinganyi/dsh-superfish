@@ -6,7 +6,7 @@
  * Strictly isolated in `os.tmpdir()` with full `finally` cleanup (ZERO writes to production
  * `I:\app\DSH-Home\.dsh-data\superfish` or frozen repo `I:\app\superfish`).
  *
- * Covers 16 comprehensive end-to-end assertion groups (T1–T16):
+ * Covers 18 comprehensive end-to-end assertion groups (T1–T18):
  *  T1. 11-rule credential redaction + dual SHA-256 separation + 200k-char truncation degradation
  *  T2. Conditional FTS5 triggers & dialogue / tool_summary / reasoning physical isolation via real worker_threads
  *  T3. L1 90-day tool_summary auto-folding + L2 180-day/1.5GB sealed cold volume rolling & federated cascade search
@@ -23,6 +23,9 @@
  *  T14. Worker startup handshake stress (20 rounds, zero CORPUS_WORKER_INIT_FAILED / database is locked)
  *  T15. Quiesce/dispose DURING an in-flight handshake (N1): queued batches drain and persist, never drop
  *  T16. Handshake-timeout fallback (N2): the doomed worker is gone before direct opens; degrade reason recorded
+ *  T17. v2.5.1 regression locks (probeFtsSamples EXPLAIN QUERY PLAN + doctor fast/deep modes)
+ *  T18. v2.7 automatic tiering scheduler: drives fold+roll through the single-writer port,
+ *        throttles fold, honours relocation quiesce & disposal, surfaces failures without throwing
  */
 import assert from "node:assert/strict";
 import { createHash, createHmac } from "node:crypto";
@@ -50,6 +53,7 @@ const {
   CorpusV3Store,
   CorpusIngestClient,
   CorpusBackfillScheduler,
+  CorpusTieringScheduler,
   createDefaultHostAdapters,
   ExternalExecutorRunner,
   ftsTerms,
@@ -3478,6 +3482,105 @@ await test("T17. v2.5.1 regression locks: probeFtsSamples EXPLAIN QUERY PLAN + G
     await handle.disposeAsync();
     safeRm(dir);
   }
+});
+
+await test("T18. v2.7 tiering scheduler: drives fold+roll via the single-writer port, throttles fold, honours quiesce/dispose & never throws", async () => {
+  // Pure behavioural test with a fake ingest port: no SQLite, no worker, fast and deterministic.
+  // What matters here is that Route A's primitives are now actually *scheduled* rather than
+  // reachable only through a human-triggered POST /corpus/tiering.
+  const calls = { fold: 0, roll: 0 };
+  const foldResult = { cutoffIso: "2026-01-01T00:00:00Z", sessionsUpdated: 1, segmentsDeleted: 2 };
+  const rollBelow = { rolled: false, reason: "below_threshold" };
+  let rollBehaviour = async () => {
+    calls.roll += 1;
+    return rollBelow;
+  };
+  let foldBehaviour = async () => {
+    calls.fold += 1;
+    return foldResult;
+  };
+  const fakePort = {
+    async foldExpiredToolSummaries() {
+      return foldBehaviour();
+    },
+    async rollColdVolume() {
+      return rollBehaviour();
+    },
+  };
+  const summaries = [];
+  const sched = new CorpusTieringScheduler(
+    {
+      ingestClient: fakePort,
+      getConfig: () => ({
+        hotRetentionDays: 180,
+        hotMaxBytes: 1,
+        toolSummaryRetentionDays: 90,
+        includeReasoning: false,
+      }),
+      onRoundComplete: (s) => summaries.push(s),
+    },
+    { enabled: true, initialDelayMs: 0, intervalMs: 60_000, foldIntervalMs: 60_000 },
+  );
+
+  // 1. First manual round drives BOTH phases exactly once; a below-threshold roll is not a failure.
+  const r1 = await sched.triggerNow();
+  assert.equal(calls.fold, 1, "fold must run on the first round");
+  assert.equal(calls.roll, 1, "roll must run on the first round");
+  assert.equal(r1.skippedReason, null);
+  assert.equal(r1.failure, null, `first round must not report a failure: ${r1.failure}`);
+  assert.equal(r1.rolled?.rolled, false, "below-threshold roll is a normal no-op");
+  assert.equal(summaries.length, 1, "onRoundComplete must fire once per round");
+
+  // 2. Fold is throttled by foldIntervalMs while roll keeps running every round.
+  const r2 = await sched.triggerNow();
+  assert.equal(calls.fold, 1, "fold must be throttled within foldIntervalMs");
+  assert.equal(calls.roll, 2, "roll must still run on every round");
+  assert.equal(r2.skippedReason, null);
+
+  // 3. Non-reentrancy: a round that lands while another is in flight is skipped, never queued.
+  let releaseGate;
+  const gate = new Promise((res) => {
+    releaseGate = res;
+  });
+  rollBehaviour = async () => {
+    calls.roll += 1;
+    await gate;
+    return rollBelow;
+  };
+  const inFlight = sched.triggerNow();
+  // Give the in-flight round a tick to flip `running` before the concurrent attempt.
+  await new Promise((res) => setTimeout(res, 20));
+  const concurrent = await sched.triggerNow();
+  assert.equal(concurrent.skippedReason, "round_in_flight", "concurrent round must be skipped");
+  releaseGate();
+  await inFlight;
+
+  // 4. A phase failure is surfaced honestly and never thrown out of the scheduler.
+  //    Drive the failure through `roll` (which runs on every round) rather than `fold`,
+  //    because fold is intentionally throttled and would not re-run here.
+  rollBehaviour = async () => {
+    calls.roll += 1;
+    throw new Error("SYNTHETIC_ROLL_BOOM");
+  };
+  const r3 = await sched.triggerNow();
+  assert.ok(r3.failure?.includes("SYNTHETIC_ROLL_BOOM"), `failure must be recorded, got: ${r3.failure}`);
+
+  // 5. Quiesce for managed-storage relocation stops the scheduler without accepting new rounds.
+  const rollCallsBeforePause = calls.roll;
+  await sched.pauseForRelocation();
+  const rPaused = await sched.triggerNow();
+  assert.equal(rPaused.skippedReason, "paused_for_relocation", "paused scheduler must refuse rounds");
+  assert.equal(calls.roll, rollCallsBeforePause, "paused scheduler must not touch the writer");
+
+  // 6. Resume restores rounds; dispose is terminal.
+  sched.resumeAfterRelocation();
+  const rResumed = await sched.triggerNow();
+  assert.equal(rResumed.skippedReason, null, "resume must restore rounds");
+  await sched.dispose();
+  const rDisposed = await sched.triggerNow();
+  assert.equal(rDisposed.skippedReason, "disposed", "disposed scheduler must be terminal");
+  // Idempotent teardown.
+  await sched.dispose();
 });
 
 // ── Summary & Exit Code ──────────────────────────────────────────────────────
