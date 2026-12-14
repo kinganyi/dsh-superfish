@@ -79,6 +79,34 @@ const FUNCTION_OUTCOME_SOURCES: readonly FunctionOutcomeSource[] = ["tool", "api
 const TRIALABLE_REVISION_STATUSES: readonly FunctionRevisionStatus[] = ["draft", "proposed", "admitted", "published"];
 
 /**
+ * v2.9 R1 — caller-editable draft `contextJson` must never carry server-trusted keys. Gate/merge
+ * policy comes only from controlled call arguments, never from `context_json`. `calibrationCaseIds`
+ * and `autoTrigger` remain writable provenance metadata (worker commitResult persists them via
+ * contextJson; they are NOT consulted by any gate or authorization decision).
+ */
+const RESERVED_DRAFT_CONTEXT_KEYS: ReadonlySet<string> = new Set([
+  "proposalKind",
+  "mergeStrategy",
+  "mergeSourceIds",
+  "mergedFrom",
+  "mergedFromSlugs",
+  "copiedStepCount",
+  "copiedCaseCount",
+  "autoWhyChange",
+  "trustedKind",
+]);
+
+function stripReservedDraftContextKeys(raw: unknown): Record<string, unknown> {
+  if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (RESERVED_DRAFT_CONTEXT_KEYS.has(key)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
+/**
  * Server-side Function admission failure. Carries a machine-readable `code`
  * (`ADMISSION_GATE_FAILED` / `PREDICTION_REQUIRED` / rollback codes / revision validation codes)
  * plus the evaluated four-gate snapshot when the failure came from the publish gate.
@@ -250,7 +278,12 @@ export class M2BotsFunctionsStore {
     fnRow: Record<string, unknown>,
     revRow: Record<string, unknown>,
     opts?: {
-      readonly proposalKind?: string | null;
+      /**
+       * v2.9 R1 — TRUSTED policy kind, supplied only by controlled server call sites
+       * (`mergeFunctions` -> "merge"; deprecate publish -> "deprecate"; everything else ->
+       * "improve"). NEVER derived from the editable `context_json.proposalKind`.
+       */
+      readonly trustedProposalKind?: "improve" | "deprecate" | "merge";
       readonly requirePrediction?: boolean;
       readonly predictionFirst?: boolean;
       readonly evaluatedAt?: string;
@@ -270,15 +303,17 @@ export class M2BotsFunctionsStore {
     const revision = Number(revRow.revision);
     const body = String(revRow.body ?? "");
     const steps = this.revisionStepsForGate(revisionId);
-    const ctx = parseJsonSafe<Record<string, unknown>>(revRow.context_json, {});
-    const proposalKind =
-      opts?.proposalKind
-      ?? (typeof ctx.proposalKind === "string" && ctx.proposalKind.trim().length > 0 ? ctx.proposalKind : "improve");
+    const trustedProposalKind = opts?.trustedProposalKind ?? "improve";
 
     const candidateObserved = parseObservedSummaryFromStored(revRow.observed_json);
     const currentLiveId = opts?.firstPublish ? null : strOrNull(fnRow.current_revision_id);
+    const fnStatus = String(fnRow.status ?? "");
+    const revStatus = String(revRow.status ?? "");
     const candidateIsCurrentLive =
-      currentLiveId !== null && currentLiveId === revisionId && String(revRow.status) === "published";
+      fnStatus === "published"
+      && currentLiveId !== null
+      && currentLiveId === revisionId
+      && revStatus === "published";
 
     let liveRevision: { readonly revisionId: string; readonly revision: number; readonly observed: ObservedSummary | null } | null =
       null;
@@ -287,10 +322,18 @@ export class M2BotsFunctionsStore {
         // Candidate IS the current baseline: the domain evaluator reports 「候选即当前基线」 as
         // not_run; see the wrapper policy below.
         liveRevision = { revisionId, revision, observed: candidateObserved };
-      } else if (currentLiveId !== revisionId) {
-        const liveRow = this.db
-          .prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ? AND function_id = ?")
-          .get(currentLiveId, functionId);
+      } else {
+        // Current revision row (itself when the candidate equals current_revision_id but the
+        // Function is NOT published: blocked/deprecated/retired/review/draft). Only a revision whose
+        // status is 'published' counts as the live baseline. When candidate == that row but the
+        // Function status is not 'published', the evaluator still reports 「候选即当前基线」
+        // (not_run) and blocking policy keeps no_regression blocking — no silent exemption.
+        const liveRow =
+          currentLiveId === revisionId
+            ? revRow
+            : this.db
+                .prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ? AND function_id = ?")
+                .get(currentLiveId, functionId);
         if (liveRow && String(liveRow.status) === "published") {
           liveRevision = {
             revisionId: String(liveRow.revision_id),
@@ -308,7 +351,7 @@ export class M2BotsFunctionsStore {
       activeCases: this.loadActiveCaseContracts(functionId),
       liveRevision,
       candidateObserved,
-      proposalKind,
+      proposalKind: trustedProposalKind,
     });
     const blocking = candidateIsCurrentLive
       ? evaluation.blocking.filter((name) => name !== "no_regression")
@@ -333,6 +376,7 @@ export class M2BotsFunctionsStore {
         activeCaseIds: [...evaluation.activeCaseIds],
         evaluatedAt,
         candidateIsCurrentLive,
+        trustedProposalKind,
       },
     };
 
@@ -1446,7 +1490,7 @@ export class M2BotsFunctionsStore {
         const fnRow = this.db.prepare("SELECT * FROM sf_functions WHERE function_id = ?").get(fnId)!;
         const revRow = this.db.prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ?").get(revId)!;
         const ready = this.evaluateRevisionPublishReadiness(fnRow, revRow, {
-          proposalKind: "create",
+          trustedProposalKind: "improve",
           requirePrediction: false,
           predictionFirst: false,
           evaluatedAt: now,
@@ -1543,7 +1587,7 @@ export class M2BotsFunctionsStore {
         const fnRow = this.db.prepare("SELECT * FROM sf_functions WHERE function_id = ?").get(fnId)!;
         const revRow = this.db.prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ?").get(revId)!;
         const ready = this.evaluateRevisionPublishReadiness(fnRow, revRow, {
-          proposalKind: "import",
+          trustedProposalKind: "improve",
           requirePrediction: false,
           predictionFirst: false,
           evaluatedAt: now,
@@ -1599,7 +1643,8 @@ export class M2BotsFunctionsStore {
         ? input.memEntryId.trim()
         : (cleanMemEntryIds[0] ?? null);
     const mergedContext: Record<string, unknown> = {
-      ...(input.contextJson ?? {}),
+      // v2.9 R1 — caller-editable contextJson cannot plant gate/merge/retirement policy keys.
+      ...stripReservedDraftContextKeys(input.contextJson),
       ...(input.proposalKind ? { proposalKind: input.proposalKind } : {}),
       ...(input.mergeSourceIds && input.mergeSourceIds.length > 0 ? { mergeSourceIds: [...input.mergeSourceIds] } : {}),
       ...(input.mergeStrategy ? { mergeStrategy: input.mergeStrategy } : {}),
@@ -1709,7 +1754,8 @@ export class M2BotsFunctionsStore {
     const prevContext = parseJsonSafe<Record<string, unknown>>(revRow.context_json, {});
     const nextContext: Record<string, unknown> = {
       ...prevContext,
-      ...(patch.contextJson ?? {}),
+      // v2.9 R1 — same reserved-key strip on edit: a PATCH cannot overwrite controlled fields.
+      ...stripReservedDraftContextKeys(patch.contextJson),
       ...(patch.covers !== undefined ? { covers: [...patch.covers] } : {}),
       ...(patch.doesNotCover !== undefined ? { doesNotCover: [...patch.doesNotCover] } : {}),
       lastEditedBy: actorId,
@@ -1904,7 +1950,11 @@ export class M2BotsFunctionsStore {
     revisionId: string,
     actorId: string,
     approvalId?: string | null,
-    options?: { readonly requirePrediction?: boolean; readonly proposalKind?: string | null },
+    options?: {
+      readonly requirePrediction?: boolean;
+      /** TRUSTED server-side publish intent (R1): never sourced from caller-writable context. */
+      readonly trustedProposalKind?: "improve" | "deprecate" | "merge";
+    },
   ):
     | { readonly ok: true; readonly detail: FunctionDetailView; readonly revision: FunctionRevisionView }
     | { readonly ok: false; readonly code: string; readonly message: string } {
@@ -1948,9 +1998,7 @@ export class M2BotsFunctionsStore {
     const revNum = Number(revRow.revision);
     const now = nowIso();
     const ctx = parseJsonSafe<Record<string, unknown>>(revRow.context_json, {});
-    const proposalKind =
-      options?.proposalKind
-      ?? (typeof ctx.proposalKind === "string" && ctx.proposalKind.trim().length > 0 ? ctx.proposalKind : "improve");
+    const trustedProposalKind = options?.trustedProposalKind ?? "improve";
     const nextCovers = Array.isArray(ctx.covers)
       ? ctx.covers.map(String)
       : parseJsonSafe<string[]>(fnRow.covers_json, []);
@@ -1958,8 +2006,9 @@ export class M2BotsFunctionsStore {
       ? ctx.doesNotCover.map(String)
       : parseJsonSafe<string[]>(fnRow.does_not_cover_json, []);
 
-    // Phase v2.7 (W4.3): a `deprecate` proposal must actually RETIRE the function on publish.
-    const isDeprecateProposal = proposalKind.trim().toLowerCase() === "deprecate";
+    // Phase v2.7 (W4.3) + R1: only the explicit, trusted publish intent may RETIRE the function.
+    // `context_json.proposalKind` is caller-editable and is never consulted here.
+    const isDeprecateProposal = trustedProposalKind === "deprecate";
     const nextFunctionStatus: FunctionStatus = isDeprecateProposal ? "deprecated" : "published";
 
     let ready: {
@@ -1971,7 +2020,7 @@ export class M2BotsFunctionsStore {
     try {
       // v2.9 — ALL four gates are computed server-side from active cases + real observed samples.
       ready = this.evaluateRevisionPublishReadiness(fnRow, revRow, {
-        proposalKind,
+        trustedProposalKind,
         requirePrediction: options?.requirePrediction ?? true,
         predictionFirst: true,
         evaluatedAt: now,
@@ -2213,7 +2262,7 @@ export class M2BotsFunctionsStore {
         const fnRowAfter = this.db.prepare("SELECT * FROM sf_functions WHERE function_id = ?").get(targetId)!;
         const revRowAfter = this.db.prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ?").get(createdRevId)!;
         const ready = this.evaluateRevisionPublishReadiness(fnRowAfter, revRowAfter, {
-          proposalKind: "merge",
+          trustedProposalKind: "merge",
           evaluatedAt: now,
         });
         this.applyPublishedRevisionInTx({
@@ -2316,6 +2365,27 @@ export class M2BotsFunctionsStore {
     if (!existing) return null;
     const now = nowIso();
     const curRevId = strOrNull(existing.current_revision_id);
+    const currentStatus = String(existing.status);
+
+    // ── v2.9 R2 — no status-side bypass of the circuit breaker or reactivation without evidence ──
+    if (currentStatus === "blocked" && (status === "draft" || status === "review")) {
+      throw new FunctionAdmissionError(
+        "BLOCKED_FROZEN_UNTIL_UNBLOCK",
+        `职能当前处于熔断状态（blocked），不得降级为 ${status} 绕过解冻；必须由人类所有者绑定更高修复修订并发布（补齐 prediction / active 案例 / 实测样本后走统一解冻发布）`,
+      );
+    }
+    if (currentStatus === "blocked" && status === "published") {
+      throw new FunctionAdmissionError(
+        "UNBLOCK_REVISION_REQUIRED",
+        "blocked 职能不能直接重新启用旧 live 修订；必须绑定更高修复修订并通过统一发布闸口解冻",
+      );
+    }
+    if ((currentStatus === "deprecated" || currentStatus === "retired") && status === "published") {
+      throw new FunctionAdmissionError(
+        "FUNCTION_REACTIVATION_REQUIRES_NEW_REVISION",
+        "已弃用/退役职能不可直接重新启用当前旧修订；请使用 rollbackFunctionRevision 回到曾发布版本，或新建并发布新的修订",
+      );
+    }
 
     if (status === "published") {
       // v2.9 — `published` is never a raw column flip: the current revision must pass the SAME
@@ -2340,9 +2410,9 @@ export class M2BotsFunctionsStore {
         return this.getFunctionDetail(functionId);
       }
 
-      // Already-published current revision: re-enable (blocked / deprecated / draft label on a
-      // live revision). Same four-gate evaluator; the candidate-is-current-live policy tolerates
-      // no_regression=not_run「候选即当前基线」, while structure / size / replay still block.
+      // Already-published current revision on a currently `published` Function: same four-gate
+      // evaluator; candidate-is-current-live tolerates no_regression=not_run「候选即当前基线」,
+      // while structure / size / replay still block. (blocked/deprecated/retired were rejected above.)
       const ctx = parseJsonSafe<Record<string, unknown>>(revRow.context_json, {});
       const nextCovers = Array.isArray(ctx.covers)
         ? ctx.covers.map(String)
@@ -2352,8 +2422,8 @@ export class M2BotsFunctionsStore {
         : parseJsonSafe<string[]>(existing.does_not_cover_json, []);
       const ready = this.evaluateRevisionPublishReadiness(existing, revRow, {
         // Re-enabling a live revision is NOT a deprecate/merge proposal: no first-publish,
-        // deprecate or merge allowance may leak in from the revision's original context.
-        proposalKind: "improve",
+        // deprecate or merge allowance may leak in from the caller-editable context.
+        trustedProposalKind: "improve",
         requirePrediction: false,
         predictionFirst: false,
         evaluatedAt: now,
@@ -2439,8 +2509,18 @@ export class M2BotsFunctionsStore {
         ? options.executionId.trim().slice(0, 200)
         : null;
     const sourceRaw = options?.source;
-    const source: FunctionOutcomeSource =
+    // O1/Y1 — source is SERVER-DERIVED: candidate-revision (trial) samples are always 'trial',
+    // regardless of what the caller sent; a live target never records 'trial' (coerced to manual).
+    const requestedSource: FunctionOutcomeSource =
       sourceRaw && FUNCTION_OUTCOME_SOURCES.includes(sourceRaw) ? sourceRaw : isLiveTarget ? "tool" : "trial";
+    let source: FunctionOutcomeSource;
+    if (targetRevId !== null && !isLiveTarget) {
+      source = "trial";
+    } else if (requestedSource === "trial") {
+      source = "manual";
+    } else {
+      source = requestedSource;
+    }
     const actorKind =
       typeof options?.actorKind === "string" && options.actorKind.trim().length > 0 ? options.actorKind.trim() : "worker";
 

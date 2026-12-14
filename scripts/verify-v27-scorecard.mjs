@@ -739,19 +739,25 @@ async function main() {
       engine.recordFunctionOutcome(guardFnId, false, note, "runtime");
     }
     assert.equal(engine.getFunctionDetail(guardFnId).data.status, "blocked");
-    // Target `draft` on purpose: `published` would hit the separate publish policy first, and this
-    // assertion is specifically about the unfreeze human gate.
+    // R2 — a blocked Function may NOT be downgraded to draft/review to dodge the unfreeze gate.
     const botUnblock = engine.setFunctionStatus(guardFnId, "draft", "worker:c2", "hack", {
       actorKind: "worker",
     });
     assert.equal(botUnblock.ok, false, "C2#4: a non-human must NOT lift the circuit breaker");
-    assert.equal(botUnblock.code, "HUMAN_GATE_REQUIRED");
+    assert.equal(botUnblock.code, "BLOCKED_FROZEN_UNTIL_UNBLOCK");
     assert.equal(engine.getFunctionDetail(guardFnId).data.status, "blocked");
     const unrepairedUnblock = engine.setFunctionStatus(guardFnId, "draft", "owner", "直接解冻", {
       actorKind: "human",
     });
     assert.equal(unrepairedUnblock.ok, false, "C2#4: unfreezing without a newer revision must be refused");
-    assert.equal(unrepairedUnblock.code, "UNBLOCK_REVISION_REQUIRED");
+    assert.equal(unrepairedUnblock.code, "BLOCKED_FROZEN_UNTIL_UNBLOCK");
+    assert.equal(engine.getFunctionDetail(guardFnId).data.status, "blocked");
+    const noRepairPublish = engine.setFunctionStatus(guardFnId, "published", "owner", "无修复直接解冻", {
+      actorKind: "human",
+      humanApprovalVerified: true,
+    });
+    assert.equal(noRepairPublish.ok, false, "C2#4: unfreezing published without a newer revision must be refused");
+    assert.equal(noRepairPublish.code, "UNBLOCK_REVISION_REQUIRED");
     assert.equal(engine.getFunctionDetail(guardFnId).data.status, "blocked");
     const repairRev = engine.createFunctionRevisionDraft(
       guardFnId,

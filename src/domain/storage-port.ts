@@ -662,6 +662,9 @@ export interface StoragePort {
   findLinkedFunctionForScope(scopeId: string): { readonly functionId: string; readonly name: string } | null;
   /** v2.9: latest function_draft task timestamp (any status) + whether one is queued/running. */
   getFunctionDraftTaskState(scope: string): { readonly lastTaskAt: string | null; readonly activeTask: boolean };
+  /** v2.9 Y2: per-Function one-time auto-draft watermark (sf_meta). */
+  getFunctionDraftWatermark(functionId: string): string | null;
+  setFunctionDraftWatermark(functionId: string, iso: string): void;
   createFunction(
     input: {
       readonly slug: string;
@@ -702,7 +705,10 @@ export interface StoragePort {
     revisionId: string,
     actorId: string,
     approvalId?: string | null,
-    options?: { readonly requirePrediction?: boolean; readonly proposalKind?: string | null },
+    options?: {
+      readonly requirePrediction?: boolean;
+      readonly trustedProposalKind?: "improve" | "deprecate" | "merge";
+    },
   ):
     | { readonly ok: true; readonly detail: FunctionDetailView; readonly revision: FunctionRevisionView }
     | { readonly ok: false; readonly code: string; readonly message: string };

@@ -27,6 +27,31 @@ function parseOptionalRecord(raw: unknown): Record<string, unknown> | undefined 
   return undefined;
 }
 
+// R1 — panel-supplied draft contextJson may carry arbitrary metadata, but NEVER the reserved
+// gate/merge/retirement policy keys. (Server-trusted policy comes only from controlled args.)
+const RESERVED_DRAFT_CONTEXT_KEYS: ReadonlySet<string> = new Set([
+  "proposalKind",
+  "mergeStrategy",
+  "mergeSourceIds",
+  "mergedFrom",
+  "mergedFromSlugs",
+  "copiedStepCount",
+  "copiedCaseCount",
+  "autoWhyChange",
+  "trustedKind",
+]);
+
+function parseDraftContextJson(raw: unknown): Record<string, unknown> | undefined {
+  const rec = parseOptionalRecord(raw);
+  if (!rec) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(rec)) {
+    if (RESERVED_DRAFT_CONTEXT_KEYS.has(key)) continue;
+    out[key] = value;
+  }
+  return out;
+}
+
 export async function tryHandleBotsFunctionsRoutes(rctx: RouteContext): Promise<boolean> {
   const { method, subpath, seg, sp, isOwner, deps } = rctx;
 
@@ -318,7 +343,7 @@ export async function tryHandleBotsFunctionsRoutes(rctx: RouteContext): Promise<
           rootCause: typeof b.rootCause === "string" ? b.rootCause : undefined,
           predictionJson: parseOptionalRecord(b.predictionJson),
           gatesJson: parseOptionalRecord(b.gatesJson),
-          contextJson: parseOptionalRecord(b.contextJson),
+          contextJson: parseDraftContextJson(b.contextJson),
         },
         actor,
         rctx.panelAttribution(isOwner, actor),
@@ -349,16 +374,28 @@ export async function tryHandleBotsFunctionsRoutes(rctx: RouteContext): Promise<
     }
     const approvalId =
       typeof b.approvalId === "string" && b.approvalId.trim().length > 0 ? b.approvalId.trim() : null;
+    let publishIntent: "normal" | "deprecate" | undefined;
+    if (b.publishIntent !== undefined && b.publishIntent !== null && b.publishIntent !== "") {
+      if (b.publishIntent !== "deprecate" && b.publishIntent !== "normal") {
+        rctx.sendJson(400, false, null, {
+          code: "INVALID_PUBLISH_INTENT",
+          message: "publishIntent 仅接受 'deprecate'（省略即普通发布）；其它值一律拒绝",
+        });
+        return true;
+      }
+      publishIntent = b.publishIntent;
+    }
+    const publishAttr = rctx.panelAttribution(
+      isOwner,
+      actor,
+      approvalId ? `approval:${approvalId}` : "human_gate:function.publish",
+    );
     await rctx.respondDomain(
       deps.engine.publishFunctionRevision(
         revId,
         actor,
         approvalId,
-        rctx.panelAttribution(
-          isOwner,
-          actor,
-          approvalId ? `approval:${approvalId}` : "human_gate:function.publish",
-        ),
+        publishIntent ? { ...publishAttr, publishIntent } : publishAttr,
       ),
     );
     return true;
@@ -399,7 +436,7 @@ export async function tryHandleBotsFunctionsRoutes(rctx: RouteContext): Promise<
           predictionJson: parseOptionalRecord(b.predictionJson),
           gatesJson: parseOptionalRecord(b.gatesJson),
           memEntryId: typeof b.memEntryId === "string" ? b.memEntryId : null,
-          contextJson: parseOptionalRecord(b.contextJson),
+          contextJson: parseDraftContextJson(b.contextJson),
           proposalKind,
           mergeSourceIds: Array.isArray(b.mergeSourceIds) ? b.mergeSourceIds.map(String) : undefined,
           mergeStrategy: b.mergeStrategy === "deep_copy" ? "deep_copy" : undefined,

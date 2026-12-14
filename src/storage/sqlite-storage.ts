@@ -805,6 +805,8 @@ export class SqliteStorage implements StoragePort {
   listPublishedFunctionsDetailed() { return this.m2.listPublishedFunctionsDetailed(); }
   findLinkedFunctionForScope(scopeId: string) { return this.m4.findLinkedFunctionForScope(scopeId); }
   getFunctionDraftTaskState(scope: string) { return this.m4.getFunctionDraftTaskState(scope); }
+  getFunctionDraftWatermark(functionId: string) { return this.m4.getFunctionDraftWatermark(functionId); }
+  setFunctionDraftWatermark(functionId: string, iso: string) { return this.m4.setFunctionDraftWatermark(functionId, iso); }
   createFunction(input: Parameters<M2BotsFunctionsStore["createFunction"]>[0], actorId: string) { return this.m2.createFunction(input, actorId); }
   importFunctionPackage(pkg: Parameters<M2BotsFunctionsStore["importFunctionPackage"]>[0], actorId: string, publishImmediately?: boolean) { return this.m2.importFunctionPackage(pkg, actorId, publishImmediately); }
   getFunctionRevision(revisionId: string) { return this.m2.getFunctionRevision(revisionId); }

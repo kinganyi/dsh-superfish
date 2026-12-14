@@ -3399,6 +3399,22 @@ export class SuperfishEngine {
     const attrCheck = validateAttributionEnvelope(attr);
     if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
     try {
+      const beforeDetail = this.storage.getFunctionDetail(functionId);
+      // R2 — a blocked Function may not be downgraded to draft/review to dodge the unfreeze gate,
+      // and deprecated/retired Functions may not be re-activated on their old revision. Only a
+      // higher repair revision published through the four gates (or rollbackFunctionRevision) works.
+      if (beforeDetail && beforeDetail.status === "blocked" && (status === "draft" || status === "review")) {
+        return errResult(
+          "BLOCKED_FROZEN_UNTIL_UNBLOCK",
+          `职能「${beforeDetail.name}」当前处于熔断状态（blocked），不得降级为 ${status} 绕过解冻；必须由人类所有者绑定并发布更高修复修订（补齐 prediction、active 案例与实测样本后走统一解冻发布）`,
+        );
+      }
+      if (beforeDetail && (beforeDetail.status === "deprecated" || beforeDetail.status === "retired") && status === "published") {
+        return errResult(
+          "FUNCTION_REACTIVATION_REQUIRES_NEW_REVISION",
+          `职能「${beforeDetail.name}」当前为 ${beforeDetail.status}，不可直接把旧修订重新启用；请使用 rollbackFunctionRevision 回到曾发布版本，或新建并发布新的修订`,
+        );
+      }
       if (status === "published") {
         const pubCheck = this.evaluatePolicy({
           actorKind: attr.actorKind,
@@ -3425,8 +3441,11 @@ export class SuperfishEngine {
       // human owner and (b) a revision strictly newer than the live one — i.e. real repair evidence
       // instead of a single click. Identity comes from `actorKind`, never from a `"human:"` prefix.
       let unblockRevisionId: string | null = null;
-      if (status !== "blocked") {
-        const before = this.storage.getFunctionDetail(functionId);
+      // blocked -> deprecated/retired is allowed (not a return to service); skip the unfreeze path.
+      // blocked -> published goes through the human+higher-revision unblock branch; draft/review were
+      // already rejected above with BLOCKED_FROZEN_UNTIL_UNBLOCK.
+      const before = beforeDetail;
+      if (status !== "blocked" && status !== "deprecated" && status !== "retired") {
         if (before && before.status === "blocked") {
           if (attr.actorKind !== "human") {
             this.storage.appendAudit({
@@ -3719,7 +3738,7 @@ export class SuperfishEngine {
     revisionId: string,
     actorId: string,
     approvalId?: string | null,
-    options?: CallAttributionOptions,
+    options?: CallAttributionOptions & { readonly publishIntent?: "normal" | "deprecate" },
   ): DomainResult<{ readonly detail: FunctionDetailView; readonly revision: FunctionRevisionView }> {
     if (!revisionId || revisionId.trim().length === 0) {
       return errResult("INVALID_REVISION_ID", "修订版本 ID 不能为空");
@@ -3755,6 +3774,9 @@ export class SuperfishEngine {
     }
     const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
     if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    // R1 — trusted publish intent ONLY from the explicit engine option (route reads explicit body
+    // `publishIntent`). Never derived from editable revision context.
+    const trustedProposalKind = options?.publishIntent === "deprecate" ? "deprecate" : "improve";
 
     try {
       const pubCheck = this.evaluatePolicy({
@@ -3774,7 +3796,9 @@ export class SuperfishEngine {
       }
 
       const res = this.storage.runControlTx(() => {
-        const published = this.storage.publishFunctionRevision(revisionId.trim(), attr.actorId, approvalId ?? null);
+        const published = this.storage.publishFunctionRevision(revisionId.trim(), attr.actorId, approvalId ?? null, {
+          trustedProposalKind,
+        });
         if (!published.ok) return published;
         const traceId = nextId("trace");
         const evt = this.storage.appendEvent({
@@ -5245,7 +5269,7 @@ export class SuperfishEngine {
       // v2.9 — after a calibration case was distilled (edit_adopt included), maybe auto-enqueue a
       // function_draft task. Invoked after the storage transaction has committed (never inside).
       if (res.distilledCaseId) {
-        const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId);
+        const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId, res.distilledCaseId);
         if (auto) effects.push({ kind: "schedule_ai_task", taskId: auto.taskId, taskKind: "function_draft" });
       }
       return okResult(
@@ -5318,7 +5342,7 @@ export class SuperfishEngine {
       });
       const rejectEffects: Effect[] = [{ kind: "refresh_panel", scope: "evolution" }];
       if (res.distilledCaseId) {
-        const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId);
+        const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId, res.distilledCaseId);
         if (auto) rejectEffects.push({ kind: "schedule_ai_task", taskId: auto.taskId, taskKind: "function_draft" });
       }
       return okResult(
@@ -5644,7 +5668,7 @@ export class SuperfishEngine {
           decidedAt,
         });
         if (res.distilledCaseId) {
-          const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId);
+          const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId, res.distilledCaseId);
           if (auto) effects.push({ kind: "schedule_ai_task", taskId: auto.taskId, taskKind: "function_draft" });
         }
         return okResult(
@@ -5717,7 +5741,7 @@ export class SuperfishEngine {
       });
       const finalizeRejectEffects: Effect[] = [{ kind: "refresh_panel", scope: "evolution" }];
       if (res.distilledCaseId) {
-        const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId);
+        const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId, res.distilledCaseId);
         if (auto) finalizeRejectEffects.push({ kind: "schedule_ai_task", taskId: auto.taskId, taskKind: "function_draft" });
       }
       return okResult(
@@ -5764,7 +5788,7 @@ export class SuperfishEngine {
         { kind: "refresh_panel", scope: "evolution" },
       ];
       if (res.distilledCaseId) {
-        const auto = this.maybeEnqueueAutoFunctionDraft(params.scopeId);
+        const auto = this.maybeEnqueueAutoFunctionDraft(params.scopeId, res.distilledCaseId);
         if (auto) tagEffects.push({ kind: "schedule_ai_task", taskId: auto.taskId, taskKind: "function_draft" });
       }
       return okResult(res, tagEffects);
@@ -5779,7 +5803,10 @@ export class SuperfishEngine {
    * Only a confirmed scope -> Function mapping is used (never a guess). Enqueue failure is
    * non-fatal; callers must invoke this OUTSIDE any DB transaction.
    */
-  private maybeEnqueueAutoFunctionDraft(scopeId: string): { readonly taskId: string; readonly functionId: string } | null {
+  private maybeEnqueueAutoFunctionDraft(
+    scopeId: string,
+    justCreatedCaseId?: string,
+  ): { readonly taskId: string; readonly functionId: string } | null {
     try {
       const cleanScope = typeof scopeId === "string" ? scopeId.trim() : "";
       if (!cleanScope) return null;
@@ -5795,7 +5822,26 @@ export class SuperfishEngine {
       const scope = `function:${fnId}`;
       const state = this.storage.getFunctionDraftTaskState(scope);
       const lastTaskAt = state.lastTaskAt;
-      const newCases = lastTaskAt ? active.filter((c) => c.createdAt > lastTaskAt) : active;
+      // Y2 — no previous function_draft task: initialize a per-Function watermark ONCE from the
+      // existing active cases excluding the just-created one (max created_at), or epoch when this
+      // is the first-ever case. Legacy cases are history, never "new since last draft".
+      let baseline: string;
+      if (lastTaskAt) {
+        baseline = lastTaskAt;
+      } else {
+        let watermark = this.storage.getFunctionDraftWatermark(fnId);
+        if (watermark === null) {
+          let maxCreated = "";
+          for (const c of active) {
+            if (justCreatedCaseId && c.caseId === justCreatedCaseId) continue;
+            if (c.createdAt > maxCreated) maxCreated = c.createdAt;
+          }
+          watermark = maxCreated || "1970-01-01T00:00:00.000Z";
+          this.storage.setFunctionDraftWatermark(fnId, watermark);
+        }
+        baseline = watermark;
+      }
+      const newCases = active.filter((c) => c.createdAt > baseline);
       const minNewCases = positiveIntEnv("SUPERFISH_AUTO_DRAFT_MIN_NEW_CASES", 3);
       if (newCases.length < minNewCases) return null;
       if (state.activeTask) return null;
@@ -7915,17 +7961,32 @@ export class SuperfishEngine {
         } else {
           const detail = this.storage.getBotDetail(flagship.botId);
           if (detail) {
-            this.storage.updateBotVersion(
-              flagship.botId,
-              {
-                promptContent: FLAGSHIP_BOT_PROMPT,
-                whenText: FLAGSHIP_BOT_WHEN,
-                expectedText: FLAGSHIP_BOT_EXPECTED,
-                // Respect irreversible avoid_frozen if already frozen!
-                avoidText: detail.avoidFrozen ? detail.currentVersion?.avoidText : FLAGSHIP_BOT_AVOID,
-              },
-              attr.actorId,
-            );
+            // Y4 — the flagship BOT itself is idempotent too: only bump a new bot version / write a
+            // new prompt doc when the desired content actually differs from the current version
+            // (respecting irreversible avoid_frozen by keeping the frozen avoid text).
+            const cur = detail.currentVersion;
+            const desiredAvoid = detail.avoidFrozen
+              ? (cur?.avoidText ?? FLAGSHIP_BOT_AVOID)
+              : FLAGSHIP_BOT_AVOID;
+            const botContentChanged =
+              cur === null
+              || cur.promptText !== FLAGSHIP_BOT_PROMPT
+              || cur.whenText !== FLAGSHIP_BOT_WHEN
+              || cur.expectedText !== FLAGSHIP_BOT_EXPECTED
+              || cur.avoidText !== desiredAvoid;
+            if (botContentChanged) {
+              this.storage.updateBotVersion(
+                flagship.botId,
+                {
+                  promptContent: FLAGSHIP_BOT_PROMPT,
+                  whenText: FLAGSHIP_BOT_WHEN,
+                  expectedText: FLAGSHIP_BOT_EXPECTED,
+                  // Respect irreversible avoid_frozen if already frozen!
+                  avoidText: desiredAvoid,
+                },
+                attr.actorId,
+              );
+            }
           }
         }
 
@@ -7946,7 +8007,7 @@ export class SuperfishEngine {
           if (!newest) throw codedError("FLAGSHIP_PRESET_FAILED", "旗舰预设导入后未找到草案修订");
           const published = this.storage.publishFunctionRevision(newest.revisionId, attr.actorId, null, {
             requirePrediction: false,
-            proposalKind: "create",
+            trustedProposalKind: "improve",
           });
           if (!published.ok) throw codedError(published.code, published.message);
           fn = published.detail;

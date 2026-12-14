@@ -36,7 +36,7 @@ export function buildFunctionToolDefinitions(
       name: RECORD_OUTCOME_TOOL,
       description:
         "执行完某项 SuperFish 职能后回报本次执行结果（成功/失败 + 可选备注），用于观测记分、连续失败熔断保护与后续修订的实测证据。" +
-        "候选修订试运行时请传该候选的 revisionId（不会改变线上 failure_streak/status）；" +
+        "仅已挂载该职能的绑定 BOT 可上报当前 live 修订的执行结果；候选修订试运行 / 人工记录请走 owner 面板 API。" +
         "同一 revision 重复提交相同 executionId 幂等、不重复记分。",
       parameters: {
         type: "object",
@@ -47,7 +47,7 @@ export function buildFunctionToolDefinitions(
           },
           revisionId: {
             type: "string",
-            description: "可选：本次实际执行的修订版本 ID（试运行候选修订时必填，用于与线上基线区分）",
+            description: "可选：本次实际执行的修订版本 ID，只能等于该职能当前 live 修订（候选修订试运行请走 owner 面板 API）",
           },
           success: {
             type: "boolean",
@@ -74,6 +74,14 @@ export function buildFunctionToolDefinitions(
         if (!actor.ok) {
           return toolErrorResponse(RECORD_OUTCOME_TOOL, actor.error, actor.message);
         }
+        // O1 — only a real bound BOT (not a bare host-session placeholder / human) may report.
+        if (!actor.actorId || /^(?:session:|human:)/i.test(actor.actorId)) {
+          return toolErrorResponse(
+            RECORD_OUTCOME_TOOL,
+            "OUTCOME_ACTOR_NOT_AUTHORIZED",
+            "仅已绑定真实 BOT 且已挂载该职能的会话可上报执行结果；候选试运行/人工记录请走 owner 面板 API",
+          );
+        }
 
         const functionId = typeof args.functionId === "string" ? args.functionId.trim() : "";
         if (!functionId) {
@@ -91,6 +99,36 @@ export function buildFunctionToolDefinitions(
           typeof args.executionId === "string" && args.executionId.trim().length > 0
             ? args.executionId.trim()
             : undefined;
+
+        // O1 — must be a BOT that has this Function mounted; arbitrary sessions may not write
+        // samples to live Functions (no success-rate stuffing / no tripping someone else's breaker).
+        const botRes = deps.engine.getBotDetail(actor.actorId);
+        if (
+          !botRes.ok
+          || !botRes.data.mountedFunctions.some((f) => f.functionId === functionId)
+        ) {
+          return toolErrorResponse(
+            RECORD_OUTCOME_TOOL,
+            "OUTCOME_ACTOR_NOT_AUTHORIZED",
+            "仅已挂载该职能的绑定 BOT 可上报执行结果；候选试运行/人工记录请走 owner 面板 API",
+            { delegationRef: actor.delegationRef },
+          );
+        }
+        const fnRes = deps.engine.getFunctionDetail(functionId);
+        if (!fnRes.ok) {
+          return toolErrorResponse(RECORD_OUTCOME_TOOL, fnRes.code, fnRes.message, {
+            delegationRef: actor.delegationRef,
+          });
+        }
+        // Y1 — the tool is live-only; candidate-revision trial samples are owner/API-only.
+        if (revisionId !== undefined && revisionId !== fnRes.data.currentRevisionId) {
+          return toolErrorResponse(
+            RECORD_OUTCOME_TOOL,
+            "TRIAL_OUTCOME_REQUIRES_OWNER",
+            "工具仅可回报当前 live 修订的执行结果；候选修订试运行样本必须由人类所有者经面板 API 按 revisionId 记录",
+            { delegationRef: actor.delegationRef },
+          );
+        }
 
         const recordedBy = `tool:${RECORD_OUTCOME_TOOL}`;
         const res = deps.engine.recordFunctionOutcome(functionId, args.success, note, actor.actorId, {

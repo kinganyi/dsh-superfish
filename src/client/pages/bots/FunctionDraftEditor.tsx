@@ -364,7 +364,14 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
       onError({ code: saveRes.code, message: `发布前保存修改失败：${saveRes.message}` });
       return;
     }
-    const res = await superfishApi.publishFunctionRevision(selectedRev.revisionId, {});
+    // R1 — deprecate is an explicit, human-given publish intent; never inferred from editable
+    // context by the server. Only a revision the UI knows was created as a deprecate proposal
+    // carries it; every other publish is a normal improve publish.
+    const publishIntent = selectedRev.contextJson?.proposalKind === "deprecate" ? "deprecate" : undefined;
+    const res = await superfishApi.publishFunctionRevision(
+      selectedRev.revisionId,
+      publishIntent ? { publishIntent } : {},
+    );
     setBusyAction(null);
     setConfirmPublish(false);
     if (!res.ok) {

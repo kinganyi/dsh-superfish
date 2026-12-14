@@ -401,8 +401,12 @@ await test("W4.3. publishing a deprecate proposal flips function status to depre
     const submitted = engine.submitFunctionRevisionProposal(draft.data.revisionId, "owner");
     assert.equal(submitted.ok, true);
 
-    const published = st.publishFunctionRevision(draft.data.revisionId, "owner");
-    assert.ok(published, "publish must return the updated detail");
+    // R1 — deprecate is now an explicit, trusted publish intent (never inferred from editable
+    // context_json.proposalKind).
+    const published = st.publishFunctionRevision(draft.data.revisionId, "owner", null, {
+      trustedProposalKind: "deprecate",
+    });
+    assert.equal(published.ok, true, `deprecate publish must succeed: ${published.code ?? ""} ${published.message ?? ""}`);
     const row = st.controlDb
       .prepare("SELECT status FROM sf_functions WHERE function_id = ?")
       .get(fn.functionId);

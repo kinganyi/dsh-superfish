@@ -281,6 +281,28 @@ export class M4DecisionEvolutionStore {
     return { lastTaskAt: last ? String(last.created_at) : null, activeTask: active !== undefined };
   }
 
+  /**
+   * v2.9 Y2 — per-function one-time watermark for the automatic `function_draft` trigger. Stored in
+   * the existing `sf_meta` table (no migration): a Function with 29 legacy active cases must not
+   * treat all of them as "new" the first time an auto-draft is considered.
+   */
+  getFunctionDraftWatermark(functionId: string): string | null {
+    const row = this.controlDb
+      .prepare("SELECT value FROM sf_meta WHERE key = ?")
+      .get(`function_draft_auto_since:${functionId}`);
+    return row ? String(row.value) : null;
+  }
+
+  setFunctionDraftWatermark(functionId: string, iso: string): void {
+    const now = nowIso();
+    this.controlDb
+      .prepare(
+        `INSERT INTO sf_meta (key, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      )
+      .run(`function_draft_auto_since:${functionId}`, iso, now);
+  }
+
   private getCasesForScope(scopeId: string): {
     readonly fn: { readonly functionId: string; readonly name: string } | null;
     readonly cases: readonly ReplayCaseInput[];

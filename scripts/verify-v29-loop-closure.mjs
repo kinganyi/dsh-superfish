@@ -16,6 +16,13 @@
  *   J. rollbackFunctionRevision: CAS, human gate, boundary restore, ops/events/audit four slots.
  *   K. Case -> auto function_draft task trigger (signal threshold) + dedupe while queued.
  *   L. Skill markdown outcome-reporting guidance with functionId/revisionId.
+ *   R1. Editable contextJson proposalKind poison is ignored; reserved keys stripped; deprecate
+ *       only via explicit trusted publishIntent (engine / HTTP / client contract).
+ *   R2. blocked downgrade/reactivation bypass closed; real higher repair revision must publish;
+ *       deprecated/retired reactivation refused; candidateIsCurrentLive only for published Functions.
+ *   O1/Y1. Outcome tool is bound-BOT + mounted-Function-only, live-only; source server-derived.
+ *   Y2. Per-Function one-time watermark so legacy active cases are not counted as "new".
+ *   Y4. Flagship preset re-apply is idempotent for the flagship BOT version too.
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
@@ -437,25 +444,383 @@ try {
     assert.equal(String(functionRow(dFnId).status), "draft");
     assert.equal(String(revisionRow(dRevId).status), "draft");
 
-    // Re-enable path: take the live function offline, then re-publish its already-published
-    // current revision. Replay still must pass, while candidate==current-live no_regression=not_run
-    // is tolerated by the wrapper (never a synthetic pass).
+    // R2 — candidateIsCurrentLive only applies when the Function itself is currently `published`.
+    // Taking a live Function offline to draft and then re-publishing its old published revision
+    // gets no no_regression exemption: 「候选即当前基线」 is reported as not_run and blocks.
     const curLiveId = String(functionRow(strictFnId).current_revision_id);
-    const dep = engine.setFunctionStatus(strictFnId, "draft", "owner", "临时下架（重启用探针）");
+    const dep = engine.setFunctionStatus(strictFnId, "draft", "owner", "临时下架（重启用反例）");
     assert.equal(dep.ok, true, `take-offline failed: ${dep.code ?? ""} ${dep.message ?? ""}`);
     assert.equal(dep.data.status, "draft");
     assert.equal(String(revisionRow(curLiveId).status), "published", "going offline must not unpublish the live revision row");
-    const reenable = engine.setFunctionStatus(strictFnId, "published", "owner", "重新启用当前 live 修订");
-    assert.equal(reenable.ok, true, `re-enable failed: ${reenable.code ?? ""} ${reenable.message ?? ""}`);
-    assert.equal(reenable.data.status, "published");
-    assert.equal(reenable.data.currentRevisionId, curLiveId);
-    const reGates = JSON.parse(String(revisionRow(curLiveId).gates_json));
-    assert.equal(reGates.replay.status, "pass");
-    assert.equal(reGates.no_regression.status, "not_run");
-    assert.match(String(reGates.no_regression.detail), /候选即当前基线/);
-    assert.equal(reGates._policy.candidateIsCurrentLive, true);
-    assert.deepEqual(reGates._policy.blocking, []);
-    console.log("  [E] import(false) draft-only, import(true) blocked+rolled back, setFunctionStatus gated + re-enable OK");
+    const reenable = engine.setFunctionStatus(strictFnId, "published", "owner", "尝试直接重新启用当前旧修订");
+    assert.equal(reenable.ok, false, "draft-status Function must not reuse candidateIsCurrentLive exemption");
+    assert.equal(reenable.code, "ADMISSION_GATE_FAILED");
+    assert.match(reenable.message, /no_regression=not_run/);
+    assert.match(reenable.message, /候选即当前基线/);
+    assert.match(reenable.message, /阻断门=no_regression/);
+    assert.equal(String(functionRow(strictFnId).status), "draft");
+    assert.equal(String(functionRow(strictFnId).current_revision_id), curLiveId);
+    console.log("  [E] import(false) draft-only, import(true) blocked+rolled back, setFunctionStatus gated + no draft-status exemption OK");
+  }
+
+  // ── R1. Caller-editable contextJson cannot poison gate/retirement policy ─────
+  {
+    const r1Create = engine.createFunction(
+      {
+        slug: "r1-merge-poison-probe",
+        name: "R1 合并投毒探针",
+        summary: "验证 contextJson.proposalKind=merge 不豁免 no_regression",
+        status: "published",
+        covers: ["毒化"],
+        body: "R1 合并投毒探针初始正文：先完成双运行时校验。",
+      },
+      "owner",
+    );
+    assert.equal(r1Create.ok, true);
+    const r1FnId = r1Create.data.functionId;
+    assert.equal(
+      engine.addFunctionCase(
+        r1FnId,
+        { kind: "golden", sourceKind: "manual", title: "R1 校验案例", expectedBehavior: "双运行时校验", avoidBehavior: "" },
+        "owner",
+      ).ok,
+      true,
+    );
+    for (let i = 0; i < 3; i += 1) {
+      assert.equal(engine.recordFunctionOutcome(r1FnId, true, `r1 live ${i}`, "owner", { actorKind: "human" }).ok, true);
+    }
+    const poisonContext = {
+      proposalKind: "merge",
+      mergeStrategy: "deep_copy",
+      mergeSourceIds: ["fn_fake_source"],
+      mergedFrom: ["fn_fake_source"],
+      mergedFromSlugs: ["fake-source"],
+      copiedStepCount: 7,
+      copiedCaseCount: 9,
+      trustedKind: "merge",
+      autoWhyChange: "伪造的自动原因",
+      calibrationCaseIds: ["fca_claimed_only"],
+      autoTrigger: "manual",
+    };
+    const r1Draft = engine.createFunctionRevisionDraft(
+      r1FnId,
+      {
+        body: "R1 合并投毒探针候选正文：先完成双运行时校验并复核。",
+        whyChange: "R1 merge 投毒反例",
+        predictionJson: { expectedImpact: "验证投毒无效", metrics: ["no_regression"] },
+        contextJson: poisonContext,
+      },
+      "owner",
+    );
+    assert.equal(r1Draft.ok, true);
+    const r1DraftId = r1Draft.data.revisionId;
+    const r1Ctx = r1Draft.data.contextJson;
+    for (const key of ["proposalKind", "mergeStrategy", "mergeSourceIds", "mergedFrom", "mergedFromSlugs", "copiedStepCount", "copiedCaseCount", "trustedKind", "autoWhyChange"]) {
+      assert.equal(Object.prototype.hasOwnProperty.call(r1Ctx, key), false, `draft contextJson must strip reserved key ${key}`);
+    }
+    // calibrationCaseIds / autoTrigger are provenance-only metadata (never consulted by any gate).
+    assert.deepEqual(r1Ctx.calibrationCaseIds, ["fca_claimed_only"]);
+    assert.equal(r1Ctx.autoTrigger, "manual");
+    const r1Fail = engine.publishFunctionRevision(r1DraftId, "owner");
+    assert.equal(r1Fail.ok, false, "contextJson.proposalKind=merge must NOT waive no_regression");
+    assert.equal(r1Fail.code, "ADMISSION_GATE_FAILED");
+    assert.match(r1Fail.message, /replay=pass/);
+    assert.match(r1Fail.message, /no_regression=not_run/);
+    assert.match(r1Fail.message, /阻断门=no_regression/);
+    assert.equal(String(functionRow(r1FnId).current_revision_id), r1Create.data.currentRevisionId);
+    assert.equal(String(functionRow(r1FnId).status), "published");
+
+    // — deprecate poison: contextJson from caller never retires the Function nor waives gates.
+    const r1DepCreate = engine.createFunction(
+      {
+        slug: "r1-deprecate-poison-probe",
+        name: "R1 弃用投毒探针",
+        summary: "验证 contextJson.proposalKind=deprecate 不豁免门也不退役",
+        status: "published",
+        covers: ["毒化"],
+        body: "R1 弃用投毒探针初始正文：先完成双运行时校验。",
+      },
+      "owner",
+    );
+    assert.equal(r1DepCreate.ok, true);
+    const r1DepFnId = r1DepCreate.data.functionId;
+    assert.equal(
+      engine.addFunctionCase(
+        r1DepFnId,
+        { kind: "golden", sourceKind: "manual", title: "R1 弃用校验案例", expectedBehavior: "双运行时校验", avoidBehavior: "" },
+        "owner",
+      ).ok,
+      true,
+    );
+    for (let i = 0; i < 3; i += 1) {
+      assert.equal(engine.recordFunctionOutcome(r1DepFnId, true, `r1dep live ${i}`, "owner", { actorKind: "human" }).ok, true);
+    }
+    // Controlled proposalKind "deprecate" is set via the explicit typed field; a later PATCH
+    // contextJson with proposalKind:"merge" must NOT overwrite it (reserved key stripped).
+    const r1DepDraft = engine.createFunctionRevisionDraft(
+      r1DepFnId,
+      {
+        body: "R1 弃用投毒探针候选正文：先完成双运行时校验并补齐证据。",
+        whyChange: "R1 deprecate 投毒反例",
+        predictionJson: { expectedImpact: "验证退役只凭可信 intent", metrics: ["status"] },
+        proposalKind: "deprecate",
+      },
+      "owner",
+    );
+    assert.equal(r1DepDraft.ok, true);
+    const r1DepDraftId = r1DepDraft.data.revisionId;
+    const patchPoison = engine.updateFunctionRevisionDraft(
+      r1DepDraftId,
+      {
+        contextJson: {
+          proposalKind: "merge",
+          mergeStrategy: "deep_copy",
+          mergeSourceIds: ["fn_fake"],
+          trustedKind: "deprecate",
+        },
+      },
+      "owner",
+    );
+    assert.equal(patchPoison.ok, true);
+    assert.equal(patchPoison.data.contextJson.proposalKind, "deprecate", "PATCH must not overwrite controlled proposalKind");
+    assert.equal(Object.prototype.hasOwnProperty.call(patchPoison.data.contextJson, "mergeStrategy"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(patchPoison.data.contextJson, "mergeSourceIds"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(patchPoison.data.contextJson, "trustedKind"), false);
+
+    const r1DepNoEvidence = engine.publishFunctionRevision(r1DepDraftId, "owner");
+    assert.equal(r1DepNoEvidence.ok, false, "context proposalKind=deprecate must NOT waive gates on a normal publish");
+    assert.equal(r1DepNoEvidence.code, "ADMISSION_GATE_FAILED");
+    assert.match(r1DepNoEvidence.message, /no_regression=not_run/);
+    assert.match(r1DepNoEvidence.message, /阻断门=no_regression/);
+    assert.equal(String(functionRow(r1DepFnId).status), "published", "normal publish without trusted intent must not deprecate");
+
+    for (let i = 0; i < 3; i += 1) {
+      const o = engine.recordFunctionOutcome(r1DepFnId, true, `r1dep trial ${i}`, "owner", {
+        actorKind: "human",
+        revisionId: r1DepDraftId,
+      });
+      assert.equal(o.ok, true);
+      assert.equal(o.data.trial, true);
+    }
+    const r1DepNormalPublish = engine.publishFunctionRevision(r1DepDraftId, "owner");
+    assert.equal(r1DepNormalPublish.ok, true, `normal publish with evidence failed: ${r1DepNormalPublish.message ?? ""}`);
+    assert.equal(r1DepNormalPublish.data.detail.status, "published", "normal publish must keep status published (not deprecated)");
+    assert.equal(r1DepNormalPublish.data.revision.gatesJson._policy.trustedProposalKind, "improve");
+    assert.equal(String(functionRow(r1DepFnId).status), "published");
+
+    // New draft whose CALLER contextJson claims deprecate: key is stripped at creation and the
+    // normal publish is blocked by no_regression (not retired).
+    const r1DepCtxDraft = engine.createFunctionRevisionDraft(
+      r1DepFnId,
+      {
+        body: "R1 弃用投毒探针第二候选：先完成双运行时校验并补齐证据。",
+        whyChange: "R1 初始 context deprecate 投毒",
+        predictionJson: { expectedImpact: "验证初始 context 投毒无效", metrics: ["status"] },
+        contextJson: { proposalKind: "deprecate" },
+      },
+      "owner",
+    );
+    assert.equal(r1DepCtxDraft.ok, true);
+    assert.equal(Object.prototype.hasOwnProperty.call(r1DepCtxDraft.data.contextJson, "proposalKind"), false);
+    const r1DepCtxPublish = engine.publishFunctionRevision(r1DepCtxDraft.data.revisionId, "owner");
+    assert.equal(r1DepCtxPublish.ok, false);
+    assert.equal(r1DepCtxPublish.code, "ADMISSION_GATE_FAILED");
+    assert.equal(String(functionRow(r1DepFnId).status), "published");
+    assert.equal(String(functionRow(r1DepFnId).current_revision_id), r1DepDraftId);
+
+    // — HTTP publish route: explicit body publishIntent is the only deprecate trigger.
+    const r1HttpCreate = engine.createFunction(
+      {
+        slug: "r1-http-deprecate-probe",
+        name: "R1 HTTP 弃用探针",
+        summary: "验证显式 publishIntent=deprecate 的受控发布与弃用后禁止直接重启用",
+        status: "published",
+        covers: ["v1覆盖"],
+        doesNotCover: ["v1排除"],
+        body: "R1 HTTP 弃用探针初始正文。",
+      },
+      "owner",
+    );
+    assert.equal(r1HttpCreate.ok, true);
+    const r1HttpFnId = r1HttpCreate.data.functionId;
+    const r1HttpV1 = r1HttpCreate.data.currentRevisionId;
+    const r1HttpDraft = engine.createFunctionRevisionDraft(
+      r1HttpFnId,
+      {
+        body: "R1 HTTP 弃用探针弃用正文：该职能已过时，建议弃用。",
+        whyChange: "由人类显式弃用",
+        predictionJson: { expectedImpact: "减少冗余", metrics: ["冗余数"] },
+        proposalKind: "deprecate",
+      },
+      "owner",
+    );
+    assert.equal(r1HttpDraft.ok, true);
+    const r1HttpDraftId = r1HttpDraft.data.revisionId;
+    const badIntent = await callApi(
+      handle.panelHandler,
+      "POST",
+      `/superfish/api/functions/revisions/${r1HttpDraftId}/publish`,
+      { publishIntent: "merge" },
+    );
+    assert.equal(badIntent.statusCode, 400);
+    assert.equal(badIntent.json.ok, false);
+    assert.equal(badIntent.json.error?.code, "INVALID_PUBLISH_INTENT");
+    assert.equal(String(functionRow(r1HttpFnId).status), "published");
+    const depIntent = await callApi(
+      handle.panelHandler,
+      "POST",
+      `/superfish/api/functions/revisions/${r1HttpDraftId}/publish`,
+      { publishIntent: "deprecate" },
+    );
+    assert.equal(depIntent.statusCode, 200, `explicit deprecate publish failed: ${JSON.stringify(depIntent.json).slice(0, 400)}`);
+    assert.equal(depIntent.json.ok, true);
+    assert.equal(depIntent.json.data.detail.status, "deprecated");
+    assert.equal(depIntent.json.data.detail.currentRevisionId, r1HttpDraftId);
+    assert.equal(depIntent.json.data.revision.gatesJson._policy.trustedProposalKind, "deprecate");
+    assert.ok(revisionRow(r1HttpDraftId).boundary_snapshot_at, "deprecate publish must record a boundary snapshot");
+    assert.equal(String(revisionRow(r1HttpV1).status), "superseded");
+
+    // R2 — deprecated → published directly is refused (no candidateIsCurrentLive exemption).
+    const reactivate = engine.setFunctionStatus(r1HttpFnId, "published", "owner", "尝试直接重新启用弃用职能");
+    assert.equal(reactivate.ok, false);
+    assert.equal(reactivate.code, "FUNCTION_REACTIVATION_REQUIRES_NEW_REVISION");
+    assert.equal(String(functionRow(r1HttpFnId).status), "deprecated");
+    assert.equal(String(functionRow(r1HttpFnId).current_revision_id), r1HttpDraftId);
+    // rollback restores the pre-deprecation published revision.
+    const unDeprecate = engine.rollbackFunctionRevision(r1HttpFnId, r1HttpV1, r1HttpDraftId, "撤销弃用，回到 v1", "owner");
+    assert.equal(unDeprecate.ok, true, `rollback from deprecated failed: ${unDeprecate.code ?? ""} ${unDeprecate.message ?? ""}`);
+    assert.equal(unDeprecate.data.detail.status, "published");
+    assert.equal(unDeprecate.data.detail.currentRevisionId, r1HttpV1);
+    assert.equal(String(revisionRow(r1HttpV1).status), "published");
+    assert.equal(String(revisionRow(r1HttpDraftId).status), "rolled_back");
+    console.log("  [R1] contextJson proposalKind poison ignored + reserved keys stripped + trusted publishIntent deprecate + deprecated reactivation guard/rollback OK");
+  }
+
+  // ── R2. blocked two-step bypass closed; real repair revision required ────────
+  {
+    const r2Create = engine.createFunction(
+      {
+        slug: "r2-blocked-probe",
+        name: "R2 熔断绕过探针",
+        summary: "验证 blocked 不得降级绕过且必须真正发布更高修复修订",
+        status: "published",
+        covers: ["熔断"],
+        doesNotCover: ["不接受未修复解冻"],
+        body: "R2 熔断解冻探针初始正文：先完成双运行时校验。",
+      },
+      "owner",
+    );
+    assert.equal(r2Create.ok, true);
+    const r2FnId = r2Create.data.functionId;
+    const r2V1 = r2Create.data.currentRevisionId;
+    assert.equal(
+      engine.addFunctionCase(
+        r2FnId,
+        { kind: "golden", sourceKind: "manual", title: "R2 校验案例", expectedBehavior: "双运行时校验", avoidBehavior: "" },
+        "owner",
+      ).ok,
+      true,
+    );
+    for (let i = 0; i < 3; i += 1) {
+      const f = engine.recordFunctionOutcome(r2FnId, false, `r2 live failure ${i}`, "runtime", { actorKind: "worker" });
+      assert.equal(f.ok, true);
+    }
+    const r2Blocked = functionRow(r2FnId);
+    assert.equal(String(r2Blocked.status), "blocked");
+    assert.equal(Number(r2Blocked.failure_streak), 3);
+    assert.equal(JSON.parse(String(revisionRow(r2V1).observed_json)).successCount, 0);
+
+    const r2Draft = engine.createFunctionRevisionDraft(
+      r2FnId,
+      {
+        body: "R2 熔断解冻探针修复正文：先完成双运行时校验并逐项复核证据。",
+        whyChange: "修复连续失败根因",
+      },
+      "owner",
+    );
+    assert.equal(r2Draft.ok, true);
+    const r2V2 = r2Draft.data.revisionId;
+    const r2HumanOpts = { actorKind: "human", humanApprovalVerified: true, unblockRevisionId: r2V2 };
+
+    for (const bypassStatus of ["draft", "review"]) {
+      const bypass = engine.setFunctionStatus(r2FnId, bypassStatus, "owner", "尝试降级绕过熔断", {
+        actorKind: "human",
+        humanApprovalVerified: true,
+      });
+      assert.equal(bypass.ok, false, `blocked -> ${bypassStatus} must be rejected`);
+      assert.equal(bypass.code, "BLOCKED_FROZEN_UNTIL_UNBLOCK");
+      const row = functionRow(r2FnId);
+      assert.equal(String(row.status), "blocked", "rejected downgrade must keep status blocked");
+      assert.equal(String(row.current_revision_id), r2V1);
+      assert.equal(Number(row.failure_streak), 3);
+    }
+
+    // blocked -> published without prediction: rejected, still blocked on the OLD revision.
+    const r2NoPred = engine.setFunctionStatus(r2FnId, "published", "owner", "无预测解冻", r2HumanOpts);
+    assert.equal(r2NoPred.ok, false);
+    assert.equal(r2NoPred.code, "PREDICTION_REQUIRED");
+    assert.equal(String(functionRow(r2FnId).status), "blocked");
+    assert.equal(String(functionRow(r2FnId).current_revision_id), r2V1);
+    assert.equal(Number(functionRow(r2FnId).failure_streak), 3);
+
+    const r2Pred = engine.updateFunctionRevisionDraft(
+      r2V2,
+      { predictionJson: { expectedImpact: "修复连续失败", metrics: ["回归成功率"] } },
+      "owner",
+    );
+    assert.equal(r2Pred.ok, true);
+    const r2NoSamples = engine.setFunctionStatus(r2FnId, "published", "owner", "无样本解冻", r2HumanOpts);
+    assert.equal(r2NoSamples.ok, false);
+    assert.equal(r2NoSamples.code, "ADMISSION_GATE_FAILED");
+    assert.match(r2NoSamples.message, /replay=pass/);
+    assert.match(r2NoSamples.message, /no_regression=not_run/);
+    assert.match(r2NoSamples.message, /阻断门=no_regression/);
+    assert.equal(String(functionRow(r2FnId).status), "blocked");
+    assert.equal(String(functionRow(r2FnId).current_revision_id), r2V1);
+    assert.equal(Number(functionRow(r2FnId).failure_streak), 3);
+
+    for (let i = 0; i < 3; i += 1) {
+      const t = engine.recordFunctionOutcome(r2FnId, true, `r2 repair trial ${i}`, "owner", {
+        actorKind: "human",
+        revisionId: r2V2,
+      });
+      assert.equal(t.ok, true);
+      assert.equal(t.data.trial, true);
+      assert.equal(t.data.circuitBroken, false);
+    }
+    const stillBlocked = functionRow(r2FnId);
+    assert.equal(String(stillBlocked.status), "blocked");
+    assert.equal(Number(stillBlocked.failure_streak), 3);
+    assert.equal(String(stillBlocked.current_revision_id), r2V1);
+
+    const r2Unblocked = engine.setFunctionStatus(r2FnId, "published", "owner", "证据齐全后解冻", r2HumanOpts);
+    assert.equal(r2Unblocked.ok, true, `unfreeze with repair evidence failed: ${r2Unblocked.code ?? ""} ${r2Unblocked.message ?? ""}`);
+    assert.equal(r2Unblocked.data.status, "published");
+    assert.equal(r2Unblocked.data.currentRevisionId, r2V2, "unfreeze must publish the higher repair revision");
+    assert.equal(Number(r2Unblocked.data.failureStreak), 0);
+    assert.equal(String(functionRow(r2FnId).current_revision_id), r2V2);
+    assert.equal(Number(functionRow(r2FnId).failure_streak), 0);
+    assert.equal(String(revisionRow(r2V1).status), "superseded");
+    assert.equal(String(revisionRow(r2V2).status), "published");
+
+    // blocked -> published without any newer revision remains UNBLOCK_REVISION_REQUIRED.
+    const r2NoRepairCreate = engine.createFunction(
+      { slug: "r2-norepair-probe", name: "R2 无修复修订探针", summary: "无修复解冻继续被拒", status: "published", body: "无修复探针正文。" },
+      "owner",
+    );
+    assert.equal(r2NoRepairCreate.ok, true);
+    const r2NoRepairId = r2NoRepairCreate.data.functionId;
+    for (let i = 0; i < 3; i += 1) {
+      engine.recordFunctionOutcome(r2NoRepairId, false, `nr failure ${i}`, "runtime", { actorKind: "worker" });
+    }
+    const noRepair = engine.setFunctionStatus(r2NoRepairId, "published", "owner", "无新修订直接解冻", {
+      actorKind: "human",
+      humanApprovalVerified: true,
+    });
+    assert.equal(noRepair.ok, false);
+    assert.equal(noRepair.code, "UNBLOCK_REVISION_REQUIRED");
+    assert.equal(String(functionRow(r2NoRepairId).status), "blocked");
+    console.log("  [R2] blocked downgrade rejected + old-revision reactivation impossible + real higher revision published on unfreeze OK");
   }
 
   // ── F. mergeFunctions through the same gate ─────────────────────────────────
@@ -560,6 +925,12 @@ try {
     assert.deepEqual(firstRev.gatesJson._policy.coldStart, { replay: true, noRegression: true });
     assert.equal(pm1.data.steps.length, 4);
     const revCount1 = pm1.data.revisions.length;
+    const flagshipBotId = p1.data.botId;
+    const botVersionCount1 = Number(
+      readDb((db) => db.prepare("SELECT count(*) AS n FROM sf_bot_versions WHERE bot_id = ?").get(flagshipBotId)).n,
+    );
+    const botActiveVersion1 = engine.getBotDetail(flagshipBotId).data.activeVersion;
+    assert.equal(botVersionCount1, 1, "first flagship preset seeds exactly one bot version");
 
     const p2 = engine.applyFlagshipPreset("owner");
     assert.equal(p2.ok, true, `flagship preset re-apply must be idempotent: ${p2.code ?? ""} ${p2.message ?? ""}`);
@@ -567,13 +938,19 @@ try {
     assert.equal(pm2.data.currentRevisionId, firstRevId, "identical preset re-apply must not create/switch revision");
     assert.equal(pm2.data.revisions.length, revCount1, "identical preset re-apply must not add a revision");
     assert.equal(p2.data.functionId, pm1.data.functionId);
+    // Y4 — the flagship BOT itself must not get a fresh bot version / prompt doc on a no-op re-apply.
+    const botVersionCount2 = Number(
+      readDb((db) => db.prepare("SELECT count(*) AS n FROM sf_bot_versions WHERE bot_id = ?").get(flagshipBotId)).n,
+    );
+    assert.equal(botVersionCount2, botVersionCount1, "identical preset re-apply must not create a new bot version");
+    assert.equal(engine.getBotDetail(flagshipBotId).data.activeVersion, botActiveVersion1);
 
     const bot = engine.applyFlagshipPreset("worker:fake", { actorKind: "worker", humanApprovalVerified: true });
     assert.equal(bot.ok, false, "non-human must not apply flagship preset");
     assert.ok(["HUMAN_GATE_REQUIRED", "POLICY_DENIED"].includes(bot.code), `unexpected code ${bot.code}`);
     const pm3 = engine.getFunctionDetail("super-agent-pm");
     assert.equal(pm3.data.revisions.length, revCount1, "denied preset must not add revisions");
-    console.log("  [G] flagship preset human gate + cold-start first publish + idempotent re-apply OK");
+    console.log("  [G] flagship preset human gate + cold-start first publish + function AND bot-version idempotence OK");
   }
 
   // ── H. Outcome ledger: trial isolation, idempotency, breaker, utility ─────────
@@ -624,11 +1001,17 @@ try {
         actorKind: "worker",
         revisionId: outDraftId,
         executionId: execId,
-        source: "trial",
+        // O1/Y1 — caller cannot relabel a candidate trial sample as `tool`: server derives `trial`.
+        source: execId === "exec-3" ? "tool" : "trial",
       });
       assert.equal(t.ok, true);
       assert.equal(t.data.trial, true);
     }
+    const disguisedTrial = readDb((db) =>
+      db.prepare("SELECT * FROM sf_function_outcome_samples WHERE execution_id = 'exec-3'").get(),
+    );
+    assert.ok(disguisedTrial);
+    assert.equal(String(disguisedTrial.source), "trial", "candidate trial source must be server-derived 'trial'");
     const t3 = engine.recordFunctionOutcome(outFnId, false, "候选试运行样本 4", "worker:trial-runner", {
       actorKind: "worker",
       revisionId: outDraftId,
@@ -658,7 +1041,11 @@ try {
 
     // Live consecutive failures -> circuit breaker at 3 -> status blocked.
     for (let i = 0; i < 3; i += 1) {
-      const l = engine.recordFunctionOutcome(outFnId, false, `线上失败 ${i}`, "runtime", { actorKind: "worker" });
+      const l = engine.recordFunctionOutcome(outFnId, false, `线上失败 ${i}`, "runtime", {
+        actorKind: "worker",
+        // live target with source "trial" is coerced to "manual" (never stored as 'trial').
+        ...(i === 0 ? { executionId: "live-exec-0", source: "trial" } : {}),
+      });
       assert.equal(l.ok, true, `live outcome failed: ${l.message ?? ""}`);
       assert.equal(l.data.trial, false);
       assert.equal(l.data.revisionId, outLiveId);
@@ -671,6 +1058,11 @@ try {
         assert.equal(l.data.detail.failureStreak, 3);
       }
     }
+    const liveCoerced = readDb((db) =>
+      db.prepare("SELECT * FROM sf_function_outcome_samples WHERE execution_id = 'live-exec-0'").get(),
+    );
+    assert.ok(liveCoerced);
+    assert.equal(String(liveCoerced.source), "manual", "live target must never record source 'trial'");
     const blockedRow = functionRow(outFnId);
     assert.equal(String(blockedRow.status), "blocked");
     assert.equal(Number(blockedRow.failure_streak), 3);
@@ -728,6 +1120,16 @@ try {
       assert.throws(() => toolsEngine[forbidden], /ENGINE_SCOPE_VIOLATION/, `EngineForTools must block ${forbidden}`);
     }
 
+    // O1 — the outcome tool is restricted to a BOUND real BOT that has this Function mounted.
+    // Set up: bot created -> function mounted -> host session bound to that bot.
+    const toolBotRes = engine.createBot({ name: "工具上报 BOT" }, "owner");
+    assert.equal(toolBotRes.ok, true, `create tool bot failed: ${toolBotRes.message ?? ""}`);
+    const toolBotId = toolBotRes.data.botId;
+    const mountRes = engine.mountBotFunction(toolBotId, toolFnId, "outcome tool live reporting", "owner");
+    assert.equal(mountRes.ok, true, `mount function on tool bot failed: ${mountRes.message ?? ""}`);
+    const sessRes = engine.upsertSession({ host: "dsh", sessionId: "host-session-tool-1", botId: toolBotId });
+    assert.equal(sessRes.ok, true, `bind host session to tool bot failed: ${sessRes.message ?? ""}`);
+
     const exec = { callId: "call-tool-1", agent: { id: "host-session-tool-1" } };
     const toolRes = await def.execute(
       { functionId: toolFnId, success: true, note: "tool ok", executionId: "tool-exec-1" },
@@ -747,7 +1149,7 @@ try {
     );
     assert.ok(toolAudit, "tool outcome must be audited");
     assert.equal(toolAudit.actorKind, "bot");
-    assert.equal(toolAudit.actorId, "session:host-session-tool-1");
+    assert.equal(toolAudit.actorId, toolBotId);
     assert.equal(toolAudit.onBehalfOf, null);
     assert.equal(toolAudit.recordedBy, "tool:superfish_record_function_outcome");
     assert.equal(toolAudit.delegationRef, "call-tool-1");
@@ -771,7 +1173,45 @@ try {
     assert.equal(badArgs.error, "INVALID_OUTCOME");
     const missingFn = await def.execute({ functionId: "fn_does_not_exist", success: true }, exec);
     assert.equal(missingFn.ok, false);
-    assert.equal(missingFn.error, "FUNCTION_NOT_FOUND");
+    assert.equal(missingFn.error, "OUTCOME_ACTOR_NOT_AUTHORIZED");
+
+    // Negative O1: an unbound host session (placeholder actor `session:<id>`) may not report at all.
+    const unboundExec = { callId: "call-unbound", agent: { id: "host-session-unbound-1" } };
+    const unboundRes = await def.execute(
+      { functionId: toolFnId, success: true, note: "unbound attempt", executionId: "unbound-exec-1" },
+      unboundExec,
+    );
+    assert.equal(unboundRes.ok, false, "unbound session must not record outcomes");
+    assert.equal(unboundRes.error, "OUTCOME_ACTOR_NOT_AUTHORIZED");
+    assert.equal(
+      readDb((db) => db.prepare("SELECT sample_id FROM sf_function_outcome_samples WHERE execution_id = 'unbound-exec-1'").get()),
+      undefined,
+      "unbound session attempt must write no sample row",
+    );
+    // Negative O1: a bound BOT that does NOT have this Function mounted is rejected too.
+    const otherBotRes = engine.createBot({ name: "未挂载 BOT" }, "owner");
+    assert.equal(otherBotRes.ok, true);
+    const otherBotId = otherBotRes.data.botId;
+    assert.equal(
+      engine.upsertSession({ host: "dsh", sessionId: "host-session-other-bot", botId: otherBotId }).ok,
+      true,
+    );
+    const unmountedRes = await def.execute(
+      { functionId: toolFnId, success: true, note: "unmounted attempt", executionId: "unmounted-exec-1" },
+      { callId: "call-unmounted", agent: { id: "host-session-other-bot" } },
+    );
+    assert.equal(unmountedRes.ok, false, "bound BOT without the function mounted must be rejected");
+    assert.equal(unmountedRes.error, "OUTCOME_ACTOR_NOT_AUTHORIZED");
+    assert.equal(outcomeSampleCount(toolFnId, toolLiveId), 1, "rejected tool calls must not add samples");
+
+    // Negative Y1: the tool cannot write candidate-revision trial samples (owner/API only).
+    const toolTrial = await def.execute(
+      { functionId: toolFnId, revisionId: toolDraftId, success: true, note: "tool trial attempt" },
+      exec,
+    );
+    assert.equal(toolTrial.ok, false, "tool must not accept a non-live candidate revisionId");
+    assert.equal(toolTrial.error, "TRIAL_OUTCOME_REQUIRES_OWNER");
+    assert.equal(outcomeSampleCount(toolFnId, toolDraftId), 0, "rejected tool trial must write no sample");
 
     // Owner HTTP outcome route (live sample).
     const apiOk = await callApi(handle.panelHandler, "POST", `/superfish/api/functions/${toolFnId}/outcome`, {
@@ -811,6 +1251,11 @@ try {
     assert.equal(apiTrial.json.ok, true, `api trial failed: ${JSON.stringify(apiTrial.json).slice(0, 300)}`);
     assert.equal(apiTrial.json.data.trial, true);
     assert.equal(apiTrial.json.data.revisionId, toolDraftId);
+    const apiTrialSample = readDb((db) =>
+      db.prepare("SELECT * FROM sf_function_outcome_samples WHERE execution_id = 'api-trial-1'").get(),
+    );
+    assert.ok(apiTrialSample, "owner API trial must write a candidate sample");
+    assert.equal(String(apiTrialSample.source), "trial", "owner API candidate trial sample must be source 'trial'");
     assert.equal(functionRow(toolFnId).failure_streak, 0, "API trial must not touch failure_streak");
     assert.equal(String(functionRow(toolFnId).status), "published");
 
@@ -958,8 +1403,12 @@ try {
     assert.ok(evtRefs.some((r) => r.kind === "function_revision" && r.id === v2));
     assert.ok(evtRefs.some((r) => r.kind === "function_revision" && r.id === v1));
 
-    const rbAudit = engine.listAudits(800).data.find(
-      (a) => a.action === "function.revision.rollback" && a.targetId === v1 && a.decision === "allow",
+    const rbAudit = engine.listAudits(2000).data.find(
+      (a) =>
+        a.action === "function.revision.rollback"
+        && a.targetId === v1
+        && a.decision === "allow"
+        && a.reason === "owner_rollback:v2 回归异常，恢复 v1",
     );
     assert.ok(rbAudit, "rollback allow audit row must exist");
     assert.equal(rbAudit.actorKind, "human");
@@ -1106,6 +1555,103 @@ try {
     console.log("  [K] auto function_draft trigger on 3rd new case + payload + queued dedupe OK");
   }
 
+  // ── Y2. Per-Function one-time auto-draft watermark (legacy cases are history) ──
+  {
+    const y2Create = engine.createFunction(
+      {
+        slug: "legacy-manju",
+        name: "Y2 历史案例探针",
+        summary: "验证自动草案 watermark 不把历史旧案例当作新增",
+        status: "published",
+        body: "Y2 历史案例探针正文。",
+      },
+      "owner",
+    );
+    assert.equal(y2Create.ok, true);
+    const y2FnId = y2Create.data.functionId;
+    const y2Scope = `function:${y2FnId}`;
+    for (let i = 0; i < 5; i += 1) {
+      const oldCase = engine.addFunctionCase(
+        y2FnId,
+        {
+          kind: "golden",
+          sourceKind: "manual",
+          title: `历史旧案例 ${i}`,
+          expectedBehavior: `历史旧案例契约 ${i} 的期望行为`,
+          avoidBehavior: "",
+        },
+        "owner",
+      );
+      assert.equal(oldCase.ok, true);
+    }
+    const oldMax = String(
+      readDb((db) => db.prepare("SELECT MAX(created_at) AS m FROM sf_function_cases WHERE function_id = ?").get(y2FnId)).m,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 12));
+
+    const createdNewCaseIds = [];
+    for (let i = 0; i < 3; i += 1) {
+      const tg = engine.recordConversationCaseTag({
+        scopeId: "legacy-manju",
+        kind: "golden",
+        title: `Y2 新案例 ${i}`,
+        excerpt: `Y2 新案例 ${i} 的期望行为片段`,
+        actorId: "owner",
+        actorKind: "human",
+        sessionId: "sess-y2",
+      });
+      assert.equal(tg.ok, true, `Y2 case tag ${i} failed: ${tg.message ?? ""}`);
+      createdNewCaseIds.push(tg.data.distilledCaseId);
+      const taskCountNow = Number(
+        readDb((db) =>
+          db.prepare("SELECT count(*) AS n FROM sf_ai_tasks WHERE kind = 'function_draft' AND scope = ?").get(y2Scope),
+        ).n,
+      );
+      if (i < 2) {
+        assert.equal(taskCountNow, 0, `new case #${i + 1} must not trigger: legacy cases are outside the watermark window`);
+        assert.equal(
+          (tg.effects ?? []).some((e) => e.kind === "schedule_ai_task" && e.taskKind === "function_draft"),
+          false,
+        );
+        if (i === 0) {
+          const wm = readDb((db) =>
+            db.prepare("SELECT value FROM sf_meta WHERE key = ?").get(`function_draft_auto_since:${y2FnId}`),
+          );
+          assert.ok(wm, "first evaluation must persist a per-function watermark in sf_meta");
+          assert.equal(
+            String(wm.value),
+            oldMax,
+            "watermark baseline = max(created_at) of legacy active cases excluding the just-created one",
+          );
+        }
+      } else {
+        assert.equal(taskCountNow, 1, "3rd genuinely new case must trigger exactly one auto draft");
+        assert.ok((tg.effects ?? []).some((e) => e.kind === "schedule_ai_task" && e.taskKind === "function_draft"));
+      }
+      await new Promise((resolve) => setTimeout(resolve, 6));
+    }
+    const y2Tasks = readDb((db) =>
+      db.prepare("SELECT * FROM sf_ai_tasks WHERE kind = 'function_draft' AND scope = ?").all(y2Scope),
+    );
+    assert.equal(y2Tasks.length, 1);
+    const y2Payload = JSON.parse(String(y2Tasks[0].payload_json));
+    assert.equal(y2Payload.trigger, "signal_threshold");
+    assert.equal(y2Payload.caseIds.length, 3);
+    assert.deepEqual(
+      [...y2Payload.caseIds].sort(),
+      [...createdNewCaseIds].sort(),
+      "payload must contain exactly the 3 genuinely new cases, not legacy history",
+    );
+    const y2OldIds = readDb((db) =>
+      db.prepare("SELECT case_id FROM sf_function_cases WHERE function_id = ? AND created_at <= ?").all(y2FnId, oldMax),
+    ).map((r) => String(r.case_id));
+    assert.ok(y2OldIds.length >= 5);
+    for (const oldId of y2OldIds) {
+      assert.equal(y2Payload.caseIds.includes(oldId), false, `legacy case ${oldId} must not be counted as new`);
+    }
+    console.log("  [Y2] per-function watermark: legacy cases are baseline, only genuinely new cases count toward threshold OK");
+  }
+
   // ── L. Skill markdown outcome guidance ───────────────────────────────────────
   {
     const detailRes = engine.getFunctionDetail("ai-manju");
@@ -1119,7 +1665,7 @@ try {
     console.log("  [L] rendered skill markdown outcome guidance OK");
   }
 
-  console.log("verify-v29-loop-closure PASS (A-L; 22 tools; control v11)");
+  console.log("verify-v29-loop-closure PASS (A-L + R1/R2/O1/Y1/Y2/Y4; 22 tools; control v11)");
 } catch (err) {
   exitCode = 1;
   console.error("verify-v29-loop-closure FAIL:");

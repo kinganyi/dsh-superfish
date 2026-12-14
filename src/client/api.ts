@@ -1985,7 +1985,7 @@ export interface SuperfishApiClient {
   submitFunctionRevision(revisionId: string): Promise<FetchResult<FunctionRevisionDto>>;
   publishFunctionRevision(
     revisionId: string,
-    body?: { readonly approvalId?: string | null },
+    body?: { readonly approvalId?: string | null; readonly publishIntent?: "normal" | "deprecate" },
   ): Promise<FetchResult<PublishFunctionRevisionResultDto>>;
   mergeFunctions(
     body: MergeFunctionsPayload,
