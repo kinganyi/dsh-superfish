@@ -191,6 +191,7 @@ export {
 export { buildGovernanceToolDefinitions, type GovernanceToolsDeps } from "./governance-tools.ts";
 export { buildSessionToolDefinitions, type SessionToolsDeps } from "./session-tools.ts";
 export { buildMemoryToolDefinitions, type MemoryToolsDeps } from "./memory-tools.ts";
+export { buildFunctionToolDefinitions, type FunctionToolsDeps } from "./function-tools.ts";
 export {
   ChannelNotifier,
   formatNotificationBody,
@@ -206,7 +207,36 @@ export {
 } from "./channel-notifier.ts";
 export { buildNotifyToolDefinitions, type NotifyToolsDeps } from "./notify-tools.ts";
 export { runBackgroundPreflight, buildHumanStoryCard, distillEditPreference, parseJudgeVerdict } from "../domain/decision-evolution.ts";
+export {
+  matchCaseContract,
+  matchCasesAgainstText,
+  evaluateFunctionRevisionGates,
+  summarizeGateBlocking,
+  FUNCTION_ADMISSION_POLICY,
+  DETERMINISTIC_REPLAY_METHOD,
+  type CaseContractInput,
+  type CaseContractMatchParams,
+  type CaseContractMatchResult,
+  type FunctionRevisionStepInput,
+  type FunctionRevisionGateRevision,
+  type FunctionRevisionLiveBaseline,
+  type FunctionRevisionGateInput,
+  type FunctionRevisionGateEvaluation,
+  type FunctionRevisionGatePolicy,
+  type FunctionAdmissionGateName,
+  type DeterministicReplayMethod,
+} from "../domain/function-admission.ts";
+// v2.9: gate primitives exported for the pure-domain verification suite.
+export { evaluateGates, evaluateReplayGate, evaluateNoRegressionGate, parseStoredGates } from "../domain/admission-gates.ts";
+export {
+  compareNoRegression,
+  MIN_SAMPLES_FOR_SCORE,
+  parseObservedSummary,
+  appendOutcome,
+  computeUtility,
+} from "../domain/function-scorecard.ts";
 export { AiTaskWorker } from "../app/ai-task-worker.ts";
+export { parseAdmissionJudgeVerdict } from "../app/ai-task-worker.ts";
 export { AnalysisRunner } from "../app/analysis-runner.ts";
 export { installL1ActionCards, SUPERFISH_DECISION_ACTION } from "./l1-action-cards.ts";
 export { installQuestionWaterfall, QuestionRouterController } from "./question-waterfall.ts";
@@ -220,6 +250,7 @@ export { DirLock, DirLockError } from "../storage/dir-lock.ts";
 export { verifyEventChain, computeEventHash, canonicalJson, GENESIS_HASH } from "../domain/events-hashchain.ts";
 export { contentHash, bodyHash, normalizeText, verifyHashCaliber } from "../domain/hashing.ts";
 export { parseSafeSubpath, createPanelRequestHandler, isVerifiedHumanOwner } from "./panel-routes.ts";
+export { panelAttribution } from "./route-helpers.ts";
 export { listToolsSafe, hasToolSafe } from "./tool-presence.ts";
 export {
   DEFAULT_CORPUS_TIERING_CONFIG,
@@ -1203,7 +1234,7 @@ function bootRuntime(
     (subCtx) => {
       liveLlm = safeService<DshLlmRuntimeLike>(subCtx, "llm");
       const stopPoll =
-        config.aiWorkerEnabled === true && liveLlm
+        config.aiWorkerEnabled !== false && liveLlm
           ? aiWorker.startPolling(15_000)
           : () => {};
       return () => {

@@ -581,6 +581,23 @@ export class M3MemoryVaultStore {
     }
   }
 
+  /**
+   * v2.9 memory read utility: count one real use inside the same transaction as the
+   * `mem_access` row (`inject` / `search_hit`). Missing mem_utility rows are created; existing
+   * successes/failures/failure_streak are preserved (only `uses` and `last_used_at` move).
+   */
+  private bumpMemoryUtilityInTx(entryId: string, now: string): void {
+    this.memoryDb
+      .prepare(
+        `INSERT INTO mem_utility (entry_id, uses, successes, failures, failure_streak, last_used_at)
+         VALUES (?, 1, 0, 0, 0, ?)
+         ON CONFLICT(entry_id) DO UPDATE SET
+           uses = uses + 1,
+           last_used_at = excluded.last_used_at`,
+      )
+      .run(entryId, now);
+  }
+
   getMemoryDetail(entryId: string): MemoryEntryView | null {
     const r = this.memoryDb
       .prepare(
@@ -1155,6 +1172,7 @@ export class M3MemoryVaultStore {
             });
             for (const h of finalMemHits) {
               insMemAccess.run(nextId("access"), h.id, actorKind, actorId, sessionUid, now, traceId, ctxJson);
+              this.bumpMemoryUtilityInTx(h.id, now);
             }
           });
         } catch (err) {
@@ -3640,6 +3658,7 @@ export class M3MemoryVaultStore {
         for (const m of selectedMemories) {
           insAccess.run(nextId("access"), m.entryId, params.botId, params.sessionUid ?? null, now, traceId, ctxJson);
           incCount.run(now, m.entryId);
+          this.bumpMemoryUtilityInTx(m.entryId, now);
         }
       });
     }

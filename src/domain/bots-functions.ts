@@ -557,6 +557,33 @@ export function renderFunctionAsSkillMarkdown(fn: FunctionDetailView): string {
       );
     }
   }
+  // v2.9 — outcome feedback loop. The caller must pin the exact revision it executed so trial runs
+  // on a candidate revision never get mixed into the live baseline scorecard.
+  const revisionId = fn.currentRevisionId ?? "";
+  lines.push(
+    "",
+    "## 执行后回报（反馈闭环）",
+    "",
+    "执行完成后请调用工具 `superfish_record_function_outcome` 回报本次执行结果，供观测记分与后续修订使用：",
+    `- functionId：\`${fn.functionId}\``,
+    `- revisionId（本次实际执行的修订）：\`${revisionId || "（无当前修订）"}\``,
+    "",
+    "```json",
+    JSON.stringify(
+      {
+        functionId: fn.functionId,
+        revisionId,
+        success: true,
+        note: "本次执行结果摘要或失败原因",
+        executionId: "<本次执行的幂等键>",
+      },
+      null,
+      2,
+    ),
+    "```",
+    "",
+    "试运行候选修订时请传入该候选的 revisionId（不会影响线上熔断与状态）；同一 revision 重复提交相同 executionId 不会重复记分。",
+  );
   return lines.join("\n");
 }
 

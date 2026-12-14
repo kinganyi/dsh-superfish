@@ -12,7 +12,7 @@
  *     through `src/**`, so a build that silently misses a file cannot pass.
  *
  * Coverage:
- *   T1. PRAGMA tuning + the 3 pure-index migrations (control v8 / memory v6 / corpus v4),
+ *   T1. PRAGMA tuning + the 3 pure-index migrations (control v11 / memory v7 / corpus v4),
  *       `sqlite_stat1`, `cache_size` / `temp_store` and `foreign_key_check` = 0.
  *   T2. Query-plan anti-regression (`EXPLAIN QUERY PLAN`) on the six hottest reads.
  *   T3. `EngineCache` strong consistency + cross-connection `PRAGMA data_version` fallback.
@@ -175,7 +175,7 @@ const V26_CORPUS_INDEXES = [
 ];
 
 // ── T1 · PRAGMA tuning + the 3 pure-index migrations ─────────────────────────
-await test("T1. 3 pure-index migrations (control v10 / memory v6 / corpus v4) + PRAGMA tuning + sqlite_stat1", () => {
+await test("T1. 3 pure-index migrations (control v11 / memory v7 / corpus v4) + PRAGMA tuning + sqlite_stat1", () => {
   const dir = makeTempDir("t1-pragma");
   let st = null;
   try {
@@ -188,9 +188,13 @@ await test("T1. 3 pure-index migrations (control v10 / memory v6 / corpus v4) + 
     // table), so the exact ceiling moved 7 -> 8. v2.8 session identity tiering added
     // `0009_v28_session_visibility.sql` (host_archived / host_blank), moving it 8 -> 9.
     // v2.9 room-message image attachments added `0010_v29_room_message_attachments.sql`
-    // (attachments_json), moving it 9 -> 10. Memory/corpus are unchanged by these lines.
-    assert.equal(health.control.version, 10, `control must be exactly v10 (0010_v29_room_message_attachments), got ${health.control.version}`);
-    assert.equal(health.memory.version, 6, `memory must be exactly v6 (0006_v26_perf_indexes), got ${health.memory.version}`);
+    // (attachments_json), moving it 9 -> 10. v2.9 admission review added
+    // `memory/0007_v29_admission_note_and_ai_delegation.sql` (admission_note / ai_delegation_json),
+    // moving memory 6 -> 7. Corpus is unchanged by these lines.
+    // v2.9 loop closure added `0011_v29_loop_closure.sql` (sf_function_outcome_samples +
+    // sf_function_revisions boundary snapshot columns), moving control 10 -> 11.
+    assert.equal(health.control.version, 11, `control must be exactly v11 (0011_v29_loop_closure), got ${health.control.version}`);
+    assert.equal(health.memory.version, 7, `memory must be exactly v7 (0007_v29_admission_note_and_ai_delegation), got ${health.memory.version}`);
     assert.equal(health.corpus.version, 4, `corpus must be exactly v4 (0004_v26_perf_indexes), got ${health.corpus.version}`);
 
     const handleSets = [

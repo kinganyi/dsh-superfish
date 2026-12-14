@@ -61,6 +61,26 @@ import type {
   ProjectMembershipView,
   RoomSteeringHopStats,
 } from "./project-governance.ts";
+import type { ObservedSummary, UtilityScore } from "./function-scorecard.ts";
+
+export type FunctionOutcomeSource = "tool" | "api" | "manual" | "trial" | "legacy";
+
+export interface FunctionOutcomeRecordOptions {
+  readonly revisionId?: string;
+  readonly executionId?: string;
+  readonly source?: FunctionOutcomeSource;
+  readonly actorKind?: string;
+}
+
+export interface FunctionOutcomeRecordResult {
+  readonly detail: FunctionDetailView;
+  readonly circuitBroken: boolean;
+  readonly revisionId: string | null;
+  readonly trial: boolean;
+  readonly deduplicated: boolean;
+  readonly observed: ObservedSummary | null;
+  readonly utility: UtilityScore | null;
+}
 
 export type { DeleteProjectImpact, DeleteProjectResult, UpdateProjectInput };
 import type {
@@ -85,6 +105,7 @@ import type {
   AnalysisBatchView,
   AnalysisGroupKind,
   AnalysisOverviewView,
+  AiDelegationView,
   DecisionProposalView,
   EvolutionInboxView,
   MarkSessionAnalystResult,
@@ -637,6 +658,10 @@ export interface StoragePort {
   listFunctions(filter?: { readonly status?: FunctionStatus }): readonly FunctionBriefView[];
   getFunctionDetail(functionIdOrSlug: string): FunctionDetailView | null;
   listPublishedFunctionsDetailed(): readonly FunctionDetailView[];
+  /** v2.9: auto-draft trigger reads the confirmed scope -> Function mapping (read-only). */
+  findLinkedFunctionForScope(scopeId: string): { readonly functionId: string; readonly name: string } | null;
+  /** v2.9: latest function_draft task timestamp (any status) + whether one is queued/running. */
+  getFunctionDraftTaskState(scope: string): { readonly lastTaskAt: string | null; readonly activeTask: boolean };
   createFunction(
     input: {
       readonly slug: string;
@@ -677,6 +702,7 @@ export interface StoragePort {
     revisionId: string,
     actorId: string,
     approvalId?: string | null,
+    options?: { readonly requirePrediction?: boolean; readonly proposalKind?: string | null },
   ):
     | { readonly ok: true; readonly detail: FunctionDetailView; readonly revision: FunctionRevisionView }
     | { readonly ok: false; readonly code: string; readonly message: string };
@@ -691,7 +717,17 @@ export interface StoragePort {
     success: boolean,
     note: string,
     actor: string,
-  ): { readonly detail: FunctionDetailView; readonly circuitBroken: boolean } | null;
+    options?: FunctionOutcomeRecordOptions,
+  ): FunctionOutcomeRecordResult | null;
+  rollbackFunctionRevision(params: {
+    readonly functionId: string;
+    readonly targetRevisionId: string;
+    readonly expectedCurrentRevisionId: string;
+    readonly reason: string;
+    readonly actorId: string;
+  }):
+    | { readonly ok: true; readonly detail: FunctionDetailView; readonly fromRevisionId: string; readonly toRevisionId: string }
+    | { readonly ok: false; readonly code: string; readonly message: string };
   addFunctionCase(
     functionId: string,
     input: {
@@ -833,6 +869,8 @@ export interface StoragePort {
     readonly editedBody?: string;
     readonly note?: string;
     readonly actorId: string;
+    readonly admissionNote?: string;
+    readonly actorKind?: "human" | "worker" | "bot" | "system";
   }):
     | {
         readonly ok: true;
@@ -863,6 +901,25 @@ export interface StoragePort {
   }):
     | { readonly ok: true; readonly signalId: string; readonly downgradeLevel: number }
     | { readonly ok: false; readonly code: string; readonly message: string };
+  /** v2.9: persist / clear the owner-authorized AI delegation state for one admission. */
+  setAdmissionAiDelegation(proposalId: string, delegation: AiDelegationView | null): boolean;
+  /** v2.9: mark pending delegations as failed when their background task is no longer queued/running. */
+  reconcilePendingAiDelegations(): void;
+  getAiTask(taskId: string): {
+    readonly taskId: string;
+    readonly kind: string;
+    readonly scope: string;
+    readonly payload: Record<string, unknown>;
+    readonly status: "queued" | "running" | "parked" | "done" | "failed" | "expired";
+    readonly estimateUnits: number;
+    readonly actualUnits: number | null;
+    readonly deciderId: string | null;
+    readonly targetRef: string | null;
+    readonly parkReason: string | null;
+    readonly result: Record<string, unknown>;
+    readonly createdAt: string;
+    readonly updatedAt: string;
+  } | null;
   recordConversationCaseTag(params: {
     readonly scopeId: string;
     readonly kind: "golden" | "negative";

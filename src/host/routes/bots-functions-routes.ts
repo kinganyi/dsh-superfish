@@ -442,6 +442,7 @@ export async function tryHandleBotsFunctionsRoutes(rctx: RouteContext): Promise<
         memEntryIds: Array.isArray(b.memEntryIds) ? b.memEntryIds.map(String) : [],
         proposalKind: typeof b.proposalKind === "string" ? b.proposalKind : "improve",
         ...(Array.isArray(b.mergeSourceIds) ? { mergeSourceIds: b.mergeSourceIds.map(String) } : {}),
+        ...(Array.isArray(b.caseIds) ? { caseIds: b.caseIds.map(String) } : {}),
       },
       estimateUnits: 2,
     });
@@ -459,6 +460,73 @@ export async function tryHandleBotsFunctionsRoutes(rctx: RouteContext): Promise<
 
   if (method === "GET" && seg.length === 3 && seg[0] === "functions" && seg[2] === "export" && SAFE_ID_RE.test(seg[1]!)) {
     await rctx.respondDomain(deps.engine.exportFunctionPackage(seg[1]!));
+    return true;
+  }
+
+  // v2.9 — outcome report (owner-only; four-slot attribution; live or candidate-revision trial).
+  if (
+    method === "POST"
+    && seg.length === 3
+    && seg[0] === "functions"
+    && seg[2] === "outcome"
+    && SAFE_ID_RE.test(seg[1]!)
+  ) {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    if (typeof b.success !== "boolean") {
+      rctx.sendJson(400, false, null, {
+        code: "INVALID_OUTCOME",
+        message: "outcome.success 必须为布尔值（true/false）",
+      });
+      return true;
+    }
+    const actor = rctx.actorFromBody(b, isOwner);
+    const revisionId =
+      typeof b.revisionId === "string" && b.revisionId.trim().length > 0 ? b.revisionId.trim() : undefined;
+    const executionId =
+      typeof b.executionId === "string" && b.executionId.trim().length > 0 ? b.executionId.trim() : undefined;
+    await rctx.respondDomain(
+      deps.engine.recordFunctionOutcome(
+        seg[1]!,
+        b.success,
+        typeof b.note === "string" ? b.note : "",
+        actor,
+        {
+          ...rctx.panelAttribution(isOwner, actor, "human_gate:function.outcome"),
+          revisionId,
+          executionId,
+          source: "api",
+        },
+      ),
+    );
+    return true;
+  }
+
+  // v2.9 — owner-only revision rollback (human gate enforced inside engine; never in AI tools).
+  if (
+    method === "POST"
+    && seg.length === 3
+    && seg[0] === "functions"
+    && seg[2] === "rollback"
+    && SAFE_ID_RE.test(seg[1]!)
+  ) {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const actor = rctx.actorFromBody(b, isOwner);
+    await rctx.respondDomain(
+      deps.engine.rollbackFunctionRevision(
+        seg[1]!,
+        typeof b.targetRevisionId === "string" ? b.targetRevisionId.trim() : "",
+        typeof b.expectedCurrentRevisionId === "string" ? b.expectedCurrentRevisionId.trim() : "",
+        typeof b.reason === "string" ? b.reason.trim() : "",
+        actor,
+        rctx.panelAttribution(isOwner, actor, "human_gate:function.rollback"),
+      ),
+    );
     return true;
   }
 

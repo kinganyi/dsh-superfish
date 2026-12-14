@@ -104,9 +104,10 @@ export function installSuperfishSkillsProvider(deps: {
             source: "custom",
             provider: SUPERFISH_SKILL_PROVIDER_NAME,
             rank: SUPERFISH_SKILL_RANK,
-            locator: { functionId: fn.functionId, revision: fn.revision },
+            locator: { functionId: fn.functionId, revision: fn.revision, revisionId: fn.currentRevisionId },
             metadata: {
               functionId: fn.functionId,
+              revisionId: fn.currentRevisionId,
               level: fn.level,
               revision: fn.revision,
               stepCount: fn.steps.length,
@@ -137,6 +138,7 @@ export function installSuperfishSkillsProvider(deps: {
           content: renderFunctionAsSkillMarkdown(fn),
           metadata: {
             functionId: fn.functionId,
+            revisionId: fn.currentRevisionId,
             level: fn.level,
             revision: fn.revision,
             stepCount: fn.steps.length,

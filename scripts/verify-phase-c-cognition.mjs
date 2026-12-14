@@ -306,6 +306,14 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       ctrl.exec("DROP INDEX IF EXISTS idx_sf_sessions_visible;");
       ctrl.exec("ALTER TABLE sf_sessions DROP COLUMN host_blank;");
       ctrl.exec("ALTER TABLE sf_sessions DROP COLUMN host_archived;");
+      // v2.9 parallel WIP: strip the additive 0010 room-attachments column so replay does not hit duplicate column
+      ctrl.exec("ALTER TABLE sf_room_messages DROP COLUMN attachments_json;");
+      // v2.9 loop closure: strip the additive 0011 revision boundary-snapshot columns + outcome ledger
+      // table so replaying 0011 does not hit "duplicate column name".
+      ctrl.exec("ALTER TABLE sf_function_revisions DROP COLUMN covers_json;");
+      ctrl.exec("ALTER TABLE sf_function_revisions DROP COLUMN does_not_cover_json;");
+      ctrl.exec("ALTER TABLE sf_function_revisions DROP COLUMN boundary_snapshot_at;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_function_outcome_samples;");
       ctrl.exec(`
         CREATE TABLE sf_analysis_batches_v5 (
           batch_id            TEXT PRIMARY KEY,
@@ -364,6 +372,9 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       // Drop v5 columns from mem_admissions so memory/0005 re-applies cleanly against v4 layout
       mem.exec("ALTER TABLE mem_admissions DROP COLUMN tags_json;");
       mem.exec("ALTER TABLE mem_admissions DROP COLUMN supersedes_entry_id;");
+      // v2.9: drop the 0007 columns too so memory/0005..0007 re-apply cleanly against v4 layout
+      mem.exec("ALTER TABLE mem_admissions DROP COLUMN admission_note;");
+      mem.exec("ALTER TABLE mem_admissions DROP COLUMN ai_delegation_json;");
       // Rebuild mem_links to v4 CHECK
       mem.exec(`
         CREATE TABLE mem_links_v4 (
@@ -2043,7 +2054,7 @@ await test("T10. Blind review adversarial probes: R1 readonly-POST side-effect l
     }
   }
 
-  // ── 10g. Blind Review R2 YELLOW 1: `superfish_remember` blocks phantom `role` scope & allows real functionId for bound BOT ──
+  // ── 10g. v2.9: `superfish_remember` blocks phantom `role` scope & turns a real functionId role write into a mem_admissions proposal ──
   {
     const dir = makeTempDir("t10-r2-remember-role-scope");
     const host = createMockHost();
@@ -2132,7 +2143,8 @@ await test("T10. Blind review adversarial probes: R1 readonly-POST side-effect l
         assert.equal(boundSessionPrefix.error, "MEMORY_SCOPE_UNRESOLVED");
         assert.equal(countEntries() - before, 0, "Bound session:-prefixed role write MUST insert 0 rows");
 
-        // 5. Bound BOT + real registered functionId -> succeeds & writes exactly 1 row
+        // 5. Bound BOT + real registered functionId -> succeeds as a pending admission proposal
+        // (v2.9 shared-domain boundary: role writes never land in active mem_entries directly).
         const boundRealOk = await rememberTool.execute(
           {
             scopeKind: "role",
@@ -2143,10 +2155,19 @@ await test("T10. Blind review adversarial probes: R1 readonly-POST side-effect l
           },
           boundExec,
         );
-        assert.equal(boundRealOk.ok, true, `Expected valid role write to succeed, got ${JSON.stringify(boundRealOk)}`);
+        assert.equal(boundRealOk.ok, true, `Expected valid role proposal to succeed, got ${JSON.stringify(boundRealOk)}`);
+        assert.equal(boundRealOk.status, "proposed", "role remember must return status='proposed' (待拍板准入)");
+        assert.ok(typeof boundRealOk.proposalId === "string" && boundRealOk.proposalId.startsWith("adm"), "role remember must return a mem_admissions proposalId");
         assert.equal(boundRealOk.scopeKind, "role");
         assert.equal(boundRealOk.scopeId, realFn.functionId);
-        assert.equal(countEntries() - before, 1, "Valid role write MUST insert exactly 1 row");
+        assert.equal(countEntries() - before, 0, "Valid role remember MUST NOT insert active mem_entries rows before human adoption");
+        const proposalRow = memRo
+          .prepare("SELECT proposal_id, scope_id, proposed_by, status FROM mem_admissions WHERE proposal_id = ?")
+          .get(boundRealOk.proposalId);
+        assert.ok(proposalRow, "role remember must create a mem_admissions proposal row");
+        assert.equal(proposalRow.scope_id, realFn.functionId);
+        assert.equal(proposalRow.proposed_by, `bot:${botA.botId}`);
+        assert.equal(proposalRow.status, "proposed");
       } finally {
         memRo.close();
       }

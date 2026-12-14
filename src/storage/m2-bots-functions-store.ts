@@ -36,11 +36,95 @@ import {
   type UpdateFunctionRevisionDraftPatch,
 } from "../domain/bots-functions.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
-import { appendOutcome, computeUtility, parseObservedSummary } from "../domain/function-scorecard.ts";
-import { GATE_ORDER, describeGates, evaluateGates, evaluateSizeGate, evaluateStructureGate } from "../domain/admission-gates.ts";
+import {
+  appendOutcome,
+  computeUtility,
+  parseObservedSummary,
+  type ObservedSummary,
+  type UtilityScore,
+} from "../domain/function-scorecard.ts";
+import { evaluateSizeGate, evaluateStructureGate, type GateName, type GatesResult } from "../domain/admission-gates.ts";
+import {
+  evaluateFunctionRevisionGates,
+  summarizeGateBlocking,
+  type CaseContractInput,
+  type FunctionRevisionGateEvaluation,
+} from "../domain/function-admission.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
 import { escapeLikePattern, parseJsonSafe, strOrNull } from "./store-helpers.ts";
 import type { VersionedFileStore } from "./versioned-file-store.ts";
+
+// ── v2.9 Function outcome ledger + publish gate types ────────────────────────────────────────
+
+export type FunctionOutcomeSource = "tool" | "api" | "manual" | "trial" | "legacy";
+
+export interface FunctionOutcomeRecordOptions {
+  readonly revisionId?: string;
+  readonly executionId?: string;
+  readonly source?: FunctionOutcomeSource;
+  readonly actorKind?: string;
+}
+
+export interface FunctionOutcomeRecordResult {
+  readonly detail: FunctionDetailView;
+  readonly circuitBroken: boolean;
+  readonly revisionId: string | null;
+  readonly trial: boolean;
+  readonly deduplicated: boolean;
+  readonly observed: ObservedSummary | null;
+  readonly utility: UtilityScore | null;
+}
+
+const FUNCTION_OUTCOME_SOURCES: readonly FunctionOutcomeSource[] = ["tool", "api", "manual", "trial", "legacy"];
+const TRIALABLE_REVISION_STATUSES: readonly FunctionRevisionStatus[] = ["draft", "proposed", "admitted", "published"];
+
+/**
+ * Server-side Function admission failure. Carries a machine-readable `code`
+ * (`ADMISSION_GATE_FAILED` / `PREDICTION_REQUIRED` / rollback codes / revision validation codes)
+ * plus the evaluated four-gate snapshot when the failure came from the publish gate.
+ */
+export class FunctionAdmissionError extends Error {
+  readonly code: string;
+  readonly gates?: GatesResult;
+  readonly blocking?: readonly GateName[];
+
+  constructor(
+    code: string,
+    message: string,
+    extra?: { readonly gates?: GatesResult; readonly blocking?: readonly GateName[] },
+  ) {
+    super(message);
+    this.name = "FunctionAdmissionError";
+    this.code = code;
+    if (extra?.gates) this.gates = extra.gates;
+    if (extra?.blocking) this.blocking = [...extra.blocking];
+  }
+}
+
+/** Same non-empty prediction rule as submit (extracted so publish and submit can never drift). */
+function hasNonEmptyPredictionObject(raw: unknown): boolean {
+  if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const rec = raw as Record<string, unknown>;
+  return Object.values(rec).some((v) => {
+    if (v === null || v === undefined) return false;
+    if (typeof v === "string") return v.trim().length > 0;
+    if (Array.isArray(v)) return v.length > 0;
+    if (typeof v === "object") return Object.keys(v as Record<string, unknown>).length > 0;
+    return true;
+  });
+}
+
+function parseObservedSummaryFromStored(raw: unknown): ObservedSummary | null {
+  const obj = typeof raw === "string" ? parseJsonSafe<unknown>(raw, null) : raw;
+  if (obj === null || obj === undefined || typeof obj !== "object") return null;
+  return parseObservedSummary(obj);
+}
+
+function parseUtilityFromStored(raw: unknown): UtilityScore | null {
+  const obj = typeof raw === "string" ? parseJsonSafe<unknown>(raw, null) : raw;
+  if (obj === null || obj === undefined || typeof obj !== "object" || Array.isArray(obj)) return null;
+  return Object.keys(obj as Record<string, unknown>).length > 0 ? (obj as UtilityScore) : null;
+}
 
 export interface CreateBotInput {
   readonly name: string;
@@ -110,6 +194,272 @@ export class M2BotsFunctionsStore {
   constructor(db: SqlDatabase, files: VersionedFileStore) {
     this.db = db;
     this.files = files;
+  }
+
+  // ── v2.9 Function publish gates (server-derived evidence only) ─────────────
+
+  private loadActiveCaseContracts(functionId: string): CaseContractInput[] {
+    return this.db
+      .prepare(
+        `SELECT case_id, kind, title, expected_behavior, avoid_behavior
+           FROM sf_function_cases
+          WHERE function_id = ? AND status = 'active'
+          ORDER BY created_at ASC, case_id ASC`,
+      )
+      .all(functionId)
+      .map((c) => ({
+        caseId: String(c.case_id),
+        kind: String(c.kind),
+        title: String(c.title),
+        expectedBehavior: String(c.expected_behavior ?? ""),
+        avoidBehavior: String(c.avoid_behavior ?? ""),
+      }));
+  }
+
+  private revisionStepsForGate(revisionId: string): FunctionStepDraft[] {
+    return this.loadRevisionSteps(revisionId).map((s) => ({
+      ordinal: s.ordinal,
+      title: s.title,
+      instruction: s.instruction,
+      acceptance: s.acceptance,
+      evidenceRequired: s.evidenceRequired,
+    }));
+  }
+
+  /**
+   * v2.9 — THE single server-side publish-readiness evaluator shared by every publish path
+   * (createFunction published / import publish / publishFunctionRevision / setFunctionStatus /
+   * mergeFunctions / flagship preset through the same publish path).
+   *
+   * Evidence is derived from real rows only:
+   *   - active cases come from `sf_function_cases` (never from caller args);
+   *   - the no_regression baseline is `sf_functions.current_revision_id` only when that revision
+   *     is currently `published` and is not the candidate;
+   *   - candidate observed comes from the candidate revision's own `observed_json`;
+   *   - caller-supplied `gates_json` is never consulted (callers persist the snapshot returned here).
+   *
+   * `candidateIsCurrentLive` (re-publishing / re-enabling the already-published current revision)
+   * evaluates the same four gates; the wrapper then does not treat the policy's
+   * `no_regression=not_run「候选即当前基线」` as blocking (structure / size / replay still block).
+   *
+   * Throws `FunctionAdmissionError` with `code` = `PREDICTION_REQUIRED` or `ADMISSION_GATE_FAILED`.
+   * `predictionFirst:false` (import path) reports gate failures first so a live-slug package import
+   * gets the actionable gate explanation rather than the missing-prediction error.
+   */
+  private evaluateRevisionPublishReadiness(
+    fnRow: Record<string, unknown>,
+    revRow: Record<string, unknown>,
+    opts?: {
+      readonly proposalKind?: string | null;
+      readonly requirePrediction?: boolean;
+      readonly predictionFirst?: boolean;
+      readonly evaluatedAt?: string;
+      readonly messageSuffix?: string;
+      /** First publish of a brand-new Function: there is no baseline even though the row was
+       *  inserted with `current_revision_id` already pointing at the published revision. */
+      readonly firstPublish?: boolean;
+    },
+  ): {
+    readonly evaluation: FunctionRevisionGateEvaluation;
+    readonly blocking: readonly GateName[];
+    readonly gatesJson: Record<string, unknown>;
+    readonly candidateIsCurrentLive: boolean;
+  } {
+    const functionId = String(fnRow.function_id);
+    const revisionId = String(revRow.revision_id);
+    const revision = Number(revRow.revision);
+    const body = String(revRow.body ?? "");
+    const steps = this.revisionStepsForGate(revisionId);
+    const ctx = parseJsonSafe<Record<string, unknown>>(revRow.context_json, {});
+    const proposalKind =
+      opts?.proposalKind
+      ?? (typeof ctx.proposalKind === "string" && ctx.proposalKind.trim().length > 0 ? ctx.proposalKind : "improve");
+
+    const candidateObserved = parseObservedSummaryFromStored(revRow.observed_json);
+    const currentLiveId = opts?.firstPublish ? null : strOrNull(fnRow.current_revision_id);
+    const candidateIsCurrentLive =
+      currentLiveId !== null && currentLiveId === revisionId && String(revRow.status) === "published";
+
+    let liveRevision: { readonly revisionId: string; readonly revision: number; readonly observed: ObservedSummary | null } | null =
+      null;
+    if (currentLiveId !== null) {
+      if (candidateIsCurrentLive) {
+        // Candidate IS the current baseline: the domain evaluator reports 「候选即当前基线」 as
+        // not_run; see the wrapper policy below.
+        liveRevision = { revisionId, revision, observed: candidateObserved };
+      } else if (currentLiveId !== revisionId) {
+        const liveRow = this.db
+          .prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ? AND function_id = ?")
+          .get(currentLiveId, functionId);
+        if (liveRow && String(liveRow.status) === "published") {
+          liveRevision = {
+            revisionId: String(liveRow.revision_id),
+            revision: Number(liveRow.revision),
+            observed: parseObservedSummaryFromStored(liveRow.observed_json),
+          };
+        }
+      }
+    }
+
+    const evaluation = evaluateFunctionRevisionGates({
+      functionId,
+      functionName: String(fnRow.name ?? ""),
+      revision: { revisionId, revision, body, steps },
+      activeCases: this.loadActiveCaseContracts(functionId),
+      liveRevision,
+      candidateObserved,
+      proposalKind,
+    });
+    const blocking = candidateIsCurrentLive
+      ? evaluation.blocking.filter((name) => name !== "no_regression")
+      : evaluation.blocking;
+    const coldStart = {
+      replay: evaluation.coldStart.replay,
+      noRegression:
+        candidateIsCurrentLive && evaluation.gates.no_regression.status === "not_run"
+          ? true
+          : evaluation.coldStart.noRegression,
+    };
+
+    const evaluatedAt = opts?.evaluatedAt ?? nowIso();
+    const gatesJson: Record<string, unknown> = {
+      ...evaluation.gates,
+      _policy: {
+        version: evaluation.policy,
+        blocking: [...blocking],
+        coldStart,
+        baselineRevisionId: evaluation.baselineRevisionId,
+        candidateRevisionId: evaluation.candidateRevisionId,
+        activeCaseIds: [...evaluation.activeCaseIds],
+        evaluatedAt,
+        candidateIsCurrentLive,
+      },
+    };
+
+    const predictionOk = hasNonEmptyPredictionObject(parseJsonSafe(revRow.prediction_json, {}));
+    const wantsPrediction = opts?.requirePrediction ?? String(revRow.status) !== "published";
+    const needsPrediction = wantsPrediction && !predictionOk;
+    const suffix = opts?.messageSuffix ? `｜${opts.messageSuffix}` : "";
+    if (needsPrediction && opts?.predictionFirst !== false) {
+      throw new FunctionAdmissionError(
+        "PREDICTION_REQUIRED",
+        `发布职能修订前必须填写非空的 prediction_json（预测收益/观测指标），拒绝空预测上线${suffix}`,
+        { gates: evaluation.gates, blocking },
+      );
+    }
+    if (blocking.length > 0) {
+      throw new FunctionAdmissionError(
+        "ADMISSION_GATE_FAILED",
+        `${summarizeGateBlocking({ gates: evaluation.gates, blocking })}${suffix}`,
+        { gates: evaluation.gates, blocking },
+      );
+    }
+    if (needsPrediction) {
+      throw new FunctionAdmissionError(
+        "PREDICTION_REQUIRED",
+        `发布职能修订前必须填写非空的 prediction_json（预测收益/观测指标），拒绝空预测上线${suffix}`,
+        { gates: evaluation.gates, blocking },
+      );
+    }
+
+    return { evaluation, blocking, gatesJson, candidateIsCurrentLive };
+  }
+
+  /**
+   * Shared transactional publish finalizer. Caller must hold the transaction and have evaluated
+   * the gate; this writes the real snapshot, supersedes the old published revision, syncs the
+   * function row + boundary columns and appends the `status` op.
+   */
+  private applyPublishedRevisionInTx(params: {
+    readonly fnRow: Record<string, unknown>;
+    readonly revRow: Record<string, unknown>;
+    readonly actorId: string;
+    readonly now: string;
+    readonly approvalId?: string | null;
+    readonly gatesJson: Record<string, unknown>;
+    readonly nextCovers: readonly string[];
+    readonly nextDoesNotCover: readonly string[];
+    readonly nextFunctionStatus: FunctionStatus;
+    readonly updateMetadata?: { readonly name?: string; readonly summary?: string; readonly level?: string };
+    readonly opAction: string;
+    readonly opPayload?: Record<string, unknown>;
+  }): void {
+    const fnId = String(params.fnRow.function_id);
+    const revId = String(params.revRow.revision_id);
+    const revNum = Number(params.revRow.revision);
+
+    this.db
+      .prepare(
+        `UPDATE sf_function_revisions
+            SET status = 'superseded'
+          WHERE function_id = ? AND status = 'published' AND revision_id <> ?`,
+      )
+      .run(fnId, revId);
+
+    this.db
+      .prepare(
+        `UPDATE sf_function_revisions
+            SET status = 'published',
+                gates_json = ?,
+                covers_json = ?,
+                does_not_cover_json = ?,
+                boundary_snapshot_at = ?,
+                approval_id = COALESCE(?, approval_id),
+                decided_by = COALESCE(decided_by, ?),
+                decided_at = COALESCE(decided_at, ?),
+                published_at = COALESCE(published_at, ?)
+          WHERE revision_id = ?`,
+      )
+      .run(
+        JSON.stringify(params.gatesJson),
+        JSON.stringify(params.nextCovers),
+        JSON.stringify(params.nextDoesNotCover),
+        params.now,
+        params.approvalId ?? null,
+        params.actorId,
+        params.now,
+        params.now,
+        revId,
+      );
+
+    this.db
+      .prepare(
+        `UPDATE sf_functions
+            SET status = ?, name = ?, summary = ?, level = ?, revision = ?, current_revision_id = ?,
+                covers_json = ?, does_not_cover_json = ?, failure_streak = 0, blocked_reason = NULL, updated_at = ?
+          WHERE function_id = ?`,
+      )
+      .run(
+        params.nextFunctionStatus,
+        params.updateMetadata?.name ?? String(params.fnRow.name),
+        params.updateMetadata?.summary ?? String(params.fnRow.summary),
+        params.updateMetadata?.level ?? String(params.fnRow.level),
+        revNum,
+        revId,
+        JSON.stringify(params.nextCovers),
+        JSON.stringify(params.nextDoesNotCover),
+        params.now,
+        fnId,
+      );
+
+    this.db
+      .prepare(
+        `INSERT INTO sf_function_ops (op_id, function_id, op, actor, revision, payload_json, at)
+         VALUES (?, ?, 'status', ?, ?, ?, ?)`,
+      )
+      .run(
+        nextId("funcOp"),
+        fnId,
+        params.actorId,
+        revNum,
+        JSON.stringify({
+          action: params.opAction,
+          revisionId: revId,
+          revision: revNum,
+          ...(params.opPayload ?? {}),
+        }),
+        params.now,
+      );
   }
 
   // ── BOT Queries & Mutations ────────────────────────────────────────────────
@@ -818,7 +1168,12 @@ export class M2BotsFunctionsStore {
     readonly whyChange?: string;
     readonly rootCause?: string;
     readonly predictionJson?: Record<string, unknown>;
+    /** @deprecated v2.9 — ignored. Caller-supplied gate evidence is never persisted; the server
+     *  computes and writes the truthful snapshot at publish time. Kept only for source compat. */
     readonly gatesJson?: Record<string, unknown>;
+    readonly coversJson?: readonly string[];
+    readonly doesNotCoverJson?: readonly string[];
+    readonly boundarySnapshotAt?: string | null;
     readonly contextJson?: Record<string, unknown>;
     readonly memEntryId?: string | null;
     readonly approvalId?: string | null;
@@ -832,8 +1187,9 @@ export class M2BotsFunctionsStore {
         `INSERT INTO sf_function_revisions
          (revision_id, function_id, revision, body, body_hash, steps_hash, status,
           gates_json, root_cause, why_change, prediction_json, observed_json, context_json, utility_json,
-          approval_id, mem_entry_id, proposed_by, proposed_at, decided_by, decided_at, published_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?, '{}', ?, ?, ?, ?, ?, ?, ?)`,
+          approval_id, mem_entry_id, proposed_by, proposed_at, decided_by, decided_at, published_at,
+          covers_json, does_not_cover_json, boundary_snapshot_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?, '{}', ?, '{}', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         revId,
@@ -843,7 +1199,6 @@ export class M2BotsFunctionsStore {
         computeRevisionBodyHash(params.body),
         computeStepsHash(params.steps),
         params.status,
-        JSON.stringify(params.gatesJson ?? {}),
         (params.rootCause ?? "").trim(),
         (params.whyChange ?? "").trim(),
         JSON.stringify(params.predictionJson ?? {}),
@@ -855,6 +1210,9 @@ export class M2BotsFunctionsStore {
         params.decidedBy ?? null,
         params.decidedAt ?? null,
         params.publishedAt ?? null,
+        JSON.stringify(params.coversJson ?? []),
+        JSON.stringify(params.doesNotCoverJson ?? []),
+        params.boundarySnapshotAt ?? null,
       );
 
     this.insertStepsForRevision(revId, params.steps);
@@ -1037,6 +1395,8 @@ export class M2BotsFunctionsStore {
     const status = input.status ?? "draft";
     const body = input.body?.trim() || `# ${input.name.trim()}\n\n${input.summary.trim()}`;
     const steps = input.steps ?? [];
+    const covers = [...(input.covers ?? [])];
+    const doesNotCover = [...(input.doesNotCover ?? [])];
 
     inImmediateTx(this.db, () => {
       this.db
@@ -1054,8 +1414,8 @@ export class M2BotsFunctionsStore {
           input.level ?? "L2",
           status,
           revId,
-          JSON.stringify(input.covers ?? []),
-          JSON.stringify(input.doesNotCover ?? []),
+          JSON.stringify(covers),
+          JSON.stringify(doesNotCover),
           `skill:${slug}`,
           input.ownerBotId ?? null,
           now,
@@ -1074,7 +1434,28 @@ export class M2BotsFunctionsStore {
         publishedAt: status === "published" ? now : null,
         decidedBy: status === "published" ? actorId : null,
         decidedAt: status === "published" ? now : null,
+        coversJson: covers,
+        doesNotCoverJson: doesNotCover,
+        boundarySnapshotAt: now,
       });
+
+      if (status === "published") {
+        // v2.9 — first publish runs the SAME server-side four-gate evaluator. Cold start is only
+        // tolerated because there is no live baseline; structure / size failures still block and
+        // roll the whole creation back.
+        const fnRow = this.db.prepare("SELECT * FROM sf_functions WHERE function_id = ?").get(fnId)!;
+        const revRow = this.db.prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ?").get(revId)!;
+        const ready = this.evaluateRevisionPublishReadiness(fnRow, revRow, {
+          proposalKind: "create",
+          requirePrediction: false,
+          predictionFirst: false,
+          evaluatedAt: now,
+          firstPublish: true,
+        });
+        this.db
+          .prepare("UPDATE sf_function_revisions SET gates_json = ? WHERE revision_id = ?")
+          .run(JSON.stringify(ready.gatesJson), revId);
+      }
 
       this.db
         .prepare(
@@ -1113,55 +1494,81 @@ export class M2BotsFunctionsStore {
     const nextRev = Math.max(Number(existing.revision ?? 0), Number(maxRevRow?.mv ?? 0)) + 1;
     const revId = nextId("funcRevision");
     const now = nowIso();
-    const nextStatus: FunctionStatus = publishImmediately ? "published" : (String(existing.status) as FunctionStatus);
 
     inImmediateTx(this.db, () => {
-      if (nextStatus === "published") {
-        this.db
-          .prepare("UPDATE sf_function_revisions SET status = 'superseded' WHERE function_id = ? AND status = 'published'")
-          .run(fnId);
-      }
-
+      // v2.9 — an existing slug NEVER auto-publishes. The imported package always lands as a
+      // private draft revision; the live revision / status / metadata stay untouched. With
+      // `publishImmediately=true` the draft is then evaluated by the unified gate inside this same
+      // transaction; any gate failure throws FunctionAdmissionError and rolls the draft back.
       this.insertRevisionWithSteps({
         revisionId: revId,
         functionId: fnId,
         revision: nextRev,
         body: pkg.body,
         steps: pkg.steps,
-        status: nextStatus === "published" ? "published" : "draft",
+        status: "draft",
         actorId,
         now,
-        publishedAt: nextStatus === "published" ? now : null,
-        decidedBy: nextStatus === "published" ? actorId : null,
-        decidedAt: nextStatus === "published" ? now : null,
+        contextJson: {
+          covers: [...pkg.covers],
+          doesNotCover: [...pkg.doesNotCover],
+          proposalKind: "import",
+        },
+        coversJson: pkg.covers,
+        doesNotCoverJson: pkg.doesNotCover,
+        boundarySnapshotAt: now,
       });
-
-      this.db
-        .prepare(
-          `UPDATE sf_functions
-           SET name = ?, summary = ?, level = ?, status = ?, revision = ?, current_revision_id = ?,
-               covers_json = ?, does_not_cover_json = ?, updated_at = ?
-           WHERE function_id = ?`,
-        )
-        .run(
-          pkg.name.slice(0, 64),
-          pkg.summary,
-          pkg.level,
-          nextStatus,
-          nextRev,
-          revId,
-          JSON.stringify(pkg.covers),
-          JSON.stringify(pkg.doesNotCover),
-          now,
-          fnId,
-        );
 
       this.db
         .prepare(
           `INSERT INTO sf_function_ops (op_id, function_id, op, actor, revision, payload_json, at)
            VALUES (?, ?, 'import', ?, ?, ?, ?)`,
         )
-        .run(nextId("funcOp"), fnId, actorId, nextRev, JSON.stringify({ slug: pkg.slug, stepCount: pkg.steps.length }), now);
+        .run(
+          nextId("funcOp"),
+          fnId,
+          actorId,
+          nextRev,
+          JSON.stringify({
+            slug: pkg.slug,
+            stepCount: pkg.steps.length,
+            revisionId: revId,
+            mode: publishImmediately ? "draft_then_publish" : "draft_only",
+            status: "draft",
+          }),
+          now,
+        );
+
+      if (publishImmediately) {
+        const fnRow = this.db.prepare("SELECT * FROM sf_functions WHERE function_id = ?").get(fnId)!;
+        const revRow = this.db.prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ?").get(revId)!;
+        const ready = this.evaluateRevisionPublishReadiness(fnRow, revRow, {
+          proposalKind: "import",
+          requirePrediction: false,
+          predictionFirst: false,
+          evaluatedAt: now,
+          messageSuffix:
+            "已上线职能的包导入不会直接发布：请以 publish=false 导入草案，补齐 active 验收案例并调用 superfish_record_function_outcome（带 revisionId）回报试运行样本后，再经发布闸口发布",
+        });
+        // Only reachable for an existing slug that has no live published revision yet (cold start).
+        this.applyPublishedRevisionInTx({
+          fnRow,
+          revRow,
+          actorId,
+          now,
+          gatesJson: ready.gatesJson,
+          nextCovers: pkg.covers.map(String),
+          nextDoesNotCover: pkg.doesNotCover.map(String),
+          nextFunctionStatus: "published",
+          updateMetadata: {
+            name: pkg.name.slice(0, 64),
+            summary: pkg.summary,
+            level: pkg.level,
+          },
+          opAction: "revision_published_via_import",
+          opPayload: { via: "import_publish", approvalId: null },
+        });
+      }
     });
 
     return this.getFunctionDetail(fnId)!;
@@ -1201,6 +1608,23 @@ export class M2BotsFunctionsStore {
       ...(input.doesNotCover !== undefined ? { doesNotCover: [...input.doesNotCover] } : {}),
     };
 
+    // v2.9 — draft-private boundary snapshot: explicit input covers / contextJson.covers /
+    // otherwise the target function's current boundary. Caller-supplied gatesJson is IGNORED.
+    const fnCovers = parseJsonSafe<string[]>(fn.covers_json, []);
+    const fnDoesNotCover = parseJsonSafe<string[]>(fn.does_not_cover_json, []);
+    const ctxCovers =
+      input.covers !== undefined
+        ? [...input.covers]
+        : Array.isArray(mergedContext.covers)
+          ? mergedContext.covers.map(String)
+          : fnCovers;
+    const ctxDoesNotCover =
+      input.doesNotCover !== undefined
+        ? [...input.doesNotCover]
+        : Array.isArray(mergedContext.doesNotCover)
+          ? mergedContext.doesNotCover.map(String)
+          : fnDoesNotCover;
+
     const revId = inImmediateTx(this.db, () => {
       const createdRevId = this.insertRevisionWithSteps({
         functionId,
@@ -1213,9 +1637,11 @@ export class M2BotsFunctionsStore {
         whyChange: input.whyChange,
         rootCause: input.rootCause,
         predictionJson: input.predictionJson,
-        gatesJson: input.gatesJson,
         contextJson: mergedContext,
         memEntryId,
+        coversJson: ctxCovers,
+        doesNotCoverJson: ctxDoesNotCover,
+        boundarySnapshotAt: now,
       });
 
       this.db
@@ -1279,9 +1705,7 @@ export class M2BotsFunctionsStore {
     const nextPrediction = patch.predictionJson !== undefined
       ? patch.predictionJson
       : parseJsonSafe<Record<string, unknown>>(revRow.prediction_json, {});
-    const nextGates = patch.gatesJson !== undefined
-      ? patch.gatesJson
-      : parseJsonSafe<Record<string, unknown>>(revRow.gates_json, {});
+    // v2.9 — `patch.gatesJson` is deliberately IGNORED: gate evidence is server-derived at publish.
     const prevContext = parseJsonSafe<Record<string, unknown>>(revRow.context_json, {});
     const nextContext: Record<string, unknown> = {
       ...prevContext,
@@ -1291,6 +1715,12 @@ export class M2BotsFunctionsStore {
       lastEditedBy: actorId,
       lastEditedAt: now,
     };
+    const nextCoversSnapshot = Array.isArray(nextContext.covers)
+      ? nextContext.covers.map(String)
+      : parseJsonSafe<string[]>(revRow.covers_json, []);
+    const nextDoesNotCoverSnapshot = Array.isArray(nextContext.doesNotCover)
+      ? nextContext.doesNotCover.map(String)
+      : parseJsonSafe<string[]>(revRow.does_not_cover_json, []);
 
     const existingSteps = this.loadRevisionSteps(revisionId);
     const nextStepsForHash: readonly FunctionStepDraft[] =
@@ -1309,7 +1739,8 @@ export class M2BotsFunctionsStore {
         .prepare(
           `UPDATE sf_function_revisions
            SET body = ?, body_hash = ?, steps_hash = ?, why_change = ?, root_cause = ?,
-               prediction_json = ?, gates_json = ?, context_json = ?
+               prediction_json = ?, context_json = ?,
+               covers_json = ?, does_not_cover_json = ?, boundary_snapshot_at = ?
            WHERE revision_id = ?`,
         )
         .run(
@@ -1319,8 +1750,10 @@ export class M2BotsFunctionsStore {
           nextWhy,
           nextRootCause,
           JSON.stringify(nextPrediction),
-          JSON.stringify(nextGates),
           JSON.stringify(nextContext),
+          JSON.stringify(nextCoversSnapshot),
+          JSON.stringify(nextDoesNotCoverSnapshot),
+          now,
           revisionId,
         );
 
@@ -1380,13 +1813,7 @@ export class M2BotsFunctionsStore {
     }
 
     const prediction = parseJsonSafe<Record<string, unknown>>(revRow.prediction_json, {});
-    const hasNonEmptyPrediction = Object.values(prediction).some((v) => {
-      if (v === null || v === undefined) return false;
-      if (typeof v === "string") return v.trim().length > 0;
-      if (Array.isArray(v)) return v.length > 0;
-      if (typeof v === "object") return Object.keys(v as Record<string, unknown>).length > 0;
-      return true;
-    });
+    const hasNonEmptyPrediction = hasNonEmptyPredictionObject(prediction);
     if (!hasNonEmptyPrediction) {
       return {
         ok: false,
@@ -1466,14 +1893,18 @@ export class M2BotsFunctionsStore {
   }
 
   /**
-   * Human-Gate ONLY publish transition: promotes a revision to `published`, supersedes any prior
-   * `published` revision, and syncs `sf_functions` (`current_revision_id`, `revision`, `covers_json`,
-   * `does_not_cover_json`, `status = 'published'`).
+   * Human-Gate ONLY publish transition: evaluates the server-side four gates (never caller-supplied
+   * gatesJson), promotes the revision to `published`, supersedes any prior `published` revision,
+   * writes the real gate snapshot + boundary snapshot, and syncs `sf_functions`.
+   *
+   * `options.requirePrediction:false` is reserved for the flagship first-publish preset path only;
+   * every normal revision publish requires a non-empty `prediction_json`.
    */
   publishFunctionRevision(
     revisionId: string,
     actorId: string,
     approvalId?: string | null,
+    options?: { readonly requirePrediction?: boolean; readonly proposalKind?: string | null },
   ):
     | { readonly ok: true; readonly detail: FunctionDetailView; readonly revision: FunctionRevisionView }
     | { readonly ok: false; readonly code: string; readonly message: string } {
@@ -1498,44 +1929,28 @@ export class M2BotsFunctionsStore {
       return { ok: false, code: "FUNCTION_NOT_FOUND", message: `未找到所属职能：${fnId}` };
     }
 
-    const revNum = Number(revRow.revision);
-    const now = nowIso();
-
-    // v2.7 A5/A7 — four-gate evaluation at publish time.
-    //
-    // `structure` / `size` are RE-CHECKED here because a draft can be edited after it was submitted.
-    // `replay` / `no_regression` are EVIDENCE-BASED: they read whatever the revision's `gates_json`
-    // already carries. When that evidence is absent they resolve to `not_run` — and the result is
-    // still written back below, so the scorecard holds a truthful snapshot instead of the `{}` that
-    // the old code shipped.
-    //
-    // Default policy: `not_run` on replay / no_regression does NOT block publishing. The replay
-    // harness and the live-baseline sampler are not wired into this build yet; blocking on them today
-    // would silently freeze every Function revision without telling anyone why. Set
-    // `SUPERFISH_STRICT_ADMISSION_GATES=1` to make all four mandatory — that is the intended end
-    // state once evidence collection lands.
-    const storedGates = parseJsonSafe<Record<string, unknown>>(revRow.gates_json, {});
-    const publishGates = evaluateGates(
-      {
-        kind: "procedure",
-        title: String(fnRow.name ?? ""),
-        body: String(revRow.body ?? ""),
-        replayEvidence: storedGates.replay,
-        noRegressionEvidence: storedGates.no_regression,
-      },
-      { requireEvidence: process.env.SUPERFISH_STRICT_ADMISSION_GATES === "1" },
-    );
-    if (publishGates.overall !== "pass") {
+    // v2.9 — idempotent re-publish of the current live revision: no re-evaluation, no writes.
+    if (status === "published") {
+      if (strOrNull(fnRow.current_revision_id) === revisionId) {
+        return {
+          ok: true,
+          detail: this.getFunctionDetail(fnId)!,
+          revision: this.getFunctionRevision(revisionId)!,
+        };
+      }
       return {
         ok: false,
-        code: "ADMISSION_GATE_FAILED",
-        message: `${describeGates(publishGates)}｜发布前四门未全部通过：`
-          + GATE_ORDER.map((name) => `${name}=${publishGates[name].status}`).join(" / ")
-          + (publishGates.structure.detail !== undefined ? `｜structure：${publishGates.structure.detail}` : "")
-          + (publishGates.size.detail !== undefined ? `｜size：${publishGates.size.detail}` : ""),
+        code: "REVISION_NOT_PUBLISHABLE",
+        message: `修订版本 ${revisionId} 已是 published 但并非当前 live 版本，不可重复发布`,
       };
     }
+
+    const revNum = Number(revRow.revision);
+    const now = nowIso();
     const ctx = parseJsonSafe<Record<string, unknown>>(revRow.context_json, {});
+    const proposalKind =
+      options?.proposalKind
+      ?? (typeof ctx.proposalKind === "string" && ctx.proposalKind.trim().length > 0 ? ctx.proposalKind : "improve");
     const nextCovers = Array.isArray(ctx.covers)
       ? ctx.covers.map(String)
       : parseJsonSafe<string[]>(fnRow.covers_json, []);
@@ -1544,80 +1959,47 @@ export class M2BotsFunctionsStore {
       : parseJsonSafe<string[]>(fnRow.does_not_cover_json, []);
 
     // Phase v2.7 (W4.3): a `deprecate` proposal must actually RETIRE the function on publish.
-    // Before this, approving a deprecate proposal only published a revision whose body said
-    // "建议废弃该职能" while `sf_functions.status` stayed `published` — a dead-end closure.
-    // Strictly Human-Gate: this transition only happens via the owner-gated publish path.
-    const isDeprecateProposal = String(ctx.proposalKind ?? "").trim().toLowerCase() === "deprecate";
-    const nextFunctionStatus = isDeprecateProposal ? "deprecated" : "published";
+    const isDeprecateProposal = proposalKind.trim().toLowerCase() === "deprecate";
+    const nextFunctionStatus: FunctionStatus = isDeprecateProposal ? "deprecated" : "published";
+
+    let ready: {
+      readonly evaluation: FunctionRevisionGateEvaluation;
+      readonly blocking: readonly GateName[];
+      readonly gatesJson: Record<string, unknown>;
+      readonly candidateIsCurrentLive: boolean;
+    };
+    try {
+      // v2.9 — ALL four gates are computed server-side from active cases + real observed samples.
+      ready = this.evaluateRevisionPublishReadiness(fnRow, revRow, {
+        proposalKind,
+        requirePrediction: options?.requirePrediction ?? true,
+        predictionFirst: true,
+        evaluatedAt: now,
+      });
+    } catch (err) {
+      if (err instanceof FunctionAdmissionError) {
+        return { ok: false, code: err.code, message: err.message };
+      }
+      throw err;
+    }
 
     inImmediateTx(this.db, () => {
-      this.db
-        .prepare(
-          `UPDATE sf_function_revisions
-           SET status = 'superseded'
-           WHERE function_id = ? AND status = 'published' AND revision_id <> ?`,
-        )
-        .run(fnId, revisionId);
-
-      // v2.7 A5/A7 — persist the truthful four-gate snapshot for this revision.
-      this.db
-        .prepare("UPDATE sf_function_revisions SET gates_json = ? WHERE revision_id = ?")
-        .run(JSON.stringify(publishGates), revisionId);
-
-      this.db
-        .prepare(
-          `UPDATE sf_function_revisions
-           SET status = 'published',
-               approval_id = COALESCE(?, approval_id),
-               decided_by = ?,
-               decided_at = ?,
-               published_at = ?
-           WHERE revision_id = ?`,
-        )
-        .run(approvalId ?? null, actorId, now, now, revisionId);
-
-      this.db
-        .prepare(
-          `UPDATE sf_functions
-           SET status = ?,
-               revision = ?,
-               current_revision_id = ?,
-               covers_json = ?,
-               does_not_cover_json = ?,
-               failure_streak = 0,
-               blocked_reason = NULL,
-               updated_at = ?
-           WHERE function_id = ?`,
-        )
-        .run(
-          nextFunctionStatus,
-          revNum,
-          revisionId,
-          JSON.stringify(nextCovers),
-          JSON.stringify(nextDoesNotCover),
-          now,
-          fnId,
-        );
-
-      this.db
-        .prepare(
-          `INSERT INTO sf_function_ops (op_id, function_id, op, actor, revision, payload_json, at)
-           VALUES (?, ?, 'status', ?, ?, ?, ?)`,
-        )
-        .run(
-          nextId("funcOp"),
-          fnId,
-          actorId,
-          revNum,
-          JSON.stringify({
-            action: isDeprecateProposal ? "revision_published_and_deprecated" : "revision_published",
-            revisionId,
-            revision: revNum,
-            ...(isDeprecateProposal ? { deprecated_via_proposal: true } : {}),
-            approvalId: approvalId ?? null,
-          }),
-          now,
-        );
+      this.applyPublishedRevisionInTx({
+        fnRow,
+        revRow,
+        actorId,
+        now,
+        approvalId: approvalId ?? null,
+        gatesJson: ready.gatesJson,
+        nextCovers,
+        nextDoesNotCover,
+        nextFunctionStatus,
+        opAction: isDeprecateProposal ? "revision_published_and_deprecated" : "revision_published",
+        opPayload: {
+          ...(isDeprecateProposal ? { deprecated_via_proposal: true } : {}),
+          approvalId: approvalId ?? null,
+        },
+      });
     });
 
     return {
@@ -1747,7 +2129,9 @@ export class M2BotsFunctionsStore {
         ? input.summary.trim()
         : targetDetail.summary;
 
-    const { newRevId, copiedCaseCount } = inImmediateTx(this.db, () => {
+    let txOut: { readonly newRevId: string; readonly copiedCaseCount: number };
+    try {
+      txOut = inImmediateTx(this.db, () => {
       // Deep-copy active cases from every source function into targetFunctionId
       const existingCaseKeys = new Set<string>(
         targetDetail.cases.map((c) => `${c.kind}:${c.title.trim().toLowerCase()}`),
@@ -1794,12 +2178,6 @@ export class M2BotsFunctionsStore {
         .get(targetId);
       const nextRev = Math.max(targetDetail.revision, Number(maxRevRow?.mv ?? 0)) + 1;
 
-      if (targetStatus === "published") {
-        this.db
-          .prepare("UPDATE sf_function_revisions SET status = 'superseded' WHERE function_id = ? AND status = 'published'")
-          .run(targetId);
-      }
-
       const revContext: Record<string, unknown> = {
         proposalKind: "merge",
         mergeStrategy: "deep_copy",
@@ -1811,40 +2189,46 @@ export class M2BotsFunctionsStore {
         doesNotCover: mergedDoesNotCover,
       };
 
+      // v2.9 — the merged revision is inserted as a draft; for `targetStatus === "published"` it is
+      // then evaluated by the SAME server-side gate (proposalKind "merge": no_regression may stay
+      // not_run because the human merge gate already passed; replay still must pass when cases
+      // exist). A gate failure throws and rolls back the copied cases, supersede, and deprecations.
       const createdRevId = this.insertRevisionWithSteps({
         functionId: targetId,
         revision: nextRev,
         body: mergedBody,
         steps: finalSteps,
-        status: targetStatus,
+        status: targetStatus === "published" ? "draft" : "proposed",
         actorId: input.actorId,
         now,
         whyChange: input.whyChange ?? `深拷贝合并职能：${sourceDetails.map((s) => s.name).join("、")}`,
         predictionJson: input.predictionJson ?? { expectedImpact: "收敛重叠职能并保留全部历史案例与步骤" },
         contextJson: revContext,
-        publishedAt: targetStatus === "published" ? now : null,
-        decidedBy: targetStatus === "published" ? input.actorId : null,
-        decidedAt: targetStatus === "published" ? now : null,
+        coversJson: mergedCovers,
+        doesNotCoverJson: mergedDoesNotCover,
+        boundarySnapshotAt: now,
       });
 
       if (targetStatus === "published") {
-        this.db
-          .prepare(
-            `UPDATE sf_functions
-             SET name = ?, summary = ?, status = 'published', revision = ?, current_revision_id = ?,
-                 covers_json = ?, does_not_cover_json = ?, failure_streak = 0, blocked_reason = NULL, updated_at = ?
-             WHERE function_id = ?`,
-          )
-          .run(
-            nextTitle,
-            nextSummary,
-            nextRev,
-            createdRevId,
-            JSON.stringify(mergedCovers),
-            JSON.stringify(mergedDoesNotCover),
-            now,
-            targetId,
-          );
+        const fnRowAfter = this.db.prepare("SELECT * FROM sf_functions WHERE function_id = ?").get(targetId)!;
+        const revRowAfter = this.db.prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ?").get(createdRevId)!;
+        const ready = this.evaluateRevisionPublishReadiness(fnRowAfter, revRowAfter, {
+          proposalKind: "merge",
+          evaluatedAt: now,
+        });
+        this.applyPublishedRevisionInTx({
+          fnRow: fnRowAfter,
+          revRow: revRowAfter,
+          actorId: input.actorId,
+          now,
+          gatesJson: ready.gatesJson,
+          nextCovers: mergedCovers,
+          nextDoesNotCover: mergedDoesNotCover,
+          nextFunctionStatus: "published",
+          updateMetadata: { name: nextTitle, summary: nextSummary },
+          opAction: "revision_published_via_merge",
+          opPayload: { mergedFrom: uniqueSourceIds, mergeStrategy: "deep_copy" },
+        });
       } else {
         this.db
           .prepare("UPDATE sf_functions SET updated_at = ? WHERE function_id = ?")
@@ -1905,7 +2289,15 @@ export class M2BotsFunctionsStore {
       );
 
       return { newRevId: createdRevId, copiedCaseCount: casesCopied };
-    });
+      });
+    } catch (err) {
+      if (err instanceof FunctionAdmissionError) {
+        return { ok: false, code: err.code, message: err.message };
+      }
+      throw err;
+    }
+    const newRevId = txOut.newRevId;
+    const copiedCaseCount = txOut.copiedCaseCount;
 
     return {
       ok: true,
@@ -1924,6 +2316,66 @@ export class M2BotsFunctionsStore {
     if (!existing) return null;
     const now = nowIso();
     const curRevId = strOrNull(existing.current_revision_id);
+
+    if (status === "published") {
+      // v2.9 — `published` is never a raw column flip: the current revision must pass the SAME
+      // server-side gate first (prediction is required for a non-published revision).
+      if (!curRevId) {
+        throw new FunctionAdmissionError(
+          "ADMISSION_GATE_FAILED",
+          "当前职能没有 current_revision_id，无法通过发布闸口（四门未评估）",
+        );
+      }
+      const revRow = this.db
+        .prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ? AND function_id = ?")
+        .get(curRevId, functionId);
+      if (!revRow) {
+        throw new FunctionAdmissionError("REVISION_NOT_FOUND", `未找到当前修订版本：${curRevId}`);
+      }
+
+      if (String(revRow.status) !== "published") {
+        // Current revision is draft/proposed/admitted -> publish it through the unified gate.
+        const res = this.publishFunctionRevision(curRevId, actorId, null);
+        if (!res.ok) throw new FunctionAdmissionError(res.code, res.message);
+        return this.getFunctionDetail(functionId);
+      }
+
+      // Already-published current revision: re-enable (blocked / deprecated / draft label on a
+      // live revision). Same four-gate evaluator; the candidate-is-current-live policy tolerates
+      // no_regression=not_run「候选即当前基线」, while structure / size / replay still block.
+      const ctx = parseJsonSafe<Record<string, unknown>>(revRow.context_json, {});
+      const nextCovers = Array.isArray(ctx.covers)
+        ? ctx.covers.map(String)
+        : parseJsonSafe<string[]>(existing.covers_json, []);
+      const nextDoesNotCover = Array.isArray(ctx.doesNotCover)
+        ? ctx.doesNotCover.map(String)
+        : parseJsonSafe<string[]>(existing.does_not_cover_json, []);
+      const ready = this.evaluateRevisionPublishReadiness(existing, revRow, {
+        // Re-enabling a live revision is NOT a deprecate/merge proposal: no first-publish,
+        // deprecate or merge allowance may leak in from the revision's original context.
+        proposalKind: "improve",
+        requirePrediction: false,
+        predictionFirst: false,
+        evaluatedAt: now,
+      });
+      inImmediateTx(this.db, () => {
+        this.applyPublishedRevisionInTx({
+          fnRow: existing,
+          revRow,
+          actorId,
+          now,
+          gatesJson: ready.gatesJson,
+          nextCovers,
+          nextDoesNotCover,
+          nextFunctionStatus: "published",
+          opAction: "status_reenabled",
+          opPayload: { from: String(existing.status), requestedStatus: status, reason: reason ?? null },
+        });
+      });
+      return this.getFunctionDetail(functionId);
+    }
+
+    // Non-published status transitions keep their existing semantics (no publish evaluation).
     inImmediateTx(this.db, () => {
       this.db
         .prepare(
@@ -1935,26 +2387,6 @@ export class M2BotsFunctionsStore {
            WHERE function_id = ?`,
         )
         .run(status, status, status, reason ?? null, now, functionId);
-
-      if (status === "published" && curRevId) {
-        this.db
-          .prepare(
-            `UPDATE sf_function_revisions
-             SET status = 'superseded'
-             WHERE function_id = ? AND status = 'published' AND revision_id <> ?`,
-          )
-          .run(functionId, curRevId);
-        this.db
-          .prepare(
-            `UPDATE sf_function_revisions
-             SET status = 'published',
-                 decided_by = COALESCE(decided_by, ?),
-                 decided_at = COALESCE(decided_at, ?),
-                 published_at = COALESCE(published_at, ?)
-             WHERE revision_id = ?`,
-          )
-          .run(actorId, now, now, curRevId);
-      }
 
       this.db
         .prepare(
@@ -1971,55 +2403,166 @@ export class M2BotsFunctionsStore {
     success: boolean,
     note: string,
     actor: string,
-  ): { readonly detail: FunctionDetailView; readonly circuitBroken: boolean } | null {
+    options?: FunctionOutcomeRecordOptions,
+  ): FunctionOutcomeRecordResult | null {
     const existing = this.db.prepare("SELECT * FROM sf_functions WHERE function_id = ?").get(functionId);
     if (!existing) return null;
     const now = nowIso();
+    const cleanNote = typeof note === "string" ? note.trim().slice(0, 200) : "";
+    const liveRevId = strOrNull(existing.current_revision_id);
+    const explicitRevId =
+      typeof options?.revisionId === "string" && options.revisionId.trim().length > 0
+        ? options.revisionId.trim()
+        : null;
+
+    let targetRevRow: Record<string, unknown> | null = null;
+    if (explicitRevId !== null) {
+      const rr = this.db.prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ?").get(explicitRevId);
+      if (!rr || String(rr.function_id) !== functionId) {
+        throw new FunctionAdmissionError("REVISION_NOT_FOUND", `未找到属于该职能的修订版本：${explicitRevId}`);
+      }
+      if (!TRIALABLE_REVISION_STATUSES.includes(String(rr.status) as FunctionRevisionStatus)) {
+        throw new FunctionAdmissionError(
+          "REVISION_NOT_TRIALABLE",
+          `修订版本 ${explicitRevId} 当前状态为 ${String(rr.status)}，仅 draft/proposed/admitted/published 修订可记录实测样本`,
+        );
+      }
+      targetRevRow = rr;
+    }
+    const targetRevId = explicitRevId ?? liveRevId;
+    const isLiveTarget = targetRevId !== null && targetRevId === liveRevId;
+    const trial = targetRevId !== null && !isLiveTarget;
+    // Only the live target (and the legacy no-revision case) maintains the failure streak / breaker.
+    const maintainsBreaker = isLiveTarget || targetRevId === null;
+    const cleanExecutionId =
+      typeof options?.executionId === "string" && options.executionId.trim().length > 0
+        ? options.executionId.trim().slice(0, 200)
+        : null;
+    const sourceRaw = options?.source;
+    const source: FunctionOutcomeSource =
+      sourceRaw && FUNCTION_OUTCOME_SOURCES.includes(sourceRaw) ? sourceRaw : isLiveTarget ? "tool" : "trial";
+    const actorKind =
+      typeof options?.actorKind === "string" && options.actorKind.trim().length > 0 ? options.actorKind.trim() : "worker";
+
+    if (targetRevId !== null && targetRevRow === null) {
+      targetRevRow =
+        this.db
+          .prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ? AND function_id = ?")
+          .get(targetRevId, functionId) ?? null;
+    }
+
     const prevStreak = Number(existing.failure_streak ?? 0);
     const nextStreak = success ? 0 : prevStreak + 1;
-    const circuitBroken = !success && nextStreak >= CIRCUIT_BREAKER_THRESHOLD;
+    let circuitBroken = false;
+    let deduplicated = false;
+    let observedOut: ObservedSummary | null = null;
+    let utilityOut: UtilityScore | null = null;
 
     inImmediateTx(this.db, () => {
-      // v2.7 A3/A4 — fold this outcome into the CURRENT revision's observed summary and recompute
-      // utility. Before v2.7 nothing in the repo ever wrote `observed_json` (zero `UPDATE … observed_json`)
-      // and `utility_json` was a literal `'{}'`, so the「变强可对账」promise had no technical carrier.
-      //
-      // This deliberately runs BEFORE the circuit-breaker branch: a Function that just tripped the
-      // breaker must still record the failing outcome, otherwise the scorecard would drop exactly the
-      // evidence that matters most. No live revision (fresh draft) simply has no scorecard yet.
-      const observedRevId = strOrNull(existing.current_revision_id);
-      if (observedRevId !== null) {
-        const observedRow = this.db
-          .prepare("SELECT observed_json FROM sf_function_revisions WHERE revision_id = ?")
-          .get(observedRevId);
-        if (observedRow) {
-          const previousObserved = parseObservedSummary(parseJsonSafe<unknown>(observedRow.observed_json, null));
-          const nextObserved = appendOutcome(previousObserved, { at: now, success, note });
-          const nextUtility = computeUtility(nextObserved, { computedAt: now });
-          this.db
-            .prepare("UPDATE sf_function_revisions SET observed_json = ?, utility_json = ? WHERE revision_id = ?")
-            .run(JSON.stringify(nextObserved), JSON.stringify(nextUtility), observedRevId);
+      // executionId idempotency: the same revision + executionId never double counts (and never
+      // re-increments the live failure streak).
+      if (cleanExecutionId !== null && targetRevId !== null) {
+        const dup = this.db
+          .prepare("SELECT sample_id FROM sf_function_outcome_samples WHERE revision_id = ? AND execution_id = ? LIMIT 1")
+          .get(targetRevId, cleanExecutionId);
+        if (dup) {
+          deduplicated = true;
+          return;
         }
       }
-      if (circuitBroken) {
-        const reason = `连续失败 ${nextStreak} 次自动熔断：${note || "未提供细节"}`;
+
+      // 1) Append the ledger row + fold it into the target revision's observed / utility.
+      // Deliberately before the circuit-breaker branch: the failing outcome that trips the breaker
+      // must still be recorded, otherwise the scorecard drops exactly the evidence that matters.
+      if (targetRevId !== null && targetRevRow !== null) {
+        const previousObserved = parseObservedSummaryFromStored(targetRevRow.observed_json);
+        const nextObserved = appendOutcome(previousObserved, { at: now, success, note: cleanNote });
+        const nextUtility = computeUtility(nextObserved, { computedAt: now });
+        observedOut = nextObserved;
+        utilityOut = nextUtility;
         this.db
           .prepare(
-            `UPDATE sf_functions
-             SET failure_streak = ?, status = 'blocked', blocked_reason = ?, updated_at = ?
-             WHERE function_id = ?`,
+            `INSERT INTO sf_function_outcome_samples
+             (sample_id, function_id, revision_id, success, note, source, actor_kind, actor_id, execution_id, observed_at, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run(nextStreak, reason, now, functionId);
+          .run(
+            nextId("funcOutcome"),
+            functionId,
+            targetRevId,
+            success ? 1 : 0,
+            cleanNote,
+            source,
+            actorKind,
+            actor,
+            cleanExecutionId,
+            now,
+            now,
+          );
         this.db
-          .prepare(
-            `INSERT INTO sf_function_ops (op_id, function_id, op, actor, revision, payload_json, at)
-             VALUES (?, ?, 'circuit_break', ?, ?, ?, ?)`,
-          )
-          .run(nextId("funcOp"), functionId, actor, Number(existing.revision), JSON.stringify({ outcome: "failure", streak: nextStreak, note }), now);
+          .prepare("UPDATE sf_function_revisions SET observed_json = ?, utility_json = ? WHERE revision_id = ?")
+          .run(JSON.stringify(nextObserved), JSON.stringify(nextUtility), targetRevId);
+      }
+
+      // 2) Live targets maintain failure_streak / circuit breaker; candidate trials never do.
+      if (maintainsBreaker) {
+        const breaker = !success && nextStreak >= CIRCUIT_BREAKER_THRESHOLD;
+        circuitBroken = breaker;
+        if (breaker) {
+          const reason = `连续失败 ${nextStreak} 次自动熔断：${cleanNote || "未提供细节"}`;
+          this.db
+            .prepare(
+              `UPDATE sf_functions
+               SET failure_streak = ?, status = 'blocked', blocked_reason = ?, updated_at = ?
+               WHERE function_id = ?`,
+            )
+            .run(nextStreak, reason, now, functionId);
+          this.db
+            .prepare(
+              `INSERT INTO sf_function_ops (op_id, function_id, op, actor, revision, payload_json, at)
+               VALUES (?, ?, 'circuit_break', ?, ?, ?, ?)`,
+            )
+            .run(
+              nextId("funcOp"),
+              functionId,
+              actor,
+              Number(existing.revision),
+              JSON.stringify({
+                outcome: "failure",
+                streak: nextStreak,
+                note: cleanNote,
+                ...(targetRevId ? { revisionId: targetRevId, trial: false } : {}),
+                ...(cleanExecutionId ? { executionId: cleanExecutionId } : {}),
+              }),
+              now,
+            );
+        } else {
+          this.db
+            .prepare("UPDATE sf_functions SET failure_streak = ?, updated_at = ? WHERE function_id = ?")
+            .run(nextStreak, now, functionId);
+          this.db
+            .prepare(
+              `INSERT INTO sf_function_ops (op_id, function_id, op, actor, revision, payload_json, at)
+               VALUES (?, ?, 'update', ?, ?, ?, ?)`,
+            )
+            .run(
+              nextId("funcOp"),
+              functionId,
+              actor,
+              Number(existing.revision),
+              JSON.stringify({
+                outcome: success ? "success" : "failure",
+                streak: nextStreak,
+                note: cleanNote,
+                ...(targetRevId ? { revisionId: targetRevId, trial: false } : {}),
+                ...(cleanExecutionId ? { executionId: cleanExecutionId } : {}),
+              }),
+              now,
+            );
+        }
       } else {
-        this.db
-          .prepare("UPDATE sf_functions SET failure_streak = ?, updated_at = ? WHERE function_id = ?")
-          .run(nextStreak, now, functionId);
+        // Candidate trial: only the revision scorecard changes. `action` + `success` (no `outcome`
+        // key) keeps the legacy execution-count statistic from counting trial runs as live runs.
         this.db
           .prepare(
             `INSERT INTO sf_function_ops (op_id, function_id, op, actor, revision, payload_json, at)
@@ -2029,18 +2572,165 @@ export class M2BotsFunctionsStore {
             nextId("funcOp"),
             functionId,
             actor,
-            Number(existing.revision),
-            JSON.stringify({ outcome: success ? "success" : "failure", streak: nextStreak, note }),
+            targetRevRow ? Number(targetRevRow.revision) : Number(existing.revision),
+            JSON.stringify({
+              action: "trial_outcome_recorded",
+              success,
+              streak: prevStreak,
+              note: cleanNote,
+              revisionId: targetRevId,
+              trial: true,
+              ...(cleanExecutionId ? { executionId: cleanExecutionId } : {}),
+            }),
             now,
           );
       }
     });
 
+    // Deduplicated calls did not change anything: read back the current observed/utility truth.
+    if (deduplicated) {
+      const freshFn = this.db.prepare("SELECT current_revision_id FROM sf_functions WHERE function_id = ?").get(functionId)!;
+      const readId = explicitRevId ?? strOrNull(freshFn.current_revision_id) ?? targetRevId;
+      if (readId !== null) {
+        const freshRev = this.db
+          .prepare("SELECT observed_json, utility_json FROM sf_function_revisions WHERE revision_id = ?")
+          .get(readId);
+        if (freshRev) {
+          observedOut = parseObservedSummaryFromStored(freshRev.observed_json);
+          utilityOut = parseUtilityFromStored(freshRev.utility_json);
+        }
+      }
+    }
+
     return {
       detail: this.getFunctionDetail(functionId)!,
       circuitBroken,
+      revisionId: targetRevId,
+      trial,
+      deduplicated,
+      observed: observedOut,
+      utility: utilityOut,
     };
   }
+
+  /**
+   * v2.9 — human-gated rollback to a previously published (now `superseded`) revision.
+   * CAS on `expectedCurrentRevisionId`, requires the target's immutable boundary snapshot
+   * (`boundary_snapshot_at` non-null) + `published_at`; restores covers / doesNotCover from that
+   * snapshot. No auto-selection by utility.
+   */
+  rollbackFunctionRevision(params: {
+    readonly functionId: string;
+    readonly targetRevisionId: string;
+    readonly expectedCurrentRevisionId: string;
+    readonly reason: string;
+    readonly actorId: string;
+  }):
+    | { readonly ok: true; readonly detail: FunctionDetailView; readonly fromRevisionId: string; readonly toRevisionId: string }
+    | { readonly ok: false; readonly code: string; readonly message: string } {
+    const functionId = params.functionId.trim();
+    const targetRevisionId = params.targetRevisionId.trim();
+    const expectedCurrentRevisionId = params.expectedCurrentRevisionId.trim();
+    const reason = params.reason.trim();
+    if (!functionId) return { ok: false, code: "FUNCTION_NOT_FOUND", message: "职能 ID 不能为空" };
+    if (!reason) {
+      return { ok: false, code: "ROLLBACK_REASON_REQUIRED", message: "回滚必须提供非空 reason 说明（写入审计与事件）" };
+    }
+    const fnRow = this.db.prepare("SELECT * FROM sf_functions WHERE function_id = ?").get(functionId);
+    if (!fnRow) return { ok: false, code: "FUNCTION_NOT_FOUND", message: `未找到职能：${functionId}` };
+
+    const currentId = strOrNull(fnRow.current_revision_id);
+    if (currentId === null || expectedCurrentRevisionId !== currentId) {
+      return {
+        ok: false,
+        code: "ROLLBACK_BASELINE_MISMATCH",
+        message: `回滚基线不匹配：expectedCurrentRevisionId=${expectedCurrentRevisionId || "(empty)"}，当前 live=${currentId ?? "(none)"}；请刷新页面后重试（拒绝覆盖更新的发布）`,
+      };
+    }
+    if (!targetRevisionId) {
+      return { ok: false, code: "ROLLBACK_TARGET_INVALID", message: "targetRevisionId 不能为空" };
+    }
+    if (targetRevisionId === currentId) {
+      return { ok: false, code: "ROLLBACK_TARGET_INVALID", message: "目标修订已是当前 live 版本，无需回滚" };
+    }
+    const target = this.db
+      .prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ?")
+      .get(targetRevisionId);
+    if (!target || String(target.function_id) !== functionId) {
+      return { ok: false, code: "ROLLBACK_TARGET_INVALID", message: `目标修订 ${targetRevisionId} 不存在或不属于该职能` };
+    }
+    if (String(target.status) !== "superseded") {
+      return {
+        ok: false,
+        code: "ROLLBACK_TARGET_INVALID",
+        message: `仅 superseded（曾发布后被替代）的修订可回滚，目标 ${targetRevisionId} 当前状态为 ${String(target.status)}`,
+      };
+    }
+    const targetPublishedAt = strOrNull(target.published_at);
+    const boundarySnapshotAt = strOrNull(target.boundary_snapshot_at);
+    if (targetPublishedAt === null || boundarySnapshotAt === null) {
+      return {
+        ok: false,
+        code: "ROLLBACK_BOUNDARY_EVIDENCE_MISSING",
+        message: `目标修订 ${targetRevisionId} 缺少发布边界快照（published_at / boundary_snapshot_at），证据不足，拒绝回滚`,
+      };
+    }
+    const reasonTrim = reason.slice(0, 500);
+    const now = nowIso();
+    const targetCoversJson = String(target.covers_json ?? "[]");
+    const targetDoesNotCoverJson = String(target.does_not_cover_json ?? "[]");
+    const targetRevNo = Number(target.revision);
+
+    inImmediateTx(this.db, () => {
+      const cur = this.db
+        .prepare("UPDATE sf_function_revisions SET status = 'rolled_back' WHERE revision_id = ? AND function_id = ?")
+        .run(currentId, functionId);
+      if (Number(cur.changes ?? 0) !== 1) {
+        throw new FunctionAdmissionError("ROLLBACK_BASELINE_MISMATCH", "当前 live 修订在回滚校验后发生变化，回滚已中止");
+      }
+      const tgt = this.db
+        .prepare("UPDATE sf_function_revisions SET status = 'published' WHERE revision_id = ? AND function_id = ? AND status = 'superseded'")
+        .run(targetRevisionId, functionId);
+      if (Number(tgt.changes ?? 0) !== 1) {
+        throw new FunctionAdmissionError("ROLLBACK_TARGET_INVALID", "目标修订在回滚校验后已不再处于 superseded，回滚已中止");
+      }
+      this.db
+        .prepare(
+          `UPDATE sf_functions
+              SET current_revision_id = ?, revision = ?, status = 'published',
+                  covers_json = ?, does_not_cover_json = ?,
+                  failure_streak = 0, blocked_reason = NULL, updated_at = ?
+            WHERE function_id = ?`,
+        )
+        .run(targetRevisionId, targetRevNo, targetCoversJson, targetDoesNotCoverJson, now, functionId);
+      this.db
+        .prepare(
+          `INSERT INTO sf_function_ops (op_id, function_id, op, actor, revision, payload_json, at)
+           VALUES (?, ?, 'status', ?, ?, ?, ?)`,
+        )
+        .run(
+          nextId("funcOp"),
+          functionId,
+          params.actorId,
+          targetRevNo,
+          JSON.stringify({
+            action: "revision_rolled_back",
+            fromRevisionId: currentId,
+            toRevisionId: targetRevisionId,
+            reason: reasonTrim,
+          }),
+          now,
+        );
+    });
+
+    return {
+      ok: true,
+      detail: this.getFunctionDetail(functionId)!,
+      fromRevisionId: currentId,
+      toRevisionId: targetRevisionId,
+    };
+  }
+
 
   addFunctionCase(functionId: string, input: AddFunctionCaseInput, actorId: string): FunctionCaseView | null {
     const existing = this.db.prepare("SELECT function_id FROM sf_functions WHERE function_id = ?").get(functionId);

@@ -14,6 +14,10 @@
  *    fails loudly with `MEMORY_SCOPE_UNRESOLVED` and writes zero rows.
  */
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
+import {
+  evaluateSizeGate,
+  evaluateStructureGate,
+} from "../domain/admission-gates.ts";
 import type { EngineForTools } from "../domain/engine.ts";
 import {
   AI_REMEMBER_ALLOWED_KINDS,
@@ -34,6 +38,18 @@ import {
 export interface MemoryToolsDeps {
   readonly engine: EngineForTools;
   readonly outbox?: EffectsOutbox;
+}
+
+const ROLE_PROPOSAL_KINDS = ["rule", "lesson", "procedure", "preference"] as const;
+type RoleProposalKind = (typeof ROLE_PROPOSAL_KINDS)[number];
+
+/**
+ * `mem_admissions.kind` only accepts the four proposal kinds. We never silently re-type a
+ * caller's identity/artifact/fact memory: role remember rejects those kinds explicitly with
+ * MEMORY_KIND_UNSUPPORTED_FOR_ROLE and writes nothing.
+ */
+function isRoleProposalKind(kind: string): kind is RoleProposalKind {
+  return (ROLE_PROPOSAL_KINDS as readonly string[]).includes(kind);
 }
 
 function sanitizeTags(raw: unknown): readonly string[] {
@@ -61,6 +77,9 @@ export function buildMemoryToolDefinitions(
       name: "superfish_remember",
       description:
         "向 SuperFish 记忆库写入一条结构化长期记忆（支持修订/取代既有条目并自动建立 supersedes 关系）。" +
+        "bot（当前会话绑定 BOT）与 project 域可直接写入并记录四格审计；role（共享职能域）不会直写生效，而是提交人类所有者待拍板准入的提案（返回 status='proposed' 与 proposalId，需在「待我拍板」处理）。" +
+        "role 共享域提案仅支持 rule/lesson/procedure/preference；identity/fact/artifact 请写入 bot 或 project 作用域（role 传入将返回 MEMORY_KIND_UNSUPPORTED_FOR_ROLE 且不落库）。" +
+        "所有写入先经结构/体量/凭证硬检查（ADMISSION_STRUCTURE_FAILED / ADMISSION_SIZE_FAILED）；" +
         "禁止写入 episode（工作日志保留在宿主文本层）与 session 级记忆；fact 会随环境变化失效，仅用于已验证的稳定结论。",
       parameters: {
         type: "object",
@@ -82,7 +101,7 @@ export function buildMemoryToolDefinitions(
           scopeKind: {
             type: "string",
             enum: ["bot", "project", "role"],
-            description: "归属域类型：bot（默认，当前会话绑定 BOT）| project | role（严禁写入 session 级）",
+            description: "归属域类型：bot（默认，当前会话绑定 BOT，可直写）| project（可直写）| role（共享职能域，仅提交待拍板准入提案，不直接生效；提案仅支持 rule/lesson/procedure/preference，identity/fact/artifact 请用 bot/project；严禁写入 session 级）",
           },
           scopeId: {
             type: "string",
@@ -95,7 +114,7 @@ export function buildMemoryToolDefinitions(
           },
           supersedesEntryId: {
             type: "string",
-            description: "可选：待修订/取代的既有记忆 entryId（将自动标记旧条目 superseded 并提示关联职能复审）",
+            description: "可选：待修订/取代的既有记忆 entryId（bot/project 直写时自动标记旧条目 superseded 并提示关联职能复审；role 域随提案携带，由人类采纳后生效）",
           },
           botId: {
             type: "string",
@@ -252,11 +271,84 @@ export function buildMemoryToolDefinitions(
           return toolErrorResponse("superfish_remember", "INVALID_MEMORY_BODY", "记忆正文不能为空");
         }
 
+        // v2.9 memory admission hard gates: every scope (direct write AND role proposal) first
+        // passes the server-side size/structure gates; failure returns an explicit code and writes
+        // zero rows. Size is checked first so an over-limit body reports ADMISSION_SIZE_FAILED
+        // (the structure gate ALSO enforces the same byte ceiling, but the size code is the
+        // actionable one for oversized input); credential-shaped content reports
+        // ADMISSION_STRUCTURE_FAILED.
+        const sizeGate = evaluateSizeGate({ kind: rawKind, body });
+        if (sizeGate.status !== "pass") {
+          return toolErrorResponse(
+            "superfish_remember",
+            "ADMISSION_SIZE_FAILED",
+            sizeGate.detail ?? "记忆体量超过上限，拒绝写入",
+          );
+        }
+        const structureGate = evaluateStructureGate({ kind: rawKind, title, body });
+        if (structureGate.status !== "pass") {
+          return toolErrorResponse(
+            "superfish_remember",
+            "ADMISSION_STRUCTURE_FAILED",
+            structureGate.detail ?? "记忆结构检查未通过，拒绝写入",
+          );
+        }
+
         const tags = sanitizeTags(args.tags);
         const supersedesEntryId =
           typeof args.supersedesEntryId === "string" && args.supersedesEntryId.trim().length > 0
             ? args.supersedesEntryId.trim()
             : null;
+
+        // v2.9 shared-domain boundary: a bot may not directly publish into a role scope. The write
+        // becomes a mem_admissions proposal proposedBy `bot:<boundBotId>` and waits for the human
+        // owner's decision; no mem_entries row is created here.
+        if (scopeRes.scopeKind === "role") {
+          if (!boundBotId) {
+            return toolErrorResponse(
+              "superfish_remember",
+              "MEMORY_SCOPE_UNRESOLVED",
+              "当前会话未绑定真实 BOT，无法提交 role 作用域记忆提案",
+            );
+          }
+          if (!isRoleProposalKind(rawKind)) {
+            return toolErrorResponse(
+              "superfish_remember",
+              "MEMORY_KIND_UNSUPPORTED_FOR_ROLE",
+              `role 共享域记忆提案仅支持 rule/lesson/procedure/preference（收到 ${rawKind}）；请改用上述类型，或写入 bot/project 作用域`,
+            );
+          }
+          const proposed = deps.engine.proposeEvolutionItem({
+            scopeId: scopeRes.scopeId,
+            kind: rawKind,
+            title,
+            body,
+            tags,
+            proposedBy: `bot:${boundBotId}`,
+            proposerKind: "bot",
+            autoPreflight: true,
+            ...(supersedesEntryId ? { supersedesEntryId } : {}),
+          });
+          if (!proposed.ok) {
+            return toolErrorResponse("superfish_remember", proposed.code, proposed.message);
+          }
+          if (deps.outbox && proposed.effects.length > 0) {
+            void deps.outbox.flush(proposed.effects).catch(() => {});
+          }
+          return toLosslessJsonObject({
+            ok: true,
+            status: "proposed",
+            proposalId: proposed.data.proposalId,
+            scopeKind: "role",
+            scopeId: scopeRes.scopeId,
+            readyState: proposed.data.readyState,
+            title,
+            recordedBy: "tool:superfish_remember",
+            delegationRef: actor.delegationRef,
+            message: "共享 role 域记忆已提交待拍板准入，尚未生效；人类所有者将在「待我拍板」处理。",
+          });
+        }
+
         const decayClass = defaultDecayClassForMemoryKind(rawKind);
         const createdById = boundBotId ?? actor.actorId;
 
@@ -276,6 +368,11 @@ export function buildMemoryToolDefinitions(
           origin: "bot",
           aiVisible: true,
           traceId: actor.delegationRef,
+          attribution: {
+            onBehalfOf: null,
+            recordedBy: "tool:superfish_remember",
+            delegationRef: actor.delegationRef,
+          },
         });
 
         if (!writeRes.ok) {
