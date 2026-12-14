@@ -204,6 +204,7 @@ export function SkillHeader(props: {
       </div>
       <p>{fn.summary}</p>
       {fn.blockedReason && <div className="sf-crew-danger" role="alert">连续失败自动熔断 · {fn.blockedReason}</div>}
+      {fn.status === "blocked" && <span className="sf-crew-meta">解除熔断时服务器会重新检查准入条件，可在「版本修订」核对证据或记录实测结果。</span>}
       {brief && (
         <div className="sf-crew-metrics">
           <div><strong>{brief.mountedBotCount}</strong>当前挂载 · 累计 {brief.totalMountedEver}</div>

@@ -166,7 +166,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
     if (e.button !== 0) return;
     // Ignore drag when clicking directly on an interactive node button group
     const target = e.target as Element | null;
-    if (target?.closest("[data-graph-node='1']")) return;
+    if (target?.closest("[data-graph-node], [data-graph-caption]")) return;
     if (!e.isPrimary) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     dragOriginRef.current = {
@@ -212,7 +212,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
   const ai = sideKey === "ai";
   const backdrop = useMemo(() => <TidalField ai={ai} />, [ai]);
   const hover = layout.byId.get(hovered)?.node;
-  const lit = hover?.id ?? effectiveSelectedId;
+  const lit = effectiveSelectedId || hover?.id || "";
   const labels = useMemo(() => captions(layout.positioned, lit, matchingTagIds),
     [layout, lit, matchingTagIds]);
   const uid = useId().replace(/:/g,"");
@@ -299,13 +299,13 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
                 {layout.positioned.slice(0,14).map(p=><circle key={p.node.id} cx={p.x} cy={p.y}
                   r={p.r*11} fill={halo} opacity={lit ? .08 : .21} />)}
               </g>
-              <g fill="none">
+              <g fill="none" aria-hidden="true">
                 {layout.paths.map(({a,b,edge,path},i)=>{
                   const active = lit === edge.from || lit === edge.to;
                   const muted = lit || (matchingTagIds && !matchingTagIds.has(edge.from) && !matchingTagIds.has(edge.to));
-                  return <g key={edge.id} opacity={active ? 1 : muted ? .075 : (ai ? .38 : .2)+edge.weight*.15}>
-                    <path d={path} stroke={active ? "white" : "currentColor"}
-                      strokeDasharray={edge.dashed ? "4 5" : undefined} strokeWidth={active ? 1.7 : 1}
+                  return <g key={edge.id} opacity={active ? (incidentEdges.length > 25 ? .76 : 1) : muted ? .075 : (ai ? .38 : .2)+edge.weight*.15}>
+                    <path d={path} stroke={active ? "#e0fcff" : "currentColor"}
+                      strokeDasharray={edge.dashed ? "4 5" : undefined} strokeWidth={active ? 1.35 : 1}
                       markerEnd={active ? marker : undefined}>
                       <title>{a.node.label} → {b.node.label} · {labelGraphEdgeRel(edge.rel)}{edge.dashed && " · 弱关联"}</title>
                     </path>
@@ -348,9 +348,9 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
                   </g>
                 </g>;
               })}
-              <g className="atlas-node-labels" pointerEvents="none" aria-hidden="true">
-                {labels.map(({p,x,y,w,text})=><g key={p.node.id}>
-                  <path d={`M${p.x} ${p.y} L${x} ${y}`} stroke="currentColor" strokeWidth="1" opacity=".75" />
+              <g className="atlas-node-labels" aria-hidden="true">
+                {labels.map(({p,x,y,w,text})=><g key={p.node.id} data-graph-caption="" onClick={()=>select(p.node.id)}>
+                  <path pointerEvents="none" d={`M${p.x} ${p.y} L${x} ${y}`} stroke="currentColor" strokeWidth="1" opacity=".75" />
                   <rect x={x-w} y={y-13} width={w*2} height="26" rx="4" fill="#08182d" fillOpacity=".91" stroke="currentColor" strokeOpacity=".54" />
                   <text x={x} y={y+5} fill="white" fontSize="14" fontWeight="550" textAnchor="middle">{text}</text>
                 </g>)}
@@ -399,14 +399,16 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
               查看两跳溯源
             </button>
           </div>
-          <details>
+          <details key={selectedNode.id}>
             <summary>相邻关系 {incidentEdges.length} 条</summary>
+            <div className="atlas-relations">
             {incidentEdges.map((edge) => {
               const other = edge.from === selectedNode.id ? edge.to : edge.from;
               return <button key={edge.id} className="atlas-wiki" type="button" onClick={() => center(other)}>
-                {labelGraphEdgeRel(edge.rel)}{edge.dashed && " · 虚线"} · {layout.byId.get(other)?.node.label ?? other}
+                {edge.from === selectedNode.id ? "→ " : "← "}{labelGraphEdgeRel(edge.rel)}{edge.dashed && " · 虚线"} · {layout.byId.get(other)?.node.label ?? other}
               </button>;
             })}
+            </div>
           </details>
         </div>
       )}

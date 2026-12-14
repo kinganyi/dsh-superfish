@@ -29,6 +29,7 @@ import {
 } from "../../i18n-labels.ts";
 import { formatIso } from "../../utils/format.ts";
 import { createEnterHandler } from "../../utils/keyboard.ts";
+import { RevisionEvidence } from "./RevisionEvidence.tsx";
 
 interface EditableStep {
   readonly key: string;
@@ -355,6 +356,8 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
     setBusyAction(null);
     setConfirmPublish(false);
     if (!res.ok) {
+      // Saving succeeded even when a server-side admission gate rejected publication.
+      await onReload(fnDetail.functionId);
       onError({ code: res.code, message: `发布修订上线失败：${res.message}` });
       return;
     }
@@ -634,14 +637,13 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
               </button>}
             </div>
             {selectedRev.whyChange && <p>{selectedRev.whyChange}</p>}
-            {(selectedRev.predictionJson || selectedRev.observedJson) && (
-              <div className="sf-crew-columns">
-                <p>预期改善 · {summarizeScorecardJson(selectedRev.predictionJson) || "未填写"}</p>
-                <p>实际观测 · {summarizeScorecardJson(selectedRev.observedJson) || "暂无数据"}</p>
-              </div>
-            )}
+            <p>预期改善 · {summarizeScorecardJson(selectedRev.predictionJson) || "未填写"}</p>
             {!editable && <span className="sf-crew-meta">历史版本仅供查阅。点击「手动起草新修订」创建可编辑的副本。</span>}
           </div>
+
+          <RevisionEvidence key={`${selectedRev.revisionId}:${fnDetail.currentRevisionId}:${selectedRev.status}:${data !== base}`}
+            fn={fnDetail} rev={selectedRev} dirty={data !== base} busy={busyAction !== null}
+            setBusy={setBusyAction} onReload={onReload} onNotice={onNotice} onError={onError}/>
 
           {/* Body */}
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>

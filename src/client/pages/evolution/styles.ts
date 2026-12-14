@@ -102,6 +102,24 @@ export const EVOLUTION_STYLES = `
 .sf-evolution .ev-verdict {flex:none;display:flex;gap:8px;align-items:center;justify-content:flex-end;flex-wrap:wrap;padding:12px var(--ev-pad);border-top:var(--ev-rule)}
 .sf-evolution .ev-verdict .sf-btn {min-height:34px}
 .sf-evolution .ev-verdict .sf-btn-ghost:first-child {margin-left:-7px}
+.sf-evolution .ev-admission > summary {color:var(--sf-ink-3);padding-block:2px}
+.sf-evolution .ev-admission > summary strong {color:var(--ev-icon)}
+.sf-evolution .ev-judging {font-size:12px;color:var(--ev-icon)}
+.sf-evolution .ev-sheet > .ev-judging {padding:8px 11px;background:var(--sf-zone-soft);border-inline-start:2px solid var(--ev-icon)}
+.sf-evolution .ev-delegation {gap:11px;color:var(--sf-ink-2);font-size:14px}
+.sf-evolution .ev-delegation .ev-warning {font-size:13px;padding:12px}
+@container sf (max-width:1040px) {
+  .sf-evolution .ev-proposal-actions .sf-btn kbd {display:none}
+  .sf-evolution .ev-proposal-actions .sf-btn {padding-inline:9px}
+}
+@container sf (max-width:880px) {
+  .sf-evolution .ev-proposal-actions .sf-btn svg {display:none}
+}
+@container sf (max-width:485px) {
+  .sf-evolution .ev-proposal-actions:has([aria-haspopup=dialog]) {display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:5px}
+  .sf-evolution .ev-proposal-actions:has([aria-haspopup=dialog]) .sf-btn {grid-column:span 2;margin:0}
+  .sf-evolution .ev-proposal-actions:has([aria-haspopup=dialog]) .sf-btn:nth-child(n+4) {grid-column:span 3}
+}
 .sf-evolution :is(.ev-edit,.ev-form) label {font-size:13px;font-weight:600}
 .sf-evolution :is(.ev-edit,.ev-form) > label:not(:first-child) {margin-top:6px}
 .sf-evolution .ev-kinds {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,107px),1fr));gap:8px}

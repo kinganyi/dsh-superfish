@@ -26,7 +26,7 @@ import { AI_TASK_STATUS_META, ANALYSIS_GROUP_ZH, labelParkReason } from "../i18n
 import { isImeComposing } from "../utils/keyboard.ts";
 import { Composer, Brewing, Signals } from "./evolution/Activity.tsx";
 import { AnalysisLab, isBatchLive } from "./evolution/AnalysisLab.tsx";
-import { DecisionList, Approval, Proposal, RejectForm, type QueueItem, type RiskFilter } from "./evolution/ReviewDesk.tsx";
+import { DecisionList, Approval, Proposal, RejectForm, DelegateForm, type QueueItem, type RiskFilter } from "./evolution/ReviewDesk.tsx";
 import { Glyph, QuietWater } from "./evolution/Shared.tsx";
 import { EVOLUTION_STYLES } from "./evolution/styles.ts";
 
@@ -72,6 +72,8 @@ export function EvolutionPage(props: {
   const [editing, setEditing] = useState(false);
   const [editTitle, setEditTitle] = useState("");
   const [editBody, setEditBody] = useState("");
+  const [admissionNote, setAdmissionNote] = useState("");
+  const [delegatingId, setDelegatingId] = useState<string | null>(null);
   const [rejecting, setRejecting] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -177,12 +179,15 @@ export function EvolutionPage(props: {
   );
   const focusedProposal = selected?.kind === "proposal" ? selected.proposal : null;
   const focusedApproval = selected?.kind === "approval" ? selected.approval : null;
+  const aiPending = focusedProposal?.aiDelegation?.status === "pending";
+  const confirmingAi = !!focusedProposal && delegatingId === focusedProposal.proposalId && !aiPending;
+  const pendingDelegations = readyList.filter(p => p.aiDelegation?.status === "pending").length;
 
   const runningBatchCount = useMemo(() => batches.filter(isBatchLive).length, [batches]);
   const triageCount = highRisk.length + readyList.length;
 
   // Slim 1500ms poll: only the cheap `/analysis/overview`, merged in place.
-  // The heavy `/evolution/inbox` is refreshed exactly once, when a batch stops.
+  // Refresh the heavy inbox when a batch stops, or while delegated decisions are pending.
   const pollRunningRef = useRef(hasRunningBatch);
   useEffect(() => { if (hasRunningBatch) pollRunningRef.current = true; }, [hasRunningBatch]);
   usePolling(
@@ -199,6 +204,12 @@ export function EvolutionPage(props: {
     },
     { enabled: isActive && (hasRunningBatch || isBackfillRunning), intervalMs: 1500 },
   );
+  usePolling(refreshInbox, { enabled: isActive && pendingDelegations > 0, intervalMs: 2000 });
+  const lastPendingCount = useRef(pendingDelegations);
+  useEffect(() => {
+    if (isActive && pendingDelegations < lastPendingCount.current) props.onOverviewChanged?.();
+    lastPendingCount.current = pendingDelegations;
+  }, [pendingDelegations, isActive, props.onOverviewChanged]);
 
   // ── Selection integrity (never point at a row that is no longer visible) ──
   useEffect(() => {
@@ -209,12 +220,22 @@ export function EvolutionPage(props: {
     });
   }, [queueItems]);
 
-  // Card-scoped editing/rejecting state must never leak across cards.
+  // Authorization, notes and revisions belong to exactly one proposal.
   useEffect(() => {
     setEditing(false);
     setRejecting(false);
     setRejectReason("");
+    setAdmissionNote("");
+    setDelegatingId(null);
   }, [selectedKey]);
+
+  // Another window can delegate this card while a local verdict is being drafted.
+  useEffect(() => {
+    if (!aiPending) return;
+    setDelegatingId(null);
+    setRejecting(false);
+    setEditing(false);
+  }, [aiPending]);
 
   // ── Actions ───────────────────────────────────────────────────────────────
   const startEdit = (p: DecisionProposalDto): void => {
@@ -242,9 +263,10 @@ export function EvolutionPage(props: {
   };
 
   const adoptProposal = async (p: DecisionProposalDto, useEdits: boolean): Promise<void> => {
-    if (busyId !== null) return;
+    if (busyId !== null || confirmingAi || p.aiDelegation?.status === "pending") return;
     const title = editTitle.trim();
     const body = editBody.trim();
+    const noteText = admissionNote.trim();
     if (useEdits && (!title || !body)) {
       setError({ code: "invalid_revision", message: "修订版的标题与正文都不能为空。" });
       return;
@@ -254,9 +276,11 @@ export function EvolutionPage(props: {
     setNotice(null);
     setResultId(null);
     try {
-      const payload = useEdits
-        ? { title, body, note: "inline_edit_adopt", actor: "owner" }
-        : { note: "direct_adopt", actor: "owner" };
+      const payload = {
+        actor: "owner",
+        ...(useEdits ? { title, body, note: "inline_edit_adopt" } : { note: "direct_adopt" }),
+        ...(noteText ? { admissionNote: noteText } : {}),
+      };
       const res = await fetchSuperfish<{
         readonly publishedEntryId: string;
         readonly wasEdited: boolean;
@@ -268,11 +292,11 @@ export function EvolutionPage(props: {
       }
       discardEdit();
       setRejecting(false);
-      setNotice(
-        res.data.wasEdited
-          ? "已采纳修订版。原稿与定稿的差异已留档，偏好分析结果需你确认后生效。"
-          : "已采纳上线，后续相关协作会自动参考这条经验。",
-      );
+      setAdmissionNote("");
+      const message = res.data.wasEdited
+        ? "已采纳修订版。原稿与定稿的差异已留档，偏好分析结果需你确认后生效。"
+        : "已采纳上线，后续相关协作会自动参考这条经验。";
+      setNotice(noteText ? message + " 录入说明已追加到记忆正文末尾。" : message);
       await reloadAfterMutation();
       props.onOverviewChanged?.();
     } catch (err) {
@@ -286,7 +310,7 @@ export function EvolutionPage(props: {
   };
 
   const rejectProposal = async (p: DecisionProposalDto): Promise<void> => {
-    if (busyId !== null || !rejectReason.trim()) return;
+    if (busyId !== null || p.aiDelegation?.status === "pending" || !rejectReason.trim()) return;
     setBusyId(p.proposalId);
     setError(null);
     setNotice(null);
@@ -305,6 +329,7 @@ export function EvolutionPage(props: {
       }
       setRejecting(false);
       setRejectReason("");
+      setAdmissionNote("");
       discardEdit();
       setNotice("已拒绝并记为反例，同类提醒的频率已调低。");
       await reloadAfterMutation();
@@ -320,7 +345,7 @@ export function EvolutionPage(props: {
   };
 
   const snoozeProposal = async (p: DecisionProposalDto): Promise<void> => {
-    if (busyId !== null) return;
+    if (busyId !== null || p.aiDelegation?.status === "pending") return;
     setBusyId(p.proposalId);
     setError(null);
     setNotice(null);
@@ -336,6 +361,7 @@ export function EvolutionPage(props: {
       }
       discardEdit();
       setRejecting(false);
+      setAdmissionNote("");
       // Optimistic removal keeps double-click impossible while the refresh is in flight.
       mutateInbox((prev) =>
         prev
@@ -361,6 +387,43 @@ export function EvolutionPage(props: {
         code: "snooze_failed",
         message: err instanceof Error ? err.message : "暂缓请求未能送达宿主",
       });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const delegateProposalToAi = async (p: DecisionProposalDto): Promise<void> => {
+    if (busyId !== null || !confirmingAi || p.proposalId !== delegatingId || editing || rejecting) return;
+    setBusyId(p.proposalId);
+    setError(null);
+    setNotice(null);
+    setResultId(null);
+    try {
+      const res = await fetchSuperfish<{
+        readonly authorizationId: string;
+        readonly taskId: string;
+        readonly proposal: DecisionProposalDto;
+      }>(`/evolution/proposals/${encodeURIComponent(p.proposalId)}/delegate-ai`, jsonRequestInit({ actor: "owner" }));
+      if (!res.ok) {
+        setError({ code: res.code, message: res.message });
+        if (res.code === "AI_JUDGING" || res.code === "PROPOSAL_ALREADY_DECIDED") await refreshInbox();
+        return;
+      }
+      // Reflect the server's authorization even if the following inbox refresh times out.
+      const delegated = res.data.proposal;
+      if (delegated?.proposalId === p.proposalId && delegated.aiDelegation?.status === "pending") {
+        mutateInbox(prev => prev ? {
+          ...prev,
+          ready: prev.ready.map(item => item.proposalId === p.proposalId ? delegated : item),
+        } : prev);
+      }
+      setDelegatingId(null);
+      setAdmissionNote("");
+      setNotice("已授权 AI 判断本条提案。系统将自动执行结果，授权记录、模型与裁决理由可在溯源中查看。");
+      await reloadAfterMutation();
+      props.onOverviewChanged?.();
+    } catch (err) {
+      setError({ code: "delegate_ai_failed", message: err instanceof Error ? err.message : "授权请求未能送达宿主" });
     } finally {
       setBusyId(null);
     }
@@ -615,7 +678,7 @@ export function EvolutionPage(props: {
       // Hard gate: single-letter shortcuts must never fire while this page is
       // kept alive behind another tab (J/K/E/R/S/O would silently adopt/reject).
       if (!isActive) return;
-      if (props.hasOpenOverlay || showComposer || rejecting || e.defaultPrevented || e.repeat) return;
+      if (props.hasOpenOverlay || showComposer || rejecting || confirmingAi || e.defaultPrevented || e.repeat) return;
       if (isImeComposing(e)) return;
       if (typeof document !== "undefined" && document.querySelector(".sf-select-menu")) return;
       if (view !== "triage") return;
@@ -629,7 +692,8 @@ export function EvolutionPage(props: {
       }
 
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-        if (focusedProposal && busyId === null && (editing || !isTypingTarget(e.target))) {
+        const inNote = e.target instanceof HTMLTextAreaElement && e.target.id === "evo-admission-note";
+        if (focusedProposal && !aiPending && busyId === null && (editing || inNote || !isTypingTarget(e.target))) {
           e.preventDefault();
           void adoptProposal(focusedProposal, editing);
         }
@@ -652,7 +716,7 @@ export function EvolutionPage(props: {
         return;
       }
 
-      if (!selected) return;
+      if (!selected || (aiPending && key !== "o")) return;
       if (key === "e") {
         if (selected.kind !== "proposal") return;
         e.preventDefault();
@@ -674,7 +738,10 @@ export function EvolutionPage(props: {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    admissionNote,
+    aiPending,
     busyId,
+    confirmingAi,
     editBody,
     editTitle,
     editing,
@@ -737,7 +804,7 @@ export function EvolutionPage(props: {
         <ErrorBanner code={inboxError.code} message={`待拍板队列读取失败，应稍后重试。${inboxError.message}`}
           onRetry={() => void refreshInbox()} />
       )}
-      {error && !showComposer && !rejecting && (
+      {error && !showComposer && !rejecting && !confirmingAi && (
         <div className="ev-row ev-feedback">{alert}
           <button type="button" className="sf-btn sf-btn-sm" onClick={() => setError(null)}>关闭</button>
         </div>
@@ -782,7 +849,9 @@ export function EvolutionPage(props: {
               {focusedApproval ? (
                 <Approval key={selectedKey} approval={focusedApproval} onDecision={decideHighRisk} busy={busyId !== null} />
               ) : focusedProposal ? (
-                <Proposal key={selectedKey} proposal={focusedProposal} locked={busyId !== null}
+                <Proposal key={selectedKey} proposal={focusedProposal} locked={busyId !== null || aiPending}
+                  admissionNote={admissionNote} setAdmissionNote={setAdmissionNote}
+                  onDelegate={() => { setError(null); setDelegatingId(focusedProposal.proposalId); }}
                   onInspect={() => openProvenance(focusedProposal)}
                   onAdopt={() => void adoptProposal(focusedProposal, editing)}
                   onSnooze={() => void snoozeProposal(focusedProposal)} onReject={openReject}
@@ -830,7 +899,13 @@ export function EvolutionPage(props: {
         )}
       </section>
 
-      {focusedProposal && rejecting && isActive && (
+      {focusedProposal && confirmingAi && isActive && (
+        <DelegateForm key={focusedProposal.proposalId} proposal={focusedProposal}
+          busy={busyId !== null} hasNote={!!admissionNote.trim()} error={alert}
+          onConfirm={() => void delegateProposalToAi(focusedProposal)}
+          onCancel={() => { setDelegatingId(null); setError(null); }} />
+      )}
+      {focusedProposal && rejecting && isActive && !aiPending && (
         <RejectForm proposal={focusedProposal} reason={rejectReason} setReason={setRejectReason}
           busy={busyId !== null} error={alert} onSubmit={() => void rejectProposal(focusedProposal)}
           onCancel={() => { setRejecting(false); setError(null); }} />

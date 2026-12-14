@@ -109,7 +109,7 @@ export function DualBrainGraphTab(props: DualBrainGraphTabProps): ReactNode {
             {buildingLinks ? "构建中…" : "构建记忆关联边"}
           </button>
           <button type="button" className="sf-btn sf-btn-soft sf-btn-sm" disabled={loading}
-            onClick={() => void loadGraph()}>
+            onClick={() => { void loadGraph(); onOverviewChanged?.(); }}>
             {loading ? "刷新中…" : "刷新图谱"}
           </button>
         </div>

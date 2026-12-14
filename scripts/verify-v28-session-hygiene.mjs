@@ -114,8 +114,14 @@ await test("T1. control v9: host_archived/host_blank NOT NULL DEFAULT 0 + visibl
   const dir = makeTempDir("t1-migrate");
   try {
     let st = SqliteStorage.open({ dataDir: dir });
-    // v2.9 adds `0010_v29_room_message_attachments.sql` on top of v9, so the ceiling is now 10.
-    eq(st.getMigrationHealth().control.version, 10, "fresh control DB must reach exactly v10 (0009_v28_session_visibility + 0010_v29_room_message_attachments)");
+    // Verify the complete schema, including room attachments and revision snapshots.
+    const verifySchema = (storage) => {
+      eq(storage.getMigrationHealth().control.version, 11, "control DB must reach exactly v11");
+      const has = (table, column) => storage.controlDb.prepare("SELECT name FROM pragma_table_info(?) WHERE name = ?").get(table, column);
+      expect(Boolean(has("sf_room_messages", "attachments_json")), "room image storage must be available");
+      expect(Boolean(has("sf_function_revisions", "boundary_snapshot_at")), "revision snapshots must be available");
+    };
+    verifySchema(st);
 
     const readCols = (storage) => {
       const cols = storage.controlDb.prepare("PRAGMA table_info(sf_sessions)").all();
@@ -143,13 +149,18 @@ await test("T1. control v9: host_archived/host_blank NOT NULL DEFAULT 0 + visibl
     eq(st.listSessions().length, 1, "a legacy visible root session must stay listed");
     st.close();
 
-    // Real upgrade rehearsal: strip the v9 shape + ledger row, reopen through the production runner.
+    // Real upgrade rehearsal: restore the v8 shape and migration ledger, reopen through the production runner.
     const db = openSqlite(join(dir, "control.sqlite"));
     try {
       db.exec("DROP INDEX IF EXISTS idx_sf_sessions_visible");
       db.exec("ALTER TABLE sf_sessions DROP COLUMN host_blank");
       db.exec("ALTER TABLE sf_sessions DROP COLUMN host_archived");
-      db.prepare("DELETE FROM sf_migrations WHERE version = 9").run();
+      db.exec("ALTER TABLE sf_room_messages DROP COLUMN attachments_json");
+      db.exec("ALTER TABLE sf_function_revisions DROP COLUMN covers_json");
+      db.exec("ALTER TABLE sf_function_revisions DROP COLUMN does_not_cover_json");
+      db.exec("ALTER TABLE sf_function_revisions DROP COLUMN boundary_snapshot_at");
+      db.exec("DROP TABLE sf_function_outcome_samples");
+      db.prepare("DELETE FROM sf_migrations WHERE version >= 9").run();
       db.exec("PRAGMA user_version = 8");
     } finally {
       db.close();
@@ -157,7 +168,7 @@ await test("T1. control v9: host_archived/host_blank NOT NULL DEFAULT 0 + visibl
 
     st = SqliteStorage.open({ dataDir: dir });
     try {
-      eq(st.getMigrationHealth().control.version, 10, "an existing v8 control DB must replay v9 and end at v10 (v10 was already recorded)");
+      verifySchema(st);
       cols = readCols(st);
       expect(cols.has("host_archived") && cols.has("host_blank"), "upgrade must re-add both visibility columns");
       eq(st.listSessions().length, 1, "existing rows must survive the v8 -> v9 upgrade and stay visible");

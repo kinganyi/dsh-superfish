@@ -54,7 +54,15 @@ export const graphStyle = `
 .sf-atlas .atlas-brains[data-solo] .atlas-sonar {height:clamp(390px,65vh,850px)}
 .sf-atlas .atlas-sonar > svg {position:absolute;inset:0;user-select:none}
 .sf-atlas .atlas-sonar [data-graph-node] {cursor:pointer;transition:opacity .14s}
-.sf-atlas .atlas-sonar [data-graph-node]:focus-visible {outline:1.5px solid white;outline-offset:2px}
+.sf-atlas .atlas-sonar [data-graph-node]:focus {outline:none}
+.sf-atlas .atlas-sonar [data-graph-node]:focus-visible > circle {stroke:#fff;stroke-width:2px}
+.sf-atlas .atlas-node-labels [data-graph-caption] {cursor:pointer}
+.sf-atlas .atlas-node-labels [data-graph-caption]:hover rect {stroke-opacity:1;fill:#163054}
+.sf-atlas .atlas-detail summary {color:var(--faint)}
+.sf-atlas .atlas-detail summary:hover {color:var(--sea)}
+.sf-atlas .atlas-relations {max-height:225px;overflow:auto;overscroll-behavior:contain;padding:2px}
+.sf-atlas .atlas-detail {scroll-margin-block:8px}
+.sf-atlas .atlas-brain :is(button,input,summary):focus-visible {outline-color:var(--sea)}
 .sf-atlas .atlas-hover-label {
   background:#060f20ec;position:absolute;left:12px;right:12px;bottom:6px;padding:6px 9px;
   border:1px solid #d7f3ff42;font-size:12px;border-radius:5px;pointer-events:none;overflow:hidden;

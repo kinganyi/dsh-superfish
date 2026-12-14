@@ -804,7 +804,10 @@ export function MemoryVaultPage(props: {
       {graphVisited && (
         <section aria-label="双脑认知图谱" hidden={view !== "graph"}>
           <DualBrainGraphTab onOpenProvenance={onInspectProvenance} onError={setError}
-            onNotice={setNotice} onOverviewChanged={onOverviewChanged} />
+            onNotice={setNotice} onOverviewChanged={() => {
+              onOverviewChanged?.();
+              void Promise.all([refreshDocs(), refreshMemories()]);
+            }} />
         </section>
       )}
       {view === "ops" && (

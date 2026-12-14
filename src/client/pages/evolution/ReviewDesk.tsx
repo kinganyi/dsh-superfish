@@ -112,6 +112,8 @@ export function DecisionList(props: {
                 <span className="ev-risk" data-risk={risk}>{RISK_META[risk]?.label.split(" · ")[0] ?? risk}</span>
               </span>
               <strong>{title}</strong>
+              {p?.aiDelegation?.status === "pending" && <span className="ev-judging">AI 判断中…</span>}
+              {p?.aiDelegation?.status === "failed" && <span className="ev-error-text">AI 判断失败</span>}
               {(a || p?.coldStart || p?.supersedesEntryId) && (
                 <span className="ev-item-note">
                   {a ? `${a.subjectKind} · ${formatIso(a.requestedAt, "minute")}` :
@@ -172,6 +174,9 @@ export function Proposal(props: {
   locked: boolean;
   onInspect: () => void;
   onAdopt: () => void;
+  onDelegate: () => void;
+  admissionNote: string;
+  setAdmissionNote: (text: string) => void;
   onSnooze: () => void;
   onReject: () => void;
   onEdit: () => void;
@@ -184,6 +189,9 @@ export function Proposal(props: {
 }): ReactNode {
   const { proposal: p, editing, locked, editTitle, editBody } = props;
   const { proposedTitle, proposedBody } = p.storyCard;
+  const delegation = p.aiDelegation;
+  const pending = delegation?.status === "pending";
+  const failed = delegation?.status === "failed";
   const changed = editing
     ? countChangedUnits(proposedTitle, editTitle) + countChangedUnits(proposedBody, editBody)
     : 0;
@@ -199,6 +207,18 @@ export function Proposal(props: {
             <Glyph name="source" />查看出处 <kbd>O</kbd>
           </button>
         </div>
+        {failed && (
+          <div className="ev-warning" role="alert">
+            <Glyph name="approval" />
+            <span>AI 判断失败{delegation.error ? `（${delegation.error}）` : ""}。你可以重新授权，或自行采纳、拒绝。</span>
+          </div>
+        )}
+        {pending && (
+          <div className="ev-judging ev-row" role="status">
+            <Glyph name="signals" />AI 判断中… 完成后会自动采纳或拒绝。
+            <code>授权号 {delegation.authorizationId}</code>
+          </div>
+        )}
         {editing ? (
           <div className="ev-stack ev-edit">
             <label htmlFor="evo-edit-title">修订标题</label>
@@ -222,9 +242,24 @@ export function Proposal(props: {
             <p className="ev-body">{proposedBody}</p>
           </>
         )}
+        {!pending && (
+          <details className="ev-expand ev-admission">
+            <summary>
+              <Glyph name="caret" size={14} />
+              <strong>录入说明</strong>
+              <span>{props.admissionNote.trim() ? "已填写，采纳时一并保存" : "选填，采纳时追加到记忆正文末尾"}</span>
+            </summary>
+            <label className="ev-stack" htmlFor="evo-admission-note">
+              <textarea id="evo-admission-note" className="sf-textarea" aria-label="录入说明（选填）"
+                rows={2} disabled={locked} value={props.admissionNote}
+                placeholder="可补充适用背景、边界或用途" onChange={event => props.setAdmissionNote(event.target.value)} />
+              <span className="ev-muted">直接采纳或修订后采纳时，说明会附在定稿末尾。原提案完整留档。</span>
+            </label>
+          </details>
+        )}
         <Evidence proposal={p} />
       </div>
-      <div className="ev-verdict">
+      <div className="ev-verdict ev-proposal-actions">
         {!editing && (
           <>
             <button className="sf-btn sf-btn-ghost ev-reject" type="button" disabled={locked} onClick={props.onReject}>
@@ -239,12 +274,55 @@ export function Proposal(props: {
           onClick={editing ? props.onDiscard : props.onEdit}>
           {editing ? <>放弃修改 <kbd>Esc</kbd></> : <><Glyph name="edit" />修订 <kbd>E</kbd></>}
         </button>
+        {!editing && (
+          <button type="button" className="sf-btn sf-btn-soft" disabled={locked} aria-haspopup="dialog"
+            title="授权评审模型判断这一条提案，并自动执行采纳或拒绝" onClick={props.onDelegate}>
+            <Glyph name="signals" />{pending ? "AI 判断中…" : failed ? "重新授权 AI 判断" : "授权 AI 判断"}
+          </button>
+        )}
         <button type="button" className="sf-btn sf-btn-primary" title="采纳（Ctrl 或 ⌘ + Enter）"
           disabled={locked || (editing && (!editBody.trim() || !editTitle.trim()))} onClick={props.onAdopt}>
           <Glyph name="check" />{editing ? "保存并采纳" : "采纳上线"} <kbd>Ctrl ↵</kbd>
         </button>
       </div>
     </article>
+  );
+}
+
+/** Only the explicit confirm button may submit an owner delegation. */
+export function DelegateForm(props: {
+  proposal: DecisionProposalDto;
+  hasNote: boolean;
+  busy: boolean;
+  error: ReactNode;
+  onConfirm: () => void;
+  onCancel: () => void;
+}): ReactNode {
+  return (
+    <SfGlassModal open title="授权 AI 判断" width={520} subtitle="本次授权仅适用于以下提案。"
+      onClose={() => { if (!props.busy) props.onCancel(); }}
+      footer={
+        <div className="ev-row">
+          <button type="button" className="sf-btn ev-end" data-dialog-focus disabled={props.busy}
+            onClick={props.onCancel}>取消</button>
+          <button type="button" className="sf-btn sf-btn-primary" disabled={props.busy}
+            onClick={props.onConfirm}>{props.busy ? "授权中…" : "确认授权并自动执行"}</button>
+        </div>
+      }>
+      <div className="ev-stack ev-form ev-delegation">
+        <div className="ev-item-kind"><Glyph name={props.proposal.kind} />
+          {MEMORY_KIND_LONG_ZH[props.proposal.kind]} · {labelScopeShort(props.proposal.scopeId)}
+        </div>
+        <h3>{props.proposal.storyCard.proposedTitle}</h3>
+        <div className="ev-warning">
+          <Glyph name="approval" />
+          <span>你在设置中指定的评审模型将决定采纳或拒绝。系统会自动执行，无需再次确认，已生效的裁决无法撤回。</span>
+        </div>
+        {props.hasNote && <p>AI 只评审当前提案。你填写的录入说明不会提交给 AI，也不会随此次授权保存。</p>}
+        <p>确认后，系统会将本次点击记为你的授权凭据。你可在溯源中查看授权号、评审模型、结论及理由。</p>
+        {props.error}
+      </div>
+    </SfGlassModal>
   );
 }
 
