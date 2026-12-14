@@ -103,12 +103,17 @@ export function Profile(props: {
   readonly writerLabel: string;
   readonly onSetFlagship: () => Promise<void>;
   readonly onOpenWriter: () => void;
+  readonly onEditAvatar: () => void;
 }): ReactNode {
   const { bot } = props;
   const active = bot.status === "active";
   return (
     <div className="sf-crew-profile">
-      <Diver bot={bot} size={88}/>
+      <button type="button" className="sf-avatar-edit" onClick={props.onEditAvatar}
+        title="更换头像" aria-label="更换头像" aria-haspopup="dialog">
+        <Diver bot={bot} size={88}/>
+        <span><Mark name="edit" size={14}/></span>
+      </button>
       <div className="sf-crew-fill">
         <div className="sf-crew-row">
           <h2>{bot.name}</h2>

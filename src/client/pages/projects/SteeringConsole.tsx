@@ -1,116 +1,91 @@
-import { Glyph } from "../../components/Icons.tsx";
-/**
- * Live Multi-Session Project Steering Console (`src/client/pages/projects/SteeringConsole.tsx`).
- *
- * Replaces the static room chat pane with a live collaborative command deck:
- *  - Shows active core steering members (PM + Stream Leaders), room switcher, new room form,
- *    and thread filtering.
- *  - Renders messages with role badges, localized mention pills, thread tags, delivery status
- *    receipts (expandable per-target details), hop circuit-breaker alerts, retry dispatch,
- *    and one-click "continue thread" (resetting human hopCount=0).
- *  - Supports targeted (`member:...`), broadcast (`all`), default (PM -> Leaders), and
- *    record-only (`none`) posting via `POST /projects/:key/steering/post`, with strict
- *    IME composition guard on Enter submission.
- */
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  fetchSuperfish,
-  jsonRequestInit,
-  type ProjectMembershipDto,
-  type RoomDto,
-  type RoomMessageDto,
-  type SteeringTargetReceiptDto,
-  type StreamDto,
+  fetchSuperfish, jsonRequestInit, type BotBriefDto, type ProjectMembershipDto, type RoomDto,
+  type RoomMessageAttachmentDto, type RoomMessageDto, type StreamDto,
 } from "../../api.ts";
-import { Badge, type Tone } from "../../components/Primitives.tsx";
+import { Glyph } from "../../components/Icons.tsx";
+import { SfGlassModal } from "../../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
-import { DELIVERY_STATUS_META, MSG_KIND_LABEL, PROJECT_ROLE_META } from "../../i18n-labels.ts";
 import { formatIso } from "../../utils/format.ts";
 import { createEnterHandler } from "../../utils/keyboard.ts";
+import { ChatComposer, emptyDraft, type ChatDraft, type DraftPatch } from "./ChatComposer.tsx";
+import { ChatMessage, shortThreadTag } from "./ChatMessage.tsx";
+import { steeringStyles } from "./steeringStyles.ts";
 
-const MSG_KIND_OPTIONS: readonly SfSelectOption<"broadcast" | "decision" | "handoff" | "status">[] = [
-  { value: "broadcast", label: MSG_KIND_LABEL.broadcast!.label },
-  { value: "decision", label: "目标/权重拍板" },
-  { value: "handoff", label: MSG_KIND_LABEL.handoff!.label },
-  { value: "status", label: MSG_KIND_LABEL.status!.label },
-];
-
-function shortThreadTag(threadId: string): string {
-  const clean = threadId.trim();
-  if (clean.length <= 8) return `#${clean}`;
-  return `#${clean.slice(-6)}`;
+function threadOf(message: RoomMessageDto) {
+  return message.threadId || message.messageId;
 }
 
-function extractTargets(detail: Record<string, unknown> | undefined): readonly SteeringTargetReceiptDto[] {
-  if (!detail || !Array.isArray(detail.targets)) return [];
-  const out: SteeringTargetReceiptDto[] = [];
-  for (const item of detail.targets) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.botName !== "string") continue;
-    out.push({
-      membershipId: typeof rec.membershipId === "string" ? rec.membershipId : "",
-      botId: typeof rec.botId === "string" ? rec.botId : "",
-      botName: rec.botName,
-      role: rec.role === "pm" || rec.role === "leader" ? rec.role : "worker",
-      hostSessionId: typeof rec.hostSessionId === "string" ? rec.hostSessionId : null,
-      autoSpawned: rec.autoSpawned === true,
-      status: rec.status === "delivered" || rec.status === "failed" ? rec.status : "skipped",
-      code: typeof rec.code === "string" ? rec.code : undefined,
-      reason: typeof rec.reason === "string" ? rec.reason : undefined,
-      requestId: typeof rec.requestId === "string" ? rec.requestId : undefined,
+function threadChoices(messages: readonly RoomMessageDto[]) {
+  const map = new Map<string, { count: number; snippet: string }>();
+  for (const m of messages) {
+    const tid = threadOf(m);
+    const current = map.get(tid);
+    if (current) current.count++;
+    else {
+      const text = m.body.replace(/\s+/g, " ").trim();
+      map.set(tid, { count: 1, snippet: text.length > 18 ? text.slice(0, 18) + "…" : text || "讨论串" });
+    }
+  }
+  const options: SfSelectOption[] = [{ value: "", label: "全部消息 (" + messages.length + ")" }];
+  for (const [id, item] of map) {
+    options.push({ value: id, label: item.snippet, hint: shortThreadTag(id) + " · " + item.count + " 条消息" });
+  }
+  return options;
+}
+
+// Polling returns a rolling window. Use message identity rather than the list
+// length so that a new message still counts when the oldest item drops off.
+function useConversationScroll(roomId: string, threadId: string, messages: readonly RoomMessageDto[]) {
+  const list = useRef<HTMLDivElement>(null);
+  const pinned = useRef(true);
+  const last = useRef<string | undefined>(undefined);
+  const [unread, setUnread] = useState<number | null>(null);
+
+  function jump() {
+    pinned.current = true;
+    setUnread(null);
+    if (list.current) list.current.scrollTop = list.current.scrollHeight;
+  }
+  function onScroll() {
+    const el = list.current;
+    if (!el) return;
+    pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 28;
+    setUnread(count => pinned.current ? null : count ?? 0);
+  }
+  useLayoutEffect(() => {
+    jump();
+    last.current = undefined;
+  }, [roomId, threadId]);
+  useLayoutEffect(() => {
+    const newest = messages.at(-1)?.messageId;
+    if (newest === last.current) return;
+    if (pinned.current) jump();
+    else if (newest) {
+      const index = messages.findIndex(m => m.messageId === last.current);
+      setUnread(count => (count ?? 0) + messages.length - index - 1);
+    }
+    last.current = newest;
+  }, [messages]);
+  useLayoutEffect(() => {
+    const el = list.current;
+    if (!el || typeof ResizeObserver !== "function") return;
+    // The bottom follows late image loads and the composer growing/shrinking.
+    const observer = new ResizeObserver(() => {
+      if (pinned.current) el.scrollTop = el.scrollHeight;
+      else if (el.scrollHeight <= el.clientHeight) jump();
     });
-  }
-  return out;
-}
-
-function formatMentionLabel(
-  token: string,
-  memberships: readonly ProjectMembershipDto[],
-  streams: readonly StreamDto[],
-): string {
-  const norm = token.trim();
-  const lower = norm.toLowerCase();
-  if (lower === "all" || lower === "@all") return "@所有人";
-  if (lower === "none" || lower === "@none") return "仅留痕";
-  if (lower === "role:pm") return "@项目经理";
-  if (lower === "role:leader") return "@全体负责人";
-  if (norm.startsWith("member:")) {
-    const id = norm.slice(7);
-    const found = memberships.find((m) => m.membershipId === id);
-    return found ? `@${found.botName}` : "@指定成员";
-  }
-  if (norm.startsWith("bot:")) {
-    const id = norm.slice(4);
-    const found = memberships.find((m) => m.botId === id);
-    return found ? `@${found.botName}` : "@指定成员";
-  }
-  if (norm.startsWith("stream:")) {
-    const id = norm.slice(7);
-    const found = streams.find((s) => s.streamId === id);
-    return found ? `@${found.name}负责人` : "@指定工作线";
-  }
-  return norm.startsWith("@") ? norm : `@${norm}`;
-}
-
-function resolveDeliveryBadge(m: RoomMessageDto): { readonly label: string; readonly tone: Tone } | null {
-  if (!m.deliveryStatus) return null;
-  const detail = m.deliveryDetail;
-  const blockedByHop = detail?.blockedByHopLimit === true;
-  if (m.deliveryStatus === "skipped" && blockedByHop) {
-    return { label: "已熔断（已达 2 跳上限，待您介入）", tone: "warn" };
-  }
-  const targets = extractTargets(detail);
-  if (m.deliveryStatus === "failed" && targets.some((t) => t.code === "SESSION_ARCHIVED")) {
-    return { label: "投递失败（会话已归档）", tone: "danger" };
-  }
-  const meta = DELIVERY_STATUS_META[m.deliveryStatus];
-  return meta ? { label: meta.label, tone: meta.tone } : null;
+    observer.observe(el);
+    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    return () => observer.disconnect();
+  }, []);
+  return { list, onScroll, jump, unread };
 }
 
 export function SteeringConsole(props: {
   readonly projectKey: string;
   readonly projectId: string;
+  readonly bots?: readonly BotBriefDto[];
   readonly rooms: readonly RoomDto[];
   readonly selectedRoomId: string | null;
   readonly onSelectRoom: (roomId: string) => void;
@@ -124,49 +99,29 @@ export function SteeringConsole(props: {
   readonly onError: (err: { readonly code: string; readonly message: string }) => void;
   readonly onNotice: (msg: string) => void;
 }): ReactNode {
-  const [msgBody, setMsgBody] = useState<string>("");
-  const [msgKind, setMsgKind] = useState<"broadcast" | "decision" | "handoff" | "status">("broadcast");
-  const [recipient, setRecipient] = useState<string>("default");
-  const [replyThreadId, setReplyThreadId] = useState<string | null>(null);
-  const [filterThreadId, setFilterThreadId] = useState<string>("");
-  const [sending, setSending] = useState<boolean>(false);
+  // ProjectsPage keys this component by project. Drafts live only as long as
+  // their project, and each async edit captures its originating room.
+  const [drafts, setDrafts] = useState<Readonly<Record<string, ChatDraft>>>({});
+  const [preview, setPreview] = useState<RoomMessageAttachmentDto | null>(null);
+  const [sending, setSending] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
-  const [expandedReceiptIds, setExpandedReceiptIds] = useState<Readonly<Record<string, boolean>>>({});
-
-  // Create sub-room form
-  const [creatingRoom, setCreatingRoom] = useState<boolean>(false);
-  const [newRoomName, setNewRoomName] = useState<string>("");
-  const [newRoomTopic, setNewRoomTopic] = useState<string>("");
-  const [submittingRoom, setSubmittingRoom] = useState<boolean>(false);
-
-  const inputRef = useRef<HTMLTextAreaElement | null>(null);
-
-  // Strict cross-project draft reset
-  useEffect(() => {
-    setMsgBody("");
-    setMsgKind("broadcast");
-    setRecipient("default");
-    setReplyThreadId(null);
-    setFilterThreadId("");
-    setSending(false);
-    setRetryingId(null);
-    setExpandedReceiptIds({});
-    setCreatingRoom(false);
-    setNewRoomName("");
-    setNewRoomTopic("");
-    setSubmittingRoom(false);
-  }, [props.projectKey]);
-
-  // Reset thread filter when switching rooms
-  useEffect(() => {
-    setFilterThreadId("");
-    setReplyThreadId(null);
-  }, [props.selectedRoomId]);
-
-  const isMainSteeringRoom = Boolean(
-    props.selectedRoomId && props.steeringRoomId && props.selectedRoomId === props.steeringRoomId,
-  );
-
+  const [creatingRoom, setCreatingRoom] = useState(false);
+  const [newRoomName, setNewRoomName] = useState("");
+  const [newRoomTopic, setNewRoomTopic] = useState("");
+  const [submittingRoom, setSubmittingRoom] = useState(false);
+  const [createError, setCreateError] = useState("");
+  const [threadFilter, setThreadFilter] = useState<{ room: string; id: string } | null>(null);
+  const roomId = props.selectedRoomId ?? "";
+  const room = props.rooms.find(r => r.roomId === roomId);
+  const main = Boolean(roomId && roomId === props.steeringRoomId);
+  const draft = drafts[roomId] ?? emptyDraft;
+  const busy = sending || !!retryingId || submittingRoom;
+  const filterOpen = threadFilter?.room === roomId;
+  const threadId = filterOpen ? threadFilter.id : "";
+  const messages = useMemo(() => props.messages.filter(m => m.roomId === roomId), [props.messages, roomId]);
+  const threads = useMemo(() => threadChoices(messages), [messages]);
+  const visible = useMemo(() => threadId ? messages.filter(m => threadOf(m) === threadId) : messages, [messages, threadId]);
+  const scroll = useConversationScroll(roomId, threadId, visible);
   const activeSteeringMembers = useMemo(
     () =>
       props.memberships
@@ -176,144 +131,71 @@ export function SteeringConsole(props: {
     [props.memberships],
   );
 
-  const roomOptions: SfSelectOption[] = useMemo(
-    () => props.rooms.map((r) => ({ value: r.roomId, label: r.name })),
-    [props.rooms],
-  );
+  const roomOptions = props.rooms.map(r => {
+    const pending = drafts[r.roomId];
+    const hasDraft = pending && (pending.body || pending.attachments.length);
+    const info = r.roomId === props.steeringRoomId ? "主讨论组" : r.topic || "项目讨论组";
+    return { value: r.roomId, label: r.name, hint: (hasDraft ? "草稿 · " : "") + info };
+  });
 
-  const recipientOptions: SfSelectOption[] = useMemo(() => {
-    const opts: SfSelectOption[] = [
-      { value: "default", label: "默认发给项目经理", hint: "无项目经理时自动发给各工作线负责人" },
-      { value: "all", label: "@所有人", hint: "广播给项目经理与全部活跃工作线负责人" },
-    ];
-    for (const m of activeSteeringMembers) {
-      const roleLabel = PROJECT_ROLE_META[m.role]?.label ?? "负责人";
-      const streamPart = m.streamName ? ` · ${m.streamName}` : "";
-      opts.push({
-        value: `member:${m.membershipId}`,
-        label: `@${m.botName}`,
-        hint: `${roleLabel}${streamPart}`,
-      });
-    }
-    opts.push({ value: "none", label: "仅留痕", hint: "只写入小组记录，不唤醒任何 BOT" });
-    return opts;
-  }, [activeSteeringMembers]);
+  function update(patch: DraftPatch) {
+    setDrafts(all => {
+      const current = all[roomId] ?? emptyDraft;
+      return { ...all, [roomId]: { ...current, ...(typeof patch === "function" ? patch(current) : patch) } };
+    });
+  }
 
-  // Keep recipient valid if selected member was removed
-  useEffect(() => {
-    if (recipient.startsWith("member:") && !recipientOptions.some((o) => o.value === recipient)) {
-      setRecipient("default");
-    }
-  }, [recipient, recipientOptions]);
-
-  const threadOptions: SfSelectOption[] = useMemo(() => {
-    const map = new Map<string, { count: number; snippet: string }>();
-    for (const m of props.messages) {
-      const tid = m.threadId || m.messageId;
-      const prev = map.get(tid);
-      if (prev) {
-        prev.count += 1;
-      } else {
-        const clean = m.body.replace(/\s+/g, " ").trim();
-        map.set(tid, {
-          count: 1,
-          snippet: clean.length > 18 ? `${clean.slice(0, 18)}…` : clean || "讨论串",
-        });
-      }
-    }
-    const items: SfSelectOption[] = [{ value: "", label: `全部对话 (${props.messages.length})` }];
-    for (const [tid, info] of map.entries()) {
-      items.push({
-        value: tid,
-        label: `${shortThreadTag(tid)} · ${info.snippet}`,
-        hint: `共 ${info.count} 条发言`,
-      });
-    }
-    return items;
-  }, [props.messages]);
-
-  const visibleMessages = useMemo(() => {
-    if (!filterThreadId) return props.messages;
-    return props.messages.filter((m) => (m.threadId || m.messageId) === filterThreadId);
-  }, [props.messages, filterThreadId]);
-
-  const currentRoom = useMemo(
-    () => props.rooms.find((r) => r.roomId === props.selectedRoomId) ?? null,
-    [props.rooms, props.selectedRoomId],
-  );
-
-  const handleCreateRoom = async (): Promise<void> => {
+  async function createRoom() {
     if (!newRoomName.trim() || submittingRoom) return;
     setSubmittingRoom(true);
-    const res = await fetchSuperfish<RoomDto>(
-      "/rooms",
-      jsonRequestInit({
-        projectId: props.projectId,
-        name: newRoomName.trim(),
-        topic: newRoomTopic.trim(),
-        actor: "owner",
-      }),
-    );
-    setSubmittingRoom(false);
-    if (!res.ok) {
-      props.onError({ code: res.code, message: `新建讨论组失败：${res.message}` });
-      return;
-    }
-    setCreatingRoom(false);
-    setNewRoomName("");
-    setNewRoomTopic("");
-    props.onNotice(`已新建讨论组「${res.data.name}」`);
-    await props.onProjectChanged();
-    props.onSelectRoom(res.data.roomId);
-  };
-
-  const handleSend = async (): Promise<void> => {
-    const trimmed = msgBody.trim();
-    if (!props.selectedRoomId || !trimmed || sending) return;
-    setSending(true);
-
-    if (isMainSteeringRoom) {
-      const payload: Record<string, unknown> = {
-        body: trimmed,
-        kind: msgKind,
-      };
-      if (replyThreadId) payload.threadId = replyThreadId;
-      if (recipient === "none") {
-        payload.deliveryMode = "record_only";
-        payload.mentions = ["none"];
-      } else if (recipient === "all") {
-        payload.mentions = ["all"];
-      } else if (recipient.startsWith("member:")) {
-        payload.mentions = [recipient];
-      }
-
-      const res = await fetchSuperfish<RoomMessageDto>(
-        `/projects/${encodeURIComponent(props.projectKey)}/steering/post`,
-        jsonRequestInit(payload),
-      );
-      setSending(false);
+    setCreateError("");
+    try {
+      const res = await fetchSuperfish<RoomDto>("/rooms", jsonRequestInit({
+        projectId: props.projectId, name: newRoomName.trim(), topic: newRoomTopic.trim(), actor: "owner",
+      }));
       if (!res.ok) {
-        props.onError({ code: res.code, message: `发言发送失败：${res.message}` });
+        setCreateError("新建讨论组失败：" + res.message);
         return;
       }
-      setMsgBody("");
-      await Promise.all([props.onMessagesChanged(), props.onProjectChanged()]);
-      return;
+      setCreatingRoom(false);
+      setNewRoomName("");
+      setNewRoomTopic("");
+      props.onNotice("已新建讨论组「" + res.data.name + "」");
+      await props.onProjectChanged();
+      setThreadFilter(null);
+      props.onSelectRoom(res.data.roomId);
+    } finally {
+      setSubmittingRoom(false);
     }
+  }
 
-    // Secondary sub-room fallback
-    const res = await fetchSuperfish<RoomMessageDto>(
-      `/rooms/${encodeURIComponent(props.selectedRoomId)}/messages`,
-      jsonRequestInit({ body: trimmed, kind: msgKind }),
-    );
-    setSending(false);
-    if (!res.ok) {
-      props.onError({ code: res.code, message: `发言发送失败：${res.message}` });
-      return;
+  async function send() {
+    const { body, kind, recipient, attachments, reply } = draft;
+    if (!roomId || sending || (!body.trim() && !attachments.length) || attachments.some(att => !att.dataUrl)) return;
+    const payload: Record<string, unknown> = { body: body.trim() || "（图片）", kind };
+    if (attachments.length) payload.attachments = attachments;
+    if (main) {
+      if (reply) payload.threadId = reply.threadId;
+      if (recipient !== "default") payload.mentions = [recipient];
+      if (recipient === "none") payload.deliveryMode = "record_only";
     }
-    setMsgBody("");
-    await props.onMessagesChanged();
-  };
+    const path = main ? "/projects/" + encodeURIComponent(props.projectKey) + "/steering/post"
+      : "/rooms/" + encodeURIComponent(roomId) + "/messages";
+    setSending(true);
+    try {
+      const res = await fetchSuperfish<RoomMessageDto>(path, jsonRequestInit(payload));
+      if (!res.ok) {
+        update({ error: "消息发送失败：" + res.message });
+        return;
+      }
+      update({ body: "", reply: null, attachments: [], error: "" });
+      if (threadId && threadId !== reply?.threadId) setThreadFilter(null);
+      scroll.jump();
+      await Promise.all([props.onMessagesChanged(), main && props.onProjectChanged()]);
+    } finally {
+      setSending(false);
+    }
+  }
 
   const handleRetry = async (messageId: string): Promise<void> => {
     if (retryingId) return;
@@ -331,425 +213,102 @@ export function SteeringConsole(props: {
     await Promise.all([props.onMessagesChanged(), props.onProjectChanged()]);
   };
 
-  const findSenderMembership = (m: RoomMessageDto): ProjectMembershipDto | null => {
-    if (m.sessionUid) {
-      const bySess = props.memberships.find((x) => x.sessionUid === m.sessionUid && x.status === "active");
-      if (bySess) return bySess;
-    }
-    if (m.botId) {
-      const byBot = props.memberships.find((x) => x.botId === m.botId && x.status === "active");
-      if (byBot) return byBot;
-    }
-    return null;
-  };
 
+  const title = room?.name || (main ? "项目推进小组" : "选择讨论组");
+  const onCreateEnter = createEnterHandler(() => void createRoom());
   return (
-    <section
-      className="sf-glass sf-radio"
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        minWidth: 0,
-
-        overflow: "hidden",
-      }}
-    >
-      {/* Top Bar: Electronic Hatch Header + Presence + Room Switcher + Thread Filter + Create Room */}
-      <div className="sf-tech-head" style={{ flexWrap: "wrap", alignItems: "flex-start", flexShrink: 0 }}>
-        <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-            <Glyph name="chat" size={18}/>
-            <strong style={{ fontSize: 15, fontWeight: 700 }}>{currentRoom?.name || "项目推进小组"}</strong>
-            {isMainSteeringRoom && (
-              <span className="sf-coord" data-tone={activeSteeringMembers.length > 0 ? "accent" : "neutral"}>
-                {activeSteeringMembers.length} 位成员
-              </span>
-            )}
+    <>
+      <style>{steeringStyles}</style>
+      <section className="sf-glass sf-chat" aria-label="项目讨论">
+        <header className="sf-chat-head">
+          <span className="sf-chat-emblem"><Glyph name="chat" size={20} /></span>
+          <div className="sf-chat-title">
+            <SfSelect ariaLabel="切换讨论组" options={roomOptions} value={roomId} placeholder={title}
+              disabled={busy || !roomOptions.length}
+              onChange={id => {
+                if (id === roomId) return;
+                setThreadFilter(null);
+                props.onSelectRoom(id);
+              }} />
+            {main ? <small><span className="sf-led" data-tone={activeSteeringMembers.length ? "live" : undefined} />
+              {activeSteeringMembers.length} 位成员 · 可定向唤醒会话
+            </small> : <small title={room?.topic}>{room?.topic || "项目专项讨论组"}</small>}
           </div>
-          <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-            {isMainSteeringRoom
-              ? "定向发言可唤醒成员所在的会话"
-              : currentRoom?.topic || "项目专项讨论组"}
+          <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" aria-expanded={filterOpen}
+            disabled={!roomId || (!messages.length && !filterOpen)} onClick={() => setThreadFilter(filterOpen ? null : { room: roomId, id: "" })}
+            title="按讨论串筛选" aria-label="按讨论串筛选">
+            <Glyph name="branch" size={15} /><span>讨论串</span>
+          </button>
+          <button type="button" className="sf-btn sf-btn-sm" aria-label="新建讨论组" title="新建讨论组" disabled={busy}
+            onClick={() => { setCreateError(""); setCreatingRoom(true); }}>
+            <Glyph name="plus" size={17} />
+          </button>
+        </header>
+        {filterOpen && <div className="sf-chat-filter">
+          <span>只看</span>
+          <SfSelect ariaLabel="选择讨论串" options={threads} value={threadId} placeholder="该讨论串暂无消息"
+            onChange={id => setThreadFilter({ room: roomId, id })} />
+          <button type="button" className="sf-chat-link" aria-label="关闭筛选" title="查看全部消息" onClick={() => setThreadFilter(null)}>
+            <Glyph name="close" />
+          </button>
+        </div>}
+        <div className="sf-chat-feed">
+          <div className="sf-pane-scroll sf-chat-log" ref={scroll.list} onScroll={scroll.onScroll}
+            role="log" aria-label={title + "消息"} aria-relevant="additions">
+            <div>
+              {!visible.length && <div className="sf-chat-empty">
+                <Glyph name="chat" size={26} />
+                {threadId ? "当前讨论串暂无消息" : props.messages.length ? "正在切换讨论组…" : !roomId
+                  ? "新建讨论组，开始讨论" : "还没有消息，来发起讨论吧"}
+              </div>}
+              {visible.map((m, i) => {
+                const date = formatIso(m.createdAt, "date");
+                const tid = threadOf(m);
+                return <Fragment key={m.messageId}>
+                  {(i === 0 || date !== formatIso(visible[i - 1].createdAt, "date")) &&
+                    <time className="sf-chat-date" dateTime={date}>{date}</time>}
+                  <ChatMessage message={m} memberships={props.memberships} bots={props.bots ?? []} streams={props.streams}
+                    main={main} filtered={threadId === tid} busy={busy} retrying={retryingId === m.messageId}
+                    onFilter={() => setThreadFilter(threadId === tid ? null : { room: roomId, id: tid })}
+                    onReply={() => update({ reply: { threadId: tid, snippet: m.body.replace(/\s+/g, " ").slice(0, 72) } })}
+                    onPreview={setPreview} onRetry={() => void handleRetry(m.messageId)} openSession={props.openSession} />
+                </Fragment>;
+              })}
+            </div>
           </div>
+          {scroll.unread !== null && <button type="button" className="sf-btn sf-btn-sm sf-chat-latest" onClick={scroll.jump}>
+            {scroll.unread > 0 ? scroll.unread + " 条新消息" : "回到底部"}
+            <svg width="13" height="13" viewBox="0 0 14 14" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+              <path d="M7 1v11M2 7l5 5 5-5" />
+            </svg>
+          </button>}
         </div>
+        <ChatComposer key={roomId} main={main} members={activeSteeringMembers} draft={draft} update={update}
+          sending={sending} unavailable={!roomId} onSend={() => void send()} onPreview={setPreview} />
+      </section>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-          {threadOptions.length > 2 && (
-            <SfSelect
-              ariaLabel="按讨论串筛选"
-              value={filterThreadId}
-              options={threadOptions}
-              onChange={setFilterThreadId}
-              style={{ minWidth: 114 }}
-            />
-          )}
-          {props.rooms.length > 1 && props.selectedRoomId && (
-            <SfSelect
-              ariaLabel="切换讨论组"
-              value={props.selectedRoomId}
-              options={roomOptions}
-              onChange={props.onSelectRoom}
-              style={{ minWidth: 116 }}
-            />
-          )}
-          <button
-            type="button"
-            className="sf-btn sf-btn-sm"
-            onClick={() => setCreatingRoom((v) => !v)}
-          >
-            {creatingRoom ? "取消" : "新建讨论组"}
+      <SfGlassModal open={creatingRoom} title="新建讨论组" width={420}
+        onClose={() => { if (!submittingRoom) setCreatingRoom(false); }}
+        footer={<>
+          <button type="button" className="sf-btn sf-btn-ghost" disabled={submittingRoom} onClick={() => setCreatingRoom(false)}>取消</button>
+          <button type="button" className="sf-btn sf-btn-primary" disabled={!newRoomName.trim() || submittingRoom} onClick={() => void createRoom()}>
+            {submittingRoom ? "创建中…" : "创建并进入"}
           </button>
-        </div>
-      </div>
-
-      <div style={{ display: "flex", flexDirection: "column", gap: 8, flex: 1, minHeight: 0, padding: "9px 11px 10px" }}>
-
-      {/* Collapsible New Room Form */}
-      {creatingRoom && (
-        <div className="sf-well" style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", padding: "7px 9px", flexShrink: 0 }}>
-          <input
-            className="sf-input"
-            style={{ flex: 1, minWidth: 120 }}
-            placeholder="讨论组名称（如 联调专项组）"
-            value={newRoomName}
-            onChange={(e) => setNewRoomName(e.target.value)}
-            onKeyDown={createEnterHandler(
-              () => void handleCreateRoom(),
-              { guard: () => Boolean(newRoomName.trim()) },
-            )}
-          />
-          <input
-            className="sf-input"
-            style={{ flex: 1.2, minWidth: 130 }}
-            placeholder="议题说明（可选）"
-            value={newRoomTopic}
-            onChange={(e) => setNewRoomTopic(e.target.value)}
-            onKeyDown={createEnterHandler(
-              () => void handleCreateRoom(),
-              { guard: () => Boolean(newRoomName.trim()) },
-            )}
-          />
-          <button
-            type="button"
-            className="sf-btn sf-btn-primary sf-btn-sm"
-            disabled={!newRoomName.trim() || submittingRoom}
-            onClick={() => void handleCreateRoom()}
-          >
-            {submittingRoom ? "创建中…" : "创建"}
-          </button>
-        </div>
-      )}
-
-      {/* Message Stream (Full-height recessed optical telemetry well, zero nested boxes) */}
-      <div
-        className="sf-pane-scroll sf-messages"
-        style={{
-          flex: 1,
-          minHeight: 136,
-          display: "flex",
-          flexDirection: "column",
-          padding: "0 6px",
-        }}
-      >
-        {visibleMessages.length === 0 ? (
-          <div style={{ color: "var(--sf-ink-3)", fontSize: 13, padding: "28px 12px", textAlign: "center" }}>
-            {filterThreadId
-              ? "当前筛选的讨论串暂无消息。"
-              : "还没有讨论。选择成员或输入 @所有人，发起第一条讨论。"}
-          </div>
-        ) : (
-          visibleMessages.map((m) => {
-            const km = MSG_KIND_LABEL[m.kind] ?? { label: "讨论", tone: "neutral" as const };
-            const isHuman = !m.botId && !m.sessionUid && (m.actor === "owner" || m.actor === "human");
-            const senderMember = isHuman ? null : findSenderMembership(m);
-            const senderRoleMeta = senderMember ? PROJECT_ROLE_META[senderMember.role] : null;
-            const senderName = isHuman ? "您" : (m.botName || m.actor);
-
-            const deliveryBadge = resolveDeliveryBadge(m);
-            const targets = extractTargets(m.deliveryDetail);
-            const detailReason = typeof m.deliveryDetail?.reason === "string" ? m.deliveryDetail.reason : null;
-            const hasReceiptDetail = targets.length > 0 || Boolean(detailReason);
-            const receiptExpanded = Boolean(expandedReceiptIds[m.messageId]);
-            const canRetry =
-              isMainSteeringRoom
-              && (m.deliveryStatus === "failed" || m.deliveryStatus === "skipped" || m.deliveryStatus === "partial");
-            const effectiveThreadId = m.threadId || m.messageId;
-            const mentions = Array.isArray(m.mentions) ? m.mentions : [];
-
-            return (
-              <div
-                key={m.messageId}
-                className="sf-message"
-                style={{
-                  padding: "13px 2px 13px 39px",
-                  borderBottom: "1px solid var(--sf-hairline)",
-                  background: m.kind === "decision" ? "var(--sf-zone-soft)" : "transparent",
-                  borderRadius: m.kind === "decision" ? 8 : 0,
-
-                  paddingRight: m.kind === "decision" ? 9 : 2,
-                  marginTop: m.kind === "decision" ? 4 : 0,
-                  marginBottom: m.kind === "decision" ? 4 : 0,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 5,
-                }}
-              >
-                <div className="sf-author" data-me={isHuman}><Glyph name={isHuman ? "users" : "bots"}/></div>
-                {/* Header: Sender + Role + Kind + Mentions + Time */}
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    <strong style={{ fontSize: 13, color: isHuman ? "var(--sf-accent)" : "var(--sf-ink)" }}>
-                      {senderName}
-                    </strong>
-                    {senderRoleMeta && (
-                      <Badge tone={senderRoleMeta.tone}>
-                        {senderMember?.role === "leader" && senderMember.streamName
-                          ? `${senderMember.streamName}负责人`
-                          : senderRoleMeta.label}
-                      </Badge>
-                    )}
-                    <Badge tone={km.tone}>{km.label}</Badge>
-                    {mentions.map((tk) => (
-                      <Badge key={tk} tone={tk === "none" ? "neutral" : "accent"}>
-                        {formatMentionLabel(tk, props.memberships, props.streams)}
-                      </Badge>
-                    ))}
-                    {m.threadId && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setFilterThreadId((prev) => (prev === effectiveThreadId ? "" : effectiveThreadId))
-                        }
-                        title="点击按此讨论串筛选"
-                        style={{
-                          appearance: "none",
-                          border: "1px solid var(--sf-border)",
-                          background: "var(--sf-bg)",
-                          color: "var(--sf-ink-3)",
-                          borderRadius: 6,
-                          padding: "1px 6px",
-                          fontSize: 13,
-                          cursor: "pointer",
-                        }}
-                      >
-                        {shortThreadTag(effectiveThreadId)}
-                      </button>
-                    )}
-                  </div>
-                  <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-                    {formatIso(m.createdAt, "short")}
-                  </span>
-                </div>
-
-                {/* Body */}
-                <div style={{ fontSize: 13, whiteSpace: "pre-wrap", wordBreak: "break-word", color: "var(--sf-ink)" }}>
-                  {m.body}
-                </div>
-
-                {/* Footer: Delivery Receipt + Actions */}
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    {deliveryBadge && (
-                      hasReceiptDetail ? (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedReceiptIds((prev) => ({
-                              ...prev,
-                              [m.messageId]: !prev[m.messageId],
-                            }))
-                          }
-                          title="点击查看逐目标投递回执详情"
-                          style={{
-                            appearance: "none",
-                            border: "none",
-                            background: "transparent",
-                            padding: 0,
-                            cursor: "pointer",
-                          }}
-                        >
-                          <Badge tone={deliveryBadge.tone}>
-                            {deliveryBadge.label}
-                            {targets.length > 0 ? ` (${targets.filter((t) => t.status === "delivered").length}/${targets.length})` : ""}
-                          </Badge>
-                        </button>
-                      ) : (
-                        <Badge tone={deliveryBadge.tone}>{deliveryBadge.label}</Badge>
-                      )
-                    )}
-                    {canRetry && (
-                      <button
-                        type="button"
-                        className="sf-btn"
-                        style={{ padding: "2px 8px", fontSize: 13 }}
-                        disabled={retryingId === m.messageId}
-                        onClick={() => void handleRetry(m.messageId)}
-                      >
-                        {retryingId === m.messageId ? "重试中…" : "重试投递"}
-                      </button>
-                    )}
-                  </div>
-
-                  {isMainSteeringRoom && (
-                    <button
-                      type="button"
-                      className="sf-btn"
-                      style={{ padding: "1px 6px", fontSize: 12, border:0, color:"var(--sf-zone-accent)", background:"transparent" }}
-                      onClick={() => {
-                        setReplyThreadId(effectiveThreadId);
-                        inputRef.current?.focus();
-                      }}
-                    >
-                      <Glyph name="reply" size={14}/>回复
-                    </button>
-                  )}
-                </div>
-
-                {/* Expanded Per-Target Delivery Receipt Panel */}
-                {receiptExpanded && hasReceiptDetail && (
-                  <div
-                    style={{
-                      padding: "7px 9px",
-                      borderRadius: 7,
-                      background: "var(--sf-bg)",
-                      border: "1px solid var(--sf-border)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 5,
-                      fontSize: 13,
-                    }}
-                  >
-                    {detailReason && (
-                      <div style={{ color: "var(--sf-ink-2)" }}>回执说明：{detailReason}</div>
-                    )}
-                    {targets.map((t, idx) => {
-                      const tStatus = DELIVERY_STATUS_META[t.status] ?? { label: "未知状态", tone: "neutral" as const };
-                      const tRole = PROJECT_ROLE_META[t.role] ?? { label: "执行成员", tone: "neutral" as const };
-                      return (
-                        <div
-                          key={`${t.membershipId || t.botId}-${idx}`}
-                          style={{
-                            display: "flex",
-                            justifyContent: "space-between",
-                            alignItems: "center",
-                            gap: 8,
-                            flexWrap: "wrap",
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            <Badge tone={tRole.tone}>{tRole.label}</Badge>
-                            <span style={{ fontWeight: 500, color: "var(--sf-ink)" }}>{t.botName}</span>
-                            <Badge tone={tStatus.tone}>{tStatus.label}</Badge>
-                            {t.autoSpawned && <Badge tone="accent">已自动拉起会话</Badge>}
-                            {t.reason && (
-                              <span style={{ color: "var(--sf-ink-3)" }}>（{t.reason}）</span>
-                            )}
-                          </div>
-                          {t.hostSessionId && props.openSession && (
-                            <button
-                              type="button"
-                              className="sf-btn"
-                              style={{ padding: "1px 7px", fontSize: 13 }}
-                              onClick={() => props.openSession!(t.hostSessionId!)}
-                            >
-                              进入对话
-                            </button>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            );
-          })
-        )}
-      </div>
-
-      {/* Active Reply Thread Indicator */}
-      {replyThreadId && isMainSteeringRoom && (
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: 8,
-            padding: "6px 10px",
-            borderRadius: 8,
-            background: "var(--sf-accent-soft)",
-            border: "1px solid var(--sf-accent-border)",
-            fontSize: 13,
-            color: "var(--sf-accent)",
-          }}
-        >
-          <span>
-            正在接续讨论串 <strong>{shortThreadTag(replyThreadId)}</strong>（您发言后将重置自动流转计数）
-          </span>
-          <button
-            type="button"
-            className="sf-btn"
-            style={{ padding: "2px 8px", fontSize: 13 }}
-            onClick={() => setReplyThreadId(null)}
-          >
-            改为新话题
-          </button>
-        </div>
-      )}
-
-      {/* Composer: Kind + Recipient + Textarea + Send */}
-      <div className="sf-transmit">
-        <div className="sf-actions">
-          <SfSelect
-            ariaLabel="消息类型"
-            value={msgKind}
-            options={MSG_KIND_OPTIONS}
-            onChange={setMsgKind}
-            style={{ minWidth: 98 }}
-          />
-          {isMainSteeringRoom && (
-            <SfSelect
-              ariaLabel="接收对象"
-              value={recipient}
-              options={recipientOptions}
-              onChange={setRecipient}
-              style={{ minWidth: 135 }}
-            />
-          )}
-
-        </div>
-
-        <div style={{ display: "flex", gap: 8, alignItems: "flex-end", minWidth: 0 }}>
-          <textarea
-            ref={inputRef}
-            className="sf-textarea"
-            rows={2}
-            style={{ flex: 1, minWidth: 0, fontFamily: "var(--sf-font-sans)", resize: "vertical" }}
-            placeholder={
-              isMainSteeringRoom
-                ? "输入消息，@ 指定成员…"
-                : "在讨论组发言…"
-            }
-            value={msgBody}
-            disabled={sending}
-            onChange={(e) => setMsgBody(e.target.value)}
-            onKeyDown={createEnterHandler(
-              () => void handleSend(),
-              { allowShiftNewline: true },
-            )}
-          />
-          <button
-            type="button"
-            className="sf-btn sf-btn-primary"
-            style={{ flexShrink: 0, height: 36 }}
-            disabled={sending || !msgBody.trim() || !props.selectedRoomId}
-            onClick={() => void handleSend()}
-          >
-            <Glyph name="send" size={14}/>{sending ? "发送中…" : "发送"}
-          </button>
-        </div>
-        <small>Enter 发送　Shift + Enter 换行</small>
-      </div>
-      </div>
-    </section>
+        </>}>
+        <label className="sf-chat-room-field">讨论组名称
+          <input className="sf-input" data-dialog-focus placeholder="例如，联调专项组" value={newRoomName}
+            onChange={e => setNewRoomName(e.target.value)} onKeyDown={onCreateEnter} disabled={submittingRoom} />
+        </label>
+        <label className="sf-chat-room-field">讨论主题（可选）
+          <input className="sf-input" value={newRoomTopic} onChange={e => setNewRoomTopic(e.target.value)}
+            onKeyDown={onCreateEnter} disabled={submittingRoom} />
+        </label>
+        {createError && <div role="alert" style={{ color: "var(--sf-danger)" }}>{createError}</div>}
+      </SfGlassModal>
+      {preview && <SfGlassModal open width={920} title={preview.name || "图片预览"}
+        subtitle={Math.ceil(preview.size / 1024) + " KB"} onClose={() => setPreview(null)}>
+        <img className="sf-chat-preview" src={preview.dataUrl} alt={preview.name} />
+      </SfGlassModal>}
+    </>
   );
 }

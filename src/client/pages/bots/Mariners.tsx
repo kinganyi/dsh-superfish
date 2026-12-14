@@ -1,5 +1,6 @@
-import type { ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import type { BotBriefDto, FunctionBriefDto } from "../../api.ts";
+import { useAvatar, type AvatarChoice } from "./avatar.ts";
 
 // A role keeps its diving suit when the roster is filtered, resorted or reloaded.
 const suitColors = [
@@ -22,15 +23,32 @@ function signature(key: string): number {
   for (const ch of key) value = (Math.imul(value, 31) + ch.charCodeAt(0)) >>> 0;
   return value;
 }
-export function Diver({ bot, size = 42 }: {
-  readonly bot: BotBriefDto & { readonly roleKey?: string | null };
+export type AvatarBot = Pick<BotBriefDto, "name" | "botId"> & Partial<BotBriefDto> & { readonly roleKey?: string | null };
+type DiverProps = {
+  readonly bot: AvatarBot;
   readonly size?: number;
-}): ReactNode {
-  const hash = signature(bot.botId || bot.name);
-  const index = bot.isFlagship ? 0 : suits[bot.roleKey ?? ""] ?? (hash % suitColors.length);
+};
+
+// Avoid rebuilding the same SVG on every keystroke in the discussion room.
+export function Diver({ bot, size }: DiverProps): ReactNode {
+  const avatar = useAvatar(bot.botId);
+  return useMemo(() => <DiverPortrait bot={bot} size={size} avatar={avatar}/>,
+    [bot.botId, bot.name, bot.roleKey, bot.isFlagship, size, avatar]);
+}
+
+export function DiverPortrait({ bot, size = 42, avatar }: DiverProps & { readonly avatar: AvatarChoice }): ReactNode {
+  if (typeof avatar === "string") {
+    return <img className="sf-crew-diver" alt="" width={size} height={size} draggable={false}
+      style={{ borderRadius: "50%", objectFit: "cover", flexShrink: 0 }} src={avatar}/>;
+  }
+  // A new role does not have an ID until creation. Its name keeps the automatic
+  // preview identical to the saved portrait. Explicit suits are always stable.
+  const hash = signature(bot.roleKey ? bot.botId : bot.name.trim());
+  const index = avatar ?? (bot.isFlagship ? 0 : suits[bot.roleKey ?? ""] ?? (hash % suitColors.length));
   const [shine, suit, shade] = suitColors[index] ?? suitColors[0];
-  const fin = bot.isFlagship ? 0 : 1 + (index || hash) % 4;
-  const eyes = bot.isFlagship ? 0 : (hash >> 3 & 3);
+  const crown = avatar === null ? bot.isFlagship : avatar === 0;
+  const fin = crown ? 0 : 1 + (index || hash) % 4;
+  const eyes = crown ? 0 : avatar === null ? (hash >> 3 & 3) : index % 4;
   return (
     <svg aria-hidden="true" className="sf-crew-diver" width={size} height={size} viewBox="0 0 96 96">
       <circle cx="48" cy="48" r="47" fill={suit} opacity=".13"/>
@@ -77,6 +95,8 @@ const paths = {
   sync: "M4 10a8 8 0 0 1 14-4l2 3 M16 9h4V4 M20 14a8 8 0 0 1-14 4l-2-3 M8 15H4v5",
   search: "M10 3a7 7 0 1 0 0 14 7 7 0 1 0 0-14 M15 15l6 6",
   edit: "M14 5l5 5 M4 16l13-13 4 4-13 13-5 1Z",
+  check: "M4 13l5 5L20 6",
+  upload: "M12 16V3 M6 9l6-6 6 6 M4 15v4q0 2 2 2h12q2 0 2-2v-4",
   arrow: "M5 12h14 M13 6l6 6-6 6",
   lock: "M5 10h14v11H5Z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3",
 };

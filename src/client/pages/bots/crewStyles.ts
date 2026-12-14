@@ -57,6 +57,47 @@ export const CREW_CSS = `
 .sf-crew-star { color:var(--sf-zone-accent); display:flex }
 .sf-crew-star svg { fill:var(--sf-zone-accent) }
 .sf-crew-diver { flex:none; overflow:visible }
+.sf-avatar-edit { flex:none; display:grid; position:relative; padding:0; border:0; border-radius:50%; background:none }
+.sf-avatar-edit > span {
+  position:absolute; right:0; bottom:0; display:grid; place-items:center; width:25px; height:25px;
+  border:1px solid var(--sf-zone-line); border-radius:50%; background:var(--sf-surface); color:var(--sf-zone-accent);
+}
+.sf-avatar-edit:is(:hover,:focus-visible) > span { background:var(--sf-zone-accent); color:var(--sf-ink-inv) }
+.sf-avatar {
+  display:grid; gap:10px; font-size:13px; container:sf-avatar / inline-size;
+  padding-bottom:12px; border-bottom:1px solid var(--sf-hairline);
+}
+.sf-avatar:last-child { padding-bottom:0; border-bottom:0 }
+.sf-avatar[data-dragging=true] { outline:2px dashed var(--sf-zone-accent); outline-offset:5px; background:var(--sf-zone-soft) }
+.sf-avatar-head { display:flex; gap:16px; align-items:center; padding-bottom:2px }
+.sf-avatar-preview {
+  flex:none; display:grid; place-items:center; padding:4px; border:1px dashed var(--sf-zone-line);
+  border-radius:50%; background:radial-gradient(var(--sf-zone-soft),transparent);
+}
+.sf-avatar-head h3 { font-size:17px; margin-bottom:4px }
+.sf-avatar-suits { display:grid; grid-template-columns:repeat(9,minmax(0,1fr)); gap:5px }
+.sf-avatar-suits label {
+  display:flex; gap:3px; flex-direction:column; align-items:center; justify-content:center; position:relative;
+  font-size:12px; color:var(--sf-ink-2); border-radius:8px; padding:6px 2px; background:var(--sf-surface-subtle);
+}
+.sf-avatar-suits .sf-crew-diver { width:min(100%,44px); height:auto; aspect-ratio:1 }
+.sf-avatar-suits input { position:absolute; inset:0; width:100%; height:100%; opacity:0; cursor:pointer; z-index:1 }
+.sf-avatar-suits label:has(input:focus-visible) { outline:2px solid var(--sf-zone-accent); outline-offset:2px }
+.sf-avatar-suits label:is(:hover,[data-selected=true]) { color:var(--sf-zone-accent); background:var(--sf-zone-soft) }
+.sf-avatar-suits label[data-selected=true] { box-shadow:inset 0 0 0 1.5px var(--sf-zone-accent); font-weight:650 }
+.sf-avatar-suits label > span {
+  position:absolute; top:0; right:0; width:14px; height:14px; display:grid; place-items:center;
+  background:var(--sf-zone-accent); color:var(--sf-ink-inv); border-radius:0 8px 0 6px;
+}
+.sf-avatar-crop { display:flex; align-items:center; gap:12px; font-size:12px; color:var(--sf-ink-2) }
+.sf-avatar-crop input { flex:1; cursor:pointer }
+@container sf-avatar (max-width:438px) {
+  .sf-avatar-head { gap:10px }
+  .sf-avatar-preview .sf-crew-diver { width:58px; height:58px }
+  .sf-avatar-suits { grid-template-columns:repeat(3,minmax(0,1fr)) }
+  .sf-avatar-suits label { flex-direction:row; padding:4px 2px }
+  .sf-avatar-suits .sf-crew-diver { width:34px }
+}
 .sf-crew-profile {
   display:flex; gap:16px; align-items:center; padding:var(--crew-pad) var(--crew-pad) 12px;
   background:linear-gradient(110deg,var(--sf-zone-soft),transparent 72%); border-radius:10px 10px 0 0;
@@ -158,12 +199,12 @@ export const CREW_CSS = `
   .sf-crew-group { flex:none }
   .sf-crew-group h4 { writing-mode:vertical-rl; margin:auto 6px; align-self:center }
   .sf-root .sf-crew-choice { width:184px; flex:none; margin:0; scroll-snap-align:start; gap:6px; padding:6px }
-  .sf-crew-choice > svg { width:32px; height:32px }
+  .sf-crew-choice > :is(svg,img) { width:32px; height:32px }
   .sf-crew-list .sf-crew-blank { padding:6px; flex-direction:row }
 }
 @media (prefers-reduced-motion:no-preference) {
   .sf-crew-dive { transform-origin:center; transition:transform .28s }
-  .sf-crew-choice:hover .sf-crew-dive { transform:translateY(-4px) rotate(5deg) }
+  :is(.sf-crew-choice,.sf-avatar-edit,.sf-avatar-suits label):hover .sf-crew-dive { transform:translateY(-4px) rotate(5deg) }
   .sf-crew-profile .sf-crew-gaze { transform-origin:48px 54px; animation:sf-crew-blink 7s ease infinite }
   .sf-crew-profile .sf-crew-diver, .sf-crew-pane { animation:sf-crew-enter .24s ease-out }
   .sf-crew-blank[aria-busy=true] svg { animation:sf-crew-turn 1.2s linear infinite }

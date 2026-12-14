@@ -14,7 +14,6 @@ import {
   type ProjectSummaryDto,
   type RoomMessageDto,
   type SessionDto,
-  type StreamDto,
 } from "../api.ts";
 import {
   Badge,
@@ -86,8 +85,8 @@ export function ProjectsPage(props: {
   const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Expanded stream lane for inspecting multi-session timeline task trees
-  const [expandedStreamId, setExpandedStreamId] = useState<string | null>(null);
+  const [view, setView] = useState<"streams" | "results">("streams");
+  const [attentionOpen, setAttentionOpen] = useState(true);
   // Collapsible KR list under streams (expanded when <= 4)
   const [krExpanded, setKrExpanded] = useState<boolean>(true);
   // Active inline attention item id (null = compact 1-line summary rows so streams stay above the fold)
@@ -96,13 +95,10 @@ export function ProjectsPage(props: {
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [drawerTab, setDrawerTab] = useState<ManageDrawerTab>("goal");
 
-  /**
-   * Room id whose message log is already on screen (freshly fetched or mirrored
-   * straight from `roster.steeringMessages`). The roster snapshot IS this room's
-   * log, so the `selectedRoomId` effect must never fire a 100%-duplicate
-   * `GET /rooms/:id/messages` right after the roster handed us the same list.
-   */
-  const roomMessagesRoomIdRef = useRef<string | null>(null);
+  // Selection changes synchronously, before its request resolves. Late detail,
+  // roster and send callbacks must never switch the log back to an old room.
+  const selectedProjectRef = useRef(selectedKey);
+  const selectedRoomRef = useRef<string | null>(null);
   /** Monotonic guards: a slow response can never overwrite a newer selection. */
   const detailSeqRef = useRef<number>(0);
   const rosterSeqRef = useRef<number>(0);
@@ -168,13 +164,18 @@ export function ProjectsPage(props: {
     return res.data;
   }, []);
 
+  const selectRoom = useCallback((roomId: string | null): boolean => {
+    if (selectedRoomRef.current === roomId) return false;
+    roomSeqRef.current++;
+    selectedRoomRef.current = roomId;
+    setSelectedRoomId(roomId);
+    setMessages([]);
+    return true;
+  }, []);
+
   const loadRoomMessages = useCallback(async (roomId: string, silent = false): Promise<void> => {
+    if (roomId !== selectedRoomRef.current) return;
     const seq = ++roomSeqRef.current;
-    if (!roomId) {
-      setMessages([]);
-      roomMessagesRoomIdRef.current = null;
-      return;
-    }
     const res = await fetchSuperfish<readonly RoomMessageDto[]>(`/rooms/${encodeURIComponent(roomId)}/messages`);
     if (seq !== roomSeqRef.current) return;
     if (!res.ok) {
@@ -184,18 +185,18 @@ export function ProjectsPage(props: {
       return;
     }
     setMessages(res.data);
-    roomMessagesRoomIdRef.current = roomId;
   }, []);
 
   const loadDetail = useCallback(async (key: string): Promise<void> => {
+    if (key !== selectedProjectRef.current) return;
     const seq = ++detailSeqRef.current;
+    const roomSeq = roomSeqRef.current;
     if (!key) {
+      rosterSeqRef.current++;
       setDetail(null);
       setRoster(null);
       setPatrol(null);
-      setSelectedRoomId(null);
-      setMessages([]);
-      roomMessagesRoomIdRef.current = null;
+      selectRoom(null);
       return;
     }
     const [dRes, rosterData, pRes] = await Promise.all([
@@ -214,74 +215,55 @@ export function ProjectsPage(props: {
 
     const steeringRoomId = dRes.data.steeringRoom?.roomId ?? null;
     const defaultRoom = steeringRoomId ?? dRes.data.rooms[0]?.roomId ?? null;
-    const currentRoomId = roomMessagesRoomIdRef.current;
+    const currentRoomId = selectedRoomRef.current;
+    if (currentRoomId && roomSeq !== roomSeqRef.current) return;
     const nextRoomId =
       currentRoomId && dRes.data.rooms.some((r) => r.roomId === currentRoomId) ? currentRoomId : defaultRoom;
-    setSelectedRoomId(nextRoomId);
-    if (!nextRoomId) {
-      setMessages([]);
-      roomMessagesRoomIdRef.current = null;
-      return;
-    }
+    selectRoom(nextRoomId);
+    if (!nextRoomId) return;
     // The roster snapshot already carries the steering room's message log: mirror
     // it instead of firing a duplicate `GET /rooms/:id/messages`.
     if (rosterData && steeringRoomId && nextRoomId === steeringRoomId) {
+      roomSeqRef.current++;
       setMessages(rosterData.steeringMessages);
-      roomMessagesRoomIdRef.current = nextRoomId;
       return;
     }
-    // Claim the slot before the await so the `selectedRoomId` effect can never
-    // launch a second fetch for the very room already in flight.
-    roomMessagesRoomIdRef.current = nextRoomId;
     await loadRoomMessages(nextRoomId);
-  }, [loadRoster, loadRoomMessages]);
+  }, [loadRoster, loadRoomMessages, selectRoom]);
 
   useEffect(() => {
     void loadList();
   }, [loadList]);
 
   useEffect(() => {
-    setView("sessions");
+    selectedProjectRef.current = selectedKey;
+    setView("streams");
     setAttentionOpen(true);
-    setExpandedStreamId(null);
     setDetail(null);
     setPatrol(null);
-    roomSeqRef.current++;
     setExpandedAttentionId(null);
-    setSelectedRoomId(null);
-    setMessages([]);
+    selectRoom(null);
     setRoster(null);
-    roomMessagesRoomIdRef.current = null;
     void loadDetail(selectedKey);
     // A blank key is a legitimate state (no project yet); `loadDetail("")` clears detail.
-  }, [selectedKey, loadDetail]);
-
-  useEffect(() => {
-    if (!selectedRoomId) {
-      setMessages([]);
-      roomMessagesRoomIdRef.current = null;
-      return;
-    }
-    // Already showing this room's log (mirrored from the roster or just fetched):
-    // skip the redundant request, but refresh the next time the human switches back.
-    if (roomMessagesRoomIdRef.current === selectedRoomId) return;
-    void loadRoomMessages(selectedRoomId);
-  }, [selectedRoomId, loadRoomMessages]);
+  }, [selectedKey, loadDetail, selectRoom]);
 
   // Gentle serialized 4-second polling, gated by the keep-alive `isActive` flag so a
   // hidden tab issues zero requests. The roster snapshot doubles as the live log of
   // the steering room, so a steering-room viewer never fires `GET /rooms/:id/messages`.
   usePolling(
     async () => {
-      if (!selectedKey) return;
+      if (!selectedKey || selectedKey !== selectedProjectRef.current) return;
+      const roomSeq = roomSeqRef.current;
       const data = await loadRoster(selectedKey, true);
-      if (!data) return;
+      if (!data || roomSeq !== roomSeqRef.current) return;
+      const roomId = selectedRoomRef.current;
       const mainRoomId = data.steeringRoom?.roomId ?? null;
-      if (mainRoomId && selectedRoomId === mainRoomId) {
+      if (mainRoomId && roomId === mainRoomId) {
+        roomSeqRef.current++;
         setMessages(data.steeringMessages);
-        roomMessagesRoomIdRef.current = mainRoomId;
-      } else if (selectedRoomId) {
-        await loadRoomMessages(selectedRoomId, true);
+      } else if (roomId) {
+        await loadRoomMessages(roomId, true);
       }
     },
     { enabled: props.isActive !== false && Boolean(selectedKey), intervalMs: 4000 },
@@ -341,11 +323,8 @@ export function ProjectsPage(props: {
     "尚未设定总目标，起草目标文档",
   );
 
-  const [view,setView] = useState<"sessions"|"streams"|"results">("sessions");
-  const [attentionOpen,setAttentionOpen] = useState(true);
   const projectReady = !!project && !!detail && project.key === selectedKey;
   const tabs = [
-    ["sessions","会话动态", detail?.sessions.length ?? 0,"chat"],
     ["streams","分支工作线", detail?.streams.length ?? 0,"branch"],
     ["results","关键成果",detail?.keyResults.length ?? 0,"target"],
   ] as const;
@@ -532,167 +511,21 @@ export function ProjectsPage(props: {
                   aria-pressed={view===id} data-current={view===id} onClick={()=>setView(id)}>
                   <Glyph name={icon}/>{label}<small>{count}</small>
                 </button>)}
+                {view === "streams" && <div className="sf-stream-actions">
+                  <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" onClick={() => openDrawer("sessions")}
+                    title="管理本项目会话，认领尚未归属项目的会话">
+                    会话归属{unassigned.length > 0 && ` · ${unassigned.length} 待领`}
+                  </button>
+                  <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("streams")}>
+                    <Glyph name={detail.streams.length ? "settings" : "plus"} size={14}/>
+                    {detail.streams.length ? "管理工作线" : "新建工作线"}
+                  </button>
+                </div>}
               </div>
-              <div hidden={view!=="sessions"}>
-                <SessionLog key={project.key} detail={detail} bots={bots} unassigned={unassigned.length} manage={()=>openDrawer("sessions")} openSession={props.openSession}/>
-              </div>
-            {/* 2. Branch Streams (ABOVE Key Results, multi-session timeline tree rollups) */}
-            <section hidden={view!=="streams"}>
-              <div className="sf-tech-head">
-                <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-
-                  <strong style={{ fontSize: 13, fontWeight: 700 }}>分支工作线</strong>
-                  <CoordTag>{`${activeStreams.length} 活跃 / ${detail.streams.length} 总计`}</CoordTag>
-                </div>
-                <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("streams")}>
-                  管理工作线
-                </button>
-              </div>
-
-              {detail.streams.length === 0 ? (
-                <div style={{ padding: "18px 14px", fontSize: 13, color: "var(--sf-ink-3)" }}>
-                  还没有工作线。按任务或团队划分工作线后，可在这里展开查看会话进度。
-                </div>
-              ) : (
-                <div>
-                  {detail.streams.map((s: StreamDto) => {
-                    const streamSessions = detail.sessions.filter((x) => x.streamId === s.streamId);
-                    const isExpanded = expandedStreamId === s.streamId;
-                    const pct = s.progress.fraction !== null ? Math.round(s.progress.fraction * 100) : null;
-                    return (
-                      <div key={s.streamId} className="sf-lane-row" data-archived={s.status === "archived" ? "true" : undefined}>
-                        <div className="sf-lane-head">
-                          <button
-                            type="button"
-                            className="sf-btn sf-btn-ghost sf-btn-sm"
-                            style={{ padding: "1px 5px", minWidth: 20 }}
-                            onClick={() => setExpandedStreamId((cur) => (cur === s.streamId ? null : s.streamId))}
-                            title="展开查看该工作线下各会话的时间线任务树摘要"
-                          >
-                            {isExpanded ? "▾" : "▸"}
-                          </button>
-                          <span className="sf-lane-title" style={{ flex: 1 }}>{s.name}</span>
-                          {s.leaderBotName && <CoordTag>{s.leaderBotName}</CoordTag>}
-                          {s.progressWeight !== null && <CoordTag>{`W${s.progressWeight}`}</CoordTag>}
-                          <span
-                            className="sf-mono"
-                            style={{
-                              fontSize: 13,
-                              fontWeight: 700,
-                              color: s.progress.blockedLeaves > 0 ? "var(--sf-warn)" : "var(--sf-ink)",
-                              minWidth: 38,
-                              textAlign: "right",
-                            }}
-                          >
-                            {pct === null ? "—" : `${pct}%`}
-                          </span>
-                        </div>
-
-                        <ElectronicTrack4
-                          done={s.progress.doneLeaves}
-                          active={s.progress.activeLeaves}
-                          blocked={s.progress.blockedLeaves}
-                          total={s.progress.totalLeaves}
-                          height={5}
-                          label={`${s.name} 进度`}
-                        />
-
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                          <div className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)", display: "flex", gap: 10 }}>
-                            <span>完成 {s.progress.doneLeaves}/{s.progress.totalLeaves}</span>
-                            <span>进行中 {s.progress.activeLeaves}</span>
-                            {s.progress.blockedLeaves > 0 && (
-                              <span style={{ color: "var(--sf-warn)", fontWeight: 600 }}>阻塞 {s.progress.blockedLeaves}</span>
-                            )}
-                          </div>
-
-                          <div className="sf-lane-sessions">
-                            {streamSessions.map((sess) => (
-                              <button
-                                key={sess.sessionUid}
-                                type="button"
-                                className="sf-session-chip"
-                                onClick={() =>
-                                  props.openSession
-                                    ? props.openSession(sess.sessionId)
-                                    : setExpandedStreamId(s.streamId)
-                                }
-                                title={`${sess.title || sess.sessionId}（${sess.status}）`}
-                              >
-                                <StatusDot
-                                  tone={sess.status === "active" ? "accent" : sess.status === "idle" ? "warn" : "neutral"}
-                                />
-                                <span>{sess.botName}</span>
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {/* Expanded Multi-Session Code-Terminal Timeline Tree */}
-                        {isExpanded && (
-                          <div className="sf-code-tree" style={{ marginTop: 4 }}>
-                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", color: "var(--sf-ink-3)", fontSize: 13 }}>
-                              <span>{`工作线 ${s.key}  // ${streamSessions.length} 个关联会话`}</span>
-                              <button
-                                type="button"
-                                className="sf-btn sf-btn-ghost sf-btn-sm"
-                                style={{ padding: "0 6px", fontSize: 13 }}
-                                onClick={() => openDrawer("sessions")}
-                              >
-                                管理归属
-                              </button>
-                            </div>
-                            {streamSessions.length === 0 ? (
-                              <div style={{ color: "var(--sf-ink-3)" }}>
-                                {"暂未归入会话，点击「管理归属」认领"}
-                              </div>
-                            ) : (
-                              streamSessions.map((sess, sIdx) => {
-                                const tl = sess.timelineSummary;
-                                const isLastSess = sIdx === streamSessions.length - 1;
-                                const branch = isLastSess ? "└──" : "├──";
-                                const pipe = isLastSess ? "    " : "│   ";
-                                const rows: Array<{ readonly tag: string; readonly color: string; readonly text: string }> = tl
-                                  ? [
-                                      ...tl.parts.blocked.titles.map((t) => ({ tag: "BLK", color: "var(--sf-warn)", text: t })),
-                                      ...tl.parts.active.titles.map((t) => ({ tag: "RUN", color: "var(--sf-zone-accent)", text: t })),
-                                      ...tl.parts.done.titles.slice(0, 3).map((t) => ({ tag: "OK ", color: "var(--sf-ok)", text: t })),
-                                      ...tl.parts.pending.titles.slice(0, 2).map((t) => ({ tag: "QUE", color: "var(--sf-ink-3)", text: t })),
-                                    ]
-                                  : [];
-                                return (
-                                  <div key={sess.sessionUid} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                                      <span style={{ color: "var(--sf-ink)", fontWeight: 600 }}>
-                                        <span style={{ color: "var(--sf-ink-3)" }}>{`${branch} `}</span>
-                                        {`${sess.title || sess.sessionId} `}
-                                        <span style={{ color: "var(--sf-zone-accent)", fontWeight: 500 }}>{`@${sess.botName}`}</span>
-                                      </span>
-                                      <span style={{ color: "var(--sf-zone-accent)", fontWeight: 700, flexShrink: 0 }}>
-                                        {tl ? `${Math.round(tl.progress * 100)}% [${tl.parts.done.leaves}/${tl.totalLeaves}]` : "暂无任务"}
-                                      </span>
-                                    </div>
-                                    {rows.map((r, rIdx) => (
-                                      <div key={`${sess.sessionUid}-${rIdx}`} style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
-                                        <span style={{ color: "var(--sf-ink-3)" }}>
-                                          {`${pipe}${rIdx === rows.length - 1 ? "└──" : "├──"} `}
-                                        </span>
-                                        <span style={{ color: r.color, fontWeight: 700 }}>{`[${r.tag}]`}</span>
-                                        <span style={{ color: "var(--sf-ink-2)" }}>{` ${r.text}`}</span>
-                                      </div>
-                                    ))}
-                                  </div>
-                                );
-                              })
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
+              <section hidden={view !== "streams"} aria-label="工作线与会话">
+                <SessionLog key={project.key} detail={detail} bots={bots} manage={() => openDrawer("sessions")}
+                  openSession={props.openSession} />
+              </section>
 
             {/* 3. Key Results (BELOW Streams, concise scannable list with modal edit) */}
             <section hidden={view!=="results"}>
@@ -767,8 +600,11 @@ export function ProjectsPage(props: {
               projectId={project.projectId}
               rooms={detail.rooms}
               selectedRoomId={selectedRoomId}
-              onSelectRoom={setSelectedRoomId}
+              onSelectRoom={(roomId) => {
+                if (selectedKey === selectedProjectRef.current && selectRoom(roomId)) void loadRoomMessages(roomId);
+              }}
               steeringRoomId={detail.steeringRoom?.roomId ?? null}
+              bots={bots}
               memberships={memberships}
               streams={detail.streams}
               messages={messages}

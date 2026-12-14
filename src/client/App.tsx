@@ -1,3 +1,4 @@
+import { installTextareaAutoGrow } from "./utils/autoGrowTextarea.ts";
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import {
   fetchSuperfish,
@@ -102,6 +103,10 @@ export function SuperfishMainPanel(props: {
     return () => {
       mountedRef.current = false;
     };
+  }, []);
+
+  useEffect(() => {
+    if (rootRef.current) return installTextareaAutoGrow(rootRef.current);
   }, []);
 
   // DSH may resize the center panel independently of the browser viewport.

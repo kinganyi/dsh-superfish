@@ -109,10 +109,13 @@ export const EVOLUTION_STYLES = `
 .sf-evolution .ev-kinds button[aria-pressed=true] {color:var(--ev-icon);background:var(--sf-zone-soft);border-color:var(--sf-zone-line)}
 
 /* Analysis dials, recent runs, event history. */
-.sf-evolution .ev-instruments {display:grid;grid-template-columns:1fr 1.25fr 1fr}
+.sf-evolution .ev-instruments {display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}
 .sf-evolution .ev-instruments > div {display:flex;flex-direction:column;gap:13px;min-width:0;padding:var(--ev-pad)}
 .sf-evolution .ev-instruments > div + div {border-left:var(--ev-rule)}
-.sf-evolution .ev-instruments > div > .ev-row:last-child {margin-top:auto}
+.sf-evolution .ev-instruments > div > .ev-row {margin-top:auto;min-height:32px;justify-content:space-between}
+.sf-evolution .ev-launch {display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:8px}
+.sf-evolution .ev-launch .sf-btn {height:36px;padding-inline:5px;justify-content:center;font-variant-numeric:tabular-nums}
+.sf-evolution .ev-launch .sf-btn svg {color:var(--ev-icon)}
 .sf-evolution .ev-instruments label.ev-row {cursor:pointer;font-size:12px;gap:5px}
 .sf-evolution .ev-instruments input[type=checkbox] {margin:0;accent-color:var(--ev-icon)}
 .sf-evolution .ev-gauge {display:flex;align-items:center;gap:14px;flex-wrap:wrap}
@@ -144,10 +147,10 @@ export const EVOLUTION_STYLES = `
 .sf-evolution .ev-log li > .ev-stack {padding-top:4px;gap:5px}
 .sf-evolution .ev-log p {white-space:pre-wrap}
 
-@container sf (max-width:960px){
+@container sf (max-width:880px){
   .sf-evolution .ev-instruments {grid-template-columns:repeat(2,minmax(0,1fr))}
   .sf-evolution .ev-instruments > div:nth-child(2) {grid-row:1 / 3;grid-column:2;justify-content:center}
-  .sf-evolution .ev-instruments > div:nth-child(2) > .ev-row:last-child {margin-top:0}
+  .sf-evolution .ev-instruments > div:nth-child(2) > .ev-row {margin-top:0}
   .sf-evolution .ev-instruments > div:last-child {border-left:0;border-top:var(--ev-thin)}
   .sf-evolution .ev-verdict .sf-btn kbd,.sf-evolution .ev-byline .sf-btn kbd {display:none}
   .sf-evolution .ev-verdict {gap:5px}

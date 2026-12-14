@@ -91,13 +91,14 @@ export function DualBrainGraphTab(props: DualBrainGraphTabProps): ReactNode {
     onOverviewChanged?.();
   };
 
+  const [solo, setSolo] = useState<"ai" | "human" | null>(null);
   const stats = graph?.stats;
 
   return (
     <div className="atlas-graph">
       <style>{graphStyle}</style>
       <div className="atlas-split">
-        <div className="atlas-meta">拖动画布平移，选择节点查看相邻关系。两侧可独立调节深度与缩放。</div>
+        <div className="atlas-meta">拖动平移 · 选择节点查看关系 · 方向键切换节点</div>
         <div className="atlas-row">
           <button type="button" className="sf-btn sf-btn-sm" disabled={backfillingTags || loading}
             onClick={() => void handleBackfillTags()}>
@@ -113,9 +114,10 @@ export function DualBrainGraphTab(props: DualBrainGraphTabProps): ReactNode {
           </button>
         </div>
       </div>
-      <div className="atlas-brains">
+      <div className="atlas-brains" data-solo={solo}>
         <BrainGraphPane
           sideKey="human"
+          solo={solo === "human"} onSolo={()=>setSolo(solo ? null : "human")}
           title="人类大脑"
           subtitle={stats ? `${stats.humanTotalDocs} 文档 · ${stats.humanTotalLinks} 双链 · ${stats.humanTotalTags} 标签` : "个人知识库"}
           side={graph?.human ?? null}
@@ -128,6 +130,7 @@ export function DualBrainGraphTab(props: DualBrainGraphTabProps): ReactNode {
         />
         <BrainGraphPane
           sideKey="ai"
+          solo={solo === "ai"} onSolo={()=>setSolo(solo ? null : "ai")}
           title="AI 大脑"
           subtitle={stats ? `${stats.aiTotalFunctions} 职能（已上线 ${stats.aiPublishedFunctions}） · ${stats.aiTotalMemories} 记忆 · ${stats.aiTotalLinks} 关联` : "职能与记忆"}
           side={graph?.ai ?? null}
@@ -139,6 +142,7 @@ export function DualBrainGraphTab(props: DualBrainGraphTabProps): ReactNode {
           onOpenProvenance={onOpenProvenance}
         />
       </div>
+      <div className="atlas-row atlas-legend atlas-meta"><span>● 文档或记忆</span><span>◇ 职能</span><span>实线表示事实关联，虚线表示弱关联</span><span>节点越大，连接越多</span></div>
     </div>
   );
 }

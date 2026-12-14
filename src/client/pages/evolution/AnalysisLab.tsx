@@ -154,7 +154,8 @@ export function AnalysisLab(props: LabProps): ReactNode {
           <div>
             <Gauge name="知识库分析" current={a.vaultAnalyzedDocs} total={a.vaultTotalDocs} unit="篇"
               hint="从文档只读样本中提取候选经验" />
-            <div className="ev-row">{launch("vault_analysis", `拉取 ${BATCH_SIZE.vault_analysis} 篇`)}</div>
+            <div className="ev-row ev-muted">待分析 {Math.max(0, a.vaultTotalDocs - a.vaultAnalyzedDocs).toLocaleString()} 篇</div>
+            <div className="ev-launch">{launch("vault_analysis", `拉取 ${BATCH_SIZE.vault_analysis} 篇`)}</div>
           </div>
           <div>
             <Gauge name="全域语料" current={a.corpusTriagedSegments} total={a.corpusTotalSegments} unit="段"
@@ -165,7 +166,7 @@ export function AnalysisLab(props: LabProps): ReactNode {
               <label className="ev-row"><input type="checkbox" checked={props.includeSubagents}
                 onChange={event => props.onIncludeSubagents(event.target.checked)} />含子代理</label>
             </div>
-            <div className="ev-row">
+            <div className="ev-launch">
               {launch("corpus_triage", `粗筛 ${BATCH_SIZE.corpus_triage} 段`)}
               {launch("corpus_distill", `深炼 ${BATCH_SIZE.corpus_distill} 段`)}
             </div>
@@ -174,9 +175,9 @@ export function AnalysisLab(props: LabProps): ReactNode {
             <Gauge name="记忆整理与职能打磨" current={memory?.processedCount ?? 0}
               total={memory?.itemCount ?? 0} unit="条"
               hint={memory ? `最近批次 · ${ANALYSIS_PHASE_META[memory.phase]?.label ?? memory.phase}` : "暂无整理批次"} />
-            <div className="ev-row">
+            <div className="ev-row">{props.memoryCount != null && <span className="ev-muted">系统记忆 {props.memoryCount} 条</span>}</div>
+            <div className="ev-launch">
               {launch("memory_consolidate", `整理 ${BATCH_SIZE.memory_consolidate} 条`)}
-              {props.memoryCount != null && <span className="ev-muted">系统记忆 {props.memoryCount} 条</span>}
             </div>
           </div>
         </section>

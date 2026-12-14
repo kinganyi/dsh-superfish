@@ -107,7 +107,7 @@ export function ProjectManageDrawer(props: {
   const [rootStream, setRootStream] = useState("");
 
   // Claim Session stream target
-  const [claimStreamId, setClaimStreamId] = useState("");
+  const [claimByUid, setClaimByUid] = useState<Record<string, string>>({});
 
   // Preview doc
   const [previewDoc, setPreviewDoc] = useState<DocContentDto | null>(null);
@@ -318,7 +318,7 @@ export function ProjectManageDrawer(props: {
       props.onError({ code: res.code, message: `归入会话失败：${res.message}` });
       return;
     }
-    props.onNotice("会话已归入当前项目");
+    props.onNotice(detail.sessions.some(s => s.sessionUid === sessionUid) ? "已更新会话所属工作线" : "会话已归入当前项目");
     await props.onRefresh();
   };
 
@@ -638,12 +638,12 @@ export function ProjectManageDrawer(props: {
                   <CoordTag>{s.botName}</CoordTag>
                 </div>
                 <div style={{ display: "flex", gap: 6, alignItems: "center", justifyContent: "space-between", flexWrap: "wrap" }}>
-                  <SfSelect ariaLabel="归入目标工作线" value={claimStreamId} options={streamOptions} onChange={setClaimStreamId} style={{ flex: 1, minWidth: 140 }} />
+                  <SfSelect ariaLabel="归入目标工作线" value={claimByUid[s.sessionUid] ?? ""} options={streamOptions} onChange={id => setClaimByUid(prev => ({...prev,[s.sessionUid]:id}))} style={{ flex: 1, minWidth: 140 }} />
                   <button
                     type="button"
                     className="sf-btn sf-btn-primary sf-btn-sm"
                     disabled={busy === `claim:${s.sessionUid}`}
-                    onClick={() => void handleClaimSession(s.sessionUid, claimStreamId || null)}
+                    onClick={() => void handleClaimSession(s.sessionUid, claimByUid[s.sessionUid] || null)}
                   >
                     归入本项目
                   </button>
@@ -665,6 +665,12 @@ export function ProjectManageDrawer(props: {
                 )}
               </div>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                {detail.streams.length > 0 && (
+                  <SfSelect ariaLabel="会话所属工作线" value={s.streamId ?? ""}
+                    options={[{value:"",label:"未分配工作线"}, ...streamOptions.slice(1)]}
+                    disabled={busy !== null} style={{ flex:1, minWidth:130 }}
+                    onChange={id => { if (id !== (s.streamId ?? "")) void handleClaimSession(s.sessionUid, id || null); }} />
+                )}
                 <SfSelect
                   ariaLabel="切换执行 BOT"
                   value={s.botId}

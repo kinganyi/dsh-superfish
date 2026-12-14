@@ -33,13 +33,15 @@ import { formatIso } from "../utils/format.ts";
 import { createEnterHandler } from "../utils/keyboard.ts";
 import { Seascape } from "../components/Seascape.tsx";
 import { Diver, Mark } from "./bots/Mariners.tsx";
+import { AvatarPicker, EditAvatar } from "./bots/AvatarPicker.tsx";
+import { saveAvatar, type AvatarChoice } from "./bots/avatar.ts";
 import { Blank, BotRow, CrewTabs, Profile, SearchBar, SkillCard, SkillHeader, SkillRow } from "./bots/CrewUI.tsx";
 import { CREW_CSS } from "./bots/crewStyles.ts";
 import { FunctionDraftEditor, type RevisionDraft } from "./bots/FunctionDraftEditor.tsx";
 
 type Workbench = "entities" | "workshop";
 type EntityView = "rack" | "contract" | "memory";
-type ModalKey = "create" | "writer" | "delegation" | "import" | "export" | null;
+type ModalKey = "create" | "avatar" | "writer" | "delegation" | "import" | "export" | null;
 type FnStatusFilter = "all" | "published" | "review" | "draft";
 
 const FN_FILTER_CHIPS: ReadonlyArray<{ readonly value: FnStatusFilter; readonly label: string }> = [
@@ -165,6 +167,8 @@ export function BotsFunctionsPage(props: {
 
   // ── Create BOT ─────────────────────────────────────────────────────────────
   const [newBotName, setNewBotName] = useState<string>("");
+  const [newBotAvatar, setNewBotAvatar] = useState<AvatarChoice>(null);
+  const [readingAvatar, setReadingAvatar] = useState(false);
   const [newBotWhen, setNewBotWhen] = useState<string>("");
   const [newBotExpected, setNewBotExpected] = useState<string>("");
   const [newBotAvoid, setNewBotAvoid] = useState<string>("");
@@ -460,7 +464,7 @@ export function BotsFunctionsPage(props: {
   }, [loadAll, loadFnDetail, loadBotExtras, selectedFnId, selectedBotId, onOverviewChanged]);
 
   const handleCreateBot = async (): Promise<void> => {
-    if (!newBotName.trim()) return;
+    if (!newBotName.trim() || creatingBot || readingAvatar) return;
     setCreatingBot(true);
     setError(null);
     const res = await fetchSuperfish<BotDetailDto>("/bots", {
@@ -478,13 +482,15 @@ export function BotsFunctionsPage(props: {
       setError({ code: res.code, message: `创建 BOT 角色失败：${res.message}` });
       return;
     }
+    const avatarError = newBotAvatar === null ? null : saveAvatar(res.data.botId, newBotAvatar);
     closeModal();
     setNewBotName("");
+    setNewBotAvatar(null);
     setNewBotWhen("");
     setNewBotExpected("");
     setNewBotAvoid("");
     setWorkbench("entities");
-    setNotice(`已创建 BOT 角色「${res.data.name}」`);
+    setNotice(`已创建 BOT 角色「${res.data.name}」${avatarError ? `，${avatarError}` : ""}`);
     await loadAll();
     setBotQuery("");
     setEntityView("rack");
@@ -914,6 +920,7 @@ export function BotsFunctionsPage(props: {
             </Blank> : (
             <>
               <Profile key={selectedBotId} bot={selectedBot} writerLabel={writerLeaseLabel}
+                onEditAvatar={() => openDialog("avatar")}
                 onSetFlagship={handleSetFlagship} onOpenWriter={openWriterModal}/>
               <CrewTabs<EntityView> label="角色档案" value={entityView} onPick={setEntityView}
                 items={[
@@ -1229,6 +1236,10 @@ export function BotsFunctionsPage(props: {
         </section>
       </section>
 
+      {modal === "avatar" && selectedBot && (
+        <EditAvatar key={selectedBot.botId} bot={selectedBot} onClose={closeModal}/>
+      )}
+
       <SfGlassModal
         open={modal === "create"}
         title="新建 BOT 角色"
@@ -1244,7 +1255,7 @@ export function BotsFunctionsPage(props: {
             <button
               type="button"
               className="sf-btn sf-btn-sm sf-btn-primary"
-              disabled={!newBotName.trim() || creatingBot}
+              disabled={!newBotName.trim() || creatingBot || readingAvatar}
               onClick={() => void handleCreateBot()}
             >
               {creatingBot ? "创建中…" : "确认创建"}
@@ -1253,8 +1264,8 @@ export function BotsFunctionsPage(props: {
         }
       >
         {feedback}
-        <div className="sf-crew-row">
-          <Diver bot={{ botId: "", name: newBotName, status: "active", isFlagship: false }} size={66}/>
+        <AvatarPicker bot={{ botId: "", name: newBotName }} value={newBotAvatar} onChange={setNewBotAvatar}
+          busy={readingAvatar} onBusy={setReadingAvatar} disabled={creatingBot}>
           <label className="sf-crew-fill" style={STACK}>
           <span style={FIELD_LABEL}>BOT 名称</span>
           <input
@@ -1264,12 +1275,12 @@ export function BotsFunctionsPage(props: {
             value={newBotName}
             onChange={(e) => setNewBotName(e.target.value)}
             onKeyDown={createEnterHandler(() => void handleCreateBot(), {
-              guard: () => newBotName.trim().length > 0 && !creatingBot,
+              guard: () => newBotName.trim().length > 0 && !creatingBot && !readingAvatar,
             })}
           />
           <span style={FIELD_HINT}>同一范围内，角色名称需要唯一。</span>
           </label>
-        </div>
+        </AvatarPicker>
         <div className="sf-crew-columns">
         <label style={STACK}>
           <span style={FIELD_LABEL}>01 · 何时由它出场</span>

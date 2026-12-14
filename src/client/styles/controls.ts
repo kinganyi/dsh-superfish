@@ -64,7 +64,7 @@ ${aux}
 .sf-btn-danger:hover:not(:disabled) { color:var(--sf-ink-inv); background:var(--sf-danger); border-color:transparent; }
 .sf-input,.sf-textarea { display:block; min-width:0; }
 .sf-input::placeholder,.sf-textarea::placeholder { color:var(--sf-ink-3); }
-.sf-textarea { width:100%; resize:vertical; line-height:1.65; }
+.sf-textarea { width:100%; resize:none; line-height:1.65; field-sizing:content; max-height:min(42vh,360px); overflow-y:auto; }
 .sf-input:focus,.sf-textarea:focus,.sf-select-trigger[aria-expanded=true] {
   border-color:var(--sf-zone-accent); outline:none; box-shadow:0 0 0 3px var(--sf-zone-soft);
 }
