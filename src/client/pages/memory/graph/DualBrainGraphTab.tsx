@@ -11,7 +11,7 @@ import {
   type BrainGraphDepth,
   type DualBrainGraphDto,
 } from "../../../api.ts";
-import { Badge } from "../../../components/Primitives.tsx";
+import { graphStyle } from "./graphStyle.ts";
 import { useRequestGuard } from "../../../hooks/useRequestGuard.ts";
 import { BrainGraphPane } from "./BrainGraphPane.tsx";
 
@@ -94,60 +94,30 @@ export function DualBrainGraphTab(props: DualBrainGraphTabProps): ReactNode {
   const stats = graph?.stats;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 0, height: "100%", minHeight: 0 }}>
-      {/* Flush Dual-Brain Telemetry & Action Strip */}
-      <div className="sf-tech-head" style={{ flexWrap: "wrap", gap: 8 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-          <span className="sf-tech-code">DUAL.BRAIN</span>
-          <strong style={{ fontSize: 16 }}>左右半脑认知图谱</strong>
-          {stats ? (
-            <>
-              <Badge tone="ok">
-                人类左脑：{stats.humanTotalDocs} 文档 · {stats.humanTotalLinks} 双链 · {stats.humanTotalTags} 标签
-              </Badge>
-              <Badge tone="accent">
-                AI 右脑：{stats.aiTotalFunctions} 职能（已上线 {stats.aiPublishedFunctions}）· {stats.aiTotalMemories} 记忆 · {stats.aiTotalLinks} 关联边
-              </Badge>
-            </>
-          ) : (
-            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>正在汇总双脑统计…</span>
-          )}
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className="sf-btn sf-btn-sm"
-            disabled={backfillingTags || loading}
-            onClick={() => void handleBackfillTags()}
-          >
+    <div className="atlas-graph">
+      <style>{graphStyle}</style>
+      <div className="atlas-split">
+        <div className="atlas-meta">拖动画布平移，选择节点查看相邻关系。两侧可独立调节深度与缩放。</div>
+        <div className="atlas-row">
+          <button type="button" className="sf-btn sf-btn-sm" disabled={backfillingTags || loading}
+            onClick={() => void handleBackfillTags()}>
             {backfillingTags ? "回填中…" : "回填知识库标签"}
           </button>
-          <button
-            type="button"
-            className="sf-btn sf-btn-soft sf-btn-sm"
-            disabled={buildingLinks || loading}
-            onClick={() => void handleBuildLinks()}
-          >
+          <button type="button" className="sf-btn sf-btn-sm" disabled={buildingLinks || loading}
+            onClick={() => void handleBuildLinks()}>
             {buildingLinks ? "构建中…" : "构建记忆关联边"}
           </button>
-          <button
-            type="button"
-            className="sf-btn sf-btn-sm"
-            disabled={loading}
-            onClick={() => void loadGraph()}
-          >
+          <button type="button" className="sf-btn sf-btn-soft sf-btn-sm" disabled={loading}
+            onClick={() => void loadGraph()}>
             {loading ? "刷新中…" : "刷新图谱"}
           </button>
         </div>
       </div>
-
-      {/* Responsive 50/50 Dual-Hemisphere Grid */}
-      <div className="sf-brain-grid" style={{ padding: "10px 12px 12px", flex: 1, minHeight: 0, overflowY: "auto" }}>
+      <div className="atlas-brains">
         <BrainGraphPane
           sideKey="human"
-          title="人类大脑 · 个人知识库图谱"
-          subtitle="以个人 Markdown 知识库文档为节点、[[双向链接]]与文档标签为脉络；深度与缩放独立调节"
+          title="人类大脑"
+          subtitle={stats ? `${stats.humanTotalDocs} 文档 · ${stats.humanTotalLinks} 双链 · ${stats.humanTotalTags} 标签` : "个人知识库"}
           side={graph?.human ?? null}
           depth={humanDepth}
           focusId={humanFocusId}
@@ -156,11 +126,10 @@ export function DualBrainGraphTab(props: DualBrainGraphTabProps): ReactNode {
           onFocusChange={setHumanFocusId}
           onOpenProvenance={onOpenProvenance}
         />
-
         <BrainGraphPane
           sideKey="ai"
-          title="AI 大脑 · 职能与记忆图谱"
-          subtitle="呈现职能模块与结构化记忆的实线事实边（版本取代/血缘/语义）及职能间虚线弱结构边"
+          title="AI 大脑"
+          subtitle={stats ? `${stats.aiTotalFunctions} 职能（已上线 ${stats.aiPublishedFunctions}） · ${stats.aiTotalMemories} 记忆 · ${stats.aiTotalLinks} 关联` : "职能与记忆"}
           side={graph?.ai ?? null}
           depth={aiDepth}
           focusId={aiFocusId}

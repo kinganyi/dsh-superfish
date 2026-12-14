@@ -104,7 +104,17 @@ function isRevisionEditable(status: FunctionRevisionDto["status"]): boolean {
   return status === "draft" || status === "proposed";
 }
 
+export interface RevisionDraft {
+  readonly bodyDraft: string;
+  readonly coversDraft: string;
+  readonly doesNotCoverDraft: string;
+  readonly whyChangeDraft: string;
+  readonly predictionText: string;
+  readonly stepsDraft: readonly EditableStep[];
+}
+
 export interface FunctionDraftEditorProps {
+  readonly drafts: Map<string, RevisionDraft>;
   readonly fnDetail: FunctionDetailDto;
   readonly allFunctions: readonly FunctionBriefDto[];
   readonly onReload: (focusFunctionId?: string) => Promise<void>;
@@ -124,13 +134,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
   const [selectedRevId, setSelectedRevId] = useState<string>("");
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
-  // Full-field draft editor states
-  const [bodyDraft, setBodyDraft] = useState<string>("");
-  const [coversDraft, setCoversDraft] = useState<string>("");
-  const [doesNotCoverDraft, setDoesNotCoverDraft] = useState<string>("");
-  const [whyChangeDraft, setWhyChangeDraft] = useState<string>("");
-  const [predictionText, setPredictionText] = useState<string>("");
-  const [stepsDraft, setStepsDraft] = useState<readonly EditableStep[]>([]);
+  const [, repaint] = useState(0);
   const [confirmPublish, setConfirmPublish] = useState<boolean>(false);
 
   // AI Draft popover controls
@@ -170,53 +174,33 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
     [revisions, selectedRevId],
   );
 
-  // Hydrate editor fields whenever selected revision changes
-  useEffect(() => {
-    setConfirmPublish(false);
-    if (!selectedRev) {
-      setBodyDraft(fnDetail.body ?? "");
-      setCoversDraft(fnDetail.covers.join("\n"));
-      setDoesNotCoverDraft(fnDetail.doesNotCover.join("\n"));
-      setWhyChangeDraft("");
-      setPredictionText("");
-      setStepsDraft(
-        fnDetail.steps.map((s, idx) => ({
-          key: s.stepId || `step-${idx}`,
-          title: s.title,
-          instruction: s.instruction,
-          acceptance: s.acceptance,
-          evidenceRequired: s.evidenceRequired,
-        })),
-      );
-      return;
-    }
-
-    const revCovers = readRevisionBoundary(selectedRev, "covers", fnDetail.covers);
-    const revDoesNotCover = readRevisionBoundary(selectedRev, "doesNotCover", fnDetail.doesNotCover);
-    const revSteps =
-      selectedRev.steps && selectedRev.steps.length > 0
-        ? selectedRev.steps
-        : selectedRev.revisionId === fnDetail.currentRevisionId
-          ? fnDetail.steps
-          : [];
-
-    setBodyDraft(selectedRev.body ?? "");
-    setCoversDraft(revCovers.join("\n"));
-    setDoesNotCoverDraft(revDoesNotCover.join("\n"));
-    setWhyChangeDraft(selectedRev.whyChange ?? "");
-    setPredictionText(extractPredictionSummary(selectedRev.predictionJson));
-    setStepsDraft(
-      revSteps.map((s, idx) => ({
-        key: s.stepId || `${selectedRev.revisionId}-step-${idx}`,
-        title: s.title,
-        instruction: s.instruction,
-        acceptance: s.acceptance,
-        evidenceRequired: s.evidenceRequired,
-      })),
-    );
-  }, [fnDetail.body, fnDetail.covers, fnDetail.currentRevisionId, fnDetail.doesNotCover, fnDetail.steps, selectedRev]);
-
+  // Keep edits in the parent page, keyed by revision, so a comparison against
+  // another version (or a different function) never discards work in progress.
   const editable = selectedRev ? isRevisionEditable(selectedRev.status) : false;
+  const base = useMemo<RevisionDraft>(() => {
+    const steps = selectedRev?.steps?.length ? selectedRev.steps
+      : !selectedRev || selectedRev.revisionId === fnDetail.currentRevisionId ? fnDetail.steps : [];
+    return {
+      bodyDraft: selectedRev?.body ?? fnDetail.body ?? "",
+      coversDraft: (selectedRev ? readRevisionBoundary(selectedRev, "covers", fnDetail.covers) : fnDetail.covers).join("\n"),
+      doesNotCoverDraft: (selectedRev ? readRevisionBoundary(selectedRev, "doesNotCover", fnDetail.doesNotCover) : fnDetail.doesNotCover).join("\n"),
+      whyChangeDraft: selectedRev?.whyChange ?? "",
+      predictionText: extractPredictionSummary(selectedRev?.predictionJson),
+      stepsDraft: steps.map((step, i) => ({ ...step, key: step.stepId || "step-" + i })),
+    };
+  }, [selectedRev, fnDetail]);
+  const data = editable ? (props.drafts.get(selectedRevId) ?? base) : base;
+  const { bodyDraft, coversDraft, doesNotCoverDraft, whyChangeDraft, predictionText, stepsDraft } = data;
+  const edit = (patch: Partial<RevisionDraft>): void => {
+    if (!editable || busyAction) return;
+    props.drafts.set(selectedRevId, { ...data, ...patch });
+    setConfirmPublish(false);
+    repaint((n) => n + 1);
+  };
+  const setStepsDraft = (update: (prev: readonly EditableStep[]) => readonly EditableStep[]): void => {
+    edit({ stepsDraft: update(stepsDraft) });
+  };
+  useEffect(() => { setConfirmPublish(false); }, [selectedRevId]);
 
   const mergeCandidates = useMemo(
     () =>
@@ -276,7 +260,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
     });
     setBusyAction(null);
     if (!res.ok) {
-      onError({ code: res.code, message: `入队 AI 起草任务失败：${res.message}` });
+      onError({ code: res.code, message: `开始起草任务失败：${res.message}` });
       return;
     }
     setShowAiDraftForm(false);
@@ -313,6 +297,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
       onError({ code: res.code, message: `保存修订草案失败：${res.message}` });
       return;
     }
+    props.drafts.delete(selectedRevId);
     onNotice(`已保存修订草案 v${res.data.revision} 的全部字段修改。`);
     await onReload(fnDetail.functionId);
   };
@@ -335,13 +320,14 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
       onError({ code: saveRes.code, message: `提交前保存修改失败：${saveRes.message}` });
       return;
     }
+    props.drafts.delete(selectedRevId);
     const res = await superfishApi.submitFunctionRevision(selectedRev.revisionId);
     setBusyAction(null);
     if (!res.ok) {
       onError({ code: res.code, message: `提交审阅失败：${res.message}` });
       return;
     }
-    onNotice(`修订 v${res.data.revision} 已提交为「待审阅」状态，可由人类所有者确认发布上线。`);
+    onNotice(`修订 v${res.data.revision} 已提交为「待审阅」状态，可由所有者发布。`);
     await onReload(fnDetail.functionId);
   };
 
@@ -364,6 +350,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
       onError({ code: saveRes.code, message: `发布前保存修改失败：${saveRes.message}` });
       return;
     }
+    props.drafts.delete(selectedRevId);
     const res = await superfishApi.publishFunctionRevision(selectedRev.revisionId, {});
     setBusyAction(null);
     setConfirmPublish(false);
@@ -434,48 +421,32 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
   };
 
   const toggleMergeSource = (fnId: string): void => {
+    setConfirmMerge(false);
     setMergeSourceIds((prev) =>
       prev.includes(fnId) ? prev.filter((id) => id !== fnId) : [...prev, fnId],
     );
   };
 
   return (
-    <section className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      {/* Header & Revision Creation Actions */}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-        <div>
-          <strong style={{ fontSize: 18 }}>修订历史与草案编辑器 ({revisions.length})</strong>
-          <div style={{ fontSize: 16, color: "var(--sf-ink-3)", marginTop: 1 }}>
-            已上线版本只读保护不可原地篡改；起草新修订后可人工全字段编辑，经人类所有者确认后发布生效
-          </div>
-        </div>
-        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className="sf-btn sf-btn-primary"
-            disabled={busyAction !== null}
-            onClick={() => void handleCreateManualDraft()}
-          >
+    <section className="sf-crew-revisions">
+      <div className="sf-crew-row sf-crew-apart">
+        <h3>修订历史 <span className="sf-crew-meta">{revisions.length}</span></h3>
+        <div className="sf-crew-row">
+          <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" disabled={!!busyAction}
+            onClick={() => void handleCreateManualDraft()}>
             {busyAction === "create_draft" ? "起草中…" : "手动起草新修订"}
           </button>
-          <button
-            type="button"
-            className="sf-btn"
-            disabled={busyAction !== null}
-            onClick={() => setShowAiDraftForm((v) => !v)}
-          >
-            {showAiDraftForm ? "收起 AI 起草" : "让 AI 起草新修订"}
+          <button type="button" className="sf-btn sf-btn-sm" disabled={!!busyAction} aria-expanded={showAiDraftForm}
+            onClick={() => { setShowMergePanel(false); setShowAiDraftForm((v) => !v); }}>
+            {showAiDraftForm ? "收起 AI 起草" : "让 AI 起草"}
           </button>
-          <button
-            type="button"
-            className="sf-btn"
-            disabled={busyAction !== null}
-            onClick={() => setShowMergePanel((v) => !v)}
-          >
-            {showMergePanel ? "收起合并面板" : "合并其他职能（深拷贝）"}
+          <button type="button" className="sf-btn sf-btn-sm" disabled={!!busyAction} aria-expanded={showMergePanel}
+            onClick={() => { setShowAiDraftForm(false); setConfirmMerge(false); setShowMergePanel((v) => !v); }}>
+            {showMergePanel ? "收起合并" : "合并职能"}
           </button>
         </div>
       </div>
+      {data !== base && <span className="sf-crew-meta">起草新修订将使用已保存的版本。本次改动仍保留在当前草稿中。</span>}
 
       {/* AI Draft Enqueue Inline Form */}
       {showAiDraftForm && (
@@ -490,7 +461,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
             gap: 8,
           }}
         >
-          <strong style={{ fontSize: 16 }}>委托 AI 后台起草新修订草案（绝不自动发布，产出后仍由您编辑与拍板）</strong>
+          <strong style={{ fontSize: 13 }}>AI 在后台起草，您审核后再发布。</strong>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <SfSelect
               ariaLabel="AI 起草提案类型"
@@ -501,7 +472,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
             />
             <input
               className="sf-input"
-              style={{ flex: 1, minWidth: 220 }}
+              style={{ flex: 1, minWidth: "min(220px,100%)" }}
               placeholder="补充改进方向或背景说明（可选，按 Enter 入队）…"
               value={aiWhyChange}
               onChange={(e) => setAiWhyChange(e.target.value)}
@@ -535,14 +506,14 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
           }}
         >
           <div>
-            <strong style={{ fontSize: 16 }}>合并其他职能到「{fnDetail.name}」（深拷贝策略）</strong>
-            <div style={{ fontSize: 16, color: "var(--sf-ink-2)", marginTop: 2 }}>
-              将把所选来源职能的全部步骤与案例深拷贝入本职能新版本，原职能标记为「已弃用」只读保留，绝不破坏历史记录。
+            <strong style={{ fontSize: 13 }}>合并其他职能到「{fnDetail.name}」</strong>
+            <div style={{ fontSize: 13, color: "var(--sf-ink-2)", marginTop: 2 }}>
+              所选职能的步骤和案例将复制到新版本，来源职能会标记为已弃用并只读保留。
             </div>
           </div>
 
           {mergeCandidates.length === 0 ? (
-            <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+            <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
               当前没有可合并的其他活跃职能。
             </div>
           ) : (
@@ -577,7 +548,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                       borderRadius: 6,
                       background: checked ? "var(--sf-accent-soft)" : "transparent",
                       cursor: "pointer",
-                      fontSize: 16,
+                      fontSize: 13,
                     }}
                   >
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
@@ -589,7 +560,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                       <strong>{cand.name}</strong>
                       <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
                     </span>
-                    <span style={{ fontSize: 16, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>
+                    <span style={{ fontSize: 13, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>
                       {cand.stepCount} 步 · {cand.caseCount} 用例
                     </span>
                   </label>
@@ -603,19 +574,19 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
               ariaLabel="合并后目标状态"
               value={mergeTargetStatus}
               options={MERGE_TARGET_STATUS_OPTIONS}
-              onChange={setMergeTargetStatus}
+              onChange={(v) => { setConfirmMerge(false); setMergeTargetStatus(v); }}
               style={{ minWidth: 195 }}
             />
             <input
               className="sf-input"
-              style={{ flex: 1, minWidth: 200 }}
+              style={{ flex: 1, minWidth: "min(200px,100%)" }}
               placeholder="合并原因与说明（将记入新版本变更理由与审计）…"
               value={mergeWhyChange}
               onChange={(e) => setMergeWhyChange(e.target.value)}
             />
             <InlineConfirmButton
               label={`深拷贝合并 (${mergeSourceIds.length})`}
-              confirmLabel="确认执行深拷贝合并并弃用源职能"
+              confirmLabel="确认合并并弃用来源"
               busyLabel="合并中…"
               busy={busyAction === "merge"}
               disabled={mergeSourceIds.length === 0 || busyAction !== null}
@@ -627,194 +598,115 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
         </div>
       )}
 
-      {/* Revision History List */}
-      {revisions.length === 0 ? (
-        <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-          当前尚无修订历史记录，点击上方「手动起草新修订」或「让 AI 起草新修订」即可开始迭代。
-        </div>
+      {!revisions.length ? (
+        <div className="sf-crew-meta">暂无修订历史。请手动起草新修订，或让 AI 起草。</div>
       ) : (
-        <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 200 }}>
+        <div className="sf-crew-history" aria-label="选择修订版本">
           {revisions.map((rev) => {
-            const active = rev.revisionId === selectedRevId;
-            const meta = FUNCTION_REVISION_STATUS_META[rev.status] ?? {
-              label: rev.status,
-              tone: "neutral" as const,
-            };
-            const predSummary = summarizeScorecardJson(rev.predictionJson);
-            const obsSummary = summarizeScorecardJson(rev.observedJson);
+            const meta = FUNCTION_REVISION_STATUS_META[rev.status];
             return (
-              <div
-                key={rev.revisionId}
-                role="button"
-                tabIndex={0}
-                className="sf-list-item"
-                data-active={active}
-                onClick={() => setSelectedRevId(rev.revisionId)}
-                onKeyDown={createEnterHandler(() => setSelectedRevId(rev.revisionId))}
-                style={{
-                  padding: "8px 11px",
-                  border: `1px solid ${active ? "var(--sf-accent-border)" : "var(--sf-border)"}`,
-                  background: active ? "var(--sf-accent-soft)" : "var(--sf-surface-subtle)",
-                }}
-              >
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    <strong style={{ fontSize: 16 }}>v{rev.revision}</strong>
-                    <Badge tone={meta.tone}>{meta.label}</Badge>
-                    {rev.revisionId === fnDetail.currentRevisionId && (
-                      <Badge tone="accent">当前生效版</Badge>
-                    )}
-                    {rev.memEntryId && (
-                      <button
-                        type="button"
-                        className="sf-btn"
-                        style={{ padding: "1px 6px", fontSize: 16 }}
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          onInspectProvenance?.("memory", rev.memEntryId!);
-                        }}
-                        disabled={!onInspectProvenance}
-                        title={`来源记忆：${rev.memEntryId}`}
-                      >
-                        来源记忆：{rev.memEntryId.slice(0, 12)}
-                      </button>
-                    )}
-                  </div>
-                  <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                    {formatIso(rev.publishedAt ?? rev.updatedAt ?? rev.createdAt, "minute")}
-                  </span>
-                </div>
-                {rev.whyChange && (
-                  <div style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>
-                    变更理由：{rev.whyChange}
-                  </div>
-                )}
-                {(predSummary || obsSummary) && (
-                  <div style={{ fontSize: 16, color: "var(--sf-ink-3)", display: "flex", gap: 10, flexWrap: "wrap" }}>
-                    {predSummary && <span>预期改善：{predSummary}</span>}
-                    {obsSummary && <span style={{ color: "var(--sf-ok)" }}>实测观测：{obsSummary}</span>}
-                  </div>
-                )}
-              </div>
+              <button type="button" key={rev.revisionId} aria-current={rev.revisionId === selectedRevId}
+                disabled={busyAction !== null} onClick={() => setSelectedRevId(rev.revisionId)}
+                title={rev.whyChange ?? undefined}>
+                <strong>v{rev.revision}</strong>
+                <Badge tone={meta?.tone}>{meta?.label ?? rev.status}</Badge>
+                {rev.revisionId === fnDetail.currentRevisionId && <span>生效中</span>}
+                {props.drafts.has(rev.revisionId) && <span>未保存</span>}
+              </button>
             );
           })}
         </div>
       )}
 
-      {/* Selected Revision Full-Field Editor */}
       {selectedRev && (
-        <div
-          style={{
-            padding: "12px 14px",
-            borderRadius: 10,
-            background: "var(--sf-surface-subtle)",
-            border: `1px solid ${editable ? "var(--sf-accent-border)" : "var(--sf-border)"}`,
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-          }}
-        >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <strong style={{ fontSize: 16 }}>正在查看修订 v{selectedRev.revision}</strong>
-              <Badge tone={FUNCTION_REVISION_STATUS_META[selectedRev.status]?.tone ?? "neutral"}>
-                {FUNCTION_REVISION_STATUS_META[selectedRev.status]?.label ?? selectedRev.status}
-              </Badge>
-              {editable ? (
-                <Badge tone="accent">人工全字段可编辑</Badge>
-              ) : (
-                <Badge tone="neutral">只读锁定</Badge>
-              )}
-            </div>
-            {selectedRev.proposedBy && (
-              <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                起草方：{selectedRev.proposedBy}
+        <>
+          <div className="sf-crew-log">
+            <div className="sf-crew-row">
+              <h3>修订 v{selectedRev.revision}</h3>
+              <Badge tone={editable ? "accent" : "neutral"}>{editable ? "可编辑" : "只读"}</Badge>
+              <span className="sf-crew-meta">
+                {selectedRev.proposedBy && "由 " + selectedRev.proposedBy + " 起草 · "}
+                {formatIso(selectedRev.publishedAt ?? selectedRev.updatedAt ?? selectedRev.createdAt, "minute")}
               </span>
-            )}
-          </div>
-
-          {!editable && (
-            <div
-              role="status"
-              style={{
-                padding: "8px 11px",
-                borderRadius: 8,
-                background: "var(--sf-warn-soft)",
-                border: "1px solid var(--sf-warn-border)",
-                color: "var(--sf-warn)",
-                fontSize: 16,
-              }}
-            >
-              {selectedRev.status === "published"
-                ? "已上线版本不可原地改写，请点击上方「手动起草新修订」基于本版另起新版。"
-                : "该历史版本已归档锁定，仅支持只读查阅；如需继续迭代，请点击上方「手动起草新修订」。"}
+              {selectedRev.memEntryId && <button type="button" className="sf-btn sf-btn-sm" disabled={!onInspectProvenance}
+                title={selectedRev.memEntryId} onClick={() => onInspectProvenance?.("memory", selectedRev.memEntryId!)}>
+                来源记忆 · {selectedRev.memEntryId.slice(0, 12)}
+              </button>}
             </div>
-          )}
+            {selectedRev.whyChange && <p>{selectedRev.whyChange}</p>}
+            {(selectedRev.predictionJson || selectedRev.observedJson) && (
+              <div className="sf-crew-columns">
+                <p>预期改善 · {summarizeScorecardJson(selectedRev.predictionJson) || "未填写"}</p>
+                <p>实际观测 · {summarizeScorecardJson(selectedRev.observedJson) || "暂无数据"}</p>
+              </div>
+            )}
+            {!editable && <span className="sf-crew-meta">历史版本仅供查阅。点击「手动起草新修订」创建可编辑的副本。</span>}
+          </div>
 
           {/* Body */}
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>职能正文（Markdown 指导手册）</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>职能正文（Markdown 指导手册）</span>
             <textarea
               className="sf-textarea"
-              rows={5}
-              disabled={!editable || busyAction !== null}
+              rows={8}
+              readOnly={!editable} disabled={busyAction !== null}
               value={bodyDraft}
-              onChange={(e) => setBodyDraft(e.target.value)}
+              onChange={(e) => edit({ bodyDraft: e.target.value })}
               placeholder="编写该职能的核心方法论、关键约束与执行原则…"
             />
           </label>
 
           {/* Covers & Does Not Cover */}
-          <div className="sf-grid-2" style={{ gap: 10 }}>
+          <div className="sf-crew-columns" style={{ gap: 10 }}>
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>
+              <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>
                 覆盖边界（每行或逗号分隔）
               </span>
               <textarea
                 className="sf-textarea"
                 rows={3}
-                disabled={!editable || busyAction !== null}
+                readOnly={!editable} disabled={busyAction !== null}
                 value={coversDraft}
-                onChange={(e) => setCoversDraft(e.target.value)}
+                onChange={(e) => edit({ coversDraft: e.target.value })}
                 placeholder="例如：&#10;项目需求拆解&#10;架构边界评审"
               />
             </label>
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>
+              <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>
                 不覆盖边界（红线护栏，每行或逗号分隔）
               </span>
               <textarea
                 className="sf-textarea"
                 rows={3}
-                disabled={!editable || busyAction !== null}
+                readOnly={!editable} disabled={busyAction !== null}
                 value={doesNotCoverDraft}
-                onChange={(e) => setDoesNotCoverDraft(e.target.value)}
+                onChange={(e) => edit({ doesNotCoverDraft: e.target.value })}
                 placeholder="例如：&#10;跳过人工确认直接外发&#10;修改生产库历史数据"
               />
             </label>
           </div>
 
           {/* Why Change & Prediction Target */}
-          <div className="sf-grid-2" style={{ gap: 10 }}>
+          <div className="sf-crew-columns" style={{ gap: 10 }}>
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>变更理由</span>
+              <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>变更理由</span>
               <input
                 className="sf-input"
-                disabled={!editable || busyAction !== null}
+                readOnly={!editable} disabled={busyAction !== null}
                 value={whyChangeDraft}
-                onChange={(e) => setWhyChangeDraft(e.target.value)}
+                onChange={(e) => edit({ whyChangeDraft: e.target.value })}
                 placeholder="说明本版为何修订，解决了什么复盘问题…"
               />
             </label>
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>
+              <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>
                 预期改善目标（自动封装入记分卡）
               </span>
               <input
                 className="sf-input"
-                disabled={!editable || busyAction !== null}
+                readOnly={!editable} disabled={busyAction !== null}
                 value={predictionText}
-                onChange={(e) => setPredictionText(e.target.value)}
+                onChange={(e) => edit({ predictionText: e.target.value })}
                 placeholder="例如：将交付返工率降到 0，并消除边界遗漏…"
               />
             </label>
@@ -823,14 +715,14 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
           {/* Visual Steps Editor */}
           <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>
-                标准执行步骤编辑器 ({stepsDraft.length} 步)
+              <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>
+                执行步骤 · {stepsDraft.length}
               </span>
               {editable && (
                 <button
                   type="button"
                   className="sf-btn"
-                  style={{ padding: "2px 9px", fontSize: 16 }}
+                  style={{ padding: "2px 9px", fontSize: 13 }}
                   disabled={busyAction !== null}
                   onClick={addStep}
                 >
@@ -840,7 +732,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
             </div>
 
             {stepsDraft.length === 0 ? (
-              <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+              <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
                 当前修订尚未配置步骤。{editable ? "可点击「+ 新增步骤」逐条编排执行指令与验收口径。" : ""}
               </div>
             ) : (
@@ -859,12 +751,12 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                     }}
                   >
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flex: 1, minWidth: 200 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flex: 1, minWidth: "min(200px,100%)" }}>
                         <Badge tone="accent">第 {idx + 1} 步</Badge>
                         <input
                           className="sf-input"
                           style={{ flex: 1 }}
-                          disabled={!editable || busyAction !== null}
+                          readOnly={!editable} disabled={busyAction !== null}
                           value={st.title}
                           onChange={(e) => updateStep(idx, { title: e.target.value })}
                           placeholder="步骤标题"
@@ -875,7 +767,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                           <button
                             type="button"
                             className="sf-btn"
-                            style={{ padding: "2px 7px", fontSize: 16 }}
+                            style={{ padding: "2px 7px", fontSize: 13 }}
                             disabled={idx === 0 || busyAction !== null}
                             onClick={() => moveStep(idx, -1)}
                           >
@@ -884,7 +776,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                           <button
                             type="button"
                             className="sf-btn"
-                            style={{ padding: "2px 7px", fontSize: 16 }}
+                            style={{ padding: "2px 7px", fontSize: 13 }}
                             disabled={idx === stepsDraft.length - 1 || busyAction !== null}
                             onClick={() => moveStep(idx, 1)}
                           >
@@ -893,7 +785,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                           <button
                             type="button"
                             className="sf-btn"
-                            style={{ padding: "2px 7px", fontSize: 16, color: "var(--sf-danger)" }}
+                            style={{ padding: "2px 7px", fontSize: 13, color: "var(--sf-danger)" }}
                             disabled={busyAction !== null}
                             onClick={() => removeStep(idx)}
                           >
@@ -905,7 +797,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                     <textarea
                       className="sf-textarea"
                       rows={2}
-                      disabled={!editable || busyAction !== null}
+                      readOnly={!editable} disabled={busyAction !== null}
                       value={st.instruction}
                       onChange={(e) => updateStep(idx, { instruction: e.target.value })}
                       placeholder="执行说明：具体操作步骤与注意边界…"
@@ -913,8 +805,8 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                     <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                       <input
                         className="sf-input"
-                        style={{ flex: 1, minWidth: 220 }}
-                        disabled={!editable || busyAction !== null}
+                        style={{ flex: 1, minWidth: "min(220px,100%)" }}
+                        readOnly={!editable} disabled={busyAction !== null}
                         value={st.acceptance}
                         onChange={(e) => updateStep(idx, { acceptance: e.target.value })}
                         placeholder="验收口径：达到什么可核验标准才算通过…"
@@ -924,7 +816,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                           display: "inline-flex",
                           alignItems: "center",
                           gap: 5,
-                          fontSize: 16,
+                          fontSize: 13,
                           color: "var(--sf-ink-2)",
                           whiteSpace: "nowrap",
                         }}
@@ -946,17 +838,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
 
           {/* Bottom Action Bar (Save / Submit / Human-Gate Publish) */}
           {editable && (
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                gap: 8,
-                flexWrap: "wrap",
-                paddingTop: 8,
-                borderTop: "1px solid var(--sf-border)",
-              }}
-            >
+            <div className="sf-crew-row sf-crew-apart sf-crew-rev-actions">
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                 <button
                   type="button"
@@ -979,8 +861,8 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
               </div>
 
               <InlineConfirmButton
-                label="人类所有者确认发布上线"
-                confirmLabel="确认签字发布该版上线"
+                label="所有者发布"
+                confirmLabel="确认签字发布此版"
                 busyLabel="发布中…"
                 busy={busyAction === "publish"}
                 disabled={busyAction !== null || !bodyDraft.trim()}
@@ -990,7 +872,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
               />
             </div>
           )}
-        </div>
+        </>
       )}
     </section>
   );

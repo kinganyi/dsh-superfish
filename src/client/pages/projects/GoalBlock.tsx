@@ -104,7 +104,7 @@ export function GoalBlock(props: {
           <strong style={{ fontSize: 18 }}>项目总目标说明</strong>
           {displayVersion !== undefined && <Badge tone="accent">v{displayVersion}</Badge>}
           {versions.length > 1 && (
-            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>共 {versions.length} 个版本</span>
+            <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>共 {versions.length} 个版本</span>
           )}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -140,7 +140,7 @@ export function GoalBlock(props: {
       </div>
 
       {feedback && (
-        <div role={feedback.ok ? "status" : "alert"} style={{ fontSize: 16, color: feedback.ok ? "var(--sf-ok)" : "var(--sf-danger)" }}>
+        <div role={feedback.ok ? "status" : "alert"} style={{ fontSize: 13, color: feedback.ok ? "var(--sf-ok)" : "var(--sf-danger)" }}>
           {feedback.text}
         </div>
       )}
@@ -176,7 +176,7 @@ export function GoalBlock(props: {
           </div>
         </div>
       ) : !props.goalDoc ? (
-        <div style={{ fontSize: 16, color: "var(--sf-ink-3)", padding: "6px 0" }}>
+        <div style={{ fontSize: 13, color: "var(--sf-ink-3)", padding: "6px 0" }}>
           尚未撰写项目总目标。建议与项目经理 BOT 对齐后点击「撰写目标」定稿。
         </div>
       ) : showDiff && loadedDoc?.diff ? (

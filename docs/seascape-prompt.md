@@ -1,0 +1,11 @@
+# SuperFish · Seascape
+
+Built-in image_gen, encoded as WebP in `src/client/components/seascapeAtlas.ts`.
+
+Create one single sprite atlas in landscape orientation, aspect 3:2, consisting of EXACTLY FIVE equal-height ultra-wide (7.5:1 ratio) horizontal scenic strips stacked flush one above the next. Fill all edges, absolutely no gutters, white margins, frames, labels, typography, UI, numbers or text. A matching visual theme for an original ocean exploration game. Each strip is a beautifully lit, meticulously hand-painted environment, sophisticated atmospheric anime adventure game concept art, stylized graphic shapes, crisp lively edges, painterly texture, layered depth, stunning color contrast. Deep ink-blue shadows and richly saturated azure, glacial teal, seafoam, warm touches of orange signal lights. In EVERY strip the LEFT 35% is quiet, very dark deep navy near foreground silhouette blending naturally into the scene towards the center; the artwork and point of interest MUST be on the CENTER RIGHT around 65% across, vertically centered in each strip with breathing room, continuing to the right edge.
+Strip 1: Expedition at dawn. Brilliant sweeping turquoise ocean waves with white foam, sunlit sea stacks and ivory clouds, an iconic orange red and white striped LIGHTHOUSE on craggy island at 65% across, tiny seagulls flying over the golden sun, a very small white sailboat. Dark cliffs left.
+Strip 2: Vast underwater blue world with a beautifully painted gigantic humpback WHALE centered right, whole body in profile, brilliant light shafts cutting into dark deep blue, glimmering tiny fish.
+Strip 3: A bright yellow retro-futuristic research SUBMARINE seen from the side exploring the teal ocean amidst kelp, glowing circular glass porthole, headlamp, bubbles.
+Strip 4: Exotic bioluminescent JELLYFISH drifting underwater, elegant translucent luminous peach pink and coral orange trailing silk tendrils against cobalt indigo blue, specks of plankton.
+Strip 5: Midnight emerald aurora borealis over remote science station on arctic rocky island, satellite dish, golden window lights, icy luminous peaks and dark calm water.
+All five strips equal height and edge to edge, full bleed, absolutely no words.

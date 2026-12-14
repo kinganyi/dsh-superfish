@@ -157,8 +157,8 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
       <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
           <div>
-            <strong style={{ fontSize: 18 }}>旗舰默认主脑预设（超级肥鱼 × Super Agent PM）</strong>
-            <div style={{ fontSize: 16, color: "var(--sf-ink-2)", marginTop: 2 }}>
+            <strong style={{ fontSize: 15 }}>旗舰预设 · 超级肥鱼 × Super Agent PM</strong>
+            <div style={{ fontSize: 13, color: "var(--sf-ink-2)", marginTop: 2 }}>
               一键将「Super Agent PM」总控职能发布并挂载到旗舰主脑「超级肥鱼」，同时预置 Codex / Claude Code / Kimi 执行器与外发审批通道。
             </div>
           </div>
@@ -174,9 +174,9 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
       </div>
 
       <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <strong style={{ fontSize: 18 }}>对外执行器与指挥列表</strong>
+        <strong style={{ fontSize: 15 }}>执行器列表</strong>
         {props.executors.length === 0 ? (
-          <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+          <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
             尚未配置外部执行器；可点击上方「应用旗舰主脑预设」一键初始化，或在下方手动新增。
           </div>
         ) : (
@@ -200,19 +200,19 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
                     <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0, flex: 1 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <strong style={{ fontSize: 16 }}>{ex.name}</strong>
+                        <strong style={{ fontSize: 13 }}>{ex.name}</strong>
                         <Badge tone="neutral">{EXECUTOR_KIND_LABEL[ex.kind] ?? ex.kind}</Badge>
                         <Badge tone={probeMeta.tone}>{probeMeta.label}</Badge>
                         {(ex.kind === "channel_webhook" || ex.capabilityTier === "remote") && (
                           <Badge tone="warn">外发人工审批保护</Badge>
                         )}
                       </div>
-                      <div style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>
+                      <div style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
                         命令：{ex.command || "（未配置）"} · 工作目录策略：
                         {EXECUTOR_CWD_POLICY_ZH[ex.cwdPolicy] ?? ex.cwdPolicy}
                       </div>
                       {ex.lastProbeDetail && (
-                        <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>{ex.lastProbeDetail}</div>
+                        <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>{ex.lastProbeDetail}</div>
                       )}
                     </div>
 
@@ -249,7 +249,7 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
                   {dryRes && (
                     <div
                       style={{
-                        fontSize: 16,
+                        fontSize: 13,
                         padding: "5px 9px",
                         borderRadius: 6,
                         background: dryRes.ok ? "var(--sf-ok-soft)" : "var(--sf-warn-soft)",
@@ -266,8 +266,8 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
           </div>
         )}
 
-        <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
-          <strong style={{ fontSize: 16 }}>新增执行器</strong>
+        <details className="sf-config-extra">
+          <summary>新增执行器</summary>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <SfSelect
               ariaLabel="执行器类型"
@@ -299,7 +299,7 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
               新增
             </button>
           </div>
-        </div>
+        </details>
       </div>
     </>
   );

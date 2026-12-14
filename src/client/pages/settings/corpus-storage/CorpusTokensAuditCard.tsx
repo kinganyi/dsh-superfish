@@ -102,8 +102,8 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
   return (
     <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div>
-        <strong style={{ fontSize: 18 }}>外部 Bot 接入令牌与隐私供数留痕</strong>
-        <div style={{ fontSize: 16, color: "var(--sf-ink-3)", marginTop: 2 }}>
+        <strong style={{ fontSize: 15 }}>外部 Bot 接入令牌与隐私供数留痕</strong>
+        <div style={{ fontSize: 13, color: "var(--sf-ink-3)", marginTop: 2 }}>
           为外部协议 Bot、CLI 执行器或 IM 渠道签发只落盘哈希的 Bearer 收录令牌，并对所有语料供数逐笔审计留痕。
         </div>
       </div>
@@ -160,7 +160,7 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
           }}
         >
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong style={{ fontSize: 16, color: "var(--sf-ok)" }}>
+            <strong style={{ fontSize: 13, color: "var(--sf-ok)" }}>
               一次性明文令牌（请立即复制，刷新后不再显示）
             </strong>
             <div style={{ display: "flex", gap: 6 }}>
@@ -169,13 +169,13 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
                 label="一键复制令牌"
                 copiedLabel="已复制"
                 primary
-                style={{ fontSize: 16, padding: "3px 9px" }}
+                style={{ fontSize: 13, padding: "3px 9px" }}
                 onFallback={() => props.onNotice("请手动选中上方明文令牌并复制。")}
               />
               <button
                 type="button"
                 className="sf-btn"
-                style={{ fontSize: 16, padding: "3px 8px" }}
+                style={{ fontSize: 13, padding: "3px 8px" }}
                 onClick={() => setCreatedToken(null)}
               >
                 我已保存，收起
@@ -195,7 +195,7 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
           >
             {createdToken.plainToken}
           </div>
-          <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-2)", lineHeight: 1.55 }}>
+          <div className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-2)", lineHeight: 1.55 }}>
             <div>协议上报：POST /superfish/api/corpus/ingest（Header: Authorization: Bearer &lt;令牌&gt;）</div>
             <div>IM 桥接：POST /superfish/api/corpus/im-webhook/feishu（支持 feishu / wecom / weixin / qq）</div>
           </div>
@@ -203,9 +203,9 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
       )}
 
       <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-        <strong style={{ fontSize: 16 }}>已签发令牌 ({props.tokens.length})</strong>
+        <strong style={{ fontSize: 13 }}>已签发令牌 ({props.tokens.length})</strong>
         {props.tokens.length === 0 ? (
-          <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+          <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
             尚未签发任何外部 Bot / IM 接入令牌。
           </div>
         ) : (
@@ -226,17 +226,17 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
                     alignItems: "center",
                     gap: 8,
                     flexWrap: "wrap",
-                    fontSize: 16,
+                    fontSize: 13,
                   }}
                 >
                   <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                       <strong>{tok.name}</strong>
                       <Badge tone="neutral">{labelCorpusChannelKind(tok.channelKind)}</Badge>
-                      <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>{tok.tokenPrefix}…</span>
+                      <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>{tok.tokenPrefix}…</span>
                       {revoked ? <Badge tone="danger">已吊销</Badge> : <Badge tone="ok">生效中</Badge>}
                     </div>
-                    <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+                    <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
                       允许宿主：{tok.allowedHosts.join(", ") || "*"}
                       {tok.botId ? ` · 绑定 BOT：${tok.botId}` : ""}
                       {" · "}最近使用：{formatIso(tok.lastUsedAt, "datetime", "尚未使用")}
@@ -261,13 +261,13 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
 
       <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-          <strong style={{ fontSize: 16 }}>
+          <strong style={{ fontSize: 13 }}>
             面向 BOT 的语料供数与隐私留痕（最近 {props.accessLogs.length} 条）
           </strong>
           <button
             type="button"
             className="sf-btn"
-            style={{ fontSize: 16, padding: "3px 9px" }}
+            style={{ fontSize: 13, padding: "3px 9px" }}
             disabled={props.accessLogsLoading}
             onClick={toggleAccessLogs}
           >
@@ -280,7 +280,7 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
         </div>
         {showAccessLogs && (
           props.accessLogs.length === 0 ? (
-            <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+            <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
               暂无面向 BOT 的语料读取或上报留痕记录。
             </div>
           ) : (
@@ -293,7 +293,7 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
                     borderRadius: 7,
                     background: "var(--sf-surface-subtle)",
                     border: "1px solid var(--sf-border)",
-                    fontSize: 16,
+                    fontSize: 13,
                     display: "flex",
                     flexDirection: "column",
                     gap: 2,
@@ -310,11 +310,11 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
                       </Badge>
                       <span>{labelSubject(log.actorKind, log.actorId)}</span>
                     </div>
-                    <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+                    <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
                       {formatIso(log.createdAt, "datetime")}
                     </span>
                   </div>
-                  <div style={{ fontSize: 16, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
+                  <div style={{ fontSize: 13, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
                     目标：{log.targetRef}{log.reason ? ` · ${log.reason}` : ""}
                   </div>
                 </div>

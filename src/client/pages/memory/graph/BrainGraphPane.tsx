@@ -14,7 +14,7 @@ import {
   useMemo,
   useRef,
   useState,
-  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
 import type {
@@ -24,7 +24,7 @@ import type {
   BrainGraphNodeKind,
   BrainGraphSideDto,
 } from "../../../api.ts";
-import { Badge } from "../../../components/Primitives.tsx";
+import { Blank, Pending } from "../AtlasUI.tsx";
 import { SfSelect, type SfSelectOption } from "../../../components/SfSelect.tsx";
 import { BRAIN_DEPTH_OPTIONS, labelGraphEdgeRel } from "../../../i18n-labels.ts";
 import { isImeComposing } from "../../../utils/keyboard.ts";
@@ -53,17 +53,10 @@ function graphTransform(pan: { readonly x: number; readonly y: number }, scale: 
 const TAG_PALETTE: ReadonlyArray<{
   readonly fill: string;
   readonly stroke: string;
-  readonly chipBg: string;
-  readonly chipText: string;
 }> = [
-  { fill: "#3b82f6", stroke: "#1d4ed8", chipBg: "#eff6ff", chipText: "#1d4ed8" },
-  { fill: "#10b981", stroke: "#047857", chipBg: "#ecfdf5", chipText: "#047857" },
-  { fill: "#f59e0b", stroke: "#b45309", chipBg: "#fffbeb", chipText: "#b45309" },
-  { fill: "#8b5cf6", stroke: "#6d28d9", chipBg: "#f5f3ff", chipText: "#6d28d9" },
-  { fill: "#ec4899", stroke: "#be185d", chipBg: "#fdf2f8", chipText: "#be185d" },
-  { fill: "#06b6d4", stroke: "#0e7490", chipBg: "#ecfeff", chipText: "#0e7490" },
-  { fill: "#f97316", stroke: "#c2410c", chipBg: "#fff7ed", chipText: "#c2410c" },
-  { fill: "#6366f1", stroke: "#4338ca", chipBg: "#eef2ff", chipText: "#4338ca" },
+  {fill:"#4fb8c6",stroke:"#248694"}, {fill:"#42b89c",stroke:"#21836d"},
+  {fill:"#ebaf60",stroke:"#b0793c"}, {fill:"#769ed6",stroke:"#456ba2"},
+  {fill:"#8a91d7",stroke:"#6167ad"}, {fill:"#d68973",stroke:"#965545"},
 ];
 
 const NODE_KIND_ZH: Readonly<Record<BrainGraphNodeKind, string>> = {
@@ -161,6 +154,34 @@ function computeDeterministicLayout(
     3: 174,
   };
 
+  // Dense data often returns 100+ nodes in one hop. Distribute those across
+  // ellipses in hop order, reserving the centre for the chosen anchor.
+  if (nodes.length > 28) {
+    const ordered = [...buckets.keys()].sort((a, b) => a - b)
+      .flatMap((hop) => sortCluster(buckets.get(hop) ?? []));
+    const centre = ordered.findIndex((n) => n.id === focusId);
+    if (centre >= 0) ordered.unshift(...ordered.splice(centre, 1));
+    const numRings = nodes.length > 78 ? 5 : nodes.length > 48 ? 4 : 3;
+    let start = 0;
+    for (let k = 0; k <= numRings; k += 1) {
+      const end = 1 + Math.round((nodes.length - 1) * k * (k + 1) / (numRings * (numRings + 1)));
+      const count = end - start;
+      for (let offset = 0; offset < count; offset += 1) {
+        const node = ordered[start + offset]!;
+        const angle = (k * .41) + (2 * Math.PI * offset / count);
+        const item = {
+          node, x: CENTER_X + Math.cos(angle) * (k / numRings) * 240,
+          y: CENTER_Y + Math.sin(angle) * (k / numRings) * 163,
+          r: k === 0 ? 12 : Math.min(9, 5 + Math.sqrt(node.degree)),
+          palette: colorForTag(node.colorTag || node.groupKey || node.kind),
+        };
+        positioned.push(item);
+        byId.set(node.id, item);
+      }
+      start = end;
+    }
+    return {positioned, byId};
+  }
   const rings = [...buckets.keys()].sort((a, b) => a - b);
   for (const ring of rings) {
     const sorted = sortCluster(buckets.get(ring) ?? []);
@@ -249,7 +270,8 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
   // Strictly orthogonal to depth: zoom & pan never refetch backend data
   const [zoomPct, setZoomPct] = useState<number>(100);
   const [pan, setPan] = useState<{ readonly x: number; readonly y: number }>({ x: 0, y: 0 });
-  const [activeTag, setActiveTag] = useState<string>("");
+  const [tag, setActiveTag] = useState<string>("");
+  const [hovered, setHovered] = useState("");
   const [selectedNodeId, setSelectedNodeId] = useState<string>("");
 
   const dragOriginRef = useRef<{
@@ -268,6 +290,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
   const edges = side?.edges ?? [];
   const availableTags = side?.availableTags ?? [];
 
+  const activeTag = availableTags.includes(tag) ? tag : "";
   const layout = useMemo(
     () => computeDeterministicLayout(nodes, focusId),
     [nodes, focusId],
@@ -364,11 +387,13 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
     setPan({ x: 0, y: 0 });
   };
 
-  const handleSvgMouseDown = (e: ReactMouseEvent<SVGSVGElement>): void => {
+  const handleSvgMouseDown = (e: ReactPointerEvent<SVGSVGElement>): void => {
     if (e.button !== 0) return;
     // Ignore drag when clicking directly on an interactive node button group
     const target = e.target as Element | null;
     if (target?.closest("[data-graph-node='1']")) return;
+    if (!e.isPrimary) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
     dragOriginRef.current = {
       startX: e.clientX,
       startY: e.clientY,
@@ -379,11 +404,12 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
     setDragging(true);
   };
 
-  const handleSvgMouseMove = (e: ReactMouseEvent<SVGSVGElement>): void => {
+  const handleSvgMouseMove = (e: ReactPointerEvent<SVGSVGElement>): void => {
     const origin = dragOriginRef.current;
-    if (!origin) return;
-    const dx = (e.clientX - origin.startX) / zoomScale;
-    const dy = (e.clientY - origin.startY) / zoomScale;
+    if (!origin || !e.isPrimary) return;
+    const matrix = e.currentTarget.getScreenCTM();
+    const dx = (e.clientX - origin.startX) / (zoomScale * (matrix?.a || 1));
+    const dy = (e.clientY - origin.startY) / (zoomScale * (matrix?.d || 1));
     const next = { x: origin.basePanX + dx, y: origin.basePanY + dy };
     // 60fps pan without a single React re-render or edge recomputation.
     livePanRef.current = next;
@@ -404,223 +430,71 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
     return layout.byId.get(focusId)?.node.label ?? focusId;
   }, [focusId, layout.byId]);
 
+  const hover = hovered ? layout.byId.get(hovered)?.node : null;
+  // Greedy placement in view coordinates. Never obscure other glyphs with labels.
+  const labels = useMemo(() => {
+    const occupied = layout.positioned.map(({x, y, r}) => ({x, y, w:r + 2, h:r + 2}));
+    const rank = (n: PositionedNode) =>
+      n.node.id === hovered ? 4 : n.node.id === effectiveSelectedId ? 3 : n.node.id === focusId ? 2 :
+      matchingTagIds?.has(n.node.id) || neighborIds.has(n.node.id) ? 1 : 0;
+    const places = new Map<string, {x:number; y:number; text:string}>();
+    const sorted = [...layout.positioned].sort((a, b) => rank(b) - rank(a) || b.node.degree - a.node.degree);
+    for (const item of sorted) {
+      if (places.size >= 9 && rank(item) < 1) break;
+      const {x,y,r,node} = item;
+      const text = truncateLabel(node.label, rank(item) > 1 ? 15 : 8);
+      const w = text.length * 6.5;
+      const left = Math.min(VIEW_W - w - 2, Math.max(w + 2, x));
+      for (const dy of [r + 14, -r - 14]) {
+        if (y + dy < 10 || y + dy > VIEW_H - 10) continue;
+        if (occupied.some((b) => Math.abs(left - b.x) < w + b.w && Math.abs(y + dy - b.y) < 9 + b.h)) continue;
+        occupied.push({x:left, y:y+dy, w, h:9});
+        places.set(node.id, {x:left, y:y+dy, text});
+        break;
+      }
+    }
+    return places;
+  }, [layout, hovered, effectiveSelectedId, focusId, matchingTagIds, neighborIds]);
+
   return (
-    <section
-      className="sf-card"
-      style={{
-        padding: "13px 14px",
-        display: "flex",
-        flexDirection: "column",
-        gap: 10,
-        minWidth: 0,
-      }}
-    >
-      {/* Header + Stats */}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, flexWrap: "wrap" }}>
-        <div style={{ minWidth: 0, flex: 1 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <strong style={{ fontSize: 18 }}>{props.title}</strong>
-            <Badge tone={sideKey === "human" ? "ok" : "accent"}>
-              {nodes.length} 节点 · {edges.length} 边
-            </Badge>
-            {side?.truncated && (
-              <Badge tone="warn">库内共 {side.totalNodesInDb} 节点（已按度数截断）</Badge>
-            )}
-          </div>
-          <div style={{ fontSize: 16, color: "var(--sf-ink-3)", marginTop: 2 }}>{props.subtitle}</div>
+    <section className="atlas-brain" aria-busy={loading}>
+      <div className="atlas-brain-head">
+        <div className="atlas-split">
+          <strong>{props.title}</strong>
+          <span className="atlas-meta">{props.subtitle}</span>
         </div>
-        {focusId && (
-          <button
-            type="button"
-            className="sf-btn"
-            style={{ padding: "3px 8px", fontSize: 16 }}
-            onClick={() => props.onFocusChange(null)}
-            title={`当前聚焦：${focusedNodeLabel ?? focusId}`}
-          >
-            清除聚焦
-          </button>
-        )}
-      </div>
-
-      {/* Independent Controls: Depth (info breadth) vs Zoom (visual scale) */}
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          gap: 8,
-          flexWrap: "wrap",
-          padding: "7px 9px",
-          borderRadius: 8,
-          background: "var(--sf-surface-subtle)",
-          border: "1px solid var(--sf-border)",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <span style={{ fontSize: 16, color: "var(--sf-ink-2)", whiteSpace: "nowrap" }}>展示深度</span>
-          <SfSelect
-            ariaLabel={`${props.title}展示深度`}
-            value={depthToString(depth)}
-            options={DEPTH_SELECT_OPTIONS}
-            onChange={(val) => props.onDepthChange(stringToDepth(val))}
-            style={{ minWidth: 96 }}
-          />
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-          <span style={{ fontSize: 16, color: "var(--sf-ink-2)", whiteSpace: "nowrap" }}>缩放</span>
-          <button
-            type="button"
-            className="sf-btn"
-            style={{ padding: "2px 7px", fontSize: 16 }}
-            aria-label={`${props.title}缩小`}
-            disabled={zoomPct <= ZOOM_MIN}
-            onClick={() => setZoomPct((z) => Math.max(ZOOM_MIN, z - ZOOM_STEP))}
-          >
-            -
-          </button>
-          <input
-            type="range"
-            aria-label={`${props.title}缩放比例`}
-            min={ZOOM_MIN}
-            max={ZOOM_MAX}
-            step={5}
-            value={zoomPct}
-            onChange={(e) => setZoomPct(Number(e.target.value))}
-            style={{ width: 78, accentColor: "var(--sf-accent)", cursor: "pointer" }}
-          />
-          <button
-            type="button"
-            className="sf-btn"
-            style={{ padding: "2px 7px", fontSize: 16 }}
-            aria-label={`${props.title}放大`}
-            disabled={zoomPct >= ZOOM_MAX}
-            onClick={() => setZoomPct((z) => Math.min(ZOOM_MAX, z + ZOOM_STEP))}
-          >
-            +
-          </button>
-          <span className="sf-num" style={{ fontSize: 16, color: "var(--sf-ink-3)", minWidth: 36, textAlign: "right" }}>
-            {zoomPct}%
+        <div className="atlas-row">
+          <SfSelect ariaLabel={`${props.title}展示深度`} value={depthToString(depth)}
+            options={DEPTH_SELECT_OPTIONS} onChange={(val) => props.onDepthChange(stringToDepth(val))}
+            style={{ width: 84 }} />
+          <SfSelect ariaLabel={`${props.title}标签筛选`} value={activeTag}
+            options={[{value: "", label: "全部标签"}, ...availableTags.map((value) => ({value, label: value}))]}
+            disabled={!availableTags.length} onChange={setActiveTag} style={{flex:1, minWidth:80}} />
+          <span className="atlas-meta">
+            {matchingTagIds && `${matchingTagIds.size} 匹配 · `}{nodes.length} 节点 · {edges.length} 边
           </span>
-          <button
-            type="button"
-            className="sf-btn"
-            style={{ padding: "2px 7px", fontSize: 16 }}
-            onClick={handleResetView}
-          >
-            重置
-          </button>
         </div>
       </div>
-
-      {/* Tag Filter Chip Strip */}
-      {availableTags.length > 0 && (
-        <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className={`sf-btn ${activeTag === "" ? "sf-btn-primary" : ""}`}
-            style={{ padding: "2px 8px", fontSize: 16 }}
-            onClick={() => setActiveTag("")}
-          >
-            全部标签
-          </button>
-          {availableTags.slice(0, 14).map((tag) => {
-            const selected = activeTag === tag;
-            const c = colorForTag(tag);
-            return (
-              <button
-                key={tag}
-                type="button"
-                className="sf-btn"
-                onClick={() => setActiveTag((prev) => (prev === tag ? "" : tag))}
-                style={{
-                  padding: "2px 8px",
-                  fontSize: 16,
-                  borderColor: selected ? c.stroke : "var(--sf-border)",
-                  background: selected ? c.fill : "var(--sf-surface)",
-                  color: selected ? "#ffffff" : "var(--sf-ink-2)",
-                  gap: 5,
-                }}
-              >
-                <span
-                  aria-hidden="true"
-                  style={{
-                    width: 7,
-                    height: 7,
-                    borderRadius: "50%",
-                    background: selected ? "#ffffff" : c.fill,
-                    display: "inline-block",
-                    flexShrink: 0,
-                  }}
-                />
-                {tag}
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Interactive Deterministic SVG Canvas */}
-      <div
-        style={{
-          position: "relative",
-          borderRadius: 10,
-          border: "1px solid var(--sf-border)",
-          background: "var(--sf-surface-subtle)",
-          overflow: "hidden",
-          minHeight: 340,
-        }}
-      >
-        {loading && nodes.length === 0 ? (
-          <div
-            style={{
-              height: 360,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              color: "var(--sf-ink-3)",
-              fontSize: 16,
-            }}
-          >
-            正在构图加载中…
-          </div>
-        ) : nodes.length === 0 ? (
-          <div
-            style={{
-              height: 360,
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 6,
-              padding: 20,
-              textAlign: "center",
-              color: "var(--sf-ink-3)",
-              fontSize: 16,
-            }}
-          >
-            <strong>暂无可展示的图谱节点</strong>
-            <span>
-              {sideKey === "human"
-                ? "请先录入个人知识库文档，或点击上方「回填知识库标签」生成主题聚类。"
-                : "请先沉淀记忆与职能，或点击上方「构建记忆关联边」生成语义与血缘脉络。"}
-            </span>
-          </div>
+      <div className="atlas-sonar">
+        {loading && !side ? <Pending label="正在构建图谱…" /> : nodes.length === 0 ? (
+          <Blank title="暂无图谱节点">
+            {sideKey === "human" ? "录入知识库文档或回填知识库标签。" : "新建记忆与职能，再构建关联边。"}
+          </Blank>
         ) : (
           <svg
             viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
             width="100%"
-            height="360"
-            role="img"
+            height="100%"
+            role="group"
             aria-label={`${props.title}交互式知识图谱`}
-            onMouseDown={handleSvgMouseDown}
-            onMouseMove={handleSvgMouseMove}
-            onMouseUp={stopDragging}
-            onMouseLeave={stopDragging}
+            onPointerDown={handleSvgMouseDown}
+            onPointerMove={handleSvgMouseMove}
+            onPointerUp={stopDragging}
+            onLostPointerCapture={stopDragging}
             style={{
               display: "block",
               cursor: dragging ? "grabbing" : "grab",
-              userSelect: "none",
+              userSelect: "none", touchAction: "none",
             }}
           >
             <defs>
@@ -696,7 +570,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
                   && !matchingTagIds.has(e.from)
                   && !matchingTagIds.has(e.to);
                 const selDimmed = Boolean(effectiveSelectedId) && !isIncident;
-                const baseOpacity = Math.min(0.82, Math.max(0.25, 0.25 + e.weight * 0.45));
+                const baseOpacity = Math.min(edges.length > 96 ? 0.19 : 0.45, Math.max(0.15, 0.15 + e.weight * 0.35));
                 const opacity = isIncident ? 0.95 : tagDimmed || selDimmed ? 0.1 : baseOpacity;
 
                 return (
@@ -707,7 +581,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
                     x2={x2}
                     y2={y2}
                     stroke={isIncident ? "var(--sf-accent)" : e.dashed ? "var(--sf-ink-3)" : "var(--sf-ink-2)"}
-                    strokeWidth={isIncident ? 2 : e.dashed ? 1.15 : 1.4}
+                    strokeWidth={isIncident ? 1.8 : 1}
                     strokeDasharray={e.dashed ? "5 4" : undefined}
                     opacity={opacity}
                     markerEnd={`url(#${isIncident ? markerActiveId : e.dashed ? markerDashedId : markerSolidId})`}
@@ -727,18 +601,17 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
                 const isNeighbor = neighborIds.has(node.id);
                 const tagMatch = matchingTagIds === null || matchingTagIds.has(node.id);
                 const dimmed = (!tagMatch) || (Boolean(effectiveSelectedId) && !isNeighbor);
-                const showLabel =
-                  isSelected
-                  || isFocused
-                  || node.hop === 0
-                  || nodes.length <= 28
-                  || (Boolean(effectiveSelectedId) && isNeighbor)
-                  || (matchingTagIds !== null && tagMatch);
+                const label = labels.get(node.id);
 
                 return (
                   <g
                     key={node.id}
                     data-graph-node="1"
+                    aria-pressed={isSelected}
+                    onFocus={() => setHovered(node.id)}
+                    onBlur={() => setHovered("")}
+                    onMouseEnter={() => setHovered(node.id)}
+                    onMouseLeave={() => setHovered("")}
                     role="button"
                     tabIndex={0}
                     aria-label={`${node.label}（${NODE_KIND_ZH[node.kind]}，连接度 ${node.degree}）`}
@@ -753,7 +626,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
                         setSelectedNodeId((prev) => (prev === node.id ? "" : node.id));
                       }
                     }}
-                    style={{ cursor: "pointer", opacity: dimmed ? 0.2 : 1 }}
+                    style={{ cursor: "pointer", opacity: dimmed && hovered !== node.id && !isSelected ? 0.19 : 1 }}
                   >
                     <title>
                       {`${node.label}\n类型：${NODE_KIND_ZH[node.kind]}\n标签：${node.colorTag || "无"} · 跳层：${node.hop} · 连接度：${node.degree}`}
@@ -779,7 +652,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
                         height={r * 2}
                         rx={4.5}
                         fill={palette.fill}
-                        stroke={isSelected ? "var(--sf-ink)" : palette.stroke}
+                        stroke={isSelected || hovered === node.id ? "var(--sf-ink)" : palette.stroke}
                         strokeWidth={isSelected ? 2 : 1.4}
                       />
                     ) : (
@@ -788,22 +661,22 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
                         cy={y}
                         r={r}
                         fill={palette.fill}
-                        stroke={isSelected ? "var(--sf-ink)" : palette.stroke}
+                        stroke={isSelected || hovered === node.id ? "var(--sf-ink)" : palette.stroke}
                         strokeWidth={isSelected ? 2 : 1.4}
                       />
                     )}
 
-                    {showLabel && (
+                    {label && (
                       <text
-                        x={x}
-                        y={y + r + 12}
+                        x={label.x}
+                        y={label.y + 4}
                         textAnchor="middle"
-                        fontSize={isSelected || isFocused ? 11 : 10}
+                        fontSize={12} stroke="var(--sf-surface)" strokeWidth={4} paintOrder="stroke"
                         fontWeight={isSelected || isFocused ? 650 : 500}
                         fill="var(--sf-ink)"
                         style={{ pointerEvents: "none" }}
                       >
-                        {truncateLabel(node.label, isSelected ? 18 : 11)}
+                        {label.text}
                       </text>
                     )}
                   </g>
@@ -813,92 +686,58 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
           </svg>
         )}
 
-        {/* Compact Legend Overlay */}
-        <div
-          style={{
-            position: "absolute",
-            left: 8,
-            bottom: 8,
-            display: "flex",
-            alignItems: "center",
-            gap: 10,
-            padding: "3px 8px",
-            borderRadius: 2,
-            background: "var(--sf-surface)",
-            border: "1px solid var(--sf-border)",
-            fontSize: 16,
-            color: "var(--sf-ink-3)",
-            pointerEvents: "none",
-          }}
-        >
-          <span>实线：事实关联</span>
-          <span>虚线：弱结构边</span>
-          {sideKey === "ai" && <span>方标：职能 · 圆标：记忆</span>}
-        </div>
+        {hover && <div className="atlas-hover-label">{hover.label} · {NODE_KIND_ZH[hover.kind]}</div>}
       </div>
-
-      {/* Selected Node Detail Bar */}
-      <div
-        style={{
-          padding: "9px 11px",
-          borderRadius: 3,
-          background: selectedNode ? "var(--sf-accent-soft)" : "var(--sf-surface-subtle)",
-          border: `1px solid ${selectedNode ? "var(--sf-accent-border)" : "var(--sf-border)"}`,
-          display: "flex",
-          flexDirection: "column",
-          gap: 6,
-          minHeight: 68,
-        }}
-      >
-        {selectedNode ? (
-          <>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
-                <strong style={{ fontSize: 16, wordBreak: "break-word" }}>{selectedNode.label}</strong>
-                <Badge tone="accent">{NODE_KIND_ZH[selectedNode.kind]}</Badge>
-                {selectedNode.colorTag && <Badge tone="neutral">{selectedNode.colorTag}</Badge>}
-                <Badge tone="neutral">跳层 {selectedNode.hop}</Badge>
-                <Badge tone="neutral">度数 {selectedNode.degree}</Badge>
-              </div>
-              <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
-                <button
-                  type="button"
-                  className="sf-btn sf-btn-primary"
-                  style={{ padding: "3px 9px", fontSize: 16 }}
-                  disabled={focusId === selectedNode.id}
-                  onClick={() => props.onFocusChange(selectedNode.id)}
-                >
-                  {focusId === selectedNode.id ? "已是聚焦中心" : "设为聚焦中心"}
-                </button>
-                <button
-                  type="button"
-                  className="sf-btn"
-                  style={{ padding: "3px 9px", fontSize: 16 }}
-                  onClick={() => props.onOpenProvenance(selectedNode.kind, selectedNode.id)}
-                >
-                  查看两跳溯源
-                </button>
-              </div>
-            </div>
-            <div style={{ fontSize: 16, color: "var(--sf-ink-2)", display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <span>相邻边 {incidentEdges.length} 条</span>
-              {incidentEdges.slice(0, 4).map((e) => {
-                const otherId = e.from === selectedNode.id ? e.to : e.from;
-                const otherLabel = layout.byId.get(otherId)?.node.label ?? otherId;
-                return (
-                  <span key={e.id} style={{ color: "var(--sf-ink-3)" }}>
-                    [{labelGraphEdgeRel(e.rel)}{e.dashed ? "·虚线" : ""}] {truncateLabel(otherLabel, 14)}
-                  </span>
-                );
-              })}
-            </div>
-          </>
-        ) : (
-          <div style={{ fontSize: 16, color: "var(--sf-ink-3)", margin: "auto 0" }}>
-            点击画布中的任意节点，可高亮其相邻脉络、切换为聚焦中心或打开两跳溯源弹窗；拖拽空白处可平移视角。
+      <div className="atlas-brain-foot">
+        <div className="atlas-split">
+          <div className="atlas-row">
+            <button type="button" className="atlas-icon" aria-label={`${props.title}缩小`} disabled={zoomPct <= ZOOM_MIN}
+              onClick={() => setZoomPct((z) => Math.max(ZOOM_MIN, z - ZOOM_STEP))}>−</button>
+            <input type="range" aria-label={`${props.title}缩放比例`} min={ZOOM_MIN} max={ZOOM_MAX} step={5}
+              value={zoomPct} onChange={(e) => setZoomPct(Number(e.target.value))} />
+            <button type="button" className="atlas-icon" aria-label={`${props.title}放大`} disabled={zoomPct >= ZOOM_MAX}
+              onClick={() => setZoomPct((z) => Math.min(ZOOM_MAX, z + ZOOM_STEP))}>+</button>
+            <span className="atlas-meta">{zoomPct}%</span>
+            <button type="button" className="atlas-wiki" onClick={handleResetView}>重置</button>
           </div>
-        )}
+          {focusId && (
+            <button type="button" className="atlas-wiki" title={`当前聚焦：${focusedNodeLabel}`}
+              onClick={() => { props.onFocusChange(null); handleResetView(); }}>清除聚焦</button>
+          )}
+        </div>
+        <span className="atlas-meta">
+          实线为事实关联，虚线为弱关联{sideKey === "ai" && " · 方形为职能，圆形为记忆"}
+        </span>
+        {side?.truncated && <span className="atlas-issue">共 {side.totalNodesInDb} 个节点，当前按连接度截取。</span>}
       </div>
+      {selectedNode && (
+        <div className="atlas-detail">
+          <strong>{selectedNode.label}</strong>
+          <span className="atlas-meta">
+            {NODE_KIND_ZH[selectedNode.kind]} · {selectedNode.colorTag || "无标签"} · {selectedNode.hop} 跳 · 连接度 {selectedNode.degree}
+          </span>
+          <div className="atlas-row">
+            <button type="button" className="sf-btn sf-btn-primary sf-btn-sm"
+              disabled={focusId === selectedNode.id}
+              onClick={() => { handleResetView(); props.onFocusChange(selectedNode.id); }}>
+              {focusId === selectedNode.id ? "已是聚焦中心" : "设为聚焦中心"}
+            </button>
+            <button type="button" className="sf-btn sf-btn-sm"
+              onClick={() => props.onOpenProvenance(selectedNode.kind, selectedNode.id)}>
+              查看两跳溯源
+            </button>
+          </div>
+          <details>
+            <summary>相邻关系 {incidentEdges.length} 条</summary>
+            {incidentEdges.map((edge) => {
+              const other = edge.from === selectedNode.id ? edge.to : edge.from;
+              return <button key={edge.id} className="atlas-wiki" type="button" onClick={() => setSelectedNodeId(other)}>
+                {labelGraphEdgeRel(edge.rel)}{edge.dashed && " · 虚线"} · {layout.byId.get(other)?.node.label ?? other}
+              </button>;
+            })}
+          </details>
+        </div>
+      )}
     </section>
   );
 }

@@ -1,41 +1,4 @@
-/**
- * SuperFish v2.3 `BOT 与职能` (BOT × Function Binary Ontology) Console Page —
- * Living BOT Nameplate Deck & Function Loadout Workbench.
- *
- * Rewritten from the legacy scrolling form stack into an optical instrument deck
- * (`.sf-deck-shell`) that fills 1040×780 natively: flush 2-column workbenches, zero
- * side-sliding drawers, zero native dropdown elements, zero decorative glyphs.
- *
- *  Workstation 1 「BOT 实体与装备架」
- *    - Left: living nameplate roster (250px) — coordinate tag `BOT·01`, live LED
- *      (exclusive writer = accent / normal = ok), micro badges and mono telemetry.
- *    - Right: focused-entity console with a flush three-way sub-view bar:
- *        1. 职能装备架 — equipped loadout slot matrix (2-column grid) + supply shelf
- *           with search and status chips (mount / unmount via the panel toggle API).
- *        2. 人格契约 DNA — When / Expected / Avoid three-segment contract editor;
- *           `avoidFrozen` locks the Avoid segment and is strictly omitted from the
- *           outgoing PATCH payload.
- *        3. 会话与共享经验 — BOT session ledger + BOT-scoped shared memories with
- *           two-hop provenance inspection.
- *
- *  Workstation 2 「职能工坊与修订」
- *    - Left: function shelf (published / review / draft-and-others) with failure
- *      streak alarm dots and revision numbers.
- *    - Right: boundary projection (covers + doesNotCover, each exclusion can be
- *      projected into the focused BOT's hard red line), the embedded
- *      `<FunctionDraftEditor>` revision workshop, executable steps, and
- *      golden / negative calibration cases.
- *
- * Engineering guarantees:
- *  - Request-sequence race protection on `loadFnDetail` (`fnGuard`) and on the
- *    BOT session / memory bundle (`botExtrasGuard`).
- *  - Zero silent error swallowing across BOT / function / delegation / writer calls.
- *  - IME composition guard on every Enter shortcut (`createEnterHandler`).
- *  - Single-writer lease console with transfer / force release / force takeover.
- *  - Complete ARIA `role="tablist"` / `role="tab"` / `aria-selected` semantics.
- *  - All management surfaces are centered `SfGlassModal` optical modals.
- */
-import { useCallback, useEffect, useMemo, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   fetchSuperfish,
   jsonRequestInit,
@@ -48,7 +11,6 @@ import {
 } from "../api.ts";
 import {
   Badge,
-  CoordTag,
   CopyButton,
   ErrorBanner,
   NoticeBanner,
@@ -62,14 +24,18 @@ import { useRequestGuard } from "../hooks/useRequestGuard.ts";
 import {
   CASE_KIND_ZH,
   CASE_SOURCE_ZH,
-  FUNCTION_STATUS_META,
   labelSubject,
   MEMORY_KIND_ZH,
+  FUNCTION_STATUS_META,
   SESSION_STATUS_META,
 } from "../i18n-labels.ts";
 import { formatIso } from "../utils/format.ts";
 import { createEnterHandler } from "../utils/keyboard.ts";
-import { FunctionDraftEditor } from "./bots/FunctionDraftEditor.tsx";
+import { Seascape } from "../components/Seascape.tsx";
+import { Diver, Mark } from "./bots/Mariners.tsx";
+import { Blank, BotRow, CrewTabs, Profile, SearchBar, SkillCard, SkillHeader, SkillRow } from "./bots/CrewUI.tsx";
+import { CREW_CSS } from "./bots/crewStyles.ts";
+import { FunctionDraftEditor, type RevisionDraft } from "./bots/FunctionDraftEditor.tsx";
 
 type Workbench = "entities" | "workshop";
 type EntityView = "rack" | "contract" | "memory";
@@ -80,7 +46,7 @@ const FN_FILTER_CHIPS: ReadonlyArray<{ readonly value: FnStatusFilter; readonly 
   { value: "all", label: "全部" },
   { value: "published", label: "已发布" },
   { value: "review", label: "审阅中" },
-  { value: "draft", label: "草稿" },
+  { value: "draft", label: "草稿及其他" },
 ];
 
 const CASE_KIND_OPTIONS: readonly SfSelectOption<"golden" | "negative">[] = [
@@ -88,25 +54,15 @@ const CASE_KIND_OPTIONS: readonly SfSelectOption<"golden" | "negative">[] = [
   { value: "negative", label: "反例（必须避免的做法）", hint: "沉淀为反面警示用例" },
 ];
 
-/** Compact status wording for dense instrument rows (the full label stays in the console head). */
-const FN_STATUS_SHORT_ZH: Readonly<Record<string, string>> = {
-  published: "已上线",
-  review: "审阅中",
-  draft: "草稿",
-  blocked: "已熔断",
-  deprecated: "已弃用",
-  retired: "已退役",
-};
-
 const FIELD_LABEL: CSSProperties = {
-  fontSize: 16,
+  fontSize: 13,
   fontWeight: 600,
   color: "var(--sf-ink-3)",
   letterSpacing: "0.02em",
 };
 
 const FIELD_HINT: CSSProperties = {
-  fontSize: 16,
+  fontSize: 13,
   lineHeight: 1.5,
   color: "var(--sf-ink-3)",
 };
@@ -115,7 +71,7 @@ const SECTION_TITLE: CSSProperties = {
   display: "inline-flex",
   alignItems: "center",
   gap: 6,
-  fontSize: 16,
+  fontSize: 13,
   fontWeight: 700,
   letterSpacing: "0.04em",
   color: "var(--sf-ink-2)",
@@ -128,24 +84,12 @@ const HAIRLINE_GROW: CSSProperties = {
   background: "var(--sf-hairline)",
 };
 
-const COMPACT_INPUT: CSSProperties = { padding: "4px 9px", fontSize: 16 };
 
 const STACK: CSSProperties = { display: "flex", flexDirection: "column", gap: 7 };
-
-function botCoord(index: number): string {
-  return `BOT·${String(index + 1).padStart(2, "0")}`;
-}
 
 function clip(text: string, max: number): string {
   const clean = (text ?? "").replace(/\s+/g, " ").trim();
   return clean.length > max ? `${clean.slice(0, max)}…` : clean;
-}
-
-function resolveFnStatus(status: string): { readonly label: string; readonly tone: Tone } {
-  return {
-    label: FN_STATUS_SHORT_ZH[status] ?? status,
-    tone: FUNCTION_STATUS_META[status]?.tone ?? "neutral",
-  };
 }
 
 function resolveSessionStatus(status: string): { readonly label: string; readonly tone: Tone } {
@@ -183,20 +127,10 @@ function resolveMemoryOriginLabel(
   return "BOT 共享经验";
 }
 
-function DeckEmpty(props: { readonly text: string }): ReactNode {
-  return (
-    <div
-      className="sf-well"
-      style={{ padding: "10px 12px", fontSize: 16, lineHeight: 1.6, color: "var(--sf-ink-3)" }}
-    >
-      {props.text}
-    </div>
-  );
-}
-
 export function BotsFunctionsPage(props: {
   /** Keep-Alive gate: while the tab is hidden no hidden-sub-view request runs. */
   readonly isActive?: boolean;
+  readonly openSession?: (sessionId: string) => void;
   readonly onInspectProvenance?: (kind: string, id: string) => void;
   readonly onOverviewChanged?: () => void;
 }): ReactNode {
@@ -216,6 +150,9 @@ export function BotsFunctionsPage(props: {
   const [sessionsLoading, setSessionsLoading] = useState<boolean>(false);
   const [selectedBotId, setSelectedBotId] = useState<string>("");
   const [selectedFnId, setSelectedFnId] = useState<string>("");
+  const selectedFnRef = useRef(selectedFnId);
+  selectedFnRef.current = selectedFnId;
+  const revisionDrafts = useRef(new Map<string, RevisionDraft>());
   const [fnDetail, setFnDetail] = useState<FunctionDetailDto | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
@@ -234,9 +171,12 @@ export function BotsFunctionsPage(props: {
   const [creatingBot, setCreatingBot] = useState<boolean>(false);
 
   // ── Persona contract drafts ────────────────────────────────────────────────
-  const [whenDraft, setWhenDraft] = useState<string>("");
-  const [expectedDraft, setExpectedDraft] = useState<string>("");
-  const [avoidDraft, setAvoidDraft] = useState<string>("");
+  // Per-role unsaved edits remain in memory while switching between members.
+  const [contractDrafts, setContractDrafts] = useState<Record<string, {
+    when?: string;
+    expected?: string;
+    avoid?: string;
+  }>>({});
   const [savingVersion, setSavingVersion] = useState<boolean>(false);
   const [freezing, setFreezing] = useState<boolean>(false);
 
@@ -252,6 +192,7 @@ export function BotsFunctionsPage(props: {
   const [exportedMd, setExportedMd] = useState<string>("");
 
   // ── Calibration case composer ──────────────────────────────────────────────
+  const [savingCase, setSavingCase] = useState(false);
   const [addingCase, setAddingCase] = useState<boolean>(false);
   const [caseKind, setCaseKind] = useState<"golden" | "negative">("golden");
   const [caseTitle, setCaseTitle] = useState<string>("");
@@ -266,6 +207,7 @@ export function BotsFunctionsPage(props: {
   // ── Focused BOT extras (sessions + shared memories, race protected) ────────
   const [botSessions, setBotSessions] = useState<readonly SessionDto[]>([]);
   const [botMemories, setBotMemories] = useState<readonly MemoryEntryDto[]>([]);
+  const [extrasOwner, setExtrasOwner] = useState("");
   const [botExtrasLoading, setBotExtrasLoading] = useState<boolean>(false);
   const [botExtrasError, setBotExtrasError] = useState<{
     readonly code: string;
@@ -324,20 +266,21 @@ export function BotsFunctionsPage(props: {
 
   const loadFnDetail = useCallback(
     async (id: string): Promise<void> => {
+      if (id !== selectedFnRef.current) return;
       const req = fnGuard.next();
       if (!id) {
         setFnDetail(null);
         return;
       }
       const res = await fetchSuperfish<FunctionDetailDto>(`/functions/${encodeURIComponent(id)}`);
-      if (!req.isCurrent()) return;
+      if (!req.isCurrent() || selectedFnRef.current !== id) return;
       if (!res.ok) {
         setError({ code: res.code, message: `加载职能详情失败：${res.message}` });
         return;
       }
       setFnDetail(res.data);
       setExportedMd("");
-      setAddingCase(false);
+
     },
     [fnGuard],
   );
@@ -359,6 +302,7 @@ export function BotsFunctionsPage(props: {
         fetchSuperfish<readonly MemoryEntryDto[]>(`/bots/${encodeURIComponent(botId)}/memories?limit=50`),
       ]);
       if (!req.isCurrent()) return;
+      setExtrasOwner(botId);
       setBotSessions(sessRes.ok ? sessRes.data : []);
       setBotMemories(memRes.ok ? memRes.data : []);
       if (!sessRes.ok || !memRes.ok) {
@@ -396,18 +340,14 @@ export function BotsFunctionsPage(props: {
     ? `${selectedBot.botId}|${selectedBot.activeVersion}|${selectedBot.avoidFrozen ? "frozen" : "open"}`
     : "";
 
-  useEffect(() => {
-    if (!selectedBot) {
-      setWhenDraft("");
-      setExpectedDraft("");
-      setAvoidDraft("");
-      return;
-    }
-    setWhenDraft(selectedBot.currentVersion?.whenText ?? "");
-    setExpectedDraft(selectedBot.currentVersion?.expectedText ?? "");
-    setAvoidDraft(selectedBot.currentVersion?.avoidText ?? "");
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed by entity + active version
-  }, [contractKey]);
+  const draft = contractDrafts[contractKey];
+  const whenDraft = draft?.when ?? selectedBot?.currentVersion?.whenText ?? "";
+  const expectedDraft = draft?.expected ?? selectedBot?.currentVersion?.expectedText ?? "";
+  const avoidDraft = draft?.avoid ?? selectedBot?.currentVersion?.avoidText ?? "";
+  const updateContract = (field: "when" | "expected" | "avoid", text: string): void => {
+    setContractDrafts((old) => ({ ...old, [contractKey]: { ...old[contractKey], [field]: text } }));
+  };
+
 
   useEffect(() => {
     setWriterTargetSession("");
@@ -418,10 +358,10 @@ export function BotsFunctionsPage(props: {
   useEffect(() => {
     // Only the `workshop` workbench renders the function console: never
     // pre-fetch a detail while the human is browsing BOT entities.
-    if (workbench !== "workshop") return;
+    if (workbench !== "workshop" || props.isActive === false) return;
     if (selectedFnId) void loadFnDetail(selectedFnId);
     else setFnDetail(null);
-  }, [workbench, selectedFnId, loadFnDetail]);
+  }, [workbench, selectedFnId, loadFnDetail, props.isActive]);
 
   useEffect(() => {
     if (props.isActive === false) return;
@@ -535,7 +475,7 @@ export function BotsFunctionsPage(props: {
     });
     setCreatingBot(false);
     if (!res.ok) {
-      setError({ code: res.code, message: `创建 BOT 实体失败：${res.message}` });
+      setError({ code: res.code, message: `创建 BOT 角色失败：${res.message}` });
       return;
     }
     closeModal();
@@ -544,8 +484,10 @@ export function BotsFunctionsPage(props: {
     setNewBotExpected("");
     setNewBotAvoid("");
     setWorkbench("entities");
-    setNotice(`已创建 BOT 实体「${res.data.name}」`);
+    setNotice(`已创建 BOT 角色「${res.data.name}」`);
     await loadAll();
+    setBotQuery("");
+    setEntityView("rack");
     setSelectedBotId(res.data.botId);
     onOverviewChanged?.();
   };
@@ -574,7 +516,7 @@ export function BotsFunctionsPage(props: {
     }
     setNotice(
       selectedBot.avoidFrozen
-        ? `已保存「${res.data.name}」第 ${res.data.activeVersion} 版（红线封印态，未写入 Avoid 段）`
+        ? `已保存「${res.data.name}」第 ${res.data.activeVersion} 版（已跳过冻结的红线）`
         : `已保存「${res.data.name}」第 ${res.data.activeVersion} 版`,
     );
     await loadAll();
@@ -593,7 +535,7 @@ export function BotsFunctionsPage(props: {
       setError({ code: res.code, message: `永久冻结红线失败：${res.message}` });
       return;
     }
-    setNotice(`已永久冻结「${res.data.name}」的红线禁忌，此后只能追加式另立新实体`);
+    setNotice(`已永久冻结「${res.data.name}」的红线禁忌，此后如需调整请新建角色`);
     await loadAll();
   };
 
@@ -710,7 +652,7 @@ export function BotsFunctionsPage(props: {
   const handleProjectBoundaryToBot = async (boundaryText: string): Promise<void> => {
     const targetBot = selectedBot;
     if (!targetBot) {
-      setError({ code: "BOT_NOT_SELECTED", message: "请先在「BOT 实体与装备架」选择一只 BOT，再投影硬红线" });
+      setError({ code: "BOT_NOT_SELECTED", message: "请先在「角色名录」选择一只 BOT，再写入硬红线" });
       return;
     }
     // Pre-emptive interception: a frozen red line rejects every append attempt.
@@ -738,7 +680,7 @@ export function BotsFunctionsPage(props: {
       },
     );
     if (!res.ok) {
-      setError({ code: res.code, message: `投影硬红线失败：${res.message}` });
+      setError({ code: res.code, message: `写入硬红线失败：${res.message}` });
       return;
     }
     setNotice(`已将边界条款「${boundaryText}」写入「${targetBot.name}」的硬拒绝红线`);
@@ -763,6 +705,9 @@ export function BotsFunctionsPage(props: {
     setImportRaw("");
     setWorkbench("workshop");
     setNotice(`已导入技能包「${res.data.name}」（v${res.data.revision}）`);
+    setFnShelfQuery("");
+    setFnView("scope");
+    setImportPublish(false);
     setSelectedFnId(res.data.functionId);
     await Promise.all([loadAll(), loadFnDetail(res.data.functionId)]);
     onOverviewChanged?.();
@@ -778,6 +723,7 @@ export function BotsFunctionsPage(props: {
       setError({ code: res.code, message: `导出技能包失败：${res.message}` });
       return;
     }
+    if (selectedFnRef.current !== fnDetail.functionId) return;
     setExportedMd(res.data.markdown);
     setModal("export");
   };
@@ -798,7 +744,8 @@ export function BotsFunctionsPage(props: {
   };
 
   const handleAddCase = async (): Promise<void> => {
-    if (!fnDetail || !caseTitle.trim()) return;
+    if (!fnDetail || !caseTitle.trim() || savingCase) return;
+    setSavingCase(true);
     setError(null);
     const res = await fetchSuperfish(
       `/functions/${encodeURIComponent(fnDetail.functionId)}/cases`,
@@ -814,21 +761,33 @@ export function BotsFunctionsPage(props: {
         }),
       },
     );
+    setSavingCase(false);
     if (!res.ok) {
       setError({ code: res.code, message: `添加校准用例失败：${res.message}` });
       return;
     }
-    setAddingCase(false);
-    setCaseTitle("");
-    setCaseExpected("");
-    setCaseAvoid("");
+    if (selectedFnRef.current === fnDetail.functionId) {
+      setAddingCase(false);
+      setCaseTitle("");
+      setCaseExpected("");
+      setCaseAvoid("");
+    }
     setNotice("已保存实战校准用例");
     await Promise.all([loadAll(), loadFnDetail(fnDetail.functionId)]);
   };
 
+  useEffect(() => {
+    setAddingCase(false);
+    setCaseTitle("");
+    setCaseExpected("");
+    setCaseAvoid("");
+    setCaseKind("golden");
+  }, [selectedFnId]);
+
   const handlePlanDelegation = async (): Promise<void> => {
     if (!delegationTask.trim()) return;
     setDelegationBusy(true);
+    setDelegationPlan(null);
     setError(null);
     const res = await fetchSuperfish<DelegationPlanDto>("/delegation/plan", {
       method: "POST",
@@ -847,1176 +806,434 @@ export function BotsFunctionsPage(props: {
     // Session options are only needed here — fetch on demand, exactly once.
     if (!sessionsLoaded && !sessionsLoading) void loadSessions();
     if (!writerTargetSession && sessionOptions[0]) setWriterTargetSession(sessionOptions[0].value);
-    setModal("writer");
+    openDialog("writer");
   };
 
-  // ═══ Render ════════════════════════════════════════════════════════════════
+
+  const [botQuery, setBotQuery] = useState("");
+  const [fnView, setFnView] = useState<"scope" | "steps" | "cases" | "revision">("scope");
+  const [mountingId, setMountingId] = useState<string | null>(null);
+  const viewAnchor = useRef<HTMLDivElement>(null);
+  const visibleBots = bots.filter((bot) => {
+    const query = botQuery.trim().toLowerCase();
+    return !query || [bot.name, bot.roleKey, ...bot.mountedFunctions.map((fn) => fn.name)]
+      .some((s) => s?.toLowerCase().includes(query));
+  });
+  const showRoster = workbench === "entities";
+  const viewDetail = fnDetail?.functionId === selectedFnId ? fnDetail : null;
+  const readingExtras = botExtrasLoading || extrasOwner !== selectedBotId;
+  const dirtyContract = selectedBot && (
+    (selectedBot.currentVersion?.whenText ?? "") !== whenDraft ||
+    (selectedBot.currentVersion?.expectedText ?? "") !== expectedDraft ||
+    (!selectedBot.avoidFrozen && (selectedBot.currentVersion?.avoidText ?? "") !== avoidDraft)
+  );
+
+  const revealSelection = (): void => {
+    const node = viewAnchor.current;
+    if (node && node.getBoundingClientRect().top < 0) node.scrollIntoView({ block: "start" });
+  };
+  const openDialog = (key: ModalKey): void => {
+    setError(null);
+    setNotice(null);
+    setModal(key);
+  };
+  const renderSkill = (fn: FunctionBriefDto): ReactNode => {
+    const equipped = mountedSet.has(fn.functionId);
+    const preview = fnDetail?.functionId === fn.functionId && equipped
+      ? fnDetail.covers.slice(0, 3).join(" · ") : undefined;
+    return (
+      <SkillCard key={fn.functionId} fn={fn} equipped={equipped} preview={preview}
+        busy={mountingId === fn.functionId} disabled={mountingId !== null}
+        onInspect={() => {
+          setFnShelfQuery("");
+          setFnView("scope");
+          focusFunctionInWorkshop(fn.functionId);
+          revealSelection();
+        }}
+        onToggle={() => {
+          setMountingId(fn.functionId);
+          void handleToggleMount(fn.functionId, equipped).finally(() => setMountingId(null));
+        }}/>
+    );
+  };
+  const feedback = (
+    <>
+      {error && <ErrorBanner code={error.code} message={error.message}
+        onRetry={modal ? undefined : () => void handleRefreshAll()}/>}
+      {notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)}/>}
+    </>
+  );
 
   return (
-    <div className="sf-deck-shell">
-      {/* ═══ Optical Control Bar ════════════════════════════════════════════ */}
-      <section className="sf-glass sf-deck-bar">
-        <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0, flexWrap: "wrap" }}>
-          <CoordTag tone="accent">BOT·ENTITY</CoordTag>
-          <div className="sf-tabs" role="tablist" aria-label="BOT 与职能主工位">
-            <button
-              type="button"
-              role="tab"
-              className="sf-tab"
-              aria-selected={workbench === "entities"}
-              onClick={() => setWorkbench("entities")}
-            >
-              BOT 实体与装备架
-              <span
-                className="sf-mono"
-                style={{
-                  fontSize: 16,
-                  fontWeight: 700,
-                  padding: "1px 5px",
-                  borderRadius: "var(--sf-r-micro)",
-                  background: "var(--sf-zone-soft)",
-                  color: "var(--sf-zone-accent)",
-                }}
-              >
-                {bots.length}
-              </span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="sf-tab"
-              aria-selected={workbench === "workshop"}
-              onClick={() => setWorkbench("workshop")}
-            >
-              职能工坊与修订
-              <span
-                className="sf-mono"
-                style={{
-                  fontSize: 16,
-                  fontWeight: 700,
-                  padding: "1px 5px",
-                  borderRadius: "var(--sf-r-micro)",
-                  background: "var(--sf-zone-soft)",
-                  color: "var(--sf-zone-accent)",
-                }}
-              >
-                {functions.length}
-              </span>
-            </button>
+    <div className="sf-page sf-crew">
+      <style>{CREW_CSS}</style>
+      <Seascape zone="beings" title="BOT 角色" subtitle={loading && !bots.length ? "正在读取名录…" :
+        `${activeBotCount} 个活跃角色 · ${functions.filter((f) => f.status === "published").length} 项已发布职能`}
+        actions={<>
+          <button className="sf-btn sf-btn-sm sf-btn-primary" type="button" onClick={() => openDialog("create")}>
+            <Mark name="plus"/>新建 BOT
+          </button>
+          <button className="sf-btn sf-btn-sm" type="button" onClick={() => openDialog("delegation")}>
+            <Mark name="compass"/>派工试算
+          </button>
+        </>}/>
+      <div className="sf-crew-row sf-crew-apart" ref={viewAnchor}>
+        <CrewTabs<Workbench> label="角色与职能" value={workbench} onPick={setWorkbench}
+          items={[
+            ["entities", "角色名录", bots.length, <Mark name="roster"/>],
+            ["workshop", "职能工坊", functions.length, <Mark name="layers"/>],
+          ]}/>
+        <div className="sf-crew-row">
+          <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDialog("import")}>
+            <Mark name="folder"/>导入技能包
+          </button>
+          <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" disabled={loading} onClick={() => void handleRefreshAll()}>
+            <Mark name="sync"/>{loading ? "刷新中…" : "刷新"}
+          </button>
+        </div>
+      </div>
+      {!modal && (error || notice) && <div className="sf-crew-feedback">{feedback}</div>}
+
+      <section className="sf-crew-grid" hidden={!showRoster}>
+        <aside className="sf-crew-rail" aria-label="角色名录">
+          <SearchBar query={botQuery} onChange={setBotQuery} label="搜索角色或已装职能"/>
+          <div className="sf-crew-list">
+            {loading && !bots.length ? <Blank busy>正在读取角色…</Blank> :
+              !bots.length ? <Blank>尚未创建角色</Blank> :
+              !visibleBots.length ? <Blank>没有匹配的角色</Blank> :
+              visibleBots.map((bot) => (
+                <BotRow bot={bot} selected={bot.botId === selectedBotId} key={bot.botId}
+                  onPick={() => { setSelectedBotId(bot.botId); revealSelection(); }}/>
+              ))}
           </div>
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginLeft: "auto" }}>
-          <button type="button" className="sf-btn sf-btn-sm" onClick={() => setModal("delegation")}>
-            派工试算
-          </button>
-          <button type="button" className="sf-btn sf-btn-sm" onClick={() => setModal("import")}>
-            导入技能包
-          </button>
-          <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" onClick={() => setModal("create")}>
-            + 新建 BOT
-          </button>
-          <button
-            type="button"
-            className="sf-btn sf-btn-sm"
-            disabled={loading}
-            onClick={() => void handleRefreshAll()}
-          >
-            {loading ? "刷新中…" : "刷新"}
-          </button>
-        </div>
-      </section>
-
-      {error && (
-        <ErrorBanner code={error.code} message={error.message} onRetry={() => void handleRefreshAll()} />
-      )}
-      {notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />}
-
-      {/* ═══ Workstation 1 · BOT 实体与装备架 ═══════════════════════════════ */}
-      {workbench === "entities" && (
-        <section className="sf-glass sf-optic-stage sf-deck-grid sf-deck-grid--narrow">
-          {/* Left · Living nameplate roster */}
-          <aside className="sf-deck-col">
-            <div className="sf-tech-head">
-              <span className="sf-tech-code">{"// ROSTER"}</span>
-              <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                在场 {activeBotCount} <span style={{ opacity: 0.45 }}>/</span> 共 {bots.length}
-              </span>
-            </div>
-            <div className="sf-deck-scroll sf-pane-scroll">
-              {loading && bots.length === 0 ? (
-                <div style={{ padding: "12px 13px", fontSize: 16, color: "var(--sf-ink-3)" }}>
-                  正在加载 BOT 名录…
-                </div>
-              ) : bots.length === 0 ? (
-                <div style={{ padding: "12px 13px" }}>
-                  <DeckEmpty text="尚无 BOT 实体。点击右上角「+ 新建 BOT」建立第一只活体身份铭牌。" />
-                </div>
-              ) : (
-                bots.map((bot, index) => {
-                  const active = bot.botId === selectedBotId;
-                  return (
-                    <button
-                      key={bot.botId}
-                      type="button"
-                      className="sf-entity-row"
-                      data-active={active}
-                      aria-current={active}
-                      onClick={() => setSelectedBotId(bot.botId)}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                        <CoordTag tone={active ? "accent" : "neutral"}>{botCoord(index)}</CoordTag>
-                        <StatusDot tone={bot.activeWriter ? "accent" : "ok"} />
-                        <strong
-                          style={{
-                            fontSize: 16,
-                            fontWeight: 650,
-                            minWidth: 0,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
-                          }}
-                          title={bot.name}
-                        >
-                          {bot.name}
-                        </strong>
-                      </div>
-                      {(bot.isFlagship || bot.avoidFrozen || bot.activeWriter) && (
-                        <div style={{ display: "flex", alignItems: "center", gap: 4, flexWrap: "wrap" }}>
-                          {bot.isFlagship && <Badge tone="accent">默认主脑</Badge>}
-                          {bot.avoidFrozen && <Badge tone="warn">红线已封</Badge>}
-                          {bot.activeWriter && <Badge tone="accent">持锁</Badge>}
-                        </div>
-                      )}
-                      <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                        已装 {bot.mountedFunctions.length} 职能 · v{bot.activeVersion}
-                      </div>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </aside>
-
-          {/* Right · Focused living BOT console */}
-          <div className="sf-deck-col">
-            {!selectedBot ? (
-              <div style={{ padding: "16px 14px" }}>
-                <DeckEmpty text="左侧名录中尚无可用实体。建立 BOT 后即可在此装配职能、编写人格契约与查看共享经验。" />
-              </div>
-            ) : (
-              <>
-                <div className="sf-tech-head" style={{ flexWrap: "wrap", rowGap: 6 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flexWrap: "wrap" }}>
-                    <StatusDot tone={selectedBot.activeWriter ? "accent" : "ok"} />
-                    <strong style={{ fontSize: 16, fontWeight: 700 }}>{selectedBot.name}</strong>
-                    <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                      v{selectedBot.activeVersion}
-                    </span>
-                    {selectedBot.isFlagship && <Badge tone="accent">默认主脑</Badge>}
-                    {selectedBot.avoidFrozen && <Badge tone="warn">红线冻结</Badge>}
-                    {selectedBot.activeWriter && (
-                      <Badge tone="accent">单写锁 · {writerLeaseLabel}</Badge>
-                    )}
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                    {!selectedBot.isFlagship && (
-                      <button
-                        type="button"
-                        className="sf-btn sf-btn-sm"
-                        onClick={() => void handleSetFlagship()}
-                      >
-                        设为默认主脑
-                      </button>
-                    )}
-                    <button type="button" className="sf-btn sf-btn-sm" onClick={openWriterModal}>
-                      写权管理
-                    </button>
-                    {!selectedBot.avoidFrozen && (
-                      <SfConfirmAction
-                        label="永久冻结红线"
-                        confirmLabel="确认永久冻结"
-                        busyLabel="冻结中…"
-                        busy={freezing}
-                        onConfirm={handleFreezeAvoid}
-                        buttonStyle={{ padding: "3px 9px", fontSize: 16 }}
-                      />
-                    )}
-                  </div>
-                </div>
-
-                {/* Flush sub-view bar */}
-                <div className="sf-section-band" style={{ padding: "7px 12px" }}>
-                  <div className="sf-chip-bar" role="tablist" aria-label="BOT 控制台子视图">
-                    <button
-                      type="button"
-                      role="tab"
-                      className="sf-chip"
-                      aria-selected={entityView === "rack"}
-                      data-active={entityView === "rack"}
-                      onClick={() => setEntityView("rack")}
-                    >
-                      职能装备架
-                      <span className="sf-mono" style={{ opacity: 0.7 }}>
-                        {mountedFunctions.length}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      className="sf-chip"
-                      aria-selected={entityView === "contract"}
-                      data-active={entityView === "contract"}
-                      onClick={() => setEntityView("contract")}
-                    >
-                      人格契约 DNA
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      className="sf-chip"
-                      aria-selected={entityView === "memory"}
-                      data-active={entityView === "memory"}
-                      onClick={() => setEntityView("memory")}
-                    >
-                      会话与共享经验
-                      <span className="sf-mono" style={{ opacity: 0.7 }}>
-                        {botSessions.length + botMemories.length}
-                      </span>
-                    </button>
-                  </div>
-                </div>
-
-                <div
-                  className="sf-deck-scroll sf-pane-scroll"
-                  style={{ padding: "10px 12px", display: "flex", flexDirection: "column", gap: 9 }}
-                >
-                  {/* ── Sub-view · 职能装备架 ─────────────────────────────── */}
-                  {entityView === "rack" && (
-                    <>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <span style={SECTION_TITLE}>
-                          已装配插槽 · {mountedFunctions.length} / {functions.length}
-                        </span>
-                        <span style={HAIRLINE_GROW} />
-                        <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                          挂载变更实时同步 DSH 技能目录
-                        </span>
-                      </div>
-
-                      {mountedFunctions.length === 0 ? (
-                        <DeckEmpty text="当前装备架上没有任何职能。请从下方「职能补给库」挂载，为其安装可调用的标准技能。" />
-                      ) : (
-                        <div
-                          style={{
-                            display: "grid",
-                            gridTemplateColumns: "repeat(2, minmax(0, 1fr))",
-                            gap: 7,
-                          }}
-                        >
-                          {mountedFunctions.map((fn) => {
-                            const meta = resolveFnStatus(fn.status);
-                            // True coverage needs `FunctionDetailDto`; fall back to the brief summary
-                            // for slots whose detail is not the one currently loaded in the console.
-                            const coveragePreview =
-                              fnDetail && fnDetail.functionId === fn.functionId && fnDetail.covers.length > 0
-                                ? clip(fnDetail.covers.slice(0, 3).join(" · "), 56)
-                                : clip(fn.summary, 56);
-                            return (
-                              <div key={fn.functionId} className="sf-rack-slot" data-equipped="true">
-                                <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
-                                  <strong
-                                    style={{
-                                      fontSize: 16,
-                                      fontWeight: 650,
-                                      minWidth: 0,
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
-                                    }}
-                                    title={fn.name}
-                                  >
-                                    {fn.name}
-                                  </strong>
-                                  <Badge tone="neutral">{fn.level}</Badge>
-                                  <Badge tone={meta.tone}>{meta.label}</Badge>
-                                </div>
-                                <div
-                                  style={{ fontSize: 16, lineHeight: 1.5, color: "var(--sf-ink-3)", minHeight: 30 }}
-                                  title={fn.summary}
-                                >
-                                  {coveragePreview || "未填写职能摘要"}
-                                </div>
-                                <div style={{ display: "flex", alignItems: "center", gap: 4, justifyContent: "flex-end" }}>
-                                  <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", marginRight: "auto" }}>
-                                    v{fn.revision}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    className="sf-btn sf-btn-sm sf-btn-ghost"
-                                    onClick={() => focusFunctionInWorkshop(fn.functionId)}
-                                  >
-                                    去工坊
-                                  </button>
-                                  <button
-                                    type="button"
-                                    className="sf-btn sf-btn-sm"
-                                    onClick={() => void handleToggleMount(fn.functionId, true)}
-                                  >
-                                    卸载
-                                  </button>
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 3 }}>
-                        <span style={SECTION_TITLE}>职能补给库</span>
-                        <span style={HAIRLINE_GROW} />
-                        <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                          {filteredCatalog.length} / {functions.length}
-                        </span>
-                      </div>
-
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <input
-                          className="sf-input"
-                          style={{ flex: 1, minWidth: 170, ...COMPACT_INPUT }}
-                          placeholder="按名称或职责筛选职能…"
-                          value={fnQuery}
-                          onChange={(e) => setFnQuery(e.target.value)}
-                        />
-                        <div className="sf-chip-bar">
+        </aside>
+        <section className="sf-crew-dossier">
+          {!selectedBot ? loading ? <Blank busy>正在读取角色档案…</Blank> :
+            <Blank>创建一个 BOT，选择它擅长的职能并定义工作边界。<br/>
+              <button type="button" className="sf-btn sf-btn-primary" onClick={() => openDialog("create")}>新建 BOT</button>
+            </Blank> : (
+            <>
+              <Profile key={selectedBotId} bot={selectedBot} writerLabel={writerLeaseLabel}
+                onSetFlagship={handleSetFlagship} onOpenWriter={openWriterModal}/>
+              <CrewTabs<EntityView> label="角色档案" value={entityView} onPick={setEntityView}
+                items={[
+                  ["rack", "职能装配", mountedFunctions.length],
+                  ["contract", dirtyContract ? "人格契约 · 未保存" : "人格契约"],
+                  ["memory", "会话与经验", readingExtras ? undefined : botSessions.length + botMemories.length],
+                ]}/>
+              <div className="sf-crew-pane" role="tabpanel" key={entityView}>
+                {entityView === "rack" && (
+                  <>
+                    <div className="sf-crew-row sf-crew-apart">
+                      <h3>已装配 <span className="sf-crew-meta">{mountedFunctions.length} / {functions.length}</span></h3>
+                      <span className="sf-crew-meta">变更将同步到 DSH 技能目录</span>
+                    </div>
+                    {mountedFunctions.length > 0 ? mountedFunctions.map(renderSkill) :
+                      <Blank>从下方职能库选择要挂载的职能。</Blank>}
+                    <div className="sf-crew-row sf-crew-apart sf-crew-library">
+                      <h3>职能库 <span className="sf-crew-meta">{filteredCatalog.length} / {functions.length}</span></h3>
+                      <div className="sf-crew-row">
+                        <SearchBar query={fnQuery} onChange={setFnQuery} label="搜索名称或职责"/>
+                        <div className="sf-chip-bar" role="group" aria-label="职能状态">
                           {FN_FILTER_CHIPS.map((chip) => (
-                            <button
-                              key={chip.value}
-                              type="button"
-                              className="sf-chip"
-                              data-active={fnStatusFilter === chip.value}
-                              onClick={() => setFnStatusFilter(chip.value)}
-                            >
-                              {chip.label}
-                            </button>
+                            <button key={chip.value} className="sf-chip" type="button"
+                              aria-pressed={fnStatusFilter === chip.value} data-active={fnStatusFilter === chip.value}
+                              onClick={() => setFnStatusFilter(chip.value)}>{chip.label}</button>
                           ))}
                         </div>
                       </div>
-
-                      <div style={{ display: "flex", flexDirection: "column" }}>
-                        {filteredCatalog.length === 0 ? (
-                          <DeckEmpty text="没有符合筛选条件的职能。换个关键词或把筛选切回「全部」。" />
-                        ) : (
-                          filteredCatalog.map((fn) => {
-                            const mounted = mountedSet.has(fn.functionId);
-                            const meta = resolveFnStatus(fn.status);
-                            return (
-                              <div
-                                key={fn.functionId}
-                                style={{
-                                  display: "flex",
-                                  alignItems: "center",
-                                  gap: 8,
-                                  padding: "6px 2px",
-                                  borderBottom: "1px solid var(--sf-hairline)",
-                                  minWidth: 0,
-                                }}
-                              >
-                                <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, flex: 1 }}>
-                                  <strong
-                                    style={{
-                                      fontSize: 16,
-                                      fontWeight: 600,
-                                      minWidth: 0,
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
-                                    }}
-                                    title={fn.name}
-                                  >
-                                    {fn.name}
-                                  </strong>
-                                  <Badge tone="neutral">{fn.level}</Badge>
-                                  <Badge tone={meta.tone}>{meta.label}</Badge>
-                                  {fn.unmountCount > 0 && (
-                                    <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-warn)" }}>
-                                      曾卸载 {fn.unmountCount} 次
-                                    </span>
-                                  )}
-                                </div>
-                                <button
-                                  type="button"
-                                  className={`sf-btn sf-btn-sm ${mounted ? "" : "sf-btn-primary"}`}
-                                  onClick={() => void handleToggleMount(fn.functionId, mounted)}
-                                >
-                                  {mounted ? "卸载" : "挂载"}
-                                </button>
-                              </div>
-                            );
-                          })
-                        )}
-                      </div>
-                    </>
-                  )}
-
-                  {/* ── Sub-view · 人格契约 DNA ───────────────────────────── */}
-                  {entityView === "contract" && (
-                    <>
-                      {selectedBot.avoidFrozen && (
-                        <div className="sf-alert-strip" data-tone="warn" role="status">
-                          <strong style={{ fontSize: 16 }}>Avoid 段已进入封印态</strong>
-                          <span style={{ fontSize: 16, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
-                            红线已于 {formatIso(selectedBot.avoidFrozenAt, "minute")} 由{" "}
-                            {selectedBot.avoidFrozenBy ? labelSubject("human", selectedBot.avoidFrozenBy) : "人类所有者"}{" "}
-                            永久冻结，不可在此改写，也不会随本次保存回传。
-                          </span>
-                        </div>
-                      )}
-
-                      <div style={STACK}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-zone-accent)" }}>
-                            01
-                          </span>
-                          <span style={FIELD_LABEL}>WHEN · 何时由该 BOT 出场</span>
-                          <span style={HAIRLINE_GROW} />
-                        </div>
-                        <textarea
-                          className="sf-textarea"
-                          rows={4}
-                          value={whenDraft}
-                          onChange={(e) => setWhenDraft(e.target.value)}
-                          disabled={savingVersion}
-                          placeholder="例：当任务涉及项目里程碑拆解、跨工作线协调或需要对外统一口径时，由本 BOT 出面承接。"
-                        />
-                        <span style={FIELD_HINT}>触发条件越具体，派工试算时的匹配分越准。</span>
-                      </div>
-
-                      <div style={STACK}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-zone-accent)" }}>
-                            02
-                          </span>
-                          <span style={FIELD_LABEL}>EXPECTED · 预期交付与工作标准</span>
-                          <span style={HAIRLINE_GROW} />
-                        </div>
-                        <textarea
-                          className="sf-textarea"
-                          rows={4}
-                          value={expectedDraft}
-                          onChange={(e) => setExpectedDraft(e.target.value)}
-                          disabled={savingVersion}
-                          placeholder="例：交付必须包含可核验的验收口径与风险清单；先给方案骨架，再逐条推进，不以「已完成」替代证据。"
-                        />
-                        <span style={FIELD_HINT}>这段文字会同时进入该 BOT 的人格提示词与派工交接说明。</span>
-                      </div>
-
-                      <div style={STACK}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-danger)" }}>
-                            03
-                          </span>
-                          <span style={{ ...FIELD_LABEL, color: selectedBot.avoidFrozen ? "var(--sf-warn)" : "var(--sf-ink-3)" }}>
-                            AVOID · 硬拒绝红线{selectedBot.avoidFrozen ? "（封印锁定）" : ""}
-                          </span>
-                          <span style={HAIRLINE_GROW} />
-                        </div>
-                        <textarea
-                          className="sf-textarea"
-                          rows={4}
-                          value={avoidDraft}
-                          onChange={(e) => setAvoidDraft(e.target.value)}
-                          disabled={selectedBot.avoidFrozen || savingVersion}
-                          placeholder="例：绝不越界承接未授权的对外发布；绝不在缺少人工签字时变更职能验收标准。"
-                        />
-                        <span style={FIELD_HINT}>
-                          {selectedBot.avoidFrozen
-                            ? "封印后本条不可编辑，保存请求也会严格省略 avoidText 字段。"
-                            : "冻结是单向的不可逆动作：请在冻结前确认红线已经写全。"}
-                        </span>
-                      </div>
-
-                      <div
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                          flexWrap: "wrap",
-                          paddingTop: 8,
-                          borderTop: "1px solid var(--sf-hairline)",
-                        }}
-                      >
-                        <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                          保存将生成新的人格契约版本（当前 v{selectedBot.activeVersion}），历史版本只读保留。
-                        </span>
-                        <button
-                          type="button"
-                          className="sf-btn sf-btn-sm sf-btn-primary"
-                          disabled={savingVersion}
-                          onClick={() => void handleSaveBotVersion()}
-                        >
-                          {savingVersion ? "保存中…" : "保存新版本"}
-                        </button>
-                      </div>
-                    </>
-                  )}
-
-                  {/* ── Sub-view · 会话与共享经验 ─────────────────────────── */}
-                  {entityView === "memory" && (
-                    <>
-                      {botExtrasError && (
-                        <ErrorBanner
-                          code={botExtrasError.code}
-                          message={botExtrasError.message}
-                          onRetry={() => void loadBotExtras(selectedBot.botId)}
-                        />
-                      )}
-
-                      <div className="sf-deck-grid--equal" style={{ flex: "none", gap: 0 }}>
-                        {/* Left · Session ledger */}
-                        <div className="sf-deck-col" style={{ gap: 6, paddingRight: 11 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            <span style={SECTION_TITLE}>关联会话台账 · {botSessions.length}</span>
-                            <span style={HAIRLINE_GROW} />
-                            <button
-                              type="button"
-                              className="sf-btn sf-btn-sm sf-btn-ghost"
-                              disabled={botExtrasLoading}
-                              onClick={() => void loadBotExtras(selectedBot.botId)}
-                            >
-                              {botExtrasLoading ? "刷新中…" : "刷新"}
-                            </button>
-                          </div>
-
-                          {botExtrasLoading && botSessions.length === 0 ? (
-                            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>正在加载会话台账…</span>
-                          ) : botSessions.length === 0 ? (
-                            <DeckEmpty
-                              text={`该 BOT 暂无登记在册的会话。在 DSH 打开会话并绑定到「${selectedBot.name}」后会自动出现在这里。`}
-                            />
-                          ) : (
-                            botSessions.map((sess) => {
-                              const meta = resolveSessionStatus(sess.status);
-                              return (
-                                <div
-                                  key={sess.sessionUid}
-                                  style={{
-                                    display: "flex",
-                                    flexDirection: "column",
-                                    gap: 3,
-                                    padding: "7px 9px",
-                                    borderRadius: "var(--sf-r-ctrl)",
-                                    background: "var(--sf-surface-subtle)",
-                                    border: "1px solid var(--sf-hairline)",
-                                    minWidth: 0,
-                                  }}
-                                >
-                                  <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                                    <StatusDot tone={meta.tone} />
-                                    <strong
-                                      style={{
-                                        fontSize: 16,
-                                        fontWeight: 600,
-                                        minWidth: 0,
-                                        overflow: "hidden",
-                                        textOverflow: "ellipsis",
-                                        whiteSpace: "nowrap",
-                                      }}
-                                      title={sess.title ?? sess.sessionId}
-                                    >
-                                      {sess.title?.trim() || `会话 ${sess.sessionId.slice(0, 12)}`}
-                                    </strong>
-                                    <Badge tone={meta.tone}>{meta.label}</Badge>
-                                    <Badge tone={sess.projectKey ? "accent" : "neutral"}>
-                                      {sess.projectKey ? `项目 · ${sess.projectKey}` : "未归属项目"}
-                                    </Badge>
-                                  </div>
-                                  <span
-                                    className="sf-mono"
-                                    style={{
-                                      fontSize: 16,
-                                      color: "var(--sf-ink-3)",
-                                      overflow: "hidden",
-                                      textOverflow: "ellipsis",
-                                      whiteSpace: "nowrap",
-                                    }}
-                                    title={sess.cwd ?? undefined}
-                                  >
-                                    {sess.cwd ? `cwd · ${sess.cwd}` : "cwd · 未记录"}
-                                  </span>
-                                  <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                                    最后活跃 {formatIso(sess.lastSeenAt ?? sess.openedAt, "short")}
-                                  </span>
-                                </div>
-                              );
-                            })
-                          )}
-                        </div>
-
-                        {/* Right · Shared memories */}
-                        <div className="sf-deck-col" style={{ gap: 6, paddingLeft: 11 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                            <span style={SECTION_TITLE}>共享经验 · {botMemories.length}</span>
-                            <span style={HAIRLINE_GROW} />
-                            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>追加式写入，无需抢锁</span>
-                          </div>
-
-                          {botExtrasLoading && botMemories.length === 0 ? (
-                            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>正在加载共享经验…</span>
-                          ) : botMemories.length === 0 ? (
-                            <DeckEmpty
-                              text={`该 BOT 暂未沉淀共享经验。任一属于「${selectedBot.name}」的会话写入记忆后会自动汇总于此，并对同 BOT 的其他会话可见。`}
-                            />
-                          ) : (
-                            botMemories.map((mem) => {
-                              const kindLabel = MEMORY_KIND_ZH[mem.kind] ?? mem.kind;
-                              const excerpt = clip(mem.body, 150);
-                              const originLabel = resolveMemoryOriginLabel(mem, sessionsLookupMap, selectedBot.name);
-                              return (
-                                <div
-                                  key={mem.entryId}
-                                  style={{
-                                    display: "flex",
-                                    flexDirection: "column",
-                                    gap: 4,
-                                    padding: "7px 9px",
-                                    borderRadius: "var(--sf-r-ctrl)",
-                                    background: "var(--sf-surface-subtle)",
-                                    border: "1px solid var(--sf-hairline)",
-                                    minWidth: 0,
-                                  }}
-                                >
-                                  <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                                    <Badge tone="accent">{kindLabel}</Badge>
-                                    <strong
-                                      style={{
-                                        fontSize: 16,
-                                        fontWeight: 600,
-                                        minWidth: 0,
-                                        overflow: "hidden",
-                                        textOverflow: "ellipsis",
-                                        whiteSpace: "nowrap",
-                                      }}
-                                      title={mem.title}
-                                    >
-                                      {mem.title}
-                                    </strong>
-                                    {!mem.aiVisible && <Badge tone="warn">仅人类可见</Badge>}
-                                  </div>
-                                  <div style={{ fontSize: 16, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
-                                    {excerpt || "（无正文摘要）"}
-                                  </div>
-                                  <div
-                                    style={{
-                                      display: "flex",
-                                      alignItems: "center",
-                                      gap: 6,
-                                      flexWrap: "wrap",
-                                      fontSize: 16,
-                                      color: "var(--sf-ink-3)",
-                                    }}
-                                  >
-                                    <span style={{ minWidth: 0 }}>{originLabel}</span>
-                                    <span className="sf-mono">召回 {mem.accessCount} 次</span>
-                                    <button
-                                      type="button"
-                                      className="sf-btn sf-btn-sm sf-btn-ghost"
-                                      style={{ marginLeft: "auto", padding: "1px 7px", fontSize: 16 }}
-                                      disabled={!onInspectProvenance}
-                                      title="查看该条经验的两跳血缘出处"
-                                      onClick={() => onInspectProvenance?.("memory", mem.entryId)}
-                                    >
-                                      两跳溯源
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })
-                          )}
-                        </div>
-                      </div>
-                    </>
-                  )}
-                </div>
-              </>
-            )}
-          </div>
-        </section>
-      )}
-
-      {/* ═══ Workstation 2 · 职能工坊与修订 ═════════════════════════════════ */}
-      {workbench === "workshop" && (
-        <section className="sf-glass sf-optic-stage sf-deck-grid sf-deck-grid--narrow">
-          {/* Left · Function shelf */}
-          <aside className="sf-deck-col">
-            <div className="sf-tech-head">
-              <span className="sf-tech-code">{"// FUNCTION.SHELF"}</span>
-              <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                上线 {fnShelfGroups.published.length} <span style={{ opacity: 0.45 }}>/</span> 共 {functions.length}
-              </span>
-            </div>
-            <div style={{ padding: "8px 10px", borderBottom: "1px solid var(--sf-hairline)", flexShrink: 0 }}>
-              <input
-                className="sf-input"
-                style={{ width: "100%", ...COMPACT_INPUT }}
-                placeholder="搜索职能名称或职责…"
-                value={fnShelfQuery}
-                onChange={(e) => setFnShelfQuery(e.target.value)}
-              />
-            </div>
-            <div className="sf-deck-scroll sf-pane-scroll" style={{ padding: "6px 6px 10px" }}>
-              {loading && functions.length === 0 ? (
-                <div style={{ padding: "8px 7px", fontSize: 16, color: "var(--sf-ink-3)" }}>
-                  正在加载职能名录…
-                </div>
-              ) : functions.length === 0 ? (
-                <div style={{ padding: "8px 4px" }}>
-                  <DeckEmpty text="尚无职能条目。可点击右上角「导入技能包」把现成方法论直接解析为可挂载职能。" />
-                </div>
-              ) : (
-                (
-                  [
-                    { key: "published", label: "已发布", items: fnShelfGroups.published },
-                    { key: "review", label: "审阅中", items: fnShelfGroups.review },
-                    { key: "other", label: "草稿与其他", items: fnShelfGroups.other },
-                  ] as const
-                ).map((group) => (
-                  <div key={group.key} style={{ display: "flex", flexDirection: "column", gap: 1, marginBottom: 7 }}>
-                    <div
-                      className="sf-mono"
-                      style={{
-                        fontSize: 16,
-                        fontWeight: 700,
-                        letterSpacing: "0.05em",
-                        color: "var(--sf-ink-3)",
-                        padding: "3px 7px",
-                      }}
-                    >
-                      {group.label} ({group.items.length})
                     </div>
-                    {group.items.length === 0 ? (
-                      <span style={{ fontSize: 16, color: "var(--sf-ink-3)", padding: "2px 7px" }}>
-                        （暂无条目）
-                      </span>
-                    ) : (
-                      group.items.map((fn) => {
-                        const active = fn.functionId === selectedFnId;
-                        const meta = resolveFnStatus(fn.status);
-                        return (
-                          <button
-                            key={fn.functionId}
-                            type="button"
-                            className="sf-list-item"
-                            data-active={active}
-                            aria-current={active}
-                            onClick={() => setSelectedFnId(fn.functionId)}
-                            style={{ padding: "6px 8px" }}
-                          >
-                            <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
-                              <strong
-                                style={{
-                                  fontSize: 16,
-                                  fontWeight: active ? 650 : 550,
-                                  minWidth: 0,
-                                  overflow: "hidden",
-                                  textOverflow: "ellipsis",
-                                  whiteSpace: "nowrap",
-                                }}
-                                title={fn.name}
-                              >
-                                {fn.name}
-                              </strong>
-                              <Badge tone="neutral">{fn.level}</Badge>
-                              {fn.failureStreak > 0 && <StatusDot tone="danger" />}
-                            </div>
-                            <div
-                              className="sf-mono"
-                              style={{
-                                display: "flex",
-                                alignItems: "center",
-                                gap: 6,
-                                fontSize: 16,
-                                color: "var(--sf-ink-3)",
-                              }}
-                            >
-                              <span>v{fn.revision}</span>
-                              <span style={{ opacity: 0.5 }}>·</span>
-                              <span>{meta.label}</span>
-                              {fn.mountedBotCount > 0 && (
-                                <span style={{ marginLeft: "auto" }}>挂 {fn.mountedBotCount}</span>
-                              )}
-                            </div>
-                          </button>
-                        );
-                      })
-                    )}
-                  </div>
-                ))
-              )}
-            </div>
-          </aside>
-
-          {/* Right · Function detail & revision workshop */}
-          <div className="sf-deck-col">
-            {!fnDetail ? (
-              <div style={{ padding: "16px 14px" }}>
-                <DeckEmpty text="左侧选择一项职能，即可在此查看覆盖边界、进入修订工坊、检视执行步骤与黄金/反面用例。" />
-              </div>
-            ) : (
-              <>
-                <div className="sf-tech-head" style={{ flexWrap: "wrap", rowGap: 6 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
-                    <strong style={{ fontSize: 16, fontWeight: 700 }}>{fnDetail.name}</strong>
-                    <Badge tone={FUNCTION_STATUS_META[fnDetail.status]?.tone ?? "neutral"}>
-                      {FUNCTION_STATUS_META[fnDetail.status]?.label ?? fnDetail.status}
-                    </Badge>
-                    <Badge tone="neutral">成熟度 {fnDetail.level}</Badge>
-                    <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                      v{fnDetail.revision}
-                    </span>
-                    {fnDetail.failureStreak > 0 && (
-                      <Badge tone="danger">连败 {fnDetail.failureStreak}</Badge>
-                    )}
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                    {fnDetail.status !== "published" && (
-                      <button
-                        type="button"
-                        className="sf-btn sf-btn-sm sf-btn-primary"
-                        onClick={() => void handleFnStatus("published")}
-                      >
-                        {fnDetail.status === "blocked" ? "解除熔断并上线" : "发布上线"}
-                      </button>
-                    )}
-                    {fnDetail.status === "published" && (
-                      <button
-                        type="button"
-                        className="sf-btn sf-btn-sm"
-                        onClick={() => void handleFnStatus("review")}
-                      >
-                        退回审阅
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="sf-btn sf-btn-sm"
-                      onClick={() => void handleExportPackage()}
-                    >
-                      导出技能包
-                    </button>
-                  </div>
-                </div>
-
-                <div
-                  className="sf-deck-scroll sf-pane-scroll"
-                  style={{ padding: "10px 12px", display: "flex", flexDirection: "column", gap: 10 }}
-                >
-                  {selectedFnBrief && (
-                    <div
-                      className="sf-mono"
-                      style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: 16, color: "var(--sf-ink-3)" }}
-                    >
-                      <span>曾挂 {selectedFnBrief.totalMountedEver} 只 BOT（当前 {selectedFnBrief.mountedBotCount}）</span>
-                      <span>实战 {selectedFnBrief.executionCount} 次</span>
-                      {selectedFnBrief.executionCount > 0 && (
-                        <span style={{ color: "var(--sf-ok)" }}>
-                          成功率 {Math.round((selectedFnBrief.successCount / selectedFnBrief.executionCount) * 100)}%
-                        </span>
-                      )}
-                      <span style={{ color: selectedFnBrief.unmountCount > 0 ? "var(--sf-warn)" : undefined }}>
-                        主动卸载 {selectedFnBrief.unmountCount} 次
-                      </span>
-                    </div>
-                  )}
-
-                  <p style={{ margin: 0, fontSize: 16, lineHeight: 1.6, color: "var(--sf-ink-2)" }}>
-                    {fnDetail.summary}
-                  </p>
-
-                  {fnDetail.blockedReason && (
-                    <div className="sf-alert-strip" data-tone="danger" role="alert">
-                      <strong style={{ fontSize: 16 }}>连续失败自动熔断</strong>
-                      <span style={{ fontSize: 16, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
-                        {fnDetail.blockedReason}
-                      </span>
-                    </div>
-                  )}
-
-                  {/* Flush section 1 · Coverage boundary projection */}
-                  <div className="sf-well" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 7 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                      <span style={SECTION_TITLE}>覆盖边界</span>
-                      <span style={HAIRLINE_GROW} />
-                      <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                        投影目标：{selectedBot ? selectedBot.name : "未选择 BOT"}
-                      </span>
-                    </div>
-
-                    <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                      <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>覆盖</span>
-                      {fnDetail.covers.length === 0 ? (
-                        <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>尚未声明覆盖范围</span>
+                    {!functions.length ? <Blank>导入技能包后，可在这里为角色装配职能。</Blank> :
+                      !filteredCatalog.length ? (
+                        <Blank>没有符合条件的职能。<button className="sf-btn sf-btn-ghost sf-btn-sm" type="button"
+                          onClick={() => { setFnQuery(""); setFnStatusFilter("all"); }}>清除筛选</button></Blank>
                       ) : (
-                        fnDetail.covers.map((c) => (
-                          <Badge key={c} tone="ok">
-                            {c}
-                          </Badge>
-                        ))
+                        <div className="sf-crew-catalog">
+                          {filteredCatalog.map(renderSkill)}
+                        </div>
                       )}
-                    </div>
+                  </>
+                )}
 
-                    <div style={{ display: "flex", alignItems: "center", gap: 5, marginTop: 2 }}>
-                      <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-danger)" }}>
-                        明确不管
-                      </span>
-                      <span style={HAIRLINE_GROW} />
-                      <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                        点击右侧可将该边界写入当前 BOT 的硬线
-                      </span>
+                {entityView === "contract" && (
+                  <>
+                    <div className="sf-crew-row sf-crew-apart">
+                      <h3>工作约定 <span className="sf-crew-meta">v{selectedBot.activeVersion}</span></h3>
+                      <span className="sf-crew-meta">保存后生成新版本，保留历史记录</span>
                     </div>
-
-                    {fnDetail.doesNotCover.length === 0 ? (
-                      <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                        尚未声明排除范围。建议为每项职能补齐「明确不管」，这是派工防越界的第一道护栏。
-                      </span>
-                    ) : (
-                      <div style={{ display: "flex", flexDirection: "column" }}>
-                        {fnDetail.doesNotCover.map((c) => (
-                          <div
-                            key={c}
-                            style={{
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 8,
-                              padding: "3px 0",
-                              borderBottom: "1px solid var(--sf-hairline)",
-                              minWidth: 0,
-                            }}
-                          >
-                            <span
-                              style={{
-                                fontSize: 16,
-                                color: "var(--sf-ink-2)",
-                                minWidth: 0,
-                                overflow: "hidden",
-                                textOverflow: "ellipsis",
-                                whiteSpace: "nowrap",
-                              }}
-                              title={c}
-                            >
-                              {c}
-                            </span>
-                            <button
-                              type="button"
-                              className="sf-btn sf-btn-sm"
-                              disabled={!selectedBot}
-                              title={
-                                !selectedBot
-                                  ? "请先选择一只 BOT"
-                                  : selectedBot.avoidFrozen
-                                    ? "该 BOT 红线已永久冻结，追加会被前置拦截"
-                                    : `写入「${selectedBot.name}」的硬拒绝红线`
-                              }
-                              onClick={() => void handleProjectBoundaryToBot(c)}
-                            >
-                              转为当前 BOT 硬红线
-                            </button>
-                          </div>
-                        ))}
+                    <label className="sf-crew-field">
+                      <span><b>01</b>适用场景</span>
+                      <textarea className="sf-textarea" rows={3} value={whenDraft} disabled={savingVersion}
+                        onChange={(e) => updateContract("when", e.target.value)} placeholder="哪些任务需要这个角色参与？"/>
+                      <small>写明触发条件，便于派工试算时匹配。</small>
+                    </label>
+                    <label className="sf-crew-field">
+                      <span><b>02</b>预期交付与标准</span>
+                      <textarea className="sf-textarea" rows={4} value={expectedDraft} disabled={savingVersion}
+                        onChange={(e) => updateContract("expected", e.target.value)} placeholder="例如，交付方案时一并提供验收标准和风险清单。"/>
+                      <small>将用于角色提示词和派工交接说明。</small>
+                    </label>
+                    <label className="sf-crew-field">
+                      <span><b>03</b>硬拒绝红线</span>
+                      <textarea className="sf-textarea" rows={4} value={avoidDraft}
+                        readOnly={selectedBot.avoidFrozen} disabled={savingVersion}
+                        onChange={(e) => updateContract("avoid", e.target.value)} placeholder="哪些事禁止这个角色承接？"/>
+                      {selectedBot.avoidFrozen && <small>已于 {formatIso(selectedBot.avoidFrozenAt, "minute")} 由
+                        {selectedBot.avoidFrozenBy ? labelSubject("human", selectedBot.avoidFrozenBy) : "所有者"}
+                        永久冻结。保存时将跳过此项。</small>}
+                    </label>
+                    <div className="sf-crew-row sf-crew-apart">
+                      <span className="sf-crew-meta">{dirtyContract ? "有未保存的改动" : "正在查看当前版本"}</span>
+                      <button type="button" className="sf-btn sf-btn-primary" onClick={() => void handleSaveBotVersion()}
+                        disabled={savingVersion || freezing}>{savingVersion ? "保存中…" : "保存新版本"}</button>
+                    </div>
+                    {!selectedBot.avoidFrozen && (
+                      <div className="sf-crew-warning sf-crew-row sf-crew-apart">
+                        <span>{dirtyContract ? "请先保存改动，再冻结红线。" : "冻结后，该角色的红线将永久无法更改。"}</span>
+                        <SfConfirmAction key={contractKey + dirtyContract} busy={freezing}
+                          disabled={Boolean(dirtyContract) || savingVersion} label="永久冻结红线"
+                          confirmLabel="确认永久冻结" busyLabel="冻结中…" onConfirm={handleFreezeAvoid}/>
                       </div>
                     )}
-                  </div>
+                  </>
+                )}
 
-                  {/* Flush section 2 · Embedded revision workshop */}
+                {entityView === "memory" && (
+                  <>
+                    {botExtrasError && <ErrorBanner code={botExtrasError.code} message={botExtrasError.message}
+                      onRetry={() => void loadBotExtras(selectedBotId)}/>}
+                    <div className="sf-crew-row sf-crew-apart">
+                      <span className="sf-crew-meta">同一角色的会话可追加共享经验，无需持有写权。</span>
+                      <button className="sf-btn sf-btn-sm" type="button" disabled={readingExtras}
+                        onClick={() => void loadBotExtras(selectedBotId)}>{readingExtras ? "刷新中…" : "刷新记录"}</button>
+                    </div>
+                    {readingExtras ? <Blank busy>正在读取会话与共享经验…</Blank> :
+                      <div className="sf-crew-columns">
+                        <section>
+                          <h3>关联会话 <span className="sf-crew-meta">{botSessions.length}</span></h3>
+                          {!botSessions.length && <Blank>在 DSH 中为会话绑定「{selectedBot.name}」后即可查看。</Blank>}
+                          {botSessions.map((s) => {
+                            const meta = resolveSessionStatus(s.status);
+                            return (
+                              <article key={s.sessionUid} className="sf-crew-log">
+                                <div className="sf-crew-row"><StatusDot tone={meta.tone}/>
+                                  <strong>{s.title?.trim() || "会话 " + s.sessionId.slice(0, 12)}</strong>
+                                  <Badge tone={meta.tone}>{meta.label}</Badge>
+                                </div>
+                                <div className="sf-crew-meta">{s.projectKey || "未归属项目"} · {s.cwd || "工作目录未记录"}</div>
+                                <div className="sf-crew-row sf-crew-apart">
+                                  <span className="sf-crew-meta">最后活跃 {formatIso(s.lastSeenAt ?? s.openedAt, "short")}</span>
+                                  {props.openSession && <button type="button" className="sf-btn sf-btn-sm"
+                                    onClick={() => props.openSession?.(s.sessionId)}>打开会话</button>}
+                                </div>
+                              </article>
+                            );
+                          })}
+                        </section>
+                        <section>
+                          <h3>共享经验 <span className="sf-crew-meta">{botMemories.length} · 最近 50 条</span></h3>
+                          {!botMemories.length && <Blank>「{selectedBot.name}」的会话还没有写入共享经验。</Blank>}
+                          {botMemories.map((mem) => (
+                            <article key={mem.entryId} className="sf-crew-log">
+                              <div className="sf-crew-row">
+                                <Badge tone="accent">{MEMORY_KIND_ZH[mem.kind] ?? mem.kind}</Badge>
+                                <strong>{mem.title}</strong>{!mem.aiVisible && <Badge tone="warn">仅人类可见</Badge>}
+                              </div>
+                              <p>{clip(mem.body, 150) || "暂无正文"}</p>
+                              <span className="sf-crew-meta">{resolveMemoryOriginLabel(mem, sessionsLookupMap, selectedBot.name)}</span>
+                              <div className="sf-crew-row sf-crew-apart">
+                                <span className="sf-crew-meta">召回 {mem.accessCount} 次</span>
+                                <button className="sf-btn sf-btn-sm" type="button" disabled={!onInspectProvenance}
+                                  onClick={() => onInspectProvenance?.("memory", mem.entryId)}>两跳溯源</button>
+                              </div>
+                            </article>
+                          ))}
+                        </section>
+                      </div>}
+                  </>
+                )}
+              </div>
+            </>
+          )}
+        </section>
+      </section>
+      <section className="sf-crew-grid" hidden={showRoster}>
+        <aside className="sf-crew-rail" aria-label="职能名录">
+          <SearchBar query={fnShelfQuery} onChange={setFnShelfQuery} label="搜索职能或职责"/>
+          <div className="sf-crew-list">
+            {loading && !functions.length ? <Blank busy>正在读取职能…</Blank> :
+              !functions.length ? <Blank>尚未导入职能</Blank> :
+              !Object.values(fnShelfGroups).some((list) => list.length) ? <Blank>没有匹配的职能</Blank> :
+              ([
+                ["已发布", fnShelfGroups.published],
+                ["审阅中", fnShelfGroups.review],
+                ["草稿及其他", fnShelfGroups.other],
+              ] as const).map(([group, fns]) => fns.length > 0 && (
+                <div key={group} className="sf-crew-group">
+                  <h4>{group} · {fns.length}</h4>
+                  {fns.map((fn) => (
+                    <SkillRow fn={fn} selected={fn.functionId === selectedFnId} key={fn.functionId}
+                      onPick={() => { setSelectedFnId(fn.functionId); revealSelection(); }}/>
+                  ))}
+                </div>
+              ))}
+          </div>
+        </aside>
+        <section className="sf-crew-dossier">
+          {!viewDetail ? (
+            loading || (selectedFnId && !error) ? <Blank busy>正在读取职能档案…</Blank> :
+              selectedFnId ? <Blank>职能读取失败。<button className="sf-btn sf-btn-sm" type="button"
+                onClick={() => void loadFnDetail(selectedFnId)}>重试</button></Blank> :
+                <Blank>导入 SuperFish 职能包或 DSH 的 SKILL.md，即可开始修订。<br/>
+                  <button type="button" className="sf-btn sf-btn-primary" onClick={() => openDialog("import")}>导入技能包</button>
+                </Blank>
+          ) : (
+            <>
+              <SkillHeader key={selectedFnId} fn={viewDetail} brief={selectedFnBrief}
+                onStatus={handleFnStatus} onExport={() => void handleExportPackage()}/>
+              <CrewTabs<typeof fnView> value={fnView} onPick={setFnView} label="职能档案"
+                items={[
+                  ["scope", "职责边界"],
+                  ["steps", "执行步骤", viewDetail.steps.length],
+                  ["cases", "校准用例", viewDetail.cases.length],
+                  ["revision", "版本修订", viewDetail.revisions?.length],
+                ]}/>
+              <div className="sf-crew-pane" role="tabpanel">
+                {fnView === "scope" && (
+                  <>
+                    <h3>适用范围</h3>
+                    {!viewDetail.covers.length ? <span className="sf-crew-meta">尚未声明覆盖范围</span> :
+                      <ul className="sf-crew-covers">{viewDetail.covers.map((c, i) => <li key={i}>{c}</li>)}</ul>}
+                    <div className="sf-crew-row sf-crew-apart">
+                      <h3>不承接的工作</h3>
+                      {selectedBot && (
+                        <div className="sf-crew-row">
+                          <span className="sf-crew-meta">写入目标</span>
+                          <SfSelect ariaLabel="选择红线写入目标" value={selectedBotId} onChange={setSelectedBotId}
+                            options={bots.map((bot) => ({ value: bot.botId, label: bot.name }))}
+                            style={{ width: "min(200px, 100%)" }}/>
+                        </div>
+                      )}
+                    </div>
+                    {!viewDetail.doesNotCover.length ? <span className="sf-crew-meta">尚未声明排除范围</span> :
+                      <>
+                        {selectedBot?.avoidFrozen && <div className="sf-crew-warning">此角色的红线已永久冻结，无法追加。</div>}
+                        {dirtyContract && <div className="sf-crew-warning">请先在角色名录保存当前角色的人格契约。</div>}
+                        {viewDetail.doesNotCover.map((c, i) => {
+                          const included = Boolean(selectedBot?.currentVersion?.avoidText.includes(c));
+                          return (
+                            <div key={i} className="sf-crew-row sf-crew-apart sf-crew-boundary">
+                              <span>{c}</span>
+                              <SfConfirmAction key={selectedBotId + selectedFnId + c + dirtyContract}
+                                disabled={!selectedBot || selectedBot.avoidFrozen || !!dirtyContract || included}
+                                label={included ? "已写入红线" : "写入硬红线"} confirmLabel="确认追加"
+                                onConfirm={() => handleProjectBoundaryToBot(c)}/>
+                            </div>
+                          );
+                        })}
+                      </>}
+                    <div className="sf-crew-row">
+                      <h3>已装配角色</h3>
+                      {viewDetail.mountedBots.length === 0 && <span className="sf-crew-meta">暂无角色挂载</span>}
+                      {viewDetail.mountedBots.map((bot) => (
+                        <button key={bot.botId} className="sf-btn sf-btn-sm" type="button"
+                          onClick={() => { setBotQuery(""); setSelectedBotId(bot.botId); setWorkbench("entities"); setEntityView("rack"); revealSelection(); }}>
+                          {bot.name}<Mark name="arrow" size={14}/>
+                        </button>
+                      ))}
+                    </div>
+                    <details className="sf-crew-manual">
+                      <summary>查看当前职能正文</summary>
+                      <pre className="sf-pre sf-mono">{viewDetail.body || "暂无正文"}</pre>
+                    </details>
+                  </>
+                )}
+                {fnView === "steps" && (
+                  !viewDetail.steps.length ? <Blank>暂无步骤。选择「版本修订」编排执行指令与验收标准。</Blank> :
+                    viewDetail.steps.map((step) => (
+                      <article key={step.stepId} className="sf-crew-step">
+                        <span className="sf-crew-index">{String(step.ordinal).padStart(2, "0")}</span>
+                        <div>
+                          <div className="sf-crew-row">
+                            <h3>{step.title}</h3>{step.evidenceRequired && <Badge tone="accent">需留存实证</Badge>}
+                          </div>
+                          <p>{step.instruction}</p>
+                          <div className="sf-crew-accept">验收标准 · {step.acceptance || "未填写"}</div>
+                        </div>
+                      </article>
+                    ))
+                )}
+                {fnView === "cases" && (
+                  <>
+                    <div className="sf-crew-row sf-crew-apart">
+                      <h3>正例与反例</h3>
+                      <button type="button" className="sf-btn sf-btn-sm" onClick={() => setAddingCase((v) => !v)}>
+                        {addingCase ? "收起表单" : "添加用例"}
+                      </button>
+                    </div>
+                    {addingCase && (
+                      <div className="sf-crew-form">
+                        <SfSelect ariaLabel="校准用例类型" value={caseKind} options={CASE_KIND_OPTIONS} onChange={setCaseKind}/>
+                        <input className="sf-input" autoFocus aria-label="用例标题" value={caseTitle}
+                          placeholder="用例标题，例如「交付前附验收清单」" onChange={(e) => setCaseTitle(e.target.value)}
+                          onKeyDown={createEnterHandler(() => void handleAddCase(), { guard: () => !!caseTitle.trim() && !savingCase })}/>
+                        <input className="sf-input" aria-label="期望表现" value={caseExpected}
+                          placeholder="期望表现" onChange={(e) => setCaseExpected(e.target.value)}/>
+                        <input className="sf-input" aria-label="避免做法" value={caseAvoid}
+                          placeholder="避免的做法（可选）" onChange={(e) => setCaseAvoid(e.target.value)}/>
+                        <div className="sf-crew-row">
+                          <button type="button" className="sf-btn sf-btn-primary" disabled={!caseTitle.trim() || savingCase}
+                            onClick={() => void handleAddCase()}>{savingCase ? "保存中…" : "保存用例"}</button>
+                          <button type="button" className="sf-btn sf-btn-ghost" onClick={() => setAddingCase(false)}>取消</button>
+                        </div>
+                      </div>
+                    )}
+                    {!viewDetail.cases.length ? <Blank>还没有用例。您可以手动添加，也可以从进化页和对话标注中积累。</Blank> :
+                      viewDetail.cases.map((item) => (
+                        <article key={item.caseId} className="sf-crew-log">
+                          <div className="sf-crew-row">
+                            <Badge tone={item.kind === "negative" ? "danger" : "ok"}>{CASE_KIND_ZH[item.kind] ?? item.kind}</Badge>
+                            <strong>{item.title}</strong>
+                            <span className="sf-crew-meta">来自 {CASE_SOURCE_ZH[item.sourceKind] ?? item.sourceKind}</span>
+                          </div>
+                          {item.expectedBehavior && <p>期望 · {item.expectedBehavior}</p>}
+                          {item.avoidBehavior && <div className="sf-crew-danger">避免 · {item.avoidBehavior}</div>}
+                        </article>
+                      ))}
+                  </>
+                )}
+                <div hidden={fnView !== "revision"}>
                   <FunctionDraftEditor
-                    fnDetail={fnDetail}
+                    key={viewDetail.functionId}
+                    fnDetail={viewDetail}
                     allFunctions={functions}
                     onError={setError}
                     onNotice={setNotice}
                     onInspectProvenance={onInspectProvenance}
+                    drafts={revisionDrafts.current}
                     onReload={async (focusFnId) => {
-                      const targetId = focusFnId || fnDetail.functionId;
-                      setSelectedFnId(targetId);
-                      await Promise.all([loadAll(), loadFnDetail(targetId)]);
+                      const targetId = focusFnId || viewDetail.functionId;
+                      if (selectedFnRef.current === viewDetail.functionId) {
+                        setSelectedFnId(targetId);
+                        await Promise.all([loadAll(), loadFnDetail(targetId)]);
+                      } else {
+                        await loadAll();
+                      }
                       onOverviewChanged?.();
                     }}
                   />
-
-                  {/* Flush section 3a · Executable steps */}
-                  <div className="sf-well" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 6 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                      <span style={SECTION_TITLE}>标准执行步骤 · {fnDetail.steps.length}</span>
-                      <span style={HAIRLINE_GROW} />
-                      <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                        ordinal / instruction / acceptance
-                      </span>
-                    </div>
-                    {fnDetail.steps.length === 0 ? (
-                      <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                        尚未配置执行步骤。可在上方修订工坊起草新修订并逐条编排指令与验收口径。
-                      </span>
-                    ) : (
-                      fnDetail.steps.map((step) => (
-                        <div
-                          key={step.stepId}
-                          style={{
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 3,
-                            padding: "6px 0",
-                            borderTop: "1px solid var(--sf-hairline)",
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                            <Badge tone="accent">第 {step.ordinal} 步</Badge>
-                            <strong style={{ fontSize: 16, fontWeight: 600 }}>{step.title}</strong>
-                            {step.evidenceRequired && <Badge tone="neutral">需留存实证</Badge>}
-                          </div>
-                          <div style={{ fontSize: 16, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
-                            {step.instruction}
-                          </div>
-                          <div style={{ fontSize: 16, lineHeight: 1.5, color: "var(--sf-ok)" }}>
-                            验收口径：{step.acceptance || "未填写"}
-                          </div>
-                        </div>
-                      ))
-                    )}
-                  </div>
-
-                  {/* Flush section 3b · Golden & negative calibration cases */}
-                  <div className="sf-well" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 6 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                      <span style={SECTION_TITLE}>黄金与反面用例 · {fnDetail.cases.length}</span>
-                      <span style={HAIRLINE_GROW} />
-                      <button
-                        type="button"
-                        className="sf-btn sf-btn-sm"
-                        onClick={() => setAddingCase((v) => !v)}
-                      >
-                        {addingCase ? "取消" : "+ 添加用例"}
-                      </button>
-                    </div>
-
-                    {addingCase && (
-                      <div
-                        style={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 6,
-                          padding: "9px 10px",
-                          borderRadius: "var(--sf-r-ctrl)",
-                          background: "var(--sf-surface)",
-                          border: "1px solid var(--sf-accent-border)",
-                          margin: "2px 0 4px",
-                        }}
-                      >
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                          <SfSelect
-                            ariaLabel="校准用例类型"
-                            value={caseKind}
-                            options={CASE_KIND_OPTIONS}
-                            onChange={setCaseKind}
-                            style={{ minWidth: 190 }}
-                          />
-                          <input
-                            className="sf-input"
-                            style={{ flex: 1, minWidth: 170, ...COMPACT_INPUT }}
-                            placeholder="用例标题（如：交付前必附验收清单）"
-                            value={caseTitle}
-                            onChange={(e) => setCaseTitle(e.target.value)}
-                            onKeyDown={createEnterHandler(() => void handleAddCase(), {
-                              guard: () => caseTitle.trim().length > 0,
-                            })}
-                          />
-                        </div>
-                        <input
-                          className="sf-input"
-                          style={COMPACT_INPUT}
-                          placeholder="期望表现：希望它保持的做法"
-                          value={caseExpected}
-                          onChange={(e) => setCaseExpected(e.target.value)}
-                        />
-                        <input
-                          className="sf-input"
-                          style={COMPACT_INPUT}
-                          placeholder="避免做法：必须避免的情况（可选）"
-                          value={caseAvoid}
-                          onChange={(e) => setCaseAvoid(e.target.value)}
-                        />
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
-                          <button
-                            type="button"
-                            className="sf-btn sf-btn-sm sf-btn-ghost"
-                            onClick={() => setAddingCase(false)}
-                          >
-                            取消
-                          </button>
-                          <button
-                            type="button"
-                            className="sf-btn sf-btn-sm sf-btn-primary"
-                            disabled={!caseTitle.trim()}
-                            onClick={() => void handleAddCase()}
-                          >
-                            保存用例
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {fnDetail.cases.length === 0 ? (
-                      <span style={{ fontSize: 16, lineHeight: 1.55, color: "var(--sf-ink-3)" }}>
-                        尚无历史用例。全新领域会触发诚实冷启动提示；您在进化页的改后采纳、拒绝与对话标注都会自动沉淀为对照用例。
-                      </span>
-                    ) : (
-                      fnDetail.cases.map((item) => (
-                        <div
-                          key={item.caseId}
-                          style={{
-                            display: "flex",
-                            flexDirection: "column",
-                            gap: 3,
-                            padding: "6px 0",
-                            borderTop: "1px solid var(--sf-hairline)",
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                            <Badge tone={item.kind === "negative" ? "danger" : "ok"}>
-                              {CASE_KIND_ZH[item.kind] ?? item.kind}
-                            </Badge>
-                            <strong style={{ fontSize: 16, fontWeight: 600 }}>{item.title}</strong>
-                            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                              来源：{CASE_SOURCE_ZH[item.sourceKind] ?? item.sourceKind}
-                            </span>
-                          </div>
-                          {item.expectedBehavior && (
-                            <div style={{ fontSize: 16, lineHeight: 1.5, color: "var(--sf-ink-2)" }}>
-                              期望：{item.expectedBehavior}
-                            </div>
-                          )}
-                          {item.avoidBehavior && (
-                            <div style={{ fontSize: 16, lineHeight: 1.5, color: "var(--sf-danger)" }}>
-                              避免：{item.avoidBehavior}
-                            </div>
-                          )}
-                        </div>
-                      ))
-                    )}
-                  </div>
                 </div>
-              </>
-            )}
-          </div>
+              </div>
+            </>
+          )}
         </section>
-      )}
+      </section>
 
-      {/* ═══ Centered Optical Modals ════════════════════════════════════════ */}
       <SfGlassModal
         open={modal === "create"}
-        title="新建 BOT 实体"
+        title="新建 BOT 角色"
         coord="BOT.NEW"
-        subtitle="建立一只可被派工、可装配职能、可沉淀共享经验的活体身份"
+        subtitle="先为角色命名，其他约定可以在创建后补充。"
         width={640}
         onClose={closeModal}
         footer={
@@ -2035,11 +1252,14 @@ export function BotsFunctionsPage(props: {
           </>
         }
       >
-        <label style={STACK}>
+        {feedback}
+        <div className="sf-crew-row">
+          <Diver bot={{ botId: "", name: newBotName, status: "active", isFlagship: false }} size={66}/>
+          <label className="sf-crew-fill" style={STACK}>
           <span style={FIELD_LABEL}>BOT 名称</span>
           <input
             className="sf-input"
-            autoFocus
+            data-dialog-focus
             placeholder="如：研发线负责人 / 独立盲审官"
             value={newBotName}
             onChange={(e) => setNewBotName(e.target.value)}
@@ -2047,11 +1267,12 @@ export function BotsFunctionsPage(props: {
               guard: () => newBotName.trim().length > 0 && !creatingBot,
             })}
           />
-          <span style={FIELD_HINT}>名称在同一范围内唯一，创建后即可装配职能与建立会话绑定。</span>
-        </label>
-
+          <span style={FIELD_HINT}>同一范围内，角色名称需要唯一。</span>
+          </label>
+        </div>
+        <div className="sf-crew-columns">
         <label style={STACK}>
-          <span style={FIELD_LABEL}>WHEN · 何时由它出场</span>
+          <span style={FIELD_LABEL}>01 · 何时由它出场</span>
           <textarea
             className="sf-textarea"
             rows={3}
@@ -2062,7 +1283,7 @@ export function BotsFunctionsPage(props: {
         </label>
 
         <label style={STACK}>
-          <span style={FIELD_LABEL}>EXPECTED · 预期交付与工作标准</span>
+          <span style={FIELD_LABEL}>02 · 预期交付与标准</span>
           <textarea
             className="sf-textarea"
             rows={3}
@@ -2072,8 +1293,9 @@ export function BotsFunctionsPage(props: {
           />
         </label>
 
+        </div>
         <label style={STACK}>
-          <span style={FIELD_LABEL}>AVOID · 硬拒绝红线</span>
+          <span style={FIELD_LABEL}>03 · 硬拒绝红线</span>
           <textarea
             className="sf-textarea"
             rows={3}
@@ -2081,31 +1303,25 @@ export function BotsFunctionsPage(props: {
             value={newBotAvoid}
             onChange={(e) => setNewBotAvoid(e.target.value)}
           />
-          <span style={FIELD_HINT}>红线可后续在「人格契约 DNA」中补写，一经永久冻结即不可再改。</span>
+          <span style={FIELD_HINT}>红线可后续在「人格契约」中补写，一经永久冻结即不可再改。</span>
         </label>
       </SfGlassModal>
 
       <SfGlassModal
         open={modal === "writer" && selectedBot !== null}
-        title="单写者写权控制"
+        title="写权管理"
         coord="WRITER.LEASE"
         subtitle={
           selectedBot
-            ? `「${selectedBot.name}」的人格契约与职能装配由唯一会话持锁写入`
-            : "选择一个 BOT 实体"
+            ? `「${selectedBot.name}」同一时间只有一个会话能更改人格契约和职能装配。`
+            : "选择一个 BOT 角色"
         }
         width={660}
         onClose={closeModal}
         footer={
           <>
-            <button
-              type="button"
-              className="sf-btn sf-btn-sm"
-              disabled={writerBusy || !selectedBot?.activeWriter}
-              onClick={() => void handleWriterTakeover("release")}
-            >
-              强制释放当前持锁
-            </button>
+            <SfConfirmAction label="强制释放当前持锁" confirmLabel="确认强制释放" busy={writerBusy}
+              disabled={!selectedBot?.activeWriter} onConfirm={() => handleWriterTakeover("release")}/>
             <button
               type="button"
               className="sf-btn sf-btn-sm sf-btn-primary"
@@ -2114,30 +1330,25 @@ export function BotsFunctionsPage(props: {
             >
               {writerBusy ? "处理中…" : "平滑移交写权"}
             </button>
-            <button
-              type="button"
-              className="sf-btn sf-btn-sm sf-btn-danger"
-              disabled={writerBusy || !writerTargetSession.trim()}
-              onClick={() => void handleWriterTakeover("takeover")}
-            >
-              强制接管写权
-            </button>
+            <SfConfirmAction key={writerTargetSession} label="强制接管写权" confirmLabel="确认强制接管" busy={writerBusy}
+              disabled={!writerTargetSession.trim()} onConfirm={() => handleWriterTakeover("takeover")}/>
           </>
         }
       >
+        {feedback}
         <div className="sf-well" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 5 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <StatusDot tone={selectedBot?.activeWriter ? "accent" : "neutral"} />
-            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>
+            <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>
               {selectedBot?.activeWriter ? "当前持锁会话" : "当前无会话持锁"}
             </span>
           </div>
           {selectedBot?.activeWriter ? (
             <>
-              <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink)" }}>
+              <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink)" }}>
                 {writerLeaseLabel}
               </span>
-              <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+              <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
                 获锁于 {formatIso(selectedBot.activeWriter.acquiredAt, "minute")} · 租约{" "}
                 {selectedBot.activeWriter.expiresAt
                   ? `至 ${formatIso(selectedBot.activeWriter.expiresAt, "time")}`
@@ -2145,7 +1356,7 @@ export function BotsFunctionsPage(props: {
               </span>
             </>
           ) : (
-            <span style={{ fontSize: 16, lineHeight: 1.55, color: "var(--sf-ink-3)" }}>
+            <span style={{ fontSize: 13, lineHeight: 1.55, color: "var(--sf-ink-3)" }}>
               当前无人持锁。写权只保护人格 / 红线 / 职能装配等整包配置；共享经验采用追加式写入，多会话无需抢锁。
             </span>
           )}
@@ -2188,20 +1399,19 @@ export function BotsFunctionsPage(props: {
         </label>
 
         <div className="sf-well" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 3 }}>
-          <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>三种操作的区别</span>
-          <span style={{ fontSize: 16, lineHeight: 1.6, color: "var(--sf-ink-3)" }}>
-            平滑移交：把写权从原会话转交目标会话，双方均在场时最安全。
-            强制释放：解除原会话独占并标记为面板释放，适合原会话已失联时收权。
-            强制接管：无视原持锁直接改写归属，用于紧急排障，全部计入审计。
+          <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>三种操作的区别</span>
+          <span style={{ fontSize: 13, lineHeight: 1.6, color: "var(--sf-ink-3)" }}>
+            平滑移交适合两个会话都在场时交接。<br/>
+            如果原会话已失联，可以强制释放，或强制接管到指定会话。强制操作都会记入审计。
           </span>
         </div>
       </SfGlassModal>
 
       <SfGlassModal
         open={modal === "delegation"}
-        title="派工试算模拟器"
+        title="派工试算"
         coord="DELEGATION.PLAN"
-        subtitle="按当前活跃 BOT 已装配职能与适用场景试算最佳人选，只试算、不真正派发"
+        subtitle="根据已装配职能和适用场景推荐活跃角色。试算不会派发任务。"
         width={760}
         onClose={closeModal}
         footer={
@@ -2220,15 +1430,17 @@ export function BotsFunctionsPage(props: {
           </>
         }
       >
+        {feedback}
         <label style={STACK}>
           <span style={FIELD_LABEL}>任务描述</span>
           <textarea
             className="sf-textarea"
             rows={3}
-            autoFocus
+            data-dialog-focus
             placeholder="输入一个真实任务，例如：给 AI 漫剧第一集写分镜提示词并核查违禁词。Enter 试算 / Shift+Enter 换行"
             value={delegationTask}
-            onChange={(e) => setDelegationTask(e.target.value)}
+            disabled={delegationBusy}
+            onChange={(e) => { setDelegationTask(e.target.value); setDelegationPlan(null); }}
             onKeyDown={createEnterHandler(() => void handlePlanDelegation(), {
               allowShiftNewline: true,
               guard: () => delegationTask.trim().length > 0 && !delegationBusy,
@@ -2251,18 +1463,27 @@ export function BotsFunctionsPage(props: {
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-                  <StatusDot tone="ok" />
-                  <strong style={{ fontSize: 16 }}>推荐人选：{delegationPlan.recommendedBot.name}</strong>
+                  <Diver bot={bots.find((b) => b.botId === delegationPlan.recommendedBot?.botId) ?? { ...delegationPlan.recommendedBot, status: "active" }} size={50}/>
+                  <strong style={{ fontSize: 15 }}>推荐人选：{delegationPlan.recommendedBot.name}</strong>
                   {delegationPlan.recommendedBot.isFlagship && <Badge tone="accent">默认主脑</Badge>}
                   <Badge tone="accent">匹配分 {delegationPlan.recommendedBot.score}</Badge>
+                  <button type="button" className="sf-btn sf-btn-sm" onClick={() => {
+                    if (!delegationPlan.recommendedBot) return;
+                    setBotQuery("");
+                    setSelectedBotId(delegationPlan.recommendedBot.botId);
+                    setWorkbench("entities");
+                    setEntityView("rack");
+                    closeModal();
+                    revealSelection();
+                  }}>查看角色<Mark name="arrow" size={14}/></button>
                 </div>
-                <span style={{ fontSize: 16, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
+                <span style={{ fontSize: 13, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
                   命中理由：
                   {delegationPlan.recommendedBot.matchReasons.join(" · ") || "综合能力最匹配"}
                 </span>
                 {delegationPlan.mountedFunctions.length > 0 && (
                   <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                    <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>将调用已装配职能</span>
+                    <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>将调用已装配职能</span>
                     {delegationPlan.mountedFunctions.map((fn) => (
                       <Badge key={fn.functionId} tone="ok">
                         {fn.name}
@@ -2296,9 +1517,9 @@ export function BotsFunctionsPage(props: {
                         }}
                       >
                         <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
-                          <strong style={{ fontSize: 16 }}>{cand.name}</strong>
+                          <strong style={{ fontSize: 13 }}>{cand.name}</strong>
                           {isWinner && <Badge tone="ok">首选</Badge>}
-                          <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+                          <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
                             {cand.reasons.length > 0 ? cand.reasons.join(" · ") : "未命中显式关键词，按默认兜底"}
                           </span>
                         </div>
@@ -2311,12 +1532,12 @@ export function BotsFunctionsPage(props: {
 
               <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  <span style={SECTION_TITLE}>交接说明 handoffPrompt</span>
+                  <span style={SECTION_TITLE}>交接说明</span>
                   <span style={HAIRLINE_GROW} />
                   <CopyButton
                     text={delegationPlan.handoffPrompt}
                     label="复制交接说明"
-                    style={{ padding: "2px 8px", fontSize: 16 }}
+                    style={{ padding: "2px 8px", fontSize: 13 }}
                     onFallback={() => setNotice("剪贴板不可用，请手动选中交接说明复制。")}
                   />
                 </div>
@@ -2326,10 +1547,10 @@ export function BotsFunctionsPage(props: {
               </div>
             </>
           ) : (
-            <DeckEmpty text="当前没有匹配该任务的活跃 BOT。可先为 BOT 装配对应职能，或补充更具体的任务描述后重新试算。" />
+            <Blank>没有匹配的活跃角色。请为角色装配相应职能，或补充任务描述后重试。</Blank>
           )
         ) : (
-          <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+          <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
             试算结果将展示推荐 BOT、匹配分、命中理由、将调用的职能与候选评分对照。
           </span>
         )}
@@ -2339,7 +1560,7 @@ export function BotsFunctionsPage(props: {
         open={modal === "import"}
         title="导入技能包"
         coord="FUNCTION.IMPORT"
-        subtitle="支持 SuperFish 职能包与标准 DSH SKILL.md：自动解析步骤、适用范围与边界护栏"
+        subtitle="粘贴 SuperFish 职能包或 DSH 的 SKILL.md 原文。"
         width={760}
         onClose={closeModal}
         footer={
@@ -2349,7 +1570,7 @@ export function BotsFunctionsPage(props: {
                 display: "inline-flex",
                 alignItems: "center",
                 gap: 5,
-                fontSize: 16,
+                fontSize: 13,
                 color: "var(--sf-ink-2)",
                 marginRight: "auto",
               }}
@@ -2375,19 +1596,23 @@ export function BotsFunctionsPage(props: {
           </>
         }
       >
+        {feedback}
         <label style={STACK}>
-          <span style={FIELD_LABEL}>技能包原文</span>
+          <span className="sf-crew-row sf-crew-apart">
+            <span style={FIELD_LABEL}>技能包原文</span>
+            <span className="sf-crew-meta">{importRaw.length} 字符</span>
+          </span>
           <textarea
             className="sf-textarea sf-mono"
             rows={12}
-            autoFocus
-            style={{ fontSize: 16, lineHeight: 1.6 }}
+            data-dialog-focus
+            style={{ fontSize: 13, lineHeight: 1.6 }}
             placeholder={"---\nname: super-agent-pm\ndescription: 通用大型项目总控与多智能体编排\n---\n\n# 核心工作流程\n..."}
             value={importRaw}
             onChange={(e) => setImportRaw(e.target.value)}
           />
           <span style={FIELD_HINT}>
-            解析会抽取职能名称、正文、执行步骤与覆盖边界；正式上线仍需人类所有者签字确认。
+            系统会解析职能名称、正文、执行步骤和覆盖范围。勾选直接上线前，请核对原文。
           </span>
         </label>
       </SfGlassModal>
@@ -2413,10 +1638,12 @@ export function BotsFunctionsPage(props: {
           </>
         }
       >
+        {feedback}
+        <div className="sf-crew-meta">Markdown · {exportedMd.split("\n").length} 行 · {exportedMd.length} 字符</div>
         <pre className="sf-pre sf-mono" style={{ maxHeight: "56vh" }}>
           {exportedMd}
         </pre>
-        <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+        <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
           复制后可直接在另一台设备或另一个工作区通过「导入技能包」还原同一职能。
         </span>
       </SfGlassModal>

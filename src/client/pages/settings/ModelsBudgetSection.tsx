@@ -159,8 +159,8 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
   return (
     <>
       <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <strong style={{ fontSize: 18 }}>后台并发上限</strong>
-        <div style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>
+        <strong style={{ fontSize: 15 }}>后台并发上限</strong>
+        <div style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
           控制后台同时运行的分析与复盘任务上限，满额自动暂存。
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -176,7 +176,7 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
             type="number"
             min={0}
             style={{ width: 120 }}
-            value={budgetLimit}
+            aria-label="后台并发上限" value={budgetLimit}
             onChange={(e) => setBudgetLimit(e.target.value)}
           />
           <button
@@ -199,8 +199,8 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
 
       <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div>
-          <strong style={{ fontSize: 18 }}>后台决策模型路由（受控用途枚举）</strong>
-          <div style={{ fontSize: 16, color: "var(--sf-ink-3)", marginTop: 2 }}>
+          <strong style={{ fontSize: 15 }}>按任务选择模型</strong>
+          <div style={{ fontSize: 13, color: "var(--sf-ink-3)", marginTop: 2 }}>
             按供应商菜单式选择 DSH 已配置模型，为后台知识库分析、语料筛选与复盘任务指定默认路由；路由可直接编辑或删除。
           </div>
         </div>
@@ -217,7 +217,7 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
               borderRadius: 8,
               background: "var(--sf-accent-soft)",
               border: "1px solid var(--sf-accent-border)",
-              fontSize: 16,
+              fontSize: 13,
               color: "var(--sf-accent)",
             }}
           >
@@ -227,7 +227,7 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
             <button
               type="button"
               className="sf-btn"
-              style={{ fontSize: 16, padding: "2px 8px" }}
+              style={{ fontSize: 13, padding: "2px 8px" }}
               onClick={resetDeciderForm}
             >
               取消编辑
@@ -267,12 +267,12 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
             {busyKey === "decider" ? "保存中…" : isEditing ? "保存更新" : "添加路由"}
           </button>
           {props.loadingModels && !props.llmCatalog && (
-            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>模型目录加载中…</span>
+            <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>模型目录加载中…</span>
           )}
         </div>
 
         {props.deciders.length === 0 ? (
-          <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+          <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
             当前未指定自定义模型，后台复盘默认跟随 DSH 宿主当前主模型。
           </div>
         ) : (
@@ -293,7 +293,7 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
                     borderRadius: 8,
                     background: rowEditing ? "var(--sf-accent-soft)" : "var(--sf-surface-subtle)",
                     border: `1px solid ${rowEditing ? "var(--sf-accent)" : "var(--sf-border)"}`,
-                    fontSize: 16,
+                    fontSize: 13,
                   }}
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
@@ -303,7 +303,7 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
                     {disp.providerBadge && <Badge tone="accent">{disp.providerBadge}</Badge>}
                     <span style={{ fontWeight: 500 }}>{disp.label}</span>
                     {disp.subLabel && (
-                      <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+                      <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
                         ({disp.subLabel})
                       </span>
                     )}
@@ -312,7 +312,7 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
                     <button
                       type="button"
                       className="sf-btn"
-                      style={{ padding: "3px 8px", fontSize: 16 }}
+                      style={{ padding: "3px 8px", fontSize: 13 }}
                       disabled={deleting || rowEditing}
                       onClick={() => startEditDecider(d)}
                     >
@@ -329,7 +329,7 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
                         setConfirmDeleteId(next ? d.deciderId : null)
                       }
                       onConfirm={() => deleteDecider(d)}
-                      buttonStyle={{ padding: "3px 8px", fontSize: 16 }}
+                      buttonStyle={{ padding: "3px 8px", fontSize: 13 }}
                     />
                   </div>
                 </div>

@@ -1,27 +1,4 @@
-/**
- * SuperFish v2.4 `记忆与知识` — 主脑双脑认知中枢（1040×780 满屏光学工作台）.
- *
- * 单页四视角装载（`.sf-deck-shell` + 顶部 `.sf-glass.sf-deck-bar`）：
- *   - `双脑图谱`   左右半脑可调深度认知图谱（复用 `DualBrainGraphTab`）
- *   - `个人知识库` 340px 电子目录树 + 光学文档阅读台（默认首开）
- *   - `共享记忆`   310px 记忆检索队列 + 聚焦记忆全文面板
- *   - `断链与入库` 断链巡检 + 入库批次账本（二步确认整批回滚）
- *
- * 关键硬化（v2.6.0 合流后）：
- *   - 切换文档即以 `docId` 为 `key` 强制重挂阅读台，且 SWR 换键瞬间 `data` 归零，
- *     彻底消除旧版「切换文档后右栏仍残留上一篇正文」的竞态缺陷。
- *   - 进页 / 切视角**绝不自动跑磁盘对账**：对账只在人点「盘面对账」时以 `force` 触发，
- *     消灭首屏 542ms 的 `existsSync/statSync` 扫盘阻塞。
- *   - `vaultRootMissing` 严格只认 `report.issues` 里真实的 `vault_root_missing` 条目：
- *     `vaultRootPresent === false` 在新初始化的 profile 上只代表「还没建」，永不报警。
- *   - 真缺失时提供「前往重绑目录 →」直达「设置 → 存储与语料」。
- *   - 数据层走 `useSwrSuperfish` 分资源 SWR 车道 + `isActive` 保活门控，页面隐藏时零请求。
- *   - `Intl.Collator` 提到模块级、知识库过滤走 `useDeferredValue`、记忆卡片分段渲染、
- *     双脑图谱首访挂载后保活——1000+ 文档树与 156KB 图谱均不再卡手。
- *   - 缺失文档自愈、新建共享记忆、批量录入全部收敛为居中 `SfGlassModal`，不再占满半屏。
- *   - 全站零原生下拉框、零 CSS 混色函数、零对勾与叉号字形（图标统一走 `Icons.tsx`）。
- */
-import { useCallback, useDeferredValue, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useRef, useDeferredValue, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
   jsonRequestInit,
@@ -36,10 +13,8 @@ import {
 import { ChevronRightIcon, FolderIcon } from "../components/Icons.tsx";
 import {
   Badge,
-  CoordTag,
   ErrorBanner,
   NoticeBanner,
-  SfConfirmAction,
   SfGlassModal,
   StatusDot,
 } from "../components/Primitives.tsx";
@@ -49,6 +24,13 @@ import { useSwrSuperfish } from "../hooks/useSwrSuperfish.ts";
 import { MEMORY_KIND_LONG_ZH, MEMORY_KIND_ZH } from "../i18n-labels.ts";
 import { formatIso } from "../utils/format.ts";
 import { DualBrainGraphTab } from "./memory/graph/DualBrainGraphTab.tsx";
+
+import { Seascape } from "../components/Seascape.tsx";
+import { AtlasIcon, Blank, IndexList, Pending, QueryField } from "./memory/AtlasUI.tsx";
+import { DocumentReader } from "./memory/DocumentReader.tsx";
+import { MemoryReader } from "./memory/MemoryReader.tsx";
+import { VaultLedger } from "./memory/VaultLedger.tsx";
+import { atlasStyles } from "./memory/atlasStyles.ts";
 
 type CortexView = "graph" | "vault" | "memories" | "ops";
 type BatchSourceKind = "feishu" | "markdown" | "ai_ingest";
@@ -82,8 +64,6 @@ const ZH_COLLATOR = new Intl.Collator("zh-Hans-CN", { numeric: true });
 /** Stable empty fallbacks: keeps `useMemo` dependencies referentially stable. */
 const EMPTY_VAULT_DOCS: readonly VaultDocSummaryDto[] = [];
 const EMPTY_MEMORIES: readonly MemoryEntryDto[] = [];
-const EMPTY_BROKEN_LINKS: readonly VaultBrokenLinkDto[] = [];
-const EMPTY_BATCHES: readonly VaultImportBatchDto[] = [];
 /** Memory cards rendered before the explicit 「展开全部」 click. */
 const MEMORY_PAGE_SIZE = 40;
 
@@ -165,33 +145,7 @@ const BATCH_SOURCE_OPTIONS: readonly SfSelectOption<BatchSourceKind>[] = [
   { value: "ai_ingest", label: "AI 整理录入", hint: "AI 结构化产出" },
 ];
 
-const MEMORY_STATUS_ZH: Readonly<Record<string, string>> = {
-  active: "生效中",
-  superseded: "已被取代",
-  archived: "已归档",
-  draft: "草案",
-  rejected: "已拒绝",
-};
-
-const LINK_RESOLUTION_ZH: Readonly<Record<string, string>> = {
-  resolved: "已解析",
-  missing: "缺失",
-  ambiguous: "歧义",
-};
-
 const DEFAULT_INGEST_PATH = "inbox/飞书笔记.md";
-
-function formatConfidence(value: number): string {
-  if (!Number.isFinite(value)) return "—";
-  const pct = value <= 1 ? Math.round(value * 100) : Math.round(value);
-  return `${Math.max(0, Math.min(100, pct))}%`;
-}
-
-/** `targetRaw` 可能已自带 `[[ ]]`（真实解析结果），避免渲染成四重方括号。 */
-function wikilink(raw: string): string {
-  const clean = raw.trim();
-  return clean.startsWith("[[") ? clean : `[[${clean}]]`;
-}
 
 export function MemoryVaultPage(props: {
   /** Keep-alive gate: a hidden page issues zero requests. */
@@ -214,6 +168,11 @@ export function MemoryVaultPage(props: {
   } = props;
   const isActive = props.isActive !== false;
 
+  const [docLine, setDocLine] = useState<number>();
+  const [trail, setTrail] = useState<Array<{docId: string; line?: number}>>([]);
+  const [recent, setRecent] = useState(false);
+  const [focus, setFocus] = useState(false);
+  const [savingPrivacy, setSavingPrivacy] = useState(false);
   const [view, setView] = useState<CortexView>("vault");
   const [reconcile, setReconcile] = useState<StorageReconcileOverviewDto | null>(null);
   const [reconciling, setReconciling] = useState<boolean>(false);
@@ -222,6 +181,8 @@ export function MemoryVaultPage(props: {
 
   // Personal knowledge base (electronic catalog tree + optical reader)
   const [selectedDocId, setSelectedDocId] = useState<string>("");
+  const selectedId = useRef(selectedDocId);
+  selectedId.current = selectedDocId;
   const [vaultQuery, setVaultQuery] = useState<string>("");
   // Typing must never rebuild a 1000-document tree on the keystroke itself.
   const deferredVaultQuery = useDeferredValue(vaultQuery);
@@ -241,7 +202,7 @@ export function MemoryVaultPage(props: {
   // Ops ledger
   const [rollingBackBatchId, setRollingBackBatchId] = useState<string | null>(null);
 
-  // Centered optical modals
+  // Drafts survive closing either dialog.
   const [newMemoryOpen, setNewMemoryOpen] = useState<boolean>(false);
   const [ingestOpen, setIngestOpen] = useState<boolean>(false);
   const [healOpen, setHealOpen] = useState<boolean>(false);
@@ -289,8 +250,6 @@ export function MemoryVaultPage(props: {
 
   const vaultDocs = docsQuery.data ?? EMPTY_VAULT_DOCS;
   const memories = memoriesQuery.data ?? EMPTY_MEMORIES;
-  const brokenLinks = brokenLinksQuery.data ?? EMPTY_BROKEN_LINKS;
-  const batches = batchesQuery.data ?? EMPTY_BATCHES;
 
   /**
    * The reader body rides on the selected doc's SWR key: a `path` change makes
@@ -336,7 +295,8 @@ export function MemoryVaultPage(props: {
   // First document auto-selected once the tree arrives (never on a stale list).
   useEffect(() => {
     const list = docsQuery.data;
-    if (!list || list.length === 0) return;
+    if (!list) return;
+    if (list.length === 0) { setSelectedDocId(""); return; }
     setSelectedDocId((prev) => {
       if (prev && list.some((d) => d.docId === prev)) return prev;
       const rootDoc = list.find((d) => !d.relPath.includes("/")) ?? list[0];
@@ -348,14 +308,6 @@ export function MemoryVaultPage(props: {
   useEffect(() => {
     if (view === "graph") setGraphVisited(true);
   }, [view]);
-
-  // A failed doc read must never be swallowed: the reader would look empty and
-  // the owner would think the document is gone.
-  useEffect(() => {
-    const failure = docQuery.error;
-    if (!failure) return;
-    setError({ code: failure.code, message: `文档正文加载失败：${failure.message}` });
-  }, [docQuery.error]);
 
   // 选中文档时自动展开其全部祖先目录，让目录树与右侧阅读台始终同步。
   useEffect(() => {
@@ -384,7 +336,7 @@ export function MemoryVaultPage(props: {
   const filteredVaultDocs = useMemo(() => {
     const q = deferredVaultQuery.trim().toLowerCase();
     return vaultDocs.filter((doc) => {
-      if (categoryFilter !== "all" && (doc.category ?? "") !== categoryFilter) return false;
+      if (categoryFilter !== "all" && (doc.category?.trim() ?? "") !== categoryFilter) return false;
       if (!q) return true;
       return doc.title.toLowerCase().includes(q)
         || doc.relPath.toLowerCase().includes(q)
@@ -394,6 +346,10 @@ export function MemoryVaultPage(props: {
 
   const vaultTree = useMemo(() => buildVaultTree(filteredVaultDocs), [filteredVaultDocs]);
   const isVaultFiltering = deferredVaultQuery.trim().length > 0 || categoryFilter !== "all";
+
+  const recentDocs = useMemo(() => recent
+    ? [...filteredVaultDocs].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    : [], [recent, filteredVaultDocs]);
 
   const memKindChips = useMemo(() => {
     const counts = new Map<string, number>();
@@ -422,7 +378,7 @@ export function MemoryVaultPage(props: {
     () => filteredMemories.find((m) => m.entryId === selectedMemoryId) ?? filteredMemories[0] ?? null,
     [filteredMemories, selectedMemoryId],
   );
-  const focusSupersedes = focusMemory?.supersedesEntryId ?? null;
+
 
   /** 120 memory cards is a lot of DOM: render one page of them, expand on demand. */
   const visibleMemories = useMemo(
@@ -478,11 +434,14 @@ export function MemoryVaultPage(props: {
     [vaultDocs],
   );
 
-  /** Jump from the ops ledger / a backlink into the reader with filters reset. */
-  const jumpToVaultDoc = (docId: string, relPath?: string): void => {
+  const jumpToVaultDoc = (docId: string, line?: number, back = false): void => {
+    if (!back && selectedDocId && view === "vault" && (docId !== selectedDocId || line !== docLine)) {
+      setTrail((prev) => [...prev.slice(-39), {docId: selectedDocId, line: docLine}]);
+    }
     setVaultQuery("");
     setCategoryFilter("all");
-    openVaultDoc(docId, relPath);
+    setDocLine(line);
+    openVaultDoc(docId);
     setView("vault");
   };
 
@@ -518,11 +477,21 @@ export function MemoryVaultPage(props: {
     setNewMemoryOpen(false);
     setMemTitle("");
     setMemBody("");
+    setMemQuery("");
+    setMemVisibility("all");
+    setMemKindFilter("all");
     setSelectedMemoryId(res.data.entry.entryId);
     setView("memories");
     setNotice(`已记录共享记忆「${res.data.entry.title}」`);
     await Promise.all([refreshMemories(), refreshDocs()]);
     onOverviewChanged?.();
+  };
+
+  const changePrivacy = async (change: () => Promise<void>) => {
+    if (savingPrivacy) return;
+    setSavingPrivacy(true);
+    try { await change(); }
+    finally { setSavingPrivacy(false); }
   };
 
   const handleToggleMemoryPrivacy = async (m: MemoryEntryDto): Promise<void> => {
@@ -550,7 +519,7 @@ export function MemoryVaultPage(props: {
       setError({ code: res.code, message: `切换文档可见性失败：${res.message}` });
       return;
     }
-    docQuery.mutate(res.data);
+    if (selectedId.current === doc.docId) docQuery.mutate(res.data);
     setNotice(`文档「${doc.title}」已设为「${res.data.aiVisible ? "AI 可见" : "仅人类可见"}」`);
     await refreshDocs();
     onOverviewChanged?.();
@@ -563,7 +532,7 @@ export function MemoryVaultPage(props: {
       "/vault/ingest",
       jsonRequestInit({
         sourceKind: batchSourceKind,
-        sourceLabel: batchLabel.trim() || "飞书文档录入",
+        sourceLabel: batchLabel.trim() || BATCH_SOURCE_OPTIONS.find((s) => s.value === batchSourceKind)?.label || "知识库录入",
         files: [
           {
             relPath: batchFilePath.trim(),
@@ -582,7 +551,7 @@ export function MemoryVaultPage(props: {
     setBatchLabel("");
     setBatchContent("");
     setNotice(
-      `已原子落盘录入 ${res.data.files.length} 个标准 Markdown 文件，登记入库批次「${res.data.sourceLabel}」，支持随时整批回滚。`,
+      `已录入 ${res.data.files.length} 个标准 Markdown 文件，登记入库批次「${res.data.sourceLabel}」，支持随时整批回滚。`,
     );
     await Promise.all([refreshBatches(), refreshDocs()]);
     onOverviewChanged?.();
@@ -605,1171 +574,324 @@ export function MemoryVaultPage(props: {
     onOverviewChanged?.();
   };
 
+  const docRow = (doc: VaultDocSummaryDto, depth: number) => (
+    <button key={doc.docId} type="button" className="atlas-item" aria-current={doc.docId === selectedDocId}
+      title={doc.relPath} style={{ paddingLeft: recent ? 10 : 23 + Math.min(6, depth) * 13 }}
+      onClick={() => { setDocLine(undefined); setTrail([]); openVaultDoc(doc.docId, doc.relPath); }}>
+      <AtlasIcon name="doc" size={15} />
+      <span className="atlas-truncate">{doc.title}{recent && <small>{formatIso(doc.updatedAt, "minute")}</small>}</span>
+      {doc.brokenLinkCount > 0 && <span className="atlas-issue">{doc.brokenLinkCount} 断链</span>}
+      {!doc.aiVisible && <span title="仅人类可见" aria-label="仅人类可见"><AtlasIcon name="privacy" size={14} /></span>}
+    </button>
+  );
+
   const renderVaultTree = (node: VaultFolderNode, depth: number): ReactNode => (
-    <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+    <>
       {node.folders.map((folder) => {
-        const isOpen = isVaultFiltering || expandedFolders.has(folder.path);
+        const open = expandedFolders.has(folder.path);
         return (
-          <div key={folder.path} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-            <button
-              type="button"
-              className="sf-queue-row"
-              aria-expanded={isOpen}
-              title={folder.path}
-              onClick={() => toggleFolder(folder.path)}
-              style={{
-                padding: `4px 8px 4px ${4 + depth * 12}px`,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 6,
-              }}
-            >
-              <ChevronRightIcon rotated={isOpen} size={11} />
-              <FolderIcon size={12} />
-              <span
-                style={{
-                  flex: 1,
-                  minWidth: 0,
-                  fontSize: 16,
-                  fontWeight: 600,
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                {folder.name}
-              </span>
-              <span className="sf-num" style={{ fontSize: 16, color: "var(--sf-ink-3)", flexShrink: 0 }}>
-                {folder.totalDocs}
-              </span>
+          <div key={folder.path}>
+            <button type="button" className="atlas-item atlas-folder" aria-expanded={open} title={folder.path}
+              style={{ paddingLeft: 6 + Math.min(6, depth) * 13 }} onClick={() => toggleFolder(folder.path)}>
+              <ChevronRightIcon rotated={open} />
+              <FolderIcon size={17} />
+              <strong className="atlas-truncate">{folder.name}</strong>
+              <small>{folder.totalDocs}</small>
             </button>
-            {isOpen ? renderVaultTree(folder, depth + 1) : null}
+            {open && renderVaultTree(folder, depth + 1)}
           </div>
         );
       })}
-
-      {node.docs.map((doc) => {
-        const active = doc.docId === selectedDocId;
-        return (
-          <button
-            key={doc.docId}
-            type="button"
-            className="sf-queue-row"
-            data-active={active ? "true" : "false"}
-            title={doc.relPath}
-            onClick={() => setSelectedDocId(doc.docId)}
-            style={{
-              padding: `4px 8px 4px ${16 + depth * 12}px`,
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 6,
-            }}
-          >
-            <span
-              style={{
-                minWidth: 0,
-                fontSize: 16,
-                fontWeight: active ? 600 : 450,
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-              }}
-            >
-              {doc.title}
-            </span>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-              {doc.brokenLinkCount > 0 ? (
-                <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-warn)" }}>
-                  {doc.brokenLinkCount} 断链
-                </span>
-              ) : null}
-              {doc.aiVisible ? null : <Badge tone="warn">私密</Badge>}
-            </span>
-          </button>
-        );
-      })}
-    </div>
+      {node.docs.map((doc) => docRow(doc, depth))}
+    </>
   );
 
-  const renderDocLinks = (doc: VaultDocDetailDto): ReactNode => {
-    const hasLinks = doc.outgoingLinks.length > 0 || doc.backlinks.length > 0;
-    return (
-      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <span className="sf-tech-code">// LINK.TRAIL</span>
-          <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-            出链 {doc.outgoingLinks.length} · 反链 {doc.backlinks.length}
-          </span>
-        </div>
-        {hasLinks ? (
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
-            {doc.outgoingLinks.map((link) => (
-              <button
-                key={link.linkId}
-                type="button"
-                className="sf-btn sf-btn-ghost sf-btn-sm"
-                disabled={!link.resolvedDocId}
-                title={`第 ${link.lineNo} 行 · ${LINK_RESOLUTION_ZH[link.resolution] ?? link.resolution}`}
-                onClick={() => {
-                  if (link.resolvedDocId) openVaultDoc(link.resolvedDocId);
-                }}
-              >
-                {wikilink(link.targetRaw)}
-                {link.resolvedDocId ? "" : `（${LINK_RESOLUTION_ZH[link.resolution] ?? link.resolution}）`}
-              </button>
-            ))}
-            {doc.backlinks.map((back) => (
-              <button
-                key={`${back.fromDocId}:${back.lineNo}`}
-                type="button"
-                className="sf-btn sf-btn-ghost sf-btn-sm"
-                title={`${back.fromRelPath} 第 ${back.lineNo} 行`}
-                onClick={() => openVaultDoc(back.fromDocId, back.fromRelPath)}
-              >
-                ← {back.fromTitle}
-              </button>
-            ))}
-          </div>
-        ) : (
-          <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>本篇文档暂无双向链接。</span>
-        )}
-      </div>
-    );
+  const switchView = (next: CortexView) => {
+    setFocus(false);
+    setView(next);
   };
-
-  const renderDocReader = (doc: VaultDocDetailDto): ReactNode => (
-    <>
-      <div className="sf-tech-head" style={{ flexShrink: 0, flexWrap: "wrap", gap: 8 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
-          <span className="sf-tech-code">// DOC.SPECTRUM</span>
-          <strong style={{ fontSize: 16, fontWeight: 650, letterSpacing: "-0.012em" }}>{doc.title}</strong>
-          <Badge tone="neutral">v{doc.currentVersion}</Badge>
-          {doc.category ? <Badge tone="accent">{doc.category}</Badge> : null}
-          <Badge tone={doc.aiVisible ? "ok" : "warn"}>{doc.aiVisible ? "AI 可见" : "仅人类可见"}</Badge>
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          <button
-            type="button"
-            className="sf-btn sf-btn-soft sf-btn-sm"
-            onClick={() => void handleToggleDocPrivacy(doc)}
-          >
-            {doc.aiVisible ? "对 AI 隐藏" : "对 AI 开放"}
-          </button>
-          <button
-            type="button"
-            className="sf-btn sf-btn-sm"
-            onClick={() => onInspectProvenance("vault_doc", doc.docId)}
-          >
-            两跳溯源
-          </button>
-        </div>
-      </div>
-
-      <div className="sf-deck-scroll sf-pane-scroll" style={{ display: "flex", flexDirection: "column" }}>
-        <div className="sf-section-band" style={{ flexShrink: 0 }}>
-          <div
-            className="sf-mono"
-            style={{ fontSize: 16, color: "var(--sf-ink-3)", wordBreak: "break-all" }}
-          >
-            {doc.relPath}
-          </div>
-          {doc.analysisSummary ? (
-            <div style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>摘要：{doc.analysisSummary}</div>
-          ) : null}
-        </div>
-        <div style={{ padding: "10px 14px", minWidth: 0 }}>
-          {extensions?.DocumentEditorSlot ? (
-            extensions.DocumentEditorSlot({ doc })
-          ) : (
-            <pre className="sf-pre" style={{ margin: 0 }}>
-              {doc.body || "（空文档）"}
-            </pre>
-          )}
-        </div>
-      </div>
-
-      <div
-        className="sf-section-band"
-        style={{
-          flexShrink: 0,
-          borderTop: "1px solid var(--sf-hairline)",
-          borderBottom: 0,
-          maxHeight: 172,
-          overflowY: "auto",
-        }}
-      >
-        {renderDocLinks(doc)}
-      </div>
-    </>
-  );
-
-  const renderMemoryFocus = (m: MemoryEntryDto): ReactNode => (
-    <>
-      <div className="sf-tech-head" style={{ flexShrink: 0, flexWrap: "wrap", gap: 8 }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
-          <span className="sf-tech-code">// MEM.ENTRY</span>
-          <strong style={{ fontSize: 16, fontWeight: 650, letterSpacing: "-0.012em" }}>{m.title}</strong>
-          <Badge tone="accent">{MEMORY_KIND_ZH[m.kind] ?? m.kind}</Badge>
-          <Badge tone="neutral">{m.scopeDisplayName}</Badge>
-          <Badge tone={m.status === "active" ? "ok" : "neutral"}>
-            {MEMORY_STATUS_ZH[m.status] ?? m.status}
-          </Badge>
-          <Badge tone="neutral">置信度 {formatConfidence(m.confidence)}</Badge>
-          <Badge tone={m.aiVisible ? "ok" : "warn"}>{m.aiVisible ? "AI 可见" : "仅人类可见"}</Badge>
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          <button
-            type="button"
-            className="sf-btn sf-btn-soft sf-btn-sm"
-            onClick={() => void handleToggleMemoryPrivacy(m)}
-          >
-            {m.aiVisible ? "对 AI 隐藏" : "对 AI 开放"}
-          </button>
-          <button
-            type="button"
-            className="sf-btn sf-btn-sm"
-            onClick={() => onInspectProvenance("memory", m.entryId)}
-          >
-            两跳溯源
-          </button>
-        </div>
-      </div>
-
-      <div className="sf-deck-scroll sf-pane-scroll">
-        <div className="sf-section-band">
-          <span className="sf-tech-code">// BODY</span>
-          <div
-            style={{
-              fontSize: 16,
-              lineHeight: 1.75,
-              color: "var(--sf-ink-2)",
-              whiteSpace: "pre-wrap",
-              wordBreak: "break-word",
-            }}
-          >
-            {m.body || "（空正文）"}
-          </div>
-        </div>
-
-        <div className="sf-section-band">
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <span className="sf-tech-code">// TAGS</span>
-            <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-              {m.tags.length} 个标签
-            </span>
-          </div>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
-            {m.tags.length === 0 ? (
-              <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>未打标签</span>
-            ) : (
-              m.tags.map((tag) => (
-                <Badge key={tag} tone="neutral">
-                  #{tag}
-                </Badge>
-              ))
-            )}
-          </div>
-        </div>
-
-        <div className="sf-section-band">
-          <span className="sf-tech-code">// SUPERSEDES</span>
-          {focusSupersedes ? (
-            <button
-              type="button"
-              className="sf-btn sf-btn-ghost sf-btn-sm"
-              style={{ alignSelf: "flex-start" }}
-              title="查看被本记忆取代的旧记忆（两跳溯源）"
-              onClick={() => onInspectProvenance("memory", focusSupersedes)}
-            >
-              取代旧记忆 {focusSupersedes}
-            </button>
-          ) : (
-            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>本记忆未取代任何旧记忆。</span>
-          )}
-        </div>
-      </div>
-
-      <div
-        className="sf-section-band"
-        style={{ flexShrink: 0, borderTop: "1px solid var(--sf-hairline)", borderBottom: 0 }}
-      >
-        <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 16, color: "var(--sf-ink-2)" }}>
-          <span>使用 {m.utility.uses}</span>
-          <span>成功 {m.utility.successes}</span>
-          <span>失败 {m.utility.failures}</span>
-          <span>连续失败 {m.utility.failureStreak}</span>
-          <span>召回 {m.accessCount}</span>
-        </div>
-        <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-          创建 {formatIso(m.createdAt, "datetime")} · 更新 {formatIso(m.updatedAt, "datetime")}
-        </div>
-      </div>
-    </>
-  );
+  const previous = trail.at(-1);
+  const focusToggle = () => setFocus(!focus);
+  const brokenCount = brokenLinksQuery.data?.length ?? vaultDocs.reduce((sum, d) => sum + d.brokenLinkCount, 0);
+  const tabs = [
+    ["vault", "个人知识库", docsQuery.data?.length],
+    ["memories", "共享记忆", memoriesQuery.data?.length],
+    ["graph", "双脑图谱", undefined],
+    ["ops", "断链与入库", brokenCount || undefined],
+  ] as const;
+  const enrichedTitle = docsQuery.data
+    ? `${vaultDocs.length} 篇文档 · ${categories.length} 个分类 · ${vaultDocs.filter((doc) => doc.aiVisible).length} 篇 AI 可见`
+    : "查阅知识库、共享记忆与它们之间的联系";
 
   return (
-    <div className="sf-deck-shell">
-      {/* ── 顶部光学栏 ───────────────────────────────────────────────────── */}
-      <header className="sf-glass sf-deck-bar">
-        <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0, flexWrap: "wrap" }}>
-          <CoordTag tone="accent">MEM·CORTEX</CoordTag>
-          <div className="sf-tabs" role="tablist" aria-label="记忆与知识视角">
-            <button
-              type="button"
-              role="tab"
-              className="sf-tab"
-              aria-selected={view === "graph"}
-              onClick={() => setView("graph")}
-            >
-              双脑图谱
+    <div className="sf-page sf-atlas">
+      <style>{atlasStyles}</style>
+      <Seascape zone="brain" title="知识记忆" subtitle={enrichedTitle} actions={
+        <>
+          <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" onClick={openNewMemory}>
+            <AtlasIcon name="add" />新建记忆
+          </button>
+          <button type="button" className="sf-btn sf-btn-sm" onClick={openIngest}>
+            <AtlasIcon name="input" />批量录入
+          </button>
+        </>
+      } />
+      <div className="atlas-split atlas-nav">
+        <div className="sf-tabs" role="tablist" aria-label="记忆与知识视角">
+          {tabs.map(([id, label, count]) => (
+            <button type="button" role="tab" key={id} aria-selected={view === id} className="sf-tab"
+              onClick={() => switchView(id)}>
+              <AtlasIcon name={id} />{label}
+              {count != null && <span className={id === "ops" ? "atlas-issue" : "atlas-count"}>{count}</span>}
             </button>
-            <button
-              type="button"
-              role="tab"
-              className="sf-tab"
-              aria-selected={view === "vault"}
-              onClick={() => setView("vault")}
-            >
-              个人知识库
-              {docsQuery.data ? (
-                <span className="sf-mono" style={{ fontSize: 16, opacity: 0.75 }}>
-                  {vaultDocs.length}
-                </span>
-              ) : null}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="sf-tab"
-              aria-selected={view === "memories"}
-              onClick={() => setView("memories")}
-            >
-              共享记忆
-              {memoriesQuery.data ? (
-                <span className="sf-mono" style={{ fontSize: 16, opacity: 0.75 }}>
-                  {memories.length}
-                </span>
-              ) : null}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              className="sf-tab"
-              aria-selected={view === "ops"}
-              onClick={() => setView("ops")}
-              title={brokenLinks.length > 0 ? `${brokenLinks.length} 处断链待排查` : "当前零断链"}
-            >
-              断链与入库
-              {brokenLinksQuery.data ? (
-                <span className="sf-mono" style={{ fontSize: 16, opacity: 0.75 }}>
-                  {brokenLinks.length}
-                </span>
-              ) : null}
-              {brokenLinks.length > 0 ? <StatusDot tone="warn" /> : null}
-            </button>
+          ))}
+        </div>
+        <div className="atlas-row">
+          <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={onOpenSearch} title="联合检索（⌘K / Ctrl+K）">
+            <AtlasIcon name="search" /> 联合检索
+          </button>
+          <button type="button" className="sf-btn sf-btn-sm" disabled={reconciling}
+            onClick={() => void runVaultReconcile(true)} title="核对知识库与本地磁盘，处理缺失文档">
+            <AtlasIcon name="disk" /> {reconciling ? "对账中…" : "盘面对账"}
+          </button>
+        </div>
+      </div>
+
+      {!healOpen && error && <ErrorBanner {...error} onRetry={() => {
+        setError(null);
+        void refreshDocs();
+        if (view === "memories") void refreshMemories();
+        if (view === "ops") { void refreshBrokenLinks(); void refreshBatches(); }
+      }} />}
+      {!healOpen && notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />}
+      {showHealBanner && (
+        <div className="atlas-split sf-alert-strip" data-tone="warn" role="status">
+          <div>
+            <strong>{vaultRootMissing ? "知识库托管目录在磁盘上不存在" : `${missingVaultDocs.length} 篇文档已从磁盘缺失`}</strong>
+            <div>{vaultRootMissing ? "请先重绑目录，库内历史快照不会丢失。" : "已移出全文检索，可从历史快照还原或确认永久删除。"}</div>
+          </div>
+          <div className="atlas-row">
+            {vaultRootMissing && onGoToStorageSettings && (
+              <button type="button" className="sf-btn sf-btn-primary sf-btn-sm" onClick={onGoToStorageSettings}>前往重绑目录 →</button>
+            )}
+            <button type="button" className="sf-btn sf-btn-sm" onClick={() => setHealOpen(true)}>展开处理</button>
           </div>
         </div>
-
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            gap: 6,
-            flexShrink: 0,
-            marginLeft: "auto",
-            flexWrap: "wrap",
-          }}
-        >
-          {onNavigateTab ? (
-            <>
-              <button
-                type="button"
-                className="sf-btn sf-btn-ghost sf-btn-sm"
-                title="前往职能库与 BOT 工作台"
-                onClick={() => onNavigateTab("bots")}
-              >
-                职能库 ↗
-              </button>
-              <button
-                type="button"
-                className="sf-btn sf-btn-ghost sf-btn-sm"
-                title="前往进化分诊台"
-                onClick={() => onNavigateTab("evolution")}
-              >
-                进化分诊 ↗
-              </button>
-            </>
-          ) : null}
-          <button type="button" className="sf-btn sf-btn-sm" onClick={openIngest} title="批量录入外部文档到个人知识库">
-            批量录入
-          </button>
-          <button type="button" className="sf-btn sf-btn-primary sf-btn-sm" onClick={openNewMemory}>
-            + 新建记忆
-          </button>
-          <button
-            type="button"
-            className="sf-btn sf-btn-sm"
-            disabled={reconciling}
-            onClick={() => void runVaultReconcile(true)}
-            title="核对知识库文档与本地磁盘，发现缺失文档并提供自愈处理"
-          >
-            {reconciling ? "对账中…" : "盘面对账"}
-          </button>
-          <button type="button" className="sf-btn sf-btn-soft sf-btn-sm" onClick={onOpenSearch} title="联合检索（⌘K / Ctrl+K）">
-            联合检索 ⌘K
-          </button>
-        </div>
-      </header>
-
-      {error ? (
-        <div style={{ flexShrink: 0 }}>
-          <ErrorBanner
-            code={error.code}
-            message={error.message}
-            onRetry={() => {
-              void refreshDocs();
-              if (view === "memories") void refreshMemories();
-              if (view === "ops") {
-                void refreshBrokenLinks();
-                void refreshBatches();
-              }
-            }}
-          />
-        </div>
-      ) : null}
-      {notice ? (
-        <div style={{ flexShrink: 0 }}>
-          <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />
-        </div>
-      ) : null}
-
-      {/* ── 缺失文档自愈横幅（单行，详情收敛进居中弹窗） ─────────────────── */}
-      {showHealBanner ? (
-        <div
-          className="sf-alert-strip"
-          data-tone="warn"
-          role="status"
-          style={{
-            flexShrink: 0,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-            flexWrap: "wrap",
-          }}
-        >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0, flexWrap: "wrap" }}>
-            <StatusDot tone="warn" />
-            <strong style={{ fontSize: 16 }}>
-              {vaultRootMissing
-                ? "知识库托管目录在磁盘上不存在"
-                : `检测到 ${missingVaultDocs.length} 篇知识库文档已从磁盘缺失`}
-            </strong>
-            <span style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>
-              {vaultRootMissing
-                ? "库内历史快照不会丢失，请先重绑目录。"
-                : "已自动移出全文检索，可从库内历史快照还原或确认永久删除。"}
-            </span>
-          </span>
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-            {vaultRootMissing && onGoToStorageSettings ? (
-              <button
-                type="button"
-                className="sf-btn sf-btn-primary sf-btn-sm"
-                onClick={() => onGoToStorageSettings?.()}
-              >
-                前往重绑目录 →
-              </button>
-            ) : null}
-            <button type="button" className="sf-btn sf-btn-soft sf-btn-sm" onClick={() => setHealOpen(true)}>
-              展开处理
-            </button>
-          </span>
-        </div>
-      ) : null}
-
-      {/* ── 视图一：个人知识库（340px 电子目录树 + 光学阅读台） ─────────────── */}
-      {view === "vault" ? (
-        <section
-          className="sf-glass sf-optic-stage sf-deck-grid sf-deck-grid--wide"
-          aria-label="个人知识库光学阅读台"
-        >
-          <aside className="sf-deck-col">
-            <div className="sf-tech-head" style={{ flexShrink: 0, flexWrap: "wrap", gap: 6 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                <span className="sf-tech-code">// VAULT.INDEX</span>
-                <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                  {vaultTree.folders.length} 目录 · {filteredVaultDocs.length} 篇
-                </span>
+      )}
+      {view === "vault" && (
+        <section className="atlas-frame atlas-workbench" aria-label="个人知识库" data-focus={focus && !!docDetail}>
+          <aside className="atlas-index">
+            <div className="atlas-index-tools">
+              <QueryField label="搜索标题、目录或分类" value={vaultQuery} onChange={setVaultQuery} />
+              <div className="atlas-row">
+                <div className="atlas-mode" role="group" aria-label="文档排序">
+                  <button type="button" aria-pressed={!recent} onClick={() => setRecent(false)}>目录</button>
+                  <button type="button" aria-pressed={recent} onClick={() => setRecent(true)}>最近更新</button>
+                </div>
+                <SfSelect ariaLabel="分类筛选" value={categoryFilter} onChange={setCategoryFilter}
+                  style={{ flex: "1 1 90px", minWidth: 0 }}
+                  options={[{value: "all", label: "全部分类"}, ...categories.map(([value, count]) => ({value, label: `${value} · ${count}`}))]} />
               </div>
-              <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
-                <button
-                  type="button"
-                  className="sf-btn sf-btn-ghost sf-btn-sm"
-                  style={{ fontSize: 16, padding: "1px 7px" }}
-                  onClick={expandAllFolders}
-                >
-                  全展开
-                </button>
-                <button
-                  type="button"
-                  className="sf-btn sf-btn-ghost sf-btn-sm"
-                  style={{ fontSize: 16, padding: "1px 7px" }}
-                  onClick={collapseAllFolders}
-                >
-                  全收起
-                </button>
+              <div className="atlas-split atlas-meta">
+                <span>{isVaultFiltering ? "匹配 " : recent ? "最近更新 " : `${vaultTree.folders.length} 目录 · `}{filteredVaultDocs.length} 篇</span>
+                {isVaultFiltering ? <button type="button" className="atlas-wiki" onClick={() => {
+                  setVaultQuery(""); setCategoryFilter("all");
+                }}>清除筛选</button> : !recent && !!vaultTree.folders.length && (
+                  <div className="atlas-row">
+                    <button type="button" className="atlas-wiki" onClick={expandAllFolders}>全展开</button>
+                    <button type="button" className="atlas-wiki" onClick={collapseAllFolders}>全收起</button>
+                  </div>
+                )}
               </div>
             </div>
-
-            <div
-              style={{
-                padding: "8px 10px",
-                display: "flex",
-                flexDirection: "column",
-                gap: 6,
-                flexShrink: 0,
-                borderBottom: "1px solid var(--sf-hairline)",
-              }}
-            >
-              <input
-                className="sf-input"
-                value={vaultQuery}
-                onChange={(e) => setVaultQuery(e.target.value)}
-                placeholder="搜索文档标题 / 目录 / 分类…"
-                aria-label="搜索个人知识库文档"
-                style={{ fontSize: 16 }}
-              />
-              <div className="sf-chip-bar" role="group" aria-label="知识库分类筛选">
-                <button
-                  type="button"
-                  className="sf-chip"
-                  data-active={categoryFilter === "all" ? "true" : "false"}
-                  aria-pressed={categoryFilter === "all"}
-                  onClick={() => setCategoryFilter("all")}
-                >
-                  全部
-                </button>
-                {categories.map(([cat, count]) => (
-                  <button
-                    key={cat}
-                    type="button"
-                    className="sf-chip"
-                    data-active={categoryFilter === cat ? "true" : "false"}
-                    aria-pressed={categoryFilter === cat}
-                    onClick={() => setCategoryFilter(cat)}
-                  >
-                    {cat}
-                    <span className="sf-num" style={{ fontSize: 16, opacity: 0.7 }}>
-                      {count}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div
-              className="sf-code-tree"
-              role="tree"
-              aria-label="知识库目录树"
-              style={{
-                flex: 1,
-                minHeight: 0,
-                overflowY: "auto",
-                border: 0,
-                borderRadius: 0,
-                padding: "6px 8px",
-                gap: 2,
-              }}
-            >
-              {docsQuery.isLoading ? (
-                <span style={{ padding: "8px 4px", fontSize: 16, color: "var(--sf-ink-3)" }}>
-                  正在读取知识库目录…
-                </span>
-              ) : filteredVaultDocs.length === 0 ? (
-                <span style={{ padding: "8px 4px", fontSize: 16, color: "var(--sf-ink-3)" }}>
-                  没有匹配的知识库文档
-                </span>
-              ) : (
-                renderVaultTree(vaultTree, 0)
-              )}
-            </div>
+            <IndexList label="知识库目录树" selection={`${selectedDocId}-${recent}-${isVaultFiltering}`}>
+              {docsQuery.error ? <ErrorBanner {...docsQuery.error} onRetry={refreshDocs} /> :
+                docsQuery.isLoading ? <Pending label="读取目录…" /> :
+                !filteredVaultDocs.length ? <Blank title={isVaultFiltering ? "没有匹配的文档" : "知识库为空"} /> :
+                recent || isVaultFiltering
+                  ? (recent ? recentDocs : filteredVaultDocs).map((doc) => docRow(doc, 0))
+                  : renderVaultTree(vaultTree, 0)}
+            </IndexList>
           </aside>
 
-          {/* `key` 绑 docId：选中变更即整棵阅读台重挂，旧正文物理上不可能残留。 */}
-          <section className="sf-deck-col" aria-busy={docLoading} key={docDetail?.docId ?? "empty"}>
-            {docLoading ? (
-              <>
-                <div className="sf-tech-head" style={{ flexShrink: 0 }}>
-                  <span className="sf-tech-code">// DOC.SPECTRUM</span>
-                  <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                    正在读取正文…
-                  </span>
-                </div>
-                <div
-                  className="sf-deck-scroll"
-                  style={{ padding: "14px 16px", display: "flex", flexDirection: "column", gap: 9 }}
-                >
-                  <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                    正在从知识库读取文档正文与双向链接…
-                  </span>
-                  {[92, 76, 84, 58].map((w) => (
-                    <div key={w} className="sf-well" style={{ height: 11, width: `${w}%`, opacity: 0.5 }} />
-                  ))}
-                </div>
-              </>
-            ) : docDetail ? (
-              renderDocReader(docDetail)
-            ) : (
-              <>
-                <div className="sf-tech-head" style={{ flexShrink: 0 }}>
-                  <span className="sf-tech-code">// DOC.SPECTRUM</span>
-                  <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                    未选中文档
-                  </span>
-                </div>
-                <div className="sf-deck-scroll" style={{ padding: "14px 16px" }}>
-                  <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                    请从左侧电子目录树中选择一篇知识库文档阅读。
-                  </span>
-                </div>
-              </>
-            )}
-          </section>
+          {docQuery.error ? <div className="atlas-log"><ErrorBanner {...docQuery.error} onRetry={docQuery.refresh} /></div> :
+            docLoading || (docsQuery.isLoading && !docsQuery.error) ? <Pending label="读取文档正文与双向链接…" /> :
+            docDetail ? (
+              <DocumentReader key={`${docDetail.docId}-${docLine}`} doc={docDetail} line={docLine} editor={extensions?.DocumentEditorSlot}
+                onOpen={jumpToVaultDoc}
+                onBack={previous && (() => {
+                  setTrail(trail.slice(0, -1));
+                  jumpToVaultDoc(previous.docId, previous.line, true);
+                })}
+                actions={{
+                  aiVisible: docDetail.aiVisible, focus, onFocus: focusToggle, busy: savingPrivacy,
+                  onTogglePrivacy: () => void changePrivacy(() => handleToggleDocPrivacy(docDetail)),
+                  onInspect: () => onInspectProvenance("vault_doc", docDetail.docId),
+                }} />
+            ) : <Blank title="从目录选择一篇文档">
+              <button className="sf-btn sf-btn-sm" type="button" onClick={openIngest}>录入文档</button>
+            </Blank>}
         </section>
-      ) : null}
+      )}
 
-      {/* ── 视图二：双脑认知图谱（满高仪器台） ─────────────────────────────
-          首访即挂载，之后用 `display` 保活：切走再回来既不重新下载 156KB 图谱，
-          也不重算确定性布局，更不会把滚动手感丢掉。 */}
-      {graphVisited ? (
-        <section
-          className="sf-glass sf-optic-stage"
-          aria-label="双脑认知图谱"
-          style={{
-            flex: 1,
-            minHeight: 0,
-            overflow: "hidden",
-            display: view === "graph" ? "flex" : "none",
-            flexDirection: "column",
-          }}
-        >
-          <DualBrainGraphTab
-            onOpenProvenance={onInspectProvenance}
-            onError={setError}
-            onNotice={setNotice}
-            onOverviewChanged={onOverviewChanged}
-          />
-        </section>
-      ) : null}
-
-      {/* ── 视图三：共享记忆（310px 检索队列 + 聚焦全文面板） ─────────────── */}
-      {view === "memories" ? (
-        <section className="sf-glass sf-optic-stage sf-deck-grid" aria-label="共享记忆检索与聚焦台">
-          <aside className="sf-deck-col">
-            <div className="sf-tech-head" style={{ flexShrink: 0, flexWrap: "wrap", gap: 6 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                <span className="sf-tech-code">// MEM.INDEX</span>
-                <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                  {filteredMemories.length} / {memories.length} 条
-                </span>
+      {view === "memories" && (
+        <section className="atlas-frame atlas-workbench" aria-label="共享记忆" data-focus={focus && !!focusMemory}>
+          <aside className="atlas-index">
+            <div className="atlas-index-tools">
+              <QueryField label="检索标题、正文或标签" value={memQuery} onChange={setMemQuery} />
+              <div className="atlas-row">
+                <SfSelect ariaLabel="记忆类型筛选" value={memKindFilter} onChange={setMemKindFilter}
+                  style={{ flex: 1, minWidth: 0 }}
+                  options={[{value: "all", label: "全部类型"}, ...memKindChips.map(([value, count]) => (
+                    {value, label: `${MEMORY_KIND_ZH[value] ?? value} · ${count}`}
+                  ))]} />
+                <SfSelect<MemVisibilityFilter> ariaLabel="可见性筛选" value={memVisibility} onChange={setMemVisibility}
+                  style={{ flex: 1, minWidth: 0 }}
+                  options={[{value: "all", label: "全部可见性"}, {value: "ai", label: "AI 可见"}, {value: "human", label: "仅人类"}]} />
               </div>
-              <button type="button" className="sf-btn sf-btn-soft sf-btn-sm" onClick={openNewMemory}>
-                + 新建
-              </button>
-            </div>
-
-            <div
-              style={{
-                padding: "8px 10px",
-                display: "flex",
-                flexDirection: "column",
-                gap: 6,
-                flexShrink: 0,
-                borderBottom: "1px solid var(--sf-hairline)",
-              }}
-            >
-              <input
-                className="sf-input"
-                value={memQuery}
-                onChange={(e) => setMemQuery(e.target.value)}
-                placeholder="检索标题 / 正文 / 标签…"
-                aria-label="检索共享记忆"
-                style={{ fontSize: 16 }}
-              />
-              <div className="sf-chip-bar" role="group" aria-label="记忆类型筛选">
-                <button
-                  type="button"
-                  className="sf-chip"
-                  data-active={memKindFilter === "all" ? "true" : "false"}
-                  aria-pressed={memKindFilter === "all"}
-                  onClick={() => setMemKindFilter("all")}
-                >
-                  全部
-                </button>
-                {memKindChips.map(([kind, count]) => (
-                  <button
-                    key={kind}
-                    type="button"
-                    className="sf-chip"
-                    data-active={memKindFilter === kind ? "true" : "false"}
-                    aria-pressed={memKindFilter === kind}
-                    onClick={() => setMemKindFilter(kind)}
-                  >
-                    {MEMORY_KIND_ZH[kind] ?? kind}
-                    <span className="sf-num" style={{ fontSize: 16, opacity: 0.7 }}>
-                      {count}
-                    </span>
-                  </button>
-                ))}
-              </div>
-              <div className="sf-chip-bar" role="group" aria-label="记忆可见性筛选">
-                {(
-                  [
-                    ["all", "全部"],
-                    ["ai", "AI 可见"],
-                    ["human", "仅人类"],
-                  ] as const
-                ).map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    className="sf-chip"
-                    data-active={memVisibility === key ? "true" : "false"}
-                    aria-pressed={memVisibility === key}
-                    onClick={() => setMemVisibility(key)}
-                  >
-                    {label}
-                  </button>
-                ))}
+              <div className="atlas-split atlas-meta">
+                <span>{filteredMemories.length} / {memories.length} 条</span>
+                {(memQuery || memVisibility !== "all" || memKindFilter !== "all") && (
+                  <button type="button" className="atlas-wiki" onClick={() => {
+                    setMemQuery(""); setMemVisibility("all"); setMemKindFilter("all");
+                  }}>清除筛选</button>
+                )}
               </div>
             </div>
-
-            <div className="sf-deck-scroll">
-              {memoriesQuery.isLoading ? (
-                <div style={{ padding: 12, fontSize: 16, color: "var(--sf-ink-3)" }}>正在读取共享记忆…</div>
-              ) : filteredMemories.length === 0 ? (
-                <div style={{ padding: 12, fontSize: 16, color: "var(--sf-ink-3)" }}>没有匹配的记忆条目</div>
-              ) : (
+            <IndexList label="记忆列表" selection={focusMemory?.entryId ?? ""}>
+              {memoriesQuery.error ? <ErrorBanner {...memoriesQuery.error} onRetry={refreshMemories} /> :
+                memoriesQuery.isLoading ? <Pending label="读取共享记忆…" /> :
+                !filteredMemories.length ? <Blank title="没有匹配的记忆" /> :
                 visibleMemories.map((m) => (
-                  <button
-                    key={m.entryId}
-                    type="button"
-                    className="sf-queue-row"
-                    data-active={focusMemory?.entryId === m.entryId ? "true" : "false"}
-                    onClick={() => setSelectedMemoryId(m.entryId)}
-                  >
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 6,
-                        minWidth: 0,
-                      }}
-                    >
-                      <span
-                        style={{
-                          fontSize: 16,
-                          fontWeight: 600,
-                          minWidth: 0,
-                          overflow: "hidden",
-                          textOverflow: "ellipsis",
-                          whiteSpace: "nowrap",
-                        }}
-                      >
-                        {m.title}
-                      </span>
+                  <button type="button" className="atlas-item atlas-memory" key={m.entryId}
+                    aria-current={focusMemory?.entryId === m.entryId} onClick={() => setSelectedMemoryId(m.entryId)}>
+                    <span className="atlas-row">
+                      <strong className="atlas-truncate">{m.title}</strong>
                       <Badge tone="accent">{MEMORY_KIND_ZH[m.kind] ?? m.kind}</Badge>
-                    </div>
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 8,
-                        flexWrap: "wrap",
-                        fontSize: 16,
-                        color: "var(--sf-ink-3)",
-                      }}
-                    >
-                      <span className="sf-mono" style={{ fontSize: 16 }}>
-                        {m.scopeDisplayName}
-                      </span>
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                        <StatusDot tone={m.aiVisible ? "ok" : "warn"} />
-                        {m.aiVisible ? "AI 可见" : "仅人类"}
-                      </span>
-                      <span className="sf-mono" style={{ fontSize: 16 }}>
-                        召回 {m.accessCount}
-                      </span>
-                    </div>
+                    </span>
+                    <small className="atlas-row">
+                      <span className="atlas-truncate">{m.scopeDisplayName}</span>
+                      <StatusDot tone={m.aiVisible ? "ok" : "warn"} />{m.aiVisible ? "AI 可见" : "仅人类"}
+                      <span>召回 {m.accessCount}</span>
+                    </small>
                   </button>
-                ))
+                ))}
+              {filteredMemories.length > MEMORY_PAGE_SIZE && (
+                <button type="button" className="sf-btn sf-btn-sm sf-btn-soft" onClick={() => {
+                  if (memoriesExpanded && !filteredMemories.slice(0, MEMORY_PAGE_SIZE).includes(focusMemory!)) setSelectedMemoryId("");
+                  setMemoriesExpanded(!memoriesExpanded);
+                }}>
+                  {memoriesExpanded ? `收起至前 ${MEMORY_PAGE_SIZE} 条` : `展开剩余 ${filteredMemories.length - MEMORY_PAGE_SIZE} 条`}
+                </button>
               )}
-              {!memoriesQuery.isLoading && filteredMemories.length > MEMORY_PAGE_SIZE ? (
-                <div style={{ display: "flex", justifyContent: "center", padding: "6px 0" }}>
-                  {memoriesExpanded ? (
-                    <button
-                      type="button"
-                      className="sf-btn sf-btn-soft sf-btn-sm"
-                      onClick={() => setMemoriesExpanded(false)}
-                    >
-                      收起至前 {MEMORY_PAGE_SIZE} 条
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="sf-btn sf-btn-soft sf-btn-sm"
-                      onClick={() => setMemoriesExpanded(true)}
-                    >
-                      展开全部（剩余 {filteredMemories.length - MEMORY_PAGE_SIZE} 条）
-                    </button>
-                  )}
-                </div>
-              ) : null}
-            </div>
+            </IndexList>
           </aside>
-
-          <section className="sf-deck-col">
-            {focusMemory ? (
-              renderMemoryFocus(focusMemory)
-            ) : (
-              <>
-                <div className="sf-tech-head" style={{ flexShrink: 0 }}>
-                  <span className="sf-tech-code">// MEM.ENTRY</span>
-                  <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                    未选中记忆
-                  </span>
-                </div>
-                <div className="sf-deck-scroll" style={{ padding: "14px 16px" }}>
-                  <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                    请从左侧记忆检索队列中选择一条记忆查看全文，或点击「+ 新建记忆」写入一条新记忆。
-                  </span>
-                </div>
-              </>
-            )}
-          </section>
+          {focusMemory ? (
+            <MemoryReader key={focusMemory.entryId} entry={focusMemory}
+              onInspect={(id) => onInspectProvenance("memory", id)}
+              onTag={(tag) => { setFocus(false); setMemQuery(tag); setMemVisibility("all"); setMemKindFilter("all"); }}
+              actions={{
+                aiVisible: focusMemory.aiVisible, focus, onFocus: focusToggle, busy: savingPrivacy,
+                onTogglePrivacy: () => void changePrivacy(() => handleToggleMemoryPrivacy(focusMemory)),
+                onInspect: () => onInspectProvenance("memory", focusMemory.entryId),
+              }} />
+          ) : memoriesQuery.isLoading && !memoriesQuery.error ? <Pending label="读取记忆正文…" /> :
+            <Blank title="暂无可显示的记忆">
+              <button className="sf-btn sf-btn-sm" type="button" onClick={openNewMemory}>新建记忆</button>
+            </Blank>}
         </section>
-      ) : null}
-
-      {/* ── 视图四：断链与入库（断链巡检 + 入库批次账本） ─────────────────── */}
-      {view === "ops" ? (
-        <section
-          className="sf-glass sf-optic-stage sf-deck-grid sf-deck-grid--equal"
-          aria-label="断链巡检与入库批次账本"
-        >
-          <aside className="sf-deck-col">
-            <div className="sf-tech-head" style={{ flexShrink: 0 }}>
-              <span className="sf-tech-code">// LINK.AUDIT</span>
-              <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                {brokenLinksQuery.isLoading ? "巡检中…" : `${brokenLinks.length} 处断链`}
-              </span>
-            </div>
-            <div className="sf-deck-scroll">
-              {brokenLinksQuery.isLoading ? (
-                <div style={{ padding: 14, fontSize: 16, color: "var(--sf-ink-3)" }}>正在巡检双向链接…</div>
-              ) : brokenLinks.length === 0 ? (
-                <div style={{ padding: 14, fontSize: 16, color: "var(--sf-ok)" }}>
-                  当前知识库零断链，所有 [[双向链接]] 均已解析。
-                </div>
-              ) : (
-                brokenLinks.map((bl) => (
-                  <div key={bl.linkId} className="sf-queue-row" style={{ cursor: "default", gap: 5 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <Badge tone={bl.resolution === "missing" ? "warn" : "danger"}>
-                        {bl.resolution === "missing" ? "缺失目标" : "多目标歧义"}
-                      </Badge>
-                      <span className="sf-mono" style={{ fontSize: 16 }}>
-                        {wikilink(bl.targetRaw)}
-                      </span>
-                    </div>
-                    <div
-                      className="sf-mono"
-                      style={{ fontSize: 16, color: "var(--sf-ink-3)", wordBreak: "break-all" }}
-                    >
-                      {bl.docRelPath} 第 {bl.lineNo} 行
-                    </div>
-                    <div style={{ fontSize: 16, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
-                      {bl.candidates.length > 0
-                        ? `候选路径：${bl.candidates.join(" · ")}`
-                        : "无候选路径，目标标题在知识库中唯一缺失"}
-                    </div>
-                    <div style={{ display: "flex", justifyContent: "flex-end" }}>
-                      <button
-                        type="button"
-                        className="sf-btn sf-btn-soft sf-btn-sm"
-                        onClick={() => {
-                          jumpToVaultDoc(bl.docId, bl.docRelPath);
-                          setNotice(`已定位到「${bl.docTitle}」第 ${bl.lineNo} 行，并展开其所在目录。`);
-                        }}
-                      >
-                        打开源文档
-                      </button>
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </aside>
-
-          <section className="sf-deck-col">
-            <div className="sf-tech-head" style={{ flexShrink: 0 }}>
-              <span className="sf-tech-code">// INGEST.LEDGER</span>
-              <button type="button" className="sf-btn sf-btn-soft sf-btn-sm" onClick={openIngest}>
-                批量录入
-              </button>
-            </div>
-            <div className="sf-deck-scroll">
-              {batchesQuery.isLoading ? (
-                <div style={{ padding: 14, fontSize: 16, color: "var(--sf-ink-3)" }}>正在读取入库批次账本…</div>
-              ) : batches.length === 0 ? (
-                <div style={{ padding: 14, fontSize: 16, color: "var(--sf-ink-3)" }}>
-                  尚无入库批次记录。点击「批量录入」把飞书 / Markdown 原文原子落盘进个人知识库。
-                </div>
-              ) : (
-                batches.map((b) => (
-                  <div key={b.batchId} className="sf-section-band">
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 8,
-                        flexWrap: "wrap",
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
-                        <strong style={{ fontSize: 16 }}>{b.sourceLabel}</strong>
-                        <Badge tone={b.status === "committed" ? "ok" : "neutral"}>
-                          {b.status === "committed" ? "已提交" : "已回滚"}
-                        </Badge>
-                        <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                          {b.files.length} 文件
-                        </span>
-                      </div>
-                      {b.status === "committed" ? (
-                        <SfConfirmAction
-                          label="整批回滚"
-                          confirmLabel="确认整批回滚"
-                          cancelLabel="取消"
-                          busyLabel="回滚中…"
-                          busy={rollingBackBatchId === b.batchId}
-                          disabled={rollingBackBatchId !== null && rollingBackBatchId !== b.batchId}
-                          onConfirm={() => handleRollbackBatch(b.batchId)}
-                        />
-                      ) : null}
-                    </div>
-                    <div
-                      className="sf-mono"
-                      style={{ fontSize: 16, color: "var(--sf-ink-3)", wordBreak: "break-all" }}
-                    >
-                      {b.files.slice(0, 3).join(" · ")}
-                      {b.files.length > 3 ? ` 等 ${b.files.length} 个` : ""}
-                    </div>
-                    <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                      提交 {formatIso(b.createdAt, "datetime")}
-                      {b.rolledBackAt ? ` · 回滚 ${formatIso(b.rolledBackAt, "datetime")}` : ""}
-                      {b.rollbackReason ? ` · 原因 ${b.rollbackReason}` : ""}
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-          </section>
+      )}
+      {graphVisited && (
+        <section aria-label="双脑认知图谱" hidden={view !== "graph"}>
+          <DualBrainGraphTab onOpenProvenance={onInspectProvenance} onError={setError}
+            onNotice={setNotice} onOverviewChanged={onOverviewChanged} />
         </section>
-      ) : null}
+      )}
+      {view === "ops" && (
+        <VaultLedger links={brokenLinksQuery} batches={batchesQuery} onOpen={jumpToVaultDoc}
+          onRollback={handleRollbackBatch} rolling={rollingBackBatchId} onIngest={openIngest} />
+      )}
 
-      {/* ── 居中弹窗一：新建共享记忆 ─────────────────────────────────────── */}
-      <SfGlassModal
-        open={newMemoryOpen}
-        onClose={() => {
-          if (!submitting) setNewMemoryOpen(false);
-        }}
-        title="新建共享记忆"
-        coord="MEM·WRITE"
-        subtitle="写入即对账：AI 可见的记忆会进入检索与工作注入"
-        width={620}
-        footer={
-          <>
-            <button
-              type="button"
-              className="sf-btn sf-btn-ghost sf-btn-sm"
-              disabled={submitting}
-              onClick={() => setNewMemoryOpen(false)}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              className="sf-btn sf-btn-primary sf-btn-sm"
-              disabled={submitting || !memTitle.trim() || !memBody.trim()}
-              onClick={() => void handleCreateMemory()}
-            >
-              {submitting ? "写入中…" : "写入记忆库"}
-            </button>
-          </>
-        }
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {formError ? <ErrorBanner code={formError.code} message={formError.message} /> : null}
+      {onNavigateTab && <div className="atlas-row atlas-meta">
+        相关工作区
+        <button type="button" className="atlas-wiki" onClick={() => onNavigateTab("bots")}>职能库 ↗</button>
+        <button type="button" className="atlas-wiki" onClick={() => onNavigateTab("evolution")}>进化分诊 ↗</button>
+      </div>}
 
-          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-3)" }}>记忆标题</span>
-            <input
-              className="sf-input"
-              value={memTitle}
-              onChange={(e) => setMemTitle(e.target.value)}
-              placeholder="一句话说清这条记忆是什么"
-              style={{ fontSize: 16 }}
-            />
+      <SfGlassModal open={newMemoryOpen} title="新建共享记忆" width={600}
+        onClose={() => { if (!submitting) setNewMemoryOpen(false); }}
+        subtitle="记录跨会话的规则、事实与经验。"
+        footer={<>
+          <button type="button" className="sf-btn sf-btn-ghost" disabled={submitting} onClick={() => setNewMemoryOpen(false)}>取消</button>
+          <button type="button" className="sf-btn sf-btn-primary"
+            disabled={submitting || !memTitle.trim() || !memBody.trim()}
+            onClick={() => void handleCreateMemory()}>{submitting ? "写入中…" : "写入记忆库"}</button>
+        </>}>
+        <div className="atlas-form">
+          {formError && <ErrorBanner {...formError} />}
+          <label>记忆标题
+            <input className="sf-input" value={memTitle} onChange={(e) => setMemTitle(e.target.value)}
+              placeholder="一句话概括要记住的内容" />
           </label>
-
-          <div style={{ display: "grid", gridTemplateColumns: "180px minmax(0, 1fr)", gap: 10 }}>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-3)" }}>记忆类型</span>
-              <SfSelect ariaLabel="记忆类型" value={memKind} options={MEM_KIND_OPTIONS} onChange={setMemKind} />
-            </label>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-3)" }}>
-                归属项目标识（留空归入 default）
-              </span>
-              <input
-                className="sf-input sf-mono"
-                value={memScopeId}
-                onChange={(e) => setMemScopeId(e.target.value)}
-                placeholder="留空归入 default"
-                style={{ fontSize: 16 }}
-              />
-              <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                填项目范围标识（scopeId）时归入该项目；完全留空则自动归入 default。
-              </span>
+          <label>记忆正文
+            <textarea className="sf-textarea" rows={7} value={memBody} onChange={(e) => setMemBody(e.target.value)}
+              placeholder="写清结论、依据与适用边界，支持 Markdown" />
+          </label>
+          <div className="atlas-fields">
+            <label>记忆类型<SfSelect ariaLabel="记忆类型" value={memKind} options={MEM_KIND_OPTIONS} onChange={setMemKind} /></label>
+            <label>归属项目标识
+              <input className="sf-input" value={memScopeId} onChange={(e) => setMemScopeId(e.target.value)}
+                placeholder="scopeId，留空归入 default" />
             </label>
           </div>
-
-          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-3)" }}>记忆正文</span>
-            <textarea
-              className="sf-textarea"
-              rows={8}
-              value={memBody}
-              onChange={(e) => setMemBody(e.target.value)}
-              placeholder="支持 Markdown。写清结论、依据与适用边界…"
-              style={{ fontSize: 16, lineHeight: 1.7 }}
-            />
-          </label>
-
-          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 16 }}>
-            <input
-              type="checkbox"
-              checked={memAiVisible}
-              onChange={(e) => setMemAiVisible(e.target.checked)}
-            />
-            允许 AI 在工作时检索与注入
+          <label className="atlas-access">
+            <input type="checkbox" checked={memAiVisible} onChange={(e) => setMemAiVisible(e.target.checked)} />
+            允许 AI 在工作时检索与注入这条记忆
           </label>
         </div>
       </SfGlassModal>
 
-      {/* ── 居中弹窗二：批量录入个人知识库 ───────────────────────────────── */}
-      <SfGlassModal
-        open={ingestOpen}
-        onClose={() => {
-          if (!submitting) setIngestOpen(false);
-        }}
-        title="批量录入个人知识库"
-        coord="VAULT.INGEST"
-        subtitle="原子落盘为本地标准 Markdown，登记可整批回滚的导入批次"
-        width={660}
-        footer={
-          <>
-            <button
-              type="button"
-              className="sf-btn sf-btn-ghost sf-btn-sm"
-              disabled={submitting}
-              onClick={() => setIngestOpen(false)}
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              className="sf-btn sf-btn-primary sf-btn-sm"
-              disabled={submitting || !batchFilePath.trim() || !batchContent.trim()}
-              onClick={() => void handleIngestBatch()}
-            >
-              {submitting ? "落盘中…" : "原子落盘录入"}
-            </button>
-          </>
-        }
-      >
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {formError ? <ErrorBanner code={formError.code} message={formError.message} /> : null}
-
-          <div style={{ display: "grid", gridTemplateColumns: "184px minmax(0, 1fr)", gap: 10 }}>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-3)" }}>录入来源</span>
-              <SfSelect
-                ariaLabel="录入来源"
-                value={batchSourceKind}
-                options={BATCH_SOURCE_OPTIONS}
-                onChange={setBatchSourceKind}
-              />
+      <SfGlassModal open={ingestOpen} title="批量录入个人知识库" width={650}
+        onClose={() => { if (!submitting) setIngestOpen(false); }}
+        subtitle="每次录入生成一个 Markdown 文件，可在「断链与入库」整批回滚。"
+        footer={<>
+          <button type="button" className="sf-btn sf-btn-ghost" disabled={submitting} onClick={() => setIngestOpen(false)}>取消</button>
+          <button type="button" className="sf-btn sf-btn-primary" disabled={submitting || !batchFilePath.trim() || !batchContent.trim()}
+            onClick={() => void handleIngestBatch()}>{submitting ? "写入中…" : "录入知识库"}</button>
+        </>}>
+        <div className="atlas-form">
+          {formError && <ErrorBanner {...formError} />}
+          <div className="atlas-fields">
+            <label>录入来源
+              <SfSelect ariaLabel="录入来源" value={batchSourceKind} options={BATCH_SOURCE_OPTIONS} onChange={setBatchSourceKind} />
             </label>
-            <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-3)" }}>批次说明</span>
-              <input
-                className="sf-input"
-                value={batchLabel}
-                onChange={(e) => setBatchLabel(e.target.value)}
-                placeholder="例如 12 月产品纪要"
-                style={{ fontSize: 16 }}
-              />
+            <label>批次说明
+              <input className="sf-input" value={batchLabel} onChange={(e) => setBatchLabel(e.target.value)} placeholder="例如 12 月产品纪要" />
             </label>
           </div>
-
-          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-3)" }}>知识库相对路径</span>
-            <input
-              className="sf-input sf-mono"
-              value={batchFilePath}
-              onChange={(e) => setBatchFilePath(e.target.value)}
-              placeholder={DEFAULT_INGEST_PATH}
-              style={{ fontSize: 16 }}
-            />
-            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-              相对个人知识库根目录，例如 inbox/飞书笔记.md；已存在同名文件会被新版本覆盖。
-            </span>
+          <label>Markdown 正文
+            <textarea className="sf-textarea" rows={8} value={batchContent} onChange={(e) => setBatchContent(e.target.value)}
+              placeholder="粘贴飞书或 Markdown 原文，支持 [[双向链接]] 与文档属性" />
           </label>
-
-          <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-3)" }}>Markdown 正文</span>
-            <textarea
-              className="sf-textarea"
-              rows={10}
-              value={batchContent}
-              onChange={(e) => setBatchContent(e.target.value)}
-              placeholder="粘贴飞书或 Markdown 原文，支持 [[双向链接]] 与文档属性…"
-              style={{ fontSize: 16, lineHeight: 1.7 }}
-            />
+          <label>知识库相对路径
+            <input className="sf-input sf-mono" value={batchFilePath} onChange={(e) => setBatchFilePath(e.target.value)}
+              placeholder={DEFAULT_INGEST_PATH} />
+            <small className={vaultDocs.some((doc) => doc.relPath === batchFilePath.trim()) ? "atlas-issue" : "atlas-meta"}>
+              同名文件会被新版本覆盖，请核对路径。
+            </small>
           </label>
-
-          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 16 }}>
-            <input
-              type="checkbox"
-              checked={batchAiVisible}
-              onChange={(e) => setBatchAiVisible(e.target.checked)}
-            />
-            AI 可见（录入后允许检索与注入）
+          <label className="atlas-access">
+            <input type="checkbox" checked={batchAiVisible} onChange={(e) => setBatchAiVisible(e.target.checked)} />
+            允许 AI 在工作时检索与注入这篇文档
           </label>
         </div>
       </SfGlassModal>
-
       {/* ── 居中弹窗三：缺失文档自愈处理 ─────────────────────────────────── */}
       <SfGlassModal
         open={healOpen}
         onClose={() => setHealOpen(false)}
         title="缺失文档自愈处理"
-        coord="STORAGE.HEAL"
-        subtitle="从库内历史快照一键还原，或确认永久删除并写入防复活墓碑"
+        subtitle="从库内历史快照一键还原，或确认永久删除并阻止再次恢复"
         width={760}
         footer={
           <>
@@ -1788,10 +910,12 @@ export function MemoryVaultPage(props: {
         }
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {error && <ErrorBanner {...error} />}
+          {notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />}
           {vaultRootMissing ? (
             <div className="sf-alert-strip" data-tone="danger" role="alert">
-              <strong style={{ fontSize: 16 }}>知识库托管目录在磁盘上不存在</strong>
-              <span style={{ fontSize: 16, color: "var(--sf-ink-2)", wordBreak: "break-all" }}>
+              <strong>知识库托管目录在磁盘上不存在</strong>
+              <span style={{ color: "var(--sf-ink-2)", wordBreak: "break-all" }}>
                 当前绑定路径：
                 <span className="sf-mono">{reconcile?.report.vaultRoot ?? "—"}</span>
                 ；请前往「设置 → 存储与语料 → 托管存储位置与磁盘自愈」重绑新目录，库内历史快照不会丢失。
@@ -1802,7 +926,7 @@ export function MemoryVaultPage(props: {
                     <span
                       key={issue.issueId}
                       className="sf-mono"
-                      style={{ fontSize: 16, color: "var(--sf-ink-3)", wordBreak: "break-all" }}
+                      style={{ color: "var(--sf-ink-3)", wordBreak: "break-all" }}
                     >
                       缺失目录：{issue.absPath}
                     </span>
@@ -1814,7 +938,7 @@ export function MemoryVaultPage(props: {
                   type="button"
                   className="sf-btn sf-btn-primary sf-btn-sm"
                   style={{ alignSelf: "flex-start" }}
-                  onClick={() => onGoToStorageSettings?.()}
+                  onClick={() => { setHealOpen(false); onGoToStorageSettings(); }}
                 >
                   前往重绑目录 →
                 </button>
@@ -1823,7 +947,7 @@ export function MemoryVaultPage(props: {
           ) : null}
 
           {reconcile ? (
-            <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+            <div className="sf-mono" style={{ color: "var(--sf-ink-3)" }}>
               对账时刻 {formatIso(reconcile.report.checkedAt, "datetime")} · 缺失文档{" "}
               {reconcile.report.vaultMissingDocsCount} 篇 · 知识库根目录{" "}
               {vaultRootMissing ? "缺失" : "存在"}
@@ -1844,7 +968,7 @@ export function MemoryVaultPage(props: {
           />
 
           {missingVaultDocs.length === 0 && !vaultRootMissing ? (
-            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+            <span style={{ color: "var(--sf-ink-3)" }}>
               当前磁盘上没有缺失的知识库文档，无需自愈处理。
             </span>
           ) : null}

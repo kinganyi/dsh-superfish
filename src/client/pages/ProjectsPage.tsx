@@ -1,17 +1,7 @@
-/**
- * 项目跟进 —— 单页、零模式切换的光学液态玻璃指挥甲板。
- *
- * 严格回应安逸的每一条产品与美学要求：
- *  1. 不做模式切换，所有核心关切同屏呈现，管理类重动作收于右侧滑出玻璃抽屉（零功能丢失）。
- *  2. 项目目标（而非项目名称）作为第一视觉主角；项目名称退居顶部紧凑切换器。
- *  3. 分支工作线排在关键成果之上，直接展示后端权威四段分色进度轨 + 挂载多会话芯片；
- *     点击工作线即可就地展开各会话的时间线任务树摘要（done/active/blocked/pending 真实标题）。
- *  4. 待处理事项（升级提问必答 + 总目标草案待审 + 写面重叠/风险巡检）与项目推进小组全部首屏可达，
- *     可直接就地答复提问、审批总目标提案、在推进小组定向 @ 发言唤醒原生会话。
- *  5. v2.6.0 性能增量（在本文件内原样保留）：`isActive` 门控 4s 串行轮询，隐藏标签页零请求；
- *     花名册快照即主讨论组日志，不再重复 `GET /rooms/:id/messages`；`/bots/brief` 复用 60s SWR
- *     缓存条目；`uiMemory.lastProjectKey` 记住上次选中的项目。
- */
+import { Glyph } from "../components/Icons.tsx";
+import { Seascape } from "../components/Seascape.tsx";
+import { SessionLog } from "./projects/SessionLog.tsx";
+import { projectStyles } from "./projects/styles.ts";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
@@ -251,7 +241,12 @@ export function ProjectsPage(props: {
   }, [loadList]);
 
   useEffect(() => {
+    setView("sessions");
+    setAttentionOpen(true);
     setExpandedStreamId(null);
+    setDetail(null);
+    setPatrol(null);
+    roomSeqRef.current++;
     setExpandedAttentionId(null);
     setSelectedRoomId(null);
     setMessages([]);
@@ -343,130 +338,85 @@ export function ProjectsPage(props: {
   const activePresenceCount = (detail?.presence ?? []).filter((x) => x.status === "active").length;
   const goalText = extractGoalHeadline(
     detail?.goalDoc?.content,
-    project?.progress.label ?? "尚未设定项目总目标，点击右侧「目标文档」起草。",
+    "尚未设定总目标，起草目标文档",
   );
 
+  const [view,setView] = useState<"sessions"|"streams"|"results">("sessions");
+  const [attentionOpen,setAttentionOpen] = useState(true);
+  const projectReady = !!project && !!detail && project.key === selectedKey;
+  const tabs = [
+    ["sessions","会话动态", detail?.sessions.length ?? 0,"chat"],
+    ["streams","分支工作线", detail?.streams.length ?? 0,"branch"],
+    ["results","关键成果",detail?.keyResults.length ?? 0,"target"],
+  ] as const;
+  const feedback = <>
+    {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void refreshAll()} />}
+    {notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />}
+  </>;
   return (
-    <div className="sf-proj-shell">
-      {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void refreshAll()} />}
-      {notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />}
-
-      {/* ═══ Top Optical Goal & Telemetry Strip (Goal is Hero; Name is compact switcher) ═══ */}
-      <section className="sf-glass sf-optic-stage sf-proj-hero">
-        <div className="sf-proj-hero-top">
-          {project ? (
-            <>
-              <CoordTag tone="accent">{shortProjectCoord(project.projectId)}</CoordTag>
-              <SfSelect
-                ariaLabel="切换项目"
-                value={project.key}
-                options={projectOptions}
-                onChange={setSelectedKey}
-                style={{ minWidth: 168 }}
-              />
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 16, color: "var(--sf-ink-2)" }}>
-                <StatusDot tone={STATUS_ZH[project.status]?.tone ?? "neutral"} />
-                {STATUS_ZH[project.status]?.label ?? project.status}
-              </span>
-            </>
-          ) : (
-            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>{loading ? "正在加载项目…" : "暂无项目"}</span>
-          )}
-
-          {/* Quick-access management pill buttons (every v1 capability 1 click away) */}
-          <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-            <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("goal")}>
-              目标文档
-            </button>
-            <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("roster")}>
-              花名册({memberships.filter((m) => m.status === "active").length})
-            </button>
-            <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("sessions")}>
-              会话归属{unassigned.length > 0 ? ` · ${unassigned.length}待领` : ""}
-            </button>
-            <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("settings")}>
-              设置
-            </button>
-            <button type="button" className="sf-btn sf-btn-primary sf-btn-sm" onClick={() => openDrawer("create")}>
-              + 新建项目
-            </button>
-          </div>
-        </div>
-
-        {project && (
-          <>
-            <div className="sf-proj-goal-row">
-              <h1 className="sf-proj-goal-text" title="项目总目标（点击右侧「目标文档」编辑）">
-                {goalText}
-              </h1>
-              <span
-                className="sf-mono"
-                style={{
-                  fontSize: 24,
-                  fontWeight: 700,
-                  color: "var(--sf-zone-accent)",
-                  flexShrink: 0,
-                  letterSpacing: "-0.02em",
-                }}
-              >
-                {overallPct === null ? "—" : `${overallPct}%`}
-              </span>
-            </div>
-
-            <ElectronicTrack4
-              done={overallProgress?.doneLeaves ?? 0}
-              active={overallProgress?.activeLeaves ?? 0}
-              blocked={overallProgress?.blockedLeaves ?? 0}
-              total={overallProgress?.totalLeaves ?? 0}
-              height={5}
-              label="项目整体进度"
-            />
-
-            <div className="sf-proj-telemetry">
-              <span><b>{activeStreams.length}</b>条分支线在跑</span>
-              <span><b>{detail?.sessions.length ?? 0}</b>个关联会话</span>
-              <span><b>{activePresenceCount}</b>BOT 在场</span>
-              <span style={(overallProgress?.blockedLeaves ?? 0) > 0 ? { color: "var(--sf-warn)" } : undefined}>
-                <b>{overallProgress?.blockedLeaves ?? 0}</b>项阻塞
-              </span>
-              <span style={attentionTotal > 0 ? { color: "var(--sf-danger)" } : undefined}>
-                <b>{attentionTotal}</b>项待你处理
-              </span>
-              <div style={{ marginLeft: "auto", width: 92 }}>
-                <div className="sf-signal-beam" data-active={activePresenceCount > 0 ? "true" : "false"} />
-              </div>
-            </div>
-          </>
-        )}
-      </section>
-
-      {/* ═══ Main Asymmetric Split: Left (Attention + Stream Lanes + KRs) | Right (Steering Console) ═══ */}
-      {project && detail && (
+    <div className="sf-page sf-project">
+      <style>{projectStyles}</style>
+      <Seascape zone="warroom" title={projectOptions.length ?
+        <SfSelect ariaLabel="切换项目" value={selectedKey} options={projectOptions} onChange={setSelectedKey}
+          placeholder="选择项目"/> : loading ? "正在读取项目…" : "项目跟进"}
+        subtitle={projectReady && <>
+          <StatusDot tone={STATUS_ZH[project.status]?.tone ?? "neutral"}/>
+          {STATUS_ZH[project.status]?.label ?? project.status}
+          <span className="sf-proj-divider" />{activeStreams.length} 条工作线活跃
+          <span className="sf-proj-divider" />{activePresenceCount} 个会话在场
+          <span className="sf-proj-divider" />{attentionTotal} 项待处理
+        </>}
+        actions={<>
+          {projectReady && <>
+            <button className="sf-btn sf-btn-sm sf-btn-primary" type="button" onClick={()=>openDrawer("goal")}><Glyph name="prefs" size={14}/>目标文档</button>
+            <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("roster")}><Glyph name="users" size={14}/>花名册 {memberships.filter(m=>m.status==="active").length}</button>
+            <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("settings")}><Glyph name="settings" size={14}/>项目设置</button>
+          </>}
+          <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("create")}><Glyph name="plus" size={14}/>新建项目</button>
+        </>} />
+      {!drawerOpen && feedback}
+      {!projectReady && !error && (loading || selectedKey ?
+        <div className="sf-logempty" role="status">正在同步项目与会话…</div> :
+        <div className="sf-glass sf-logempty"><Glyph name="projects" size={32}/><strong>还没有项目</strong>新建项目后，可归入已有会话，为 BOT 分配工作线并跟进任务。<button className="sf-btn sf-btn-primary" onClick={()=>openDrawer("create")}>新建项目</button></div>)}
+      {projectReady && (
         <div className="sf-proj-body">
-          {/* LEFT: Actionable Attention + Multi-Session Branch Streams + Key Results */}
-          <div className="sf-proj-left sf-pane-scroll">
+          <div className="sf-proj-left">
+            <section className="sf-glass sf-goal">
+              <div className="sf-gauge" aria-label={overallProgress?.label}>
+                <svg viewBox="0 0 100 100" fill="none" aria-hidden="true">
+                  <circle cx="50" cy="50" r="46" stroke="var(--sf-border-strong)" strokeWidth="4" strokeDasharray="1 4.78" />
+                  <circle cx="50" cy="50" r="38" stroke="var(--sf-border)" strokeWidth="7" />
+                  <circle cx="50" cy="50" r="38" stroke="var(--sf-zone-accent)" strokeWidth="7" pathLength="100"
+                    strokeDasharray={`${Math.min(100,overallPct ?? 0)} 100`} transform="rotate(-90 50 50)" />
+                </svg>
+                <strong>{overallPct === null ? "—" : <>{overallPct}<small>%</small></>}</strong>
+              </div>
+              <div className="sf-goaltext">
+                <div><strong>整体进度</strong><span className="sf-mono">{shortProjectCoord(project.projectId)}</span></div>
+                <button type="button" title={goalText} onClick={()=>openDrawer("goal")}>{goalText}<Glyph name="go" size={13}/></button>
+                <div className="sf-counts">
+                  <span>完成 <b>{overallProgress?.doneLeaves ?? 0} / {overallProgress?.totalLeaves ?? 0}</b></span>
+                  <span>进行中 <b>{overallProgress?.activeLeaves ?? 0}</b></span>
+                  <span>阻塞 <b>{overallProgress?.blockedLeaves ?? 0}</b></span>
+                </div>
+                <ElectronicTrack4 done={overallProgress?.doneLeaves ?? 0} active={overallProgress?.activeLeaves ?? 0}
+                  blocked={overallProgress?.blockedLeaves ?? 0} total={overallProgress?.totalLeaves ?? 0} height={4} label="项目整体进度" />
+              </div>
+            </section>
             {/* 1. Attention Required (Compact 1-line kinetic rows by default so Branch Streams stay above the fold) */}
             {attentionTotal > 0 && (
               <section className="sf-glass" style={{ overflow: "hidden" }}>
                 <div className="sf-tech-head">
                   <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
                     <StatusDot tone="danger" />
-                    <span className="sf-tech-code">// 01</span>
-                    <strong style={{ fontSize: 16, fontWeight: 700 }}>需要你处理</strong>
+
+                    <strong style={{ fontSize: 13, fontWeight: 700 }}>需要你处理</strong>
                     <CoordTag tone="accent">{`${attentionTotal} 项`}</CoordTag>
                   </div>
-                  {expandedAttentionId && (
-                    <button
-                      type="button"
-                      className="sf-btn sf-btn-ghost sf-btn-sm"
-                      onClick={() => setExpandedAttentionId(null)}
-                    >
-                      全部收起
-                    </button>
-                  )}
+                  <button type="button" className="sf-btn sf-btn-sm" aria-expanded={attentionOpen} onClick={()=>setAttentionOpen(v=>!v)}>{attentionOpen?"全部收起":"展开"}</button>
                 </div>
 
-                <div style={{ padding: "8px 11px", display: "flex", flexDirection: "column", gap: 5 }}>
+                <div hidden={!attentionOpen}><div style={{ padding: "8px 11px", display: "flex", flexDirection: "column", gap: 5 }}>
                   {pendingGoalProposals.map((gp) => {
                     const key = `gp:${gp.proposalId}`;
                     const open = expandedAttentionId === key;
@@ -475,7 +425,7 @@ export function ProjectsPage(props: {
                         <div className="sf-alert-strip" data-tone="warn" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                             <Badge tone="warn">总目标草案</Badge>
-                            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
                               {gp.title}
                             </span>
                           </div>
@@ -513,7 +463,7 @@ export function ProjectsPage(props: {
                         <div className="sf-alert-strip" data-tone="danger" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                             <Badge tone="danger">必答</Badge>
-                            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
                               {headline}
                             </span>
                           </div>
@@ -548,7 +498,7 @@ export function ProjectsPage(props: {
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                         <Badge tone="danger">写面冲突</Badge>
-                        <span style={{ fontSize: 16, fontWeight: 500, color: "var(--sf-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        <span style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
                           {ov.reason}
                         </span>
                       </div>
@@ -565,33 +515,43 @@ export function ProjectsPage(props: {
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                         <Badge tone="warn">巡检告警</Badge>
-                        <span style={{ fontSize: 16, fontWeight: 500, color: "var(--sf-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        <span style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
                           {`${pa.name}：${pa.alert}`}
                         </span>
                       </div>
                       {pa.leaderBotName && <CoordTag>{pa.leaderBotName}</CoordTag>}
                     </div>
                   ))}
-                </div>
+                </div></div>
               </section>
             )}
 
+            <section className="sf-glass sf-log">
+              <div className="sf-tabs" role="group" aria-label="项目跟进视图">
+                {tabs.map(([id,label,count,icon])=><button key={id} type="button" className="sf-tab"
+                  aria-pressed={view===id} data-current={view===id} onClick={()=>setView(id)}>
+                  <Glyph name={icon}/>{label}<small>{count}</small>
+                </button>)}
+              </div>
+              <div hidden={view!=="sessions"}>
+                <SessionLog key={project.key} detail={detail} bots={bots} unassigned={unassigned.length} manage={()=>openDrawer("sessions")} openSession={props.openSession}/>
+              </div>
             {/* 2. Branch Streams (ABOVE Key Results, multi-session timeline tree rollups) */}
-            <section className="sf-glass" style={{ overflow: "hidden" }}>
+            <section hidden={view!=="streams"}>
               <div className="sf-tech-head">
                 <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                  <span className="sf-tech-code">// 02</span>
-                  <strong style={{ fontSize: 16, fontWeight: 700 }}>分支工作线</strong>
+
+                  <strong style={{ fontSize: 13, fontWeight: 700 }}>分支工作线</strong>
                   <CoordTag>{`${activeStreams.length} 活跃 / ${detail.streams.length} 总计`}</CoordTag>
                 </div>
                 <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("streams")}>
-                  + 管理工作线
+                  管理工作线
                 </button>
               </div>
 
               {detail.streams.length === 0 ? (
-                <div style={{ padding: "18px 14px", fontSize: 16, color: "var(--sf-ink-3)" }}>
-                  尚未划分分支工作线。
+                <div style={{ padding: "18px 14px", fontSize: 13, color: "var(--sf-ink-3)" }}>
+                  还没有工作线。按任务或团队划分工作线后，可在这里展开查看会话进度。
                 </div>
               ) : (
                 <div>
@@ -617,7 +577,7 @@ export function ProjectsPage(props: {
                           <span
                             className="sf-mono"
                             style={{
-                              fontSize: 16,
+                              fontSize: 13,
                               fontWeight: 700,
                               color: s.progress.blockedLeaves > 0 ? "var(--sf-warn)" : "var(--sf-ink)",
                               minWidth: 38,
@@ -638,7 +598,7 @@ export function ProjectsPage(props: {
                         />
 
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                          <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", display: "flex", gap: 10 }}>
+                          <div className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)", display: "flex", gap: 10 }}>
                             <span>完成 {s.progress.doneLeaves}/{s.progress.totalLeaves}</span>
                             <span>进行中 {s.progress.activeLeaves}</span>
                             {s.progress.blockedLeaves > 0 && (
@@ -671,12 +631,12 @@ export function ProjectsPage(props: {
                         {/* Expanded Multi-Session Code-Terminal Timeline Tree */}
                         {isExpanded && (
                           <div className="sf-code-tree" style={{ marginTop: 4 }}>
-                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", color: "var(--sf-ink-3)", fontSize: 16 }}>
-                              <span>{`stream::${s.key}  // ${streamSessions.length} active-linked session(s)`}</span>
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", color: "var(--sf-ink-3)", fontSize: 13 }}>
+                              <span>{`工作线 ${s.key}  // ${streamSessions.length} 个关联会话`}</span>
                               <button
                                 type="button"
                                 className="sf-btn sf-btn-ghost sf-btn-sm"
-                                style={{ padding: "0 6px", fontSize: 16 }}
+                                style={{ padding: "0 6px", fontSize: 13 }}
                                 onClick={() => openDrawer("sessions")}
                               >
                                 管理归属
@@ -684,7 +644,7 @@ export function ProjectsPage(props: {
                             </div>
                             {streamSessions.length === 0 ? (
                               <div style={{ color: "var(--sf-ink-3)" }}>
-                                {"└── (empty) 暂未归入会话，点击「管理归属」认领"}
+                                {"暂未归入会话，点击「管理归属」认领"}
                               </div>
                             ) : (
                               streamSessions.map((sess, sIdx) => {
@@ -709,7 +669,7 @@ export function ProjectsPage(props: {
                                         <span style={{ color: "var(--sf-zone-accent)", fontWeight: 500 }}>{`@${sess.botName}`}</span>
                                       </span>
                                       <span style={{ color: "var(--sf-zone-accent)", fontWeight: 700, flexShrink: 0 }}>
-                                        {tl ? `${Math.round(tl.progress * 100)}% [${tl.parts.done.leaves}/${tl.totalLeaves}]` : "[NO_TREE]"}
+                                        {tl ? `${Math.round(tl.progress * 100)}% [${tl.parts.done.leaves}/${tl.totalLeaves}]` : "暂无任务"}
                                       </span>
                                     </div>
                                     {rows.map((r, rIdx) => (
@@ -735,7 +695,7 @@ export function ProjectsPage(props: {
             </section>
 
             {/* 3. Key Results (BELOW Streams, concise scannable list with modal edit) */}
-            <section className="sf-glass" style={{ overflow: "hidden" }}>
+            <section hidden={view!=="results"}>
               <div className="sf-tech-head" style={{ borderBottom: krExpanded ? "1px solid var(--sf-hairline)" : "none" }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
                   <button
@@ -746,21 +706,21 @@ export function ProjectsPage(props: {
                   >
                     {krExpanded ? "▾" : "▸"}
                   </button>
-                  <span className="sf-tech-code">// 03</span>
-                  <strong style={{ fontSize: 16, fontWeight: 700 }}>关键成果</strong>
+
+                  <strong style={{ fontSize: 13, fontWeight: 700 }}>关键成果</strong>
                   <CoordTag>
                     {`${detail.keyResults.filter((k) => k.status === "achieved").length}/${detail.keyResults.length}`}
                   </CoordTag>
                 </div>
                 <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("krs")}>
-                  管理 KR
+                  管理关键成果
                 </button>
               </div>
 
               {krExpanded && (
                 <div style={{ padding: "4px 13px 8px" }}>
                   {detail.keyResults.length === 0 ? (
-                    <div style={{ padding: "10px 0", fontSize: 16, color: "var(--sf-ink-3)" }}>暂无关键成果。</div>
+                    <div style={{ padding: "10px 0", fontSize: 13, color: "var(--sf-ink-3)" }}>用可衡量的成果记录目标达成情况。点击「管理关键成果」添加第一项。</div>
                   ) : (
                     detail.keyResults.map((kr) => {
                       const meta = KR_TONE[kr.status] ?? { label: kr.status, tone: "neutral" as const };
@@ -777,15 +737,15 @@ export function ProjectsPage(props: {
                           }}
                         >
                           <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: 16, fontWeight: 500, color: "var(--sf-ink)" }}>{kr.title}</div>
-                            <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+                            <div style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink)" }}>{kr.title}</div>
+                            <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
                               {kr.streamName ? `${kr.streamName} · ` : ""}
                               {kr.ownerBotName ?? "未指派"}
                             </div>
                           </div>
                           <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
                             <Badge tone={meta.tone}>{meta.label}</Badge>
-                            <span className="sf-mono" style={{ fontSize: 16, fontWeight: 600, minWidth: 32, textAlign: "right" }}>
+                            <span className="sf-mono" style={{ fontSize: 13, fontWeight: 600, minWidth: 32, textAlign: "right" }}>
                               {kr.progressPct}%
                             </span>
                           </div>
@@ -796,11 +756,13 @@ export function ProjectsPage(props: {
                 </div>
               )}
             </section>
+            </section>
           </div>
 
           {/* RIGHT: Live Steering Console (Full-Height Liquid Glass Command Deck) */}
           <div className="sf-proj-right">
             <SteeringConsole
+              key={project.key}
               projectKey={project.key}
               projectId={project.projectId}
               rooms={detail.rooms}
@@ -824,6 +786,8 @@ export function ProjectsPage(props: {
 
       {/* Unified Right-Docked Liquid Glass Management Drawer */}
       <ProjectManageDrawer
+        key={selectedKey}
+        feedback={feedback}
         open={drawerOpen}
         tab={drawerTab}
         onTabChange={setDrawerTab}

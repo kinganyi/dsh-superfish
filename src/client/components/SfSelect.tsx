@@ -4,7 +4,7 @@
  * with a keyboard-accessible, Light/Dark synced, fixed-positioned popover menu
  * that never gets clipped inside `.sf-pane-scroll` containers.
  */
-import { useCallback, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useFloatingPopover } from "../hooks/useFloatingPopover.ts";
 import { isImeComposing } from "../utils/keyboard.ts";
 import { CheckMarkIcon, ChevronDownIcon } from "./Icons.tsx";
@@ -24,6 +24,7 @@ export function SfSelect<T extends string = string>(props: {
   readonly style?: CSSProperties;
   readonly ariaLabel?: string;
 }): ReactNode {
+  const id = useId();
   const [open, setOpen] = useState(false);
   const [activeIdx, setActiveIdx] = useState(-1);
 
@@ -68,6 +69,10 @@ export function SfSelect<T extends string = string>(props: {
     }
   }, []);
 
+  useEffect(()=>{
+    if (open) menuRef.current?.children[activeIdx]?.scrollIntoView({block:"nearest"});
+  }, [open, activeIdx]);
+
   const closeMenu = useCallback(() => setOpen(false), []);
 
   const { coords, recompute } = useFloatingPopover({
@@ -76,7 +81,8 @@ export function SfSelect<T extends string = string>(props: {
     rootRef,
     triggerRef,
     menuRef,
-    minWidth: 132,
+    minWidth: 176,
+    clampWidthToViewport:true,
     flipThreshold: 180,
     minHeight: 110,
     maxHeight: 260,
@@ -111,6 +117,8 @@ export function SfSelect<T extends string = string>(props: {
         type="button"
         className="sf-select-trigger"
         aria-haspopup="listbox"
+        aria-controls={open?id:undefined}
+        aria-activedescendant={open && activeIdx>=0 ? id+"-"+activeIdx : undefined}
         aria-expanded={open}
         aria-label={props.ariaLabel}
         disabled={props.disabled}
@@ -133,12 +141,14 @@ export function SfSelect<T extends string = string>(props: {
       {open && coords && (
         <div
           ref={menuRef}
+          id={id}
           role="listbox"
           className="sf-select-menu"
           style={{
             position: "fixed",
             left: coords.left,
             minWidth: coords.minWidth,
+            maxWidth: Math.max(coords.minWidth,Math.min(420,window.innerWidth - coords.left - 10)),
             maxHeight: coords.maxHeight,
             ...(coords.top !== undefined ? { top: coords.top } : {}),
             ...(coords.bottom !== undefined ? { bottom: coords.bottom } : {}),
@@ -151,6 +161,7 @@ export function SfSelect<T extends string = string>(props: {
               <button
                 key={opt.value}
                 type="button"
+                id={id+"-"+idx}
                 role="option"
                 aria-selected={isSelected}
                 className="sf-select-option"
@@ -159,13 +170,14 @@ export function SfSelect<T extends string = string>(props: {
                 onMouseEnter={() => setActiveIdx(idx)}
                 onClick={() => {
                   props.onChange(opt.value);
+                  triggerRef.current?.focus();
                   setOpen(false);
                 }}
               >
                 <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 1, minWidth: 0 }}>
-                  <span style={{ fontWeight: isSelected ? 600 : 450, whiteSpace: "nowrap" }}>{opt.label}</span>
+                  <span style={{ fontWeight: isSelected ? 600 : 450, whiteSpace: "normal" }}>{opt.label}</span>
                   {opt.hint && (
-                    <span style={{ fontSize: 16, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>{opt.hint}</span>
+                    <span style={{ fontSize: 13, color: "var(--sf-ink-3)", whiteSpace: "normal" }}>{opt.hint}</span>
                   )}
                 </div>
                 {isSelected && <CheckMarkIcon />}

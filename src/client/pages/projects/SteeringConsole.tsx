@@ -1,3 +1,4 @@
+import { Glyph } from "../../components/Icons.tsx";
 /**
  * Live Multi-Session Project Steering Console (`src/client/pages/projects/SteeringConsole.tsx`).
  *
@@ -344,12 +345,12 @@ export function SteeringConsole(props: {
 
   return (
     <section
-      className="sf-glass"
+      className="sf-glass sf-radio"
       style={{
         display: "flex",
         flexDirection: "column",
         minWidth: 0,
-        height: "100%",
+
         overflow: "hidden",
       }}
     >
@@ -357,18 +358,17 @@ export function SteeringConsole(props: {
       <div className="sf-tech-head" style={{ flexWrap: "wrap", alignItems: "flex-start", flexShrink: 0 }}>
         <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-            <span className="sf-led" data-tone={activeSteeringMembers.length > 0 ? "live" : undefined} aria-hidden="true" />
-            <span className="sf-tech-code">// CMD</span>
-            <strong style={{ fontSize: 16, fontWeight: 700 }}>{currentRoom?.name || "项目推进小组"}</strong>
+            <Glyph name="chat" size={18}/>
+            <strong style={{ fontSize: 15, fontWeight: 700 }}>{currentRoom?.name || "项目推进小组"}</strong>
             {isMainSteeringRoom && (
               <span className="sf-coord" data-tone={activeSteeringMembers.length > 0 ? "accent" : "neutral"}>
-                {activeSteeringMembers.length} 在线
+                {activeSteeringMembers.length} 位成员
               </span>
             )}
           </div>
-          <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+          <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
             {isMainSteeringRoom
-              ? "实时协同指挥 · 发言定向唤醒原生会话"
+              ? "定向发言可唤醒成员所在的会话"
               : currentRoom?.topic || "项目专项讨论组"}
           </div>
         </div>
@@ -397,7 +397,7 @@ export function SteeringConsole(props: {
             className="sf-btn sf-btn-sm"
             onClick={() => setCreatingRoom((v) => !v)}
           >
-            {creatingRoom ? "取消" : "+ 讨论组"}
+            {creatingRoom ? "取消" : "新建讨论组"}
           </button>
         </div>
       </div>
@@ -442,20 +442,20 @@ export function SteeringConsole(props: {
 
       {/* Message Stream (Full-height recessed optical telemetry well, zero nested boxes) */}
       <div
-        className="sf-pane-scroll sf-well"
+        className="sf-pane-scroll sf-messages"
         style={{
           flex: 1,
-          minHeight: 180,
+          minHeight: 136,
           display: "flex",
           flexDirection: "column",
-          padding: "4px 11px",
+          padding: "0 6px",
         }}
       >
         {visibleMessages.length === 0 ? (
-          <div style={{ color: "var(--sf-ink-3)", fontSize: 16, padding: "28px 12px", textAlign: "center" }}>
+          <div style={{ color: "var(--sf-ink-3)", fontSize: 13, padding: "28px 12px", textAlign: "center" }}>
             {filterThreadId
               ? "当前筛选的讨论串暂无消息。"
-              : "推进小组尚无讨论记录。您可以在下方选择定向接收对象或 @所有人，与项目经理及各工作线负责人实时敲定总目标、拆解关键成果并推进交付。"}
+              : "还没有讨论。选择成员或输入 @所有人，发起第一条讨论。"}
           </div>
         ) : (
           visibleMessages.map((m) => {
@@ -479,12 +479,13 @@ export function SteeringConsole(props: {
             return (
               <div
                 key={m.messageId}
+                className="sf-message"
                 style={{
-                  padding: "9px 2px",
+                  padding: "13px 2px 13px 39px",
                   borderBottom: "1px solid var(--sf-hairline)",
                   background: m.kind === "decision" ? "var(--sf-zone-soft)" : "transparent",
                   borderRadius: m.kind === "decision" ? 8 : 0,
-                  paddingLeft: m.kind === "decision" ? 9 : 2,
+
                   paddingRight: m.kind === "decision" ? 9 : 2,
                   marginTop: m.kind === "decision" ? 4 : 0,
                   marginBottom: m.kind === "decision" ? 4 : 0,
@@ -493,10 +494,11 @@ export function SteeringConsole(props: {
                   gap: 5,
                 }}
               >
+                <div className="sf-author" data-me={isHuman}><Glyph name={isHuman ? "users" : "bots"}/></div>
                 {/* Header: Sender + Role + Kind + Mentions + Time */}
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    <strong style={{ fontSize: 16, color: isHuman ? "var(--sf-accent)" : "var(--sf-ink)" }}>
+                    <strong style={{ fontSize: 13, color: isHuman ? "var(--sf-accent)" : "var(--sf-ink)" }}>
                       {senderName}
                     </strong>
                     {senderRoleMeta && (
@@ -526,7 +528,7 @@ export function SteeringConsole(props: {
                           color: "var(--sf-ink-3)",
                           borderRadius: 6,
                           padding: "1px 6px",
-                          fontSize: 16,
+                          fontSize: 13,
                           cursor: "pointer",
                         }}
                       >
@@ -534,13 +536,13 @@ export function SteeringConsole(props: {
                       </button>
                     )}
                   </div>
-                  <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+                  <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
                     {formatIso(m.createdAt, "short")}
                   </span>
                 </div>
 
                 {/* Body */}
-                <div style={{ fontSize: 16, whiteSpace: "pre-wrap", wordBreak: "break-word", color: "var(--sf-ink)" }}>
+                <div style={{ fontSize: 13, whiteSpace: "pre-wrap", wordBreak: "break-word", color: "var(--sf-ink)" }}>
                   {m.body}
                 </div>
 
@@ -579,7 +581,7 @@ export function SteeringConsole(props: {
                       <button
                         type="button"
                         className="sf-btn"
-                        style={{ padding: "2px 8px", fontSize: 16 }}
+                        style={{ padding: "2px 8px", fontSize: 13 }}
                         disabled={retryingId === m.messageId}
                         onClick={() => void handleRetry(m.messageId)}
                       >
@@ -592,13 +594,13 @@ export function SteeringConsole(props: {
                     <button
                       type="button"
                       className="sf-btn"
-                      style={{ padding: "2px 8px", fontSize: 16 }}
+                      style={{ padding: "1px 6px", fontSize: 12, border:0, color:"var(--sf-zone-accent)", background:"transparent" }}
                       onClick={() => {
                         setReplyThreadId(effectiveThreadId);
                         inputRef.current?.focus();
                       }}
                     >
-                      接续此讨论串
+                      <Glyph name="reply" size={14}/>回复
                     </button>
                   )}
                 </div>
@@ -614,7 +616,7 @@ export function SteeringConsole(props: {
                       display: "flex",
                       flexDirection: "column",
                       gap: 5,
-                      fontSize: 16,
+                      fontSize: 13,
                     }}
                   >
                     {detailReason && (
@@ -647,7 +649,7 @@ export function SteeringConsole(props: {
                             <button
                               type="button"
                               className="sf-btn"
-                              style={{ padding: "1px 7px", fontSize: 16 }}
+                              style={{ padding: "1px 7px", fontSize: 13 }}
                               onClick={() => props.openSession!(t.hostSessionId!)}
                             >
                               进入对话
@@ -676,7 +678,7 @@ export function SteeringConsole(props: {
             borderRadius: 8,
             background: "var(--sf-accent-soft)",
             border: "1px solid var(--sf-accent-border)",
-            fontSize: 16,
+            fontSize: 13,
             color: "var(--sf-accent)",
           }}
         >
@@ -686,7 +688,7 @@ export function SteeringConsole(props: {
           <button
             type="button"
             className="sf-btn"
-            style={{ padding: "2px 8px", fontSize: 16 }}
+            style={{ padding: "2px 8px", fontSize: 13 }}
             onClick={() => setReplyThreadId(null)}
           >
             改为新话题
@@ -695,14 +697,14 @@ export function SteeringConsole(props: {
       )}
 
       {/* Composer: Kind + Recipient + Textarea + Send */}
-      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+      <div className="sf-transmit">
+        <div className="sf-actions">
           <SfSelect
             ariaLabel="消息类型"
             value={msgKind}
             options={MSG_KIND_OPTIONS}
             onChange={setMsgKind}
-            style={{ minWidth: 126 }}
+            style={{ minWidth: 98 }}
           />
           {isMainSteeringRoom && (
             <SfSelect
@@ -710,12 +712,10 @@ export function SteeringConsole(props: {
               value={recipient}
               options={recipientOptions}
               onChange={setRecipient}
-              style={{ minWidth: 185 }}
+              style={{ minWidth: 135 }}
             />
           )}
-          <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-            回车发送 · Shift+回车换行
-          </span>
+
         </div>
 
         <div style={{ display: "flex", gap: 8, alignItems: "flex-end", minWidth: 0 }}>
@@ -726,7 +726,7 @@ export function SteeringConsole(props: {
             style={{ flex: 1, minWidth: 0, fontFamily: "var(--sf-font-sans)", resize: "vertical" }}
             placeholder={
               isMainSteeringRoom
-                ? "在推进小组发言（对齐总目标、关键成果、权重或直接 @ 指定成员）…"
+                ? "输入消息，@ 指定成员…"
                 : "在讨论组发言…"
             }
             value={msgBody}
@@ -744,9 +744,10 @@ export function SteeringConsole(props: {
             disabled={sending || !msgBody.trim() || !props.selectedRoomId}
             onClick={() => void handleSend()}
           >
-            {sending ? "发送中…" : "发送"}
+            <Glyph name="send" size={14}/>{sending ? "发送中…" : "发送"}
           </button>
         </div>
+        <small>Enter 发送　Shift + Enter 换行</small>
       </div>
       </div>
     </section>

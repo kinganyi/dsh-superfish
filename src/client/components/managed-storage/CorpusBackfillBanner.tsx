@@ -55,7 +55,7 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
           display: "flex",
           flexDirection: "column",
           gap: 6,
-          fontSize: 16,
+          fontSize: 13,
         }}
       >
         <div
@@ -83,7 +83,7 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
               <button
                 type="button"
                 className="sf-btn"
-                style={{ padding: "2px 8px", fontSize: 16 }}
+                style={{ padding: "2px 8px", fontSize: 13 }}
                 disabled={props.triggerBusy || backfill.running}
                 onClick={() => void props.onTriggerBackfill?.()}
               >
@@ -98,7 +98,7 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
             <LinearProgressBar percent={pct} height={5} tone="accent" />
             <div
               style={{
-                fontSize: 16,
+                fontSize: 13,
                 color: "var(--sf-ink-3)",
                 overflow: "hidden",
                 textOverflow: "ellipsis",
@@ -118,7 +118,7 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
             justifyContent: "space-between",
             alignItems: "center",
             gap: 6,
-            fontSize: 16,
+            fontSize: 13,
             color: "var(--sf-ink-3)",
             flexWrap: "wrap",
           }}
@@ -148,7 +148,7 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
         display: "flex",
         flexDirection: "column",
         gap: 5,
-        fontSize: 16,
+        fontSize: 13,
       }}
     >
       <div
@@ -170,7 +170,7 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
           </span>
         </div>
         {backfill.lastCompletedAt && (
-          <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+          <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
             上次完成：{formatIso(backfill.lastCompletedAt, "datetime")}
           </span>
         )}
@@ -184,7 +184,7 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
         <div
           className="sf-mono"
           style={{
-            fontSize: 16,
+            fontSize: 13,
             color: "var(--sf-ink-3)",
             overflow: "hidden",
             textOverflow: "ellipsis",
@@ -197,7 +197,7 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
       )}
 
       {backfill.lastError && (
-        <div style={{ fontSize: 16, color: "var(--sf-danger)" }}>
+        <div style={{ fontSize: 13, color: "var(--sf-danger)" }}>
           最近错误：{backfill.lastError}
         </div>
       )}

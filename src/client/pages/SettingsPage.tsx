@@ -1,28 +1,6 @@
-/**
- * SuperFish v2.6 `设置` Tab — 1040×780 系统内核与诊断控制台（System Kernel & Diagnostics Deck）.
- *
- * 版面契约（零卡套卡、齐平仪器台）：
- *  - `.sf-deck-shell` 满屏装载，顶部 `.sf-glass.sf-deck-bar` 光学状态栏；
- *  - 主体 `.sf-glass.sf-optic-stage.sf-deck-grid--narrow` 双栏齐平：
- *    左 = 248px 硬件模块导航轨（`// SUBSYSTEMS` 头 + 6 个 `.sf-queue-row` 子系统行 + 底部遥测摘要条）；
- *    右 = 无外层套盒的滚动控制台（`.sf-tech-head` 模块头 + `.sf-deck-scroll` 挂载区）。
- *
- * v2.6 性能契约（与宿主 SWR 缓存层协同）：
- *  - `/settings/overview` 是唯一首屏请求，且首帧直接由模块缓存同步水合（通常 0ms 命中，
- *    因为外壳已为偏好主题读过同一个 key），30s 内不重复请求；
- *  - `/llm/models` 彻底拆出首屏：它是一次逐供应商串行的宿主巡检，只有在人真正打开
- *    「模型路由与预算」之后才发，之后常驻 120s SWR 条目——再慢的供应商也拖不慢任何分组；
- *  - 6 个分组懒挂载后保活（`display` 切换而非卸载），回到「存储与语料分层」时
- *    reconcile / relocation 状态与四路请求都原样保留，不会重新发一遍。
- *
- * 六个子系统子模块 `src/client/pages/settings/*` 100% 透传原有 props 与 API 能力：
- *  01 `ExecutorsSection`       — 对外执行器探测、策略干跑、外发人工审批与旗舰主脑预设
- *  02 `ModelsBudgetSection`    — 后台并发预算与按供应商分组的模型路由
- *  03 `StorageCorpusSection`   — 托管目录迁移、四层水位、多宿主采集与令牌审计
- *  04 `PoliciesSection` + `AuditsSection` — 6 层策略试算、授权管理与四格留痕审计
- *  05 `PrefsSection`           — 主题同步、静默免打扰与偏好自动代答
- *  06 `HealthBackupSection`    — 三库健康、全量哈希链核验与分层在线热备
- */
+import { Glyph } from "../components/Icons.tsx";
+import { Seascape } from "../components/Seascape.tsx";
+import { settingsStyles } from "./settings/styles.ts";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
@@ -33,7 +11,7 @@ import {
   type SettingsOverviewDto,
 } from "../api.ts";
 import { uiMemory } from "../cache.ts";
-import { CoordTag, ErrorBanner, NoticeBanner, StatusDot, type Tone } from "../components/Primitives.tsx";
+import { ErrorBanner, NoticeBanner, StatusDot, type Tone } from "../components/Primitives.tsx";
 import { useSwrSuperfish } from "../hooks/useSwrSuperfish.ts";
 import type { ThemeMode } from "../theme.ts";
 import { AboutSection } from "./settings/AboutSection.tsx";
@@ -60,43 +38,43 @@ const MODULES: readonly SettingsModuleMeta[] = [
     id: "executors",
     no: "01",
     label: "执行器与外发",
-    duty: "CLI 探测、策略干跑与外发人工审批的放行前置",
+    duty: "管理执行器，测试连接与派发权限。外发操作需要人工审批。",
   },
   {
     id: "models",
     no: "02",
     label: "模型路由与预算",
-    duty: "后台并发上限与受控用途枚举绑定的默认模型",
+    duty: "设置后台并发上限，为不同任务指定默认模型。",
   },
   {
     id: "storage",
     no: "03",
     label: "存储与语料分层",
-    duty: "托管目录迁移、四层水位与多宿主采集令牌",
+    duty: "管理目录迁移、语料分层、接入来源、令牌与审计。",
   },
   {
     id: "security",
     no: "04",
     label: "权限策略与留痕",
-    duty: "6 层策略试算、中文授权与四格留痕审计",
+    duty: "试算权限、管理授权策略并查阅操作审计。",
   },
   {
     id: "prefs",
     no: "05",
     label: "交互偏好",
-    duty: "主题同步、静默免打扰与偏好自动代答",
+    duty: "调整界面主题、免打扰与自动代答。",
   },
   {
     id: "health",
     no: "06",
     label: "三库健康与热备",
-    duty: "三库状态、哈希链核验与分层在线热备",
+    duty: "检查数据库、校验哈希链并管理在线备份。",
   },
   {
     id: "about",
     no: "07",
     label: "关于",
-    duty: "插件名、运行时版本与数据目录坐标",
+    duty: "查看插件版本、运行环境与数据目录。",
   },
 ];
 
@@ -178,6 +156,7 @@ export function SettingsPage(props: {
   // External deep-link (e.g. from the knowledge-base root-missing banner).
   useEffect(() => {
     if (!requestedGroup) return;
+    setQuery("");
     setGroup(requestedGroup);
     onRequestedGroupHandled?.();
   }, [onRequestedGroupHandled, requestedGroup]);
@@ -298,227 +277,54 @@ export function SettingsPage(props: {
     }
   };
 
+  const [query,setQuery] = useState("");
+  const matches = MODULES.filter(m => [m.label,m.duty,m.id,m.no].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
+  const groupIcon = {executors:"executors",models:"branch",storage:"storage",security:"security",prefs:"settings",health:"pulse",about:"about"} as const;
+  const settingsRef = useRef<HTMLDivElement>(null);
+  useEffect(()=>{
+    if (!isActive) return;
+    const view = settingsRef.current?.closest(".sf-view");
+    if (view && view.scrollTop > 100) view.scrollTop = 0;
+  },[group]);
   return (
-    <div className="sf-deck-shell">
-      {/* ── 顶部光学状态栏 ───────────────────────────────────────────────── */}
-      <header className="sf-glass sf-deck-bar">
-        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" }}>
-          <CoordTag tone="accent">SYS·KERNEL</CoordTag>
-          <strong style={{ fontSize: 16, fontWeight: 650, letterSpacing: "-0.012em" }}>
-            系统内核与控制台
-          </strong>
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 9,
-              marginLeft: 2,
-              paddingLeft: 9,
-              borderLeft: "1px solid var(--sf-hairline)",
-            }}
-          >
-            {(
-              [
-                ["CTL", "control", "控制与治理库"],
-                ["MEM", "memory", "记忆与知识库"],
-                ["CRP", "corpus", "全域语料热库"],
-              ] as const
-            ).map(([tag, db, title]) => (
-              <span
-                key={tag}
-                title={`${title}：${props.health ? (props.health.databases[db].ok ? "健康" : "异常") : "读取中"}`}
-                style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
-              >
-                <StatusDot tone={dbTone(props.health?.databases[db].ok)} />
-                <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", letterSpacing: "0.03em" }}>
-                  {tag}
-                </span>
-              </span>
-            ))}
-          </div>
+    <div className="sf-page" ref={settingsRef}>
+      <style>{settingsStyles}</style>
+      <Seascape zone="system" title="系统设置" subtitle={<>
+        <StatusDot tone={dbTone(healthOk ?? undefined)}/>{healthOk === null ? "读取中" : healthOk ? "系统正常" : "需要检查"}
+        <span className="sf-mono">{props.health?.edition}</span> · {backups.length} 份快照
+      </>} actions={<>
+        <div className="sf-subtabs" role="group" aria-label="界面主题快速切换">
+          {THEME_ORDER.map(mode=><button key={mode} type="button" className="sf-subtab" data-active={themeMode===mode}
+            aria-pressed={themeMode===mode} disabled={themeSaving!==null} onClick={()=>void quickTheme(mode)}>
+            <i className="sf-mode" data-mode={mode}/>{themeSaving===mode?"切换中…":THEME_LABEL[mode]}
+          </button>)}
         </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 7, flexShrink: 0, marginLeft: "auto" }}>
-          <div className="sf-chip-bar" role="group" aria-label="界面主题快速切换">
-            {THEME_ORDER.map((mode) => (
-              <button
-                key={mode}
-                type="button"
-                className="sf-chip"
-                data-active={themeMode === mode ? "true" : "false"}
-                aria-pressed={themeMode === mode}
-                title={`界面主题：${THEME_LABEL[mode]}`}
-                disabled={themeSaving !== null}
-                onClick={() => void quickTheme(mode)}
-              >
-                {themeSaving === mode ? "同步中…" : THEME_LABEL[mode]}
-              </button>
-            ))}
-          </div>
-          <button
-            type="button"
-            className="sf-btn sf-btn-sm"
-            onClick={refreshAll}
-            disabled={refreshing}
-            title="重新读取设置总览与宿主模型目录"
-          >
-            {refreshing ? "刷新中…" : "刷新配置"}
-          </button>
-        </div>
-      </header>
-
-      {/* ── 双栏齐平仪器台 ───────────────────────────────────────────────── */}
-      <section className="sf-glass sf-optic-stage sf-deck-grid sf-deck-grid--narrow">
-        {/* 左：硬件模块导航轨 */}
-        <aside className="sf-deck-col">
-          <div className="sf-tech-head" style={{ flexShrink: 0 }}>
-            <span className="sf-tech-code">// SUBSYSTEMS</span>
-            <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", letterSpacing: "0.04em" }}>
-              {MODULES.length} MODULES
-            </span>
-          </div>
-
-          <div
-            className="sf-deck-scroll sf-pane-scroll"
-            role="tablist"
-            aria-label="设置子系统导航"
-            aria-orientation="vertical"
-          >
-            {MODULES.map((m) => {
-              const active = group === m.id;
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  role="tab"
-                  id={`sf-settings-tab-${m.id}`}
-                  aria-selected={active}
-                  aria-controls="sf-settings-panel"
-                  className="sf-queue-row"
-                  data-active={active ? "true" : "false"}
-                  title={`${m.no} · ${m.label} — ${m.duty}`}
-                  onClick={() => setGroup(m.id)}
-                >
-                  <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                    <span
-                      className="sf-mono"
-                      style={{
-                        fontSize: 16,
-                        fontWeight: 700,
-                        letterSpacing: "0.05em",
-                        flexShrink: 0,
-                        color: active ? "var(--sf-zone-accent)" : "var(--sf-ink-3)",
-                      }}
-                    >
-                      {m.no}
-                    </span>
-                    <strong
-                      style={{
-                        fontSize: 16,
-                        fontWeight: active ? 650 : 560,
-                        whiteSpace: "nowrap",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                      }}
-                    >
-                      {m.label}
-                    </strong>
-                  </span>
-                  <span
-                    className="sf-num"
-                    style={{
-                      display: "block",
-                      minWidth: 0,
-                      fontSize: 16,
-                      color: "var(--sf-ink-3)",
-                      whiteSpace: "nowrap",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                    }}
-                  >
-                    {telemetry(m.id)}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* 底部紧凑遥测摘要条 */}
-          <div className="sf-section-band" style={{ flexShrink: 0 }}>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 6,
-                fontSize: 16,
-                color: "var(--sf-ink-3)",
-              }}
-            >
-              <span className="sf-mono" title="当前生效的数据模型版本（来自 /health）">
-                SCHEMA {props.health?.edition ?? "—"}
-              </span>
-              <span className="sf-mono" title="已保存的分层在线热备快照总数">
-                {backups.length} 份快照
-              </span>
-            </div>
-            <button
-              type="button"
-              className="sf-chip"
-              data-active={showTechIds ? "true" : "false"}
-              aria-pressed={showTechIds}
-              style={{ alignSelf: "flex-start" }}
-              title="在权限策略与审计轨迹行内展开底层技术编码（策略标识 / 能力键 / 授权凭据）"
-              onClick={() => setShowTechIds((v) => !v)}
-            >
-              <StatusDot tone={showTechIds ? "accent" : "neutral"} />
-              底层技术编码
-            </button>
-          </div>
+        <button className="sf-btn sf-btn-sm" type="button" disabled={refreshing} onClick={refreshAll}><Glyph name="refresh" size={14}/>{refreshing?"刷新中…":"刷新配置"}</button>
+      </>}/>
+      <section className="sf-sys">
+        <aside className="sf-config-index">
+          <label><Glyph name="search" size={15}/><input type="search" aria-label="查找设置" placeholder="查找设置" value={query}
+            onChange={e=>setQuery(e.target.value)}
+            onKeyDown={e=>{
+              if(e.nativeEvent.isComposing) return;
+              if(e.key==="Enter" && matches[0]) {setGroup(matches[0].id);setQuery("");}
+              if(e.key==="Escape") setQuery("");
+            }}/></label>
+          <nav aria-label="设置分组">
+            {matches.length===0 && <button className="sf-btn sf-btn-sm" onClick={()=>setQuery("")}>无匹配项，清空搜索</button>}
+            {matches.map(m=><button key={m.id} className="sf-module" type="button" title={m.duty} aria-current={group===m.id?"page":undefined}
+              onClick={()=>{setQuery("");setGroup(m.id);}}>
+              <Glyph name={groupIcon[m.id]} size={17}/>
+              <span>{m.label}</span>
+              <small>{m.id==="about" ? "SuperFish" : telemetry(m.id)}</small>
+            </button>)}
+          </nav>
         </aside>
-
-        {/* 右：无外层套盒的滚动控制台（懒挂载后保活） */}
-        <section
-          className="sf-deck-col"
-          id="sf-settings-panel"
-          role="tabpanel"
-          aria-labelledby={`sf-settings-tab-${activeModule.id}`}
-        >
-          <div className="sf-tech-head" style={{ flexWrap: "wrap", gap: 8, flexShrink: 0 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: "1 1 auto" }}>
-              <span className="sf-tech-code">{activeModule.no}</span>
-              <strong style={{ fontSize: 16, fontWeight: 650, flexShrink: 0 }}>
-                {activeModule.label}
-              </strong>
-              <span
-                style={{
-                  fontSize: 16,
-                  color: "var(--sf-ink-3)",
-                  minWidth: 0,
-                  whiteSpace: "nowrap",
-                  overflow: "hidden",
-                  textOverflow: "ellipsis",
-                }}
-              >
-                {activeModule.duty}
-              </span>
-            </div>
-            {group === "security" && (
-              <button
-                type="button"
-                className="sf-chip"
-                data-active={showTechIds ? "true" : "false"}
-                aria-pressed={showTechIds}
-                style={{ flexShrink: 0 }}
-                title="在策略与审计行内展开底层技术编码"
-                onClick={() => setShowTechIds((v) => !v)}
-              >
-                <StatusDot tone={showTechIds ? "accent" : "neutral"} />
-                显示底层技术编码
-              </button>
-            )}
-          </div>
-
+        <section className="sf-sys-panel" aria-label={activeModule.label}>
+          <header>
+            <div><h2>{activeModule.label}</h2><p>{activeModule.duty}</p></div>
+            <span className="sf-index">{activeModule.no} / 07</span>
+          </header>
           {(bannerError || notice) && (
             <div
               style={{
@@ -542,8 +348,7 @@ export function SettingsPage(props: {
           )}
 
           <div
-            className="sf-deck-scroll sf-pane-scroll"
-            style={{ padding: "12px 14px", display: "flex", flexDirection: "column", gap: 10 }}
+            className="sf-config-content"
           >
             {visitedGroups.has("executors") && (
               <div style={groupStyle("executors")}>
@@ -636,8 +441,8 @@ export function SettingsPage(props: {
             )}
 
             {data === null && !bannerError && (
-              <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                正在挂载 {activeModule.no} 子系统遥测…（模型目录不参与首屏，绝不会拖慢这里）
+              <div className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+                正在读取设置…
               </div>
             )}
           </div>
