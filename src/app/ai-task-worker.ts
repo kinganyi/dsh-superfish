@@ -227,6 +227,11 @@ function createFunctionDraftTaskHandler(): AiTaskHandler<ParsedFunctionDraft> {
       const explicitMemIds = Array.isArray(task.payload.memEntryIds)
         ? task.payload.memEntryIds.map((m) => String(m).trim()).filter(Boolean)
         : [];
+      // Phase v2.7 (W5.4): carry registered cases into the draft prompt. Without them the model
+      // rewrote a function blind to what had actually gone right / wrong in past executions.
+      const explicitCaseIds = Array.isArray(task.payload.caseIds)
+        ? task.payload.caseIds.map((c) => String(c).trim()).filter(Boolean)
+        : [];
 
       // Stage 1 sync read: load current function detail + top-12 active memories
       const fnRes = functionId ? engine.getFunctionDetail(functionId) : null;
@@ -268,6 +273,25 @@ function createFunctionDraftTaskHandler(): AiTaskHandler<ParsedFunctionDraft> {
           )
         : `未找到现有职能详情（functionId=${functionId || "unknown"}）`;
 
+      const allCases = fn ? fn.cases.filter((c) => c.status === "active") : [];
+      const selectedCases = (
+        explicitCaseIds.length > 0
+          ? allCases.filter((c) => explicitCaseIds.includes(c.caseId))
+          : allCases
+      )
+        .slice(0, 6)
+        .map((c) => ({
+          caseId: c.caseId,
+          kind: c.kind,
+          title: c.title,
+          expectedBehavior: String(c.expectedBehavior ?? "").replace(/\s+/g, " ").trim().slice(0, 200),
+          avoidBehavior: String(c.avoidBehavior ?? "").replace(/\s+/g, " ").trim().slice(0, 200),
+        }));
+      const caseSection =
+        selectedCases.length > 0
+          ? `--- 关联案例（${selectedCases.length} 条，务必遵守其期望行为、规避其反例） ---\n${JSON.stringify(selectedCases, null, 2)}`
+          : "--- 关联案例 ---\n本次无历史案例参照（该职能尚无已登记案例）。请在 rootCause 中如实说明缺乏历史证据。";
+
       return {
         system: FUNCTION_DRAFT_SYSTEM_PROMPT,
         prompt: [
@@ -277,6 +301,7 @@ function createFunctionDraftTaskHandler(): AiTaskHandler<ParsedFunctionDraft> {
           explicitMemIds.length > 0 ? `重点参考记忆 ID: ${explicitMemIds.join(", ")}` : "",
           `--- 当前职能详情 ---\n${fnSection}`,
           `--- 相关活跃记忆（Top-12） ---\n${JSON.stringify(memDigest, null, 2)}`,
+          caseSection,
           "请输出严格 JSON 格式的修订草案（body, covers, doesNotCover, steps, whyChange, rootCause, prediction）。",
         ]
           .filter(Boolean)

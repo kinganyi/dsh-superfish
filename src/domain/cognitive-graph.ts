@@ -72,6 +72,12 @@ export interface BuildMemoryLinksBatchResult {
     readonly semantic: number;
     readonly same_scope: number;
   };
+  /**
+   * Phase v2.7 (W3.3): how many `fish:<code>` legacy source refs were seen. They are NOT linked
+   * (the original fish system is retired), but surfacing the count lets the panel explain why a
+   * memory has no upstream provenance instead of silently showing "0 edges".
+   */
+  readonly legacyFishRefCount: number;
 }
 
 export interface VaultTagStatView {

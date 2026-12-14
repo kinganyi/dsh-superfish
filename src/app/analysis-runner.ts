@@ -60,7 +60,12 @@ export interface AnalysisGroupHandler<TContext = unknown, TAcc = unknown> {
   readonly preferredModelKinds: readonly string[];
   readonly defaultChunkSize: number;
   formatItemLabel(chunk: ReadonlyArray<Record<string, unknown>>): string;
-  prepareContext?(engine: EngineForWorker, batch: AnalysisBatchView): TContext;
+  prepareContext?(
+    engine: EngineForWorker,
+    batch: AnalysisBatchView,
+    /** Phase v2.7 (W5.1): leading items of this batch, used to build a relevance query. */
+    sample?: ReadonlyArray<Record<string, unknown>>,
+  ): TContext;
   createAccumulator?(): TAcc;
   buildPrompt(
     chunk: ReadonlyArray<Record<string, unknown>>,
@@ -144,7 +149,69 @@ interface MemoryConsolidateContext extends BaseAnalysisContext {
   readonly existingFunctions: readonly FunctionSummaryDigest[];
 }
 
-function prefetchExistingMemories(engine: EngineForWorker, limit = 15): readonly ExistingMemoryDigest[] {
+/**
+ * Phase v2.7 (W5.1): relevance-first recall of existing memories.
+ *
+ * Before this, the de-dup prompt only ever saw the N MOST RECENTLY UPDATED memories
+ * (`listMemories` = `ORDER BY updated_at DESC`), so a semantic duplicate older than that window
+ * could never be detected and got re-proposed indefinitely. When a batch sample is available we
+ * now ask the federated (BM25 + bigram) index instead, and only fall back to recency ordering
+ * when relevance recall yields nothing.
+ */
+function prefetchExistingMemories(
+  engine: EngineForWorker,
+  limit = 15,
+  query?: string,
+): readonly ExistingMemoryDigest[] {
+  const cleanQuery = typeof query === "string" ? query.replace(/\s+/g, " ").trim() : "";
+  if (cleanQuery.length >= 4) {
+    try {
+      // `searchFederated` is intentionally NOT on the narrow `EngineForWorker` Pick list; probe it
+      // at runtime (same pattern as `interruptRunningBatchesOnDispose`) rather than widening the
+      // compile-time privilege surface.
+      const maybeExtended = engine as EngineForWorker & {
+        readonly searchFederated?: (params: {
+          query: string;
+          caller: "human" | "ai";
+          includeCorpus?: boolean;
+          limit?: number;
+        }) => {
+          readonly ok: boolean;
+          readonly data?: {
+            readonly hits?: ReadonlyArray<{
+              readonly source?: string;
+              readonly id?: string;
+              readonly title?: string;
+              readonly snippet?: string;
+              readonly meta?: Readonly<Record<string, unknown>>;
+            }>;
+          };
+        };
+      };
+      if (typeof maybeExtended.searchFederated === "function") {
+        const res = maybeExtended.searchFederated.call(engine, {
+          query: cleanQuery.slice(0, 240),
+          caller: "ai",
+          includeCorpus: false,
+          limit,
+        });
+        if (res && res.ok && res.data && Array.isArray(res.data.hits)) {
+          const digests = res.data.hits
+            .filter((h) => h.source === "memory" && typeof h.id === "string" && h.id.trim().length > 0)
+            .slice(0, limit)
+            .map((h) => ({
+              entryId: String(h.id).trim(),
+              title: String(h.title ?? "").replace(/\s+/g, " ").trim().slice(0, 120),
+              kind: String((h.meta as Record<string, unknown> | undefined)?.kind ?? "memory"),
+              summary: String(h.snippet ?? "").replace(/\s+/g, " ").trim().slice(0, 160),
+            }));
+          if (digests.length > 0) return digests;
+        }
+      }
+    } catch {
+      // Any retrieval failure degrades to the recency-ordered fallback below; never break the batch.
+    }
+  }
   try {
     const res = engine.listMemories({ limit });
     if (!res.ok) return [];
@@ -170,6 +237,30 @@ function prefetchVaultCategories(
   } catch {
     return [];
   }
+}
+
+/**
+ * Phase v2.7 (W5.1): turn the leading items of a batch into a short relevance query so the
+ * de-dup prompt can compare against SEMANTICALLY related memories instead of the newest ones.
+ */
+function buildSampleQuery(sample?: ReadonlyArray<Record<string, unknown>>): string {
+  if (!Array.isArray(sample) || sample.length === 0) return "";
+  const parts: string[] = [];
+  for (const it of sample.slice(0, 4)) {
+    if (!it || typeof it !== "object") continue;
+    const title = typeof (it as Record<string, unknown>).title === "string"
+      ? String((it as Record<string, unknown>).title).trim()
+      : "";
+    if (title.length > 0) {
+      parts.push(title);
+      continue;
+    }
+    const excerpt = typeof (it as Record<string, unknown>).excerpt === "string"
+      ? String((it as Record<string, unknown>).excerpt).trim()
+      : "";
+    if (excerpt.length > 0) parts.push(excerpt.slice(0, 80));
+  }
+  return parts.join(" ").replace(/\s+/g, " ").trim();
 }
 
 function prefetchActiveFunctions(engine: EngineForWorker): readonly FunctionSummaryDigest[] {
@@ -505,9 +596,9 @@ const VAULT_ANALYSIS_HANDLER: AnalysisGroupHandler<VaultAnalysisContext, void> =
     const head = rel || title || String(first.docId ?? "文档");
     return chunk.length > 1 ? `${head} 等 ${chunk.length} 篇文档` : head;
   },
-  prepareContext(engine) {
+  prepareContext(engine, _batch, sample) {
     return {
-      existingMemories: prefetchExistingMemories(engine, 15),
+      existingMemories: prefetchExistingMemories(engine, 15, buildSampleQuery(sample)),
       categoryVocabulary: prefetchVaultCategories(engine, 30),
     };
   },
@@ -551,9 +642,9 @@ const CORPUS_TRIAGE_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, void> = {
   preferredModelKinds: ["extract", "review"],
   defaultChunkSize: 6,
   formatItemLabel: formatCorpusItemLabel,
-  prepareContext(engine) {
+  prepareContext(engine, _batch, sample) {
     return {
-      existingMemories: prefetchExistingMemories(engine, 15),
+      existingMemories: prefetchExistingMemories(engine, 15, buildSampleQuery(sample)),
     };
   },
   buildPrompt(chunk, context) {
@@ -589,9 +680,9 @@ const CORPUS_DISTILL_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, CorpusDi
   preferredModelKinds: ["distill", "extract", "review"],
   defaultChunkSize: 4,
   formatItemLabel: formatCorpusItemLabel,
-  prepareContext(engine) {
+  prepareContext(engine, _batch, sample) {
     return {
-      existingMemories: prefetchExistingMemories(engine, 15),
+      existingMemories: prefetchExistingMemories(engine, 15, buildSampleQuery(sample)),
     };
   },
   createAccumulator: () => [],
@@ -680,6 +771,13 @@ function processConsolidateFunctionProposals(params: {
   readonly chunk: ReadonlyArray<Record<string, unknown>>;
   readonly context: MemoryConsolidateContext;
   readonly modelUsed: string;
+  /** Phase v2.7 (W4.1): collector for proposals intentionally dropped during normalization. */
+  readonly rejected?: Array<{
+    proposalKind: string;
+    reasonCode: string;
+    targetFunctionId?: string | null;
+    detail?: string;
+  }>;
 }): readonly NormalizedProposalBase[] {
   const fallbackCreateProposals: NormalizedProposalBase[] = [];
   if (!Array.isArray(params.raw)) return fallbackCreateProposals;
@@ -772,7 +870,17 @@ function processConsolidateFunctionProposals(params: {
             .map((id) => String(id).trim())
             .filter((id) => id.length > 0 && id !== targetFunctionId)
         : [];
-      if (sources.length === 0) continue; // Strict guard: merge proposals MUST cite non-empty sources
+      if (sources.length === 0) {
+        // Strict guard: merge proposals MUST cite non-empty sources. Phase v2.7 (W4.1): no longer a
+        // silent no-op — record it on the batch so operators can see why a merge never materialized.
+        params.rejected?.push({
+          proposalKind: "merge",
+          reasonCode: "EMPTY_MERGE_SOURCES",
+          targetFunctionId: targetFunctionId || null,
+          detail: "merge 提案未提供非空 mergeSourceIds（禁止无源合并与自合并），已丢弃该提案",
+        });
+        continue;
+      }
       mergeSourceIds = sources;
       mergeStrategy = "deep_copy"; // Decision A hard requirement
     }
@@ -811,7 +919,10 @@ function processConsolidateFunctionProposals(params: {
 
 const MEMORY_CONSOLIDATE_HANDLER: AnalysisGroupHandler<MemoryConsolidateContext, void> = {
   groupKind: "memory_consolidate",
-  preferredModelKinds: ["analysis_distill", "analysis_vault", "judge", "default"],
+  // Phase v2.7 (W5.2) BUGFIX: the previous list (`analysis_distill` / `analysis_vault` / `judge` /
+  // `default`) matched NO member of `DECIDER_KINDS`, so `resolveLlmRoute` could never bind a
+  // decider kind for this group and always fell through to the hard-coded default.
+  preferredModelKinds: ["memory_consolidate", "distill", "review"],
   defaultChunkSize: 6,
   formatItemLabel(chunk) {
     const first = chunk[0];
@@ -821,9 +932,9 @@ const MEMORY_CONSOLIDATE_HANDLER: AnalysisGroupHandler<MemoryConsolidateContext,
     const head = title ? `${id}「${title}」` : id;
     return chunk.length > 1 ? `${head} 等 ${chunk.length} 条记忆` : head;
   },
-  prepareContext(engine) {
+  prepareContext(engine, _batch, sample) {
     return {
-      existingMemories: prefetchExistingMemories(engine, 15),
+      existingMemories: prefetchExistingMemories(engine, 15, buildSampleQuery(sample)),
       existingFunctions: prefetchActiveFunctions(engine),
     };
   },
@@ -860,12 +971,19 @@ const MEMORY_CONSOLIDATE_HANDLER: AnalysisGroupHandler<MemoryConsolidateContext,
       .filter(Boolean)
       .map((id) => ({ kind: "memory" as const, id }));
     const memProposals = sanitizeProposals(parsedObj.proposals, chunkMemRefs);
+    const rejected: Array<{
+      proposalKind: string;
+      reasonCode: string;
+      targetFunctionId?: string | null;
+      detail?: string;
+    }> = [];
     const createFnProposals = processConsolidateFunctionProposals({
       engine,
       raw: parsedObj.functionProposals,
       chunk,
       context,
       modelUsed,
+      rejected,
     });
     const combinedProposals = [...memProposals, ...createFnProposals];
     return engine.updateAnalysisBatchProgress(batchId, {
@@ -874,6 +992,7 @@ const MEMORY_CONSOLIDATE_HANDLER: AnalysisGroupHandler<MemoryConsolidateContext,
       currentLabel: processedCount >= totalItems ? "正在汇总记忆整理批次…" : currentLabel,
       modelUsed,
       proposals: combinedProposals,
+      ...(rejected.length > 0 ? { rejectedProposals: rejected } : {}),
     });
   },
 };
@@ -1093,7 +1212,7 @@ export class AnalysisRunner {
 
     const handler = this.resolveHandler(batch.groupKind);
     // Stage 1 optional cognitive context prefetch BEFORE leaving SQLite (Phase C slot)
-    const context = handler.prepareContext ? handler.prepareContext(this.engine, batch) : undefined;
+    const context = handler.prepareContext ? handler.prepareContext(this.engine, batch, items.slice(0, 8)) : undefined;
     const acc = handler.createAccumulator ? handler.createAccumulator() : undefined;
 
     const route = await resolveLlmRoute({

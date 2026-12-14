@@ -1401,7 +1401,9 @@ export class M2BotsFunctionsStore {
         return {
           ok: false,
           code: "MERGE_STRATEGY_REQUIRED",
-          message: "合并提案必须显式声明 mergeStrategy='deep_copy' 及非空 mergeSourceIds",
+          message:
+            "合并提案必须显式声明 mergeStrategy='deep_copy' 及非空 mergeSourceIds；"
+            + "来源职能须从既有职能中选择（不允许自合并），且案例与步骤一律深拷贝而非共享引用",
         };
       }
     }
@@ -1474,6 +1476,13 @@ export class M2BotsFunctionsStore {
       ? ctx.doesNotCover.map(String)
       : parseJsonSafe<string[]>(fnRow.does_not_cover_json, []);
 
+    // Phase v2.7 (W4.3): a `deprecate` proposal must actually RETIRE the function on publish.
+    // Before this, approving a deprecate proposal only published a revision whose body said
+    // "建议废弃该职能" while `sf_functions.status` stayed `published` — a dead-end closure.
+    // Strictly Human-Gate: this transition only happens via the owner-gated publish path.
+    const isDeprecateProposal = String(ctx.proposalKind ?? "").trim().toLowerCase() === "deprecate";
+    const nextFunctionStatus = isDeprecateProposal ? "deprecated" : "published";
+
     inImmediateTx(this.db, () => {
       this.db
         .prepare(
@@ -1498,7 +1507,7 @@ export class M2BotsFunctionsStore {
       this.db
         .prepare(
           `UPDATE sf_functions
-           SET status = 'published',
+           SET status = ?,
                revision = ?,
                current_revision_id = ?,
                covers_json = ?,
@@ -1509,6 +1518,7 @@ export class M2BotsFunctionsStore {
            WHERE function_id = ?`,
         )
         .run(
+          nextFunctionStatus,
           revNum,
           revisionId,
           JSON.stringify(nextCovers),
@@ -1528,9 +1538,10 @@ export class M2BotsFunctionsStore {
           actorId,
           revNum,
           JSON.stringify({
-            action: "revision_published",
+            action: isDeprecateProposal ? "revision_published_and_deprecated" : "revision_published",
             revisionId,
             revision: revNum,
+            ...(isDeprecateProposal ? { deprecated_via_proposal: true } : {}),
             approvalId: approvalId ?? null,
           }),
           now,

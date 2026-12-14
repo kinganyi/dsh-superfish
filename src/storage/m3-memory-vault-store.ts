@@ -404,9 +404,10 @@ export class M3MemoryVaultStore {
         }
 
         // Validate supersedes target (must exist AND belong to the exact same scopeKind + scopeId)
+        let inheritedTagsJson: string | null = null;
         if (cleanSupersedesId) {
           const oldEntry = this.memoryDb
-            .prepare("SELECT entry_id, scope_kind, scope_id, status FROM mem_entries WHERE entry_id = ? LIMIT 1")
+            .prepare("SELECT entry_id, scope_kind, scope_id, status, tags_json FROM mem_entries WHERE entry_id = ? LIMIT 1")
             .get(cleanSupersedesId);
           if (!oldEntry) {
             return { status: "supersede_not_found", targetId: cleanSupersedesId };
@@ -419,6 +420,13 @@ export class M3MemoryVaultStore {
               targetId: cleanSupersedesId,
               expectedScope: `${oldScopeKind}:${oldScopeId}`,
             };
+          }
+          // Phase v2.7 (W3.2): tag inheritance — when superseding without explicit tags, carry
+          // over the predecessor's tags so that refinement never silently drops graph coloring.
+          const explicitTags = input.tags ?? [];
+          if (explicitTags.length === 0) {
+            const oldTagsJson = typeof oldEntry.tags_json === "string" ? oldEntry.tags_json.trim() : "";
+            if (oldTagsJson.length > 2) inheritedTagsJson = oldTagsJson;
           }
         }
 
@@ -446,7 +454,7 @@ export class M3MemoryVaultStore {
               input.kind,
               input.title.trim(),
               input.body,
-              JSON.stringify(input.tags ?? []),
+              inheritedTagsJson ?? JSON.stringify(input.tags ?? []),
               JSON.stringify(input.sourceRefs ?? []),
               aiVisible,
               cleanSupersedesId,
@@ -478,6 +486,30 @@ export class M3MemoryVaultStore {
             .prepare("UPDATE mem_entries SET status = 'superseded', updated_at = ? WHERE entry_id = ? AND status = 'active'")
             .run(now, cleanSupersedesId);
           this.linkMemoriesInTx(entryId, cleanSupersedesId, "supersedes", 1.0, input.createdById, now);
+        }
+
+        // Phase v2.7 (W3.1): single-write `same_scope` edges. Without this, the AI right-brain graph
+        // only gains edges when a human clicks "构建记忆关联边", so incremental writes stay isolated.
+        // Bounded to <=8 most-recent peers with weight 0.25 (matches `buildMemoryLinksBatch` caliber).
+        const sameScopePeers = this.memoryDb
+          .prepare(
+            `SELECT entry_id
+             FROM mem_entries
+             WHERE status = 'active' AND entry_id <> ?
+               AND scope_kind = ? AND scope_id = ? AND kind = ?
+             ORDER BY updated_at DESC, entry_id ASC
+             LIMIT 8`,
+          )
+          .all(entryId, input.scopeKind, input.scopeId, input.kind);
+        for (const peer of sameScopePeers) {
+          this.linkMemoriesInTx(
+            entryId,
+            String(peer.entry_id),
+            "same_scope",
+            0.25,
+            "batch:inline_same_scope",
+            now,
+          );
         }
 
         this.memoryDb.prepare("INSERT INTO mem_utility (entry_id) VALUES (?)").run(entryId);
@@ -2424,6 +2456,7 @@ export class M3MemoryVaultStore {
         entriesScanned: 0,
         createdTotal: 0,
         byRel: { supersedes: 0, provenance: 0, semantic: 0, same_scope: 0 },
+        legacyFishRefCount: 0,
       };
     }
 
@@ -2454,7 +2487,11 @@ export class M3MemoryVaultStore {
     }
 
     // 2. `provenance` edges (shared corpus_segment / vault_doc references)
-    const extractProvenanceKeys = (refs: readonly unknown[]): string[] => {
+    // Phase v2.7 (W3.3): legacy `admission:<id>` refs are expanded ONE level through
+    // `mem_admissions.source_refs_json`, so pre-v2.5 memories can still form provenance edges.
+    // Legacy `fish:<code>` refs are acknowledged but never linked (their source is unreachable).
+    let legacyFishRefCount = 0;
+    const extractProvenanceKeys = (refs: readonly unknown[], depth = 0): string[] => {
       const keys = new Set<string>();
       for (const sr of refs) {
         if (typeof sr === "string") {
@@ -2465,6 +2502,19 @@ export class M3MemoryVaultStore {
             || clean.startsWith("corpus:")
           ) {
             keys.add(clean);
+          } else if (clean.startsWith("admission:") && depth < 2) {
+            const admId = clean.slice("admission:".length).trim();
+            if (admId) {
+              const adm = this.memoryDb
+                .prepare("SELECT source_refs_json FROM mem_admissions WHERE proposal_id = ? LIMIT 1")
+                .get(admId);
+              if (adm) {
+                const nested = parseJsonSafe<unknown[]>(adm.source_refs_json, []);
+                for (const nk of extractProvenanceKeys(nested, depth + 1)) keys.add(nk);
+              }
+            }
+          } else if (clean.startsWith("fish:")) {
+            legacyFishRefCount += 1;
           }
           continue;
         }
@@ -2611,6 +2661,7 @@ export class M3MemoryVaultStore {
       entriesScanned: entries.length,
       createdTotal,
       byRel,
+      legacyFishRefCount,
     };
   }
 
@@ -2878,10 +2929,13 @@ export class M3MemoryVaultStore {
     // v2.6: never pull the full `body` column here. Only the first 160 chars ever feed the token
     // index, and the remaining 85%+ of the JSON payload was pure SQLite->JS string copying
     // (34.6 ms of the 520 ms cold request).
+    // v2.7 (W3.3b): `source_refs_json` is sliced to 200 bytes — just enough to spot a legacy
+    // `fish:` prefix, without reintroducing the full-payload copy this pass removed.
     const memRows = this.memoryDb
       .prepare(
         `SELECT entry_id, scope_kind, scope_id, kind, title, SUBSTR(body, 1, 160) AS body_head,
-                tags_json, ai_visible, decay_class, status, updated_at
+                tags_json, ai_visible, decay_class, status, updated_at,
+                SUBSTR(source_refs_json, 1, 200) AS source_refs_head
          FROM mem_entries
          WHERE status = 'active'
          ORDER BY updated_at DESC`,
@@ -2901,6 +2955,7 @@ export class M3MemoryVaultStore {
         readonly aiVisible: boolean;
         readonly decayClass: string;
         readonly tokenSet: Set<string>;
+        readonly legacyFishSource: boolean;
       }
     >();
     const aiTagFreq = new Map<string, number>();
@@ -2923,6 +2978,7 @@ export class M3MemoryVaultStore {
       const bodyHead = String(m.body_head ?? "");
       const scopeKind = String(m.scope_kind);
       const scopeId = String(m.scope_id);
+      const legacyFishSource = /fish:/.test(String(m.source_refs_head ?? ""));
       const tokenSet = new Set(tokenize(`${title} ${tags.join(" ")} ${bodyHead}`));
       memOrderById.set(entryId, memOrder);
       memOrder += 1;
@@ -2950,6 +3006,7 @@ export class M3MemoryVaultStore {
         aiVisible: Number(m.ai_visible ?? 1) === 1,
         decayClass: String(m.decay_class ?? "slow"),
         tokenSet,
+        legacyFishSource,
       });
     }
 
@@ -3212,6 +3269,10 @@ export class M3MemoryVaultStore {
             tags: m.tags,
             decayClass: m.decayClass,
             aiVisible: m.aiVisible,
+            // Phase v2.7 (W3.3b): the fish life-system is retired, so an `fish:<code>` source ref
+            // can never be resolved to a real upstream node. Surface it instead of silently
+            // rendering the node as "no provenance".
+            ...(m.legacyFishSource ? { provenanceUnavailable: "legacy_fish_source" } : {}),
           },
         };
       })

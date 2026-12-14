@@ -131,6 +131,17 @@ export interface AnalysisBatchProgressPatch {
   readonly currentLabel?: string;
   readonly modelUsed?: string;
   readonly errorMessage?: string | null;
+  /**
+   * Phase v2.7 (W4.1): proposals that were deliberately DROPPED during normalization, recorded so
+   * that "merge proposal without sources" stops being a silent no-op. Appended (not replaced) per
+   * chunk, so a batch accumulates the full rejection ledger in `summary_json.rejectedProposals`.
+   */
+  readonly rejectedProposals?: ReadonlyArray<{
+    readonly proposalKind: string;
+    readonly reasonCode: string;
+    readonly targetFunctionId?: string | null;
+    readonly detail?: string;
+  }>;
   readonly startedAt?: string | null;
   readonly finishedAt?: string | null;
   readonly classifications?: ReadonlyArray<{
