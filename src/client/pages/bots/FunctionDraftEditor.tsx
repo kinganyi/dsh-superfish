@@ -444,8 +444,8 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
       {/* Header & Revision Creation Actions */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <div>
-          <strong style={{ fontSize: 14 }}>修订历史与草案编辑器 ({revisions.length})</strong>
-          <div style={{ fontSize: 12, color: "var(--sf-ink-3)", marginTop: 1 }}>
+          <strong style={{ fontSize: 18 }}>修订历史与草案编辑器 ({revisions.length})</strong>
+          <div style={{ fontSize: 16, color: "var(--sf-ink-3)", marginTop: 1 }}>
             已上线版本只读保护不可原地篡改；起草新修订后可人工全字段编辑，经人类所有者确认后发布生效
           </div>
         </div>
@@ -490,7 +490,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
             gap: 8,
           }}
         >
-          <strong style={{ fontSize: 12.5 }}>委托 AI 后台起草新修订草案（绝不自动发布，产出后仍由您编辑与拍板）</strong>
+          <strong style={{ fontSize: 16 }}>委托 AI 后台起草新修订草案（绝不自动发布，产出后仍由您编辑与拍板）</strong>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <SfSelect
               ariaLabel="AI 起草提案类型"
@@ -535,14 +535,14 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
           }}
         >
           <div>
-            <strong style={{ fontSize: 13 }}>合并其他职能到「{fnDetail.name}」（深拷贝策略）</strong>
-            <div style={{ fontSize: 12, color: "var(--sf-ink-2)", marginTop: 2 }}>
+            <strong style={{ fontSize: 16 }}>合并其他职能到「{fnDetail.name}」（深拷贝策略）</strong>
+            <div style={{ fontSize: 16, color: "var(--sf-ink-2)", marginTop: 2 }}>
               将把所选来源职能的全部步骤与案例深拷贝入本职能新版本，原职能标记为「已弃用」只读保留，绝不破坏历史记录。
             </div>
           </div>
 
           {mergeCandidates.length === 0 ? (
-            <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
+            <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
               当前没有可合并的其他活跃职能。
             </div>
           ) : (
@@ -577,7 +577,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                       borderRadius: 6,
                       background: checked ? "var(--sf-accent-soft)" : "transparent",
                       cursor: "pointer",
-                      fontSize: 12.5,
+                      fontSize: 16,
                     }}
                   >
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0 }}>
@@ -589,7 +589,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                       <strong>{cand.name}</strong>
                       <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
                     </span>
-                    <span style={{ fontSize: 11.5, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>
+                    <span style={{ fontSize: 16, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>
                       {cand.stepCount} 步 · {cand.caseCount} 用例
                     </span>
                   </label>
@@ -629,7 +629,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
 
       {/* Revision History List */}
       {revisions.length === 0 ? (
-        <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
+        <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
           当前尚无修订历史记录，点击上方「手动起草新修订」或「让 AI 起草新修订」即可开始迭代。
         </div>
       ) : (
@@ -659,7 +659,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
               >
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    <strong style={{ fontSize: 13 }}>v{rev.revision}</strong>
+                    <strong style={{ fontSize: 16 }}>v{rev.revision}</strong>
                     <Badge tone={meta.tone}>{meta.label}</Badge>
                     {rev.revisionId === fnDetail.currentRevisionId && (
                       <Badge tone="accent">当前生效版</Badge>
@@ -668,7 +668,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                       <button
                         type="button"
                         className="sf-btn"
-                        style={{ padding: "1px 6px", fontSize: 11 }}
+                        style={{ padding: "1px 6px", fontSize: 16 }}
                         onClick={(ev) => {
                           ev.stopPropagation();
                           onInspectProvenance?.("memory", rev.memEntryId!);
@@ -680,17 +680,17 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                       </button>
                     )}
                   </div>
-                  <span className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>
+                  <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                     {formatIso(rev.publishedAt ?? rev.updatedAt ?? rev.createdAt, "minute")}
                   </span>
                 </div>
                 {rev.whyChange && (
-                  <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
+                  <div style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>
                     变更理由：{rev.whyChange}
                   </div>
                 )}
                 {(predSummary || obsSummary) && (
-                  <div style={{ fontSize: 11.5, color: "var(--sf-ink-3)", display: "flex", gap: 10, flexWrap: "wrap" }}>
+                  <div style={{ fontSize: 16, color: "var(--sf-ink-3)", display: "flex", gap: 10, flexWrap: "wrap" }}>
                     {predSummary && <span>预期改善：{predSummary}</span>}
                     {obsSummary && <span style={{ color: "var(--sf-ok)" }}>实测观测：{obsSummary}</span>}
                   </div>
@@ -716,7 +716,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
         >
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <strong style={{ fontSize: 13.5 }}>正在查看修订 v{selectedRev.revision}</strong>
+              <strong style={{ fontSize: 16 }}>正在查看修订 v{selectedRev.revision}</strong>
               <Badge tone={FUNCTION_REVISION_STATUS_META[selectedRev.status]?.tone ?? "neutral"}>
                 {FUNCTION_REVISION_STATUS_META[selectedRev.status]?.label ?? selectedRev.status}
               </Badge>
@@ -727,7 +727,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
               )}
             </div>
             {selectedRev.proposedBy && (
-              <span style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+              <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                 起草方：{selectedRev.proposedBy}
               </span>
             )}
@@ -742,7 +742,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                 background: "var(--sf-warn-soft)",
                 border: "1px solid var(--sf-warn-border)",
                 color: "var(--sf-warn)",
-                fontSize: 12,
+                fontSize: 16,
               }}
             >
               {selectedRev.status === "published"
@@ -753,7 +753,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
 
           {/* Body */}
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink-2)" }}>职能正文（Markdown 指导手册）</span>
+            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>职能正文（Markdown 指导手册）</span>
             <textarea
               className="sf-textarea"
               rows={5}
@@ -767,7 +767,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
           {/* Covers & Does Not Cover */}
           <div className="sf-grid-2" style={{ gap: 10 }}>
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink-2)" }}>
+              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>
                 覆盖边界（每行或逗号分隔）
               </span>
               <textarea
@@ -780,7 +780,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
               />
             </label>
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink-2)" }}>
+              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>
                 不覆盖边界（红线护栏，每行或逗号分隔）
               </span>
               <textarea
@@ -797,7 +797,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
           {/* Why Change & Prediction Target */}
           <div className="sf-grid-2" style={{ gap: 10 }}>
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink-2)" }}>变更理由</span>
+              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>变更理由</span>
               <input
                 className="sf-input"
                 disabled={!editable || busyAction !== null}
@@ -807,7 +807,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
               />
             </label>
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink-2)" }}>
+              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>
                 预期改善目标（自动封装入记分卡）
               </span>
               <input
@@ -823,14 +823,14 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
           {/* Visual Steps Editor */}
           <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: 12.5, fontWeight: 600, color: "var(--sf-ink-2)" }}>
+              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>
                 标准执行步骤编辑器 ({stepsDraft.length} 步)
               </span>
               {editable && (
                 <button
                   type="button"
                   className="sf-btn"
-                  style={{ padding: "2px 9px", fontSize: 11.5 }}
+                  style={{ padding: "2px 9px", fontSize: 16 }}
                   disabled={busyAction !== null}
                   onClick={addStep}
                 >
@@ -840,7 +840,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
             </div>
 
             {stepsDraft.length === 0 ? (
-              <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
+              <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                 当前修订尚未配置步骤。{editable ? "可点击「+ 新增步骤」逐条编排执行指令与验收口径。" : ""}
               </div>
             ) : (
@@ -875,7 +875,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                           <button
                             type="button"
                             className="sf-btn"
-                            style={{ padding: "2px 7px", fontSize: 11 }}
+                            style={{ padding: "2px 7px", fontSize: 16 }}
                             disabled={idx === 0 || busyAction !== null}
                             onClick={() => moveStep(idx, -1)}
                           >
@@ -884,7 +884,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                           <button
                             type="button"
                             className="sf-btn"
-                            style={{ padding: "2px 7px", fontSize: 11 }}
+                            style={{ padding: "2px 7px", fontSize: 16 }}
                             disabled={idx === stepsDraft.length - 1 || busyAction !== null}
                             onClick={() => moveStep(idx, 1)}
                           >
@@ -893,7 +893,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                           <button
                             type="button"
                             className="sf-btn"
-                            style={{ padding: "2px 7px", fontSize: 11, color: "var(--sf-danger)" }}
+                            style={{ padding: "2px 7px", fontSize: 16, color: "var(--sf-danger)" }}
                             disabled={busyAction !== null}
                             onClick={() => removeStep(idx)}
                           >
@@ -924,7 +924,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                           display: "inline-flex",
                           alignItems: "center",
                           gap: 5,
-                          fontSize: 12,
+                          fontSize: 16,
                           color: "var(--sf-ink-2)",
                           whiteSpace: "nowrap",
                         }}

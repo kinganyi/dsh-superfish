@@ -38,8 +38,8 @@ export function PrefsSection(props: PrefsSectionProps): ReactNode {
     <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
         <div>
-          <strong style={{ fontSize: 14 }}>界面主题</strong>
-          <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
+          <strong style={{ fontSize: 18 }}>界面主题</strong>
+          <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
             默认实时同步 DSH 宿主的浅色与深色模式切换（自动持久化）。
           </div>
         </div>
@@ -60,8 +60,8 @@ export function PrefsSection(props: PrefsSectionProps): ReactNode {
 
       <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 14, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
         <div>
-          <strong style={{ fontSize: 14 }}>静默免打扰模式</strong>
-          <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
+          <strong style={{ fontSize: 18 }}>静默免打扰模式</strong>
+          <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
             开启后仅保留导航角标提示，减少工作过程中的主动打断。
           </div>
         </div>
@@ -77,8 +77,8 @@ export function PrefsSection(props: PrefsSectionProps): ReactNode {
 
       <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 14, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
         <div>
-          <strong style={{ fontSize: 14 }}>基于个人偏好的自动代答（非工作线通用会话）</strong>
-          <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
+          <strong style={{ fontSize: 18 }}>基于个人偏好的自动代答（非工作线通用会话）</strong>
+          <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
             默认关闭。开启后，仅当存在您已采纳且对 AI 可见的「个人偏好/长期规则」明确命中时才透明代答；项目工作线内的执行 BOT 提问则优先走各项目的「负责人现场代答」机制。
           </div>
         </div>

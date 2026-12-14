@@ -419,7 +419,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, flexWrap: "wrap" }}>
         <div style={{ minWidth: 0, flex: 1 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <strong style={{ fontSize: 14.5 }}>{props.title}</strong>
+            <strong style={{ fontSize: 18 }}>{props.title}</strong>
             <Badge tone={sideKey === "human" ? "ok" : "accent"}>
               {nodes.length} 节点 · {edges.length} 边
             </Badge>
@@ -427,13 +427,13 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
               <Badge tone="warn">库内共 {side.totalNodesInDb} 节点（已按度数截断）</Badge>
             )}
           </div>
-          <div style={{ fontSize: 12, color: "var(--sf-ink-3)", marginTop: 2 }}>{props.subtitle}</div>
+          <div style={{ fontSize: 16, color: "var(--sf-ink-3)", marginTop: 2 }}>{props.subtitle}</div>
         </div>
         {focusId && (
           <button
             type="button"
             className="sf-btn"
-            style={{ padding: "3px 8px", fontSize: 11.5 }}
+            style={{ padding: "3px 8px", fontSize: 16 }}
             onClick={() => props.onFocusChange(null)}
             title={`当前聚焦：${focusedNodeLabel ?? focusId}`}
           >
@@ -457,7 +457,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <span style={{ fontSize: 12, color: "var(--sf-ink-2)", whiteSpace: "nowrap" }}>展示深度</span>
+          <span style={{ fontSize: 16, color: "var(--sf-ink-2)", whiteSpace: "nowrap" }}>展示深度</span>
           <SfSelect
             ariaLabel={`${props.title}展示深度`}
             value={depthToString(depth)}
@@ -468,11 +468,11 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-          <span style={{ fontSize: 12, color: "var(--sf-ink-2)", whiteSpace: "nowrap" }}>缩放</span>
+          <span style={{ fontSize: 16, color: "var(--sf-ink-2)", whiteSpace: "nowrap" }}>缩放</span>
           <button
             type="button"
             className="sf-btn"
-            style={{ padding: "2px 7px", fontSize: 12 }}
+            style={{ padding: "2px 7px", fontSize: 16 }}
             aria-label={`${props.title}缩小`}
             disabled={zoomPct <= ZOOM_MIN}
             onClick={() => setZoomPct((z) => Math.max(ZOOM_MIN, z - ZOOM_STEP))}
@@ -492,20 +492,20 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
           <button
             type="button"
             className="sf-btn"
-            style={{ padding: "2px 7px", fontSize: 12 }}
+            style={{ padding: "2px 7px", fontSize: 16 }}
             aria-label={`${props.title}放大`}
             disabled={zoomPct >= ZOOM_MAX}
             onClick={() => setZoomPct((z) => Math.min(ZOOM_MAX, z + ZOOM_STEP))}
           >
             +
           </button>
-          <span className="sf-num" style={{ fontSize: 11.5, color: "var(--sf-ink-3)", minWidth: 36, textAlign: "right" }}>
+          <span className="sf-num" style={{ fontSize: 16, color: "var(--sf-ink-3)", minWidth: 36, textAlign: "right" }}>
             {zoomPct}%
           </span>
           <button
             type="button"
             className="sf-btn"
-            style={{ padding: "2px 7px", fontSize: 11.5 }}
+            style={{ padding: "2px 7px", fontSize: 16 }}
             onClick={handleResetView}
           >
             重置
@@ -519,7 +519,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
           <button
             type="button"
             className={`sf-btn ${activeTag === "" ? "sf-btn-primary" : ""}`}
-            style={{ padding: "2px 8px", fontSize: 11 }}
+            style={{ padding: "2px 8px", fontSize: 16 }}
             onClick={() => setActiveTag("")}
           >
             全部标签
@@ -535,7 +535,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
                 onClick={() => setActiveTag((prev) => (prev === tag ? "" : tag))}
                 style={{
                   padding: "2px 8px",
-                  fontSize: 11,
+                  fontSize: 16,
                   borderColor: selected ? c.stroke : "var(--sf-border)",
                   background: selected ? c.fill : "var(--sf-surface)",
                   color: selected ? "#ffffff" : "var(--sf-ink-2)",
@@ -579,7 +579,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
               alignItems: "center",
               justifyContent: "center",
               color: "var(--sf-ink-3)",
-              fontSize: 13,
+              fontSize: 16,
             }}
           >
             正在构图加载中…
@@ -596,7 +596,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
               padding: 20,
               textAlign: "center",
               color: "var(--sf-ink-3)",
-              fontSize: 12.5,
+              fontSize: 16,
             }}
           >
             <strong>暂无可展示的图谱节点</strong>
@@ -826,7 +826,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
             borderRadius: 2,
             background: "var(--sf-surface)",
             border: "1px solid var(--sf-border)",
-            fontSize: 10.5,
+            fontSize: 16,
             color: "var(--sf-ink-3)",
             pointerEvents: "none",
           }}
@@ -854,7 +854,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
           <>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
-                <strong style={{ fontSize: 13, wordBreak: "break-word" }}>{selectedNode.label}</strong>
+                <strong style={{ fontSize: 16, wordBreak: "break-word" }}>{selectedNode.label}</strong>
                 <Badge tone="accent">{NODE_KIND_ZH[selectedNode.kind]}</Badge>
                 {selectedNode.colorTag && <Badge tone="neutral">{selectedNode.colorTag}</Badge>}
                 <Badge tone="neutral">跳层 {selectedNode.hop}</Badge>
@@ -864,7 +864,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
                 <button
                   type="button"
                   className="sf-btn sf-btn-primary"
-                  style={{ padding: "3px 9px", fontSize: 11.5 }}
+                  style={{ padding: "3px 9px", fontSize: 16 }}
                   disabled={focusId === selectedNode.id}
                   onClick={() => props.onFocusChange(selectedNode.id)}
                 >
@@ -873,14 +873,14 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
                 <button
                   type="button"
                   className="sf-btn"
-                  style={{ padding: "3px 9px", fontSize: 11.5 }}
+                  style={{ padding: "3px 9px", fontSize: 16 }}
                   onClick={() => props.onOpenProvenance(selectedNode.kind, selectedNode.id)}
                 >
                   查看两跳溯源
                 </button>
               </div>
             </div>
-            <div style={{ fontSize: 11.5, color: "var(--sf-ink-2)", display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <div style={{ fontSize: 16, color: "var(--sf-ink-2)", display: "flex", gap: 8, flexWrap: "wrap" }}>
               <span>相邻边 {incidentEdges.length} 条</span>
               {incidentEdges.slice(0, 4).map((e) => {
                 const otherId = e.from === selectedNode.id ? e.to : e.from;
@@ -894,7 +894,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
             </div>
           </>
         ) : (
-          <div style={{ fontSize: 12, color: "var(--sf-ink-3)", margin: "auto 0" }}>
+          <div style={{ fontSize: 16, color: "var(--sf-ink-3)", margin: "auto 0" }}>
             点击画布中的任意节点，可高亮其相邻脉络、切换为聚焦中心或打开两跳溯源弹窗；拖拽空白处可平移视角。
           </div>
         )}

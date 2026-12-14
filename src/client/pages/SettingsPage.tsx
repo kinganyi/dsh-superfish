@@ -36,6 +36,7 @@ import { uiMemory } from "../cache.ts";
 import { CoordTag, ErrorBanner, NoticeBanner, StatusDot, type Tone } from "../components/Primitives.tsx";
 import { useSwrSuperfish } from "../hooks/useSwrSuperfish.ts";
 import type { ThemeMode } from "../theme.ts";
+import { AboutSection } from "./settings/AboutSection.tsx";
 import { AuditsSection } from "./settings/AuditsSection.tsx";
 import { ExecutorsSection } from "./settings/ExecutorsSection.tsx";
 import { HealthBackupSection } from "./settings/HealthBackupSection.tsx";
@@ -44,7 +45,7 @@ import { PoliciesSection } from "./settings/PoliciesSection.tsx";
 import { PrefsSection } from "./settings/PrefsSection.tsx";
 import { StorageCorpusSection } from "./settings/StorageCorpusSection.tsx";
 
-export type SettingsGroupId = "models" | "executors" | "storage" | "prefs" | "security" | "health";
+export type SettingsGroupId = "models" | "executors" | "storage" | "prefs" | "security" | "health" | "about";
 
 interface SettingsModuleMeta {
   readonly id: SettingsGroupId;
@@ -90,6 +91,12 @@ const MODULES: readonly SettingsModuleMeta[] = [
     no: "06",
     label: "三库健康与热备",
     duty: "三库状态、哈希链核验与分层在线热备",
+  },
+  {
+    id: "about",
+    no: "07",
+    label: "关于",
+    duty: "插件名、运行时版本与数据目录坐标",
   },
 ];
 
@@ -297,7 +304,7 @@ export function SettingsPage(props: {
       <header className="sf-glass sf-deck-bar">
         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" }}>
           <CoordTag tone="accent">SYS·KERNEL</CoordTag>
-          <strong style={{ fontSize: 13.5, fontWeight: 650, letterSpacing: "-0.012em" }}>
+          <strong style={{ fontSize: 16, fontWeight: 650, letterSpacing: "-0.012em" }}>
             系统内核与控制台
           </strong>
           <div
@@ -323,7 +330,7 @@ export function SettingsPage(props: {
                 style={{ display: "inline-flex", alignItems: "center", gap: 4 }}
               >
                 <StatusDot tone={dbTone(props.health?.databases[db].ok)} />
-                <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)", letterSpacing: "0.03em" }}>
+                <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", letterSpacing: "0.03em" }}>
                   {tag}
                 </span>
               </span>
@@ -366,8 +373,8 @@ export function SettingsPage(props: {
         <aside className="sf-deck-col">
           <div className="sf-tech-head" style={{ flexShrink: 0 }}>
             <span className="sf-tech-code">// SUBSYSTEMS</span>
-            <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)", letterSpacing: "0.04em" }}>
-              6 MODULES
+            <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", letterSpacing: "0.04em" }}>
+              {MODULES.length} MODULES
             </span>
           </div>
 
@@ -396,7 +403,7 @@ export function SettingsPage(props: {
                     <span
                       className="sf-mono"
                       style={{
-                        fontSize: 10,
+                        fontSize: 16,
                         fontWeight: 700,
                         letterSpacing: "0.05em",
                         flexShrink: 0,
@@ -407,7 +414,7 @@ export function SettingsPage(props: {
                     </span>
                     <strong
                       style={{
-                        fontSize: 12.5,
+                        fontSize: 16,
                         fontWeight: active ? 650 : 560,
                         whiteSpace: "nowrap",
                         overflow: "hidden",
@@ -422,7 +429,7 @@ export function SettingsPage(props: {
                     style={{
                       display: "block",
                       minWidth: 0,
-                      fontSize: 10.5,
+                      fontSize: 16,
                       color: "var(--sf-ink-3)",
                       whiteSpace: "nowrap",
                       overflow: "hidden",
@@ -444,7 +451,7 @@ export function SettingsPage(props: {
                 alignItems: "center",
                 justifyContent: "space-between",
                 gap: 6,
-                fontSize: 10.5,
+                fontSize: 16,
                 color: "var(--sf-ink-3)",
               }}
             >
@@ -480,12 +487,12 @@ export function SettingsPage(props: {
           <div className="sf-tech-head" style={{ flexWrap: "wrap", gap: 8, flexShrink: 0 }}>
             <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: "1 1 auto" }}>
               <span className="sf-tech-code">{activeModule.no}</span>
-              <strong style={{ fontSize: 12.8, fontWeight: 650, flexShrink: 0 }}>
+              <strong style={{ fontSize: 16, fontWeight: 650, flexShrink: 0 }}>
                 {activeModule.label}
               </strong>
               <span
                 style={{
-                  fontSize: 11.5,
+                  fontSize: 16,
                   color: "var(--sf-ink-3)",
                   minWidth: 0,
                   whiteSpace: "nowrap",
@@ -602,6 +609,16 @@ export function SettingsPage(props: {
               </div>
             )}
 
+            {visitedGroups.has("about") && (
+              <div style={groupStyle("about")}>
+                <AboutSection
+                  health={props.health}
+                  doctor={props.doctor}
+                  doctorError={props.doctorError}
+                />
+              </div>
+            )}
+
             {visitedGroups.has("health") && (
               <div style={groupStyle("health")}>
                 <HealthBackupSection
@@ -619,7 +636,7 @@ export function SettingsPage(props: {
             )}
 
             {data === null && !bannerError && (
-              <div className="sf-mono" style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+              <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                 正在挂载 {activeModule.no} 子系统遥测…（模型目录不参与首屏，绝不会拖慢这里）
               </div>
             )}

@@ -630,7 +630,7 @@ export function MemoryVaultPage(props: {
                 style={{
                   flex: 1,
                   minWidth: 0,
-                  fontSize: 12,
+                  fontSize: 16,
                   fontWeight: 600,
                   overflow: "hidden",
                   textOverflow: "ellipsis",
@@ -639,7 +639,7 @@ export function MemoryVaultPage(props: {
               >
                 {folder.name}
               </span>
-              <span className="sf-num" style={{ fontSize: 10.5, color: "var(--sf-ink-3)", flexShrink: 0 }}>
+              <span className="sf-num" style={{ fontSize: 16, color: "var(--sf-ink-3)", flexShrink: 0 }}>
                 {folder.totalDocs}
               </span>
             </button>
@@ -669,7 +669,7 @@ export function MemoryVaultPage(props: {
             <span
               style={{
                 minWidth: 0,
-                fontSize: 12,
+                fontSize: 16,
                 fontWeight: active ? 600 : 450,
                 overflow: "hidden",
                 textOverflow: "ellipsis",
@@ -680,7 +680,7 @@ export function MemoryVaultPage(props: {
             </span>
             <span style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
               {doc.brokenLinkCount > 0 ? (
-                <span className="sf-mono" style={{ fontSize: 10, color: "var(--sf-warn)" }}>
+                <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-warn)" }}>
                   {doc.brokenLinkCount} 断链
                 </span>
               ) : null}
@@ -698,7 +698,7 @@ export function MemoryVaultPage(props: {
       <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <span className="sf-tech-code">// LINK.TRAIL</span>
-          <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+          <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
             出链 {doc.outgoingLinks.length} · 反链 {doc.backlinks.length}
           </span>
         </div>
@@ -732,7 +732,7 @@ export function MemoryVaultPage(props: {
             ))}
           </div>
         ) : (
-          <span style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>本篇文档暂无双向链接。</span>
+          <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>本篇文档暂无双向链接。</span>
         )}
       </div>
     );
@@ -743,7 +743,7 @@ export function MemoryVaultPage(props: {
       <div className="sf-tech-head" style={{ flexShrink: 0, flexWrap: "wrap", gap: 8 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
           <span className="sf-tech-code">// DOC.SPECTRUM</span>
-          <strong style={{ fontSize: 13.5, fontWeight: 650, letterSpacing: "-0.012em" }}>{doc.title}</strong>
+          <strong style={{ fontSize: 16, fontWeight: 650, letterSpacing: "-0.012em" }}>{doc.title}</strong>
           <Badge tone="neutral">v{doc.currentVersion}</Badge>
           {doc.category ? <Badge tone="accent">{doc.category}</Badge> : null}
           <Badge tone={doc.aiVisible ? "ok" : "warn"}>{doc.aiVisible ? "AI 可见" : "仅人类可见"}</Badge>
@@ -770,12 +770,12 @@ export function MemoryVaultPage(props: {
         <div className="sf-section-band" style={{ flexShrink: 0 }}>
           <div
             className="sf-mono"
-            style={{ fontSize: 11.5, color: "var(--sf-ink-3)", wordBreak: "break-all" }}
+            style={{ fontSize: 16, color: "var(--sf-ink-3)", wordBreak: "break-all" }}
           >
             {doc.relPath}
           </div>
           {doc.analysisSummary ? (
-            <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>摘要：{doc.analysisSummary}</div>
+            <div style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>摘要：{doc.analysisSummary}</div>
           ) : null}
         </div>
         <div style={{ padding: "10px 14px", minWidth: 0 }}>
@@ -809,7 +809,7 @@ export function MemoryVaultPage(props: {
       <div className="sf-tech-head" style={{ flexShrink: 0, flexWrap: "wrap", gap: 8 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
           <span className="sf-tech-code">// MEM.ENTRY</span>
-          <strong style={{ fontSize: 13.5, fontWeight: 650, letterSpacing: "-0.012em" }}>{m.title}</strong>
+          <strong style={{ fontSize: 16, fontWeight: 650, letterSpacing: "-0.012em" }}>{m.title}</strong>
           <Badge tone="accent">{MEMORY_KIND_ZH[m.kind] ?? m.kind}</Badge>
           <Badge tone="neutral">{m.scopeDisplayName}</Badge>
           <Badge tone={m.status === "active" ? "ok" : "neutral"}>
@@ -841,7 +841,7 @@ export function MemoryVaultPage(props: {
           <span className="sf-tech-code">// BODY</span>
           <div
             style={{
-              fontSize: 12.5,
+              fontSize: 16,
               lineHeight: 1.75,
               color: "var(--sf-ink-2)",
               whiteSpace: "pre-wrap",
@@ -855,13 +855,13 @@ export function MemoryVaultPage(props: {
         <div className="sf-section-band">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <span className="sf-tech-code">// TAGS</span>
-            <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+            <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
               {m.tags.length} 个标签
             </span>
           </div>
           <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
             {m.tags.length === 0 ? (
-              <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>未打标签</span>
+              <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>未打标签</span>
             ) : (
               m.tags.map((tag) => (
                 <Badge key={tag} tone="neutral">
@@ -885,7 +885,7 @@ export function MemoryVaultPage(props: {
               取代旧记忆 {focusSupersedes}
             </button>
           ) : (
-            <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>本记忆未取代任何旧记忆。</span>
+            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>本记忆未取代任何旧记忆。</span>
           )}
         </div>
       </div>
@@ -894,14 +894,14 @@ export function MemoryVaultPage(props: {
         className="sf-section-band"
         style={{ flexShrink: 0, borderTop: "1px solid var(--sf-hairline)", borderBottom: 0 }}
       >
-        <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 11.5, color: "var(--sf-ink-2)" }}>
+        <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 16, color: "var(--sf-ink-2)" }}>
           <span>使用 {m.utility.uses}</span>
           <span>成功 {m.utility.successes}</span>
           <span>失败 {m.utility.failures}</span>
           <span>连续失败 {m.utility.failureStreak}</span>
           <span>召回 {m.accessCount}</span>
         </div>
-        <div className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+        <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
           创建 {formatIso(m.createdAt, "datetime")} · 更新 {formatIso(m.updatedAt, "datetime")}
         </div>
       </div>
@@ -933,7 +933,7 @@ export function MemoryVaultPage(props: {
             >
               个人知识库
               {docsQuery.data ? (
-                <span className="sf-mono" style={{ fontSize: 10.5, opacity: 0.75 }}>
+                <span className="sf-mono" style={{ fontSize: 16, opacity: 0.75 }}>
                   {vaultDocs.length}
                 </span>
               ) : null}
@@ -947,7 +947,7 @@ export function MemoryVaultPage(props: {
             >
               共享记忆
               {memoriesQuery.data ? (
-                <span className="sf-mono" style={{ fontSize: 10.5, opacity: 0.75 }}>
+                <span className="sf-mono" style={{ fontSize: 16, opacity: 0.75 }}>
                   {memories.length}
                 </span>
               ) : null}
@@ -962,7 +962,7 @@ export function MemoryVaultPage(props: {
             >
               断链与入库
               {brokenLinksQuery.data ? (
-                <span className="sf-mono" style={{ fontSize: 10.5, opacity: 0.75 }}>
+                <span className="sf-mono" style={{ fontSize: 16, opacity: 0.75 }}>
                   {brokenLinks.length}
                 </span>
               ) : null}
@@ -1061,12 +1061,12 @@ export function MemoryVaultPage(props: {
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 7, minWidth: 0, flexWrap: "wrap" }}>
             <StatusDot tone="warn" />
-            <strong style={{ fontSize: 12.5 }}>
+            <strong style={{ fontSize: 16 }}>
               {vaultRootMissing
                 ? "知识库托管目录在磁盘上不存在"
                 : `检测到 ${missingVaultDocs.length} 篇知识库文档已从磁盘缺失`}
             </strong>
-            <span style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
+            <span style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>
               {vaultRootMissing
                 ? "库内历史快照不会丢失，请先重绑目录。"
                 : "已自动移出全文检索，可从库内历史快照还原或确认永久删除。"}
@@ -1099,7 +1099,7 @@ export function MemoryVaultPage(props: {
             <div className="sf-tech-head" style={{ flexShrink: 0, flexWrap: "wrap", gap: 6 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                 <span className="sf-tech-code">// VAULT.INDEX</span>
-                <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                   {vaultTree.folders.length} 目录 · {filteredVaultDocs.length} 篇
                 </span>
               </div>
@@ -1107,7 +1107,7 @@ export function MemoryVaultPage(props: {
                 <button
                   type="button"
                   className="sf-btn sf-btn-ghost sf-btn-sm"
-                  style={{ fontSize: 10.5, padding: "1px 7px" }}
+                  style={{ fontSize: 16, padding: "1px 7px" }}
                   onClick={expandAllFolders}
                 >
                   全展开
@@ -1115,7 +1115,7 @@ export function MemoryVaultPage(props: {
                 <button
                   type="button"
                   className="sf-btn sf-btn-ghost sf-btn-sm"
-                  style={{ fontSize: 10.5, padding: "1px 7px" }}
+                  style={{ fontSize: 16, padding: "1px 7px" }}
                   onClick={collapseAllFolders}
                 >
                   全收起
@@ -1139,7 +1139,7 @@ export function MemoryVaultPage(props: {
                 onChange={(e) => setVaultQuery(e.target.value)}
                 placeholder="搜索文档标题 / 目录 / 分类…"
                 aria-label="搜索个人知识库文档"
-                style={{ fontSize: 12 }}
+                style={{ fontSize: 16 }}
               />
               <div className="sf-chip-bar" role="group" aria-label="知识库分类筛选">
                 <button
@@ -1161,7 +1161,7 @@ export function MemoryVaultPage(props: {
                     onClick={() => setCategoryFilter(cat)}
                   >
                     {cat}
-                    <span className="sf-num" style={{ fontSize: 10, opacity: 0.7 }}>
+                    <span className="sf-num" style={{ fontSize: 16, opacity: 0.7 }}>
                       {count}
                     </span>
                   </button>
@@ -1184,11 +1184,11 @@ export function MemoryVaultPage(props: {
               }}
             >
               {docsQuery.isLoading ? (
-                <span style={{ padding: "8px 4px", fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+                <span style={{ padding: "8px 4px", fontSize: 16, color: "var(--sf-ink-3)" }}>
                   正在读取知识库目录…
                 </span>
               ) : filteredVaultDocs.length === 0 ? (
-                <span style={{ padding: "8px 4px", fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+                <span style={{ padding: "8px 4px", fontSize: 16, color: "var(--sf-ink-3)" }}>
                   没有匹配的知识库文档
                 </span>
               ) : (
@@ -1203,7 +1203,7 @@ export function MemoryVaultPage(props: {
               <>
                 <div className="sf-tech-head" style={{ flexShrink: 0 }}>
                   <span className="sf-tech-code">// DOC.SPECTRUM</span>
-                  <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                  <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                     正在读取正文…
                   </span>
                 </div>
@@ -1211,7 +1211,7 @@ export function MemoryVaultPage(props: {
                   className="sf-deck-scroll"
                   style={{ padding: "14px 16px", display: "flex", flexDirection: "column", gap: 9 }}
                 >
-                  <span style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
+                  <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                     正在从知识库读取文档正文与双向链接…
                   </span>
                   {[92, 76, 84, 58].map((w) => (
@@ -1225,12 +1225,12 @@ export function MemoryVaultPage(props: {
               <>
                 <div className="sf-tech-head" style={{ flexShrink: 0 }}>
                   <span className="sf-tech-code">// DOC.SPECTRUM</span>
-                  <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                  <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                     未选中文档
                   </span>
                 </div>
                 <div className="sf-deck-scroll" style={{ padding: "14px 16px" }}>
-                  <span style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
+                  <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                     请从左侧电子目录树中选择一篇知识库文档阅读。
                   </span>
                 </div>
@@ -1271,7 +1271,7 @@ export function MemoryVaultPage(props: {
             <div className="sf-tech-head" style={{ flexShrink: 0, flexWrap: "wrap", gap: 6 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                 <span className="sf-tech-code">// MEM.INDEX</span>
-                <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                   {filteredMemories.length} / {memories.length} 条
                 </span>
               </div>
@@ -1296,7 +1296,7 @@ export function MemoryVaultPage(props: {
                 onChange={(e) => setMemQuery(e.target.value)}
                 placeholder="检索标题 / 正文 / 标签…"
                 aria-label="检索共享记忆"
-                style={{ fontSize: 12 }}
+                style={{ fontSize: 16 }}
               />
               <div className="sf-chip-bar" role="group" aria-label="记忆类型筛选">
                 <button
@@ -1318,7 +1318,7 @@ export function MemoryVaultPage(props: {
                     onClick={() => setMemKindFilter(kind)}
                   >
                     {MEMORY_KIND_ZH[kind] ?? kind}
-                    <span className="sf-num" style={{ fontSize: 10, opacity: 0.7 }}>
+                    <span className="sf-num" style={{ fontSize: 16, opacity: 0.7 }}>
                       {count}
                     </span>
                   </button>
@@ -1348,9 +1348,9 @@ export function MemoryVaultPage(props: {
 
             <div className="sf-deck-scroll">
               {memoriesQuery.isLoading ? (
-                <div style={{ padding: 12, fontSize: 12, color: "var(--sf-ink-3)" }}>正在读取共享记忆…</div>
+                <div style={{ padding: 12, fontSize: 16, color: "var(--sf-ink-3)" }}>正在读取共享记忆…</div>
               ) : filteredMemories.length === 0 ? (
-                <div style={{ padding: 12, fontSize: 12, color: "var(--sf-ink-3)" }}>没有匹配的记忆条目</div>
+                <div style={{ padding: 12, fontSize: 16, color: "var(--sf-ink-3)" }}>没有匹配的记忆条目</div>
               ) : (
                 visibleMemories.map((m) => (
                   <button
@@ -1371,7 +1371,7 @@ export function MemoryVaultPage(props: {
                     >
                       <span
                         style={{
-                          fontSize: 12.5,
+                          fontSize: 16,
                           fontWeight: 600,
                           minWidth: 0,
                           overflow: "hidden",
@@ -1389,18 +1389,18 @@ export function MemoryVaultPage(props: {
                         alignItems: "center",
                         gap: 8,
                         flexWrap: "wrap",
-                        fontSize: 10.5,
+                        fontSize: 16,
                         color: "var(--sf-ink-3)",
                       }}
                     >
-                      <span className="sf-mono" style={{ fontSize: 10.5 }}>
+                      <span className="sf-mono" style={{ fontSize: 16 }}>
                         {m.scopeDisplayName}
                       </span>
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                         <StatusDot tone={m.aiVisible ? "ok" : "warn"} />
                         {m.aiVisible ? "AI 可见" : "仅人类"}
                       </span>
-                      <span className="sf-mono" style={{ fontSize: 10.5 }}>
+                      <span className="sf-mono" style={{ fontSize: 16 }}>
                         召回 {m.accessCount}
                       </span>
                     </div>
@@ -1438,12 +1438,12 @@ export function MemoryVaultPage(props: {
               <>
                 <div className="sf-tech-head" style={{ flexShrink: 0 }}>
                   <span className="sf-tech-code">// MEM.ENTRY</span>
-                  <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                  <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                     未选中记忆
                   </span>
                 </div>
                 <div className="sf-deck-scroll" style={{ padding: "14px 16px" }}>
-                  <span style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
+                  <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                     请从左侧记忆检索队列中选择一条记忆查看全文，或点击「+ 新建记忆」写入一条新记忆。
                   </span>
                 </div>
@@ -1462,15 +1462,15 @@ export function MemoryVaultPage(props: {
           <aside className="sf-deck-col">
             <div className="sf-tech-head" style={{ flexShrink: 0 }}>
               <span className="sf-tech-code">// LINK.AUDIT</span>
-              <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+              <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                 {brokenLinksQuery.isLoading ? "巡检中…" : `${brokenLinks.length} 处断链`}
               </span>
             </div>
             <div className="sf-deck-scroll">
               {brokenLinksQuery.isLoading ? (
-                <div style={{ padding: 14, fontSize: 12.5, color: "var(--sf-ink-3)" }}>正在巡检双向链接…</div>
+                <div style={{ padding: 14, fontSize: 16, color: "var(--sf-ink-3)" }}>正在巡检双向链接…</div>
               ) : brokenLinks.length === 0 ? (
-                <div style={{ padding: 14, fontSize: 12.5, color: "var(--sf-ok)" }}>
+                <div style={{ padding: 14, fontSize: 16, color: "var(--sf-ok)" }}>
                   当前知识库零断链，所有 [[双向链接]] 均已解析。
                 </div>
               ) : (
@@ -1480,17 +1480,17 @@ export function MemoryVaultPage(props: {
                       <Badge tone={bl.resolution === "missing" ? "warn" : "danger"}>
                         {bl.resolution === "missing" ? "缺失目标" : "多目标歧义"}
                       </Badge>
-                      <span className="sf-mono" style={{ fontSize: 11.5 }}>
+                      <span className="sf-mono" style={{ fontSize: 16 }}>
                         {wikilink(bl.targetRaw)}
                       </span>
                     </div>
                     <div
                       className="sf-mono"
-                      style={{ fontSize: 10.5, color: "var(--sf-ink-3)", wordBreak: "break-all" }}
+                      style={{ fontSize: 16, color: "var(--sf-ink-3)", wordBreak: "break-all" }}
                     >
                       {bl.docRelPath} 第 {bl.lineNo} 行
                     </div>
-                    <div style={{ fontSize: 10.5, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
+                    <div style={{ fontSize: 16, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
                       {bl.candidates.length > 0
                         ? `候选路径：${bl.candidates.join(" · ")}`
                         : "无候选路径，目标标题在知识库中唯一缺失"}
@@ -1522,9 +1522,9 @@ export function MemoryVaultPage(props: {
             </div>
             <div className="sf-deck-scroll">
               {batchesQuery.isLoading ? (
-                <div style={{ padding: 14, fontSize: 12.5, color: "var(--sf-ink-3)" }}>正在读取入库批次账本…</div>
+                <div style={{ padding: 14, fontSize: 16, color: "var(--sf-ink-3)" }}>正在读取入库批次账本…</div>
               ) : batches.length === 0 ? (
-                <div style={{ padding: 14, fontSize: 12.5, color: "var(--sf-ink-3)" }}>
+                <div style={{ padding: 14, fontSize: 16, color: "var(--sf-ink-3)" }}>
                   尚无入库批次记录。点击「批量录入」把飞书 / Markdown 原文原子落盘进个人知识库。
                 </div>
               ) : (
@@ -1540,11 +1540,11 @@ export function MemoryVaultPage(props: {
                       }}
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0 }}>
-                        <strong style={{ fontSize: 12.5 }}>{b.sourceLabel}</strong>
+                        <strong style={{ fontSize: 16 }}>{b.sourceLabel}</strong>
                         <Badge tone={b.status === "committed" ? "ok" : "neutral"}>
                           {b.status === "committed" ? "已提交" : "已回滚"}
                         </Badge>
-                        <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                        <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                           {b.files.length} 文件
                         </span>
                       </div>
@@ -1562,12 +1562,12 @@ export function MemoryVaultPage(props: {
                     </div>
                     <div
                       className="sf-mono"
-                      style={{ fontSize: 10.5, color: "var(--sf-ink-3)", wordBreak: "break-all" }}
+                      style={{ fontSize: 16, color: "var(--sf-ink-3)", wordBreak: "break-all" }}
                     >
                       {b.files.slice(0, 3).join(" · ")}
                       {b.files.length > 3 ? ` 等 ${b.files.length} 个` : ""}
                     </div>
-                    <div className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                    <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                       提交 {formatIso(b.createdAt, "datetime")}
                       {b.rolledBackAt ? ` · 回滚 ${formatIso(b.rolledBackAt, "datetime")}` : ""}
                       {b.rollbackReason ? ` · 原因 ${b.rollbackReason}` : ""}
@@ -1615,23 +1615,23 @@ export function MemoryVaultPage(props: {
           {formError ? <ErrorBanner code={formError.code} message={formError.message} /> : null}
 
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--sf-ink-3)" }}>记忆标题</span>
+            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-3)" }}>记忆标题</span>
             <input
               className="sf-input"
               value={memTitle}
               onChange={(e) => setMemTitle(e.target.value)}
               placeholder="一句话说清这条记忆是什么"
-              style={{ fontSize: 12.5 }}
+              style={{ fontSize: 16 }}
             />
           </label>
 
           <div style={{ display: "grid", gridTemplateColumns: "180px minmax(0, 1fr)", gap: 10 }}>
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--sf-ink-3)" }}>记忆类型</span>
+              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-3)" }}>记忆类型</span>
               <SfSelect ariaLabel="记忆类型" value={memKind} options={MEM_KIND_OPTIONS} onChange={setMemKind} />
             </label>
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--sf-ink-3)" }}>
+              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-3)" }}>
                 归属项目标识（留空归入 default）
               </span>
               <input
@@ -1639,27 +1639,27 @@ export function MemoryVaultPage(props: {
                 value={memScopeId}
                 onChange={(e) => setMemScopeId(e.target.value)}
                 placeholder="留空归入 default"
-                style={{ fontSize: 12 }}
+                style={{ fontSize: 16 }}
               />
-              <span style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+              <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                 填项目范围标识（scopeId）时归入该项目；完全留空则自动归入 default。
               </span>
             </label>
           </div>
 
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--sf-ink-3)" }}>记忆正文</span>
+            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-3)" }}>记忆正文</span>
             <textarea
               className="sf-textarea"
               rows={8}
               value={memBody}
               onChange={(e) => setMemBody(e.target.value)}
               placeholder="支持 Markdown。写清结论、依据与适用边界…"
-              style={{ fontSize: 12.5, lineHeight: 1.7 }}
+              style={{ fontSize: 16, lineHeight: 1.7 }}
             />
           </label>
 
-          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 16 }}>
             <input
               type="checkbox"
               checked={memAiVisible}
@@ -1706,7 +1706,7 @@ export function MemoryVaultPage(props: {
 
           <div style={{ display: "grid", gridTemplateColumns: "184px minmax(0, 1fr)", gap: 10 }}>
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--sf-ink-3)" }}>录入来源</span>
+              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-3)" }}>录入来源</span>
               <SfSelect
                 ariaLabel="录入来源"
                 value={batchSourceKind}
@@ -1715,44 +1715,44 @@ export function MemoryVaultPage(props: {
               />
             </label>
             <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--sf-ink-3)" }}>批次说明</span>
+              <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-3)" }}>批次说明</span>
               <input
                 className="sf-input"
                 value={batchLabel}
                 onChange={(e) => setBatchLabel(e.target.value)}
                 placeholder="例如 12 月产品纪要"
-                style={{ fontSize: 12.5 }}
+                style={{ fontSize: 16 }}
               />
             </label>
           </div>
 
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--sf-ink-3)" }}>知识库相对路径</span>
+            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-3)" }}>知识库相对路径</span>
             <input
               className="sf-input sf-mono"
               value={batchFilePath}
               onChange={(e) => setBatchFilePath(e.target.value)}
               placeholder={DEFAULT_INGEST_PATH}
-              style={{ fontSize: 12 }}
+              style={{ fontSize: 16 }}
             />
-            <span style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
               相对个人知识库根目录，例如 inbox/飞书笔记.md；已存在同名文件会被新版本覆盖。
             </span>
           </label>
 
           <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-            <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--sf-ink-3)" }}>Markdown 正文</span>
+            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-3)" }}>Markdown 正文</span>
             <textarea
               className="sf-textarea"
               rows={10}
               value={batchContent}
               onChange={(e) => setBatchContent(e.target.value)}
               placeholder="粘贴飞书或 Markdown 原文，支持 [[双向链接]] 与文档属性…"
-              style={{ fontSize: 12.5, lineHeight: 1.7 }}
+              style={{ fontSize: 16, lineHeight: 1.7 }}
             />
           </label>
 
-          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+          <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 16 }}>
             <input
               type="checkbox"
               checked={batchAiVisible}
@@ -1790,8 +1790,8 @@ export function MemoryVaultPage(props: {
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           {vaultRootMissing ? (
             <div className="sf-alert-strip" data-tone="danger" role="alert">
-              <strong style={{ fontSize: 12.5 }}>知识库托管目录在磁盘上不存在</strong>
-              <span style={{ fontSize: 12, color: "var(--sf-ink-2)", wordBreak: "break-all" }}>
+              <strong style={{ fontSize: 16 }}>知识库托管目录在磁盘上不存在</strong>
+              <span style={{ fontSize: 16, color: "var(--sf-ink-2)", wordBreak: "break-all" }}>
                 当前绑定路径：
                 <span className="sf-mono">{reconcile?.report.vaultRoot ?? "—"}</span>
                 ；请前往「设置 → 存储与语料 → 托管存储位置与磁盘自愈」重绑新目录，库内历史快照不会丢失。
@@ -1802,7 +1802,7 @@ export function MemoryVaultPage(props: {
                     <span
                       key={issue.issueId}
                       className="sf-mono"
-                      style={{ fontSize: 11.5, color: "var(--sf-ink-3)", wordBreak: "break-all" }}
+                      style={{ fontSize: 16, color: "var(--sf-ink-3)", wordBreak: "break-all" }}
                     >
                       缺失目录：{issue.absPath}
                     </span>
@@ -1823,7 +1823,7 @@ export function MemoryVaultPage(props: {
           ) : null}
 
           {reconcile ? (
-            <div className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+            <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
               对账时刻 {formatIso(reconcile.report.checkedAt, "datetime")} · 缺失文档{" "}
               {reconcile.report.vaultMissingDocsCount} 篇 · 知识库根目录{" "}
               {vaultRootMissing ? "缺失" : "存在"}
@@ -1844,7 +1844,7 @@ export function MemoryVaultPage(props: {
           />
 
           {missingVaultDocs.length === 0 && !vaultRootMissing ? (
-            <span style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
+            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
               当前磁盘上没有缺失的知识库文档，无需自愈处理。
             </span>
           ) : null}

@@ -165,7 +165,7 @@ export function SfSelect<T extends string = string>(props: {
                 <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 1, minWidth: 0 }}>
                   <span style={{ fontWeight: isSelected ? 600 : 450, whiteSpace: "nowrap" }}>{opt.label}</span>
                   {opt.hint && (
-                    <span style={{ fontSize: 11, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>{opt.hint}</span>
+                    <span style={{ fontSize: 16, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>{opt.hint}</span>
                   )}
                 </div>
                 {isSelected && <CheckMarkIcon />}

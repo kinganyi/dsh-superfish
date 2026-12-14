@@ -46,7 +46,15 @@ const cacheListeners = new Map<string, Set<() => void>>();
 
 export type ConsoleTabMemory = "projects" | "bots" | "memory" | "evolution" | "settings";
 
-export type SettingsGroupMemory = "models" | "executors" | "storage" | "prefs" | "security" | "health";
+/** Mirrors `SettingsGroupId` in `pages/SettingsPage.tsx`; the two must stay in lockstep. */
+export type SettingsGroupMemory =
+  | "models"
+  | "executors"
+  | "storage"
+  | "prefs"
+  | "security"
+  | "health"
+  | "about";
 
 /**
  * The last UI coordinates the human was looking at. Kept in module scope so a

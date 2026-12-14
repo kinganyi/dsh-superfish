@@ -69,7 +69,7 @@ export function MissingVaultDocsPanel(props: MissingVaultDocsPanelProps): ReactN
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
       {props.heading && (
-        <strong style={{ fontSize: 12.5, color: "var(--sf-warn)" }}>
+        <strong style={{ fontSize: 16, color: "var(--sf-warn)" }}>
           {props.heading}
         </strong>
       )}
@@ -103,7 +103,7 @@ export function MissingVaultDocsPanel(props: MissingVaultDocsPanelProps): ReactN
             >
               <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <strong style={{ fontSize: 13 }}>{doc.title}</strong>
+                  <strong style={{ fontSize: 16 }}>{doc.title}</strong>
                   <Badge tone="neutral">v{doc.currentVersion}</Badge>
                   <Badge tone={doc.hasSnapshot ? "ok" : "warn"}>
                     {doc.hasSnapshot ? "有历史快照可还原" : "无快照"}
@@ -111,7 +111,7 @@ export function MissingVaultDocsPanel(props: MissingVaultDocsPanelProps): ReactN
                 </div>
                 <div
                   className="sf-mono"
-                  style={{ fontSize: 11.5, color: "var(--sf-ink-3)", wordBreak: "break-all" }}
+                  style={{ fontSize: 16, color: "var(--sf-ink-3)", wordBreak: "break-all" }}
                 >
                   {doc.relPath}
                   {doc.missingSince
@@ -124,7 +124,7 @@ export function MissingVaultDocsPanel(props: MissingVaultDocsPanelProps): ReactN
                 <button
                   type="button"
                   className="sf-btn sf-btn-primary"
-                  style={{ fontSize: 12 }}
+                  style={{ fontSize: 16 }}
                   disabled={!doc.hasSnapshot || isRestoring || isDeleting}
                   onClick={() => void handleRestore(doc)}
                 >
@@ -139,7 +139,7 @@ export function MissingVaultDocsPanel(props: MissingVaultDocsPanelProps): ReactN
                   confirming={isConfirming}
                   onConfirmingChange={(next) => setConfirmDeleteDocId(next ? doc.docId : null)}
                   onConfirm={() => handleConfirmDelete(doc)}
-                  buttonStyle={{ fontSize: 12 }}
+                  buttonStyle={{ fontSize: 16 }}
                 />
               </div>
             </div>

@@ -99,14 +99,14 @@ const FN_STATUS_SHORT_ZH: Readonly<Record<string, string>> = {
 };
 
 const FIELD_LABEL: CSSProperties = {
-  fontSize: 11,
+  fontSize: 16,
   fontWeight: 600,
   color: "var(--sf-ink-3)",
   letterSpacing: "0.02em",
 };
 
 const FIELD_HINT: CSSProperties = {
-  fontSize: 10.5,
+  fontSize: 16,
   lineHeight: 1.5,
   color: "var(--sf-ink-3)",
 };
@@ -115,7 +115,7 @@ const SECTION_TITLE: CSSProperties = {
   display: "inline-flex",
   alignItems: "center",
   gap: 6,
-  fontSize: 11,
+  fontSize: 16,
   fontWeight: 700,
   letterSpacing: "0.04em",
   color: "var(--sf-ink-2)",
@@ -128,7 +128,7 @@ const HAIRLINE_GROW: CSSProperties = {
   background: "var(--sf-hairline)",
 };
 
-const COMPACT_INPUT: CSSProperties = { padding: "4px 9px", fontSize: 12 };
+const COMPACT_INPUT: CSSProperties = { padding: "4px 9px", fontSize: 16 };
 
 const STACK: CSSProperties = { display: "flex", flexDirection: "column", gap: 7 };
 
@@ -187,7 +187,7 @@ function DeckEmpty(props: { readonly text: string }): ReactNode {
   return (
     <div
       className="sf-well"
-      style={{ padding: "10px 12px", fontSize: 11.5, lineHeight: 1.6, color: "var(--sf-ink-3)" }}
+      style={{ padding: "10px 12px", fontSize: 16, lineHeight: 1.6, color: "var(--sf-ink-3)" }}
     >
       {props.text}
     </div>
@@ -870,7 +870,7 @@ export function BotsFunctionsPage(props: {
               <span
                 className="sf-mono"
                 style={{
-                  fontSize: 10.5,
+                  fontSize: 16,
                   fontWeight: 700,
                   padding: "1px 5px",
                   borderRadius: "var(--sf-r-micro)",
@@ -892,7 +892,7 @@ export function BotsFunctionsPage(props: {
               <span
                 className="sf-mono"
                 style={{
-                  fontSize: 10.5,
+                  fontSize: 16,
                   fontWeight: 700,
                   padding: "1px 5px",
                   borderRadius: "var(--sf-r-micro)",
@@ -939,13 +939,13 @@ export function BotsFunctionsPage(props: {
           <aside className="sf-deck-col">
             <div className="sf-tech-head">
               <span className="sf-tech-code">{"// ROSTER"}</span>
-              <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+              <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                 在场 {activeBotCount} <span style={{ opacity: 0.45 }}>/</span> 共 {bots.length}
               </span>
             </div>
             <div className="sf-deck-scroll sf-pane-scroll">
               {loading && bots.length === 0 ? (
-                <div style={{ padding: "12px 13px", fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+                <div style={{ padding: "12px 13px", fontSize: 16, color: "var(--sf-ink-3)" }}>
                   正在加载 BOT 名录…
                 </div>
               ) : bots.length === 0 ? (
@@ -969,7 +969,7 @@ export function BotsFunctionsPage(props: {
                         <StatusDot tone={bot.activeWriter ? "accent" : "ok"} />
                         <strong
                           style={{
-                            fontSize: 12.5,
+                            fontSize: 16,
                             fontWeight: 650,
                             minWidth: 0,
                             overflow: "hidden",
@@ -988,7 +988,7 @@ export function BotsFunctionsPage(props: {
                           {bot.activeWriter && <Badge tone="accent">持锁</Badge>}
                         </div>
                       )}
-                      <div className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                      <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                         已装 {bot.mountedFunctions.length} 职能 · v{bot.activeVersion}
                       </div>
                     </button>
@@ -1009,8 +1009,8 @@ export function BotsFunctionsPage(props: {
                 <div className="sf-tech-head" style={{ flexWrap: "wrap", rowGap: 6 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flexWrap: "wrap" }}>
                     <StatusDot tone={selectedBot.activeWriter ? "accent" : "ok"} />
-                    <strong style={{ fontSize: 13.5, fontWeight: 700 }}>{selectedBot.name}</strong>
-                    <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                    <strong style={{ fontSize: 16, fontWeight: 700 }}>{selectedBot.name}</strong>
+                    <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                       v{selectedBot.activeVersion}
                     </span>
                     {selectedBot.isFlagship && <Badge tone="accent">默认主脑</Badge>}
@@ -1039,7 +1039,7 @@ export function BotsFunctionsPage(props: {
                         busyLabel="冻结中…"
                         busy={freezing}
                         onConfirm={handleFreezeAvoid}
-                        buttonStyle={{ padding: "3px 9px", fontSize: 11.5 }}
+                        buttonStyle={{ padding: "3px 9px", fontSize: 16 }}
                       />
                     )}
                   </div>
@@ -1099,7 +1099,7 @@ export function BotsFunctionsPage(props: {
                           已装配插槽 · {mountedFunctions.length} / {functions.length}
                         </span>
                         <span style={HAIRLINE_GROW} />
-                        <span style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                        <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                           挂载变更实时同步 DSH 技能目录
                         </span>
                       </div>
@@ -1127,7 +1127,7 @@ export function BotsFunctionsPage(props: {
                                 <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
                                   <strong
                                     style={{
-                                      fontSize: 12,
+                                      fontSize: 16,
                                       fontWeight: 650,
                                       minWidth: 0,
                                       overflow: "hidden",
@@ -1142,13 +1142,13 @@ export function BotsFunctionsPage(props: {
                                   <Badge tone={meta.tone}>{meta.label}</Badge>
                                 </div>
                                 <div
-                                  style={{ fontSize: 10.5, lineHeight: 1.5, color: "var(--sf-ink-3)", minHeight: 30 }}
+                                  style={{ fontSize: 16, lineHeight: 1.5, color: "var(--sf-ink-3)", minHeight: 30 }}
                                   title={fn.summary}
                                 >
                                   {coveragePreview || "未填写职能摘要"}
                                 </div>
                                 <div style={{ display: "flex", alignItems: "center", gap: 4, justifyContent: "flex-end" }}>
-                                  <span className="sf-mono" style={{ fontSize: 10, color: "var(--sf-ink-3)", marginRight: "auto" }}>
+                                  <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", marginRight: "auto" }}>
                                     v{fn.revision}
                                   </span>
                                   <button
@@ -1175,7 +1175,7 @@ export function BotsFunctionsPage(props: {
                       <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 3 }}>
                         <span style={SECTION_TITLE}>职能补给库</span>
                         <span style={HAIRLINE_GROW} />
-                        <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                        <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                           {filteredCatalog.length} / {functions.length}
                         </span>
                       </div>
@@ -1225,7 +1225,7 @@ export function BotsFunctionsPage(props: {
                                 <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0, flex: 1 }}>
                                   <strong
                                     style={{
-                                      fontSize: 12,
+                                      fontSize: 16,
                                       fontWeight: 600,
                                       minWidth: 0,
                                       overflow: "hidden",
@@ -1239,7 +1239,7 @@ export function BotsFunctionsPage(props: {
                                   <Badge tone="neutral">{fn.level}</Badge>
                                   <Badge tone={meta.tone}>{meta.label}</Badge>
                                   {fn.unmountCount > 0 && (
-                                    <span className="sf-mono" style={{ fontSize: 10, color: "var(--sf-warn)" }}>
+                                    <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-warn)" }}>
                                       曾卸载 {fn.unmountCount} 次
                                     </span>
                                   )}
@@ -1264,8 +1264,8 @@ export function BotsFunctionsPage(props: {
                     <>
                       {selectedBot.avoidFrozen && (
                         <div className="sf-alert-strip" data-tone="warn" role="status">
-                          <strong style={{ fontSize: 11.5 }}>Avoid 段已进入封印态</strong>
-                          <span style={{ fontSize: 11, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
+                          <strong style={{ fontSize: 16 }}>Avoid 段已进入封印态</strong>
+                          <span style={{ fontSize: 16, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
                             红线已于 {formatIso(selectedBot.avoidFrozenAt, "minute")} 由{" "}
                             {selectedBot.avoidFrozenBy ? labelSubject("human", selectedBot.avoidFrozenBy) : "人类所有者"}{" "}
                             永久冻结，不可在此改写，也不会随本次保存回传。
@@ -1275,7 +1275,7 @@ export function BotsFunctionsPage(props: {
 
                       <div style={STACK}>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-zone-accent)" }}>
+                          <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-zone-accent)" }}>
                             01
                           </span>
                           <span style={FIELD_LABEL}>WHEN · 何时由该 BOT 出场</span>
@@ -1294,7 +1294,7 @@ export function BotsFunctionsPage(props: {
 
                       <div style={STACK}>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-zone-accent)" }}>
+                          <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-zone-accent)" }}>
                             02
                           </span>
                           <span style={FIELD_LABEL}>EXPECTED · 预期交付与工作标准</span>
@@ -1313,7 +1313,7 @@ export function BotsFunctionsPage(props: {
 
                       <div style={STACK}>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-danger)" }}>
+                          <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-danger)" }}>
                             03
                           </span>
                           <span style={{ ...FIELD_LABEL, color: selectedBot.avoidFrozen ? "var(--sf-warn)" : "var(--sf-ink-3)" }}>
@@ -1347,7 +1347,7 @@ export function BotsFunctionsPage(props: {
                           borderTop: "1px solid var(--sf-hairline)",
                         }}
                       >
-                        <span style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>
+                        <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                           保存将生成新的人格契约版本（当前 v{selectedBot.activeVersion}），历史版本只读保留。
                         </span>
                         <button
@@ -1390,7 +1390,7 @@ export function BotsFunctionsPage(props: {
                           </div>
 
                           {botExtrasLoading && botSessions.length === 0 ? (
-                            <span style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>正在加载会话台账…</span>
+                            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>正在加载会话台账…</span>
                           ) : botSessions.length === 0 ? (
                             <DeckEmpty
                               text={`该 BOT 暂无登记在册的会话。在 DSH 打开会话并绑定到「${selectedBot.name}」后会自动出现在这里。`}
@@ -1416,7 +1416,7 @@ export function BotsFunctionsPage(props: {
                                     <StatusDot tone={meta.tone} />
                                     <strong
                                       style={{
-                                        fontSize: 11.5,
+                                        fontSize: 16,
                                         fontWeight: 600,
                                         minWidth: 0,
                                         overflow: "hidden",
@@ -1435,7 +1435,7 @@ export function BotsFunctionsPage(props: {
                                   <span
                                     className="sf-mono"
                                     style={{
-                                      fontSize: 10,
+                                      fontSize: 16,
                                       color: "var(--sf-ink-3)",
                                       overflow: "hidden",
                                       textOverflow: "ellipsis",
@@ -1445,7 +1445,7 @@ export function BotsFunctionsPage(props: {
                                   >
                                     {sess.cwd ? `cwd · ${sess.cwd}` : "cwd · 未记录"}
                                   </span>
-                                  <span className="sf-mono" style={{ fontSize: 10, color: "var(--sf-ink-3)" }}>
+                                  <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                                     最后活跃 {formatIso(sess.lastSeenAt ?? sess.openedAt, "short")}
                                   </span>
                                 </div>
@@ -1459,11 +1459,11 @@ export function BotsFunctionsPage(props: {
                           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                             <span style={SECTION_TITLE}>共享经验 · {botMemories.length}</span>
                             <span style={HAIRLINE_GROW} />
-                            <span style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>追加式写入，无需抢锁</span>
+                            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>追加式写入，无需抢锁</span>
                           </div>
 
                           {botExtrasLoading && botMemories.length === 0 ? (
-                            <span style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>正在加载共享经验…</span>
+                            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>正在加载共享经验…</span>
                           ) : botMemories.length === 0 ? (
                             <DeckEmpty
                               text={`该 BOT 暂未沉淀共享经验。任一属于「${selectedBot.name}」的会话写入记忆后会自动汇总于此，并对同 BOT 的其他会话可见。`}
@@ -1491,7 +1491,7 @@ export function BotsFunctionsPage(props: {
                                     <Badge tone="accent">{kindLabel}</Badge>
                                     <strong
                                       style={{
-                                        fontSize: 11.5,
+                                        fontSize: 16,
                                         fontWeight: 600,
                                         minWidth: 0,
                                         overflow: "hidden",
@@ -1504,7 +1504,7 @@ export function BotsFunctionsPage(props: {
                                     </strong>
                                     {!mem.aiVisible && <Badge tone="warn">仅人类可见</Badge>}
                                   </div>
-                                  <div style={{ fontSize: 11, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
+                                  <div style={{ fontSize: 16, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
                                     {excerpt || "（无正文摘要）"}
                                   </div>
                                   <div
@@ -1513,7 +1513,7 @@ export function BotsFunctionsPage(props: {
                                       alignItems: "center",
                                       gap: 6,
                                       flexWrap: "wrap",
-                                      fontSize: 10,
+                                      fontSize: 16,
                                       color: "var(--sf-ink-3)",
                                     }}
                                   >
@@ -1522,7 +1522,7 @@ export function BotsFunctionsPage(props: {
                                     <button
                                       type="button"
                                       className="sf-btn sf-btn-sm sf-btn-ghost"
-                                      style={{ marginLeft: "auto", padding: "1px 7px", fontSize: 10.5 }}
+                                      style={{ marginLeft: "auto", padding: "1px 7px", fontSize: 16 }}
                                       disabled={!onInspectProvenance}
                                       title="查看该条经验的两跳血缘出处"
                                       onClick={() => onInspectProvenance?.("memory", mem.entryId)}
@@ -1552,7 +1552,7 @@ export function BotsFunctionsPage(props: {
           <aside className="sf-deck-col">
             <div className="sf-tech-head">
               <span className="sf-tech-code">{"// FUNCTION.SHELF"}</span>
-              <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+              <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                 上线 {fnShelfGroups.published.length} <span style={{ opacity: 0.45 }}>/</span> 共 {functions.length}
               </span>
             </div>
@@ -1567,7 +1567,7 @@ export function BotsFunctionsPage(props: {
             </div>
             <div className="sf-deck-scroll sf-pane-scroll" style={{ padding: "6px 6px 10px" }}>
               {loading && functions.length === 0 ? (
-                <div style={{ padding: "8px 7px", fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+                <div style={{ padding: "8px 7px", fontSize: 16, color: "var(--sf-ink-3)" }}>
                   正在加载职能名录…
                 </div>
               ) : functions.length === 0 ? (
@@ -1586,7 +1586,7 @@ export function BotsFunctionsPage(props: {
                     <div
                       className="sf-mono"
                       style={{
-                        fontSize: 10,
+                        fontSize: 16,
                         fontWeight: 700,
                         letterSpacing: "0.05em",
                         color: "var(--sf-ink-3)",
@@ -1596,7 +1596,7 @@ export function BotsFunctionsPage(props: {
                       {group.label} ({group.items.length})
                     </div>
                     {group.items.length === 0 ? (
-                      <span style={{ fontSize: 10.5, color: "var(--sf-ink-3)", padding: "2px 7px" }}>
+                      <span style={{ fontSize: 16, color: "var(--sf-ink-3)", padding: "2px 7px" }}>
                         （暂无条目）
                       </span>
                     ) : (
@@ -1616,7 +1616,7 @@ export function BotsFunctionsPage(props: {
                             <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
                               <strong
                                 style={{
-                                  fontSize: 11.5,
+                                  fontSize: 16,
                                   fontWeight: active ? 650 : 550,
                                   minWidth: 0,
                                   overflow: "hidden",
@@ -1636,7 +1636,7 @@ export function BotsFunctionsPage(props: {
                                 display: "flex",
                                 alignItems: "center",
                                 gap: 6,
-                                fontSize: 10,
+                                fontSize: 16,
                                 color: "var(--sf-ink-3)",
                               }}
                             >
@@ -1667,12 +1667,12 @@ export function BotsFunctionsPage(props: {
               <>
                 <div className="sf-tech-head" style={{ flexWrap: "wrap", rowGap: 6 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
-                    <strong style={{ fontSize: 13.5, fontWeight: 700 }}>{fnDetail.name}</strong>
+                    <strong style={{ fontSize: 16, fontWeight: 700 }}>{fnDetail.name}</strong>
                     <Badge tone={FUNCTION_STATUS_META[fnDetail.status]?.tone ?? "neutral"}>
                       {FUNCTION_STATUS_META[fnDetail.status]?.label ?? fnDetail.status}
                     </Badge>
                     <Badge tone="neutral">成熟度 {fnDetail.level}</Badge>
-                    <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                    <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                       v{fnDetail.revision}
                     </span>
                     {fnDetail.failureStreak > 0 && (
@@ -1715,7 +1715,7 @@ export function BotsFunctionsPage(props: {
                   {selectedFnBrief && (
                     <div
                       className="sf-mono"
-                      style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: 10, color: "var(--sf-ink-3)" }}
+                      style={{ display: "flex", gap: 12, flexWrap: "wrap", fontSize: 16, color: "var(--sf-ink-3)" }}
                     >
                       <span>曾挂 {selectedFnBrief.totalMountedEver} 只 BOT（当前 {selectedFnBrief.mountedBotCount}）</span>
                       <span>实战 {selectedFnBrief.executionCount} 次</span>
@@ -1730,14 +1730,14 @@ export function BotsFunctionsPage(props: {
                     </div>
                   )}
 
-                  <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.6, color: "var(--sf-ink-2)" }}>
+                  <p style={{ margin: 0, fontSize: 16, lineHeight: 1.6, color: "var(--sf-ink-2)" }}>
                     {fnDetail.summary}
                   </p>
 
                   {fnDetail.blockedReason && (
                     <div className="sf-alert-strip" data-tone="danger" role="alert">
-                      <strong style={{ fontSize: 11.5 }}>连续失败自动熔断</strong>
-                      <span style={{ fontSize: 11, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
+                      <strong style={{ fontSize: 16 }}>连续失败自动熔断</strong>
+                      <span style={{ fontSize: 16, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
                         {fnDetail.blockedReason}
                       </span>
                     </div>
@@ -1748,15 +1748,15 @@ export function BotsFunctionsPage(props: {
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                       <span style={SECTION_TITLE}>覆盖边界</span>
                       <span style={HAIRLINE_GROW} />
-                      <span style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                      <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                         投影目标：{selectedBot ? selectedBot.name : "未选择 BOT"}
                       </span>
                     </div>
 
                     <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                      <span style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>覆盖</span>
+                      <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>覆盖</span>
                       {fnDetail.covers.length === 0 ? (
-                        <span style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>尚未声明覆盖范围</span>
+                        <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>尚未声明覆盖范围</span>
                       ) : (
                         fnDetail.covers.map((c) => (
                           <Badge key={c} tone="ok">
@@ -1767,17 +1767,17 @@ export function BotsFunctionsPage(props: {
                     </div>
 
                     <div style={{ display: "flex", alignItems: "center", gap: 5, marginTop: 2 }}>
-                      <span style={{ fontSize: 10.5, fontWeight: 600, color: "var(--sf-danger)" }}>
+                      <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-danger)" }}>
                         明确不管
                       </span>
                       <span style={HAIRLINE_GROW} />
-                      <span style={{ fontSize: 10, color: "var(--sf-ink-3)" }}>
+                      <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                         点击右侧可将该边界写入当前 BOT 的硬线
                       </span>
                     </div>
 
                     {fnDetail.doesNotCover.length === 0 ? (
-                      <span style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>
+                      <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                         尚未声明排除范围。建议为每项职能补齐「明确不管」，这是派工防越界的第一道护栏。
                       </span>
                     ) : (
@@ -1797,7 +1797,7 @@ export function BotsFunctionsPage(props: {
                           >
                             <span
                               style={{
-                                fontSize: 11,
+                                fontSize: 16,
                                 color: "var(--sf-ink-2)",
                                 minWidth: 0,
                                 overflow: "hidden",
@@ -1849,12 +1849,12 @@ export function BotsFunctionsPage(props: {
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                       <span style={SECTION_TITLE}>标准执行步骤 · {fnDetail.steps.length}</span>
                       <span style={HAIRLINE_GROW} />
-                      <span className="sf-mono" style={{ fontSize: 10, color: "var(--sf-ink-3)" }}>
+                      <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                         ordinal / instruction / acceptance
                       </span>
                     </div>
                     {fnDetail.steps.length === 0 ? (
-                      <span style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>
+                      <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                         尚未配置执行步骤。可在上方修订工坊起草新修订并逐条编排指令与验收口径。
                       </span>
                     ) : (
@@ -1871,13 +1871,13 @@ export function BotsFunctionsPage(props: {
                         >
                           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                             <Badge tone="accent">第 {step.ordinal} 步</Badge>
-                            <strong style={{ fontSize: 11.5, fontWeight: 600 }}>{step.title}</strong>
+                            <strong style={{ fontSize: 16, fontWeight: 600 }}>{step.title}</strong>
                             {step.evidenceRequired && <Badge tone="neutral">需留存实证</Badge>}
                           </div>
-                          <div style={{ fontSize: 11, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
+                          <div style={{ fontSize: 16, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
                             {step.instruction}
                           </div>
-                          <div style={{ fontSize: 10.5, lineHeight: 1.5, color: "var(--sf-ok)" }}>
+                          <div style={{ fontSize: 16, lineHeight: 1.5, color: "var(--sf-ok)" }}>
                             验收口径：{step.acceptance || "未填写"}
                           </div>
                         </div>
@@ -1966,7 +1966,7 @@ export function BotsFunctionsPage(props: {
                     )}
 
                     {fnDetail.cases.length === 0 ? (
-                      <span style={{ fontSize: 11, lineHeight: 1.55, color: "var(--sf-ink-3)" }}>
+                      <span style={{ fontSize: 16, lineHeight: 1.55, color: "var(--sf-ink-3)" }}>
                         尚无历史用例。全新领域会触发诚实冷启动提示；您在进化页的改后采纳、拒绝与对话标注都会自动沉淀为对照用例。
                       </span>
                     ) : (
@@ -1985,18 +1985,18 @@ export function BotsFunctionsPage(props: {
                             <Badge tone={item.kind === "negative" ? "danger" : "ok"}>
                               {CASE_KIND_ZH[item.kind] ?? item.kind}
                             </Badge>
-                            <strong style={{ fontSize: 11.5, fontWeight: 600 }}>{item.title}</strong>
-                            <span style={{ fontSize: 10, color: "var(--sf-ink-3)" }}>
+                            <strong style={{ fontSize: 16, fontWeight: 600 }}>{item.title}</strong>
+                            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                               来源：{CASE_SOURCE_ZH[item.sourceKind] ?? item.sourceKind}
                             </span>
                           </div>
                           {item.expectedBehavior && (
-                            <div style={{ fontSize: 11, lineHeight: 1.5, color: "var(--sf-ink-2)" }}>
+                            <div style={{ fontSize: 16, lineHeight: 1.5, color: "var(--sf-ink-2)" }}>
                               期望：{item.expectedBehavior}
                             </div>
                           )}
                           {item.avoidBehavior && (
-                            <div style={{ fontSize: 11, lineHeight: 1.5, color: "var(--sf-danger)" }}>
+                            <div style={{ fontSize: 16, lineHeight: 1.5, color: "var(--sf-danger)" }}>
                               避免：{item.avoidBehavior}
                             </div>
                           )}
@@ -2128,16 +2128,16 @@ export function BotsFunctionsPage(props: {
         <div className="sf-well" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 5 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <StatusDot tone={selectedBot?.activeWriter ? "accent" : "neutral"} />
-            <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--sf-ink-2)" }}>
+            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>
               {selectedBot?.activeWriter ? "当前持锁会话" : "当前无会话持锁"}
             </span>
           </div>
           {selectedBot?.activeWriter ? (
             <>
-              <span className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink)" }}>
+              <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink)" }}>
                 {writerLeaseLabel}
               </span>
-              <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+              <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                 获锁于 {formatIso(selectedBot.activeWriter.acquiredAt, "minute")} · 租约{" "}
                 {selectedBot.activeWriter.expiresAt
                   ? `至 ${formatIso(selectedBot.activeWriter.expiresAt, "time")}`
@@ -2145,7 +2145,7 @@ export function BotsFunctionsPage(props: {
               </span>
             </>
           ) : (
-            <span style={{ fontSize: 11, lineHeight: 1.55, color: "var(--sf-ink-3)" }}>
+            <span style={{ fontSize: 16, lineHeight: 1.55, color: "var(--sf-ink-3)" }}>
               当前无人持锁。写权只保护人格 / 红线 / 职能装配等整包配置；共享经验采用追加式写入，多会话无需抢锁。
             </span>
           )}
@@ -2188,8 +2188,8 @@ export function BotsFunctionsPage(props: {
         </label>
 
         <div className="sf-well" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 3 }}>
-          <span style={{ fontSize: 11, fontWeight: 600, color: "var(--sf-ink-2)" }}>三种操作的区别</span>
-          <span style={{ fontSize: 10.5, lineHeight: 1.6, color: "var(--sf-ink-3)" }}>
+          <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>三种操作的区别</span>
+          <span style={{ fontSize: 16, lineHeight: 1.6, color: "var(--sf-ink-3)" }}>
             平滑移交：把写权从原会话转交目标会话，双方均在场时最安全。
             强制释放：解除原会话独占并标记为面板释放，适合原会话已失联时收权。
             强制接管：无视原持锁直接改写归属，用于紧急排障，全部计入审计。
@@ -2252,17 +2252,17 @@ export function BotsFunctionsPage(props: {
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                   <StatusDot tone="ok" />
-                  <strong style={{ fontSize: 12.5 }}>推荐人选：{delegationPlan.recommendedBot.name}</strong>
+                  <strong style={{ fontSize: 16 }}>推荐人选：{delegationPlan.recommendedBot.name}</strong>
                   {delegationPlan.recommendedBot.isFlagship && <Badge tone="accent">默认主脑</Badge>}
                   <Badge tone="accent">匹配分 {delegationPlan.recommendedBot.score}</Badge>
                 </div>
-                <span style={{ fontSize: 11, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
+                <span style={{ fontSize: 16, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
                   命中理由：
                   {delegationPlan.recommendedBot.matchReasons.join(" · ") || "综合能力最匹配"}
                 </span>
                 {delegationPlan.mountedFunctions.length > 0 && (
                   <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                    <span style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>将调用已装配职能</span>
+                    <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>将调用已装配职能</span>
                     {delegationPlan.mountedFunctions.map((fn) => (
                       <Badge key={fn.functionId} tone="ok">
                         {fn.name}
@@ -2296,9 +2296,9 @@ export function BotsFunctionsPage(props: {
                         }}
                       >
                         <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
-                          <strong style={{ fontSize: 11.5 }}>{cand.name}</strong>
+                          <strong style={{ fontSize: 16 }}>{cand.name}</strong>
                           {isWinner && <Badge tone="ok">首选</Badge>}
-                          <span style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                          <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                             {cand.reasons.length > 0 ? cand.reasons.join(" · ") : "未命中显式关键词，按默认兜底"}
                           </span>
                         </div>
@@ -2316,7 +2316,7 @@ export function BotsFunctionsPage(props: {
                   <CopyButton
                     text={delegationPlan.handoffPrompt}
                     label="复制交接说明"
-                    style={{ padding: "2px 8px", fontSize: 10.5 }}
+                    style={{ padding: "2px 8px", fontSize: 16 }}
                     onFallback={() => setNotice("剪贴板不可用，请手动选中交接说明复制。")}
                   />
                 </div>
@@ -2329,7 +2329,7 @@ export function BotsFunctionsPage(props: {
             <DeckEmpty text="当前没有匹配该任务的活跃 BOT。可先为 BOT 装配对应职能，或补充更具体的任务描述后重新试算。" />
           )
         ) : (
-          <span style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>
+          <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
             试算结果将展示推荐 BOT、匹配分、命中理由、将调用的职能与候选评分对照。
           </span>
         )}
@@ -2349,7 +2349,7 @@ export function BotsFunctionsPage(props: {
                 display: "inline-flex",
                 alignItems: "center",
                 gap: 5,
-                fontSize: 11,
+                fontSize: 16,
                 color: "var(--sf-ink-2)",
                 marginRight: "auto",
               }}
@@ -2381,7 +2381,7 @@ export function BotsFunctionsPage(props: {
             className="sf-textarea sf-mono"
             rows={12}
             autoFocus
-            style={{ fontSize: 11.5, lineHeight: 1.6 }}
+            style={{ fontSize: 16, lineHeight: 1.6 }}
             placeholder={"---\nname: super-agent-pm\ndescription: 通用大型项目总控与多智能体编排\n---\n\n# 核心工作流程\n..."}
             value={importRaw}
             onChange={(e) => setImportRaw(e.target.value)}
@@ -2416,7 +2416,7 @@ export function BotsFunctionsPage(props: {
         <pre className="sf-pre sf-mono" style={{ maxHeight: "56vh" }}>
           {exportedMd}
         </pre>
-        <span style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+        <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
           复制后可直接在另一台设备或另一个工作区通过「导入技能包」还原同一职能。
         </span>
       </SfGlassModal>

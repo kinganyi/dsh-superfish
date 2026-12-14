@@ -168,8 +168,8 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
     <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
         <div>
-          <strong style={{ fontSize: 14.5 }}>托管存储位置与整体迁移（语料库 + 知识库）</strong>
-          <div style={{ fontSize: 12, color: "var(--sf-ink-3)", marginTop: 2 }}>
+          <strong style={{ fontSize: 18 }}>托管存储位置与整体迁移（语料库 + 知识库）</strong>
+          <div style={{ fontSize: 16, color: "var(--sf-ink-3)", marginTop: 2 }}>
             采用「预检 → 静默刷盘 → 流式复制 → SHA-256 逐字节校验 → 原子切换」六阶段闭环，失败自动回滚不丢数据。
           </div>
         </div>
@@ -197,22 +197,22 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
       <div className="sf-grid-2">
         <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--sf-surface-subtle)", border: "1px solid var(--sf-border)", display: "flex", flexDirection: "column", gap: 4 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-            <strong style={{ fontSize: 12.5 }}>全域语料托管目录</strong>
+            <strong style={{ fontSize: 16 }}>全域语料托管目录</strong>
             <Badge tone="accent">L1 热库 + L2 冷分卷</Badge>
           </div>
-          <div className="sf-mono" style={{ fontSize: 11.5, color: "var(--sf-ink-2)", wordBreak: "break-all" }}>
+          <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-2)", wordBreak: "break-all" }}>
             {storageInfo?.locations.corpusRoot ?? corpusInfo?.corpusRoot ?? "读取中…"}
           </div>
         </div>
         <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--sf-surface-subtle)", border: "1px solid var(--sf-border)", display: "flex", flexDirection: "column", gap: 4 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-            <strong style={{ fontSize: 12.5 }}>个人知识库托管目录</strong>
+            <strong style={{ fontSize: 16 }}>个人知识库托管目录</strong>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
               <Badge tone="ok">标准 Markdown</Badge>
               <button
                 type="button"
                 className="sf-btn"
-                style={{ padding: "2px 8px", fontSize: 11.5 }}
+                style={{ padding: "2px 8px", fontSize: 16 }}
                 onClick={() => setShowRebindForm((v) => !v)}
                 title="目录被移动或删除后，可在此重新绑定到新位置"
               >
@@ -220,7 +220,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
               </button>
             </div>
           </div>
-          <div className="sf-mono" style={{ fontSize: 11.5, color: "var(--sf-ink-2)", wordBreak: "break-all" }}>
+          <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-2)", wordBreak: "break-all" }}>
             {storageInfo?.locations.vaultRoot ?? "读取中…"}
           </div>
         </div>
@@ -228,7 +228,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
 
       {/* Relocation Controls */}
       <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
-        <strong style={{ fontSize: 13 }}>整体迁移到新目录</strong>
+        <strong style={{ fontSize: 16 }}>整体迁移到新目录</strong>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
           <SfSelect
             ariaLabel="选择迁移对象"
@@ -268,7 +268,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
           </button>
         </div>
 
-        <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--sf-ink-2)", cursor: "pointer" }}>
+        <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 16, color: "var(--sf-ink-2)", cursor: "pointer" }}>
           <input
             type="checkbox"
             checked={relocateCleanup}
@@ -284,7 +284,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
               borderRadius: 8,
               background: preflightResult.ok ? "var(--sf-ok-soft)" : "var(--sf-danger-soft)",
               border: `1px solid ${preflightResult.ok ? "var(--sf-ok-border)" : "var(--sf-danger-border)"}`,
-              fontSize: 12.5,
+              fontSize: 16,
               display: "flex",
               flexDirection: "column",
               gap: 4,
@@ -299,12 +299,12 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
               </span>
             </div>
             {preflightResult.targetNonEmpty && (
-              <div style={{ fontSize: 12, color: "var(--sf-warn)" }}>
+              <div style={{ fontSize: 16, color: "var(--sf-warn)" }}>
                 提示：目标目录非空，迁移会仅覆盖同名目标文件并保留其他文件。
               </div>
             )}
             {preflightResult.issues.length > 0 && (
-              <div style={{ fontSize: 12, color: "var(--sf-danger)" }}>
+              <div style={{ fontSize: 16, color: "var(--sf-danger)" }}>
                 阻断原因：{preflightResult.issues.join("；")}
               </div>
             )}
@@ -325,13 +325,13 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                <strong style={{ fontSize: 13 }}>
+                <strong style={{ fontSize: 16 }}>
                   {activeRelocationJob.kind === "corpus" ? "全域语料库迁移" : "个人知识库迁移"}
                 </strong>
                 <Badge tone={labelRelocationPhase(activeRelocationJob.phase).tone}>
                   {labelRelocationPhase(activeRelocationJob.phase).label}
                 </Badge>
-                <span className="sf-num" style={{ fontSize: 12.5, fontWeight: 600 }}>
+                <span className="sf-num" style={{ fontSize: 16, fontWeight: 600 }}>
                   {Math.min(100, Math.max(0, Math.round(activeRelocationJob.percent)))}%
                 </span>
               </div>
@@ -352,7 +352,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
               }
             />
 
-            <div className="sf-num" style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", fontSize: 12, color: "var(--sf-ink-2)" }}>
+            <div className="sf-num" style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", fontSize: 16, color: "var(--sf-ink-2)" }}>
               <span>
                 已迁移文件：{activeRelocationJob.copiedFiles} / {activeRelocationJob.totalFiles}（已校验 {activeRelocationJob.verifiedFiles}）
               </span>
@@ -362,13 +362,13 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
             </div>
 
             {activeRelocationJob.currentFile && (
-              <div className="sf-mono" style={{ fontSize: 11.5, color: "var(--sf-ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                 当前处理文件：{activeRelocationJob.currentFile}
               </div>
             )}
 
             {activeRelocationJob.errorMessage && (
-              <div role="alert" style={{ fontSize: 12, color: "var(--sf-danger)" }}>
+              <div role="alert" style={{ fontSize: 16, color: "var(--sf-danger)" }}>
                 迁移异常：{activeRelocationJob.errorMessage}
               </div>
             )}
@@ -377,7 +377,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
 
         {(storageInfo?.history.length ?? 0) > 0 && (
           <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink-2)" }}>
+            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>
               历史迁移记录 ({storageInfo!.history.length})
             </span>
             <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 5, maxHeight: 140 }}>
@@ -391,7 +391,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
                       borderRadius: 7,
                       background: "var(--sf-surface-subtle)",
                       border: "1px solid var(--sf-border)",
-                      fontSize: 12,
+                      fontSize: 16,
                       display: "flex",
                       justifyContent: "space-between",
                       alignItems: "center",
@@ -402,11 +402,11 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
                       <Badge tone={ph.tone}>{ph.label}</Badge>
                       <strong>{job.kind === "corpus" ? "语料库" : "知识库"}</strong>
-                      <span className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)", overflow: "hidden", textOverflow: "ellipsis" }}>
+                      <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", overflow: "hidden", textOverflow: "ellipsis" }}>
                         → {job.targetPath}
                       </span>
                     </div>
-                    <span className="sf-num" style={{ fontSize: 11.5, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>
+                    <span className="sf-num" style={{ fontSize: 16, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>
                       {job.totalFiles} 文件 · {formatBytes(job.totalBytes)} · {formatIso(job.startedAt, "minute")}
                     </span>
                   </div>
@@ -421,7 +421,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
       {reconcileInfo && (
         <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong style={{ fontSize: 13 }}>
+            <strong style={{ fontSize: 16 }}>
               盘面对账与 5 类自愈扫描结果（{formatIso(reconcileInfo.report.checkedAt, "datetime")}）
             </strong>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -444,7 +444,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
           </div>
 
           {reconcileInfo.report.issues.length === 0 ? (
-            <div style={{ fontSize: 12.5, color: "var(--sf-ok)" }}>
+            <div style={{ fontSize: 16, color: "var(--sf-ok)" }}>
               全部 5 类自愈探针检查通过，未发现磁盘缺失或损坏。
             </div>
           ) : (
@@ -462,14 +462,14 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
                       display: "flex",
                       flexDirection: "column",
                       gap: 3,
-                      fontSize: 12,
+                      fontSize: 16,
                     }}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                       <Badge tone={meta.tone}>{meta.title}</Badge>
                       <span style={{ color: "var(--sf-ink-2)" }}>{iss.detail || meta.hint}</span>
                     </div>
-                    <div className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
+                    <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
                       路径：{iss.absPath || iss.relPath}
                     </div>
                   </div>
@@ -498,11 +498,11 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
       {(showRebindForm || rootMissingIssue !== null) && (
         <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong style={{ fontSize: 13 }}>重绑个人知识库目录</strong>
+            <strong style={{ fontSize: 16 }}>重绑个人知识库目录</strong>
             <button
               type="button"
               className="sf-btn"
-              style={{ padding: "2px 8px", fontSize: 11.5 }}
+              style={{ padding: "2px 8px", fontSize: 16 }}
               onClick={() => setShowRebindForm(false)}
             >
               收起
@@ -517,7 +517,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
                 borderRadius: 8,
                 background: "var(--sf-danger-soft)",
                 border: "1px solid var(--sf-danger-border)",
-                fontSize: 12,
+                fontSize: 16,
                 color: "var(--sf-danger)",
                 display: "flex",
                 flexDirection: "column",
@@ -525,12 +525,12 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
               }}
             >
               <span>知识库整目录缺失，已自动回填根指纹；把新目录路径填入下方即可完成重绑。</span>
-              <span className="sf-mono" style={{ fontSize: 11, wordBreak: "break-all" }}>
+              <span className="sf-mono" style={{ fontSize: 16, wordBreak: "break-all" }}>
                 缺失目录：{rootMissingIssue.absPath || rootMissingIssue.relPath}
               </span>
             </div>
           ) : (
-            <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
+            <div style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>
               目录被移动、迁移或重建后，把知识库根重新绑定到已存在的新目录即可；库内历史快照与版本锚点不会丢失。根指纹可在下方填写，或先点「立即盘面对账」自动回填。
             </div>
           )}

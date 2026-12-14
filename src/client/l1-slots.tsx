@@ -141,7 +141,7 @@ export function SuperfishSidebarBadge(props: {
         height: 18,
         padding: "0 5px",
         borderRadius: 999,
-        fontSize: 11,
+        fontSize: 16,
         fontWeight: 600,
         background: "#d97706",
         color: "#ffffff",
@@ -201,7 +201,7 @@ export function SuperfishSessionPanelSection(props: { readonly sessionId?: strin
         flexDirection: "column",
         gap: 6,
         padding: "6px 8px",
-        fontSize: 12,
+        fontSize: 16,
         lineHeight: 1.5,
         color: "inherit",
       }}
@@ -348,7 +348,7 @@ export function SuperfishAssistantCaseTagger(props: {
     return (
       <span
         style={{
-          fontSize: 11.5,
+          fontSize: 16,
           opacity: 0.85,
           padding: "2px 6px",
           color: "inherit",
@@ -370,7 +370,7 @@ export function SuperfishAssistantCaseTagger(props: {
         onClick={(e) => void tagMessage("golden", e)}
         title="将此回答静默沉淀为好案例，供后续自动对照"
         style={{
-          fontSize: 11.5,
+          fontSize: 16,
           padding: "2px 7px",
           borderRadius: 6,
           border: "1px solid currentColor",
@@ -388,7 +388,7 @@ export function SuperfishAssistantCaseTagger(props: {
         onClick={(e) => void tagMessage("negative", e)}
         title="将此回答静默记为反例，避免以后再犯"
         style={{
-          fontSize: 11.5,
+          fontSize: 16,
           padding: "2px 7px",
           borderRadius: 6,
           border: "1px solid currentColor",
@@ -405,7 +405,7 @@ export function SuperfishAssistantCaseTagger(props: {
           role="alert"
           title={errMsg}
           style={{
-            fontSize: 11,
+            fontSize: 16,
             padding: "2px 6px",
             borderRadius: 5,
             background: "rgba(220, 38, 38, 0.14)",
@@ -458,7 +458,7 @@ const L1_INPUT_STYLE = {
   border: "1px solid rgba(128, 128, 128, 0.38)",
   background: "transparent",
   color: "inherit",
-  fontSize: 13,
+  fontSize: 16,
   outline: "none",
 } as const;
 
@@ -468,7 +468,7 @@ const L1_BTN_STYLE = {
   border: "1px solid rgba(128, 128, 128, 0.35)",
   background: "rgba(128, 128, 128, 0.12)",
   color: "inherit",
-  fontSize: 12.5,
+  fontSize: 16,
   cursor: "pointer",
 } as const;
 
@@ -478,7 +478,7 @@ const L1_PRIMARY_BTN_STYLE = {
   border: "1px solid #2557d6",
   background: "#2557d6",
   color: "#ffffff",
-  fontSize: 12.5,
+  fontSize: 16,
   fontWeight: 600,
   cursor: "pointer",
 } as const;
@@ -542,7 +542,7 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
 
   if (terminalLabel !== null) {
     return (
-      <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "6px 2px", fontSize: 12.5, color: "inherit" }}>
+      <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "6px 2px", fontSize: 16, color: "inherit" }}>
         {props.summary && <div>{props.summary}</div>}
         <div role="status" style={{ opacity: 0.85 }}>{terminalLabel}</div>
       </div>
@@ -573,16 +573,16 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "6px 2px", fontSize: 13, color: "inherit" }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "6px 2px", fontSize: 16, color: "inherit" }}>
       {props.summary && <div>{props.summary}</div>}
 
       {live?.storyCard.originStory && (
-        <div style={{ fontSize: 12, opacity: 0.8 }}>{live.storyCard.originStory}</div>
+        <div style={{ fontSize: 16, opacity: 0.8 }}>{live.storyCard.originStory}</div>
       )}
       {live?.storyCard.coldStartNote && (
         <div
           style={{
-            fontSize: 12,
+            fontSize: 16,
             padding: "6px 8px",
             borderRadius: 6,
             background: "rgba(217, 119, 6, 0.14)",
@@ -598,7 +598,7 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
         <div
           role="alert"
           style={{
-            fontSize: 12,
+            fontSize: 16,
             padding: "6px 9px",
             borderRadius: 6,
             background: "rgba(220, 38, 38, 0.14)",

@@ -100,7 +100,7 @@ export function CommandPalette(props: {
           <input
             ref={inputRef}
             className="sf-input"
-            style={{ flex: 1, border: "none", boxShadow: "none", fontSize: 14.5, padding: "4px 6px" }}
+            style={{ flex: 1, border: "none", boxShadow: "none", fontSize: 18, padding: "4px 6px" }}
             placeholder="搜索项目、记忆、个人知识库、BOT 与职能（支持中文语义分词）…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
@@ -122,7 +122,7 @@ export function CommandPalette(props: {
               }
             }}
           />
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, color: "var(--sf-ink-2)", whiteSpace: "nowrap" }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 16, color: "var(--sf-ink-2)", whiteSpace: "nowrap" }}>
             <input type="checkbox" checked={includeCorpus} onChange={(e) => setIncludeCorpus(e.target.checked)} />
             含历史语料
           </label>
@@ -131,25 +131,25 @@ export function CommandPalette(props: {
 
         <div style={{ maxHeight: 420, overflowY: "auto", padding: 8 }}>
           {!query.trim() ? (
-            <div style={{ padding: "18px 12px", fontSize: 13, color: "var(--sf-ink-3)", textAlign: "center" }}>
+            <div style={{ padding: "18px 12px", fontSize: 16, color: "var(--sf-ink-3)", textAlign: "center" }}>
               输入关键词即可跨「记忆库 + 个人知识库 + 历史语料库」瞬时检索，按 Enter 查看两跳溯源。
             </div>
           ) : loading ? (
-            <div style={{ padding: "18px 12px", fontSize: 13, color: "var(--sf-ink-3)", textAlign: "center" }}>
+            <div style={{ padding: "18px 12px", fontSize: 16, color: "var(--sf-ink-3)", textAlign: "center" }}>
               检索中…
             </div>
           ) : searchError ? (
-            <div role="alert" style={{ padding: "18px 12px", fontSize: 13, color: "var(--sf-danger)", textAlign: "center" }}>
+            <div role="alert" style={{ padding: "18px 12px", fontSize: 16, color: "var(--sf-danger)", textAlign: "center" }}>
               检索失败：{searchError}
             </div>
           ) : hits.length === 0 ? (
-            <div style={{ padding: "18px 12px", fontSize: 13, color: "var(--sf-ink-3)", textAlign: "center" }}>
+            <div style={{ padding: "18px 12px", fontSize: 16, color: "var(--sf-ink-3)", textAlign: "center" }}>
               未命中相关内容，可换更精简的关键词再试。
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
               {result && (
-                <div style={{ padding: "4px 8px 6px", fontSize: 11.5, color: "var(--sf-ink-3)", display: "flex", gap: 10 }}>
+                <div style={{ padding: "4px 8px 6px", fontSize: 16, color: "var(--sf-ink-3)", display: "flex", gap: 10 }}>
                   <span>记忆 {result.countsBySource.memory}</span>
                   <span>知识库 {result.countsBySource.vault}</span>
                   <span>历史语料（参考） {result.countsBySource.corpus}</span>
@@ -170,15 +170,15 @@ export function CommandPalette(props: {
                         {hit.source === "memory" ? "记忆" : hit.source === "vault" ? "知识库" : "历史语料"}
                       </Badge>
                       {!hit.aiVisible && <Badge tone="warn">仅自己可见</Badge>}
-                      <strong style={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      <strong style={{ fontSize: 16, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                         {hit.title}
                       </strong>
                     </div>
-                    <span style={{ fontSize: 11.5, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>
+                    <span style={{ fontSize: 16, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>
                       {hit.scopeLabel}
                     </span>
                   </div>
-                  <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>{hit.snippet}</div>
+                  <div style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>{hit.snippet}</div>
                 </button>
               ))}
             </div>

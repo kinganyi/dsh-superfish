@@ -359,14 +359,14 @@ export function SteeringConsole(props: {
           <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
             <span className="sf-led" data-tone={activeSteeringMembers.length > 0 ? "live" : undefined} aria-hidden="true" />
             <span className="sf-tech-code">// CMD</span>
-            <strong style={{ fontSize: 13.5, fontWeight: 700 }}>{currentRoom?.name || "项目推进小组"}</strong>
+            <strong style={{ fontSize: 16, fontWeight: 700 }}>{currentRoom?.name || "项目推进小组"}</strong>
             {isMainSteeringRoom && (
               <span className="sf-coord" data-tone={activeSteeringMembers.length > 0 ? "accent" : "neutral"}>
                 {activeSteeringMembers.length} 在线
               </span>
             )}
           </div>
-          <div style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+          <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
             {isMainSteeringRoom
               ? "实时协同指挥 · 发言定向唤醒原生会话"
               : currentRoom?.topic || "项目专项讨论组"}
@@ -452,7 +452,7 @@ export function SteeringConsole(props: {
         }}
       >
         {visibleMessages.length === 0 ? (
-          <div style={{ color: "var(--sf-ink-3)", fontSize: 12.5, padding: "28px 12px", textAlign: "center" }}>
+          <div style={{ color: "var(--sf-ink-3)", fontSize: 16, padding: "28px 12px", textAlign: "center" }}>
             {filterThreadId
               ? "当前筛选的讨论串暂无消息。"
               : "推进小组尚无讨论记录。您可以在下方选择定向接收对象或 @所有人，与项目经理及各工作线负责人实时敲定总目标、拆解关键成果并推进交付。"}
@@ -496,7 +496,7 @@ export function SteeringConsole(props: {
                 {/* Header: Sender + Role + Kind + Mentions + Time */}
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                    <strong style={{ fontSize: 12.5, color: isHuman ? "var(--sf-accent)" : "var(--sf-ink)" }}>
+                    <strong style={{ fontSize: 16, color: isHuman ? "var(--sf-accent)" : "var(--sf-ink)" }}>
                       {senderName}
                     </strong>
                     {senderRoleMeta && (
@@ -526,7 +526,7 @@ export function SteeringConsole(props: {
                           color: "var(--sf-ink-3)",
                           borderRadius: 6,
                           padding: "1px 6px",
-                          fontSize: 11,
+                          fontSize: 16,
                           cursor: "pointer",
                         }}
                       >
@@ -534,13 +534,13 @@ export function SteeringConsole(props: {
                       </button>
                     )}
                   </div>
-                  <span style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>
+                  <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                     {formatIso(m.createdAt, "short")}
                   </span>
                 </div>
 
                 {/* Body */}
-                <div style={{ fontSize: 13, whiteSpace: "pre-wrap", wordBreak: "break-word", color: "var(--sf-ink)" }}>
+                <div style={{ fontSize: 16, whiteSpace: "pre-wrap", wordBreak: "break-word", color: "var(--sf-ink)" }}>
                   {m.body}
                 </div>
 
@@ -579,7 +579,7 @@ export function SteeringConsole(props: {
                       <button
                         type="button"
                         className="sf-btn"
-                        style={{ padding: "2px 8px", fontSize: 11.5 }}
+                        style={{ padding: "2px 8px", fontSize: 16 }}
                         disabled={retryingId === m.messageId}
                         onClick={() => void handleRetry(m.messageId)}
                       >
@@ -592,7 +592,7 @@ export function SteeringConsole(props: {
                     <button
                       type="button"
                       className="sf-btn"
-                      style={{ padding: "2px 8px", fontSize: 11.5 }}
+                      style={{ padding: "2px 8px", fontSize: 16 }}
                       onClick={() => {
                         setReplyThreadId(effectiveThreadId);
                         inputRef.current?.focus();
@@ -614,7 +614,7 @@ export function SteeringConsole(props: {
                       display: "flex",
                       flexDirection: "column",
                       gap: 5,
-                      fontSize: 12,
+                      fontSize: 16,
                     }}
                   >
                     {detailReason && (
@@ -647,7 +647,7 @@ export function SteeringConsole(props: {
                             <button
                               type="button"
                               className="sf-btn"
-                              style={{ padding: "1px 7px", fontSize: 11 }}
+                              style={{ padding: "1px 7px", fontSize: 16 }}
                               onClick={() => props.openSession!(t.hostSessionId!)}
                             >
                               进入对话
@@ -676,7 +676,7 @@ export function SteeringConsole(props: {
             borderRadius: 8,
             background: "var(--sf-accent-soft)",
             border: "1px solid var(--sf-accent-border)",
-            fontSize: 12,
+            fontSize: 16,
             color: "var(--sf-accent)",
           }}
         >
@@ -686,7 +686,7 @@ export function SteeringConsole(props: {
           <button
             type="button"
             className="sf-btn"
-            style={{ padding: "2px 8px", fontSize: 11.5 }}
+            style={{ padding: "2px 8px", fontSize: 16 }}
             onClick={() => setReplyThreadId(null)}
           >
             改为新话题
@@ -713,7 +713,7 @@ export function SteeringConsole(props: {
               style={{ minWidth: 185 }}
             />
           )}
-          <span style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+          <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
             回车发送 · Shift+回车换行
           </span>
         </div>

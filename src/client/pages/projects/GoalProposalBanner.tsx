@@ -110,14 +110,14 @@ export function GoalProposalBanner(props: {
               <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0, flex: 1 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                   <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
-                  <strong style={{ fontSize: 13.5, color: "var(--sf-warn)" }}>
+                  <strong style={{ fontSize: 16, color: "var(--sf-warn)" }}>
                     项目经理起草了新的项目总目标（待您确认生效）
                   </strong>
-                  <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
+                  <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                     {p.baseVersion > 0 ? `基于第 ${p.baseVersion} 版修订` : "首版目标草案"}
                   </span>
                 </div>
-                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: 12.5 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", fontSize: 16 }}>
                   <span style={{ fontWeight: 600, color: "var(--sf-ink)" }}>草案标题：{p.title}</span>
                   <span style={{ color: "var(--sf-ink-2)" }}>起草人：{formatProposer(p)}</span>
                   <span style={{ color: "var(--sf-ink-3)" }}>
@@ -125,7 +125,7 @@ export function GoalProposalBanner(props: {
                   </span>
                 </div>
                 {p.rationale && (
-                  <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)" }}>
+                  <div style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>
                     起草理由：{p.rationale}
                   </div>
                 )}
@@ -159,7 +159,7 @@ export function GoalProposalBanner(props: {
               comparing ? (
                 <div className="sf-grid-2" style={{ gap: 10 }}>
                   <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink-2)" }}>
+                    <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>
                       当前生效总目标（第 {p.baseVersion} 版）
                     </span>
                     <pre className="sf-pre" style={{ maxHeight: 240, background: "var(--sf-surface)" }}>
@@ -167,7 +167,7 @@ export function GoalProposalBanner(props: {
                     </pre>
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-accent)" }}>
+                    <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-accent)" }}>
                       拟生效新版草案（{p.title}）
                     </span>
                     <pre className="sf-pre" style={{ maxHeight: 240, background: "var(--sf-surface)", borderColor: "var(--sf-accent-border)" }}>

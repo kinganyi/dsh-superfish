@@ -99,7 +99,7 @@ export function DualBrainGraphTab(props: DualBrainGraphTabProps): ReactNode {
       <div className="sf-tech-head" style={{ flexWrap: "wrap", gap: 8 }}>
         <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
           <span className="sf-tech-code">DUAL.BRAIN</span>
-          <strong style={{ fontSize: 13 }}>左右半脑认知图谱</strong>
+          <strong style={{ fontSize: 16 }}>左右半脑认知图谱</strong>
           {stats ? (
             <>
               <Badge tone="ok">
@@ -110,7 +110,7 @@ export function DualBrainGraphTab(props: DualBrainGraphTabProps): ReactNode {
               </Badge>
             </>
           ) : (
-            <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>正在汇总双脑统计…</span>
+            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>正在汇总双脑统计…</span>
           )}
         </div>
 

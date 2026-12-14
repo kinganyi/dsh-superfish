@@ -38,7 +38,7 @@ export function HonestProgressBar(props: {
         )}
       </div>
       {!props.compact && (
-        <div className="sf-num" style={{ display: "flex", gap: 10, fontSize: 11.5, color: "var(--sf-ink-3)", flexWrap: "wrap" }}>
+        <div className="sf-num" style={{ display: "flex", gap: 10, fontSize: 16, color: "var(--sf-ink-3)", flexWrap: "wrap" }}>
           <span>{progress.label}</span>
           {progress.totalLeaves > 0 && (
             <span>完成 {progress.doneLeaves}/{progress.totalLeaves}</span>
@@ -70,7 +70,7 @@ export function TimelineBar(props: { readonly metrics: TimelineMeasureDto }): Re
         {parts.active.fraction > 0 && <div style={{ width: `${parts.active.fraction * 100}%`, background: "var(--sf-accent)" }} />}
         {parts.blocked.fraction > 0 && <div style={{ width: `${parts.blocked.fraction * 100}%`, background: "var(--sf-danger)" }} />}
       </div>
-      <div className="sf-num" style={{ display: "flex", gap: 10, fontSize: 11.5, color: "var(--sf-ink-3)", flexWrap: "wrap" }}>
+      <div className="sf-num" style={{ display: "flex", gap: 10, fontSize: 16, color: "var(--sf-ink-3)", flexWrap: "wrap" }}>
         <span>进度 {pct}%</span>
         <span>完成 {parts.done.leaves}/{totalLeaves}</span>
         {parts.active.leaves > 0 && <span style={{ color: "var(--sf-accent)" }}>进行中 {parts.active.leaves}</span>}
