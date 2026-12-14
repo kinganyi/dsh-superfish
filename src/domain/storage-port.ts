@@ -1023,6 +1023,17 @@ export interface StoragePort {
   listBudgets(): readonly AiBudgetView[];
   setBudgetLimit(scope: string, limitUnits: number): AiBudgetView;
   listDeciders(): readonly DeciderView[];
+  /** v2.7 B4 — persist one decider routing decision into `sf_decider_calls`. */
+  recordDeciderCall(params: {
+    readonly decidedKind: "human" | "decider";
+    readonly decidedBy: string;
+    readonly deciderId?: string | null;
+    readonly targetKind: string;
+    readonly targetRef: string;
+    readonly decision: string;
+    readonly basisRef: string;
+    readonly evidence?: Record<string, unknown>;
+  }): { readonly callId: string };
   upsertDecider(input: {
     readonly deciderId?: string;
     readonly kind: string;

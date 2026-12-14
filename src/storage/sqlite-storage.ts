@@ -942,6 +942,7 @@ export class SqliteStorage implements StoragePort {
   listBudgets() { return this.m5.listBudgets(); }
   setBudgetLimit(scope: string, limitUnits: number) { return this.m5.setBudgetLimit(scope, limitUnits); }
   listDeciders() { return this.m5.listDeciders(); }
+  recordDeciderCall(params: Parameters<M5ExecutorsPolicyStore["recordDeciderCall"]>[0]) { return this.m5.recordDeciderCall(params); }
   upsertDecider(input: Parameters<M5ExecutorsPolicyStore["upsertDecider"]>[0]) { return this.m5.upsertDecider(input); }
   runOnlineBackup(options?: RunOnlineBackupPortOptions): Promise<TieredBackupManifestPortView> {
     const volumes = this._corpusV3.listVolumesWithDiskCheck();

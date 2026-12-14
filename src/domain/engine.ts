@@ -5645,6 +5645,30 @@ export class SuperfishEngine {
     }
   }
 
+  /**
+   * v2.7 B4 — record one decider routing call.
+   *
+   * Deliberately does NOT write an `sf_audit` row: this fires on every LLM request (analysis groups
+   * call it many times per batch), so auditing each one would bury the governance trail the way an
+   * unconditional `upsertSession` audit would. `sf_decider_calls` is its own ledger.
+   */
+  recordDeciderCall(params: {
+    readonly decidedKind: "human" | "decider";
+    readonly decidedBy: string;
+    readonly deciderId?: string | null;
+    readonly targetKind: string;
+    readonly targetRef: string;
+    readonly decision: string;
+    readonly basisRef: string;
+    readonly evidence?: Record<string, unknown>;
+  }): DomainResult<{ readonly callId: string }> {
+    try {
+      return okResult(this.storage.recordDeciderCall(params));
+    } catch (err) {
+      return errResult("DECIDER_CALL_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   listDeciders(): DomainResult<readonly DeciderView[]> {
     try {
       return okResult(this.storage.listDeciders());
@@ -6897,6 +6921,7 @@ export type EngineForWorker = Pick<
   | "listMemories"
   | "linkMemories"
   | "listDeciders"
+  | "recordDeciderCall"
   | "leaseNextAiTask"
   | "completeAiTask"
   | "parkAiTask"
