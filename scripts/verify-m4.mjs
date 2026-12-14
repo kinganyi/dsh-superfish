@@ -33,12 +33,28 @@ function loadClientBundleViaModuleLoader(bundlePath) {
     useCallback: (fn) => fn,
     useMemo: (fn) => fn(),
     useRef: (v) => ({ current: v }),
+    useDeferredValue: (v) => v,
+    useLayoutEffect: () => {},
+    createContext: (defaultValue) => {
+      const ctx = { _currentValue: defaultValue };
+      ctx.Provider = (props) => props?.children ?? null;
+      ctx.Consumer = () => null;
+      return ctx;
+    },
+    useContext: (ctx) => (ctx && "_currentValue" in ctx ? ctx._currentValue : undefined),
     Fragment: Symbol("Fragment"),
   };
   const jsxStub = { jsx: () => null, jsxs: () => null, Fragment: reactStub.Fragment };
+  // DSH official client plugins (e.g. dsh-client-ui-chat / conversation) also require
+  // `react-dom` at runtime; a test stub must provide the portal entry the client uses.
+  const reactDomStub = {
+    createPortal: (node) => node,
+    flushSync: (fn) => (typeof fn === "function" ? fn() : undefined),
+  };
   return loaded.factory((specifier) => {
     if (specifier === "react") return reactStub;
     if (specifier === "react/jsx-runtime") return jsxStub;
+    if (specifier === "react-dom") return reactDomStub;
     throw new Error(`Unexpected external client require: ${specifier}`);
   });
 }

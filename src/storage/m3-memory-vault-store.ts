@@ -854,6 +854,11 @@ export class M3MemoryVaultStore {
     readonly liveSessionHits?: readonly FederatedSearchHit[];
     readonly extraCorpusHits?: readonly FederatedSearchHit[];
     readonly allowOwnerPrivateCorpus?: boolean;
+    /**
+     * v2.8 会话身份分级：子代理语料默认不参与检索（数据保留在库）。
+     * 只有显式 `true` 才把 `origin='subagent'` / `delegation_depth>0` 的会话段纳入结果。
+     */
+    readonly includeSubagentCorpus?: boolean;
     readonly actorId?: string | null;
     readonly botId?: string | null;
     readonly sessionUid?: string | null;
@@ -982,6 +987,10 @@ export class M3MemoryVaultStore {
           "COALESCE(s.is_analyst, 0) = 0",
         ];
         const corpusSqlParams: unknown[] = [plan.matchExpr];
+        // v2.8: 默认排除子代理会话段（`s` 是 corpus_session 别名）；显式 opt-in 才包含。
+        if (params.includeSubagentCorpus !== true) {
+          corpusConds.push("COALESCE(s.delegation_depth, 0) = 0 AND COALESCE(s.origin, 'main') <> 'subagent'");
+        }
         if (aiOnly && params.allowOwnerPrivateCorpus !== true) {
           corpusConds.push("COALESCE(s.privacy_tier, 'owner_private') <> 'owner_private'");
         }
@@ -3715,7 +3724,10 @@ export class M3MemoryVaultStore {
          FROM sf_session_presence pr
          JOIN sf_sessions s ON s.session_uid = pr.session_uid
          LEFT JOIN sf_bots b ON b.bot_id = pr.bot_id
-         WHERE pr.status = 'active'`,
+         WHERE pr.status = 'active'
+           AND s.host <> 'subagent'
+           AND COALESCE(s.host_archived, 0) = 0
+           AND COALESCE(s.host_blank, 0) = 0`,
       )
       .all()
       .map((r) => ({

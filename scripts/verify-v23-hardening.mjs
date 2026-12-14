@@ -466,12 +466,27 @@ await test("6. Client lib/client.js: DecisionCardBody strict act() validation, 5
     useCallback(fn) { return fn; },
     useMemo(fn) { return fn(); },
     useRef(v) { return { current: v }; },
+    useDeferredValue(v) { return v; },
+    useLayoutEffect() {},
+    createContext(defaultValue) {
+      const ctx = { _currentValue: defaultValue };
+      ctx.Provider = (props) => props?.children ?? null;
+      ctx.Consumer = () => null;
+      return ctx;
+    },
+    useContext(ctx) { return ctx && "_currentValue" in ctx ? ctx._currentValue : undefined; },
     Fragment: Symbol("Fragment"),
   };
   const jsxStub = {
     jsx(type, props) { return { $$el: true, type, props: props ?? {} }; },
     jsxs(type, props) { return { $$el: true, type, props: props ?? {} }; },
     Fragment: reactStub.Fragment,
+  };
+  // DSH official client plugins also require `react-dom` at runtime (portal host etc.);
+  // stub the portal entry so the client bundle loads under the VM harness.
+  const reactDomStub = {
+    createPortal: (node) => node,
+    flushSync: (fn) => (typeof fn === "function" ? fn() : undefined),
   };
 
   let loaded = null;
@@ -484,6 +499,7 @@ await test("6. Client lib/client.js: DecisionCardBody strict act() validation, 5
   const clientMod = loaded.factory((spec) => {
     if (spec === "react") return reactStub;
     if (spec === "react/jsx-runtime") return jsxStub;
+    if (spec === "react-dom") return reactDomStub;
     throw new Error(`Unexpected external client require: ${spec}`);
   });
 

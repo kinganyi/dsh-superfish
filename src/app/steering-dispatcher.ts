@@ -1392,6 +1392,9 @@ export class SteeringDispatcher {
       `发送人：${msg.actor}（${msg.kind}）`,
       `正文：`,
       msg.body,
+      ...(msg.attachments.length > 0
+        ? [`〔附件：图片×${msg.attachments.length}，请在 SuperFish「项目推进小组」查看〕`]
+        : []),
       ``,
       `操作指引：如需回复，请调用 superfish_post_steering 并携带相同的 threadId="${effectiveThreadId}"；仅在确需下游岗位介入时使用 @ 点名，切勿无故循环点名。`,
     ].join("\n");

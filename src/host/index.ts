@@ -364,7 +364,7 @@ export async function syncExistingHostSessions(
   ctx: HostContextLike,
   engine: Pick<
     EngineForRuntime,
-    "upsertSession" | "getSessionByHostId" | "resolveProjectIdByCwd"
+    "upsertSession" | "getSessionByHostId" | "resolveProjectIdByCwd" | "markSessionHostFlags"
   >,
   signal?: AbortSignal,
 ): Promise<SyncHostSessionsResult> {
@@ -402,6 +402,8 @@ export async function syncExistingHostSessions(
       readonly title: string | null;
       readonly cwd: string | null;
       readonly projectId: string | null;
+      readonly hostArchived: boolean;
+      readonly hostBlank: boolean;
     } | null => {
       try {
         const existingRes = engine.getSessionByHostId("dsh", sessionId);
@@ -411,12 +413,29 @@ export async function syncExistingHostSessions(
           title: existingRes.data.title,
           cwd: existingRes.data.cwd,
           projectId: existingRes.data.projectId,
+          hostArchived: existingRes.data.hostArchived === true,
+          hostBlank: existingRes.data.hostBlank === true,
         };
       } catch {
         return null;
       }
     }
     : () => null;
+
+  // v2.8 会话身份分级：把 DSH 侧栏的可见性（已归档 / 空壳）镜像到 `sf_sessions` 两列。
+  // 只对已存在的根会话行生效（`WHERE host='dsh'`），从不为子代理或从未入库的会话造行。
+  const markHostFlags = (
+    sessionId: string,
+    flags: { readonly archived?: boolean; readonly blank?: boolean },
+  ): boolean => {
+    if (typeof engine.markSessionHostFlags !== "function") return false;
+    try {
+      const res = engine.markSessionHostFlags(sessionId, flags);
+      return Boolean(res && res.ok);
+    } catch {
+      return false;
+    }
+  };
 
   // `upsertSession` auto-adopts a project by `cwd` while `project_id` is still empty, so a session
   // whose cwd now matches an existing project is NOT in sync even when its three projected fields
@@ -435,11 +454,26 @@ export async function syncExistingHostSessions(
     if (!item || typeof item !== "object") continue;
     const sid = typeof item.sessionId === "string" ? item.sessionId.trim() : "";
     if (!sid) continue;
-    if (item.blank === true || detectSubagentFromHostRecord(item).isSubagent) {
+    // v2.8: 子代理行一律不碰（数据保留，分类由 host 承担；不复活、不写任何 flag）。
+    if (detectSubagentFromHostRecord(item).isSubagent) {
       skippedSubagentOrBlank += 1;
       continue;
     }
+    // 空壳根会话：不入库、不复活；历史已同步过的行镜像为 host_blank=1，默认读路径隐藏。
+    if (item.blank === true) {
+      const existingBlank = readExisting(sid);
+      if (existingBlank && existingBlank.hostBlank !== true) {
+        markHostFlags(sid, { blank: true });
+      }
+      skippedSubagentOrBlank += 1;
+      continue;
+    }
+    // 已归档根会话：同上，镜像为 host_archived=1。
     if (archivedSet.has(sid)) {
+      const existingArchived = readExisting(sid);
+      if (existingArchived && existingArchived.hostArchived !== true) {
+        markHostFlags(sid, { archived: true });
+      }
       skippedArchived += 1;
       continue;
     }
@@ -450,7 +484,10 @@ export async function syncExistingHostSessions(
 
     // v2.6 zero-write fast path: only write when one of the three projected fields really changed.
     const existing = readExisting(sid);
-    if (
+    if (existing && (existing.hostArchived || existing.hostBlank)) {
+      // 会话重新可见：先清掉可见性标志，再走正常 upsert 刷新投影字段（不跳过写）。
+      markHostFlags(sid, { archived: false, blank: false });
+    } else if (
       existing
       && existing.status === desiredStatus
       && (existing.title ?? null) === (title ?? null)

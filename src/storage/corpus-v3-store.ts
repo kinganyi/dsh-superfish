@@ -1831,7 +1831,8 @@ export class CorpusV3Store {
     fetchCap: number,
   ): CorpusCascadeHit[] {
     const excludeAnalyst = params.excludeAnalyst !== false;
-    const includeSubagents = params.includeSubagents !== false;
+    // v2.8 会话身份分级：默认不含子代理会话段，只有显式 `includeSubagents: true` 才纳入。
+    const includeSubagents = params.includeSubagents === true;
 
     const where: string[] = [
       "corpus_segment_fts MATCH ?",
@@ -1937,7 +1938,8 @@ export class CorpusV3Store {
   ): CorpusCascadeHit[] {
     if (nonDialogueKinds.length === 0) return [];
     const excludeAnalyst = params.excludeAnalyst !== false;
-    const includeSubagents = params.includeSubagents !== false;
+    // v2.8 会话身份分级：默认不含子代理会话段，只有显式 `includeSubagents: true` 才纳入。
+    const includeSubagents = params.includeSubagents === true;
     const likePattern = `%${escapeLikePattern(query.trim())}%`;
 
     const where: string[] = [
@@ -2286,12 +2288,23 @@ export class CorpusV3Store {
     // Single `GROUP BY record_kind` scan (v2.6): replaces three independent `COUNT(*)` full scans
     // (78.9 ms -> ~14 ms cold, <0.1 ms once the engine cache is warm) while staying exactly
     // equivalent for the three record kinds we report.
+    //
+    // v2.8 会话身份分级：默认统计口径为「主会话」——子代理语料保留在库（不删一行），
+    // 但分段与会话计数按 `origin <> 'subagent' AND delegation_depth = 0` 排除，避免子代理
+    // 虚增「语料规模」。LEFT JOIN 保证缺 `corpus_session` 行的孤儿段不被漏计。
     let dialogueSegments = 0;
     let toolSummarySegments = 0;
     let reasoningSegments = 0;
     try {
       const kindRows = this.db
-        .prepare("SELECT record_kind, COUNT(*) AS n FROM corpus_segment GROUP BY record_kind")
+        .prepare(
+          `SELECT c.record_kind AS record_kind, COUNT(*) AS n
+             FROM corpus_segment c
+             LEFT JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
+            WHERE COALESCE(s.origin, 'main') <> 'subagent'
+              AND COALESCE(s.delegation_depth, 0) = 0
+            GROUP BY c.record_kind`,
+        )
         .all();
       for (const row of kindRows) {
         const n = Number(row.n ?? 0);
@@ -2308,21 +2321,42 @@ export class CorpusV3Store {
         }
       }
     } catch {
-      // Very old corpus schemas without `record_kind`: keep the legacy per-kind counts.
+      // Very old corpus schemas without `record_kind`: keep the legacy per-kind counts,
+      // using the same main-session-only predicate as the fast path above.
       dialogueSegments = this.count(
         this.db,
-        "SELECT COUNT(*) AS n FROM corpus_segment WHERE record_kind = 'dialogue'",
+        `SELECT COUNT(*) AS n
+           FROM corpus_segment c
+           LEFT JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
+          WHERE c.record_kind = 'dialogue'
+            AND COALESCE(s.origin, 'main') <> 'subagent'
+            AND COALESCE(s.delegation_depth, 0) = 0`,
       );
       toolSummarySegments = this.count(
         this.db,
-        "SELECT COUNT(*) AS n FROM corpus_segment WHERE record_kind = 'tool_summary'",
+        `SELECT COUNT(*) AS n
+           FROM corpus_segment c
+           LEFT JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
+          WHERE c.record_kind = 'tool_summary'
+            AND COALESCE(s.origin, 'main') <> 'subagent'
+            AND COALESCE(s.delegation_depth, 0) = 0`,
       );
       reasoningSegments = this.count(
         this.db,
-        "SELECT COUNT(*) AS n FROM corpus_segment WHERE record_kind = 'reasoning'",
+        `SELECT COUNT(*) AS n
+           FROM corpus_segment c
+           LEFT JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
+          WHERE c.record_kind = 'reasoning'
+            AND COALESCE(s.origin, 'main') <> 'subagent'
+            AND COALESCE(s.delegation_depth, 0) = 0`,
       );
     }
-    const totalSessions = this.count(this.db, "SELECT COUNT(*) AS n FROM corpus_session");
+    // v2.8：会话总数同样只计主会话（子代理语料保留在库，仅默认不计入对外口径）。
+    const totalSessions = this.count(
+      this.db,
+      `SELECT COUNT(*) AS n FROM corpus_session
+        WHERE COALESCE(origin, 'main') <> 'subagent' AND COALESCE(delegation_depth, 0) = 0`,
+    );
     const degradedCount = this.count(this.db, "SELECT COUNT(*) AS n FROM corpus_degraded");
     const tombstonesCount = this.count(this.db, "SELECT COUNT(*) AS n FROM corpus_tombstones");
     const coldVolumes = this.listVolumesWithDiskCheck();

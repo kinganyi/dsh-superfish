@@ -443,8 +443,12 @@ export class SqliteStorage implements StoragePort {
            (SELECT count(*) FROM sf_functions WHERE status <> 'retired')    AS functions,
            (SELECT count(*) FROM sf_function_steps)                         AS function_steps,
            (SELECT count(*) FROM sf_function_cases WHERE status = 'active') AS function_cases,
-           (SELECT count(*) FROM sf_sessions)                               AS sessions,
-           (SELECT count(*) FROM sf_sessions WHERE status IN ('opening', 'active', 'idle')) AS active_sessions,
+           -- v2.8 会话身份分级：概览只计可见根会话（子代理/已归档/空壳默认隐藏，数据保留）。
+           (SELECT count(*) FROM sf_sessions
+             WHERE host <> 'subagent' AND host_archived = 0 AND host_blank = 0) AS sessions,
+           (SELECT count(*) FROM sf_sessions
+             WHERE host <> 'subagent' AND host_archived = 0 AND host_blank = 0
+               AND status IN ('opening', 'active', 'idle'))                    AS active_sessions,
            (SELECT count(*) FROM sf_events)                                 AS events,
            (SELECT count(*) FROM sf_audit)                                  AS audits,
            (SELECT count(*) FROM sf_executors WHERE enabled = 1)            AS executors`,
@@ -690,6 +694,10 @@ export class SqliteStorage implements StoragePort {
   getSessionByUid(sessionUid: string): SessionView | null { return this.m1.getSessionByUid(sessionUid); }
   getSessionByHostId(host: string, hostSessionId: string): SessionView | null { return this.m1.getSessionByHostId(host, hostSessionId); }
   getHostSessionIdByUid(sessionUid: string): string | null { return this.m1.getHostSessionIdByUid(sessionUid); }
+  markSessionHostFlags(
+    hostSessionId: string,
+    flags: { readonly archived?: boolean; readonly blank?: boolean },
+  ): boolean { return this.m1.markSessionHostFlags(hostSessionId, flags); }
   listSessions(filter?: { readonly projectId?: string | null; readonly unassignedOnly?: boolean }): readonly SessionView[] { return this.m1.listSessions(filter); }
   listSessionsByBot(botId: string): readonly SessionView[] { return this.m1.listSessionsByBot(botId); }
   claimSessionToProject(sessionUid: string, projectId: string, streamId?: string | null): SessionView | null { return this.m1.claimSessionToProject(sessionUid, projectId, streamId); }

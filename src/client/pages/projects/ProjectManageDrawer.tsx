@@ -483,6 +483,7 @@ export function ProjectManageDrawer(props: {
           memberships={props.memberships}
           streams={detail.streams}
           bots={bots}
+          sessions={[...detail.sessions, ...props.unassigned]}
           openSession={props.openSession}
           onChanged={props.onRefresh}
           onError={props.onError}

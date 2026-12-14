@@ -45,6 +45,16 @@ import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
 import { parseJsonSafe, strOrNull } from "./store-helpers.ts";
 import type { VersionedFileStore } from "./versioned-file-store.ts";
 
+/**
+ * v2.8 会话身份分级治理 — 统一「可见根会话」谓词（表别名固定为 `s`）。
+ *
+ * `sf_sessions` 同时承载根会话与子代理会话；子代理（`host='subagent'`）、DSH 侧栏已归档
+ * （`host_archived=1`）与空壳（`host_blank=1`）必须从**所有默认名录/计数**读路径排除，
+ * 使「待归入会话」口径与 DSH 侧栏一致。数据保留，仅默认不可见。
+ */
+const VISIBLE_ROOT_SESSION_SQL =
+  "s.host <> 'subagent' AND COALESCE(s.host_archived, 0) = 0 AND COALESCE(s.host_blank, 0) = 0";
+
 function parseTimelineMeasure(raw: unknown): TimelineMeasure | null {
   const parsed = parseJsonSafe<Partial<TimelineMeasure> | null>(raw, null);
   if (!parsed || typeof parsed.progress !== "number" || !parsed.parts) return null;
@@ -86,6 +96,8 @@ function mapSessionRow(r: Record<string, unknown>): SessionView {
     openedAt: String(r.opened_at),
     lastSeenAt: r.last_seen_at === null || r.last_seen_at === undefined ? null : String(r.last_seen_at),
     closedAt: r.closed_at === null || r.closed_at === undefined ? null : String(r.closed_at),
+    hostArchived: Number(r.host_archived ?? 0) === 1,
+    hostBlank: Number(r.host_blank ?? 0) === 1,
   };
 }
 
@@ -158,8 +170,8 @@ export class M1ProjectsStore {
 
     const streamSessionCount = new Map<string, number>();
     const streamSessSql = projectIdFilter
-      ? "SELECT stream_id, count(*) AS n FROM sf_sessions WHERE project_id = ? AND stream_id IS NOT NULL GROUP BY stream_id"
-      : "SELECT stream_id, count(*) AS n FROM sf_sessions WHERE stream_id IS NOT NULL GROUP BY stream_id";
+      ? `SELECT s.stream_id, count(*) AS n FROM sf_sessions s WHERE s.project_id = ? AND s.stream_id IS NOT NULL AND ${VISIBLE_ROOT_SESSION_SQL} GROUP BY s.stream_id`
+      : `SELECT s.stream_id, count(*) AS n FROM sf_sessions s WHERE s.stream_id IS NOT NULL AND ${VISIBLE_ROOT_SESSION_SQL} GROUP BY s.stream_id`;
     const streamSessRows = projectIdFilter
       ? this.db.prepare(streamSessSql).all(projectIdFilter)
       : this.db.prepare(streamSessSql).all();
@@ -239,8 +251,8 @@ export class M1ProjectsStore {
 
     const activeSessionCountByProject = new Map<string, number>();
     const activeSessSql = projectIdFilter
-      ? "SELECT project_id, count(*) AS n FROM sf_sessions WHERE project_id = ? AND status IN ('opening','active','idle') GROUP BY project_id"
-      : "SELECT project_id, count(*) AS n FROM sf_sessions WHERE project_id IS NOT NULL AND status IN ('opening','active','idle') GROUP BY project_id";
+      ? `SELECT s.project_id, count(*) AS n FROM sf_sessions s WHERE s.project_id = ? AND s.status IN ('opening','active','idle') AND ${VISIBLE_ROOT_SESSION_SQL} GROUP BY s.project_id`
+      : `SELECT s.project_id, count(*) AS n FROM sf_sessions s WHERE s.project_id IS NOT NULL AND s.status IN ('opening','active','idle') AND ${VISIBLE_ROOT_SESSION_SQL} GROUP BY s.project_id`;
     for (const r of projectIdFilter ? this.db.prepare(activeSessSql).all(projectIdFilter) : this.db.prepare(activeSessSql).all()) {
       activeSessionCountByProject.set(String(r.project_id), Number(r.n ?? 0));
     }
@@ -411,7 +423,11 @@ export class M1ProjectsStore {
       const streamId = String(s.stream_id);
       const streamTimelines = this.getTimelinesForStream(streamId);
       const sessionCount = Number(
-        this.db.prepare("SELECT count(*) AS n FROM sf_sessions WHERE stream_id = ?").get(streamId)?.n ?? 0,
+        this.db
+          .prepare(
+            `SELECT count(*) AS n FROM sf_sessions s WHERE s.stream_id = ? AND ${VISIBLE_ROOT_SESSION_SQL}`,
+          )
+          .get(streamId)?.n ?? 0,
       );
       return {
         streamId,
@@ -1474,7 +1490,8 @@ export class M1ProjectsStore {
       if (hasExplicitProject && projectId === null && !hasExplicitStream) {
         streamId = null;
       }
-      if (!input.skipAutoMatch && !hasExplicitProject && !projectId && input.cwd) {
+      // v2.8: 子代理会话永不按 cwd 自动吸进项目（显式 projectId 语义保留）。
+      if (!input.skipAutoMatch && !hasExplicitProject && !projectId && input.cwd && input.host !== "subagent") {
         const matched = this.resolveProjectByCwd(input.cwd);
         if (matched) {
           projectId = matched.projectId;
@@ -1597,16 +1614,38 @@ export class M1ProjectsStore {
     return row && row.session_id !== null && row.session_id !== undefined ? String(row.session_id) : null;
   }
 
+  /**
+   * v2.8 会话身份分级：把 DSH 侧栏的「已归档 / 空壳」状态镜像到 `sf_sessions` 的两列。
+   * 只作用于根会话行（`host='dsh'`），`undefined` 表示保留原值。返回是否命中行。
+   */
+  markSessionHostFlags(
+    hostSessionId: string,
+    flags: { readonly archived?: boolean; readonly blank?: boolean },
+  ): boolean {
+    const archived = flags.archived === undefined ? null : flags.archived ? 1 : 0;
+    const blank = flags.blank === undefined ? null : flags.blank ? 1 : 0;
+    const res = this.db
+      .prepare(
+        `UPDATE sf_sessions
+            SET host_archived = COALESCE(?, host_archived),
+                host_blank = COALESCE(?, host_blank)
+          WHERE host = 'dsh' AND session_id = ?`,
+      )
+      .run(archived, blank, hostSessionId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
   listSessions(filter?: { readonly projectId?: string | null; readonly unassignedOnly?: boolean }): readonly SessionView[] {
     let sql = `SELECT s.*, b.name AS bot_name, p.key AS project_key
                FROM sf_sessions s
                LEFT JOIN sf_bots b ON b.bot_id = s.bot_id
-               LEFT JOIN sf_projects p ON p.project_id = s.project_id`;
+               LEFT JOIN sf_projects p ON p.project_id = s.project_id
+               WHERE ${VISIBLE_ROOT_SESSION_SQL}`;
     const params: unknown[] = [];
     if (filter?.unassignedOnly) {
-      sql += " WHERE s.project_id IS NULL";
+      sql += " AND s.project_id IS NULL";
     } else if (filter?.projectId) {
-      sql += " WHERE s.project_id = ?";
+      sql += " AND s.project_id = ?";
       params.push(filter.projectId);
     }
     sql += " ORDER BY CASE s.status WHEN 'active' THEN 0 WHEN 'opening' THEN 1 WHEN 'idle' THEN 2 ELSE 3 END, COALESCE(s.last_seen_at, s.opened_at) DESC LIMIT 100";
@@ -1620,7 +1659,7 @@ export class M1ProjectsStore {
          FROM sf_sessions s
          LEFT JOIN sf_bots b ON b.bot_id = s.bot_id
          LEFT JOIN sf_projects p ON p.project_id = s.project_id
-         WHERE s.bot_id = ?
+         WHERE s.bot_id = ? AND ${VISIBLE_ROOT_SESSION_SQL}
          ORDER BY COALESCE(s.last_seen_at, s.opened_at) DESC`,
       )
       .all(botId);
@@ -1892,10 +1931,12 @@ export class M1ProjectsStore {
     const sql = cleanProjectId
       ? `${baseSelect}
          WHERE (s.status IN ('opening', 'active', 'idle') OR pr.session_uid IS NOT NULL)
+           AND ${VISIBLE_ROOT_SESSION_SQL}
            AND COALESCE(pr.project_id, s.project_id) = ?
          ${orderClause}`
       : `${baseSelect}
          WHERE (s.status IN ('opening', 'active', 'idle') OR pr.session_uid IS NOT NULL)
+           AND ${VISIBLE_ROOT_SESSION_SQL}
          ${orderClause} LIMIT 100`;
     const rows = cleanProjectId ? this.db.prepare(sql).all(cleanProjectId) : this.db.prepare(sql).all();
     return rows.map((r) => this.mapPresenceRow(r));
@@ -1987,6 +2028,7 @@ export class M1ProjectsStore {
       : [];
     const deliveryStatus: RoomMessageDeliveryStatus = input.deliveryStatus ?? "recorded";
     const deliveryDetail: Record<string, unknown> = input.deliveryDetail ?? {};
+    const attachments = Array.isArray(input.attachments) ? input.attachments : [];
     const posted = inImmediateTx(this.db, () => {
       const room = this.db.prepare("SELECT room_id FROM sf_rooms WHERE room_id = ?").get(input.roomId);
       if (!room) return false;
@@ -1994,8 +2036,9 @@ export class M1ProjectsStore {
         .prepare(
           `INSERT INTO sf_room_messages
            (message_id, room_id, session_uid, bot_id, actor, kind, body, refs_json,
-            thread_id, hop_count, mentions_json, delivery_status, delivery_detail_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            attachments_json, thread_id, hop_count, mentions_json, delivery_status,
+            delivery_detail_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           messageId,
@@ -2006,6 +2049,7 @@ export class M1ProjectsStore {
           kind,
           input.body.trim(),
           JSON.stringify(refs),
+          JSON.stringify(attachments),
           threadId,
           hopCount,
           JSON.stringify(mentions),
@@ -2031,6 +2075,7 @@ export class M1ProjectsStore {
       kind,
       body: input.body.trim(),
       refs,
+      attachments,
       threadId,
       hopCount,
       mentions,

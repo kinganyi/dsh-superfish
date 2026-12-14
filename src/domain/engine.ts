@@ -1696,6 +1696,25 @@ export class SuperfishEngine {
     }
   }
 
+  /**
+   * v2.8 会话身份分级：把宿主（DSH 侧栏）的「已归档 / 空壳」可见性镜像到 `sf_sessions`。
+   * 由 `syncExistingHostSessions` 每轮调用；返回是否命中根会话行。
+   */
+  markSessionHostFlags(
+    hostSessionId: string,
+    flags: { readonly archived?: boolean; readonly blank?: boolean },
+  ): DomainResult<boolean> {
+    const clean = typeof hostSessionId === "string" ? hostSessionId.trim() : "";
+    if (clean.length === 0) {
+      return errResult("INVALID_SESSION", "hostSessionId is required");
+    }
+    try {
+      return okResult(this.storage.markSessionHostFlags(clean, flags));
+    } catch (err) {
+      return errResult("SESSION_HOST_FLAGS_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   listSessions(filter?: {
     readonly projectId?: string | null;
     readonly unassignedOnly?: boolean;
@@ -4331,6 +4350,8 @@ export class SuperfishEngine {
     readonly liveSessionHits?: readonly FederatedSearchHit[];
     readonly extraCorpusHits?: readonly FederatedSearchHit[];
     readonly allowOwnerPrivateCorpus?: boolean;
+    /** v2.8：默认 false（检索默认排除子代理语料）；显式 true 才纳入。 */
+    readonly includeSubagentCorpus?: boolean;
     readonly actorId?: string | null;
     readonly botId?: string | null;
     readonly sessionUid?: string | null;
@@ -4354,6 +4375,8 @@ export class SuperfishEngine {
                 ? ["project_shared", "external_shared"]
                 : undefined,
             recordKinds: ["dialogue"],
+            // v2.8: 冷卷与热库共用同一口径 — 默认不含子代理会话段。
+            includeSubagents: params.includeSubagentCorpus === true,
           });
           if (coldRes.hits.length > 0) {
             extraCorpusHits.push(...coldRes.hits);
@@ -7523,6 +7546,7 @@ export type EngineForRuntime = Pick<
   | "getSessionByHostId"
   | "getSessionByUid"
   | "getHostSessionIdByUid"
+  | "markSessionHostFlags"
   | "createQuestionTicket"
   | "getQuestionTicket"
   | "escalateQuestionTicket"

@@ -253,6 +253,13 @@ export interface SessionView {
   readonly openedAt: string;
   readonly lastSeenAt: string | null;
   readonly closedAt: string | null;
+  /**
+   * v2.8 会话身份分级：宿主可见性镜像（DSH 侧栏已归档 / 空壳会话）。
+   * 仅根会话会被 `syncExistingHostSessions` 写入；默认读路径已按此过滤，
+   * 字段暴露用于同步逻辑与诊断，不要求 UI 消费。
+   */
+  readonly hostArchived?: boolean;
+  readonly hostBlank?: boolean;
 }
 
 export interface PresenceView {
@@ -301,6 +308,15 @@ export type RoomMessageDeliveryStatus =
   | "skipped"
   | "failed";
 
+/** One image attached to a steering-room message (stored as a JSON array in `attachments_json`). */
+export interface RoomMessageAttachment {
+  readonly id: string;
+  readonly name: string;
+  readonly mime: string;
+  readonly size: number;
+  readonly dataUrl: string;
+}
+
 export interface RoomMessageView {
   readonly messageId: string;
   readonly roomId: string;
@@ -311,6 +327,8 @@ export interface RoomMessageView {
   readonly kind: "broadcast" | "handoff" | "status" | "decision";
   readonly body: string;
   readonly refs: readonly string[];
+  /** Data-URL images attached to this message; always an array (`[]` when none). */
+  readonly attachments: readonly RoomMessageAttachment[];
   readonly threadId: string | null;
   readonly hopCount: number;
   readonly mentions: readonly string[];

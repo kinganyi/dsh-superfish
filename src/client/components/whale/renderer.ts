@@ -14,13 +14,12 @@
  *     `data:` atlas is decoded exactly once per process into one `Uint8ClampedArray`, and the
  *     backdrop layer and the near-top foreground layer both read that same buffer. A second
  *     decode would double an 11.9 MB read plus the WebP inflation for zero visual gain.
- *  2. **One timeline, two geometries.** Both layers are driven by the *same* rAF loop and the
- *     *same* started timestamp, so one `play()` breaches both in the same frame; each layer
- *     keeps its own layout (`resize`) and its own lettering cache (`createCodeFill`), because
- *     a backdrop at ~1250 px and a foreground at ~860 px rasterise differently.
- *  3. **Layer geometry is a parameter.** The host hard-codes one home-hero box. The backdrop
- *     keeps the host's large-scale formula; the foreground gets a shallower, top-anchored box
- *     so the breach clears the page furniture instead of landing in the middle of it.
+ *  2. **One timeline, one geometry.** Both layers are driven by the *same* rAF loop and the
+ *     *same* started timestamp, and both compute their box with the *same* formula, so one
+ *     `play()` breaches both in the same frame and at the same place. They are one animal seen
+ *     through two surfaces, not two animals: any difference in scale or offset would read as a
+ *     ghost whale behind the real one. Each layer still owns its own `resize` and its own
+ *     lettering cache (`createCodeFill`), because the two surfaces have different ink and blend.
  *
  * Nothing here touches the DOM beyond the two canvases it is handed: the caller owns markup,
  * z-order and blend mode.
@@ -60,6 +59,10 @@ export interface WhaleStatus {
   readonly frames: number;
   /** rAF callbacks served since this controller was created; a live breach adds ~60/s. */
   readonly ticks: number;
+  /** Timer-driven fallback frames served because rAF did not arrive; 0 on a healthy page. */
+  readonly fallbacks: number;
+  /** The message of the last frame error, when one was caught; otherwise undefined. */
+  readonly lastError?: string;
   readonly layers: readonly WhaleLayerGeometry[];
 }
 
@@ -87,13 +90,13 @@ const CELL_WIDTH = WHALE_ATLAS.width;
 const CELL_HEIGHT = WHALE_ATLAS.height;
 const STRIDE = CELL_WIDTH * COLUMNS;
 const ATLAS_ROWS = Math.ceil(FRAMES / COLUMNS);
-
 /**
- * Foreground vertical bias, in scene pixels, added after the authored clamp.
- * Tuned from real screenshots so that the dorsal-fin apex of the peak frames
- * (atlas rows 7–9 of 108) lands inside the 10–30 px band at the top of the interface.
+ * Lowest VISIBLE pixel row in the atlas (green channel > 96/255), measured over all 137
+ * frames: row 84 of 108. Rows below it only carry sub-2% alpha splash particles that are
+ * invisible on real panels, so aligning to row 91 left ~100px of dead space under the
+ * whale. Aligning to row 84 lands the visibly solid splash on the panel's bottom edge.
  */
-const FOREGROUND_TOP_BIAS = 0;
+const CONTENT_BOTTOM_RATIO = 84 / 108;
 
 /** One decoded atlas shared by every controller in this process while at least one holds it. */
 interface AtlasEntry {
@@ -221,11 +224,14 @@ export function createDualPixelWhaleController(
   let disposed = false;
   let failed = false;
   let frame = 0;
+  let watchdog = 0;
   let layoutFrame = 0;
   let last = -Infinity;
   let ticks = 0;
+  let fallbacks = 0;
   let fill: "pixels" | "code" = "code";
   let phase: WhalePhase = "idle";
+  let lastError: string | undefined;
 
   const moving = (): boolean => media === null || !media.matches;
 
@@ -264,8 +270,7 @@ export function createDualPixelWhaleController(
   }
 
   function stop(): void {
-    cancelAnimationFrame(frame);
-    frame = 0;
+    disarm();
     started = undefined;
     last = -Infinity;
     for (const name of order) clear(slots[name]);
@@ -334,36 +339,78 @@ export function createDualPixelWhaleController(
     }
   }
 
-  function tick(now: number): void {
-    ticks += 1;
+  /** Cancel whichever of the two clocks is currently armed. */
+  function disarm(): void {
+    cancelAnimationFrame(frame);
     frame = 0;
-    if (disposed) return;
-    if (!moving()) {
-      stop();
-      return;
+    if (watchdog !== 0) {
+      clearTimeout(watchdog);
+      watchdog = 0;
     }
-    const progress = progressAt(now);
-    if (progress < 0) return;
-    if (progress >= 1) {
-      stop();
-      return;
+  }
+
+  /**
+   * Arm the next step on rAF *and* on a watchdog timer.
+   *
+   * A browser may park `requestAnimationFrame` for a page it considers occluded or backgrounded,
+   * and a headless capture surface can stop producing frames entirely. The host only has one
+   * decoration to keep alive, so losing a frame costs it a repaint; here a lost frame would freeze
+   * a half-drawn breach *on screen* with no way back, because no further callback would ever run
+   * to notice that the clock had passed 1. The timer converts that hang into a slower animation.
+   */
+  function arm(): void {
+    disarm();
+    frame = requestAnimationFrame(tick);
+    watchdog = window.setTimeout(() => {
+      watchdog = 0;
+      fallbacks += 1;
+      // `tick` cancels whatever rAF is still outstanding, so a redundant timer step is harmless.
+      tick(performance.now());
+    }, 250);
+  }
+
+  function tick(now: number): void {
+    try {
+      ticks += 1;
+      if (watchdog !== 0) {
+        clearTimeout(watchdog);
+        watchdog = 0;
+      }
+      // When this step came from the watchdog, a real frame request is still outstanding.
+      cancelAnimationFrame(frame);
+      frame = 0;
+      if (disposed) return;
+      if (!moving()) {
+        stop();
+        return;
+      }
+      const progress = progressAt(now);
+      if (progress < 0) return;
+      if (progress >= 1) {
+        stop();
+        return;
+      }
+      // A layer that is off-screen, collapsed or in a hidden tab simply is not painted — but the
+      // loop stays armed. The host can afford to `return` here because one canvas is observed by
+      // everything; with two surfaces and one shared clock, dropping the only scheduled frame
+      // would strand `started` at a progress that can never reach 1, and the breach would freeze
+      // on screen instead of ending. Painting is skipped, the timeline is not.
+      if (anyDrawable() && now - last + 0.5 >= 1000 / options.frameRate) {
+        paintAll(progress);
+        last = now;
+      }
+      if (started !== undefined) arm();
+    } catch (error) {
+      // One bad frame must not kill the decoration silently: record it, report it, and stop the
+      // layer instead of leaving a half-drawn breach on screen with no loop left to finish it.
+      lastError = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      fail(error);
     }
-    // A layer that is off-screen, collapsed or in a hidden tab simply is not painted — but the
-    // loop stays armed. The host can afford to `return` here because one canvas is observed by
-    // everything; with two surfaces and one shared clock, dropping the only scheduled frame
-    // would strand `started` at a progress that can never reach 1, and the breach would freeze
-    // on screen instead of ending. Painting is skipped, the timeline is not.
-    if (anyDrawable() && now - last + 0.5 >= 1000 / options.frameRate) {
-      paintAll(progress);
-      last = now;
-    }
-    if (started !== undefined) frame = requestAnimationFrame(tick);
   }
 
   /** Repaint immediately at the current clock and (re)arm the loop. */
   function resume(): void {
-    cancelAnimationFrame(frame);
-    frame = 0;
+    disarm();
     if (disposed) return;
     if (!moving()) {
       stop();
@@ -372,7 +419,15 @@ export function createDualPixelWhaleController(
     const now = performance.now();
     const progress = progressAt(now);
     // Idle: nothing to repaint, and nothing to re-arm.
-    if (progress < 0 || progress >= 1) return;
+    if (progress < 0) return;
+    // Expired but still marked live: an observer fired after the deadline (a resize, a theme
+    // swap, a tab regaining focus) and the final frame never got to run its own stop(). Finish
+    // the breach here instead of returning, or the clock is stranded at `playing` forever with a
+    // half-faded frame frozen on the canvas and no loop left to notice.
+    if (progress >= 1) {
+      stop();
+      return;
+    }
     if (anyDrawable()) {
       paintAll(progress);
       last = now;
@@ -381,24 +436,28 @@ export function createDualPixelWhaleController(
     publish();
     // Arm even when nothing is drawable yet: a layer can become visible on a later observer
     // callback, and the shared clock must already be running for it to catch the same breach.
-    frame = requestAnimationFrame(tick);
+    arm();
   }
 
-  /** The host's backdrop box: large scale, slightly below optical centre. */
-  function backgroundGeometry(slot: LayerSlot): void {
-    slot.sceneWidth = Math.min(Math.max(slot.width * 0.94, 720), slot.height * 1.6, 1120) * 1.12;
+  /**
+   * The one whale box both layers use, byte-for-byte identical.
+   *
+   * The two layers are not two whales and not two framings — they are one animal rendered twice
+   * on two surfaces that sit on either side of the glass. Any difference in scale or offset shows
+   * up as a double image (a ghost whale behind the real one), so the geometry is computed by a
+   * single function from the same inputs, and the canvas boxes are identical by construction.
+   * Frame width tracks the panel width (capped by the 16:9 stage height so a very wide panel
+   * never pushes the whale off-screen). The atlas frames carry ~16% empty rows below the
+   * splash (measured: lowest non-empty green pixel sits on row 91 of 108), so the stage is
+   * lifted by that measured ratio — the visible content's bottom edge, not the frame's blank
+   * margin, is what lands on the floor of the window.
+   */
+  function layout(slot: LayerSlot): void {
+    const widthByHeight = (slot.height * CELL_WIDTH) / CELL_HEIGHT;
+    slot.sceneWidth = Math.min(slot.width, widthByHeight);
     slot.sceneHeight = (slot.sceneWidth * CELL_HEIGHT) / CELL_WIDTH;
     slot.left = (slot.width - slot.sceneWidth) / 2;
-    slot.top = slot.height * 0.48 - slot.sceneHeight / 2;
-  }
-
-  /** The near-top box: shallower, horizontally centred, its crest just above the fold. */
-  function foregroundGeometry(slot: LayerSlot): void {
-    slot.sceneWidth = Math.min(Math.max(slot.width * 0.72, 520), slot.height * 1.18, 860);
-    slot.sceneHeight = (slot.sceneWidth * CELL_HEIGHT) / CELL_WIDTH;
-    slot.left = (slot.width - slot.sceneWidth) / 2;
-    const authored = Math.max(-slot.sceneHeight * 0.14, slot.height * 0.16 - slot.sceneHeight * 0.36);
-    slot.top = authored + FOREGROUND_TOP_BIAS;
+    slot.top = slot.height - slot.sceneHeight * CONTENT_BOTTOM_RATIO;
   }
 
   function resize(slot: LayerSlot): void {
@@ -413,8 +472,7 @@ export function createDualPixelWhaleController(
     canvas.height = Math.round(slot.height * dpr);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = getComputedStyle(canvas).color;
-    if (slot.layer === "background") backgroundGeometry(slot);
-    else foregroundGeometry(slot);
+    layout(slot);
     if (slot.code !== undefined && slot.sceneWidth > 0) slot.code.resize(canvas, slot.sceneWidth);
     resume();
   }
@@ -459,6 +517,8 @@ export function createDualPixelWhaleController(
       return;
     }
     if (!anyDrawable()) return;
+    // A click that lands after a stalled breach must still work: settle the stale timeline first.
+    if (started !== undefined && progressAt(performance.now()) >= 1) stop();
     // Never interrupt: a second click mid-breach is dropped, so the alternation stays legible.
     if (started !== undefined) return;
     if (mode === "pixels") fill = "code";
@@ -551,6 +611,8 @@ export function createDualPixelWhaleController(
       progress: progressAt(performance.now()),
       frames: FRAMES,
       ticks,
+      fallbacks,
+      ...(lastError === undefined ? {} : { lastError }),
       layers: order.map((name) => {
         const slot = slots[name];
         return {
@@ -580,6 +642,7 @@ export function createDualPixelWhaleController(
       if (disposed) return;
       disposed = true;
       stop();
+      disarm();
       cancelAnimationFrame(layoutFrame);
       layoutFrame = 0;
       for (const name of order) detach(name);

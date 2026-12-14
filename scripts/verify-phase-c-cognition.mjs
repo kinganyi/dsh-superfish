@@ -301,6 +301,11 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
     try {
       ctrl.exec("PRAGMA foreign_keys = OFF;");
       ctrl.exec("DELETE FROM sf_migrations WHERE version >= 6;");
+      // v2.8: the v5 downgrade must also strip the additive `0009_v28_session_visibility`
+      // columns/index, otherwise the replayed 0009 hits "duplicate column name: host_archived".
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_sessions_visible;");
+      ctrl.exec("ALTER TABLE sf_sessions DROP COLUMN host_blank;");
+      ctrl.exec("ALTER TABLE sf_sessions DROP COLUMN host_archived;");
       ctrl.exec(`
         CREATE TABLE sf_analysis_batches_v5 (
           batch_id            TEXT PRIMARY KEY,
@@ -1861,6 +1866,10 @@ await test("T10. Blind review adversarial probes: R1 readonly-POST side-effect l
         // Downgrade control.sqlite to v5 with populated parent + child rows
         ctrl.exec("PRAGMA foreign_keys = OFF;");
         ctrl.exec("DELETE FROM sf_migrations WHERE version >= 6;");
+        // v2.8: same additive-migration strip as T1 so the ledger truly matches a v5 schema.
+        ctrl.exec("DROP INDEX IF EXISTS idx_sf_sessions_visible;");
+        ctrl.exec("ALTER TABLE sf_sessions DROP COLUMN host_blank;");
+        ctrl.exec("ALTER TABLE sf_sessions DROP COLUMN host_archived;");
         ctrl.exec(`
           CREATE TABLE sf_analysis_batches_v5_y1 (
             batch_id            TEXT PRIMARY KEY,
