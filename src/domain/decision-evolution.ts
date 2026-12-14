@@ -13,7 +13,7 @@
  *       - Repeated Snooze -> attention downgrade (0 -> 1 -> 2)
  */
 import { computeLineDiff } from "./projects.ts";
-import { tokenize } from "./search-provenance.ts";
+import { matchCaseContract } from "./function-admission.ts";
 import type { ActorKind } from "./executors-policy.ts";
 
 export const MAX_PROPOSAL_BODY_BYTES = 32_768;
@@ -302,73 +302,14 @@ export function runBackgroundPreflight(params: {
       ? `与现有记忆「${titleDup.title}」同名，建议合并或改名后再上线`
       : null;
 
-  // Automated replay over active `sf_function_cases`
+  // Automated replay over active `sf_function_cases` — delegated to the shared deterministic
+  // case-contract matcher, the exact same core used by Function revision replay gates.
   const activeCases = params.cases;
   const coldStart = activeCases.length === 0;
-  const bodyTokens = new Set(tokenize(`${titleTrim} ${bodyTrim}`));
-  const clauses = `${titleTrim}\n${bodyTrim}`
-    .split(/[。\n！？!?;；]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const NEGATION_RE = /(不要|禁止|避免|切忌|绝不|不得|严禁|切勿|杜绝|不可|禁用|勿)/;
-
-  const failedTitles: string[] = [];
-  let passedCases = 0;
-  let unverifiedPositiveCases = 0;
-
-  for (const c of activeCases) {
-    if (c.kind === "negative" && c.avoidBehavior.trim().length > 0) {
-      // Local clause-level negative regression guard: unrelated negation elsewhere in body never exempts an affirmative violation
-      const avoidToks = tokenize(c.avoidBehavior);
-      let violated = false;
-      if (avoidToks.length > 0) {
-        for (const clause of clauses) {
-          const clauseToks = new Set(tokenize(clause));
-          const clauseHits = avoidToks.filter((t) => clauseToks.has(t)).length;
-          const clauseRatio = clauseHits / avoidToks.length;
-          if (clauseRatio >= 0.55 && !NEGATION_RE.test(clause)) {
-            violated = true;
-            break;
-          }
-        }
-        if (!violated) {
-          const totalHits = avoidToks.filter((t) => bodyTokens.has(t)).length;
-          const totalRatio = totalHits / avoidToks.length;
-          if (totalRatio >= 0.7) {
-            const matchingClauses = clauses.filter((clause) => {
-              const clauseToks = new Set(tokenize(clause));
-              return avoidToks.some((t) => clauseToks.has(t));
-            });
-            const allProtected =
-              matchingClauses.length > 0 && matchingClauses.every((clause) => NEGATION_RE.test(clause));
-            if (!allProtected) {
-              violated = true;
-            }
-          }
-        }
-      }
-      if (violated) {
-        failedTitles.push(c.title);
-        continue;
-      }
-      passedCases += 1;
-      continue;
-    }
-
-    // Non-negative (`golden` / `calibration` / `regression`) cases: only count passed when expected behavior tokens actually match
-    const expectedToks = tokenize(c.expectedBehavior);
-    if (expectedToks.length > 0) {
-      const hits = expectedToks.filter((t) => bodyTokens.has(t)).length;
-      const ratio = hits / expectedToks.length;
-      if (hits >= 2 || ratio >= 0.35 || (expectedToks.length === 1 && hits === 1)) {
-        passedCases += 1;
-      } else {
-        unverifiedPositiveCases += 1;
-      }
-    } else {
-      unverifiedPositiveCases += 1;
-    }
-  }
+  const replayMatch = matchCaseContract({ title: titleTrim, body: bodyTrim, cases: activeCases });
+  const failedTitles = replayMatch.failedTitles;
+  const passedCases = replayMatch.passed;
+  const unverifiedPositiveCases = replayMatch.unverified;
 
   const replayNote = coldStart
     ? null

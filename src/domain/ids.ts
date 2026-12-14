@@ -67,6 +67,7 @@ export const ID_PREFIX = Object.freeze({
   funcStep: "fst",
   funcOp: "fop",
   funcCase: "fca",
+  funcOutcome: "fso",
   session: "ses",
   room: "rm",
   roomMessage: "msg",

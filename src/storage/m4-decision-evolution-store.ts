@@ -245,6 +245,33 @@ export class M4DecisionEvolutionStore {
     return r ? { functionId: String(r.function_id), name: String(r.name) } : null;
   }
 
+  /**
+   * v2.9 — public read-only accessor over the SAME `findLinkedFunction` mapping (alias table first,
+   * then legacy slug / origin_role_key / function_id equality). Used by the engine's automatic
+   * `function_draft` trigger: a scope only ever links to a confirmed Function, never a guess.
+   */
+  findLinkedFunctionForScope(scopeId: string): { readonly functionId: string; readonly name: string } | null {
+    return this.findLinkedFunction(scopeId);
+  }
+
+  /**
+   * v2.9 — read-only task state for the automatic `function_draft` trigger: when was the last
+   * function_draft task for this scope created (ANY status), and is one currently queued/running?
+   */
+  getFunctionDraftTaskState(scope: string): { readonly lastTaskAt: string | null; readonly activeTask: boolean } {
+    const last = this.controlDb
+      .prepare(
+        "SELECT created_at FROM sf_ai_tasks WHERE kind = 'function_draft' AND scope = ? ORDER BY created_at DESC LIMIT 1",
+      )
+      .get(scope);
+    const active = this.controlDb
+      .prepare(
+        "SELECT task_id FROM sf_ai_tasks WHERE kind = 'function_draft' AND scope = ? AND status IN ('queued', 'running') LIMIT 1",
+      )
+      .get(scope);
+    return { lastTaskAt: last ? String(last.created_at) : null, activeTask: active !== undefined };
+  }
+
   private getCasesForScope(scopeId: string): {
     readonly fn: { readonly functionId: string; readonly name: string } | null;
     readonly cases: readonly ReplayCaseInput[];

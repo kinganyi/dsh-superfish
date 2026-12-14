@@ -308,6 +308,12 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       ctrl.exec("ALTER TABLE sf_sessions DROP COLUMN host_archived;");
       // v2.9 parallel WIP: strip the additive 0010 room-attachments column so replay does not hit duplicate column
       ctrl.exec("ALTER TABLE sf_room_messages DROP COLUMN attachments_json;");
+      // v2.9 loop closure: strip the additive 0011 revision boundary-snapshot columns + outcome ledger
+      // table so replaying 0011 does not hit "duplicate column name".
+      ctrl.exec("ALTER TABLE sf_function_revisions DROP COLUMN covers_json;");
+      ctrl.exec("ALTER TABLE sf_function_revisions DROP COLUMN does_not_cover_json;");
+      ctrl.exec("ALTER TABLE sf_function_revisions DROP COLUMN boundary_snapshot_at;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_function_outcome_samples;");
       ctrl.exec(`
         CREATE TABLE sf_analysis_batches_v5 (
           batch_id            TEXT PRIMARY KEY,

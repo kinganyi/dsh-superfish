@@ -1,8 +1,9 @@
 /**
  * Unified SuperFish Native Tool Registry (`src/host/tool-registry.ts`).
  *
- * Single acyclic aggregation point composing all domain tool modules (21 built-in tools,
- * including Phase C `src/host/memory-tools.ts` `superfish_remember`).
+ * Single acyclic aggregation point composing all domain tool modules (22 built-in tools,
+ * including Phase C `src/host/memory-tools.ts` `superfish_remember` and v2.9
+ * `src/host/function-tools.ts` `superfish_record_function_outcome`).
  */
 import type { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
@@ -15,6 +16,7 @@ import { buildAnalysisToolDefinitions } from "./analysis-tools.ts";
 import type { ChannelNotifier } from "./channel-notifier.ts";
 import { buildCorpusToolDefinitions } from "./corpus-tools.ts";
 import { buildGovernanceToolDefinitions } from "./governance-tools.ts";
+import { buildFunctionToolDefinitions } from "./function-tools.ts";
 import type { HostContextLike } from "./host-ctx.ts";
 import { buildMemoryToolDefinitions } from "./memory-tools.ts";
 import { buildNotifyToolDefinitions } from "./notify-tools.ts";
@@ -28,6 +30,7 @@ import {
 } from "./tool-primitives.ts";
 
 export { buildMemoryToolDefinitions } from "./memory-tools.ts";
+export { buildFunctionToolDefinitions } from "./function-tools.ts";
 
 export interface SuperfishToolsRegistryDeps {
   readonly engine: EngineForTools;
@@ -84,6 +87,7 @@ export function buildAllSuperfishToolDefinitions(
         engine: deps.engine,
         outbox: deps.outbox,
       })),
+    ...buildFunctionToolDefinitions({ engine: deps.engine }),
   ];
 }
 

@@ -49,6 +49,7 @@ import type {
 } from "./cognitive-graph.ts";
 import { verifyHashCaliber } from "./hashing.ts";
 import { nextId, nowIso } from "./ids.ts";
+import type { ObservedSummary, UtilityScore } from "./function-scorecard.ts";
 import {
   detectScopeOverlaps,
   evaluateWriteScope,
@@ -210,6 +211,60 @@ export interface SetFunctionStatusOptions extends CallAttributionOptions {
 }
 
 const NON_HUMAN_ACTOR_ID_RE = /^(?:bot_|worker:|tool:|system$|plugin:|runtime:)/i;
+
+/** Extracts a machine-readable `code` from storage-layer errors (FunctionAdmissionError etc.). */
+function errorCodeOf(err: unknown): string | null {
+  if (err !== null && typeof err === "object" && "code" in err) {
+    const code = (err as { readonly code?: unknown }).code;
+    if (typeof code === "string" && code.trim().length > 0) return code.trim();
+  }
+  return null;
+}
+
+/** Error carrying a storage-layer code so a transaction can roll back and the catch can map it. */
+function codedError(code: string, message: string): Error & { readonly code: string } {
+  return Object.assign(new Error(message), { code });
+}
+
+function positiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (typeof raw !== "string" || raw.trim().length === 0) return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
+/** v2.9 flagship preset idempotency: byte/semantic comparison of live Function content vs package. */
+function flagshipPresetEquivalent(fn: FunctionDetailView, pkg: FunctionPackage): boolean {
+  if (fn.slug !== pkg.slug || fn.name !== pkg.name || fn.summary !== pkg.summary || fn.level !== pkg.level) return false;
+  if (fn.body.trimEnd() !== pkg.body.trimEnd()) return false;
+  const fnSig = JSON.stringify({
+    covers: fn.covers.map((s) => s.trim()),
+    doesNotCover: fn.doesNotCover.map((s) => s.trim()),
+    steps: [...fn.steps]
+      .map((s) => ({
+        ordinal: s.ordinal,
+        title: s.title,
+        instruction: s.instruction,
+        acceptance: s.acceptance,
+        evidenceRequired: s.evidenceRequired,
+      }))
+      .sort((a, b) => a.ordinal - b.ordinal),
+  });
+  const pkgSig = JSON.stringify({
+    covers: pkg.covers.map((s) => s.trim()),
+    doesNotCover: pkg.doesNotCover.map((s) => s.trim()),
+    steps: [...pkg.steps]
+      .map((s, i) => ({
+        ordinal: s.ordinal ?? i + 1,
+        title: s.title.trim(),
+        instruction: s.instruction.trim(),
+        acceptance: s.acceptance.trim(),
+        evidenceRequired: s.evidenceRequired !== false,
+      }))
+      .sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0)),
+  });
+  return fnSig === pkgSig;
+}
 const MAX_ACTIVE_FILES = 100;
 
 /**
@@ -3220,7 +3275,7 @@ export class SuperfishEngine {
         { kind: "refresh_panel", scope: "bots" },
       ]);
     } catch (err) {
-      return errResult("FUNCTION_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+      return errResult(errorCodeOf(err) ?? "FUNCTION_CREATE_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -3310,7 +3365,7 @@ export class SuperfishEngine {
         { kind: "refresh_panel", scope: "bots" },
       ]);
     } catch (err) {
-      return errResult("FUNCTION_IMPORT_FAILED", err instanceof Error ? err.message : String(err));
+      return errResult(errorCodeOf(err) ?? "FUNCTION_IMPORT_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -3428,7 +3483,16 @@ export class SuperfishEngine {
       }
 
       const updated = this.storage.runControlTx(() => {
-        const fn = this.storage.setFunctionStatus(functionId, status, attr.actorId, reason);
+        let fn: FunctionDetailView | null;
+        if (status === "published" && unblockRevisionId) {
+          // v2.9 — unfreezing by binding a higher repair revision truly PUBLISHES that revision
+          // through the unified gate (prediction + four gates); it never just flips a status bit.
+          const published = this.storage.publishFunctionRevision(unblockRevisionId, attr.actorId, null);
+          if (!published.ok) throw codedError(published.code, published.message);
+          fn = published.detail;
+        } else {
+          fn = this.storage.setFunctionStatus(functionId, status, attr.actorId, reason);
+        }
         if (!fn) return null;
         const traceId = nextId("trace");
         const evt = this.storage.appendEvent({
@@ -3437,7 +3501,8 @@ export class SuperfishEngine {
           subject: { kind: "function", id: functionId },
           payload: {
             slug: fn.slug,
-            status,
+            status: fn.status,
+            requestedStatus: status,
             reason: reason ?? "",
             ...(unblockRevisionId ? { unblockRevisionId } : {}),
           },
@@ -3447,7 +3512,7 @@ export class SuperfishEngine {
         this.storage.appendAudit({
           actorKind: attr.actorKind,
           actorId: attr.actorId,
-          action: `function.status.${status}`,
+          action: `function.status.${fn.status}`,
           targetKind: "function",
           targetId: functionId,
           decision: "allow",
@@ -3464,11 +3529,11 @@ export class SuperfishEngine {
       });
       if (!updated) return errResult("FUNCTION_NOT_FOUND", `Function not found: ${functionId}`);
       return okResult(updated, [
-        { kind: "invalidate_skills", reason: `status:${updated.slug}:${status}` },
+        { kind: "invalidate_skills", reason: `status:${updated.slug}:${updated.status}` },
         { kind: "refresh_panel", scope: "bots" },
       ]);
     } catch (err) {
-      return errResult("FUNCTION_STATUS_FAILED", err instanceof Error ? err.message : String(err));
+      return errResult(errorCodeOf(err) ?? "FUNCTION_STATUS_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -3754,7 +3819,7 @@ export class SuperfishEngine {
         ],
       );
     } catch (err) {
-      return errResult("FUNCTION_REVISION_PUBLISH_FAILED", err instanceof Error ? err.message : String(err));
+      return errResult(errorCodeOf(err) ?? "FUNCTION_REVISION_PUBLISH_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -3862,7 +3927,7 @@ export class SuperfishEngine {
         { kind: "refresh_panel", scope: "evolution" },
       ]);
     } catch (err) {
-      return errResult("FUNCTION_MERGE_FAILED", err instanceof Error ? err.message : String(err));
+      return errResult(errorCodeOf(err) ?? "FUNCTION_MERGE_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -3871,8 +3936,20 @@ export class SuperfishEngine {
     success: boolean,
     note: string,
     actor: string,
-    options?: CallAttributionOptions,
-  ): DomainResult<{ readonly detail: FunctionDetailView; readonly circuitBroken: boolean }> {
+    options?: CallAttributionOptions & {
+      readonly revisionId?: string;
+      readonly executionId?: string;
+      readonly source?: "tool" | "api" | "manual" | "trial" | "legacy";
+    },
+  ): DomainResult<{
+    readonly detail: FunctionDetailView;
+    readonly circuitBroken: boolean;
+    readonly revisionId: string | null;
+    readonly trial: boolean;
+    readonly deduplicated: boolean;
+    readonly observed: ObservedSummary | null;
+    readonly utility: UtilityScore | null;
+  }> {
     const attr = resolveAttributionEnvelope({
       actorKind: options?.actorKind ?? "worker",
       actorId: actor || "system",
@@ -3881,15 +3958,35 @@ export class SuperfishEngine {
     });
     try {
       const res = this.storage.runControlTx(() => {
-        const recorded = this.storage.recordFunctionOutcome(functionId, success, note, attr.actorId);
+        const recorded = this.storage.recordFunctionOutcome(functionId, success, note, attr.actorId, {
+          revisionId: options?.revisionId,
+          executionId: options?.executionId,
+          source: options?.source,
+          actorKind: attr.actorKind,
+        });
         if (!recorded) return null;
         const traceId = nextId("trace");
         const evt = this.storage.appendEvent({
           type: recorded.circuitBroken ? "function.circuit_broken" : "function.outcome_recorded",
           actor: { kind: attr.actorKind, id: attr.actorId },
           subject: { kind: "function", id: functionId },
-          payload: { success, failureStreak: recorded.detail.failureStreak, circuitBroken: recorded.circuitBroken, note },
-          refs: [{ kind: "function", id: functionId }],
+          payload: {
+            success,
+            failureStreak: recorded.detail.failureStreak,
+            circuitBroken: recorded.circuitBroken,
+            note,
+            revisionId: recorded.revisionId,
+            trial: recorded.trial,
+            deduplicated: recorded.deduplicated,
+            ...(recorded.revisionId ? { targetRevisionId: recorded.revisionId } : {}),
+            ...(options?.executionId ? { executionId: String(options.executionId).trim().slice(0, 200) } : {}),
+          },
+          refs: [
+            { kind: "function", id: functionId },
+            ...(recorded.revisionId
+              ? [{ kind: "function_revision" as const, id: recorded.revisionId }]
+              : []),
+          ],
           traceId,
         });
         this.storage.appendAudit({
@@ -3899,7 +3996,11 @@ export class SuperfishEngine {
           targetKind: "function",
           targetId: functionId,
           decision: "allow",
-          reason: `success=${String(success)},failureStreak=${recorded.detail.failureStreak}${note ? `,note=${note.slice(0, 120)}` : ""}`,
+          reason:
+            `success=${String(success)},failureStreak=${recorded.detail.failureStreak}`
+            + (recorded.revisionId ? `,revisionId=${recorded.revisionId}` : "")
+            + `,trial=${String(recorded.trial)},deduplicated=${String(recorded.deduplicated)}`
+            + (note ? `,note=${note.slice(0, 120)}` : ""),
           traceId,
           eventId: evt.eventId,
           onBehalfOf: attr.onBehalfOf,
@@ -3916,9 +4017,147 @@ export class SuperfishEngine {
         { kind: "refresh_panel", scope: "bots" },
       ]);
     } catch (err) {
-      return errResult("FUNCTION_OUTCOME_FAILED", err instanceof Error ? err.message : String(err));
+      return errResult(errorCodeOf(err) ?? "FUNCTION_OUTCOME_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
+
+  /**
+   * v2.9 — owner-only rollback to a previously published revision. Mirrors the human gate of
+   * `publishFunctionRevision` (verified human actor, non-tool, non-human-spoof, four-slot
+   * attribution envelope, `function.publish` policy with auditAction `function.revision.rollback`).
+   * Exposed ONLY on `EngineForPanel` — never on `EngineForTools` / `EngineForWorker`.
+   */
+  rollbackFunctionRevision(
+    functionId: string,
+    targetRevisionId: string,
+    expectedCurrentRevisionId: string,
+    reason: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{
+    readonly detail: FunctionDetailView;
+    readonly fromRevisionId: string;
+    readonly toRevisionId: string;
+  }> {
+    const cleanFunctionId = typeof functionId === "string" ? functionId.trim() : "";
+    const cleanTargetId = typeof targetRevisionId === "string" ? targetRevisionId.trim() : "";
+    const cleanExpected = typeof expectedCurrentRevisionId === "string" ? expectedCurrentRevisionId.trim() : "";
+    const cleanReason = typeof reason === "string" ? reason.trim() : "";
+    if (!cleanFunctionId) return errResult("FUNCTION_NOT_FOUND", "职能 ID 不能为空");
+    if (!cleanTargetId) return errResult("ROLLBACK_TARGET_INVALID", "targetRevisionId 不能为空");
+    if (!cleanReason) return errResult("ROLLBACK_REASON_REQUIRED", "回滚必须提供非空 reason 说明");
+
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: "human_gate:function.rollback",
+      override: options?.attribution,
+    });
+    const humanVerified = options?.humanApprovalVerified ?? (attr.actorKind === "human");
+    if (
+      attr.actorKind !== "human"
+      || humanVerified !== true
+      || attr.recordedBy.startsWith("tool:")
+      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
+    ) {
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "function.revision.rollback",
+        targetKind: "function_revision",
+        targetId: cleanTargetId,
+        decision: "deny",
+        reason: "职能版本回滚属于不可代人门，禁止 AI 或非人类主体执行",
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return errResult("HUMAN_GATE_REQUIRED", "职能版本回滚属于不可代人门，必须由已验人类所有者在面板显式批准执行");
+    }
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+
+    try {
+      const pubCheck = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "function.publish",
+        scopeKind: "global",
+        scopeId: cleanFunctionId,
+        humanApprovalVerified: humanVerified,
+        reason: `owner_rollback:${cleanReason.slice(0, 200)}`,
+        auditAction: "function.revision.rollback",
+        auditTargetKind: "function_revision",
+        auditTargetId: cleanTargetId,
+        attribution: attr,
+      });
+      if (!pubCheck.ok || !pubCheck.data.allowed) {
+        return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
+      }
+
+      const res = this.storage.runControlTx(() => {
+        const rolled = this.storage.rollbackFunctionRevision({
+          functionId: cleanFunctionId,
+          targetRevisionId: cleanTargetId,
+          expectedCurrentRevisionId: cleanExpected,
+          reason: cleanReason,
+          actorId: attr.actorId,
+        });
+        if (!rolled.ok) return rolled;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "function.revision_rolled_back",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "function", id: cleanFunctionId },
+          payload: {
+            functionId: cleanFunctionId,
+            slug: rolled.detail.slug,
+            fromRevisionId: rolled.fromRevisionId,
+            toRevisionId: rolled.toRevisionId,
+            reason: cleanReason,
+          },
+          refs: [
+            { kind: "function", id: cleanFunctionId },
+            { kind: "function_revision", id: rolled.fromRevisionId },
+            { kind: "function_revision", id: rolled.toRevisionId },
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "function.revision.rollback",
+          targetKind: "function_revision",
+          targetId: cleanTargetId,
+          decision: "allow",
+          reason: `owner_rollback:${cleanReason}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return rolled;
+      });
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(
+        { detail: res.detail, fromRevisionId: res.fromRevisionId, toRevisionId: res.toRevisionId },
+        [
+          {
+            kind: "invalidate_skills",
+            reason: `revision_rolled_back:${res.detail.slug}:v${res.detail.revision}`,
+          },
+          { kind: "refresh_panel", scope: "bots" },
+          { kind: "refresh_panel", scope: "evolution" },
+        ],
+      );
+    } catch (err) {
+      return errResult(errorCodeOf(err) ?? "FUNCTION_ROLLBACK_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
 
   addFunctionCase(
     functionId: string,
@@ -4962,6 +5201,12 @@ export class SuperfishEngine {
         });
       });
 
+      // v2.9 — after a calibration case was distilled (edit_adopt included), maybe auto-enqueue a
+      // function_draft task. Invoked after the storage transaction has committed (never inside).
+      if (res.distilledCaseId) {
+        const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId);
+        if (auto) effects.push({ kind: "schedule_ai_task", taskId: auto.taskId, taskKind: "function_draft" });
+      }
       return okResult(
         {
           proposal: res.proposal,
@@ -5030,6 +5275,11 @@ export class SuperfishEngine {
           delegationRef: attr.delegationRef,
         });
       });
+      const rejectEffects: Effect[] = [{ kind: "refresh_panel", scope: "evolution" }];
+      if (res.distilledCaseId) {
+        const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId);
+        if (auto) rejectEffects.push({ kind: "schedule_ai_task", taskId: auto.taskId, taskKind: "function_draft" });
+      }
       return okResult(
         {
           proposal: res.proposal,
@@ -5037,7 +5287,7 @@ export class SuperfishEngine {
           distilledCaseId: res.distilledCaseId,
           downgradeLevel: res.downgradeLevel,
         },
-        [{ kind: "refresh_panel", scope: "evolution" }],
+        rejectEffects,
       );
     } catch (err) {
       return errResult("PROPOSAL_REJECT_FAILED", err instanceof Error ? err.message : String(err));
@@ -5314,6 +5564,10 @@ export class SuperfishEngine {
           modelUsed: params.modelUsed ?? null,
           decidedAt,
         });
+        if (res.distilledCaseId) {
+          const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId);
+          if (auto) effects.push({ kind: "schedule_ai_task", taskId: auto.taskId, taskKind: "function_draft" });
+        }
         return okResult(
           {
             proposal: this.storage.getProposal(params.proposalId)!,
@@ -5382,6 +5636,11 @@ export class SuperfishEngine {
         modelUsed: params.modelUsed ?? null,
         decidedAt,
       });
+      const finalizeRejectEffects: Effect[] = [{ kind: "refresh_panel", scope: "evolution" }];
+      if (res.distilledCaseId) {
+        const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId);
+        if (auto) finalizeRejectEffects.push({ kind: "schedule_ai_task", taskId: auto.taskId, taskKind: "function_draft" });
+      }
       return okResult(
         {
           proposal: this.storage.getProposal(params.proposalId)!,
@@ -5389,7 +5648,7 @@ export class SuperfishEngine {
           wasEdited: false,
           decision: "reject" as const,
         },
-        [{ kind: "refresh_panel", scope: "evolution" }],
+        finalizeRejectEffects,
       );
     } catch (err) {
       return errResult("AI_DELEGATION_FINALIZE_FAILED", err instanceof Error ? err.message : String(err));
@@ -5421,12 +5680,69 @@ export class SuperfishEngine {
         refs: [{ kind: "case", id: res.distilledCaseId }],
         traceId: nextId("trace"),
       });
-      return okResult(res, [
+      const tagEffects: Effect[] = [
         { kind: "invalidate_skills", reason: `case_tagged:${res.distilledCaseId}` },
         { kind: "refresh_panel", scope: "evolution" },
-      ]);
+      ];
+      if (res.distilledCaseId) {
+        const auto = this.maybeEnqueueAutoFunctionDraft(params.scopeId);
+        if (auto) tagEffects.push({ kind: "schedule_ai_task", taskId: auto.taskId, taskKind: "function_draft" });
+      }
+      return okResult(res, tagEffects);
     } catch (err) {
       return errResult("CASE_TAG_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * v2.9 — signal-threshold auto-draft trigger. Called AFTER a calibration case was successfully
+   * created (adopt / edit_adopt / reject / conversation case tag / AI-delegated admission).
+   * Only a confirmed scope -> Function mapping is used (never a guess). Enqueue failure is
+   * non-fatal; callers must invoke this OUTSIDE any DB transaction.
+   */
+  private maybeEnqueueAutoFunctionDraft(scopeId: string): { readonly taskId: string; readonly functionId: string } | null {
+    try {
+      const cleanScope = typeof scopeId === "string" ? scopeId.trim() : "";
+      if (!cleanScope) return null;
+      const linked = this.storage.findLinkedFunctionForScope(cleanScope);
+      if (!linked) return null;
+      const fnId = linked.functionId;
+      const detail = this.storage.getFunctionDetail(fnId);
+      if (!detail) return null;
+      const active = detail.cases
+        .filter((c) => c.status === "active")
+        .slice()
+        .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.caseId < b.caseId ? -1 : 1));
+      const scope = `function:${fnId}`;
+      const state = this.storage.getFunctionDraftTaskState(scope);
+      const lastTaskAt = state.lastTaskAt;
+      const newCases = lastTaskAt ? active.filter((c) => c.createdAt > lastTaskAt) : active;
+      const minNewCases = positiveIntEnv("SUPERFISH_AUTO_DRAFT_MIN_NEW_CASES", 3);
+      if (newCases.length < minNewCases) return null;
+      if (state.activeTask) return null;
+      const cooldownMs = positiveIntEnv("SUPERFISH_AUTO_DRAFT_COOLDOWN_MS", 10 * 60_000);
+      if (lastTaskAt) {
+        const lastMs = Date.parse(lastTaskAt);
+        if (Number.isFinite(lastMs) && Date.now() - lastMs < cooldownMs) return null;
+      }
+      const task = this.storage.enqueueAiTask({
+        kind: "function_draft",
+        scope,
+        payload: {
+          subjectKind: "function",
+          subjectId: fnId,
+          functionId: fnId,
+          proposalKind: "improve",
+          whyChange: `自动触发：新增 ${newCases.length} 条校准案例（含编辑定稿/拒绝反例/会话标注）`,
+          caseIds: newCases.slice(-12).map((c) => c.caseId),
+          trigger: "signal_threshold",
+          actor: "signal_bus",
+        },
+        estimateUnits: 2,
+      });
+      return { taskId: task.taskId, functionId: fnId };
+    } catch {
+      return null; // non-fatal: never block the human's adopt/reject/tag operation
     }
   }
 
@@ -7426,6 +7742,16 @@ export class SuperfishEngine {
     }
   }
 
+  /**
+   * Owner Gate ONLY (NOT exposed on `EngineForTools`). Applies the flagship main-brain preset.
+   *
+   * v2.9: human gate enforced like `publishFunctionRevision` (verified human + non-tool + non-spoof,
+   * four-slot attribution, `function.publish` policy, default delegationRef
+   * `human_gate:flagship.preset`). Re-applying the identical live preset is idempotent (no import,
+   * no new revision). A new slug / never-live slug lands through `importFunctionPackage(..., false)`
+   * + the unified `publishFunctionRevision` gate (first-publish cold start). A live function whose
+   * content diverges from the preset is NEVER silently overwritten.
+   */
   applyFlagshipPreset(
     actorId: string,
     options?: CallAttributionOptions,
@@ -7439,13 +7765,56 @@ export class SuperfishEngine {
     if (!parsedPkg.ok) {
       return errResult("INVALID_FLAGSHIP_PRESET", parsedPkg.message);
     }
+    const pkg = parsedPkg.pkg;
     const attr = resolveAttributionEnvelope({
       actorKind: options?.actorKind ?? "human",
       actorId,
       recordedBy: "panel:flagship_preset",
+      delegationRef: "human_gate:flagship.preset",
       override: options?.attribution,
     });
+    const humanVerified = options?.humanApprovalVerified ?? (attr.actorKind === "human");
+    if (
+      attr.actorKind !== "human"
+      || humanVerified !== true
+      || attr.recordedBy.startsWith("tool:")
+      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
+    ) {
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "flagship.preset.apply",
+        targetKind: "function",
+        targetId: pkg.slug,
+        decision: "deny",
+        reason: "应用旗舰主脑预设会发布/更新职能，属于不可代人门，禁止 AI 或非人类主体签发",
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return errResult("HUMAN_GATE_REQUIRED", "应用旗舰主脑预设属于不可代人门，必须由已验人类所有者在面板显式批准");
+    }
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+
     try {
+      const pubCheck = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "function.publish",
+        scopeKind: "global",
+        scopeId: pkg.slug,
+        humanApprovalVerified: humanVerified,
+        auditAction: "flagship.preset.apply",
+        auditTargetKind: "function",
+        auditTargetId: pkg.slug,
+        attribution: attr,
+      });
+      if (!pubCheck.ok || !pubCheck.data.allowed) {
+        return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
+      }
+
       const out = this.storage.runControlTx(() => {
         // 1. Ensure flagship BOT exists (`超级肥鱼`)
         let flagship = this.storage.getFlagshipBot();
@@ -7481,8 +7850,28 @@ export class SuperfishEngine {
           }
         }
 
-        // 2. Upsert & publish `super-agent-pm` function (`sffunction@1`)
-        const fn = this.storage.importFunctionPackage(parsedPkg.pkg, attr.actorId, true);
+        // 2. `super-agent-pm` — idempotent when identical live content; never bypass the gate.
+        const existing = this.storage.getFunctionDetail(pkg.slug);
+        let fn: FunctionDetailView;
+        if (existing && existing.status === "published") {
+          if (!flagshipPresetEquivalent(existing, pkg)) {
+            throw codedError(
+              "FLAGSHIP_PRESET_FUNCTION_DIVERGED",
+              "已发布的 super-agent-pm 与当前旗舰预设正文/步骤/边界不一致，拒绝静默覆盖；请走正常修订流程（新建修订 → 补齐证据 → 人工发布）",
+            );
+          }
+          fn = existing;
+        } else {
+          const imported = this.storage.importFunctionPackage(pkg, attr.actorId, false);
+          const newest = [...(imported.revisions ?? [])].sort((a, b) => Number(b.revision) - Number(a.revision))[0];
+          if (!newest) throw codedError("FLAGSHIP_PRESET_FAILED", "旗舰预设导入后未找到草案修订");
+          const published = this.storage.publishFunctionRevision(newest.revisionId, attr.actorId, null, {
+            requirePrediction: false,
+            proposalKind: "create",
+          });
+          if (!published.ok) throw codedError(published.code, published.message);
+          fn = published.detail;
+        }
 
         // 3. Mount `super-agent-pm` onto flagship BOT idempotently
         this.storage.mountBotFunction(flagship.botId, fn.functionId, "旗舰默认主脑预设（Super Agent PM）", attr.actorId);
@@ -7536,9 +7925,10 @@ export class SuperfishEngine {
         { kind: "refresh_panel", scope: "overview" },
       ]);
     } catch (err) {
-      return errResult("FLAGSHIP_PRESET_FAILED", err instanceof Error ? err.message : String(err));
+      return errResult(errorCodeOf(err) ?? "FLAGSHIP_PRESET_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
+
 
   close(): void {
     this.storage.close();
@@ -7759,6 +8149,7 @@ export type EngineForPanel = Pick<
   | "updateFunctionRevisionDraft"
   | "submitFunctionRevisionProposal"
   | "publishFunctionRevision"
+  | "rollbackFunctionRevision"
   | "mergeFunctions"
   | "setFunctionStatus"
   | "recordFunctionOutcome"

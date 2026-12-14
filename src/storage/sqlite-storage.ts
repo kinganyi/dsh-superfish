@@ -803,6 +803,8 @@ export class SqliteStorage implements StoragePort {
   listFunctions(filter?: Parameters<M2BotsFunctionsStore["listFunctions"]>[0]) { return this.m2.listFunctions(filter); }
   getFunctionDetail(functionIdOrSlug: string) { return this.m2.getFunctionDetail(functionIdOrSlug); }
   listPublishedFunctionsDetailed() { return this.m2.listPublishedFunctionsDetailed(); }
+  findLinkedFunctionForScope(scopeId: string) { return this.m4.findLinkedFunctionForScope(scopeId); }
+  getFunctionDraftTaskState(scope: string) { return this.m4.getFunctionDraftTaskState(scope); }
   createFunction(input: Parameters<M2BotsFunctionsStore["createFunction"]>[0], actorId: string) { return this.m2.createFunction(input, actorId); }
   importFunctionPackage(pkg: Parameters<M2BotsFunctionsStore["importFunctionPackage"]>[0], actorId: string, publishImmediately?: boolean) { return this.m2.importFunctionPackage(pkg, actorId, publishImmediately); }
   getFunctionRevision(revisionId: string) { return this.m2.getFunctionRevision(revisionId); }
@@ -824,14 +826,28 @@ export class SqliteStorage implements StoragePort {
   submitFunctionRevisionProposal(revisionId: string, actorId: string) {
     return this.m2.submitFunctionRevisionProposal(revisionId, actorId);
   }
-  publishFunctionRevision(revisionId: string, actorId: string, approvalId?: string | null) {
-    return this.m2.publishFunctionRevision(revisionId, actorId, approvalId);
+  publishFunctionRevision(
+    revisionId: string,
+    actorId: string,
+    approvalId?: string | null,
+    options?: Parameters<M2BotsFunctionsStore["publishFunctionRevision"]>[3],
+  ) {
+    return this.m2.publishFunctionRevision(revisionId, actorId, approvalId, options);
   }
   mergeFunctions(input: Parameters<M2BotsFunctionsStore["mergeFunctions"]>[0]) {
     return this.m2.mergeFunctions(input);
   }
   setFunctionStatus(functionId: string, status: Parameters<M2BotsFunctionsStore["setFunctionStatus"]>[1], actorId: string, reason?: string) { return this.m2.setFunctionStatus(functionId, status, actorId, reason); }
-  recordFunctionOutcome(functionId: string, success: boolean, note: string, actor: string) { return this.m2.recordFunctionOutcome(functionId, success, note, actor); }
+  recordFunctionOutcome(
+    functionId: string,
+    success: boolean,
+    note: string,
+    actor: string,
+    options?: Parameters<M2BotsFunctionsStore["recordFunctionOutcome"]>[4],
+  ) { return this.m2.recordFunctionOutcome(functionId, success, note, actor, options); }
+  rollbackFunctionRevision(params: Parameters<M2BotsFunctionsStore["rollbackFunctionRevision"]>[0]) {
+    return this.m2.rollbackFunctionRevision(params);
+  }
   addFunctionCase(functionId: string, input: Parameters<M2BotsFunctionsStore["addFunctionCase"]>[1], actorId: string) { return this.m2.addFunctionCase(functionId, input, actorId); }
 
   // ── M3 delegates ──────────────────────────────────────────────────────────

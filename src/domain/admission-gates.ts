@@ -38,6 +38,13 @@ export interface GateResult {
   /** no_regression only — regression cases that passed / failed against that baseline. */
   readonly passed?: number;
   readonly failed?: number;
+  /**
+   * replay only (optional) — how the replay evidence was produced. v2.9 uses
+   * `deterministic_text_contract_replay` to disclose that the replay is a deterministic
+   * text-contract match over the active cases, NOT real command execution. Legacy evidence
+   * has no method.
+   */
+  readonly method?: string;
 }
 
 export interface GatesResult {
@@ -276,9 +283,13 @@ export function parseStoredGates(raw: unknown): GatesResult | null {
     return {
       status: status === "pass" || status === "fail" ? status : "not_run",
       ...(typeof rec.detail === "string" ? { detail: rec.detail } : {}),
+      ...(typeof rec.command === "string" ? { command: rec.command } : {}),
+      ...(typeof rec.exit_code === "number" ? { exit_code: rec.exit_code } : {}),
+      ...(typeof rec.output_digest === "string" ? { output_digest: rec.output_digest } : {}),
       ...(typeof rec.baseline === "string" ? { baseline: rec.baseline } : {}),
       ...(typeof rec.passed === "number" ? { passed: rec.passed } : {}),
       ...(typeof rec.failed === "number" ? { failed: rec.failed } : {}),
+      ...(typeof rec.method === "string" ? { method: rec.method } : {}),
     };
   };
   const result: GatesResult = {

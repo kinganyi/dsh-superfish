@@ -361,6 +361,34 @@ function createFunctionDraftTaskHandler(): AiTaskHandler<ParsedFunctionDraft> {
           ? `--- 关联案例（${selectedCases.length} 条，务必遵守其期望行为、规避其反例） ---\n${JSON.stringify(selectedCases, null, 2)}`
           : "--- 关联案例 ---\n本次无历史案例参照（该职能尚无已登记案例）。请在 rootCause 中如实说明缺乏历史证据。";
 
+      // v2.10 — a revision draft must see how the CURRENT LIVE revision actually scored.
+      const liveRevision = fn?.currentRevisionId
+        ? (fn.revisions ?? []).find((r) => r.revisionId === fn.currentRevisionId) ?? null
+        : null;
+      const liveHasObserved =
+        liveRevision !== null && liveRevision.observedJson !== null
+        && typeof liveRevision.observedJson === "object"
+        && Object.keys(liveRevision.observedJson).length > 0;
+      const liveHasUtility =
+        liveRevision !== null && liveRevision.utilityJson !== null
+        && typeof liveRevision.utilityJson === "object"
+        && Object.keys(liveRevision.utilityJson).length > 0;
+      const scorecardSection = [
+        "--- 当前线上版本实测记分卡（observed_json / utility_json） ---",
+        liveRevision !== null && (liveHasObserved || liveHasUtility)
+          ? JSON.stringify(
+              {
+                revisionId: liveRevision.revisionId,
+                revision: liveRevision.revision,
+                observed: liveRevision.observedJson,
+                utility: liveRevision.utilityJson,
+              },
+              null,
+              2,
+            )
+          : "暂无实测样本",
+      ].join("\n");
+
       return {
         system: FUNCTION_DRAFT_SYSTEM_PROMPT,
         prompt: [
@@ -371,6 +399,7 @@ function createFunctionDraftTaskHandler(): AiTaskHandler<ParsedFunctionDraft> {
           `--- 当前职能详情 ---\n${fnSection}`,
           `--- 相关活跃记忆（Top-12） ---\n${JSON.stringify(memDigest, null, 2)}`,
           caseSection,
+          scorecardSection,
           "请输出严格 JSON 格式的修订草案（body, covers, doesNotCover, steps, whyChange, rootCause, prediction）。",
         ]
           .filter(Boolean)
@@ -411,6 +440,27 @@ function createFunctionDraftTaskHandler(): AiTaskHandler<ParsedFunctionDraft> {
       const mergeStrategy = proposalKind === "merge" ? ("deep_copy" as const) : undefined;
       const payloadWhy = typeof task.payload.whyChange === "string" ? task.payload.whyChange.trim() : "";
 
+      // v2.10 — persist the ACTUAL cases used to draft (same rule as buildPrompt) + auto-trigger
+      // provenance into the revision's context_json so "case -> revision" is traceable.
+      const fnResForCases = engine.getFunctionDetail(functionId);
+      const fnForCases = fnResForCases.ok ? fnResForCases.data : null;
+      const allActiveCases = fnForCases ? fnForCases.cases.filter((c) => c.status === "active") : [];
+      const explicitCaseIds = Array.isArray(task.payload.caseIds)
+        ? task.payload.caseIds.map((c) => String(c).trim()).filter(Boolean)
+        : [];
+      const selectedCaseIds = (
+        explicitCaseIds.length > 0
+          ? allActiveCases.filter((c) => explicitCaseIds.includes(c.caseId))
+          : allActiveCases
+      )
+        .slice(0, 6)
+        .map((c) => c.caseId);
+      const trigger = typeof task.payload.trigger === "string" ? task.payload.trigger.trim() : "";
+      const draftContextJson: Record<string, unknown> = {
+        ...(selectedCaseIds.length > 0 ? { calibrationCaseIds: selectedCaseIds } : {}),
+        ...(trigger ? { autoTrigger: trigger } : {}),
+      };
+
       // Stage 3 sync short tx: create draft -> submit to `proposed` (NEVER auto-publish!)
       const draftRes = engine.createFunctionRevisionDraft(
         functionId,
@@ -427,6 +477,7 @@ function createFunctionDraftTaskHandler(): AiTaskHandler<ParsedFunctionDraft> {
           proposalKind,
           mergeSourceIds,
           mergeStrategy,
+          contextJson: draftContextJson,
         },
         "ai-task-worker",
       );
