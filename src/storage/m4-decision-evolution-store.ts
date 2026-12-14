@@ -21,6 +21,7 @@ import {
   type AnalysisBatchView,
   type AnalysisGroupKind,
   type AnalysisOverviewView,
+  type AiDelegationView,
   type DecisionProposalView,
   type EvolutionInboxView,
   type HumanSignalView,
@@ -344,6 +345,8 @@ export class M4DecisionEvolutionStore {
       proposedAt: String(r.proposed_at),
       decidedBy: strOrNull(r.decided_by),
       decidedAt: strOrNull(r.decided_at),
+      admissionNote: strOrNull(r.admission_note),
+      aiDelegation: parseJsonSafe<AiDelegationView | null>(r.ai_delegation_json, null),
     };
   }
 
@@ -531,6 +534,8 @@ export class M4DecisionEvolutionStore {
   }
 
   getEvolutionInbox(): EvolutionInboxView {
+    // v2.9: settle any pending AI delegation whose background task has already left queued/running.
+    this.reconcilePendingAiDelegations();
     const readyRows = this.memoryDb
       .prepare("SELECT * FROM mem_admissions WHERE status = 'proposed' AND ready_state = 'ready' ORDER BY proposed_at DESC LIMIT 60")
       .all();
@@ -731,6 +736,10 @@ export class M4DecisionEvolutionStore {
     readonly editedBody?: string;
     readonly note?: string;
     readonly actorId: string;
+    /** v2.9: optional owner "录入说明"; appended to the published memory body as “录入说明：…”. */
+    readonly admissionNote?: string;
+    /** v2.9: actual authoring actor kind (human by default; worker for owner-authorized AI delegation). */
+    readonly actorKind?: "human" | "worker" | "bot" | "system";
   }): {
     readonly ok: true;
     readonly proposal: DecisionProposalView;
@@ -768,7 +777,9 @@ export class M4DecisionEvolutionStore {
     const origTitle = String(row.title);
     const origBody = String(row.body);
     const finalTitle = params.editedTitle !== undefined && params.editedTitle.trim().length > 0 ? params.editedTitle.trim() : origTitle;
-    const finalBody = params.editedBody !== undefined && params.editedBody.trim().length > 0 ? params.editedBody : origBody;
+    const baseBody = params.editedBody !== undefined && params.editedBody.trim().length > 0 ? params.editedBody : origBody;
+    const admissionNote = typeof params.admissionNote === "string" ? params.admissionNote.trim() : "";
+    const finalBody = admissionNote.length > 0 ? `${baseBody}\n\n录入说明：${admissionNote}` : baseBody;
     const finalHash = contentHash(finalTitle, finalBody);
     const wasEdited = finalTitle !== origTitle || finalBody !== origBody;
     const now = nowIso();
@@ -830,9 +841,9 @@ export class M4DecisionEvolutionStore {
       sourceRefs: mergedSourceRefs,
       supersedesEntryId: admissionSupersedesId,
       aiVisible: true,
-      createdByKind: "human",
+      createdByKind: params.actorKind ?? "human",
       createdById: params.actorId,
-      origin: "human",
+      origin: (params.actorKind ?? "human") === "human" ? "human" : "bot",
     });
     if (!writeRes.ok) return writeRes;
 
@@ -843,10 +854,11 @@ export class M4DecisionEvolutionStore {
         `UPDATE mem_admissions
          SET status = 'published', ready_state = 'decided',
              adopted_edit_id = COALESCE(?, adopted_edit_id),
+             admission_note = COALESCE(?, admission_note),
              decided_by = ?, decided_at = ?, published_entry_id = ?
          WHERE proposal_id = ?`,
       )
-      .run(adoptedEditId, params.actorId, now, writeRes.entry.entryId, params.proposalId);
+      .run(adoptedEditId, admissionNote.length > 0 ? admissionNote : null, params.actorId, now, writeRes.entry.entryId, params.proposalId);
 
     // Fire HumanSignalBus! (Pure factual diff — ZERO AI-fabricated abstract rules)
     let signalInfo: { readonly signalId: string; readonly distilledCaseId: string | null };
@@ -1120,6 +1132,45 @@ export class M4DecisionEvolutionStore {
       createdAt: String(r.created_at),
       updatedAt: String(r.updated_at),
     };
+  }
+
+  setAdmissionAiDelegation(proposalId: string, delegation: AiDelegationView | null): boolean {
+    const res = this.memoryDb
+      .prepare("UPDATE mem_admissions SET ai_delegation_json = ? WHERE proposal_id = ?")
+      .run(delegation ? JSON.stringify(delegation) : null, proposalId);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  getAiTask(taskId: string): ReturnType<M4DecisionEvolutionStore["mapAiTask"]> | null {
+    const row = this.controlDb.prepare("SELECT * FROM sf_ai_tasks WHERE task_id = ?").get(taskId);
+    return row ? this.mapAiTask(row) : null;
+  }
+
+  /**
+   * Pending AI delegations whose task is no longer queued/running (parked, expired, failed, missing)
+   * are marked `failed` so the review pane never stays locked on “AI 判断中…” forever.
+   */
+  reconcilePendingAiDelegations(): void {
+    const rows = this.memoryDb
+      .prepare("SELECT proposal_id, ai_delegation_json FROM mem_admissions WHERE status = 'proposed' AND ai_delegation_json IS NOT NULL")
+      .all();
+    for (const row of rows) {
+      const delegation = parseJsonSafe<AiDelegationView | null>(row.ai_delegation_json, null);
+      if (!delegation || delegation.status !== "pending") continue;
+      const task = this.controlDb.prepare("SELECT status, park_reason FROM sf_ai_tasks WHERE task_id = ?").get(delegation.taskId);
+      const taskStatus = task ? String(task.status) : "missing";
+      if (taskStatus === "queued" || taskStatus === "running") continue;
+      const reason = task?.park_reason ? `:${String(task.park_reason)}` : "";
+      const failed: AiDelegationView = {
+        ...delegation,
+        status: "failed",
+        error: `ai_task_${taskStatus}${reason}`,
+        decidedAt: nowIso(),
+      };
+      this.memoryDb
+        .prepare("UPDATE mem_admissions SET ai_delegation_json = ? WHERE proposal_id = ?")
+        .run(JSON.stringify(failed), String(row.proposal_id));
+    }
   }
 
   enqueueAiTask(params: {

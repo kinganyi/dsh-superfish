@@ -137,6 +137,7 @@ import {
   type AnalysisOverviewView,
   type DecisionProposalView,
   type EvolutionInboxView,
+  type AiDelegationView,
   type VaultCategoryVocabularyItem,
 } from "./decision-evolution.ts";
 import {
@@ -4826,6 +4827,8 @@ export class SuperfishEngine {
     readonly editedTitle?: string;
     readonly editedBody?: string;
     readonly note?: string;
+    /** v2.9: optional owner "录入说明"; appended to the published memory body as “录入说明：…”. */
+    readonly admissionNote?: string;
     readonly actorId: string;
     readonly actorKind?: ActorKind;
     /** `true` only when the transport already proved this is the verified owner (panel / L1 card). */
@@ -4876,7 +4879,14 @@ export class SuperfishEngine {
     }
     try {
       const beforeSnapshot = this.storage.getProposal(params.proposalId);
-      const res = this.storage.adoptProposal(params);
+      const res = this.storage.adoptProposal({
+        proposalId: params.proposalId,
+        editedTitle: params.editedTitle,
+        editedBody: params.editedBody,
+        note: params.note,
+        admissionNote: params.admissionNote,
+        actorId: params.actorId,
+      });
       if (!res.ok) return errResult(res.code, res.message);
 
       const originalTitle = beforeSnapshot?.title ?? res.proposal.title;
@@ -4927,6 +4937,7 @@ export class SuperfishEngine {
             wasEdited: res.wasEdited,
             signalId: res.signalId,
             distilledCaseId: res.distilledCaseId,
+            ...(params.admissionNote?.trim() ? { admissionNote: params.admissionNote.trim() } : {}),
             ...(tasteTaskId ? { tasteTaskId } : {}),
           },
           refs: [
@@ -5048,6 +5059,340 @@ export class SuperfishEngine {
       );
     } catch (err) {
       return errResult("PROPOSAL_SNOOZE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * v2.9 — Owner-authorized AI admission judgment (explicit delegation).
+   *
+   * The human owner's click is the authorization; it is recorded in `mem_admissions.ai_delegation_json`
+   * and in the audit chain (`delegation_ref = authorizationId`). The background `admission_judge` AI task
+   * later settles this admission through `finalizeAiDelegatedAdmission` with four-slot attribution
+   * (actor = worker, on_behalf_of = human:owner, recorded_by = worker:admission-judge, delegation_ref).
+   * Never exposed on `EngineForTools`.
+   */
+  delegateEvolutionProposalToAi(params: {
+    readonly proposalId: string;
+    readonly actorId: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<{ readonly authorizationId: string; readonly taskId: string; readonly proposal: DecisionProposalView }> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId: params.actorId,
+      recordedBy: "panel:evolution",
+      override: params.attribution,
+    });
+    const admissionVerified = attr.actorKind === "human" && params.humanApprovalVerified !== false;
+    if (!admissionVerified) {
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "evolution.ai_delegate",
+        targetKind: "admission",
+        targetId: params.proposalId,
+        decision: "deny",
+        reason: `HUMAN_GATE_REQUIRED: 授权 AI 判断必须由人类所有者显式点击（actorKind=${attr.actorKind}）`,
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return errResult("HUMAN_GATE_REQUIRED", "只有人类所有者可以授权 AI 代理裁决记忆准入");
+    }
+    try {
+      this.storage.reconcilePendingAiDelegations();
+      const proposal = this.storage.getProposal(params.proposalId);
+      if (!proposal) return errResult("PROPOSAL_NOT_FOUND", `Proposal not found: ${params.proposalId}`);
+      if (proposal.status !== "proposed") {
+        return errResult("PROPOSAL_ALREADY_DECIDED", `Proposal is already ${proposal.status}`);
+      }
+      if (proposal.readyState !== "ready") {
+        return errResult("PROPOSAL_NOT_READY", `Proposal is not ready for AI delegation (ready_state=${proposal.readyState})`);
+      }
+      const existing = proposal.aiDelegation;
+      if (existing && existing.status === "pending") {
+        const existingTask = this.storage.getAiTask(existing.taskId);
+        if (existingTask && (existingTask.status === "queued" || existingTask.status === "running")) {
+          return errResult("AI_JUDGING", "AI 正在判断该提案，请稍候（无需重复授权）");
+        }
+      }
+      const authorizationId = nextId("aiDelegation");
+      const requestedAt = nowIso();
+      const task = this.storage.enqueueAiTask({
+        kind: "admission_judge",
+        scope: proposal.scopeId,
+        payload: {
+          proposalId: proposal.proposalId,
+          authorizationId,
+          scopeId: proposal.scopeId,
+          kind: proposal.kind,
+          title: proposal.title,
+          body: proposal.body,
+          tags: proposal.tags ?? [],
+          riskTier: proposal.riskTier,
+          storyCard: proposal.storyCard,
+          preflight: proposal.preflight,
+          authorizedBy: attr.actorId,
+          authorizedAt: requestedAt,
+        },
+        estimateUnits: 1,
+      });
+      const delegation: AiDelegationView = {
+        authorizationId,
+        status: "pending",
+        taskId: task.taskId,
+        requestedAt,
+        authorizedBy: attr.actorId,
+        authorizedByKind: attr.actorKind,
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+      };
+      this.storage.setAdmissionAiDelegation(proposal.proposalId, delegation);
+      this.storage.runControlTx(() => {
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "evolution.ai_delegated",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "admission", id: proposal.proposalId },
+          payload: { authorizationId, taskId: task.taskId },
+          refs: [{ kind: "admission", id: proposal.proposalId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "evolution.ai_delegate",
+          targetKind: "admission",
+          targetId: proposal.proposalId,
+          decision: "allow",
+          reason: `owner_authorized_ai_admission_judge:${authorizationId}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: authorizationId,
+        });
+      });
+      return okResult(
+        { authorizationId, taskId: task.taskId, proposal: this.storage.getProposal(proposal.proposalId)! },
+        [
+          { kind: "schedule_ai_task", taskId: task.taskId, taskKind: "admission_judge" },
+          { kind: "refresh_panel", scope: "evolution" },
+        ],
+      );
+    } catch (err) {
+      return errResult("AI_DELEGATION_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * v2.9 — Settle one owner-authorized AI-delegated admission. Called ONLY by the background
+   * `admission_judge` AiTaskWorker handler; validates the owner authorization record before applying
+   * the verdict, and writes four-slot audit/event attribution (worker actor, on_behalf_of owner,
+   * recorded_by worker:admission-judge, delegation_ref = authorizationId). Never exposed on EngineForTools.
+   */
+  finalizeAiDelegatedAdmission(params: {
+    readonly proposalId: string;
+    readonly authorizationId: string;
+    readonly taskId: string;
+    readonly decision: "adopt" | "reject";
+    readonly reason: string;
+    readonly confidence?: number | null;
+    readonly modelUsed?: string | null;
+  }): DomainResult<{
+    readonly proposal: DecisionProposalView;
+    readonly publishedEntryId: string | null;
+    readonly wasEdited: boolean;
+    readonly decision: "adopt" | "reject";
+    readonly tasteTaskId?: string | null;
+  }> {
+    try {
+      this.storage.reconcilePendingAiDelegations();
+      const proposal = this.storage.getProposal(params.proposalId);
+      if (!proposal) return errResult("PROPOSAL_NOT_FOUND", `Proposal not found: ${params.proposalId}`);
+      const delegation = proposal.aiDelegation;
+      if (!delegation || delegation.authorizationId !== params.authorizationId || delegation.taskId !== params.taskId || delegation.status !== "pending") {
+        return errResult("AI_DELEGATION_INVALID", "AI 授权凭据不匹配或已失效（可能已完成/失败/被重新授权）");
+      }
+      if (proposal.status !== "proposed") {
+        this.storage.setAdmissionAiDelegation(proposal.proposalId, {
+          ...delegation,
+          status: "failed",
+          error: `proposal_${proposal.status}`,
+          decidedAt: nowIso(),
+        });
+        return errResult("PROPOSAL_ALREADY_DECIDED", `Proposal is already ${proposal.status}`);
+      }
+      if (proposal.readyState !== "ready") {
+        this.storage.setAdmissionAiDelegation(proposal.proposalId, {
+          ...delegation,
+          status: "failed",
+          error: `not_ready:${proposal.readyState}`,
+          decidedAt: nowIso(),
+        });
+        return errResult("PROPOSAL_NOT_READY", `Proposal is not ready (ready_state=${proposal.readyState})`);
+      }
+      const rawOwner = String(delegation.authorizedBy ?? "owner").replace(/^human:/i, "");
+      const onBehalfOf = typeof delegation.onBehalfOf === "string" && delegation.onBehalfOf.trim()
+        ? delegation.onBehalfOf
+        : `human:${rawOwner || "owner"}`;
+      const attr = resolveAttributionEnvelope({
+        actorKind: "worker",
+        actorId: `worker:${params.taskId}`,
+        recordedBy: "worker:admission-judge",
+        onBehalfOf,
+        delegationRef: params.authorizationId,
+      });
+      const reason = params.reason.trim().slice(0, 500) || "AI 代理裁决";
+      const decidedAt = nowIso();
+      if (params.decision === "adopt") {
+        const res = this.storage.adoptProposal({
+          proposalId: params.proposalId,
+          actorId: attr.actorId,
+          actorKind: "worker",
+        });
+        if (!res.ok) {
+          this.storage.setAdmissionAiDelegation(proposal.proposalId, {
+            ...delegation,
+            status: "failed",
+            error: `${res.code}:${res.message}`.slice(0, 300),
+            decidedAt,
+          });
+          return errResult(res.code, res.message);
+        }
+        const effects: Effect[] = [
+          { kind: "invalidate_skills", reason: `evolution_adopted:${params.proposalId}` },
+          { kind: "refresh_panel", scope: "evolution" },
+        ];
+        this.storage.runControlTx(() => {
+          const traceId = nextId("trace");
+          const evt = this.storage.appendEvent({
+            type: "evolution.adopted",
+            actor: { kind: attr.actorKind, id: attr.actorId },
+            subject: { kind: "admission", id: params.proposalId },
+            payload: {
+              publishedEntryId: res.publishedEntryId,
+              wasEdited: res.wasEdited,
+              signalId: res.signalId,
+              distilledCaseId: res.distilledCaseId,
+              via: "ai_delegated",
+              authorizationId: params.authorizationId,
+              taskId: params.taskId,
+              modelUsed: params.modelUsed ?? null,
+              confidence: params.confidence ?? null,
+              reason,
+            },
+            refs: [
+              { kind: "admission", id: params.proposalId },
+              { kind: "memory", id: res.publishedEntryId },
+            ],
+            traceId,
+          });
+          this.storage.appendAudit({
+            actorKind: attr.actorKind,
+            actorId: attr.actorId,
+            action: res.wasEdited ? "evolution.edit_adopt" : "evolution.adopt",
+            targetKind: "admission",
+            targetId: params.proposalId,
+            decision: "allow",
+            reason: `ai_delegated:${reason}`,
+            traceId,
+            eventId: evt.eventId,
+            onBehalfOf: attr.onBehalfOf,
+            recordedBy: attr.recordedBy,
+            delegationRef: attr.delegationRef,
+          });
+        });
+        this.storage.setAdmissionAiDelegation(proposal.proposalId, {
+          ...delegation,
+          status: "done",
+          decision: "adopt",
+          reason,
+          confidence: params.confidence ?? null,
+          modelUsed: params.modelUsed ?? null,
+          decidedAt,
+        });
+        return okResult(
+          {
+            proposal: this.storage.getProposal(params.proposalId)!,
+            publishedEntryId: res.publishedEntryId,
+            wasEdited: res.wasEdited,
+            decision: "adopt" as const,
+          },
+          effects,
+        );
+      }
+      const res = this.storage.rejectProposal({
+        proposalId: params.proposalId,
+        reason: `AI 代理裁决：${reason}`,
+        actorId: attr.actorId,
+      });
+      if (!res.ok) {
+        this.storage.setAdmissionAiDelegation(proposal.proposalId, {
+          ...delegation,
+          status: "failed",
+          error: `${res.code}:${res.message}`.slice(0, 300),
+          decidedAt,
+        });
+        return errResult(res.code, res.message);
+      }
+      this.storage.runControlTx(() => {
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "evolution.rejected",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "admission", id: params.proposalId },
+          payload: {
+            reason,
+            signalId: res.signalId,
+            distilledCaseId: res.distilledCaseId,
+            downgradeLevel: res.downgradeLevel,
+            via: "ai_delegated",
+            authorizationId: params.authorizationId,
+            taskId: params.taskId,
+            modelUsed: params.modelUsed ?? null,
+            confidence: params.confidence ?? null,
+          },
+          refs: [{ kind: "admission", id: params.proposalId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "evolution.reject",
+          targetKind: "admission",
+          targetId: params.proposalId,
+          decision: "deny",
+          reason: `ai_delegated:${reason}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+      });
+      this.storage.setAdmissionAiDelegation(proposal.proposalId, {
+        ...delegation,
+        status: "done",
+        decision: "reject",
+        reason,
+        confidence: params.confidence ?? null,
+        modelUsed: params.modelUsed ?? null,
+        decidedAt,
+      });
+      return okResult(
+        {
+          proposal: this.storage.getProposal(params.proposalId)!,
+          publishedEntryId: null,
+          wasEdited: false,
+          decision: "reject" as const,
+        },
+        [{ kind: "refresh_panel", scope: "evolution" }],
+      );
+    } catch (err) {
+      return errResult("AI_DELEGATION_FINALIZE_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -7449,6 +7794,7 @@ export type EngineForPanel = Pick<
   | "adoptEvolutionProposal"
   | "rejectEvolutionProposal"
   | "snoozeEvolutionProposal"
+  | "delegateEvolutionProposalToAi"
   | "recordConversationCaseTag"
   | "decideHighRiskApproval"
   | "createDestructiveIntent"
@@ -7595,6 +7941,7 @@ export type EngineForWorker = Pick<
   | "completeAiTask"
   | "parkAiTask"
   | "proposeEvolutionItem"
+  | "finalizeAiDelegatedAdmission"
   | "getVaultCategoryVocabulary"
   | "getAnalysisOverview"
   | "updateAnalysisBatchProgress"

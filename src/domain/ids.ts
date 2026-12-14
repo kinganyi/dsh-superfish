@@ -77,6 +77,7 @@ export const ID_PREFIX = Object.freeze({
   audit: "aud",
   policy: "pol",
   approval: "apr",
+  aiDelegation: "aid",
   aiTask: "ait",
   aiPending: "aip",
   decider: "dec",

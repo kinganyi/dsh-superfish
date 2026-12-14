@@ -85,6 +85,7 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
           proposalId,
           editedTitle: typeof b.title === "string" ? b.title : undefined,
           editedBody: typeof b.body === "string" ? b.body : undefined,
+          admissionNote: typeof b.admissionNote === "string" ? b.admissionNote : undefined,
           note: typeof b.note === "string" ? b.note : undefined,
           actorKind: attr.actorKind,
           actorId: actor,
@@ -113,6 +114,19 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
           proposalId,
           reason: typeof b.reason === "string" ? b.reason : undefined,
           actorId: actor,
+        }),
+      );
+      return true;
+    }
+    if (seg[3] === "delegate-ai") {
+      await rctx.respondDomain(
+        deps.engine.delegateEvolutionProposalToAi({
+          proposalId,
+          actorId: actor,
+          actorKind: attr.actorKind,
+          // v2.9: only a transport-verified owner click may authorize the AI admission judge.
+          humanApprovalVerified: attr.humanApprovalVerified,
+          attribution: attr.attribution,
         }),
       );
       return true;

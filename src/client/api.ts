@@ -882,6 +882,27 @@ export interface DecisionProposalDto {
   readonly proposedAt: string;
   readonly decidedBy: string | null;
   readonly decidedAt: string | null;
+  /** v2.9: optional "录入说明" saved on adoption (appended to the published memory body). */
+  readonly admissionNote?: string | null;
+  /** v2.9: owner-authorized AI delegation state for this admission. */
+  readonly aiDelegation?: AiDelegationDto | null;
+}
+
+export interface AiDelegationDto {
+  readonly authorizationId: string;
+  readonly status: "pending" | "done" | "failed";
+  readonly taskId: string;
+  readonly requestedAt: string;
+  readonly authorizedBy?: string | null;
+  readonly authorizedByKind?: string | null;
+  readonly onBehalfOf?: string | null;
+  readonly recordedBy?: string | null;
+  readonly decision?: "adopt" | "reject" | null;
+  readonly reason?: string | null;
+  readonly confidence?: number | null;
+  readonly modelUsed?: string | null;
+  readonly decidedAt?: string | null;
+  readonly error?: string | null;
 }
 
 export interface PendingApprovalCardDto {

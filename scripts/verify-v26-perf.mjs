@@ -175,7 +175,7 @@ const V26_CORPUS_INDEXES = [
 ];
 
 // ── T1 · PRAGMA tuning + the 3 pure-index migrations ─────────────────────────
-await test("T1. 3 pure-index migrations (control v9 / memory v6 / corpus v4) + PRAGMA tuning + sqlite_stat1", () => {
+await test("T1. 3 pure-index migrations (control v9 / memory v7 / corpus v4) + PRAGMA tuning + sqlite_stat1", () => {
   const dir = makeTempDir("t1-pragma");
   let st = null;
   try {
@@ -189,7 +189,9 @@ await test("T1. 3 pure-index migrations (control v9 / memory v6 / corpus v4) + P
     // `0009_v28_session_visibility.sql` (host_archived / host_blank), moving it 8 -> 9.
     // Memory/corpus are unchanged by either line.
     assert.equal(health.control.version, 9, `control must be exactly v9 (0009_v28_session_visibility), got ${health.control.version}`);
-    assert.equal(health.memory.version, 6, `memory must be exactly v6 (0006_v26_perf_indexes), got ${health.memory.version}`);
+    // v2.9 admission review added `memory/0007_v29_admission_note_and_ai_delegation.sql`
+    // (admission_note / ai_delegation_json), moving memory 6 -> 7.
+    assert.equal(health.memory.version, 7, `memory must be exactly v7 (0007_v29_admission_note_and_ai_delegation), got ${health.memory.version}`);
     assert.equal(health.corpus.version, 4, `corpus must be exactly v4 (0004_v26_perf_indexes), got ${health.corpus.version}`);
 
     const handleSets = [

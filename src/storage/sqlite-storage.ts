@@ -867,6 +867,9 @@ export class SqliteStorage implements StoragePort {
   runPreflightForProposal(proposalId: string) { return this.m4.runPreflightForProposal(proposalId); }
   getProposal(proposalId: string) { return this.m4.getProposal(proposalId); }
   getEvolutionInbox() { return this.m4.getEvolutionInbox(); }
+  setAdmissionAiDelegation(proposalId: string, delegation: Parameters<M4DecisionEvolutionStore["setAdmissionAiDelegation"]>[1]) { return this.m4.setAdmissionAiDelegation(proposalId, delegation); }
+  reconcilePendingAiDelegations() { return this.m4.reconcilePendingAiDelegations(); }
+  getAiTask(taskId: string) { return this.m4.getAiTask(taskId); }
   adoptProposal(params: Parameters<M4DecisionEvolutionStore["adoptProposal"]>[0]) { return this.m4.adoptProposal(params); }
   rejectProposal(params: Parameters<M4DecisionEvolutionStore["rejectProposal"]>[0]) { return this.m4.rejectProposal(params); }
   snoozeProposal(params: Parameters<M4DecisionEvolutionStore["snoozeProposal"]>[0]) { return this.m4.snoozeProposal(params); }

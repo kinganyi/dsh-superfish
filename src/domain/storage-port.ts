@@ -84,6 +84,7 @@ import type {
   AnalysisBatchView,
   AnalysisGroupKind,
   AnalysisOverviewView,
+  AiDelegationView,
   DecisionProposalView,
   EvolutionInboxView,
   MarkSessionAnalystResult,
@@ -830,6 +831,8 @@ export interface StoragePort {
     readonly editedBody?: string;
     readonly note?: string;
     readonly actorId: string;
+    readonly admissionNote?: string;
+    readonly actorKind?: "human" | "worker" | "bot" | "system";
   }):
     | {
         readonly ok: true;
@@ -860,6 +863,25 @@ export interface StoragePort {
   }):
     | { readonly ok: true; readonly signalId: string; readonly downgradeLevel: number }
     | { readonly ok: false; readonly code: string; readonly message: string };
+  /** v2.9: persist / clear the owner-authorized AI delegation state for one admission. */
+  setAdmissionAiDelegation(proposalId: string, delegation: AiDelegationView | null): boolean;
+  /** v2.9: mark pending delegations as failed when their background task is no longer queued/running. */
+  reconcilePendingAiDelegations(): void;
+  getAiTask(taskId: string): {
+    readonly taskId: string;
+    readonly kind: string;
+    readonly scope: string;
+    readonly payload: Record<string, unknown>;
+    readonly status: "queued" | "running" | "parked" | "done" | "failed" | "expired";
+    readonly estimateUnits: number;
+    readonly actualUnits: number | null;
+    readonly deciderId: string | null;
+    readonly targetRef: string | null;
+    readonly parkReason: string | null;
+    readonly result: Record<string, unknown>;
+    readonly createdAt: string;
+    readonly updatedAt: string;
+  } | null;
   recordConversationCaseTag(params: {
     readonly scopeId: string;
     readonly kind: "golden" | "negative";

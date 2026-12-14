@@ -207,6 +207,7 @@ export {
 export { buildNotifyToolDefinitions, type NotifyToolsDeps } from "./notify-tools.ts";
 export { runBackgroundPreflight, buildHumanStoryCard, distillEditPreference, parseJudgeVerdict } from "../domain/decision-evolution.ts";
 export { AiTaskWorker } from "../app/ai-task-worker.ts";
+export { parseAdmissionJudgeVerdict } from "../app/ai-task-worker.ts";
 export { AnalysisRunner } from "../app/analysis-runner.ts";
 export { installL1ActionCards, SUPERFISH_DECISION_ACTION } from "./l1-action-cards.ts";
 export { installQuestionWaterfall, QuestionRouterController } from "./question-waterfall.ts";

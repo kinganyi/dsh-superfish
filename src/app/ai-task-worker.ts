@@ -103,6 +103,13 @@ const TASTE_DISTILL_SYSTEM_PROMPT =
   "仅输出严格 JSON（不加额外说明）：" +
   '{"action":"NONE"|"NEW","kind":"preference","scopeId":"通用经验","title":"...","body":"...","rationale":"..."}';
 
+const ADMISSION_JUDGE_SYSTEM_PROMPT =
+  "你是 SuperFish 的记忆准入评审官。人类所有者已明确授权你代其裁决一条待拍板记忆是否准入（采纳上线或拒绝）。" +
+  "只依据给定材料独立判断，不要臆造材料外事实。采纳标准：事实正确、边界清楚、可复用，且不与已有规则冲突；" +
+  "纯技术类条目重点核对技术判断是否成立、是否有前提条件/版本或场景限定。若内容含糊、证据不足、可能误导或只是低价值重复，应拒绝；不要因为『看起来专业』而采纳。" +
+  "仅输出严格 JSON（不要附加解释或 markdown）：" +
+  '{"action":"adopt"|"reject","reason":"不超过100字的中文理由","confidence":0到100的整数}';
+
 const FUNCTION_DRAFT_SYSTEM_PROMPT =
   "你是 SuperFish 职能修订起草助手。请结合给定职能的当前版本正文、步骤、边界（covers / doesNotCover）、修订动机（whyChange）以及相关活跃记忆，起草一份高质量的职能修订草案（仅进入 proposed 待审态，绝不宣称已发布）。" +
   "必须输出非空 prediction 对象（包含预期改善效果与可观测指标）。" +
@@ -117,6 +124,68 @@ interface ParsedFunctionDraft {
   readonly whyChange: string;
   readonly rootCause: string;
   readonly prediction: Record<string, unknown>;
+}
+
+interface AdmissionJudgeVerdict {
+  readonly action: "adopt" | "reject";
+  readonly reason: string;
+  readonly confidence: number | null;
+}
+
+export function parseAdmissionJudgeVerdict(rawText: string):
+  | { readonly ok: true; readonly data: AdmissionJudgeVerdict }
+  | { readonly ok: false; readonly parkReason: string; readonly reason: string } {
+  const obj = extractJsonObject(rawText);
+  if (!obj) {
+    return { ok: false, parkReason: "invalid_admission_judge_output", reason: "模型输出无法解析为合法 JSON 对象" };
+  }
+  const rawAction = typeof obj.action === "string" ? obj.action.trim().toLowerCase() : "";
+  if (rawAction !== "adopt" && rawAction !== "reject") {
+    return { ok: false, parkReason: "invalid_admission_judge_output", reason: `invalid action: ${rawAction || "(empty)"}` };
+  }
+  const reason = typeof obj.reason === "string" ? obj.reason.trim().slice(0, 500) : "";
+  if (!reason) {
+    return { ok: false, parkReason: "invalid_admission_judge_output", reason: "missing reason" };
+  }
+  let confidence: number | null = null;
+  if (typeof obj.confidence === "number" && Number.isFinite(obj.confidence)) {
+    confidence = Math.max(0, Math.min(100, Math.round(obj.confidence)));
+  }
+  return { ok: true, data: { action: rawAction === "adopt" ? "adopt" : "reject", reason, confidence } };
+}
+
+function buildAdmissionJudgePrompt(payload: Record<string, unknown>): string {
+  const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
+  const lines: string[] = [
+    `领域: ${str(payload.scopeId) || "通用经验"}`,
+    `类型: ${str(payload.kind) || "lesson"}`,
+    `风险档: ${str(payload.riskTier) || "unknown"}`,
+    `提案标题: ${str(payload.title)}`,
+    `拟入库正文:\n${str(payload.body).slice(0, 4000)}`,
+  ];
+  const tags = Array.isArray(payload.tags) ? payload.tags.map((t) => String(t)).filter(Boolean) : [];
+  if (tags.length > 0) lines.push(`标签: ${tags.join("、")}`);
+  const card = payload.storyCard;
+  if (card && typeof card === "object" && !Array.isArray(card)) {
+    const c = card as Record<string, unknown>;
+    const cardLines = [
+      str(c.originStory) ? `来源故事: ${str(c.originStory).slice(0, 600)}` : "",
+      str(c.evidenceBasis) ? `证据依据: ${str(c.evidenceBasis).slice(0, 800)}` : "",
+      str(c.impactSummary) ? `生效影响: ${str(c.impactSummary).slice(0, 400)}` : "",
+      str(c.safetyBadge) ? `安全徽标: ${str(c.safetyBadge)}` : "",
+      str(c.preflightSummary) ? `预检摘要: ${str(c.preflightSummary).slice(0, 400)}` : "",
+    ].filter(Boolean);
+    if (cardLines.length > 0) lines.push(cardLines.join("\n"));
+  }
+  const preflight = payload.preflight;
+  if (preflight && typeof preflight === "object" && !Array.isArray(preflight)) {
+    const p = preflight as Record<string, unknown>;
+    lines.push(
+      `预检事实: passed=${String(p.passed ?? "")}, conflictCount=${String(p.conflictCount ?? 0)}, replayTotalCases=${String(p.replayTotalCases ?? 0)}, replayFailedTitles=${Array.isArray(p.replayFailedTitles) ? p.replayFailedTitles.length : 0}`,
+    );
+  }
+  lines.push("请裁决：这条提案应被采纳上线（action=\"adopt\"）还是拒绝（action=\"reject\"）？只返回严格 JSON。");
+  return lines.join("\n\n");
 }
 
 function hasNonEmptyPredictionValue(obj: unknown): obj is Record<string, unknown> {
@@ -498,6 +567,63 @@ function createJudgeTaskHandler(options: {
   };
 }
 
+function createAdmissionJudgeTaskHandler(): AiTaskHandler<AdmissionJudgeVerdict> {
+  return {
+    kind: "admission_judge",
+    preferredModelKinds: () => ["review", "distill", "extract"],
+    buildPrompt: (task) => ({
+      system: ADMISSION_JUDGE_SYSTEM_PROMPT,
+      prompt: buildAdmissionJudgePrompt(task.payload),
+      maxTokens: 1000,
+    }),
+    parseAndValidate: (rawText) => {
+      const parsed = parseAdmissionJudgeVerdict(rawText);
+      if (!parsed.ok) return { ok: false, parkReason: parsed.parkReason, reason: parsed.reason };
+      return { ok: true, data: parsed.data };
+    },
+    commitResult: (engine, task, verdict, route) => {
+      const proposalId = typeof task.payload.proposalId === "string" ? task.payload.proposalId.trim() : "";
+      const authorizationId = typeof task.payload.authorizationId === "string" ? task.payload.authorizationId.trim() : "";
+      if (!proposalId || !authorizationId) {
+        return { ok: false, parkReason: "invalid_task_payload", parkMeta: { message: "admission_judge 缺少 proposalId/authorizationId" } };
+      }
+      const finalized = engine.finalizeAiDelegatedAdmission({
+        proposalId,
+        authorizationId,
+        taskId: task.taskId,
+        decision: verdict.action,
+        reason: verdict.reason,
+        confidence: verdict.confidence,
+        modelUsed: `${route.provider}/${route.model}`,
+      });
+      if (!finalized.ok) {
+        return {
+          ok: false,
+          parkReason: "ai_delegation_finalize_failed",
+          parkMeta: { code: finalized.code, message: finalized.message, proposalId, authorizationId },
+        };
+      }
+      engine.completeAiTask(task.taskId, task.estimateUnits, {
+        action: verdict.action,
+        decision: verdict.action,
+        proposalId,
+        authorizationId,
+        provider: route.provider,
+        model: route.model,
+        reason: verdict.reason,
+        confidence: verdict.confidence,
+        publishedEntryId: finalized.data.publishedEntryId,
+      });
+      return {
+        ok: true,
+        action: verdict.action,
+        proposalId,
+        effects: finalized.effects,
+      };
+    },
+  };
+}
+
 export class AiTaskWorker {
   private readonly engine: EngineForWorker;
   private readonly llm: DshLlmRuntimeLike | null;
@@ -533,6 +659,7 @@ export class AiTaskWorker {
 
     // Built-in strategy handlers (`taste_distill` + Phase C `function_draft`)
     this.registerHandler(createJudgeTaskHandler({ kind: "taste_distill", isTasteDistill: true }));
+    this.registerHandler(createAdmissionJudgeTaskHandler());
     this.registerHandler(createFunctionDraftTaskHandler());
     if (deps.handlers) {
       for (const h of deps.handlers) {

@@ -74,6 +74,27 @@ export interface DecisionProposalView {
   readonly proposedAt: string;
   readonly decidedBy: string | null;
   readonly decidedAt: string | null;
+  /** v2.9: optional "录入说明" written by the owner during review; appended to published body on adoption. */
+  readonly admissionNote?: string | null;
+  /** v2.9: owner-authorized AI delegation state for this admission (null when never delegated). */
+  readonly aiDelegation?: AiDelegationView | null;
+}
+
+export interface AiDelegationView {
+  readonly authorizationId: string;
+  readonly status: "pending" | "done" | "failed";
+  readonly taskId: string;
+  readonly requestedAt: string;
+  readonly authorizedBy?: string | null;
+  readonly authorizedByKind?: string | null;
+  readonly onBehalfOf?: string | null;
+  readonly recordedBy?: string | null;
+  readonly decision?: "adopt" | "reject" | null;
+  readonly reason?: string | null;
+  readonly confidence?: number | null;
+  readonly modelUsed?: string | null;
+  readonly decidedAt?: string | null;
+  readonly error?: string | null;
 }
 
 export interface PendingApprovalCardView {

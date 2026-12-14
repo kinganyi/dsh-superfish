@@ -214,6 +214,8 @@ export function EvolutionPage(props: {
   const [editing, setEditing] = useState(false);
   const [editTitle, setEditTitle] = useState("");
   const [editBody, setEditBody] = useState("");
+  const [admissionNote, setAdmissionNote] = useState("");
+  const [confirmingAi, setConfirmingAi] = useState(false);
   const [rejecting, setRejecting] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -340,6 +342,10 @@ export function EvolutionPage(props: {
 
   const triageCount = highRisk.length + readyList.length;
   const engineCount = brewingList.length > 0 ? brewingList.length : runningBatchCount;
+  const hasPendingAiDelegation = useMemo(
+    () => readyList.some((p) => p.aiDelegation?.status === "pending"),
+    [readyList],
+  );
 
   // Slim 1500ms poll: only the cheap `/analysis/overview`, merged in place.
   // The heavy `/evolution/inbox` is refreshed exactly once, when a batch stops.
@@ -358,6 +364,15 @@ export function EvolutionPage(props: {
     },
     { enabled: isActive && (hasRunningBatch || isBackfillRunning), intervalMs: 1500 },
   );
+  // v2.9: while any ready proposal awaits the owner-authorized AI judge, poll the inbox so the card
+  // unlocks/appears as soon as the background verdict settles.
+  usePolling(
+    async () => {
+      if (!isActive) return;
+      await refreshInbox();
+    },
+    { enabled: isActive && hasPendingAiDelegation, intervalMs: 2000 },
+  );
 
   // ── Selection integrity (never point at a row that is no longer visible) ──
   useEffect(() => {
@@ -373,11 +388,14 @@ export function EvolutionPage(props: {
     setEditing(false);
     setRejecting(false);
     setRejectReason("");
+    setAdmissionNote("");
+    setConfirmingAi(false);
   }, [selectedKey]);
 
   // ── Actions ───────────────────────────────────────────────────────────────
   const startEdit = (p: DecisionProposalDto): void => {
     setRejecting(false);
+    setConfirmingAi(false);
     setEditTitle(p.storyCard.proposedTitle);
     setEditBody(p.storyCard.proposedBody);
     setEditing(true);
@@ -390,6 +408,7 @@ export function EvolutionPage(props: {
   };
 
   const openReject = (): void => {
+    setConfirmingAi(false);
     setRejecting(true);
   };
 
@@ -402,6 +421,7 @@ export function EvolutionPage(props: {
     if (busyId !== null) return;
     const title = editTitle.trim();
     const body = editBody.trim();
+    const noteText = admissionNote.trim();
     if (useEdits && (!title || !body)) {
       setError({ code: "invalid_revision", message: "修订版的标题与正文都不能为空。" });
       return;
@@ -411,8 +431,8 @@ export function EvolutionPage(props: {
     setNotice(null);
     try {
       const payload = useEdits
-        ? { title, body, note: "inline_edit_adopt", actor: "owner" }
-        : { note: "direct_adopt", actor: "owner" };
+        ? { title, body, note: "inline_edit_adopt", actor: "owner", ...(noteText ? { admissionNote: noteText } : {}) }
+        : { note: "direct_adopt", actor: "owner", ...(noteText ? { admissionNote: noteText } : {}) };
       const res = await fetchSuperfish<{
         readonly publishedEntryId: string;
         readonly wasEdited: boolean;
@@ -424,10 +444,13 @@ export function EvolutionPage(props: {
       }
       discardEdit();
       setRejecting(false);
+      setConfirmingAi(false);
+      setAdmissionNote("");
+      const baseNotice = res.data.wasEdited
+        ? "已按您的修订版采纳上线：原稿与定稿差异已客观留档，并已异步排队品味偏好剖析（剖析草稿需您确认后生效）。"
+        : "已采纳上线，后续相关协作会自动参考这条经验。";
       setNotice(
-        res.data.wasEdited
-          ? "已按您的修订版采纳上线：原稿与定稿差异已客观留档，并已异步排队品味偏好剖析（剖析草稿需您确认后生效）。"
-          : "已采纳上线，后续相关协作会自动参考这条经验。",
+        noteText ? `${baseNotice} 录入说明已追加到已发布记忆正文末尾。` : baseNotice,
       );
       await reloadAfterMutation();
       props.onOverviewChanged?.();
@@ -460,6 +483,8 @@ export function EvolutionPage(props: {
       }
       setRejecting(false);
       setRejectReason("");
+      setConfirmingAi(false);
+      setAdmissionNote("");
       discardEdit();
       setNotice("已拒绝，您的原因已静默沉淀为反例并调低同类提醒频率。");
       await reloadAfterMutation();
@@ -490,6 +515,8 @@ export function EvolutionPage(props: {
       }
       discardEdit();
       setRejecting(false);
+      setConfirmingAi(false);
+      setAdmissionNote("");
       // Optimistic removal keeps double-click impossible while the refresh is in flight.
       mutateInbox((prev) =>
         prev
@@ -514,6 +541,36 @@ export function EvolutionPage(props: {
       setError({
         code: "snooze_failed",
         message: err instanceof Error ? err.message : "暂缓请求未能送达宿主",
+      });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const delegateProposalToAi = async (p: DecisionProposalDto): Promise<void> => {
+    if (busyId !== null) return;
+    setBusyId(p.proposalId);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await fetchSuperfish<{ readonly authorizationId: string; readonly taskId: string }>(
+        `/evolution/proposals/${encodeURIComponent(p.proposalId)}/delegate-ai`,
+        jsonRequestInit({ actor: "owner" }),
+      );
+      if (!res.ok) {
+        setError({ code: res.code, message: res.message });
+        return;
+      }
+      setConfirmingAi(false);
+      setRejecting(false);
+      discardEdit();
+      setNotice("已授权 AI 判断：后台将按你配置的评审模型裁决「采纳上线」或「不采纳」并自动执行；授权凭据、结论与理由会在溯源里留痕。");
+      await reloadAfterMutation();
+      props.onOverviewChanged?.();
+    } catch (err) {
+      setError({
+        code: "delegate_ai_failed",
+        message: err instanceof Error ? err.message : "授权 AI 判断请求未能送达宿主",
       });
     } finally {
       setBusyId(null);
@@ -766,6 +823,11 @@ export function EvolutionPage(props: {
       if (view !== "triage") return;
 
       if (e.key === "Escape") {
+        if (confirmingAi) {
+          e.preventDefault();
+          setConfirmingAi(false);
+          return;
+        }
         if (rejecting) {
           e.preventDefault();
           setRejecting(false);
@@ -779,7 +841,7 @@ export function EvolutionPage(props: {
       }
 
       if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-        if (focusedProposal && busyId === null) {
+        if (focusedProposal && busyId === null && !confirmingAi) {
           e.preventDefault();
           void adoptProposal(focusedProposal, editing);
         }
@@ -787,6 +849,7 @@ export function EvolutionPage(props: {
       }
 
       if (isTypingTarget(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (confirmingAi) return;
       if (queueItems.length === 0) return;
 
       const key = e.key.toLowerCase();
@@ -824,6 +887,7 @@ export function EvolutionPage(props: {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
     busyId,
+    confirmingAi,
     editBody,
     editTitle,
     editing,
@@ -995,7 +1059,9 @@ export function EvolutionPage(props: {
   const renderProposalDetail = (p: DecisionProposalDto): ReactNode => {
     const risk = riskOf(p);
     const busy = busyId === p.proposalId;
-    const locked = busyId !== null;
+    const aiPending = p.aiDelegation?.status === "pending";
+    const aiFailed = p.aiDelegation?.status === "failed";
+    const locked = busyId !== null || aiPending;
     const changedUnits = editing
       ? countChangedUnits(p.storyCard.proposedTitle, editTitle) + countChangedUnits(p.storyCard.proposedBody, editBody)
       : 0;
@@ -1009,6 +1075,8 @@ export function EvolutionPage(props: {
             <Badge tone="ok">{p.storyCard.safetyBadge}</Badge>
             {p.storyCard.preflightBadge && <Badge tone="accent">{p.storyCard.preflightBadge}</Badge>}
             {p.editCount > 0 && <Badge tone="warn">已修订 {p.editCount} 次</Badge>}
+            {aiPending && <Badge tone="accent">AI 判断中…</Badge>}
+            {aiFailed && <Badge tone="danger">AI 判断失败</Badge>}
             {p.supersedesEntryId && (
               <span title={p.supersedesEntryId}>
                 <Badge tone="accent">取代 {shortRef(p.supersedesEntryId)}</Badge>
@@ -1049,6 +1117,16 @@ export function EvolutionPage(props: {
                 <strong style={{ fontSize: 16 }}>冷启动提示</strong>
                 <span style={{ fontSize: 16, lineHeight: 1.6, color: "var(--sf-ink-2)" }}>
                   {p.storyCard.coldStartNote}
+                </span>
+              </div>
+            )}
+            {aiFailed && (
+              <div className="sf-alert-strip" data-tone="warn">
+                <strong style={{ fontSize: 16 }}>AI 判断未完成</strong>
+                <span style={{ fontSize: 16, lineHeight: 1.6, color: "var(--sf-ink-2)" }}>
+                  {p.aiDelegation?.error
+                    ? `上次授权未产出有效结论（${p.aiDelegation.error}）。你可以再次授权 AI 判断，或自行采纳/拒绝。`
+                    : "上次授权未产出有效结论。你可以再次授权 AI 判断，或自行采纳/拒绝。"}
                 </span>
               </div>
             )}
@@ -1100,6 +1178,20 @@ export function EvolutionPage(props: {
                 <p style={BODY_TEXT}>{p.storyCard.proposedBody}</p>
               </div>
             )}
+            {/* v2.9 · 录入说明：采纳时以「录入说明：…」追加到已发布记忆正文末尾，无需重写正文 */}
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 8 }}>
+              <label style={META_LABEL} htmlFor="evo-admission-note">录入说明（选填）</label>
+              <textarea
+                id="evo-admission-note"
+                className="sf-textarea"
+                rows={2}
+                value={admissionNote}
+                placeholder="想补充的背景、边界或用途；采纳时会追加到已发布记忆正文末尾。"
+                onChange={(e) => setAdmissionNote(e.target.value)}
+                disabled={locked}
+              />
+              <span style={HINT}>无需重写正文：采纳时以「录入说明：…」追加到已发布记忆正文末尾，原提案仍完整留档。录入说明随「采纳上线」或「保存修订并采纳」同一通道提交。</span>
+            </div>
           </section>
 
           {/* ── Impact ───────────────────────────────────────────────────── */}
@@ -1169,6 +1261,36 @@ export function EvolutionPage(props: {
                 </button>
               </div>
             </div>
+          ) : confirmingAi ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={ROW}>
+                <span style={META_LABEL}>授权 AI 判断并直接裁决</span>
+                <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", marginLeft: "auto" }}>
+                  ESC 取消
+                </span>
+              </div>
+              <span style={{ ...HINT, whiteSpace: "normal", lineHeight: 1.6 }}>
+                确认后，本条将交由后台 AI（使用你在设置里配置的评审模型）裁决「采纳上线」或「不采纳」并<strong>自动执行</strong>。你的点击会作为授权凭据留痕（on_behalf_of=human:owner，delegation_ref=授权号）；AI 的结论、理由与模型可在溯源查看。适用于你看不懂的纯技术条目；已落库的裁决不可撤回。
+              </span>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 6, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="sf-btn sf-btn-sm sf-btn-ghost"
+                  disabled={busy}
+                  onClick={() => setConfirmingAi(false)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="sf-btn sf-btn-sm sf-btn-primary"
+                  disabled={busy}
+                  onClick={() => void delegateProposalToAi(p)}
+                >
+                  {busy ? "授权中…" : "确认授权并交由 AI 裁决"}
+                </button>
+              </div>
+            </div>
           ) : editing ? (
             <>
               <div style={ROW}>
@@ -1193,7 +1315,9 @@ export function EvolutionPage(props: {
           ) : (
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
               <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-                ⌘/Ctrl+↵ 采纳 · E 改句 · S 暂缓 · R 拒绝 · O 溯源
+                {aiPending
+                  ? "AI 判断中…（已获你的授权，完成后将自动采纳/拒绝并留痕）"
+                  : "⌘/Ctrl+↵ 采纳 · E 改句 · S 暂缓 · R 拒绝 · O 溯源"}
               </span>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                 <button
@@ -1219,6 +1343,18 @@ export function EvolutionPage(props: {
                   onClick={() => startEdit(p)}
                 >
                   改几句再采纳 (E)
+                </button>
+                <button
+                  type="button"
+                  className="sf-btn sf-btn-sm sf-btn-soft"
+                  disabled={locked}
+                  title="授权 AI 代理你判断这条提案：后台 AI 将裁决采纳或拒绝并自动执行，授权凭据与理由全程留痕"
+                  onClick={() => {
+                    setRejecting(false);
+                    setConfirmingAi(true);
+                  }}
+                >
+                  {aiPending ? "AI 判断中…" : "授权AI判断"}
                 </button>
                 <button
                   type="button"

@@ -364,6 +364,9 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       // Drop v5 columns from mem_admissions so memory/0005 re-applies cleanly against v4 layout
       mem.exec("ALTER TABLE mem_admissions DROP COLUMN tags_json;");
       mem.exec("ALTER TABLE mem_admissions DROP COLUMN supersedes_entry_id;");
+      // v2.9: drop the 0007 columns too so memory/0005..0007 re-apply cleanly against v4 layout
+      mem.exec("ALTER TABLE mem_admissions DROP COLUMN admission_note;");
+      mem.exec("ALTER TABLE mem_admissions DROP COLUMN ai_delegation_json;");
       // Rebuild mem_links to v4 CHECK
       mem.exec(`
         CREATE TABLE mem_links_v4 (
