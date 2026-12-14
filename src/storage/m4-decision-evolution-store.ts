@@ -547,14 +547,20 @@ export class M4DecisionEvolutionStore {
     if (existing) return existing.functionId;
     const anyFn = this.controlDb.prepare("SELECT function_id FROM sf_functions ORDER BY created_at ASC LIMIT 1").get();
     if (anyFn) return String(anyFn.function_id);
-    // Bootstrap a general calibration bucket if DB has 0 functions
+    // Bootstrap a general calibration bucket if DB has 0 functions.
+    //
+    // v2.7 C3 hard rule (docs/01 拍板 5「BOT 是提案人不是签字人」):
+    // this bucket MUST be created as `draft`, never `published`. Publishing is a human-gated
+    // action (`publishFunctionRevision` requires humanApprovalVerified) — a background signal
+    // distillation path has no authority to bring a Function live. Before v2.7 this row was
+    // inserted as `published`, i.e. an AI-adjacent code path auto-published a Function.
     const fnId = "fn_general_calibration";
     const now = nowIso();
     this.controlDb
       .prepare(
         `INSERT OR IGNORE INTO sf_functions
          (function_id, slug, name, summary, level, status, revision, created_at, updated_at)
-         VALUES (?, 'general-calibration', '通用协作偏好校准', '沉淀用户在日常审批中反馈的通用偏好与反例', 'L1', 'published', 1, ?, ?)`,
+         VALUES (?, 'general-calibration', '通用协作偏好校准', '沉淀用户在日常审批中反馈的通用偏好与反例', 'L1', 'draft', 1, ?, ?)`,
       )
       .run(fnId, now, now);
     return fnId;
@@ -670,6 +676,22 @@ export class M4DecisionEvolutionStore {
     if (!row) return { ok: false, code: "PROPOSAL_NOT_FOUND", message: `Proposal not found: ${params.proposalId}` };
     if (String(row.status) !== "proposed") {
       return { ok: false, code: "PROPOSAL_ALREADY_DECIDED", message: `Proposal is already ${String(row.status)}` };
+    }
+    // v2.7 C4 hard rule (docs/01 拍板 1「熟件呈批」+「诚实冷启动」):
+    // only a `ready` proposal may be adopted. `brewing` = preflight still running or this scope has
+    // hit its ready-rate limit; `snoozed` = deliberately deferred by the owner. Before v2.7 this path
+    // checked `status` alone, so L1 (`l1-action-cards`) and L2 (`POST /evolution/proposals/:id/adopt`)
+    // could both publish a half-baked proposal the moment it existed — the UI only printed a hint.
+    // Rejection (`rejectProposal`) intentionally keeps NO ready gate: a human may veto anything.
+    const readyState = String(row.ready_state ?? "brewing");
+    if (readyState !== "ready") {
+      return {
+        ok: false,
+        code: "PROPOSAL_NOT_READY",
+        message:
+          `Proposal is not ready for adoption (ready_state=${readyState}); only ready proposals `
+          + "can be adopted. Wait for preflight to settle, or re-run preflight first.",
+      };
     }
 
     const origTitle = String(row.title);
