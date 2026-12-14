@@ -240,6 +240,17 @@ export interface ReplayCaseInput {
   readonly title: string;
   readonly expectedBehavior: string;
   readonly avoidBehavior: string;
+  /**
+   * Structured input context recorded when the case was captured (`sf_function_cases.input_json`).
+   *
+   * v2.7 A6: plumbed through so a case's actual input is no longer discarded at the store boundary.
+   * Note this is deliberately NOT consumed by `runBackgroundPreflight`'s replay matcher yet: that
+   * matcher is a deterministic token-coverage check over `expectedBehavior` / `avoidBehavior`, and
+   * letting free-form input text score against it would silently change gate outcomes. Defining
+   * "how should the case's input constrain replay" is a product decision, not a plumbing fix.
+   * Until that is specified, this field travels intact and stays visible to callers.
+   */
+  readonly input?: Readonly<Record<string, unknown>>;
 }
 
 /**
@@ -485,7 +496,7 @@ export function buildHumanStoryCard(params: {
   const evidenceBasis = isVerifiedHuman
     ? "依据：由您本人直接录入，并已通过格式与冲突核查。"
     : params.proposedBy.startsWith("analysis:")
-      ? `依据：由后台分析批次（${params.proposedBy.slice(9)}）从真实文档/语料片段中提取并附带溯源指针。`
+      ? `依据：由后台分析批次从真实文档/语料片段中提取并附带溯源指针。`
       : params.proposedBy.startsWith("worker")
         ? "依据：后台复盘对比近期实战记录后提炼，点击右上角「查看来龙去脉」可核查完整上下游证据。"
         : "依据：由系统协作沉淀并经过历史案例回归核对。";

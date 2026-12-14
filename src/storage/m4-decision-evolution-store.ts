@@ -213,9 +213,34 @@ export class M4DecisionEvolutionStore {
   }
 
   private findLinkedFunction(scopeId: string): { readonly functionId: string; readonly name: string } | null {
+    const clean = scopeId.trim();
+    if (clean.length === 0) return null;
+    // v2.7 A1 — alias table FIRST (data-driven, see control/0008).
+    // The legacy three-column equality below can never match a Chinese scope: `fn_role_ai_manju`
+    // carries slug='ai-manju' / origin_role_key='ai-manju', never 'AI漫剧'. Before this, every miss
+    // fell through to the caller's `ORDER BY created_at ASC LIMIT 1`, silently piling unrelated
+    // domains' calibration cases onto whichever Function happened to be created first (measured:
+    // 30 cases from 5 domains on one Function; the 36 「AI漫剧」 proposals never ran a single case).
+    try {
+      const byAlias = this.controlDb
+        .prepare(
+          `SELECT f.function_id, f.name
+             FROM sf_function_scope_aliases a
+             JOIN sf_functions f ON f.function_id = a.function_id
+            WHERE a.alias = ?
+            ORDER BY CASE a.origin WHEN 'manual' THEN 0 ELSE 1 END, a.created_at ASC
+            LIMIT 1`,
+        )
+        .get(clean);
+      if (byAlias) return { functionId: String(byAlias.function_id), name: String(byAlias.name) };
+    } catch {
+      // Pre-v8 database (control/0008 not applied yet): degrade to legacy matching instead of
+      // failing the whole read path. The migrator upgrades to v8 on startup, so this is transient.
+    }
+    // Legacy exact match (ASCII slugs / role keys / raw ids) retained for backward compatibility.
     const r = this.controlDb
       .prepare("SELECT function_id, name FROM sf_functions WHERE slug = ? OR origin_role_key = ? OR function_id = ? LIMIT 1")
-      .get(scopeId, scopeId, scopeId);
+      .get(clean, clean, clean);
     return r ? { functionId: String(r.function_id), name: String(r.name) } : null;
   }
 
@@ -226,7 +251,9 @@ export class M4DecisionEvolutionStore {
     const fn = this.findLinkedFunction(scopeId);
     if (!fn) return { fn: null, cases: [] };
     const rows = this.controlDb
-      .prepare("SELECT case_id, kind, title, expected_behavior, avoid_behavior FROM sf_function_cases WHERE function_id = ? AND status = 'active'")
+      .prepare(
+        "SELECT case_id, kind, title, expected_behavior, avoid_behavior, input_json FROM sf_function_cases WHERE function_id = ? AND status = 'active'",
+      )
       .all(fn.functionId);
     return {
       fn,
@@ -236,6 +263,9 @@ export class M4DecisionEvolutionStore {
         title: String(r.title),
         expectedBehavior: String(r.expected_behavior ?? ""),
         avoidBehavior: String(r.avoid_behavior ?? ""),
+        // v2.7 A6: carry the captured input through instead of discarding it at this boundary.
+        // It is intentionally not scored by the replay matcher (see ReplayCaseInput.input docs).
+        input: parseJsonSafe<Record<string, unknown>>(r.input_json, {}),
       })),
     };
   }
@@ -542,19 +572,38 @@ export class M4DecisionEvolutionStore {
 
   // ── Adopt / Edit-then-Adopt + HumanSignalBus Silent Distillation ──────────
 
-  private ensureCalibrationFunction(scopeId: string): string {
+  /**
+   * Resolve the calibration bucket for a scope.
+   *
+   * v2.7 A1: returns `null` when the scope has no confirmed Function. Callers MUST skip the case in
+   * that situation rather than attach it to some Function. The previous implementation did
+   * `ORDER BY created_at ASC LIMIT 1`, which is exactly how 30 cases from 5 unrelated domains ended
+   * up on `fn_role_ai_manju`. "Unknown" has to stay unknown — swapping one wrong bucket for another
+   * would not fix the pollution, it would only move it.
+   *
+   * v2.7 C3: the bootstrap row below is created as `draft`, never `published` (docs/01 拍板 5).
+   */
+  private ensureCalibrationFunction(scopeId: string): string | null {
     const existing = this.findLinkedFunction(scopeId);
     if (existing) return existing.functionId;
-    const anyFn = this.controlDb.prepare("SELECT function_id FROM sf_functions ORDER BY created_at ASC LIMIT 1").get();
-    if (anyFn) return String(anyFn.function_id);
-    // Bootstrap a general calibration bucket if DB has 0 functions
+    // No confirmed mapping. Bootstrap a bucket ONLY when the DB holds zero Functions, so a fresh
+    // install still has somewhere to put signals; otherwise return null and let the caller skip.
+    const anyFn = this.controlDb.prepare("SELECT function_id FROM sf_functions LIMIT 1").get();
+    if (anyFn) return null;
+    // Bootstrap a general calibration bucket if DB has 0 functions.
+    //
+    // v2.7 C3 hard rule (docs/01 拍板 5「BOT 是提案人不是签字人」):
+    // this bucket MUST be created as `draft`, never `published`. Publishing is a human-gated
+    // action (`publishFunctionRevision` requires humanApprovalVerified) — a background signal
+    // distillation path has no authority to bring a Function live. Before v2.7 this row was
+    // inserted as `published`, i.e. an AI-adjacent code path auto-published a Function.
     const fnId = "fn_general_calibration";
     const now = nowIso();
     this.controlDb
       .prepare(
         `INSERT OR IGNORE INTO sf_functions
          (function_id, slug, name, summary, level, status, revision, created_at, updated_at)
-         VALUES (?, 'general-calibration', '通用协作偏好校准', '沉淀用户在日常审批中反馈的通用偏好与反例', 'L1', 'published', 1, ?, ?)`,
+         VALUES (?, 'general-calibration', '通用协作偏好校准', '沉淀用户在日常审批中反馈的通用偏好与反例', 'L1', 'draft', 1, ?, ?)`,
       )
       .run(fnId, now, now);
     return fnId;
@@ -582,27 +631,32 @@ export class M4DecisionEvolutionStore {
 
     if (params.silentCase) {
       const fnId = this.ensureCalibrationFunction(params.scopeId);
-      distilledCaseId = nextId("funcCase");
-      this.controlDb
-        .prepare(
-          `INSERT INTO sf_function_cases
-           (case_id, function_id, kind, source_kind, source_ref, title, input_json, expected_behavior, avoid_behavior, status, created_by, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, '{}', ?, ?, 'active', ?, ?, ?)`,
-        )
-        .run(
-          distilledCaseId,
-          fnId,
-          params.silentCase.kind,
-          params.silentCase.sourceKind,
-          params.targetId,
-          params.silentCase.title.slice(0, 120),
-          params.silentCase.expectedBehavior,
-          params.silentCase.avoidBehavior,
-          params.actor,
-          now,
-          now,
-        );
-      distilledStatus = "distilled";
+      // v2.7 A1: an unmapped scope yields `null` and NO case is created. The signal row is still
+      // written below — it simply carries no calibration case, instead of polluting a Function that
+      // has nothing to do with this domain.
+      if (fnId !== null) {
+        distilledCaseId = nextId("funcCase");
+        this.controlDb
+          .prepare(
+            `INSERT INTO sf_function_cases
+             (case_id, function_id, kind, source_kind, source_ref, title, input_json, expected_behavior, avoid_behavior, status, created_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, '{}', ?, ?, 'active', ?, ?, ?)`,
+          )
+          .run(
+            distilledCaseId,
+            fnId,
+            params.silentCase.kind,
+            params.silentCase.sourceKind,
+            params.targetId,
+            params.silentCase.title.slice(0, 120),
+            params.silentCase.expectedBehavior,
+            params.silentCase.avoidBehavior,
+            params.actor,
+            now,
+            now,
+          );
+        distilledStatus = "distilled";
+      }
     }
 
     this.memoryDb
@@ -670,6 +724,22 @@ export class M4DecisionEvolutionStore {
     if (!row) return { ok: false, code: "PROPOSAL_NOT_FOUND", message: `Proposal not found: ${params.proposalId}` };
     if (String(row.status) !== "proposed") {
       return { ok: false, code: "PROPOSAL_ALREADY_DECIDED", message: `Proposal is already ${String(row.status)}` };
+    }
+    // v2.7 C4 hard rule (docs/01 拍板 1「熟件呈批」+「诚实冷启动」):
+    // only a `ready` proposal may be adopted. `brewing` = preflight still running or this scope has
+    // hit its ready-rate limit; `snoozed` = deliberately deferred by the owner. Before v2.7 this path
+    // checked `status` alone, so L1 (`l1-action-cards`) and L2 (`POST /evolution/proposals/:id/adopt`)
+    // could both publish a half-baked proposal the moment it existed — the UI only printed a hint.
+    // Rejection (`rejectProposal`) intentionally keeps NO ready gate: a human may veto anything.
+    const readyState = String(row.ready_state ?? "brewing");
+    if (readyState !== "ready") {
+      return {
+        ok: false,
+        code: "PROPOSAL_NOT_READY",
+        message:
+          `Proposal is not ready for adoption (ready_state=${readyState}); only ready proposals `
+          + "can be adopted. Wait for preflight to settle, or re-run preflight first.",
+      };
     }
 
     const origTitle = String(row.title);
@@ -1156,38 +1226,14 @@ export class M4DecisionEvolutionStore {
     });
   }
 
-  // ── v2.2 Unmount Strongest Negative Signal + High-Risk Approvals ──────────
-
-  recordUnmountFeedbackSignal(botId: string, functionId: string, actorId: string): {
-    readonly signalId: string;
-    readonly distilledCaseId: string | null;
-  } {
-    const bot = this.controlDb.prepare("SELECT name FROM sf_bots WHERE bot_id = ?").get(botId);
-    const fn = this.controlDb.prepare("SELECT name, slug FROM sf_functions WHERE function_id = ?").get(functionId);
-    const botName = bot ? String(bot.name) : botId;
-    const fnName = fn ? String(fn.name) : functionId;
-    return this.recordSignalAndDistill({
-      kind: "reject_reason",
-      targetKind: "bot_function_unmount",
-      targetId: functionId,
-      scopeId: fn ? String(fn.slug) : functionId,
-      actor: actorId,
-      payload: {
-        summary: `从「${botName}」主动卸载职能「${fnName}」（最强负反馈信号）`,
-        botId,
-        botName,
-        functionId,
-        functionName: fnName,
-      },
-      silentCase: {
-        kind: "negative",
-        sourceKind: "reject_reason",
-        title: `主动卸载负反馈：${botName} 卸载 ${fnName}`,
-        expectedBehavior: `复核职能「${fnName}」的适用边界与 does_not_cover，确保匹配「${botName}」真实场景`,
-        avoidBehavior: `避免未核对边界就将「${fnName}」继续挂载给「${botName}」`,
-      },
-    });
-  }
+  // ── High-Risk Approvals ───────────────────────────────────────────────────
+  //
+  // v2.7 C6: `recordUnmountFeedbackSignal` was DELETED (PM ruling, do not re-add).
+  //
+  // Unmounting a Function from a BOT is frequently a re-assignment (調岗 / 重新分工) rather than a
+  // rejection of that Function, so auto-writing a negative example would pollute the Function's
+  // score with a signal it never earned. The two were deliberately decoupled before; the dead method
+  // only created a risk of someone "helpfully" wiring it back in. Unmount now records NO signal.
 
   listPendingHighRiskApprovals(): readonly PendingApprovalCardView[] {
     const rows = this.controlDb

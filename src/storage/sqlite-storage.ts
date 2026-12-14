@@ -865,7 +865,7 @@ export class SqliteStorage implements StoragePort {
   }
   completeAiTask(taskId: string, actualUnits: number, result: Record<string, unknown>) { return this.m4.completeAiTask(taskId, actualUnits, result); }
   parkAiTask(taskId: string, reasonCode: string, detail: Record<string, unknown>) { return this.m4.parkAiTask(taskId, reasonCode, detail); }
-  recordUnmountFeedbackSignal(botId: string, functionId: string, actorId: string) { return this.m4.recordUnmountFeedbackSignal(botId, functionId, actorId); }
+  // v2.7 C6: `recordUnmountFeedbackSignal` delegation removed together with the m4 implementation.
   listPendingHighRiskApprovals() { return this.m4.listPendingHighRiskApprovals(); }
   decideHighRiskApproval(params: Parameters<M4DecisionEvolutionStore["decideHighRiskApproval"]>[0]) { return this.m4.decideHighRiskApproval(params); }
   getVaultCategoryVocabulary(limit?: number) { return this.m4.getVaultCategoryVocabulary(limit); }
@@ -942,6 +942,7 @@ export class SqliteStorage implements StoragePort {
   listBudgets() { return this.m5.listBudgets(); }
   setBudgetLimit(scope: string, limitUnits: number) { return this.m5.setBudgetLimit(scope, limitUnits); }
   listDeciders() { return this.m5.listDeciders(); }
+  recordDeciderCall(params: Parameters<M5ExecutorsPolicyStore["recordDeciderCall"]>[0]) { return this.m5.recordDeciderCall(params); }
   upsertDecider(input: Parameters<M5ExecutorsPolicyStore["upsertDecider"]>[0]) { return this.m5.upsertDecider(input); }
   runOnlineBackup(options?: RunOnlineBackupPortOptions): Promise<TieredBackupManifestPortView> {
     const volumes = this._corpusV3.listVolumesWithDiskCheck();

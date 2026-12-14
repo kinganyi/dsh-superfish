@@ -1618,7 +1618,31 @@ export class SuperfishEngine {
       return errResult("INVALID_SESSION", "host and sessionId are required");
     }
     try {
+      // v2.7 C1 — audit ONLY when the human-visible title actually changes.
+      //
+      // `upsertSession` sits on the SessionRuntime heartbeat path (every session create / update /
+      // presence refresh), so an unconditional appendAudit here would bury `sf_audit` under tens of
+      // thousands of no-op rows and make the real governance trail unfindable. A title change is the
+      // user-visible mutation that `superfish_session_status` performs, and that deserves a
+      // four-cell row; heartbeat upserts do not.
+      const previousSession = this.storage.getSessionByHostId(input.host, input.sessionId);
+      const previousTitle = previousSession === null ? null : previousSession.title;
       const sess = this.storage.upsertSession(input);
+      if (input.title !== undefined && previousTitle !== sess.title) {
+        this.storage.appendAudit({
+          actorKind: "worker",
+          actorId: "session:runtime",
+          action: "session.title_updated",
+          targetKind: "session",
+          targetId: sess.sessionUid,
+          decision: "allow",
+          reason: `标题变更 ${JSON.stringify(previousTitle)} -> ${JSON.stringify(sess.title)}`,
+          traceId: nextId("trace"),
+          onBehalfOf: null,
+          recordedBy: "runtime:session",
+          delegationRef: null,
+        });
+      }
       return okResult(sess, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
       return errResult("SESSION_UPSERT_FAILED", err instanceof Error ? err.message : String(err));
@@ -3968,6 +3992,7 @@ export class SuperfishEngine {
           }
         }
 
+        const memoryTraceId = input.traceId ?? nextId("trace");
         this.storage.appendEvent({
           type: "memory.written",
           actor: { kind: input.createdByKind, id: input.createdById },
@@ -3986,7 +4011,30 @@ export class SuperfishEngine {
             ...(cleanSupersedesId ? [{ kind: "memory", id: cleanSupersedesId }] : []),
             ...affectedFunctionIds.map((fnId) => ({ kind: "function", id: fnId })),
           ],
-          traceId: input.traceId ?? nextId("trace"),
+          traceId: memoryTraceId,
+        });
+        // v2.7 C1 — four-cell attribution audit for every memory write.
+        //
+        // Before this, `superfish_remember` (and the panel write path) only emitted a
+        // `memory.written` event. Measured on the production DB: of 32,166 `sf_audit` rows,
+        // `on_behalf_of` was populated on 87 and `delegation_ref` on 26 — the four-cell rule existed
+        // in docs and in some engine paths, but not on the memory-write path.
+        //
+        // Deliberately NOT adding a DB CHECK for this: the existing 32k rows would fail it and the
+        // migration would abort. Enforcement lives here (new writes always carry four cells) while
+        // historical rows stay untouched.
+        this.storage.appendAudit({
+          actorKind: input.createdByKind,
+          actorId: input.createdById,
+          action: "memory.written",
+          targetKind: "memory",
+          targetId: res.entry.entryId,
+          decision: "allow",
+          reason: `scope=${resolvedScope.scopeKind}:${resolvedScope.scopeId} kind=${input.kind}`,
+          traceId: memoryTraceId,
+          onBehalfOf: null,
+          recordedBy: input.createdByKind === "human" ? "panel:memory" : "tool:superfish_remember",
+          delegationRef: null,
         });
       }
       return okResult(
@@ -5597,6 +5645,30 @@ export class SuperfishEngine {
     }
   }
 
+  /**
+   * v2.7 B4 — record one decider routing call.
+   *
+   * Deliberately does NOT write an `sf_audit` row: this fires on every LLM request (analysis groups
+   * call it many times per batch), so auditing each one would bury the governance trail the way an
+   * unconditional `upsertSession` audit would. `sf_decider_calls` is its own ledger.
+   */
+  recordDeciderCall(params: {
+    readonly decidedKind: "human" | "decider";
+    readonly decidedBy: string;
+    readonly deciderId?: string | null;
+    readonly targetKind: string;
+    readonly targetRef: string;
+    readonly decision: string;
+    readonly basisRef: string;
+    readonly evidence?: Record<string, unknown>;
+  }): DomainResult<{ readonly callId: string }> {
+    try {
+      return okResult(this.storage.recordDeciderCall(params));
+    } catch (err) {
+      return errResult("DECIDER_CALL_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   listDeciders(): DomainResult<readonly DeciderView[]> {
     try {
       return okResult(this.storage.listDeciders());
@@ -6849,6 +6921,7 @@ export type EngineForWorker = Pick<
   | "listMemories"
   | "linkMemories"
   | "listDeciders"
+  | "recordDeciderCall"
   | "leaseNextAiTask"
   | "completeAiTask"
   | "parkAiTask"

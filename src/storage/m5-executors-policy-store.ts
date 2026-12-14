@@ -336,6 +336,47 @@ export class M5ExecutorsPolicyStore {
     return rows.map((r) => this.toDeciderView(r));
   }
 
+  /**
+   * v2.7 B4 — persist one decider routing decision.
+   *
+   * `sf_decider_calls` has shipped since control/0001 but had ZERO `INSERT` statements anywhere in
+   * the repo, so "which decider routed this call, and on what basis" was never recorded. This is the
+   * missing write path; the table's own CHECKs enforce the human/decider invariant.
+   */
+  recordDeciderCall(params: {
+    readonly decidedKind: "human" | "decider";
+    readonly decidedBy: string;
+    readonly deciderId?: string | null;
+    readonly targetKind: string;
+    readonly targetRef: string;
+    readonly decision: string;
+    readonly basisRef: string;
+    readonly evidence?: Record<string, unknown>;
+  }): { readonly callId: string } {
+    const callId = nextId("deciderCall");
+    const now = nowIso();
+    this.controlDb
+      .prepare(
+        `INSERT INTO sf_decider_calls
+         (call_id, decided_kind, decided_by, decider_id, target_kind, target_ref, decision, basis_ref, evidence_json, decided_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        callId,
+        params.decidedKind,
+        params.decidedBy,
+        params.decidedKind === "decider" ? (params.deciderId ?? null) : null,
+        params.targetKind,
+        params.targetRef,
+        params.decision,
+        params.basisRef,
+        JSON.stringify(params.evidence ?? {}),
+        now,
+        now,
+      );
+    return { callId };
+  }
+
   upsertDecider(input: {
     readonly deciderId?: string;
     readonly kind: string;

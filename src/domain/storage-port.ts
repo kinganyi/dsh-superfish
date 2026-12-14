@@ -894,10 +894,7 @@ export interface StoragePort {
   };
   completeAiTask(taskId: string, actualUnits: number, result: Record<string, unknown>): void;
   parkAiTask(taskId: string, reasonCode: string, detail: Record<string, unknown>): void;
-  recordUnmountFeedbackSignal(botId: string, functionId: string, actorId: string): {
-    readonly signalId: string;
-    readonly distilledCaseId: string | null;
-  };
+  // v2.7 C6: `recordUnmountFeedbackSignal` removed (see m4 store comment). Unmount records no signal.
   listPendingHighRiskApprovals(): readonly PendingApprovalCardView[];
   decideHighRiskApproval(params: {
     readonly approvalId: string;
@@ -1026,6 +1023,17 @@ export interface StoragePort {
   listBudgets(): readonly AiBudgetView[];
   setBudgetLimit(scope: string, limitUnits: number): AiBudgetView;
   listDeciders(): readonly DeciderView[];
+  /** v2.7 B4 — persist one decider routing decision into `sf_decider_calls`. */
+  recordDeciderCall(params: {
+    readonly decidedKind: "human" | "decider";
+    readonly decidedBy: string;
+    readonly deciderId?: string | null;
+    readonly targetKind: string;
+    readonly targetRef: string;
+    readonly decision: string;
+    readonly basisRef: string;
+    readonly evidence?: Record<string, unknown>;
+  }): { readonly callId: string };
   upsertDecider(input: {
     readonly deciderId?: string;
     readonly kind: string;

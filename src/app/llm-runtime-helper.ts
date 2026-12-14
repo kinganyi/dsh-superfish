@@ -177,7 +177,7 @@ export async function runWithoutInitiator<T>(
 }
 
 export async function resolveLlmRoute(deps: {
-  readonly engine: Pick<EngineForWorker, "listDeciders">;
+  readonly engine: Pick<EngineForWorker, "listDeciders" | "recordDeciderCall">;
   readonly llm: DshLlmRuntimeLike | null;
   readonly agentDefaultModel: DshAgentDefaultModelLike | null;
   readonly preferredKinds: readonly string[];
@@ -209,6 +209,28 @@ export async function resolveLlmRoute(deps: {
         const split = splitProviderModelRef(chosen.targetRef);
         if (!provider && split.provider) provider = split.provider;
         if (!model && split.model) model = split.model;
+        // v2.7 B4 — record the routing decision. `sf_decider_calls` shipped with control/0001 but had
+        // no INSERT anywhere, so "which decider routed this call" was never persisted.
+        // Never let bookkeeping break routing.
+        try {
+          deps.engine.recordDeciderCall({
+            decidedKind: "decider",
+            decidedBy: `decider:${chosen.deciderId}`,
+            deciderId: chosen.deciderId,
+            targetKind: "model",
+            targetRef: chosen.targetRef,
+            decision: `${provider || "?"}/${model || "?"}`,
+            basisRef: `kind=${chosen.kind}|preferredKinds=${deps.preferredKinds.join(",")}`,
+            evidence: {
+              kind: chosen.kind,
+              preferredKinds: [...deps.preferredKinds],
+              resolvedProvider: provider,
+              resolvedModel: model,
+            },
+          });
+        } catch {
+          // Bookkeeping must never fail a routing decision.
+        }
       }
     }
   } catch {

@@ -27,6 +27,7 @@ const steps = [
   { name: "verify-corpus-v3 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-corpus-v3.mjs")] },
   { name: "verify-phase-c-cognition (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-phase-c-cognition.mjs")] },
   { name: "verify-v26-perf (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v26-perf.mjs")] },
+  { name: "verify-v27-scorecard (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v27-scorecard.mjs")] },
 ];
 
 const electronExe = resolveDshElectronNode();
@@ -113,6 +114,12 @@ if (electronExe) {
     name: "verify-v26-perf (DSH Electron Node v24.22.3)",
     cmd: electronExe,
     args: [join(PLUGIN_DIR, "scripts", "verify-v26-perf.mjs")],
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+  });
+  steps.push({
+    name: "verify-v27-scorecard (DSH Electron Node v24.22.3)",
+    cmd: electronExe,
+    args: [join(PLUGIN_DIR, "scripts", "verify-v27-scorecard.mjs")],
     env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
   });
 }
