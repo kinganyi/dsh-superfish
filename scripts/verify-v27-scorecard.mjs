@@ -164,7 +164,7 @@ async function main() {
     assert.equal(accepted.ok, true, "C4 inverse: a ready proposal MUST still be adoptable");
     assert.ok(accepted.data.publishedEntryId.length > 0, "adoption must publish a real memory entry");
 
-    console.log("  [1/4] C4 ready-gate OK (brewing rejected with PROPOSAL_NOT_READY, ready accepted)");
+    console.log("  [1/6] C4 ready-gate OK (brewing rejected with PROPOSAL_NOT_READY, ready accepted)");
 
     // ── Test 3 (C3): calibration bootstrap must never auto-publish ─────────────────
     const m4Src = readFileSync(join(PLUGIN_DIR, "src", "storage", "m4-decision-evolution-store.ts"), "utf8");
@@ -180,7 +180,7 @@ async function main() {
       "C3 mutation self-proof: the predicate must reject a 'published' bootstrap",
     );
 
-    console.log("  [2/4] C3 no-auto-publish OK (bootstrap is draft; published variant rejected by mutation proof)");
+    console.log("  [2/6] C3 no-auto-publish OK (bootstrap is draft; published variant rejected by mutation proof)");
 
     // ── Test 4 (A1): an UNMAPPED scope must stay unknown — no silent case attribution ──────────
     // Before v2.7 a scope with no matching Function fell through to `ORDER BY created_at ASC LIMIT 1`
@@ -225,7 +225,7 @@ async function main() {
       "A1: the alias lookup MUST run before the legacy equality match, else Chinese scopes still miss",
     );
 
-    console.log("  [3/4] A1 unknown-scope isolation OK (no silent case attribution)");
+    console.log("  [3/6] A1 unknown-scope isolation OK (no silent case attribution)");
 
     // ── Test 5 (A6): a case's captured input_json must be plumbed through, not dropped ──────────
     // The replay matcher deliberately does NOT score free-form input (that would silently change
@@ -238,9 +238,65 @@ async function main() {
       m4Src.includes("input: parseJsonSafe<Record<string, unknown>>(r.input_json, {})"),
       "A6: the replay case mapping must carry input through instead of discarding it",
     );
-    console.log("  [4/4] A6 input_json plumbing OK (contract extended, data path wired)");
+    console.log("  [4/6] A6 input_json plumbing OK (contract extended, data path wired)");
 
-    console.log("v2.7 scorecard-governance suite (W1: C3+C4, W2: A1+A6) PASS");
+    // ── Test 6 (A3/A4): recordFunctionOutcome must accumulate observed_json and compute utility ──
+    // Before v2.7 nothing ever wrote observed_json (zero `UPDATE … observed_json` repo-wide) and
+    // utility_json was a literal '{}', so「变强可对账」had no technical carrier.
+    const scoreFn = engine.createFunction(
+      {
+        slug: "scorecard-probe",
+        name: "记分卡探针",
+        summary: "验证观测累积与效用计算",
+        level: "L1",
+        status: "draft",
+        covers: [],
+        doesNotCover: [],
+        body: "初版正文，用于观测累积验证。",
+      },
+      "owner",
+    );
+    assert.equal(scoreFn.ok, true, "A3: seeding a probe function must succeed");
+    const scoreFnId = scoreFn.data.functionId;
+
+    const beforeScore = engine.getFunctionDetail(scoreFnId);
+    assert.equal(beforeScore.ok, true);
+    assert.equal(
+      beforeScore.data.revisions.some((r) => Number(r.observedJson?.samples ?? 0) > 0),
+      false,
+      "A3: a fresh revision must start with zero observed samples",
+    );
+
+    const outcomeRes = engine.recordFunctionOutcome(scoreFnId, true, "首次成功", "owner");
+    assert.equal(outcomeRes.ok, true, "A3: recordFunctionOutcome must succeed");
+
+    const afterScore = engine.getFunctionDetail(scoreFnId);
+    const observedRev = afterScore.data.revisions.find((r) => Number(r.observedJson?.samples ?? 0) > 0);
+    assert.ok(observedRev, "A3: some revision must now carry observed samples");
+    assert.equal(Number(observedRev.observedJson.samples), 1, "A3: samples must increment to 1");
+    assert.equal(Number(observedRev.observedJson.successCount), 1, "A3: successCount must increment");
+    assert.ok(
+      observedRev.utilityJson !== undefined && observedRev.utilityJson !== null
+        && Object.keys(observedRev.utilityJson).length > 0,
+      "A4: utility_json must hold a computed score, not the legacy empty object",
+    );
+    console.log("  [5/6] A3/A4 observed accumulation & utility OK");
+
+    // ── Test 7 (A7): submit / publish must actually consult the gates ─────────────────────────────
+    // Behavioural proof lives in verify-phase-c-cognition (T8 still publishes successfully, so the
+    // gate did not freeze the happy path). Here we assert the wiring exists at all — before v2.7
+    // `gates_json` was referenced by zero validation branches.
+    const m2Src = readFileSync(join(PLUGIN_DIR, "src", "storage", "m2-bots-functions-store.ts"), "utf8");
+    assert.ok(m2Src.includes("ADMISSION_STRUCTURE_FAILED"), "A7: submit must reject structure failures");
+    assert.ok(m2Src.includes("ADMISSION_SIZE_FAILED"), "A7: submit must reject size failures");
+    assert.ok(m2Src.includes("ADMISSION_GATE_FAILED"), "A7: publish must reject gate failures");
+    assert.ok(
+      m2Src.includes("SET gates_json = ?"),
+      "A7: publish must persist the truthful four-gate snapshot into gates_json",
+    );
+    console.log("  [6/6] A7 gate wiring OK (submit + publish consult gates; snapshot persisted)");
+
+    console.log("v2.7 scorecard-governance suite (W1: C3+C4, W2: A1+A6, W3: A3+A4+A7) PASS");
   } finally {
     safeRm(tmp);
   }

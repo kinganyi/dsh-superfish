@@ -36,6 +36,8 @@ import {
   type UpdateFunctionRevisionDraftPatch,
 } from "../domain/bots-functions.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
+import { appendOutcome, computeUtility, parseObservedSummary } from "../domain/function-scorecard.ts";
+import { GATE_ORDER, describeGates, evaluateGates, evaluateSizeGate, evaluateStructureGate } from "../domain/admission-gates.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
 import { escapeLikePattern, parseJsonSafe, strOrNull } from "./store-helpers.ts";
 import type { VersionedFileStore } from "./versioned-file-store.ts";
@@ -1393,6 +1395,36 @@ export class M2BotsFunctionsStore {
       };
     }
 
+    // v2.7 A7 — structure + size are decidable with ZERO external evidence (unlike replay /
+    // no_regression, which need a replay digest and a live baseline). A structurally broken or
+    // oversized revision should never reach a human reviewer's queue at all, so these two are
+    // enforced at submit time.
+    //
+    // On `kind = "procedure"`: the four gates were authored for MEMORY admission, where a proposal
+    // carries (kind, title, body). A Function revision has no memory `kind` and takes its title from
+    // `sf_functions.name`. A Function is inherently a procedure, so it gets the 32 KiB ceiling rather
+    // than the 16 KiB rule/lesson ceiling — mapping it to `procedure` is the honest fit, not a hack.
+    const submitFnName = String(
+      this.db.prepare("SELECT name FROM sf_functions WHERE function_id = ?").get(String(revRow.function_id))?.name ?? "",
+    );
+    const submitBody = String(revRow.body ?? "");
+    const submitStructure = evaluateStructureGate({ kind: "procedure", title: submitFnName, body: submitBody });
+    if (submitStructure.status !== "pass") {
+      return {
+        ok: false,
+        code: "ADMISSION_STRUCTURE_FAILED",
+        message: `提交前结构门未通过：${submitStructure.detail ?? "未知原因"}`,
+      };
+    }
+    const submitSize = evaluateSizeGate({ kind: "procedure", body: submitBody });
+    if (submitSize.status !== "pass") {
+      return {
+        ok: false,
+        code: "ADMISSION_SIZE_FAILED",
+        message: `提交前体量门未通过：${submitSize.detail ?? "未知原因"}`,
+      };
+    }
+
     const ctx = parseJsonSafe<Record<string, unknown>>(revRow.context_json, {});
     if (ctx.proposalKind === "merge") {
       const mergeStrategy = typeof ctx.mergeStrategy === "string" ? ctx.mergeStrategy.trim() : "";
@@ -1466,6 +1498,41 @@ export class M2BotsFunctionsStore {
 
     const revNum = Number(revRow.revision);
     const now = nowIso();
+
+    // v2.7 A5/A7 — four-gate evaluation at publish time.
+    //
+    // `structure` / `size` are RE-CHECKED here because a draft can be edited after it was submitted.
+    // `replay` / `no_regression` are EVIDENCE-BASED: they read whatever the revision's `gates_json`
+    // already carries. When that evidence is absent they resolve to `not_run` — and the result is
+    // still written back below, so the scorecard holds a truthful snapshot instead of the `{}` that
+    // the old code shipped.
+    //
+    // Default policy: `not_run` on replay / no_regression does NOT block publishing. The replay
+    // harness and the live-baseline sampler are not wired into this build yet; blocking on them today
+    // would silently freeze every Function revision without telling anyone why. Set
+    // `SUPERFISH_STRICT_ADMISSION_GATES=1` to make all four mandatory — that is the intended end
+    // state once evidence collection lands.
+    const storedGates = parseJsonSafe<Record<string, unknown>>(revRow.gates_json, {});
+    const publishGates = evaluateGates(
+      {
+        kind: "procedure",
+        title: String(fnRow.name ?? ""),
+        body: String(revRow.body ?? ""),
+        replayEvidence: storedGates.replay,
+        noRegressionEvidence: storedGates.no_regression,
+      },
+      { requireEvidence: process.env.SUPERFISH_STRICT_ADMISSION_GATES === "1" },
+    );
+    if (publishGates.overall !== "pass") {
+      return {
+        ok: false,
+        code: "ADMISSION_GATE_FAILED",
+        message: `${describeGates(publishGates)}｜发布前四门未全部通过：`
+          + GATE_ORDER.map((name) => `${name}=${publishGates[name].status}`).join(" / ")
+          + (publishGates.structure.detail !== undefined ? `｜structure：${publishGates.structure.detail}` : "")
+          + (publishGates.size.detail !== undefined ? `｜size：${publishGates.size.detail}` : ""),
+      };
+    }
     const ctx = parseJsonSafe<Record<string, unknown>>(revRow.context_json, {});
     const nextCovers = Array.isArray(ctx.covers)
       ? ctx.covers.map(String)
@@ -1482,6 +1549,11 @@ export class M2BotsFunctionsStore {
            WHERE function_id = ? AND status = 'published' AND revision_id <> ?`,
         )
         .run(fnId, revisionId);
+
+      // v2.7 A5/A7 — persist the truthful four-gate snapshot for this revision.
+      this.db
+        .prepare("UPDATE sf_function_revisions SET gates_json = ? WHERE revision_id = ?")
+        .run(JSON.stringify(publishGates), revisionId);
 
       this.db
         .prepare(
@@ -1897,6 +1969,27 @@ export class M2BotsFunctionsStore {
     const circuitBroken = !success && nextStreak >= CIRCUIT_BREAKER_THRESHOLD;
 
     inImmediateTx(this.db, () => {
+      // v2.7 A3/A4 — fold this outcome into the CURRENT revision's observed summary and recompute
+      // utility. Before v2.7 nothing in the repo ever wrote `observed_json` (zero `UPDATE … observed_json`)
+      // and `utility_json` was a literal `'{}'`, so the「变强可对账」promise had no technical carrier.
+      //
+      // This deliberately runs BEFORE the circuit-breaker branch: a Function that just tripped the
+      // breaker must still record the failing outcome, otherwise the scorecard would drop exactly the
+      // evidence that matters most. No live revision (fresh draft) simply has no scorecard yet.
+      const observedRevId = strOrNull(existing.current_revision_id);
+      if (observedRevId !== null) {
+        const observedRow = this.db
+          .prepare("SELECT observed_json FROM sf_function_revisions WHERE revision_id = ?")
+          .get(observedRevId);
+        if (observedRow) {
+          const previousObserved = parseObservedSummary(parseJsonSafe<unknown>(observedRow.observed_json, null));
+          const nextObserved = appendOutcome(previousObserved, { at: now, success, note });
+          const nextUtility = computeUtility(nextObserved, { computedAt: now });
+          this.db
+            .prepare("UPDATE sf_function_revisions SET observed_json = ?, utility_json = ? WHERE revision_id = ?")
+            .run(JSON.stringify(nextObserved), JSON.stringify(nextUtility), observedRevId);
+        }
+      }
       if (circuitBroken) {
         const reason = `连续失败 ${nextStreak} 次自动熔断：${note || "未提供细节"}`;
         this.db
