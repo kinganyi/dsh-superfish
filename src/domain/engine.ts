@@ -4272,6 +4272,11 @@ export class SuperfishEngine {
       readonly scopeId?: string | null;
       readonly botId?: string | null;
       readonly sessionUid?: string | null;
+      readonly attribution?: {
+        readonly onBehalfOf?: string | null;
+        readonly recordedBy?: string;
+        readonly delegationRef?: string | null;
+      };
     },
   ): DomainResult<{
     readonly entry: MemoryEntryView;
@@ -4317,6 +4322,29 @@ export class SuperfishEngine {
       });
       if (!res.ok) return errResult(res.code, res.message);
 
+      // v2.9 four-cell audit attribution: explicit attribution wins (including an explicit null
+      // onBehalfOf/delegationRef); otherwise preserve the historical human/non-human defaults.
+      const auditOnBehalfOf =
+        input.attribution && input.attribution.onBehalfOf !== undefined
+          ? input.attribution.onBehalfOf
+          : input.createdByKind === "human"
+            ? `human:${input.createdById.replace(/^human:/i, "")}`
+            : null;
+      const auditRecordedBy =
+        input.attribution
+        && typeof input.attribution.recordedBy === "string"
+        && input.attribution.recordedBy.trim().length > 0
+          ? input.attribution.recordedBy.trim()
+          : input.createdByKind === "human"
+            ? "panel:memory"
+            : "tool:superfish_remember";
+      const auditDelegationRef =
+        input.attribution && input.attribution.delegationRef !== undefined
+          ? input.attribution.delegationRef
+          : input.createdByKind === "human"
+            ? "human_gate:owner_panel"
+            : null;
+      const memoryTraceId = input.traceId ?? nextId("trace");
       let affectedFunctionIds: readonly string[] = [];
       if (!res.deduplicated) {
         if (cleanSupersedesId) {
@@ -4341,7 +4369,6 @@ export class SuperfishEngine {
           }
         }
 
-        const memoryTraceId = input.traceId ?? nextId("trace");
         this.storage.appendEvent({
           type: "memory.written",
           actor: { kind: input.createdByKind, id: input.createdById },
@@ -4362,30 +4389,28 @@ export class SuperfishEngine {
           ],
           traceId: memoryTraceId,
         });
-        // v2.7 C1 — four-cell attribution audit for every memory write.
-        //
-        // Before this, `superfish_remember` (and the panel write path) only emitted a
-        // `memory.written` event. Measured on the production DB: of 32,166 `sf_audit` rows,
-        // `on_behalf_of` was populated on 87 and `delegation_ref` on 26 — the four-cell rule existed
-        // in docs and in some engine paths, but not on the memory-write path.
-        //
-        // Deliberately NOT adding a DB CHECK for this: the existing 32k rows would fail it and the
-        // migration would abort. Enforcement lives here (new writes always carry four cells) while
-        // historical rows stay untouched.
-        this.storage.appendAudit({
-          actorKind: input.createdByKind,
-          actorId: input.createdById,
-          action: "memory.written",
-          targetKind: "memory",
-          targetId: res.entry.entryId,
-          decision: "allow",
-          reason: `scope=${resolvedScope.scopeKind}:${resolvedScope.scopeId} kind=${input.kind}`,
-          traceId: memoryTraceId,
-          onBehalfOf: null,
-          recordedBy: input.createdByKind === "human" ? "panel:memory" : "tool:superfish_remember",
-          delegationRef: null,
-        });
       }
+      // v2.7 C1 — four-cell attribution audit for every memory write.
+      //
+      // v2.9: the deduplicated path writes an audit row too (decision=allow, reason marked
+      // `deduplicated=true`) — a no-op content write must still leave a four-cell trace.
+      //
+      // Deliberately NOT adding a DB CHECK for this: the existing 32k rows would fail it and the
+      // migration would abort. Enforcement lives here (new writes always carry four cells) while
+      // historical rows stay untouched.
+      this.storage.appendAudit({
+        actorKind: input.createdByKind,
+        actorId: input.createdById,
+        action: "memory.written",
+        targetKind: "memory",
+        targetId: res.entry.entryId,
+        decision: "allow",
+        reason: `scope=${resolvedScope.scopeKind}:${resolvedScope.scopeId} kind=${input.kind}${res.deduplicated ? ",deduplicated=true" : ""}`,
+        traceId: memoryTraceId,
+        onBehalfOf: auditOnBehalfOf,
+        recordedBy: auditRecordedBy,
+        delegationRef: auditDelegationRef,
+      });
       return okResult(
         {
           entry: res.entry,
@@ -5199,6 +5224,22 @@ export class SuperfishEngine {
           recordedBy: attr.recordedBy,
           delegationRef: attr.delegationRef,
         });
+        // v2.9: an adopted proposal publishes a memory entry; record its own four-cell
+        // `memory.written` allow audit (same trace/event as the adoption audit).
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "memory.written",
+          targetKind: "memory",
+          targetId: res.publishedEntryId,
+          decision: "allow",
+          reason: `scope=${res.proposal.scopeId} kind=${res.proposal.kind} via=admission:${params.proposalId}${res.wasEdited ? " edited" : ""}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
       });
 
       // v2.9 — after a calibration case was distilled (edit_adopt included), maybe auto-enqueue a
@@ -5299,10 +5340,33 @@ export class SuperfishEngine {
     readonly proposalId: string;
     readonly reason?: string;
     readonly actorId: string;
+    readonly actorKind?: ActorKind;
+    readonly attribution?: Partial<AttributionEnvelope>;
   }): DomainResult<{ readonly signalId: string; readonly downgradeLevel: number }> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId: params.actorId,
+      recordedBy: "panel:evolution",
+      delegationRef: (params.actorKind ?? "human") === "human" ? "human_gate:owner_panel" : null,
+      override: params.attribution,
+    });
     try {
       const res = this.storage.snoozeProposal(params);
       if (!res.ok) return errResult(res.code, res.message);
+      // v2.9: snoozing is a human decision too — leave a four-cell `evolution.snooze` audit row.
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "evolution.snooze",
+        targetKind: "admission",
+        targetId: params.proposalId,
+        decision: "allow",
+        reason: typeof params.reason === "string" && params.reason.trim().length > 0 ? params.reason.trim() : "snoozed",
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
       return okResult(
         { signalId: res.signalId, downgradeLevel: res.downgradeLevel },
         [{ kind: "refresh_panel", scope: "evolution" }],
@@ -5548,6 +5612,21 @@ export class SuperfishEngine {
             targetId: params.proposalId,
             decision: "allow",
             reason: `ai_delegated:${reason}`,
+            traceId,
+            eventId: evt.eventId,
+            onBehalfOf: attr.onBehalfOf,
+            recordedBy: attr.recordedBy,
+            delegationRef: attr.delegationRef,
+          });
+          // v2.9: AI-delegated adoption also leaves a four-cell `memory.written` allow audit.
+          this.storage.appendAudit({
+            actorKind: attr.actorKind,
+            actorId: attr.actorId,
+            action: "memory.written",
+            targetKind: "memory",
+            targetId: res.publishedEntryId,
+            decision: "allow",
+            reason: `scope=${proposal.scopeId} kind=${proposal.kind} via=ai_delegated:${params.authorizationId}${res.wasEdited ? " edited" : ""}`,
             traceId,
             eventId: evt.eventId,
             onBehalfOf: attr.onBehalfOf,

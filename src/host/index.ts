@@ -250,6 +250,7 @@ export { DirLock, DirLockError } from "../storage/dir-lock.ts";
 export { verifyEventChain, computeEventHash, canonicalJson, GENESIS_HASH } from "../domain/events-hashchain.ts";
 export { contentHash, bodyHash, normalizeText, verifyHashCaliber } from "../domain/hashing.ts";
 export { parseSafeSubpath, createPanelRequestHandler, isVerifiedHumanOwner } from "./panel-routes.ts";
+export { panelAttribution } from "./route-helpers.ts";
 export { listToolsSafe, hasToolSafe } from "./tool-presence.ts";
 export {
   DEFAULT_CORPUS_TIERING_CONFIG,

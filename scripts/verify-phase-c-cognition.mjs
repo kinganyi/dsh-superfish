@@ -2054,7 +2054,7 @@ await test("T10. Blind review adversarial probes: R1 readonly-POST side-effect l
     }
   }
 
-  // ── 10g. Blind Review R2 YELLOW 1: `superfish_remember` blocks phantom `role` scope & allows real functionId for bound BOT ──
+  // ── 10g. v2.9: `superfish_remember` blocks phantom `role` scope & turns a real functionId role write into a mem_admissions proposal ──
   {
     const dir = makeTempDir("t10-r2-remember-role-scope");
     const host = createMockHost();
@@ -2143,7 +2143,8 @@ await test("T10. Blind review adversarial probes: R1 readonly-POST side-effect l
         assert.equal(boundSessionPrefix.error, "MEMORY_SCOPE_UNRESOLVED");
         assert.equal(countEntries() - before, 0, "Bound session:-prefixed role write MUST insert 0 rows");
 
-        // 5. Bound BOT + real registered functionId -> succeeds & writes exactly 1 row
+        // 5. Bound BOT + real registered functionId -> succeeds as a pending admission proposal
+        // (v2.9 shared-domain boundary: role writes never land in active mem_entries directly).
         const boundRealOk = await rememberTool.execute(
           {
             scopeKind: "role",
@@ -2154,10 +2155,19 @@ await test("T10. Blind review adversarial probes: R1 readonly-POST side-effect l
           },
           boundExec,
         );
-        assert.equal(boundRealOk.ok, true, `Expected valid role write to succeed, got ${JSON.stringify(boundRealOk)}`);
+        assert.equal(boundRealOk.ok, true, `Expected valid role proposal to succeed, got ${JSON.stringify(boundRealOk)}`);
+        assert.equal(boundRealOk.status, "proposed", "role remember must return status='proposed' (待拍板准入)");
+        assert.ok(typeof boundRealOk.proposalId === "string" && boundRealOk.proposalId.startsWith("adm"), "role remember must return a mem_admissions proposalId");
         assert.equal(boundRealOk.scopeKind, "role");
         assert.equal(boundRealOk.scopeId, realFn.functionId);
-        assert.equal(countEntries() - before, 1, "Valid role write MUST insert exactly 1 row");
+        assert.equal(countEntries() - before, 0, "Valid role remember MUST NOT insert active mem_entries rows before human adoption");
+        const proposalRow = memRo
+          .prepare("SELECT proposal_id, scope_id, proposed_by, status FROM mem_admissions WHERE proposal_id = ?")
+          .get(boundRealOk.proposalId);
+        assert.ok(proposalRow, "role remember must create a mem_admissions proposal row");
+        assert.equal(proposalRow.scope_id, realFn.functionId);
+        assert.equal(proposalRow.proposed_by, `bot:${botA.botId}`);
+        assert.equal(proposalRow.status, "proposed");
       } finally {
         memRo.close();
       }

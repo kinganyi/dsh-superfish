@@ -88,6 +88,7 @@ export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<bo
       rawDecay === "permanent" || rawDecay === "slow" || rawDecay === "fast"
         ? rawDecay
         : undefined;
+    const attr = rctx.panelAttribution(isOwner, actor, "human_gate:memory.write");
     await rctx.respondDomain(
       deps.engine.writeMemory({
         scopeKind,
@@ -102,6 +103,11 @@ export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<bo
         createdByKind: isOwner ? "human" : "worker",
         createdById: actor,
         origin: isOwner ? "human" : "import",
+        attribution: {
+          onBehalfOf: attr.attribution?.onBehalfOf ?? null,
+          recordedBy: attr.attribution?.recordedBy ?? "panel:http",
+          delegationRef: attr.attribution?.delegationRef ?? null,
+        },
       }),
       201,
     );

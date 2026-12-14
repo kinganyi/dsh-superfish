@@ -74,12 +74,12 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
     const b = parsedBody.body;
     const proposalId = seg[2]!;
     const actor = rctx.actorFromBody(b, isOwner);
-    const attr = rctx.panelAttribution(isOwner, actor);
     if (seg[3] === "preflight") {
       await rctx.respondDomain(deps.engine.preflightEvolutionProposal(proposalId));
       return true;
     }
     if (seg[3] === "adopt") {
+      const attr = rctx.panelAttribution(isOwner, actor, "human_gate:evolution.adopt");
       await rctx.respondDomain(
         deps.engine.adoptEvolutionProposal({
           proposalId,
@@ -97,6 +97,7 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
       return true;
     }
     if (seg[3] === "reject") {
+      const attr = rctx.panelAttribution(isOwner, actor, "human_gate:evolution.reject");
       await rctx.respondDomain(
         deps.engine.rejectEvolutionProposal({
           proposalId,
@@ -109,16 +110,20 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
       return true;
     }
     if (seg[3] === "snooze") {
+      const attr = rctx.panelAttribution(isOwner, actor, "human_gate:evolution.snooze");
       await rctx.respondDomain(
         deps.engine.snoozeEvolutionProposal({
           proposalId,
           reason: typeof b.reason === "string" ? b.reason : undefined,
+          actorKind: attr.actorKind,
           actorId: actor,
+          attribution: attr.attribution,
         }),
       );
       return true;
     }
     if (seg[3] === "delegate-ai") {
+      const attr = rctx.panelAttribution(isOwner, actor, "human_gate:evolution.ai_delegate");
       await rctx.respondDomain(
         deps.engine.delegateEvolutionProposalToAi({
           proposalId,

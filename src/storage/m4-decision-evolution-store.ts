@@ -31,6 +31,15 @@ import {
   type ReplayCaseInput,
   type VaultCategoryVocabularyItem,
 } from "../domain/decision-evolution.ts";
+import {
+  aggregateGateStatus,
+  DEFAULT_SCOPE_QUOTA,
+  evaluateSizeGate,
+  evaluateStructureGate,
+  type GateResult,
+  type GatesResult,
+} from "../domain/admission-gates.ts";
+import { DETERMINISTIC_REPLAY_METHOD, matchCaseContract } from "../domain/function-admission.ts";
 import { contentHash } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
@@ -461,6 +470,81 @@ export class M4DecisionEvolutionStore {
     });
     let nextReadyState: "ready" | "brewing" = preflight.passed ? "ready" : "brewing";
 
+    // v2.9 §2.5 — server-computed four-gate snapshot (`gates_json`). This does not replace the
+    // existing ready policy except that structure/size hard failures always block readiness.
+    const structureGate = evaluateStructureGate({ kind: String(row.kind), title, body });
+    const sizeGate = evaluateSizeGate({
+      kind: String(row.kind),
+      body,
+      usedInScope: existingEntries.length,
+      scopeQuota: DEFAULT_SCOPE_QUOTA,
+    });
+    const replayMatch = matchCaseContract({
+      title,
+      body,
+      cases: cases.map((c) => ({
+        caseId: c.caseId,
+        kind: c.kind,
+        title: c.title,
+        expectedBehavior: c.expectedBehavior,
+        avoidBehavior: c.avoidBehavior,
+      })),
+    });
+    let replayGate: GateResult;
+    if (replayMatch.total === 0) {
+      replayGate = {
+        status: "not_run",
+        detail: "无 active 验收案例（记忆预检冷启动，不计通过）",
+        method: DETERMINISTIC_REPLAY_METHOD,
+      };
+    } else if (replayMatch.failed > 0) {
+      replayGate = {
+        status: "fail",
+        detail: `未通过反例契约：${replayMatch.failedTitles.join("、")}`,
+        method: DETERMINISTIC_REPLAY_METHOD,
+      };
+    } else if (replayMatch.unverified > 0) {
+      replayGate = {
+        status: "not_run",
+        detail: `确定性文本契约预检：命中 ${replayMatch.passed}/${replayMatch.total}，${replayMatch.unverified} 条正向未验证`,
+        method: DETERMINISTIC_REPLAY_METHOD,
+      };
+    } else {
+      replayGate = {
+        status: "pass",
+        detail: `确定性文本契约预检：${replayMatch.passed}/${replayMatch.total} 条命中`,
+        command: "memory_preflight_text_contract",
+        exit_code: 0,
+        method: DETERMINISTIC_REPLAY_METHOD,
+      };
+    }
+    const noRegressionGate: GateResult = {
+      status: "not_run",
+      detail: "记忆准入不适用函数执行基线",
+    };
+    const gates: GatesResult = {
+      structure: structureGate,
+      size: sizeGate,
+      replay: replayGate,
+      no_regression: noRegressionGate,
+      overall: aggregateGateStatus([structureGate, sizeGate, replayGate, noRegressionGate]),
+    };
+    const hardGateReasons: string[] = [];
+    if (structureGate.status === "fail") {
+      hardGateReasons.push(structureGate.detail ?? "记忆结构检查未通过");
+    }
+    if (sizeGate.status === "fail") {
+      hardGateReasons.push(sizeGate.detail ?? "记忆体量检查未通过");
+    }
+    if (hardGateReasons.length > 0) {
+      preflight = {
+        ...preflight,
+        passed: false,
+        blockingReason: hardGateReasons.join("；"),
+      };
+      nextReadyState = "brewing";
+    }
+
     // Soft Rate-Limiting: prevent rubber-stamp approval fatigue (`<= maxReadyPerScope` ready per scope)
     if (preflight.passed) {
       const maxReady = this.getMaxReadyPerScope();
@@ -498,7 +582,7 @@ export class M4DecisionEvolutionStore {
     this.memoryDb
       .prepare(
         `UPDATE mem_admissions
-         SET ready_state = ?, preflight_json = ?, story_card_json = ?, cold_start_flag = ?
+         SET ready_state = ?, preflight_json = ?, story_card_json = ?, cold_start_flag = ?, gates_json = ?
          WHERE proposal_id = ?`,
       )
       .run(
@@ -506,6 +590,7 @@ export class M4DecisionEvolutionStore {
         JSON.stringify(preflight),
         JSON.stringify(storyCard),
         preflight.coldStart ? 1 : 0,
+        JSON.stringify(gates),
         proposalId,
       );
 

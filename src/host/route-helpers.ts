@@ -360,9 +360,13 @@ export function actorFromBody(body: Record<string, unknown>, isOwner: boolean): 
 export function panelAttribution(
   isOwner: boolean,
   actorId: string,
-  delegationRef: string | null = null,
+  delegationRef?: string | null,
 ): CallAttributionOptions {
   const actorKind: ActorKind = isOwner ? "human" : "panel";
+  const resolvedDelegationRef =
+    typeof delegationRef === "string" && delegationRef.trim().length > 0
+      ? delegationRef
+      : (isOwner ? "human_gate:owner_panel" : null);
   return {
     actorKind,
     humanApprovalVerified: isOwner,
@@ -371,7 +375,7 @@ export function panelAttribution(
       actorId,
       onBehalfOf: isOwner ? "human:owner" : null,
       recordedBy: "panel:http",
-      delegationRef,
+      delegationRef: resolvedDelegationRef,
     },
   };
 }

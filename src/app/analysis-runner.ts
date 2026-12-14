@@ -119,6 +119,7 @@ const MEMORY_CONSOLIDATE_SYSTEM_PROMPT =
   "1) proposals：记忆合并、精炼或修订提案（若取代旧条目，务必填写 supersedesEntryId；可附 tags 与 sourceRefs；若与已有记忆重复则跳过或标 verdict='duplicate'）；" +
   "2) functionProposals：四类职能演化提案：improve（改进已有职能）、deprecate（建议废弃过时职能）、merge（合并多个职能，强制标注 mergeStrategy='deep_copy' 与非空 mergeSourceIds）、create（沉淀新职能草案）。" +
   "每条 functionProposal 必须填写非空 prediction 对象（预期收益与观测指标），且仅进入 proposed 待审态，绝不自动发布。" +
+  "输出必须为严格精简 JSON：proposals 最多 8 条，每条 body ≤ 600 字；functionProposals 最多 3 条，每条 body ≤ 800 字；避免冗长解释，超出上限时优先保留最高价值提案。" +
   "必须仅输出严格 JSON（不要输出解释文字）：" +
   '{"proposals":[{"scopeId":"通用经验","kind":"rule"|"lesson"|"procedure"|"preference","title":"标题","body":"正文","tags":["标签"],"supersedesEntryId":"mem_xxx","sourceRefs":["mem_xxx"]}],"functionProposals":[{"proposalKind":"improve"|"deprecate"|"merge"|"create","functionId":"func_xxx","slug":"optional-slug","name":"职能名","body":"修订正文","covers":["职责"],"doesNotCover":["排除边界"],"steps":[{"title":"步骤","instruction":"说明","acceptance":"验收标准","evidenceRequired":true}],"whyChange":"为何变更","rootCause":"根因","prediction":{"expectedImpact":"预期收益","metrics":["指标"]},"mergeStrategy":"deep_copy","mergeSourceIds":["func_src"],"memEntryIds":["mem_xxx"]}]}';
 
@@ -962,7 +963,7 @@ const MEMORY_CONSOLIDATE_HANDLER: AnalysisGroupHandler<MemoryConsolidateContext,
         `请整理以下 ${memPayload.length} 条活跃记忆，产出待审的记忆整合提案（proposals，可带 supersedesEntryId/tags）`
         + `与职能打磨提案（functionProposals：improve/deprecate/merge[mergeStrategy='deep_copy']/create，必填非空 prediction）：`
         + `${fnBlock}${memBlock}\n\n【本批待整理记忆】\n${JSON.stringify(memPayload, null, 2)}`,
-      maxTokens: 4096,
+      maxTokens: 8192,
     };
   },
   commitChunk({ engine, batchId, chunk, parsedObj, processedCount, totalItems, currentLabel, modelUsed, context }) {
