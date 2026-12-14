@@ -1,6 +1,6 @@
 {
   "name": "dsh-superfish",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "type": "module",
   "description": "SuperFish v2.6 unified DSH 0.3.0-alpha.1 plugin: Human + AI Second Brain, Cognitive Knowledge Graph, Project Role Governance, Live Steering Console, BOT × Function Ontology & Self-Evolution Engine",
   "main": "./lib/index.js",

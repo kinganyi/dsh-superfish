@@ -593,6 +593,116 @@ export class M3MemoryVaultStore {
     return r ? this.mapMemoryRow(r) : null;
   }
 
+  /**
+   * v2.7 C2 (#5) — permanent forgetting of a project/shared-scope memory.
+   *
+   * This is the storage half of the human-gated `memory.forget` path; the engine layer MUST have
+   * already passed both `evaluatePolicy("memory.forget")` and the verified human-owner check before
+   * calling in. Everything that could resurrect or leak the content is removed in ONE transaction:
+   *   - `mem_entries.status = 'forgotten'` (the CHECK enum in `memory/0001` explicitly allows it)
+   *   - `mem_fts` / `mem_chunk_fts` rows deleted, so full-text search can never re-surface it
+   *   - graph edges dropped (a stale edge would leak the title through the knowledge graph)
+   *   - an immutable `mem_tombstones` row written, so the same content cannot be silently re-written
+   * The control-DB mirror row is then marked `deleted` best-effort (separate database, no cross-DB
+   * transaction exists in `node:sqlite`).
+   */
+  forgetMemory(params: {
+    readonly entryId: string;
+    readonly reason: string;
+    readonly actorId: string;
+  }):
+    | {
+        readonly ok: true;
+        readonly entry: MemoryEntryView;
+        readonly tombstoneEntryId: string;
+        readonly forgottenAt: string;
+        readonly ftsRowsDeleted: number;
+        readonly linksRemoved: number;
+        readonly contentHash: string;
+      }
+    | { readonly ok: false; readonly code: string; readonly message: string } {
+    const entryId = typeof params.entryId === "string" ? params.entryId.trim() : "";
+    if (!entryId) {
+      return { ok: false, code: "INVALID_MEMORY_ID", message: "记忆 entryId 不能为空" };
+    }
+    const reason = typeof params.reason === "string" ? params.reason.trim() : "";
+    if (!reason) {
+      return { ok: false, code: "INVALID_FORGET_REASON", message: "永久遗忘必须写明原因（写入不可变审计）" };
+    }
+    const row = this.memoryDb.prepare("SELECT * FROM mem_entries WHERE entry_id = ?").get(entryId);
+    if (!row) {
+      return { ok: false, code: "MEMORY_NOT_FOUND", message: `未找到记忆：${entryId}` };
+    }
+    const currentStatus = String(row.status);
+    if (currentStatus === "forgotten") {
+      return { ok: false, code: "MEMORY_ALREADY_FORGOTTEN", message: `记忆 ${entryId} 已被永久遗忘，无需重复操作` };
+    }
+    if (currentStatus !== "active") {
+      return {
+        ok: false,
+        code: "MEMORY_NOT_ACTIVE",
+        message: `只有 active 记忆可以永久遗忘（当前 status=${currentStatus}）`,
+      };
+    }
+
+    const now = nowIso();
+    const forgotten = inImmediateTx(this.memoryDb, () => {
+      this.memoryDb
+        .prepare("UPDATE mem_entries SET status = 'forgotten', ai_visible = 0, updated_at = ? WHERE entry_id = ? AND status = 'active'")
+        .run(now, entryId);
+      const ftsMain = this.memoryDb.prepare("DELETE FROM mem_fts WHERE entry_id = ?").run(entryId);
+      const ftsChunk = this.memoryDb.prepare("DELETE FROM mem_chunk_fts WHERE entry_id = ?").run(entryId);
+      const links = this.memoryDb
+        .prepare("DELETE FROM mem_links WHERE from_entry_id = ? OR to_entry_id = ?")
+        .run(entryId, entryId);
+      // Immutable tombstone: also blocks a byte-identical re-write from resurrecting the content.
+      this.memoryDb
+        .prepare(
+          `INSERT INTO mem_tombstones
+           (entry_id, content_hash, scope_kind, scope_id, forgotten_at, reason, approved_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(entry_id) DO UPDATE SET
+             content_hash = excluded.content_hash,
+             scope_kind = excluded.scope_kind,
+             scope_id = excluded.scope_id,
+             forgotten_at = excluded.forgotten_at,
+             reason = excluded.reason,
+             approved_by = excluded.approved_by`,
+        )
+        .run(
+          entryId,
+          String(row.content_hash),
+          String(row.scope_kind),
+          String(row.scope_id),
+          now,
+          reason,
+          params.actorId,
+        );
+      return {
+        ftsRowsDeleted: Number(ftsMain.changes ?? 0) + Number(ftsChunk.changes ?? 0),
+        linksRemoved: Number(links.changes ?? 0),
+      };
+    });
+
+    try {
+      this.controlDb
+        .prepare("UPDATE sf_memory_refs SET status = 'deleted' WHERE memory_id = ?")
+        .run(entryId);
+    } catch {
+      // Mirror only; never fail a completed forgetting when the control mirror is unavailable.
+    }
+
+    return {
+      ok: true,
+      entry: this.getMemoryDetail(entryId)!,
+      tombstoneEntryId: entryId,
+      forgottenAt: now,
+      ftsRowsDeleted: forgotten.ftsRowsDeleted,
+      linksRemoved: forgotten.linksRemoved,
+      contentHash: String(row.content_hash),
+    };
+  }
+
   listMemories(filter?: {
     readonly scopeKind?: string;
     readonly kind?: string;
@@ -3568,6 +3678,36 @@ export class M3MemoryVaultStore {
       return Math.max(0.25, 1 - Number(st.consecutive_dismissals ?? 0) * 0.2);
     };
 
+    /**
+     * v2.7 B2 — the DecisionHub bumps `bumpAttentionDecay("scope:" + scopeId)` whenever the owner
+     * rejects or repeatedly snoozes a proposal in that scope, while Push used to read only its own
+     * private topic keys (`write_scope_overlap` / `function_circuit_break` / `mem:<id>`). The
+     * downgrade was therefore written but never read: a silenced scope kept pushing at full volume.
+     * Both sides now share `scope:<scopeId>`; the effective factor is the MINIMUM of the local topic
+     * key and the scope key, and the reason names the scope that caused the down-weighting.
+     */
+    const combineDecay = (
+      localTopicKey: string,
+      scopeId?: string | null,
+    ): { readonly factor: number; readonly decayReason?: string } => {
+      const localFactor = decayFactorFor(localTopicKey);
+      const cleanScope = typeof scopeId === "string" ? scopeId.trim() : "";
+      if (!cleanScope) return { factor: localFactor };
+      const scopeTopicKey = `scope:${cleanScope}`;
+      const scopeFactor = decayFactorFor(scopeTopicKey);
+      const factor = Math.min(localFactor, scopeFactor);
+      return scopeFactor < localFactor
+        ? { factor, decayReason: `scope_decay:${scopeTopicKey}` }
+        : { factor };
+    };
+
+    const memoryScopeId = (entryId: string): string | null => {
+      const row = this.memoryDb
+        .prepare("SELECT scope_id FROM mem_entries WHERE entry_id = ? LIMIT 1")
+        .get(entryId);
+      return row ? String(row.scope_id) : null;
+    };
+
     // Category 1: Write-scope overlap warning on board
     const presRows = this.controlDb
       .prepare(
@@ -3608,21 +3748,24 @@ export class M3MemoryVaultStore {
 
     // Category 2: Circuit-broken functions
     const brokenFns = this.controlDb
-      .prepare("SELECT function_id, name, blocked_reason FROM sf_functions WHERE status = 'blocked' LIMIT 3")
+      .prepare("SELECT function_id, name, slug, blocked_reason FROM sf_functions WHERE status = 'blocked' LIMIT 3")
       .all();
     for (const f of brokenFns) {
       const dk = `fn_blocked:${String(f.function_id)}`;
-      const factor = decayFactorFor("function_circuit_break");
-      if (factor > 0 && !isDeduped24h(dk)) {
+      // Function circuits and scope-level proposal decay share the function's slug as the scope id
+      // (`findLinkedFunction` resolves admission scopes through `slug` / `origin_role_key`).
+      const decay = combineDecay("function_circuit_break", strOrNull(f.slug));
+      if (decay.factor > 0 && !isDeduped24h(dk)) {
         raw.push({
           pushId: nextId("push"),
           dedupKey: dk,
           category: "function_circuit_break",
           title: `职能「${String(f.name)}」已触发自动熔断`,
           body: String(f.blocked_reason ?? "连续失败达到阈值，已自动从 DSH Skills 下架"),
-          score: 88 * factor,
+          score: 88 * decay.factor,
           provenanceKind: "function",
           provenanceId: String(f.function_id),
+          ...(decay.decayReason ? { decayReason: decay.decayReason } : {}),
         });
       }
     }
@@ -3639,17 +3782,18 @@ export class M3MemoryVaultStore {
         for (const h of search.data.hits) {
           if (h.source !== "memory") continue;
           const dk = `mem:${h.id}:${params.sessionUid ?? "global"}`;
-          const factor = decayFactorFor(`mem:${h.id}`);
-          if (factor > 0 && !isDeduped24h(dk)) {
+          const decay = combineDecay(`mem:${h.id}`, memoryScopeId(h.id));
+          if (decay.factor > 0 && !isDeduped24h(dk)) {
             raw.push({
               pushId: nextId("push"),
               dedupKey: dk,
               category: "relevant_memory",
               title: `相关经验：${h.title}`,
               body: h.snippet,
-              score: 70 * factor,
+              score: 70 * decay.factor,
               provenanceKind: "memory",
               provenanceId: h.id,
+              ...(decay.decayReason ? { decayReason: decay.decayReason } : {}),
             });
           }
         }

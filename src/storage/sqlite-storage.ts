@@ -832,6 +832,8 @@ export class SqliteStorage implements StoragePort {
   listMemories(filter?: Parameters<M3MemoryVaultStore["listMemories"]>[0]) { return this.m3.listMemories(filter); }
   listBotSharedMemories(botId: string, limit?: number) { return this.m3.listBotSharedMemories(botId, limit); }
   setMemoryAiVisible(entryId: string, aiVisible: boolean) { return this.m3.setMemoryAiVisible(entryId, aiVisible); }
+  /** v2.7 C2 (#5): permanent forgetting (engine enforces the human gate + `memory.forget` policy). */
+  forgetMemory(params: Parameters<M3MemoryVaultStore["forgetMemory"]>[0]) { return this.m3.forgetMemory(params); }
   searchFederated(params: Parameters<M3MemoryVaultStore["searchFederated"]>[0]) { return this.m3.searchFederated(params); }
   resolveProvenance2Hop(kind: Parameters<M3MemoryVaultStore["resolveProvenance2Hop"]>[0], id: string) { return this.m3.resolveProvenance2Hop(kind, id); }
   listVaultDocs(filter?: Parameters<M3MemoryVaultStore["listVaultDocs"]>[0]) { return this.m3.listVaultDocs(filter); }
@@ -851,6 +853,9 @@ export class SqliteStorage implements StoragePort {
 
   // ── M4 delegates ──────────────────────────────────────────────────────────
   createProposal(input: Parameters<M4DecisionEvolutionStore["createProposal"]>[0]) { return this.m4.createProposal(input); }
+  listReadyProposalsByProposer(proposedBy: string, limit?: number) {
+    return this.m4.listReadyProposalsByProposer(proposedBy, limit);
+  }
   runPreflightForProposal(proposalId: string) { return this.m4.runPreflightForProposal(proposalId); }
   getProposal(proposalId: string) { return this.m4.getProposal(proposalId); }
   getEvolutionInbox() { return this.m4.getEvolutionInbox(); }
@@ -865,6 +870,14 @@ export class SqliteStorage implements StoragePort {
   }
   completeAiTask(taskId: string, actualUnits: number, result: Record<string, unknown>) { return this.m4.completeAiTask(taskId, actualUnits, result); }
   parkAiTask(taskId: string, reasonCode: string, detail: Record<string, unknown>) { return this.m4.parkAiTask(taskId, reasonCode, detail); }
+  resolveParkedAiTask(
+    taskId: string,
+    action: Parameters<M4DecisionEvolutionStore["resolveParkedAiTask"]>[1],
+    resolvedBy: string,
+    note?: string,
+  ) {
+    return this.m4.resolveParkedAiTask(taskId, action, resolvedBy, note);
+  }
   // v2.7 C6: `recordUnmountFeedbackSignal` delegation removed together with the m4 implementation.
   listPendingHighRiskApprovals() { return this.m4.listPendingHighRiskApprovals(); }
   decideHighRiskApproval(params: Parameters<M4DecisionEvolutionStore["decideHighRiskApproval"]>[0]) { return this.m4.decideHighRiskApproval(params); }
@@ -939,6 +952,17 @@ export class SqliteStorage implements StoragePort {
   }
   approveOutboundRequest(approvalId: string, actorId: string) { return this.m5.approveOutboundRequest(approvalId, actorId); }
   isOutboundApprovalVerified(approvalId: string, executorId: string) { return this.m5.isOutboundApprovalVerified(approvalId, executorId); }
+  // v2.7 C2 (#7) — destructive system intents (human-gated at the engine layer).
+  createDestructiveIntent(input: Parameters<M5ExecutorsPolicyStore["createDestructiveIntent"]>[0]) {
+    return this.m5.createDestructiveIntent(input);
+  }
+  decideDestructiveIntent(params: Parameters<M5ExecutorsPolicyStore["decideDestructiveIntent"]>[0]) {
+    return this.m5.decideDestructiveIntent(params);
+  }
+  listDestructiveIntents(filter?: Parameters<M5ExecutorsPolicyStore["listDestructiveIntents"]>[0]) {
+    return this.m5.listDestructiveIntents(filter);
+  }
+  getDestructiveIntent(intentId: string) { return this.m5.getDestructiveIntent(intentId); }
   listBudgets() { return this.m5.listBudgets(); }
   setBudgetLimit(scope: string, limitUnits: number) { return this.m5.setBudgetLimit(scope, limitUnits); }
   listDeciders() { return this.m5.listDeciders(); }

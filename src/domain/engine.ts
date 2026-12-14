@@ -151,6 +151,7 @@ import {
   type AuditRowView,
   type BackupManifestView,
   type DeciderView,
+  type DestructiveIntentView,
   type ExecutorProbeStatus,
   type ExecutorView,
   type PolicyView,
@@ -198,6 +199,15 @@ export interface CallAttributionOptions {
   readonly attribution?: Partial<AttributionEnvelope>;
 }
 
+/**
+ * v2.7 C2 (#4) — `setFunctionStatus` options. `unblockRevisionId` is only meaningful when the
+ * Function is currently `blocked` and the caller wants to lift the circuit breaker: the referenced
+ * revision must exist AND carry a higher revision number than the live one (see the human gate).
+ */
+export interface SetFunctionStatusOptions extends CallAttributionOptions {
+  readonly unblockRevisionId?: string | null;
+}
+
 const NON_HUMAN_ACTOR_ID_RE = /^(?:bot_|worker:|tool:|system$|plugin:|runtime:)/i;
 const MAX_ACTIVE_FILES = 100;
 
@@ -236,6 +246,14 @@ function resolveAttributionEnvelope(defaults: {
 
 export class SuperfishEngine {
   private readonly storage: StoragePort;
+
+  /**
+   * v2.7 B1 — proposal ids already announced to the human (ready card or attention fallback).
+   * The analysis runner reports proposals in several `updateAnalysisBatchProgress` ticks, so the
+   * ready scan must be idempotent inside one host lifetime; the set is best-effort (bounded, cleared
+   * if it ever grows unreasonably) and never affects persisted truth.
+   */
+  private readonly announcedReadyProposals = new Set<string>();
 
   // ── v2.6 strongly-consistent read caches (generation-keyed, bounded) ─────────────────────
   // Every key embeds the physical write generation(s) the value depends on; a committed write
@@ -3294,7 +3312,7 @@ export class SuperfishEngine {
     status: FunctionStatus,
     actorId: string,
     reason?: string,
-    options?: CallAttributionOptions,
+    options?: SetFunctionStatusOptions,
   ): DomainResult<FunctionDetailView> {
     const attr = resolveAttributionEnvelope({
       actorKind: options?.actorKind ?? "human",
@@ -3324,6 +3342,71 @@ export class SuperfishEngine {
           return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
         }
       }
+
+      // ── v2.7 C2 (#4) Human Gate #4: degradation-guard unfreeze ─────────────
+      // `recordFunctionOutcome` trips the circuit breaker after 3 consecutive failures and writes
+      // `status = 'blocked'`. Before v2.7 any write path could flip that straight back with zero
+      // evidence, so "被熔断" was purely cosmetic. Lifting the breaker now requires (a) a verified
+      // human owner and (b) a revision strictly newer than the live one — i.e. real repair evidence
+      // instead of a single click. Identity comes from `actorKind`, never from a `"human:"` prefix.
+      let unblockRevisionId: string | null = null;
+      if (status !== "blocked") {
+        const before = this.storage.getFunctionDetail(functionId);
+        if (before && before.status === "blocked") {
+          if (attr.actorKind !== "human") {
+            this.storage.appendAudit({
+              actorKind: attr.actorKind,
+              actorId: attr.actorId,
+              action: "function.unblock",
+              targetKind: "function",
+              targetId: functionId,
+              decision: "deny",
+              reason: `HUMAN_GATE_REQUIRED: 退化护栏解冻仅限人类所有者（actorKind=${attr.actorKind}）`,
+              traceId: nextId("trace"),
+              onBehalfOf: attr.onBehalfOf,
+              recordedBy: attr.recordedBy,
+              delegationRef: attr.delegationRef,
+            });
+            return errResult(
+              "HUMAN_GATE_REQUIRED",
+              `职能「${before.name}」当前处于熔断状态（blocked），解冻必须由人类所有者签字确认；非人类主体（actorKind=${attr.actorKind}）无权解除退化护栏`,
+            );
+          }
+          const liveRevision = before.currentRevisionId
+            ? (before.revisions ?? []).find((r) => r.revisionId === before.currentRevisionId)
+            : undefined;
+          const liveRevisionNo = Number(liveRevision?.revision ?? before.revision ?? 0);
+          const newerRevisions = (before.revisions ?? []).filter(
+            (r) => Number(r.revision) > liveRevisionNo,
+          );
+          const explicitId =
+            typeof options?.unblockRevisionId === "string" ? options.unblockRevisionId.trim() : "";
+          const targetRevision = explicitId
+            ? newerRevisions.find((r) => r.revisionId === explicitId)
+            : [...newerRevisions].sort((a, b) => Number(b.revision) - Number(a.revision))[0];
+          if (!targetRevision) {
+            this.storage.appendAudit({
+              actorKind: attr.actorKind,
+              actorId: attr.actorId,
+              action: "function.unblock",
+              targetKind: "function",
+              targetId: functionId,
+              decision: "deny",
+              reason: `UNBLOCK_REVISION_REQUIRED: 当前 v${liveRevisionNo} 无更高版本修订`,
+              traceId: nextId("trace"),
+              onBehalfOf: attr.onBehalfOf,
+              recordedBy: attr.recordedBy,
+              delegationRef: attr.delegationRef,
+            });
+            return errResult(
+              "UNBLOCK_REVISION_REQUIRED",
+              `职能「${before.name}」当前处于熔断状态（v${liveRevisionNo}），解冻前必须先创建一版高于 v${liveRevisionNo} 的修复修订并在解冻时绑定，不得未修复直接解冻`,
+            );
+          }
+          unblockRevisionId = targetRevision.revisionId;
+        }
+      }
+
       const updated = this.storage.runControlTx(() => {
         const fn = this.storage.setFunctionStatus(functionId, status, attr.actorId, reason);
         if (!fn) return null;
@@ -3332,7 +3415,12 @@ export class SuperfishEngine {
           type: "function.status_changed",
           actor: { kind: attr.actorKind, id: attr.actorId },
           subject: { kind: "function", id: functionId },
-          payload: { slug: fn.slug, status, reason: reason ?? "" },
+          payload: {
+            slug: fn.slug,
+            status,
+            reason: reason ?? "",
+            ...(unblockRevisionId ? { unblockRevisionId } : {}),
+          },
           refs: [{ kind: "function", id: functionId }],
           traceId,
         });
@@ -3343,7 +3431,9 @@ export class SuperfishEngine {
           targetKind: "function",
           targetId: functionId,
           decision: "allow",
-          reason: reason || "owner_status_change",
+          reason: unblockRevisionId
+            ? `${reason || "owner_status_change"} | unblock_revision=${unblockRevisionId}`
+            : reason || "owner_status_change",
           traceId,
           eventId: evt.eventId,
           onBehalfOf: attr.onBehalfOf,
@@ -4118,6 +4208,119 @@ export class SuperfishEngine {
     }
   }
 
+  /**
+   * v2.7 C2 (#5) Human Gate #5 — permanent forgetting of a project/shared-scope memory.
+   *
+   * Requires BOTH `evaluatePolicy("memory.forget")` (Layer 5/6 irreversible boundary) and a verified
+   * human owner; a BOT/worker can never erase the second brain. The storage transaction marks the
+   * entry `forgotten`, drops FTS + graph rows and writes an immutable tombstone, then this layer
+   * writes the `memory.forgotten` event and the four-cell `memory.forget` audit row.
+   */
+  forgetMemory(
+    entryId: string,
+    reason: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{
+    readonly entry: MemoryEntryView;
+    readonly tombstoneEntryId: string;
+    readonly forgottenAt: string;
+    readonly ftsRowsDeleted: number;
+    readonly linksRemoved: number;
+  }> {
+    const cleanId = typeof entryId === "string" ? entryId.trim() : "";
+    if (!cleanId) return errResult("INVALID_MEMORY_ID", "记忆 ID 不能为空");
+    const cleanReason = typeof reason === "string" ? reason.trim() : "";
+    if (!cleanReason) return errResult("INVALID_FORGET_REASON", "永久遗忘必须写明原因（不可逆操作）");
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:memory",
+      delegationRef: `memory:${cleanId}`,
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const entry = this.storage.getMemoryDetail(cleanId);
+      if (!entry) return errResult("MEMORY_NOT_FOUND", `未找到记忆：${cleanId}`);
+      const verdict = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "memory.forget",
+        scopeKind: "memory_scope",
+        scopeId: entry.scopeId,
+        humanApprovalVerified: options?.humanApprovalVerified ?? attr.actorKind === "human",
+        reason: cleanReason,
+        auditAction: "memory.forget",
+        auditTargetKind: "memory",
+        auditTargetId: cleanId,
+        attribution: attr,
+      });
+      if (!verdict.ok) return errResult("POLICY_EVAL_FAILED", verdict.message);
+      if (!verdict.data.allowed) {
+        return errResult(
+          verdict.data.requiresHumanGate ? "HUMAN_GATE_REQUIRED" : "POLICY_DENIED",
+          verdict.data.reason,
+        );
+      }
+      // Defense in depth: even if a permissive policy were granted, only a human may erase memory.
+      if (attr.actorKind !== "human") {
+        return errResult("HUMAN_GATE_REQUIRED", "永久遗忘记忆仅限人类所有者执行，BOT 只能发起破坏性意向");
+      }
+
+      const res = this.storage.forgetMemory({ entryId: cleanId, reason: cleanReason, actorId: attr.actorId });
+      if (!res.ok) return errResult(res.code, res.message);
+      const traceId = nextId("trace");
+      const eventId = this.storage.runControlTx(() => {
+        const evt = this.storage.appendEvent({
+          type: "memory.forgotten",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "memory", id: cleanId },
+          payload: {
+            reason: cleanReason,
+            scopeKind: entry.scopeKind,
+            scopeId: entry.scopeId,
+            tombstoneEntryId: res.tombstoneEntryId,
+            ftsRowsDeleted: res.ftsRowsDeleted,
+            linksRemoved: res.linksRemoved,
+          },
+          refs: [{ kind: "memory", id: cleanId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "memory.forget",
+          targetKind: "memory",
+          targetId: cleanId,
+          decision: "allow",
+          reason: `permanent_forget: ${cleanReason}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return evt.eventId;
+      });
+      // `eventId` is intentionally part of the audit trail, not of the returned payload.
+      void eventId;
+      return okResult(
+        {
+          entry: res.entry,
+          tombstoneEntryId: res.tombstoneEntryId,
+          forgottenAt: res.forgottenAt,
+          ftsRowsDeleted: res.ftsRowsDeleted,
+          linksRemoved: res.linksRemoved,
+        },
+        [{ kind: "refresh_panel", scope: "memory" }],
+      );
+    } catch (err) {
+      return errResult("MEMORY_FORGET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   searchFederated(params: {
     readonly query: string;
     readonly caller: "human" | "ai";
@@ -4473,6 +4676,48 @@ export class SuperfishEngine {
 
   // ── M4: DecisionHub (Ready-Only), HumanSignalBus & AiTaskWorker ──────────
 
+  /**
+   * v2.7 B1 — the missing "熟件呈批 truly fires" half.
+   *
+   * Before this, a proposal could reach `ready_state = "ready"` with nobody ever told: the L1 card
+   * layer only ever recorded AFTER-the-fact states (`adopted` / `rejected`), attention enqueues only
+   * happened for memory-supersede hints, and production `sf_attention` was empty while dozens of
+   * proposals sat ready. The engine now emits one declarative effect at the readiness transition and
+   * lets the host decide how to deliver it (action card when a live agent exists, attention queue
+   * otherwise). Domain layer still touches neither `ctx.agents` nor `ctx.actionCards`.
+   */
+  private proposalReadyEffect(p: DecisionProposalView | null): Effect | null {
+    if (!p || p.status !== "proposed" || p.readyState !== "ready") return null;
+    const card = p.storyCard;
+    const headline = (card?.headline ?? p.title ?? "").trim() || p.title;
+    const summary = (card?.preflightSummary ?? card?.originStory ?? "").trim();
+    return {
+      kind: "notify_proposal_ready",
+      proposalId: p.proposalId,
+      scopeId: p.scopeId,
+      headline,
+      summary,
+    };
+  }
+
+  /**
+   * v2.7 B1 — announce ready proposals that were created INSIDE the storage layer (analysis
+   * batches). The analysis runner reports proposals across several progress ticks, so this scan is
+   * idempotent within the host lifetime: once announced, a proposal is never re-announced.
+   */
+  private collectReadyProposalEffects(proposedBy: string, limit: number = 50): Effect[] {
+    const effects: Effect[] = [];
+    for (const proposal of this.storage.listReadyProposalsByProposer(proposedBy, limit)) {
+      if (this.announcedReadyProposals.has(proposal.proposalId)) continue;
+      const effect = this.proposalReadyEffect(proposal);
+      if (!effect) continue;
+      this.announcedReadyProposals.add(proposal.proposalId);
+      if (this.announcedReadyProposals.size > 5000) this.announcedReadyProposals.clear();
+      effects.push(effect);
+    }
+    return effects;
+  }
+
   proposeEvolutionItem(
     input: Parameters<StoragePort["createProposal"]>[0] & {
       readonly proposerKind?: ActorKind;
@@ -4497,7 +4742,14 @@ export class SuperfishEngine {
         refs: [{ kind: "admission", id: created.proposalId }],
         traceId: nextId("trace"),
       });
-      return okResult(created, [{ kind: "refresh_panel", scope: "evolution" }]);
+      const readyEffect = this.proposalReadyEffect(created);
+      if (readyEffect) this.announcedReadyProposals.add(created.proposalId);
+      return okResult(
+        created,
+        readyEffect
+          ? [{ kind: "refresh_panel", scope: "evolution" }, readyEffect]
+          : [{ kind: "refresh_panel", scope: "evolution" }],
+      );
     } catch (err) {
       return errResult("PROPOSAL_CREATE_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -4505,9 +4757,20 @@ export class SuperfishEngine {
 
   preflightEvolutionProposal(proposalId: string): DomainResult<DecisionProposalView> {
     try {
+      const before = this.storage.getProposal(proposalId);
       const res = this.storage.runPreflightForProposal(proposalId);
       if (!res) return errResult("PROPOSAL_NOT_FOUND", `Proposal not found: ${proposalId}`);
-      return okResult(res, [{ kind: "refresh_panel", scope: "evolution" }]);
+      const effects: Effect[] = [{ kind: "refresh_panel", scope: "evolution" }];
+      // Only the brewing -> ready transition is a real "new 熟件": re-running preflight on an
+      // already-ready proposal must not re-announce it (and would spam the 24h dedup counter).
+      if (before?.readyState !== "ready") {
+        const readyEffect = this.proposalReadyEffect(res);
+        if (readyEffect) {
+          this.announcedReadyProposals.add(res.proposalId);
+          effects.push(readyEffect);
+        }
+      }
+      return okResult(res, effects);
     } catch (err) {
       return errResult("PREFLIGHT_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -4542,6 +4805,8 @@ export class SuperfishEngine {
     readonly note?: string;
     readonly actorId: string;
     readonly actorKind?: ActorKind;
+    /** `true` only when the transport already proved this is the verified owner (panel / L1 card). */
+    readonly humanApprovalVerified?: boolean;
     readonly attribution?: Partial<AttributionEnvelope>;
   }): DomainResult<{
     readonly proposal: DecisionProposalView;
@@ -4557,6 +4822,35 @@ export class SuperfishEngine {
       recordedBy: "panel:evolution",
       override: params.attribution,
     });
+    // ── v2.7 C2 (#2) Human Gate #2: cross-session memory admission ────────────
+    // Adopting a proposal publishes it into a SHARED memory scope, which is exactly the
+    // "跨会话记忆准入" boundary from docs/01 §3.2. A BOT/worker may *propose* (`proposeEvolutionItem`)
+    // but must never sign for itself (`docs/01 拍板 5`). Identity is read from the explicit
+    // `actorKind`, never inferred from an `actorId` prefix. Legacy panel/L1 callers that only pass an
+    // explicit `actorKind: "human"` keep working; an explicitly `humanApprovalVerified: false`
+    // caller is treated as unverified and refused.
+    const admissionActorKind = attr.actorKind;
+    const admissionVerified =
+      admissionActorKind === "human" && params.humanApprovalVerified !== false;
+    if (!admissionVerified) {
+      this.storage.appendAudit({
+        actorKind: admissionActorKind,
+        actorId: attr.actorId,
+        action: "mem_admission.admit",
+        targetKind: "admission",
+        targetId: params.proposalId,
+        decision: "deny",
+        reason: `HUMAN_GATE_REQUIRED: 跨会话记忆准入仅限人类所有者签字（actorKind=${admissionActorKind}）`,
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return errResult(
+        "HUMAN_GATE_REQUIRED",
+        `跨会话记忆准入（mem_admission.admit）必须由人类所有者签字放行；${admissionActorKind} 主体只能提案，不得自行采纳发布`,
+      );
+    }
     try {
       const beforeSnapshot = this.storage.getProposal(params.proposalId);
       const res = this.storage.adoptProposal(params);
@@ -4813,6 +5107,103 @@ export class SuperfishEngine {
     }
   }
 
+  /**
+   * v2.7 B3 — resume or dismiss a `parked` AI task (`EngineForPanel` ONLY; never on `EngineForTools`).
+   *
+   * The parking path existed since v2.1 but had no way back: `AiTaskWorker` could only park, and the
+   * `resolved_by / resolved_at / resolution` columns plus `sf_ai_pending.resolution` were never
+   * written by any code path. Recovery is explicit and human-audited — requeueing a task the worker
+   * parked due to exhausted quota is a decision, not a retry loop. `requeue` immediately wakes the
+   * worker through the `schedule_ai_task` effect.
+   */
+  unparkAiTask(
+    taskId: string,
+    action: "requeue" | "dismiss",
+    actorId: string,
+    note?: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{
+    readonly taskId: string;
+    readonly status: string;
+    readonly resolution: string;
+    readonly action: "requeue" | "dismiss";
+    readonly resolvedAt: string;
+    readonly pendingClosed: number;
+    readonly eventId: string;
+  }> {
+    const cleanId = typeof taskId === "string" ? taskId.trim() : "";
+    if (!cleanId) return errResult("INVALID_TASK_ID", "AI 任务 ID 不能为空");
+    if (action !== "requeue" && action !== "dismiss") {
+      return errResult("INVALID_UNPARK_ACTION", `不支持的任务恢复动作：${String(action)}`);
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:evolution",
+      delegationRef: `ai_task:${cleanId}`,
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const res = this.storage.resolveParkedAiTask(cleanId, action, attr.actorId, note);
+      if (!res.ok) return errResult(res.code, res.message);
+      const traceId = nextId("trace");
+      const eventId = this.storage.runControlTx(() => {
+        const evt = this.storage.appendEvent({
+          type: "ai_task.unparked",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "ai_task", id: cleanId },
+          payload: {
+            action,
+            resolution: res.resolution,
+            previousParkReason: null,
+            pendingClosed: res.pendingClosed,
+            note: note ?? "",
+          },
+          refs: [{ kind: "ai_task", id: cleanId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: `ai_task.${action}`,
+          targetKind: "ai_task",
+          targetId: cleanId,
+          decision: "allow",
+          reason: `${action}: ${note?.trim() || res.resolution}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return evt.eventId;
+      });
+      const effects: Effect[] =
+        action === "requeue"
+          ? [
+              { kind: "schedule_ai_task", taskId: cleanId, taskKind: res.task.kind },
+              { kind: "refresh_panel", scope: "evolution" },
+            ]
+          : [{ kind: "refresh_panel", scope: "evolution" }];
+      return okResult(
+        {
+          taskId: cleanId,
+          status: res.task.status,
+          resolution: res.resolution,
+          action,
+          resolvedAt: res.resolvedAt,
+          pendingClosed: res.pendingClosed,
+          eventId,
+        },
+        effects,
+      );
+    } catch (err) {
+      return errResult("AI_TASK_UNPARK_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   /** Human Gate ONLY (NOT exposed on `EngineForTools`): standalone high-risk approval decision. */
   decideHighRiskApproval(params: {
     readonly approvalId: string;
@@ -4871,6 +5262,242 @@ export class SuperfishEngine {
       );
     } catch (err) {
       return errResult("APPROVAL_DECIDE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // ── v2.7 C2 (#7) Destructive System Intents ───────────────────────────────
+
+  /**
+   * Files a destructive intent. Any subject kind may *request* one; the row always starts
+   * `phase = "pending"` and a BOT can never move it further — that is `decideDestructiveIntent`'s
+   * human-only job. `evaluatePolicy("system.destructive")` is still consulted so an explicit DENY
+   * policy can veto even the request (Layer 2 overrides everything).
+   */
+  createDestructiveIntent(params: {
+    readonly subjectId: string;
+    readonly reason: string;
+    readonly requestedBy: string;
+    readonly actorKind?: ActorKind;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<DestructiveIntentView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "worker",
+      actorId: params.requestedBy,
+      recordedBy: "domain:destructive_intent",
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const verdict = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "system.destructive",
+        scopeKind: "memory_scope",
+        scopeId: params.subjectId,
+        humanApprovalVerified: false,
+        reason: params.reason,
+        auditAction: "system.destructive.request",
+        auditTargetKind: "destructive_intent",
+        auditTargetId: params.subjectId,
+        attribution: attr,
+      });
+      if (verdict.ok && !verdict.data.allowed && verdict.data.layer === "L2_explicit_deny") {
+        return errResult("POLICY_DENIED", verdict.data.reason);
+      }
+      const created = this.storage.createDestructiveIntent({
+        action: "memory.forget",
+        subjectId: params.subjectId,
+        reason: params.reason,
+        requestedBy: attr.actorId,
+      });
+      if (!created.ok) return errResult(created.code, created.message);
+      const traceId = nextId("trace");
+      this.storage.runControlTx(() => {
+        const evt = this.storage.appendEvent({
+          type: "destructive_intent.created",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "destructive_intent", id: created.intent.intentId },
+          payload: {
+            action: created.intent.action,
+            subjectKind: created.intent.subjectKind,
+            subjectId: created.intent.subjectId,
+            phase: created.intent.phase,
+          },
+          refs: [{ kind: "memory", id: created.intent.subjectId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "destructive.intent.create",
+          targetKind: "destructive_intent",
+          targetId: created.intent.intentId,
+          decision: "allow",
+          reason: `pending proposal only — BOT cannot self-approve (${params.reason || "no reason"})`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+      });
+      return okResult(created.intent, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("DESTRUCTIVE_INTENT_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Human Gate #7 — ONLY the owner may settle a destructive intent. `approve` really performs the
+   * forgetting (via the same human-gated `forgetMemory`) before the intent flips to `deleted`; if the
+   * forgetting fails the intent is closed as `failed` with the blocking error code, never as approved.
+   */
+  decideDestructiveIntent(params: {
+    readonly intentId: string;
+    readonly decision: "approve" | "reject";
+    readonly actorId: string;
+    readonly note?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<{ readonly intent: DestructiveIntentView; readonly forgot: boolean }> {
+    const cleanId = typeof params.intentId === "string" ? params.intentId.trim() : "";
+    if (!cleanId) return errResult("INTENT_NOT_FOUND", "破坏性意向 ID 不能为空");
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId: params.actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: `destructive_intent:${cleanId}`,
+      override: params.attribution,
+    });
+    try {
+      // Identity gate FIRST: a BOT must never be able to approve a destructive intent, even when a
+      // permissive policy exists. The policy layer below is the second, independent defence.
+      if (attr.actorKind !== "human") {
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "destructive.intent.decide",
+          targetKind: "destructive_intent",
+          targetId: cleanId,
+          decision: "deny",
+          reason: `HUMAN_GATE_REQUIRED: 破坏性意向只能由人类所有者裁决（actorKind=${attr.actorKind}）`,
+          traceId: nextId("trace"),
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return errResult("HUMAN_GATE_REQUIRED", "破坏性系统意向只能由人类所有者裁决，BOT 不得自批");
+      }
+      // Four-cell attribution applies to the HUMAN decision that actually executes: no signature,
+      // no destruction. (BOT callers were already refused above with HUMAN_GATE_REQUIRED.)
+      const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+      if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+      const verdict = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "system.destructive",
+        scopeKind: "memory_scope",
+        scopeId: cleanId,
+        humanApprovalVerified:
+          params.humanApprovalVerified ?? attr.actorKind === "human",
+        reason: params.note,
+        auditAction: "system.destructive",
+        auditTargetKind: "destructive_intent",
+        auditTargetId: cleanId,
+        attribution: attr,
+      });
+      if (!verdict.ok) return errResult("POLICY_EVAL_FAILED", verdict.message);
+      if (!verdict.data.allowed) {
+        return errResult(
+          verdict.data.requiresHumanGate ? "HUMAN_GATE_REQUIRED" : "POLICY_DENIED",
+          verdict.data.reason,
+        );
+      }
+      const existing = this.storage.getDestructiveIntent(cleanId);
+      if (!existing) return errResult("INTENT_NOT_FOUND", `未找到破坏性意向：${cleanId}`);
+      if (existing.phase !== "pending") {
+        return errResult("INTENT_NOT_PENDING", `意向 ${cleanId} 已结算（phase=${existing.phase}）`);
+      }
+
+      let forgot = false;
+      if (params.decision === "approve") {
+        const forget = this.forgetMemory(
+          existing.subjectId,
+          existing.reason || "破坏性意向经人类批准后执行永久遗忘",
+          attr.actorId,
+          { actorKind: "human", humanApprovalVerified: true, attribution: attr },
+        );
+        if (!forget.ok) {
+          this.storage.decideDestructiveIntent({
+            intentId: cleanId,
+            decision: "reject",
+            actorId: attr.actorId,
+            note: params.note,
+            errorCode: forget.code,
+          });
+          return errResult(forget.code, forget.message);
+        }
+        forgot = true;
+      }
+
+      const decided = this.storage.decideDestructiveIntent({
+        intentId: cleanId,
+        decision: params.decision,
+        actorId: attr.actorId,
+        note: params.note,
+      });
+      if (!decided.ok) return errResult(decided.code, decided.message);
+
+      const traceId = nextId("trace");
+      this.storage.runControlTx(() => {
+        const evt = this.storage.appendEvent({
+          type: "destructive_intent.decided",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "destructive_intent", id: cleanId },
+          payload: {
+            decision: params.decision,
+            phase: decided.intent.phase,
+            subjectId: existing.subjectId,
+            forgot,
+            note: params.note ?? "",
+          },
+          refs: [{ kind: "memory", id: existing.subjectId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "destructive.intent.decide",
+          targetKind: "destructive_intent",
+          targetId: cleanId,
+          decision: params.decision === "approve" ? "allow" : "deny",
+          reason: params.note || `destructive_intent_${params.decision}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+      });
+      return okResult(
+        { intent: decided.intent, forgot },
+        [{ kind: "refresh_panel", scope: "memory" }],
+      );
+    } catch (err) {
+      return errResult("DESTRUCTIVE_INTENT_DECIDE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listDestructiveIntents(filter?: {
+    readonly phase?: "pending" | "deleted" | "failed";
+    readonly limit?: number;
+  }): DomainResult<readonly DestructiveIntentView[]> {
+    try {
+      return okResult(this.storage.listDestructiveIntents(filter));
+    } catch (err) {
+      return errResult("DESTRUCTIVE_INTENT_LIST_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -4993,6 +5620,13 @@ export class SuperfishEngine {
         refs: [{ kind: "analysis_batch", id: res.batch.batchId }],
         traceId: nextId("trace"),
       });
+      // v2.7 B1: analysis-batch proposals are created deep inside storage, so this is the only place
+      // the engine can notice them becoming ready. Without this, the single most common production
+      // proposer (`analysis:<batchId>`) would still never deliver a ready card or attention row.
+      const effects: Effect[] = [{ kind: "refresh_panel", scope: "evolution" }];
+      if (res.proposalsCreated > 0) {
+        effects.push(...this.collectReadyProposalEffects(`analysis:${res.batch.batchId}`));
+      }
       return okResult(
         {
           batch: res.batch,
@@ -5000,7 +5634,7 @@ export class SuperfishEngine {
           triageSaved: res.triageSaved,
           proposalsCreated: res.proposalsCreated,
         },
-        [{ kind: "refresh_panel", scope: "evolution" }],
+        effects,
       );
     } catch (err) {
       return errResult("ANALYSIS_REPORT_FAILED", err instanceof Error ? err.message : String(err));
@@ -5014,7 +5648,13 @@ export class SuperfishEngine {
     try {
       const updated = this.storage.updateAnalysisBatchProgress(batchId, patch);
       if (!updated) return errResult("BATCH_NOT_FOUND", `未找到分析批次：${batchId}`);
-      return okResult(updated, [{ kind: "refresh_panel", scope: "evolution" }]);
+      const effects: Effect[] = [{ kind: "refresh_panel", scope: "evolution" }];
+      // Progress ticks are where the analysis runner actually creates proposals, so the ready
+      // announcement must ride this path too (idempotent via the announced-id set).
+      if (Array.isArray(patch.proposals) && patch.proposals.length > 0) {
+        effects.push(...this.collectReadyProposalEffects(`analysis:${batchId}`));
+      }
+      return okResult(updated, effects);
     } catch (err) {
       return errResult("ANALYSIS_PROGRESS_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -6762,6 +7402,7 @@ export type EngineForPanel = Pick<
   | "listBotSharedMemories"
   | "getMemoryDetail"
   | "setMemoryAiVisible"
+  | "forgetMemory"
   | "searchFederated"
   | "resolveProvenance2Hop"
   | "listVaultDocs"
@@ -6787,6 +7428,9 @@ export type EngineForPanel = Pick<
   | "snoozeEvolutionProposal"
   | "recordConversationCaseTag"
   | "decideHighRiskApproval"
+  | "createDestructiveIntent"
+  | "decideDestructiveIntent"
+  | "listDestructiveIntents"
   | "getVaultCategoryVocabulary"
   | "getAnalysisOverview"
   | "pullNextAnalysisBatch"
@@ -6799,6 +7443,7 @@ export type EngineForPanel = Pick<
   | "interruptRunningBatchesOnDispose"
   | "enqueueAiTask"
   | "listAiTasks"
+  | "unparkAiTask"
   | "listExecutors"
   | "getExecutor"
   | "upsertExecutor"

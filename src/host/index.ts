@@ -63,7 +63,7 @@ import {
   ExternalExecutorRunner,
   type ExecutorCaptureRecord,
 } from "./external-executor-runner.ts";
-import { installL1ActionCards } from "./l1-action-cards.ts";
+import { installL1ActionCards, installProposalReadyDispatch } from "./l1-action-cards.ts";
 import { installProjectRoleContext } from "./project-role-context.ts";
 import { installQuestionWaterfall, type QuestionRouterController } from "./question-waterfall.ts";
 import {
@@ -1093,6 +1093,14 @@ function bootRuntime(
     if (disposed) return;
     await steeringDispatcher.notifyEscalatedTicket(eff);
   });
+  // v2.7 B1 — deliver "熟件 ready" to a live L1 card, or degrade to the `sf_attention` queue.
+  // Registered independently of the optional `actionCards` mount so the attention fallback works
+  // even when that service is absent.
+  const disposeProposalReady = installProposalReadyDispatch({
+    ctx,
+    engine: panelEngine,
+    outbox,
+  });
 
   // Build single shared `panelHandler` instance (zero duplicate construction)
   const routeDeps = {
@@ -1269,6 +1277,7 @@ function bootRuntime(
     try { disposeScheduleAiTask(); } catch { /* ignore */ }
     try { disposeDispatchSteering(); } catch { /* ignore */ }
     try { disposeNotifyEscalated(); } catch { /* ignore */ }
+    try { disposeProposalReady(); } catch { /* ignore */ }
     try { steeringDispatcher.dispose(); } catch { /* ignore */ }
     try { disposeSessionQueryMount(); } catch { /* ignore */ }
     try { disposeSessionPersistenceMount(); } catch { /* ignore */ }

@@ -12,6 +12,7 @@ import type {
   BackupEntryView,
   BackupManifestView,
   DeciderView,
+  DestructiveIntentView,
   ExecutorCapabilityTier,
   ExecutorCwdPolicy,
   ExecutorKind,
@@ -22,6 +23,7 @@ import type {
   TieredBackupManifestView,
   DeciderDeleteResult,
 } from "../domain/executors-policy.ts";
+import { sha256Hex } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
 import { backupSqlite, inImmediateTx, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
 import { parseJsonSafe, sha256FileStream, strOrNull } from "./store-helpers.ts";
@@ -304,6 +306,162 @@ export class M5ExecutorsPolicyStore {
       )
       .get(approvalId, executorId);
     return Boolean(row);
+  }
+
+  // ── Destructive System Intents (`sf_destructive_intents`, v2.7 C2 #7) ────
+  //
+  // The table shipped in `control/0001` but had ZERO writers: `phase` only has
+  // ('pending' | 'deleted' | 'failed'), `settled_at` must be NULL exactly while pending, and
+  // `phase = 'failed'` requires a non-empty `error_code`. Those CHECKs drive the mapping below:
+  //   approve  -> phase 'deleted' (only after the engine really forgot the memory)
+  //   reject   -> phase 'failed'  with error_code 'OWNER_REJECTED'
+  private mapDestructiveIntent(r: Record<string, unknown>): DestructiveIntentView {
+    return {
+      intentId: String(r.intent_id),
+      action: String(r.action) as DestructiveIntentView["action"],
+      subjectKind: String(r.subject_kind) as DestructiveIntentView["subjectKind"],
+      subjectId: String(r.subject_id),
+      scopeKind: String(r.scope_kind ?? ""),
+      scopeId: String(r.scope_id ?? ""),
+      contentHash: String(r.content_hash ?? ""),
+      token: String(r.token),
+      phase: String(r.phase) as DestructiveIntentView["phase"],
+      reason: String(r.reason ?? ""),
+      requestedBy: String(r.requested_by),
+      approvedBy: String(r.approved_by ?? ""),
+      errorCode: String(r.error_code ?? ""),
+      recordedAt: String(r.recorded_at),
+      settledAt: strOrNull(r.settled_at),
+    };
+  }
+
+  getDestructiveIntent(intentId: string): DestructiveIntentView | null {
+    const cleanId = typeof intentId === "string" ? intentId.trim() : "";
+    if (!cleanId) return null;
+    const row = this.controlDb
+      .prepare("SELECT * FROM sf_destructive_intents WHERE intent_id = ? LIMIT 1")
+      .get(cleanId);
+    return row ? this.mapDestructiveIntent(row) : null;
+  }
+
+  listDestructiveIntents(filter?: {
+    readonly phase?: "pending" | "deleted" | "failed";
+    readonly limit?: number;
+  }): readonly DestructiveIntentView[] {
+    const where = filter?.phase ? "WHERE phase = ?" : "";
+    const params: unknown[] = filter?.phase ? [filter.phase] : [];
+    const limit = Math.max(1, Math.min(200, Math.floor(filter?.limit ?? 50)));
+    return this.controlDb
+      .prepare(`SELECT * FROM sf_destructive_intents ${where} ORDER BY recorded_at DESC, rowid DESC LIMIT ?`)
+      .all(...params, limit)
+      .map((r) => this.mapDestructiveIntent(r));
+  }
+
+  createDestructiveIntent(input: {
+    readonly action?: "memory.forget";
+    readonly subjectId: string;
+    readonly reason: string;
+    readonly requestedBy: string;
+  }):
+    | { readonly ok: true; readonly intent: DestructiveIntentView }
+    | { readonly ok: false; readonly code: string; readonly message: string } {
+    const subjectId = typeof input.subjectId === "string" ? input.subjectId.trim() : "";
+    if (!subjectId) {
+      return { ok: false, code: "INVALID_DESTRUCTIVE_SUBJECT", message: "破坏性意向必须指定目标记忆 ID" };
+    }
+    const requestedBy = typeof input.requestedBy === "string" ? input.requestedBy.trim() : "";
+    if (!requestedBy) {
+      return { ok: false, code: "INVALID_REQUESTER", message: "破坏性意向必须记录发起人" };
+    }
+    if (input.action !== undefined && input.action !== "memory.forget") {
+      return { ok: false, code: "UNSUPPORTED_DESTRUCTIVE_ACTION", message: `不支持的破坏性动作：${String(input.action)}` };
+    }
+    const mem = this.memoryDb
+      .prepare("SELECT entry_id, scope_kind, scope_id, content_hash, status FROM mem_entries WHERE entry_id = ? LIMIT 1")
+      .get(subjectId);
+    if (!mem) {
+      return { ok: false, code: "MEMORY_NOT_FOUND", message: `未找到目标记忆：${subjectId}` };
+    }
+    if (String(mem.status) === "forgotten") {
+      return { ok: false, code: "MEMORY_ALREADY_FORGOTTEN", message: `记忆 ${subjectId} 已被永久遗忘` };
+    }
+
+    const intentId = nextId("intent");
+    const now = nowIso();
+    const token = sha256Hex(`${intentId}|${subjectId}|${now}`).slice(0, 32);
+    this.controlDb
+      .prepare(
+        `INSERT INTO sf_destructive_intents
+         (intent_id, action, subject_kind, subject_id, scope_kind, scope_id, content_hash, token,
+          phase, reason, requested_by, approved_by, error_code, recorded_at, settled_at)
+         VALUES (?, 'memory.forget', 'memory', ?, ?, ?, ?, ?, 'pending', ?, ?, '', '', ?, NULL)`,
+      )
+      .run(
+        intentId,
+        subjectId,
+        String(mem.scope_kind ?? ""),
+        String(mem.scope_id ?? ""),
+        String(mem.content_hash ?? ""),
+        token,
+        (input.reason ?? "").trim().slice(0, 500),
+        requestedBy,
+        now,
+      );
+    return { ok: true, intent: this.getDestructiveIntent(intentId)! };
+  }
+
+  /**
+   * Settles a pending intent. `approve` assumes the engine has ALREADY completed the destructive
+   * operation in the same decision flow (it marks `deleted` only then); `reject` records `failed`
+   * with `OWNER_REJECTED`. Both refuse to touch a non-pending row.
+   */
+  decideDestructiveIntent(params: {
+    readonly intentId: string;
+    readonly decision: "approve" | "reject";
+    readonly actorId: string;
+    readonly note?: string;
+    /** Overrides the default `OWNER_REJECTED` failure code (e.g. the blocking engine error). */
+    readonly errorCode?: string;
+  }):
+    | { readonly ok: true; readonly intent: DestructiveIntentView }
+    | { readonly ok: false; readonly code: string; readonly message: string } {
+    const cleanId = typeof params.intentId === "string" ? params.intentId.trim() : "";
+    if (!cleanId) return { ok: false, code: "INTENT_NOT_FOUND", message: "意向 ID 不能为空" };
+    const existing = this.getDestructiveIntent(cleanId);
+    if (!existing) return { ok: false, code: "INTENT_NOT_FOUND", message: `未找到破坏性意向：${cleanId}` };
+    if (existing.phase !== "pending") {
+      return { ok: false, code: "INTENT_NOT_PENDING", message: `意向 ${cleanId} 已结算（phase=${existing.phase}）` };
+    }
+
+    const now = nowIso();
+    const actor = typeof params.actorId === "string" && params.actorId.trim().length > 0 ? params.actorId.trim() : "owner";
+    const note = typeof params.note === "string" ? params.note.trim() : "";
+    const reason = note ? `${existing.reason}${existing.reason ? " | " : ""}${note}` : existing.reason;
+    const errorCode =
+      typeof params.errorCode === "string" && params.errorCode.trim().length > 0
+        ? params.errorCode.trim().slice(0, 64)
+        : "OWNER_REJECTED";
+
+    const info =
+      params.decision === "approve"
+        ? this.controlDb
+            .prepare(
+              `UPDATE sf_destructive_intents
+               SET phase = 'deleted', approved_by = ?, settled_at = ?, reason = ?
+               WHERE intent_id = ? AND phase = 'pending'`,
+            )
+            .run(actor, now, reason, cleanId)
+        : this.controlDb
+            .prepare(
+              `UPDATE sf_destructive_intents
+               SET phase = 'failed', approved_by = ?, settled_at = ?, error_code = ?, reason = ?
+               WHERE intent_id = ? AND phase = 'pending'`,
+            )
+            .run(actor, now, errorCode, reason, cleanId);
+    if (Number(info.changes ?? 0) === 0) {
+      return { ok: false, code: "INTENT_NOT_PENDING", message: `意向 ${cleanId} 状态已被并发修改` };
+    }
+    return { ok: true, intent: this.getDestructiveIntent(cleanId)! };
   }
 
   // ── AI Budgets & Deciders (`sf_ai_budget`, `sf_deciders`) ─────────────────

@@ -12,7 +12,7 @@
  *     through `src/**`, so a build that silently misses a file cannot pass.
  *
  * Coverage:
- *   T1. PRAGMA tuning + the 3 pure-index migrations (control v7 / memory v6 / corpus v4),
+ *   T1. PRAGMA tuning + the 3 pure-index migrations (control v8 / memory v6 / corpus v4),
  *       `sqlite_stat1`, `cache_size` / `temp_store` and `foreign_key_check` = 0.
  *   T2. Query-plan anti-regression (`EXPLAIN QUERY PLAN`) on the six hottest reads.
  *   T3. `EngineCache` strong consistency + cross-connection `PRAGMA data_version` fallback.
@@ -175,7 +175,7 @@ const V26_CORPUS_INDEXES = [
 ];
 
 // ── T1 · PRAGMA tuning + the 3 pure-index migrations ─────────────────────────
-await test("T1. 3 pure-index migrations (control v7 / memory v6 / corpus v4) + PRAGMA tuning + sqlite_stat1", () => {
+await test("T1. 3 pure-index migrations (control v8 / memory v6 / corpus v4) + PRAGMA tuning + sqlite_stat1", () => {
   const dir = makeTempDir("t1-pragma");
   let st = null;
   try {
@@ -184,7 +184,9 @@ await test("T1. 3 pure-index migrations (control v7 / memory v6 / corpus v4) + P
     assert.equal(health.control.ok, true, `control migration health failed: ${JSON.stringify(health.control)}`);
     assert.equal(health.memory.ok, true, `memory migration health failed: ${JSON.stringify(health.memory)}`);
     assert.equal(health.corpus.ok, true, `corpus migration health failed: ${JSON.stringify(health.corpus)}`);
-    assert.equal(health.control.version, 7, `control must be exactly v7 (0007_v26_perf_indexes), got ${health.control.version}`);
+    // v2.7 final assembly: control gained `0008_v27_scorecard_governance.sql` (superfish-2's alias
+    // table), so the exact ceiling moved 7 -> 8. Memory/corpus are unchanged by that line.
+    assert.equal(health.control.version, 8, `control must be exactly v8 (0008_v27_scorecard_governance), got ${health.control.version}`);
     assert.equal(health.memory.version, 6, `memory must be exactly v6 (0006_v26_perf_indexes), got ${health.memory.version}`);
     assert.equal(health.corpus.version, 4, `corpus must be exactly v4 (0004_v26_perf_indexes), got ${health.corpus.version}`);
 

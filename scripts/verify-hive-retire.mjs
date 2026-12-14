@@ -102,6 +102,20 @@ function makeTempDir(tag) {
   return dir;
 }
 
+/**
+ * v2.7 gate hardening — `sf_audit.ts` timestamps are millisecond-precision, so `listAudits()[0]` is
+ * NOT a reliable "the row I just wrote" selector when two rows land in the same millisecond. Under
+ * full-suite CPU contention that made T5/4d flaky (`'allow' !== 'deny'`). Select newly inserted rows
+ * by auditId delta instead, which is exactly the property the assertion cares about.
+ */
+function auditIdSet(engine, limit = 200) {
+  return new Set(engine.listAudits(limit).data.map((a) => a.auditId));
+}
+
+function pickNewAudit(engine, beforeIds, predicate = () => true) {
+  return engine.listAudits(200).data.find((a) => !beforeIds.has(a.auditId) && predicate(a)) ?? null;
+}
+
 function safeRm(dir) {
   try {
     rmSync(dir, { recursive: true, force: true, maxRetries: 6, retryDelay: 60 });
@@ -810,6 +824,7 @@ await test("T4. K1 superfish_session_spawn lineage, preset whitelist, cwd guard 
 
     // 4d-1. Subagent context (origin: "subagent") -> ROOT_SESSION_REQUIRED + sf_audit(deny)
     const auditsBeforeSub = engine.listAudits(100).data.length;
+    const subAuditIds = auditIdSet(engine);
     const subRes = await spawnTool.execute(
       { prompt: "子代理企图递归拉起" },
       { origin: "subagent", agent: { id: "sub-agent-99", origin: "subagent" } },
@@ -819,10 +834,14 @@ await test("T4. K1 superfish_session_spawn lineage, preset whitelist, cwd guard 
     assert.equal(host.createCalls.length, 2);
     const auditsAfterSub = engine.listAudits(100).data;
     assert.ok(auditsAfterSub.length > auditsBeforeSub, "Subagent spawn block must write sf_audit");
-    assert.equal(auditsAfterSub[0].decision, "deny");
+    assert.ok(
+      pickNewAudit(engine, subAuditIds, (a) => a.decision === "deny"),
+      "Subagent spawn block must write a NEW sf_audit(deny) row",
+    );
 
     // 4d-2. Child session (with non-null parent_session_uid) -> ROOT_SESSION_REQUIRED + sf_audit(deny)
     const auditsBeforeChild = auditsAfterSub.length;
+    const childAuditIds = auditIdSet(engine);
     const childRes = await spawnTool.execute(
       { prompt: "已带父血缘子会话企图套娃拉起" },
       { origin: "root", agent: { id: childHostSessionId, origin: "root" } },
@@ -832,7 +851,10 @@ await test("T4. K1 superfish_session_spawn lineage, preset whitelist, cwd guard 
     assert.equal(host.createCalls.length, 2);
     const auditsAfterChild = engine.listAudits(100).data;
     assert.ok(auditsAfterChild.length > auditsBeforeChild, "Nested child spawn block must write sf_audit");
-    assert.equal(auditsAfterChild[0].decision, "deny");
+    assert.ok(
+      pickNewAudit(engine, childAuditIds, (a) => a.decision === "deny"),
+      "Nested child spawn block must write a NEW sf_audit(deny) row",
+    );
   } finally {
     handle.dispose();
     safeRm(dir);
@@ -926,6 +948,7 @@ await test("T5. K1 superfish_session_wake (AbortSignal/archived/self/subagent), 
     }).data;
     assert.equal(storedSub.host, "subagent");
     const auditsBeforeShapeA = engine.listAudits(100).data.length;
+    const shapeAAuditIds = auditIdSet(engine);
     const wakeShapeA = await wakeTool.execute(
       { sessionId: "sub-stored-shape-a", prompt: "尝试唤醒ShapeA子代理" },
       callerExec,
@@ -935,7 +958,10 @@ await test("T5. K1 superfish_session_wake (AbortSignal/archived/self/subagent), 
     assert.equal(host.promptCalls.length, 1, "Shape A subagent wake MUST trigger 0 prompt calls");
     const auditsAfterShapeA = engine.listAudits(100).data;
     assert.ok(auditsAfterShapeA.length > auditsBeforeShapeA, "Shape A block must write sf_audit");
-    assert.equal(auditsAfterShapeA[0].decision, "deny");
+    assert.ok(
+      pickNewAudit(engine, shapeAAuditIds, (a) => a.decision === "deny"),
+      "Shape A block must write a NEW sf_audit(deny) row",
+    );
 
     // 5d-3. [K1-A Adversarial Shape B] Real SessionRuntime.onSessionCreated(origin="subagent") -> stored as host="subagent" & blocked
     handle.sessionRuntime.onSessionCreated({
@@ -953,6 +979,7 @@ await test("T5. K1 superfish_session_wake (AbortSignal/archived/self/subagent), 
     handle.sessionRuntime.flushNow();
     assert.equal(engine.getSessionByHostId("dsh", "sub-real-1").data, null);
     const auditsBeforeShapeB = engine.listAudits(100).data.length;
+    const shapeBAuditIds = auditIdSet(engine);
     const wakeShapeB = await wakeTool.execute(
       { sessionId: "sub-real-1", prompt: "尝试唤醒ShapeB真实事件子代理" },
       callerExec,
@@ -962,7 +989,10 @@ await test("T5. K1 superfish_session_wake (AbortSignal/archived/self/subagent), 
     assert.equal(host.promptCalls.length, 1, "Shape B subagent wake MUST trigger 0 prompt calls");
     const auditsAfterShapeB = engine.listAudits(100).data;
     assert.ok(auditsAfterShapeB.length > auditsBeforeShapeB, "Shape B block must write sf_audit");
-    assert.equal(auditsAfterShapeB[0].decision, "deny");
+    assert.ok(
+      pickNewAudit(engine, shapeBAuditIds, (a) => a.decision === "deny"),
+      "Shape B block must write a NEW sf_audit(deny) row",
+    );
 
     // 5d-4. [K1-A Adversarial Shape C] Unregistered OR mislabeled host="dsh" target exposed as origin="subagent" by host -> blocked
     host.state.listedSessions.push({ sessionId: "sub-unreg-list-c1", origin: "subagent" });
@@ -1363,6 +1393,7 @@ await test("T7. K2 superfish_notify 6-layer policy, Layer 5 human gate, secret r
     }).data;
     const unauthExecCtx = { origin: "root", agent: { id: unauthSess.sessionId, origin: "root" } };
     const auditsBeforeReplay1 = engine.listAudits(100).data.length;
+    const replay1AuditIds = auditIdSet(engine);
     const rUnauthReplayNoApr = await notifyTool.execute(
       {
         channel: "feishu",
@@ -1380,12 +1411,16 @@ await test("T7. K2 superfish_notify 6-layer policy, Layer 5 human gate, secret r
     assert.equal(engine.getAttentionItem(rNotify.attentionId).data.status, "delivered", "Existing delivered row must remain delivered");
     const auditsAfterReplay1 = engine.listAudits(100).data;
     assert.ok(auditsAfterReplay1.length > auditsBeforeReplay1, "Unauthorized replay must write new sf_audit(deny)");
-    assert.equal(auditsAfterReplay1[0].action, "channel.send");
-    assert.equal(auditsAfterReplay1[0].decision, "deny");
-    assert.equal(auditsAfterReplay1[0].actorId, unauthBot.botId);
+    const replay1Deny = pickNewAudit(
+      engine,
+      replay1AuditIds,
+      (a) => a.action === "channel.send" && a.decision === "deny" && a.actorId === unauthBot.botId,
+    );
+    assert.ok(replay1Deny, "Unauthorized replay must write a NEW sf_audit(action=channel.send, deny)");
 
     // Even if unauthorized BOT borrows an approved humanApprovalId, missing policy MUST hit POLICY_DENIED (L3) + sf_audit(deny)
     const auditsBeforeReplay2 = auditsAfterReplay1.length;
+    const replay2AuditIds = auditIdSet(engine);
     const rUnauthReplayWithApr = await notifyTool.execute(
       {
         channel: "feishu",
@@ -1404,8 +1439,14 @@ await test("T7. K2 superfish_notify 6-layer policy, Layer 5 human gate, secret r
     assert.equal(engine.getAttentionItem(rNotify.attentionId).data.status, "delivered");
     const auditsAfterReplay2 = engine.listAudits(100).data;
     assert.ok(auditsAfterReplay2.length > auditsBeforeReplay2);
-    assert.equal(auditsAfterReplay2[0].decision, "deny");
-    assert.equal(auditsAfterReplay2[0].actorId, unauthBot.botId);
+    assert.ok(
+      pickNewAudit(
+        engine,
+        replay2AuditIds,
+        (a) => a.decision === "deny" && a.actorId === unauthBot.botId,
+      ),
+      "Borrowed approval replay must write a NEW sf_audit(deny) for the unauthorized BOT",
+    );
 
     // 7c-3. [Y1 Positive Control] Authorized BOT replaying same content with policy + approval -> ok:true, DEDUPLICATED, 0 extra fetch
     const rAuthReplay = await notifyTool.execute(

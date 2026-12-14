@@ -226,10 +226,24 @@ await test("3. sffunction@1 / SKILL.md import/export, live ctx.skills provider &
     const afterBreakList = await registeredProvider.list();
     assert.equal(afterBreakList.length, 0);
 
+    // v2.7 C2 (#4): lifting the circuit breaker now requires a revision NEWER than the live one,
+    // so an unfreeze must be bound to real repair evidence instead of one click.
+    const fixDraft = handle.engine.createFunctionRevisionDraft(
+      fnId,
+      {
+        body: "修复后的发布与验证正文：任何发布都必须先跑完双运行时校验。",
+        whyChange: "补齐双运行时校验，修复连续失败根因",
+        rootCause: "缺少双运行时校验导致连续三次失败触发熔断",
+      },
+      "owner",
+    );
+    assert.equal(fixDraft.ok, true, "C2#4: repair revision draft must be creatable");
+
     // Owner unblocks -> returns to DSH skills catalog with streak=0
     const unblockRes = await callApi(handle.panelHandler, "PATCH", `/superfish/api/functions/${fnId}/status`, {
       status: "published",
       reason: "fixed",
+      unblockRevisionId: fixDraft.data.revisionId,
     });
     assert.equal(unblockRes.statusCode, 200);
     assert.equal(unblockRes.json.data.failureStreak, 0);

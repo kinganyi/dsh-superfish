@@ -358,5 +358,108 @@ export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<bo
     return true;
   }
 
+  // v2.7 C2 (#5) — Human Gate #5: permanent forgetting of a memory (owner signature required).
+  if (
+    method === "POST"
+    && seg.length === 3
+    && seg[0] === "memories"
+    && seg[2] === "forget"
+    && SAFE_ID_RE.test(seg[1]!)
+  ) {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const actor = rctx.actorFromBody(b, isOwner);
+    const attr = rctx.panelAttribution(isOwner, actor, `memory:${seg[1]!}`);
+    await rctx.respondDomain(
+      deps.engine.forgetMemory(
+        seg[1]!,
+        String(b.reason ?? ""),
+        actor,
+        {
+          actorKind: attr.actorKind,
+          humanApprovalVerified: attr.humanApprovalVerified,
+          attribution: attr.attribution,
+        },
+      ),
+    );
+    return true;
+  }
+
+  // v2.7 C2 (#7) — destructive system intents (`sf_destructive_intents`). Owner-gated end to end:
+  // a BOT may only file a `pending` intent through the engine, never approve it.
+  if (method === "GET" && subpath === "/destructive-intents") {
+    if (!rctx.requireOwner()) return true;
+    const rawPhase = sp.get("phase") ?? "";
+    const phase =
+      rawPhase === "pending" || rawPhase === "deleted" || rawPhase === "failed"
+        ? (rawPhase as "pending" | "deleted" | "failed")
+        : undefined;
+    const rawLimit = Number(sp.get("limit") ?? 50);
+    await rctx.respondDomain(
+      deps.engine.listDestructiveIntents({
+        ...(phase ? { phase } : {}),
+        limit: Number.isFinite(rawLimit) ? rawLimit : 50,
+      }),
+    );
+    return true;
+  }
+
+  if (method === "POST" && subpath === "/destructive-intents") {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const actor = rctx.actorFromBody(b, isOwner);
+    const attr = rctx.panelAttribution(isOwner, actor);
+    await rctx.respondDomain(
+      deps.engine.createDestructiveIntent({
+        subjectId: String(b.subjectId ?? ""),
+        reason: String(b.reason ?? ""),
+        requestedBy: actor,
+        actorKind: attr.actorKind,
+        attribution: attr.attribution,
+      }),
+      201,
+    );
+    return true;
+  }
+
+  if (
+    method === "POST"
+    && seg.length === 3
+    && seg[0] === "destructive-intents"
+    && seg[2] === "decide"
+    && SAFE_ID_RE.test(seg[1]!)
+  ) {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const decision = String(b.decision ?? "");
+    if (decision !== "approve" && decision !== "reject") {
+      rctx.sendJson(400, false, null, {
+        code: "INVALID_INTENT_DECISION",
+        message: `decision 必须是 approve 或 reject（收到 ${decision || "(empty)"}）`,
+      });
+      return true;
+    }
+    const actor = rctx.actorFromBody(b, isOwner);
+    const attr = rctx.panelAttribution(isOwner, actor, `destructive_intent:${seg[1]!}`);
+    await rctx.respondDomain(
+      deps.engine.decideDestructiveIntent({
+        intentId: seg[1]!,
+        decision,
+        actorId: actor,
+        note: typeof b.note === "string" ? b.note : undefined,
+        actorKind: attr.actorKind,
+        humanApprovalVerified: attr.humanApprovalVerified,
+        attribution: attr.attribution,
+      }),
+    );
+    return true;
+  }
+
   return false;
 }

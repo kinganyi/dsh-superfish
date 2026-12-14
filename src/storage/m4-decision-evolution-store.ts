@@ -507,6 +507,29 @@ export class M4DecisionEvolutionStore {
     return row ? this.mapProposalRow(row) : null;
   }
 
+  /**
+   * v2.7 B1 — proposals that just became `ready` for one proposer.
+   *
+   * `reportAnalysisBatch` creates proposals deep inside the storage layer, so the engine has no
+   * handle on them to emit a ready effect. This narrow read lets the engine ask "which of the
+   * proposals this batch just created are actually ready?" and emit one `notify_proposal_ready`
+   * effect each, which is what makes the L1 ready card / `sf_attention` fallback fire for
+   * background analysis too (not only for direct `proposeEvolutionItem` calls).
+   */
+  listReadyProposalsByProposer(proposedBy: string, limit: number = 50): readonly DecisionProposalView[] {
+    const clean = typeof proposedBy === "string" ? proposedBy.trim() : "";
+    if (!clean) return [];
+    const capped = Math.max(1, Math.min(100, Math.floor(limit)));
+    return this.memoryDb
+      .prepare(
+        `SELECT * FROM mem_admissions
+         WHERE proposed_by = ? AND status = 'proposed' AND ready_state = 'ready'
+         ORDER BY proposed_at DESC, rowid DESC LIMIT ?`,
+      )
+      .all(clean, capped)
+      .map((r) => this.mapProposalRow(r));
+  }
+
   getEvolutionInbox(): EvolutionInboxView {
     const readyRows = this.memoryDb
       .prepare("SELECT * FROM mem_admissions WHERE status = 'proposed' AND ready_state = 'ready' ORDER BY proposed_at DESC LIMIT 60")
@@ -1177,6 +1200,20 @@ export class M4DecisionEvolutionStore {
         this.controlDb
           .prepare("UPDATE sf_ai_tasks SET status = 'parked', park_reason = 'budget_exhausted', parked_at = ?, updated_at = ? WHERE task_id = ?")
           .run(now, now, taskId);
+        // v2.7 B3: budget parking must leave the same `sf_ai_pending` diagnostic row as the worker's
+        // fail-closed parking path, otherwise the recovery executor has nothing to settle and the
+        // "why is this task parked" question is unanswerable after a restart.
+        this.controlDb
+          .prepare(
+            `INSERT INTO sf_ai_pending (pending_id, task_id, kind, reason_code, detail_json, status, created_at)
+             VALUES (?, ?, 'judge', 'budget_exhausted', ?, 'open', ?)`,
+          )
+          .run(
+            nextId("aiPending"),
+            taskId,
+            JSON.stringify({ inFlight, estimate, limitUnits }),
+            now,
+          );
         return { leased: null, parkedTaskId: taskId, reclaimedExpiredCount };
       }
 
@@ -1223,6 +1260,121 @@ export class M4DecisionEvolutionStore {
            VALUES (?, ?, 'judge', ?, ?, 'open', ?)`,
         )
         .run(nextId("aiPending"), taskId, reasonCode, JSON.stringify(detail), now);
+    });
+  }
+
+  private readAiTaskRow(taskId: string): AiTaskRowView | null {
+    const row = this.controlDb.prepare("SELECT * FROM sf_ai_tasks WHERE task_id = ?").get(taskId);
+    return row ? this.mapAiTask(row) : null;
+  }
+
+  private closeAiPendingRows(
+    taskId: string,
+    resolvedBy: string,
+    resolvedAt: string,
+    resolution: string,
+  ): number {
+    const info = this.controlDb
+      .prepare(
+        `UPDATE sf_ai_pending
+         SET status = 'resolved', resolved_at = ?, resolved_by = ?, resolution = ?
+         WHERE task_id = ? AND status = 'open'`,
+      )
+      .run(resolvedAt, resolvedBy, resolution, taskId);
+    return Number(info.changes ?? 0);
+  }
+
+  /**
+   * v2.7 B3 — the missing `parked` recovery executor.
+   *
+   * Before this, `parkAiTask` could only ever write `status = 'parked'`; nothing in the repo ever
+   * moved a parked task back to `queued`, and nothing ever wrote `resolved_by` / `resolved_at` /
+   * `resolution` even though `control/0001` shipped those columns (`resolution` CHECK enum:
+   * `'unparked' | 'retried' | 'expired'`) plus the matching `sf_ai_pending` resolution columns.
+   * Recovery is deliberately explicit (owner-driven) rather than automatic: re-running a task the
+   * worker parked for quota/timeout is a human decision, so this API never requeues by itself.
+   *
+   * `requeue` maps to the schema's `'unparked'` (the enum does NOT contain `'requeued'`) and the
+   * schema *requires* a non-empty `resolution_note` for that value, hence the default note.
+   * `dismiss` maps to `'expired'` and sets `finished_at`, as the table CHECK demands.
+   */
+  resolveParkedAiTask(
+    taskId: string,
+    action: "requeue" | "dismiss",
+    resolvedBy: string,
+    note?: string,
+  ):
+    | {
+        readonly ok: true;
+        readonly task: AiTaskRowView;
+        readonly action: "requeue" | "dismiss";
+        readonly resolution: "unparked" | "expired";
+        readonly resolvedAt: string;
+        readonly pendingClosed: number;
+      }
+    | { readonly ok: false; readonly code: string; readonly message: string } {
+    const cleanId = typeof taskId === "string" ? taskId.trim() : "";
+    if (!cleanId) return { ok: false, code: "TASK_NOT_FOUND", message: "任务 ID 不能为空" };
+    const actor = typeof resolvedBy === "string" && resolvedBy.trim().length > 0 ? resolvedBy.trim() : "owner";
+    const noteText = typeof note === "string" ? note.trim() : "";
+    if (action !== "requeue" && action !== "dismiss") {
+      return { ok: false, code: "INVALID_UNPARK_ACTION", message: `不支持的任务恢复动作：${String(action)}` };
+    }
+
+    return inImmediateTx(this.controlDb, () => {
+      const row = this.controlDb.prepare("SELECT status FROM sf_ai_tasks WHERE task_id = ?").get(cleanId);
+      if (!row) {
+        return { ok: false as const, code: "TASK_NOT_FOUND", message: `未找到 AI 任务：${cleanId}` };
+      }
+      if (String(row.status) !== "parked") {
+        return {
+          ok: false as const,
+          code: "TASK_NOT_PARKED",
+          message: `只有 parked 状态的任务可以恢复（当前 status=${String(row.status)}）`,
+        };
+      }
+
+      const now = nowIso();
+      if (action === "requeue") {
+        const resolutionNote = noteText || "人工恢复：重新排队等待执行";
+        this.controlDb
+          .prepare(
+            `UPDATE sf_ai_tasks
+             SET status = 'queued', park_reason = NULL, parked_at = NULL, started_at = NULL,
+                 finished_at = NULL, resolved_by = ?, resolved_at = ?, resolution = 'unparked',
+                 resolution_note = ?, updated_at = ?
+             WHERE task_id = ? AND status = 'parked'`,
+          )
+          .run(actor, now, resolutionNote, now, cleanId);
+        const pendingClosed = this.closeAiPendingRows(cleanId, actor, now, "unparked");
+        return {
+          ok: true as const,
+          task: this.readAiTaskRow(cleanId)!,
+          action,
+          resolution: "unparked" as const,
+          resolvedAt: now,
+          pendingClosed,
+        };
+      }
+
+      const resolutionNote = noteText || "人工放弃：任务不再执行";
+      this.controlDb
+        .prepare(
+          `UPDATE sf_ai_tasks
+           SET status = 'expired', finished_at = ?, resolved_by = ?, resolved_at = ?,
+               resolution = 'expired', resolution_note = ?, updated_at = ?
+           WHERE task_id = ? AND status = 'parked'`,
+        )
+        .run(now, actor, now, resolutionNote, now, cleanId);
+      const pendingClosed = this.closeAiPendingRows(cleanId, actor, now, "expired");
+      return {
+        ok: true as const,
+        task: this.readAiTaskRow(cleanId)!,
+        action,
+        resolution: "expired" as const,
+        resolvedAt: now,
+        pendingClosed,
+      };
     });
   }
 

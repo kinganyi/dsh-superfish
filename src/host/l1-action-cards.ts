@@ -218,3 +218,101 @@ export function installL1ActionCards(deps: {
     },
   });
 }
+
+interface AgentsServiceLike {
+  list?(): unknown;
+}
+
+/**
+ * v2.7 B1 — real delivery for a proposal that just became `ready`.
+ *
+ * `SuperfishEngine` only emits the declarative `notify_proposal_ready` effect; this host-side
+ * handler is what actually reaches a human, in two tiers:
+ *   1. a live agent + `actionCards.record` → a real L1 decision card (`phase: "ready"`), carrying
+ *      the proposal id plus the plain-Chinese story headline/summary (no internal batch ids);
+ *   2. otherwise (background analysis, no live session, or actionCards unavailable) → an
+ *      `sf_attention` row (`kind: "ready"`, `sourceKind: "admission"`, `dedupKey: "ready:<id>"`) so
+ *      the 熟件 is still visible in the panel and the queue is no longer永远 0.
+ *
+ * Registered independently from `installL1ActionCards` on purpose: the actionCards service may be
+ * absent (or mount later), and the attention fallback must work in that case too.
+ */
+export function installProposalReadyDispatch(deps: {
+  readonly ctx: HostContextLike;
+  readonly engine: EngineForPanel;
+  readonly outbox: EffectsOutbox;
+}): () => void {
+  const actionCards = safeService<ActionCardsServiceLike>(deps.ctx, "actionCards");
+  const agents = safeService<AgentsServiceLike>(deps.ctx, "agents");
+
+  const resolveLiveAgent = (): unknown | null => {
+    try {
+      if (!agents || typeof agents.list !== "function") return null;
+      const listed = agents.list();
+      if (!Array.isArray(listed)) return null;
+      const candidates = listed.filter(
+        (candidate): candidate is Record<string, unknown> =>
+          candidate !== null && typeof candidate === "object",
+      );
+      if (candidates.length === 0) return null;
+      // Prefer a root agent; a subagent's conversation is not the owner-facing timeline.
+      const root = candidates.find(
+        (candidate) => candidate.origin === "root" || candidate.isRoot === true,
+      );
+      return root ?? candidates[0] ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  const enqueueAttention = (effect: {
+    readonly proposalId: string;
+    readonly scopeId: string;
+    readonly headline: string;
+    readonly summary: string;
+  }): void => {
+    const res = deps.engine.enqueueAttentionNotification({
+      kind: "ready",
+      targetKind: "human",
+      targetId: "owner",
+      sourceKind: "admission",
+      sourceId: effect.proposalId,
+      priority: 90,
+      reason: effect.summary ? `${effect.headline} · ${effect.summary}` : effect.headline,
+      dedupKey: `ready:${effect.proposalId}`,
+      topicKey: `scope:${effect.scopeId}`,
+    });
+    if (!res.ok) {
+      deps.ctx.logger?.warn?.(
+        `[superfish] ready attention fallback failed for ${effect.proposalId}: ${res.message}`,
+      );
+    }
+  };
+
+  return deps.outbox.on("notify_proposal_ready", (effect) => {
+    const agent = resolveLiveAgent();
+    if (agent && actionCards && typeof actionCards.record === "function") {
+      try {
+        actionCards.record(agent, {
+          cardId: `sf-ready:${effect.proposalId}`,
+          action: SUPERFISH_DECISION_ACTION,
+          phase: "ready",
+          data: sanitizeCardData({
+            proposalId: effect.proposalId,
+            scopeId: effect.scopeId,
+            headline: effect.headline,
+            summary: effect.summary,
+          }),
+        });
+        return;
+      } catch (err) {
+        deps.ctx.logger?.warn?.(
+          `[superfish] ready action card failed, falling back to attention: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        );
+      }
+    }
+    enqueueAttention(effect);
+  });
+}

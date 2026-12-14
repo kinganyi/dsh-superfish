@@ -486,7 +486,12 @@ export async function tryHandleBotsFunctionsRoutes(rctx: RouteContext): Promise<
         st as "draft" | "review" | "published" | "blocked" | "deprecated" | "retired",
         actor,
         typeof b.reason === "string" ? b.reason : undefined,
-        rctx.panelAttribution(isOwner, actor, st === "published" ? "human_gate:function.publish" : null),
+        {
+          ...rctx.panelAttribution(isOwner, actor, st === "published" ? "human_gate:function.publish" : null),
+          // v2.7 C2 (#4): lifting the degradation guard must bind a higher revision.
+          unblockRevisionId:
+            typeof b.unblockRevisionId === "string" ? b.unblockRevisionId.trim() : null,
+        },
       ),
     );
     return true;

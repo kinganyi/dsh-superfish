@@ -69,6 +69,7 @@ import type {
   BackupManifestView,
   DeciderDeleteResult,
   DeciderView,
+  DestructiveIntentView,
   ExecutorCapabilityTier,
   ExecutorCwdPolicy,
   ExecutorKind,
@@ -722,6 +723,25 @@ export interface StoragePort {
   }): readonly MemoryEntryView[];
   listBotSharedMemories(botId: string, limit?: number): readonly MemoryEntryView[];
   setMemoryAiVisible(entryId: string, aiVisible: boolean): MemoryEntryView | null;
+  /**
+   * v2.7 C2 (#5) — permanent forgetting (human-gated at the engine layer).
+   * Marks `status = 'forgotten'`, drops FTS + graph rows, writes an immutable tombstone.
+   */
+  forgetMemory(params: {
+    readonly entryId: string;
+    readonly reason: string;
+    readonly actorId: string;
+  }):
+    | {
+        readonly ok: true;
+        readonly entry: MemoryEntryView;
+        readonly tombstoneEntryId: string;
+        readonly forgottenAt: string;
+        readonly ftsRowsDeleted: number;
+        readonly linksRemoved: number;
+        readonly contentHash: string;
+      }
+    | { readonly ok: false; readonly code: string; readonly message: string };
 
   searchFederated(params: {
     readonly query: string;
@@ -791,6 +811,8 @@ export interface StoragePort {
   }): DecisionProposalView;
   runPreflightForProposal(proposalId: string): DecisionProposalView | null;
   getProposal(proposalId: string): DecisionProposalView | null;
+  /** v2.7 B1 — ready proposals for one proposer (used by the analysis-batch ready dispatch). */
+  listReadyProposalsByProposer(proposedBy: string, limit?: number): readonly DecisionProposalView[];
   getEvolutionInbox(): EvolutionInboxView;
   adoptProposal(params: {
     readonly proposalId: string;
@@ -894,6 +916,40 @@ export interface StoragePort {
   };
   completeAiTask(taskId: string, actualUnits: number, result: Record<string, unknown>): void;
   parkAiTask(taskId: string, reasonCode: string, detail: Record<string, unknown>): void;
+  /**
+   * v2.7 B3 — the recovery executor for `parked` AI tasks.
+   * `requeue` -> status `queued` + `resolution='unparked'`; `dismiss` -> status `expired` +
+   * `resolution='expired'`. Both settle `sf_ai_pending` and refuse non-parked tasks.
+   */
+  resolveParkedAiTask(
+    taskId: string,
+    action: "requeue" | "dismiss",
+    resolvedBy: string,
+    note?: string,
+  ):
+    | {
+        readonly ok: true;
+        readonly task: {
+          readonly taskId: string;
+          readonly kind: string;
+          readonly scope: string;
+          readonly payload: Record<string, unknown>;
+          readonly status: "queued" | "running" | "parked" | "done" | "failed" | "expired";
+          readonly estimateUnits: number;
+          readonly actualUnits: number | null;
+          readonly deciderId: string | null;
+          readonly targetRef: string | null;
+          readonly parkReason: string | null;
+          readonly result: Record<string, unknown>;
+          readonly createdAt: string;
+          readonly updatedAt: string;
+        };
+        readonly action: "requeue" | "dismiss";
+        readonly resolution: "unparked" | "expired";
+        readonly resolvedAt: string;
+        readonly pendingClosed: number;
+      }
+    | { readonly ok: false; readonly code: string; readonly message: string };
   // v2.7 C6: `recordUnmountFeedbackSignal` removed (see m4 store comment). Unmount records no signal.
   listPendingHighRiskApprovals(): readonly PendingApprovalCardView[];
   decideHighRiskApproval(params: {
@@ -1019,6 +1075,30 @@ export interface StoragePort {
   }): { readonly approvalId: string; readonly status: string };
   approveOutboundRequest(approvalId: string, actorId: string): boolean;
   isOutboundApprovalVerified(approvalId: string, executorId: string): boolean;
+
+  /** v2.7 C2 (#7) — destructive system intents (`sf_destructive_intents`). */
+  createDestructiveIntent(input: {
+    readonly action?: "memory.forget";
+    readonly subjectId: string;
+    readonly reason: string;
+    readonly requestedBy: string;
+  }):
+    | { readonly ok: true; readonly intent: DestructiveIntentView }
+    | { readonly ok: false; readonly code: string; readonly message: string };
+  decideDestructiveIntent(params: {
+    readonly intentId: string;
+    readonly decision: "approve" | "reject";
+    readonly actorId: string;
+    readonly note?: string;
+    readonly errorCode?: string;
+  }):
+    | { readonly ok: true; readonly intent: DestructiveIntentView }
+    | { readonly ok: false; readonly code: string; readonly message: string };
+  listDestructiveIntents(filter?: {
+    readonly phase?: "pending" | "deleted" | "failed";
+    readonly limit?: number;
+  }): readonly DestructiveIntentView[];
+  getDestructiveIntent(intentId: string): DestructiveIntentView | null;
 
   listBudgets(): readonly AiBudgetView[];
   setBudgetLimit(scope: string, limitUnits: number): AiBudgetView;

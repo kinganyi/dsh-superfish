@@ -252,6 +252,35 @@ async function main() {
       assert.equal(inbox1.ok, true);
       assert.equal(inbox1.data.ready.length, 2);
       assert.equal(inbox1.data.brewing.length, 2);
+
+      // ── v2.7 B1: a proposal crossing into `ready` must actually reach a human ────────────────
+      // Before v2.7 the ready transition emitted nothing at all: the L1 card layer only ever recorded
+      // AFTER-the-fact states, so production `sf_attention` stayed at 0 rows while dozens of proposals
+      // sat ready. This mock host has NO live agent (`agents.list()` returns []), which is exactly the
+      // background-analysis situation — the contract there is the graceful degradation path.
+      const coldReadyEffects = coldProp.effects.filter((e) => e.kind === "notify_proposal_ready");
+      assert.equal(
+        coldReadyEffects.length,
+        1,
+        "B1: a proposal that becomes ready MUST emit exactly one notify_proposal_ready effect",
+      );
+      assert.equal(coldReadyEffects[0].proposalId, coldProp.data.proposalId);
+      assert.ok(
+        !/anb_|adm_|analysis:/.test(`${coldReadyEffects[0].headline} ${coldReadyEffects[0].summary}`),
+        "B1: the ready payload must be plain human copy, never internal batch identifiers",
+      );
+      await handle.outbox.flush(coldProp.effects);
+      const readyAttention = engine
+        .listAttentionItems({ targetKind: "human" })
+        .data.filter((a) => a.kind === "ready" && a.sourceId === coldProp.data.proposalId);
+      assert.equal(
+        readyAttention.length,
+        1,
+        "B1: with no live agent the ready 熟件 MUST degrade into an sf_attention row (queue no longer永远 0)",
+      );
+      assert.equal(readyAttention[0].dedupKey, `ready:${coldProp.data.proposalId}`);
+      assert.equal(readyAttention[0].sourceKind, "admission");
+      assert.equal(readyAttention[0].topicKey, "scope:brand-new-domain");
       console.log("  [1/5] Ready-Only pre-flight, negative replay guard, cold-start disclosure & plain-Chinese Story Cards OK");
 
       // ── Test 2: Append-Only Edit-then-Adopt + HumanSignalBus Calibration Case Distillation

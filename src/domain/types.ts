@@ -8,7 +8,20 @@ export type Effect =
   | { readonly kind: "refresh_panel"; readonly scope: "overview" | "projects" | "bots" | "memory" | "evolution" | "settings" }
   | { readonly kind: "emit_notification"; readonly level: "info" | "warn"; readonly message: string }
   | { readonly kind: "dispatch_steering_message"; readonly roomId: string; readonly messageId: string; readonly projectId: string | null }
-  | { readonly kind: "notify_ticket_escalated"; readonly ticketId: string; readonly projectId: string | null; readonly target: "pm" | "human" };
+  | { readonly kind: "notify_ticket_escalated"; readonly ticketId: string; readonly projectId: string | null; readonly target: "pm" | "human" }
+  /**
+   * v2.7 B1 — a proposal just crossed into `ready_state = "ready"` (preflight passed and it is not
+   * rate-limited). The host layer turns this into a real L1 action card when a live agent can receive
+   * it, and otherwise degrades to a `sf_attention` (`kind: "ready"`) queue row. Deliberately a pure
+   * declarative effect: the domain layer never touches `ctx.agents` / `ctx.actionCards`.
+   */
+  | {
+      readonly kind: "notify_proposal_ready";
+      readonly proposalId: string;
+      readonly scopeId: string;
+      readonly headline: string;
+      readonly summary: string;
+    };
 
 export type DomainResult<T> =
   | { readonly ok: true; readonly data: T; readonly effects: readonly Effect[] }

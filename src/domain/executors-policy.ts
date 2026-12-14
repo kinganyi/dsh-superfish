@@ -132,6 +132,32 @@ export interface AiBudgetView {
   readonly updatedAt: string;
 }
 
+/**
+ * v2.7 C2 (#7) — destructive system intent (`sf_destructive_intents`).
+ *
+ * A BOT may only *propose* one of these (`phase: "pending"`); executing it is a human-gated,
+ * irreversible boundary and is NEVER allowed through `EngineForTools`. The `token` is a
+ * 32-character deterministic confirmation token; `contentHash` pins the exact subject payload so a
+ * stale approval cannot silently destroy a memory that changed after the request was filed.
+ */
+export interface DestructiveIntentView {
+  readonly intentId: string;
+  readonly action: "memory.forget";
+  readonly subjectKind: "memory";
+  readonly subjectId: string;
+  readonly scopeKind: string;
+  readonly scopeId: string;
+  readonly contentHash: string;
+  readonly token: string;
+  readonly phase: "pending" | "deleted" | "failed";
+  readonly reason: string;
+  readonly requestedBy: string;
+  readonly approvedBy: string;
+  readonly errorCode: string;
+  readonly recordedAt: string;
+  readonly settledAt: string | null;
+}
+
 export const DECIDER_KINDS = [
   "distill",
   "extract",
@@ -221,6 +247,9 @@ export const HUMAN_GATED_CAPABILITIES = new Set<string>([
   "publish.external",
   "memory.forget",
   "destructive.intent.execute",
+  // v2.7 C2 (#2): cross-session memory admission — a proposal may be prepared by a BOT/worker, but
+  // publishing it into a shared scope is the owner's signature. BOTs can never pass Layer 5 here.
+  "mem_admission.admit",
 ]);
 
 const MUTATING_OR_EXEC_RE = /\.(write|exec|dispatch|outbound|send|delete|forget|publish|admin|freeze|takeover|manage)$/i;

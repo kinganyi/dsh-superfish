@@ -111,6 +111,12 @@ export interface PushCandidate {
   readonly score: number;
   readonly provenanceKind?: "memory" | "vault_doc" | "function" | "project";
   readonly provenanceId?: string;
+  /**
+   * v2.7 B2 — why this candidate was down-weighted, when the effective decay came from the shared
+   * `scope:<scopeId>` attention key (a rejected/snoozed proposal in that scope). Omitted when the
+   * candidate was not decayed at all or only its own local topic key applied.
+   */
+  readonly decayReason?: string;
 }
 
 export interface ExtractedVaultTag {

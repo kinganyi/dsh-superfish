@@ -88,6 +88,8 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
           note: typeof b.note === "string" ? b.note : undefined,
           actorKind: attr.actorKind,
           actorId: actor,
+          // v2.7 C2 (#2): only a transport-verified owner may sign a cross-session admission.
+          humanApprovalVerified: attr.humanApprovalVerified,
           attribution: attr.attribution,
         }),
       );
@@ -167,6 +169,41 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
     if (!rctx.requireOwner()) return true;
     const outcome = deps.triggerWorkerTick ? await deps.triggerWorkerTick() : { status: "idle" };
     rctx.sendJson(200, true, outcome, null);
+    return true;
+  }
+
+  // v2.7 B3 — resume (`requeue`) or dispose (`dismiss`) a `parked` AI task.
+  if (
+    method === "POST"
+    && seg.length === 4
+    && seg[0] === "evolution"
+    && seg[1] === "tasks"
+    && seg[3] === "unpark"
+    && SAFE_ID_RE.test(seg[2]!)
+  ) {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const action = String(b.action ?? "");
+    if (action !== "requeue" && action !== "dismiss") {
+      rctx.sendJson(400, false, null, {
+        code: "INVALID_UNPARK_ACTION",
+        message: `action 必须是 requeue 或 dismiss（收到 ${action || "(empty)"}）`,
+      });
+      return true;
+    }
+    const actor = rctx.actorFromBody(b, isOwner);
+    const attr = rctx.panelAttribution(isOwner, actor, `ai_task:${seg[2]!}`);
+    await rctx.respondDomain(
+      deps.engine.unparkAiTask(
+        seg[2]!,
+        action,
+        actor,
+        typeof b.note === "string" ? b.note : undefined,
+        { actorKind: attr.actorKind, attribution: attr.attribution },
+      ),
+    );
     return true;
   }
 

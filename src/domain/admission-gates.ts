@@ -2,7 +2,7 @@
  * Admission gates — deterministic four-gate evaluator (`src/domain/admission-gates.ts`).
  *
  * v2.7 A2: this module is the TypeScript realisation of the gate semantics that previously existed
- * ONLY in the frozen legacy repo (`I:\app\superfish\src\superfish\memory\admission.py:39-129`).
+ * ONLY in the frozen legacy repo, reference `legacy superfish/memory/admission.py:39-129`.
  * In the new repo `gates_json` was a column that got written and read but never judged, so
  * "四门记分卡" had no executable at all.
  *
