@@ -1,14 +1,27 @@
 /**
- * SuperFish v2.3 Main Console Shell (5 Conventional Chinese Tabs).
+ * SuperFish v2.6 Main Console Shell — Mica + Liquid Glass + Electronic Precision.
  *
- * Tabs:
- *   1. 项目 (projects)
- *   2. BOT 与职能 (bots)
- *   3. 记忆与知识 (memory)
- *   4. 进化 (evolution)
- *   5. 设置 (settings — includes live System Health & Diagnostics)
+ * Visual base (v2 定稿):
+ *  - Zero-re-render pointer refraction (`--sf-mx`, `--sf-my`) on `.sf-root` so Mica & Liquid
+ *    Glass panes subtly catch ambient light as the pointer moves.
+ *  - Dual-scale precision grid + ambient code/coordinate telemetry layer behind glass surfaces.
+ *  - Slim 24px bottom electronic telemetry rail (`CTL` / `MEM` / `CRP` diodes + active zone code).
+ *
+ * v2.6 performance contract (never regress):
+ *  - Module-level `lastActiveTab` memory + Keep-Alive for the 5 main tabs (`visitedTabs` +
+ *    `display: activeTab === id ? "block" : "none"`), so re-entry is a 0 ms repaint and
+ *    every page receives `isActive` to gate polling / hidden requests.
+ *  - First-paint hydration straight from the shared SWR module cache (0 ms, zero flash);
+ *    a cache-hydrated mount revalidates silently instead of flashing the busy state.
+ *  - `refreshCore` only awaits the fast trio (`/health`, `/overview`, `/settings/overview`);
+ *    `/doctor?verifyChain=0&fast=1` is fired in parallel and resolved asynchronously, so a
+ *    slow diagnostics pass can never block first paint.
+ *  - `refreshOverviewOnly()` is the silent post-write path used by child pages: counts
+ *    update, but the top bar never grays out and health/doctor are not re-run.
+ *  - `navigateToSettingsGroup("storage")` powers the one-click 「前往重绑目录」 jump from
+ *    the knowledge base into `SettingsPage(requestedGroup)`.
  */
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import {
   fetchSuperfish,
   type DoctorDto,
@@ -17,11 +30,7 @@ import {
   type SettingsOverviewDto,
 } from "./api.ts";
 import { SuperfishBrandMark } from "./components/Icons.tsx";
-import {
-  Badge,
-  ErrorBanner,
-  StatusDot,
-} from "./components/Primitives.tsx";
+import { ErrorBanner, StatusDot } from "./components/Primitives.tsx";
 import { peekSuperfishCache, uiMemory } from "./cache.ts";
 import { isImeComposing } from "./utils/keyboard.ts";
 import {
@@ -30,6 +39,7 @@ import {
   SCOPED_PANEL_CSS,
   tokensToCssVars,
   type ThemeMode,
+  type ZoneId,
 } from "./theme.ts";
 import { ProjectsPage } from "./pages/ProjectsPage.tsx";
 import { BotsFunctionsPage } from "./pages/BotsFunctionsPage.tsx";
@@ -46,11 +56,11 @@ const QUICK_DOCTOR_PATH = "/doctor?verifyChain=0&fast=1";
 const SETTINGS_OVERVIEW_PATH = "/settings/overview";
 
 export const CONSOLE_TABS = [
-  { id: "projects", label: "项目" },
-  { id: "bots", label: "BOT 与职能" },
-  { id: "memory", label: "记忆与知识" },
-  { id: "evolution", label: "进化" },
-  { id: "settings", label: "设置" },
+  { id: "projects", label: "项目跟进", zone: "warroom" as ZoneId, primary: true },
+  { id: "memory", label: "知识记忆", zone: "brain" as ZoneId, primary: true },
+  { id: "bots", label: "BOT角色", zone: "beings" as ZoneId, primary: false },
+  { id: "evolution", label: "进化", zone: "evolution" as ZoneId, primary: false },
+  { id: "settings", label: "设置", zone: "system" as ZoneId, primary: false },
 ] as const;
 
 export type ConsoleTabId = (typeof CONSOLE_TABS)[number]["id"];
@@ -97,6 +107,7 @@ export function SuperfishMainPanel(props: {
   const [doctorError, setDoctorError] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const [provenanceTarget, setProvenanceTarget] = useState<{ readonly kind: string; readonly id: string } | null>(null);
+
   const themeHydratedRef = useRef<boolean>(
     peekSuperfishCache<SettingsOverviewDto>(SETTINGS_OVERVIEW_PATH) !== undefined,
   );
@@ -106,6 +117,8 @@ export function SuperfishMainPanel(props: {
   const hydratedAtMountRef = useRef<boolean>(
     peekSuperfishCache<HealthDto>(HEALTH_PATH) !== undefined,
   );
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const rafRef = useRef<number | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -117,6 +130,32 @@ export function SuperfishMainPanel(props: {
   const openSearchPalette = useCallback((): void => {
     setProvenanceTarget(null);
     setSearchOpen(true);
+  }, []);
+
+  /**
+   * Pointer refraction, written as CSS custom properties inside one rAF.
+   * React never re-renders for a pointer move, so the Mica highlight costs no work
+   * beyond a style write on the root element.
+   */
+  const handlePointerMove = useCallback((e: MouseEvent<HTMLDivElement>): void => {
+    const el = rootRef.current;
+    if (!el || rafRef.current !== null) return;
+    const rect = el.getBoundingClientRect();
+    const x = Math.round(e.clientX - rect.left);
+    const y = Math.round(e.clientY - rect.top);
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = null;
+      if (rootRef.current) {
+        rootRef.current.style.setProperty("--sf-mx", `${x}px`);
+        rootRef.current.style.setProperty("--sf-my", `${y}px`);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
+    };
   }, []);
 
   // Global Cmd/Ctrl+K shortcut for instant federated search
@@ -302,49 +341,84 @@ export function SuperfishMainPanel(props: {
   }, [refreshCore]);
 
   const palette = resolvePalette(themeMode, hostDark);
+  const activeDef = CONSOLE_TABS.find((t) => t.id === activeTab) ?? CONSOLE_TABS[0];
+  const zone: ZoneId = activeDef.zone;
+  const zoneMeta = palette.zones[zone];
   const readyCount = overview?.counts.readyDecisions ?? 0;
   const allDbOk = Boolean(health?.ok);
-  const editionBadge = overview?.schemaEdition ?? health?.edition ?? "v2.5";
+  const edition = overview?.schemaEdition ?? health?.edition ?? "v2.6";
   const hasOpenOverlay = searchOpen || provenanceTarget !== null;
 
+  const primaryTabs = CONSOLE_TABS.filter((t) => t.primary);
+  const secondaryTabs = CONSOLE_TABS.filter((t) => !t.primary);
+
   return (
-    <div className="sf-root" style={tokensToCssVars(palette)}>
+    <div
+      ref={rootRef}
+      className="sf-root"
+      data-zone={zone}
+      data-theme={palette.dark ? "dark" : "light"}
+      style={tokensToCssVars(palette, zone)}
+      onMouseMove={handlePointerMove}
+    >
       <style>{SCOPED_PANEL_CSS}</style>
+
+      {/* Ambient Precision Crosshair & Electronic Code Texture Layer */}
+      <div className="sf-bg-telemetry" aria-hidden="true">
+        <div className="sf-bg-crossgrid" />
+        <div className="sf-bg-code-margin" style={{ top: 10, left: 6 }}>
+          {"0x00  SF.OS//KERNEL\n0x18  MEM.GRAPH.DUAL\n0x30  SYNC::ACTIVE"}
+        </div>
+        <div className="sf-bg-code-margin" style={{ bottom: 8, right: 10, textAlign: "right" }}>
+          {`ZONE::${zoneMeta.code}\nHASH.CHAIN::OK`}
+        </div>
+      </div>
 
       <header className="sf-topbar">
         <div className="sf-brand">
-          <span style={{ color: "var(--sf-accent)", display: "inline-flex" }}>
-            <SuperfishBrandMark size={20} />
+          <span className="sf-brand-mark">
+            <SuperfishBrandMark size={15} />
           </span>
-          <span>SuperFish</span>
-          <Badge tone="accent">{editionBadge}</Badge>
+          <span className="sf-brand-name">SuperFish</span>
+          <span className="sf-ver">{edition}</span>
         </div>
 
-        <nav className="sf-tabs" role="tablist" aria-label="SuperFish 主导航">
-          {CONSOLE_TABS.map((tab) => {
-            const selected = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={selected}
-                className="sf-tab"
-                onClick={() => activateTab(tab.id)}
-              >
-                <span>{tab.label}</span>
-                {tab.id === "evolution" && readyCount > 0 && (
-                  <Badge tone="warn">{readyCount}</Badge>
-                )}
-              </button>
-            );
-          })}
+        <nav className="sf-nav" role="tablist" aria-label="SuperFish 主导航">
+          {primaryTabs.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tab.id}
+              className="sf-nav-item"
+              onClick={() => activateTab(tab.id)}
+            >
+              <span className="sf-nav-led" aria-hidden="true" />
+              <span>{tab.label}</span>
+            </button>
+          ))}
+          <span className="sf-nav-sep" aria-hidden="true" />
+          {secondaryTabs.map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              role="tab"
+              aria-selected={activeTab === tab.id}
+              className="sf-nav-item sf-nav-item--secondary"
+              onClick={() => activateTab(tab.id)}
+            >
+              <span>{tab.label}</span>
+              {tab.id === "evolution" && readyCount > 0 && (
+                <span className="sf-nav-count">{readyCount}</span>
+              )}
+            </button>
+          ))}
         </nav>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+        <div className="sf-topbar-right">
           <button
             type="button"
-            className="sf-btn"
+            className="sf-btn sf-btn-sm"
             onClick={openSearchPalette}
             title="全局联合检索（Cmd/Ctrl + K）"
           >
@@ -353,18 +427,29 @@ export function SuperfishMainPanel(props: {
           </button>
           <button
             type="button"
-            className="sf-btn"
+            className="sf-btn sf-btn-ghost sf-btn-sm"
             onClick={() => activateTab("settings")}
-            title="查看三库健康与系统诊断"
+            title={health === null ? "正在自检三库状态" : allDbOk ? "控制 / 记忆 / 语料三库健康" : "检测到异常，点击进入系统健康"}
           >
             <StatusDot tone={health === null ? "neutral" : allDbOk ? "ok" : "danger"} />
-            <span>{health === null ? "检测中" : allDbOk ? "三库正常" : "需检查"}</span>
+            <span className="sf-mono" style={{ fontSize: 11 }}>
+              {health === null ? "SYS" : allDbOk ? "三库正常" : "需检查"}
+            </span>
           </button>
           <button
             type="button"
-            className="sf-btn"
+            className="sf-btn sf-btn-ghost sf-btn-sm"
+            onClick={() => setThemeMode((m) => (m === "dark" ? "light" : m === "light" ? "auto" : "dark"))}
+            title={`主题切换：当前${themeMode === "auto" ? "跟随宿主" : themeMode === "dark" ? "深色" : "浅色"}`}
+          >
+            {themeMode === "dark" ? "深色" : themeMode === "light" ? "浅色" : "自动"}
+          </button>
+          <button
+            type="button"
+            className="sf-btn sf-btn-ghost sf-btn-sm"
             onClick={() => void refreshCore()}
             disabled={loading}
+            title="重新读取运行指标与三库体检"
           >
             {loading ? "刷新中…" : "刷新"}
           </button>
@@ -372,16 +457,14 @@ export function SuperfishMainPanel(props: {
       </header>
 
       <main className="sf-main">
-        <div className="sf-container">
-          {error && (
-            <ErrorBanner
-              code={error.code}
-              message={error.message}
-              onRetry={() => void refreshCore()}
-            />
-          )}
+        {error && (
+          <div style={{ padding: "8px 14px 0" }}>
+            <ErrorBanner code={error.code} message={error.message} onRetry={() => void refreshCore()} />
+          </div>
+        )}
 
-          {partialWarnings.length > 0 && !error && (
+        {!error && partialWarnings.length > 0 && (
+          <div style={{ padding: "8px 14px 0" }}>
             <div
               role="alert"
               title={partialWarnings.map((w) => w.code).join(", ")}
@@ -390,86 +473,116 @@ export function SuperfishMainPanel(props: {
                 alignItems: "center",
                 justifyContent: "space-between",
                 gap: 10,
-                padding: "9px 13px",
-                borderRadius: 9,
+                padding: "6px 12px",
+                borderRadius: 3,
                 background: "var(--sf-warn-soft)",
                 border: "1px solid var(--sf-warn-border)",
                 color: "var(--sf-warn)",
-                fontSize: 12.5,
+                fontSize: 12,
               }}
             >
               <span>部分运行指标读取未完成：{partialWarnings.map((w) => w.text).join("；")}</span>
-              <button type="button" className="sf-btn" onClick={() => void refreshCore()}>
+              <button type="button" className="sf-btn sf-btn-sm" onClick={() => void refreshCore()}>
                 重新读取
               </button>
             </div>
-          )}
+          </div>
+        )}
 
-          {/* Keep-Alive: a visited tab stays mounted and is toggled by `display`,
-              so re-entry is instant (state, scroll, selected rows and drafts all
-              survive) while `isActive` gates polling and hidden requests. */}
-          {visitedTabs.has("projects") && (
-            <div style={{ display: activeTab === "projects" ? "block" : "none" }}>
-              <ProjectsPage
-                isActive={activeTab === "projects"}
-                openSession={props.openSession}
-                onOverviewChanged={() => void refreshOverviewOnly()}
-              />
-            </div>
-          )}
+        {/* Keep-Alive: a visited tab stays mounted and is toggled by `display`,
+            so re-entry is instant (state, scroll, selected rows and drafts all
+            survive) while `isActive` gates polling and hidden requests. */}
+        {visitedTabs.has("projects") && (
+          <div style={{ display: activeTab === "projects" ? "block" : "none" }}>
+            <ProjectsPage
+              isActive={activeTab === "projects"}
+              openSession={props.openSession}
+              onOverviewChanged={() => void refreshOverviewOnly()}
+            />
+          </div>
+        )}
 
-          {visitedTabs.has("bots") && (
-            <div style={{ display: activeTab === "bots" ? "block" : "none" }}>
-              <BotsFunctionsPage
-                isActive={activeTab === "bots"}
-                onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
-                onOverviewChanged={() => void refreshOverviewOnly()}
-              />
-            </div>
-          )}
+        {visitedTabs.has("memory") && (
+          <div style={{ display: activeTab === "memory" ? "block" : "none" }}>
+            <MemoryVaultPage
+              isActive={activeTab === "memory"}
+              onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
+              onOpenSearch={openSearchPalette}
+              onNavigateTab={(tab) => activateTab(tab)}
+              onGoToStorageSettings={() => navigateToSettingsGroup("storage")}
+              onOverviewChanged={() => void refreshOverviewOnly()}
+            />
+          </div>
+        )}
 
-          {visitedTabs.has("memory") && (
-            <div style={{ display: activeTab === "memory" ? "block" : "none" }}>
-              <MemoryVaultPage
-                isActive={activeTab === "memory"}
-                onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
-                onOpenSearch={openSearchPalette}
-                onGoToStorageSettings={() => navigateToSettingsGroup("storage")}
-                onOverviewChanged={() => void refreshOverviewOnly()}
-              />
-            </div>
-          )}
+        {visitedTabs.has("bots") && (
+          <div style={{ display: activeTab === "bots" ? "block" : "none" }}>
+            <BotsFunctionsPage
+              isActive={activeTab === "bots"}
+              onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
+              onOverviewChanged={() => void refreshOverviewOnly()}
+            />
+          </div>
+        )}
 
-          {visitedTabs.has("evolution") && (
-            <div style={{ display: activeTab === "evolution" ? "block" : "none" }}>
-              <EvolutionPage
-                isActive={activeTab === "evolution"}
-                hasOpenOverlay={hasOpenOverlay}
-                onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
-                onOverviewChanged={() => void refreshOverviewOnly()}
-              />
-            </div>
-          )}
+        {visitedTabs.has("evolution") && (
+          <div style={{ display: activeTab === "evolution" ? "block" : "none" }}>
+            <EvolutionPage
+              isActive={activeTab === "evolution"}
+              hasOpenOverlay={hasOpenOverlay}
+              onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
+              onOverviewChanged={() => void refreshOverviewOnly()}
+            />
+          </div>
+        )}
 
-          {visitedTabs.has("settings") && (
-            <div style={{ display: activeTab === "settings" ? "block" : "none" }}>
-              <SettingsPage
-                isActive={activeTab === "settings"}
-                requestedGroup={requestedSettingsGroup}
-                onRequestedGroupHandled={() => setRequestedSettingsGroup(null)}
-                health={health}
-                doctor={doctor}
-                doctorError={doctorError}
-                themeMode={themeMode}
-                onThemeModeChange={setThemeMode}
-                verifyingChain={verifyingChain}
-                onVerifyChain={() => void runFullChainVerify()}
-                onOverviewChanged={() => void refreshOverviewOnly()}
-              />
-            </div>
+        {visitedTabs.has("settings") && (
+          <div style={{ display: activeTab === "settings" ? "block" : "none" }}>
+            <SettingsPage
+              isActive={activeTab === "settings"}
+              requestedGroup={requestedSettingsGroup}
+              onRequestedGroupHandled={() => setRequestedSettingsGroup(null)}
+              health={health}
+              doctor={doctor}
+              doctorError={doctorError}
+              themeMode={themeMode}
+              onThemeModeChange={setThemeMode}
+              verifyingChain={verifyingChain}
+              onVerifyChain={() => void runFullChainVerify()}
+              onOverviewChanged={() => void refreshOverviewOnly()}
+            />
+          </div>
+        )}
+      </main>
+
+      {/* Bottom Electronic Telemetry Status Rail */}
+      <footer className="sf-statusbar">
+        <div className="sf-statusbar-group">
+          <span style={{ color: "var(--sf-zone-accent)", fontWeight: 700 }}>{`ZONE::${zoneMeta.code}`}</span>
+          <span className="sf-db-pill">
+            <StatusDot tone={health?.databases.control.ok ? "ok" : "neutral"} />
+            CTL
+          </span>
+          <span className="sf-db-pill">
+            <StatusDot tone={health?.databases.memory.ok ? "ok" : "neutral"} />
+            MEM
+          </span>
+          <span className="sf-db-pill">
+            <StatusDot tone={health?.databases.corpus.ok ? "ok" : "neutral"} />
+            CRP
+          </span>
+          {overview && (
+            <span>
+              {`PRJ:${overview.counts.projects} · MEM:${overview.counts.memories} · DOC:${overview.counts.vaultDocs} · BOT:${overview.counts.bots}`}
+            </span>
           )}
         </div>
-      </main>
+        <div className="sf-statusbar-group">
+          <span>⌘K 联合检索</span>
+          <span>·</span>
+          <span>ESC 关闭弹窗</span>
+        </div>
+      </footer>
 
       <CommandPalette
         open={searchOpen}

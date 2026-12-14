@@ -94,21 +94,12 @@ export function DualBrainGraphTab(props: DualBrainGraphTabProps): ReactNode {
   const stats = graph?.stats;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      {/* Top Dual-Brain Summary & Utility Bar */}
-      <div
-        className="sf-card"
-        style={{
-          padding: "11px 14px",
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          gap: 12,
-          flexWrap: "wrap",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <strong style={{ fontSize: 13.5 }}>左右半脑认知图谱</strong>
+    <div style={{ display: "flex", flexDirection: "column", gap: 0, height: "100%", minHeight: 0 }}>
+      {/* Flush Dual-Brain Telemetry & Action Strip */}
+      <div className="sf-tech-head" style={{ flexWrap: "wrap", gap: 8 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+          <span className="sf-tech-code">DUAL.BRAIN</span>
+          <strong style={{ fontSize: 13 }}>左右半脑认知图谱</strong>
           {stats ? (
             <>
               <Badge tone="ok">
@@ -126,7 +117,7 @@ export function DualBrainGraphTab(props: DualBrainGraphTabProps): ReactNode {
         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
           <button
             type="button"
-            className="sf-btn"
+            className="sf-btn sf-btn-sm"
             disabled={backfillingTags || loading}
             onClick={() => void handleBackfillTags()}
           >
@@ -134,7 +125,7 @@ export function DualBrainGraphTab(props: DualBrainGraphTabProps): ReactNode {
           </button>
           <button
             type="button"
-            className="sf-btn sf-btn-primary"
+            className="sf-btn sf-btn-soft sf-btn-sm"
             disabled={buildingLinks || loading}
             onClick={() => void handleBuildLinks()}
           >
@@ -142,7 +133,7 @@ export function DualBrainGraphTab(props: DualBrainGraphTabProps): ReactNode {
           </button>
           <button
             type="button"
-            className="sf-btn"
+            className="sf-btn sf-btn-sm"
             disabled={loading}
             onClick={() => void loadGraph()}
           >
@@ -152,7 +143,7 @@ export function DualBrainGraphTab(props: DualBrainGraphTabProps): ReactNode {
       </div>
 
       {/* Responsive 50/50 Dual-Hemisphere Grid */}
-      <div className="sf-brain-grid">
+      <div className="sf-brain-grid" style={{ padding: "10px 12px 12px", flex: 1, minHeight: 0, overflowY: "auto" }}>
         <BrainGraphPane
           sideKey="human"
           title="人类大脑 · 个人知识库图谱"

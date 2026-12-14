@@ -823,7 +823,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
             alignItems: "center",
             gap: 10,
             padding: "3px 8px",
-            borderRadius: 6,
+            borderRadius: 2,
             background: "var(--sf-surface)",
             border: "1px solid var(--sf-border)",
             fontSize: 10.5,
@@ -841,7 +841,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
       <div
         style={{
           padding: "9px 11px",
-          borderRadius: 8,
+          borderRadius: 3,
           background: selectedNode ? "var(--sf-accent-soft)" : "var(--sf-surface-subtle)",
           border: `1px solid ${selectedNode ? "var(--sf-accent-border)" : "var(--sf-border)"}`,
           display: "flex",
@@ -895,7 +895,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
           </>
         ) : (
           <div style={{ fontSize: 12, color: "var(--sf-ink-3)", margin: "auto 0" }}>
-            点击画布中的任意节点，可高亮其相邻脉络、切换为聚焦中心或打开两跳溯源抽屉；拖拽空白处可平移视角。
+            点击画布中的任意节点，可高亮其相邻脉络、切换为聚焦中心或打开两跳溯源弹窗；拖拽空白处可平移视角。
           </div>
         )}
       </div>

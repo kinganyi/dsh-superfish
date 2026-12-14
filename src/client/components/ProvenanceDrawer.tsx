@@ -152,62 +152,36 @@ export function ProvenanceDrawer(props: {
 
   return (
     <div
+      className="sf-modal-backdrop"
       role="dialog"
-      aria-label="两跳血缘溯源抽屉"
-      style={{
-        position: "fixed",
-        inset: 0,
-        zIndex: 60,
-        display: "flex",
-        justifyContent: "flex-end",
-        background: "rgba(16, 18, 22, 0.32)",
-      }}
+      aria-modal="true"
+      aria-label="两跳血缘溯源弹窗"
       onClick={(e) => {
         if (e.target === e.currentTarget) props.onClose();
       }}
     >
-      <div
-        style={{
-          width: "min(520px, 92vw)",
-          height: "100%",
-          background: "var(--sf-surface)",
-          borderLeft: "1px solid var(--sf-border)",
-          boxShadow: "var(--sf-shadow-md)",
-          display: "flex",
-          flexDirection: "column",
-          overflow: "hidden",
-        }}
-      >
-        <div
-          style={{
-            padding: "14px 18px",
-            borderBottom: "1px solid var(--sf-border)",
-            display: "flex",
-            justifyContent: "space-between",
-            alignItems: "center",
-            gap: 8,
-          }}
-        >
+      <div className="sf-modal-panel" style={{ width: "min(640px, 94vw)" }}>
+        <div className="sf-modal-head">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <strong style={{ fontSize: 15 }}>两跳血缘溯源</strong>
+            <span className="sf-tech-code">// TRACE</span>
+            <strong style={{ fontSize: 14 }}>两跳血缘溯源</strong>
             <Badge tone="accent">{PROVENANCE_KIND_ZH[normalized.kind] ?? normalized.kind}</Badge>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             <button
               type="button"
-              className="sf-btn"
-              style={{ fontSize: 11.5, padding: "4px 8px" }}
+              className="sf-btn sf-btn-sm"
               onClick={() => setShowTechId((v) => !v)}
             >
               {showTechId ? "隐藏编号" : "技术编号"}
             </button>
-            <button type="button" className="sf-btn" onClick={props.onClose}>
-              关闭 (Esc)
+            <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={props.onClose}>
+              关闭 ESC
             </button>
           </div>
         </div>
 
-        <div style={{ flex: 1, overflowY: "auto", padding: 16, display: "flex", flexDirection: "column", gap: 14 }}>
+        <div className="sf-modal-body sf-pane-scroll">
           {loading ? (
             <div style={{ color: "var(--sf-ink-3)", fontSize: 13 }}>正在解析两跳上下游关联…</div>
           ) : err ? (

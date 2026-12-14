@@ -97,13 +97,13 @@ export function GoalProposalBanner(props: {
             role="region"
             aria-label="项目总目标变更确认"
             style={{
-              padding: "13px 15px",
-              borderRadius: 11,
+              padding: "10px 12px",
+              borderRadius: 3,
               background: "var(--sf-warn-soft)",
               border: "1px solid var(--sf-warn-border)",
               display: "flex",
               flexDirection: "column",
-              gap: 9,
+              gap: 8,
             }}
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10, flexWrap: "wrap" }}>

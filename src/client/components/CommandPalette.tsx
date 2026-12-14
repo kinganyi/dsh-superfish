@@ -86,34 +86,16 @@ export function CommandPalette(props: {
 
   return (
     <div
+      className="sf-modal-backdrop"
       role="dialog"
+      aria-modal="true"
       aria-label="全局联合搜索"
-      style={{
-        position: "fixed",
-        inset: 0,
-        zIndex: 70,
-        display: "flex",
-        alignItems: "flex-start",
-        justifyContent: "center",
-        paddingTop: "10vh",
-        background: "rgba(16, 18, 22, 0.42)",
-      }}
+      style={{ alignItems: "flex-start", paddingTop: "10vh" }}
       onClick={(e) => {
         if (e.target === e.currentTarget) props.onClose();
       }}
     >
-      <div
-        style={{
-          width: "min(680px, 94vw)",
-          background: "var(--sf-surface)",
-          border: "1px solid var(--sf-border-strong)",
-          borderRadius: 13,
-          boxShadow: "var(--sf-shadow-md)",
-          overflow: "hidden",
-          display: "flex",
-          flexDirection: "column",
-        }}
-      >
+      <div className="sf-modal-panel" style={{ width: "min(680px, 94vw)" }}>
         <div style={{ padding: "12px 14px", borderBottom: "1px solid var(--sf-border)", display: "flex", alignItems: "center", gap: 10 }}>
           <input
             ref={inputRef}

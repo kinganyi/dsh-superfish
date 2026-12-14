@@ -75,8 +75,8 @@ export function QuestionTicketCard(props: {
   return (
     <div
       style={{
-        padding: "11px 12px",
-        borderRadius: 9,
+        padding: "10px 12px",
+        borderRadius: 3,
         background: isHumanRequired ? "var(--sf-danger-soft)" : "var(--sf-surface-subtle)",
         border: `1px solid ${isHumanRequired ? "var(--sf-danger-border)" : "var(--sf-border)"}`,
         display: "flex",
@@ -96,7 +96,7 @@ export function QuestionTicketCard(props: {
       </div>
 
       {ticket.leaderContext && (
-        <div style={{ fontSize: 12.5, color: "var(--sf-ink)", background: "var(--sf-surface)", padding: "7px 9px", borderRadius: 7, border: "1px solid var(--sf-border)" }}>
+        <div style={{ fontSize: 12.5, color: "var(--sf-ink)", background: "var(--sf-surface)", padding: "7px 9px", borderRadius: 3, border: "1px solid var(--sf-border)" }}>
           <strong style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>负责人背景说明：</strong>
           <div>{ticket.leaderContext}</div>
           {ticket.recommendation && (

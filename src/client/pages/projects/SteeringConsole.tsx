@@ -343,33 +343,44 @@ export function SteeringConsole(props: {
   };
 
   return (
-    <section className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10, minWidth: 0 }}>
-      {/* Top Bar: Presence Summary + Room Switcher + Thread Filter + Create Room */}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, flexWrap: "wrap" }}>
-        <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
+    <section
+      className="sf-glass"
+      style={{
+        display: "flex",
+        flexDirection: "column",
+        minWidth: 0,
+        height: "100%",
+        overflow: "hidden",
+      }}
+    >
+      {/* Top Bar: Electronic Hatch Header + Presence + Room Switcher + Thread Filter + Create Room */}
+      <div className="sf-tech-head" style={{ flexWrap: "wrap", alignItems: "flex-start", flexShrink: 0 }}>
+        <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-            <strong style={{ fontSize: 14 }}>{currentRoom?.name || "项目推进小组"}</strong>
+            <span className="sf-led" data-tone={activeSteeringMembers.length > 0 ? "live" : undefined} aria-hidden="true" />
+            <span className="sf-tech-code">// CMD</span>
+            <strong style={{ fontSize: 13.5, fontWeight: 700 }}>{currentRoom?.name || "项目推进小组"}</strong>
             {isMainSteeringRoom && (
-              <Badge tone={activeSteeringMembers.length > 0 ? "ok" : "neutral"}>
-                活跃接入 {activeSteeringMembers.length} 位核心成员
-              </Badge>
+              <span className="sf-coord" data-tone={activeSteeringMembers.length > 0 ? "accent" : "neutral"}>
+                {activeSteeringMembers.length} 在线
+              </span>
             )}
           </div>
-          <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
+          <div style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>
             {isMainSteeringRoom
-              ? "您、项目经理与各工作线负责人的实时协同指挥台：发言将定向唤醒对应原生会话"
+              ? "实时协同指挥 · 发言定向唤醒原生会话"
               : currentRoom?.topic || "项目专项讨论组"}
           </div>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
           {threadOptions.length > 2 && (
             <SfSelect
               ariaLabel="按讨论串筛选"
               value={filterThreadId}
               options={threadOptions}
               onChange={setFilterThreadId}
-              style={{ minWidth: 146 }}
+              style={{ minWidth: 114 }}
             />
           )}
           {props.rooms.length > 1 && props.selectedRoomId && (
@@ -378,25 +389,27 @@ export function SteeringConsole(props: {
               value={props.selectedRoomId}
               options={roomOptions}
               onChange={props.onSelectRoom}
-              style={{ minWidth: 145 }}
+              style={{ minWidth: 116 }}
             />
           )}
           <button
             type="button"
-            className="sf-btn"
+            className="sf-btn sf-btn-sm"
             onClick={() => setCreatingRoom((v) => !v)}
           >
-            {creatingRoom ? "取消" : "+ 新建讨论组"}
+            {creatingRoom ? "取消" : "+ 讨论组"}
           </button>
         </div>
       </div>
 
+      <div style={{ display: "flex", flexDirection: "column", gap: 8, flex: 1, minHeight: 0, padding: "9px 11px 10px" }}>
+
       {/* Collapsible New Room Form */}
       {creatingRoom && (
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", padding: "8px 10px", borderRadius: 8, background: "var(--sf-bg)", border: "1px solid var(--sf-border)" }}>
+        <div className="sf-well" style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", padding: "7px 9px", flexShrink: 0 }}>
           <input
             className="sf-input"
-            style={{ flex: 1, minWidth: 140 }}
+            style={{ flex: 1, minWidth: 120 }}
             placeholder="讨论组名称（如 联调专项组）"
             value={newRoomName}
             onChange={(e) => setNewRoomName(e.target.value)}
@@ -407,7 +420,7 @@ export function SteeringConsole(props: {
           />
           <input
             className="sf-input"
-            style={{ flex: 1.3, minWidth: 150 }}
+            style={{ flex: 1.2, minWidth: 130 }}
             placeholder="议题说明（可选）"
             value={newRoomTopic}
             onChange={(e) => setNewRoomTopic(e.target.value)}
@@ -418,27 +431,24 @@ export function SteeringConsole(props: {
           />
           <button
             type="button"
-            className="sf-btn sf-btn-primary"
+            className="sf-btn sf-btn-primary sf-btn-sm"
             disabled={!newRoomName.trim() || submittingRoom}
             onClick={() => void handleCreateRoom()}
           >
-            {submittingRoom ? "创建中…" : "创建讨论组"}
+            {submittingRoom ? "创建中…" : "创建"}
           </button>
         </div>
       )}
 
-      {/* Message Stream */}
+      {/* Message Stream (Full-height recessed optical telemetry well, zero nested boxes) */}
       <div
-        className="sf-pane-scroll"
+        className="sf-pane-scroll sf-well"
         style={{
+          flex: 1,
+          minHeight: 180,
           display: "flex",
           flexDirection: "column",
-          gap: 8,
-          height: 380,
-          padding: 10,
-          borderRadius: 9,
-          background: "var(--sf-surface-subtle)",
-          border: "1px solid var(--sf-border)",
+          padding: "4px 11px",
         }}
       >
         {visibleMessages.length === 0 ? (
@@ -470,13 +480,17 @@ export function SteeringConsole(props: {
               <div
                 key={m.messageId}
                 style={{
-                  padding: "9px 11px",
-                  borderRadius: 9,
-                  background: m.kind === "decision" ? "var(--sf-accent-soft)" : "var(--sf-surface)",
-                  border: `1px solid ${m.kind === "decision" ? "var(--sf-accent-border)" : "var(--sf-border)"}`,
+                  padding: "9px 2px",
+                  borderBottom: "1px solid var(--sf-hairline)",
+                  background: m.kind === "decision" ? "var(--sf-zone-soft)" : "transparent",
+                  borderRadius: m.kind === "decision" ? 8 : 0,
+                  paddingLeft: m.kind === "decision" ? 9 : 2,
+                  paddingRight: m.kind === "decision" ? 9 : 2,
+                  marginTop: m.kind === "decision" ? 4 : 0,
+                  marginBottom: m.kind === "decision" ? 4 : 0,
                   display: "flex",
                   flexDirection: "column",
-                  gap: 6,
+                  gap: 5,
                 }}
               >
                 {/* Header: Sender + Role + Kind + Mentions + Time */}
@@ -733,6 +747,7 @@ export function SteeringConsole(props: {
             {sending ? "发送中…" : "发送"}
           </button>
         </div>
+      </div>
       </div>
     </section>
   );
