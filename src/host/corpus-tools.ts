@@ -329,6 +329,47 @@ export function buildCorpusToolDefinitions(
             return String(m.host ?? "") === hostFilter;
           })
           .slice(0, limit);
+        // 隐私供数留痕：成功检索也必须逐笔落账。
+        // 此前仅在「拒绝 owner_private」路径写 sf_corpus_access_log，成功路径完全不写，
+        // 导致真实使用中该表恒为 0 行——「语料全量采但喂给谁逐笔留痕」的红线在正向路径上失守。
+        // 一次检索只写一行（不逐段写），避免高命中场景把日志表撑爆。
+        try {
+          const hitTiers = new Set<CorpusPrivacyTier>();
+          for (const h of corpusHits) {
+            const m = (h.meta ?? {}) as Record<string, unknown>;
+            const raw = typeof m.privacyTier === "string" ? m.privacyTier : null;
+            hitTiers.add(
+              raw === "project_shared" || raw === "external_shared" ? raw : "owner_private",
+            );
+          }
+          const effectiveTier: CorpusPrivacyTier =
+            hitTiers.size === 1
+              ? ([...hitTiers][0] as CorpusPrivacyTier)
+              : hitTiers.size === 0
+                ? "owner_private"
+                : "project_shared";
+          deps.engine.recordCorpusAccess({
+            actorKind: "bot",
+            actorId: actor.actorId,
+            botId: actor.actorId,
+            sessionUid: actor.sessionUid,
+            action: "search",
+            // 有命中记具体段指针；零命中也要留痕（「查过但没查到」同样是供数行为）
+            targetKind: corpusHits.length > 0 ? "corpus_segment" : "corpus_query",
+            targetRef:
+              corpusHits.length > 0
+                ? corpusHits
+                    .slice(0, 20)
+                    .map((h) => `corpus_segment:${String(h.id)}`)
+                    .join(",")
+                : query.slice(0, 160),
+            privacyTier: effectiveTier,
+            decision: "allow",
+            reason: `search_hit:${corpusHits.length}/${query.slice(0, 80)}`,
+          });
+        } catch {
+          // 留痕失败绝不能反噬检索结果本身：命中仍须如实返回给调用方。
+        }
         return toLosslessJsonObject({
           ok: true,
           query,
