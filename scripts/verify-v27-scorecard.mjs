@@ -212,6 +212,69 @@ async function main() {
 
     console.log("  [2/6] C3 no-auto-publish OK (bootstrap is draft; published variant rejected by mutation proof)");
 
+    // ── v2.9 (ledger #27): REAL behaviour of the three domain gate/scoring primitives ────────────
+    // Previously this suite only grepped source strings for gate names. These assertions call the
+    // exported functions with crafted inputs so `not_run` / `fail` / `pass` / sample-threshold /
+    // baseline-locator behaviour is actually failable (a `return {status:"pass"}` stub would fail).
+    {
+      const { evaluateReplayGate, evaluateNoRegressionGate, compareNoRegression } = hostMod;
+      assert.equal(typeof evaluateReplayGate, "function", "evaluateReplayGate must be exported for behaviour tests");
+      assert.equal(typeof evaluateNoRegressionGate, "function", "evaluateNoRegressionGate must be exported");
+      assert.equal(typeof compareNoRegression, "function", "compareNoRegression must be exported");
+
+      // evaluateReplayGate: missing/not_run evidence is not_run (never pass); pass requires exit_code=0.
+      assert.equal(evaluateReplayGate({ status: "not_run" }).status, "not_run");
+      assert.equal(evaluateReplayGate(undefined).status, "not_run", "missing replay evidence must be not_run");
+      assert.equal(evaluateReplayGate(null).status, "not_run");
+      assert.equal(evaluateReplayGate({}).status, "fail", "malformed replay evidence must be fail, not pass");
+      const replayPass = evaluateReplayGate({ status: "pass", exit_code: 0, command: "cmd-probe", output_digest: "digest-probe" });
+      assert.equal(replayPass.status, "pass");
+      assert.equal(replayPass.exit_code, 0);
+      assert.equal(replayPass.command, "cmd-probe");
+      assert.equal(replayPass.output_digest, "digest-probe");
+      assert.equal(evaluateReplayGate({ status: "fail", exit_code: 0 }).status, "fail", "status=fail must stay fail");
+      assert.equal(evaluateReplayGate({ status: "pass", exit_code: 1 }).status, "fail", "exit_code != 0 must turn pass into fail");
+      assert.equal(evaluateReplayGate({ status: "pass" }).status, "fail", "missing exit_code must not pass");
+
+      // evaluateNoRegressionGate: three states; failed must be exactly 0 for pass.
+      assert.equal(evaluateNoRegressionGate({ status: "not_run" }).status, "not_run");
+      assert.equal(evaluateNoRegressionGate(undefined).status, "not_run", "missing no_regression evidence must be not_run");
+      assert.equal(evaluateNoRegressionGate(null).status, "not_run");
+      const noRegPass = evaluateNoRegressionGate({ status: "pass", failed: 0, passed: 1, baseline: "rev_live" });
+      assert.equal(noRegPass.status, "pass");
+      assert.equal(noRegPass.failed, 0);
+      assert.equal(noRegPass.baseline, "rev_live");
+      assert.equal(evaluateNoRegressionGate({ status: "fail", failed: 1 }).status, "fail");
+      assert.equal(evaluateNoRegressionGate({ status: "pass", failed: 1 }).status, "fail", "failed=1 must never pass");
+      assert.equal(evaluateNoRegressionGate({ status: "pass" }).status, "fail", "missing failed count must not pass");
+
+      // compareNoRegression: null whenever either side has < MIN_SAMPLES_FOR_SCORE (3).
+      const good3 = { samples: 3, successCount: 3, failureCount: 0, lastOutcomes: [], lastObservedAt: "t" };
+      const bad3 = { samples: 3, successCount: 1, failureCount: 2, lastOutcomes: [], lastObservedAt: "t" };
+      const good2 = { samples: 2, successCount: 2, failureCount: 0, lastOutcomes: [], lastObservedAt: "t" };
+      assert.equal(compareNoRegression({ candidate: null, baseline: good3, baselineLocator: "loc" }), null, "null candidate => null");
+      assert.equal(compareNoRegression({ candidate: good3, baseline: null, baselineLocator: "loc" }), null, "null baseline => null");
+      assert.equal(compareNoRegression({ candidate: good2, baseline: good3, baselineLocator: "loc" }), null, "candidate < 3 samples => null");
+      assert.equal(compareNoRegression({ candidate: good3, baseline: good2, baselineLocator: "loc" }), null, "baseline < 3 samples => null");
+
+      const low = compareNoRegression({ candidate: bad3, baseline: good3, baselineLocator: "rev_live_probe" });
+      assert.ok(low, "both sides >= 3 samples must produce a comparison");
+      assert.equal(low.failed, 1, "candidate success rate below baseline => failed=1");
+      assert.equal(low.passed, 0);
+      assert.equal(low.baseline, "rev_live_probe", "baseline locator must be returned verbatim");
+      const equal = compareNoRegression({ candidate: { ...good3 }, baseline: good3, baselineLocator: "rev_live_probe" });
+      assert.ok(equal, "equal rates must produce a comparison");
+      assert.equal(equal.failed, 0, "candidate rate equal to baseline is not a regression");
+      assert.equal(equal.passed, 1);
+      assert.equal(equal.baseline, "rev_live_probe");
+      const better = compareNoRegression({ candidate: good3, baseline: bad3, baselineLocator: "loc-abc" });
+      assert.ok(better);
+      assert.equal(better.failed, 0, "candidate rate above baseline => failed=0");
+      assert.equal(better.passed, 1);
+      assert.equal(better.baseline, "loc-abc", "baseline locator must be passed through unchanged");
+      console.log("  [A2] evaluateReplayGate / evaluateNoRegressionGate / compareNoRegression behaviour OK");
+    }
+
     // ── Test 4 (A1): an UNMAPPED scope must stay unknown — no silent case attribution ──────────
     // Before v2.7 a scope with no matching Function fell through to `ORDER BY created_at ASC LIMIT 1`
     // and its distilled calibration case landed on whichever Function was created first. That is how
@@ -270,9 +333,10 @@ async function main() {
     );
     console.log("  [4/6] A6 input_json plumbing OK (contract extended, data path wired)");
 
-    // ── Test 6 (A3/A4): recordFunctionOutcome must accumulate observed_json and compute utility ──
-    // Before v2.7 nothing ever wrote observed_json (zero `UPDATE … observed_json` repo-wide) and
-    // utility_json was a literal '{}', so「变强可对账」had no technical carrier.
+    // ── Test 6 (A3/A4): observed accumulation and the sample threshold for a utility score ───────
+    // v2.9 correction (ledger #27): one sample must NOT produce a utility score — `utilityJson`
+    // being a non-empty object only proves the formula metadata was written. `score` must be null
+    // below MIN_SAMPLES_FOR_SCORE (3) and a real number once >= 3 outcomes exist.
     const scoreFn = engine.createFunction(
       {
         slug: "scorecard-probe",
@@ -299,32 +363,124 @@ async function main() {
 
     const outcomeRes = engine.recordFunctionOutcome(scoreFnId, true, "首次成功", "owner");
     assert.equal(outcomeRes.ok, true, "A3: recordFunctionOutcome must succeed");
+    assert.equal(outcomeRes.data.utility?.score, null, "A4: 1 sample => utility score must be null");
 
     const afterScore = engine.getFunctionDetail(scoreFnId);
     const observedRev = afterScore.data.revisions.find((r) => Number(r.observedJson?.samples ?? 0) > 0);
     assert.ok(observedRev, "A3: some revision must now carry observed samples");
     assert.equal(Number(observedRev.observedJson.samples), 1, "A3: samples must increment to 1");
     assert.equal(Number(observedRev.observedJson.successCount), 1, "A3: successCount must increment");
-    assert.ok(
-      observedRev.utilityJson !== undefined && observedRev.utilityJson !== null
-        && Object.keys(observedRev.utilityJson).length > 0,
-      "A4: utility_json must hold a computed score, not the legacy empty object",
-    );
-    console.log("  [5/6] A3/A4 observed accumulation & utility OK");
+    assert.equal(observedRev.utilityJson.score, null, "A4: 1 sample must yield score=null (not 0 and not a confident number)");
+    assert.equal(Number(observedRev.utilityJson.samples), 1, "A4: utility metadata must report the real sample count");
+    assert.equal(Number(observedRev.utilityJson.minSamples), 3, "A4: minSamples threshold must be disclosed");
 
-    // ── Test 7 (A7): submit / publish must actually consult the gates ─────────────────────────────
-    // Behavioural proof lives in verify-phase-c-cognition (T8 still publishes successfully, so the
-    // gate did not freeze the happy path). Here we assert the wiring exists at all — before v2.7
-    // `gates_json` was referenced by zero validation branches.
-    const m2Src = readFileSync(join(PLUGIN_DIR, "src", "storage", "m2-bots-functions-store.ts"), "utf8");
-    assert.ok(m2Src.includes("ADMISSION_STRUCTURE_FAILED"), "A7: submit must reject structure failures");
-    assert.ok(m2Src.includes("ADMISSION_SIZE_FAILED"), "A7: submit must reject size failures");
-    assert.ok(m2Src.includes("ADMISSION_GATE_FAILED"), "A7: publish must reject gate failures");
-    assert.ok(
-      m2Src.includes("SET gates_json = ?"),
-      "A7: publish must persist the truthful four-gate snapshot into gates_json",
+    // 3 samples is the threshold: only now may a real numeric utility score appear.
+    for (const [i, note] of ["第二次成功", "第三次成功"].entries()) {
+      const more = engine.recordFunctionOutcome(scoreFnId, true, note, "owner");
+      assert.equal(more.ok, true);
+      assert.equal(more.data.observed.samples, i + 2);
+    }
+    const afterThreeScore = engine.getFunctionDetail(scoreFnId);
+    const observedThree = afterThreeScore.data.revisions.find((r) => r.revisionId === observedRev.revisionId);
+    assert.ok(observedThree, "A3: revision must still be visible after accumulation");
+    assert.equal(Number(observedThree.observedJson.samples), 3, "A3: samples must reach 3");
+    assert.equal(Number(observedThree.observedJson.successCount), 3, "A3: successCount must reach 3");
+    assert.equal(typeof observedThree.utilityJson.score, "number", "A4: >= 3 samples must produce a real numeric utility score");
+    assert.equal(observedThree.utilityJson.score, 0.5, "A4: 3/3 => successRate 1 × confidence 0.5 = 0.5");
+    assert.equal(Number(observedThree.utilityJson.minSamples), 3);
+    console.log("  [5/6] A3/A4 observed accumulation + utility null at 1 sample / numeric at >=3 samples OK");
+
+    // ── Test 7 (A7): publish actually consults the SERVER-COMPUTED gates ─────────────────────────
+    // Real behaviour instead of source-string includes: self-reported gatesJson is ignored, a
+    // revision of a live function is blocked until a matching active case + >=3 live and >=3
+    // candidate trial samples exist, and the persisted snapshot uses the CURRENT live revision as
+    // baseline (never the caller-supplied locator).
+    const gateFnRes = engine.createFunction(
+      {
+        slug: "a7-gate-probe",
+        name: "A7发布门禁探针",
+        summary: "验证发布时服务端实算四门",
+        level: "L1",
+        status: "published",
+        covers: ["发布"],
+        doesNotCover: [],
+        body: "初版正文：发布前先完成双运行时校验。",
+      },
+      "owner",
     );
-    console.log("  [6/6] A7 gate wiring OK (submit + publish consult gates; snapshot persisted)");
+    assert.equal(gateFnRes.ok, true, "A7: fixture function must publish on cold start");
+    const gateFnId = gateFnRes.data.functionId;
+    const gateLiveV1 = gateFnRes.data.currentRevisionId;
+
+    const gateDraft = engine.createFunctionRevisionDraft(
+      gateFnId,
+      {
+        body: "候选正文：发布前必须完成双运行时校验，并逐项留存证据。",
+        whyChange: "A7 发布门禁行为探针",
+        predictionJson: { expectedImpact: "验证发布门禁", metrics: ["发布回归通过率"] },
+        gatesJson: {
+          replay: { status: "pass", exit_code: 0 },
+          no_regression: { status: "pass", failed: 0, passed: 1, baseline: "self-reported-fake" },
+        },
+      },
+      "owner",
+    );
+    assert.equal(gateDraft.ok, true, "A7: candidate draft must be creatable");
+    const gateDraftId = gateDraft.data.revisionId;
+    assert.equal(JSON.stringify(gateDraft.data.gatesJson), "{}", "A7: caller-supplied gatesJson must never be persisted at draft time");
+
+    // (1) self-reported replay/no_regression pass evidence must NOT publish.
+    const blockedBySelfReport = engine.publishFunctionRevision(gateDraftId, "owner");
+    assert.equal(blockedBySelfReport.ok, false, "A7: self-reported gatesJson must not publish a revision of a live function");
+    assert.equal(blockedBySelfReport.code, "ADMISSION_GATE_FAILED");
+    assert.match(String(blockedBySelfReport.message), /replay=not_run/);
+    assert.match(String(blockedBySelfReport.message), /no_regression=not_run/);
+    assert.match(String(blockedBySelfReport.message), /阻断门=replay、no_regression/);
+    assert.equal(engine.getFunctionDetail(gateFnId).data.currentRevisionId, gateLiveV1, "A7: blocked publish must not switch live");
+
+    // (2) active case contract added (replay pass) but no observed samples -> no_regression blocks.
+    const gateCase = engine.addFunctionCase(
+      gateFnId,
+      { kind: "golden", sourceKind: "manual", title: "A7双运行时", expectedBehavior: "双运行时校验", avoidBehavior: "" },
+      "owner",
+    );
+    assert.equal(gateCase.ok, true, "A7: active case must be addable");
+    const blockedNoSamples = engine.publishFunctionRevision(gateDraftId, "owner");
+    assert.equal(blockedNoSamples.ok, false, "A7: replay pass alone must not bypass no_regression");
+    assert.equal(blockedNoSamples.code, "ADMISSION_GATE_FAILED");
+    assert.match(String(blockedNoSamples.message), /replay=pass/);
+    assert.match(String(blockedNoSamples.message), /阻断门=no_regression/);
+    assert.equal(engine.getFunctionDetail(gateFnId).data.currentRevisionId, gateLiveV1);
+
+    // (3) real live baseline samples (v1) + candidate trial samples bound to the draft via revisionId.
+    for (let i = 0; i < 3; i += 1) {
+      const liveOut = engine.recordFunctionOutcome(gateFnId, true, `live baseline ${i}`, "owner", { actorKind: "human" });
+      assert.equal(liveOut.ok, true, `A7: live outcome ${i} failed: ${liveOut.message ?? ""}`);
+      assert.equal(liveOut.data.trial, false);
+      assert.equal(liveOut.data.revisionId, gateLiveV1);
+      const trialOut = engine.recordFunctionOutcome(gateFnId, true, `candidate trial ${i}`, "owner", {
+        actorKind: "human",
+        revisionId: gateDraftId,
+      });
+      assert.equal(trialOut.ok, true, `A7: candidate trial outcome ${i} failed: ${trialOut.message ?? ""}`);
+      assert.equal(trialOut.data.trial, true);
+      assert.equal(trialOut.data.revisionId, gateDraftId);
+    }
+
+    const publishedGate = engine.publishFunctionRevision(gateDraftId, "owner");
+    assert.equal(publishedGate.ok, true, `A7: publish with real evidence failed: ${publishedGate.code ?? ""} ${publishedGate.message ?? ""}`);
+    const gateSnapshot = publishedGate.data.revision.gatesJson;
+    assert.equal(gateSnapshot.replay.status, "pass");
+    assert.equal(gateSnapshot.no_regression.status, "pass");
+    assert.equal(gateSnapshot.no_regression.failed, 0);
+    assert.equal(gateSnapshot.no_regression.baseline, gateLiveV1, "A7: baseline must be the server-taken CURRENT live revision");
+    assert.notEqual(gateSnapshot.no_regression.baseline, "self-reported-fake", "A7: self-reported baseline locator must be ignored");
+    assert.equal(gateSnapshot._policy.baselineRevisionId, gateLiveV1);
+    assert.equal(gateSnapshot._policy.candidateRevisionId, gateDraftId);
+    assert.equal(gateSnapshot.overall, "pass");
+    assert.deepEqual(gateSnapshot._policy.blocking, []);
+    assert.equal(publishedGate.data.detail.currentRevisionId, gateDraftId);
+    console.log("  [6/6] A7 publish gate behaviour OK (self-report ignored; replay + no_regression server-computed; baseline=live)");
 
     // ── Test 7 (B1): a proposal crossing into `ready` must reach a human ─────────────────────
     // Two tiers, both failable: (a) no live agent -> sf_attention row; (b) live agent -> real L1
@@ -603,12 +759,77 @@ async function main() {
       "owner",
     );
     assert.equal(repairRev.ok, true);
-    const repairedUnblock = engine.setFunctionStatus(guardFnId, "published", "owner", "修复后解冻", {
-      actorKind: "human",
-      unblockRevisionId: repairRev.data.revisionId,
-    });
-    assert.equal(repairedUnblock.ok, true, "C2#4: human + newer repair revision must unfreeze");
+    const repairRevId = repairRev.data.revisionId;
+    const guardLiveRev = engine.getFunctionDetail(guardFnId).data.currentRevisionId;
+    const repairUnblockBody = { actorKind: "human", unblockRevisionId: repairRevId };
+
+    // v2.9 hard gates: unfreezing by binding a repair revision truly PUBLISHES that revision, so
+    // it goes through the same server-computed gate as every other publish port. First attempt has
+    // no prediction -> PREDICTION_REQUIRED (the older UNBLOCK guard still held too).
+    const noPredRepair = engine.setFunctionStatus(guardFnId, "published", "owner", "修复后解冻", repairUnblockBody);
+    assert.equal(noPredRepair.ok, false, "C2#4: a prediction-less repair revision must not unfreeze");
+    assert.equal(noPredRepair.code, "PREDICTION_REQUIRED");
+    assert.equal(engine.getFunctionDetail(guardFnId).data.status, "blocked");
+
+    const repairPred = engine.updateFunctionRevisionDraft(
+      repairRevId,
+      { predictionJson: { expectedImpact: "补齐双运行时校验，降低再次失败", metrics: ["回归成功率"] } },
+      "owner",
+    );
+    assert.equal(repairPred.ok, true, "C2#4: prediction update on the repair draft must succeed");
+
+    // Prediction alone is not evidence: server recomputes replay + no_regression (both not_run).
+    const noEvidenceRepair = engine.setFunctionStatus(guardFnId, "published", "owner", "修复后解冻", repairUnblockBody);
+    assert.equal(noEvidenceRepair.ok, false, "C2#4: prediction alone must not pass the four gates");
+    assert.equal(noEvidenceRepair.code, "ADMISSION_GATE_FAILED");
+    assert.match(String(noEvidenceRepair.message), /replay=not_run/);
+    assert.match(String(noEvidenceRepair.message), /no_regression=not_run/);
+    assert.equal(engine.getFunctionDetail(guardFnId).data.status, "blocked");
+
+    // Active acceptance case whose expected tokens hit the repair revision body.
+    const repairCase = engine.addFunctionCase(
+      guardFnId,
+      { kind: "golden", sourceKind: "manual", title: "修复修订覆盖双运行时校验", expectedBehavior: "双运行时校验", avoidBehavior: "" },
+      "owner",
+    );
+    assert.equal(repairCase.ok, true, "C2#4: active acceptance case for the repair must be addable");
+    const replayOnlyRepair = engine.setFunctionStatus(guardFnId, "published", "owner", "修复后解冻", repairUnblockBody);
+    assert.equal(replayOnlyRepair.ok, false, "C2#4: replay pass with no candidate trial samples must still block");
+    assert.equal(replayOnlyRepair.code, "ADMISSION_GATE_FAILED");
+    assert.match(String(replayOnlyRepair.message), /replay=pass/);
+    assert.match(String(replayOnlyRepair.message), /no_regression=not_run/);
+    assert.equal(engine.getFunctionDetail(guardFnId).data.status, "blocked");
+
+    // Candidate trial samples bound to the repair revision via revisionId. Live baseline is 0/3
+    // (the three failures that tripped the breaker); trials must NOT touch the live breaker.
+    for (let i = 0; i < 3; i += 1) {
+      const trial = engine.recordFunctionOutcome(guardFnId, true, `repair trial ${i}`, "owner", {
+        actorKind: "human",
+        revisionId: repairRevId,
+      });
+      assert.equal(trial.ok, true, `C2#4: candidate trial outcome ${i} failed: ${trial.message ?? ""}`);
+      assert.equal(trial.data.trial, true);
+      assert.equal(trial.data.revisionId, repairRevId);
+      assert.equal(trial.data.circuitBroken, false);
+    }
+    const beforeRepairUnblock = engine.getFunctionDetail(guardFnId).data;
+    assert.equal(beforeRepairUnblock.status, "blocked", "C2#4: candidate trial samples must not flip the live breaker");
+    assert.equal(Number(beforeRepairUnblock.failureStreak), 3, "C2#4: candidate trial samples must not touch live failure_streak");
+
+    const repairedUnblock = engine.setFunctionStatus(guardFnId, "published", "owner", "修复后解冻", repairUnblockBody);
+    assert.equal(
+      repairedUnblock.ok,
+      true,
+      `C2#4: human + newer repair revision + real evidence must unfreeze: ${repairedUnblock.code ?? ""} ${repairedUnblock.message ?? ""}`,
+    );
     assert.equal(repairedUnblock.data.status, "published");
+    assert.equal(repairedUnblock.data.currentRevisionId, repairRevId, "C2#4: unfreeze must truly publish the repair revision");
+    const repairedSnapshot = repairedUnblock.data.revisions.find((r) => r.revisionId === repairRevId)?.gatesJson;
+    assert.ok(repairedSnapshot, "C2#4: repaired revision must expose its server-computed gates snapshot");
+    assert.equal(repairedSnapshot.replay.status, "pass");
+    assert.equal(repairedSnapshot.no_regression.status, "pass");
+    assert.equal(repairedSnapshot._policy.baselineRevisionId, guardLiveRev);
+    assert.equal(repairedSnapshot._policy.candidateRevisionId, repairRevId);
 
     // #5 permanent forgetting
     const forgetMem = engine.writeMemory({

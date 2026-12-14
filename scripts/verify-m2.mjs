@@ -238,15 +238,92 @@ await test("3. sffunction@1 / SKILL.md import/export, live ctx.skills provider &
       "owner",
     );
     assert.equal(fixDraft.ok, true, "C2#4: repair revision draft must be creatable");
+    const fixDraftId = fixDraft.data.revisionId;
+    const blockedDetail = handle.engine.getFunctionDetail(fnId).data;
+    const liveRevBeforeUnblock = blockedDetail.currentRevisionId;
+    assert.equal(blockedDetail.status, "blocked");
+    assert.equal(Number(blockedDetail.failureStreak), 3, "breaker fixture must start with three consecutive live failures");
 
-    // Owner unblocks -> returns to DSH skills catalog with streak=0
-    const unblockRes = await callApi(handle.panelHandler, "PATCH", `/superfish/api/functions/${fnId}/status`, {
-      status: "published",
-      reason: "fixed",
-      unblockRevisionId: fixDraft.data.revisionId,
-    });
-    assert.equal(unblockRes.statusCode, 200);
+    const unblockBody = { status: "published", reason: "fixed", unblockRevisionId: fixDraftId };
+
+    // v2.9 hard gates: unfreezing by publishing the repair revision goes through the SAME
+    // server-computed gate as every other publish port. No prediction yet -> PREDICTION_REQUIRED,
+    // breaker stays tripped and the skill stays evicted from ctx.skills.
+    const noPredUnblock = await callApi(handle.panelHandler, "PATCH", `/superfish/api/functions/${fnId}/status`, unblockBody);
+    assert.equal(noPredUnblock.statusCode, 400, "unfreeze without a prediction must be refused by the server gate");
+    assert.equal(noPredUnblock.json?.ok, false);
+    assert.equal(noPredUnblock.json?.error?.code, "PREDICTION_REQUIRED");
+    assert.equal(handle.engine.getFunctionDetail(fnId).data.status, "blocked", "refused unfreeze must leave the breaker tripped");
+    assert.equal((await registeredProvider.list()).length, 0, "refused unfreeze must not re-admit the skill");
+
+    // Add a non-empty prediction (no case / no samples yet). Self-reported evidence is not a thing
+    // here: the server recomputes replay and no_regression, both `not_run`, so the gate still blocks.
+    const predUpd = handle.engine.updateFunctionRevisionDraft(
+      fixDraftId,
+      { predictionJson: { expectedImpact: "修复连续失败：补齐双运行时校验", metrics: ["回归成功率"] } },
+      "owner",
+    );
+    assert.equal(predUpd.ok, true, "prediction update on the repair draft must succeed");
+    const noCaseUnblock = await callApi(handle.panelHandler, "PATCH", `/superfish/api/functions/${fnId}/status`, unblockBody);
+    assert.equal(noCaseUnblock.statusCode, 400, "unfreeze with prediction only must still be blocked by the four gates");
+    assert.equal(noCaseUnblock.json?.ok, false);
+    assert.equal(noCaseUnblock.json?.error?.code, "ADMISSION_GATE_FAILED");
+    assert.match(String(noCaseUnblock.json?.error?.message ?? ""), /replay=not_run/);
+    assert.match(String(noCaseUnblock.json?.error?.message ?? ""), /no_regression=not_run/);
+    assert.equal(handle.engine.getFunctionDetail(fnId).data.status, "blocked");
+
+    // Active acceptance case: its expected tokens must hit the revised body (deterministic replay).
+    const fixCase = handle.engine.addFunctionCase(
+      fnId,
+      {
+        kind: "golden",
+        sourceKind: "manual",
+        title: "修复修订必须覆盖双运行时校验",
+        expectedBehavior: "双运行时校验",
+        avoidBehavior: "",
+      },
+      "owner",
+    );
+    assert.equal(fixCase.ok, true, "active acceptance case for the repair revision must be creatable");
+    const noSamplesUnblock = await callApi(handle.panelHandler, "PATCH", `/superfish/api/functions/${fnId}/status`, unblockBody);
+    assert.equal(noSamplesUnblock.statusCode, 400, "unfreeze without real observed samples must still be blocked");
+    assert.equal(noSamplesUnblock.json?.ok, false);
+    assert.equal(noSamplesUnblock.json?.error?.code, "ADMISSION_GATE_FAILED");
+    assert.match(String(noSamplesUnblock.json?.error?.message ?? ""), /replay=pass/);
+    assert.match(String(noSamplesUnblock.json?.error?.message ?? ""), /no_regression=not_run/);
+    assert.match(String(noSamplesUnblock.json?.error?.message ?? ""), /阻断门=no_regression/);
+    assert.equal(handle.engine.getFunctionDetail(fnId).data.status, "blocked");
+
+    // Real candidate trial samples, recorded WITH revisionId. Trial results are isolated from the
+    // live breaker: the function must remain blocked / streak=3 until the owner publishes.
+    for (let i = 0; i < 3; i += 1) {
+      const trial = handle.engine.recordFunctionOutcome(fnId, true, `candidate trial ${i}`, "owner", {
+        actorKind: "human",
+        revisionId: fixDraftId,
+      });
+      assert.equal(trial.ok, true, `candidate trial outcome ${i} failed: ${trial.message ?? ""}`);
+      assert.equal(trial.data.trial, true);
+      assert.equal(trial.data.revisionId, fixDraftId);
+      assert.equal(trial.data.circuitBroken, false);
+    }
+    const stillBlocked = handle.engine.getFunctionDetail(fnId).data;
+    assert.equal(stillBlocked.status, "blocked", "candidate trial samples must not flip the live breaker");
+    assert.equal(Number(stillBlocked.failureStreak), 3, "candidate trial samples must not touch live failure_streak");
+
+    // Owner unblocks with real evidence (live baseline 0/3 vs candidate trial 3/3, replay pass)
+    // -> the bound revision is truly published and the function returns to ctx.skills with streak=0.
+    const unblockRes = await callApi(handle.panelHandler, "PATCH", `/superfish/api/functions/${fnId}/status`, unblockBody);
+    assert.equal(unblockRes.statusCode, 200, `unfreeze with full evidence failed: ${JSON.stringify(unblockRes.json).slice(0, 500)}`);
     assert.equal(unblockRes.json.data.failureStreak, 0);
+    assert.equal(unblockRes.json.data.currentRevisionId, fixDraftId, "unfreeze must publish the bound repair revision");
+    const afterUnblockDetail = handle.engine.getFunctionDetail(fnId).data;
+    const unblockedRev = afterUnblockDetail.revisions.find((r) => r.revisionId === fixDraftId);
+    assert.ok(unblockedRev, "unblocked revision must be visible in function detail");
+    assert.equal(unblockedRev.gatesJson.replay.status, "pass");
+    assert.equal(unblockedRev.gatesJson.no_regression.status, "pass");
+    assert.equal(unblockedRev.gatesJson._policy.baselineRevisionId, liveRevBeforeUnblock);
+    assert.equal(unblockedRev.gatesJson._policy.candidateRevisionId, fixDraftId);
+    assert.equal(unblockedRev.gatesJson.no_regression.baseline, liveRevBeforeUnblock);
     const afterUnblockList = await registeredProvider.list();
     assert.equal(afterUnblockList.length, 1);
 

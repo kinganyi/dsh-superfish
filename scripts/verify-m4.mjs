@@ -440,7 +440,61 @@ async function main() {
       });
       assert.equal(tagRes.ok, true);
       assert.ok(tagRes.data.distilledCaseId);
-      console.log("  [3/5] Reject-with-Reason negative case + Snooze attention decay (0->1->2) + L1 case tagging OK");
+
+      // ── v2.9 automatic function_draft: the edit-adopt / reject / case-tag above produced 3 new
+      // active calibration cases for the linked `release-ops` function, so the signal bus
+      // auto-enqueued exactly one function_draft task. Drain it HERE with its own mock LLM
+      // response so the judge tests below are deterministic (otherwise the auto draft — queued
+      // first by created_at — would lease first and steal the judge's mock response).
+      const autoDraftTasks = engine
+        .listAiTasks(50)
+        .data.filter((t) => t.kind === "function_draft" && t.status === "queued");
+      assert.equal(autoDraftTasks.length, 1, "3 new active calibration cases must auto-enqueue exactly one function_draft task");
+      const autoDraftTask = autoDraftTasks[0];
+      assert.equal(autoDraftTask.scope, `function:${fnId}`);
+      assert.equal(autoDraftTask.payload.trigger, "signal_threshold", "auto draft payload must record its signal trigger");
+      assert.ok(Array.isArray(autoDraftTask.payload.caseIds) && autoDraftTask.payload.caseIds.length === 3,
+        `auto draft payload must pin the 3 new case ids, got ${JSON.stringify(autoDraftTask.payload.caseIds)}`);
+      const liveRevBeforeAutoDraft = engine.getFunctionDetail(fnId).data.currentRevisionId;
+      mockLlmQueue.push([
+        {
+          type: "text-delta",
+          delta: JSON.stringify({
+            body: "# 发布与验证规范（校准修订稿）\n\n发布前必须完成系统 Node 与 DSH Electron Node 双运行时校验，并先完成三库热备份；任何一项失败都不得切换生效。",
+            covers: ["发布", "回归测试"],
+            doesNotCover: ["直接改代码"],
+            steps: [
+              {
+                title: "双运行时全量校验",
+                instruction: "依次运行系统 Node 与 DSH Electron Node 的验收脚本并留存完整输出。",
+                acceptance: "两条运行时均 EXIT 0",
+                evidenceRequired: true,
+              },
+            ],
+            whyChange: "校准案例要求把双运行时门禁与热备份前置写进正文",
+            rootCause: "旧正文只写“验证双运行时”，未写明热备份前置与双运行时全量要求",
+            prediction: { expectedImpact: "发布回归通过率提升", metrics: ["双运行时门禁通过率"] },
+          }),
+        },
+        { type: "finish", reason: { kind: "stop" } },
+      ]);
+      const tickAutoDraft = await aiWorker.tick();
+      assert.equal(tickAutoDraft.status, "done", `auto function_draft drain failed: ${JSON.stringify(tickAutoDraft)}`);
+      assert.equal(tickAutoDraft.taskId, autoDraftTask.taskId);
+      assert.equal(tickAutoDraft.action, "FUNCTION_DRAFT_PROPOSED");
+      const autoDraftRev = engine.getFunctionDetail(fnId).data.revisions.find((r) => r.revisionId === tickAutoDraft.proposalId);
+      assert.ok(autoDraftRev, "auto function_draft must create a revision");
+      assert.equal(autoDraftRev.status, "proposed", "auto draft must never auto-publish");
+      assert.ok(Object.keys(autoDraftRev.predictionJson ?? {}).length > 0, "auto draft revision must carry a non-empty prediction");
+      assert.deepEqual(
+        [...autoDraftRev.contextJson.calibrationCaseIds].sort(),
+        [...autoDraftTask.payload.caseIds].sort(),
+        "revision context must persist the same case ids actually selected for drafting (order-insensitive)",
+      );
+      assert.equal(autoDraftRev.contextJson.autoTrigger, "signal_threshold");
+      assert.equal(engine.getFunctionDetail(fnId).data.currentRevisionId, liveRevBeforeAutoDraft,
+        "auto draft must not switch the live revision");
+      console.log("  [3/5] Reject-with-Reason negative case + Snooze attention decay (0->1->2) + L1 case tagging + auto function_draft drain OK");
 
       // ── Test 4: 3-Stage Lock-Free AiTaskWorker with Mock DSH ctx.llm.stream
       // 4a. NEW verdict -> creates proposal, runs preflight, enters Ready inbox
