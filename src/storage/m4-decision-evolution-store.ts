@@ -1226,38 +1226,14 @@ export class M4DecisionEvolutionStore {
     });
   }
 
-  // ── v2.2 Unmount Strongest Negative Signal + High-Risk Approvals ──────────
-
-  recordUnmountFeedbackSignal(botId: string, functionId: string, actorId: string): {
-    readonly signalId: string;
-    readonly distilledCaseId: string | null;
-  } {
-    const bot = this.controlDb.prepare("SELECT name FROM sf_bots WHERE bot_id = ?").get(botId);
-    const fn = this.controlDb.prepare("SELECT name, slug FROM sf_functions WHERE function_id = ?").get(functionId);
-    const botName = bot ? String(bot.name) : botId;
-    const fnName = fn ? String(fn.name) : functionId;
-    return this.recordSignalAndDistill({
-      kind: "reject_reason",
-      targetKind: "bot_function_unmount",
-      targetId: functionId,
-      scopeId: fn ? String(fn.slug) : functionId,
-      actor: actorId,
-      payload: {
-        summary: `从「${botName}」主动卸载职能「${fnName}」（最强负反馈信号）`,
-        botId,
-        botName,
-        functionId,
-        functionName: fnName,
-      },
-      silentCase: {
-        kind: "negative",
-        sourceKind: "reject_reason",
-        title: `主动卸载负反馈：${botName} 卸载 ${fnName}`,
-        expectedBehavior: `复核职能「${fnName}」的适用边界与 does_not_cover，确保匹配「${botName}」真实场景`,
-        avoidBehavior: `避免未核对边界就将「${fnName}」继续挂载给「${botName}」`,
-      },
-    });
-  }
+  // ── High-Risk Approvals ───────────────────────────────────────────────────
+  //
+  // v2.7 C6: `recordUnmountFeedbackSignal` was DELETED (PM ruling, do not re-add).
+  //
+  // Unmounting a Function from a BOT is frequently a re-assignment (調岗 / 重新分工) rather than a
+  // rejection of that Function, so auto-writing a negative example would pollute the Function's
+  // score with a signal it never earned. The two were deliberately decoupled before; the dead method
+  // only created a risk of someone "helpfully" wiring it back in. Unmount now records NO signal.
 
   listPendingHighRiskApprovals(): readonly PendingApprovalCardView[] {
     const rows = this.controlDb

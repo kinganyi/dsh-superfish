@@ -894,10 +894,7 @@ export interface StoragePort {
   };
   completeAiTask(taskId: string, actualUnits: number, result: Record<string, unknown>): void;
   parkAiTask(taskId: string, reasonCode: string, detail: Record<string, unknown>): void;
-  recordUnmountFeedbackSignal(botId: string, functionId: string, actorId: string): {
-    readonly signalId: string;
-    readonly distilledCaseId: string | null;
-  };
+  // v2.7 C6: `recordUnmountFeedbackSignal` removed (see m4 store comment). Unmount records no signal.
   listPendingHighRiskApprovals(): readonly PendingApprovalCardView[];
   decideHighRiskApproval(params: {
     readonly approvalId: string;

@@ -1415,7 +1415,7 @@ export class M3MemoryVaultStore {
             node: {
               kind: "event",
               id: `triage:${String(triage.batch_id)}:${String(segId)}`,
-              title: `语料粗筛：${String(triage.verdict)}（批次 ${String(triage.batch_id)}）`,
+              title: `语料粗筛：${String(triage.verdict)}（来源：历史语料片段）`,
               excerpt: String(triage.reason || `粗筛结论 ${String(triage.verdict)}`),
               timestamp: String(triage.triaged_at),
               meta: {

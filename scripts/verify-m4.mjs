@@ -221,8 +221,16 @@ async function main() {
       assert.ok(coldProp.data.storyCard.coldStartNote?.includes("全新领域"));
 
       // Ensure ZERO DB/gate jargon leaks into human-facing Story Card strings
-      const cardText = JSON.stringify(coldProp.data.storyCard);
-      for (const banned of ["mem_admissions", "gates_json", "sf_function_cases", "sqlite", "replay_gate"]) {
+      // v2.7 C5: ban internal identifiers from the HUMAN-FACING copy of the card.
+      //
+      // `provenanceId` / `provenanceKind` are deliberately excluded from the scan: they are
+      // machine-readable locators consumed by ProvenanceDrawer for two-hop traceback (`adm_…` /
+      // `func_…`), not human copy. Scanning them would force us to strip a pointer the UI
+      // legitimately needs — the bug was the `anb_…` batch id reaching `依据：` prose, not the
+      // structured locator living in its own field.
+      const { provenanceId: _provId, provenanceKind: _provKind, ...humanCard } = coldProp.data.storyCard;
+      const cardText = JSON.stringify(humanCard);
+      for (const banned of ["mem_admissions", "gates_json", "sf_function_cases", "sqlite", "replay_gate", "anb_", "adm_", "analysis:", "prj_", "ses_"]) {
         assert.equal(cardText.includes(banned), false, `Found technical jargon "${banned}" in human story card!`);
       }
 
