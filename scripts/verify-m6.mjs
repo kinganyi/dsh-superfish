@@ -368,7 +368,26 @@ async function main() {
       // ── Test 3: Real DSH 0.3.0 Tiered Question Interception & Blocking Promise
       // Start HTTP server to test human answer unblocking over real HTTP route too
       server = createServer((req, res) => void panelHandler(req, res));
-      await new Promise((r) => server.listen(0, "127.0.0.1", r));
+      // `listen(0)` can hand out a Chromium/undici blocked port (bad port -> fetch failed); re-bind.
+      {
+        const FORBIDDEN_HTTP_PORTS = new Set([
+          1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101,
+          102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389,
+          427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636,
+          989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+          6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+        ]);
+        let boundPort = 0;
+        for (let attempt = 0; attempt < 10; attempt += 1) {
+          await new Promise((r) => server.listen(0, "127.0.0.1", r));
+          const address = server.address();
+          boundPort = address && typeof address === "object" ? address.port : 0;
+          if (boundPort > 0 && !FORBIDDEN_HTTP_PORTS.has(boundPort)) break;
+          await new Promise((r) => server.close(r));
+          boundPort = 0;
+        }
+        if (boundPort === 0) throw new Error("verify-m6: could not bind a fetch-safe ephemeral port after 10 attempts");
+      }
       const baseUrl = `http://127.0.0.1:${server.address().port}/superfish/api`;
 
       // Register an unrelated online session -> MUST NEVER receive misdirected steer when leader has no bound session!

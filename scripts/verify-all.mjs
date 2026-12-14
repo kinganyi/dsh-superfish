@@ -30,6 +30,7 @@ const steps = [
   { name: "verify-v27-scorecard (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v27-scorecard.mjs")] },
   { name: "verify-v27-graph-memory (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v27-graph-memory.mjs")] },
   { name: "verify-v29-admission-ai (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v29-admission-ai.mjs")] },
+  { name: "verify-function-admission (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-function-admission.mjs")] },
   { name: "verify-v29-loop-closure (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v29-loop-closure.mjs")] },
   { name: "verify-v29-memory-closure (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v29-memory-closure.mjs")] },
 ];
@@ -136,6 +137,12 @@ if (electronExe) {
     name: "verify-v29-admission-ai (DSH Electron Node v24.22.3)",
     cmd: electronExe,
     args: [join(PLUGIN_DIR, "scripts", "verify-v29-admission-ai.mjs")],
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
+  });
+  steps.push({
+    name: "verify-function-admission (DSH Electron Node v24.22.3)",
+    cmd: electronExe,
+    args: [join(PLUGIN_DIR, "scripts", "verify-function-admission.mjs")],
     env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
   });
   steps.push({

@@ -144,14 +144,34 @@ function createEventHub() {
  * Starts a real loopback HTTP server forwarding to `panelHandler` with mutable peer control
  * so tests can exercise both owner and non-owner/external-token transport paths identically to DSH.
  */
+// `listen(0)` on Windows can hand out a port on Chromium/undici's blocked-port list, which makes
+// fetch fail with `bad port` (seen as a flaky `TypeError: fetch failed`). Re-bind until safe
+// (same pattern as verify-m5).
+const FORBIDDEN_HTTP_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101,
+  102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389,
+  427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601, 636,
+  989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+  6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]);
+async function listenOnSafePort(server) {
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+    const address = server.address();
+    const boundPort = address && typeof address === "object" ? address.port : 0;
+    if (boundPort > 0 && !FORBIDDEN_HTTP_PORTS.has(boundPort)) return boundPort;
+    await new Promise((resolveClose) => server.close(resolveClose));
+  }
+  throw new Error("verify-corpus-v3: could not bind a fetch-safe ephemeral port after 10 attempts");
+}
+
 async function startPanelHttpServer(panelHandler, initialPeer = { principal: { kind: "owner" } }) {
   let activePeer = initialPeer;
   const server = createServer((req, res) => {
     void panelHandler(req, res, activePeer);
   });
-  await new Promise((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
-  const addr = server.address();
-  const baseUrl = `http://127.0.0.1:${addr.port}/superfish/api`;
+  const port = await listenOnSafePort(server);
+  const baseUrl = `http://127.0.0.1:${port}/superfish/api`;
 
   async function request(method, path, body, extraHeaders = {}) {
     const rawBody = body === undefined ? undefined : (typeof body === "string" ? body : JSON.stringify(body));

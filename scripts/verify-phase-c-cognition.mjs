@@ -11,11 +11,12 @@
  *      - Existing `mem_links` survive rebuild; legacy `episode` rows flip 100% to `decay_class='fast'`.
  *      - Isolated copy of real prod `control.sqlite` + `memory.sqlite` migrates losslessly to v6 / v5,
  *        `schema_edition='v2.5-unified'`, `foreign_key_check=0`, `integrity_check=ok`, prod untouched.
- *  T2. Phase C1 `superfish_remember` positive/negative closed loop + 21 tools real DSH validation:
+ *  T2. Phase C1 `superfish_remember` positive/negative closed loop + 22 tools real DSH validation:
  *      - Bound BOT default write (`kind='lesson'`, `scopeKind='bot'`), dedup, forbidden `episode` / `session`,
  *        unbound session `MEMORY_SCOPE_UNRESOLVED`, tombstoned `MEMORY_TOMBSTONED`, atomic same-scope
- *        `supersedesEntryId` + cross-scope rejection, 21 tools real `assertToolDefinition` /
- *        `assertSupportedJsonSchema`, and `createToolsEngineProxy` blocking function write/publish/merge.
+ *        `supersedesEntryId` + cross-scope rejection, 22 tools real `assertToolDefinition` /
+ *        `assertSupportedJsonSchema` (including `superfish_record_function_outcome`), and
+ *        `createToolsEngineProxy` blocking function write/publish/merge.
  *  T3. Phase C2 `vault_tag` extraction (frontmatter + inline), noise immunity (code fence / heading / URL / hex),
  *      `backfillVaultTags` idempotency, and rollback cleanup/restore.
  *  T4. Phase C2 `mem_links` 4-type algorithmic batch graph (`supersedes`, `provenance`, `semantic`, `same_scope`),
@@ -534,8 +535,8 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
   }
 });
 
-// ── T2: Phase C1 superfish_remember positive/negative closed loop + 21 tools real host validation ──
-await test("T2. Phase C1 superfish_remember closed loop, supersedes atomicity, 21 tools real validator & Proxy blocks", async () => {
+// ── T2: Phase C1 superfish_remember positive/negative closed loop + 22 tools real host validation ──
+await test("T2. Phase C1 superfish_remember closed loop, supersedes atomicity, 22 tools real validator & Proxy blocks", async () => {
   const dir = makeTempDir("t2-remember");
   const host = createMockHost({ validateToolsWithRealHost: true });
   const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
@@ -543,18 +544,19 @@ await test("T2. Phase C1 superfish_remember closed loop, supersedes atomicity, 2
     const { engine } = handle;
     const proxy = createToolsEngineProxy(engine);
 
-    // 2a. Verify all 21 tools pass real DSH assertToolDefinition & assertSupportedJsonSchema
-    const all21 = buildAllSuperfishToolDefinitions({
+    // 2a. Verify all 22 tools pass real DSH assertToolDefinition & assertSupportedJsonSchema
+    const all22 = buildAllSuperfishToolDefinitions({
       engine: proxy,
       questionRouter: handle.questionRouter,
       steeringDispatcher: handle.steeringDispatcher,
       channelNotifier: handle.channelNotifier,
       outbox: handle.outbox,
     });
-    assert.equal(all21.length, 21, `Expected 21 native tools, got ${all21.length}`);
-    assert.equal(host.registeredTools.size, 21);
+    assert.equal(all22.length, 22, `Expected 22 native tools, got ${all22.length}`);
+    assert.equal(host.registeredTools.size, 22);
+    assert.ok(all22.some((d) => d.name === "superfish_record_function_outcome"), "22nd outcome tool must be present");
     assert.equal(handle.toolRegistrationErrors.length, 0);
-    for (const def of all21) {
+    for (const def of all22) {
       validateToolWithRealHost(def);
     }
 
@@ -1374,7 +1376,8 @@ await test("T8. Phase C3/C4 Function HTTP PATCH edit, publish->skills sync, 409 
     assert.ok(patchRes.json.data.body.includes("SENTINEL_V2_SKILL_BODY"));
     assert.deepEqual(patchRes.json.data.contextJson.covers, ["音画同步", "镜头连贯"]);
 
-    // 8b. POST /functions/revisions/:revId/publish: non-owner -> 403; owner -> 200 + v1 superseded + ctx.skills updated
+    // 8b. POST /functions/revisions/:revId/publish: non-owner -> 403; server hard gates must still
+    // be satisfied before the owner can publish (v2.9) + v1 superseded + ctx.skills updated
     const guestPub = await callApi(
       panelHandler,
       "POST",
@@ -1385,6 +1388,53 @@ await test("T8. Phase C3/C4 Function HTTP PATCH edit, publish->skills sync, 409 
     assert.equal(guestPub.statusCode, 403);
     assert.equal(guestPub.json.error.code, "OWNER_REQUIRED");
 
+    // v2.9 hard gates: a prediction alone is NOT enough for a revision of a live function. The
+    // server recomputes replay over active cases and no_regression over real observed samples;
+    // with neither there is nothing to verify, so the publish must be refused (no synthetic pass).
+    const ownerPubNoEvidence = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/functions/revisions/${rev2Id}/publish`,
+      {},
+      OWNER_PEER,
+    );
+    assert.equal(ownerPubNoEvidence.statusCode, 400, "publish without replay case / observed samples must be blocked");
+    assert.equal(ownerPubNoEvidence.json?.ok, false);
+    assert.equal(ownerPubNoEvidence.json?.error?.code, "ADMISSION_GATE_FAILED");
+    assert.match(String(ownerPubNoEvidence.json?.error?.message ?? ""), /replay=not_run/);
+    assert.match(String(ownerPubNoEvidence.json?.error?.message ?? ""), /no_regression=not_run/);
+    assert.equal(engine.getFunctionDetail(fnMain.functionId).data.currentRevisionId, rev1Id, "blocked publish must not switch live");
+
+    // Real evidence: an active golden case whose expected tokens hit the patched revision text,
+    // 3 live baseline outcomes (v1), and 3 candidate trial outcomes bound to rev2 via revisionId.
+    const rev2Case = engine.addFunctionCase(
+      fnMain.functionId,
+      {
+        kind: "golden",
+        sourceKind: "manual",
+        title: "精修稿必须覆盖音画对齐步骤",
+        expectedBehavior: "核对旁白与字幕时间轴",
+        avoidBehavior: "",
+      },
+      "owner",
+    );
+    assert.equal(rev2Case.ok, true, "active acceptance case for the v2 revision must be creatable");
+    for (let i = 0; i < 3; i += 1) {
+      const liveOutcome = engine.recordFunctionOutcome(fnMain.functionId, true, `live baseline ${i}`, "owner", {
+        actorKind: "human",
+      });
+      assert.equal(liveOutcome.ok, true, `live baseline outcome ${i} failed: ${liveOutcome.message ?? ""}`);
+      assert.equal(liveOutcome.data.trial, false);
+      assert.equal(liveOutcome.data.revisionId, rev1Id);
+      const trialOutcome = engine.recordFunctionOutcome(fnMain.functionId, true, `candidate trial ${i}`, "owner", {
+        actorKind: "human",
+        revisionId: rev2Id,
+      });
+      assert.equal(trialOutcome.ok, true, `candidate trial outcome ${i} failed: ${trialOutcome.message ?? ""}`);
+      assert.equal(trialOutcome.data.trial, true);
+      assert.equal(trialOutcome.data.revisionId, rev2Id);
+    }
+
     const ownerPub = await callApi(
       panelHandler,
       "POST",
@@ -1392,7 +1442,7 @@ await test("T8. Phase C3/C4 Function HTTP PATCH edit, publish->skills sync, 409 
       {},
       OWNER_PEER,
     );
-    assert.equal(ownerPub.statusCode, 200);
+    assert.equal(ownerPub.statusCode, 200, `publish with real evidence failed: ${JSON.stringify(ownerPub.json).slice(0, 400)}`);
     assert.equal(ownerPub.json.ok, true);
 
     const detailAfterPub = engine.getFunctionDetail(fnMain.functionId).data;
@@ -1451,7 +1501,10 @@ await test("T8. Phase C3/C4 Function HTTP PATCH edit, publish->skills sync, 409 
     ).data;
     const caseA = engine.addFunctionCase(
       srcA.functionId,
-      { kind: "golden", sourceKind: "manual", title: "来源A黄金案例", expectedBehavior: "标点准确" },
+      // v2.9: the case contract is replayed deterministically against the merged revision text
+      // (body + deep-copied steps); the expectation must therefore be hit by the source step
+      // ("核对错别字") that the merge actually carries into the target.
+      { kind: "golden", sourceKind: "manual", title: "来源A黄金案例", expectedBehavior: "核对错别字" },
       "owner",
     ).data;
     const caseB = engine.addFunctionCase(
