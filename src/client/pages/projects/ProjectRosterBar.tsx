@@ -13,6 +13,7 @@ import {
   type BotBriefDto,
   type ProjectMemberRole,
   type ProjectMembershipDto,
+  type SessionDto,
   type StreamDto,
 } from "../../api.ts";
 import { Badge, StatusDot, type Tone } from "../../components/Primitives.tsx";
@@ -30,6 +31,16 @@ const ROLE_OPTIONS: readonly SfSelectOption<ProjectMemberRole>[] = [
   { value: "leader", label: "工作线负责人", hint: "自动接入推进小组 · 负责指定工作线" },
   { value: "worker", label: "执行成员", hint: "一线执行岗位 · 使用一线执行预设" },
 ];
+
+function sessionOptionLabel(s: SessionDto): string {
+  const title = s.title?.trim() || s.sessionId;
+  return `${title} · ${s.status}`;
+}
+
+function sessionOptionHint(s: SessionDto): string {
+  const proj = s.projectKey ? `项目 ${s.projectKey}` : "未归属项目";
+  return `${s.botName} · ${proj} · ${s.sessionId.slice(0, 20)}`;
+}
 
 function resolveMemberSessionVisual(m: ProjectMembershipDto): { readonly label: string; readonly tone: Tone } {
   if (m.archived) {
@@ -58,6 +69,7 @@ export function ProjectRosterBar(props: {
   readonly memberships: readonly ProjectMembershipDto[];
   readonly streams: readonly StreamDto[];
   readonly bots: readonly BotBriefDto[];
+  readonly sessions?: readonly SessionDto[];
   readonly openSession?: (sessionId: string) => void;
   readonly onChanged: () => Promise<void> | void;
   readonly onError: (err: { readonly code: string; readonly message: string }) => void;
@@ -67,20 +79,28 @@ export function ProjectRosterBar(props: {
   const [roleDraft, setRoleDraft] = useState<ProjectMemberRole>("pm");
   const [botIdDraft, setBotIdDraft] = useState<string>("");
   const [streamIdDraft, setStreamIdDraft] = useState<string>("");
+  const [existingSessionUid, setExistingSessionUid] = useState<string>("");
   const [autoSpawn, setAutoSpawn] = useState<boolean>(true);
   const [submittingAssign, setSubmittingAssign] = useState<boolean>(false);
   const [spawningId, setSpawningId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
+  const [rebindId, setRebindId] = useState<string | null>(null);
+  const [rebindDraft, setRebindDraft] = useState<string>("");
+  const [bindingId, setBindingId] = useState<string | null>(null);
 
   useEffect(() => {
     setAssigning(false);
     setRoleDraft("pm");
     setBotIdDraft("");
     setStreamIdDraft("");
+    setExistingSessionUid("");
     setAutoSpawn(true);
     setSubmittingAssign(false);
     setSpawningId(null);
     setRemovingId(null);
+    setRebindId(null);
+    setRebindDraft("");
+    setBindingId(null);
   }, [props.projectKey]);
 
   const sortedActive = useMemo(() => {
@@ -110,6 +130,25 @@ export function ProjectRosterBar(props: {
     [props.bots],
   );
 
+  const sessionsForAssignBot = useMemo(
+    () => (botIdDraft ? (props.sessions ?? []).filter((s) => s.botId === botIdDraft) : []),
+    [props.sessions, botIdDraft],
+  );
+
+  const sessionAssignOptions: readonly SfSelectOption[] = useMemo(() => {
+    const base: SfSelectOption[] = [
+      { value: "", label: botIdDraft ? "不绑定 · 由系统拉起新会话" : "先选择 BOT 成员" },
+    ];
+    return [
+      ...base,
+      ...sessionsForAssignBot.map((s) => ({
+        value: s.sessionUid,
+        label: sessionOptionLabel(s),
+        hint: sessionOptionHint(s),
+      })),
+    ];
+  }, [botIdDraft, sessionsForAssignBot]);
+
   const streamOptions: SfSelectOption[] = useMemo(() => {
     const base: SfSelectOption[] =
       roleDraft === "leader"
@@ -131,6 +170,7 @@ export function ProjectRosterBar(props: {
   const handleAssign = async (): Promise<void> => {
     if (!canSubmitAssign) return;
     setSubmittingAssign(true);
+    const bindingExisting = existingSessionUid.length > 0;
     const res = await fetchSuperfish<{
       readonly membership?: ProjectMembershipDto;
       readonly spawn?: { readonly ok: boolean; readonly message?: string; readonly presetId?: string };
@@ -140,7 +180,8 @@ export function ProjectRosterBar(props: {
         role: roleDraft,
         botId: botIdDraft,
         streamId: roleDraft === "pm" ? null : (streamIdDraft || null),
-        autoSpawn,
+        autoSpawn: bindingExisting ? false : autoSpawn,
+        ...(bindingExisting ? { sessionUid: existingSessionUid } : {}),
       }),
     );
     setSubmittingAssign(false);
@@ -150,7 +191,9 @@ export function ProjectRosterBar(props: {
     }
     const roleLabel = PROJECT_ROLE_META[roleDraft]?.label ?? "项目成员";
     const spawnInfo = res.data.spawn;
-    if (autoSpawn && spawnInfo && !spawnInfo.ok) {
+    if (bindingExisting) {
+      props.onNotice(`已指派${roleLabel}岗位并绑定已有会话`);
+    } else if (autoSpawn && spawnInfo && !spawnInfo.ok) {
       props.onNotice(`已指派${roleLabel}岗位，但自动拉起原生会话未成功：${spawnInfo.message ?? "请稍后手动点击拉起"}`);
     } else if (autoSpawn && spawnInfo?.ok) {
       props.onNotice(`已指派${roleLabel}岗位并自动拉起原生会话`);
@@ -160,6 +203,7 @@ export function ProjectRosterBar(props: {
     setAssigning(false);
     setBotIdDraft("");
     setStreamIdDraft("");
+    setExistingSessionUid("");
     await props.onChanged();
   };
 
@@ -203,6 +247,32 @@ export function ProjectRosterBar(props: {
       return;
     }
     props.onNotice(`已停用「${m.botName}」的${PROJECT_ROLE_META[m.role]?.label ?? "项目"}岗位`);
+    await props.onChanged();
+  };
+
+  const handleRebind = async (m: ProjectMembershipDto): Promise<void> => {
+    if (!rebindDraft || bindingId) return;
+    setBindingId(m.membershipId);
+    const res = await fetchSuperfish<{ readonly membership?: ProjectMembershipDto }>(
+      `/projects/${encodeURIComponent(props.projectKey)}/memberships`,
+      jsonRequestInit({
+        role: m.role,
+        botId: m.botId,
+        streamId: m.role === "pm" ? null : (m.streamId ?? null),
+        sessionUid: rebindDraft,
+        autoSpawn: false,
+        presetId: m.presetId,
+        title: m.title,
+      }),
+    );
+    setBindingId(null);
+    if (!res.ok) {
+      props.onError({ code: res.code, message: `改绑会话失败：${res.message}` });
+      return;
+    }
+    setRebindId(null);
+    setRebindDraft("");
+    props.onNotice(`已把「${m.botName}」的${resolveMemberRoleLabel(m).label}岗位改绑到所选会话`);
     await props.onChanged();
   };
 
@@ -260,7 +330,10 @@ export function ProjectRosterBar(props: {
             ariaLabel="指派 BOT 成员"
             value={botIdDraft}
             options={botOptions}
-            onChange={setBotIdDraft}
+            onChange={(v) => {
+              setBotIdDraft(v);
+              setExistingSessionUid("");
+            }}
             placeholder="请选择 BOT 成员…"
             style={{ minWidth: 170 }}
           />
@@ -274,6 +347,14 @@ export function ProjectRosterBar(props: {
               style={{ minWidth: 175 }}
             />
           )}
+          <SfSelect
+            ariaLabel="绑定已有会话（可选）"
+            value={existingSessionUid}
+            options={sessionAssignOptions}
+            onChange={setExistingSessionUid}
+            disabled={!botIdDraft}
+            style={{ minWidth: 200 }}
+          />
           <label
             style={{
               display: "inline-flex",
@@ -281,16 +362,18 @@ export function ProjectRosterBar(props: {
               gap: 6,
               fontSize: 16,
               color: "var(--sf-ink-2)",
-              cursor: "pointer",
+              cursor: existingSessionUid ? "default" : "pointer",
               userSelect: "none",
+              opacity: existingSessionUid ? 0.55 : 1,
             }}
           >
             <input
               type="checkbox"
-              checked={autoSpawn}
+              checked={existingSessionUid ? false : autoSpawn}
+              disabled={Boolean(existingSessionUid)}
               onChange={(e) => setAutoSpawn(e.target.checked)}
             />
-            <span>同时拉起原生 DSH 会话</span>
+            <span>{existingSessionUid ? "绑定已有会话（不新拉起）" : "同时拉起原生 DSH 会话"}</span>
           </label>
           <button
             type="button"
@@ -401,6 +484,62 @@ export function ProjectRosterBar(props: {
                 >
                   {isRemoving ? "移除中…" : "停用"}
                 </button>
+
+                {(props.sessions ?? []).some((s) => s.botId === m.botId) && (
+                  <button
+                    type="button"
+                    className="sf-btn"
+                    style={{ padding: "2px 7px", fontSize: 16 }}
+                    disabled={isRemoving || isSpawning || bindingId === m.membershipId}
+                    title="把已有会话改绑到该岗位"
+                    onClick={() => {
+                      if (rebindId === m.membershipId) {
+                        setRebindId(null);
+                        setRebindDraft("");
+                      } else {
+                        setRebindId(m.membershipId);
+                        setRebindDraft(m.sessionUid ?? "");
+                      }
+                    }}
+                  >
+                    {rebindId === m.membershipId ? "取消改绑" : "改绑会话"}
+                  </button>
+                )}
+
+                {rebindId === m.membershipId && (() => {
+                  const candidates = (props.sessions ?? []).filter((s) => s.botId === m.botId);
+                  const rebindOptions: SfSelectOption[] = [
+                    {
+                      value: "",
+                      label: candidates.length > 0 ? "请选择要绑定的已有会话…" : "当前没有可绑定的可见根会话",
+                    },
+                    ...candidates.map((s) => ({
+                      value: s.sessionUid,
+                      label: sessionOptionLabel(s),
+                      hint: s.sessionUid === m.sessionUid ? `当前绑定 · ${sessionOptionHint(s)}` : sessionOptionHint(s),
+                    })),
+                  ];
+                  return (
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", flexBasis: "100%" }}>
+                      <SfSelect
+                        ariaLabel="改绑已有会话"
+                        value={rebindDraft}
+                        options={rebindOptions}
+                        onChange={setRebindDraft}
+                        disabled={candidates.length === 0}
+                        style={{ minWidth: 200, flex: 1 }}
+                      />
+                      <button
+                        type="button"
+                        className="sf-btn sf-btn-primary"
+                        disabled={!rebindDraft || bindingId === m.membershipId}
+                        onClick={() => void handleRebind(m)}
+                      >
+                        {bindingId === m.membershipId ? "改绑中…" : "确认改绑"}
+                      </button>
+                    </div>
+                  );
+                })()}
               </div>
             );
           })}
