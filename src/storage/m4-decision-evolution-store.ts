@@ -1719,9 +1719,13 @@ export class M4DecisionEvolutionStore {
         // Phase 1 (v2.6): scan LIGHT metadata only. The previous query materialized the full `body`
         // column of EVERY active memory (unbounded growth: ~40 ms at 595 rows, >800 ms at 10k)
         // while only `limit` (<= 80) entries were ever used.
+        // Phase v2.7 (W5.3): `content_hash` participates in the claim key so a memory that is
+        // later REVISED (new body / new tags → new hash) becomes eligible for consolidation again.
+        // Previously the key was `mem:<id>` forever, so a single pass made every memory ineligible
+        // for the rest of the database's life — contradicting "重复/矛盾/可合并" being re-evaluated.
         const memMetaRows = this.memoryDb
           .prepare(
-            `SELECT entry_id, scope_kind, scope_id, kind, title, tags_json,
+            `SELECT entry_id, scope_kind, scope_id, kind, title, tags_json, content_hash,
                     source_refs_json, decay_class, status, access_count, supersedes_entry_id, updated_at
              FROM mem_entries
              WHERE status = 'active'
@@ -1729,11 +1733,17 @@ export class M4DecisionEvolutionStore {
           )
           .all();
 
+        const memItemKeyOf = (row: Record<string, unknown>): string => {
+          const id = String(row.entry_id);
+          const hash = typeof row.content_hash === "string" ? row.content_hash.trim().slice(0, 8) : "";
+          return hash ? `mem:${id}:${hash}` : `mem:${id}`;
+        };
+
         const selectedMemRows: Array<Record<string, unknown>> = [];
         let idx = 0;
         for (const row of memMetaRows) {
           idx += 1;
-          const itemKey = `mem:${String(row.entry_id)}`;
+          const itemKey = memItemKeyOf(row);
           if (claimedMemKeys.has(itemKey)) continue;
           if (selectedMemRows.length === 0) cursorStart = idx;
           cursorEnd = idx;
@@ -1755,7 +1765,7 @@ export class M4DecisionEvolutionStore {
 
         for (const row of selectedMemRows) {
           const entryId = String(row.entry_id);
-          const itemKey = `mem:${entryId}`;
+          const itemKey = memItemKeyOf(row);
           const body = bodyByEntryId.get(entryId) ?? "";
           items.push({
             entryId,
@@ -2111,6 +2121,14 @@ export class M4DecisionEvolutionStore {
     const prevKept = Number(existing.kept_count ?? 0);
     const prevJunk = Number(existing.junk_count ?? 0);
 
+    const prevRejected = Array.isArray(prevSummary.rejectedProposals)
+      ? (prevSummary.rejectedProposals as readonly unknown[])
+      : [];
+    const nextRejected =
+      patch.rejectedProposals && patch.rejectedProposals.length > 0
+        ? [...prevRejected, ...patch.rejectedProposals]
+        : prevRejected;
+
     const nextSummary: Record<string, unknown> = {
       ...prevSummary,
       ...(patch.processedCount !== undefined ? { processedCount: Math.max(0, Math.floor(patch.processedCount)) } : {}),
@@ -2124,6 +2142,8 @@ export class M4DecisionEvolutionStore {
       classificationsSaved: prevClassSaved + classificationsAdded,
       triageSaved: prevTriageSaved + triageAdded,
       proposalsCreated: prevProposals + proposalsAdded,
+      // Phase v2.7 (W4.1): keep the rejection ledger bounded so a pathological batch can't bloat.
+      rejectedProposals: nextRejected.slice(-200),
     };
 
     this.controlDb
