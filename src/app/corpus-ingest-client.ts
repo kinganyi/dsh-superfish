@@ -16,6 +16,9 @@
  *  - Managed storage relocation quiesce/resume primitives (`pauseAndCloseForRelocation` &
  *    `resumeAtNewRoot`) that drain queues, `PRAGMA wal_checkpoint(TRUNCATE)`, close SQLite,
  *    and terminate the worker thread so Windows releases every file handle before move/delete.
+ *  - v2.6 cross-thread cache coherence: `onCorpusMutated(writeSeq?)` fires the moment a write is
+ *    committed (worker `corpusWriteSeq`, or the direct writer's changed-row counts), so the parent
+ *    can bump `corpusGen` instantly instead of waiting for a `PRAGMA data_version` probe.
  *
  * Layer 3 (`src/app/**`) boundary invariant:
  *  - NEVER imports `node:sqlite` directly.
@@ -74,6 +77,14 @@ export interface CorpusIngestClientOptions {
   readonly workerReadyTimeoutMs?: number;
   /** Optional non-fatal warning sink (worker handshake degradation reasons are reported here). */
   readonly logger?: { readonly warn: (...args: unknown[]) => void };
+  /**
+   * v2.6 cross-thread cache-invalidation sink. Invoked synchronously right after a `corpus.sqlite`
+   * write commits: with the worker's monotonic `corpusWriteSeq` when present, otherwise with no
+   * argument (direct fallback / legacy worker). The host wires this to
+   * `engine.notifyCorpusMutated(seq)` so every corpus-derived panel view is invalidated instantly.
+   * Throwing here is swallowed — a cache hint must never break the write path.
+   */
+  readonly onCorpusMutated?: (writeSeq?: number) => void;
 }
 
 export interface CorpusEnqueueOptions {
@@ -163,6 +174,36 @@ function sleepMs(ms: number): Promise<void> {
   });
 }
 
+/**
+ * v2.6: does this completed direct (in-process) worker action represent a real `corpus.sqlite`
+ * mutation? Used only as the fallback when the runtime did not attach a `corpusWriteSeq`.
+ */
+function directResultMutated(
+  action: CorpusWorkerRequest["action"],
+  result: CorpusWorkerResultPayload,
+): boolean {
+  const rec = (result ?? {}) as Record<string, unknown>;
+  switch (action) {
+    case "ingest_batch": {
+      const inserted = Number(rec.inserted ?? 0);
+      const updated = Number(rec.updated ?? 0);
+      return Number.isFinite(inserted) && Number.isFinite(updated) && inserted + updated > 0;
+    }
+    case "mark_shadowed":
+      return Number(rec.updated ?? 0) > 0;
+    case "mark_analyst":
+      return rec.updated === true;
+    case "delete_session":
+      return true;
+    case "fold_tools":
+      return Number(rec.segmentsDeleted ?? 0) > 0;
+    case "roll_volume":
+      return rec.rolled === true;
+    default:
+      return false;
+  }
+}
+
 // ── Main Client Class ────────────────────────────────────────────────────────
 
 export class CorpusIngestClient {
@@ -177,6 +218,9 @@ export class CorpusIngestClient {
   private readonly requestTimeoutMs: number;
   private readonly workerReadyTimeoutMs: number;
   private readonly logger?: { readonly warn: (...args: unknown[]) => void };
+  private readonly onCorpusMutated?: (writeSeq?: number) => void;
+  /** Highest `corpusWriteSeq` already reported to `onCorpusMutated` (v2.6). */
+  private lastSeenWriteSeq = 0;
 
   private worker: Worker | null = null;
   private directRuntime: CorpusWorkerRuntime | null = null;
@@ -241,6 +285,7 @@ export class CorpusIngestClient {
         ? Math.trunc(options.workerReadyTimeoutMs)
         : DEFAULT_WORKER_READY_TIMEOUT_MS;
     this.logger = options.logger;
+    this.onCorpusMutated = options.onCorpusMutated;
 
     void this.beginStartup(this.corpusRoot);
   }
@@ -447,6 +492,14 @@ export class CorpusIngestClient {
       this.pending.delete(msg.reqId);
       clearTimeout(entry.timer);
 
+      // v2.6: a committed cross-thread write invalidates the parent's corpus generation instantly.
+      // Only mutation-bearing actions count, so a `ping`/zero-change batch never invalidates.
+      this.reportCorpusMutation(
+        msg.corpusWriteSeq,
+        entry.action,
+        msg.ok ? msg.result : null,
+      );
+
       if (msg.ok) {
         entry.resolve(msg.result);
       } else {
@@ -486,6 +539,34 @@ export class CorpusIngestClient {
       this.pending.delete(reqId);
       clearTimeout(entry.timer);
       entry.reject(err);
+    }
+  }
+
+  /**
+   * v2.6: forwards a corpus write notification to the host.
+   *
+   *  - A worker frame carrying `corpusWriteSeq` is authoritative and forwarded once per sequence
+   *    (monotonic de-duplication keeps repeated/stale frames from thrashing the read cache).
+   *  - Without a sequence (direct fallback / legacy worker / an older runtime) the action's
+   *    changed-row counts decide, so a read-only `ping` or a zero-change batch never invalidates.
+   *  - A throwing listener can never break the writer.
+   */
+  private reportCorpusMutation(
+    writeSeq?: number,
+    action?: CorpusWorkerRequest["action"],
+    result?: CorpusWorkerResultPayload | null,
+  ): void {
+    if (!this.onCorpusMutated) return;
+    if (typeof writeSeq === "number" && Number.isFinite(writeSeq)) {
+      if (writeSeq <= this.lastSeenWriteSeq) return;
+      this.lastSeenWriteSeq = writeSeq;
+    } else if (!action || !result || !directResultMutated(action, result)) {
+      return;
+    }
+    try {
+      this.onCorpusMutated(writeSeq);
+    } catch {
+      // A cache-invalidation hint must never break the writer.
     }
   }
 
@@ -640,6 +721,14 @@ export class CorpusIngestClient {
 
     if (this.mode === "direct" && this.directRuntime) {
       const response = runWorkerActionDirect(this.directRuntime, request);
+      // v2.6: the direct fallback shares the loop, so no `PRAGMA data_version` probe is needed —
+      // report the mutation the instant the statement committed (sequence when available, else
+      // the changed-row counts of the action's result).
+      this.reportCorpusMutation(
+        response.corpusWriteSeq,
+        payload.action,
+        response.ok ? response.result : null,
+      );
       if (response.ok) {
         return Promise.resolve(response.result as T);
       }

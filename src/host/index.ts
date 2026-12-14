@@ -238,6 +238,16 @@ export { createDefaultHostAdapters, extractDshLiveEvent } from "../app/adapters/
 export const name = "dsh-superfish";
 
 /**
+ * v2.6 backfill throttling defaults. The old `3_000 ms` startup trigger fired while DSH was still
+ * booting (UI, plugins, MCP, session replay) and `60_000 ms` re-swept all five hosts every minute —
+ * together the single largest source of the 200+ CPU-second burn. 15 s and 5 min keep gap recovery
+ * intact while letting the first screen finish undisturbed.
+ * `config.corpusBackfillDelayMs` still overrides the delay explicitly (tests are unaffected).
+ */
+export const DEFAULT_BACKFILL_STARTUP_DELAY_MS = 15_000;
+export const DEFAULT_BACKFILL_WATCH_INTERVAL_MS = 300_000;
+
+/**
  * Narrow required host services; optional services (`webServer`, `skills`, `actionCards`, `llm`,
  * `agentDefaultModel`) attach progressively via `ctx.inject([...], ...)` when available.
  */
@@ -262,7 +272,7 @@ export interface SuperfishPluginConfig {
   readonly sharedMemoryMaxItems?: number;
   /** Whether to schedule startup gap backfill + periodic watch (default true in production, false in `applyForTest`). */
   readonly corpusBackfillOnBoot?: boolean;
-  /** Delay in ms before startup backfill begins (default 3000). */
+  /** Delay in ms before startup backfill begins (default 15000). */
   readonly corpusBackfillDelayMs?: number;
   /** Use in-process single-writer fallback instead of spawning worker_threads (default false in production, true in `applyForTest`). */
   readonly corpusPreferDirect?: boolean;
@@ -330,20 +340,33 @@ export interface SyncHostSessionsResult {
   readonly synced: number;
   readonly skippedArchived: number;
   readonly skippedSubagentOrBlank: number;
+  /**
+   * v2.6: sessions whose `(status, title, cwd)` already matched the store, so the per-boot
+   * `upsertSession` write transaction (117 × `BEGIN IMMEDIATE` in production) was skipped.
+   */
+  readonly skippedUnchanged?: number;
 }
 
 /**
  * Synchronizes existing unarchived normal DSH primary sessions into SuperFish (read-only on DSH,
  * never wakes agents). Excludes blank, subagent, side, and archived sessions to match the DSH sidebar.
+ *
+ * v2.6: before writing, each candidate session is diffed against its persisted
+ * `(status, title, cwd)` triple via `getSessionByHostId` (one indexed read, no write transaction).
+ * Completely unchanged sessions are skipped, which removes the 117 redundant write transactions per
+ * DSH boot/re-sync while still refreshing any session whose status, title or cwd actually changed.
  */
 export async function syncExistingHostSessions(
   ctx: HostContextLike,
-  engine: Pick<EngineForRuntime, "upsertSession">,
+  engine: Pick<
+    EngineForRuntime,
+    "upsertSession" | "getSessionByHostId" | "resolveProjectIdByCwd"
+  >,
   signal?: AbortSignal,
 ): Promise<SyncHostSessionsResult> {
   const sessionController = safeService<DshSessionControllerLike>(ctx, "sessionController");
   if (!sessionController || typeof sessionController.list !== "function") {
-    return { synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0 };
+    return { synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0, skippedUnchanged: 0 };
   }
   const workspaceRegistry = safeService<DshWorkspaceRegistryLike>(ctx, "workspaceRegistry");
   const archivedSet = readArchivedSessionSet(workspaceRegistry);
@@ -352,10 +375,10 @@ export async function syncExistingHostSessions(
   try {
     rawRes = await sessionController.list({}, signal);
   } catch {
-    return { synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0 };
+    return { synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0, skippedUnchanged: 0 };
   }
   if (signal?.aborted) {
-    return { synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0 };
+    return { synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0, skippedUnchanged: 0 };
   }
 
   const items: readonly DshSessionListItemLike[] = Array.isArray(rawRes)
@@ -367,6 +390,41 @@ export async function syncExistingHostSessions(
   let synced = 0;
   let skippedArchived = 0;
   let skippedSubagentOrBlank = 0;
+  let skippedUnchanged = 0;
+
+  const readExisting = typeof engine.getSessionByHostId === "function"
+    ? (sessionId: string): {
+      readonly status: string;
+      readonly title: string | null;
+      readonly cwd: string | null;
+      readonly projectId: string | null;
+    } | null => {
+      try {
+        const existingRes = engine.getSessionByHostId("dsh", sessionId);
+        if (!existingRes || !existingRes.ok || !existingRes.data) return null;
+        return {
+          status: existingRes.data.status,
+          title: existingRes.data.title,
+          cwd: existingRes.data.cwd,
+          projectId: existingRes.data.projectId,
+        };
+      } catch {
+        return null;
+      }
+    }
+    : () => null;
+
+  // `upsertSession` auto-adopts a project by `cwd` while `project_id` is still empty, so a session
+  // whose cwd now matches an existing project is NOT in sync even when its three projected fields
+  // are unchanged — otherwise a project created after the first sync would never adopt its sessions.
+  const resolveProjectId = (cwd: string | undefined): string | null => {
+    if (!cwd || typeof engine.resolveProjectIdByCwd !== "function") return null;
+    try {
+      return engine.resolveProjectIdByCwd(cwd);
+    } catch {
+      return null;
+    }
+  };
 
   for (const item of items) {
     if (signal?.aborted) break;
@@ -384,17 +442,33 @@ export async function syncExistingHostSessions(
     const rawTitle = item.projections?.values?.title;
     const title = typeof rawTitle === "string" && rawTitle.trim().length > 0 ? rawTitle.trim() : undefined;
     const cwd = typeof item.cwd === "string" && item.cwd.trim().length > 0 ? item.cwd.trim() : undefined;
+    const desiredStatus = item.running ? "active" : "idle";
+
+    // v2.6 zero-write fast path: only write when one of the three projected fields really changed.
+    const existing = readExisting(sid);
+    if (
+      existing
+      && existing.status === desiredStatus
+      && (existing.title ?? null) === (title ?? null)
+      && (existing.cwd ?? null) === (cwd ?? null)
+      && (existing.projectId !== null || resolveProjectId(cwd) === null)
+    ) {
+      skippedUnchanged += 1;
+      synced += 1;
+      continue;
+    }
+
     const res = engine.upsertSession({
       host: "dsh",
       sessionId: sid,
       cwd,
       title,
-      status: item.running ? "active" : "idle",
+      status: desiredStatus,
     });
     if (res.ok) synced += 1;
   }
 
-  return { synced, skippedArchived, skippedSubagentOrBlank };
+  return { synced, skippedArchived, skippedSubagentOrBlank, skippedUnchanged };
 }
 
 /**
@@ -462,6 +536,12 @@ function bootRuntime(
   const corpusIngestClient = new CorpusIngestClient({
     corpusRoot: initialLocations.corpusRoot,
     preferDirect: config.corpusPreferDirect === true,
+    // v2.6 cross-thread cache coherence: a committed corpus write bumps `corpusGen` immediately, so
+    // every corpus-derived panel view (overview / analysis / graph / reconcile) is invalidated with
+    // zero TTL guessing instead of waiting for the `PRAGMA data_version` fallback probe.
+    onCorpusMutated: (writeSeq?: number) => {
+      panelEngine.notifyCorpusMutated(writeSeq);
+    },
   });
 
   let liveSessionPersistence: DshSessionPersistenceLike | null =
@@ -531,6 +611,10 @@ function bootRuntime(
         storage.isAnalystSessionId(sessionId)
         || (parentSessionId ? storage.isAnalystSessionId(parentSessionId) : false),
       isTombstoned: (host, sessionId) => storage.isCorpusSessionTombstoned(host, sessionId),
+      // v2.6: one query per round (memoized per generation inside `SqliteStorage`) replaces the
+      // ~4,500 per-file `sf_sessions` + `corpus_session` full scans that ate 200+ CPU seconds.
+      getAnalystSessionKeySet: () => storage.getAnalystSessionKeySet(),
+      getTombstoneKeySet: () => storage.getTombstoneKeySet(),
       listWatermarks: (host) => storage.listCorpusSourceWatermarks(host),
       emitBatch: (batch, priority) =>
         priority === "live"
@@ -978,6 +1062,11 @@ function bootRuntime(
     corpusIngestClient,
     backfillScheduler,
     onAnalystSessionMarked,
+    // v2.6 UI-priority: every panel HTTP request marks activity so automatic backfill rounds step
+    // aside for 5 s, guaranteeing a user click never competes with a background sweep.
+    onPanelActivity: () => {
+      backfillScheduler.markPanelActivity();
+    },
     allowUnauthenticatedLocalOwner,
   };
   const panelHandler = createPanelRequestHandler(routeDeps);
@@ -1102,9 +1191,9 @@ function bootRuntime(
     const delayMs =
       typeof config.corpusBackfillDelayMs === "number" && Number.isFinite(config.corpusBackfillDelayMs)
         ? Math.max(0, Math.trunc(config.corpusBackfillDelayMs))
-        : 3_000;
+        : DEFAULT_BACKFILL_STARTUP_DELAY_MS;
     backfillScheduler.scheduleStartupBackfill(delayMs);
-    backfillScheduler.startPeriodicWatch(60_000);
+    backfillScheduler.startPeriodicWatch(DEFAULT_BACKFILL_WATCH_INTERVAL_MS);
   }
 
   let disposePromise: Promise<void> | null = null;

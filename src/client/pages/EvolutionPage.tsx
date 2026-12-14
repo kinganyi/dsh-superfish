@@ -9,7 +9,7 @@
  *    task kinds (including `taste_distill`), park reasons, and requester labels — zero raw tool names.
  *  - Zero silent error swallowing on worker tick and all proposal actions.
  */
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
   jsonRequestInit,
@@ -34,6 +34,7 @@ import {
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
 import { CorpusBackfillBanner } from "../components/managed-storage/CorpusBackfillBanner.tsx";
 import { usePolling } from "../hooks/usePolling.ts";
+import { useSwrSuperfish } from "../hooks/useSwrSuperfish.ts";
 import {
   AI_TASK_STATUS_META,
   ANALYSIS_GROUP_ZH,
@@ -98,18 +99,15 @@ function resolveProposalProvenance(p: DecisionProposalDto): { readonly kind: str
 }
 
 export function EvolutionPage(props: {
+  /** Keep-Alive gate: while hidden no polling / shortcut / hidden fetch runs. */
+  readonly isActive?: boolean;
   readonly hasOpenOverlay?: boolean;
   readonly onInspectProvenance: (kind: string, id: string) => void;
   readonly onOverviewChanged?: () => void;
 }): ReactNode {
-  const [inbox, setInbox] = useState<EvolutionInboxDto | null>(null);
-  const [tasks, setTasks] = useState<readonly AiTaskDto[]>([]);
-  const [systemOverview, setSystemOverview] = useState<OverviewDto | null>(null);
-  const [corpusOverview, setCorpusOverview] = useState<CorpusStorageOverviewDto | null>(null);
-  const [corpusOverviewUpdatedAt, setCorpusOverviewUpdatedAt] = useState<string | null>(null);
+  const isActive = props.isActive !== false;
   const [corpusOrder, setCorpusOrder] = useState<"newest" | "oldest">("newest");
   const [includeSubagents, setIncludeSubagents] = useState<boolean>(false);
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -138,44 +136,63 @@ export function EvolutionPage(props: {
     readonly running?: boolean;
   } | null>(null);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    const [inboxRes, tasksRes, corpusRes, ovRes] = await Promise.all([
-      fetchSuperfish<EvolutionInboxDto>("/evolution/inbox"),
-      fetchSuperfish<readonly AiTaskDto[]>("/evolution/tasks"),
-      superfishApi.getCorpusOverview(),
-      fetchSuperfish<OverviewDto>("/overview"),
-    ]);
-    if (!inboxRes.ok) {
-      setError({ code: inboxRes.code, message: inboxRes.message });
-      setLoading(false);
-      return;
-    }
-    setInbox(inboxRes.data);
-    if (tasksRes.ok) {
-      setTasks(tasksRes.data);
-    } else {
-      setError({ code: tasksRes.code, message: `后台任务列表读取失败：${tasksRes.message}` });
-    }
-    if (corpusRes.ok) {
-      setCorpusOverview(corpusRes.data);
-      setCorpusOverviewUpdatedAt(corpusRes.ts || new Date().toISOString());
-    }
-    if (ovRes.ok) {
-      setSystemOverview(ovRes.data);
-    }
-    setFocusIdx((prev) => {
-      const len = inboxRes.data.ready.length;
-      if (len === 0) return 0;
-      return Math.min(prev, len - 1);
-    });
-    setLoading(false);
-  }, []);
+  // ── Critical path: ONE request on first paint (`/evolution/inbox`) ──────────
+  // Everything else (background tasks, corpus counters, global counts) is moved
+  // behind the folded drawer, so a slow corpus scan can never freeze the page.
+  const inboxQuery = useSwrSuperfish<EvolutionInboxDto>("/evolution/inbox", {
+    enabled: isActive,
+    staleTimeMs: 10_000,
+    timeoutMs: 12_000,
+  });
+  const inbox = inboxQuery.data;
+  const inboxError = inboxQuery.error;
+  const mutateInbox = inboxQuery.mutate;
+  const refreshInbox = inboxQuery.refresh;
 
+  const analysis = inbox?.analysisOverview;
+  const hasRunningBatch = useMemo(
+    () => (analysis?.recentBatches ?? []).some((b) => b.status === "running"),
+    [analysis],
+  );
+  /** Drawer state = the only reason to read tasks / corpus / system counters. */
+  const drawerOpen = showBrewing || hasRunningBatch;
+
+  const tasksQuery = useSwrSuperfish<readonly AiTaskDto[]>("/evolution/tasks", {
+    enabled: isActive && drawerOpen,
+    staleTimeMs: 15_000,
+  });
+  const corpusQuery = useSwrSuperfish<CorpusStorageOverviewDto>("/corpus/overview", {
+    enabled: isActive && drawerOpen,
+    staleTimeMs: 15_000,
+  });
+  // Shares the exact `/overview` entry the shell already hydrated (0 extra cost).
+  const overviewQuery = useSwrSuperfish<OverviewDto>("/overview", {
+    enabled: isActive && drawerOpen,
+    staleTimeMs: 15_000,
+  });
+
+  const tasks = tasksQuery.data ?? [];
+  const systemOverview = overviewQuery.data;
+  const corpusOverview = corpusQuery.data;
+  const corpusOverviewUpdatedAt = corpusQuery.ts || null;
+  const isBackfillRunning = corpusOverview?.backfill.running === true;
+
+  const refreshTasks = tasksQuery.refresh;
+  const refreshCorpus = corpusQuery.refresh;
+  const refreshOverview = overviewQuery.refresh;
+
+  /** Refresh only what is actually on screen after a successful mutation. */
+  const reloadAfterMutation = useCallback(async (): Promise<void> => {
+    const jobs: Array<Promise<unknown>> = [refreshInbox()];
+    if (drawerOpen) jobs.push(refreshTasks(), refreshCorpus(), refreshOverview());
+    await Promise.all(jobs);
+  }, [drawerOpen, refreshCorpus, refreshInbox, refreshOverview, refreshTasks]);
+
+  // Keep the keyboard focus index inside the current ready list.
   useEffect(() => {
-    void loadAll();
-  }, [loadAll]);
+    const len = inbox?.ready.length ?? 0;
+    setFocusIdx((prev) => (len === 0 ? 0 : Math.min(prev, len - 1)));
+  }, [inbox?.ready.length]);
 
   const readyList = useMemo(() => {
     const all = inbox?.ready ?? [];
@@ -185,45 +202,24 @@ export function EvolutionPage(props: {
 
   const brewingList = inbox?.brewing ?? [];
   const highRiskApprovals = inbox?.highRiskApprovals ?? [];
-  const analysis = inbox?.analysisOverview;
   const focused: DecisionProposalDto | undefined = readyList[focusIdx];
-  const hasRunningBatch = useMemo(
-    () => (analysis?.recentBatches ?? []).some((b) => b.status === "running"),
-    [analysis?.recentBatches],
-  );
-  const isBackfillRunning = corpusOverview?.backfill.running === true;
 
-  // Live serialized 1500ms polling while any analysis batch or corpus backfill is running
+  // Slim 1500ms poll: only the cheap `/analysis/overview`, merged in place.
+  // The heavy `/evolution/inbox` is refreshed exactly once, when a batch stops.
+  const pollRunningRef = useRef<boolean>(false);
   usePolling(
     async () => {
-      if (hasRunningBatch) {
-        const [ovRes, inboxRes, corpusRes] = await Promise.all([
-          fetchSuperfish<AnalysisOverviewDto>("/analysis/overview"),
-          fetchSuperfish<EvolutionInboxDto>("/evolution/inbox"),
-          superfishApi.getCorpusOverview(),
-        ]);
-        if (inboxRes.ok) {
-          setInbox(
-            ovRes.ok
-              ? { ...inboxRes.data, analysisOverview: ovRes.data }
-              : inboxRes.data,
-          );
-        } else if (ovRes.ok) {
-          setInbox((prev) => (prev ? { ...prev, analysisOverview: ovRes.data } : prev));
-        }
-        if (corpusRes.ok) {
-          setCorpusOverview(corpusRes.data);
-          setCorpusOverviewUpdatedAt(corpusRes.ts || new Date().toISOString());
-        }
-      } else {
-        const corpusRes = await superfishApi.getCorpusOverview();
-        if (corpusRes.ok) {
-          setCorpusOverview(corpusRes.data);
-          setCorpusOverviewUpdatedAt(corpusRes.ts || new Date().toISOString());
-        }
+      if (!isActive) return;
+      const ovRes = await fetchSuperfish<AnalysisOverviewDto>("/analysis/overview");
+      if (ovRes.ok) {
+        mutateInbox((prev) => (prev ? { ...prev, analysisOverview: ovRes.data } : prev));
+        const runningNow = (ovRes.data.recentBatches ?? []).some((b) => b.status === "running");
+        if (pollRunningRef.current && !runningNow) void refreshInbox();
+        pollRunningRef.current = runningNow;
       }
+      if (isBackfillRunning) void refreshCorpus();
     },
-    { enabled: hasRunningBatch || isBackfillRunning, intervalMs: 1500 },
+    { enabled: isActive && (hasRunningBatch || isBackfillRunning), intervalMs: 1500 },
   );
 
   const startEdit = useCallback((p: DecisionProposalDto) => {
@@ -258,10 +254,10 @@ export function EvolutionPage(props: {
           ? "已按您的修订版采纳上线：原稿与定稿差异已客观留档，并已异步排队后台品味偏好剖析（剖析草稿需您确认后生效）。"
           : "已采纳上线，后续相关协作会自动参考这条经验。",
       );
-      await loadAll();
+      await reloadAfterMutation();
       props.onOverviewChanged?.();
     },
-    [editBody, editTitle, loadAll, props],
+    [editBody, editTitle, props, reloadAfterMutation],
   );
 
   const rejectCard = useCallback(
@@ -281,10 +277,10 @@ export function EvolutionPage(props: {
       setRejectingId(null);
       setRejectReason("");
       setNotice("已拒绝，您的原因已静默沉淀为反例并调低同类提醒频率。");
-      await loadAll();
+      await reloadAfterMutation();
       props.onOverviewChanged?.();
     },
-    [loadAll, props],
+    [props, reloadAfterMutation],
   );
 
   const snoozeCard = useCallback(
@@ -308,7 +304,7 @@ export function EvolutionPage(props: {
       setEditingId(null);
       setRejectingId(null);
       // Immediately remove from Ready stream so double-click is impossible while refresh runs
-      setInbox((prev) =>
+      mutateInbox((prev) =>
         prev
           ? {
               ...prev,
@@ -322,10 +318,10 @@ export function EvolutionPage(props: {
           ? "已暂缓并收起至「后台酝酿与分析组」（该领域多次暂缓，已调低提醒频率），随时可恢复。"
           : "已暂缓并收起至「后台酝酿与分析组」，随时可恢复。",
       );
-      await loadAll();
+      await reloadAfterMutation();
       props.onOverviewChanged?.();
     },
-    [loadAll, props],
+    [props, reloadAfterMutation],
   );
 
   const decideHighRisk = async (approvalId: string, decision: "approved" | "rejected"): Promise<void> => {
@@ -342,7 +338,7 @@ export function EvolutionPage(props: {
       return;
     }
     setNotice(decision === "approved" ? "高风险操作已由您独立确认放行并记入不可变审计。" : "已驳回该高风险操作请求。");
-    await loadAll();
+    await reloadAfterMutation();
     props.onOverviewChanged?.();
   };
 
@@ -376,7 +372,7 @@ export function EvolutionPage(props: {
           : `已为「${ANALYSIS_GROUP_ZH[groupKind]}」拉取新批次（共 ${res.data.items.length} 条只读样本，可断点续跑）。`
         : `「${ANALYSIS_GROUP_ZH[groupKind]}」当前没有待处理的未扫描样本。`,
     );
-    await loadAll();
+    await reloadAfterMutation();
   };
 
   const triggerQuickBackfill = async (): Promise<void> => {
@@ -395,11 +391,9 @@ export function EvolutionPage(props: {
     } else {
       setNotice("已完成补采状态检查。");
     }
-    const ov = await superfishApi.getCorpusOverview();
-    if (ov.ok) {
-      setCorpusOverview(ov.data);
-      setCorpusOverviewUpdatedAt(ov.ts || new Date().toISOString());
-    }
+    // The POST already invalidated the `/corpus` domain; refresh the shared
+    // `/corpus/overview` entry so the banner reflects the new run immediately.
+    await refreshCorpus();
   };
 
   const abortAnalysisBatch = async (batchId: string): Promise<void> => {
@@ -415,7 +409,7 @@ export function EvolutionPage(props: {
       return;
     }
     setNotice("已中止该分析批次，已完成的条目结果已安全保留。");
-    await loadAll();
+    await reloadAfterMutation();
   };
 
   const preflightBrewing = useCallback(
@@ -437,10 +431,10 @@ export function EvolutionPage(props: {
           ? `「${res.data.title}」已通过后台预检并进入待拍板队列。`
           : `「${res.data.title}」暂留后台：${res.data.preflight?.blockingReason ?? "等待整理"}`,
       );
-      await loadAll();
+      await reloadAfterMutation();
       props.onOverviewChanged?.();
     },
-    [loadAll, props],
+    [props, reloadAfterMutation],
   );
 
   const submitProposal = useCallback(async () => {
@@ -472,9 +466,9 @@ export function EvolutionPage(props: {
         ? `已提交并通过后台自动预检，「${res.data.title}」已就绪。`
         : `已进入后台酝酿区：${res.data.preflight?.blockingReason ?? "等待预检或限流排队"}`,
     );
-    await loadAll();
+    await reloadAfterMutation();
     props.onOverviewChanged?.();
-  }, [loadAll, newBody, newKind, newScope, newTitle, props]);
+  }, [newBody, newKind, newScope, newTitle, props, reloadAfterMutation]);
 
   const runWorkerTick = useCallback(async () => {
     setTicking(true);
@@ -497,13 +491,16 @@ export function EvolutionPage(props: {
           : "后台复盘队列当前空闲，暂无待执行的异步复盘任务。"
         : `后台复盘已执行一步（${statusLabel}${reasonLabel ? ` · ${reasonLabel}` : ""}）。`,
     );
-    await loadAll();
-  }, [brewingList.length, loadAll]);
+    await reloadAfterMutation();
+  }, [brewingList.length, reloadAfterMutation]);
 
   // Superhuman-style keyboard shortcuts (strictly muted when overlays, dropdowns, or IME are active)
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onKeyDown = (e: KeyboardEvent): void => {
+      // Hard gate: single-letter shortcuts must never fire while this page is
+      // kept alive behind another tab (J/K/E/R/S/O would silently adopt/reject).
+      if (!isActive) return;
       if (props.hasOpenOverlay) return;
       if (isImeComposing(e)) return;
       if (typeof document !== "undefined" && document.querySelector(".sf-select-menu")) return;
@@ -545,7 +542,7 @@ export function EvolutionPage(props: {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [adoptCard, editingId, focused, props, readyList.length, snoozeCard, startEdit]);
+  }, [adoptCard, editingId, focused, isActive, props, readyList.length, snoozeCard, startEdit]);
 
   const metrics = inbox?.metrics;
 
@@ -577,7 +574,7 @@ export function EvolutionPage(props: {
         }
       />
 
-      {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void loadAll()} />}
+      {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void refreshInbox()} />}
 
       {notice && (
         <NoticeBanner message={notice} onDismiss={() => setNotice(null)} dismissLabel="知道了" />
@@ -728,9 +725,44 @@ export function EvolutionPage(props: {
           </div>
         )}
 
-        {loading && !inbox ? (
+        {!inbox && inboxError ? (
+          <div
+            className="sf-card"
+            role="alert"
+            style={{
+              textAlign: "center",
+              padding: 30,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 10,
+              borderColor: "var(--sf-danger-border)",
+            }}
+          >
+            <Badge tone="danger">待拍板故事卡读取未完成</Badge>
+            <div style={{ fontSize: 13.5, color: "var(--sf-ink)" }}>{inboxError.message}</div>
+            <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)", maxWidth: 520 }}>
+              首屏只请求「待拍板收件箱」一个接口，通常一两秒内完成；若宿主正忙可稍后重试，后台分析不会因此中断。
+            </div>
+            <button
+              type="button"
+              className="sf-btn sf-btn-primary"
+              onClick={() => void refreshInbox()}
+            >
+              重新读取故事卡
+            </button>
+          </div>
+        ) : !inbox ? (
           <div className="sf-card" style={{ textAlign: "center", padding: 36, color: "var(--sf-ink-3)" }}>
-            正在整理待拍板故事卡…
+            <div>正在整理待拍板故事卡…</div>
+            <button
+              type="button"
+              className="sf-btn"
+              style={{ marginTop: 10, fontSize: 12 }}
+              onClick={() => void refreshInbox()}
+            >
+              没反应？点此重试
+            </button>
           </div>
         ) : readyList.length === 0 ? (
           <div

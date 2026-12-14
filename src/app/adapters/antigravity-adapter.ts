@@ -13,7 +13,8 @@
  *    strictly using `openSqlite(path, { readOnly: true })` in `try/finally` with graceful
  *    `SQLITE_BUSY` skip-and-warn behavior.
  */
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { readdir as readdirAsync } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -27,13 +28,15 @@ import {
 import type { CorpusDegradedInput } from "../../storage/corpus-v3-store.ts";
 import { openSqlite, type SqlDatabase } from "../../storage/sqlite-engine.ts";
 import {
+  createSliceBudget,
   emptyScanResult,
   existingPathsOnly,
   isSqliteBusyError,
   isWithinMaxAge,
   normalizeTimestampIso,
   sameMtimeNs,
-  statFileBigInt,
+  sliceTick,
+  statFileBigIntAsync,
   type CorpusAdapter,
   type CorpusAdapterConfig,
   type CorpusAdapterContext,
@@ -617,7 +620,8 @@ export class AntigravityAdapter implements CorpusAdapter {
       const summaries = readSummariesMap(spec.baseDir, spec.conversationsDir);
       let entries;
       try {
-        entries = readdirSync(spec.conversationsDir, { withFileTypes: true });
+        // v2.6: async directory read — never block the main thread on NTFS metadata.
+        entries = await readdirAsync(spec.conversationsDir, { withFileTypes: true });
       } catch {
         continue;
       }
@@ -651,13 +655,18 @@ export class AntigravityAdapter implements CorpusAdapter {
       currentFile: null,
     });
 
+    // v2.6 cooperative slice: yields every 8 conversations or 8 ms.
+    const workSlice = createSliceBudget();
+
     for (let i = 0; i < workItems.length; i += 1) {
       if (ctx.signal.aborted) {
         aborted = true;
         break;
       }
+      await sliceTick(workSlice, 8);
+
       const item = workItems[i]!;
-      const st = statFileBigInt(item.dbPath);
+      const st = await statFileBigIntAsync(item.dbPath);
       if (!st) {
         filesSkipped += 1;
         continue;

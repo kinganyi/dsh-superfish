@@ -26,6 +26,7 @@ import type { CorpusDegradedInput } from "../../storage/corpus-v3-store.ts";
 import {
   DEFAULT_BATCH_SEGMENT_LIMIT,
   DEFAULT_MAX_LINE_BYTES,
+  createSliceBudget,
   emptyScanResult,
   existingPathsOnly,
   extractContentTextBlocks,
@@ -34,11 +35,12 @@ import {
   normalizeTimestampIso,
   readNonEmptyStr as readStr,
   sameMtimeNs,
-  statFileBigInt,
+  sliceTick,
+  statFileBigIntAsync,
   streamJsonlLines,
   stripSystemReminders,
   summarizeToolArgs,
-  walkFilesByExtension,
+  walkFilesByExtensionAsync,
   type CorpusAdapter,
   type CorpusAdapterConfig,
   type CorpusAdapterContext,
@@ -111,9 +113,16 @@ function loadTeamRoles(baseDir: string): Map<string, TeamRoleMemo> {
   return out;
 }
 
-function discoverWorkBuddyJsonlFiles(roots: readonly string[]): DiscoveredWorkBuddyFile[] {
+/**
+ * v2.6: async + cooperatively yielding discovery. The old synchronous `readdirSync` walk over the
+ * production `~/.workbuddy/projects` tree (3,018 directories / 2,292 files / 6.80 GB) blocked the
+ * Electron main thread for 6.8 s; `walkFilesByExtensionAsync` releases the loop every 32 dirs / 8 ms.
+ */
+async function discoverWorkBuddyJsonlFiles(
+  roots: readonly string[],
+): Promise<DiscoveredWorkBuddyFile[]> {
   const results: DiscoveredWorkBuddyFile[] = [];
-  const walked = walkFilesByExtension(roots, {
+  const walked = await walkFilesByExtensionAsync(roots, {
     ext: ".jsonl",
     excludeExts: [".zstd"],
     maxDepth: 6,
@@ -179,7 +188,7 @@ export class WorkBuddyAdapter implements CorpusAdapter {
     }
 
     const teamRoles = loadTeamRoles(baseDir);
-    const files = discoverWorkBuddyJsonlFiles(roots);
+    const files = await discoverWorkBuddyJsonlFiles(roots);
     const batchLimit = Math.max(16, ctx.config.batchSegmentLimit ?? DEFAULT_BATCH_SEGMENT_LIMIT);
     const maxLineBytes = ctx.config.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
     const includeReasoning = ctx.config.includeReasoning === true;
@@ -199,14 +208,19 @@ export class WorkBuddyAdapter implements CorpusAdapter {
       currentFile: null,
     });
 
+    // v2.6 cooperative slice: yields every 16 files or 8 ms so thousands of skipped (unchanged /
+    // too-old / tombstoned) files can never monopolize the event loop.
+    const sliceBudget = createSliceBudget();
+
     for (let fileIdx = 0; fileIdx < files.length; fileIdx += 1) {
       if (ctx.signal.aborted) {
         aborted = true;
         break;
       }
+      await sliceTick(sliceBudget);
 
       const item = files[fileIdx]!;
-      const st = statFileBigInt(item.filePath);
+      const st = await statFileBigIntAsync(item.filePath);
       if (!st) {
         filesSkipped += 1;
         continue;

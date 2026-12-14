@@ -73,6 +73,12 @@ const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
 ];
 
 const FAST_DOCTOR_CACHE_TTL_MS = 15_000;
+/**
+ * v2.6: `/health` re-enumerated every host tool (`tools.getAll()`) on each poll. A 30 s TTL keyed by
+ * the live `ToolsService` instance keeps the reading honest (a re-mounted service is a new object ⇒
+ * new key ⇒ immediate re-probe) while removing the repeated enumeration from the hot path.
+ */
+const TOOLS_PROBE_CACHE_TTL_MS = 30_000;
 
 export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHandler {
   const allowLocalOwner = deps.allowUnauthenticatedLocalOwner === true;
@@ -80,9 +86,53 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
   let inFlightVerifyChainDoctor: Promise<DoctorRunResult> | null = null;
   let inFlightFastDoctor: Promise<DoctorRunResult> | null = null;
   let fastDoctorCache: { readonly expiresAt: number; readonly result: DoctorRunResult } | null = null;
+  type ToolsProbeSummary = {
+    readonly state: string;
+    readonly count: number;
+    readonly reason: string | null;
+  };
+  /** Per-`ToolsService` micro-cache (`WeakMap` ⇒ zero cross-test contamination, zero leaks). */
+  const toolsProbeCache = new WeakMap<
+    object,
+    { readonly expiresAt: number; readonly probe: ToolsProbeSummary }
+  >();
+
+  /**
+   * v2.6 `/health` tools probe: a 30 s TTL micro-cache per `ToolsService` instance. Only healthy
+   * readings are cached — an `unavailable`/`error` state is re-probed every time so a late-registered
+   * or recovering tool registry is reported the instant it comes back.
+   */
+  const readToolsProbe = (toolsSvc: DshToolsServiceLike | null): ToolsProbeSummary => {
+    const cacheable = toolsSvc !== null && typeof toolsSvc === "object";
+    if (cacheable) {
+      const cached = toolsProbeCache.get(toolsSvc as object);
+      if (cached && cached.expiresAt > Date.now()) return cached.probe;
+    }
+    const probe = listToolsSafe(toolsSvc);
+    const summary: ToolsProbeSummary = {
+      state: probe.state,
+      count: probe.tools.length,
+      reason: probe.reason ?? null,
+    };
+    if (cacheable && summary.state === "ok") {
+      toolsProbeCache.set(toolsSvc as object, {
+        expiresAt: Date.now() + TOOLS_PROBE_CACHE_TTL_MS,
+        probe: summary,
+      });
+    }
+    return summary;
+  };
 
   return async (req: IncomingMessage, res: ServerResponse, peer?: WebServerPeerLike): Promise<void> => {
     const startedMs = Date.now();
+    // v2.6 UI-priority: tell the backfill scheduler a human is interacting with the panel.
+    if (typeof deps.onPanelActivity === "function") {
+      try {
+        deps.onPanelActivity();
+      } catch {
+        // A UI-priority hint must never break request handling.
+      }
+    }
     const method = (req.method ?? "GET").toUpperCase();
     const parsed = parseSafeSubpath(req.url ?? "", deps.prefix);
     const isOwner = isVerifiedHumanOwner(peer, allowLocalOwner);
@@ -118,15 +168,11 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
           return;
         }
         const toolsSvc = safeService<DshToolsServiceLike>(deps.ctx, "tools");
-        const toolsProbe = listToolsSafe(toolsSvc);
+        const toolsProbe = readToolsProbe(toolsSvc);
         rctx.sendJson(200, true, {
           ...result.data,
           hostServices: serviceSnapshot(deps.ctx),
-          toolsProbe: {
-            state: toolsProbe.state,
-            count: toolsProbe.tools.length,
-            reason: toolsProbe.reason ?? null,
-          },
+          toolsProbe,
         }, null);
         return;
       }

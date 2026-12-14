@@ -46,8 +46,19 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
 
   const [rebindFingerprint, setRebindFingerprint] = useState("");
   const [rebindNewPath, setRebindNewPath] = useState("");
+  /** Always-available entry point: 「重绑目录」 must never hide behind a reconcile run. */
+  const [showRebindForm, setShowRebindForm] = useState(false);
 
   const { activeRelocationJob, reconcileInfo, storageInfo, corpusInfo } = props;
+
+  /**
+   * A missing vault root is ONLY ever signalled by a real `vault_root_missing`
+   * issue. `report.vaultRootPresent === false` on a freshly initialised profile
+   * means "not created yet", which is not an error and must never raise the red
+   * 「整目录缺失」 banner (that false alarm is what fix A removes).
+   */
+  const rootMissingIssue =
+    reconcileInfo?.report.issues.find((i) => i.code === "vault_root_missing") ?? null;
 
   const runPreflightRelocation = async (): Promise<void> => {
     if (!relocateTarget.trim()) {
@@ -106,7 +117,8 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
   const runDiskReconcile = async (showNotice = true): Promise<void> => {
     setBusyKey("storage:reconcile");
     props.onError(null);
-    const res = await superfishApi.reconcileStorage();
+    // Force a fresh on-disk scan: the host may otherwise answer from a cached report.
+    const res = await superfishApi.reconcileStorage(true);
     setBusyKey(null);
     if (!res.ok) {
       props.onError({ code: res.code, message: `盘面对账失败：${res.message}` });
@@ -114,8 +126,10 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
     }
     props.onReconcileInfoChange(res.data);
     const missingRoot = res.data.report.issues.find((i) => i.code === "vault_root_missing");
-    if (missingRoot && !rebindFingerprint) {
-      setRebindFingerprint(missingRoot.targetId);
+    if (missingRoot) {
+      // Detected a real missing root → surface the form and prefill its fingerprint.
+      setShowRebindForm(true);
+      if (!rebindFingerprint) setRebindFingerprint(missingRoot.targetId);
     }
     if (showNotice) {
       const issueCount = res.data.report.issues.length;
@@ -193,7 +207,18 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
         <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--sf-surface-subtle)", border: "1px solid var(--sf-border)", display: "flex", flexDirection: "column", gap: 4 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
             <strong style={{ fontSize: 12.5 }}>个人知识库托管目录</strong>
-            <Badge tone="ok">标准 Markdown</Badge>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <Badge tone="ok">标准 Markdown</Badge>
+              <button
+                type="button"
+                className="sf-btn"
+                style={{ padding: "2px 8px", fontSize: 11.5 }}
+                onClick={() => setShowRebindForm((v) => !v)}
+                title="目录被移动或删除后，可在此重新绑定到新位置"
+              >
+                {showRebindForm ? "收起重绑" : "重绑目录"}
+              </button>
+            </div>
           </div>
           <div className="sf-mono" style={{ fontSize: 11.5, color: "var(--sf-ink-2)", wordBreak: "break-all" }}>
             {storageInfo?.locations.vaultRoot ?? "读取中…"}
@@ -403,8 +428,8 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
               <Badge tone={reconcileInfo.report.corpusHotPresent ? "ok" : "danger"}>
                 L1 热库：{reconcileInfo.report.corpusHotPresent ? "在位" : "缺失"}
               </Badge>
-              <Badge tone={reconcileInfo.report.vaultRootPresent ? "ok" : "danger"}>
-                知识库目录：{reconcileInfo.report.vaultRootPresent ? "在位" : "缺失"}
+              <Badge tone={rootMissingIssue ? "danger" : "ok"}>
+                知识库目录：{rootMissingIssue ? "缺失" : "在位"}
               </Badge>
               <Badge tone={reconcileInfo.report.vaultMissingDocsCount > 0 ? "warn" : "ok"}>
                 缺失文档：{reconcileInfo.report.vaultMissingDocsCount}
@@ -465,48 +490,75 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
             }}
           />
 
-          {(!reconcileInfo.report.vaultRootPresent
-            || reconcileInfo.report.issues.some((i) => i.code === "vault_root_missing")) && (
+        </div>
+      )}
+
+      {/* Rebind entry: ALWAYS reachable from the vault-directory card above,
+          never gated behind 「立即盘面对账」 having been clicked first. */}
+      {(showRebindForm || rootMissingIssue !== null) && (
+        <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <strong style={{ fontSize: 13 }}>重绑个人知识库目录</strong>
+            <button
+              type="button"
+              className="sf-btn"
+              style={{ padding: "2px 8px", fontSize: 11.5 }}
+              onClick={() => setShowRebindForm(false)}
+            >
+              收起
+            </button>
+          </div>
+
+          {rootMissingIssue ? (
             <div
+              role="alert"
               style={{
-                padding: "10px 12px",
+                padding: "9px 12px",
                 borderRadius: 8,
                 background: "var(--sf-danger-soft)",
                 border: "1px solid var(--sf-danger-border)",
+                fontSize: 12,
+                color: "var(--sf-danger)",
                 display: "flex",
                 flexDirection: "column",
-                gap: 8,
+                gap: 3,
               }}
             >
-              <strong style={{ fontSize: 12.5, color: "var(--sf-danger)" }}>
-                知识库整目录缺失 · 重绑新路径
-              </strong>
-              <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                <input
-                  className="sf-input sf-mono"
-                  style={{ width: 210 }}
-                  value={rebindFingerprint}
-                  onChange={(e) => setRebindFingerprint(e.target.value)}
-                  placeholder="知识库根指纹 (rootFingerprint)"
-                />
-                <input
-                  className="sf-input sf-mono"
-                  style={{ flex: 1, minWidth: 220 }}
-                  value={rebindNewPath}
-                  onChange={(e) => setRebindNewPath(e.target.value)}
-                  placeholder="输入已存在的新知识库目录绝对路径"
-                />
-                <button
-                  type="button"
-                  className="sf-btn sf-btn-primary"
-                  disabled={busyKey === "vault:rebind" || !rebindFingerprint.trim() || !rebindNewPath.trim()}
-                  onClick={() => void handleRebindVaultRoot()}
-                >
-                  {busyKey === "vault:rebind" ? "重绑中…" : "重绑新目录"}
-                </button>
-              </div>
+              <span>知识库整目录缺失，已自动回填根指纹；把新目录路径填入下方即可完成重绑。</span>
+              <span className="sf-mono" style={{ fontSize: 11, wordBreak: "break-all" }}>
+                缺失目录：{rootMissingIssue.absPath || rootMissingIssue.relPath}
+              </span>
+            </div>
+          ) : (
+            <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
+              目录被移动、迁移或重建后，把知识库根重新绑定到已存在的新目录即可；库内历史快照与版本锚点不会丢失。根指纹可在下方填写，或先点「立即盘面对账」自动回填。
             </div>
           )}
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <input
+              className="sf-input sf-mono"
+              style={{ width: 210 }}
+              value={rebindFingerprint}
+              onChange={(e) => setRebindFingerprint(e.target.value)}
+              placeholder="知识库根指纹 (rootFingerprint)"
+            />
+            <input
+              className="sf-input sf-mono"
+              style={{ flex: 1, minWidth: 220 }}
+              value={rebindNewPath}
+              onChange={(e) => setRebindNewPath(e.target.value)}
+              placeholder="输入已存在的新知识库目录绝对路径"
+            />
+            <button
+              type="button"
+              className="sf-btn sf-btn-primary"
+              disabled={busyKey === "vault:rebind" || !rebindFingerprint.trim() || !rebindNewPath.trim()}
+              onClick={() => void handleRebindVaultRoot()}
+            >
+              {busyKey === "vault:rebind" ? "重绑中…" : "重绑新目录"}
+            </button>
+          </div>
         </div>
       )}
     </div>

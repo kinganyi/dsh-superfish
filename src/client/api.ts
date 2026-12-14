@@ -1,7 +1,24 @@
 /**
  * Browser-side API client for `/superfish/api/*`.
- * Zero stale cache retention: every call sends `cache: 'no-store'` and returns fresh host truth.
+ *
+ * Every call still asks the host for fresh truth (`cache: 'no-store'`), but the
+ * transport layer is now hardened:
+ *  - `AbortController` timeout guard (12s interactive / 45s long-running),
+ *  - GET single-flight de-duplication (concurrent identical reads share one call),
+ *  - successful GETs are mirrored into the module SWR cache, so any surface can
+ *    hydrate its first frame from memory,
+ *  - successful writes invalidate exactly the affected resource domain.
+ * `init.timeoutMs` is an optional, fully backward-compatible extension.
  */
+
+import {
+  invalidateSuperfishByMutation,
+  peekSuperfishInflight,
+  releaseSuperfishInflight,
+  resolveSuperfishTimeoutMs,
+  trackSuperfishInflight,
+  writeSuperfishCache,
+} from "./cache.ts";
 
 export interface ApiEnvelope<T> {
   readonly ok: boolean;
@@ -1056,6 +1073,19 @@ export interface DeciderDto {
   readonly enabled: boolean;
 }
 
+/**
+ * Result of `DELETE /settings/deciders/:deciderId`.
+ * The host row is removed after nulling the `sf_ai_tasks.decider_id` foreign key,
+ * so `removedAiTaskBindings` reports how many queued/historical tasks were unbound.
+ * Fields stay optional: the route is owned by the backend line, and the console
+ * only needs `ok` plus a friendly 409 message.
+ */
+export interface DeleteDeciderResultDto {
+  readonly deciderId?: string;
+  readonly removedAiTaskBindings?: number;
+  readonly deletedAt?: string;
+}
+
 export type BackupCorpusVolumeSummaryDto = Pick<
   CorpusVolumeDto,
   "volumeId" | "fileName" | "sha256" | "status"
@@ -1629,17 +1659,87 @@ export type FetchResult<T> =
   | { readonly ok: true; readonly data: T; readonly durationMs: number; readonly ts: string }
   | { readonly ok: false; readonly code: string; readonly message: string; readonly detailData?: unknown };
 
+/**
+ * `RequestInit` plus an optional client-side timeout override.
+ * The extra key is stripped before the request reaches `fetch()`.
+ */
+export interface FetchSuperfishInit extends RequestInit {
+  readonly timeoutMs?: number;
+}
+
 export async function fetchSuperfish<T>(
   path: string,
-  init?: RequestInit,
+  init?: FetchSuperfishInit,
 ): Promise<FetchResult<T>> {
+  const { timeoutMs: explicitTimeoutMs, ...requestInit } = init ?? {};
+  const method = (requestInit.method ?? "GET").toUpperCase();
+  const isReadRequest = method === "GET";
+  const externalSignal = requestInit.signal ?? null;
+  // Sharing one promise is only safe for side-effect-free reads that the caller
+  // does not intend to cancel individually.
+  const dedupe = isReadRequest && externalSignal === null;
+
+  if (dedupe) {
+    const shared = peekSuperfishInflight<FetchResult<T>>(path);
+    if (shared) return shared;
+  }
+
+  const task = (async (): Promise<FetchResult<T>> => {
+    const result = await executeSuperfishRequest<T>(path, requestInit, explicitTimeoutMs);
+    if (result.ok) {
+      if (isReadRequest) {
+        writeSuperfishCache<T>(path, {
+          data: result.data,
+          ts: result.ts,
+          fetchedAt: Date.now(),
+          durationMs: result.durationMs,
+        });
+      } else {
+        invalidateSuperfishByMutation(path);
+      }
+    }
+    return result;
+  })();
+
+  if (!dedupe) return task;
+
+  trackSuperfishInflight(path, task);
+  try {
+    return await task;
+  } finally {
+    releaseSuperfishInflight(path, task);
+  }
+}
+
+async function executeSuperfishRequest<T>(
+  path: string,
+  requestInit: RequestInit,
+  explicitTimeoutMs?: number,
+): Promise<FetchResult<T>> {
+  const timeoutMs = resolveSuperfishTimeoutMs(path, explicitTimeoutMs);
+  const externalSignal = requestInit.signal ?? null;
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const onExternalAbort = (): void => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
   try {
     const res = await fetch(`/superfish/api${path}`, {
-      ...init,
+      ...requestInit,
       cache: "no-store",
+      signal: controller.signal,
       headers: {
         accept: "application/json",
-        ...(init?.headers ?? {}),
+        ...(requestInit.headers ?? {}),
       },
     });
     const text = await res.text();
@@ -1668,15 +1768,24 @@ export async function fetchSuperfish<T>(
       ts: parsed.meta?.ts ?? "",
     };
   } catch (err) {
+    if (timedOut) {
+      return { ok: false, code: "TIMEOUT", message: "请求超时，请点击重试" };
+    }
+    if (controller.signal.aborted) {
+      return { ok: false, code: "ABORTED", message: "请求已取消" };
+    }
     return {
       ok: false,
       code: "NETWORK_UNREACHABLE",
       message: err instanceof Error ? err.message : "无法连接到 SuperFish 宿主接口",
     };
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
   }
 }
 
-type SuperfishFetcher = <T>(path: string, init?: RequestInit) => Promise<FetchResult<T>>;
+type SuperfishFetcher = <T>(path: string, init?: FetchSuperfishInit) => Promise<FetchResult<T>>;
 
 export function jsonRequestInit(
   body: unknown,
@@ -1736,6 +1845,8 @@ export interface SuperfishApiClient {
     readonly actor?: string;
   }): Promise<FetchResult<CreatedCorpusIngestTokenDto>>;
   revokeCorpusToken(tokenId: string): Promise<FetchResult<CorpusIngestTokenDto>>;
+  /** `DELETE /settings/deciders/:deciderId` — 409 `DECIDER_IN_USE` while a background task holds the route. */
+  deleteDecider(deciderId: string): Promise<FetchResult<DeleteDeciderResultDto>>;
   listCorpusAccessLogs(
     limit?: number,
     filters?: {
@@ -1761,7 +1872,8 @@ export interface SuperfishApiClient {
     readonly actor?: string;
   }): Promise<FetchResult<StartStorageRelocationResultDto>>;
   getStorageRelocationJob(jobId: string): Promise<FetchResult<RelocationJobDto>>;
-  reconcileStorage(): Promise<FetchResult<StorageReconcileOverviewDto>>;
+  /** `force === true` asks the host to bypass its cached reconcile report (`?force=1`). */
+  reconcileStorage(force?: boolean): Promise<FetchResult<StorageReconcileOverviewDto>>;
   restoreMissingVaultDoc(docId: string): Promise<FetchResult<RestoreMissingVaultDocResultDto>>;
   confirmDeleteMissingVaultDoc(
     docId: string,
@@ -1902,6 +2014,12 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
         { method: "DELETE" },
       );
     },
+    deleteDecider(deciderId) {
+      return fetcher<DeleteDeciderResultDto>(
+        `/settings/deciders/${encodeURIComponent(deciderId)}`,
+        { method: "DELETE" },
+      );
+    },
     listCorpusAccessLogs(limit = 60, filters) {
       const qs = new URLSearchParams();
       if (Number.isFinite(limit) && limit > 0) qs.set("limit", String(Math.trunc(limit)));
@@ -1937,8 +2055,10 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
     getStorageRelocationJob(jobId) {
       return fetcher<RelocationJobDto>(`/storage/relocate/jobs/${encodeURIComponent(jobId)}`);
     },
-    reconcileStorage() {
-      return fetcher<StorageReconcileOverviewDto>("/storage/reconcile");
+    reconcileStorage(force = false) {
+      return fetcher<StorageReconcileOverviewDto>(
+        force ? "/storage/reconcile?force=1" : "/storage/reconcile",
+      );
     },
     restoreMissingVaultDoc(docId) {
       return fetcher<RestoreMissingVaultDocResultDto>(

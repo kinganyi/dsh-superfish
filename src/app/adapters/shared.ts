@@ -7,6 +7,10 @@
  *  - Text & tool argument sanitization (`stripSystemReminders`, `summarizeToolArgs`, `extractErrorCode`, `extractContentTextBlocks`)
  *  - Streaming bounded-memory JSONL line reader (`streamJsonlLines`, `statFileBigInt`, `verifyLineBoundaryAtOffset`)
  *  - Directory discovery (`existingPathsOnly`, `walkFilesByExtension`) & scan result factory (`emptyScanResult`)
+ *  - v2.6 cooperative main-thread scheduling (`yieldToEventLoop`, `createSliceBudget`, `sliceTick`,
+ *    `walkFilesByExtensionAsync`, `statFileBigIntAsync`): every adapter walk/loop yields to the
+ *    event loop at least every 8 ms, so a 3,018-directory / 2,292-file WorkBuddy sweep can never
+ *    freeze the Electron main thread again (the root cause of the 6.8 s UI stall).
  *
  * Re-exported from `src/app/adapters/types.ts` and `src/app/adapters/index.ts` for full backward compatibility.
  */
@@ -19,6 +23,7 @@ import {
   readSync,
   statSync,
 } from "node:fs";
+import { readdir as readdirAsync, stat as statAsync } from "node:fs/promises";
 import { join } from "node:path";
 import type { CorpusAdapterId } from "../../domain/corpus-v3.ts";
 import { nowIso } from "../../domain/ids.ts";
@@ -716,6 +721,150 @@ export function walkFilesByExtension(
       }
     };
     walk(root, 0);
+  }
+
+  return out;
+}
+
+// ── v2.6 Cooperative Main-Thread Scheduling (Zero-Frozen-Event-Loop Invariant) ─
+
+/** Max directory entries (or files) processed before an unconditional `yieldToEventLoop()`. */
+export const WALK_DIRS_PER_SLICE = 32;
+/** Max loop items (files/sessions/messages) processed before an unconditional yield. */
+export const LOOP_ITEMS_PER_SLICE = 16;
+/** Wall-clock slice budget in ms: the slice is released as soon as it is exhausted. */
+export const SLICE_BUDGET_MS = 8;
+
+/**
+ * Monotonic high-resolution clock for cooperative slicing. `performance.now()` is sub-millisecond
+ * (Windows `Date.now()` granularity is 1–15 ms, which would miss an 8 ms budget entirely).
+ */
+export function nowMonotonicMs(): number {
+  const perf = globalThis.performance;
+  return perf && typeof perf.now === "function" ? perf.now() : Date.now();
+}
+
+/**
+ * Hands the main thread back to the event loop (`setImmediate` runs after pending I/O callbacks, so
+ * queued HTTP panel requests, timers and Electron UI IPC are serviced before the scan resumes).
+ */
+export function yieldToEventLoop(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+}
+
+export interface SliceBudget {
+  opsSinceYield: number;
+  sliceStartMs: number;
+}
+
+export function createSliceBudget(): SliceBudget {
+  return { opsSinceYield: 0, sliceStartMs: nowMonotonicMs() };
+}
+
+/**
+ * Cooperative tick: yields when `opsPerSlice` items have been handled or the slice budget has been
+ * exhausted, whichever comes first. Cheap on the fast path (two integer comparisons, no timers).
+ */
+export async function sliceTick(
+  budget: SliceBudget,
+  opsPerSlice: number = LOOP_ITEMS_PER_SLICE,
+  budgetMs: number = SLICE_BUDGET_MS,
+): Promise<void> {
+  budget.opsSinceYield += 1;
+  const elapsed = nowMonotonicMs() - budget.sliceStartMs;
+  if (budget.opsSinceYield < opsPerSlice && elapsed < budgetMs) return;
+  budget.opsSinceYield = 0;
+  budget.sliceStartMs = nowMonotonicMs();
+  await yieldToEventLoop();
+}
+
+/**
+ * Async `statSync({ bigint: true })` equivalent (`fs/promises`), so a multi-thousand-file directory
+ * sweep never issues a blocking NTFS metadata round-trip on the main thread.
+ */
+export async function statFileBigIntAsync(filePath: string): Promise<SafeFileStat | null> {
+  try {
+    const st = await statAsync(filePath, { bigint: true });
+    if (!st.isFile()) return null;
+    const sizeNum = Number(st.size);
+    const mtimeMs = Number(st.mtimeMs);
+    return {
+      size: Number.isSafeInteger(sizeNum) ? sizeNum : Math.trunc(sizeNum),
+      sizeBigInt: st.size,
+      mtimeNs: st.mtimeNs,
+      mtimeMs: Number.isFinite(mtimeMs) ? mtimeMs : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface WalkFilesAsyncOptions extends WalkFilesOptions {
+  /** Directories per yield slice (default `WALK_DIRS_PER_SLICE` = 32). */
+  readonly dirsPerSlice?: number;
+  /** Wall-clock budget per slice in ms (default `SLICE_BUDGET_MS` = 8). */
+  readonly sliceBudgetMs?: number;
+}
+
+/**
+ * Fully async, cooperatively-yielding equivalent of `walkFilesByExtension`.
+ *
+ * Contract parity with the synchronous version: identical `(roots, { ext, excludeExts, maxDepth })`
+ * semantics, identical absolute-path dedupe, identical depth bound. The only difference is that
+ * every `readdir` is awaited and the walk hands control back to the event loop at least every
+ * `dirsPerSlice` directories / `sliceBudgetMs` ms — the fix for the 6.8 s main-thread freeze.
+ */
+export async function walkFilesByExtensionAsync(
+  roots: readonly string[],
+  opts: WalkFilesAsyncOptions,
+): Promise<WalkedFileEntry[]> {
+  const extLower = opts.ext.toLowerCase();
+  const excludeLower = (opts.excludeExts ?? []).map((e) => e.toLowerCase());
+  const maxDepth = opts.maxDepth ?? 6;
+  const dirsPerSlice = opts.dirsPerSlice ?? WALK_DIRS_PER_SLICE;
+  const sliceBudgetMs = opts.sliceBudgetMs ?? SLICE_BUDGET_MS;
+  const out: WalkedFileEntry[] = [];
+  const seen = new Set<string>();
+  const budget = createSliceBudget();
+
+  for (const root of roots) {
+    if (!existsSync(root)) continue;
+    // Iterative DFS (explicit stack) so we never build a deep call chain across 3,000 directories.
+    const stack: Array<{ readonly dir: string; readonly depth: number }> = [{ dir: root, depth: 0 }];
+    while (stack.length > 0) {
+      const current = stack.pop()!;
+      if (current.depth > maxDepth) continue;
+
+      let entries;
+      try {
+        entries = await readdirAsync(current.dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      const subdirs: Array<{ readonly dir: string; readonly depth: number }> = [];
+      for (const entry of entries) {
+        const full = join(current.dir, entry.name);
+        if (entry.isDirectory()) {
+          subdirs.push({ dir: full, depth: current.depth + 1 });
+          continue;
+        }
+        if (!entry.isFile()) continue;
+        const lower = entry.name.toLowerCase();
+        if (!lower.endsWith(extLower)) continue;
+        if (excludeLower.some((ex) => lower.endsWith(ex))) continue;
+        if (!seen.has(full)) {
+          seen.add(full);
+          out.push({ root, filePath: full, name: entry.name });
+        }
+      }
+      // Push in reverse so `pop()` visits subdirectories in the synchronous depth-first order.
+      for (let i = subdirs.length - 1; i >= 0; i -= 1) stack.push(subdirs[i]!);
+
+      await sliceTick(budget, dirsPerSlice, sliceBudgetMs);
+    }
   }
 
   return out;

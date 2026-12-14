@@ -115,7 +115,12 @@ export async function tryHandleCorpusStorageRoutes(rctx: RouteContext): Promise<
           : undefined;
 
     if (b.wait === true) {
-      const summary = await deps.backfillScheduler.triggerBackfillNow(adapterIds, { maxAgeDays });
+      // v2.6: an explicit user action is `manual` — it must never be deferred by panel-activity
+      // yielding (only the periodic/startup `auto` rounds step aside for the UI).
+      const summary = await deps.backfillScheduler.triggerBackfillNow(adapterIds, {
+        maxAgeDays,
+        runKind: "manual",
+      });
       rctx.sendJson(200, true, {
         triggered: summary.skippedReason === null,
         summary,
@@ -131,7 +136,9 @@ export async function tryHandleCorpusStorageRoutes(rctx: RouteContext): Promise<
       }, null);
       return true;
     }
-    void deps.backfillScheduler.triggerBackfillNow(adapterIds, { maxAgeDays }).catch(() => {});
+    void deps.backfillScheduler
+      .triggerBackfillNow(adapterIds, { maxAgeDays, runKind: "manual" })
+      .catch(() => {});
     rctx.sendJson(202, true, { triggered: true, progress: deps.backfillScheduler.getProgress() }, null);
     return true;
   }
@@ -412,7 +419,10 @@ export async function tryHandleCorpusStorageRoutes(rctx: RouteContext): Promise<
 
   if (method === "GET" && subpath === "/storage/reconcile") {
     if (!rctx.requireOwner()) return true;
-    const reportRes = deps.engine.reconcileManagedStorage();
+    // v2.6: the reconcile report is cached for a 60 s soft TTL keyed by `(memoryGen, corpusGen)`;
+    // `?force=1` (the "重新检查磁盘" button) bypasses the TTL and probes the live filesystem.
+    const force = rctx.sp.get("force") === "1";
+    const reportRes = deps.engine.reconcileManagedStorage({ force });
     if (!reportRes.ok) {
       await rctx.respondDomain(reportRes);
       return true;

@@ -22,6 +22,7 @@ import {
 import { openSqlite, type SqlDatabase } from "../../storage/sqlite-engine.ts";
 import {
   DEFAULT_BATCH_SEGMENT_LIMIT,
+  createSliceBudget,
   emptyScanResult,
   existingPathsOnly,
   extractErrorCode,
@@ -30,6 +31,7 @@ import {
   normalizeTimestampIso,
   readNonEmptyStr as readStr,
   sameMtimeNs,
+  sliceTick,
   statFileBigInt,
   summarizeToolArgs,
   type CorpusAdapter,
@@ -206,11 +208,16 @@ export class ZCodeAdapter implements CorpusAdapter {
          ORDER BY COALESCE(sequence, 0) ASC, time_created ASC`,
       );
 
+      // v2.6 cooperative slice: yields every 16 sessions / 16 messages or 8 ms.
+      const sessionSlice = createSliceBudget();
+      const messageSlice = createSliceBudget();
+
       for (let sIdx = 0; sIdx < sessions.length; sIdx += 1) {
         if (ctx.signal.aborted) {
           aborted = true;
           break;
         }
+        await sliceTick(sessionSlice);
 
         const ses = sessions[sIdx]!;
         const sessionId = readStr(ses.id);
@@ -327,6 +334,7 @@ export class ZCodeAdapter implements CorpusAdapter {
             aborted = true;
             break;
           }
+          await sliceTick(messageSlice);
           const msgId = readStr(msgRow.id);
           if (!msgId) continue;
 

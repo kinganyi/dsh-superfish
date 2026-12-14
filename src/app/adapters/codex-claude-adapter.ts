@@ -26,6 +26,7 @@ import type { CorpusDegradedInput } from "../../storage/corpus-v3-store.ts";
 import {
   DEFAULT_BATCH_SEGMENT_LIMIT,
   DEFAULT_MAX_LINE_BYTES,
+  createSliceBudget,
   emptyScanResult,
   existingPathsOnly,
   extractContentTextBlocks,
@@ -34,19 +35,22 @@ import {
   normalizeTimestampIso,
   readNonEmptyStr as readStr,
   sameMtimeNs,
-  statFileBigInt,
+  sliceTick,
+  statFileBigIntAsync,
   streamJsonlLines,
   stripSystemReminders,
   summarizeToolArgs,
-  walkFilesByExtension,
+  walkFilesByExtensionAsync,
   type CorpusAdapter,
   type CorpusAdapterConfig,
   type CorpusAdapterContext,
   type CorpusAdapterScanResult,
 } from "./types.ts";
 
-function walkJsonlFiles(roots: readonly string[], maxDepth: number = 6): string[] {
-  return walkFilesByExtension(roots, { ext: ".jsonl", maxDepth }).map((entry) => entry.filePath);
+/** v2.6: async + cooperatively yielding JSONL discovery (never blocks the main thread). */
+async function walkJsonlFiles(roots: readonly string[], maxDepth: number = 6): Promise<string[]> {
+  const walked = await walkFilesByExtensionAsync(roots, { ext: ".jsonl", maxDepth });
+  return walked.map((entry) => entry.filePath);
 }
 
 // ── 1. Codex CLI Adapter ─────────────────────────────────────────────────────
@@ -82,7 +86,7 @@ export class CodexAdapter implements CorpusAdapter {
       return emptyScanResult(this.id, warnings);
     }
 
-    const files = walkJsonlFiles(roots, 6);
+    const files = await walkJsonlFiles(roots, 6);
     const batchLimit = Math.max(16, ctx.config.batchSegmentLimit ?? DEFAULT_BATCH_SEGMENT_LIMIT);
     const maxLineBytes = ctx.config.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
     const includeToolSummaries = ctx.config.includeToolSummaries !== false;
@@ -101,14 +105,17 @@ export class CodexAdapter implements CorpusAdapter {
       currentFile: null,
     });
 
+    const sliceBudget = createSliceBudget();
+
     for (let fIdx = 0; fIdx < files.length; fIdx += 1) {
       if (ctx.signal.aborted) {
         aborted = true;
         break;
       }
+      await sliceTick(sliceBudget);
 
       const filePath = files[fIdx]!;
-      const st = statFileBigInt(filePath);
+      const st = await statFileBigIntAsync(filePath);
       if (!st) {
         filesSkipped += 1;
         continue;
@@ -456,7 +463,7 @@ export class ClaudeCodeAdapter implements CorpusAdapter {
       return emptyScanResult(this.id, warnings);
     }
 
-    const files = walkJsonlFiles(roots, 5);
+    const files = await walkJsonlFiles(roots, 5);
     const batchLimit = Math.max(16, ctx.config.batchSegmentLimit ?? DEFAULT_BATCH_SEGMENT_LIMIT);
     const maxLineBytes = ctx.config.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
     const includeReasoning = ctx.config.includeReasoning === true;
@@ -476,14 +483,17 @@ export class ClaudeCodeAdapter implements CorpusAdapter {
       currentFile: null,
     });
 
+    const sliceBudget = createSliceBudget();
+
     for (let fIdx = 0; fIdx < files.length; fIdx += 1) {
       if (ctx.signal.aborted) {
         aborted = true;
         break;
       }
+      await sliceTick(sliceBudget);
 
       const filePath = files[fIdx]!;
-      const st = statFileBigInt(filePath);
+      const st = await statFileBigIntAsync(filePath);
       if (!st) {
         filesSkipped += 1;
         continue;

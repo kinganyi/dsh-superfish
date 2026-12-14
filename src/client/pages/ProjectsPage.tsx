@@ -13,7 +13,7 @@
  *  - IME composition guards on all Enter handlers and zero silent error swallowing.
  *  - Complete ARIA `role="tablist"` / `role="tab"` / `aria-selected` semantics.
  */
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
   type BotBriefDto,
@@ -29,9 +29,11 @@ import {
   type RoomMessageDto,
   type SessionDto,
   type SyncHostSessionsDto,
+  type FetchResult,
 } from "../api.ts";
 import { Badge, CopyButton, ErrorBanner, NoticeBanner, StatusDot } from "../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
+import { peekSuperfishCache } from "../cache.ts";
 import { usePolling } from "../hooks/usePolling.ts";
 import { useRequestGuard } from "../hooks/useRequestGuard.ts";
 import {
@@ -76,7 +78,12 @@ const KR_STATUS_OPTIONS: readonly SfSelectOption<"pending" | "in_progress" | "at
   { value: "achieved", label: KR_STATUS_META.achieved!.label },
 ];
 
+/** `/bots/brief` changes rarely: reuse the SWR copy for a minute across writes. */
+const BOTS_BRIEF_STALE_MS = 60_000;
+
 export function ProjectsPage(props: {
+  /** Keep-Alive gate: while the tab is hidden no polling / hidden refresh runs. */
+  readonly isActive?: boolean;
   readonly openSession?: (sessionId: string) => void;
   readonly onOverviewChanged?: () => void;
 }): ReactNode {
@@ -134,6 +141,13 @@ export function ProjectsPage(props: {
   const [roomMessages, setRoomMessages] = useState<readonly RoomMessageDto[]>([]);
   const [roster, setRoster] = useState<ProjectRosterDto | null>(null);
   const [showLeaderAudit, setShowLeaderAudit] = useState<boolean>(false);
+  /**
+   * Room id whose messages are already on screen (either freshly fetched or just
+   * mirrored from `roster.steeringMessages`). Reading the room list is the single
+   * source of truth for the steering console, so we must never re-request the
+   * main steering room right after the roster already handed us its messages.
+   */
+  const roomMessagesRoomIdRef = useRef<string | null>(null);
 
   // Key Results & Docs
   const [addingKr, setAddingKr] = useState<boolean>(false);
@@ -180,16 +194,31 @@ export function ProjectsPage(props: {
     setPreviewDoc(null);
   }, []);
 
-  const loadList = useCallback(async () => {
-    setLoadingList(true);
+  /**
+   * `/bots/brief` is a near-static roster summary that every write used to
+   * re-request. Serve it from the 60s SWR entry and only hit the host when stale
+   * (any `/bots` write invalidates the entry, so renames still show up instantly).
+   */
+  const loadBotBrief = useCallback(async (): Promise<FetchResult<readonly BotBriefDto[]>> => {
+    const cached = peekSuperfishCache<readonly BotBriefDto[]>("/bots/brief");
+    if (cached && Date.now() - cached.fetchedAt < BOTS_BRIEF_STALE_MS) {
+      return { ok: true, data: cached.data, durationMs: cached.durationMs, ts: cached.ts };
+    }
+    return fetchSuperfish<readonly BotBriefDto[]>("/bots/brief");
+  }, []);
+
+  const loadList = useCallback(async (silent = false) => {
+    if (!silent) setLoadingList(true);
     const [pRes, bRes, uRes] = await Promise.all([
       fetchSuperfish<readonly ProjectSummaryDto[]>("/projects"),
-      fetchSuperfish<readonly BotBriefDto[]>("/bots/brief"),
+      loadBotBrief(),
       fetchSuperfish<readonly SessionDto[]>("/sessions?unassigned=1"),
     ]);
     if (!pRes.ok) {
-      setError({ code: pRes.code, message: pRes.message });
-      setLoadingList(false);
+      if (!silent) {
+        setError({ code: pRes.code, message: pRes.message });
+        setLoadingList(false);
+      }
       return;
     }
     const partialErr = !bRes.ok ? bRes : !uRes.ok ? uRes : null;
@@ -207,8 +236,8 @@ export function ProjectsPage(props: {
         ?? pool[0];
       return preferred?.key ?? "";
     });
-    setLoadingList(false);
-  }, []);
+    if (!silent) setLoadingList(false);
+  }, [loadBotBrief]);
 
   const loadRoster = useCallback(async (key: string, silent = false): Promise<ProjectRosterDto | null> => {
     const req = rosterGuard.next();
@@ -234,6 +263,7 @@ export function ProjectsPage(props: {
     const req = roomGuard.next();
     if (!roomId) {
       setRoomMessages([]);
+      roomMessagesRoomIdRef.current = null;
       return;
     }
     const res = await fetchSuperfish<readonly RoomMessageDto[]>(
@@ -247,6 +277,7 @@ export function ProjectsPage(props: {
       return;
     }
     setRoomMessages(res.data);
+    roomMessagesRoomIdRef.current = roomId;
   }, [roomGuard]);
 
   const loadDetail = useCallback(async (key: string) => {
@@ -279,12 +310,16 @@ export function ProjectsPage(props: {
           && nextRoomId === res.data.steeringRoom.roomId
         ) {
           setRoomMessages(rosterData.steeringMessages);
+          // The roster snapshot IS this room's message log: remember it so the
+          // `selectedRoomId` effect does not fire a 100%-duplicate GET.
+          roomMessagesRoomIdRef.current = nextRoomId;
         }
         return nextRoomId;
       });
     } else {
       setSelectedRoomId(null);
       setRoomMessages([]);
+      roomMessagesRoomIdRef.current = null;
     }
   }, [loadRoster, detailGuard]);
 
@@ -297,6 +332,7 @@ export function ProjectsPage(props: {
     setSelectedRoomId(null);
     setRoomMessages([]);
     setRoster(null);
+    roomMessagesRoomIdRef.current = null;
     previewDocGuard.invalidate();
     roomGuard.invalidate();
     rosterGuard.invalidate();
@@ -308,8 +344,13 @@ export function ProjectsPage(props: {
     if (!selectedRoomId) {
       roomGuard.invalidate();
       setRoomMessages([]);
+      roomMessagesRoomIdRef.current = null;
       return;
     }
+    // Already showing this room's log (mirrored from the roster or just fetched):
+    // skip the redundant request, but keep the guard so freshness is restored the
+    // next time the human actually switches back to this room.
+    if (roomMessagesRoomIdRef.current === selectedRoomId) return;
     void loadRoomMessages(selectedRoomId, false);
   }, [selectedRoomId, loadRoomMessages, roomGuard]);
 
@@ -322,12 +363,27 @@ export function ProjectsPage(props: {
       const mainRoomId = data.steeringRoom?.roomId ?? null;
       if (mainRoomId && selectedRoomId === mainRoomId) {
         setRoomMessages(data.steeringMessages);
+        roomMessagesRoomIdRef.current = mainRoomId;
       } else if (selectedRoomId) {
         await loadRoomMessages(selectedRoomId, true);
       }
     },
-    { enabled: subTab === "steering" && Boolean(selectedKey), intervalMs: 4000 },
+    {
+      enabled: props.isActive !== false && subTab === "steering" && Boolean(selectedKey),
+      intervalMs: 4000,
+    },
   );
+
+  // Coming back to a kept-alive tab: refresh silently (no loading flags, no flash).
+  const wasActiveRef = useRef<boolean>(props.isActive !== false);
+  useEffect(() => {
+    const active = props.isActive !== false;
+    const resumed = active && !wasActiveRef.current;
+    wasActiveRef.current = active;
+    if (!resumed) return;
+    void loadList(true);
+    if (selectedKey) void loadRoster(selectedKey, true);
+  }, [props.isActive, selectedKey, loadList, loadRoster]);
 
   const botSelectOptions: SfSelectOption[] = useMemo(
     () => [

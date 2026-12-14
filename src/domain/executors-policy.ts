@@ -138,6 +138,9 @@ export const DECIDER_KINDS = [
   "review",
   "assign",
   "function_candidate",
+  "taste_distill",
+  "function_draft",
+  "memory_consolidate",
 ] as const;
 
 export type DeciderKind = (typeof DECIDER_KINDS)[number];
@@ -156,6 +159,22 @@ export interface DeciderView {
   readonly createdAt: string;
   readonly updatedAt: string;
 }
+
+/**
+ * Outcome of `DELETE /settings/deciders/:deciderId`.
+ *  - `DECIDER_NOT_FOUND`: no such decider row.
+ *  - `DECIDER_IN_USE`: a `status = 'running'` AI task still references it. Detaching that FK would
+ *    violate `sf_ai_tasks`' CHECK (`status <> 'running' OR decider_id IS NOT NULL`) AND would break
+ *    an in-flight task, so deletion is refused instead of silently corrupting the row.
+ */
+export type DeciderDeleteResult =
+  | {
+      readonly ok: true;
+      readonly deleted: DeciderView;
+      readonly detachedTasks: number;
+    }
+  | { readonly ok: false; readonly code: "DECIDER_NOT_FOUND" }
+  | { readonly ok: false; readonly code: "DECIDER_IN_USE"; readonly runningTasks: number };
 
 export interface BackupEntryView {
   readonly name: "control.sqlite" | "memory.sqlite" | "corpus.sqlite";

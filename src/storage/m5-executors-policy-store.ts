@@ -20,9 +20,10 @@ import type {
   PolicyView,
   RunOnlineBackupOptions,
   TieredBackupManifestView,
+  DeciderDeleteResult,
 } from "../domain/executors-policy.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
-import { backupSqlite, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
+import { backupSqlite, inImmediateTx, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
 import { parseJsonSafe, sha256FileStream, strOrNull } from "./store-helpers.ts";
 import { atomicWriteFile } from "./versioned-file-store.ts";
 
@@ -234,8 +235,10 @@ export class M5ExecutorsPolicyStore {
   }
 
   listAudits(limit: number = 60): readonly AuditRowView[] {
+    // `ts` alone lets SQLite walk `idx_sf_audit_ts` backwards: adding the old `, rowid DESC`
+    // tie-breaker forced a `TEMP B-TREE` over 32k rows even though `audit_id` is a monotonic ULID.
     const rows = this.controlDb
-      .prepare("SELECT * FROM sf_audit ORDER BY ts DESC, rowid DESC LIMIT ?")
+      .prepare("SELECT * FROM sf_audit ORDER BY ts DESC LIMIT ?")
       .all(Math.max(1, Math.min(200, limit)));
     return rows.map((r) => ({
       auditId: String(r.audit_id),
@@ -330,16 +333,7 @@ export class M5ExecutorsPolicyStore {
 
   listDeciders(): readonly DeciderView[] {
     const rows = this.controlDb.prepare("SELECT * FROM sf_deciders ORDER BY enabled DESC, created_at ASC").all();
-    return rows.map((r) => ({
-      deciderId: String(r.decider_id),
-      kind: String(r.kind),
-      tierTag: String(r.tier_tag),
-      targetKind: String(r.target_kind) as "model" | "impl",
-      targetRef: String(r.target_ref),
-      enabled: Number(r.enabled) === 1,
-      createdAt: String(r.created_at),
-      updatedAt: String(r.updated_at),
-    }));
+    return rows.map((r) => this.toDeciderView(r));
   }
 
   upsertDecider(input: {
@@ -373,6 +367,56 @@ export class M5ExecutorsPolicyStore {
         .run(id, input.kind.trim(), input.tierTag.trim(), input.targetKind, normalizedRef, input.enabled === false ? 0 : 1, now, now);
     }
     return this.listDeciders().find((d) => d.deciderId === id)!;
+  }
+
+  /**
+   * FK-safe decider deletion (v2.6).
+   *
+   * `sf_ai_tasks.decider_id` has an `ON DELETE NO ACTION` FK plus the CHECK constraint
+   * `status <> 'running' OR decider_id IS NOT NULL`: a bare `DELETE FROM sf_deciders` either fails
+   * on the FK or, if we detached first, explodes on the CHECK for running tasks. The single
+   * correct order is therefore: probe existence → refuse while a task is running → detach every
+   * non-running task (history keeps `target_kind` / `target_ref`) → delete the decider row.
+   */
+  deleteDecider(deciderId: string): DeciderDeleteResult {
+    const cleanId = typeof deciderId === "string" ? deciderId.trim() : "";
+    if (!cleanId) return { ok: false, code: "DECIDER_NOT_FOUND" };
+    const existing = this.controlDb
+      .prepare("SELECT * FROM sf_deciders WHERE decider_id = ? LIMIT 1")
+      .get(cleanId);
+    if (!existing) return { ok: false, code: "DECIDER_NOT_FOUND" };
+
+    const deleted = this.toDeciderView(existing);
+    return inImmediateTx(this.controlDb, () => {
+      const runningRow = this.controlDb
+        .prepare("SELECT count(*) AS n FROM sf_ai_tasks WHERE decider_id = ? AND status = 'running'")
+        .get(cleanId);
+      const runningTasks = Number(runningRow?.n ?? 0);
+      if (runningTasks > 0) {
+        return { ok: false as const, code: "DECIDER_IN_USE" as const, runningTasks };
+      }
+
+      const detach = this.controlDb
+        .prepare("UPDATE sf_ai_tasks SET decider_id = NULL WHERE decider_id = ? AND status <> 'running'")
+        .run(cleanId);
+      const detachedTasks = Number(detach.changes ?? 0);
+
+      this.controlDb.prepare("DELETE FROM sf_deciders WHERE decider_id = ?").run(cleanId);
+      return { ok: true as const, deleted, detachedTasks };
+    });
+  }
+
+  private toDeciderView(r: Record<string, unknown>): DeciderView {
+    return {
+      deciderId: String(r.decider_id),
+      kind: String(r.kind),
+      tierTag: String(r.tier_tag),
+      targetKind: String(r.target_kind) as "model" | "impl",
+      targetRef: String(r.target_ref),
+      enabled: Number(r.enabled) === 1,
+      createdAt: String(r.created_at),
+      updatedAt: String(r.updated_at),
+    };
   }
 
   // ── Tiered Online Hot Backup (`sqlite.backup`) ────────────────────────────

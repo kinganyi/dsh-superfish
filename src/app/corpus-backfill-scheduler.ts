@@ -11,6 +11,11 @@
  *  - Real-time `BackfillProgressView` and per-adapter `CorpusAdapterStatusView`.
  *  - Relocation-safe quiesce (`pauseForRelocation` / `resumeAfterRelocation`) and `dispose()`
  *    driven by `AbortController`.
+ *  - v2.6 single-round in-memory snapshot (`getAnalystSessionKeySet` / `getTombstoneKeySet` +
+ *    `cwd -> projectId` memo) so the ~4,500 per-file `corpus_session` full scans that burned
+ *    200+ CPU seconds degrade to O(1) `Set`/`Map` lookups.
+ *  - v2.6 `markPanelActivity()` UI-priority yielding: background (auto) rounds step aside while the
+ *    user is actively clicking the panel, so a click is never starved by a backfill sweep.
  *
  * Layer 3 (`src/app/**`) boundary invariants:
  *  - Zero `node:sqlite` imports.
@@ -46,6 +51,18 @@ export interface CorpusBackfillSchedulerDeps {
     parentSessionId?: string | null,
   ) => boolean;
   readonly isTombstoned: (host: string, sessionId: string) => boolean;
+  /**
+   * v2.6 optional single-query snapshot of every analyst `session_id` / `session_uid`
+   * (`sf_sessions` ∪ `corpus_session`). When supplied, the whole round answers
+   * `ctx.isAnalystSession(...)` from an in-memory `Set` instead of `~4,500` full table scans
+   * (0.8–3 ms each). Absent ⇒ transparent fallback to `isAnalystSession`.
+   */
+  readonly getAnalystSessionKeySet?: () => ReadonlySet<string>;
+  /**
+   * v2.6 optional single-query snapshot of the tombstone key set, keyed exactly
+   * `` `${host}\0${sessionId}` ``. Absent ⇒ fallback to `isTombstoned`.
+   */
+  readonly getTombstoneKeySet?: () => ReadonlySet<string>;
   readonly listWatermarks: (host?: string) => readonly CorpusSourceWatermark[];
   readonly emitBatch: (
     batch: CorpusIngestBatchInput,
@@ -78,6 +95,11 @@ export interface CorpusBackfillSchedulerOptions {
 export interface BackfillTriggerOptions {
   /** Override lookback window in days (`null` = full history). */
   readonly maxAgeDays?: number | null;
+  /**
+   * v2.6 run intent. `"auto"` (periodic watch / startup backfill) additionally defers to recent
+   * panel activity; `"manual"` (the panel's explicit "backfill now" button, the default) never does.
+   */
+  readonly runKind?: "auto" | "manual";
 }
 
 export interface BackfillRunSummary {
@@ -97,6 +119,16 @@ const DEFAULT_BATCH_YIELD_MS = 40;
 const DEFAULT_MAX_BATCHES_PER_SECOND = 20;
 const DEFAULT_BUCKET_BURST = 4;
 const DEFAULT_GAP_BACKFILL_DAYS = 14;
+/** A panel HTTP interaction this recent makes an automatic round step aside (v2.6). */
+const PANEL_ACTIVITY_QUIET_MS = 5_000;
+/** Granularity of the UI-priority back-off (v2.6). */
+const PANEL_ACTIVITY_YIELD_MS = 500;
+/**
+ * Upper bound for ONE UI-priority back-off. Normally the round resumes as soon as the 5 s quiet
+ * window is reached; this cap keeps a continuously-clicking user from starving the sweep for more
+ * than 10 s per adapter (the next periodic tick retries anyway).
+ */
+const PANEL_ACTIVITY_MAX_DEFER_MS = 10_000;
 
 interface AdapterRuntimeRecord {
   readonly adapter: CorpusAdapter;
@@ -205,6 +237,8 @@ export class CorpusBackfillScheduler {
   private activeRunPromise: Promise<BackfillRunSummary> | null = null;
 
   private progress: BackfillProgressView = makeEmptyProgress();
+  /** Wall-clock ms of the last panel HTTP interaction (`markPanelActivity()`), 0 = never. */
+  private lastPanelActivityMs = 0;
 
   constructor(
     deps: CorpusBackfillSchedulerDeps,
@@ -322,6 +356,39 @@ export class CorpusBackfillScheduler {
     return this.paused;
   }
 
+  /**
+   * v2.6 UI-priority signal. Called from the panel HTTP entry point on every request; automatic
+   * (periodic/startup) backfill rounds temporarily step aside while the user is actively clicking,
+   * so a page interaction never competes with a background sweep. Explicit
+   * `triggerBackfillNow(...)` calls (`runKind: "manual"`) are never delayed.
+   */
+  markPanelActivity(): void {
+    this.lastPanelActivityMs = Date.now();
+  }
+
+  /** ms timestamp of the last reported panel interaction (0 = never); exposed for diagnostics. */
+  getLastPanelActivityMs(): number {
+    return this.lastPanelActivityMs;
+  }
+
+  /**
+   * v2.6 UI-priority back-off for automatic rounds only. While the panel saw an HTTP interaction
+   * within the last `PANEL_ACTIVITY_QUIET_MS` (5 s), the round sleeps in `PANEL_ACTIVITY_YIELD_MS`
+   * (500 ms) steps — total deferral is capped at `PANEL_ACTIVITY_MAX_DEFER_MS` (10 s) so a user who
+   * keeps browsing can never starve the periodic sweep indefinitely (the next tick simply retries).
+   * Returns immediately when the signal aborts.
+   */
+  private async deferToPanelActivity(signal: AbortSignal): Promise<void> {
+    const anchor = Date.now();
+    while (!signal.aborted) {
+      const idleForMs = Date.now() - this.lastPanelActivityMs;
+      if (idleForMs >= PANEL_ACTIVITY_QUIET_MS) return;
+      if (Date.now() - anchor >= PANEL_ACTIVITY_MAX_DEFER_MS) return;
+      const slept = await abortableSleep(PANEL_ACTIVITY_YIELD_MS, signal);
+      if (!slept) return;
+    }
+  }
+
   // ── Periodic Watch & Startup Backfill ──────────────────────────────────────
 
   /**
@@ -350,7 +417,10 @@ export class CorpusBackfillScheduler {
 
     this.watchTimer = setInterval(() => {
       if (this.paused || this.disposed || this.activeRunPromise !== null) return;
-      void this.triggerBackfillNow(undefined, { maxAgeDays: this.defaultGapBackfillDays });
+      void this.triggerBackfillNow(undefined, {
+        maxAgeDays: this.defaultGapBackfillDays,
+        runKind: "auto",
+      });
     }, effectiveMs);
     this.watchTimer.unref?.();
   }
@@ -386,7 +456,7 @@ export class CorpusBackfillScheduler {
     this.startupTimer = setTimeout(() => {
       this.startupTimer = null;
       if (this.disposed || this.paused || this.activeRunPromise !== null) return;
-      void this.triggerBackfillNow(adapterIds, { maxAgeDays });
+      void this.triggerBackfillNow(adapterIds, { maxAgeDays, runKind: "auto" });
     }, safeDelay);
     this.startupTimer.unref?.();
   }
@@ -472,6 +542,7 @@ export class CorpusBackfillScheduler {
     controller: AbortController,
   ): Promise<BackfillRunSummary> {
     const signal = controller.signal;
+    const isAutoRun = options.runKind === "auto";
     const effectiveConfig: CorpusAdapterConfig = {
       ...this.config,
       maxAgeDays:
@@ -492,6 +563,58 @@ export class CorpusBackfillScheduler {
     } catch {
       // Proceed with empty cache if store is initializing
     }
+
+    // v2.6 单轮内存快照：把「每个文件一次 DB 往返」压成「每轮（每个适配器）一次查询 + O(1) 查表」。
+    // 生产实测 2,292 WorkBuddy + 1,541 DSH ≈ 4,500 次 corpus_session/sf_sessions 全表扫描（0.8–3 ms/次，
+    // 单轮 3.7–13.5 秒主线程 100% 占用），快照后为 0 次往返。两个读取器可选，缺失时透明回退旧路径。
+    const readKeySet = (
+      reader: (() => ReadonlySet<string>) | undefined,
+    ): ReadonlySet<string> | null => {
+      if (typeof reader !== "function") return null;
+      try {
+        const keys = reader();
+        return keys instanceof Set || (keys && typeof keys.has === "function")
+          ? keys
+          : null;
+      } catch {
+        return null;
+      }
+    };
+    let analystKeySet = readKeySet(this.deps.getAnalystSessionKeySet);
+    let tombstoneKeySet = readKeySet(this.deps.getTombstoneKeySet);
+    // Per-round `cwd -> projectId` memo (the same roots repeat thousands of times across adapters).
+    const projectIdByCwd = new Map<string, string | null>();
+
+    const resolveProjectIdMemo = (cwd: string | null | undefined): string | null => {
+      if (typeof cwd !== "string" || cwd.trim().length === 0) return null;
+      const key = cwd;
+      if (projectIdByCwd.has(key)) return projectIdByCwd.get(key) ?? null;
+      let resolved: string | null = null;
+      try {
+        resolved = this.deps.resolveProjectIdByCwd(cwd);
+      } catch {
+        resolved = null;
+      }
+      projectIdByCwd.set(key, resolved);
+      return resolved;
+    };
+
+    const isAnalystSessionMemo = (
+      host: string,
+      sessionId: string,
+      parentSessionId?: string | null,
+    ): boolean => {
+      if (analystKeySet) {
+        return analystKeySet.has(sessionId)
+          || (typeof parentSessionId === "string" && analystKeySet.has(parentSessionId));
+      }
+      return this.deps.isAnalystSession(host, sessionId, parentSessionId);
+    };
+
+    const isTombstonedMemo = (host: string, sessionId: string): boolean => {
+      if (tombstoneKeySet) return tombstoneKeySet.has(`${host}\0${sessionId}`);
+      return this.deps.isTombstoned(host, sessionId);
+    };
 
     this.progress = {
       running: true,
@@ -519,6 +642,19 @@ export class CorpusBackfillScheduler {
       if (signal.aborted) {
         runAborted = true;
         break;
+      }
+
+      // v2.6 UI-priority: an automatic round steps aside while the user is clicking the panel.
+      if (isAutoRun) {
+        await this.deferToPanelActivity(signal);
+        if (signal.aborted) {
+          runAborted = true;
+          break;
+        }
+        // Refresh the snapshots once per adapter so a long multi-host round stays fresh while the
+        // steady-state cost remains one query per adapter instead of one per file.
+        analystKeySet = readKeySet(this.deps.getAnalystSessionKeySet) ?? analystKeySet;
+        tombstoneKeySet = readKeySet(this.deps.getTombstoneKeySet) ?? tombstoneKeySet;
       }
 
       const detected = this.safeDetectPaths(rec.adapter);
@@ -655,9 +791,9 @@ export class CorpusBackfillScheduler {
       };
 
       const adapterCtx: CorpusAdapterContext = {
-        resolveProjectIdByCwd: this.deps.resolveProjectIdByCwd,
-        isAnalystSession: this.deps.isAnalystSession,
-        isTombstoned: this.deps.isTombstoned,
+        resolveProjectIdByCwd: resolveProjectIdMemo,
+        isAnalystSession: isAnalystSessionMemo,
+        isTombstoned: isTombstonedMemo,
         getWatermark: (host, sessionId) => watermarkMap.get(`${host}\0${sessionId}`) ?? null,
         emitBatch: throttledEmitBatch,
         markSessionShadowed: this.deps.markSessionShadowed,

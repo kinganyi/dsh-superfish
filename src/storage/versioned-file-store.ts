@@ -81,6 +81,60 @@ function isWithinRoot(rootPath: string, candidatePath: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
+/**
+ * Bounded memo of `realpathSync()` results.
+ *
+ * On Windows every `realpathSync` on a junction-heavy profile path costs ~4–5 ms; `listBots()`
+ * alone paid it 9× per call (42.5 ms) just to re-validate the SAME immutable store root. The memo
+ * keeps the security contract intact: a path is only memoized AFTER `realpathSync` succeeded, so a
+ * failed/escaping lookup is always re-resolved and still throws.
+ */
+export class RealpathCache {
+  private readonly entries = new Map<string, string>();
+  private readonly capacity: number;
+
+  constructor(capacity = 512) {
+    const requested = Number.isFinite(capacity) ? Math.floor(capacity) : 512;
+    this.capacity = Math.max(8, Math.min(4096, requested));
+  }
+
+  /** Same contract as `realpathSync` (throws on missing/unresolvable paths), with memoization. */
+  resolve(absPath: string): string {
+    const hit = this.entries.get(absPath);
+    if (hit !== undefined) {
+      // Refresh recency.
+      this.entries.delete(absPath);
+      this.entries.set(absPath, hit);
+      return hit;
+    }
+    const real = realpathSync(absPath);
+    this.entries.set(absPath, real);
+    while (this.entries.size > this.capacity) {
+      const oldest = this.entries.keys().next();
+      if (oldest.done === true) break;
+      this.entries.delete(oldest.value);
+    }
+    return real;
+  }
+
+  /** Best-effort warm-up; never throws (a missing root is a legitimate pre-materialization state). */
+  prime(absPath: string): void {
+    try {
+      this.resolve(absPath);
+    } catch {
+      // ignore: the path may not exist yet, or the filesystem refuses realpath
+    }
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+}
+
 function findDeepestExistingAncestor(targetPath: string, stopAt: string): string | null {
   let cursor = targetPath;
   while (true) {
@@ -99,7 +153,11 @@ function findDeepestExistingAncestor(targetPath: string, stopAt: string): string
  * Rejects absolute paths, drive letters, null bytes, backslashes attempting escape, `..` traversal,
  * and symlinks / NTFS junctions pointing outside `rootDir`.
  */
-export function resolveSafeSubpath(rootDir: string, relPath: string): string {
+export function resolveSafeSubpath(
+  rootDir: string,
+  relPath: string,
+  realpathCache?: RealpathCache,
+): string {
   if (typeof relPath !== "string" || relPath.trim().length === 0) {
     throw new PathSecurityError("EMPTY_PATH", "Relative path cannot be empty");
   }
@@ -123,10 +181,10 @@ export function resolveSafeSubpath(rootDir: string, relPath: string): string {
 
   // Symlink / Junction escape check: resolve realpath of rootDir and deepest existing ancestor of target
   if (existsSync(absRoot)) {
-    const realRoot = realpathSync(absRoot);
+    const realRoot = realpathCache ? realpathCache.resolve(absRoot) : realpathSync(absRoot);
     const existingAncestor = findDeepestExistingAncestor(absTarget, absRoot);
     if (existingAncestor) {
-      const realAncestor = realpathSync(existingAncestor);
+      const realAncestor = realpathCache ? realpathCache.resolve(existingAncestor) : realpathSync(existingAncestor);
       if (!isWithinRoot(realRoot, realAncestor)) {
         throw new PathSecurityError(
           "SYMLINK_ESCAPE",
@@ -212,13 +270,19 @@ export function atomicWriteFile(absPath: string, data: string | Buffer): AtomicW
 
 export class VersionedFileStore {
   readonly rootDir: string;
+  private readonly realpathCache: RealpathCache;
 
   constructor(rootDir: string) {
     this.rootDir = resolve(rootDir);
+    this.realpathCache = new RealpathCache();
+    // Cache the (immutable for this instance) root realpath once instead of on every readText().
+    if (existsSync(this.rootDir)) {
+      this.realpathCache.prime(this.rootDir);
+    }
   }
 
   resolvePath(relPath: string): string {
-    return resolveSafeSubpath(this.rootDir, relPath);
+    return resolveSafeSubpath(this.rootDir, relPath, this.realpathCache);
   }
 
   write(relPath: string, content: string | Buffer, options?: FileWriteOptions): AtomicWriteResult {

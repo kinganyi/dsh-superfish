@@ -6,7 +6,7 @@
  *  - Zero silent error swallowing across privacy toggles, batch rollback, and doc detail loads.
  *  - ARIA `role="tablist"` / `role="tab"` on sub-tabs, natural Chinese scope placeholder.
  */
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
   jsonRequestInit,
@@ -22,7 +22,7 @@ import { ChevronRightIcon, FolderIcon } from "../components/Icons.tsx";
 import { Badge, ErrorBanner, NoticeBanner } from "../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
 import { MissingVaultDocsPanel } from "../components/managed-storage/MissingVaultDocsPanel.tsx";
-import { useRequestGuard } from "../hooks/useRequestGuard.ts";
+import { useSwrSuperfish } from "../hooks/useSwrSuperfish.ts";
 import { MEMORY_KIND_LONG_ZH, MEMORY_KIND_ZH } from "../i18n-labels.ts";
 import { formatIso } from "../utils/format.ts";
 import { DualBrainGraphTab } from "./memory/graph/DualBrainGraphTab.tsx";
@@ -42,6 +42,20 @@ interface VaultFolderNode {
   readonly docs: VaultDocSummaryDto[];
   totalDocs: number;
 }
+
+/**
+ * `Intl.Collator` construction is expensive and the tree re-sorts up to 1000
+ * documents on every keystroke, so one collator lives at module scope forever.
+ */
+const ZH_COLLATOR = new Intl.Collator("zh-Hans-CN", { numeric: true });
+
+/** Stable empty fallbacks: keeps `useMemo` dependencies referentially stable. */
+const EMPTY_VAULT_DOCS: readonly VaultDocSummaryDto[] = [];
+const EMPTY_MEMORIES: readonly MemoryEntryDto[] = [];
+const EMPTY_BROKEN_LINKS: readonly VaultBrokenLinkDto[] = [];
+const EMPTY_BATCHES: readonly VaultImportBatchDto[] = [];
+/** Memory cards rendered before the explicit 「展开全部」 click. */
+const MEMORY_PAGE_SIZE = 40;
 
 function buildVaultTree(docs: readonly VaultDocSummaryDto[]): VaultFolderNode {
   const root: VaultFolderNode = { path: "", name: "全部知识库", folders: [], docs: [], totalDocs: 0 };
@@ -69,8 +83,8 @@ function buildVaultTree(docs: readonly VaultDocSummaryDto[]): VaultFolderNode {
   }
 
   const sortAndCount = (node: VaultFolderNode): number => {
-    node.folders.sort((a, b) => a.name.localeCompare(b.name, "zh-Hans-CN", { numeric: true }));
-    node.docs.sort((a, b) => a.title.localeCompare(b.title, "zh-Hans-CN", { numeric: true }));
+    node.folders.sort((a, b) => ZH_COLLATOR.compare(a.name, b.name));
+    node.docs.sort((a, b) => ZH_COLLATOR.compare(a.title, b.title));
     let count = node.docs.length;
     for (const child of node.folders) {
       count += sortAndCount(child);
@@ -107,21 +121,26 @@ const BATCH_SOURCE_OPTIONS: readonly SfSelectOption<"feishu" | "markdown" | "ai_
 ];
 
 export function MemoryVaultPage(props: {
+  /** Keep-Alive gate: a hidden page issues no requests. */
+  readonly isActive?: boolean;
   readonly onInspectProvenance: (kind: string, id: string) => void;
   readonly onOpenSearch: () => void;
+  /** One-click jump to 「设置 → 存储与语料」 for a missing vault root (fix A). */
+  readonly onGoToStorageSettings?: () => void;
   readonly onOverviewChanged?: () => void;
   readonly extensions?: VaultExtensionSlots;
 }): ReactNode {
+  const isActive = props.isActive !== false;
   const [subTab, setSubTab] = useState<SubTab>("vault");
-  const [memories, setMemories] = useState<readonly MemoryEntryDto[]>([]);
-  const [vaultDocs, setVaultDocs] = useState<readonly VaultDocSummaryDto[]>([]);
   const [selectedDocId, setSelectedDocId] = useState<string>("");
-  const [docDetail, setDocDetail] = useState<VaultDocDetailDto | null>(null);
-  const [brokenLinks, setBrokenLinks] = useState<readonly VaultBrokenLinkDto[]>([]);
-  const [batches, setBatches] = useState<readonly VaultImportBatchDto[]>([]);
   const [vaultFilter, setVaultFilter] = useState<string>("");
+  // Typing must never rebuild a 1000-document tree on the keystroke itself.
+  const deferredVaultFilter = useDeferredValue(vaultFilter);
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [expandedFolders, setExpandedFolders] = useState<Set<string>>(() => new Set());
+  const [memoriesExpanded, setMemoriesExpanded] = useState<boolean>(false);
+  /** The dual-brain SVG canvas is heavy (≈156KB payload): mount once, then keep alive. */
+  const [graphVisited, setGraphVisited] = useState<boolean>(false);
   const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -145,11 +164,51 @@ export function MemoryVaultPage(props: {
   const [reconciling, setReconciling] = useState<boolean>(false);
   const [showReconcilePanel, setShowReconcilePanel] = useState<boolean>(false);
 
-  const docGuard = useRequestGuard();
+  // ── Per-resource SWR lanes ────────────────────────────────────────────────
+  // First paint touches exactly ONE endpoint (`/vault/docs?limit=1000`); the
+  // other three subtabs load on demand and then live in the module cache, so a
+  // revisit is a 0ms hit instead of another 108KB round trip.
+  const docsQuery = useSwrSuperfish<readonly VaultDocSummaryDto[]>("/vault/docs?limit=1000", {
+    enabled: isActive,
+    staleTimeMs: 30_000,
+  });
+  const memoriesQuery = useSwrSuperfish<readonly MemoryEntryDto[]>("/memories?limit=120", {
+    enabled: isActive && subTab === "memories",
+    staleTimeMs: 30_000,
+  });
+  const brokenLinksQuery = useSwrSuperfish<readonly VaultBrokenLinkDto[]>("/vault/broken-links", {
+    enabled: isActive && subTab === "broken_links",
+    staleTimeMs: 30_000,
+  });
+  const batchesQuery = useSwrSuperfish<readonly VaultImportBatchDto[]>("/vault/batches", {
+    enabled: isActive && subTab === "ingest",
+    staleTimeMs: 20_000,
+  });
+  const docQuery = useSwrSuperfish<VaultDocDetailDto>(
+    selectedDocId ? `/vault/docs/${encodeURIComponent(selectedDocId)}` : "",
+    { enabled: isActive && subTab === "vault" && selectedDocId.length > 0, staleTimeMs: 30_000 },
+  );
 
+  const vaultDocs = docsQuery.data ?? EMPTY_VAULT_DOCS;
+  const memories = memoriesQuery.data ?? EMPTY_MEMORIES;
+  const brokenLinks = brokenLinksQuery.data ?? EMPTY_BROKEN_LINKS;
+  const batches = batchesQuery.data ?? EMPTY_BATCHES;
+  const docDetail = docQuery.data;
+
+  const refreshDocs = docsQuery.refresh;
+  const refreshMemories = memoriesQuery.refresh;
+  const refreshBrokenLinks = brokenLinksQuery.refresh;
+  const refreshBatches = batchesQuery.refresh;
+
+  /**
+   * Disk reconcile is now strictly human-triggered (`force` = fresh scan).
+   * Entering this page used to fire a 542ms synchronous `existsSync/statSync`
+   * sweep over every vault document, which is what produced both the stall and
+   * the false 「整目录缺失」 alarm on a freshly initialised profile.
+   */
   const runVaultReconcile = useCallback(async (showFeedback: boolean) => {
     setReconciling(true);
-    const res = await superfishApi.reconcileStorage();
+    const res = await superfishApi.reconcileStorage(true);
     setReconciling(false);
     if (!res.ok) {
       if (showFeedback) {
@@ -159,9 +218,7 @@ export function MemoryVaultPage(props: {
     }
     setReconcileData(res.data);
     const missingCount = res.data.missingVaultDocs.length;
-    const rootMissing =
-      !res.data.report.vaultRootPresent
-      || res.data.report.issues.some((i) => i.code === "vault_root_missing");
+    const rootMissing = res.data.report.issues.some((i) => i.code === "vault_root_missing");
     if (missingCount > 0 || rootMissing) {
       setShowReconcilePanel(true);
     }
@@ -176,54 +233,21 @@ export function MemoryVaultPage(props: {
     }
   }, []);
 
-  const loadData = useCallback(async () => {
-    const [mRes, vRes, blRes, btRes] = await Promise.all([
-      fetchSuperfish<readonly MemoryEntryDto[]>("/memories?limit=120"),
-      fetchSuperfish<readonly VaultDocSummaryDto[]>("/vault/docs?limit=1000"),
-      fetchSuperfish<readonly VaultBrokenLinkDto[]>("/vault/broken-links"),
-      fetchSuperfish<readonly VaultImportBatchDto[]>("/vault/batches"),
-    ]);
-    if (!vRes.ok) {
-      setError({ code: vRes.code, message: vRes.message });
-      return;
-    }
-    const partialErr = !mRes.ok ? mRes : !blRes.ok ? blRes : !btRes.ok ? btRes : null;
-    setError(partialErr ? { code: partialErr.code, message: partialErr.message } : null);
-    if (mRes.ok) setMemories(mRes.data);
-    setVaultDocs(vRes.data);
-    if (blRes.ok) setBrokenLinks(blRes.data);
-    if (btRes.ok) setBatches(btRes.data);
+  // First document auto-selected once the tree arrives (never on a stale list).
+  useEffect(() => {
+    const list = docsQuery.data;
+    if (!list || list.length === 0) return;
     setSelectedDocId((prev) => {
-      if (prev && vRes.data.some((d) => d.docId === prev)) return prev;
-      const rootDoc = vRes.data.find((d) => !d.relPath.includes("/")) ?? vRes.data[0];
+      if (prev && list.some((d) => d.docId === prev)) return prev;
+      const rootDoc = list.find((d) => !d.relPath.includes("/")) ?? list[0];
       return rootDoc?.docId ?? "";
     });
-  }, []);
+  }, [docsQuery.data]);
 
-  const loadDocDetail = useCallback(async (docId: string) => {
-    const req = docGuard.next();
-    if (!docId) {
-      setDocDetail(null);
-      return;
-    }
-    const res = await fetchSuperfish<VaultDocDetailDto>(`/vault/docs/${encodeURIComponent(docId)}`);
-    if (!req.isCurrent()) return;
-    if (!res.ok) {
-      setError({ code: res.code, message: `文档正文加载失败：${res.message}` });
-      return;
-    }
-    setDocDetail(res.data);
-  }, [docGuard]);
-
+  // The dual-brain canvas mounts on first visit only, then stays mounted.
   useEffect(() => {
-    void loadData();
-    void runVaultReconcile(false);
-  }, [loadData, runVaultReconcile]);
-
-  useEffect(() => {
-    if (selectedDocId) void loadDocDetail(selectedDocId);
-    else setDocDetail(null);
-  }, [selectedDocId, loadDocDetail]);
+    if (subTab === "graph") setGraphVisited(true);
+  }, [subTab]);
 
   const categories = useMemo(() => {
     const counts = new Map<string, number>();
@@ -236,17 +260,23 @@ export function MemoryVaultPage(props: {
   }, [vaultDocs]);
 
   const filteredVaultDocs = useMemo(() => {
-    const q = vaultFilter.trim().toLowerCase();
+    const q = deferredVaultFilter.trim().toLowerCase();
     return vaultDocs.filter((d) => {
       if (categoryFilter !== "all" && (d.category ?? "") !== categoryFilter) return false;
       if (!q) return true;
       return d.title.toLowerCase().includes(q) || d.relPath.toLowerCase().includes(q);
     });
-  }, [vaultDocs, vaultFilter, categoryFilter]);
+  }, [vaultDocs, deferredVaultFilter, categoryFilter]);
 
   const vaultTree = useMemo(() => buildVaultTree(filteredVaultDocs), [filteredVaultDocs]);
 
-  const isSearching = vaultFilter.trim().length > 0 || categoryFilter !== "all";
+  const isSearching = deferredVaultFilter.trim().length > 0 || categoryFilter !== "all";
+
+  /** 120 memory cards is a lot of DOM: render 40, expand on demand. */
+  const visibleMemories = useMemo(
+    () => (memoriesExpanded ? memories : memories.slice(0, MEMORY_PAGE_SIZE)),
+    [memories, memoriesExpanded],
+  );
 
   const toggleFolder = (path: string): void => {
     setExpandedFolders((prev) => {
@@ -302,7 +332,7 @@ export function MemoryVaultPage(props: {
     setMemTitle("");
     setMemBody("");
     setNotice(`已记录记忆「${res.data.entry.title}」`);
-    await loadData();
+    await Promise.all([refreshMemories(), refreshDocs()]);
     props.onOverviewChanged?.();
   };
 
@@ -317,7 +347,7 @@ export function MemoryVaultPage(props: {
       return;
     }
     setNotice(`记忆「${m.title}」已设为「${!m.aiVisible ? "AI 可见" : "仅自己可见"}」`);
-    await loadData();
+    await refreshMemories();
   };
 
   const handleToggleDocPrivacy = async (doc: VaultDocDetailDto): Promise<void> => {
@@ -330,9 +360,9 @@ export function MemoryVaultPage(props: {
       setError({ code: res.code, message: `切换文档可见性失败：${res.message}` });
       return;
     }
-    setDocDetail(res.data);
+    docQuery.mutate(res.data);
     setNotice(`文档「${doc.title}」已设为「${res.data.aiVisible ? "AI 可见" : "仅自己可见"}」`);
-    await loadData();
+    await refreshDocs();
   };
 
   const handleIngestBatch = async (): Promise<void> => {
@@ -358,7 +388,7 @@ export function MemoryVaultPage(props: {
     setBatchLabel("");
     setBatchContent("");
     setNotice(`已原子落盘写入个人知识库（${res.data.files.length} 个标准 Markdown 文件），支持随时整批回滚`);
-    await loadData();
+    await Promise.all([refreshBatches(), refreshDocs()]);
     props.onOverviewChanged?.();
   };
 
@@ -373,7 +403,7 @@ export function MemoryVaultPage(props: {
       return;
     }
     setNotice("已整批回滚，对应磁盘 Markdown 文件与索引已撤回");
-    await loadData();
+    await Promise.all([refreshBatches(), refreshDocs()]);
     props.onOverviewChanged?.();
   };
 
@@ -383,7 +413,9 @@ export function MemoryVaultPage(props: {
     [reconcileData?.report.issues],
   );
   const vaultRootMissing =
-    Boolean(reconcileData && !reconcileData.report.vaultRootPresent) || missingRootIssues.length > 0;
+    // STRICTLY the presence of a real `vault_root_missing` issue. `vaultRootPresent
+    // === false` alone means "not created yet" on a new profile — never an alarm.
+    missingRootIssues.length > 0;
 
   const renderFolderTree = (node: VaultFolderNode, depth: number): ReactNode => {
     return (
@@ -456,7 +488,7 @@ export function MemoryVaultPage(props: {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void loadData()} />}
+      {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void refreshDocs()} />}
       {notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />}
 
       {/* Top sub-tabs + instant Cmd+K launcher */}
@@ -466,13 +498,13 @@ export function MemoryVaultPage(props: {
             个人知识库 ({vaultDocs.length})
           </button>
           <button type="button" role="tab" className="sf-tab" aria-selected={subTab === "memories"} onClick={() => setSubTab("memories")}>
-            记忆条目 ({memories.length})
+            记忆条目{memoriesQuery.data ? ` (${memories.length})` : ""}
           </button>
           <button type="button" role="tab" className="sf-tab" aria-selected={subTab === "graph"} onClick={() => setSubTab("graph")}>
             双脑图谱
           </button>
           <button type="button" role="tab" className="sf-tab" aria-selected={subTab === "ingest"} onClick={() => setSubTab("ingest")}>
-            批量录入 ({batches.length})
+            批量录入{batchesQuery.data ? ` (${batches.length})` : ""}
           </button>
           <button type="button" role="tab" className="sf-tab" aria-selected={subTab === "broken_links"} onClick={() => setSubTab("broken_links")}>
             断链巡检 {brokenLinks.length > 0 && <Badge tone="warn">{brokenLinks.length}</Badge>}
@@ -527,6 +559,16 @@ export function MemoryVaultPage(props: {
                   </span>
                 </div>
                 <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                  {vaultRootMissing && props.onGoToStorageSettings && (
+                    <button
+                      type="button"
+                      className="sf-btn sf-btn-primary"
+                      style={{ fontSize: 11.5, padding: "3px 9px" }}
+                      onClick={() => props.onGoToStorageSettings?.()}
+                    >
+                      前往重绑目录 →
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="sf-btn"
@@ -587,7 +629,7 @@ export function MemoryVaultPage(props: {
                     onError={setError}
                     onNotice={setNotice}
                     onChanged={async () => {
-                      await Promise.all([loadData(), runVaultReconcile(false)]);
+                      await Promise.all([refreshDocs(), runVaultReconcile(false)]);
                       props.onOverviewChanged?.();
                     }}
                   />
@@ -653,7 +695,9 @@ export function MemoryVaultPage(props: {
             )}
 
             <div className="sf-pane-scroll" style={{ flex: 1 }}>
-              {filteredVaultDocs.length === 0 ? (
+              {docsQuery.isLoading && docsQuery.data === null ? (
+                <div style={{ padding: 12, fontSize: 12.5, color: "var(--sf-ink-3)" }}>正在读取知识库目录…</div>
+              ) : filteredVaultDocs.length === 0 ? (
                 <div style={{ padding: 12, fontSize: 12.5, color: "var(--sf-ink-3)" }}>没有匹配的知识库文档</div>
               ) : (
                 renderFolderTree(vaultTree, 0)
@@ -797,7 +841,7 @@ export function MemoryVaultPage(props: {
           )}
 
           <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: "calc(100vh - 210px)" }}>
-            {memories.map((m) => (
+            {visibleMemories.map((m) => (
               <div key={m.entryId} className="sf-card" style={{ padding: "11px 14px", display: "flex", flexDirection: "column", gap: 6 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
@@ -820,18 +864,42 @@ export function MemoryVaultPage(props: {
                 </div>
               </div>
             ))}
+            {!memoriesExpanded && memories.length > MEMORY_PAGE_SIZE && (
+              <button
+                type="button"
+                className="sf-btn"
+                style={{ alignSelf: "center", fontSize: 12 }}
+                onClick={() => setMemoriesExpanded(true)}
+              >
+                展开全部（剩余 {memories.length - MEMORY_PAGE_SIZE} 条）
+              </button>
+            )}
+            {memoriesExpanded && memories.length > MEMORY_PAGE_SIZE && (
+              <button
+                type="button"
+                className="sf-btn"
+                style={{ alignSelf: "center", fontSize: 12 }}
+                onClick={() => setMemoriesExpanded(false)}
+              >
+                收起至前 {MEMORY_PAGE_SIZE} 条
+              </button>
+            )}
           </div>
         </div>
       )}
 
-      {/* ── SubTab 2.5: Dual-Brain Configurable Depth Knowledge Graph ───────── */}
-      {subTab === "graph" && (
-        <DualBrainGraphTab
-          onOpenProvenance={props.onInspectProvenance}
-          onError={setError}
-          onNotice={setNotice}
-          onOverviewChanged={props.onOverviewChanged}
-        />
+      {/* ── SubTab 2.5: Dual-Brain Configurable Depth Knowledge Graph ─────────
+          Mounted on first visit and then kept alive: re-entering the graph must
+          not re-download 156KB nor recompute the deterministic layout. */}
+      {graphVisited && (
+        <div style={{ display: subTab === "graph" ? "block" : "none" }}>
+          <DualBrainGraphTab
+            onOpenProvenance={props.onInspectProvenance}
+            onError={setError}
+            onNotice={setNotice}
+            onOverviewChanged={props.onOverviewChanged}
+          />
+        </div>
       )}
 
       {/* ── SubTab 3: AI Batch Ingestion & Rollback ───────────────────────── */}

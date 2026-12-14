@@ -302,13 +302,200 @@ export async function resolveLlmRoute(deps: {
  * Enumerates the normalized DSH LLM provider/model catalog together with `defaultSelection`
  * (reused by `GET /llm/models`).
  */
-export async function listNormalizedLlmCatalog(deps: {
-  readonly llm: DshLlmRuntimeLike | null;
-  readonly agentDefaultModel: DshAgentDefaultModelLike | null;
-}): Promise<NormalizedLlmCatalog> {
-  let defaultSelection: { readonly provider: string; readonly model: string } | null = null;
+export interface ListNormalizedLlmCatalogOptions {
+  /** Bypass the SWR cache and probe the providers right now (`GET /llm/models?refresh=1`). */
+  readonly forceRefresh?: boolean;
+}
+
+/**
+ * v2.6: hard per-provider probe budget. A single hung/switching provider used to stretch
+ * `GET /llm/models` to seconds (strictly serial `await listModels(pId)` per provider); with this
+ * bound the whole cold probe is capped at ~3 s no matter how many providers are mounted.
+ */
+export const PER_PROVIDER_TIMEOUT_MS = 3_000;
+/** Cache hit window: inside this age a request answers from memory in <0.2 ms. */
+export const LLM_CATALOG_FRESH_TTL_MS = 60_000;
+/** Stale-while-revalidate window: return the last snapshot immediately and refresh in the background. */
+export const LLM_CATALOG_STALE_TTL_MS = 300_000;
+
+interface LlmCatalogCacheEntry {
+  providers: readonly NormalizedLlmProviderCatalog[];
+  builtAtMs: number;
+  /** Capability fingerprint of the llm service; a mount/unmount invalidates the snapshot. */
+  fingerprint: string;
+  /** Single-flight refresh so concurrent panel requests can never stampede the providers. */
+  inFlight: Promise<readonly NormalizedLlmProviderCatalog[]> | null;
+}
+
+/**
+ * Per-`llm`-instance cache (`WeakMap`) — deliberately NOT module-global state: different engines
+ * (unit tests, offline preview, two hosts in one process) can never read each other's catalog.
+ */
+const llmCatalogCache = new WeakMap<object, LlmCatalogCacheEntry>();
+/** Sentinel key for the "no llm service mounted" case. */
+const NO_LLM_CACHE_KEY: object = {};
+
+function resolveLlmCacheKey(llm: DshLlmRuntimeLike | null): object {
+  return llm && typeof llm === "object" ? (llm as object) : NO_LLM_CACHE_KEY;
+}
+
+function llmCapabilityFingerprint(llm: DshLlmRuntimeLike | null): string {
+  if (!llm) return "none";
+  const canProviders = typeof llm.listProviders === "function" ? "p1" : "p0";
+  const canModels = typeof llm.listModels === "function" ? "m1" : "m0";
+  return `${canProviders}:${canModels}`;
+}
+
+/** Rejects with `LLM_CATALOG_TIMEOUT` after `timeoutMs`; the timer is always cleaned up. */
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error(`LLM_CATALOG_TIMEOUT: ${label} exceeded ${String(timeoutMs)}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      },
+    );
+  });
+}
+
+function normalizeProviderModels(
+  providerId: string,
+  rawModels: readonly unknown[],
+): NormalizedLlmModelEntry[] {
+  const models: NormalizedLlmModelEntry[] = [];
+  for (const m of rawModels) {
+    if (typeof m === "string" && m.trim()) {
+      const mId = m.trim();
+      models.push({ id: mId, name: mId, ref: `model:${providerId}/${mId}` });
+      continue;
+    }
+    if (m && typeof m === "object") {
+      const rec = m as {
+        readonly id?: unknown;
+        readonly model?: unknown;
+        readonly name?: unknown;
+        readonly description?: unknown;
+      };
+      const mId = String(rec.id ?? rec.model ?? "").trim();
+      if (!mId) continue;
+      const mName = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : mId;
+      const desc =
+        typeof rec.description === "string" && rec.description.trim()
+          ? rec.description.trim()
+          : undefined;
+      models.push({
+        id: mId,
+        name: mName,
+        ...(desc ? { description: desc } : {}),
+        ref: `model:${providerId}/${mId}`,
+      });
+    }
+  }
+  return models;
+}
+
+/**
+ * v2.6 concurrent probe: `Promise.allSettled` + a per-provider hard timeout. One slow, offline or
+ * throwing provider contributes `models: []` and never blocks (or fails) the whole catalog.
+ */
+async function probeLlmCatalog(
+  llm: DshLlmRuntimeLike | null,
+): Promise<readonly NormalizedLlmProviderCatalog[]> {
+  if (!llm || typeof llm.listProviders !== "function") return [];
+
+  let rawProviders: readonly unknown[];
   try {
-    const sel = deps.agentDefaultModel?.currentSelection?.();
+    rawProviders = await withTimeout(
+      Promise.resolve(llm.listProviders()),
+      PER_PROVIDER_TIMEOUT_MS,
+      "listProviders",
+    );
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(rawProviders)) return [];
+
+  const specs: Array<{ readonly id: string; readonly name: string }> = [];
+  for (const p of rawProviders) {
+    const pId = typeof p === "string"
+      ? p.trim()
+      : String((p as { readonly id?: unknown } | null)?.id ?? "").trim();
+    if (!pId) continue;
+    const pName = typeof p === "string"
+      ? pId
+      : (String((p as { readonly name?: unknown }).name ?? "").trim() || pId);
+    specs.push({ id: pId, name: pName });
+  }
+  if (specs.length === 0) return [];
+
+  const listModels = typeof llm.listModels === "function" ? llm.listModels : null;
+  if (!listModels) {
+    return specs.map((spec) => ({ id: spec.id, name: spec.name, models: [] }));
+  }
+
+  const settledModels = await Promise.allSettled(
+    specs.map((spec) =>
+      withTimeout(
+        Promise.resolve().then(() => listModels.call(llm, spec.id)),
+        PER_PROVIDER_TIMEOUT_MS,
+        spec.id,
+      ),
+    ),
+  );
+
+  return specs.map((spec, idx) => {
+    const settled = settledModels[idx];
+    const rawModels = settled && settled.status === "fulfilled" && Array.isArray(settled.value)
+      ? settled.value
+      : [];
+    return {
+      id: spec.id,
+      name: spec.name,
+      models: normalizeProviderModels(spec.id, rawModels),
+    };
+  });
+}
+
+function startCatalogRefresh(
+  entry: LlmCatalogCacheEntry,
+  llm: DshLlmRuntimeLike | null,
+  fingerprint: string,
+): Promise<readonly NormalizedLlmProviderCatalog[]> {
+  if (entry.inFlight) return entry.inFlight;
+  const refresh = (async (): Promise<readonly NormalizedLlmProviderCatalog[]> => {
+    const providers = await probeLlmCatalog(llm);
+    entry.providers = providers;
+    entry.builtAtMs = Date.now();
+    entry.fingerprint = fingerprint;
+    return providers;
+  })().finally(() => {
+    if (entry.inFlight === refresh) entry.inFlight = null;
+  });
+  entry.inFlight = refresh;
+  return refresh;
+}
+
+/** `defaultSelection` is pure in-memory state: always read live so a DSH model switch is instant. */
+function readLiveDefaultSelection(
+  agentDefaultModel: DshAgentDefaultModelLike | null,
+): { readonly provider: string; readonly model: string } | null {
+  try {
+    const sel = agentDefaultModel?.currentSelection?.();
     if (
       sel
       && typeof sel.provider === "string"
@@ -316,55 +503,56 @@ export async function listNormalizedLlmCatalog(deps: {
       && typeof sel.model === "string"
       && sel.model.trim().length > 0
     ) {
-      defaultSelection = { provider: sel.provider.trim(), model: sel.model.trim() };
+      return { provider: sel.provider.trim(), model: sel.model.trim() };
     }
   } catch {
-    defaultSelection = null;
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Enumerates the normalized DSH LLM provider/model catalog together with `defaultSelection`
+ * (`GET /llm/models`), with v2.6 concurrency + SWR caching:
+ *  - providers probed concurrently, each capped at `PER_PROVIDER_TIMEOUT_MS` (3 s);
+ *  - fresh hit (<60 s) answers in well under 0.2 ms;
+ *  - stale hit (60–300 s) answers the last snapshot immediately and refreshes in the background
+ *    (single-flight, so N concurrent requests share one probe);
+ *  - `{ forceRefresh: true }` (`?refresh=1`) re-probes synchronously;
+ *  - `defaultSelection` is always read live and merged, so switching the default model is instant.
+ */
+export async function listNormalizedLlmCatalog(
+  deps: {
+    readonly llm: DshLlmRuntimeLike | null;
+    readonly agentDefaultModel: DshAgentDefaultModelLike | null;
+  },
+  options?: ListNormalizedLlmCatalogOptions,
+): Promise<NormalizedLlmCatalog> {
+  const defaultSelection = readLiveDefaultSelection(deps.agentDefaultModel);
+  const cacheKey = resolveLlmCacheKey(deps.llm);
+  const fingerprint = llmCapabilityFingerprint(deps.llm);
+
+  let entry = llmCatalogCache.get(cacheKey);
+  if (!entry) {
+    entry = { providers: [], builtAtMs: 0, fingerprint: "", inFlight: null };
+    llmCatalogCache.set(cacheKey, entry);
   }
 
-  const providers: NormalizedLlmProviderCatalog[] = [];
-  if (deps.llm && typeof deps.llm.listProviders === "function") {
-    try {
-      const rawProviders = await deps.llm.listProviders();
-      for (const p of rawProviders) {
-        const pId = typeof p === "string" ? p.trim() : String(p?.id ?? "").trim();
-        if (!pId) continue;
-        const pName = typeof p === "string" ? pId : (String(p?.name ?? "").trim() || pId);
-        const models: NormalizedLlmModelEntry[] = [];
-        if (typeof deps.llm.listModels === "function") {
-          try {
-            const rawModels = await deps.llm.listModels(pId);
-            for (const m of rawModels) {
-              if (typeof m === "string" && m.trim()) {
-                const mId = m.trim();
-                models.push({ id: mId, name: mId, ref: `model:${pId}/${mId}` });
-              } else if (m && typeof m === "object") {
-                const mId = String(m.id ?? m.model ?? "").trim();
-                if (!mId) continue;
-                const mName = typeof m.name === "string" && m.name.trim() ? m.name.trim() : mId;
-                const desc =
-                  typeof m.description === "string" && m.description.trim()
-                    ? m.description.trim()
-                    : undefined;
-                models.push({
-                  id: mId,
-                  name: mName,
-                  ...(desc ? { description: desc } : {}),
-                  ref: `model:${pId}/${mId}`,
-                });
-              }
-            }
-          } catch {
-            // Single provider catalog error must not block other providers
-          }
-        }
-        providers.push({ id: pId, name: pName, models });
-      }
-    } catch {
-      // Graceful fallback when llm service throws
-    }
+  const ageMs = Date.now() - entry.builtAtMs;
+  const sameShape = entry.builtAtMs > 0 && entry.fingerprint === fingerprint;
+  const forceRefresh = options?.forceRefresh === true;
+
+  if (!forceRefresh && sameShape && ageMs < LLM_CATALOG_FRESH_TTL_MS) {
+    return { defaultSelection, providers: entry.providers };
   }
 
+  if (!forceRefresh && sameShape && ageMs < LLM_CATALOG_STALE_TTL_MS) {
+    // Stale-while-revalidate: answer instantly from the last snapshot, refresh in the background.
+    void startCatalogRefresh(entry, deps.llm, fingerprint).catch(() => {});
+    return { defaultSelection, providers: entry.providers };
+  }
+
+  const providers = await startCatalogRefresh(entry, deps.llm, fingerprint);
   return { defaultSelection, providers };
 }
 

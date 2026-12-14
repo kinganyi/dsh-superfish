@@ -10,7 +10,7 @@
  *     contains ZERO `@deepseek-ai/dsh-client-ui-primitives`, and preserves `sidebar.panellist` + `"superfish"`.
  *  4. `lib/index.js` is ESM and exports `apply` + `name`.
  */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { PLUGIN_DIR } from "./toolchain.mjs";
 import { artifactFingerprints, sourceTreeFingerprint } from "./fingerprint.mjs";
@@ -50,6 +50,9 @@ check("lib/client.js exists & non-empty", sizeOf(clientPath) > 0, `size=${sizeOf
 check("lib/index.d.ts exists & non-empty", sizeOf(dtsPath) > 0, `size=${sizeOf(dtsPath)}`);
 check("lib/corpus-worker.js exists & non-empty", sizeOf(corpusWorkerPath) > 0, `size=${sizeOf(corpusWorkerPath)}`);
 
+// The full shipped migration set (16 SQL files / 3 databases). Every one of these MUST be present
+// in `lib/migrations/` — a missing file silently degrades a fresh install to an older schema, so
+// this list is part of the artifact fingerprint contract, not a convenience.
 const requiredMigrations = [
   "migrations/control/0001_v21_control.sql",
   "migrations/control/0002_v22_project_governance.sql",
@@ -57,16 +60,49 @@ const requiredMigrations = [
   "migrations/control/0004_v24_project_roles_and_steering.sql",
   "migrations/control/0005_v25_corpus_governance.sql",
   "migrations/control/0006_v25_memory_consolidate.sql",
+  "migrations/control/0007_v26_perf_indexes.sql",
   "migrations/memory/0001_v21_memory.sql",
   "migrations/memory/0002_v23_memory_hardening.sql",
   "migrations/memory/0003_v24_memory_sharing.sql",
   "migrations/memory/0004_v25_memory_provenance_vault_loc.sql",
   "migrations/memory/0005_v25_cognitive_graph.sql",
+  "migrations/memory/0006_v26_perf_indexes.sql",
   "migrations/corpus/0001_v21_corpus.sql",
   "migrations/corpus/0003_v3_corpus_realtime_tiered.sql",
+  "migrations/corpus/0004_v26_perf_indexes.sql",
 ];
+check(
+  "shipped migration manifest is complete (16 SQL files)",
+  requiredMigrations.length === 16,
+  `expected 16 migrations, manifest lists ${String(requiredMigrations.length)}`,
+);
 for (const m of requiredMigrations) {
   check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);
+}
+
+// Guard against the opposite failure: a migration file that exists on disk but is missing from
+// the manifest above (i.e. shipped without being fingerprint-checked).
+{
+  const onDisk = [];
+  for (const db of ["control", "memory", "corpus"]) {
+    const dir = join(LIB, "migrations", db);
+    if (!existsSync(dir)) continue;
+    for (const entry of readdirSync(dir)) {
+      if (entry.endsWith(".sql")) onDisk.push(`migrations/${db}/${entry}`);
+    }
+  }
+  const listed = new Set(requiredMigrations);
+  const unlisted = onDisk.filter((m) => !listed.has(m)).sort();
+  check(
+    "no un-listed SQL migration ships in lib/migrations/**",
+    unlisted.length === 0,
+    `unlisted: ${unlisted.join(", ")}`,
+  );
+  check(
+    `lib/migrations/** holds exactly ${String(requiredMigrations.length)} SQL files`,
+    onDisk.length === requiredMigrations.length,
+    `on-disk=${String(onDisk.length)} manifest=${String(requiredMigrations.length)}`,
+  );
 }
 
 const clientText = existsSync(clientPath) ? readFileSync(clientPath, "utf8") : "";

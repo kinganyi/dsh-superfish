@@ -342,7 +342,10 @@ if (existsSync(prodControl) && existsSync(prodMemory)) {
       "memory.sqlite",
       ...(liveHostHoldingLock ? [] : ["memory.sqlite-wal"]),
       "corpus.sqlite",
-      "corpus.sqlite-wal",
+      // A live DSH host keeps the corpus WAL hot (realtime ingest heartbeats) exactly like the
+      // control/memory WALs above. Exempting it only when no live host holds `.superfish.lock`
+      // is what lets `scripts/verify-all.mjs` stay green while the host is actually running.
+      ...(liveHostHoldingLock ? [] : ["corpus.sqlite-wal"]),
       ".superfish.lock",
     ].map((f) => join(prodDir, f));
     const beforeProd = prodWatchFiles.map((p) => [p, snapFile(p)]);

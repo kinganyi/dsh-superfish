@@ -96,6 +96,11 @@ export interface PanelRouteDeps {
     readonly sessionId: string;
     readonly sessionUid: string | null;
   }) => void;
+  /**
+   * v2.6 UI-priority signal: called on every panel HTTP request so the background corpus backfill
+   * scheduler can step aside (`backfillScheduler.markPanelActivity()`).
+   */
+  readonly onPanelActivity?: () => void;
   readonly allowUnauthenticatedLocalOwner?: boolean;
 }
 
@@ -401,7 +406,9 @@ export async function respondDomain<T>(
         ? 404
         : result.code === "POLICY_DENIED" || result.code === "HUMAN_GATE_REQUIRED" || result.code === "HUMAN_GATE_VIOLATION"
           ? 403
-          : result.code === "PUBLISHED_REVISION_IMMUTABLE"
+          // v2.6: `DECIDER_IN_USE` (a `running` AI task still references the decider) is a state
+          // conflict, exactly like an immutable published revision — 409, never 400.
+          : result.code === "PUBLISHED_REVISION_IMMUTABLE" || result.code === "DECIDER_IN_USE"
             ? 409
           : 400;
     sendJson(res, codeStatus, envelope(startedMs, false, null, { code: result.code, message: result.message }));

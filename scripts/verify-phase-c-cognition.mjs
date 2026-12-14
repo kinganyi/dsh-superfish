@@ -408,9 +408,11 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
     try {
       const h = migrated.getMigrationHealth();
       assert.equal(h.control.ok, true, `control health failed: ${JSON.stringify(h.control)}`);
-      assert.equal(h.control.version, 6);
+      // `>= 7` (not `=== 6`): v2.6 ships control/0007_v26_perf_indexes.sql, a PURE index migration.
+      // Pinning an exact version would turn this suite red on every future index-only migration.
+      assert.ok(h.control.version >= 7, `control migration must reach >= v7, got ${h.control.version}`);
       assert.equal(h.memory.ok, true, `memory health failed: ${JSON.stringify(h.memory)}`);
-      assert.equal(h.memory.version, 5);
+      assert.ok(h.memory.version >= 6, `memory migration must reach >= v6, got ${h.memory.version}`);
 
       // Verify child rows 0 loss after sf_analysis_batches rebuild
       assert.equal(Number(migrated.controlDb.prepare("SELECT count(*) AS n FROM sf_analysis_batches").get().n), 1);
@@ -476,9 +478,9 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       st = SqliteStorage.open({ dataDir: copyDir });
       const mig = st.getMigrationHealth();
       assert.equal(mig.control.ok, true);
-      assert.equal(mig.control.version, 6);
+      assert.ok(mig.control.version >= 7, `Migrated prod copy control must reach >= v7, got ${mig.control.version}`);
       assert.equal(mig.memory.ok, true);
-      assert.equal(mig.memory.version, 5);
+      assert.ok(mig.memory.version >= 6, `Migrated prod copy memory must reach >= v6, got ${mig.memory.version}`);
 
       assert.equal(
         String(st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value),

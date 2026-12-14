@@ -55,6 +55,16 @@ function resolveMigrationsDir(kind: DbKind): string {
   throw new Error(`Migrations directory not found for db=${kind}. Searched: ${candidates.join(", ")}`);
 }
 
+/**
+ * Process-wide memoization of the on-disk migration files (v2.6).
+ *
+ * Migration `.sql` files ship inside the plugin bundle and never change while the host process is
+ * alive, yet `verifyMigrations()` is called on every `/health` hit. Re-reading 14–17 files and
+ * re-computing their SHA-256 on every request cost ~50 ms of pure disk I/O + hashing. The cache is
+ * keyed by database kind and only populated after a successful directory resolution.
+ */
+const migrationFileCache = new Map<DbKind, MigrationFile[]>();
+
 function hasDisableForeignKeysDirective(sql: string): boolean {
   const lines = sql.split("\n");
   for (let i = 0; i < Math.min(lines.length, 10); i += 1) {
@@ -69,11 +79,13 @@ function hasDisableForeignKeysDirective(sql: string): boolean {
 }
 
 export function loadMigrations(kind: DbKind): MigrationFile[] {
+  const cached = migrationFileCache.get(kind);
+  if (cached) return cached;
   const dir = resolveMigrationsDir(kind);
   const files = readdirSync(dir)
     .filter((f) => /^\d+_.+\.sql$/.test(f))
     .sort();
-  return files.map((fileName) => {
+  const loaded = files.map((fileName) => {
     const version = Number.parseInt(fileName.split("_")[0]!, 10);
     const sql = readFileSync(join(dir, fileName), "utf8");
     const normalizedSql = sql.replace(/\r\n/g, "\n");
@@ -84,6 +96,17 @@ export function loadMigrations(kind: DbKind): MigrationFile[] {
       checksum: sha256Hex(normalizedSql),
     };
   }).sort((a, b) => a.version - b.version);
+  migrationFileCache.set(kind, loaded);
+  return loaded;
+}
+
+/** Clears the memoized migration files (only useful for tests that rewrite migration SQL on disk). */
+export function clearMigrationFileCache(kind?: DbKind): void {
+  if (kind === undefined) {
+    migrationFileCache.clear();
+    return;
+  }
+  migrationFileCache.delete(kind);
 }
 
 function tableExists(db: SqlDatabase, tableName: string): boolean {

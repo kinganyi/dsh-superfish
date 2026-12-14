@@ -2875,9 +2875,13 @@ export class M3MemoryVaultStore {
       if (set.size > 0) explicitMemIdsByFnId.set(fnId, set);
     }
 
+    // v2.6: never pull the full `body` column here. Only the first 160 chars ever feed the token
+    // index, and the remaining 85%+ of the JSON payload was pure SQLite->JS string copying
+    // (34.6 ms of the 520 ms cold request).
     const memRows = this.memoryDb
       .prepare(
-        `SELECT entry_id, scope_kind, scope_id, kind, title, body, tags_json, ai_visible, decay_class, status, updated_at
+        `SELECT entry_id, scope_kind, scope_id, kind, title, SUBSTR(body, 1, 160) AS body_head,
+                tags_json, ai_visible, decay_class, status, updated_at
          FROM mem_entries
          WHERE status = 'active'
          ORDER BY updated_at DESC`,
@@ -2892,7 +2896,7 @@ export class M3MemoryVaultStore {
         readonly scopeId: string;
         readonly kind: string;
         readonly title: string;
-        readonly body: string;
+        readonly bodyHead: string;
         readonly tags: readonly string[];
         readonly aiVisible: boolean;
         readonly decayClass: string;
@@ -2900,6 +2904,14 @@ export class M3MemoryVaultStore {
       }
     >();
     const aiTagFreq = new Map<string, number>();
+    // v2.6 inverted indexes replacing the old `O(functions × memories)` nested scans:
+    //  - `memTokenIndex`      : token -> entry ids (replaces 273,760 set intersections, 36.7 ms)
+    //  - `roleScopedEntryIds` : lower-cased role scope id -> entry ids (exact-match lookup)
+    //  - `memOrderById`       : insertion order, so accelerated paths keep the original edge order
+    const memTokenIndex = new Map<string, string[]>();
+    const roleScopedEntryIds = new Map<string, string[]>();
+    const memOrderById = new Map<string, number>();
+    let memOrder = 0;
     for (const m of memRows) {
       const entryId = String(m.entry_id);
       const tags = parseJsonSafe<string[]>(m.tags_json, []);
@@ -2908,15 +2920,32 @@ export class M3MemoryVaultStore {
         if (clean) aiTagFreq.set(clean, (aiTagFreq.get(clean) ?? 0) + 1);
       }
       const title = String(m.title ?? "");
-      const body = String(m.body ?? "");
-      const tokenSet = new Set(tokenize(`${title} ${tags.join(" ")} ${body.slice(0, 160)}`));
+      const bodyHead = String(m.body_head ?? "");
+      const scopeKind = String(m.scope_kind);
+      const scopeId = String(m.scope_id);
+      const tokenSet = new Set(tokenize(`${title} ${tags.join(" ")} ${bodyHead}`));
+      memOrderById.set(entryId, memOrder);
+      memOrder += 1;
+      if (scopeKind === "role") {
+        const roleKey = scopeId.trim().toLowerCase();
+        if (roleKey.length > 0) {
+          const bucket = roleScopedEntryIds.get(roleKey);
+          if (bucket) bucket.push(entryId);
+          else roleScopedEntryIds.set(roleKey, [entryId]);
+        }
+      }
+      for (const token of tokenSet) {
+        const bucket = memTokenIndex.get(token);
+        if (bucket) bucket.push(entryId);
+        else memTokenIndex.set(token, [entryId]);
+      }
       memInfoById.set(entryId, {
         entryId,
-        scopeKind: String(m.scope_kind),
-        scopeId: String(m.scope_id),
+        scopeKind,
+        scopeId,
         kind: String(m.kind),
         title,
-        body,
+        bodyHead,
         tags,
         aiVisible: Number(m.ai_visible ?? 1) === 1,
         decayClass: String(m.decay_class ?? "slow"),
@@ -2982,33 +3011,49 @@ export class M3MemoryVaultStore {
       const roleAliases = new Set(
         [fn.slug, fn.functionId, fn.originRoleKey ?? ""].map((s) => s.trim().toLowerCase()).filter(Boolean),
       );
-      for (const m of memInfoById.values()) {
-        if (linkedMemIds.has(m.entryId)) continue;
-        if (m.scopeKind === "role" && roleAliases.has(m.scopeId.trim().toLowerCase())) {
-          linkedMemIds.add(m.entryId);
-          addAiEdge({
-            id: `fn_mem_scope:${fn.functionId}:${m.entryId}`,
-            from: fn.functionId,
-            to: m.entryId,
-            rel: "function_memory",
-            weight: 0.85,
-            dashed: false,
-          });
+      // v2.6: exact-match role lookup instead of scanning every memory per function.
+      const roleCandidates: string[] = [];
+      const seenRoleCandidate = new Set<string>();
+      for (const alias of roleAliases) {
+        for (const candidateId of roleScopedEntryIds.get(alias) ?? []) {
+          if (seenRoleCandidate.has(candidateId)) continue;
+          seenRoleCandidate.add(candidateId);
+          roleCandidates.push(candidateId);
         }
+      }
+      roleCandidates.sort(
+        (a, b) => (memOrderById.get(a) ?? 0) - (memOrderById.get(b) ?? 0),
+      );
+      for (const candidateId of roleCandidates) {
+        if (linkedMemIds.has(candidateId)) continue;
+        linkedMemIds.add(candidateId);
+        addAiEdge({
+          id: `fn_mem_scope:${fn.functionId}:${candidateId}`,
+          from: fn.functionId,
+          to: candidateId,
+          rel: "function_memory",
+          weight: 0.85,
+          dashed: false,
+        });
       }
 
       // Keyword fallback on `covers_json` when explicit/role links are sparse (< 6)
       if (linkedMemIds.size < 6 && fnToks.size > 0) {
-        const candidates: Array<{ readonly entryId: string; readonly score: number }> = [];
-        for (const m of memInfoById.values()) {
-          if (linkedMemIds.has(m.entryId)) continue;
-          let hits = 0;
-          for (const t of fnToks) {
-            if (m.tokenSet.has(t)) hits += 1;
+        // v2.6: accumulate per-entry hit counts from the inverted token index — the previous
+        // implementation intersected every function's token set with every memory's token set
+        // (O(F × M), 273,760 comparisons).
+        const hitsByEntryId = new Map<string, number>();
+        for (const token of fnToks) {
+          for (const candidateId of memTokenIndex.get(token) ?? []) {
+            if (linkedMemIds.has(candidateId)) continue;
+            hitsByEntryId.set(candidateId, (hitsByEntryId.get(candidateId) ?? 0) + 1);
           }
+        }
+        const candidates: Array<{ readonly entryId: string; readonly score: number }> = [];
+        for (const [candidateId, hits] of hitsByEntryId) {
           if (hits >= 2) {
             const score = hits / Math.max(2, Math.min(fnToks.size, 8));
-            candidates.push({ entryId: m.entryId, score });
+            candidates.push({ entryId: candidateId, score });
           }
         }
         candidates.sort((a, b) => b.score - a.score || a.entryId.localeCompare(b.entryId));

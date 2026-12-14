@@ -85,6 +85,8 @@ function resolveMemoryOriginLabel(
 }
 
 export function BotsFunctionsPage(props: {
+  /** Keep-Alive gate: while the tab is hidden no hidden-sub-view request runs. */
+  readonly isActive?: boolean;
   readonly onInspectProvenance?: (kind: string, id: string) => void;
   readonly onOverviewChanged?: () => void;
 }): ReactNode {
@@ -92,6 +94,8 @@ export function BotsFunctionsPage(props: {
   const [bots, setBots] = useState<readonly BotDetailDto[]>([]);
   const [functions, setFunctions] = useState<readonly FunctionBriefDto[]>([]);
   const [sessions, setSessions] = useState<readonly SessionDto[]>([]);
+  const [sessionsLoaded, setSessionsLoaded] = useState<boolean>(false);
+  const [sessionsLoading, setSessionsLoading] = useState<boolean>(false);
   const [selectedBotId, setSelectedBotId] = useState<string>("");
   const [selectedFnId, setSelectedFnId] = useState<string>("");
   const [fnDetail, setFnDetail] = useState<FunctionDetailDto | null>(null);
@@ -153,21 +157,21 @@ export function BotsFunctionsPage(props: {
 
   const loadAll = useCallback(async () => {
     setLoading(true);
-    const [bRes, fRes, sRes] = await Promise.all([
+    // `/sessions` is NOT part of the first paint: it is only needed by the
+    // single-writer hand-over picker, so it loads on demand (see `loadSessions`).
+    const [bRes, fRes] = await Promise.all([
       fetchSuperfish<readonly BotDetailDto[]>("/bots"),
       fetchSuperfish<readonly FunctionBriefDto[]>("/functions"),
-      fetchSuperfish<readonly SessionDto[]>("/sessions"),
     ]);
     if (!bRes.ok) {
       setError({ code: bRes.code, message: bRes.message });
       setLoading(false);
       return;
     }
-    const partialErr = !fRes.ok ? fRes : !sRes.ok ? sRes : null;
+    const partialErr = !fRes.ok ? fRes : null;
     setError(partialErr ? { code: partialErr.code, message: partialErr.message } : null);
     setBots(bRes.data);
     if (fRes.ok) setFunctions(fRes.data);
-    if (sRes.ok) setSessions(sRes.data);
     setSelectedBotId((prev) =>
       prev && bRes.data.some((b) => b.botId === prev) ? prev : (bRes.data[0]?.botId ?? ""),
     );
@@ -182,6 +186,19 @@ export function BotsFunctionsPage(props: {
       );
     }
     setLoading(false);
+  }, []);
+
+  /** Lazily fetch the whole host session list (write-weight picker options only). */
+  const loadSessions = useCallback(async (): Promise<void> => {
+    setSessionsLoading(true);
+    const res = await fetchSuperfish<readonly SessionDto[]>("/sessions");
+    setSessionsLoading(false);
+    if (!res.ok) {
+      setError({ code: res.code, message: `会话列表读取失败：${res.message}` });
+      return;
+    }
+    setSessions(res.data);
+    setSessionsLoaded(true);
   }, []);
 
   const loadFnDetail = useCallback(async (id: string) => {
@@ -264,13 +281,17 @@ export function BotsFunctionsPage(props: {
   }, [selectedBot]);
 
   useEffect(() => {
+    // Only the `functions` sub-view actually renders the detail panel: never
+    // pre-fetch it while the human is browsing BOTs.
+    if (subView !== "functions") return;
     if (selectedFnId) void loadFnDetail(selectedFnId);
     else setFnDetail(null);
-  }, [selectedFnId, loadFnDetail]);
+  }, [subView, selectedFnId, loadFnDetail]);
 
   useEffect(() => {
+    if (props.isActive === false) return;
     void loadBotExtras(selectedBotId);
-  }, [selectedBotId, loadBotExtras]);
+  }, [props.isActive, selectedBotId, loadBotExtras]);
 
   const handleCreateBot = async (): Promise<void> => {
     setError(null);
@@ -439,8 +460,10 @@ export function BotsFunctionsPage(props: {
     if (mounted) {
       setNotice("已卸载该职能，并同步更新 DSH 技能目录");
     }
-    await loadAll();
-    if (selectedFnId === fnId) await loadFnDetail(fnId);
+    // Parallel refresh instead of a two-step waterfall.
+    const refreshes: Array<Promise<unknown>> = [loadAll()];
+    if (selectedFnId === fnId) refreshes.push(loadFnDetail(fnId));
+    await Promise.all(refreshes);
   };
 
   const handleProjectBoundaryToBot = async (boundaryText: string): Promise<void> => {
@@ -488,9 +511,8 @@ export function BotsFunctionsPage(props: {
     setImportingFn(false);
     setImportRaw("");
     setNotice(`已导入技能包「${res.data.name}」（v${res.data.revision}）`);
-    await loadAll();
     setSelectedFnId(res.data.functionId);
-    await loadFnDetail(res.data.functionId);
+    await Promise.all([loadAll(), loadFnDetail(res.data.functionId)]);
     props.onOverviewChanged?.();
   };
 
@@ -519,8 +541,7 @@ export function BotsFunctionsPage(props: {
       return;
     }
     setNotice(`职能「${res.data.name}」状态已更新为 ${FUNCTION_STATUS_META[status]?.label ?? status}`);
-    await loadAll();
-    await loadFnDetail(fnDetail.functionId);
+    await Promise.all([loadAll(), loadFnDetail(fnDetail.functionId)]);
   };
 
   const handleAddCase = async (): Promise<void> => {
@@ -549,8 +570,7 @@ export function BotsFunctionsPage(props: {
     setCaseExpected("");
     setCaseAvoid("");
     setNotice("已保存实战校准用例");
-    await loadAll();
-    await loadFnDetail(fnDetail.functionId);
+    await Promise.all([loadAll(), loadFnDetail(fnDetail.functionId)]);
   };
 
   const handlePlanDelegation = async (): Promise<void> => {
@@ -612,6 +632,14 @@ export function BotsFunctionsPage(props: {
     if (!writer) return null;
     return sessions.find((s) => s.sessionUid === writer.sessionUid || s.sessionId === writer.hostSessionId) ?? null;
   }, [selectedBot?.activeWriter, sessions]);
+
+  // Once the lazily-loaded session list lands, default the picker to the first
+  // eligible target so the human never faces an empty selector.
+  useEffect(() => {
+    if (!managingWriter || writerTargetSession) return;
+    const first = sessionOptions[0]?.value;
+    if (first) setWriterTargetSession(first);
+  }, [managingWriter, sessionOptions, writerTargetSession]);
 
   const sessionsLookupMap = useMemo(() => {
     const map = new Map<string, SessionDto>();
@@ -775,7 +803,11 @@ export function BotsFunctionsPage(props: {
                         className="sf-btn"
                         style={{ padding: "3px 9px", fontSize: 12 }}
                         onClick={() => {
-                          setManagingWriter((v) => !v);
+                          const next = !managingWriter;
+                          setManagingWriter(next);
+                          if (!next) return;
+                          // Session options are only needed here — fetch on demand.
+                          if (!sessionsLoaded) void loadSessions();
                           if (!writerTargetSession && sessionOptions[0]) {
                             setWriterTargetSession(sessionOptions[0].value);
                           }
@@ -801,7 +833,7 @@ export function BotsFunctionsPage(props: {
                             <input
                               className="sf-input"
                               style={{ flex: 1, minWidth: 200 }}
-                              placeholder="输入目标会话标识（sessionUid）"
+                              placeholder={sessionsLoading ? "正在读取宿主会话列表…" : "输入目标会话标识（sessionUid）"}
                               value={writerTargetSession}
                               onChange={(e) => setWriterTargetSession(e.target.value)}
                             />
@@ -1359,10 +1391,9 @@ export function BotsFunctionsPage(props: {
                   onNotice={setNotice}
                   onInspectProvenance={props.onInspectProvenance}
                   onReload={async (focusFnId) => {
-                    await loadAll();
                     const targetId = focusFnId || fnDetail.functionId;
                     setSelectedFnId(targetId);
-                    await loadFnDetail(targetId);
+                    await Promise.all([loadAll(), loadFnDetail(targetId)]);
                     props.onOverviewChanged?.();
                   }}
                 />

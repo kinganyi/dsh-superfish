@@ -30,6 +30,9 @@ const TOKEN_CHANNEL_OPTIONS: readonly SfSelectOption<CorpusIngestTokenChannelKin
 export interface CorpusTokensAuditCardProps {
   readonly tokens: readonly CorpusIngestTokenDto[];
   readonly accessLogs: readonly CorpusAccessLogDto[];
+  readonly accessLogsLoading?: boolean;
+  /** Lazily fetch the audit trail the first time the folded section is opened. */
+  readonly onLoadAccessLogs?: () => Promise<void>;
   readonly onRefreshStorage: () => Promise<void>;
   readonly onError: (err: { readonly code: string; readonly message: string } | null) => void;
   readonly onNotice: (msg: string | null) => void;
@@ -43,6 +46,15 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
   const [tokenAllowedHosts, setTokenAllowedHosts] = useState("*");
   const [createdToken, setCreatedToken] = useState<CreatedCorpusIngestTokenDto | null>(null);
   const [showAccessLogs, setShowAccessLogs] = useState(false);
+
+  const toggleAccessLogs = (): void => {
+    const next = !showAccessLogs;
+    setShowAccessLogs(next);
+    // First open only: the trail is not part of the group's first paint.
+    if (next && props.accessLogs.length === 0 && !props.accessLogsLoading) {
+      void props.onLoadAccessLogs?.();
+    }
+  };
 
   const handleCreateToken = async (): Promise<void> => {
     if (!tokenName.trim()) {
@@ -256,9 +268,14 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
             type="button"
             className="sf-btn"
             style={{ fontSize: 11.5, padding: "3px 9px" }}
-            onClick={() => setShowAccessLogs((v) => !v)}
+            disabled={props.accessLogsLoading}
+            onClick={toggleAccessLogs}
           >
-            {showAccessLogs ? "收起留痕" : "展开查看留痕"}
+            {props.accessLogsLoading
+              ? "读取留痕中…"
+              : showAccessLogs
+                ? "收起留痕"
+                : "展开查看留痕"}
           </button>
         </div>
         {showAccessLogs && (

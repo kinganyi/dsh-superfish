@@ -10,6 +10,11 @@
  */
 import { verifyEventChain } from "./events-hashchain.ts";
 import {
+  EngineLruCache,
+  EngineSingleSlotCache,
+  engineCacheKey,
+} from "./engine-cache.ts";
+import {
   buildAvoidFromDoesNotCover,
   parseFunctionPackage,
   planDynamicDelegation,
@@ -100,6 +105,7 @@ import type {
   PostRoomMessageInput,
   RunOnlineBackupPortOptions,
   StoragePort,
+  StorageGenerations,
   TieredBackupManifestPortView,
   UpdateAttentionStatusPatch,
   UpsertSessionInput,
@@ -195,6 +201,13 @@ export interface CallAttributionOptions {
 const NON_HUMAN_ACTOR_ID_RE = /^(?:bot_|worker:|tool:|system$|plugin:|runtime:)/i;
 const MAX_ACTIVE_FILES = 100;
 
+/**
+ * Soft TTL for the managed-storage reconcile snapshot (v2.6). The underlying scan performs up to
+ * 1,000 synchronous NTFS `existsSync()` probes; a 60 s window keeps repeated memory-page entries at
+ * <0.1 ms while any real mutation still invalidates the slot through the generation key.
+ */
+const RECONCILE_SOFT_TTL_MS = 60_000;
+
 function resolveAttributionEnvelope(defaults: {
   readonly actorKind: ActorKind;
   readonly actorId: string;
@@ -224,15 +237,115 @@ function resolveAttributionEnvelope(defaults: {
 export class SuperfishEngine {
   private readonly storage: StoragePort;
 
+  // ── v2.6 strongly-consistent read caches (generation-keyed, bounded) ─────────────────────
+  // Every key embeds the physical write generation(s) the value depends on; a committed write
+  // bumps its generation through the storage mutation-tracking proxy, so a stale entry simply
+  // becomes unreachable. NOTHING here holds random values, side effects, or writes.
+  private readonly healthCache = new EngineSingleSlotCache<
+    string,
+    {
+      readonly ok: boolean;
+      readonly edition: string;
+      readonly databases: ReturnType<StoragePort["getMigrationHealth"]>;
+    }
+  >();
+  private readonly overviewCache = new EngineSingleSlotCache<string, OverviewSummary>();
+  private readonly botsBriefCache = new EngineSingleSlotCache<
+    string,
+    ReturnType<StoragePort["listBotsBrief"]>
+  >();
+  private readonly botsCache = new EngineSingleSlotCache<string, readonly BotDetailView[]>();
+  private readonly projectsCache = new EngineSingleSlotCache<string, readonly ProjectSummaryView[]>();
+  private readonly projectDetailCache = new EngineLruCache<string, ProjectDetailView>(16);
+  private readonly functionsCache = new EngineLruCache<string, readonly FunctionBriefView[]>(16);
+  private readonly vaultDocsCache = new EngineLruCache<string, readonly VaultDocSummaryView[]>(16);
+  private readonly vaultTagsCache = new EngineLruCache<string, readonly VaultTagStatView[]>(16);
+  private readonly memoriesCache = new EngineLruCache<string, readonly MemoryEntryView[]>(16);
+  private readonly dualBrainGraphCache = new EngineLruCache<string, DualBrainGraphView>(16);
+  private readonly analysisOverviewCache = new EngineSingleSlotCache<string, AnalysisOverviewView>();
+  private readonly evolutionInboxCache = new EngineSingleSlotCache<string, EvolutionInboxView>();
+  private readonly corpusStatsCache = new EngineLruCache<string, CorpusStorageStatsView>(8);
+  private readonly reconcileCache = new EngineSingleSlotCache<
+    string,
+    { readonly report: StorageReconcileReport; readonly computedAtMs: number }
+  >();
+
   constructor(storage: StoragePort) {
     this.storage = storage;
+  }
+
+  /**
+   * Cache-key generation scope. Never throws: if the storage cannot report generations we return a
+   * unique key, which degrades to a cache miss (correctness over speed — never a stale hit).
+   */
+  private cacheGenerationScope(
+    scope: "control" | "memory" | "corpus" | "control+memory" | "control+corpus" | "memory+corpus" | "all",
+  ): string {
+    try {
+      const g = this.storage.getGenerations();
+      switch (scope) {
+        case "control":
+          return engineCacheKey(g.controlGen);
+        case "memory":
+          return engineCacheKey(g.memoryGen);
+        case "corpus":
+          return engineCacheKey(g.corpusGen);
+        case "control+memory":
+          return engineCacheKey(g.controlGen, g.memoryGen);
+        case "control+corpus":
+          return engineCacheKey(g.controlGen, g.corpusGen);
+        case "memory+corpus":
+          return engineCacheKey(g.memoryGen, g.corpusGen);
+        default:
+          return engineCacheKey(g.controlGen, g.memoryGen, g.corpusGen);
+      }
+    } catch {
+      return `uncacheable:${String(Date.now())}`;
+    }
+  }
+
+  /** v2.6: current storage write generations (for Host-side routing caches such as role context). */
+  getStorageGenerations(): StorageGenerations {
+    try {
+      return this.storage.getGenerations();
+    } catch {
+      return { controlGen: 0, memoryGen: 0, corpusGen: 0 };
+    }
+  }
+
+  /**
+   * v2.6: explicit cross-thread corpus mutation push (fed by `corpus-worker`'s `corpusWriteSeq`).
+   * Bumping the corpus generation immediately invalidates every corpus-dependent cached view
+   * without waiting for the `PRAGMA data_version` fallback probe.
+   */
+  notifyCorpusMutated(writeSeq?: number): void {
+    try {
+      this.storage.bumpCorpusGen(writeSeq);
+    } catch {
+      // Never let a cache-invalidation hint break the caller's write path.
+    }
+  }
+
+  /** v2.6: analyst session id/uid set (0.0001 ms lookup) for backfill recursion guards. */
+  getAnalystSessionKeySet(): ReadonlySet<string> {
+    return this.storage.getAnalystSessionKeySet();
+  }
+
+  /** v2.6: tombstoned `host\0session_id` key set for backfill skip checks. */
+  getTombstoneKeySet(): ReadonlySet<string> {
+    return this.storage.getTombstoneKeySet();
   }
 
   // ── M0: Core Health, Overview, Doctor, Settings ──────────────────────────
 
   getOverview(): DomainResult<OverviewSummary> {
     try {
-      return okResult(this.storage.getOverviewCounts());
+      const key = this.cacheGenerationScope("control+memory");
+      const cached = this.overviewCache.get(key);
+      if (cached) return okResult(cached);
+      const fresh = this.storage.getOverviewCounts();
+      this.overviewCache.set(key, fresh);
+      return okResult(fresh);
     } catch (err) {
       return errResult("OVERVIEW_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -246,14 +359,22 @@ export class SuperfishEngine {
     readonly databases: ReturnType<StoragePort["getMigrationHealth"]>;
   }> {
     try {
-      const databases = this.storage.getMigrationHealth();
-      const ok = databases.control.ok && databases.memory.ok && databases.corpus.ok;
+      const key = this.cacheGenerationScope("all");
+      let cached = this.healthCache.get(key);
+      if (!cached) {
+        const databases = this.storage.getMigrationHealth();
+        cached = this.healthCache.set(key, {
+          ok: databases.control.ok && databases.memory.ok && databases.corpus.ok,
+          edition: this.storage.getSchemaEdition() || "v2.5-unified",
+          databases,
+        });
+      }
       return okResult({
-        ok,
-        edition: this.storage.getOverviewCounts().schemaEdition || "v2.5-unified",
+        ok: cached.ok,
+        edition: cached.edition,
         dataDir: this.storage.dataDir,
         checkedAt: nowIso(),
-        databases,
+        databases: cached.databases,
       });
     } catch (err) {
       return errResult("HEALTH_FAILED", err instanceof Error ? err.message : String(err));
@@ -484,7 +605,10 @@ export class SuperfishEngine {
 
   listBotsBrief(): DomainResult<ReturnType<StoragePort["listBotsBrief"]>> {
     try {
-      return okResult(this.storage.listBotsBrief());
+      const key = this.cacheGenerationScope("control");
+      const cached = this.botsBriefCache.get(key);
+      if (cached) return okResult(cached);
+      return okResult(this.botsBriefCache.set(key, this.storage.listBotsBrief()));
     } catch (err) {
       return errResult("BOT_LIST_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -492,7 +616,10 @@ export class SuperfishEngine {
 
   listProjects(): DomainResult<readonly ProjectSummaryView[]> {
     try {
-      return okResult(this.storage.listProjects());
+      const key = this.cacheGenerationScope("control");
+      const cached = this.projectsCache.get(key);
+      if (cached) return okResult(cached);
+      return okResult(this.projectsCache.set(key, this.storage.listProjects()));
     } catch (err) {
       return errResult("PROJECT_LIST_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -503,9 +630,13 @@ export class SuperfishEngine {
       return errResult("INVALID_PROJECT_KEY", "Project key is required");
     }
     try {
-      const detail = this.storage.getProjectDetail(projectKey.trim());
+      const cleanKey = projectKey.trim();
+      const cacheKey = engineCacheKey(this.cacheGenerationScope("control"), cleanKey);
+      const cached = this.projectDetailCache.get(cacheKey);
+      if (cached) return okResult(cached);
+      const detail = this.storage.getProjectDetail(cleanKey);
       if (!detail) return errResult("PROJECT_NOT_FOUND", `Project not found: ${projectKey}`);
-      return okResult(detail);
+      return okResult(this.projectDetailCache.set(cacheKey, detail));
     } catch (err) {
       return errResult("PROJECT_DETAIL_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -2468,7 +2599,10 @@ export class SuperfishEngine {
 
   listBots(): DomainResult<readonly BotDetailView[]> {
     try {
-      return okResult(this.storage.listBots());
+      const key = this.cacheGenerationScope("control");
+      const cached = this.botsCache.get(key);
+      if (cached) return okResult(cached);
+      return okResult(this.botsCache.set(key, this.storage.listBots()));
     } catch (err) {
       return errResult("BOT_LIST_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -2895,7 +3029,10 @@ export class SuperfishEngine {
 
   listFunctions(filter?: { readonly status?: FunctionStatus }): DomainResult<readonly FunctionBriefView[]> {
     try {
-      return okResult(this.storage.listFunctions(filter));
+      const cacheKey = engineCacheKey(this.cacheGenerationScope("control"), filter?.status ?? "");
+      const cached = this.functionsCache.get(cacheKey);
+      if (cached) return okResult(cached);
+      return okResult(this.functionsCache.set(cacheKey, this.storage.listFunctions(filter)));
     } catch (err) {
       return errResult("FUNCTION_LIST_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -3870,7 +4007,13 @@ export class SuperfishEngine {
 
   listMemories(filter?: Parameters<StoragePort["listMemories"]>[0]): DomainResult<readonly MemoryEntryView[]> {
     try {
-      return okResult(this.storage.listMemories(filter));
+      const cacheKey = engineCacheKey(
+        this.cacheGenerationScope("control+memory"),
+        filter === undefined ? "" : JSON.stringify(filter),
+      );
+      const cached = this.memoriesCache.get(cacheKey);
+      if (cached) return okResult(cached);
+      return okResult(this.memoriesCache.set(cacheKey, this.storage.listMemories(filter)));
     } catch (err) {
       return errResult("MEMORY_LIST_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -4004,7 +4147,13 @@ export class SuperfishEngine {
 
   listVaultDocs(filter?: Parameters<StoragePort["listVaultDocs"]>[0]): DomainResult<readonly VaultDocSummaryView[]> {
     try {
-      return okResult(this.storage.listVaultDocs(filter));
+      const cacheKey = engineCacheKey(
+        this.cacheGenerationScope("control+memory"),
+        filter === undefined ? "" : JSON.stringify(filter),
+      );
+      const cached = this.vaultDocsCache.get(cacheKey);
+      if (cached) return okResult(cached);
+      return okResult(this.vaultDocsCache.set(cacheKey, this.storage.listVaultDocs(filter)));
     } catch (err) {
       return errResult("VAULT_LIST_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -4148,7 +4297,13 @@ export class SuperfishEngine {
 
   listVaultTags(limit?: number): DomainResult<readonly VaultTagStatView[]> {
     try {
-      return okResult(this.storage.listVaultTags(limit));
+      const cacheKey = engineCacheKey(
+        this.cacheGenerationScope("control+memory"),
+        limit === undefined ? "" : limit,
+      );
+      const cached = this.vaultTagsCache.get(cacheKey);
+      if (cached) return okResult(cached);
+      return okResult(this.vaultTagsCache.set(cacheKey, this.storage.listVaultTags(limit)));
     } catch (err) {
       return errResult("VAULT_TAGS_LIST_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -4230,7 +4385,17 @@ export class SuperfishEngine {
 
   getDualBrainGraph(params?: DualBrainGraphParams): DomainResult<DualBrainGraphView> {
     try {
-      return okResult(this.storage.getDualBrainGraph(params));
+      const cacheKey = engineCacheKey(
+        this.cacheGenerationScope("control+memory"),
+        params?.humanDepth === undefined ? "" : String(params.humanDepth),
+        params?.aiDepth === undefined ? "" : String(params.aiDepth),
+        params?.humanFocusId ?? "",
+        params?.aiFocusId ?? "",
+        params?.maxNodesPerSide === undefined ? "" : params.maxNodesPerSide,
+      );
+      const cached = this.dualBrainGraphCache.get(cacheKey);
+      if (cached) return okResult(cached);
+      return okResult(this.dualBrainGraphCache.set(cacheKey, this.storage.getDualBrainGraph(params)));
     } catch (err) {
       return errResult("DUAL_BRAIN_GRAPH_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -4312,7 +4477,10 @@ export class SuperfishEngine {
 
   getEvolutionInbox(): DomainResult<EvolutionInboxView> {
     try {
-      return okResult(this.storage.getEvolutionInbox());
+      const key = this.cacheGenerationScope("all");
+      const cached = this.evolutionInboxCache.get(key);
+      if (cached) return okResult(cached);
+      return okResult(this.evolutionInboxCache.set(key, this.storage.getEvolutionInbox()));
     } catch (err) {
       return errResult("INBOX_READ_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -4668,7 +4836,10 @@ export class SuperfishEngine {
 
   getAnalysisOverview(): DomainResult<AnalysisOverviewView> {
     try {
-      return okResult(this.storage.getAnalysisOverview());
+      const key = this.cacheGenerationScope("all");
+      const cached = this.analysisOverviewCache.get(key);
+      if (cached) return okResult(cached);
+      return okResult(this.analysisOverviewCache.set(key, this.storage.getAnalysisOverview()));
     } catch (err) {
       return errResult("ANALYSIS_OVERVIEW_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -5479,6 +5650,84 @@ export class SuperfishEngine {
     }
   }
 
+  /**
+   * Human Gate ONLY (ONLY exposed on `EngineForPanel`, NEVER on `EngineForTools`).
+   *
+   * FK-safe decider deletion in ONE control transaction:
+   *  - refuses (`DECIDER_IN_USE`) while a `running` AI task still references the decider, because
+   *    detaching that FK would violate `sf_ai_tasks`' CHECK constraint and break the in-flight task;
+   *  - otherwise detaches every non-running task (history keeps `target_kind` / `target_ref`),
+   *    deletes the row, and writes the full four-slot trace (`sf_events` + `sf_audit`).
+   */
+  deleteDecider(
+    deciderId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly deciderId: string; readonly detachedTaskCount: number }> {
+    const cleanId = typeof deciderId === "string" ? deciderId.trim() : "";
+    if (!cleanId) {
+      return errResult("INVALID_DECIDER_ID", "决策器 ID 不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:settings",
+      override: options?.attribution,
+    });
+    try {
+      const outcome = this.storage.runControlTx(() => {
+        const result = this.storage.deleteDecider(cleanId);
+        if (!result.ok) return result;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "decider.deleted",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "decider", id: cleanId },
+          payload: {
+            deciderId: cleanId,
+            kind: result.deleted.kind,
+            tierTag: result.deleted.tierTag,
+            targetKind: result.deleted.targetKind,
+            targetRef: result.deleted.targetRef,
+            detachedTasks: result.detachedTasks,
+          },
+          refs: [{ kind: "decider", id: cleanId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "decider.delete",
+          targetKind: "decider",
+          targetId: cleanId,
+          decision: "allow",
+          reason: `${result.deleted.kind}:${result.deleted.targetRef} (detachedTasks=${String(result.detachedTasks)})`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return result;
+      });
+      if (!outcome.ok) {
+        if (outcome.code === "DECIDER_IN_USE") {
+          return errResult(
+            "DECIDER_IN_USE",
+            `决策器仍被 ${String(outcome.runningTasks)} 个运行中的 AI 任务引用，请等待任务结束或先中止任务`,
+          );
+        }
+        return errResult("DECIDER_NOT_FOUND", `决策器不存在：${cleanId}`);
+      }
+      return okResult(
+        { deciderId: cleanId, detachedTaskCount: outcome.detachedTasks },
+        [{ kind: "refresh_panel", scope: "settings" }],
+      );
+    } catch (err) {
+      return errResult("DECIDER_DELETE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   async runBackup(
     actorId: string,
     options?: CallAttributionOptions & RunOnlineBackupPortOptions,
@@ -5625,7 +5874,14 @@ export class SuperfishEngine {
 
   getCorpusStorageStats(tieringConfig?: CorpusTieringConfig): DomainResult<CorpusStorageStatsView> {
     try {
-      return okResult(this.storage.getCorpusStorageStats(tieringConfig ?? this.readEffectiveTieringConfig()));
+      const effectiveConfig = tieringConfig ?? this.readEffectiveTieringConfig();
+      const cacheKey = engineCacheKey(
+        this.cacheGenerationScope("control+corpus"),
+        JSON.stringify(effectiveConfig),
+      );
+      const cached = this.corpusStatsCache.get(cacheKey);
+      if (cached) return okResult(cached);
+      return okResult(this.corpusStatsCache.set(cacheKey, this.storage.getCorpusStorageStats(effectiveConfig)));
     } catch (err) {
       return errResult("CORPUS_STATS_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -5947,10 +6203,31 @@ export class SuperfishEngine {
     }
   }
 
-  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
-  reconcileManagedStorage(): DomainResult<StorageReconcileReport> {
+  /**
+   * Owner Gate ONLY (NOT exposed on `EngineForTools`).
+   *
+   * v2.6: the reconcile walks up to 1,000 NTFS `existsSync()` probes (~808 ms on a cold disk) and is
+   * invoked on every entry into the memory page. It is now cached for a 60 s soft TTL keyed by
+   * `(memoryGen, corpusGen)`: any vault/corpus write, relocation, restore or delete invalidates it
+   * instantly, and `{ force: true }` bypasses the TTL entirely (panel "re-check disk" button).
+   */
+  reconcileManagedStorage(options?: {
+    readonly force?: boolean;
+  }): DomainResult<StorageReconcileReport> {
     try {
-      return okResult(this.storage.reconcileManagedStorage());
+      const key = this.cacheGenerationScope("memory+corpus");
+      const nowMs = Date.now();
+      const cached = this.reconcileCache.get(key);
+      if (
+        cached
+        && options?.force !== true
+        && nowMs - cached.computedAtMs < RECONCILE_SOFT_TTL_MS
+      ) {
+        return okResult(cached.report);
+      }
+      const report = this.storage.reconcileManagedStorage(options);
+      this.reconcileCache.set(key, { report, computedAtMs: nowMs });
+      return okResult(report);
     } catch (err) {
       return errResult("STORAGE_RECONCILE_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -6473,6 +6750,11 @@ export type EngineForPanel = Pick<
   | "setBudgetLimit"
   | "listDeciders"
   | "upsertDecider"
+  | "deleteDecider"
+  | "notifyCorpusMutated"
+  | "getStorageGenerations"
+  | "getAnalystSessionKeySet"
+  | "getTombstoneKeySet"
   | "runBackup"
   | "listBackups"
   | "applyFlagshipPreset"
@@ -6548,6 +6830,10 @@ export type EngineForRuntime = Pick<
   | "assembleInjectContext"
   | "isAnalystSessionId"
   | "resolveProjectIdByCwd"
+  | "notifyCorpusMutated"
+  | "getStorageGenerations"
+  | "getAnalystSessionKeySet"
+  | "getTombstoneKeySet"
   | "markSessionAnalyst"
 >;
 

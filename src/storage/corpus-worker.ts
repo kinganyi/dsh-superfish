@@ -27,7 +27,7 @@ import {
   type RollColdVolumeResult,
 } from "./corpus-v3-store.ts";
 import { ensureMigrations } from "./migrator.ts";
-import { openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
+import { openSqlite, optimizeBeforeClose, type SqlDatabase } from "./sqlite-engine.ts";
 
 export const CORPUS_WORKER_PROTOCOL_VERSION = 1 as const;
 
@@ -140,6 +140,13 @@ export type CorpusWorkerResponse =
       readonly ok: true;
       readonly protocolVersion: typeof CORPUS_WORKER_PROTOCOL_VERSION;
       readonly result: CorpusWorkerResultPayload;
+      /**
+       * Monotonic cross-thread write sequence (v2.6). Present only when this request actually
+       * mutated `corpus.sqlite`, so the parent can bump its storage generation immediately
+       * (`engine.notifyCorpusMutated(seq)`) instead of waiting for a `PRAGMA data_version` probe.
+       * Absence is fully backward compatible.
+       */
+      readonly corpusWriteSeq?: number;
     }
   | {
       readonly reqId: string;
@@ -147,6 +154,7 @@ export type CorpusWorkerResponse =
       readonly protocolVersion: typeof CORPUS_WORKER_PROTOCOL_VERSION;
       readonly code: string;
       readonly message: string;
+      readonly corpusWriteSeq?: number;
     };
 
 export interface CorpusWorkerHeartbeat {
@@ -175,6 +183,10 @@ export interface CorpusWorkerRuntime {
   isClosed(): boolean;
   getStore(): CorpusV3Store;
   checkpointAndClose(): CorpusWorkerCheckpointResult;
+  /** Monotonic count of committed corpus write batches observed by this runtime (v2.6). */
+  getWriteSeq(): number;
+  /** Increments and returns the cross-thread write sequence after a successful mutation (v2.6). */
+  markMutated(): number;
 }
 
 class CorpusWorkerRuntimeImpl implements CorpusWorkerRuntime {
@@ -183,6 +195,7 @@ class CorpusWorkerRuntimeImpl implements CorpusWorkerRuntime {
   private db: SqlDatabase | null;
   private store: CorpusV3Store | null;
   private closed = false;
+  private writeSeq = 0;
 
   constructor(corpusRoot: string) {
     const cleanRoot = typeof corpusRoot === "string" ? corpusRoot.trim() : "";
@@ -194,6 +207,10 @@ class CorpusWorkerRuntimeImpl implements CorpusWorkerRuntime {
     const db = openSqlite(this.hotDbPath, {
       readOnly: false,
       busyTimeoutMs: CORPUS_WORKER_BUSY_TIMEOUT_MS,
+      // v2.6: the single-writer corpus connection gets the `corpus_rw` tuning profile
+      // (32 MiB page cache, 256 MiB mmap, in-memory temp store, 4000-page WAL auto-checkpoint,
+      // 128 MiB journal size limit) instead of the legacy 2 MiB default cache.
+      profile: "corpus_rw",
     });
     try {
       ensureMigrations(db, "corpus");
@@ -224,6 +241,16 @@ class CorpusWorkerRuntimeImpl implements CorpusWorkerRuntime {
     return this.store;
   }
 
+  getWriteSeq(): number {
+    return this.writeSeq;
+  }
+
+  /** Bumps the cross-thread write sequence after a successful corpus mutation. */
+  markMutated(): number {
+    this.writeSeq += 1;
+    return this.writeSeq;
+  }
+
   checkpointAndClose(): CorpusWorkerCheckpointResult {
     if (this.closed || !this.db) {
       this.closed = true;
@@ -243,6 +270,7 @@ class CorpusWorkerRuntimeImpl implements CorpusWorkerRuntime {
     this.closed = true;
 
     try {
+      optimizeBeforeClose(db);
       db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
       checkpointed = true;
     } catch {
@@ -346,11 +374,13 @@ export function runWorkerActionDirect(
           request.batch,
           analystSet ? { analystSessionIds: analystSet } : undefined,
         );
+        const mutated = result.inserted + result.updated > 0;
         return {
           reqId,
           ok: true,
           protocolVersion: CORPUS_WORKER_PROTOCOL_VERSION,
           result,
+          ...(mutated ? { corpusWriteSeq: runtime.markMutated() } : {}),
         };
       }
 
@@ -362,6 +392,7 @@ export function runWorkerActionDirect(
           ok: true,
           protocolVersion: CORPUS_WORKER_PROTOCOL_VERSION,
           result: { updated },
+          ...(updated > 0 ? { corpusWriteSeq: runtime.markMutated() } : {}),
         };
       }
 
@@ -377,6 +408,7 @@ export function runWorkerActionDirect(
           ok: true,
           protocolVersion: CORPUS_WORKER_PROTOCOL_VERSION,
           result: { updated },
+          ...(updated === true ? { corpusWriteSeq: runtime.markMutated() } : {}),
         };
       }
 
@@ -393,6 +425,7 @@ export function runWorkerActionDirect(
           ok: true,
           protocolVersion: CORPUS_WORKER_PROTOCOL_VERSION,
           result,
+          corpusWriteSeq: runtime.markMutated(),
         };
       }
 
@@ -404,6 +437,7 @@ export function runWorkerActionDirect(
           ok: true,
           protocolVersion: CORPUS_WORKER_PROTOCOL_VERSION,
           result,
+          ...(result.segmentsDeleted > 0 ? { corpusWriteSeq: runtime.markMutated() } : {}),
         };
       }
 
@@ -418,6 +452,7 @@ export function runWorkerActionDirect(
           ok: true,
           protocolVersion: CORPUS_WORKER_PROTOCOL_VERSION,
           result,
+          ...(result.rolled === true ? { corpusWriteSeq: runtime.markMutated() } : {}),
         };
       }
 

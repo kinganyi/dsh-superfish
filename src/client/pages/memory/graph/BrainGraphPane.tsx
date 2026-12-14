@@ -9,6 +9,8 @@
  *  - Tag filter chips, node selection neighbor highlighting, "设为聚焦中心" & "查看两跳溯源".
  */
 import {
+  useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -36,7 +38,18 @@ const ZOOM_MIN = 50;
 const ZOOM_MAX = 200;
 const ZOOM_STEP = 15;
 
-/** Deterministic accessible palette compatible with both Light & Dark surfaces (zero `color-mix(`). */
+/**
+ * Module-level collator: the layout sorts up to 120 nodes and used to construct
+ * a fresh `zh-Hans-CN` collator inside every single comparison.
+ */
+const ZH_COLLATOR = new Intl.Collator("zh-Hans-CN");
+
+/** Single source of truth for the pan/zoom transform string. */
+function graphTransform(pan: { readonly x: number; readonly y: number }, scale: number): string {
+  return `translate(${CENTER_X}, ${CENTER_Y}) scale(${scale}) translate(${-CENTER_X + pan.x}, ${-CENTER_Y + pan.y})`;
+}
+
+/** Deterministic accessible palette compatible with both Light & Dark surfaces (no CSS colour-mixing functions). */
 const TAG_PALETTE: ReadonlyArray<{
   readonly fill: string;
   readonly stroke: string;
@@ -98,6 +111,17 @@ interface PositionedNode {
   readonly palette: (typeof TAG_PALETTE)[number];
 }
 
+/** An edge with its arrow-trimmed `(x1, y1) → (x2, y2)` geometry pre-computed. */
+interface PositionedEdge {
+  readonly edge: BrainGraphEdgeDto;
+  readonly fromLabel: string;
+  readonly toLabel: string;
+  readonly x1: number;
+  readonly y1: number;
+  readonly x2: number;
+  readonly y2: number;
+}
+
 function computeDeterministicLayout(
   nodes: readonly BrainGraphNodeDto[],
   focusId: string | null,
@@ -119,9 +143,9 @@ function computeDeterministicLayout(
 
   const sortCluster = (list: BrainGraphNodeDto[]): BrainGraphNodeDto[] =>
     [...list].sort((a, b) => {
-      const g = a.groupKey.localeCompare(b.groupKey, "zh-Hans-CN");
+      const g = ZH_COLLATOR.compare(a.groupKey, b.groupKey);
       if (g !== 0) return g;
-      const c = a.colorTag.localeCompare(b.colorTag, "zh-Hans-CN");
+      const c = ZH_COLLATOR.compare(a.colorTag, b.colorTag);
       if (c !== 0) return c;
       if (b.degree !== a.degree) return b.degree - a.degree;
       return a.id.localeCompare(b.id);
@@ -235,6 +259,10 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
     readonly basePanY: number;
   } | null>(null);
   const [dragging, setDragging] = useState<boolean>(false);
+  /** SVG group whose `transform` is written directly during a drag (zero React work). */
+  const gRef = useRef<SVGGElement | null>(null);
+  /** Live pan while dragging; `null` when the state value is authoritative. */
+  const livePanRef = useRef<{ readonly x: number; readonly y: number } | null>(null);
 
   const nodes = side?.nodes ?? [];
   const edges = side?.edges ?? [];
@@ -244,6 +272,35 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
     () => computeDeterministicLayout(nodes, focusId),
     [nodes, focusId],
   );
+
+  /**
+   * Every edge's trimmed geometry is computed once per (edges, layout) pair.
+   * It used to be recomputed inside JSX on every single render — including every
+   * mouse-move of a pan gesture, which is what made dragging drop frames.
+   */
+  const positionedEdges = useMemo<readonly PositionedEdge[]>(() => {
+    const out: PositionedEdge[] = [];
+    for (const edge of edges) {
+      const a = layout.byId.get(edge.from);
+      const b = layout.byId.get(edge.to);
+      if (!a || !b) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const ux = dx / dist;
+      const uy = dy / dist;
+      out.push({
+        edge,
+        fromLabel: a.node.label,
+        toLabel: b.node.label,
+        x1: a.x + ux * (a.r + 1.5),
+        y1: a.y + uy * (a.r + 1.5),
+        x2: b.x - ux * (b.r + 4.5),
+        y2: b.y - uy * (b.r + 4.5),
+      });
+    }
+    return out;
+  }, [edges, layout.byId]);
 
   // Keep selected node valid whenever graph side reloads
   const effectiveSelectedId = useMemo(() => {
@@ -283,6 +340,25 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
   const markerDashedId = `sf-arrow-dashed-${sideKey}`;
   const markerActiveId = `sf-arrow-active-${sideKey}`;
 
+  const writeTransform = useCallback((nextPan: { readonly x: number; readonly y: number }, scale: number): void => {
+    const g = gRef.current;
+    if (!g) return;
+    g.setAttribute("transform", graphTransform(nextPan, scale));
+  }, []);
+
+  // Authoritative pan / zoom → DOM (also re-applies when the graph first mounts).
+  useEffect(() => {
+    writeTransform(livePanRef.current ?? pan, zoomScale);
+  }, [layout.positioned.length, pan, writeTransform, zoomScale]);
+
+  const attachGraphGroup = useCallback(
+    (el: SVGGElement | null): void => {
+      gRef.current = el;
+      if (el) el.setAttribute("transform", graphTransform(livePanRef.current ?? pan, zoomScale));
+    },
+    [pan, zoomScale],
+  );
+
   const handleResetView = (): void => {
     setZoomPct(100);
     setPan({ x: 0, y: 0 });
@@ -299,6 +375,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
       basePanX: pan.x,
       basePanY: pan.y,
     };
+    livePanRef.current = pan;
     setDragging(true);
   };
 
@@ -307,12 +384,18 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
     if (!origin) return;
     const dx = (e.clientX - origin.startX) / zoomScale;
     const dy = (e.clientY - origin.startY) / zoomScale;
-    setPan({ x: origin.basePanX + dx, y: origin.basePanY + dy });
+    const next = { x: origin.basePanX + dx, y: origin.basePanY + dy };
+    // 60fps pan without a single React re-render or edge recomputation.
+    livePanRef.current = next;
+    writeTransform(next, zoomScale);
   };
 
   const stopDragging = (): void => {
     if (!dragOriginRef.current) return;
     dragOriginRef.current = null;
+    const finalPan = livePanRef.current;
+    livePanRef.current = null;
+    if (finalPan) setPan(finalPan); // exactly one React sync per gesture
     setDragging(false);
   };
 
@@ -576,9 +659,9 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
               </marker>
             </defs>
 
-            <g
-              transform={`translate(${CENTER_X}, ${CENTER_Y}) scale(${zoomScale}) translate(${-CENTER_X + pan.x}, ${-CENTER_Y + pan.y})`}
-            >
+            {/* Transform is written imperatively by `writeTransform` so a pan
+                gesture never re-renders React at all. */}
+            <g ref={attachGraphGroup}>
               {/* Concentric hop reference rings */}
               <ellipse
                 cx={CENTER_X}
@@ -604,20 +687,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
               />
 
               {/* Edges */}
-              {edges.map((e) => {
-                const a = layout.byId.get(e.from);
-                const b = layout.byId.get(e.to);
-                if (!a || !b) return null;
-                const dx = b.x - a.x;
-                const dy = b.y - a.y;
-                const dist = Math.hypot(dx, dy) || 1;
-                const ux = dx / dist;
-                const uy = dy / dist;
-                const x1 = a.x + ux * (a.r + 1.5);
-                const y1 = a.y + uy * (a.r + 1.5);
-                const x2 = b.x - ux * (b.r + 4.5);
-                const y2 = b.y - uy * (b.r + 4.5);
-
+              {positionedEdges.map(({ edge: e, fromLabel, toLabel, x1, y1, x2, y2 }) => {
                 const isIncident =
                   Boolean(effectiveSelectedId)
                   && (e.from === effectiveSelectedId || e.to === effectiveSelectedId);
@@ -643,7 +713,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
                     markerEnd={`url(#${isIncident ? markerActiveId : e.dashed ? markerDashedId : markerSolidId})`}
                   >
                     <title>
-                      {`${a.node.label} → ${b.node.label}（${labelGraphEdgeRel(e.rel)}${e.dashed ? " · 弱关联" : ""}）`}
+                      {`${fromLabel} → ${toLabel}（${labelGraphEdgeRel(e.rel)}${e.dashed ? " · 弱关联" : ""}）`}
                     </title>
                   </line>
                 );

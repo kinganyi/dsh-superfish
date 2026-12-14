@@ -1638,7 +1638,14 @@ export class StorageLocationManager {
 
   // ── 5-Scenario Disk Self-Healing & Reconciliation Engine ─────────────────
 
-  reconcileManagedStorage(): StorageReconcileReport {
+  /**
+   * Full disk reconciliation of the managed corpus / vault roots.
+   *
+   * `options.force` is a HINT for the caller-side cache (the engine returns its 60 s snapshot unless
+   * `force` is set); the storage layer itself always performs a complete, honest reconcile.
+   */
+  reconcileManagedStorage(options: { readonly force?: boolean } = {}): StorageReconcileReport {
+    void options.force;
     const checkedAt = nowIso();
     const corpusRoot = this.locations.corpusRoot;
     const vaultRoot = this.locations.vaultRoot;
@@ -1660,6 +1667,7 @@ export class StorageLocationManager {
       readonly displayName: string;
       readonly status: string;
       readonly diskPath: string;
+      readonly rawRootPath: string;
     }> = [];
 
     for (const r of vaultRoots) {
@@ -1672,7 +1680,7 @@ export class StorageLocationManager {
       // Pure historical `index_only` roots with no local `root_path` MUST NOT produce false missing alerts
       if (rawRootPath.length === 0 && policy === "index_only") continue;
       const diskPath = rawRootPath.length > 0 ? resolve(rawRootPath) : vaultRoot;
-      mappedRoots.push({ fp, displayName, status, diskPath });
+      mappedRoots.push({ fp, displayName, status, diskPath, rawRootPath });
     }
 
     // Track mutations to commit in a single short memoryDb transaction
@@ -1694,6 +1702,15 @@ export class StorageLocationManager {
     for (const mr of mappedRoots) {
       const exists = existsSync(mr.diskPath) && isDirectorySafe(mr.diskPath);
       if (!exists) {
+        // v2.6: a managed root that has NEVER materialized (empty `root_path` + the default
+        // `dataDir/vault` + zero registered documents) is a benign pre-first-write state — it must
+        // not surface as a scary `vault_root_missing` error. A relocated/custom root (non-empty
+        // `root_path`) and any root that actually owns documents are still reported accurately.
+        const neverMaterializedDefaultRoot =
+          mr.rawRootPath.length === 0
+          && normalizePathForCompare(mr.diskPath) === normalizePathForCompare(resolve(this.dataDir, "vault"))
+          && this.countVaultDocsForRoot(mr.fp) === 0;
+        if (neverMaterializedDefaultRoot) continue;
         rootsToMarkMissing.push(mr.fp);
         issues.push({
           issueId: nextId("reconcileIssue"),
@@ -2035,6 +2052,18 @@ export class StorageLocationManager {
       corpusDeletedSourcesCount,
       issues,
     };
+  }
+
+  /** Number of `vault_doc` rows registered under a root fingerprint (0 on any legacy schema). */
+  private countVaultDocsForRoot(rootFingerprint: string): number {
+    try {
+      const row = this.memoryDb
+        .prepare("SELECT count(*) AS n FROM vault_doc WHERE root_fingerprint = ?")
+        .get(rootFingerprint);
+      return Number(row?.n ?? 0);
+    } catch {
+      return 0;
+    }
   }
 
   private applyCorpusReconcileMutations(

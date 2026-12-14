@@ -1314,16 +1314,28 @@ export class M4DecisionEvolutionStore {
     const vaultAnalyzedDocs = Number(this.controlDb.prepare("SELECT count(*) AS n FROM sf_vault_doc_meta").get()?.n ?? 0);
     let corpusTotalSegments = 0;
     try {
-      corpusTotalSegments = Number(
-        this.corpusDb
-          .prepare(
-            `SELECT count(*) AS n
-             FROM corpus_segment c
-             JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
-             WHERE c.shadowed = 0 AND c.record_kind = 'dialogue' AND COALESCE(s.is_analyst, 0) = 0`,
-          )
-          .get()?.n ?? 0,
-      );
+      // v2.6 coverage-only subtraction rewrite (audit "改写 1"): the original JOIN against
+      // `corpus_session` existed ONLY to exclude analyst sessions, yet it forced a random table
+      // lookup for all 133,439 dialogue rows (3,523 ms E2E / 8,913 ms cold). The set of analyst
+      // sessions is tiny by design (0 rows in the 503 MB production copy), so:
+      //     (all dialogue segments) - (dialogue segments owned by analyst sessions)
+      // is answered entirely from covering partial indexes (`ix_cseg_dialogue_id` and
+      // `ix_cseg_dialogue_host_sess` + `ix_cses_analyst_lookup`) => measured 4.63 ms.
+      const overviewRow = this.corpusDb
+        .prepare(
+          `SELECT
+             (SELECT COUNT(*) FROM corpus_segment WHERE record_kind = 'dialogue' AND shadowed = 0)
+             - COALESCE(
+                 (SELECT COUNT(*)
+                  FROM corpus_session s
+                  JOIN corpus_segment c
+                    ON c.host = s.host AND c.session_id = s.session_id
+                   AND c.record_kind = 'dialogue' AND c.shadowed = 0
+                  WHERE s.is_analyst = 1),
+                 0) AS n`,
+        )
+        .get();
+      corpusTotalSegments = Math.max(0, Number(overviewRow?.n ?? 0));
     } catch {
       corpusTotalSegments = Number(
         this.corpusDb.prepare("SELECT count(*) AS n FROM corpus_segment WHERE shadowed = 0").get()?.n ?? 0,
@@ -1618,6 +1630,13 @@ export class M4DecisionEvolutionStore {
         const originClause = includeSubagents ? "" : "AND s.origin = 'main'";
         const orderDir = order === "oldest" ? "ASC" : "DESC";
         const maxPages = 500;
+        // v2.6 planner pinning: `ORDER BY c.id DESC LIMIT n` over the hot dialogue partial index is
+        // the whole point of this query (early exit after n rows). With fresh `sqlite_stat1` the
+        // optimizer can instead prefer a covering join index and materialize ALL matching rows into
+        // a TEMP B-TREE (the measured 1,275x regression). `INDEXED BY` makes the ordered walk
+        // deterministic; if an unknown/legacy corpus schema lacks the index we degrade to the
+        // unhinted query instead of failing the pull.
+        const pinIdx = "INDEXED BY ix_cseg_dialogue_id";
 
         for (let page = 0; page < maxPages && items.length < limit; page += 1) {
           const cursorCond =
@@ -1626,20 +1645,30 @@ export class M4DecisionEvolutionStore {
               : order === "oldest"
                 ? "AND c.id > ?"
                 : "AND c.id < ?";
-          const sql = `SELECT c.id, c.host, c.session_id, c.loc, c.part, c.role, c.occurred_at, c.text,
-                              s.title AS session_title, s.privacy_tier
-                       FROM corpus_segment c
-                       JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
-                       WHERE c.shadowed = 0
-                         AND c.record_kind = 'dialogue'
-                         AND COALESCE(s.is_analyst, 0) = 0
-                         ${originClause}
-                         ${cursorCond}
-                       ORDER BY c.id ${orderDir}
-                       LIMIT ?`;
-          const rows: Record<string, unknown>[] = pageCursor === null
-            ? this.corpusDb.prepare(sql).all(pageSize)
-            : this.corpusDb.prepare(sql).all(pageCursor, pageSize);
+          const buildSql = (indexHint: string): string =>
+            `SELECT c.id, c.host, c.session_id, c.loc, c.part, c.role, c.occurred_at, c.text,
+                    s.title AS session_title, s.privacy_tier
+             FROM corpus_segment c ${indexHint}
+             JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
+             WHERE c.shadowed = 0
+               AND c.record_kind = 'dialogue'
+               AND COALESCE(s.is_analyst, 0) = 0
+               ${originClause}
+               ${cursorCond}
+             ORDER BY c.id ${orderDir}
+             LIMIT ?`;
+          const runPage = (indexHint: string): Record<string, unknown>[] => {
+            const sql = buildSql(indexHint);
+            return pageCursor === null
+              ? this.corpusDb.prepare(sql).all(pageSize)
+              : this.corpusDb.prepare(sql).all(pageCursor, pageSize);
+          };
+          let rows: Record<string, unknown>[];
+          try {
+            rows = runPage(pinIdx);
+          } catch {
+            rows = runPage("");
+          }
           if (rows.length === 0) break;
 
           for (const r of rows) {
@@ -1687,9 +1716,12 @@ export class M4DecisionEvolutionStore {
             .map((r) => String(r.item_key)),
         );
 
-        const memRows = this.memoryDb
+        // Phase 1 (v2.6): scan LIGHT metadata only. The previous query materialized the full `body`
+        // column of EVERY active memory (unbounded growth: ~40 ms at 595 rows, >800 ms at 10k)
+        // while only `limit` (<= 80) entries were ever used.
+        const memMetaRows = this.memoryDb
           .prepare(
-            `SELECT entry_id, scope_kind, scope_id, kind, title, body, tags_json,
+            `SELECT entry_id, scope_kind, scope_id, kind, title, tags_json,
                     source_refs_json, decay_class, status, access_count, supersedes_entry_id, updated_at
              FROM mem_entries
              WHERE status = 'active'
@@ -1697,15 +1729,34 @@ export class M4DecisionEvolutionStore {
           )
           .all();
 
+        const selectedMemRows: Array<Record<string, unknown>> = [];
         let idx = 0;
-        for (const row of memRows) {
+        for (const row of memMetaRows) {
           idx += 1;
+          const itemKey = `mem:${String(row.entry_id)}`;
+          if (claimedMemKeys.has(itemKey)) continue;
+          if (selectedMemRows.length === 0) cursorStart = idx;
+          cursorEnd = idx;
+          selectedMemRows.push(row);
+          if (selectedMemRows.length >= limit) break;
+        }
+
+        // Phase 2: fetch `body` ONLY for the selected N entries (single indexed IN lookup).
+        const bodyByEntryId = new Map<string, string>();
+        if (selectedMemRows.length > 0) {
+          const bodyIds = selectedMemRows.map((row) => String(row.entry_id));
+          const bodyPh = bodyIds.map(() => "?").join(", ");
+          for (const bodyRow of this.memoryDb
+            .prepare(`SELECT entry_id, body FROM mem_entries WHERE entry_id IN (${bodyPh})`)
+            .all(...bodyIds)) {
+            bodyByEntryId.set(String(bodyRow.entry_id), String(bodyRow.body ?? ""));
+          }
+        }
+
+        for (const row of selectedMemRows) {
           const entryId = String(row.entry_id);
           const itemKey = `mem:${entryId}`;
-          if (claimedMemKeys.has(itemKey)) continue;
-          if (items.length === 0) cursorStart = idx;
-          cursorEnd = idx;
-          const body = String(row.body ?? "");
+          const body = bodyByEntryId.get(entryId) ?? "";
           items.push({
             entryId,
             scopeKind: String(row.scope_kind),
@@ -1723,7 +1774,6 @@ export class M4DecisionEvolutionStore {
             updatedAt: String(row.updated_at ?? ""),
           });
           claimedItems.push({ itemKey, segmentId: null, docId: null });
-          if (items.length >= limit) break;
         }
       } else {
         // Stage 2: Deep Distillation over `high_value` AND `distilled_at IS NULL` triaged segments

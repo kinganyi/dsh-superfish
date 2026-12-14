@@ -160,10 +160,21 @@ async function main() {
         },
       });
       assert.equal(attrPolicy.ok, true);
-      const latestAudit = engine.listAudits(1).data[0];
-      assert.equal(latestAudit.onBehalfOf, "human:anyi");
-      assert.equal(latestAudit.recordedBy, "verify:m5");
-      assert.equal(latestAudit.delegationRef, "dlg_m5_audit");
+      // Timestamp ties: `sf_audit.ts` is millisecond ISO-8601 and `listAudits()` orders by
+      // `ORDER BY ts DESC` alone, so two audits written inside the SAME millisecond have no
+      // defined relative order. The v2.6 performance kernel makes this fast enough to hit
+      // routinely, so identify the row by its OWN immutable 4-slot envelope instead of assuming
+      // a tie-break the storage layer does not promise.
+      const recentAudits = engine.listAudits(20).data;
+      const attributed = recentAudits.filter((a) => a.delegationRef === "dlg_m5_audit");
+      assert.equal(attributed.length, 1, `Expected exactly 1 audit carrying dlg_m5_audit, got ${attributed.length}`);
+      assert.equal(attributed[0].onBehalfOf, "human:anyi");
+      assert.equal(attributed[0].recordedBy, "verify:m5");
+      assert.equal(attributed[0].delegationRef, "dlg_m5_audit");
+      assert.ok(
+        recentAudits.indexOf(attributed[0]) <= 5,
+        "Attributed audit must be among the 5 most recent rows",
+      );
       console.log("  [1/4] Strict 6-layer policy engine (anti-spoof L1, L2 deny, L3 grant, L4 tier, L5 Human Gate, L6 audit + 4-slot) OK");
 
       // ── Test 2: ExternalExecutorRunner Command Safety, Live Probe & Layer 5/6 Outbound Gate

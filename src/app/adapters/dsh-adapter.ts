@@ -30,12 +30,15 @@ import {
 } from "../../domain/corpus-v3.ts";
 import {
   DEFAULT_BATCH_SEGMENT_LIMIT,
+  createSliceBudget,
   emptyScanResult,
   existingPathsOnly,
   extractErrorCode,
+  isWithinMaxAge,
   normalizeTimestampIso,
   readNonEmptyStr,
   readNonNegInt,
+  sliceTick,
   summarizeToolArgs,
   type CorpusAdapter,
   type CorpusAdapterConfig,
@@ -306,6 +309,53 @@ function summarizeToolResultOutput(data: Record<string, unknown>, isError: boole
   const summary = readNonEmptyStr(data.summary);
   if (summary) return summary.slice(0, 100);
   return null;
+}
+
+/**
+ * v2.6: parses a session metadata timestamp (`updatedAt` / `createdAt`) into epoch ms without the
+ * `nowIso()` fallback of `normalizeTimestampIso` (a fallback of "now" would defeat every age check).
+ * Returns `NaN` when the value is absent or unparseable.
+ */
+function toEpochMsOrNaN(raw: unknown): number {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+    return raw < 1e11 ? raw * 1000 : raw;
+  }
+  if (typeof raw === "bigint" && raw > 0n) {
+    const num = Number(raw);
+    return Number.isFinite(num) ? (num < 1e11 ? num * 1000 : num) : Number.NaN;
+  }
+  if (raw instanceof Date) {
+    const t = raw.getTime();
+    return Number.isFinite(t) ? t : Number.NaN;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return Number.NaN;
+    if (/^\d+$/.test(trimmed)) {
+      const num = Number(trimmed);
+      if (Number.isFinite(num) && num > 0) return num < 1e11 ? num * 1000 : num;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? parsed : Number.NaN;
+  }
+  return Number.NaN;
+}
+
+/**
+ * v2.6 deterministic synthetic revision token for DSH sessions whose `sessionPersistence.list()`
+ * entry carries no `revision` (the 986 production rows that were stuck at `revision_token = ''`).
+ * Being deterministic, the second backfill round hits the plain O(1) token-equality skip instead of
+ * re-decompressing the whole `.jsonl.zstd` history.
+ *
+ * Returns `""` when neither a persisted event count nor a timestamp is available: a constant token
+ * would become a permanent false "unchanged" and silently stop ingesting that session.
+ */
+function buildSyntheticRevisionToken(
+  persistedCount: number | null,
+  updatedAtIso: string,
+): string {
+  if (persistedCount === null && !updatedAtIso) return "";
+  return `cnt:${persistedCount === null ? "" : String(persistedCount)}:u:${updatedAtIso}`;
 }
 
 // ── 1. Pure Real-Time Event Extractor ────────────────────────────────────────
@@ -919,11 +969,18 @@ export class DshBackfillAdapter implements CorpusAdapter {
       currentFile: null,
     });
 
+    // v2.6 cooperative slice: yields every 16 sessions or 8 ms so ~1,000 unchanged sessions can
+    // never occupy the event loop (the sibling file adapters yield on the same budget).
+    const sessionSlice = createSliceBudget();
+    const eventSlice = createSliceBudget();
+
     for (let idx = 0; idx < listed.length; idx += 1) {
       if (ctx.signal.aborted) {
         aborted = true;
         break;
       }
+      await sliceTick(sessionSlice);
+
       const entry = listed[idx]!;
       const sessionId = readNonEmptyStr(entry.id);
       if (!sessionId) {
@@ -943,13 +1000,33 @@ export class DshBackfillAdapter implements CorpusAdapter {
         continue;
       }
 
-      const revisionToken =
+      const rawRevision =
         entry.revision != null && String(entry.revision).trim().length > 0
           ? String(entry.revision).trim()
           : "";
+      const entryRecord = entry as unknown as Record<string, unknown>;
+      const persistedCount =
+        readNonNegInt(entry.persistedEventCount)
+        ?? readNonNegInt(header?.persistedEventCount)
+        ?? readNonNegInt(header?.eventCount);
+      const sessionUpdatedAtMs = toEpochMsOrNaN(
+        header?.updatedAt
+        ?? header?.createdAt
+        ?? entryRecord.updatedAt
+        ?? entryRecord.createdAt
+        ?? null,
+      );
+      const sessionUpdatedAtIso = Number.isFinite(sessionUpdatedAtMs)
+        ? new Date(sessionUpdatedAtMs).toISOString()
+        : "";
+
+      // v2.6: fall back to a deterministic synthesized token when the host supplies no `revision`,
+      // so the plain O(1) token-equality skip below also covers the 986 legacy empty-token rows.
+      const revisionToken = rawRevision
+        || buildSyntheticRevisionToken(persistedCount, sessionUpdatedAtIso);
       const watermark = ctx.getWatermark("dsh", sessionId);
 
-      // O(1) revision skip when session has not changed
+      // (1) O(1) revision skip when session has not changed
       if (watermark && revisionToken && watermark.revisionToken === revisionToken) {
         filesSkipped += 1;
         ctx.onProgress?.({
@@ -961,13 +1038,51 @@ export class DshBackfillAdapter implements CorpusAdapter {
         continue;
       }
 
+      // (2) v2.6 O(1) event-count watermark skip for revisions the host never supplies: the host's
+      // persisted event count is authoritative, so `persistedCount <= eventsSeen` means "nothing new"
+      // even when `revision_token` is empty in the DB (no `.jsonl.zstd` decompression at all).
+      if (
+        watermark
+        && !rawRevision
+        && persistedCount !== null
+        && persistedCount <= watermark.eventsSeen
+      ) {
+        filesSkipped += 1;
+        ctx.onProgress?.({
+          adapterId: this.id,
+          totalFiles: listed.length,
+          processedFiles: idx + 1,
+          currentFile: sessionId,
+        });
+        continue;
+      }
+
+      // (3) v2.6 `maxAgeDays` window: an out-of-window session with no evidence of growth must never
+      // be opened. This is the definitive fix for the "re-decompress 2.01 GB of DSH history on every
+      // round" loop.
+      if (
+        Number.isFinite(sessionUpdatedAtMs)
+        && !isWithinMaxAge(sessionUpdatedAtMs, ctx.config.maxAgeDays)
+      ) {
+        const noEvidenceOfGrowth = persistedCount === null
+          ? watermark === null
+          : watermark === null || persistedCount <= watermark.eventsSeen;
+        if (noEvidenceOfGrowth) {
+          filesSkipped += 1;
+          ctx.onProgress?.({
+            adapterId: this.id,
+            totalFiles: listed.length,
+            processedFiles: idx + 1,
+            currentFile: sessionId,
+          });
+          continue;
+        }
+      }
+
       const inheritedCount = readNonNegInt(header?.inheritedEventCount) ?? 0;
       const lastSeqSeen = watermark?.lastSeqSeen ?? null;
       const startSeq = Math.max(inheritedCount, lastSeqSeen !== null ? lastSeqSeen + 1 : 0);
-      const fallbackPersistedCount =
-        readNonNegInt(entry.persistedEventCount)
-        ?? readNonNegInt(header?.persistedEventCount)
-        ?? readNonNegInt(header?.eventCount);
+      const fallbackPersistedCount = persistedCount;
 
       let readRes: {
         readonly events: readonly DshEventLike[];
@@ -1072,6 +1187,7 @@ export class DshBackfillAdapter implements CorpusAdapter {
           aborted = true;
           break;
         }
+        await sliceTick(eventSlice);
         const evSeq = readNonNegInt(ev.seq);
         if (evSeq !== null && (maxSeqProcessed === null || evSeq > maxSeqProcessed)) {
           maxSeqProcessed = evSeq;

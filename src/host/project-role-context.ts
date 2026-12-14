@@ -7,6 +7,10 @@
  *  - `required: false`, `interpolate: false` (prevents `{{...}}` in steering messages or goal docs from crashing turns).
  *  - KV-Cache stability iron rule: ZERO dynamic timestamps (`nowIso()` / `Date.now()`) or random IDs in output;
  *    identical state produces byte-for-byte identical text; non-project sessions receive `""` (zero noise).
+ *  - v2.6 hot-path cache: `renderRoleContext()` used to run ~18 SQL statements + NTFS reads on EVERY
+ *    AI turn (and called `listProjectMemberships()` twice). It is now memoized in a bounded
+ *    (64-entry) LRU keyed by `(controlGen, hostSessionId)`: a hit costs <0.05 ms, and any role / goal /
+ *    steering write bumps `controlGen`, so the cache can never serve a stale role context.
  */
 import { extractHostSessionId } from "../app/host-session-identity.ts";
 import type { EngineForRuntime } from "../domain/engine.ts";
@@ -29,6 +33,8 @@ export const PROJECT_ROLE_CONTEXT_ORDER = 530;
 const MAX_GOAL_SUMMARY_CHARS = 400;
 const MAX_MESSAGE_SNIPPET_CHARS = 140;
 const MAX_RECENT_STEERING_MESSAGES = 5;
+/** v2.6: bounded LRU so the per-turn memo can never grow without limit. */
+const ROLE_CONTEXT_CACHE_MAX_ENTRIES = 64;
 
 export interface ProjectRoleContextLoggerLike {
   warn?(...args: unknown[]): void;
@@ -43,8 +49,50 @@ export interface InstallProjectRoleContextOptions {
     | "listProjectMemberships"
     | "getProjectDetail"
     | "listRoomMessages"
+    | "getStorageGenerations"
   >;
   readonly logger?: ProjectRoleContextLoggerLike | null;
+}
+
+/**
+ * Bounded FIFO/LRU memo of rendered role contexts, keyed by `(controlGen, hostSessionId)`.
+ * `controlGen` is bumped by every control-database mutation (role assignment, goal doc, steering
+ * message, roster change), so invalidation is exact — no TTL guessing, no dirty reads.
+ */
+class RoleContextCache {
+  private readonly entries = new Map<string, string>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries: number = ROLE_CONTEXT_CACHE_MAX_ENTRIES) {
+    this.maxEntries = maxEntries >= 1 ? Math.trunc(maxEntries) : ROLE_CONTEXT_CACHE_MAX_ENTRIES;
+  }
+
+  get(key: string): string | undefined {
+    const hit = this.entries.get(key);
+    if (hit === undefined) return undefined;
+    // Refresh recency: delete + set moves the entry to the tail of the insertion order.
+    this.entries.delete(key);
+    this.entries.set(key, hit);
+    return hit;
+  }
+
+  set(key: string, value: string): void {
+    if (this.entries.has(key)) this.entries.delete(key);
+    this.entries.set(key, value);
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
 }
 
 function roleLabelZh(role: ProjectMemberRole): string {
@@ -119,8 +167,9 @@ function renderRoleContext(
     return "";
   }
   const detail = detailRes.data;
-  const rosterRes = engine.listProjectMemberships(detail.project.projectId);
-  const roster = rosterRes.ok ? rosterRes.data : (detail.memberships ?? []);
+  // v2.6: `getProjectDetail()` already returns the active roster (`memberships`), so the previous
+  // second `listProjectMemberships()` round-trip (~2 extra SQL statements, every AI turn) is gone.
+  const roster = detail.memberships ?? [];
 
   const lines: string[] = [
     "【SuperFish 项目岗位上下文】",
@@ -177,6 +226,8 @@ export function installProjectRoleContext(
       return () => {};
     }
 
+    const cache = new RoleContextCache();
+
     const off = systemPrompt.context({
       name: PROJECT_ROLE_CONTEXT_NAME,
       order: PROJECT_ROLE_CONTEXT_ORDER,
@@ -186,7 +237,25 @@ export function installProjectRoleContext(
         try {
           const hostSessionId = extractHostSessionId(context);
           if (!hostSessionId) return "";
-          return renderRoleContext(options.engine, hostSessionId);
+          // v2.6: memo keyed by `(controlGen, hostSessionId)`. `controlGen` advances on every
+          // control-DB write (role assignment / goal doc / steering message / roster change), so a
+          // hit is always byte-identical to a fresh render and a write is visible on the next turn.
+          let cacheKey: string | null = null;
+          try {
+            const generations = options.engine.getStorageGenerations();
+            if (generations && typeof generations.controlGen === "number") {
+              cacheKey = `${String(generations.controlGen)}\u0000${hostSessionId}`;
+            }
+          } catch {
+            cacheKey = null;
+          }
+          if (cacheKey !== null) {
+            const hit = cache.get(cacheKey);
+            if (hit !== undefined) return hit;
+          }
+          const rendered = renderRoleContext(options.engine, hostSessionId);
+          if (cacheKey !== null) cache.set(cacheKey, rendered);
+          return rendered;
         } catch (err) {
           warn(
             `project-role context threw unexpected error: ${err instanceof Error ? err.message : String(err)}`,

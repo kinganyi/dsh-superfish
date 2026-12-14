@@ -67,6 +67,7 @@ import type {
   AuditRowView,
   BackupCorpusVolumeSummary,
   BackupManifestView,
+  DeciderDeleteResult,
   DeciderView,
   ExecutorCapabilityTier,
   ExecutorCwdPolicy,
@@ -137,6 +138,18 @@ import type {
   StorageReconcileReport,
   VaultMissingDocView,
 } from "./storage-location.ts";
+
+/**
+ * Monotonic write generations of the three physical databases (v2.6 engine read cache).
+ * `controlGen` / `memoryGen` are bumped by the storage-layer mutation-tracking proxy on every
+ * successful mutating statement; `corpusGen` combines the explicit cross-thread write push with a
+ * `PRAGMA data_version` fallback probe.
+ */
+export interface StorageGenerations {
+  readonly controlGen: number;
+  readonly memoryGen: number;
+  readonly corpusGen: number;
+}
 
 export interface AppendEventParams {
   readonly type: string;
@@ -388,7 +401,22 @@ export interface StoragePort {
     readonly memory: DbMigrationHealth;
     readonly corpus: DbMigrationHealth;
   };
+  /** Recomputes & re-memoizes migration health (relocation / explicit refresh only). */
+  refreshMigrationHealth(): {
+    readonly control: DbMigrationHealth;
+    readonly memory: DbMigrationHealth;
+    readonly corpus: DbMigrationHealth;
+  };
+  /** Single-row primary-key read of `sf_meta.schema_edition` (~0.02 ms, no COUNT(*) scan). */
+  getSchemaEdition(): string;
   getOverviewCounts(): OverviewSummary;
+  // ── v2.6 strongly-consistent generation counters (engine read cache) ──
+  getGenerations(): StorageGenerations;
+  bumpCorpusGen(writeSeq?: number): void;
+  /** Analyst session id/uid set (control ∪ corpus), memoized per `(controlGen, corpusGen)`. */
+  getAnalystSessionKeySet(): ReadonlySet<string>;
+  /** Tombstone key set with `host\0session_id` keys, memoized per `corpusGen`. */
+  getTombstoneKeySet(): ReadonlySet<string>;
   getMemoryHashVectors(): { readonly contentVector?: string; readonly bodyVector?: string };
   iterateAllEvents(): Iterable<StoredEventRow>;
   hasEtlReceipt(): boolean;
@@ -1006,6 +1034,11 @@ export interface StoragePort {
     readonly targetRef: string;
     readonly enabled?: boolean;
   }): DeciderView;
+  /**
+   * FK-safe decider deletion: refuses while a `running` AI task references it
+   * (`DECIDER_IN_USE`), else detaches non-running tasks and deletes the row.
+   */
+  deleteDecider(deciderId: string): DeciderDeleteResult;
 
   runOnlineBackup(options?: RunOnlineBackupPortOptions): Promise<TieredBackupManifestPortView>;
   listBackups(): readonly TieredBackupManifestPortView[];
@@ -1094,7 +1127,7 @@ export interface StoragePort {
   getActiveStorageRelocationJob(): RelocationJobView | null;
   listStorageRelocationJobs(limit?: number): readonly RelocationJobView[];
   waitForStorageRelocation(jobId?: string): Promise<RelocationJobView | null>;
-  reconcileManagedStorage(): StorageReconcileReport;
+  reconcileManagedStorage(options?: { readonly force?: boolean }): StorageReconcileReport;
   listMissingVaultDocs(): readonly VaultMissingDocView[];
   restoreMissingVaultDoc(docId: string, actorId: string): RestoreMissingVaultDocPortResult;
   confirmDeleteMissingVaultDoc(

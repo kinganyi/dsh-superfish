@@ -19,10 +19,16 @@ export async function tryHandleSettingsExecutorsRoutes(rctx: RouteContext): Prom
     const llmSvc = deps.llm ?? safeService<DshLlmRuntimeLike>(deps.ctx, "llm");
     const defaultModelSvc =
       deps.agentDefaultModel ?? safeService<DshAgentDefaultModelLike>(deps.ctx, "agentDefaultModel");
-    const catalog = await listNormalizedLlmCatalog({
-      llm: llmSvc,
-      agentDefaultModel: defaultModelSvc,
-    });
+    // v2.6: `?refresh=1` (settings "刷新模型" button) bypasses the SWR cache and re-probes now,
+    // still capped by the 3 s per-provider timeout.
+    const forceRefresh = rctx.sp.get("refresh") === "1";
+    const catalog = await listNormalizedLlmCatalog(
+      {
+        llm: llmSvc,
+        agentDefaultModel: defaultModelSvc,
+      },
+      forceRefresh ? { forceRefresh: true } : undefined,
+    );
     rctx.sendJson(200, true, catalog, null);
     return true;
   }
@@ -134,6 +140,28 @@ export async function tryHandleSettingsExecutorsRoutes(rctx: RouteContext): Prom
         rctx.panelAttribution(isOwner, actor),
       ),
       201,
+    );
+    return true;
+  }
+
+  // v2.6: `DELETE /settings/deciders/:deciderId` — FK-safe decider removal.
+  //   200 (deleted, historical AI tasks detached) / 404 (DECIDER_NOT_FOUND) / 409 (DECIDER_IN_USE:
+  //   a `running` task still references it, so detaching the FK would violate `sf_ai_tasks`' CHECK).
+  if (
+    method === "DELETE"
+    && seg.length === 3
+    && seg[0] === "settings"
+    && seg[1] === "deciders"
+    && SAFE_ID_RE.test(seg[2]!)
+  ) {
+    if (!rctx.requireOwner()) return true;
+    // A DELETE may legitimately carry no body at all: `readJsonBody` resolves to `{}` for that case,
+    // so this stays a single tolerant read and only a genuinely malformed body is rejected (400).
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const actor = rctx.actorFromBody(parsedBody.body, isOwner);
+    await rctx.respondDomain(
+      deps.engine.deleteDecider(seg[2]!, actor, rctx.panelAttribution(isOwner, actor)),
     );
     return true;
   }

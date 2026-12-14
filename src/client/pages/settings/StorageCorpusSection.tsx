@@ -23,29 +23,33 @@ import { StorageRelocationCard } from "./corpus-storage/StorageRelocationCard.ts
 import { StorageTieringCard } from "./corpus-storage/StorageTieringCard.tsx";
 
 export interface StorageCorpusSectionProps {
+  /** Keep-Alive gate: a hidden settings group must not keep polling relocation jobs. */
+  readonly isActive?: boolean;
   readonly onOverviewChanged?: () => void;
   readonly onError: (err: { readonly code: string; readonly message: string } | null) => void;
   readonly onNotice: (msg: string | null) => void;
 }
 
 export function StorageCorpusSection(props: StorageCorpusSectionProps): ReactNode {
-  const { onOverviewChanged, onError, onNotice } = props;
+  const { isActive = true, onOverviewChanged, onError, onNotice } = props;
 
   const [storageInfo, setStorageInfo] = useState<StorageLocationsOverviewDto | null>(null);
   const [corpusInfo, setCorpusInfo] = useState<CorpusStorageOverviewDto | null>(null);
   const [reconcileInfo, setReconcileInfo] = useState<StorageReconcileOverviewDto | null>(null);
   const [tokens, setTokens] = useState<readonly CorpusIngestTokenDto[]>([]);
   const [accessLogs, setAccessLogs] = useState<readonly CorpusAccessLogDto[]>([]);
+  const [accessLogsLoading, setAccessLogsLoading] = useState(false);
   const [storageLoading, setStorageLoading] = useState(false);
   const [activeRelocationJob, setActiveRelocationJob] = useState<RelocationJobDto | null>(null);
 
   const loadStorageAndCorpus = useCallback(async () => {
     setStorageLoading(true);
-    const [locRes, corpRes, tokRes, logRes] = await Promise.all([
+    // `/corpus/access-logs` is deliberately NOT here: it lives behind the folded
+    // 「展开查看留痕」 button and used to block this whole group on first paint.
+    const [locRes, corpRes, tokRes] = await Promise.all([
       superfishApi.getStorageLocations(),
       superfishApi.getCorpusOverview(),
       superfishApi.listCorpusTokens(),
-      superfishApi.listCorpusAccessLogs(60),
     ]);
     if (locRes.ok) {
       setStorageInfo(locRes.data);
@@ -57,11 +61,22 @@ export function StorageCorpusSection(props: StorageCorpusSectionProps): ReactNod
       setCorpusInfo(corpRes.data);
     }
     if (tokRes.ok) setTokens(tokRes.data);
-    if (logRes.ok) setAccessLogs(logRes.data);
     if (!locRes.ok && !corpRes.ok) {
       onError({ code: locRes.code, message: `存储与语料信息读取失败：${locRes.message}` });
     }
     setStorageLoading(false);
+  }, [onError]);
+
+  /** On-demand load for the privacy audit trail (folded by default). */
+  const loadAccessLogs = useCallback(async (): Promise<void> => {
+    setAccessLogsLoading(true);
+    const res = await superfishApi.listCorpusAccessLogs(60);
+    setAccessLogsLoading(false);
+    if (!res.ok) {
+      onError({ code: res.code, message: `供数留痕读取失败：${res.message}` });
+      return;
+    }
+    setAccessLogs(res.data);
   }, [onError]);
 
   useEffect(() => {
@@ -90,7 +105,7 @@ export function StorageCorpusSection(props: StorageCorpusSectionProps): ReactNod
         onOverviewChanged?.();
       }
     },
-    { enabled: Boolean(activeRelocId), intervalMs: 1000, pauseWhenHidden: false },
+    { enabled: isActive && Boolean(activeRelocId), intervalMs: 1000, pauseWhenHidden: false },
   );
 
   return (
@@ -127,6 +142,8 @@ export function StorageCorpusSection(props: StorageCorpusSectionProps): ReactNod
       <CorpusTokensAuditCard
         tokens={tokens}
         accessLogs={accessLogs}
+        accessLogsLoading={accessLogsLoading}
+        onLoadAccessLogs={loadAccessLogs}
         onRefreshStorage={loadStorageAndCorpus}
         onError={onError}
         onNotice={onNotice}

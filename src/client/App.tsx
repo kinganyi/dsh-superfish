@@ -22,6 +22,7 @@ import {
   ErrorBanner,
   StatusDot,
 } from "./components/Primitives.tsx";
+import { peekSuperfishCache, uiMemory } from "./cache.ts";
 import { isImeComposing } from "./utils/keyboard.ts";
 import {
   detectDshDarkMode,
@@ -34,9 +35,15 @@ import { ProjectsPage } from "./pages/ProjectsPage.tsx";
 import { BotsFunctionsPage } from "./pages/BotsFunctionsPage.tsx";
 import { MemoryVaultPage } from "./pages/MemoryVaultPage.tsx";
 import { EvolutionPage } from "./pages/EvolutionPage.tsx";
-import { SettingsPage } from "./pages/SettingsPage.tsx";
+import { SettingsPage, type SettingsGroupId } from "./pages/SettingsPage.tsx";
 import { CommandPalette } from "./components/CommandPalette.tsx";
 import { ProvenanceDrawer } from "./components/ProvenanceDrawer.tsx";
+
+/** Canonical request paths — the SWR cache is keyed by the exact path string. */
+const HEALTH_PATH = "/health";
+const OVERVIEW_PATH = "/overview";
+const QUICK_DOCTOR_PATH = "/doctor?verifyChain=0&fast=1";
+const SETTINGS_OVERVIEW_PATH = "/settings/overview";
 
 export const CONSOLE_TABS = [
   { id: "projects", label: "项目" },
@@ -53,14 +60,35 @@ export { SuperfishBrandMark };
 export function SuperfishMainPanel(props: {
   readonly openSession?: (sessionId: string) => void;
 } = {}): ReactNode {
-  const [activeTab, setActiveTab] = useState<ConsoleTabId>("projects");
-  const [themeMode, setThemeMode] = useState<ThemeMode>("auto");
+  // Restore the last visited tab from the module-level UI memory so returning
+  // from a DSH conversation lands exactly where the human left off.
+  const [activeTab, setActiveTab] = useState<ConsoleTabId>(() => uiMemory.lastActiveTab);
+  // Keep-Alive bookkeeping: once a tab has been visited it stays mounted and is
+  // only toggled with `display`, so switching tabs is a 0ms repaint.
+  const [visitedTabs, setVisitedTabs] = useState<ReadonlySet<ConsoleTabId>>(
+    () => new Set<ConsoleTabId>([uiMemory.lastActiveTab]),
+  );
+  const [requestedSettingsGroup, setRequestedSettingsGroup] = useState<SettingsGroupId | null>(null);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
+    const persisted = peekSuperfishCache<SettingsOverviewDto>(SETTINGS_OVERVIEW_PATH)?.data.prefs
+      ?.themeMode;
+    return persisted === "auto" || persisted === "light" || persisted === "dark" ? persisted : "auto";
+  });
   const [hostDark, setHostDark] = useState<boolean>(() => detectDshDarkMode());
 
-  const [health, setHealth] = useState<HealthDto | null>(null);
-  const [overview, setOverview] = useState<OverviewDto | null>(null);
-  const [doctor, setDoctor] = useState<DoctorDto | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
+  // First frame hydrates synchronously from the module cache (0ms, zero flash).
+  const [health, setHealth] = useState<HealthDto | null>(
+    () => peekSuperfishCache<HealthDto>(HEALTH_PATH)?.data ?? null,
+  );
+  const [overview, setOverview] = useState<OverviewDto | null>(
+    () => peekSuperfishCache<OverviewDto>(OVERVIEW_PATH)?.data ?? null,
+  );
+  const [doctor, setDoctor] = useState<DoctorDto | null>(
+    () => peekSuperfishCache<DoctorDto>(QUICK_DOCTOR_PATH)?.data ?? null,
+  );
+  const [loading, setLoading] = useState<boolean>(
+    () => peekSuperfishCache<HealthDto>(HEALTH_PATH) === undefined,
+  );
   const [verifyingChain, setVerifyingChain] = useState<boolean>(false);
   const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
   const [partialWarnings, setPartialWarnings] = useState<
@@ -69,10 +97,15 @@ export function SuperfishMainPanel(props: {
   const [doctorError, setDoctorError] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const [provenanceTarget, setProvenanceTarget] = useState<{ readonly kind: string; readonly id: string } | null>(null);
-  const themeHydratedRef = useRef<boolean>(false);
+  const themeHydratedRef = useRef<boolean>(
+    peekSuperfishCache<SettingsOverviewDto>(SETTINGS_OVERVIEW_PATH) !== undefined,
+  );
   const refreshSeqRef = useRef<number>(0);
   const doctorSeqRef = useRef<number>(0);
   const mountedRef = useRef<boolean>(true);
+  const hydratedAtMountRef = useRef<boolean>(
+    peekSuperfishCache<HealthDto>(HEALTH_PATH) !== undefined,
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -148,22 +181,35 @@ export function SuperfishMainPanel(props: {
     };
   }, []);
 
-  const refreshCore = useCallback(async () => {
+  /**
+   * Silent refresh of `/overview` only.
+   * Child pages call this after a write: counts update, but the top bar never
+   * grays out and `/health` + `/doctor` are not re-run.
+   */
+  const refreshOverviewOnly = useCallback(async (): Promise<void> => {
+    const res = await fetchSuperfish<OverviewDto>(OVERVIEW_PATH);
+    if (!mountedRef.current) return;
+    if (!res.ok) return; // the write that triggered this already reported its own result
+    setOverview(res.data);
+    setPartialWarnings((prev) => prev.filter((w) => !w.text.startsWith("总览计数读取失败：")));
+  }, []);
+
+  const refreshCore = useCallback(async (silent = false) => {
     const seq = ++refreshSeqRef.current;
     const docSeq = ++doctorSeqRef.current;
-    setLoading(true);
+    if (!silent) setLoading(true);
     setError(null);
     setPartialWarnings([]);
     setDoctorError(null);
 
     // Fire lightweight quick-doctor independently so slow diagnostics never block first paint.
-    const doctorPromise = fetchSuperfish<DoctorDto>("/doctor?verifyChain=0&fast=1");
+    const doctorPromise = fetchSuperfish<DoctorDto>(QUICK_DOCTOR_PATH);
 
     const [hRes, oRes, sRes] = await Promise.all([
-      fetchSuperfish<HealthDto>("/health"),
-      fetchSuperfish<OverviewDto>("/overview"),
+      fetchSuperfish<HealthDto>(HEALTH_PATH),
+      fetchSuperfish<OverviewDto>(OVERVIEW_PATH),
       !themeHydratedRef.current
-        ? fetchSuperfish<SettingsOverviewDto>("/settings/overview")
+        ? fetchSuperfish<SettingsOverviewDto>(SETTINGS_OVERVIEW_PATH)
         : Promise.resolve(null),
     ]);
 
@@ -233,8 +279,26 @@ export function SuperfishMainPanel(props: {
     }
   }, []);
 
+  const activateTab = useCallback((id: ConsoleTabId): void => {
+    uiMemory.lastActiveTab = id;
+    setActiveTab(id);
+    setVisitedTabs((prev) => (prev.has(id) ? prev : new Set<ConsoleTabId>([...prev, id])));
+  }, []);
+
+  /** One-click jump from the knowledge base into 「设置 → 存储与语料」. */
+  const navigateToSettingsGroup = useCallback(
+    (group: SettingsGroupId): void => {
+      uiMemory.lastSettingsGroup = group;
+      setRequestedSettingsGroup(group);
+      activateTab("settings");
+    },
+    [activateTab],
+  );
+
   useEffect(() => {
-    void refreshCore();
+    // A cache-hydrated first paint revalidates silently instead of showing the
+    // busy state, which is what removes the flash when returning from a chat.
+    void refreshCore(hydratedAtMountRef.current);
   }, [refreshCore]);
 
   const palette = resolvePalette(themeMode, hostDark);
@@ -266,7 +330,7 @@ export function SuperfishMainPanel(props: {
                 role="tab"
                 aria-selected={selected}
                 className="sf-tab"
-                onClick={() => setActiveTab(tab.id)}
+                onClick={() => activateTab(tab.id)}
               >
                 <span>{tab.label}</span>
                 {tab.id === "evolution" && readyCount > 0 && (
@@ -290,7 +354,7 @@ export function SuperfishMainPanel(props: {
           <button
             type="button"
             className="sf-btn"
-            onClick={() => setActiveTab("settings")}
+            onClick={() => activateTab("settings")}
             title="查看三库健康与系统诊断"
           >
             <StatusDot tone={health === null ? "neutral" : allDbOk ? "ok" : "danger"} />
@@ -341,47 +405,68 @@ export function SuperfishMainPanel(props: {
             </div>
           )}
 
-          {activeTab === "projects" && (
-            <ProjectsPage
-              openSession={props.openSession}
-              onOverviewChanged={() => void refreshCore()}
-            />
+          {/* Keep-Alive: a visited tab stays mounted and is toggled by `display`,
+              so re-entry is instant (state, scroll, selected rows and drafts all
+              survive) while `isActive` gates polling and hidden requests. */}
+          {visitedTabs.has("projects") && (
+            <div style={{ display: activeTab === "projects" ? "block" : "none" }}>
+              <ProjectsPage
+                isActive={activeTab === "projects"}
+                openSession={props.openSession}
+                onOverviewChanged={() => void refreshOverviewOnly()}
+              />
+            </div>
           )}
 
-          {activeTab === "bots" && (
-            <BotsFunctionsPage
-              onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
-              onOverviewChanged={() => void refreshCore()}
-            />
+          {visitedTabs.has("bots") && (
+            <div style={{ display: activeTab === "bots" ? "block" : "none" }}>
+              <BotsFunctionsPage
+                isActive={activeTab === "bots"}
+                onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
+                onOverviewChanged={() => void refreshOverviewOnly()}
+              />
+            </div>
           )}
 
-          {activeTab === "memory" && (
-            <MemoryVaultPage
-              onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
-              onOpenSearch={openSearchPalette}
-              onOverviewChanged={() => void refreshCore()}
-            />
+          {visitedTabs.has("memory") && (
+            <div style={{ display: activeTab === "memory" ? "block" : "none" }}>
+              <MemoryVaultPage
+                isActive={activeTab === "memory"}
+                onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
+                onOpenSearch={openSearchPalette}
+                onGoToStorageSettings={() => navigateToSettingsGroup("storage")}
+                onOverviewChanged={() => void refreshOverviewOnly()}
+              />
+            </div>
           )}
 
-          {activeTab === "evolution" && (
-            <EvolutionPage
-              hasOpenOverlay={hasOpenOverlay}
-              onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
-              onOverviewChanged={() => void refreshCore()}
-            />
+          {visitedTabs.has("evolution") && (
+            <div style={{ display: activeTab === "evolution" ? "block" : "none" }}>
+              <EvolutionPage
+                isActive={activeTab === "evolution"}
+                hasOpenOverlay={hasOpenOverlay}
+                onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
+                onOverviewChanged={() => void refreshOverviewOnly()}
+              />
+            </div>
           )}
 
-          {activeTab === "settings" && (
-            <SettingsPage
-              health={health}
-              doctor={doctor}
-              doctorError={doctorError}
-              themeMode={themeMode}
-              onThemeModeChange={setThemeMode}
-              verifyingChain={verifyingChain}
-              onVerifyChain={() => void runFullChainVerify()}
-              onOverviewChanged={() => void refreshCore()}
-            />
+          {visitedTabs.has("settings") && (
+            <div style={{ display: activeTab === "settings" ? "block" : "none" }}>
+              <SettingsPage
+                isActive={activeTab === "settings"}
+                requestedGroup={requestedSettingsGroup}
+                onRequestedGroupHandled={() => setRequestedSettingsGroup(null)}
+                health={health}
+                doctor={doctor}
+                doctorError={doctorError}
+                themeMode={themeMode}
+                onThemeModeChange={setThemeMode}
+                verifyingChain={verifyingChain}
+                onVerifyChain={() => void runFullChainVerify()}
+                onOverviewChanged={() => void refreshOverviewOnly()}
+              />
+            </div>
           )}
         </div>
       </main>
