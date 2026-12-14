@@ -114,7 +114,8 @@ await test("T1. control v9: host_archived/host_blank NOT NULL DEFAULT 0 + visibl
   const dir = makeTempDir("t1-migrate");
   try {
     let st = SqliteStorage.open({ dataDir: dir });
-    eq(st.getMigrationHealth().control.version, 9, "fresh control DB must reach exactly v9 (0009_v28_session_visibility)");
+    // v2.9 adds `0010_v29_room_message_attachments.sql` on top of v9, so the ceiling is now 10.
+    eq(st.getMigrationHealth().control.version, 10, "fresh control DB must reach exactly v10 (0009_v28_session_visibility + 0010_v29_room_message_attachments)");
 
     const readCols = (storage) => {
       const cols = storage.controlDb.prepare("PRAGMA table_info(sf_sessions)").all();
@@ -156,7 +157,7 @@ await test("T1. control v9: host_archived/host_blank NOT NULL DEFAULT 0 + visibl
 
     st = SqliteStorage.open({ dataDir: dir });
     try {
-      eq(st.getMigrationHealth().control.version, 9, "an existing v8 control DB must be upgraded to v9");
+      eq(st.getMigrationHealth().control.version, 10, "an existing v8 control DB must replay v9 and end at v10 (v10 was already recorded)");
       cols = readCols(st);
       expect(cols.has("host_archived") && cols.has("host_blank"), "upgrade must re-add both visibility columns");
       eq(st.listSessions().length, 1, "existing rows must survive the v8 -> v9 upgrade and stay visible");

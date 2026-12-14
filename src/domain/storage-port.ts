@@ -45,6 +45,7 @@ import type {
   QuestionItemSpec,
   QuestionTicketStatus,
   QuestionTicketView,
+  RoomMessageAttachment,
   RoomMessageDeliveryStatus,
   RoomMessageView,
   RoomView,
@@ -209,6 +210,8 @@ export interface PostRoomMessageInput {
   readonly kind?: "broadcast" | "handoff" | "status" | "decision";
   readonly body: string;
   readonly refs?: readonly string[];
+  /** Optional image attachments; persisted as JSON in `sf_room_messages.attachments_json`. */
+  readonly attachments?: readonly RoomMessageAttachment[];
   readonly threadId?: string | null;
   readonly hopCount?: number;
   readonly mentions?: readonly string[];

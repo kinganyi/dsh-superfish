@@ -1,6 +1,10 @@
 /**
  * Sessions, Presence & Persistent Broadcast Rooms HTTP Routes (`src/host/routes/sessions-rooms-routes.ts`).
  */
+import {
+  ROOM_MESSAGE_ATTACHMENT_MAX_BODY_BYTES,
+  validateRoomMessageAttachments,
+} from "../room-attachment-validation.ts";
 import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
 
 export async function tryHandleSessionsRoomsRoutes(rctx: RouteContext): Promise<boolean> {
@@ -100,9 +104,16 @@ export async function tryHandleSessionsRoomsRoutes(rctx: RouteContext): Promise<
 
   if (method === "POST" && seg.length === 3 && seg[0] === "rooms" && seg[2] === "messages" && SAFE_ID_RE.test(seg[1]!)) {
     if (!rctx.requireOwner()) return true;
-    const parsedBody = await rctx.readJsonBodyOrReply();
+    // Image data URLs may be up to 2,000,000 chars each (×4) — opt into the larger attachment cap.
+    const parsedBody = await rctx.readJsonBodyOrReply(ROOM_MESSAGE_ATTACHMENT_MAX_BODY_BYTES);
     if (!parsedBody) return true;
     const b = parsedBody.body;
+    const attachmentCheck = validateRoomMessageAttachments(b.attachments);
+    if (!attachmentCheck.ok) {
+      rctx.sendJson(400, false, null, { code: "ATTACHMENT_REJECTED", message: attachmentCheck.message });
+      return true;
+    }
+    const attachments = attachmentCheck.attachments;
     const kindVal = String(b.kind ?? "broadcast");
     const validKind = (["broadcast", "handoff", "status", "decision"].includes(kindVal)
       ? kindVal
@@ -112,6 +123,9 @@ export async function tryHandleSessionsRoomsRoutes(rctx: RouteContext): Promise<
       : undefined;
     const threadId =
       typeof b.threadId === "string" && b.threadId.trim().length > 0 ? b.threadId.trim() : null;
+    const rawBody = String(b.body ?? "");
+    // `sf_room_messages.body` is non-empty (CHECK); an image-only message gets a placeholder.
+    const bodyText = rawBody.trim().length > 0 ? rawBody : attachments.length > 0 ? "（图片）" : "";
     const hopCount =
       typeof b.hopCount === "number" && Number.isFinite(b.hopCount) && b.hopCount >= 0
         ? Math.min(16, Math.floor(b.hopCount))
@@ -132,8 +146,9 @@ export async function tryHandleSessionsRoomsRoutes(rctx: RouteContext): Promise<
         botId,
         actor: rctx.actorFromBody(b, isOwner),
         kind: validKind,
-        body: String(b.body ?? ""),
+        body: bodyText,
         refs: Array.isArray(b.refs) ? b.refs.map(String) : [],
+        attachments,
         threadId,
         hopCount,
         mentions,

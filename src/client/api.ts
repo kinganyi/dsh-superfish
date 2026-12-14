@@ -363,6 +363,15 @@ export type RoomMessageDeliveryStatus =
   | "skipped"
   | "failed";
 
+/** One image attached to a steering-room message (`dataUrl` is a `data:image/...` URL). */
+export interface RoomMessageAttachmentDto {
+  readonly id: string;
+  readonly name: string;
+  readonly mime: string;
+  readonly size: number;
+  readonly dataUrl: string;
+}
+
 export interface RoomMessageDto {
   readonly messageId: string;
   readonly roomId: string;
@@ -373,6 +382,7 @@ export interface RoomMessageDto {
   readonly kind: "broadcast" | "handoff" | "status" | "decision";
   readonly body: string;
   readonly refs: readonly string[];
+  readonly attachments?: readonly RoomMessageAttachmentDto[];
   readonly threadId?: string | null;
   readonly hopCount?: number;
   readonly mentions?: readonly string[];

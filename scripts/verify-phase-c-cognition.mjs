@@ -306,6 +306,8 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       ctrl.exec("DROP INDEX IF EXISTS idx_sf_sessions_visible;");
       ctrl.exec("ALTER TABLE sf_sessions DROP COLUMN host_blank;");
       ctrl.exec("ALTER TABLE sf_sessions DROP COLUMN host_archived;");
+      // v2.9 parallel WIP: strip the additive 0010 room-attachments column so replay does not hit duplicate column
+      ctrl.exec("ALTER TABLE sf_room_messages DROP COLUMN attachments_json;");
       ctrl.exec(`
         CREATE TABLE sf_analysis_batches_v5 (
           batch_id            TEXT PRIMARY KEY,

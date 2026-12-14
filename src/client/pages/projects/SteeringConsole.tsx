@@ -11,17 +11,18 @@
  *    record-only (`none`) posting via `POST /projects/:key/steering/post`, with strict
  *    IME composition guard on Enter submission.
  */
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
   jsonRequestInit,
   type ProjectMembershipDto,
   type RoomDto,
+  type RoomMessageAttachmentDto,
   type RoomMessageDto,
   type SteeringTargetReceiptDto,
   type StreamDto,
 } from "../../api.ts";
-import { Badge, type Tone } from "../../components/Primitives.tsx";
+import { Badge, SfGlassModal, type Tone } from "../../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
 import { DELIVERY_STATUS_META, MSG_KIND_LABEL, PROJECT_ROLE_META } from "../../i18n-labels.ts";
 import { formatIso } from "../../utils/format.ts";
@@ -33,6 +34,31 @@ const MSG_KIND_OPTIONS: readonly SfSelectOption<"broadcast" | "decision" | "hand
   { value: "handoff", label: MSG_KIND_LABEL.handoff!.label },
   { value: "status", label: MSG_KIND_LABEL.status!.label },
 ];
+
+// —— 图片附件约束（与后端 host/room-attachment-validation.ts 保持一致）——
+const ATTACHMENT_MAX_COUNT = 4;
+const ATTACHMENT_MAX_DATA_URL_LENGTH = 2_000_000;
+const ATTACHMENT_MIMES: readonly string[] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+type PendingAttachment = RoomMessageAttachmentDto;
+
+function newAttachmentId(): string {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  } catch {
+    /* fall through to timestamp id */
+  }
+  return `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+    reader.onerror = () => reject(reader.error ?? new Error("FileReader failed"));
+    reader.readAsDataURL(file);
+  });
+}
 
 function shortThreadTag(threadId: string): string {
   const clean = threadId.trim();
@@ -131,6 +157,10 @@ export function SteeringConsole(props: {
   const [sending, setSending] = useState<boolean>(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [expandedReceiptIds, setExpandedReceiptIds] = useState<Readonly<Record<string, boolean>>>({});
+  const [pendingAttachments, setPendingAttachments] = useState<readonly PendingAttachment[]>([]);
+  const pendingAttachmentsRef = useRef<readonly PendingAttachment[]>([]);
+  const [previewAttachment, setPreviewAttachment] = useState<RoomMessageAttachmentDto | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Create sub-room form
   const [creatingRoom, setCreatingRoom] = useState<boolean>(false);
@@ -139,6 +169,98 @@ export function SteeringConsole(props: {
   const [submittingRoom, setSubmittingRoom] = useState<boolean>(false);
 
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // —— 对话窗滚动行为：贴底时新消息自动跟随，翻上去看历史时不打扰 ——
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const stickRef = useRef<boolean>(true);
+  const prevLenRef = useRef<number>(0);
+  const [atBottom, setAtBottom] = useState<boolean>(true);
+  const [unseenCount, setUnseenCount] = useState<number>(0);
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = "auto"): void => {
+    const el = listRef.current;
+    if (!el) return;
+    stickRef.current = true;
+    el.scrollTo({ top: el.scrollHeight, behavior });
+    setAtBottom(true);
+    setUnseenCount(0);
+  }, []);
+
+  const handleListScroll = (): void => {
+    const el = listRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 32;
+    stickRef.current = nearBottom;
+    setAtBottom(nearBottom);
+    if (nearBottom) setUnseenCount(0);
+  };
+
+  // —— 图片附件：选图 / 粘贴 / 拖拽 → 校验 → 追加到待发送列表 ——
+  const addImageFiles = useCallback(
+    async (files: readonly File[]): Promise<void> => {
+      for (const file of files) {
+        const mime = (file.type || "").toLowerCase();
+        const label = file.name || "粘贴的图片";
+        if (!ATTACHMENT_MIMES.includes(mime)) {
+          props.onError({
+            code: "ATTACHMENT_REJECTED",
+            message: `不支持的图片格式「${label}」（${mime || "未知 mime"}）：仅支持 PNG / JPEG / WebP / GIF`,
+          });
+          continue;
+        }
+        if (pendingAttachmentsRef.current.length >= ATTACHMENT_MAX_COUNT) {
+          props.onError({
+            code: "ATTACHMENT_REJECTED",
+            message: `最多只能附加 ${ATTACHMENT_MAX_COUNT} 张图片`,
+          });
+          break;
+        }
+        let dataUrl = "";
+        try {
+          dataUrl = await readFileAsDataUrl(file);
+        } catch {
+          props.onError({ code: "ATTACHMENT_REJECTED", message: `读取图片「${label}」失败，请重试` });
+          continue;
+        }
+        if (!dataUrl.startsWith("data:image/")) {
+          props.onError({ code: "ATTACHMENT_REJECTED", message: `图片「${label}」不是有效的图片数据` });
+          continue;
+        }
+        if (dataUrl.length > ATTACHMENT_MAX_DATA_URL_LENGTH) {
+          props.onError({
+            code: "ATTACHMENT_REJECTED",
+            message: `图片「${label}」过大：编码后 ${dataUrl.length.toLocaleString()} 字符，上限 2,000,000（约 1.5MB）`,
+          });
+          continue;
+        }
+        if (pendingAttachmentsRef.current.length >= ATTACHMENT_MAX_COUNT) {
+          props.onError({
+            code: "ATTACHMENT_REJECTED",
+            message: `最多只能附加 ${ATTACHMENT_MAX_COUNT} 张图片`,
+          });
+          break;
+        }
+        const next: readonly PendingAttachment[] = [
+          ...pendingAttachmentsRef.current,
+          { id: newAttachmentId(), name: label, mime, size: file.size, dataUrl },
+        ];
+        pendingAttachmentsRef.current = next;
+        setPendingAttachments(next);
+      }
+    },
+    [props],
+  );
+
+  const removePendingAttachment = (id: string): void => {
+    const next = pendingAttachmentsRef.current.filter((att) => att.id !== id);
+    pendingAttachmentsRef.current = next;
+    setPendingAttachments(next);
+  };
+
+  const clearPendingAttachments = (): void => {
+    pendingAttachmentsRef.current = [];
+    setPendingAttachments([]);
+  };
 
   // Strict cross-project draft reset
   useEffect(() => {
@@ -154,6 +276,9 @@ export function SteeringConsole(props: {
     setNewRoomName("");
     setNewRoomTopic("");
     setSubmittingRoom(false);
+    pendingAttachmentsRef.current = [];
+    setPendingAttachments([]);
+    setPreviewAttachment(null);
   }, [props.projectKey]);
 
   // Reset thread filter when switching rooms
@@ -241,6 +366,39 @@ export function SteeringConsole(props: {
     [props.rooms, props.selectedRoomId],
   );
 
+  // 新消息到达：贴着底部就自动跟到底；用户翻上去看历史时只计未读、不强行打扰
+  useEffect(() => {
+    const len = visibleMessages.length;
+    const prevLen = prevLenRef.current;
+    prevLenRef.current = len;
+    if (len > prevLen) {
+      if (stickRef.current) {
+        requestAnimationFrame(() => scrollToBottom("auto"));
+      } else {
+        setUnseenCount((n) => n + (len - prevLen));
+      }
+    }
+  }, [visibleMessages, scrollToBottom]);
+
+  // 切房间 / 切讨论串：回到最新
+  useEffect(() => {
+    stickRef.current = true;
+    setUnseenCount(0);
+    setAtBottom(true);
+    requestAnimationFrame(() => scrollToBottom("auto"));
+  }, [props.selectedRoomId, filterThreadId, scrollToBottom]);
+
+  // 列表高度变化（窗口缩放 / 面板变矮）时，仍贴住底部
+  useEffect(() => {
+    const el = listRef.current;
+    if (!el || typeof ResizeObserver !== "function") return undefined;
+    const ro = new ResizeObserver(() => {
+      if (stickRef.current) el.scrollTop = el.scrollHeight;
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   const handleCreateRoom = async (): Promise<void> => {
     if (!newRoomName.trim() || submittingRoom) return;
     setSubmittingRoom(true);
@@ -268,14 +426,17 @@ export function SteeringConsole(props: {
 
   const handleSend = async (): Promise<void> => {
     const trimmed = msgBody.trim();
-    if (!props.selectedRoomId || !trimmed || sending) return;
+    const attachmentsToSend = pendingAttachmentsRef.current;
+    if (!props.selectedRoomId || (!trimmed && attachmentsToSend.length === 0) || sending) return;
     setSending(true);
+    const bodyToSend = trimmed || "（图片）";
 
     if (isMainSteeringRoom) {
       const payload: Record<string, unknown> = {
-        body: trimmed,
+        body: bodyToSend,
         kind: msgKind,
       };
+      if (attachmentsToSend.length > 0) payload.attachments = attachmentsToSend;
       if (replyThreadId) payload.threadId = replyThreadId;
       if (recipient === "none") {
         payload.deliveryMode = "record_only";
@@ -296,14 +457,20 @@ export function SteeringConsole(props: {
         return;
       }
       setMsgBody("");
+      clearPendingAttachments();
       await Promise.all([props.onMessagesChanged(), props.onProjectChanged()]);
+      scrollToBottom("smooth");
       return;
     }
 
     // Secondary sub-room fallback
     const res = await fetchSuperfish<RoomMessageDto>(
       `/rooms/${encodeURIComponent(props.selectedRoomId)}/messages`,
-      jsonRequestInit({ body: trimmed, kind: msgKind }),
+      jsonRequestInit({
+        body: bodyToSend,
+        kind: msgKind,
+        ...(attachmentsToSend.length > 0 ? { attachments: attachmentsToSend } : {}),
+      }),
     );
     setSending(false);
     if (!res.ok) {
@@ -311,7 +478,9 @@ export function SteeringConsole(props: {
       return;
     }
     setMsgBody("");
+    clearPendingAttachments();
     await props.onMessagesChanged();
+    scrollToBottom("smooth");
   };
 
   const handleRetry = async (messageId: string): Promise<void> => {
@@ -442,6 +611,8 @@ export function SteeringConsole(props: {
 
       {/* Message Stream (Full-height recessed optical telemetry well, zero nested boxes) */}
       <div
+        ref={listRef}
+        onScroll={handleListScroll}
         className="sf-pane-scroll sf-well"
         style={{
           flex: 1,
@@ -543,6 +714,30 @@ export function SteeringConsole(props: {
                 <div style={{ fontSize: 16, whiteSpace: "pre-wrap", wordBreak: "break-word", color: "var(--sf-ink)" }}>
                   {m.body}
                 </div>
+
+                {/* Image Attachments: thumbnail, click to enlarge */}
+                {m.attachments && m.attachments.length > 0 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "flex-start" }}>
+                    {m.attachments.map((att, idx) => (
+                      <img
+                        key={att.id || `${m.messageId}-att-${idx}`}
+                        src={att.dataUrl}
+                        alt={att.name}
+                        title={`${att.name}（点击放大）`}
+                        loading="lazy"
+                        onClick={() => setPreviewAttachment(att)}
+                        style={{
+                          maxWidth: 220,
+                          maxHeight: 160,
+                          borderRadius: 6,
+                          cursor: "zoom-in",
+                          border: "1px solid var(--sf-hairline)",
+                          display: "block",
+                        }}
+                      />
+                    ))}
+                  </div>
+                )}
 
                 {/* Footer: Delivery Receipt + Actions */}
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -664,6 +859,19 @@ export function SteeringConsole(props: {
         )}
       </div>
 
+      {!atBottom && (
+        <div style={{ display: "flex", justifyContent: "center", flexShrink: 0 }}>
+          <button
+            type="button"
+            className="sf-btn sf-btn-sm"
+            onClick={() => scrollToBottom("smooth")}
+            title="跳到最新消息"
+          >
+            {unseenCount > 0 ? `↓ ${unseenCount} 条新消息` : "↓ 回到底部"}
+          </button>
+        </div>
+      )}
+
       {/* Active Reply Thread Indicator */}
       {replyThreadId && isMainSteeringRoom && (
         <div
@@ -695,7 +903,25 @@ export function SteeringConsole(props: {
       )}
 
       {/* Composer: Kind + Recipient + Textarea + Send */}
-      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+      <div
+        style={{ display: "flex", flexDirection: "column", gap: 7 }}
+        onDragOver={(e) => {
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          const files: File[] = [];
+          const list = e.dataTransfer?.files;
+          if (list) {
+            for (let i = 0; i < list.length; i += 1) {
+              const file = list.item(i);
+              if (file) files.push(file);
+            }
+          }
+          if (files.length > 0) void addImageFiles(files);
+        }}
+      >
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <SfSelect
             ariaLabel="消息类型"
@@ -714,11 +940,73 @@ export function SteeringConsole(props: {
             />
           )}
           <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
-            回车发送 · Shift+回车换行
+            回车发送 · Shift+回车换行 · 可粘贴或拖拽图片
           </span>
         </div>
 
+        {/* Pending Attachments Preview (above the textarea) */}
+        {pendingAttachments.length > 0 && (
+          <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            {pendingAttachments.map((att) => (
+              <div key={att.id} style={{ position: "relative", width: 60, height: 60, flexShrink: 0 }}>
+                <img
+                  src={att.dataUrl}
+                  alt={att.name}
+                  title={`${att.name}（${Math.max(1, Math.round(att.size / 1024))} KB）`}
+                  style={{
+                    width: 60,
+                    height: 60,
+                    objectFit: "cover",
+                    borderRadius: 8,
+                    border: "1px solid var(--sf-hairline)",
+                    display: "block",
+                  }}
+                />
+                <button
+                  type="button"
+                  aria-label={`移除图片 ${att.name}`}
+                  title="移除该图片"
+                  onClick={() => removePendingAttachment(att.id)}
+                  style={{
+                    position: "absolute",
+                    top: -7,
+                    right: -7,
+                    width: 20,
+                    height: 20,
+                    borderRadius: "50%",
+                    border: "1px solid var(--sf-border)",
+                    background: "var(--sf-bg)",
+                    color: "var(--sf-ink)",
+                    fontSize: 14,
+                    lineHeight: "16px",
+                    padding: 0,
+                    cursor: "pointer",
+                  }}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+              待发送 {pendingAttachments.length} 张图片（最多 {ATTACHMENT_MAX_COUNT} 张）
+            </span>
+          </div>
+        )}
+
         <div style={{ display: "flex", gap: 8, alignItems: "flex-end", minWidth: 0 }}>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            style={{ display: "none" }}
+            onChange={(e) => {
+              const input = e.currentTarget;
+              const files = input.files ? Array.from(input.files) : [];
+              input.value = "";
+              if (files.length > 0) void addImageFiles(files);
+            }}
+          />
           <textarea
             ref={inputRef}
             className="sf-textarea"
@@ -732,6 +1020,21 @@ export function SteeringConsole(props: {
             value={msgBody}
             disabled={sending}
             onChange={(e) => setMsgBody(e.target.value)}
+            onPaste={(e) => {
+              const items = e.clipboardData?.items;
+              if (!items || items.length === 0) return;
+              const files: File[] = [];
+              for (let i = 0; i < items.length; i += 1) {
+                const item = items[i];
+                if (item && item.kind === "file" && item.type.startsWith("image/")) {
+                  const file = item.getAsFile();
+                  if (file) files.push(file);
+                }
+              }
+              if (files.length === 0) return;
+              e.preventDefault();
+              void addImageFiles(files);
+            }}
             onKeyDown={createEnterHandler(
               () => void handleSend(),
               { allowShiftNewline: true },
@@ -739,9 +1042,19 @@ export function SteeringConsole(props: {
           />
           <button
             type="button"
+            className="sf-btn"
+            style={{ flexShrink: 0, height: 36 }}
+            title="选择图片（也可直接粘贴或拖拽到输入框）"
+            disabled={sending || !props.selectedRoomId}
+            onClick={() => fileInputRef.current?.click()}
+          >
+            ＋图片
+          </button>
+          <button
+            type="button"
             className="sf-btn sf-btn-primary"
             style={{ flexShrink: 0, height: 36 }}
-            disabled={sending || !msgBody.trim() || !props.selectedRoomId}
+            disabled={sending || (!msgBody.trim() && pendingAttachments.length === 0) || !props.selectedRoomId}
             onClick={() => void handleSend()}
           >
             {sending ? "发送中…" : "发送"}
@@ -749,6 +1062,32 @@ export function SteeringConsole(props: {
         </div>
       </div>
       </div>
+
+      {/* Image lightbox: portalled overlay, click backdrop / 关闭 / Esc to dismiss */}
+      {previewAttachment && (
+        <SfGlassModal
+          open
+          title={previewAttachment.name || "图片预览"}
+          subtitle="点击背景、关闭按钮或按 Esc 关闭"
+          onClose={() => setPreviewAttachment(null)}
+          width={920}
+        >
+          <div style={{ display: "flex", justifyContent: "center", alignItems: "center", minHeight: 120 }}>
+            <img
+              src={previewAttachment.dataUrl}
+              alt={previewAttachment.name}
+              style={{
+                maxWidth: "100%",
+                maxHeight: "70vh",
+                objectFit: "contain",
+                borderRadius: 8,
+                border: "1px solid var(--sf-hairline)",
+                background: "var(--sf-bg)",
+              }}
+            />
+          </div>
+        </SfGlassModal>
+      )}
     </section>
   );
 }

@@ -2028,6 +2028,7 @@ export class M1ProjectsStore {
       : [];
     const deliveryStatus: RoomMessageDeliveryStatus = input.deliveryStatus ?? "recorded";
     const deliveryDetail: Record<string, unknown> = input.deliveryDetail ?? {};
+    const attachments = Array.isArray(input.attachments) ? input.attachments : [];
     const posted = inImmediateTx(this.db, () => {
       const room = this.db.prepare("SELECT room_id FROM sf_rooms WHERE room_id = ?").get(input.roomId);
       if (!room) return false;
@@ -2035,8 +2036,9 @@ export class M1ProjectsStore {
         .prepare(
           `INSERT INTO sf_room_messages
            (message_id, room_id, session_uid, bot_id, actor, kind, body, refs_json,
-            thread_id, hop_count, mentions_json, delivery_status, delivery_detail_json, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            attachments_json, thread_id, hop_count, mentions_json, delivery_status,
+            delivery_detail_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           messageId,
@@ -2047,6 +2049,7 @@ export class M1ProjectsStore {
           kind,
           input.body.trim(),
           JSON.stringify(refs),
+          JSON.stringify(attachments),
           threadId,
           hopCount,
           JSON.stringify(mentions),
@@ -2072,6 +2075,7 @@ export class M1ProjectsStore {
       kind,
       body: input.body.trim(),
       refs,
+      attachments,
       threadId,
       hopCount,
       mentions,

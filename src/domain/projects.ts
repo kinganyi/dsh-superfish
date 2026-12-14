@@ -308,6 +308,15 @@ export type RoomMessageDeliveryStatus =
   | "skipped"
   | "failed";
 
+/** One image attached to a steering-room message (stored as a JSON array in `attachments_json`). */
+export interface RoomMessageAttachment {
+  readonly id: string;
+  readonly name: string;
+  readonly mime: string;
+  readonly size: number;
+  readonly dataUrl: string;
+}
+
 export interface RoomMessageView {
   readonly messageId: string;
   readonly roomId: string;
@@ -318,6 +327,8 @@ export interface RoomMessageView {
   readonly kind: "broadcast" | "handoff" | "status" | "decision";
   readonly body: string;
   readonly refs: readonly string[];
+  /** Data-URL images attached to this message; always an array (`[]` when none). */
+  readonly attachments: readonly RoomMessageAttachment[];
   readonly threadId: string | null;
   readonly hopCount: number;
   readonly mentions: readonly string[];

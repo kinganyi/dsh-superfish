@@ -28,6 +28,10 @@ import type {
 } from "../domain/project-governance.ts";
 import type { DomainResult } from "../domain/types.ts";
 import { readArchivedSessionSet } from "./host-ctx.ts";
+import {
+  ROOM_MESSAGE_ATTACHMENT_MAX_BODY_BYTES,
+  validateRoomMessageAttachments,
+} from "./room-attachment-validation.ts";
 import { SAFE_ID_RE } from "./route-helpers.ts";
 
 export interface GovernanceRouteContext {
@@ -43,6 +47,7 @@ export interface GovernanceRouteContext {
   readonly getWorkspaceRegistry?: () => DshWorkspaceRegistryFullLike | null;
   readonly readJsonBody: (
     req: IncomingMessage,
+    maxBytes?: number,
   ) => Promise<
     | { readonly ok: true; readonly body: Record<string, unknown> }
     | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string }
@@ -457,7 +462,8 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       gctx.denyOwnerRequired();
       return true;
     }
-    const bodyRes = await gctx.readJsonBody(gctx.req);
+    // Image data URLs may be up to 2,000,000 chars each (×4) — opt into the larger attachment cap.
+    const bodyRes = await gctx.readJsonBody(gctx.req, ROOM_MESSAGE_ATTACHMENT_MAX_BODY_BYTES);
     if (!bodyRes.ok) {
       gctx.sendJson(bodyRes.status, false, null, { code: bodyRes.code, message: bodyRes.message });
       return true;
@@ -477,6 +483,12 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     }
 
     const b = bodyRes.body;
+    const attachmentCheck = validateRoomMessageAttachments(b.attachments);
+    if (!attachmentCheck.ok) {
+      gctx.sendJson(400, false, null, { code: "ATTACHMENT_REJECTED", message: attachmentCheck.message });
+      return true;
+    }
+    const attachments = attachmentCheck.attachments;
     const kindVal = String(b.kind ?? "broadcast");
     const validKind = (["broadcast", "handoff", "status", "decision"].includes(kindVal)
       ? kindVal
@@ -488,6 +500,9 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       typeof b.threadId === "string" && b.threadId.trim().length > 0 ? b.threadId.trim() : null;
     const recordOnly = b.deliveryMode === "record_only" || mentions?.includes("none") === true;
     const actor = gctx.actorFromBody(b, isOwner);
+    const rawBody = String(b.body ?? "");
+    // `sf_room_messages.body` is non-empty (CHECK); an image-only message gets a placeholder.
+    const bodyText = rawBody.trim().length > 0 ? rawBody : attachments.length > 0 ? "（图片）" : "";
 
     // Human message ALWAYS resets hopCount = 0
     const posted = engine.postRoomMessage({
@@ -496,8 +511,9 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       botId: null,
       actor,
       kind: validKind,
-      body: String(b.body ?? ""),
+      body: bodyText,
       refs: Array.isArray(b.refs) ? b.refs.map(String) : [],
+      attachments,
       threadId,
       hopCount: 0,
       mentions: recordOnly ? ["none"] : mentions,

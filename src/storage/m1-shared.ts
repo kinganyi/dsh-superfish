@@ -76,6 +76,10 @@ export function mapRoomMessageRow(r: Record<string, unknown>): RoomMessageView {
     kind: String(r.kind) as RoomMessageView["kind"],
     body: String(r.body),
     refs: parseJsonSafe<string[]>(r.refs_json, []),
+    attachments: (() => {
+      const parsed = parseJsonSafe<RoomMessageView["attachments"]>(r.attachments_json, []);
+      return Array.isArray(parsed) ? parsed : [];
+    })(),
     threadId: strOrNull(r.thread_id),
     hopCount: Number(r.hop_count ?? 0),
     mentions: parseJsonSafe<string[]>(r.mentions_json, []),

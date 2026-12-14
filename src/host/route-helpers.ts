@@ -4,7 +4,8 @@
  * Single canonical HTTP infrastructure for `/superfish/api/*` routes (`panel-routes.ts`,
  * `governance-routes.ts`, and `src/host/routes/*.ts`):
  *  - Path traversal guard (`parseSafeSubpath`) & identifier regex (`SAFE_ID_RE`)
- *  - 1 MiB capped JSON body reader (`readJsonBody`, `readJsonBodyOrReply`)
+ *  - JSON body reader (`readJsonBody`, `readJsonBodyOrReply`): 1 MiB default cap; the two
+ *    steering-room message routes may opt into a larger cap to carry image data URLs
  *  - Owner authentication (`isVerifiedHumanOwner`, `requireOwner`) & 4-slot attribution (`panelAttribution`)
  *  - Bearer token & HMAC-SHA256 verification (`extractBearerToken`, `verifyHmacSha256Signature`)
  *  - Unified envelope & domain response helper (`sendJson`, `createEnvelope`, `respondDomain`)
@@ -118,8 +119,8 @@ export interface RouteContext {
   readonly outbox: EffectsOutbox;
   readonly steeringDispatcher?: SteeringDispatcher;
   readonly getWorkspaceRegistry?: () => DshWorkspaceRegistryFullLike | null;
-  readonly readJsonBody: (req: IncomingMessage) => Promise<JsonBodyResult>;
-  readonly readJsonBodyOrReply: () => Promise<
+  readonly readJsonBody: (req: IncomingMessage, maxBytes?: number) => Promise<JsonBodyResult>;
+  readonly readJsonBodyOrReply: (maxBytes?: number) => Promise<
     { readonly body: Record<string, unknown>; readonly rawText: string } | null
   >;
   readonly envelope: <T>(
@@ -209,7 +210,10 @@ export function parseSafeSubpath(rawUrl: string, prefix: string): {
   };
 }
 
-export async function readJsonBody(req: IncomingMessage): Promise<JsonBodyResult> {
+export async function readJsonBody(
+  req: IncomingMessage,
+  maxBytes: number = MAX_JSON_BODY_BYTES,
+): Promise<JsonBodyResult> {
   // Support mock test requests passing pre-parsed body directly
   const pre = (req as unknown as { body?: unknown }).body;
   if (pre !== undefined) {
@@ -243,9 +247,16 @@ export async function readJsonBody(req: IncomingMessage): Promise<JsonBodyResult
       if (settled) return;
       const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
       total += buf.length;
-      if (total > MAX_JSON_BODY_BYTES) {
+      if (total > maxBytes) {
         if (typeof req.pause === "function") req.pause();
-        finish({ ok: false, status: 413, code: "BODY_TOO_LARGE", message: "JSON body exceeds 1 MiB limit" });
+        finish({
+          ok: false,
+          status: 413,
+          code: "BODY_TOO_LARGE",
+          message: maxBytes === MAX_JSON_BODY_BYTES
+            ? "JSON body exceeds 1 MiB limit"
+            : `JSON body exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit`,
+        });
         return;
       }
       chunks.push(buf);
@@ -369,8 +380,9 @@ export async function readJsonBodyOrReply(
   req: IncomingMessage,
   res: ServerResponse,
   startedMs: number,
+  maxBytes: number = MAX_JSON_BODY_BYTES,
 ): Promise<{ readonly body: Record<string, unknown>; readonly rawText: string } | null> {
-  const bodyRes = await readJsonBody(req);
+  const bodyRes = await readJsonBody(req, maxBytes);
   if (!bodyRes.ok) {
     sendJson(
       res,
@@ -470,7 +482,7 @@ export function createRouteContext(params: {
     steeringDispatcher: deps.steeringDispatcher,
     getWorkspaceRegistry: deps.getWorkspaceRegistry,
     readJsonBody,
-    readJsonBodyOrReply: () => readJsonBodyOrReply(req, res, startedMs),
+    readJsonBodyOrReply: (maxBytes?: number) => readJsonBodyOrReply(req, res, startedMs, maxBytes),
     envelope: makeEnvelope,
     sendJson: sendReply,
     denyOwnerRequired,

@@ -175,7 +175,7 @@ const V26_CORPUS_INDEXES = [
 ];
 
 // ── T1 · PRAGMA tuning + the 3 pure-index migrations ─────────────────────────
-await test("T1. 3 pure-index migrations (control v9 / memory v7 / corpus v4) + PRAGMA tuning + sqlite_stat1", () => {
+await test("T1. 3 pure-index migrations (control v10 / memory v7 / corpus v4) + PRAGMA tuning + sqlite_stat1", () => {
   const dir = makeTempDir("t1-pragma");
   let st = null;
   try {
@@ -187,10 +187,11 @@ await test("T1. 3 pure-index migrations (control v9 / memory v7 / corpus v4) + P
     // v2.7 final assembly: control gained `0008_v27_scorecard_governance.sql` (superfish-2's alias
     // table), so the exact ceiling moved 7 -> 8. v2.8 session identity tiering added
     // `0009_v28_session_visibility.sql` (host_archived / host_blank), moving it 8 -> 9.
-    // Memory/corpus are unchanged by either line.
-    assert.equal(health.control.version, 9, `control must be exactly v9 (0009_v28_session_visibility), got ${health.control.version}`);
-    // v2.9 admission review added `memory/0007_v29_admission_note_and_ai_delegation.sql`
-    // (admission_note / ai_delegation_json), moving memory 6 -> 7.
+    // v2.9 room-message image attachments added `0010_v29_room_message_attachments.sql`
+    // (attachments_json), moving it 9 -> 10. v2.9 admission review added
+    // `memory/0007_v29_admission_note_and_ai_delegation.sql` (admission_note / ai_delegation_json),
+    // moving memory 6 -> 7. Corpus is unchanged by these lines.
+    assert.equal(health.control.version, 10, `control must be exactly v10 (0010_v29_room_message_attachments), got ${health.control.version}`);
     assert.equal(health.memory.version, 7, `memory must be exactly v7 (0007_v29_admission_note_and_ai_delegation), got ${health.memory.version}`);
     assert.equal(health.corpus.version, 4, `corpus must be exactly v4 (0004_v26_perf_indexes), got ${health.corpus.version}`);
 
