@@ -108,21 +108,21 @@ const CORPUS_ORDER_OPTIONS: readonly SfSelectOption<"newest" | "oldest">[] = [
 const ROW = { display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" } as const;
 const STACK = { display: "flex", flexDirection: "column", gap: 6 } as const;
 const META_LABEL = {
-  fontSize: 10.5,
+  fontSize: 16,
   fontWeight: 600,
   letterSpacing: "0.08em",
   color: "var(--sf-ink-3)",
 } as const;
-const HINT = { fontSize: 11, lineHeight: 1.6, color: "var(--sf-ink-3)" } as const;
+const HINT = { fontSize: 16, lineHeight: 1.6, color: "var(--sf-ink-3)" } as const;
 const BODY_TEXT = {
   margin: 0,
-  fontSize: 12.5,
+  fontSize: 16,
   lineHeight: 1.68,
   color: "var(--sf-ink-2)",
   whiteSpace: "pre-wrap",
 } as const;
 const COUNT_PILL = {
-  fontSize: 10.5,
+  fontSize: 16,
   fontWeight: 700,
   padding: "1px 5px",
   borderRadius: "var(--sf-r-micro)",
@@ -857,13 +857,13 @@ export function EvolutionPage(props: {
           <div style={ROW}>
             <StatusDot tone="danger" />
             <Badge tone="danger">高风险人门</Badge>
-            <span className="sf-mono" style={{ fontSize: 10, color: "var(--sf-ink-3)", marginLeft: "auto" }}>
+            <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", marginLeft: "auto" }}>
               {formatIso(a.requestedAt, "minute")}
             </span>
           </div>
           <strong
             style={{
-              fontSize: 12.5,
+              fontSize: 16,
               fontWeight: 600,
               lineHeight: 1.45,
               overflow: "hidden",
@@ -873,7 +873,7 @@ export function EvolutionPage(props: {
           >
             {a.headline}
           </strong>
-          <span style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+          <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
             {labelRequestedBy(a.requestedBy)} · {a.subjectKind}
           </span>
         </button>
@@ -894,13 +894,13 @@ export function EvolutionPage(props: {
         <div style={ROW}>
           <StatusDot tone={risk.tone} />
           <Badge tone={risk.tone}>{risk.label}</Badge>
-          <span className="sf-mono" style={{ fontSize: 10, color: "var(--sf-ink-3)", marginLeft: "auto" }}>
+          <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", marginLeft: "auto" }}>
             {labelScopeShort(p.scopeId)}
           </span>
         </div>
         <strong
           style={{
-            fontSize: 12.5,
+            fontSize: 16,
             fontWeight: 600,
             lineHeight: 1.45,
             overflow: "hidden",
@@ -911,7 +911,7 @@ export function EvolutionPage(props: {
           {p.title}
         </strong>
         <div style={ROW}>
-          <span style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>{MEMORY_KIND_LONG_ZH[p.kind] ?? p.kind}</span>
+          <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>{MEMORY_KIND_LONG_ZH[p.kind] ?? p.kind}</span>
           {p.coldStart && <Badge tone="warn">冷启动</Badge>}
           {p.supersedesEntryId && <Badge tone="accent">取代旧条目</Badge>}
         </div>
@@ -937,10 +937,10 @@ export function EvolutionPage(props: {
         }}
       >
         <div style={ROW}>
-          <strong style={{ fontSize: 12 }}>{ANALYSIS_GROUP_ZH[b.groupKind] ?? b.groupKind}</strong>
+          <strong style={{ fontSize: 16 }}>{ANALYSIS_GROUP_ZH[b.groupKind] ?? b.groupKind}</strong>
           <Badge tone={phaseMeta.tone}>{phaseMeta.label}</Badge>
-          <span className="sf-mono" style={{ fontSize: 10, color: "var(--sf-ink-3)" }}>{shortRef(b.batchId)}</span>
-          <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-2)", marginLeft: "auto" }}>
+          <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>{shortRef(b.batchId)}</span>
+          <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-2)", marginLeft: "auto" }}>
             {b.processedCount}/{b.itemCount} · {pct}%
           </span>
         </div>
@@ -952,7 +952,7 @@ export function EvolutionPage(props: {
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
           <span
             style={{
-              fontSize: 10.5,
+              fontSize: 16,
               color: "var(--sf-ink-3)",
               overflow: "hidden",
               textOverflow: "ellipsis",
@@ -986,7 +986,7 @@ export function EvolutionPage(props: {
           </div>
         </div>
         {b.errorMessage && (
-          <span style={{ fontSize: 10.5, lineHeight: 1.5, color: "var(--sf-danger)" }}>{b.errorMessage}</span>
+          <span style={{ fontSize: 16, lineHeight: 1.5, color: "var(--sf-danger)" }}>{b.errorMessage}</span>
         )}
       </div>
     );
@@ -1046,8 +1046,8 @@ export function EvolutionPage(props: {
             )}
             {p.storyCard.coldStartNote && (
               <div className="sf-alert-strip" data-tone="warn">
-                <strong style={{ fontSize: 11 }}>冷启动提示</strong>
-                <span style={{ fontSize: 11, lineHeight: 1.6, color: "var(--sf-ink-2)" }}>
+                <strong style={{ fontSize: 16 }}>冷启动提示</strong>
+                <span style={{ fontSize: 16, lineHeight: 1.6, color: "var(--sf-ink-2)" }}>
                   {p.storyCard.coldStartNote}
                 </span>
               </div>
@@ -1062,7 +1062,7 @@ export function EvolutionPage(props: {
                 <span
                   className="sf-mono"
                   style={{
-                    fontSize: 10.5,
+                    fontSize: 16,
                     color: changedUnits > 0 ? "var(--sf-warn)" : "var(--sf-ink-3)",
                     marginLeft: "auto",
                   }}
@@ -1094,7 +1094,7 @@ export function EvolutionPage(props: {
               </div>
             ) : (
               <div className="sf-well" style={{ padding: "11px 13px", display: "flex", flexDirection: "column", gap: 6 }}>
-                <strong style={{ fontSize: 14, fontWeight: 600, lineHeight: 1.5, color: "var(--sf-ink)" }}>
+                <strong style={{ fontSize: 18, fontWeight: 600, lineHeight: 1.5, color: "var(--sf-ink)" }}>
                   {p.storyCard.proposedTitle}
                 </strong>
                 <p style={BODY_TEXT}>{p.storyCard.proposedBody}</p>
@@ -1106,7 +1106,7 @@ export function EvolutionPage(props: {
           <section className="sf-section-band" style={{ borderBottom: 0 }}>
             <span style={META_LABEL}>生效影响</span>
             <p style={BODY_TEXT}>{p.storyCard.impactSummary}</p>
-            <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+            <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
               领域 {labelScopeShort(p.scopeId)} · 提出于 {formatIso(p.proposedAt, "minute")}
             </span>
           </section>
@@ -1118,7 +1118,7 @@ export function EvolutionPage(props: {
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               <div style={ROW}>
                 <span style={META_LABEL}>拒绝理由（静默沉淀为反例）</span>
-                <span className="sf-mono" style={{ fontSize: 10, color: "var(--sf-ink-3)", marginLeft: "auto" }}>
+                <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", marginLeft: "auto" }}>
                   ESC 取消
                 </span>
               </div>
@@ -1172,7 +1172,7 @@ export function EvolutionPage(props: {
           ) : editing ? (
             <>
               <div style={ROW}>
-                <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                   编辑态 · 改动 {changedUnits} 个字符 · ⌘/Ctrl+↵ 保存并采纳
                 </span>
               </div>
@@ -1192,7 +1192,7 @@ export function EvolutionPage(props: {
             </>
           ) : (
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-              <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+              <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                 ⌘/Ctrl+↵ 采纳 · E 改句 · S 暂缓 · R 拒绝 · O 溯源
               </span>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -1247,13 +1247,13 @@ export function EvolutionPage(props: {
             <Badge tone="danger">高风险 · 独立确认</Badge>
             <StatusDot tone="danger" />
           </div>
-          <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>{shortRef(a.approvalId)}</span>
+          <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>{shortRef(a.approvalId)}</span>
         </div>
 
         <div className="sf-deck-scroll sf-pane-scroll">
           <section className="sf-section-band">
             <span style={META_LABEL}>待批事项</span>
-            <h2 style={{ margin: 0, fontSize: 18, fontWeight: 600, lineHeight: 1.5, color: "var(--sf-ink)" }}>
+            <h2 style={{ margin: 0, fontSize: 22, fontWeight: 600, lineHeight: 1.5, color: "var(--sf-ink)" }}>
               {a.headline}
             </h2>
             <p style={BODY_TEXT}>{a.note}</p>
@@ -1263,27 +1263,27 @@ export function EvolutionPage(props: {
             <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 9 }}>
               <div style={STACK}>
                 <span style={META_LABEL}>对象类型</span>
-                <span className="sf-mono" style={{ fontSize: 12 }}>{a.subjectKind}</span>
+                <span className="sf-mono" style={{ fontSize: 16 }}>{a.subjectKind}</span>
               </div>
               <div style={STACK}>
                 <span style={META_LABEL}>对象标识</span>
-                <span className="sf-mono" style={{ fontSize: 12, wordBreak: "break-all" }}>{a.subjectId}</span>
+                <span className="sf-mono" style={{ fontSize: 16, wordBreak: "break-all" }}>{a.subjectId}</span>
               </div>
               <div style={STACK}>
                 <span style={META_LABEL}>请求方</span>
-                <span style={{ fontSize: 12 }}>{labelRequestedBy(a.requestedBy)}</span>
+                <span style={{ fontSize: 16 }}>{labelRequestedBy(a.requestedBy)}</span>
               </div>
               <div style={STACK}>
                 <span style={META_LABEL}>请求时间</span>
-                <span className="sf-mono" style={{ fontSize: 12 }}>{formatIso(a.requestedAt, "datetime")}</span>
+                <span className="sf-mono" style={{ fontSize: 16 }}>{formatIso(a.requestedAt, "datetime")}</span>
               </div>
             </div>
           </section>
 
           <section className="sf-section-band" style={{ borderBottom: 0 }}>
             <div className="sf-alert-strip" data-tone="danger" role="alert">
-              <strong style={{ fontSize: 11.5 }}>严禁批量放行</strong>
-              <span style={{ fontSize: 11.5, lineHeight: 1.6, color: "var(--sf-ink-2)" }}>
+              <strong style={{ fontSize: 16 }}>严禁批量放行</strong>
+              <span style={{ fontSize: 16, lineHeight: 1.6, color: "var(--sf-ink-2)" }}>
                 这是八处不可代人门之一：BOT 是提案人，不是签字人。每次放行都必须可追溯到具体签字人并记入不可变审计。
               </span>
             </div>
@@ -1292,7 +1292,7 @@ export function EvolutionPage(props: {
 
         <div className="sf-verdict-dock">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-            <span style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
               逐条独立确认，不能代替他人签字。
             </span>
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -1323,12 +1323,12 @@ export function EvolutionPage(props: {
     <>
       <div className="sf-tech-head">
         <span className="sf-tech-code">{"// EVOLUTION.CLEAR"}</span>
-        <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>QUEUE 0</span>
+        <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>QUEUE 0</span>
       </div>
       <div className="sf-deck-scroll sf-pane-scroll" style={{ padding: "26px 24px" }}>
         <div style={{ display: "flex", flexDirection: "column", gap: 14, maxWidth: 660 }}>
           <CoordTag tone="accent">EVO·CLEAR</CoordTag>
-          <h2 style={{ margin: 0, fontSize: 22, fontWeight: 600, letterSpacing: "-0.01em", color: "var(--sf-ink)" }}>
+          <h2 style={{ margin: 0, fontSize: 28, fontWeight: 600, letterSpacing: "-0.01em", color: "var(--sf-ink)" }}>
             队列已清空，意识流保持安静
           </h2>
           <p style={{ ...BODY_TEXT, color: "var(--sf-ink-3)" }}>
@@ -1401,7 +1401,7 @@ export function EvolutionPage(props: {
           <div style={{ display: "flex", alignItems: "center", gap: 9, flexWrap: "wrap", marginLeft: "auto" }}>
             <span
               className="sf-mono"
-              style={{ display: "inline-flex", alignItems: "center", gap: 9, fontSize: 10.5, color: "var(--sf-ink-3)" }}
+              style={{ display: "inline-flex", alignItems: "center", gap: 9, fontSize: 16, color: "var(--sf-ink-3)" }}
             >
               <span>已采纳 <strong style={{ color: "var(--sf-ok)" }}>{metrics?.adoptedTotal ?? 0}</strong></span>
               <span>修订采纳 <strong style={{ color: "var(--sf-zone-accent)" }}>{metrics?.editAdoptedTotal ?? 0}</strong></span>
@@ -1459,14 +1459,14 @@ export function EvolutionPage(props: {
               </div>
               <div className="sf-deck-scroll sf-pane-scroll">
                 {!inbox ? (
-                  <div style={{ padding: "12px 13px", fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+                  <div style={{ padding: "12px 13px", fontSize: 16, color: "var(--sf-ink-3)" }}>
                     {inboxError
                       ? "决策队列暂不可用，可在右侧「重新读取故事卡」。"
                       : "正在载入决策队列…"}
                   </div>
                 ) : queueItems.length === 0 ? (
                   <div style={{ padding: "16px 13px", display: "flex", flexDirection: "column", gap: 8 }}>
-                    <span style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink-2)" }}>当前视图没有待处理项</span>
+                    <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>当前视图没有待处理项</span>
                     <span style={HINT}>
                       {riskFilter === "all"
                         ? "熟件与被拦截的高风险操作都已清空，后台仍在正常工作。"
@@ -1502,8 +1502,8 @@ export function EvolutionPage(props: {
                       }}
                     >
                       <Badge tone="danger">待拍板故事卡读取未完成</Badge>
-                      <div style={{ fontSize: 13.5, color: "var(--sf-ink)" }}>{inboxError.message}</div>
-                      <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)", maxWidth: 520 }}>
+                      <div style={{ fontSize: 16, color: "var(--sf-ink)" }}>{inboxError.message}</div>
+                      <div style={{ fontSize: 16, color: "var(--sf-ink-2)", maxWidth: 520 }}>
                         首屏只请求「待拍板收件箱」一个接口，通常一两秒内完成；若宿主正忙可稍后重试，后台分析不会因此中断。
                       </div>
                       <button
@@ -1518,13 +1518,13 @@ export function EvolutionPage(props: {
                 ) : (
                   <div className="sf-deck-scroll sf-pane-scroll" style={{ padding: "26px 24px" }}>
                     <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 10 }}>
-                      <span className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>
+                      <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                         EVO·KERNEL · 正在整理待拍板故事卡…
                       </span>
                       <button
                         type="button"
                         className="sf-btn sf-btn-sm"
-                        style={{ fontSize: 12 }}
+                        style={{ fontSize: 16 }}
                         onClick={() => void refreshInbox()}
                       >
                         没反应？点此重试
@@ -1559,7 +1559,7 @@ export function EvolutionPage(props: {
                 }}
               >
                 <Badge tone="danger">待拍板故事卡读取未完成</Badge>
-                <span style={{ fontSize: 12.5, color: "var(--sf-ink)", flex: "1 1 260px", minWidth: 0 }}>
+                <span style={{ fontSize: 16, color: "var(--sf-ink)", flex: "1 1 260px", minWidth: 0 }}>
                   {inboxError.message}
                 </span>
                 <button
@@ -1575,33 +1575,33 @@ export function EvolutionPage(props: {
               <div className="sf-kpi-cell">
                 <div className="sf-kpi-label">
                   知识库进度
-                  <span className="sf-mono" style={{ fontSize: 10 }}>{vaultPct}%</span>
+                  <span className="sf-mono" style={{ fontSize: 16 }}>{vaultPct}%</span>
                 </div>
                 <div className="sf-kpi-val">
                   {vaultAnalyzed}
-                  <span style={{ fontSize: 11, fontWeight: 500, color: "var(--sf-ink-3)" }}> / {vaultTotal}</span>
+                  <span style={{ fontSize: 16, fontWeight: 500, color: "var(--sf-ink-3)" }}> / {vaultTotal}</span>
                 </div>
                 <LinearProgressBar percent={vaultPct} height={3} tone="accent" />
               </div>
               <div className="sf-kpi-cell">
                 <div className="sf-kpi-label">
                   语料粗筛
-                  <span className="sf-mono" style={{ fontSize: 10 }}>{corpusPct}%</span>
+                  <span className="sf-mono" style={{ fontSize: 16 }}>{corpusPct}%</span>
                 </div>
                 <div className="sf-kpi-val">
                   {corpusTriaged}
-                  <span style={{ fontSize: 11, fontWeight: 500, color: "var(--sf-ink-3)" }}> / {corpusTotal}</span>
+                  <span style={{ fontSize: 16, fontWeight: 500, color: "var(--sf-ink-3)" }}> / {corpusTotal}</span>
                 </div>
-                <span style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>高价值 {corpusHighValue} 段</span>
+                <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>高价值 {corpusHighValue} 段</span>
               </div>
               <div className="sf-kpi-cell">
                 <div className="sf-kpi-label">
                   记忆整理进度
-                  <span className="sf-mono" style={{ fontSize: 10 }}>{memoryPct}%</span>
+                  <span className="sf-mono" style={{ fontSize: 16 }}>{memoryPct}%</span>
                 </div>
                 <div className="sf-kpi-val">
                   {memoryBatch?.processedCount ?? 0}
-                  <span style={{ fontSize: 11, fontWeight: 500, color: "var(--sf-ink-3)" }}>
+                  <span style={{ fontSize: 16, fontWeight: 500, color: "var(--sf-ink-3)" }}>
                     {" / "}{memoryBatch?.itemCount ?? 0}
                   </span>
                 </div>
@@ -1610,10 +1610,10 @@ export function EvolutionPage(props: {
               <div className="sf-kpi-cell">
                 <div className="sf-kpi-label">
                   酝酿与信号
-                  <span className="sf-mono" style={{ fontSize: 10 }}>{signals.length} 信号</span>
+                  <span className="sf-mono" style={{ fontSize: 16 }}>{signals.length} 信号</span>
                 </div>
                 <div className="sf-kpi-val">{brewingList.length}</div>
-                <span style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                   系统记忆 {systemOverview?.counts.memories ?? 0} 条 · 后台任务 {tasks.length}
                 </span>
               </div>
@@ -1624,7 +1624,7 @@ export function EvolutionPage(props: {
               <aside className="sf-deck-col">
                 <div className="sf-tech-head">
                   <span className="sf-tech-code">{"// ANALYSIS.PIPELINE"}</span>
-                  <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                  <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                     活跃批次 {runningBatchCount} · {hasRunningBatch || isBackfillRunning ? "LIVE 1500ms" : "IDLE"}
                   </span>
                 </div>
@@ -1663,7 +1663,7 @@ export function EvolutionPage(props: {
 
                   <section className="sf-section-band">
                     <div style={ROW}>
-                      <strong style={{ fontSize: 12 }}>{ANALYSIS_GROUP_ZH.vault_analysis ?? "知识库分析组"}</strong>
+                      <strong style={{ fontSize: 16 }}>{ANALYSIS_GROUP_ZH.vault_analysis ?? "知识库分析组"}</strong>
                       <span style={HINT}>只读采样 · 每次 {BATCH_SIZE.vault_analysis} 篇</span>
                       <button
                         type="button"
@@ -1680,7 +1680,7 @@ export function EvolutionPage(props: {
 
                   <section className="sf-section-band">
                     <div style={ROW}>
-                      <strong style={{ fontSize: 12 }}>全域语料分析组</strong>
+                      <strong style={{ fontSize: 16 }}>全域语料分析组</strong>
                       <span style={HINT}>一阶粗筛 · 二阶深炼</span>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -1722,7 +1722,7 @@ export function EvolutionPage(props: {
 
                   <section className="sf-section-band">
                     <div style={ROW}>
-                      <strong style={{ fontSize: 12 }}>
+                      <strong style={{ fontSize: 16 }}>
                         {ANALYSIS_GROUP_ZH.memory_consolidate ?? "记忆整理与职能打磨组"}
                       </strong>
                       <span style={HINT}>后台整理相似记忆并起草职能优化</span>
@@ -1742,7 +1742,7 @@ export function EvolutionPage(props: {
                       tone={memoryBatch?.status === "running" ? "accent" : "ok"}
                     />
                     <div style={ROW}>
-                      <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                      <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                         {memoryBatch
                           ? `${memoryBatch.processedCount} / ${memoryBatch.itemCount} 条 · ${ANALYSIS_PHASE_META[memoryBatch.phase]?.label ?? memoryBatch.phase}`
                           : "尚无记忆整理批次"}
@@ -1753,7 +1753,7 @@ export function EvolutionPage(props: {
                   <section className="sf-section-band" style={{ borderBottom: 0 }}>
                     <div style={ROW}>
                       <span style={META_LABEL}>实时分析批次</span>
-                      <span className="sf-mono" style={{ fontSize: 10, color: "var(--sf-ink-3)", marginLeft: "auto" }}>
+                      <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", marginLeft: "auto" }}>
                         {batches.length} 条 · 显示前 6
                       </span>
                     </div>
@@ -1795,7 +1795,7 @@ export function EvolutionPage(props: {
                       后台任务 ({tasks.length})
                     </button>
                   </div>
-                  <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                  <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                     {hasRunningBatch || isBackfillRunning ? "LIVE" : "IDLE"}
                   </span>
                 </div>
@@ -1806,7 +1806,7 @@ export function EvolutionPage(props: {
                         style={{
                           padding: "8px 12px",
                           borderBottom: "1px solid var(--sf-hairline)",
-                          fontSize: 11,
+                          fontSize: 16,
                           lineHeight: 1.6,
                           color: "var(--sf-ink-3)",
                         }}
@@ -1838,8 +1838,8 @@ export function EvolutionPage(props: {
                                   {busy ? "预检中…" : "重新预检"}
                                 </button>
                               </div>
-                              <strong style={{ fontSize: 12.5, fontWeight: 600, lineHeight: 1.45 }}>{p.title}</strong>
-                              <span style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                              <strong style={{ fontSize: 16, fontWeight: 600, lineHeight: 1.45 }}>{p.title}</strong>
+                              <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                                 {labelScopeShort(p.scopeId)} · {p.preflight?.blockingReason ?? "等待后台整理"}
                               </span>
                             </div>
@@ -1873,20 +1873,20 @@ export function EvolutionPage(props: {
                                   ? "沉淀中"
                                   : "已跳过"}
                             </Badge>
-                            <span style={{ fontSize: 11.5, fontWeight: 600 }}>
+                            <span style={{ fontSize: 16, fontWeight: 600 }}>
                               {SIGNAL_KIND_LABELS[signal.kind] ?? signal.kind}
                             </span>
                             <span
                               className="sf-mono"
-                              style={{ fontSize: 10, color: "var(--sf-ink-3)", marginLeft: "auto" }}
+                              style={{ fontSize: 16, color: "var(--sf-ink-3)", marginLeft: "auto" }}
                             >
                               {formatIso(signal.createdAt, "minute")}
                             </span>
                           </div>
-                          <span style={{ fontSize: 11.5, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
+                          <span style={{ fontSize: 16, lineHeight: 1.55, color: "var(--sf-ink-2)" }}>
                             {signal.summary}
                           </span>
-                          <span className="sf-mono" style={{ fontSize: 10, color: "var(--sf-ink-3)" }}>
+                          <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                             {signal.targetKind} · {shortRef(signal.targetId)}
                           </span>
                         </div>
@@ -1909,21 +1909,21 @@ export function EvolutionPage(props: {
                           <div key={task.taskId} style={FLUSH_ITEM}>
                             <div style={ROW}>
                               <StatusDot tone={meta.tone} />
-                              <span style={{ fontSize: 11.5, fontWeight: 600 }}>{labelAiTaskKind(task.kind)}</span>
+                              <span style={{ fontSize: 16, fontWeight: 600 }}>{labelAiTaskKind(task.kind)}</span>
                               <Badge tone={meta.tone}>{meta.label}</Badge>
                               <span
                                 className="sf-mono"
-                                style={{ fontSize: 10, color: "var(--sf-ink-3)", marginLeft: "auto" }}
+                                style={{ fontSize: 16, color: "var(--sf-ink-3)", marginLeft: "auto" }}
                               >
                                 {formatIso(task.updatedAt, "minute")}
                               </span>
                             </div>
-                            <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-2)" }}>
+                            <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>
                               {labelScopeShort(task.scope)} · {task.estimateUnits}
                               {task.actualUnits !== null ? `/${task.actualUnits}` : ""} units
                             </span>
                             {task.parkReason && (
-                              <span style={{ fontSize: 10.5, lineHeight: 1.5, color: "var(--sf-warn)" }}>
+                              <span style={{ fontSize: 16, lineHeight: 1.5, color: "var(--sf-warn)" }}>
                                 {labelParkReason(task.parkReason)}
                               </span>
                             )}
@@ -2005,8 +2005,8 @@ export function EvolutionPage(props: {
             />
           </div>
           <div className="sf-alert-strip" data-tone="warn">
-            <strong style={{ fontSize: 11 }}>提交不等于生效</strong>
-            <span style={{ fontSize: 11, lineHeight: 1.6, color: "var(--sf-ink-2)" }}>
+            <strong style={{ fontSize: 16 }}>提交不等于生效</strong>
+            <span style={{ fontSize: 16, lineHeight: 1.6, color: "var(--sf-ink-2)" }}>
               系统会自动跑冲突预检与历史案例回放；只有只差您拍板的熟件才会进入左侧队列。
             </span>
           </div>

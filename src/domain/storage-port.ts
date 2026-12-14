@@ -515,6 +515,14 @@ export interface StoragePort {
   getSessionByUid(sessionUid: string): SessionView | null;
   getSessionByHostId(host: string, hostSessionId: string): SessionView | null;
   getHostSessionIdByUid(sessionUid: string): string | null;
+  /**
+   * v2.8 会话身份分级：镜像 DSH 侧栏的「已归档 / 空壳」状态到根会话行。
+   * `undefined` 保留原值；返回是否命中一行。
+   */
+  markSessionHostFlags(
+    hostSessionId: string,
+    flags: { readonly archived?: boolean; readonly blank?: boolean },
+  ): boolean;
   listSessions(filter?: { readonly projectId?: string | null; readonly unassignedOnly?: boolean }): readonly SessionView[];
   listSessionsByBot(botId: string): readonly SessionView[];
   claimSessionToProject(sessionUid: string, projectId: string, streamId?: string | null): SessionView | null;
@@ -753,6 +761,8 @@ export interface StoragePort {
     readonly liveSessionHits?: readonly FederatedSearchHit[];
     readonly extraCorpusHits?: readonly FederatedSearchHit[];
     readonly allowOwnerPrivateCorpus?: boolean;
+    /** v2.8：默认 false（排除子代理语料）；显式 true 才纳入。 */
+    readonly includeSubagentCorpus?: boolean;
     readonly actorId?: string | null;
     readonly botId?: string | null;
     readonly sessionUid?: string | null;

@@ -139,12 +139,12 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
       <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
           <div>
-            <strong style={{ fontSize: 14.5 }}>权限安全校验试算</strong>
-            <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
+            <strong style={{ fontSize: 18 }}>权限安全校验试算</strong>
+            <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
               实时验证某个成员尝试执行某项操作时，6 层安全策略会放行还是拦截（含外发人工审批门与身份防伪造校验）。
             </div>
           </div>
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--sf-ink-2)", cursor: "pointer" }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 16, color: "var(--sf-ink-2)", cursor: "pointer" }}>
             <input
               type="checkbox"
               checked={props.showTechIds}
@@ -192,7 +192,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
               borderRadius: 8,
               background: testResult.allowed ? "var(--sf-ok-soft)" : "var(--sf-danger-soft)",
               border: `1px solid ${testResult.allowed ? "var(--sf-ok-border)" : "var(--sf-danger-border)"}`,
-              fontSize: 12.5,
+              fontSize: 16,
             }}
           >
             <strong>{testResult.allowed ? "允许放行" : "拦截拒绝"}</strong> ·{" "}
@@ -202,7 +202,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
       </div>
 
       <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <strong style={{ fontSize: 14.5 }}>现役权限授权规则（{props.policies.length} 条）</strong>
+        <strong style={{ fontSize: 18 }}>现役权限授权规则（{props.policies.length} 条）</strong>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
           <SfSelect
             ariaLabel="授权对象类型"
@@ -263,7 +263,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
                 background: "var(--sf-surface-subtle)",
                 border: "1px solid var(--sf-border)",
                 opacity: p.revokedAt ? 0.55 : 1,
-                fontSize: 12.5,
+                fontSize: 16,
               }}
             >
               <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
@@ -275,12 +275,12 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
                   <span style={{ color: "var(--sf-ink-3)" }}>（{labelScope(p.scopeKind, p.scopeId)}）</span>
                 </div>
                 {p.reason && (
-                  <span style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+                  <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                     说明：{labelAuditReason(p.reason)}
                   </span>
                 )}
                 {props.showTechIds && (
-                  <span className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>
+                  <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                     {p.subjectKind}:{p.subjectId} → {p.capability} ({p.scopeKind}/{p.scopeId})
                   </span>
                 )}

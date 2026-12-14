@@ -9,6 +9,7 @@
  */
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { isImeComposing } from "../utils/keyboard.ts";
+import { OverlayPortal } from "./OverlayHost.tsx";
 
 export type Tone = "neutral" | "accent" | "ok" | "warn" | "danger";
 
@@ -34,7 +35,7 @@ export function Badge(props: {
         gap: 4,
         padding: "1px 6px",
         borderRadius: 2,
-        fontSize: 11,
+        fontSize: 16,
         fontWeight: 600,
         color: s.color,
         background: s.bg,
@@ -250,40 +251,48 @@ export function SfGlassModal(props: {
   if (!props.open) return null;
 
   return (
-    <div
-      className="sf-modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={props.title}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) props.onClose();
-      }}
-    >
+    /*
+     * Portalled into `.sf-overlay-host` (a direct child of `.sf-root`, z-index 100):
+     * rendered inside `.sf-main` the backdrop would live in that pane's `z-index: 1`
+     * stacking context and could never dim the `z-index: 15` status rail.
+     * `position: absolute; inset: 0` then covers the whole panel, status bar included.
+     */
+    <OverlayPortal>
       <div
-        className="sf-modal-panel"
-        style={props.width ? { width: `min(${props.width}px, 94vw)` } : undefined}
+        className="sf-modal-backdrop"
+        role="dialog"
+        aria-modal="true"
+        aria-label={props.title}
+        onClick={(e) => {
+          if (e.target === e.currentTarget) props.onClose();
+        }}
       >
-        <header className="sf-modal-head">
-          <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-              {props.coord && <CoordTag tone="accent">{props.coord}</CoordTag>}
-              <strong style={{ fontSize: 14, fontWeight: 700, color: "var(--sf-ink)" }}>{props.title}</strong>
+        <div
+          className="sf-modal-panel"
+          style={props.width ? { width: `min(${props.width}px, 94vw)` } : undefined}
+        >
+          <header className="sf-modal-head">
+            <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                {props.coord && <CoordTag tone="accent">{props.coord}</CoordTag>}
+                <strong style={{ fontSize: 18, fontWeight: 700, color: "var(--sf-ink)" }}>{props.title}</strong>
+              </div>
+              {props.subtitle && (
+                <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>{props.subtitle}</span>
+              )}
             </div>
-            {props.subtitle && (
-              <span style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>{props.subtitle}</span>
-            )}
-          </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-            {props.headerActions}
-            <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={props.onClose}>
-              关闭 <span className="sf-mono" style={{ fontSize: 11, opacity: 0.7 }}>ESC</span>
-            </button>
-          </div>
-        </header>
-        <div className="sf-modal-body sf-pane-scroll">{props.children}</div>
-        {props.footer && <footer className="sf-modal-foot">{props.footer}</footer>}
+            <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              {props.headerActions}
+              <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={props.onClose}>
+                关闭 <span className="sf-mono" style={{ fontSize: 16, opacity: 0.7 }}>ESC</span>
+              </button>
+            </div>
+          </header>
+          <div className="sf-modal-body sf-pane-scroll">{props.children}</div>
+          {props.footer && <footer className="sf-modal-foot">{props.footer}</footer>}
+        </div>
       </div>
-    </div>
+    </OverlayPortal>
   );
 }
 
@@ -299,13 +308,13 @@ export function MetricCard(props: {
   return (
     <div className="sf-well" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 3 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-        <span style={{ fontSize: 11.5, color: "var(--sf-ink-3)", fontWeight: 500 }}>{props.label}</span>
+        <span style={{ fontSize: 16, color: "var(--sf-ink-3)", fontWeight: 500 }}>{props.label}</span>
         {props.tone && props.tone !== "neutral" && <StatusDot tone={props.tone} />}
       </div>
       <div
         className="sf-mono"
         style={{
-          fontSize: 21,
+          fontSize: 26,
           fontWeight: 700,
           letterSpacing: "-0.02em",
           color: "var(--sf-ink)",
@@ -314,7 +323,7 @@ export function MetricCard(props: {
       >
         {props.value}
       </div>
-      {props.hint && <div style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>{props.hint}</div>}
+      {props.hint && <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>{props.hint}</div>}
     </div>
   );
 }
@@ -327,11 +336,11 @@ export function SectionHeader(props: {
   return (
     <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
       <div>
-        <h2 style={{ margin: 0, fontSize: 16, fontWeight: 700, letterSpacing: "-0.015em", color: "var(--sf-ink)" }}>
+        <h2 style={{ margin: 0, fontSize: 20, fontWeight: 700, letterSpacing: "-0.015em", color: "var(--sf-ink)" }}>
           {props.title}
         </h2>
         {props.subtitle && (
-          <p style={{ margin: "2px 0 0", fontSize: 12, color: "var(--sf-ink-3)" }}>{props.subtitle}</p>
+          <p style={{ margin: "2px 0 0", fontSize: 16, color: "var(--sf-ink-3)" }}>{props.subtitle}</p>
         )}
       </div>
       {props.actions && <div style={{ display: "flex", alignItems: "center", gap: 7 }}>{props.actions}</div>}
@@ -390,10 +399,10 @@ export function ErrorBanner(props: {
       }}
     >
       <div>
-        <div style={{ fontWeight: 600, fontSize: 12.5 }} title={props.code}>
+        <div style={{ fontWeight: 600, fontSize: 16 }} title={props.code}>
           {errorBannerHeading(props.code)}
         </div>
-        <div style={{ fontSize: 12, marginTop: 1 }}>{props.message}</div>
+        <div style={{ fontSize: 16, marginTop: 1 }}>{props.message}</div>
       </div>
       {props.onRetry && (
         <button type="button" className="sf-btn sf-btn-sm" onClick={props.onRetry}>
@@ -418,7 +427,7 @@ export function NoticeBanner(props: {
         background: "var(--sf-ok-soft)",
         border: "1px solid var(--sf-ok-border)",
         color: "var(--sf-ok)",
-        fontSize: 12.5,
+        fontSize: 16,
         display: "flex",
         justifyContent: "space-between",
         alignItems: "center",

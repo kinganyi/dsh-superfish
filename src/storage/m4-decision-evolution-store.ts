@@ -1512,13 +1512,17 @@ export class M4DecisionEvolutionStore {
     const vaultAnalyzedDocs = Number(this.controlDb.prepare("SELECT count(*) AS n FROM sf_vault_doc_meta").get()?.n ?? 0);
     let corpusTotalSegments = 0;
     try {
-      // v2.6 coverage-only subtraction rewrite (audit "改写 1"): the original JOIN against
-      // `corpus_session` existed ONLY to exclude analyst sessions, yet it forced a random table
-      // lookup for all 133,439 dialogue rows (3,523 ms E2E / 8,913 ms cold). The set of analyst
-      // sessions is tiny by design (0 rows in the 503 MB production copy), so:
-      //     (all dialogue segments) - (dialogue segments owned by analyst sessions)
-      // is answered entirely from covering partial indexes (`ix_cseg_dialogue_id` and
-      // `ix_cseg_dialogue_host_sess` + `ix_cses_analyst_lookup`) => measured 4.63 ms.
+      // v2.6 coverage-only subtraction rewrite (audit "改写 1") kept intact for performance:
+      //     (all dialogue segments) - (dialogue segments owned by excluded sessions)
+      // is answered from covering partial indexes (`ix_cseg_dialogue_id`,
+      // `ix_cseg_dialogue_host_sess`) without a random lookup per dialogue row (the naive
+      // JOIN over 133,439 rows measured 3,523 ms E2E / 8,913 ms cold).
+      //
+      // v2.8 会话身份分级：被减集合同时覆盖 analyst 会话与子代理会话
+      // （`is_analyst=1 OR origin='subagent' OR delegation_depth>0`）。JOIN 由稀疏的
+      // `corpus_session` 驱动（生产约 2k 行），每段只可能命中一行（PK host+session_id），
+      // 因此与「LEFT JOIN 后 WHERE 排除」的语义完全等价（含缺 session 行的孤儿段：
+      // 它们既不在总数里被错误排除，也不在被减集合里出现）。
       const overviewRow = this.corpusDb
         .prepare(
           `SELECT
@@ -1529,14 +1533,27 @@ export class M4DecisionEvolutionStore {
                   JOIN corpus_segment c
                     ON c.host = s.host AND c.session_id = s.session_id
                    AND c.record_kind = 'dialogue' AND c.shadowed = 0
-                  WHERE s.is_analyst = 1),
+                  WHERE COALESCE(s.is_analyst, 0) = 1
+                     OR COALESCE(s.origin, 'main') = 'subagent'
+                     OR COALESCE(s.delegation_depth, 0) <> 0),
                  0) AS n`,
         )
         .get();
       corpusTotalSegments = Math.max(0, Number(overviewRow?.n ?? 0));
     } catch {
+      // Fallback: same main-session-only predicate (subagents + analyst excluded).
       corpusTotalSegments = Number(
-        this.corpusDb.prepare("SELECT count(*) AS n FROM corpus_segment WHERE shadowed = 0").get()?.n ?? 0,
+        this.corpusDb
+          .prepare(
+            `SELECT count(*) AS n
+               FROM corpus_segment c
+               LEFT JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
+              WHERE c.shadowed = 0
+                AND COALESCE(s.is_analyst, 0) = 0
+                AND COALESCE(s.origin, 'main') <> 'subagent'
+                AND COALESCE(s.delegation_depth, 0) = 0`,
+          )
+          .get()?.n ?? 0,
       );
     }
     const corpusTriagedSegments = Number(

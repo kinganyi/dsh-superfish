@@ -89,15 +89,15 @@ export function QuestionTicketCard(props: {
           <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
           {ticket.streamName && <Badge tone="neutral">{ticket.streamName}</Badge>}
         </div>
-        <span style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+        <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
           提问者：{ticket.sourceBotName ?? "执行成员"}
           {ticket.leaderBotName ? ` → ${ticket.leaderBotName}` : ""}
         </span>
       </div>
 
       {ticket.leaderContext && (
-        <div style={{ fontSize: 12.5, color: "var(--sf-ink)", background: "var(--sf-surface)", padding: "7px 9px", borderRadius: 3, border: "1px solid var(--sf-border)" }}>
-          <strong style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>负责人背景说明：</strong>
+        <div style={{ fontSize: 16, color: "var(--sf-ink)", background: "var(--sf-surface)", padding: "7px 9px", borderRadius: 3, border: "1px solid var(--sf-border)" }}>
+          <strong style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>负责人背景说明：</strong>
           <div>{ticket.leaderContext}</div>
           {ticket.recommendation && (
             <div style={{ marginTop: 4, color: "var(--sf-accent)" }}>建议方案：{ticket.recommendation}</div>
@@ -109,7 +109,7 @@ export function QuestionTicketCard(props: {
         const picked = selectedMap[q.id] ?? [];
         return (
           <div key={q.id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <div style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink)" }}>
+            <div style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink)" }}>
               {q.header ? `【${q.header}】` : ""}
               {q.question}
             </div>
@@ -124,7 +124,7 @@ export function QuestionTicketCard(props: {
                           key={opt.label}
                           type="button"
                           className={`sf-btn ${active ? "sf-btn-primary" : ""}`}
-                          style={{ fontSize: 12 }}
+                          style={{ fontSize: 16 }}
                           onClick={() => toggleOption(q.id, opt.label, q.multiSelect)}
                           title={opt.description}
                         >
@@ -168,7 +168,7 @@ export function QuestionTicketCard(props: {
         </div>
       ) : (
         ticket.answers && ticket.answers.length > 0 && (
-          <div style={{ fontSize: 12, color: "var(--sf-ok)", background: "var(--sf-ok-soft)", padding: "6px 9px", borderRadius: 6 }}>
+          <div style={{ fontSize: 16, color: "var(--sf-ok)", background: "var(--sf-ok-soft)", padding: "6px 9px", borderRadius: 6 }}>
             已由 {ticket.handledByKind === "human" ? "您（所有者）" : (ticket.leaderBotName ?? "负责人")} 答复：
             {ticket.answers.map((a) => [...a.selected, ...(a.custom ? [a.custom] : [])].join(" / ")).filter(Boolean).join("；")}
           </div>

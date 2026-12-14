@@ -369,12 +369,17 @@ export const SCOPED_PANEL_CSS = `
   height: 100%;
   width: 100%;
   position: relative;
+  /* 布局断点必须看「面板自己的宽度」，不能看浏览器视口宽度：
+     DSH 的面板比视口窄一个侧栏（约 355px），用 @media 会导致断点永远晚到。
+     设成 inline-size 容器后，下面的 @container sfpanel (max-width: …) 才会随面板真实宽度生效。 */
+  container-type: inline-size;
+  container-name: sfpanel;
   display: flex;
   flex-direction: column;
   color: var(--sf-ink);
   font-family: var(--sf-font-sans);
-  font-size: 13.5px;
-  line-height: 1.55;
+  font-size: 16px;
+  line-height: 1.45;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
@@ -394,7 +399,7 @@ export const SCOPED_PANEL_CSS = `
 /* Ambient Code / Electronic Coordinate Backdrop Layer (ultra-delicate, zero visual noise) */
 .sf-bg-telemetry {
   position: absolute;
-  inset: 46px 0 24px 0;
+  inset: 0 0 30px 0;
   pointer-events: none;
   z-index: 0;
   overflow: hidden;
@@ -420,153 +425,9 @@ export const SCOPED_PANEL_CSS = `
   white-space: pre;
 }
 
-/* ═══ Top Mica Navigation Bar ═══ */
-.sf-topbar {
-  height: 46px;
-  padding: 0 14px;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-shrink: 0;
-  position: relative;
-  z-index: 20;
-  background: linear-gradient(180deg, var(--sf-glass-top), var(--sf-glass-bottom));
-  -webkit-backdrop-filter: blur(28px) saturate(195%);
-  backdrop-filter: blur(28px) saturate(195%);
-  border-bottom: 1px solid var(--sf-border);
-  box-shadow: inset 0 -1px 0 var(--sf-glass-rim);
-}
-.sf-brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-.sf-brand-mark {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: var(--sf-r-ctrl);
-  background: linear-gradient(135deg, rgba(var(--sf-zone-rgb), 0.18), rgba(var(--sf-zone-rgb), 0.04));
-  border: 1px solid rgba(var(--sf-zone-rgb), 0.32);
-  color: var(--sf-zone-accent);
-  box-shadow: inset 0 1px 0 var(--sf-glass-rim);
-}
-.sf-brand-name {
-  font-size: 13.5px;
-  font-weight: 700;
-  letter-spacing: 0.01em;
-  color: var(--sf-ink);
-}
-.sf-ver {
-  font-family: var(--sf-font-mono);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.05em;
-  color: var(--sf-zone-accent);
-  padding: 1px 5px;
-  border-radius: var(--sf-r-micro);
-  background: var(--sf-zone-soft);
-  border: 1px solid rgba(var(--sf-zone-rgb), 0.25);
-}
-
-.sf-nav {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  min-width: 0;
-}
-.sf-nav-sep {
-  width: 1px;
-  height: 15px;
-  background: var(--sf-border);
-  margin: 0 6px;
-  flex-shrink: 0;
-}
-.sf-nav-item {
-  appearance: none;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--sf-ink-2);
-  font: inherit;
-  font-size: 12.5px;
-  font-weight: 600;
-  padding: 5px 11px;
-  border-radius: var(--sf-r-ctrl);
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  white-space: nowrap;
-  position: relative;
-  transition:
-    color var(--sf-dur-fast) var(--sf-ease),
-    background var(--sf-dur-fast) var(--sf-ease),
-    border-color var(--sf-dur-fast) var(--sf-ease),
-    transform var(--sf-dur-fast) var(--sf-spring);
-}
-.sf-nav-item:hover {
-  color: var(--sf-ink);
-  background: var(--sf-surface-hover);
-}
-.sf-nav-item:active { transform: scale(0.975); }
-.sf-nav-item[aria-selected="true"] {
-  color: var(--sf-zone-accent);
-  background: var(--sf-glass-solid);
-  border-color: rgba(var(--sf-zone-rgb), 0.30);
-  box-shadow:
-    inset 0 1px 0 var(--sf-glass-rim),
-    0 3px 10px -5px rgba(var(--sf-zone-rgb), 0.55);
-}
-.sf-nav-item[aria-selected="true"]::after {
-  content: "";
-  position: absolute;
-  left: 6px;
-  right: 6px;
-  bottom: -1px;
-  height: 2px;
-  background: linear-gradient(90deg, var(--sf-zone-accent), var(--sf-zone-accent-2));
-}
-.sf-nav-item--secondary {
-  font-weight: 500;
-  color: var(--sf-ink-3);
-  padding: 5px 9px;
-}
-.sf-nav-item--secondary[aria-selected="true"] {
-  font-weight: 600;
-  color: var(--sf-zone-accent);
-}
-.sf-nav-led {
-  width: 5px;
-  height: 5px;
-  border-radius: 1.5px;
-  background: var(--sf-border-strong);
-  transition: all var(--sf-dur) var(--sf-ease);
-}
-.sf-nav-item[aria-selected="true"] .sf-nav-led {
-  background: var(--sf-zone-accent);
-  box-shadow: 0 0 8px rgba(var(--sf-zone-rgb), 0.85);
-}
-.sf-nav-count {
-  font-family: var(--sf-font-mono);
-  font-size: 11px;
-  font-weight: 700;
-  line-height: 1;
-  padding: 2px 5px;
-  border-radius: var(--sf-r-micro);
-  background: var(--sf-zone-accent);
-  color: var(--sf-ink-inv);
-}
-.sf-topbar-right {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex-shrink: 0;
-}
+/* 顶栏已退役：主区贴顶，导航只留左缘悬停热区。
+   整条 56px Mica 横条连同其品牌块与横向页签一并删除 —— src/** 里已经没有任何地方引用它们，
+   它们也是全表中唯一一条落在层级白名单之外的堆叠规则。 */
 
 .sf-main {
   flex: 1;
@@ -589,8 +450,8 @@ export const SCOPED_PANEL_CSS = `
 
 /* ═══ Bottom Electronic Telemetry Status Rail (24px) ═══ */
 .sf-statusbar {
-  height: 24px;
-  padding: 0 14px;
+  height: 30px;
+  padding: 0 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -603,7 +464,7 @@ export const SCOPED_PANEL_CSS = `
   backdrop-filter: blur(22px) saturate(180%);
   border-top: 1px solid var(--sf-hairline);
   font-family: var(--sf-font-mono);
-  font-size: 11px;
+  font-size: 16px;
   color: var(--sf-ink-3);
   letter-spacing: 0.03em;
 }
@@ -619,6 +480,31 @@ export const SCOPED_PANEL_CSS = `
   gap: 4px;
   color: var(--sf-ink-2);
 }
+
+/* ═══ Unified Overlay Host (single mount point for every floating surface) ═══
+   .sf-root 的直级子元素（见 components/OverlayHost.tsx 与 App.tsx 接线）。
+   position: absolute + inset: 0 ⇒ 它的 rect 恒等于面板 rect，因此宿主内部的浮层
+   坐标系统一以「面板左上角」为原点，既不会跑到 DSH 外壳侧边栏，也不会被祖先的
+   backdrop-filter / filter / contain:paint 劫持包含块。
+
+   层级白名单（全仓唯一合法取值）：0 / 1 / 2 / 10 / 15 / 40 / 100 / 900
+     0    背景网格与虎鲸底图
+     1    .sf-main 内容层；host 内部的 .sf-modal-backdrop
+     2    host 内部的下拉菜单 / 模态角标（永远压在遮罩之上）
+     10   前景虎鲸覆盖层（光学水印，绝不拦截指针）
+     15   底部状态栏
+     40   左缘导航热区
+     100  浮层宿主（压过状态栏，低于导航浮层）
+     900  导航浮层（面板内最高层，且不在 host 内部）
+   浮动表面的居中 / 底距在 host 坐标系内计算，故不需要更高的跨上下文数字。 */
+.sf-overlay-host {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 100;
+}
+/* 宿主本身透明不可点，只有真正的浮层内容接管指针事件。 */
+.sf-overlay-host > * { pointer-events: auto; }
 
 /* ═══ Liquid Glass Acrylic Panes (Crisp 4px micro-radius + Optical Specular Bevel) ═══ */
 .sf-glass, .sf-card {
@@ -681,7 +567,7 @@ export const SCOPED_PANEL_CSS = `
 }
 .sf-tech-code {
   font-family: var(--sf-font-mono);
-  font-size: 11px;
+  font-size: 16px;
   font-weight: 600;
   letter-spacing: 0.06em;
   color: var(--sf-zone-accent);
@@ -702,7 +588,7 @@ export const SCOPED_PANEL_CSS = `
   border-radius: var(--sf-r-ctrl);
   padding: 8px 11px;
   font-family: var(--sf-font-mono);
-  font-size: 11.5px;
+  font-size: 16px;
   line-height: 1.65;
   color: var(--sf-ink-2);
   display: flex;
@@ -740,7 +626,7 @@ export const SCOPED_PANEL_CSS = `
   align-items: center;
   gap: 4px;
   font-family: var(--sf-font-mono);
-  font-size: 11px;
+  font-size: 16px;
   font-weight: 600;
   letter-spacing: 0.04em;
   color: var(--sf-ink-2);
@@ -828,9 +714,9 @@ export const SCOPED_PANEL_CSS = `
   background: var(--sf-glass-solid);
   color: var(--sf-ink);
   font: inherit;
-  font-size: 12px;
+  font-size: 16px;
   font-weight: 500;
-  padding: 5px 11px;
+  padding: 7px 13px;
   border-radius: var(--sf-r-ctrl);
   cursor: pointer;
   display: inline-flex;
@@ -924,18 +810,18 @@ export const SCOPED_PANEL_CSS = `
   box-shadow: none;
   color: var(--sf-ink);
 }
-.sf-btn-sm { font-size: 11.5px; padding: 3px 9px; border-radius: var(--sf-r-ctrl); }
+.sf-btn-sm { font-size: 16px; padding: 5px 10px; border-radius: var(--sf-r-ctrl); }
 
 /* ═══ Inputs & Liquid Glass Select (Crisp 3px) ═══ */
 .sf-input, .sf-textarea {
   font: inherit;
-  font-size: 13px;
+  font-size: 16px;
   min-width: 0;
   color: var(--sf-ink);
   background: var(--sf-glass-solid);
   border: 1px solid var(--sf-border);
   border-radius: var(--sf-r-ctrl);
-  padding: 6px 10px;
+  padding: 8px 11px;
   outline: none;
   transition: border-color var(--sf-dur-fast) var(--sf-ease), box-shadow var(--sf-dur-fast) var(--sf-ease);
 }
@@ -944,12 +830,24 @@ export const SCOPED_PANEL_CSS = `
   border-color: var(--sf-zone-accent);
   box-shadow: 0 0 0 2px rgba(var(--sf-zone-rgb), 0.16);
 }
-.sf-textarea { width: 100%; resize: vertical; line-height: 1.55; }
+.sf-textarea {
+  width: 100%;
+  resize: none;
+  line-height: 1.55;
+  /* 随内容自动增高，超过上限后内部滚动（min-height 由 autoGrowTextarea 按 rows 补） */
+  field-sizing: content;
+  max-height: min(42vh, 360px);
+  overflow-y: auto;
+}
+
+/* 全站 textarea 禁用原生拖拽角：它们多在容器底部对齐，往下拖增加高度时会向上顶，手感反直觉。
+   覆盖不带 sf-textarea 类的默认 textarea（默认 resize: both）。 */
+.sf-root textarea { resize: none; }
 
 .sf-select-trigger {
   appearance: none;
   font: inherit;
-  font-size: 12px;
+  font-size: 16px;
   font-weight: 500;
   color: var(--sf-ink);
   background: var(--sf-glass-solid);
@@ -961,7 +859,7 @@ export const SCOPED_PANEL_CSS = `
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 29px;
+  min-height: 34px;
   box-shadow: inset 0 1px 0 var(--sf-glass-rim);
   transition: border-color var(--sf-dur-fast) var(--sf-ease), background var(--sf-dur-fast) var(--sf-ease);
 }
@@ -975,7 +873,9 @@ export const SCOPED_PANEL_CSS = `
 .sf-select-menu {
   max-height: 260px;
   overflow-y: auto;
-  z-index: 160;
+  /* 宿主内部编号 2：永远压在 .sf-modal-backdrop（宿主内 1，含模态内的下拉）之上。
+     定位由组件内联的 position: absolute 决定（坐标相对浮层宿主），CSS 不再写 fixed。 */
+  z-index: 2;
   background: var(--sf-glass-solid);
   -webkit-backdrop-filter: blur(28px) saturate(195%);
   backdrop-filter: blur(28px) saturate(195%);
@@ -993,7 +893,7 @@ export const SCOPED_PANEL_CSS = `
   background: transparent;
   color: var(--sf-ink);
   font: inherit;
-  font-size: 12.5px;
+  font-size: 16px;
   padding: 6px 9px;
   border-radius: var(--sf-r-micro);
   cursor: pointer;
@@ -1007,8 +907,8 @@ export const SCOPED_PANEL_CSS = `
 .sf-select-option[data-active="true"], .sf-select-option:hover { background: var(--sf-surface-hover); }
 .sf-select-option[data-selected="true"] { background: var(--sf-zone-soft); color: var(--sf-zone-accent); font-weight: 600; }
 
-@media (max-width: 720px) {
-  .sf-input, .sf-textarea, .sf-select-trigger { font-size: 16px; }
+@container sfpanel (max-width: 720px) {
+  .sf-input, .sf-textarea, .sf-select-trigger { font-size: 20px; }
 }
 
 /* ═══ Unified Interaction Grammar: InlineEdit, ConfirmAction, Centered Optical Modal ═══ */
@@ -1054,9 +954,11 @@ export const SCOPED_PANEL_CSS = `
 
 /* Centered Optical Liquid Glass Modal (replaces all side-sliding drawers) */
 .sf-modal-backdrop {
-  position: fixed;
+  /* 渲染在 .sf-overlay-host 内 ⇒ 必须是 absolute：宿主是 .sf-root 的直级子元素，
+     inset: 0 因此覆盖整个面板（含底部状态栏），而不是只在 .sf-main 的层叠上下文里。 */
+  position: absolute;
   inset: 0;
-  z-index: 120;
+  z-index: 1;
   background: rgba(6, 11, 22, 0.34);
   -webkit-backdrop-filter: blur(7px);
   backdrop-filter: blur(7px);
@@ -1069,7 +971,7 @@ export const SCOPED_PANEL_CSS = `
 @keyframes sf-fade-in { from { opacity: 0; } to { opacity: 1; } }
 
 .sf-modal-panel {
-  width: min(680px, 94vw);
+  width: min(760px, 94vw);
   max-height: min(82vh, 720px);
   position: relative;
   display: flex;
@@ -1151,13 +1053,15 @@ export const SCOPED_PANEL_CSS = `
 .sf-grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
 .sf-grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
 .sf-brain-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: stretch; }
-@media (max-width: 820px) { .sf-brain-grid { grid-template-columns: minmax(0, 1fr); } }
+@container sfpanel (max-width: 820px) { .sf-brain-grid { grid-template-columns: minmax(0, 1fr); } }
 .sf-split { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 12px; align-items: start; }
-@media (max-width: 860px) { .sf-split { grid-template-columns: minmax(0, 1fr); } }
+@container sfpanel (max-width: 860px) { .sf-split { grid-template-columns: minmax(0, 1fr); } }
 
 .sf-tabs, .sf-subtabs {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
+  max-width: 100%;
   gap: 2px;
   padding: 3px;
   background: var(--sf-surface-well);
@@ -1170,7 +1074,7 @@ export const SCOPED_PANEL_CSS = `
   background: transparent;
   color: var(--sf-ink-2);
   font: inherit;
-  font-size: 12px;
+  font-size: 16px;
   font-weight: 500;
   padding: 4px 10px;
   border-radius: var(--sf-r-micro);
@@ -1221,14 +1125,14 @@ export const SCOPED_PANEL_CSS = `
   white-space: pre-wrap;
   word-break: break-word;
   font-family: var(--sf-font-mono);
-  font-size: 12px;
+  font-size: 16px;
   line-height: 1.65;
   max-height: 360px;
   overflow-y: auto;
 }
 .sf-diff-line {
   font-family: var(--sf-font-mono);
-  font-size: 11.5px;
+  font-size: 16px;
   padding: 1px 8px;
   white-space: pre-wrap;
   word-break: break-word;
@@ -1264,7 +1168,7 @@ export const SCOPED_PANEL_CSS = `
   gap: 14px;
 }
 .sf-proj-goal-text {
-  font-size: 15.5px;
+  font-size: 20px;
   font-weight: 650;
   line-height: 1.42;
   letter-spacing: -0.01em;
@@ -1278,7 +1182,7 @@ export const SCOPED_PANEL_CSS = `
   gap: 12px;
   flex-wrap: wrap;
   font-family: var(--sf-font-mono);
-  font-size: 11px;
+  font-size: 16px;
   color: var(--sf-ink-3);
 }
 .sf-proj-telemetry b {
@@ -1294,9 +1198,11 @@ export const SCOPED_PANEL_CSS = `
   grid-template-columns: minmax(0, 1.18fr) minmax(350px, 0.82fr);
   gap: 10px;
 }
-@media (max-width: 840px) {
+@container sfpanel (max-width: 840px) {
   .sf-proj-shell { overflow-y: auto; }
   .sf-proj-body { grid-template-columns: minmax(0, 1fr); flex: none; }
+  /* 单列堆叠时给右栏一个高度上限：对话消息再多也在窗内滚动，不把整页越撑越长 */
+  .sf-proj-right { height: min(66vh, 560px); min-height: 0; }
 }
 
 .sf-proj-left {
@@ -1341,7 +1247,7 @@ export const SCOPED_PANEL_CSS = `
   min-width: 0;
 }
 .sf-lane-title {
-  font-size: 13px;
+  font-size: 16px;
   font-weight: 600;
   color: var(--sf-ink);
   white-space: nowrap;
@@ -1360,7 +1266,7 @@ export const SCOPED_PANEL_CSS = `
   background: var(--sf-surface-well);
   color: var(--sf-ink-2);
   font: inherit;
-  font-size: 11px;
+  font-size: 16px;
   padding: 2px 7px;
   border-radius: var(--sf-r-micro);
   cursor: pointer;
@@ -1424,7 +1330,7 @@ export const SCOPED_PANEL_CSS = `
 .sf-deck-grid--equal {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
-@media (max-width: 820px) {
+@container sfpanel (max-width: 820px) {
   .sf-deck-shell { overflow-y: auto; }
   .sf-deck-grid,
   .sf-deck-grid--narrow,
@@ -1445,7 +1351,7 @@ export const SCOPED_PANEL_CSS = `
 .sf-deck-col + .sf-deck-col {
   border-left: 1px solid var(--sf-hairline);
 }
-@media (max-width: 820px) {
+@container sfpanel (max-width: 820px) {
   .sf-deck-col + .sf-deck-col {
     border-left: 0;
     border-top: 1px solid var(--sf-hairline);
@@ -1484,7 +1390,7 @@ export const SCOPED_PANEL_CSS = `
 }
 .sf-kpi-cell:last-child { border-right: 0; }
 .sf-kpi-label {
-  font-size: 11px;
+  font-size: 16px;
   color: var(--sf-ink-3);
   display: flex;
   align-items: center;
@@ -1493,7 +1399,7 @@ export const SCOPED_PANEL_CSS = `
 }
 .sf-kpi-val {
   font-family: var(--sf-font-mono);
-  font-size: 17px;
+  font-size: 22px;
   font-weight: 700;
   line-height: 1.15;
   letter-spacing: -0.02em;
@@ -1543,7 +1449,7 @@ export const SCOPED_PANEL_CSS = `
   background: var(--sf-surface-well);
   color: var(--sf-ink-2);
   font: inherit;
-  font-size: 11.5px;
+  font-size: 16px;
   font-weight: 500;
   padding: 3px 8px;
   border-radius: var(--sf-r-micro);
@@ -1612,6 +1518,289 @@ export const SCOPED_PANEL_CSS = `
   flex-direction: column;
   gap: 8px;
 }
+
+/* ═══ Popover Navigation（留在 .sf-root 内，absolute 贴面板左缘；不用 portal）═══
+   顶栏已整体退役：左上角只留一个极简浮标，点开后是「主面板 + 工具条」两层浮层。 */
+/* 左侧整条边缘都是悬停热区（唯一导航入口，无按钮、无第二入口）；
+   浮层本身从左侧中部弹出，热区内的指示条自然居中。 */
+.sf-nav-hotzone {
+  /* 相对 .sf-root 定位（不再是视口），热区与浮层都留在面板内。 */
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 18px;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  cursor: pointer;
+  outline: none;
+}
+.sf-nav-hotzone:focus-visible .sf-nav-hotzone-mark {
+  opacity: 1;
+  background: var(--sf-zone-accent);
+  box-shadow: 0 0 10px rgba(var(--sf-zone-rgb), 0.75);
+}
+.sf-nav-hotzone-mark {
+  width: 3px;
+  height: 56px;
+  border-radius: 1.5px;
+  /* 静默态也不消失：它是「这里有入口」的唯一视觉锚点。
+     状态只靠颜色与长度表达，不走透明度——透明度过渡在浮层合成下不可靠。 */
+  background: var(--sf-ink-3);
+  transition:
+    background 120ms var(--sf-ease),
+    height 120ms var(--sf-ease),
+    box-shadow 120ms var(--sf-ease);
+}
+/* 只由 data-open 驱动：短线与面板必须同帧起步，否则会「线先动完、面板再出面」 */
+.sf-nav-hotzone[data-open="true"] .sf-nav-hotzone-mark {
+  height: 84px;
+  background: var(--sf-zone-accent);
+  box-shadow: 0 0 10px rgba(var(--sf-zone-rgb), 0.75);
+}
+
+
+.sf-navpop-stack {
+  /* 相对 .sf-root 的绝对定位：.sf-root 的 overflow: hidden 天然裁剪，
+     浮层永远出不了面板；不再是 fixed，故不会落到 DSH 外壳的最左侧。 */
+  position: absolute;
+  top: 50%;
+  /* 让开 18px 热区：把手必须始终露在面板左侧，不被自己挡住 */
+  left: 24px;
+  translate: 0 -50%;
+  z-index: 900;
+  width: 252px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  outline: none;
+}
+
+/* 入场交给内容面板：容器只管定位，避免 translate 与 transform 动画互相干扰 */
+.sf-navpop,
+.sf-navpop-tools {
+  animation: sf-navpop-in 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.sf-navpop-tools {
+  animation-delay: 26ms;
+}
+@keyframes sf-navpop-in {
+  from { opacity: 0; transform: translate3d(-16px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+.sf-navpop-stack[data-closing="true"] .sf-navpop,
+.sf-navpop-stack[data-closing="true"] .sf-navpop-tools {
+  animation: sf-navpop-out 90ms cubic-bezier(0.4, 0, 1, 1) both;
+  pointer-events: none;
+}
+@keyframes sf-navpop-out {
+  from { opacity: 1; transform: translate3d(0, 0, 0); }
+  to { opacity: 0; transform: translate3d(-12px, 0, 0); }
+}
+
+/* 条目极短错峰：三项累计只多 20ms，读起来是「一起出现」而不是「逐个飞入」 */
+.sf-navpop-stack .sf-navpop-item,
+.sf-navpop-stack .sf-navpop-tool {
+  animation: sf-navpop-item-in 130ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+.sf-navpop-stack .sf-navpop-item:nth-child(1) { animation-delay: 6ms; }
+.sf-navpop-stack .sf-navpop-item:nth-child(2) { animation-delay: 14ms; }
+.sf-navpop-stack .sf-navpop-item:nth-child(3) { animation-delay: 22ms; }
+@keyframes sf-navpop-item-in {
+  from { opacity: 0; transform: translate3d(-7px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+.sf-navpop-stack[data-closing="true"] .sf-navpop-item,
+.sf-navpop-stack[data-closing="true"] .sf-navpop-tool {
+  animation: none;
+}
+
+.sf-navpop {
+  position: relative;
+  width: 100%;
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  border-radius: var(--sf-r-panel);
+  /* 实底打底保证可读，主题色外描边与强投影负责「浮在正文之上」的分离感 */
+  background: linear-gradient(160deg, var(--sf-glass-top) 0%, var(--sf-surface-well) 100%);
+  -webkit-backdrop-filter: blur(28px) saturate(195%);
+  backdrop-filter: blur(28px) saturate(195%);
+  background-color: var(--sf-surface);
+  border: 1px solid var(--sf-glass-rim);
+  box-shadow:
+    inset 0 1px 0 var(--sf-glass-rim),
+    0 0 0 1px rgba(var(--sf-zone-rgb), 0.16),
+    var(--sf-shadow-md);
+}
+.sf-navpop-item {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--sf-r-ctrl);
+  background: transparent;
+  color: var(--sf-ink);
+  font: inherit;
+  font-size: 16px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background var(--sf-dur-fast) var(--sf-ease),
+    border-color var(--sf-dur-fast) var(--sf-ease);
+}
+.sf-navpop-item[data-active="true"] {
+  background: var(--sf-surface-hover);
+}
+.sf-navpop-item[data-current="true"] {
+  background: var(--sf-zone-soft);
+  border-color: rgba(var(--sf-zone-rgb), 0.28);
+  color: var(--sf-zone-accent);
+  font-weight: 600;
+}
+.sf-navpop-glyph {
+  display: inline-flex;
+  flex-shrink: 0;
+  opacity: 0.9;
+}
+.sf-navpop-item[data-current="true"] .sf-navpop-glyph,
+.sf-navpop-tool[data-current="true"] .sf-navpop-glyph { opacity: 1; }
+.sf-navpop-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sf-navpop-badge {
+  flex-shrink: 0;
+  min-width: 20px;
+  padding: 0 5px;
+  border-radius: var(--sf-r-micro);
+  background: var(--sf-zone-accent);
+  color: var(--sf-ink-inv);
+  font-family: var(--sf-font-mono);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.35;
+  text-align: center;
+}
+
+/* 工具条：主面板下方独立的一条横向胶囊（设置 / 进化） */
+.sf-navpop-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: var(--sf-r-panel);
+  background: linear-gradient(160deg, var(--sf-glass-top) 0%, var(--sf-surface-well) 100%);
+  -webkit-backdrop-filter: blur(28px) saturate(195%);
+  backdrop-filter: blur(28px) saturate(195%);
+  background-color: var(--sf-surface);
+  border: 1px solid var(--sf-glass-rim);
+  box-shadow:
+    inset 0 1px 0 var(--sf-glass-rim),
+    0 0 0 1px rgba(var(--sf-zone-rgb), 0.16),
+    var(--sf-shadow-md);
+}
+.sf-navpop-tool {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 11px;
+  border: 1px solid transparent;
+  border-radius: var(--sf-r-ctrl);
+  background: transparent;
+  color: var(--sf-ink-2);
+  font: inherit;
+  font-size: 16px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background var(--sf-dur-fast) var(--sf-ease),
+    border-color var(--sf-dur-fast) var(--sf-ease),
+    color var(--sf-dur-fast) var(--sf-ease);
+}
+.sf-navpop-tool[data-active="true"] {
+  background: var(--sf-surface-hover);
+  color: var(--sf-ink);
+}
+.sf-navpop-tool[data-current="true"] {
+  background: var(--sf-zone-soft);
+  border-color: rgba(var(--sf-zone-rgb), 0.28);
+  color: var(--sf-zone-accent);
+  font-weight: 600;
+}
+
+/* 顶栏与浮标都已退役：主区贴顶，页面自己的内距负责呼吸 */
+
+/* ═══ 双层点阵虎鲸：背景底层 + 近顶前景覆盖层 ═══
+   两层共享一份解码后的图集像素与同一条 rAF 时间轴（见 components/whale/renderer.ts）；
+   这里只管光学：层级、混合、浓度、穿透。前景层绝不加 backdrop-filter —— 一旦自带滤镜，
+   就会把下方内容整体重新采样成一块毛玻璃，把「水印」变成「挡板」。 */
+.sf-ambient-foreground {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  pointer-events: none;
+  user-select: none;
+  overflow: hidden;
+  contain: paint;
+}
+.sf-whale-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+  filter: grayscale(1);
+  font-family: var(--sf-font-mono);
+}
+
+/* 背景底层：毛玻璃卡片之后的清晰本体 —— 留白处与玻璃缝隙里看得到完整点阵虎鲸 */
+.sf-whale-canvas--bg {
+  z-index: 0;
+  color: var(--sf-ink-2);
+  --sf-whale-code-ink: var(--sf-ink);
+  opacity: 0.24;
+}
+.sf-root[data-theme="dark"] .sf-whale-canvas--bg {
+  color: var(--sf-ink-2);
+  --sf-whale-code-ink: var(--sf-ink);
+  opacity: 0.26;
+}
+
+/* 顶层幽灵：与底层像素级完全重合，只负责让轮廓"穿过"卡片表面不断裂，
+   所以浓度必须压到"隐约"——亮色正片叠底，深色屏幕混合，都绝不与卡片正文抢注意力 */
+.sf-whale-canvas--fg {
+  color: var(--sf-ink-2);
+  --sf-whale-code-ink: var(--sf-ink);
+  opacity: 0.06;
+  mix-blend-mode: multiply;
+}
+.sf-root[data-theme="dark"] .sf-whale-canvas--fg {
+  color: #c2d6ff;
+  --sf-whale-code-ink: #eef4ff;
+  opacity: 0.075;
+  mix-blend-mode: screen;
+}
+
+/* prefers-reduced-motion: reduce 不隐藏容器，也不动透明度 ——
+   renderer 在与其同一份 matchMedia 上静默不播，并监听 change 即时停绘，
+   所以这里没有任何 display:none，布局不会在两套规则之间跳动。 */
 
 /* Reduced motion */
 @media (prefers-reduced-motion: reduce) {

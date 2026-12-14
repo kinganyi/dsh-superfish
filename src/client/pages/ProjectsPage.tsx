@@ -364,13 +364,13 @@ export function ProjectsPage(props: {
                 onChange={setSelectedKey}
                 style={{ minWidth: 168 }}
               />
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 11.5, color: "var(--sf-ink-2)" }}>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 16, color: "var(--sf-ink-2)" }}>
                 <StatusDot tone={STATUS_ZH[project.status]?.tone ?? "neutral"} />
                 {STATUS_ZH[project.status]?.label ?? project.status}
               </span>
             </>
           ) : (
-            <span style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>{loading ? "正在加载项目…" : "暂无项目"}</span>
+            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>{loading ? "正在加载项目…" : "暂无项目"}</span>
           )}
 
           {/* Quick-access management pill buttons (every v1 capability 1 click away) */}
@@ -402,7 +402,7 @@ export function ProjectsPage(props: {
               <span
                 className="sf-mono"
                 style={{
-                  fontSize: 19,
+                  fontSize: 24,
                   fontWeight: 700,
                   color: "var(--sf-zone-accent)",
                   flexShrink: 0,
@@ -452,7 +452,7 @@ export function ProjectsPage(props: {
                   <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
                     <StatusDot tone="danger" />
                     <span className="sf-tech-code">// 01</span>
-                    <strong style={{ fontSize: 12.5, fontWeight: 700 }}>需要你处理</strong>
+                    <strong style={{ fontSize: 16, fontWeight: 700 }}>需要你处理</strong>
                     <CoordTag tone="accent">{`${attentionTotal} 项`}</CoordTag>
                   </div>
                   {expandedAttentionId && (
@@ -475,7 +475,7 @@ export function ProjectsPage(props: {
                         <div className="sf-alert-strip" data-tone="warn" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                             <Badge tone="warn">总目标草案</Badge>
-                            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                               {gp.title}
                             </span>
                           </div>
@@ -513,7 +513,7 @@ export function ProjectsPage(props: {
                         <div className="sf-alert-strip" data-tone="danger" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                             <Badge tone="danger">必答</Badge>
-                            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                               {headline}
                             </span>
                           </div>
@@ -548,7 +548,7 @@ export function ProjectsPage(props: {
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                         <Badge tone="danger">写面冲突</Badge>
-                        <span style={{ fontSize: 12, fontWeight: 500, color: "var(--sf-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        <span style={{ fontSize: 16, fontWeight: 500, color: "var(--sf-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {ov.reason}
                         </span>
                       </div>
@@ -565,7 +565,7 @@ export function ProjectsPage(props: {
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                         <Badge tone="warn">巡检告警</Badge>
-                        <span style={{ fontSize: 12, fontWeight: 500, color: "var(--sf-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        <span style={{ fontSize: 16, fontWeight: 500, color: "var(--sf-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {`${pa.name}：${pa.alert}`}
                         </span>
                       </div>
@@ -581,7 +581,7 @@ export function ProjectsPage(props: {
               <div className="sf-tech-head">
                 <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
                   <span className="sf-tech-code">// 02</span>
-                  <strong style={{ fontSize: 13, fontWeight: 700 }}>分支工作线</strong>
+                  <strong style={{ fontSize: 16, fontWeight: 700 }}>分支工作线</strong>
                   <CoordTag>{`${activeStreams.length} 活跃 / ${detail.streams.length} 总计`}</CoordTag>
                 </div>
                 <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("streams")}>
@@ -590,7 +590,7 @@ export function ProjectsPage(props: {
               </div>
 
               {detail.streams.length === 0 ? (
-                <div style={{ padding: "18px 14px", fontSize: 12.5, color: "var(--sf-ink-3)" }}>
+                <div style={{ padding: "18px 14px", fontSize: 16, color: "var(--sf-ink-3)" }}>
                   尚未划分分支工作线。
                 </div>
               ) : (
@@ -617,7 +617,7 @@ export function ProjectsPage(props: {
                           <span
                             className="sf-mono"
                             style={{
-                              fontSize: 13,
+                              fontSize: 16,
                               fontWeight: 700,
                               color: s.progress.blockedLeaves > 0 ? "var(--sf-warn)" : "var(--sf-ink)",
                               minWidth: 38,
@@ -638,7 +638,7 @@ export function ProjectsPage(props: {
                         />
 
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                          <div className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)", display: "flex", gap: 10 }}>
+                          <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", display: "flex", gap: 10 }}>
                             <span>完成 {s.progress.doneLeaves}/{s.progress.totalLeaves}</span>
                             <span>进行中 {s.progress.activeLeaves}</span>
                             {s.progress.blockedLeaves > 0 && (
@@ -671,12 +671,12 @@ export function ProjectsPage(props: {
                         {/* Expanded Multi-Session Code-Terminal Timeline Tree */}
                         {isExpanded && (
                           <div className="sf-code-tree" style={{ marginTop: 4 }}>
-                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", color: "var(--sf-ink-3)", fontSize: 11 }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", color: "var(--sf-ink-3)", fontSize: 16 }}>
                               <span>{`stream::${s.key}  // ${streamSessions.length} active-linked session(s)`}</span>
                               <button
                                 type="button"
                                 className="sf-btn sf-btn-ghost sf-btn-sm"
-                                style={{ padding: "0 6px", fontSize: 11 }}
+                                style={{ padding: "0 6px", fontSize: 16 }}
                                 onClick={() => openDrawer("sessions")}
                               >
                                 管理归属
@@ -747,7 +747,7 @@ export function ProjectsPage(props: {
                     {krExpanded ? "▾" : "▸"}
                   </button>
                   <span className="sf-tech-code">// 03</span>
-                  <strong style={{ fontSize: 13, fontWeight: 700 }}>关键成果</strong>
+                  <strong style={{ fontSize: 16, fontWeight: 700 }}>关键成果</strong>
                   <CoordTag>
                     {`${detail.keyResults.filter((k) => k.status === "achieved").length}/${detail.keyResults.length}`}
                   </CoordTag>
@@ -760,7 +760,7 @@ export function ProjectsPage(props: {
               {krExpanded && (
                 <div style={{ padding: "4px 13px 8px" }}>
                   {detail.keyResults.length === 0 ? (
-                    <div style={{ padding: "10px 0", fontSize: 12, color: "var(--sf-ink-3)" }}>暂无关键成果。</div>
+                    <div style={{ padding: "10px 0", fontSize: 16, color: "var(--sf-ink-3)" }}>暂无关键成果。</div>
                   ) : (
                     detail.keyResults.map((kr) => {
                       const meta = KR_TONE[kr.status] ?? { label: kr.status, tone: "neutral" as const };
@@ -777,15 +777,15 @@ export function ProjectsPage(props: {
                           }}
                         >
                           <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: 12.5, fontWeight: 500, color: "var(--sf-ink)" }}>{kr.title}</div>
-                            <div style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>
+                            <div style={{ fontSize: 16, fontWeight: 500, color: "var(--sf-ink)" }}>{kr.title}</div>
+                            <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                               {kr.streamName ? `${kr.streamName} · ` : ""}
                               {kr.ownerBotName ?? "未指派"}
                             </div>
                           </div>
                           <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
                             <Badge tone={meta.tone}>{meta.label}</Badge>
-                            <span className="sf-mono" style={{ fontSize: 11.5, fontWeight: 600, minWidth: 32, textAlign: "right" }}>
+                            <span className="sf-mono" style={{ fontSize: 16, fontWeight: 600, minWidth: 32, textAlign: "right" }}>
                               {kr.progressPct}%
                             </span>
                           </div>

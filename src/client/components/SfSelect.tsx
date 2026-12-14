@@ -1,13 +1,18 @@
 /**
  * Custom Theme-Aware Dropdown (`<SfSelect>`).
  * Replaces browser native dropdown controls across the entire SuperFish Console
- * with a keyboard-accessible, Light/Dark synced, fixed-positioned popover menu
- * that never gets clipped inside `.sf-pane-scroll` containers.
+ * with a keyboard-accessible, Light/Dark synced popover menu.
+ *
+ * The menu is portalled into the unified `.sf-overlay-host` (`OverlayPortal`) and
+ * positioned `absolute` against that host's box, so it neither gets clipped by a
+ * `.sf-pane-scroll` container nor hijacked by a frosted (`backdrop-filter`) card
+ * that would otherwise become the containing block of a `fixed` descendant.
  */
 import { useCallback, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useFloatingPopover } from "../hooks/useFloatingPopover.ts";
 import { isImeComposing } from "../utils/keyboard.ts";
 import { CheckMarkIcon, ChevronDownIcon } from "./Icons.tsx";
+import { OverlayPortal } from "./OverlayHost.tsx";
 
 export interface SfSelectOption<T extends string = string> {
   readonly value: T;
@@ -131,20 +136,22 @@ export function SfSelect<T extends string = string>(props: {
       </button>
 
       {open && coords && (
-        <div
-          ref={menuRef}
-          role="listbox"
-          className="sf-select-menu"
-          style={{
-            position: "fixed",
-            left: coords.left,
-            minWidth: coords.minWidth,
-            maxHeight: coords.maxHeight,
-            ...(coords.top !== undefined ? { top: coords.top } : {}),
-            ...(coords.bottom !== undefined ? { bottom: coords.bottom } : {}),
-          }}
-        >
-          {props.options.map((opt, idx) => {
+        <OverlayPortal>
+          <div
+            ref={menuRef}
+            role="listbox"
+            className="sf-select-menu"
+            style={{
+              // Coordinates are measured against the overlay host box, not the viewport.
+              position: "absolute",
+              left: coords.left,
+              minWidth: coords.minWidth,
+              maxHeight: coords.maxHeight,
+              ...(coords.top !== undefined ? { top: coords.top } : {}),
+              ...(coords.bottom !== undefined ? { bottom: coords.bottom } : {}),
+            }}
+          >
+            {props.options.map((opt, idx) => {
             const isSelected = opt.value === props.value;
             const isActive = idx === activeIdx;
             return (
@@ -165,14 +172,15 @@ export function SfSelect<T extends string = string>(props: {
                 <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 1, minWidth: 0 }}>
                   <span style={{ fontWeight: isSelected ? 600 : 450, whiteSpace: "nowrap" }}>{opt.label}</span>
                   {opt.hint && (
-                    <span style={{ fontSize: 11, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>{opt.hint}</span>
+                    <span style={{ fontSize: 16, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>{opt.hint}</span>
                   )}
                 </div>
                 {isSelected && <CheckMarkIcon />}
               </button>
             );
-          })}
-        </div>
+            })}
+          </div>
+        </OverlayPortal>
       )}
     </div>
   );

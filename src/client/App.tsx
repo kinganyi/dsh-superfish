@@ -30,9 +30,19 @@ import {
   type SettingsOverviewDto,
 } from "./api.ts";
 import { SuperfishBrandMark } from "./components/Icons.tsx";
+import {
+  IconBots,
+  IconEvolution,
+  IconMemory,
+  IconProjects,
+  IconSettings,
+  NavPopover,
+  type NavPopoverItem,
+} from "./components/NavPopover.tsx";
 import { ErrorBanner, StatusDot } from "./components/Primitives.tsx";
 import { peekSuperfishCache, uiMemory } from "./cache.ts";
 import { isImeComposing } from "./utils/keyboard.ts";
+import { installTextareaAutoGrow } from "./utils/autoGrowTextarea.ts";
 import {
   detectDshDarkMode,
   resolvePalette,
@@ -47,7 +57,9 @@ import { MemoryVaultPage } from "./pages/MemoryVaultPage.tsx";
 import { EvolutionPage } from "./pages/EvolutionPage.tsx";
 import { SettingsPage, type SettingsGroupId } from "./pages/SettingsPage.tsx";
 import { CommandPalette } from "./components/CommandPalette.tsx";
+import { OverlayHost, OverlayHostProvider } from "./components/OverlayHost.tsx";
 import { ProvenanceDrawer } from "./components/ProvenanceDrawer.tsx";
+import { isWhaleBlankClick, useDualPixelWhale } from "./components/AmbientWhale.tsx";
 
 /** Canonical request paths — the SWR cache is keyed by the exact path string. */
 const HEALTH_PATH = "/health";
@@ -125,6 +137,13 @@ export function SuperfishMainPanel(props: {
     return () => {
       mountedRef.current = false;
     };
+  }, []);
+
+  // textarea 随内容自动增高（超过上限内部滚动）：CSS field-sizing 负责伸缩，这里补 rows 最小高度
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return undefined;
+    return installTextareaAutoGrow(root);
   }, []);
 
   const openSearchPalette = useCallback((): void => {
@@ -345,23 +364,102 @@ export function SuperfishMainPanel(props: {
   const zone: ZoneId = activeDef.zone;
   const zoneMeta = palette.zones[zone];
   const readyCount = overview?.counts.readyDecisions ?? 0;
-  const allDbOk = Boolean(health?.ok);
-  const edition = overview?.schemaEdition ?? health?.edition ?? "v2.6";
   const hasOpenOverlay = searchOpen || provenanceTarget !== null;
 
-  const primaryTabs = CONSOLE_TABS.filter((t) => t.primary);
-  const secondaryTabs = CONSOLE_TABS.filter((t) => !t.primary);
+  // The ambient whale is one engine driving two surfaces: the deep backdrop behind the glass,
+  // and the near-top foreground layer above the page content but under every overlay.
+  const whale = useDualPixelWhale(palette.dark);
+
+  // Zone switches repaint the telemetry veins; the whale ink follows that same palette change.
+  useEffect((): void => whale.redraw(), [whale.redraw, zone]);
+
+  // One quiet breach just after the console appears, then stillness until a blank click.
+  useEffect(() => {
+    const id = window.setTimeout(() => whale.play(), 350);
+    return () => window.clearTimeout(id);
+  }, [whale.play]);
+
+  // Clicking blank console space breaches again; a click while playing is dropped, so the
+  // dots ↔ code alternation stays legible instead of restarting on every stray click.
+  const handleBlankClick = useCallback(
+    (event: MouseEvent<HTMLDivElement>): void => {
+      if (isWhaleBlankClick(event)) whale.play();
+    },
+    [whale.play],
+  );
+
+  const [navOpen, setNavOpen] = useState<boolean>(false);
+  const navOpenTimer = useRef<number | null>(null);
+  const navCloseTimer = useRef<number | null>(null);
+
+  const clearNavTimers = useCallback((): void => {
+    if (navOpenTimer.current !== null) {
+      window.clearTimeout(navOpenTimer.current);
+      navOpenTimer.current = null;
+    }
+    if (navCloseTimer.current !== null) {
+      window.clearTimeout(navCloseTimer.current);
+      navCloseTimer.current = null;
+    }
+  }, []);
+
+  /** 左缘悬停：只压 40ms 就展开——延迟过长会让人先看到短线动、面板却还在等。 */
+  const scheduleNavOpen = useCallback((): void => {
+    clearNavTimers();
+    navOpenTimer.current = window.setTimeout(() => setNavOpen(true), 40);
+  }, [clearNavTimers]);
+
+  /** 移开：留 220ms 容错，够从热区挪进面板。 */
+  const scheduleNavClose = useCallback((): void => {
+    clearNavTimers();
+    navCloseTimer.current = window.setTimeout(() => setNavOpen(false), 220);
+  }, [clearNavTimers]);
+
+  /** 鼠标进到面板里：取消收起倒计时。 */
+  const keepNavOpen = useCallback((): void => {
+    clearNavTimers();
+  }, [clearNavTimers]);
+
+  useEffect(() => () => clearNavTimers(), [clearNavTimers]);
+
+  const iconForTab = (id: ConsoleTabId): ReactNode => {
+    if (id === "projects") return <IconProjects />;
+    if (id === "memory") return <IconMemory />;
+    if (id === "bots") return <IconBots />;
+    if (id === "evolution") return <IconEvolution />;
+    return <IconSettings />;
+  };
+
+  /** 主面板竖排三项（核心工作域），浮层里与工具条分开呈现。 */
+  const MAIN_NAV_IDS: readonly ConsoleTabId[] = ["projects", "memory", "bots"];
+  /** 工具条两项：设置在前、进化在后（进化带待办计数）。 */
+  const TOOL_NAV_IDS: readonly ConsoleTabId[] = ["settings", "evolution"];
+
+  const navItemOf = (id: ConsoleTabId): NavPopoverItem => {
+    const tab = CONSOLE_TABS.find((t) => t.id === id) ?? CONSOLE_TABS[0];
+    return {
+      id,
+      label: tab.label,
+      icon: iconForTab(id),
+      ...(id === "evolution" && readyCount > 0 ? { badge: readyCount } : {}),
+    };
+  };
+
+  const mainNavItems: readonly NavPopoverItem[] = MAIN_NAV_IDS.map(navItemOf);
+  const toolNavItems: readonly NavPopoverItem[] = TOOL_NAV_IDS.map(navItemOf);
 
   return (
-    <div
-      ref={rootRef}
-      className="sf-root"
-      data-zone={zone}
-      data-theme={palette.dark ? "dark" : "light"}
-      style={tokensToCssVars(palette, zone)}
-      onMouseMove={handlePointerMove}
-    >
-      <style>{SCOPED_PANEL_CSS}</style>
+    <OverlayHostProvider>
+      <div
+        ref={rootRef}
+        className="sf-root"
+        data-zone={zone}
+        data-theme={palette.dark ? "dark" : "light"}
+        style={tokensToCssVars(palette, zone)}
+        onMouseMove={handlePointerMove}
+        onClick={handleBlankClick}
+      >
+        <style>{SCOPED_PANEL_CSS}</style>
 
       {/* Ambient Precision Crosshair & Electronic Code Texture Layer */}
       <div className="sf-bg-telemetry" aria-hidden="true">
@@ -372,89 +470,38 @@ export function SuperfishMainPanel(props: {
         <div className="sf-bg-code-margin" style={{ bottom: 8, right: 10, textAlign: "right" }}>
           {`ZONE::${zoneMeta.code}\nHASH.CHAIN::OK`}
         </div>
+        {/* Backdrop surface of the dual whale: the deep silhouette behind every glass pane. */}
+        <canvas
+          ref={whale.backgroundRef}
+          className="sf-whale-canvas sf-whale-canvas--bg"
+          data-sf-whale-layer="background"
+          aria-hidden="true"
+        />
       </div>
 
-      <header className="sf-topbar">
-        <div className="sf-brand">
-          <span className="sf-brand-mark">
-            <SuperfishBrandMark size={15} />
-          </span>
-          <span className="sf-brand-name">SuperFish</span>
-          <span className="sf-ver">{edition}</span>
-        </div>
-
-        <nav className="sf-nav" role="tablist" aria-label="SuperFish 主导航">
-          {primaryTabs.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={activeTab === tab.id}
-              className="sf-nav-item"
-              onClick={() => activateTab(tab.id)}
-            >
-              <span className="sf-nav-led" aria-hidden="true" />
-              <span>{tab.label}</span>
-            </button>
-          ))}
-          <span className="sf-nav-sep" aria-hidden="true" />
-          {secondaryTabs.map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={activeTab === tab.id}
-              className="sf-nav-item sf-nav-item--secondary"
-              onClick={() => activateTab(tab.id)}
-            >
-              <span>{tab.label}</span>
-              {tab.id === "evolution" && readyCount > 0 && (
-                <span className="sf-nav-count">{readyCount}</span>
-              )}
-            </button>
-          ))}
-        </nav>
-
-        <div className="sf-topbar-right">
-          <button
-            type="button"
-            className="sf-btn sf-btn-sm"
-            onClick={openSearchPalette}
-            title="全局联合检索（Cmd/Ctrl + K）"
-          >
-            <span>检索</span>
-            <span className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>⌘K</span>
-          </button>
-          <button
-            type="button"
-            className="sf-btn sf-btn-ghost sf-btn-sm"
-            onClick={() => activateTab("settings")}
-            title={health === null ? "正在自检三库状态" : allDbOk ? "控制 / 记忆 / 语料三库健康" : "检测到异常，点击进入系统健康"}
-          >
-            <StatusDot tone={health === null ? "neutral" : allDbOk ? "ok" : "danger"} />
-            <span className="sf-mono" style={{ fontSize: 11 }}>
-              {health === null ? "SYS" : allDbOk ? "三库正常" : "需检查"}
-            </span>
-          </button>
-          <button
-            type="button"
-            className="sf-btn sf-btn-ghost sf-btn-sm"
-            onClick={() => setThemeMode((m) => (m === "dark" ? "light" : m === "light" ? "auto" : "dark"))}
-            title={`主题切换：当前${themeMode === "auto" ? "跟随宿主" : themeMode === "dark" ? "深色" : "浅色"}`}
-          >
-            {themeMode === "dark" ? "深色" : themeMode === "light" ? "浅色" : "自动"}
-          </button>
-          <button
-            type="button"
-            className="sf-btn sf-btn-ghost sf-btn-sm"
-            onClick={() => void refreshCore()}
-            disabled={loading}
-            title="重新读取运行指标与三库体检"
-          >
-            {loading ? "刷新中…" : "刷新"}
-          </button>
-        </div>
-      </header>
+      {/* 主界面无顶栏：左侧中部悬停热区是唯一导航入口，没有第二个按钮 */}
+      <div
+        className="sf-nav-hotzone"
+        data-open={navOpen ? "true" : "false"}
+        role="button"
+        tabIndex={0}
+        aria-label="展开主导航"
+        aria-haspopup="menu"
+        onMouseEnter={scheduleNavOpen}
+        onMouseLeave={scheduleNavClose}
+        onFocus={scheduleNavOpen}
+        onBlur={scheduleNavClose}
+        onKeyDown={(e) => {
+          if (isImeComposing(e)) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            clearNavTimers();
+            setNavOpen((v) => !v);
+          }
+        }}
+      >
+        <span className="sf-nav-hotzone-mark" />
+      </div>
 
       <main className="sf-main">
         {error && (
@@ -478,7 +525,7 @@ export function SuperfishMainPanel(props: {
                 background: "var(--sf-warn-soft)",
                 border: "1px solid var(--sf-warn-border)",
                 color: "var(--sf-warn)",
-                fontSize: 12,
+                fontSize: 16,
               }}
             >
               <span>部分运行指标读取未完成：{partialWarnings.map((w) => w.text).join("；")}</span>
@@ -493,7 +540,7 @@ export function SuperfishMainPanel(props: {
             so re-entry is instant (state, scroll, selected rows and drafts all
             survive) while `isActive` gates polling and hidden requests. */}
         {visitedTabs.has("projects") && (
-          <div style={{ display: activeTab === "projects" ? "block" : "none" }}>
+          <div style={{ display: activeTab === "projects" ? "flex" : "none", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" }}>
             <ProjectsPage
               isActive={activeTab === "projects"}
               openSession={props.openSession}
@@ -503,7 +550,7 @@ export function SuperfishMainPanel(props: {
         )}
 
         {visitedTabs.has("memory") && (
-          <div style={{ display: activeTab === "memory" ? "block" : "none" }}>
+          <div style={{ display: activeTab === "memory" ? "flex" : "none", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" }}>
             <MemoryVaultPage
               isActive={activeTab === "memory"}
               onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
@@ -516,7 +563,7 @@ export function SuperfishMainPanel(props: {
         )}
 
         {visitedTabs.has("bots") && (
-          <div style={{ display: activeTab === "bots" ? "block" : "none" }}>
+          <div style={{ display: activeTab === "bots" ? "flex" : "none", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" }}>
             <BotsFunctionsPage
               isActive={activeTab === "bots"}
               onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
@@ -526,7 +573,7 @@ export function SuperfishMainPanel(props: {
         )}
 
         {visitedTabs.has("evolution") && (
-          <div style={{ display: activeTab === "evolution" ? "block" : "none" }}>
+          <div style={{ display: activeTab === "evolution" ? "flex" : "none", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" }}>
             <EvolutionPage
               isActive={activeTab === "evolution"}
               hasOpenOverlay={hasOpenOverlay}
@@ -537,7 +584,7 @@ export function SuperfishMainPanel(props: {
         )}
 
         {visitedTabs.has("settings") && (
-          <div style={{ display: activeTab === "settings" ? "block" : "none" }}>
+          <div style={{ display: activeTab === "settings" ? "flex" : "none", flexDirection: "column", flex: 1, minHeight: 0, overflow: "hidden" }}>
             <SettingsPage
               isActive={activeTab === "settings"}
               requestedGroup={requestedSettingsGroup}
@@ -553,6 +600,18 @@ export function SuperfishMainPanel(props: {
             />
           </div>
         )}
+
+        {/* Foreground surface of the dual whale. Last child of `.sf-main`, above the page
+            content, below `.sf-statusbar` (15) and every overlay (120 / 900); pointer-events are
+            off, so it is purely optical. */}
+        <div className="sf-ambient-foreground" aria-hidden="true">
+          <canvas
+            ref={whale.foregroundRef}
+            className="sf-whale-canvas sf-whale-canvas--fg"
+            data-sf-whale-layer="foreground"
+            aria-hidden="true"
+          />
+        </div>
       </main>
 
       {/* Bottom Electronic Telemetry Status Rail */}
@@ -584,6 +643,12 @@ export function SuperfishMainPanel(props: {
         </div>
       </footer>
 
+      {/* 统一浮层宿主：`.sf-root` 的直级子元素 + `position: absolute; inset: 0`，
+          因此它的 rect 恒等于面板 rect。模态遮罩（host 内 z-index 1）由此压过
+          `.sf-statusbar`（15），下拉菜单（host 内 z-index 2）压过遮罩；导航浮层留在
+          host 之外，仍是最高层 900。 */}
+      <OverlayHost />
+
       <CommandPalette
         open={searchOpen}
         onClose={() => setSearchOpen(false)}
@@ -594,6 +659,21 @@ export function SuperfishMainPanel(props: {
         onNavigate={(kind, id) => setProvenanceTarget({ kind, id })}
         onClose={() => setProvenanceTarget(null)}
       />
-    </div>
+
+      <NavPopover
+        open={navOpen}
+        mainItems={mainNavItems}
+        toolItems={toolNavItems}
+        current={activeTab}
+        onSelect={(id) => activateTab(id as ConsoleTabId)}
+        onClose={() => {
+          clearNavTimers();
+          setNavOpen(false);
+        }}
+        onHoverStart={keepNavOpen}
+        onHoverEnd={scheduleNavClose}
+      />
+      </div>
+    </OverlayHostProvider>
   );
 }

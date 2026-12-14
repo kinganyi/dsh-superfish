@@ -5,6 +5,7 @@
  * `corpus_segment` nodes, and 100% natural-Chinese node/edge labeling.
  */
 import { useEffect, useState, type ReactNode } from "react";
+import { OverlayPortal } from "./OverlayHost.tsx";
 import {
   fetchSuperfish,
   type CorpusNeighborSegmentDto,
@@ -72,13 +73,13 @@ function NeighborSegmentButton(props: {
             {direction === "before" ? "上文" : "下文"}
           </Badge>
           <Badge tone="neutral">{CORPUS_ROLE_ZH[seg.role] ?? seg.role}</Badge>
-          <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>{seg.loc}</span>
+          <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>{seg.loc}</span>
         </div>
-        <span className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+        <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
           {formatIso(seg.occurredAt, "datetime", "")}
         </span>
       </div>
-      <div style={{ fontSize: 12, color: "var(--sf-ink-2)", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
+      <div style={{ fontSize: 16, color: "var(--sf-ink-2)", whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
         {seg.text.length > 180 ? `${seg.text.slice(0, 180)}…` : seg.text}
       </div>
     </button>
@@ -151,6 +152,8 @@ export function ProvenanceDrawer(props: {
   const totalNeighbors = contextBefore.length + contextAfter.length;
 
   return (
+    /* Portalled into `.sf-overlay-host` so the scrim also dims `.sf-statusbar`. */
+    <OverlayPortal>
     <div
       className="sf-modal-backdrop"
       role="dialog"
@@ -164,7 +167,7 @@ export function ProvenanceDrawer(props: {
         <div className="sf-modal-head">
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <span className="sf-tech-code">// TRACE</span>
-            <strong style={{ fontSize: 14 }}>两跳血缘溯源</strong>
+            <strong style={{ fontSize: 18 }}>两跳血缘溯源</strong>
             <Badge tone="accent">{PROVENANCE_KIND_ZH[normalized.kind] ?? normalized.kind}</Badge>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -183,9 +186,9 @@ export function ProvenanceDrawer(props: {
 
         <div className="sf-modal-body sf-pane-scroll">
           {loading ? (
-            <div style={{ color: "var(--sf-ink-3)", fontSize: 13 }}>正在解析两跳上下游关联…</div>
+            <div style={{ color: "var(--sf-ink-3)", fontSize: 16 }}>正在解析两跳上下游关联…</div>
           ) : err ? (
-            <div role="alert" style={{ color: "var(--sf-danger)", fontSize: 13 }}>
+            <div role="alert" style={{ color: "var(--sf-danger)", fontSize: 16 }}>
               溯源解析失败：{err}
             </div>
           ) : graph ? (
@@ -217,7 +220,7 @@ export function ProvenanceDrawer(props: {
                 </div>
 
                 {showTechId && (
-                  <div className="sf-mono" style={{ color: "var(--sf-ink-3)", fontSize: 11 }}>
+                  <div className="sf-mono" style={{ color: "var(--sf-ink-3)", fontSize: 16 }}>
                     {graph.root.kind}:{graph.root.id}
                   </div>
                 )}
@@ -230,7 +233,7 @@ export function ProvenanceDrawer(props: {
                         display: "flex",
                         flexDirection: "column",
                         gap: 3,
-                        fontSize: 12,
+                        fontSize: 16,
                         color: "var(--sf-ink-2)",
                         padding: "8px 10px",
                         borderRadius: 8,
@@ -259,7 +262,7 @@ export function ProvenanceDrawer(props: {
                         </div>
                       )}
                       {(corpusMeta.pointer || corpusMeta.loc) && (
-                        <div className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
+                        <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
                           门牌位置：{corpusMeta.pointer || `${corpusMeta.loc}${corpusMeta.part ? `.${corpusMeta.part}` : ""}`}
                         </div>
                       )}
@@ -268,14 +271,14 @@ export function ProvenanceDrawer(props: {
                     {/* Full Text Viewer */}
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                        <span style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink-2)" }}>
+                        <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>
                           原始语料正文（{fullText.length} 字 · 非权威原始证据）
                         </span>
                         {isLongFullText && (
                           <button
                             type="button"
                             className="sf-btn"
-                            style={{ fontSize: 11.5, padding: "2px 8px" }}
+                            style={{ fontSize: 16, padding: "2px 8px" }}
                             onClick={() => setFullTextExpanded((v) => !v)}
                           >
                             {fullTextExpanded ? "收起正文" : `展开全文 (${fullText.length} 字)`}
@@ -287,7 +290,7 @@ export function ProvenanceDrawer(props: {
                         style={{
                           maxHeight: fullTextExpanded ? 420 : 210,
                           background: "var(--sf-surface)",
-                          fontSize: 12.5,
+                          fontSize: 16,
                         }}
                       >
                         {displayedFullText || graph.root.excerpt || "（正文为空）"}
@@ -300,7 +303,7 @@ export function ProvenanceDrawer(props: {
                         <button
                           type="button"
                           className="sf-btn"
-                          style={{ alignSelf: "flex-start", fontSize: 11.5, padding: "3px 9px" }}
+                          style={{ alignSelf: "flex-start", fontSize: 16, padding: "3px 9px" }}
                           onClick={() => setShowNeighbors((v) => !v)}
                         >
                           {showNeighbors
@@ -321,7 +324,7 @@ export function ProvenanceDrawer(props: {
 
                             <div
                               style={{
-                                fontSize: 11,
+                                fontSize: 16,
                                 color: "var(--sf-accent)",
                                 fontWeight: 600,
                                 textAlign: "center",
@@ -345,7 +348,7 @@ export function ProvenanceDrawer(props: {
                     )}
                   </div>
                 ) : (
-                  <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)" }}>
+                  <div style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>
                     {graph.root.excerpt || "暂无摘要"}
                   </div>
                 )}
@@ -353,11 +356,11 @@ export function ProvenanceDrawer(props: {
 
               {/* Hop 1 */}
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <strong style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
+                <strong style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>
                   第一跳直接关联 ({graph.hop1.length})
                 </strong>
                 {graph.hop1.length === 0 ? (
-                  <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>暂无直接上下游关联。</div>
+                  <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>暂无直接上下游关联。</div>
                 ) : (
                   graph.hop1.map((edge, idx) => (
                     <button
@@ -372,14 +375,14 @@ export function ProvenanceDrawer(props: {
                           {edge.direction === "upstream" ? "↑ 来源" : edge.direction === "downstream" ? "↓ 指向" : "↔ 关联"}
                         </Badge>
                         <Badge tone="neutral">{PROVENANCE_KIND_ZH[edge.node.kind] ?? edge.node.kind}</Badge>
-                        <strong style={{ fontSize: 13 }}>{edge.node.title}</strong>
+                        <strong style={{ fontSize: 16 }}>{edge.node.title}</strong>
                       </div>
-                      <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
+                      <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                         {labelProvenanceRel(edge.rel)}
                         {edge.node.excerpt ? ` · ${edge.node.excerpt}` : ""}
                       </div>
                       {showTechId && (
-                        <div className="sf-mono" style={{ fontSize: 10.5, color: "var(--sf-ink-3)" }}>
+                        <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                           {edge.node.kind}:{edge.node.id}
                         </div>
                       )}
@@ -391,7 +394,7 @@ export function ProvenanceDrawer(props: {
               {/* Hop 2 */}
               {graph.hop2.length > 0 && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  <strong style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
+                  <strong style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>
                     第二跳扩展上下文 ({graph.hop2.length})
                   </strong>
                   {graph.hop2.map((edge, idx) => (
@@ -404,9 +407,9 @@ export function ProvenanceDrawer(props: {
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <Badge tone="neutral">{PROVENANCE_KIND_ZH[edge.node.kind] ?? edge.node.kind}</Badge>
-                        <strong style={{ fontSize: 12.5 }}>{edge.node.title}</strong>
+                        <strong style={{ fontSize: 16 }}>{edge.node.title}</strong>
                       </div>
-                      <div style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+                      <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                         {labelProvenanceRel(edge.rel)}
                         {edge.node.excerpt ? ` · ${edge.node.excerpt}` : ""}
                       </div>
@@ -419,5 +422,6 @@ export function ProvenanceDrawer(props: {
         </div>
       </div>
     </div>
+    </OverlayPortal>
   );
 }

@@ -99,16 +99,16 @@ export function HealthBackupSection(props: HealthBackupSectionProps): ReactNode 
           return (
             <div key={dbKey} className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                <strong style={{ fontSize: 13.5 }}>{DB_LABEL_ZH[dbKey]}</strong>
+                <strong style={{ fontSize: 16 }}>{DB_LABEL_ZH[dbKey]}</strong>
                 <Badge tone={!info ? "neutral" : info.ok ? "ok" : "danger"}>
                   {!info ? "检测中" : info.ok ? "健康" : "异常"}
                 </Badge>
               </div>
-              <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>
+              <div style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>
                 架构版本 v{info?.version ?? "?"} · 并发模式 {info?.journalMode?.toUpperCase() ?? "?"} ·{" "}
                 {info?.foreignKeys ? "外键约束已启用" : "外键未启用"}
               </div>
-              <div style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>{info?.detail ?? "等待读取…"}</div>
+              <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>{info?.detail ?? "等待读取…"}</div>
             </div>
           );
         })}
@@ -117,7 +117,7 @@ export function HealthBackupSection(props: HealthBackupSectionProps): ReactNode 
       <div className="sf-grid-2">
         <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-            <strong style={{ fontSize: 14 }}>数据完整性与防篡改核验</strong>
+            <strong style={{ fontSize: 18 }}>数据完整性与防篡改核验</strong>
             <button
               type="button"
               className="sf-btn sf-btn-primary"
@@ -136,15 +136,15 @@ export function HealthBackupSection(props: HealthBackupSectionProps): ReactNode 
                 background: "var(--sf-warn-soft)",
                 border: "1px solid var(--sf-warn-border)",
                 color: "var(--sf-warn)",
-                fontSize: 12.5,
+                fontSize: 16,
               }}
             >
               体检数据暂未就绪（{props.doctorError}），请点击右侧按钮重新核验。
             </div>
           ) : !props.doctor ? (
-            <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>正在读取数据完整性校验状态…</div>
+            <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>正在读取数据完整性校验状态…</div>
           ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 13 }}>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6, fontSize: 16 }}>
               <div>
                 内容哈希校准：{" "}
                 <Badge tone={props.doctor.hashCaliber.ok ? "ok" : "danger"}>
@@ -190,25 +190,25 @@ export function HealthBackupSection(props: HealthBackupSectionProps): ReactNode 
                 </Badge>
               </div>
               {doctorDiag?.reconcileDetail && !doctorDiag.reconcileOk && (
-                <div style={{ fontSize: 11.5, color: "var(--sf-warn)" }}>
+                <div style={{ fontSize: 16, color: "var(--sf-warn)" }}>
                   盘面详情：{doctorDiag.reconcileDetail}
                 </div>
               )}
               {doctorDiag?.freshnessDetail && (
-                <div style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>
+                <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                   语料鲜度：{doctorDiag.freshnessDetail}
                 </div>
               )}
             </div>
           )}
-          <div className="sf-mono" style={{ color: "var(--sf-ink-3)", wordBreak: "break-all", fontSize: 11.5 }}>
+          <div className="sf-mono" style={{ color: "var(--sf-ink-3)", wordBreak: "break-all", fontSize: 16 }}>
             数据路径：{props.health?.dataDir ?? "—"}
           </div>
         </div>
 
         <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong style={{ fontSize: 14 }}>分层在线热备份</strong>
+            <strong style={{ fontSize: 18 }}>分层在线热备份</strong>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               <button
                 type="button"
@@ -228,11 +228,11 @@ export function HealthBackupSection(props: HealthBackupSectionProps): ReactNode 
               </button>
             </div>
           </div>
-          <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)" }}>
+          <div style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>
             日常推荐「快速热备」秒级保护控制库与记忆库（自动附带 L2 冷分卷 SHA-256 校验清单）；大改前可选「全量热备」连同全域语料热库一并快照。
           </div>
           {props.backups.length === 0 ? (
-            <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>暂无历史热备份快照。</div>
+            <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>暂无历史热备份快照。</div>
           ) : (
             <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 190 }}>
               {props.backups.slice(0, 6).map((b) => {
@@ -246,7 +246,7 @@ export function HealthBackupSection(props: HealthBackupSectionProps): ReactNode 
                       padding: "7px 10px",
                       borderRadius: 7,
                       background: "var(--sf-surface-subtle)",
-                      fontSize: 12,
+                      fontSize: 16,
                       display: "flex",
                       flexDirection: "column",
                       gap: 3,
@@ -262,7 +262,7 @@ export function HealthBackupSection(props: HealthBackupSectionProps): ReactNode 
                       </span>
                     </div>
                     {((b.skippedDatabases && b.skippedDatabases.length > 0) || volCount > 0) && (
-                      <div style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>
+                      <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                         {b.skippedDatabases && b.skippedDatabases.length > 0
                           ? `已跳过大库：${b.skippedDatabases.join("、")}`
                           : ""}
@@ -282,7 +282,7 @@ export function HealthBackupSection(props: HealthBackupSectionProps): ReactNode 
 
       <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <strong style={{ fontSize: 14 }}>DSH 宿主能力连通状态</strong>
+          <strong style={{ fontSize: 18 }}>DSH 宿主能力连通状态</strong>
           <Badge tone={props.health?.toolsProbe.state === "ok" ? "ok" : "warn"}>
             工具注册表：{props.health?.toolsProbe.state === "ok" ? `${props.health.toolsProbe.count} 个工具` : "独立预览模式"}
           </Badge>

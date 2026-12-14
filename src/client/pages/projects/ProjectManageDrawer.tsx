@@ -391,7 +391,7 @@ export function ProjectManageDrawer(props: {
       {/* ── Create Project ── */}
       {isCreateMode && (
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
+          <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 16 }}>
             <span style={{ color: "var(--sf-ink-2)", fontWeight: 600 }}>项目名称</span>
             <input
               className="sf-input"
@@ -400,11 +400,11 @@ export function ProjectManageDrawer(props: {
               onChange={(e) => setNewName(e.target.value)}
             />
           </label>
-          <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
+          <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 16 }}>
             <span style={{ color: "var(--sf-ink-2)", fontWeight: 600 }}>项目类型</span>
             <SfSelect ariaLabel="项目类型" value={newType} options={TYPE_OPTIONS} onChange={setNewType} />
           </label>
-          <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12.5 }}>
+          <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 16 }}>
             <span style={{ color: "var(--sf-ink-2)", fontWeight: 600 }}>默认项目经理 BOT</span>
             <SfSelect ariaLabel="默认项目经理" value={newPmBotId} options={botOptions} onChange={setNewPmBotId} />
           </label>
@@ -434,7 +434,7 @@ export function ProjectManageDrawer(props: {
           />
           {detail.docs.length > 0 && (
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <div style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink-2)" }}>
+              <div style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>
                 关联项目文档（{detail.docs.length}）
               </div>
               {detail.docs.map((doc) => (
@@ -444,8 +444,8 @@ export function ProjectManageDrawer(props: {
                   style={{ padding: "8px 10px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}
                 >
                   <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 600 }}>{doc.title}</div>
-                    <div className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>
+                    <div style={{ fontSize: 16, fontWeight: 600 }}>{doc.title}</div>
+                    <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
                       {doc.path} · v{doc.version}
                     </div>
                   </div>
@@ -457,7 +457,7 @@ export function ProjectManageDrawer(props: {
               {previewDoc && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 4 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <strong style={{ fontSize: 12.5 }}>{previewDoc.doc.title}</strong>
+                    <strong style={{ fontSize: 16 }}>{previewDoc.doc.title}</strong>
                     <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={() => setPreviewDoc(null)}>
                       收起
                     </button>
@@ -488,7 +488,7 @@ export function ProjectManageDrawer(props: {
       {!isCreateMode && detail && props.tab === "streams" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div className="sf-well" style={{ padding: 11, display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink-2)" }}>新建分支工作线</div>
+            <div style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>新建分支工作线</div>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               <input
                 className="sf-input"
@@ -520,10 +520,10 @@ export function ProjectManageDrawer(props: {
           {detail.streams.map((s: StreamDto) => (
             <div key={s.streamId} className="sf-well" style={{ padding: "10px 12px", display: "flex", flexDirection: "column", gap: 7 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                <strong style={{ fontSize: 13 }}>{s.name}</strong>
+                <strong style={{ fontSize: 16 }}>{s.name}</strong>
                 <Badge tone={s.status === "active" ? "ok" : "neutral"}>{s.status === "active" ? "推进中" : "已归档"}</Badge>
               </div>
-              {s.description && <div style={{ fontSize: 12, color: "var(--sf-ink-2)" }}>{s.description}</div>}
+              {s.description && <div style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>{s.description}</div>}
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                 <SfSelect
                   ariaLabel="调整工作线负责人"
@@ -549,7 +549,7 @@ export function ProjectManageDrawer(props: {
       {!isCreateMode && detail && props.tab === "krs" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div className="sf-well" style={{ padding: 11, display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink-2)" }}>新增关键成果 (KR)</div>
+            <div style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>新增关键成果 (KR)</div>
             <input
               className="sf-input"
               placeholder="成果标题（可验证的交付结果）"
@@ -581,12 +581,12 @@ export function ProjectManageDrawer(props: {
           {detail.keyResults.map((kr) => (
             <div key={kr.krId} className="sf-well" style={{ padding: "10px 12px", display: "flex", flexDirection: "column", gap: 6 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                <strong style={{ fontSize: 13 }}>{kr.title}</strong>
-                <span className="sf-mono" style={{ fontSize: 11.5, fontWeight: 700, color: "var(--sf-zone-accent)" }}>
+                <strong style={{ fontSize: 16 }}>{kr.title}</strong>
+                <span className="sf-mono" style={{ fontSize: 16, fontWeight: 700, color: "var(--sf-zone-accent)" }}>
                   {kr.progressPct}%
                 </span>
               </div>
-              {kr.acceptance && <div style={{ fontSize: 11.5, color: "var(--sf-ink-3)" }}>验收：{kr.acceptance}</div>}
+              {kr.acceptance && <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>验收：{kr.acceptance}</div>}
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <SfSelect
                   ariaLabel="状态"
@@ -606,13 +606,13 @@ export function ProjectManageDrawer(props: {
       {!isCreateMode && detail && props.tab === "sessions" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <span style={{ fontSize: 12.5, fontWeight: 600 }}>待归入会话（{unassigned.length}）</span>
+            <span style={{ fontSize: 16, fontWeight: 600 }}>待归入会话（{unassigned.length}）</span>
             <button type="button" className="sf-btn sf-btn-sm" disabled={busy === "sync"} onClick={() => void handleSyncSessions()}>
               {busy === "sync" ? "同步中…" : "同步宿主会话"}
             </button>
           </div>
           {unassigned.length === 0 ? (
-            <div className="sf-well" style={{ padding: 12, fontSize: 12, color: "var(--sf-ink-3)" }}>
+            <div className="sf-well" style={{ padding: 12, fontSize: 16, color: "var(--sf-ink-3)" }}>
               当前没有未归属项目的游离会话。
             </div>
           ) : (
@@ -621,7 +621,7 @@ export function ProjectManageDrawer(props: {
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                     <StatusDot tone={s.status === "active" ? "accent" : "neutral"} />
-                    <strong style={{ fontSize: 12.5 }}>{s.title || s.sessionId}</strong>
+                    <strong style={{ fontSize: 16 }}>{s.title || s.sessionId}</strong>
                   </div>
                   <CoordTag>{s.botName}</CoordTag>
                 </div>
@@ -640,13 +640,13 @@ export function ProjectManageDrawer(props: {
             ))
           )}
 
-          <div style={{ fontSize: 12.5, fontWeight: 600, marginTop: 4 }}>已归入本项目会话（{detail.sessions.length}）</div>
+          <div style={{ fontSize: 16, fontWeight: 600, marginTop: 4 }}>已归入本项目会话（{detail.sessions.length}）</div>
           {detail.sessions.map((s) => (
             <div key={s.sessionUid} className="sf-well" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 7 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                   <StatusDot tone={s.status === "active" ? "accent" : s.status === "idle" ? "warn" : "neutral"} />
-                  <strong style={{ fontSize: 12.5 }}>{s.title || s.sessionId}</strong>
+                  <strong style={{ fontSize: 16 }}>{s.title || s.sessionId}</strong>
                 </div>
                 {props.openSession && (
                   <button type="button" className="sf-btn sf-btn-sm" onClick={() => props.openSession!(s.sessionId)}>
@@ -673,7 +673,7 @@ export function ProjectManageDrawer(props: {
       {!isCreateMode && detail && props.tab === "roots" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div className="sf-well" style={{ padding: 11, display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink-2)" }}>关联本地工作目录</div>
+            <div style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink-2)" }}>关联本地工作目录</div>
             <input className="sf-input" placeholder="绝对路径（如 I:\\app\\dsh-superfish）" value={rootPath} onChange={(e) => setRootPath(e.target.value)} />
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               <input className="sf-input" style={{ flex: 1 }} placeholder="用途备注（如 主仓库）" value={rootLabel} onChange={(e) => setRootLabel(e.target.value)} />
@@ -695,10 +695,10 @@ export function ProjectManageDrawer(props: {
             <div key={r.rootId} className="sf-well" style={{ padding: "9px 11px", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <div style={{ minWidth: 0 }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                  <strong style={{ fontSize: 12.5 }}>{r.label}</strong>
+                  <strong style={{ fontSize: 16 }}>{r.label}</strong>
                   {r.streamName && <Badge tone="accent">{r.streamName}</Badge>}
                 </div>
-                <div className="sf-mono" style={{ fontSize: 11, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>{r.path}</div>
+                <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>{r.path}</div>
               </div>
               <SfConfirmAction label="解除" confirmLabel="确认解除" onConfirm={() => handleRemoveRoot(r.rootId)} />
             </div>
@@ -711,15 +711,15 @@ export function ProjectManageDrawer(props: {
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <div className="sf-well" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>项目名称（点击文字改名）</span>
+              <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>项目名称（点击文字改名）</span>
               <SfInlineEdit
                 value={detail.project.name}
-                style={{ fontSize: 13.5, fontWeight: 700 }}
+                style={{ fontSize: 16, fontWeight: 700 }}
                 onCommit={(next) => handlePatchProject({ name: next }, "修改项目名称")}
               />
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>项目类型</span>
+              <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>项目类型</span>
               <SfSelect
                 ariaLabel="项目类型"
                 value={detail.project.type}
@@ -729,7 +729,7 @@ export function ProjectManageDrawer(props: {
               />
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>推进状态</span>
+              <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>推进状态</span>
               <SfSelect
                 ariaLabel="项目状态"
                 value={detail.project.status}
@@ -739,7 +739,7 @@ export function ProjectManageDrawer(props: {
               />
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>负责人现场代答拦截</span>
+              <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>负责人现场代答拦截</span>
               <button
                 type="button"
                 className={`sf-btn sf-btn-sm ${detail.project.leaderQuestionIntercept ? "sf-btn-primary" : ""}`}
@@ -764,8 +764,8 @@ export function ProjectManageDrawer(props: {
             }}
           >
             <div>
-              <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--sf-danger)" }}>危险操作：删除项目</div>
-              <div style={{ fontSize: 11.5, color: "var(--sf-ink-2)" }}>仅从项目管理索引中移除，不删除磁盘代码。</div>
+              <div style={{ fontSize: 16, fontWeight: 700, color: "var(--sf-danger)" }}>危险操作：删除项目</div>
+              <div style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>仅从项目管理索引中移除，不删除磁盘代码。</div>
             </div>
             <SfConfirmAction
               label="删除项目"
