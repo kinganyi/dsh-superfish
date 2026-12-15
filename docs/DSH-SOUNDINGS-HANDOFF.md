@@ -4,6 +4,14 @@
 
 **当前有一项独立于代码测试的发布阻断。** 桌面 profile 的声明路径和实际可解析路径不一致。可以先做独立集成和测试，核对完装载路径并获得用户对预览的发布确认后再更新正式环境。本交接文档不授予发布权限。
 
+> **集成核验补记（2026-12-16 01:25，集成侧维护者）**：独立集成工作树为 `I:\app\codex\worktrees\soundings-integration-20261216\dsh-superfish`，分支 `integrate/soundings-20261216`，提交链 `38b600e → 6805062（实现）→ bbbdc8e（文档）→ d10e9c0（集成期审查修复）`；主线 `I:\app\dsh-superfish` 仍停在 `38b600e`、未动。原交接中的“实现提交 0c2a9a9 / soundings 工作树 / 交付树 51/51”仍是对原交付树的记录；集成树已在完整双运行时下重跑并通过 51/51（系统 Node + DSH Electron Node，含 `verify-companion-store`、`verify-companion-inquiry` 与 `verify-v24-steering` 23/23）。`scripts/verify-all.mjs` 已改为**缺第二运行时默认失败**（仅显式 `DSH_ALLOW_SINGLE_RUNTIME=1` 才允许单运行时诊断），`scripts/toolchain.mjs` 会自动从 `DSH_ELECTRON`、`DSH_HOME` 或仓库祖先的 `DSH-Home/app` 查找 Electron。  
+>
+> **profile 阻断的最新实测（2026-12-16 01:06）**：`I:\app\DSH-Home\home\profiles\desktop\node_modules\dsh-superfish` 是符号链接（不是 junction），创建/修改时间 `2026-12-15 22:46:52`，目标 `..\..\..\..\..\superfish\dsh-plugin` → 实际 `I:\app\superfish\dsh-plugin`（旧版 0.2.0）；而 profile `package.json` 的依赖声明是 `link:I://app//dsh-superfish`（2.9.0）且 `dsh.profile.bundles` 含 `dsh-superfish`。`scripts/check-profile-resolution.mjs`（Electron Node，只读）返回 `ok:false`；安装锚点 `app.asar/package.json` 的 5 个解析路径均不命中。当前运行中的 DSH 是 21:14 启动的进程，仍持有新能力的内存态；**下次重启会加载 0.2.0，除非在用户同意的维护窗口修复该链接**。本集成过程未修改 profile/生产库。  
+>
+> **集成期修复（d10e9c0）**：①默认关闭“允许模型按需查阅”时，明确的本机查询（项目进展/系统状态/进化回顾/未完约定/我的共同记忆等）由本机直接回答、不调用模型；②显式勾选“带上之前选仅本地的问答”时，即使一般查阅开关关闭也携带这些本地问答（含带来源的答复）；③接续窗口改为真正取“最近 7 轮可用问答”；④修复快捷对话弹窗反馈被 modal 遮挡、超长“存为记录”静默截断、本地模式前史提示误导、修订时展示原消息依据、主页来源深链 paused/archived 项目；⑤存储时钟范围校验（拒绝 24:00/23:60 顺延）、companion 请求体上限 256 KiB 且 413 文案用 KiB、搜索 q 截断不再切坏代理对；⑥来源引用增加内容签名，引用记录/知识文档/记忆正文变化后旧答案不再重放进模型上下文。  
+>
+> **已知边界**：未修 P2/P3（设置类建议确认态在本机重开线程后仍可再次确认；浏览器前进/后退/刷新不保持页面状态；`overview/health/evolution` 来源点击只切到设置页无分组；真实 DSH 的 owner 身份传递、模型目录与真机交互仍待发布后验收）。未修改 `docs/SUPERFISH-NEXT.md` 的路线表（明确是后续阶段）。
+
 | 项目 | 值 |
 | --- | --- |
 | 主仓 | `I:\app\dsh-superfish`，包版本保持 2.9.0 |
