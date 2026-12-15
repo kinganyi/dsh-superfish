@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../components/BusyLabel.tsx";
 /**
  * 项目资产与治理抽屉 (`v2/src/client/pages/projects/ProjectManageDrawer.tsx`)。
  *
@@ -422,7 +423,7 @@ export function ProjectManageDrawer(props: {
               disabled={!newName.trim() || busy === "create"}
               onClick={() => void handleCreateProject()}
             >
-              {busy === "create" ? "创建中…" : "确认创建"}
+              <BusyLabel busy={busy === "create"} pending="创建中…">确认创建</BusyLabel>
             </button>
           </div>
         </div>
@@ -519,7 +520,7 @@ export function ProjectManageDrawer(props: {
                 disabled={!streamName.trim() || busy === "stream"}
                 onClick={() => void handleCreateStream()}
               >
-                {busy === "stream" ? "创建中…" : "+ 新增工作线"}
+                <BusyLabel busy={busy === "stream"} pending="创建中…">+ 新增工作线</BusyLabel>
               </button>
             </div>
           </div>
@@ -580,7 +581,7 @@ export function ProjectManageDrawer(props: {
                 disabled={!krTitle.trim() || busy === "kr"}
                 onClick={() => void handleCreateKr()}
               >
-                {busy === "kr" ? "保存中…" : "+ 新增关键成果"}
+                <BusyLabel busy={busy === "kr"} pending="保存中…">+ 新增关键成果</BusyLabel>
               </button>
             </div>
           </div>
@@ -618,7 +619,7 @@ export function ProjectManageDrawer(props: {
               <button className="sf-chip" data-active={assigned} aria-pressed={assigned} onClick={()=>setAssigned(true)}>本项目 {detail.sessions.length}</button>
             </div>
             <button type="button" className="sf-btn sf-btn-sm" disabled={busy === "sync"} onClick={() => void handleSyncSessions()}>
-              {busy === "sync" ? "同步中…" : "同步宿主会话"}
+              <BusyLabel busy={busy === "sync"} pending="同步中…">同步宿主会话</BusyLabel>
             </button>
           </div>
           <input type="search" className="sf-input" value={find} onChange={e=>setFind(e.target.value)} aria-label="筛选会话" placeholder="输入会话标题、BOT 或路径" />

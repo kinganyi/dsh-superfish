@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../../components/BusyLabel.tsx";
 /**
  * Dual-Brain Side-by-Side Knowledge Graph Container (`src/client/pages/memory/graph/DualBrainGraphTab.tsx`).
  *
@@ -109,15 +110,15 @@ export function DualBrainGraphTab(props: DualBrainGraphTabProps): ReactNode {
         <div className="atlas-row">
           <button type="button" className="sf-btn sf-btn-sm" disabled={backfillingTags || loading}
             onClick={() => void handleBackfillTags()}>
-            {backfillingTags ? "回填中…" : "回填知识库标签"}
+            <BusyLabel busy={backfillingTags} pending="回填中…">回填知识库标签</BusyLabel>
           </button>
           <button type="button" className="sf-btn sf-btn-sm" disabled={buildingLinks || loading}
             onClick={() => void handleBuildLinks()}>
-            {buildingLinks ? "构建中…" : "构建记忆关联边"}
+            <BusyLabel busy={buildingLinks} pending="构建中…">构建记忆关联边</BusyLabel>
           </button>
           <button type="button" className="sf-btn sf-btn-soft sf-btn-sm" disabled={loading}
             onClick={() => { void loadGraph(); onOverviewChanged?.(); }}>
-            {loading ? "刷新中…" : "刷新图谱"}
+            <BusyLabel busy={loading} pending="刷新中…">刷新图谱</BusyLabel>
           </button>
         </div>
       </div>

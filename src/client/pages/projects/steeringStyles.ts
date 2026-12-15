@@ -111,9 +111,7 @@ export const steeringStyles = `
   padding:4px 6px; background:var(--sf-zone-soft); border-radius:5px; margin:0 0 7px;
   font-size:12px; color:var(--sf-zone-accent);
 }
-.sf-chat-context[data-error] { color:var(--sf-danger); background:var(--sf-danger-soft); }
 .sf-chat-context span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
-.sf-chat-context[data-error] span { overflow:auto; max-height:54px; white-space:normal; }
 .sf-chat-context .sf-chat-link { color:inherit; }
 .sf-chat-tools { margin-top:8px; gap:4px; }
 .sf-chat-tools .sf-select-trigger {

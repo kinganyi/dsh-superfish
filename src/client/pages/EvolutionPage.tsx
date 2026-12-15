@@ -1,3 +1,5 @@
+import { BusyLabel } from "../components/BusyLabel.tsx";
+import { Feedback, useFeedback } from "../components/Feedback.tsx";
 /**
  * The inbox is the sole critical read. Tasks, corpus counts and diagnostics wait for
  * the analysis view. A keep-alive page stays silent while hidden.
@@ -17,7 +19,7 @@ import {
   type OverviewDto,
 } from "../api.ts";
 
-import { ErrorBanner, NoticeBanner } from "../components/Primitives.tsx";
+import { ErrorBanner } from "../components/Primitives.tsx";
 import { Seascape } from "../components/Seascape.tsx";
 import { CorpusBackfillBanner } from "../components/managed-storage/CorpusBackfillBanner.tsx";
 import { usePolling } from "../hooks/usePolling.ts";
@@ -61,8 +63,7 @@ export function EvolutionPage(props: {
 }): ReactNode {
   const isActive = props.isActive !== false;
   // ── Action feedback (remote data itself is owned by the shared SWR cache) ──
-  const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const { notice, setNotice, error, setError } = useFeedback();
   const [resultId, setResultId] = useState<string | null>(null);
 
   // ── Workbench state ───────────────────────────────────────────────────────
@@ -762,7 +763,7 @@ export function EvolutionPage(props: {
     { id: "engine", title: "分析引擎", count: runningBatchCount },
     { id: "signals", title: "进化信号", count: signals.length },
   ];
-  const alert = error && <ErrorBanner code={error.code} message={error.message} />;
+  const alert = error && <ErrorBanner {...error} onDismiss={() => setError(null)} />;
   const resultReady = resultId && readyList.some(p => p.proposalId === resultId);
   const resultPending = resultId && brewingList.some(p => p.proposalId === resultId);
   const openComposer = (): void => {
@@ -789,29 +790,23 @@ export function EvolutionPage(props: {
             <button key={id} className="sf-tab" type="button" role="tab" id={`ev-tab-${id}`}
               aria-controls="ev-view" aria-selected={view === id} onClick={() => setView(id)}>
               <Glyph name={id} />{title}
-              {inbox && (id !== "engine" || count > 0) &&
-                <span className="ev-count" title={id === "engine" ? "活跃批次" : undefined}>{count}</span>}
+              <span className="ev-count" title={id === "engine" ? "活跃批次" : undefined}>{inbox ? count : "–"}</span>
             </button>
           ))}
         </div>
         <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm ev-end"
           disabled={inboxQuery.isValidating} onClick={() => void reloadAfterMutation()} title="刷新进化数据">
-          <Glyph name="refresh" size={14} />{inboxQuery.isValidating ? "刷新中…" : "刷新"}
+          <Glyph name="refresh" size={14} /><BusyLabel busy={inboxQuery.isValidating} pending="刷新中…">刷新</BusyLabel>
         </button>
       </div>
 
       {inboxError && (
-        <ErrorBanner code={inboxError.code} message={`待拍板队列读取失败，应稍后重试。${inboxError.message}`}
+        <ErrorBanner inline={!inbox} code={inboxError.code} message={`待拍板队列读取失败，应稍后重试。${inboxError.message}`}
           onRetry={() => void refreshInbox()} />
       )}
-      {error && !showComposer && !rejecting && !confirmingAi && (
-        <div className="ev-row ev-feedback">{alert}
-          <button type="button" className="sf-btn sf-btn-sm" onClick={() => setError(null)}>关闭</button>
-        </div>
-      )}
+      {!showComposer && !rejecting && !confirmingAi && alert}
       {notice && (
-        <div className="ev-row ev-feedback">
-          <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />
+        <Feedback key={notice.id} tone="ok" message={notice.message} persistent={!!resultId} onDismiss={() => setNotice(null)}>
           {(resultReady || resultPending) && (
             <button type="button" className="sf-btn sf-btn-sm" disabled={editing} onClick={() => {
               if (resultReady) {
@@ -822,7 +817,7 @@ export function EvolutionPage(props: {
               setNotice(null);
             }}>{resultReady ? "查看待拍板提案" : "查看预检队列"}</button>
           )}
-        </div>
+        </Feedback>
       )}
 
       <section id="ev-view" role="tabpanel" aria-labelledby={`ev-tab-${view}`} className="ev-view">

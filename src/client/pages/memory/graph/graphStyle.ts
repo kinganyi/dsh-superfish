@@ -113,7 +113,7 @@ export const graphStyle = `
 @media(prefers-reduced-motion:reduce){.sf-atlas .atlas-pulse{display:none}}
 /* Use the actual remaining host height. Let very short panes scroll as a unit. */
 @container sf (min-width:796px) {
-  .sf-atlas:has(> .atlas-graph-page:not([hidden])) {height:100%;gap:10px;padding-block:12px}
+  .sf-atlas:has(> .atlas-graph-page:not([hidden])) {height:100%}
   .sf-atlas .atlas-graph-page:not([hidden]),.sf-atlas .atlas-graph {flex:1 0 auto;display:flex;flex-direction:column}
   .sf-atlas .atlas-graph {gap:10px}
   .sf-atlas .atlas-brains {flex:1 0 auto}
@@ -122,7 +122,6 @@ export const graphStyle = `
 }
 .sf-atlas .atlas-pane-switch {display:none}
 @container sf (max-width:795px) {
-  .sf-atlas:has(> .atlas-graph-page:not([hidden])) {gap:8px;padding-block:9px}
   .sf-atlas .atlas-graph {gap:6px}
   .sf-atlas .atlas-graph > .atlas-split > .atlas-meta,.sf-atlas .atlas-zoom-side {display:none}
   .sf-atlas .atlas-pane-switch {
@@ -153,11 +152,6 @@ export const graphStyle = `
   }
 }
 @container sf (max-width:545px) {
-  .sf-atlas:has(> .atlas-graph-page:not([hidden])) .atlas-nav .sf-tabs {
-    width:100%;justify-content:space-between;gap:4px;flex-wrap:nowrap;
-  }
-  .sf-atlas:has(> .atlas-graph-page:not([hidden])) .atlas-nav .sf-tab {font-size:12px;height:33px;flex-shrink:0;gap:3px}
-  .sf-atlas:has(> .atlas-graph-page:not([hidden])) .atlas-nav .sf-tab svg {display:none}
   .sf-atlas .atlas-graph > .atlas-split > .atlas-row {gap:5px;width:100%}
   .sf-atlas .atlas-graph > .atlas-split .sf-btn {flex:auto;padding-inline:4px;font-size:11px}
 }

@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../components/BusyLabel.tsx";
 import { useId, useState, type ReactNode } from "react";
 import type { AnalysisBatchDto, AnalysisOverviewDto, AnalysisGroupKindDto, AiTaskDto } from "../../api.ts";
 import { Badge, LinearProgressBar, StatusDot } from "../../components/Primitives.tsx";
@@ -111,7 +112,7 @@ function BatchRecord({ batch: b, busyId, onAbort, onPull }: Pick<LabProps,"busyI
         <LinearProgressBar percent={pct} height={5} tone={b.status === "done" ? "ok" : failed ? "danger" : "accent"} />
       </div>
       {live ? <button className="sf-btn sf-btn-danger sf-btn-sm" type="button" disabled={busyId !== null}
-        onClick={() => onAbort(b.batchId)}>{busyId === `abort:${b.batchId}` ? "中止中…" : "中止"}</button> :
+        onClick={() => onAbort(b.batchId)}><BusyLabel busy={busyId === `abort:${b.batchId}`} pending="中止中…">中止</BusyLabel></button> :
         failed && <button className="sf-btn sf-btn-sm" type="button" disabled={busyId !== null}
           onClick={() => onPull(b.groupKind, BATCH_SIZE[b.groupKind])}>重试一批</button>}
     </article>
@@ -144,7 +145,7 @@ export function AnalysisLab(props: LabProps): ReactNode {
   const launch = (kind: AnalysisGroupKindDto, label: string): ReactNode => (
     <button type="button" className="sf-btn sf-btn-sm" disabled={busyId !== null}
       onClick={() => { setShowTasks(false); props.onPull(kind, BATCH_SIZE[kind]); }}>
-      <Glyph name="play" size={14} />{busyId === `pull:${kind}` ? "启动中…" : label}
+      <Glyph name="play" size={14} /><BusyLabel busy={busyId === `pull:${kind}`} pending="启动中…">{label}</BusyLabel>
     </button>
   );
   return (
@@ -199,7 +200,7 @@ export function AnalysisLab(props: LabProps): ReactNode {
           </span>
           <button type="button" className="sf-btn sf-btn-primary sf-btn-sm ev-end" disabled={props.ticking}
             onClick={() => { setShowTasks(true); props.onTick(); }}>
-            <Glyph name="play" />{props.ticking ? "执行中…" : "触发一次后台复盘"}
+            <Glyph name="play" /><BusyLabel busy={props.ticking} pending="执行中…">触发一次后台复盘</BusyLabel>
           </button>
         </div>
         {!showTasks ? (

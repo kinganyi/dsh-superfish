@@ -21,17 +21,36 @@ export const aux = `
   border-bottom-color: rgba(var(--sf-zone-rgb), 0.48);
 }
 
-.sf-confirm-wrap {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  position: relative;
+.sf-confirm-trigger[aria-expanded=true] {
+  background: var(--sf-danger-soft);
+  color: var(--sf-danger);
+  border-color: var(--sf-danger-border);
 }
+.sf-confirm-wrap {
+  position: fixed;
+  inset: auto;
+  z-index: 1200;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px;
+  width: max-content;
+  overflow: auto;
+  border-radius: 9px;
+  background: var(--sf-surface);
+  border: 1px solid var(--sf-border);
+  box-shadow: var(--sf-shadow-md);
+  color: var(--sf-ink);
+  font: 13px/1.5 var(--sf-font-sans);
+}
+.sf-confirm-wrap .sf-btn { white-space: normal; overflow-wrap: anywhere; }
+.sf-confirm-wrap .sf-btn:first-child { flex: none; }
 .sf-confirm-bar {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: -2px;
+  bottom: 0;
   height: 2px;
   background: var(--sf-danger);
   transform-origin: left center;

@@ -18,6 +18,11 @@ export const settingsStyles = `
 .sf-sys-panel h2 { font-size:19px; line-height:1.4; }
 .sf-sys-panel p { color:var(--sf-ink-3); font-size:13px; margin:4px 0 0; }
 .sf-config-content { margin-top:10px; }
+.sf-routing-title { display:flex; align-items:center; justify-content:space-between; gap:6px; }
+.sf-routing-title strong { font-size:15px; }
+.sf-routing-title span { font-size:12px; color:var(--sf-ink-3); }
+.sf-routing-form { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.sf-routing-form[data-editing=true] .sf-select-trigger { border-color:var(--sf-zone-accent); }
 .sf-config-content .sf-card { padding:18px; gap:14px; }
 .sf-config-content > div { animation:sf-fade .16s ease-out; }
 .sf-config-extra { padding-top:10px; border-top:1px solid var(--sf-border); }

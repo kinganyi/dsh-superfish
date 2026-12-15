@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../components/BusyLabel.tsx";
 /**
  * Interactive Question Answer Card (`src/client/pages/projects/QuestionTicketCard.tsx`).
  * Lets Owner answer an escalated/blocking execution BOT question directly from the
@@ -162,7 +163,7 @@ export function QuestionTicketCard(props: {
               title={!allAnswered ? "请完整回答全部问题后再提交" : undefined}
               onClick={() => void handleSubmit()}
             >
-              {submitting ? "提交中…" : "提交答复并恢复执行"}
+              <BusyLabel busy={submitting} pending="提交中…">提交答复并恢复执行</BusyLabel>
             </button>
           )}
         </div>

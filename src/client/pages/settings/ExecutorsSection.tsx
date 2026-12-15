@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../components/BusyLabel.tsx";
 /**
  * Settings Group 2: External Executors & Flagship Preset (`src/client/pages/settings/ExecutorsSection.tsx`).
  */
@@ -168,7 +169,7 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
             disabled={busyKey === "preset"}
             onClick={() => void applyFlagshipPreset()}
           >
-            {busyKey === "preset" ? "应用中…" : "应用旗舰主脑预设"}
+            <BusyLabel busy={busyKey === "preset"} pending="应用中…">应用旗舰主脑预设</BusyLabel>
           </button>
         </div>
       </div>
@@ -223,7 +224,7 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
                         disabled={busyKey === `probe:${ex.executorId}`}
                         onClick={() => void probeExecutor(ex.executorId)}
                       >
-                        {busyKey === `probe:${ex.executorId}` ? "探测中…" : "探测可用性"}
+                        <BusyLabel busy={busyKey === `probe:${ex.executorId}`} pending="探测中…">探测可用性</BusyLabel>
                       </button>
                       <button
                         type="button"
@@ -232,7 +233,7 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
                         onClick={() => void dryRunExecutor(ex)}
                         title="不实际执行命令，仅演练 6 层权限与人工审批门"
                       >
-                        {busyKey === `dryrun:${ex.executorId}` ? "测试中…" : "策略干跑测试"}
+                        <BusyLabel busy={busyKey === `dryrun:${ex.executorId}`} pending="测试中…">策略干跑测试</BusyLabel>
                       </button>
                       <InlineConfirmButton
                         label="删除"

@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../components/BusyLabel.tsx";
 /**
  * Settings Group 6: System Health, Integrity Verification & Tiered Hot Backup
  * (`src/client/pages/settings/HealthBackupSection.tsx`).
@@ -216,7 +217,7 @@ export function HealthBackupSection(props: HealthBackupSectionProps): ReactNode 
                 disabled={busyKey === "backup:fast" || busyKey === "backup:full"}
                 onClick={() => void runHotBackup(false)}
               >
-                {busyKey === "backup:fast" ? "快速热备中…" : "快速热备（控制+记忆，秒级）"}
+                <BusyLabel busy={busyKey === "backup:fast"} pending="快速热备中…">快速热备（控制+记忆，秒级）</BusyLabel>
               </button>
               <button
                 type="button"
@@ -224,7 +225,7 @@ export function HealthBackupSection(props: HealthBackupSectionProps): ReactNode 
                 disabled={busyKey === "backup:fast" || busyKey === "backup:full"}
                 onClick={() => void runHotBackup(true)}
               >
-                {busyKey === "backup:full" ? "全量热备中…" : "全量热备（含语料热库）"}
+                <BusyLabel busy={busyKey === "backup:full"} pending="全量热备中…">全量热备（含语料热库）</BusyLabel>
               </button>
             </div>
           </div>

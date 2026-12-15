@@ -21,7 +21,7 @@ export function VaultLedger(props: {
           {links.data && <Badge tone={links.data.length > 0 ? "warn" : "ok"}>{links.data.length} 处断链</Badge>}
         </div>
         <div className="atlas-scroll">
-          {links.error ? <ErrorBanner {...links.error} onRetry={links.refresh} /> :
+          {links.error ? <ErrorBanner inline {...links.error} onRetry={links.refresh} /> :
             links.isLoading ? <Pending label="正在巡检双向链接…" /> :
             !links.data?.length ? <Blank title="双向链接均已解析">当前没有断链。</Blank> :
             links.data.map((bl) => (
@@ -51,7 +51,7 @@ export function VaultLedger(props: {
           <button type="button" className="sf-btn sf-btn-soft sf-btn-sm" onClick={onIngest}>批量录入</button>
         </div>
         <div className="atlas-scroll">
-          {batches.error ? <ErrorBanner {...batches.error} onRetry={batches.refresh} /> :
+          {batches.error ? <ErrorBanner inline {...batches.error} onRetry={batches.refresh} /> :
             batches.isLoading ? <Pending label="正在读取入库记录…" /> :
             !batches.data?.length ? <Blank title="还没有导入记录">录入飞书或 Markdown 原文后，可在这里查看和回滚。</Blank> :
             batches.data.map((batch) => (

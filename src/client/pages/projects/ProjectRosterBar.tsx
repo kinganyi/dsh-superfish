@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../components/BusyLabel.tsx";
 /**
  * Project Role Roster & Native Session Launcher Bar (`src/client/pages/projects/ProjectRosterBar.tsx`).
  *
@@ -386,7 +387,7 @@ export function ProjectRosterBar(props: {
             }
             onClick={() => void handleAssign()}
           >
-            {submittingAssign ? "指派中…" : "确认指派"}
+            <BusyLabel busy={submittingAssign} pending="指派中…">确认指派</BusyLabel>
           </button>
         </div>
       )}
@@ -455,7 +456,7 @@ export function ProjectRosterBar(props: {
                     disabled={isSpawning || isRemoving}
                     onClick={() => void handleSpawn(m)}
                   >
-                    {isSpawning ? "拉起中…" : "拉起原生会话"}
+                    <BusyLabel busy={isSpawning} pending="拉起中…">拉起原生会话</BusyLabel>
                   </button>
                 ) : (
                   props.openSession && (
@@ -482,7 +483,7 @@ export function ProjectRosterBar(props: {
                   title="停用并移除该岗位"
                   onClick={() => void handleRemove(m)}
                 >
-                  {isRemoving ? "移除中…" : "停用"}
+                  <BusyLabel busy={isRemoving} pending="移除中…">停用</BusyLabel>
                 </button>
 
                 {(props.sessions ?? []).some((s) => s.botId === m.botId) && (
@@ -535,7 +536,7 @@ export function ProjectRosterBar(props: {
                         disabled={!rebindDraft || bindingId === m.membershipId}
                         onClick={() => void handleRebind(m)}
                       >
-                        {bindingId === m.membershipId ? "改绑中…" : "确认改绑"}
+                        <BusyLabel busy={bindingId === m.membershipId} pending="改绑中…">确认改绑</BusyLabel>
                       </button>
                     </div>
                   );

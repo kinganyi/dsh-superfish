@@ -32,7 +32,7 @@ export const streamStyles = `
 .sf-stream-caption { padding:12px var(--inset) 0; color:var(--sf-ink-3); font-size:12px; overflow-wrap:anywhere; }
 .sf-streams .sf-logbar,.sf-streams .sf-logbar label,.sf-streams .sf-logrow,.sf-streams .sf-logstate { display:flex; align-items:center; gap:8px; }
 .sf-streams .sf-logbar { flex-wrap:wrap; padding:12px var(--inset); font-size:13px; }
-.sf-streams .sf-logbar label { flex:1; min-width:122px; border-radius:6px; background:var(--sf-bg); color:var(--sf-ink-3); padding:6px 9px; }
+.sf-streams .sf-logbar label { flex:1; min-width:98px; border-radius:6px; background:var(--sf-bg); color:var(--sf-ink-3); padding:6px 9px; }
 .sf-streams .sf-logbar label:focus-within { box-shadow:0 0 0 2px var(--sf-zone-line); }
 .sf-streams .sf-logbar input { background:none; border:none; outline:none; padding:0; flex:1; color:var(--sf-ink); }
 .sf-streams .sf-logbar input::placeholder { color:var(--sf-ink-3); }
@@ -57,7 +57,7 @@ export const streamStyles = `
   .sf-stream-children,.sf-streams .sf-logdetail { animation:sf-fade .18s ease-out; }
 }
 @container sf (max-width:895px) {
-  .sf-stream-children { max-height:430px; overflow:auto; }
+  .sf-stream-children { max-height:430px; overflow:auto; scrollbar-gutter:stable; }
 }
 @container sf (max-width:560px) {
   .sf-streams { --inset:10px; --indent:18px; }

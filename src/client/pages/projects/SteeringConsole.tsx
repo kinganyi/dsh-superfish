@@ -1,3 +1,5 @@
+import { BusyLabel } from "../../components/BusyLabel.tsx";
+import { Feedback } from "../../components/Feedback.tsx";
 import { Fragment, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   fetchSuperfish, jsonRequestInit, type BotBriefDto, type ProjectMembershipDto, type RoomDto,
@@ -292,7 +294,7 @@ export function SteeringConsole(props: {
         footer={<>
           <button type="button" className="sf-btn sf-btn-ghost" disabled={submittingRoom} onClick={() => setCreatingRoom(false)}>取消</button>
           <button type="button" className="sf-btn sf-btn-primary" disabled={!newRoomName.trim() || submittingRoom} onClick={() => void createRoom()}>
-            {submittingRoom ? "创建中…" : "创建并进入"}
+            <BusyLabel busy={submittingRoom} pending="创建中…">创建并进入</BusyLabel>
           </button>
         </>}>
         <label className="sf-chat-room-field">讨论组名称
@@ -303,7 +305,7 @@ export function SteeringConsole(props: {
           <input className="sf-input" value={newRoomTopic} onChange={e => setNewRoomTopic(e.target.value)}
             onKeyDown={onCreateEnter} disabled={submittingRoom} />
         </label>
-        {createError && <div role="alert" style={{ color: "var(--sf-danger)" }}>{createError}</div>}
+        {createError && <Feedback tone="danger" message={createError} onDismiss={() => setCreateError("")} />}
       </SfGlassModal>
       {preview && <SfGlassModal open width={920} title={preview.name || "图片预览"}
         subtitle={Math.ceil(preview.size / 1024) + " KB"} onClose={() => setPreview(null)}>

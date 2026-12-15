@@ -1,3 +1,5 @@
+import { Feedback, FeedbackLayer } from "./Feedback.tsx";
+import { ConfirmPopover } from "./ConfirmPopover.tsx";
 import { useDialog } from "../hooks/useDialog.ts";
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { isImeComposing } from "../utils/keyboard.ts";
@@ -173,44 +175,12 @@ export function SfConfirmAction(props: {
     return () => window.clearTimeout(timer);
   }, [armed, props.timeoutMs]);
 
-  if (!armed) {
-    return (
-      <button
-        type="button"
-        className="sf-btn sf-btn-sm"
-        style={props.buttonStyle}
-        disabled={props.disabled || props.busy}
-        onClick={() => setArmed(true)}
-      >
-        {props.label}
-      </button>
-    );
-  }
-
   return (
-    <span className="sf-confirm-wrap">
-      <button
-        type="button"
-        className="sf-btn sf-btn-danger sf-btn-sm"
-        style={props.buttonStyle}
-        disabled={props.busy || props.disabled}
-        onClick={() => {
-          setArmed(false);
-          void props.onConfirm();
-        }}
-      >
-        {props.busy ? (props.busyLabel ?? "处理中…") : (props.confirmLabel ?? "确认执行")}
-      </button>
-      <button
-        type="button"
-        className="sf-btn sf-btn-ghost sf-btn-sm"
-        disabled={props.busy}
-        onClick={() => setArmed(false)}
-      >
-        {props.cancelLabel ?? "取消"}
-      </button>
-      <span className="sf-confirm-bar" aria-hidden="true" style={{animationDuration:(props.timeoutMs ?? 4000)+"ms"}} />
-    </span>
+    <ConfirmPopover {...props} open={armed} onOpenChange={setArmed} timeoutMs={props.timeoutMs ?? 4000}
+      onConfirm={() => {
+        setArmed(false);
+        void props.onConfirm();
+      }}/>
   );
 }
 
@@ -241,6 +211,7 @@ export function SfGlassModal(props: {
         if (e.target === e.currentTarget) props.onClose();
       }}
     >
+      <FeedbackLayer>
       <div
         className="sf-modal-panel"
         style={props.width ? { width: props.width } : undefined}
@@ -265,6 +236,7 @@ export function SfGlassModal(props: {
         <div className="sf-modal-body sf-pane-scroll">{props.children}</div>
         {props.footer && <footer className="sf-modal-foot">{props.footer}</footer>}
       </div>
+      </FeedbackLayer>
     </div>
   );
 }
@@ -355,7 +327,19 @@ export function ErrorBanner(props: {
   readonly code: string;
   readonly message: string;
   readonly onRetry?: () => void;
+  readonly retryLabel?: string;
+  readonly onDismiss?: () => void;
+  /** Only for a failed query that replaces the entire content of a pane. */
+  readonly inline?: boolean;
 }): ReactNode {
+  if (!props.inline) {
+    return (
+      <Feedback tone="danger" code={props.code} heading={errorBannerHeading(props.code)}
+        message={props.message} onDismiss={props.onDismiss}>
+        {props.onRetry && <button type="button" className="sf-btn sf-btn-sm" onClick={props.onRetry}>{props.retryLabel ?? "重试"}</button>}
+      </Feedback>
+    );
+  }
   return (
     <div
       role="alert"
@@ -382,35 +366,6 @@ export function ErrorBanner(props: {
           重试
         </button>
       )}
-    </div>
-  );
-}
-
-export function NoticeBanner(props: {
-  readonly message: string;
-  readonly onDismiss: () => void;
-  readonly dismissLabel?: string;
-}): ReactNode {
-  return (
-    <div
-      role="status"
-      style={{
-        padding: "7px 12px",
-        borderRadius: 6,
-        background: "var(--sf-ok-soft)",
-        border: "1px solid var(--sf-ok-border)",
-        color: "var(--sf-ok)",
-        fontSize: 13,
-        display: "flex",
-        justifyContent: "space-between",
-        alignItems: "center",
-        gap: 10,
-      }}
-    >
-      <span>{props.message}</span>
-      <button type="button" className="sf-btn sf-btn-sm" onClick={props.onDismiss}>
-        {props.dismissLabel ?? "关闭"}
-      </button>
     </div>
   );
 }
@@ -475,45 +430,11 @@ export function InlineConfirmButton(props: {
     props.onConfirmingChange?.(next);
   };
 
-  if (isConfirming) {
-    return (
-      <span className="sf-confirm-wrap">
-        <button
-          type="button"
-          className="sf-btn sf-btn-danger sf-btn-sm"
-          style={props.buttonStyle}
-          disabled={props.busy}
-          onClick={() => {
-            void Promise.resolve(props.onConfirm()).finally(() => {
-              if (!controlled) setLocalConfirming(false);
-            });
-          }}
-        >
-          {props.busy ? (props.busyLabel ?? "处理中…") : props.confirmLabel}
-        </button>
-        <button
-          type="button"
-          className="sf-btn sf-btn-ghost sf-btn-sm"
-          style={props.buttonStyle}
-          disabled={props.busy}
-          onClick={() => setConfirming(false)}
-        >
-          {props.cancelLabel ?? "取消"}
-        </button>
-      </span>
-    );
-  }
-
   return (
-    <button
-      type="button"
-      className="sf-btn sf-btn-sm"
-      style={props.buttonStyle}
-      disabled={props.disabled || props.busy}
-      onClick={() => setConfirming(true)}
-    >
-      {props.label}
-    </button>
+    <ConfirmPopover {...props} open={!!isConfirming} onOpenChange={setConfirming}
+      onConfirm={() => Promise.resolve(props.onConfirm()).finally(() => {
+        if (!controlled) setLocalConfirming(false);
+      })}/>
   );
 }
 

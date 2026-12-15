@@ -17,8 +17,8 @@ export const CREW_CSS = `
 .sf-crew-row > svg, .sf-crew button > svg { flex:none }
 .sf-root .sf-crew-tabs { max-width:100%; flex-wrap:wrap; overflow:visible; gap:18px }
 .sf-root .sf-crew-tabs .sf-tab { flex:none; padding-inline:2px; font-size:13px }
-.sf-crew-count { font:600 12px/1.4 var(--sf-font-mono); opacity:.8 }
-.sf-crew-feedback { position:sticky; top:6px; z-index:3; display:grid; gap:6px; background:var(--sf-surface); border-radius:8px }
+.sf-crew-dirty { position:absolute; right:-4px; top:6px; width:6px; height:6px; border-radius:50%; background:var(--sf-warn); }
+.sf-crew-count { min-width:2ch; text-align:left; font:600 12px/1.4 var(--sf-font-mono); opacity:.8 }
 .sf-crew-grid { display:grid; grid-template-columns:clamp(226px, 24%, 294px) minmax(0,1fr); gap:16px; align-items:start }
 .sf-crew-rail, .sf-crew-dossier {
   background:var(--sf-surface); border:1px solid var(--sf-border);

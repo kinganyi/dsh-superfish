@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../components/BusyLabel.tsx";
 import { useState, type ReactNode } from "react";
 import type { DecisionProposalDto, EvolutionInboxDto, HumanSignalDto } from "../../api.ts";
 import { Badge, SfGlassModal } from "../../components/Primitives.tsx";
@@ -33,7 +34,7 @@ export function Composer(props: {
             onClick={props.onClose}>取消</button>
           <button type="button" className="sf-btn sf-btn-primary"
             disabled={!props.title.trim() || !props.body.trim() || props.busy} onClick={props.onSubmit}>
-            {props.busy ? "提交中…" : "提交并自动预检"}
+            <BusyLabel busy={props.busy} pending="提交中…">提交并自动预检</BusyLabel>
           </button>
         </div>
       }>
@@ -121,7 +122,7 @@ export function Brewing(props: {
             </details>
             <button type="button" className="sf-btn ev-end" disabled={props.busyId !== null}
               onClick={() => props.onPreflight(p)}>
-              {props.busyId === p.proposalId ? "预检中…" : "重新预检"}
+              <BusyLabel busy={props.busyId === p.proposalId} pending="预检中…">重新预检</BusyLabel>
             </button>
           </article>
         );

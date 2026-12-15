@@ -1,3 +1,4 @@
+import { Feedback, useFeedback } from "../components/Feedback.tsx";
 import { Glyph } from "../components/Icons.tsx";
 import { Seascape } from "../components/Seascape.tsx";
 import { SessionLog } from "./projects/SessionLog.tsx";
@@ -20,7 +21,6 @@ import {
   CoordTag,
   ElectronicTrack4,
   ErrorBanner,
-  NoticeBanner,
   StatusDot,
 } from "../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
@@ -82,8 +82,7 @@ export function ProjectsPage(props: {
   const [messages, setMessages] = useState<readonly RoomMessageDto[]>([]);
 
   const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const { notice, setNotice, error, setError } = useFeedback();
 
   const [view, setView] = useState<"streams" | "results">("streams");
   const [attentionOpen, setAttentionOpen] = useState(true);
@@ -329,8 +328,8 @@ export function ProjectsPage(props: {
     ["results","关键成果",detail?.keyResults.length ?? 0,"target"],
   ] as const;
   const feedback = <>
-    {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void refreshAll()} />}
-    {notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />}
+    {error && <ErrorBanner {...error} inline={!projectReady && !drawerOpen} retryLabel="重新读取" onDismiss={() => setError(null)} onRetry={() => void refreshAll()} />}
+    {notice && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
   </>;
   return (
     <div className="sf-page sf-project">

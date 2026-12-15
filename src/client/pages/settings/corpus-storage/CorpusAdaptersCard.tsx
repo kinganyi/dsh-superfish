@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../../components/BusyLabel.tsx";
 /**
  * Storage Card 3: Multi-Host Realtime Corpus Adapters & Gap Backfill
  * (`src/client/pages/settings/corpus-storage/CorpusAdaptersCard.tsx`).
@@ -97,7 +98,7 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
           disabled={busyKey === "backfill:all" || corpusInfo?.backfill.running === true}
           onClick={() => void triggerFullBackfill()}
         >
-          {busyKey === "backfill:all" || corpusInfo?.backfill.running ? "全量补采运行中…" : "立即全量补采"}
+          <BusyLabel busy={busyKey === "backfill:all" || corpusInfo?.backfill.running} pending="全量补采运行中…">立即全量补采</BusyLabel>
         </button>
       </div>
 
@@ -215,7 +216,7 @@ export function CorpusAdaptersCard(props: CorpusAdaptersCardProps): ReactNode {
                         disabled={busyKey === `adapter:paths:${a.adapterId}`}
                         onClick={() => void saveAdapterCustomPaths(a.adapterId)}
                       >
-                        {busyKey === `adapter:paths:${a.adapterId}` ? "保存中…" : "保存自定义路径"}
+                        <BusyLabel busy={busyKey === `adapter:paths:${a.adapterId}`} pending="保存中…">保存自定义路径</BusyLabel>
                       </button>
                     </div>
                   </div>

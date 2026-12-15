@@ -7,6 +7,16 @@ export const atlasStyles = `
   --atlas-rule: 1px solid var(--sf-border);
   font-variant-numeric: tabular-nums;
 }
+.sf-page.sf-atlas {gap:10px;padding-block:12px}
+.sf-atlas .atlas-nav .sf-tab span {min-width:3ch;font-family:var(--sf-font-mono);text-align:left}
+@container sf (max-width:795px) {
+  .sf-page.sf-atlas {gap:8px;padding-block:9px}
+}
+@container sf (max-width:545px) {
+  .sf-atlas .atlas-nav .sf-tabs {width:100%;justify-content:space-between;gap:4px;flex-wrap:nowrap}
+  .sf-atlas .atlas-nav .sf-tab {font-size:12px;height:33px;flex-shrink:0;gap:3px}
+  .sf-atlas .atlas-nav .sf-tab svg {display:none}
+}
 .sf-atlas svg {flex-shrink:0}
 .sf-atlas :is(.atlas-row,.atlas-split,.atlas-tools,.atlas-path,.atlas-tools > strong) {
   display:flex; align-items:center; min-width:0; gap:8px;

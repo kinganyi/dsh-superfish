@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../components/BusyLabel.tsx";
 import { useEffect, useRef, type ReactNode } from "react";
 import type { DecisionProposalDto, PendingApprovalCardDto } from "../../api.ts";
 import { Badge, SfConfirmAction, SfGlassModal } from "../../components/Primitives.tsx";
@@ -306,7 +307,7 @@ export function DelegateForm(props: {
           <button type="button" className="sf-btn ev-end" data-dialog-focus disabled={props.busy}
             onClick={props.onCancel}>取消</button>
           <button type="button" className="sf-btn sf-btn-primary" disabled={props.busy}
-            onClick={props.onConfirm}>{props.busy ? "授权中…" : "确认授权并自动执行"}</button>
+            onClick={props.onConfirm}><BusyLabel busy={props.busy} pending="授权中…">确认授权并自动执行</BusyLabel></button>
         </div>
       }>
       <div className="ev-stack ev-form ev-delegation">
@@ -342,7 +343,7 @@ export function RejectForm(props: {
         <div className="ev-row">
           <button className="sf-btn ev-end" type="button" disabled={props.busy} onClick={props.onCancel}>取消</button>
           <button className="sf-btn sf-btn-danger" type="button" onClick={props.onSubmit}
-            disabled={props.busy || !props.reason.trim()}>{props.busy ? "提交中…" : "确认拒绝并记为反例"}</button>
+            disabled={props.busy || !props.reason.trim()}><BusyLabel busy={props.busy} pending="提交中…">确认拒绝并记为反例</BusyLabel></button>
         </div>
       }>
       <div className="ev-stack ev-form">

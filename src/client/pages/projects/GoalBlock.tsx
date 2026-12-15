@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../components/BusyLabel.tsx";
 /**
  * Isolated GoalBlock (`src/client/pages/projects/GoalBlock.tsx`).
  * Mounted with `key={projectKey}` to guarantee zero cross-project draft bleed,
@@ -171,7 +172,7 @@ export function GoalBlock(props: {
               disabled={saving || !draftContent.trim()}
               onClick={() => void handleSaveGoal()}
             >
-              {saving ? "保存中…" : "保存为新版本"}
+              <BusyLabel busy={saving} pending="保存中…">保存为新版本</BusyLabel>
             </button>
           </div>
         </div>

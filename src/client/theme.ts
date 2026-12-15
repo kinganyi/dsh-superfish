@@ -1,3 +1,4 @@
+import { feedback } from "./styles/feedback.ts";
 import type { CSSProperties } from "react";
 
 export type ThemeMode = "auto" | "light" | "dark";
@@ -278,4 +279,4 @@ export function tokensToCssVars(tokens: ThemeTokens, zone: ZoneId = "warroom"): 
 
 import { controls } from "./styles/controls.ts";
 import { frame } from "./styles/frame.ts";
-export const SCOPED_PANEL_CSS = [controls, frame].join("\n");
+export const SCOPED_PANEL_CSS = [controls, frame, feedback].join("\n");

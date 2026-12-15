@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../components/BusyLabel.tsx";
 /**
  * Human Owner Gate Banner for Project Goal Proposals (`src/client/pages/projects/GoalProposalBanner.tsx`).
  *
@@ -200,7 +201,7 @@ export function GoalProposalBanner(props: {
                 disabled={Boolean(busyId)}
                 onClick={() => void handleDecision(p, "approve")}
               >
-                {isBusy ? "处理中…" : "确认生效（写入新版目标）"}
+                <BusyLabel busy={isBusy} pending="处理中…">确认生效（写入新版目标）</BusyLabel>
               </button>
               <button
                 type="button"
@@ -213,7 +214,7 @@ export function GoalProposalBanner(props: {
                 disabled={Boolean(busyId)}
                 onClick={() => void handleDecision(p, "reject")}
               >
-                {isBusy ? "处理中…" : "退回修改"}
+                <BusyLabel busy={isBusy} pending="处理中…">退回修改</BusyLabel>
               </button>
             </div>
           </section>

@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../components/BusyLabel.tsx";
 /**
  * Function Revision Draft Full-Field Editor, Human-Gate Publish & Deep-Copy Merge UI
  * (`src/client/pages/bots/FunctionDraftEditor.tsx`).
@@ -437,7 +438,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
         <div className="sf-crew-row">
           <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" disabled={!!busyAction}
             onClick={() => void handleCreateManualDraft()}>
-            {busyAction === "create_draft" ? "起草中…" : "手动起草新修订"}
+            <BusyLabel busy={busyAction === "create_draft"} pending="起草中…">手动起草新修订</BusyLabel>
           </button>
           <button type="button" className="sf-btn sf-btn-sm" disabled={!!busyAction} aria-expanded={showAiDraftForm}
             onClick={() => { setShowMergePanel(false); setShowAiDraftForm((v) => !v); }}>
@@ -489,7 +490,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
               disabled={busyAction !== null}
               onClick={() => void handleDraftWithAi()}
             >
-              {busyAction === "draft_ai" ? "入队中…" : "入队 AI 起草"}
+              <BusyLabel busy={busyAction === "draft_ai"} pending="入队中…">入队 AI 起草</BusyLabel>
             </button>
           </div>
         </div>
@@ -848,7 +849,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                   disabled={busyAction !== null || !bodyDraft.trim()}
                   onClick={() => void handleSaveRevision()}
                 >
-                  {busyAction === "save" ? "保存中…" : "保存修改"}
+                  <BusyLabel busy={busyAction === "save"} pending="保存中…">保存修改</BusyLabel>
                 </button>
                 {selectedRev.status === "draft" && (
                   <button
@@ -857,7 +858,7 @@ export function FunctionDraftEditor(props: FunctionDraftEditorProps): ReactNode 
                     disabled={busyAction !== null || !bodyDraft.trim()}
                     onClick={() => void handleSubmitRevision()}
                   >
-                    {busyAction === "submit" ? "提交中…" : "提交审阅"}
+                    <BusyLabel busy={busyAction === "submit"} pending="提交中…">提交审阅</BusyLabel>
                   </button>
                 )}
               </div>

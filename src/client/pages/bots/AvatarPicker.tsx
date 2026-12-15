@@ -1,3 +1,4 @@
+import { Feedback } from "../../components/Feedback.tsx";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { SfGlassModal } from "../../components/Primitives.tsx";
 import { readAvatar, saveAvatar, SUIT_NAMES, type AvatarChoice } from "./avatar.ts";
@@ -157,7 +158,7 @@ export function AvatarPicker({ bot, value, onChange, busy, onBusy, disabled, chi
         ))}
       </div>
       <span className="sf-crew-meta">支持 PNG、JPG、WebP，最大 8 MB。头像仅保存在当前浏览器，不跨设备同步。</span>
-      {error && <span className="sf-crew-danger" role="alert">{error}</span>}
+      {error && <Feedback tone="danger" message={error} onDismiss={() => setError(null)} />}
     </section>
   );
 }
@@ -181,7 +182,7 @@ export function EditAvatar({ bot, onClose }: {
       </>}>
       <AvatarPicker bot={bot} value={choice} onChange={(next) => { setChoice(next); setError(null); }}
         busy={busy} onBusy={setBusy}/>
-      {error && <span className="sf-crew-danger" role="alert">{error}</span>}
+      {error && <Feedback tone="danger" message={error} onDismiss={() => setError(null)} />}
     </SfGlassModal>
   );
 }

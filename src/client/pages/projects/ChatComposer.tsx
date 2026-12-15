@@ -1,3 +1,5 @@
+import { BusyLabel } from "../../components/BusyLabel.tsx";
+import { Feedback } from "../../components/Feedback.tsx";
 import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ProjectMembershipDto, RoomMessageAttachmentDto, RoomMessageDto } from "../../api.ts";
 import { Glyph } from "../../components/Icons.tsx";
@@ -205,12 +207,7 @@ export function ChatComposer(props: {
         addImages(Array.from(event.dataTransfer.files));
       }}
     >
-      {error && <div className="sf-chat-context" data-error role="alert">
-        <span title={error}>{error}</span>
-        {!invalid && <button type="button" className="sf-chat-link" aria-label="关闭提示" onClick={() => update({ error: "" })}>
-          <Glyph name="close" />
-        </button>}
-      </div>}
+      {error && <Feedback tone="danger" message={error} onDismiss={() => update({ error: "" })} />}
       {main && draft.reply && <div className="sf-chat-context" title="接续讨论串，发送后将重置自动流转计数">
         <Glyph name="reply" size={14} />
         <span>回复 {shortThreadTag(draft.reply.threadId)} · {draft.reply.snippet}</span>
@@ -308,11 +305,11 @@ export function ChatComposer(props: {
         </button>
         <SfSelect ariaLabel="消息类型" value={draft.kind} options={MSG_KIND_OPTIONS} disabled={disabled}
           onChange={kind => update({ kind })} />
-        {main && <SfSelect ariaLabel="接收对象" value={draft.recipient} options={options} placeholder="选择接收人"
+        {main && <SfSelect ariaLabel={invalid ? "接收对象失效，请重新选择" : "接收对象"} value={draft.recipient} options={options} placeholder={invalid ? "请重选接收人" : "选择接收人"}
           disabled={disabled} onChange={recipient => update({ recipient })} />}
         <button type="button" className="sf-btn sf-btn-primary sf-chat-send" aria-label={sending ? "发送中" : "发送"}
           aria-busy={sending} disabled={!canSend} title={shortcut} onClick={send}>
-          <Glyph name={sending ? "refresh" : "send"} size={16} /><span>{sending ? "发送中" : "发送"}</span>
+          <Glyph name={sending ? "refresh" : "send"} size={16} /><BusyLabel busy={sending} pending="发送中">发送</BusyLabel>
         </button>
       </div>
     </div>

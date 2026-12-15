@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../../components/BusyLabel.tsx";
 /**
  * Storage Card 4: External Bot / IM Ingest Tokens & Privacy Access Audit
  * (`src/client/pages/settings/corpus-storage/CorpusTokensAuditCard.tsx`).
@@ -143,7 +144,7 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
           disabled={busyKey === "token:create" || !tokenName.trim()}
           onClick={() => void handleCreateToken()}
         >
-          {busyKey === "token:create" ? "签发中…" : "新建接入令牌"}
+          <BusyLabel busy={busyKey === "token:create"} pending="签发中…">新建接入令牌</BusyLabel>
         </button>
       </div>
 
@@ -249,7 +250,7 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
                       disabled={busyKey === `token:revoke:${tok.tokenId}`}
                       onClick={() => void handleRevokeToken(tok.tokenId, tok.name)}
                     >
-                      {busyKey === `token:revoke:${tok.tokenId}` ? "吊销中…" : "吊销"}
+                      <BusyLabel busy={busyKey === `token:revoke:${tok.tokenId}`} pending="吊销中…">吊销</BusyLabel>
                     </button>
                   )}
                 </div>

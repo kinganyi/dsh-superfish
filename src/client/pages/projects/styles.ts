@@ -24,9 +24,9 @@ export const projectStyles = `
 .sf-counts { font-size:12px; color:var(--sf-ink-3); justify-content:flex-start; flex-wrap:wrap; gap:4px 18px; }
 .sf-counts b { color:var(--sf-ink); }
 .sf-log > .sf-tabs { padding:6px 16px 0; }
-.sf-log .sf-tab[data-current=true] { color:var(--sf-zone-accent); font-weight:700; }
+.sf-log .sf-tab[data-current=true] { color:var(--sf-zone-accent); }
 .sf-log .sf-tab[data-current=true]::after { transform:scaleX(1); }
-.sf-log .sf-tab small { font-size:12px; }
+.sf-log .sf-tab small { min-width:2ch; text-align:left; font-size:12px; }
 .sf-logempty { display:flex; align-items:center; gap:8px; flex-wrap:wrap; justify-content:center; padding:32px 16px; color:var(--sf-ink-3); }
 @container sf (max-width:895px) {
   .sf-proj-body { grid-template-columns:minmax(0,1fr); }

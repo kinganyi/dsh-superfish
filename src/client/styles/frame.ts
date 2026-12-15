@@ -27,16 +27,16 @@ export const frame = `
   gap:7px; font-weight:550; padding:9px clamp(8px,1.25cqw,20px); border-radius:7px; color:var(--sf-ink-2);
   transition:background .17s,color .17s;
 }
-.sf-route { font-size:14px; position:relative; }
+.sf-route { font-weight:600; font-size:14px; position:relative; }
 .sf-route:hover,.sf-finder:hover,.sf-health:hover { background:var(--sf-surface-well); color:var(--sf-ink); }
-.sf-route[aria-current=page] { background:#17232a; color:white; font-weight:650; }
+.sf-route[aria-current=page] { background:#17232a; color:white; }
 .sf-root[data-theme=dark] .sf-route[aria-current=page] { background:#35434b; }
 .sf-route[aria-current=page] svg { color:var(--sf-signal); }
 .sf-route[aria-current=page]::after {
   content:""; position:absolute; background:repeating-linear-gradient(110deg,var(--sf-signal) 0 3px,transparent 3px 5px);
   height:4px; width:14px; right:6px; bottom:0; animation:sf-mark .25s var(--sf-ease);
 }
-.sf-route b { font:700 11px/17px var(--sf-font-mono); padding:0 5px; color:var(--sf-danger); border-radius:5px; background:var(--sf-danger-soft); }
+.sf-route b { position:absolute; right:-4px; top:-4px; z-index:1; font:700 11px/17px var(--sf-font-mono); padding:0 5px; color:var(--sf-danger); border-radius:5px; background:var(--sf-danger-soft); }
 .sf-finder { margin-left:auto; background:var(--sf-bg); border:1px solid var(--sf-hairline); color:var(--sf-ink-3); padding:6px 10px; gap:8px; }
 .sf-root kbd { font-size:11px; background:var(--sf-surface); border:1px solid var(--sf-border); border-radius:4px; padding:0 5px; }
 .sf-main { flex:1; min-height:0; display:flex; flex-direction:column; }
@@ -87,7 +87,9 @@ export const frame = `
 .sf-health > span { gap:6px; }
 .sf-statusbar .sf-led { width:6px; height:6px; }
 .sf-hints { margin-left:auto; }
-.sf-main > [role=alert] { margin:8px var(--sf-pad) 0; }
+/* Reserve only vertical scroll tracks, including in classic Windows scrollbar mode. */
+.sf-view,.sf-pane-scroll,.sf-crew-list,.ev-sheet,.atlas-list,.atlas-reading,.atlas-scroll,.atlas-links,.atlas-relations,
+.sf-textarea { scrollbar-gutter:stable; }
 .sf-backdrop { position:absolute; inset:0; pointer-events:none; overflow:hidden; z-index:-1; }
 .sf-density {
   display:grid; place-items:center; padding:7px; color:var(--sf-ink-2); border-radius:6px;

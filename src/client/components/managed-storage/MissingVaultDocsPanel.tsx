@@ -1,3 +1,4 @@
+import { BusyLabel } from "../BusyLabel.tsx";
 /**
  * Shared Missing Vault Documents Self-Healing Panel
  * (`src/client/components/managed-storage/MissingVaultDocsPanel.tsx`).
@@ -128,7 +129,7 @@ export function MissingVaultDocsPanel(props: MissingVaultDocsPanelProps): ReactN
                   disabled={!doc.hasSnapshot || isRestoring || isDeleting}
                   onClick={() => void handleRestore(doc)}
                 >
-                  {isRestoring ? "还原中…" : "从快照一键还原"}
+                  <BusyLabel busy={isRestoring} pending="还原中…">从快照一键还原</BusyLabel>
                 </button>
                 <InlineConfirmButton
                   label="确认永久删除（防复活）"

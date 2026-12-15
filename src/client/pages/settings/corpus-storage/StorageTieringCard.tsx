@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../../components/BusyLabel.tsx";
 /**
  * Storage Card 2: 4-Tier Storage Tiering, Hot Watermark & L2 Cold Volumes
  * (`src/client/pages/settings/corpus-storage/StorageTieringCard.tsx`).
@@ -101,7 +102,7 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
             disabled={busyKey === "tiering:fold_tools"}
             onClick={() => void runTieringAction("fold_tools")}
           >
-            {busyKey === "tiering:fold_tools" ? "折叠中…" : "立即折叠超期工具摘要"}
+            <BusyLabel busy={busyKey === "tiering:fold_tools"} pending="折叠中…">立即折叠超期工具摘要</BusyLabel>
           </button>
           <button
             type="button"
@@ -109,7 +110,7 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
             disabled={busyKey === "tiering:roll_volume"}
             onClick={() => void runTieringAction("roll_volume")}
           >
-            {busyKey === "tiering:roll_volume" ? "封卷中…" : "立即归档冷分卷"}
+            <BusyLabel busy={busyKey === "tiering:roll_volume"} pending="封卷中…">立即归档冷分卷</BusyLabel>
           </button>
         </div>
       </div>
@@ -194,7 +195,7 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
           disabled={busyKey === "tiering:save"}
           onClick={() => void saveTieringConfig()}
         >
-          {busyKey === "tiering:save" ? "保存中…" : "保存分层策略"}
+          <BusyLabel busy={busyKey === "tiering:save"} pending="保存中…">保存分层策略</BusyLabel>
         </button>
       </div>
 

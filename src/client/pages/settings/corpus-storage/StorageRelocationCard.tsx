@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../../components/BusyLabel.tsx";
 /**
  * Storage Card 1: Managed Storage Locations, 6-Phase Relocation & Disk Self-Healing
  * (`src/client/pages/settings/corpus-storage/StorageRelocationCard.tsx`).
@@ -180,7 +181,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
             disabled={props.storageLoading}
             onClick={() => void props.onRefreshStorage()}
           >
-            {props.storageLoading ? "刷新中…" : "刷新状态"}
+            <BusyLabel busy={props.storageLoading} pending="刷新中…">刷新状态</BusyLabel>
           </button>
           <button
             type="button"
@@ -188,7 +189,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
             disabled={busyKey === "storage:reconcile"}
             onClick={() => void runDiskReconcile(true)}
           >
-            {busyKey === "storage:reconcile" ? "对账扫描中…" : "立即盘面对账（删文件/删分卷自愈）"}
+            <BusyLabel busy={busyKey === "storage:reconcile"} pending="对账扫描中…">立即盘面对账（删文件/删分卷自愈）</BusyLabel>
           </button>
         </div>
       </div>
@@ -256,7 +257,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
             disabled={busyKey === "reloc:preflight" || !relocateTarget.trim() || activeRelocationJob?.status === "running"}
             onClick={() => void runPreflightRelocation()}
           >
-            {busyKey === "reloc:preflight" ? "预检中…" : "先做预检"}
+            <BusyLabel busy={busyKey === "reloc:preflight"} pending="预检中…">先做预检</BusyLabel>
           </button>
           <button
             type="button"
@@ -264,7 +265,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
             disabled={busyKey === "reloc:start" || !relocateTarget.trim() || activeRelocationJob?.status === "running"}
             onClick={() => void startRelocation()}
           >
-            {busyKey === "reloc:start" ? "启动中…" : "开始整体迁移"}
+            <BusyLabel busy={busyKey === "reloc:start"} pending="启动中…">开始整体迁移</BusyLabel>
           </button>
         </div>
 
@@ -556,7 +557,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
               disabled={busyKey === "vault:rebind" || !rebindFingerprint.trim() || !rebindNewPath.trim()}
               onClick={() => void handleRebindVaultRoot()}
             >
-              {busyKey === "vault:rebind" ? "重绑中…" : "重绑新目录"}
+              <BusyLabel busy={busyKey === "vault:rebind"} pending="重绑中…">重绑新目录</BusyLabel>
             </button>
           </div>
         </div>

@@ -10,8 +10,38 @@ import { Glyph, SuperfishBrandMark } from "./components/Icons.tsx";
  */
 import { useCallback, useRef, useEffect, useState, type MouseEvent, type ReactNode } from "react";
 import { fetchSuperfish, jsonRequestInit, type DecisionProposalDto, type OverviewDto, type SessionDto } from "./api.ts";
+import { useFloatingPopover } from "./hooks/useFloatingPopover.ts";
 import { usePolling } from "./hooks/usePolling.ts";
 import { createEnterHandler } from "./utils/keyboard.ts";
+
+/** Chat slots live outside the console. Stay by the originating action without
+ * adding a row to the host's virtualized message or covering the sidebar. */
+function SlotError({ message, onDismiss }: { message: string; onDismiss: () => void }): ReactNode {
+  const panel = useRef<HTMLSpanElement>(null);
+  const anchor = useRef<HTMLElement | null>(null);
+  const { coords } = useFloatingPopover({
+    open: true, rootRef: anchor, triggerRef: anchor, menuRef: panel, onClose: onDismiss,
+    minWidth: 270, minHeight: 44, maxHeight: 155, clampWidthToViewport: true,
+  });
+  useEffect(() => {
+    if (coords && panel.current?.showPopover && !panel.current.matches(":popover-open")) panel.current.showPopover();
+  }, [coords]);
+  return (
+    <span ref={element => { panel.current = element; anchor.current = element?.parentElement ?? null; }}
+      popover="manual" style={{
+        position: "fixed", inset: "auto", margin: 0, ...coords, boxSizing: "border-box",
+        font: "inherit", fontSize: 13, lineHeight: 1.55, color: "CanvasText", background: "Canvas",
+        border: "1px solid #df514e80", borderLeft: "3px solid #df514e", borderRadius: 8,
+        padding: "9px 33px 9px 12px", overflowWrap: "anywhere", boxShadow: "0 5px 16px #07101c26",
+      }}>
+      <span role="alert">{message}</span>
+      <button type="button" aria-label="关闭提示" onClick={onDismiss}
+        style={{ position: "absolute", right: 4, top: 5, border: 0, background: "none", color: "inherit", padding: 5, cursor: "pointer" }}>
+        <Glyph name="close" size={15} />
+      </button>
+    </span>
+  );
+}
 
 /** In-memory cache backing `SuperfishAssistantCaseTagger` across virtual-list unmounts. */
 const taggedCaseMemory = new Map<string, "golden" | "negative">();
@@ -374,7 +404,7 @@ export function SuperfishAssistantCaseTagger(props: {
         title="将此回答静默沉淀为好案例，供后续自动对照"
         style={{
           fontSize: 13,
-          padding: "2px 7px",
+          padding: "2px 7px", minWidth: 85, justifyContent: "center",
           borderRadius: 6,
           border:"1px solid rgba(122,141,150,.25)", display:"inline-flex", alignItems:"center", gap:4,
           background: "transparent",
@@ -392,7 +422,7 @@ export function SuperfishAssistantCaseTagger(props: {
         title="将此回答静默记为反例，避免以后再犯"
         style={{
           fontSize: 13,
-          padding: "2px 7px",
+          padding: "2px 7px", minWidth: 85, justifyContent: "center",
           borderRadius: 6,
           border:"1px solid rgba(122,141,150,.25)", display:"inline-flex", alignItems:"center", gap:4,
           background: "transparent",
@@ -403,22 +433,7 @@ export function SuperfishAssistantCaseTagger(props: {
       >
         <Glyph name="branch" size={13}/>{saving === "negative" ? "记录中…" : "反例"}
       </button>
-      {errMsg && (
-        <span
-          role="alert"
-          title={errMsg}
-          style={{
-            fontSize: 13,
-            padding: "2px 6px",
-            borderRadius: 5,
-            background: "rgba(220, 38, 38, 0.14)",
-            border: "1px solid rgba(220, 38, 38, 0.36)",
-            color: "inherit",
-          }}
-        >
-          标注失败：{errMsg}
-        </span>
-      )}
+      {errMsg && <SlotError message={"标注失败：" + errMsg} onDismiss={() => setErrMsg(null)} />}
     </span>
   );
 }
@@ -603,22 +618,7 @@ export function SuperfishDecisionCardBody(props: ActionCardBodyProps): ReactNode
         </div>
       )}
 
-      {actionError && (
-        <div
-          role="alert"
-          style={{
-            fontSize: 13,
-            padding: "6px 9px",
-            borderRadius: 6,
-            background: "rgba(220, 38, 38, 0.14)",
-            border: "1px solid rgba(220, 38, 38, 0.42)",
-            color: "inherit",
-          }}
-        >
-          <strong>操作未完成：</strong>
-          {actionError}
-        </div>
-      )}
+      {actionError && <SlotError message={"操作未完成：" + actionError} onDismiss={() => setActionError(null)} />}
 
       {editing ? (
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>

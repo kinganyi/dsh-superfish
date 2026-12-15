@@ -1,3 +1,4 @@
+import { Feedback, FeedbackLayer, WorkspaceView } from "./components/Feedback.tsx";
 import { installTextareaAutoGrow } from "./utils/autoGrowTextarea.ts";
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import {
@@ -369,7 +370,7 @@ export function SuperfishMainPanel(props: {
               <button key={id} type="button" className="sf-route" aria-current={activeTab === id ? "page" : undefined}
                 onClick={() => activateTab(id)}>
                 <Glyph name={id} size={17} />{label}
-                {id === "evolution" && readyCount > 0 && <b>{readyCount}</b>}
+                {id === "evolution" && readyCount > 0 && <b title={readyCount + " 条待拍板"}>{readyCount > 99 ? "99+" : readyCount}</b>}
               </button>
             ))}
           </nav>
@@ -384,54 +385,33 @@ export function SuperfishMainPanel(props: {
         </div>
       </header>
 
+      <FeedbackLayer>
       <main className="sf-main">
-        {error && (
-          <div style={{ padding: "8px 14px 0" }}>
-            <ErrorBanner code={error.code} message={error.message} onRetry={() => void refreshCore()} />
-          </div>
-        )}
-
+        {error && <ErrorBanner {...error} onRetry={() => void refreshCore()} />}
         {!error && partialWarnings.length > 0 && (
-          <div style={{ padding: "8px 14px 0" }}>
-            <div
-              role="alert"
-              title={partialWarnings.map((w) => w.code).join(", ")}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 10,
-                padding: "6px 12px",
-                borderRadius: 3,
-                background: "var(--sf-warn-soft)",
-                border: "1px solid var(--sf-warn-border)",
-                color: "var(--sf-warn)",
-                fontSize: 13,
-              }}
-            >
-              <span>部分运行指标读取未完成：{partialWarnings.map((w) => w.text).join("；")}</span>
-              <button type="button" className="sf-btn sf-btn-sm" onClick={() => void refreshCore()}>
-                重新读取
-              </button>
-            </div>
-          </div>
+          <Feedback tone="warn" heading="部分运行指标读取未完成" code={partialWarnings.map(w => w.code).join(", ")}
+            message={partialWarnings.map(w => w.text).join("；")}>
+            <button type="button" className="sf-btn sf-btn-sm" onClick={() => void refreshCore()}>
+              重新读取
+            </button>
+          </Feedback>
         )}
 
         {/* Keep-Alive: a visited tab stays mounted and is toggled by `display`,
             so re-entry is instant (state, scroll, selected rows and drafts all
             survive) while `isActive` gates polling and hidden requests. */}
         {visitedTabs.has("projects") && (
-          <div className="sf-view" style={{ display: activeTab === "projects" ? "block" : "none" }}>
+          <WorkspaceView active={activeTab === "projects"}>
             <ProjectsPage
               isActive={activeTab === "projects"}
               openSession={props.openSession}
               onOverviewChanged={() => void refreshOverviewOnly()}
             />
-          </div>
+          </WorkspaceView>
         )}
 
         {visitedTabs.has("memory") && (
-          <div className="sf-view" style={{ display: activeTab === "memory" ? "block" : "none" }}>
+          <WorkspaceView active={activeTab === "memory"}>
             <MemoryVaultPage
               isActive={activeTab === "memory"}
               onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
@@ -440,33 +420,33 @@ export function SuperfishMainPanel(props: {
               onGoToStorageSettings={() => navigateToSettingsGroup("storage")}
               onOverviewChanged={() => void refreshOverviewOnly()}
             />
-          </div>
+          </WorkspaceView>
         )}
 
         {visitedTabs.has("bots") && (
-          <div className="sf-view" style={{ display: activeTab === "bots" ? "block" : "none" }}>
+          <WorkspaceView active={activeTab === "bots"}>
             <BotsFunctionsPage
               openSession={props.openSession}
               isActive={activeTab === "bots"}
               onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
               onOverviewChanged={() => void refreshOverviewOnly()}
             />
-          </div>
+          </WorkspaceView>
         )}
 
         {visitedTabs.has("evolution") && (
-          <div className="sf-view" style={{ display: activeTab === "evolution" ? "block" : "none" }}>
+          <WorkspaceView active={activeTab === "evolution"}>
             <EvolutionPage
               isActive={activeTab === "evolution"}
               hasOpenOverlay={hasOpenOverlay}
               onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
               onOverviewChanged={() => void refreshOverviewOnly()}
             />
-          </div>
+          </WorkspaceView>
         )}
 
         {visitedTabs.has("settings") && (
-          <div className="sf-view" style={{ display: activeTab === "settings" ? "block" : "none" }}>
+          <WorkspaceView active={activeTab === "settings"}>
             <SettingsPage
               isActive={activeTab === "settings"}
               requestedGroup={requestedSettingsGroup}
@@ -480,7 +460,7 @@ export function SuperfishMainPanel(props: {
               onVerifyChain={() => void runFullChainVerify()}
               onOverviewChanged={() => void refreshOverviewOnly()}
             />
-          </div>
+          </WorkspaceView>
         )}
 
         {/* Foreground surface of the dual whale. Last child of `.sf-main`, above the page
@@ -495,6 +475,7 @@ export function SuperfishMainPanel(props: {
           />
         </div>
       </main>
+      </FeedbackLayer>
 
       <footer className="sf-statusbar">
         <div className="sf-inner">

@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../components/BusyLabel.tsx";
 import { useState, type ReactNode } from "react";
 import type {
   BotBriefDto, ProjectMembershipDto, RoomMessageAttachmentDto, RoomMessageDto, SteeringTargetReceiptDto, StreamDto,
@@ -167,7 +168,7 @@ export function ChatMessage(props: {
               onClick={() => setExpanded(!expanded)} title="查看投递回执">{status}</button>
           ) : status}
           {canRetry && <button type="button" className="sf-chat-link" disabled={props.busy} onClick={props.onRetry}>
-            <Glyph name="refresh" size={12} />{props.retrying ? "重试中…" : "重试投递"}
+            <Glyph name="refresh" size={12} /><BusyLabel busy={props.retrying} pending="重试中…">重试投递</BusyLabel>
           </button>}
           {props.main && <button type="button" className="sf-chat-link" onClick={props.onReply}
             disabled={props.busy} title="回复并接续此讨论串">

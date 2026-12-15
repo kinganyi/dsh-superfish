@@ -32,8 +32,7 @@ export const EVOLUTION_STYLES = `
 .sf-evolution .ev-nav {align-items:stretch}
 .sf-evolution .ev-nav .sf-tabs {flex:1 1 auto}
 .sf-evolution .ev-nav > .sf-btn {align-self:center}
-.sf-evolution .ev-count {font:600 12px var(--sf-font-mono);opacity:.9}
-.sf-evolution .ev-feedback > :first-child {flex:1 1 270px;min-width:0;overflow-wrap:anywhere}
+.sf-evolution .ev-count {min-width:2ch;text-align:left;font:600 12px var(--sf-font-mono);opacity:.9}
 .sf-evolution .ev-loading {display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;min-height:200px}
 .sf-evolution .ev-loading > svg {color:var(--ev-icon)}
 .sf-evolution .ev-quiet {padding:36px 20px;min-height:280px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center}
@@ -54,9 +53,9 @@ export const EVOLUTION_STYLES = `
 .sf-evolution .ev-queue-bottom {display:flex;flex-wrap:wrap;padding:11px 15px;align-items:center;border-top:var(--ev-thin)}
 .sf-evolution kbd {font:500 11px/1.35 var(--sf-font-mono);color:inherit;opacity:.83;box-shadow:none;border:1px solid var(--sf-border-strong);border-radius:3px;padding:1px 4px;background:none}
 .sf-evolution .ev-filters {display:inline-flex;max-width:100%;padding:2px;border-radius:var(--sf-r-ctrl);background:var(--sf-surface-well);color:var(--sf-ink-3)}
-.sf-evolution .ev-filters button {font-size:12px;font-weight:500;line-height:1.5;min-height:26px;padding:3px 9px;border-radius:4px}
+.sf-evolution .ev-filters button {font-size:12px;font-weight:550;line-height:1.5;min-height:26px;padding:3px 9px;border-radius:4px}
 .sf-evolution :is(.ev-filters button,.ev-step,.ev-row-item,.ev-kinds button):not(:disabled):hover {color:var(--ev-icon);background-color:var(--sf-surface-hover)}
-.sf-evolution .ev-filters button[aria-pressed=true] {background:var(--sf-surface);color:var(--sf-ink);font-weight:650;box-shadow:var(--sf-shadow-sm)}
+.sf-evolution .ev-filters button[aria-pressed=true] {background:var(--sf-surface);color:var(--sf-ink);box-shadow:var(--sf-shadow-sm)}
 .sf-evolution .ev-list {position:relative;flex:1;min-height:0;overflow-y:auto}
 .sf-evolution .ev-list > p {padding:16px}
 .sf-evolution .ev-row-item {display:block;position:relative;text-align:left;padding:14px 16px;width:100%;border-bottom:var(--ev-thin);border-radius:0;line-height:1.5}

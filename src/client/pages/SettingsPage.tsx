@@ -1,3 +1,5 @@
+import { BusyLabel } from "../components/BusyLabel.tsx";
+import { Feedback, useFeedback } from "../components/Feedback.tsx";
 import { Glyph } from "../components/Icons.tsx";
 import { Seascape } from "../components/Seascape.tsx";
 import { settingsStyles } from "./settings/styles.ts";
@@ -11,7 +13,7 @@ import {
   type SettingsOverviewDto,
 } from "../api.ts";
 import { uiMemory } from "../cache.ts";
-import { ErrorBanner, NoticeBanner, StatusDot, type Tone } from "../components/Primitives.tsx";
+import { ErrorBanner, StatusDot, type Tone } from "../components/Primitives.tsx";
 import { useSwrSuperfish } from "../hooks/useSwrSuperfish.ts";
 import type { ThemeMode } from "../theme.ts";
 import { AboutSection } from "./settings/AboutSection.tsx";
@@ -123,8 +125,7 @@ export function SettingsPage(props: {
   const [visitedGroups, setVisitedGroups] = useState<ReadonlySet<SettingsGroupId>>(
     () => new Set<SettingsGroupId>([initialGroup]),
   );
-  const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const { notice, setNotice, error, setError } = useFeedback();
   const [showTechIds, setShowTechIds] = useState(false);
   const [themeSaving, setThemeSaving] = useState<ThemeMode | null>(null);
 
@@ -296,10 +297,10 @@ export function SettingsPage(props: {
         <div className="sf-subtabs" role="group" aria-label="界面主题快速切换">
           {THEME_ORDER.map(mode=><button key={mode} type="button" className="sf-subtab" data-active={themeMode===mode}
             aria-pressed={themeMode===mode} disabled={themeSaving!==null} onClick={()=>void quickTheme(mode)}>
-            <i className="sf-mode" data-mode={mode}/>{themeSaving===mode?"切换中…":THEME_LABEL[mode]}
+            <i className="sf-mode" data-mode={mode}/><BusyLabel busy={themeSaving===mode} pending="切换中…">{THEME_LABEL[mode]}</BusyLabel>
           </button>)}
         </div>
-        <button className="sf-btn sf-btn-sm" type="button" disabled={refreshing} onClick={refreshAll}><Glyph name="refresh" size={14}/>{refreshing?"刷新中…":"刷新配置"}</button>
+        <button className="sf-btn sf-btn-sm" type="button" disabled={refreshing} onClick={refreshAll}><Glyph name="refresh" size={14}/><BusyLabel busy={refreshing} pending="刷新中…">刷新配置</BusyLabel></button>
       </>}/>
       <section className="sf-sys">
         <aside className="sf-config-index">
@@ -325,27 +326,11 @@ export function SettingsPage(props: {
             <div><h2>{activeModule.label}</h2><p>{activeModule.duty}</p></div>
             <span className="sf-index">{activeModule.no} / 07</span>
           </header>
-          {(bannerError || notice) && (
-            <div
-              style={{
-                flexShrink: 0,
-                padding: "8px 12px",
-                display: "flex",
-                flexDirection: "column",
-                gap: 6,
-                borderBottom: "1px solid var(--sf-hairline)",
-              }}
-            >
-              {bannerError && (
-                <ErrorBanner
-                  code={bannerError.code}
-                  message={bannerError.message}
-                  onRetry={() => void handleReload()}
-                />
-              )}
-              {notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />}
-            </div>
-          )}
+          {bannerError && <ErrorBanner {...bannerError} inline={!data}
+            retryLabel="重新读取" onDismiss={() => setError(null)}
+            onRetry={() => { setError(null); void handleReload(); }} />}
+          {notice && !bannerError &&
+            <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
 
           <div
             className="sf-config-content"

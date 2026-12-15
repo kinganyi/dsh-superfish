@@ -122,13 +122,14 @@ function StreamGroup({ stream, sessions, bots, manage, openSession }: Pick<LogPr
         <div className="sf-logbar">
           <label><Glyph name="search" /><input type="search" aria-label="搜索项目会话" placeholder="搜索会话、BOT 或路径"
             value={query} onChange={e => {setQuery(e.target.value); setLimit(8);}} /></label>
-          <SfSelect ariaLabel="按会话状态筛选" value={filter}
+          <SfSelect style={{ width: 100 }} ariaLabel="按会话状态筛选" value={filter}
             options={[{ value:"", label:"全部状态" }, ...[...new Set(sessions.map(s => s.status))].map(value =>
               ({ value, label:SESSION_STATUS_META[value]?.label ?? value }))]}
             onChange={v => {setFilter(v); setLimit(8);}} />
-          {filtering && <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" onClick={() => {
-            setQuery(""); setFilter(""); setLimit(8);
-          }}>清空筛选</button>}
+          <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" disabled={!filtering}
+            title="清空筛选" aria-label="清空筛选" onClick={() => {
+              setQuery(""); setFilter(""); setLimit(8);
+            }}><Glyph name="close" size={15} /></button>
         </div>
         {!list.length && <div className="sf-logempty" role="status">未找到匹配的会话</div>}
         {list.slice(0, limit).map(s => <SessionRow key={s.sessionUid} session={s}

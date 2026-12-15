@@ -1,3 +1,4 @@
+import { BusyLabel } from "../BusyLabel.tsx";
 /**
  * Shared Corpus Gap-Backfill Status Banner (`src/client/components/managed-storage/CorpusBackfillBanner.tsx`).
  *
@@ -87,7 +88,7 @@ export function CorpusBackfillBanner(props: CorpusBackfillBannerProps): ReactNod
                 disabled={props.triggerBusy || backfill.running}
                 onClick={() => void props.onTriggerBackfill?.()}
               >
-                {props.triggerBusy || backfill.running ? "补采中…" : "立即补采"}
+                <BusyLabel busy={props.triggerBusy || backfill.running} pending="补采中…">立即补采</BusyLabel>
               </button>
             )}
           </div>

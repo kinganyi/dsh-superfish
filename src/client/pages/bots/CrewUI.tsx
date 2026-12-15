@@ -31,7 +31,7 @@ export function CrewTabs<T extends string>(props: {
   readonly value: T;
   readonly onPick: (id: T) => void;
   readonly label: string;
-  readonly items: ReadonlyArray<readonly [T, string, number?, ReactNode?]>;
+  readonly items: ReadonlyArray<readonly [T, string, (number | null)?, ReactNode?]>;
 }): ReactNode {
   return (
     <div className="sf-tabs sf-crew-tabs" role="tablist" aria-label={props.label}
@@ -51,7 +51,7 @@ export function CrewTabs<T extends string>(props: {
         <button key={key} type="button" className="sf-tab" role="tab"
           aria-selected={key === props.value} tabIndex={key === props.value ? 0 : -1}
           onClick={() => props.onPick(key)}>
-          {icon}{label}{count !== undefined && <span className="sf-crew-count">{count}</span>}
+          {icon}{label}{count !== undefined && <span className="sf-crew-count">{count ?? "–"}</span>}
         </button>
       ))}
     </div>

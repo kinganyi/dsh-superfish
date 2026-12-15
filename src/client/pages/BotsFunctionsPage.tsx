@@ -1,3 +1,5 @@
+import { BusyLabel } from "../components/BusyLabel.tsx";
+import { Feedback, useFeedback } from "../components/Feedback.tsx";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   fetchSuperfish,
@@ -13,7 +15,6 @@ import {
   Badge,
   CopyButton,
   ErrorBanner,
-  NoticeBanner,
   SfConfirmAction,
   SfGlassModal,
   StatusDot,
@@ -157,8 +158,7 @@ export function BotsFunctionsPage(props: {
   const revisionDrafts = useRef(new Map<string, RevisionDraft>());
   const [fnDetail, setFnDetail] = useState<FunctionDetailDto | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const { notice, setNotice, error, setError } = useFeedback();
 
   // ── Loadout shelf query / filter ───────────────────────────────────────────
   const [fnQuery, setFnQuery] = useState<string>("");
@@ -864,9 +864,9 @@ export function BotsFunctionsPage(props: {
   };
   const feedback = (
     <>
-      {error && <ErrorBanner code={error.code} message={error.message}
-        onRetry={modal ? undefined : () => void handleRefreshAll()}/>}
-      {notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)}/>}
+      {error && <ErrorBanner {...error} retryLabel="重新读取" onDismiss={() => setError(null)}
+        onRetry={modal ? undefined : () => { setError(null); void handleRefreshAll(); }}/>}
+      {notice && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)}/>}
     </>
   );
 
@@ -894,11 +894,11 @@ export function BotsFunctionsPage(props: {
             <Mark name="folder"/>导入技能包
           </button>
           <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" disabled={loading} onClick={() => void handleRefreshAll()}>
-            <Mark name="sync"/>{loading ? "刷新中…" : "刷新"}
+            <Mark name="sync"/><BusyLabel busy={loading} pending="刷新中…">刷新</BusyLabel>
           </button>
         </div>
       </div>
-      {!modal && (error || notice) && <div className="sf-crew-feedback">{feedback}</div>}
+      {!modal && feedback}
 
       <section className="sf-crew-grid" hidden={!showRoster}>
         <aside className="sf-crew-rail" aria-label="角色名录">
@@ -925,8 +925,8 @@ export function BotsFunctionsPage(props: {
               <CrewTabs<EntityView> label="角色档案" value={entityView} onPick={setEntityView}
                 items={[
                   ["rack", "职能装配", mountedFunctions.length],
-                  ["contract", dirtyContract ? "人格契约 · 未保存" : "人格契约"],
-                  ["memory", "会话与经验", readingExtras ? undefined : botSessions.length + botMemories.length],
+                  ["contract", "人格契约", undefined, dirtyContract ? <i className="sf-crew-dirty" role="img" title="未保存" aria-label="未保存" /> : null],
+                  ["memory", "会话与经验", readingExtras ? null : botSessions.length + botMemories.length],
                 ]}/>
               <div className="sf-crew-pane" role="tabpanel" key={entityView}>
                 {entityView === "rack" && (
@@ -992,7 +992,7 @@ export function BotsFunctionsPage(props: {
                     <div className="sf-crew-row sf-crew-apart">
                       <span className="sf-crew-meta">{dirtyContract ? "有未保存的改动" : "正在查看当前版本"}</span>
                       <button type="button" className="sf-btn sf-btn-primary" onClick={() => void handleSaveBotVersion()}
-                        disabled={savingVersion || freezing}>{savingVersion ? "保存中…" : "保存新版本"}</button>
+                        disabled={savingVersion || freezing}><BusyLabel busy={savingVersion} pending="保存中…">保存新版本</BusyLabel></button>
                     </div>
                     {!selectedBot.avoidFrozen && (
                       <div className="sf-crew-warning sf-crew-row sf-crew-apart">
@@ -1012,7 +1012,7 @@ export function BotsFunctionsPage(props: {
                     <div className="sf-crew-row sf-crew-apart">
                       <span className="sf-crew-meta">同一角色的会话可追加共享经验，无需持有写权。</span>
                       <button className="sf-btn sf-btn-sm" type="button" disabled={readingExtras}
-                        onClick={() => void loadBotExtras(selectedBotId)}>{readingExtras ? "刷新中…" : "刷新记录"}</button>
+                        onClick={() => void loadBotExtras(selectedBotId)}><BusyLabel busy={readingExtras} pending="刷新中…">刷新记录</BusyLabel></button>
                     </div>
                     {readingExtras ? <Blank busy>正在读取会话与共享经验…</Blank> :
                       <div className="sf-crew-columns">
@@ -1190,7 +1190,7 @@ export function BotsFunctionsPage(props: {
                           placeholder="避免的做法（可选）" onChange={(e) => setCaseAvoid(e.target.value)}/>
                         <div className="sf-crew-row">
                           <button type="button" className="sf-btn sf-btn-primary" disabled={!caseTitle.trim() || savingCase}
-                            onClick={() => void handleAddCase()}>{savingCase ? "保存中…" : "保存用例"}</button>
+                            onClick={() => void handleAddCase()}><BusyLabel busy={savingCase} pending="保存中…">保存用例</BusyLabel></button>
                           <button type="button" className="sf-btn sf-btn-ghost" onClick={() => setAddingCase(false)}>取消</button>
                         </div>
                       </div>
@@ -1258,7 +1258,7 @@ export function BotsFunctionsPage(props: {
               disabled={!newBotName.trim() || creatingBot || readingAvatar}
               onClick={() => void handleCreateBot()}
             >
-              {creatingBot ? "创建中…" : "确认创建"}
+              <BusyLabel busy={creatingBot} pending="创建中…">确认创建</BusyLabel>
             </button>
           </>
         }
@@ -1339,7 +1339,7 @@ export function BotsFunctionsPage(props: {
               disabled={writerBusy || !selectedBot?.activeWriter || !writerTargetSession.trim()}
               onClick={() => void handleWriterTransfer()}
             >
-              {writerBusy ? "处理中…" : "平滑移交写权"}
+              <BusyLabel busy={writerBusy} pending="处理中…">平滑移交写权</BusyLabel>
             </button>
             <SfConfirmAction key={writerTargetSession} label="强制接管写权" confirmLabel="确认强制接管" busy={writerBusy}
               disabled={!writerTargetSession.trim()} onConfirm={() => handleWriterTakeover("takeover")}/>
@@ -1436,7 +1436,7 @@ export function BotsFunctionsPage(props: {
               disabled={!delegationTask.trim() || delegationBusy}
               onClick={() => void handlePlanDelegation()}
             >
-              {delegationBusy ? "试算中…" : "试算最佳人选"}
+              <BusyLabel busy={delegationBusy} pending="试算中…">试算最佳人选</BusyLabel>
             </button>
           </>
         }
@@ -1602,7 +1602,7 @@ export function BotsFunctionsPage(props: {
               disabled={!importRaw.trim() || importBusy}
               onClick={() => void handleImportPackage()}
             >
-              {importBusy ? "导入中…" : "执行导入"}
+              <BusyLabel busy={importBusy} pending="导入中…">执行导入</BusyLabel>
             </button>
           </>
         }

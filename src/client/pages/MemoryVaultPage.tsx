@@ -1,3 +1,5 @@
+import { BusyLabel } from "../components/BusyLabel.tsx";
+import { Feedback, useFeedback } from "../components/Feedback.tsx";
 import { useCallback, useRef, useDeferredValue, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
@@ -14,7 +16,6 @@ import { ChevronRightIcon, FolderIcon } from "../components/Icons.tsx";
 import {
   Badge,
   ErrorBanner,
-  NoticeBanner,
   SfGlassModal,
   StatusDot,
 } from "../components/Primitives.tsx";
@@ -176,8 +177,7 @@ export function MemoryVaultPage(props: {
   const [view, setView] = useState<CortexView>("vault");
   const [reconcile, setReconcile] = useState<StorageReconcileOverviewDto | null>(null);
   const [reconciling, setReconciling] = useState<boolean>(false);
-  const [error, setError] = useState<ApiFailure | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const { notice, setNotice, error, setError } = useFeedback();
 
   // Personal knowledge base (electronic catalog tree + optical reader)
   const [selectedDocId, setSelectedDocId] = useState<string>("");
@@ -617,7 +617,7 @@ export function MemoryVaultPage(props: {
     ["vault", "个人知识库", docsQuery.data?.length],
     ["memories", "共享记忆", memoriesQuery.data?.length],
     ["graph", "双脑图谱", undefined],
-    ["ops", "断链与入库", brokenCount || undefined],
+    ["ops", "断链与入库", brokenCount],
   ] as const;
   const enrichedTitle = docsQuery.data
     ? `${vaultDocs.length} 篇文档 · ${categories.length} 个分类 · ${vaultDocs.filter((doc) => doc.aiVisible).length} 篇 AI 可见`
@@ -642,7 +642,7 @@ export function MemoryVaultPage(props: {
             <button type="button" role="tab" key={id} aria-selected={view === id} className="sf-tab"
               onClick={() => switchView(id)}>
               <AtlasIcon name={id} />{label}
-              {count != null && <span className={id === "ops" ? "atlas-issue" : "atlas-count"}>{count}</span>}
+              {id !== "graph" && <span className={id === "ops" && count ? "atlas-issue" : "atlas-count"}>{count ?? "–"}</span>}
             </button>
           ))}
         </div>
@@ -652,18 +652,18 @@ export function MemoryVaultPage(props: {
           </button>
           <button type="button" className="sf-btn sf-btn-sm" disabled={reconciling}
             onClick={() => void runVaultReconcile(true)} title="核对知识库与本地磁盘，处理缺失文档">
-            <AtlasIcon name="disk" /> {reconciling ? "对账中…" : "盘面对账"}
+            <AtlasIcon name="disk" /> <BusyLabel busy={reconciling} pending="对账中…">盘面对账</BusyLabel>
           </button>
         </div>
       </div>
 
-      {!healOpen && error && <ErrorBanner {...error} onRetry={() => {
+      {!healOpen && error && <ErrorBanner {...error} retryLabel="重新读取" onDismiss={() => setError(null)} onRetry={() => {
         setError(null);
         void refreshDocs();
         if (view === "memories") void refreshMemories();
         if (view === "ops") { void refreshBrokenLinks(); void refreshBatches(); }
       }} />}
-      {!healOpen && notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />}
+      {!healOpen && notice && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
       {showHealBanner && (
         <div className="atlas-split sf-alert-strip" data-tone="warn" role="status">
           <div>
@@ -705,7 +705,7 @@ export function MemoryVaultPage(props: {
               </div>
             </div>
             <IndexList label="知识库目录树" selection={`${selectedDocId}-${recent}-${isVaultFiltering}`}>
-              {docsQuery.error ? <ErrorBanner {...docsQuery.error} onRetry={refreshDocs} /> :
+              {docsQuery.error ? <ErrorBanner inline {...docsQuery.error} onRetry={refreshDocs} /> :
                 docsQuery.isLoading ? <Pending label="读取目录…" /> :
                 !filteredVaultDocs.length ? <Blank title={isVaultFiltering ? "没有匹配的文档" : "知识库为空"} /> :
                 recent || isVaultFiltering
@@ -714,7 +714,7 @@ export function MemoryVaultPage(props: {
             </IndexList>
           </aside>
 
-          {docQuery.error ? <div className="atlas-log"><ErrorBanner {...docQuery.error} onRetry={docQuery.refresh} /></div> :
+          {docQuery.error ? <div className="atlas-log"><ErrorBanner inline {...docQuery.error} onRetry={docQuery.refresh} /></div> :
             docLoading || (docsQuery.isLoading && !docsQuery.error) ? <Pending label="读取文档正文与双向链接…" /> :
             docDetail ? (
               <DocumentReader key={`${docDetail.docId}-${docLine}`} doc={docDetail} line={docLine} editor={extensions?.DocumentEditorSlot}
@@ -759,7 +759,7 @@ export function MemoryVaultPage(props: {
               </div>
             </div>
             <IndexList label="记忆列表" selection={focusMemory?.entryId ?? ""}>
-              {memoriesQuery.error ? <ErrorBanner {...memoriesQuery.error} onRetry={refreshMemories} /> :
+              {memoriesQuery.error ? <ErrorBanner inline {...memoriesQuery.error} onRetry={refreshMemories} /> :
                 memoriesQuery.isLoading ? <Pending label="读取共享记忆…" /> :
                 !filteredMemories.length ? <Blank title="没有匹配的记忆" /> :
                 visibleMemories.map((m) => (
@@ -828,10 +828,10 @@ export function MemoryVaultPage(props: {
           <button type="button" className="sf-btn sf-btn-ghost" disabled={submitting} onClick={() => setNewMemoryOpen(false)}>取消</button>
           <button type="button" className="sf-btn sf-btn-primary"
             disabled={submitting || !memTitle.trim() || !memBody.trim()}
-            onClick={() => void handleCreateMemory()}>{submitting ? "写入中…" : "写入记忆库"}</button>
+            onClick={() => void handleCreateMemory()}><BusyLabel busy={submitting} pending="写入中…">写入记忆库</BusyLabel></button>
         </>}>
         <div className="atlas-form">
-          {formError && <ErrorBanner {...formError} />}
+          {formError && <ErrorBanner {...formError} onDismiss={() => setFormError(null)} />}
           <label>记忆标题
             <input className="sf-input" value={memTitle} onChange={(e) => setMemTitle(e.target.value)}
               placeholder="一句话概括要记住的内容" />
@@ -860,10 +860,10 @@ export function MemoryVaultPage(props: {
         footer={<>
           <button type="button" className="sf-btn sf-btn-ghost" disabled={submitting} onClick={() => setIngestOpen(false)}>取消</button>
           <button type="button" className="sf-btn sf-btn-primary" disabled={submitting || !batchFilePath.trim() || !batchContent.trim()}
-            onClick={() => void handleIngestBatch()}>{submitting ? "写入中…" : "录入知识库"}</button>
+            onClick={() => void handleIngestBatch()}><BusyLabel busy={submitting} pending="写入中…">录入知识库</BusyLabel></button>
         </>}>
         <div className="atlas-form">
-          {formError && <ErrorBanner {...formError} />}
+          {formError && <ErrorBanner {...formError} onDismiss={() => setFormError(null)} />}
           <div className="atlas-fields">
             <label>录入来源
               <SfSelect ariaLabel="录入来源" value={batchSourceKind} options={BATCH_SOURCE_OPTIONS} onChange={setBatchSourceKind} />
@@ -907,14 +907,14 @@ export function MemoryVaultPage(props: {
               disabled={reconciling}
               onClick={() => void runVaultReconcile(true)}
             >
-              {reconciling ? "对账中…" : "重新盘面对账"}
+              <BusyLabel busy={reconciling} pending="对账中…">重新盘面对账</BusyLabel>
             </button>
           </>
         }
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {error && <ErrorBanner {...error} />}
-          {notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />}
+          {error && <ErrorBanner {...error} onDismiss={() => setError(null)} />}
+          {notice && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
           {vaultRootMissing ? (
             <div className="sf-alert-strip" data-tone="danger" role="alert">
               <strong>知识库托管目录在磁盘上不存在</strong>
