@@ -1,6 +1,8 @@
 # SuperFish 前端合入与部署方案
 
-供 DSH 侧维护者执行 · 2026-12-15 · 当前状态为**已完成隔离预览，未合入 main，未部署**
+供 DSH 侧维护者执行 · 2026-12-15 · 原状态：**已完成隔离预览，未合入 main，未部署**（以下为交接原文，保留作历史记录）
+
+> **DSH 侧集成与发布记录（2026-12-15 14:48 +08:00）**：已由 DSH 主线维护者独立完成复核、隔离集成、全量验收与主仓合入。交付提交 `e4758c2` 被拣选为 `e30a28d`（基于 `9438bab`）；另以 `8a86509` 修正 `verify-v28-session-hygiene` 的 control v11 校验并纳入 `verify-all`；`codex/tideline-ui` 以普通合并 `fb70e79` 纳入交接文档；已被取代的 `codex/tideline` 开发快照以保留主线的 ours 策略记录为祖先 `9a22263`，其旧 WIP 未回写主线。主仓构建 `lib/client.js` SHA-256 与交付记录逐字节一致（`9847b5ce94a3a1c34deb8b8d99f8bb774aeb3066410805c60562fbc6534ffad0`）；最终 `verify-all` **47/47 全绿**（系统 Node 侧 26 步含 21 组套件，加上 21 组 Electron Node 套件；`verify-v28-session-hygiene` 双运行时均 5/5、98 断言），日志 `.tmp/verify-all-frontend-final.log`。全部 8 个非 main 本地分支已并入 main 并删除，7 个非 main 工作树已移除；原临时预览证据归档到工作区 `.tmp/frontend-handoff-20261215/`，临时预览服务已停止。部署前 `lib` 备份在 `I:\app\superfish-lib-20261215-143800`。后续状态以工作区 `SESSION_STATE.md` 与 `docs/` 为准。
 
 > **只拣选 `e4758c20182849bef18865c331562c9f76a9169e`。** 先在独立集成工作树验收。用户确认预览并授权正式发布后，才能更新主仓和桌面端。此文档本身不授权发布。
 
