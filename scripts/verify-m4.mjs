@@ -107,6 +107,12 @@ async function main() {
     clientCssSource.includes("项待你处理"),
     "project subtitle must count only owner-actionable items as pending owner work",
   );
+  // 2026-12-15: 进化页待拍板提案的「录入说明」区域默认展开（仍可手动收起）。
+  const reviewDeskSource = readFileSync(join(PLUGIN_DIR, "src/client/pages/evolution/ReviewDesk.tsx"), "utf8");
+  assert.ok(
+    /<details className="ev-expand ev-admission"\s+open(?:\s|>)/.test(reviewDeskSource),
+    "Evolution review desk 录入说明 must be expanded by default (details[open])",
+  );
 
   const tmp = mkdtempSync(join(tmpdir(), "sf-m4-"));
   try {

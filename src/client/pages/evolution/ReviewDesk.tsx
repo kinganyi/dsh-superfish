@@ -244,7 +244,7 @@ export function Proposal(props: {
           </>
         )}
         {!pending && (
-          <details className="ev-expand ev-admission">
+          <details className="ev-expand ev-admission" open>
             <summary>
               <Glyph name="caret" size={14} />
               <strong>录入说明</strong>
