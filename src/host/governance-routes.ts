@@ -586,10 +586,17 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       return true;
     }
 
+    // This route is owner-only (checked above): clicking "continue" on a hop-blocked
+    // message releases that one message to its intended recipients without resetting the
+    // room's bot relay streak (subsequent bot replies are still governed by the hop limit).
+    const wasBlockedByHop =
+      msgRes.data.deliveryStatus === "skipped"
+      && msgRes.data.deliveryDetail?.blockedByHopLimit === true;
     const dispatch = await steeringDispatcher.dispatchSteeringMessage({
       roomId: msgRes.data.roomId,
       messageId: msgRes.data.messageId,
       projectId: detailRes.data.project.projectId,
+      ownerResumeBlocked: wasBlockedByHop,
     });
     const refreshed = engine.getRoomMessage(msgRes.data.messageId);
     gctx.sendJson(

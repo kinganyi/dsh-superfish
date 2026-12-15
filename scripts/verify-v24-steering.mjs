@@ -3198,6 +3198,116 @@ await test("T22. Mutation self-proof: bypassing model preflight or mapping {acce
   }
 });
 
+// ── T23: Owner clicks "continue" on a hop-blocked message ────────────────────
+await test("T23. Owner '高频截断，点击继续' resumes one blocked message once while anti-storm hop guard stays active", async () => {
+  const dir = makeTempDir("t23-owner-resume");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine, panelHandler } = handle;
+    const fx = setupGovernanceFixture(engine);
+    const postTool = host.registeredTools.get("superfish_post_steering");
+    assert.ok(postTool, "superfish_post_steering must be registered");
+
+    // Human root (hop 0) -> PM wakes.
+    const humanRes = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/post`,
+      { body: "请 @项目经理小鱼 先处理", mentions: ["role:pm"] },
+      OWNER_PEER,
+    );
+    assert.equal(humanRes.statusCode, 201);
+    const threadId = humanRes.json.data.message.threadId || humanRes.json.data.message.messageId;
+
+    // PM replies (hop 1) -> Leader A wakes.
+    const pmReply = await postTool.execute(
+      {
+        projectKey: fx.proj.key,
+        actor: fx.pmBot.name,
+        body: "收到，@研发线负责人 请处理。",
+        kind: "handoff",
+        threadId,
+        botId: fx.pmBot.botId,
+      },
+      { callId: "call_pm_t23", agent: { id: fx.pmSess.sessionId } },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(engine.getRoomMessage(pmReply.messageId).data.deliveryStatus, "delivered");
+
+    // Leader A replies in the same thread: thread relay streak reaches the 2-hop cap -> skipped/blocked.
+    const blockedPost = await postTool.execute(
+      {
+        projectKey: fx.proj.key,
+        actor: fx.leaderABot.name,
+        body: "回复 @项目经理小鱼 请确认这条高频截断测试。",
+        kind: "status",
+        threadId,
+        botId: fx.leaderABot.botId,
+      },
+      { callId: "call_ld_t23", agent: { id: fx.leaderASess.sessionId } },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    const blockedBefore = engine.getRoomMessage(blockedPost.messageId).data;
+    assert.equal(blockedBefore.deliveryStatus, "skipped");
+    assert.equal(blockedBefore.deliveryDetail.blockedByHopLimit, true);
+    const promptsBeforeContinue = host.promptCalls.length;
+
+    // Owner clicks "continue" -> retry route as OWNER_PEER; the one blocked message is delivered.
+    const resumed = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/${blockedPost.messageId}/retry`,
+      {},
+      OWNER_PEER,
+    );
+    assert.equal(resumed.statusCode, 200);
+    assert.equal(resumed.json.ok, true);
+    assert.equal(resumed.json.data.dispatch.blockedByHopLimit, false, "owner continue must bypass the hop breaker for this message");
+    const afterMsg = engine.getRoomMessage(blockedPost.messageId).data;
+    assert.equal(afterMsg.deliveryStatus, "delivered", "owner continue must deliver the blocked message");
+    assert.equal(afterMsg.deliveryDetail.blockedByHopLimit, false);
+    assert.equal(afterMsg.deliveryDetail.ownerResumed, true);
+    assert.ok(
+      (afterMsg.deliveryDetail.targets ?? []).some((t) => t.hostSessionId === fx.pmSess.sessionId && t.status === "delivered"),
+      "the resumed message must be delivered to the @-mentioned PM session",
+    );
+    assert.equal(host.promptCalls.length, promptsBeforeContinue + 1);
+    assert.equal(host.promptCalls[host.promptCalls.length - 1].request.sessionId, fx.pmSess.sessionId);
+    assert.match(host.promptCalls[host.promptCalls.length - 1].request.content[0].text, /发起人已在面板点击继续/);
+
+    // The next bot reply in the same thread must be blocked again: owner continue is one-shot
+    // and never resets the room's anti-storm relay streak.
+    const nextBot = await postTool.execute(
+      {
+        projectKey: fx.proj.key,
+        actor: fx.leaderABot.name,
+        body: "再次 @项目经理小鱼 测试防风暴仍生效。",
+        kind: "status",
+        threadId,
+        botId: fx.leaderABot.botId,
+      },
+      { callId: "call_ld_t23_next", agent: { id: fx.leaderASess.sessionId } },
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    const nextMsg = engine.getRoomMessage(nextBot.messageId).data;
+    assert.equal(nextMsg.deliveryStatus, "skipped");
+    assert.equal(nextMsg.deliveryDetail.blockedByHopLimit, true);
+
+    // UI bundle ships the shorter one-click continue label and no longer the old long status text.
+    const clientText = readFileSync(join(PLUGIN_DIR, "lib", "client.js"), "utf8");
+    assert.ok(clientText.includes("高频截断，点击继续"), "client bundle must carry the concise hop-blocked continue label");
+    assert.equal(
+      clientText.includes("已熔断（已达 2 跳上限，待您介入）"),
+      false,
+      "old verbose hop-blocked label must be removed from the client bundle",
+    );
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
 const failed = results.filter((r) => r.status === "FAIL");
 console.log(`\n[verify-v24-steering] ${results.length - failed.length}/${results.length} PASS`);
 process.exit(failed.length > 0 ? 1 : 0);

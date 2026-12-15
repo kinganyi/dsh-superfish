@@ -1749,6 +1749,8 @@ export class SteeringDispatcher {
     readonly roomId: string;
     readonly messageId: string;
     readonly projectId: string | null;
+    /** Owner-only one-shot resume from the chat "continue" action; never resets the room's anti-storm state. */
+    readonly ownerResumeBlocked?: boolean;
   }): Promise<DispatchSteeringResult> {
     if (this.disposed) {
       return {
@@ -1830,13 +1832,21 @@ export class SteeringDispatcher {
       }
     }
 
+    const resumeBlockedByOwner =
+      params.ownerResumeBlocked === true
+      && senderKind !== "human"
+      && msg.deliveryStatus === "skipped"
+      && msg.deliveryDetail?.blockedByHopLimit === true;
     const resolution = resolveSteeringRecipients({
       senderKind,
       senderBotId: msg.botId,
       senderSessionUid: msg.sessionUid,
       explicitMentions: msg.mentions,
       body: msg.body,
-      hopCount: effectiveHop,
+      // A human owner explicitly clicking "continue" releases THIS blocked message once by
+      // resolving its targets as a fresh hop-0 dispatch. Later bot replies recompute the
+      // real thread hop count and are blocked again, so anti-storm protection stays intact.
+      hopCount: resumeBlockedByOwner ? 0 : effectiveHop,
       memberships,
       streams: detail.streams,
       maxHops: MAX_STEERING_HOPS,
@@ -1899,6 +1909,9 @@ export class SteeringDispatcher {
         : []),
       ``,
       `操作指引：如需回复，请调用 superfish_post_steering 并携带相同的 threadId="${effectiveThreadId}"；仅在确需下游岗位介入时使用 @ 点名，切勿无故循环点名。`,
+      ...(resumeBlockedByOwner
+        ? ["发起人已在面板点击继续：本条被高频截断的消息获一次性放行；请仅处理本条，不要循环互聊。"]
+        : []),
     ].join("\n");
 
     const sessionController = this.getSessionController();
@@ -2025,6 +2038,7 @@ export class SteeringDispatcher {
       dispatchedAt: nowIso(),
       reason: finalReason,
       outcomeUpdatedAt: nowIso(),
+      ...(resumeBlockedByOwner ? { ownerResumed: true, ownerResumedAt: nowIso() } : {}),
     });
     for (const receipt of receipts) {
       if (receipt.requestId && receipt.status !== "queued") {

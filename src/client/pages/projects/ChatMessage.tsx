@@ -81,7 +81,7 @@ function resolveDeliveryBadge(m: RoomMessageDto): { readonly label: string; read
   const detail = m.deliveryDetail;
   const blockedByHop = detail?.blockedByHopLimit === true;
   if (m.deliveryStatus === "skipped" && blockedByHop) {
-    return { label: "已熔断（已达 2 跳上限，待您介入）", tone: "warn" };
+    return { label: "高频截断，点击继续", tone: "warn" };
   }
   const targets = extractTargets(detail);
   if (m.deliveryStatus === "failed" && targets.some((t) => t.code === "SESSION_ARCHIVED")) {
@@ -137,6 +137,9 @@ export function ChatMessage(props: {
     || m.deliveryStatus === "partial"
     || m.deliveryStatus === "unavailable"
   );
+  const canResumeBlocked = props.main
+    && m.deliveryStatus === "skipped"
+    && m.deliveryDetail?.blockedByHopLimit === true;
   const mentions = (m.mentions ?? []).filter(token =>
     m.deliveryStatus !== "recorded" || !/^@?none$/i.test(token));
   const images = m.attachments ?? [];
@@ -180,11 +183,18 @@ export function ChatMessage(props: {
             aria-pressed={props.filtered} title={props.filtered ? "查看全部消息" : "只看这个讨论串"}>
             <Glyph name="branch" size={12} />{shortThreadTag(m.threadId)}
           </button>}
-          {canExpand && status ? (
+          {canResumeBlocked ? (
+            <button type="button" className="sf-chat-link" disabled={props.busy} onClick={props.onRetry}
+              title={reason || "点击继续投递这条被高频截断的消息"}
+              aria-label="继续投递被高频截断的消息">
+              <Glyph name="refresh" size={12} />
+              <BusyLabel busy={props.retrying} pending="继续中…">高频截断，点击继续</BusyLabel>
+            </button>
+          ) : canExpand && status ? (
             <button type="button" className="sf-chat-link" aria-expanded={expanded}
               onClick={() => setExpanded(!expanded)} title="查看投递回执">{status}</button>
           ) : status}
-          {canRetry && <button type="button" className="sf-chat-link" disabled={props.busy} onClick={props.onRetry}>
+          {canRetry && !canResumeBlocked && <button type="button" className="sf-chat-link" disabled={props.busy} onClick={props.onRetry}>
             <Glyph name="refresh" size={12} /><BusyLabel busy={props.retrying} pending="重试中…">重试投递</BusyLabel>
           </button>}
           {props.main && <button type="button" className="sf-chat-link" onClick={props.onReply}
