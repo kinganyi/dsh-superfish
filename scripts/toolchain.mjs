@@ -177,8 +177,28 @@ export function resolveReactTypePaths() {
 }
 
 export function resolveDshElectronNode() {
-  const parent = dirname(PLUGIN_DIR);
-  const exe = process.env.DSH_ELECTRON || join(parent, "DSH-Home", "app", "DeepSeek Harness.exe");
-  if (process.env.DSH_ELECTRON && !existsSync(exe)) throw new Error("Invalid DSH_ELECTRON path");
-  return existsSync(exe) ? exe : null;
+  const explicit = process.env.DSH_ELECTRON;
+  if (explicit) {
+    if (!existsSync(explicit)) throw new Error("Invalid DSH_ELECTRON path");
+    return explicit;
+  }
+  const candidates = [];
+  const configuredHome = process.env.DSH_HOME;
+  if (typeof configuredHome === "string" && configuredHome.trim()) {
+    candidates.push(join(dirname(resolve(configuredHome)), "app", "DeepSeek Harness.exe"));
+  }
+  // Worktrees live below the installation root; walk ancestors looking for the sibling
+  // DSH-Home/app executable so `node scripts/verify-all.mjs` still finds the second runtime.
+  let current = dirname(PLUGIN_DIR);
+  for (let i = 0; i < 12; i += 1) {
+    candidates.push(join(current, "DSH-Home", "app", "DeepSeek Harness.exe"));
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  candidates.push(join(homedir(), ".dsh", "..", "app", "DeepSeek Harness.exe"));
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
 }

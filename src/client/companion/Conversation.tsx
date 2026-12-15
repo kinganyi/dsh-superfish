@@ -59,7 +59,11 @@ function Entry({item,save,apply,inspect,pending}: Pick<Props,"save"|"apply"|"ins
       {p && closed && <button className="sf-btn sf-btn-sm sf-btn-ghost" onClick={()=>setClosed(false)}>查看建议</button>}
       {item.savedRecordId && <button className="sf-btn sf-btn-sm sf-btn-ghost" onClick={()=>
         inspect({kind:"record",id:item.savedRecordId!,title:"已存记录",excerpt:""})}>查看已存记录 <Glyph name="go" size={13}/></button>}
-      {!p && !item.savedRecordId && <button className="sf-btn sf-btn-sm sf-btn-ghost" disabled={!!pending} onClick={()=>save({kind:user?"memory":"reflection",text:item.text.slice(0,4000),messageId:item.id})}>存为记录</button>}
+      {!p && !item.savedRecordId && <button className="sf-btn sf-btn-sm sf-btn-ghost" disabled={!!pending}
+        title={item.text.length > 4000 ? "记录上限为 4000 字，将只保存前 4000 字；如需全文请先在输入框处理。" : undefined}
+        onClick={()=>save({kind:user?"memory":"reflection",text:item.text.slice(0,4000),messageId:item.id})}>
+        {item.text.length > 4000 ? "存为记录（前 4000 字）" : "存为记录"}
+      </button>}
     </div>
   </article>;
 }

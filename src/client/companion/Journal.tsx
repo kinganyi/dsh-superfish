@@ -73,6 +73,18 @@ export function Journal(props: Props): ReactNode {
     return () => { live=false; window.clearTimeout(timer); };
   }, [shelf,q,page,openOnly,selected,tick,!!draft]);
 
+  // When editing/saving a record sourced from a message, show that original message so the
+  // owner can revise with the real evidence in view (SUPERFISH-NEXT: 用证据修订它).
+  useEffect(() => {
+    const messageId = draft?.messageId;
+    if (!messageId) return;
+    let live = true;
+    void personal.message(messageId).then((res) => {
+      if (live && res.ok && res.data) setSource(res.data);
+    });
+    return () => { live = false; };
+  }, [draft?.messageId]);
+
   const close = () => {
     if (busy) return;
     if (draft && !props.draft) setDraft(undefined);
@@ -135,6 +147,10 @@ export function Journal(props: Props): ReactNode {
       {draft.kind==="commitment" && <label className="sf-hm-row">提醒时间（本地，可留空）
         <input className="sf-input" type="datetime-local" value={localTime(draft.dueAt,true)}
           onChange={e=>setDraft({...draft,dueAt:e.target.value ? new Date(e.target.value).toISOString() : null})}/></label>}
+      {draft.messageId && source && source.id === draft.messageId && <details className="sf-hm-evidence">
+        <summary>{draft.id ? "原消息 · 修订依据" : "来源消息"} · {source.role==="user"?"我":"SuperFish"}</summary>
+        <p className="sf-hm-prose">{source.text}</p>
+      </details>}
     </> : selected ? (loading ? "正在翻阅…" : entry && <>
       <div className="sf-hm-row"><strong>{labels[entry.kind]} · 第 {entry.version} 版</strong>
         <span className="sf-hm-muted">{localTime(entry.updatedAt)}</span>

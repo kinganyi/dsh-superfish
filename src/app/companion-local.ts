@@ -1,6 +1,6 @@
 /** Owner-initiated local intents. Pure suggestions only. Confirmation is handled by the owner route. */
 import type { CompanionMessage, CompanionProposal, CompanionReply, CompanionSource } from "../domain/companion.ts";
-import { asksAboutSystem, excerpt, gatherEvidence, recordSource, relevance } from "./companion-evidence.ts";
+import { asksAboutSystem, contentSignature, excerpt, gatherEvidence, recordSource, relevance } from "./companion-evidence.ts";
 import type { CompanionInquiry } from "./companion-inquiry.ts";
 
 function hourNumber(s: string): number {
@@ -85,30 +85,60 @@ function stillVisible(input: CompanionInquiry, source: CompanionSource): boolean
   if (!input.allowContext) return false;
   if (source.kind === "record") {
     const r = input.currentRecord(source.id);
-    return r?.excerpt === source.excerpt && r.title === source.title;
+    if (!r) return false;
+    return source.signature ? r.signature === source.signature : (r.excerpt === source.excerpt && r.title === source.title);
   }
   if (source.kind === "vault_doc") {
     const doc = input.engine.getVaultDocDetail(source.id);
-    return doc.ok && doc.data.aiVisible && doc.data.presence === "present";
+    if (!doc.ok || !doc.data.aiVisible || doc.data.presence !== "present") return false;
+    return !source.signature || source.signature === contentSignature(doc.data.title, doc.data.body);
   }
   if (source.kind === "memory") {
     const entry = input.engine.getMemoryDetail(source.id);
-    return entry.ok && entry.data.aiVisible && entry.data.status === "active" && entry.data.visibility === "shared";
+    if (!entry.ok || !entry.data.aiVisible || entry.data.status !== "active" || entry.data.visibility !== "shared") return false;
+    return !source.signature || source.signature === contentSignature(entry.data.title, entry.data.body);
   }
   return ["identity","project","overview","health","evolution","bot"].includes(source.kind);
 }
 
+// Explicit owner lookups are local queries, not model requests. They must keep working
+// while the "let the model look things up" privacy switch is off (SUPERFISH-NEXT: 本人本地查询不受模型查阅开关限制).
+const OWNER_LOCAL_LOOKUP_INTENTS: readonly RegExp[] = [
+  /项目进展|项目进度|各条工作线|工作线.{0,16}(?:阻塞|停滞|受阻|卡住)/,
+  /(?:检查|查看|看看|查询)?(?:系统状态|运行状态|系统健康|健康状态)/,
+  /进化(?:回顾|分析|进展)/,
+  /(?:未完|未完成|未履约|到期).{0,6}约定|约定.{0,6}(?:未完成|未履约|到期)|我的约定/,
+  /(?:我的|查看|查询|看看)?(?:共同记忆|共同记录)|共同记忆|我的偏好/,
+];
+
+export function ownerLocalLookup(text: string): boolean {
+  const q = typeof text === "string" ? text.trim() : "";
+  return q.length > 0 && OWNER_LOCAL_LOOKUP_INTENTS.some((pattern) => pattern.test(q));
+}
+
 /** Owner queries run locally. Provider prompts require an explicit, per-thread local-history choice. */
 export function conversationWindow(history: readonly CompanionMessage[], input?: CompanionInquiry): CompanionMessage[] {
-  return history.slice(-14).filter((m, i, window) => {
-    const answer = m.role === "assistant" ? m : window[i + 1];
-    if (!answer || answer.sources?.some(s => s.kind === "origin")) return false;
-    if (!input) return m.role === "user";
-    if (answer.localOnly && !input.includeLocalHistory) return false;
+  const pairs: Array<[CompanionMessage, CompanionMessage]> = [];
+  for (let i = 0; i < history.length - 1; i += 1) {
+    const user = history[i]!;
+    const answer = history[i + 1]!;
+    if (user.role !== "user" || answer.role !== "assistant" || user.threadId !== answer.threadId) continue;
+    i += 1;
+    if (answer.sources?.some(s => s.kind === "origin")) continue;
+    if (!input) { pairs.push([user, answer]); continue; }
+    if (answer.localOnly && !input.includeLocalHistory) continue;
     // Pending commands were processed locally. A separate confirmed record may be recalled.
-    if (!answer.model && answer.proposal) return false;
-    return m.role === "user" || !answer.sources?.length || answer.sources.every(s => stillVisible(input, s));
-  });
+    if (!answer.model && answer.proposal) continue;
+    // The owner explicitly ticked "carry earlier local-only Q&A into this conversation":
+    // that opt-in carries those local answers even when the general record lookup switch is off.
+    const localOptIn = answer.localOnly && input.includeLocalHistory === true;
+    if (!localOptIn && answer.sources?.length && !answer.sources.every(s => stillVisible(input, s))) continue;
+    pairs.push([user, answer]);
+  }
+  // "最近 7 轮可用问答": select the last seven usable Q&A rounds, not seven raw pairs that
+  // shrink further when some rounds are filtered out for visibility/local-only reasons.
+  const recent = pairs.slice(-7).flat();
+  return input ? recent : recent.filter(m => m.role === "user");
 }
 
 function localEvidence(input: CompanionInquiry): { intro: string; sources: CompanionSource[] } {

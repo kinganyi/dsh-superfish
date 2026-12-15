@@ -124,6 +124,8 @@ if (!isMainThread) {
     assert.throws(() => first.saveRecord({ ...input, messageId: "unknown" }), { code: "NOT_FOUND" });
     assert.throws(() => first.saveRecord({ kind: "memory", text: "x", done: true }), { code: "INVALID" });
     assert.throws(() => first.saveRecord({ ...input, dueAt: "2021-02-29" }), { code: "INVALID" });
+    assert.throws(() => first.saveRecord({ ...input, dueAt: "2026-03-01T24:00:00Z" }), { code: "INVALID" });
+    assert.throws(() => first.saveRecord({ ...input, dueAt: "2026-03-01T23:60:00Z" }), { code: "INVALID" });
     assert.throws(() => first.saveRecord({ ...promise, kind: "memory" }), { code: "INVALID" });
     const later = first.saveRecord({ kind: "commitment", text: "计划二", dueAt: "2021-06-04T08:20:00+08:00" });
     assert.equal(later.dueAt, "2021-06-04T00:20:00.000Z");

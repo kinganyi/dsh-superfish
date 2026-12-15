@@ -45,7 +45,15 @@ const runtimes = [{ label: "system node", cmd: process.execPath, env: process.en
 if (electronExe) {
   runtimes.push({ label: "DSH Electron Node", cmd: electronExe, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
 } else {
-  console.warn("DSH Electron unavailable. Only running system Node. Set DSH_ELECTRON to enable both runtimes.");
+  if (process.env.DSH_ALLOW_SINGLE_RUNTIME !== "1") {
+    console.error(
+      "DSH Electron unavailable. Dual-runtime verification is required (expected 51/51 gates). "
+      + "Set DSH_ELECTRON to the DSH Electron executable, or explicitly set DSH_ALLOW_SINGLE_RUNTIME=1 "
+      + "to run a system-Node-only diagnostic (not a full pass).",
+    );
+    process.exit(1);
+  }
+  console.warn("DSH_ALLOW_SINGLE_RUNTIME=1: running system Node only; this is not a dual-runtime pass.");
 }
 for (const { label, cmd, env } of runtimes) {
   for (const suite of suites) {

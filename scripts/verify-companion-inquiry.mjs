@@ -73,6 +73,22 @@ try {
   const memory = await save({...proposed.assistant.proposal, messageId:proposed.assistant.id});
   const messages = await call("/messages?thread=" + proposed.thread.id);
   assert.equal(messages.at(-1).savedRecordId, memory.id);
+  // Default-private profile (allowContext=false): explicit owner lookups stay local; no model call
+  // and no record/project excerpts leave the machine. Trial 1 & 2 must work before enabling lookup.
+  const promptsBeforeLocalLookups = prompts.length;
+  const localStatus = await ask("检查系统状态");
+  assert.equal(localStatus.assistant.model, null);
+  assert.ok(
+    localStatus.assistant.sources.some(s => s.kind === "overview"),
+    "system status must include the local overview source while allowContext is off",
+  );
+  const localMemory = await ask("我的共同记忆");
+  assert.equal(localMemory.assistant.model, null);
+  assert.ok(
+    localMemory.assistant.sources.some(s => s.id === memory.id),
+    "confirmed shared memory must be found locally while allowContext is off",
+  );
+  assert.equal(prompts.length, promptsBeforeLocalLookups, "explicit owner lookups must not call the model while allowContext is off");
   const origin = await save({kind:"origin", text:"来自前史".repeat(7000)});
   const due = await save({kind:"commitment", text:"今天回顾", dueAt:"2025-01-01T00:00:00Z"});
   assert.equal((await call("")).due[0].id, due.id);
@@ -122,7 +138,7 @@ try {
   const across = await ask("潮汐航标");
   assert.equal(across.assistant.model, "test/two");
   assert.match(JSON.stringify(last().evidence), /东岸/);
-  await call("/vault/ingest", {sourceKind:"feishu",sourceLabel:"Test",files:[
+  await call("/vault/ingest", {sourceKind:"feishu",sourceLabel:"Test revision",files:[
     {relPath:"feishu/tide.md",content:"# 潮汐校验\n\n潮汐校验 蓝色标志",aiVisible:true},
     {relPath:"feishu/secret.md",content:"# 潮汐校验\n\n潮汐校验 私有文档",aiVisible:false},
   ]}, 201);
@@ -136,6 +152,21 @@ try {
   assert.match(JSON.stringify(last().evidence), /蓝色标志/);
   assert.doesNotMatch(JSON.stringify(last()), /私有文档|范围内资料|来自前史/);
   assert.ok(scan.assistant.sources.some(s=>s.kind==="vault_doc"));
+  const citedDoc = scan.assistant.sources.find(s=>s.kind==="vault_doc");
+  assert.ok(citedDoc?.signature, "vault citation must persist a content signature");
+  // Change a cited record after its 520-char excerpt window; the old answer must not be
+  // replayed into the next model turn even though title and excerpt are unchanged.
+  const longRecord = await save({kind:"memory", text:"长记忆开头" + "甲".repeat(600) + "旧结论"});
+  const citedTurn = await ask("长记忆开头");
+  const citedRec = citedTurn.assistant.sources.find(s => s.id === longRecord.id);
+  assert.ok(citedRec?.signature, "record citation must persist a content signature");
+  const revisedLong = await save({id:longRecord.id, kind:"memory", version:longRecord.version,
+    text:"长记忆开头" + "甲".repeat(600) + "新结论"});
+  assert.equal(revisedLong.version, 2);
+  assert.equal(revisedLong.text.slice(0, 520), longRecord.text.slice(0, 520), "test change must be beyond the excerpt window");
+  await ask("记录修订后继续", citedTurn);
+  assert.doesNotMatch(JSON.stringify(last().history), /测试回复/, "stale cited answer must be dropped after cited content changes beyond its excerpt");
+  await call("/forget", {id: longRecord.id});
   await config("model:test/one");
   await ask("other", scan);
   assert.doesNotMatch(JSON.stringify(last()), /蓝色标志|测试回复|东岸/);
@@ -160,6 +191,42 @@ try {
   const before = prompts.length;
   assert.equal((await ask("检查系统状态")).assistant.model, null);
   assert.equal(prompts.length, before);
+  // "Carry earlier local-only Q&A" is an explicit owner opt-in and must include sourced
+  // local answers even while the general allowContext switch is off.
+  await config("local");
+  const localOptStart = await ask("本地勾选起点");
+  const localOptAnswer = await ask("我的共同记忆", localOptStart);
+  assert.equal(localOptAnswer.assistant.model, null);
+  assert.ok(localOptAnswer.assistant.sources.length > 0);
+  assert.equal(localOptAnswer.assistant.sources[0].kind, "record");
+  await config("model:test/one", false);
+  const optedIn = await ask("带上之前的本地问答", localOptAnswer, {includeLocalHistory:true});
+  assert.equal(optedIn.assistant.model, "test/one");
+  assert.ok(last().history.some(m => m.role === "user" && m.text === "本地勾选起点"));
+  assert.ok(
+    last().history.some(m => m.role === "assistant" && /这次找到了这些记录|共同记忆/.test(m.text)),
+    "explicitly opted-in local answers must be included even when allowContext=false",
+  );
+  assert.match(JSON.stringify(last().history), /这次找到了这些记录/, "opted-in local answer keeps its cited record excerpt");
+  // Default continuation window = exactly the latest seven usable Q&A rounds, not seven
+  // raw rounds sliced before filtering.
+  await config("model:test/one", false);
+  let windowTurn = await ask("窗口轮次0");
+  for (let i = 1; i <= 9; i += 1) windowTurn = await ask("窗口轮次" + i, windowTurn);
+  await ask("窗口检查", windowTurn);
+  assert.equal(last().history.length, 14, "default continuation window is the latest seven usable rounds (14 messages)");
+  assert.match(JSON.stringify(last().history), /窗口轮次3/);
+  assert.doesNotMatch(JSON.stringify(last().history), /窗口轮次2/);
+  // Stored time validation rejects hour/minute/second rollover, not just date rollover.
+  await call("/save", {kind:"commitment", text:"非法时间", dueAt:"2026-03-01T24:00:00Z"}, 400);
+  // A 32,000-unit origin made of JSON-escaped control characters must fit the companion body limit.
+  const denseOrigin = await save({kind:"origin", text:"\u0001".repeat(32000)});
+  assert.equal((await call("/history?id=" + denseOrigin.id))[0].text.length, 32000);
+  await call("/forget", {id:denseOrigin.id});
+  await call("/save", {kind:"origin", text:"\u0001".repeat(50000)}, 413);
+  // Truncating a search query at 160 UTF-16 units must not leave an unpaired surrogate -> 400.
+  const slicedQuery = await call("/records?q=" + encodeURIComponent("a".repeat(159) + "😀"));
+  assert.ok(Array.isArray(slicedQuery), "truncated surrogate query must be sanitized, not rejected");
   await config("");
   const ctrl = new AbortController();
   const hanging = call("/ask", {requestId:"wait",text:"wait"}, 200, "owner", ctrl.signal);

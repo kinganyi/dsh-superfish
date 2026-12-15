@@ -29,7 +29,7 @@ export async function tryHandleHomeRoutes(ctx: RouteContext): Promise<boolean> {
   try {
     if (method === "GET") {
       const page = { offset: Number(sp.get("offset") || 0), limit: Number(sp.get("limit") || 40) };
-      const q = sp.get("q")?.trim().slice(0, 160);
+      const q = sp.get("q")?.trim().slice(0, 160).toWellFormed();
       switch (subpath) {
         case "/companion": return ok(home.snapshot());
         case "/companion/threads": return ok(store.threads({ ...page, q }));
@@ -44,7 +44,9 @@ export async function tryHandleHomeRoutes(ctx: RouteContext): Promise<boolean> {
       }
     }
     if (method !== "POST") return false;
-    const parsed = await ctx.readJsonBodyOrReply(160 * 1024);
+    // 32,000 control characters can expand to ~192 KiB once JSON-escaped; keep the
+    // documented 32,000-unit origin limit reachable without a spurious 413.
+    const parsed = await ctx.readJsonBodyOrReply(256 * 1024);
     if (!parsed) return true;
     const b = parsed.body;
     home.assertIdle();

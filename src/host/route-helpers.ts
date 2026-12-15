@@ -250,13 +250,16 @@ export async function readJsonBody(
       total += buf.length;
       if (total > maxBytes) {
         if (typeof req.pause === "function") req.pause();
+        const limitText = maxBytes === MAX_JSON_BODY_BYTES
+          ? "1 MiB"
+          : maxBytes >= 1024 * 1024 && maxBytes % (1024 * 1024) === 0
+            ? `${maxBytes / (1024 * 1024)} MiB`
+            : `${Math.ceil(maxBytes / 1024)} KiB`;
         finish({
           ok: false,
           status: 413,
           code: "BODY_TOO_LARGE",
-          message: maxBytes === MAX_JSON_BODY_BYTES
-            ? "JSON body exceeds 1 MiB limit"
-            : `JSON body exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit`,
+          message: `JSON body exceeds ${limitText} limit`,
         });
         return;
       }

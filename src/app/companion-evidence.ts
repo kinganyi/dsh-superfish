@@ -2,10 +2,12 @@
 import type { CompanionRecord, CompanionSource } from "../domain/companion.ts";
 import type { EngineForPanel } from "../domain/engine.ts";
 import { makeSnippet, tokenize } from "../domain/search-provenance.ts";
+import { sha256Hex } from "../domain/hashing.ts";
 
 type ReadingPort = Pick<EngineForPanel,
   "getOverview" | "getHealth" | "getAnalysisOverview" | "listBotsBrief" |
-  "listProjects" | "patrolProject" | "searchFederated"
+  "listProjects" | "patrolProject" | "searchFederated" |
+  "getMemoryDetail" | "getVaultDocDetail"
 >;
 
 export const recordLabels = {
@@ -37,7 +39,16 @@ export function recordSource(r: CompanionRecord): CompanionSource {
     id: r.id,
     title: recordLabels[r.kind] + state,
     excerpt: r.kind === "origin" ? "诞生前资料，非亲历" : excerpt(r.text, 520),
+    signature: recordSignature(r),
   };
+}
+
+export function recordSignature(r: CompanionRecord): string {
+  return "record:" + sha256Hex(JSON.stringify([r.kind, r.text, r.dueAt ?? null, r.done, r.version]));
+}
+
+export function contentSignature(title: string, body: string): string {
+  return "sha256:" + sha256Hex(title + "\n" + body);
 }
 
 export function relevantRecords(records: readonly CompanionRecord[], query: string, max: number): CompanionSource[] {
@@ -146,8 +157,17 @@ export function gatherEvidence(engine: ReadingPort, query: string, forceLookup =
       if (res.ok) {
         for (const hit of res.data.hits) {
           if (hit.aiVisible !== true || !hit.authoritative || (hit.source !== "memory" && hit.source !== "vault")) continue;
-          items.push({ kind: hit.source === "memory" ? "memory" : "vault_doc",
-            id: hit.id, title: excerpt(hit.title, 96), excerpt: excerpt(hit.snippet) });
+          if (hit.source === "memory") {
+            const detail = engine.getMemoryDetail(hit.id);
+            if (!detail.ok || !detail.data.aiVisible || detail.data.status !== "active" || detail.data.visibility !== "shared") continue;
+            items.push({ kind: "memory", id: hit.id, title: excerpt(hit.title, 96), excerpt: excerpt(hit.snippet),
+              signature: contentSignature(detail.data.title, detail.data.body) });
+          } else {
+            const detail = engine.getVaultDocDetail(hit.id);
+            if (!detail.ok || !detail.data.aiVisible || detail.data.presence !== "present") continue;
+            items.push({ kind: "vault_doc", id: hit.id, title: excerpt(hit.title, 96), excerpt: excerpt(hit.snippet),
+              signature: contentSignature(detail.data.title, detail.data.body) });
+          }
         }
       }
     }

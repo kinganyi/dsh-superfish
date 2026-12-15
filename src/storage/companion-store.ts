@@ -138,7 +138,13 @@ function dueDate(value: string): string {
   const date = stringValue(value, 40, "约定日期");
   // Reject local wall-clock ambiguity and Date.parse's rollover of e.g. 02-31.
   const day = date.slice(0, 10);
+  const clock = /T(\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.exec(date);
+  const hour = clock ? Number(clock[1]) : 0;
+  const minute = clock ? Number(clock[2]) : 0;
+  const second = clock && clock[3] ? Number(clock[3]) : 0;
   if (!/^\d{4}-\d{2}-\d{2}(?:T\d\d:\d\d(?::\d\d(?:\.\d{1,3})?)?(?:Z|[+-]\d\d:\d\d))?$/.test(date)
+      || !clock && date.length > 10
+      || hour > 23 || minute > 59 || second > 59
       || !Number.isFinite(Date.parse(date)) || !Number.isFinite(Date.parse(day))
       || new Date(day).toISOString().slice(0, 10) !== day) {
     throw new CompanionError("INVALID", "约定日期无效。");
@@ -170,6 +176,9 @@ function replyDetails(reply: CompanionReply): string {
       id: stringValue(s?.id, 2048, "来源标识"),
       title: stringValue(s?.title, 1024, "来源标题", true),
       excerpt: stringValue(s?.excerpt, 2048, "来源片段", true),
+      ...(typeof s?.signature === "string" && s.signature.trim()
+        ? { signature: stringValue(s.signature, 128, "来源签名") }
+        : {}),
     })),
     proposal: reply.proposal ? proposal(reply.proposal) : undefined,
     notice: reply.notice === undefined ? undefined : stringValue(reply.notice, 2048, "提示", true),
@@ -358,7 +367,7 @@ export class CompanionStore {
     if (!isCompanionRecordKind(kind)) {
       throw new CompanionError("INVALID", "记录类型无效。");
     }
-    const text = stringValue(input.text, kind === "origin" ? 32000 : 4000, "记录");
+  const text = stringValue(input.text, kind === "origin" ? 32000 : 4000, "记录");
     return inImmediateTx(this.db, () => {
       const prev = id === undefined ? null : this.getRecord(stringValue(id, 128, "记录标识"));
       if (id !== undefined && !prev) throw new CompanionError("NOT_FOUND", "记录已不存在。");

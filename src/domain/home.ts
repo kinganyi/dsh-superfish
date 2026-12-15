@@ -13,6 +13,7 @@ export interface HomeSnapshot {
     readonly id: string;
     readonly key: string;
     readonly name: string;
+    readonly status: "active" | "paused" | "archived";
     readonly blocked: number;
     readonly questions: number;
     readonly progress: string;

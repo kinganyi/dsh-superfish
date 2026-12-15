@@ -17,7 +17,7 @@ import {
   type DshLlmRuntimeLike,
 } from "./llm-runtime-helper.ts";
 import { asksAboutSystem, gatherEvidence, relevantRecords } from "./companion-evidence.ts";
-import { conversationWindow, localAnswer, localProposal, pending } from "./companion-local.ts";
+import { conversationWindow, localAnswer, localProposal, ownerLocalLookup, pending } from "./companion-local.ts";
 
 export interface CompanionInquiry {
   readonly engine: EngineForPanel;
@@ -180,6 +180,13 @@ export async function inquireCompanion(input: CompanionInquiry): Promise<Compani
   const proposal = input.origin ? null : localProposal(input.text);
   if (proposal) return pending(proposal);
   if (input.modelRef === "local") return localAnswer(input, "本地查询，未调用模型。");
+  // Explicit owner lookups (project progress, system status, shared memory, commitments...)
+  // must remain a local query when the "allow model context lookup" switch is off. This
+  // keeps the default-private profile able to answer its own local lookups without sending
+  // project/record excerpts to any model.
+  if (!input.allowContext && ownerLocalLookup(input.text)) {
+    return localAnswer(input, "按需查阅已关闭：本次仅在本机查询，未调用模型。");
+  }
   if (!input.llm?.stream) return localAnswer(input, "DSH 未提供对话模型，以下为本地查询。");
   const route = await selectedModel(input);
   input.signal.throwIfAborted();

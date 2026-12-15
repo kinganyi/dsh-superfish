@@ -36,10 +36,13 @@ export class HomeService {
       upcoming: this.store.records({ kind: "commitment", openOnly: true, limit: 4 }),
       due: this.store.dueCommitments(5),
       ready: overview.ok ? overview.data.counts.readyDecisions : null,
-      projects: projects.ok ? projects.data.filter(p => p.status === "active").map(p => ({
-        id: p.projectId, key: p.key, name: p.name, blocked: p.progress.blockedLeaves,
+      projects: projects.ok ? [...projects.data].sort((a, b) =>
+        Number(b.status === "active") - Number(a.status === "active") ||
+        b.openHumanQuestions - a.openHumanQuestions || b.progress.blockedLeaves - a.progress.blockedLeaves
+      ).map(p => ({
+        id: p.projectId, key: p.key, name: p.name, status: p.status, blocked: p.progress.blockedLeaves,
         questions: p.openHumanQuestions, progress: p.progress.label,
-      })).sort((a,b) => b.questions - a.questions || b.blocked - a.blocked) : [],
+      })) : [],
     };
   }
 
@@ -58,7 +61,9 @@ export class HomeService {
     const text = input.text.trim();
     const prior = this.store.replayTurn({ ...input, text });
     if (prior) return prior;
-    const history = threadId ? this.store.messages(threadId, { limit: 16 }) : [];
+    // Read enough rounds for conversationWindow to still select seven usable rounds after
+    // local-only/pending/revoked-source rounds are filtered out.
+    const history = threadId ? this.store.messages(threadId, { limit: 40 }) : [];
     if (threadId && !history.length) throw new CompanionError("NOT_FOUND", "对话不存在或已被删除。");
     if (input.previousId !== history.at(-1)?.id) {
       throw new CompanionError("CONFLICT", "这段对话已在别处更新，请重新打开后继续。");

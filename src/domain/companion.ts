@@ -4,6 +4,8 @@ export interface CompanionSource {
   readonly id: string;
   readonly title: string;
   readonly excerpt: string;
+  /** Signature of the cited content at citation time; revalidated before replaying history. */
+  readonly signature?: string;
 }
 
 export type CompanionSetting =

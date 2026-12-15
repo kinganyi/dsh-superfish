@@ -37,7 +37,7 @@ function Greeting({data,records,navigate}:{data:HomeSnapshot;records:(opts:Sheet
   const now = new Date();
   const h=now.getHours();
   const hello = h<5?"夜深了":h<11?"早上好":h<14?"中午好":h<18?"下午好":"晚上好";
-  const project = data.projects[0];
+  const project = data.projects.find(p => p.status === "active");
   const due=data.due[0];
   const quiet=data.profile.quiet||data.quietMode;
   const day = (d: Date) => Date.UTC(d.getFullYear(), d.getMonth(),d.getDate());
@@ -99,7 +99,7 @@ export function Home(props:Props):ReactNode {
   },[setError]);
   usePolling(refresh,{enabled:visible,intervalMs:30000,immediate:true});
   useEffect(()=>()=>{controller.current?.abort();seq.current++;current.current++;},[]);
-  useEffect(()=>{ if (!visible) {setIdentity(false);setSheet(null);} },[visible]);
+  useEffect(()=>{ if (!visible) {setIdentity(false);setSheet(null);setError(null);setNotice(null);} },[visible,setError,setNotice]);
 
   const begin=()=>{
     if(busy)return;
@@ -169,7 +169,9 @@ export function Home(props:Props):ReactNode {
       <input type="checkbox" checked={includeLocalHistory} disabled={busy} onChange={e=>setCarryLocal(e.target.checked)}/>
       本段对话也带上之前选「仅本地」时的问答
     </label>}
-    {origin && <div className="sf-hm-attachment"><Glyph name="book"/><span>本轮附上前史 · {origin.text.slice(0,36)}（发送时提供给所选模型，最多 24,000 字）</span>
+    {origin && <div className="sf-hm-attachment"><Glyph name="book"/><span>{modelLabel(data)==="本地查询"
+      ? `本轮已选前史 · ${origin.text.slice(0,36)}（本地模式只登记来源，不发送给模型）`
+      : `本轮附上前史 · ${origin.text.slice(0,36)}（发送时提供给所选模型，最多 24,000 字）`}</span>
       <button className="sf-btn sf-btn-sm" disabled={busy} onClick={()=>setOrigin(null)}>移除</button></div>}
     <textarea ref={textArea} className="sf-textarea" aria-label="与 SuperFish 对话" placeholder="和 SuperFish 聊聊，或让她帮你查一件事…" maxLength={8000} rows={2}
       value={input} readOnly={busy} onChange={e=>setText(e.target.value)}
@@ -225,11 +227,18 @@ export function Home(props:Props):ReactNode {
       </div>
     </div>;
   if (!visible) return null;
+  // In quick-dialog mode the modal owns a higher-z-index FeedbackLayer, so feedback must
+  // render inside that dialog; otherwise errors/notices are hidden behind the backdrop.
+  const feedback = <>
+    {error && <Feedback key={error.code} tone="danger" message={error.message} onDismiss={()=>setError(null)}/>}
+    {notice && !sheet && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={()=>setNotice(null)}/>}
+  </>;
   return <>
     <style>{homeStyles}</style>
     {quick ? <SfGlassModal open title="与 SuperFish 对话" width={760} onClose={onClose}
-      headerActions={<button className="sf-btn sf-btn-sm" onClick={()=>onNavigate("home")}><Glyph name="expand"/>打开主页</button>}>{content}</SfGlassModal>
+      headerActions={<button className="sf-btn sf-btn-sm" onClick={()=>onNavigate("home")}><Glyph name="expand"/>打开主页</button>}>{feedback}{content}</SfGlassModal>
       : <div className="sf-view sf-hm">{content}</div>}
+    {!quick && feedback}
     {sheet && <Journal {...sheet} onOpen={t=>void open(t)} onClose={()=>setSheet(null)}
       onChange={(msg,deleted,saved,removed)=>{
         if (removed && origin?.id===removed) setOrigin(null);
@@ -245,7 +254,5 @@ export function Home(props:Props):ReactNode {
       }} onAttach={(r:CompanionRecord)=>{setSheet(null);setOrigin(r);focus();}}/>}
     {identity && data && <Identity snapshot={data} onClose={()=>setIdentity(false)}
       saved={()=>{setIdentity(false);setNotice("对话偏好已保存。");void refresh();}}/>}
-    {error && <Feedback key={error.code} tone="danger" message={error.message} onDismiss={()=>setError(null)}/>}
-    {notice && !sheet && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={()=>setNotice(null)}/>}
   </>;
 }
