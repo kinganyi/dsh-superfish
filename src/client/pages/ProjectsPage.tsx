@@ -86,6 +86,7 @@ export function ProjectsPage(props: {
 
   const [view, setView] = useState<"streams" | "results">("streams");
   const [attentionOpen, setAttentionOpen] = useState(true);
+  const [advisoryOpen, setAdvisoryOpen] = useState(true);
   // Collapsible KR list under streams (expanded when <= 4)
   const [krExpanded, setKrExpanded] = useState<boolean>(true);
   // Active inline attention item id (null = compact 1-line summary rows so streams stay above the fold)
@@ -309,8 +310,9 @@ export function ProjectsPage(props: {
   );
   const scopeOverlaps = detail?.scopeOverlaps ?? [];
   const patrolAlerts = (patrol?.streams ?? []).filter((s) => Boolean(s.alert));
-  const attentionTotal =
-    openTickets.length + pendingGoalProposals.length + scopeOverlaps.length + patrolAlerts.length;
+  // 只有带真实交互的条目才计入「需要你处理」；巡检/写面提醒由 PM 与工作线负责人跟进。
+  const ownerAttentionTotal = openTickets.length + pendingGoalProposals.length;
+  const advisoryTotal = scopeOverlaps.length + patrolAlerts.length;
 
   const activeStreams = (detail?.streams ?? []).filter((s) => s.status === "active");
   const overallProgress = project?.progress;
@@ -342,7 +344,8 @@ export function ProjectsPage(props: {
           {STATUS_ZH[project.status]?.label ?? project.status}
           <span className="sf-proj-divider" />{activeStreams.length} 条工作线活跃
           <span className="sf-proj-divider" />{activePresenceCount} 个会话在场
-          <span className="sf-proj-divider" />{attentionTotal} 项待处理
+          <span className="sf-proj-divider" />{ownerAttentionTotal} 项待你处理
+          {advisoryTotal > 0 && <><span className="sf-proj-divider" />{advisoryTotal} 条巡检提醒</>}
         </>}
         actions={<>
           {projectReady && <>
@@ -382,14 +385,14 @@ export function ProjectsPage(props: {
               </div>
             </section>
             {/* 1. Attention Required (Compact 1-line kinetic rows by default so Branch Streams stay above the fold) */}
-            {attentionTotal > 0 && (
+            {ownerAttentionTotal > 0 && (
               <section className="sf-glass" style={{ overflow: "hidden" }}>
                 <div className="sf-tech-head">
                   <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
                     <StatusDot tone="danger" />
 
                     <strong style={{ fontSize: 13, fontWeight: 700 }}>需要你处理</strong>
-                    <CoordTag tone="accent">{`${attentionTotal} 项`}</CoordTag>
+                    <CoordTag tone="accent">{`${ownerAttentionTotal} 项`}</CoordTag>
                   </div>
                   <button type="button" className="sf-btn sf-btn-sm" aria-expanded={attentionOpen} onClick={()=>setAttentionOpen(v=>!v)}>{attentionOpen?"全部收起":"展开"}</button>
                 </div>
@@ -467,6 +470,23 @@ export function ProjectsPage(props: {
                     );
                   })}
 
+                </div></div>
+              </section>
+            )}
+
+            {/* 1b. Advisory / patrol reminders: passive signals owned by PM & workline leaders, not owner actions. */}
+            {advisoryTotal > 0 && (
+              <section className="sf-glass" style={{ overflow: "hidden" }}>
+                <div className="sf-tech-head">
+                  <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                    <StatusDot tone="warn" />
+                    <strong style={{ fontSize: 13, fontWeight: 700 }}>巡检与风险提醒</strong>
+                    <CoordTag tone="accent">{`${advisoryTotal} 条`}</CoordTag>
+                    <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>由 PM 与工作线负责人跟进，无需你操作</span>
+                  </div>
+                  <button type="button" className="sf-btn sf-btn-sm" aria-expanded={advisoryOpen} onClick={()=>setAdvisoryOpen(v=>!v)}>{advisoryOpen?"全部收起":"展开"}</button>
+                </div>
+                <div hidden={!advisoryOpen}><div style={{ padding: "8px 11px", display: "flex", flexDirection: "column", gap: 5 }}>
                   {scopeOverlaps.map((ov, idx) => (
                     <div
                       key={`ov-${ov.sessionA}-${ov.sessionB}-${idx}`}
@@ -492,12 +512,12 @@ export function ProjectsPage(props: {
                       style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                        <Badge tone="warn">巡检告警</Badge>
+                        <Badge tone="warn">巡检提醒</Badge>
                         <span style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
                           {`${pa.name}：${pa.alert}`}
                         </span>
                       </div>
-                      {pa.leaderBotName && <CoordTag>{pa.leaderBotName}</CoordTag>}
+                      <CoordTag>{pa.leaderBotName ? `负责人 · ${pa.leaderBotName}` : "待指派负责人"}</CoordTag>
                     </div>
                   ))}
                 </div></div>

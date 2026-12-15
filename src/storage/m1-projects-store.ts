@@ -2098,10 +2098,10 @@ export class M1ProjectsStore {
             `SELECT m.*, b.name AS bot_name
              FROM sf_room_messages m
              LEFT JOIN sf_bots b ON b.bot_id = m.bot_id
-             WHERE m.room_id = ? AND m.thread_id = ?
+             WHERE m.room_id = ? AND (m.thread_id = ? OR m.message_id = ?)
              ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?`,
           )
-          .all(roomId, threadFilter, clamped)
+          .all(roomId, threadFilter, threadFilter, clamped)
       : this.db
           .prepare(
             `SELECT m.*, b.name AS bot_name

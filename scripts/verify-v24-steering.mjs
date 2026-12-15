@@ -1004,6 +1004,22 @@ await test("T4. Bounded routing (MAX_STEERING_HOPS=2), anti-spoof hop monotonic,
     assert.equal(host.promptCalls.length, 2, "Only Leader A should be woken (no self-wake for PM)");
     assert.equal(host.promptCalls[1].request.sessionId, fx.leaderASess.sessionId);
 
+    // Step 2b. Thread read must include the root message (its message_id is the
+    // thread key even though its thread_id column is NULL) together with replies.
+    const readSteeringTool = host.registeredTools.get("superfish_read_steering");
+    assert.ok(readSteeringTool, "superfish_read_steering must be registered");
+    const threadRead = await readSteeringTool.execute({
+      projectKey: fx.proj.key,
+      threadId,
+      limit: 50,
+    });
+    assert.equal(threadRead.ok, true);
+    const threadIds = threadRead.messages.map((m) => m.messageId);
+    assert.ok(threadIds.includes(msg1.messageId), "thread read MUST include the owner root message");
+    assert.ok(threadIds.includes(pmReply.messageId), "thread read MUST include replies in the same thread");
+    assert.equal(threadIds[0], msg1.messageId, "root message must be first in chronological order");
+    assert.ok(threadRead.messages.length >= 2, "thread read must return root + reply");
+
     // Step 3: Negative anti-spoof! Leader A replies in same threadId with @PM AND maliciously passes hopCount=0!
     //         Server MUST enforce monotonic increment -> hop=2 -> HARD CIRCUIT BREAKER (skipped, 0 new prompt calls)
     const leaderSpoofReply = await postTool.execute(

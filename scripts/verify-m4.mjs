@@ -98,6 +98,15 @@ async function main() {
     clientCssSource.includes(".sf-root[data-compact=true] .sf-plate"),
     "only the explicit compact-mode toggle may hide the Seascape plate across views",
   );
+  // 项目页的「需要你处理」只能放有交互的待拍板/必答项；巡检与写面提醒是 PM/负责人跟进的被动提示。
+  assert.ok(
+    clientCssSource.includes("巡检与风险提醒") && clientCssSource.includes("由 PM 与工作线负责人跟进，无需你操作"),
+    "Projects page must separate passive patrol/risk advisories from owner-actionable items",
+  );
+  assert.ok(
+    clientCssSource.includes("项待你处理"),
+    "project subtitle must count only owner-actionable items as pending owner work",
+  );
 
   const tmp = mkdtempSync(join(tmpdir(), "sf-m4-"));
   try {
