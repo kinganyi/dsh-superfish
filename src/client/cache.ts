@@ -65,10 +65,12 @@ export const uiMemory: {
   lastActiveTab: ConsoleTabMemory;
   lastSettingsGroup: SettingsGroupMemory;
   lastProjectKey: string;
+  compact: boolean;
 } = {
   lastActiveTab: "projects",
   lastSettingsGroup: "executors",
   lastProjectKey: "",
+  compact: false,
 };
 
 // ──────────────────────────────────────────────────────────────────────────────

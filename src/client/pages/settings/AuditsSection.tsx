@@ -23,7 +23,7 @@ export interface AuditsSectionProps {
 export function AuditsSection(props: AuditsSectionProps): ReactNode {
   return (
     <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-      <strong style={{ fontSize: 18 }}>
+      <strong style={{ fontSize: 15 }}>
         最近安全审计轨迹（不可篡改 · 四格留痕 · {props.audits.length} 条）
       </strong>
       <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 5, maxHeight: 260 }}>
@@ -34,7 +34,7 @@ export function AuditsSection(props: AuditsSectionProps): ReactNode {
               display: "flex",
               flexDirection: "column",
               gap: 3,
-              fontSize: 16,
+              fontSize: 13,
               padding: "7px 10px",
               borderRadius: 6,
               background: "var(--sf-surface-subtle)",
@@ -49,12 +49,12 @@ export function AuditsSection(props: AuditsSectionProps): ReactNode {
                 <strong>{labelCapability(a.action)}</strong>
                 <span style={{ color: "var(--sf-ink-3)" }}>· {labelAuditReason(a.reason)}</span>
               </div>
-              <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", whiteSpace: "nowrap", flexShrink: 0 }}>
+              <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)", whiteSpace: "nowrap", flexShrink: 0 }}>
                 {formatIso(a.ts, "datetime")}
               </span>
             </div>
             {(a.onBehalfOf || a.recordedBy || a.delegationRef || props.showTechIds) && (
-              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: 16, color: "var(--sf-ink-3)" }}>
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: 13, color: "var(--sf-ink-3)" }}>
                 {a.onBehalfOf && <span>代签授权：{labelRequestedBy(a.onBehalfOf)}</span>}
                 {a.recordedBy && <span>留痕通道：{labelRecordedBy(a.recordedBy)}</span>}
                 {a.delegationRef && <span>授权凭据：{a.delegationRef}</span>}

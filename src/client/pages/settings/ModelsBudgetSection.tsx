@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../components/BusyLabel.tsx";
 /**
  * Settings Group 1: Models & Concurrency Budget (`src/client/pages/settings/ModelsBudgetSection.tsx`).
  *
@@ -159,8 +160,8 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
   return (
     <>
       <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-        <strong style={{ fontSize: 18 }}>后台并发上限</strong>
-        <div style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>
+        <strong style={{ fontSize: 15 }}>后台并发上限</strong>
+        <div style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
           控制后台同时运行的分析与复盘任务上限，满额自动暂存。
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -176,7 +177,7 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
             type="number"
             min={0}
             style={{ width: 120 }}
-            value={budgetLimit}
+            aria-label="后台并发上限" value={budgetLimit}
             onChange={(e) => setBudgetLimit(e.target.value)}
           />
           <button
@@ -199,56 +200,26 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
 
       <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <div>
-          <strong style={{ fontSize: 18 }}>后台决策模型路由（受控用途枚举）</strong>
-          <div style={{ fontSize: 16, color: "var(--sf-ink-3)", marginTop: 2 }}>
-            按供应商菜单式选择 DSH 已配置模型，为后台知识库分析、语料筛选与复盘任务指定默认路由；路由可直接编辑或删除。
+          <div className="sf-routing-title">
+            <strong>{isEditing ? "编辑模型路由" : "按任务选择模型"}</strong>
+            <span role="status">{props.loadingModels && !props.llmCatalog ? "模型目录加载中…" : ""}</span>
           </div>
+          <p>为后台知识库分析、语料筛选与复盘任务指定模型。编辑后会直接更新原路由，保存即生效。</p>
         </div>
-
-        {isEditing && (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-              flexWrap: "wrap",
-              padding: "7px 11px",
-              borderRadius: 8,
-              background: "var(--sf-accent-soft)",
-              border: "1px solid var(--sf-accent-border)",
-              fontSize: 16,
-              color: "var(--sf-accent)",
-            }}
-          >
-            <span>
-              正在编辑「{AI_TASK_KIND_ZH[decKind] ?? decKind}」路由，保存后立即生效（同一条路由，不会产生重复项）。
-            </span>
-            <button
-              type="button"
-              className="sf-btn"
-              style={{ fontSize: 16, padding: "2px 8px" }}
-              onClick={resetDeciderForm}
-            >
-              取消编辑
-            </button>
-          </div>
-        )}
-
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+        <div className="sf-routing-form" data-editing={isEditing}>
           <SfSelect
             ariaLabel="决策器用途"
             value={decKind}
             options={DECIDER_KIND_OPTIONS}
             onChange={setDecKind}
-            style={{ minWidth: 160 }}
+            style={{ minWidth: "min(160px, 100%)" }}
           />
           <SfSelect
             ariaLabel="模型档位"
             value={decTier}
             options={TIER_OPTIONS}
             onChange={setDecTier}
-            style={{ minWidth: 185 }}
+            style={{ minWidth: "min(185px, 100%)" }}
           />
           <ModelPicker
             ariaLabel="选择后台决策模型"
@@ -256,7 +227,7 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
             catalog={props.llmCatalog}
             loading={props.loadingModels}
             onChange={setDecRef}
-            style={{ flex: 1, minWidth: 230 }}
+            style={{ flex: 1, minWidth: "min(230px, 100%)" }}
           />
           <button
             type="button"
@@ -264,15 +235,12 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
             disabled={busyKey === "decider"}
             onClick={() => void saveDecider()}
           >
-            {busyKey === "decider" ? "保存中…" : isEditing ? "保存更新" : "添加路由"}
+            <BusyLabel busy={busyKey === "decider"} pending="保存中…">{isEditing ? "保存更新" : "添加路由"}</BusyLabel>
           </button>
-          {props.loadingModels && !props.llmCatalog && (
-            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>模型目录加载中…</span>
-          )}
         </div>
 
         {props.deciders.length === 0 ? (
-          <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+          <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
             当前未指定自定义模型，后台复盘默认跟随 DSH 宿主当前主模型。
           </div>
         ) : (
@@ -293,17 +261,16 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
                     borderRadius: 8,
                     background: rowEditing ? "var(--sf-accent-soft)" : "var(--sf-surface-subtle)",
                     border: `1px solid ${rowEditing ? "var(--sf-accent)" : "var(--sf-border)"}`,
-                    fontSize: 16,
+                    fontSize: 13,
                   }}
                 >
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
                     <strong>{AI_TASK_KIND_ZH[d.kind] ?? d.kind}</strong>
-                    {rowEditing && <Badge tone="accent">正在编辑</Badge>}
                     <span style={{ color: "var(--sf-ink-3)" }}>· {TIER_ZH[d.tierTag] ?? d.tierTag} →</span>
                     {disp.providerBadge && <Badge tone="accent">{disp.providerBadge}</Badge>}
                     <span style={{ fontWeight: 500 }}>{disp.label}</span>
                     {disp.subLabel && (
-                      <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+                      <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
                         ({disp.subLabel})
                       </span>
                     )}
@@ -312,11 +279,12 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
                     <button
                       type="button"
                       className="sf-btn"
-                      style={{ padding: "3px 8px", fontSize: 16 }}
-                      disabled={deleting || rowEditing}
-                      onClick={() => startEditDecider(d)}
+                      style={{ padding: "3px 8px", fontSize: 13 }}
+                      disabled={deleting || busyKey === "decider"}
+                      title={rowEditing ? "取消编辑" : "编辑路由"}
+                      onClick={() => rowEditing ? resetDeciderForm() : startEditDecider(d)}
                     >
-                      {rowEditing ? "编辑中" : "编辑"}
+                      {rowEditing ? "取消" : "编辑"}
                     </button>
                     <InlineConfirmButton
                       label="删除"
@@ -329,7 +297,7 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
                         setConfirmDeleteId(next ? d.deciderId : null)
                       }
                       onConfirm={() => deleteDecider(d)}
-                      buttonStyle={{ padding: "3px 8px", fontSize: 16 }}
+                      buttonStyle={{ padding: "3px 8px", fontSize: 13 }}
                     />
                   </div>
                 </div>

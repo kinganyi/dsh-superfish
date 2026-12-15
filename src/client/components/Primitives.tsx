@@ -1,15 +1,8 @@
-/**
- * SuperFish v2 Unified UI Primitives & Global Interaction Grammar.
- *
- * Crisp micro-chamfer precision radii (`2px`–`4px`), zero side drawers:
- *  - `SfGlassModal` (aliased as `SfGlassDrawer` for compatibility): Centered optical frosted-glass modal.
- *  - `SfInlineEdit`: Click-to-edit inline rename with IME guard, Enter commit, Esc cancel.
- *  - `SfConfirmAction`: Two-step destructive confirmation with 4s auto-revert countdown bar.
- *  - `ElectronicTrack4`: 4-segment optical progress gauge with 20% precision tick marks & live scan.
- */
+import { Feedback, FeedbackLayer } from "./Feedback.tsx";
+import { ConfirmPopover } from "./ConfirmPopover.tsx";
+import { useDialog } from "../hooks/useDialog.ts";
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import { isImeComposing } from "../utils/keyboard.ts";
-import { OverlayPortal } from "./OverlayHost.tsx";
 
 export type Tone = "neutral" | "accent" | "ok" | "warn" | "danger";
 
@@ -34,14 +27,14 @@ export function Badge(props: {
         alignItems: "center",
         gap: 4,
         padding: "1px 6px",
-        borderRadius: 2,
-        fontSize: 16,
+        borderRadius: 4,
+        fontSize: 12,
         fontWeight: 600,
         color: s.color,
         background: s.bg,
-        border: `1px solid ${s.border}`,
+        border: "1px solid transparent",
         lineHeight: 1.48,
-        whiteSpace: "nowrap",
+        maxWidth:"100%",
       }}
     >
       {props.children}
@@ -182,44 +175,12 @@ export function SfConfirmAction(props: {
     return () => window.clearTimeout(timer);
   }, [armed, props.timeoutMs]);
 
-  if (!armed) {
-    return (
-      <button
-        type="button"
-        className="sf-btn sf-btn-sm"
-        style={props.buttonStyle}
-        disabled={props.disabled || props.busy}
-        onClick={() => setArmed(true)}
-      >
-        {props.label}
-      </button>
-    );
-  }
-
   return (
-    <span className="sf-confirm-wrap">
-      <button
-        type="button"
-        className="sf-btn sf-btn-danger sf-btn-sm"
-        style={props.buttonStyle}
-        disabled={props.busy}
-        onClick={() => {
-          setArmed(false);
-          void props.onConfirm();
-        }}
-      >
-        {props.busy ? (props.busyLabel ?? "处理中…") : (props.confirmLabel ?? "确认执行")}
-      </button>
-      <button
-        type="button"
-        className="sf-btn sf-btn-ghost sf-btn-sm"
-        disabled={props.busy}
-        onClick={() => setArmed(false)}
-      >
-        {props.cancelLabel ?? "取消"}
-      </button>
-      <span className="sf-confirm-bar" aria-hidden="true" />
-    </span>
+    <ConfirmPopover {...props} open={armed} onOpenChange={setArmed} timeoutMs={props.timeoutMs ?? 4000}
+      onConfirm={() => {
+        setArmed(false);
+        void props.onConfirm();
+      }}/>
   );
 }
 
@@ -235,64 +196,48 @@ export function SfGlassModal(props: {
   readonly width?: number;
   readonly children: ReactNode;
 }): ReactNode {
-  useEffect(() => {
-    if (!props.open || typeof window === "undefined") return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (isImeComposing(e)) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        props.onClose();
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [props.open, props.onClose]);
-
+  const dialog = useDialog(props.open, props.onClose);
   if (!props.open) return null;
 
   return (
-    /*
-     * Portalled into `.sf-overlay-host` (a direct child of `.sf-root`, z-index 100):
-     * rendered inside `.sf-main` the backdrop would live in that pane's `z-index: 1`
-     * stacking context and could never dim the `z-index: 15` status rail.
-     * `position: absolute; inset: 0` then covers the whole panel, status bar included.
-     */
-    <OverlayPortal>
+    <div
+      ref={dialog}
+      tabIndex={-1}
+      className="sf-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={props.title}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) props.onClose();
+      }}
+    >
+      <FeedbackLayer>
       <div
-        className="sf-modal-backdrop"
-        role="dialog"
-        aria-modal="true"
-        aria-label={props.title}
-        onClick={(e) => {
-          if (e.target === e.currentTarget) props.onClose();
-        }}
+        className="sf-modal-panel"
+        style={props.width ? { width: props.width } : undefined}
       >
-        <div
-          className="sf-modal-panel"
-          style={props.width ? { width: `min(${props.width}px, 94vw)` } : undefined}
-        >
-          <header className="sf-modal-head">
-            <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-                {props.coord && <CoordTag tone="accent">{props.coord}</CoordTag>}
-                <strong style={{ fontSize: 18, fontWeight: 700, color: "var(--sf-ink)" }}>{props.title}</strong>
-              </div>
-              {props.subtitle && (
-                <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>{props.subtitle}</span>
-              )}
+        <header className="sf-modal-head">
+          <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+              {props.coord && <CoordTag tone="accent">{props.coord}</CoordTag>}
+              <strong style={{ fontSize: 18, fontWeight: 700, color: "var(--sf-ink)" }}>{props.title}</strong>
             </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-              {props.headerActions}
-              <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={props.onClose}>
-                关闭 <span className="sf-mono" style={{ fontSize: 16, opacity: 0.7 }}>ESC</span>
-              </button>
-            </div>
-          </header>
-          <div className="sf-modal-body sf-pane-scroll">{props.children}</div>
-          {props.footer && <footer className="sf-modal-foot">{props.footer}</footer>}
-        </div>
+            {props.subtitle && (
+              <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>{props.subtitle}</span>
+            )}
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {props.headerActions}
+            <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={props.onClose}>
+              关闭 <span className="sf-mono" style={{ fontSize: 13, opacity: 0.7 }}>ESC</span>
+            </button>
+          </div>
+        </header>
+        <div className="sf-modal-body sf-pane-scroll">{props.children}</div>
+        {props.footer && <footer className="sf-modal-foot">{props.footer}</footer>}
       </div>
-    </OverlayPortal>
+      </FeedbackLayer>
+    </div>
   );
 }
 
@@ -308,7 +253,7 @@ export function MetricCard(props: {
   return (
     <div className="sf-well" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 3 }}>
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-        <span style={{ fontSize: 16, color: "var(--sf-ink-3)", fontWeight: 500 }}>{props.label}</span>
+        <span style={{ fontSize: 13, color: "var(--sf-ink-3)", fontWeight: 500 }}>{props.label}</span>
         {props.tone && props.tone !== "neutral" && <StatusDot tone={props.tone} />}
       </div>
       <div
@@ -323,7 +268,7 @@ export function MetricCard(props: {
       >
         {props.value}
       </div>
-      {props.hint && <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>{props.hint}</div>}
+      {props.hint && <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>{props.hint}</div>}
     </div>
   );
 }
@@ -340,7 +285,7 @@ export function SectionHeader(props: {
           {props.title}
         </h2>
         {props.subtitle && (
-          <p style={{ margin: "2px 0 0", fontSize: 16, color: "var(--sf-ink-3)" }}>{props.subtitle}</p>
+          <p style={{ margin: "2px 0 0", fontSize: 13, color: "var(--sf-ink-3)" }}>{props.subtitle}</p>
         )}
       </div>
       {props.actions && <div style={{ display: "flex", alignItems: "center", gap: 7 }}>{props.actions}</div>}
@@ -382,7 +327,19 @@ export function ErrorBanner(props: {
   readonly code: string;
   readonly message: string;
   readonly onRetry?: () => void;
+  readonly retryLabel?: string;
+  readonly onDismiss?: () => void;
+  /** Only for a failed query that replaces the entire content of a pane. */
+  readonly inline?: boolean;
 }): ReactNode {
+  if (!props.inline) {
+    return (
+      <Feedback tone="danger" code={props.code} heading={errorBannerHeading(props.code)}
+        message={props.message} onDismiss={props.onDismiss}>
+        {props.onRetry && <button type="button" className="sf-btn sf-btn-sm" onClick={props.onRetry}>{props.retryLabel ?? "重试"}</button>}
+      </Feedback>
+    );
+  }
   return (
     <div
       role="alert"
@@ -392,52 +349,23 @@ export function ErrorBanner(props: {
         justifyContent: "space-between",
         gap: 10,
         padding: "8px 12px",
-        borderRadius: 3,
+        borderRadius: 6,
         background: "var(--sf-danger-soft)",
         border: "1px solid var(--sf-danger-border)",
         color: "var(--sf-danger)",
       }}
     >
       <div>
-        <div style={{ fontWeight: 600, fontSize: 16 }} title={props.code}>
+        <div style={{ fontWeight: 600, fontSize: 13 }} title={props.code}>
           {errorBannerHeading(props.code)}
         </div>
-        <div style={{ fontSize: 16, marginTop: 1 }}>{props.message}</div>
+        <div style={{ fontSize: 13, marginTop: 1 }}>{props.message}</div>
       </div>
       {props.onRetry && (
         <button type="button" className="sf-btn sf-btn-sm" onClick={props.onRetry}>
           重试
         </button>
       )}
-    </div>
-  );
-}
-
-export function NoticeBanner(props: {
-  readonly message: string;
-  readonly onDismiss: () => void;
-  readonly dismissLabel?: string;
-}): ReactNode {
-  return (
-    <div
-      role="status"
-      style={{
-        padding: "7px 12px",
-        borderRadius: 3,
-        background: "var(--sf-ok-soft)",
-        border: "1px solid var(--sf-ok-border)",
-        color: "var(--sf-ok)",
-        fontSize: 16,
-        display: "flex",
-        justifyContent: "space-between",
-        alignItems: "center",
-        gap: 10,
-      }}
-    >
-      <span>{props.message}</span>
-      <button type="button" className="sf-btn sf-btn-sm" onClick={props.onDismiss}>
-        {props.dismissLabel ?? "关闭"}
-      </button>
     </div>
   );
 }
@@ -463,7 +391,7 @@ export function LinearProgressBar(props: {
       style={{
         width: "100%",
         height: props.height ?? 5,
-        borderRadius: 2,
+        borderRadius: 4,
         background: "var(--sf-surface-well)",
         overflow: "hidden",
       }}
@@ -502,45 +430,11 @@ export function InlineConfirmButton(props: {
     props.onConfirmingChange?.(next);
   };
 
-  if (isConfirming) {
-    return (
-      <span className="sf-confirm-wrap">
-        <button
-          type="button"
-          className="sf-btn sf-btn-danger sf-btn-sm"
-          style={props.buttonStyle}
-          disabled={props.busy}
-          onClick={() => {
-            void Promise.resolve(props.onConfirm()).finally(() => {
-              if (!controlled) setLocalConfirming(false);
-            });
-          }}
-        >
-          {props.busy ? (props.busyLabel ?? "处理中…") : props.confirmLabel}
-        </button>
-        <button
-          type="button"
-          className="sf-btn sf-btn-ghost sf-btn-sm"
-          style={props.buttonStyle}
-          disabled={props.busy}
-          onClick={() => setConfirming(false)}
-        >
-          {props.cancelLabel ?? "取消"}
-        </button>
-      </span>
-    );
-  }
-
   return (
-    <button
-      type="button"
-      className="sf-btn sf-btn-sm"
-      style={props.buttonStyle}
-      disabled={props.disabled || props.busy}
-      onClick={() => setConfirming(true)}
-    >
-      {props.label}
-    </button>
+    <ConfirmPopover {...props} open={!!isConfirming} onOpenChange={setConfirming}
+      onConfirm={() => Promise.resolve(props.onConfirm()).finally(() => {
+        if (!controlled) setLocalConfirming(false);
+      })}/>
   );
 }
 

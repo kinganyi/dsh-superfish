@@ -1,20 +1,11 @@
-/**
- * Single-Hemisphere Interactive SVG Knowledge Graph Pane (`src/client/pages/memory/graph/BrainGraphPane.tsx`).
- *
- * Pure zero-dependency React + SVG deterministic concentric-ring layout:
- *  - Depth selector (`SfSelect`: 1 跳 / 2 跳 / 3 跳 / 全图) controls server-side hop breadth.
- *  - Visual zoom (`50% ~ 200%` slider / `-` / `+` / `重置`) + drag pan is strictly orthogonal to depth.
- *  - Deterministic concentric-ring + cluster-angle coordinates (zero random jitter).
- *  - Solid factual edges vs dashed weak structural edges (`edge.dashed === true`).
- *  - Tag filter chips, node selection neighbor highlighting, "设为聚焦中心" & "查看两跳溯源".
- */
+/** Independent focus, selection and camera for each side of the dual graph. */
 import {
   useCallback,
-  useEffect,
+  useEffect, useId,
   useMemo,
   useRef,
   useState,
-  type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
 import type {
@@ -24,47 +15,20 @@ import type {
   BrainGraphNodeKind,
   BrainGraphSideDto,
 } from "../../../api.ts";
-import { Badge } from "../../../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../../../components/SfSelect.tsx";
 import { BRAIN_DEPTH_OPTIONS, labelGraphEdgeRel } from "../../../i18n-labels.ts";
 import { isImeComposing } from "../../../utils/keyboard.ts";
 
-const VIEW_W = 560;
-const VIEW_H = 380;
-const CENTER_X = VIEW_W / 2;
-const CENTER_Y = VIEW_H / 2;
-
+import { arrange, captions, VIEW_W, VIEW_H, CENTER_X, CENTER_Y } from "./constellation.ts";
+import { NodeInspector } from "./NodeInspector.tsx";
+import { TidalField } from "./TidalField.tsx";
 const ZOOM_MIN = 50;
-const ZOOM_MAX = 200;
+const ZOOM_MAX = 300;
 const ZOOM_STEP = 15;
-
-/**
- * Module-level collator: the layout sorts up to 120 nodes and used to construct
- * a fresh `zh-Hans-CN` collator inside every single comparison.
- */
-const ZH_COLLATOR = new Intl.Collator("zh-Hans-CN");
-
 /** Single source of truth for the pan/zoom transform string. */
 function graphTransform(pan: { readonly x: number; readonly y: number }, scale: number): string {
   return `translate(${CENTER_X}, ${CENTER_Y}) scale(${scale}) translate(${-CENTER_X + pan.x}, ${-CENTER_Y + pan.y})`;
 }
-
-/** Deterministic accessible palette compatible with both Light & Dark surfaces (no CSS colour-mixing functions). */
-const TAG_PALETTE: ReadonlyArray<{
-  readonly fill: string;
-  readonly stroke: string;
-  readonly chipBg: string;
-  readonly chipText: string;
-}> = [
-  { fill: "#3b82f6", stroke: "#1d4ed8", chipBg: "#eff6ff", chipText: "#1d4ed8" },
-  { fill: "#10b981", stroke: "#047857", chipBg: "#ecfdf5", chipText: "#047857" },
-  { fill: "#f59e0b", stroke: "#b45309", chipBg: "#fffbeb", chipText: "#b45309" },
-  { fill: "#8b5cf6", stroke: "#6d28d9", chipBg: "#f5f3ff", chipText: "#6d28d9" },
-  { fill: "#ec4899", stroke: "#be185d", chipBg: "#fdf2f8", chipText: "#be185d" },
-  { fill: "#06b6d4", stroke: "#0e7490", chipBg: "#ecfeff", chipText: "#0e7490" },
-  { fill: "#f97316", stroke: "#c2410c", chipBg: "#fff7ed", chipText: "#c2410c" },
-  { fill: "#6366f1", stroke: "#4338ca", chipBg: "#eef2ff", chipText: "#4338ca" },
-];
 
 const NODE_KIND_ZH: Readonly<Record<BrainGraphNodeKind, string>> = {
   vault_doc: "知识库文档",
@@ -78,20 +42,6 @@ const DEPTH_SELECT_OPTIONS: readonly SfSelectOption<string>[] = BRAIN_DEPTH_OPTI
   hint: o.hint,
 }));
 
-function hashString(text: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < text.length; i += 1) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return h >>> 0;
-}
-
-function colorForTag(tag: string): (typeof TAG_PALETTE)[number] {
-  const key = tag.trim().toLowerCase() || "default";
-  return TAG_PALETTE[hashString(key) % TAG_PALETTE.length]!;
-}
-
 function depthToString(depth: BrainGraphDepth): string {
   return String(depth);
 }
@@ -102,118 +52,6 @@ function stringToDepth(raw: string): BrainGraphDepth {
   if (raw === "3") return 3;
   return 1;
 }
-
-interface PositionedNode {
-  readonly node: BrainGraphNodeDto;
-  readonly x: number;
-  readonly y: number;
-  readonly r: number;
-  readonly palette: (typeof TAG_PALETTE)[number];
-}
-
-/** An edge with its arrow-trimmed `(x1, y1) → (x2, y2)` geometry pre-computed. */
-interface PositionedEdge {
-  readonly edge: BrainGraphEdgeDto;
-  readonly fromLabel: string;
-  readonly toLabel: string;
-  readonly x1: number;
-  readonly y1: number;
-  readonly x2: number;
-  readonly y2: number;
-}
-
-function computeDeterministicLayout(
-  nodes: readonly BrainGraphNodeDto[],
-  focusId: string | null,
-): {
-  readonly positioned: readonly PositionedNode[];
-  readonly byId: ReadonlyMap<string, PositionedNode>;
-} {
-  if (nodes.length === 0) {
-    return { positioned: [], byId: new Map() };
-  }
-
-  const buckets = new Map<number, BrainGraphNodeDto[]>();
-  for (const n of nodes) {
-    const ring = n.id === focusId ? 0 : Math.max(0, Math.min(3, Math.trunc(n.hop)));
-    const arr = buckets.get(ring) ?? [];
-    arr.push(n);
-    buckets.set(ring, arr);
-  }
-
-  const sortCluster = (list: BrainGraphNodeDto[]): BrainGraphNodeDto[] =>
-    [...list].sort((a, b) => {
-      const g = ZH_COLLATOR.compare(a.groupKey, b.groupKey);
-      if (g !== 0) return g;
-      const c = ZH_COLLATOR.compare(a.colorTag, b.colorTag);
-      if (c !== 0) return c;
-      if (b.degree !== a.degree) return b.degree - a.degree;
-      return a.id.localeCompare(b.id);
-    });
-
-  const positioned: PositionedNode[] = [];
-  const byId = new Map<string, PositionedNode>();
-
-  const ringBaseRadii: Readonly<Record<number, number>> = {
-    0: 0,
-    1: 96,
-    2: 148,
-    3: 174,
-  };
-
-  const rings = [...buckets.keys()].sort((a, b) => a - b);
-  for (const ring of rings) {
-    const sorted = sortCluster(buckets.get(ring) ?? []);
-    const count = sorted.length;
-    if (count === 0) continue;
-
-    if (ring === 0 && count === 1) {
-      const n = sorted[0]!;
-      const r = Math.min(18, Math.max(8, 7.5 + Math.sqrt(Math.max(0, n.degree)) * 2.4));
-      const item: PositionedNode = {
-        node: n,
-        x: CENTER_X,
-        y: CENTER_Y,
-        r,
-        palette: colorForTag(n.colorTag || n.groupKey || n.kind),
-      };
-      positioned.push(item);
-      byId.set(n.id, item);
-      continue;
-    }
-
-    const baseR =
-      ring === 0
-        ? Math.min(54, 22 + count * 4.5)
-        : ringBaseRadii[ring] ?? 174;
-    // Slight angular offset per ring prevents spokes from stacking directly on top of each other.
-    const angleOffset = -Math.PI / 2 + ring * 0.42;
-    const staggerStep = count > 16 ? 18 : count > 10 ? 11 : 0;
-
-    for (let i = 0; i < count; i += 1) {
-      const n = sorted[i]!;
-      const angle = angleOffset + (i / count) * Math.PI * 2;
-      const radialDelta = staggerStep > 0 ? ((i % 2 === 0 ? -0.5 : 0.5) * staggerStep) : 0;
-      const rx = Math.max(24, (baseR + radialDelta) * 1.24);
-      const ry = Math.max(22, (baseR + radialDelta) * 0.92);
-      const x = CENTER_X + Math.cos(angle) * rx;
-      const y = CENTER_Y + Math.sin(angle) * ry;
-      const r = Math.min(16, Math.max(6, 5.8 + Math.sqrt(Math.max(0, n.degree)) * 2.2));
-      const item: PositionedNode = {
-        node: n,
-        x,
-        y,
-        r,
-        palette: colorForTag(n.colorTag || n.groupKey || n.kind),
-      };
-      positioned.push(item);
-      byId.set(n.id, item);
-    }
-  }
-
-  return { positioned, byId };
-}
-
 function nodeMatchesTag(node: BrainGraphNodeDto, activeTag: string): boolean {
   if (!activeTag) return true;
   if (node.colorTag === activeTag || node.groupKey === activeTag) return true;
@@ -224,14 +62,10 @@ function nodeMatchesTag(node: BrainGraphNodeDto, activeTag: string): boolean {
   return false;
 }
 
-function truncateLabel(text: string, maxChars: number): string {
-  const clean = text.trim();
-  if (clean.length <= maxChars) return clean;
-  return `${clean.slice(0, Math.max(1, maxChars - 1))}…`;
-}
-
 export interface BrainGraphPaneProps {
   readonly sideKey: "human" | "ai";
+  readonly solo: boolean;
+  readonly onSolo: () => void;
   readonly title: string;
   readonly subtitle: string;
   readonly side: BrainGraphSideDto | null;
@@ -249,16 +83,19 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
   // Strictly orthogonal to depth: zoom & pan never refetch backend data
   const [zoomPct, setZoomPct] = useState<number>(100);
   const [pan, setPan] = useState<{ readonly x: number; readonly y: number }>({ x: 0, y: 0 });
-  const [activeTag, setActiveTag] = useState<string>("");
+  const [tag, setActiveTag] = useState<string>("");
+  const [hovered, setHovered] = useState("");
   const [selectedNodeId, setSelectedNodeId] = useState<string>("");
 
+  const [expanded, setExpanded] = useState(false);
   const dragOriginRef = useRef<{
+    moved: boolean;
     readonly startX: number;
     readonly startY: number;
     readonly basePanX: number;
     readonly basePanY: number;
   } | null>(null);
-  const [dragging, setDragging] = useState<boolean>(false);
+  const [dragging, setDragging] = useState(false);
   /** SVG group whose `transform` is written directly during a drag (zero React work). */
   const gRef = useRef<SVGGElement | null>(null);
   /** Live pan while dragging; `null` when the state value is authoritative. */
@@ -268,48 +105,21 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
   const edges = side?.edges ?? [];
   const availableTags = side?.availableTags ?? [];
 
-  const layout = useMemo(
-    () => computeDeterministicLayout(nodes, focusId),
-    [nodes, focusId],
-  );
-
-  /**
-   * Every edge's trimmed geometry is computed once per (edges, layout) pair.
-   * It used to be recomputed inside JSX on every single render — including every
-   * mouse-move of a pan gesture, which is what made dragging drop frames.
-   */
-  const positionedEdges = useMemo<readonly PositionedEdge[]>(() => {
-    const out: PositionedEdge[] = [];
-    for (const edge of edges) {
-      const a = layout.byId.get(edge.from);
-      const b = layout.byId.get(edge.to);
-      if (!a || !b) continue;
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const dist = Math.hypot(dx, dy) || 1;
-      const ux = dx / dist;
-      const uy = dy / dist;
-      out.push({
-        edge,
-        fromLabel: a.node.label,
-        toLabel: b.node.label,
-        x1: a.x + ux * (a.r + 1.5),
-        y1: a.y + uy * (a.r + 1.5),
-        x2: b.x - ux * (b.r + 4.5),
-        y2: b.y - uy * (b.r + 4.5),
-      });
-    }
-    return out;
-  }, [edges, layout.byId]);
-
-  // Keep selected node valid whenever graph side reloads
+  const activeTag = availableTags.includes(tag) ? tag : "";
+  const layout = useMemo(() => arrange(nodes,edges,focusId),[nodes,edges,focusId]);
+  // Focus defines the query. Closing the inspector should keep that query intact.
   const effectiveSelectedId = useMemo(() => {
     if (selectedNodeId && layout.byId.has(selectedNodeId)) return selectedNodeId;
-    if (focusId && layout.byId.has(focusId)) return focusId;
     return "";
-  }, [focusId, layout.byId, selectedNodeId]);
+  }, [layout.byId, selectedNodeId]);
 
-  const selectedNode = effectiveSelectedId ? (layout.byId.get(effectiveSelectedId)?.node ?? null) : null;
+  const selectedPoint = layout.byId.get(effectiveSelectedId);
+  useEffect(() => {
+    if (selectedNodeId && !selectedPoint) {
+      setSelectedNodeId("");
+      setExpanded(false);
+    }
+  }, [selectedNodeId, selectedPoint]);
 
   const { neighborIds, incidentEdges } = useMemo(() => {
     const neighbors = new Set<string>();
@@ -336,9 +146,6 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
   }, [activeTag, nodes]);
 
   const zoomScale = zoomPct / 100;
-  const markerSolidId = `sf-arrow-solid-${sideKey}`;
-  const markerDashedId = `sf-arrow-dashed-${sideKey}`;
-  const markerActiveId = `sf-arrow-active-${sideKey}`;
 
   const writeTransform = useCallback((nextPan: { readonly x: number; readonly y: number }, scale: number): void => {
     const g = gRef.current;
@@ -364,34 +171,47 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
     setPan({ x: 0, y: 0 });
   };
 
-  const handleSvgMouseDown = (e: ReactMouseEvent<SVGSVGElement>): void => {
+  const handleSvgMouseDown = (e: ReactPointerEvent<SVGSVGElement>): void => {
     if (e.button !== 0) return;
     // Ignore drag when clicking directly on an interactive node button group
     const target = e.target as Element | null;
-    if (target?.closest("[data-graph-node='1']")) return;
+    if (target?.closest("[data-graph-node], [data-graph-caption]")) return;
+    if (!e.isPrimary) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
     dragOriginRef.current = {
+      moved: false,
       startX: e.clientX,
       startY: e.clientY,
       basePanX: pan.x,
       basePanY: pan.y,
     };
     livePanRef.current = pan;
-    setDragging(true);
+    e.currentTarget.focus({preventScroll:true});
   };
 
-  const handleSvgMouseMove = (e: ReactMouseEvent<SVGSVGElement>): void => {
+  const handleSvgMouseMove = (e: ReactPointerEvent<SVGSVGElement>): void => {
     const origin = dragOriginRef.current;
-    if (!origin) return;
-    const dx = (e.clientX - origin.startX) / zoomScale;
-    const dy = (e.clientY - origin.startY) / zoomScale;
+    if (!origin || !e.isPrimary) return;
+    if (!origin.moved) {
+      if (Math.hypot(e.clientX - origin.startX, e.clientY - origin.startY) <= 4) return;
+      origin.moved = true;
+      setDragging(true);
+    }
+    const matrix = e.currentTarget.getScreenCTM();
+    const dx = (e.clientX - origin.startX) / (zoomScale * (matrix?.a || 1));
+    const dy = (e.clientY - origin.startY) / (zoomScale * (matrix?.d || 1));
     const next = { x: origin.basePanX + dx, y: origin.basePanY + dy };
     // 60fps pan without a single React re-render or edge recomputation.
     livePanRef.current = next;
     writeTransform(next, zoomScale);
   };
 
-  const stopDragging = (): void => {
-    if (!dragOriginRef.current) return;
+  const stopDragging = (e: ReactPointerEvent<SVGSVGElement>): void => {
+    const origin = dragOriginRef.current;
+    if (!origin || !e.isPrimary) return;
+    // A small tap clears selection. Dragging and pointer cancellation preserve it.
+    if (e.type === "pointerup" && !origin.moved &&
+        Math.hypot(e.clientX-origin.startX, e.clientY-origin.startY) <= 4) dismiss(false);
     dragOriginRef.current = null;
     const finalPan = livePanRef.current;
     livePanRef.current = null;
@@ -404,500 +224,214 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
     return layout.byId.get(focusId)?.node.label ?? focusId;
   }, [focusId, layout.byId]);
 
+  const ai = sideKey === "ai";
+  const backdrop = useMemo(() => <TidalField ai={ai} />, [ai]);
+  const hover = layout.byId.get(hovered)?.node;
+  const lit = effectiveSelectedId || hover?.id || "";
+  const labels = useMemo(() => effectiveSelectedId ? [] : captions(layout.positioned, lit, matchingTagIds),
+    [layout, lit, matchingTagIds, effectiveSelectedId]);
+  const uid = useId().replace(/:/g,"");
+  const marker = `url(#${uid}-arrow)`;
+  const halo = `url(#${uid}-halo)`;
+  const focusNode = (index:number) => {
+    gRef.current?.querySelectorAll<SVGGElement>("[data-graph-node]")[index]?.focus({preventScroll:true});
+  };
+  const dismiss = (restore = true) => {
+    if (restore && selectedPoint) focusNode(layout.positioned.indexOf(selectedPoint));
+    setSelectedNodeId("");
+    setExpanded(false);
+    setHovered("");
+  };
+  const select = (id:string) => {
+    if (id === effectiveSelectedId) return dismiss();
+    const i = layout.positioned.findIndex(p => p.node.id === id);
+    if (i < 0) return;
+    setCursor(i);
+    focusNode(i);
+    setHovered("");
+    setSelectedNodeId(id);
+    setExpanded(false);
+  };
+  const [cursor,setCursor] = useState(0);
+  const [query,setQuery] = useState("");
+  const hits = query.trim() ? nodes.filter(n=>n.label.toLowerCase().includes(query.trim().toLowerCase())) : [];
+  const center = (id:string) => {
+    const point = layout.byId.get(id);
+    if (!point) return;
+    if (id !== effectiveSelectedId) select(id);
+    else { setExpanded(false); focusNode(layout.positioned.indexOf(point)); }
+    setPan({x:CENTER_X-point.x, y:CENTER_Y-point.y});
+    setQuery("");
+  };
   return (
-    <section
-      className="sf-card"
-      style={{
-        padding: "13px 14px",
-        display: "flex",
-        flexDirection: "column",
-        gap: 10,
-        minWidth: 0,
-      }}
-    >
-      {/* Header + Stats */}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, flexWrap: "wrap" }}>
-        <div style={{ minWidth: 0, flex: 1 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <strong style={{ fontSize: 18 }}>{props.title}</strong>
-            <Badge tone={sideKey === "human" ? "ok" : "accent"}>
-              {nodes.length} 节点 · {edges.length} 边
-            </Badge>
-            {side?.truncated && (
-              <Badge tone="warn">库内共 {side.totalNodesInDb} 节点（已按度数截断）</Badge>
-            )}
+    <section className="atlas-brain" aria-busy={loading} data-side={sideKey} aria-label={props.title}
+      onKeyDown={e=>{
+        if (e.key !== "Escape" || e.defaultPrevented || isImeComposing(e) || !selectedPoint) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (expanded) { setExpanded(false); focusNode(layout.positioned.indexOf(selectedPoint)); }
+        else dismiss();
+      }}>
+      <div className="atlas-brain-head">
+        <div className="atlas-split">
+          <div className="atlas-row">
+            <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+              {ai ? <><path d="M12 1 22 7v10l-10 6-10-6V7Z M2 7l10 6 10-6M12 13v10M7 4l10 6v5" /></> :
+                <><circle cx="12" cy="12" r="9" /><ellipse cx="12" cy="12" rx="4" ry="9" transform="rotate(35 12 12)" /><path d="m4 7 16 10" /></>}
+            </svg>
+            <strong>{props.title}</strong>
+            <span className="sf-mono">{ai ? "AI" : "HUMAN"}</span>
           </div>
-          <div style={{ fontSize: 16, color: "var(--sf-ink-3)", marginTop: 2 }}>{props.subtitle}</div>
+          <button type="button" className="atlas-zoom-side" aria-pressed={props.solo} onClick={props.onSolo}
+            aria-label={props.solo ? "返回并排视图" : `单独查看${props.title}`}>
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+              <path d={props.solo ? "M1 5h4V1m6 0v4h4M1 11h4v4m6 0v-4h4" : "M1 6V1h5m4 0h5v5M1 10v5h5m4 0h5v-5"} />
+            </svg>{props.solo ? "并排" : "放大"}
+          </button>
         </div>
-        {focusId && (
-          <button
-            type="button"
-            className="sf-btn"
-            style={{ padding: "3px 8px", fontSize: 16 }}
-            onClick={() => props.onFocusChange(null)}
-            title={`当前聚焦：${focusedNodeLabel ?? focusId}`}
-          >
-            清除聚焦
-          </button>
-        )}
-      </div>
-
-      {/* Independent Controls: Depth (info breadth) vs Zoom (visual scale) */}
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
-          gap: 8,
-          flexWrap: "wrap",
-          padding: "7px 9px",
-          borderRadius: 8,
-          background: "var(--sf-surface-subtle)",
-          border: "1px solid var(--sf-border)",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          <span style={{ fontSize: 16, color: "var(--sf-ink-2)", whiteSpace: "nowrap" }}>展示深度</span>
-          <SfSelect
-            ariaLabel={`${props.title}展示深度`}
-            value={depthToString(depth)}
-            options={DEPTH_SELECT_OPTIONS}
-            onChange={(val) => props.onDepthChange(stringToDepth(val))}
-            style={{ minWidth: 96 }}
-          />
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-          <span style={{ fontSize: 16, color: "var(--sf-ink-2)", whiteSpace: "nowrap" }}>缩放</span>
-          <button
-            type="button"
-            className="sf-btn"
-            style={{ padding: "2px 7px", fontSize: 16 }}
-            aria-label={`${props.title}缩小`}
-            disabled={zoomPct <= ZOOM_MIN}
-            onClick={() => setZoomPct((z) => Math.max(ZOOM_MIN, z - ZOOM_STEP))}
-          >
-            -
-          </button>
-          <input
-            type="range"
-            aria-label={`${props.title}缩放比例`}
-            min={ZOOM_MIN}
-            max={ZOOM_MAX}
-            step={5}
-            value={zoomPct}
-            onChange={(e) => setZoomPct(Number(e.target.value))}
-            style={{ width: 78, accentColor: "var(--sf-accent)", cursor: "pointer" }}
-          />
-          <button
-            type="button"
-            className="sf-btn"
-            style={{ padding: "2px 7px", fontSize: 16 }}
-            aria-label={`${props.title}放大`}
-            disabled={zoomPct >= ZOOM_MAX}
-            onClick={() => setZoomPct((z) => Math.min(ZOOM_MAX, z + ZOOM_STEP))}
-          >
-            +
-          </button>
-          <span className="sf-num" style={{ fontSize: 16, color: "var(--sf-ink-3)", minWidth: 36, textAlign: "right" }}>
-            {zoomPct}%
-          </span>
-          <button
-            type="button"
-            className="sf-btn"
-            style={{ padding: "2px 7px", fontSize: 16 }}
-            onClick={handleResetView}
-          >
-            重置
-          </button>
+        <div className="atlas-totals">{props.subtitle}</div>
+        <div className="atlas-filters">
+          <SfSelect ariaLabel={`${props.title}展示深度`} value={depthToString(depth)}
+            options={DEPTH_SELECT_OPTIONS} onChange={(val)=>props.onDepthChange(stringToDepth(val))}
+            style={{width:80}} />
+          <SfSelect ariaLabel={`${props.title}标签筛选`} value={activeTag}
+            options={[{value:"",label:"全部标签"}, ...availableTags.map(value=>({value,label:value}))]}
+            disabled={!availableTags.length} onChange={setActiveTag} style={{flex:1,minWidth:82}} />
+          <div className="atlas-finder">
+            <input value={query} type="search" onChange={e=>setQuery(e.target.value)}
+              onKeyDown={e=>{
+                if(isImeComposing(e)) return;
+                if(e.key==="Escape" && query) { e.stopPropagation(); setQuery(""); }
+                if(e.key==="Enter" && hits[0]) center(hits[0].id);
+              }}
+              aria-label={`在${props.title}中定位节点`} placeholder="定位节点" />
+            {query.trim() && <div className="atlas-hits">
+              {hits.length ? hits.map(node=>
+                <button type="button" key={node.id} onClick={()=>center(node.id)}>{node.label}</button>
+              ) : <span>当前范围内没有匹配节点</span>}
+            </div>}
+          </div>
         </div>
       </div>
-
-      {/* Tag Filter Chip Strip */}
-      {availableTags.length > 0 && (
-        <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className={`sf-btn ${activeTag === "" ? "sf-btn-primary" : ""}`}
-            style={{ padding: "2px 8px", fontSize: 16 }}
-            onClick={() => setActiveTag("")}
-          >
-            全部标签
-          </button>
-          {availableTags.slice(0, 14).map((tag) => {
-            const selected = activeTag === tag;
-            const c = colorForTag(tag);
-            return (
-              <button
-                key={tag}
-                type="button"
-                className="sf-btn"
-                onClick={() => setActiveTag((prev) => (prev === tag ? "" : tag))}
-                style={{
-                  padding: "2px 8px",
-                  fontSize: 16,
-                  borderColor: selected ? c.stroke : "var(--sf-border)",
-                  background: selected ? c.fill : "var(--sf-surface)",
-                  color: selected ? "#ffffff" : "var(--sf-ink-2)",
-                  gap: 5,
-                }}
-              >
-                <span
-                  aria-hidden="true"
-                  style={{
-                    width: 7,
-                    height: 7,
-                    borderRadius: "50%",
-                    background: selected ? "#ffffff" : c.fill,
-                    display: "inline-block",
-                    flexShrink: 0,
-                  }}
-                />
-                {tag}
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      {/* Interactive Deterministic SVG Canvas */}
-      <div
-        style={{
-          position: "relative",
-          borderRadius: 10,
-          border: "1px solid var(--sf-border)",
-          background: "var(--sf-surface-subtle)",
-          overflow: "hidden",
-          minHeight: 340,
-        }}
-      >
-        {loading && nodes.length === 0 ? (
-          <div
-            style={{
-              height: 360,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              color: "var(--sf-ink-3)",
-              fontSize: 16,
-            }}
-          >
-            正在构图加载中…
-          </div>
-        ) : nodes.length === 0 ? (
-          <div
-            style={{
-              height: 360,
-              display: "flex",
-              flexDirection: "column",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 6,
-              padding: 20,
-              textAlign: "center",
-              color: "var(--sf-ink-3)",
-              fontSize: 16,
-            }}
-          >
-            <strong>暂无可展示的图谱节点</strong>
-            <span>
-              {sideKey === "human"
-                ? "请先录入个人知识库文档，或点击上方「回填知识库标签」生成主题聚类。"
-                : "请先沉淀记忆与职能，或点击上方「构建记忆关联边」生成语义与血缘脉络。"}
-            </span>
-          </div>
-        ) : (
-          <svg
-            viewBox={`0 0 ${VIEW_W} ${VIEW_H}`}
-            width="100%"
-            height="360"
-            role="img"
-            aria-label={`${props.title}交互式知识图谱`}
-            onMouseDown={handleSvgMouseDown}
-            onMouseMove={handleSvgMouseMove}
-            onMouseUp={stopDragging}
-            onMouseLeave={stopDragging}
-            style={{
-              display: "block",
-              cursor: dragging ? "grabbing" : "grab",
-              userSelect: "none",
-            }}
-          >
+      <div className="atlas-sonar" data-dragging={dragging} onClick={e=>e.stopPropagation()}>
+        {!nodes.length ? <div role="status" className="atlas-no-nodes">
+          {loading ? "正在构建图谱…" : !side ? "未加载图谱，请刷新重试" :
+            ai ? "暂无节点，可新建记忆与职能，再构建关联边。" : "暂无节点，可录入知识库文档或回填知识库标签。"}
+        </div> : (
+          <svg viewBox={`0 0 ${VIEW_W} ${VIEW_H}`} width="100%" height="100%"
+            role="group" tabIndex={-1} aria-label={`${props.title}交互式知识图谱`}
+            onPointerDown={handleSvgMouseDown} onPointerMove={handleSvgMouseMove}
+            onPointerUp={stopDragging} onPointerCancel={stopDragging} onLostPointerCapture={stopDragging}
+            style={{touchAction:"none",cursor:dragging ? "grabbing" : "grab"}}>
             <defs>
-              <marker
-                id={markerSolidId}
-                viewBox="0 0 10 10"
-                refX="8"
-                refY="5"
-                markerWidth="5"
-                markerHeight="5"
-                orient="auto-start-reverse"
-              >
-                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--sf-ink-3)" />
-              </marker>
-              <marker
-                id={markerDashedId}
-                viewBox="0 0 10 10"
-                refX="8"
-                refY="5"
-                markerWidth="4.5"
-                markerHeight="4.5"
-                orient="auto-start-reverse"
-              >
-                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--sf-border-strong)" />
-              </marker>
-              <marker
-                id={markerActiveId}
-                viewBox="0 0 10 10"
-                refX="8"
-                refY="5"
-                markerWidth="5.5"
-                markerHeight="5.5"
-                orient="auto-start-reverse"
-              >
-                <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--sf-accent)" />
+              <radialGradient id={uid+"-halo"}>
+                <stop stopColor="currentColor" stopOpacity=".9" />
+                <stop offset=".29" stopColor="currentColor" stopOpacity=".45" />
+                <stop offset="1" stopColor="currentColor" stopOpacity="0" />
+              </radialGradient>
+              <marker id={uid+"-arrow"} viewBox="0 0 8 8" markerWidth="5" markerHeight="5"
+                refX="7" refY="4" orient="auto">
+                <path d="M0 0 8 4 0 8 2 4Z" fill="currentColor" />
               </marker>
             </defs>
-
-            {/* Transform is written imperatively by `writeTransform` so a pan
-                gesture never re-renders React at all. */}
+            {backdrop}
             <g ref={attachGraphGroup}>
-              {/* Concentric hop reference rings */}
-              <ellipse
-                cx={CENTER_X}
-                cy={CENTER_Y}
-                rx={96 * 1.24}
-                ry={96 * 0.92}
-                fill="none"
-                stroke="var(--sf-border)"
-                strokeWidth="0.9"
-                strokeDasharray="2 4"
-                opacity={0.7}
-              />
-              <ellipse
-                cx={CENTER_X}
-                cy={CENTER_Y}
-                rx={148 * 1.24}
-                ry={148 * 0.92}
-                fill="none"
-                stroke="var(--sf-border)"
-                strokeWidth="0.8"
-                strokeDasharray="2 5"
-                opacity={0.5}
-              />
-
-              {/* Edges */}
-              {positionedEdges.map(({ edge: e, fromLabel, toLabel, x1, y1, x2, y2 }) => {
-                const isIncident =
-                  Boolean(effectiveSelectedId)
-                  && (e.from === effectiveSelectedId || e.to === effectiveSelectedId);
-                const tagDimmed =
-                  matchingTagIds !== null
-                  && !matchingTagIds.has(e.from)
-                  && !matchingTagIds.has(e.to);
-                const selDimmed = Boolean(effectiveSelectedId) && !isIncident;
-                const baseOpacity = Math.min(0.82, Math.max(0.25, 0.25 + e.weight * 0.45));
-                const opacity = isIncident ? 0.95 : tagDimmed || selDimmed ? 0.1 : baseOpacity;
-
-                return (
-                  <line
-                    key={e.id}
-                    x1={x1}
-                    y1={y1}
-                    x2={x2}
-                    y2={y2}
-                    stroke={isIncident ? "var(--sf-accent)" : e.dashed ? "var(--sf-ink-3)" : "var(--sf-ink-2)"}
-                    strokeWidth={isIncident ? 2 : e.dashed ? 1.15 : 1.4}
-                    strokeDasharray={e.dashed ? "5 4" : undefined}
-                    opacity={opacity}
-                    markerEnd={`url(#${isIncident ? markerActiveId : e.dashed ? markerDashedId : markerSolidId})`}
-                  >
-                    <title>
-                      {`${fromLabel} → ${toLabel}（${labelGraphEdgeRel(e.rel)}${e.dashed ? " · 弱关联" : ""}）`}
-                    </title>
-                  </line>
-                );
-              })}
-
-              {/* Nodes */}
-              {layout.positioned.map((item) => {
-                const { node, x, y, r, palette } = item;
-                const isSelected = node.id === effectiveSelectedId;
-                const isFocused = node.id === focusId;
-                const isNeighbor = neighborIds.has(node.id);
-                const tagMatch = matchingTagIds === null || matchingTagIds.has(node.id);
-                const dimmed = (!tagMatch) || (Boolean(effectiveSelectedId) && !isNeighbor);
-                const showLabel =
-                  isSelected
-                  || isFocused
-                  || node.hop === 0
-                  || nodes.length <= 28
-                  || (Boolean(effectiveSelectedId) && isNeighbor)
-                  || (matchingTagIds !== null && tagMatch);
-
-                return (
-                  <g
-                    key={node.id}
-                    data-graph-node="1"
-                    role="button"
-                    tabIndex={0}
-                    aria-label={`${node.label}（${NODE_KIND_ZH[node.kind]}，连接度 ${node.degree}）`}
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      setSelectedNodeId((prev) => (prev === node.id ? "" : node.id));
-                    }}
-                    onKeyDown={(ev) => {
-                      if (isImeComposing(ev)) return;
-                      if (ev.key === "Enter" || ev.key === " ") {
-                        ev.preventDefault();
-                        setSelectedNodeId((prev) => (prev === node.id ? "" : node.id));
-                      }
-                    }}
-                    style={{ cursor: "pointer", opacity: dimmed ? 0.2 : 1 }}
-                  >
-                    <title>
-                      {`${node.label}\n类型：${NODE_KIND_ZH[node.kind]}\n标签：${node.colorTag || "无"} · 跳层：${node.hop} · 连接度：${node.degree}`}
-                    </title>
-
-                    {(isSelected || isFocused) && (
-                      <circle
-                        cx={x}
-                        cy={y}
-                        r={r + 5}
-                        fill="none"
-                        stroke="var(--sf-accent)"
-                        strokeWidth={isSelected ? 2.2 : 1.5}
-                        strokeDasharray={isFocused && !isSelected ? "3 2" : undefined}
-                      />
-                    )}
-
-                    {node.kind === "function" ? (
-                      <rect
-                        x={x - r}
-                        y={y - r}
-                        width={r * 2}
-                        height={r * 2}
-                        rx={4.5}
-                        fill={palette.fill}
-                        stroke={isSelected ? "var(--sf-ink)" : palette.stroke}
-                        strokeWidth={isSelected ? 2 : 1.4}
-                      />
-                    ) : (
-                      <circle
-                        cx={x}
-                        cy={y}
-                        r={r}
-                        fill={palette.fill}
-                        stroke={isSelected ? "var(--sf-ink)" : palette.stroke}
-                        strokeWidth={isSelected ? 2 : 1.4}
-                      />
-                    )}
-
-                    {showLabel && (
-                      <text
-                        x={x}
-                        y={y + r + 12}
-                        textAnchor="middle"
-                        fontSize={isSelected || isFocused ? 11 : 10}
-                        fontWeight={isSelected || isFocused ? 650 : 500}
-                        fill="var(--sf-ink)"
-                        style={{ pointerEvents: "none" }}
-                      >
-                        {truncateLabel(node.label, isSelected ? 18 : 11)}
-                      </text>
-                    )}
+              <g pointerEvents="none">
+                {layout.positioned.slice(0,14).map(p=><circle key={p.node.id} cx={p.x} cy={p.y}
+                  r={p.r*11} fill={halo} opacity={lit ? .08 : .21} />)}
+              </g>
+              <g fill="none" aria-hidden="true">
+                {layout.paths.map(({a,b,edge,path},i)=>{
+                  const active = lit === edge.from || lit === edge.to;
+                  const muted = lit || (matchingTagIds && !matchingTagIds.has(edge.from) && !matchingTagIds.has(edge.to));
+                  return <g key={edge.id} opacity={active ? (incidentEdges.length > 25 ? .76 : 1) : muted ? .075 : (ai ? .38 : .2)+edge.weight*.15}>
+                    <path d={path} stroke={active ? "#e0fcff" : "currentColor"}
+                      strokeDasharray={edge.dashed ? "4 5" : undefined} strokeWidth={active ? 1.35 : 1}
+                      markerEnd={active ? marker : undefined}>
+                      <title>{a.node.label} → {b.node.label} · {labelGraphEdgeRel(edge.rel)}{edge.dashed && " · 弱关联"}</title>
+                    </path>
+                    {i%13===0 && !edge.dashed && <path d={path} pathLength="100" className="atlas-pulse"
+                      style={{animationDelay:-(i%7)*.5+"s"}} stroke="white" strokeWidth="2.5" strokeLinecap="round" strokeDasharray="3 97" />}
+                  </g>;
+                })}
+              </g>
+              {layout.positioned.map(({node,x,y,r,power},i)=>{
+                const selected = effectiveSelectedId === node.id;
+                const active = selected || hovered === node.id;
+                const muted = (matchingTagIds && !matchingTagIds.has(node.id)) || (effectiveSelectedId && !neighborIds.has(node.id));
+                const fn = node.kind === "function";
+                return <g key={node.id} transform={`translate(${x} ${y})`} data-graph-node="1"
+                  role="button" tabIndex={i===Math.min(cursor, nodes.length-1) ? 0 : -1}
+                  aria-pressed={selected} aria-label={`${node.label}（${NODE_KIND_ZH[node.kind]}，连接度 ${node.degree}）`}
+                  onMouseEnter={()=>setHovered(node.id)} onMouseLeave={()=>setHovered("")}
+                  onFocus={()=>{setCursor(i);setHovered(node.id)}} onBlur={()=>setHovered("")}
+                  onClick={()=>select(node.id)}
+                  onKeyDown={ev=>{
+                    if(isImeComposing(ev)) return;
+                    if (ev.key==="Enter" || ev.key===" ") { ev.preventDefault(); select(node.id); }
+                    if (ev.key.startsWith("Arrow")) {
+                      ev.preventDefault();
+                      const step = ev.key==="ArrowLeft" || ev.key==="ArrowUp" ? -1 : 1;
+                      const index = (i+step+nodes.length)%nodes.length;
+                      focusNode(index);
+                    }
+                  }} opacity={muted && !active ? .2 : 1}>
+                  <title>{node.label} · {node.colorTag || NODE_KIND_ZH[node.kind]} · {node.hop} 跳 · 连接度 {node.degree}</title>
+                  <circle r={Math.max(9,r+3)} fill="transparent" />
+                  <g pointerEvents="none">
+                    <circle r={active ? r*5 : r*3.6} fill={halo} opacity={active ? 1 : .45+power*.46} />
+                    {power>.76 && <path d="M-22 0h44M0-22v44" stroke="currentColor" strokeWidth=".75" opacity=".65" />}
+                    {(active || node.id===focusId) && <circle r={r+6} fill="none" stroke="#fff" strokeWidth="1.5" strokeDasharray="6 3" />}
+                    {fn ? <rect x={-r} y={-r} width={2*r} height={2*r} rx="1.6" transform="rotate(45)" strokeWidth="1.75" fill="#443582" stroke="currentColor" /> :
+                      <circle r={r} fill="currentColor" stroke="#fff" strokeWidth={power>.5 ? 1 : .4} />}
+                    <circle r={r*.53} fill="#fff" opacity={.5+power*.5} />
                   </g>
-                );
+                </g>;
               })}
+              <g className="atlas-node-labels" aria-hidden="true">
+                {labels.map(({p,x,y,w,text})=><g key={p.node.id} data-graph-caption="" onClick={()=>select(p.node.id)}>
+                  <path pointerEvents="none" d={`M${p.x} ${p.y} L${x} ${y}`} stroke="currentColor" strokeWidth="1" opacity=".75" />
+                  <rect x={x-w} y={y-13} width={w*2} height="26" rx="4" fill="#08182d" fillOpacity=".91" stroke="currentColor" strokeOpacity=".54" />
+                  <text x={x} y={y+5} fill="white" fontSize="14" fontWeight="550" textAnchor="middle">{text}</text>
+                </g>)}
+              </g>
             </g>
           </svg>
         )}
-
-        {/* Compact Legend Overlay */}
-        <div
-          style={{
-            position: "absolute",
-            left: 8,
-            bottom: 8,
-            display: "flex",
-            alignItems: "center",
-            gap: 10,
-            padding: "3px 8px",
-            borderRadius: 2,
-            background: "var(--sf-surface)",
-            border: "1px solid var(--sf-border)",
-            fontSize: 16,
-            color: "var(--sf-ink-3)",
-            pointerEvents: "none",
+        {selectedPoint && <NodeInspector key={selectedPoint.node.id}
+          point={selectedPoint} scale={zoomScale} pan={pan} kind={NODE_KIND_ZH[selectedPoint.node.kind]}
+          label={id=>layout.byId.get(id)?.node.label ?? id} edges={incidentEdges}
+          expanded={expanded} focused={focusId === effectiveSelectedId}
+          onExpand={()=>setExpanded(value=>!value)} onDismiss={()=>dismiss()} onSelect={center}
+          onFocus={()=>{
+            handleResetView();
+            setExpanded(false);
+            props.onFocusChange(focusId === effectiveSelectedId ? null : effectiveSelectedId);
           }}
-        >
-          <span>实线：事实关联</span>
-          <span>虚线：弱结构边</span>
-          {sideKey === "ai" && <span>方标：职能 · 圆标：记忆</span>}
-        </div>
+          onTrace={()=>props.onOpenProvenance(selectedPoint.node.kind, effectiveSelectedId)} />}
+        {hover && hover.id !== effectiveSelectedId && !dragging && <div className="atlas-hover-label">{hover.label} · {NODE_KIND_ZH[hover.kind]} · 连接度 {hover.degree}</div>}
       </div>
-
-      {/* Selected Node Detail Bar */}
-      <div
-        style={{
-          padding: "9px 11px",
-          borderRadius: 3,
-          background: selectedNode ? "var(--sf-accent-soft)" : "var(--sf-surface-subtle)",
-          border: `1px solid ${selectedNode ? "var(--sf-accent-border)" : "var(--sf-border)"}`,
-          display: "flex",
-          flexDirection: "column",
-          gap: 6,
-          minHeight: 68,
-        }}
-      >
-        {selectedNode ? (
-          <>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", minWidth: 0, flex: 1 }}>
-                <strong style={{ fontSize: 16, wordBreak: "break-word" }}>{selectedNode.label}</strong>
-                <Badge tone="accent">{NODE_KIND_ZH[selectedNode.kind]}</Badge>
-                {selectedNode.colorTag && <Badge tone="neutral">{selectedNode.colorTag}</Badge>}
-                <Badge tone="neutral">跳层 {selectedNode.hop}</Badge>
-                <Badge tone="neutral">度数 {selectedNode.degree}</Badge>
-              </div>
-              <div style={{ display: "flex", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
-                <button
-                  type="button"
-                  className="sf-btn sf-btn-primary"
-                  style={{ padding: "3px 9px", fontSize: 16 }}
-                  disabled={focusId === selectedNode.id}
-                  onClick={() => props.onFocusChange(selectedNode.id)}
-                >
-                  {focusId === selectedNode.id ? "已是聚焦中心" : "设为聚焦中心"}
-                </button>
-                <button
-                  type="button"
-                  className="sf-btn"
-                  style={{ padding: "3px 9px", fontSize: 16 }}
-                  onClick={() => props.onOpenProvenance(selectedNode.kind, selectedNode.id)}
-                >
-                  查看两跳溯源
-                </button>
-              </div>
-            </div>
-            <div style={{ fontSize: 16, color: "var(--sf-ink-2)", display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <span>相邻边 {incidentEdges.length} 条</span>
-              {incidentEdges.slice(0, 4).map((e) => {
-                const otherId = e.from === selectedNode.id ? e.to : e.from;
-                const otherLabel = layout.byId.get(otherId)?.node.label ?? otherId;
-                return (
-                  <span key={e.id} style={{ color: "var(--sf-ink-3)" }}>
-                    [{labelGraphEdgeRel(e.rel)}{e.dashed ? "·虚线" : ""}] {truncateLabel(otherLabel, 14)}
-                  </span>
-                );
-              })}
-            </div>
-          </>
-        ) : (
-          <div style={{ fontSize: 16, color: "var(--sf-ink-3)", margin: "auto 0" }}>
-            点击画布中的任意节点，可高亮其相邻脉络、切换为聚焦中心或打开两跳溯源弹窗；拖拽空白处可平移视角。
+      <div className="atlas-brain-foot">
+        <div className="atlas-split">
+          <div className="atlas-row">
+            <button type="button" className="atlas-icon" aria-label={`${props.title}缩小`} disabled={zoomPct <= ZOOM_MIN}
+              onClick={() => setZoomPct((z) => Math.max(ZOOM_MIN, z - ZOOM_STEP))}>−</button>
+            <input type="range" aria-label={`${props.title}缩放比例`} min={ZOOM_MIN} max={ZOOM_MAX} step={5}
+              value={zoomPct} onChange={(e) => setZoomPct(Number(e.target.value))} />
+            <button type="button" className="atlas-icon" aria-label={`${props.title}放大`} disabled={zoomPct >= ZOOM_MAX}
+              onClick={() => setZoomPct((z) => Math.min(ZOOM_MAX, z + ZOOM_STEP))}>+</button>
+            <span className="atlas-meta">{zoomPct}%</span>
+            <button type="button" className="atlas-wiki" onClick={handleResetView}>重置</button>
           </div>
-        )}
+          {focusId && (
+            <button type="button" className="atlas-wiki" title={`当前聚焦：${focusedNodeLabel}`}
+              onClick={() => { props.onFocusChange(null); handleResetView(); }}>清除聚焦</button>
+          )}
+        </div>
+        <div className="atlas-meta">
+          {matchingTagIds && `${matchingTagIds.size} 匹配 · `}{nodes.length} 节点 · {edges.length} 边
+          {side?.truncated && <span> · 共 {side.totalNodesInDb} 个节点，按连接度截取</span>}
+        </div>
       </div>
     </section>
   );

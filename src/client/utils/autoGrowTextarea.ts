@@ -8,7 +8,7 @@
  */
 export function installTextareaAutoGrow(root: HTMLElement): () => void {
   const sync = (ta: HTMLTextAreaElement): void => {
-    if (!ta.classList.contains("sf-textarea")) return;
+    if (!ta.classList.contains("sf-textarea") || ta.closest(".sf-chat")) return;
     const rows = Number(ta.getAttribute("rows"));
     if (!Number.isFinite(rows) || rows <= 0) return;
     const cs = getComputedStyle(ta);
@@ -25,7 +25,15 @@ export function installTextareaAutoGrow(root: HTMLElement): () => void {
     }
   };
   scan();
-  const mo = new MutationObserver(() => scan());
+  const mo = new MutationObserver(records => {
+    for (const change of records) {
+      if (change.type === "attributes" && change.target instanceof HTMLTextAreaElement) sync(change.target);
+      for (const node of change.addedNodes) {
+        if (node instanceof HTMLTextAreaElement) sync(node);
+        else if (node instanceof HTMLElement) node.querySelectorAll<HTMLTextAreaElement>("textarea.sf-textarea").forEach(sync);
+      }
+    }
+  });
   mo.observe(root, {
     childList: true,
     subtree: true,

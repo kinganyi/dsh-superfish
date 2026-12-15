@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../components/BusyLabel.tsx";
 /**
  * Project Role Roster & Native Session Launcher Bar (`src/client/pages/projects/ProjectRosterBar.tsx`).
  *
@@ -285,18 +286,18 @@ export function ProjectRosterBar(props: {
     >
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <strong style={{ fontSize: 16 }}>项目岗位花名册</strong>
+          <strong style={{ fontSize: 13 }}>项目岗位花名册</strong>
           <Badge tone={sortedActive.length > 0 ? "accent" : "neutral"}>
             在岗 {sortedActive.length} 人
           </Badge>
-          <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+          <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
             项目经理与工作线负责人自动接入推进小组（当前 {steeringMemberCount} 位）
           </span>
         </div>
         <button
           type="button"
           className={`sf-btn ${assigning ? "" : "sf-btn-primary"}`}
-          style={{ padding: "4px 10px", fontSize: 16 }}
+          style={{ padding: "4px 10px", fontSize: 13 }}
           onClick={() => setAssigning((v) => !v)}
         >
           {assigning ? "收起指派" : "+ 指派岗位"}
@@ -360,7 +361,7 @@ export function ProjectRosterBar(props: {
               display: "inline-flex",
               alignItems: "center",
               gap: 6,
-              fontSize: 16,
+              fontSize: 13,
               color: "var(--sf-ink-2)",
               cursor: existingSessionUid ? "default" : "pointer",
               userSelect: "none",
@@ -386,13 +387,13 @@ export function ProjectRosterBar(props: {
             }
             onClick={() => void handleAssign()}
           >
-            {submittingAssign ? "指派中…" : "确认指派"}
+            <BusyLabel busy={submittingAssign} pending="指派中…">确认指派</BusyLabel>
           </button>
         </div>
       )}
 
       {sortedActive.length === 0 ? (
-        <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+        <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
           尚未配置项目岗位成员。点击「+ 指派岗位」安排项目经理或工作线负责人并拉起原生会话后，推进小组发言将自动定向唤醒对应成员。
         </div>
       ) : (
@@ -420,10 +421,10 @@ export function ProjectRosterBar(props: {
                 }}
               >
                 <Badge tone={roleMeta.tone}>{roleMeta.label}</Badge>
-                <strong style={{ fontSize: 16, color: "var(--sf-ink)" }}>{m.botName}</strong>
+                <strong style={{ fontSize: 13, color: "var(--sf-ink)" }}>{m.botName}</strong>
                 <span
                   style={{
-                    fontSize: 16,
+                    fontSize: 13,
                     color: "var(--sf-ink-3)",
                     padding: "1px 6px",
                     borderRadius: 5,
@@ -439,7 +440,7 @@ export function ProjectRosterBar(props: {
                     display: "inline-flex",
                     alignItems: "center",
                     gap: 4,
-                    fontSize: 16,
+                    fontSize: 13,
                     color: sessionVisual.tone === "danger" ? "var(--sf-danger)" : "var(--sf-ink-2)",
                   }}
                 >
@@ -451,18 +452,18 @@ export function ProjectRosterBar(props: {
                   <button
                     type="button"
                     className="sf-btn sf-btn-primary"
-                    style={{ padding: "2px 8px", fontSize: 16 }}
+                    style={{ padding: "2px 8px", fontSize: 13 }}
                     disabled={isSpawning || isRemoving}
                     onClick={() => void handleSpawn(m)}
                   >
-                    {isSpawning ? "拉起中…" : "拉起原生会话"}
+                    <BusyLabel busy={isSpawning} pending="拉起中…">拉起原生会话</BusyLabel>
                   </button>
                 ) : (
                   props.openSession && (
                     <button
                       type="button"
                       className="sf-btn"
-                      style={{ padding: "2px 8px", fontSize: 16 }}
+                      style={{ padding: "2px 8px", fontSize: 13 }}
                       onClick={() => props.openSession!(m.hostSessionId!)}
                     >
                       进入对话
@@ -475,21 +476,21 @@ export function ProjectRosterBar(props: {
                   className="sf-btn"
                   style={{
                     padding: "2px 7px",
-                    fontSize: 16,
+                    fontSize: 13,
                     color: "var(--sf-ink-3)",
                   }}
                   disabled={isRemoving || isSpawning}
                   title="停用并移除该岗位"
                   onClick={() => void handleRemove(m)}
                 >
-                  {isRemoving ? "移除中…" : "停用"}
+                  <BusyLabel busy={isRemoving} pending="移除中…">停用</BusyLabel>
                 </button>
 
                 {(props.sessions ?? []).some((s) => s.botId === m.botId) && (
                   <button
                     type="button"
                     className="sf-btn"
-                    style={{ padding: "2px 7px", fontSize: 16 }}
+                    style={{ padding: "2px 7px", fontSize: 13 }}
                     disabled={isRemoving || isSpawning || bindingId === m.membershipId}
                     title="把已有会话改绑到该岗位"
                     onClick={() => {
@@ -535,7 +536,7 @@ export function ProjectRosterBar(props: {
                         disabled={!rebindDraft || bindingId === m.membershipId}
                         onClick={() => void handleRebind(m)}
                       >
-                        {bindingId === m.membershipId ? "改绑中…" : "确认改绑"}
+                        <BusyLabel busy={bindingId === m.membershipId} pending="改绑中…">确认改绑</BusyLabel>
                       </button>
                     </div>
                   );

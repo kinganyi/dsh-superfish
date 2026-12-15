@@ -1,17 +1,8 @@
-/**
- * 项目跟进 —— 单页、零模式切换的光学液态玻璃指挥甲板。
- *
- * 严格回应安逸的每一条产品与美学要求：
- *  1. 不做模式切换，所有核心关切同屏呈现，管理类重动作收于右侧滑出玻璃抽屉（零功能丢失）。
- *  2. 项目目标（而非项目名称）作为第一视觉主角；项目名称退居顶部紧凑切换器。
- *  3. 分支工作线排在关键成果之上，直接展示后端权威四段分色进度轨 + 挂载多会话芯片；
- *     点击工作线即可就地展开各会话的时间线任务树摘要（done/active/blocked/pending 真实标题）。
- *  4. 待处理事项（升级提问必答 + 总目标草案待审 + 写面重叠/风险巡检）与项目推进小组全部首屏可达，
- *     可直接就地答复提问、审批总目标提案、在推进小组定向 @ 发言唤醒原生会话。
- *  5. v2.6.0 性能增量（在本文件内原样保留）：`isActive` 门控 4s 串行轮询，隐藏标签页零请求；
- *     花名册快照即主讨论组日志，不再重复 `GET /rooms/:id/messages`；`/bots/brief` 复用 60s SWR
- *     缓存条目；`uiMemory.lastProjectKey` 记住上次选中的项目。
- */
+import { Feedback, useFeedback } from "../components/Feedback.tsx";
+import { Glyph } from "../components/Icons.tsx";
+import { Seascape } from "../components/Seascape.tsx";
+import { SessionLog } from "./projects/SessionLog.tsx";
+import { projectStyles } from "./projects/styles.ts";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
@@ -24,14 +15,12 @@ import {
   type ProjectSummaryDto,
   type RoomMessageDto,
   type SessionDto,
-  type StreamDto,
 } from "../api.ts";
 import {
   Badge,
   CoordTag,
   ElectronicTrack4,
   ErrorBanner,
-  NoticeBanner,
   StatusDot,
 } from "../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
@@ -93,11 +82,10 @@ export function ProjectsPage(props: {
   const [messages, setMessages] = useState<readonly RoomMessageDto[]>([]);
 
   const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<{ readonly code: string; readonly message: string } | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const { notice, setNotice, error, setError } = useFeedback();
 
-  // Expanded stream lane for inspecting multi-session timeline task trees
-  const [expandedStreamId, setExpandedStreamId] = useState<string | null>(null);
+  const [view, setView] = useState<"streams" | "results">("streams");
+  const [attentionOpen, setAttentionOpen] = useState(true);
   // Collapsible KR list under streams (expanded when <= 4)
   const [krExpanded, setKrExpanded] = useState<boolean>(true);
   // Active inline attention item id (null = compact 1-line summary rows so streams stay above the fold)
@@ -106,13 +94,10 @@ export function ProjectsPage(props: {
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [drawerTab, setDrawerTab] = useState<ManageDrawerTab>("goal");
 
-  /**
-   * Room id whose message log is already on screen (freshly fetched or mirrored
-   * straight from `roster.steeringMessages`). The roster snapshot IS this room's
-   * log, so the `selectedRoomId` effect must never fire a 100%-duplicate
-   * `GET /rooms/:id/messages` right after the roster handed us the same list.
-   */
-  const roomMessagesRoomIdRef = useRef<string | null>(null);
+  // Selection changes synchronously, before its request resolves. Late detail,
+  // roster and send callbacks must never switch the log back to an old room.
+  const selectedProjectRef = useRef(selectedKey);
+  const selectedRoomRef = useRef<string | null>(null);
   /** Monotonic guards: a slow response can never overwrite a newer selection. */
   const detailSeqRef = useRef<number>(0);
   const rosterSeqRef = useRef<number>(0);
@@ -178,13 +163,18 @@ export function ProjectsPage(props: {
     return res.data;
   }, []);
 
+  const selectRoom = useCallback((roomId: string | null): boolean => {
+    if (selectedRoomRef.current === roomId) return false;
+    roomSeqRef.current++;
+    selectedRoomRef.current = roomId;
+    setSelectedRoomId(roomId);
+    setMessages([]);
+    return true;
+  }, []);
+
   const loadRoomMessages = useCallback(async (roomId: string, silent = false): Promise<void> => {
+    if (roomId !== selectedRoomRef.current) return;
     const seq = ++roomSeqRef.current;
-    if (!roomId) {
-      setMessages([]);
-      roomMessagesRoomIdRef.current = null;
-      return;
-    }
     const res = await fetchSuperfish<readonly RoomMessageDto[]>(`/rooms/${encodeURIComponent(roomId)}/messages`);
     if (seq !== roomSeqRef.current) return;
     if (!res.ok) {
@@ -194,18 +184,18 @@ export function ProjectsPage(props: {
       return;
     }
     setMessages(res.data);
-    roomMessagesRoomIdRef.current = roomId;
   }, []);
 
   const loadDetail = useCallback(async (key: string): Promise<void> => {
+    if (key !== selectedProjectRef.current) return;
     const seq = ++detailSeqRef.current;
+    const roomSeq = roomSeqRef.current;
     if (!key) {
+      rosterSeqRef.current++;
       setDetail(null);
       setRoster(null);
       setPatrol(null);
-      setSelectedRoomId(null);
-      setMessages([]);
-      roomMessagesRoomIdRef.current = null;
+      selectRoom(null);
       return;
     }
     const [dRes, rosterData, pRes] = await Promise.all([
@@ -224,69 +214,55 @@ export function ProjectsPage(props: {
 
     const steeringRoomId = dRes.data.steeringRoom?.roomId ?? null;
     const defaultRoom = steeringRoomId ?? dRes.data.rooms[0]?.roomId ?? null;
-    const currentRoomId = roomMessagesRoomIdRef.current;
+    const currentRoomId = selectedRoomRef.current;
+    if (currentRoomId && roomSeq !== roomSeqRef.current) return;
     const nextRoomId =
       currentRoomId && dRes.data.rooms.some((r) => r.roomId === currentRoomId) ? currentRoomId : defaultRoom;
-    setSelectedRoomId(nextRoomId);
-    if (!nextRoomId) {
-      setMessages([]);
-      roomMessagesRoomIdRef.current = null;
-      return;
-    }
+    selectRoom(nextRoomId);
+    if (!nextRoomId) return;
     // The roster snapshot already carries the steering room's message log: mirror
     // it instead of firing a duplicate `GET /rooms/:id/messages`.
     if (rosterData && steeringRoomId && nextRoomId === steeringRoomId) {
+      roomSeqRef.current++;
       setMessages(rosterData.steeringMessages);
-      roomMessagesRoomIdRef.current = nextRoomId;
       return;
     }
-    // Claim the slot before the await so the `selectedRoomId` effect can never
-    // launch a second fetch for the very room already in flight.
-    roomMessagesRoomIdRef.current = nextRoomId;
     await loadRoomMessages(nextRoomId);
-  }, [loadRoster, loadRoomMessages]);
+  }, [loadRoster, loadRoomMessages, selectRoom]);
 
   useEffect(() => {
     void loadList();
   }, [loadList]);
 
   useEffect(() => {
-    setExpandedStreamId(null);
+    selectedProjectRef.current = selectedKey;
+    setView("streams");
+    setAttentionOpen(true);
+    setDetail(null);
+    setPatrol(null);
     setExpandedAttentionId(null);
-    setSelectedRoomId(null);
-    setMessages([]);
+    selectRoom(null);
     setRoster(null);
-    roomMessagesRoomIdRef.current = null;
     void loadDetail(selectedKey);
     // A blank key is a legitimate state (no project yet); `loadDetail("")` clears detail.
-  }, [selectedKey, loadDetail]);
-
-  useEffect(() => {
-    if (!selectedRoomId) {
-      setMessages([]);
-      roomMessagesRoomIdRef.current = null;
-      return;
-    }
-    // Already showing this room's log (mirrored from the roster or just fetched):
-    // skip the redundant request, but refresh the next time the human switches back.
-    if (roomMessagesRoomIdRef.current === selectedRoomId) return;
-    void loadRoomMessages(selectedRoomId);
-  }, [selectedRoomId, loadRoomMessages]);
+  }, [selectedKey, loadDetail, selectRoom]);
 
   // Gentle serialized 4-second polling, gated by the keep-alive `isActive` flag so a
   // hidden tab issues zero requests. The roster snapshot doubles as the live log of
   // the steering room, so a steering-room viewer never fires `GET /rooms/:id/messages`.
   usePolling(
     async () => {
-      if (!selectedKey) return;
+      if (!selectedKey || selectedKey !== selectedProjectRef.current) return;
+      const roomSeq = roomSeqRef.current;
       const data = await loadRoster(selectedKey, true);
-      if (!data) return;
+      if (!data || roomSeq !== roomSeqRef.current) return;
+      const roomId = selectedRoomRef.current;
       const mainRoomId = data.steeringRoom?.roomId ?? null;
-      if (mainRoomId && selectedRoomId === mainRoomId) {
+      if (mainRoomId && roomId === mainRoomId) {
+        roomSeqRef.current++;
         setMessages(data.steeringMessages);
-        roomMessagesRoomIdRef.current = mainRoomId;
-      } else if (selectedRoomId) {
-        await loadRoomMessages(selectedRoomId, true);
+      } else if (roomId) {
+        await loadRoomMessages(roomId, true);
       }
     },
     { enabled: props.isActive !== false && Boolean(selectedKey), intervalMs: 4000 },
@@ -343,130 +319,82 @@ export function ProjectsPage(props: {
   const activePresenceCount = (detail?.presence ?? []).filter((x) => x.status === "active").length;
   const goalText = extractGoalHeadline(
     detail?.goalDoc?.content,
-    project?.progress.label ?? "尚未设定项目总目标，点击右侧「目标文档」起草。",
+    "尚未设定总目标，起草目标文档",
   );
 
+  const projectReady = !!project && !!detail && project.key === selectedKey;
+  const tabs = [
+    ["streams","分支工作线", detail?.streams.length ?? 0,"branch"],
+    ["results","关键成果",detail?.keyResults.length ?? 0,"target"],
+  ] as const;
+  const feedback = <>
+    {error && <ErrorBanner {...error} inline={!projectReady && !drawerOpen} retryLabel="重新读取" onDismiss={() => setError(null)} onRetry={() => void refreshAll()} />}
+    {notice && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
+  </>;
   return (
-    <div className="sf-proj-shell">
-      {error && <ErrorBanner code={error.code} message={error.message} onRetry={() => void refreshAll()} />}
-      {notice && <NoticeBanner message={notice} onDismiss={() => setNotice(null)} />}
-
-      {/* ═══ Top Optical Goal & Telemetry Strip (Goal is Hero; Name is compact switcher) ═══ */}
-      <section className="sf-glass sf-optic-stage sf-proj-hero">
-        <div className="sf-proj-hero-top">
-          {project ? (
-            <>
-              <CoordTag tone="accent">{shortProjectCoord(project.projectId)}</CoordTag>
-              <SfSelect
-                ariaLabel="切换项目"
-                value={project.key}
-                options={projectOptions}
-                onChange={setSelectedKey}
-                style={{ minWidth: 168 }}
-              />
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 16, color: "var(--sf-ink-2)" }}>
-                <StatusDot tone={STATUS_ZH[project.status]?.tone ?? "neutral"} />
-                {STATUS_ZH[project.status]?.label ?? project.status}
-              </span>
-            </>
-          ) : (
-            <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>{loading ? "正在加载项目…" : "暂无项目"}</span>
-          )}
-
-          {/* Quick-access management pill buttons (every v1 capability 1 click away) */}
-          <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-            <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("goal")}>
-              目标文档
-            </button>
-            <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("roster")}>
-              花名册({memberships.filter((m) => m.status === "active").length})
-            </button>
-            <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("sessions")}>
-              会话归属{unassigned.length > 0 ? ` · ${unassigned.length}待领` : ""}
-            </button>
-            <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("settings")}>
-              设置
-            </button>
-            <button type="button" className="sf-btn sf-btn-primary sf-btn-sm" onClick={() => openDrawer("create")}>
-              + 新建项目
-            </button>
-          </div>
-        </div>
-
-        {project && (
-          <>
-            <div className="sf-proj-goal-row">
-              <h1 className="sf-proj-goal-text" title="项目总目标（点击右侧「目标文档」编辑）">
-                {goalText}
-              </h1>
-              <span
-                className="sf-mono"
-                style={{
-                  fontSize: 24,
-                  fontWeight: 700,
-                  color: "var(--sf-zone-accent)",
-                  flexShrink: 0,
-                  letterSpacing: "-0.02em",
-                }}
-              >
-                {overallPct === null ? "—" : `${overallPct}%`}
-              </span>
-            </div>
-
-            <ElectronicTrack4
-              done={overallProgress?.doneLeaves ?? 0}
-              active={overallProgress?.activeLeaves ?? 0}
-              blocked={overallProgress?.blockedLeaves ?? 0}
-              total={overallProgress?.totalLeaves ?? 0}
-              height={5}
-              label="项目整体进度"
-            />
-
-            <div className="sf-proj-telemetry">
-              <span><b>{activeStreams.length}</b>条分支线在跑</span>
-              <span><b>{detail?.sessions.length ?? 0}</b>个关联会话</span>
-              <span><b>{activePresenceCount}</b>BOT 在场</span>
-              <span style={(overallProgress?.blockedLeaves ?? 0) > 0 ? { color: "var(--sf-warn)" } : undefined}>
-                <b>{overallProgress?.blockedLeaves ?? 0}</b>项阻塞
-              </span>
-              <span style={attentionTotal > 0 ? { color: "var(--sf-danger)" } : undefined}>
-                <b>{attentionTotal}</b>项待你处理
-              </span>
-              <div style={{ marginLeft: "auto", width: 92 }}>
-                <div className="sf-signal-beam" data-active={activePresenceCount > 0 ? "true" : "false"} />
-              </div>
-            </div>
-          </>
-        )}
-      </section>
-
-      {/* ═══ Main Asymmetric Split: Left (Attention + Stream Lanes + KRs) | Right (Steering Console) ═══ */}
-      {project && detail && (
+    <div className="sf-page sf-project">
+      <style>{projectStyles}</style>
+      <Seascape zone="warroom" title={projectOptions.length ?
+        <SfSelect ariaLabel="切换项目" value={selectedKey} options={projectOptions} onChange={setSelectedKey}
+          placeholder="选择项目"/> : loading ? "正在读取项目…" : "项目跟进"}
+        subtitle={projectReady && <>
+          <StatusDot tone={STATUS_ZH[project.status]?.tone ?? "neutral"}/>
+          {STATUS_ZH[project.status]?.label ?? project.status}
+          <span className="sf-proj-divider" />{activeStreams.length} 条工作线活跃
+          <span className="sf-proj-divider" />{activePresenceCount} 个会话在场
+          <span className="sf-proj-divider" />{attentionTotal} 项待处理
+        </>}
+        actions={<>
+          {projectReady && <>
+            <button className="sf-btn sf-btn-sm sf-btn-primary" type="button" onClick={()=>openDrawer("goal")}><Glyph name="prefs" size={14}/>目标文档</button>
+            <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("roster")}><Glyph name="users" size={14}/>花名册 {memberships.filter(m=>m.status==="active").length}</button>
+            <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("settings")}><Glyph name="settings" size={14}/>项目设置</button>
+          </>}
+          <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("create")}><Glyph name="plus" size={14}/>新建项目</button>
+        </>} />
+      {!drawerOpen && feedback}
+      {!projectReady && !error && (loading || selectedKey ?
+        <div className="sf-logempty" role="status">正在同步项目与会话…</div> :
+        <div className="sf-glass sf-logempty"><Glyph name="projects" size={32}/><strong>还没有项目</strong>新建项目后，可归入已有会话，为 BOT 分配工作线并跟进任务。<button className="sf-btn sf-btn-primary" onClick={()=>openDrawer("create")}>新建项目</button></div>)}
+      {projectReady && (
         <div className="sf-proj-body">
-          {/* LEFT: Actionable Attention + Multi-Session Branch Streams + Key Results */}
-          <div className="sf-proj-left sf-pane-scroll">
+          <div className="sf-proj-left">
+            <section className="sf-glass sf-goal">
+              <div className="sf-gauge" aria-label={overallProgress?.label}>
+                <svg viewBox="0 0 100 100" fill="none" aria-hidden="true">
+                  <circle cx="50" cy="50" r="46" stroke="var(--sf-border-strong)" strokeWidth="4" strokeDasharray="1 4.78" />
+                  <circle cx="50" cy="50" r="38" stroke="var(--sf-border)" strokeWidth="7" />
+                  <circle cx="50" cy="50" r="38" stroke="var(--sf-zone-accent)" strokeWidth="7" pathLength="100"
+                    strokeDasharray={`${Math.min(100,overallPct ?? 0)} 100`} transform="rotate(-90 50 50)" />
+                </svg>
+                <strong>{overallPct === null ? "—" : <>{overallPct}<small>%</small></>}</strong>
+              </div>
+              <div className="sf-goaltext">
+                <div><strong>整体进度</strong><span className="sf-mono">{shortProjectCoord(project.projectId)}</span></div>
+                <button type="button" title={goalText} onClick={()=>openDrawer("goal")}>{goalText}<Glyph name="go" size={13}/></button>
+                <div className="sf-counts">
+                  <span>完成 <b>{overallProgress?.doneLeaves ?? 0} / {overallProgress?.totalLeaves ?? 0}</b></span>
+                  <span>进行中 <b>{overallProgress?.activeLeaves ?? 0}</b></span>
+                  <span>阻塞 <b>{overallProgress?.blockedLeaves ?? 0}</b></span>
+                </div>
+                <ElectronicTrack4 done={overallProgress?.doneLeaves ?? 0} active={overallProgress?.activeLeaves ?? 0}
+                  blocked={overallProgress?.blockedLeaves ?? 0} total={overallProgress?.totalLeaves ?? 0} height={4} label="项目整体进度" />
+              </div>
+            </section>
             {/* 1. Attention Required (Compact 1-line kinetic rows by default so Branch Streams stay above the fold) */}
             {attentionTotal > 0 && (
               <section className="sf-glass" style={{ overflow: "hidden" }}>
                 <div className="sf-tech-head">
                   <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
                     <StatusDot tone="danger" />
-                    <span className="sf-tech-code">// 01</span>
-                    <strong style={{ fontSize: 16, fontWeight: 700 }}>需要你处理</strong>
+
+                    <strong style={{ fontSize: 13, fontWeight: 700 }}>需要你处理</strong>
                     <CoordTag tone="accent">{`${attentionTotal} 项`}</CoordTag>
                   </div>
-                  {expandedAttentionId && (
-                    <button
-                      type="button"
-                      className="sf-btn sf-btn-ghost sf-btn-sm"
-                      onClick={() => setExpandedAttentionId(null)}
-                    >
-                      全部收起
-                    </button>
-                  )}
+                  <button type="button" className="sf-btn sf-btn-sm" aria-expanded={attentionOpen} onClick={()=>setAttentionOpen(v=>!v)}>{attentionOpen?"全部收起":"展开"}</button>
                 </div>
 
-                <div style={{ padding: "8px 11px", display: "flex", flexDirection: "column", gap: 5 }}>
+                <div hidden={!attentionOpen}><div style={{ padding: "8px 11px", display: "flex", flexDirection: "column", gap: 5 }}>
                   {pendingGoalProposals.map((gp) => {
                     const key = `gp:${gp.proposalId}`;
                     const open = expandedAttentionId === key;
@@ -475,7 +403,7 @@ export function ProjectsPage(props: {
                         <div className="sf-alert-strip" data-tone="warn" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                             <Badge tone="warn">总目标草案</Badge>
-                            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
                               {gp.title}
                             </span>
                           </div>
@@ -513,7 +441,7 @@ export function ProjectsPage(props: {
                         <div className="sf-alert-strip" data-tone="danger" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                           <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                             <Badge tone="danger">必答</Badge>
-                            <span style={{ fontSize: 16, fontWeight: 600, color: "var(--sf-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
                               {headline}
                             </span>
                           </div>
@@ -548,7 +476,7 @@ export function ProjectsPage(props: {
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                         <Badge tone="danger">写面冲突</Badge>
-                        <span style={{ fontSize: 16, fontWeight: 500, color: "var(--sf-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        <span style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
                           {ov.reason}
                         </span>
                       </div>
@@ -565,177 +493,41 @@ export function ProjectsPage(props: {
                     >
                       <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                         <Badge tone="warn">巡检告警</Badge>
-                        <span style={{ fontSize: 16, fontWeight: 500, color: "var(--sf-ink)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        <span style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
                           {`${pa.name}：${pa.alert}`}
                         </span>
                       </div>
                       {pa.leaderBotName && <CoordTag>{pa.leaderBotName}</CoordTag>}
                     </div>
                   ))}
-                </div>
+                </div></div>
               </section>
             )}
 
-            {/* 2. Branch Streams (ABOVE Key Results, multi-session timeline tree rollups) */}
-            <section className="sf-glass" style={{ overflow: "hidden" }}>
-              <div className="sf-tech-head">
-                <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-                  <span className="sf-tech-code">// 02</span>
-                  <strong style={{ fontSize: 16, fontWeight: 700 }}>分支工作线</strong>
-                  <CoordTag>{`${activeStreams.length} 活跃 / ${detail.streams.length} 总计`}</CoordTag>
-                </div>
-                <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("streams")}>
-                  + 管理工作线
-                </button>
+            <section className="sf-glass sf-log">
+              <div className="sf-tabs" role="group" aria-label="项目跟进视图">
+                {tabs.map(([id,label,count,icon])=><button key={id} type="button" className="sf-tab"
+                  aria-pressed={view===id} data-current={view===id} onClick={()=>setView(id)}>
+                  <Glyph name={icon}/>{label}<small>{count}</small>
+                </button>)}
+                {view === "streams" && <div className="sf-stream-actions">
+                  <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" onClick={() => openDrawer("sessions")}
+                    title="管理本项目会话，认领尚未归属项目的会话">
+                    会话归属{unassigned.length > 0 && ` · ${unassigned.length} 待领`}
+                  </button>
+                  <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("streams")}>
+                    <Glyph name={detail.streams.length ? "settings" : "plus"} size={14}/>
+                    {detail.streams.length ? "管理工作线" : "新建工作线"}
+                  </button>
+                </div>}
               </div>
-
-              {detail.streams.length === 0 ? (
-                <div style={{ padding: "18px 14px", fontSize: 16, color: "var(--sf-ink-3)" }}>
-                  尚未划分分支工作线。
-                </div>
-              ) : (
-                <div>
-                  {detail.streams.map((s: StreamDto) => {
-                    const streamSessions = detail.sessions.filter((x) => x.streamId === s.streamId);
-                    const isExpanded = expandedStreamId === s.streamId;
-                    const pct = s.progress.fraction !== null ? Math.round(s.progress.fraction * 100) : null;
-                    return (
-                      <div key={s.streamId} className="sf-lane-row" data-archived={s.status === "archived" ? "true" : undefined}>
-                        <div className="sf-lane-head">
-                          <button
-                            type="button"
-                            className="sf-btn sf-btn-ghost sf-btn-sm"
-                            style={{ padding: "1px 5px", minWidth: 20 }}
-                            onClick={() => setExpandedStreamId((cur) => (cur === s.streamId ? null : s.streamId))}
-                            title="展开查看该工作线下各会话的时间线任务树摘要"
-                          >
-                            {isExpanded ? "▾" : "▸"}
-                          </button>
-                          <span className="sf-lane-title" style={{ flex: 1 }}>{s.name}</span>
-                          {s.leaderBotName && <CoordTag>{s.leaderBotName}</CoordTag>}
-                          {s.progressWeight !== null && <CoordTag>{`W${s.progressWeight}`}</CoordTag>}
-                          <span
-                            className="sf-mono"
-                            style={{
-                              fontSize: 16,
-                              fontWeight: 700,
-                              color: s.progress.blockedLeaves > 0 ? "var(--sf-warn)" : "var(--sf-ink)",
-                              minWidth: 38,
-                              textAlign: "right",
-                            }}
-                          >
-                            {pct === null ? "—" : `${pct}%`}
-                          </span>
-                        </div>
-
-                        <ElectronicTrack4
-                          done={s.progress.doneLeaves}
-                          active={s.progress.activeLeaves}
-                          blocked={s.progress.blockedLeaves}
-                          total={s.progress.totalLeaves}
-                          height={5}
-                          label={`${s.name} 进度`}
-                        />
-
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                          <div className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)", display: "flex", gap: 10 }}>
-                            <span>完成 {s.progress.doneLeaves}/{s.progress.totalLeaves}</span>
-                            <span>进行中 {s.progress.activeLeaves}</span>
-                            {s.progress.blockedLeaves > 0 && (
-                              <span style={{ color: "var(--sf-warn)", fontWeight: 600 }}>阻塞 {s.progress.blockedLeaves}</span>
-                            )}
-                          </div>
-
-                          <div className="sf-lane-sessions">
-                            {streamSessions.map((sess) => (
-                              <button
-                                key={sess.sessionUid}
-                                type="button"
-                                className="sf-session-chip"
-                                onClick={() =>
-                                  props.openSession
-                                    ? props.openSession(sess.sessionId)
-                                    : setExpandedStreamId(s.streamId)
-                                }
-                                title={`${sess.title || sess.sessionId}（${sess.status}）`}
-                              >
-                                <StatusDot
-                                  tone={sess.status === "active" ? "accent" : sess.status === "idle" ? "warn" : "neutral"}
-                                />
-                                <span>{sess.botName}</span>
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        {/* Expanded Multi-Session Code-Terminal Timeline Tree */}
-                        {isExpanded && (
-                          <div className="sf-code-tree" style={{ marginTop: 4 }}>
-                            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", color: "var(--sf-ink-3)", fontSize: 16 }}>
-                              <span>{`stream::${s.key}  // ${streamSessions.length} active-linked session(s)`}</span>
-                              <button
-                                type="button"
-                                className="sf-btn sf-btn-ghost sf-btn-sm"
-                                style={{ padding: "0 6px", fontSize: 16 }}
-                                onClick={() => openDrawer("sessions")}
-                              >
-                                管理归属
-                              </button>
-                            </div>
-                            {streamSessions.length === 0 ? (
-                              <div style={{ color: "var(--sf-ink-3)" }}>
-                                {"└── (empty) 暂未归入会话，点击「管理归属」认领"}
-                              </div>
-                            ) : (
-                              streamSessions.map((sess, sIdx) => {
-                                const tl = sess.timelineSummary;
-                                const isLastSess = sIdx === streamSessions.length - 1;
-                                const branch = isLastSess ? "└──" : "├──";
-                                const pipe = isLastSess ? "    " : "│   ";
-                                const rows: Array<{ readonly tag: string; readonly color: string; readonly text: string }> = tl
-                                  ? [
-                                      ...tl.parts.blocked.titles.map((t) => ({ tag: "BLK", color: "var(--sf-warn)", text: t })),
-                                      ...tl.parts.active.titles.map((t) => ({ tag: "RUN", color: "var(--sf-zone-accent)", text: t })),
-                                      ...tl.parts.done.titles.slice(0, 3).map((t) => ({ tag: "OK ", color: "var(--sf-ok)", text: t })),
-                                      ...tl.parts.pending.titles.slice(0, 2).map((t) => ({ tag: "QUE", color: "var(--sf-ink-3)", text: t })),
-                                    ]
-                                  : [];
-                                return (
-                                  <div key={sess.sessionUid} style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                                      <span style={{ color: "var(--sf-ink)", fontWeight: 600 }}>
-                                        <span style={{ color: "var(--sf-ink-3)" }}>{`${branch} `}</span>
-                                        {`${sess.title || sess.sessionId} `}
-                                        <span style={{ color: "var(--sf-zone-accent)", fontWeight: 500 }}>{`@${sess.botName}`}</span>
-                                      </span>
-                                      <span style={{ color: "var(--sf-zone-accent)", fontWeight: 700, flexShrink: 0 }}>
-                                        {tl ? `${Math.round(tl.progress * 100)}% [${tl.parts.done.leaves}/${tl.totalLeaves}]` : "[NO_TREE]"}
-                                      </span>
-                                    </div>
-                                    {rows.map((r, rIdx) => (
-                                      <div key={`${sess.sessionUid}-${rIdx}`} style={{ whiteSpace: "pre-wrap", wordBreak: "break-word" }}>
-                                        <span style={{ color: "var(--sf-ink-3)" }}>
-                                          {`${pipe}${rIdx === rows.length - 1 ? "└──" : "├──"} `}
-                                        </span>
-                                        <span style={{ color: r.color, fontWeight: 700 }}>{`[${r.tag}]`}</span>
-                                        <span style={{ color: "var(--sf-ink-2)" }}>{` ${r.text}`}</span>
-                                      </div>
-                                    ))}
-                                  </div>
-                                );
-                              })
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
+              <section hidden={view !== "streams"} aria-label="工作线与会话">
+                <SessionLog key={project.key} detail={detail} bots={bots} manage={() => openDrawer("sessions")}
+                  openSession={props.openSession} />
+              </section>
 
             {/* 3. Key Results (BELOW Streams, concise scannable list with modal edit) */}
-            <section className="sf-glass" style={{ overflow: "hidden" }}>
+            <section hidden={view!=="results"}>
               <div className="sf-tech-head" style={{ borderBottom: krExpanded ? "1px solid var(--sf-hairline)" : "none" }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
                   <button
@@ -746,21 +538,21 @@ export function ProjectsPage(props: {
                   >
                     {krExpanded ? "▾" : "▸"}
                   </button>
-                  <span className="sf-tech-code">// 03</span>
-                  <strong style={{ fontSize: 16, fontWeight: 700 }}>关键成果</strong>
+
+                  <strong style={{ fontSize: 13, fontWeight: 700 }}>关键成果</strong>
                   <CoordTag>
                     {`${detail.keyResults.filter((k) => k.status === "achieved").length}/${detail.keyResults.length}`}
                   </CoordTag>
                 </div>
                 <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("krs")}>
-                  管理 KR
+                  管理关键成果
                 </button>
               </div>
 
               {krExpanded && (
                 <div style={{ padding: "4px 13px 8px" }}>
                   {detail.keyResults.length === 0 ? (
-                    <div style={{ padding: "10px 0", fontSize: 16, color: "var(--sf-ink-3)" }}>暂无关键成果。</div>
+                    <div style={{ padding: "10px 0", fontSize: 13, color: "var(--sf-ink-3)" }}>用可衡量的成果记录目标达成情况。点击「管理关键成果」添加第一项。</div>
                   ) : (
                     detail.keyResults.map((kr) => {
                       const meta = KR_TONE[kr.status] ?? { label: kr.status, tone: "neutral" as const };
@@ -777,15 +569,15 @@ export function ProjectsPage(props: {
                           }}
                         >
                           <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: 16, fontWeight: 500, color: "var(--sf-ink)" }}>{kr.title}</div>
-                            <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+                            <div style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink)" }}>{kr.title}</div>
+                            <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
                               {kr.streamName ? `${kr.streamName} · ` : ""}
                               {kr.ownerBotName ?? "未指派"}
                             </div>
                           </div>
                           <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
                             <Badge tone={meta.tone}>{meta.label}</Badge>
-                            <span className="sf-mono" style={{ fontSize: 16, fontWeight: 600, minWidth: 32, textAlign: "right" }}>
+                            <span className="sf-mono" style={{ fontSize: 13, fontWeight: 600, minWidth: 32, textAlign: "right" }}>
                               {kr.progressPct}%
                             </span>
                           </div>
@@ -796,17 +588,22 @@ export function ProjectsPage(props: {
                 </div>
               )}
             </section>
+            </section>
           </div>
 
           {/* RIGHT: Live Steering Console (Full-Height Liquid Glass Command Deck) */}
           <div className="sf-proj-right">
             <SteeringConsole
+              key={project.key}
               projectKey={project.key}
               projectId={project.projectId}
               rooms={detail.rooms}
               selectedRoomId={selectedRoomId}
-              onSelectRoom={setSelectedRoomId}
+              onSelectRoom={(roomId) => {
+                if (selectedKey === selectedProjectRef.current && selectRoom(roomId)) void loadRoomMessages(roomId);
+              }}
               steeringRoomId={detail.steeringRoom?.roomId ?? null}
+              bots={bots}
               memberships={memberships}
               streams={detail.streams}
               messages={messages}
@@ -824,6 +621,8 @@ export function ProjectsPage(props: {
 
       {/* Unified Right-Docked Liquid Glass Management Drawer */}
       <ProjectManageDrawer
+        key={selectedKey}
+        feedback={feedback}
         open={drawerOpen}
         tab={drawerTab}
         onTabChange={setDrawerTab}

@@ -1,3 +1,4 @@
+import { BusyLabel } from "../../../components/BusyLabel.tsx";
 /**
  * Storage Card 2: 4-Tier Storage Tiering, Hot Watermark & L2 Cold Volumes
  * (`src/client/pages/settings/corpus-storage/StorageTieringCard.tsx`).
@@ -89,8 +90,8 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
     <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <div>
-          <strong style={{ fontSize: 18 }}>四层存储分层与容量水位</strong>
-          <div style={{ fontSize: 16, color: "var(--sf-ink-3)", marginTop: 2 }}>
+          <strong style={{ fontSize: 15 }}>四层存储分层与容量水位</strong>
+          <div style={{ fontSize: 13, color: "var(--sf-ink-3)", marginTop: 2 }}>
             L1 活跃热库承载近期高频全文检索；超期工具摘要自动折叠统计；超出时间窗或水位后封存为 L2 只读冷分卷。
           </div>
         </div>
@@ -101,7 +102,7 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
             disabled={busyKey === "tiering:fold_tools"}
             onClick={() => void runTieringAction("fold_tools")}
           >
-            {busyKey === "tiering:fold_tools" ? "折叠中…" : "立即折叠超期工具摘要"}
+            <BusyLabel busy={busyKey === "tiering:fold_tools"} pending="折叠中…">立即折叠超期工具摘要</BusyLabel>
           </button>
           <button
             type="button"
@@ -109,14 +110,14 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
             disabled={busyKey === "tiering:roll_volume"}
             onClick={() => void runTieringAction("roll_volume")}
           >
-            {busyKey === "tiering:roll_volume" ? "封卷中…" : "立即归档冷分卷"}
+            <BusyLabel busy={busyKey === "tiering:roll_volume"} pending="封卷中…">立即归档冷分卷</BusyLabel>
           </button>
         </div>
       </div>
 
       {corpusInfo && (
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 16 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 13 }}>
             <span className="sf-num">
               <strong>L1 热库体积：</strong>
               {formatBytes(corpusInfo.hotDbBytes)} / {formatBytes(corpusInfo.hotMaxBytes)}（
@@ -145,7 +146,7 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
       )}
 
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
-        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 16, color: "var(--sf-ink-2)" }}>
+        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13, color: "var(--sf-ink-2)" }}>
           热库保留天数（默认 180）
           <input
             className="sf-input sf-num"
@@ -157,7 +158,7 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
             onChange={(e) => setHotRetentionDaysInput(e.target.value)}
           />
         </label>
-        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 16, color: "var(--sf-ink-2)" }}>
+        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13, color: "var(--sf-ink-2)" }}>
           热库容量上限 MB（默认 1536）
           <input
             className="sf-input sf-num"
@@ -168,7 +169,7 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
             onChange={(e) => setHotMaxMbInput(e.target.value)}
           />
         </label>
-        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 16, color: "var(--sf-ink-2)" }}>
+        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13, color: "var(--sf-ink-2)" }}>
           工具摘要保留天数（默认 90）
           <input
             className="sf-input sf-num"
@@ -180,7 +181,7 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
             onChange={(e) => setToolRetentionDaysInput(e.target.value)}
           />
         </label>
-        <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 16, color: "var(--sf-ink-2)", paddingBottom: 7, cursor: "pointer" }}>
+        <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, color: "var(--sf-ink-2)", paddingBottom: 7, cursor: "pointer" }}>
           <input
             type="checkbox"
             checked={includeReasoningInput}
@@ -194,13 +195,13 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
           disabled={busyKey === "tiering:save"}
           onClick={() => void saveTieringConfig()}
         >
-          {busyKey === "tiering:save" ? "保存中…" : "保存分层策略"}
+          <BusyLabel busy={busyKey === "tiering:save"} pending="保存中…">保存分层策略</BusyLabel>
         </button>
       </div>
 
       <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-          <strong style={{ fontSize: 16 }}>
+          <strong style={{ fontSize: 13 }}>
             L2 只读冷分卷清单（{corpusInfo?.coldVolumes.length ?? 0} 卷）
           </strong>
           {(corpusInfo?.missingVolumesCount ?? 0) > 0 && (
@@ -208,7 +209,7 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
           )}
         </div>
         {!corpusInfo || corpusInfo.coldVolumes.length === 0 ? (
-          <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+          <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
             当前尚无已封存的 L2 只读冷分卷（所有历史对话均在 L1 热库中高速可用）。
           </div>
         ) : (
@@ -228,16 +229,16 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
                     alignItems: "center",
                     gap: 10,
                     flexWrap: "wrap",
-                    fontSize: 16,
+                    fontSize: 13,
                   }}
                 >
                   <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0, flex: 1 }}>
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                       <strong>{vol.label || vol.fileName}</strong>
                       <Badge tone={st.tone}>{st.label}</Badge>
-                      <span className="sf-mono" style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>{vol.fileName}</span>
+                      <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>{vol.fileName}</span>
                     </div>
-                    <div style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+                    <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
                       时间窗：{formatIso(vol.minOccurredAt, "date")} ~ {formatIso(vol.maxOccurredAt, "date")}
                       {" · "}封卷于 {formatIso(vol.sealedAt, "minute")}
                     </div>
