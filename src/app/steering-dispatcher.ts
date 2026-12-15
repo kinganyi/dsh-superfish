@@ -1019,6 +1019,66 @@ export class SteeringDispatcher {
     }
   }
 
+  /**
+   * DSH splits accepted input into two delivery modes: `steer` injects into the next
+   * step of a RUNNING turn (no queue strip, no extra turn), while `queue` appends a
+   * later turn and is what an IDLE session needs to start working. The official DSH
+   * client chooses `current.running ? "steer" : "queue"`; mirror that here so live
+   * SuperFish messages do not pile up in the shell's message queue while the target
+   * session is already working.
+   */
+  private async isHostSessionRunning(hostSessionId: string): Promise<boolean> {
+    const cleanId = typeof hostSessionId === "string" ? hostSessionId.trim() : "";
+    if (!cleanId) return false;
+    const controller = this.getSessionController();
+    if (!controller) return false;
+    const probeTimeoutMs = Math.min(this.promptTimeoutMs, 3_000);
+
+    if (typeof controller.resolveAgent === "function") {
+      const timed = this.createTimedController(probeTimeoutMs);
+      try {
+        const resolved = await this.runWithoutInitiator(async () => {
+          return await controller.resolveAgent!(cleanId, timed.controller.signal);
+        });
+        const rec = resolved && typeof resolved === "object" ? (resolved as Record<string, unknown>) : null;
+        const agent = rec && rec.agent && typeof rec.agent === "object" ? (rec.agent as Record<string, unknown>) : null;
+        const status = agent?.status ?? rec?.status;
+        if (typeof status === "string") return status === "running";
+        if (rec && typeof rec.running === "boolean") return rec.running;
+      } catch {
+        /* fall through to list */
+      } finally {
+        timed.cleanup();
+      }
+    }
+
+    if (typeof controller.list === "function") {
+      const timed = this.createTimedController(probeTimeoutMs);
+      try {
+        const rawList = await this.runWithoutInitiator(async () => {
+          return await controller.list!({}, timed.controller.signal);
+        });
+        const items: readonly Record<string, unknown>[] = Array.isArray(rawList)
+          ? (rawList as readonly Record<string, unknown>[])
+          : rawList && typeof rawList === "object" && Array.isArray((rawList as { readonly items?: unknown }).items)
+            ? ((rawList as { readonly items: readonly Record<string, unknown>[] }).items)
+            : [];
+        for (const item of items) {
+          if (!item || typeof item !== "object") continue;
+          if (!hostRecordMatchesSessionId(item, cleanId)) continue;
+          const status = item.status ?? (item.agent && typeof item.agent === "object" ? (item.agent as Record<string, unknown>).status : undefined);
+          if (item.running === true || status === "running") return true;
+          if (item.running === false || status === "idle") return false;
+        }
+      } catch {
+        /* fall through: unknown state is treated as idle so queue can start a turn */
+      } finally {
+        timed.cleanup();
+      }
+    }
+    return false;
+  }
+
   async spawnRoleSession(params: SpawnRoleSessionParams): Promise<SpawnRoleSessionResult> {
     if (this.disposed) {
       return { ok: false, code: "DISPATCHER_DISPOSED", message: "调度器已释放，无法创建会话" };
@@ -1456,10 +1516,11 @@ export class SteeringDispatcher {
         }
       }
 
+      const deliveryMode: "queue" | "steer" = (await this.isHostSessionRunning(hostSessionId)) ? "steer" : "queue";
       const delivered = await this.promptSession({
         hostSessionId,
         text: promptText,
-        mode: "queue",
+        mode: deliveryMode,
       });
       receipts.push({
         membershipId: target.membershipId,
@@ -1581,10 +1642,11 @@ export class SteeringDispatcher {
       }
     }
 
+    const deliveryMode: "queue" | "steer" = (await this.isHostSessionRunning(hostSessionId)) ? "steer" : "queue";
     const delivered = await this.promptSession({
       hostSessionId,
       text: promptText,
-      mode: "queue",
+      mode: deliveryMode,
     });
     return {
       ok: delivered.ok,

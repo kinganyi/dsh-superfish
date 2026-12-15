@@ -177,6 +177,7 @@ function createMockHost(opts = {}) {
     onBeforeCreate: opts.onBeforeCreate ?? null,
     failCreateMessage: null,
     failPromptMessage: null,
+    runningSessionIds: new Set(opts.runningSessionIds ?? []),
     sessionControllerEnabled: opts.sessionControllerEnabled !== false,
     agentPresetsEnabled: opts.agentPresetsEnabled !== false,
   };
@@ -186,7 +187,7 @@ function createMockHost(opts = {}) {
 
   const sessionController = {
     async list() {
-      return { items: [] };
+      return { items: [...state.runningSessionIds].map((id) => ({ id, sessionId: id, running: true })) };
     },
     async create(request, signal) {
       const record = {
@@ -1122,6 +1123,31 @@ await test("T4. Bounded routing (MAX_STEERING_HOPS=2), anti-spoof hop monotonic,
     assert.equal(recOnly.statusCode, 201);
     assert.equal(recOnly.json.data.message.deliveryStatus, "recorded");
     assert.equal(host.promptCalls.length, 3, "record_only / mentions:['none'] MUST trigger zero wakes");
+
+    // Step 6: A message to a RUNNING target must be steered into its current turn (mode="steer"),
+    // never appended to the DSH message queue strip; idle targets keep mode="queue" (asserted in Step 1).
+    host.state.runningSessionIds.add(fx.leaderASess.sessionId);
+    const runningPost = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/post`,
+      {
+        body: "运行中投递测试：请把这条作为当前回合的 steer 输入。",
+        mentions: [`stream:${fx.streamA.streamId}`],
+        kind: "status",
+      },
+      OWNER_PEER,
+    );
+    assert.equal(runningPost.statusCode, 201);
+    await new Promise((r) => setTimeout(r, 30));
+    const runningPrompt = host.promptCalls[host.promptCalls.length - 1];
+    assert.equal(runningPrompt.request.sessionId, fx.leaderASess.sessionId, "running-target test must deliver to Leader A");
+    assert.equal(
+      runningPrompt.request.mode,
+      "steer",
+      "a message to a RUNNING session must use steer (current context), not queue (later-turn inbox)",
+    );
+    host.state.runningSessionIds.delete(fx.leaderASess.sessionId);
   } finally {
     handle.dispose();
     safeRm(dir);
