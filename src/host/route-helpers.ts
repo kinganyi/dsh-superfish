@@ -72,6 +72,7 @@ export type JsonBodyResult =
   | { readonly ok: false; readonly status: number; readonly code: string; readonly message: string };
 
 export interface PanelRouteDeps {
+  readonly home?: import("../app/home-service.ts").HomeService;
   readonly prefix: string;
   readonly engine: EngineForPanel;
   readonly ctx: HostContextLike;

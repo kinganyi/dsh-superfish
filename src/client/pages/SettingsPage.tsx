@@ -1,3 +1,4 @@
+import { savePreferences, THEME_ORDER, THEME_LABEL } from "../preferences.ts";
 import { BusyLabel } from "../components/BusyLabel.tsx";
 import { Feedback, useFeedback } from "../components/Feedback.tsx";
 import { Glyph } from "../components/Icons.tsx";
@@ -6,7 +7,6 @@ import { settingsStyles } from "./settings/styles.ts";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   fetchSuperfish,
-  jsonRequestInit,
   type DoctorDto,
   type HealthDto,
   type LlmModelsCatalogDto,
@@ -25,7 +25,7 @@ import { PoliciesSection } from "./settings/PoliciesSection.tsx";
 import { PrefsSection } from "./settings/PrefsSection.tsx";
 import { StorageCorpusSection } from "./settings/StorageCorpusSection.tsx";
 
-export type SettingsGroupId = "models" | "executors" | "storage" | "prefs" | "security" | "health" | "about";
+export type SettingsGroupId = import("../cache.ts").SettingsGroupMemory;
 
 interface SettingsModuleMeta {
   readonly id: SettingsGroupId;
@@ -82,13 +82,6 @@ const MODULES: readonly SettingsModuleMeta[] = [
 
 const SETTINGS_OVERVIEW_PATH = "/settings/overview";
 const LLM_MODELS_PATH = "/llm/models";
-
-const THEME_ORDER: readonly ThemeMode[] = ["auto", "light", "dark"];
-const THEME_LABEL: Readonly<Record<ThemeMode, string>> = {
-  auto: "跟随宿主",
-  light: "浅色",
-  dark: "深色",
-};
 
 function dbTone(present: boolean | undefined): Tone {
   return present === undefined ? "neutral" : present ? "ok" : "danger";
@@ -181,10 +174,7 @@ export function SettingsPage(props: {
     if (mode === themeMode) return;
     setThemeSaving(mode);
     setError(null);
-    const res = await fetchSuperfish<{ readonly saved?: boolean }>(
-      "/settings/prefs",
-      jsonRequestInit({ themeMode: mode, actor: "owner" }),
-    );
+    const res = await savePreferences({ themeMode: mode });
     setThemeSaving(null);
     if (!res.ok) {
       setError({ code: res.code, message: res.message });

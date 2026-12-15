@@ -13,157 +13,44 @@ const steps = [
   { name: "host-upgrade-check (DSH 0.3.0)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "host-upgrade-check.mjs")] },
   { name: "host-upgrade-check --self-test", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "host-upgrade-check.mjs"), "--self-test"] },
   { name: "build + build-artifact-check", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "build.mjs")] },
-  { name: "verify-m0 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-m0.mjs")] },
-  { name: "verify-m1 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-m1.mjs")] },
-  { name: "verify-m2 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-m2.mjs")] },
-  { name: "verify-m3 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-m3.mjs")] },
-  { name: "verify-m4 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-m4.mjs")] },
-  { name: "verify-m5 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-m5.mjs")] },
-  { name: "verify-m6 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-m6.mjs")] },
-  { name: "verify-v23-hardening (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v23-hardening.mjs")] },
-  { name: "verify-bot-shared-memory (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-bot-shared-memory.mjs")] },
-  { name: "verify-v24-steering (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v24-steering.mjs")] },
-  { name: "verify-hive-retire (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-hive-retire.mjs")] },
-  { name: "verify-corpus-v3 (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-corpus-v3.mjs")] },
-  { name: "verify-phase-c-cognition (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-phase-c-cognition.mjs")] },
-  { name: "verify-v26-perf (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v26-perf.mjs")] },
-  { name: "verify-v27-scorecard (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v27-scorecard.mjs")] },
-  { name: "verify-v27-graph-memory (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v27-graph-memory.mjs")] },
-  { name: "verify-v29-admission-ai (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v29-admission-ai.mjs")] },
-  { name: "verify-function-admission (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-function-admission.mjs")] },
-  { name: "verify-v29-loop-closure (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v29-loop-closure.mjs")] },
-  { name: "verify-v29-memory-closure (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v29-memory-closure.mjs")] },
-  { name: "verify-v28-session-hygiene (system node)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "verify-v28-session-hygiene.mjs")] },
 ];
 
+const suites = [
+  "verify-m0",
+  "verify-m1",
+  "verify-m2",
+  "verify-m3",
+  "verify-m4",
+  "verify-m5",
+  "verify-m6",
+  "verify-v23-hardening",
+  "verify-bot-shared-memory",
+  "verify-v24-steering",
+  "verify-hive-retire",
+  "verify-corpus-v3",
+  "verify-phase-c-cognition",
+  "verify-v26-perf",
+  "verify-v27-scorecard",
+  "verify-v27-graph-memory",
+  "verify-v29-admission-ai",
+  "verify-function-admission",
+  "verify-v29-loop-closure",
+  "verify-v29-memory-closure",
+  "verify-v28-session-hygiene",
+  "verify-companion-store",
+  "verify-companion-inquiry",
+];
 const electronExe = resolveDshElectronNode();
+const runtimes = [{ label: "system node", cmd: process.execPath, env: process.env }];
 if (electronExe) {
-  steps.push({
-    name: "verify-m0 (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-m0.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-m1 (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-m1.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-m2 (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-m2.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-m3 (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-m3.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-m4 (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-m4.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-m5 (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-m5.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-m6 (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-m6.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-v23-hardening (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-v23-hardening.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-bot-shared-memory (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-bot-shared-memory.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-v24-steering (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-v24-steering.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-hive-retire (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-hive-retire.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-corpus-v3 (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-corpus-v3.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-phase-c-cognition (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-phase-c-cognition.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-v26-perf (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-v26-perf.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-v27-scorecard (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-v27-scorecard.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-v27-graph-memory (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-v27-graph-memory.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-v29-admission-ai (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-v29-admission-ai.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-function-admission (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-function-admission.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-v29-loop-closure (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-v29-loop-closure.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-v29-memory-closure (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-v29-memory-closure.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
-  steps.push({
-    name: "verify-v28-session-hygiene (DSH Electron Node v24.22.3)",
-    cmd: electronExe,
-    args: [join(PLUGIN_DIR, "scripts", "verify-v28-session-hygiene.mjs")],
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-  });
+  runtimes.push({ label: "DSH Electron Node", cmd: electronExe, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
+} else {
+  console.warn("DSH Electron unavailable. Only running system Node. Set DSH_ELECTRON to enable both runtimes.");
+}
+for (const { label, cmd, env } of runtimes) {
+  for (const suite of suites) {
+    steps.push({ name: suite + " (" + label + ")", cmd, args: [join(PLUGIN_DIR, "scripts", suite + ".mjs")], env });
+  }
 }
 
 for (const step of steps) {

@@ -1,3 +1,9 @@
+import { newRequestId } from "../../utils/requestId.ts";
+import {
+  ROOM_MESSAGE_ATTACHMENT_MAX_COUNT as ATTACHMENT_MAX_COUNT,
+  ROOM_MESSAGE_ATTACHMENT_MAX_DATA_URL_LENGTH as ATTACHMENT_MAX_DATA_URL_LENGTH,
+  ROOM_MESSAGE_ATTACHMENT_MIMES as ATTACHMENT_MIMES,
+} from "../../../domain/room-attachments.ts";
 import { BusyLabel } from "../../components/BusyLabel.tsx";
 import { Feedback } from "../../components/Feedback.tsx";
 import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -14,20 +20,6 @@ const MSG_KIND_OPTIONS: readonly SfSelectOption<"broadcast" | "decision" | "hand
   { value: "handoff", label: MSG_KIND_LABEL.handoff!.label },
   { value: "status", label: MSG_KIND_LABEL.status!.label },
 ];
-
-// —— 图片附件约束（与后端 host/room-attachment-validation.ts 保持一致）——
-const ATTACHMENT_MAX_COUNT = 4;
-const ATTACHMENT_MAX_DATA_URL_LENGTH = 2_000_000;
-const ATTACHMENT_MIMES: readonly string[] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
-
-function newAttachmentId(): string {
-  try {
-    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
-  } catch {
-    /* fall through to timestamp id */
-  }
-  return `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-}
 
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -157,7 +149,7 @@ export function ChatComposer(props: {
         continue;
       }
       incoming.push({ file, attachment: {
-        id: newAttachmentId(), mime, name: file.name || "粘贴的图片", size: file.size, dataUrl: "",
+        id: newRequestId("att"), mime, name: file.name || "粘贴的图片", size: file.size, dataUrl: "",
       } });
     }
     update(current => ({

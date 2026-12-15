@@ -17,7 +17,8 @@ import {
   localizeLegacyStoryCardScope,
   runBackgroundPreflight,
   type AnalysisBatchPhase,
-  type AnalysisBatchProgressPatch,
+  type AiTaskRowView,
+  type AnalysisProposalInput,
   type AnalysisBatchView,
   type AnalysisGroupKind,
   type AnalysisOverviewView,
@@ -40,6 +41,7 @@ import {
   type GatesResult,
 } from "../domain/admission-gates.ts";
 import { DETERMINISTIC_REPLAY_METHOD, matchCaseContract } from "../domain/function-admission.ts";
+import type { AnalysisBatchReport, AnalysisProgressWrite } from "../domain/storage-port.ts";
 import { contentHash } from "../domain/hashing.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
@@ -66,21 +68,8 @@ export class AnalysisBatchConflictError extends Error {
   }
 }
 
-export interface AnalysisProposalInput {
-  readonly scopeId: string;
-  readonly kind: "rule" | "lesson" | "procedure" | "preference";
-  readonly title: string;
-  readonly body: string;
-  readonly tags?: readonly string[];
-  readonly sourceRefs?: readonly unknown[];
-  readonly supersedesEntryId?: string | null;
-}
-
-export type M4AnalysisBatchProgressPatch = Omit<AnalysisBatchProgressPatch, "proposals"> & {
-  readonly proposals?: readonly AnalysisProposalInput[];
-  readonly managedBy?: "analysis_runner" | "external_bot";
-  readonly distilledSegmentIds?: readonly number[];
-};
+// Type-only compatibility exports. The domain owns the wire and persistence contracts.
+export type { AiTaskRowView, AnalysisProposalInput, AnalysisProgressWrite as M4AnalysisBatchProgressPatch };
 
 function mergeUniqueSourceRefs(primary: readonly unknown[], extra: readonly unknown[]): unknown[] {
   const out: unknown[] = [];
@@ -98,22 +87,6 @@ function mergeUniqueSourceRefs(primary: readonly unknown[], extra: readonly unkn
     out.push(item);
   }
   return out;
-}
-
-export interface AiTaskRowView {
-  readonly taskId: string;
-  readonly kind: string;
-  readonly scope: string;
-  readonly payload: Record<string, unknown>;
-  readonly status: "queued" | "running" | "parked" | "done" | "failed" | "expired";
-  readonly estimateUnits: number;
-  readonly actualUnits: number | null;
-  readonly deciderId: string | null;
-  readonly targetRef: string | null;
-  readonly parkReason: string | null;
-  readonly result: Record<string, unknown>;
-  readonly createdAt: string;
-  readonly updatedAt: string;
 }
 
 interface ProposalBatchContext {
@@ -1275,7 +1248,7 @@ export class M4DecisionEvolutionStore {
     return Number(res.changes ?? 0) > 0;
   }
 
-  getAiTask(taskId: string): ReturnType<M4DecisionEvolutionStore["mapAiTask"]> | null {
+  getAiTask(taskId: string): AiTaskRowView | null {
     const row = this.controlDb.prepare("SELECT * FROM sf_ai_tasks WHERE task_id = ?").get(taskId);
     return row ? this.mapAiTask(row) : null;
   }
@@ -1448,11 +1421,6 @@ export class M4DecisionEvolutionStore {
     });
   }
 
-  private readAiTaskRow(taskId: string): AiTaskRowView | null {
-    const row = this.controlDb.prepare("SELECT * FROM sf_ai_tasks WHERE task_id = ?").get(taskId);
-    return row ? this.mapAiTask(row) : null;
-  }
-
   private closeAiPendingRows(
     taskId: string,
     resolvedBy: string,
@@ -1534,7 +1502,7 @@ export class M4DecisionEvolutionStore {
         const pendingClosed = this.closeAiPendingRows(cleanId, actor, now, "unparked");
         return {
           ok: true as const,
-          task: this.readAiTaskRow(cleanId)!,
+          task: this.getAiTask(cleanId)!,
           action,
           resolution: "unparked" as const,
           resolvedAt: now,
@@ -1554,7 +1522,7 @@ export class M4DecisionEvolutionStore {
       const pendingClosed = this.closeAiPendingRows(cleanId, actor, now, "expired");
       return {
         ok: true as const,
-        task: this.readAiTaskRow(cleanId)!,
+        task: this.getAiTask(cleanId)!,
         action,
         resolution: "expired" as const,
         resolvedAt: now,
@@ -2364,20 +2332,7 @@ export class M4DecisionEvolutionStore {
   private applyAnalysisBatchItemsTx(
     batchId: string,
     now: string,
-    input: {
-      readonly classifications?: ReadonlyArray<{
-        readonly docId: string;
-        readonly category: string;
-        readonly summary?: string;
-      }>;
-      readonly triageVerdicts?: ReadonlyArray<{
-        readonly segmentId: number;
-        readonly verdict: "high_value" | "junk" | "skip";
-        readonly reason?: string;
-        readonly botId?: string | null;
-      }>;
-      readonly distilledSegmentIds?: readonly number[];
-    },
+    input: Pick<AnalysisProgressWrite, "classifications" | "triageVerdicts" | "distilledSegmentIds">,
   ): {
     readonly classificationsAdded: number;
     readonly triageAdded: number;
@@ -2482,7 +2437,7 @@ export class M4DecisionEvolutionStore {
     return added;
   }
 
-  updateAnalysisBatchProgress(batchId: string, patch: M4AnalysisBatchProgressPatch): AnalysisBatchView | null {
+  updateAnalysisBatchProgress(batchId: string, patch: AnalysisProgressWrite): AnalysisBatchView | null {
     const existing = this.controlDb.prepare("SELECT * FROM sf_analysis_batches WHERE batch_id = ?").get(batchId);
     if (!existing) return null;
     // State-machine race guard: never overwrite an already finished/aborted/failed batch!
@@ -2699,22 +2654,7 @@ export class M4DecisionEvolutionStore {
     });
   }
 
-  reportAnalysisBatch(params: {
-    readonly batchId: string;
-    readonly classifications?: ReadonlyArray<{
-      readonly docId: string;
-      readonly category: string;
-      readonly summary?: string;
-    }>;
-    readonly triageVerdicts?: ReadonlyArray<{
-      readonly segmentId: number;
-      readonly verdict: "high_value" | "junk" | "skip";
-      readonly reason?: string;
-      readonly botId?: string | null;
-    }>;
-    readonly proposals?: readonly AnalysisProposalInput[];
-    readonly actorId: string;
-  }): {
+  reportAnalysisBatch(params: AnalysisBatchReport): {
     readonly ok: true;
     readonly batch: AnalysisBatchView;
     readonly classificationsSaved: number;

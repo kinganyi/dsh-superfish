@@ -18,6 +18,7 @@ import {
   evaluateSizeGate,
   evaluateStructureGate,
 } from "../domain/admission-gates.ts";
+import { isEvolutionProposalKind, uniqueProposalTags } from "../domain/decision-evolution.ts";
 import type { EngineForTools } from "../domain/engine.ts";
 import {
   AI_REMEMBER_ALLOWED_KINDS,
@@ -38,35 +39,6 @@ import {
 export interface MemoryToolsDeps {
   readonly engine: EngineForTools;
   readonly outbox?: EffectsOutbox;
-}
-
-const ROLE_PROPOSAL_KINDS = ["rule", "lesson", "procedure", "preference"] as const;
-type RoleProposalKind = (typeof ROLE_PROPOSAL_KINDS)[number];
-
-/**
- * `mem_admissions.kind` only accepts the four proposal kinds. We never silently re-type a
- * caller's identity/artifact/fact memory: role remember rejects those kinds explicitly with
- * MEMORY_KIND_UNSUPPORTED_FOR_ROLE and writes nothing.
- */
-function isRoleProposalKind(kind: string): kind is RoleProposalKind {
-  return (ROLE_PROPOSAL_KINDS as readonly string[]).includes(kind);
-}
-
-function sanitizeTags(raw: unknown): readonly string[] {
-  if (!Array.isArray(raw)) return [];
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const item of raw) {
-    if (typeof item !== "string") continue;
-    const clean = item.trim().slice(0, 48);
-    if (!clean) continue;
-    const key = clean.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(clean);
-    if (out.length >= 20) break;
-  }
-  return out;
 }
 
 export function buildMemoryToolDefinitions(
@@ -294,7 +266,7 @@ export function buildMemoryToolDefinitions(
           );
         }
 
-        const tags = sanitizeTags(args.tags);
+        const tags = uniqueProposalTags(args.tags, 20);
         const supersedesEntryId =
           typeof args.supersedesEntryId === "string" && args.supersedesEntryId.trim().length > 0
             ? args.supersedesEntryId.trim()
@@ -311,7 +283,7 @@ export function buildMemoryToolDefinitions(
               "当前会话未绑定真实 BOT，无法提交 role 作用域记忆提案",
             );
           }
-          if (!isRoleProposalKind(rawKind)) {
+          if (!isEvolutionProposalKind(rawKind)) {
             return toolErrorResponse(
               "superfish_remember",
               "MEMORY_KIND_UNSUPPORTED_FOR_ROLE",

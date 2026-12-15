@@ -1,6 +1,7 @@
+import { useConversationScroll } from "../../hooks/useConversationScroll.ts";
 import { BusyLabel } from "../../components/BusyLabel.tsx";
 import { Feedback } from "../../components/Feedback.tsx";
-import { Fragment, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useMemo, useState, type ReactNode } from "react";
 import {
   fetchSuperfish, jsonRequestInit, type BotBriefDto, type ProjectMembershipDto, type RoomDto,
   type RoomMessageAttachmentDto, type RoomMessageDto, type StreamDto,
@@ -34,54 +35,6 @@ function threadChoices(messages: readonly RoomMessageDto[]) {
     options.push({ value: id, label: item.snippet, hint: shortThreadTag(id) + " · " + item.count + " 条消息" });
   }
   return options;
-}
-
-// Polling returns a rolling window. Use message identity rather than the list
-// length so that a new message still counts when the oldest item drops off.
-function useConversationScroll(roomId: string, threadId: string, messages: readonly RoomMessageDto[]) {
-  const list = useRef<HTMLDivElement>(null);
-  const pinned = useRef(true);
-  const last = useRef<string | undefined>(undefined);
-  const [unread, setUnread] = useState<number | null>(null);
-
-  function jump() {
-    pinned.current = true;
-    setUnread(null);
-    if (list.current) list.current.scrollTop = list.current.scrollHeight;
-  }
-  function onScroll() {
-    const el = list.current;
-    if (!el) return;
-    pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 28;
-    setUnread(count => pinned.current ? null : count ?? 0);
-  }
-  useLayoutEffect(() => {
-    jump();
-    last.current = undefined;
-  }, [roomId, threadId]);
-  useLayoutEffect(() => {
-    const newest = messages.at(-1)?.messageId;
-    if (newest === last.current) return;
-    if (pinned.current) jump();
-    else if (newest) {
-      const index = messages.findIndex(m => m.messageId === last.current);
-      setUnread(count => (count ?? 0) + messages.length - index - 1);
-    }
-    last.current = newest;
-  }, [messages]);
-  useLayoutEffect(() => {
-    const el = list.current;
-    if (!el || typeof ResizeObserver !== "function") return;
-    // The bottom follows late image loads and the composer growing/shrinking.
-    const observer = new ResizeObserver(() => {
-      if (pinned.current) el.scrollTop = el.scrollHeight;
-      else if (el.scrollHeight <= el.clientHeight) jump();
-    });
-    observer.observe(el);
-    if (el.firstElementChild) observer.observe(el.firstElementChild);
-    return () => observer.disconnect();
-  }, []);
-  return { list, onScroll, jump, unread };
 }
 
 export function SteeringConsole(props: {
@@ -123,7 +76,7 @@ export function SteeringConsole(props: {
   const messages = useMemo(() => props.messages.filter(m => m.roomId === roomId), [props.messages, roomId]);
   const threads = useMemo(() => threadChoices(messages), [messages]);
   const visible = useMemo(() => threadId ? messages.filter(m => threadOf(m) === threadId) : messages, [messages, threadId]);
-  const scroll = useConversationScroll(roomId, threadId, visible);
+  const scroll = useConversationScroll(roomId, threadId, visible, m => m.messageId);
   const activeSteeringMembers = useMemo(
     () =>
       props.memberships

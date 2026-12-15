@@ -3,22 +3,9 @@
  * (`src/host/routes/evolution-analysis-routes.ts`).
  */
 import { normalizeScopeIdZh } from "../../app/llm-runtime-helper.ts";
-import type { AnalysisGroupKind } from "../../domain/decision-evolution.ts";
+import { parseAnalysisBatchItems, parseAnalysisGroupKind } from "../analysis-report.ts";
+import { parseEvolutionProposalKind } from "../../domain/decision-evolution.ts";
 import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
-
-const VALID_ANALYSIS_GROUP_KINDS: readonly AnalysisGroupKind[] = [
-  "vault_analysis",
-  "corpus_triage",
-  "corpus_distill",
-  "memory_consolidate",
-];
-
-function parseAnalysisGroupKind(raw: unknown): AnalysisGroupKind {
-  const s = String(raw ?? "");
-  return VALID_ANALYSIS_GROUP_KINDS.includes(s as AnalysisGroupKind)
-    ? (s as AnalysisGroupKind)
-    : "vault_analysis";
-}
 
 export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Promise<boolean> {
   const { method, subpath, seg, isOwner, deps } = rctx;
@@ -34,9 +21,7 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
     const parsedBody = await rctx.readJsonBodyOrReply();
     if (!parsedBody) return true;
     const b = parsedBody.body;
-    const kind = ["rule", "lesson", "procedure", "preference"].includes(String(b.kind))
-      ? (String(b.kind) as "rule" | "lesson" | "procedure" | "preference")
-      : "lesson";
+    const kind = parseEvolutionProposalKind(String(b.kind));
     const actor = rctx.actorFromBody(b, isOwner);
     const rawProposedBy = typeof b.proposedBy === "string" && b.proposedBy.trim().length > 0 ? b.proposedBy.trim() : "";
     // NEVER trust client-supplied `"human:..."` prefix to escalate proposerKind!
@@ -332,63 +317,10 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
     const parsedBody = await rctx.readJsonBodyOrReply();
     if (!parsedBody) return true;
     const b = parsedBody.body;
-    const classifications = Array.isArray(b.classifications)
-      ? b.classifications
-          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
-          .map((x) => ({
-            docId: String(x.docId ?? ""),
-            category: String(x.category ?? ""),
-            summary: typeof x.summary === "string" ? x.summary : "",
-          }))
-      : undefined;
-    const triageVerdicts = Array.isArray(b.triageVerdicts)
-      ? b.triageVerdicts
-          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
-          .map((x) => ({
-            segmentId: Number(x.segmentId),
-            verdict: (x.verdict === "high_value" || x.verdict === "junk" ? x.verdict : "skip") as
-              | "high_value"
-              | "junk"
-              | "skip",
-            reason: typeof x.reason === "string" ? x.reason : "",
-            botId: typeof x.botId === "string" ? x.botId : null,
-          }))
-      : undefined;
-    const proposals = Array.isArray(b.proposals)
-      ? b.proposals
-          .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
-          .map((x) => {
-            const tags = Array.isArray(x.tags)
-              ? x.tags
-                  .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
-                  .map((t) => t.trim().slice(0, 48))
-              : undefined;
-            const supersedesEntryId =
-              typeof x.supersedesEntryId === "string" && x.supersedesEntryId.trim().length > 0
-                ? x.supersedesEntryId.trim()
-                : undefined;
-            const sourceRefs = Array.isArray(x.sourceRefs)
-              ? x.sourceRefs.filter((r) => r !== null && r !== undefined && String(r).trim().length > 0)
-              : undefined;
-            return {
-              scopeId: normalizeScopeIdZh(x.scopeId),
-              kind: (["rule", "lesson", "procedure", "preference"].includes(String(x.kind))
-                ? String(x.kind)
-                : "lesson") as "rule" | "lesson" | "procedure" | "preference",
-              title: String(x.title ?? ""),
-              body: String(x.body ?? ""),
-              ...(tags && tags.length > 0 ? { tags } : {}),
-              ...(supersedesEntryId ? { supersedesEntryId } : {}),
-              ...(sourceRefs && sourceRefs.length > 0 ? { sourceRefs } : {}),
-            };
-          })
-      : undefined;
     await rctx.respondDomain(
       deps.engine.reportAnalysisBatch({
         batchId: seg[2]!,
-        classifications,
-        triageVerdicts,
-        proposals,
+        ...parseAnalysisBatchItems(b, normalizeScopeIdZh),
         actorId: rctx.actorFromBody(b, isOwner),
       }),
     );

@@ -5,7 +5,8 @@
  *  - `superfish_pull_analysis_batch`
  *  - `superfish_report_analysis_batch`
  */
-import type { AnalysisGroupKind } from "../domain/decision-evolution.ts";
+import { parseAnalysisBatchItems, parseAnalysisGroupKind } from "./analysis-report.ts";
+import { ANALYSIS_GROUP_KINDS, EVOLUTION_PROPOSAL_KINDS } from "../domain/decision-evolution.ts";
 import type { EngineForTools } from "../domain/engine.ts";
 import {
   DEFAULT_TOOL_OUTPUT,
@@ -25,13 +26,6 @@ export interface AnalysisToolsDeps {
   }) => void;
 }
 
-const VALID_TOOL_ANALYSIS_GROUPS: readonly AnalysisGroupKind[] = [
-  "vault_analysis",
-  "corpus_triage",
-  "corpus_distill",
-  "memory_consolidate",
-];
-
 export function buildAnalysisToolDefinitions(
   deps: AnalysisToolsDeps,
 ): readonly DshToolDefinitionLike[] {
@@ -45,7 +39,7 @@ export function buildAnalysisToolDefinitions(
         properties: {
           groupKind: {
             type: "string",
-            enum: ["vault_analysis", "corpus_triage", "corpus_distill", "memory_consolidate"],
+            enum: [...ANALYSIS_GROUP_KINDS],
             description:
               "vault_analysis（知识库分类与提炼）| corpus_triage（语料一阶粗筛）| corpus_distill（高价值二阶深炼）| memory_consolidate（记忆整理与职能打磨）",
           },
@@ -75,10 +69,7 @@ export function buildAnalysisToolDefinitions(
         if (!actor.ok) {
           return toolErrorResponse("superfish_pull_analysis_batch", actor.error, actor.message);
         }
-        const rawGk = String(args.groupKind ?? "");
-        const gk: AnalysisGroupKind = VALID_TOOL_ANALYSIS_GROUPS.includes(rawGk as AnalysisGroupKind)
-          ? (rawGk as AnalysisGroupKind)
-          : "vault_analysis";
+        const gk = parseAnalysisGroupKind(args.groupKind);
         // Security invariant: when host context provides a trusted session, FORCE bind to it!
         // Never trust caller-supplied `analystSessionUid` to poison another normal session with `is_analyst=1`.
         const trustedHostSid = actor.sessionUid ?? actor.hostSessionId;
@@ -191,7 +182,7 @@ export function buildAnalysisToolDefinitions(
               type: "object",
               properties: {
                 scopeId: { type: "string" },
-                kind: { type: "string", enum: ["rule", "lesson", "procedure", "preference"] },
+                kind: { type: "string", enum: [...EVOLUTION_PROPOSAL_KINDS] },
                 title: { type: "string" },
                 body: { type: "string" },
                 tags: {
@@ -228,65 +219,10 @@ export function buildAnalysisToolDefinitions(
         if (!actor.ok) {
           return toolErrorResponse("superfish_report_analysis_batch", actor.error, actor.message);
         }
-        const classifications = Array.isArray(args.classifications)
-          ? args.classifications
-              .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
-              .map((x) => ({
-                docId: String(x.docId ?? ""),
-                category: String(x.category ?? ""),
-                summary: typeof x.summary === "string" ? x.summary : "",
-              }))
-          : undefined;
-        const triageVerdicts = Array.isArray(args.triageVerdicts)
-          ? args.triageVerdicts
-              .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
-              .map((x) => ({
-                segmentId: Number(x.segmentId),
-                verdict: (x.verdict === "high_value" || x.verdict === "junk" ? x.verdict : "skip") as
-                  | "high_value"
-                  | "junk"
-                  | "skip",
-                reason: typeof x.reason === "string" ? x.reason : "",
-                botId: typeof x.botId === "string" ? x.botId : null,
-              }))
-          : undefined;
-        const proposals = Array.isArray(args.proposals)
-          ? args.proposals
-              .filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
-              .map((x) => {
-                const tags = Array.isArray(x.tags)
-                  ? x.tags
-                      .filter((t): t is string => typeof t === "string" && t.trim().length > 0)
-                      .map((t) => t.trim().slice(0, 48))
-                  : undefined;
-                const supersedesEntryId =
-                  typeof x.supersedesEntryId === "string" && x.supersedesEntryId.trim().length > 0
-                    ? x.supersedesEntryId.trim()
-                    : undefined;
-                const sourceRefs = Array.isArray(x.sourceRefs)
-                  ? x.sourceRefs.filter((r) => r !== null && r !== undefined && String(r).trim().length > 0)
-                  : undefined;
-                return {
-                  scopeId:
-                    typeof x.scopeId === "string" && x.scopeId.trim().length > 0
-                      ? x.scopeId.trim()
-                      : "通用经验",
-                  kind: (["rule", "lesson", "procedure", "preference"].includes(String(x.kind))
-                    ? String(x.kind)
-                    : "lesson") as "rule" | "lesson" | "procedure" | "preference",
-                  title: String(x.title ?? ""),
-                  body: String(x.body ?? ""),
-                  ...(tags && tags.length > 0 ? { tags } : {}),
-                  ...(supersedesEntryId ? { supersedesEntryId } : {}),
-                  ...(sourceRefs && sourceRefs.length > 0 ? { sourceRefs } : {}),
-                };
-              })
-          : undefined;
         const res = deps.engine.reportAnalysisBatch({
           batchId: String(args.batchId ?? ""),
-          classifications,
-          triageVerdicts,
-          proposals,
+          // Native tools preserve explicit scope IDs (including "general").
+          ...parseAnalysisBatchItems(args, (raw) => typeof raw === "string" && raw.trim() ? raw.trim() : "通用经验"),
           actorId: actor.actorId,
           expectedSessionUid: actor.sessionUid,
           expectedHostSessionId: actor.hostSessionId,

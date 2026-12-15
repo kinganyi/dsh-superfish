@@ -27,6 +27,8 @@ function loadClientBundleViaModuleLoader(bundlePath) {
   assert.ok(loaded && typeof loaded.factory === "function", "client.js must call window.__ModuleLoader__.load");
   assert.equal(loaded.id, "dsh-superfish");
   const reactStub = {
+    memo: (component) => component,
+    useId: () => 'stub-id',
     Component: class Component { constructor(p) { this.props = p; } },
     useState: (v) => [typeof v === "function" ? v() : v, () => {}],
     useEffect: () => {},

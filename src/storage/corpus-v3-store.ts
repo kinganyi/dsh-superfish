@@ -70,6 +70,7 @@ import {
 } from "./sqlite-engine.ts";
 import {
   escapeLikePattern,
+  fileSizeOrZero,
   makeSnippet,
   numOrNull,
   sha256FileSync,
@@ -269,13 +270,68 @@ function bm25ToScore(rawBm25: unknown): number {
   return 1 / (1 + Math.exp(val / 5));
 }
 
-function fileSizeSafe(absPath: string): number {
-  try {
-    const st = statSync(absPath);
-    return st.isFile() ? st.size : 0;
-  } catch {
-    return 0;
+/** Both FTS hits and non-dialogue LIKE hits must observe the same session visibility. */
+function appendSearchFilters(where: string[], values: unknown[], params: CorpusCascadeSearchParams): void {
+  if (params.excludeAnalyst !== false) where.push("ses.is_analyst = 0");
+  if (params.includeSubagents !== true) where.push("ses.delegation_depth = 0 AND ses.origin <> 'subagent'");
+  if (params.host && params.host.trim()) {
+    where.push("s.host = ?");
+    values.push(params.host.trim());
   }
+  if (params.projectId && params.projectId.trim()) {
+    where.push("(ses.project_id = ? OR ses.project = ?)");
+    const pid = params.projectId.trim();
+    values.push(pid, pid);
+  }
+  if (params.botId && params.botId.trim()) {
+    where.push("ses.bot_id = ?");
+    values.push(params.botId.trim());
+  }
+  if (params.privacyTiers?.length) {
+    where.push(`ses.privacy_tier IN (${params.privacyTiers.map(() => "?").join(", ")})`);
+    values.push(...params.privacyTiers);
+  }
+}
+
+const SEARCH_HIT_COLUMNS = `s.id, s.host, s.session_id, s.loc, s.part, s.role, s.record_kind,
+        s.occurred_at, s.text, s.chars,
+        ses.title AS session_title, ses.project_id, ses.bot_id, ses.session_uid,
+        ses.channel_kind, ses.privacy_tier, ses.origin, ses.is_analyst`;
+
+function mapSearchHit(
+  row: Record<string, unknown>,
+  volumeId: string,
+  source: "fts" | "non_dialogue",
+): CorpusCascadeHit {
+  const host = String(row.host ?? "");
+  const sessionId = String(row.session_id ?? "");
+  const loc = String(row.loc ?? "");
+  const part = Number(row.part ?? 0);
+  const text = String(row.text ?? "");
+  return {
+    volumeId,
+    segmentId: Number(row.id ?? 0),
+    host,
+    sessionId,
+    sessionTitle: strOrNull(row.session_title),
+    loc,
+    part,
+    pointer: formatCorpusPointer(host, sessionId, loc, part),
+    role: normalizeRole(row.role) ?? (source === "fts" ? "user" : "tool"),
+    recordKind: normalizeRecordKind(row.record_kind),
+    occurredAt: String(row.occurred_at ?? ""),
+    text,
+    snippet: makeSnippet(text, 200),
+    chars: Number(row.chars ?? text.length),
+    score: source === "fts" ? bm25ToScore(row.rank_score) : 0.4,
+    projectId: strOrNull(row.project_id),
+    botId: strOrNull(row.bot_id),
+    sessionUid: strOrNull(row.session_uid),
+    channelKind: normalizeChannelKind(row.channel_kind),
+    privacyTier: normalizePrivacyTier(row.privacy_tier),
+    origin: String(row.origin ?? "main"),
+    isAnalyst: Number(row.is_analyst ?? 0) === 1,
+  };
 }
 
 function cleanupTempSqlite(tmpPath: string): void {
@@ -1089,7 +1145,7 @@ export class CorpusV3Store {
     const absPath = join(this.blobsDir, shard, sha256);
 
     if (existsSync(absPath)) {
-      const existingSize = fileSizeSafe(absPath);
+      const existingSize = fileSizeOrZero(absPath);
       if (existingSize === buf.byteLength) {
         return { sha256, sizeBytes: buf.byteLength, relPath };
       }
@@ -1309,7 +1365,7 @@ export class CorpusV3Store {
     const cutoffIso = new Date(refMs - retentionDays * 86_400_000).toISOString();
     const maxSessions = Math.max(1, Math.min(200, Math.trunc(options?.maxSessionsPerVolume ?? 200)));
 
-    const hotBytes = fileSizeSafe(this.hotDbPath);
+    const hotBytes = fileSizeOrZero(this.hotDbPath);
     const overWaterMark = hotBytes >= hotMaxBytes;
 
     // Pick oldest whole sessions first
@@ -1621,7 +1677,7 @@ export class CorpusV3Store {
         if (existsSync(sidecar)) rmSync(sidecar, { force: true });
       }
 
-      const sizeBytes = fileSizeSafe(tmpPath);
+      const sizeBytes = fileSizeOrZero(tmpPath);
       const sha256 = sha256FileSync(tmpPath);
       renameSync(tmpPath, finalPath);
       renamedFinal = true;
@@ -1800,7 +1856,7 @@ export class CorpusV3Store {
         maxOccurredAt: strOrNull(row.max_occurred_at),
         sessionCount: Number(row.session_count ?? 0),
         segmentCount: Number(row.segment_count ?? 0),
-        sizeBytes: exists ? fileSizeSafe(absPath) || Number(row.size_bytes ?? 0) : Number(row.size_bytes ?? 0),
+        sizeBytes: exists ? fileSizeOrZero(absPath) || Number(row.size_bytes ?? 0) : Number(row.size_bytes ?? 0),
         sha256: String(row.sha256 ?? ""),
         sealedAt: String(row.sealed_at ?? ""),
         checkedAt: !this.readOnly ? checkedNow : String(row.checked_at ?? checkedNow),
@@ -1830,40 +1886,13 @@ export class CorpusV3Store {
     params: CorpusCascadeSearchParams,
     fetchCap: number,
   ): CorpusCascadeHit[] {
-    const excludeAnalyst = params.excludeAnalyst !== false;
-    // v2.8 会话身份分级：默认不含子代理会话段，只有显式 `includeSubagents: true` 才纳入。
-    const includeSubagents = params.includeSubagents === true;
-
     const where: string[] = [
       "corpus_segment_fts MATCH ?",
       "s.shadowed = 0",
     ];
     const sqlParams: unknown[] = [matchExpr];
 
-    if (excludeAnalyst) {
-      where.push("ses.is_analyst = 0");
-    }
-    if (!includeSubagents) {
-      where.push("ses.delegation_depth = 0 AND ses.origin <> 'subagent'");
-    }
-    if (params.host && params.host.trim().length > 0) {
-      where.push("s.host = ?");
-      sqlParams.push(params.host.trim());
-    }
-    if (params.projectId && params.projectId.trim().length > 0) {
-      where.push("(ses.project_id = ? OR ses.project = ?)");
-      const pid = params.projectId.trim();
-      sqlParams.push(pid, pid);
-    }
-    if (params.botId && params.botId.trim().length > 0) {
-      where.push("ses.bot_id = ?");
-      sqlParams.push(params.botId.trim());
-    }
-    if (params.privacyTiers && params.privacyTiers.length > 0) {
-      const ph = params.privacyTiers.map(() => "?").join(", ");
-      where.push(`ses.privacy_tier IN (${ph})`);
-      sqlParams.push(...params.privacyTiers);
-    }
+    appendSearchFilters(where, sqlParams, params);
     if (params.recordKinds && params.recordKinds.length > 0) {
       const ph = params.recordKinds.map(() => "?").join(", ");
       where.push(`s.record_kind IN (${ph})`);
@@ -1872,10 +1901,7 @@ export class CorpusV3Store {
 
     const sql = `
       SELECT
-        s.id, s.host, s.session_id, s.loc, s.part, s.role, s.record_kind,
-        s.occurred_at, s.text, s.chars, s.fts_tokens,
-        ses.title AS session_title, ses.project_id, ses.bot_id, ses.session_uid,
-        ses.channel_kind, ses.privacy_tier, ses.origin, ses.is_analyst,
+        ${SEARCH_HIT_COLUMNS}, s.fts_tokens,
         bm25(corpus_segment_fts) AS rank_score
       FROM corpus_segment_fts
       JOIN corpus_segment s ON s.id = corpus_segment_fts.rowid
@@ -1894,35 +1920,7 @@ export class CorpusV3Store {
       if (!passesCoverageFilter(ftsText, coverageTerms, minMatches)) {
         continue;
       }
-      const host = String(row.host ?? "");
-      const sessionId = String(row.session_id ?? "");
-      const loc = String(row.loc ?? "");
-      const part = Number(row.part ?? 0);
-      const text = String(row.text ?? "");
-      hits.push({
-        volumeId,
-        segmentId: Number(row.id ?? 0),
-        host,
-        sessionId,
-        sessionTitle: strOrNull(row.session_title),
-        loc,
-        part,
-        pointer: formatCorpusPointer(host, sessionId, loc, part),
-        role: normalizeRole(row.role) ?? "user",
-        recordKind: normalizeRecordKind(row.record_kind),
-        occurredAt: String(row.occurred_at ?? ""),
-        text,
-        snippet: makeSnippet(text, 200),
-        chars: Number(row.chars ?? text.length),
-        score: bm25ToScore(row.rank_score),
-        projectId: strOrNull(row.project_id),
-        botId: strOrNull(row.bot_id),
-        sessionUid: strOrNull(row.session_uid),
-        channelKind: normalizeChannelKind(row.channel_kind),
-        privacyTier: normalizePrivacyTier(row.privacy_tier),
-        origin: String(row.origin ?? "main"),
-        isAnalyst: Number(row.is_analyst ?? 0) === 1,
-      });
+      hits.push(mapSearchHit(row, volumeId, "fts"));
     }
 
     return hits;
@@ -1937,9 +1935,6 @@ export class CorpusV3Store {
     fetchCap: number,
   ): CorpusCascadeHit[] {
     if (nonDialogueKinds.length === 0) return [];
-    const excludeAnalyst = params.excludeAnalyst !== false;
-    // v2.8 会话身份分级：默认不含子代理会话段，只有显式 `includeSubagents: true` 才纳入。
-    const includeSubagents = params.includeSubagents === true;
     const likePattern = `%${escapeLikePattern(query.trim())}%`;
 
     const where: string[] = [
@@ -1949,37 +1944,11 @@ export class CorpusV3Store {
     ];
     const sqlParams: unknown[] = [...nonDialogueKinds, likePattern];
 
-    if (excludeAnalyst) {
-      where.push("ses.is_analyst = 0");
-    }
-    if (!includeSubagents) {
-      where.push("ses.delegation_depth = 0 AND ses.origin <> 'subagent'");
-    }
-    if (params.host && params.host.trim().length > 0) {
-      where.push("s.host = ?");
-      sqlParams.push(params.host.trim());
-    }
-    if (params.projectId && params.projectId.trim().length > 0) {
-      where.push("(ses.project_id = ? OR ses.project = ?)");
-      const pid = params.projectId.trim();
-      sqlParams.push(pid, pid);
-    }
-    if (params.botId && params.botId.trim().length > 0) {
-      where.push("ses.bot_id = ?");
-      sqlParams.push(params.botId.trim());
-    }
-    if (params.privacyTiers && params.privacyTiers.length > 0) {
-      const ph = params.privacyTiers.map(() => "?").join(", ");
-      where.push(`ses.privacy_tier IN (${ph})`);
-      sqlParams.push(...params.privacyTiers);
-    }
+    appendSearchFilters(where, sqlParams, params);
 
     const sql = `
       SELECT
-        s.id, s.host, s.session_id, s.loc, s.part, s.role, s.record_kind,
-        s.occurred_at, s.text, s.chars,
-        ses.title AS session_title, ses.project_id, ses.bot_id, ses.session_uid,
-        ses.channel_kind, ses.privacy_tier, ses.origin, ses.is_analyst
+        ${SEARCH_HIT_COLUMNS}
       FROM corpus_segment s
       JOIN corpus_session ses ON ses.host = s.host AND ses.session_id = s.session_id
       WHERE ${where.join(" AND ")}
@@ -1989,37 +1958,7 @@ export class CorpusV3Store {
     sqlParams.push(fetchCap);
 
     const rows = db.prepare(sql).all(...sqlParams);
-    return rows.map((row) => {
-      const host = String(row.host ?? "");
-      const sessionId = String(row.session_id ?? "");
-      const loc = String(row.loc ?? "");
-      const part = Number(row.part ?? 0);
-      const text = String(row.text ?? "");
-      return {
-        volumeId,
-        segmentId: Number(row.id ?? 0),
-        host,
-        sessionId,
-        sessionTitle: strOrNull(row.session_title),
-        loc,
-        part,
-        pointer: formatCorpusPointer(host, sessionId, loc, part),
-        role: normalizeRole(row.role) ?? "tool",
-        recordKind: normalizeRecordKind(row.record_kind),
-        occurredAt: String(row.occurred_at ?? ""),
-        text,
-        snippet: makeSnippet(text, 200),
-        chars: Number(row.chars ?? text.length),
-        score: 0.4,
-        projectId: strOrNull(row.project_id),
-        botId: strOrNull(row.bot_id),
-        sessionUid: strOrNull(row.session_uid),
-        channelKind: normalizeChannelKind(row.channel_kind),
-        privacyTier: normalizePrivacyTier(row.privacy_tier),
-        origin: String(row.origin ?? "main"),
-        isAnalyst: Number(row.is_analyst ?? 0) === 1,
-      };
-    });
+    return rows.map((row) => mapSearchHit(row, volumeId, "non_dialogue"));
   }
 
   /**
@@ -2062,35 +2001,25 @@ export class CorpusV3Store {
     const warnings: string[] = [];
     const volumesSearched: string[] = [];
 
+    const matchExpr = plan.matchExpr;
+    // Keep FTS and LIKE as separate plans. Publish each result before the next
+    // query so a damaged secondary index cannot discard already retrieved hits.
+    const searchVolume = (db: SqlDatabase, volumeId: string): void => {
+      if (wantDialogue) {
+        allHits.push(
+          ...this.querySingleDbFts(db, volumeId, matchExpr, plan.coverageTerms, plan.minMatches, params, fetchCap),
+        );
+      }
+      if (nonDialogueKinds.length > 0) {
+        allHits.push(...this.querySingleDbNonDialogueLike(db, volumeId, query, nonDialogueKinds, params, limit));
+      }
+      volumesSearched.push(volumeId);
+    };
+
     // 1. L1 Hot DB (skipped when `includeHot === false`, e.g., cold-only federated cascade)
     if (params.includeHot !== false) {
       try {
-        if (wantDialogue) {
-          allHits.push(
-            ...this.querySingleDbFts(
-              this.db,
-              "hot",
-              plan.matchExpr,
-              plan.coverageTerms,
-              plan.minMatches,
-              params,
-              fetchCap,
-            ),
-          );
-        }
-        if (nonDialogueKinds.length > 0) {
-          allHits.push(
-            ...this.querySingleDbNonDialogueLike(
-              this.db,
-              "hot",
-              query,
-              nonDialogueKinds,
-              params,
-              limit,
-            ),
-          );
-        }
-        volumesSearched.push("hot");
+        searchVolume(this.db, "hot");
       } catch (err) {
         warnings.push(`Hot corpus query failed: ${err instanceof Error ? err.message : String(err)}`);
       }
@@ -2111,32 +2040,7 @@ export class CorpusV3Store {
       let coldDb: SqlDatabase | null = null;
       try {
         coldDb = openSqlite(vol.absPath, { readOnly: true });
-        if (wantDialogue) {
-          allHits.push(
-            ...this.querySingleDbFts(
-              coldDb,
-              vol.volumeId,
-              plan.matchExpr,
-              plan.coverageTerms,
-              plan.minMatches,
-              params,
-              fetchCap,
-            ),
-          );
-        }
-        if (nonDialogueKinds.length > 0) {
-          allHits.push(
-            ...this.querySingleDbNonDialogueLike(
-              coldDb,
-              vol.volumeId,
-              query,
-              nonDialogueKinds,
-              params,
-              limit,
-            ),
-          );
-        }
-        volumesSearched.push(vol.volumeId);
+        searchVolume(coldDb, vol.volumeId);
       } catch (err) {
         warnings.push(
           `Cold volume ${vol.volumeId} (${vol.fileName}) read failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -2278,7 +2182,7 @@ export class CorpusV3Store {
   getStorageStats(
     tieringConfig: CorpusTieringConfig = DEFAULT_CORPUS_TIERING_CONFIG,
   ): CorpusStorageStats {
-    const hotDbBytes = fileSizeSafe(this.hotDbPath);
+    const hotDbBytes = fileSizeOrZero(this.hotDbPath);
     const hotMaxBytes =
       Number.isFinite(tieringConfig.hotMaxBytes) && tieringConfig.hotMaxBytes > 0
         ? tieringConfig.hotMaxBytes

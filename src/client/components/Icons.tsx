@@ -14,6 +14,11 @@ export function SuperfishBrandMark(props: { readonly size?: number }): ReactNode
 }
 
 const paths = {
+  home: "M3 10 12 3l9 7v10h-6v-6H9v6H3ZM5 8V4h3",
+  history: "M3 12a9 9 0 1 0 2.2-5.9L3 8M3 3v5h5M12 7v5l3 2",
+  book: "M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14",
+  done: "M4 12l5 5L20 6",
+  back: "M10 5l-7 7 7 7M3 12h18",
   compact: "M4 2h16M4 22h16M8 6l4 4 4-4M8 18l4-4 4 4",
   expand: "M4 2h16M4 22h16M8 10l4-4 4 4M8 14l4 4 4-4",
   "projects": "M4 6h16v14H4z M8 6V3h8v3 M8 11h8 M8 15h5",

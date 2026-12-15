@@ -12,6 +12,8 @@
  *  - `applyForTest()` is exported separately for deterministic in-process tests.
  */
 import { dirname, join, resolve } from "node:path";
+import { HomeService } from "../app/home-service.ts";
+import { CompanionStore } from "../storage/companion-store.ts";
 import { AiTaskWorker } from "../app/ai-task-worker.ts";
 import { AnalysisRunner } from "../app/analysis-runner.ts";
 import {
@@ -1199,7 +1201,17 @@ function bootRuntime(
   });
 
   // Build single shared `panelHandler` instance (zero duplicate construction)
+  // A damaged optional journal must not take down project and memory management.
+  let home: HomeService | undefined;
+  try {
+    home = new HomeService(new CompanionStore(storage.controlDb), {
+      engine: panelEngine, llm: dynamicLlm, agentDefaultModel: dynamicDefaultModel, agents: agentsSvc,
+    });
+  } catch {
+    ctx.logger?.error?.("[dsh-superfish] 个人档案初始化失败，请检查控制库状态。");
+  }
   const routeDeps = {
+    home,
     prefix,
     engine: panelEngine,
     ctx,
@@ -1368,6 +1380,7 @@ function bootRuntime(
   };
 
   const teardownServicesSync = (): void => {
+    home?.dispose();
     try { sessionSyncAbort.abort(); } catch { /* ignore */ }
     try { disposeRoutes(); } catch { /* ignore */ }
     try { disposeScheduleAiTask(); } catch { /* ignore */ }

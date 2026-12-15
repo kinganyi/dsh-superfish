@@ -9,20 +9,14 @@
  */
 import type { RoomMessageAttachment } from "../domain/projects.ts";
 
-export const ROOM_MESSAGE_ATTACHMENT_MAX_COUNT = 4;
-export const ROOM_MESSAGE_ATTACHMENT_MAX_DATA_URL_LENGTH = 2_000_000;
+import { ROOM_MESSAGE_ATTACHMENT_MAX_COUNT, ROOM_MESSAGE_ATTACHMENT_MAX_DATA_URL_LENGTH, ROOM_MESSAGE_ATTACHMENT_MIMES } from "../domain/room-attachments.ts";
+export { ROOM_MESSAGE_ATTACHMENT_MAX_COUNT, ROOM_MESSAGE_ATTACHMENT_MAX_DATA_URL_LENGTH, ROOM_MESSAGE_ATTACHMENT_MIMES };
 /**
  * The default JSON body cap is 1 MiB, which is smaller than one valid image data URL.
  * Steering-room post endpoints therefore opt into this cap: 4 × 2,000,000-char data URLs plus
  * JSON metadata, with headroom (10 MiB). All other routes keep the 1 MiB default.
  */
 export const ROOM_MESSAGE_ATTACHMENT_MAX_BODY_BYTES = 10 * 1024 * 1024;
-export const ROOM_MESSAGE_ATTACHMENT_MIMES: readonly string[] = [
-  "image/png",
-  "image/jpeg",
-  "image/webp",
-  "image/gif",
-];
 
 export type RoomAttachmentValidationResult =
   | { readonly ok: true; readonly attachments: readonly RoomMessageAttachment[] }

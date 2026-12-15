@@ -19,25 +19,20 @@ import {
   type CorpusAdapterId,
   type CorpusChannelKind,
   type CorpusRole,
-  type CorpusSegmentInput,
   type CorpusSessionInput,
 } from "../../domain/corpus-v3.ts";
-import type { CorpusDegradedInput } from "../../storage/corpus-v3-store.ts";
+import { scanJsonlFile } from "./jsonl-backfill.ts";
 import {
-  DEFAULT_BATCH_SEGMENT_LIMIT,
-  DEFAULT_MAX_LINE_BYTES,
   createSliceBudget,
   emptyScanResult,
   existingPathsOnly,
   extractContentTextBlocks,
   extractErrorCode,
-  isWithinMaxAge,
   normalizeTimestampIso,
   readNonEmptyStr as readStr,
-  sameMtimeNs,
+  shouldSkipFileByWatermark,
   sliceTick,
   statFileBigIntAsync,
-  streamJsonlLines,
   stripSystemReminders,
   summarizeToolArgs,
   walkFilesByExtensionAsync,
@@ -189,16 +184,13 @@ export class WorkBuddyAdapter implements CorpusAdapter {
 
     const teamRoles = loadTeamRoles(baseDir);
     const files = await discoverWorkBuddyJsonlFiles(roots);
-    const batchLimit = Math.max(16, ctx.config.batchSegmentLimit ?? DEFAULT_BATCH_SEGMENT_LIMIT);
-    const maxLineBytes = ctx.config.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
     const includeReasoning = ctx.config.includeReasoning === true;
     const includeToolSummaries = ctx.config.includeToolSummaries !== false;
 
     let filesScanned = 0;
     let filesSkipped = 0;
     let sessionsTouched = 0;
-    let segmentsEmitted = 0;
-    let degradedCount = 0;
+    const totals = { segmentsEmitted: 0, degradedCount: 0 };
     let aborted = false;
 
     ctx.onProgress?.({
@@ -244,7 +236,8 @@ export class WorkBuddyAdapter implements CorpusAdapter {
       const watermark = ctx.getWatermark("workbuddy", sessionId);
 
       // Zero-cost skip when size + BigInt mtimeNs match persisted watermark
-      if (watermark && watermark.bytesTotal === st.size && sameMtimeNs(watermark.mtimeNs, st.mtimeNs)) {
+      const skip = shouldSkipFileByWatermark(st, watermark, ctx.config.maxAgeDays);
+      if (skip === "unchanged") {
         filesSkipped += 1;
         ctx.onProgress?.({
           adapterId: this.id,
@@ -256,7 +249,7 @@ export class WorkBuddyAdapter implements CorpusAdapter {
       }
 
       // Skip untouched ancient files during windowed gap backfill
-      if (!watermark && !isWithinMaxAge(st.mtimeMs, ctx.config.maxAgeDays)) {
+      if (skip === "too_old") {
         filesSkipped += 1;
         continue;
       }
@@ -266,12 +259,6 @@ export class WorkBuddyAdapter implements CorpusAdapter {
       let currentCwd: string | null = null;
       let startedAt: string | null = null;
       const callMap = new Map<string, { readonly toolName: string; readonly args?: unknown }>();
-      const pendingSegments: CorpusSegmentInput[] = [];
-      const pendingDegraded: CorpusDegradedInput[] = [];
-      let lastCommittedOffset = watermark?.bytesTotal ?? 0;
-      let lastLineNoSeen = watermark?.lastLineSeen ?? 0;
-      let fileEventsSeen = watermark?.eventsSeen ?? 0;
-      let sessionMutated = false;
 
       const roleInfo =
         teamRoles.get(sessionId)
@@ -296,105 +283,11 @@ export class WorkBuddyAdapter implements CorpusAdapter {
           : null,
       });
 
-      const flushChunk = async (
-        offset: number,
-        lineNo: number,
-        force: boolean,
-      ): Promise<void> => {
-        if (!force && pendingSegments.length === 0 && pendingDegraded.length === 0) return;
-        const segs = pendingSegments.splice(0, pendingSegments.length);
-        const degs = pendingDegraded.splice(0, pendingDegraded.length);
-        const res = await ctx.emitBatch(
-          {
-            session: buildSessionInput(),
-            segments: segs,
-            degraded: degs.length > 0 ? degs : undefined,
-            source: {
-              path: item.filePath,
-              format: "workbuddy_jsonl",
-              bytesTotal: offset,
-              mtimeNs: st.mtimeNs,
-              eventsSeen: fileEventsSeen,
-              status: degs.length > 0 ? "degraded" : "ok",
-              sourceKey: sessionId,
-              lastLineSeen: lineNo,
-              degradedReason: degs.length > 0 ? degs[0]!.reasonCode : "",
-            },
-            ingestMode: "file_scan",
-          },
-          "backfill",
-        );
-        const added = res.inserted + res.updated;
-        segmentsEmitted += added;
-        degradedCount += degs.length;
-        if (added > 0 || segs.length > 0) sessionMutated = true;
-        ctx.onProgress?.({
-          adapterId: this.id,
-          totalFiles: files.length,
-          processedFiles: fileIdx + 1,
-          segmentsAdded: added,
-          degradedDelta: degs.length,
-          currentFile: item.filePath,
-          sessionId,
-        });
-      };
-
       try {
-        const streamResult = await streamJsonlLines(item.filePath, {
-          startOffset: watermark?.bytesTotal ?? 0,
-          startLineNo: watermark?.lastLineSeen ?? 0,
-          maxLineBytes,
-          signal: ctx.signal,
-          onOversizeLine: async ({ lineNo, byteFrom, byteTo, byteLength }) => {
-            lastLineNoSeen = lineNo;
-            lastCommittedOffset = byteTo;
-            pendingDegraded.push({
-              host: "workbuddy",
-              path: item.filePath,
-              reasonCode: "oversize_line",
-              detail: `Line ${String(lineNo)} (${String(byteFrom)}..${String(byteTo)}, ${String(byteLength)} bytes) exceeded ${String(maxLineBytes)} bytes limit`,
-            });
-            if (pendingDegraded.length >= 16) {
-              await flushChunk(lastCommittedOffset, lastLineNoSeen, false);
-            }
-          },
-          onLine: async ({ lineNo, byteFrom, byteTo, text }) => {
-            const trimmed = text.trim();
-            if (!trimmed) {
-              lastLineNoSeen = lineNo;
-              lastCommittedOffset = byteTo;
-              return true;
-            }
-
-            let obj: Record<string, unknown>;
-            try {
-              const parsed = JSON.parse(trimmed) as unknown;
-              if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-                lastLineNoSeen = lineNo;
-                lastCommittedOffset = byteTo;
-                return true;
-              }
-              obj = parsed as Record<string, unknown>;
-            } catch {
-              // If this is an unterminated trailing line at EOF, leave offset at previous '\n'
-              if (byteTo === st.size) {
-                return false;
-              }
-              pendingDegraded.push({
-                host: "workbuddy",
-                path: item.filePath,
-                reasonCode: "invalid_json_line",
-                detail: `Malformed JSON at line ${String(lineNo)}`,
-              });
-              lastLineNoSeen = lineNo;
-              lastCommittedOffset = byteTo;
-              return true;
-            }
-
-            fileEventsSeen += 1;
-            lastLineNoSeen = lineNo;
-            lastCommittedOffset = byteTo;
-
+        const result = await scanJsonlFile(ctx, totals, {
+          host: "workbuddy", filePath: item.filePath, st, watermark, buildSessionInput,
+          totalFiles: files.length, processedFiles: fileIdx + 1,
+          decode(obj, { lineNo, byteFrom, byteTo }, pendingSegments) {
             const cwd = readStr(obj.cwd);
             if (cwd && !currentCwd) currentCwd = cwd;
 
@@ -410,15 +303,15 @@ export class WorkBuddyAdapter implements CorpusAdapter {
             if (type === "ai-title") {
               const title = readStr(obj.title) ?? readStr(obj.text);
               if (title) currentTitle = title;
-              return true;
+              return;
             }
 
             if (type === "file-history-snapshot" || type === "credit-usage") {
-              return true;
+              return;
             }
 
             if (type === "reasoning") {
-              if (!includeReasoning) return true;
+              if (!includeReasoning) return;
               const rawText = readStr(obj.content) ?? readStr(obj.rawContent) ?? readStr(obj.text);
               if (rawText) {
                 pendingSegments.push({
@@ -540,35 +433,13 @@ export class WorkBuddyAdapter implements CorpusAdapter {
                 });
               }
             }
-
-            if (pendingSegments.length >= batchLimit) {
-              await flushChunk(lastCommittedOffset, lastLineNoSeen, false);
-            }
-            return true;
           },
         });
-
-        if (streamResult.aborted) {
+        if (result.aborted) {
           aborted = true;
-          if (pendingSegments.length > 0 || pendingDegraded.length > 0) {
-            await flushChunk(streamResult.committedOffset, streamResult.lastLineNo, true);
-          }
           break;
         }
-
-        // Flush tail & advance watermark even when trailing lines were skipped types (e.g. credit-usage)
-        if (
-          pendingSegments.length > 0
-          || pendingDegraded.length > 0
-          || streamResult.committedOffset !== (watermark?.bytesTotal ?? 0)
-          || !sameMtimeNs(st.mtimeNs, watermark?.mtimeNs)
-        ) {
-          await flushChunk(streamResult.committedOffset, streamResult.lastLineNo, true);
-        }
-
-        if (sessionMutated) {
-          sessionsTouched += 1;
-        }
+        if (result.sessionMutated) sessionsTouched += 1;
       } catch (err) {
         warnings.push(
           `WorkBuddy file ${item.filePath} scan failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -581,8 +452,7 @@ export class WorkBuddyAdapter implements CorpusAdapter {
       filesScanned,
       filesSkipped,
       sessionsTouched,
-      segmentsEmitted,
-      degradedCount,
+      ...totals,
       warnings,
       aborted,
     };

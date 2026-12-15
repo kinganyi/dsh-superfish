@@ -22,6 +22,11 @@ const CJK_RANGES: ReadonlyArray<readonly [number, number]> = [
   [0x3040, 0x30ff],
 ];
 
+export function makeSnippet(text: string, maxLen: number = 180): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen)}…`;
+}
+
 export function isCjkChar(char: string): boolean {
   const code = char.charCodeAt(0);
   for (const [low, high] of CJK_RANGES) {

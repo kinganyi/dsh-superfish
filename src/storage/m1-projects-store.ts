@@ -61,6 +61,36 @@ function parseTimelineMeasure(raw: unknown): TimelineMeasure | null {
   return parsed as TimelineMeasure;
 }
 
+const STREAM_SELECT = `SELECT s.*, w.progress_weight, w.updated_at AS weight_updated_at, w.updated_by AS weight_updated_by,
+       b.name AS leader_bot_name
+  FROM sf_streams s
+  LEFT JOIN sf_stream_progress_weights w ON w.project_id = s.project_id AND w.stream_id = s.stream_id
+  LEFT JOIN sf_bots b ON b.bot_id = s.leader_bot_id`;
+
+function mapStreamRow(
+  row: Record<string, unknown>,
+  sessionCount: number,
+  timelines: readonly TimelineLinkView[],
+): StreamView {
+  return {
+    streamId: String(row.stream_id),
+    projectId: String(row.project_id),
+    key: String(row.key),
+    name: String(row.name),
+    description: String(row.description ?? ""),
+    status: String(row.status) as StreamView["status"],
+    leaderBotId: strOrNull(row.leader_bot_id),
+    leaderBotName: strOrNull(row.leader_bot_name),
+    leaderSessionUid: strOrNull(row.leader_session_uid),
+    progressWeight: row.progress_weight == null ? null : Number(row.progress_weight),
+    weightUpdatedAt: strOrNull(row.weight_updated_at),
+    weightUpdatedBy: strOrNull(row.weight_updated_by),
+    sessionCount,
+    progress: computeHonestProgress(timelines),
+    createdAt: String(row.created_at),
+  };
+}
+
 function mapDocRow(r: Record<string, unknown>): DocRecordView {
   return {
     docId: String(r.doc_id),
@@ -180,73 +210,25 @@ export class M1ProjectsStore {
     }
 
     const streamsByProject = new Map<string, StreamView[]>();
-    const streamSql = projectIdFilter
-      ? `SELECT s.*, w.progress_weight, w.updated_at AS weight_updated_at, w.updated_by AS weight_updated_by,
-                b.name AS leader_bot_name
-         FROM sf_streams s
-         LEFT JOIN sf_stream_progress_weights w ON w.project_id = s.project_id AND w.stream_id = s.stream_id
-         LEFT JOIN sf_bots b ON b.bot_id = s.leader_bot_id
-         WHERE s.project_id = ?
-         ORDER BY CASE s.status WHEN 'active' THEN 0 ELSE 1 END, s.created_at ASC`
-      : `SELECT s.*, w.progress_weight, w.updated_at AS weight_updated_at, w.updated_by AS weight_updated_by,
-                b.name AS leader_bot_name
-         FROM sf_streams s
-         LEFT JOIN sf_stream_progress_weights w ON w.project_id = s.project_id AND w.stream_id = s.stream_id
-         LEFT JOIN sf_bots b ON b.bot_id = s.leader_bot_id
-         ORDER BY CASE s.status WHEN 'active' THEN 0 ELSE 1 END, s.created_at ASC`;
+    const streamSql = `${STREAM_SELECT}
+       ${projectIdFilter ? "WHERE s.project_id = ?" : ""}
+       ORDER BY CASE s.status WHEN 'active' THEN 0 ELSE 1 END, s.created_at ASC`;
     const streamRows = projectIdFilter
       ? this.db.prepare(streamSql).all(projectIdFilter)
       : this.db.prepare(streamSql).all();
-    for (const s of streamRows) {
-      const streamId = String(s.stream_id);
-      const pid = String(s.project_id);
-      const arr = streamsByProject.get(pid) ?? [];
-      arr.push({
-        streamId,
-        projectId: pid,
-        key: String(s.key),
-        name: String(s.name),
-        description: String(s.description ?? ""),
-        status: String(s.status) as "active" | "archived",
-        leaderBotId: s.leader_bot_id === null || s.leader_bot_id === undefined ? null : String(s.leader_bot_id),
-        leaderBotName: s.leader_bot_name === null || s.leader_bot_name === undefined ? null : String(s.leader_bot_name),
-        leaderSessionUid: s.leader_session_uid === null || s.leader_session_uid === undefined ? null : String(s.leader_session_uid),
-        progressWeight: s.progress_weight === null || s.progress_weight === undefined ? null : Number(s.progress_weight),
-        weightUpdatedAt: s.weight_updated_at === null || s.weight_updated_at === undefined ? null : String(s.weight_updated_at),
-        weightUpdatedBy: s.weight_updated_by === null || s.weight_updated_by === undefined ? null : String(s.weight_updated_by),
-        sessionCount: streamSessionCount.get(streamId) ?? 0,
-        progress: computeHonestProgress(timelinesByStream.get(streamId) ?? []),
-        createdAt: String(s.created_at),
-      });
-      streamsByProject.set(pid, arr);
+    for (const row of streamRows) {
+      const id = String(row.stream_id);
+      const stream = mapStreamRow(row, streamSessionCount.get(id) ?? 0, timelinesByStream.get(id) ?? []);
+      const list = streamsByProject.get(stream.projectId) ?? [];
+      list.push(stream);
+      streamsByProject.set(stream.projectId, list);
     }
 
     const rootsByProject = new Map<string, ProjectRootView[]>();
-    const rootsSql = projectIdFilter
-      ? `SELECT r.*, s.name AS stream_name
-         FROM sf_project_roots r
-         LEFT JOIN sf_streams s ON s.stream_id = r.stream_id
-         WHERE r.project_id = ?
-         ORDER BY r.created_at ASC`
-      : `SELECT r.*, s.name AS stream_name
-         FROM sf_project_roots r
-         LEFT JOIN sf_streams s ON s.stream_id = r.stream_id
-         ORDER BY r.created_at ASC`;
-    const rootRows = projectIdFilter ? this.db.prepare(rootsSql).all(projectIdFilter) : this.db.prepare(rootsSql).all();
-    for (const r of rootRows) {
-      const pid = String(r.project_id);
-      const arr = rootsByProject.get(pid) ?? [];
-      arr.push({
-        rootId: String(r.root_id),
-        projectId: pid,
-        streamId: r.stream_id === null || r.stream_id === undefined ? null : String(r.stream_id),
-        streamName: r.stream_name === null || r.stream_name === undefined ? null : String(r.stream_name),
-        path: String(r.path),
-        label: String(r.label ?? ""),
-        addedBy: String(r.added_by ?? "owner"),
-        createdAt: String(r.created_at),
-      });
-      rootsByProject.set(pid, arr);
+    for (const root of this.readProjectRoots(projectIdFilter || undefined)) {
+      const list = rootsByProject.get(root.projectId) ?? [];
+      list.push(root);
+      rootsByProject.set(root.projectId, list);
     }
 
     const activeSessionCountByProject = new Map<string, number>();
@@ -340,65 +322,20 @@ export class M1ProjectsStore {
       }));
   }
 
-  private getTimelinesForProject(projectId: string): TimelineLinkView[] {
-    const rows = this.db
-      .prepare(
-        `SELECT tl.*
-         FROM sf_timeline_links tl
-         JOIN sf_sessions s ON s.session_uid = tl.session_uid
-         WHERE s.project_id = ?
-         ORDER BY tl.synced_at DESC`,
-      )
-      .all(projectId);
-    return rows.map((r) => ({
-      linkId: String(r.link_id),
-      dshSessionId: String(r.dsh_session_id),
-      sessionUid: r.session_uid === null ? null : String(r.session_uid),
-      dshTreeId: String(r.dsh_tree_id),
-      treeTitle: String(r.tree_title ?? ""),
-      treeUpdatedAt: r.tree_updated_at === null ? null : String(r.tree_updated_at),
-      metrics: parseTimelineMeasure(r.metrics_json),
-      syncedAt: String(r.synced_at),
-    }));
-  }
-
-  private getTimelinesForStream(streamId: string): TimelineLinkView[] {
-    const rows = this.db
-      .prepare(
-        `SELECT tl.*
-         FROM sf_timeline_links tl
-         JOIN sf_sessions s ON s.session_uid = tl.session_uid
-         WHERE s.stream_id = ?
-         ORDER BY tl.synced_at DESC`,
-      )
-      .all(streamId);
-    return rows.map((r) => ({
-      linkId: String(r.link_id),
-      dshSessionId: String(r.dsh_session_id),
-      sessionUid: r.session_uid === null ? null : String(r.session_uid),
-      dshTreeId: String(r.dsh_tree_id),
-      treeTitle: String(r.tree_title ?? ""),
-      treeUpdatedAt: r.tree_updated_at === null ? null : String(r.tree_updated_at),
-      metrics: parseTimelineMeasure(r.metrics_json),
-      syncedAt: String(r.synced_at),
-    }));
-  }
-
-  listProjectRoots(projectId: string): readonly ProjectRootView[] {
-    const rows = this.db
-      .prepare(
-        `SELECT r.*, s.name AS stream_name
-         FROM sf_project_roots r
-         LEFT JOIN sf_streams s ON s.stream_id = r.stream_id
-         WHERE r.project_id = ?
-         ORDER BY r.created_at ASC`,
-      )
-      .all(projectId);
+  private readProjectRoots(projectId?: string): ProjectRootView[] {
+    const query = this.db.prepare(
+      `SELECT r.*, s.name AS stream_name
+       FROM sf_project_roots r
+       LEFT JOIN sf_streams s ON s.stream_id = r.stream_id
+       ${projectId === undefined ? "" : "WHERE r.project_id = ?"}
+       ORDER BY r.created_at ASC`,
+    );
+    const rows = projectId === undefined ? query.all() : query.all(projectId);
     return rows.map((r) => ({
       rootId: String(r.root_id),
       projectId: String(r.project_id),
-      streamId: r.stream_id === null || r.stream_id === undefined ? null : String(r.stream_id),
-      streamName: r.stream_name === null || r.stream_name === undefined ? null : String(r.stream_name),
+      streamId: strOrNull(r.stream_id),
+      streamName: strOrNull(r.stream_name),
       path: String(r.path),
       label: String(r.label ?? ""),
       addedBy: String(r.added_by ?? "owner"),
@@ -406,47 +343,29 @@ export class M1ProjectsStore {
     }));
   }
 
-  private buildStreamsForProject(projectId: string): readonly StreamView[] {
-    const rows = this.db
-      .prepare(
-        `SELECT s.*, w.progress_weight, w.updated_at AS weight_updated_at, w.updated_by AS weight_updated_by,
-                b.name AS leader_bot_name
-         FROM sf_streams s
-         LEFT JOIN sf_stream_progress_weights w ON w.project_id = s.project_id AND w.stream_id = s.stream_id
-         LEFT JOIN sf_bots b ON b.bot_id = s.leader_bot_id
-         WHERE s.project_id = ?
-         ORDER BY CASE s.status WHEN 'active' THEN 0 ELSE 1 END, s.created_at ASC`,
-      )
-      .all(projectId);
+  listProjectRoots(projectId: string): readonly ProjectRootView[] {
+    return this.readProjectRoots(projectId);
+  }
 
-    return rows.map((s) => {
-      const streamId = String(s.stream_id);
-      const streamTimelines = this.getTimelinesForStream(streamId);
-      const sessionCount = Number(
-        this.db
-          .prepare(
-            `SELECT count(*) AS n FROM sf_sessions s WHERE s.stream_id = ? AND ${VISIBLE_ROOT_SESSION_SQL}`,
-          )
-          .get(streamId)?.n ?? 0,
-      );
-      return {
-        streamId,
-        projectId: String(s.project_id),
-        key: String(s.key),
-        name: String(s.name),
-        description: String(s.description ?? ""),
-        status: String(s.status) as "active" | "archived",
-        leaderBotId: s.leader_bot_id === null || s.leader_bot_id === undefined ? null : String(s.leader_bot_id),
-        leaderBotName: s.leader_bot_name === null || s.leader_bot_name === undefined ? null : String(s.leader_bot_name),
-        leaderSessionUid: s.leader_session_uid === null || s.leader_session_uid === undefined ? null : String(s.leader_session_uid),
-        progressWeight: s.progress_weight === null || s.progress_weight === undefined ? null : Number(s.progress_weight),
-        weightUpdatedAt: s.weight_updated_at === null || s.weight_updated_at === undefined ? null : String(s.weight_updated_at),
-        weightUpdatedBy: s.weight_updated_by === null || s.weight_updated_by === undefined ? null : String(s.weight_updated_by),
-        sessionCount,
-        progress: computeHonestProgress(streamTimelines),
-        createdAt: String(s.created_at),
-      };
-    });
+  /** Mutation readback is one stream. Avoid fetching all streams and doing two reads per sibling. */
+  private readStream(projectId: string, streamId: string): StreamView | null {
+    const row = this.db.prepare(`${STREAM_SELECT} WHERE s.project_id = ? AND s.stream_id = ?`)
+      .get(projectId, streamId);
+    if (!row) return null;
+    const timelines = this.db
+      .prepare(
+        `SELECT tl.*
+         FROM sf_timeline_links tl
+         JOIN sf_sessions s ON s.session_uid = tl.session_uid
+         WHERE s.stream_id = ?
+         ORDER BY tl.synced_at DESC`,
+      )
+      .all(streamId)
+      .map((r) => this.mapTimelineLinkRow(r));
+    const count = this.db.prepare(
+      `SELECT count(*) AS n FROM sf_sessions s WHERE s.stream_id = ? AND ${VISIBLE_ROOT_SESSION_SQL}`,
+    ).get(streamId);
+    return mapStreamRow(row, Number(count?.n ?? 0), timelines);
   }
 
   listKeyResults(projectId: string): readonly ProjectKeyResultView[] {
@@ -1039,7 +958,7 @@ export class M1ProjectsStore {
           .run(projectId, streamId, params.weight, now, params.actorId);
       }
     });
-    return this.buildStreamsForProject(projectId).find((s) => s.streamId === streamId) ?? null;
+    return this.readStream(projectId, streamId);
   }
 
   updateStreamLeader(projectKey: string, streamId: string, leaderBotId: string | null, leaderSessionUid?: string | null): StreamView | null {
@@ -1122,7 +1041,7 @@ export class M1ProjectsStore {
       return pid;
     });
     if (!projectId) return null;
-    return this.buildStreamsForProject(projectId).find((s) => s.streamId === streamId) ?? null;
+    return this.readStream(projectId, streamId);
   }
 
   setProjectGovernance(

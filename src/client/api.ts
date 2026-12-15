@@ -27,15 +27,7 @@ export interface ApiEnvelope<T> {
   readonly meta: { readonly ts: string; readonly durationMs: number };
 }
 
-export interface DbHealthDto {
-  readonly db: "control" | "memory" | "corpus";
-  readonly ok: boolean;
-  readonly version: number;
-  readonly migrationsApplied: number;
-  readonly journalMode: string;
-  readonly foreignKeys: boolean;
-  readonly detail: string;
-}
+export type DbHealthDto = import("../domain/types.ts").DbMigrationHealth;
 
 export interface HealthDto {
   readonly ok: boolean;
@@ -57,30 +49,7 @@ export interface HealthDto {
   readonly storageLocations?: StorageLocationsConfigDto;
 }
 
-export interface OverviewDto {
-  readonly schemaEdition: string;
-  readonly dataDir: string;
-  readonly flagshipBot: { readonly botId: string; readonly name: string } | null;
-  readonly counts: {
-    readonly projects: number;
-    readonly streams: number;
-    readonly docs: number;
-    readonly bots: number;
-    readonly functions: number;
-    readonly functionSteps: number;
-    readonly functionCases: number;
-    readonly sessions: number;
-    readonly activeSessions: number;
-    readonly events: number;
-    readonly audits: number;
-    readonly memories: number;
-    readonly vaultDocs: number;
-    readonly vaultBrokenLinks: number;
-    readonly readyDecisions: number;
-    readonly brewingDecisions: number;
-    readonly executors: number;
-  };
-}
+export type OverviewDto = import("../domain/types.ts").OverviewSummary;
 
 export interface DoctorDto {
   readonly ok: boolean;
@@ -110,42 +79,11 @@ export interface DoctorDto {
   readonly storageReconcile?: StorageReconcileReportDto | null;
 }
 
-export interface HonestProgressDto {
-  readonly state: "not_started" | "in_progress" | "done";
-  readonly label: string;
-  readonly fraction: number | null;
-  readonly totalLeaves: number;
-  readonly doneLeaves: number;
-  readonly activeLeaves: number;
-  readonly blockedLeaves: number;
-}
+export type HonestProgressDto = import("../domain/projects.ts").HonestProgress;
 
-export interface ProjectRootDto {
-  readonly rootId: string;
-  readonly projectId: string;
-  readonly streamId: string | null;
-  readonly streamName: string | null;
-  readonly path: string;
-  readonly label: string;
-  readonly addedBy: string;
-  readonly createdAt: string;
-}
+export type ProjectRootDto = import("../domain/projects.ts").ProjectRootView;
 
-export interface ProjectKeyResultDto {
-  readonly krId: string;
-  readonly projectId: string;
-  readonly streamId: string | null;
-  readonly streamName: string | null;
-  readonly title: string;
-  readonly acceptance: string;
-  readonly status: "pending" | "in_progress" | "at_risk" | "achieved";
-  readonly ownerBotId: string | null;
-  readonly ownerBotName: string | null;
-  readonly progressPct: number;
-  readonly updatedBy: string;
-  readonly createdAt: string;
-  readonly updatedAt: string;
-}
+export type ProjectKeyResultDto = import("../domain/projects.ts").ProjectKeyResultView;
 
 export interface QuestionTicketDto {
   readonly ticketId: string;
@@ -178,26 +116,7 @@ export interface QuestionTicketDto {
   readonly resolvedAt: string | null;
 }
 
-export interface ProjectSummaryDto {
-  readonly projectId: string;
-  readonly key: string;
-  readonly name: string;
-  readonly type: "code" | "content" | "ops" | "mixed";
-  readonly contentKind: "video" | "article" | null;
-  readonly status: "active" | "paused" | "archived";
-  readonly rootPath: string | null;
-  readonly roots: readonly ProjectRootDto[];
-  readonly defaultBotId: string | null;
-  readonly defaultBotName: string | null;
-  readonly leaderQuestionIntercept: boolean;
-  readonly streamCount: number;
-  readonly activeSessionCount: number;
-  readonly docCount: number;
-  readonly keyResultCount: number;
-  readonly openHumanQuestions: number;
-  readonly progress: HonestProgressDto;
-  readonly updatedAt: string;
-}
+export type ProjectSummaryDto = import("../domain/projects.ts").ProjectSummaryView;
 
 export interface DeleteProjectResultDto {
   readonly projectId: string;
@@ -212,38 +131,9 @@ export interface DeleteProjectResultDto {
   readonly detachedTickets: number;
 }
 
-export interface StreamDto {
-  readonly streamId: string;
-  readonly projectId: string;
-  readonly key: string;
-  readonly name: string;
-  readonly description: string;
-  readonly status: "active" | "archived";
-  readonly leaderBotId: string | null;
-  readonly leaderBotName: string | null;
-  readonly leaderSessionUid: string | null;
-  readonly progressWeight: number | null;
-  readonly weightUpdatedAt: string | null;
-  readonly weightUpdatedBy: string | null;
-  readonly sessionCount: number;
-  readonly progress: HonestProgressDto;
-  readonly createdAt: string;
-}
+export type StreamDto = import("../domain/projects.ts").StreamView;
 
-export interface DocRecordDto {
-  readonly docId: string;
-  readonly projectId: string | null;
-  readonly scopeKind: string;
-  readonly scopeId: string;
-  readonly path: string;
-  readonly title: string;
-  readonly kind: string;
-  readonly version: number;
-  readonly sha256: string;
-  readonly status: "active" | "removed";
-  readonly createdAt: string;
-  readonly updatedAt: string;
-}
+export type DocRecordDto = import("../domain/projects.ts").DocRecordView;
 
 export interface TimelineMeasureDto {
   readonly progress: number;
@@ -289,25 +179,9 @@ export interface PresenceDto {
   readonly updatedAt: string;
 }
 
-export interface ScopeOverlapDto {
-  readonly sessionA: string;
-  readonly sessionB: string;
-  readonly scopeA: string;
-  readonly scopeB: string;
-  readonly reason: string;
-}
+export type ScopeOverlapDto = import("../domain/projects.ts").ScopeOverlapWarning;
 
-export interface RoomDto {
-  readonly roomId: string;
-  readonly projectId: string | null;
-  readonly name: string;
-  readonly topic: string;
-  readonly status: "active" | "archived";
-  readonly messageCount: number;
-  readonly lastMessageAt: string | null;
-  readonly createdBy: string;
-  readonly createdAt: string;
-}
+export type RoomDto = import("../domain/projects.ts").RoomView;
 
 export type ProjectMemberRole = "pm" | "leader" | "worker";
 export type ProjectMemberStatus = "active" | "inactive";
@@ -335,25 +209,7 @@ export interface ProjectMembershipDto {
 
 export type GoalProposalStatus = "proposed" | "approved" | "rejected" | "superseded" | "withdrawn";
 
-export interface GoalProposalDto {
-  readonly proposalId: string;
-  readonly projectId: string;
-  readonly baseDocId: string | null;
-  readonly baseVersion: number;
-  readonly title: string;
-  readonly proposedContent: string;
-  readonly rationale: string;
-  readonly sourceMessageId: string | null;
-  readonly proposedByKind: "bot" | "human" | "panel";
-  readonly proposedById: string;
-  readonly status: GoalProposalStatus;
-  readonly appliedDocId: string | null;
-  readonly decidedBy: string | null;
-  readonly decidedAt: string | null;
-  readonly decisionNote: string;
-  readonly createdAt: string;
-  readonly updatedAt: string;
-}
+export type GoalProposalDto = import("../domain/project-governance.ts").GoalProposalView;
 
 export type RoomMessageDeliveryStatus =
   | "recorded"
@@ -368,13 +224,7 @@ export type RoomMessageDeliveryStatus =
 export type SteeringTargetDeliveryStatus = "queued" | "delivered" | "unavailable" | "failed" | "skipped";
 
 /** One image attached to a steering-room message (`dataUrl` is a `data:image/...` URL). */
-export interface RoomMessageAttachmentDto {
-  readonly id: string;
-  readonly name: string;
-  readonly mime: string;
-  readonly size: number;
-  readonly dataUrl: string;
-}
+export type RoomMessageAttachmentDto = import("../domain/projects.ts").RoomMessageAttachment;
 
 export interface RoomMessageDto {
   readonly messageId: string;
@@ -423,28 +273,7 @@ export interface ProjectRosterDto {
   readonly steeringMessages: readonly RoomMessageDto[];
 }
 
-export interface ProjectPatrolReportDto {
-  readonly projectId: string;
-  readonly projectName: string;
-  readonly overallProgress: HonestProgressDto;
-  readonly streams: ReadonlyArray<{
-    readonly streamId: string;
-    readonly name: string;
-    readonly leaderBotName: string | null;
-    readonly weight: number | null;
-    readonly progress: HonestProgressDto;
-    readonly sessionCount: number;
-    readonly openTickets: number;
-    readonly alert: string | null;
-  }>;
-  readonly awaitingHumanTickets: number;
-  readonly routedLeaderTickets: number;
-  readonly keyResultsSummary: {
-    readonly total: number;
-    readonly achieved: number;
-    readonly atRisk: number;
-  };
-}
+export type ProjectPatrolReportDto = import("../domain/projects.ts").ProjectPatrolReport;
 
 export interface ProjectDetailDto {
   readonly project: ProjectSummaryDto;
@@ -487,19 +316,7 @@ export interface DocContentDto {
   readonly diff?: ReadonlyArray<{ readonly kind: "same" | "add" | "remove"; readonly text: string }>;
 }
 
-export interface BotVersionDto {
-  readonly versionId: string;
-  readonly botId: string;
-  readonly version: number;
-  readonly promptDocId: string | null;
-  readonly promptText: string;
-  readonly whenText: string;
-  readonly expectedText: string;
-  readonly avoidText: string;
-  readonly avoidFrozen: boolean;
-  readonly createdBy: string;
-  readonly createdAt: string;
-}
+export type BotVersionDto = import("../domain/bots-functions.ts").BotVersionView;
 
 export interface BotWriterDto {
   readonly writerId: string;
@@ -570,13 +387,7 @@ export interface FunctionStepDto {
   readonly evidenceRequired: boolean;
 }
 
-export interface FunctionStepDraftDto {
-  readonly ordinal?: number;
-  readonly title: string;
-  readonly instruction: string;
-  readonly acceptance: string;
-  readonly evidenceRequired?: boolean;
-}
+export type FunctionStepDraftDto = import("../domain/bots-functions.ts").FunctionStepDraft;
 
 export interface FunctionRevisionDto {
   readonly revisionId: string;
@@ -749,16 +560,7 @@ export interface VaultDocDetailDto extends VaultDocSummaryDto {
   }>;
 }
 
-export interface VaultBrokenLinkDto {
-  readonly linkId: string;
-  readonly docId: string;
-  readonly docTitle: string;
-  readonly docRelPath: string;
-  readonly lineNo: number;
-  readonly targetRaw: string;
-  readonly resolution: "missing" | "ambiguous";
-  readonly candidates: readonly string[];
-}
+export type VaultBrokenLinkDto = import("../domain/vault-push.ts").VaultBrokenLinkView;
 
 export interface VaultImportBatchDto {
   readonly batchId: string;
@@ -846,38 +648,9 @@ export interface ProvenanceGraphDto {
   readonly hop2: readonly ProvenanceEdgeDto[];
 }
 
-export interface PreflightCheckDto {
-  readonly passed: boolean;
-  readonly structureOk: boolean;
-  readonly sizeOk: boolean;
-  readonly conflictCount: number;
-  readonly conflictSummary: string | null;
-  readonly replayTotalCases: number;
-  readonly replayPassedCases: number;
-  readonly replayFailedTitles: readonly string[];
-  readonly coldStart: boolean;
-  readonly rateLimited?: boolean;
-  readonly snoozed?: boolean;
-  readonly snoozedAt?: string | null;
-  readonly replayUnverifiedCount?: number;
-  readonly replayNote?: string | null;
-  readonly blockingReason: string | null;
-}
+export type PreflightCheckDto = import("../domain/decision-evolution.ts").PreflightCheckSummary;
 
-export interface HumanStoryCardDto {
-  readonly headline: string;
-  readonly originStory: string;
-  readonly evidenceBasis: string;
-  readonly proposedTitle: string;
-  readonly proposedBody: string;
-  readonly impactSummary: string;
-  readonly safetyBadge: string;
-  readonly preflightBadge?: string;
-  readonly preflightSummary?: string;
-  readonly coldStartNote: string | null;
-  readonly provenanceKind: "admission" | "memory" | "function" | "vault_doc";
-  readonly provenanceId: string;
-}
+export type HumanStoryCardDto = import("../domain/decision-evolution.ts").HumanStoryCard;
 
 export interface DecisionProposalDto {
   readonly proposalId: string;
@@ -986,48 +759,13 @@ export interface SyncHostSessionsDto {
   readonly skippedSubagentOrBlank: number;
 }
 
-export interface AnalysisOverviewDto {
-  readonly vaultTotalDocs: number;
-  readonly vaultAnalyzedDocs: number;
-  readonly corpusTotalSegments: number;
-  readonly corpusTriagedSegments: number;
-  readonly corpusHighValueSegments: number;
-  readonly corpusJunkSegments: number;
-  readonly analystSessionsExcluded: number;
-  readonly recentBatches: readonly AnalysisBatchDto[];
-}
+export type AnalysisOverviewDto = import("../domain/decision-evolution.ts").AnalysisOverviewView;
 
-export interface HumanSignalDto {
-  readonly signalId: string;
-  readonly kind: "edit_diff" | "reject_reason" | "snooze" | "case_tag" | "outcome_ack";
-  readonly targetKind: string;
-  readonly targetId: string;
-  readonly actor: string;
-  readonly summary: string;
-  readonly distilledStatus: "pending" | "distilled" | "skipped";
-  readonly distilledCaseId: string | null;
-  readonly createdAt: string;
-}
+export type HumanSignalDto = import("../domain/decision-evolution.ts").HumanSignalView;
 
-export interface EvolutionMetricsDto {
-  readonly readyCount: number;
-  readonly brewingCount: number;
-  readonly adoptedTotal: number;
-  readonly editAdoptedTotal: number;
-  readonly rejectedTotal: number;
-  readonly signalsDistilled: number;
-  readonly activeCases: number;
-}
+export type EvolutionMetricsDto = import("../domain/decision-evolution.ts").EvolutionMetrics;
 
-export interface EvolutionInboxDto {
-  readonly ready: readonly DecisionProposalDto[];
-  readonly brewing: readonly DecisionProposalDto[];
-  readonly highRiskApprovals: readonly PendingApprovalCardDto[];
-  readonly metrics: EvolutionMetricsDto;
-  readonly recentSignals: readonly HumanSignalDto[];
-  readonly analysisOverview: AnalysisOverviewDto;
-  readonly maxReadyPerScope: number;
-}
+export type EvolutionInboxDto = import("../domain/decision-evolution.ts").EvolutionInboxView;
 
 export interface AiTaskDto {
   readonly taskId: string;
@@ -1097,11 +835,7 @@ export interface ExecutorDispatchResultDto {
   readonly dryRun?: boolean;
 }
 
-export interface AiBudgetDto {
-  readonly scope: string;
-  readonly limitUnits: number;
-  readonly updatedAt: string;
-}
+export type AiBudgetDto = import("../domain/executors-policy.ts").AiBudgetView;
 
 export interface DeciderDto {
   readonly deciderId: string;
@@ -1193,41 +927,11 @@ export type CorpusIngestTokenChannelKindDto =
   | "im_channel"
   | "cli_executor";
 
-export interface CorpusTieringConfigDto {
-  readonly hotRetentionDays: number;
-  readonly hotMaxBytes: number;
-  readonly toolSummaryRetentionDays: number;
-  readonly includeReasoning: boolean;
-}
+export type CorpusTieringConfigDto = import("../domain/corpus-v3.ts").CorpusTieringConfig;
 
-export interface CorpusVolumeDto {
-  readonly volumeId: string;
-  readonly label: string;
-  readonly fileName: string;
-  readonly absPath: string;
-  readonly status: CorpusVolumeStatusDto;
-  readonly minOccurredAt: string | null;
-  readonly maxOccurredAt: string | null;
-  readonly sessionCount: number;
-  readonly segmentCount: number;
-  readonly sizeBytes: number;
-  readonly sha256: string;
-  readonly sealedAt: string;
-  readonly checkedAt: string;
-}
+export type CorpusVolumeDto = import("../domain/corpus-v3.ts").CorpusVolumeView;
 
-export interface BackfillProgressDto {
-  readonly running: boolean;
-  readonly totalFiles: number;
-  readonly processedFiles: number;
-  readonly totalSegmentsAdded: number;
-  readonly currentAdapter: CorpusAdapterIdDto | null;
-  readonly currentFile: string | null;
-  readonly startedAt: string | null;
-  readonly updatedAt: string | null;
-  readonly lastCompletedAt: string | null;
-  readonly lastError: string | null;
-}
+export type BackfillProgressDto = import("../domain/corpus-v3.ts").BackfillProgressView;
 
 export interface CorpusAdapterBaseDto {
   readonly displayName: string;
@@ -1247,23 +951,7 @@ export interface CorpusAdapterStatusDto extends CorpusAdapterBaseDto {
   readonly backfillProgress: BackfillProgressDto | null;
 }
 
-export interface CorpusStorageOverviewDto {
-  readonly corpusRoot: string;
-  readonly hotDbPath: string;
-  readonly hotDbBytes: number;
-  readonly hotMaxBytes: number;
-  readonly hotUsageRatio: number;
-  readonly dialogueSegments: number;
-  readonly toolSummarySegments: number;
-  readonly totalSessions: number;
-  readonly coldVolumes: readonly CorpusVolumeDto[];
-  readonly missingVolumesCount: number;
-  readonly degradedCount: number;
-  readonly tombstonesCount: number;
-  readonly tieringConfig: CorpusTieringConfigDto;
-  readonly adapters: readonly CorpusAdapterStatusDto[];
-  readonly backfill: BackfillProgressDto;
-}
+export type CorpusStorageOverviewDto = import("../domain/corpus-v3.ts").CorpusStorageOverview;
 
 export interface CorpusAdapterPersistedStateDto extends CorpusAdapterBaseDto {
   readonly adapterId: string;
@@ -1384,28 +1072,7 @@ export type RelocationPhaseDto =
 
 export type RelocationJobStatusDto = "running" | "done" | "failed" | "aborted";
 
-export interface RelocationJobDto {
-  readonly jobId: string;
-  readonly kind: ManagedStorageKindDto;
-  readonly sourcePath: string;
-  readonly targetPath: string;
-  readonly phase: RelocationPhaseDto;
-  readonly status: RelocationJobStatusDto;
-  readonly totalFiles: number;
-  readonly copiedFiles: number;
-  readonly verifiedFiles: number;
-  readonly totalBytes: number;
-  readonly copiedBytes: number;
-  readonly percent: number;
-  readonly currentFile: string | null;
-  readonly cleanupSource: boolean;
-  readonly startedAt: string;
-  readonly updatedAt: string;
-  readonly finishedAt: string | null;
-  readonly errorCode: string | null;
-  readonly errorMessage: string | null;
-  readonly warnings: readonly string[];
-}
+export type RelocationJobDto = import("../domain/storage-location.ts").RelocationJobView;
 
 export interface StorageLocationsOverviewDto {
   readonly locations: StorageLocationsConfigDto;
@@ -1413,18 +1080,7 @@ export interface StorageLocationsOverviewDto {
   readonly history: readonly RelocationJobDto[];
 }
 
-export interface RelocationPreflightResultDto {
-  readonly ok: boolean;
-  readonly sourcePath: string;
-  readonly targetPath: string;
-  readonly targetExists: boolean;
-  readonly targetNonEmpty: boolean;
-  readonly totalFiles: number;
-  readonly totalBytes: number;
-  readonly requiredBytes: number;
-  readonly availableBytes: number;
-  readonly issues: readonly string[];
-}
+export type RelocationPreflightResultDto = import("../domain/storage-location.ts").RelocationPreflightResult;
 
 export interface StartStorageRelocationResultDto {
   readonly jobId: string;
@@ -1452,27 +1108,9 @@ export interface DiskReconcileIssueDto {
   readonly detectedAt: string;
 }
 
-export interface StorageReconcileReportDto {
-  readonly checkedAt: string;
-  readonly corpusRoot: string;
-  readonly vaultRoot: string;
-  readonly corpusHotPresent: boolean;
-  readonly vaultRootPresent: boolean;
-  readonly vaultMissingDocsCount: number;
-  readonly corpusMissingVolumesCount: number;
-  readonly corpusDeletedSourcesCount: number;
-  readonly issues: readonly DiskReconcileIssueDto[];
-}
+export type StorageReconcileReportDto = import("../domain/storage-location.ts").StorageReconcileReport;
 
-export interface VaultMissingDocDto {
-  readonly docId: string;
-  readonly relPath: string;
-  readonly title: string;
-  readonly currentVersion: number;
-  readonly missingSince: string | null;
-  readonly hasSnapshot: boolean;
-  readonly lastCheckedAt: string | null;
-}
+export type VaultMissingDocDto = import("../domain/storage-location.ts").VaultMissingDocView;
 
 export interface StorageReconcileOverviewDto {
   readonly report: StorageReconcileReportDto;
@@ -1565,28 +1203,7 @@ export type AttentionStatusDto =
 
 export type AttentionDeliveryModeDto = "immediate" | "digest" | "silent";
 
-export interface AttentionItemDto {
-  readonly attentionId: string;
-  readonly kind: AttentionKindDto;
-  readonly targetKind: AttentionTargetKindDto;
-  readonly targetId: string;
-  readonly sourceKind: string;
-  readonly sourceId: string;
-  readonly projectId: string | null;
-  readonly priority: number;
-  readonly status: AttentionStatusDto;
-  readonly deliveryMode: AttentionDeliveryModeDto;
-  readonly reason: string;
-  readonly dedupKey: string;
-  readonly dedupCount: number;
-  readonly topicKey: string;
-  readonly createdAt: string;
-  readonly dueAt: string | null;
-  readonly deliveredAt: string | null;
-  readonly ackedAt: string | null;
-  readonly expiresAt: string | null;
-  readonly digestId: string | null;
-}
+export type AttentionItemDto = import("../domain/storage-port.ts").AttentionItemView;
 
 export type NotificationStyleDto = "notify" | "direct";
 
@@ -1629,59 +1246,17 @@ export interface ChannelDispatchResultDto {
 export type BrainGraphDepth = 1 | 2 | 3 | "all";
 export type BrainGraphNodeKind = "vault_doc" | "function" | "memory";
 
-export interface BrainGraphNodeDto {
-  readonly id: string;
-  readonly label: string;
-  readonly kind: BrainGraphNodeKind;
-  readonly groupKey: string;
-  readonly colorTag: string;
-  readonly degree: number;
-  readonly hop: number;
-  readonly meta: Readonly<Record<string, unknown>>;
-}
+export type BrainGraphNodeDto = import("../domain/cognitive-graph.ts").BrainGraphNode;
 
-export interface BrainGraphEdgeDto {
-  readonly id: string;
-  readonly from: string;
-  readonly to: string;
-  readonly rel: string;
-  readonly weight: number;
-  readonly dashed: boolean;
-}
+export type BrainGraphEdgeDto = import("../domain/cognitive-graph.ts").BrainGraphEdge;
 
-export interface BrainGraphSideDto {
-  readonly nodes: readonly BrainGraphNodeDto[];
-  readonly edges: readonly BrainGraphEdgeDto[];
-  readonly availableTags: readonly string[];
-  readonly depth: BrainGraphDepth;
-  readonly totalNodesInDb: number;
-  readonly truncated: boolean;
-}
+export type BrainGraphSideDto = import("../domain/cognitive-graph.ts").BrainGraphSide;
 
-export interface DualBrainGraphDto {
-  readonly human: BrainGraphSideDto;
-  readonly ai: BrainGraphSideDto;
-  readonly stats: {
-    readonly humanTotalDocs: number;
-    readonly humanTotalLinks: number;
-    readonly humanTotalTags: number;
-    readonly aiTotalFunctions: number;
-    readonly aiPublishedFunctions: number;
-    readonly aiTotalMemories: number;
-    readonly aiTotalLinks: number;
-  };
-}
+export type DualBrainGraphDto = import("../domain/cognitive-graph.ts").DualBrainGraphView;
 
-export interface VaultTagStatDto {
-  readonly tag: string;
-  readonly count: number;
-  readonly sources: readonly ("frontmatter" | "inline")[];
-}
+export type VaultTagStatDto = import("../domain/cognitive-graph.ts").VaultTagStatView;
 
-export interface VaultTagBackfillDto {
-  readonly docsScanned: number;
-  readonly tagsInserted: number;
-}
+export type VaultTagBackfillDto = import("../domain/cognitive-graph.ts").VaultTagBackfillResult;
 
 export interface BuildMemoryLinksBatchDto {
   readonly entriesScanned: number;
@@ -1712,6 +1287,10 @@ export async function fetchSuperfish<T>(
 ): Promise<FetchResult<T>> {
   const { timeoutMs: explicitTimeoutMs, ...requestInit } = init ?? {};
   const method = (requestInit.method ?? "GET").toUpperCase();
+  // Private conversations and archive downloads never enter the shared renderer SWR cache.
+  if (path === "/companion" || path.startsWith("/companion/")) {
+    return executeSuperfishRequest<T>(path, requestInit, explicitTimeoutMs);
+  }
   const isReadRequest = method === "GET";
   const externalSignal = requestInit.signal ?? null;
   // Sharing one promise is only safe for side-effect-free reads that the caller

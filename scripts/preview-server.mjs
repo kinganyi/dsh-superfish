@@ -121,7 +121,7 @@ async function main() {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>SuperFish v2.3 — Live Console Preview</title>
+  <title>SuperFish · 本机隔离预览</title>
   <style>
     html, body, #root { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
   </style>

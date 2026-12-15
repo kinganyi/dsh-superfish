@@ -53,10 +53,40 @@ export interface HumanStoryCard {
   readonly provenanceId: string;
 }
 
+export const EVOLUTION_PROPOSAL_KINDS = ["rule", "lesson", "procedure", "preference"] as const;
+export type EvolutionProposalKind = (typeof EVOLUTION_PROPOSAL_KINDS)[number];
+
+export function isEvolutionProposalKind(kind: string): kind is EvolutionProposalKind {
+  return (EVOLUTION_PROPOSAL_KINDS as readonly string[]).includes(kind);
+}
+
+/** Permissive analysis / judge paths only. Role memory writes must reject invalid kinds. */
+export function parseEvolutionProposalKind(kind: string): EvolutionProposalKind {
+  return isEvolutionProposalKind(kind) ? kind : "lesson";
+}
+
+/** AI-produced tags preserve first spelling and order. Each entrypoint keeps its own cap. */
+export function uniqueProposalTags(raw: unknown, limit: 16 | 20): readonly string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const clean = item.trim().slice(0, 48);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
 export interface DecisionProposalView {
   readonly proposalId: string;
   readonly scopeId: string;
-  readonly kind: "rule" | "lesson" | "procedure" | "preference";
+  readonly kind: EvolutionProposalKind;
   readonly riskTier: ProposalRiskTier;
   readonly title: string;
   readonly body: string;
@@ -108,7 +138,8 @@ export interface PendingApprovalCardView {
 }
 
 export type AnalysisBatchPhase = "queued" | "running_llm" | "reporting" | "done" | "failed" | "aborted";
-export type AnalysisGroupKind = "vault_analysis" | "corpus_triage" | "corpus_distill" | "memory_consolidate";
+export const ANALYSIS_GROUP_KINDS = ["vault_analysis", "corpus_triage", "corpus_distill", "memory_consolidate"] as const;
+export type AnalysisGroupKind = (typeof ANALYSIS_GROUP_KINDS)[number];
 
 export interface VaultCategoryVocabularyItem {
   readonly category: string;
@@ -146,7 +177,48 @@ export interface AnalysisBatchView {
   readonly updatedAt: string;
 }
 
-export interface AnalysisBatchProgressPatch {
+export interface AiTaskRowView {
+  readonly taskId: string;
+  readonly kind: string;
+  readonly scope: string;
+  readonly payload: Record<string, unknown>;
+  readonly status: "queued" | "running" | "parked" | "done" | "failed" | "expired";
+  readonly estimateUnits: number;
+  readonly actualUnits: number | null;
+  readonly deciderId: string | null;
+  readonly targetRef: string | null;
+  readonly parkReason: string | null;
+  readonly result: Record<string, unknown>;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface AnalysisProposalInput {
+  readonly scopeId: string;
+  readonly kind: EvolutionProposalKind;
+  readonly title: string;
+  readonly body: string;
+  readonly tags?: readonly string[];
+  readonly sourceRefs?: readonly unknown[];
+  readonly supersedesEntryId?: string | null;
+}
+
+export interface AnalysisBatchItems {
+  readonly classifications?: ReadonlyArray<{
+    readonly docId: string;
+    readonly category: string;
+    readonly summary?: string;
+  }>;
+  readonly triageVerdicts?: ReadonlyArray<{
+    readonly segmentId: number;
+    readonly verdict: "high_value" | "junk" | "skip";
+    readonly reason?: string;
+    readonly botId?: string | null;
+  }>;
+  readonly proposals?: readonly AnalysisProposalInput[];
+}
+
+export interface AnalysisBatchProgressPatch extends AnalysisBatchItems {
   readonly processedCount?: number;
   readonly phase?: AnalysisBatchPhase;
   readonly currentLabel?: string;
@@ -165,26 +237,6 @@ export interface AnalysisBatchProgressPatch {
   }>;
   readonly startedAt?: string | null;
   readonly finishedAt?: string | null;
-  readonly classifications?: ReadonlyArray<{
-    readonly docId: string;
-    readonly category: string;
-    readonly summary?: string;
-  }>;
-  readonly triageVerdicts?: ReadonlyArray<{
-    readonly segmentId: number;
-    readonly verdict: "high_value" | "junk" | "skip";
-    readonly reason?: string;
-    readonly botId?: string | null;
-  }>;
-  readonly proposals?: ReadonlyArray<{
-    readonly scopeId: string;
-    readonly kind: "rule" | "lesson" | "procedure" | "preference";
-    readonly title: string;
-    readonly body: string;
-    readonly tags?: readonly string[];
-    readonly sourceRefs?: readonly unknown[];
-    readonly supersedesEntryId?: string | null;
-  }>;
 }
 
 export interface AnalysisOverviewView {
@@ -524,7 +576,7 @@ export function distillEditPreference(originalBody: string, editedBody: string):
  */
 export interface JudgeVerdict {
   readonly action: "NONE" | "NEW" | "REVISE";
-  readonly kind?: "rule" | "lesson" | "procedure" | "preference";
+  readonly kind?: EvolutionProposalKind;
   readonly scopeId?: string;
   readonly title?: string;
   readonly body?: string;
@@ -607,7 +659,7 @@ export function parseJudgeVerdict(rawText: string):
     return { ok: false, reason: "missing_title_or_body" };
   }
   const rawKind = String(sourceObj.kind ?? obj.kind ?? (nestedDraft || obj.hasPreference === true ? "preference" : "lesson"));
-  const kind = (["rule", "lesson", "procedure", "preference"].includes(rawKind) ? rawKind : "lesson") as JudgeVerdict["kind"];
+  const kind = parseEvolutionProposalKind(rawKind);
   const scopeCandidate =
     typeof sourceObj.scopeId === "string" && sourceObj.scopeId.trim()
       ? sourceObj.scopeId.trim()

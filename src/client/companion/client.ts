@@ -1,0 +1,46 @@
+import type {
+  CompanionArchive, CompanionMessage, CompanionPreferences, CompanionProfile,
+  CompanionQuestion, CompanionRecord, CompanionRecordInput, CompanionThread, CompanionTurn,
+} from "../../domain/companion.ts";
+import type { HomeSnapshot } from "../../domain/home.ts";
+import { fetchSuperfish, jsonRequestInit } from "../api.ts";
+
+export const labels = { memory: "共同记忆", commitment: "约定", reflection: "自我观察", origin: "诞生之前" } as const;
+export type Kind = keyof typeof labels;
+export type Shelf = Kind | "threads";
+
+function request<T>(path: string, body?: unknown, signal?: AbortSignal) {
+  return fetchSuperfish<T>("/companion" + path, {
+    ...(body ? jsonRequestInit(body) : {}), signal,
+    timeoutMs: path === "/ask" ? 76000 : 15000,
+  });
+}
+export const personal = {
+  home: () => request<HomeSnapshot>(""),
+  threads: (query: string) => request<CompanionThread[]>("/threads?" + query),
+  records: (query: string) => request<CompanionRecord[]>("/records?" + query),
+  messages: (thread: string, offset = 0) => request<CompanionMessage[]>("/messages?thread=" + encodeURIComponent(thread) + "&offset=" + offset),
+  message: (id: string) => request<CompanionMessage | null>("/message?id=" + encodeURIComponent(id)),
+  turn: (q: CompanionQuestion, signal: AbortSignal) => request<CompanionTurn>("/ask", q, signal),
+  history: (id: string) => request<CompanionRecord[]>("/history?id=" + encodeURIComponent(id)),
+  save: (body: CompanionRecordInput) => request<CompanionRecord>("/save", body),
+  preferences: (body: CompanionPreferences) => request<CompanionProfile>("/preferences", body),
+  forget: (id: string) => request<boolean>("/forget", {id}),
+  deleteThread: (id: string) => request<boolean>("/delete-thread", {id}),
+  export: () => request<CompanionArchive>("/export"),
+};
+
+export function localTime(iso?: string | null, input = false) {
+  if (!iso) return "";
+  if (iso.length === 10) return iso + (input ? "T00:00" : "");
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return "";
+  const wall = new Date(date.getTime() - date.getTimezoneOffset() * 60000);
+  const stamp = wall.toISOString().slice(0,16);
+  return input ? stamp : stamp.replace("T"," ");
+}
+export function modelLabel(data: HomeSnapshot) {
+  const {modelRef} = data.profile;
+  if (modelRef === "local" || !data.hasRuntime) return "本地查询";
+  return (modelRef || data.defaultRef)?.replace(/^model:/,"") || "本地查询";
+}

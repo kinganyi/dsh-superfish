@@ -24,7 +24,7 @@ import {
   MAX_STEERING_HOPS,
   resolveCallerProjectRole,
 } from "../domain/project-governance.ts";
-import type { QuestionAnswerItem } from "../domain/projects.ts";
+import type { QuestionAnswerItem, QuestionTicketView } from "../domain/projects.ts";
 import { buildAnalysisToolDefinitions } from "./analysis-tools.ts";
 import type { ChannelNotifier } from "./channel-notifier.ts";
 import { buildCorpusToolDefinitions } from "./corpus-tools.ts";
@@ -46,6 +46,7 @@ import {
   type DshToolDefinitionLike,
   type DshToolExecContextLike,
   type SteeringToolsDisposer,
+  type TrustedToolActorResult,
 } from "./tool-primitives.ts";
 
 export {
@@ -77,6 +78,61 @@ export interface SteeringToolsDeps extends SteeringCoreToolsDeps {
     readonly sessionUid: string | null;
   }) => void;
   readonly canReadOwnerPrivateCorpus?: (actorId: string) => boolean;
+}
+
+/**
+ * Resolve ticket authority once, independently of the requested transition.
+ * null is a hard cross-project denial; no project details are fetched on that path.
+ * Callers still enforce their own source-asker, terminal-state and escalation rules.
+ */
+function ticketActorRoles(
+  engine: EngineForTools,
+  ticket: QuestionTicketView,
+  projectId: string,
+  actor: Extract<TrustedToolActorResult, { ok: true }>,
+  claimedBotId: unknown,
+  exec: DshToolExecContextLike | undefined,
+) {
+  const session = actor.hostSessionId ? engine.getSessionByHostId("dsh", actor.hostSessionId) : null;
+  const callerSessionProjectId = session?.ok && session.data ? session.data.projectId : null;
+  if (actor.hostSessionId !== null && callerSessionProjectId !== null && callerSessionProjectId !== projectId) {
+    return null;
+  }
+
+  const memRes = engine.listProjectMemberships(projectId);
+  const memberships = memRes.ok ? memRes.data : [];
+  const project = engine.getProjectDetail(projectId);
+  const caller = resolveCallerProjectRole({
+    memberships,
+    defaultBotId: project.ok ? project.data.project.defaultBotId : null,
+    targetProjectId: projectId,
+    callerSessionProjectId,
+    actorId: actor.actorId,
+    sessionUid: actor.sessionUid,
+    hostSessionId: actor.hostSessionId,
+    hasHostExec: exec !== undefined,
+    claimedCallerBotId: typeof claimedBotId === "string" ? claimedBotId.trim() : "",
+    allowUnverifiedDefaultPm: false,
+  });
+
+  // A shared bot ID alone does not override a designated host session.
+  const matchesDesignatedLeader = (): boolean => {
+    if (ticket.leaderSessionUid !== null && ticket.leaderSessionUid === actor.sessionUid) return true;
+    if (ticket.leaderBotId === null || ticket.leaderBotId !== actor.actorId) return false;
+    if (actor.hostSessionId === null) return true;
+    if (ticket.leaderSessionUid !== null) return false;
+    const pinned = memberships.find(
+      (m) => m.status === "active" && m.role === "leader" && m.botId === actor.actorId
+        && (ticket.streamId === null || m.streamId === ticket.streamId) && m.sessionUid !== null,
+    );
+    return !pinned || actor.sessionUid === pinned.sessionUid || callerSessionProjectId === projectId;
+  };
+
+  return {
+    isActivePm: caller.role === "pm",
+    isStreamLeader: caller.role === "leader" && (ticket.streamId === null || caller.streamId === ticket.streamId),
+    isDesignatedLeader: matchesDesignatedLeader(),
+  };
 }
 
 export function buildSteeringCoreToolDefinitions(
@@ -218,18 +274,8 @@ export function buildSteeringCoreToolDefinitions(
           );
         }
         if (ticket.projectId) {
-          const callerSessRes = actor.hostSessionId
-            ? deps.engine.getSessionByHostId("dsh", actor.hostSessionId)
-            : null;
-          const callerSessionProjectId =
-            callerSessRes?.ok && callerSessRes.data ? callerSessRes.data.projectId : null;
-
-          // Cross-project boundary: host session belonging to another project NEVER answers here
-          if (
-            actor.hostSessionId !== null
-            && callerSessionProjectId !== null
-            && callerSessionProjectId !== ticket.projectId
-          ) {
+          const roles = ticketActorRoles(deps.engine, ticket, ticket.projectId, actor, args.botId, exec);
+          if (!roles) {
             return toolErrorResponse(
               "superfish_answer_question",
               "ROLE_PERMISSION_DENIED",
@@ -237,66 +283,7 @@ export function buildSteeringCoreToolDefinitions(
             );
           }
 
-          const memRes = deps.engine.listProjectMemberships(ticket.projectId);
-          const memberships = memRes.ok ? memRes.data : [];
-          const projRes = deps.engine.getProjectDetail(ticket.projectId);
-          const defaultBotId = projRes.ok ? projRes.data.project.defaultBotId : null;
-          const claimedBotStr = typeof args.botId === "string" ? args.botId.trim() : "";
-
-          const caller = resolveCallerProjectRole({
-            memberships,
-            defaultBotId,
-            targetProjectId: ticket.projectId,
-            callerSessionProjectId,
-            actorId: actor.actorId,
-            sessionUid: actor.sessionUid,
-            hostSessionId: actor.hostSessionId,
-            hasHostExec: exec !== undefined,
-            claimedCallerBotId: claimedBotStr,
-            allowUnverifiedDefaultPm: false,
-          });
-
-          const isActivePm = caller.role === "pm";
-          const isStreamLeader =
-            caller.role === "leader"
-            && (ticket.streamId === null || caller.streamId === ticket.streamId);
-
-          // Designated leader target: if ticket or leader slot is pinned to a specific sessionUid,
-          // an unrelated casual session sharing the same botId CANNOT impersonate it.
-          const isDesignatedTarget = (() => {
-            if (
-              ticket.leaderSessionUid !== null
-              && actor.sessionUid !== null
-              && ticket.leaderSessionUid === actor.sessionUid
-            ) {
-              return true;
-            }
-            if (ticket.leaderBotId !== null && ticket.leaderBotId === actor.actorId) {
-              if (actor.hostSessionId !== null) {
-                if (ticket.leaderSessionUid !== null && actor.sessionUid !== ticket.leaderSessionUid) {
-                  return false;
-                }
-                const pinnedLeaderSlot = memberships.find(
-                  (m) =>
-                    m.status === "active"
-                    && m.role === "leader"
-                    && m.botId === actor.actorId
-                    && (ticket.streamId === null || m.streamId === ticket.streamId)
-                    && m.sessionUid !== null,
-                );
-                if (
-                  pinnedLeaderSlot
-                  && actor.sessionUid !== pinnedLeaderSlot.sessionUid
-                  && callerSessionProjectId !== ticket.projectId
-                ) {
-                  return false;
-                }
-              }
-              return true;
-            }
-            return false;
-          })();
-
+          const { isActivePm, isStreamLeader, isDesignatedLeader: isDesignatedTarget } = roles;
           if (ticket.status === "routed_to_leader") {
             if (!isDesignatedTarget && !isStreamLeader && !isActivePm) {
               return toolErrorResponse(
@@ -386,17 +373,8 @@ export function buildSteeringCoreToolDefinitions(
         const target = args.target === "pm" ? "pm" : "human";
 
         if (ticket.projectId) {
-          const callerSessRes = actor.hostSessionId
-            ? deps.engine.getSessionByHostId("dsh", actor.hostSessionId)
-            : null;
-          const callerSessionProjectId =
-            callerSessRes?.ok && callerSessRes.data ? callerSessRes.data.projectId : null;
-
-          if (
-            actor.hostSessionId !== null
-            && callerSessionProjectId !== null
-            && callerSessionProjectId !== ticket.projectId
-          ) {
+          const roles = ticketActorRoles(deps.engine, ticket, ticket.projectId, actor, args.botId, exec);
+          if (!roles) {
             return toolErrorResponse(
               "superfish_escalate_question",
               "ROLE_PERMISSION_DENIED",
@@ -404,69 +382,11 @@ export function buildSteeringCoreToolDefinitions(
             );
           }
 
-          const memRes = deps.engine.listProjectMemberships(ticket.projectId);
-          const memberships = memRes.ok ? memRes.data : [];
-          const projRes = deps.engine.getProjectDetail(ticket.projectId);
-          const defaultBotId = projRes.ok ? projRes.data.project.defaultBotId : null;
-          const claimedBotStr = typeof args.botId === "string" ? args.botId.trim() : "";
-
-          const caller = resolveCallerProjectRole({
-            memberships,
-            defaultBotId,
-            targetProjectId: ticket.projectId,
-            callerSessionProjectId,
-            actorId: actor.actorId,
-            sessionUid: actor.sessionUid,
-            hostSessionId: actor.hostSessionId,
-            hasHostExec: exec !== undefined,
-            claimedCallerBotId: claimedBotStr,
-            allowUnverifiedDefaultPm: false,
-          });
-
+          const { isActivePm, isStreamLeader } = roles;
           const isSourceAsker =
-            (ticket.sourceSessionUid !== null
-              && actor.sessionUid !== null
-              && ticket.sourceSessionUid === actor.sessionUid)
+            (ticket.sourceSessionUid !== null && ticket.sourceSessionUid === actor.sessionUid)
             || (ticket.sourceBotId !== null && ticket.sourceBotId === actor.actorId);
-          const isActivePm = caller.role === "pm";
-          const isStreamLeader =
-            caller.role === "leader"
-            && (ticket.streamId === null || caller.streamId === ticket.streamId);
-          const isDesignatedLeader = (() => {
-            if (isSourceAsker) return false;
-            if (
-              ticket.leaderSessionUid !== null
-              && actor.sessionUid !== null
-              && ticket.leaderSessionUid === actor.sessionUid
-            ) {
-              return true;
-            }
-            if (ticket.leaderBotId !== null && ticket.leaderBotId === actor.actorId) {
-              if (actor.hostSessionId !== null) {
-                if (ticket.leaderSessionUid !== null && actor.sessionUid !== ticket.leaderSessionUid) {
-                  return false;
-                }
-                const pinnedLeaderSlot = memberships.find(
-                  (m) =>
-                    m.status === "active"
-                    && m.role === "leader"
-                    && m.botId === actor.actorId
-                    && (ticket.streamId === null || m.streamId === ticket.streamId)
-                    && m.sessionUid !== null,
-                );
-                if (
-                  pinnedLeaderSlot
-                  && actor.sessionUid !== pinnedLeaderSlot.sessionUid
-                  && callerSessionProjectId !== ticket.projectId
-                ) {
-                  return false;
-                }
-              }
-              return true;
-            }
-            return false;
-          })();
-
+          const isDesignatedLeader = !isSourceAsker && roles.isDesignatedLeader;
           if (ticket.status === "routed_to_leader") {
             if (isSourceAsker || (!isDesignatedLeader && !isStreamLeader && !isActivePm)) {
               return toolErrorResponse(
@@ -732,6 +652,14 @@ export function buildSteeringCoreToolDefinitions(
  * New code should prefer `buildAllSuperfishToolDefinitions` in `src/host/tool-registry.ts`.
  */
 export function buildSteeringToolDefinitions(deps: SteeringToolsDeps): readonly DshToolDefinitionLike[] {
+  return buildBaseToolDefinitions(deps);
+}
+
+/** Shared 21-tool base, with an explicit memory override only for the modern registry. */
+export function buildBaseToolDefinitions(
+  deps: SteeringToolsDeps,
+  memoryTools?: readonly DshToolDefinitionLike[],
+): readonly DshToolDefinitionLike[] {
   return [
     ...buildSteeringCoreToolDefinitions({
       engine: deps.engine,
@@ -761,10 +689,7 @@ export function buildSteeringToolDefinitions(deps: SteeringToolsDeps): readonly 
       corpusIngestClient: deps.corpusIngestClient,
       canReadOwnerPrivateCorpus: deps.canReadOwnerPrivateCorpus,
     }),
-    ...buildMemoryToolDefinitions({
-      engine: deps.engine,
-      outbox: deps.outbox,
-    }),
+    ...(memoryTools ?? buildMemoryToolDefinitions({ engine: deps.engine, outbox: deps.outbox })),
   ];
 }
 

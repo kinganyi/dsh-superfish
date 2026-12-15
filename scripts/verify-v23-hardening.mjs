@@ -467,6 +467,8 @@ await test("6. Client lib/client.js: DecisionCardBody strict act() validation, 5
   let hookStates = [];
   let hookIndex = 0;
   const reactStub = {
+    memo: (component) => component,
+    useId: () => 'stub-id',
     Component: class Component {
       constructor(props) { this.props = props; }
     },

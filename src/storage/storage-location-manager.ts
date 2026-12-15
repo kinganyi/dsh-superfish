@@ -43,7 +43,7 @@ import {
   type VaultMissingDocView,
 } from "../domain/storage-location.ts";
 import { inImmediateTx, openSqlite, type SqlDatabase } from "./sqlite-engine.ts";
-import { parseJsonSafe, strOrNull } from "./store-helpers.ts";
+import { fileSizeOrZero, parseJsonSafe, strOrNull } from "./store-helpers.ts";
 import {
   atomicWriteFile,
   normalizePathForCompare,
@@ -479,15 +479,6 @@ async function verifyDestinationFile(
     }
   }
   return { ok: true };
-}
-
-function fileSizeOrZero(absPath: string): number {
-  try {
-    const st = statSync(absPath);
-    return st.isFile() ? st.size : 0;
-  } catch {
-    return 0;
-  }
 }
 
 /** Reads the first 20 SQLite header bytes (null when unreadable/short). */

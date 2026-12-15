@@ -17,9 +17,12 @@ import type {
   FunctionProposalKind,
   FunctionStepDraft,
 } from "../domain/bots-functions.ts";
-import type {
-  AnalysisBatchView,
-  VaultCategoryVocabularyItem,
+import {
+  parseEvolutionProposalKind,
+  uniqueProposalTags,
+  type AnalysisBatchView,
+  type AnalysisProposalInput,
+  type VaultCategoryVocabularyItem,
 } from "../domain/decision-evolution.ts";
 import type { EngineForWorker } from "../domain/engine.ts";
 import { nowIso } from "../domain/ids.ts";
@@ -303,35 +306,6 @@ function formatCategoryVocabularyBlock(vocab: readonly VaultCategoryVocabularyIt
   );
 }
 
-type ProposalKind = "rule" | "lesson" | "procedure" | "preference";
-
-interface NormalizedProposalBase {
-  readonly scopeId: string;
-  readonly kind: ProposalKind;
-  readonly title: string;
-  readonly body: string;
-  readonly tags?: readonly string[];
-  readonly supersedesEntryId?: string | null;
-  readonly sourceRefs?: readonly unknown[];
-}
-
-function sanitizeStringTags(raw: unknown): readonly string[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const item of raw) {
-    if (typeof item !== "string") continue;
-    const clean = item.trim().slice(0, 48);
-    if (!clean) continue;
-    const key = clean.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(clean);
-    if (out.length >= 16) break;
-  }
-  return out.length > 0 ? out : undefined;
-}
-
 function sanitizeSourceRefs(raw: unknown): readonly unknown[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const out: unknown[] = [];
@@ -357,16 +331,14 @@ function isDuplicateMarked(obj: Record<string, unknown>): boolean {
   return false;
 }
 
-function normalizeProposalBase(obj: Record<string, unknown>): NormalizedProposalBase | null {
+function normalizeProposalBase(obj: Record<string, unknown>): AnalysisProposalInput | null {
   if (isDuplicateMarked(obj)) return null;
   const title = typeof obj.title === "string" ? obj.title.trim() : "";
   const body = typeof obj.body === "string" ? obj.body.trim() : "";
   if (title.length < 2 || body.length < 8) return null;
   const rawKind = typeof obj.kind === "string" ? obj.kind.trim() : "lesson";
-  const kind = (["rule", "lesson", "procedure", "preference"].includes(rawKind)
-    ? rawKind
-    : "lesson") as ProposalKind;
-  const tags = sanitizeStringTags(obj.tags);
+  const kind = parseEvolutionProposalKind(rawKind);
+  const tags = uniqueProposalTags(obj.tags, 16);
   const supersedesEntryId =
     typeof obj.supersedesEntryId === "string" && obj.supersedesEntryId.trim().length > 0
       ? obj.supersedesEntryId.trim()
@@ -377,7 +349,7 @@ function normalizeProposalBase(obj: Record<string, unknown>): NormalizedProposal
     kind,
     title: title.slice(0, 120),
     body: body.slice(0, 4000),
-    ...(tags ? { tags } : {}),
+    ...(tags.length ? { tags } : {}),
     ...(supersedesEntryId ? { supersedesEntryId } : {}),
     ...(sourceRefs ? { sourceRefs } : {}),
   };
@@ -386,9 +358,9 @@ function normalizeProposalBase(obj: Record<string, unknown>): NormalizedProposal
 function sanitizeProposals(
   raw: unknown,
   fallbackSourceRefs?: readonly unknown[],
-): ReadonlyArray<NormalizedProposalBase> {
+): ReadonlyArray<AnalysisProposalInput> {
   if (!Array.isArray(raw)) return [];
-  const out: NormalizedProposalBase[] = [];
+  const out: AnalysisProposalInput[] = [];
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const base = normalizeProposalBase(item as Record<string, unknown>);
@@ -407,7 +379,7 @@ function sanitizeProposals(
   return out;
 }
 
-interface CorpusDistillProposal extends NormalizedProposalBase {
+interface CorpusDistillProposal extends AnalysisProposalInput {
   readonly segmentIds: readonly number[];
   readonly sourceRefs: ReadonlyArray<{
     readonly kind: "corpus_segment";
@@ -779,8 +751,8 @@ function processConsolidateFunctionProposals(params: {
     targetFunctionId?: string | null;
     detail?: string;
   }>;
-}): readonly NormalizedProposalBase[] {
-  const fallbackCreateProposals: NormalizedProposalBase[] = [];
+}): readonly AnalysisProposalInput[] {
+  const fallbackCreateProposals: AnalysisProposalInput[] = [];
   if (!Array.isArray(params.raw)) return fallbackCreateProposals;
 
   const fnById = new Map<string, FunctionSummaryDigest>();

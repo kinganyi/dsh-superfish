@@ -19,25 +19,20 @@ import {
   type CorpusAdapterId,
   type CorpusChannelKind,
   type CorpusRole,
-  type CorpusSegmentInput,
   type CorpusSessionInput,
 } from "../../domain/corpus-v3.ts";
-import type { CorpusDegradedInput } from "../../storage/corpus-v3-store.ts";
+import { scanJsonlFile } from "./jsonl-backfill.ts";
 import {
-  DEFAULT_BATCH_SEGMENT_LIMIT,
-  DEFAULT_MAX_LINE_BYTES,
   createSliceBudget,
   emptyScanResult,
   existingPathsOnly,
   extractContentTextBlocks,
   extractErrorCode,
-  isWithinMaxAge,
   normalizeTimestampIso,
   readNonEmptyStr as readStr,
-  sameMtimeNs,
+  shouldSkipFileByWatermark,
   sliceTick,
   statFileBigIntAsync,
-  streamJsonlLines,
   stripSystemReminders,
   summarizeToolArgs,
   walkFilesByExtensionAsync,
@@ -87,15 +82,12 @@ export class CodexAdapter implements CorpusAdapter {
     }
 
     const files = await walkJsonlFiles(roots, 6);
-    const batchLimit = Math.max(16, ctx.config.batchSegmentLimit ?? DEFAULT_BATCH_SEGMENT_LIMIT);
-    const maxLineBytes = ctx.config.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
     const includeToolSummaries = ctx.config.includeToolSummaries !== false;
 
     let filesScanned = 0;
     let filesSkipped = 0;
     let sessionsTouched = 0;
-    let segmentsEmitted = 0;
-    let degradedCount = 0;
+    const totals = { segmentsEmitted: 0, degradedCount: 0 };
     let aborted = false;
 
     ctx.onProgress?.({
@@ -122,7 +114,7 @@ export class CodexAdapter implements CorpusAdapter {
       }
 
       const fallbackSessionId = basename(filePath, ".jsonl");
-      const initialWatermark = ctx.getWatermark("codex", fallbackSessionId);
+      const watermark = ctx.getWatermark("codex", fallbackSessionId);
 
       if (
         ctx.isTombstoned("codex", fallbackSessionId)
@@ -132,11 +124,8 @@ export class CodexAdapter implements CorpusAdapter {
         continue;
       }
 
-      if (
-        initialWatermark
-        && initialWatermark.bytesTotal === st.size
-        && sameMtimeNs(initialWatermark.mtimeNs, st.mtimeNs)
-      ) {
+      const skip = shouldSkipFileByWatermark(st, watermark, ctx.config.maxAgeDays);
+      if (skip === "unchanged") {
         filesSkipped += 1;
         ctx.onProgress?.({
           adapterId: this.id,
@@ -147,7 +136,7 @@ export class CodexAdapter implements CorpusAdapter {
         continue;
       }
 
-      if (!initialWatermark && !isWithinMaxAge(st.mtimeMs, ctx.config.maxAgeDays)) {
+      if (skip === "too_old") {
         filesSkipped += 1;
         continue;
       }
@@ -156,14 +145,8 @@ export class CodexAdapter implements CorpusAdapter {
       let sessionId = fallbackSessionId;
       let currentCwd: string | null = null;
       let startedAt: string | null = null;
-      let fileEventsSeen = initialWatermark?.eventsSeen ?? 0;
-      let lastCommittedOffset = initialWatermark?.bytesTotal ?? 0;
-      let lastLineNoSeen = initialWatermark?.lastLineSeen ?? 0;
-      let sessionMutated = false;
 
       const callMap = new Map<string, { readonly toolName: string; readonly args?: unknown }>();
-      const pendingSegments: CorpusSegmentInput[] = [];
-      const pendingDegraded: CorpusDegradedInput[] = [];
 
       const buildSessionInput = (): CorpusSessionInput => ({
         host: "codex",
@@ -177,95 +160,11 @@ export class CodexAdapter implements CorpusAdapter {
         isAnalyst: false,
       });
 
-      const flushChunk = async (offset: number, lineNo: number, force: boolean): Promise<void> => {
-        if (!force && pendingSegments.length === 0 && pendingDegraded.length === 0) return;
-        const segs = pendingSegments.splice(0, pendingSegments.length);
-        const degs = pendingDegraded.splice(0, pendingDegraded.length);
-        const res = await ctx.emitBatch(
-          {
-            session: buildSessionInput(),
-            segments: segs,
-            degraded: degs.length > 0 ? degs : undefined,
-            source: {
-              path: filePath,
-              format: "codex_jsonl",
-              bytesTotal: offset,
-              mtimeNs: st.mtimeNs,
-              eventsSeen: fileEventsSeen,
-              status: degs.length > 0 ? "degraded" : "ok",
-              sourceKey: sessionId,
-              lastLineSeen: lineNo,
-              degradedReason: degs.length > 0 ? degs[0]!.reasonCode : "",
-            },
-            ingestMode: "file_scan",
-          },
-          "backfill",
-        );
-        const added = res.inserted + res.updated;
-        segmentsEmitted += added;
-        degradedCount += degs.length;
-        if (added > 0 || segs.length > 0) sessionMutated = true;
-        ctx.onProgress?.({
-          adapterId: this.id,
-          totalFiles: files.length,
-          processedFiles: fIdx + 1,
-          segmentsAdded: added,
-          degradedDelta: degs.length,
-          currentFile: filePath,
-          sessionId,
-        });
-      };
-
       try {
-        const streamRes = await streamJsonlLines(filePath, {
-          startOffset: initialWatermark?.bytesTotal ?? 0,
-          startLineNo: initialWatermark?.lastLineSeen ?? 0,
-          maxLineBytes,
-          signal: ctx.signal,
-          onOversizeLine: async ({ lineNo, byteFrom, byteTo, byteLength }) => {
-            lastLineNoSeen = lineNo;
-            lastCommittedOffset = byteTo;
-            pendingDegraded.push({
-              host: "codex",
-              path: filePath,
-              reasonCode: "oversize_line",
-              detail: `Line ${String(lineNo)} (${String(byteFrom)}..${String(byteTo)}, ${String(byteLength)} bytes) exceeded limit`,
-            });
-          },
-          onLine: async ({ lineNo, byteFrom, byteTo, text }) => {
-            const trimmed = text.trim();
-            if (!trimmed) {
-              lastLineNoSeen = lineNo;
-              lastCommittedOffset = byteTo;
-              return true;
-            }
-
-            let obj: Record<string, unknown>;
-            try {
-              const parsed = JSON.parse(trimmed) as unknown;
-              if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-                lastLineNoSeen = lineNo;
-                lastCommittedOffset = byteTo;
-                return true;
-              }
-              obj = parsed as Record<string, unknown>;
-            } catch {
-              if (byteTo === st.size) return false;
-              pendingDegraded.push({
-                host: "codex",
-                path: filePath,
-                reasonCode: "invalid_json_line",
-                detail: `Malformed Codex JSONL at line ${String(lineNo)}`,
-              });
-              lastLineNoSeen = lineNo;
-              lastCommittedOffset = byteTo;
-              return true;
-            }
-
-            fileEventsSeen += 1;
-            lastLineNoSeen = lineNo;
-            lastCommittedOffset = byteTo;
-
+        const result = await scanJsonlFile(ctx, totals, {
+          host: "codex", filePath, st, watermark, buildSessionInput,
+          totalFiles: files.length, processedFiles: fIdx + 1,
+          decode(obj, { lineNo, byteFrom, byteTo }, pendingSegments) {
             const occurredAt = normalizeTimestampIso(
               obj.timestamp ?? obj.created_at,
               new Date(st.mtimeMs).toISOString(),
@@ -290,7 +189,7 @@ export class CodexAdapter implements CorpusAdapter {
                 const metaTs = normalizeTimestampIso(payload.timestamp, occurredAt);
                 if (!startedAt || metaTs < startedAt) startedAt = metaTs;
               }
-              return true;
+              return;
             }
 
             if (topType === "response_item" && payload) {
@@ -391,32 +290,13 @@ export class CodexAdapter implements CorpusAdapter {
                 }
               }
             }
-
-            if (pendingSegments.length >= batchLimit) {
-              await flushChunk(lastCommittedOffset, lastLineNoSeen, false);
-            }
-            return true;
           },
         });
-
-        if (streamRes.aborted) {
+        if (result.aborted) {
           aborted = true;
-          if (pendingSegments.length > 0 || pendingDegraded.length > 0) {
-            await flushChunk(streamRes.committedOffset, streamRes.lastLineNo, true);
-          }
           break;
         }
-
-        if (
-          pendingSegments.length > 0
-          || pendingDegraded.length > 0
-          || streamRes.committedOffset !== (initialWatermark?.bytesTotal ?? 0)
-          || !sameMtimeNs(st.mtimeNs, initialWatermark?.mtimeNs)
-        ) {
-          await flushChunk(streamRes.committedOffset, streamRes.lastLineNo, true);
-        }
-
-        if (sessionMutated) sessionsTouched += 1;
+        if (result.sessionMutated) sessionsTouched += 1;
       } catch (err) {
         warnings.push(
           `Codex file ${filePath} scan failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -429,8 +309,7 @@ export class CodexAdapter implements CorpusAdapter {
       filesScanned,
       filesSkipped,
       sessionsTouched,
-      segmentsEmitted,
-      degradedCount,
+      ...totals,
       warnings,
       aborted,
     };
@@ -464,16 +343,13 @@ export class ClaudeCodeAdapter implements CorpusAdapter {
     }
 
     const files = await walkJsonlFiles(roots, 5);
-    const batchLimit = Math.max(16, ctx.config.batchSegmentLimit ?? DEFAULT_BATCH_SEGMENT_LIMIT);
-    const maxLineBytes = ctx.config.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
     const includeReasoning = ctx.config.includeReasoning === true;
     const includeToolSummaries = ctx.config.includeToolSummaries !== false;
 
     let filesScanned = 0;
     let filesSkipped = 0;
     let sessionsTouched = 0;
-    let segmentsEmitted = 0;
-    let degradedCount = 0;
+    const totals = { segmentsEmitted: 0, degradedCount: 0 };
     let aborted = false;
 
     ctx.onProgress?.({
@@ -509,7 +385,8 @@ export class ClaudeCodeAdapter implements CorpusAdapter {
       }
 
       const watermark = ctx.getWatermark("claude", fallbackSessionId);
-      if (watermark && watermark.bytesTotal === st.size && sameMtimeNs(watermark.mtimeNs, st.mtimeNs)) {
+      const skip = shouldSkipFileByWatermark(st, watermark, ctx.config.maxAgeDays);
+      if (skip === "unchanged") {
         filesSkipped += 1;
         ctx.onProgress?.({
           adapterId: this.id,
@@ -520,7 +397,7 @@ export class ClaudeCodeAdapter implements CorpusAdapter {
         continue;
       }
 
-      if (!watermark && !isWithinMaxAge(st.mtimeMs, ctx.config.maxAgeDays)) {
+      if (skip === "too_old") {
         filesSkipped += 1;
         continue;
       }
@@ -532,14 +409,8 @@ export class ClaudeCodeAdapter implements CorpusAdapter {
       let isSidechain = false;
       let parentSession: string | null = null;
       let startedAt: string | null = null;
-      let fileEventsSeen = watermark?.eventsSeen ?? 0;
-      let lastCommittedOffset = watermark?.bytesTotal ?? 0;
-      let lastLineNoSeen = watermark?.lastLineSeen ?? 0;
-      let sessionMutated = false;
 
       const toolUseMap = new Map<string, { readonly toolName: string; readonly args?: unknown }>();
-      const pendingSegments: CorpusSegmentInput[] = [];
-      const pendingDegraded: CorpusDegradedInput[] = [];
 
       const buildSessionInput = (): CorpusSessionInput => ({
         host: "claude",
@@ -556,95 +427,11 @@ export class ClaudeCodeAdapter implements CorpusAdapter {
         isAnalyst: false,
       });
 
-      const flushChunk = async (offset: number, lineNo: number, force: boolean): Promise<void> => {
-        if (!force && pendingSegments.length === 0 && pendingDegraded.length === 0) return;
-        const segs = pendingSegments.splice(0, pendingSegments.length);
-        const degs = pendingDegraded.splice(0, pendingDegraded.length);
-        const res = await ctx.emitBatch(
-          {
-            session: buildSessionInput(),
-            segments: segs,
-            degraded: degs.length > 0 ? degs : undefined,
-            source: {
-              path: filePath,
-              format: "claude_jsonl",
-              bytesTotal: offset,
-              mtimeNs: st.mtimeNs,
-              eventsSeen: fileEventsSeen,
-              status: degs.length > 0 ? "degraded" : "ok",
-              sourceKey: sessionId,
-              lastLineSeen: lineNo,
-              degradedReason: degs.length > 0 ? degs[0]!.reasonCode : "",
-            },
-            ingestMode: "file_scan",
-          },
-          "backfill",
-        );
-        const added = res.inserted + res.updated;
-        segmentsEmitted += added;
-        degradedCount += degs.length;
-        if (added > 0 || segs.length > 0) sessionMutated = true;
-        ctx.onProgress?.({
-          adapterId: this.id,
-          totalFiles: files.length,
-          processedFiles: fIdx + 1,
-          segmentsAdded: added,
-          degradedDelta: degs.length,
-          currentFile: filePath,
-          sessionId,
-        });
-      };
-
       try {
-        const streamRes = await streamJsonlLines(filePath, {
-          startOffset: watermark?.bytesTotal ?? 0,
-          startLineNo: watermark?.lastLineSeen ?? 0,
-          maxLineBytes,
-          signal: ctx.signal,
-          onOversizeLine: async ({ lineNo, byteFrom, byteTo, byteLength }) => {
-            lastLineNoSeen = lineNo;
-            lastCommittedOffset = byteTo;
-            pendingDegraded.push({
-              host: "claude",
-              path: filePath,
-              reasonCode: "oversize_line",
-              detail: `Line ${String(lineNo)} (${String(byteFrom)}..${String(byteTo)}, ${String(byteLength)} bytes) exceeded limit`,
-            });
-          },
-          onLine: async ({ lineNo, byteFrom, byteTo, text }) => {
-            const trimmed = text.trim();
-            if (!trimmed) {
-              lastLineNoSeen = lineNo;
-              lastCommittedOffset = byteTo;
-              return true;
-            }
-
-            let obj: Record<string, unknown>;
-            try {
-              const parsed = JSON.parse(trimmed) as unknown;
-              if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-                lastLineNoSeen = lineNo;
-                lastCommittedOffset = byteTo;
-                return true;
-              }
-              obj = parsed as Record<string, unknown>;
-            } catch {
-              if (byteTo === st.size) return false;
-              pendingDegraded.push({
-                host: "claude",
-                path: filePath,
-                reasonCode: "invalid_json_line",
-                detail: `Malformed Claude Code JSONL at line ${String(lineNo)}`,
-              });
-              lastLineNoSeen = lineNo;
-              lastCommittedOffset = byteTo;
-              return true;
-            }
-
-            fileEventsSeen += 1;
-            lastLineNoSeen = lineNo;
-            lastCommittedOffset = byteTo;
-
+        const result = await scanJsonlFile(ctx, totals, {
+          host: "claude", filePath, st, watermark, buildSessionInput,
+          totalFiles: files.length, processedFiles: fIdx + 1,
+          decode(obj, { lineNo, byteFrom, byteTo }, pendingSegments) {
             const explicitSid = readStr(obj.sessionId);
             if (explicitSid && pendingSegments.length === 0) sessionId = explicitSid;
             const cwd = readStr(obj.cwd);
@@ -663,14 +450,14 @@ export class ClaudeCodeAdapter implements CorpusAdapter {
             if (topType === "summary") {
               const sum = readStr(obj.summary);
               if (sum) currentTitle = sum;
-              return true;
+              return;
             }
 
             if (topType !== "user" && topType !== "assistant") {
-              return true;
+              return;
             }
             if (obj.isMeta === true) {
-              return true;
+              return;
             }
 
             const role: CorpusRole = topType === "user" ? "user" : "assistant";
@@ -849,32 +636,13 @@ export class ClaudeCodeAdapter implements CorpusAdapter {
                 }
               }
             }
-
-            if (pendingSegments.length >= batchLimit) {
-              await flushChunk(lastCommittedOffset, lastLineNoSeen, false);
-            }
-            return true;
           },
         });
-
-        if (streamRes.aborted) {
+        if (result.aborted) {
           aborted = true;
-          if (pendingSegments.length > 0 || pendingDegraded.length > 0) {
-            await flushChunk(streamRes.committedOffset, streamRes.lastLineNo, true);
-          }
           break;
         }
-
-        if (
-          pendingSegments.length > 0
-          || pendingDegraded.length > 0
-          || streamRes.committedOffset !== (watermark?.bytesTotal ?? 0)
-          || !sameMtimeNs(st.mtimeNs, watermark?.mtimeNs)
-        ) {
-          await flushChunk(streamRes.committedOffset, streamRes.lastLineNo, true);
-        }
-
-        if (sessionMutated) sessionsTouched += 1;
+        if (result.sessionMutated) sessionsTouched += 1;
       } catch (err) {
         warnings.push(
           `Claude Code file ${filePath} scan failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -887,8 +655,7 @@ export class ClaudeCodeAdapter implements CorpusAdapter {
       filesScanned,
       filesSkipped,
       sessionsTouched,
-      segmentsEmitted,
-      degradedCount,
+      ...totals,
       warnings,
       aborted,
     };

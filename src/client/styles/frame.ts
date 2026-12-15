@@ -87,6 +87,11 @@ export const frame = `
 .sf-health > span { gap:6px; }
 .sf-statusbar .sf-led { width:6px; height:6px; }
 .sf-hints { margin-left:auto; }
+.sf-quick-call { display:inline-flex; align-items:center; gap:6px; background:none; border:none; padding:3px 0; color:var(--sf-accent); font-weight:600; margin-left:auto; white-space:nowrap; }
+.sf-quick-call:hover { text-decoration:underline; }
+@container sf (max-width:1000px) { .sf-quick-call + .sf-hints { display:none; } }
+@container sf (max-width:420px) { .sf-mast .sf-inner { padding-inline:2px; gap:1px; } .sf-root .sf-route { font-size:10px; letter-spacing:-.05em; } .sf-statusbar .sf-inner { gap:5px; padding-inline:8px; } .sf-health {gap:6px;} .sf-finder,.sf-density {padding:3px;} }
+.sf-root[data-home=true] .sf-whale-canvas--bg {visibility:hidden;}
 /* Reserve only vertical scroll tracks, including in classic Windows scrollbar mode. */
 .sf-view,.sf-pane-scroll,.sf-crew-list,.ev-sheet,.atlas-list,.atlas-reading,.atlas-scroll,.atlas-links,.atlas-relations,
 .sf-textarea { scrollbar-gutter:stable; }
@@ -107,10 +112,10 @@ export const frame = `
 .sf-root[data-compact=true] :is(.sf-title,.sf-summary) { max-width:100%; }
 .sf-root[data-compact=true] .sf-actions { margin-top:0; }
 .sf-root[data-compact=true] .sf-page { gap:12px; }
-@container sf (max-width:960px) {
+@container sf (max-width:1050px) {
   .sf-density { margin-left:0; }
 }
-@container sf (max-width:590px) {
+@container sf (max-width:680px) {
   .sf-density { padding-inline:4px; }
   .sf-route { min-width:0; }
 }
@@ -123,14 +128,14 @@ export const frame = `
   .sf-finder { min-width:180px; }
   .sf-finder kbd { margin-left:auto; }
 }
-@container sf (max-width:960px) {
+@container sf (max-width:1050px) {
   .sf-inner { gap:12px; }
   .sf-brand span,.sf-finder span { display:none; }
   .sf-plate { width:64%; }
   .sf-print { width:max(100%,720px); right:-8%; left:auto; }
   .sf-route { padding-inline:10px; }
 }
-@container sf (max-width:760px) {
+@container sf (max-width:830px) {
   .sf-brand,.sf-finder kbd,.sf-totals { display:none; }
   .sf-inner { min-height:54px; gap:4px; }
   .sf-route { padding:8px; font-size:13px; gap:5px; }
@@ -140,9 +145,9 @@ export const frame = `
   .sf-horizon { padding:14px; }
   .sf-page { padding-block:12px; gap:12px; }
 }
-@container sf (max-width:590px) {
+@container sf (max-width:680px) {
   .sf-route { flex-direction:column; gap:4px; font-size:11px; padding:6px 2px; }
-  .sf-global { flex:1; display:grid; grid-template-columns:repeat(5,1fr); }
+  .sf-global { flex:1; display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); }
   .sf-route b { position:absolute; top:1px; right:2px; line-height:14px; padding:0 3px; }
   .sf-finder { padding:6px; }
   .sf-mast .sf-inner { padding:6px; }

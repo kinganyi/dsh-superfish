@@ -2,7 +2,8 @@
  * Settings Group 4: Appearance & Light Touchpoints (`src/client/pages/settings/PrefsSection.tsx`).
  */
 import { useState, type ReactNode } from "react";
-import { fetchSuperfish, jsonRequestInit, type SettingsOverviewDto } from "../../api.ts";
+import { savePreferences, THEME_ORDER, THEME_LABEL } from "../../preferences.ts";
+import { type SettingsOverviewDto } from "../../api.ts";
 import type { ThemeMode } from "../../theme.ts";
 
 export interface PrefsSectionProps {
@@ -20,10 +21,7 @@ export function PrefsSection(props: PrefsSectionProps): ReactNode {
   const savePrefs = async (patch: Partial<SettingsOverviewDto["prefs"]>): Promise<void> => {
     setBusy(true);
     props.onError(null);
-    const res = await fetchSuperfish<{ readonly saved: boolean }>(
-      "/settings/prefs",
-      jsonRequestInit({ ...patch, actor: "owner" }),
-    );
+    const res = await savePreferences(patch);
     setBusy(false);
     if (!res.ok) {
       props.onError({ code: res.code, message: res.message });
@@ -44,7 +42,7 @@ export function PrefsSection(props: PrefsSectionProps): ReactNode {
           </div>
         </div>
         <div style={{ display: "flex", gap: 6 }}>
-          {(["auto", "light", "dark"] as const).map((m) => (
+          {THEME_ORDER.map((m) => (
             <button
               key={m}
               aria-pressed={props.themeMode===m}
@@ -53,7 +51,7 @@ export function PrefsSection(props: PrefsSectionProps): ReactNode {
               disabled={busy}
               onClick={() => void savePrefs({ themeMode: m })}
             >
-              <i className="sf-mode" data-mode={m}/>{m === "auto" ? "跟随宿主" : m === "light" ? "浅色" : "深色"}
+              <i className="sf-mode" data-mode={m}/>{THEME_LABEL[m]}
             </button>
           ))}
         </div>

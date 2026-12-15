@@ -4629,27 +4629,12 @@ export class SuperfishEngine {
     }
   }
 
-  searchFederated(params: {
-    readonly query: string;
-    readonly caller: "human" | "ai";
-    readonly includeCorpus?: boolean;
-    readonly scopeKind?: string;
-    readonly scopeId?: string;
-    readonly limit?: number;
-    readonly liveSessionHits?: readonly FederatedSearchHit[];
-    readonly extraCorpusHits?: readonly FederatedSearchHit[];
-    readonly allowOwnerPrivateCorpus?: boolean;
-    /** v2.8：默认 false（检索默认排除子代理语料）；显式 true 才纳入。 */
-    readonly includeSubagentCorpus?: boolean;
-    readonly actorId?: string | null;
-    readonly botId?: string | null;
-    readonly sessionUid?: string | null;
-  }): DomainResult<FederatedSearchResponse> {
+  searchFederated(params: Parameters<StoragePort["searchFederated"]>[0]): DomainResult<FederatedSearchResponse> {
     try {
       const extraCorpusHits: FederatedSearchHit[] = [...(params.extraCorpusHits ?? [])];
       const coldWarnings: string[] = [];
 
-      if (params.includeCorpus !== false) {
+      if (params.includeCorpus !== false && !params.sharedPreview) {
         try {
           const coldRes = this.storage.searchColdCorpusVolumes({
             query: params.query,

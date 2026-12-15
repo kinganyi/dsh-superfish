@@ -178,6 +178,7 @@ export function resolveReactTypePaths() {
 
 export function resolveDshElectronNode() {
   const parent = dirname(PLUGIN_DIR);
-  const exe = join(parent, "DSH-Home", "app", "DeepSeek Harness.exe");
+  const exe = process.env.DSH_ELECTRON || join(parent, "DSH-Home", "app", "DeepSeek Harness.exe");
+  if (process.env.DSH_ELECTRON && !existsSync(exe)) throw new Error("Invalid DSH_ELECTRON path");
   return existsSync(exe) ? exe : null;
 }

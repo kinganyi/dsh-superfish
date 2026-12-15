@@ -1,3 +1,5 @@
+import { CONSOLE_TABS, type ConsoleTabId } from "./navigation.ts";
+import { Home } from "./companion/Home.tsx";
 import { Feedback, FeedbackLayer, WorkspaceView } from "./components/Feedback.tsx";
 import { installTextareaAutoGrow } from "./utils/autoGrowTextarea.ts";
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
@@ -35,16 +37,7 @@ const OVERVIEW_PATH = "/overview";
 const QUICK_DOCTOR_PATH = "/doctor?verifyChain=0&fast=1";
 const SETTINGS_OVERVIEW_PATH = "/settings/overview";
 
-export const CONSOLE_TABS = [
-  { id: "projects", label: "项目跟进", zone: "warroom" as ZoneId, primary: true },
-  { id: "memory", label: "知识记忆", zone: "brain" as ZoneId, primary: true },
-  { id: "bots", label: "BOT 角色", zone: "beings" as ZoneId, primary: false },
-  { id: "evolution", label: "进化", zone: "evolution" as ZoneId, primary: false },
-  { id: "settings", label: "设置", zone: "system" as ZoneId, primary: false },
-] as const;
-
-export type ConsoleTabId = (typeof CONSOLE_TABS)[number]["id"];
-
+export { CONSOLE_TABS, type ConsoleTabId } from "./navigation.ts";
 export { SuperfishBrandMark };
 
 export function SuperfishMainPanel(props: {
@@ -52,6 +45,8 @@ export function SuperfishMainPanel(props: {
 } = {}): ReactNode {
   // Restore the last visited tab from the module-level UI memory so returning
   // from a DSH conversation lands exactly where the human left off.
+  const [quick, setQuick] = useState(false);
+  const [requestedProject, setRequestedProject] = useState<string | null>(null);
   const [compact, setCompact] = useState(uiMemory.compact);
   const [activeTab, setActiveTab] = useState<ConsoleTabId>(() => uiMemory.lastActiveTab);
   // Keep-Alive bookkeeping: once a tab has been visited it stays mounted and is
@@ -287,6 +282,7 @@ export function SuperfishMainPanel(props: {
   }, []);
 
   const activateTab = useCallback((id: ConsoleTabId): void => {
+    setQuick(false);
     uiMemory.lastActiveTab = id;
     setActiveTab(id);
     setVisitedTabs((prev) => (prev.has(id) ? prev : new Set<ConsoleTabId>([...prev, id])));
@@ -323,6 +319,7 @@ export function SuperfishMainPanel(props: {
 
   // One quiet breach just after the console appears, then stillness until a blank click.
   useEffect(() => {
+    if (uiMemory.lastActiveTab === "home") return;
     const id = window.setTimeout(() => whale.play(), 350);
     return () => window.clearTimeout(id);
   }, [whale.play]);
@@ -331,9 +328,9 @@ export function SuperfishMainPanel(props: {
   // dots ↔ code alternation stays legible instead of restarting on every stray click.
   const handleBlankClick = useCallback(
     (event: MouseEvent<HTMLDivElement>): void => {
-      if (isWhaleBlankClick(event)) whale.play();
+      if (uiMemory.lastActiveTab !== "home" && !quick && isWhaleBlankClick(event)) whale.play();
     },
-    [whale.play],
+    [whale.play, quick],
   );
 
   return (
@@ -341,6 +338,7 @@ export function SuperfishMainPanel(props: {
       ref={rootRef}
       className="sf-root"
       data-zone={zone}
+      data-home={activeTab === "home"}
       data-compact={compact}
       data-theme={palette.dark ? "dark" : "light"}
       style={tokensToCssVars(palette, zone)}
@@ -400,9 +398,16 @@ export function SuperfishMainPanel(props: {
         {/* Keep-Alive: a visited tab stays mounted and is toggled by `display`,
             so re-entry is instant (state, scroll, selected rows and drafts all
             survive) while `isActive` gates polling and hidden requests. */}
+        <Home active={activeTab === "home"} quick={quick} onClose={() => setQuick(false)}
+          onTheme={setThemeMode} onNavigate={(tab, key) => {
+            if (tab === "projects" && key) setRequestedProject(key);
+            activateTab(tab);
+          }} onSource={(kind,id) => { setQuick(false); setProvenanceTarget({kind,id}); }} />
+
         {visitedTabs.has("projects") && (
           <WorkspaceView active={activeTab === "projects"}>
             <ProjectsPage
+              requestedKey={requestedProject} onKeyHandled={() => setRequestedProject(null)}
               isActive={activeTab === "projects"}
               openSession={props.openSession}
               onOverviewChanged={() => void refreshOverviewOnly()}
@@ -489,6 +494,7 @@ export function SuperfishMainPanel(props: {
             ))}
           </button>
           {overview && <span className="sf-totals">项目 {overview.counts.projects}　记忆 {overview.counts.memories}　文档 {overview.counts.vaultDocs}　BOT {overview.counts.bots}</span>}
+          {activeTab !== "home" && <button type="button" className="sf-quick-call" onClick={() => setQuick(true)}><Glyph name="chat" size={14}/>与 SuperFish 对话</button>}
           <span className="sf-hints">{loading ? "同步中…" : "Ctrl K  联合检索　 ·　 Esc  关闭弹窗"}</span>
         </div>
       </footer>

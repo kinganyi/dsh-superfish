@@ -65,6 +65,8 @@ function extractGoalHeadline(markdown: string | null | undefined, fallback: stri
 const BOTS_BRIEF_STALE_MS = 60_000;
 
 export function ProjectsPage(props: {
+  readonly requestedKey?: string | null;
+  readonly onKeyHandled?: () => void;
   /** Keep-Alive gate: while the tab is hidden no polling / hidden refresh runs. */
   readonly isActive?: boolean;
   readonly openSession?: (sessionId: string) => void;
@@ -279,6 +281,12 @@ export function ProjectsPage(props: {
     void loadList(true);
     if (selectedKey) void loadDetail(selectedKey);
   }, [props.isActive, selectedKey, loadList, loadDetail]);
+
+  useEffect(() => {
+    if (!props.requestedKey) return;
+    setSelectedKey(props.requestedKey);
+    props.onKeyHandled?.();
+  }, [props.requestedKey, props.onKeyHandled]);
 
   // Remember the human's project so the next panel mount lands here directly.
   useEffect(() => {

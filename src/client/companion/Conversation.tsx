@@ -1,0 +1,96 @@
+import { useLayoutEffect, useRef, useState } from "react";
+import type { CompanionMessage, CompanionSource, CompanionRecordInput, CompanionSetting } from "../../domain/companion.ts";
+import { Glyph } from "../components/Icons.tsx";
+import { CopyButton } from "../components/Primitives.tsx";
+import { useConversationScroll } from "../hooks/useConversationScroll.ts";
+import { THEME_LABEL } from "../preferences.ts";
+import { labels, localTime } from "./client.ts";
+
+interface Props {
+  thread: string;
+  messages: readonly CompanionMessage[];
+  pending: string;
+  older: boolean;
+  load: () => Promise<void>;
+  save: (draft: CompanionRecordInput) => void;
+  apply: (mode: CompanionSetting) => Promise<boolean>;
+  inspect: (s: CompanionSource) => void;
+}
+function Entry({item,save,apply,inspect,pending}: Pick<Props,"save"|"apply"|"inspect"|"pending">&{item:CompanionMessage}) {
+  const user = item.role==="user";
+  const p = item.savedRecordId ? undefined : item.proposal;
+  const [busy, setBusy] = useState(false);
+  const [closed,setClosed] = useState(false);
+  const change = async (mode: CompanionSetting) => {
+    setBusy(true); if (await apply(mode)) setClosed(true); setBusy(false);
+  };
+  return <article className="sf-hm-msg" data-own={user}>
+    <div className="sf-hm-line">
+      <strong>{user?"我":"SuperFish"}</strong>
+      {!user && <span>{item.model || "本地"}</span>}
+      <time>{localTime(item.createdAt).slice(5)}</time>
+    </div>
+    <p className="sf-hm-prose">{item.text}</p>
+    {item.notice && <small>{item.notice}</small>}
+    {!!item.sources?.length && <details className="sf-hm-evidence">
+      <summary>查看依据 · {item.sources.length}</summary>
+      {item.sources.map((s,i)=><div className="sf-hm-source" key={i}>
+        <b>[{i+1}] {s.title}</b>
+        <p>{s.excerpt}</p>
+        {s.kind!=="history" && <button className="sf-btn sf-btn-ghost sf-btn-sm" onClick={()=>inspect(s)}>查看来源 <Glyph name="go" size={13}/></button>}
+      </div>)}
+    </details>}
+    {p && !closed && <div className="sf-hm-proposal">
+      <strong>{p.kind==="theme"?"切换主题":p.kind==="quiet"?"提醒设置":labels[p.kind]} · 建议</strong>
+      <p>{p.text}</p>
+      {p.kind==="commitment" && p.dueAt && <p>{localTime(p.dueAt)}</p>}
+      <div className="sf-hm-row">
+        {p.kind==="theme" || p.kind==="quiet"
+          ? <button className="sf-btn sf-btn-sm sf-btn-primary" disabled={!!pending||busy} onClick={()=>void change(p)}>
+            {p.kind==="theme" ? "确认切换到"+THEME_LABEL[p.theme] : p.quiet ? "确认开启免打扰" : "确认关闭免打扰"}
+          </button>
+          : <button className="sf-btn sf-btn-sm sf-btn-primary" disabled={!!pending}
+            onClick={()=>save({kind:p.kind,text:p.text,dueAt:p.dueAt,messageId:item.id})}>核对并保存</button>}
+        <button className="sf-btn sf-btn-sm sf-btn-ghost" onClick={()=>setClosed(true)}>收起</button>
+      </div>
+    </div>}
+    <div className="sf-hm-line">
+      <CopyButton text={item.text}/>
+      {p && closed && <button className="sf-btn sf-btn-sm sf-btn-ghost" onClick={()=>setClosed(false)}>查看建议</button>}
+      {item.savedRecordId && <button className="sf-btn sf-btn-sm sf-btn-ghost" onClick={()=>
+        inspect({kind:"record",id:item.savedRecordId!,title:"已存记录",excerpt:""})}>查看已存记录 <Glyph name="go" size={13}/></button>}
+      {!p && !item.savedRecordId && <button className="sf-btn sf-btn-sm sf-btn-ghost" disabled={!!pending} onClick={()=>save({kind:user?"memory":"reflection",text:item.text.slice(0,4000),messageId:item.id})}>存为记录</button>}
+    </div>
+  </article>;
+}
+
+export function Conversation(props: Props) {
+  const scroll = useConversationScroll("home",props.thread,props.messages,m=>m.id);
+  const [more, setMore] = useState(false);
+  const older = useRef(0);
+  useLayoutEffect(()=>{
+    const list=scroll.list.current;
+    if (list && older.current) {
+      list.scrollTop = list.scrollHeight - older.current;
+      older.current=0;
+    } else if (props.pending) scroll.jump();
+  },[props.messages,props.pending]);
+  return <div className="sf-hm-flow">
+    <div ref={scroll.list} onScroll={scroll.onScroll} className="sf-hm-log" role="log" aria-label="与 SuperFish 的对话">
+      <div>
+        {props.older && <button className="sf-btn sf-btn-ghost" disabled={more} onClick={async()=>{
+          const el=scroll.list.current;
+          if(el) older.current=el.scrollHeight-el.scrollTop;
+          setMore(true); await props.load(); setMore(false);
+        }}>查看更早的消息</button>}
+        {!props.messages.length && !props.pending && <p className="sf-hm-empty">可以从当前的项目、约定或一个新想法开始。</p>}
+        {props.messages.map(item=><Entry key={item.id} item={item} {...props}/>)}
+        {props.pending && <>
+          <article className="sf-hm-msg" data-own="true"><strong>我</strong><p className="sf-hm-prose">{props.pending}</p></article>
+          <p className="sf-hm-wait" role="status">正在核对上下文…</p>
+        </>}
+      </div>
+    </div>
+    {scroll.unread!==null && <button className="sf-btn sf-btn-sm sf-hm-jump" onClick={scroll.jump}>{scroll.unread?"有新消息":"回到底部"}</button>}
+  </div>;
+}

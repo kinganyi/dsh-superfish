@@ -63,6 +63,16 @@ import type {
 } from "./project-governance.ts";
 import type { ObservedSummary, UtilityScore } from "./function-scorecard.ts";
 
+export interface AnalysisBatchReport extends AnalysisBatchItems {
+  readonly batchId: string;
+  readonly actorId: string;
+}
+
+export interface AnalysisProgressWrite extends AnalysisBatchProgressPatch {
+  readonly managedBy?: "analysis_runner" | "external_bot";
+  readonly distilledSegmentIds?: readonly number[];
+}
+
 export type FunctionOutcomeSource = "tool" | "api" | "manual" | "trial" | "legacy";
 
 export interface FunctionOutcomeRecordOptions {
@@ -101,6 +111,8 @@ import type {
   TieredBackupManifestView,
 } from "./executors-policy.ts";
 import type {
+  AiTaskRowView,
+  AnalysisBatchItems,
   AnalysisBatchProgressPatch,
   AnalysisBatchView,
   AnalysisGroupKind,
@@ -799,6 +811,8 @@ export interface StoragePort {
   searchFederated(params: {
     readonly query: string;
     readonly caller: "human" | "ai";
+    /** Owner's companion preview. AI-visible, shared knowledge only, no corpus or access side effects. */
+    readonly sharedPreview?: boolean;
     readonly includeCorpus?: boolean;
     readonly scopeKind?: string;
     readonly scopeId?: string;
@@ -911,21 +925,7 @@ export interface StoragePort {
   setAdmissionAiDelegation(proposalId: string, delegation: AiDelegationView | null): boolean;
   /** v2.9: mark pending delegations as failed when their background task is no longer queued/running. */
   reconcilePendingAiDelegations(): void;
-  getAiTask(taskId: string): {
-    readonly taskId: string;
-    readonly kind: string;
-    readonly scope: string;
-    readonly payload: Record<string, unknown>;
-    readonly status: "queued" | "running" | "parked" | "done" | "failed" | "expired";
-    readonly estimateUnits: number;
-    readonly actualUnits: number | null;
-    readonly deciderId: string | null;
-    readonly targetRef: string | null;
-    readonly parkReason: string | null;
-    readonly result: Record<string, unknown>;
-    readonly createdAt: string;
-    readonly updatedAt: string;
-  } | null;
+  getAiTask(taskId: string): AiTaskRowView | null;
   recordConversationCaseTag(params: {
     readonly scopeId: string;
     readonly kind: "golden" | "negative";
@@ -941,52 +941,10 @@ export interface StoragePort {
     readonly scope?: string;
     readonly payload: Record<string, unknown>;
     readonly estimateUnits?: number;
-  }): {
-    readonly taskId: string;
-    readonly kind: string;
-    readonly scope: string;
-    readonly payload: Record<string, unknown>;
-    readonly status: "queued" | "running" | "parked" | "done" | "failed" | "expired";
-    readonly estimateUnits: number;
-    readonly actualUnits: number | null;
-    readonly deciderId: string | null;
-    readonly targetRef: string | null;
-    readonly parkReason: string | null;
-    readonly result: Record<string, unknown>;
-    readonly createdAt: string;
-    readonly updatedAt: string;
-  };
-  listAiTasks(limit?: number): ReadonlyArray<{
-    readonly taskId: string;
-    readonly kind: string;
-    readonly scope: string;
-    readonly payload: Record<string, unknown>;
-    readonly status: "queued" | "running" | "parked" | "done" | "failed" | "expired";
-    readonly estimateUnits: number;
-    readonly actualUnits: number | null;
-    readonly deciderId: string | null;
-    readonly targetRef: string | null;
-    readonly parkReason: string | null;
-    readonly result: Record<string, unknown>;
-    readonly createdAt: string;
-    readonly updatedAt: string;
-  }>;
+  }): AiTaskRowView;
+  listAiTasks(limit?: number): ReadonlyArray<AiTaskRowView>;
   leaseNextAiTask(options?: { readonly staleLeaseMs?: number }): {
-    readonly leased: {
-      readonly taskId: string;
-      readonly kind: string;
-      readonly scope: string;
-      readonly payload: Record<string, unknown>;
-      readonly status: "queued" | "running" | "parked" | "done" | "failed" | "expired";
-      readonly estimateUnits: number;
-      readonly actualUnits: number | null;
-      readonly deciderId: string | null;
-      readonly targetRef: string | null;
-      readonly parkReason: string | null;
-      readonly result: Record<string, unknown>;
-      readonly createdAt: string;
-      readonly updatedAt: string;
-    } | null;
+    readonly leased: AiTaskRowView | null;
     readonly parkedTaskId?: string;
     readonly reclaimedExpiredCount?: number;
   };
@@ -1005,21 +963,7 @@ export interface StoragePort {
   ):
     | {
         readonly ok: true;
-        readonly task: {
-          readonly taskId: string;
-          readonly kind: string;
-          readonly scope: string;
-          readonly payload: Record<string, unknown>;
-          readonly status: "queued" | "running" | "parked" | "done" | "failed" | "expired";
-          readonly estimateUnits: number;
-          readonly actualUnits: number | null;
-          readonly deciderId: string | null;
-          readonly targetRef: string | null;
-          readonly parkReason: string | null;
-          readonly result: Record<string, unknown>;
-          readonly createdAt: string;
-          readonly updatedAt: string;
-        };
+        readonly task: AiTaskRowView;
         readonly action: "requeue" | "dismiss";
         readonly resolution: "unparked" | "expired";
         readonly resolvedAt: string;
@@ -1056,30 +1000,7 @@ export interface StoragePort {
     sessionUidOrHostSid: string,
     options?: { readonly host?: string; readonly botId?: string | null },
   ): MarkSessionAnalystPortResult;
-  reportAnalysisBatch(params: {
-    readonly batchId: string;
-    readonly classifications?: ReadonlyArray<{
-      readonly docId: string;
-      readonly category: string;
-      readonly summary?: string;
-    }>;
-    readonly triageVerdicts?: ReadonlyArray<{
-      readonly segmentId: number;
-      readonly verdict: "high_value" | "junk" | "skip";
-      readonly reason?: string;
-      readonly botId?: string | null;
-    }>;
-    readonly proposals?: ReadonlyArray<{
-      readonly scopeId: string;
-      readonly kind: "rule" | "lesson" | "procedure" | "preference";
-      readonly title: string;
-      readonly body: string;
-      readonly tags?: readonly string[];
-      readonly sourceRefs?: readonly unknown[];
-      readonly supersedesEntryId?: string | null;
-    }>;
-    readonly actorId: string;
-  }):
+  reportAnalysisBatch(params: AnalysisBatchReport):
     | {
         readonly ok: true;
         readonly batch: AnalysisBatchView;
@@ -1090,10 +1011,7 @@ export interface StoragePort {
     | { readonly ok: false; readonly code: string; readonly message: string };
   updateAnalysisBatchProgress(
     batchId: string,
-    patch: AnalysisBatchProgressPatch & {
-      readonly managedBy?: "analysis_runner" | "external_bot";
-      readonly distilledSegmentIds?: readonly number[];
-    },
+    patch: AnalysisProgressWrite,
   ): AnalysisBatchView | null;
   failAnalysisBatch(
     batchId: string,

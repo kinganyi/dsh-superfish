@@ -35,6 +35,7 @@ import {
   type MergeFunctionsResult,
   type UpdateFunctionRevisionDraftPatch,
 } from "../domain/bots-functions.ts";
+import type { FunctionOutcomeSource, FunctionOutcomeRecordOptions, FunctionOutcomeRecordResult } from "../domain/storage-port.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
 import {
   appendOutcome,
@@ -56,24 +57,7 @@ import type { VersionedFileStore } from "./versioned-file-store.ts";
 
 // ── v2.9 Function outcome ledger + publish gate types ────────────────────────────────────────
 
-export type FunctionOutcomeSource = "tool" | "api" | "manual" | "trial" | "legacy";
-
-export interface FunctionOutcomeRecordOptions {
-  readonly revisionId?: string;
-  readonly executionId?: string;
-  readonly source?: FunctionOutcomeSource;
-  readonly actorKind?: string;
-}
-
-export interface FunctionOutcomeRecordResult {
-  readonly detail: FunctionDetailView;
-  readonly circuitBroken: boolean;
-  readonly revisionId: string | null;
-  readonly trial: boolean;
-  readonly deduplicated: boolean;
-  readonly observed: ObservedSummary | null;
-  readonly utility: UtilityScore | null;
-}
+export type { FunctionOutcomeSource, FunctionOutcomeRecordOptions, FunctionOutcomeRecordResult };
 
 const FUNCTION_OUTCOME_SOURCES: readonly FunctionOutcomeSource[] = ["tool", "api", "manual", "trial", "legacy"];
 const TRIALABLE_REVISION_STATUSES: readonly FunctionRevisionStatus[] = ["draft", "proposed", "admitted", "published"];

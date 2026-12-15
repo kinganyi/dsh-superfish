@@ -3,6 +3,7 @@
  * Personal Knowledge Base (Vault) AI Batch Ingestion & Rollback, InjectAssembler, & PushEngine.
  */
 import { join } from "node:path";
+import type { StoragePort } from "../domain/storage-port.ts";
 import {
   isValidMemoryLinkRel,
   normalizeBrainGraphDepth,
@@ -43,7 +44,6 @@ import {
   tokenize,
   tokensColumn,
   type FederatedSearchHit,
-  type FederatedSearchResponse,
   type MatchPlan,
   type ProvenanceEdge,
   type ProvenanceGraph,
@@ -861,25 +861,13 @@ export class M3MemoryVaultStore {
     };
   }
 
-  searchFederated(params: {
-    readonly query: string;
-    readonly caller: "human" | "ai";
-    readonly includeCorpus?: boolean;
-    readonly scopeKind?: string;
-    readonly scopeId?: string;
-    readonly limit?: number;
-    readonly liveSessionHits?: readonly FederatedSearchHit[];
-    readonly extraCorpusHits?: readonly FederatedSearchHit[];
-    readonly allowOwnerPrivateCorpus?: boolean;
-    /**
-     * v2.8 会话身份分级：子代理语料默认不参与检索（数据保留在库）。
-     * 只有显式 `true` 才把 `origin='subagent'` / `delegation_depth>0` 的会话段纳入结果。
-     */
-    readonly includeSubagentCorpus?: boolean;
-    readonly actorId?: string | null;
-    readonly botId?: string | null;
-    readonly sessionUid?: string | null;
-  }): { readonly ok: true; readonly data: FederatedSearchResponse } | { readonly ok: false; readonly code: string; readonly message: string } {
+  searchFederated(params: Parameters<StoragePort["searchFederated"]>[0]): ReturnType<StoragePort["searchFederated"]> {
+    // Recalling possible context must not count as successful memory use or copy a private
+    // question into access logs. This path cannot bypass the ordinary corpus/bot audit.
+    if (params.sharedPreview && (params.caller !== "ai" || params.includeCorpus !== false ||
+        params.liveSessionHits || params.extraCorpusHits || params.botId || params.sessionUid)) {
+      return { ok: false, code: "INVALID_PREVIEW", message: "共享知识预览只允许查询 AI 可见知识和公共记忆" };
+    }
     const plan = buildMatchPlan(params.query);
     if (!plan.ok) return plan;
     const limit = Math.max(1, Math.min(60, Math.floor(params.limit ?? 20)));
@@ -916,6 +904,7 @@ export class M3MemoryVaultStore {
     const memFilterConds = ["e.status = 'active'"];
     const memFilterParams: unknown[] = [];
     if (aiOnly) memFilterConds.push("e.ai_visible = 1");
+    if (params.sharedPreview) memFilterConds.push("e.visibility = 'shared'");
     if (params.scopeKind) {
       memFilterConds.push("e.scope_kind = ?");
       memFilterParams.push(params.scopeKind);
@@ -960,6 +949,7 @@ export class M3MemoryVaultStore {
     const vaultConds = ["vault_fts MATCH ?"];
     const vaultParams: unknown[] = [plan.matchExpr];
     if (aiOnly) vaultConds.push("d.ai_visible = 1");
+    if (params.sharedPreview) vaultConds.push("d.presence = 'present'");
     vaultParams.push(limit * 4);
 
     const vaultRows = this.memoryDb
@@ -1149,7 +1139,7 @@ export class M3MemoryVaultStore {
     // Access Audit Trail: record `mem_access` ('search_hit') & `sf_corpus_access_log` ('search')
     const explicitActor = typeof params.actorId === "string" && params.actorId.trim().length > 0 ? params.actorId.trim() : null;
     const explicitBot = typeof params.botId === "string" && params.botId.trim().length > 0 ? params.botId.trim() : null;
-    const shouldAudit = params.caller === "ai" || explicitActor !== null || explicitBot !== null;
+    const shouldAudit = !params.sharedPreview && (params.caller === "ai" || explicitActor !== null || explicitBot !== null);
     if (shouldAudit) {
       const now = nowIso();
       const traceId = nextId("trace");

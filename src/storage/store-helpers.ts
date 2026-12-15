@@ -8,7 +8,7 @@
  *  - NEVER imports `node:sqlite`, `@deepseek-ai/*`, `../host/*`, or `../client/*`.
  */
 import { createHash } from "node:crypto";
-import { closeSync, createReadStream, openSync, readSync } from "node:fs";
+import { closeSync, createReadStream, openSync, readSync, statSync } from "node:fs";
 import type { SqlDatabase } from "./sqlite-engine.ts";
 
 const DEFAULT_HASH_CHUNK_BYTES = 4 * 1024 * 1024;
@@ -32,10 +32,16 @@ export function numOrNull(v: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-export function makeSnippet(text: string, maxLen: number = 180): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen)}…`;
+export function fileSizeOrZero(absPath: string): number {
+  try {
+    const st = statSync(absPath);
+    return st.isFile() ? st.size : 0;
+  } catch {
+    return 0;
+  }
 }
+
+export { makeSnippet } from "../domain/search-provenance.ts";
 
 export function escapeLikePattern(raw: string): string {
   return raw.replace(/[\\%_]/g, (ch) => `\\${ch}`);
