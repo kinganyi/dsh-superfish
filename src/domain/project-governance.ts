@@ -582,8 +582,15 @@ export function resolveSteeringRecipients(params: {
 
   const isSelf = (m: ProjectMembershipView): boolean => {
     if (params.senderKind === "human") return false;
-    if (params.senderSessionUid && m.sessionUid && m.sessionUid === params.senderSessionUid) {
-      return true;
+    const senderSessionUid =
+      typeof params.senderSessionUid === "string" && params.senderSessionUid.trim().length > 0
+        ? params.senderSessionUid.trim()
+        : null;
+    if (senderSessionUid) {
+      // One BOT may legitimately staff several role sessions (same botId, distinct
+      // sessionUid). Only the sender's own session is "self"; sibling role sessions
+      // are other agents and must remain wakeable via @role / @stream / @member.
+      return Boolean(m.sessionUid && m.sessionUid === senderSessionUid);
     }
     if (params.senderBotId && m.botId === params.senderBotId) {
       return true;

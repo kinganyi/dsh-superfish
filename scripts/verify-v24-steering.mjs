@@ -37,6 +37,7 @@ const {
   PROJECT_ROLE_CONTEXT_NAME,
   PROJECT_ROLE_CONTEXT_ORDER,
   resolveEscalationChain,
+  resolveSteeringRecipients,
   SqliteStorage,
   verifyEventChain,
 } = hostBundle;
@@ -1019,6 +1020,61 @@ await test("T4. Bounded routing (MAX_STEERING_HOPS=2), anti-spoof hop monotonic,
     assert.ok(threadIds.includes(pmReply.messageId), "thread read MUST include replies in the same thread");
     assert.equal(threadIds[0], msg1.messageId, "root message must be first in chronological order");
     assert.ok(threadRead.messages.length >= 2, "thread read must return root + reply");
+
+    // Step 2c. Multiple role memberships may share one botId (flagship BOT staffing PM +
+    // leaders in different sessions). A leader @PM must wake the PM session; only the
+    // sender's own session is self, never every membership with the same botId.
+    const sharedBotMemberships = [
+      {
+        membershipId: "pmb_shared_pm", projectId: fx.proj.projectId, streamId: null, streamName: null,
+        botId: "bot_shared_flagship", botName: "超级肥鱼", role: "pm",
+        sessionUid: "ses_shared_pm", hostSessionId: "host_shared_pm", presetId: "super-agent-pm",
+        title: "项目经理", status: "active",
+      },
+      {
+        membershipId: "pmb_shared_leader", projectId: fx.proj.projectId, streamId: fx.streamA.streamId, streamName: fx.streamA.name,
+        botId: "bot_shared_flagship", botName: "超级肥鱼", role: "leader",
+        sessionUid: "ses_shared_leader", hostSessionId: "host_shared_leader", presetId: "super-agent-pm",
+        title: "工作线负责人", status: "active",
+      },
+    ];
+    const leaderMentionsPm = resolveSteeringRecipients({
+      senderKind: "bot",
+      senderBotId: "bot_shared_flagship",
+      senderSessionUid: "ses_shared_leader",
+      explicitMentions: ["role:pm"],
+      body: "@项目经理 这是一条跨会话的同 BOT @ 测试",
+      hopCount: 0,
+      memberships: sharedBotMemberships,
+      streams: [fx.streamA],
+    });
+    assert.deepEqual(
+      leaderMentionsPm.targets.map((t) => t.membershipId),
+      ["pmb_shared_pm"],
+      "same-bot sibling session @PM must resolve to the PM session (not be dropped as self-wake)",
+    );
+    const pmMentionsPm = resolveSteeringRecipients({
+      senderKind: "bot",
+      senderBotId: "bot_shared_flagship",
+      senderSessionUid: "ses_shared_pm",
+      explicitMentions: ["role:pm"],
+      body: "@项目经理 自己@自己",
+      hopCount: 0,
+      memberships: sharedBotMemberships,
+      streams: [fx.streamA],
+    });
+    assert.equal(pmMentionsPm.targets.length, 0, "a session mentioning its own role must still never self-wake");
+    const noSessionIdentity = resolveSteeringRecipients({
+      senderKind: "bot",
+      senderBotId: "bot_shared_flagship",
+      senderSessionUid: null,
+      explicitMentions: ["role:pm"],
+      body: "@项目经理 会话身份缺失时回退防自唤醒",
+      hopCount: 0,
+      memberships: sharedBotMemberships,
+      streams: [fx.streamA],
+    });
+    assert.equal(noSessionIdentity.targets.length, 0, "missing session identity must fall back to botId self-wake exclusion");
 
     // Step 3: Negative anti-spoof! Leader A replies in same threadId with @PM AND maliciously passes hopCount=0!
     //         Server MUST enforce monotonic increment -> hop=2 -> HARD CIRCUIT BREAKER (skipped, 0 new prompt calls)
