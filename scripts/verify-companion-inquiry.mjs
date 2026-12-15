@@ -118,6 +118,18 @@ try {
   await call("/ask", {requestId:"bad",text:"",threadId:remote.thread.id}, 400);
   await call("/ask", {requestId:"missing",text:"read",originId:memory.id}, 404);
   assert.equal(prompts.length, 1);
+  // Ordinary generative/analysis chats that merely mention projects, system status or shared
+  // memory must keep using the selected model under the default-private profile.
+  const promptsBeforeChats = prompts.length;
+  for (const text of [
+    "帮我写一封项目进展汇报邮件，突出成绩并解释风险",
+    "请用英文总结系统状态的用户体验设计原则",
+    "根据我们的共同记忆，帮我写一段婚礼致辞",
+  ]) {
+    const chat = await ask(text);
+    assert.equal(chat.assistant.model, "test/one", `generative chat must still use the selected model: ${text}`);
+  }
+  assert.equal(prompts.length, promptsBeforeChats + 3, "generative chats must reach the model, not be hijacked by local lookup routing");
   const attached = await ask("read origin", remote, {originId:origin.id});
   assert.equal(last().origin.length, 24000);
   assert.equal(last().originTruncated, true);

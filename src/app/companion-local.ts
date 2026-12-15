@@ -103,12 +103,14 @@ function stillVisible(input: CompanionInquiry, source: CompanionSource): boolean
 
 // Explicit owner lookups are local queries, not model requests. They must keep working
 // while the "let the model look things up" privacy switch is off (SUPERFISH-NEXT: 本人本地查询不受模型查阅开关限制).
+// Only explicit, whole-sentence lookup commands. Ordinary writing/analysis requests whose
+// topic merely mentions projects, system status or shared memories must keep going to the model.
 const OWNER_LOCAL_LOOKUP_INTENTS: readonly RegExp[] = [
-  /项目进展|项目进度|各条工作线|工作线.{0,16}(?:阻塞|停滞|受阻|卡住)/,
-  /(?:检查|查看|看看|查询)?(?:系统状态|运行状态|系统健康|健康状态)/,
-  /进化(?:回顾|分析|进展)/,
-  /(?:未完|未完成|未履约|到期).{0,6}约定|约定.{0,6}(?:未完成|未履约|到期)|我的约定/,
-  /(?:我的|查看|查询|看看)?(?:共同记忆|共同记录)|共同记忆|我的偏好/,
+  /^(?:请|帮我|麻烦|请问)?\s*(?:查看|查一下|查一查|查询|看看|看一下|检查|检查一下|显示|列出|告诉我)?\s*(?:一下)?\s*(?:我的|我们的)?(?:项目进展|项目进度)(?:和(?:各条)?工作线(?:的)?(?:阻塞|进展|进度|状态|情况))?(?:情况|如何|怎么样|怎样|是什么|有哪些|吗|呢)?[？?。！!\s]*$/,
+  /^(?:请|帮我|麻烦|请问)?\s*(?:查看|查一下|查一查|查询|看看|看一下|检查|检查一下|显示|列出|告诉我)?\s*(?:一下)?\s*(?:现在|当前|目前)?(?:的)?(?:系统状态|运行状态|系统健康|健康状态)(?:如何|怎么样|怎样|情况|吗|呢)?[？?。！!\s]*$/,
+  /^(?:请|帮我|麻烦|请问)?\s*(?:查看|查一下|查一查|查询|看看|看一下|检查|显示|列出|告诉我)?\s*(?:一下)?\s*(?:最近的?|当前的?|现在的?)?进化(?:分析|回顾|进展|指标|情况)(?:有?什么进展|有哪些|怎么样|如何|如何了|情况|待确认)?[？?。！!\s]*$/,
+  /^(?:请|帮我|麻烦|请问)?\s*(?:查看|查一下|查一查|查询|看看|看一下|检查|显示|列出|告诉我|还有哪些|还有)?\s*(?:一下)?\s*(?:我的|当前|现在|最近的?)?(?:未履约|未完成|未完|到期)?约定(?:有哪些|未履约|未完成|到期|待履行)?(?:的)?(?:有哪些|吗|呢)?[？?。！!\s]*$/,
+  /^(?:请|帮我|麻烦|请问)?\s*(?:查看|查一下|查一查|查询|看看|看一下|显示|列出|告诉我)?\s*(?:一下)?\s*(?:我的|我们的)?(?:共同记忆|共同记录)(?:有哪些|有什么|是什么|内容|记录)?[？?。！!\s]*$/,
 ];
 
 export function ownerLocalLookup(text: string): boolean {

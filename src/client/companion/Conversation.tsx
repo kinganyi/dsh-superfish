@@ -24,6 +24,12 @@ function Entry({item,save,apply,inspect,pending}: Pick<Props,"save"|"apply"|"ins
   const change = async (mode: CompanionSetting) => {
     setBusy(true); if (await apply(mode)) setClosed(true); setBusy(false);
   };
+  // Keep the 4000-unit record limit without cutting an emoji surrogate pair in half.
+  let recordText = item.text;
+  if (recordText.length > 4000) {
+    recordText = recordText.slice(0, 4000);
+    if (/[\uD800-\uDBFF]$/.test(recordText)) recordText = recordText.slice(0, -1);
+  }
   return <article className="sf-hm-msg" data-own={user}>
     <div className="sf-hm-line">
       <strong>{user?"我":"SuperFish"}</strong>
@@ -61,7 +67,7 @@ function Entry({item,save,apply,inspect,pending}: Pick<Props,"save"|"apply"|"ins
         inspect({kind:"record",id:item.savedRecordId!,title:"已存记录",excerpt:""})}>查看已存记录 <Glyph name="go" size={13}/></button>}
       {!p && !item.savedRecordId && <button className="sf-btn sf-btn-sm sf-btn-ghost" disabled={!!pending}
         title={item.text.length > 4000 ? "记录上限为 4000 字，将只保存前 4000 字；如需全文请先在输入框处理。" : undefined}
-        onClick={()=>save({kind:user?"memory":"reflection",text:item.text.slice(0,4000),messageId:item.id})}>
+        onClick={()=>save({kind:user?"memory":"reflection",text:recordText,messageId:item.id})}>
         {item.text.length > 4000 ? "存为记录（前 4000 字）" : "存为记录"}
       </button>}
     </div>
