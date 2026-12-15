@@ -101,7 +101,7 @@ export function buildSteeringCoreToolDefinitions(
     },
     {
       name: "superfish_bind_project_root",
-      description: "为 SuperFish 项目或指定工作线新增关联本地工作目录（受 6 层安全策略 `project.root.bind` 保护并记入审计）。",
+      description: "为 SuperFish 项目或指定工作线新增关联本地工作目录（受 6 层安全策略 `project.root.bind` 保护并记入审计）。人类 owner 默认可用；BOT 必须由 owner 授予 project.root.bind allow 策略，花名册岗位不等于授权。调用前先用 superfish_get_project_roster 查看 roots：owner 已在面板绑定的目录直接使用即可，不要重复绑定。POLICY_DENIED 只表示 BOT 没有该调用授权，不代表目录未绑定。",
       parameters: {
         type: "object",
         properties: {
@@ -140,7 +140,18 @@ export function buildSteeringCoreToolDefinitions(
             delegationRef: actor.delegationRef,
           },
         });
-        return toLosslessJsonObject(res.ok ? res.data : { error: res.code, message: res.message });
+        if (!res.ok) {
+          return toLosslessJsonObject({
+            error: res.code,
+            message: res.message,
+            ...(res.code === "POLICY_DENIED"
+              ? {
+                  hint: "project.root.bind 是六层策略能力，BOT 默认无授权；花名册岗位不等于授权。若 owner 已在面板绑定目录，请用 superfish_get_project_roster 查看 roots 后直接使用，无需再次调用本工具。若确需 BOT 本人绑定或修改目录，请 owner 在 设置→权限策略与留痕 为本 BOT/本项目添加 project.root.bind 的 allow 策略。",
+                }
+              : {}),
+          });
+        }
+        return toLosslessJsonObject(res.data);
       },
     },
     {

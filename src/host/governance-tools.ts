@@ -155,7 +155,7 @@ export function buildGovernanceToolDefinitions(
     {
       name: "superfish_get_project_roster",
       description:
-        "查看 SuperFish 项目的岗位花名册（PM / 工作线负责人 / 执行成员）、活跃工作线、当前项目总目标摘要与待人类确认的总目标草案列表。",
+        "查看 SuperFish 项目的岗位花名册（PM / 工作线负责人 / 执行成员）、活跃工作线、已绑定根目录 roots（含 path/label/addedBy）、当前项目总目标摘要与待人类确认的总目标草案列表。绑定目录前先看 roots：owner 已绑定的目录直接使用即可，无需再调用 bind_root。",
       parameters: {
         type: "object",
         properties: {
@@ -200,6 +200,7 @@ export function buildGovernanceToolDefinitions(
           },
           memberships: memRes.ok ? memRes.data : (detail.memberships ?? []),
           streams: detail.streams,
+          roots: detail.roots,
           goalSummary,
           pendingGoalProposals: propRes.ok ? propRes.data : [],
           steeringRoom: detail.steeringRoom,
@@ -297,7 +298,7 @@ export function buildGovernanceToolDefinitions(
     {
       name: "superfish_manage_project",
       description:
-        "在推进小组讨论中直接配置项目结构：create_stream（建工作线）、update_stream_weight（调工作线权重）、upsert_kr（维护关键成果 KR）、bind_root（绑定本地工作目录）。PM 可全项目操作；Leader 仅可在本工作线内 upsert_kr / bind_root；Worker 无权操作。",
+        "在推进小组讨论中直接配置项目结构：create_stream（建工作线）、update_stream_weight（调工作线权重）、upsert_kr（维护关键成果 KR）、bind_root（绑定本地工作目录）。PM 可全项目操作；Leader 仅可在本工作线内 upsert_kr / bind_root；Worker 无权操作。注意 bind_root 额外受六层策略能力 project.root.bind 管控：owner 通过人类身份校验可用，BOT 必须由 owner 显式授予匹配的 allow 策略（花名册里的 PM/Leader 岗位只给角色，不等于授权）。调用前先用 superfish_get_project_roster 查看 roots；若目录已由 owner 在面板绑定，直接使用现有根目录继续，不要重复调用 bind_root。POLICY_DENIED 只表示 BOT 没有 project.root.bind 授权，不代表目录未绑定。",
       parameters: {
         type: "object",
         properties: {
@@ -322,7 +323,7 @@ export function buildGovernanceToolDefinitions(
           },
           ownerBotId: { type: "string", description: "upsert_kr 可选：负责 BOT ID" },
           progressPct: { type: "number", description: "upsert_kr 可选：进度百分比" },
-          path: { type: "string", description: "bind_root：本地工作目录绝对路径" },
+          path: { type: "string", description: "bind_root：本地工作目录绝对路径（若 owner 已在面板用「项目设置 / 目录管理」绑定，可改用 superfish_get_project_roster 读取 roots，无需本动作）" },
           label: { type: "string", description: "bind_root 可选：目录用途备注" },
           callerBotId: { type: "string", description: "可选：发起调用的 BOT ID" },
         },
@@ -461,7 +462,16 @@ export function buildGovernanceToolDefinitions(
         return toLosslessJsonObject(
           res.ok
             ? { ok: true, action: actionRaw, root: res.data }
-            : { ok: false, error: res.code, message: res.message },
+            : {
+                ok: false,
+                error: res.code,
+                message: res.message,
+                ...(res.code === "POLICY_DENIED"
+                  ? {
+                      hint: "project.root.bind 是六层策略能力，BOT 默认无授权；花名册岗位不等于授权。若 owner 已在面板绑定目录，请用 superfish_get_project_roster 查看 roots 后直接使用，无需再次调用 bind_root。若确需 BOT 本人绑定或修改目录，请 owner 在 设置→权限策略与留痕 为本 BOT/本项目添加 project.root.bind 的 allow 策略。",
+                    }
+                  : {}),
+              },
         );
       },
     },

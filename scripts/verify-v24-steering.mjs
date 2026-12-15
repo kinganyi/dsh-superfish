@@ -1176,6 +1176,25 @@ await test("T6. RBAC matrix across Worker, Leader (same vs cross stream) and PM 
       leaderAExec,
     );
     assert.equal(ldBind.ok, true);
+    // BOTs need a read surface for already-bound roots so they do not retry bind_root
+    // and misread POLICY_DENIED as "directory not bound".
+    const rosterTool = host.registeredTools.get("superfish_get_project_roster");
+    const rosterWithRoots = await rosterTool.execute({ projectKey: fx.proj.key });
+    assert.equal(rosterWithRoots.ok, true);
+    assert.ok(Array.isArray(rosterWithRoots.roots), "roster read must expose bound project roots");
+    assert.ok(
+      rosterWithRoots.roots.some((r) => String(r.path).toLowerCase().includes("stream-a-repo")),
+      "roster roots must include the newly bound directory",
+    );
+    const bindRootTool = host.registeredTools.get("superfish_bind_project_root");
+    assert.ok(
+      String(bindRootTool?.description ?? "").includes("project.root.bind") && String(bindRootTool?.description ?? "").includes("POLICY_DENIED"),
+      "bind tool description must explain the project.root.bind policy boundary and POLICY_DENIED semantics",
+    );
+    assert.ok(
+      String(manageTool.description ?? "").includes("project.root.bind") && String(manageTool.description ?? "").includes("花名册"),
+      "manage_project description must explain bind_root policy and roster-vs-grant distinction",
+    );
     const ldSpawnWk = await spawnTool.execute(
       { projectKey: fx.proj.key, role: "worker", botId: newWorkerBot.botId, streamId: fx.streamA.streamId },
       leaderAExec,
