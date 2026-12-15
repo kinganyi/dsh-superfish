@@ -653,20 +653,14 @@ await test("10. Concurrent same-BOT duplicate writes dedup to 1 row (bypassing s
   const prodControl = join(prodDir, "control.sqlite");
   const prodMemory = join(prodDir, "memory.sqlite");
   if (existsSync(prodControl) && existsSync(prodMemory)) {
-    // A live host legitimately appends to its SQLite WAL files while the user
-    // works (adopting/rejecting memories, session events, AI workers). Those
-    // -wal files cannot be part of a byte-for-byte "test left prod untouched"
-    // assertion while the host's exclusive lock is present; the isolated copy
-    // and migration still run exclusively on temp files. Main DB files stay
-    // guarded, and when no live host lock exists all four files stay guarded.
+    // A live host legitimately writes and auto-checkpoints SQLite files while the user
+    // works (adopting/rejecting memories, session events, AI workers). Byte-for-byte
+    // "test left prod untouched" assertions are only meaningful when no host holds the
+    // lock; the isolated copy and migration still run exclusively on temp files.
     const liveHostLock = existsSync(join(prodDir, ".superfish.lock"));
-    const watchFiles = [
-      prodControl,
-      ...(liveHostLock ? [] : [`${prodControl}-wal`]),
-      prodMemory,
-      ...(liveHostLock ? [] : [`${prodMemory}-wal`]),
-    ];
+    const watchFiles = liveHostLock ? [] : [prodControl, `${prodControl}-wal`, prodMemory, `${prodMemory}-wal`];
     const beforeProd = watchFiles.map((p) => [p, snapFile(p)]);
+    if (liveHostLock) console.log("    ↳ live host holds .superfish.lock: skipping byte-identical prod snapshot guard; isolated-copy rehearsal still enforced");
 
     const copyDir = makeTempDir("prod-mem-v3");
     let st = null;

@@ -477,13 +477,12 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
   const prodMemory = join(prodDir, "memory.sqlite");
   if (existsSync(prodControl) && existsSync(prodMemory)) {
     const liveHostLock = existsSync(join(prodDir, ".superfish.lock"));
-    const watchFiles = [
-      prodControl,
-      ...(liveHostLock ? [] : [`${prodControl}-wal`]),
-      prodMemory,
-      ...(liveHostLock ? [] : [`${prodMemory}-wal`]),
-    ];
+    // Under a live host lock, SQLite may checkpoint WAL into the main DB files at any
+    // time because the user is actively using the product; byte-identical snapshots are
+    // only asserted without a live host. The isolated-copy migration always runs.
+    const watchFiles = liveHostLock ? [] : [prodControl, `${prodControl}-wal`, prodMemory, `${prodMemory}-wal`];
     const beforeProd = watchFiles.map((f) => [f, snapFile(f)]);
+    if (liveHostLock) console.log("    ↳ live host holds .superfish.lock: skipping byte-identical prod snapshot guard; isolated-copy rehearsal still enforced");
     const copyDir = makeTempDir("t1-prod-copy");
     let st = null;
     try {
