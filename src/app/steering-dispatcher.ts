@@ -90,6 +90,20 @@ export interface DshAgentsInitiatorLike {
   list?(): unknown;
 }
 
+/** Subset of the DSH `llm` runtime used to preflight whether a Session's selected model is usable. */
+export interface DshModelCatalogLike {
+  isModelInCatalog?(provider: string, model: string): Promise<boolean> | boolean;
+  listModels?(provider?: string): unknown;
+}
+
+/** Minimal `session/event` projection forwarded by the host adapter. */
+export interface DshSessionEventNotice {
+  readonly sessionId: string;
+  readonly type: string;
+  readonly seq?: number;
+  readonly data: Record<string, unknown>;
+}
+
 export interface TargetSessionOriginInfo {
   readonly isSubagent: boolean;
   readonly origin: string | null;
@@ -107,6 +121,10 @@ export interface SteeringDispatcherOptions {
   readonly getWorkspaceRegistry?: () => DshWorkspaceRegistryFullLike | null;
   readonly getAgentPresets?: () => DshAgentPresetsLike | null;
   readonly getAgents?: () => DshAgentsInitiatorLike | null;
+  /** Host LLM catalog probe (DSH `ctx.llm`), used for honest model-readiness preflight. */
+  readonly getLlm?: () => DshModelCatalogLike | null;
+  /** Host `session/event` subscription, used to confirm real turn consumption/failures. */
+  readonly subscribeSessionEvents?: (handler: (notice: DshSessionEventNotice) => void) => () => void;
   readonly engine: EngineForRuntime;
   readonly outbox?: EffectsOutbox;
   readonly promptTimeoutMs?: number;
@@ -118,18 +136,26 @@ export interface PromptSessionParams {
   readonly text: string;
   readonly mode?: "queue" | "steer";
   readonly timeoutMs?: number;
+  /** Optional caller-supplied idempotency/request id (used by dispatch to pre-register outcome tracking). */
+  readonly requestId?: string;
+  /** Optional hook invoked with the preflight-observed Session seq right before `prompt()` admission. */
+  readonly onPreflight?: (info: { readonly sessionSeq: number | null }) => void;
 }
+
+export type PromptSessionStatus = "queued" | "delivered" | "unavailable" | "failed" | "skipped";
 
 export type PromptSessionResult =
   | {
       readonly ok: true;
-      readonly status: "delivered";
+      /** `queued` = host accepted the prompt into the inbox; `delivered` only on explicit host confirmation. */
+      readonly status: "queued" | "delivered";
       readonly requestId: string;
       readonly hostSessionId: string;
+      readonly sessionSeq?: number | null;
     }
   | {
       readonly ok: false;
-      readonly status: "failed" | "skipped";
+      readonly status: "unavailable" | "failed" | "skipped";
       readonly code: string;
       readonly reason: string;
       readonly requestId?: string;
@@ -218,6 +244,8 @@ export type RenameSessionResult =
       readonly message: string;
     };
 
+export type TargetDeliveryStatus = "queued" | "delivered" | "unavailable" | "failed" | "skipped";
+
 export interface TargetDispatchReceipt {
   readonly membershipId: string;
   readonly botId: string;
@@ -225,10 +253,16 @@ export interface TargetDispatchReceipt {
   readonly role: ProjectMemberRole;
   readonly hostSessionId: string | null;
   readonly autoSpawned: boolean;
-  readonly status: "delivered" | "failed" | "skipped";
+  readonly status: TargetDeliveryStatus;
   readonly code?: string;
   readonly reason?: string;
   readonly requestId?: string;
+  /** ISO time when the host accepted the prompt into the Session inbox. */
+  readonly acceptedAt?: string;
+  /** ISO time when SuperFish observed the target Session consume/finish or fail the turn. */
+  readonly confirmedAt?: string;
+  /** Observed run stage: accepted -> consumed (user/message entered turn) -> completed | error. */
+  readonly runStage?: "accepted" | "consumed" | "completed" | "error";
 }
 
 export interface DispatchSteeringResult {
@@ -242,7 +276,7 @@ export interface DispatchSteeringResult {
 
 export interface NotifyEscalatedTicketResult {
   readonly ok: boolean;
-  readonly status: "delivered" | "failed" | "skipped";
+  readonly status: PromptSessionStatus;
   readonly code?: string;
   readonly reason?: string;
   readonly hostSessionId?: string | null;
@@ -323,16 +357,87 @@ function roleLabelZh(role: ProjectMemberRole): string {
   return "执行成员";
 }
 
+const DEFAULT_OUTCOME_TTL_MS = 15 * 60 * 1000;
+/** Turn failure codes that mean the target Session has no usable model route (not merely a transient error). */
+const MODEL_UNAVAILABLE_TURN_CODES: ReadonlySet<string> = new Set([
+  "UNKNOWN_MODEL",
+  "NO_ADAPTER",
+  "MODEL_UNSUPPORTED",
+  "INVALID_CONFIG",
+  "INVALID_MODEL_INFO",
+  "INVALID_MODEL_CONTEXT",
+  "INVALID_MODEL_MAX_TOKENS",
+  "INVALID_MODEL_REASONING",
+  "INVALID_CATALOG",
+  "MISSING_CREDENTIAL",
+  "INVALID_CREDENTIAL",
+  "NO_CREDENTIAL_STORE",
+  "ACCOUNT_SIGN_IN_REQUIRED",
+  "ACCOUNT_TOKEN_INVALID",
+  "AUTH",
+]);
+
+/**
+ * Aggregates per-target receipts into the room-level status. `delivered` is only returned when every
+ * target was CONFIRMED processed; pure inbox admission stays `queued`; an all-unavailable room is
+ * `unavailable`; mixed accepted/failed outcomes are `partial`.
+ */
+export function aggregateSteeringDeliveryStatus(
+  receipts: readonly TargetDispatchReceipt[],
+): RoomMessageDeliveryStatus {
+  if (receipts.length === 0) return "skipped";
+  const first = receipts[0]!.status;
+  if (receipts.every((r) => r.status === first)) return first;
+  const hasPositive = receipts.some((r) => r.status === "queued" || r.status === "delivered");
+  if (hasPositive) return "partial";
+  if (receipts.every((r) => r.status === "unavailable")) return "unavailable";
+  if (receipts.some((r) => r.status === "failed")) return "failed";
+  if (receipts.some((r) => r.status === "unavailable")) return "unavailable";
+  return "skipped";
+}
+
+function aggregateDeliveryReason(
+  receipts: readonly TargetDispatchReceipt[],
+  status: RoomMessageDeliveryStatus,
+): string | null {
+  if (status === "queued" || status === "delivered") return null;
+  const parts: string[] = [];
+  for (const r of receipts) {
+    if (r.status === "queued" || r.status === "delivered") continue;
+    const text = r.reason ? `${r.botName}：${r.reason}` : r.code ? `${r.botName}：${r.code}` : "";
+    if (text && !parts.includes(text)) parts.push(text);
+  }
+  return parts.length > 0 ? parts.join("；") : null;
+}
+
+interface TrackedOutcome {
+  readonly requestId: string;
+  readonly hostSessionId: string;
+  readonly messageId: string;
+  readonly membershipId: string;
+  readonly acceptedAt: string;
+  accepted: boolean;
+  acceptedSeq: number | null;
+  turn: number | null;
+  terminal: boolean;
+  patch: Partial<TargetDispatchReceipt>;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
 export class SteeringDispatcher {
   private readonly getSessionController: () => DshSessionControllerFullLike | null;
   private readonly getWorkspaceRegistry: () => DshWorkspaceRegistryFullLike | null;
   private readonly getAgentPresets: () => DshAgentPresetsLike | null;
   private readonly getAgents: () => DshAgentsInitiatorLike | null;
+  private readonly getLlm: () => DshModelCatalogLike | null;
   private readonly engine: EngineForRuntime;
   private readonly outbox?: EffectsOutbox;
   private readonly promptTimeoutMs: number;
   private readonly logger: SteeringDispatcherLoggerLike | null;
   private readonly activeControllers = new Set<AbortController>();
+  private readonly pendingOutcomes = new Map<string, TrackedOutcome>();
+  private readonly sessionActiveTurns = new Map<string, { readonly turn: number; readonly startSeq: number | null }>();
+  private readonly unsubscribeSessionEvents: (() => void) | null;
   private disposed = false;
 
   constructor(options: SteeringDispatcherOptions) {
@@ -340,6 +445,7 @@ export class SteeringDispatcher {
     this.getWorkspaceRegistry = options.getWorkspaceRegistry ?? (() => null);
     this.getAgentPresets = options.getAgentPresets ?? (() => null);
     this.getAgents = options.getAgents ?? (() => null);
+    this.getLlm = options.getLlm ?? (() => null);
     this.engine = options.engine;
     this.outbox = options.outbox;
     this.promptTimeoutMs =
@@ -349,6 +455,16 @@ export class SteeringDispatcher {
         ? options.promptTimeoutMs
         : DEFAULT_PROMPT_TIMEOUT_MS;
     this.logger = options.logger ?? null;
+    let unsubscribe: (() => void) | null = null;
+    if (typeof options.subscribeSessionEvents === "function") {
+      try {
+        const off = options.subscribeSessionEvents((notice) => this.handleHostSessionEvent(notice));
+        if (typeof off === "function") unsubscribe = off;
+      } catch {
+        unsubscribe = null;
+      }
+    }
+    this.unsubscribeSessionEvents = unsubscribe;
   }
 
   private warn(msg: string): void {
@@ -924,6 +1040,271 @@ export class SteeringDispatcher {
     return { presetId: requested, presetFallbackFrom: null };
   }
 
+  /**
+   * Read-only preflight before any prompt is queued: resolves the target Session (cold-resuming it via
+   * the host's own `resolveAgent`, exactly as `prompt()` would), reads `agent.model.current()`, and asks
+   * the host LLM catalog whether that provider/model is currently configured. DSH `prompt()` itself
+   * deliberately admits inbox items without a model-availability gate, so the check belongs here.
+   */
+  private async probeSessionModelReadiness(
+    hostSessionId: string,
+    timeoutMs: number,
+  ): Promise<{
+    readonly verdict: "ready" | "unknown" | "unavailable";
+    readonly code?: string;
+    readonly reason?: string;
+    readonly provider?: string;
+    readonly model?: string;
+    readonly sessionSeq?: number | null;
+  }> {
+    const controller = this.getSessionController();
+    if (!controller || typeof controller.resolveAgent !== "function") {
+      return { verdict: "unknown", sessionSeq: null };
+    }
+    const probeTimeoutMs = Math.min(timeoutMs, 5_000);
+    const timed = this.createTimedController(probeTimeoutMs);
+    let resolved: unknown;
+    try {
+      resolved = await this.runWithoutInitiator(async () => {
+        return await controller.resolveAgent!(hostSessionId, timed.controller.signal);
+      });
+    } catch {
+      return { verdict: "unknown", sessionSeq: null };
+    } finally {
+      timed.cleanup();
+    }
+    const rec = resolved && typeof resolved === "object" ? (resolved as Record<string, unknown>) : null;
+    if (!rec) return { verdict: "unknown", sessionSeq: null };
+    // `{ error }` results are left to `prompt()` so the host's canonical error code/reason is preserved.
+    if (rec.error) return { verdict: "unknown", sessionSeq: null };
+    const agent = rec.agent && typeof rec.agent === "object" ? (rec.agent as Record<string, unknown>) : rec;
+    const session = agent.session && typeof agent.session === "object" ? (agent.session as Record<string, unknown>) : null;
+    const sessionSeq = typeof session?.seq === "number"
+      ? session.seq
+      : typeof rec.sessionSeq === "number"
+        ? rec.sessionSeq
+        : null;
+    const modelHandle = agent.model && typeof agent.model === "object" ? (agent.model as { current?: () => unknown }) : null;
+    if (!modelHandle || typeof modelHandle.current !== "function") {
+      return { verdict: "unknown", sessionSeq };
+    }
+    let selection: unknown;
+    try {
+      selection = modelHandle.current();
+    } catch {
+      return { verdict: "unknown", sessionSeq };
+    }
+    const sel = selection && typeof selection === "object" ? (selection as Record<string, unknown>) : null;
+    const provider = typeof sel?.provider === "string" ? sel.provider.trim() : "";
+    const model = typeof sel?.model === "string" ? sel.model.trim() : "";
+    if (!provider || !model) {
+      return {
+        verdict: "unavailable",
+        code: "NO_MODEL",
+        reason: "目标会话未选择模型或未配置可用模型，无法回复；消息未入队",
+        sessionSeq,
+      };
+    }
+    const llm = this.getLlm();
+    if (!llm) return { verdict: "unknown", provider, model, sessionSeq };
+    try {
+      let available: boolean | null = null;
+      if (typeof llm.isModelInCatalog === "function") {
+        available = (await llm.isModelInCatalog(provider, model)) === true;
+      } else if (typeof llm.listModels === "function") {
+        const listed = await llm.listModels(provider);
+        if (Array.isArray(listed)) {
+          available = listed.some((entry) => {
+            if (typeof entry === "string") return entry === model || entry === `${provider}/${model}`;
+            if (entry && typeof entry === "object") {
+              const e = entry as Record<string, unknown>;
+              const id = typeof e.id === "string"
+                ? e.id
+                : typeof e.model === "string"
+                  ? e.model
+                  : typeof e.name === "string"
+                    ? e.name
+                    : "";
+              return id === model;
+            }
+            return false;
+          });
+        }
+      }
+      if (available === false) {
+        return {
+          verdict: "unavailable",
+          code: "MODEL_UNAVAILABLE",
+          reason: `目标会话所选模型不可用：${provider}/${model}（不在宿主当前模型目录中，无法回复）；消息未入队`,
+          provider,
+          model,
+          sessionSeq,
+        };
+      }
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      return {
+        verdict: "unavailable",
+        code: "MODEL_UNAVAILABLE",
+        reason: `无法确认目标会话模型可用：${provider}/${model}（${detail}）；消息未入队`,
+        provider,
+        model,
+        sessionSeq,
+      };
+    }
+    return { verdict: "ready", provider, model, sessionSeq };
+  }
+
+  private trackPendingOutcome(params: {
+    readonly requestId: string;
+    readonly hostSessionId: string;
+    readonly messageId: string;
+    readonly membershipId: string;
+  }): TrackedOutcome {
+    this.removeTrackedOutcome(params.requestId);
+    const timer = setTimeout(() => {
+      this.pendingOutcomes.delete(params.requestId);
+    }, DEFAULT_OUTCOME_TTL_MS);
+    (timer as { unref?: () => void }).unref?.();
+    const entry: TrackedOutcome = {
+      ...params,
+      acceptedAt: nowIso(),
+      accepted: false,
+      acceptedSeq: null,
+      turn: null,
+      terminal: false,
+      patch: {},
+      timer,
+    };
+    this.pendingOutcomes.set(params.requestId, entry);
+    return entry;
+  }
+
+  private removeTrackedOutcome(requestId: string): void {
+    const entry = this.pendingOutcomes.get(requestId);
+    if (!entry) return;
+    if (entry.timer) clearTimeout(entry.timer);
+    this.pendingOutcomes.delete(requestId);
+  }
+
+  private persistOutcomePatch(entry: TrackedOutcome, patch: Partial<TargetDispatchReceipt>): void {
+    try {
+      const msgRes = this.engine.getRoomMessage(entry.messageId);
+      if (!msgRes.ok || !msgRes.data) return;
+      const rawTargets = msgRes.data.deliveryDetail.targets;
+      if (!Array.isArray(rawTargets)) return;
+      const matches = (item: unknown): boolean => {
+        if (!item || typeof item !== "object") return false;
+        const rec = item as Record<string, unknown>;
+        return rec.requestId === entry.requestId && rec.membershipId === entry.membershipId;
+      };
+      if (!rawTargets.some(matches)) return;
+      const updated = rawTargets.map((item) => (matches(item) ? { ...(item as Record<string, unknown>), ...patch } : item)) as TargetDispatchReceipt[];
+      const aggregate = aggregateSteeringDeliveryStatus(updated);
+      this.engine.updateRoomMessageDelivery(entry.messageId, aggregate, {
+        targets: updated,
+        reason: aggregateDeliveryReason(updated, aggregate),
+        outcomeUpdatedAt: nowIso(),
+      });
+    } catch (err) {
+      this.warn(`persistOutcomePatch(${entry.messageId}/${entry.requestId}) failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private updateTrackedReceipt(entry: TrackedOutcome, patch: Partial<TargetDispatchReceipt>, terminal: boolean): void {
+    entry.patch = { ...entry.patch, ...patch };
+    if (terminal) entry.terminal = true;
+    this.persistOutcomePatch(entry, entry.patch);
+    if (terminal) this.removeTrackedOutcome(entry.requestId);
+  }
+
+  /**
+   * Correlates host Session events with in-flight steering prompts. `user/message.source.rpcId`
+   * identifies the exact prompt that entered the model turn; `turn/end` settles success/error. An
+   * error that happens before `user/message` is appended (e.g. `UNKNOWN_MODEL` during turn start)
+   * is attributed to the oldest accepted prompt whose admission seq precedes that turn's start.
+   */
+  private handleHostSessionEvent(notice: DshSessionEventNotice): void {
+    if (this.disposed) return;
+    const { sessionId, type, data } = notice;
+    if (!sessionId || !type) return;
+    if (type === "turn/start") {
+      const turn = typeof data.turn === "number" ? data.turn : null;
+      if (turn !== null) {
+        this.sessionActiveTurns.set(sessionId, {
+          turn,
+          startSeq: typeof notice.seq === "number" ? notice.seq : null,
+        });
+      }
+      return;
+    }
+    if (type === "user/message") {
+      const source = data.source && typeof data.source === "object" ? (data.source as Record<string, unknown>) : null;
+      const rpcId = typeof source?.rpcId === "string" ? source.rpcId : "";
+      if (!rpcId) return;
+      const entry = this.pendingOutcomes.get(rpcId);
+      if (!entry || entry.hostSessionId !== sessionId || !entry.accepted) return;
+      const active = this.sessionActiveTurns.get(sessionId);
+      if (entry.turn === null && active) entry.turn = active.turn;
+      if (entry.patch.runStage !== "consumed" && !entry.terminal) {
+        this.updateTrackedReceipt(entry, { runStage: "consumed", confirmedAt: nowIso() }, false);
+      }
+      return;
+    }
+    if (type !== "turn/end") return;
+    const turn = typeof data.turn === "number" ? data.turn : null;
+    const reason = data.reason && typeof data.reason === "object" ? (data.reason as Record<string, unknown>) : {};
+    const kind = typeof reason.kind === "string" ? reason.kind : "unknown";
+    const active = this.sessionActiveTurns.get(sessionId);
+    if (turn !== null && active && active.turn === turn) this.sessionActiveTurns.delete(sessionId);
+    if (turn === null) return;
+    let matched = [...this.pendingOutcomes.values()].filter(
+      (e) => e.hostSessionId === sessionId && e.accepted && e.turn === turn,
+    );
+    if (matched.length === 0 && kind !== "completed" && kind !== "max-tokens") {
+      const startSeq = active && active.turn === turn ? active.startSeq : null;
+      if (startSeq !== null) {
+        const candidates = [...this.pendingOutcomes.values()]
+          .filter((e) => e.hostSessionId === sessionId && e.accepted && e.turn === null
+            && e.acceptedSeq !== null && e.acceptedSeq < startSeq)
+          .sort((a, b) => (a.acceptedAt < b.acceptedAt ? -1 : a.acceptedAt > b.acceptedAt ? 1 : 0));
+        if (candidates.length > 0) matched = [candidates[0]!];
+      }
+    }
+    for (const entry of matched) {
+      if (entry.terminal) continue;
+      if (kind === "completed" || kind === "max-tokens") {
+        this.updateTrackedReceipt(entry, {
+          status: "delivered",
+          runStage: "completed",
+          confirmedAt: nowIso(),
+        }, true);
+      } else if (kind === "error") {
+        const error = reason.error && typeof reason.error === "object" ? (reason.error as Record<string, unknown>) : {};
+        const code = typeof error.code === "string" && error.code.trim() ? error.code.trim() : "TURN_ERROR";
+        const message = typeof error.message === "string" && error.message.trim()
+          ? error.message.trim()
+          : "目标会话回合运行失败";
+        const unavailable = MODEL_UNAVAILABLE_TURN_CODES.has(code);
+        this.updateTrackedReceipt(entry, {
+          status: unavailable ? "unavailable" : "failed",
+          code,
+          reason: `目标会话运行失败（${code}）：${message}`,
+          runStage: "error",
+          confirmedAt: nowIso(),
+        }, true);
+      } else {
+        this.updateTrackedReceipt(entry, {
+          status: "failed",
+          code: `TURN_${kind.toUpperCase()}`,
+          reason: `目标会话回合未正常完成（${kind}）`,
+          runStage: "error",
+          confirmedAt: nowIso(),
+        }, true);
+      }
+    }
+  }
+
   async promptSession(params: PromptSessionParams): Promise<PromptSessionResult> {
     const hostSessionId = typeof params.hostSessionId === "string" ? params.hostSessionId.trim() : "";
     const text = typeof params.text === "string" ? params.text.trim() : "";
@@ -981,12 +1362,38 @@ export class SteeringDispatcher {
       typeof params.timeoutMs === "number" && Number.isFinite(params.timeoutMs) && params.timeoutMs > 0
         ? params.timeoutMs
         : this.promptTimeoutMs;
-    const requestId = `sf-${randomUUID()}`;
+    const requestId =
+      typeof params.requestId === "string" && params.requestId.trim().length > 0
+        ? params.requestId.trim()
+        : `sf-${randomUUID()}`;
+
+    // Honest preflight: DSH `sessionController.prompt` only admits into the Session inbox and returns
+    // `{ accepted: true }` even when the saved model route is missing/unconfigured (the turn later dies
+    // with UNKNOWN_MODEL). Never queue a message to a Session we can already prove cannot respond.
+    const probe = await this.probeSessionModelReadiness(hostSessionId, timeoutMs);
+    if (probe.verdict === "unavailable") {
+      return {
+        ok: false,
+        status: "unavailable",
+        code: probe.code ?? "MODEL_UNAVAILABLE",
+        reason: probe.reason ?? "目标会话无可用模型，无法回复；消息未入队",
+        hostSessionId,
+      };
+    }
+
     const timed = this.createTimedController(timeoutMs);
 
+    if (typeof params.onPreflight === "function") {
+      try {
+        params.onPreflight({ sessionSeq: probe.sessionSeq ?? null });
+      } catch {
+        /* observer hook must never block delivery */
+      }
+    }
+
     try {
-      await this.runWithoutInitiator(async () => {
-        await controller.prompt!(
+      const raw = await this.runWithoutInitiator(async () => {
+        return await controller.prompt!(
           {
             requestId,
             sessionId: hostSessionId,
@@ -996,20 +1403,55 @@ export class SteeringDispatcher {
           timed.controller.signal,
         );
       });
+      const rawRec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+      if (raw === false || (rawRec && (rawRec.accepted === false || rawRec.ok === false))) {
+        const rawCode = rawRec && typeof rawRec.code === "string" && rawRec.code.trim() ? rawRec.code.trim() : "PROMPT_REJECTED";
+        const rawReason = rawRec && typeof rawRec.reason === "string" && rawRec.reason.trim()
+          ? rawRec.reason.trim()
+          : rawRec && typeof rawRec.message === "string" && rawRec.message.trim()
+            ? rawRec.message.trim()
+            : "宿主拒绝接收该消息";
+        const rejectedUnavailable = /model/i.test(rawCode);
+        return {
+          ok: false,
+          status: rejectedUnavailable ? "unavailable" : "failed",
+          code: rawCode,
+          reason: rawReason,
+          requestId,
+          hostSessionId,
+        };
+      }
+      const hostStatus = rawRec && typeof rawRec.status === "string" ? rawRec.status : "";
       return {
         ok: true,
-        status: "delivered",
+        // DSH rc.2 returns `{ accepted: true }`: the prompt is in the inbox, the turn has NOT run yet.
+        status: hostStatus === "delivered" ? "delivered" : "queued",
         requestId,
         hostSessionId,
+        ...(probe.sessionSeq !== undefined ? { sessionSeq: probe.sessionSeq } : {}),
       };
     } catch (err) {
       const aborted = timed.controller.signal.aborted;
       const reason = err instanceof Error ? err.message : String(err);
+      const errRec = err && typeof err === "object" ? (err as Record<string, unknown>) : null;
+      const errCode = typeof errRec?.code === "string" ? errRec.code : "";
+      const modelRejected = !aborted && (
+        errCode === "session/model-unavailable"
+        || /Select an available model|has no (?:configured )?model|no provider\/model|UNKNOWN_MODEL/i.test(reason)
+      );
+      const status = modelRejected ? "unavailable" : "failed";
+      const code = aborted
+        ? "PROMPT_TIMEOUT"
+        : modelRejected
+          ? "MODEL_UNAVAILABLE"
+          : errCode === "session/not-found"
+            ? "SESSION_NOT_FOUND"
+            : "PROMPT_FAILED";
       this.warn(`promptSession(${hostSessionId}) failed: ${reason}`);
       return {
         ok: false,
-        status: "failed",
-        code: aborted ? "PROMPT_TIMEOUT" : "PROMPT_FAILED",
+        status,
+        code,
         reason,
         requestId,
         hostSessionId,
@@ -1461,6 +1903,7 @@ export class SteeringDispatcher {
 
     const sessionController = this.getSessionController();
     const receipts: TargetDispatchReceipt[] = [];
+    const trackersByRequest = new Map<string, TrackedOutcome>();
 
     for (const target of resolution.targets) {
       let hostSessionId = target.hostSessionId;
@@ -1517,36 +1960,62 @@ export class SteeringDispatcher {
       }
 
       const deliveryMode: "queue" | "steer" = (await this.isHostSessionRunning(hostSessionId)) ? "steer" : "queue";
+      const requestId = `sf-${randomUUID()}`;
+      // Pre-register before admission so fast turn events (e.g. immediate UNKNOWN_MODEL) are never missed.
+      const tracker = this.trackPendingOutcome({
+        requestId,
+        hostSessionId,
+        messageId: msg.messageId,
+        membershipId: target.membershipId,
+      });
+      tracker.accepted = true;
       const delivered = await this.promptSession({
         hostSessionId,
         text: promptText,
         mode: deliveryMode,
+        requestId,
+        onPreflight: (info) => {
+          tracker.acceptedSeq = info.sessionSeq;
+        },
       });
-      receipts.push({
-        membershipId: target.membershipId,
-        botId: target.botId,
-        botName: target.botName,
-        role: target.role,
-        hostSessionId,
-        autoSpawned,
-        status: delivered.status,
-        ...(delivered.ok ? { requestId: delivered.requestId } : { code: delivered.code, reason: delivered.reason }),
-      });
+      if (delivered.ok) {
+        tracker.acceptedSeq = delivered.sessionSeq ?? null;
+        trackersByRequest.set(requestId, tracker);
+        const patch = tracker.patch;
+        receipts.push({
+          membershipId: target.membershipId,
+          botId: target.botId,
+          botName: target.botName,
+          role: target.role,
+          hostSessionId,
+          autoSpawned,
+          status: patch.status ?? delivered.status,
+          requestId: delivered.requestId,
+          acceptedAt: patch.acceptedAt ?? tracker.acceptedAt,
+          runStage: patch.runStage ?? "accepted",
+          ...(patch.confirmedAt ? { confirmedAt: patch.confirmedAt } : {}),
+          ...(patch.code ? { code: patch.code } : {}),
+          ...(patch.reason ? { reason: patch.reason } : {}),
+        });
+      } else {
+        this.removeTrackedOutcome(requestId);
+        receipts.push({
+          membershipId: target.membershipId,
+          botId: target.botId,
+          botName: target.botName,
+          role: target.role,
+          hostSessionId,
+          autoSpawned,
+          status: delivered.status,
+          ...(delivered.requestId ? { requestId: delivered.requestId } : {}),
+          code: delivered.code,
+          reason: delivered.reason,
+        });
+      }
     }
 
-    const deliveredCount = receipts.filter((r) => r.status === "delivered").length;
-    const failedCount = receipts.filter((r) => r.status === "failed").length;
-    let finalStatus: RoomMessageDeliveryStatus;
-    if (deliveredCount === receipts.length) {
-      finalStatus = "delivered";
-    } else if (deliveredCount > 0) {
-      finalStatus = "partial";
-    } else if (failedCount > 0) {
-      finalStatus = "failed";
-    } else {
-      finalStatus = "skipped";
-    }
-
+    const finalStatus = aggregateSteeringDeliveryStatus(receipts);
+    const finalReason = aggregateDeliveryReason(receipts, finalStatus);
     this.engine.updateRoomMessageDelivery(msg.messageId, finalStatus, {
       targets: receipts,
       nextHop: resolution.nextHop,
@@ -1554,7 +2023,14 @@ export class SteeringDispatcher {
       threadId: effectiveThreadId,
       blockedByHopLimit: false,
       dispatchedAt: nowIso(),
+      reason: finalReason,
+      outcomeUpdatedAt: nowIso(),
     });
+    for (const receipt of receipts) {
+      if (receipt.requestId && receipt.status !== "queued") {
+        this.removeTrackedOutcome(receipt.requestId);
+      }
+    }
 
     return {
       messageId: msg.messageId,
@@ -1562,7 +2038,7 @@ export class SteeringDispatcher {
       blockedByHopLimit: false,
       nextHop: resolution.nextHop,
       targets: receipts,
-      reason: finalStatus === "delivered" ? null : receipts.map((r) => r.reason).filter(Boolean).join("；") || null,
+      reason: finalReason,
     };
   }
 
@@ -1659,6 +2135,16 @@ export class SteeringDispatcher {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    try {
+      this.unsubscribeSessionEvents?.();
+    } catch {
+      /* ignore */
+    }
+    for (const entry of this.pendingOutcomes.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+    }
+    this.pendingOutcomes.clear();
+    this.sessionActiveTurns.clear();
     for (const ctrl of [...this.activeControllers]) {
       try {
         ctrl.abort(new Error("SteeringDispatcher disposed"));

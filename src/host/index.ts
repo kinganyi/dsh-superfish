@@ -29,7 +29,7 @@ import { CorpusTieringScheduler } from "../app/corpus-tiering-scheduler.ts";
 import { DEFAULT_CORPUS_TIERING_CONFIG } from "../domain/corpus-v3.ts";
 import { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
 import { EffectsOutbox } from "../app/effects-outbox.ts";
-import { detectSubagentFromHostRecord } from "../app/host-session-identity.ts";
+import { detectSubagentFromHostRecord, extractHostSessionId } from "../app/host-session-identity.ts";
 import type {
   DshAgentDefaultModelLike,
   DshAgentsRuntimeLike,
@@ -889,6 +889,9 @@ function bootRuntime(
     get listModels() {
       return typeof liveLlm?.listModels === "function" ? liveLlm.listModels.bind(liveLlm) : undefined;
     },
+    get isModelInCatalog() {
+      return typeof liveLlm?.isModelInCatalog === "function" ? liveLlm.isModelInCatalog.bind(liveLlm) : undefined;
+    },
     get withoutInitiator() {
       return typeof liveLlm?.withoutInitiator === "function" ? liveLlm.withoutInitiator.bind(liveLlm) : undefined;
     },
@@ -939,12 +942,37 @@ function bootRuntime(
     liveAgentPresets ?? safeService<DshAgentPresetsLike>(ctx, "agentPresets");
   const getAgents = (): DshAgentsRuntimeLike | null =>
     agentsSvc ?? safeService<DshAgentsRuntimeLike>(ctx, "agents");
+  const getLlmCatalog = (): DshLlmRuntimeLike | null =>
+    (liveLlm ?? safeService<DshLlmRuntimeLike>(ctx, "llm")) ? dynamicLlm : null;
 
   const steeringDispatcher = new SteeringDispatcher({
     getSessionController,
     getWorkspaceRegistry,
     getAgentPresets,
     getAgents,
+    getLlm: getLlmCatalog,
+    subscribeSessionEvents: (handler) => {
+      if (typeof ctx.on !== "function") return () => {};
+      try {
+        const off = ctx.on("session/event", (session: unknown, event: unknown) => {
+          try {
+            const sessionId = extractHostSessionId(session);
+            if (!sessionId || !event || typeof event !== "object") return;
+            const ev = event as Record<string, unknown>;
+            const type = typeof ev.type === "string" ? ev.type : "";
+            if (!type) return;
+            const seq = typeof ev.seq === "number" ? ev.seq : undefined;
+            const data = ev.data && typeof ev.data === "object" ? (ev.data as Record<string, unknown>) : {};
+            handler({ sessionId, type, seq, data });
+          } catch {
+            /* observer failures must never affect the host event bus */
+          }
+        });
+        return typeof off === "function" ? off : () => {};
+      } catch {
+        return () => {};
+      }
+    },
     engine: runtimeEngine,
     outbox,
     logger: ctx.logger,

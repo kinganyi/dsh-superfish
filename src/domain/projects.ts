@@ -303,10 +303,14 @@ export interface RoomView {
 export type RoomMessageDeliveryStatus =
   | "recorded"
   | "pending"
+  /** Host accepted the prompt into the target Session inbox; turn outcome not confirmed yet. */
+  | "queued"
   | "delivered"
   | "partial"
   | "skipped"
-  | "failed";
+  | "failed"
+  /** Target Session cannot respond (no model selected / model unavailable / run failed on model). */
+  | "unavailable";
 
 /** One image attached to a steering-room message (stored as a JSON array in `attachments_json`). */
 export interface RoomMessageAttachment {

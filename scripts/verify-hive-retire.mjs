@@ -1070,7 +1070,7 @@ await test("T5. K1 superfish_session_wake (AbortSignal/archived/self/subagent), 
       callerExec,
     );
     assert.equal(wakeSpawnedRoot.ok, true, `Legitimate spawned root session must wake cleanly: ${JSON.stringify(wakeSpawnedRoot)}`);
-    assert.equal(wakeSpawnedRoot.status, "delivered");
+    assert.equal(wakeSpawnedRoot.status, "queued", "prompt admission without a confirming host ack is queued, not delivered");
     assert.equal(host.promptCalls.length, promptCallsBeforeControlWake + 1);
     assert.equal(host.promptCalls[host.promptCalls.length - 1].request.sessionId, spawnedRoot.hostSessionId);
 

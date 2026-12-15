@@ -365,10 +365,12 @@ export const DELIVERY_STATUS_META: Readonly<
 > = {
   recorded: { label: "仅留痕", tone: "neutral" },
   pending: { label: "投递中", tone: "accent" },
+  queued: { label: "已入队（待目标处理）", tone: "accent" },
   delivered: { label: "已送达", tone: "ok" },
-  partial: { label: "部分送达", tone: "warn" },
+  partial: { label: "部分入队 / 部分未送达", tone: "warn" },
   skipped: { label: "已熔断/未唤醒", tone: "warn" },
   failed: { label: "投递失败", tone: "danger" },
+  unavailable: { label: "未送达（目标不可回复）", tone: "danger" },
 };
 
 export const GOAL_PROPOSAL_STATUS_META: Readonly<

@@ -21,7 +21,8 @@
  *  T11. All 11 Governance & Steering HTTP routes end-to-end closed loop
  */
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -62,7 +63,14 @@ if (dshSource) {
 }
 
 const results = [];
+const ONLY_TESTS = (process.env.SF_ONLY_TESTS ?? "")
+  .split(",")
+  .map((s) => s.trim())
+  .filter((s) => s.length > 0);
 async function test(name, fn) {
+  if (ONLY_TESTS.length > 0 && !ONLY_TESTS.some((prefix) => name.startsWith(`${prefix}.`) || name.startsWith(`${prefix} `))) {
+    return;
+  }
   const t0 = Date.now();
   try {
     await fn();
@@ -178,9 +186,32 @@ function createMockHost(opts = {}) {
     failCreateMessage: null,
     failPromptMessage: null,
     runningSessionIds: new Set(opts.runningSessionIds ?? []),
+    autoCompletePrompts: opts.autoCompletePrompts !== false,
+    rejectPrompt: false,
+    silentPrompt: false,
+    turnFailure: null,
+    sessionModels: new Map(Object.entries(opts.sessionModels ?? {})),
+    modelCatalog: opts.modelCatalog ? new Set(opts.modelCatalog) : null,
+    modelCatalogError: null,
+    sessionSeq: 0,
+    turnCounter: 0,
     sessionControllerEnabled: opts.sessionControllerEnabled !== false,
     agentPresetsEnabled: opts.agentPresetsEnabled !== false,
   };
+
+  function publishSessionEvent(sessionId, type, data) {
+    const seq = ++state.sessionSeq;
+    const event = { type, seq, time: Date.now(), data };
+    const set = eventListeners.get("session/event");
+    if (!set) return;
+    for (const fn of [...set]) {
+      try {
+        fn({ id: sessionId }, event);
+      } catch {
+        /* mock observers must not break the emitter */
+      }
+    }
+  }
 
   let capturedQuestionHook = null;
   let capturedQuestionOpts = null;
@@ -188,6 +219,24 @@ function createMockHost(opts = {}) {
   const sessionController = {
     async list() {
       return { items: [...state.runningSessionIds].map((id) => ({ id, sessionId: id, running: true })) };
+    },
+    async resolveAgent(id) {
+      if (state.modelCatalogError === "__resolve_throws__") {
+        throw new Error("mock resolveAgent failure");
+      }
+      const status = state.runningSessionIds.has(id) ? "running" : "idle";
+      return {
+        agent: {
+          id,
+          status,
+          model: {
+            current: () => (state.sessionModels.has(id)
+              ? state.sessionModels.get(id)
+              : { provider: "mock-provider", model: "mock-model" }),
+          },
+          session: { seq: state.sessionSeq },
+        },
+      };
     },
     async create(request, signal) {
       const record = {
@@ -216,6 +265,26 @@ function createMockHost(opts = {}) {
       }
       if (state.failPromptMessage) {
         throw new Error(state.failPromptMessage);
+      }
+      if (state.rejectPrompt) {
+        return { accepted: false, reason: "mock host rejected prompt", code: "MOCK_REJECTED" };
+      }
+      if (state.autoCompletePrompts && !state.silentPrompt) {
+        const turn = ++state.turnCounter;
+        const sessionId = request.sessionId;
+        publishSessionEvent(sessionId, "turn/start", { turn });
+        if (state.turnFailure && state.turnFailure.sessionId === sessionId) {
+          publishSessionEvent(sessionId, "turn/end", {
+            turn,
+            reason: { kind: "error", error: state.turnFailure.error },
+          });
+        } else {
+          publishSessionEvent(sessionId, "user/message", {
+            source: { kind: "user", rpcId: request.requestId },
+            content: request.content,
+          });
+          publishSessionEvent(sessionId, "turn/end", { turn, reason: { kind: "completed" } });
+        }
       }
       return { accepted: true, requestId: request.requestId };
     },
@@ -348,6 +417,11 @@ function createMockHost(opts = {}) {
     stream: async function* () {},
     listProviders: () => [],
     listModels: () => [],
+    async isModelInCatalog(provider, model) {
+      if (state.modelCatalogError) throw new Error(state.modelCatalogError);
+      if (state.modelCatalog) return state.modelCatalog.has(`${provider}/${model}`);
+      return true;
+    },
   };
 
   const agentDefaultModel = {
@@ -499,6 +573,9 @@ function createMockHost(opts = {}) {
       const set = eventListeners.get(eventName);
       if (!set) return;
       for (const fn of [...set]) fn(payload);
+    },
+    emitSessionEvent(sessionId, type, data) {
+      publishSessionEvent(sessionId, type, data);
     },
   };
 }
@@ -1779,7 +1856,7 @@ await test("T11. All 11 Governance & Steering HTTP routes end-to-end closed loop
       OWNER_PEER,
     );
     assert.equal(r4.statusCode, 200);
-    assert.equal(r4.json.data.status, "delivered");
+    assert.equal(r4.json.data.status, "queued", "prompt admission without a confirming turn ack is queued, not delivered");
 
     // 5. DELETE /memberships/:id
     const r5 = await callApi(panelHandler, "DELETE", `${base}/memberships/${wkMemId}`, undefined, OWNER_PEER);
@@ -2841,6 +2918,283 @@ await test("T19. [O5+Debounce Adversarial] superfish_escalate_question RBAC bloc
   } finally {
     handle.dispose();
     safeRm(dir);
+  }
+});
+
+// ── T20: Honest model preflight (no model / unavailable model never queued) ──
+await test("T20. Honest preflight: no-model / unavailable-model targets return unavailable with reason, never queued/delivered; retry succeeds once model usable", async () => {
+  const dir = makeTempDir("t20-model-preflight");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine, panelHandler } = handle;
+    const fx = setupGovernanceFixture(engine);
+    const post = (body, mentions) => callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/post`,
+      { body, mentions },
+      OWNER_PEER,
+    );
+    const leaderMention = [`stream:${fx.streamA.streamId}`];
+
+    // A. No model selected on the target -> unavailable, reason surfaced, prompt NEVER admitted.
+    host.state.sessionModels.set(fx.leaderASess.sessionId, null);
+    const a = await post("无模型会话不应显示已送达（NO_MODEL）", leaderMention);
+    assert.equal(a.statusCode, 201);
+    const aMsg = a.json.data.message;
+    assert.equal(aMsg.deliveryStatus, "unavailable");
+    assert.equal(aMsg.deliveryDetail.targets[0].status, "unavailable");
+    assert.equal(aMsg.deliveryDetail.targets[0].code, "NO_MODEL");
+    assert.match(String(aMsg.deliveryDetail.targets[0].reason), /未选择模型|无法回复/);
+    assert.match(String(aMsg.deliveryDetail.reason), /未选择模型/);
+    assert.equal(aMsg.deliveryDetail.targets[0].requestId, undefined, "preflight refusal must not mint an admitted request");
+    assert.equal(host.promptCalls.length, 0, "no prompt may be queued into a no-model session");
+    assert.equal(engine.getRoomMessage(aMsg.messageId).data.deliveryStatus, "unavailable", "DB must persist honest unavailable state");
+
+    // B. Stale/unconfigured model selection (owner reproduction: magpie/auto/deepseek-v4.1-flash) -> unavailable.
+    host.state.sessionModels.set(fx.leaderASess.sessionId, { provider: "magpie", model: "auto/deepseek-v4.1-flash" });
+    host.state.modelCatalog = new Set(["magpie/group/deepseek-v4.1-flash", "deepseek-account/deepseek-flash"]);
+    const b = await post("不可用模型会话不应显示已送达（MODEL_UNAVAILABLE）", leaderMention);
+    const bMsg = b.json.data.message;
+    assert.equal(bMsg.deliveryStatus, "unavailable");
+    assert.equal(bMsg.deliveryDetail.targets[0].status, "unavailable");
+    assert.equal(bMsg.deliveryDetail.targets[0].code, "MODEL_UNAVAILABLE");
+    assert.ok(String(bMsg.deliveryDetail.targets[0].reason).includes("magpie/auto/deepseek-v4.1-flash"));
+    assert.equal(host.promptCalls.length, 0, "unavailable model must not consume an inbox slot");
+
+    // C. Catalog probe throws -> fail honest as unavailable, never delivered.
+    host.state.modelCatalogError = "mock catalog exploded";
+    const c = await post("模型目录探测失败也不得假装送达", leaderMention);
+    assert.equal(c.json.data.message.deliveryStatus, "unavailable");
+    assert.equal(c.json.data.message.deliveryDetail.targets[0].code, "MODEL_UNAVAILABLE");
+    assert.ok(String(c.json.data.message.deliveryDetail.reason).includes("mock catalog exploded"));
+    assert.equal(host.promptCalls.length, 0);
+    host.state.modelCatalogError = null;
+
+    // D. Owner/server fixes the model selection -> retrying the SAME failed message succeeds and is confirmed.
+    host.state.sessionModels.set(fx.leaderASess.sessionId, { provider: "magpie", model: "group/deepseek-v4.1-flash" });
+    const d = await callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/${bMsg.messageId}/retry`,
+      {},
+      OWNER_PEER,
+    );
+    assert.equal(d.statusCode, 200);
+    assert.equal(d.json.data.message.deliveryStatus, "delivered");
+    assert.equal(d.json.data.message.deliveryDetail.targets[0].status, "delivered");
+    assert.ok(d.json.data.message.deliveryDetail.targets[0].confirmedAt, "confirmed delivery must carry confirmedAt");
+    assert.equal(host.promptCalls.length, 1);
+    assert.equal(host.promptCalls[0].request.sessionId, fx.leaderASess.sessionId);
+
+    // E. Client bundle ships explicit honest labels (no longer only "已送达" for inbox admission).
+    const clientText = readFileSync(join(PLUGIN_DIR, "lib", "client.js"), "utf8");
+    for (const label of ["已入队（待目标处理）", "未送达（目标不可回复）", "未送达（目标会话无可用模型）"]) {
+      assert.ok(clientText.includes(label), `client bundle must carry honest delivery label: ${label}`);
+    }
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T21: Two-phase receipts & run-outcome downgrade paths ───────────────────
+await test("T21. Two-phase receipt: {accepted:true} => queued; real turn consumption completes delivered; UNKNOWN_MODEL/non-model errors downgrade; mixed => partial; reject/throw => failed", async () => {
+  const dir = makeTempDir("t21-two-phase");
+  const host = createMockHost({ autoCompletePrompts: false });
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine, panelHandler, steeringDispatcher } = handle;
+    const fx = setupGovernanceFixture(engine);
+    const post = (body, mentions) => callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/post`,
+      { body, mentions },
+      OWNER_PEER,
+    );
+
+    // 1. Healthy admission with no turn events yet => queued (NOT delivered).
+    const q = await post("已入队但尚未确认处理", [`stream:${fx.streamA.streamId}`]);
+    assert.equal(q.statusCode, 201);
+    const qMsg = q.json.data.message;
+    assert.equal(qMsg.deliveryStatus, "queued");
+    assert.equal(qMsg.deliveryDetail.targets[0].status, "queued");
+    assert.equal(qMsg.deliveryDetail.targets[0].runStage, "accepted");
+    assert.ok(qMsg.deliveryDetail.targets[0].requestId);
+    assert.equal(qMsg.deliveryDetail.reason, null);
+    const req1 = qMsg.deliveryDetail.targets[0].requestId;
+    assert.equal(engine.getRoomMessage(qMsg.messageId).data.deliveryStatus, "queued");
+
+    // 2. DSH events: turn/start -> user/message (rpcId match) -> turn/end completed => delivered.
+    host.emitSessionEvent(fx.leaderASess.sessionId, "turn/start", { turn: 7 });
+    assert.equal(engine.getRoomMessage(qMsg.messageId).data.deliveryStatus, "queued");
+    host.emitSessionEvent(fx.leaderASess.sessionId, "user/message", {
+      source: { kind: "user", rpcId: req1 },
+      content: [{ type: "text", text: "x" }],
+    });
+    const mid = engine.getRoomMessage(qMsg.messageId).data;
+    assert.equal(mid.deliveryStatus, "queued", "consumption alone is not completion");
+    assert.equal(mid.deliveryDetail.targets[0].runStage, "consumed");
+    assert.ok(mid.deliveryDetail.targets[0].confirmedAt);
+    host.emitSessionEvent(fx.leaderASess.sessionId, "turn/end", { turn: 7, reason: { kind: "completed" } });
+    const done = engine.getRoomMessage(qMsg.messageId).data;
+    assert.equal(done.deliveryStatus, "delivered");
+    assert.equal(done.deliveryDetail.targets[0].status, "delivered");
+    assert.equal(done.deliveryDetail.targets[0].runStage, "completed");
+    assert.equal(done.deliveryDetail.reason, null);
+
+    // 3. Owner reproduction: turn starts after admission, then fails with UNKNOWN_MODEL BEFORE
+    //    user/message is appended (preflight was bypassed/stale) => unavailable with exact reason.
+    const pmMention = [`member:${fx.pmMem.membershipId}`];
+    const u = await post("复现 UNKNOWN_MODEL：模型不可用必须变为不可回复", pmMention);
+    const uMsg = u.json.data.message;
+    assert.equal(uMsg.deliveryStatus, "queued");
+    host.emitSessionEvent(fx.pmSess.sessionId, "turn/start", { turn: 9 });
+    host.emitSessionEvent(fx.pmSess.sessionId, "turn/end", {
+      turn: 9,
+      reason: {
+        kind: "error",
+        error: {
+          code: "UNKNOWN_MODEL",
+          message: 'pi-ai provider "magpie" has no configured model "auto/deepseek-v4.1-flash"',
+        },
+      },
+    });
+    const uAfter = engine.getRoomMessage(uMsg.messageId).data;
+    assert.equal(uAfter.deliveryStatus, "unavailable");
+    assert.equal(uAfter.deliveryDetail.targets[0].status, "unavailable");
+    assert.equal(uAfter.deliveryDetail.targets[0].code, "UNKNOWN_MODEL");
+    assert.equal(uAfter.deliveryDetail.targets[0].runStage, "error");
+    assert.match(String(uAfter.deliveryDetail.targets[0].reason), /no configured model/);
+    assert.match(String(uAfter.deliveryDetail.reason), /UNKNOWN_MODEL/);
+
+    // 4. Non-model transient turn error => failed (not unavailable/delivered).
+    const f = await post("RATE_LIMIT 回合失败", pmMention);
+    const fMsg = f.json.data.message;
+    const req3 = fMsg.deliveryDetail.targets[0].requestId;
+    host.emitSessionEvent(fx.pmSess.sessionId, "turn/start", { turn: 10 });
+    host.emitSessionEvent(fx.pmSess.sessionId, "user/message", { source: { kind: "user", rpcId: req3 }, content: [] });
+    host.emitSessionEvent(fx.pmSess.sessionId, "turn/end", {
+      turn: 10,
+      reason: { kind: "error", error: { code: "RATE_LIMIT", message: "429" } },
+    });
+    const fAfter = engine.getRoomMessage(fMsg.messageId).data;
+    assert.equal(fAfter.deliveryStatus, "failed");
+    assert.equal(fAfter.deliveryDetail.targets[0].status, "failed");
+    assert.equal(fAfter.deliveryDetail.targets[0].code, "RATE_LIMIT");
+
+    // 5. Explicit host rejection & host prompt throw.
+    host.state.rejectPrompt = true;
+    const rej = await post("宿主明确拒绝接收", pmMention);
+    assert.equal(rej.json.data.message.deliveryStatus, "failed");
+    assert.equal(rej.json.data.message.deliveryDetail.targets[0].status, "failed");
+    assert.equal(rej.json.data.message.deliveryDetail.targets[0].code, "MOCK_REJECTED");
+    assert.match(String(rej.json.data.message.deliveryDetail.targets[0].reason), /mock host rejected prompt/);
+    host.state.rejectPrompt = false;
+    host.state.failPromptMessage = "simulated prompt throw";
+    const thrown = await post("宿主 prompt 抛错", pmMention);
+    assert.equal(thrown.json.data.message.deliveryStatus, "failed");
+    assert.equal(thrown.json.data.message.deliveryDetail.targets[0].code, "PROMPT_FAILED");
+    assert.match(String(thrown.json.data.message.deliveryDetail.targets[0].reason), /simulated prompt throw/);
+    host.state.failPromptMessage = null;
+
+    // 6. Mixed outcomes => partial (PM queued, Leader A unavailable); only healthy target prompted.
+    const callsBefore = host.promptCalls.length;
+    host.state.sessionModels.set(fx.leaderASess.sessionId, null);
+    const mix = await post("多目标混合结果", [`member:${fx.pmMem.membershipId}`, `stream:${fx.streamA.streamId}`]);
+    const mixMsg = mix.json.data.message;
+    assert.equal(mixMsg.deliveryStatus, "partial");
+    const mixTargets = mixMsg.deliveryDetail.targets;
+    assert.equal(mixTargets.length, 2);
+    const pmT = mixTargets.find((t) => t.hostSessionId === fx.pmSess.sessionId);
+    const laT = mixTargets.find((t) => t.hostSessionId === fx.leaderASess.sessionId);
+    assert.ok(pmT && laT);
+    assert.equal(pmT.status, "queued");
+    assert.equal(laT.status, "unavailable");
+    assert.equal(laT.code, "NO_MODEL");
+    assert.equal(host.promptCalls.length, callsBefore + 1, "only the healthy target may be prompted");
+    assert.match(String(mixMsg.deliveryDetail.reason), /未选择模型/);
+    host.emitSessionEvent(fx.pmSess.sessionId, "turn/start", { turn: 11 });
+    host.emitSessionEvent(fx.pmSess.sessionId, "user/message", {
+      source: { kind: "user", rpcId: pmT.requestId },
+      content: [],
+    });
+    host.emitSessionEvent(fx.pmSess.sessionId, "turn/end", { turn: 11, reason: { kind: "completed" } });
+    const mixAfter = engine.getRoomMessage(mixMsg.messageId).data;
+    assert.equal(mixAfter.deliveryStatus, "partial");
+    assert.equal(
+      mixAfter.deliveryDetail.targets.find((t) => t.hostSessionId === fx.pmSess.sessionId).status,
+      "delivered",
+    );
+    assert.equal(
+      mixAfter.deliveryDetail.targets.find((t) => t.hostSessionId === fx.leaderASess.sessionId).status,
+      "unavailable",
+    );
+
+    // 7. Direct promptSession admission is queued, never delivered on mere {accepted:true}.
+    host.state.sessionModels.delete(fx.pmSess.sessionId);
+    const direct = await steeringDispatcher.promptSession({
+      hostSessionId: fx.pmSess.sessionId,
+      text: "直连入队回执测试",
+      mode: "queue",
+    });
+    assert.equal(direct.ok, true);
+    assert.equal(direct.status, "queued");
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T22: Mutation self-proof for the new honesty gates ───────────────────────
+await test("T22. Mutation self-proof: bypassing model preflight or mapping {accepted:true} back to delivered turns T20/T21 red on isolated bundle copies", async () => {
+  const root = makeTempDir("t22-mutation");
+  try {
+    const runCopy = (label, mutate, only) => {
+      const dir = join(root, label);
+      mkdirSync(join(dir, "scripts"), { recursive: true });
+      cpSync(join(PLUGIN_DIR, "lib"), join(dir, "lib"), { recursive: true });
+      copyFileSync(join(PLUGIN_DIR, "scripts", "toolchain.mjs"), join(dir, "scripts", "toolchain.mjs"));
+      copyFileSync(join(PLUGIN_DIR, "scripts", "verify-v24-steering.mjs"), join(dir, "scripts", "verify-v24-steering.mjs"));
+      if (mutate) {
+        const indexPath = join(dir, "lib", "index.js");
+        const before = readFileSync(indexPath, "utf8");
+        const after = mutate(before);
+        assert.notEqual(after, before, `${label}: mutation must change the compiled bundle`);
+        writeFileSync(indexPath, after, "utf8");
+      }
+      const env = { ...process.env, SF_ONLY_TESTS: only, DSH_HOME: dshHomeDir() };
+      if (dshSource?.root) env.DSH_SOURCE = dshSource.root;
+      return spawnSync(process.execPath, [join(dir, "scripts", "verify-v24-steering.mjs")], {
+        cwd: dir,
+        env,
+        encoding: "utf8",
+        timeout: 180_000,
+      });
+    };
+    // Control copy must pass (prevents no-op judge).
+    const control = runCopy("control", null, "T20,T21");
+    assert.equal(control.status, 0, `control copy must pass T20+T21: ${control.stderr || control.stdout}`);
+    // Mutation 1: bypass model preflight => no-model/unavailable targets would be queued/delivered.
+    const m1 = runCopy(
+      "mut-preflight-bypass",
+      (s) => s.replace('if (probe.verdict === "unavailable") return {', "if (false) return {"),
+      "T20",
+    );
+    assert.notEqual(m1.status, 0, "preflight-bypass mutation must make T20 fail");
+    assert.match(`${m1.stdout}\n${m1.stderr}`, /T20/);
+    // Mutation 2: treat host {accepted:true} as delivered again => two-phase receipt gate must fail.
+    const m2 = runCopy(
+      "mut-accepted-as-delivered",
+      (s) => s.replace('=== "delivered" ? "delivered" : "queued"', '=== "delivered" ? "delivered" : "delivered"'),
+      "T21",
+    );
+    assert.notEqual(m2.status, 0, "accepted-as-delivered mutation must make T21 fail");
+    assert.match(`${m2.stdout}\n${m2.stderr}`, /T21/);
+  } finally {
+    safeRm(root);
   }
 });
 

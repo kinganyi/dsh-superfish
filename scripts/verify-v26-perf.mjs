@@ -195,7 +195,7 @@ const V26_CORPUS_INDEXES = [
 ];
 
 // ── T1 · PRAGMA tuning + the 3 pure-index migrations ─────────────────────────
-await test("T1. 3 pure-index migrations (control v11 / memory v7 / corpus v4) + PRAGMA tuning + sqlite_stat1", () => {
+await test("T1. 3 pure-index migrations (control v12 / memory v7 / corpus v4) + PRAGMA tuning + sqlite_stat1", () => {
   const dir = makeTempDir("t1-pragma");
   let st = null;
   try {
@@ -213,7 +213,9 @@ await test("T1. 3 pure-index migrations (control v11 / memory v7 / corpus v4) + 
     // moving memory 6 -> 7. Corpus is unchanged by these lines.
     // v2.9 loop closure added `0011_v29_loop_closure.sql` (sf_function_outcome_samples +
     // sf_function_revisions boundary snapshot columns), moving control 10 -> 11.
-    assert.equal(health.control.version, 11, `control must be exactly v11 (0011_v29_loop_closure), got ${health.control.version}`);
+    // v3.0 honest steering receipts added `0012_v30_steering_delivery_honesty.sql`
+    // (queued/unavailable delivery_status values via lossless sf_room_messages rebuild), moving control 11 -> 12.
+    assert.equal(health.control.version, 12, `control must be exactly v12 (0012_v30_steering_delivery_honesty), got ${health.control.version}`);
     assert.equal(health.memory.version, 7, `memory must be exactly v7 (0007_v29_admission_note_and_ai_delegation), got ${health.memory.version}`);
     assert.equal(health.corpus.version, 4, `corpus must be exactly v4 (0004_v26_perf_indexes), got ${health.corpus.version}`);
 

@@ -66,6 +66,8 @@ export interface DshLlmRuntimeLike {
             }
         >
       >;
+  /** DSH rc.2+: whether a provider currently advertises this exact model id (used for honest steering preflight). */
+  isModelInCatalog?(provider: string, model: string): Promise<boolean> | boolean;
   /** @deprecated Legacy fallback when `agents.withoutInitiator` is not injected. */
   withoutInitiator?<T>(fn: () => Promise<T>): Promise<T>;
 }

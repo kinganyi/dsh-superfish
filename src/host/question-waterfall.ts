@@ -520,7 +520,7 @@ export class QuestionRouterController {
           target: "pm",
         });
         dispatchCode = dispatchRes.code;
-        if (dispatchRes.ok && dispatchRes.status === "delivered") {
+        if (dispatchRes.ok && (dispatchRes.status === "delivered" || dispatchRes.status === "queued")) {
           notifiedPm = true;
         } else {
           notifyReason = dispatchRes.reason ?? dispatchRes.code ?? `dispatch_${dispatchRes.status}`;

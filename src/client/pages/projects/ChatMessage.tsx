@@ -15,6 +15,10 @@ export function shortThreadTag(threadId: string): string {
   return `#${clean.slice(-6)}`;
 }
 
+const TARGET_STATUSES: ReadonlySet<SteeringTargetReceiptDto["status"]> = new Set([
+  "queued", "delivered", "unavailable", "failed", "skipped",
+]);
+
 function extractTargets(detail: Record<string, unknown> | undefined): readonly SteeringTargetReceiptDto[] {
   if (!detail || !Array.isArray(detail.targets)) return [];
   const out: SteeringTargetReceiptDto[] = [];
@@ -22,6 +26,7 @@ function extractTargets(detail: Record<string, unknown> | undefined): readonly S
     if (!item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>;
     if (typeof rec.botName !== "string") continue;
+    const rawStatus = typeof rec.status === "string" ? rec.status : "";
     out.push({
       membershipId: typeof rec.membershipId === "string" ? rec.membershipId : "",
       botId: typeof rec.botId === "string" ? rec.botId : "",
@@ -29,10 +34,14 @@ function extractTargets(detail: Record<string, unknown> | undefined): readonly S
       role: rec.role === "pm" || rec.role === "leader" ? rec.role : "worker",
       hostSessionId: typeof rec.hostSessionId === "string" ? rec.hostSessionId : null,
       autoSpawned: rec.autoSpawned === true,
-      status: rec.status === "delivered" || rec.status === "failed" ? rec.status : "skipped",
+      status: (TARGET_STATUSES.has(rawStatus as SteeringTargetReceiptDto["status"])
+        ? rawStatus
+        : "skipped") as SteeringTargetReceiptDto["status"],
       code: typeof rec.code === "string" ? rec.code : undefined,
       reason: typeof rec.reason === "string" ? rec.reason : undefined,
       requestId: typeof rec.requestId === "string" ? rec.requestId : undefined,
+      acceptedAt: typeof rec.acceptedAt === "string" ? rec.acceptedAt : undefined,
+      confirmedAt: typeof rec.confirmedAt === "string" ? rec.confirmedAt : undefined,
     });
   }
   return out;
@@ -78,6 +87,9 @@ function resolveDeliveryBadge(m: RoomMessageDto): { readonly label: string; read
   if (m.deliveryStatus === "failed" && targets.some((t) => t.code === "SESSION_ARCHIVED")) {
     return { label: "投递失败（会话已归档）", tone: "danger" };
   }
+  if ((m.deliveryStatus === "unavailable" || m.deliveryStatus === "failed") && targets.some((t) => t.status === "unavailable")) {
+    return { label: "未送达（目标会话无可用模型）", tone: "danger" };
+  }
   const meta = DELIVERY_STATUS_META[m.deliveryStatus];
   return meta ? { label: meta.label, tone: meta.tone } : null;
 }
@@ -119,14 +131,19 @@ export function ChatMessage(props: {
   const targets = extractTargets(m.deliveryDetail);
   const reason = typeof m.deliveryDetail?.reason === "string" ? m.deliveryDetail.reason : "";
   const canExpand = Boolean(targets.length || reason);
-  const canRetry = props.main && (m.deliveryStatus === "failed" || m.deliveryStatus === "skipped" || m.deliveryStatus === "partial");
+  const canRetry = props.main && (
+    m.deliveryStatus === "failed"
+    || m.deliveryStatus === "skipped"
+    || m.deliveryStatus === "partial"
+    || m.deliveryStatus === "unavailable"
+  );
   const mentions = (m.mentions ?? []).filter(token =>
     m.deliveryStatus !== "recorded" || !/^@?none$/i.test(token));
   const images = m.attachments ?? [];
   const status = receipt && (
     <span className="sf-chat-status" data-tone={receipt.tone}>
       {receipt.label}
-      {targets.length > 0 && " " + targets.filter(t => t.status === "delivered").length + "/" + targets.length}
+      {targets.length > 0 && " " + targets.filter(t => t.status === "delivered" || t.status === "queued").length + "/" + targets.length}
       {canExpand && <ChevronDownIcon size={12} rotated={expanded} />}
     </span>
   );

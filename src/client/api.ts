@@ -358,10 +358,14 @@ export interface GoalProposalDto {
 export type RoomMessageDeliveryStatus =
   | "recorded"
   | "pending"
+  | "queued"
   | "delivered"
   | "partial"
   | "skipped"
-  | "failed";
+  | "failed"
+  | "unavailable";
+
+export type SteeringTargetDeliveryStatus = "queued" | "delivered" | "unavailable" | "failed" | "skipped";
 
 /** One image attached to a steering-room message (`dataUrl` is a `data:image/...` URL). */
 export interface RoomMessageAttachmentDto {
@@ -398,10 +402,14 @@ export interface SteeringTargetReceiptDto {
   readonly role: ProjectMemberRole;
   readonly hostSessionId: string | null;
   readonly autoSpawned: boolean;
-  readonly status: "delivered" | "failed" | "skipped";
+  readonly status: SteeringTargetDeliveryStatus;
   readonly code?: string;
   readonly reason?: string;
   readonly requestId?: string;
+  /** ISO time when the host accepted the prompt into the Session inbox. */
+  readonly acceptedAt?: string;
+  /** ISO time when SuperFish observed the target Session actually consume/complete the turn. */
+  readonly confirmedAt?: string;
 }
 
 export interface ProjectRosterDto {
