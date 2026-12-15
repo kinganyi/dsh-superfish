@@ -71,6 +71,34 @@ async function main() {
   const hostMod = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
   const clientMod = loadClientBundleViaModuleLoader(join(PLUGIN_DIR, "lib", "client.js"));
 
+  // v2.9.1 UI shell invariant: 知识记忆的每个子页签（尤其双脑图谱）必须共用同一个
+  // Seascape 页头；只有用户主动切换的紧凑模式可以隐藏插画/编号。图谱页只负责把
+  // 「剩余高度」弹性分配给画布，不得再写页签级页头覆盖规则（2026-12-15 修复回归）。
+  const clientCssSource = readFileSync(join(PLUGIN_DIR, "lib", "client.js"), "utf8");
+  const atlasRules = [...clientCssSource.matchAll(/\.sf-atlas:has\(> \.atlas-graph-page:not\(\[hidden\]\)\)[^{}]*\{[^}]*\}/g)].map((m) => m[0]);
+  assert.ok(atlasRules.length > 0, "graphs CSS must keep its :has(.atlas-graph-page) layout rules");
+  assert.equal(
+    atlasRules.some((rule) => /\.sf-horizon|\.sf-plate|\.sf-caption|\.sf-index|\.sf-summary|\.sf-title|\.sf-actions|\.sf-print/.test(rule)),
+    false,
+    "dual-brain graph tab must not override or hide the shared Seascape header (.sf-horizon/.sf-plate/.sf-index/.sf-summary)",
+  );
+  assert.ok(
+    /\.sf-atlas \.atlas-graph-page:not\(\[hidden\]\),\.sf-atlas \.atlas-graph \{[^}]*flex:1 1 0[^}]*min-height:0/.test(clientCssSource),
+    "graph flex chain must shrink within the remaining host height (flex:1 1 0; min-height:0)",
+  );
+  assert.ok(
+    /\.sf-atlas \.atlas-brains \{[^}]*grid-template-rows:minmax\(0,1fr\)[^}]*min-height:0/.test(clientCssSource),
+    "graph brain row must be height-constrained and shrinkable",
+  );
+  assert.ok(
+    clientCssSource.includes("min-height:clamp(160px,calc(var(--sf-height,100dvh) * 0.21),222px)"),
+    "graph canvas must keep a responsive minimum height",
+  );
+  assert.ok(
+    clientCssSource.includes(".sf-root[data-compact=true] .sf-plate"),
+    "only the explicit compact-mode toggle may hide the Seascape plate across views",
+  );
+
   const tmp = mkdtempSync(join(tmpdir(), "sf-m4-"));
   try {
     // ── Build mock DSH host context with actionCards, llm.stream, and user-questions/request

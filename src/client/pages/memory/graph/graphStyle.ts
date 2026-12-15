@@ -1,12 +1,7 @@
 export const graphStyle = `
-.sf-atlas:has(> .atlas-graph-page:not([hidden])) {gap:12px}
-.sf-atlas:has(> .atlas-graph-page:not([hidden])) .sf-horizon {
-  flex-direction:row; flex-wrap:wrap; align-items:center; justify-content:space-between;
-  min-height:0; padding:0; background:none; border:none; gap:8px;
-}
-.sf-atlas:has(> .atlas-graph-page:not([hidden])) :is(.sf-plate,.sf-caption .sf-index,.sf-summary) {display:none}
-.sf-atlas:has(> .atlas-graph-page:not([hidden])) .sf-title {font-size:21px;margin:0;max-width:none}
-.sf-atlas:has(> .atlas-graph-page:not([hidden])) .sf-actions {margin-top:0}
+/* Every memory sub-view keeps the same Seascape header. Only the mast's
+   compact-mode toggle may hide the illustration and overline; the graph tab
+   must never collapse the shared header on its own. */
 .sf-atlas .atlas-graph {display:grid;gap:12px;grid-template-columns:minmax(0,1fr)}
 .sf-atlas .atlas-brains {
   display:grid;grid-template-columns:repeat(2,minmax(0,1fr));border-radius:12px;
@@ -111,13 +106,19 @@ export const graphStyle = `
 @keyframes sf-current {to{stroke-dashoffset:-100}}
 .sf-atlas .atlas-pulse {animation:sf-current 5.6s linear infinite;pointer-events:none}
 @media(prefers-reduced-motion:reduce){.sf-atlas .atlas-pulse{display:none}}
-/* Use the actual remaining host height. Let very short panes scroll as a unit. */
+/* The graph fills the remaining host height below the shared header. Every
+   wrapper can shrink (min-height:0) and only the canvas has a responsive
+   floor; very short panes still scroll as a unit instead of clipping controls. */
 @container sf (min-width:796px) {
-  .sf-atlas:has(> .atlas-graph-page:not([hidden])) {height:100%}
-  .sf-atlas .atlas-graph-page:not([hidden]),.sf-atlas .atlas-graph {flex:1 0 auto;display:flex;flex-direction:column}
+  .sf-atlas:has(> .atlas-graph-page:not([hidden])) {height:100%;min-height:0}
+  .sf-atlas .atlas-graph-page:not([hidden]),.sf-atlas .atlas-graph {flex:1 1 0;display:flex;flex-direction:column;min-height:0}
   .sf-atlas .atlas-graph {gap:10px}
-  .sf-atlas .atlas-brains {flex:1 0 auto}
-  .sf-atlas .atlas-brain .atlas-sonar,.sf-atlas .atlas-brains[data-solo] .atlas-sonar {flex:1 0 222px;height:auto;min-height:222px}
+  .sf-atlas .atlas-brains {flex:1 1 0;grid-template-rows:minmax(0,1fr);min-height:0}
+  .sf-atlas .atlas-brain {min-height:0}
+  .sf-atlas .atlas-brain-head,.sf-atlas .atlas-brain-foot {flex:none}
+  .sf-atlas .atlas-brain .atlas-sonar,.sf-atlas .atlas-brains[data-solo] .atlas-sonar {
+    flex:1 1 0;height:auto;min-height:clamp(160px,calc(var(--sf-height,100dvh) * 0.21),222px);
+  }
   .sf-atlas .atlas-graph > .atlas-split,.sf-atlas .atlas-legend {flex:none}
 }
 .sf-atlas .atlas-pane-switch {display:none}
