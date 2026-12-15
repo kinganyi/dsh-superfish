@@ -108,8 +108,14 @@ export function StorageCorpusSection(props: StorageCorpusSectionProps): ReactNod
     { enabled: isActive && Boolean(activeRelocId), intervalMs: 1000, pauseWhenHidden: false },
   );
 
+  const [section,setSection] = useState(0);
   return (
     <>
+      <div className="sf-tabs" role="group" aria-label="存储选项">
+        {["目录与迁移","语料分层","接入来源","令牌与审计"].map((title,i)=>
+          <button key={title} className="sf-tab" aria-pressed={section===i} onClick={()=>setSection(i)}>{title}</button>)}
+      </div>
+      <div hidden={section!==0}>
       <StorageRelocationCard
         storageInfo={storageInfo}
         corpusInfo={corpusInfo}
@@ -124,6 +130,7 @@ export function StorageCorpusSection(props: StorageCorpusSectionProps): ReactNod
         onNotice={onNotice}
       />
 
+      </div><div hidden={section!==1}>
       <StorageTieringCard
         corpusInfo={corpusInfo}
         onRefreshStorage={loadStorageAndCorpus}
@@ -131,6 +138,7 @@ export function StorageCorpusSection(props: StorageCorpusSectionProps): ReactNod
         onNotice={onNotice}
       />
 
+      </div><div hidden={section!==2}>
       <CorpusAdaptersCard
         corpusInfo={corpusInfo}
         onCorpusInfoChange={setCorpusInfo}
@@ -139,6 +147,7 @@ export function StorageCorpusSection(props: StorageCorpusSectionProps): ReactNod
         onNotice={onNotice}
       />
 
+      </div><div hidden={section!==3}>
       <CorpusTokensAuditCard
         tokens={tokens}
         accessLogs={accessLogs}
@@ -148,6 +157,7 @@ export function StorageCorpusSection(props: StorageCorpusSectionProps): ReactNod
         onError={onError}
         onNotice={onNotice}
       />
+      </div>
     </>
   );
 }

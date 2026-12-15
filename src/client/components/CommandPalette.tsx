@@ -1,3 +1,5 @@
+import { Glyph } from "./Icons.tsx";
+import { useDialog } from "../hooks/useDialog.ts";
 /**
  * Global `Cmd/Ctrl+K` Instant Federated Search Palette (`src/client/components/CommandPalette.tsx`).
  * Searches MemoryDB + Personal Vault + CorpusDB (strict KB-10 labeling) in real time
@@ -7,7 +9,6 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { fetchSuperfish, type SearchHitDto, type SearchResponseDto } from "../api.ts";
 import { useRequestGuard } from "../hooks/useRequestGuard.ts";
 import { isImeComposing } from "../utils/keyboard.ts";
-import { OverlayPortal } from "./OverlayHost.tsx";
 import { Badge } from "./Primitives.tsx";
 
 export function CommandPalette(props: {
@@ -23,6 +24,13 @@ export function CommandPalette(props: {
   const [activeIdx, setActiveIdx] = useState<number>(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const searchGuard = useRequestGuard();
+  const dialog = useDialog(props.open, props.onClose);
+  const [source, setSource] = useState("all");
+  const hits = (result?.hits ?? []).filter(h => source==="all" || h.source===source);
+  useEffect(() => {
+    dialog.current?.querySelector('[data-active="true"]')?.scrollIntoView({block:"nearest"});
+  }, [activeIdx,dialog]);
+
 
   useEffect(() => {
     if (props.open) {
@@ -49,6 +57,9 @@ export function CommandPalette(props: {
       return;
     }
 
+    setSource("all");
+    setResult(null);
+    setLoading(true);
     const token = searchGuard.next({ abortable: true });
 
     const timer = setTimeout(() => {
@@ -79,32 +90,33 @@ export function CommandPalette(props: {
 
   if (!props.open) return null;
 
-  const hits = result?.hits ?? [];
+
   const selectHit = (hit: SearchHitDto): void => {
     props.onClose();
     props.onInspectProvenance(hit.provenanceKind, hit.id);
   };
 
   return (
-    /* Portalled into `.sf-overlay-host` so the scrim also dims `.sf-statusbar`. */
-    <OverlayPortal>
-      <div
-        className="sf-modal-backdrop"
-        role="dialog"
-        aria-modal="true"
-        aria-label="全局联合搜索"
-        style={{ alignItems: "flex-start", paddingTop: "10vh" }}
-        onClick={(e) => {
-          if (e.target === e.currentTarget) props.onClose();
-        }}
-      >
-        <div className="sf-modal-panel" style={{ width: "min(680px, 94vw)" }}>
-        <div style={{ padding: "12px 14px", borderBottom: "1px solid var(--sf-border)", display: "flex", alignItems: "center", gap: 10 }}>
+    <div
+      ref={dialog}
+      tabIndex={-1}
+      className="sf-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="全局联合搜索"
+      style={{ alignItems: "flex-start", paddingTop: "10vh" }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) props.onClose();
+      }}
+    >
+      <div className="sf-modal-panel" style={{ width: "min(680px, 94vw)" }}>
+        <div className="sf-modal-head">
+          <Glyph name="search" size={21}/>
           <input
             ref={inputRef}
             className="sf-input"
-            style={{ flex: 1, border: "none", boxShadow: "none", fontSize: 18, padding: "4px 6px" }}
-            placeholder="搜索项目、记忆、个人知识库、BOT 与职能（支持中文语义分词）…"
+            style={{ flex: "1 1 170px", border: "none", boxShadow: "none", fontSize: 18, padding: "4px 6px" }}
+            aria-label="联合检索关键词" placeholder="检索记忆、文档或历史语料…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -125,39 +137,39 @@ export function CommandPalette(props: {
               }
             }}
           />
-          <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 16, color: "var(--sf-ink-2)", whiteSpace: "nowrap" }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 13, color: "var(--sf-ink-2)", whiteSpace: "nowrap" }}>
             <input type="checkbox" checked={includeCorpus} onChange={(e) => setIncludeCorpus(e.target.checked)} />
             含历史语料
           </label>
           <button type="button" className="sf-btn" onClick={props.onClose}>Esc</button>
         </div>
 
-        <div style={{ maxHeight: 420, overflowY: "auto", padding: 8 }}>
+        {result && <div className="sf-tabs" style={{paddingInline:18}} role="group" aria-label="检索范围">
+          {(["all","memory","vault","corpus"] as const).map((key,i)=>
+            <button type="button" key={key} className="sf-tab" aria-pressed={source===key}
+              onClick={()=>{setSource(key);setActiveIdx(0);}}>
+              {["全部","记忆","知识库","历史语料"][i]} {key==="all"?result.hits.length:result.countsBySource[key]}
+            </button>)}
+        </div>}
+        <div className="sf-pane-scroll" style={{ maxHeight: 420, padding: 8 }}>
           {!query.trim() ? (
-            <div style={{ padding: "18px 12px", fontSize: 16, color: "var(--sf-ink-3)", textAlign: "center" }}>
-              输入关键词即可跨「记忆库 + 个人知识库 + 历史语料库」瞬时检索，按 Enter 查看两跳溯源。
+            <div style={{ padding: "18px 12px", fontSize: 13, color: "var(--sf-ink-3)", textAlign: "center" }}>
+              输入关键词，查看相关记忆、知识库文档和历史语料。
             </div>
           ) : loading ? (
-            <div style={{ padding: "18px 12px", fontSize: 16, color: "var(--sf-ink-3)", textAlign: "center" }}>
+            <div style={{ padding: "18px 12px", fontSize: 13, color: "var(--sf-ink-3)", textAlign: "center" }}>
               检索中…
             </div>
           ) : searchError ? (
-            <div role="alert" style={{ padding: "18px 12px", fontSize: 16, color: "var(--sf-danger)", textAlign: "center" }}>
+            <div role="alert" style={{ padding: "18px 12px", fontSize: 13, color: "var(--sf-danger)", textAlign: "center" }}>
               检索失败：{searchError}
             </div>
           ) : hits.length === 0 ? (
-            <div style={{ padding: "18px 12px", fontSize: 16, color: "var(--sf-ink-3)", textAlign: "center" }}>
+            <div style={{ padding: "18px 12px", fontSize: 13, color: "var(--sf-ink-3)", textAlign: "center" }}>
               未命中相关内容，可换更精简的关键词再试。
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-              {result && (
-                <div style={{ padding: "4px 8px 6px", fontSize: 16, color: "var(--sf-ink-3)", display: "flex", gap: 10 }}>
-                  <span>记忆 {result.countsBySource.memory}</span>
-                  <span>知识库 {result.countsBySource.vault}</span>
-                  <span>历史语料（参考） {result.countsBySource.corpus}</span>
-                </div>
-              )}
               {hits.map((hit, idx) => (
                 <button
                   key={`${hit.source}:${hit.id}`}
@@ -173,22 +185,22 @@ export function CommandPalette(props: {
                         {hit.source === "memory" ? "记忆" : hit.source === "vault" ? "知识库" : "历史语料"}
                       </Badge>
                       {!hit.aiVisible && <Badge tone="warn">仅自己可见</Badge>}
-                      <strong style={{ fontSize: 16, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      <strong style={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                         {hit.title}
                       </strong>
                     </div>
-                    <span style={{ fontSize: 16, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>
+                    <span style={{ fontSize: 13, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>
                       {hit.scopeLabel}
                     </span>
                   </div>
-                  <div style={{ fontSize: 16, color: "var(--sf-ink-2)" }}>{hit.snippet}</div>
+                  <div style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>{hit.snippet}</div>
                 </button>
               ))}
             </div>
           )}
         </div>
-        </div>
+        <footer className="sf-modal-foot" style={{color:"var(--sf-ink-3)",fontSize:12}}><kbd>↑ ↓</kbd>选择 <kbd>Enter</kbd>查看溯源 <kbd>Esc</kbd>关闭</footer>
       </div>
-    </OverlayPortal>
+    </div>
   );
 }

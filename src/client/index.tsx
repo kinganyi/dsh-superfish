@@ -77,7 +77,7 @@ class PanelErrorBoundary extends Component<BoundaryProps, BoundaryState> {
             border: "1px solid rgba(220, 38, 38, 0.42)",
             background: "rgba(220, 38, 38, 0.12)",
             color: "inherit",
-            fontSize: 16,
+            fontSize: 13,
           }}
         >
           <strong>{this.props.label} 渲染失败</strong>

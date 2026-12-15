@@ -25,8 +25,8 @@ function Row(props: { readonly label: string; readonly children: ReactNode }): R
         borderTop: "1px solid var(--sf-hairline)",
       }}
     >
-      <span style={{ fontSize: 16, color: "var(--sf-ink-3)", width: 104, flexShrink: 0 }}>{props.label}</span>
-      <span style={{ fontSize: 16, color: "var(--sf-ink)", minWidth: 0, wordBreak: "break-all", lineHeight: 1.5 }}>
+      <span style={{ fontSize: 13, color: "var(--sf-ink-3)", width: 104, flexShrink: 0 }}>{props.label}</span>
+      <span style={{ fontSize: 13, color: "var(--sf-ink)", minWidth: 0, wordBreak: "break-all", lineHeight: 1.5 }}>
         {props.children}
       </span>
     </div>
@@ -51,7 +51,7 @@ export function AboutSection(props: {
           flexWrap: "wrap",
           padding: "14px 16px",
           border: "1px solid var(--sf-hairline)",
-          borderRadius: 3,
+          borderRadius: 6,
           background: "var(--sf-surface-subtle)",
         }}
       >
@@ -60,9 +60,9 @@ export function AboutSection(props: {
             <span style={{ fontSize: 26, fontWeight: 700, letterSpacing: "-0.02em", color: "var(--sf-ink)" }}>
               SuperFish
             </span>
-            <span style={{ fontSize: 16, fontWeight: 500, color: "var(--sf-ink-3)" }}>dsh-superfish</span>
+            <span style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink-3)" }}>dsh-superfish</span>
           </div>
-          <span style={{ fontSize: 16, color: "var(--sf-ink-2)", lineHeight: 1.5 }}>
+          <span style={{ fontSize: 13, color: "var(--sf-ink-2)", lineHeight: 1.5 }}>
             「会话之外那颗人机共有的大脑」—— 你与 AI 共用的第二大脑。
           </span>
         </div>
@@ -76,7 +76,7 @@ export function AboutSection(props: {
       <section style={{ padding: "2px 16px 12px", border: "1px solid var(--sf-hairline)", borderRadius: 3 }}>
         <Row label="运行时版本">{health?.edition ?? "—"}</Row>
         <Row label="数据目录">
-          <span className="sf-mono" style={{ fontSize: 16 }}>
+          <span className="sf-mono" style={{ fontSize: 13 }}>
             {health?.dataDir ?? "—"}
           </span>
         </Row>
@@ -87,10 +87,10 @@ export function AboutSection(props: {
               return (
                 <span key={key} style={{ display: "inline-flex", alignItems: "center", gap: 6 }} title={label}>
                   <StatusDot tone={db === null ? "neutral" : db.ok ? "ok" : "danger"} />
-                  <span className="sf-mono" style={{ fontSize: 16, letterSpacing: "0.03em" }}>
+                  <span className="sf-mono" style={{ fontSize: 13, letterSpacing: "0.03em" }}>
                     {tag}
                   </span>
-                  <span style={{ fontSize: 16, color: "var(--sf-ink-3)" }}>
+                  <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
                     {db === null ? "读取中" : db.ok ? "正常" : "异常"}
                   </span>
                 </span>
@@ -108,21 +108,10 @@ export function AboutSection(props: {
         </Row>
       </section>
 
-      {/* 界面约定：把顶栏退役这件事写清楚，避免以后有人又加回去 */}
-      <section
-        style={{
-          padding: "10px 14px",
-          border: "1px solid var(--sf-hairline)",
-          borderLeft: "2.5px solid var(--sf-zone-accent)",
-          borderRadius: 3,
-          background: "var(--sf-surface-subtle)",
-          fontSize: 16,
-          color: "var(--sf-ink-2)",
-          lineHeight: 1.6,
-        }}
-      >
-        主界面已取消常驻顶栏：页面切换由左上角浮标拉起主面板（项目跟进 / 知识记忆 / BOT 角色）与工具条（设置 / 进化）；
-        主题明暗在「05 交互偏好」，检索仍可用 ⌘K 随时唤起，三库健康与热备归「06」。
+      <section className="sf-well" style={{padding:14}}>
+        <strong>常用操作</strong>
+        <p>用顶部导航切换工作区。按 Ctrl / ⌘ + K 检索记忆、文档和历史语料，按 Esc 关闭弹窗。</p>
+        <p>点击左上角的 SuperFish 标记可播放鲸跃。界面会遵循系统的减弱动态效果设置。</p>
       </section>
     </div>
   );
