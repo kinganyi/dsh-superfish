@@ -630,8 +630,8 @@ await test("T2. K0 shared-memory-context switch (off=0 reg, bot-only=520/0 warn)
   }
 });
 
-// ── T3: All 22 superfish_* native tools real host validation & zero approve/reject exposure ──
-await test("T3. All 22 superfish_* native tools pass real DSH assertToolDefinition/JsonSchema & zero approve/reject exposure", async () => {
+// ── T3: All 24 superfish_* native tools real host validation & zero approve/reject exposure ──
+await test("T3. All 24 superfish_* native tools pass real DSH assertToolDefinition/JsonSchema & zero approve/reject exposure", async () => {
   const dir = makeTempDir("t3-tools-22");
   const host = createMockHost({ validateToolsWithRealHost: true });
   const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
@@ -660,6 +660,8 @@ await test("T3. All 22 superfish_* native tools pass real DSH assertToolDefiniti
       "superfish_manage_project",
       "superfish_spawn_project_session",
       "superfish_propose_goal_change",
+      "superfish_propose_key_result",
+      "superfish_submit_kr_delivery",
       "superfish_read_steering",
       "superfish_session_spawn",
       "superfish_session_wake",
@@ -673,11 +675,11 @@ await test("T3. All 22 superfish_* native tools pass real DSH assertToolDefiniti
     ].sort();
 
     const actualNames = defs.map((d) => d.name).sort();
-    assert.equal(defs.length, 22, `Expected exactly 22 tools, got ${defs.length}: ${actualNames.join(", ")}`);
+    assert.equal(defs.length, 24, `Expected exactly 24 tools, got ${defs.length}: ${actualNames.join(", ")}`);
     assert.deepEqual(actualNames, expected22);
-    assert.ok(actualNames.includes("superfish_record_function_outcome"), "the 22nd outcome-reporting tool must be registered");
+    assert.ok(actualNames.includes("superfish_record_function_outcome"), "the outcome-reporting tool must be registered");
     assert.equal(handle.toolRegistrationErrors.length, 0);
-    assert.equal(host.registeredTools.size, 22);
+    assert.equal(host.registeredTools.size, 24);
 
     for (const def of defs) {
       assert.equal(/(approve|reject)/i.test(def.name), false, `Tool must not expose approve/reject: ${def.name}`);

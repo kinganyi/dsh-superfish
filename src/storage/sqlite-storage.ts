@@ -71,6 +71,7 @@ import type { DbMigrationHealth, OverviewSummary } from "../domain/types.ts";
 import { CorpusV3Store } from "./corpus-v3-store.ts";
 import { DirLock } from "./dir-lock.ts";
 import { M1GovernanceStore } from "./m1-governance-store.ts";
+import { M1KrStore } from "./m1-kr-store.ts";
 import { M1ProjectsStore } from "./m1-projects-store.ts";
 import { M2BotsFunctionsStore } from "./m2-bots-functions-store.ts";
 import { M3MemoryVaultStore } from "./m3-memory-vault-store.ts";
@@ -175,6 +176,7 @@ export class SqliteStorage implements StoragePort {
   private readonly locationManager: StorageLocationManager;
   private readonly m1: M1ProjectsStore;
   private readonly m1Gov: M1GovernanceStore;
+  private readonly m1Kr: M1KrStore;
   private readonly m2: M2BotsFunctionsStore;
   private readonly m3: M3MemoryVaultStore;
   private readonly m4: M4DecisionEvolutionStore;
@@ -242,6 +244,7 @@ export class SqliteStorage implements StoragePort {
 
     this.m1 = new M1ProjectsStore(this.controlDb, this.files);
     this.m1Gov = new M1GovernanceStore(this.controlDb, this.m1);
+    this.m1Kr = new M1KrStore(this.controlDb, this.m1);
     this.m2 = new M2BotsFunctionsStore(this.controlDb, this.files);
     this.m3 = new M3MemoryVaultStore({
       controlDb: this.controlDb,
@@ -677,7 +680,17 @@ export class SqliteStorage implements StoragePort {
   getFlagshipBot() { return this.m1.getFlagshipBot(); }
   listBotsBrief() { return this.m1.listBotsBrief(); }
   listProjects(): readonly ProjectSummaryView[] { return this.m1.listProjects(); }
-  getProjectDetail(projectKey: string): ProjectDetailView | null { return this.m1.getProjectDetail(projectKey); }
+  getProjectDetail(projectKey: string): ProjectDetailView | null {
+    const detail = this.m1.getProjectDetail(projectKey);
+    if (!detail) return null;
+    const projectId = detail.project.projectId;
+    return {
+      ...detail,
+      artifactRoots: detail.roots.filter((r) => r.purpose === "artifacts"),
+      krProposals: this.m1Kr.listKrProposalsByProject(projectId),
+      krDeliveries: this.m1Kr.listKrDeliveriesByProject(projectId),
+    };
+  }
   createProject(input: CreateProjectInput): ProjectSummaryView { return this.m1.createProject(input); }
   updateProject(projectKey: string, patch: UpdateProjectInput): ProjectSummaryView | null { return this.m1.updateProject(projectKey, patch); }
   deleteProject(projectKey: string): DeleteProjectResult | null { return this.m1.deleteProject(projectKey); }
@@ -803,6 +816,44 @@ export class SqliteStorage implements StoragePort {
   ): { readonly proposal: GoalProposalView; readonly appliedDoc: DocRecordView | null } | null {
     return this.m1Gov.settleGoalProposal(proposalId, decision, actorId, note);
   }
+  // ── v3.1 KR governance delegates ──────────────────────────────────────────
+  getKeyResult(krId: string) { return this.m1Kr.getKeyResult(krId); }
+  listKrProposals(projectKeyOrId: string, status?: Parameters<M1KrStore["listKrProposals"]>[1]) {
+    return this.m1Kr.listKrProposals(projectKeyOrId, status);
+  }
+  getKrProposal(proposalId: string) { return this.m1Kr.getKrProposal(proposalId); }
+  createKrProposal(params: Parameters<M1KrStore["createKrProposal"]>[0]) { return this.m1Kr.createKrProposal(params); }
+  rejectKrProposal(proposalId: string, actorId: string, note: string) {
+    return this.m1Kr.rejectKrProposal(proposalId, actorId, note);
+  }
+  settleKrProposalApproval(
+    proposalId: string,
+    actorId: string,
+    edits: Parameters<M1KrStore["settleKrProposalApproval"]>[2],
+    note: string,
+  ) {
+    return this.m1Kr.settleKrProposalApproval(proposalId, actorId, edits, note);
+  }
+  adoptLegacyKr(params: Parameters<M1KrStore["adoptLegacyKr"]>[0]) { return this.m1Kr.adoptLegacyKr(params); }
+  createKr(params: Parameters<M1KrStore["createKr"]>[0]) { return this.m1Kr.createKr(params); }
+  updateKrDefinition(params: Parameters<M1KrStore["updateKrDefinition"]>[0]) { return this.m1Kr.updateKrDefinition(params); }
+  getKrDelivery(deliveryId: string) { return this.m1Kr.getKrDelivery(deliveryId); }
+  listKrDeliveries(krId: string) { return this.m1Kr.listKrDeliveries(krId); }
+  listKrDeliveriesByProject(projectId: string) { return this.m1Kr.listKrDeliveriesByProject(projectId); }
+  submitKrDeliveryRow(params: Parameters<M1KrStore["submitKrDeliveryRow"]>[0]) { return this.m1Kr.submitKrDeliveryRow(params); }
+  acceptKrDeliveryRow(params: Parameters<M1KrStore["acceptKrDeliveryRow"]>[0]) { return this.m1Kr.acceptKrDeliveryRow(params); }
+  rejectKrDeliveryRow(params: Parameters<M1KrStore["rejectKrDeliveryRow"]>[0]) { return this.m1Kr.rejectKrDeliveryRow(params); }
+  withdrawKrDeliveryRow(params: Parameters<M1KrStore["withdrawKrDeliveryRow"]>[0]) { return this.m1Kr.withdrawKrDeliveryRow(params); }
+  updateKrDeliveryCheck(
+    deliveryId: string,
+    patch: Parameters<M1KrStore["updateKrDeliveryCheck"]>[1],
+  ) { return this.m1Kr.updateKrDeliveryCheck(deliveryId, patch); }
+  retireKrRow(params: Parameters<M1KrStore["retireKrRow"]>[0]) { return this.m1Kr.retireKrRow(params); }
+  reopenKrRow(params: Parameters<M1KrStore["reopenKrRow"]>[0]) { return this.m1Kr.reopenKrRow(params); }
+  listKrNudgeCandidates(
+    projectKeyOrId: string | null,
+    options?: Parameters<M1KrStore["listNudgeCandidates"]>[1],
+  ) { return this.m1Kr.listNudgeCandidates(projectKeyOrId, options); }
 
   // ── M2 delegates ──────────────────────────────────────────────────────────
   listBots() { return this.m2.listBots(); }

@@ -40,6 +40,7 @@ const suites = [
   "verify-companion-store",
   "verify-companion-inquiry",
   "verify-analysis-auto-run",
+  "verify-v31-kr-governance",
 ];
 const electronExe = resolveDshElectronNode();
 const runtimes = [{ label: "system node", cmd: process.execPath, env: process.env }];
@@ -47,8 +48,9 @@ if (electronExe) {
   runtimes.push({ label: "DSH Electron Node", cmd: electronExe, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
 } else {
   if (process.env.DSH_ALLOW_SINGLE_RUNTIME !== "1") {
+    const expectedGates = 5 + suites.length * 2;
     console.error(
-      "DSH Electron unavailable. Dual-runtime verification is required (expected 51/51 gates). "
+      `DSH Electron unavailable. Dual-runtime verification is required (expected ${expectedGates}/${expectedGates} gates). `
       + "Set DSH_ELECTRON to the DSH Electron executable, or explicitly set DSH_ALLOW_SINGLE_RUNTIME=1 "
       + "to run a system-Node-only diagnostic (not a full pass).",
     );

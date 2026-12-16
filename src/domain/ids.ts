@@ -55,6 +55,8 @@ export const ID_PREFIX = Object.freeze({
   projectMembership: "pmb",
   goalProposal: "gpr",
   keyResult: "kr",
+  krProposal: "krp",
+  krDelivery: "krd",
   questionTicket: "qtk",
   stream: "strm",
   doc: "doc",

@@ -559,14 +559,18 @@ await test("6. Project delete: confirmation gate, human gate, L2 deny, full 11-t
       actorKind: "human",
       actorId: "owner",
     });
-    engine.upsertKeyResult({
+    const seededKr = engine.createKeyResult({
       projectKey: proj.key,
       streamId: stream.streamId,
       title: "关键成果1",
+      deliverable: "可运行的项目交付物",
+      visibleOutcome: "项目页面可打开",
       acceptance: "验收通过",
+      requiredKinds: ["link"],
       actorKind: "human",
       actorId: "owner",
     });
+    assert.equal(seededKr.ok, true, `createKeyResult for delete fixture failed: ${seededKr.code ?? ""} ${seededKr.message ?? ""}`);
     engine.saveProjectGoal(proj.key, "总目标", "# 目标正文", "owner");
     const sess = engine.upsertSession({
       host: "dsh",

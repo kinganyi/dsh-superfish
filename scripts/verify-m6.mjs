@@ -329,26 +329,68 @@ async function main() {
         ],
       });
 
-      // Key Results
-      engine.upsertKeyResult({
+      // Key Results (v3.1: Owner creates definitions; achieved only via Owner accepting delivery)
+      const krA = engine.createKeyResult({
         projectKey: proj.data.key,
         streamId: stA.streamId,
         title: "第一集样片定稿",
+        deliverable: "第一集样片成片",
+        visibleOutcome: "可播放的样片链接",
         acceptance: "画面无穿帮且节奏达标",
-        status: "at_risk",
+        requiredKinds: ["link"],
         ownerBotId: leaderA.botId,
-        progressPct: 50,
         actorId: "owner",
       });
-      engine.upsertKeyResult({
+      assert.equal(krA.ok, true, `create KR A failed: ${krA.code ?? ""} ${krA.message ?? ""}`);
+      const krB = engine.createKeyResult({
         projectKey: proj.data.key,
         streamId: stB.streamId,
         title: "自动化渲染管线上线",
-        status: "achieved",
+        deliverable: "自动化渲染管线",
+        visibleOutcome: "渲染任务产出链接",
+        acceptance: "连续 3 次渲染成功",
+        requiredKinds: ["link"],
         ownerBotId: leaderB.botId,
-        progressPct: 100,
         actorId: "owner",
       });
+      assert.equal(krB.ok, true, `create KR B failed: ${krB.code ?? ""} ${krB.message ?? ""}`);
+      const subA = engine.submitKeyResultDelivery({
+        projectKey: proj.data.key,
+        krId: krA.data.krId,
+        kind: "link",
+        target: "https://example.com/episode-1-sample",
+        note: "样片链接",
+        actorId: "owner",
+      });
+      assert.equal(subA.ok, true, `submit KR A delivery failed: ${subA.code ?? ""} ${subA.message ?? ""}`);
+      const accA = engine.acceptKeyResultDelivery({
+        projectKey: proj.data.key,
+        krId: krA.data.krId,
+        deliveryId: subA.data.delivery.deliveryId,
+        actorId: "owner",
+        note: "Owner 已验收样片",
+      });
+      assert.equal(accA.ok, true, `accept KR A delivery failed: ${accA.code ?? ""} ${accA.message ?? ""}`);
+      assert.equal(accA.data.achieved, true);
+      assert.equal(accA.data.keyResult.lifecycle, "achieved");
+      const subB = engine.submitKeyResultDelivery({
+        projectKey: proj.data.key,
+        krId: krB.data.krId,
+        kind: "link",
+        target: "https://example.com/render-pipeline-demo",
+        note: "管线演示链接",
+        actorId: "owner",
+      });
+      assert.equal(subB.ok, true, `submit KR B delivery failed: ${subB.code ?? ""} ${subB.message ?? ""}`);
+      const rejB = engine.rejectKeyResultDelivery({
+        projectKey: proj.data.key,
+        krId: krB.data.krId,
+        deliveryId: subB.data.delivery.deliveryId,
+        actorId: "owner",
+        note: "需重新交付可核验的运行记录",
+      });
+      assert.equal(rejB.ok, true, `reject KR B delivery failed: ${rejB.code ?? ""} ${rejB.message ?? ""}`);
+      assert.equal(rejB.data.keyResult.lifecycle, "rework");
 
       const detail1 = engine.getProjectDetail(proj.data.key).data;
       const stAView = detail1.streams.find((s) => s.streamId === stA.streamId);
