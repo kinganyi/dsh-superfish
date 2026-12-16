@@ -462,7 +462,7 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
         eq(det2.keyResults.length, 2);
         eq(det2.keyResults.find((k) => k.krId === "kr_legacy_done").lifecycle, "legacy_unreviewed");
         eq(expectOk(e2.patrolProject("legacyproj"), "legacy patrol").keyResultsSummary.achieved, 0, "engine patrol does not count legacy achieved");
-        let r = e2.adoptLegacyKeyResult({ krId: "kr_legacy_done", projectKey: "legacyproj", deliverable: "补审交付物", visibleOutcome: "补审可见成果", acceptance: "补审验收标准", actorId: "owner" });
+        let r = e2.adoptLegacyKeyResult({ krId: "kr_legacy_done", projectKey: "legacyproj", deliverable: "补审交付物", visibleOutcome: "补审可见成果", acceptance: "补审验收标准", actorId: "owner", actorKind: "human", humanApprovalVerified: true });
         expectErr(r, "INVALID_KR_DELIVERABLE_SPEC", "adopt legacy without requiredKinds");
         r = e2.adoptLegacyKeyResult({
           krId: "kr_legacy_done",
@@ -474,6 +474,8 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
           requiredKinds: ["link"],
           note: "Owner 补审通过",
           actorId: "owner",
+          actorKind: "human",
+          humanApprovalVerified: true,
         });
         const adopted = expectOk(r, "owner adopts one legacy KR");
         eq(adopted.keyResult.lifecycle, "active", "adopted legacy KR becomes active");
@@ -492,7 +494,7 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
         eq(patrol2.keyResultsSummary.achieved, 0, "adopted KR is active, not auto-achieved");
         eq(patrol2.keyResultsSummary.legacyUnreviewed, 1, "other legacy KR remains pending review");
         // adopting a non-legacy KR is rejected
-        r = e2.adoptLegacyKeyResult({ krId: "kr_legacy_done", projectKey: "legacyproj", deliverable: "d", visibleOutcome: "v", acceptance: "a", requiredKinds: ["link"], actorId: "owner" });
+        r = e2.adoptLegacyKeyResult({ krId: "kr_legacy_done", projectKey: "legacyproj", deliverable: "d", visibleOutcome: "v", acceptance: "a", requiredKinds: ["link"], actorId: "owner", actorKind: "human", humanApprovalVerified: true });
         expectErr(r, "KR_STATE_CONFLICT", "cannot adopt an already active KR");
         const db2 = new DatabaseSync(join(mdir, "control.sqlite"), { readOnly: true });
         try {
@@ -602,6 +604,15 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       expectErr(r, "HUMAN_GATE_REQUIRED", "tool-recorded approve");
       r = engine.approveKeyResultProposal({ proposalId: id, actorId: "owner", actorKind: "human", humanApprovalVerified: false });
       expectErr(r, "HUMAN_GATE_REQUIRED", "unverified human approve");
+      // F5 fail-closed: omitting the transport-verified flag must be denied even for a human-looking actor.
+      r = engine.approveKeyResultProposal({ proposalId: id, actorId: "owner", actorKind: "human" });
+      expectErr(r, "HUMAN_GATE_REQUIRED", "omitted humanApprovalVerified approve is fail-closed");
+      r = engine.rejectKeyResultProposal({ proposalId: id, actorId: "owner", actorKind: "human" });
+      expectErr(r, "HUMAN_GATE_REQUIRED", "omitted humanApprovalVerified reject is fail-closed");
+      r = engine.createKeyResult({ projectKey: S.proj.key, ...krDef({ title: "缺省验证不得建 KR" }), actorId: "owner", actorKind: "human" });
+      expectErr(r, "HUMAN_GATE_REQUIRED", "omitted humanApprovalVerified create is fail-closed");
+      r = engine.retireKeyResult({ krId: "kr_any", projectKey: S.proj.key, actorId: "owner", actorKind: "human" });
+      expectErr(r, "HUMAN_GATE_REQUIRED", "omitted humanApprovalVerified retire is fail-closed");
       r = engine.rejectKeyResultProposal({ proposalId: id, actorId: S.bots.pm.botId, actorKind: "bot" });
       expectErr(r, "HUMAN_GATE_REQUIRED", "bot reject proposal");
       r = engine.createKeyResult({ projectKey: S.proj.key, ...krDef({ title: "bot 直接建 KR" }), actorId: S.bots.pm.botId, actorKind: "bot" });
@@ -619,6 +630,7 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
 
       const denyApprove = queryControl("SELECT * FROM sf_audit WHERE action = 'project.kr.approve' AND decision = 'deny'");
       ok(denyApprove.length >= 3, "each denied approve leaves an immutable deny audit row");
+      ok(denyApprove.some((a) => a.actor_kind === "human" && a.actor_id === "owner" && String(a.recorded_by) === "panel:human_gate"), "omitted humanApprovalVerified approve denial is audited");
       ok(denyApprove.some((a) => String(a.recorded_by).startsWith("tool:")), "tool-recorded spoof attempt is captured in deny audit");
       ok(denyApprove.every((a) => String(a.actor_id).length > 0 && String(a.recorded_by).length > 0), "deny audit rows carry actor/recorded_by");
       eq(expectOk(engine.getKeyResultProposal(id), "proposal after denials").status, "proposed", "denied gates leave the proposal proposed");
@@ -819,11 +831,16 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
         eq(rows[0].delegation_ref, "human_gate:project.kr.update");
         ok(queryControl("SELECT 1 FROM sf_events WHERE type = 'project.kr_definition_edited' AND subject_id = ?", S.krRevise.krId).length >= 2, "direct edit emits project.kr_definition_edited");
       }
+      // F3: the direct Owner edit bumped the version, so the pending revise proposal based on v2
+      // is superseded in the same transaction and can never be approved afterwards.
+      eq(expectOk(engine.getKeyResultProposal(revC.proposalId), "revC after direct edit").status, "superseded", "direct Owner edit supersedes pending proposals on the old version");
+      eq(expectOk(engine.getKeyResult(S.krRevise.krId), "KR after direct edit").openProposalCount, 0, "openProposalCount drops immediately after supersede");
+      ok(queryControl("SELECT 1 FROM sf_events WHERE type = 'project.kr_proposal_superseded' AND subject_id = ?", revC.proposalId).length >= 1, "direct edit emits project.kr_proposal_superseded for stale peer");
       res = await S_http("POST", `${base}/key-result-proposals/${revC.proposalId}/approve`, { note: "过期修订" }, OWNER_PEER);
-      eq(res.statusCode, 409, "approving a proposal whose baseVersion is stale is 409");
-      eq(res.json.error?.code, "KR_VERSION_CONFLICT");
+      eq(res.statusCode, 409, "approving a superseded proposal is 409");
+      eq(res.json.error?.code, "PROPOSAL_NOT_PENDING");
       eq(expectOk(engine.getKeyResult(S.krRevise.krId), "KR after stale approve").version, 3, "stale approval does not modify KR");
-      eq(expectOk(engine.getKeyResultProposal(revC.proposalId), "stale proposal after conflict").status, "proposed", "stale conflict leaves proposal proposed");
+      eq(expectOk(engine.getKeyResultProposal(revC.proposalId), "stale proposal after conflict").status, "superseded", "superseded proposal stays superseded");
 
       // 7) AI/Owner cannot write achieved / progress / lifecycle / status
       res = await S_http("PATCH", `${base}/key-results/${S.krRevise.krId}`, { baseVersion: 3, edits: { lifecycle: "achieved", status: "achieved", progressPct: 100, achieved: true } }, OWNER_PEER);
@@ -849,13 +866,13 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       const { engine } = S;
       const base = `/projects/${S.proj.key}`;
       const mk = (over = {}) => {
-        const r = engine.createKeyResult({ projectKey: S.proj.key, ...krDef(), actorId: "owner", ...over });
+        const r = engine.createKeyResult({ projectKey: S.proj.key, ...krDef(), actorId: "owner", humanApprovalVerified: true, ...over });
         ok(r.ok === true, `create KR ${over.title}: ${r.code} ${r.message}`);
         return r.data;
       };
       // path without any artifacts root bound -> ARTIFACT_AREA_NOT_BOUND
       S.krPath = mk({ title: "路径证据 KR", requiredKinds: ["path"], streamId: S.streamA.streamId, ownerBotId: S.bots.ownerBot.botId });
-      let r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krPath.krId, kind: "path", target: "report.txt", actorId: "owner" });
+      let r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krPath.krId, kind: "path", target: "report.txt", actorId: "owner", humanApprovalVerified: true });
       expectErr(r, "ARTIFACT_AREA_NOT_BOUND", "path submit without artifacts root");
       eq(expectOk(engine.listKeyResultDeliveries(S.krPath.krId), "deliveries after rejected submit").length, 0);
 
@@ -888,6 +905,16 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       S.krSuper = mk({ title: "证据替代 KR", requiredKinds: ["link"], streamId: S.streamA.streamId });
       S.krWithdraw = mk({ title: "撤回证据 KR", requiredKinds: ["link"], streamId: S.streamA.streamId });
       S.krRetire = mk({ title: "退役 KR", requiredKinds: ["link"], streamId: S.streamA.streamId });
+
+      // F5 fail-closed: a human-shaped submit without explicit owner verification is denied and
+      // audited; nothing is stored.
+      {
+        const before = expectOk(engine.listKeyResultDeliveries(S.krPerm.krId), "deliveries before omitted-flag submit").length;
+        const rr = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krPerm.krId, kind: "link", target: "https://example.com/owner-unverified", actorId: "owner" });
+        expectErr(rr, "HUMAN_GATE_REQUIRED", "Owner submit without explicit humanApprovalVerified is fail-closed");
+        eq(expectOk(engine.listKeyResultDeliveries(S.krPerm.krId), "deliveries after omitted-flag submit").length, before, "omitted-flag submit stores no delivery");
+        ok(queryControl("SELECT 1 FROM sf_audit WHERE action = 'project.kr_delivery.submit' AND decision = 'deny' AND actor_id = 'owner'").length >= 1, "omitted-flag submit denial is audited");
+      }
 
       // Permission matrix (engine-level, real caller fields as derived from tool caller)
       const submit = (over) => engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krPerm.krId, kind: "link", target: "https://example.com/permission", actorKind: "bot", ...over });
@@ -948,7 +975,7 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
         ["http://example.com\\evil", "backslash"],
       ];
       for (const [target, label] of badLinks) {
-        const rr = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krLink.krId, kind: "link", target, actorId: "owner" });
+        const rr = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krLink.krId, kind: "link", target, actorId: "owner", humanApprovalVerified: true });
         expectErr(rr, "INVALID_LINK_TARGET", `invalid link (${label})`);
       }
       eq(expectOk(engine.listKeyResultDeliveries(S.krLink.krId), "krLink deliveries after invalid").length, linkCountBefore, "invalid links are never stored as deliveries");
@@ -994,7 +1021,7 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       ];
       for (const [target, code, label] of badPaths) {
         if (code === null) { console.log("  [warn] skipping junction-escape negative case (junction unavailable)"); continue; }
-        const rr = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krPath.krId, kind: "path", target, actorId: "owner" });
+        const rr = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krPath.krId, kind: "path", target, actorId: "owner", humanApprovalVerified: true });
         expectErr(rr, code, `invalid path (${label})`);
       }
       eq(expectOk(engine.listKeyResultDeliveries(S.krPath.krId), "krPath deliveries after invalid").length, 0, "invalid paths are never stored as deliveries");
@@ -1002,7 +1029,7 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
 
       // valid relative path: realpath containment + sha256 + size + mtime stored, never copied
       const reportBytes = readFileSync(join(S.artifactsDir, "report.txt"));
-      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krPath.krId, kind: "path", target: "report.txt", note: "报告 v1", actorId: "owner" });
+      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krPath.krId, kind: "path", target: "report.txt", note: "报告 v1", actorId: "owner", humanApprovalVerified: true });
       const pathData = expectOk(r, "owner submits relative path in artifacts root");
       const dPath = pathData.delivery;
       eq(dPath.kind, "path");
@@ -1025,7 +1052,7 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
 
       // valid absolute path inside root
       const absTarget = join(S.artifactsDir, "nested", "second.txt");
-      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krAbs.krId, kind: "path", target: absTarget, actorId: "owner" });
+      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krAbs.krId, kind: "path", target: absTarget, actorId: "owner", humanApprovalVerified: true });
       const absData = expectOk(r, "owner submits absolute path inside artifacts root");
       eq(absData.delivery.relPath, "nested/second.txt");
       eq(normPath(absData.delivery.absPath), normPath(realpathSync(absTarget)), "absolute-path delivery stores the real path");
@@ -1034,9 +1061,9 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       S.krAbsDelivery = absData.delivery;
 
       // Additional submissions for later acceptance/rework tests
-      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krTamp.krId, kind: "path", target: "tamper.txt", actorId: "owner" });
+      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krTamp.krId, kind: "path", target: "tamper.txt", actorId: "owner", humanApprovalVerified: true });
       S.krTampDelivery = expectOk(r, "submit tamper target").delivery;
-      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krDel.krId, kind: "path", target: "delete-me.txt", actorId: "owner" });
+      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krDel.krId, kind: "path", target: "delete-me.txt", actorId: "owner", humanApprovalVerified: true });
       S.krDelDelivery = expectOk(r, "submit delete target").delivery;
     });
 
@@ -1081,7 +1108,7 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
         ok(queryControl("SELECT 1 FROM sf_events WHERE type = 'project.kr_delivery_accepted' AND subject_id = ?", S.krLinkDelivery.deliveryId).length >= 1, "delivery accepted event");
         ok(queryControl("SELECT 1 FROM sf_events WHERE type = 'project.kr_achieved' AND subject_id = ?", S.krLink.krId).length >= 1, "project.kr_achieved event");
       }
-      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krLink.krId, kind: "link", target: "https://example.com/after-achieved", actorId: "owner" });
+      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krLink.krId, kind: "link", target: "https://example.com/after-achieved", actorId: "owner", humanApprovalVerified: true });
       expectErr(r, "KR_STATE_CONFLICT", "achieved KR rejects new submissions");
       res = await accept(S.krLink.krId, S.krLinkDelivery.deliveryId, "重复验收");
       eq(res.statusCode, 409, "re-accepting an accepted delivery is 409");
@@ -1096,9 +1123,9 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       eq(listFilesRecursive(S.dir).filter((f) => f.endsWith("report.txt") || f.endsWith("second.txt")).length, 0, "no copy of accepted evidence moved/copied into plugin data dir");
 
       // 3) partial evidence: accept link only -> pending_acceptance + missingKinds [path]
-      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krBoth.krId, kind: "link", target: "https://example.com/both-link", actorId: "owner" });
+      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krBoth.krId, kind: "link", target: "https://example.com/both-link", actorId: "owner", humanApprovalVerified: true });
       const bothLink1 = expectOk(r, "both: submit link 1").delivery;
-      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krBoth.krId, kind: "path", target: "report.txt", actorId: "owner" });
+      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krBoth.krId, kind: "path", target: "report.txt", actorId: "owner", humanApprovalVerified: true });
       const bothPath = expectOk(r, "both: submit path").delivery;
       res = await accept(S.krBoth.krId, bothLink1.deliveryId, "先验收链接");
       eq(res.statusCode, 200);
@@ -1108,7 +1135,7 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       eq(res.json.data.keyResult.lifecycle, "pending_acceptance");
       eq(expectOk(engine.getKeyResult(S.krBoth.krId), "both after partial").lifecycle, "pending_acceptance", "partial acceptance is not achieved");
       // replace an already accepted delivery: accepted -> superseded when a newer accepted link replaces it
-      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krBoth.krId, kind: "link", target: "https://example.com/both-link-v2", supersedesDeliveryId: bothLink1.deliveryId, actorId: "owner" });
+      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krBoth.krId, kind: "link", target: "https://example.com/both-link-v2", supersedesDeliveryId: bothLink1.deliveryId, actorId: "owner", humanApprovalVerified: true });
       const bothLink2 = expectOk(r, "both: supersede accepted link with new link").delivery;
       eq(bothLink2.supersedesDeliveryId, bothLink1.deliveryId);
       eq(expectOk(engine.getKeyResultDelivery(bothLink1.deliveryId), "both link1 after supersede").lifecycle, "superseded", "accepted delivery superseded by newer submission");
@@ -1140,7 +1167,7 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       eq(dView.validation.code, "KR_EVIDENCE_CHANGED");
       eq(expectOk(engine.getKeyResult(S.krTamp.krId), "tampered KR").lifecycle, "pending_acceptance", "re-verification failure never produces achieved");
       ok(queryControl("SELECT 1 FROM sf_events WHERE type = 'project.kr_delivery_denied' AND payload LIKE '%acceptance_reverify%' AND subject_id = ?", S.krTampDelivery.deliveryId).length >= 1, "reverify denial event emitted");
-      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krTamp.krId, kind: "path", target: "tamper.txt", actorId: "owner" });
+      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krTamp.krId, kind: "path", target: "tamper.txt", actorId: "owner", humanApprovalVerified: true });
       const tamper2 = expectOk(r, "resubmit changed file as a new delivery").delivery;
       eq(tamper2.validationStatus, "valid");
       eq(tamper2.sha256, sha256(Buffer.from(TAMPER_V2, "utf8")));
@@ -1161,14 +1188,14 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       eq(expectOk(engine.getKeyResult(S.krDel.krId), "deleted-file KR").lifecycle, "pending_acceptance");
 
       // 6) reject → rework → resubmit → accept; both rows retained
-      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krRework.krId, kind: "link", target: "https://example.com/rw-v1", actorId: "owner" });
+      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krRework.krId, kind: "link", target: "https://example.com/rw-v1", actorId: "owner", humanApprovalVerified: true });
       const rw1 = expectOk(r, "rework: submit v1").delivery;
       res = await S_http("POST", `${base}/key-results/${S.krRework.krId}/deliveries/${rw1.deliveryId}/reject`, { note: "请重交可核验版本" }, OWNER_PEER);
       eq(res.statusCode, 200, `reject delivery: ${JSON.stringify(res.json).slice(0, 200)}`);
       eq(res.json.data.delivery.lifecycle, "rejected");
       eq(res.json.data.delivery.decisionNote, "请重交可核验版本");
       eq(res.json.data.keyResult.lifecycle, "rework");
-      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krRework.krId, kind: "link", target: "https://example.com/rw-v2", actorId: "owner" });
+      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krRework.krId, kind: "link", target: "https://example.com/rw-v2", actorId: "owner", humanApprovalVerified: true });
       const rw2 = expectOk(r, "rework: submit v2").delivery;
       eq(r.data.keyResult.lifecycle, "pending_acceptance", "resubmission after rework moves back to pending_acceptance");
       res = await accept(S.krRework.krId, rw2.deliveryId, "重交版本验收通过");
@@ -1181,9 +1208,9 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       eq(expectOk(engine.getKeyResultDelivery(rw1.deliveryId), "rejected delivery still readable").lifecycle, "rejected");
 
       // 7) supersede submitted evidence + history retention
-      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krSuper.krId, kind: "link", target: "https://example.com/super-a", actorId: "owner" });
+      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krSuper.krId, kind: "link", target: "https://example.com/super-a", actorId: "owner", humanApprovalVerified: true });
       const superA = expectOk(r, "super: submit A").delivery;
-      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krSuper.krId, kind: "link", target: "https://example.com/super-b", supersedesDeliveryId: superA.deliveryId, actorId: "owner" });
+      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krSuper.krId, kind: "link", target: "https://example.com/super-b", supersedesDeliveryId: superA.deliveryId, actorId: "owner", humanApprovalVerified: true });
       const superB = expectOk(r, "super: submit B supersedes A").delivery;
       eq(superB.supersedesDeliveryId, superA.deliveryId);
       eq(expectOk(engine.getKeyResultDelivery(superA.deliveryId), "super A after supersede").lifecycle, "superseded");
@@ -1206,6 +1233,8 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       eq(r.data.keyResult.lifecycle, "pending_acceptance");
       r = engine.withdrawKeyResultDelivery({ deliveryId: wd.deliveryId, krId: S.krWithdraw.krId, actorId: S.bots.pm.botId, actorKind: "bot" });
       expectErr(r, "POLICY_DENIED", "non-submitter cannot withdraw");
+      r = engine.withdrawKeyResultDelivery({ deliveryId: wd.deliveryId, krId: S.krWithdraw.krId, actorId: "owner", actorKind: "human" });
+      expectErr(r, "POLICY_DENIED", "Owner withdraw without explicit humanApprovalVerified is fail-closed (falls back to submitter check)");
       r = engine.withdrawKeyResultDelivery({ deliveryId: wd.deliveryId, krId: S.krWithdraw.krId, actorId: S.bots.leaderA.botId, actorKind: "bot" });
       ok(r.ok === true, `submitter withdraws: ${r.code ?? ""} ${r.message ?? ""}`);
       eq(r.data.delivery.lifecycle, "withdrawn");
@@ -1223,7 +1252,7 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       ok(afterRetire.keyResults.some((k) => k.krId === S.krRetire.krId), "retired KR still readable (soft retire, not hard delete)");
       eq(afterRetire.keyResults.find((k) => k.krId === S.krRetire.krId).lifecycle, "retired");
       eq(expectOk(engine.patrolProject(S.proj.key), "patrol after retire").keyResultsSummary.total, totalBeforeRetire - 1, "retired KR excluded from formal total");
-      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krRetire.krId, kind: "link", target: "https://example.com/after-retire", actorId: "owner" });
+      r = engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId: S.krRetire.krId, kind: "link", target: "https://example.com/after-retire", actorId: "owner", humanApprovalVerified: true });
       expectErr(r, "KR_STATE_CONFLICT", "retired KR rejects submissions");
       res = await accept(S.krRetire.krId, "dl_none", "验收退休 KR");
       eq(res.statusCode, 409, "accept on retired KR is conflict");
@@ -1314,14 +1343,14 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       eq(res.statusCode, 404, "deliveries of another project's KR are not readable through this project");
       res = await S_http("POST", `/projects/${proj2.key}/key-result-proposals/${S.p0.proposalId}/approve`, { note: "cross project approve" }, OWNER_PEER);
       eq(res.statusCode, 404, "proposal cannot be approved through another project's route");
-      let r = engine.submitKeyResultDelivery({ projectKey: proj2.key, krId: S.krLink.krId, kind: "link", target: "https://example.com/cross-project", actorId: "owner" });
+      let r = engine.submitKeyResultDelivery({ projectKey: proj2.key, krId: S.krLink.krId, kind: "link", target: "https://example.com/cross-project", actorId: "owner", humanApprovalVerified: true });
       expectErr(r, "KR_NOT_FOUND", "cross-project delivery submit rejected");
       r = engine.proposeKeyResult({ projectKey: proj2.key, krId: S.krLink.krId, title: "跨项目修订", deliverable: "d", visibleOutcome: "v", acceptance: "a", requiredKinds: ["link"], actorId: S.bots.pm.botId, actorKind: "bot", proposedByKind: "bot" });
       expectErr(r, "KR_NOT_FOUND", "cross-project proposal against another project's KR rejected");
 
       // Cache invalidation on writes (detail read cache must not serve stale data)
       const beforeCreate = expectOk(engine.getProjectDetail(S.proj.key), "detail before cache create");
-      const cacheKr = expectOk(engine.createKeyResult({ projectKey: S.proj.key, ...krDef({ title: "缓存失效验证 KR" }), actorId: "owner" }), "create KR for cache test");
+      const cacheKr = expectOk(engine.createKeyResult({ projectKey: S.proj.key, ...krDef({ title: "缓存失效验证 KR" }), actorId: "owner", humanApprovalVerified: true }), "create KR for cache test");
       const afterCreate = expectOk(engine.getProjectDetail(S.proj.key), "detail after cache create");
       eq(afterCreate.keyResults.some((k) => k.krId === cacheKr.krId), true, "detail read after create sees the new KR (cache invalidated)");
       eq(afterCreate.keyResults.length, beforeCreate.keyResults.length + 1);
@@ -1352,6 +1381,143 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       }
       const allDeny = queryControl("SELECT count(*) AS n FROM sf_audit WHERE decision = 'deny'")[0].n;
       ok(Number(allDeny) >= 15, "deny audit trail accumulated across permission/gate failures");
+    });
+
+    // ═══════════════════════════════════════════════════════════════════════════════════════
+    // T7 (F2/F3). achieved definition freeze → Owner reopen; direct edit/adopt supersede peers
+    // ═══════════════════════════════════════════════════════════════════════════════════════
+    await test("T7. F2 achieved KR frozen until Owner reopen (PATCH/revise/approve denied, version unchanged); F3 direct edit/adopt supersede stale pending proposals", async () => {
+      const { engine } = S;
+      const base = `/projects/${S.proj.key}`;
+      const ownerHuman = { actorId: "owner", actorKind: "human", humanApprovalVerified: true };
+      const mkOwner = (title) => expectOk(engine.createKeyResult({ projectKey: S.proj.key, ...krDef({ title, streamId: S.streamA.streamId }), ...ownerHuman }), `create KR ${title}`);
+      const submitOwner = (krId, target) => expectOk(engine.submitKeyResultDelivery({ projectKey: S.proj.key, krId, kind: "link", target, ...ownerHuman }), "owner submits delivery");
+      const acceptOwner = (krId, deliveryId) => expectOk(engine.acceptKeyResultDelivery({ krId, deliveryId, projectKey: S.proj.key, ...ownerHuman }), "owner accepts delivery");
+
+      // --- F2 (direct PATCH path): achieved KR definition is frozen ---
+      const krAch = mkOwner("F2 已达成锁定 KR");
+      const dAch = submitOwner(krAch.krId, "https://example.com/f2-achieved");
+      acceptOwner(krAch.krId, dAch.delivery.deliveryId);
+      let cur = expectOk(engine.getKeyResult(krAch.krId), "achieved KR");
+      eq(cur.lifecycle, "achieved");
+      eq(cur.version, 1);
+      const originalTitle = cur.title;
+      let res = await S_http("PATCH", `${base}/key-results/${krAch.krId}`, { baseVersion: 1, title: "被原地篡改的标题" }, OWNER_PEER);
+      eq(res.statusCode, 409, `PATCH achieved is 409: ${JSON.stringify(res.json).slice(0, 200)}`);
+      eq(res.json.error?.code, "KR_ACHIEVED_REOPEN_REQUIRED", "PATCH achieved error code");
+      cur = expectOk(engine.getKeyResult(krAch.krId), "achieved KR after denied PATCH");
+      eq(cur.version, 1, "denied PATCH on achieved KR leaves version unchanged");
+      eq(cur.title, originalTitle, "denied PATCH on achieved KR leaves title unchanged");
+      eq(cur.lifecycle, "achieved");
+      let e = engine.updateKeyResultDefinition({ krId: krAch.krId, projectKey: S.proj.key, baseVersion: 1, edits: { acceptance: "被改掉的新验收标准" }, ...ownerHuman });
+      expectErr(e, "KR_ACHIEVED_REOPEN_REQUIRED", "engine update on achieved KR denied");
+      eq(expectOk(engine.getKeyResult(krAch.krId), "achieved KR after denied engine update").version, 1, "denied engine edit leaves version unchanged");
+      eq(expectOk(engine.listKeyResultDeliveries(krAch.krId), "achieved KR deliveries after denied edits").length, 1, "denied edits do not touch accepted deliveries");
+
+      // AI propose revise on achieved KR → rejected at creation (no pending proposal created)
+      let tp = await S.tool("superfish_propose_key_result", validProposalArgs({ krId: krAch.krId, baseVersion: 1, streamId: S.streamA.streamId, title: "对已达成 KR 的修订提案" }));
+      eq(tp.ok, false, "revise proposal against achieved KR rejected");
+      eq(tp.error, "KR_ACHIEVED_REOPEN_REQUIRED", "revise propose error code");
+      eq(expectOk(engine.listKeyResultProposals(S.proj.key, "proposed"), "proposed after achieved reject").some((p) => p.krId === krAch.krId), false, "no pending proposal created for achieved KR");
+      // HTTP propose route returns 409 (mapped conflict)
+      res = await S_http("POST", `${base}/key-result-proposals`, {
+        krId: krAch.krId, baseVersion: 1, title: "HTTP 对已达成 KR 的修订", deliverable: "d", visibleOutcome: "v", acceptance: "a", requiredKinds: ["link"], rationale: "x",
+      }, OWNER_PEER);
+      eq(res.statusCode, 409, `HTTP propose revise on achieved is 409: ${JSON.stringify(res.json).slice(0, 180)}`);
+      eq(res.json.error?.code, "KR_ACHIEVED_REOPEN_REQUIRED");
+
+      // --- F2 (approve path): a revise proposal created while active must be refused after achieved ---
+      const krToAchieve = mkOwner("F2 先提案后达成 KR");
+      const preProposal = await S.tool("superfish_propose_key_result", validProposalArgs({ krId: krToAchieve.krId, baseVersion: 1, streamId: S.streamA.streamId, title: "达成前提交的修订提案", acceptance: "提案新验收" }));
+      eq(preProposal.ok, true, `pre-achieved revise proposal: ${preProposal.error ?? ""}`);
+      const preProposalId = preProposal.proposal.proposalId;
+      const dAch2 = submitOwner(krToAchieve.krId, "https://example.com/f2-achieve-after-proposal");
+      acceptOwner(krToAchieve.krId, dAch2.delivery.deliveryId);
+      eq(expectOk(engine.getKeyResult(krToAchieve.krId), "KR achieved after pending proposal").lifecycle, "achieved");
+      res = await S_http("POST", `${base}/key-result-proposals/${preProposalId}/approve`, { note: "尝试改已达成定义" }, OWNER_PEER);
+      eq(res.statusCode, 409, `approve revise on achieved KR is 409: ${JSON.stringify(res.json).slice(0, 200)}`);
+      eq(res.json.error?.code, "KR_ACHIEVED_REOPEN_REQUIRED", "approve revise on achieved error code");
+      cur = expectOk(engine.getKeyResult(krToAchieve.krId), "KR after refused approve");
+      eq(cur.version, 1, "refused revise approval leaves version unchanged");
+      eq(cur.title, "F2 先提案后达成 KR", "refused revise approval leaves definition unchanged");
+      eq(cur.lifecycle, "achieved");
+      eq(expectOk(engine.getKeyResultProposal(preProposalId), "stale revise after refused approve").status, "proposed", "refused approve leaves proposal pending for after reopen");
+
+      // --- F2 reopen path: reopen → approve succeeds; reopen → PATCH succeeds ---
+      let reopened = expectOk(engine.reopenKeyResult({ krId: krToAchieve.krId, projectKey: S.proj.key, ...ownerHuman }), "reopen achieved KR");
+      eq(reopened.lifecycle, "active", "reopen returns KR to active");
+      eq(reopened.achievedBy, null, "reopen clears achievedBy");
+      eq(reopened.achievedAt, null, "reopen clears achievedAt");
+      eq(expectOk(engine.getKeyResultDelivery(dAch2.delivery.deliveryId), "reopened delivery").lifecycle, "superseded", "reopen supersedes previously accepted delivery");
+      res = await S_http("POST", `${base}/key-result-proposals/${preProposalId}/approve`, { note: "reopen 后修订通过" }, OWNER_PEER);
+      eq(res.statusCode, 200, `reopen then approve revise: ${JSON.stringify(res.json).slice(0, 200)}`);
+      eq(res.json.data.keyResult.version, 2, "revise approval after reopen bumps version 1->2");
+      eq(res.json.data.keyResult.title, "达成前提交的修订提案");
+      eq(res.json.data.keyResult.acceptance, "提案新验收");
+      eq(res.json.data.keyResult.lifecycle, "active", "revise approval after reopen keeps active");
+      reopened = expectOk(engine.reopenKeyResult({ krId: krAch.krId, projectKey: S.proj.key, ...ownerHuman }), "reopen F2 locked KR");
+      eq(reopened.lifecycle, "active");
+      res = await S_http("PATCH", `${base}/key-results/${krAch.krId}`, { baseVersion: 1, title: "reopen 后的直接编辑" }, OWNER_PEER);
+      eq(res.statusCode, 200, `PATCH after reopen: ${JSON.stringify(res.json).slice(0, 200)}`);
+      eq(res.json.data.version, 2, "edit after reopen bumps version");
+      eq(res.json.data.title, "reopen 后的直接编辑");
+      eq(res.json.data.lifecycle, "active");
+
+      // --- F3: direct Owner edit supersedes pending same-KR proposals atomically ---
+      const krEdit = mkOwner("F3 直接编辑 KR");
+      const pEditRaw = await S.tool("superfish_propose_key_result", validProposalArgs({ krId: krEdit.krId, baseVersion: 1, streamId: S.streamA.streamId, title: "F3 待审修订" }));
+      eq(pEditRaw.ok, true, `F3 pending revise created: ${pEditRaw.error ?? ""}`);
+      const pEditId = pEditRaw.proposal.proposalId;
+      eq(expectOk(engine.getKeyResult(krEdit.krId), "F3 KR before edit").openProposalCount, 1, "pending proposal counted before direct edit");
+      res = await S_http("PATCH", `${base}/key-results/${krEdit.krId}`, { baseVersion: 1, title: "F3 Owner 直接编辑" }, OWNER_PEER);
+      eq(res.statusCode, 200, `F3 direct edit: ${JSON.stringify(res.json).slice(0, 200)}`);
+      eq(res.json.data.version, 2);
+      const afterEditProp = expectOk(engine.getKeyResultProposal(pEditId), "F3 proposal after direct edit");
+      eq(afterEditProp.status, "superseded", "direct edit supersedes pending proposal");
+      eq(afterEditProp.title, "F3 待审修订", "superseded proposal keeps its original content");
+      eq(afterEditProp.baseVersion, 1, "superseded proposal keeps its original baseVersion");
+      eq(expectOk(engine.getKeyResult(krEdit.krId), "F3 KR after edit").openProposalCount, 0, "openProposalCount is clean after supersede");
+      const detailF3 = expectOk(engine.getProjectDetail(S.proj.key), "F3 detail");
+      eq(detailF3.krProposals.find((p) => p.proposalId === pEditId)?.status, "superseded", "detail krProposals shows superseded immediately");
+      eq(expectOk(engine.listKeyResultProposals(S.proj.key, "proposed"), "F3 proposed list").some((p) => p.proposalId === pEditId), false, "superseded proposal not in pending list");
+      ok(queryControl("SELECT 1 FROM sf_events WHERE type = 'project.kr_proposal_superseded' AND subject_id = ?", pEditId).length >= 1, "F3 direct edit emitted superseded event");
+      res = await S_http("POST", `${base}/key-result-proposals/${pEditId}/approve`, { note: "尝试批准已 superseded" }, OWNER_PEER);
+      eq(res.statusCode, 409, "approving superseded proposal is 409");
+      eq(res.json.error?.code, "PROPOSAL_NOT_PENDING");
+      eq(expectOk(engine.getKeyResult(krEdit.krId), "F3 KR after failed approve").version, 2, "failed approve does not bump version");
+
+      // --- F3: direct Owner adopt supersedes pending same-KR proposals, never its own adopt proposal ---
+      const krLegacy = mkOwner("F3 待补审旧 KR");
+      {
+        const wdb = new DatabaseSync(join(S.dir, "control.sqlite"));
+        try {
+          wdb.prepare("UPDATE sf_project_key_results SET lifecycle = 'legacy_unreviewed', approved_by = NULL, approved_at = NULL WHERE kr_id = ?").run(krLegacy.krId);
+        } finally {
+          wdb.close();
+        }
+      }
+      eq(expectOk(engine.getKeyResult(krLegacy.krId), "F3 legacy fixture").lifecycle, "legacy_unreviewed");
+      const pAdoptRaw = await S.tool("superfish_propose_key_result", validProposalArgs({ krId: krLegacy.krId, baseVersion: 1, streamId: S.streamA.streamId, title: "F3 旧 KR 补审提案" }));
+      eq(pAdoptRaw.ok, true, `F3 adopt proposal created: ${pAdoptRaw.error ?? ""}`);
+      eq(pAdoptRaw.proposal.kind, "adopt_legacy");
+      const pAdoptId = pAdoptRaw.proposal.proposalId;
+      const adopted = expectOk(engine.adoptLegacyKeyResult({
+        krId: krLegacy.krId, projectKey: S.proj.key,
+        deliverable: "补审交付物", visibleOutcome: "补审可见成果", acceptance: "补审验收标准",
+        requiredKinds: ["link"], note: "F3 直接补审", ...ownerHuman,
+      }), "F3 owner adopts legacy");
+      eq(adopted.keyResult.lifecycle, "active");
+      eq(adopted.keyResult.version, 2);
+      eq(adopted.proposal.kind, "adopt_legacy");
+      eq(adopted.proposal.status, "approved", "adopt proposal itself stays approved");
+      eq(expectOk(engine.getKeyResultProposal(pAdoptId), "F3 old adopt proposal").status, "superseded", "direct adopt supersedes pending old proposal");
+      eq(expectOk(engine.getKeyResult(krLegacy.krId), "F3 adopted KR").openProposalCount, 0, "adopted KR has no stale pending proposals");
+      eq(expectOk(engine.getKeyResult(krLegacy.krId), "F3 adopted KR source proposal").sourceProposalId, adopted.proposal.proposalId, "adopt proposal itself is not superseded");
+      ok(queryControl("SELECT 1 FROM sf_events WHERE type = 'project.kr_proposal_superseded' AND subject_id = ?", pAdoptId).length >= 1, "F3 adopt emitted superseded event for stale peer");
+      res = await S_http("POST", `${base}/key-result-proposals/${pAdoptId}/approve`, { note: "尝试批准已被取代的补审提案" }, OWNER_PEER);
+      eq(res.statusCode, 409, "approving superseded adopt proposal is 409");
+      eq(res.json.error?.code, "PROPOSAL_NOT_PENDING");
+      eq(expectOk(engine.getKeyResult(krLegacy.krId), "F3 adopted KR after failed approve").version, 2);
     });
   } finally {
     try { controlDb?.close(); } catch { /* ignore */ }

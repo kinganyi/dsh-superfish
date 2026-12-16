@@ -9,6 +9,7 @@
 import { nextId, nowIso } from "../domain/ids.ts";
 import {
   DEFAULT_KR_STALE_AFTER_HOURS,
+  KR_ACHIEVED_REOPEN_REQUIRED,
   evaluateKrEvidenceAcceptance,
   krLifecycleAllowsSubmission,
   normalizeDueAt,
@@ -211,6 +212,12 @@ export class M1KrStore {
       if (kr.lifecycle === "retired") {
         throw krErr("KR_STATE_CONFLICT", "已退役的关键成果不可再提议修改（请先由 Owner 重新开启）");
       }
+      if (kr.lifecycle === "achieved") {
+        throw krErr(
+          KR_ACHIEVED_REOPEN_REQUIRED,
+          "已达成 KR 需先重新开启再修改（请先由 Owner 执行 reopenKeyResult 后再提交修订提案）",
+        );
+      }
       krId = kr.krId;
       kind = kr.lifecycle === "legacy_unreviewed" ? "adopt_legacy" : "revise";
       if (params.baseVersion !== undefined) {
@@ -386,6 +393,12 @@ export class M1KrStore {
           if (existingKr.lifecycle === "legacy_unreviewed" || existingKr.lifecycle === "retired") {
             throw krErr("KR_STATE_CONFLICT", `当前生命周期 ${existingKr.lifecycle} 不可通过 revise 提案修改`);
           }
+          if (existingKr.lifecycle === "achieved") {
+            throw krErr(
+              KR_ACHIEVED_REOPEN_REQUIRED,
+              "已达成 KR 需先重新开启再修改（请先由 Owner 执行 reopenKeyResult 后再通过修订提案）",
+            );
+          }
         }
         if (existingKr.version !== Number(row.base_version ?? 0)) {
           throw krErr("KR_VERSION_CONFLICT", `关键成果已被修改（当前 v${existingKr.version}，提案基于 v${String(row.base_version)}）`);
@@ -519,143 +532,168 @@ export class M1KrStore {
   }
 
   updateKrDefinition(params: KrUpdateDefinitionStoreInput): ProjectKeyResultView | null {
-    const kr = this.getKeyResult(params.krId);
-    if (!kr) return null;
-    if (kr.lifecycle === "retired") {
-      throw krErr("KR_STATE_CONFLICT", "已退役的关键成果不可编辑（请先由 Owner 重新开启）");
-    }
-    if (kr.version !== params.expectedVersion) {
-      throw krErr("KR_VERSION_CONFLICT", `关键成果已被修改（当前 v${kr.version}，提交基于 v${params.expectedVersion}）`);
-    }
-    this.assertStreamInProject(params.streamId, kr.projectId);
-    this.assertOwnerBot(params.ownerBotId);
-    const due = normalizeDueAt(params.dueAt);
-    if (!due.ok) throw krErr(due.code, due.message);
-    const now = nowIso();
-    // Definition-only update: lifecycle/status/progress_pct/achieved_* are NEVER touched here.
-    this.db
-      .prepare(
-        `UPDATE sf_project_key_results
-         SET stream_id = ?, title = ?, acceptance = ?, owner_bot_id = ?, version = version + 1,
-             deliverable = ?, visible_outcome = ?, deliverable_spec_json = ?, due_at = ?, updated_by = ?, updated_at = ?
-         WHERE kr_id = ? AND version = ?`,
-      )
-      .run(
-        params.streamId,
-        params.fields.title,
-        params.fields.acceptance,
-        params.ownerBotId,
-        params.fields.deliverable,
-        params.fields.visibleOutcome,
-        serializeDeliverableSpec(params.spec),
-        due.value,
-        params.actorId,
-        now,
-        params.krId,
-        params.expectedVersion,
-      );
-    return this.getKeyResult(params.krId);
+    return inImmediateTx(this.db, () => {
+      const kr = this.getKeyResult(params.krId);
+      if (!kr) return null;
+      if (kr.lifecycle === "retired") {
+        throw krErr("KR_STATE_CONFLICT", "已退役的关键成果不可编辑（请先由 Owner 重新开启）");
+      }
+      if (kr.lifecycle === "achieved") {
+        throw krErr(
+          KR_ACHIEVED_REOPEN_REQUIRED,
+          "已达成 KR 需先重新开启再修改（请先由 Owner 执行 reopenKeyResult）",
+        );
+      }
+      if (kr.version !== params.expectedVersion) {
+        throw krErr("KR_VERSION_CONFLICT", `关键成果已被修改（当前 v${kr.version}，提交基于 v${params.expectedVersion}）`);
+      }
+      this.assertStreamInProject(params.streamId, kr.projectId);
+      this.assertOwnerBot(params.ownerBotId);
+      const due = normalizeDueAt(params.dueAt);
+      if (!due.ok) throw krErr(due.code, due.message);
+      const now = nowIso();
+      // Definition-only update: lifecycle/status/progress_pct/achieved_* are NEVER touched here.
+      this.db
+        .prepare(
+          `UPDATE sf_project_key_results
+           SET stream_id = ?, title = ?, acceptance = ?, owner_bot_id = ?, version = version + 1,
+               deliverable = ?, visible_outcome = ?, deliverable_spec_json = ?, due_at = ?, updated_by = ?, updated_at = ?
+           WHERE kr_id = ? AND version = ?`,
+        )
+        .run(
+          params.streamId,
+          params.fields.title,
+          params.fields.acceptance,
+          params.ownerBotId,
+          params.fields.deliverable,
+          params.fields.visibleOutcome,
+          serializeDeliverableSpec(params.spec),
+          due.value,
+          params.actorId,
+          now,
+          params.krId,
+          params.expectedVersion,
+        );
+      // F3: a direct Owner edit bumps the version, so every pending proposal based on an older
+      // version can never be applied. Supersede them in the same transaction; proposal content
+      // stays intact for audit/history.
+      this.db
+        .prepare(
+          "UPDATE sf_kr_proposals SET status = 'superseded', updated_at = ? WHERE kr_id = ? AND status = 'proposed'",
+        )
+        .run(now, kr.krId);
+      return this.getKeyResult(params.krId);
+    });
   }
 
   /** Owner directly adopts a legacy_unreviewed KR; writes an approved `adopt_legacy` proposal row for audit. */
   adoptLegacyKr(params: KrAdoptLegacyStoreInput): { readonly proposal: KrProposalView; readonly keyResult: ProjectKeyResultView } | null {
-    const kr = this.getKeyResult(params.krId);
-    if (!kr) return null;
-    if (kr.lifecycle !== "legacy_unreviewed") {
-      throw krErr("KR_STATE_CONFLICT", "仅 legacy_unreviewed 的旧关键成果可补审采纳（当前已是正式生命周期）");
-    }
-    const fields = validateKrDefinitionFields({
-      title: params.title !== undefined ? params.title : kr.title,
-      deliverable: params.deliverable,
-      visibleOutcome: params.visibleOutcome,
-      acceptance: params.acceptance,
-    });
-    if (!fields.ok) throw krErr(fields.code, fields.message);
-    const streamId = params.streamId !== undefined ? params.streamId : kr.streamId;
-    const ownerBotId = params.ownerBotId !== undefined ? params.ownerBotId : kr.ownerBotId;
-    const due = normalizeDueAt(params.dueAt !== undefined ? params.dueAt : kr.dueAt);
-    if (!due.ok) throw krErr(due.code, due.message);
-    this.assertStreamInProject(streamId, kr.projectId);
-    this.assertOwnerBot(ownerBotId);
+    return inImmediateTx(this.db, () => {
+      const kr = this.getKeyResult(params.krId);
+      if (!kr) return null;
+      if (kr.lifecycle !== "legacy_unreviewed") {
+        throw krErr("KR_STATE_CONFLICT", "仅 legacy_unreviewed 的旧关键成果可补审采纳（当前已是正式生命周期）");
+      }
+      const fields = validateKrDefinitionFields({
+        title: params.title !== undefined ? params.title : kr.title,
+        deliverable: params.deliverable,
+        visibleOutcome: params.visibleOutcome,
+        acceptance: params.acceptance,
+      });
+      if (!fields.ok) throw krErr(fields.code, fields.message);
+      const streamId = params.streamId !== undefined ? params.streamId : kr.streamId;
+      const ownerBotId = params.ownerBotId !== undefined ? params.ownerBotId : kr.ownerBotId;
+      const due = normalizeDueAt(params.dueAt !== undefined ? params.dueAt : kr.dueAt);
+      if (!due.ok) throw krErr(due.code, due.message);
+      this.assertStreamInProject(streamId, kr.projectId);
+      this.assertOwnerBot(ownerBotId);
 
-    const now = nowIso();
-    const proposalId = nextId("krProposal");
-    const newVersion = kr.version + 1;
-    const snapshot = {
-      krId: kr.krId,
-      version: newVersion,
-      lifecycle: "active",
-      title: fields.value.title,
-      deliverable: fields.value.deliverable,
-      visibleOutcome: fields.value.visibleOutcome,
-      acceptance: fields.value.acceptance,
-      requiredKinds: [...params.spec.requiredKinds],
-      minValidDeliveries: params.spec.minValidDeliveries,
-      streamId,
-      ownerBotId,
-      dueAt: due.value,
-      approvedBy: params.actorId,
-      approvedAt: now,
-    };
-    this.db
-      .prepare(
-        `INSERT INTO sf_kr_proposals
-         (proposal_id, project_id, kr_id, base_version, kind, title, deliverable, visible_outcome, acceptance,
-          deliverable_spec_json, stream_id, owner_bot_id, due_at, rationale, open_questions_json,
-          proposed_by_kind, proposed_by_id, status, applied_kr_id, applied_version, edited_by_owner,
-          adopted_snapshot_json, decided_by, decided_at, decision_note, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'adopt_legacy', ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'human', ?, 'approved', ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        proposalId,
-        kr.projectId,
-        kr.krId,
-        kr.version,
-        fields.value.title,
-        fields.value.deliverable,
-        fields.value.visibleOutcome,
-        fields.value.acceptance,
-        serializeDeliverableSpec(params.spec),
+      const now = nowIso();
+      const proposalId = nextId("krProposal");
+      const newVersion = kr.version + 1;
+      const snapshot = {
+        krId: kr.krId,
+        version: newVersion,
+        lifecycle: "active",
+        title: fields.value.title,
+        deliverable: fields.value.deliverable,
+        visibleOutcome: fields.value.visibleOutcome,
+        acceptance: fields.value.acceptance,
+        requiredKinds: [...params.spec.requiredKinds],
+        minValidDeliveries: params.spec.minValidDeliveries,
         streamId,
         ownerBotId,
-        due.value,
-        params.note.trim(),
-        params.actorId,
-        kr.krId,
-        newVersion,
-        JSON.stringify(snapshot),
-        params.actorId,
-        now,
-        params.note.trim(),
-        now,
-        now,
-      );
-    this.db
-      .prepare(
-        `UPDATE sf_project_key_results
-         SET stream_id = ?, title = ?, acceptance = ?, owner_bot_id = ?, version = ?, lifecycle = 'active',
-             deliverable = ?, visible_outcome = ?, deliverable_spec_json = ?, due_at = ?,
-             approved_by = ?, approved_at = ?, source_proposal_id = ?, updated_by = ?, updated_at = ?
-         WHERE kr_id = ?`,
-      )
-      .run(
-        streamId,
-        fields.value.title,
-        fields.value.acceptance,
-        ownerBotId,
-        newVersion,
-        fields.value.deliverable,
-        fields.value.visibleOutcome,
-        serializeDeliverableSpec(params.spec),
-        due.value,
-        params.actorId,
-        now,
-        proposalId,
-        params.actorId,
-        now,
-        kr.krId,
-      );
-    return { proposal: this.getKrProposal(proposalId)!, keyResult: this.getKeyResult(kr.krId)! };
+        dueAt: due.value,
+        approvedBy: params.actorId,
+        approvedAt: now,
+      };
+      this.db
+        .prepare(
+          `INSERT INTO sf_kr_proposals
+           (proposal_id, project_id, kr_id, base_version, kind, title, deliverable, visible_outcome, acceptance,
+            deliverable_spec_json, stream_id, owner_bot_id, due_at, rationale, open_questions_json,
+            proposed_by_kind, proposed_by_id, status, applied_kr_id, applied_version, edited_by_owner,
+            adopted_snapshot_json, decided_by, decided_at, decision_note, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'adopt_legacy', ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 'human', ?, 'approved', ?, ?, 1, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          proposalId,
+          kr.projectId,
+          kr.krId,
+          kr.version,
+          fields.value.title,
+          fields.value.deliverable,
+          fields.value.visibleOutcome,
+          fields.value.acceptance,
+          serializeDeliverableSpec(params.spec),
+          streamId,
+          ownerBotId,
+          due.value,
+          params.note.trim(),
+          params.actorId,
+          kr.krId,
+          newVersion,
+          JSON.stringify(snapshot),
+          params.actorId,
+          now,
+          params.note.trim(),
+          now,
+          now,
+        );
+      this.db
+        .prepare(
+          `UPDATE sf_project_key_results
+           SET stream_id = ?, title = ?, acceptance = ?, owner_bot_id = ?, version = ?, lifecycle = 'active',
+               deliverable = ?, visible_outcome = ?, deliverable_spec_json = ?, due_at = ?,
+               approved_by = ?, approved_at = ?, source_proposal_id = ?, updated_by = ?, updated_at = ?
+           WHERE kr_id = ?`,
+        )
+        .run(
+          streamId,
+          fields.value.title,
+          fields.value.acceptance,
+          ownerBotId,
+          newVersion,
+          fields.value.deliverable,
+          fields.value.visibleOutcome,
+          serializeDeliverableSpec(params.spec),
+          due.value,
+          params.actorId,
+          now,
+          proposalId,
+          params.actorId,
+          now,
+          kr.krId,
+        );
+      // F3: direct adoption bumps the KR version; pending proposals on the old base (never the
+      // approved adopt_legacy row written above) are superseded in the same transaction.
+      this.db
+        .prepare(
+          "UPDATE sf_kr_proposals SET status = 'superseded', updated_at = ? WHERE kr_id = ? AND status = 'proposed' AND proposal_id <> ?",
+        )
+        .run(now, kr.krId, proposalId);
+      return { proposal: this.getKrProposal(proposalId)!, keyResult: this.getKeyResult(kr.krId)! };
+    });
   }
 
   getKrDelivery(deliveryId: string): KrDeliveryView | null {

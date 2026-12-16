@@ -67,6 +67,12 @@ export const MAX_KR_LINK_LENGTH = 2048;
 export const MAX_KR_ARTIFACT_PATH_LENGTH = 4096;
 export const DEFAULT_KR_ARTIFACT_MAX_BYTES = 100 * 1024 * 1024;
 export const DEFAULT_KR_STALE_AFTER_HOURS = 72;
+/**
+ * Error code for definition edits / revise proposals against an `achieved` key result.
+ * An achieved KR is frozen: the Owner must `reopenKeyResult` it first (which supersedes the
+ * accepted deliveries and clears achieved_*), then edit / re-propose / re-accept.
+ */
+export const KR_ACHIEVED_REOPEN_REQUIRED = "KR_ACHIEVED_REOPEN_REQUIRED";
 
 export interface KrProposalView {
   readonly proposalId: string;

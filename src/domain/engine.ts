@@ -119,6 +119,7 @@ import {
   type NormalizedProjectRoleProvision,
 } from "./role-provisioning.ts";
 import {
+  KR_ACHIEVED_REOPEN_REQUIRED,
   canSubmitKrDelivery,
   krLifecycleAllowsSubmission,
   normalizeDueAt,
@@ -1646,7 +1647,8 @@ export class SuperfishEngine {
       override: params.attribution,
     });
     const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
+    // Fail-closed by default: only an explicit transport-verified `true` passes the human gate.
+    const humanVerified = params.humanApprovalVerified === true;
     if (
       attr.actorKind !== "human"
       || humanVerified !== true
@@ -2184,6 +2186,12 @@ export class SuperfishEngine {
       if (current.lifecycle === "retired") {
         return errResult("KR_STATE_CONFLICT", "已退役的关键成果不可编辑（请先由 Owner 重新开启）");
       }
+      if (current.lifecycle === "achieved") {
+        return errResult(
+          KR_ACHIEVED_REOPEN_REQUIRED,
+          "已达成 KR 需先重新开启再修改（请先由 Owner 执行 reopenKeyResult 后再编辑）",
+        );
+      }
       if (current.version !== params.baseVersion) {
         return errResult(
           "KR_VERSION_CONFLICT",
@@ -2214,6 +2222,11 @@ export class SuperfishEngine {
       if (!due.ok) return errResult(due.code, due.message);
       const changedKeys = Object.keys(edits);
       const saved = this.storage.runControlTx(() => {
+        // F3: pending peers are superseded atomically by the store when the version bumps;
+        // capture them first so each one also gets a `project.kr_proposal_superseded` event.
+        const pendingPeers = this.storage
+          .listKrProposals(current.projectId, "proposed")
+          .filter((p) => p.krId === current.krId);
         const kr = this.storage.updateKrDefinition({
           krId: current.krId,
           expectedVersion: params.baseVersion,
@@ -2246,6 +2259,26 @@ export class SuperfishEngine {
           ],
           traceId,
         });
+        for (const peer of pendingPeers) {
+          this.storage.appendEvent({
+            type: "project.kr_proposal_superseded",
+            actor: { kind: attr.actorKind, id: attr.actorId },
+            subject: { kind: "kr_proposal", id: peer.proposalId },
+            payload: {
+              projectId: kr.projectId,
+              krId: kr.krId,
+              supersededBy: null,
+              reason: "owner_direct_edit",
+              version: kr.version,
+            },
+            refs: [
+              { kind: "project", id: kr.projectId },
+              { kind: "kr_proposal", id: peer.proposalId },
+              { kind: "key_result", id: kr.krId },
+            ],
+            traceId,
+          });
+        }
         this.recordKrAudit(
           attr,
           "project.kr.update",
@@ -2319,6 +2352,11 @@ export class SuperfishEngine {
         return errResult("KR_STATE_CONFLICT", "仅 legacy_unreviewed 的旧关键成果可补审采纳（当前已是正式生命周期）");
       }
       const res = this.storage.runControlTx(() => {
+        // F3: pending peers (old baseVersion) are superseded atomically by the store on adoption;
+        // capture them first so each one also gets a `project.kr_proposal_superseded` event.
+        const pendingPeers = this.storage
+          .listKrProposals(current.projectId, "proposed")
+          .filter((p) => p.krId === current.krId);
         const adopted = this.storage.adoptLegacyKr({
           krId: params.krId,
           title: params.title,
@@ -2367,6 +2405,27 @@ export class SuperfishEngine {
           ],
           traceId,
         });
+        for (const peer of pendingPeers) {
+          this.storage.appendEvent({
+            type: "project.kr_proposal_superseded",
+            actor: { kind: attr.actorKind, id: attr.actorId },
+            subject: { kind: "kr_proposal", id: peer.proposalId },
+            payload: {
+              projectId: kr.projectId,
+              krId: kr.krId,
+              supersededBy: adopted.proposal.proposalId,
+              reason: "owner_adopt_legacy",
+              version: kr.version,
+            },
+            refs: [
+              { kind: "project", id: kr.projectId },
+              { kind: "kr_proposal", id: peer.proposalId },
+              { kind: "kr_proposal", id: adopted.proposal.proposalId },
+              { kind: "key_result", id: kr.krId },
+            ],
+            traceId,
+          });
+        }
         this.recordKrAudit(
           attr,
           "project.kr.adopt_legacy",
@@ -2421,7 +2480,8 @@ export class SuperfishEngine {
     if (!this.krKeyResultProjectMatches(params.projectKey, kr.projectId)) {
       return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
     }
-    const ownerVerified = params.humanApprovalVerified ?? true;
+    // Fail-closed: the Owner branch requires the transport to explicitly verify the human caller.
+    const ownerVerified = params.humanApprovalVerified === true;
     const ownerAuthorized =
       attr.actorKind === "human"
       && ownerVerified === true
@@ -2880,7 +2940,7 @@ export class SuperfishEngine {
     if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
     const isVerifiedOwner =
       attr.actorKind === "human"
-      && (params.humanApprovalVerified ?? true) === true
+      && params.humanApprovalVerified === true
       && !attr.recordedBy.startsWith("tool:")
       && !NON_HUMAN_ACTOR_ID_RE.test(attr.actorId);
     try {
@@ -3215,7 +3275,8 @@ export class SuperfishEngine {
       override: params.attribution,
     });
     const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
+    // Fail-closed by default: only an explicit transport-verified `true` passes the owner gate.
+    const humanVerified = params.humanApprovalVerified === true;
     if (
       attr.actorKind !== "human"
       || humanVerified !== true
@@ -3242,24 +3303,40 @@ export class SuperfishEngine {
     return { ok: true, attr };
   }
 
+  private patrolGoalRefFromKr(kr: ProjectKeyResultView): PatrolGoalRef {
+    return {
+      kind: "key_result",
+      id: kr.krId,
+      refType: "kr",
+      title: kr.title,
+      status: kr.status,
+      lifecycle: kr.lifecycle,
+      proposalId: kr.sourceProposalId,
+      krId: kr.krId,
+    };
+  }
+
+  /**
+   * Project `goalRef` LIVE from storage on every read (never a creation-time snapshot).
+   * - A stored KR id → current KR title/status/lifecycle.
+   * - A stored proposal id that was approved and produced a KR → the LIVE KR (active / achieved /
+   *   retired …), with the originating proposalId retained for traceability.
+   * - A pending / rejected / superseded / withdrawn proposal → its current proposal status.
+   * - A deleted / missing target → explicit `missing` marker instead of a misleading active state.
+   */
   private patrolGoalRefView(followup: PatrolFollowupView): PatrolGoalRef | null {
     if (followup.goalRefKind !== "key_result" || !followup.goalRefId) return null;
     const refId = followup.goalRefId;
     const kr = this.storage.getKeyResult(refId);
-    if (kr) {
-      return {
-        kind: "key_result",
-        id: refId,
-        refType: "kr",
-        title: kr.title,
-        status: null,
-        lifecycle: kr.lifecycle,
-        proposalId: kr.sourceProposalId,
-        krId: kr.krId,
-      };
-    }
+    if (kr) return this.patrolGoalRefFromKr(kr);
     const prop = this.storage.getKrProposal(refId);
     if (prop) {
+      if (prop.status === "approved" && prop.appliedKrId) {
+        const appliedKr = this.storage.getKeyResult(prop.appliedKrId);
+        if (appliedKr) {
+          return { ...this.patrolGoalRefFromKr(appliedKr), proposalId: prop.proposalId };
+        }
+      }
       return {
         kind: "key_result",
         id: refId,
@@ -3274,10 +3351,10 @@ export class SuperfishEngine {
     return {
       kind: "key_result",
       id: refId,
-      refType: "kr_proposal",
+      refType: refId.startsWith("krProposal") ? "kr_proposal" : "kr",
       title: null,
-      status: null,
-      lifecycle: null,
+      status: "missing",
+      lifecycle: "missing",
       proposalId: null,
       krId: null,
     };
@@ -3323,6 +3400,19 @@ export class SuperfishEngine {
     return `未送达（${status}）`;
   }
 
+  /** A delivery counts as successful only with a positive receipt (queued / delivered / partial). */
+  private patrolMessageHasPositiveReceipt(msg: RoomMessageView): boolean {
+    const status = msg.deliveryStatus;
+    if (status === "queued" || status === "delivered" || status === "partial") return true;
+    const detail = (msg.deliveryDetail ?? {}) as Record<string, unknown>;
+    const rawTargets = Array.isArray(detail.targets) ? detail.targets : [];
+    return rawTargets.some((raw) => {
+      if (!raw || typeof raw !== "object") return false;
+      const st = String((raw as Record<string, unknown>).status ?? "");
+      return st === "queued" || st === "delivered";
+    });
+  }
+
   /** Reconcile the persisted follow-up delivery fields with the linked room message's current receipt. */
   private syncPatrolFollowupDelivery(followup: PatrolFollowupView): PatrolFollowupView {
     const responseTracked = followup.status === "explained" && followup.responseMessageId !== null;
@@ -3336,17 +3426,7 @@ export class SuperfishEngine {
     }
     if (!msg) return followup;
     const status = msg.deliveryStatus;
-    const detail = (msg.deliveryDetail ?? {}) as Record<string, unknown>;
-    const rawTargets = Array.isArray(detail.targets) ? detail.targets : [];
-    const anyPositive =
-      status === "queued"
-      || status === "delivered"
-      || status === "partial"
-      || rawTargets.some((raw) => {
-        if (!raw || typeof raw !== "object") return false;
-        const st = String((raw as Record<string, unknown>).status ?? "");
-        return st === "queued" || st === "delivered";
-      });
+    const anyPositive = this.patrolMessageHasPositiveReceipt(msg);
     const lastError = this.patrolMessageDeliveryError(msg);
     let nextStatus = followup.status;
     if (followup.status === "pending" || followup.status === "urged") nextStatus = anyPositive ? "urged" : "pending";
@@ -3693,8 +3773,9 @@ export class SuperfishEngine {
         | { readonly ok: true; readonly followup: PatrolFollowupView; readonly message: RoomMessageView; readonly roomId: string; readonly reminder: PatrolReminder }
         | { readonly ok: false; readonly code: string; readonly message: string };
       const out = this.storage.runControlTx<UrgeOut>(() => {
-        const row = this.storage.getPatrolFollowup(followupId);
-        if (!row) return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: `未找到巡检催办项：${followupId}` };
+        const found = this.storage.getPatrolFollowup(followupId);
+        if (!found) return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: `未找到巡检催办项：${followupId}` };
+        let row = found;
         const detailForProject = params.projectKey ? this.storage.getProjectDetail(params.projectKey) : null;
         if (params.projectKey && (!detailForProject || detailForProject.project.projectId !== row.projectId)) {
           return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: `未找到巡检催办项：${followupId}` };
@@ -3703,16 +3784,41 @@ export class SuperfishEngine {
           this.recordKrAudit(attr, "patrol.followup.urge", "patrol_followup", followupId, "deny", "FOLLOWUP_CLOSED: 已关闭催办项不可再次催办", nextId("trace"));
           return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已关闭，不可再次催办（如需继续请重新创建）" };
         }
-        const remaining = cooldownRemainingMs(row.lastUrgedAt, nowMs, PATROL_URGE_COOLDOWN_MS);
-        if (remaining > 0) {
-          const minutes = Math.max(1, Math.ceil(remaining / 60000));
-          this.recordKrAudit(attr, "patrol.followup.urge", "patrol_followup", followupId, "deny", `URGE_COOLDOWN: remaining=${minutes}min`, nextId("trace"));
-          return { ok: false, code: "URGE_COOLDOWN", message: `催办冷却中：30 分钟内不可重复催办，请约 ${minutes} 分钟后再试` };
+        // Reconcile with the linked room message before deciding whether this urge is a retry of a
+        // failed delivery or a normal follow-up urge.
+        if (row.status === "pending" || row.status === "urged") {
+          row = this.syncPatrolFollowupDelivery(row);
         }
-        const recent = countUrgesInWindow(row.urges.map((u) => u.createdAt), nowMs, PATROL_URGE_WINDOW_MS);
-        if (recent >= PATROL_URGE_MAX_PER_WINDOW) {
-          this.recordKrAudit(attr, "patrol.followup.urge", "patrol_followup", followupId, "deny", `URGE_LIMIT: count24h=${recent}`, nextId("trace"));
-          return { ok: false, code: "URGE_LIMIT", message: `24 小时内最多催办 ${PATROL_URGE_MAX_PER_WINDOW} 次（含首次），请稍后再试` };
+        // P2-1: while still pending with an unsuccessful last delivery (skipped / failed / recorded /
+        // pending), Owner's retry must be immediate — neither the 30-min cooldown nor the 24h quota
+        // consumed by failed attempts may block it. Once a delivery succeeds (status→urged) the
+        // normal cooldown / 24h≤3 limits apply again.
+        const lastDeliverySucceeded =
+          row.lastDeliveryStatus === "queued"
+          || row.lastDeliveryStatus === "delivered"
+          || row.lastDeliveryStatus === "partial";
+        const retryAfterFailedDelivery = row.status === "pending" && !lastDeliverySucceeded;
+        if (!retryAfterFailedDelivery) {
+          const remaining = cooldownRemainingMs(row.lastUrgedAt, nowMs, PATROL_URGE_COOLDOWN_MS);
+          if (remaining > 0) {
+            const minutes = Math.max(1, Math.ceil(remaining / 60000));
+            this.recordKrAudit(attr, "patrol.followup.urge", "patrol_followup", followupId, "deny", `URGE_COOLDOWN: remaining=${minutes}min`, nextId("trace"));
+            return { ok: false, code: "URGE_COOLDOWN", message: `催办冷却中：30 分钟内不可重复催办，请约 ${minutes} 分钟后再试` };
+          }
+          // P2-1: only urges whose message actually got a positive receipt count toward the 24h
+          // cap. Failed delivery attempts never consume quota (failed retries are not counted).
+          const billableUrgeTimes = row.urges
+            .filter((u) => {
+              if (!u.messageId) return true;
+              const m = this.storage.getRoomMessage(u.messageId);
+              return m !== null && this.patrolMessageHasPositiveReceipt(m);
+            })
+            .map((u) => u.createdAt);
+          const recent = countUrgesInWindow(billableUrgeTimes, nowMs, PATROL_URGE_WINDOW_MS);
+          if (recent >= PATROL_URGE_MAX_PER_WINDOW) {
+            this.recordKrAudit(attr, "patrol.followup.urge", "patrol_followup", followupId, "deny", `URGE_LIMIT: count24h=${recent}`, nextId("trace"));
+            return { ok: false, code: "URGE_LIMIT", message: `24 小时内最多催办 ${PATROL_URGE_MAX_PER_WINDOW} 次（含首次），请稍后再试` };
+          }
         }
         const assignee = this.patrolAssigneeFromFollowup(row);
         const detail = detailForProject ?? this.storage.getProjectDetail(row.projectId);
@@ -3789,6 +3895,7 @@ export class SuperfishEngine {
             threadId,
             assigneeRole: assignee.role,
             assigneeBotId: assignee.botId,
+            retryAfterFailedDelivery,
           },
           refs: [
             { kind: "project", id: row.projectId },
@@ -3804,7 +3911,7 @@ export class SuperfishEngine {
           "patrol_followup",
           followupId,
           "allow",
-          `urgeNo=${newCount} assignee=${assignee.role}:${assignee.botId} message=${msg.messageId}`,
+          `${retryAfterFailedDelivery ? "retry_after_failed_delivery " : ""}urgeNo=${newCount} assignee=${assignee.role}:${assignee.botId} message=${msg.messageId}`,
           traceId,
           evt.eventId,
         );
@@ -4302,6 +4409,14 @@ export class SuperfishEngine {
         const kr = this.storage.getKeyResult(refId);
         const prop = this.storage.getKrProposal(refId);
         const activeLifecycles: readonly string[] = ["active", "pending_acceptance", "achieved", "rework"];
+        const followupCreatedAt = row.createdAt;
+        // F4: only a KR proposal submitted AFTER this follow-up (status proposed), or one
+        // approved after it (decided_at = approved_at), is evidence of a newly formed goal.
+        // `updatedAt` on a pre-existing KR (refreshed by delivery submit / Owner edit) or on an
+        // old proposal is NOT evidence and never qualifies.
+        const proposalIsFreshAfterFollowup = (p: KrProposalView): boolean =>
+          (p.status === "proposed" && p.createdAt >= followupCreatedAt)
+          || (p.status === "approved" && p.decidedAt !== null && p.decidedAt >= followupCreatedAt);
         let storedId: string | null = null;
         let refKindForEvent: "key_result" | "kr_proposal" = "key_result";
         if (kr) {
@@ -4311,16 +4426,18 @@ export class SuperfishEngine {
             (p.krId === kr.krId || p.appliedKrId === kr.krId)
             && p.streamId === row.streamId
             && p.proposedById === actorId
-            && (p.status === "proposed" || p.status === "approved")
-            && p.updatedAt >= row.createdAt
+            && proposalIsFreshAfterFollowup(p)
           );
           if (freshProposal) {
             storedId = freshProposal.appliedKrId ?? freshProposal.proposalId;
             refKindForEvent = freshProposal.appliedKrId ? "key_result" : "kr_proposal";
           } else if (!activeLifecycles.includes(kr.lifecycle)) {
             return deny("GOAL_REF_NOT_ACTIVE", `引用的关键成果状态为 ${kr.lifecycle}，不属于可计入目标的已认可/待审认可状态`);
-          } else if (kr.updatedAt < row.createdAt) {
-            return deny("GOAL_REF_TOO_OLD", "引用的关键成果早于本次催办创建，不能作为新形成目标的依据；请先提交新的本线 KR 提案");
+          } else if (kr.createdAt < followupCreatedAt) {
+            return deny(
+              "GOAL_REF_TOO_OLD",
+              "引用的关键成果早于本次催办创建，且没有催办后新提交/认可的本线 KR 提案；仅交付提交或编辑刷新 updatedAt 不算新形成目标",
+            );
           } else {
             storedId = kr.krId;
             refKindForEvent = "key_result";
@@ -4334,8 +4451,8 @@ export class SuperfishEngine {
           if (prop.proposedById !== actorId) {
             return deny("GOAL_REF_FORBIDDEN", "引用的 KR 提案不是由当前负责人提交，不能作为你的目标回应");
           }
-          if (prop.updatedAt < row.createdAt && prop.createdAt < row.createdAt) {
-            return deny("GOAL_REF_TOO_OLD", "引用的 KR 提案早于本次催办创建，请先提交/更新本线 KR 提案");
+          if (!proposalIsFreshAfterFollowup(prop)) {
+            return deny("GOAL_REF_TOO_OLD", "引用的 KR 提案早于本次催办创建且未在催办后获批，请先提交新的本线 KR 提案");
           }
           storedId = prop.appliedKrId ?? prop.proposalId;
           refKindForEvent = prop.appliedKrId ? "key_result" : "kr_proposal";

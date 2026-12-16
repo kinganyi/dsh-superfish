@@ -438,6 +438,7 @@ export async function respondDomain<T>(
       "KR_VERSION_CONFLICT",
       "PROPOSAL_NOT_PENDING",
       "KR_STATE_CONFLICT",
+      "KR_ACHIEVED_REOPEN_REQUIRED",
       "KR_DELIVERY_NOT_PENDING",
       "DELIVERY_NOT_PENDING",
       "DELIVERY_INVALID",
