@@ -686,6 +686,7 @@ export class SqliteStorage implements StoragePort {
   addProjectRoot(params: Parameters<M1ProjectsStore["addProjectRoot"]>[0]) { return this.m1.addProjectRoot(params); }
   removeProjectRoot(projectKey: string, rootId: string) { return this.m1.removeProjectRoot(projectKey, rootId); }
   createStream(params: Parameters<M1ProjectsStore["createStream"]>[0]) { return this.m1.createStream(params); }
+  deleteStream(projectKey: string, streamId: string): boolean { return this.m1.deleteStream(projectKey, streamId); }
   updateStreamLeader(projectKey: string, streamId: string, leaderBotId: string | null, leaderSessionUid?: string | null) {
     return this.m1.updateStreamLeader(projectKey, streamId, leaderBotId, leaderSessionUid);
   }
@@ -809,6 +810,7 @@ export class SqliteStorage implements StoragePort {
   getBotDetail(botId: string) { return this.m2.getBotDetail(botId); }
   createBot(input: Parameters<M2BotsFunctionsStore["createBot"]>[0], actorId: string) { return this.m2.createBot(input, actorId); }
   updateBotVersion(botId: string, input: Parameters<M2BotsFunctionsStore["updateBotVersion"]>[1], actorId: string) { return this.m2.updateBotVersion(botId, input, actorId); }
+  renameBot(botId: string, name: string) { return this.m2.renameBot(botId, name); }
   freezeBotAvoid(botId: string, actorId: string) { return this.m2.freezeBotAvoid(botId, actorId); }
   setFlagshipBot(botId: string) { return this.m2.setFlagshipBot(botId); }
   acquireBotWriter(botId: string, sessionUid: string, ttlMs?: number) { return this.m2.acquireBotWriter(botId, sessionUid, ttlMs); }

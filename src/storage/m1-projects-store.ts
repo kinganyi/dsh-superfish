@@ -623,7 +623,10 @@ export class M1ProjectsStore {
     const normRoot = input.rootPath ? normalizePathString(input.rootPath) : null;
     const defaultBotId = input.defaultBotId && input.defaultBotId.trim().length > 0 ? input.defaultBotId.trim() : null;
     if (defaultBotId) {
-      this.assertBotExists(defaultBotId);
+      // v3.1: creating a project with a default PM MUST go through unified provisioning
+      // (Bot + session title + role, native session commit/compensation). The storage layer
+      // refuses to mint an unsessioned active PM membership on its own.
+      throw new Error("PROVISION_REQUIRED: 新建项目并任命默认项目经理必须经统一 provisioning 绑定原生会话");
     }
 
     inImmediateTx(this.db, () => {
@@ -658,15 +661,6 @@ export class M1ProjectsStore {
              VALUES (?, ?, NULL, ?, '主工作目录', 'owner', ?)`,
           )
           .run(nextId("projectRoot"), projectId, normRoot, now);
-      }
-      if (defaultBotId) {
-        this.db
-          .prepare(
-            `INSERT INTO sf_project_memberships
-             (membership_id, project_id, stream_id, bot_id, role, session_uid, preset_id, title, status, assigned_by, created_at, updated_at)
-             VALUES (?, ?, NULL, ?, 'pm', NULL, ?, '项目经理', 'active', 'owner', ?, ?)`,
-          )
-          .run(nextId("projectMembership"), projectId, defaultBotId, defaultPresetForProjectRole("pm"), now, now);
       }
       this.ensureSteeringRoom(projectId, "system");
     });
@@ -921,6 +915,11 @@ export class M1ProjectsStore {
     const streamId = nextId("stream");
     const key = deriveProjectKey(params.name, streamId.slice(-4));
     const now = nowIso();
+    if (params.leaderBotId && params.leaderBotId.trim().length > 0) {
+      // v3.1: a stream leader is only ever created by the unified provisioning orchestrator
+      // (which spawns/binds the native session and compensates the stream on failure).
+      throw new Error("PROVISION_REQUIRED: 建线并任命负责人必须经统一 provisioning 绑定原生会话");
+    }
     inImmediateTx(this.db, () => {
       this.db
         .prepare(
@@ -928,27 +927,6 @@ export class M1ProjectsStore {
            VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`,
         )
         .run(streamId, projectId, key, params.name.trim(), (params.description ?? "").trim(), params.leaderBotId ?? null, now);
-      if (params.leaderBotId && params.leaderBotId.trim().length > 0) {
-        const leaderId = params.leaderBotId.trim();
-        this.assertBotExists(leaderId);
-        this.db
-          .prepare(
-            `INSERT INTO sf_project_memberships
-             (membership_id, project_id, stream_id, bot_id, role, session_uid, preset_id, title, status, assigned_by, created_at, updated_at)
-             VALUES (?, ?, ?, ?, 'leader', NULL, ?, ?, 'active', ?, ?, ?)`,
-          )
-          .run(
-            nextId("projectMembership"),
-            projectId,
-            streamId,
-            leaderId,
-            defaultPresetForProjectRole("leader"),
-            `${params.name.trim()} 负责人`,
-            params.actorId,
-            now,
-            now,
-          );
-      }
       if (typeof params.weight === "number" && params.weight >= 0) {
         this.db
           .prepare(
@@ -1057,7 +1035,8 @@ export class M1ProjectsStore {
       if (patch.defaultBotId !== undefined) {
         const trimmed = patch.defaultBotId === null ? null : patch.defaultBotId.trim() || null;
         if (trimmed !== null) {
-          this.assertBotExists(trimmed);
+          // v3.1: switching PM must go through unified provisioning (three factors + session).
+          throw new Error("PROVISION_REQUIRED: 变更项目经理必须经统一 provisioning 绑定原生会话");
         }
         nextBot = trimmed;
       }
@@ -1069,7 +1048,7 @@ export class M1ProjectsStore {
         .prepare("UPDATE sf_projects SET default_bot_id = ?, leader_question_intercept = ?, updated_at = ? WHERE project_id = ?")
         .run(nextBot, nextIntercept, now, pid);
 
-      // Dual-write sync to `sf_project_memberships` when defaultBotId changes
+      // Dual-write sync to `sf_project_memberships` when defaultBotId is cleared
       if (patch.defaultBotId !== undefined) {
         if (nextBot === null) {
           this.db
@@ -1077,24 +1056,6 @@ export class M1ProjectsStore {
               "UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE project_id = ? AND role = 'pm' AND status = 'active'",
             )
             .run(now, pid);
-        } else {
-          const activePm = this.db
-            .prepare("SELECT membership_id, bot_id FROM sf_project_memberships WHERE project_id = ? AND role = 'pm' AND status = 'active' LIMIT 1")
-            .get(pid);
-          if (!activePm || String(activePm.bot_id) !== nextBot) {
-            this.db
-              .prepare(
-                "UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE project_id = ? AND role = 'pm' AND status = 'active'",
-              )
-              .run(now, pid);
-            this.db
-              .prepare(
-                `INSERT INTO sf_project_memberships
-                 (membership_id, project_id, stream_id, bot_id, role, session_uid, preset_id, title, status, assigned_by, created_at, updated_at)
-                 VALUES (?, ?, NULL, ?, 'pm', NULL, ?, '项目经理', 'active', 'owner', ?, ?)`,
-              )
-              .run(nextId("projectMembership"), pid, nextBot, defaultPresetForProjectRole("pm"), now, now);
-          }
         }
       }
       return pid;
@@ -1595,6 +1556,18 @@ export class M1ProjectsStore {
       }
       const normalizedStreamId = streamId && streamId.trim().length > 0 ? streamId.trim() : null;
       if (normalizedStreamId) {
+        // v3.1 — a session bound to an active PM membership is project-level (`stream_id = NULL`)
+        // and may never be assigned to a workstream. Ordinary/unbound sessions keep the old behavior.
+        const pmBound = this.db
+          .prepare(
+            "SELECT membership_id FROM sf_project_memberships WHERE session_uid = ? AND role = 'pm' AND status = 'active' LIMIT 1",
+          )
+          .get(sessionUid);
+        if (pmBound) {
+          throw new Error("PM_SESSION_STREAM_FORBIDDEN: 项目经理（PM）绑定的会话属于项目级，不挂工作线，不能设置 streamId");
+        }
+      }
+      if (normalizedStreamId) {
         const st = this.db
           .prepare("SELECT stream_id FROM sf_streams WHERE stream_id = ? AND project_id = ?")
           .get(normalizedStreamId, projectId);
@@ -1612,6 +1585,22 @@ export class M1ProjectsStore {
       return true;
     });
     return ok ? this.getSessionByUid(sessionUid) : null;
+  }
+
+  /** v3.1 compensation helper: hard-deletes a just-created stream when leader provisioning fails. */
+  deleteStream(projectKey: string, streamId: string): boolean {
+    return inImmediateTx(this.db, () => {
+      const proj = this.db.prepare("SELECT project_id FROM sf_projects WHERE key = ? OR project_id = ?").get(projectKey, projectKey);
+      if (!proj) return false;
+      const pid = String(proj.project_id);
+      const row = this.db.prepare("SELECT stream_id FROM sf_streams WHERE stream_id = ? AND project_id = ?").get(streamId, pid);
+      if (!row) return false;
+      this.db.prepare("UPDATE sf_sessions SET stream_id = NULL, last_seen_at = ? WHERE stream_id = ?").run(nowIso(), streamId);
+      this.db.prepare("UPDATE sf_project_roots SET stream_id = NULL WHERE stream_id = ?").run(streamId);
+      this.db.prepare("DELETE FROM sf_stream_progress_weights WHERE stream_id = ?").run(streamId);
+      this.db.prepare("DELETE FROM sf_streams WHERE stream_id = ? AND project_id = ?").run(streamId, pid);
+      return true;
+    });
   }
 
   unclaimSessionFromProject(sessionUid: string): SessionView | null {

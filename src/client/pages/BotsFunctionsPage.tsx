@@ -528,6 +528,38 @@ export function BotsFunctionsPage(props: {
     await loadAll();
   };
 
+  // Owner-only BOT rename: PATCH /bots/:botId {name}. The host renames the record globally and
+  // auto-syncs active session titles containing the old name; partial failures come back per item.
+  const handleRenameBot = async (nextName: string): Promise<void> => {
+    if (!selectedBot) return;
+    const clean = nextName.trim();
+    if (!clean || clean === selectedBot.name) return;
+    setError(null);
+    const res = await fetchSuperfish<
+      BotDetailDto & {
+        readonly sessionsRenamed?: ReadonlyArray<{ readonly title: string; readonly hostRenamed?: boolean }>;
+        readonly sessionsFailed?: ReadonlyArray<{ readonly title: string; readonly message?: string }>;
+      }
+    >(`/bots/${encodeURIComponent(selectedBot.botId)}`, jsonRequestInit({ name: clean }, "PATCH"));
+    if (!res.ok) {
+      setError({ code: res.code, message: `重命名 BOT 失败：${res.message}` });
+      return;
+    }
+    const renamedCount = res.data.sessionsRenamed?.length ?? 0;
+    const failedCount = res.data.sessionsFailed?.length ?? 0;
+    const hostUnconfirmed = (res.data.sessionsRenamed ?? []).filter((r) => r.hostRenamed === false).length;
+    const parts = ["已更新 BOT 名称（全局生效：花名册、@提及与后续引用均按新名）"];
+    if (renamedCount > 0 || failedCount > 0) {
+      parts.push(
+        `活跃会话标题联动：${renamedCount} 个成功${hostUnconfirmed > 0 ? `（其中 ${hostUnconfirmed} 个宿主改名未确认）` : ""}，${failedCount} 个失败`,
+      );
+    }
+    setNotice(parts.join("；"));
+    await loadAll();
+    if (selectedBot.botId) await loadBotExtras(selectedBot.botId);
+    onOverviewChanged?.();
+  };
+
   const handleFreezeAvoid = async (): Promise<void> => {
     if (!selectedBot) return;
     setFreezing(true);
@@ -921,6 +953,7 @@ export function BotsFunctionsPage(props: {
             <>
               <Profile key={selectedBotId} bot={selectedBot} writerLabel={writerLeaseLabel}
                 onEditAvatar={() => openDialog("avatar")}
+                onRename={handleRenameBot}
                 onSetFlagship={handleSetFlagship} onOpenWriter={openWriterModal}/>
               <CrewTabs<EntityView> label="角色档案" value={entityView} onPick={setEntityView}
                 items={[

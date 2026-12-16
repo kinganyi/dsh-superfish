@@ -33,6 +33,23 @@ import {
   validateRoomMessageAttachments,
 } from "./room-attachment-validation.ts";
 import { SAFE_ID_RE } from "./route-helpers.ts";
+import { normalizeSessionTitle } from "../domain/role-provisioning.ts";
+
+function provisionErrorStatus(code: string): number {
+  if (code === "SESSION_CONTROLLER_UNAVAILABLE" || code === "DISPATCHER_UNAVAILABLE") return 503;
+  if (code === "SESSION_ALREADY_BOUND" || code === "ROLE_SLOT_CONFLICT") return 409;
+  if (
+    code === "BOT_NOT_FOUND" ||
+    code === "SESSION_NOT_FOUND" ||
+    code === "STREAM_NOT_FOUND" ||
+    code === "MEMBERSHIP_NOT_FOUND" ||
+    code === "PROJECT_NOT_FOUND"
+  ) {
+    return 404;
+  }
+  if (code === "SESSION_CREATE_FAILED" || code === "ROLE_ASSIGN_FAILED" || code === "BIND_FAILED") return 502;
+  return 400;
+}
 
 export interface GovernanceRouteContext {
   readonly req: IncomingMessage;
@@ -133,68 +150,78 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       return true;
     }
     const b = bodyRes.body;
-    const roleRaw = String(b.role ?? "");
-    if (!VALID_ROLES.has(roleRaw)) {
-      gctx.sendJson(400, false, null, { code: "INVALID_ROLE", message: `不支持的项目岗位角色：${roleRaw}` });
-      return true;
-    }
-    const role = roleRaw as ProjectMemberRole;
     const actor = gctx.actorFromBody(b, isOwner);
     const attr = gctx.panelAttribution(isOwner, actor);
-    const assignRes = engine.assignProjectRole({
+    const roleRaw = String(b.role ?? "");
+    if (!VALID_ROLES.has(roleRaw)) {
+      gctx.sendJson(400, false, null, {
+        code: roleRaw ? "INVALID_ROLE" : "ROLE_REQUIRED",
+        message: roleRaw
+          ? `不支持的项目岗位角色：${roleRaw}（仅支持 pm / leader / worker）`
+          : "岗位角色必填：必须同时提供 Bot、会话名和角色（pm / leader / worker）",
+      });
+      return true;
+    }
+    if (!steeringDispatcher) {
+      gctx.sendJson(503, false, null, {
+        code: "DISPATCHER_UNAVAILABLE",
+        message: "宿主会话编排器未就绪，无法完成三要素强校验与原生会话绑定",
+      });
+      return true;
+    }
+    const prov = await steeringDispatcher.provisionProjectRole({
       projectKey,
-      botId: String(b.botId ?? "").trim(),
-      role,
+      botId: typeof b.botId === "string" ? b.botId : "",
+      role: roleRaw as ProjectMemberRole,
       streamId: typeof b.streamId === "string" && b.streamId.trim() ? b.streamId.trim() : null,
+      sessionTitle: typeof b.sessionTitle === "string" ? b.sessionTitle : null,
       sessionUid:
         b.sessionUid === null
           ? null
           : typeof b.sessionUid === "string" && b.sessionUid.trim()
             ? b.sessionUid.trim()
-            : undefined,
+            : null,
       presetId: typeof b.presetId === "string" && b.presetId.trim() ? b.presetId.trim() : undefined,
       title: typeof b.title === "string" ? b.title : undefined,
-      assignedBy: actor,
+      cwd: typeof b.cwd === "string" ? b.cwd : undefined,
+      initialPrompt: typeof b.initialPrompt === "string" ? b.initialPrompt : undefined,
+      actorId: actor,
       actorKind: attr.actorKind,
       attribution: attr.attribution,
     });
-    if (!assignRes.ok) {
-      await gctx.respondDomain(assignRes);
+    if (!prov.ok) {
+      gctx.sendJson(provisionErrorStatus(prov.code), false, null, { code: prov.code, message: prov.message });
       return true;
     }
-    if (assignRes.effects.length > 0) {
-      await outbox.flush(assignRes.effects);
-    }
-
-    let membership = assignRes.data;
-    let spawnResult: unknown = undefined;
-    if (b.autoSpawn === true && steeringDispatcher) {
-      const spawned = await steeringDispatcher.spawnRoleSession({
-        projectId: membership.projectId,
-        projectKey,
-        botId: membership.botId,
-        role: membership.role,
-        streamId: membership.streamId,
-        membershipId: membership.membershipId,
-        presetId: membership.presetId,
-        title: typeof b.sessionTitle === "string" ? b.sessionTitle : undefined,
-        cwd: typeof b.cwd === "string" ? b.cwd : undefined,
-        initialPrompt: typeof b.initialPrompt === "string" ? b.initialPrompt : undefined,
-        actorId: actor,
-      });
-      spawnResult = spawned;
-      if (spawned.ok) {
-        const refreshed = engine.listProjectMemberships(membership.projectId, { includeInactive: true });
-        if (refreshed.ok) {
-          membership = refreshed.data.find((m) => m.membershipId === membership.membershipId) ?? membership;
-        }
-      }
-    }
-
+    const membership = prov.membership;
+    const spawnPayload =
+      prov.mode === "spawn"
+        ? {
+            ok: true,
+            sessionUid: prov.sessionUid,
+            hostSessionId: prov.hostSessionId,
+            membershipId: membership.membershipId,
+            presetId: prov.presetId,
+            presetFallbackFrom: prov.presetFallbackFrom ?? null,
+            title: prov.title,
+            workspaceId: prov.workspaceId ?? null,
+            cwd: prov.cwd ?? null,
+            hostRenamed: prov.hostRenamed,
+            ...(prov.initialPromptDelivery ? { initialPromptDelivery: prov.initialPromptDelivery } : {}),
+          }
+        : {
+            ok: true,
+            sessionUid: prov.sessionUid,
+            hostSessionId: prov.hostSessionId,
+            title: prov.title,
+            hostRenamed: prov.hostRenamed,
+          };
     gctx.sendJson(
       201,
       true,
-      spawnResult !== undefined ? { ...membership, membership, spawn: spawnResult } : membership,
+      prov.mode === "spawn"
+        ? { ...membership, membership, spawn: spawnPayload }
+        : { ...membership, membership, bind: spawnPayload },
       null,
     );
     return true;
@@ -257,6 +284,17 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       return true;
     }
 
+    const rawTitle =
+      typeof b.sessionTitle === "string"
+        ? b.sessionTitle
+        : typeof b.title === "string"
+          ? b.title
+          : "";
+    const titleCheck = normalizeSessionTitle(rawTitle);
+    if (!titleCheck.ok) {
+      gctx.sendJson(400, false, null, { code: titleCheck.code, message: titleCheck.message });
+      return true;
+    }
     const actor = gctx.actorFromBody(b, isOwner);
     const spawned = await steeringDispatcher.spawnRoleSession({
       projectId: member.projectId,
@@ -266,17 +304,20 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       streamId: member.streamId,
       membershipId: member.membershipId,
       presetId: typeof b.presetId === "string" && b.presetId.trim() ? b.presetId.trim() : member.presetId,
-      title: typeof b.title === "string" ? b.title : undefined,
+      title: titleCheck.title,
       cwd: typeof b.cwd === "string" ? b.cwd : undefined,
       initialPrompt: typeof b.initialPrompt === "string" ? b.initialPrompt : undefined,
       actorId: actor,
     });
     if (!spawned.ok) {
-      const st = spawned.code === "SESSION_CONTROLLER_UNAVAILABLE" ? 503 : 400;
+      const st = provisionErrorStatus(spawned.code);
       gctx.sendJson(st, false, null, { code: spawned.code, message: spawned.message });
       return true;
     }
-    gctx.sendJson(201, true, spawned, null);
+    const refreshed = engine.listProjectMemberships(member.projectId, { includeInactive: true });
+    const freshMembership =
+      refreshed.ok ? refreshed.data.find((m) => m.membershipId === member.membershipId) ?? null : null;
+    gctx.sendJson(201, true, { ...spawned, membership: freshMembership ?? member }, null);
     return true;
   }
 

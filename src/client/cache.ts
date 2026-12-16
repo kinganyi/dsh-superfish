@@ -258,7 +258,9 @@ const MUTATION_DOMAIN_RULES: readonly MutationDomainRule[] = [
   },
   {
     resources: ["bots", "functions"],
-    invalidate: ["/bots", "/functions", "/overview", "/graph/dual-brain"],
+    // BOT rename changes read-time JOIN names in rosters, sessions and stream leaders, so the
+    // write must also invalidate project/session caches (v3.1).
+    invalidate: ["/bots", "/functions", "/overview", "/graph/dual-brain", "/projects", "/sessions"],
   },
   {
     resources: ["memories", "vault", "graph"],

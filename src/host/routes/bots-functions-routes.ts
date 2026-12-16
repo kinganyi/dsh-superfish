@@ -91,6 +91,73 @@ export async function tryHandleBotsFunctionsRoutes(rctx: RouteContext): Promise<
     return true;
   }
 
+  // ── PATCH /bots/:botId — owner-only rename (no AI rename tool) ─────────────
+  // Body: { name }. Returns BotDetailView fields + `{ previousName, changed, sessionsRenamed,
+  // sessionsFailed }`; active session titles containing the old name are synced via
+  // `renameSession` (host rename + sf_sessions.title) and partial failures are reported per item.
+  if (method === "PATCH" && seg.length === 2 && seg[0] === "bots" && SAFE_ID_RE.test(seg[1]!)) {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const actor = rctx.actorFromBody(b, isOwner);
+    const attr = rctx.panelAttribution(isOwner, actor);
+    const dispatcher = rctx.steeringDispatcher ?? deps.steeringDispatcher;
+    const rawName = typeof b.name === "string" ? b.name : "";
+    if (dispatcher && typeof dispatcher.renameBot === "function") {
+      const res = await dispatcher.renameBot(seg[1]!, rawName, actor, {
+        actorKind: attr.actorKind,
+        attribution: attr.attribution,
+      });
+      if (!res.ok) {
+        const status =
+          res.code === "BOT_NAME_CONFLICT"
+            ? 409
+            : res.code === "BOT_NOT_FOUND"
+              ? 404
+              : 400;
+        rctx.sendJson(status, false, null, { code: res.code, message: res.message });
+        return true;
+      }
+      rctx.sendJson(
+        200,
+        true,
+        {
+          ...res.bot,
+          previousName: res.previousName,
+          changed: res.changed,
+          sessionsRenamed: res.sessionsRenamed,
+          sessionsFailed: res.sessionsFailed,
+        },
+        null,
+      );
+      return true;
+    }
+    const renamed = deps.engine.renameBot(seg[1]!, rawName, actor, {
+      actorKind: attr.actorKind,
+      attribution: attr.attribution,
+    });
+    if (!renamed.ok) {
+      const status =
+        renamed.code === "BOT_NAME_CONFLICT" ? 409 : renamed.code === "BOT_NOT_FOUND" ? 404 : 400;
+      rctx.sendJson(status, false, null, { code: renamed.code, message: renamed.message });
+      return true;
+    }
+    rctx.sendJson(
+      200,
+      true,
+      {
+        ...renamed.data.bot,
+        previousName: renamed.data.previousName,
+        changed: renamed.data.changed,
+        sessionsRenamed: [],
+        sessionsFailed: [],
+      },
+      null,
+    );
+    return true;
+  }
+
   if (method === "GET" && seg.length === 3 && seg[0] === "bots" && seg[2] === "sessions" && SAFE_ID_RE.test(seg[1]!)) {
     if (!rctx.requireOwner()) return true;
     await rctx.respondDomain(deps.engine.listSessionsByBot(seg[1]!));

@@ -711,7 +711,6 @@ await test("7. R1 Negative: 2-question ticket rejects partial/wrong/empty answer
     const stream = engine.createStream({
       projectKey: proj.key,
       name: "研发线",
-      leaderBotId: leaderBot.botId,
       actorId: "owner",
     }).data;
     const execSess = engine.upsertSession({
@@ -722,6 +721,26 @@ await test("7. R1 Negative: 2-question ticket rejects partial/wrong/empty answer
       streamId: stream.streamId,
       title: "R1执行会话",
     }).data;
+    const leaderSess = engine.upsertSession({
+      host: "dsh",
+      sessionId: "dsh_r1_leader",
+      botId: leaderBot.botId,
+      projectId: proj.projectId,
+      streamId: stream.streamId,
+      title: "R1负责人会话",
+    }).data;
+    assert.equal(
+      engine.assignProjectRole({
+        projectKey: proj.key,
+        botId: leaderBot.botId,
+        role: "leader",
+        streamId: stream.streamId,
+        sessionTitle: leaderSess.title,
+        sessionUid: leaderSess.sessionUid,
+        assignedBy: "owner",
+      }).ok,
+      true,
+    );
 
     let settled = false;
     const pendingPromise = capturedHook(

@@ -37,6 +37,7 @@ const suites = [
   "verify-v29-loop-closure",
   "verify-v29-memory-closure",
   "verify-v28-session-hygiene",
+  "verify-v31-roster-governance",
   "verify-companion-store",
   "verify-companion-inquiry",
   "verify-analysis-auto-run",

@@ -30,6 +30,7 @@ import {
 import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
 import { GoalBlock } from "./GoalBlock.tsx";
 import { ProjectRosterBar } from "./ProjectRosterBar.tsx";
+import { classifySessionScope } from "./sessionScope.ts";
 
 export type ManageDrawerTab = "goal" | "roster" | "streams" | "krs" | "sessions" | "roots" | "settings" | "create";
 
@@ -91,11 +92,15 @@ export function ProjectManageDrawer(props: {
   const [newName, setNewName] = useState("");
   const [newType, setNewType] = useState("code");
   const [newPmBotId, setNewPmBotId] = useState("");
+  const [newPmSessionTitle, setNewPmSessionTitle] = useState("");
 
   // Create Stream form
   const [streamName, setStreamName] = useState("");
   const [streamDesc, setStreamDesc] = useState("");
   const [streamLeader, setStreamLeader] = useState("");
+  const [streamLeaderSessionTitle, setStreamLeaderSessionTitle] = useState("");
+  // Per-stream leader edit (requires an explicit session title — three-factor provisioning).
+  const [leaderEdit, setLeaderEdit] = useState<{ readonly streamId: string; readonly botId: string; readonly sessionTitle: string } | null>(null);
 
   // Create KR form
   const [krTitle, setKrTitle] = useState("");
@@ -125,10 +130,19 @@ export function ProjectManageDrawer(props: {
 
   const handleCreateProject = async (): Promise<void> => {
     if (!newName.trim()) return;
+    if (newPmBotId && !newPmSessionTitle.trim()) {
+      props.onError({ code: "SESSION_TITLE_REQUIRED", message: "选择默认项目经理 BOT 后必须填写 PM 会话名（≤80 UTF-8 字节）" });
+      return;
+    }
     setBusy("create");
     const res = await fetchSuperfish<ProjectSummaryDto>(
       "/projects",
-      jsonRequestInit({ name: newName.trim(), type: newType, defaultBotId: newPmBotId || null }),
+      jsonRequestInit({
+        name: newName.trim(),
+        type: newType,
+        defaultBotId: newPmBotId || null,
+        ...(newPmBotId ? { sessionTitle: newPmSessionTitle.trim() } : {}),
+      }),
     );
     setBusy(null);
     if (!res.ok) {
@@ -136,6 +150,8 @@ export function ProjectManageDrawer(props: {
       return;
     }
     setNewName("");
+    setNewPmBotId("");
+    setNewPmSessionTitle("");
     props.onNotice(`已新建项目「${res.data.name || newName.trim()}」`);
     await props.onRefresh();
     if (res.data.key) props.onSelectProject(res.data.key);
@@ -193,10 +209,19 @@ export function ProjectManageDrawer(props: {
 
   const handleCreateStream = async (): Promise<void> => {
     if (!detail || !streamName.trim()) return;
+    if (streamLeader && !streamLeaderSessionTitle.trim()) {
+      props.onError({ code: "SESSION_TITLE_REQUIRED", message: "选择负责人后必须填写负责人会话名（≤80 UTF-8 字节）" });
+      return;
+    }
     setBusy("stream");
     const res = await fetchSuperfish(
       `/projects/${encodeURIComponent(detail.project.key)}/streams`,
-      jsonRequestInit({ name: streamName.trim(), description: streamDesc.trim(), leaderBotId: streamLeader || null }),
+      jsonRequestInit({
+        name: streamName.trim(),
+        description: streamDesc.trim(),
+        leaderBotId: streamLeader || null,
+        ...(streamLeader ? { leaderSessionTitle: streamLeaderSessionTitle.trim() } : {}),
+      }),
     );
     setBusy(null);
     if (!res.ok) {
@@ -206,20 +231,30 @@ export function ProjectManageDrawer(props: {
     setStreamName("");
     setStreamDesc("");
     setStreamLeader("");
+    setStreamLeaderSessionTitle("");
     props.onNotice("已创建工作线");
     await props.onRefresh();
   };
 
-  const handleStreamLeader = async (streamId: string, leaderBotId: string): Promise<void> => {
+  const handleStreamLeader = async (streamId: string, leaderBotId: string, sessionTitle: string): Promise<void> => {
     if (!detail) return;
+    if (leaderBotId && !sessionTitle.trim()) {
+      props.onError({ code: "SESSION_TITLE_REQUIRED", message: "改派负责人必须填写会话名（≤80 UTF-8 字节）" });
+      return;
+    }
     const res = await fetchSuperfish(
       `/projects/${encodeURIComponent(detail.project.key)}/streams/${encodeURIComponent(streamId)}/leader`,
-      jsonRequestInit({ leaderBotId: leaderBotId || null }, "PATCH"),
+      jsonRequestInit(
+        { leaderBotId: leaderBotId || null, ...(leaderBotId ? { sessionTitle: sessionTitle.trim() } : {}) },
+        "PATCH",
+      ),
     );
     if (!res.ok) {
       props.onError({ code: res.code, message: `调整负责人失败：${res.message}` });
       return;
     }
+    setLeaderEdit(null);
+    props.onNotice(leaderBotId ? "已更新工作线负责人并绑定会话" : "已清空工作线负责人");
     await props.onRefresh();
   };
 
@@ -415,12 +450,25 @@ export function ProjectManageDrawer(props: {
             <span style={{ color: "var(--sf-ink-2)", fontWeight: 600 }}>默认项目经理 BOT</span>
             <SfSelect ariaLabel="默认项目经理" value={newPmBotId} options={botOptions} onChange={setNewPmBotId} />
           </label>
+          {newPmBotId && (
+            <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
+              <span style={{ color: "var(--sf-ink-2)", fontWeight: 600 }}>PM 会话名（必填，将拉起原生会话）</span>
+              <input
+                className="sf-input"
+                placeholder="例如：漫剧项目 · 项目经理"
+                aria-label="默认项目经理会话名"
+                value={newPmSessionTitle}
+                onChange={(e) => setNewPmSessionTitle(e.target.value)}
+              />
+              <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>必须同时提供 BOT + 会话名 + 角色；拉起失败会整体回滚，不留无会话花名册。</span>
+            </label>
+          )}
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
             <button type="button" className="sf-btn" onClick={props.onClose}>取消</button>
             <button
               type="button"
               className="sf-btn sf-btn-primary"
-              disabled={!newName.trim() || busy === "create"}
+              disabled={!newName.trim() || Boolean(newPmBotId && !newPmSessionTitle.trim()) || busy === "create"}
               onClick={() => void handleCreateProject()}
             >
               <BusyLabel busy={busy === "create"} pending="创建中…">确认创建</BusyLabel>
@@ -513,11 +561,20 @@ export function ProjectManageDrawer(props: {
               value={streamDesc}
               onChange={(e) => setStreamDesc(e.target.value)}
             />
+            {streamLeader && (
+              <input
+                className="sf-input"
+                placeholder="负责人会话名（必填，≤80 UTF-8 字节）"
+                aria-label="负责人会话名"
+                value={streamLeaderSessionTitle}
+                onChange={(e) => setStreamLeaderSessionTitle(e.target.value)}
+              />
+            )}
             <div style={{ display: "flex", justifyContent: "flex-end" }}>
               <button
                 type="button"
                 className="sf-btn sf-btn-primary sf-btn-sm"
-                disabled={!streamName.trim() || busy === "stream"}
+                disabled={!streamName.trim() || Boolean(streamLeader && !streamLeaderSessionTitle.trim()) || busy === "stream"}
                 onClick={() => void handleCreateStream()}
               >
                 <BusyLabel busy={busy === "stream"} pending="创建中…">+ 新增工作线</BusyLabel>
@@ -535,9 +592,9 @@ export function ProjectManageDrawer(props: {
               <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                 <SfSelect
                   ariaLabel="调整工作线负责人"
-                  value={s.leaderBotId ?? ""}
+                  value={leaderEdit?.streamId === s.streamId ? leaderEdit.botId : (s.leaderBotId ?? "")}
                   options={botOptions}
-                  onChange={(v) => void handleStreamLeader(s.streamId, v)}
+                  onChange={(v) => setLeaderEdit({ streamId: s.streamId, botId: v, sessionTitle: "" })}
                   style={{ minWidth: 140 }}
                 />
                 <SfSelect
@@ -548,6 +605,34 @@ export function ProjectManageDrawer(props: {
                   style={{ minWidth: 100 }}
                 />
               </div>
+              {leaderEdit?.streamId === s.streamId && (
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                  <input
+                    className="sf-input"
+                    style={{ flex: 1, minWidth: 150 }}
+                    placeholder={leaderEdit.botId ? "负责人会话名（必填；留空将拒绝改派）" : "清空负责人无需会话名"}
+                    aria-label="负责人会话名"
+                    value={leaderEdit.sessionTitle}
+                    disabled={!leaderEdit.botId}
+                    onChange={(e) =>
+                      setLeaderEdit((prev) =>
+                        prev && prev.streamId === s.streamId ? { ...prev, sessionTitle: e.target.value } : prev,
+                      )
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="sf-btn sf-btn-primary sf-btn-sm"
+                    disabled={Boolean(leaderEdit.botId && !leaderEdit.sessionTitle.trim())}
+                    onClick={() => void handleStreamLeader(s.streamId, leaderEdit.botId, leaderEdit.sessionTitle)}
+                  >
+                    确认改派
+                  </button>
+                  <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={() => setLeaderEdit(null)}>
+                    取消
+                  </button>
+                </div>
+              )}
             </div>
           ))}
         </div>
@@ -652,37 +737,49 @@ export function ProjectManageDrawer(props: {
               </div>
             ))
           ))}
-          {assigned && detail.sessions.filter(matches).map((s) => (
-            <div key={s.sessionUid} className="sf-well" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 7 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                  <StatusDot tone={s.status === "active" ? "accent" : s.status === "idle" ? "warn" : "neutral"} />
-                  <strong style={{ fontSize: 13 }}>{s.title || s.sessionId}</strong>
+          {assigned && detail.sessions.filter(matches).map((s) => {
+            const scope = classifySessionScope(s, props.memberships, detail.streams);
+            const isPmBound = scope === "project_pm";
+            return (
+              <div key={s.sessionUid} className="sf-well" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 7 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                    <StatusDot tone={s.status === "active" ? "accent" : s.status === "idle" ? "warn" : "neutral"} />
+                    <strong style={{ fontSize: 13 }}>{s.title || s.sessionId}</strong>
+                  </div>
+                  {props.openSession && (
+                    <button type="button" className="sf-btn sf-btn-sm" onClick={() => props.openSession!(s.sessionId)}>
+                      进入会话
+                    </button>
+                  )}
                 </div>
-                {props.openSession && (
-                  <button type="button" className="sf-btn sf-btn-sm" onClick={() => props.openSession!(s.sessionId)}>
-                    进入会话
-                  </button>
-                )}
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  {isPmBound ? (
+                    <span
+                      className="sf-crew-meta"
+                      style={{ fontSize: 12, color: "var(--sf-ink-2)", padding: "4px 8px", borderRadius: 6, background: "var(--sf-zone-soft)" }}
+                      title="该项目会话由 active PM 岗位精确绑定，属于项目级（PM），不挂工作线"
+                    >
+                      项目级（PM）· 不挂工作线
+                    </span>
+                  ) : detail.streams.length > 0 && (
+                    <SfSelect ariaLabel="会话所属工作线" value={s.streamId ?? ""}
+                      options={[{value:"",label:"未分配工作线"}, ...streamOptions.slice(1)]}
+                      disabled={busy !== null} style={{ flex:1, minWidth:130 }}
+                      onChange={id => { if (id !== (s.streamId ?? "")) void handleClaimSession(s.sessionUid, id || null); }} />
+                  )}
+                  <SfSelect
+                    ariaLabel="切换执行 BOT"
+                    value={s.botId}
+                    options={botOptions.filter((o) => o.value !== "")}
+                    onChange={(v) => void handleAssignBot(s.sessionUid, v)}
+                    style={{ minWidth: 130 }}
+                  />
+                  <SfConfirmAction label="移出项目" confirmLabel="确认移出" onConfirm={() => handleUnclaimSession(s.sessionUid)} />
+                </div>
               </div>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                {detail.streams.length > 0 && (
-                  <SfSelect ariaLabel="会话所属工作线" value={s.streamId ?? ""}
-                    options={[{value:"",label:"未分配工作线"}, ...streamOptions.slice(1)]}
-                    disabled={busy !== null} style={{ flex:1, minWidth:130 }}
-                    onChange={id => { if (id !== (s.streamId ?? "")) void handleClaimSession(s.sessionUid, id || null); }} />
-                )}
-                <SfSelect
-                  ariaLabel="切换执行 BOT"
-                  value={s.botId}
-                  options={botOptions.filter((o) => o.value !== "")}
-                  onChange={(v) => void handleAssignBot(s.sessionUid, v)}
-                  style={{ minWidth: 130 }}
-                />
-                <SfConfirmAction label="移出项目" confirmLabel="确认移出" onConfirm={() => handleUnclaimSession(s.sessionUid)} />
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 

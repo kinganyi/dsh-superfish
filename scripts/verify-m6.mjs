@@ -190,7 +190,7 @@ async function main() {
 
       // Create project WITHOUT raw key
       const proj = engine.createProject(
-        { name: "AI 漫剧第一季", type: "content", defaultBotId: pmBot.botId },
+        { name: "AI 漫剧第一季", type: "content" },
         "owner",
       );
       assert.equal(proj.ok, true);
@@ -204,17 +204,75 @@ async function main() {
       const stA = engine.createStream({
         projectKey: proj.data.key,
         name: "内容线",
-        leaderBotId: leaderA.botId,
         weight: 70,
         actorId: "owner",
       }).data;
       const stB = engine.createStream({
         projectKey: proj.data.key,
         name: "开发线",
-        leaderBotId: leaderB.botId,
         weight: 30,
         actorId: "owner",
       }).data;
+
+      // v3.1 — roles are provisioned through the unified three-factor gate (Bot + session title + role).
+      const pmSess = engine.upsertSession({
+        host: "dsh",
+        sessionId: "dsh_pm_m6",
+        botId: pmBot.botId,
+        projectId: proj.data.projectId,
+        title: "漫剧项目经理会话",
+      }).data;
+      const leaderSessA = engine.upsertSession({
+        host: "dsh",
+        sessionId: "dsh_leader_a",
+        botId: leaderA.botId,
+        projectId: proj.data.projectId,
+        streamId: stA.streamId,
+        title: "内容线负责人会话",
+      }).data;
+      const leaderSessB = engine.upsertSession({
+        host: "dsh",
+        sessionId: "dsh_leader_b",
+        botId: leaderB.botId,
+        projectId: proj.data.projectId,
+        streamId: stB.streamId,
+        title: "开发线负责人会话",
+      }).data;
+      assert.equal(
+        engine.assignProjectRole({
+          projectKey: proj.data.key,
+          botId: pmBot.botId,
+          role: "pm",
+          sessionTitle: pmSess.title,
+          sessionUid: pmSess.sessionUid,
+          assignedBy: "owner",
+        }).ok,
+        true,
+      );
+      assert.equal(
+        engine.assignProjectRole({
+          projectKey: proj.data.key,
+          botId: leaderA.botId,
+          role: "leader",
+          streamId: stA.streamId,
+          sessionTitle: leaderSessA.title,
+          sessionUid: leaderSessA.sessionUid,
+          assignedBy: "owner",
+        }).ok,
+        true,
+      );
+      assert.equal(
+        engine.assignProjectRole({
+          projectKey: proj.data.key,
+          botId: leaderB.botId,
+          role: "leader",
+          streamId: stB.streamId,
+          sessionTitle: leaderSessB.title,
+          sessionUid: leaderSessB.sessionUid,
+          assignedBy: "owner",
+        }).ok,
+        true,
+      );
 
       // Bind project-level root + stream-level sub-root
       // Hardening check: omitting actorKind (even with actorId="owner") defaults to "bot" and fails closed!
@@ -436,16 +494,8 @@ async function main() {
       assert.equal(resolved3a.answers[0].custom, "保持后期调色精度");
 
       // Bind real leader session to stA & mount live agent -> verify exact leader match + valid DSH UserMessage
-      const leaderSessA = engine.upsertSession({
-        host: "dsh",
-        sessionId: "dsh_leader_a",
-        botId: leaderA.botId,
-        projectId: proj.data.projectId,
-        streamId: stA.streamId,
-        title: "内容线负责人会话",
-      }).data;
       assert.equal(
-        engine.updateStreamLeader(proj.data.key, stA.streamId, leaderA.botId, "owner", leaderSessA.sessionUid).ok,
+        engine.updateStreamLeader(proj.data.key, stA.streamId, leaderA.botId, "owner", leaderSessA.sessionUid, undefined, leaderSessA.title).ok,
         true,
       );
       const leaderSteers = [];

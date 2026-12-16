@@ -587,20 +587,18 @@ function setupGovernanceFixture(engine) {
   const workerABot = engine.createBot({ name: "一线执行员", whenText: "专注研发线代码实现" }, "owner").data;
 
   const proj = engine.createProject(
-    { name: "超级项目V24", type: "code", defaultBotId: pmBot.botId },
+    { name: "超级项目V24", type: "code" },
     "owner",
   ).data;
   const streamA = engine.createStream({
     projectKey: proj.key,
     name: "研发线",
-    leaderBotId: leaderABot.botId,
     weight: 60,
     actorId: "owner",
   }).data;
   const streamB = engine.createStream({
     projectKey: proj.key,
     name: "内容线",
-    leaderBotId: leaderBBot.botId,
     weight: 40,
     actorId: "owner",
   }).data;
@@ -641,6 +639,7 @@ function setupGovernanceFixture(engine) {
     projectKey: proj.key,
     botId: pmBot.botId,
     role: "pm",
+    sessionTitle: pmSess.title,
     sessionUid: pmSess.sessionUid,
     assignedBy: "owner",
   }).data;
@@ -649,6 +648,7 @@ function setupGovernanceFixture(engine) {
     botId: leaderABot.botId,
     role: "leader",
     streamId: streamA.streamId,
+    sessionTitle: leaderASess.title,
     sessionUid: leaderASess.sessionUid,
     assignedBy: "owner",
   }).data;
@@ -657,6 +657,7 @@ function setupGovernanceFixture(engine) {
     botId: leaderBBot.botId,
     role: "leader",
     streamId: streamB.streamId,
+    sessionTitle: leaderBSess.title,
     sessionUid: leaderBSess.sessionUid,
     assignedBy: "owner",
   }).data;
@@ -665,6 +666,7 @@ function setupGovernanceFixture(engine) {
     botId: workerABot.botId,
     role: "worker",
     streamId: streamA.streamId,
+    sessionTitle: workerASess.title,
     sessionUid: workerASess.sessionUid,
     assignedBy: "owner",
   }).data;
@@ -942,11 +944,10 @@ await test("T3. spawnRoleSession presets, fallback, anti-race pre-upsert + rollb
     const pmBot = engine.createBot({ name: "PM-T3", whenText: "统筹" }, "owner").data;
     const ldBot = engine.createBot({ name: "Leader-T3", whenText: "负责" }, "owner").data;
     const wkBot = engine.createBot({ name: "Worker-T3", whenText: "执行" }, "owner").data;
-    const proj = engine.createProject({ name: "SpawnProj", type: "code", defaultBotId: pmBot.botId }, "owner").data;
+    const proj = engine.createProject({ name: "SpawnProj", type: "code" }, "owner").data;
     const stA = engine.createStream({
       projectKey: proj.key,
       name: "Core",
-      leaderBotId: ldBot.botId,
       weight: 100,
       actorId: "owner",
     }).data;
@@ -956,6 +957,7 @@ await test("T3. spawnRoleSession presets, fallback, anti-race pre-upsert + rollb
       projectKey: proj.key,
       botId: pmBot.botId,
       role: "pm",
+      title: "T3 PM 会话",
       cwd: wsDirA,
       initialPrompt: "启动项目统筹",
     });
@@ -978,6 +980,7 @@ await test("T3. spawnRoleSession presets, fallback, anti-race pre-upsert + rollb
       botId: wkBot.botId,
       role: "worker",
       streamId: stA.streamId,
+      title: "T3 Worker 会话",
       cwd: wsDirB,
     });
     assert.equal(wkSpawn.ok, true);
@@ -996,6 +999,7 @@ await test("T3. spawnRoleSession presets, fallback, anti-race pre-upsert + rollb
       botId: ldBot.botId,
       role: "leader",
       streamId: stA.streamId,
+      title: "T3 Leader 会话",
       cwd: join(dir, "nonexistent-dir-xyz"),
     });
     assert.equal(ldSpawn.ok, true);
@@ -1015,6 +1019,7 @@ await test("T3. spawnRoleSession presets, fallback, anti-race pre-upsert + rollb
       botId: wkBot.botId,
       role: "worker",
       streamId: stA.streamId,
+      title: "T3 失败会话",
     });
     assert.equal(failSpawn.ok, false);
     assert.equal(failSpawn.code, "SESSION_CREATE_FAILED");
@@ -1355,7 +1360,7 @@ await test("T6. RBAC matrix across Worker, Leader (same vs cross stream) and PM 
       "manage_project description must explain bind_root policy and roster-vs-grant distinction",
     );
     const ldSpawnWk = await spawnTool.execute(
-      { projectKey: fx.proj.key, role: "worker", botId: newWorkerBot.botId, streamId: fx.streamA.streamId },
+      { projectKey: fx.proj.key, role: "worker", botId: newWorkerBot.botId, streamId: fx.streamA.streamId, sessionTitle: "T6 执行员会话" },
       leaderAExec,
     );
     assert.equal(ldSpawnWk.ok, true);
@@ -1392,7 +1397,7 @@ await test("T6. RBAC matrix across Worker, Leader (same vs cross stream) and PM 
     const stCId = pmStream.stream.streamId;
 
     const pmAssignLd = await assignTool.execute(
-      { projectKey: fx.proj.key, botId: newLeaderBot.botId, role: "leader", streamId: stCId },
+      { projectKey: fx.proj.key, botId: newLeaderBot.botId, role: "leader", streamId: stCId, sessionTitle: "T6 验收线负责人" },
       pmExec,
     );
     assert.equal(pmAssignLd.ok, true);
@@ -1404,7 +1409,7 @@ await test("T6. RBAC matrix across Worker, Leader (same vs cross stream) and PM 
     assert.equal(pmWeight.ok, true);
 
     const pmSpawnLd = await spawnTool.execute(
-      { projectKey: fx.proj.key, role: "leader", botId: newLeaderBot.botId, streamId: stCId },
+      { projectKey: fx.proj.key, role: "leader", botId: newLeaderBot.botId, streamId: stCId, sessionTitle: "T6 验收线负责人（拉起）" },
       pmExec,
     );
     assert.equal(pmSpawnLd.ok, true);
@@ -1804,7 +1809,7 @@ await test("T11. All 11 Governance & Steering HTTP routes end-to-end closed loop
     const { engine, panelHandler } = handle;
     const pmBot = engine.createBot({ name: "HTTP-PM", whenText: "统筹" }, "owner").data;
     const wkBot = engine.createBot({ name: "HTTP-Worker", whenText: "执行" }, "owner").data;
-    const proj = engine.createProject({ name: "HTTP闭环项目", type: "code", defaultBotId: pmBot.botId }, "owner").data;
+    const proj = engine.createProject({ name: "HTTP闭环项目", type: "code" }, "owner").data;
     const stA = engine.createStream({ projectKey: proj.key, name: "主线", weight: 100, actorId: "owner" }).data;
     const base = `/superfish/api/projects/${proj.key}`;
 
@@ -1819,32 +1824,35 @@ await test("T11. All 11 Governance & Steering HTTP routes end-to-end closed loop
       panelHandler,
       "POST",
       `${base}/memberships`,
-      { botId: pmBot.botId, role: "pm", title: "总项目经理" },
+      { botId: pmBot.botId, role: "pm", title: "总项目经理", sessionTitle: "HTTP PM 会话" },
       OWNER_PEER,
     );
     assert.equal(r2pm.statusCode, 201);
     const pmMemId = r2pm.json.data.membershipId;
+    assert.equal(r2pm.json.data.spawn.ok, true, "POST /memberships must spawn a native session when no existing sessionUid is given");
+    assert.equal(r2pm.json.data.sessionTitle, "HTTP PM 会话");
 
     const r2wk = await callApi(
       panelHandler,
       "POST",
       `${base}/memberships`,
-      { botId: wkBot.botId, role: "worker", streamId: stA.streamId, title: "开发专员" },
+      { botId: wkBot.botId, role: "worker", streamId: stA.streamId, title: "开发专员", sessionTitle: "HTTP Worker 会话" },
       OWNER_PEER,
     );
     assert.equal(r2wk.statusCode, 201);
     const wkMemId = r2wk.json.data.membershipId;
 
-    // 3. POST /memberships/:id/spawn
+    // 3. POST /memberships/:id/spawn (explicit session name required; replaces the bound session)
     const r3 = await callApi(
       panelHandler,
       "POST",
       `${base}/memberships/${pmMemId}/spawn`,
-      { title: "HTTP PM 会话" },
+      { sessionTitle: "HTTP PM 会话 v2" },
       OWNER_PEER,
     );
     assert.equal(r3.statusCode, 201);
     assert.equal(r3.json.data.presetId, "super-agent-pm");
+    assert.equal(r3.json.data.title, "HTTP PM 会话 v2");
     const pmHostSid = r3.json.data.hostSessionId;
 
     // 4. POST /memberships/:id/wake
@@ -2125,7 +2133,6 @@ await test("T13. [O1 Adversarial] escalateTicket(target='pm') reports honest not
     const stNoPm = engine.createStream({
       projectKey: projNoPm.key,
       name: "无PM线",
-      leaderBotId: leaderBot.botId,
       weight: 100,
       actorId: "owner",
     }).data;
@@ -2340,6 +2347,7 @@ await test("T15. [O3+Y4 Adversarial] Worker & unauthorized BOTs blocked from sup
       botId: workerBBot.botId,
       role: "worker",
       streamId: fx.streamB.streamId,
+      sessionTitle: workerBSess.title,
       sessionUid: workerBSess.sessionUid,
       assignedBy: "owner",
     });
@@ -2461,8 +2469,16 @@ await test("T15. [O3+Y4 Adversarial] Worker & unauthorized BOTs blocked from sup
       role: "worker",
       streamId: fx.streamA.streamId,
       membershipId: "pmb_nonexistent_9999",
+      title: "不该创建的会话",
     });
     assert.equal(badBind.ok, false, "spawnRoleSession must return ok=false when bindMembershipSession fails");
+    assert.equal(badBind.code, "MEMBERSHIP_NOT_FOUND");
+    const sessionsAfterBadBind = engine.listSessions({ projectId: fx.proj.projectId });
+    assert.equal(
+      (sessionsAfterBadBind.ok ? sessionsAfterBadBind.data : []).some((s) => s.title === "不该创建的会话"),
+      false,
+      "bad membershipId must fail before any session row is created",
+    );
   } finally {
     handle.dispose();
     safeRm(dir);
@@ -2810,6 +2826,7 @@ await test("T19. [O5+Debounce Adversarial] superfish_escalate_question RBAC bloc
       botId: workerBBot.botId,
       role: "worker",
       streamId: fx.streamB.streamId,
+      sessionTitle: workerBSess.title,
       sessionUid: workerBSess.sessionUid,
       assignedBy: "owner",
     });

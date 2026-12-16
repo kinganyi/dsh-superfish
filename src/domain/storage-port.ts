@@ -258,6 +258,8 @@ export interface AssignProjectRoleInput {
   readonly role: ProjectMemberRole;
   readonly streamId?: string | null;
   readonly sessionUid?: string | null;
+  /** v3.1 — explicit session title (会话名); mandatory on every provisioning entry. */
+  readonly sessionTitle?: string | null;
   readonly presetId?: string | null;
   readonly title?: string;
   readonly assignedBy: string;
@@ -490,6 +492,8 @@ export interface StoragePort {
     readonly weight?: number;
     readonly actorId: string;
   }): StreamView | null;
+  /** v3.1 compensation: hard-delete a just-created stream (leader provisioning rollback only). */
+  deleteStream(projectKey: string, streamId: string): boolean;
   updateStreamLeader(projectKey: string, streamId: string, leaderBotId: string | null, leaderSessionUid?: string | null): StreamView | null;
   setProjectGovernance(
     projectKey: string,
@@ -653,6 +657,8 @@ export interface StoragePort {
     },
     actorId: string,
   ): BotDetailView | null;
+  /** v3.1 owner-only BOT rename: updates `sf_bots.name` only (never bumps version). */
+  renameBot(botId: string, name: string): BotDetailView | null;
   freezeBotAvoid(botId: string, actorId: string): BotDetailView | null;
   setFlagshipBot(botId: string): BotDetailView | null;
   acquireBotWriter(botId: string, sessionUid: string, ttlMs?: number):

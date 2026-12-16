@@ -39,7 +39,7 @@ export interface GovernanceToolsDeps {
   readonly outbox?: EffectsOutbox;
 }
 
-function checkGovernancePermission(params: {
+export function checkGovernancePermission(params: {
   readonly engine: EngineForTools;
   readonly projectKey: string;
   readonly action: GovernanceAction;
@@ -211,7 +211,7 @@ export function buildGovernanceToolDefinitions(
     {
       name: "superfish_assign_project_role",
       description:
-        "在 SuperFish 项目中指派或调整岗位（pm / leader / worker）。仅项目 PM 可指派 PM/Leader；工作线负责人仅可在本工作线内指派 Worker；Worker 无权执行。任命 leader 会自动同步工作线负责人并纳入项目推进组。",
+        "在 SuperFish 项目中指派或调整岗位（pm / leader / worker）。三要素强校验：必须同时提供 botId（Bot）+ sessionTitle（会话名，≤80 UTF-8 字节、无换行）+ role（角色），leader 还需 streamId；缺一不写库。传入 sessionUid 时绑定已有会话并把其标题更新为 sessionTitle；不传 sessionUid 时由系统按 sessionTitle 拉起新的原生根会话并绑定。仅项目 PM 可指派 PM/Leader；工作线负责人仅可在本工作线内指派 Worker；Worker 无权执行。任命 leader 会自动同步工作线负责人并纳入项目推进组。",
       parameters: {
         type: "object",
         properties: {
@@ -223,17 +223,26 @@ export function buildGovernanceToolDefinitions(
             description: "岗位角色：pm（项目经理）| leader（工作线负责人）| worker（一线执行成员）",
           },
           streamId: { type: "string", description: "工作线 ID（role=leader 时必填，worker 可选）" },
+          sessionTitle: { type: "string", description: "必填：会话名（岗位绑定的原生会话标题；≤80 UTF-8 字节，无换行/控制字符）" },
           title: { type: "string", description: "可选：岗位显示称谓" },
           presetId: { type: "string", description: "可选：会话预设 ID（默认 pm/leader 用 super-agent-pm，worker 用 standard）" },
-          sessionUid: { type: "string", description: "可选：绑定已有 SuperFish 会话 UID" },
+          sessionUid: { type: "string", description: "可选：绑定已有 SuperFish 会话 UID（提供时不再新建会话）" },
           callerBotId: { type: "string", description: "可选：发起调用的 BOT ID（宿主会自动校对防冒充）" },
         },
-        required: ["projectKey", "botId", "role"],
+        required: ["projectKey", "botId", "role", "sessionTitle"],
       },
       output: defaultOutput,
       async execute(args: Record<string, unknown>, exec?: DshToolExecContextLike) {
         const projectKey = String(args.projectKey ?? "").trim();
         const roleRaw = String(args.role ?? "");
+        if (!roleRaw.trim()) {
+          return toLosslessJsonObject({
+            ok: false,
+            error: "ROLE_REQUIRED",
+            message: "岗位角色必填：必须同时提供 Bot、会话名和角色（pm / leader / worker）",
+            recordedBy: "tool:superfish_assign_project_role",
+          });
+        }
         if (roleRaw !== "pm" && roleRaw !== "leader" && roleRaw !== "worker") {
           return toLosslessJsonObject({
             ok: false,
@@ -256,15 +265,24 @@ export function buildGovernanceToolDefinitions(
         });
         if (!gate.ok) return gate.response;
 
-        const res = deps.engine.assignProjectRole({
+        if (!deps.steeringDispatcher) {
+          return toLosslessJsonObject({
+            ok: false,
+            error: "DISPATCHER_UNAVAILABLE",
+            message: "宿主会话编排器（SteeringDispatcher）未挂载，无法完成三要素校验与原生会话绑定",
+            recordedBy: "tool:superfish_assign_project_role",
+          });
+        }
+        const res = await deps.steeringDispatcher.provisionProjectRole({
           projectKey: gate.projectKey,
           botId: String(args.botId ?? "").trim(),
           role,
           streamId,
-          sessionUid: typeof args.sessionUid === "string" && args.sessionUid.trim() ? args.sessionUid.trim() : undefined,
+          sessionTitle: typeof args.sessionTitle === "string" ? args.sessionTitle : null,
+          sessionUid: typeof args.sessionUid === "string" && args.sessionUid.trim() ? args.sessionUid.trim() : null,
           presetId: typeof args.presetId === "string" && args.presetId.trim() ? args.presetId.trim() : undefined,
           title: typeof args.title === "string" ? args.title : undefined,
-          assignedBy: gate.actorId,
+          actorId: gate.actorId,
           actorKind: "bot",
           attribution: {
             actorKind: "bot",
@@ -274,14 +292,20 @@ export function buildGovernanceToolDefinitions(
             delegationRef: gate.delegationRef,
           },
         });
-        if (res.ok && deps.outbox && res.effects.length > 0) {
-          void deps.outbox.flush(res.effects).catch(() => {});
-        }
         return toLosslessJsonObject(
           res.ok
             ? {
                 ok: true,
-                membership: res.data,
+                membership: res.membership,
+                membershipId: res.membership.membershipId,
+                mode: res.mode,
+                sessionUid: res.sessionUid,
+                hostSessionId: res.hostSessionId,
+                title: res.title,
+                hostRenamed: res.hostRenamed,
+                presetId: res.presetId,
+                ...(res.presetFallbackFrom !== undefined ? { presetFallbackFrom: res.presetFallbackFrom } : {}),
+                ...(res.initialPromptDelivery ? { initialPromptDelivery: res.initialPromptDelivery } : {}),
                 recordedBy: "tool:superfish_assign_project_role",
                 delegationRef: gate.delegationRef,
               }
@@ -311,7 +335,9 @@ export function buildGovernanceToolDefinitions(
           streamId: { type: "string", description: "工作线 ID（update_stream_weight 必填；Leader 操作时须为本工作线 ID）" },
           name: { type: "string", description: "create_stream：工作线名称" },
           description: { type: "string", description: "create_stream：工作线说明" },
-          leaderBotId: { type: "string", description: "create_stream 可选：工作线负责人 BOT ID" },
+          leaderBotId: { type: "string", description: "create_stream 可选：工作线负责人 BOT ID（提供时 leaderSessionTitle 必填，由系统按会话名拉起并绑定负责人会话）" },
+          leaderSessionTitle: { type: "string", description: "create_stream 带 leaderBotId 时必填：负责人会话名（≤80 UTF-8 字节）" },
+          leaderSessionUid: { type: "string", description: "create_stream 带 leaderBotId 时可选：绑定已有会话 UID（提供时仍需 leaderSessionTitle）" },
           weight: { type: "number", description: "create_stream / update_stream_weight：展示权重（0-1000）" },
           krId: { type: "string", description: "upsert_kr 可选：已有 KR ID（不传则新建）" },
           title: { type: "string", description: "upsert_kr：关键成果标题" },
@@ -370,11 +396,53 @@ export function buildGovernanceToolDefinitions(
         };
 
         if (actionRaw === "create_stream") {
+          const leaderBotId =
+            typeof args.leaderBotId === "string" && args.leaderBotId.trim() ? args.leaderBotId.trim() : null;
+          if (leaderBotId) {
+            if (!deps.steeringDispatcher) {
+              return toLosslessJsonObject({
+                ok: false,
+                error: "DISPATCHER_UNAVAILABLE",
+                message: "宿主会话编排器（SteeringDispatcher）未挂载，无法在创建负责人的同时拉起/校验原生会话",
+                recordedBy: "tool:superfish_manage_project",
+              });
+            }
+            const provisioned = await deps.steeringDispatcher.provisionStream({
+              projectKey: gate.projectKey,
+              name: String(args.name ?? ""),
+              description: typeof args.description === "string" ? args.description : undefined,
+              weight: typeof args.weight === "number" ? args.weight : undefined,
+              leaderBotId,
+              leaderSessionTitle:
+                typeof args.leaderSessionTitle === "string"
+                  ? args.leaderSessionTitle
+                  : typeof args.sessionTitle === "string"
+                    ? args.sessionTitle
+                    : null,
+              leaderSessionUid:
+                typeof args.leaderSessionUid === "string" && args.leaderSessionUid.trim()
+                  ? args.leaderSessionUid.trim()
+                  : null,
+              actorId: gate.actorId,
+              actorKind: "bot",
+              attribution,
+            });
+            return toLosslessJsonObject(
+              provisioned.ok
+                ? {
+                    ok: true,
+                    action: actionRaw,
+                    stream: provisioned.stream,
+                    ...(provisioned.leader ? { leader: provisioned.leader } : {}),
+                  }
+                : { ok: false, error: provisioned.code, message: provisioned.message },
+            );
+          }
           const res = deps.engine.createStream({
             projectKey: gate.projectKey,
             name: String(args.name ?? ""),
             description: typeof args.description === "string" ? args.description : undefined,
-            leaderBotId: typeof args.leaderBotId === "string" && args.leaderBotId.trim() ? args.leaderBotId.trim() : null,
+            leaderBotId: null,
             weight: typeof args.weight === "number" ? args.weight : undefined,
             actorKind: "bot",
             actorId: gate.actorId,
@@ -479,7 +547,7 @@ export function buildGovernanceToolDefinitions(
     {
       name: "superfish_spawn_project_session",
       description:
-        "按项目岗位拉起一个新的 DSH 原生根会话并自动绑定到岗位（pm/leader 默认使用 super-agent-pm 预设，worker 使用 standard 预设）。PM 可拉起 leader/worker；Leader 仅可在本工作线内拉起 worker。",
+        "按项目岗位拉起一个新的 DSH 原生根会话并自动绑定到岗位（pm/leader 默认使用 super-agent-pm 预设，worker 使用 standard 预设）。三要素强校验：必须同时提供 botId（Bot）+ sessionTitle（会话名，≤80 UTF-8 字节、无换行）+ role（角色），leader 还需 streamId；缺一不写库。PM 可拉起 leader/worker；Leader 仅可在本工作线内拉起 worker。",
       parameters: {
         type: "object",
         properties: {
@@ -491,17 +559,25 @@ export function buildGovernanceToolDefinitions(
           },
           botId: { type: "string", description: "该会话归属的 BOT ID" },
           streamId: { type: "string", description: "工作线 ID（leader 必填，worker 可选）" },
-          title: { type: "string", description: "可选：会话标题（自动截断至 UTF-8 <= 80 字节）" },
+          sessionTitle: { type: "string", description: "必填：会话名（新建原生会话的标题；≤80 UTF-8 字节，无换行/控制字符）" },
           cwd: { type: "string", description: "可选：工作目录路径（缺省取工作线或项目首个绑定目录）" },
           initialPrompt: { type: "string", description: "可选：拉起后立即投递的首条任务指令" },
           callerBotId: { type: "string", description: "可选：发起调用的 BOT ID" },
         },
-        required: ["projectKey", "role", "botId"],
+        required: ["projectKey", "role", "botId", "sessionTitle"],
       },
       output: defaultOutput,
       async execute(args: Record<string, unknown>, exec?: DshToolExecContextLike) {
         const projectKey = String(args.projectKey ?? "").trim();
         const roleRaw = String(args.role ?? "");
+        if (!roleRaw.trim()) {
+          return toLosslessJsonObject({
+            ok: false,
+            error: "ROLE_REQUIRED",
+            message: "岗位角色必填：必须同时提供 Bot、会话名和角色（pm / leader / worker）",
+            recordedBy: "tool:superfish_spawn_project_session",
+          });
+        }
         if (roleRaw !== "pm" && roleRaw !== "leader" && roleRaw !== "worker") {
           return toLosslessJsonObject({
             ok: false,
@@ -533,22 +609,31 @@ export function buildGovernanceToolDefinitions(
           });
         }
 
-        const spawned = await deps.steeringDispatcher.spawnRoleSession({
-          projectId: gate.projectId,
+        const spawned = await deps.steeringDispatcher.provisionProjectRole({
           projectKey: gate.projectKey,
           botId: String(args.botId ?? "").trim(),
           role,
           streamId,
-          title: typeof args.title === "string" ? args.title : undefined,
+          sessionTitle: typeof args.sessionTitle === "string" ? args.sessionTitle : null,
           cwd: typeof args.cwd === "string" ? args.cwd : undefined,
           initialPrompt: typeof args.initialPrompt === "string" ? args.initialPrompt : undefined,
           actorId: gate.actorId,
+          actorKind: "bot",
+          attribution: {
+            actorKind: "bot",
+            actorId: gate.actorId,
+            onBehalfOf: null,
+            recordedBy: "tool:superfish_spawn_project_session",
+            delegationRef: gate.delegationRef,
+          },
         });
 
         return toLosslessJsonObject(
           spawned.ok
             ? {
                 ...spawned,
+                membershipId: spawned.membership.membershipId,
+                title: spawned.title,
                 recordedBy: "tool:superfish_spawn_project_session",
                 delegationRef: gate.delegationRef,
               }
