@@ -34,6 +34,7 @@ import {
   defaultPresetForProjectRole,
   type RoomSteeringHopStats,
 } from "../domain/project-governance.ts";
+import { parseStoredDeliverableSpec, type KrLifecycle } from "../domain/kr-governance.ts";
 import type {
   CreateProjectInput,
   PostRoomMessageInput,
@@ -145,6 +146,54 @@ interface ProjectBatchContext {
   readonly flagshipBotName: string | null;
 }
 
+/** Shared KR read projection (with v3.1 lifecycle + delivery/proposal fact counts). */
+export const KR_SELECT_SQL = `SELECT kr.*, s.name AS stream_name, b.name AS owner_bot_name,
+  (SELECT count(*) FROM sf_kr_proposals p WHERE p.kr_id = kr.kr_id AND p.status = 'proposed') AS open_proposal_count,
+  (SELECT count(*) FROM sf_kr_deliveries d WHERE d.kr_id = kr.kr_id AND d.lifecycle = 'submitted') AS pending_delivery_count,
+  (SELECT count(*) FROM sf_kr_deliveries d WHERE d.kr_id = kr.kr_id AND d.validation_status = 'valid' AND d.lifecycle IN ('submitted','accepted')) AS valid_delivery_count,
+  (SELECT max(d.created_at) FROM sf_kr_deliveries d WHERE d.kr_id = kr.kr_id) AS latest_delivery_at
+  FROM sf_project_key_results kr
+  LEFT JOIN sf_streams s ON s.stream_id = kr.stream_id
+  LEFT JOIN sf_bots b ON b.bot_id = kr.owner_bot_id`;
+
+export function mapKeyResultRow(r: Record<string, unknown>): ProjectKeyResultView {
+  const spec = parseStoredDeliverableSpec(r.deliverable_spec_json);
+  return {
+    krId: String(r.kr_id),
+    projectId: String(r.project_id),
+    streamId: strOrNull(r.stream_id),
+    streamName: strOrNull(r.stream_name),
+    title: String(r.title),
+    acceptance: String(r.acceptance ?? ""),
+    status: String(r.status) as ProjectKeyResultView["status"],
+    ownerBotId: strOrNull(r.owner_bot_id),
+    ownerBotName: strOrNull(r.owner_bot_name),
+    progressPct: Number(r.progress_pct ?? 0),
+    updatedBy: String(r.updated_by ?? "owner"),
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+    lifecycle: (String(r.lifecycle ?? "legacy_unreviewed") as KrLifecycle),
+    version: Number(r.version ?? 1),
+    deliverable: String(r.deliverable ?? ""),
+    visibleOutcome: String(r.visible_outcome ?? ""),
+    deliverableSpec: spec,
+    requiredKinds: spec.requiredKinds,
+    minValidDeliveries: spec.minValidDeliveries,
+    approvedBy: strOrNull(r.approved_by),
+    approvedAt: strOrNull(r.approved_at),
+    achievedBy: strOrNull(r.achieved_by),
+    achievedAt: strOrNull(r.achieved_at),
+    dueAt: strOrNull(r.due_at),
+    sourceProposalId: strOrNull(r.source_proposal_id),
+    retiredBy: strOrNull(r.retired_by),
+    retiredAt: strOrNull(r.retired_at),
+    openProposalCount: Number(r.open_proposal_count ?? 0),
+    pendingDeliveryCount: Number(r.pending_delivery_count ?? 0),
+    validDeliveryCount: Number(r.valid_delivery_count ?? 0),
+    latestDeliveryAt: strOrNull(r.latest_delivery_at),
+  };
+}
+
 export class M1ProjectsStore {
   private readonly db: SqlDatabase;
   private readonly files: VersionedFileStore;
@@ -249,8 +298,8 @@ export class M1ProjectsStore {
 
     const keyResultCountByProject = new Map<string, number>();
     const krSql = projectIdFilter
-      ? "SELECT project_id, count(*) AS n FROM sf_project_key_results WHERE project_id = ? GROUP BY project_id"
-      : "SELECT project_id, count(*) AS n FROM sf_project_key_results GROUP BY project_id";
+      ? "SELECT project_id, count(*) AS n FROM sf_project_key_results WHERE project_id = ? AND lifecycle NOT IN ('legacy_unreviewed','retired') GROUP BY project_id"
+      : "SELECT project_id, count(*) AS n FROM sf_project_key_results WHERE lifecycle NOT IN ('legacy_unreviewed','retired') GROUP BY project_id";
     for (const r of projectIdFilter ? this.db.prepare(krSql).all(projectIdFilter) : this.db.prepare(krSql).all()) {
       keyResultCountByProject.set(String(r.project_id), Number(r.n ?? 0));
     }
@@ -339,6 +388,7 @@ export class M1ProjectsStore {
       path: String(r.path),
       label: String(r.label ?? ""),
       addedBy: String(r.added_by ?? "owner"),
+      purpose: String(r.purpose ?? "workspace") === "artifacts" ? "artifacts" : "workspace",
       createdAt: String(r.created_at),
     }));
   }
@@ -371,29 +421,13 @@ export class M1ProjectsStore {
   listKeyResults(projectId: string): readonly ProjectKeyResultView[] {
     const rows = this.db
       .prepare(
-        `SELECT kr.*, s.name AS stream_name, b.name AS owner_bot_name
-         FROM sf_project_key_results kr
-         LEFT JOIN sf_streams s ON s.stream_id = kr.stream_id
-         LEFT JOIN sf_bots b ON b.bot_id = kr.owner_bot_id
+        `${KR_SELECT_SQL}
          WHERE kr.project_id = ?
-         ORDER BY CASE kr.status WHEN 'at_risk' THEN 0 WHEN 'in_progress' THEN 1 WHEN 'pending' THEN 2 ELSE 3 END, kr.created_at ASC`,
+         ORDER BY CASE kr.lifecycle WHEN 'pending_acceptance' THEN 0 WHEN 'rework' THEN 1 WHEN 'active' THEN 2
+                  WHEN 'achieved' THEN 3 WHEN 'legacy_unreviewed' THEN 4 ELSE 5 END, kr.created_at ASC`,
       )
       .all(projectId);
-    return rows.map((r) => ({
-      krId: String(r.kr_id),
-      projectId: String(r.project_id),
-      streamId: r.stream_id === null || r.stream_id === undefined ? null : String(r.stream_id),
-      streamName: r.stream_name === null || r.stream_name === undefined ? null : String(r.stream_name),
-      title: String(r.title),
-      acceptance: String(r.acceptance ?? ""),
-      status: String(r.status) as ProjectKeyResultView["status"],
-      ownerBotId: r.owner_bot_id === null || r.owner_bot_id === undefined ? null : String(r.owner_bot_id),
-      ownerBotName: r.owner_bot_name === null || r.owner_bot_name === undefined ? null : String(r.owner_bot_name),
-      progressPct: Number(r.progress_pct ?? 0),
-      updatedBy: String(r.updated_by ?? "owner"),
-      createdAt: String(r.created_at),
-      updatedAt: String(r.updated_at),
-    }));
+    return rows.map(mapKeyResultRow);
   }
 
   private mapQuestionTicketRow(r: Record<string, unknown>): QuestionTicketView {
@@ -788,6 +822,14 @@ export class M1ProjectsStore {
         )
         .run(projectId);
 
+      // v3.1 KR governance: deliveries (kr_id RESTRICT) and proposals must be removed before KRs.
+      // Deliveries also reference sf_project_roots(root_id) — delete deliveries first.
+      const deliveryRes = this.db
+        .prepare("DELETE FROM sf_kr_deliveries WHERE project_id = ?")
+        .run(projectId);
+      const proposalRes = this.db
+        .prepare("DELETE FROM sf_kr_proposals WHERE project_id = ?")
+        .run(projectId);
       const rootRes = this.db
         .prepare("DELETE FROM sf_project_roots WHERE project_id = ?")
         .run(projectId);
@@ -821,6 +863,8 @@ export class M1ProjectsStore {
         detachedDocs: Number(docRes.changes),
         removedRoots: Number(rootRes.changes),
         removedKeyResults: Number(krRes.changes),
+        removedKrDeliveries: Number(deliveryRes.changes),
+        removedKrProposals: Number(proposalRes.changes),
         archivedRooms: Number(roomRes.changes),
         detachedTickets: Number(ticketRes.changes),
       };
@@ -859,9 +903,11 @@ export class M1ProjectsStore {
     readonly label?: string;
     readonly streamId?: string | null;
     readonly addedBy: string;
+    readonly purpose?: "workspace" | "artifacts";
   }): ProjectRootView | null {
     const normPath = normalizePathString(params.path);
     if (!normPath) return null;
+    const purpose: "workspace" | "artifacts" = params.purpose === "artifacts" ? "artifacts" : "workspace";
     const now = nowIso();
     const rootId = nextId("projectRoot");
     const projectId = inImmediateTx(this.db, () => {
@@ -870,14 +916,15 @@ export class M1ProjectsStore {
       const pid = String(proj.project_id);
       this.db
         .prepare(
-          `INSERT INTO sf_project_roots (root_id, project_id, stream_id, path, label, added_by, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO sf_project_roots (root_id, project_id, stream_id, path, label, added_by, created_at, purpose)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(project_id, path) DO UPDATE SET
              stream_id = COALESCE(excluded.stream_id, sf_project_roots.stream_id),
-             label = COALESCE(NULLIF(excluded.label, ''), sf_project_roots.label)`,
+             label = COALESCE(NULLIF(excluded.label, ''), sf_project_roots.label),
+             purpose = CASE WHEN excluded.purpose = 'artifacts' THEN 'artifacts' ELSE sf_project_roots.purpose END`,
         )
-        .run(rootId, pid, params.streamId ?? null, normPath, (params.label ?? "").trim(), params.addedBy, now);
-      if (!proj.root_path) {
+        .run(rootId, pid, params.streamId ?? null, normPath, (params.label ?? "").trim(), params.addedBy, now, purpose);
+      if (!proj.root_path && purpose === "workspace") {
         this.db.prepare("UPDATE sf_projects SET root_path = ?, updated_at = ? WHERE project_id = ?").run(normPath, now, pid);
       }
       return pid;
@@ -1234,9 +1281,12 @@ export class M1ProjectsStore {
       awaitingHumanTickets: detail.questionTickets.filter((t) => t.status === "awaiting_human").length,
       routedLeaderTickets: detail.questionTickets.filter((t) => t.status === "routed_to_leader" || t.status === "escalated_to_pm").length,
       keyResultsSummary: {
-        total: detail.keyResults.length,
-        achieved: detail.keyResults.filter((k) => k.status === "achieved").length,
-        atRisk: detail.keyResults.filter((k) => k.status === "at_risk").length,
+        // v3.1: only Owner-approved, non-legacy, non-retired KRs count; "achieved" = Owner accepted.
+        total: detail.keyResults.filter((k) => k.lifecycle !== "legacy_unreviewed" && k.lifecycle !== "retired").length,
+        achieved: detail.keyResults.filter((k) => k.lifecycle === "achieved").length,
+        atRisk: detail.keyResults.filter((k) => k.lifecycle === "rework").length,
+        legacyUnreviewed: detail.keyResults.filter((k) => k.lifecycle === "legacy_unreviewed").length,
+        pendingAcceptance: detail.keyResults.filter((k) => k.lifecycle === "pending_acceptance").length,
       },
     };
   }

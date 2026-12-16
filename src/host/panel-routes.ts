@@ -36,6 +36,7 @@ import { tryHandleCorpusIngestRoutes } from "./routes/corpus-ingest-routes.ts";
 import { tryHandleCorpusStorageRoutes } from "./routes/corpus-storage-routes.ts";
 import { tryHandleEvolutionAnalysisRoutes } from "./routes/evolution-analysis-routes.ts";
 import { tryHandleMemoryVaultRoutes } from "./routes/memory-vault-routes.ts";
+import { tryHandleProjectsKrRoutes } from "./routes/projects-kr-routes.ts";
 import { tryHandleProjectsRoutes } from "./routes/projects-routes.ts";
 import { tryHandleSessionsRoomsRoutes } from "./routes/sessions-rooms-routes.ts";
 import { tryHandleSettingsExecutorsRoutes } from "./routes/settings-executors-routes.ts";
@@ -64,6 +65,7 @@ type DomainRouteHandler = (rctx: RouteContext) => Promise<boolean>;
 const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
   tryHandleHomeRoutes,
   tryHandleGovernanceRoute,
+  tryHandleProjectsKrRoutes,
   tryHandleProjectsRoutes,
   tryHandleSessionsRoomsRoutes,
   tryHandleBotsFunctionsRoutes,

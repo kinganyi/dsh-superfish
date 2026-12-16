@@ -706,7 +706,7 @@ await test("T1. Control v4 Schema, CHECK/partial UNIQUE constraints & sf_meta v2
     const edition = st.controlDb
       .prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'")
       .get();
-    assert.equal(String(edition?.value ?? ""), "v2.5-unified");
+    assert.equal(String(edition?.value ?? ""), "v3.1-unified");
 
     // Verify sf_project_memberships & sf_goal_proposals exist
     const tables = st.controlDb
@@ -884,7 +884,7 @@ await test("T2. Isolated prod control.sqlite v3->v4 lossless migration & SuperFi
     assert.equal(chain.verified, chain.total);
 
     const edition = st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get();
-    assert.equal(String(edition?.value ?? ""), "v2.5-unified");
+    assert.equal(String(edition?.value ?? ""), "v3.1-unified");
 
     // Verify `SuperFish自进化` PM auto-backfilled into `sf_project_memberships`
     const sfProj = st.controlDb
@@ -1329,12 +1329,14 @@ await test("T6. RBAC matrix across Worker, Leader (same vs cross stream) and PM 
       "ROLE_PERMISSION_DENIED",
     );
 
-    // 6b. Leader A: ALLOWED inside Stream A (upsert_kr, bind_root, spawn_worker)
+    // 6b. Leader A: inside Stream A (old upsert_kr is DEPRECATED_ACTION — AI can only propose via
+    // superfish_propose_key_result; bind_root, spawn_worker still allowed)
     const ldKr = await manageTool.execute(
       { projectKey: fx.proj.key, action: "upsert_kr", streamId: fx.streamA.streamId, title: "完成 API 联调" },
       leaderAExec,
     );
-    assert.equal(ldKr.ok, true);
+    assert.equal(ldKr.ok, false);
+    assert.equal(ldKr.error, "DEPRECATED_ACTION");
     const ldBind = await manageTool.execute(
       { projectKey: fx.proj.key, action: "bind_root", streamId: fx.streamA.streamId, path: "I:/work/stream-a-repo", label: "研发子仓" },
       leaderAExec,
@@ -2211,24 +2213,35 @@ await test("T14. [O2+Y5 Adversarial] Leader cannot hijack another stream's KR; c
     const manageTool = host.registeredTools.get("superfish_manage_project");
     assert.ok(manageTool);
 
-    // Seed KR on Stream B, Stream A, and Project-level (streamId=null)
-    const krB = engine.upsertKeyResult({
+    // Seed KR on Stream B, Stream A, and Project-level (streamId=null) — Owner-created active KRs.
+    const krB = engine.createKeyResult({
       projectKey: fx.proj.key,
       streamId: fx.streamB.streamId,
       title: "内容线原始KR",
+      deliverable: "内容线交付物",
+      visibleOutcome: "内容线可见结果",
       acceptance: "保持不变",
+      requiredKinds: ["link"],
       actorId: "owner",
     }).data;
-    const krProj = engine.upsertKeyResult({
+    const krProj = engine.createKeyResult({
       projectKey: fx.proj.key,
       streamId: null,
       title: "项目级总KR",
+      deliverable: "项目级交付物",
+      visibleOutcome: "项目级可见结果",
+      acceptance: "项目级验收",
+      requiredKinds: ["link"],
       actorId: "owner",
     }).data;
-    const krA = engine.upsertKeyResult({
+    const krA = engine.createKeyResult({
       projectKey: fx.proj.key,
       streamId: fx.streamA.streamId,
       title: "研发线原始KR",
+      deliverable: "研发线交付物",
+      visibleOutcome: "研发线可见结果",
+      acceptance: "研发线验收",
+      requiredKinds: ["link"],
       actorId: "owner",
     }).data;
 
@@ -2271,7 +2284,7 @@ await test("T14. [O2+Y5 Adversarial] Leader cannot hijack another stream's KR; c
     assert.equal(krProjAfter.streamId, null, "krProj.streamId must remain null");
     assert.equal(krProjAfter.title, "项目级总KR", "krProj.title must remain unchanged");
 
-    // Positive control: Leader A CAN update its own Stream A KR
+    // v3.1: even for its own Stream A KR, old upsert_kr is DEPRECATED_ACTION (AI must propose).
     const ownUpdate = await manageTool.execute(
       {
         projectKey: fx.proj.key,
@@ -2282,8 +2295,8 @@ await test("T14. [O2+Y5 Adversarial] Leader cannot hijack another stream's KR; c
       },
       leaderAExec,
     );
-    assert.equal(ownUpdate.ok, true);
-    assert.equal(ownUpdate.keyResult.title, "研发线更新后KR");
+    assert.equal(ownUpdate.ok, false);
+    assert.equal(ownUpdate.error, "DEPRECATED_ACTION");
 
     // Y5: Cross-project session sharing pmBot.botId & casual unbound session sharing pmBot.botId
     // MUST NOT inherit pinned PM governance rights on `fx.proj`!

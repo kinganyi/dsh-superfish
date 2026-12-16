@@ -207,7 +207,18 @@ export async function tryHandleProjectsRoutes(rctx: RouteContext): Promise<boole
     const parsedBody = await rctx.readJsonBodyOrReply();
     if (!parsedBody) return true;
     const b = parsedBody.body;
-    const requestedKind = ["human", "bot", "worker", "panel"].includes(String(b.actorKind))
+    const rawPurpose = b.purpose === undefined || b.purpose === null || String(b.purpose).trim() === ""
+      ? "workspace"
+      : String(b.purpose).trim();
+    if (rawPurpose !== "workspace" && rawPurpose !== "artifacts") {
+      rctx.sendJson(400, false, null, { code: "INVALID_ROOT_PURPOSE", message: "roots.purpose 仅支持 workspace | artifacts" });
+      return true;
+    }
+    const purpose = rawPurpose as "workspace" | "artifacts";
+    // artifacts evidence areas are Owner-only (requireOwner above + strict human attribution).
+    const requestedKind = purpose === "artifacts"
+      ? "human"
+      : ["human", "bot", "worker", "panel"].includes(String(b.actorKind))
       ? (String(b.actorKind) as "human" | "bot" | "worker" | "panel")
       : (isOwner ? "human" : "panel");
     const actor = rctx.actorFromBody(b, isOwner);
@@ -217,14 +228,16 @@ export async function tryHandleProjectsRoutes(rctx: RouteContext): Promise<boole
         path: String(b.path ?? ""),
         label: typeof b.label === "string" ? b.label : undefined,
         streamId: typeof b.streamId === "string" && b.streamId.trim() ? b.streamId.trim() : null,
+        purpose,
         actorKind: requestedKind,
         actorId: actor,
+        humanApprovalVerified: purpose === "artifacts" ? isOwner : undefined,
         attribution: {
           actorKind: requestedKind,
           actorId: actor,
           onBehalfOf: requestedKind === "human" ? "human:owner" : null,
           recordedBy: "panel:http",
-          delegationRef: null,
+          delegationRef: purpose === "artifacts" ? "human_gate:project.kr.artifact_root" : null,
         },
       }),
       201,
@@ -459,41 +472,6 @@ export async function tryHandleProjectsRoutes(rctx: RouteContext): Promise<boole
         rctx.panelAttribution(isOwner, actor),
       ),
     );
-    return true;
-  }
-
-  if (method === "POST" && seg.length === 3 && seg[0] === "projects" && seg[2] === "key-results" && SAFE_ID_RE.test(seg[1]!)) {
-    if (!rctx.requireOwner()) return true;
-    const parsedBody = await rctx.readJsonBodyOrReply();
-    if (!parsedBody) return true;
-    const b = parsedBody.body;
-    const actor = rctx.actorFromBody(b, isOwner);
-    const attr = rctx.panelAttribution(isOwner, actor);
-    const st = ["pending", "in_progress", "at_risk", "achieved"].includes(String(b.status))
-      ? (String(b.status) as "pending" | "in_progress" | "at_risk" | "achieved")
-      : "pending";
-    await rctx.respondDomain(
-      deps.engine.upsertKeyResult({
-        projectKey: seg[1]!,
-        krId: typeof b.krId === "string" ? b.krId : undefined,
-        streamId: typeof b.streamId === "string" && b.streamId.trim() ? b.streamId.trim() : null,
-        title: String(b.title ?? ""),
-        acceptance: typeof b.acceptance === "string" ? b.acceptance : undefined,
-        status: st,
-        ownerBotId: typeof b.ownerBotId === "string" && b.ownerBotId.trim() ? b.ownerBotId.trim() : null,
-        progressPct: typeof b.progressPct === "number" ? b.progressPct : undefined,
-        actorKind: attr.actorKind,
-        actorId: actor,
-        attribution: attr.attribution,
-      }),
-      201,
-    );
-    return true;
-  }
-
-  if (method === "DELETE" && seg.length === 2 && seg[0] === "key-results" && SAFE_ID_RE.test(seg[1]!)) {
-    if (!rctx.requireOwner()) return true;
-    await rctx.respondDomain(deps.engine.deleteKeyResult(seg[1]!));
     return true;
   }
 

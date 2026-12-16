@@ -32,6 +32,7 @@ import { CorpusTieringScheduler } from "../app/corpus-tiering-scheduler.ts";
 import { DEFAULT_CORPUS_TIERING_CONFIG } from "../domain/corpus-v3.ts";
 import { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
 import { EffectsOutbox } from "../app/effects-outbox.ts";
+import { createKrDeliveryVerifier, resolveKrArtifactMaxBytes } from "../app/kr-delivery-verifier.ts";
 import { detectSubagentFromHostRecord, extractHostSessionId } from "../app/host-session-identity.ts";
 import type {
   DshAgentDefaultModelLike,
@@ -211,6 +212,36 @@ export {
   validateProjectRoleProvisionDraft,
   type NormalizedProjectRoleProvision,
 } from "../domain/role-provisioning.ts";
+export {
+  DEFAULT_KR_ARTIFACT_MAX_BYTES,
+  DEFAULT_KR_STALE_AFTER_HOURS,
+  KR_DELIVERY_KINDS,
+  KR_DELIVERY_LIFECYCLES,
+  KR_LIFECYCLES,
+  KR_PROPOSAL_KINDS,
+  KR_PROPOSAL_STATUSES,
+  MAX_KR_LINK_LENGTH,
+  canSubmitKrDelivery,
+  deriveKrNudgeReason,
+  evaluateKrEvidenceAcceptance,
+  isValidKrLifecycleTransition,
+  krLifecycleAllowsSubmission,
+  normalizeDueAt,
+  normalizeOpenQuestions,
+  parseDeliverableSpec,
+  parseStoredDeliverableSpec,
+  serializeDeliverableSpec,
+  validateArtifactTargetSyntax,
+  validateKrDefinitionFields,
+  validateLinkTarget,
+} from "../domain/kr-governance.ts";
+export {
+  createKrDeliveryVerifier,
+  resolveKrArtifactMaxBytes,
+  verifyKrArtifactRoot,
+  verifyKrDeliveryTarget,
+} from "../app/kr-delivery-verifier.ts";
+export { tryHandleProjectsKrRoutes } from "./routes/projects-kr-routes.ts";
 export { buildGovernanceToolDefinitions, type GovernanceToolsDeps } from "./governance-tools.ts";
 export { buildSessionToolDefinitions, type SessionToolsDeps } from "./session-tools.ts";
 export { buildMemoryToolDefinitions, type MemoryToolsDeps } from "./memory-tools.ts";
@@ -337,6 +368,8 @@ export interface SuperfishPluginConfig {
   readonly corpusPreferDirect?: boolean;
   /** Strictly require >= 1 registered project root for `cwd_policy=project_root` executors (default true in production, false in `applyForTest`). */
   readonly strictExecutorProjectRoots?: boolean;
+  /** v3.1: max bytes for one artifacts-area KR delivery file (default 100 MiB; env SUPERFISH_KR_ARTIFACT_MAX_BYTES). */
+  readonly krArtifactMaxBytes?: number;
 }
 
 export interface SuperfishRuntimeHandle {
@@ -621,7 +654,11 @@ function bootRuntime(
   let disposed = false;
   const isDisposed = (): boolean => disposed;
 
-  const engine = new SuperfishEngine(storage);
+  const engine = new SuperfishEngine(storage, {
+    krDeliveryVerifier: createKrDeliveryVerifier({
+      maxFileSizeBytes: resolveKrArtifactMaxBytes(config.krArtifactMaxBytes),
+    }),
+  });
   const outbox = new EffectsOutbox();
   const panelEngine: EngineForPanel = engine;
   const runtimeEngine: EngineForRuntime = engine;

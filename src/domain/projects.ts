@@ -4,6 +4,13 @@
  */
 import type { TimelineMeasure } from "./timeline.ts";
 import type { GoalProposalView, ProjectMembershipView } from "./project-governance.ts";
+import type {
+  KrDeliverableSpec,
+  KrDeliveryKind,
+  KrDeliveryView,
+  KrLifecycle,
+  KrProposalView,
+} from "./kr-governance.ts";
 import { isSameOrSubPathKey, normalizePathKey } from "./path-utils.ts";
 
 export interface ProjectRootView {
@@ -15,6 +22,8 @@ export interface ProjectRootView {
   readonly label: string;
   readonly addedBy: string;
   readonly createdAt: string;
+  /** v3.1: `workspace` (cwd binding) or `artifacts` (Owner-bound evidence area). */
+  readonly purpose: "workspace" | "artifacts";
 }
 
 export interface ProjectKeyResultView {
@@ -24,13 +33,35 @@ export interface ProjectKeyResultView {
   readonly streamName: string | null;
   readonly title: string;
   readonly acceptance: string;
+  /** Legacy read-only compatibility status; never written by new APIs, never drives completion. */
   readonly status: "pending" | "in_progress" | "at_risk" | "achieved";
   readonly ownerBotId: string | null;
   readonly ownerBotName: string | null;
+  /** Legacy read-only compatibility percentage; never written by new APIs. */
   readonly progressPct: number;
   readonly updatedBy: string;
   readonly createdAt: string;
   readonly updatedAt: string;
+  // ── v3.1 KR governance (authoritative lifecycle & Owner-approved definition) ──
+  readonly lifecycle: KrLifecycle;
+  readonly version: number;
+  readonly deliverable: string;
+  readonly visibleOutcome: string;
+  readonly deliverableSpec: KrDeliverableSpec;
+  readonly requiredKinds: readonly KrDeliveryKind[];
+  readonly minValidDeliveries: number;
+  readonly approvedBy: string | null;
+  readonly approvedAt: string | null;
+  readonly achievedBy: string | null;
+  readonly achievedAt: string | null;
+  readonly dueAt: string | null;
+  readonly sourceProposalId: string | null;
+  readonly retiredBy: string | null;
+  readonly retiredAt: string | null;
+  readonly openProposalCount: number;
+  readonly pendingDeliveryCount: number;
+  readonly validDeliveryCount: number;
+  readonly latestDeliveryAt: string | null;
 }
 
 export interface QuestionOptionSpec {
@@ -177,6 +208,8 @@ export interface ProjectPatrolReport {
     readonly total: number;
     readonly achieved: number;
     readonly atRisk: number;
+    readonly legacyUnreviewed?: number;
+    readonly pendingAcceptance?: number;
   };
 }
 
@@ -404,6 +437,8 @@ export interface DeleteProjectImpact {
   readonly detachedDocs: number;
   readonly removedRoots: number;
   readonly removedKeyResults: number;
+  readonly removedKrDeliveries?: number;
+  readonly removedKrProposals?: number;
   readonly archivedRooms: number;
   readonly detachedTickets: number;
 }
@@ -433,6 +468,12 @@ export interface ProjectDetailView {
   readonly questionTickets: readonly QuestionTicketView[];
   readonly memberships?: readonly ProjectMembershipView[];
   readonly goalProposals?: readonly GoalProposalView[];
+  /** v3.1: pending/decided KR definition proposals (newest first). */
+  readonly krProposals?: readonly KrProposalView[];
+  /** v3.1: all delivery evidence rows for the project (history preserved, newest first). */
+  readonly krDeliveries?: readonly KrDeliveryView[];
+  /** v3.1: roots explicitly bound with purpose='artifacts'. */
+  readonly artifactRoots?: readonly ProjectRootView[];
 }
 
 export interface DiffLine {

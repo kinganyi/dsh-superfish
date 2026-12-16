@@ -61,6 +61,20 @@ import type {
   ProjectMembershipView,
   RoomSteeringHopStats,
 } from "./project-governance.ts";
+import type {
+  KrAcceptDeliveryStoreResult,
+  KrAdoptLegacyStoreInput,
+  KrCreateStoreInput,
+  KrDeliverySubmitStoreInput,
+  KrDeliveryView,
+  KrNudgeCandidateView,
+  KrProposalCreateInput,
+  KrProposalEdits,
+  KrProposalStatus,
+  KrProposalView,
+  KrSettleProposalStoreResult,
+  KrUpdateDefinitionStoreInput,
+} from "./kr-governance.ts";
 import type { ObservedSummary, UtilityScore } from "./function-scorecard.ts";
 
 export interface AnalysisBatchReport extends AnalysisBatchItems {
@@ -489,6 +503,7 @@ export interface StoragePort {
     readonly label?: string;
     readonly streamId?: string | null;
     readonly addedBy: string;
+    readonly purpose?: "workspace" | "artifacts";
   }): ProjectRootView | null;
   removeProjectRoot(projectKey: string, rootId: string): boolean;
   createStream(params: {
@@ -636,6 +651,56 @@ export interface StoragePort {
     actorId: string,
     note?: string,
   ): { readonly proposal: GoalProposalView; readonly appliedDoc: DocRecordView | null } | null;
+
+  // ── v3.1 KR governance: Owner-gated definitions & delivery evidence references ──
+  getKeyResult(krId: string): ProjectKeyResultView | null;
+  listKrProposals(projectKeyOrId: string, status?: KrProposalStatus): readonly KrProposalView[];
+  getKrProposal(proposalId: string): KrProposalView | null;
+  createKrProposal(params: KrProposalCreateInput): KrProposalView | null;
+  rejectKrProposal(proposalId: string, actorId: string, note: string): KrProposalView | null;
+  settleKrProposalApproval(
+    proposalId: string,
+    actorId: string,
+    edits: KrProposalEdits | null,
+    note: string,
+  ): KrSettleProposalStoreResult | null;
+  adoptLegacyKr(
+    params: KrAdoptLegacyStoreInput,
+  ): { readonly proposal: KrProposalView; readonly keyResult: ProjectKeyResultView } | null;
+  createKr(params: KrCreateStoreInput): ProjectKeyResultView | null;
+  updateKrDefinition(params: KrUpdateDefinitionStoreInput): ProjectKeyResultView | null;
+  getKrDelivery(deliveryId: string): KrDeliveryView | null;
+  listKrDeliveries(krId: string): readonly KrDeliveryView[];
+  listKrDeliveriesByProject(projectId: string): readonly KrDeliveryView[];
+  submitKrDeliveryRow(
+    params: KrDeliverySubmitStoreInput,
+  ): { readonly delivery: KrDeliveryView; readonly keyResult: ProjectKeyResultView };
+  acceptKrDeliveryRow(params: {
+    readonly krId: string;
+    readonly deliveryId: string;
+    readonly actorId: string;
+    readonly note: string;
+  }): KrAcceptDeliveryStoreResult;
+  rejectKrDeliveryRow(params: {
+    readonly krId: string;
+    readonly deliveryId: string;
+    readonly actorId: string;
+    readonly note: string;
+  }): { readonly delivery: KrDeliveryView; readonly keyResult: ProjectKeyResultView };
+  withdrawKrDeliveryRow(params: {
+    readonly deliveryId: string;
+    readonly actorId: string;
+  }): { readonly delivery: KrDeliveryView; readonly keyResult: ProjectKeyResultView };
+  updateKrDeliveryCheck(
+    deliveryId: string,
+    patch: { readonly validationStatus: "valid" | "invalid"; readonly validation: Record<string, unknown>; readonly checkedAt: string },
+  ): KrDeliveryView | null;
+  retireKrRow(params: { readonly krId: string; readonly actorId: string }): ProjectKeyResultView | null;
+  reopenKrRow(params: { readonly krId: string; readonly actorId: string }): ProjectKeyResultView | null;
+  listKrNudgeCandidates(
+    projectKeyOrId: string | null,
+    options?: { readonly now?: string; readonly staleAfterHours?: number },
+  ): readonly KrNudgeCandidateView[];
 
   // ── M2: BOT x Function Binary Ontology, Writers, Cases & Skills ─────────
   listBots(): readonly BotDetailView[];

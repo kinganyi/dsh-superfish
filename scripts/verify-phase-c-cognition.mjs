@@ -458,7 +458,7 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       assert.equal(migrated.memoryDb.prepare("PRAGMA foreign_key_check").all().length, 0);
       assert.equal(
         String(migrated.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value),
-        "v2.5-unified",
+        "v3.1-unified",
       );
       assert.equal(
         String(migrated.memoryDb.prepare("SELECT value FROM mem_meta WHERE key = 'schema_edition'").get()?.value),
@@ -500,7 +500,7 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
 
       assert.equal(
         String(st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value),
-        "v2.5-unified",
+        "v3.1-unified",
       );
       assert.equal(
         String(st.memoryDb.prepare("SELECT value FROM mem_meta WHERE key = 'schema_edition'").get()?.value),
@@ -534,8 +534,8 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
   }
 });
 
-// ── T2: Phase C1 superfish_remember positive/negative closed loop + 22 tools real host validation ──
-await test("T2. Phase C1 superfish_remember closed loop, supersedes atomicity, 22 tools real validator & Proxy blocks", async () => {
+// ── T2: Phase C1 superfish_remember positive/negative closed loop + 24 tools real host validation ──
+await test("T2. Phase C1 superfish_remember closed loop, supersedes atomicity, 24 tools real validator & Proxy blocks", async () => {
   const dir = makeTempDir("t2-remember");
   const host = createMockHost({ validateToolsWithRealHost: true });
   const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
@@ -543,7 +543,7 @@ await test("T2. Phase C1 superfish_remember closed loop, supersedes atomicity, 2
     const { engine } = handle;
     const proxy = createToolsEngineProxy(engine);
 
-    // 2a. Verify all 22 tools pass real DSH assertToolDefinition & assertSupportedJsonSchema
+    // 2a. Verify all 24 tools pass real DSH assertToolDefinition & assertSupportedJsonSchema
     const all22 = buildAllSuperfishToolDefinitions({
       engine: proxy,
       questionRouter: handle.questionRouter,
@@ -551,9 +551,9 @@ await test("T2. Phase C1 superfish_remember closed loop, supersedes atomicity, 2
       channelNotifier: handle.channelNotifier,
       outbox: handle.outbox,
     });
-    assert.equal(all22.length, 22, `Expected 22 native tools, got ${all22.length}`);
-    assert.equal(host.registeredTools.size, 22);
-    assert.ok(all22.some((d) => d.name === "superfish_record_function_outcome"), "22nd outcome tool must be present");
+    assert.equal(all22.length, 24, `Expected 24 native tools, got ${all22.length}`);
+    assert.equal(host.registeredTools.size, 24);
+    assert.ok(all22.some((d) => d.name === "superfish_record_function_outcome"), "outcome tool must be present");
     assert.equal(handle.toolRegistrationErrors.length, 0);
     for (const def of all22) {
       validateToolWithRealHost(def);
