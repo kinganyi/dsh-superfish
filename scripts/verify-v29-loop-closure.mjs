@@ -117,12 +117,12 @@ try {
       assert.ok(sampleCols.includes(name), `sf_function_outcome_samples must have column ${name}`);
     }
     const version = Number(readDb((db) => db.prepare("SELECT MAX(version) AS v FROM sf_migrations").get()).v);
-    assert.equal(version, 13, "control migration ledger must be at v13");
+    assert.equal(version, 14, "control migration ledger must be at v14");
     const uq = readDb((db) => db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'uq_sf_func_outcomes_exec'").get());
     assert.ok(uq && /WHERE\s+execution_id\s+IS\s+NOT\s+NULL/i.test(String(uq.sql)), "partial unique index on (revision_id, execution_id) must exist");
     const idx = readDb((db) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_sf_func_outcomes_rev_observed'").get());
     assert.ok(idx, "(revision_id, observed_at) index must exist");
-    console.log("  [A] migration 0011 OK (outcome ledger, boundary snapshot columns; ledger now v13 with KR governance 0013)");
+    console.log("  [A] migration 0011 OK (outcome ledger, boundary snapshot columns; ledger now v14 with KR governance 0013 + patrol follow-ups 0014)");
   }
 
   // ── B. First publish cold start + structure block ───────────────────────────
@@ -1100,8 +1100,8 @@ try {
       channelNotifier: handle.channelNotifier,
       outbox: handle.outbox,
     });
-    assert.equal(defs.length, 24, `expected 24 native tools, got ${defs.length}`);
-    assert.equal(defs[23].name, "superfish_record_function_outcome", "outcome tool must remain the last built-in tool");
+    assert.equal(defs.length, 25, `expected 25 native tools, got ${defs.length}`);
+    assert.equal(defs[24].name, "superfish_record_function_outcome", "outcome tool must remain the last built-in tool");
     const def = defs.find((d) => d.name === "superfish_record_function_outcome");
     assert.ok(def, "superfish_record_function_outcome must be registered");
     const schema = def.parameters;
@@ -1665,7 +1665,7 @@ try {
     console.log("  [L] rendered skill markdown outcome guidance OK");
   }
 
-  console.log("verify-v29-loop-closure PASS (A-L + R1/R2/O1/Y1/Y2/Y4; 24 tools; control v13)");
+  console.log("verify-v29-loop-closure PASS (A-L + R1/R2/O1/Y1/Y2/Y4; 25 tools; control v14)");
 } catch (err) {
   exitCode = 1;
   console.error("verify-v29-loop-closure FAIL:");

@@ -27,9 +27,11 @@
  *   T8. Mutation self-test (control row host flip) - see 1.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
 import { PLUGIN_DIR } from "./toolchain.mjs";
 
@@ -116,7 +118,7 @@ await test("T1. control v9: host_archived/host_blank NOT NULL DEFAULT 0 + visibl
     let st = SqliteStorage.open({ dataDir: dir });
     // Verify the complete schema, including room attachments and revision snapshots.
     const verifySchema = (storage) => {
-      eq(storage.getMigrationHealth().control.version, 13, "control DB must reach exactly v13");
+      eq(storage.getMigrationHealth().control.version, 14, "control DB must reach exactly v14");
       const has = (table, column) => storage.controlDb.prepare("SELECT name FROM pragma_table_info(?) WHERE name = ?").get(table, column);
       expect(Boolean(has("sf_room_messages", "attachments_json")), "room image storage must be available");
       expect(Boolean(has("sf_function_revisions", "boundary_snapshot_at")), "revision snapshots must be available");
@@ -149,65 +151,64 @@ await test("T1. control v9: host_archived/host_blank NOT NULL DEFAULT 0 + visibl
     eq(st.listSessions().length, 1, "a legacy visible root session must stay listed");
     st.close();
 
-    // Real upgrade rehearsal: restore the v8 shape and migration ledger, reopen through the production runner.
-    const db = openSqlite(join(dir, "control.sqlite"));
+    // Real upgrade rehearsal: build a genuine v8 DB (control migrations 1..8 only) in a second temp dir,
+    // seed one legacy root session row, then open through the production migration runner (v8 → v14).
+    // (Dropping columns in-place after v13/v14 ran leaves the v13 columns behind and is not a v8 shape.)
+    const dir8 = makeTempDir("t1-migrate-v8");
     try {
-      db.exec("DROP INDEX IF EXISTS idx_sf_sessions_visible");
-      db.exec("ALTER TABLE sf_sessions DROP COLUMN host_blank");
-      db.exec("ALTER TABLE sf_sessions DROP COLUMN host_archived");
-      db.exec("ALTER TABLE sf_room_messages DROP COLUMN attachments_json");
-      db.exec("ALTER TABLE sf_function_revisions DROP COLUMN covers_json");
-      db.exec("ALTER TABLE sf_function_revisions DROP COLUMN does_not_cover_json");
-      db.exec("ALTER TABLE sf_function_revisions DROP COLUMN boundary_snapshot_at");
-      db.exec("DROP TABLE sf_function_outcome_samples");
-      // v3.1 KR governance (0013): strip its additive tables/indexes/columns too so the
-      // rewound v8 schema replays 0009..0013 cleanly instead of hitting duplicate column names.
-      db.exec("DROP INDEX IF EXISTS idx_sf_kr_deliveries_project");
-      db.exec("DROP INDEX IF EXISTS idx_sf_kr_deliveries_kr");
-      db.exec("DROP TABLE IF EXISTS sf_kr_deliveries");
-      db.exec("DROP INDEX IF EXISTS idx_sf_kr_proposals_kr");
-      db.exec("DROP INDEX IF EXISTS idx_sf_kr_proposals_project");
-      db.exec("DROP TABLE IF EXISTS sf_kr_proposals");
-      db.exec("DROP INDEX IF EXISTS idx_sf_project_roots_purpose");
-      db.exec("ALTER TABLE sf_project_roots DROP COLUMN purpose");
-      db.exec("DROP INDEX IF EXISTS idx_sf_project_kr_source_proposal");
-      db.exec("DROP INDEX IF EXISTS idx_sf_project_kr_lifecycle");
-      for (const col of [
-        "lifecycle",
-        "version",
-        "deliverable",
-        "visible_outcome",
-        "deliverable_spec_json",
-        "approved_by",
-        "approved_at",
-        "achieved_by",
-        "achieved_at",
-        "due_at",
-        "source_proposal_id",
-        "retired_by",
-        "retired_at",
-      ]) {
-        db.exec(`ALTER TABLE sf_project_key_results DROP COLUMN ${col}`);
+      const migDir = join(PLUGIN_DIR, "lib", "migrations", "control");
+      const files = readdirSync(migDir).filter((f) => /^\d+_.+\.sql$/.test(f)).sort();
+      let applied = 0;
+      const raw = new DatabaseSync(join(dir8, "control.sqlite"));
+      try {
+        raw.exec("PRAGMA foreign_keys = OFF;");
+        for (const f of files) {
+          const ver = Number.parseInt(f.split("_")[0], 10);
+          if (ver > 8) continue;
+          const sql = readFileSync(join(migDir, f), "utf8").replace(/\r\n/g, "\n");
+          raw.exec(sql);
+          raw.prepare("INSERT INTO sf_migrations (version,name,checksum,applied_at) VALUES (?,?,?,?)").run(
+            ver, f, createHash("sha256").update(Buffer.from(sql, "utf8")).digest("hex"), new Date().toISOString(),
+          );
+          applied += 1;
+        }
+        eq(applied, 8, "expected 8 control migrations in the v8 upgrade fixture");
+        raw.exec("PRAGMA user_version = 8;");
+        const now = new Date().toISOString();
+        raw.prepare("INSERT INTO sf_bots (bot_id,name,scope_kind,scope_id,created_at) VALUES (?,?,?,?,?)")
+          .run("bot_legacy_root", "旧库根 BOT", "project", "legacy", now);
+        raw.prepare(
+          "INSERT INTO sf_sessions (session_uid,host,session_id,bot_id,title,status,opened_at) VALUES (?,?,?,?,?,?,?)",
+        ).run("ses_legacy_root", "dsh", "legacy-root", "bot_legacy_root", "旧库根会话", "active", now);
+      } finally {
+        raw.close();
       }
-      db.prepare("DELETE FROM sf_migrations WHERE version >= 9").run();
-      db.exec("PRAGMA user_version = 8");
-    } finally {
-      db.close();
-    }
 
-    st = SqliteStorage.open({ dataDir: dir });
-    try {
-      verifySchema(st);
-      cols = readCols(st);
-      expect(cols.has("host_archived") && cols.has("host_blank"), "upgrade must re-add both visibility columns");
-      eq(st.listSessions().length, 1, "existing rows must survive the v8 -> v9 upgrade and stay visible");
-      const upgraded = st.controlDb
-        .prepare("SELECT host_archived, host_blank FROM sf_sessions WHERE session_id = 'legacy-root'")
-        .get();
-      eq(Number(upgraded.host_archived), 0, "upgraded legacy row must default to visible (host_archived=0)");
-      eq(Number(upgraded.host_blank), 0, "upgraded legacy row must default to visible (host_blank=0)");
+      st = SqliteStorage.open({ dataDir: dir8 });
+      try {
+        verifySchema(st);
+        cols = readCols(st);
+        expect(cols.has("host_archived") && cols.has("host_blank"), "upgrade must re-add both visibility columns");
+        eq(st.listSessions().length, 1, "existing rows must survive the v8 -> v14 upgrade and stay visible");
+        const upgraded = st.controlDb
+          .prepare("SELECT host_archived, host_blank FROM sf_sessions WHERE session_id = 'legacy-root'")
+          .get();
+        eq(Number(upgraded.host_archived), 0, "upgraded legacy row must default to visible (host_archived=0)");
+        eq(Number(upgraded.host_blank), 0, "upgraded legacy row must default to visible (host_blank=0)");
+        eq(
+          Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 14").get().n),
+          1,
+          "v14 patrol follow-ups migration applied exactly once during the v8 -> v14 upgrade",
+        );
+        expect(
+          Boolean(st.controlDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sf_patrol_followups'").get()),
+          "v14 sf_patrol_followups table exists after the real upgrade",
+        );
+      } finally {
+        st.close();
+      }
     } finally {
-      st.close();
+      safeRm(dir8);
     }
   } finally {
     safeRm(dir);

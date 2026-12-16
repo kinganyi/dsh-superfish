@@ -977,6 +977,108 @@ export function buildGovernanceToolDefinitions(
     },
 
     {
+      name: "superfish_respond_patrol_followup",
+      description:
+        "专属回应巡检催办项（仅被催办的本线 active 负责人；指派给 PM 的项仅项目 active PM 可回应；worker/跨线/无关 bot/冒充拒绝）。"
+        + " outcome=goal_formed：须先通过 KR 人审流程提交/更新本线关键成果 KR 提案（proposed），或引用本线已认可 KR（active/rework/pending_acceptance 等）；"
+        + "携带 goalRef（本线 KR 或 KR 提案 ID）且该成果/提案必须新于催办创建。此时催办项进入「已形成目标（待 Owner 认可）」。"
+        + " outcome=no_goal：必须填写非空 explanation，说明当前为何不存在这方面目标；系统会在同一 thread 写入负责人回复并 @role:pm 通知 PM（PM 无会话/不可达时如实记录为未送达）。"
+        + " 本工具不能创建/催办/关闭催办项；关闭仅由 Owner 在面板操作，回应不等于关闭。",
+      parameters: {
+        type: "object",
+        properties: {
+          followupId: { type: "string", description: "巡检催办项 ID（followupId）" },
+          outcome: { type: "string", enum: ["goal_formed", "no_goal"], description: "goal_formed=已形成/更新本线 KR 目标（待 Owner 认可）；no_goal=说明当前无目标" },
+          explanation: { type: "string", description: "outcome=no_goal 时必填：非空说明（为何当前没有这方面目标）" },
+          goalRef: {
+            type: "object",
+            properties: {
+              kind: { type: "string", enum: ["key_result"], description: "目标引用类型：key_result（本线 KR 或 KR 提案）" },
+              id: { type: "string", description: "本线 KR ID 或 KR 提案 ID" },
+              krId: { type: "string", description: "可选：KR ID 简写（同 id）" },
+            },
+          },
+          krId: { type: "string", description: "可选：goalRef.id 的顶层简写（本线 KR 或 KR 提案 ID）" },
+          callerBotId: { type: "string", description: "可选：发起回应的 BOT ID（宿主会话自动校对防冒充）" },
+        },
+        required: ["followupId", "outcome"],
+      },
+      output: defaultOutput,
+      async execute(args: Record<string, unknown>, exec?: DshToolExecContextLike) {
+        const actor = resolveTrustedToolActor(
+          deps.engine,
+          exec,
+          args.callerBotId,
+          "superfish_respond_patrol_followup",
+          { sensitive: true },
+        );
+        if (!actor.ok) {
+          return toolErrorResponse("superfish_respond_patrol_followup", actor.error, actor.message);
+        }
+        const res = deps.engine.respondPatrolFollowup({
+          followupId: String(args.followupId ?? ""),
+          outcome: String(args.outcome ?? ""),
+          explanation: args.explanation,
+          goalRef: args.goalRef,
+          krId: args.krId,
+          actorId: actor.actorId,
+          actorSessionUid: actor.sessionUid,
+          hostSessionId: actor.hostSessionId,
+          delegationRef: actor.delegationRef,
+          recordedBy: "tool:superfish_respond_patrol_followup",
+        });
+        if (!res.ok) {
+          return toolErrorResponse("superfish_respond_patrol_followup", res.code, res.message, {
+            delegationRef: actor.delegationRef,
+          });
+        }
+        if (res.effects.length > 0 && deps.outbox) {
+          try {
+            await deps.outbox.flush(res.effects);
+          } catch {
+            /* delivery state below is read from persisted message/row, never assumed */
+          }
+        }
+        let followup = res.data.followup;
+        if (
+          followup.lastDeliveryStatus === "pending"
+          && followup.messageId
+          && followup.roomId
+          && deps.steeringDispatcher
+        ) {
+          try {
+            await deps.steeringDispatcher.dispatchSteeringMessage({
+              roomId: followup.roomId,
+              messageId: followup.messageId,
+              projectId: followup.projectId,
+            });
+          } catch {
+            /* keep pending + lastError */
+          }
+        }
+        const freshRes = deps.engine.getPatrolFollowup(followup.followupId);
+        if (freshRes.ok) followup = freshRes.data;
+        const msgId = res.data.message?.messageId ?? null;
+        const msgRes = msgId ? deps.engine.getRoomMessage(msgId) : null;
+        const message = msgRes && msgRes.ok ? msgRes.data : res.data.message;
+        return toLosslessJsonObject({
+          ok: true,
+          outcome: res.data.outcome,
+          followup,
+          status: followup.status,
+          goalRef: followup.goalRef,
+          explanation: followup.explanation,
+          responseMessageId: followup.responseMessageId,
+          lastDeliveryStatus: followup.lastDeliveryStatus,
+          lastError: followup.lastError,
+          message,
+          recordedBy: "tool:superfish_respond_patrol_followup",
+          delegationRef: actor.delegationRef,
+        });
+      },
+    },
+
+    {
       name: "superfish_read_steering",
       description:
         "读取指定 SuperFish 项目「项目推进组」的最新消息记录（可按 threadId 过滤讨论串，最多 50 条），获取上下文与 threadId 后再发言跟进。",

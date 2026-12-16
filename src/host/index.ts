@@ -242,6 +242,20 @@ export {
   verifyKrDeliveryTarget,
 } from "../app/kr-delivery-verifier.ts";
 export { tryHandleProjectsKrRoutes } from "./routes/projects-kr-routes.ts";
+export { tryHandleProjectsPatrolRoutes } from "./routes/projects-patrol-routes.ts";
+export {
+  PATROL_CLOSE_REASONS,
+  PATROL_URGE_COOLDOWN_MS,
+  PATROL_URGE_MAX_PER_WINDOW,
+  PATROL_URGE_WINDOW_MS,
+  buildOverlapReminderKey,
+  buildPatrolReminders,
+  buildStreamReminderKey,
+  deriveStreamAlert,
+  normalizeCloseReason,
+  normalizeExplanation,
+  normalizeScopeKey,
+} from "../domain/patrol-followups.ts";
 export { buildGovernanceToolDefinitions, type GovernanceToolsDeps } from "./governance-tools.ts";
 export { buildSessionToolDefinitions, type SessionToolsDeps } from "./session-tools.ts";
 export { buildMemoryToolDefinitions, type MemoryToolsDeps } from "./memory-tools.ts";

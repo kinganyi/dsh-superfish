@@ -50,7 +50,7 @@ check("lib/client.js exists & non-empty", sizeOf(clientPath) > 0, `size=${sizeOf
 check("lib/index.d.ts exists & non-empty", sizeOf(dtsPath) > 0, `size=${sizeOf(dtsPath)}`);
 check("lib/corpus-worker.js exists & non-empty", sizeOf(corpusWorkerPath) > 0, `size=${sizeOf(corpusWorkerPath)}`);
 
-// The full shipped migration set (24 SQL files / 3 databases). Every one of these MUST be present
+// The full shipped migration set (25 SQL files / 3 databases: control 14, memory 8, corpus 3). Every one of these MUST be present
 // in `lib/migrations/` — a missing file silently degrades a fresh install to an older schema, so
 // this list is part of the artifact fingerprint contract, not a convenience.
 const requiredMigrations = [
@@ -67,6 +67,7 @@ const requiredMigrations = [
   "migrations/control/0011_v29_loop_closure.sql",
   "migrations/control/0012_v30_steering_delivery_honesty.sql",
   "migrations/control/0013_v31_kr_governance.sql",
+  "migrations/control/0014_v31_patrol_followups.sql",
   "migrations/memory/0001_v21_memory.sql",
   "migrations/memory/0002_v23_memory_hardening.sql",
   "migrations/memory/0003_v24_memory_sharing.sql",
@@ -80,9 +81,9 @@ const requiredMigrations = [
   "migrations/corpus/0004_v26_perf_indexes.sql",
 ];
 check(
-  "shipped migration manifest is complete (24 SQL files)",
-  requiredMigrations.length === 24,
-  `expected 24 migrations, manifest lists ${String(requiredMigrations.length)}`,
+  "shipped migration manifest is complete (25 SQL files)",
+  requiredMigrations.length === 25,
+  `expected 25 migrations, manifest lists ${String(requiredMigrations.length)}`,
 );
 for (const m of requiredMigrations) {
   check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);

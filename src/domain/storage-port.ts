@@ -75,6 +75,13 @@ import type {
   KrSettleProposalStoreResult,
   KrUpdateDefinitionStoreInput,
 } from "./kr-governance.ts";
+import type {
+  PatrolCloseReason,
+  PatrolFollowupInsertInput,
+  PatrolFollowupStatus,
+  PatrolFollowupView,
+  PatrolUrgeView,
+} from "./patrol-followups.ts";
 import type { ObservedSummary, UtilityScore } from "./function-scorecard.ts";
 
 export interface AnalysisBatchReport extends AnalysisBatchItems {
@@ -701,6 +708,60 @@ export interface StoragePort {
     projectKeyOrId: string | null,
     options?: { readonly now?: string; readonly staleAfterHours?: number },
   ): readonly KrNudgeCandidateView[];
+
+  // ── v3.1 Patrol follow-ups (persistent, owner-gated) ─────────────────────
+  getPatrolFollowup(followupId: string): PatrolFollowupView | null;
+  getActivePatrolFollowup(projectId: string, conditionKey: string): PatrolFollowupView | null;
+  listPatrolFollowups(
+    projectId: string,
+    options?: { readonly status?: "active" | "all" },
+  ): readonly PatrolFollowupView[];
+  listPatrolFollowupUrges(followupId: string): readonly PatrolUrgeView[];
+  insertPatrolFollowup(input: PatrolFollowupInsertInput): PatrolFollowupView | null;
+  insertPatrolFollowupUrge(params: {
+    readonly followupId: string;
+    readonly urgeNo: number;
+    readonly messageId: string | null;
+    readonly actorId: string;
+    readonly createdAt: string;
+  }): void;
+  updatePatrolFollowupAfterMessage(params: {
+    readonly followupId: string;
+    readonly messageId: string;
+    readonly threadId: string;
+    readonly urgeCount: number;
+    readonly lastUrgedAt: string;
+    readonly status: PatrolFollowupStatus;
+    readonly updatedAt: string;
+  }): void;
+  updatePatrolFollowupDeliveryState(params: {
+    readonly followupId: string;
+    readonly status?: PatrolFollowupStatus;
+    readonly lastDeliveryStatus: string | null;
+    readonly lastError: string | null;
+    readonly updatedAt: string;
+  }): void;
+  updatePatrolFollowupResponse(params: {
+    readonly followupId: string;
+    readonly status: "goal_formed" | "explained";
+    readonly goalRefKind: "key_result" | null;
+    readonly goalRefId: string | null;
+    readonly explanation: string;
+    readonly responseByBotId: string;
+    readonly responseAt: string;
+    readonly responseMessageId: string | null;
+    readonly threadId?: string | null;
+    readonly lastDeliveryStatus: string | null;
+    readonly lastError: string | null;
+    readonly updatedAt: string;
+  }): void;
+  closePatrolFollowupRow(params: {
+    readonly followupId: string;
+    readonly actorId: string;
+    readonly closeReason: PatrolCloseReason;
+    readonly closeNote: string;
+    readonly closedAt: string;
+  }): boolean;
 
   // ── M2: BOT x Function Binary Ontology, Writers, Cases & Skills ─────────
   listBots(): readonly BotDetailView[];

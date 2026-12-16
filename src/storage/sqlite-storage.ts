@@ -71,6 +71,7 @@ import type { DbMigrationHealth, OverviewSummary } from "../domain/types.ts";
 import { CorpusV3Store } from "./corpus-v3-store.ts";
 import { DirLock } from "./dir-lock.ts";
 import { M1GovernanceStore } from "./m1-governance-store.ts";
+import { M1PatrolStore } from "./m1-patrol-store.ts";
 import { M1KrStore } from "./m1-kr-store.ts";
 import { M1ProjectsStore } from "./m1-projects-store.ts";
 import { M2BotsFunctionsStore } from "./m2-bots-functions-store.ts";
@@ -177,6 +178,7 @@ export class SqliteStorage implements StoragePort {
   private readonly m1: M1ProjectsStore;
   private readonly m1Gov: M1GovernanceStore;
   private readonly m1Kr: M1KrStore;
+  private readonly m1Patrol: M1PatrolStore;
   private readonly m2: M2BotsFunctionsStore;
   private readonly m3: M3MemoryVaultStore;
   private readonly m4: M4DecisionEvolutionStore;
@@ -245,6 +247,7 @@ export class SqliteStorage implements StoragePort {
     this.m1 = new M1ProjectsStore(this.controlDb, this.files);
     this.m1Gov = new M1GovernanceStore(this.controlDb, this.m1);
     this.m1Kr = new M1KrStore(this.controlDb, this.m1);
+    this.m1Patrol = new M1PatrolStore(this.controlDb);
     this.m2 = new M2BotsFunctionsStore(this.controlDb, this.files);
     this.m3 = new M3MemoryVaultStore({
       controlDb: this.controlDb,
@@ -856,6 +859,34 @@ export class SqliteStorage implements StoragePort {
     projectKeyOrId: string | null,
     options?: Parameters<M1KrStore["listNudgeCandidates"]>[1],
   ) { return this.m1Kr.listNudgeCandidates(projectKeyOrId, options); }
+
+  // ── v3.1 Patrol follow-ups ────────────────────────────────────────────────
+  getPatrolFollowup(followupId: string) { return this.m1Patrol.getPatrolFollowup(followupId); }
+  getActivePatrolFollowup(projectId: string, conditionKey: string) {
+    return this.m1Patrol.getActivePatrolFollowup(projectId, conditionKey);
+  }
+  listPatrolFollowups(projectId: string, options?: { readonly status?: "active" | "all" }) {
+    return this.m1Patrol.listPatrolFollowups(projectId, options);
+  }
+  listPatrolFollowupUrges(followupId: string) { return this.m1Patrol.listPatrolFollowupUrges(followupId); }
+  insertPatrolFollowup(params: Parameters<M1PatrolStore["insertPatrolFollowup"]>[0]) {
+    return this.m1Patrol.insertPatrolFollowup(params);
+  }
+  insertPatrolFollowupUrge(params: Parameters<M1PatrolStore["insertPatrolFollowupUrge"]>[0]) {
+    this.m1Patrol.insertPatrolFollowupUrge(params);
+  }
+  updatePatrolFollowupAfterMessage(params: Parameters<M1PatrolStore["updatePatrolFollowupAfterMessage"]>[0]) {
+    this.m1Patrol.updatePatrolFollowupAfterMessage(params);
+  }
+  updatePatrolFollowupDeliveryState(params: Parameters<M1PatrolStore["updatePatrolFollowupDeliveryState"]>[0]) {
+    this.m1Patrol.updatePatrolFollowupDeliveryState(params);
+  }
+  updatePatrolFollowupResponse(params: Parameters<M1PatrolStore["updatePatrolFollowupResponse"]>[0]) {
+    this.m1Patrol.updatePatrolFollowupResponse(params);
+  }
+  closePatrolFollowupRow(params: Parameters<M1PatrolStore["closePatrolFollowupRow"]>[0]) {
+    return this.m1Patrol.closePatrolFollowupRow(params);
+  }
 
   // ── M2 delegates ──────────────────────────────────────────────────────────
   listBots() { return this.m2.listBots(); }
