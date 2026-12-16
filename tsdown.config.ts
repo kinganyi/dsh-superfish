@@ -1,0 +1,84 @@
+/**
+ * tsdown dual-bundle configuration for SuperFish v2.3 (`dsh-superfish`).
+ *
+ * - Host bundle (`lib/index.js` + `lib/index.d.ts`): ESM for Node >= 24.22.3,
+ *   never bundles `@deepseek-ai/*` or `node:*` builtins.
+ * - Client bundle (`lib/client.js`): CJS factory wrapped for DSH
+ *   `window.__ModuleLoader__.load`, externalizing ONLY verified core React
+ *   `PLATFORM_MODULES` (never non-module-table UI rows or private primitives).
+ *
+ * Zero runtime imports from `tsdown` so this file works cleanly with zero local `node_modules`.
+ */
+import type { UserConfig } from "tsdown";
+
+const ID = "dsh-superfish";
+
+/**
+ * Verified DSH 0.3.0-alpha.1 browser `PLATFORM_MODULES` required by `src/client/**`.
+ * Non-module-table `CLIENT_ROWS` are deliberately excluded so nothing non-provided
+ * can ever be externalized into a broken `require(...)` at runtime.
+ */
+const CLIENT_MODULE_TABLE = [
+  "react",
+  "react-dom",
+  "react-dom/client",
+  "react/jsx-runtime",
+  "react/jsx-dev-runtime",
+];
+
+const host: UserConfig = {
+  name: ID,
+  entry: { index: "src/host/index.ts" },
+  outDir: "lib",
+  format: ["esm"],
+  platform: "node",
+  target: "es2024",
+  fixedExtension: false,
+  dts: true,
+  sourcemap: true,
+  clean: false,
+  deps: {
+    neverBundle: [/^@deepseek-ai\//, /^node:/],
+  },
+};
+
+const client: UserConfig = {
+  name: `${ID}/client`,
+  entry: { client: "src/client/index.tsx" },
+  outDir: "lib",
+  format: "cjs",
+  platform: "browser",
+  target: "es2024",
+  fixedExtension: false,
+  dts: false,
+  sourcemap: true,
+  clean: false,
+  deps: {
+    neverBundle: [...CLIENT_MODULE_TABLE],
+    alwaysBundle: (specifier: string) => !CLIENT_MODULE_TABLE.includes(specifier),
+  },
+  outputOptions: {
+    entryFileNames: "client.js",
+    banner: `window.__ModuleLoader__.load({ id: ${JSON.stringify(ID)}, factory: (require) => {`,
+    footer: "return module.exports; } });",
+    intro: "var module = { exports: {} }; var exports = module.exports;",
+  },
+};
+
+const corpusWorker: UserConfig = {
+  name: `${ID}/corpus-worker`,
+  entry: { "corpus-worker": "src/storage/corpus-worker.ts" },
+  outDir: "lib",
+  format: ["esm"],
+  platform: "node",
+  target: "es2024",
+  fixedExtension: false,
+  dts: false,
+  sourcemap: true,
+  clean: false,
+  deps: {
+    neverBundle: [/^@deepseek-ai\//, /^node:/],
+  },
+};
+
+export default [host, client, corpusWorker] satisfies UserConfig[];

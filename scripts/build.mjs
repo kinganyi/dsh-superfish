@@ -1,0 +1,122 @@
+#!/usr/bin/env node
+/**
+ * Build entrypoint: `node scripts/build.mjs`
+ *
+ * 1. Generates `lib/tsconfig.build.json` with dynamically discovered `@types/*`.
+ * 2. Runs `tsdown` for both `lib/index.js` (+ `.d.ts`) and `lib/client.js`.
+ * 3. Copies SQL migrations from `src/storage/migrations/**` to `lib/migrations/**`.
+ * 4. Writes `lib/build-stamp.json` (source + artifact SHA-256 fingerprint).
+ * 5. Runs `scripts/build-artifact-check.mjs` so broken builds exit non-zero.
+ */
+import { spawnSync } from "node:child_process";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, relative } from "node:path";
+import {
+  PLUGIN_DIR,
+  resolveReactTypePaths,
+  resolveTsdown,
+  resolveTypeRoots,
+} from "./toolchain.mjs";
+import { artifactFingerprints, sourceTreeFingerprint } from "./fingerprint.mjs";
+
+const CONFIG = join(PLUGIN_DIR, "tsdown.config.ts");
+const LIB = join(PLUGIN_DIR, "lib");
+const STAMP_PATH = join(LIB, "build-stamp.json");
+
+function writeBuildTsconfig() {
+  const typeRoots = resolveTypeRoots();
+  if (typeRoots.length === 0) {
+    console.error("build: no @types directory found in any DSH source tree.");
+    process.exit(1);
+  }
+  const reactTypes = resolveReactTypePaths();
+  const compilerOptions = {
+    typeRoots,
+    types: ["node"],
+  };
+  if (reactTypes) {
+    compilerOptions.paths = {
+      react: [reactTypes.react],
+      "react/jsx-runtime": [reactTypes.jsxRuntime],
+    };
+  }
+  const file = join(LIB, "tsconfig.build.json");
+  const config = {
+    extends: "../tsconfig.json",
+    compilerOptions,
+    include: ["../src/**/*.ts", "../src/**/*.tsx"],
+  };
+  mkdirSync(LIB, { recursive: true });
+  writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+  return file;
+}
+
+function copyMigrations() {
+  const srcRoot = join(PLUGIN_DIR, "src", "storage", "migrations");
+  const dstRoot = join(LIB, "migrations");
+  if (existsSync(dstRoot)) rmSync(dstRoot, { recursive: true, force: true });
+  const copied = [];
+  if (!existsSync(srcRoot)) return copied;
+
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.name.endsWith(".sql")) {
+        const rel = relative(srcRoot, full).split("\\").join("/");
+        const target = join(dstRoot, rel);
+        mkdirSync(dirname(target), { recursive: true });
+        copyFileSync(full, target);
+        if (statSync(target).size === 0) {
+          throw new Error(`Copied migration file is 0 bytes: ${target}`);
+        }
+        copied.push(`migrations/${rel}`);
+      }
+    }
+  };
+  walk(srcRoot);
+  return copied.sort();
+}
+
+const tool = resolveTsdown();
+console.log(`ℹ tsdown@${tool.version} (${tool.how})`);
+const buildTsconfig = writeBuildTsconfig();
+
+const result = spawnSync(
+  process.execPath,
+  [tool.entry, "--config", CONFIG, "--tsconfig", buildTsconfig, ...process.argv.slice(2)],
+  { cwd: PLUGIN_DIR, stdio: "inherit" },
+);
+if (result.error) throw result.error;
+if (result.status !== 0) {
+  console.error(`build: tsdown exited with ${String(result.status)}`);
+  process.exit(result.status ?? 1);
+}
+
+const copiedMigrations = copyMigrations();
+console.log(`✓ copied ${copiedMigrations.length} SQL migrations into lib/migrations/`);
+
+const artifactNames = ["index.js", "client.js", "index.d.ts", "corpus-worker.js", ...copiedMigrations];
+const sourceFp = sourceTreeFingerprint(PLUGIN_DIR);
+const stamp = {
+  version: 2,
+  src: sourceFp,
+  artifacts: artifactFingerprints(LIB, artifactNames),
+  builtAt: new Date().toISOString(),
+  tool: { node: process.version, tsdown: tool.version },
+};
+writeFileSync(STAMP_PATH, `${JSON.stringify(stamp, null, 2)}\n`, "utf8");
+console.log(
+  `✓ build-stamp.json written: src ${sourceFp.files} files / ${sourceFp.bytes} B → ${sourceFp.sha256.slice(0, 16)}…`,
+);
+
+await import("./build-artifact-check.mjs");

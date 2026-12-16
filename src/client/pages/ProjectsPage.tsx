@@ -1,0 +1,753 @@
+import { Feedback, useFeedback } from "../components/Feedback.tsx";
+import { Glyph } from "../components/Icons.tsx";
+import { Seascape } from "../components/Seascape.tsx";
+import { SessionLog } from "./projects/SessionLog.tsx";
+import { projectStyles } from "./projects/styles.ts";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  fetchSuperfish,
+  type BotBriefDto,
+  type FetchResult,
+  type ProjectDetailDto,
+  type ProjectMembershipDto,
+  type ProjectPatrolReportDto,
+  type ProjectRosterDto,
+  type ProjectSummaryDto,
+  type RoomMessageDto,
+  type SessionDto,
+} from "../api.ts";
+import {
+  Badge,
+  CoordTag,
+  ElectronicTrack4,
+  ErrorBanner,
+  StatusDot,
+} from "../components/Primitives.tsx";
+import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
+import { peekSuperfishCache, uiMemory } from "../cache.ts";
+import { usePolling } from "../hooks/usePolling.ts";
+import { GoalProposalBanner } from "./projects/GoalProposalBanner.tsx";
+import { ProjectManageDrawer, type ManageDrawerTab } from "./projects/ProjectManageDrawer.tsx";
+import { QuestionTicketCard } from "./projects/QuestionTicketCard.tsx";
+import { SteeringConsole } from "./projects/SteeringConsole.tsx";
+
+const STATUS_ZH: Readonly<Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "neutral" }>> = {
+  active: { label: "推进中", tone: "ok" },
+  paused: { label: "已暂停", tone: "warn" },
+  archived: { label: "已归档", tone: "neutral" },
+};
+
+const KR_TONE: Readonly<Record<string, { readonly label: string; readonly tone: "ok" | "accent" | "warn" | "neutral" }>> = {
+  achieved: { label: "已达成", tone: "ok" },
+  in_progress: { label: "进行中", tone: "accent" },
+  at_risk: { label: "有风险", tone: "warn" },
+  pending: { label: "未开始", tone: "neutral" },
+};
+
+function shortProjectCoord(projectId: string): string {
+  const m = /(\d+)$/.exec(projectId);
+  return `PRJ·${m ? m[1].padStart(2, "0") : projectId.slice(-2).toUpperCase()}`;
+}
+
+function extractGoalHeadline(markdown: string | null | undefined, fallback: string): string {
+  if (!markdown) return fallback;
+  for (const raw of markdown.split("\n")) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#") || line.startsWith(">") || line.startsWith("-") || /^\d+\./.test(line)) {
+      continue;
+    }
+    return line;
+  }
+  return fallback;
+}
+
+/** `/bots/brief` changes rarely: reuse the SWR copy for a minute across writes. */
+const BOTS_BRIEF_STALE_MS = 60_000;
+
+export function ProjectsPage(props: {
+  readonly requestedKey?: string | null;
+  readonly onKeyHandled?: () => void;
+  /** Keep-Alive gate: while the tab is hidden no polling / hidden refresh runs. */
+  readonly isActive?: boolean;
+  readonly openSession?: (sessionId: string) => void;
+  readonly onOverviewChanged?: () => void;
+}): ReactNode {
+  const [projects, setProjects] = useState<readonly ProjectSummaryDto[]>([]);
+  const [bots, setBots] = useState<readonly BotBriefDto[]>([]);
+  const [unassigned, setUnassigned] = useState<readonly SessionDto[]>([]);
+  /** Restored from module-level UI memory so a panel remount lands on the same project. */
+  const [selectedKey, setSelectedKey] = useState<string>(() => uiMemory.lastProjectKey);
+  const [detail, setDetail] = useState<ProjectDetailDto | null>(null);
+  const [roster, setRoster] = useState<ProjectRosterDto | null>(null);
+  const [patrol, setPatrol] = useState<ProjectPatrolReportDto | null>(null);
+  const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<readonly RoomMessageDto[]>([]);
+  const [chatFocus, setChatFocus] = useState<boolean>(false);
+  const projBodyRef = useRef<HTMLDivElement>(null);
+
+  const [loading, setLoading] = useState<boolean>(true);
+  const { notice, setNotice, error, setError } = useFeedback();
+
+  const [view, setView] = useState<"streams" | "results">("streams");
+  const [attentionOpen, setAttentionOpen] = useState(true);
+  const [advisoryOpen, setAdvisoryOpen] = useState(true);
+  // Collapsible KR list under streams (expanded when <= 4)
+  const [krExpanded, setKrExpanded] = useState<boolean>(true);
+  // Active inline attention item id (null = compact 1-line summary rows so streams stay above the fold)
+  const [expandedAttentionId, setExpandedAttentionId] = useState<string | null>(null);
+  // Unified Glass Drawer for all management / creation / editing actions
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
+  const [drawerTab, setDrawerTab] = useState<ManageDrawerTab>("goal");
+
+  // Selection changes synchronously, before its request resolves. Late detail,
+  // roster and send callbacks must never switch the log back to an old room.
+  const selectedProjectRef = useRef(selectedKey);
+  const selectedRoomRef = useRef<string | null>(null);
+  /** Monotonic guards: a slow response can never overwrite a newer selection. */
+  const detailSeqRef = useRef<number>(0);
+  const rosterSeqRef = useRef<number>(0);
+  const roomSeqRef = useRef<number>(0);
+
+  const openDrawer = useCallback((tab: ManageDrawerTab): void => {
+    setDrawerTab(tab);
+    setDrawerOpen(true);
+  }, []);
+
+  const toggleChatFocus = useCallback((): void => {
+    setChatFocus((on) => !on);
+  }, []);
+
+  /**
+   * `/bots/brief` is a near-static roster summary that every write used to
+   * re-request. Serve it from the 60s SWR entry and only hit the host when stale
+   * (any `/bots` write invalidates the entry, so renames still show up instantly).
+   */
+  const loadBotBrief = useCallback(async (): Promise<FetchResult<readonly BotBriefDto[]>> => {
+    const cached = peekSuperfishCache<readonly BotBriefDto[]>("/bots/brief");
+    if (cached && Date.now() - cached.fetchedAt < BOTS_BRIEF_STALE_MS) {
+      return { ok: true, data: cached.data, durationMs: cached.durationMs, ts: cached.ts };
+    }
+    return fetchSuperfish<readonly BotBriefDto[]>("/bots/brief");
+  }, []);
+
+  const loadList = useCallback(async (silent = false): Promise<void> => {
+    if (!silent) setLoading(true);
+    const [pRes, bRes, sRes] = await Promise.all([
+      fetchSuperfish<readonly ProjectSummaryDto[]>("/projects"),
+      loadBotBrief(),
+      fetchSuperfish<readonly SessionDto[]>("/sessions?unassigned=1"),
+    ]);
+    if (!pRes.ok) {
+      if (!silent) {
+        setError({ code: pRes.code, message: pRes.message });
+        setLoading(false);
+      }
+      return;
+    }
+    setProjects(pRes.data);
+    if (bRes.ok) setBots(bRes.data);
+    if (sRes.ok) setUnassigned(sRes.data);
+    if (!silent) setLoading(false);
+    setSelectedKey((prev) => {
+      if (prev && pRes.data.some((x) => x.key === prev)) return prev;
+      return pRes.data.find((x) => x.status === "active")?.key ?? pRes.data[0]?.key ?? "";
+    });
+  }, [loadBotBrief]);
+
+  const loadRoster = useCallback(async (key: string, silent = false): Promise<ProjectRosterDto | null> => {
+    const seq = ++rosterSeqRef.current;
+    if (!key) {
+      setRoster(null);
+      return null;
+    }
+    const res = await fetchSuperfish<ProjectRosterDto>(`/projects/${encodeURIComponent(key)}/roster`);
+    if (seq !== rosterSeqRef.current) return null;
+    if (!res.ok) {
+      if (!silent) {
+        setError({ code: res.code, message: `岗位花名册加载失败：${res.message}` });
+      }
+      return null;
+    }
+    setRoster(res.data);
+    return res.data;
+  }, []);
+
+  const selectRoom = useCallback((roomId: string | null): boolean => {
+    if (selectedRoomRef.current === roomId) return false;
+    roomSeqRef.current++;
+    selectedRoomRef.current = roomId;
+    setSelectedRoomId(roomId);
+    setMessages([]);
+    return true;
+  }, []);
+
+  const loadRoomMessages = useCallback(async (roomId: string, silent = false): Promise<void> => {
+    if (roomId !== selectedRoomRef.current) return;
+    const seq = ++roomSeqRef.current;
+    const res = await fetchSuperfish<readonly RoomMessageDto[]>(`/rooms/${encodeURIComponent(roomId)}/messages`);
+    if (seq !== roomSeqRef.current) return;
+    if (!res.ok) {
+      if (!silent) {
+        setError({ code: res.code, message: `讨论组消息加载失败：${res.message}` });
+      }
+      return;
+    }
+    setMessages(res.data);
+  }, []);
+
+  const loadDetail = useCallback(async (key: string): Promise<void> => {
+    if (key !== selectedProjectRef.current) return;
+    const seq = ++detailSeqRef.current;
+    const roomSeq = roomSeqRef.current;
+    if (!key) {
+      rosterSeqRef.current++;
+      setDetail(null);
+      setRoster(null);
+      setPatrol(null);
+      selectRoom(null);
+      return;
+    }
+    const [dRes, rosterData, pRes] = await Promise.all([
+      fetchSuperfish<ProjectDetailDto>(`/projects/${encodeURIComponent(key)}`),
+      loadRoster(key, true),
+      fetchSuperfish<ProjectPatrolReportDto>(`/projects/${encodeURIComponent(key)}/patrol`),
+    ]);
+    if (seq !== detailSeqRef.current) return;
+    if (!dRes.ok) {
+      setError({ code: dRes.code, message: dRes.message });
+      return;
+    }
+    setError(null);
+    setDetail(dRes.data);
+    if (pRes.ok) setPatrol(pRes.data);
+
+    const steeringRoomId = dRes.data.steeringRoom?.roomId ?? null;
+    const defaultRoom = steeringRoomId ?? dRes.data.rooms[0]?.roomId ?? null;
+    const currentRoomId = selectedRoomRef.current;
+    if (currentRoomId && roomSeq !== roomSeqRef.current) return;
+    const nextRoomId =
+      currentRoomId && dRes.data.rooms.some((r) => r.roomId === currentRoomId) ? currentRoomId : defaultRoom;
+    selectRoom(nextRoomId);
+    if (!nextRoomId) return;
+    // The roster snapshot already carries the steering room's message log: mirror
+    // it instead of firing a duplicate `GET /rooms/:id/messages`.
+    if (rosterData && steeringRoomId && nextRoomId === steeringRoomId) {
+      roomSeqRef.current++;
+      setMessages(rosterData.steeringMessages);
+      return;
+    }
+    await loadRoomMessages(nextRoomId);
+  }, [loadRoster, loadRoomMessages, selectRoom]);
+
+  useEffect(() => {
+    void loadList();
+  }, [loadList]);
+
+  // Leaving the kept-alive projects tab must also release the focus layer.
+  useEffect(() => {
+    if (props.isActive === false) setChatFocus(false);
+  }, [props.isActive]);
+
+  // Focus mode expands ONLY inside the SuperFish content area (.sf-main), never the whole
+  // DSH window. Fixed coordinates follow that rectangle; content-area siblings are inert
+  // while the SuperFish mast/status bar and the DSH sidebar stay reachable.
+  useEffect(() => {
+    if (!chatFocus) return;
+    const body = projBodyRef.current;
+    if (!body) return;
+    const main = body.closest(".sf-main");
+    if (!(main instanceof HTMLElement)) return;
+    const host = body.closest(".sf-project");
+    const varsHost = host instanceof HTMLElement ? host : body;
+    const updateBounds = (): void => {
+      const rect = main.getBoundingClientRect();
+      const top = Math.max(0, Math.round(rect.top));
+      const left = Math.max(0, Math.round(rect.left));
+      const width = Math.max(0, Math.round(Math.min(rect.width, window.innerWidth - left)));
+      const height = Math.max(0, Math.round(Math.min(rect.height, window.innerHeight - top)));
+      varsHost.style.setProperty("--sf-focus-top", top + "px");
+      varsHost.style.setProperty("--sf-focus-left", left + "px");
+      varsHost.style.setProperty("--sf-focus-width", width + "px");
+      varsHost.style.setProperty("--sf-focus-height", height + "px");
+    };
+    updateBounds();
+    const raf = window.requestAnimationFrame(updateBounds);
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(updateBounds) : null;
+    observer?.observe(main);
+    const mast = body.closest(".sf-root")?.querySelector(".sf-mast");
+    if (mast instanceof HTMLElement) observer?.observe(mast);
+    window.addEventListener("resize", updateBounds);
+    window.addEventListener("scroll", updateBounds, true);
+    window.visualViewport?.addEventListener("resize", updateBounds);
+    const touched: HTMLElement[] = [];
+    let node: HTMLElement | null = body;
+    while (node && node !== main) {
+      const parent: HTMLElement | null = node.parentElement;
+      if (!parent) break;
+      for (const child of Array.from(parent.children)) {
+        if (child === node || !(child instanceof HTMLElement)) continue;
+        if (child.classList.contains("sf-feedback-stack")) continue;
+        if (!child.hasAttribute("inert")) {
+          touched.push(child);
+          child.setAttribute("inert", "");
+        }
+      }
+      node = parent;
+    }
+    const blockOutsideScroll = (event: Event): void => {
+      const target = event.target;
+      if (!(target instanceof Node) || !main.contains(target) || body.contains(target)) return;
+      event.preventDefault();
+    };
+    window.addEventListener("wheel", blockOutsideScroll, { passive: false });
+    window.addEventListener("touchmove", blockOutsideScroll, { passive: false });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      observer?.disconnect();
+      window.removeEventListener("resize", updateBounds);
+      window.removeEventListener("scroll", updateBounds, true);
+      window.visualViewport?.removeEventListener("resize", updateBounds);
+      for (const el of touched) el.removeAttribute("inert");
+      window.removeEventListener("wheel", blockOutsideScroll);
+      window.removeEventListener("touchmove", blockOutsideScroll);
+      varsHost.style.removeProperty("--sf-focus-top");
+      varsHost.style.removeProperty("--sf-focus-left");
+      varsHost.style.removeProperty("--sf-focus-width");
+      varsHost.style.removeProperty("--sf-focus-height");
+    };
+  }, [chatFocus]);
+
+  useEffect(() => {
+    selectedProjectRef.current = selectedKey;
+    setChatFocus(false);
+    setView("streams");
+    setAttentionOpen(true);
+    setDetail(null);
+    setPatrol(null);
+    setExpandedAttentionId(null);
+    selectRoom(null);
+    setRoster(null);
+    void loadDetail(selectedKey);
+    // A blank key is a legitimate state (no project yet); `loadDetail("")` clears detail.
+  }, [selectedKey, loadDetail, selectRoom]);
+
+  // Gentle serialized 4-second polling, gated by the keep-alive `isActive` flag so a
+  // hidden tab issues zero requests. The roster snapshot doubles as the live log of
+  // the steering room, so a steering-room viewer never fires `GET /rooms/:id/messages`.
+  usePolling(
+    async () => {
+      if (!selectedKey || selectedKey !== selectedProjectRef.current) return;
+      const roomSeq = roomSeqRef.current;
+      const data = await loadRoster(selectedKey, true);
+      if (!data || roomSeq !== roomSeqRef.current) return;
+      const roomId = selectedRoomRef.current;
+      const mainRoomId = data.steeringRoom?.roomId ?? null;
+      if (mainRoomId && roomId === mainRoomId) {
+        roomSeqRef.current++;
+        setMessages(data.steeringMessages);
+      } else if (roomId) {
+        await loadRoomMessages(roomId, true);
+      }
+    },
+    { enabled: props.isActive !== false && Boolean(selectedKey), intervalMs: 4000 },
+  );
+
+  // Coming back to a kept-alive tab: refresh silently (no loading flags, no flash).
+  const wasActiveRef = useRef<boolean>(props.isActive !== false);
+  useEffect(() => {
+    const active = props.isActive !== false;
+    const resumed = active && !wasActiveRef.current;
+    wasActiveRef.current = active;
+    if (!resumed) return;
+    void loadList(true);
+    if (selectedKey) void loadDetail(selectedKey);
+  }, [props.isActive, selectedKey, loadList, loadDetail]);
+
+  useEffect(() => {
+    if (!props.requestedKey) return;
+    setSelectedKey(props.requestedKey);
+    props.onKeyHandled?.();
+  }, [props.requestedKey, props.onKeyHandled]);
+
+  // Remember the human's project so the next panel mount lands here directly.
+  useEffect(() => {
+    if (selectedKey) uiMemory.lastProjectKey = selectedKey;
+  }, [selectedKey]);
+
+  const refreshAll = useCallback(async (): Promise<void> => {
+    await loadList();
+    if (selectedKey) await loadDetail(selectedKey);
+    props.onOverviewChanged?.();
+  }, [loadList, loadDetail, selectedKey, props.onOverviewChanged]);
+
+  const projectOptions: SfSelectOption[] = useMemo(
+    () =>
+      projects.map((p) => ({
+        value: p.key,
+        label: p.name,
+        hint: `${STATUS_ZH[p.status]?.label ?? p.status} · ${p.streamCount}线`,
+      })),
+    [projects],
+  );
+
+  const project = detail?.project ?? null;
+  const memberships: readonly ProjectMembershipDto[] = roster?.memberships ?? detail?.memberships ?? [];
+  const goalProposals = roster?.goalProposals ?? detail?.goalProposals ?? [];
+  const pendingGoalProposals = goalProposals.filter((g) => g.status === "proposed");
+  const openTickets = (detail?.questionTickets ?? []).filter(
+    (t) => t.status === "awaiting_human" || t.status === "escalated_to_pm" || t.status === "routed_to_leader",
+  );
+  const scopeOverlaps = detail?.scopeOverlaps ?? [];
+  const patrolAlerts = (patrol?.streams ?? []).filter((s) => Boolean(s.alert));
+  // 只有带真实交互的条目才计入「需要你处理」；巡检/写面提醒由 PM 与工作线负责人跟进。
+  const ownerAttentionTotal = openTickets.length + pendingGoalProposals.length;
+  const advisoryTotal = scopeOverlaps.length + patrolAlerts.length;
+
+  const activeStreams = (detail?.streams ?? []).filter((s) => s.status === "active");
+  const overallProgress = project?.progress;
+  const overallPct =
+    overallProgress && overallProgress.fraction !== null ? Math.round(overallProgress.fraction * 100) : null;
+  const activePresenceCount = (detail?.presence ?? []).filter((x) => x.status === "active").length;
+  const goalText = extractGoalHeadline(
+    detail?.goalDoc?.content,
+    "尚未设定总目标，起草目标文档",
+  );
+
+  const projectReady = !!project && !!detail && project.key === selectedKey;
+  const tabs = [
+    ["streams","分支工作线", detail?.streams.length ?? 0,"branch"],
+    ["results","关键成果",detail?.keyResults.length ?? 0,"target"],
+  ] as const;
+  const feedback = <>
+    {error && <ErrorBanner {...error} inline={!projectReady && !drawerOpen} retryLabel="重新读取" onDismiss={() => setError(null)} onRetry={() => void refreshAll()} />}
+    {notice && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
+  </>;
+  return (
+    <div className="sf-page sf-project">
+      <style>{projectStyles}</style>
+      <Seascape zone="warroom" title={projectOptions.length ?
+        <SfSelect ariaLabel="切换项目" value={selectedKey} options={projectOptions} onChange={setSelectedKey}
+          placeholder="选择项目"/> : loading ? "正在读取项目…" : "项目跟进"}
+        subtitle={projectReady && <>
+          <StatusDot tone={STATUS_ZH[project.status]?.tone ?? "neutral"}/>
+          {STATUS_ZH[project.status]?.label ?? project.status}
+          <span className="sf-proj-divider" />{activeStreams.length} 条工作线活跃
+          <span className="sf-proj-divider" />{activePresenceCount} 个会话在场
+          <span className="sf-proj-divider" />{ownerAttentionTotal} 项待你处理
+          {advisoryTotal > 0 && <><span className="sf-proj-divider" />{advisoryTotal} 条巡检提醒</>}
+        </>}
+        actions={<>
+          {projectReady && <>
+            <button className="sf-btn sf-btn-sm sf-btn-primary" type="button" onClick={()=>openDrawer("goal")}><Glyph name="prefs" size={14}/>目标文档</button>
+            <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("roster")}><Glyph name="users" size={14}/>花名册 {memberships.filter(m=>m.status==="active").length}</button>
+            <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("settings")}><Glyph name="settings" size={14}/>项目设置</button>
+          </>}
+          <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("create")}><Glyph name="plus" size={14}/>新建项目</button>
+        </>} />
+      {!drawerOpen && feedback}
+      {!projectReady && !error && (loading || selectedKey ?
+        <div className="sf-logempty" role="status">正在同步项目与会话…</div> :
+        <div className="sf-glass sf-logempty"><Glyph name="projects" size={32}/><strong>还没有项目</strong>新建项目后，可归入已有会话，为 BOT 分配工作线并跟进任务。<button className="sf-btn sf-btn-primary" onClick={()=>openDrawer("create")}>新建项目</button></div>)}
+      {projectReady && (
+        <div ref={projBodyRef} className="sf-proj-body" data-chat-focus={chatFocus ? "true" : undefined}>
+          <div className="sf-proj-left" aria-hidden={chatFocus ? true : undefined}>
+            <section className="sf-glass sf-goal">
+              <div className="sf-gauge" aria-label={overallProgress?.label}>
+                <svg viewBox="0 0 100 100" fill="none" aria-hidden="true">
+                  <circle cx="50" cy="50" r="46" stroke="var(--sf-border-strong)" strokeWidth="4" strokeDasharray="1 4.78" />
+                  <circle cx="50" cy="50" r="38" stroke="var(--sf-border)" strokeWidth="7" />
+                  <circle cx="50" cy="50" r="38" stroke="var(--sf-zone-accent)" strokeWidth="7" pathLength="100"
+                    strokeDasharray={`${Math.min(100,overallPct ?? 0)} 100`} transform="rotate(-90 50 50)" />
+                </svg>
+                <strong>{overallPct === null ? "—" : <>{overallPct}<small>%</small></>}</strong>
+              </div>
+              <div className="sf-goaltext">
+                <div><strong>整体进度</strong><span className="sf-mono">{shortProjectCoord(project.projectId)}</span></div>
+                <button type="button" title={goalText} onClick={()=>openDrawer("goal")}>{goalText}<Glyph name="go" size={13}/></button>
+                <div className="sf-counts">
+                  <span>完成 <b>{overallProgress?.doneLeaves ?? 0} / {overallProgress?.totalLeaves ?? 0}</b></span>
+                  <span>进行中 <b>{overallProgress?.activeLeaves ?? 0}</b></span>
+                  <span>阻塞 <b>{overallProgress?.blockedLeaves ?? 0}</b></span>
+                </div>
+                <ElectronicTrack4 done={overallProgress?.doneLeaves ?? 0} active={overallProgress?.activeLeaves ?? 0}
+                  blocked={overallProgress?.blockedLeaves ?? 0} total={overallProgress?.totalLeaves ?? 0} height={4} label="项目整体进度" />
+              </div>
+            </section>
+            {/* 1. Attention Required (Compact 1-line kinetic rows by default so Branch Streams stay above the fold) */}
+            {ownerAttentionTotal > 0 && (
+              <section className="sf-glass" style={{ overflow: "hidden" }}>
+                <div className="sf-tech-head">
+                  <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                    <StatusDot tone="danger" />
+
+                    <strong style={{ fontSize: 13, fontWeight: 700 }}>需要你处理</strong>
+                    <CoordTag tone="accent">{`${ownerAttentionTotal} 项`}</CoordTag>
+                  </div>
+                  <button type="button" className="sf-btn sf-btn-sm" aria-expanded={attentionOpen} onClick={()=>setAttentionOpen(v=>!v)}>{attentionOpen?"全部收起":"展开"}</button>
+                </div>
+
+                <div hidden={!attentionOpen}><div style={{ padding: "8px 11px", display: "flex", flexDirection: "column", gap: 5 }}>
+                  {pendingGoalProposals.map((gp) => {
+                    const key = `gp:${gp.proposalId}`;
+                    const open = expandedAttentionId === key;
+                    return (
+                      <div key={gp.proposalId} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        <div className="sf-alert-strip" data-tone="warn" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                            <Badge tone="warn">总目标草案</Badge>
+                            <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
+                              {gp.title}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="sf-btn sf-btn-sm"
+                            onClick={() => setExpandedAttentionId(open ? null : key)}
+                          >
+                            {open ? "收起" : "审阅提案"}
+                          </button>
+                        </div>
+                        {open && (
+                          <GoalProposalBanner
+                            projectKey={project.key}
+                            proposals={[gp]}
+                            currentGoalContent={detail.goalDoc?.content}
+                            onChanged={async () => {
+                              setExpandedAttentionId(null);
+                              await refreshAll();
+                            }}
+                            onError={setError}
+                            onNotice={setNotice}
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {openTickets.map((ticket) => {
+                    const key = `tk:${ticket.ticketId}`;
+                    const open = expandedAttentionId === key;
+                    const headline = ticket.questions[0]?.question ?? "等待你拍板的升级提问";
+                    return (
+                      <div key={ticket.ticketId} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        <div className="sf-alert-strip" data-tone="danger" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                            <Badge tone="danger">必答</Badge>
+                            <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
+                              {headline}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className={`sf-btn sf-btn-sm ${open ? "" : "sf-btn-primary"}`}
+                            onClick={() => setExpandedAttentionId(open ? null : key)}
+                          >
+                            {open ? "收起" : "立即答复"}
+                          </button>
+                        </div>
+                        {open && (
+                          <QuestionTicketCard
+                            ticket={ticket}
+                            onAnswered={async () => {
+                              setExpandedAttentionId(null);
+                              await refreshAll();
+                            }}
+                            onError={setError}
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+
+                </div></div>
+              </section>
+            )}
+
+            {/* 1b. Advisory / patrol reminders: passive signals owned by PM & workline leaders, not owner actions. */}
+            {advisoryTotal > 0 && (
+              <section className="sf-glass" style={{ overflow: "hidden" }}>
+                <div className="sf-tech-head">
+                  <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                    <StatusDot tone="warn" />
+                    <strong style={{ fontSize: 13, fontWeight: 700 }}>巡检与风险提醒</strong>
+                    <CoordTag tone="accent">{`${advisoryTotal} 条`}</CoordTag>
+                    <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>由 PM 与工作线负责人跟进，无需你操作</span>
+                  </div>
+                  <button type="button" className="sf-btn sf-btn-sm" aria-expanded={advisoryOpen} onClick={()=>setAdvisoryOpen(v=>!v)}>{advisoryOpen?"全部收起":"展开"}</button>
+                </div>
+                <div hidden={!advisoryOpen}><div style={{ padding: "8px 11px", display: "flex", flexDirection: "column", gap: 5 }}>
+                  {scopeOverlaps.map((ov, idx) => (
+                    <div
+                      key={`ov-${ov.sessionA}-${ov.sessionB}-${idx}`}
+                      className="sf-alert-strip"
+                      data-tone="danger"
+                      style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <Badge tone="danger">写面冲突</Badge>
+                        <span style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
+                          {ov.reason}
+                        </span>
+                      </div>
+                      <CoordTag>{`${ov.scopeA} × ${ov.scopeB}`}</CoordTag>
+                    </div>
+                  ))}
+
+                  {patrolAlerts.map((pa) => (
+                    <div
+                      key={`pa-${pa.streamId}`}
+                      className="sf-alert-strip"
+                      data-tone="warn"
+                      style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <Badge tone="warn">巡检提醒</Badge>
+                        <span style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
+                          {`${pa.name}：${pa.alert}`}
+                        </span>
+                      </div>
+                      <CoordTag>{pa.leaderBotName ? `负责人 · ${pa.leaderBotName}` : "待指派负责人"}</CoordTag>
+                    </div>
+                  ))}
+                </div></div>
+              </section>
+            )}
+
+            <section className="sf-glass sf-log">
+              <div className="sf-tabs" role="group" aria-label="项目跟进视图">
+                {tabs.map(([id,label,count,icon])=><button key={id} type="button" className="sf-tab"
+                  aria-pressed={view===id} data-current={view===id} onClick={()=>setView(id)}>
+                  <Glyph name={icon}/>{label}<small>{count}</small>
+                </button>)}
+                {view === "streams" && <div className="sf-stream-actions">
+                  <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" onClick={() => openDrawer("sessions")}
+                    title="管理本项目会话，认领尚未归属项目的会话">
+                    会话归属{unassigned.length > 0 && ` · ${unassigned.length} 待领`}
+                  </button>
+                  <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("streams")}>
+                    <Glyph name={detail.streams.length ? "settings" : "plus"} size={14}/>
+                    {detail.streams.length ? "管理工作线" : "新建工作线"}
+                  </button>
+                </div>}
+              </div>
+              <section hidden={view !== "streams"} aria-label="工作线与会话">
+                <SessionLog key={project.key} detail={detail} bots={bots} manage={() => openDrawer("sessions")}
+                  openSession={props.openSession} />
+              </section>
+
+            {/* 3. Key Results (BELOW Streams, concise scannable list with modal edit) */}
+            <section hidden={view!=="results"}>
+              <div className="sf-tech-head" style={{ borderBottom: krExpanded ? "1px solid var(--sf-hairline)" : "none" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
+                  <button
+                    type="button"
+                    className="sf-btn sf-btn-ghost sf-btn-sm"
+                    style={{ padding: "1px 5px" }}
+                    onClick={() => setKrExpanded((v) => !v)}
+                  >
+                    {krExpanded ? "▾" : "▸"}
+                  </button>
+
+                  <strong style={{ fontSize: 13, fontWeight: 700 }}>关键成果</strong>
+                  <CoordTag>
+                    {`${detail.keyResults.filter((k) => k.status === "achieved").length}/${detail.keyResults.length}`}
+                  </CoordTag>
+                </div>
+                <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("krs")}>
+                  管理关键成果
+                </button>
+              </div>
+
+              {krExpanded && (
+                <div style={{ padding: "4px 13px 8px" }}>
+                  {detail.keyResults.length === 0 ? (
+                    <div style={{ padding: "10px 0", fontSize: 13, color: "var(--sf-ink-3)" }}>用可衡量的成果记录目标达成情况。点击「管理关键成果」添加第一项。</div>
+                  ) : (
+                    detail.keyResults.map((kr) => {
+                      const meta = KR_TONE[kr.status] ?? { label: kr.status, tone: "neutral" as const };
+                      return (
+                        <div
+                          key={kr.krId}
+                          style={{
+                            padding: "7px 0",
+                            borderTop: "1px solid var(--sf-hairline)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink)" }}>{kr.title}</div>
+                            <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
+                              {kr.streamName ? `${kr.streamName} · ` : ""}
+                              {kr.ownerBotName ?? "未指派"}
+                            </div>
+                          </div>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                            <Badge tone={meta.tone}>{meta.label}</Badge>
+                            <span className="sf-mono" style={{ fontSize: 13, fontWeight: 600, minWidth: 32, textAlign: "right" }}>
+                              {kr.progressPct}%
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              )}
+            </section>
+            </section>
+          </div>
+
+          {/* RIGHT: Live Steering Console (Full-Height Liquid Glass Command Deck) */}
+          <div className="sf-proj-right">
+            <SteeringConsole
+              key={project.key}
+              projectKey={project.key}
+              projectId={project.projectId}
+              rooms={detail.rooms}
+              selectedRoomId={selectedRoomId}
+              onSelectRoom={(roomId) => {
+                if (selectedKey === selectedProjectRef.current && selectRoom(roomId)) void loadRoomMessages(roomId);
+              }}
+              steeringRoomId={detail.steeringRoom?.roomId ?? null}
+              bots={bots}
+              memberships={memberships}
+              streams={detail.streams}
+              messages={messages}
+              onMessagesChanged={async () => {
+                if (selectedRoomId) await loadRoomMessages(selectedRoomId);
+              }}
+              onProjectChanged={refreshAll}
+              openSession={props.openSession}
+              focus={chatFocus}
+              onToggleFocus={toggleChatFocus}
+              onError={setError}
+              onNotice={setNotice}
+            />
+          </div>
+        </div>
+      )}
+      {/* Unified Right-Docked Liquid Glass Management Drawer */}
+      <ProjectManageDrawer
+        key={selectedKey}
+        feedback={feedback}
+        open={drawerOpen}
+        tab={drawerTab}
+        onTabChange={setDrawerTab}
+        onClose={() => setDrawerOpen(false)}
+        detail={detail}
+        memberships={memberships}
+        bots={bots}
+        projects={projects}
+        unassigned={unassigned}
+        openSession={props.openSession}
+        onRefresh={refreshAll}
+        onSelectProject={setSelectedKey}
+        onError={setError}
+        onNotice={setNotice}
+      />
+    </div>
+  );
+}

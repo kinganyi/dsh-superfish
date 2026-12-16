@@ -1,0 +1,317 @@
+/**
+ * Checksummed SQLite migration runner & verifier for SuperFish's 3 physical databases:
+ *  - `control` (`sf_migrations`)
+ *  - `memory` (`mem_migrations`)
+ *  - `corpus` (`corpus_migrations`)
+ *
+ * Locates `.sql` files cleanly from either `src/storage/migrations/<db>/` (dev/tests)
+ * or `lib/migrations/<db>/` (bundled host plugin).
+ */
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { sha256Hex } from "../domain/hashing.ts";
+import { nowIso } from "../domain/ids.ts";
+import type { DbMigrationHealth } from "../domain/types.ts";
+import {
+  inImmediateTx,
+  readPragmaInt,
+  readPragmaString,
+  type SqlDatabase,
+} from "./sqlite-engine.ts";
+
+export type DbKind = "control" | "memory" | "corpus";
+
+const MIGRATION_TABLE: Readonly<Record<DbKind, string>> = {
+  control: "sf_migrations",
+  memory: "mem_migrations",
+  corpus: "corpus_migrations",
+};
+
+/**
+ * Frozen v1/v2 corpus backups carry legacy migration versions 1..2 with distinct filenames/checksums.
+ * Only versions <= 2 may be skipped on detected legacy corpus baselines; 0003+ ALWAYS execute and
+ * ALWAYS enforce strict SHA-256 checksum verification.
+ */
+const LEGACY_CORPUS_MAX_VERSION = 2;
+
+export interface MigrationFile {
+  readonly version: number;
+  readonly name: string;
+  readonly sql: string;
+  readonly checksum: string;
+}
+
+function resolveMigrationsDir(kind: DbKind): string {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    join(here, "migrations", kind),          // works in src/storage/ AND lib/
+    join(here, "..", "migrations", kind),    // fallback if nested under lib/storage/
+    join(here, "storage", "migrations", kind),
+  ];
+  for (const dir of candidates) {
+    if (existsSync(dir)) return dir;
+  }
+  throw new Error(`Migrations directory not found for db=${kind}. Searched: ${candidates.join(", ")}`);
+}
+
+/**
+ * Process-wide memoization of the on-disk migration files (v2.6).
+ *
+ * Migration `.sql` files ship inside the plugin bundle and never change while the host process is
+ * alive, yet `verifyMigrations()` is called on every `/health` hit. Re-reading 14–17 files and
+ * re-computing their SHA-256 on every request cost ~50 ms of pure disk I/O + hashing. The cache is
+ * keyed by database kind and only populated after a successful directory resolution.
+ */
+const migrationFileCache = new Map<DbKind, MigrationFile[]>();
+
+function hasDisableForeignKeysDirective(sql: string): boolean {
+  const lines = sql.split("\n");
+  for (let i = 0; i < Math.min(lines.length, 10); i += 1) {
+    const trimmed = (lines[i] ?? "").trim();
+    if (trimmed.length === 0) continue;
+    if (/^--\s*@disable-foreign-keys\b/i.test(trimmed)) {
+      return true;
+    }
+    if (!trimmed.startsWith("--")) break;
+  }
+  return false;
+}
+
+export function loadMigrations(kind: DbKind): MigrationFile[] {
+  const cached = migrationFileCache.get(kind);
+  if (cached) return cached;
+  const dir = resolveMigrationsDir(kind);
+  const files = readdirSync(dir)
+    .filter((f) => /^\d+_.+\.sql$/.test(f))
+    .sort();
+  const loaded = files.map((fileName) => {
+    const version = Number.parseInt(fileName.split("_")[0]!, 10);
+    const sql = readFileSync(join(dir, fileName), "utf8");
+    const normalizedSql = sql.replace(/\r\n/g, "\n");
+    return {
+      version,
+      name: fileName,
+      sql: normalizedSql,
+      checksum: sha256Hex(normalizedSql),
+    };
+  }).sort((a, b) => a.version - b.version);
+  migrationFileCache.set(kind, loaded);
+  return loaded;
+}
+
+/** Clears the memoized migration files (only useful for tests that rewrite migration SQL on disk). */
+export function clearMigrationFileCache(kind?: DbKind): void {
+  if (kind === undefined) {
+    migrationFileCache.clear();
+    return;
+  }
+  migrationFileCache.delete(kind);
+}
+
+function tableExists(db: SqlDatabase, tableName: string): boolean {
+  const row = db
+    .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?")
+    .get(tableName);
+  return row !== undefined;
+}
+
+function readExistingMigrations(
+  db: SqlDatabase,
+  table: string,
+): Map<number, { readonly name: string; readonly checksum: string }> {
+  const existing = new Map<number, { readonly name: string; readonly checksum: string }>();
+  if (tableExists(db, table)) {
+    const rows = db.prepare(`SELECT version, name, checksum FROM ${table} ORDER BY version ASC`).all();
+    for (const r of rows) {
+      existing.set(Number(r.version), { name: String(r.name), checksum: String(r.checksum) });
+    }
+  }
+  return existing;
+}
+
+/**
+ * Pure read-only check: returns true if the given DB still needs one or more migrations applied.
+ * Used by `SqliteStorage.open()` to decide whether `corpus.sqlite` can stay strictly read-only.
+ */
+export function hasPendingMigrations(db: SqlDatabase, kind: DbKind): boolean {
+  const table = MIGRATION_TABLE[kind];
+  const migrations = loadMigrations(kind);
+  if (!tableExists(db, table)) return migrations.length > 0;
+  const existing = readExistingMigrations(db, table);
+  const isLegacyCorpusBaseline =
+    kind === "corpus" && existing.size > 0 && tableExists(db, "corpus_segment_fts");
+
+  for (const mig of migrations) {
+    if (isLegacyCorpusBaseline && mig.version <= LEGACY_CORPUS_MAX_VERSION) {
+      continue;
+    }
+    if (!existing.has(mig.version)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function ensureMigrations(db: SqlDatabase, kind: DbKind): {
+  readonly applied: number;
+  readonly version: number;
+} {
+  const table = MIGRATION_TABLE[kind];
+  const migrations = loadMigrations(kind);
+  const existing = readExistingMigrations(db, table);
+
+  // If corpus DB was restored via backup from frozen v1/v2 (versions 1..2 already present in corpus_migrations),
+  // skip ONLY versions `<= LEGACY_CORPUS_MAX_VERSION` (2) so pre-existing baseline tables are preserved
+  // while 0003+ migrations ALWAYS execute and enforce strict checksum verification!
+  const isLegacyCorpusBaseline =
+    kind === "corpus" && existing.size > 0 && tableExists(db, "corpus_segment_fts");
+
+  let applied = 0;
+  for (const mig of migrations) {
+    if (isLegacyCorpusBaseline && mig.version <= LEGACY_CORPUS_MAX_VERSION) {
+      continue;
+    }
+    const prev = existing.get(mig.version);
+    if (prev) {
+      if (prev.checksum !== mig.checksum) {
+        throw new Error(
+          `Migration checksum drift on ${kind} v${mig.version} (${mig.name}): stored=${prev.checksum.slice(0, 12)} disk=${mig.checksum.slice(0, 12)}`,
+        );
+      }
+      continue;
+    }
+    const applyInTx = (): void => {
+      db.exec(mig.sql);
+      db.prepare(
+        `INSERT INTO ${table} (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)`,
+      ).run(mig.version, mig.name, mig.checksum, nowIso());
+      if (mig.version > readPragmaInt(db, "user_version")) {
+        db.exec(`PRAGMA user_version = ${String(mig.version)}`);
+      }
+    };
+
+    if (hasDisableForeignKeysDirective(mig.sql)) {
+      // PRAGMA foreign_keys MUST be toggled outside any transaction; restore & verify immediately after.
+      db.exec("PRAGMA foreign_keys = OFF;");
+      const fkRow = db.prepare("PRAGMA foreign_keys").get() as Record<string, unknown> | undefined;
+      const fkState = fkRow ? Number(Object.values(fkRow)[0] ?? -1) : -1;
+      if (fkState !== 0) {
+        throw new Error(
+          `MIGRATION_FK_DISABLE_FAILED: PRAGMA foreign_keys remained ${String(fkState)} before ${kind} v${mig.version} (${mig.name}); ensureMigrations must not run inside an outer transaction`,
+        );
+      }
+      try {
+        inImmediateTx(db, applyInTx);
+      } finally {
+        db.exec("PRAGMA foreign_keys = ON;");
+      }
+      const fkViolations = db.prepare("PRAGMA foreign_key_check").all();
+      if (fkViolations.length > 0) {
+        throw new Error(
+          `Foreign key check failed after ${kind} v${mig.version} (${mig.name}): ${fkViolations.length} violation(s), sample=${JSON.stringify(fkViolations.slice(0, 5))}`,
+        );
+      }
+    } else {
+      inImmediateTx(db, applyInTx);
+    }
+    existing.set(mig.version, { name: mig.name, checksum: mig.checksum });
+    applied += 1;
+  }
+
+  const maxExisting = existing.size > 0 ? Math.max(...existing.keys()) : 0;
+  const maxMig = migrations.length > 0 ? migrations[migrations.length - 1]!.version : 0;
+  const finalVer = Math.max(maxExisting, maxMig);
+  const userVer = readPragmaInt(db, "user_version");
+  if (userVer < finalVer) {
+    db.exec(`PRAGMA user_version = ${String(finalVer)}`);
+  }
+  return { applied, version: finalVer };
+}
+
+export function verifyMigrations(
+  db: SqlDatabase,
+  kind: DbKind,
+  options: { readonly readOnly?: boolean } = {},
+): DbMigrationHealth {
+  const table = MIGRATION_TABLE[kind];
+  const journalMode = readPragmaString(db, "journal_mode").toLowerCase();
+  const foreignKeys = readPragmaInt(db, "foreign_keys") === 1;
+  const userVersion = readPragmaInt(db, "user_version");
+
+  if (!tableExists(db, table)) {
+    return {
+      db: kind,
+      ok: false,
+      version: userVersion,
+      migrationsApplied: 0,
+      journalMode,
+      foreignKeys,
+      detail: `Missing migration ledger table ${table}`,
+    };
+  }
+
+  const appliedRows = db
+    .prepare(`SELECT version, name, checksum FROM ${table} ORDER BY version ASC`)
+    .all();
+
+  const expected = loadMigrations(kind);
+  const byVer = new Map<number, { name: string; checksum: string }>();
+  for (const r of appliedRows) {
+    byVer.set(Number(r.version), { name: String(r.name), checksum: String(r.checksum) });
+  }
+
+  const isLegacyCorpusBaseline =
+    kind === "corpus" && appliedRows.length > 0 && tableExists(db, "corpus_segment") && tableExists(db, "corpus_segment_fts");
+  const maxAppliedVer = appliedRows.reduce((acc, r) => Math.max(acc, Number(r.version)), 0);
+
+  for (const mig of expected) {
+    if (isLegacyCorpusBaseline && mig.version <= LEGACY_CORPUS_MAX_VERSION) {
+      continue;
+    }
+    const row = byVer.get(mig.version);
+    if (!row) {
+      return {
+        db: kind,
+        ok: false,
+        version: Math.max(userVersion, maxAppliedVer),
+        migrationsApplied: appliedRows.length,
+        journalMode,
+        foreignKeys,
+        detail: `Pending migration v${mig.version} (${mig.name})`,
+      };
+    }
+    if (row.checksum !== mig.checksum) {
+      return {
+        db: kind,
+        ok: false,
+        version: Math.max(userVersion, maxAppliedVer),
+        migrationsApplied: appliedRows.length,
+        journalMode,
+        foreignKeys,
+        detail: `Checksum mismatch at v${mig.version} (${mig.name})`,
+      };
+    }
+  }
+
+  // Read-only connections do not issue `PRAGMA foreign_keys = ON` on open;
+  // RW connections (including RW corpus.sqlite) MUST pass both WAL and foreign_keys = ON.
+  const ok = options.readOnly === true
+    ? appliedRows.length > 0 && journalMode === "wal"
+    : appliedRows.length > 0 && journalMode === "wal" && foreignKeys;
+
+  const finalVersion = Math.max(userVersion, maxAppliedVer, expected[expected.length - 1]?.version ?? 0);
+  return {
+    db: kind,
+    ok,
+    version: finalVersion,
+    migrationsApplied: appliedRows.length,
+    journalMode,
+    foreignKeys,
+    detail: ok
+      ? options.readOnly === true
+        ? `ok (v${finalVersion}, WAL, readOnly)`
+        : `ok (v${finalVersion}, WAL+FK)`
+      : `pragma check failed: journal_mode=${journalMode}, foreign_keys=${String(foreignKeys)}`,
+  };
+}

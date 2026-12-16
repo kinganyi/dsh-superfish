@@ -1,0 +1,756 @@
+/**
+ * Layer 4 Host External Executor Runner (`src/host/external-executor-runner.ts`).
+ *
+ * Security Invariants:
+ *  - Uses `execFile` ONLY (NEVER `shell: true`, NEVER string-interpolated shell commands).
+ *  - Sanitizes child environment via `buildSanitizedEnv()`: strips `ELECTRON_RUN_AS_NODE`,
+ *    all `DSH_*`, and any `/(KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i` secrets.
+ *  - Windows `.cmd` / `.bat` compatibility: safely invokes via `COMSPEC` (`/d /s /c`) after
+ *    strict zero-metacharacter validation (eliminating Node 24 `execFile` `EINVAL`).
+ *  - Validates `extraArgs` (<= 32 items, <= 2048 chars each, zero null bytes) and enforces
+ *    `cwdPolicy === "readonly"` by rejecting mutating flags and passing read-only markers.
+ *  - Kills the entire child process tree on timeout (`taskkill /PID <pid> /T /F` on Windows).
+ *  - Enforces 6-layer policy (`engine.evaluatePolicy`) + Layer 5/6 Outbound Human Gate +
+ *    verified human owner checks + full 4-slot attribution (`recordedBy: "host:executor-runner"`).
+ */
+import { execFile } from "node:child_process";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { isAbsolute, relative, resolve } from "node:path";
+import {
+  validateExecutorCommand,
+  type AttributionEnvelope,
+  type ExecutorProbeStatus,
+  type ExecutorView,
+} from "../domain/executors-policy.ts";
+import type { EngineForPanel } from "../domain/engine.ts";
+import { nextId, nowIso } from "../domain/ids.ts";
+
+const MAX_EXTRA_ARGS = 32;
+const MAX_ARG_LENGTH = 2048;
+const SENSITIVE_ENV_KEY_RE = /(KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i;
+const WIN_BATCH_EXT_RE = /\.(cmd|bat)$/i;
+const WIN_CMD_META_RE = /[&|<>^%;`$\r\n\0]/;
+const READONLY_FORBIDDEN_ARG_RE =
+  /^(?:--write|-w|--fix|--in-place|-i|--delete|--remove|--force|--edit|--apply|--full-auto|--yolo|-y|--allow-write|--dangerously-bypass-approvals-and-sandbox|--dangerously-skip-permissions|--sandbox=(?:danger-full-access|workspace-write|full-access|unrestricted)|-s=(?:danger-full-access|workspace-write|full-access|unrestricted)|--approval-mode=(?:full-auto|yolo|auto-edit|never)|--ask-for-approval=(?:never|on-failure)|-a=(?:never)|--permission-mode=(?:bypasspermissions|acceptedits|dontask|yolo))$/i;
+
+const READONLY_FORBIDDEN_SANDBOX_VALUES = new Set([
+  "workspace-write",
+  "danger-full-access",
+  "full-access",
+  "unrestricted",
+]);
+const READONLY_FORBIDDEN_APPROVAL_VALUES = new Set([
+  "yolo",
+  "full-auto",
+  "auto-edit",
+  "never",
+]);
+const READONLY_FORBIDDEN_PERMISSION_VALUES = new Set([
+  "bypasspermissions",
+  "acceptedits",
+  "dontask",
+  "yolo",
+]);
+
+export interface ExecutorProbeResult {
+  readonly executorId: string;
+  readonly status: ExecutorProbeStatus;
+  readonly detail: string;
+  readonly resolvedPath: string | null;
+}
+
+export interface ExecutorCaptureRecord {
+  readonly executorId: string;
+  readonly kind: ExecutorView["kind"];
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly cwd: string | null;
+  readonly actorId: string;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number | null;
+  readonly durationMs: number;
+  readonly startedAt: string;
+  readonly finishedAt: string;
+  readonly traceId: string;
+}
+
+export interface ExternalExecutorRunnerOptions {
+  readonly allowedProjectRoots?: () => readonly string[];
+  readonly onExecutionComplete?: (record: ExecutorCaptureRecord) => void;
+}
+
+export interface ExecutorDispatchRequest {
+  readonly executorId: string;
+  readonly actorKind: "human" | "principal" | "citizen" | "bot" | "worker" | "plugin" | "panel";
+  readonly actorId: string;
+  readonly cwd?: string;
+  readonly extraArgs?: readonly string[];
+  readonly dryRun?: boolean;
+  readonly humanApprovalId?: string;
+  readonly humanConfirmed?: boolean;
+  /** Explicit host-verified owner flag from transport peer (false blocks human privilege). */
+  readonly verifiedHumanOwner?: boolean;
+  readonly summary?: string;
+  readonly timeoutMs?: number;
+  readonly attribution?: Partial<AttributionEnvelope>;
+}
+
+export interface ExecutorDispatchResult {
+  readonly ok: boolean;
+  readonly code: string;
+  readonly message: string;
+  readonly approvalId?: string;
+  readonly stdout?: string;
+  readonly stderr?: string;
+  readonly dryRun?: boolean;
+}
+
+/**
+ * Builds an isolated child process environment:
+ *  - Strips `ELECTRON_RUN_AS_NODE` (prevents Electron child apps from degenerating into plain Node).
+ *  - Strips all `DSH_*` internal variables.
+ *  - Strips any key matching `/(KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|AUTH)/i`.
+ *  - Preserves essential OS variables (`PATH`, `PATHEXT`, `SYSTEMROOT`, `COMSPEC`, `TEMP`, `TMP`,
+ *    `USERPROFILE`, `HOME`, `APPDATA`, `LOCALAPPDATA`, etc.).
+ */
+export function buildSanitizedEnv(
+  sourceEnv: Readonly<Record<string, string | undefined>> = process.env,
+  extraEnv?: Readonly<Record<string, string>>,
+): Record<string, string> {
+  const clean: Record<string, string> = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (typeof value !== "string") continue;
+    const upper = key.toUpperCase();
+    if (upper === "ELECTRON_RUN_AS_NODE") continue;
+    if (upper.startsWith("DSH_")) continue;
+    if (SENSITIVE_ENV_KEY_RE.test(key)) continue;
+    clean[key] = value;
+  }
+  if (extraEnv) {
+    for (const [key, value] of Object.entries(extraEnv)) {
+      clean[key] = value;
+    }
+  }
+  return clean;
+}
+
+function validateExtraArgs(
+  extraArgs: readonly string[] | undefined,
+): { readonly ok: true } | { readonly ok: false; readonly code: string; readonly message: string } {
+  if (!extraArgs || extraArgs.length === 0) return { ok: true };
+  if (extraArgs.length > MAX_EXTRA_ARGS) {
+    return {
+      ok: false,
+      code: "INVALID_EXTRA_ARGS",
+      message: `附加参数数量 ${extraArgs.length} 超过上限（最多 ${MAX_EXTRA_ARGS} 项）`,
+    };
+  }
+  for (let i = 0; i < extraArgs.length; i += 1) {
+    const arg = extraArgs[i]!;
+    if (typeof arg !== "string") {
+      return { ok: false, code: "INVALID_EXTRA_ARGS", message: `附加参数第 ${i + 1} 项不是字符串` };
+    }
+    if (arg.length > MAX_ARG_LENGTH) {
+      return {
+        ok: false,
+        code: "INVALID_EXTRA_ARGS",
+        message: `附加参数第 ${i + 1} 项长度超过上限（最多 ${MAX_ARG_LENGTH} 字符）`,
+      };
+    }
+    if (arg.includes("\0")) {
+      return {
+        ok: false,
+        code: "INVALID_EXTRA_ARGS",
+        message: `附加参数第 ${i + 1} 项包含非法空字节`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+/**
+ * Validates both preset `exec.args` and `req.extraArgs` (individually & concatenated)
+ * against single-flag AND two-argument mutating forms when `cwdPolicy === "readonly"`.
+ */
+function validateReadonlyArgs(
+  presetArgs: readonly string[],
+  extraArgs: readonly string[] | undefined,
+): { readonly ok: true } | { readonly ok: false; readonly code: string; readonly message: string } {
+  const combined = [...presetArgs, ...(extraArgs ?? [])];
+  for (let i = 0; i < combined.length; i += 1) {
+    const raw = combined[i]!;
+    if (typeof raw !== "string" || raw.includes("\0")) {
+      return {
+        ok: false,
+        code: "INVALID_EXTRA_ARGS",
+        message: `参数第 ${i + 1} 项包含非法字符`,
+      };
+    }
+    const trimmed = raw.trim();
+    if (READONLY_FORBIDDEN_ARG_RE.test(trimmed)) {
+      return {
+        ok: false,
+        code: "READONLY_POLICY_VIOLATION",
+        message: `只读策略（cwd_policy=readonly）禁止传递写操作参数：${raw}`,
+      };
+    }
+    const lower = trimmed.toLowerCase();
+    const nextRaw = i + 1 < combined.length ? combined[i + 1]! : "";
+    const nextLower = typeof nextRaw === "string" ? nextRaw.trim().toLowerCase() : "";
+    if ((lower === "--sandbox" || lower === "-s") && READONLY_FORBIDDEN_SANDBOX_VALUES.has(nextLower)) {
+      return {
+        ok: false,
+        code: "READONLY_POLICY_VIOLATION",
+        message: `只读策略（cwd_policy=readonly）禁止传递写操作参数：${raw} ${nextRaw}`,
+      };
+    }
+    if (
+      (lower === "--approval-mode" || lower === "--ask-for-approval" || lower === "-a")
+      && READONLY_FORBIDDEN_APPROVAL_VALUES.has(nextLower)
+    ) {
+      return {
+        ok: false,
+        code: "READONLY_POLICY_VIOLATION",
+        message: `只读策略（cwd_policy=readonly）禁止传递自动审批参数：${raw} ${nextRaw}`,
+      };
+    }
+    if (lower === "--permission-mode" && READONLY_FORBIDDEN_PERMISSION_VALUES.has(nextLower)) {
+      return {
+        ok: false,
+        code: "READONLY_POLICY_VIOLATION",
+        message: `只读策略（cwd_policy=readonly）禁止传递写权限模式参数：${raw} ${nextRaw}`,
+      };
+    }
+  }
+  return { ok: true };
+}
+
+function canonicalRealOrResolvedPath(input: string): string {
+  const abs = resolve(input);
+  let target = abs;
+  try {
+    if (existsSync(abs)) {
+      target = realpathSync(abs);
+    }
+  } catch {
+    target = abs;
+  }
+  return process.platform === "win32" ? target.toLowerCase() : target;
+}
+
+function isPathWithinDirectory(rootDir: string, candidateDir: string): boolean {
+  const normRoot = canonicalRealOrResolvedPath(rootDir);
+  const normCand = canonicalRealOrResolvedPath(candidateDir);
+  const rel = relative(normRoot, normCand);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function killProcessTree(pid: number | undefined): void {
+  if (!pid || !Number.isInteger(pid) || pid <= 0) return;
+  if (process.platform === "win32") {
+    try {
+      const killer = execFile(
+        "taskkill.exe",
+        ["/PID", String(pid), "/T", "/F"],
+        { windowsHide: true, timeout: 3_000, env: buildSanitizedEnv() },
+        () => {
+          /* best-effort non-blocking cleanup */
+        },
+      );
+      killer.unref?.();
+    } catch {
+      /* ignore */
+    }
+    return;
+  }
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {
+    /* ignore */
+  }
+}
+
+interface ExecOutput {
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+class ControlledExecError extends Error {
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly exitCode: number | null;
+
+  constructor(message: string, stdout: string, stderr: string, exitCode: number | null) {
+    super(message);
+    this.name = "ControlledExecError";
+    this.stdout = stdout;
+    this.stderr = stderr;
+    this.exitCode = exitCode;
+  }
+}
+
+function runControlledExecFile(
+  command: string,
+  args: readonly string[],
+  options: {
+    readonly cwd?: string;
+    readonly timeoutMs: number;
+    readonly maxBuffer: number;
+    readonly env: Record<string, string>;
+  },
+): Promise<ExecOutput> {
+  const isWinBatch = process.platform === "win32" && WIN_BATCH_EXT_RE.test(command);
+  let file = command;
+  let finalArgs: string[] = [...args];
+
+  if (isWinBatch) {
+    if (WIN_CMD_META_RE.test(command)) {
+      return Promise.reject(new Error("批处理命令路径包含非法 Shell 元字符，已拒绝"));
+    }
+    for (const arg of args) {
+      if (WIN_CMD_META_RE.test(arg)) {
+        return Promise.reject(new Error(`Windows .cmd/.bat 参数包含非法元字符，已拒绝: ${arg.slice(0, 48)}`));
+      }
+    }
+    file = process.env.COMSPEC || "cmd.exe";
+    finalArgs = ["/d", "/s", "/c", command, ...args];
+  }
+
+  return new Promise<ExecOutput>((resolve, reject) => {
+    let settled = false;
+    let timedOut = false;
+
+    const child = execFile(
+      file,
+      finalArgs,
+      {
+        cwd: options.cwd,
+        env: options.env,
+        windowsHide: true,
+        maxBuffer: options.maxBuffer,
+      },
+      (err, stdout, stderr) => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if (settled) return;
+        settled = true;
+        if (timedOut) {
+          reject(
+            new ControlledExecError(
+              `执行器超时（${options.timeoutMs}ms），已强制回收进程树`,
+              String(stdout ?? ""),
+              String(stderr ?? ""),
+              null,
+            ),
+          );
+          return;
+        }
+        if (err) {
+          const rawCode = (err as { code?: unknown }).code;
+          const exitCode = typeof rawCode === "number" && Number.isInteger(rawCode) ? rawCode : null;
+          reject(
+            new ControlledExecError(
+              err instanceof Error ? err.message : String(err),
+              String(stdout ?? ""),
+              String(stderr ?? ""),
+              exitCode,
+            ),
+          );
+          return;
+        }
+        resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+      },
+    );
+
+    let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child.pid);
+      try {
+        child.kill();
+      } catch {
+        /* ignore */
+      }
+    }, Math.max(100, options.timeoutMs));
+    (timer as { unref?: () => void }).unref?.();
+  });
+}
+
+async function resolveExecutable(
+  cmd: string,
+): Promise<{ readonly found: boolean; readonly path: string | null; readonly detail: string }> {
+  // Support direct absolute/existing executable paths directly
+  if (existsSync(cmd)) {
+    try {
+      if (statSync(cmd).isFile()) {
+        return { found: true, path: cmd, detail: `已找到可执行文件：${cmd}` };
+      }
+    } catch {
+      /* continue to PATH lookup */
+    }
+  }
+
+  const finder = process.platform === "win32" ? "where.exe" : "which";
+  try {
+    const { stdout } = await runControlledExecFile(finder, [cmd], {
+      timeoutMs: 3_000,
+      maxBuffer: 32 * 1024,
+      env: buildSanitizedEnv(),
+    });
+    const candidates = stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (candidates.length === 0) {
+      return { found: false, path: null, detail: `PATH 中未找到命令 ${cmd}` };
+    }
+    const preferred =
+      process.platform === "win32"
+        ? (candidates.find((c) => /\.(exe|com)$/i.test(c))
+            ?? candidates.find((c) => /\.(cmd|bat)$/i.test(c))
+            ?? candidates[0]!)
+        : candidates[0]!;
+    return { found: true, path: preferred, detail: `已找到可执行文件：${preferred}` };
+  } catch {
+    return { found: false, path: null, detail: `当前环境未安装或 PATH 未包含 ${cmd}` };
+  }
+}
+
+export class ExternalExecutorRunner {
+  private readonly engine: EngineForPanel;
+  private readonly allowedProjectRoots?: () => readonly string[];
+  private readonly onExecutionComplete?: (record: ExecutorCaptureRecord) => void;
+
+  constructor(engine: EngineForPanel, options?: ExternalExecutorRunnerOptions) {
+    this.engine = engine;
+    this.allowedProjectRoots = options?.allowedProjectRoots;
+    this.onExecutionComplete = options?.onExecutionComplete;
+  }
+
+  private collectRegisteredProjectRoots(): readonly string[] {
+    if (this.allowedProjectRoots) {
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const raw of this.allowedProjectRoots()) {
+        const trimmed = typeof raw === "string" ? raw.trim() : "";
+        if (!trimmed) continue;
+        const key = canonicalRealOrResolvedPath(trimmed);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(trimmed);
+      }
+      return out;
+    }
+    const seen = new Set<string>();
+    const out: string[] = [];
+    const addRoot = (raw: string | null | undefined): void => {
+      const trimmed = typeof raw === "string" ? raw.trim() : "";
+      if (!trimmed) return;
+      const key = canonicalRealOrResolvedPath(trimmed);
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(trimmed);
+    };
+    try {
+      const projsRes = this.engine.listProjects();
+      if (projsRes.ok) {
+        for (const p of projsRes.data) {
+          addRoot(p.rootPath);
+          const detail = this.engine.getProjectDetail(p.key);
+          if (detail.ok) {
+            for (const r of detail.data.roots ?? []) {
+              addRoot(r.path);
+            }
+          }
+        }
+      }
+    } catch {
+      // Fallback to empty if engine cannot enumerate projects
+    }
+    return out;
+  }
+
+  async probe(executorId: string): Promise<ExecutorProbeResult> {
+    const res = this.engine.getExecutor(executorId);
+    if (!res.ok) {
+      return { executorId, status: "unavailable", detail: res.message, resolvedPath: null };
+    }
+    const exec: ExecutorView = res.data;
+    const valid = validateExecutorCommand(exec.kind, exec.command);
+    if (!valid.ok) {
+      this.engine.recordExecutorProbe(executorId, "unavailable", valid.reason ?? "invalid_command");
+      return { executorId, status: "unavailable", detail: valid.reason ?? "invalid_command", resolvedPath: null };
+    }
+
+    if (exec.kind === "channel_webhook") {
+      if (!exec.enabled || !exec.command.trim()) {
+        const detail = "外发通道处于预留关闭状态（Layer 5/6 人门保护已就绪）";
+        this.engine.recordExecutorProbe(executorId, "unavailable", detail);
+        return { executorId, status: "unavailable", detail, resolvedPath: null };
+      }
+      const detail = "HTTPS 外发目标格式有效，受 Layer 5/6 人类审批门禁保护";
+      this.engine.recordExecutorProbe(executorId, "ready", detail);
+      return { executorId, status: "ready", detail, resolvedPath: exec.command };
+    }
+
+    // CLI executor probe
+    const located = await resolveExecutable(exec.command);
+    if (!located.found) {
+      this.engine.recordExecutorProbe(executorId, "unavailable", located.detail);
+      return { executorId, status: "unavailable", detail: located.detail, resolvedPath: null };
+    }
+
+    // Attempt safe non-mutating `--version` probe (short timeout, sanitized env, Windows .cmd compatible)
+    let versionText = "";
+    try {
+      const { stdout, stderr } = await runControlledExecFile(located.path ?? exec.command, ["--version"], {
+        timeoutMs: 3_000,
+        maxBuffer: 32 * 1024,
+        env: buildSanitizedEnv(),
+      });
+      versionText = (stdout || stderr).trim().split(/\r?\n/)[0]?.slice(0, 120) ?? "";
+    } catch {
+      // Binary exists even if `--version` returns non-zero
+    }
+    const detail = versionText ? `${located.detail} (${versionText})` : located.detail;
+    this.engine.recordExecutorProbe(executorId, "ready", detail);
+    return { executorId, status: "ready", detail, resolvedPath: located.path };
+  }
+
+  async dispatch(req: ExecutorDispatchRequest): Promise<ExecutorDispatchResult> {
+    if (req.actorKind === "human" && req.verifiedHumanOwner === false) {
+      return {
+        ok: false,
+        code: "OWNER_REQUIRED",
+        message: "仅经过验证的宿主所有者（owner）可执行该人类权限调度",
+      };
+    }
+
+    const execRes = this.engine.getExecutor(req.executorId);
+    if (!execRes.ok) return { ok: false, code: execRes.code, message: execRes.message };
+    const exec = execRes.data;
+
+    if (!exec.enabled) {
+      return { ok: false, code: "EXECUTOR_DISABLED", message: `执行器「${exec.name}」当前未启用` };
+    }
+
+    const validCmd = validateExecutorCommand(exec.kind, exec.command);
+    if (!validCmd.ok) {
+      return { ok: false, code: "INVALID_COMMAND", message: validCmd.reason ?? "非法命令" };
+    }
+
+    const argsCheck = validateExtraArgs(req.extraArgs);
+    if (!argsCheck.ok) {
+      return { ok: false, code: argsCheck.code, message: argsCheck.message };
+    }
+    if (exec.cwdPolicy === "readonly") {
+      const roCheck = validateReadonlyArgs(exec.args, req.extraArgs);
+      if (!roCheck.ok) {
+        return { ok: false, code: roCheck.code, message: roCheck.message };
+      }
+    }
+
+    const isOutbound = exec.kind === "channel_webhook" || exec.capabilityTier === "remote";
+    const capability = isOutbound ? "executor.outbound" : "executor.dispatch";
+
+    // Check explicit Layer 5/6 approval record or verified owner confirmation
+    // Strict fail-closed: NEVER treat omitted `verifiedHumanOwner` as verified!
+    const verifiedHuman = req.verifiedHumanOwner === true;
+    let humanApprovalVerified = false;
+    if (isOutbound) {
+      if (req.humanApprovalId && this.engine.verifyOutboundApproval(req.humanApprovalId, exec.executorId)) {
+        humanApprovalVerified = true;
+      } else if (req.actorKind === "human" && req.humanConfirmed === true && verifiedHuman) {
+        humanApprovalVerified = true;
+      }
+    }
+
+    const attribution: Partial<AttributionEnvelope> = {
+      actorKind: req.actorKind,
+      actorId: req.actorId,
+      onBehalfOf: req.attribution?.onBehalfOf ?? (req.actorKind === "human" ? "human:owner" : null),
+      recordedBy: req.attribution?.recordedBy ?? "host:executor-runner",
+      delegationRef: req.attribution?.delegationRef ?? req.humanApprovalId ?? null,
+    };
+
+    const auditReason = [
+      req.summary?.trim() || "",
+      `cwdPolicy=${exec.cwdPolicy}`,
+    ]
+      .filter(Boolean)
+      .join(" | ");
+
+    const policyRes = this.engine.evaluatePolicy({
+      actorKind: req.actorKind,
+      actorId: req.actorId,
+      capability,
+      scopeKind: isOutbound ? "channel" : "host",
+      scopeId: exec.executorId,
+      capabilityTier: exec.capabilityTier,
+      humanApprovalVerified,
+      reason: auditReason,
+      auditAction: isOutbound ? "executor.outbound" : "executor.dispatch",
+      auditTargetKind: "executor",
+      auditTargetId: exec.executorId,
+      attribution,
+    });
+
+    if (!policyRes.ok || !policyRes.data.allowed) {
+      const verdict = policyRes.ok ? policyRes.data : null;
+      if (verdict?.requiresHumanGate) {
+        const created = this.engine.requestOutboundApproval({
+          executorId: exec.executorId,
+          summary: req.summary ?? `请求通过「${exec.name}」执行外发动作`,
+          requestedBy: `${req.actorKind}:${req.actorId}`,
+        });
+        return {
+          ok: false,
+          code: "HUMAN_GATE_REQUIRED",
+          message: verdict.reason,
+          approvalId: created.ok ? created.data.approvalId : undefined,
+        };
+      }
+      return {
+        ok: false,
+        code: "POLICY_DENIED",
+        message: verdict?.reason ?? (policyRes.ok ? "策略拒绝" : policyRes.message),
+      };
+    }
+
+    // Validate cwd_policy
+    let resolvedCwd: string | undefined;
+    const requestedCwd = typeof req.cwd === "string" ? req.cwd.trim() : "";
+    if (exec.cwdPolicy === "project_root") {
+      const allowedRoots = this.collectRegisteredProjectRoots();
+      if (requestedCwd.length > 0) {
+        if (!existsSync(requestedCwd) || !statSync(requestedCwd).isDirectory()) {
+          return { ok: false, code: "INVALID_CWD", message: `工作目录不存在：${requestedCwd}` };
+        }
+        if (allowedRoots.length === 0 || !allowedRoots.some((root) => isPathWithinDirectory(root, requestedCwd))) {
+          return {
+            ok: false,
+            code: "CWD_OUT_OF_PROJECT_ROOT",
+            message: `工作目录「${requestedCwd}」不在任何已注册项目根目录下（cwd_policy=project_root）`,
+          };
+        }
+        resolvedCwd = requestedCwd;
+      } else if (allowedRoots.length === 1) {
+        const onlyRoot = allowedRoots[0]!;
+        if (!existsSync(onlyRoot) || !statSync(onlyRoot).isDirectory()) {
+          return { ok: false, code: "INVALID_CWD", message: `项目根目录不存在：${onlyRoot}` };
+        }
+        resolvedCwd = onlyRoot;
+      } else if (allowedRoots.length > 1 || this.allowedProjectRoots !== undefined) {
+        return {
+          ok: false,
+          code: allowedRoots.length === 0 ? "CWD_OUT_OF_PROJECT_ROOT" : "CWD_REQUIRED",
+          message:
+            allowedRoots.length === 0
+              ? "未注册任何项目根目录，无法执行 cwd_policy=project_root 的执行器"
+              : "存在多个已注册项目根目录，请显式指定位于项目根内的工作目录（cwd_policy=project_root）",
+        };
+      }
+    } else {
+      if (requestedCwd.length > 0) {
+        if (!existsSync(requestedCwd) || !statSync(requestedCwd).isDirectory()) {
+          return { ok: false, code: "INVALID_CWD", message: `工作目录不存在：${requestedCwd}` };
+        }
+        resolvedCwd = requestedCwd;
+      } else if (exec.cwdPolicy === "explicit") {
+        return { ok: false, code: "CWD_REQUIRED", message: "该执行器要求显式指定工作目录（cwd_policy=explicit）" };
+      }
+    }
+
+    if (req.dryRun !== false || exec.kind === "channel_webhook") {
+      return {
+        ok: true,
+        code: "DRY_RUN_OK",
+        message:
+          exec.kind === "channel_webhook"
+            ? "已通过 6 层策略与 Layer 5/6 人门校验（外发通道按安全策略完成预演记录）"
+            : `已通过 6 层策略校验（预演模式，命令：${exec.command}，cwdPolicy=${exec.cwdPolicy}）`,
+        dryRun: true,
+      };
+    }
+
+    // Controlled CLI execution (`execFile`, sanitized env, Windows .cmd support, bounded args & process-tree kill on timeout)
+    const args = [...exec.args, ...(req.extraArgs ?? [])];
+    const extraEnv: Record<string, string> =
+      exec.cwdPolicy === "readonly" ? { SUPERFISH_CWD_POLICY: "readonly" } : {};
+    const sanitizedEnv = buildSanitizedEnv(process.env, extraEnv);
+
+    // Resolve full path on Windows so `.cmd`/`.bat` shims are detected before execFile
+    let targetCommand = exec.command;
+    if (process.platform === "win32" && !WIN_BATCH_EXT_RE.test(targetCommand) && !/\.exe$/i.test(targetCommand)) {
+      const located = await resolveExecutable(targetCommand);
+      if (located.found && located.path) {
+        targetCommand = located.path;
+      }
+    }
+
+    const timeoutMs =
+      typeof req.timeoutMs === "number" && Number.isFinite(req.timeoutMs) && req.timeoutMs > 0
+        ? Math.min(req.timeoutMs, 120_000)
+        : 15_000;
+
+    const traceId = nextId("trace");
+    const startedMs = Date.now();
+    const startedAt = nowIso(new Date(startedMs));
+    const emitCapture = (stdout: string, stderr: string, exitCode: number | null): void => {
+      if (!this.onExecutionComplete) return;
+      const finishedMs = Date.now();
+      try {
+        this.onExecutionComplete({
+          executorId: exec.executorId,
+          kind: exec.kind,
+          command: targetCommand,
+          args,
+          cwd: resolvedCwd ?? null,
+          actorId: req.actorId,
+          stdout,
+          stderr,
+          exitCode,
+          durationMs: Math.max(0, finishedMs - startedMs),
+          startedAt,
+          finishedAt: nowIso(new Date(finishedMs)),
+          traceId,
+        });
+      } catch {
+        // Capture hook failure must never break executor dispatch result
+      }
+    };
+
+    try {
+      const { stdout, stderr } = await runControlledExecFile(targetCommand, args, {
+        cwd: resolvedCwd,
+        timeoutMs,
+        maxBuffer: 256 * 1024,
+        env: sanitizedEnv,
+      });
+      emitCapture(stdout, stderr, 0);
+      return {
+        ok: true,
+        code: "EXECUTED",
+        message: `执行器「${exec.name}」运行完成`,
+        stdout: stdout.slice(0, 8192),
+        stderr: stderr.slice(0, 4096),
+        dryRun: false,
+      };
+    } catch (err) {
+      const failStdout = err instanceof ControlledExecError ? err.stdout : "";
+      const failStderr = err instanceof ControlledExecError ? err.stderr : (err instanceof Error ? err.message : String(err));
+      const failExitCode = err instanceof ControlledExecError ? err.exitCode : null;
+      emitCapture(failStdout, failStderr, failExitCode);
+      return {
+        ok: false,
+        code: "EXECUTION_FAILED",
+        message: err instanceof Error ? err.message : String(err),
+        ...(failStdout ? { stdout: failStdout.slice(0, 8192) } : {}),
+        ...(failStderr ? { stderr: failStderr.slice(0, 4096) } : {}),
+        dryRun: false,
+      };
+    }
+  }
+}

@@ -1,0 +1,431 @@
+import { BusyLabel } from "../../components/BusyLabel.tsx";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react";
+import type {
+  AiTaskDto,
+  AnalysisAutoRunGroupKindDto,
+  AnalysisAutoRunStateDto,
+  AnalysisBatchDto,
+  AnalysisGroupKindDto,
+  AnalysisOverviewDto,
+} from "../../api.ts";
+import { Badge, LinearProgressBar, StatusDot } from "../../components/Primitives.tsx";
+import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
+import {
+  AI_TASK_STATUS_META, ANALYSIS_GROUP_ZH, ANALYSIS_PHASE_META, labelAiTaskKind, labelParkReason, labelScopeShort,
+} from "../../i18n-labels.ts";
+import { formatIso } from "../../utils/format.ts";
+import { Glyph, QuietWater } from "./Shared.tsx";
+
+export const BATCH_SIZE: Readonly<Record<AnalysisGroupKindDto, number>> = {
+  vault_analysis: 10,
+  corpus_triage: 50,
+  corpus_distill: 20,
+  memory_consolidate: 10,
+};
+
+const CORPUS_ORDER_OPTIONS: readonly SfSelectOption<"newest" | "oldest">[] = [
+  { value: "newest", label: "最新对话优先", hint: "从最近会话向前粗筛" },
+  { value: "oldest", label: "历史存量续跑", hint: "从最早会话断点续跑" },
+];
+
+function batchPercent(b: AnalysisBatchDto): number {
+  if (b.itemCount <= 0) return b.status === "done" ? 100 : 0;
+  return Math.min(100, Math.round((b.processedCount / b.itemCount) * 100));
+}
+
+export function isBatchLive(b: AnalysisBatchDto): boolean {
+  return b.status === "running" || b.status === "queued";
+}
+
+function isAutoRunActive(state: AnalysisAutoRunStateDto | undefined): boolean {
+  return state?.status === "running" || state?.status === "stopping";
+}
+
+function autoRunTone(state: AnalysisAutoRunStateDto): "accent" | "ok" | "warn" | "danger" | "neutral" {
+  switch (state.status) {
+    case "running": return "accent";
+    case "stopping": return "warn";
+    case "done": return "ok";
+    case "failed": return "danger";
+    default: return "neutral";
+  }
+}
+
+function autoRunText(state: AnalysisAutoRunStateDto, liveProcessed: number): string {
+  const processed = state.itemsProcessed + liveProcessed;
+  switch (state.status) {
+    case "running":
+      return `自动运行中 · 第 ${Math.max(1, state.batchesStarted)} 批 · 已处理 ${processed}`;
+    case "stopping":
+      return `正在停止自动运行 · 已处理 ${processed}`;
+    case "done":
+      return `已完成 · 共 ${state.batchesStarted} 批 · 已处理 ${processed}`;
+    case "stopped":
+      return `已停止 · 已处理 ${processed}${state.lastError ? ` · ${state.lastError}` : ""}`;
+    case "failed":
+      return `失败：${state.lastError ?? "未知原因"} · 已处理 ${processed}`;
+    default:
+      return "";
+  }
+}
+
+/**
+ * Split pull button for the corpus group: the main half pulls 50 segments for triage, the
+ * attached caret opens a real ARIA menu with the manual deep-distill entry. Keyboard:
+ * Enter/Space opens, ArrowUp/Down moves, Esc closes (focus returns to the caret), outside click closes.
+ */
+function CorpusPullMenu(props: {
+  readonly busyId: string | null;
+  readonly disabled: boolean;
+  readonly onPull: (kind: AnalysisGroupKindDto, count: number) => void;
+}): ReactNode {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const toggleRef = useRef<HTMLButtonElement | null>(null);
+  const itemRef = useRef<HTMLButtonElement | null>(null);
+  const focusOnOpenRef = useRef(false);
+  const menuId = useId();
+  const busy = props.busyId !== null;
+
+  const close = useCallback((restoreFocus: boolean): void => {
+    setOpen(false);
+    if (restoreFocus) toggleRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    if (focusOnOpenRef.current) {
+      focusOnOpenRef.current = false;
+      itemRef.current?.focus();
+    }
+    const onMouseDown = (event: MouseEvent): void => {
+      const root = rootRef.current;
+      if (root && event.target instanceof Node && root.contains(event.target)) return;
+      setOpen(false);
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    return () => document.removeEventListener("mousedown", onMouseDown);
+  }, [open]);
+
+  useEffect(() => {
+    if (busy || props.disabled) setOpen(false);
+  }, [busy, props.disabled]);
+
+  const openMenu = (): void => {
+    if (busy || props.disabled) return;
+    focusOnOpenRef.current = true;
+    setOpen(true);
+  };
+
+  return (
+    <div className="ev-split" ref={rootRef}>
+      <button type="button" className="sf-btn sf-btn-sm ev-split-main"
+        disabled={busy || props.disabled}
+        onClick={() => props.onPull("corpus_triage", BATCH_SIZE.corpus_triage)}>
+        <Glyph name="play" size={14} />
+        <BusyLabel busy={props.busyId === "pull:corpus_triage"} pending="启动中…">
+          {`粗筛 ${BATCH_SIZE.corpus_triage} 段`}
+        </BusyLabel>
+      </button>
+      <button ref={toggleRef} type="button" className="sf-btn sf-btn-sm ev-split-toggle"
+        disabled={busy || props.disabled}
+        aria-haspopup="menu" aria-expanded={open} aria-controls={menuId}
+        aria-label="更多语料任务"
+        onClick={() => { if (open) close(false); else openMenu(); }}
+        onKeyDown={event => {
+          if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+            event.preventDefault();
+            if (open) itemRef.current?.focus();
+            else openMenu();
+          } else if (event.key === "Escape" && open) {
+            event.preventDefault();
+            close(true);
+          }
+        }}>
+        <span className="ev-caret" aria-hidden="true">▾</span>
+      </button>
+      {open && (
+        <div className="ev-menu" id={menuId} role="menu" aria-label="语料深炼">
+          <button ref={itemRef} type="button" role="menuitem" className="ev-menu-item"
+            tabIndex={-1} disabled={busy || props.disabled}
+            onClick={() => {
+              close(true);
+              props.onPull("corpus_distill", BATCH_SIZE.corpus_distill);
+            }}
+            onKeyDown={event => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                close(true);
+              } else if (event.key === "Tab") {
+                close(false);
+              } else if (
+                event.key === "ArrowDown" || event.key === "ArrowUp"
+                || event.key === "Home" || event.key === "End"
+              ) {
+                event.preventDefault();
+                itemRef.current?.focus();
+              }
+            }}>
+            <span>二阶深炼 {BATCH_SIZE.corpus_distill} 段</span>
+            <span className="ev-menu-hint">从高价值语料提炼候选经验</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+
+interface LabProps {
+  analysis: AnalysisOverviewDto | null;
+  memoryCount?: number;
+  backfill: ReactNode;
+  isPolling: boolean;
+  tasks: readonly AiTaskDto[] | null;
+  taskError: ReactNode;
+  busyId: string | null;
+  ticking: boolean;
+  onTick: () => void;
+  onPull: (kind: AnalysisGroupKindDto, count: number) => void;
+  onAbort: (id: string) => void;
+  corpusOrder: "newest" | "oldest";
+  onCorpusOrder: (order: "newest" | "oldest") => void;
+  includeSubagents: boolean;
+  onIncludeSubagents: (value: boolean) => void;
+  autoRuns: readonly AnalysisAutoRunStateDto[];
+  startingAuto: AnalysisAutoRunGroupKindDto | null;
+  onAutoStart: (kind: AnalysisAutoRunGroupKindDto) => void;
+  onAutoStop: (kind: AnalysisAutoRunGroupKindDto) => void;
+}
+
+function Gauge(props: { name: string; current: number; total: number; unit: string; hint: string }): ReactNode {
+  const id = useId();
+  const fraction = props.total > 0 ? Math.min(1, Math.max(0, props.current / props.total)) : 0;
+  const pct = Math.round(fraction * 100);
+  return (
+    <div className="ev-gauge">
+      <svg width="84" height="84" viewBox="0 0 100 100" aria-hidden="true">
+        <defs><clipPath id={id}><circle cx="50" cy="50" r="41" /></clipPath></defs>
+        <circle cx="50" cy="50" r="46" fill="none" stroke="currentColor" opacity=".18" strokeWidth="5" strokeDasharray="1.7 3.12" />
+        <circle cx="50" cy="50" r="46" fill="none" stroke="currentColor" strokeWidth="5"
+          transform="rotate(-90 50 50)" strokeDasharray={`${289 * fraction} 290`} />
+        <g clipPath={`url(#${id})`}>
+          <circle cx="50" cy="50" r="41" fill="currentColor" opacity=".055" />
+          <g transform={`translate(0 ${97 - 94 * fraction})`}>
+            <path className="ev-wave" d="M0 0 Q25 -10 50 0 T100 0 T150 0 T200 0 V100H0Z" opacity=".18" fill="currentColor" />
+            <path className="ev-wave" d="M0 2 Q25 12 50 2 T100 2 T150 2 T200 2 V100H0Z" opacity=".16" fill="currentColor" />
+          </g>
+        </g>
+        <text x="50" y="56" fill="var(--sf-ink)" textAnchor="middle" fontSize="19" fontWeight="700">{pct}%</text>
+      </svg>
+      <div>
+        <strong>{props.name}</strong>
+        <p aria-label={`${props.current} / ${props.total} ${props.unit}，${pct}%`}>
+          <b>{props.current.toLocaleString()}</b> / {props.total.toLocaleString()} {props.unit}
+        </p>
+        <span className="ev-muted">{props.hint}</span>
+      </div>
+    </div>
+  );
+}
+
+function BatchRecord({ batch: b, busyId, onAbort, onPull, pullBlocked }: Pick<LabProps,"busyId" | "onAbort" | "onPull"> & {
+  batch: AnalysisBatchDto;
+  readonly pullBlocked?: boolean;
+}): ReactNode {
+  const pct = batchPercent(b);
+  const live = isBatchLive(b);
+  const failed = b.status === "failed" || b.phase === "failed";
+  const meta = ANALYSIS_PHASE_META[b.phase] ?? { label: b.phase, tone: "neutral" as const };
+  return (
+    <article className="ev-batch" data-live={live}>
+      <div className="ev-stack">
+        <div className="ev-row">
+          <strong>{ANALYSIS_GROUP_ZH[b.groupKind] ?? b.groupKind}</strong>
+          <Badge tone={meta.tone}>{meta.label}</Badge>
+          <time dateTime={b.updatedAt}>{formatIso(b.updatedAt, "short")}</time>
+        </div>
+        <details className="ev-expand">
+          <summary>
+            <Glyph name="caret" size={13} />
+            <span className="ev-clip">{b.currentLabel || meta.label}</span>
+          </summary>
+          <p>{b.currentLabel}</p>
+          <p>批次 <code>{b.batchId}</code>{b.modelUsed && ` · ${b.modelUsed}`}</p>
+          <p>保留 {b.keptCount} · 丢弃 {b.junkCount} · 产出提案 {b.proposalsCreated}</p>
+          <p>开始 {formatIso(b.startedAt)}　结束 {formatIso(b.finishedAt)}</p>
+        </details>
+        {b.errorMessage && <p className="ev-error-text">{b.errorMessage}</p>}
+      </div>
+      <div className="ev-batch-progress">
+        <div className="ev-row">{b.processedCount} / {b.itemCount}<b className="ev-end">{pct}%</b></div>
+        <LinearProgressBar percent={pct} height={5} tone={b.status === "done" ? "ok" : failed ? "danger" : "accent"} />
+      </div>
+      {live ? <button className="sf-btn sf-btn-danger sf-btn-sm" type="button" disabled={busyId !== null}
+        onClick={() => onAbort(b.batchId)}><BusyLabel busy={busyId === `abort:${b.batchId}`} pending="中止中…">中止</BusyLabel></button> :
+        failed && <button className="sf-btn sf-btn-sm" type="button" disabled={busyId !== null || pullBlocked}
+          title={pullBlocked ? "自动运行进行中，请先停止自动运行" : undefined}
+          onClick={() => onPull(b.groupKind, BATCH_SIZE[b.groupKind])}>重试一批</button>}
+    </article>
+  );
+}
+
+function TaskRecord({ task }: { task: AiTaskDto }): ReactNode {
+  const meta = AI_TASK_STATUS_META[task.status] ?? { label: task.status, tone: "neutral" as const };
+  return (
+    <article className="ev-task">
+      <div className="ev-row">
+        <StatusDot tone={meta.tone} />
+        <strong>{labelAiTaskKind(task.kind)}</strong>
+        <Badge tone={meta.tone}>{meta.label}</Badge>
+        <span>{labelScopeShort(task.scope)}</span>
+        <span className="ev-muted ev-end">预算 {task.estimateUnits}
+          {task.actualUnits !== null ? ` · 实际 ${task.actualUnits}` : ""} 单位</span>
+        <time dateTime={task.updatedAt}>{formatIso(task.updatedAt, "minute")}</time>
+      </div>
+      {task.parkReason && <p className="ev-warning">{labelParkReason(task.parkReason)}</p>}
+    </article>
+  );
+}
+
+export function AnalysisLab(props: LabProps): ReactNode {
+  const { analysis: a, busyId, tasks } = props;
+  const [showTasks, setShowTasks] = useState(false);
+  const batches = a?.recentBatches ?? [];
+  const memory = batches.find(batch => batch.groupKind === "memory_consolidate");
+  const anyAutoActive = props.autoRuns.some(isAutoRunActive);
+  const anyBatchLive = batches.some(isBatchLive);
+  const manualLocked = anyAutoActive || props.startingAuto !== null;
+  const launch = (kind: AnalysisGroupKindDto, label: string): ReactNode => (
+    <button type="button" className="sf-btn sf-btn-sm" disabled={busyId !== null || manualLocked}
+      title={manualLocked ? "自动运行进行中，请先停止自动运行" : undefined}
+      onClick={() => { setShowTasks(false); props.onPull(kind, BATCH_SIZE[kind]); }}>
+      <Glyph name="play" size={14} /><BusyLabel busy={busyId === `pull:${kind}`} pending="启动中…">{label}</BusyLabel>
+    </button>
+  );
+  const auto = (kind: AnalysisAutoRunGroupKindDto, title: string): ReactNode => {
+    const state = props.autoRuns.find(run => run.groupKind === kind);
+    const active = isAutoRunActive(state);
+    const stopping = state?.status === "stopping";
+    const pending = props.startingAuto === kind;
+    const otherAutoActive = props.autoRuns.some(run => run.groupKind !== kind && isAutoRunActive(run));
+    const startBlocked = !active
+      && (otherAutoActive || props.startingAuto !== null || anyBatchLive);
+    const busy = pending || stopping;
+    const blockedTitle = otherAutoActive || (props.startingAuto !== null && !active)
+      ? "已有自动运行任务，请先停止后再启动"
+      : anyBatchLive && !active
+        ? "当前有分析批次正在运行，请等待完成或先中止"
+        : title;
+    return (
+      <button type="button"
+        className={`sf-btn sf-btn-sm ev-auto-btn${active ? " sf-btn-danger" : ""}`}
+        data-active={active ? "true" : "false"}
+        disabled={busyId !== null || busy || startBlocked}
+        title={blockedTitle}
+        onClick={() => {
+          setShowTasks(false);
+          if (active) props.onAutoStop(kind);
+          else props.onAutoStart(kind);
+        }}>
+        {active ? <span className="ev-stop-mark" aria-hidden="true" /> : <Glyph name="play" size={14} />}
+        <BusyLabel busy={busy} pending={active ? "停止中…" : "启动中…"}>
+          {active ? "停止自动运行" : "自动运行"}
+        </BusyLabel>
+      </button>
+    );
+  };
+  const autoStatus = (kind: AnalysisAutoRunGroupKindDto): ReactNode => {
+    const state = props.autoRuns.find(run => run.groupKind === kind);
+    if (!state || state.status === "idle") return null;
+    const liveBatch = state.currentBatchId
+      ? batches.find(batch => batch.batchId === state.currentBatchId)
+      : undefined;
+    const liveProcessed = liveBatch ? Math.max(0, liveBatch.processedCount) : 0;
+    return (
+      <p className="ev-auto-status" data-tone={autoRunTone(state)} role="status"
+        title={`更新于 ${formatIso(state.updatedAt)}`}>
+        {autoRunText(state, liveProcessed)}
+      </p>
+    );
+  };
+  return (
+    <>
+      {a && (
+        <section className="ev-panel ev-instruments" aria-label="发起分析">
+          <div>
+            <Gauge name="知识库分析" current={a.vaultAnalyzedDocs} total={a.vaultTotalDocs} unit="篇"
+              hint="从文档只读样本中提取候选经验" />
+            <div className="ev-row ev-muted">待分析 {Math.max(0, a.vaultTotalDocs - a.vaultAnalyzedDocs).toLocaleString()} 篇</div>
+            <div className="ev-launch">
+              {launch("vault_analysis", `拉取 ${BATCH_SIZE.vault_analysis} 篇`)}
+              {auto("vault_analysis", "连续自动分析知识库文档，直到没有待处理样本")}
+            </div>
+            {autoStatus("vault_analysis")}
+          </div>
+          <div>
+            <Gauge name="全域语料" current={a.corpusTriagedSegments} total={a.corpusTotalSegments} unit="段"
+              hint={`已粗筛 · 高价值 ${a.corpusHighValueSegments} 段`} />
+            <div className="ev-row">
+              <SfSelect<"newest" | "oldest"> value={props.corpusOrder} options={CORPUS_ORDER_OPTIONS}
+                onChange={props.onCorpusOrder} ariaLabel="语料拉取排序" />
+              <label className="ev-row"><input type="checkbox" checked={props.includeSubagents}
+                onChange={event => props.onIncludeSubagents(event.target.checked)} />含子代理</label>
+            </div>
+            <div className="ev-launch">
+              <CorpusPullMenu busyId={busyId} disabled={manualLocked}
+                onPull={(kind, count) => { setShowTasks(false); props.onPull(kind, count); }} />
+              {auto("corpus_triage", "按当前排序与子代理设置连续自动粗筛，直到没有待处理样本")}
+            </div>
+            {autoStatus("corpus_triage")}
+          </div>
+          <div>
+            <Gauge name="记忆整理与职能打磨" current={memory?.processedCount ?? 0}
+              total={memory?.itemCount ?? 0} unit="条"
+              hint={memory ? `最近批次 · ${ANALYSIS_PHASE_META[memory.phase]?.label ?? memory.phase}` : "暂无整理批次"} />
+            <div className="ev-row">{props.memoryCount != null && <span className="ev-muted">系统记忆 {props.memoryCount} 条</span>}</div>
+            <div className="ev-launch">
+              {launch("memory_consolidate", `整理 ${BATCH_SIZE.memory_consolidate} 条`)}
+              {auto("memory_consolidate", "连续自动整理记忆与职能提案，直到没有待处理样本")}
+            </div>
+            {autoStatus("memory_consolidate")}
+          </div>
+        </section>
+      )}
+      {props.backfill}
+      <section className="ev-panel">
+        <div className="ev-toolbar ev-row">
+          <div className="ev-filters" role="group" aria-label="后台状态">
+            <button type="button" aria-pressed={!showTasks} onClick={() => setShowTasks(false)}>
+              实时批次 {a ? batches.length : "—"}
+            </button>
+            <button type="button" aria-pressed={showTasks} onClick={() => setShowTasks(true)}>
+              后台任务 {tasks?.length ?? "—"}
+            </button>
+          </div>
+          <span className="ev-row ev-muted">
+            {a && <>活跃批次 {batches.filter(isBatchLive).length}</>}
+            {props.isPolling && <><StatusDot tone="accent" />每 1.5 秒刷新</>}
+          </span>
+          <button type="button" className="sf-btn sf-btn-primary sf-btn-sm ev-end" disabled={props.ticking}
+            onClick={() => { setShowTasks(true); props.onTick(); }}>
+            <Glyph name="play" /><BusyLabel busy={props.ticking} pending="执行中…">触发一次后台复盘</BusyLabel>
+          </button>
+        </div>
+        {!showTasks ? (
+          batches.length > 0 ? batches.map(batch => (
+            <BatchRecord key={batch.batchId} batch={batch} busyId={busyId} onAbort={props.onAbort} onPull={props.onPull}
+              pullBlocked={manualLocked} />
+          )) : a && <QuietWater title="还没有分析批次">从上方选择样本来源，运行后可在这里查看进度或中止。</QuietWater>
+        ) : (
+          <>
+            {props.taskError}
+            {tasks === null ? !props.taskError && <p className="ev-toolbar">正在读取后台任务…</p> :
+              tasks.length === 0 ? <QuietWater title="暂无后台任务">任务执行超时或配额不足时，任务会暂存待命。</QuietWater> :
+              tasks.map(task => <TaskRecord key={task.taskId} task={task} />)}
+          </>
+        )}
+      </section>
+    </>
+  );
+}

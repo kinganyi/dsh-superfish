@@ -1,0 +1,12 @@
+# SuperFish v2.3 DSH 0.3.0-alpha.1 plugin mount patch.
+# CRITICAL RULE: NEVER write bare `- id: superfish` without `name: dsh-superfish`.
+- insert:
+    - id: superfish
+      name: dsh-superfish
+      config:
+        mode: unified
+        flagshipBotName: "超级肥鱼"
+        panelApiPrefix: "/superfish/api"
+        aiWorkerEnabled: true
+        quietMode: false
+        sharedMemoryInjection: "bot-only"

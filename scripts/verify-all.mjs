@@ -1,0 +1,79 @@
+#!/usr/bin/env node
+/**
+ * Master verification runner (`scripts/verify-all.mjs`).
+ * Executes every static & dynamic gate sequentially; any failure exits 1 immediately.
+ */
+import { spawnSync } from "node:child_process";
+import { join } from "node:path";
+import { PLUGIN_DIR, resolveDshElectronNode } from "./toolchain.mjs";
+
+const steps = [
+  { name: "typecheck (strict 0 errors)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "typecheck.mjs")] },
+  { name: "boundary-check (5-layer & security)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "boundary-check.mjs")] },
+  { name: "host-upgrade-check (DSH 0.3.0)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "host-upgrade-check.mjs")] },
+  { name: "host-upgrade-check --self-test", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "host-upgrade-check.mjs"), "--self-test"] },
+  { name: "build + build-artifact-check", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "build.mjs")] },
+];
+
+const suites = [
+  "verify-m0",
+  "verify-m1",
+  "verify-m2",
+  "verify-m3",
+  "verify-m4",
+  "verify-m5",
+  "verify-m6",
+  "verify-v23-hardening",
+  "verify-bot-shared-memory",
+  "verify-v24-steering",
+  "verify-hive-retire",
+  "verify-corpus-v3",
+  "verify-phase-c-cognition",
+  "verify-v26-perf",
+  "verify-v27-scorecard",
+  "verify-v27-graph-memory",
+  "verify-v29-admission-ai",
+  "verify-function-admission",
+  "verify-v29-loop-closure",
+  "verify-v29-memory-closure",
+  "verify-v28-session-hygiene",
+  "verify-companion-store",
+  "verify-companion-inquiry",
+  "verify-analysis-auto-run",
+];
+const electronExe = resolveDshElectronNode();
+const runtimes = [{ label: "system node", cmd: process.execPath, env: process.env }];
+if (electronExe) {
+  runtimes.push({ label: "DSH Electron Node", cmd: electronExe, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
+} else {
+  if (process.env.DSH_ALLOW_SINGLE_RUNTIME !== "1") {
+    console.error(
+      "DSH Electron unavailable. Dual-runtime verification is required (expected 51/51 gates). "
+      + "Set DSH_ELECTRON to the DSH Electron executable, or explicitly set DSH_ALLOW_SINGLE_RUNTIME=1 "
+      + "to run a system-Node-only diagnostic (not a full pass).",
+    );
+    process.exit(1);
+  }
+  console.warn("DSH_ALLOW_SINGLE_RUNTIME=1: running system Node only; this is not a dual-runtime pass.");
+}
+for (const { label, cmd, env } of runtimes) {
+  for (const suite of suites) {
+    steps.push({ name: suite + " (" + label + ")", cmd, args: [join(PLUGIN_DIR, "scripts", suite + ".mjs")], env });
+  }
+}
+
+for (const step of steps) {
+  console.log(`\n=== [${step.name}] ===`);
+  const res = spawnSync(step.cmd, step.args, {
+    cwd: PLUGIN_DIR,
+    stdio: "inherit",
+    env: step.env ?? process.env,
+  });
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    console.error(`\nverify-all FAILED at step: ${step.name} (exit ${String(res.status)})`);
+    process.exit(res.status ?? 1);
+  }
+}
+
+console.log(`\n✓ verify-all PASSED (${steps.length}/${steps.length} gates green)`);

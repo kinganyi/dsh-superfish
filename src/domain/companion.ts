@@ -1,0 +1,141 @@
+/** Owner-only companion. These types never confer the identity or permissions of any BOT. */
+export interface CompanionSource {
+  readonly kind: string;
+  readonly id: string;
+  readonly title: string;
+  readonly excerpt: string;
+  /** Signature of the cited content at citation time; revalidated before replaying history. */
+  readonly signature?: string;
+}
+
+export type CompanionSetting =
+  | { readonly kind: "theme"; readonly theme: "dark" | "light" | "auto"; readonly text: string }
+  | { readonly kind: "quiet"; readonly quiet: boolean; readonly text: string };
+
+export type CompanionProposal = CompanionSetting | {
+  readonly kind: "memory" | "commitment" | "reflection";
+  readonly text: string;
+  readonly dueAt?: string;
+};
+
+export interface CompanionReply {
+  readonly text: string;
+  readonly model: string | null;
+  readonly sources: readonly CompanionSource[];
+  readonly localOnly?: boolean;
+  readonly proposal?: CompanionProposal;
+  readonly notice?: string;
+}
+
+export interface CompanionMessage {
+  readonly savedRecordId?: string;
+  readonly id: string;
+  readonly threadId: string;
+  readonly role: "user" | "assistant";
+  readonly createdAt: string;
+  readonly text: string;
+  readonly model?: string | null;
+  readonly sources?: readonly CompanionSource[];
+  readonly localOnly?: boolean;
+  readonly proposal?: CompanionProposal;
+  readonly notice?: string;
+}
+
+export interface CompanionPreferences {
+  /** Empty follows the selected DSH model. */
+  readonly modelRef: string;
+  readonly quiet: boolean;
+  readonly allowContext: boolean;
+}
+
+export interface CompanionProfile extends CompanionPreferences {
+  readonly id: string;
+  readonly createdAt: string;
+}
+
+export interface CompanionThread {
+  readonly id: string;
+  readonly title: string;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
+export interface CompanionTurn {
+  readonly thread: CompanionThread;
+  readonly user: CompanionMessage;
+  readonly assistant: CompanionMessage;
+}
+
+const recordKinds = ["memory", "commitment", "reflection", "origin"] as const;
+
+export function isCompanionRecordKind(value: unknown): value is CompanionRecord["kind"] {
+  return recordKinds.some((kind) => kind === value);
+}
+
+export interface CompanionRecord {
+  readonly id: string;
+  readonly kind: typeof recordKinds[number];
+  readonly text: string;
+  readonly dueAt?: string | null;
+  readonly done: boolean;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly messageId?: string | null;
+  readonly version: number;
+}
+
+export interface CompanionRecordInput {
+  readonly id?: string;
+  readonly kind: CompanionRecord["kind"];
+  readonly text: string;
+  readonly dueAt?: string | null;
+  readonly done?: boolean;
+  readonly messageId?: string | null;
+  /** Supply on edits to reject stale updates. */
+  readonly version?: number;
+}
+
+export interface CompanionPage {
+  readonly limit?: number;
+  readonly offset?: number;
+}
+
+export interface CompanionRecordFilter extends CompanionPage {
+  readonly q?: string;
+  readonly kind?: CompanionRecord["kind"];
+  readonly openOnly?: boolean;
+}
+
+export interface CompanionQuestion {
+  readonly requestId: string;
+  /** Explicit opt-in for earlier local-only turns in this thread. */
+  readonly includeLocalHistory?: boolean;
+  readonly threadId?: string;
+  readonly originId?: string;
+  readonly previousId?: string;
+  readonly text: string;
+}
+
+export interface CompanionTurnInput extends CompanionQuestion {
+  readonly reply: CompanionReply;
+}
+
+export class CompanionError extends Error {
+  readonly code: "INVALID" | "NOT_FOUND" | "CONFLICT";
+  constructor(code: CompanionError["code"], message: string) {
+    super(message);
+    this.name = "CompanionError";
+    this.code = code;
+  }
+}
+
+export interface CompanionArchive {
+  readonly format: "superfish-companion/1";
+  readonly exportedAt: string;
+  readonly profile: CompanionProfile;
+  readonly threads: readonly CompanionThread[];
+  readonly messages: readonly CompanionMessage[];
+  readonly records: readonly CompanionRecord[];
+  /** Superseded versions only. Current heads are in records. */
+  readonly revisions: readonly CompanionRecord[];
+}

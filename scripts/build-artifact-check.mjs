@@ -1,0 +1,175 @@
+#!/usr/bin/env node
+/**
+ * Build artifact integrity & purity gate (`scripts/build-artifact-check.mjs`).
+ *
+ * Verifies:
+ *  1. `lib/index.js`, `lib/client.js`, `lib/index.d.ts`, `lib/migrations/**` exist & are non-empty.
+ *  2. `lib/build-stamp.json` matches current `src/**` & `lib/*` SHA-256 fingerprints.
+ *  3. `lib/client.js` has `__ModuleLoader__.load` + `id: "dsh-superfish"` + `return module.exports`,
+ *     is CJS (no ESM `export`), contains ZERO `node:sqlite`/`node:fs`/`node:child_process`,
+ *     contains ZERO `@deepseek-ai/dsh-client-ui-primitives`, and preserves `sidebar.panellist` + `"superfish"`.
+ *  4. `lib/index.js` is ESM and exports `apply` + `name`.
+ */
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { PLUGIN_DIR } from "./toolchain.mjs";
+import { artifactFingerprints, sourceTreeFingerprint } from "./fingerprint.mjs";
+
+const LIB = join(PLUGIN_DIR, "lib");
+const STAMP_PATH = join(LIB, "build-stamp.json");
+const ID = "dsh-superfish";
+const failures = [];
+
+function check(label, ok, detail = "") {
+  if (ok) {
+    console.log(`  ✓ ${label}`);
+  } else {
+    const msg = `${label}${detail ? ` — ${detail}` : ""}`;
+    failures.push(msg);
+    console.error(`  ✗ ${msg}`);
+  }
+}
+
+function sizeOf(p) {
+  try {
+    return statSync(p).size;
+  } catch {
+    return -1;
+  }
+}
+
+console.log("[build-artifact-check]");
+
+const hostPath = join(LIB, "index.js");
+const clientPath = join(LIB, "client.js");
+const dtsPath = join(LIB, "index.d.ts");
+const corpusWorkerPath = join(LIB, "corpus-worker.js");
+
+check("lib/index.js exists & non-empty", sizeOf(hostPath) > 0, `size=${sizeOf(hostPath)}`);
+check("lib/client.js exists & non-empty", sizeOf(clientPath) > 0, `size=${sizeOf(clientPath)}`);
+check("lib/index.d.ts exists & non-empty", sizeOf(dtsPath) > 0, `size=${sizeOf(dtsPath)}`);
+check("lib/corpus-worker.js exists & non-empty", sizeOf(corpusWorkerPath) > 0, `size=${sizeOf(corpusWorkerPath)}`);
+
+// The full shipped migration set (22 SQL files / 3 databases). Every one of these MUST be present
+// in `lib/migrations/` — a missing file silently degrades a fresh install to an older schema, so
+// this list is part of the artifact fingerprint contract, not a convenience.
+const requiredMigrations = [
+  "migrations/control/0001_v21_control.sql",
+  "migrations/control/0002_v22_project_governance.sql",
+  "migrations/control/0003_v23_hardening.sql",
+  "migrations/control/0004_v24_project_roles_and_steering.sql",
+  "migrations/control/0005_v25_corpus_governance.sql",
+  "migrations/control/0006_v25_memory_consolidate.sql",
+  "migrations/control/0007_v26_perf_indexes.sql",
+  "migrations/control/0008_v27_scorecard_governance.sql",
+  "migrations/control/0009_v28_session_visibility.sql",
+  "migrations/control/0010_v29_room_message_attachments.sql",
+  "migrations/control/0011_v29_loop_closure.sql",
+  "migrations/control/0012_v30_steering_delivery_honesty.sql",
+  "migrations/memory/0001_v21_memory.sql",
+  "migrations/memory/0002_v23_memory_hardening.sql",
+  "migrations/memory/0003_v24_memory_sharing.sql",
+  "migrations/memory/0004_v25_memory_provenance_vault_loc.sql",
+  "migrations/memory/0005_v25_cognitive_graph.sql",
+  "migrations/memory/0006_v26_perf_indexes.sql",
+  "migrations/memory/0007_v29_admission_note_and_ai_delegation.sql",
+  "migrations/corpus/0001_v21_corpus.sql",
+  "migrations/corpus/0003_v3_corpus_realtime_tiered.sql",
+  "migrations/corpus/0004_v26_perf_indexes.sql",
+];
+check(
+  "shipped migration manifest is complete (22 SQL files)",
+  requiredMigrations.length === 22,
+  `expected 22 migrations, manifest lists ${String(requiredMigrations.length)}`,
+);
+for (const m of requiredMigrations) {
+  check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);
+}
+
+// Guard against the opposite failure: a migration file that exists on disk but is missing from
+// the manifest above (i.e. shipped without being fingerprint-checked).
+{
+  const onDisk = [];
+  for (const db of ["control", "memory", "corpus"]) {
+    const dir = join(LIB, "migrations", db);
+    if (!existsSync(dir)) continue;
+    for (const entry of readdirSync(dir)) {
+      if (entry.endsWith(".sql")) onDisk.push(`migrations/${db}/${entry}`);
+    }
+  }
+  const listed = new Set(requiredMigrations);
+  const unlisted = onDisk.filter((m) => !listed.has(m)).sort();
+  check(
+    "no un-listed SQL migration ships in lib/migrations/**",
+    unlisted.length === 0,
+    `unlisted: ${unlisted.join(", ")}`,
+  );
+  check(
+    `lib/migrations/** holds exactly ${String(requiredMigrations.length)} SQL files`,
+    onDisk.length === requiredMigrations.length,
+    `on-disk=${String(onDisk.length)} manifest=${String(requiredMigrations.length)}`,
+  );
+}
+
+const clientText = existsSync(clientPath) ? readFileSync(clientPath, "utf8") : "";
+const hostText = existsSync(hostPath) ? readFileSync(hostPath, "utf8") : "";
+const corpusWorkerText = existsSync(corpusWorkerPath) ? readFileSync(corpusWorkerPath, "utf8") : "";
+
+check(
+  "client bundle carries __ModuleLoader__ envelope",
+  clientText.includes("window.__ModuleLoader__.load")
+    && clientText.includes(`id: "${ID}"`)
+    && clientText.includes("return module.exports"),
+);
+check(
+  "client bundle is CJS factory (no top-level ESM export)",
+  !/^\s*export\s+/m.test(clientText),
+);
+check(
+  "client bundle preserves sidebar.panellist + superfish key",
+  clientText.includes("sidebar.panellist") && /["']superfish["']/.test(clientText),
+);
+check(
+  "client bundle has ZERO node:sqlite / fs / child_process / worker_threads / crypto / http imports",
+  !/["']node:(sqlite|fs|child_process|worker_threads|crypto|http)["']/.test(clientText),
+  "Node builtin leaked into browser bundle",
+);
+check(
+  "client bundle has ZERO @deepseek-ai/dsh-client-ui-primitives imports",
+  !clientText.includes("@deepseek-ai/dsh-client-ui-primitives"),
+  "Forbidden private DSH UI primitives package referenced",
+);
+check(
+  "host bundle is ESM exporting apply and name",
+  /\bexport\b/.test(hostText) && hostText.includes("apply") && hostText.includes("name"),
+);
+check(
+  "corpus-worker bundle is ESM exporting protocol version",
+  /\bexport\b/.test(corpusWorkerText) && corpusWorkerText.includes("CORPUS_WORKER_PROTOCOL_VERSION"),
+);
+
+// Verify build-stamp.json freshness
+if (!existsSync(STAMP_PATH)) {
+  check("lib/build-stamp.json exists", false, "missing build-stamp.json");
+} else {
+  const stamp = JSON.parse(readFileSync(STAMP_PATH, "utf8"));
+  const currentSrc = sourceTreeFingerprint(PLUGIN_DIR);
+  check(
+    "build-stamp src SHA-256 matches current src/**",
+    stamp.src?.sha256 === currentSrc.sha256,
+    `stamp=${stamp.src?.sha256?.slice(0, 12)} current=${currentSrc.sha256.slice(0, 12)}`,
+  );
+  const currentArtifacts = artifactFingerprints(LIB, Object.keys(stamp.artifacts ?? {}));
+  for (const [name, expectedSha] of Object.entries(stamp.artifacts ?? {})) {
+    check(
+      `artifact fingerprint matches: lib/${name}`,
+      expectedSha !== null && currentArtifacts[name] === expectedSha,
+    );
+  }
+}
+
+if (failures.length > 0) {
+  console.error(`\nbuild-artifact-check FAILED (${failures.length} issues)`);
+  process.exit(1);
+}
+console.log("build-artifact-check PASS");

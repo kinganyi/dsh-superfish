@@ -1,0 +1,274 @@
+/**
+ * DSH 0.3.0-alpha.1 `ctx.systemPrompt.context` integration for Project Role Context (`src/host/project-role-context.ts`).
+ *
+ * Verified DSH 0.3.0-alpha.1 host contract:
+ *  - `name: "superfish:project-role"`, explicit numeric `order: 530` (follows `520` `superfish:bot-shared`,
+ *    avoids `500` `dsh-hive` and never calls `getContextOrder()` with custom names).
+ *  - `required: false`, `interpolate: false` (prevents `{{...}}` in steering messages or goal docs from crashing turns).
+ *  - KV-Cache stability iron rule: ZERO dynamic timestamps (`nowIso()` / `Date.now()`) or random IDs in output;
+ *    identical state produces byte-for-byte identical text; non-project sessions receive `""` (zero noise).
+ *  - v2.6 hot-path cache: `renderRoleContext()` used to run ~18 SQL statements + NTFS reads on EVERY
+ *    AI turn (and called `listProjectMemberships()` twice). It is now memoized in a bounded
+ *    (64-entry) LRU keyed by `(controlGen, hostSessionId)`: a hit costs <0.05 ms, and any role / goal /
+ *    steering write bumps `controlGen`, so the cache can never serve a stale role context.
+ */
+import { extractHostSessionId } from "../app/host-session-identity.ts";
+import type { EngineForRuntime } from "../domain/engine.ts";
+import type { ProjectMemberRole, ProjectMembershipView } from "../domain/project-governance.ts";
+import {
+  disposeCordisHandle,
+  mountOptionalService,
+  safeService,
+  type CordisDisposerLike,
+  type HostContextLike,
+} from "./host-ctx.ts";
+import type {
+  DshSystemPromptServiceLike,
+  SystemPromptAssembleContextLike,
+} from "./shared-memory-context.ts";
+
+export const PROJECT_ROLE_CONTEXT_NAME = "superfish:project-role";
+export const PROJECT_ROLE_CONTEXT_ORDER = 530;
+
+const MAX_GOAL_SUMMARY_CHARS = 400;
+const MAX_MESSAGE_SNIPPET_CHARS = 140;
+const MAX_RECENT_STEERING_MESSAGES = 5;
+/** v2.6: bounded LRU so the per-turn memo can never grow without limit. */
+const ROLE_CONTEXT_CACHE_MAX_ENTRIES = 64;
+
+export interface ProjectRoleContextLoggerLike {
+  warn?(...args: unknown[]): void;
+}
+
+export interface InstallProjectRoleContextOptions {
+  readonly ctx: HostContextLike;
+  readonly engine: Pick<
+    EngineForRuntime,
+    | "getSessionByHostId"
+    | "findMembershipsBySessionUid"
+    | "listProjectMemberships"
+    | "getProjectDetail"
+    | "listRoomMessages"
+    | "getStorageGenerations"
+  >;
+  readonly logger?: ProjectRoleContextLoggerLike | null;
+}
+
+/**
+ * Bounded FIFO/LRU memo of rendered role contexts, keyed by `(controlGen, hostSessionId)`.
+ * `controlGen` is bumped by every control-database mutation (role assignment, goal doc, steering
+ * message, roster change), so invalidation is exact — no TTL guessing, no dirty reads.
+ */
+class RoleContextCache {
+  private readonly entries = new Map<string, string>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries: number = ROLE_CONTEXT_CACHE_MAX_ENTRIES) {
+    this.maxEntries = maxEntries >= 1 ? Math.trunc(maxEntries) : ROLE_CONTEXT_CACHE_MAX_ENTRIES;
+  }
+
+  get(key: string): string | undefined {
+    const hit = this.entries.get(key);
+    if (hit === undefined) return undefined;
+    // Refresh recency: delete + set moves the entry to the tail of the insertion order.
+    this.entries.delete(key);
+    this.entries.set(key, hit);
+    return hit;
+  }
+
+  set(key: string, value: string): void {
+    if (this.entries.has(key)) this.entries.delete(key);
+    this.entries.set(key, value);
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined) break;
+      this.entries.delete(oldest);
+    }
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+}
+
+function roleLabelZh(role: ProjectMemberRole): string {
+  if (role === "pm") return "项目经理（PM）";
+  if (role === "leader") return "工作线负责人（Leader）";
+  return "一线执行成员（Worker）";
+}
+
+function roleResponsibilityAndTools(role: ProjectMemberRole): string {
+  if (role === "pm") {
+    return (
+      "职权范围：统筹项目总目标与多条工作线进度，可创建工作线、调权重、建 KR、绑目录、任命工作线负责人、拉起负责人/执行会话、代答升级问题并起草项目总目标更新草案（总目标正式生效须人类所有者确认）。\n"
+      + "常用治理工具：superfish_get_project_roster、superfish_assign_project_role、superfish_manage_project、superfish_spawn_project_session、superfish_propose_goal_change、superfish_read_steering、superfish_post_steering、superfish_patrol_project、superfish_answer_question、superfish_escalate_question。"
+    );
+  }
+  if (role === "leader") {
+    return (
+      "职权范围：负责本工作线任务推进与交付把关，可在本工作线内维护 KR、绑定目录、拉起本线执行成员会话、现场代答本线执行成员提问；涉及总目标或跨工作线决策时请升级至 PM。\n"
+      + "常用治理工具：superfish_get_project_roster、superfish_manage_project（仅本工作线）、superfish_spawn_project_session（仅本工作线 Worker）、superfish_read_steering、superfish_post_steering、superfish_answer_question、superfish_escalate_question。"
+    );
+  }
+  return (
+    "职权范围：专注本工作线一线执行与交付，默认不在顶层项目推进组刷屏；遇阻塞提问由本线负责人或 PM 优先响应处理。\n"
+    + "常用只读工具：superfish_get_project_roster、superfish_read_steering。"
+  );
+}
+
+function compactText(raw: string, maxChars: number): string {
+  const clean = raw.replace(/\r\n/g, "\n").replace(/\n+/g, " ").replace(/\s+/g, " ").trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, Math.max(0, maxChars - 1))}…`;
+}
+
+function renderRoleContext(
+  engine: InstallProjectRoleContextOptions["engine"],
+  hostSessionId: string,
+): string {
+  const sessRes = engine.getSessionByHostId("dsh", hostSessionId);
+  if (!sessRes || !sessRes.ok || !sessRes.data) {
+    return "";
+  }
+  const sess = sessRes.data;
+
+  // Prefer exact active membership bound to this session_uid
+  let activeMembership: ProjectMembershipView | null = null;
+  const bySessRes = engine.findMembershipsBySessionUid(sess.sessionUid);
+  if (bySessRes && bySessRes.ok && bySessRes.data.length > 0) {
+    activeMembership = bySessRes.data[0] ?? null;
+  }
+
+  // Fallback: if session belongs to a project, match active membership by botId + streamId
+  if (!activeMembership && sess.projectId) {
+    const projMemRes = engine.listProjectMemberships(sess.projectId);
+    if (projMemRes && projMemRes.ok && projMemRes.data.length > 0) {
+      activeMembership =
+        projMemRes.data.find(
+          (m) => m.status === "active" && m.botId === sess.botId && m.streamId === sess.streamId,
+        )
+        ?? projMemRes.data.find(
+          (m) => m.status === "active" && m.botId === sess.botId && m.role === "pm",
+        )
+        ?? null;
+    }
+  }
+
+  if (!activeMembership || activeMembership.status !== "active") {
+    return "";
+  }
+
+  const detailRes = engine.getProjectDetail(activeMembership.projectId);
+  if (!detailRes || !detailRes.ok || !detailRes.data) {
+    return "";
+  }
+  const detail = detailRes.data;
+  // v2.6: `getProjectDetail()` already returns the active roster (`memberships`), so the previous
+  // second `listProjectMemberships()` round-trip (~2 extra SQL statements, every AI turn) is gone.
+  const roster = detail.memberships ?? [];
+
+  const lines: string[] = [
+    "【SuperFish 项目岗位上下文】",
+    `项目：${detail.project.name}（标识：${detail.project.key}）`,
+    `你的岗位：${roleLabelZh(activeMembership.role)}${activeMembership.streamName ? `｜工作线：${activeMembership.streamName}` : ""}｜BOT：${activeMembership.botName}`,
+    roleResponsibilityAndTools(activeMembership.role),
+  ];
+
+  if (roster.length > 0) {
+    const rosterLines = roster.map((m) => {
+      const streamPart = m.streamName ? `（${m.streamName}）` : "";
+      return `- ${roleLabelZh(m.role)}：${m.botName}${streamPart}`;
+    });
+    lines.push("当前项目活跃岗位花名册：\n" + rosterLines.join("\n"));
+  }
+
+  if (detail.goalDoc && detail.goalDoc.content.trim().length > 0) {
+    lines.push(
+      `项目最新总目标（v${detail.goalDoc.version} · ${detail.goalDoc.title}）：${compactText(detail.goalDoc.content, MAX_GOAL_SUMMARY_CHARS)}`,
+    );
+  } else {
+    lines.push("项目最新总目标：尚未设定。");
+  }
+
+  if (detail.steeringRoom) {
+    const msgRes = engine.listRoomMessages(detail.steeringRoom.roomId, MAX_RECENT_STEERING_MESSAGES);
+    if (msgRes.ok && msgRes.data.length > 0) {
+      const msgLines = msgRes.data.map((m) => {
+        const threadTag = m.threadId ? ` [thread:${m.threadId}]` : "";
+        return `- [${m.kind}] ${m.actor}${threadTag}：${compactText(m.body, MAX_MESSAGE_SNIPPET_CHARS)}`;
+      });
+      lines.push("项目推进组近期关键消息：\n" + msgLines.join("\n"));
+    }
+  }
+
+  return lines.join("\n");
+}
+
+export function installProjectRoleContext(
+  options: InstallProjectRoleContextOptions,
+): () => void {
+  const logger = options.logger ?? options.ctx.logger ?? null;
+  const warn = (message: string): void => {
+    try {
+      logger?.warn?.(`[dsh-superfish] ${message}`);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const mount = (targetCtx: HostContextLike): (() => void) => {
+    const systemPrompt = safeService<DshSystemPromptServiceLike>(targetCtx, "systemPrompt");
+    if (!systemPrompt || typeof systemPrompt.context !== "function") {
+      return () => {};
+    }
+
+    const cache = new RoleContextCache();
+
+    const off = systemPrompt.context({
+      name: PROJECT_ROLE_CONTEXT_NAME,
+      order: PROJECT_ROLE_CONTEXT_ORDER,
+      required: false,
+      interpolate: false,
+      text(context?: SystemPromptAssembleContextLike): string {
+        try {
+          const hostSessionId = extractHostSessionId(context);
+          if (!hostSessionId) return "";
+          // v2.6: memo keyed by `(controlGen, hostSessionId)`. `controlGen` advances on every
+          // control-DB write (role assignment / goal doc / steering message / roster change), so a
+          // hit is always byte-identical to a fresh render and a write is visible on the next turn.
+          let cacheKey: string | null = null;
+          try {
+            const generations = options.engine.getStorageGenerations();
+            if (generations && typeof generations.controlGen === "number") {
+              cacheKey = `${String(generations.controlGen)}\u0000${hostSessionId}`;
+            }
+          } catch {
+            cacheKey = null;
+          }
+          if (cacheKey !== null) {
+            const hit = cache.get(cacheKey);
+            if (hit !== undefined) return hit;
+          }
+          const rendered = renderRoleContext(options.engine, hostSessionId);
+          if (cacheKey !== null) cache.set(cacheKey, rendered);
+          return rendered;
+        } catch (err) {
+          warn(
+            `project-role context threw unexpected error: ${err instanceof Error ? err.message : String(err)}`,
+          );
+          return "";
+        }
+      },
+    });
+
+    return () => {
+      disposeCordisHandle(off as CordisDisposerLike);
+    };
+  };
+
+  return mountOptionalService(options.ctx, "systemPrompt", mount);
+}

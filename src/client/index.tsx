@@ -1,0 +1,213 @@
+/**
+ * SuperFish v2.1 Client Plugin Entrypoint (`lib/client.js`).
+ *
+ * Registers:
+ *  - `main` keyed slot (`key: "superfish"`)
+ *  - `sidebar.panellist` list slot (`id: "superfish"`, `order: 30`, `label: "SuperFish"`)
+ * Wrapped in an isolated React ErrorBoundary so rendering errors never crash DSH shell.
+ */
+import { Component, type ReactNode } from "react";
+import { SuperfishBrandMark, SuperfishMainPanel } from "./App.tsx";
+import {
+  SuperfishAssistantCaseTagger,
+  SuperfishDecisionCardBody,
+  SuperfishSessionPanelSection,
+  SuperfishSidebarBadge,
+  type ActionCardBodyProps,
+} from "./l1-slots.tsx";
+
+export const name = "dsh-superfish";
+export const inject: readonly string[] = ["slots"];
+
+export const PANEL_ID = "superfish";
+export const PANEL_RAIL_ORDER = 30;
+export const PANEL_LABEL = "SuperFish";
+
+export interface SlotsPort {
+  inject(slot: string, callback: () => () => void): () => void;
+  register(options: Record<string, unknown>, component: unknown): () => void;
+}
+
+export interface UiWorkspacePort {
+  openSession?(sessionId: string): void;
+}
+
+export interface ClientActionCardsPort {
+  register?(descriptor: {
+    readonly action: string;
+    readonly locale: string;
+    readonly Body: (props: ActionCardBodyProps) => ReactNode;
+  }): () => void;
+}
+
+export interface ClientContext {
+  slots: SlotsPort;
+  get?(name: string): unknown;
+  effect?(callback: () => (() => void) | void, label?: string): void;
+  inject?(deps: readonly string[], callback: (inner: ClientContext) => void): void;
+}
+
+interface BoundaryProps {
+  readonly label: string;
+  readonly children: ReactNode;
+}
+
+interface BoundaryState {
+  readonly errorMessage: string | null;
+}
+
+class PanelErrorBoundary extends Component<BoundaryProps, BoundaryState> {
+  override state: BoundaryState = { errorMessage: null };
+
+  static getDerivedStateFromError(error: unknown): BoundaryState {
+    return {
+      errorMessage: error instanceof Error ? error.message : String(error),
+    };
+  }
+
+  override render(): ReactNode {
+    if (this.state.errorMessage !== null) {
+      return (
+        <div
+          role="alert"
+          style={{
+            padding: 16,
+            margin: 12,
+            borderRadius: 10,
+            border: "1px solid rgba(220, 38, 38, 0.42)",
+            background: "rgba(220, 38, 38, 0.12)",
+            color: "inherit",
+            fontSize: 13,
+          }}
+        >
+          <strong>{this.props.label} 渲染失败</strong>
+          <div style={{ marginTop: 4 }}>{this.state.errorMessage}</div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function SuperfishRailIcon(props: { readonly size?: number; readonly active?: boolean }): ReactNode {
+  return (
+    <span
+      style={{
+        display: "inline-flex",
+        alignItems: "center",
+        justifyContent: "center",
+        opacity: props.active ? 1 : 0.85,
+      }}
+    >
+      <SuperfishBrandMark size={props.size ?? 18} />
+    </span>
+  );
+}
+
+function wrap<P extends object>(
+  label: string,
+  Inner: (props: P) => ReactNode,
+): (props: P) => ReactNode {
+  return function Wrapped(props: P): ReactNode {
+    return (
+      <PanelErrorBoundary label={`${label}（${PANEL_ID}）`}>
+        <Inner {...props} />
+      </PanelErrorBoundary>
+    );
+  };
+}
+
+export function apply(ctx: ClientContext): void {
+  // Strictly lazy lookup of optional `uiWorkspace` — never blocks panel activation if absent!
+  const openSession = (sessionId: string): void => {
+    try {
+      const ws = typeof ctx.get === "function"
+        ? (ctx.get("uiWorkspace") as UiWorkspacePort | undefined)
+        : undefined;
+      if (ws && typeof ws.openSession === "function") {
+        ws.openSession(sessionId);
+      }
+    } catch {
+      // Ignore if host workspace navigation is unavailable
+    }
+  };
+
+  const MainWithWorkspace = (): ReactNode => <SuperfishMainPanel openSession={openSession} />;
+
+  ctx.slots.inject("main", () =>
+    ctx.slots.register(
+      { name: "main", key: PANEL_ID },
+      wrap("SuperFish 主面板", MainWithWorkspace),
+    ),
+  );
+
+  ctx.slots.inject("sidebar.panellist", () =>
+    ctx.slots.register(
+      { name: "sidebar.panellist", id: PANEL_ID, order: PANEL_RAIL_ORDER, label: PANEL_LABEL },
+      wrap("SuperFish 侧栏图标", SuperfishRailIcon),
+    ),
+  );
+
+  // L1 Slot #1: Quiet ready-decision counter on the sidebar rail entry (shows only when > 0)
+  ctx.slots.inject("sidebar.panellist.trailing", () =>
+    ctx.slots.register(
+      { name: "sidebar.panellist.trailing", id: PANEL_ID },
+      wrap("SuperFish 侧栏徽标", SuperfishSidebarBadge),
+    ),
+  );
+
+  // L1 Slot #2: Compact SuperFish context card in the right-hand Chat session panel
+  ctx.slots.inject("conversation.session.panel.section", () =>
+    ctx.slots.register(
+      {
+        name: "conversation.session.panel.section",
+        id: "superfish-context",
+        order: 40,
+        label: () => "SuperFish 上下文",
+      },
+      wrap("SuperFish 会话上下文", SuperfishSessionPanelSection),
+    ),
+  );
+
+  // L1 Slot #3: Quiet "好案例" / "反例" tagging on assistant replies -> HumanSignalBus
+  ctx.slots.inject("conversation.chat.assistant-actions", () =>
+    ctx.slots.register(
+      {
+        name: "conversation.chat.assistant-actions",
+        id: "superfish-case-tag",
+        order: 30,
+      },
+      wrap("SuperFish 案例标注", SuperfishAssistantCaseTagger),
+    ),
+  );
+
+  // L1 Slot #4: Optional client ActionCard body for `superfish.decision` (lazy when `actionCards` plugin loads)
+  const registerDecisionCardBody = (targetCtx: ClientContext): void => {
+    try {
+      const cards = typeof targetCtx.get === "function"
+        ? (targetCtx.get("actionCards") as ClientActionCardsPort | undefined)
+        : undefined;
+      if (!cards || typeof cards.register !== "function") return;
+      const WrappedBody = wrap("SuperFish 决策卡", SuperfishDecisionCardBody);
+      const register = (): (() => void) =>
+        cards.register!({
+          action: "superfish.decision",
+          locale: "actionCards",
+          Body: WrappedBody,
+        });
+      if (typeof targetCtx.effect === "function") {
+        targetCtx.effect(register, "dsh-superfish: action-card body");
+      } else {
+        register();
+      }
+    } catch {
+      // Never block SuperFish client activation if optional action-cards client service is unavailable
+    }
+  };
+
+  if (typeof ctx.inject === "function") {
+    ctx.inject(["actionCards"], (inner) => registerDecisionCardBody(inner));
+  } else {
+    registerDecisionCardBody(ctx);
+  }
+}

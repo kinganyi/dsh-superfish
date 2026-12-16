@@ -1,0 +1,8477 @@
+/**
+ * SuperfishEngine — synchronous Layer 2 domain core.
+ *
+ * Architectural disciplines:
+ *  - ZERO imports from `@deepseek-ai/*`, `node:sqlite`, `node:http`, or `react`.
+ *  - All writes are synchronous against `StoragePort` and return `DomainResult<T>`
+ *    with declarative `effects: Effect[]` processed by Layer 3 (`EffectsOutbox`)
+ *    AFTER SQLite transaction commit.
+ *  - Four compile-time narrowed `Pick` ports prevent privilege leaks.
+ */
+import { verifyEventChain } from "./events-hashchain.ts";
+import {
+  EngineLruCache,
+  EngineSingleSlotCache,
+  engineCacheKey,
+} from "./engine-cache.ts";
+import {
+  buildAvoidFromDoesNotCover,
+  parseFunctionPackage,
+  planDynamicDelegation,
+  serializeFunctionPackage,
+  type BotDetailView,
+  type BotWriterView,
+  type CreateFunctionRevisionDraftInput,
+  type DelegationPlanResult,
+  type FunctionBriefView,
+  type FunctionCaseKind,
+  type FunctionCaseSource,
+  type FunctionCaseView,
+  type FunctionDetailView,
+  type FunctionLevel,
+  type FunctionPackage,
+  type FunctionRevisionView,
+  type FunctionStatus,
+  type FunctionStepDraft,
+  type MergeFunctionsInput,
+  type MergeFunctionsResult,
+  type UpdateFunctionRevisionDraftPatch,
+} from "./bots-functions.ts";
+import type {
+  BuildMemoryLinksBatchInput,
+  BuildMemoryLinksBatchResult,
+  DualBrainGraphParams,
+  DualBrainGraphView,
+  LinkMemoriesInput,
+  MemoryLinkView,
+  VaultTagBackfillResult,
+  VaultTagStatView,
+} from "./cognitive-graph.ts";
+import { verifyHashCaliber } from "./hashing.ts";
+import { nextId, nowIso } from "./ids.ts";
+import type { ObservedSummary, UtilityScore } from "./function-scorecard.ts";
+import {
+  detectScopeOverlaps,
+  evaluateWriteScope,
+  type WriteScopeCheckResult,
+} from "./presence-scope.ts";
+import {
+  computeLineDiff,
+  validateAndNormalizeAnswers,
+  type DeleteProjectResult,
+  type DiffLine,
+  type DocRecordView,
+  type PresenceView,
+  type ProjectDetailView,
+  type ProjectKeyResultView,
+  type ProjectPatrolReport,
+  type ProjectRootView,
+  type ProjectSummaryView,
+  type QuestionAnswerItem,
+  type QuestionItemSpec,
+  type QuestionTicketStatus,
+  type QuestionTicketView,
+  type RoomMessageDeliveryStatus,
+  type RoomMessageView,
+  type RoomView,
+  type ScopeOverlapWarning,
+  type SessionView,
+  type StreamView,
+  type TimelineLinkView,
+  type UpdateProjectInput,
+} from "./projects.ts";
+import type {
+  GoalProposalStatus,
+  GoalProposalView,
+  ProjectMemberRole,
+  ProjectMembershipView,
+  RoomSteeringHopStats,
+} from "./project-governance.ts";
+import type {
+  AssignProjectRoleInput,
+  AttentionItemView,
+  CreateGoalProposalInput,
+  CorpusAdapterStateView,
+  CorpusCascadeSearchPortParams,
+  CorpusCascadeSearchPortResult,
+  CorpusFtsIntegrityView,
+  CorpusSegmentWithContextView,
+  CorpusSourceWatermarkPortView,
+  CorpusStorageStatsView,
+  CreateProjectInput,
+  EnqueueAttentionInput,
+  EnqueueAttentionResult,
+  ListAttentionFilter,
+  MarkSessionAnalystPortResult,
+  PostRoomMessageInput,
+  RunOnlineBackupPortOptions,
+  StoragePort,
+  StorageGenerations,
+  TieredBackupManifestPortView,
+  UpdateAttentionStatusPatch,
+  UpsertSessionInput,
+} from "./storage-port.ts";
+import {
+  DEFAULT_CORPUS_TIERING_CONFIG,
+  type CorpusAccessAction,
+  type CorpusAccessLogView,
+  type CorpusIngestTokenChannelKind,
+  type CorpusIngestTokenView,
+  type CorpusPrivacyTier,
+  type CorpusTieringConfig,
+  type CorpusVolumeView,
+  type CreatedCorpusIngestToken,
+} from "./corpus-v3.ts";
+import type {
+  ManagedStorageKind,
+  RelocationJobView,
+  RelocationPreflightResult,
+  StorageLocationsConfig,
+  StorageReconcileReport,
+  VaultMissingDocView,
+} from "./storage-location.ts";
+import {
+  distillEditPreference,
+  type AnalysisBatchProgressPatch,
+  type AnalysisBatchView,
+  type AnalysisGroupKind,
+  type AnalysisOverviewView,
+  type DecisionProposalView,
+  type EvolutionInboxView,
+  type AiDelegationView,
+  type VaultCategoryVocabularyItem,
+} from "./decision-evolution.ts";
+import {
+  DECIDER_KINDS,
+  evaluateSixLayerPolicy,
+  isValidDeciderKind,
+  validateAttributionEnvelope,
+  validateExecutorCommand,
+  type ActorKind,
+  type AiBudgetView,
+  type AttributionEnvelope,
+  type AuditRowView,
+  type BackupManifestView,
+  type DeciderView,
+  type DestructiveIntentView,
+  type ExecutorProbeStatus,
+  type ExecutorView,
+  type PolicyView,
+  type SixLayerPolicyInput,
+  type SixLayerPolicyVerdict,
+} from "./executors-policy.ts";
+import {
+  DEFAULT_EXECUTOR_SEEDS,
+  FLAGSHIP_BOT_AVOID,
+  FLAGSHIP_BOT_EXPECTED,
+  FLAGSHIP_BOT_PROMPT,
+  FLAGSHIP_BOT_WHEN,
+  FLAGSHIP_PM_FUNCTION_PACKAGE,
+} from "./flagship-preset.ts";
+import type {
+  FederatedSearchHit,
+  FederatedSearchResponse,
+  ProvenanceGraph,
+  ProvenanceNodeKind,
+} from "./search-provenance.ts";
+import type {
+  InjectContextBundle,
+  MemoryEntryView,
+  PushCandidate,
+  VaultBrokenLinkView,
+  VaultDocDetailView,
+  VaultDocSummaryView,
+  VaultImportBatchView,
+} from "./vault-push.ts";
+import { resolveMemoryScope, type MemoryScopeKind } from "./memory-scope.ts";
+import { hasPathTraversal } from "./path-utils.ts";
+import { measureAll, type TimelineTaskInput } from "./timeline.ts";
+import {
+  errResult,
+  okResult,
+  type DoctorReport,
+  type DomainResult,
+  type Effect,
+  type OverviewSummary,
+} from "./types.ts";
+
+export interface CallAttributionOptions {
+  readonly actorKind?: ActorKind;
+  readonly humanApprovalVerified?: boolean;
+  readonly attribution?: Partial<AttributionEnvelope>;
+}
+
+/**
+ * v2.7 C2 (#4) — `setFunctionStatus` options. `unblockRevisionId` is only meaningful when the
+ * Function is currently `blocked` and the caller wants to lift the circuit breaker: the referenced
+ * revision must exist AND carry a higher revision number than the live one (see the human gate).
+ */
+export interface SetFunctionStatusOptions extends CallAttributionOptions {
+  readonly unblockRevisionId?: string | null;
+}
+
+const NON_HUMAN_ACTOR_ID_RE = /^(?:bot_|worker:|tool:|system$|plugin:|runtime:)/i;
+
+/** Extracts a machine-readable `code` from storage-layer errors (FunctionAdmissionError etc.). */
+function errorCodeOf(err: unknown): string | null {
+  if (err !== null && typeof err === "object" && "code" in err) {
+    const code = (err as { readonly code?: unknown }).code;
+    if (typeof code === "string" && code.trim().length > 0) return code.trim();
+  }
+  return null;
+}
+
+/** Error carrying a storage-layer code so a transaction can roll back and the catch can map it. */
+function codedError(code: string, message: string): Error & { readonly code: string } {
+  return Object.assign(new Error(message), { code });
+}
+
+function positiveIntEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (typeof raw !== "string" || raw.trim().length === 0) return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
+/** v2.9 flagship preset idempotency: byte/semantic comparison of live Function content vs package. */
+function flagshipPresetEquivalent(fn: FunctionDetailView, pkg: FunctionPackage): boolean {
+  if (fn.slug !== pkg.slug || fn.name !== pkg.name || fn.summary !== pkg.summary || fn.level !== pkg.level) return false;
+  if (fn.body.trimEnd() !== pkg.body.trimEnd()) return false;
+  const fnSig = JSON.stringify({
+    covers: fn.covers.map((s) => s.trim()),
+    doesNotCover: fn.doesNotCover.map((s) => s.trim()),
+    steps: [...fn.steps]
+      .map((s) => ({
+        ordinal: s.ordinal,
+        title: s.title,
+        instruction: s.instruction,
+        acceptance: s.acceptance,
+        evidenceRequired: s.evidenceRequired,
+      }))
+      .sort((a, b) => a.ordinal - b.ordinal),
+  });
+  const pkgSig = JSON.stringify({
+    covers: pkg.covers.map((s) => s.trim()),
+    doesNotCover: pkg.doesNotCover.map((s) => s.trim()),
+    steps: [...pkg.steps]
+      .map((s, i) => ({
+        ordinal: s.ordinal ?? i + 1,
+        title: s.title.trim(),
+        instruction: s.instruction.trim(),
+        acceptance: s.acceptance.trim(),
+        evidenceRequired: s.evidenceRequired !== false,
+      }))
+      .sort((a, b) => (a.ordinal ?? 0) - (b.ordinal ?? 0)),
+  });
+  return fnSig === pkgSig;
+}
+const MAX_ACTIVE_FILES = 100;
+
+/**
+ * Soft TTL for the managed-storage reconcile snapshot (v2.6). The underlying scan performs up to
+ * 1,000 synchronous NTFS `existsSync()` probes; a 60 s window keeps repeated memory-page entries at
+ * <0.1 ms while any real mutation still invalidates the slot through the generation key.
+ */
+const RECONCILE_SOFT_TTL_MS = 60_000;
+
+function resolveAttributionEnvelope(defaults: {
+  readonly actorKind: ActorKind;
+  readonly actorId: string;
+  readonly recordedBy: string;
+  readonly onBehalfOf?: string | null;
+  readonly delegationRef?: string | null;
+  readonly override?: Partial<AttributionEnvelope>;
+}): AttributionEnvelope {
+  const actorKind = defaults.override?.actorKind ?? defaults.actorKind;
+  const actorId = (defaults.override?.actorId ?? defaults.actorId).trim() || "unknown";
+  const recordedBy = (defaults.override?.recordedBy ?? defaults.recordedBy).trim() || "domain:engine";
+  const onBehalfOf =
+    defaults.override?.onBehalfOf !== undefined
+      ? defaults.override.onBehalfOf
+      : defaults.onBehalfOf !== undefined
+        ? defaults.onBehalfOf
+        : actorKind === "human"
+          ? `human:${actorId.replace(/^human:/i, "")}`
+          : null;
+  const delegationRef =
+    defaults.override?.delegationRef !== undefined
+      ? defaults.override.delegationRef
+      : (defaults.delegationRef ?? null);
+  return { actorKind, actorId, onBehalfOf, recordedBy, delegationRef };
+}
+
+export class SuperfishEngine {
+  private readonly storage: StoragePort;
+
+  /**
+   * v2.7 B1 — proposal ids already announced to the human (ready card or attention fallback).
+   * The analysis runner reports proposals in several `updateAnalysisBatchProgress` ticks, so the
+   * ready scan must be idempotent inside one host lifetime; the set is best-effort (bounded, cleared
+   * if it ever grows unreasonably) and never affects persisted truth.
+   */
+  private readonly announcedReadyProposals = new Set<string>();
+
+  // ── v2.6 strongly-consistent read caches (generation-keyed, bounded) ─────────────────────
+  // Every key embeds the physical write generation(s) the value depends on; a committed write
+  // bumps its generation through the storage mutation-tracking proxy, so a stale entry simply
+  // becomes unreachable. NOTHING here holds random values, side effects, or writes.
+  private readonly healthCache = new EngineSingleSlotCache<
+    string,
+    {
+      readonly ok: boolean;
+      readonly edition: string;
+      readonly databases: ReturnType<StoragePort["getMigrationHealth"]>;
+    }
+  >();
+  private readonly overviewCache = new EngineSingleSlotCache<string, OverviewSummary>();
+  private readonly botsBriefCache = new EngineSingleSlotCache<
+    string,
+    ReturnType<StoragePort["listBotsBrief"]>
+  >();
+  private readonly botsCache = new EngineSingleSlotCache<string, readonly BotDetailView[]>();
+  private readonly projectsCache = new EngineSingleSlotCache<string, readonly ProjectSummaryView[]>();
+  private readonly projectDetailCache = new EngineLruCache<string, ProjectDetailView>(16);
+  private readonly functionsCache = new EngineLruCache<string, readonly FunctionBriefView[]>(16);
+  private readonly vaultDocsCache = new EngineLruCache<string, readonly VaultDocSummaryView[]>(16);
+  private readonly vaultTagsCache = new EngineLruCache<string, readonly VaultTagStatView[]>(16);
+  private readonly memoriesCache = new EngineLruCache<string, readonly MemoryEntryView[]>(16);
+  private readonly dualBrainGraphCache = new EngineLruCache<string, DualBrainGraphView>(16);
+  private readonly analysisOverviewCache = new EngineSingleSlotCache<string, AnalysisOverviewView>();
+  private readonly evolutionInboxCache = new EngineSingleSlotCache<string, EvolutionInboxView>();
+  private readonly corpusStatsCache = new EngineLruCache<string, CorpusStorageStatsView>(8);
+  private readonly reconcileCache = new EngineSingleSlotCache<
+    string,
+    { readonly report: StorageReconcileReport; readonly computedAtMs: number }
+  >();
+
+  constructor(storage: StoragePort) {
+    this.storage = storage;
+  }
+
+  /**
+   * Cache-key generation scope. Never throws: if the storage cannot report generations we return a
+   * unique key, which degrades to a cache miss (correctness over speed — never a stale hit).
+   */
+  private cacheGenerationScope(
+    scope: "control" | "memory" | "corpus" | "control+memory" | "control+corpus" | "memory+corpus" | "all",
+  ): string {
+    try {
+      const g = this.storage.getGenerations();
+      switch (scope) {
+        case "control":
+          return engineCacheKey(g.controlGen);
+        case "memory":
+          return engineCacheKey(g.memoryGen);
+        case "corpus":
+          return engineCacheKey(g.corpusGen);
+        case "control+memory":
+          return engineCacheKey(g.controlGen, g.memoryGen);
+        case "control+corpus":
+          return engineCacheKey(g.controlGen, g.corpusGen);
+        case "memory+corpus":
+          return engineCacheKey(g.memoryGen, g.corpusGen);
+        default:
+          return engineCacheKey(g.controlGen, g.memoryGen, g.corpusGen);
+      }
+    } catch {
+      return `uncacheable:${String(Date.now())}`;
+    }
+  }
+
+  /** v2.6: current storage write generations (for Host-side routing caches such as role context). */
+  getStorageGenerations(): StorageGenerations {
+    try {
+      return this.storage.getGenerations();
+    } catch {
+      return { controlGen: 0, memoryGen: 0, corpusGen: 0 };
+    }
+  }
+
+  /**
+   * v2.6: explicit cross-thread corpus mutation push (fed by `corpus-worker`'s `corpusWriteSeq`).
+   * Bumping the corpus generation immediately invalidates every corpus-dependent cached view
+   * without waiting for the `PRAGMA data_version` fallback probe.
+   */
+  notifyCorpusMutated(writeSeq?: number): void {
+    try {
+      this.storage.bumpCorpusGen(writeSeq);
+    } catch {
+      // Never let a cache-invalidation hint break the caller's write path.
+    }
+  }
+
+  /** v2.6: analyst session id/uid set (0.0001 ms lookup) for backfill recursion guards. */
+  getAnalystSessionKeySet(): ReadonlySet<string> {
+    return this.storage.getAnalystSessionKeySet();
+  }
+
+  /** v2.6: tombstoned `host\0session_id` key set for backfill skip checks. */
+  getTombstoneKeySet(): ReadonlySet<string> {
+    return this.storage.getTombstoneKeySet();
+  }
+
+  // ── M0: Core Health, Overview, Doctor, Settings ──────────────────────────
+
+  getOverview(): DomainResult<OverviewSummary> {
+    try {
+      const key = this.cacheGenerationScope("control+memory");
+      const cached = this.overviewCache.get(key);
+      if (cached) return okResult(cached);
+      const fresh = this.storage.getOverviewCounts();
+      this.overviewCache.set(key, fresh);
+      return okResult(fresh);
+    } catch (err) {
+      return errResult("OVERVIEW_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getHealth(): DomainResult<{
+    readonly ok: boolean;
+    readonly edition: string;
+    readonly dataDir: string;
+    readonly checkedAt: string;
+    readonly databases: ReturnType<StoragePort["getMigrationHealth"]>;
+  }> {
+    try {
+      const key = this.cacheGenerationScope("all");
+      let cached = this.healthCache.get(key);
+      if (!cached) {
+        const databases = this.storage.getMigrationHealth();
+        cached = this.healthCache.set(key, {
+          ok: databases.control.ok && databases.memory.ok && databases.corpus.ok,
+          edition: this.storage.getSchemaEdition() || "v2.5-unified",
+          databases,
+        });
+      }
+      return okResult({
+        ok: cached.ok,
+        edition: cached.edition,
+        dataDir: this.storage.dataDir,
+        checkedAt: nowIso(),
+        databases: cached.databases,
+      });
+    } catch (err) {
+      return errResult("HEALTH_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  private runCorpusFtsIntegrityCheck(
+    options?: { readonly quick?: boolean },
+  ): CorpusFtsIntegrityView {
+    if (options?.quick) {
+      const withCorpusV3 = this.storage as StoragePort & {
+        readonly corpusV3?: {
+          readonly checkFtsIntegrity?: (opts?: { readonly quick?: boolean }) => CorpusFtsIntegrityView;
+        };
+      };
+      if (typeof withCorpusV3.corpusV3?.checkFtsIntegrity === "function") {
+        return withCorpusV3.corpusV3.checkFtsIntegrity({ quick: true });
+      }
+    }
+    return this.storage.checkCorpusFtsIntegrity();
+  }
+
+  runDoctor(
+    options: { readonly verifyEventChain?: boolean; readonly fast?: boolean } = {},
+  ): DomainResult<DoctorReport> {
+    try {
+      const databases = this.storage.getMigrationHealth();
+      const vectors = this.storage.getMemoryHashVectors();
+      const caliber = verifyHashCaliber(vectors.contentVector, vectors.bodyVector);
+      const shouldVerifyChain = options.verifyEventChain ?? true;
+      const fastMode = options.fast === true && !shouldVerifyChain;
+      const chain = shouldVerifyChain
+        ? verifyEventChain(this.storage.iterateAllEvents())
+        : {
+            ok: true,
+            total: this.storage.getOverviewCounts().counts.events,
+            verified: 0,
+            headSeq: 0,
+            headHash: "",
+            firstBrokenSeq: null,
+            reason: "skipped_by_option",
+          };
+      const notes: string[] = [];
+      if (!caliber.ok) notes.push("mem_meta hash caliber self-verification failed");
+      if (!chain.ok) notes.push(`sf_events hash chain broken at seq=${String(chain.firstBrokenSeq)}`);
+
+      // 1. Corpus FTS5 external-content integrity check (genuine corruption affects `ok`)
+      let corpusFtsOk = true;
+      try {
+        const fts = this.runCorpusFtsIntegrityCheck({ quick: fastMode });
+        if (!fts.ok) {
+          corpusFtsOk = false;
+          notes.push(`corpusFtsIntegrity: ${fts.detail}`);
+        } else {
+          notes.push(`corpusFtsIntegrity: ok (${fts.detail})`);
+        }
+      } catch (err) {
+        corpusFtsOk = false;
+        notes.push(`corpusFtsIntegrity: failed (${err instanceof Error ? err.message : String(err)})`);
+      }
+
+      // 2. Corpus degraded records count (advisory only — never flips `ok`)
+      try {
+        let degradedCount: number;
+        if (fastMode) {
+          const withCorpusV3 = this.storage as StoragePort & {
+            readonly corpusV3?: { readonly getDegradedCount?: () => number };
+          };
+          degradedCount =
+            typeof withCorpusV3.corpusV3?.getDegradedCount === "function"
+              ? withCorpusV3.corpusV3.getDegradedCount()
+              : this.storage.getCorpusStorageStats(this.readEffectiveTieringConfig()).degradedCount;
+        } else {
+          degradedCount = this.storage.getCorpusStorageStats(
+            this.readEffectiveTieringConfig(),
+          ).degradedCount;
+        }
+        if (degradedCount > 0) {
+          notes.push(`corpusDegradedCount=${String(degradedCount)}（存在降级/截断语料记录，详见 corpus_degraded）`);
+        }
+      } catch (err) {
+        notes.push(`corpusDegradedCount: unavailable (${err instanceof Error ? err.message : String(err)})`);
+      }
+
+      // 3. Managed storage disk reconciliation summary (advisory only — missing optional cold volumes never flip `ok`)
+      try {
+        if (this.storage.corpusMissingOnBoot) {
+          notes.push("storageReconcile: corpusMissingOnBoot=true（启动时目标目录缺失 corpus.sqlite，已降级初始化）");
+        }
+        if (fastMode) {
+          notes.push("storageReconcile: deferred (quick_doctor)");
+        } else {
+          const rec = this.storage.reconcileManagedStorage();
+          if (
+            !rec.corpusHotPresent
+            || !rec.vaultRootPresent
+            || rec.vaultMissingDocsCount > 0
+            || rec.corpusMissingVolumesCount > 0
+            || rec.corpusDeletedSourcesCount > 0
+          ) {
+            notes.push(
+              `storageReconcile: corpusHotPresent=${String(rec.corpusHotPresent)}, vaultRootPresent=${String(rec.vaultRootPresent)}, vaultMissingDocs=${String(rec.vaultMissingDocsCount)}, corpusMissingVolumes=${String(rec.corpusMissingVolumesCount)}, corpusDeletedSources=${String(rec.corpusDeletedSourcesCount)}`,
+            );
+          } else {
+            notes.push("storageReconcile: ok（托管语料库与知识库盘面一致）");
+          }
+        }
+      } catch (err) {
+        notes.push(`storageReconcile: unavailable (${err instanceof Error ? err.message : String(err)})`);
+      }
+
+      // 4. Corpus freshness summary (advisory only)
+      try {
+        const latestAt = this.storage.getCorpusLatestEventAt();
+        if (latestAt) {
+          const ageHours = Math.max(0, Math.round((Date.now() - Date.parse(latestAt)) / 3_600_000));
+          notes.push(`corpusFreshness: latestEventAt=${latestAt} (ageHours=${String(Number.isFinite(ageHours) ? ageHours : 0)})`);
+        } else {
+          notes.push("corpusFreshness: empty（暂无已采集语料事件）");
+        }
+      } catch (err) {
+        notes.push(`corpusFreshness: unavailable (${err instanceof Error ? err.message : String(err)})`);
+      }
+
+      const ok =
+        databases.control.ok
+        && databases.memory.ok
+        && databases.corpus.ok
+        && caliber.ok
+        && chain.ok
+        && corpusFtsOk;
+
+      return okResult({
+        ok,
+        checkedAt: nowIso(),
+        databases,
+        hashCaliber: {
+          ok: caliber.ok,
+          contentVectorOk: caliber.computedContentVector === caliber.expectedContentVector,
+          bodyVectorOk: caliber.computedBodyVector === caliber.expectedBodyVector,
+        },
+        eventChain: {
+          ok: chain.ok,
+          total: chain.total,
+          verified: chain.verified,
+          headSeq: chain.headSeq,
+          firstBrokenSeq: chain.firstBrokenSeq,
+          reason: chain.reason,
+        },
+        etlReceiptPresent: this.storage.hasEtlReceipt(),
+        notes,
+      });
+    } catch (err) {
+      return errResult("DOCTOR_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getSetting(key: string): DomainResult<Record<string, unknown> | null> {
+    if (!key || !/^[a-zA-Z0-9._-]{1,64}$/.test(key)) {
+      return errResult("INVALID_SETTING_KEY", "Setting key must match /^[a-zA-Z0-9._-]{1,64}$/");
+    }
+    try {
+      return okResult(this.storage.getSetting(key));
+    } catch (err) {
+      return errResult("SETTING_READ_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  updateSettings(
+    key: string,
+    value: Record<string, unknown>,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly key: string; readonly updatedAt: string }> {
+    if (!key || !/^[a-zA-Z0-9._-]{1,64}$/.test(key)) {
+      return errResult("INVALID_SETTING_KEY", "Setting key must match /^[a-zA-Z0-9._-]{1,64}$/");
+    }
+    if (!actorId || actorId.trim().length === 0) {
+      return errResult("ACTOR_REQUIRED", "Explicit actor identity is required");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:settings",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const traceId = nextId("trace");
+      this.storage.runControlTx(() => {
+        this.storage.setSetting(key, value, attr.actorId);
+        const evt = this.storage.appendEvent({
+          type: "settings.updated",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "setting", id: key },
+          payload: { key },
+          refs: [{ kind: "setting", id: key }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "settings.update",
+          targetKind: "setting",
+          targetId: key,
+          decision: "allow",
+          reason: "panel_owner_update",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+      });
+      return okResult(
+        { key, updatedAt: nowIso() },
+        [{ kind: "refresh_panel", scope: "settings" }],
+      );
+    } catch (err) {
+      return errResult("SETTINGS_UPDATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // ── M1: Projects, Goals, Streams, Sessions, Presence, Timelines, Rooms ──
+
+  listBotsBrief(): DomainResult<ReturnType<StoragePort["listBotsBrief"]>> {
+    try {
+      const key = this.cacheGenerationScope("control");
+      const cached = this.botsBriefCache.get(key);
+      if (cached) return okResult(cached);
+      return okResult(this.botsBriefCache.set(key, this.storage.listBotsBrief()));
+    } catch (err) {
+      return errResult("BOT_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listProjects(): DomainResult<readonly ProjectSummaryView[]> {
+    try {
+      const key = this.cacheGenerationScope("control");
+      const cached = this.projectsCache.get(key);
+      if (cached) return okResult(cached);
+      return okResult(this.projectsCache.set(key, this.storage.listProjects()));
+    } catch (err) {
+      return errResult("PROJECT_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getProjectDetail(projectKey: string): DomainResult<ProjectDetailView> {
+    if (!projectKey || projectKey.trim().length === 0) {
+      return errResult("INVALID_PROJECT_KEY", "Project key is required");
+    }
+    try {
+      const cleanKey = projectKey.trim();
+      const cacheKey = engineCacheKey(this.cacheGenerationScope("control"), cleanKey);
+      const cached = this.projectDetailCache.get(cacheKey);
+      if (cached) return okResult(cached);
+      const detail = this.storage.getProjectDetail(cleanKey);
+      if (!detail) return errResult("PROJECT_NOT_FOUND", `Project not found: ${projectKey}`);
+      return okResult(this.projectDetailCache.set(cacheKey, detail));
+    } catch (err) {
+      return errResult("PROJECT_DETAIL_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  createProject(
+    input: CreateProjectInput,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<ProjectSummaryView> {
+    if (input.key !== undefined && input.key.trim().length > 0 && !/^[a-z0-9][a-z0-9_-]{1,63}$/.test(input.key.trim())) {
+      return errResult("INVALID_PROJECT_KEY", "项目标识须为小写字母、数字或短横线（2-64 位）");
+    }
+    if (!input.name || input.name.trim().length === 0) {
+      return errResult("INVALID_PROJECT_NAME", "项目名称不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:projects",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const created = this.storage.runControlTx(() => {
+        const proj = this.storage.createProject(input);
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.created",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "project", id: proj.projectId },
+          payload: { key: proj.key, name: proj.name, type: proj.type, rootPath: proj.rootPath },
+          refs: [{ kind: "project", id: proj.projectId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.create",
+          targetKind: "project",
+          targetId: proj.projectId,
+          decision: "allow",
+          reason: "owner_action",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return proj;
+      });
+      return okResult(created, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("PROJECT_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Panel / Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  updateProject(
+    projectKey: string,
+    patch: UpdateProjectInput,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<ProjectSummaryView> {
+    if (!projectKey || projectKey.trim().length === 0) {
+      return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    }
+    if (patch.name !== undefined && patch.name.trim().length === 0) {
+      return errResult("INVALID_PROJECT_NAME", "项目名称不能为空");
+    }
+    if (patch.type !== undefined && !["code", "content", "ops", "mixed"].includes(patch.type)) {
+      return errResult("INVALID_PROJECT_TYPE", `不支持的项目类型：${String(patch.type)}`);
+    }
+    if (
+      patch.contentKind !== undefined
+      && patch.contentKind !== null
+      && patch.contentKind !== "video"
+      && patch.contentKind !== "article"
+    ) {
+      return errResult("INVALID_CONTENT_KIND", `不支持的内容子类型：${String(patch.contentKind)}`);
+    }
+    if (patch.status !== undefined && !["active", "paused", "archived"].includes(patch.status)) {
+      return errResult("INVALID_PROJECT_STATUS", `不支持的项目状态：${String(patch.status)}`);
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:projects",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const prevDetail = this.storage.getProjectDetail(projectKey.trim());
+        if (!prevDetail) return null;
+        const prevStatus = prevDetail.project.status;
+        const proj = this.storage.updateProject(projectKey.trim(), patch);
+        if (!proj) return null;
+        const eventType =
+          prevStatus !== "archived" && proj.status === "archived"
+            ? "project.archived"
+            : prevStatus === "archived" && proj.status !== "archived"
+              ? "project.restored"
+              : "project.updated";
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: eventType,
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "project", id: proj.projectId },
+          payload: {
+            key: proj.key,
+            name: proj.name,
+            type: proj.type,
+            contentKind: proj.contentKind,
+            previousStatus: prevStatus,
+            status: proj.status,
+          },
+          refs: [{ kind: "project", id: proj.projectId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: eventType,
+          targetKind: "project",
+          targetId: proj.projectId,
+          decision: "allow",
+          reason:
+            eventType === "project.archived"
+              ? "owner_archived_project"
+              : eventType === "project.restored"
+                ? "owner_restored_project"
+                : "owner_updated_project",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return proj;
+      });
+      if (!updated) return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("PROJECT_UPDATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Human Gate ONLY (NOT exposed on `EngineForTools`). Permanently deletes project record while detaching sessions and preserving memories. */
+  deleteProject(
+    projectKey: string,
+    params: {
+      readonly confirmed: boolean;
+      readonly actorId?: string;
+      readonly actorKind?: ActorKind;
+      readonly humanApprovalVerified?: boolean;
+      readonly attribution?: Partial<AttributionEnvelope>;
+    },
+  ): DomainResult<DeleteProjectResult> {
+    if (!projectKey || projectKey.trim().length === 0) {
+      return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    }
+    if (params?.confirmed !== true) {
+      return errResult(
+        "CONFIRMATION_REQUIRED",
+        "彻底删除项目属于不可逆操作，必须经二次确认（confirmed=true）后执行",
+      );
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId: params.actorId ?? "owner",
+      recordedBy: "panel:human_gate",
+      delegationRef: "human_gate:project.delete",
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) {
+      return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const existing = this.storage.getProjectDetail(projectKey.trim());
+      if (!existing) {
+        return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
+      }
+      const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
+      if (attr.actorKind !== "human" || humanVerified !== true) {
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.delete",
+          targetKind: "project",
+          targetId: existing.project.projectId,
+          decision: "deny",
+          reason: "彻底删除项目属于不可逆人门边界，必须由已验人类所有者显式确认",
+          traceId: nextId("trace"),
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return errResult("HUMAN_GATE_REQUIRED", "彻底删除项目属于不可逆操作，必须由已验人类所有者显式确认");
+      }
+
+      const policyRes = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "project.delete",
+        scopeKind: "project",
+        scopeId: existing.project.projectId,
+        humanApprovalVerified: humanVerified,
+        auditAction: "project.delete",
+        auditTargetKind: "project",
+        auditTargetId: existing.project.projectId,
+        attribution: attr,
+      });
+      if (!policyRes.ok || !policyRes.data.allowed) {
+        return errResult("POLICY_DENIED", policyRes.ok ? policyRes.data.reason : policyRes.message);
+      }
+
+      const deleted = this.storage.runControlTx(() => {
+        const res = this.storage.deleteProject(projectKey.trim());
+        if (!res) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.deleted",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "project", id: res.projectId },
+          payload: {
+            projectId: res.projectId,
+            key: res.key,
+            name: res.name,
+            detachedSessions: res.detachedSessions,
+            removedStreams: res.removedStreams,
+            detachedDocs: res.detachedDocs,
+            removedRoots: res.removedRoots,
+            removedKeyResults: res.removedKeyResults,
+            archivedRooms: res.archivedRooms,
+            detachedTickets: res.detachedTickets,
+            memoriesPreserved: true,
+          },
+          refs: [{ kind: "project", id: res.projectId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.deleted",
+          targetKind: "project",
+          targetId: res.projectId,
+          decision: "allow",
+          reason: `owner_deleted_project(sessions=${res.detachedSessions},streams=${res.removedStreams},docs=${res.detachedDocs},roots=${res.removedRoots},krs=${res.removedKeyResults},rooms=${res.archivedRooms},tickets=${res.detachedTickets})`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return res;
+      });
+      if (!deleted) return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
+      return okResult(deleted, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("PROJECT_DELETE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Adds a local working directory binding to a project (or specific stream).
+   * ALWAYS evaluates 6-layer policy `project.root.bind` (including human owners so L2 explicit deny holds).
+   */
+  addProjectRoot(params: {
+    readonly projectKey: string;
+    readonly path: string;
+    readonly label?: string;
+    readonly streamId?: string | null;
+    readonly actorKind?: ActorKind;
+    readonly actorId: string;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<ProjectRootView> {
+    const actorKind: ActorKind = params.actorKind ?? "bot";
+    if (!params.path || params.path.trim().length === 0 || hasPathTraversal(params.path)) {
+      return errResult("INVALID_ROOT_PATH", "目录路径无效或包含非法穿越段");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind,
+      actorId: params.actorId,
+      recordedBy: actorKind === "human" ? "panel:projects" : "tool:project_root_bind",
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const detail = this.storage.getProjectDetail(params.projectKey);
+      if (!detail) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+
+      // Always evaluate 6-layer policy (L2 explicit deny overrides human owners too!)
+      const check = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "project.root.bind",
+        scopeKind: "project",
+        scopeId: detail.project.projectId,
+        targetPath: params.path,
+        reason: params.label,
+        auditAction: "project.root.bind",
+        auditTargetKind: "project",
+        auditTargetId: detail.project.projectId,
+        attribution: attr,
+      });
+      if (!check.ok || !check.data.allowed) {
+        return errResult("POLICY_DENIED", check.ok ? check.data.reason : check.message);
+      }
+
+      const added = this.storage.runControlTx(() => {
+        const root = this.storage.addProjectRoot({
+          projectKey: detail.project.key,
+          path: params.path,
+          label: params.label,
+          streamId: params.streamId ?? null,
+          addedBy: `${attr.actorKind}:${attr.actorId}`,
+        });
+        if (!root) return null;
+        const traceId = nextId("trace");
+        this.storage.appendEvent({
+          type: "project.root_added",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "project", id: detail.project.projectId },
+          payload: { rootId: root.rootId, path: root.path, label: root.label, streamId: root.streamId },
+          refs: [{ kind: "project", id: detail.project.projectId }],
+          traceId,
+        });
+        return root;
+      });
+      if (!added) return errResult("ROOT_ADD_FAILED", "绑定工作目录失败");
+
+      return okResult(added, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("ROOT_ADD_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  removeProjectRoot(
+    projectKey: string,
+    rootId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly removed: boolean }> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:projects",
+      override: options?.attribution,
+    });
+    try {
+      const ok = this.storage.runControlTx(() => {
+        const removed = this.storage.removeProjectRoot(projectKey, rootId);
+        if (!removed) return false;
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.root.unbind",
+          targetKind: "project_root",
+          targetId: rootId,
+          decision: "allow",
+          reason: "owner_unbound_directory",
+          traceId: nextId("trace"),
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return true;
+      });
+      if (!ok) return errResult("ROOT_NOT_FOUND", "未找到对应的工作目录绑定");
+      return okResult({ removed: true }, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("ROOT_REMOVE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  createStream(params: {
+    readonly projectKey: string;
+    readonly name: string;
+    readonly description?: string;
+    readonly leaderBotId?: string | null;
+    readonly weight?: number;
+    readonly actorKind?: ActorKind;
+    readonly actorId: string;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<StreamView> {
+    if (!params.name || params.name.trim().length === 0) {
+      return errResult("INVALID_STREAM_NAME", "工作线名称不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "panel",
+      actorId: params.actorId,
+      recordedBy: "domain:stream_create",
+      override: params.attribution,
+    });
+    try {
+      const created = this.storage.runControlTx(() => {
+        const st = this.storage.createStream(params);
+        if (!st) return null;
+        this.storage.appendEvent({
+          type: "stream.created",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "stream", id: st.streamId },
+          payload: { projectId: st.projectId, name: st.name, leaderBotId: st.leaderBotId, weight: st.progressWeight },
+          refs: [
+            { kind: "project", id: st.projectId },
+            { kind: "stream", id: st.streamId },
+          ],
+          traceId: nextId("trace"),
+        });
+        return st;
+      });
+      if (!created) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+      return okResult(created, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("STREAM_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  updateStreamLeader(
+    projectKey: string,
+    streamId: string,
+    leaderBotId: string | null,
+    actorId: string,
+    leaderSessionUid?: string | null,
+    options?: CallAttributionOptions,
+  ): DomainResult<StreamView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:projects",
+      override: options?.attribution,
+    });
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const st = this.storage.updateStreamLeader(projectKey, streamId, leaderBotId, leaderSessionUid);
+        if (!st) return null;
+        this.storage.appendEvent({
+          type: "stream.leader_assigned",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "stream", id: st.streamId },
+          payload: { leaderBotId: st.leaderBotId, leaderSessionUid: st.leaderSessionUid },
+          refs: [
+            { kind: "project", id: st.projectId },
+            { kind: "stream", id: st.streamId },
+          ],
+          traceId: nextId("trace"),
+        });
+        return st;
+      });
+      if (!updated) return errResult("STREAM_NOT_FOUND", "未找到对应工作线");
+      return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("STREAM_LEADER_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  setProjectGovernance(
+    projectKey: string,
+    patch: { readonly defaultBotId?: string | null; readonly leaderQuestionIntercept?: boolean },
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<ProjectSummaryView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:projects",
+      override: options?.attribution,
+    });
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const proj = this.storage.setProjectGovernance(projectKey, patch);
+        if (!proj) return null;
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.governance.update",
+          targetKind: "project",
+          targetId: proj.projectId,
+          decision: "allow",
+          reason: `intercept=${String(proj.leaderQuestionIntercept)}`,
+          traceId: nextId("trace"),
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return proj;
+      });
+      if (!updated) return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("PROJECT_GOVERNANCE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  upsertKeyResult(params: {
+    readonly projectKey: string;
+    readonly krId?: string;
+    readonly streamId?: string | null;
+    readonly title: string;
+    readonly acceptance?: string;
+    readonly status?: ProjectKeyResultView["status"];
+    readonly ownerBotId?: string | null;
+    readonly progressPct?: number;
+    readonly actorKind?: ActorKind;
+    readonly actorId: string;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<ProjectKeyResultView> {
+    if (!params.title || params.title.trim().length === 0) {
+      return errResult("INVALID_KR_TITLE", "关键成果标题不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "panel",
+      actorId: params.actorId,
+      recordedBy: "domain:kr_upsert",
+      override: params.attribution,
+    });
+    try {
+      const saved = this.storage.runControlTx(() => {
+        const kr = this.storage.upsertKeyResult(params);
+        if (!kr) return null;
+        this.storage.appendEvent({
+          type: "project.kr.upserted",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "key_result", id: kr.krId },
+          payload: { projectId: kr.projectId, title: kr.title, status: kr.status, progressPct: kr.progressPct },
+          refs: [{ kind: "project", id: kr.projectId }],
+          traceId: nextId("trace"),
+        });
+        return kr;
+      });
+      if (!saved) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+      return okResult(saved, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("KR_UPSERT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  deleteKeyResult(krId: string): DomainResult<{ readonly deleted: boolean }> {
+    try {
+      const ok = this.storage.deleteKeyResult(krId);
+      if (!ok) return errResult("KR_NOT_FOUND", "未找到关键成果");
+      return okResult({ deleted: true }, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("KR_DELETE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  patrolProject(projectKey: string): DomainResult<ProjectPatrolReport> {
+    try {
+      const report = this.storage.patrolProject(projectKey);
+      if (!report) return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
+      return okResult(report);
+    } catch (err) {
+      return errResult("PATROL_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  createQuestionTicket(params: {
+    readonly projectId: string | null;
+    readonly streamId: string | null;
+    readonly sourceSessionUid: string | null;
+    readonly sourceHostSessionId: string;
+    readonly sourceBotId: string | null;
+    readonly leaderBotId: string | null;
+    readonly leaderSessionUid: string | null;
+    readonly dshCallId?: string | null;
+    readonly questions: readonly QuestionItemSpec[];
+    readonly status?: QuestionTicketStatus;
+  }): DomainResult<QuestionTicketView> {
+    try {
+      const created = this.storage.runControlTx(() => {
+        const ticket = this.storage.createQuestionTicket(params);
+        if (ticket.projectId) {
+          const room = this.storage.ensureSteeringRoom(ticket.projectId, "system");
+          const firstQ = ticket.questions[0]?.question ?? "新执行提问";
+          const summary =
+            ticket.status === "awaiting_human"
+              ? `【待您必答 · 执行暂停】${ticket.sourceBotName ?? "执行成员"} 提问：${firstQ}`
+              : `【现场提问已转交负责人】${ticket.sourceBotName ?? "执行成员"} → ${ticket.leaderBotName ?? "团队负责人"}：${firstQ}`;
+          this.storage.postRoomMessage({
+            roomId: room.roomId,
+            sessionUid: ticket.sourceSessionUid,
+            botId: ticket.sourceBotId,
+            actor: ticket.sourceBotName ?? "执行成员",
+            kind: ticket.status === "awaiting_human" ? "decision" : "status",
+            body: summary,
+            refs: [ticket.ticketId],
+            mentions: ["none"],
+            deliveryStatus: "recorded",
+            deliveryDetail: { senderOrigin: "system" },
+          });
+        }
+        return ticket;
+      });
+      return okResult(created, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("TICKET_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listQuestionTickets(filter?: {
+    readonly projectId?: string | null;
+    readonly status?: QuestionTicketStatus;
+    readonly limit?: number;
+  }): DomainResult<readonly QuestionTicketView[]> {
+    try {
+      return okResult(this.storage.listQuestionTickets(filter));
+    } catch (err) {
+      return errResult("TICKET_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getQuestionTicket(ticketId: string): DomainResult<QuestionTicketView> {
+    try {
+      const t = this.storage.getQuestionTicket(ticketId);
+      if (!t) return errResult("TICKET_NOT_FOUND", `未找到提问单：${ticketId}`);
+      return okResult(t);
+    } catch (err) {
+      return errResult("TICKET_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  escalateQuestionTicket(params: {
+    readonly ticketId: string;
+    readonly target: "pm" | "human";
+    readonly leaderContext: string;
+    readonly recommendation?: string;
+    readonly actorKind: string;
+    readonly actorId: string;
+  }): DomainResult<QuestionTicketView> {
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const ticket = this.storage.escalateQuestionTicket(params);
+        if (!ticket) return null;
+        if (ticket.projectId) {
+          const room = this.storage.ensureSteeringRoom(ticket.projectId, params.actorId);
+          const firstQ = ticket.questions[0]?.question ?? "";
+          this.storage.postRoomMessage({
+            roomId: room.roomId,
+            botId: ticket.leaderBotId,
+            actor: ticket.leaderBotName ?? params.actorId,
+            kind: "decision",
+            body:
+              params.target === "human"
+                ? `【升级至人类必答 · 执行已阻塞】原问题：${firstQ}\n负责人背景说明：${params.leaderContext}${params.recommendation ? `\n建议方案：${params.recommendation}` : ""}`
+                : `【升级至项目经理】原问题：${firstQ}\n背景说明：${params.leaderContext}`,
+            refs: [ticket.ticketId],
+            mentions: ["none"],
+            deliveryStatus: "recorded",
+            deliveryDetail: { senderOrigin: "system" },
+          });
+        }
+        return ticket;
+      });
+      if (!updated) return errResult("TICKET_NOT_OPEN", "该提问单已处理完成或不存在");
+      const effects: Effect[] = [{ kind: "refresh_panel", scope: "projects" }];
+      if (params.target === "pm") {
+        effects.push({
+          kind: "notify_ticket_escalated",
+          ticketId: updated.ticketId,
+          projectId: updated.projectId,
+          target: "pm",
+        });
+      }
+      return okResult(updated, effects);
+    } catch (err) {
+      return errResult("TICKET_ESCALATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  resolveQuestionTicket(params: {
+    readonly ticketId: string;
+    readonly status: "answered" | "aborted" | "timed_out";
+    readonly answers?: readonly QuestionAnswerItem[] | null;
+    readonly handledByKind?: string;
+    readonly handledById?: string;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<QuestionTicketView> {
+    try {
+      const existing = this.storage.getQuestionTicket(params.ticketId);
+      if (!existing) return errResult("TICKET_NOT_OPEN", "该提问单已关闭或不存在");
+
+      const recordedBy = params.attribution?.recordedBy ?? "";
+      const rawHandlerId = (params.handledById ?? "").trim();
+
+      if (params.handledByKind === "human") {
+        if (
+          recordedBy.startsWith("tool:") ||
+          !rawHandlerId ||
+          NON_HUMAN_ACTOR_ID_RE.test(rawHandlerId)
+        ) {
+          this.storage.appendAudit({
+            actorKind: "bot",
+            actorId: rawHandlerId || "unknown",
+            action: "question.ticket.resolve",
+            targetKind: "question_ticket",
+            targetId: params.ticketId,
+            decision: "deny",
+            reason: "检测到工具或非人类主体伪造 handledByKind=human 结单提问，按不可代人门拒绝",
+            traceId: nextId("trace"),
+            onBehalfOf: null,
+            recordedBy: recordedBy || "domain:question_resolve",
+            delegationRef: params.attribution?.delegationRef ?? null,
+          });
+          return errResult("HUMAN_GATE_VIOLATION", "检测到非人类主体伪造人类身份结单提问，已拒绝");
+        }
+      }
+
+      if (existing.status === "awaiting_human" && params.status === "answered" && params.handledByKind !== "human") {
+        this.storage.appendAudit({
+          actorKind: params.handledByKind || "bot",
+          actorId: rawHandlerId || "unknown",
+          action: "question.ticket.resolve",
+          targetKind: "question_ticket",
+          targetId: params.ticketId,
+          decision: "deny",
+          reason: "提问单处于 awaiting_human（人类必答）状态，禁止非人类主体代答结单",
+          traceId: nextId("trace"),
+          onBehalfOf: params.attribution?.onBehalfOf ?? null,
+          recordedBy: recordedBy || "domain:question_resolve",
+          delegationRef: params.attribution?.delegationRef ?? null,
+        });
+        return errResult("HUMAN_GATE_REQUIRED", "该提问单处于等待人类必答态（awaiting_human），禁止非人类主体结单");
+      }
+
+      let normalizedAnswers = params.answers;
+      if (params.status === "answered") {
+        const validated = validateAndNormalizeAnswers(existing.questions, params.answers ?? []);
+        if (!validated.ok) {
+          return errResult(validated.code, validated.message);
+        }
+        normalizedAnswers = validated.answers;
+      }
+
+      const attr = resolveAttributionEnvelope({
+        actorKind: (params.handledByKind as ActorKind | undefined) ?? "worker",
+        actorId: rawHandlerId || "system",
+        recordedBy: params.handledByKind === "human" ? "panel:question_resolve" : "runtime:question_resolve",
+        override: params.attribution,
+      });
+
+      const updated = this.storage.runControlTx(() => {
+        const ticket = this.storage.resolveQuestionTicket({
+          ...params,
+          answers: normalizedAnswers,
+        });
+        if (!ticket) return null;
+        if (ticket.projectId && params.status === "answered") {
+          const room = this.storage.ensureSteeringRoom(ticket.projectId, rawHandlerId || "owner");
+          const ansPreview = (normalizedAnswers ?? [])
+            .map((a) => [...a.selected, ...(a.custom ? [a.custom] : [])].join(" / "))
+            .filter(Boolean)
+            .join("；");
+          const byLabel = params.handledByKind === "human" ? "您（人类拍板）" : ((ticket.leaderBotName ?? rawHandlerId) || "负责人");
+          this.storage.postRoomMessage({
+            roomId: room.roomId,
+            actor: byLabel,
+            kind: "decision",
+            body: `【已答复并恢复执行】答复人：${byLabel} → ${ansPreview}`,
+            refs: [ticket.ticketId],
+            mentions: ["none"],
+            deliveryStatus: "recorded",
+            deliveryDetail: { senderOrigin: "system" },
+          });
+        }
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: `question.ticket.${params.status}`,
+          targetKind: "question_ticket",
+          targetId: ticket.ticketId,
+          decision: "allow",
+          reason: existing.status === "awaiting_human" ? "human_answered_awaiting_ticket" : `resolved:${params.status}`,
+          traceId: nextId("trace"),
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return ticket;
+      });
+      if (!updated) return errResult("TICKET_NOT_OPEN", "该提问单已关闭或不存在");
+      return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("TICKET_RESOLVE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  bindProjectRoot(
+    projectKey: string,
+    rootPath: string | null,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<ProjectSummaryView> {
+    if (rootPath && hasPathTraversal(rootPath)) {
+      return errResult("INVALID_ROOT_PATH", "root_path cannot contain traversal segments or null bytes");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:projects",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const trimmedRoot = typeof rootPath === "string" ? rootPath.trim() : "";
+      if (trimmedRoot.length > 0) {
+        const detail = this.storage.getProjectDetail(projectKey);
+        if (!detail) return errResult("PROJECT_NOT_FOUND", `Project not found: ${projectKey}`);
+        const check = this.evaluatePolicy({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          capability: "project.root.bind",
+          scopeKind: "project",
+          scopeId: detail.project.projectId,
+          targetPath: trimmedRoot,
+          reason: "bind_project_root",
+          auditAction: "project.root.bind",
+          auditTargetKind: "project",
+          auditTargetId: detail.project.projectId,
+          attribution: attr,
+        });
+        if (!check.ok || !check.data.allowed) {
+          return errResult("POLICY_DENIED", check.ok ? check.data.reason : check.message);
+        }
+      }
+      const updated = this.storage.runControlTx(() => {
+        const proj = this.storage.bindProjectRoot(projectKey, rootPath);
+        if (!proj) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.root_bound",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "project", id: proj.projectId },
+          payload: { key: proj.key, rootPath: proj.rootPath },
+          refs: [{ kind: "project", id: proj.projectId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.bind_root",
+          targetKind: "project",
+          targetId: proj.projectId,
+          decision: "allow",
+          reason: "owner_action",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return proj;
+      });
+      if (!updated) return errResult("PROJECT_NOT_FOUND", `Project not found: ${projectKey}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("PROJECT_BIND_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  saveProjectGoal(
+    projectKey: string,
+    title: string,
+    content: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<DocRecordView> {
+    if (!content || content.trim().length === 0) {
+      return errResult("EMPTY_GOAL_CONTENT", "Goal document content cannot be empty");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:projects",
+      override: options?.attribution,
+    });
+    try {
+      const doc = this.storage.runControlTx(() => {
+        const saved = this.storage.saveProjectGoal(projectKey, title, content, attr.actorId);
+        if (!saved) return null;
+        const traceId = nextId("trace");
+        this.storage.appendEvent({
+          type: "project.goal_updated",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "doc", id: saved.docId },
+          payload: { projectKey, version: saved.version, sha256: saved.sha256, path: saved.path },
+          refs: [
+            { kind: "doc", id: saved.docId },
+            ...(saved.projectId ? [{ kind: "project", id: saved.projectId }] : []),
+          ],
+          traceId,
+        });
+        return saved;
+      });
+      if (!doc) return errResult("PROJECT_NOT_FOUND", `Project not found: ${projectKey}`);
+      return okResult(doc, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("GOAL_SAVE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  readDocContent(
+    docId: string,
+    compareToDocId?: string | null,
+  ): DomainResult<{
+    readonly doc: DocRecordView;
+    readonly content: string;
+    readonly diff?: readonly DiffLine[];
+  }> {
+    try {
+      const res = this.storage.readDocContent(docId);
+      if (!res) return errResult("DOC_NOT_FOUND", `Document not found: ${docId}`);
+      if (compareToDocId) {
+        const prev = this.storage.readDocContent(compareToDocId);
+        if (prev) {
+          return okResult({
+            ...res,
+            diff: computeLineDiff(prev.content, res.content),
+          });
+        }
+      }
+      return okResult(res);
+    } catch (err) {
+      return errResult("DOC_READ_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  updateStreamWeight(
+    projectKey: string,
+    streamId: string,
+    weight: number,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly projectKey: string; readonly streamId: string; readonly weight: number }> {
+    if (!Number.isFinite(weight) || weight < 0 || weight > 1000) {
+      return errResult("INVALID_WEIGHT", "Display weight must be between 0 and 1000");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:projects",
+      override: options?.attribution,
+    });
+    try {
+      const ok = this.storage.runControlTx(() => {
+        const updated = this.storage.updateStreamWeight(projectKey, streamId, weight, attr.actorId);
+        if (!updated) return false;
+        this.storage.appendEvent({
+          type: "stream.weight_updated",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "stream", id: streamId },
+          payload: { projectKey, streamId, progressWeight: weight, displayOnly: true },
+          refs: [{ kind: "stream", id: streamId }],
+          traceId: nextId("trace"),
+        });
+        return true;
+      });
+      if (!ok) return errResult("STREAM_NOT_FOUND", `Stream ${streamId} not found in project ${projectKey}`);
+      return okResult({ projectKey, streamId, weight }, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("STREAM_WEIGHT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  upsertSession(input: UpsertSessionInput): DomainResult<SessionView> {
+    if (!input.host || !input.sessionId) {
+      return errResult("INVALID_SESSION", "host and sessionId are required");
+    }
+    try {
+      // v2.7 C1 — audit ONLY when the human-visible title actually changes.
+      //
+      // `upsertSession` sits on the SessionRuntime heartbeat path (every session create / update /
+      // presence refresh), so an unconditional appendAudit here would bury `sf_audit` under tens of
+      // thousands of no-op rows and make the real governance trail unfindable. A title change is the
+      // user-visible mutation that `superfish_session_status` performs, and that deserves a
+      // four-cell row; heartbeat upserts do not.
+      const previousSession = this.storage.getSessionByHostId(input.host, input.sessionId);
+      const previousTitle = previousSession === null ? null : previousSession.title;
+      const sess = this.storage.upsertSession(input);
+      if (input.title !== undefined && previousTitle !== sess.title) {
+        this.storage.appendAudit({
+          actorKind: "worker",
+          actorId: "session:runtime",
+          action: "session.title_updated",
+          targetKind: "session",
+          targetId: sess.sessionUid,
+          decision: "allow",
+          reason: `标题变更 ${JSON.stringify(previousTitle)} -> ${JSON.stringify(sess.title)}`,
+          traceId: nextId("trace"),
+          onBehalfOf: null,
+          recordedBy: "runtime:session",
+          delegationRef: null,
+        });
+      }
+      return okResult(sess, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("SESSION_UPSERT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getSessionByHostId(host: string, hostSessionId: string): DomainResult<SessionView | null> {
+    try {
+      return okResult(this.storage.getSessionByHostId(host, hostSessionId));
+    } catch (err) {
+      return errResult("SESSION_READ_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getSessionByUid(sessionUid: string): DomainResult<SessionView | null> {
+    const clean = typeof sessionUid === "string" ? sessionUid.trim() : "";
+    if (!clean) {
+      return errResult("INVALID_SESSION_UID", "sessionUid is required");
+    }
+    try {
+      return okResult(this.storage.getSessionByUid(clean));
+    } catch (err) {
+      return errResult("SESSION_READ_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getHostSessionIdByUid(sessionUid: string): string | null {
+    if (!sessionUid || sessionUid.trim().length === 0) return null;
+    try {
+      return this.storage.getHostSessionIdByUid(sessionUid.trim());
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * v2.8 会话身份分级：把宿主（DSH 侧栏）的「已归档 / 空壳」可见性镜像到 `sf_sessions`。
+   * 由 `syncExistingHostSessions` 每轮调用；返回是否命中根会话行。
+   */
+  markSessionHostFlags(
+    hostSessionId: string,
+    flags: { readonly archived?: boolean; readonly blank?: boolean },
+  ): DomainResult<boolean> {
+    const clean = typeof hostSessionId === "string" ? hostSessionId.trim() : "";
+    if (clean.length === 0) {
+      return errResult("INVALID_SESSION", "hostSessionId is required");
+    }
+    try {
+      return okResult(this.storage.markSessionHostFlags(clean, flags));
+    } catch (err) {
+      return errResult("SESSION_HOST_FLAGS_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listSessions(filter?: {
+    readonly projectId?: string | null;
+    readonly unassignedOnly?: boolean;
+  }): DomainResult<readonly SessionView[]> {
+    try {
+      return okResult(this.storage.listSessions(filter));
+    } catch (err) {
+      return errResult("SESSION_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listSessionsByBot(botId: string): DomainResult<readonly SessionView[]> {
+    const cleanBotId = typeof botId === "string" ? botId.trim() : "";
+    if (cleanBotId.length === 0) {
+      return errResult("INVALID_BOT_ID", "BOT 标识不能为空");
+    }
+    try {
+      return okResult(this.storage.listSessionsByBot(cleanBotId));
+    } catch (err) {
+      return errResult("BOT_SESSIONS_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  claimSessionToProject(
+    sessionUid: string,
+    projectId: string,
+    streamId: string | null,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<SessionView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:sessions",
+      override: options?.attribution,
+    });
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const sess = this.storage.claimSessionToProject(sessionUid, projectId, streamId);
+        if (!sess) return null;
+        this.storage.appendEvent({
+          type: "session.claimed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "session", id: sessionUid },
+          payload: { projectId, streamId },
+          refs: [
+            { kind: "session", id: sessionUid },
+            { kind: "project", id: projectId },
+          ],
+          traceId: nextId("trace"),
+        });
+        return sess;
+      });
+      if (!updated) return errResult("CLAIM_FAILED", "Session or project not found");
+      return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("PROJECT_ARCHIVED:")) {
+        return errResult("PROJECT_ARCHIVED", msg.slice("PROJECT_ARCHIVED:".length).trim());
+      }
+      if (msg.startsWith("INVALID_STREAM:")) {
+        return errResult("INVALID_STREAM", msg.slice("INVALID_STREAM:".length).trim());
+      }
+      return errResult("CLAIM_FAILED", msg);
+    }
+  }
+
+  /** Panel / Owner Gate ONLY (NOT exposed on `EngineForTools`). Detaches a session from its project back to unassigned pool. */
+  unclaimSessionFromProject(
+    sessionUid: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<SessionView> {
+    if (!sessionUid || sessionUid.trim().length === 0) {
+      return errResult("INVALID_SESSION_UID", "会话标识不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:sessions",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const prev = this.storage.getSessionByUid(sessionUid.trim());
+        if (!prev) return null;
+        const sess = this.storage.unclaimSessionFromProject(sessionUid.trim());
+        if (!sess) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "session.unclaimed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "session", id: sess.sessionUid },
+          payload: {
+            previousProjectId: prev.projectId,
+            previousProjectKey: prev.projectKey,
+            previousStreamId: prev.streamId,
+          },
+          refs: [
+            { kind: "session", id: sess.sessionUid },
+            ...(prev.projectId ? [{ kind: "project", id: prev.projectId }] : []),
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "session.unclaimed",
+          targetKind: "session",
+          targetId: sess.sessionUid,
+          decision: "allow",
+          reason: prev.projectKey ? `unclaimed_from:${prev.projectKey}` : "owner_unclaimed_session",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return sess;
+      });
+      if (!updated) return errResult("SESSION_NOT_FOUND", `未找到会话：${sessionUid}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("UNCLAIM_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  switchSessionBot(
+    sessionUid: string,
+    botId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<SessionView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:sessions",
+      override: options?.attribution,
+    });
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const sess = this.storage.switchSessionBot(sessionUid, botId);
+        if (!sess) return null;
+        this.storage.appendEvent({
+          type: "session.bot_switched",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "session", id: sessionUid },
+          payload: { botId, botName: sess.botName },
+          refs: [
+            { kind: "session", id: sessionUid },
+            { kind: "bot", id: botId },
+          ],
+          traceId: nextId("trace"),
+        });
+        return sess;
+      });
+      if (!updated) return errResult("BOT_SWITCH_FAILED", "Session or active BOT not found");
+      return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("BOT_SWITCH_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  syncTimelineTree(params: {
+    readonly dshSessionId: string;
+    readonly dshTreeId: string;
+    readonly treeTitle: string;
+    readonly treeCreatedAt?: string | null;
+    readonly treeUpdatedAt?: string | null;
+    readonly tasks: readonly TimelineTaskInput[];
+  }): DomainResult<TimelineLinkView> {
+    try {
+      const measured = measureAll(params.tasks).get(null)!;
+      const link = this.storage.upsertTimelineLink({
+        dshSessionId: params.dshSessionId,
+        dshTreeId: params.dshTreeId,
+        treeTitle: params.treeTitle,
+        treeCreatedAt: params.treeCreatedAt,
+        treeUpdatedAt: params.treeUpdatedAt,
+        metrics: measured,
+      });
+      return okResult(link, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("TIMELINE_SYNC_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  upsertPresence(params: {
+    readonly sessionUid: string;
+    readonly writeScopes?: readonly string[];
+    readonly activeFiles?: readonly string[];
+    readonly status?: "active" | "idle" | "ended";
+  }): DomainResult<PresenceView> {
+    try {
+      const updated = this.storage.upsertPresence(params);
+      if (!updated) return errResult("SESSION_NOT_FOUND", `Session not found: ${params.sessionUid}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("PRESENCE_UPSERT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  checkSessionWriteScope(
+    hostSessionId: string,
+    targetPaths: readonly string[],
+  ): WriteScopeCheckResult {
+    try {
+      const sess = this.storage.getSessionByHostId("dsh", hostSessionId);
+      if (!sess) return { allowed: true };
+      const pres = this.storage.getPresenceBySession(sess.sessionUid);
+      if (!pres || pres.writeScopes.length === 0) return { allowed: true };
+      return evaluateWriteScope(pres.writeScopes, targetPaths);
+    } catch (err) {
+      return {
+        allowed: false,
+        reason: `写域校验异常，按 fail-closed 原则拒绝：${err instanceof Error ? err.message : String(err)}`,
+      };
+    }
+  }
+
+  recordDiskEvidence(params: {
+    readonly hostSessionId: string;
+    readonly toolName: string;
+    readonly paths: readonly string[];
+    readonly isError: boolean;
+  }): DomainResult<PresenceView | null> {
+    if (params.isError || params.paths.length === 0) return okResult(null);
+    try {
+      const sess = this.storage.getSessionByHostId("dsh", params.hostSessionId);
+      if (!sess) return okResult(null);
+      const prev = this.storage.getPresenceBySession(sess.sessionUid);
+      const dedup = new Set<string>();
+      for (const p of prev?.activeFiles ?? []) {
+        if (p) dedup.add(p);
+      }
+      for (const p of params.paths) {
+        if (!p) continue;
+        dedup.delete(p);
+        dedup.add(p);
+      }
+      const uniqueFiles = [...dedup];
+      const mergedFiles =
+        uniqueFiles.length > MAX_ACTIVE_FILES
+          ? uniqueFiles.slice(uniqueFiles.length - MAX_ACTIVE_FILES)
+          : uniqueFiles;
+      const updated = this.storage.upsertPresence({
+        sessionUid: sess.sessionUid,
+        activeFiles: mergedFiles,
+        status: "active",
+      });
+      return okResult(updated);
+    } catch (err) {
+      return errResult("DISK_EVIDENCE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listPresence(projectId?: string | null): DomainResult<{
+    readonly entries: readonly PresenceView[];
+    readonly overlaps: readonly ScopeOverlapWarning[];
+  }> {
+    try {
+      const entries = this.storage.listPresence(projectId);
+      return okResult({
+        entries,
+        overlaps: detectScopeOverlaps(entries),
+      });
+    } catch (err) {
+      return errResult("PRESENCE_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  createRoom(
+    projectId: string | null,
+    name: string,
+    topic: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<RoomView> {
+    if (!name || name.trim().length === 0) {
+      return errResult("INVALID_ROOM_NAME", "Room name is required");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:rooms",
+      override: options?.attribution,
+    });
+    try {
+      const room = this.storage.runControlTx(() => {
+        const rm = this.storage.createRoom(projectId, name, topic, attr.actorId);
+        this.storage.appendEvent({
+          type: "room.created",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "room", id: rm.roomId },
+          payload: { name: rm.name, topic: rm.topic, projectId },
+          refs: [
+            { kind: "room", id: rm.roomId },
+            ...(projectId ? [{ kind: "project", id: projectId }] : []),
+          ],
+          traceId: nextId("trace"),
+        });
+        return rm;
+      });
+      return okResult(room, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("ROOM_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listRooms(projectId?: string | null): DomainResult<readonly RoomView[]> {
+    try {
+      return okResult(this.storage.listRooms(projectId));
+    } catch (err) {
+      return errResult("ROOM_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getRoomById(roomId: string): DomainResult<RoomView | null> {
+    if (!roomId || roomId.trim().length === 0) {
+      return errResult("INVALID_ROOM_ID", "Room ID is required");
+    }
+    try {
+      return okResult(this.storage.getRoomById(roomId.trim()));
+    } catch (err) {
+      return errResult("ROOM_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  postRoomMessage(input: PostRoomMessageInput): DomainResult<RoomMessageView> {
+    if (!input.body || input.body.trim().length === 0) {
+      return errResult("EMPTY_MESSAGE", "Message body cannot be empty");
+    }
+    try {
+      const msg = this.storage.postRoomMessage(input);
+      if (!msg) return errResult("ROOM_NOT_FOUND", `Room not found: ${input.roomId}`);
+      const effects: Effect[] = [{ kind: "refresh_panel", scope: "projects" }];
+      if (
+        input.dispatch !== false
+        && msg.deliveryStatus !== "skipped"
+        && !msg.mentions.includes("none")
+      ) {
+        const room = this.storage.getRoomById(msg.roomId);
+        if (room && room.projectId !== null) {
+          effects.push({
+            kind: "dispatch_steering_message",
+            roomId: msg.roomId,
+            messageId: msg.messageId,
+            projectId: room.projectId,
+          });
+        }
+      }
+      return okResult(msg, effects);
+    } catch (err) {
+      return errResult("ROOM_POST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listRoomMessages(
+    roomId: string,
+    limit?: number,
+    options?: { readonly threadId?: string | null },
+  ): DomainResult<readonly RoomMessageView[]> {
+    try {
+      return okResult(this.storage.listRoomMessages(roomId, limit, options));
+    } catch (err) {
+      return errResult("ROOM_MESSAGES_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getRoomSteeringHopStats(
+    roomId: string,
+    threadId?: string | null,
+    beforeMessageId?: string | null,
+  ): DomainResult<RoomSteeringHopStats> {
+    if (!roomId || roomId.trim().length === 0) {
+      return errResult("INVALID_ROOM_ID", "Room ID is required");
+    }
+    try {
+      return okResult(
+        this.storage.getRoomSteeringHopStats(roomId.trim(), threadId ?? null, beforeMessageId ?? null),
+      );
+    } catch (err) {
+      return errResult("ROOM_HOP_STATS_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getRoomMessage(messageId: string): DomainResult<RoomMessageView | null> {
+    if (!messageId || messageId.trim().length === 0) {
+      return errResult("INVALID_MESSAGE_ID", "Message ID is required");
+    }
+    try {
+      return okResult(this.storage.getRoomMessage(messageId.trim()));
+    } catch (err) {
+      return errResult("ROOM_MESSAGE_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  updateRoomMessageDelivery(
+    messageId: string,
+    deliveryStatus: RoomMessageDeliveryStatus,
+    deliveryDetail: Record<string, unknown>,
+  ): DomainResult<RoomMessageView> {
+    if (!messageId || messageId.trim().length === 0) {
+      return errResult("INVALID_MESSAGE_ID", "Message ID is required");
+    }
+    try {
+      const updated = this.storage.updateRoomMessageDelivery(messageId.trim(), deliveryStatus, deliveryDetail);
+      if (!updated) return errResult("MESSAGE_NOT_FOUND", `Room message not found: ${messageId}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("ROOM_DELIVERY_UPDATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // ── M1 Governance: Project Role Memberships & Human-Gated Goal Proposals ──
+
+  listProjectMemberships(
+    projectKeyOrId: string,
+    options?: { readonly includeInactive?: boolean },
+  ): DomainResult<readonly ProjectMembershipView[]> {
+    if (!projectKeyOrId || projectKeyOrId.trim().length === 0) {
+      return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    }
+    try {
+      return okResult(this.storage.listProjectMemberships(projectKeyOrId.trim(), options));
+    } catch (err) {
+      return errResult("MEMBERSHIP_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  findMembershipsBySessionUid(sessionUid: string): DomainResult<readonly ProjectMembershipView[]> {
+    if (!sessionUid || sessionUid.trim().length === 0) {
+      return okResult([]);
+    }
+    try {
+      return okResult(this.storage.findMembershipsBySessionUid(sessionUid.trim()));
+    } catch (err) {
+      return errResult("MEMBERSHIP_LOOKUP_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  assignProjectRole(
+    params: AssignProjectRoleInput & CallAttributionOptions,
+  ): DomainResult<ProjectMembershipView> {
+    if (!params.projectKey || params.projectKey.trim().length === 0) {
+      return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    }
+    if (!params.botId || params.botId.trim().length === 0) {
+      return errResult("INVALID_BOT_ID", "BOT 标识不能为空");
+    }
+    const validRoles: readonly ProjectMemberRole[] = ["pm", "leader", "worker"];
+    if (!validRoles.includes(params.role)) {
+      return errResult("INVALID_ROLE", `不支持的项目岗位角色：${String(params.role)}`);
+    }
+    if (params.role === "leader" && (!params.streamId || params.streamId.trim().length === 0)) {
+      return errResult("STREAM_REQUIRED", "指派工作线负责人（leader）必须指定 streamId");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId: params.assignedBy || "owner",
+      recordedBy: params.actorKind === "bot" ? "tool:assign_project_role" : "panel:projects",
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const assigned = this.storage.runControlTx(() => {
+        const member = this.storage.assignProjectRole({
+          projectKey: params.projectKey.trim(),
+          botId: params.botId.trim(),
+          role: params.role,
+          streamId: params.streamId ?? null,
+          sessionUid: params.sessionUid,
+          presetId: params.presetId,
+          title: params.title,
+          assignedBy: attr.actorId,
+        });
+        if (!member) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.role_assigned",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "project_membership", id: member.membershipId },
+          payload: {
+            projectId: member.projectId,
+            streamId: member.streamId,
+            botId: member.botId,
+            role: member.role,
+            presetId: member.presetId,
+            sessionUid: member.sessionUid,
+          },
+          refs: [
+            { kind: "project", id: member.projectId },
+            { kind: "bot", id: member.botId },
+            ...(member.streamId ? [{ kind: "stream", id: member.streamId }] : []),
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.role.assign",
+          targetKind: "project_membership",
+          targetId: member.membershipId,
+          decision: "allow",
+          reason: `role=${member.role},bot=${member.botId}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return member;
+      });
+      if (!assigned) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+      return okResult(assigned, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("BOT_NOT_FOUND:")) return errResult("BOT_NOT_FOUND", msg.slice("BOT_NOT_FOUND:".length).trim());
+      if (msg.startsWith("STREAM_NOT_FOUND:")) return errResult("STREAM_NOT_FOUND", msg.slice("STREAM_NOT_FOUND:".length).trim());
+      if (msg.startsWith("STREAM_REQUIRED:")) return errResult("STREAM_REQUIRED", msg.slice("STREAM_REQUIRED:".length).trim());
+      if (msg.startsWith("SESSION_NOT_FOUND:")) return errResult("SESSION_NOT_FOUND", msg.slice("SESSION_NOT_FOUND:".length).trim());
+      return errResult("ROLE_ASSIGN_FAILED", msg);
+    }
+  }
+
+  bindMembershipSession(
+    membershipId: string,
+    sessionUid: string | null,
+    actorId: string = "system",
+    options?: CallAttributionOptions,
+  ): DomainResult<ProjectMembershipView> {
+    if (!membershipId || membershipId.trim().length === 0) {
+      return errResult("INVALID_MEMBERSHIP_ID", "岗位标识不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "plugin",
+      actorId,
+      recordedBy: "runtime:membership_session_bind",
+      override: options?.attribution,
+    });
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const member = this.storage.bindMembershipSession(membershipId.trim(), sessionUid);
+        if (!member) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.membership_session_bound",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "project_membership", id: member.membershipId },
+          payload: {
+            projectId: member.projectId,
+            role: member.role,
+            sessionUid: member.sessionUid,
+          },
+          refs: [
+            { kind: "project", id: member.projectId },
+            ...(member.sessionUid ? [{ kind: "session", id: member.sessionUid }] : []),
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.membership.bind_session",
+          targetKind: "project_membership",
+          targetId: member.membershipId,
+          decision: "allow",
+          reason: member.sessionUid ? `bound:${member.sessionUid}` : "unbound_session",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return member;
+      });
+      if (!updated) return errResult("MEMBERSHIP_NOT_FOUND", `未找到岗位记录：${membershipId}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("MEMBERSHIP_BIND_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  removeProjectMembership(
+    projectKeyOrId: string,
+    membershipId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly removed: boolean }> {
+    if (!projectKeyOrId || projectKeyOrId.trim().length === 0) {
+      return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    }
+    if (!membershipId || membershipId.trim().length === 0) {
+      return errResult("INVALID_MEMBERSHIP_ID", "岗位标识不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:projects",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const removed = this.storage.runControlTx(() => {
+        const existing = this.storage.getProjectMembership(membershipId.trim());
+        const ok = this.storage.removeProjectMembership(projectKeyOrId.trim(), membershipId.trim());
+        if (!ok) return false;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.membership_removed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "project_membership", id: membershipId.trim() },
+          payload: {
+            projectKey: projectKeyOrId.trim(),
+            role: existing?.role ?? null,
+            botId: existing?.botId ?? null,
+          },
+          refs: [
+            { kind: "project_membership", id: membershipId.trim() },
+            ...(existing ? [{ kind: "project", id: existing.projectId }] : []),
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.membership.remove",
+          targetKind: "project_membership",
+          targetId: membershipId.trim(),
+          decision: "allow",
+          reason: "membership_deactivated",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return true;
+      });
+      if (!removed) return errResult("MEMBERSHIP_NOT_FOUND", `未找到岗位记录：${membershipId}`);
+      return okResult({ removed: true }, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("MEMBERSHIP_REMOVE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listGoalProposals(
+    projectKeyOrId: string,
+    status?: GoalProposalStatus,
+  ): DomainResult<readonly GoalProposalView[]> {
+    if (!projectKeyOrId || projectKeyOrId.trim().length === 0) {
+      return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    }
+    try {
+      return okResult(this.storage.listGoalProposals(projectKeyOrId.trim(), status));
+    } catch (err) {
+      return errResult("GOAL_PROPOSAL_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getGoalProposal(proposalId: string): DomainResult<GoalProposalView> {
+    if (!proposalId || proposalId.trim().length === 0) {
+      return errResult("INVALID_PROPOSAL_ID", "草案标识不能为空");
+    }
+    try {
+      const prop = this.storage.getGoalProposal(proposalId.trim());
+      if (!prop) return errResult("PROPOSAL_NOT_FOUND", `未找到目标变更草案：${proposalId}`);
+      return okResult(prop);
+    } catch (err) {
+      return errResult("GOAL_PROPOSAL_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  proposeGoalChange(
+    params: CreateGoalProposalInput & CallAttributionOptions,
+  ): DomainResult<GoalProposalView> {
+    if (!params.projectKey || params.projectKey.trim().length === 0) {
+      return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    }
+    if (!params.proposedContent || params.proposedContent.trim().length === 0) {
+      return errResult("EMPTY_GOAL_CONTENT", "提议的新目标正文不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? (params.proposedByKind === "human" ? "human" : "bot"),
+      actorId: params.proposedById || "system",
+      recordedBy: params.proposedByKind === "human" ? "panel:projects" : "tool:propose_goal_change",
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const created = this.storage.runControlTx(() => {
+        const prop = this.storage.createGoalProposal({
+          projectKey: params.projectKey.trim(),
+          title: params.title,
+          proposedContent: params.proposedContent,
+          rationale: params.rationale,
+          sourceMessageId: params.sourceMessageId,
+          proposedByKind: params.proposedByKind ?? (attr.actorKind === "human" ? "human" : "bot"),
+          proposedById: attr.actorId,
+        });
+        if (!prop) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.goal_proposed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "goal_proposal", id: prop.proposalId },
+          payload: {
+            projectId: prop.projectId,
+            baseVersion: prop.baseVersion,
+            title: prop.title,
+            rationale: prop.rationale,
+          },
+          refs: [
+            { kind: "project", id: prop.projectId },
+            { kind: "goal_proposal", id: prop.proposalId },
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.goal.propose",
+          targetKind: "goal_proposal",
+          targetId: prop.proposalId,
+          decision: "allow",
+          reason: `base_v${prop.baseVersion}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return prop;
+      });
+      if (!created) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+      return okResult(created, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return errResult("GOAL_PROPOSE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Human Gate ONLY (ONLY exposed on `EngineForPanel`, NEVER on `EngineForTools`). */
+  approveGoalProposal(params: {
+    readonly proposalId: string;
+    readonly actorId: string;
+    readonly note?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<{ readonly proposal: GoalProposalView; readonly appliedDoc: DocRecordView }> {
+    if (!params.proposalId || params.proposalId.trim().length === 0) {
+      return errResult("INVALID_PROPOSAL_ID", "草案标识不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId: params.actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: "human_gate:project.goal.approve",
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) {
+      return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
+    if (
+      attr.actorKind !== "human"
+      || humanVerified !== true
+      || attr.recordedBy.startsWith("tool:")
+      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
+    ) {
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "project.goal.approve",
+        targetKind: "goal_proposal",
+        targetId: params.proposalId.trim(),
+        decision: "deny",
+        reason: "项目总目标变更属于不可代人门，禁止 AI 或非人类主体直接批准生效",
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return errResult("HUMAN_GATE_REQUIRED", "项目总目标变更属于不可代人门，必须由已验人类所有者在面板显式确认生效");
+    }
+    try {
+      const settled = this.storage.runControlTx(() => {
+        const res = this.storage.settleGoalProposal(params.proposalId.trim(), "approved", attr.actorId, params.note);
+        if (!res || !res.appliedDoc) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.goal_proposal_approved",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "goal_proposal", id: res.proposal.proposalId },
+          payload: {
+            projectId: res.proposal.projectId,
+            appliedDocId: res.appliedDoc.docId,
+            version: res.appliedDoc.version,
+            path: res.appliedDoc.path,
+            sha256: res.appliedDoc.sha256,
+            note: res.proposal.decisionNote,
+          },
+          refs: [
+            { kind: "project", id: res.proposal.projectId },
+            { kind: "goal_proposal", id: res.proposal.proposalId },
+            { kind: "doc", id: res.appliedDoc.docId },
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.goal.approve",
+          targetKind: "goal_proposal",
+          targetId: res.proposal.proposalId,
+          decision: "allow",
+          reason: `owner_approved_goal_v${res.appliedDoc.version}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return { proposal: res.proposal, appliedDoc: res.appliedDoc };
+      });
+      if (!settled) return errResult("PROPOSAL_NOT_FOUND", `未找到目标变更草案：${params.proposalId}`);
+      return okResult(settled, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("PROPOSAL_NOT_PENDING:")) {
+        return errResult("PROPOSAL_NOT_PENDING", msg.slice("PROPOSAL_NOT_PENDING:".length).trim());
+      }
+      return errResult("GOAL_APPROVE_FAILED", msg);
+    }
+  }
+
+  /** Human Gate ONLY (ONLY exposed on `EngineForPanel`, NEVER on `EngineForTools`). */
+  rejectGoalProposal(params: {
+    readonly proposalId: string;
+    readonly actorId: string;
+    readonly note?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<GoalProposalView> {
+    if (!params.proposalId || params.proposalId.trim().length === 0) {
+      return errResult("INVALID_PROPOSAL_ID", "草案标识不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId: params.actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: "human_gate:project.goal.reject",
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) {
+      return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
+    if (
+      attr.actorKind !== "human"
+      || humanVerified !== true
+      || attr.recordedBy.startsWith("tool:")
+      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
+    ) {
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "project.goal.reject",
+        targetKind: "goal_proposal",
+        targetId: params.proposalId.trim(),
+        decision: "deny",
+        reason: "项目总目标变更裁决属于不可代人门，禁止 AI 或非人类主体驳回",
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return errResult("HUMAN_GATE_REQUIRED", "项目总目标变更裁决属于不可代人门，必须由已验人类所有者操作");
+    }
+    try {
+      const settled = this.storage.runControlTx(() => {
+        const res = this.storage.settleGoalProposal(params.proposalId.trim(), "rejected", attr.actorId, params.note);
+        if (!res) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.goal_proposal_rejected",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "goal_proposal", id: res.proposal.proposalId },
+          payload: {
+            projectId: res.proposal.projectId,
+            note: res.proposal.decisionNote,
+          },
+          refs: [
+            { kind: "project", id: res.proposal.projectId },
+            { kind: "goal_proposal", id: res.proposal.proposalId },
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.goal.reject",
+          targetKind: "goal_proposal",
+          targetId: res.proposal.proposalId,
+          decision: "allow",
+          reason: res.proposal.decisionNote || "owner_rejected_goal_proposal",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return res.proposal;
+      });
+      if (!settled) return errResult("PROPOSAL_NOT_FOUND", `未找到目标变更草案：${params.proposalId}`);
+      return okResult(settled, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("PROPOSAL_NOT_PENDING:")) {
+        return errResult("PROPOSAL_NOT_PENDING", msg.slice("PROPOSAL_NOT_PENDING:".length).trim());
+      }
+      return errResult("GOAL_REJECT_FAILED", msg);
+    }
+  }
+
+  // ── M2: BOT x Function Binary Ontology, Single-Writer, Skills & Delegation ─
+
+  listBots(): DomainResult<readonly BotDetailView[]> {
+    try {
+      const key = this.cacheGenerationScope("control");
+      const cached = this.botsCache.get(key);
+      if (cached) return okResult(cached);
+      return okResult(this.botsCache.set(key, this.storage.listBots()));
+    } catch (err) {
+      return errResult("BOT_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getBotDetail(botId: string): DomainResult<BotDetailView> {
+    try {
+      const bot = this.storage.getBotDetail(botId);
+      if (!bot) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+      return okResult(bot);
+    } catch (err) {
+      return errResult("BOT_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  createBot(
+    input: Parameters<StoragePort["createBot"]>[0],
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<BotDetailView> {
+    if (!input.name || input.name.trim().length === 0) {
+      return errResult("INVALID_BOT_NAME", "BOT name is required");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:bots",
+      override: options?.attribution,
+    });
+    try {
+      const created = this.storage.runControlTx(() => {
+        const bot = this.storage.createBot(input, attr.actorId);
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "bot.created",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "bot", id: bot.botId },
+          payload: { name: bot.name, scopeKind: bot.scopeKind, scopeId: bot.scopeId },
+          refs: [{ kind: "bot", id: bot.botId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "bot.create",
+          targetKind: "bot",
+          targetId: bot.botId,
+          decision: "allow",
+          reason: "owner_action",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return bot;
+      });
+      return okResult(created, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("BOT_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  updateBotVersion(
+    botId: string,
+    input: Parameters<StoragePort["updateBotVersion"]>[1],
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<BotDetailView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:bots",
+      override: options?.attribution,
+    });
+    try {
+      const current = this.storage.getBotDetail(botId);
+      if (!current) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+      if (
+        current.avoidFrozen
+        && input.avoidText !== undefined
+        && input.avoidText !== (current.currentVersion?.avoidText ?? "")
+      ) {
+        return errResult(
+          "BOT_AVOID_FROZEN",
+          "该 BOT 的红线（avoid）已不可逆冻结，禁止修改或清空",
+        );
+      }
+      const updated = this.storage.runControlTx(() => {
+        const bot = this.storage.updateBotVersion(botId, input, attr.actorId);
+        if (!bot) return null;
+        this.storage.appendEvent({
+          type: "bot.version_updated",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "bot", id: botId },
+          payload: { version: bot.activeVersion },
+          refs: [{ kind: "bot", id: botId }],
+          traceId: nextId("trace"),
+        });
+        return bot;
+      });
+      if (!updated) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("BOT_UPDATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Human Gate ONLY (NOT exposed on `EngineForTools`). Irreversible! */
+  freezeAvoid(
+    botId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<BotDetailView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: "human_gate:bot.avoid.freeze",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const existing = this.storage.getBotDetail(botId);
+      if (!existing) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+      const avoidText = existing.currentVersion?.avoidText?.trim() ?? "";
+      if (avoidText.length === 0) {
+        return errResult("EMPTY_AVOID_TEXT", "该 BOT 红线（avoid）为空，禁止冻结空白红线");
+      }
+      const policyRes = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "bot.avoid.freeze",
+        scopeKind: "global",
+        scopeId: botId,
+        humanApprovalVerified: options?.humanApprovalVerified ?? (attr.actorKind === "human"),
+        auditAction: "bot.avoid.freeze",
+        auditTargetKind: "bot",
+        auditTargetId: botId,
+        attribution: attr,
+      });
+      if (!policyRes.ok || !policyRes.data.allowed) {
+        return errResult("POLICY_DENIED", policyRes.ok ? policyRes.data.reason : policyRes.message);
+      }
+      const updated = this.storage.runControlTx(() => {
+        const bot = this.storage.freezeBotAvoid(botId, attr.actorId);
+        if (!bot) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "bot.avoid_frozen",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "bot", id: botId },
+          payload: { botId, activeVersion: bot.activeVersion, irreversible: true },
+          refs: [{ kind: "bot", id: botId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "bot.freeze_avoid",
+          targetKind: "bot",
+          targetId: botId,
+          decision: "allow",
+          reason: "irreversible_human_gate",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return bot;
+      });
+      if (!updated) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("BOT_FREEZE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Human Gate ONLY (NOT exposed on `EngineForTools`). */
+  setFlagshipBot(
+    botId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<BotDetailView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:bots",
+      override: options?.attribution,
+    });
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const bot = this.storage.setFlagshipBot(botId);
+        if (!bot) return null;
+        const traceId = nextId("trace");
+        this.storage.appendEvent({
+          type: "bot.flagship_set",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "bot", id: botId },
+          payload: { botId, name: bot.name },
+          refs: [{ kind: "bot", id: botId }],
+          traceId,
+        });
+        return bot;
+      });
+      if (!updated) return errResult("BOT_NOT_FOUND", `Active BOT not found: ${botId}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("BOT_FLAGSHIP_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  acquireBotWriter(botId: string, sessionUid: string, ttlMs?: number): DomainResult<BotWriterView> {
+    try {
+      const res = this.storage.acquireBotWriter(botId, sessionUid, ttlMs);
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(res.writer, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("BOT_WRITER_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Program-Exclusive / Owner Gate (NOT exposed on `EngineForTools`). */
+  transferWriter(
+    botId: string,
+    fromSessionUid: string,
+    toSessionUid: string,
+    reason: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<BotWriterView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:bots",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.runControlTx(() => {
+        const transferred = this.storage.transferBotWriter(botId, fromSessionUid, toSessionUid, reason);
+        if (!transferred.ok) return transferred;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "bot.writer_transferred",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "bot", id: botId },
+          payload: { fromSessionUid, toSessionUid, reason },
+          refs: [{ kind: "bot", id: botId }, { kind: "session", id: toSessionUid }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "bot.writer.transfer",
+          targetKind: "bot",
+          targetId: botId,
+          decision: "allow",
+          reason: reason || "explicit_transfer",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return transferred;
+      });
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(res.writer, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("BOT_WRITER_TRANSFER_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Program-Exclusive / Owner Gate (NOT exposed on `EngineForTools`). */
+  takeoverWriter(
+    botId: string,
+    toSessionUid: string,
+    reason: string,
+    actorId: string,
+    force: boolean = false,
+    options?: CallAttributionOptions,
+  ): DomainResult<BotWriterView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: "human_gate:bot.writer.takeover",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const policyRes = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "bot.writer.takeover",
+        scopeKind: "global",
+        scopeId: botId,
+        humanApprovalVerified: options?.humanApprovalVerified ?? (attr.actorKind === "human"),
+        reason,
+        auditAction: "bot.writer.takeover",
+        auditTargetKind: "bot",
+        auditTargetId: botId,
+        attribution: attr,
+      });
+      if (!policyRes.ok || !policyRes.data.allowed) {
+        return errResult("POLICY_DENIED", policyRes.ok ? policyRes.data.reason : policyRes.message);
+      }
+      const res = this.storage.runControlTx(() => {
+        const taken = this.storage.takeoverBotWriter(botId, toSessionUid, reason, force);
+        if (!taken.ok) return taken;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "bot.writer_taken_over",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "bot", id: botId },
+          payload: { toSessionUid, reason, force },
+          refs: [{ kind: "bot", id: botId }, { kind: "session", id: toSessionUid }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "bot.writer.takeover",
+          targetKind: "bot",
+          targetId: botId,
+          decision: "allow",
+          reason: reason || (force ? "forced_human_takeover" : "expired_takeover"),
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return taken;
+      });
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(res.writer, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("BOT_WRITER_TAKEOVER_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  mountBotFunction(
+    botId: string,
+    functionId: string,
+    note: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly botId: string; readonly functionId: string }> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:bots",
+      override: options?.attribution,
+    });
+    try {
+      const ok = this.storage.runControlTx(() => {
+        const mounted = this.storage.mountBotFunction(botId, functionId, note, attr.actorId);
+        if (!mounted) return false;
+        this.storage.appendEvent({
+          type: "bot.function_mounted",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "bot", id: botId },
+          payload: { botId, functionId, note },
+          refs: [{ kind: "bot", id: botId }, { kind: "function", id: functionId }],
+          traceId: nextId("trace"),
+        });
+        return true;
+      });
+      if (!ok) return errResult("MOUNT_FAILED", "BOT or Function not found");
+      return okResult(
+        { botId, functionId },
+        [
+          { kind: "invalidate_skills", reason: `mounted:${botId}:${functionId}` },
+          { kind: "refresh_panel", scope: "bots" },
+        ],
+      );
+    } catch (err) {
+      return errResult("MOUNT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  unmountBotFunction(
+    botId: string,
+    functionId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly botId: string; readonly functionId: string; readonly signalId: string | null }> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:bots",
+      override: options?.attribution,
+    });
+    try {
+      const ok = this.storage.runControlTx(() => {
+        const unmounted = this.storage.unmountBotFunction(botId, functionId, attr.actorId);
+        if (!unmounted) return false;
+        this.storage.appendEvent({
+          type: "bot.function_unmounted",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "bot", id: botId },
+          payload: { botId, functionId },
+          refs: [{ kind: "bot", id: botId }, { kind: "function", id: functionId }],
+          traceId: nextId("trace"),
+        });
+        return true;
+      });
+      if (!ok) return errResult("UNMOUNT_FAILED", "Active mount not found");
+      return okResult(
+        { botId, functionId, signalId: null },
+        [
+          { kind: "invalidate_skills", reason: `unmounted:${botId}:${functionId}` },
+          { kind: "refresh_panel", scope: "bots" },
+        ],
+      );
+    } catch (err) {
+      return errResult("UNMOUNT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listFunctions(filter?: { readonly status?: FunctionStatus }): DomainResult<readonly FunctionBriefView[]> {
+    try {
+      const cacheKey = engineCacheKey(this.cacheGenerationScope("control"), filter?.status ?? "");
+      const cached = this.functionsCache.get(cacheKey);
+      if (cached) return okResult(cached);
+      return okResult(this.functionsCache.set(cacheKey, this.storage.listFunctions(filter)));
+    } catch (err) {
+      return errResult("FUNCTION_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getFunctionDetail(functionIdOrSlug: string): DomainResult<FunctionDetailView> {
+    try {
+      const fn = this.storage.getFunctionDetail(functionIdOrSlug);
+      if (!fn) return errResult("FUNCTION_NOT_FOUND", `Function not found: ${functionIdOrSlug}`);
+      return okResult(fn);
+    } catch (err) {
+      return errResult("FUNCTION_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listPublishedFunctionsForSkills(): DomainResult<readonly FunctionDetailView[]> {
+    try {
+      return okResult(this.storage.listPublishedFunctionsDetailed());
+    } catch (err) {
+      return errResult("FUNCTION_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  createFunction(
+    input: {
+      readonly slug: string;
+      readonly name: string;
+      readonly summary: string;
+      readonly level?: FunctionLevel;
+      readonly covers?: readonly string[];
+      readonly doesNotCover?: readonly string[];
+      readonly body?: string;
+      readonly steps?: readonly FunctionStepDraft[];
+      readonly status?: FunctionStatus;
+      readonly ownerBotId?: string | null;
+    },
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<FunctionDetailView> {
+    if (!input.name || input.name.trim().length === 0) {
+      return errResult("INVALID_FUNCTION_NAME", "Function name is required");
+    }
+    if (!input.summary || input.summary.trim().length === 0) {
+      return errResult("INVALID_FUNCTION_SUMMARY", "Function summary is required");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:functions",
+      delegationRef: input.status === "published" ? "human_gate:function.publish" : null,
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const humanVerified = options?.humanApprovalVerified ?? (attr.actorKind === "human");
+      if (input.status === "published") {
+        const pubCheck = this.evaluatePolicy({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          capability: "function.publish",
+          scopeKind: "global",
+          scopeId: input.slug,
+          humanApprovalVerified: humanVerified,
+          auditAction: "function.publish",
+          auditTargetKind: "function",
+          auditTargetId: input.slug,
+          attribution: attr,
+        });
+        if (!pubCheck.ok || !pubCheck.data.allowed) {
+          return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
+        }
+      }
+      if (input.level !== undefined || (input.steps && input.steps.some((s) => s.acceptance.trim().length > 0))) {
+        const critCheck = this.evaluatePolicy({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          capability: "function.criteria.approve",
+          scopeKind: "global",
+          scopeId: input.slug,
+          humanApprovalVerified: humanVerified,
+          auditAction: "function.criteria.approve",
+          auditTargetKind: "function",
+          auditTargetId: input.slug,
+          attribution: attr,
+        });
+        if (!critCheck.ok || !critCheck.data.allowed) {
+          return errResult("POLICY_DENIED", critCheck.ok ? critCheck.data.reason : critCheck.message);
+        }
+      }
+
+      const created = this.storage.runControlTx(() => {
+        const fn = this.storage.createFunction(input, attr.actorId);
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "function.created",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "function", id: fn.functionId },
+          payload: { slug: fn.slug, name: fn.name, level: fn.level, status: fn.status },
+          refs: [{ kind: "function", id: fn.functionId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: fn.status === "published" ? "function.create_and_publish" : "function.create",
+          targetKind: "function",
+          targetId: fn.functionId,
+          decision: "allow",
+          reason: `slug=${fn.slug},level=${fn.level},status=${fn.status}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return fn;
+      });
+      return okResult(created, [
+        ...(created.status === "published"
+          ? [{ kind: "invalidate_skills" as const, reason: `created:${created.slug}` }]
+          : []),
+        { kind: "refresh_panel", scope: "bots" },
+      ]);
+    } catch (err) {
+      return errResult(errorCodeOf(err) ?? "FUNCTION_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  importFunctionPackage(
+    rawText: string,
+    actorId: string,
+    publishImmediately: boolean = false,
+    options?: CallAttributionOptions,
+  ): DomainResult<FunctionDetailView> {
+    const parsed = parseFunctionPackage(rawText);
+    if (!parsed.ok) return errResult("INVALID_FUNCTION_PACKAGE", parsed.message);
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:functions_import",
+      delegationRef: publishImmediately ? "human_gate:function.publish" : null,
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const humanVerified = options?.humanApprovalVerified ?? (attr.actorKind === "human");
+      if (publishImmediately) {
+        const pubCheck = this.evaluatePolicy({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          capability: "function.publish",
+          scopeKind: "global",
+          scopeId: parsed.pkg.slug,
+          humanApprovalVerified: humanVerified,
+          auditAction: "function.publish",
+          auditTargetKind: "function",
+          auditTargetId: parsed.pkg.slug,
+          attribution: attr,
+        });
+        if (!pubCheck.ok || !pubCheck.data.allowed) {
+          return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
+        }
+      }
+      if (parsed.pkg.steps.length > 0 || parsed.pkg.level) {
+        const critCheck = this.evaluatePolicy({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          capability: "function.criteria.approve",
+          scopeKind: "global",
+          scopeId: parsed.pkg.slug,
+          humanApprovalVerified: humanVerified,
+          auditAction: "function.criteria.approve",
+          auditTargetKind: "function",
+          auditTargetId: parsed.pkg.slug,
+          attribution: attr,
+        });
+        if (!critCheck.ok || !critCheck.data.allowed) {
+          return errResult("POLICY_DENIED", critCheck.ok ? critCheck.data.reason : critCheck.message);
+        }
+      }
+
+      const fn = this.storage.runControlTx(() => {
+        const imported = this.storage.importFunctionPackage(parsed.pkg, attr.actorId, publishImmediately);
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "function.imported",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "function", id: imported.functionId },
+          payload: { slug: imported.slug, revision: imported.revision, status: imported.status, stepCount: imported.steps.length },
+          refs: [{ kind: "function", id: imported.functionId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: publishImmediately ? "function.import_and_publish" : "function.import",
+          targetKind: "function",
+          targetId: imported.functionId,
+          decision: "allow",
+          reason: `slug=${imported.slug},rev=${imported.revision},status=${imported.status}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return imported;
+      });
+      return okResult(fn, [
+        { kind: "invalidate_skills", reason: `imported:${fn.slug}` },
+        { kind: "refresh_panel", scope: "bots" },
+      ]);
+    } catch (err) {
+      return errResult(errorCodeOf(err) ?? "FUNCTION_IMPORT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  exportFunctionPackage(functionIdOrSlug: string): DomainResult<{
+    readonly markdown: string;
+    readonly json: FunctionPackage;
+  }> {
+    try {
+      const fn = this.storage.getFunctionDetail(functionIdOrSlug);
+      if (!fn) return errResult("FUNCTION_NOT_FOUND", `Function not found: ${functionIdOrSlug}`);
+      return okResult(serializeFunctionPackage(fn));
+    } catch (err) {
+      return errResult("FUNCTION_EXPORT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  setFunctionStatus(
+    functionId: string,
+    status: FunctionStatus,
+    actorId: string,
+    reason?: string,
+    options?: SetFunctionStatusOptions,
+  ): DomainResult<FunctionDetailView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:functions",
+      delegationRef: status === "published" ? "human_gate:function.publish" : null,
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const beforeDetail = this.storage.getFunctionDetail(functionId);
+      // R2 — a blocked Function may not be downgraded to draft/review to dodge the unfreeze gate,
+      // and deprecated/retired Functions may not be re-activated on their old revision. Only a
+      // higher repair revision published through the four gates (or rollbackFunctionRevision) works.
+      if (beforeDetail && beforeDetail.status === "blocked" && (status === "draft" || status === "review")) {
+        return errResult(
+          "BLOCKED_FROZEN_UNTIL_UNBLOCK",
+          `职能「${beforeDetail.name}」当前处于熔断状态（blocked），不得降级为 ${status} 绕过解冻；必须由人类所有者绑定并发布更高修复修订（补齐 prediction、active 案例与实测样本后走统一解冻发布）`,
+        );
+      }
+      if (beforeDetail && (beforeDetail.status === "deprecated" || beforeDetail.status === "retired") && status === "published") {
+        return errResult(
+          "FUNCTION_REACTIVATION_REQUIRES_NEW_REVISION",
+          `职能「${beforeDetail.name}」当前为 ${beforeDetail.status}，不可直接把旧修订重新启用；请使用 rollbackFunctionRevision 回到曾发布版本，或新建并发布新的修订`,
+        );
+      }
+      if (status === "published") {
+        const pubCheck = this.evaluatePolicy({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          capability: "function.publish",
+          scopeKind: "global",
+          scopeId: functionId,
+          humanApprovalVerified: options?.humanApprovalVerified ?? (attr.actorKind === "human"),
+          reason,
+          auditAction: "function.publish",
+          auditTargetKind: "function",
+          auditTargetId: functionId,
+          attribution: attr,
+        });
+        if (!pubCheck.ok || !pubCheck.data.allowed) {
+          return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
+        }
+      }
+
+      // ── v2.7 C2 (#4) Human Gate #4: degradation-guard unfreeze ─────────────
+      // `recordFunctionOutcome` trips the circuit breaker after 3 consecutive failures and writes
+      // `status = 'blocked'`. Before v2.7 any write path could flip that straight back with zero
+      // evidence, so "被熔断" was purely cosmetic. Lifting the breaker now requires (a) a verified
+      // human owner and (b) a revision strictly newer than the live one — i.e. real repair evidence
+      // instead of a single click. Identity comes from `actorKind`, never from a `"human:"` prefix.
+      let unblockRevisionId: string | null = null;
+      // blocked -> deprecated/retired is allowed (not a return to service); skip the unfreeze path.
+      // blocked -> published goes through the human+higher-revision unblock branch; draft/review were
+      // already rejected above with BLOCKED_FROZEN_UNTIL_UNBLOCK.
+      const before = beforeDetail;
+      if (status !== "blocked" && status !== "deprecated" && status !== "retired") {
+        if (before && before.status === "blocked") {
+          if (attr.actorKind !== "human") {
+            this.storage.appendAudit({
+              actorKind: attr.actorKind,
+              actorId: attr.actorId,
+              action: "function.unblock",
+              targetKind: "function",
+              targetId: functionId,
+              decision: "deny",
+              reason: `HUMAN_GATE_REQUIRED: 退化护栏解冻仅限人类所有者（actorKind=${attr.actorKind}）`,
+              traceId: nextId("trace"),
+              onBehalfOf: attr.onBehalfOf,
+              recordedBy: attr.recordedBy,
+              delegationRef: attr.delegationRef,
+            });
+            return errResult(
+              "HUMAN_GATE_REQUIRED",
+              `职能「${before.name}」当前处于熔断状态（blocked），解冻必须由人类所有者签字确认；非人类主体（actorKind=${attr.actorKind}）无权解除退化护栏`,
+            );
+          }
+          const liveRevision = before.currentRevisionId
+            ? (before.revisions ?? []).find((r) => r.revisionId === before.currentRevisionId)
+            : undefined;
+          const liveRevisionNo = Number(liveRevision?.revision ?? before.revision ?? 0);
+          const newerRevisions = (before.revisions ?? []).filter(
+            (r) => Number(r.revision) > liveRevisionNo,
+          );
+          const explicitId =
+            typeof options?.unblockRevisionId === "string" ? options.unblockRevisionId.trim() : "";
+          const targetRevision = explicitId
+            ? newerRevisions.find((r) => r.revisionId === explicitId)
+            : [...newerRevisions].sort((a, b) => Number(b.revision) - Number(a.revision))[0];
+          if (!targetRevision) {
+            this.storage.appendAudit({
+              actorKind: attr.actorKind,
+              actorId: attr.actorId,
+              action: "function.unblock",
+              targetKind: "function",
+              targetId: functionId,
+              decision: "deny",
+              reason: `UNBLOCK_REVISION_REQUIRED: 当前 v${liveRevisionNo} 无更高版本修订`,
+              traceId: nextId("trace"),
+              onBehalfOf: attr.onBehalfOf,
+              recordedBy: attr.recordedBy,
+              delegationRef: attr.delegationRef,
+            });
+            return errResult(
+              "UNBLOCK_REVISION_REQUIRED",
+              `职能「${before.name}」当前处于熔断状态（v${liveRevisionNo}），解冻前必须先创建一版高于 v${liveRevisionNo} 的修复修订并在解冻时绑定，不得未修复直接解冻`,
+            );
+          }
+          unblockRevisionId = targetRevision.revisionId;
+        }
+      }
+
+      const updated = this.storage.runControlTx(() => {
+        let fn: FunctionDetailView | null;
+        if (status === "published" && unblockRevisionId) {
+          // v2.9 — unfreezing by binding a higher repair revision truly PUBLISHES that revision
+          // through the unified gate (prediction + four gates); it never just flips a status bit.
+          const published = this.storage.publishFunctionRevision(unblockRevisionId, attr.actorId, null);
+          if (!published.ok) throw codedError(published.code, published.message);
+          fn = published.detail;
+        } else {
+          fn = this.storage.setFunctionStatus(functionId, status, attr.actorId, reason);
+        }
+        if (!fn) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "function.status_changed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "function", id: functionId },
+          payload: {
+            slug: fn.slug,
+            status: fn.status,
+            requestedStatus: status,
+            reason: reason ?? "",
+            ...(unblockRevisionId ? { unblockRevisionId } : {}),
+          },
+          refs: [{ kind: "function", id: functionId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: `function.status.${fn.status}`,
+          targetKind: "function",
+          targetId: functionId,
+          decision: "allow",
+          reason: unblockRevisionId
+            ? `${reason || "owner_status_change"} | unblock_revision=${unblockRevisionId}`
+            : reason || "owner_status_change",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return fn;
+      });
+      if (!updated) return errResult("FUNCTION_NOT_FOUND", `Function not found: ${functionId}`);
+      return okResult(updated, [
+        { kind: "invalidate_skills", reason: `status:${updated.slug}:${updated.status}` },
+        { kind: "refresh_panel", scope: "bots" },
+      ]);
+    } catch (err) {
+      return errResult(errorCodeOf(err) ?? "FUNCTION_STATUS_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getFunctionRevision(revisionId: string): DomainResult<FunctionRevisionView> {
+    if (!revisionId || revisionId.trim().length === 0) {
+      return errResult("INVALID_REVISION_ID", "修订版本 ID 不能为空");
+    }
+    try {
+      const rev = this.storage.getFunctionRevision(revisionId.trim());
+      if (!rev) return errResult("REVISION_NOT_FOUND", `未找到职能修订版本：${revisionId}`);
+      return okResult(rev);
+    } catch (err) {
+      return errResult("REVISION_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Creates a new `draft` revision on an existing function without touching live `current_revision_id`.
+   * Safe for Worker & Panel drafting; cannot publish or mutate live skills.
+   */
+  createFunctionRevisionDraft(
+    functionId: string,
+    input: CreateFunctionRevisionDraftInput,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<FunctionRevisionView> {
+    if (!functionId || functionId.trim().length === 0) {
+      return errResult("INVALID_FUNCTION_ID", "职能 ID 不能为空");
+    }
+    if (!input.body || input.body.trim().length === 0) {
+      return errResult("EMPTY_REVISION_BODY", "职能修订正文不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "worker",
+      actorId: actorId || "system",
+      recordedBy: options?.actorKind === "human" ? "panel:functions" : "worker:function_draft",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const created = this.storage.runControlTx(() => {
+        const rev = this.storage.createFunctionRevisionDraft(functionId.trim(), input, attr.actorId);
+        if (!rev) return null;
+        this.storage.appendEvent({
+          type: "function.revision_drafted",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "function_revision", id: rev.revisionId },
+          payload: {
+            functionId: rev.functionId,
+            revision: rev.revision,
+            proposalKind: input.proposalKind ?? "improve",
+            memEntryId: rev.memEntryId,
+          },
+          refs: [
+            { kind: "function", id: rev.functionId },
+            { kind: "function_revision", id: rev.revisionId },
+          ],
+          traceId: nextId("trace"),
+        });
+        return rev;
+      });
+      if (!created) return errResult("FUNCTION_NOT_FOUND", `未找到职能：${functionId}`);
+      return okResult(created, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("FUNCTION_REVISION_DRAFT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Panel / Human Owner ONLY (NEVER exposed on `EngineForTools` or `EngineForWorker`). */
+  updateFunctionRevisionDraft(
+    revisionId: string,
+    patch: UpdateFunctionRevisionDraftPatch,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<FunctionRevisionView> {
+    if (!revisionId || revisionId.trim().length === 0) {
+      return errResult("INVALID_REVISION_ID", "修订版本 ID 不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId: actorId || "owner",
+      recordedBy: "panel:functions",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const res = this.storage.runControlTx(() => {
+        const updated = this.storage.updateFunctionRevisionDraft(revisionId.trim(), patch, attr.actorId);
+        if (!updated.ok) return updated;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "function.revision_edited",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "function_revision", id: updated.revision.revisionId },
+          payload: {
+            functionId: updated.revision.functionId,
+            revision: updated.revision.revision,
+            status: updated.revision.status,
+          },
+          refs: [
+            { kind: "function", id: updated.revision.functionId },
+            { kind: "function_revision", id: updated.revision.revisionId },
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "function.revision.edit",
+          targetKind: "function_revision",
+          targetId: updated.revision.revisionId,
+          decision: "allow",
+          reason: "human_draft_edit",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return updated;
+      });
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(res.revision, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("FUNCTION_REVISION_EDIT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Submits a `draft` revision for human review (`draft -> proposed`).
+   * Enforces non-empty `predictionJson` inside storage. Safe for Worker & Panel; NEVER publishes.
+   */
+  submitFunctionRevisionProposal(
+    revisionId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<FunctionRevisionView> {
+    if (!revisionId || revisionId.trim().length === 0) {
+      return errResult("INVALID_REVISION_ID", "修订版本 ID 不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "worker",
+      actorId: actorId || "system",
+      recordedBy: options?.actorKind === "human" ? "panel:functions" : "worker:function_propose",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const res = this.storage.runControlTx(() => {
+        const submitted = this.storage.submitFunctionRevisionProposal(revisionId.trim(), attr.actorId);
+        if (!submitted.ok) return submitted;
+        this.storage.appendEvent({
+          type: "function.revision_proposed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "function_revision", id: submitted.revision.revisionId },
+          payload: {
+            functionId: submitted.revision.functionId,
+            revision: submitted.revision.revision,
+          },
+          refs: [
+            { kind: "function", id: submitted.revision.functionId },
+            { kind: "function_revision", id: submitted.revision.revisionId },
+          ],
+          traceId: nextId("trace"),
+        });
+        return submitted;
+      });
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(res.revision, [
+        { kind: "refresh_panel", scope: "bots" },
+        { kind: "refresh_panel", scope: "evolution" },
+      ]);
+    } catch (err) {
+      return errResult("FUNCTION_REVISION_PROPOSE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Human Gate ONLY (ONLY exposed on `EngineForPanel`, NEVER on `EngineForTools` or `EngineForWorker`). */
+  publishFunctionRevision(
+    revisionId: string,
+    actorId: string,
+    approvalId?: string | null,
+    options?: CallAttributionOptions & { readonly publishIntent?: "normal" | "deprecate" },
+  ): DomainResult<{ readonly detail: FunctionDetailView; readonly revision: FunctionRevisionView }> {
+    if (!revisionId || revisionId.trim().length === 0) {
+      return errResult("INVALID_REVISION_ID", "修订版本 ID 不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: approvalId ? `approval:${approvalId}` : "human_gate:function.publish",
+      override: options?.attribution,
+    });
+    const humanVerified = options?.humanApprovalVerified ?? (attr.actorKind === "human");
+    if (
+      attr.actorKind !== "human"
+      || humanVerified !== true
+      || attr.recordedBy.startsWith("tool:")
+      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
+    ) {
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "function.revision.publish",
+        targetKind: "function_revision",
+        targetId: revisionId.trim(),
+        decision: "deny",
+        reason: "职能发布生效属于不可代人门，禁止 AI 或非人类主体签发上线",
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return errResult("HUMAN_GATE_REQUIRED", "职能发布属于不可代人门，必须由已验人类所有者在面板显式批准生效");
+    }
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    // R1 — trusted publish intent ONLY from the explicit engine option (route reads explicit body
+    // `publishIntent`). Never derived from editable revision context.
+    const trustedProposalKind = options?.publishIntent === "deprecate" ? "deprecate" : "improve";
+
+    try {
+      const pubCheck = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "function.publish",
+        scopeKind: "global",
+        scopeId: revisionId.trim(),
+        humanApprovalVerified: humanVerified,
+        auditAction: "function.revision.publish",
+        auditTargetKind: "function_revision",
+        auditTargetId: revisionId.trim(),
+        attribution: attr,
+      });
+      if (!pubCheck.ok || !pubCheck.data.allowed) {
+        return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
+      }
+
+      const res = this.storage.runControlTx(() => {
+        const published = this.storage.publishFunctionRevision(revisionId.trim(), attr.actorId, approvalId ?? null, {
+          trustedProposalKind,
+        });
+        if (!published.ok) return published;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "function.revision_published",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "function", id: published.detail.functionId },
+          payload: {
+            slug: published.detail.slug,
+            revisionId: published.revision.revisionId,
+            revision: published.revision.revision,
+            approvalId: approvalId ?? null,
+          },
+          refs: [
+            { kind: "function", id: published.detail.functionId },
+            { kind: "function_revision", id: published.revision.revisionId },
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "function.revision.publish",
+          targetKind: "function_revision",
+          targetId: published.revision.revisionId,
+          decision: "allow",
+          reason: `owner_published_rev_${published.revision.revision}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return published;
+      });
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(
+        { detail: res.detail, revision: res.revision },
+        [
+          { kind: "invalidate_skills", reason: `revision_published:${res.detail.slug}:v${res.revision.revision}` },
+          { kind: "refresh_panel", scope: "bots" },
+          { kind: "refresh_panel", scope: "evolution" },
+        ],
+      );
+    } catch (err) {
+      return errResult(errorCodeOf(err) ?? "FUNCTION_REVISION_PUBLISH_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Human Gate ONLY (ONLY exposed on `EngineForPanel`, NEVER on `EngineForTools` or `EngineForWorker`).
+   * Executes Decision A deep-copy merge: copies steps & cases into a new revision of target function
+   * and marks all merged source functions `deprecated` (read-only archive).
+   */
+  mergeFunctions(
+    input: MergeFunctionsInput,
+    options?: CallAttributionOptions,
+  ): DomainResult<MergeFunctionsResult> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId: input.actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: "human_gate:function.merge",
+      override: options?.attribution,
+    });
+    const humanVerified = options?.humanApprovalVerified ?? (attr.actorKind === "human");
+    if (
+      attr.actorKind !== "human"
+      || humanVerified !== true
+      || attr.recordedBy.startsWith("tool:")
+      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
+    ) {
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "function.merge",
+        targetKind: "function",
+        targetId: input.targetFunctionId,
+        decision: "deny",
+        reason: "职能合并与归档属于不可代人门，禁止 AI 或非人类主体直接执行",
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return errResult("HUMAN_GATE_REQUIRED", "职能合并属于不可代人门，必须由已验人类所有者在面板显式批准执行");
+    }
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+
+    try {
+      const pubCheck = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "function.publish",
+        scopeKind: "global",
+        scopeId: input.targetFunctionId,
+        humanApprovalVerified: humanVerified,
+        auditAction: "function.merge",
+        auditTargetKind: "function",
+        auditTargetId: input.targetFunctionId,
+        attribution: attr,
+      });
+      if (!pubCheck.ok || !pubCheck.data.allowed) {
+        return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
+      }
+
+      const res = this.storage.runControlTx(() => {
+        const merged = this.storage.mergeFunctions({ ...input, actorId: attr.actorId });
+        if (!merged.ok) return merged;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "function.merged",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "function", id: merged.result.target.functionId },
+          payload: {
+            targetFunctionId: merged.result.target.functionId,
+            revisionId: merged.result.revision.revisionId,
+            revision: merged.result.revision.revision,
+            deprecatedSourceIds: merged.result.deprecatedSourceIds,
+            copiedStepCount: merged.result.copiedStepCount,
+            copiedCaseCount: merged.result.copiedCaseCount,
+            mergeStrategy: "deep_copy",
+          },
+          refs: [
+            { kind: "function", id: merged.result.target.functionId },
+            ...merged.result.deprecatedSourceIds.map((id) => ({ kind: "function", id })),
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "function.merge",
+          targetKind: "function",
+          targetId: merged.result.target.functionId,
+          decision: "allow",
+          reason: `deep_copy_merged(${merged.result.deprecatedSourceIds.join(",")})`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return merged;
+      });
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(res.result, [
+        { kind: "invalidate_skills", reason: `merged:${res.result.target.slug}` },
+        { kind: "refresh_panel", scope: "bots" },
+        { kind: "refresh_panel", scope: "evolution" },
+      ]);
+    } catch (err) {
+      return errResult(errorCodeOf(err) ?? "FUNCTION_MERGE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  recordFunctionOutcome(
+    functionId: string,
+    success: boolean,
+    note: string,
+    actor: string,
+    options?: CallAttributionOptions & {
+      readonly revisionId?: string;
+      readonly executionId?: string;
+      readonly source?: "tool" | "api" | "manual" | "trial" | "legacy";
+    },
+  ): DomainResult<{
+    readonly detail: FunctionDetailView;
+    readonly circuitBroken: boolean;
+    readonly revisionId: string | null;
+    readonly trial: boolean;
+    readonly deduplicated: boolean;
+    readonly observed: ObservedSummary | null;
+    readonly utility: UtilityScore | null;
+  }> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "worker",
+      actorId: actor || "system",
+      recordedBy: "domain:function_outcome",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.runControlTx(() => {
+        const recorded = this.storage.recordFunctionOutcome(functionId, success, note, attr.actorId, {
+          revisionId: options?.revisionId,
+          executionId: options?.executionId,
+          source: options?.source,
+          actorKind: attr.actorKind,
+        });
+        if (!recorded) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: recorded.circuitBroken ? "function.circuit_broken" : "function.outcome_recorded",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "function", id: functionId },
+          payload: {
+            success,
+            failureStreak: recorded.detail.failureStreak,
+            circuitBroken: recorded.circuitBroken,
+            note,
+            revisionId: recorded.revisionId,
+            trial: recorded.trial,
+            deduplicated: recorded.deduplicated,
+            ...(recorded.revisionId ? { targetRevisionId: recorded.revisionId } : {}),
+            ...(options?.executionId ? { executionId: String(options.executionId).trim().slice(0, 200) } : {}),
+          },
+          refs: [
+            { kind: "function", id: functionId },
+            ...(recorded.revisionId
+              ? [{ kind: "function_revision" as const, id: recorded.revisionId }]
+              : []),
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: recorded.circuitBroken ? "function.circuit_break" : "function.outcome.record",
+          targetKind: "function",
+          targetId: functionId,
+          decision: "allow",
+          reason:
+            `success=${String(success)},failureStreak=${recorded.detail.failureStreak}`
+            + (recorded.revisionId ? `,revisionId=${recorded.revisionId}` : "")
+            + `,trial=${String(recorded.trial)},deduplicated=${String(recorded.deduplicated)}`
+            + (note ? `,note=${note.slice(0, 120)}` : ""),
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return recorded;
+      });
+      if (!res) return errResult("FUNCTION_NOT_FOUND", `Function not found: ${functionId}`);
+      return okResult(res, [
+        ...(res.circuitBroken
+          ? [{ kind: "invalidate_skills" as const, reason: `circuit_break:${res.detail.slug}` }]
+          : []),
+        { kind: "refresh_panel", scope: "bots" },
+      ]);
+    } catch (err) {
+      return errResult(errorCodeOf(err) ?? "FUNCTION_OUTCOME_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * v2.9 — owner-only rollback to a previously published revision. Mirrors the human gate of
+   * `publishFunctionRevision` (verified human actor, non-tool, non-human-spoof, four-slot
+   * attribution envelope, `function.publish` policy with auditAction `function.revision.rollback`).
+   * Exposed ONLY on `EngineForPanel` — never on `EngineForTools` / `EngineForWorker`.
+   */
+  rollbackFunctionRevision(
+    functionId: string,
+    targetRevisionId: string,
+    expectedCurrentRevisionId: string,
+    reason: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{
+    readonly detail: FunctionDetailView;
+    readonly fromRevisionId: string;
+    readonly toRevisionId: string;
+  }> {
+    const cleanFunctionId = typeof functionId === "string" ? functionId.trim() : "";
+    const cleanTargetId = typeof targetRevisionId === "string" ? targetRevisionId.trim() : "";
+    const cleanExpected = typeof expectedCurrentRevisionId === "string" ? expectedCurrentRevisionId.trim() : "";
+    const cleanReason = typeof reason === "string" ? reason.trim() : "";
+    if (!cleanFunctionId) return errResult("FUNCTION_NOT_FOUND", "职能 ID 不能为空");
+    if (!cleanTargetId) return errResult("ROLLBACK_TARGET_INVALID", "targetRevisionId 不能为空");
+    if (!cleanReason) return errResult("ROLLBACK_REASON_REQUIRED", "回滚必须提供非空 reason 说明");
+
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: "human_gate:function.rollback",
+      override: options?.attribution,
+    });
+    const humanVerified = options?.humanApprovalVerified ?? (attr.actorKind === "human");
+    if (
+      attr.actorKind !== "human"
+      || humanVerified !== true
+      || attr.recordedBy.startsWith("tool:")
+      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
+    ) {
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "function.revision.rollback",
+        targetKind: "function_revision",
+        targetId: cleanTargetId,
+        decision: "deny",
+        reason: "职能版本回滚属于不可代人门，禁止 AI 或非人类主体执行",
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return errResult("HUMAN_GATE_REQUIRED", "职能版本回滚属于不可代人门，必须由已验人类所有者在面板显式批准执行");
+    }
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+
+    try {
+      const pubCheck = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "function.publish",
+        scopeKind: "global",
+        scopeId: cleanFunctionId,
+        humanApprovalVerified: humanVerified,
+        reason: `owner_rollback:${cleanReason.slice(0, 200)}`,
+        auditAction: "function.revision.rollback",
+        auditTargetKind: "function_revision",
+        auditTargetId: cleanTargetId,
+        attribution: attr,
+      });
+      if (!pubCheck.ok || !pubCheck.data.allowed) {
+        return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
+      }
+
+      const res = this.storage.runControlTx(() => {
+        const rolled = this.storage.rollbackFunctionRevision({
+          functionId: cleanFunctionId,
+          targetRevisionId: cleanTargetId,
+          expectedCurrentRevisionId: cleanExpected,
+          reason: cleanReason,
+          actorId: attr.actorId,
+        });
+        if (!rolled.ok) return rolled;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "function.revision_rolled_back",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "function", id: cleanFunctionId },
+          payload: {
+            functionId: cleanFunctionId,
+            slug: rolled.detail.slug,
+            fromRevisionId: rolled.fromRevisionId,
+            toRevisionId: rolled.toRevisionId,
+            reason: cleanReason,
+          },
+          refs: [
+            { kind: "function", id: cleanFunctionId },
+            { kind: "function_revision", id: rolled.fromRevisionId },
+            { kind: "function_revision", id: rolled.toRevisionId },
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "function.revision.rollback",
+          targetKind: "function_revision",
+          targetId: cleanTargetId,
+          decision: "allow",
+          reason: `owner_rollback:${cleanReason}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return rolled;
+      });
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(
+        { detail: res.detail, fromRevisionId: res.fromRevisionId, toRevisionId: res.toRevisionId },
+        [
+          {
+            kind: "invalidate_skills",
+            reason: `revision_rolled_back:${res.detail.slug}:v${res.detail.revision}`,
+          },
+          { kind: "refresh_panel", scope: "bots" },
+          { kind: "refresh_panel", scope: "evolution" },
+        ],
+      );
+    } catch (err) {
+      return errResult(errorCodeOf(err) ?? "FUNCTION_ROLLBACK_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+
+  addFunctionCase(
+    functionId: string,
+    input: {
+      readonly kind: FunctionCaseKind;
+      readonly sourceKind: FunctionCaseSource;
+      readonly sourceRef?: string;
+      readonly title: string;
+      readonly input?: Record<string, unknown>;
+      readonly expectedBehavior: string;
+      readonly avoidBehavior?: string;
+    },
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<FunctionCaseView> {
+    if (!input.title || input.title.trim().length === 0) {
+      return errResult("INVALID_CASE_TITLE", "Case title is required");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "panel",
+      actorId,
+      recordedBy: "domain:function_case",
+      override: options?.attribution,
+    });
+    try {
+      const created = this.storage.runControlTx(() => {
+        const c = this.storage.addFunctionCase(functionId, input, attr.actorId);
+        if (!c) return null;
+        this.storage.appendEvent({
+          type: "function.case_added",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "function", id: functionId },
+          payload: { caseId: c.caseId, kind: c.kind, sourceKind: c.sourceKind, title: c.title },
+          refs: [{ kind: "function", id: functionId }, { kind: "case", id: c.caseId }],
+          traceId: nextId("trace"),
+        });
+        return c;
+      });
+      if (!created) return errResult("FUNCTION_NOT_FOUND", `Function not found: ${functionId}`);
+      return okResult(created, [
+        { kind: "invalidate_skills", reason: `case_added:${functionId}` },
+        { kind: "refresh_panel", scope: "bots" },
+      ]);
+    } catch (err) {
+      return errResult("FUNCTION_CASE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Native Dynamic `BOT × 职能` Delegation Engine (replaces hardcoded 8-member `team_*`).
+   */
+  planDelegation(params: {
+    readonly taskSummary: string;
+    readonly requiredFunctionSlugs?: readonly string[];
+    readonly preferredBotId?: string | null;
+    readonly excludeBotIds?: readonly string[];
+  }): DomainResult<DelegationPlanResult> {
+    if (!params.taskSummary || params.taskSummary.trim().length === 0) {
+      return errResult("EMPTY_TASK_SUMMARY", "Task summary is required for dynamic delegation");
+    }
+    try {
+      const bots = this.storage.listBots();
+      const published = this.storage.listPublishedFunctionsDetailed();
+      const functionDetailsById: Record<
+        string,
+        { readonly covers?: readonly string[]; readonly doesNotCover?: readonly string[] }
+      > = {};
+      for (const fn of published) {
+        functionDetailsById[fn.functionId] = {
+          covers: fn.covers,
+          doesNotCover: fn.doesNotCover,
+        };
+      }
+      return okResult(planDynamicDelegation({ ...params, bots, functionDetailsById }));
+    } catch (err) {
+      return errResult("DELEGATION_PLAN_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Projects a BOT's mounted functions' `does_not_cover` clauses into candidate BOT red lines (`avoidText`).
+   */
+  buildAvoidDraftFromMountedFunctions(botId: string): DomainResult<{ readonly botId: string; readonly avoidDraft: string }> {
+    try {
+      const bot = this.storage.getBotDetail(botId);
+      if (!bot) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+      const details: Array<{ readonly name: string; readonly doesNotCover: readonly string[] }> = [];
+      for (const brief of bot.mountedFunctions) {
+        const detail = this.storage.getFunctionDetail(brief.functionId);
+        if (detail && detail.doesNotCover.length > 0) {
+          details.push({ name: detail.name, doesNotCover: detail.doesNotCover });
+        }
+      }
+      const avoidDraft = buildAvoidFromDoesNotCover(details, bot.currentVersion?.avoidText ?? "");
+      return okResult({ botId, avoidDraft });
+    } catch (err) {
+      return errResult("AVOID_DRAFT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // ── M3: Search, 2-Hop Provenance, Memory, Vault Batch, Inject & Push ─────
+
+  /**
+   * Append-only memory write (does NOT acquire or check `sf_bot_writers`).
+   * Scope resolution follows `resolveMemoryScope`: explicit `session` / `project` / `role`
+   * scopes are respected; omitted or `bot` defaults to the caller's `botId`; missing both
+   * fails loudly with `MEMORY_SCOPE_UNRESOLVED` and writes zero rows.
+   */
+  writeMemory(
+    input: Omit<Parameters<StoragePort["writeMemory"]>[0], "scopeKind" | "scopeId"> & {
+      readonly scopeKind?: MemoryScopeKind | null;
+      readonly scopeId?: string | null;
+      readonly botId?: string | null;
+      readonly sessionUid?: string | null;
+      readonly attribution?: {
+        readonly onBehalfOf?: string | null;
+        readonly recordedBy?: string;
+        readonly delegationRef?: string | null;
+      };
+    },
+  ): DomainResult<{
+    readonly entry: MemoryEntryView;
+    readonly deduplicated: boolean;
+    readonly affectedFunctionIds?: readonly string[];
+  }> {
+    if (!input.title || input.title.trim().length === 0) {
+      return errResult("INVALID_MEMORY_TITLE", "Memory title is required");
+    }
+    if (!input.body || input.body.trim().length === 0) {
+      return errResult("INVALID_MEMORY_BODY", "Memory body is required");
+    }
+    const resolvedScope = resolveMemoryScope({
+      scopeKind: input.scopeKind,
+      scopeId: input.scopeId,
+      botId: input.botId,
+      sessionUid: input.sessionUid,
+      allowExplicitBotScope: input.createdByKind === "human",
+    });
+    if (!resolvedScope.ok) {
+      return errResult(resolvedScope.code, resolvedScope.message);
+    }
+    const cleanSupersedesId =
+      typeof input.supersedesEntryId === "string" && input.supersedesEntryId.trim().length > 0
+        ? input.supersedesEntryId.trim()
+        : null;
+    try {
+      const res = this.storage.writeMemory({
+        scopeKind: resolvedScope.scopeKind,
+        scopeId: resolvedScope.scopeId,
+        kind: input.kind,
+        title: input.title,
+        body: input.body,
+        tags: input.tags,
+        sourceRefs: input.sourceRefs,
+        aiVisible: input.aiVisible,
+        supersedesEntryId: cleanSupersedesId,
+        decayClass: input.decayClass,
+        createdByKind: input.createdByKind,
+        createdById: input.createdById,
+        origin: input.origin,
+        traceId: input.traceId,
+      });
+      if (!res.ok) return errResult(res.code, res.message);
+
+      // v2.9 four-cell audit attribution: explicit attribution wins (including an explicit null
+      // onBehalfOf/delegationRef); otherwise preserve the historical human/non-human defaults.
+      const auditOnBehalfOf =
+        input.attribution && input.attribution.onBehalfOf !== undefined
+          ? input.attribution.onBehalfOf
+          : input.createdByKind === "human"
+            ? `human:${input.createdById.replace(/^human:/i, "")}`
+            : null;
+      const auditRecordedBy =
+        input.attribution
+        && typeof input.attribution.recordedBy === "string"
+        && input.attribution.recordedBy.trim().length > 0
+          ? input.attribution.recordedBy.trim()
+          : input.createdByKind === "human"
+            ? "panel:memory"
+            : "tool:superfish_remember";
+      const auditDelegationRef =
+        input.attribution && input.attribution.delegationRef !== undefined
+          ? input.attribution.delegationRef
+          : input.createdByKind === "human"
+            ? "human_gate:owner_panel"
+            : null;
+      const memoryTraceId = input.traceId ?? nextId("trace");
+      let affectedFunctionIds: readonly string[] = [];
+      if (!res.deduplicated) {
+        if (cleanSupersedesId) {
+          try {
+            affectedFunctionIds = this.storage.findFunctionsReferencingMemory(cleanSupersedesId);
+            for (const fnId of affectedFunctionIds) {
+              // Non-blocking review hint ONLY — never unpublishes or breaks live published skills!
+              this.storage.enqueueAttention({
+                kind: "review",
+                targetKind: "human",
+                targetId: "owner",
+                sourceKind: "memory_supersede",
+                sourceId: res.entry.entryId,
+                priority: 75,
+                reason: `原料记忆 ${cleanSupersedesId} 已被 ${res.entry.entryId} 取代，受影响职能 ${fnId} 建议复审（已上线技能保持可用）`,
+                dedupKey: `fn_mem_stale:${fnId}:${res.entry.entryId}`,
+                topicKey: `function_review:${fnId}`,
+              });
+            }
+          } catch {
+            // Non-fatal: never fail memory write when review hint fails
+          }
+        }
+
+        this.storage.appendEvent({
+          type: "memory.written",
+          actor: { kind: input.createdByKind, id: input.createdById },
+          subject: { kind: "memory", id: res.entry.entryId },
+          payload: {
+            scopeKind: resolvedScope.scopeKind,
+            scopeId: resolvedScope.scopeId,
+            kind: input.kind,
+            aiVisible: res.entry.aiVisible,
+            decayClass: res.entry.decayClass,
+            ...(cleanSupersedesId ? { supersedesEntryId: cleanSupersedesId } : {}),
+            ...(affectedFunctionIds.length > 0 ? { affectedFunctionIds } : {}),
+          },
+          refs: [
+            { kind: "memory", id: res.entry.entryId },
+            ...(cleanSupersedesId ? [{ kind: "memory", id: cleanSupersedesId }] : []),
+            ...affectedFunctionIds.map((fnId) => ({ kind: "function", id: fnId })),
+          ],
+          traceId: memoryTraceId,
+        });
+      }
+      // v2.7 C1 — four-cell attribution audit for every memory write.
+      //
+      // v2.9: the deduplicated path writes an audit row too (decision=allow, reason marked
+      // `deduplicated=true`) — a no-op content write must still leave a four-cell trace.
+      //
+      // Deliberately NOT adding a DB CHECK for this: the existing 32k rows would fail it and the
+      // migration would abort. Enforcement lives here (new writes always carry four cells) while
+      // historical rows stay untouched.
+      this.storage.appendAudit({
+        actorKind: input.createdByKind,
+        actorId: input.createdById,
+        action: "memory.written",
+        targetKind: "memory",
+        targetId: res.entry.entryId,
+        decision: "allow",
+        reason: `scope=${resolvedScope.scopeKind}:${resolvedScope.scopeId} kind=${input.kind}${res.deduplicated ? ",deduplicated=true" : ""}`,
+        traceId: memoryTraceId,
+        onBehalfOf: auditOnBehalfOf,
+        recordedBy: auditRecordedBy,
+        delegationRef: auditDelegationRef,
+      });
+      return okResult(
+        {
+          entry: res.entry,
+          deduplicated: res.deduplicated,
+          ...(affectedFunctionIds.length > 0 ? { affectedFunctionIds } : {}),
+        },
+        [
+          { kind: "refresh_panel", scope: "memory" },
+          ...(affectedFunctionIds.length > 0 ? [{ kind: "refresh_panel" as const, scope: "bots" as const }] : []),
+        ],
+      );
+    } catch (err) {
+      return errResult("MEMORY_WRITE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listMemories(filter?: Parameters<StoragePort["listMemories"]>[0]): DomainResult<readonly MemoryEntryView[]> {
+    try {
+      const cacheKey = engineCacheKey(
+        this.cacheGenerationScope("control+memory"),
+        filter === undefined ? "" : JSON.stringify(filter),
+      );
+      const cached = this.memoriesCache.get(cacheKey);
+      if (cached) return okResult(cached);
+      return okResult(this.memoriesCache.set(cacheKey, this.storage.listMemories(filter)));
+    } catch (err) {
+      return errResult("MEMORY_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listBotSharedMemories(botId: string, limit?: number): DomainResult<readonly MemoryEntryView[]> {
+    const cleanBotId = typeof botId === "string" ? botId.trim() : "";
+    if (cleanBotId.length === 0) {
+      return errResult("INVALID_BOT_ID", "BOT 标识不能为空");
+    }
+    try {
+      return okResult(this.storage.listBotSharedMemories(cleanBotId, limit));
+    } catch (err) {
+      return errResult("BOT_MEMORIES_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getMemoryDetail(entryId: string): DomainResult<MemoryEntryView> {
+    try {
+      const m = this.storage.getMemoryDetail(entryId);
+      if (!m) return errResult("MEMORY_NOT_FOUND", `Memory not found: ${entryId}`);
+      return okResult(m);
+    } catch (err) {
+      return errResult("MEMORY_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  setMemoryAiVisible(
+    entryId: string,
+    aiVisible: boolean,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<MemoryEntryView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:memory",
+      override: options?.attribution,
+    });
+    try {
+      const updated = this.storage.setMemoryAiVisible(entryId, aiVisible);
+      if (!updated) return errResult("MEMORY_NOT_FOUND", `Memory not found: ${entryId}`);
+      this.storage.appendEvent({
+        type: "memory.visibility_changed",
+        actor: { kind: attr.actorKind, id: attr.actorId },
+        subject: { kind: "memory", id: entryId },
+        payload: { aiVisible },
+        refs: [{ kind: "memory", id: entryId }],
+        traceId: nextId("trace"),
+      });
+      return okResult(updated, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("MEMORY_VISIBILITY_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * v2.7 C2 (#5) Human Gate #5 — permanent forgetting of a project/shared-scope memory.
+   *
+   * Requires BOTH `evaluatePolicy("memory.forget")` (Layer 5/6 irreversible boundary) and a verified
+   * human owner; a BOT/worker can never erase the second brain. The storage transaction marks the
+   * entry `forgotten`, drops FTS + graph rows and writes an immutable tombstone, then this layer
+   * writes the `memory.forgotten` event and the four-cell `memory.forget` audit row.
+   */
+  forgetMemory(
+    entryId: string,
+    reason: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{
+    readonly entry: MemoryEntryView;
+    readonly tombstoneEntryId: string;
+    readonly forgottenAt: string;
+    readonly ftsRowsDeleted: number;
+    readonly linksRemoved: number;
+  }> {
+    const cleanId = typeof entryId === "string" ? entryId.trim() : "";
+    if (!cleanId) return errResult("INVALID_MEMORY_ID", "记忆 ID 不能为空");
+    const cleanReason = typeof reason === "string" ? reason.trim() : "";
+    if (!cleanReason) return errResult("INVALID_FORGET_REASON", "永久遗忘必须写明原因（不可逆操作）");
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:memory",
+      delegationRef: `memory:${cleanId}`,
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const entry = this.storage.getMemoryDetail(cleanId);
+      if (!entry) return errResult("MEMORY_NOT_FOUND", `未找到记忆：${cleanId}`);
+      const verdict = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "memory.forget",
+        scopeKind: "memory_scope",
+        scopeId: entry.scopeId,
+        humanApprovalVerified: options?.humanApprovalVerified ?? attr.actorKind === "human",
+        reason: cleanReason,
+        auditAction: "memory.forget",
+        auditTargetKind: "memory",
+        auditTargetId: cleanId,
+        attribution: attr,
+      });
+      if (!verdict.ok) return errResult("POLICY_EVAL_FAILED", verdict.message);
+      if (!verdict.data.allowed) {
+        return errResult(
+          verdict.data.requiresHumanGate ? "HUMAN_GATE_REQUIRED" : "POLICY_DENIED",
+          verdict.data.reason,
+        );
+      }
+      // Defense in depth: even if a permissive policy were granted, only a human may erase memory.
+      if (attr.actorKind !== "human") {
+        return errResult("HUMAN_GATE_REQUIRED", "永久遗忘记忆仅限人类所有者执行，BOT 只能发起破坏性意向");
+      }
+
+      const res = this.storage.forgetMemory({ entryId: cleanId, reason: cleanReason, actorId: attr.actorId });
+      if (!res.ok) return errResult(res.code, res.message);
+      const traceId = nextId("trace");
+      const eventId = this.storage.runControlTx(() => {
+        const evt = this.storage.appendEvent({
+          type: "memory.forgotten",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "memory", id: cleanId },
+          payload: {
+            reason: cleanReason,
+            scopeKind: entry.scopeKind,
+            scopeId: entry.scopeId,
+            tombstoneEntryId: res.tombstoneEntryId,
+            ftsRowsDeleted: res.ftsRowsDeleted,
+            linksRemoved: res.linksRemoved,
+          },
+          refs: [{ kind: "memory", id: cleanId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "memory.forget",
+          targetKind: "memory",
+          targetId: cleanId,
+          decision: "allow",
+          reason: `permanent_forget: ${cleanReason}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return evt.eventId;
+      });
+      // `eventId` is intentionally part of the audit trail, not of the returned payload.
+      void eventId;
+      return okResult(
+        {
+          entry: res.entry,
+          tombstoneEntryId: res.tombstoneEntryId,
+          forgottenAt: res.forgottenAt,
+          ftsRowsDeleted: res.ftsRowsDeleted,
+          linksRemoved: res.linksRemoved,
+        },
+        [{ kind: "refresh_panel", scope: "memory" }],
+      );
+    } catch (err) {
+      return errResult("MEMORY_FORGET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  searchFederated(params: Parameters<StoragePort["searchFederated"]>[0]): DomainResult<FederatedSearchResponse> {
+    try {
+      const extraCorpusHits: FederatedSearchHit[] = [...(params.extraCorpusHits ?? [])];
+      const coldWarnings: string[] = [];
+
+      if (params.includeCorpus !== false && !params.sharedPreview) {
+        try {
+          const coldRes = this.storage.searchColdCorpusVolumes({
+            query: params.query,
+            limit: params.limit,
+            excludeAnalyst: true,
+            projectId:
+              params.scopeKind === "project" && typeof params.scopeId === "string" && params.scopeId.trim().length > 0
+                ? params.scopeId.trim()
+                : undefined,
+            privacyTiers:
+              params.caller === "ai" && params.allowOwnerPrivateCorpus !== true
+                ? ["project_shared", "external_shared"]
+                : undefined,
+            recordKinds: ["dialogue"],
+            // v2.8: 冷卷与热库共用同一口径 — 默认不含子代理会话段。
+            includeSubagents: params.includeSubagentCorpus === true,
+          });
+          if (coldRes.hits.length > 0) {
+            extraCorpusHits.push(...coldRes.hits);
+          }
+          if (coldRes.warnings.length > 0) {
+            coldWarnings.push(...coldRes.warnings);
+          }
+        } catch (err) {
+          coldWarnings.push(
+            `cold_corpus_search_unavailable: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      const res = this.storage.searchFederated({
+        ...params,
+        ...(extraCorpusHits.length > 0 ? { extraCorpusHits } : {}),
+      });
+      if (!res.ok) return errResult(res.code, res.message);
+      if (coldWarnings.length > 0) {
+        const mergedWarnings = [...new Set([...(res.data.warnings ?? []), ...coldWarnings])];
+        return okResult({
+          ...res.data,
+          warnings: mergedWarnings,
+        });
+      }
+      return okResult(res.data);
+    } catch (err) {
+      return errResult("SEARCH_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  resolveProvenance2Hop(kind: ProvenanceNodeKind, id: string): DomainResult<ProvenanceGraph> {
+    try {
+      const graph = this.storage.resolveProvenance2Hop(kind, id);
+      if (!graph) return errResult("PROVENANCE_NOT_FOUND", `Node not found: ${kind}:${id}`);
+      return okResult(graph);
+    } catch (err) {
+      return errResult("PROVENANCE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listVaultDocs(filter?: Parameters<StoragePort["listVaultDocs"]>[0]): DomainResult<readonly VaultDocSummaryView[]> {
+    try {
+      const cacheKey = engineCacheKey(
+        this.cacheGenerationScope("control+memory"),
+        filter === undefined ? "" : JSON.stringify(filter),
+      );
+      const cached = this.vaultDocsCache.get(cacheKey);
+      if (cached) return okResult(cached);
+      return okResult(this.vaultDocsCache.set(cacheKey, this.storage.listVaultDocs(filter)));
+    } catch (err) {
+      return errResult("VAULT_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getVaultDocDetail(docId: string): DomainResult<VaultDocDetailView> {
+    try {
+      const doc = this.storage.getVaultDocDetail(docId);
+      if (!doc) return errResult("VAULT_DOC_NOT_FOUND", `Vault doc not found: ${docId}`);
+      return okResult(doc);
+    } catch (err) {
+      return errResult("VAULT_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  setVaultDocAiVisible(
+    docId: string,
+    aiVisible: boolean,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<VaultDocDetailView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:vault",
+      override: options?.attribution,
+    });
+    try {
+      const updated = this.storage.setVaultDocAiVisible(docId, aiVisible);
+      if (!updated) return errResult("VAULT_DOC_NOT_FOUND", `Vault doc not found: ${docId}`);
+      this.storage.appendEvent({
+        type: "vault.doc_visibility_changed",
+        actor: { kind: attr.actorKind, id: attr.actorId },
+        subject: { kind: "vault_doc", id: docId },
+        payload: { aiVisible, relPath: updated.relPath },
+        refs: [{ kind: "vault_doc", id: docId }],
+        traceId: nextId("trace"),
+      });
+      return okResult(updated, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_VISIBILITY_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listVaultBrokenLinks(): DomainResult<readonly VaultBrokenLinkView[]> {
+    try {
+      return okResult(this.storage.listVaultBrokenLinks());
+    } catch (err) {
+      return errResult("VAULT_LINKS_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  ingestVaultBatch(
+    params: Parameters<StoragePort["ingestVaultBatch"]>[0] & {
+      readonly actorKind?: ActorKind;
+      readonly attribution?: Partial<AttributionEnvelope>;
+    },
+  ): DomainResult<VaultImportBatchView> {
+    if (!params.sourceLabel || params.sourceLabel.trim().length === 0) {
+      return errResult("INVALID_BATCH_LABEL", "Batch source label is required");
+    }
+    if (!params.files || params.files.length === 0) {
+      return errResult("EMPTY_BATCH", "At least one Markdown file is required");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? (params.sourceKind === "ai_ingest" ? "worker" : "panel"),
+      actorId: params.actorId,
+      recordedBy: "domain:vault_ingest",
+      override: params.attribution,
+    });
+    try {
+      const batch = this.storage.ingestVaultBatch(params);
+      this.storage.appendEvent({
+        type: "vault.batch_ingested",
+        actor: { kind: attr.actorKind, id: attr.actorId },
+        subject: { kind: "vault_batch", id: batch.batchId },
+        payload: { sourceKind: batch.sourceKind, sourceLabel: batch.sourceLabel, fileCount: batch.files.length },
+        refs: [{ kind: "vault_batch", id: batch.batchId }],
+        traceId: nextId("trace"),
+      });
+      return okResult(batch, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_INGEST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listVaultImportBatches(): DomainResult<readonly VaultImportBatchView[]> {
+    try {
+      return okResult(this.storage.listVaultImportBatches());
+    } catch (err) {
+      return errResult("VAULT_BATCHES_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). */
+  rollbackImportBatch(
+    batchId: string,
+    reason: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<VaultImportBatchView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:vault",
+      override: options?.attribution,
+    });
+    try {
+      const rolled = this.storage.rollbackVaultImportBatch(batchId, reason);
+      if (!rolled) return errResult("BATCH_ROLLBACK_FAILED", `Batch not found or already rolled back: ${batchId}`);
+      this.storage.runControlTx(() => {
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "vault.batch_rolled_back",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "vault_batch", id: batchId },
+          payload: { reason, fileCount: rolled.files.length },
+          refs: [{ kind: "vault_batch", id: batchId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "vault.batch.rollback",
+          targetKind: "vault_batch",
+          targetId: batchId,
+          decision: "allow",
+          reason: reason || "owner_rollback",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+      });
+      return okResult(rolled, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("BATCH_ROLLBACK_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listVaultTags(limit?: number): DomainResult<readonly VaultTagStatView[]> {
+    try {
+      const cacheKey = engineCacheKey(
+        this.cacheGenerationScope("control+memory"),
+        limit === undefined ? "" : limit,
+      );
+      const cached = this.vaultTagsCache.get(cacheKey);
+      if (cached) return okResult(cached);
+      return okResult(this.vaultTagsCache.set(cacheKey, this.storage.listVaultTags(limit)));
+    } catch (err) {
+      return errResult("VAULT_TAGS_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Panel / Admin ONLY (NOT exposed on `EngineForTools`). */
+  backfillVaultTags(
+    actorId: string = "owner",
+    options?: CallAttributionOptions,
+  ): DomainResult<VaultTagBackfillResult> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:memory",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.backfillVaultTags();
+      this.storage.appendEvent({
+        type: "vault.tags_backfilled",
+        actor: { kind: attr.actorKind, id: attr.actorId },
+        subject: { kind: "vault", id: "vault_tag" },
+        payload: { docsScanned: res.docsScanned, tagsInserted: res.tagsInserted },
+        refs: [{ kind: "vault", id: "vault_tag" }],
+        traceId: nextId("trace"),
+      });
+      return okResult(res, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_TAGS_BACKFILL_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  linkMemories(
+    input: LinkMemoriesInput,
+  ): DomainResult<{ readonly created: boolean; readonly duplicate: boolean; readonly link: MemoryLinkView }> {
+    try {
+      const res = this.storage.linkMemories(input);
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(
+        { created: res.created, duplicate: res.duplicate, link: res.link },
+        res.created ? [{ kind: "refresh_panel", scope: "memory" }] : [],
+      );
+    } catch (err) {
+      return errResult("MEMORY_LINK_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Panel / Admin ONLY (NOT exposed on `EngineForTools`). */
+  buildMemoryLinksBatch(
+    input?: BuildMemoryLinksBatchInput,
+    actorId: string = "owner",
+    options?: CallAttributionOptions,
+  ): DomainResult<BuildMemoryLinksBatchResult> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:memory",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.buildMemoryLinksBatch(input);
+      this.storage.appendEvent({
+        type: "memory.links_batch_built",
+        actor: { kind: attr.actorKind, id: attr.actorId },
+        subject: { kind: "memory_graph", id: "mem_links" },
+        payload: {
+          entriesScanned: res.entriesScanned,
+          createdTotal: res.createdTotal,
+          byRel: res.byRel,
+        },
+        refs: [{ kind: "memory_graph", id: "mem_links" }],
+        traceId: nextId("trace"),
+      });
+      return okResult(res, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("MEMORY_LINKS_BATCH_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getDualBrainGraph(params?: DualBrainGraphParams): DomainResult<DualBrainGraphView> {
+    try {
+      const cacheKey = engineCacheKey(
+        this.cacheGenerationScope("control+memory"),
+        params?.humanDepth === undefined ? "" : String(params.humanDepth),
+        params?.aiDepth === undefined ? "" : String(params.aiDepth),
+        params?.humanFocusId ?? "",
+        params?.aiFocusId ?? "",
+        params?.maxNodesPerSide === undefined ? "" : params.maxNodesPerSide,
+      );
+      const cached = this.dualBrainGraphCache.get(cacheKey);
+      if (cached) return okResult(cached);
+      return okResult(this.dualBrainGraphCache.set(cacheKey, this.storage.getDualBrainGraph(params)));
+    } catch (err) {
+      return errResult("DUAL_BRAIN_GRAPH_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  assembleInjectContext(
+    params: Parameters<StoragePort["assembleInjectContext"]>[0] & {
+      readonly recordAccess?: boolean;
+    },
+  ): DomainResult<InjectContextBundle> {
+    try {
+      const bundle = this.storage.assembleInjectContext(params);
+      if (!bundle) return errResult("BOT_NOT_FOUND", `BOT not found: ${params.botId}`);
+      return okResult(bundle);
+    } catch (err) {
+      return errResult("INJECT_ASSEMBLE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  evaluatePushCandidates(params: Parameters<StoragePort["evaluatePushCandidates"]>[0]): DomainResult<readonly PushCandidate[]> {
+    try {
+      return okResult(this.storage.evaluatePushCandidates(params));
+    } catch (err) {
+      return errResult("PUSH_EVAL_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // ── M4: DecisionHub (Ready-Only), HumanSignalBus & AiTaskWorker ──────────
+
+  /**
+   * v2.7 B1 — the missing "熟件呈批 truly fires" half.
+   *
+   * Before this, a proposal could reach `ready_state = "ready"` with nobody ever told: the L1 card
+   * layer only ever recorded AFTER-the-fact states (`adopted` / `rejected`), attention enqueues only
+   * happened for memory-supersede hints, and production `sf_attention` was empty while dozens of
+   * proposals sat ready. The engine now emits one declarative effect at the readiness transition and
+   * lets the host decide how to deliver it (action card when a live agent exists, attention queue
+   * otherwise). Domain layer still touches neither `ctx.agents` nor `ctx.actionCards`.
+   */
+  private proposalReadyEffect(p: DecisionProposalView | null): Effect | null {
+    if (!p || p.status !== "proposed" || p.readyState !== "ready") return null;
+    const card = p.storyCard;
+    const headline = (card?.headline ?? p.title ?? "").trim() || p.title;
+    const summary = (card?.preflightSummary ?? card?.originStory ?? "").trim();
+    return {
+      kind: "notify_proposal_ready",
+      proposalId: p.proposalId,
+      scopeId: p.scopeId,
+      headline,
+      summary,
+    };
+  }
+
+  /**
+   * v2.7 B1 — announce ready proposals that were created INSIDE the storage layer (analysis
+   * batches). The analysis runner reports proposals across several progress ticks, so this scan is
+   * idempotent within the host lifetime: once announced, a proposal is never re-announced.
+   */
+  private collectReadyProposalEffects(proposedBy: string, limit: number = 50): Effect[] {
+    const effects: Effect[] = [];
+    for (const proposal of this.storage.listReadyProposalsByProposer(proposedBy, limit)) {
+      if (this.announcedReadyProposals.has(proposal.proposalId)) continue;
+      const effect = this.proposalReadyEffect(proposal);
+      if (!effect) continue;
+      this.announcedReadyProposals.add(proposal.proposalId);
+      if (this.announcedReadyProposals.size > 5000) this.announcedReadyProposals.clear();
+      effects.push(effect);
+    }
+    return effects;
+  }
+
+  proposeEvolutionItem(
+    input: Parameters<StoragePort["createProposal"]>[0] & {
+      readonly proposerKind?: ActorKind;
+      readonly attribution?: Partial<AttributionEnvelope>;
+    },
+  ): DomainResult<DecisionProposalView> {
+    if (!input.title || input.title.trim().length === 0) {
+      return errResult("INVALID_PROPOSAL_TITLE", "Proposal title is required");
+    }
+    if (!input.body || input.body.trim().length === 0) {
+      return errResult("INVALID_PROPOSAL_BODY", "Proposal body is required");
+    }
+    // NEVER infer "human" from `proposedBy.startsWith("human:")`! Only explicit `proposerKind: "human"` counts.
+    const proposerKind: ActorKind = input.proposerKind ?? "worker";
+    try {
+      const created = this.storage.createProposal(input);
+      this.storage.appendEvent({
+        type: "evolution.proposed",
+        actor: { kind: proposerKind, id: input.proposedBy },
+        subject: { kind: "admission", id: created.proposalId },
+        payload: { scopeId: created.scopeId, kind: created.kind, readyState: created.readyState, coldStart: created.coldStart },
+        refs: [{ kind: "admission", id: created.proposalId }],
+        traceId: nextId("trace"),
+      });
+      const readyEffect = this.proposalReadyEffect(created);
+      if (readyEffect) this.announcedReadyProposals.add(created.proposalId);
+      return okResult(
+        created,
+        readyEffect
+          ? [{ kind: "refresh_panel", scope: "evolution" }, readyEffect]
+          : [{ kind: "refresh_panel", scope: "evolution" }],
+      );
+    } catch (err) {
+      return errResult("PROPOSAL_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  preflightEvolutionProposal(proposalId: string): DomainResult<DecisionProposalView> {
+    try {
+      const before = this.storage.getProposal(proposalId);
+      const res = this.storage.runPreflightForProposal(proposalId);
+      if (!res) return errResult("PROPOSAL_NOT_FOUND", `Proposal not found: ${proposalId}`);
+      const effects: Effect[] = [{ kind: "refresh_panel", scope: "evolution" }];
+      // Only the brewing -> ready transition is a real "new 熟件": re-running preflight on an
+      // already-ready proposal must not re-announce it (and would spam the 24h dedup counter).
+      if (before?.readyState !== "ready") {
+        const readyEffect = this.proposalReadyEffect(res);
+        if (readyEffect) {
+          this.announcedReadyProposals.add(res.proposalId);
+          effects.push(readyEffect);
+        }
+      }
+      return okResult(res, effects);
+    } catch (err) {
+      return errResult("PREFLIGHT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getEvolutionProposal(proposalId: string): DomainResult<DecisionProposalView> {
+    try {
+      const p = this.storage.getProposal(proposalId);
+      if (!p) return errResult("PROPOSAL_NOT_FOUND", `Proposal not found: ${proposalId}`);
+      return okResult(p);
+    } catch (err) {
+      return errResult("PROPOSAL_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getEvolutionInbox(): DomainResult<EvolutionInboxView> {
+    try {
+      const key = this.cacheGenerationScope("all");
+      const cached = this.evolutionInboxCache.get(key);
+      if (cached) return okResult(cached);
+      return okResult(this.evolutionInboxCache.set(key, this.storage.getEvolutionInbox()));
+    } catch (err) {
+      return errResult("INBOX_READ_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Human Gate ONLY (NOT exposed on `EngineForTools`). */
+  adoptEvolutionProposal(params: {
+    readonly proposalId: string;
+    readonly editedTitle?: string;
+    readonly editedBody?: string;
+    readonly note?: string;
+    /** v2.9: optional owner "录入说明"; appended to the published memory body as “录入说明：…”. */
+    readonly admissionNote?: string;
+    readonly actorId: string;
+    readonly actorKind?: ActorKind;
+    /** `true` only when the transport already proved this is the verified owner (panel / L1 card). */
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<{
+    readonly proposal: DecisionProposalView;
+    readonly publishedEntryId: string;
+    readonly wasEdited: boolean;
+    readonly signalId: string;
+    readonly distilledCaseId: string | null;
+    readonly tasteTaskId?: string | null;
+  }> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId: params.actorId,
+      recordedBy: "panel:evolution",
+      override: params.attribution,
+    });
+    // ── v2.7 C2 (#2) Human Gate #2: cross-session memory admission ────────────
+    // Adopting a proposal publishes it into a SHARED memory scope, which is exactly the
+    // "跨会话记忆准入" boundary from docs/01 §3.2. A BOT/worker may *propose* (`proposeEvolutionItem`)
+    // but must never sign for itself (`docs/01 拍板 5`). Identity is read from the explicit
+    // `actorKind`, never inferred from an `actorId` prefix. Legacy panel/L1 callers that only pass an
+    // explicit `actorKind: "human"` keep working; an explicitly `humanApprovalVerified: false`
+    // caller is treated as unverified and refused.
+    const admissionActorKind = attr.actorKind;
+    const admissionVerified =
+      admissionActorKind === "human" && params.humanApprovalVerified !== false;
+    if (!admissionVerified) {
+      this.storage.appendAudit({
+        actorKind: admissionActorKind,
+        actorId: attr.actorId,
+        action: "mem_admission.admit",
+        targetKind: "admission",
+        targetId: params.proposalId,
+        decision: "deny",
+        reason: `HUMAN_GATE_REQUIRED: 跨会话记忆准入仅限人类所有者签字（actorKind=${admissionActorKind}）`,
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return errResult(
+        "HUMAN_GATE_REQUIRED",
+        `跨会话记忆准入（mem_admission.admit）必须由人类所有者签字放行；${admissionActorKind} 主体只能提案，不得自行采纳发布`,
+      );
+    }
+    try {
+      const beforeSnapshot = this.storage.getProposal(params.proposalId);
+      const res = this.storage.adoptProposal({
+        proposalId: params.proposalId,
+        editedTitle: params.editedTitle,
+        editedBody: params.editedBody,
+        note: params.note,
+        admissionNote: params.admissionNote,
+        actorId: params.actorId,
+      });
+      if (!res.ok) return errResult(res.code, res.message);
+
+      const originalTitle = beforeSnapshot?.title ?? res.proposal.title;
+      const originalBody = beforeSnapshot?.body ?? res.proposal.body;
+      const editedTitle = res.proposal.title;
+      const editedBody = res.proposal.body;
+      const effects: Effect[] = [
+        { kind: "invalidate_skills", reason: `evolution_adopted:${params.proposalId}` },
+        { kind: "refresh_panel", scope: "evolution" },
+      ];
+
+      let tasteTaskId: string | null = null;
+      this.storage.runControlTx(() => {
+        if (res.wasEdited) {
+          const pref = distillEditPreference(originalBody, editedBody);
+          const diffSummary = `已改 ${pref.changedLines} 处，+${pref.addedChars} / -${pref.removedChars} 字`;
+          const tasteTask = this.storage.enqueueAiTask({
+            kind: "taste_distill",
+            scope: res.proposal.scopeId,
+            payload: {
+              scopeId: res.proposal.scopeId,
+              proposalId: params.proposalId,
+              originalTitle,
+              editedTitle,
+              originalBody,
+              editedBody,
+              diffSummary,
+              originalExcerpt: pref.originalExcerpt,
+              editedExcerpt: pref.editedExcerpt,
+            },
+            estimateUnits: 1,
+          });
+          tasteTaskId = tasteTask.taskId;
+          effects.push({
+            kind: "schedule_ai_task",
+            taskId: tasteTask.taskId,
+            taskKind: "taste_distill",
+          });
+        }
+
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: res.wasEdited ? "evolution.edit_adopted" : "evolution.adopted",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "admission", id: params.proposalId },
+          payload: {
+            publishedEntryId: res.publishedEntryId,
+            wasEdited: res.wasEdited,
+            signalId: res.signalId,
+            distilledCaseId: res.distilledCaseId,
+            ...(params.admissionNote?.trim() ? { admissionNote: params.admissionNote.trim() } : {}),
+            ...(tasteTaskId ? { tasteTaskId } : {}),
+          },
+          refs: [
+            { kind: "admission", id: params.proposalId },
+            { kind: "memory", id: res.publishedEntryId },
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: res.wasEdited ? "evolution.edit_adopt" : "evolution.adopt",
+          targetKind: "admission",
+          targetId: params.proposalId,
+          decision: "allow",
+          reason: params.note ?? "human_decision",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        // v2.9: an adopted proposal publishes a memory entry; record its own four-cell
+        // `memory.written` allow audit (same trace/event as the adoption audit).
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "memory.written",
+          targetKind: "memory",
+          targetId: res.publishedEntryId,
+          decision: "allow",
+          reason: `scope=${res.proposal.scopeId} kind=${res.proposal.kind} via=admission:${params.proposalId}${res.wasEdited ? " edited" : ""}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+      });
+
+      // v2.9 — after a calibration case was distilled (edit_adopt included), maybe auto-enqueue a
+      // function_draft task. Invoked after the storage transaction has committed (never inside).
+      if (res.distilledCaseId) {
+        const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId, res.distilledCaseId);
+        if (auto) effects.push({ kind: "schedule_ai_task", taskId: auto.taskId, taskKind: "function_draft" });
+      }
+      return okResult(
+        {
+          proposal: res.proposal,
+          publishedEntryId: res.publishedEntryId,
+          wasEdited: res.wasEdited,
+          signalId: res.signalId,
+          distilledCaseId: res.distilledCaseId,
+          tasteTaskId,
+        },
+        effects,
+      );
+    } catch (err) {
+      return errResult("PROPOSAL_ADOPT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Human Gate ONLY (NOT exposed on `EngineForTools`). */
+  rejectEvolutionProposal(params: {
+    readonly proposalId: string;
+    readonly reason: string;
+    readonly actorId: string;
+    readonly actorKind?: ActorKind;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<{
+    readonly proposal: DecisionProposalView;
+    readonly signalId: string;
+    readonly distilledCaseId: string | null;
+    readonly downgradeLevel: number;
+  }> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId: params.actorId,
+      recordedBy: "panel:evolution",
+      override: params.attribution,
+    });
+    try {
+      const res = this.storage.rejectProposal(params);
+      if (!res.ok) return errResult(res.code, res.message);
+      this.storage.runControlTx(() => {
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "evolution.rejected",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "admission", id: params.proposalId },
+          payload: {
+            reason: params.reason,
+            signalId: res.signalId,
+            distilledCaseId: res.distilledCaseId,
+            downgradeLevel: res.downgradeLevel,
+          },
+          refs: [{ kind: "admission", id: params.proposalId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "evolution.reject",
+          targetKind: "admission",
+          targetId: params.proposalId,
+          decision: "deny",
+          reason: params.reason || "human_rejected",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+      });
+      const rejectEffects: Effect[] = [{ kind: "refresh_panel", scope: "evolution" }];
+      if (res.distilledCaseId) {
+        const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId, res.distilledCaseId);
+        if (auto) rejectEffects.push({ kind: "schedule_ai_task", taskId: auto.taskId, taskKind: "function_draft" });
+      }
+      return okResult(
+        {
+          proposal: res.proposal,
+          signalId: res.signalId,
+          distilledCaseId: res.distilledCaseId,
+          downgradeLevel: res.downgradeLevel,
+        },
+        rejectEffects,
+      );
+    } catch (err) {
+      return errResult("PROPOSAL_REJECT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Human Gate ONLY (NOT exposed on `EngineForTools`). */
+  snoozeEvolutionProposal(params: {
+    readonly proposalId: string;
+    readonly reason?: string;
+    readonly actorId: string;
+    readonly actorKind?: ActorKind;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<{ readonly signalId: string; readonly downgradeLevel: number }> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId: params.actorId,
+      recordedBy: "panel:evolution",
+      delegationRef: (params.actorKind ?? "human") === "human" ? "human_gate:owner_panel" : null,
+      override: params.attribution,
+    });
+    try {
+      const res = this.storage.snoozeProposal(params);
+      if (!res.ok) return errResult(res.code, res.message);
+      // v2.9: snoozing is a human decision too — leave a four-cell `evolution.snooze` audit row.
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "evolution.snooze",
+        targetKind: "admission",
+        targetId: params.proposalId,
+        decision: "allow",
+        reason: typeof params.reason === "string" && params.reason.trim().length > 0 ? params.reason.trim() : "snoozed",
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return okResult(
+        { signalId: res.signalId, downgradeLevel: res.downgradeLevel },
+        [{ kind: "refresh_panel", scope: "evolution" }],
+      );
+    } catch (err) {
+      return errResult("PROPOSAL_SNOOZE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * v2.9 — Owner-authorized AI admission judgment (explicit delegation).
+   *
+   * The human owner's click is the authorization; it is recorded in `mem_admissions.ai_delegation_json`
+   * and in the audit chain (`delegation_ref = authorizationId`). The background `admission_judge` AI task
+   * later settles this admission through `finalizeAiDelegatedAdmission` with four-slot attribution
+   * (actor = worker, on_behalf_of = human:owner, recorded_by = worker:admission-judge, delegation_ref).
+   * Never exposed on `EngineForTools`.
+   */
+  delegateEvolutionProposalToAi(params: {
+    readonly proposalId: string;
+    readonly actorId: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<{ readonly authorizationId: string; readonly taskId: string; readonly proposal: DecisionProposalView }> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId: params.actorId,
+      recordedBy: "panel:evolution",
+      override: params.attribution,
+    });
+    const admissionVerified = attr.actorKind === "human" && params.humanApprovalVerified !== false;
+    if (!admissionVerified) {
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "evolution.ai_delegate",
+        targetKind: "admission",
+        targetId: params.proposalId,
+        decision: "deny",
+        reason: `HUMAN_GATE_REQUIRED: 授权 AI 判断必须由人类所有者显式点击（actorKind=${attr.actorKind}）`,
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return errResult("HUMAN_GATE_REQUIRED", "只有人类所有者可以授权 AI 代理裁决记忆准入");
+    }
+    try {
+      this.storage.reconcilePendingAiDelegations();
+      const proposal = this.storage.getProposal(params.proposalId);
+      if (!proposal) return errResult("PROPOSAL_NOT_FOUND", `Proposal not found: ${params.proposalId}`);
+      if (proposal.status !== "proposed") {
+        return errResult("PROPOSAL_ALREADY_DECIDED", `Proposal is already ${proposal.status}`);
+      }
+      if (proposal.readyState !== "ready") {
+        return errResult("PROPOSAL_NOT_READY", `Proposal is not ready for AI delegation (ready_state=${proposal.readyState})`);
+      }
+      const existing = proposal.aiDelegation;
+      if (existing && existing.status === "pending") {
+        const existingTask = this.storage.getAiTask(existing.taskId);
+        if (existingTask && (existingTask.status === "queued" || existingTask.status === "running")) {
+          return errResult("AI_JUDGING", "AI 正在判断该提案，请稍候（无需重复授权）");
+        }
+      }
+      const authorizationId = nextId("aiDelegation");
+      const requestedAt = nowIso();
+      const task = this.storage.enqueueAiTask({
+        kind: "admission_judge",
+        scope: proposal.scopeId,
+        payload: {
+          proposalId: proposal.proposalId,
+          authorizationId,
+          scopeId: proposal.scopeId,
+          kind: proposal.kind,
+          title: proposal.title,
+          body: proposal.body,
+          tags: proposal.tags ?? [],
+          riskTier: proposal.riskTier,
+          storyCard: proposal.storyCard,
+          preflight: proposal.preflight,
+          authorizedBy: attr.actorId,
+          authorizedAt: requestedAt,
+        },
+        estimateUnits: 1,
+      });
+      const delegation: AiDelegationView = {
+        authorizationId,
+        status: "pending",
+        taskId: task.taskId,
+        requestedAt,
+        authorizedBy: attr.actorId,
+        authorizedByKind: attr.actorKind,
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+      };
+      this.storage.setAdmissionAiDelegation(proposal.proposalId, delegation);
+      this.storage.runControlTx(() => {
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "evolution.ai_delegated",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "admission", id: proposal.proposalId },
+          payload: { authorizationId, taskId: task.taskId },
+          refs: [{ kind: "admission", id: proposal.proposalId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "evolution.ai_delegate",
+          targetKind: "admission",
+          targetId: proposal.proposalId,
+          decision: "allow",
+          reason: `owner_authorized_ai_admission_judge:${authorizationId}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: authorizationId,
+        });
+      });
+      return okResult(
+        { authorizationId, taskId: task.taskId, proposal: this.storage.getProposal(proposal.proposalId)! },
+        [
+          { kind: "schedule_ai_task", taskId: task.taskId, taskKind: "admission_judge" },
+          { kind: "refresh_panel", scope: "evolution" },
+        ],
+      );
+    } catch (err) {
+      return errResult("AI_DELEGATION_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * v2.9 — Settle one owner-authorized AI-delegated admission. Called ONLY by the background
+   * `admission_judge` AiTaskWorker handler; validates the owner authorization record before applying
+   * the verdict, and writes four-slot audit/event attribution (worker actor, on_behalf_of owner,
+   * recorded_by worker:admission-judge, delegation_ref = authorizationId). Never exposed on EngineForTools.
+   */
+  finalizeAiDelegatedAdmission(params: {
+    readonly proposalId: string;
+    readonly authorizationId: string;
+    readonly taskId: string;
+    readonly decision: "adopt" | "reject";
+    readonly reason: string;
+    readonly confidence?: number | null;
+    readonly modelUsed?: string | null;
+  }): DomainResult<{
+    readonly proposal: DecisionProposalView;
+    readonly publishedEntryId: string | null;
+    readonly wasEdited: boolean;
+    readonly decision: "adopt" | "reject";
+    readonly tasteTaskId?: string | null;
+  }> {
+    try {
+      this.storage.reconcilePendingAiDelegations();
+      const proposal = this.storage.getProposal(params.proposalId);
+      if (!proposal) return errResult("PROPOSAL_NOT_FOUND", `Proposal not found: ${params.proposalId}`);
+      const delegation = proposal.aiDelegation;
+      if (!delegation || delegation.authorizationId !== params.authorizationId || delegation.taskId !== params.taskId || delegation.status !== "pending") {
+        return errResult("AI_DELEGATION_INVALID", "AI 授权凭据不匹配或已失效（可能已完成/失败/被重新授权）");
+      }
+      if (proposal.status !== "proposed") {
+        this.storage.setAdmissionAiDelegation(proposal.proposalId, {
+          ...delegation,
+          status: "failed",
+          error: `proposal_${proposal.status}`,
+          decidedAt: nowIso(),
+        });
+        return errResult("PROPOSAL_ALREADY_DECIDED", `Proposal is already ${proposal.status}`);
+      }
+      if (proposal.readyState !== "ready") {
+        this.storage.setAdmissionAiDelegation(proposal.proposalId, {
+          ...delegation,
+          status: "failed",
+          error: `not_ready:${proposal.readyState}`,
+          decidedAt: nowIso(),
+        });
+        return errResult("PROPOSAL_NOT_READY", `Proposal is not ready (ready_state=${proposal.readyState})`);
+      }
+      const rawOwner = String(delegation.authorizedBy ?? "owner").replace(/^human:/i, "");
+      const onBehalfOf = typeof delegation.onBehalfOf === "string" && delegation.onBehalfOf.trim()
+        ? delegation.onBehalfOf
+        : `human:${rawOwner || "owner"}`;
+      const attr = resolveAttributionEnvelope({
+        actorKind: "worker",
+        actorId: `worker:${params.taskId}`,
+        recordedBy: "worker:admission-judge",
+        onBehalfOf,
+        delegationRef: params.authorizationId,
+      });
+      const reason = params.reason.trim().slice(0, 500) || "AI 代理裁决";
+      const decidedAt = nowIso();
+      if (params.decision === "adopt") {
+        const res = this.storage.adoptProposal({
+          proposalId: params.proposalId,
+          actorId: attr.actorId,
+          actorKind: "worker",
+        });
+        if (!res.ok) {
+          this.storage.setAdmissionAiDelegation(proposal.proposalId, {
+            ...delegation,
+            status: "failed",
+            error: `${res.code}:${res.message}`.slice(0, 300),
+            decidedAt,
+          });
+          return errResult(res.code, res.message);
+        }
+        const effects: Effect[] = [
+          { kind: "invalidate_skills", reason: `evolution_adopted:${params.proposalId}` },
+          { kind: "refresh_panel", scope: "evolution" },
+        ];
+        this.storage.runControlTx(() => {
+          const traceId = nextId("trace");
+          const evt = this.storage.appendEvent({
+            type: "evolution.adopted",
+            actor: { kind: attr.actorKind, id: attr.actorId },
+            subject: { kind: "admission", id: params.proposalId },
+            payload: {
+              publishedEntryId: res.publishedEntryId,
+              wasEdited: res.wasEdited,
+              signalId: res.signalId,
+              distilledCaseId: res.distilledCaseId,
+              via: "ai_delegated",
+              authorizationId: params.authorizationId,
+              taskId: params.taskId,
+              modelUsed: params.modelUsed ?? null,
+              confidence: params.confidence ?? null,
+              reason,
+            },
+            refs: [
+              { kind: "admission", id: params.proposalId },
+              { kind: "memory", id: res.publishedEntryId },
+            ],
+            traceId,
+          });
+          this.storage.appendAudit({
+            actorKind: attr.actorKind,
+            actorId: attr.actorId,
+            action: res.wasEdited ? "evolution.edit_adopt" : "evolution.adopt",
+            targetKind: "admission",
+            targetId: params.proposalId,
+            decision: "allow",
+            reason: `ai_delegated:${reason}`,
+            traceId,
+            eventId: evt.eventId,
+            onBehalfOf: attr.onBehalfOf,
+            recordedBy: attr.recordedBy,
+            delegationRef: attr.delegationRef,
+          });
+          // v2.9: AI-delegated adoption also leaves a four-cell `memory.written` allow audit.
+          this.storage.appendAudit({
+            actorKind: attr.actorKind,
+            actorId: attr.actorId,
+            action: "memory.written",
+            targetKind: "memory",
+            targetId: res.publishedEntryId,
+            decision: "allow",
+            reason: `scope=${proposal.scopeId} kind=${proposal.kind} via=ai_delegated:${params.authorizationId}${res.wasEdited ? " edited" : ""}`,
+            traceId,
+            eventId: evt.eventId,
+            onBehalfOf: attr.onBehalfOf,
+            recordedBy: attr.recordedBy,
+            delegationRef: attr.delegationRef,
+          });
+        });
+        this.storage.setAdmissionAiDelegation(proposal.proposalId, {
+          ...delegation,
+          status: "done",
+          decision: "adopt",
+          reason,
+          confidence: params.confidence ?? null,
+          modelUsed: params.modelUsed ?? null,
+          decidedAt,
+        });
+        if (res.distilledCaseId) {
+          const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId, res.distilledCaseId);
+          if (auto) effects.push({ kind: "schedule_ai_task", taskId: auto.taskId, taskKind: "function_draft" });
+        }
+        return okResult(
+          {
+            proposal: this.storage.getProposal(params.proposalId)!,
+            publishedEntryId: res.publishedEntryId,
+            wasEdited: res.wasEdited,
+            decision: "adopt" as const,
+          },
+          effects,
+        );
+      }
+      const res = this.storage.rejectProposal({
+        proposalId: params.proposalId,
+        reason: `AI 代理裁决：${reason}`,
+        actorId: attr.actorId,
+      });
+      if (!res.ok) {
+        this.storage.setAdmissionAiDelegation(proposal.proposalId, {
+          ...delegation,
+          status: "failed",
+          error: `${res.code}:${res.message}`.slice(0, 300),
+          decidedAt,
+        });
+        return errResult(res.code, res.message);
+      }
+      this.storage.runControlTx(() => {
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "evolution.rejected",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "admission", id: params.proposalId },
+          payload: {
+            reason,
+            signalId: res.signalId,
+            distilledCaseId: res.distilledCaseId,
+            downgradeLevel: res.downgradeLevel,
+            via: "ai_delegated",
+            authorizationId: params.authorizationId,
+            taskId: params.taskId,
+            modelUsed: params.modelUsed ?? null,
+            confidence: params.confidence ?? null,
+          },
+          refs: [{ kind: "admission", id: params.proposalId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "evolution.reject",
+          targetKind: "admission",
+          targetId: params.proposalId,
+          decision: "deny",
+          reason: `ai_delegated:${reason}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+      });
+      this.storage.setAdmissionAiDelegation(proposal.proposalId, {
+        ...delegation,
+        status: "done",
+        decision: "reject",
+        reason,
+        confidence: params.confidence ?? null,
+        modelUsed: params.modelUsed ?? null,
+        decidedAt,
+      });
+      const finalizeRejectEffects: Effect[] = [{ kind: "refresh_panel", scope: "evolution" }];
+      if (res.distilledCaseId) {
+        const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId, res.distilledCaseId);
+        if (auto) finalizeRejectEffects.push({ kind: "schedule_ai_task", taskId: auto.taskId, taskKind: "function_draft" });
+      }
+      return okResult(
+        {
+          proposal: this.storage.getProposal(params.proposalId)!,
+          publishedEntryId: null,
+          wasEdited: false,
+          decision: "reject" as const,
+        },
+        finalizeRejectEffects,
+      );
+    } catch (err) {
+      return errResult("AI_DELEGATION_FINALIZE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  recordConversationCaseTag(
+    params: Parameters<StoragePort["recordConversationCaseTag"]>[0] & {
+      readonly actorKind?: ActorKind;
+      readonly attribution?: Partial<AttributionEnvelope>;
+    },
+  ): DomainResult<{ readonly signalId: string; readonly distilledCaseId: string }> {
+    if (!params.title || params.title.trim().length === 0) {
+      return errResult("INVALID_TAG_TITLE", "Case tag title is required");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "panel",
+      actorId: params.actorId,
+      recordedBy: "domain:case_tag",
+      override: params.attribution,
+    });
+    try {
+      const res = this.storage.recordConversationCaseTag(params);
+      this.storage.appendEvent({
+        type: "evolution.case_tagged",
+        actor: { kind: attr.actorKind, id: attr.actorId },
+        subject: { kind: "case", id: res.distilledCaseId },
+        payload: { kind: params.kind, scopeId: params.scopeId, title: params.title },
+        refs: [{ kind: "case", id: res.distilledCaseId }],
+        traceId: nextId("trace"),
+      });
+      const tagEffects: Effect[] = [
+        { kind: "invalidate_skills", reason: `case_tagged:${res.distilledCaseId}` },
+        { kind: "refresh_panel", scope: "evolution" },
+      ];
+      if (res.distilledCaseId) {
+        const auto = this.maybeEnqueueAutoFunctionDraft(params.scopeId, res.distilledCaseId);
+        if (auto) tagEffects.push({ kind: "schedule_ai_task", taskId: auto.taskId, taskKind: "function_draft" });
+      }
+      return okResult(res, tagEffects);
+    } catch (err) {
+      return errResult("CASE_TAG_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * v2.9 — signal-threshold auto-draft trigger. Called AFTER a calibration case was successfully
+   * created (adopt / edit_adopt / reject / conversation case tag / AI-delegated admission).
+   * Only a confirmed scope -> Function mapping is used (never a guess). Enqueue failure is
+   * non-fatal; callers must invoke this OUTSIDE any DB transaction.
+   */
+  private maybeEnqueueAutoFunctionDraft(
+    scopeId: string,
+    justCreatedCaseId?: string,
+  ): { readonly taskId: string; readonly functionId: string } | null {
+    try {
+      const cleanScope = typeof scopeId === "string" ? scopeId.trim() : "";
+      if (!cleanScope) return null;
+      const linked = this.storage.findLinkedFunctionForScope(cleanScope);
+      if (!linked) return null;
+      const fnId = linked.functionId;
+      const detail = this.storage.getFunctionDetail(fnId);
+      if (!detail) return null;
+      const active = detail.cases
+        .filter((c) => c.status === "active")
+        .slice()
+        .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.caseId < b.caseId ? -1 : 1));
+      const scope = `function:${fnId}`;
+      const state = this.storage.getFunctionDraftTaskState(scope);
+      const lastTaskAt = state.lastTaskAt;
+      // Y2 — no previous function_draft task: initialize a per-Function watermark ONCE from the
+      // existing active cases excluding the just-created one (max created_at), or epoch when this
+      // is the first-ever case. Legacy cases are history, never "new since last draft".
+      let baseline: string;
+      if (lastTaskAt) {
+        baseline = lastTaskAt;
+      } else {
+        let watermark = this.storage.getFunctionDraftWatermark(fnId);
+        if (watermark === null) {
+          let maxCreated = "";
+          for (const c of active) {
+            if (justCreatedCaseId && c.caseId === justCreatedCaseId) continue;
+            if (c.createdAt > maxCreated) maxCreated = c.createdAt;
+          }
+          watermark = maxCreated || "1970-01-01T00:00:00.000Z";
+          this.storage.setFunctionDraftWatermark(fnId, watermark);
+        }
+        baseline = watermark;
+      }
+      const newCases = active.filter((c) => c.createdAt > baseline);
+      const minNewCases = positiveIntEnv("SUPERFISH_AUTO_DRAFT_MIN_NEW_CASES", 3);
+      if (newCases.length < minNewCases) return null;
+      if (state.activeTask) return null;
+      const cooldownMs = positiveIntEnv("SUPERFISH_AUTO_DRAFT_COOLDOWN_MS", 10 * 60_000);
+      if (lastTaskAt) {
+        const lastMs = Date.parse(lastTaskAt);
+        if (Number.isFinite(lastMs) && Date.now() - lastMs < cooldownMs) return null;
+      }
+      const task = this.storage.enqueueAiTask({
+        kind: "function_draft",
+        scope,
+        payload: {
+          subjectKind: "function",
+          subjectId: fnId,
+          functionId: fnId,
+          proposalKind: "improve",
+          whyChange: `自动触发：新增 ${newCases.length} 条校准案例（含编辑定稿/拒绝反例/会话标注）`,
+          caseIds: newCases.slice(-12).map((c) => c.caseId),
+          trigger: "signal_threshold",
+          actor: "signal_bus",
+        },
+        estimateUnits: 2,
+      });
+      return { taskId: task.taskId, functionId: fnId };
+    } catch {
+      return null; // non-fatal: never block the human's adopt/reject/tag operation
+    }
+  }
+
+  enqueueAiTask(params: Parameters<StoragePort["enqueueAiTask"]>[0]): DomainResult<ReturnType<StoragePort["enqueueAiTask"]>> {
+    try {
+      const task = this.storage.enqueueAiTask(params);
+      return okResult(task, [{ kind: "schedule_ai_task", taskId: task.taskId, taskKind: task.kind }]);
+    } catch (err) {
+      return errResult("AI_TASK_ENQUEUE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listAiTasks(limit?: number): DomainResult<ReturnType<StoragePort["listAiTasks"]>> {
+    try {
+      return okResult(this.storage.listAiTasks(limit));
+    } catch (err) {
+      return errResult("AI_TASK_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  leaseNextAiTask(
+    options?: Parameters<StoragePort["leaseNextAiTask"]>[0],
+  ): DomainResult<ReturnType<StoragePort["leaseNextAiTask"]>> {
+    try {
+      return okResult(this.storage.leaseNextAiTask(options));
+    } catch (err) {
+      return errResult("AI_TASK_LEASE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  completeAiTask(taskId: string, actualUnits: number, result: Record<string, unknown>): DomainResult<true> {
+    try {
+      this.storage.completeAiTask(taskId, actualUnits, result);
+      return okResult(true);
+    } catch (err) {
+      return errResult("AI_TASK_COMPLETE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  parkAiTask(taskId: string, reasonCode: string, detail: Record<string, unknown>): DomainResult<true> {
+    try {
+      this.storage.parkAiTask(taskId, reasonCode, detail);
+      return okResult(true);
+    } catch (err) {
+      return errResult("AI_TASK_PARK_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * v2.7 B3 — resume or dismiss a `parked` AI task (`EngineForPanel` ONLY; never on `EngineForTools`).
+   *
+   * The parking path existed since v2.1 but had no way back: `AiTaskWorker` could only park, and the
+   * `resolved_by / resolved_at / resolution` columns plus `sf_ai_pending.resolution` were never
+   * written by any code path. Recovery is explicit and human-audited — requeueing a task the worker
+   * parked due to exhausted quota is a decision, not a retry loop. `requeue` immediately wakes the
+   * worker through the `schedule_ai_task` effect.
+   */
+  unparkAiTask(
+    taskId: string,
+    action: "requeue" | "dismiss",
+    actorId: string,
+    note?: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{
+    readonly taskId: string;
+    readonly status: string;
+    readonly resolution: string;
+    readonly action: "requeue" | "dismiss";
+    readonly resolvedAt: string;
+    readonly pendingClosed: number;
+    readonly eventId: string;
+  }> {
+    const cleanId = typeof taskId === "string" ? taskId.trim() : "";
+    if (!cleanId) return errResult("INVALID_TASK_ID", "AI 任务 ID 不能为空");
+    if (action !== "requeue" && action !== "dismiss") {
+      return errResult("INVALID_UNPARK_ACTION", `不支持的任务恢复动作：${String(action)}`);
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:evolution",
+      delegationRef: `ai_task:${cleanId}`,
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const res = this.storage.resolveParkedAiTask(cleanId, action, attr.actorId, note);
+      if (!res.ok) return errResult(res.code, res.message);
+      const traceId = nextId("trace");
+      const eventId = this.storage.runControlTx(() => {
+        const evt = this.storage.appendEvent({
+          type: "ai_task.unparked",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "ai_task", id: cleanId },
+          payload: {
+            action,
+            resolution: res.resolution,
+            previousParkReason: null,
+            pendingClosed: res.pendingClosed,
+            note: note ?? "",
+          },
+          refs: [{ kind: "ai_task", id: cleanId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: `ai_task.${action}`,
+          targetKind: "ai_task",
+          targetId: cleanId,
+          decision: "allow",
+          reason: `${action}: ${note?.trim() || res.resolution}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return evt.eventId;
+      });
+      const effects: Effect[] =
+        action === "requeue"
+          ? [
+              { kind: "schedule_ai_task", taskId: cleanId, taskKind: res.task.kind },
+              { kind: "refresh_panel", scope: "evolution" },
+            ]
+          : [{ kind: "refresh_panel", scope: "evolution" }];
+      return okResult(
+        {
+          taskId: cleanId,
+          status: res.task.status,
+          resolution: res.resolution,
+          action,
+          resolvedAt: res.resolvedAt,
+          pendingClosed: res.pendingClosed,
+          eventId,
+        },
+        effects,
+      );
+    } catch (err) {
+      return errResult("AI_TASK_UNPARK_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Human Gate ONLY (NOT exposed on `EngineForTools`): standalone high-risk approval decision. */
+  decideHighRiskApproval(params: {
+    readonly approvalId: string;
+    readonly decision: "approved" | "rejected";
+    readonly actorId: string;
+    readonly note?: string;
+    readonly actorKind?: ActorKind;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<{ readonly approvalId: string; readonly decision: "approved" | "rejected" }> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId: params.actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: `approval:${params.approvalId}`,
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const ok = this.storage.runControlTx(() => {
+        const decided = this.storage.decideHighRiskApproval(params);
+        if (!decided) return false;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "approval.high_risk_decided",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "approval", id: params.approvalId },
+          payload: {
+            approvalId: params.approvalId,
+            decision: params.decision,
+            note: params.note ?? "",
+          },
+          refs: [{ kind: "approval", id: params.approvalId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: params.decision === "approved" ? "approval.high_risk.approve" : "approval.high_risk.reject",
+          targetKind: "approval",
+          targetId: params.approvalId,
+          decision: params.decision === "approved" ? "allow" : "deny",
+          reason: params.note || "high_risk_human_gate",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return true;
+      });
+      if (!ok) return errResult("APPROVAL_NOT_FOUND", `未找到待处理高风险审批单：${params.approvalId}`);
+      return okResult(
+        { approvalId: params.approvalId, decision: params.decision },
+        [{ kind: "refresh_panel", scope: "evolution" }],
+      );
+    } catch (err) {
+      return errResult("APPROVAL_DECIDE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // ── v2.7 C2 (#7) Destructive System Intents ───────────────────────────────
+
+  /**
+   * Files a destructive intent. Any subject kind may *request* one; the row always starts
+   * `phase = "pending"` and a BOT can never move it further — that is `decideDestructiveIntent`'s
+   * human-only job. `evaluatePolicy("system.destructive")` is still consulted so an explicit DENY
+   * policy can veto even the request (Layer 2 overrides everything).
+   */
+  createDestructiveIntent(params: {
+    readonly subjectId: string;
+    readonly reason: string;
+    readonly requestedBy: string;
+    readonly actorKind?: ActorKind;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<DestructiveIntentView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "worker",
+      actorId: params.requestedBy,
+      recordedBy: "domain:destructive_intent",
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const verdict = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "system.destructive",
+        scopeKind: "memory_scope",
+        scopeId: params.subjectId,
+        humanApprovalVerified: false,
+        reason: params.reason,
+        auditAction: "system.destructive.request",
+        auditTargetKind: "destructive_intent",
+        auditTargetId: params.subjectId,
+        attribution: attr,
+      });
+      if (verdict.ok && !verdict.data.allowed && verdict.data.layer === "L2_explicit_deny") {
+        return errResult("POLICY_DENIED", verdict.data.reason);
+      }
+      const created = this.storage.createDestructiveIntent({
+        action: "memory.forget",
+        subjectId: params.subjectId,
+        reason: params.reason,
+        requestedBy: attr.actorId,
+      });
+      if (!created.ok) return errResult(created.code, created.message);
+      const traceId = nextId("trace");
+      this.storage.runControlTx(() => {
+        const evt = this.storage.appendEvent({
+          type: "destructive_intent.created",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "destructive_intent", id: created.intent.intentId },
+          payload: {
+            action: created.intent.action,
+            subjectKind: created.intent.subjectKind,
+            subjectId: created.intent.subjectId,
+            phase: created.intent.phase,
+          },
+          refs: [{ kind: "memory", id: created.intent.subjectId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "destructive.intent.create",
+          targetKind: "destructive_intent",
+          targetId: created.intent.intentId,
+          decision: "allow",
+          reason: `pending proposal only — BOT cannot self-approve (${params.reason || "no reason"})`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+      });
+      return okResult(created.intent, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("DESTRUCTIVE_INTENT_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Human Gate #7 — ONLY the owner may settle a destructive intent. `approve` really performs the
+   * forgetting (via the same human-gated `forgetMemory`) before the intent flips to `deleted`; if the
+   * forgetting fails the intent is closed as `failed` with the blocking error code, never as approved.
+   */
+  decideDestructiveIntent(params: {
+    readonly intentId: string;
+    readonly decision: "approve" | "reject";
+    readonly actorId: string;
+    readonly note?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<{ readonly intent: DestructiveIntentView; readonly forgot: boolean }> {
+    const cleanId = typeof params.intentId === "string" ? params.intentId.trim() : "";
+    if (!cleanId) return errResult("INTENT_NOT_FOUND", "破坏性意向 ID 不能为空");
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId: params.actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: `destructive_intent:${cleanId}`,
+      override: params.attribution,
+    });
+    try {
+      // Identity gate FIRST: a BOT must never be able to approve a destructive intent, even when a
+      // permissive policy exists. The policy layer below is the second, independent defence.
+      if (attr.actorKind !== "human") {
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "destructive.intent.decide",
+          targetKind: "destructive_intent",
+          targetId: cleanId,
+          decision: "deny",
+          reason: `HUMAN_GATE_REQUIRED: 破坏性意向只能由人类所有者裁决（actorKind=${attr.actorKind}）`,
+          traceId: nextId("trace"),
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return errResult("HUMAN_GATE_REQUIRED", "破坏性系统意向只能由人类所有者裁决，BOT 不得自批");
+      }
+      // Four-cell attribution applies to the HUMAN decision that actually executes: no signature,
+      // no destruction. (BOT callers were already refused above with HUMAN_GATE_REQUIRED.)
+      const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+      if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+      const verdict = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "system.destructive",
+        scopeKind: "memory_scope",
+        scopeId: cleanId,
+        humanApprovalVerified:
+          params.humanApprovalVerified ?? attr.actorKind === "human",
+        reason: params.note,
+        auditAction: "system.destructive",
+        auditTargetKind: "destructive_intent",
+        auditTargetId: cleanId,
+        attribution: attr,
+      });
+      if (!verdict.ok) return errResult("POLICY_EVAL_FAILED", verdict.message);
+      if (!verdict.data.allowed) {
+        return errResult(
+          verdict.data.requiresHumanGate ? "HUMAN_GATE_REQUIRED" : "POLICY_DENIED",
+          verdict.data.reason,
+        );
+      }
+      const existing = this.storage.getDestructiveIntent(cleanId);
+      if (!existing) return errResult("INTENT_NOT_FOUND", `未找到破坏性意向：${cleanId}`);
+      if (existing.phase !== "pending") {
+        return errResult("INTENT_NOT_PENDING", `意向 ${cleanId} 已结算（phase=${existing.phase}）`);
+      }
+
+      let forgot = false;
+      if (params.decision === "approve") {
+        const forget = this.forgetMemory(
+          existing.subjectId,
+          existing.reason || "破坏性意向经人类批准后执行永久遗忘",
+          attr.actorId,
+          { actorKind: "human", humanApprovalVerified: true, attribution: attr },
+        );
+        if (!forget.ok) {
+          this.storage.decideDestructiveIntent({
+            intentId: cleanId,
+            decision: "reject",
+            actorId: attr.actorId,
+            note: params.note,
+            errorCode: forget.code,
+          });
+          return errResult(forget.code, forget.message);
+        }
+        forgot = true;
+      }
+
+      const decided = this.storage.decideDestructiveIntent({
+        intentId: cleanId,
+        decision: params.decision,
+        actorId: attr.actorId,
+        note: params.note,
+      });
+      if (!decided.ok) return errResult(decided.code, decided.message);
+
+      const traceId = nextId("trace");
+      this.storage.runControlTx(() => {
+        const evt = this.storage.appendEvent({
+          type: "destructive_intent.decided",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "destructive_intent", id: cleanId },
+          payload: {
+            decision: params.decision,
+            phase: decided.intent.phase,
+            subjectId: existing.subjectId,
+            forgot,
+            note: params.note ?? "",
+          },
+          refs: [{ kind: "memory", id: existing.subjectId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "destructive.intent.decide",
+          targetKind: "destructive_intent",
+          targetId: cleanId,
+          decision: params.decision === "approve" ? "allow" : "deny",
+          reason: params.note || `destructive_intent_${params.decision}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+      });
+      return okResult(
+        { intent: decided.intent, forgot },
+        [{ kind: "refresh_panel", scope: "memory" }],
+      );
+    } catch (err) {
+      return errResult("DESTRUCTIVE_INTENT_DECIDE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listDestructiveIntents(filter?: {
+    readonly phase?: "pending" | "deleted" | "failed";
+    readonly limit?: number;
+  }): DomainResult<readonly DestructiveIntentView[]> {
+    try {
+      return okResult(this.storage.listDestructiveIntents(filter));
+    } catch (err) {
+      return errResult("DESTRUCTIVE_INTENT_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getVaultCategoryVocabulary(limit?: number): DomainResult<readonly VaultCategoryVocabularyItem[]> {
+    try {
+      return okResult(this.storage.getVaultCategoryVocabulary(limit));
+    } catch (err) {
+      return errResult("VAULT_VOCABULARY_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getAnalysisOverview(): DomainResult<AnalysisOverviewView> {
+    try {
+      const key = this.cacheGenerationScope("all");
+      const cached = this.analysisOverviewCache.get(key);
+      if (cached) return okResult(cached);
+      return okResult(this.analysisOverviewCache.set(key, this.storage.getAnalysisOverview()));
+    } catch (err) {
+      return errResult("ANALYSIS_OVERVIEW_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** All unfinished batches (running/queued) — exact table count, not the display window. */
+  getActiveAnalysisBatchCount(): DomainResult<number> {
+    try {
+      return okResult(this.storage.countActiveAnalysisBatches());
+    } catch (err) {
+      return errResult("ANALYSIS_ACTIVE_COUNT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  pullNextAnalysisBatch(params: {
+    readonly groupKind: AnalysisGroupKind;
+    readonly batchSize?: number;
+    readonly analystSessionUid?: string | null;
+    readonly order?: "newest" | "oldest";
+    readonly includeSubagents?: boolean;
+    readonly source?: "backend_runner" | "external_bot";
+  }): DomainResult<{ readonly batch: AnalysisBatchView; readonly items: ReadonlyArray<Record<string, unknown>> }> {
+    try {
+      const out = this.storage.pullNextAnalysisBatch(params);
+      return okResult(out, [{ kind: "refresh_panel", scope: "evolution" }]);
+    } catch (err) {
+      return errResult("ANALYSIS_PULL_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getAnalysisBatchOwner(batchId: string): DomainResult<{
+    readonly batchId: string;
+    readonly analystSessionUid: string | null;
+    readonly status: string;
+  } | null> {
+    try {
+      return okResult(this.storage.getAnalysisBatchOwner(batchId));
+    } catch (err) {
+      return errResult("BATCH_OWNER_READ_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  markSessionAnalyst(
+    sessionUidOrHostSid: string,
+    options?: { readonly host?: string; readonly botId?: string | null },
+  ): DomainResult<MarkSessionAnalystPortResult> {
+    try {
+      const res = this.storage.markSessionAnalyst(sessionUidOrHostSid, options);
+      return okResult(res);
+    } catch (err) {
+      return errResult("MARK_ANALYST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  reportAnalysisBatch(
+    params: Parameters<StoragePort["reportAnalysisBatch"]>[0] & {
+      readonly expectedSessionUid?: string | null;
+      readonly expectedHostSessionId?: string | null;
+    },
+  ): DomainResult<{
+    readonly batch: AnalysisBatchView;
+    readonly classificationsSaved: number;
+    readonly triageSaved: number;
+    readonly proposalsCreated: number;
+  }> {
+    try {
+      // Batch ownership verification when caller supplies a trusted host session
+      const expectedUid = typeof params.expectedSessionUid === "string" ? params.expectedSessionUid.trim() : "";
+      const expectedHostSid = typeof params.expectedHostSessionId === "string" ? params.expectedHostSessionId.trim() : "";
+      if (expectedUid || expectedHostSid) {
+        const ownerInfo = this.storage.getAnalysisBatchOwner(params.batchId);
+        if (ownerInfo && ownerInfo.analystSessionUid && ownerInfo.analystSessionUid.trim().length > 0) {
+          const registeredOwner = ownerInfo.analystSessionUid.trim();
+          const ownerHostSid = this.storage.getHostSessionIdByUid(registeredOwner) ?? "";
+          const matches =
+            (expectedUid.length > 0 && registeredOwner === expectedUid)
+            || (expectedHostSid.length > 0 && (registeredOwner === expectedHostSid || ownerHostSid === expectedHostSid));
+          if (!matches) {
+            this.storage.appendAudit({
+              actorKind: "bot",
+              actorId: params.actorId || "unknown",
+              action: "analysis.batch.report_owner_mismatch",
+              targetKind: "analysis_batch",
+              targetId: params.batchId,
+              decision: "deny",
+              reason: `批次 ${params.batchId} 归属会话 ${registeredOwner}，拒绝越权回写（caller=${expectedUid || expectedHostSid}）`,
+              traceId: nextId("trace"),
+              onBehalfOf: null,
+              recordedBy: "domain:analysis_report",
+              delegationRef: expectedHostSid || expectedUid,
+            });
+            return errResult(
+              "BATCH_OWNER_MISMATCH",
+              `该分析批次归属于其他分析会话，禁止越权回写结果`,
+            );
+          }
+        }
+      }
+
+      const res = this.storage.reportAnalysisBatch(params);
+      if (!res.ok) return errResult(res.code, res.message);
+      this.storage.appendEvent({
+        type: "analysis.batch_reported",
+        actor: { kind: "worker", id: params.actorId },
+        subject: { kind: "analysis_batch", id: res.batch.batchId },
+        payload: {
+          groupKind: res.batch.groupKind,
+          classificationsSaved: res.classificationsSaved,
+          triageSaved: res.triageSaved,
+          proposalsCreated: res.proposalsCreated,
+        },
+        refs: [{ kind: "analysis_batch", id: res.batch.batchId }],
+        traceId: nextId("trace"),
+      });
+      // v2.7 B1: analysis-batch proposals are created deep inside storage, so this is the only place
+      // the engine can notice them becoming ready. Without this, the single most common production
+      // proposer (`analysis:<batchId>`) would still never deliver a ready card or attention row.
+      const effects: Effect[] = [{ kind: "refresh_panel", scope: "evolution" }];
+      if (res.proposalsCreated > 0) {
+        effects.push(...this.collectReadyProposalEffects(`analysis:${res.batch.batchId}`));
+      }
+      return okResult(
+        {
+          batch: res.batch,
+          classificationsSaved: res.classificationsSaved,
+          triageSaved: res.triageSaved,
+          proposalsCreated: res.proposalsCreated,
+        },
+        effects,
+      );
+    } catch (err) {
+      return errResult("ANALYSIS_REPORT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  updateAnalysisBatchProgress(
+    batchId: string,
+    patch: Parameters<StoragePort["updateAnalysisBatchProgress"]>[1],
+  ): DomainResult<AnalysisBatchView> {
+    try {
+      const updated = this.storage.updateAnalysisBatchProgress(batchId, patch);
+      if (!updated) return errResult("BATCH_NOT_FOUND", `未找到分析批次：${batchId}`);
+      const effects: Effect[] = [{ kind: "refresh_panel", scope: "evolution" }];
+      // Progress ticks are where the analysis runner actually creates proposals, so the ready
+      // announcement must ride this path too (idempotent via the announced-id set).
+      if (Array.isArray(patch.proposals) && patch.proposals.length > 0) {
+        effects.push(...this.collectReadyProposalEffects(`analysis:${batchId}`));
+      }
+      return okResult(updated, effects);
+    } catch (err) {
+      return errResult("ANALYSIS_PROGRESS_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  failAnalysisBatch(
+    batchId: string,
+    errorMessage: string,
+    processedCount?: number,
+    phase: "failed" | "aborted" = "failed",
+  ): DomainResult<AnalysisBatchView> {
+    try {
+      const updated = this.storage.failAnalysisBatch(batchId, errorMessage, processedCount, phase);
+      if (!updated) return errResult("BATCH_NOT_FOUND", `未找到分析批次：${batchId}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "evolution" }]);
+    } catch (err) {
+      return errResult("ANALYSIS_FAIL_UPDATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  reapStaleAnalysisBatches(
+    activeBatchIds: ReadonlySet<string>,
+    staleMs?: number,
+    options?: { readonly onlyBackendRunner?: boolean },
+  ): DomainResult<number> {
+    try {
+      return okResult(this.storage.reapStaleAnalysisBatches(activeBatchIds, staleMs, options));
+    } catch (err) {
+      return errResult("ANALYSIS_REAP_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  interruptRunningBatchesOnDispose(
+    activeBatchIds?: ReadonlySet<string>,
+    reason?: string,
+  ): DomainResult<number> {
+    try {
+      return okResult(this.storage.interruptRunningBatchesOnDispose(activeBatchIds, reason));
+    } catch (err) {
+      return errResult("ANALYSIS_INTERRUPT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // ── M5: External Executors, 6-Layer Policies, Budgets, Backups & Flagship Preset
+
+  listExecutors(): DomainResult<readonly ExecutorView[]> {
+    try {
+      return okResult(this.storage.listExecutors());
+    } catch (err) {
+      return errResult("EXECUTOR_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getExecutor(executorId: string): DomainResult<ExecutorView> {
+    try {
+      const e = this.storage.getExecutor(executorId);
+      if (!e) return errResult("EXECUTOR_NOT_FOUND", `Executor not found: ${executorId}`);
+      return okResult(e);
+    } catch (err) {
+      return errResult("EXECUTOR_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  upsertExecutor(
+    input: Parameters<StoragePort["upsertExecutor"]>[0],
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<ExecutorView> {
+    if (!input.name || input.name.trim().length === 0) {
+      return errResult("INVALID_EXECUTOR_NAME", "Executor name is required");
+    }
+    const valid = validateExecutorCommand(input.kind, input.command ?? "");
+    if (!valid.ok) {
+      return errResult("INVALID_EXECUTOR_COMMAND", valid.reason ?? "Invalid executor command");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:executors",
+      override: options?.attribution,
+    });
+    try {
+      const saved = this.storage.runControlTx(() => {
+        const ex = this.storage.upsertExecutor(input);
+        this.storage.appendEvent({
+          type: "executor.upserted",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "executor", id: ex.executorId },
+          payload: { kind: ex.kind, name: ex.name, enabled: ex.enabled, capabilityTier: ex.capabilityTier },
+          refs: [{ kind: "executor", id: ex.executorId }],
+          traceId: nextId("trace"),
+        });
+        return ex;
+      });
+      return okResult(saved, [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("EXECUTOR_UPSERT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  recordExecutorProbe(executorId: string, status: ExecutorProbeStatus, detail: string): DomainResult<ExecutorView> {
+    try {
+      const updated = this.storage.updateExecutorProbe(executorId, status, detail);
+      if (!updated) return errResult("EXECUTOR_NOT_FOUND", `Executor not found: ${executorId}`);
+      return okResult(updated, [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("EXECUTOR_PROBE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  deleteExecutor(
+    executorId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly deleted: boolean }> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:executors",
+      override: options?.attribution,
+    });
+    try {
+      const deleted = this.storage.runControlTx(() => {
+        const ok = this.storage.deleteExecutor(executorId);
+        if (!ok) return false;
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "executor.delete",
+          targetKind: "executor",
+          targetId: executorId,
+          decision: "allow",
+          reason: "owner_deleted_executor",
+          traceId: nextId("trace"),
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return true;
+      });
+      if (!deleted) return errResult("EXECUTOR_NOT_FOUND", `Executor not found: ${executorId}`);
+      return okResult({ deleted: true }, [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("EXECUTOR_DELETE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listPolicies(): DomainResult<readonly PolicyView[]> {
+    try {
+      return okResult(this.storage.listPolicies());
+    } catch (err) {
+      return errResult("POLICY_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  createPolicy(
+    input: Parameters<StoragePort["createPolicy"]>[0] & {
+      readonly actorKind?: ActorKind;
+      readonly attribution?: Partial<AttributionEnvelope>;
+    },
+  ): DomainResult<PolicyView> {
+    if (!input.subjectId.trim() || !input.capability.trim()) {
+      return errResult("INVALID_POLICY", "Policy subjectId and capability are required");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: input.actorKind ?? "human",
+      actorId: input.grantedBy,
+      recordedBy: "panel:policies",
+      override: input.attribution,
+    });
+    try {
+      const created = this.storage.runControlTx(() => {
+        const pol = this.storage.createPolicy(input);
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "policy.created",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "policy", id: pol.policyId },
+          payload: {
+            subjectKind: pol.subjectKind,
+            subjectId: pol.subjectId,
+            capability: pol.capability,
+            effect: pol.effect,
+          },
+          refs: [{ kind: "policy", id: pol.policyId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "policy.create",
+          targetKind: "policy",
+          targetId: pol.policyId,
+          decision: "allow",
+          reason: pol.reason ?? "owner_policy_grant",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return pol;
+      });
+      return okResult(created, [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("POLICY_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  revokePolicy(
+    policyId: string,
+    actorId: string,
+    reason?: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<PolicyView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:policies",
+      override: options?.attribution,
+    });
+    try {
+      const revoked = this.storage.runControlTx(() => {
+        const pol = this.storage.revokePolicy(policyId, reason);
+        if (!pol) return null;
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "policy.revoke",
+          targetKind: "policy",
+          targetId: policyId,
+          decision: "allow",
+          reason: reason || "owner_policy_revoke",
+          traceId: nextId("trace"),
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return pol;
+      });
+      if (!revoked) return errResult("POLICY_NOT_FOUND", `Active policy not found: ${policyId}`);
+      return okResult(revoked, [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("POLICY_REVOKE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  evaluatePolicy(
+    input: SixLayerPolicyInput & {
+      readonly auditAction?: string;
+      readonly auditTargetKind?: string;
+      readonly auditTargetId?: string;
+      readonly writeAudit?: boolean;
+      readonly attribution?: Partial<AttributionEnvelope>;
+    },
+  ): DomainResult<SixLayerPolicyVerdict> {
+    try {
+      const policies = this.storage.listPolicies();
+      const verdict = evaluateSixLayerPolicy(policies, input);
+      if (input.writeAudit !== false) {
+        const attr = resolveAttributionEnvelope({
+          actorKind: input.actorKind,
+          actorId: input.actorId,
+          recordedBy: "domain:policy_eval",
+          delegationRef: verdict.matchedPolicyId,
+          override: input.attribution,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: input.auditAction ?? input.capability,
+          targetKind: input.auditTargetKind ?? input.scopeKind,
+          targetId: input.auditTargetId ?? input.scopeId,
+          decision: verdict.allowed ? "allow" : "deny",
+          reason: `[${verdict.layer}] ${verdict.reason}`,
+          traceId: nextId("trace"),
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef ?? verdict.matchedPolicyId,
+        });
+      }
+      return okResult(verdict);
+    } catch (err) {
+      return errResult("POLICY_EVAL_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Records an immutable deny row in `sf_audit` when a tool call attempts BOT/human identity spoofing. */
+  recordToolSpoofAudit(params: {
+    readonly toolName: string;
+    readonly hostSessionId?: string | null;
+    readonly actualBotId?: string | null;
+    readonly claimedBotId?: string | null;
+    readonly delegationRef?: string | null;
+    readonly reason: string;
+  }): DomainResult<{ readonly auditId: string }> {
+    try {
+      const actorId =
+        params.actualBotId?.trim()
+        || (params.hostSessionId ? `session:${params.hostSessionId}` : "")
+        || params.claimedBotId?.trim()
+        || "unknown";
+      const audit = this.storage.appendAudit({
+        actorKind: "bot",
+        actorId,
+        action: `tool.${params.toolName}.actor_spoof`,
+        targetKind: "tool",
+        targetId: params.toolName,
+        decision: "deny",
+        reason: params.reason,
+        traceId: nextId("trace"),
+        onBehalfOf: null,
+        recordedBy: `tool:${params.toolName}`,
+        delegationRef: params.delegationRef ?? params.hostSessionId ?? null,
+      });
+      return okResult(audit);
+    } catch (err) {
+      return errResult("AUDIT_WRITE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  requestOutboundApproval(params: {
+    readonly executorId: string;
+    readonly summary: string;
+    readonly requestedBy: string;
+  }): DomainResult<{ readonly approvalId: string; readonly status: string }> {
+    try {
+      return okResult(this.storage.createOutboundApproval(params));
+    } catch (err) {
+      return errResult("OUTBOUND_APPROVAL_REQUEST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  approveOutboundRequest(
+    approvalId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly approved: boolean }> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: `approval:${approvalId}`,
+      override: options?.attribution,
+    });
+    try {
+      const ok = this.storage.runControlTx(() => {
+        const approved = this.storage.approveOutboundRequest(approvalId, attr.actorId);
+        if (!approved) return false;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "executor.outbound_approved",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "approval", id: approvalId },
+          payload: { approvalId },
+          refs: [{ kind: "approval", id: approvalId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "executor.outbound.approve",
+          targetKind: "approval",
+          targetId: approvalId,
+          decision: "allow",
+          reason: "layer5_human_gate_approved",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return true;
+      });
+      if (!ok) return errResult("APPROVAL_NOT_FOUND", `Pending outbound approval not found: ${approvalId}`);
+      return okResult({ approved: true });
+    } catch (err) {
+      return errResult("OUTBOUND_APPROVE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  verifyOutboundApproval(approvalId: string, executorId: string): boolean {
+    try {
+      return this.storage.isOutboundApprovalVerified(approvalId, executorId);
+    } catch {
+      return false;
+    }
+  }
+
+  // ── M5 Attention Queue & Downgrade Lifecycle ─────────────────────────────
+
+  enqueueAttentionNotification(
+    input: EnqueueAttentionInput,
+  ): DomainResult<EnqueueAttentionResult> {
+    if (!input.targetId || input.targetId.trim().length === 0) {
+      return errResult("INVALID_ATTENTION_TARGET", "targetId is required");
+    }
+    try {
+      const res = this.storage.enqueueAttention(input);
+      return okResult(res, [{ kind: "refresh_panel", scope: "overview" }]);
+    } catch (err) {
+      return errResult(
+        "ATTENTION_ENQUEUE_FAILED",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  getAttentionItem(attentionId: string): DomainResult<AttentionItemView | null> {
+    const cleanId = typeof attentionId === "string" ? attentionId.trim() : "";
+    if (!cleanId) {
+      return errResult("INVALID_ATTENTION_ID", "attentionId is required");
+    }
+    try {
+      return okResult(this.storage.getAttentionItem(cleanId));
+    } catch (err) {
+      return errResult(
+        "ATTENTION_READ_FAILED",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  listAttentionItems(
+    filter?: ListAttentionFilter,
+  ): DomainResult<readonly AttentionItemView[]> {
+    try {
+      return okResult(this.storage.listAttentionItems(filter));
+    } catch (err) {
+      return errResult(
+        "ATTENTION_LIST_FAILED",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  markAttentionDelivered(
+    attentionId: string,
+    patch?: UpdateAttentionStatusPatch,
+  ): DomainResult<{ readonly item: AttentionItemView; readonly downgradeLevel: number }> {
+    const cleanId = typeof attentionId === "string" ? attentionId.trim() : "";
+    if (!cleanId) {
+      return errResult("INVALID_ATTENTION_ID", "attentionId is required");
+    }
+    try {
+      const updated = this.storage.updateAttentionStatus(cleanId, "delivered", patch);
+      if (!updated) {
+        return errResult("ATTENTION_NOT_FOUND", `Attention item not found: ${cleanId}`);
+      }
+      return okResult(updated, [{ kind: "refresh_panel", scope: "overview" }]);
+    } catch (err) {
+      return errResult(
+        "ATTENTION_UPDATE_FAILED",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  ackAttentionItem(
+    attentionId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly item: AttentionItemView; readonly downgradeLevel: number }> {
+    const cleanId = typeof attentionId === "string" ? attentionId.trim() : "";
+    if (!cleanId) {
+      return errResult("INVALID_ATTENTION_ID", "attentionId is required");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:attention",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const res = this.storage.updateAttentionStatus(cleanId, "acked");
+        if (!res) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "attention.acked",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "attention", id: cleanId },
+          payload: { topicKey: res.item.topicKey, downgradeLevel: res.downgradeLevel },
+          refs: [{ kind: "attention", id: cleanId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "attention.ack",
+          targetKind: "attention",
+          targetId: cleanId,
+          decision: "allow",
+          reason: "attention_acked_by_owner",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return res;
+      });
+      if (!updated) {
+        return errResult("ATTENTION_NOT_FOUND", `Attention item not found: ${cleanId}`);
+      }
+      return okResult(updated, [{ kind: "refresh_panel", scope: "overview" }]);
+    } catch (err) {
+      return errResult(
+        "ATTENTION_ACK_FAILED",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  dismissAttentionItem(
+    attentionId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly item: AttentionItemView; readonly downgradeLevel: number }> {
+    const cleanId = typeof attentionId === "string" ? attentionId.trim() : "";
+    if (!cleanId) {
+      return errResult("INVALID_ATTENTION_ID", "attentionId is required");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:attention",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) {
+      return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    }
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const res = this.storage.updateAttentionStatus(cleanId, "dismissed");
+        if (!res) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "attention.dismissed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "attention", id: cleanId },
+          payload: { topicKey: res.item.topicKey, downgradeLevel: res.downgradeLevel },
+          refs: [{ kind: "attention", id: cleanId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "attention.dismiss",
+          targetKind: "attention",
+          targetId: cleanId,
+          decision: "allow",
+          reason: `attention_dismissed_downgrade_level_${res.downgradeLevel}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return res;
+      });
+      if (!updated) {
+        return errResult("ATTENTION_NOT_FOUND", `Attention item not found: ${cleanId}`);
+      }
+      return okResult(updated, [{ kind: "refresh_panel", scope: "overview" }]);
+    } catch (err) {
+      return errResult(
+        "ATTENTION_DISMISS_FAILED",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+  }
+
+  listAudits(limit?: number): DomainResult<readonly AuditRowView[]> {
+    try {
+      return okResult(this.storage.listAudits(limit));
+    } catch (err) {
+      return errResult("AUDIT_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listBudgets(): DomainResult<readonly AiBudgetView[]> {
+    try {
+      return okResult(this.storage.listBudgets());
+    } catch (err) {
+      return errResult("BUDGET_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  setBudgetLimit(
+    scope: string,
+    limitUnits: number,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<AiBudgetView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:settings",
+      override: options?.attribution,
+    });
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const b = this.storage.setBudgetLimit(scope, limitUnits);
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "budget.update",
+          targetKind: "budget",
+          targetId: b.scope,
+          decision: "allow",
+          reason: `limit_units=${b.limitUnits}`,
+          traceId: nextId("trace"),
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return b;
+      });
+      return okResult(updated, [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("BUDGET_UPDATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * v2.7 B4 — record one decider routing call.
+   *
+   * Deliberately does NOT write an `sf_audit` row: this fires on every LLM request (analysis groups
+   * call it many times per batch), so auditing each one would bury the governance trail the way an
+   * unconditional `upsertSession` audit would. `sf_decider_calls` is its own ledger.
+   */
+  recordDeciderCall(params: {
+    readonly decidedKind: "human" | "decider";
+    readonly decidedBy: string;
+    readonly deciderId?: string | null;
+    readonly targetKind: string;
+    readonly targetRef: string;
+    readonly decision: string;
+    readonly basisRef: string;
+    readonly evidence?: Record<string, unknown>;
+  }): DomainResult<{ readonly callId: string }> {
+    try {
+      return okResult(this.storage.recordDeciderCall(params));
+    } catch (err) {
+      return errResult("DECIDER_CALL_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listDeciders(): DomainResult<readonly DeciderView[]> {
+    try {
+      return okResult(this.storage.listDeciders());
+    } catch (err) {
+      return errResult("DECIDER_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  upsertDecider(
+    input: Parameters<StoragePort["upsertDecider"]>[0],
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<DeciderView> {
+    const cleanKind = input.kind.trim();
+    if (!cleanKind || !input.targetRef.trim()) {
+      return errResult("INVALID_DECIDER", "决策器用途与目标模型不能为空");
+    }
+    if (!isValidDeciderKind(cleanKind)) {
+      return errResult(
+        "INVALID_DECIDER_KIND",
+        `不支持的决策器用途「${cleanKind}」，仅允许受控枚举：${DECIDER_KINDS.join(" / ")}`,
+      );
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:settings",
+      override: options?.attribution,
+    });
+    try {
+      const saved = this.storage.runControlTx(() => {
+        const dec = this.storage.upsertDecider({ ...input, kind: cleanKind });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "decider.upsert",
+          targetKind: "decider",
+          targetId: dec.deciderId,
+          decision: "allow",
+          reason: `${dec.kind}:${dec.targetRef}`,
+          traceId: nextId("trace"),
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return dec;
+      });
+      return okResult(saved, [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("DECIDER_UPSERT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Human Gate ONLY (ONLY exposed on `EngineForPanel`, NEVER on `EngineForTools`).
+   *
+   * FK-safe decider deletion in ONE control transaction:
+   *  - refuses (`DECIDER_IN_USE`) while a `running` AI task still references the decider, because
+   *    detaching that FK would violate `sf_ai_tasks`' CHECK constraint and break the in-flight task;
+   *  - otherwise detaches every non-running task (history keeps `target_kind` / `target_ref`),
+   *    deletes the row, and writes the full four-slot trace (`sf_events` + `sf_audit`).
+   */
+  deleteDecider(
+    deciderId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly deciderId: string; readonly detachedTaskCount: number }> {
+    const cleanId = typeof deciderId === "string" ? deciderId.trim() : "";
+    if (!cleanId) {
+      return errResult("INVALID_DECIDER_ID", "决策器 ID 不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:settings",
+      override: options?.attribution,
+    });
+    try {
+      const outcome = this.storage.runControlTx(() => {
+        const result = this.storage.deleteDecider(cleanId);
+        if (!result.ok) return result;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "decider.deleted",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "decider", id: cleanId },
+          payload: {
+            deciderId: cleanId,
+            kind: result.deleted.kind,
+            tierTag: result.deleted.tierTag,
+            targetKind: result.deleted.targetKind,
+            targetRef: result.deleted.targetRef,
+            detachedTasks: result.detachedTasks,
+          },
+          refs: [{ kind: "decider", id: cleanId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "decider.delete",
+          targetKind: "decider",
+          targetId: cleanId,
+          decision: "allow",
+          reason: `${result.deleted.kind}:${result.deleted.targetRef} (detachedTasks=${String(result.detachedTasks)})`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return result;
+      });
+      if (!outcome.ok) {
+        if (outcome.code === "DECIDER_IN_USE") {
+          return errResult(
+            "DECIDER_IN_USE",
+            `决策器仍被 ${String(outcome.runningTasks)} 个运行中的 AI 任务引用，请等待任务结束或先中止任务`,
+          );
+        }
+        return errResult("DECIDER_NOT_FOUND", `决策器不存在：${cleanId}`);
+      }
+      return okResult(
+        { deciderId: cleanId, detachedTaskCount: outcome.detachedTasks },
+        [{ kind: "refresh_panel", scope: "settings" }],
+      );
+    } catch (err) {
+      return errResult("DECIDER_DELETE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async runBackup(
+    actorId: string,
+    options?: CallAttributionOptions & RunOnlineBackupPortOptions,
+  ): Promise<DomainResult<TieredBackupManifestPortView>> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:settings",
+      override: options?.attribution,
+    });
+    try {
+      const manifest = await this.storage.runOnlineBackup({
+        includeCorpus: options?.includeCorpus,
+        corpusDbPath: options?.corpusDbPath,
+        corpusVolumesSummary: options?.corpusVolumesSummary,
+      });
+      this.storage.runControlTx(() => {
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "system.backup.completed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "backup", id: manifest.backupId },
+          payload: {
+            backupId: manifest.backupId,
+            fileCount: manifest.files.length,
+            includeCorpus: manifest.includeCorpus !== false,
+            mode: manifest.mode ?? "full",
+            totalBytes: manifest.files.reduce((sum, f) => sum + f.sizeBytes, 0),
+          },
+          refs: [{ kind: "backup", id: manifest.backupId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "system.backup",
+          targetKind: "backup",
+          targetId: manifest.backupId,
+          decision: "allow",
+          reason: `online sqlite.backup (${manifest.files.length} files, mode=${manifest.mode ?? "full"})`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+      });
+      return okResult(manifest, [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("BACKUP_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listBackups(): DomainResult<readonly TieredBackupManifestPortView[]> {
+    try {
+      return okResult(this.storage.listBackups());
+    } catch (err) {
+      return errResult("BACKUP_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // ── v2.5 Corpus v3 Governance, Access Audit, Ingest Tokens & Adapters ────
+
+  private readEffectiveTieringConfig(): CorpusTieringConfig {
+    try {
+      const raw = this.storage.getSetting("corpus_tiering");
+      if (!raw) return DEFAULT_CORPUS_TIERING_CONFIG;
+      const hotRetentionDays = Number(raw.hotRetentionDays);
+      const hotMaxBytes = Number(raw.hotMaxBytes);
+      const toolSummaryRetentionDays = Number(raw.toolSummaryRetentionDays);
+      return {
+        hotRetentionDays:
+          Number.isFinite(hotRetentionDays) && hotRetentionDays >= 7 && hotRetentionDays <= 3650
+            ? Math.trunc(hotRetentionDays)
+            : DEFAULT_CORPUS_TIERING_CONFIG.hotRetentionDays,
+        hotMaxBytes:
+          Number.isFinite(hotMaxBytes) && hotMaxBytes >= 16 * 1024 * 1024
+            ? Math.trunc(hotMaxBytes)
+            : DEFAULT_CORPUS_TIERING_CONFIG.hotMaxBytes,
+        toolSummaryRetentionDays:
+          Number.isFinite(toolSummaryRetentionDays) && toolSummaryRetentionDays >= 1 && toolSummaryRetentionDays <= 3650
+            ? Math.trunc(toolSummaryRetentionDays)
+            : DEFAULT_CORPUS_TIERING_CONFIG.toolSummaryRetentionDays,
+        includeReasoning: raw.includeReasoning === true,
+      };
+    } catch {
+      return DEFAULT_CORPUS_TIERING_CONFIG;
+    }
+  }
+
+  getCorpusTieringConfig(): DomainResult<CorpusTieringConfig> {
+    return okResult(this.readEffectiveTieringConfig());
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  updateCorpusTieringConfig(
+    patch: Partial<CorpusTieringConfig>,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<CorpusTieringConfig> {
+    const cur = this.readEffectiveTieringConfig();
+    const next: CorpusTieringConfig = {
+      hotRetentionDays:
+        patch.hotRetentionDays !== undefined && Number.isFinite(patch.hotRetentionDays)
+          ? Math.max(7, Math.min(3650, Math.trunc(patch.hotRetentionDays)))
+          : cur.hotRetentionDays,
+      hotMaxBytes:
+        patch.hotMaxBytes !== undefined && Number.isFinite(patch.hotMaxBytes)
+          ? Math.max(16 * 1024 * 1024, Math.trunc(patch.hotMaxBytes))
+          : cur.hotMaxBytes,
+      toolSummaryRetentionDays:
+        patch.toolSummaryRetentionDays !== undefined && Number.isFinite(patch.toolSummaryRetentionDays)
+          ? Math.max(1, Math.min(3650, Math.trunc(patch.toolSummaryRetentionDays)))
+          : cur.toolSummaryRetentionDays,
+      includeReasoning:
+        typeof patch.includeReasoning === "boolean" ? patch.includeReasoning : cur.includeReasoning,
+    };
+    const res = this.updateSettings("corpus_tiering", { ...next }, actorId, options);
+    if (!res.ok) return errResult(res.code, res.message);
+    return okResult(next, res.effects);
+  }
+
+  searchCorpusCascade(params: CorpusCascadeSearchPortParams): DomainResult<CorpusCascadeSearchPortResult> {
+    try {
+      return okResult(this.storage.searchCorpusCascade(params));
+    } catch (err) {
+      return errResult("CORPUS_SEARCH_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  readCorpusSegmentWithContext(
+    segmentId: number,
+    volumeId?: string,
+    contextRadius?: number,
+  ): DomainResult<CorpusSegmentWithContextView> {
+    try {
+      const detail = this.storage.readCorpusSegmentWithContext(segmentId, volumeId, contextRadius);
+      if (!detail) return errResult("CORPUS_SEGMENT_NOT_FOUND", `未找到语料片段：${String(segmentId)}`);
+      return okResult(detail);
+    } catch (err) {
+      return errResult("CORPUS_READ_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getCorpusStorageStats(tieringConfig?: CorpusTieringConfig): DomainResult<CorpusStorageStatsView> {
+    try {
+      const effectiveConfig = tieringConfig ?? this.readEffectiveTieringConfig();
+      const cacheKey = engineCacheKey(
+        this.cacheGenerationScope("control+corpus"),
+        JSON.stringify(effectiveConfig),
+      );
+      const cached = this.corpusStatsCache.get(cacheKey);
+      if (cached) return okResult(cached);
+      return okResult(this.corpusStatsCache.set(cacheKey, this.storage.getCorpusStorageStats(effectiveConfig)));
+    } catch (err) {
+      return errResult("CORPUS_STATS_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listCorpusVolumes(): DomainResult<readonly CorpusVolumeView[]> {
+    try {
+      return okResult(this.storage.listCorpusVolumesWithDiskCheck());
+    } catch (err) {
+      return errResult("CORPUS_VOLUMES_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  checkCorpusFtsIntegrity(
+    options?: { readonly quick?: boolean },
+  ): DomainResult<CorpusFtsIntegrityView> {
+    try {
+      return okResult(this.runCorpusFtsIntegrityCheck(options));
+    } catch (err) {
+      return errResult("CORPUS_FTS_CHECK_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listCorpusSourceWatermarks(host?: string): DomainResult<readonly CorpusSourceWatermarkPortView[]> {
+    try {
+      return okResult(this.storage.listCorpusSourceWatermarks(host));
+    } catch (err) {
+      return errResult("CORPUS_WATERMARKS_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  isCorpusSessionTombstoned(host: string, sessionId: string): boolean {
+    try {
+      return this.storage.isCorpusSessionTombstoned(host, sessionId);
+    } catch {
+      return false;
+    }
+  }
+
+  isAnalystSessionId(sessionIdOrUid: string): boolean {
+    try {
+      return this.storage.isAnalystSessionId(sessionIdOrUid);
+    } catch {
+      return false;
+    }
+  }
+
+  resolveProjectIdByCwd(cwd: string | null | undefined): string | null {
+    try {
+      return this.storage.resolveProjectIdByCwd(cwd);
+    } catch {
+      return null;
+    }
+  }
+
+  recordCorpusAccess(input: {
+    readonly actorKind: string;
+    readonly actorId: string;
+    readonly botId?: string | null;
+    readonly sessionUid?: string | null;
+    readonly action: CorpusAccessAction;
+    readonly targetKind: string;
+    readonly targetRef: string;
+    readonly privacyTier?: CorpusPrivacyTier;
+    readonly decision: "allow" | "deny";
+    readonly reason?: string;
+  }): DomainResult<CorpusAccessLogView> {
+    try {
+      return okResult(this.storage.recordCorpusAccess(input));
+    } catch (err) {
+      return errResult("CORPUS_ACCESS_LOG_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listCorpusAccessLogs(
+    limit?: number,
+    filter?: {
+      readonly actorId?: string;
+      readonly botId?: string;
+      readonly action?: CorpusAccessAction;
+    },
+  ): DomainResult<readonly CorpusAccessLogView[]> {
+    try {
+      return okResult(this.storage.listCorpusAccessLogs(limit, filter));
+    } catch (err) {
+      return errResult("CORPUS_ACCESS_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  createIngestToken(
+    input: {
+      readonly name: string;
+      readonly botId?: string | null;
+      readonly channelKind: CorpusIngestTokenChannelKind;
+      readonly allowedHosts?: readonly string[];
+      readonly scopes?: readonly string[];
+    },
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<CreatedCorpusIngestToken> {
+    if (!input.name || input.name.trim().length === 0) {
+      return errResult("INVALID_TOKEN_NAME", "令牌名称不能为空");
+    }
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:corpus_tokens",
+      override: options?.attribution,
+    });
+    try {
+      const created = this.storage.runControlTx(() => {
+        const tok = this.storage.createIngestToken({ ...input, createdBy: attr.actorId });
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "corpus.token.created",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "ingest_token", id: tok.tokenId },
+          payload: { name: tok.name, channelKind: tok.channelKind, tokenPrefix: tok.tokenPrefix },
+          refs: [{ kind: "ingest_token", id: tok.tokenId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "corpus.token.create",
+          targetKind: "ingest_token",
+          targetId: tok.tokenId,
+          decision: "allow",
+          reason: `channel=${tok.channelKind}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return tok;
+      });
+      return okResult(created, [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("TOKEN_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  listIngestTokens(): DomainResult<readonly CorpusIngestTokenView[]> {
+    try {
+      return okResult(this.storage.listIngestTokens());
+    } catch (err) {
+      return errResult("TOKEN_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  revokeIngestToken(
+    tokenId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<CorpusIngestTokenView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:corpus_tokens",
+      override: options?.attribution,
+    });
+    try {
+      const revoked = this.storage.runControlTx(() => {
+        const tok = this.storage.revokeIngestToken(tokenId);
+        if (!tok) return null;
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "corpus.token.revoke",
+          targetKind: "ingest_token",
+          targetId: tokenId,
+          decision: "allow",
+          reason: "owner_revoked_token",
+          traceId: nextId("trace"),
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return tok;
+      });
+      if (!revoked) return errResult("TOKEN_NOT_FOUND", `未找到收录令牌：${tokenId}`);
+      return okResult(revoked, [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("TOKEN_REVOKE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  verifyIngestToken(
+    plainToken: string,
+    options?: { readonly host?: string; readonly requiredScope?: string },
+  ): DomainResult<CorpusIngestTokenView> {
+    try {
+      const res = this.storage.verifyIngestToken(plainToken, options);
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(res.token);
+    } catch (err) {
+      return errResult("TOKEN_VERIFY_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  upsertAdapterState(
+    input: Parameters<StoragePort["upsertAdapterState"]>[0],
+  ): DomainResult<CorpusAdapterStateView> {
+    try {
+      return okResult(this.storage.upsertAdapterState(input), [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("ADAPTER_STATE_UPSERT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listAdapterStates(): DomainResult<readonly CorpusAdapterStateView[]> {
+    try {
+      return okResult(this.storage.listAdapterStates());
+    } catch (err) {
+      return errResult("ADAPTER_STATE_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // ── v2.5 Managed Storage Locations, Relocation & Disk Self-Healing ───────
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  getStorageLocations(): DomainResult<StorageLocationsConfig> {
+    try {
+      return okResult(this.storage.getStorageLocations());
+    } catch (err) {
+      return errResult("STORAGE_LOCATIONS_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  preflightStorageRelocation(
+    kind: ManagedStorageKind,
+    targetPath: string,
+  ): DomainResult<RelocationPreflightResult> {
+    try {
+      return okResult(this.storage.preflightStorageRelocation(kind, targetPath));
+    } catch (err) {
+      return errResult("STORAGE_PREFLIGHT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  startStorageRelocation(
+    params: {
+      readonly kind: ManagedStorageKind;
+      readonly targetPath: string;
+      readonly cleanupSource?: boolean;
+      readonly actorId: string;
+    },
+    options?: CallAttributionOptions,
+  ): DomainResult<RelocationJobView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId: params.actorId,
+      recordedBy: "panel:storage_relocate",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.startStorageRelocation({ ...params, actorId: attr.actorId });
+      if (!res.ok) return errResult(res.code, res.message, res.issues ? { issues: res.issues } : undefined);
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: `storage.relocate.${params.kind}`,
+        targetKind: "storage",
+        targetId: res.job.jobId,
+        decision: "allow",
+        reason: `${res.job.sourcePath} -> ${res.job.targetPath}`,
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return okResult(res.job, [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("STORAGE_RELOCATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  getStorageRelocationJob(jobId: string): DomainResult<RelocationJobView> {
+    try {
+      const job = this.storage.getStorageRelocationJob(jobId);
+      if (!job) return errResult("RELOCATION_JOB_NOT_FOUND", `未找到存储迁移任务：${jobId}`);
+      return okResult(job);
+    } catch (err) {
+      return errResult("STORAGE_JOB_READ_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  getActiveStorageRelocationJob(): DomainResult<RelocationJobView | null> {
+    try {
+      return okResult(this.storage.getActiveStorageRelocationJob());
+    } catch (err) {
+      return errResult("STORAGE_JOB_READ_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  listStorageRelocationJobs(limit?: number): DomainResult<readonly RelocationJobView[]> {
+    try {
+      return okResult(this.storage.listStorageRelocationJobs(limit));
+    } catch (err) {
+      return errResult("STORAGE_JOBS_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  async waitForStorageRelocation(jobId?: string): Promise<DomainResult<RelocationJobView | null>> {
+    try {
+      return okResult(await this.storage.waitForStorageRelocation(jobId));
+    } catch (err) {
+      return errResult("STORAGE_WAIT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Owner Gate ONLY (NOT exposed on `EngineForTools`).
+   *
+   * v2.6: the reconcile walks up to 1,000 NTFS `existsSync()` probes (~808 ms on a cold disk) and is
+   * invoked on every entry into the memory page. It is now cached for a 60 s soft TTL keyed by
+   * `(memoryGen, corpusGen)`: any vault/corpus write, relocation, restore or delete invalidates it
+   * instantly, and `{ force: true }` bypasses the TTL entirely (panel "re-check disk" button).
+   */
+  reconcileManagedStorage(options?: {
+    readonly force?: boolean;
+  }): DomainResult<StorageReconcileReport> {
+    try {
+      const key = this.cacheGenerationScope("memory+corpus");
+      const nowMs = Date.now();
+      const cached = this.reconcileCache.get(key);
+      if (
+        cached
+        && options?.force !== true
+        && nowMs - cached.computedAtMs < RECONCILE_SOFT_TTL_MS
+      ) {
+        return okResult(cached.report);
+      }
+      const report = this.storage.reconcileManagedStorage(options);
+      this.reconcileCache.set(key, { report, computedAtMs: nowMs });
+      return okResult(report);
+    } catch (err) {
+      return errResult("STORAGE_RECONCILE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  listMissingVaultDocs(): DomainResult<readonly VaultMissingDocView[]> {
+    try {
+      return okResult(this.storage.listMissingVaultDocs());
+    } catch (err) {
+      return errResult("VAULT_MISSING_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  restoreMissingVaultDoc(
+    docId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<Extract<ReturnType<StoragePort["restoreMissingVaultDoc"]>, { readonly ok: true }>> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:storage_reconcile",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.restoreMissingVaultDoc(docId, attr.actorId);
+      if (!res.ok) return errResult(res.code, res.message);
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "vault.doc.restore",
+        targetKind: "vault_doc",
+        targetId: docId,
+        decision: "allow",
+        reason: `restored v${String(res.restoredVersion)} -> ${res.relPath}`,
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return okResult(res, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_RESTORE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  confirmDeleteMissingVaultDoc(
+    docId: string,
+    reason: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<Extract<ReturnType<StoragePort["confirmDeleteMissingVaultDoc"]>, { readonly ok: true }>> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:storage_reconcile",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.confirmDeleteMissingVaultDoc(docId, reason, attr.actorId);
+      if (!res.ok) return errResult(res.code, res.message);
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "vault.doc.confirm_delete",
+        targetKind: "vault_doc",
+        targetId: docId,
+        decision: "allow",
+        reason: res.reason,
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return okResult(res, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_CONFIRM_DELETE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner Gate ONLY (NOT exposed on `EngineForTools`). */
+  rebindMissingVaultRoot(
+    rootFingerprint: string,
+    newRootPath: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<Extract<ReturnType<StoragePort["rebindMissingVaultRoot"]>, { readonly ok: true }>> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:storage_reconcile",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.rebindMissingVaultRoot(rootFingerprint, newRootPath, attr.actorId);
+      if (!res.ok) return errResult(res.code, res.message);
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "vault.root.rebind",
+        targetKind: "vault_root",
+        targetId: rootFingerprint,
+        decision: "allow",
+        reason: `rebound -> ${res.newRootPath}`,
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return okResult(res, [{ kind: "refresh_panel", scope: "settings" }]);
+    } catch (err) {
+      return errResult("VAULT_REBIND_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Owner Gate ONLY (NOT exposed on `EngineForTools`). Applies the flagship main-brain preset.
+   *
+   * v2.9: human gate enforced like `publishFunctionRevision` (verified human + non-tool + non-spoof,
+   * four-slot attribution, `function.publish` policy, default delegationRef
+   * `human_gate:flagship.preset`). Re-applying the identical live preset is idempotent (no import,
+   * no new revision). A new slug / never-live slug lands through `importFunctionPackage(..., false)`
+   * + the unified `publishFunctionRevision` gate (first-publish cold start). A live function whose
+   * content diverges from the preset is NEVER silently overwritten.
+   */
+  applyFlagshipPreset(
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{
+    readonly botId: string;
+    readonly botName: string;
+    readonly functionId: string;
+    readonly executorsSeeded: number;
+  }> {
+    const parsedPkg = parseFunctionPackage(FLAGSHIP_PM_FUNCTION_PACKAGE);
+    if (!parsedPkg.ok) {
+      return errResult("INVALID_FLAGSHIP_PRESET", parsedPkg.message);
+    }
+    const pkg = parsedPkg.pkg;
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:flagship_preset",
+      delegationRef: "human_gate:flagship.preset",
+      override: options?.attribution,
+    });
+    const humanVerified = options?.humanApprovalVerified ?? (attr.actorKind === "human");
+    if (
+      attr.actorKind !== "human"
+      || humanVerified !== true
+      || attr.recordedBy.startsWith("tool:")
+      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
+    ) {
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: "flagship.preset.apply",
+        targetKind: "function",
+        targetId: pkg.slug,
+        decision: "deny",
+        reason: "应用旗舰主脑预设会发布/更新职能，属于不可代人门，禁止 AI 或非人类主体签发",
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return errResult("HUMAN_GATE_REQUIRED", "应用旗舰主脑预设属于不可代人门，必须由已验人类所有者在面板显式批准");
+    }
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+
+    try {
+      const pubCheck = this.evaluatePolicy({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        capability: "function.publish",
+        scopeKind: "global",
+        scopeId: pkg.slug,
+        humanApprovalVerified: humanVerified,
+        auditAction: "flagship.preset.apply",
+        auditTargetKind: "function",
+        auditTargetId: pkg.slug,
+        attribution: attr,
+      });
+      if (!pubCheck.ok || !pubCheck.data.allowed) {
+        return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
+      }
+
+      const out = this.storage.runControlTx(() => {
+        // 1. Ensure flagship BOT exists (`超级肥鱼`)
+        let flagship = this.storage.getFlagshipBot();
+        if (!flagship) {
+          const createdBot = this.storage.createBot(
+            {
+              name: "超级肥鱼",
+              scopeKind: "org",
+              scopeId: "org",
+              promptContent: FLAGSHIP_BOT_PROMPT,
+              whenText: FLAGSHIP_BOT_WHEN,
+              expectedText: FLAGSHIP_BOT_EXPECTED,
+              avoidText: FLAGSHIP_BOT_AVOID,
+            },
+            attr.actorId,
+          );
+          this.storage.setFlagshipBot(createdBot.botId);
+          flagship = { botId: createdBot.botId, name: createdBot.name };
+        } else {
+          const detail = this.storage.getBotDetail(flagship.botId);
+          if (detail) {
+            // Y4 — the flagship BOT itself is idempotent too: only bump a new bot version / write a
+            // new prompt doc when the desired content actually differs from the current version
+            // (respecting irreversible avoid_frozen by keeping the frozen avoid text).
+            const cur = detail.currentVersion;
+            const desiredAvoid = detail.avoidFrozen
+              ? (cur?.avoidText ?? FLAGSHIP_BOT_AVOID)
+              : FLAGSHIP_BOT_AVOID;
+            const botContentChanged =
+              cur === null
+              || cur.promptText !== FLAGSHIP_BOT_PROMPT
+              || cur.whenText !== FLAGSHIP_BOT_WHEN
+              || cur.expectedText !== FLAGSHIP_BOT_EXPECTED
+              || cur.avoidText !== desiredAvoid;
+            if (botContentChanged) {
+              this.storage.updateBotVersion(
+                flagship.botId,
+                {
+                  promptContent: FLAGSHIP_BOT_PROMPT,
+                  whenText: FLAGSHIP_BOT_WHEN,
+                  expectedText: FLAGSHIP_BOT_EXPECTED,
+                  // Respect irreversible avoid_frozen if already frozen!
+                  avoidText: desiredAvoid,
+                },
+                attr.actorId,
+              );
+            }
+          }
+        }
+
+        // 2. `super-agent-pm` — idempotent when identical live content; never bypass the gate.
+        const existing = this.storage.getFunctionDetail(pkg.slug);
+        let fn: FunctionDetailView;
+        if (existing && existing.status === "published") {
+          if (!flagshipPresetEquivalent(existing, pkg)) {
+            throw codedError(
+              "FLAGSHIP_PRESET_FUNCTION_DIVERGED",
+              "已发布的 super-agent-pm 与当前旗舰预设正文/步骤/边界不一致，拒绝静默覆盖；请走正常修订流程（新建修订 → 补齐证据 → 人工发布）",
+            );
+          }
+          fn = existing;
+        } else {
+          const imported = this.storage.importFunctionPackage(pkg, attr.actorId, false);
+          const newest = [...(imported.revisions ?? [])].sort((a, b) => Number(b.revision) - Number(a.revision))[0];
+          if (!newest) throw codedError("FLAGSHIP_PRESET_FAILED", "旗舰预设导入后未找到草案修订");
+          const published = this.storage.publishFunctionRevision(newest.revisionId, attr.actorId, null, {
+            requirePrediction: false,
+            trustedProposalKind: "improve",
+          });
+          if (!published.ok) throw codedError(published.code, published.message);
+          fn = published.detail;
+        }
+
+        // 3. Mount `super-agent-pm` onto flagship BOT idempotently
+        this.storage.mountBotFunction(flagship.botId, fn.functionId, "旗舰默认主脑预设（Super Agent PM）", attr.actorId);
+
+        // 4. Seed default Phase 1/2 external executors if not already present
+        const existingKinds = new Set(this.storage.listExecutors().map((e) => e.kind));
+        let seeded = 0;
+        for (const seed of DEFAULT_EXECUTOR_SEEDS) {
+          if (!existingKinds.has(seed.kind)) {
+            this.storage.upsertExecutor(seed);
+            seeded += 1;
+          }
+        }
+
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "flagship.preset.applied",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "bot", id: flagship.botId },
+          payload: { functionId: fn.functionId, executorsSeeded: seeded },
+          refs: [
+            { kind: "bot", id: flagship.botId },
+            { kind: "function", id: fn.functionId },
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "flagship.preset.apply",
+          targetKind: "bot",
+          targetId: flagship.botId,
+          decision: "allow",
+          reason: `functionId=${fn.functionId},executorsSeeded=${seeded}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return {
+          botId: flagship.botId,
+          botName: flagship.name,
+          functionId: fn.functionId,
+          executorsSeeded: seeded,
+        };
+      });
+
+      return okResult(out, [
+        { kind: "invalidate_skills", reason: "flagship_preset_applied" },
+        { kind: "refresh_panel", scope: "overview" },
+      ]);
+    } catch (err) {
+      return errResult(errorCodeOf(err) ?? "FLAGSHIP_PRESET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+
+  close(): void {
+    this.storage.close();
+  }
+}
+
+/**
+ * Compile-time narrowed engine ports (`Pick<SuperfishEngine, ...>`).
+ * `EngineForTools` is derived from the single-source-of-truth `ENGINE_FOR_TOOLS_METHODS` allowlist
+ * and physically CANNOT access Human Gates (`freezeAvoid`, `setFlagshipBot`, `transferWriter`,
+ * `takeoverWriter`, `setFunctionStatus`), destructive admin mutations, or global settings.
+ * (`addProjectRoot` is exposed under 6-layer `project.root.bind` policy enforcement.)
+ */
+export const ENGINE_FOR_TOOLS_METHODS = [
+  "getOverview",
+  "getHealth",
+  "getSetting",
+  "listProjects",
+  "getProjectDetail",
+  "addProjectRoot",
+  "createStream",
+  "updateStreamWeight",
+  "upsertKeyResult",
+  "patrolProject",
+  "listProjectMemberships",
+  "findMembershipsBySessionUid",
+  "assignProjectRole",
+  "bindMembershipSession",
+  "removeProjectMembership",
+  "proposeGoalChange",
+  "listGoalProposals",
+  "getGoalProposal",
+  "listQuestionTickets",
+  "getQuestionTicket",
+  "escalateQuestionTicket",
+  "resolveQuestionTicket",
+  "readDocContent",
+  "upsertSession",
+  "getSessionByHostId",
+  "getSessionByUid",
+  "listSessions",
+  "listSessionsByBot",
+  "listPresence",
+  "getRoomById",
+  "listRooms",
+  "listRoomMessages",
+  "getRoomSteeringHopStats",
+  "getRoomMessage",
+  "postRoomMessage",
+  "upsertPresence",
+  "listBots",
+  "getBotDetail",
+  "listFunctions",
+  "getFunctionDetail",
+  "exportFunctionPackage",
+  "recordFunctionOutcome",
+  "addFunctionCase",
+  "planDelegation",
+  "writeMemory",
+  "listMemories",
+  "listBotSharedMemories",
+  "getMemoryDetail",
+  "searchFederated",
+  "resolveProvenance2Hop",
+  "listVaultDocs",
+  "getVaultDocDetail",
+  "listVaultBrokenLinks",
+  "ingestVaultBatch",
+  "listVaultTags",
+  "getDualBrainGraph",
+  "assembleInjectContext",
+  "evaluatePushCandidates",
+  "proposeEvolutionItem",
+  "getEvolutionInbox",
+  "recordConversationCaseTag",
+  "getVaultCategoryVocabulary",
+  "getAnalysisOverview",
+  "pullNextAnalysisBatch",
+  "getAnalysisBatchOwner",
+  "markSessionAnalyst",
+  "reportAnalysisBatch",
+  "recordToolSpoofAudit",
+  "enqueueAttentionNotification",
+  "listAttentionItems",
+  "evaluatePolicy",
+  "requestOutboundApproval",
+  "recordCorpusAccess",
+  "resolveProjectIdByCwd",
+  "isAnalystSessionId",
+] as const satisfies ReadonlyArray<keyof SuperfishEngine>;
+
+export type EngineForTools = Pick<SuperfishEngine, (typeof ENGINE_FOR_TOOLS_METHODS)[number]>;
+
+const ENGINE_FOR_TOOLS_METHOD_SET: ReadonlySet<string> = new Set(ENGINE_FOR_TOOLS_METHODS);
+
+/**
+ * Runtime privilege-isolation Proxy for `EngineForTools`.
+ * Physically blocks accessing or invoking any `SuperfishEngine` method outside `ENGINE_FOR_TOOLS_METHODS`
+ * (throws `ENGINE_SCOPE_VIOLATION`) so AI tools can never escape compile-time narrowing at runtime.
+ */
+export function createToolsEngineProxy(engine: SuperfishEngine): EngineForTools {
+  return new Proxy(engine as unknown as Record<string, unknown>, {
+    get(target, prop) {
+      if (prop === Symbol.toStringTag) return "EngineForTools";
+      if (typeof prop === "symbol") return undefined;
+      if (prop === "then") return undefined;
+      if (!ENGINE_FOR_TOOLS_METHOD_SET.has(prop)) {
+        throw new Error(`ENGINE_SCOPE_VIOLATION: Method "${prop}" is forbidden on EngineForTools`);
+      }
+      const val = Reflect.get(target, prop, target);
+      return typeof val === "function" ? val.bind(target) : val;
+    },
+    has(_target, prop) {
+      return typeof prop === "string" && ENGINE_FOR_TOOLS_METHOD_SET.has(prop);
+    },
+    ownKeys() {
+      return [...ENGINE_FOR_TOOLS_METHODS];
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      if (typeof prop !== "string" || !ENGINE_FOR_TOOLS_METHOD_SET.has(prop)) {
+        return undefined;
+      }
+      const rawVal = Reflect.get(target, prop, target);
+      return {
+        configurable: true,
+        enumerable: true,
+        writable: false,
+        value: typeof rawVal === "function" ? rawVal.bind(target) : rawVal,
+      };
+    },
+    set(_target, prop) {
+      throw new Error(`ENGINE_SCOPE_VIOLATION: Mutating "${String(prop)}" is forbidden on EngineForTools`);
+    },
+    deleteProperty(_target, prop) {
+      throw new Error(`ENGINE_SCOPE_VIOLATION: Deleting "${String(prop)}" is forbidden on EngineForTools`);
+    },
+    defineProperty(_target, prop) {
+      throw new Error(`ENGINE_SCOPE_VIOLATION: Defining "${String(prop)}" is forbidden on EngineForTools`);
+    },
+  }) as unknown as EngineForTools;
+}
+
+export type EngineForPanel = Pick<
+  SuperfishEngine,
+  | "getOverview"
+  | "getHealth"
+  | "runDoctor"
+  | "getSetting"
+  | "updateSettings"
+  | "listBotsBrief"
+  | "listProjects"
+  | "getProjectDetail"
+  | "createProject"
+  | "updateProject"
+  | "deleteProject"
+  | "bindProjectRoot"
+  | "addProjectRoot"
+  | "removeProjectRoot"
+  | "createStream"
+  | "updateStreamLeader"
+  | "setProjectGovernance"
+  | "upsertKeyResult"
+  | "deleteKeyResult"
+  | "patrolProject"
+  | "createQuestionTicket"
+  | "listQuestionTickets"
+  | "getQuestionTicket"
+  | "escalateQuestionTicket"
+  | "resolveQuestionTicket"
+  | "saveProjectGoal"
+  | "readDocContent"
+  | "updateStreamWeight"
+  | "listSessions"
+  | "listSessionsByBot"
+  | "getSessionByUid"
+  | "getSessionByHostId"
+  | "claimSessionToProject"
+  | "unclaimSessionFromProject"
+  | "switchSessionBot"
+  | "listPresence"
+  | "upsertPresence"
+  | "createRoom"
+  | "getRoomById"
+  | "listRooms"
+  | "postRoomMessage"
+  | "listRoomMessages"
+  | "getRoomSteeringHopStats"
+  | "getRoomMessage"
+  | "updateRoomMessageDelivery"
+  | "listProjectMemberships"
+  | "findMembershipsBySessionUid"
+  | "assignProjectRole"
+  | "bindMembershipSession"
+  | "removeProjectMembership"
+  | "listGoalProposals"
+  | "getGoalProposal"
+  | "proposeGoalChange"
+  | "approveGoalProposal"
+  | "rejectGoalProposal"
+  | "listBots"
+  | "getBotDetail"
+  | "createBot"
+  | "updateBotVersion"
+  | "freezeAvoid"
+  | "setFlagshipBot"
+  | "acquireBotWriter"
+  | "transferWriter"
+  | "takeoverWriter"
+  | "mountBotFunction"
+  | "unmountBotFunction"
+  | "listFunctions"
+  | "getFunctionDetail"
+  | "createFunction"
+  | "importFunctionPackage"
+  | "exportFunctionPackage"
+  | "getFunctionRevision"
+  | "createFunctionRevisionDraft"
+  | "updateFunctionRevisionDraft"
+  | "submitFunctionRevisionProposal"
+  | "publishFunctionRevision"
+  | "rollbackFunctionRevision"
+  | "mergeFunctions"
+  | "setFunctionStatus"
+  | "recordFunctionOutcome"
+  | "addFunctionCase"
+  | "planDelegation"
+  | "buildAvoidDraftFromMountedFunctions"
+  | "writeMemory"
+  | "listMemories"
+  | "listBotSharedMemories"
+  | "getMemoryDetail"
+  | "setMemoryAiVisible"
+  | "forgetMemory"
+  | "searchFederated"
+  | "resolveProvenance2Hop"
+  | "listVaultDocs"
+  | "getVaultDocDetail"
+  | "setVaultDocAiVisible"
+  | "listVaultBrokenLinks"
+  | "ingestVaultBatch"
+  | "listVaultImportBatches"
+  | "rollbackImportBatch"
+  | "listVaultTags"
+  | "backfillVaultTags"
+  | "linkMemories"
+  | "buildMemoryLinksBatch"
+  | "getDualBrainGraph"
+  | "assembleInjectContext"
+  | "evaluatePushCandidates"
+  | "proposeEvolutionItem"
+  | "preflightEvolutionProposal"
+  | "getEvolutionProposal"
+  | "getEvolutionInbox"
+  | "adoptEvolutionProposal"
+  | "rejectEvolutionProposal"
+  | "snoozeEvolutionProposal"
+  | "delegateEvolutionProposalToAi"
+  | "recordConversationCaseTag"
+  | "decideHighRiskApproval"
+  | "createDestructiveIntent"
+  | "decideDestructiveIntent"
+  | "listDestructiveIntents"
+  | "getVaultCategoryVocabulary"
+  | "getAnalysisOverview"
+  | "pullNextAnalysisBatch"
+  | "getAnalysisBatchOwner"
+  | "markSessionAnalyst"
+  | "reportAnalysisBatch"
+  | "updateAnalysisBatchProgress"
+  | "failAnalysisBatch"
+  | "reapStaleAnalysisBatches"
+  | "interruptRunningBatchesOnDispose"
+  | "enqueueAiTask"
+  | "listAiTasks"
+  | "unparkAiTask"
+  | "listExecutors"
+  | "getExecutor"
+  | "upsertExecutor"
+  | "recordExecutorProbe"
+  | "deleteExecutor"
+  | "listPolicies"
+  | "createPolicy"
+  | "revokePolicy"
+  | "evaluatePolicy"
+  | "requestOutboundApproval"
+  | "approveOutboundRequest"
+  | "verifyOutboundApproval"
+  | "enqueueAttentionNotification"
+  | "getAttentionItem"
+  | "listAttentionItems"
+  | "markAttentionDelivered"
+  | "ackAttentionItem"
+  | "dismissAttentionItem"
+  | "listAudits"
+  | "listBudgets"
+  | "setBudgetLimit"
+  | "listDeciders"
+  | "upsertDecider"
+  | "deleteDecider"
+  | "notifyCorpusMutated"
+  | "getStorageGenerations"
+  | "getAnalystSessionKeySet"
+  | "getTombstoneKeySet"
+  | "runBackup"
+  | "listBackups"
+  | "applyFlagshipPreset"
+  | "getCorpusTieringConfig"
+  | "updateCorpusTieringConfig"
+  | "searchCorpusCascade"
+  | "readCorpusSegmentWithContext"
+  | "getCorpusStorageStats"
+  | "listCorpusVolumes"
+  | "checkCorpusFtsIntegrity"
+  | "listCorpusSourceWatermarks"
+  | "isCorpusSessionTombstoned"
+  | "isAnalystSessionId"
+  | "resolveProjectIdByCwd"
+  | "recordCorpusAccess"
+  | "listCorpusAccessLogs"
+  | "createIngestToken"
+  | "listIngestTokens"
+  | "revokeIngestToken"
+  | "verifyIngestToken"
+  | "upsertAdapterState"
+  | "listAdapterStates"
+  | "getStorageLocations"
+  | "preflightStorageRelocation"
+  | "startStorageRelocation"
+  | "getStorageRelocationJob"
+  | "getActiveStorageRelocationJob"
+  | "listStorageRelocationJobs"
+  | "waitForStorageRelocation"
+  | "reconcileManagedStorage"
+  | "listMissingVaultDocs"
+  | "restoreMissingVaultDoc"
+  | "confirmDeleteMissingVaultDoc"
+  | "rebindMissingVaultRoot"
+>;
+
+export type EngineForRuntime = Pick<
+  SuperfishEngine,
+  | "getOverview"
+  | "getHealth"
+  | "getSetting"
+  | "getProjectDetail"
+  | "listProjectMemberships"
+  | "findMembershipsBySessionUid"
+  | "assignProjectRole"
+  | "bindMembershipSession"
+  | "listGoalProposals"
+  | "getGoalProposal"
+  | "getSessionByHostId"
+  | "getSessionByUid"
+  | "getHostSessionIdByUid"
+  | "markSessionHostFlags"
+  | "createQuestionTicket"
+  | "getQuestionTicket"
+  | "escalateQuestionTicket"
+  | "resolveQuestionTicket"
+  | "upsertSession"
+  | "getRoomById"
+  | "listRoomMessages"
+  | "getRoomSteeringHopStats"
+  | "getRoomMessage"
+  | "postRoomMessage"
+  | "updateRoomMessageDelivery"
+  | "syncTimelineTree"
+  | "upsertPresence"
+  | "checkSessionWriteScope"
+  | "recordDiskEvidence"
+  | "listPublishedFunctionsForSkills"
+  | "getFunctionDetail"
+  | "acquireBotWriter"
+  | "listSessionsByBot"
+  | "listBotSharedMemories"
+  | "searchFederated"
+  | "assembleInjectContext"
+  | "isAnalystSessionId"
+  | "resolveProjectIdByCwd"
+  | "notifyCorpusMutated"
+  | "getStorageGenerations"
+  | "getAnalystSessionKeySet"
+  | "getTombstoneKeySet"
+  | "markSessionAnalyst"
+>;
+
+export type EngineForWorker = Pick<
+  SuperfishEngine,
+  | "getOverview"
+  | "getHealth"
+  | "getSetting"
+  | "listFunctions"
+  | "getFunctionDetail"
+  | "createFunctionRevisionDraft"
+  | "submitFunctionRevisionProposal"
+  | "listMemories"
+  | "linkMemories"
+  | "listDeciders"
+  | "recordDeciderCall"
+  | "leaseNextAiTask"
+  | "completeAiTask"
+  | "parkAiTask"
+  | "proposeEvolutionItem"
+  | "finalizeAiDelegatedAdmission"
+  | "getVaultCategoryVocabulary"
+  | "getAnalysisOverview"
+  | "updateAnalysisBatchProgress"
+  | "reportAnalysisBatch"
+  | "failAnalysisBatch"
+  | "reapStaleAnalysisBatches"
+  | "interruptRunningBatchesOnDispose"
+>;

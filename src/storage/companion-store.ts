@@ -1,0 +1,485 @@
+/**
+ * Owner-only extension on the existing locked, mutation-tracked control handle.
+ * The panel is the sole entry point. No shared memory, corpus, transcript mirroring,
+ * event payloads or generic setting keys contain these conversations.
+ */
+import {
+  CompanionError,
+  isCompanionRecordKind,
+  type CompanionQuestion,
+  type CompanionArchive,
+  type CompanionMessage,
+  type CompanionPage,
+  type CompanionPreferences,
+  type CompanionProfile,
+  type CompanionProposal,
+  type CompanionRecord,
+  type CompanionRecordFilter,
+  type CompanionRecordInput,
+  type CompanionReply,
+  type CompanionThread,
+  type CompanionTurn,
+  type CompanionTurnInput,
+} from "../domain/companion.ts";
+import { sha256Hex } from "../domain/hashing.ts";
+import { generateUlid, nowIso } from "../domain/ids.ts";
+import { buildMatchPlan, tokensColumn } from "../domain/search-provenance.ts";
+import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
+import { makeSnippet, parseJsonSafe, strOrNull } from "./store-helpers.ts";
+
+type Row = Record<string, unknown>;
+
+// Independent additive schema: legacy hosts may still open and back up this DB.
+// Never modify the core migration ledger or user_version for an optional extension.
+// Further changes must migrate schema_version transactionally, preserving the identity.
+const SCHEMA_V1 = `
+  CREATE TABLE sf_companion_profile (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    schema_version INTEGER NOT NULL,
+    id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    model_ref TEXT NOT NULL DEFAULT '',
+    quiet INTEGER NOT NULL DEFAULT 0 CHECK(quiet IN (0, 1)),
+    allow_context INTEGER NOT NULL DEFAULT 0 CHECK(allow_context IN (0, 1))
+  );
+  CREATE TABLE sf_companion_threads (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX sf_companion_recent ON sf_companion_threads(updated_at DESC, id DESC);
+
+  CREATE TABLE sf_companion_messages (
+    seq INTEGER PRIMARY KEY,
+    id TEXT UNIQUE NOT NULL,
+    thread_id TEXT NOT NULL REFERENCES sf_companion_threads(id) ON DELETE CASCADE,
+    request_id TEXT NOT NULL,
+    request_hash TEXT,
+    role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    details TEXT CHECK(json_valid(details) OR details IS NULL),
+    UNIQUE(request_id, role)
+  );
+  CREATE INDEX sf_companion_messages_in_thread ON sf_companion_messages(thread_id, seq);
+
+  CREATE TABLE sf_companion_records (
+    seq INTEGER PRIMARY KEY,
+    id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('memory', 'commitment', 'reflection', 'origin')),
+    text TEXT NOT NULL,
+    due_at TEXT,
+    done INTEGER NOT NULL CHECK(done IN (0, 1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    message_id TEXT REFERENCES sf_companion_messages(id) ON DELETE SET NULL,
+    version INTEGER NOT NULL CHECK(version > 0),
+    current INTEGER NOT NULL CHECK(current IN (0, 1)),
+    UNIQUE(id, version),
+    CHECK(kind = 'commitment' OR (done = 0 AND due_at IS NULL))
+  );
+  CREATE UNIQUE INDEX sf_companion_head ON sf_companion_records(id) WHERE current = 1;
+  CREATE UNIQUE INDEX sf_companion_confirmation ON sf_companion_records(message_id) WHERE current = 1;
+  CREATE INDEX sf_companion_sources ON sf_companion_records(message_id);
+  CREATE INDEX sf_companion_latest ON sf_companion_records(seq DESC) WHERE current = 1;
+  CREATE INDEX sf_companion_due ON sf_companion_records(due_at, seq)
+    WHERE current = 1 AND kind = 'commitment' AND done = 0;
+
+  CREATE VIRTUAL TABLE sf_companion_recall USING fts5(
+    tokens, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2'
+  );
+`;
+
+function initialize(db: SqlDatabase): void {
+  inImmediateTx(db, () => {
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sf_companion_profile'").get()) {
+      const row = db.prepare("SELECT schema_version FROM sf_companion_profile WHERE singleton=1").get();
+      if (row?.schema_version !== 1) {
+        throw new CompanionError("CONFLICT", "身份档案缺失或版本不兼容，已停止写入。");
+      }
+      return;
+    }
+    db.exec(SCHEMA_V1);
+    db.prepare("INSERT INTO sf_companion_profile(singleton,schema_version,id,created_at) VALUES (1,1,?,?)")
+      .run("sf_" + generateUlid(), nowIso());
+  });
+}
+
+function stringValue(value: unknown, max: number, label: string, empty = false): string {
+  if (typeof value !== "string" || value.includes("\0") || !value.isWellFormed()
+      || value.length > max || (!empty && !value.trim())) {
+    throw new CompanionError("INVALID", `${label}格式不正确，请限制在 ${max} 字以内。`);
+  }
+  return value;
+}
+
+function questionHash(input: CompanionQuestion): string {
+  return sha256Hex(JSON.stringify([
+    stringValue(input.text, 8000, "消息"), input.threadId ?? null, input.previousId ?? null, input.originId ?? null,
+    ...(input.includeLocalHistory ? [true] : []),
+  ]));
+}
+
+function flag(value: unknown): boolean {
+  if (typeof value !== "boolean") throw new CompanionError("INVALID", "开关只能设为开启或关闭。");
+  return value;
+}
+
+function page(options: CompanionPage, size: number, max = 100): [number, number] {
+  const { limit = size, offset = 0 } = options;
+  if (!Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(offset) || offset < 0) {
+    throw new CompanionError("INVALID", "分页参数不正确。");
+  }
+  return [Math.min(limit, max), offset];
+}
+
+function dueDate(value: string): string {
+  const date = stringValue(value, 40, "约定日期");
+  // Reject local wall-clock ambiguity and Date.parse's rollover of e.g. 02-31.
+  const day = date.slice(0, 10);
+  const clock = /T(\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/.exec(date);
+  const hour = clock ? Number(clock[1]) : 0;
+  const minute = clock ? Number(clock[2]) : 0;
+  const second = clock && clock[3] ? Number(clock[3]) : 0;
+  if (!/^\d{4}-\d{2}-\d{2}(?:T\d\d:\d\d(?::\d\d(?:\.\d{1,3})?)?(?:Z|[+-]\d\d:\d\d))?$/.test(date)
+      || !clock && date.length > 10
+      || hour > 23 || minute > 59 || second > 59
+      || !Number.isFinite(Date.parse(date)) || !Number.isFinite(Date.parse(day))
+      || new Date(day).toISOString().slice(0, 10) !== day) {
+    throw new CompanionError("INVALID", "约定日期无效。");
+  }
+  return date.length === 10 ? date : new Date(date).toISOString();
+}
+
+function proposal(value: CompanionProposal): CompanionProposal {
+  const { kind } = value;
+  const text = stringValue(value.text, 4000, "建议");
+  if (kind === "quiet") return { kind, text, quiet: flag(value.quiet) };
+  if (kind === "theme" && (value.theme === "dark" || value.theme === "light" || value.theme === "auto")) {
+    return { kind, text, theme: value.theme };
+  }
+  if (kind === "commitment" && value.dueAt !== undefined) return { kind, text, dueAt: dueDate(value.dueAt) };
+  if (kind === "memory" || kind === "reflection" || kind === "commitment") return { kind, text };
+  throw new CompanionError("INVALID", "无法识别这项建议。");
+}
+
+function replyDetails(reply: CompanionReply): string {
+  if (!Array.isArray(reply.sources) || reply.sources.length > 20) {
+    throw new CompanionError("INVALID", "单次答复最多引用 20 条来源。");
+  }
+  return JSON.stringify({
+    ...(reply.localOnly ? {localOnly:true} : {}),
+    model: reply.model === null ? null : stringValue(reply.model, 512, "模型"),
+    sources: reply.sources.map((s) => ({
+      kind: stringValue(s?.kind, 64, "来源类型"),
+      id: stringValue(s?.id, 2048, "来源标识"),
+      title: stringValue(s?.title, 1024, "来源标题", true),
+      excerpt: stringValue(s?.excerpt, 2048, "来源片段", true),
+      ...(typeof s?.signature === "string" && s.signature.trim()
+        ? { signature: stringValue(s.signature, 128, "来源签名") }
+        : {}),
+    })),
+    proposal: reply.proposal ? proposal(reply.proposal) : undefined,
+    notice: reply.notice === undefined ? undefined : stringValue(reply.notice, 2048, "提示", true),
+  });
+}
+
+function asThread(row: Row): CompanionThread {
+  return {
+    id: String(row.id), title: String(row.title),
+    createdAt: String(row.created_at), updatedAt: String(row.updated_at),
+  };
+}
+
+const messageQuery = `
+  SELECT m.*, r.id AS saved_record_id FROM sf_companion_messages m
+  LEFT JOIN sf_companion_records r ON r.message_id=m.id AND r.current=1
+`;
+
+function asMessage(row: Row): CompanionMessage {
+  return {
+    ...parseJsonSafe<Partial<CompanionReply>>(row.details, {}),
+    ...(row.saved_record_id ? { savedRecordId: String(row.saved_record_id) } : {}),
+    id: String(row.id), threadId: String(row.thread_id), role: row.role === "user" ? "user" : "assistant",
+    createdAt: String(row.created_at), text: String(row.text),
+  };
+}
+
+function asRecord(row: Row): CompanionRecord {
+  return {
+    id: String(row.id), kind: row.kind as CompanionRecord["kind"], text: String(row.text),
+    dueAt: strOrNull(row.due_at), done: row.done === 1, createdAt: String(row.created_at),
+    updatedAt: String(row.updated_at), messageId: strOrNull(row.message_id), version: Number(row.version),
+  };
+}
+
+export class CompanionStore {
+  private readonly db: SqlDatabase;
+
+  constructor(db: SqlDatabase) {
+    initialize(db);
+    this.db = db;
+  }
+
+  profile(): CompanionProfile {
+    const row = this.db.prepare("SELECT * FROM sf_companion_profile WHERE singleton=1").get();
+    if (!row) throw new CompanionError("NOT_FOUND", "身份档案缺失。");
+    return {
+      id: String(row.id), createdAt: String(row.created_at),
+      modelRef: String(row.model_ref), quiet: row.quiet === 1, allowContext: row.allow_context === 1,
+    };
+  }
+
+  configure(patch: Partial<CompanionPreferences>): CompanionProfile {
+    return inImmediateTx(this.db, () => {
+      const before = this.profile();
+      const { modelRef = before.modelRef, quiet = before.quiet, allowContext = before.allowContext } = patch;
+      this.db.prepare("UPDATE sf_companion_profile SET model_ref=?, quiet=?, allow_context=? WHERE singleton=1")
+        .run(stringValue(modelRef, 512, "模型", true).trim(), +flag(quiet), +flag(allowContext));
+      return this.profile();
+    });
+  }
+
+  /** Owner search includes the full conversation, not just the generated title. */
+  threads(options: CompanionPage & { readonly q?: string } = {}): CompanionThread[] {
+    const q = stringValue(options.q ?? "", 8000, "关键词", true).trim();
+    const filter = q ? `WHERE EXISTS (
+      SELECT 1 FROM sf_companion_messages m WHERE m.thread_id=t.id AND instr(lower(m.text),lower(?))>0
+    )` : "";
+    return this.db.prepare(`
+      SELECT t.* FROM sf_companion_threads t ${filter} ORDER BY t.updated_at DESC,t.id DESC LIMIT ? OFFSET ?
+    `).all(...(q ? [q] : []), ...page(options, 50)).map(asThread);
+  }
+
+  getThread(id: string): CompanionThread | null {
+    const row = this.db.prepare("SELECT * FROM sf_companion_threads WHERE id=?").get(id);
+    return row ? asThread(row) : null;
+  }
+
+  messages(threadId: string, options: CompanionPage = {}): CompanionMessage[] {
+    return this.db.prepare(`
+      ${messageQuery} WHERE m.thread_id=? ORDER BY m.seq DESC LIMIT ? OFFSET ?
+    `).all(threadId, ...page(options, 40)).reverse().map(asMessage);
+  }
+
+  getMessage(id: string): CompanionMessage | null {
+    const row = this.db.prepare(messageQuery + " WHERE m.id=?").get(id);
+    return row ? asMessage(row) : null;
+  }
+
+  replayTurn(input: CompanionQuestion): CompanionTurn | null {
+    return this.findTurn(input.requestId, questionHash(input));
+  }
+
+  private findTurn(requestId: string, expectedHash: string): CompanionTurn | null {
+    const rows = this.db.prepare("SELECT * FROM sf_companion_messages WHERE request_id=? ORDER BY seq")
+      .all(stringValue(requestId, 128, "请求标识"));
+    if (!rows.length) return null;
+    if (rows[0].request_hash !== expectedHash) {
+      throw new CompanionError("CONFLICT", "请求标识已用于另一轮对话。");
+    }
+    const thread = this.getThread(String(rows[0].thread_id));
+    if (!thread || rows.length !== 2 || rows[0].role !== "user" || rows[1].role !== "assistant"
+        || rows[1].thread_id !== thread.id) {
+      throw new CompanionError("CONFLICT", "该轮对话不完整。");
+    }
+    return { thread, user: asMessage(rows[0]), assistant: asMessage(rows[1]) };
+  }
+
+  /** Commit only after inference. No lock or partial message is held during a network call. */
+  commitTurn(input: CompanionTurnInput): CompanionTurn {
+    const { requestId, text, reply } = input;
+    const hash = questionHash(input);
+    return inImmediateTx(this.db, () => {
+      const existing = this.findTurn(requestId, hash);
+      if (existing) return existing;
+      const now = nowIso();
+      const id = input.threadId ?? "ct_" + generateUlid();
+      if (input.threadId == null) {
+        this.db.prepare("INSERT INTO sf_companion_threads(id,title,created_at,updated_at) VALUES (?,?,?,?)")
+          .run(id, makeSnippet(text, 40).toWellFormed(), now, now);
+      } else {
+        const result = this.db.prepare("UPDATE sf_companion_threads SET updated_at=? WHERE id=?").run(now, id);
+        if (!result.changes) throw new CompanionError("NOT_FOUND", "对话已不存在。");
+      }
+      const insert = this.db.prepare(`
+        INSERT INTO sf_companion_messages(id,thread_id,request_id,request_hash,role,text,created_at,details)
+        VALUES (?,?,?,?,?,?,?,?)
+      `);
+      insert.run("cm_" + generateUlid(), id, requestId, hash, "user", text, now, null);
+      insert.run("cm_" + generateUlid(), id, requestId, null, "assistant",
+        stringValue(reply?.text, 32000, "答复"), now, replyDetails(reply));
+      return this.findTurn(requestId, hash)!;
+    });
+  }
+
+  deleteThread(id: string): boolean {
+    // FK CASCADE removes both sides, request keys and sources. Independently saved records
+    // survive with their obsolete message link nulled on ALL versions.
+    return !!this.db.prepare("DELETE FROM sf_companion_threads WHERE id=?").run(id).changes;
+  }
+
+  records(options: CompanionRecordFilter = {}): CompanionRecord[] {
+    const q = stringValue(options.q ?? "", 8000, "关键词", true).trim();
+    const clauses = ["current=1"];
+    const values: string[] = [];
+    if (options.kind) {
+      clauses.push("kind=?");
+      values.push(options.kind);
+    }
+    if (options.openOnly) clauses.push("kind='commitment' AND done=0");
+    if (q) {
+      clauses.push("instr(lower(text), lower(?))>0");
+      values.push(q);
+    }
+    return this.db.prepare(`
+      SELECT * FROM sf_companion_records WHERE ${clauses.join(" AND ")} ORDER BY ${options.openOnly ? "due_at IS NULL, CASE WHEN length(due_at)=10 THEN julianday(due_at,'utc') ELSE julianday(due_at) END," : ""} seq DESC LIMIT ? OFFSET ?
+    `).all(...values, ...page(options, 50)).map(asRecord);
+  }
+
+  /** Absolute times use UTC; a calendar day begins at local midnight. */
+  dueCommitments(limit = 8): CompanionRecord[] {
+    const now = new Date();
+    const day = new Date(now.valueOf() - now.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
+    return this.db.prepare(`
+      SELECT * FROM sf_companion_records
+        WHERE current=1 AND kind='commitment' AND done=0 AND due_at IS NOT NULL
+          AND (CASE WHEN length(due_at)=10 THEN due_at<=? ELSE due_at<=? END)
+        ORDER BY CASE WHEN length(due_at)=10 THEN julianday(due_at,'utc') ELSE julianday(due_at) END, seq
+        LIMIT ?
+    `).all(day, nowIso(now), page({ limit }, 8)[0]).map(asRecord);
+  }
+
+  getRecord(id: string): CompanionRecord | null {
+    const row = this.db.prepare("SELECT * FROM sf_companion_records WHERE id=? AND current=1").get(id);
+    return row ? asRecord(row) : null;
+  }
+
+  history(id: string): CompanionRecord[] {
+    return this.db.prepare("SELECT * FROM sf_companion_records WHERE id=? ORDER BY version DESC")
+      .all(id).map(asRecord);
+  }
+
+  /** A suggestion never enters recall until the owner confirms it through this separate write. */
+  saveRecord(input: CompanionRecordInput): CompanionRecord {
+    const { kind, id } = input;
+    if (!isCompanionRecordKind(kind)) {
+      throw new CompanionError("INVALID", "记录类型无效。");
+    }
+  const text = stringValue(input.text, kind === "origin" ? 32000 : 4000, "记录");
+    return inImmediateTx(this.db, () => {
+      const prev = id === undefined ? null : this.getRecord(stringValue(id, 128, "记录标识"));
+      if (id !== undefined && !prev) throw new CompanionError("NOT_FOUND", "记录已不存在。");
+      if (prev && input.version !== prev.version) {
+        throw new CompanionError("CONFLICT", "记录已更新，请刷新后再编辑。");
+      }
+
+      const { messageId = prev?.messageId ?? null, dueAt = prev?.dueAt ?? null, done = prev?.done ?? false } = input;
+      if (prev && (prev.kind !== kind || prev.messageId !== messageId)) {
+        throw new CompanionError("INVALID", "不能更改记录类型或原始消息。");
+      }
+      if (kind !== "commitment" && (dueAt !== null || done)) {
+        throw new CompanionError("INVALID", "只有约定可以设置到期时间或完成状态。");
+      }
+      const deadline = dueAt === null ? null : dueDate(dueAt);
+      flag(done);
+      if (messageId !== null && !prev) {
+        if (!this.getMessage(stringValue(messageId, 128, "消息标识"))) {
+          throw new CompanionError("NOT_FOUND", "来源消息已不存在。");
+        }
+        const source = this.db.prepare("SELECT * FROM sf_companion_records WHERE message_id=? AND current=1")
+          .get(messageId);
+        if (source) {
+          const existing = asRecord(source);
+          if (existing.kind === kind && existing.text === text && existing.dueAt === deadline && existing.done === done) {
+            return existing;
+          }
+          throw new CompanionError("CONFLICT", "这条消息已保存，请编辑已有记录。");
+        }
+      }
+      if (prev) {
+        if (prev.text === text && prev.dueAt === deadline && prev.done === done) return prev;
+        this.removeIndex(prev.id);
+        this.db.prepare("UPDATE sf_companion_records SET current=0 WHERE id=? AND current=1").run(prev.id);
+      }
+      const now = nowIso();
+      const recordId = prev?.id ?? "cr_" + generateUlid();
+      const inserted = this.db.prepare(`
+        INSERT INTO sf_companion_records(id,kind,text,due_at,done,created_at,updated_at,message_id,version,current)
+        VALUES (?,?,?,?,?,?,?,?,?,1)
+      `).run(recordId, kind, text, deadline, +done, prev?.createdAt ?? now, now, messageId, (prev?.version ?? 0) + 1);
+      if (kind !== "origin") {
+        this.db.prepare("INSERT INTO sf_companion_recall(rowid,tokens) VALUES (?,?)")
+          .run(inserted.lastInsertRowid, tokensColumn("", text));
+      }
+      return this.getRecord(recordId)!;
+    });
+  }
+
+  private removeIndex(id: string): void {
+    this.db.prepare(`
+      DELETE FROM sf_companion_recall WHERE rowid IN (
+        SELECT seq FROM sf_companion_records WHERE id=? AND current=1 AND kind!='origin'
+      )
+    `).run(id);
+  }
+
+  deleteRecord(id: string): boolean {
+    return inImmediateTx(this.db, () => {
+      this.removeIndex(id);
+      return !!this.db.prepare("DELETE FROM sf_companion_records WHERE id=?").run(id).changes;
+    });
+  }
+
+  /**
+   * Only current owner-confirmed records, never archives or chat history. Keep this
+   * separate from generic FTS so both the local index and the permission stay private.
+   */
+  recall(q = "", limit = 8): CompanionRecord[] {
+    if (!this.profile().allowContext) return [];
+    return this.ownerRecall(q, Math.min(limit, 20), false);
+  }
+
+  ownerRecall(q: string, limit = 40, includeDone = true): CompanionRecord[] {
+    const [size] = page({ limit }, 8, 100);
+    const found = new Map<string, CompanionRecord>();
+    const add = (rows: CompanionRecord[]): void => {
+      for (const row of rows) if (found.size < size) found.set(row.id, row);
+    };
+    const plan = buildMatchPlan(q.slice(0, 1024));
+    if (plan.ok && plan.matchExpr) {
+      add(this.db.prepare(`
+        SELECT r.* FROM sf_companion_recall f JOIN sf_companion_records r ON r.seq=f.rowid
+        WHERE sf_companion_recall MATCH ? AND r.current=1 AND r.kind!='origin'
+        ORDER BY rank,r.seq DESC LIMIT ?
+      `).all(plan.matchExpr, size).map(asRecord));
+    }
+    if (found.size < size) add(this.dueCommitments(size));
+    if (includeDone) {
+      for (const kind of ["memory", "commitment", "reflection"] as const) {
+        if (found.size < size) add(this.records({kind, limit: Math.floor(size / 4) || 1}));
+      }
+    }
+    if (found.size < size) {
+      add(this.db.prepare(`
+        SELECT * FROM sf_companion_records WHERE current=1 AND kind!='origin' AND done=0
+        ORDER BY seq DESC LIMIT ?
+      `).all(size).map(asRecord));
+    }
+    return Array.from(found.values());
+  }
+
+  /** No page cap here. The locked control DB has a single synchronous writer. */
+  exportArchive(): CompanionArchive {
+    return {
+      format: "superfish-companion/1",
+      exportedAt: nowIso(),
+      profile: this.profile(),
+      threads: this.db.prepare("SELECT * FROM sf_companion_threads ORDER BY created_at,id").all().map(asThread),
+      messages: this.db.prepare("SELECT * FROM sf_companion_messages ORDER BY seq").all().map(asMessage),
+      records: this.db.prepare("SELECT * FROM sf_companion_records WHERE current=1 ORDER BY seq").all().map(asRecord),
+      revisions: this.db.prepare("SELECT * FROM sf_companion_records WHERE current=0 ORDER BY seq").all().map(asRecord),
+    };
+  }
+}
