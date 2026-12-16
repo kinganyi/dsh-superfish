@@ -30,7 +30,11 @@ const {
   utf8ByteLength,
   parseSteeringMentions,
   resolveSteeringRecipients,
+  syncExistingHostSessions,
 } = hostBundle;
+
+const roleRetirementMod = await import(pathToFileURL(join(PLUGIN_DIR, "src", "domain", "role-retirement.ts")).href);
+const { isRoleRetirementCloseReason, ROLE_RETIREMENT_CLOSE_REASONS } = roleRetirementMod;
 
 const clientScope = await import(pathToFileURL(join(PLUGIN_DIR, "src", "client", "pages", "projects", "sessionScope.ts")).href);
 const { classifySessionScope, groupProjectSessions } = clientScope;
@@ -89,9 +93,15 @@ function createTestHost() {
     creates: [],
     renames: [],
     prompts: [],
+    listItems: [],
+    archiveCalls: [],
+    archiveFail: null,
+    archiveFailIds: new Set(),
+    archiveUnknownIds: new Set(),
+    withoutInitiatorActive: 0,
   };
   const controller = {
-    async list() { return { items: [] }; },
+    async list() { return { items: state.listItems }; },
     async create(request) {
       state.creates.push(request);
       if (state.failCreate) throw new Error(state.failCreate);
@@ -104,9 +114,32 @@ function createTestHost() {
     },
     async prompt(request) { state.prompts.push(request); return { accepted: true }; },
   };
-  const workspaceRegistry = { archivedSessionIds: [], async resolveByPath() { return null; } };
+  const workspaceRegistry = {
+    archivedSessionIds: [],
+    async resolveByPath() { return null; },
+    async archiveSession(sessionId, options) {
+      state.archiveCalls.push({
+        sessionId,
+        options,
+        insideWithoutInitiator: state.withoutInitiatorActive > 0,
+      });
+      if (state.archiveFail) throw new Error(state.archiveFail);
+      if (state.archiveFailIds.has(sessionId)) throw new Error(`simulated host archive failure for ${sessionId}`);
+      if (state.archiveUnknownIds.has(sessionId)) {
+        const err = new Error(`cannot archive session '${sessionId}': live sessions and session persistence hold no such session`);
+        err.name = "WorkspaceUnknownSessionError";
+        throw err;
+      }
+      if (!workspaceRegistry.archivedSessionIds.includes(sessionId)) workspaceRegistry.archivedSessionIds.push(sessionId);
+    },
+  };
   const agentPresets = { async list() { return state.availablePresets; } };
-  const agents = { async withoutInitiator(fn) { return await fn(); } };
+  const agents = {
+    async withoutInitiator(fn) {
+      state.withoutInitiatorActive += 1;
+      try { return await fn(); } finally { state.withoutInitiatorActive -= 1; }
+    },
+  };
   const ctx = {
     get(name) {
       if (name === "sessionController") return controller;
@@ -117,7 +150,7 @@ function createTestHost() {
     },
     on() { return () => {}; },
   };
-  return { ctx, state, controller };
+  return { ctx, state, controller, workspaceRegistry };
 }
 
 function newRuntime(tag) {
@@ -142,6 +175,14 @@ function sqlAll(engine, sql, ...params) {
   const db = engine?.storage?.controlDb;
   assert.ok(db, "runtime engine.storage.controlDb must be readable for event/audit assertions");
   return db.prepare(sql).all(...params);
+}
+
+function sessionRow(engine, hostSessionId) {
+  return sqlAll(
+    engine,
+    "SELECT session_uid, session_id, status, close_reason, project_id, stream_id, host_archived, title FROM sf_sessions WHERE host = 'dsh' AND session_id = ?",
+    hostSessionId,
+  )[0] ?? null;
 }
 
 function activeMemberships(engine, projectKey) {
@@ -1200,6 +1241,318 @@ await test("T12. Legacy unbound rows survive, are marked 未拉起会话, and on
     assertNoRosterlessActiveSession(engine, proj.key);
     const finalRoster = await callApi(panel, "GET", `${base}/roster`, undefined, OWNER_PEER);
     assert.ok(finalRoster.json.data.memberships.every((m) => m.hostSessionId && m.sessionTitle));
+  } finally {
+    rt.dispose();
+  }
+});
+
+// ── T13. P1-1: host archive on compensation / rebind paths ───────────────────
+await test("T13. P1-1: role retirement archives the DSH host session (commit failure, bind failure, rebind via dispatcher & engine) and keeps the local tombstone", async () => {
+  const rt = newRuntime("t13-host-retire");
+  try {
+    const { engine, dispatcher, host } = rt;
+    const pm = engine.createBot({ name: "T13-PM" }, "owner").data;
+    const wk = engine.createBot({ name: "T13-Worker" }, "owner").data;
+    const proj = engine.createProject({ name: "T13-项目", type: "code", rootPath: rt.dir }, "owner").data;
+    const stream = engine.createStream({ projectKey: proj.key, name: "T13-线", actorId: "owner" }).data;
+    const pmRes = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: pm.botId, role: "pm", sessionTitle: "T13 PM 会话", cwd: rt.dir, actorId: "owner" });
+    assert.equal(pmRes.ok, true);
+    assert.equal(host.state.archiveCalls.length, 0, "successful provisioning must not archive any host session");
+
+    // 1) Provision commit failure AFTER spawn → role_provision_failed, archive awaited before return.
+    const origProvision = engine.provisionProjectRole;
+    engine.provisionProjectRole = () => ({ ok: false, code: "ROLE_ASSIGN_FAILED", message: "simulated commit failure", effects: [] });
+    let failed;
+    try {
+      failed = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T13 提交失败会话", cwd: rt.dir, actorId: "owner" });
+    } finally {
+      engine.provisionProjectRole = origProvision;
+    }
+    assert.equal(failed.ok, false);
+    const failRow = sqlAll(engine, "SELECT session_uid, session_id, status, close_reason, project_id, stream_id FROM sf_sessions WHERE title = ?", "T13 提交失败会话")[0];
+    assert.ok(failRow, "failed provisioning must keep a tombstone row");
+    assert.equal(failRow.status, "closed");
+    assert.equal(failRow.close_reason, "role_provision_failed");
+    assert.equal(failRow.project_id, null);
+    assert.equal(failRow.stream_id, null);
+    const failCall = host.state.archiveCalls.find((c) => c.sessionId === failRow.session_id);
+    assert.ok(failCall, "archiveSession must be called for role_provision_failed");
+    assert.deepEqual(failCall.options, { stopActivity: true });
+    assert.equal(failCall.insideWithoutInitiator, true, "host archive must run inside agents.withoutInitiator");
+    assert.ok(host.workspaceRegistry.archivedSessionIds.includes(failRow.session_id), "fake registry must hold the archived id");
+    const failOutcome = engine.getHostSessionRetirement(failRow.session_uid);
+    assert.equal(failOutcome?.status, "archived", "dispatcher must await host archive completion before returning");
+    assert.equal(failOutcome?.ok, true);
+    assert.ok(sqlAll(engine, "SELECT 1 FROM sf_audit WHERE action = 'project.role_session.host_archive' AND target_id = ? AND decision = 'allow'", failRow.session_uid).length >= 1);
+    assert.ok(sqlAll(engine, "SELECT payload FROM sf_events WHERE type = 'project.role_session_retired'").some((e) => String(e.payload).includes(failRow.session_uid) && String(e.payload).includes("role_provision_failed")));
+
+    // 2) Bind failure compensation on an existing membership → bind_membership_failed.
+    const wkOk = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T13 Worker 原会话", cwd: rt.dir, actorId: "owner" });
+    assert.equal(wkOk.ok, true);
+    const origBind = engine.bindMembershipSession;
+    engine.bindMembershipSession = () => ({ ok: false, code: "MEMBERSHIP_BIND_FAILED", message: "simulated bind failure", effects: [] });
+    let bindFail;
+    try {
+      bindFail = await dispatcher.spawnRoleSession({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, membershipId: wkOk.membershipId, title: "T13 绑定失败新会话", cwd: rt.dir, actorId: "owner" });
+    } finally {
+      engine.bindMembershipSession = origBind;
+    }
+    assert.equal(bindFail.ok, false);
+    const bindRow = sqlAll(engine, "SELECT session_uid, session_id, status, close_reason, project_id FROM sf_sessions WHERE title = ?", "T13 绑定失败新会话")[0];
+    assert.ok(bindRow, "bind failure must leave its tombstone row");
+    assert.equal(bindRow.status, "closed");
+    assert.equal(bindRow.close_reason, "bind_membership_failed");
+    const bindCall = host.state.archiveCalls.find((c) => c.sessionId === bindRow.session_id);
+    assert.ok(bindCall, "archiveSession must be called for bind_membership_failed");
+    assert.deepEqual(bindCall.options, { stopActivity: true });
+    assert.ok(host.workspaceRegistry.archivedSessionIds.includes(bindRow.session_id));
+    assert.equal(engine.getHostSessionRetirement(bindRow.session_uid)?.status, "archived");
+    assert.equal(activeMemberships(engine, proj.key).find((m) => m.membershipId === wkOk.membershipId).sessionUid, wkOk.sessionUid, "old membership binding stays intact after failed rebind");
+    assertNoRosterlessActiveSession(engine, proj.key);
+
+    // 3) Rebind through dispatcher.provisionProjectRole to an existing session → old session membership_rebound archived.
+    const newSess = engine.upsertSession({ host: "dsh", sessionId: "host-t13-existing", botId: wk.botId, title: "T13 改绑前标题", cwd: rt.dir, skipAutoMatch: true }).data;
+    const rebind = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T13 改绑后标题", sessionUid: newSess.sessionUid, actorId: "owner" });
+    assert.equal(rebind.ok, true);
+    const oldRow = sessionRow(engine, wkOk.hostSessionId);
+    assert.equal(oldRow.status, "closed");
+    assert.equal(oldRow.close_reason, "membership_rebound");
+    assert.equal(oldRow.project_id, null);
+    assert.ok(host.state.archiveCalls.some((c) => c.sessionId === wkOk.hostSessionId && c.options?.stopActivity === true), "replaced old session must be archived");
+    assert.ok(host.workspaceRegistry.archivedSessionIds.includes(wkOk.hostSessionId));
+    assert.equal(engine.getHostSessionRetirement(wkOk.sessionUid)?.status, "archived", "dispatcher awaits internal prevSessionUid retirement");
+    assert.equal(engine.getSessionByUid(newSess.sessionUid).data.status, "active");
+    assertNoRosterlessActiveSession(engine, proj.key);
+
+    // 4) engine.provisionProjectRole direct rebind also fires the hook synchronously; flush awaits it.
+    const directNew = engine.upsertSession({ host: "dsh", sessionId: "host-t13-engine-existing", botId: wk.botId, title: "T13 引擎直改绑", cwd: rt.dir, skipAutoMatch: true }).data;
+    const direct = engine.provisionProjectRole({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T13 引擎直改绑标题", sessionUid: directNew.sessionUid, assignedBy: "owner" });
+    assert.equal(direct.ok, true);
+    assert.ok(host.state.archiveCalls.some((c) => c.sessionId === newSess.sessionId), "hook must be initiated before the synchronous engine call returns");
+    const flushed = await engine.flushHostRetirements();
+    assert.ok(flushed.some((o) => o.sessionUid === newSess.sessionUid && o.status === "archived"));
+    assert.equal(sessionRow(engine, newSess.sessionId).close_reason, "membership_rebound");
+    assert.equal(engine.getHostSessionRetirement(newSess.sessionUid)?.status, "archived");
+    assertNoRosterlessActiveSession(engine, proj.key);
+  } finally {
+    rt.dispose();
+  }
+});
+
+// ── T14. P1-1: tombstone guard against sync/SessionRuntime/cwd auto-match ────
+await test("T14. P1-1: live host / host events / cwd upsert never resurrect a retired role tombstone; explicit reactivation and active-membership rebind resume sync", async () => {
+  const rt = newRuntime("t14-tombstone-sync");
+  try {
+    const { engine, dispatcher, host, handle } = rt;
+    const pm = engine.createBot({ name: "T14-PM" }, "owner").data;
+    const wk = engine.createBot({ name: "T14-Worker" }, "owner").data;
+    const proj = engine.createProject({ name: "T14-项目", type: "code", rootPath: rt.dir }, "owner").data;
+    const stream = engine.createStream({ projectKey: proj.key, name: "T14-线", actorId: "owner" }).data;
+    const pmRes = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: pm.botId, role: "pm", sessionTitle: "T14 PM 会话", cwd: rt.dir, actorId: "owner" });
+    assert.equal(pmRes.ok, true);
+    const wkOk = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T14 Worker 原会话", cwd: rt.dir, actorId: "owner" });
+    assert.equal(wkOk.ok, true);
+    const oldHostId = wkOk.hostSessionId;
+    const oldUid = wkOk.sessionUid;
+
+    // Host archive fails during rebind: compensation must still succeed locally, failure is observable.
+    host.state.archiveFailIds.add(oldHostId);
+    const replacement = engine.upsertSession({ host: "dsh", sessionId: "host-t14-replacement", botId: wk.botId, title: "T14 替身会话", cwd: rt.dir, skipAutoMatch: true }).data;
+    const rebind = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T14 替身标题", sessionUid: replacement.sessionUid, actorId: "owner" });
+    assert.equal(rebind.ok, true, "a host archiveSession rejection must not fail the rebind compensation");
+    const failOutcome = engine.getHostSessionRetirement(oldUid);
+    assert.equal(failOutcome?.status, "failed", "dispatcher awaited the failed host archive attempt");
+    assert.equal(failOutcome?.ok, false);
+    assert.ok(String(failOutcome?.error ?? "").includes("simulated host archive failure"));
+    assert.ok(sqlAll(engine, "SELECT 1 FROM sf_audit WHERE action = 'project.role_session.host_archive' AND target_id = ? AND decision = 'deny'", oldUid).length >= 1, "archive failure must be audited");
+    let oldRow = sessionRow(engine, oldHostId);
+    assert.equal(oldRow.status, "closed");
+    assert.equal(oldRow.close_reason, "membership_rebound");
+    assert.equal(oldRow.project_id, null);
+    assert.equal(oldRow.host_archived, 0, "must not falsely mirror host_archived=1 when archive failed");
+    assert.equal(host.workspaceRegistry.archivedSessionIds.includes(oldHostId), false);
+
+    // 1) Host still reports the retired session as live/running → sync must NOT revive or auto-adopt it.
+    host.state.listItems = [
+      { sessionId: oldHostId, cwd: rt.dir, running: true, projections: { values: { title: "T14 Worker 原会话" } } },
+      { sessionId: replacement.sessionId, cwd: rt.dir, running: true, projections: { values: { title: "T14 替身标题" } } },
+    ];
+    const sync1 = await syncExistingHostSessions(host.ctx, engine);
+    assert.ok((sync1.skippedRetired ?? 0) >= 1, "retired tombstone must be counted in skippedRetired");
+    oldRow = sessionRow(engine, oldHostId);
+    assert.equal(oldRow.status, "closed", "live host session must not revive the local tombstone");
+    assert.equal(oldRow.project_id, null, "sync must not auto-attach the retired session back to its project by cwd");
+    assert.equal(oldRow.host_archived, 0);
+    assert.equal(engine.getSessionByHostId("dsh", oldHostId).data.status, "closed");
+    assert.equal(engine.getProjectDetail(proj.key).data.sessions.some((s) => s.sessionId === oldHostId), false, "retired session must stay out of the project's sessions");
+    assertNoRosterlessActiveSession(engine, proj.key);
+
+    // 2) Implicit host lifecycle events (SessionRuntime turn/start) must not revive it either.
+    handle.sessionRuntime.onSessionEvent({ sessionId: oldHostId, cwd: rt.dir }, { type: "turn/start", data: {} });
+    handle.sessionRuntime.flushNow();
+    oldRow = sessionRow(engine, oldHostId);
+    assert.equal(oldRow.status, "closed", "SessionRuntime turn/start must not resurrect a retired role session");
+    assert.equal(oldRow.project_id, null, "SessionRuntime event must not auto-attach by cwd");
+
+    // 3) Direct upsertSession carrying cwd but no explicit projectId must not auto-match either.
+    const direct = engine.upsertSession({ host: "dsh", sessionId: oldHostId, cwd: rt.dir, title: "T14 Worker 原会话", status: "closed" });
+    assert.equal(direct.ok, true);
+    assert.equal(direct.data.projectId, null, "cwd auto-match must be blocked for retired closed sessions");
+    assert.equal(sessionRow(engine, oldHostId).status, "closed");
+
+    // 4) Explicit reactivation (status no longer closed) lifts protection → normal sync resumes.
+    const react = engine.upsertSession({ host: "dsh", sessionId: oldHostId, status: "idle", skipAutoMatch: true });
+    assert.equal(react.ok, true);
+    assert.equal(react.data.status, "idle");
+    assert.equal(react.data.projectId, null, "reactivation alone does not auto-attach by cwd");
+    host.state.listItems = [{ sessionId: oldHostId, running: false, projections: { values: { title: "T14 Worker 原会话" } } }];
+    const sync2 = await syncExistingHostSessions(host.ctx, engine);
+    assert.equal(sync2.skippedRetired ?? 0, 0, "explicitly reactivated session is no longer skipped as retired");
+    assert.equal(sessionRow(engine, oldHostId).status, "idle", "normal host sync must update an explicitly reactivated session again");
+
+    // 5) Retire again (now archive succeeds), then explicitly re-bind to an active membership:
+    //    sync lifts the tombstone and the session returns as an active, membership-bound project session.
+    host.state.archiveFailIds.delete(oldHostId);
+    assert.equal(engine.retireRoleSessionIfUnbound(oldUid, "role_session_retired"), true);
+    await engine.flushHostRetirements();
+    assert.equal(sessionRow(engine, oldHostId).status, "closed");
+    assert.equal(sessionRow(engine, oldHostId).close_reason, "role_session_retired");
+    assert.equal(engine.getHostSessionRetirement(oldUid)?.status, "archived");
+    const wk2 = engine.createBot({ name: "T14-Worker2" }, "owner").data;
+    engine.storage.assignProjectRole({ projectKey: proj.key, botId: wk2.botId, role: "worker", streamId: stream.streamId, assignedBy: "owner" });
+    const m2 = activeMemberships(engine, proj.key).find((m) => m.botId === wk2.botId && m.role === "worker");
+    assert.ok(m2, "synthetic unbound active membership must exist before explicit rebind");
+    const bind2 = engine.bindMembershipSession(m2.membershipId, oldUid, "owner");
+    assert.equal(bind2.ok, true);
+    assert.equal(sessionRow(engine, oldHostId).status, "closed", "explicit membership bind alone does not flip closed until sync");
+    // The successful host archive above hid the session in DSH; simulate the host-side unarchive that
+    // accompanies an explicit reuse so the visible session can be synced again.
+    host.workspaceRegistry.archivedSessionIds = host.workspaceRegistry.archivedSessionIds.filter((id) => id !== oldHostId);
+    host.state.listItems = [
+      { sessionId: oldHostId, cwd: rt.dir, running: true, projections: { values: { title: "T14 Worker 原会话" } } },
+      { sessionId: replacement.sessionId, cwd: rt.dir, running: true, projections: { values: { title: "T14 替身标题" } } },
+    ];
+    const sync3 = await syncExistingHostSessions(host.ctx, engine);
+    assert.equal(sync3.skippedRetired ?? 0, 0, "actively re-bound session must not be skipped as retired");
+    oldRow = sessionRow(engine, oldHostId);
+    assert.equal(oldRow.status, "active", "normal sync resumes after explicit re-bind to an active membership");
+    assert.equal(oldRow.project_id, proj.projectId, "actively re-bound session may resume normal project sync");
+    assertNoRosterlessActiveSession(engine, proj.key);
+  } finally {
+    rt.dispose();
+  }
+});
+
+// ── T15. P1-1: remaining retirement paths + failure tolerance + reason coverage ──
+await test("T15. P1-1: leader replace/clear, PM clear, membership removal archive host sessions; unknown/already-archived tolerated; throw stays closed; every retire reason is a tombstone reason", async () => {
+  const rt = newRuntime("t15-retire-paths");
+  try {
+    const { engine, dispatcher, host } = rt;
+    const pm = engine.createBot({ name: "T15-PM" }, "owner").data;
+    const ld = engine.createBot({ name: "T15-Leader" }, "owner").data;
+    const wk = engine.createBot({ name: "T15-Worker" }, "owner").data;
+    const proj = engine.createProject({ name: "T15-项目", type: "code", rootPath: rt.dir }, "owner").data;
+    const stream = engine.createStream({ projectKey: proj.key, name: "T15-线", actorId: "owner" }).data;
+    const pmRes = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: pm.botId, role: "pm", sessionTitle: "T15 PM 会话", cwd: rt.dir, actorId: "owner" });
+    assert.equal(pmRes.ok, true);
+    const ldRes = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: ld.botId, role: "leader", streamId: stream.streamId, sessionTitle: "T15 Leader 原会话", cwd: rt.dir, actorId: "owner" });
+    assert.equal(ldRes.ok, true);
+    const wkRes = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T15 Worker 会话", cwd: rt.dir, actorId: "owner" });
+    assert.equal(wkRes.ok, true);
+
+    // a) Stream leader replaced by an explicit existing-session bind (stream_leader_replaced).
+    const ldExisting = engine.upsertSession({ host: "dsh", sessionId: "host-t15-leader-existing", botId: ld.botId, title: "T15 Leader 已有会话", cwd: rt.dir, skipAutoMatch: true }).data;
+    const replaced = await dispatcher.provisionStreamLeader({ projectKey: proj.key, streamId: stream.streamId, leaderBotId: ld.botId, sessionTitle: "T15 Leader 已有标题", sessionUid: ldExisting.sessionUid, actorId: "owner" });
+    assert.equal(replaced.ok, true);
+    assert.equal(sessionRow(engine, ldRes.hostSessionId).close_reason, "stream_leader_replaced");
+    assert.ok(host.state.archiveCalls.some((c) => c.sessionId === ldRes.hostSessionId && c.options?.stopActivity === true));
+    assert.equal(engine.getHostSessionRetirement(ldRes.sessionUid)?.status, "archived", "dispatcher awaits engine-internal updateStreamLeader retirement");
+
+    // b) Stream leader cleared (stream_leader_cleared).
+    const cleared = await dispatcher.provisionStreamLeader({ projectKey: proj.key, streamId: stream.streamId, leaderBotId: null, actorId: "owner" });
+    assert.equal(cleared.ok, true);
+    assert.equal(sessionRow(engine, ldExisting.sessionId).close_reason, "stream_leader_cleared");
+    assert.equal(engine.getHostSessionRetirement(ldExisting.sessionUid)?.status, "archived");
+
+    // c) Worker membership removed through engine (membership_removed).
+    const wkMember = activeMemberships(engine, proj.key).find((m) => m.botId === wk.botId && m.role === "worker");
+    assert.ok(wkMember);
+    const removed = engine.removeProjectMembership(proj.key, wkMember.membershipId, "owner");
+    assert.equal(removed.ok, true);
+    assert.equal(sessionRow(engine, wkRes.hostSessionId).close_reason, "membership_removed");
+    await engine.flushHostRetirements();
+    assert.equal(engine.getHostSessionRetirement(wkRes.sessionUid)?.status, "archived");
+
+    // d) PM cleared through setProjectGovernance (project_pm_cleared).
+    const clearedPm = engine.setProjectGovernance(proj.key, { defaultBotId: null }, "owner");
+    assert.equal(clearedPm.ok, true);
+    await engine.flushHostRetirements();
+    assert.equal(sessionRow(engine, pmRes.hostSessionId).close_reason, "project_pm_cleared");
+    assert.equal(engine.getHostSessionRetirement(pmRes.sessionUid)?.status, "archived");
+
+    // e) Membership removal when the host archive rejects: local closed tombstone stays, audited deny.
+    const wk3 = engine.createBot({ name: "T15-Worker3" }, "owner").data;
+    const wk3Res = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: wk3.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T15 Worker3 会话", cwd: rt.dir, actorId: "owner" });
+    assert.equal(wk3Res.ok, true);
+    host.state.archiveFailIds.add(wk3Res.hostSessionId);
+    const m3 = activeMemberships(engine, proj.key).find((m) => m.botId === wk3.botId && m.role === "worker");
+    const rem3 = engine.removeProjectMembership(proj.key, m3.membershipId, "owner");
+    assert.equal(rem3.ok, true, "archiveSession rejection must not break membership removal");
+    await engine.flushHostRetirements();
+    const failedOutcome = engine.getHostSessionRetirement(wk3Res.sessionUid);
+    assert.equal(failedOutcome?.status, "failed");
+    assert.equal(failedOutcome?.ok, false);
+    const row3 = sessionRow(engine, wk3Res.hostSessionId);
+    assert.equal(row3.status, "closed");
+    assert.equal(row3.project_id, null);
+    assert.equal(row3.host_archived, 0);
+    assert.ok(sqlAll(engine, "SELECT 1 FROM sf_audit WHERE action = 'project.role_session.host_archive' AND target_id = ? AND decision = 'deny'", wk3Res.sessionUid).length >= 1);
+    host.state.listItems = [{ sessionId: wk3Res.hostSessionId, cwd: rt.dir, running: true, projections: { values: { title: "T15 Worker3 会话" } } }];
+    const syncThrown = await syncExistingHostSessions(host.ctx, engine);
+    assert.ok((syncThrown.skippedRetired ?? 0) >= 1);
+    assert.equal(sessionRow(engine, wk3Res.hostSessionId).status, "closed", "failed archive must still be protected from live-host resurrection");
+
+    // f) Unknown host session → benign `missing` (ok), not a failure; already-archived → resolved/archived ok.
+    const wk2 = engine.createBot({ name: "T15-Worker2" }, "owner").data;
+    const wk2Res = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: wk2.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T15 Worker2 会话", cwd: rt.dir, actorId: "owner" });
+    assert.equal(wk2Res.ok, true);
+    host.state.archiveUnknownIds.add(wk2Res.hostSessionId);
+    const m2 = activeMemberships(engine, proj.key).find((m) => m.botId === wk2.botId && m.role === "worker");
+    const rem2 = engine.removeProjectMembership(proj.key, m2.membershipId, "owner");
+    assert.equal(rem2.ok, true, "unknown host session must not break membership removal");
+    await engine.flushHostRetirements();
+    const unknownOutcome = engine.getHostSessionRetirement(wk2Res.sessionUid);
+    assert.equal(unknownOutcome?.status, "missing", "WorkspaceUnknownSessionError must be treated as a benign miss");
+    assert.equal(unknownOutcome?.ok, true);
+    assert.equal(sessionRow(engine, wk2Res.hostSessionId).status, "closed");
+
+    const wk4 = engine.createBot({ name: "T15-Worker4" }, "owner").data;
+    const wk4Res = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: wk4.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T15 Worker4 会话", cwd: rt.dir, actorId: "owner" });
+    assert.equal(wk4Res.ok, true);
+    host.workspaceRegistry.archivedSessionIds.push(wk4Res.hostSessionId);
+    const m4 = activeMemberships(engine, proj.key).find((m) => m.botId === wk4.botId && m.role === "worker");
+    const rem4 = engine.removeProjectMembership(proj.key, m4.membershipId, "owner");
+    assert.equal(rem4.ok, true);
+    await engine.flushHostRetirements();
+    const archivedOutcome = engine.getHostSessionRetirement(wk4Res.sessionUid);
+    assert.equal(archivedOutcome?.ok, true, "already-archived host session must not be reported as a failure");
+    assert.equal(sessionRow(engine, wk4Res.hostSessionId).status, "closed");
+
+    // g) Static coverage: every retire reason literal used by engine/dispatcher is a tombstone reason.
+    const engineSrc = readSource("domain/engine.ts");
+    const retireRe = /retireRoleSessionIfUnbound\([^,]+,\s*"([^"]+)"\)/g;
+    const engineReasons = [...engineSrc.matchAll(retireRe)].map((m) => m[1]);
+    assert.ok(engineReasons.length >= 5, `expected >=5 engine retirement call sites, got ${engineReasons.join(",")}`);
+    for (const r of engineReasons) {
+      assert.ok(isRoleRetirementCloseReason(r) && ROLE_RETIREMENT_CLOSE_REASONS.includes(r), `engine retire reason ${r} must be in ROLE_RETIREMENT_CLOSE_REASONS`);
+    }
+    assert.ok(ROLE_RETIREMENT_CLOSE_REASONS.includes("role_session_retired"), "default retire reason must be a tombstone reason");
+    const dispatcherSrc = readSource("app/steering-dispatcher.ts");
+    const dispatcherReasons = [...dispatcherSrc.matchAll(retireRe)].map((m) => m[1]);
+    assert.ok(dispatcherReasons.length >= 4, `expected >=4 dispatcher retirement call sites, got ${dispatcherReasons.join(",")}`);
+    for (const r of dispatcherReasons) assert.ok(ROLE_RETIREMENT_CLOSE_REASONS.includes(r), `dispatcher retire reason ${r} must be a tombstone reason`);
+    const covered = new Set([...engineReasons, ...dispatcherReasons, "role_session_retired"]);
+    assert.deepEqual([...covered].sort(), [...ROLE_RETIREMENT_CLOSE_REASONS].sort(), "tombstone reason set must exactly cover every retirement call site");
   } finally {
     rt.dispose();
   }

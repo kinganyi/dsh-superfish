@@ -4,6 +4,7 @@
  */
 import { nextId, nowIso } from "../domain/ids.ts";
 import { detectScopeOverlaps } from "../domain/presence-scope.ts";
+import { isRoleRetirementCloseReason } from "../domain/role-retirement.ts";
 import {
   computeHonestProgress,
   computeWeightedStreamProgress,
@@ -127,6 +128,7 @@ function mapSessionRow(r: Record<string, unknown>): SessionView {
     openedAt: String(r.opened_at),
     lastSeenAt: r.last_seen_at === null || r.last_seen_at === undefined ? null : String(r.last_seen_at),
     closedAt: r.closed_at === null || r.closed_at === undefined ? null : String(r.closed_at),
+    closeReason: r.close_reason === null || r.close_reason === undefined ? null : String(r.close_reason),
     hostArchived: Number(r.host_archived ?? 0) === 1,
     hostBlank: Number(r.host_blank ?? 0) === 1,
   };
@@ -1420,8 +1422,23 @@ export class M1ProjectsStore {
       if (hasExplicitProject && projectId === null && !hasExplicitStream) {
         streamId = null;
       }
+      // v3.1 P1-1: a retired role session (closed + role-retirement reason, no active membership)
+      // is a local tombstone. cwd auto-adoption must not silently reattach it to its old project;
+      // an explicit projectId (or an active membership binding) is the only legal reattachment.
+      const retiredTombstone =
+        !!existing
+        && String(existing.status) === "closed"
+        && isRoleRetirementCloseReason(existing.close_reason)
+        && !this.hasActiveMembershipForSessionUid(String(existing.session_uid));
       // v2.8: 子代理会话永不按 cwd 自动吸进项目（显式 projectId 语义保留）。
-      if (!input.skipAutoMatch && !hasExplicitProject && !projectId && input.cwd && input.host !== "subagent") {
+      if (
+        !input.skipAutoMatch
+        && !hasExplicitProject
+        && !projectId
+        && !retiredTombstone
+        && input.cwd
+        && input.host !== "subagent"
+      ) {
         const matched = this.resolveProjectByCwd(input.cwd);
         if (matched) {
           projectId = matched.projectId;
@@ -1509,6 +1526,19 @@ export class M1ProjectsStore {
     });
 
     return this.getSessionByUid(sessionUid)!;
+  }
+
+  /** v3.1 P1-1: whether any active project membership currently binds this session. */
+  private hasActiveMembershipForSessionUid(sessionUid: string): boolean {
+    if (!sessionUid) return false;
+    try {
+      const row = this.db
+        .prepare("SELECT 1 AS hit FROM sf_project_memberships WHERE session_uid = ? AND status = 'active' LIMIT 1")
+        .get(sessionUid);
+      return !!row;
+    } catch {
+      return false;
+    }
   }
 
   getSessionByUid(sessionUid: string): SessionView | null {

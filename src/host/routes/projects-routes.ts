@@ -389,16 +389,17 @@ export async function tryHandleProjectsRoutes(rctx: RouteContext): Promise<boole
       rctx.sendJson(200, true, { ...provisioned.stream, ...(provisioned.leader ? { leader: provisioned.leader } : {}) }, null);
       return true;
     }
-    await rctx.respondDomain(
-      deps.engine.updateStreamLeader(
-        seg[1]!,
-        seg[3]!,
-        null,
-        actor,
-        leaderSessionUid,
-        rctx.panelAttribution(isOwner, actor),
-      ),
+    const cleared = deps.engine.updateStreamLeader(
+      seg[1]!,
+      seg[3]!,
+      null,
+      actor,
+      leaderSessionUid,
+      rctx.panelAttribution(isOwner, actor),
     );
+    // v3.1 P1-1: wait for the host archive attempt kicked off by clearing the leader's session.
+    await deps.engine.flushHostRetirements();
+    await rctx.respondDomain(cleared);
     return true;
   }
 
@@ -459,19 +460,20 @@ export async function tryHandleProjectsRoutes(rctx: RouteContext): Promise<boole
       rctx.sendJson(200, true, { ...(project ?? {}), pmMembership: provisioned.membership }, null);
       return true;
     }
-    await rctx.respondDomain(
-      deps.engine.setProjectGovernance(
-        seg[1]!,
-        {
-          ...(defaultBotId === null ? { defaultBotId: null } : {}),
-          ...(typeof b.leaderQuestionIntercept === "boolean"
-            ? { leaderQuestionIntercept: b.leaderQuestionIntercept }
-            : {}),
-        },
-        actor,
-        rctx.panelAttribution(isOwner, actor),
-      ),
+    const governed = deps.engine.setProjectGovernance(
+      seg[1]!,
+      {
+        ...(defaultBotId === null ? { defaultBotId: null } : {}),
+        ...(typeof b.leaderQuestionIntercept === "boolean"
+          ? { leaderQuestionIntercept: b.leaderQuestionIntercept }
+          : {}),
+      },
+      actor,
+      rctx.panelAttribution(isOwner, actor),
     );
+    // v3.1 P1-1: wait for the host archive attempt kicked off by clearing the PM's session.
+    await deps.engine.flushHostRetirements();
+    await rctx.respondDomain(governed);
     return true;
   }
 

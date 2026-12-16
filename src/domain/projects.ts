@@ -287,6 +287,12 @@ export interface SessionView {
   readonly lastSeenAt: string | null;
   readonly closedAt: string | null;
   /**
+   * v3.1 P1-1: why a session was closed (`role_provision_failed`, `membership_rebound`, ...).
+   * A closed row with a role-retirement reason is a local tombstone used by host sync / cwd
+   * auto-match guards (see domain/role-retirement.ts).
+   */
+  readonly closeReason?: string | null;
+  /**
    * v2.8 会话身份分级：宿主可见性镜像（DSH 侧栏已归档 / 空壳会话）。
    * 仅根会话会被 `syncExistingHostSessions` 写入；默认读路径已按此过滤，
    * 字段暴露用于同步逻辑与诊断，不要求 UI 消费。

@@ -118,6 +118,11 @@ import {
   validateProjectRoleProvisionDraft,
   type NormalizedProjectRoleProvision,
 } from "./role-provisioning.ts";
+import type {
+  HostSessionRetireHook,
+  RoleSessionHostRetireOutcome,
+  RoleSessionHostRetireStatus,
+} from "./role-retirement.ts";
 import {
   KR_ACHIEVED_REOPEN_REQUIRED,
   canSubmitKrDelivery,
@@ -467,6 +472,12 @@ function krResultFromError<T>(err: unknown, fallbackCode: string): DomainResult<
 export class SuperfishEngine {
   private readonly storage: StoragePort;
   private readonly krDeliveryVerifier: KrDeliveryVerifierPort | null;
+  /** v3.1 P1-1: optional host archive bridge wired to DSH `workspaceRegistry.archiveSession`. */
+  private readonly retireHostSession: HostSessionRetireHook | null;
+  /** In-flight host-archive promises keyed by `${host}:${hostSessionId}`. */
+  private readonly hostRetireTasks = new Map<string, Promise<RoleSessionHostRetireOutcome>>();
+  /** Last (or pending) host-archive outcome for each retired role session, keyed by host id. */
+  private readonly hostRetireOutcomes = new Map<string, RoleSessionHostRetireOutcome>();
 
   /**
    * v2.7 B1 — proposal ids already announced to the human (ready card or attention fallback).
@@ -509,9 +520,16 @@ export class SuperfishEngine {
     { readonly report: StorageReconcileReport; readonly computedAtMs: number }
   >();
 
-  constructor(storage: StoragePort, options?: { readonly krDeliveryVerifier?: KrDeliveryVerifierPort | null }) {
+  constructor(
+    storage: StoragePort,
+    options?: {
+      readonly krDeliveryVerifier?: KrDeliveryVerifierPort | null;
+      readonly retireHostSession?: HostSessionRetireHook | null;
+    },
+  ) {
     this.storage = storage;
     this.krDeliveryVerifier = options?.krDeliveryVerifier ?? null;
+    this.retireHostSession = options?.retireHostSession ?? null;
   }
 
   /**
@@ -6072,6 +6090,12 @@ export class SuperfishEngine {
   /**
    * v3.1 compensation/invariant helper: closes a role session that no active membership binds
    * any more and detaches it from its project (never leaves an active roster-less project session).
+   *
+   * v3.1 P1-1: also kicks off the host-side retirement hook (`workspaceRegistry.archiveSession`)
+   * synchronously before returning, while persisting the local tombstone first. The hook is async:
+   * callers that must wait for host completion use `waitForHostSessionRetirement(sessionUid)` or
+   * `flushHostRetirements()`; `getHostSessionRetirement(sessionUid)` exposes the last/pending outcome.
+   * A host-archive failure never rolls back the local tombstone (still closed + detached + guarded).
    */
   retireRoleSessionIfUnbound(sessionUid: string, reason: string = "role_session_retired"): boolean {
     const clean = typeof sessionUid === "string" ? sessionUid.trim() : "";
@@ -6079,22 +6103,246 @@ export class SuperfishEngine {
     try {
       const sessRes = this.getSessionByUid(clean);
       if (!sessRes.ok || !sessRes.data) return false;
+      const sess = sessRes.data;
       const stillBound = this.storage.findMembershipsBySessionUid(clean);
       if (stillBound.length > 0) return false;
       this.storage.upsertSession({
-        host: sessRes.data.host,
-        sessionId: sessRes.data.sessionId,
-        botId: sessRes.data.botId,
+        host: sess.host,
+        sessionId: sess.sessionId,
+        botId: sess.botId,
         projectId: null,
         streamId: null,
         status: "closed",
         closeReason: reason,
         skipAutoMatch: true,
       });
+      // Event + audit trail for the local tombstone (best effort: retirement already persisted).
+      try {
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.role_session_retired",
+          actor: { kind: "plugin", id: "role-retirement" },
+          subject: { kind: "session", id: clean },
+          payload: {
+            sessionUid: clean,
+            host: sess.host,
+            hostSessionId: sess.sessionId,
+            reason,
+            previousStatus: sess.status,
+            previousProjectId: sess.projectId,
+            previousStreamId: sess.streamId,
+          },
+          refs: [
+            { kind: "session", id: clean },
+            ...(sess.projectId ? [{ kind: "project", id: sess.projectId }] : []),
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: "plugin",
+          actorId: "role-retirement",
+          action: "project.role_session.retire",
+          targetKind: "session",
+          targetId: clean,
+          decision: "allow",
+          reason: `reason=${reason};hostSessionId=${sess.sessionId}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: null,
+          recordedBy: "runtime:role-retirement",
+          delegationRef: null,
+        });
+      } catch {
+        /* audit is best-effort; local closed state already committed */
+      }
+      this.startHostRetirement(sess, clean, reason);
       return true;
     } catch {
       return false;
     }
+  }
+
+  private writeHostRetireAudit(outcome: RoleSessionHostRetireOutcome): void {
+    try {
+      this.storage.appendAudit({
+        actorKind: "plugin",
+        actorId: "role-retirement",
+        action: "project.role_session.host_archive",
+        targetKind: "session",
+        targetId: outcome.sessionUid,
+        decision: outcome.ok ? "allow" : "deny",
+        reason:
+          `hostSessionId=${outcome.hostSessionId ?? ""};status=${outcome.status};reason=${outcome.reason}`
+          + (outcome.error ? `;error=${outcome.error}` : ""),
+        traceId: nextId("trace"),
+        onBehalfOf: null,
+        recordedBy: "runtime:role-retirement",
+        delegationRef: null,
+      });
+    } catch {
+      /* audit is best-effort; the outcome remains readable through getHostSessionRetirement */
+    }
+  }
+
+  /**
+   * Fires the injected host hook synchronously (so the host archive is initiated before
+   * `retireRoleSessionIfUnbound` returns), tracks its promise, and records a testable outcome.
+   * Never throws: a synchronous or asynchronous hook failure becomes status `failed`.
+   */
+  private startHostRetirement(session: SessionView, sessionUid: string, reason: string): void {
+    const hostSessionId = typeof session.sessionId === "string" ? session.sessionId.trim() : "";
+    const key = `${session.host}:${hostSessionId}`;
+    const base = {
+      sessionUid,
+      host: session.host,
+      hostSessionId: hostSessionId || null,
+      reason,
+    };
+    if (session.host !== "dsh" || !hostSessionId) {
+      this.hostRetireOutcomes.set(key, {
+        ...base,
+        at: nowIso(),
+        status: "skipped",
+        ok: true,
+        error: null,
+      });
+      return;
+    }
+    if (this.hostRetireTasks.has(key)) return;
+    const prior = this.hostRetireOutcomes.get(key);
+    if (prior && prior.ok) return;
+    const hook = this.retireHostSession;
+    if (typeof hook !== "function") {
+      const outcome: RoleSessionHostRetireOutcome = {
+        ...base,
+        at: nowIso(),
+        status: "unavailable",
+        ok: false,
+        error: "host retirement hook not configured",
+      };
+      this.hostRetireOutcomes.set(key, outcome);
+      this.writeHostRetireAudit(outcome);
+      return;
+    }
+    this.hostRetireOutcomes.set(key, { ...base, at: nowIso(), status: "pending", ok: false, error: null });
+    let raw: Promise<unknown> | unknown;
+    try {
+      raw = hook(hostSessionId, reason);
+    } catch (err) {
+      const outcome: RoleSessionHostRetireOutcome = {
+        ...base,
+        at: nowIso(),
+        status: "failed",
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+      this.hostRetireOutcomes.set(key, outcome);
+      this.writeHostRetireAudit(outcome);
+      return;
+    }
+    const task = (async (): Promise<RoleSessionHostRetireOutcome> => {
+      try {
+        const resolved = await raw;
+        let status: RoleSessionHostRetireStatus = "archived";
+        let detail: string | null = null;
+        if (resolved && typeof resolved === "object") {
+          const rec = resolved as { readonly status?: unknown; readonly detail?: unknown };
+          if (
+            rec.status === "archived"
+            || rec.status === "already_archived"
+            || rec.status === "missing"
+            || rec.status === "unavailable"
+          ) {
+            status = rec.status;
+          }
+          if (typeof rec.detail === "string" && rec.detail.trim().length > 0) detail = rec.detail.trim();
+        }
+        const ok = status === "archived" || status === "already_archived" || status === "missing";
+        const outcome: RoleSessionHostRetireOutcome = {
+          ...base,
+          at: nowIso(),
+          status,
+          ok,
+          error: ok ? (status === "missing" ? detail : null) : (detail ?? `host archive ${status}`),
+        };
+        this.hostRetireOutcomes.set(key, outcome);
+        this.writeHostRetireAudit(outcome);
+        return outcome;
+      } catch (err) {
+        const outcome: RoleSessionHostRetireOutcome = {
+          ...base,
+          at: nowIso(),
+          status: "failed",
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+        this.hostRetireOutcomes.set(key, outcome);
+        this.writeHostRetireAudit(outcome);
+        return outcome;
+      } finally {
+        this.hostRetireTasks.delete(key);
+      }
+    })();
+    this.hostRetireTasks.set(key, task);
+  }
+
+  /**
+   * Awaits the host-archive attempt started by `retireRoleSessionIfUnbound` for this session uid.
+   * Resolves with the final outcome, or null when the session was never retired/does not exist.
+   * Never rejects (hook failures resolve as status `failed`).
+   */
+  async waitForHostSessionRetirement(sessionUid: string): Promise<RoleSessionHostRetireOutcome | null> {
+    const clean = typeof sessionUid === "string" ? sessionUid.trim() : "";
+    if (!clean) return null;
+    try {
+      const sess = this.storage.getSessionByUid(clean);
+      if (!sess) return null;
+      const key = `${sess.host}:${sess.sessionId}`;
+      const task = this.hostRetireTasks.get(key);
+      if (task) {
+        try {
+          return await task;
+        } catch {
+          return this.hostRetireOutcomes.get(key) ?? null;
+        }
+      }
+      return this.hostRetireOutcomes.get(key) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Synchronous view of the last/pending host-retirement outcome (status `pending` while in flight). */
+  getHostSessionRetirement(sessionUid: string): RoleSessionHostRetireOutcome | null {
+    const clean = typeof sessionUid === "string" ? sessionUid.trim() : "";
+    if (!clean) return null;
+    try {
+      const sess = this.storage.getSessionByUid(clean);
+      if (!sess) return null;
+      return this.hostRetireOutcomes.get(`${sess.host}:${sess.sessionId}`) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Awaits every in-flight host-archive attempt (draining tasks spawned while waiting) and
+   * returns their outcomes. Never rejects, so callers can await completion before responding
+   * without risking a rollback on archive failure.
+   */
+  async flushHostRetirements(): Promise<readonly RoleSessionHostRetireOutcome[]> {
+    const results: RoleSessionHostRetireOutcome[] = [];
+    const seen = new Set<Promise<RoleSessionHostRetireOutcome>>();
+    for (let round = 0; round < 8 && this.hostRetireTasks.size > 0; round += 1) {
+      const batch = [...this.hostRetireTasks.values()].filter((p) => !seen.has(p));
+      if (batch.length === 0) break;
+      for (const p of batch) seen.add(p);
+      const settled = await Promise.allSettled(batch);
+      for (const s of settled) {
+        if (s.status === "fulfilled") results.push(s.value);
+      }
+    }
+    return results;
   }
 
   /** v3.1 compensation: hard-deletes a just-created stream when leader provisioning fails. */
@@ -12506,6 +12754,9 @@ export type EngineForPanel = Pick<
   | "listSessionsByBot"
   | "getSessionByUid"
   | "getSessionByHostId"
+  | "waitForHostSessionRetirement"
+  | "getHostSessionRetirement"
+  | "flushHostRetirements"
   | "claimSessionToProject"
   | "unclaimSessionFromProject"
   | "switchSessionBot"
@@ -12693,6 +12944,9 @@ export type EngineForRuntime = Pick<
   | "assignProjectRole"
   | "bindMembershipSession"
   | "retireRoleSessionIfUnbound"
+  | "waitForHostSessionRetirement"
+  | "getHostSessionRetirement"
+  | "flushHostRetirements"
   | "rollbackStreamProvision"
   | "rollbackProjectProvision"
   | "renameBot"

@@ -244,9 +244,10 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       return true;
     }
     const actor = "owner";
-    await gctx.respondDomain(
-      engine.removeProjectMembership(projectKey, seg[3]!, actor, gctx.panelAttribution(isOwner, actor)),
-    );
+    const removed = engine.removeProjectMembership(projectKey, seg[3]!, actor, gctx.panelAttribution(isOwner, actor));
+    // v3.1 P1-1: wait for the host archive attempt kicked off by the membership retirement.
+    await engine.flushHostRetirements();
+    await gctx.respondDomain(removed);
     return true;
   }
 
