@@ -140,6 +140,10 @@ async function main() {
     "sidebar badge and session panel must show true pending total with ready-to-decide breakdown",
   );
   assert.ok(
+    !l1SlotsSource.includes("条待办提案（可立即拍板"),
+    "session context card must show only the real pending total (no ready-window number)",
+  );
+  assert.ok(
     frameSource.includes(".sf-route-todo-dot") && frameSource.includes(".sf-route-todo-label"),
     "topbar todo reminder styles must be present in frame.ts",
   );
@@ -158,6 +162,10 @@ async function main() {
   assert.ok(
     !clientBundleSource.includes("条待拍板") && !clientBundleSource.includes('"99+"') && !clientBundleSource.includes("'99+'"),
     "built client bundle must not retain the old ready-only 99+ badge/tooltip",
+  );
+  assert.ok(
+    !clientBundleSource.includes("条待办提案（可立即拍板"),
+    "built client bundle must not render the ready-only count inside the session context card",
   );
 
   const tmp = mkdtempSync(join(tmpdir(), "sf-m4-"));

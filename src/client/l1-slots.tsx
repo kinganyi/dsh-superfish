@@ -233,7 +233,6 @@ export function SuperfishSessionPanelSection(props: { readonly sessionId?: strin
 
   if (!overview) return null;
   const pendingCount = overview.counts.pendingDecisions ?? overview.counts.readyDecisions ?? 0;
-  const readyCount = overview.counts.readyDecisions ?? 0;
 
   return (
     <div
@@ -288,7 +287,7 @@ export function SuperfishSessionPanelSection(props: { readonly sessionId?: strin
               flexShrink: 0,
             }}
           />
-          <span>{pendingCount} 条待办提案（可立即拍板 {readyCount} 条）</span>
+          <span>{pendingCount} 条待办提案</span>
         </div>
       )}
     </div>
