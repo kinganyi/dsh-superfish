@@ -211,6 +211,7 @@ import type {
   VaultDocDetailView,
   VaultDocSummaryView,
   VaultImportBatchView,
+  VaultTrashEntryView,
 } from "./vault-push.ts";
 import { resolveMemoryScope, type MemoryScopeKind } from "./memory-scope.ts";
 import { hasPathTraversal } from "./path-utils.ts";
@@ -5299,6 +5300,295 @@ export class SuperfishEngine {
     }
   }
 
+  /** Shared four-slot event + audit writer for owner vault mutations (v3.1). */
+  private recordVaultMutation(
+    attr: ReturnType<typeof resolveAttributionEnvelope>,
+    params: {
+      readonly eventType: string;
+      readonly action: string;
+      readonly targetKind: string;
+      readonly targetId: string;
+      readonly refs: ReadonlyArray<{ readonly kind: string; readonly id: string }>;
+      readonly payload: Readonly<Record<string, unknown>>;
+      readonly reason: string;
+    },
+  ): void {
+    this.storage.runControlTx(() => {
+      const traceId = nextId("trace");
+      const evt = this.storage.appendEvent({
+        type: params.eventType,
+        actor: { kind: attr.actorKind, id: attr.actorId },
+        subject: { kind: params.targetKind, id: params.targetId },
+        payload: params.payload,
+        refs: params.refs,
+        traceId,
+      });
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: params.action,
+        targetKind: params.targetKind,
+        targetId: params.targetId,
+        decision: "allow",
+        reason: params.reason,
+        traceId,
+        eventId: evt.eventId,
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+    });
+  }
+
+  /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). v3.1 */
+  createVaultDoc(
+    params: {
+      readonly relPath: string;
+      readonly content: string;
+      readonly aiVisible?: boolean;
+      readonly actorId?: string;
+    },
+    options?: CallAttributionOptions,
+  ): DomainResult<VaultDocDetailView> {
+    const actorId = params.actorId?.trim() || options?.attribution?.actorId || "owner";
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:vault",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.createVaultDoc({
+        relPath: params.relPath,
+        content: params.content,
+        ...(params.aiVisible !== undefined ? { aiVisible: params.aiVisible } : {}),
+        actorId: attr.actorId,
+      });
+      if (!res.ok) return errResult(res.code, res.message, res.detail);
+      this.recordVaultMutation(attr, {
+        eventType: "vault.doc_created",
+        action: "vault.doc.create",
+        targetKind: "vault_doc",
+        targetId: res.doc.docId,
+        refs: [{ kind: "vault_doc", id: res.doc.docId }],
+        payload: {
+          relPath: res.doc.relPath,
+          title: res.doc.title,
+          version: res.doc.currentVersion,
+          contentSha256: res.doc.contentSha256,
+          aiVisible: res.doc.aiVisible,
+        },
+        reason: `create ${res.doc.relPath}`,
+      });
+      return okResult(res.doc, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). v3.1 */
+  updateVaultDocContent(
+    docId: string,
+    params: {
+      readonly baseSha256: string;
+      readonly content: string;
+      readonly mode: "source" | "body";
+    },
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<VaultDocDetailView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:vault",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.updateVaultDocContent({
+        docId,
+        baseSha256: params.baseSha256,
+        content: params.content,
+        mode: params.mode,
+        actorId: attr.actorId,
+      });
+      if (!res.ok) return errResult(res.code, res.message, res.detail);
+      if (!res.unchanged) {
+        this.recordVaultMutation(attr, {
+          eventType: "vault.doc_edited",
+          action: "vault.doc.edit",
+          targetKind: "vault_doc",
+          targetId: docId,
+          refs: [{ kind: "vault_doc", id: docId }],
+          payload: {
+            relPath: res.doc.relPath,
+            version: res.version,
+            mode: res.mode,
+            contentSha256: res.doc.contentSha256,
+            previousSha256: res.previousSha256,
+          },
+          reason: `edit ${res.doc.relPath} (mode=${String(res.mode)} v${String(res.version)})`,
+        });
+      }
+      return okResult(res.doc, res.unchanged ? [] : [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_EDIT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). v3.1 */
+  trashVaultDoc(
+    docId: string,
+    params: { readonly baseSha256?: string; readonly reason?: string },
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<VaultTrashEntryView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:vault",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.trashVaultDoc({
+        docId,
+        ...(params.baseSha256 !== undefined ? { baseSha256: params.baseSha256 } : {}),
+        ...(params.reason !== undefined ? { reason: params.reason } : {}),
+        actorId: attr.actorId,
+      });
+      if (!res.ok) return errResult(res.code, res.message, res.detail);
+      this.recordVaultMutation(attr, {
+        eventType: "vault.doc_trashed",
+        action: "vault.doc.trash",
+        targetKind: "vault_doc",
+        targetId: docId,
+        refs: [
+          { kind: "vault_doc", id: docId },
+          { kind: "vault_trash", id: res.trash.trashId },
+        ],
+        payload: {
+          trashId: res.trash.trashId,
+          relPath: res.trash.originalRelPath,
+          title: res.trash.title,
+          version: res.trash.originalVersion,
+          versionCount: res.trash.versionCount,
+          sourceSha256: res.trash.sourceSha256,
+        },
+        reason: `trash ${res.trash.originalRelPath}`,
+      });
+      return okResult(res.trash, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_TRASH_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). v3.1 */
+  listVaultTrash(): DomainResult<readonly VaultTrashEntryView[]> {
+    try {
+      return okResult(this.storage.listVaultTrash());
+    } catch (err) {
+      return errResult("VAULT_TRASH_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). v3.1 */
+  restoreVaultTrash(
+    trashId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<VaultDocDetailView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:vault",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.restoreVaultTrash(trashId, attr.actorId);
+      if (!res.ok) return errResult(res.code, res.message, res.detail);
+      this.recordVaultMutation(attr, {
+        eventType: "vault.trash_restored",
+        action: "vault.trash.restore",
+        targetKind: "vault_doc",
+        targetId: res.doc.docId,
+        refs: [
+          { kind: "vault_doc", id: res.doc.docId },
+          { kind: "vault_trash", id: trashId },
+        ],
+        payload: {
+          trashId,
+          relPath: res.doc.relPath,
+          restoredVersion: res.restoredVersion,
+          currentVersion: res.doc.currentVersion,
+          contentSha256: res.doc.contentSha256,
+        },
+        reason: `restore ${res.doc.relPath} (v${String(res.restoredVersion)})`,
+      });
+      return okResult(res.doc, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_RESTORE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). v3.1 */
+  purgeVaultTrash(
+    trashId: string,
+    params: { readonly confirm: boolean; readonly reason?: string },
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{
+    readonly trashId: string;
+    readonly docId: string;
+    readonly originalRelPath: string;
+    readonly purgedAt: string;
+    readonly versionCount: number;
+  }> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:vault",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.purgeVaultTrash({
+        trashId,
+        confirm: params.confirm === true,
+        ...(params.reason !== undefined ? { reason: params.reason } : {}),
+        actorId: attr.actorId,
+      });
+      if (!res.ok) return errResult(res.code, res.message, res.detail);
+      this.recordVaultMutation(attr, {
+        eventType: "vault.trash_purged",
+        action: "vault.trash.purge",
+        targetKind: "vault_doc",
+        targetId: res.docId,
+        refs: [
+          { kind: "vault_doc", id: res.docId },
+          { kind: "vault_trash", id: trashId },
+        ],
+        payload: {
+          trashId,
+          docId: res.docId,
+          relPath: res.originalRelPath,
+          versionCount: res.versionCount,
+          reason: (params.reason ?? "").trim() || "trash_purged",
+        },
+        reason: `purge trash ${trashId} (${res.originalRelPath})`,
+      });
+      return okResult(
+        {
+          trashId: res.trashId,
+          docId: res.docId,
+          originalRelPath: res.originalRelPath,
+          purgedAt: res.purgedAt,
+          versionCount: res.versionCount,
+        },
+        [{ kind: "refresh_panel", scope: "memory" }],
+      );
+    } catch (err) {
+      return errResult("VAULT_PURGE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   listVaultTags(limit?: number): DomainResult<readonly VaultTagStatView[]> {
     try {
       const cacheKey = engineCacheKey(
@@ -8787,6 +9077,12 @@ export type EngineForPanel = Pick<
   | "ingestVaultBatch"
   | "listVaultImportBatches"
   | "rollbackImportBatch"
+  | "createVaultDoc"
+  | "updateVaultDocContent"
+  | "trashVaultDoc"
+  | "listVaultTrash"
+  | "restoreVaultTrash"
+  | "purgeVaultTrash"
   | "listVaultTags"
   | "backfillVaultTags"
   | "linkMemories"

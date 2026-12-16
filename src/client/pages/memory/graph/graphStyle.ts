@@ -47,7 +47,18 @@ export const graphStyle = `
   isolation:isolate;overflow:hidden;
 }
 .sf-atlas .atlas-brains[data-solo] .atlas-sonar {height:clamp(390px,65vh,850px)}
-.sf-atlas .atlas-sonar > svg {position:absolute;inset:0;user-select:none}
+.sf-atlas .atlas-sonar > svg {position:absolute;inset:0;user-select:none;z-index:1}
+/* v3.1: the decorative tech curves are an independent, inert background layer (never inside the
+   interactive graph SVG). slice fills any panel aspect; horizontal + vertical CSS masks fade
+   every edge so no curve is ever hard-cut at the panel boundary (widths, solo, zoom, themes). */
+.sf-atlas .atlas-tidal {
+  position:absolute;inset:0;z-index:0;overflow:hidden;pointer-events:none;
+  -webkit-mask-image:linear-gradient(90deg,transparent 0,#000 10%,#000 90%,transparent 100%),linear-gradient(180deg,transparent 0,#000 8%,#000 92%,transparent 100%);
+  mask-image:linear-gradient(90deg,transparent 0,#000 10%,#000 90%,transparent 100%),linear-gradient(180deg,transparent 0,#000 8%,#000 92%,transparent 100%);
+  -webkit-mask-composite:source-in;
+  mask-composite:intersect;
+}
+.sf-atlas .atlas-tidal svg {display:block;width:100%;height:100%;pointer-events:none}
 .sf-atlas .atlas-sonar [data-graph-node] {cursor:pointer;transition:opacity .14s}
 .sf-atlas .atlas-sonar [data-graph-node]:focus {outline:none}
 .sf-atlas .atlas-sonar [data-graph-node]:focus-visible > circle {stroke:#fff;stroke-width:2px}

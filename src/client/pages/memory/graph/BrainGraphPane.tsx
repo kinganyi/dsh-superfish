@@ -225,7 +225,6 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
   }, [focusId, layout.byId]);
 
   const ai = sideKey === "ai";
-  const backdrop = useMemo(() => <TidalField ai={ai} />, [ai]);
   const hover = layout.byId.get(hovered)?.node;
   const lit = effectiveSelectedId || hover?.id || "";
   const labels = useMemo(() => effectiveSelectedId ? [] : captions(layout.positioned, lit, matchingTagIds),
@@ -317,7 +316,15 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
         {!nodes.length ? <div role="status" className="atlas-no-nodes">
           {loading ? "正在构建图谱…" : !side ? "未加载图谱，请刷新重试" :
             ai ? "暂无节点，可新建记忆与职能，再构建关联边。" : "暂无节点，可录入知识库文档或回填知识库标签。"}
-        </div> : (
+        </div> : (<>
+          {/* v3.1: decorative bathymetry lives in its own inert layer (same viewBox, slice + soft
+              CSS edge fades) so it can never be hard-cut by the interactive SVG viewport and never
+              intercepts pointer/keyboard interaction with the foreground graph. */}
+          <div className="atlas-tidal" aria-hidden="true" data-graph-backdrop="1">
+            <svg viewBox={`0 0 ${VIEW_W} ${VIEW_H}`} preserveAspectRatio="xMidYMid slice" focusable="false" aria-hidden="true">
+              <TidalField ai={ai} />
+            </svg>
+          </div>
           <svg viewBox={`0 0 ${VIEW_W} ${VIEW_H}`} width="100%" height="100%"
             role="group" tabIndex={-1} aria-label={`${props.title}交互式知识图谱`}
             onPointerDown={handleSvgMouseDown} onPointerMove={handleSvgMouseMove}
@@ -334,7 +341,6 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
                 <path d="M0 0 8 4 0 8 2 4Z" fill="currentColor" />
               </marker>
             </defs>
-            {backdrop}
             <g ref={attachGraphGroup}>
               <g pointerEvents="none">
                 {layout.positioned.slice(0,14).map(p=><circle key={p.node.id} cx={p.x} cy={p.y}
@@ -397,7 +403,7 @@ export function BrainGraphPane(props: BrainGraphPaneProps): ReactNode {
               </g>
             </g>
           </svg>
-        )}
+        </>)}
         {selectedPoint && <NodeInspector key={selectedPoint.node.id}
           point={selectedPoint} scale={zoomScale} pan={pan} kind={NODE_KIND_ZH[selectedPoint.node.kind]}
           label={id=>layout.byId.get(id)?.node.label ?? id} edges={incidentEdges}

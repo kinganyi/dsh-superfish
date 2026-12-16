@@ -888,6 +888,12 @@ export class SqliteStorage implements StoragePort {
   ingestVaultBatch(params: Parameters<M3MemoryVaultStore["ingestVaultBatch"]>[0]) { return this.m3.ingestVaultBatch(params); }
   listVaultImportBatches() { return this.m3.listVaultImportBatches(); }
   rollbackVaultImportBatch(batchId: string, reason: string) { return this.m3.rollbackVaultImportBatch(batchId, reason); }
+  createVaultDoc(params: Parameters<M3MemoryVaultStore["createVaultDoc"]>[0]) { return this.m3.createVaultDoc(params); }
+  updateVaultDocContent(params: Parameters<M3MemoryVaultStore["updateVaultDocContent"]>[0]) { return this.m3.updateVaultDocContent(params); }
+  trashVaultDoc(params: Parameters<M3MemoryVaultStore["trashVaultDoc"]>[0]) { return this.m3.trashVaultDoc(params); }
+  listVaultTrash() { return this.m3.listVaultTrash(); }
+  restoreVaultTrash(trashId: string, actorId: string) { return this.m3.restoreVaultTrash(trashId, actorId); }
+  purgeVaultTrash(params: Parameters<M3MemoryVaultStore["purgeVaultTrash"]>[0]) { return this.m3.purgeVaultTrash(params); }
   listVaultTags(limit?: number) { return this.m3.listVaultTags(limit); }
   backfillVaultTags() { return this.m3.backfillVaultTags(); }
   linkMemories(input: Parameters<M3MemoryVaultStore["linkMemories"]>[0]) { return this.m3.linkMemories(input); }

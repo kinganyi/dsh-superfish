@@ -41,6 +41,7 @@ const suites = [
   "verify-companion-store",
   "verify-companion-inquiry",
   "verify-analysis-auto-run",
+  "verify-v31-vault-edit",
 ];
 const electronExe = resolveDshElectronNode();
 const runtimes = [{ label: "system node", cmd: process.execPath, env: process.env }];

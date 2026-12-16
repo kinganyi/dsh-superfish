@@ -136,9 +136,15 @@ import type {
   MemoryEntryView,
   PushCandidate,
   VaultBrokenLinkView,
+  VaultDocCreateResult,
   VaultDocDetailView,
+  VaultDocEditResult,
   VaultDocSummaryView,
   VaultImportBatchView,
+  VaultTrashEntryView,
+  VaultTrashPurgeResult,
+  VaultTrashRestoreResult,
+  VaultTrashResult,
 } from "./vault-push.ts";
 import type { InjectContextMode, MemoryDecayClass, MemoryScopeKind } from "./memory-scope.ts";
 import type { TimelineMeasure } from "./timeline.ts";
@@ -855,6 +861,34 @@ export interface StoragePort {
   }): VaultImportBatchView;
   listVaultImportBatches(): readonly VaultImportBatchView[];
   rollbackVaultImportBatch(batchId: string, reason: string): VaultImportBatchView | null;
+  // v3.1 Personal Knowledge Base editor & owner trash (all mutations are owner-gated at the engine)
+  createVaultDoc(params: {
+    readonly relPath: string;
+    readonly content: string;
+    readonly aiVisible?: boolean;
+    readonly actorId: string;
+  }): VaultDocCreateResult;
+  updateVaultDocContent(params: {
+    readonly docId: string;
+    readonly baseSha256: string;
+    readonly content: string;
+    readonly mode: "source" | "body";
+    readonly actorId: string;
+  }): VaultDocEditResult;
+  trashVaultDoc(params: {
+    readonly docId: string;
+    readonly baseSha256?: string;
+    readonly reason?: string;
+    readonly actorId: string;
+  }): VaultTrashResult;
+  listVaultTrash(): readonly VaultTrashEntryView[];
+  restoreVaultTrash(trashId: string, actorId: string): VaultTrashRestoreResult;
+  purgeVaultTrash(params: {
+    readonly trashId: string;
+    readonly confirm: boolean;
+    readonly reason?: string;
+    readonly actorId: string;
+  }): VaultTrashPurgeResult;
   listVaultTags(limit?: number): readonly VaultTagStatView[];
   backfillVaultTags(): VaultTagBackfillResult;
   linkMemories(input: LinkMemoriesInput): LinkMemoriesResult;

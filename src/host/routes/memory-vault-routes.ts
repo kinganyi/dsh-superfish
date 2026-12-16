@@ -8,6 +8,7 @@ import {
 } from "../../domain/cognitive-graph.ts";
 import type { MemoryDecayClass } from "../../domain/memory-scope.ts";
 import type { ProvenanceNodeKind } from "../../domain/search-provenance.ts";
+import type { DomainResult } from "../../domain/types.ts";
 import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
 
 const VALID_PROVENANCE_KINDS: readonly ProvenanceNodeKind[] = [
@@ -22,6 +23,44 @@ const VALID_PROVENANCE_KINDS: readonly ProvenanceNodeKind[] = [
   "bot",
   "admission",
 ];
+
+/** HTTP status for v3.1 vault editor / trash domain failures (carries `detail` as envelope data). */
+function vaultErrorStatus(code: string): number {
+  switch (code) {
+    case "VAULT_CONFLICT":
+    case "VAULT_DOC_EXISTS":
+    case "VAULT_DOC_NOT_PRESENT":
+    case "VAULT_DOC_NOT_MISSING":
+    case "VAULT_FILE_MISSING":
+    case "VAULT_FILE_UNSAFE":
+    case "VAULT_TRASH_OCCUPIED":
+    case "VAULT_TRASH_FILE_CORRUPT":
+    case "VAULT_TRASH_FILE_UNSAFE":
+    case "VAULT_TRASH_PATH_UNSAFE":
+      return 409;
+    case "INVALID_UTF8":
+    case "VAULT_MIXED_EOL":
+    case "BINARY_CONTENT":
+      return 422;
+    default:
+      return code.endsWith("NOT_FOUND") ? 404 : 400;
+  }
+}
+
+async function respondVaultDomain<T>(
+  rctx: RouteContext,
+  result: DomainResult<T>,
+  okStatus: number = 200,
+): Promise<void> {
+  if (result.ok) {
+    await rctx.respondDomain(result, okStatus);
+    return;
+  }
+  rctx.sendJson(vaultErrorStatus(result.code), false, result.detail ?? null, {
+    code: result.code,
+    message: result.message,
+  });
+}
 
 export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<boolean> {
   const { method, subpath, seg, sp, isOwner, deps } = rctx;
@@ -242,6 +281,134 @@ export async function tryHandleMemoryVaultRoutes(rctx: RouteContext): Promise<bo
 
   if (method === "GET" && seg.length === 3 && seg[0] === "vault" && seg[1] === "docs" && SAFE_ID_RE.test(seg[2]!)) {
     await rctx.respondDomain(deps.engine.getVaultDocDetail(seg[2]!));
+    return true;
+  }
+
+  // ── v3.1 Personal Knowledge Base editor & owner trash (ALL owner-only) ────
+  if (method === "POST" && subpath === "/vault/docs") {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    if (typeof b.relPath !== "string" || typeof b.content !== "string") {
+      rctx.sendJson(400, false, null, {
+        code: "INVALID_VAULT_DOC_INPUT",
+        message: "relPath 与 content 均为必填字符串",
+      });
+      return true;
+    }
+    const actor = rctx.actorFromBody(b, isOwner);
+    const res = deps.engine.createVaultDoc(
+      { relPath: b.relPath, content: b.content, aiVisible: b.aiVisible !== false, actorId: actor },
+      rctx.panelAttribution(isOwner, actor),
+    );
+    await respondVaultDomain(rctx, res, 201);
+    return true;
+  }
+
+  if (
+    method === "PUT"
+    && seg.length === 4
+    && seg[0] === "vault"
+    && seg[1] === "docs"
+    && seg[3] === "content"
+    && SAFE_ID_RE.test(seg[2]!)
+  ) {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const mode = b.mode === "source" || b.mode === "body" ? b.mode : null;
+    if (!mode || typeof b.baseSha256 !== "string" || typeof b.content !== "string") {
+      rctx.sendJson(400, false, null, {
+        code: "INVALID_VAULT_EDIT_INPUT",
+        message: '需要 { baseSha256, content, mode: "source" | "body" } 三个字段',
+      });
+      return true;
+    }
+    const actor = rctx.actorFromBody(b, isOwner);
+    const res = deps.engine.updateVaultDocContent(
+      seg[2]!,
+      { baseSha256: b.baseSha256, content: b.content, mode },
+      actor,
+      rctx.panelAttribution(isOwner, actor),
+    );
+    await respondVaultDomain(rctx, res);
+    return true;
+  }
+
+  if (
+    method === "POST"
+    && seg.length === 4
+    && seg[0] === "vault"
+    && seg[1] === "docs"
+    && seg[3] === "trash"
+    && SAFE_ID_RE.test(seg[2]!)
+  ) {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const actor = rctx.actorFromBody(b, isOwner);
+    const res = deps.engine.trashVaultDoc(
+      seg[2]!,
+      {
+        ...(typeof b.baseSha256 === "string" && b.baseSha256.trim() ? { baseSha256: b.baseSha256.trim() } : {}),
+        ...(typeof b.reason === "string" && b.reason.trim() ? { reason: b.reason.trim() } : {}),
+      },
+      actor,
+      rctx.panelAttribution(isOwner, actor),
+    );
+    await respondVaultDomain(rctx, res);
+    return true;
+  }
+
+  if (method === "GET" && subpath === "/vault/trash") {
+    if (!rctx.requireOwner()) return true;
+    await rctx.respondDomain(deps.engine.listVaultTrash());
+    return true;
+  }
+
+  if (
+    method === "POST"
+    && seg.length === 4
+    && seg[0] === "vault"
+    && seg[1] === "trash"
+    && seg[3] === "restore"
+    && SAFE_ID_RE.test(seg[2]!)
+  ) {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const actor = rctx.actorFromBody(parsedBody.body, isOwner);
+    const res = deps.engine.restoreVaultTrash(seg[2]!, actor, rctx.panelAttribution(isOwner, actor));
+    await respondVaultDomain(rctx, res);
+    return true;
+  }
+
+  if (
+    method === "POST"
+    && seg.length === 4
+    && seg[0] === "vault"
+    && seg[1] === "trash"
+    && seg[3] === "purge"
+    && SAFE_ID_RE.test(seg[2]!)
+  ) {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const actor = rctx.actorFromBody(b, isOwner);
+    const res = deps.engine.purgeVaultTrash(
+      seg[2]!,
+      {
+        confirm: b.confirm === true,
+        ...(typeof b.reason === "string" && b.reason.trim() ? { reason: b.reason.trim() } : {}),
+      },
+      actor,
+      rctx.panelAttribution(isOwner, actor),
+    );
+    await respondVaultDomain(rctx, res);
     return true;
   }
 

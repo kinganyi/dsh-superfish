@@ -429,10 +429,11 @@ export async function respondDomain<T>(
           // v2.6: `DECIDER_IN_USE` (a `running` AI task still references the decider) is a state
           // conflict, exactly like an immutable published revision — 409, never 400.
           : result.code === "PUBLISHED_REVISION_IMMUTABLE"
-              || result.code === "DECIDER_IN_USE"
-              || result.code === "BOT_NAME_CONFLICT"
-              || result.code === "SESSION_ALREADY_BOUND"
-              || result.code === "ROLE_SLOT_CONFLICT"
+            || result.code === "DECIDER_IN_USE"
+            || result.code === "BOT_NAME_CONFLICT"
+            || result.code === "SESSION_ALREADY_BOUND"
+            || result.code === "ROLE_SLOT_CONFLICT"
+            || result.code === "VAULT_DOC_NOT_MISSING"
             ? 409
           : 400;
     sendJson(res, codeStatus, envelope(startedMs, false, null, { code: result.code, message: result.message }));
