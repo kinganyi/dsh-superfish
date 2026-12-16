@@ -8,6 +8,7 @@
  */
 import { Component, type ReactNode } from "react";
 import { SuperfishBrandMark, SuperfishMainPanel } from "./App.tsx";
+import type { SessionOpenResult } from "./utils/sessionOpen.ts";
 import {
   SuperfishAssistantCaseTagger,
   SuperfishDecisionCardBody,
@@ -119,16 +120,20 @@ function wrap<P extends object>(
 
 export function apply(ctx: ClientContext): void {
   // Strictly lazy lookup of optional `uiWorkspace` — never blocks panel activation if absent!
-  const openSession = (sessionId: string): void => {
+  const openSession = (sessionId: string): SessionOpenResult => {
     try {
       const ws = typeof ctx.get === "function"
         ? (ctx.get("uiWorkspace") as UiWorkspacePort | undefined)
         : undefined;
-      if (ws && typeof ws.openSession === "function") {
-        ws.openSession(sessionId);
+      if (!ws || typeof ws.openSession !== "function") {
+        return { ok: false, message: "当前环境不支持打开宿主对话" };
       }
-    } catch {
-      // Ignore if host workspace navigation is unavailable
+      ws.openSession(sessionId);
+      return { ok: true };
+    } catch (err) {
+      // Never throw into the panel; tell the caller why navigation failed instead of silently swallowing it.
+      const detail = err instanceof Error && err.message ? err.message : "";
+      return { ok: false, message: detail || "宿主会话不存在或已归档" };
     }
   };
 

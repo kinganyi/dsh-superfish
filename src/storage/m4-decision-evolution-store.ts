@@ -25,6 +25,7 @@ import {
   type AiDelegationView,
   type DecisionProposalView,
   type EvolutionInboxView,
+  type EvolutionSignalsPageView,
   type HumanSignalView,
   type MarkSessionAnalystResult,
   type PendingApprovalCardView,
@@ -669,20 +670,7 @@ export class M4DecisionEvolutionStore {
     const recentSignals: HumanSignalView[] = this.memoryDb
       .prepare("SELECT * FROM mem_outcome_signals ORDER BY created_at DESC LIMIT 20")
       .all()
-      .map((s) => {
-        const p = parseJsonSafe<Record<string, unknown>>(s.payload_json, {});
-        return {
-          signalId: String(s.signal_id),
-          kind: String(s.kind) as HumanSignalView["kind"],
-          targetKind: String(s.target_kind),
-          targetId: String(s.target_id),
-          actor: String(s.actor),
-          summary: String(p.summary ?? p.reason ?? `${String(s.kind)} on ${String(s.target_id)}`),
-          distilledStatus: String(s.distilled_status) as HumanSignalView["distilledStatus"],
-          distilledCaseId: strOrNull(s.distilled_case_id),
-          createdAt: String(s.created_at),
-        };
-      });
+      .map((s) => this.mapHumanSignalRow(s));
 
     const batchCtx = this.loadProposalBatchContext([...readyRows, ...brewingRows]);
 
@@ -700,9 +688,57 @@ export class M4DecisionEvolutionStore {
         activeCases,
       },
       recentSignals,
+      // Owner decision (2026-12-16): both counters are the cumulative distilled total, never the
+      // raw row count nor the 20-row preview window.
+      signalsTotal: signalsDistilled,
+      signalsTotalDistilled: signalsDistilled,
       analysisOverview: this.getAnalysisOverview(),
       maxReadyPerScope: this.getMaxReadyPerScope(),
     };
+  }
+
+  private mapHumanSignalRow(s: Record<string, unknown>): HumanSignalView {
+    const p = parseJsonSafe<Record<string, unknown>>(s.payload_json, {});
+    return {
+      signalId: String(s.signal_id),
+      kind: String(s.kind) as HumanSignalView["kind"],
+      targetKind: String(s.target_kind),
+      targetId: String(s.target_id),
+      actor: String(s.actor),
+      summary: String(p.summary ?? p.reason ?? `${String(s.kind)} on ${String(s.target_id)}`),
+      distilledStatus: String(s.distilled_status) as HumanSignalView["distilledStatus"],
+      distilledCaseId: strOrNull(s.distilled_case_id),
+      createdAt: String(s.created_at),
+    };
+  }
+
+  /**
+   * Page over cumulative distilled signals only. `total` uses the same predicate as the tab
+   * counter (`distilled_status='distilled'`); raw / pending / skipped rows are never returned.
+   * Deterministic order: newest first, with `rowid ASC` as the same-millisecond tie-breaker.
+   */
+  listDistilledSignals(params?: { readonly limit?: number; readonly offset?: number }): EvolutionSignalsPageView {
+    const rawLimit = params?.limit;
+    const rawOffset = params?.offset;
+    const limit = typeof rawLimit === "number" && Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(100, Math.floor(rawLimit)))
+      : 50;
+    const offset = typeof rawOffset === "number" && Number.isFinite(rawOffset)
+      ? Math.max(0, Math.floor(rawOffset))
+      : 0;
+    const total = Number(
+      this.memoryDb.prepare("SELECT count(*) AS n FROM mem_outcome_signals WHERE distilled_status = 'distilled'").get()?.n ?? 0,
+    );
+    const rows = this.memoryDb
+      .prepare(
+        `SELECT * FROM mem_outcome_signals
+         WHERE distilled_status = 'distilled'
+         ORDER BY created_at DESC, rowid ASC
+         LIMIT ? OFFSET ?`,
+      )
+      .all(limit, offset);
+    const items = rows.map((s) => this.mapHumanSignalRow(s));
+    return { items, total, limit, offset, hasMore: offset + items.length < total };
   }
 
   // ── Adopt / Edit-then-Adopt + HumanSignalBus Silent Distillation ──────────

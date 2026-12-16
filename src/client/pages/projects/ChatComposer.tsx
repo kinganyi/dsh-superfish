@@ -7,19 +7,12 @@ import {
 import { BusyLabel } from "../../components/BusyLabel.tsx";
 import { Feedback } from "../../components/Feedback.tsx";
 import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { ProjectMembershipDto, RoomMessageAttachmentDto, RoomMessageDto } from "../../api.ts";
+import type { ProjectMembershipDto, RoomMessageAttachmentDto } from "../../api.ts";
 import { Glyph } from "../../components/Icons.tsx";
 import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
-import { MSG_KIND_LABEL, PROJECT_ROLE_META } from "../../i18n-labels.ts";
+import { PROJECT_ROLE_META } from "../../i18n-labels.ts";
 import { createEnterHandler, isImeComposing } from "../../utils/keyboard.ts";
 import { shortThreadTag } from "./ChatMessage.tsx";
-
-const MSG_KIND_OPTIONS: readonly SfSelectOption<"broadcast" | "decision" | "handoff" | "status">[] = [
-  { value: "broadcast", label: MSG_KIND_LABEL.broadcast!.label },
-  { value: "decision", label: "目标拍板", hint: "确认目标或调整权重" },
-  { value: "handoff", label: MSG_KIND_LABEL.handoff!.label },
-  { value: "status", label: MSG_KIND_LABEL.status!.label },
-];
 
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -32,7 +25,6 @@ function readFileAsDataUrl(file: File): Promise<string> {
 
 export interface ChatDraft {
   readonly body: string;
-  readonly kind: RoomMessageDto["kind"];
   readonly recipient: string;
   readonly attachments: readonly RoomMessageAttachmentDto[];
   readonly reply: { threadId: string; snippet: string } | null;
@@ -40,7 +32,7 @@ export interface ChatDraft {
 }
 
 export const emptyDraft: ChatDraft = {
-  body: "", kind: "broadcast", recipient: "default", attachments: [], reply: null, error: "",
+  body: "", recipient: "default", attachments: [], reply: null, error: "",
 };
 
 export type DraftPatch = Partial<ChatDraft> | ((current: ChatDraft) => Partial<ChatDraft>);
@@ -298,8 +290,6 @@ export function ChatComposer(props: {
             <path d="m4 18 5-5 3 3 4-5 5 5" />
           </svg>
         </button>
-        <SfSelect ariaLabel="消息类型" value={draft.kind} options={MSG_KIND_OPTIONS} disabled={disabled}
-          onChange={kind => update({ kind })} />
         {main && <SfSelect ariaLabel={invalid ? "接收对象失效，请重新选择" : "接收对象"} value={draft.recipient} options={options} placeholder={invalid ? "请重选接收人" : "选择接收人"}
           disabled={disabled} onChange={recipient => update({ recipient })} />}
         <button type="button" className="sf-btn sf-btn-primary sf-chat-send" aria-label={sending ? "发送中" : "发送"}

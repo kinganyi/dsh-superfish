@@ -226,6 +226,8 @@ export type SteeringTargetDeliveryStatus = "queued" | "delivered" | "unavailable
 /** One image attached to a steering-room message (`dataUrl` is a `data:image/...` URL). */
 export type RoomMessageAttachmentDto = import("../domain/projects.ts").RoomMessageAttachment;
 
+export type RoomSessionLinkDto = import("../domain/projects.ts").RoomSessionLinkView;
+
 export interface RoomMessageDto {
   readonly messageId: string;
   readonly roomId: string;
@@ -243,6 +245,8 @@ export interface RoomMessageDto {
   readonly deliveryStatus?: RoomMessageDeliveryStatus;
   readonly deliveryDetail?: Record<string, unknown>;
   readonly createdAt: string;
+  /** Additive (v2.10): resolved "go to conversation" links; absent on older hosts. */
+  readonly sessionLinks?: readonly RoomSessionLinkDto[];
 }
 
 export interface SteeringTargetReceiptDto {
@@ -766,6 +770,8 @@ export type HumanSignalDto = import("../domain/decision-evolution.ts").HumanSign
 export type EvolutionMetricsDto = import("../domain/decision-evolution.ts").EvolutionMetrics;
 
 export type EvolutionInboxDto = import("../domain/decision-evolution.ts").EvolutionInboxView;
+
+export type EvolutionSignalsPageDto = import("../domain/decision-evolution.ts").EvolutionSignalsPageView;
 
 export interface AiTaskDto {
   readonly taskId: string;

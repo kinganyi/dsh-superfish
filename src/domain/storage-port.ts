@@ -120,6 +120,7 @@ import type {
   AiDelegationView,
   DecisionProposalView,
   EvolutionInboxView,
+  EvolutionSignalsPageView,
   MarkSessionAnalystResult,
   PendingApprovalCardView,
   VaultCategoryVocabularyItem,
@@ -561,6 +562,8 @@ export interface StoragePort {
   ): boolean;
   listSessions(filter?: { readonly projectId?: string | null; readonly unassignedOnly?: boolean }): readonly SessionView[];
   listSessionsByBot(botId: string): readonly SessionView[];
+  /** v2.10: unfiltered batch lookup for steering session links (includes archived rows). */
+  listSessionsForLinks(query: { readonly sessionUids?: readonly string[]; readonly hostSessionIds?: readonly string[] }): readonly SessionView[];
   claimSessionToProject(sessionUid: string, projectId: string, streamId?: string | null): SessionView | null;
   unclaimSessionFromProject(sessionUid: string): SessionView | null;
   switchSessionBot(sessionUid: string, botId: string): SessionView | null;
@@ -883,6 +886,8 @@ export interface StoragePort {
   /** v2.7 B1 — ready proposals for one proposer (used by the analysis-batch ready dispatch). */
   listReadyProposalsByProposer(proposedBy: string, limit?: number): readonly DecisionProposalView[];
   getEvolutionInbox(): EvolutionInboxView;
+  /** KPI-2: cumulative distilled-signal page (same predicate as the inbox tab counter). */
+  listDistilledSignals(params?: { readonly limit?: number; readonly offset?: number }): EvolutionSignalsPageView;
   adoptProposal(params: {
     readonly proposalId: string;
     readonly editedTitle?: string;

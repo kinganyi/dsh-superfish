@@ -69,6 +69,21 @@ function safeRm(dir) {
   }
 }
 
+async function callPanel(handler, method, url, body, peer) {
+  let statusCode = 0;
+  let raw = "";
+  const req = { method, url, ...(body !== undefined ? { body } : {}) };
+  const res = {
+    writeHead(code) { statusCode = code; },
+    end(chunk) { raw = String(chunk ?? ""); },
+  };
+  await handler(req, res, peer);
+  return { statusCode, json: JSON.parse(raw) };
+}
+
+const SIGNALS_OWNER_PEER = { id: "peer-owner", principal: { kind: "owner", id: "owner" } };
+const SIGNALS_GUEST_PEER = { id: "peer-guest", principal: { kind: "guest", id: "external-bot" } };
+
 async function main() {
   const hostMod = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
   const clientMod = loadClientBundleViaModuleLoader(join(PLUGIN_DIR, "lib", "client.js"));
@@ -895,6 +910,179 @@ async function main() {
     }
   } finally {
     safeRm(tmp);
+  }
+
+  // ── KPI-2 (owner口径 2026-12-16): signals tab = cumulative DISTILLED signals ──────────────
+  // Temp memory DB fixture: 42 distilled (older) + 25 skipped + 5 pending (newer), so the legacy
+  // recent-20 preview is mostly skipped. Tab counter / total must be 42 — not raw 72, not 20.
+  {
+    const sigDir = mkdtempSync(join(tmpdir(), "sf-m4-signals-"));
+    try {
+      const seeded = hostMod.SqliteStorage.open({ dataDir: sigDir });
+      let plan = [];
+      const expectedDistilled = [];
+      try {
+        const insert = seeded.memoryDb.prepare(
+          `INSERT INTO mem_outcome_signals
+           (signal_id, kind, target_kind, target_id, actor, payload_json, distilled_status, distilled_case_id, created_at, distilled_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        );
+        for (let i = 0; i < 42; i++) {
+          // First two rows share the same created_at to prove the `rowid ASC` tie-break.
+          const ts = i === 1 ? "2026-01-01T00:00:00.000Z" : `2026-01-01T00:00:${String(i).padStart(2, "0")}.000Z`;
+          const kind = i % 3 === 0 ? "edit_diff" : i % 3 === 1 ? "reject_reason" : "case_tag";
+          const id = `sig_dist_${String(i).padStart(2, "0")}`;
+          insert.run(
+            id, kind, "admission", `adm_${i}`, "owner",
+            JSON.stringify({ summary: `沉淀信号 #${i}`, reason: `沉淀理由 #${i}` }),
+            "distilled", `case_${i}`, ts, ts,
+          );
+          expectedDistilled.push({ id, ts, i });
+        }
+        for (let i = 0; i < 25; i++) {
+          insert.run(
+            `sig_skip_${String(i).padStart(2, "0")}`, i % 2 ? "snooze" : "outcome_ack", "admission", `adm_skip_${i}`, "owner",
+            JSON.stringify({ summary: `跳过的反馈 #${i}` }), "skipped", null,
+            `2026-02-01T00:00:${String(i).padStart(2, "0")}.000Z`, null,
+          );
+        }
+        for (let i = 0; i < 5; i++) {
+          insert.run(
+            `sig_pend_${String(i).padStart(2, "0")}`, "edit_diff", "admission", `adm_pend_${i}`, "owner",
+            JSON.stringify({ summary: `待沉淀 #${i}` }), "pending", null,
+            `2026-03-01T00:00:0${i}.000Z`, null,
+          );
+        }
+        plan = seeded.memoryDb
+          .prepare("EXPLAIN QUERY PLAN SELECT * FROM mem_outcome_signals WHERE distilled_status = 'distilled' ORDER BY created_at DESC, rowid ASC LIMIT ? OFFSET ?")
+          .all(50, 0)
+          .map((r) => String(r.detail ?? r[3] ?? ""));
+      } finally {
+        seeded.close();
+      }
+      assert.ok(plan.some((line) => /USING (COVERING )?INDEX/i.test(line)), `distilled page should use an existing index: ${plan.join(" | ")}`);
+      assert.ok(!plan.some((line) => /^SCAN mem_outcome_signals/.test(line)), `distilled page must not full-scan: ${plan.join(" | ")}`);
+      const expectedIds = [...expectedDistilled]
+        .sort((a, b) => (a.ts === b.ts ? a.i - b.i : a.ts < b.ts ? 1 : -1))
+        .map((x) => x.id);
+      assert.deepEqual(
+        expectedIds.slice(0, 3),
+        ["sig_dist_41", "sig_dist_40", "sig_dist_39"],
+        "fixture order helper sanity",
+      );
+      assert.deepEqual(expectedIds.slice(-2), ["sig_dist_00", "sig_dist_01"], "fixture tie-break expectation sanity");
+
+      const sigHandle = hostMod.applyForTest({}, { dataDir: sigDir, aiWorkerEnabled: false });
+      try {
+        const { engine, panelHandler } = sigHandle;
+        const get = (url, peer = SIGNALS_OWNER_PEER) => callPanel(panelHandler, "GET", `/superfish/api${url}`, undefined, peer);
+
+        const inboxRes = await get("/evolution/inbox");
+        assert.equal(inboxRes.statusCode, 200);
+        const inbox = inboxRes.json.data;
+        assert.equal(inbox.recentSignals.length, 20, "legacy recent preview remains 20 rows");
+        assert.equal(inbox.signalsTotal, 42, "signalsTotal = cumulative distilled (not raw 72, not recent 20)");
+        assert.equal(inbox.signalsTotalDistilled, 42, "signalsTotalDistilled mirrors the same distilled total");
+        assert.equal(inbox.metrics.signalsDistilled, 42, "metrics.signalsDistilled stays compatible");
+        assert.ok(inbox.recentSignals.every((s) => s.distilledStatus !== "distilled"), "recent window contains no distilled rows in this fixture");
+        assert.ok(
+          inbox.recentSignals.filter((s) => s.distilledStatus === "skipped").length >= 15,
+          "recent-20 preview is mostly skipped, matching the production confusion case",
+        );
+
+        const p0 = (await get("/evolution/signals?limit=20&offset=0")).json.data;
+        const p1 = (await get("/evolution/signals?limit=20&offset=20")).json.data;
+        const p2 = (await get("/evolution/signals?limit=20&offset=40")).json.data;
+        for (const p of [p0, p1, p2]) {
+          assert.equal(p.total, 42, "every page reports the distilled total");
+          assert.equal(p.limit, 20);
+        }
+        assert.equal(p0.offset, 0);
+        assert.equal(p1.offset, 20);
+        assert.equal(p2.offset, 40);
+        assert.equal(p0.items.length, 20);
+        assert.equal(p1.items.length, 20);
+        assert.equal(p2.items.length, 2);
+        assert.equal(p0.hasMore, true);
+        assert.equal(p1.hasMore, true);
+        assert.equal(p2.hasMore, false);
+        const union = [...p0.items, ...p1.items, ...p2.items];
+        const unionIds = union.map((s) => s.signalId);
+        assert.equal(new Set(unionIds).size, 42, "page union must cover all 42 distilled signals without duplicates");
+        assert.deepEqual(unionIds, expectedIds, "order must be created_at DESC, rowid ASC across pages (including the tie)");
+        assert.deepEqual(p2.items.map((s) => s.signalId), ["sig_dist_00", "sig_dist_01"], "same-millisecond tie uses rowid ASC");
+        assert.ok(union.every((s) => s.distilledStatus === "distilled" && Boolean(s.distilledCaseId)), "only distilled rows with case ids");
+        assert.ok(unionIds.every((id) => !id.startsWith("sig_skip_") && !id.startsWith("sig_pend_")), "skipped/pending rows never leak in");
+
+        const def = (await get("/evolution/signals")).json.data;
+        assert.equal(def.limit, 50);
+        assert.equal(def.offset, 0);
+        assert.equal(def.items.length, 42);
+        assert.equal(def.hasMore, false);
+        const clampedMax = (await get("/evolution/signals?limit=500&offset=0")).json.data;
+        assert.equal(clampedMax.limit, 100);
+        assert.equal(clampedMax.items.length, 42);
+        const clampedMin = (await get("/evolution/signals?limit=0&offset=0")).json.data;
+        assert.equal(clampedMin.limit, 1);
+        assert.equal(clampedMin.items.length, 1);
+        assert.equal(clampedMin.hasMore, true);
+        const negLimit = (await get("/evolution/signals?limit=-7&offset=0")).json.data;
+        assert.equal(negLimit.limit, 1);
+        const bad = (await get("/evolution/signals?limit=abc&offset=-9")).json.data;
+        assert.equal(bad.limit, 50);
+        assert.equal(bad.offset, 0);
+        const frac = (await get("/evolution/signals?limit=2.9&offset=0")).json.data;
+        assert.equal(frac.limit, 2);
+        assert.equal(frac.items.length, 2);
+        const tail = (await get("/evolution/signals?limit=10&offset=41")).json.data;
+        assert.equal(tail.items.length, 1);
+        assert.equal(tail.hasMore, false);
+        assert.equal(tail.items[0].signalId, expectedIds[41]);
+        const past = (await get("/evolution/signals?limit=10&offset=999")).json.data;
+        assert.equal(past.items.length, 0);
+        assert.equal(past.total, 42);
+        assert.equal(past.hasMore, false);
+
+        // Read → write → next read: inbox cache invalidates and the paged endpoint is fresh (total+1).
+        assert.equal(engine.getEvolutionInbox().data.signalsTotal, 42);
+        const tagRes = engine.recordConversationCaseTag({
+          scopeId: "signals-fixture",
+          kind: "golden",
+          title: "累计沉淀写后刷新样例",
+          excerpt: "验证写后 total+1",
+          actorId: "owner",
+        });
+        assert.equal(tagRes.ok, true, "case tag must succeed");
+        const tag = tagRes.data;
+        assert.ok(tag.signalId && tag.distilledCaseId, "case tag must distill a new signal");
+        const afterInbox = engine.getEvolutionInbox();
+        assert.equal(afterInbox.ok, true);
+        assert.equal(afterInbox.data.signalsTotal, 43, "inbox cache must invalidate after a signal write");
+        assert.equal(afterInbox.data.signalsTotalDistilled, 43);
+        assert.equal(afterInbox.data.metrics.signalsDistilled, 43);
+        const fresh = (await get("/evolution/signals?limit=5&offset=0")).json.data;
+        assert.equal(fresh.total, 43, "paged endpoint reflects the write immediately (no stale cache)");
+        assert.equal(fresh.items.length, 5);
+        assert.equal(fresh.hasMore, true);
+        assert.equal(fresh.items[0].signalId, tag.signalId, "newly distilled signal appears first");
+        assert.ok(fresh.items.every((s) => s.distilledStatus === "distilled"));
+
+        const guest = await get("/evolution/signals?limit=5&offset=0", SIGNALS_GUEST_PEER);
+        assert.equal(guest.statusCode, 403, "evolution signals endpoint is owner-only");
+        assert.notEqual(guest.json?.ok, true);
+
+        const toolsEngine = hostMod.createToolsEngineProxy(engine);
+        assert.equal("listDistilledSignals" in toolsEngine, false, "listDistilledSignals must not be exposed to AI tools");
+        assert.equal("attachRoomSessionLinks" in toolsEngine, false, "attachRoomSessionLinks must not be exposed to AI tools");
+        assert.throws(() => { void toolsEngine.listDistilledSignals; }, /ENGINE_SCOPE_VIOLATION/);
+
+        console.log("  [signals] distilled=42 vs recent-20 skipped / raw-72 fixture: tab total, paging, tie-break, clamp, write total+1, owner 403 OK");
+      } finally {
+        sigHandle.dispose();
+      }
+    } finally {
+      safeRm(sigDir);
+    }
   }
 
   console.log(`verify-m4 PASSED on Node ${process.version}`);

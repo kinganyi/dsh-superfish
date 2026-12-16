@@ -22,10 +22,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function parseDraft(raw: unknown): ChatDraft | null {
   if (!isRecord(raw) || typeof raw.body !== "string") return null;
-  const kind: ChatDraft["kind"] =
-    raw.kind === "decision" || raw.kind === "handoff" || raw.kind === "status" || raw.kind === "broadcast"
-      ? raw.kind
-      : "broadcast";
   const attachments: ChatDraft["attachments"] = Array.isArray(raw.attachments)
     ? raw.attachments.filter(isRecord).flatMap((att) => {
         if (typeof att.dataUrl !== "string" || typeof att.name !== "string") return [];
@@ -43,7 +39,6 @@ function parseDraft(raw: unknown): ChatDraft | null {
     : null;
   return {
     body: raw.body,
-    kind,
     recipient: typeof raw.recipient === "string" && raw.recipient.length > 0 ? raw.recipient : "default",
     attachments,
     reply,

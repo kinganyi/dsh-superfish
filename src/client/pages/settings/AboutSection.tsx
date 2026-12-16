@@ -110,7 +110,7 @@ export function AboutSection(props: {
 
       <section className="sf-well" style={{padding:14}}>
         <strong>常用操作</strong>
-        <p>用顶部导航切换工作区。按 Ctrl / ⌘ + K 检索记忆、文档和历史语料，按 Esc 关闭弹窗。</p>
+        <p>用顶部导航切换工作区。点击顶栏或知识记忆页的「联合检索」按钮检索记忆、文档和历史语料，按 Esc 关闭弹窗。</p>
         <p>点击左上角的 SuperFish 标记可播放鲸跃。界面会遵循系统的减弱动态效果设置。</p>
       </section>
     </div>

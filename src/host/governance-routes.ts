@@ -99,7 +99,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     const msgLimitRaw = Number(sp.get("limit") ?? 60);
     const msgLimit = Number.isFinite(msgLimitRaw) ? Math.max(1, Math.min(200, Math.floor(msgLimitRaw))) : 60;
     const threadFilter = sp.get("threadId");
-    const steeringMessages = detail.steeringRoom
+    const rawSteeringMessages = detail.steeringRoom
       ? (() => {
           const r = engine.listRoomMessages(detail.steeringRoom.roomId, msgLimit, {
             threadId: threadFilter || null,
@@ -107,6 +107,11 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
           return r.ok ? r.data : [];
         })()
       : [];
+    // v2.10: attach "go to conversation" links (one batch lookup; archived/missing marked unavailable).
+    const linkedRes = rawSteeringMessages.length > 0
+      ? engine.attachRoomSessionLinks(rawSteeringMessages, archivedSet)
+      : null;
+    const steeringMessages = linkedRes?.ok ? linkedRes.data : rawSteeringMessages;
 
     gctx.sendJson(200, true, {
       projectId: detail.project.projectId,

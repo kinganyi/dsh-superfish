@@ -1585,6 +1585,37 @@ export class M1ProjectsStore {
     return rows.map(mapSessionRow);
   }
 
+  /**
+   * v2.10 steering links: batch lookup by internal session uid(s) and/or DSH host session id(s).
+   * Deliberately does NOT apply the visible-root filter (archived / removed-from-project rows are
+   * needed to report `available:false` instead of silently losing the historical conversation).
+   */
+  listSessionsForLinks(query: { readonly sessionUids?: readonly string[]; readonly hostSessionIds?: readonly string[] }): readonly SessionView[] {
+    const uids = Array.from(new Set((query.sessionUids ?? []).filter((x): x is string => typeof x === "string" && x.length > 0)));
+    const hostIds = Array.from(new Set((query.hostSessionIds ?? []).filter((x): x is string => typeof x === "string" && x.length > 0)));
+    if (!uids.length && !hostIds.length) return [];
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (uids.length) {
+      clauses.push(`s.session_uid IN (${uids.map(() => "?").join(",")})`);
+      params.push(...uids);
+    }
+    if (hostIds.length) {
+      clauses.push(`(s.host = 'dsh' AND s.session_id IN (${hostIds.map(() => "?").join(",")}))`);
+      params.push(...hostIds);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT s.*, b.name AS bot_name, p.key AS project_key
+         FROM sf_sessions s
+         LEFT JOIN sf_bots b ON b.bot_id = s.bot_id
+         LEFT JOIN sf_projects p ON p.project_id = s.project_id
+         WHERE ${clauses.join(" OR ")}`,
+      )
+      .all(...params);
+    return rows.map(mapSessionRow);
+  }
+
   claimSessionToProject(sessionUid: string, projectId: string, streamId?: string | null): SessionView | null {
     const ok = inImmediateTx(this.db, () => {
       const sess = this.db.prepare("SELECT session_uid FROM sf_sessions WHERE session_uid = ?").get(sessionUid);

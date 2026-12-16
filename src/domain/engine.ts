@@ -138,9 +138,11 @@ import {
   type AnalysisOverviewView,
   type DecisionProposalView,
   type EvolutionInboxView,
+  type EvolutionSignalsPageView,
   type AiDelegationView,
   type VaultCategoryVocabularyItem,
 } from "./decision-evolution.ts";
+import { attachRoomSessionLinks, collectRoomSessionLinkQuery } from "./room-session-links.ts";
 import {
   DECIDER_KINDS,
   evaluateSixLayerPolicy,
@@ -2141,6 +2143,26 @@ export class SuperfishEngine {
       return okResult(this.storage.listRoomMessages(roomId, limit, options));
     } catch (err) {
       return errResult("ROOM_MESSAGES_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * v2.10: attach resolved "go to conversation" links to a batch of steering messages.
+   * One batch lookup per request (no N+1); archived/missing sessions come back `available:false`.
+   * Panel-only method (never exposed to `EngineForTools`).
+   */
+  attachRoomSessionLinks(
+    messages: readonly RoomMessageView[],
+    archivedHostIds?: ReadonlySet<string>,
+  ): DomainResult<readonly RoomMessageView[]> {
+    try {
+      const query = collectRoomSessionLinkQuery(messages);
+      const sessions = query.sessionUids.length || query.hostSessionIds.length
+        ? this.storage.listSessionsForLinks(query)
+        : [];
+      return okResult(attachRoomSessionLinks(messages, sessions, archivedHostIds));
+    } catch (err) {
+      return errResult("ROOM_SESSION_LINKS_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -5091,6 +5113,26 @@ export class SuperfishEngine {
       return okResult(this.evolutionInboxCache.set(key, this.storage.getEvolutionInbox()));
     } catch (err) {
       return errResult("INBOX_READ_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * KPI-2: cumulative distilled-signal pagination (owner-only HTTP route; never in tools).
+   * Reads storage directly (no cache) so counts and pages are fresh after every write.
+   */
+  listDistilledSignals(params?: { readonly limit?: number; readonly offset?: number }): DomainResult<EvolutionSignalsPageView> {
+    try {
+      const rawLimit = params?.limit;
+      const rawOffset = params?.offset;
+      const limit = typeof rawLimit === "number" && Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(100, Math.floor(rawLimit)))
+        : 50;
+      const offset = typeof rawOffset === "number" && Number.isFinite(rawOffset)
+        ? Math.max(0, Math.floor(rawOffset))
+        : 0;
+      return okResult(this.storage.listDistilledSignals({ limit, offset }));
+    } catch (err) {
+      return errResult("SIGNALS_READ_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -8249,6 +8291,7 @@ export type EngineForPanel = Pick<
   | "listRooms"
   | "postRoomMessage"
   | "listRoomMessages"
+  | "attachRoomSessionLinks"
   | "getRoomSteeringHopStats"
   | "getRoomMessage"
   | "updateRoomMessageDelivery"
@@ -8316,6 +8359,7 @@ export type EngineForPanel = Pick<
   | "preflightEvolutionProposal"
   | "getEvolutionProposal"
   | "getEvolutionInbox"
+  | "listDistilledSignals"
   | "adoptEvolutionProposal"
   | "rejectEvolutionProposal"
   | "snoozeEvolutionProposal"

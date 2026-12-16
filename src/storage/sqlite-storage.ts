@@ -716,6 +716,7 @@ export class SqliteStorage implements StoragePort {
   ): boolean { return this.m1.markSessionHostFlags(hostSessionId, flags); }
   listSessions(filter?: { readonly projectId?: string | null; readonly unassignedOnly?: boolean }): readonly SessionView[] { return this.m1.listSessions(filter); }
   listSessionsByBot(botId: string): readonly SessionView[] { return this.m1.listSessionsByBot(botId); }
+  listSessionsForLinks(query: { readonly sessionUids?: readonly string[]; readonly hostSessionIds?: readonly string[] }): readonly SessionView[] { return this.m1.listSessionsForLinks(query); }
   claimSessionToProject(sessionUid: string, projectId: string, streamId?: string | null): SessionView | null { return this.m1.claimSessionToProject(sessionUid, projectId, streamId); }
   unclaimSessionFromProject(sessionUid: string): SessionView | null { return this.m1.unclaimSessionFromProject(sessionUid); }
   switchSessionBot(sessionUid: string, botId: string): SessionView | null { return this.m1.switchSessionBot(sessionUid, botId); }
@@ -901,6 +902,7 @@ export class SqliteStorage implements StoragePort {
   runPreflightForProposal(proposalId: string) { return this.m4.runPreflightForProposal(proposalId); }
   getProposal(proposalId: string) { return this.m4.getProposal(proposalId); }
   getEvolutionInbox() { return this.m4.getEvolutionInbox(); }
+  listDistilledSignals(params?: { readonly limit?: number; readonly offset?: number }) { return this.m4.listDistilledSignals(params); }
   setAdmissionAiDelegation(proposalId: string, delegation: Parameters<M4DecisionEvolutionStore["setAdmissionAiDelegation"]>[1]) { return this.m4.setAdmissionAiDelegation(proposalId, delegation); }
   reconcilePendingAiDelegations() { return this.m4.reconcilePendingAiDelegations(); }
   getAiTask(taskId: string) { return this.m4.getAiTask(taskId); }

@@ -321,6 +321,23 @@ export interface RoomMessageAttachment {
   readonly dataUrl: string;
 }
 
+/**
+ * Where a steering message can be reopened in the DSH conversation view.
+ * - `sender`: the original session that emitted a bot/system message (`sessionUid` → host id).
+ * - `recipient`: an owner-message delivery target (`deliveryDetail.targets[].hostSessionId`).
+ * `hostSessionId` is ALWAYS a DSH host session id — never the internal `sessionUid`.
+ */
+export interface RoomSessionLinkView {
+  readonly relation: "sender" | "recipient";
+  readonly hostSessionId: string | null;
+  readonly sessionUid?: string | null;
+  readonly label: string;
+  readonly botId?: string | null;
+  readonly archived?: boolean;
+  readonly available: boolean;
+  readonly unavailableReason?: "archived" | "missing" | "unavailable";
+}
+
 export interface RoomMessageView {
   readonly messageId: string;
   readonly roomId: string;
@@ -339,6 +356,8 @@ export interface RoomMessageView {
   readonly deliveryStatus: RoomMessageDeliveryStatus;
   readonly deliveryDetail: Record<string, unknown>;
   readonly createdAt: string;
+  /** Optional (additive): resolved "go to conversation" links; old clients ignore this field. */
+  readonly sessionLinks?: readonly RoomSessionLinkView[];
 }
 
 export interface HonestProgress {
