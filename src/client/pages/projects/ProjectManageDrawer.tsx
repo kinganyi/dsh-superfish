@@ -691,7 +691,7 @@ export function ProjectManageDrawer(props: {
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div className="sf-well" style={{ padding: 11, display: "flex", flexDirection: "column", gap: 8 }}>
             <div style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>关联本地工作目录</div>
-            <input className="sf-input" placeholder="绝对路径（如 I:\\app\\dsh-superfish）" value={rootPath} onChange={(e) => setRootPath(e.target.value)} />
+            <input className="sf-input" placeholder="绝对路径（如 D:\\work\\my-project）" value={rootPath} onChange={(e) => setRootPath(e.target.value)} />
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               <input className="sf-input" style={{ flex: 1 }} placeholder="用途备注（如 主仓库）" value={rootLabel} onChange={(e) => setRootLabel(e.target.value)} />
               <SfSelect ariaLabel="绑定工作线" value={rootStream} options={streamOptions} onChange={setRootStream} style={{ minWidth: 130 }} />

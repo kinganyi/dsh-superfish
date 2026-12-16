@@ -12,7 +12,7 @@
  *     触发器状态 / 时间范围；不写文件、不建目录、退出 0。
  *   - 只有显式 `--apply` 才写：
  *       1) 用 node:sqlite `backup()` 把 control.sqlite 在线一致备份到备份目录（默认
- *          I:\app\DSH-Home\.dsh-backups\v29-loop-fix\<timestamp>\control.sqlite），打印路径；
+ *          <backup-root>/<timestamp>/control.sqlite），打印路径；
  *       2) 单个 `BEGIN IMMEDIATE` 事务内：
  *            - 若 sf_audit_archive 不存在则创建（与 sf_audit 全部列同构 + `archive_batch TEXT NOT NULL`
  *              + `archived_at TEXT NOT NULL`）；若已存在则校验列并补齐缺失的两列；
@@ -66,11 +66,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
+import { homedir } from "node:os";
 
 const TOOL = "archive-audit-noise-v29";
 const VERSION = 1;
-const DEFAULT_DATA_DIR = "I:\\app\\DSH-Home\\.dsh-data\\superfish";
-const DEFAULT_BACKUP_ROOT = "I:\\app\\DSH-Home\\.dsh-backups\\v29-loop-fix";
+const DEFAULT_DATA_DIR = process.env.SUPERFISH_DATA_DIR || join(homedir(), ".dsh-data", "superfish");
+const DEFAULT_BACKUP_ROOT = process.env.SUPERFISH_BACKUP_DIR || join(homedir(), ".dsh-backups", "superfish");
 const BUSY_TIMEOUT_MS = 10000;
 
 const AUDIT_TABLE = "sf_audit";

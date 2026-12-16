@@ -154,7 +154,7 @@ async function main() {
         scopeKind: "global",
         scopeId: "*",
         attribution: {
-          onBehalfOf: "human:anyi",
+          onBehalfOf: "human:owner",
           recordedBy: "verify:m5",
           delegationRef: "dlg_m5_audit",
         },
@@ -168,7 +168,7 @@ async function main() {
       const recentAudits = engine.listAudits(20).data;
       const attributed = recentAudits.filter((a) => a.delegationRef === "dlg_m5_audit");
       assert.equal(attributed.length, 1, `Expected exactly 1 audit carrying dlg_m5_audit, got ${attributed.length}`);
-      assert.equal(attributed[0].onBehalfOf, "human:anyi");
+      assert.equal(attributed[0].onBehalfOf, "human:owner");
       assert.equal(attributed[0].recordedBy, "verify:m5");
       assert.equal(attributed[0].delegationRef, "dlg_m5_audit");
       assert.ok(

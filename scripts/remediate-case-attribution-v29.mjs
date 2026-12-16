@@ -29,7 +29,7 @@
  *   2) 暂停 autopilot / 宿主写入（如 `node tools/analysis-autopilot.mjs stop`，等待在途批次结束），
  *      避免脚本执行期间新的案例/职能写入与备份窗口交错；
  *   3) `node scripts/remediate-case-attribution-v29.mjs --apply`（默认备份目录
- *      I:\app\DSH-Home\.dsh-backups\v29-loop-fix\<timestamp>\），记录输出的 backupPath 与 receipt；
+ *      <backup-root>/<timestamp>/），记录输出的 backupPath 与 receipt；
  *   4) 需要撤销：`node scripts/remediate-case-attribution-v29.mjs --rollback --receipt <path>`；
  *   5) 恢复 autopilot。
  *
@@ -59,11 +59,12 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
+import { homedir } from "node:os";
 
 const TOOL = "remediate-case-attribution-v29";
 const VERSION = 1;
-const DEFAULT_DATA_DIR = "I:\\app\\DSH-Home\\.dsh-data\\superfish";
-const DEFAULT_BACKUP_ROOT = "I:\\app\\DSH-Home\\.dsh-backups\\v29-loop-fix";
+const DEFAULT_DATA_DIR = process.env.SUPERFISH_DATA_DIR || join(homedir(), ".dsh-data", "superfish");
+const DEFAULT_BACKUP_ROOT = process.env.SUPERFISH_BACKUP_DIR || join(homedir(), ".dsh-backups", "superfish");
 const BUSY_TIMEOUT_MS = 10000;
 
 // ── 目标职能标识 ─────────────────────────────────────────────────────────────

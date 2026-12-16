@@ -3,8 +3,8 @@
  * SuperFish Corpus v3 & Managed Storage End-to-End + Mutation Self-Proof Suite
  * (`scripts/verify-corpus-v3.mjs`).
  *
- * Strictly isolated in `os.tmpdir()` with full `finally` cleanup (ZERO writes to production
- * `I:\app\DSH-Home\.dsh-data\superfish` or frozen repo `I:\app\superfish`).
+ * Strictly isolated in `os.tmpdir()` with full `finally` cleanup (ZERO writes to the production
+ * data directory or any frozen repo).
  *
  * Covers 18 comprehensive end-to-end assertion groups (T1–T18):
  *  T1. 11-rule credential redaction + dual SHA-256 separation + 200k-char truncation degradation
@@ -1966,7 +1966,7 @@ await test("T7. 3 external Bot ingestion paths: CLI executor capture, sfct_* Bea
     const imBodyStr = JSON.stringify({
       externalThreadId: "oc_feishu_thread_99",
       messageId: "om_msg_001",
-      senderId: "ou_anyi",
+      senderId: "ou_test_user",
       senderName: "安逸",
       role: "user",
       text: "飞书 Webhook 签名校验通过落库正文",

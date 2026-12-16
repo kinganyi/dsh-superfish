@@ -7,7 +7,7 @@
  *     self-test: flipping the very row the suite asserts hidden back to `host='dsh'` MUST make it
  *     visible again, proving the hide is produced by the v2.8 predicate and not by a missing fixture.
  *  2. ISOLATION - every database lives in a fresh `os.tmpdir()` directory and is deleted in `finally`.
- *     The production data directory (`I:\app\DSH-Home\.dsh-data\superfish`) is never opened.
+ *     The production data directory is never opened.
  *  3. ARTIFACT TRUTH - everything is exercised through `lib/index.js` (the shipped bundle), so a
  *     build that silently misses a source file cannot pass.
  *

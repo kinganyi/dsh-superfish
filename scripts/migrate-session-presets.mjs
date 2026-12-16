@@ -2106,7 +2106,7 @@ export function runSelfTest() {
         identity: {
           formatVersion: 4,
           createdAt: overrides.createdAt ?? 1793076050699,
-          cwd: "I:\\app\\DSH-Home\\workspace\\selftest",
+          cwd: "C:\\workspace\\selftest",
           isSeeded: false,
           inheritedEventCount: 0,
         },
