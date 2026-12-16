@@ -30,6 +30,7 @@ import {
   rejectKrDelivery,
   rejectKrProposal,
   removeProjectRoot,
+  reopenKr,
   retireKr,
   reverifyKrDelivery,
   submitKrDelivery,
@@ -59,6 +60,7 @@ import {
   formatKrBytes,
   formatKrTime,
   krDeliveryLifecycleTone,
+  krCanReopen,
   krIsoToLocalInput,
   krKindLabel,
   krLifecycleMeta,
@@ -77,6 +79,8 @@ export interface KrGovernancePanelProps {
   readonly bots: readonly BotBriefDto[];
   /** Re-fetch detail / roster / overview after every successful mutation. */
   readonly onChanged: () => Promise<void> | void;
+  /** Explicit manual refresh (falls back to onChanged when omitted for older callers). */
+  readonly onRefresh?: () => Promise<void> | void;
   readonly onNotice: (message: string) => void;
   readonly onError: (err: { readonly code: string; readonly message: string }) => void;
 }
@@ -550,6 +554,7 @@ export function KrGovernancePanel(props: KrGovernancePanelProps): ReactNode {
   const [editingKrId, setEditingKrId] = useState<string | null>(null);
   const [adoptingLegacyId, setAdoptingLegacyId] = useState<string | null>(null);
   const [confirmRetireId, setConfirmRetireId] = useState<string | null>(null);
+  const [confirmReopenId, setConfirmReopenId] = useState<string | null>(null);
   const [nudgeOpenId, setNudgeOpenId] = useState<string | null>(null);
   const [nudgeDrafts, setNudgeDrafts] = useState<Readonly<Record<string, string>>>({});
   const [nudgeReceipts, setNudgeReceipts] = useState<Readonly<Record<string, string>>>({});
@@ -582,6 +587,7 @@ export function KrGovernancePanel(props: KrGovernancePanelProps): ReactNode {
     setEditingKrId(null);
     setAdoptingLegacyId(null);
     setConfirmRetireId(null);
+    setConfirmReopenId(null);
     setNudgeOpenId(null);
     setNudgeDrafts({});
     setNudgeReceipts({});
@@ -853,6 +859,38 @@ export function KrGovernancePanel(props: KrGovernancePanelProps): ReactNode {
     });
   };
 
+  const handleReopenKr = (kr: NormalizedKr): void => {
+    const scope = `kr:${kr.krId}`;
+    void runAction(`kr-reopen:${kr.krId}`, scope, async () => {
+      const res = await reopenKr(projectKey, kr.krId, { note: `owner_reopened_from_${kr.lifecycle}` });
+      if (!res.ok) {
+        reportError(scope, res.code, `重新开启 KR 失败：${res.message}`);
+        return;
+      }
+      setConfirmReopenId((cur) => (cur === kr.krId ? null : cur));
+      setEditingKrId((cur) => (cur === kr.krId ? null : cur));
+      setDeliveryLists({});
+      setDeliveryLoading({});
+      reportOk(
+        scope,
+        `已重新开启 KR「${res.data.title}」：回到待交付（active）；原待验收交付已撤回、已验收交付标记为已替代，定义恢复可编辑。`,
+      );
+      await refreshAll();
+    });
+  };
+
+  /** Manual refresh button: re-fetch detail/roster/overview and drop cached per-KR evidence rows. */
+  const handleRefresh = (): void => {
+    void runAction("refresh", "panel", async () => {
+      const refreshSource = props.onRefresh ?? props.onChanged;
+      await refreshSource();
+      setDeliveryLists({});
+      setDeliveryLoading({});
+      setFeedback((prev) => (prev && prev.scope === "panel" ? null : prev));
+      props.onNotice("已刷新关键成果与提案");
+    });
+  };
+
   const handleNudge = (kr: NormalizedKr): void => {
     const scope = `kr:${kr.krId}`;
     const note = (nudgeDrafts[kr.krId] ?? "").trim();
@@ -1099,6 +1137,16 @@ export function KrGovernancePanel(props: KrGovernancePanelProps): ReactNode {
           <div className="sf-kr-row">
             <h3 className="sf-kr-h3">关键成果治理</h3>
             <Badge tone="accent">Owner 人工门</Badge>
+            <button
+              type="button"
+              className="sf-btn sf-btn-sm"
+              style={{ marginLeft: "auto" }}
+              disabled={busyAny}
+              title="重新读取最新提案、关键成果与交付证据"
+              onClick={handleRefresh}
+            >
+              <BusyLabel busy={busy === "refresh"} pending="刷新中…">刷新</BusyLabel>
+            </button>
           </div>
           <p className="sf-kr-hint">
             AI 可以提议 KR 与提交交付证据；只有 Owner 认可定义并验收通过交付证据，关键成果才计「已达成」。旧 KR 不计达成，也不计正式进度。
@@ -1570,6 +1618,8 @@ export function KrGovernancePanel(props: KrGovernancePanelProps): ReactNode {
                       const editing = editingKrId === kr.krId;
                       const nudging = nudgeOpenId === kr.krId;
                       const retiring = confirmRetireId === kr.krId;
+                      const reopening = confirmReopenId === kr.krId;
+                      const reopenable = krCanReopen(lc);
                       const editable = lc !== "retired";
                       const nudgeable = lc === "active" || lc === "rework" || lc === "pending_acceptance";
                       const canSubmitDelivery = lc === "active" || lc === "rework" || lc === "pending_acceptance";
@@ -1665,7 +1715,7 @@ export function KrGovernancePanel(props: KrGovernancePanelProps): ReactNode {
                               {kr.retiredAt
                                 ? `（${formatKrTime(kr.retiredAt)}${kr.retiredBy ? ` · ${kr.retiredBy}` : ""}）`
                                 : ""}
-                              ：保留历史与交付证据，不计正式达成，定义不可再编辑。
+                              ：保留历史与交付证据，不计正式达成，定义不可再编辑；如需继续推进，请由你「重新开启」回到待交付。
                             </div>
                           ) : null}
 
@@ -1721,7 +1771,51 @@ export function KrGovernancePanel(props: KrGovernancePanelProps): ReactNode {
                                 退役
                               </button>
                             ) : null}
+                            {reopenable ? (
+                              <button
+                                type="button"
+                                className="sf-btn sf-btn-sm"
+                                aria-expanded={reopening}
+                                aria-controls={`${uid}-reopen-${kr.krId}`}
+                                disabled={busyAny}
+                                onClick={() => {
+                                  setConfirmReopenId(reopening ? null : kr.krId);
+                                  if (!reopening) setConfirmRetireId(null);
+                                }}
+                              >
+                                {reopening ? "收起" : "重新开启"}
+                              </button>
+                            ) : null}
                           </div>
+
+                          {reopening ? (
+                            <div
+                              id={`${uid}-reopen-${kr.krId}`}
+                              className="sf-kr-inline-confirm"
+                              role="group"
+                              aria-label={`重新开启「${kr.title}」确认`}
+                            >
+                              <span style={{ flex: "1 1 200px" }}>
+                                确认重新开启「{kr.title}」为待交付？会清除已达成 / 已退役标记；待验收交付将被撤回、已验收交付标记为已替代，KR 定义恢复可编辑。
+                              </span>
+                              <button
+                                type="button"
+                                className="sf-btn sf-btn-primary sf-btn-sm"
+                                disabled={busyAny}
+                                onClick={() => handleReopenKr(kr)}
+                              >
+                                <BusyLabel busy={busy === `kr-reopen:${kr.krId}`} pending="重新开启中…">确认重新开启</BusyLabel>
+                              </button>
+                              <button
+                                type="button"
+                                className="sf-btn sf-btn-ghost sf-btn-sm"
+                                disabled={busyAny}
+                                onClick={() => setConfirmReopenId(null)}
+                              >
+                                取消
+                              </button>
+                            </div>
+                          ) : null}
 
                           {retiring ? (
                             <div className="sf-kr-inline-confirm">

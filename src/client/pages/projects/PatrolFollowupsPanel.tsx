@@ -42,8 +42,8 @@ import {
   followupAssigneeLabel,
   formatPatrolTime,
   patrolGoalRefDisplay,
+  patrolFollowupStatusMeta,
   patrolKindMeta,
-  patrolStatusMeta,
   selectClosedFollowups,
   selectOrphanActiveFollowups,
   shortPatrolText,
@@ -480,7 +480,7 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
   );
 
   const renderFollowupBlock = (followup: PatrolFollowupDto, errorScopes: readonly string[]): ReactNode => {
-    const meta = patrolStatusMeta(followup.status);
+    const meta = patrolFollowupStatusMeta(followup.status, followup.goalRef);
     const goal = patrolGoalRefDisplay(followup.goalRef);
     const isClosing = closingId === followup.followupId;
     const urgeToken = `urge:${followup.followupId}`;
@@ -634,7 +634,7 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
   const renderReminderRow = (row: PatrolReminderRow): ReactNode => {
     const { reminder, followup } = row;
     const kind = patrolKindMeta(reminder.kind);
-    const status = row.activeStatus ? patrolStatusMeta(row.activeStatus) : null;
+    const status = row.activeStatus ? patrolFollowupStatusMeta(row.activeStatus, followup?.goalRef ?? null) : null;
     const createToken = `create:${reminder.reminderKey}`;
     const detailPending = !followup && row.activeFollowupId !== null;
     const rowError =
@@ -886,7 +886,7 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
                 </div>
                 {orphanFollowups.map((followup) => {
                   const kind = patrolKindMeta(followup.kind ?? followup.reminderKind);
-                  const meta = patrolStatusMeta(followup.status);
+                  const meta = patrolFollowupStatusMeta(followup.status, followup.goalRef);
                   return (
                     <div key={followup.followupId} className="sf-patrol-row" data-kind={followup.kind}>
                       <div className="sf-patrol-rowhead">

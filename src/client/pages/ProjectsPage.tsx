@@ -39,6 +39,8 @@ import {
   krLifecycleMeta,
   latestKrDelivery,
 } from "./projects/krView.ts";
+import { summarizeOwnerAttention } from "./projects/projectAttention.ts";
+import { shouldRefreshKrDetail } from "./projects/krRefresh.ts";
 
 const STATUS_ZH: Readonly<Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "neutral" }>> = {
   active: { label: "推进中", tone: "ok" },
@@ -105,13 +107,10 @@ export function ProjectsPage(props: {
   const selectedRoomRef = useRef<string | null>(null);
   /** Monotonic guards: a slow response can never overwrite a newer selection. */
   const detailSeqRef = useRef<number>(0);
+  /** Guards only the lightweight KR-drawer detail refresh; a full loadDetail invalidates it. */
+  const krDetailSeqRef = useRef<number>(0);
   const rosterSeqRef = useRef<number>(0);
   const roomSeqRef = useRef<number>(0);
-
-  const openDrawer = useCallback((tab: ManageDrawerTab): void => {
-    setDrawerTab(tab);
-    setDrawerOpen(true);
-  }, []);
 
   const toggleChatFocus = useCallback((): void => {
     setChatFocus((on) => !on);
@@ -197,6 +196,7 @@ export function ProjectsPage(props: {
 
   const loadDetail = useCallback(async (key: string): Promise<void> => {
     if (key !== selectedProjectRef.current) return;
+    krDetailSeqRef.current++;
     const seq = ++detailSeqRef.current;
     const roomSeq = roomSeqRef.current;
     if (!key) {
@@ -235,6 +235,34 @@ export function ProjectsPage(props: {
     }
     await loadRoomMessages(nextRoomId);
   }, [loadRoster, loadRoomMessages, selectRoom]);
+
+  /** Lightweight live refresh of `detail` only (KR proposals / deliveries); rooms stay untouched. */
+  const loadKrDetail = useCallback(async (key: string): Promise<void> => {
+    if (!key || key !== selectedProjectRef.current) return;
+    const seq = ++krDetailSeqRef.current;
+    const res = await fetchSuperfish<ProjectDetailDto>(`/projects/${encodeURIComponent(key)}`);
+    if (seq !== krDetailSeqRef.current || key !== selectedProjectRef.current) return;
+    if (!res.ok) return;
+    setDetail(res.data);
+  }, []);
+
+  /** Opening the KR drawer (or switching to its tab) refreshes detail immediately. */
+  const refreshKrOnOpen = useCallback((tab: ManageDrawerTab): void => {
+    if (!shouldRefreshKrDetail(true, tab, props.isActive !== false, selectedProjectRef.current)) return;
+    void loadDetail(selectedProjectRef.current);
+    props.onOverviewChanged?.();
+  }, [loadDetail, props.isActive, props.onOverviewChanged]);
+
+  const openDrawer = useCallback((tab: ManageDrawerTab): void => {
+    setDrawerTab(tab);
+    setDrawerOpen(true);
+    refreshKrOnOpen(tab);
+  }, [refreshKrOnOpen]);
+
+  const changeDrawerTab = useCallback((tab: ManageDrawerTab): void => {
+    setDrawerTab(tab);
+    refreshKrOnOpen(tab);
+  }, [refreshKrOnOpen]);
 
   useEffect(() => {
     void loadList();
@@ -340,6 +368,12 @@ export function ProjectsPage(props: {
       if (unassignedRes.ok && selectedProjectRef.current === selectedKey) {
         setUnassigned(unassignedRes.data);
       }
+      // While the Owner is looking at the KR drawer tab, reuse this serialized 4s tick to
+      // re-fetch the project detail: AI proposals / delivery evidence appear without any
+      // user mutation or tab switch. Other drawer tabs issue no extra detail request.
+      if (shouldRefreshKrDetail(drawerOpen, drawerTab, props.isActive !== false, selectedKey)) {
+        await loadKrDetail(selectedKey);
+      }
       if (!data || roomSeq !== roomSeqRef.current) return;
       const roomId = selectedRoomRef.current;
       const mainRoomId = data.steeringRoom?.roomId ?? null;
@@ -398,18 +432,24 @@ export function ProjectsPage(props: {
   const openTickets = (detail?.questionTickets ?? []).filter(
     (t) => t.status === "awaiting_human" || t.status === "escalated_to_pm" || t.status === "routed_to_leader",
   );
-  // 只有带真实交互的条目才计入「需要你处理」；巡检/写面提醒由下方巡检催办面板承载。
-  const ownerAttentionTotal = openTickets.length + pendingGoalProposals.length;
-
   // v3.1 KR governance: lifecycle is the ONLY progress vocabulary.
   const projectKeyResults = detail?.keyResults ?? [];
   const krCounts = formalKrCounts(projectKeyResults);
   const krDeliveries = detail?.krDeliveries ?? [];
-  const pendingKrProposals = detail?.krProposals
-    ? detail.krProposals.filter((p) => p.status === "proposed").length
-    : projectKeyResults.reduce((sum, kr) => sum + kr.openProposalCount, 0);
   const formalKrs = projectKeyResults.filter((kr) => kr.lifecycle !== "legacy_unreviewed");
   const legacyKrs = projectKeyResults.filter((kr) => kr.lifecycle === "legacy_unreviewed");
+  // 「需要你处理」 includes every Owner action on this page: tickets, goal drafts, proposed
+  // KR proposals AND legacy KR rows waiting for Owner re-review (never counted as formal).
+  // The legacy fallback for older hosts without `detail.krProposals` lives in the pure helper.
+  const attention = summarizeOwnerAttention({
+    tickets: detail?.questionTickets,
+    goalProposals,
+    krProposals: detail?.krProposals,
+    keyResults: projectKeyResults,
+  });
+  const pendingKrProposals = attention.pendingKrProposals;
+  const ownerAttentionTotal = attention.total;
+  const attentionBreakdown = `必答 ${attention.openTickets} · 总目标草案 ${attention.pendingGoalProposals} · 待认可 KR 提案 ${attention.pendingKrProposals} · 历史待补审 ${attention.pendingLegacyKrs}`;
 
   const activeStreams = (detail?.streams ?? []).filter((s) => s.status === "active");
   const overallProgress = project?.progress;
@@ -441,7 +481,7 @@ export function ProjectsPage(props: {
           {STATUS_ZH[project.status]?.label ?? project.status}
           <span className="sf-proj-divider" />{activeStreams.length} 条工作线活跃
           <span className="sf-proj-divider" />{activePresenceCount} 个会话在场
-          <span className="sf-proj-divider" />{ownerAttentionTotal} 项待你处理
+          <span className="sf-proj-divider" title={attentionBreakdown}/>{ownerAttentionTotal} 项待你处理
         </>}
         actions={<>
           {projectReady && <>
@@ -500,6 +540,32 @@ export function ProjectsPage(props: {
                 </div>
 
                 <div hidden={!attentionOpen}><div style={{ padding: "8px 11px", display: "flex", flexDirection: "column", gap: 5 }}>
+                  {attention.pendingKrProposals > 0 && (
+                    <div className="sf-alert-strip" data-tone="warn" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <Badge tone="warn">KR 提案</Badge>
+                        <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
+                          {`${attention.pendingKrProposals} 条关键成果提案等待你认可`}
+                        </span>
+                      </div>
+                      <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" onClick={() => openDrawer("krs")}>
+                        去认可
+                      </button>
+                    </div>
+                  )}
+                  {attention.pendingLegacyKrs > 0 && (
+                    <div className="sf-alert-strip" data-tone="warn" style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                        <Badge tone="warn">旧 KR 待补审</Badge>
+                        <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
+                          {`${attention.pendingLegacyKrs} 项旧版 KR 等待你补审或退役（不计正式达成）`}
+                        </span>
+                      </div>
+                      <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("krs")}>
+                        去补审
+                      </button>
+                    </div>
+                  )}
                   {pendingGoalProposals.map((gp) => {
                     const key = `gp:${gp.proposalId}`;
                     const open = expandedAttentionId === key;
@@ -793,7 +859,7 @@ export function ProjectsPage(props: {
         feedback={feedback}
         open={drawerOpen}
         tab={drawerTab}
-        onTabChange={setDrawerTab}
+        onTabChange={changeDrawerTab}
         onClose={() => setDrawerOpen(false)}
         detail={detail}
         memberships={memberships}

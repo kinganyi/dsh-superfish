@@ -242,7 +242,15 @@ export function ProjectSwitcher(props: {
               ref={inputRef}
               type="search"
               className="sf-input"
+              role="combobox"
+              aria-expanded={open}
+              aria-controls={`${id}-list`}
+              aria-autocomplete="list"
+              aria-activedescendant={
+                open && activeIdx >= 0 && activeIdx < filtered.length ? `${id}-opt-${activeIdx}` : undefined
+              }
               aria-label="搜索项目"
+              autoComplete="off"
               placeholder="搜索项目名称或提示…"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -251,7 +259,12 @@ export function ProjectSwitcher(props: {
               }}
             />
           </div>
-          <div className="sf-psw-list" role="listbox" aria-label={props.ariaLabel ?? "切换项目"}>
+          <div
+            id={`${id}-list`}
+            className="sf-psw-list"
+            role="listbox"
+            aria-label={props.ariaLabel ?? "切换项目"}
+          >
             {filtered.length === 0 ? (
               <div className="sf-psw-empty" role="status">没有匹配的项目</div>
             ) : (

@@ -37,6 +37,18 @@ export const KR_FORMAL_LIFECYCLES: readonly KrLifecycleDto[] = [
   "retired",
 ];
 
+/** Mirrors the storage `reopenKrRow` allow-list (Owner-only reopen back to active). */
+export const KR_REOPENABLE_LIFECYCLES: readonly KrLifecycleDto[] = [
+  "pending_acceptance",
+  "rework",
+  "achieved",
+  "retired",
+];
+
+export function krCanReopen(lifecycle: string | null | undefined): boolean {
+  return KR_REOPENABLE_LIFECYCLES.includes((lifecycle ?? "") as KrLifecycleDto);
+}
+
 export function krLifecycleMeta(lifecycle: string | null | undefined): KrLifecycleMeta {
   const key = (lifecycle ?? "legacy_unreviewed") as KrLifecycleDto;
   return KR_LIFECYCLE_META[key] ?? { label: lifecycle ?? "未知状态", tone: "neutral", hint: "" };

@@ -38,21 +38,25 @@ export function classifySessionScope(
   memberships: readonly SessionScopeMembershipLike[],
   streams: readonly SessionScopeStreamLike[],
 ): SessionScopeKind {
-  // 1. A real, still-existing workstream always wins.
+  const active = memberships.filter((m) => m.status === "active" && m.projectId === session.projectId);
+  const activePms = active.filter((m) => m.role === "pm");
+
+  // 1. Exact PM binding is authoritative and outranks any historical `stream_id` left on the
+  //    session row by older versions (new PM claims clear it, migrations do not rewrite it).
+  //    The Owner ruling: grouping derives from the active PM membership's exact sessionUid.
+  const exact = activePms.find((m) => m.sessionUid !== null && m.sessionUid === session.sessionUid);
+  if (exact) return "project_pm";
+
+  // 2. A real, still-existing workstream.
   if (session.streamId) {
     const matchesStream = streams.some((st) => st.streamId === session.streamId);
     if (matchesStream) return "stream";
   }
 
-  const active = memberships.filter((m) => m.status === "active" && m.projectId === session.projectId);
-  const activePms = active.filter((m) => m.role === "pm");
   if (activePms.length === 0) return "unassigned";
 
-  // 2. Exact PM binding (the normal case).
-  const exact = activePms.find((m) => m.sessionUid !== null && m.sessionUid === session.sessionUid);
-  if (exact) return "project_pm";
-
-  // 3. Project-level streaming never includes sessions pinned to a stream.
+  // 3. Project-level streaming never includes sessions pinned to a stream (legacy PM fallback
+  //    and ordinary sessions require a stream-less session).
   if (session.streamId) return "unassigned";
 
   // 4. Legacy fallback: an unbound PM slot (sessionUid == null) only covers a stream-less project

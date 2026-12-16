@@ -593,6 +593,7 @@ export function ProjectManageDrawer(props: {
           detail={detail}
           bots={props.bots}
           onChanged={props.onRefresh}
+          onRefresh={props.onRefresh}
           onNotice={props.onNotice}
           onError={props.onError}
         />

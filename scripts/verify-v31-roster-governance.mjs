@@ -255,6 +255,22 @@ await test("T1. Pure helpers: three-factor validation, titles/BOT names, roster 
   // pinned PM must not exempt the same bot's casual sessions
   const pinned = [{ membershipId: "pmP", projectId: "p1", role: "pm", botId: "pmBot", sessionUid: "uPmPinned", status: "active", streamId: null }];
   assert.equal(classifySessionScope(sess("uCasual2", "pmBot", null), pinned, streams), "unassigned");
+  // P1-3 (blind-review): an active PM membership's exact sessionUid outranks a historical
+  // stream_id left on the session row; the legacy fallback still requires stream-less sessions.
+  assert.equal(classifySessionScope(sess("uPm", "pmBot", "s1"), memberships, streams), "project_pm");
+  assert.equal(classifySessionScope(sess("uPm", "pmBot", "s2"), memberships, streams), "project_pm");
+  assert.equal(classifySessionScope(sess("uPm", "pmBot", "missingStream"), memberships, streams), "project_pm");
+  assert.equal(classifySessionScope(sess("uOld", "pmLegacy", "s1"), legacyMembers, streams), "stream");
+  assert.equal(classifySessionScope(sess("uOld", "pmLegacy", "deletedStream"), legacyMembers, streams), "unassigned");
+  const groupedHistorical = groupProjectSessions(
+    [sess("uPm", "pmBot", "s1"), sess("uLd", "ldBot", "s1")],
+    memberships,
+    streams,
+  );
+  assert.equal(groupedHistorical.projectPm.length, 1);
+  assert.equal(groupedHistorical.projectPm[0].sessionUid, "uPm");
+  assert.equal(groupedHistorical.byStream.get("s1").length, 1);
+  assert.equal(groupedHistorical.byStream.get("s1")[0].sessionUid, "uLd");
   const grouped = groupProjectSessions(
     [sess("uPm", "pmBot", null), sess("uLd", "ldBot", "s1"), sess("uOther", "x", null), sess("uGone", "y", "missing")],
     memberships,

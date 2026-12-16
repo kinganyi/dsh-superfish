@@ -171,30 +171,144 @@ export interface PatrolGoalRefDisplay {
   readonly badgeTone: PatrolBadgeTone;
   readonly detail: string;
   readonly isProposal: boolean;
+  /** Whether the referenced target is awaiting approval, effective, or void (rejected/superseded/withdrawn). */
+  readonly phase: "pending" | "effective" | "void";
+  /** Short Chinese state word used to compose the follow-up badge from the live goalRef. */
+  readonly stateLabel: string;
 }
 
 export function patrolGoalRefDisplay(goalRef: PatrolGoalRefDto | null | undefined): PatrolGoalRefDisplay | null {
   if (!goalRef) return null;
   const title = (goalRef.title ?? "").trim();
   if (goalRef.refType === "kr_proposal") {
-    const state = patrolGoalStatusLabel(goalRef.status);
+    const status = (goalRef.status ?? "").trim();
+    // A proposal that already produced a formal KR reports its lifecycle (live backend view).
+    if (goalRef.lifecycle) return krGoalRefDisplay(title, goalRef.lifecycle, true);
+    switch (status) {
+      case "proposed":
+        return {
+          title: title || "（未命名目标草案）",
+          badge: "目标草案 · 待你认可",
+          badgeTone: "accent",
+          detail: "目标草案已提交，等待你认可。可前往「关键成果管理」查看并认可。",
+          isProposal: true,
+          phase: "pending",
+          stateLabel: "待你认可",
+        };
+      case "approved":
+        return {
+          title: title || "（未命名目标草案）",
+          badge: "目标草案 · 已认可",
+          badgeTone: "ok",
+          detail: "该目标草案已获你认可并形成正式关键成果，无需再次认可；可前往「关键成果管理」查看后续交付与验收。",
+          isProposal: true,
+          phase: "effective",
+          stateLabel: "已认可",
+        };
+      case "rejected":
+        return {
+          title: title || "（未命名目标草案）",
+          badge: "目标未生效 · 已驳回",
+          badgeTone: "danger",
+          detail: "该目标草案已被你驳回，未生效；如需继续推进，请让负责人重新提议。",
+          isProposal: true,
+          phase: "void",
+          stateLabel: "已驳回",
+        };
+      case "superseded":
+        return {
+          title: title || "（未命名目标草案）",
+          badge: "目标未生效 · 已被替代",
+          badgeTone: "neutral",
+          detail: "该目标草案已被更新的提案替代，未生效；请以最新提案为准。",
+          isProposal: true,
+          phase: "void",
+          stateLabel: "已被替代",
+        };
+      case "withdrawn":
+        return {
+          title: title || "（未命名目标草案）",
+          badge: "目标未生效 · 已撤回",
+          badgeTone: "neutral",
+          detail: "该目标草案已被撤回，未生效；如需继续推进，请让负责人重新提议。",
+          isProposal: true,
+          phase: "void",
+          stateLabel: "已撤回",
+        };
+      default: {
+        const state = patrolGoalStatusLabel(status);
+        return {
+          title: title || "（未命名目标草案）",
+          badge: "目标草案 · 状态待确认",
+          badgeTone: "neutral",
+          detail: `目标草案当前状态：${state || "未知"}。请前往「关键成果管理」核对最新状态。`,
+          isProposal: true,
+          phase: "pending",
+          stateLabel: state || "待确认",
+        };
+      }
+    }
+  }
+  return krGoalRefDisplay(title, goalRef.lifecycle ?? goalRef.status ?? "", false);
+}
+
+function krGoalRefDisplay(title: string, lifecycle: string, isProposal: boolean): PatrolGoalRefDisplay {
+  const state = patrolGoalStatusLabel(lifecycle);
+  const effective = lifecycle === "active" || lifecycle === "pending_acceptance" || lifecycle === "achieved" || lifecycle === "rework";
+  const meta: Readonly<Record<string, { readonly badge: string; readonly tone: PatrolBadgeTone; readonly hint: string }>> = {
+    active: { badge: "关键成果 · 推进中", tone: "ok", hint: "已形成正式关键成果，等待负责人提交交付证据。" },
+    pending_acceptance: { badge: "关键成果 · 待验收", tone: "warn", hint: "已形成正式关键成果，已有交付证据等待你验收。" },
+    achieved: { badge: "关键成果 · 已达成", tone: "ok", hint: "已形成正式关键成果并经验收达成。" },
+    rework: { badge: "关键成果 · 需返工", tone: "danger", hint: "已形成正式关键成果，交付证据被退回，等待返工后重新提交。" },
+    retired: { badge: "关键成果 · 已退役", tone: "neutral", hint: "该关键成果已退役，不计正式达成；如需继续可由 Owner 重新开启。" },
+    legacy_unreviewed: { badge: "关键成果 · 历史待补审", tone: "warn", hint: "旧版 KR 尚未经 Owner 补审，不计正式达成；请到关键成果管理补审。" },
+  };
+  const known = meta[lifecycle];
+  const voided = lifecycle === "rejected" || lifecycle === "superseded" || lifecycle === "withdrawn";
+  const awaiting = lifecycle === "proposed" || lifecycle === "" || lifecycle === "legacy_unreviewed";
+  return {
+    title: title || (isProposal ? "（未命名目标草案）" : "（未命名关键成果）"),
+    badge: known?.badge ?? (isProposal ? `目标草案 · ${state || "状态待确认"}` : "关键成果"),
+    badgeTone: known?.tone ?? (isProposal && lifecycle ? "ok" : "neutral"),
+    detail: known?.hint ?? (isProposal ? `目标草案当前状态：${state || "未知"}。` : `已关联关键成果${state ? `（${state}）` : ""}。`),
+    isProposal,
+    phase: effective ? "effective" : voided ? "void" : awaiting ? "pending" : "effective",
+    stateLabel: state || (isProposal ? "待确认" : "关键成果"),
+  };
+}
+
+/**
+ * Follow-up badge derived from BOTH the stored follow-up status and the live `goalRef`.
+ * A `goal_formed` follow-up whose proposal was rejected/superseded/withdrawn (or whose KR
+ * was approved/active/pending_acceptance/achieved) must never keep saying 「待你认可」.
+ */
+export function patrolFollowupStatusMeta(
+  status: PatrolFollowupStatusDto | string | null | undefined,
+  goalRef?: PatrolGoalRefDto | null,
+): PatrolStatusMeta {
+  const base = patrolStatusMeta(status);
+  if (status !== "goal_formed" || !goalRef) return base;
+  const goal = patrolGoalRefDisplay(goalRef);
+  if (!goal) return base;
+  if (goal.phase === "pending") {
+    if (goal.stateLabel === "待你认可") return base;
     return {
-      title: title || "（未命名目标草案）",
-      badge: "目标草案",
-      badgeTone: "accent",
-      detail: `目标草案已提交，待你认可${state ? `（${state}）` : ""}。可前往「关键成果管理」查看并认可。`,
-      isProposal: true,
+      label: `${goal.isProposal ? "目标草案" : "关键成果"} · ${goal.stateLabel}`,
+      tone: goal.badgeTone === "danger" ? "danger" : goal.badgeTone === "warn" ? "warn" : "neutral",
+      hint: `${goal.detail} 确认处理结果后可关闭本待办。`,
     };
   }
-  const lifecycle = goalRef.lifecycle ?? goalRef.status;
-  const state = patrolGoalStatusLabel(lifecycle);
-  const active = lifecycle === "active";
+  if (goal.phase === "effective") {
+    return {
+      label: `已形成目标 · ${goal.stateLabel}`,
+      tone: goal.badgeTone === "danger" ? "danger" : goal.badgeTone === "warn" ? "warn" : "ok",
+      hint: `${goal.detail} 确认处理结果后可关闭本待办。`,
+    };
+  }
   return {
-    title: title || "（未命名关键成果）",
-    badge: active ? "关键成果 · 推进中" : "关键成果",
-    badgeTone: active ? "ok" : "neutral",
-    detail: `已关联关键成果${state ? `（${state}）` : ""}。`,
-    isProposal: false,
+    label: `目标未生效 · ${goal.stateLabel}`,
+    tone: goal.badgeTone === "danger" ? "danger" : "neutral",
+    hint: `${goal.detail} 本待办可由你关闭；如需推进请让负责人重新提议。`,
   };
 }
 

@@ -142,6 +142,169 @@ async function main() {
     clientCssSource.includes("项待你处理"),
     "project subtitle must count only owner-actionable items as pending owner work",
   );
+  // ── Blind-review UX fixes: pure client helpers + wiring assertions ─────────────────────
+  {
+    const clientPages = join(PLUGIN_DIR, "src", "client", "pages");
+    const { summarizeOwnerAttention } = await import(pathToFileURL(join(clientPages, "projects", "projectAttention.ts")).href);
+    const { shouldRefreshKrDetail } = await import(pathToFileURL(join(clientPages, "projects", "krRefresh.ts")).href);
+    const { krCanReopen } = await import(pathToFileURL(join(clientPages, "projects", "krView.ts")).href);
+    const { patrolGoalRefDisplay, patrolFollowupStatusMeta, patrolStatusMeta } = await import(
+      pathToFileURL(join(clientPages, "projects", "patrolView.ts")).href
+    );
+    const {
+      SIGNALS_PAGE_LIMIT,
+      SIGNALS_FILTER_DRAIN_MAX_PAGES,
+      collectSignalFilterKinds,
+      planSignalFilterDrain,
+    } = await import(pathToFileURL(join(clientPages, "evolution", "signalPaging.ts")).href);
+
+    const krPanelSource = readFileSync(join(PLUGIN_DIR, "src/client/pages/projects/KrGovernancePanel.tsx"), "utf8");
+    const patrolPanelSource = readFileSync(join(PLUGIN_DIR, "src/client/pages/projects/PatrolFollowupsPanel.tsx"), "utf8");
+    const activitySource = readFileSync(join(PLUGIN_DIR, "src/client/pages/evolution/Activity.tsx"), "utf8");
+    const switcherSource = readFileSync(join(PLUGIN_DIR, "src/client/components/ProjectSwitcher.tsx"), "utf8");
+
+    // P2-2: Owner-attention total includes proposed KR proposals and legacy KR reviews.
+    const attention = summarizeOwnerAttention({
+      tickets: [{ status: "awaiting_human" }, { status: "closed" }],
+      goalProposals: [{ status: "proposed" }, { status: "approved" }],
+      krProposals: [{ status: "proposed" }],
+      keyResults: [{ lifecycle: "active", openProposalCount: 0 }, { lifecycle: "legacy_unreviewed", openProposalCount: 0 }],
+    });
+    assert.equal(attention.openTickets, 1);
+    assert.equal(attention.pendingGoalProposals, 1);
+    assert.equal(attention.pendingKrProposals, 1);
+    assert.equal(attention.pendingLegacyKrs, 1);
+    assert.equal(attention.total, 4, "header attention must include proposed KR proposals and legacy KR reviews");
+    assert.equal(
+      summarizeOwnerAttention({ krProposals: [{ status: "proposed" }], keyResults: [] }).total,
+      1,
+      "one proposed KR must never be reported as 0 pending owner work",
+    );
+    assert.equal(
+      summarizeOwnerAttention({ keyResults: [{ lifecycle: "active", openProposalCount: 2 }] }).pendingKrProposals,
+      2,
+      "older hosts without krProposals fall back to per-KR openProposalCount",
+    );
+    assert.ok(
+      projectsPageSource.includes("summarizeOwnerAttention(")
+        && projectsPageSource.includes("attention.pendingKrProposals")
+        && projectsPageSource.includes("attention.pendingLegacyKrs")
+        && /attention\.pendingKrProposals > 0[\s\S]{0,1500}openDrawer\("krs"\)/.test(projectsPageSource),
+      "ProjectsPage must derive its header/attention panel from summarizeOwnerAttention and link KR items to the KR drawer",
+    );
+
+    // P1-2: KR drawer opens refresh immediately; polling refreshes detail only while the KR tab is open.
+    assert.equal(shouldRefreshKrDetail(true, "krs", true, "p1"), true);
+    assert.equal(shouldRefreshKrDetail(false, "krs", true, "p1"), false, "closed drawer must not poll detail");
+    assert.equal(shouldRefreshKrDetail(true, "roster", true, "p1"), false, "other drawer tabs must not poll detail");
+    assert.equal(shouldRefreshKrDetail(true, "krs", false, "p1"), false, "inactive keep-alive tab must not poll detail");
+    assert.equal(shouldRefreshKrDetail(true, "krs", true, ""), false, "no selected project means no detail fetch");
+    assert.ok(
+      projectsPageSource.includes("shouldRefreshKrDetail(true, tab, props.isActive !== false, selectedProjectRef.current)")
+        && projectsPageSource.includes("shouldRefreshKrDetail(drawerOpen, drawerTab, props.isActive !== false, selectedKey)")
+        && projectsPageSource.includes("await loadKrDetail(selectedKey)")
+        && projectsPageSource.includes("onTabChange={changeDrawerTab}"),
+      "ProjectsPage must refresh detail on KR drawer open/tab switch and poll it through the serialized 4s tick",
+    );
+    assert.ok(
+      krPanelSource.includes("onRefresh?:") && krPanelSource.includes("handleRefresh")
+        && krPanelSource.includes("await refreshSource()") && krPanelSource.includes(">刷新</BusyLabel>")
+        && manageDrawerSource.includes("onRefresh={props.onRefresh}"),
+      "KR panel must expose an explicit manual refresh wired to refreshAll",
+    );
+
+    // P2-4: reopen is offered only for backend-reopenable lifecycles and wired to reopenKr.
+    for (const lc of ["pending_acceptance", "rework", "achieved", "retired"]) {
+      assert.equal(krCanReopen(lc), true, `lifecycle ${lc} must be reopenable`);
+    }
+    for (const lc of ["active", "legacy_unreviewed", "", null, undefined]) {
+      assert.equal(krCanReopen(lc), false, `lifecycle ${String(lc)} must not show reopen`);
+    }
+    assert.ok(
+      krPanelSource.includes("reopenKr(") && krPanelSource.includes("handleReopenKr")
+        && krPanelSource.includes("krCanReopen(lc)") && krPanelSource.includes("确认重新开启"),
+      "KR panel must wire confirmed reopen to reopenKr for reopenable lifecycles only",
+    );
+
+    // P2-3: follow-up badges follow the live goalRef state instead of a stale static string.
+    const proposalRef = (status) => ({
+      kind: "key_result", id: "prop-1", refType: "kr_proposal", title: "目标草案",
+      status, lifecycle: null, proposalId: "prop-1", krId: null,
+    });
+    const krRef = (lifecycle) => ({
+      kind: "key_result", id: "kr-1", refType: "kr", title: "关键成果",
+      status: null, lifecycle, proposalId: null, krId: "kr-1",
+    });
+    assert.ok(patrolFollowupStatusMeta("goal_formed", proposalRef("proposed")).label.includes("待你认可"));
+    assert.ok(patrolGoalRefDisplay(proposalRef("proposed")).detail.includes("待你认可"));
+    for (const [status, word] of [["rejected", "已驳回"], ["superseded", "已被替代"], ["withdrawn", "已撤回"]]) {
+      const meta = patrolFollowupStatusMeta("goal_formed", proposalRef(status));
+      const display = patrolGoalRefDisplay(proposalRef(status));
+      assert.ok(!meta.label.includes("待你认可"), `${status} follow-up must not say 待你认可`);
+      assert.ok(meta.label.includes("目标未生效") && meta.label.includes(word), `${status} follow-up must say 目标未生效·${word}`);
+      assert.ok(!display.detail.includes("待你认可") && display.detail.includes("未生效"));
+      assert.equal(display.phase, "void");
+    }
+    {
+      const approved = patrolFollowupStatusMeta("goal_formed", proposalRef("approved"));
+      assert.ok(!approved.label.includes("待你认可") && approved.label.includes("已认可"));
+      assert.ok(!patrolGoalRefDisplay(proposalRef("approved")).detail.includes("待你认可"));
+      assert.equal(patrolGoalRefDisplay(proposalRef("approved")).phase, "effective");
+    }
+    for (const lc of ["active", "pending_acceptance", "achieved", "rework", "retired"]) {
+      const meta = patrolFollowupStatusMeta("goal_formed", krRef(lc));
+      assert.ok(!meta.label.includes("待你认可"), `KR lifecycle ${lc} follow-up must not say 待你认可`);
+      assert.ok(meta.label.startsWith("已形成目标"), `KR lifecycle ${lc} follow-up must be derived from the live KR`);
+    }
+    assert.equal(
+      patrolFollowupStatusMeta("urged", krRef("active")).label,
+      patrolStatusMeta("urged").label,
+      "non goal_formed statuses keep their base vocabulary",
+    );
+    assert.ok(
+      patrolPanelSource.includes("patrolFollowupStatusMeta(followup.status, followup.goalRef)")
+        && patrolPanelSource.includes("patrolFollowupStatusMeta(row.activeStatus, followup?.goalRef ?? null)"),
+      "PatrolFollowupsPanel must render badges through the goalRef-aware status helper",
+    );
+
+    // P2-5: kind filter drains all remaining pages (limit 100, capped, guarded, retryable).
+    assert.equal(SIGNALS_PAGE_LIMIT, 100);
+    assert.equal(SIGNALS_FILTER_DRAIN_MAX_PAGES, 40);
+    const drainBase = { mode: "all", filter: "case_tag", hasMore: true, loading: false, draining: false, failed: false, stopped: false };
+    assert.equal(planSignalFilterDrain(drainBase).drain, true);
+    assert.equal(planSignalFilterDrain(drainBase).limit, 100);
+    assert.equal(planSignalFilterDrain({ ...drainBase, filter: "all" }).drain, false);
+    assert.equal(planSignalFilterDrain({ ...drainBase, mode: "recent" }).drain, false);
+    assert.equal(planSignalFilterDrain({ ...drainBase, hasMore: false }).drain, false);
+    assert.equal(planSignalFilterDrain({ ...drainBase, loading: true }).drain, false);
+    assert.equal(planSignalFilterDrain({ ...drainBase, draining: true }).drain, false);
+    assert.equal(planSignalFilterDrain({ ...drainBase, failed: true }).drain, false, "errors must pause the auto drain");
+    assert.equal(planSignalFilterDrain({ ...drainBase, stopped: true }).drain, false, "cap stop must not loop");
+    const allKinds = collectSignalFilterKinds([{ kind: "custom_kind" }]);
+    assert.ok(allKinds.includes("case_tag") && allKinds.includes("reject_delta") === false && allKinds.includes("custom_kind"));
+    assert.ok(
+      activitySource.includes("planSignalFilterDrain(") && activitySource.includes("drainAllForFilter")
+        && activitySource.includes("SIGNALS_FILTER_DRAIN_MAX_PAGES") && activitySource.includes("drainingAll")
+        && activitySource.includes("collectSignalFilterKinds(baseList)")
+        && !activitySource.includes("筛选仅作用于已加载"),
+      "Activity signals filter must auto-drain all pages with guarded loading/error handling (no loaded-page-only filter note)",
+    );
+
+    // P2-6: ProjectSwitcher combobox ARIA.
+    assert.ok(
+      switcherSource.includes('role="combobox"')
+        && switcherSource.includes('aria-autocomplete="list"')
+        && switcherSource.includes("aria-activedescendant=")
+        && switcherSource.includes("aria-expanded={open}")
+        && switcherSource.includes("aria-controls={`${id}-list`}")
+        && switcherSource.includes("id={`${id}-list`}")
+        && switcherSource.includes('role="listbox"')
+        && switcherSource.includes('role="option"')
+        && switcherSource.includes("aria-selected={isSelected}"),
+      "ProjectSwitcher must expose a complete combobox/listbox ARIA contract with aria-activedescendant",
+    );
+    console.log("  [client UX blind-review] attention summary, KR refresh/reopen, patrol goalRef labels, signal drain, combobox ARIA OK");
+  }
   // 2026-12-15: 进化页待拍板提案的「录入说明」区域默认展开（仍可手动收起）。
   const reviewDeskSource = readFileSync(join(PLUGIN_DIR, "src/client/pages/evolution/ReviewDesk.tsx"), "utf8");
   assert.ok(
