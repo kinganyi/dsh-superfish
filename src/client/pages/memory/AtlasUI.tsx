@@ -18,6 +18,7 @@ const paths = {
   shrink: "M8 4v4H4m12-4v4h4M4 16h4v4m8 0v-4h4",
   disk: "M3 13h18v7H3zm0 0 3-9h12l3 9M7 16h1m3 0h1",
   wind: "M3 7h10a2.5 2.5 0 1 0-2.5-2.5M2 12h17a2.5 2.5 0 1 0-2.5-2.5M4 17h8a2.5 2.5 0 1 1-2.5 2.5",
+  trash: "M4 7h16M9 7V4h6v3m-8 0 1 14h8l1-14M10 11v6m4-6v6",
 };
 
 export function AtlasIcon({ name, size = 16 }: { name: keyof typeof paths; size?: number }) {
@@ -99,6 +100,9 @@ export function ReaderActions(props: {
   onFocus: () => void;
   onTogglePrivacy: () => void;
   onInspect: () => void;
+  /** v3.1: owner moves the document (real file + version history) into the vault trash. */
+  onTrash?: () => void;
+  trashBusy?: boolean;
 }) {
   const label = props.focus ? "显示目录" : "专注阅读";
   return (
@@ -110,6 +114,12 @@ export function ReaderActions(props: {
       <button className="sf-btn sf-btn-sm sf-btn-soft" type="button" onClick={props.onInspect}>
         <AtlasIcon name="graph" /> 两跳溯源
       </button>
+      {props.onTrash && (
+        <button className="sf-btn sf-btn-sm sf-btn-ghost" type="button" onClick={props.onTrash}
+          disabled={props.busy || props.trashBusy === true} title="移入知识库回收站（保留历史版本，可恢复）">
+          <AtlasIcon name="trash" /> 移入回收站
+        </button>
+      )}
       <button type="button" className="atlas-icon" title={label} aria-label={label}
         aria-pressed={props.focus} onClick={props.onFocus}>
         <AtlasIcon name={props.focus ? "shrink" : "expand"} />

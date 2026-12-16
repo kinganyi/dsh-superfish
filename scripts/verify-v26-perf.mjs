@@ -216,7 +216,9 @@ await test("T1. 3 pure-index migrations (control v12 / memory v7 / corpus v4) + 
     // v3.0 honest steering receipts added `0012_v30_steering_delivery_honesty.sql`
     // (queued/unavailable delivery_status values via lossless sf_room_messages rebuild), moving control 11 -> 12.
     assert.equal(health.control.version, 12, `control must be exactly v12 (0012_v30_steering_delivery_honesty), got ${health.control.version}`);
-    assert.equal(health.memory.version, 7, `memory must be exactly v7 (0007_v29_admission_note_and_ai_delegation), got ${health.memory.version}`);
+    // v3.1 vault editor added `memory/0008_v31_vault_trash.sql` (vault_trash / vault_trash_versions),
+    // moving memory 7 -> 8. Control/corpus ceilings are unchanged by that line.
+    assert.equal(health.memory.version, 8, `memory must be exactly v8 (0008_v31_vault_trash), got ${health.memory.version}`);
     assert.equal(health.corpus.version, 4, `corpus must be exactly v4 (0004_v26_perf_indexes), got ${health.corpus.version}`);
 
     const handleSets = [

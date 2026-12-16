@@ -96,6 +96,7 @@ export const ID_PREFIX = Object.freeze({
   conflict: "cnf",
   vaultDoc: "vld",
   vaultVersion: "vlv",
+  vaultTrash: "vtr",
   vaultScan: "vsc",
   vaultBatch: "vbt",
   analysisBatch: "anb",

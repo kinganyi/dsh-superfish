@@ -545,6 +545,14 @@ export interface VaultDocSummaryDto {
 export interface VaultDocDetailDto extends VaultDocSummaryDto {
   readonly body: string;
   readonly frontmatter: Record<string, unknown>;
+  /** Raw SHA-256 of the real Markdown file on disk (optimistic-lock base for editing). */
+  readonly contentSha256?: string;
+  readonly observedSha256?: string | null;
+  readonly diskChanged?: boolean;
+  /** Raw decoded Markdown from disk (BOM stripped, original EOL) for the source editor. */
+  readonly sourceContent?: string;
+  readonly hasBom?: boolean;
+  readonly eol?: "lf" | "crlf";
   readonly outgoingLinks: ReadonlyArray<{
     readonly linkId: string;
     readonly lineNo: number;
@@ -558,6 +566,23 @@ export interface VaultDocDetailDto extends VaultDocSummaryDto {
     readonly fromRelPath: string;
     readonly lineNo: number;
   }>;
+}
+
+export interface VaultTrashEntryDto {
+  readonly trashId: string;
+  readonly docId: string;
+  readonly rootFingerprint: string;
+  readonly originalRelPath: string;
+  readonly trashRelPath: string;
+  readonly title: string;
+  readonly priorAiVisible: boolean;
+  readonly originalVersion: number;
+  readonly sourceSha256: string;
+  readonly sizeBytes: number;
+  readonly deletedBy: string;
+  readonly deletedAt: string;
+  readonly reason: string;
+  readonly versionCount: number;
 }
 
 export type VaultBrokenLinkDto = import("../domain/vault-push.ts").VaultBrokenLinkView;

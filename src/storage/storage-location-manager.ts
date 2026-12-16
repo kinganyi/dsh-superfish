@@ -2239,11 +2239,21 @@ export class StorageLocationManager {
     actorId: string,
   ): ConfirmDeleteMissingVaultDocResult {
     const doc = this.memoryDb
-      .prepare("SELECT doc_id, root_fingerprint, rel_path FROM vault_doc WHERE doc_id = ?")
+      .prepare("SELECT doc_id, root_fingerprint, rel_path, presence FROM vault_doc WHERE doc_id = ?")
       .get(docId);
 
     if (!doc) {
       return { ok: false, code: "VAULT_DOC_NOT_FOUND", message: `未找到知识库文档：${docId}` };
+    }
+    // v3.1 guard: the legacy "confirm delete" path is ONLY for documents already reconciled as
+    // disk-missing. A present document must go through the owner trash flow so its real file and
+    // full version history stay recoverable.
+    if (String(doc.presence ?? "") !== "missing") {
+      return {
+        ok: false,
+        code: "VAULT_DOC_NOT_MISSING",
+        message: "仅标记为缺失的文档可确认永久删除；磁盘上仍存在的文档请移入回收站",
+      };
     }
 
     const rootFingerprint = String(doc.root_fingerprint);
