@@ -180,7 +180,7 @@ function sqlAll(engine, sql, ...params) {
 function sessionRow(engine, hostSessionId) {
   return sqlAll(
     engine,
-    "SELECT session_uid, session_id, status, close_reason, project_id, stream_id, host_archived, title FROM sf_sessions WHERE host = 'dsh' AND session_id = ?",
+    "SELECT session_uid, session_id, status, close_reason, project_id, stream_id, host_archived, title, closed_at FROM sf_sessions WHERE host = 'dsh' AND session_id = ?",
     hostSessionId,
   )[0] ?? null;
 }
@@ -1184,6 +1184,195 @@ await test("T11. UI static: roster fixed Grid columns (Bot→会话→角色), r
   assert.ok(botsPage.includes("活跃会话标题联动"));
   const cacheSrc = readSource("client/cache.ts");
   assert.ok(cacheSrc.includes('"/projects", "/sessions"'));
+});
+
+// ── T16. R-P1-1a: session_disposed must not erode a role-retirement tombstone ──
+await test("T16. P1-1a: session_disposed keeps the role-retirement tombstone (no session_disposed overwrite, no sync/cwd resurrection); ordinary dispose still records session_disposed", async () => {
+  const rt = newRuntime("t16-disposed-tombstone");
+  try {
+    const { engine, dispatcher, host, handle } = rt;
+    const pm = engine.createBot({ name: "T16-PM" }, "owner").data;
+    const wk = engine.createBot({ name: "T16-Worker" }, "owner").data;
+    const proj = engine.createProject({ name: "T16-项目", type: "code", rootPath: rt.dir }, "owner").data;
+    const stream = engine.createStream({ projectKey: proj.key, name: "T16-线", actorId: "owner" }).data;
+    const pmRes = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: pm.botId, role: "pm", sessionTitle: "T16 PM 会话", cwd: rt.dir, actorId: "owner" });
+    assert.equal(pmRes.ok, true);
+    const wkRes = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T16 Worker 会话", cwd: rt.dir, actorId: "owner" });
+    assert.equal(wkRes.ok, true);
+    const oldHostId = wkRes.hostSessionId;
+    const oldUid = wkRes.sessionUid;
+
+    // 1) Retire through an explicit rebind (membership_rebound); host archive succeeds.
+    const replacement = engine.upsertSession({ host: "dsh", sessionId: "host-t16-replacement", botId: wk.botId, title: "T16 替身会话", cwd: rt.dir, skipAutoMatch: true }).data;
+    const rebind = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T16 替身标题", sessionUid: replacement.sessionUid, actorId: "owner" });
+    assert.equal(rebind.ok, true);
+    let row = sessionRow(engine, oldHostId);
+    assert.equal(row.status, "closed");
+    assert.equal(row.close_reason, "membership_rebound");
+    assert.equal(row.project_id, null);
+    assert.equal(engine.getHostSessionRetirement(oldUid)?.status, "archived");
+
+    // 2) Owner unarchives the host session; DSH stops/disposes it and emits session/disposed.
+    host.workspaceRegistry.archivedSessionIds = host.workspaceRegistry.archivedSessionIds.filter((id) => id !== oldHostId);
+    handle.sessionRuntime.onSessionDisposed({ sessionId: oldHostId });
+    row = sessionRow(engine, oldHostId);
+    assert.equal(row.status, "closed", "session_disposed must not reopen a retired tombstone");
+    assert.equal(row.close_reason, "membership_rebound", "session_disposed must not erase the role-retirement close reason");
+    assert.equal(row.project_id, null, "session_disposed must not cwd auto-adopt a retired tombstone");
+
+    // 3) Host still lists the unarchived session as live → sync must still count it as retired and skip it.
+    host.state.listItems = [
+      { sessionId: oldHostId, cwd: rt.dir, running: true, projections: { values: { title: "T16 Worker 会话" } } },
+      { sessionId: replacement.sessionId, cwd: rt.dir, running: true, projections: { values: { title: "T16 替身标题" } } },
+    ];
+    const syncDisposed = await syncExistingHostSessions(host.ctx, engine);
+    assert.ok((syncDisposed.skippedRetired ?? 0) >= 1, "tombstone must still be skipped after session_disposed");
+    row = sessionRow(engine, oldHostId);
+    assert.equal(row.status, "closed");
+    assert.equal(row.close_reason, "membership_rebound");
+    assert.equal(row.project_id, null, "sync must not auto-attach the disposed retired session by cwd");
+    assert.equal(engine.getProjectDetail(proj.key).data.sessions.some((s) => s.sessionId === oldHostId), false);
+    assertNoRosterlessActiveSession(engine, proj.key);
+
+    // 4) Same protection when archive failed (tombstone is the only guard): remove → archive fails → disposed → sync.
+    const wk2 = engine.createBot({ name: "T16-Worker2" }, "owner").data;
+    const wk2Res = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: wk2.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T16 Worker2 会话", cwd: rt.dir, actorId: "owner" });
+    assert.equal(wk2Res.ok, true);
+    host.state.archiveFailIds.add(wk2Res.hostSessionId);
+    const m2old = activeMemberships(engine, proj.key).find((m) => m.botId === wk2.botId && m.role === "worker");
+    assert.ok(m2old);
+    const rem2 = engine.removeProjectMembership(proj.key, m2old.membershipId, "owner");
+    assert.equal(rem2.ok, true);
+    await engine.flushHostRetirements();
+    assert.equal(engine.getHostSessionRetirement(wk2Res.sessionUid)?.status, "failed");
+    handle.sessionRuntime.onSessionDisposed({ sessionId: wk2Res.hostSessionId });
+    assert.equal(sessionRow(engine, wk2Res.hostSessionId).close_reason, "membership_removed", "failed-archive tombstone reason must also survive disposed");
+    host.state.listItems = [{ sessionId: wk2Res.hostSessionId, cwd: rt.dir, running: false, projections: { values: { title: "T16 Worker2 会话" } } }];
+    const syncFailed = await syncExistingHostSessions(host.ctx, engine);
+    assert.ok((syncFailed.skippedRetired ?? 0) >= 1, "failed-archive tombstone must still skip sync after disposed");
+    assert.equal(sessionRow(engine, wk2Res.hostSessionId).status, "closed");
+    assert.equal(sessionRow(engine, wk2Res.hostSessionId).project_id, null);
+    host.state.archiveFailIds.delete(wk2Res.hostSessionId);
+
+    // 5) Explicit rebind + sync still resurrects the disposed tombstone and clears its local close markers.
+    const wk3 = engine.createBot({ name: "T16-Worker3" }, "owner").data;
+    engine.storage.assignProjectRole({ projectKey: proj.key, botId: wk3.botId, role: "worker", streamId: stream.streamId, assignedBy: "owner" });
+    const m3 = activeMemberships(engine, proj.key).find((m) => m.botId === wk3.botId && m.role === "worker");
+    assert.ok(m3, "synthetic active membership must exist for the explicit rebind");
+    const bind3 = engine.bindMembershipSession(m3.membershipId, oldUid, "owner");
+    assert.equal(bind3.ok, true);
+    host.state.listItems = [{ sessionId: oldHostId, cwd: rt.dir, running: true, projections: { values: { title: "T16 Worker 会话" } } }];
+    const syncRevived = await syncExistingHostSessions(host.ctx, engine);
+    assert.equal(syncRevived.skippedRetired ?? 0, 0, "actively re-bound tombstone must resume sync");
+    row = sessionRow(engine, oldHostId);
+    assert.equal(row.status, "active");
+    assert.equal(row.project_id, proj.projectId, "explicit rebind + sync restores project membership");
+    assert.equal(row.close_reason, null, "revival clears the local tombstone close marker");
+    assert.equal(row.closed_at, null, "revival clears the stale closed_at marker");
+    assert.equal(engine.getHostSessionRetirement(oldUid), null, "revival clears the stale retirement outcome");
+    assertNoRosterlessActiveSession(engine, proj.key);
+
+    // 6) Ordinary non-tombstone sessions still record session_disposed on dispose.
+    engine.upsertSession({ host: "dsh", sessionId: "host-t16-plain", botId: wk3.botId, title: "T16 普通会话", cwd: rt.dir, status: "active", skipAutoMatch: true });
+    handle.sessionRuntime.onSessionDisposed({ sessionId: "host-t16-plain" });
+    const plain = sessionRow(engine, "host-t16-plain");
+    assert.equal(plain.status, "closed");
+    assert.equal(plain.close_reason, "session_disposed", "ordinary sessions keep the session_disposed close reason");
+  } finally {
+    rt.dispose();
+  }
+});
+
+// ── T17. R-P1-1b: reuse after archive must archive again on the next retirement ──
+await test("T17. P1-1b: explicit revival/rebind clears the archived outcome and a reused host session is archived again on re-retirement ({stopActivity:true}, both audits kept)", async () => {
+  const rt = newRuntime("t17-retire-reuse");
+  try {
+    const { engine, dispatcher, host } = rt;
+    const wk = engine.createBot({ name: "T17-Worker" }, "owner").data;
+    const proj = engine.createProject({ name: "T17-项目", type: "code", rootPath: rt.dir }, "owner").data;
+    const stream = engine.createStream({ projectKey: proj.key, name: "T17-线", actorId: "owner" }).data;
+    const wkRes = await dispatcher.provisionProjectRole({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T17 Worker 会话", cwd: rt.dir, actorId: "owner" });
+    assert.equal(wkRes.ok, true);
+    const hostId = wkRes.hostSessionId;
+    const uid = wkRes.sessionUid;
+    const callsFor = () => host.state.archiveCalls.filter((c) => c.sessionId === hostId);
+    assert.equal(callsFor().length, 0);
+
+    // 1) First retirement archives successfully and records one allow audit.
+    const m1 = activeMemberships(engine, proj.key).find((m) => m.botId === wk.botId && m.role === "worker");
+    assert.ok(m1);
+    const rem1 = engine.removeProjectMembership(proj.key, m1.membershipId, "owner");
+    assert.equal(rem1.ok, true);
+    await engine.flushHostRetirements();
+    assert.equal(callsFor().length, 1, "first retirement must archive once");
+    assert.deepEqual(callsFor()[0].options, { stopActivity: true });
+    assert.equal(callsFor()[0].insideWithoutInitiator, true);
+    assert.equal(engine.getHostSessionRetirement(uid)?.status, "archived");
+    assert.ok(host.workspaceRegistry.archivedSessionIds.includes(hostId));
+
+    // 2) Simulate DSH unarchive + explicit rebind (active membership) + normal host sync back to active.
+    host.workspaceRegistry.archivedSessionIds = host.workspaceRegistry.archivedSessionIds.filter((id) => id !== hostId);
+    const wk2 = engine.createBot({ name: "T17-Worker2" }, "owner").data;
+    engine.storage.assignProjectRole({ projectKey: proj.key, botId: wk2.botId, role: "worker", streamId: stream.streamId, assignedBy: "owner" });
+    const m2 = activeMemberships(engine, proj.key).find((m) => m.botId === wk2.botId && m.role === "worker");
+    assert.ok(m2, "new active membership must exist for the explicit rebind");
+    const bind = engine.bindMembershipSession(m2.membershipId, uid, "owner");
+    assert.equal(bind.ok, true);
+    assert.equal(engine.getHostSessionRetirement(uid), null, "explicit rebind must clear the stale archived outcome");
+    assert.equal(sessionRow(engine, hostId).status, "closed", "bind alone leaves the local tombstone until host sync observes it");
+    host.state.listItems = [{ sessionId: hostId, cwd: rt.dir, running: true, projections: { values: { title: "T17 Worker 会话" } } }];
+    const sync = await syncExistingHostSessions(host.ctx, engine);
+    assert.equal(sync.skippedRetired ?? 0, 0);
+    let row = sessionRow(engine, hostId);
+    assert.equal(row.status, "active", "host sync restores the re-bound session to active");
+    assert.equal(row.project_id, proj.projectId);
+    assert.equal(row.close_reason, null, "revived session drops the old tombstone close reason");
+    assert.equal(row.closed_at, null, "revived session drops the old closed_at");
+    assert.equal(engine.getHostSessionRetirement(uid), null, "revived active session still holds no retirement outcome");
+
+    // 3) Re-retire the reused host session → archiveSession must be invoked again with stopActivity.
+    const rem2 = engine.removeProjectMembership(proj.key, m2.membershipId, "owner");
+    assert.equal(rem2.ok, true);
+    assert.equal(callsFor().length, 2, "second retirement after reuse must call archiveSession again");
+    assert.deepEqual(callsFor()[1].options, { stopActivity: true });
+    assert.equal(callsFor()[1].insideWithoutInitiator, true);
+    await engine.flushHostRetirements();
+    row = sessionRow(engine, hostId);
+    assert.equal(row.status, "closed");
+    assert.equal(row.close_reason, "membership_removed");
+    assert.equal(row.project_id, null);
+    assert.equal(row.stream_id, null);
+    assert.equal(engine.getHostSessionRetirement(uid)?.status, "archived");
+    assert.ok(host.workspaceRegistry.archivedSessionIds.includes(hostId), "second retirement must re-archive the host session");
+    const auditAllows = sqlAll(engine, "SELECT reason FROM sf_audit WHERE action = 'project.role_session.host_archive' AND target_id = ? AND decision = 'allow'", uid);
+    assert.ok(auditAllows.length >= 2, "both archive runs must remain in the audit trail");
+    assert.ok(auditAllows.every((a) => String(a.reason).includes("status=archived")));
+
+    // 4) A stale `ok` outcome alone (no revival in between) must never short-circuit an explicit re-retirement.
+    const beforeStale = callsFor().length;
+    assert.equal(engine.retireRoleSessionIfUnbound(uid, "role_session_retired"), true);
+    await engine.flushHostRetirements();
+    assert.equal(callsFor().length, beforeStale + 1, "explicit re-retirement must re-invoke idempotent archiveSession despite a prior ok outcome");
+    assert.deepEqual(callsFor()[callsFor().length - 1].options, { stopActivity: true });
+    assert.equal(sessionRow(engine, hostId).close_reason, "role_session_retired");
+    assert.equal(engine.getHostSessionRetirement(uid)?.status, "archived");
+
+    // 5) Explicit reactivation (non-closed status) clears outcome + local tombstone markers; retiring again re-archives.
+    const react = engine.upsertSession({ host: "dsh", sessionId: hostId, status: "idle", skipAutoMatch: true });
+    assert.equal(react.ok, true);
+    assert.equal(react.data.status, "idle");
+    row = sessionRow(engine, hostId);
+    assert.equal(row.close_reason, null, "explicit reactivation clears the tombstone close reason");
+    assert.equal(row.closed_at, null, "explicit reactivation clears closed_at");
+    assert.equal(engine.getHostSessionRetirement(uid), null, "explicit reactivation clears the stale retirement outcome");
+    assert.equal(engine.retireRoleSessionIfUnbound(uid, "role_session_retired"), true);
+    await engine.flushHostRetirements();
+    assert.equal(callsFor().length, beforeStale + 2, "retirement after explicit reactivation must archive again");
+    assert.equal(sessionRow(engine, hostId).status, "closed");
+    assert.equal(engine.getHostSessionRetirement(uid)?.status, "archived");
+  } finally {
+    rt.dispose();
+  }
 });
 
 // ── Summary ─────────────────────────────────────────────────────────────────

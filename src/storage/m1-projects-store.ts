@@ -1466,7 +1466,34 @@ export class M1ProjectsStore {
       }
 
       const status = input.status ?? (existing ? String(existing.status) : "active");
-      const closedAt = status === "closed" || status === "lost" ? now : existing?.closed_at ?? null;
+      const existingStatus = existing ? String(existing.status) : null;
+      const existingCloseReason =
+        existing && existing.close_reason !== null && existing.close_reason !== undefined
+          ? String(existing.close_reason)
+          : null;
+      const closedState = status === "closed" || status === "lost";
+      // v3.1 P1-1a: a non-retirement close (notably `session_disposed`, reported when DSH stops
+      // an unarchived/failed-archive session) must never erase the role-retirement reason on an
+      // unbound tombstone; otherwise the next sync no longer recognizes it as retired and can
+      // re-adopt it by cwd. A role-retirement reason may still replace another retirement reason.
+      let effectiveCloseReason: string | null;
+      if (!closedState) {
+        // Explicit revival / reactivation (or host sync of an actively re-bound session)
+        // removes the local tombstone markers. `closed_at`/`close_reason` belong to the old life.
+        effectiveCloseReason = null;
+      } else if (input.closeReason !== undefined && input.closeReason !== null) {
+        const nextReason = String(input.closeReason);
+        effectiveCloseReason =
+          retiredTombstone && !isRoleRetirementCloseReason(nextReason)
+            ? existingCloseReason
+            : nextReason;
+      } else {
+        effectiveCloseReason =
+          existing && (existingStatus === "closed" || existingStatus === "lost")
+            ? existingCloseReason
+            : null;
+      }
+      const closedAt = closedState ? now : null;
 
       if (existing) {
         const uid = String(existing.session_uid);
@@ -1481,7 +1508,7 @@ export class M1ProjectsStore {
                status = ?,
                last_seen_at = ?,
                closed_at = ?,
-               close_reason = COALESCE(?, close_reason)
+               close_reason = ?
              WHERE session_uid = ?`,
           )
           .run(
@@ -1493,7 +1520,7 @@ export class M1ProjectsStore {
             status,
             now,
             closedAt,
-            input.closeReason ?? null,
+            effectiveCloseReason,
             uid,
           );
         return uid;
@@ -1520,7 +1547,7 @@ export class M1ProjectsStore {
           now,
           now,
           closedAt,
-          input.closeReason ?? null,
+          effectiveCloseReason,
         );
       return newUid;
     });

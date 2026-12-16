@@ -605,15 +605,27 @@ export class SessionRuntime {
         // stops the host session asynchronously; stop-induced idle/dispose events can arrive before
         // or without a successful host archive, so strip revival statuses here until the session is
         // explicitly re-bound to an active membership or explicitly reactivated by a caller.
+        // v3.1 P1-1a: `session/disposed` arrives as status=closed + closeReason=session_disposed.
+        // Letting that overwrite a role-retirement close reason breaks the very tombstone predicate
+        // (closed + isRoleRetirementCloseReason) used by host sync and cwd auto-match, so on an
+        // unbound retired tombstone revival/lost statuses and non-retirement close reasons are dropped.
         let effectiveStatus = item.status;
-        if (item.status && item.status !== "closed" && item.status !== "lost") {
+        let effectiveCloseReason = item.closeReason;
+        if (item.status !== undefined || item.closeReason !== undefined) {
           try {
             const priorRes = this.engine.getSessionByHostId(targetHost, item.hostSessionId);
             const prior = priorRes.ok ? priorRes.data : null;
             if (prior && prior.status === "closed" && isRoleRetirementCloseReason(prior.closeReason)) {
               const boundRes = this.engine.findMembershipsBySessionUid(prior.sessionUid);
               const activelyBound = boundRes.ok && boundRes.data.length > 0;
-              if (!activelyBound) effectiveStatus = undefined;
+              if (!activelyBound) {
+                // A `closed` status is already the tombstone state (keep it so the presence
+                // "ended" update below still runs); any revival-style / lost status is dropped.
+                if (item.status !== undefined && item.status !== "closed") effectiveStatus = undefined;
+                if (item.closeReason !== undefined && !isRoleRetirementCloseReason(item.closeReason)) {
+                  effectiveCloseReason = undefined;
+                }
+              }
             }
           } catch {
             /* lookup is best effort; fall through to the normal persistence path */
@@ -626,7 +638,7 @@ export class SessionRuntime {
           title: item.title,
           ...(resolvedParentUid ? { parentSessionUid: resolvedParentUid } : {}),
           status: effectiveStatus,
-          closeReason: item.closeReason,
+          closeReason: effectiveCloseReason,
         });
         if (sessRes.ok) {
           allEffects.push(...sessRes.effects);

@@ -60,6 +60,7 @@ import {
   formatKrBytes,
   formatKrTime,
   krDeliveryLifecycleTone,
+  krCanEditDefinition,
   krCanReopen,
   krIsoToLocalInput,
   krKindLabel,
@@ -1620,7 +1621,10 @@ export function KrGovernancePanel(props: KrGovernancePanelProps): ReactNode {
                       const retiring = confirmRetireId === kr.krId;
                       const reopening = confirmReopenId === kr.krId;
                       const reopenable = krCanReopen(lc);
-                      const editable = lc !== "retired";
+                      // achieved definitions are frozen until reopen (backend rejects with
+                      // KR_ACHIEVED_REOPEN_REQUIRED); retired rows stay immutable history.
+                      const editable = krCanEditDefinition(lc);
+                      const retirable = lc !== "retired";
                       const nudgeable = lc === "active" || lc === "rework" || lc === "pending_acceptance";
                       const canSubmitDelivery = lc === "active" || lc === "rework" || lc === "pending_acceptance";
                       const krKinds = requiredKindsOf(kr);
@@ -1706,7 +1710,7 @@ export function KrGovernancePanel(props: KrGovernancePanelProps): ReactNode {
                               {kr.achievedAt
                                 ? `（${formatKrTime(kr.achievedAt)}${kr.achievedBy ? ` · ${kr.achievedBy}` : ""}）`
                                 : ""}
-                              ；此状态才计入正式达成。
+                              ；此状态才计入正式达成。定义已冻结，先重新开启再编辑。
                             </div>
                           ) : null}
                           {lc === "retired" ? (
@@ -1760,7 +1764,7 @@ export function KrGovernancePanel(props: KrGovernancePanelProps): ReactNode {
                                 {lc === "pending_acceptance" ? "提醒我验收" : "催办"}
                               </button>
                             ) : null}
-                            {editable ? (
+                            {retirable ? (
                               <button
                                 type="button"
                                 className="sf-btn sf-btn-danger sf-btn-sm"

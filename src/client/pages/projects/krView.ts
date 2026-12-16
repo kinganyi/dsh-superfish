@@ -49,6 +49,17 @@ export function krCanReopen(lifecycle: string | null | undefined): boolean {
   return KR_REOPENABLE_LIFECYCLES.includes((lifecycle ?? "") as KrLifecycleDto);
 }
 
+/**
+ * Mirrors `updateKrDefinition`: achieved KRs are frozen until reopened
+ * (KR_ACHIEVED_REOPEN_REQUIRED), retired KRs stay immutable history. The panel must not
+ * offer "编辑定义" for either lifecycle.
+ */
+export const KR_EDIT_LOCKED_LIFECYCLES: readonly KrLifecycleDto[] = ["achieved", "retired"];
+
+export function krCanEditDefinition(lifecycle: string | null | undefined): boolean {
+  return !KR_EDIT_LOCKED_LIFECYCLES.includes((lifecycle ?? "") as KrLifecycleDto);
+}
+
 export function krLifecycleMeta(lifecycle: string | null | undefined): KrLifecycleMeta {
   const key = (lifecycle ?? "legacy_unreviewed") as KrLifecycleDto;
   return KR_LIFECYCLE_META[key] ?? { label: lifecycle ?? "未知状态", tone: "neutral", hint: "" };

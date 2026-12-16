@@ -40,7 +40,7 @@ import {
   latestKrDelivery,
 } from "./projects/krView.ts";
 import { summarizeOwnerAttention } from "./projects/projectAttention.ts";
-import { shouldRefreshKrDetail } from "./projects/krRefresh.ts";
+import { shouldRefreshKrDetail, shouldRefreshProjectDetail } from "./projects/krRefresh.ts";
 
 const STATUS_ZH: Readonly<Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "neutral" }>> = {
   active: { label: "推进中", tone: "ok" },
@@ -107,8 +107,8 @@ export function ProjectsPage(props: {
   const selectedRoomRef = useRef<string | null>(null);
   /** Monotonic guards: a slow response can never overwrite a newer selection. */
   const detailSeqRef = useRef<number>(0);
-  /** Guards only the lightweight KR-drawer detail refresh; a full loadDetail invalidates it. */
-  const krDetailSeqRef = useRef<number>(0);
+  /** Guards only the lightweight live detail refresh; a full loadDetail invalidates it. */
+  const liveDetailSeqRef = useRef<number>(0);
   const rosterSeqRef = useRef<number>(0);
   const roomSeqRef = useRef<number>(0);
 
@@ -196,7 +196,7 @@ export function ProjectsPage(props: {
 
   const loadDetail = useCallback(async (key: string): Promise<void> => {
     if (key !== selectedProjectRef.current) return;
-    krDetailSeqRef.current++;
+    liveDetailSeqRef.current++;
     const seq = ++detailSeqRef.current;
     const roomSeq = roomSeqRef.current;
     if (!key) {
@@ -236,12 +236,16 @@ export function ProjectsPage(props: {
     await loadRoomMessages(nextRoomId);
   }, [loadRoster, loadRoomMessages, selectRoom]);
 
-  /** Lightweight live refresh of `detail` only (KR proposals / deliveries); rooms stay untouched. */
-  const loadKrDetail = useCallback(async (key: string): Promise<void> => {
+  /**
+   * Lightweight live refresh of `detail` only: overview attention (proposals / tickets / KR)
+   * and the KR drawer. Rooms, roster selection, messages, loading flags and local form drafts
+   * stay untouched; failures stay silent so background polling never flashes an error banner.
+   */
+  const loadLiveDetail = useCallback(async (key: string): Promise<void> => {
     if (!key || key !== selectedProjectRef.current) return;
-    const seq = ++krDetailSeqRef.current;
+    const seq = ++liveDetailSeqRef.current;
     const res = await fetchSuperfish<ProjectDetailDto>(`/projects/${encodeURIComponent(key)}`);
-    if (seq !== krDetailSeqRef.current || key !== selectedProjectRef.current) return;
+    if (seq !== liveDetailSeqRef.current || key !== selectedProjectRef.current) return;
     if (!res.ok) return;
     setDetail(res.data);
   }, []);
@@ -368,11 +372,12 @@ export function ProjectsPage(props: {
       if (unassignedRes.ok && selectedProjectRef.current === selectedKey) {
         setUnassigned(unassignedRes.data);
       }
-      // While the Owner is looking at the KR drawer tab, reuse this serialized 4s tick to
-      // re-fetch the project detail: AI proposals / delivery evidence appear without any
-      // user mutation or tab switch. Other drawer tabs issue no extra detail request.
-      if (shouldRefreshKrDetail(drawerOpen, drawerTab, props.isActive !== false, selectedKey)) {
-        await loadKrDetail(selectedKey);
+      // Reuse this serialized 4s tick to re-fetch the lightweight project detail whenever the
+      // overview is visible (drawer closed) or the KR drawer tab is open: async AI proposals /
+      // deliveries update the header "待你处理" count without any user mutation or tab switch.
+      // Other open drawer tabs are skipped so e.g. an in-progress goal draft is never reset.
+      if (shouldRefreshProjectDetail(drawerOpen, drawerTab, props.isActive !== false, selectedKey)) {
+        await loadLiveDetail(selectedKey);
       }
       if (!data || roomSeq !== roomSeqRef.current) return;
       const roomId = selectedRoomRef.current;

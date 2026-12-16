@@ -146,8 +146,12 @@ async function main() {
   {
     const clientPages = join(PLUGIN_DIR, "src", "client", "pages");
     const { summarizeOwnerAttention } = await import(pathToFileURL(join(clientPages, "projects", "projectAttention.ts")).href);
-    const { shouldRefreshKrDetail } = await import(pathToFileURL(join(clientPages, "projects", "krRefresh.ts")).href);
-    const { krCanReopen } = await import(pathToFileURL(join(clientPages, "projects", "krView.ts")).href);
+    const { shouldRefreshKrDetail, shouldRefreshProjectDetail } = await import(
+      pathToFileURL(join(clientPages, "projects", "krRefresh.ts")).href
+    );
+    const { krCanEditDefinition, krCanReopen } = await import(
+      pathToFileURL(join(clientPages, "projects", "krView.ts")).href
+    );
     const { patrolGoalRefDisplay, patrolFollowupStatusMeta, patrolStatusMeta } = await import(
       pathToFileURL(join(clientPages, "projects", "patrolView.ts")).href
     );
@@ -193,18 +197,27 @@ async function main() {
       "ProjectsPage must derive its header/attention panel from summarizeOwnerAttention and link KR items to the KR drawer",
     );
 
-    // P1-2: KR drawer opens refresh immediately; polling refreshes detail only while the KR tab is open.
+    // P1-2: active project overview polling refreshes lightweight detail even with the drawer closed
+    // (header "待你处理" / proposed KR count); the KR drawer and its immediate-open refresh stay live.
+    assert.equal(shouldRefreshProjectDetail(false, "krs", true, "p1"), true, "active overview with closed drawer must poll detail");
+    assert.equal(shouldRefreshProjectDetail(false, "goal", true, "p1"), true, "closed drawer tab must not gate overview polling");
+    assert.equal(shouldRefreshProjectDetail(true, "krs", true, "p1"), true, "KR drawer stays live");
+    assert.equal(shouldRefreshProjectDetail(true, "goal", true, "p1"), false, "other open drawer tabs stay skipped so local drafts are not reset");
+    assert.equal(shouldRefreshProjectDetail(true, "roster", true, "p1"), false, "other open drawer tabs stay skipped");
+    assert.equal(shouldRefreshProjectDetail(false, "krs", false, "p1"), false, "inactive keep-alive tab must not poll detail");
+    assert.equal(shouldRefreshProjectDetail(false, "krs", true, ""), false, "no selected project means no detail fetch");
     assert.equal(shouldRefreshKrDetail(true, "krs", true, "p1"), true);
-    assert.equal(shouldRefreshKrDetail(false, "krs", true, "p1"), false, "closed drawer must not poll detail");
-    assert.equal(shouldRefreshKrDetail(true, "roster", true, "p1"), false, "other drawer tabs must not poll detail");
-    assert.equal(shouldRefreshKrDetail(true, "krs", false, "p1"), false, "inactive keep-alive tab must not poll detail");
-    assert.equal(shouldRefreshKrDetail(true, "krs", true, ""), false, "no selected project means no detail fetch");
+    assert.equal(shouldRefreshKrDetail(false, "krs", true, "p1"), false, "closed drawer is not an immediate KR-open trigger");
+    assert.equal(shouldRefreshKrDetail(true, "roster", true, "p1"), false, "other drawer tabs do not trigger KR detail refresh");
+    assert.equal(shouldRefreshKrDetail(true, "krs", false, "p1"), false, "inactive keep-alive tab must not refresh KR detail");
+    assert.equal(shouldRefreshKrDetail(true, "krs", true, ""), false, "no selected project means no KR detail fetch");
     assert.ok(
       projectsPageSource.includes("shouldRefreshKrDetail(true, tab, props.isActive !== false, selectedProjectRef.current)")
-        && projectsPageSource.includes("shouldRefreshKrDetail(drawerOpen, drawerTab, props.isActive !== false, selectedKey)")
-        && projectsPageSource.includes("await loadKrDetail(selectedKey)")
+        && projectsPageSource.includes("shouldRefreshProjectDetail(drawerOpen, drawerTab, props.isActive !== false, selectedKey)")
+        && projectsPageSource.includes("await loadLiveDetail(selectedKey)")
+        && !projectsPageSource.includes("shouldRefreshKrDetail(drawerOpen, drawerTab")
         && projectsPageSource.includes("onTabChange={changeDrawerTab}"),
-      "ProjectsPage must refresh detail on KR drawer open/tab switch and poll it through the serialized 4s tick",
+      "ProjectsPage must refresh detail on KR drawer open/tab switch and poll lightweight detail for the active overview + KR drawer through the serialized 4s tick",
     );
     assert.ok(
       krPanelSource.includes("onRefresh?:") && krPanelSource.includes("handleRefresh")
@@ -224,6 +237,26 @@ async function main() {
       krPanelSource.includes("reopenKr(") && krPanelSource.includes("handleReopenKr")
         && krPanelSource.includes("krCanReopen(lc)") && krPanelSource.includes("确认重新开启"),
       "KR panel must wire confirmed reopen to reopenKr for reopenable lifecycles only",
+    );
+    // P2-4 tail: achieved and retired definitions are frozen in the UI (backend rejects achieved
+    // edits with KR_ACHIEVED_REOPEN_REQUIRED); achieved rows must tell the Owner to reopen first.
+    assert.equal(krCanEditDefinition("legacy_unreviewed"), true);
+    assert.equal(krCanEditDefinition("active"), true);
+    assert.equal(krCanEditDefinition("pending_acceptance"), true);
+    assert.equal(krCanEditDefinition("rework"), true);
+    assert.equal(krCanEditDefinition("achieved"), false, "achieved KR definition must not offer edit");
+    assert.equal(krCanEditDefinition("retired"), false, "retired KR definition must stay immutable");
+    assert.ok(
+      krPanelSource.includes("krCanEditDefinition(lc)")
+        && !krPanelSource.includes('const editable = lc !== "retired"')
+        && /lc === "achieved"[\s\S]{0,600}先重新开启再编辑/.test(krPanelSource),
+      "KR panel must hide 编辑定义 for achieved rows and show 先重新开启再编辑",
+    );
+    assert.ok(
+      /const editable = krCanEditDefinition\(lc\);[\s\S]{0,200}const retirable = lc !== "retired";/.test(krPanelSource)
+        && /\{retirable \? \([\s\S]{0,300}className="sf-btn sf-btn-danger sf-btn-sm"/.test(krPanelSource)
+        && /\{editable \? \([\s\S]{0,700}编辑定义/.test(krPanelSource),
+      "KR panel must keep 退役 available for achieved rows while gating 编辑定义 via krCanEditDefinition",
     );
 
     // P2-3: follow-up badges follow the live goalRef state instead of a stale static string.

@@ -1496,6 +1496,9 @@ export class SuperfishEngine {
           return st;
         });
         if (!updated) return errResult("STREAM_NOT_FOUND", "未找到对应工作线");
+        // v3.1 P1-1b: an explicit re-bind to a live session starts a new lifecycle; drop the
+        // previous retirement outcome so a later retirement archives the host session again.
+        this.clearHostRetirementOutcomeForSessionUid(draft.value.sessionUid);
         if (prevSessionUid && prevSessionUid !== draft.value.sessionUid) {
           this.retireRoleSessionIfUnbound(prevSessionUid, "stream_leader_replaced");
         }
@@ -5356,6 +5359,12 @@ export class SuperfishEngine {
       const previousSession = this.storage.getSessionByHostId(input.host, input.sessionId);
       const previousTitle = previousSession === null ? null : previousSession.title;
       const sess = this.storage.upsertSession(input);
+      // v3.1 P1-1b: an explicit revival/reactivation (or a legitimate host sync back to
+      // active/idle) retires the old tombstone lifecycle. Drop the stale archive outcome so
+      // the next retirement re-invokes archiveSession instead of trusting a historical `ok`.
+      if (sess.status !== "closed" && sess.status !== "lost") {
+        this.clearHostRetirementOutcome(input.host, input.sessionId);
+      }
       if (input.title !== undefined && previousTitle !== sess.title) {
         this.storage.appendAudit({
           actorKind: "worker",
@@ -6073,6 +6082,8 @@ export class SuperfishEngine {
         return member;
       });
       if (!assigned) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+      // v3.1 P1-1b: successful role binding is an explicit reuse of this session.
+      this.clearHostRetirementOutcomeForSessionUid(v.sessionUid);
       if (prevSessionUid) this.retireRoleSessionIfUnbound(prevSessionUid, "membership_rebound");
       return okResult(assigned, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -6184,6 +6195,28 @@ export class SuperfishEngine {
     }
   }
 
+  /** Drops the last host-archive outcome for one host session (audit rows stay untouched). */
+  private clearHostRetirementOutcome(host: string, hostSessionId: string): void {
+    const clean = typeof hostSessionId === "string" ? hostSessionId.trim() : "";
+    if (!clean) return;
+    this.hostRetireOutcomes.delete(`${host}:${clean}`);
+  }
+
+  /**
+   * v3.1 P1-1b: once a retired session is explicitly re-bound / revived, its previous archive
+   * outcome belongs to the old lifecycle and must not leak into the next retirement.
+   */
+  private clearHostRetirementOutcomeForSessionUid(sessionUid: string | null | undefined): void {
+    const clean = typeof sessionUid === "string" ? sessionUid.trim() : "";
+    if (!clean) return;
+    try {
+      const sess = this.storage.getSessionByUid(clean);
+      if (sess) this.clearHostRetirementOutcome(sess.host, sess.sessionId);
+    } catch {
+      /* best effort: a missing row cannot hold a host-archive outcome */
+    }
+  }
+
   /**
    * Fires the injected host hook synchronously (so the host archive is initiated before
    * `retireRoleSessionIfUnbound` returns), tracks its promise, and records a testable outcome.
@@ -6208,9 +6241,10 @@ export class SuperfishEngine {
       });
       return;
     }
+    // One archive attempt per key at a time. A completed outcome (including `archived`/`missing`)
+    // never short-circuits a later retirement: the host session may have been unarchived and
+    // reused in between, so archiveSession is invoked again (it is idempotent on the host side).
     if (this.hostRetireTasks.has(key)) return;
-    const prior = this.hostRetireOutcomes.get(key);
-    if (prior && prior.ok) return;
     const hook = this.retireHostSession;
     if (typeof hook !== "function") {
       const outcome: RoleSessionHostRetireOutcome = {
@@ -6430,6 +6464,9 @@ export class SuperfishEngine {
         return member;
       });
       if (!updated) return errResult("MEMBERSHIP_NOT_FOUND", `未找到岗位记录：${membershipId}`);
+      // v3.1 P1-1b: an explicit membership re-bind clears the previous host-archive outcome;
+      // persisted audit rows remain the historical record.
+      this.clearHostRetirementOutcomeForSessionUid(updated.sessionUid);
       return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
       return errResult("MEMBERSHIP_BIND_FAILED", err instanceof Error ? err.message : String(err));
