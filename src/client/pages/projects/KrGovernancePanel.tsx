@@ -50,6 +50,7 @@ import {
 } from "../../api.ts";
 import { BusyLabel } from "../../components/BusyLabel.tsx";
 import { Badge } from "../../components/Primitives.tsx";
+import { SfSelect } from "../../components/SfSelect.tsx";
 import {
   KR_DELIVERY_LIFECYCLE_LABEL,
   KR_FORMAL_LIFECYCLES,
@@ -454,41 +455,43 @@ function KrDefinitionForm(props: {
       <div className="sf-kr-form-grid">
         <label className="sf-kr-field">
           <span className="sf-kr-label">工作线（可选）</span>
-          <select
-            className="sf-kr-select"
+          <SfSelect
+            ariaLabel="工作线（可选）"
             value={form.streamId}
             disabled={props.disabled}
-            onChange={(e) => patch("streamId", e.target.value)}
-          >
-            <option value="">未分配工作线</option>
-            {props.streams.map((s) => (
-              <option key={s.streamId} value={s.streamId}>
-                {s.name || s.key || s.streamId}
-              </option>
-            ))}
-            {!currentStreamKnown ? (
-              <option value={form.streamId}>{form.streamId}（当前值）</option>
-            ) : null}
-          </select>
+            onChange={(value) => patch("streamId", value)}
+            options={[
+              { value: "", label: "未分配工作线" },
+              ...props.streams.map((s) => ({
+                value: s.streamId,
+                label: s.name || s.key || s.streamId,
+              })),
+              ...(!currentStreamKnown ? [{
+                value: form.streamId,
+                label: `${form.streamId}（当前值）`,
+              }] : []),
+            ]}
+          />
         </label>
         <label className="sf-kr-field">
           <span className="sf-kr-label">负责人 BOT（可选）</span>
-          <select
-            className="sf-kr-select"
+          <SfSelect
+            ariaLabel="负责人 BOT（可选）"
             value={form.ownerBotId}
             disabled={props.disabled}
-            onChange={(e) => patch("ownerBotId", e.target.value)}
-          >
-            <option value="">未指定负责人</option>
-            {props.bots.map((b) => (
-              <option key={b.botId} value={b.botId}>
-                {b.name || b.botId}
-              </option>
-            ))}
-            {!currentBotKnown ? (
-              <option value={form.ownerBotId}>{form.ownerBotId}（当前值）</option>
-            ) : null}
-          </select>
+            onChange={(value) => patch("ownerBotId", value)}
+            options={[
+              { value: "", label: "未指定负责人" },
+              ...props.bots.map((b) => ({
+                value: b.botId,
+                label: b.name || b.botId,
+              })),
+              ...(!currentBotKnown ? [{
+                value: form.ownerBotId,
+                label: `${form.ownerBotId}（当前值）`,
+              }] : []),
+            ]}
+          />
         </label>
         <label className="sf-kr-field">
           <span className="sf-kr-label">截止时间（可选）</span>
@@ -2088,17 +2091,16 @@ export function KrGovernancePanel(props: KrGovernancePanelProps): ReactNode {
                                   <div className="sf-kr-row" style={{ alignItems: "flex-end" }}>
                                     <label className="sf-kr-field" style={{ flex: "0 1 150px" }}>
                                       <span className="sf-kr-label">证据类型</span>
-                                      <select
-                                        className="sf-kr-select"
+                                      <SfSelect<KrDeliveryKindDto>
+                                        ariaLabel="证据类型"
                                         value={deliveryDraft.kind}
                                         disabled={busyAny}
-                                        onChange={(e) => updateDeliveryDraft(kr, {
-                                          kind: e.target.value as KrDeliveryKindDto,
-                                        })}
-                                      >
-                                        <option value="link">链接（link）</option>
-                                        <option value="path">成果区文件（path）</option>
-                                      </select>
+                                        onChange={(kind) => updateDeliveryDraft(kr, { kind })}
+                                        options={[
+                                          { value: "link", label: "链接（link）" },
+                                          { value: "path", label: "成果区文件（path）" },
+                                        ]}
+                                      />
                                     </label>
                                     <label className="sf-kr-field" style={{ flex: "2 1 220px" }}>
                                       <span className="sf-kr-label">
@@ -2298,7 +2300,7 @@ const krStyles = `
 .sf-kr-k { color:var(--sf-ink-3); white-space:nowrap; }
 .sf-kr-v { min-width:0; color:var(--sf-ink); white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; }
 .sf-kr-form { display:flex; flex-direction:column; gap:8px; min-width:0; padding:10px; border-radius:8px; border:1px solid var(--sf-hairline); background:var(--sf-surface-subtle); }
-.sf-kr-form .sf-input, .sf-kr-form .sf-kr-select, .sf-kr-form .sf-textarea { width:100%; }
+.sf-kr-form .sf-input, .sf-kr-form .sf-select-wrap, .sf-kr-form .sf-textarea { width:100%; }
 .sf-kr-field { display:flex; flex-direction:column; gap:3px; min-width:0; }
 .sf-kr-label { font-size:12px; font-weight:600; color:var(--sf-ink-2); }
 .sf-kr-req { color:var(--sf-danger); }
@@ -2306,8 +2308,6 @@ const krStyles = `
 .sf-kr-check { display:inline-flex; align-items:center; gap:5px; font-size:12.5px; color:var(--sf-ink); cursor:pointer; }
 .sf-kr-checks { display:flex; flex-wrap:wrap; gap:5px 14px; align-items:center; }
 .sf-kr-form-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(min(100%, 140px), 1fr)); gap:8px; min-width:0; }
-.sf-kr-select { display:block; min-width:0; max-width:100%; font:inherit; line-height:1.5; padding:5px 8px; color:var(--sf-ink); background:var(--sf-surface); border:1px solid var(--sf-border-strong); border-radius:var(--sf-r-ctrl); }
-.sf-kr-select:focus { outline:none; border-color:var(--sf-zone-accent); box-shadow:0 0 0 3px var(--sf-zone-soft); }
 .sf-kr-grow { flex:1 1 180px; min-width:0; }
 .sf-kr-inline-confirm { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:7px 9px; border-radius:7px; background:var(--sf-danger-soft); border:1px solid var(--sf-danger-border); font-size:12.5px; }
 .sf-kr-root { display:flex; flex-wrap:wrap; align-items:flex-start; justify-content:space-between; gap:6px; padding:8px 9px; border-radius:7px; border:1px solid var(--sf-hairline); background:var(--sf-surface-subtle); min-width:0; }
