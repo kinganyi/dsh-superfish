@@ -78,6 +78,8 @@ export interface DshSessionControllerFullLike {
 
 export interface DshWorkspaceRegistryFullLike {
   readonly archivedSessionIds?: readonly string[];
+  /** DSH 0.3.0-rc.2: durable archive + stop activity (`{ stopActivity: true }`). */
+  archiveSession?(sessionId: string, options?: { readonly stopActivity?: boolean }): Promise<void> | void;
   resolveByPath?(
     path: string,
   ): Promise<{ readonly id?: string } | null | undefined> | { readonly id?: string } | null | undefined;
@@ -620,6 +622,27 @@ export class SteeringDispatcher {
 
   private async runWithoutInitiator<T>(fn: () => Promise<T>): Promise<T> {
     return await runWithAgentsInitiator({ agents: this.getAgents() }, fn);
+  }
+
+  /**
+   * v3.1 P1-1: waits for the host-side archive triggered by `engine.retireRoleSessionIfUnbound`
+   * so compensation/rebind paths do not return while the host session is still live. Never throws.
+   */
+  private async settleHostRetirement(sessionUid: string): Promise<void> {
+    try {
+      await this.engine.waitForHostSessionRetirement(sessionUid);
+    } catch (err) {
+      this.warn(`waitForHostSessionRetirement(${sessionUid}) failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /** Awaits all in-flight host retirements kicked off by engine-internal rebinds/clears. Never throws. */
+  private async settleAllHostRetirements(): Promise<void> {
+    try {
+      await this.engine.flushHostRetirements();
+    } catch (err) {
+      this.warn(`flushHostRetirements failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   private createTimedController(timeoutMs: number): {
@@ -1877,10 +1900,12 @@ export class SteeringDispatcher {
       if (!bindRes.ok) {
         this.warn(`bindMembershipSession(${boundMembershipId}) failed: ${bindRes.code} ${bindRes.message}`);
         this.engine.retireRoleSessionIfUnbound(finalSessionUid, "bind_membership_failed");
+        await this.settleHostRetirement(finalSessionUid);
         return { ok: false, code: bindRes.code, message: bindRes.message };
       }
       if (oldSessionUid && oldSessionUid !== finalSessionUid) {
         this.engine.retireRoleSessionIfUnbound(oldSessionUid, "membership_rebound");
+        await this.settleHostRetirement(oldSessionUid);
       }
       if (this.outbox && bindRes.effects.length > 0) {
         await this.outbox.flush(bindRes.effects);
@@ -1899,6 +1924,7 @@ export class SteeringDispatcher {
       if (!assignRes.ok) {
         this.warn(`provisionProjectRole failed: ${assignRes.code} ${assignRes.message}`);
         this.engine.retireRoleSessionIfUnbound(finalSessionUid, "role_assign_failed");
+        await this.settleHostRetirement(finalSessionUid);
         return {
           ok: false,
           code: assignRes.code || "ROLE_ASSIGN_FAILED",
@@ -1976,6 +2002,9 @@ export class SteeringDispatcher {
       });
       if (!committed.ok) return { ok: false, code: committed.code, message: committed.message };
       if (this.outbox && committed.effects.length > 0) await this.outbox.flush(committed.effects);
+      // Engine-internal retirement of the replaced session (prevSessionUid) is async on the host:
+      // wait for the archive attempt before returning the bind result.
+      await this.settleAllHostRetirements();
       const renameRes = await this.syncSessionHostTitle(v.session.sessionId, v.sessionUid, v.sessionTitle);
       const fresh = this.engine.listProjectMemberships(v.projectId);
       const membership =
@@ -2029,9 +2058,11 @@ export class SteeringDispatcher {
     if (!committed.ok) {
       // Compensation: close + detach the freshly spawned session (no roster-less active session).
       this.engine.retireRoleSessionIfUnbound(spawned.sessionUid, "role_provision_failed");
+      await this.settleHostRetirement(spawned.sessionUid);
       return { ok: false, code: committed.code, message: committed.message };
     }
     if (this.outbox && committed.effects.length > 0) await this.outbox.flush(committed.effects);
+    await this.settleAllHostRetirements();
     const fresh = this.engine.listProjectMemberships(v.projectId);
     const membership =
       (fresh.ok ? fresh.data.find((m) => m.membershipId === committed.data.membershipId) : undefined) ?? committed.data;
@@ -2160,6 +2191,7 @@ export class SteeringDispatcher {
         this.engine.rollbackStreamProvision(params.projectKey, created.data.streamId);
         return { ok: false, code: bound.code, message: bound.message };
       }
+      await this.settleAllHostRetirements();
       const titleCheck = normalizeSessionTitle(params.leaderSessionTitle);
       const sessRes = this.engine.getSessionByUid(params.leaderSessionUid.trim());
       const sessView = sessRes.ok && sessRes.data ? sessRes.data : null;
@@ -2216,6 +2248,7 @@ export class SteeringDispatcher {
     if (!leaderBotId) {
       const cleared = this.engine.updateStreamLeader(params.projectKey, params.streamId, null, params.actorId, null, attrOpts);
       if (!cleared.ok) return { ok: false, code: cleared.code, message: cleared.message };
+      await this.settleAllHostRetirements();
       return { ok: true, stream: cleared.data, leader: null };
     }
     const draft = validateProjectRoleProvisionDraft({
@@ -2237,6 +2270,7 @@ export class SteeringDispatcher {
         draft.value.sessionTitle,
       );
       if (!bound.ok) return { ok: false, code: bound.code, message: bound.message };
+      await this.settleAllHostRetirements();
       const sessRes = this.engine.getSessionByUid(draft.value.sessionUid);
       const sessView = sessRes.ok && sessRes.data ? sessRes.data : null;
       const renameRes = sessView
