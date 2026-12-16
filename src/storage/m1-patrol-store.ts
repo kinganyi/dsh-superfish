@@ -92,7 +92,8 @@ function mapFollowupRow(r: Record<string, unknown>): PatrolFollowupView {
 }
 
 export class M1PatrolStore {
-  constructor(private readonly db: SqlDatabase) {}
+  private readonly db: SqlDatabase;
+  constructor(db: SqlDatabase) { this.db = db; }
 
   getPatrolFollowup(followupId: string): PatrolFollowupView | null {
     const row = this.db.prepare("SELECT * FROM sf_patrol_followups WHERE followup_id = ?").get(followupId);
