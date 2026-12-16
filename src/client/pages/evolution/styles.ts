@@ -130,9 +130,27 @@ export const EVOLUTION_STYLES = `
 .sf-evolution .ev-instruments > div {display:flex;flex-direction:column;gap:13px;min-width:0;padding:var(--ev-pad)}
 .sf-evolution .ev-instruments > div + div {border-left:var(--ev-rule)}
 .sf-evolution .ev-instruments > div > .ev-row {margin-top:auto;min-height:32px;justify-content:space-between}
-.sf-evolution .ev-launch {display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:8px}
+.sf-evolution .ev-launch {display:flex;flex-wrap:wrap;align-items:stretch;gap:8px}
+.sf-evolution .ev-launch > * {min-width:0}
+.sf-evolution .ev-launch > .sf-btn {flex:1 1 108px}
+.sf-evolution .ev-launch > .ev-split {display:flex;position:relative;flex:1.25 1 132px}
 .sf-evolution .ev-launch .sf-btn {height:36px;padding-inline:5px;justify-content:center;font-variant-numeric:tabular-nums}
 .sf-evolution .ev-launch .sf-btn svg {color:var(--ev-icon)}
+.sf-evolution .ev-split-main {flex:1 1 auto;border-top-right-radius:0;border-bottom-right-radius:0}
+.sf-evolution .ev-split-toggle {flex:none;width:30px;padding:0;margin-left:-1px;border-top-left-radius:0;border-bottom-left-radius:0}
+.sf-evolution .ev-split-toggle[aria-expanded=true] {color:var(--ev-icon);background:var(--sf-zone-soft);border-color:var(--sf-zone-line)}
+.sf-evolution .ev-caret {font:600 11px/1 var(--sf-font-sans);transform:translateY(-1px)}
+.sf-evolution .ev-menu {position:absolute;z-index:40;top:calc(100% + 5px);left:0;min-width:max(100%,190px);max-width:min(280px,80cqw);padding:5px;background:var(--sf-surface);color:var(--sf-ink);border:1px solid var(--sf-border);border-radius:9px;box-shadow:var(--sf-shadow-md);animation:sf-fade .13s ease-out}
+.sf-evolution .ev-menu-item {display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;padding:8px 10px;border:0;border-radius:6px;background:transparent;color:var(--sf-ink);font:550 13px/1.45 var(--sf-font-sans);text-align:left;cursor:pointer}
+.sf-evolution .ev-menu-item:hover:not(:disabled),.sf-evolution .ev-menu-item:focus-visible {background:var(--sf-zone-soft);color:var(--ev-icon);outline:none}
+.sf-evolution .ev-menu-item:disabled {cursor:default;opacity:.55}
+.sf-evolution .ev-menu-hint {font:400 11px/1.45 var(--sf-font-sans);color:var(--sf-ink-3)}
+.sf-evolution .ev-stop-mark {display:inline-block;width:9px;height:9px;border-radius:2px;background:currentColor;flex:none}
+.sf-evolution .ev-auto-status {font-size:12px;line-height:1.55;color:var(--sf-ink-3);padding:7px 9px;border-radius:7px;background:var(--sf-surface-well);overflow-wrap:anywhere}
+.sf-evolution .ev-auto-status[data-tone=accent] {color:var(--sf-zone-accent);background:var(--sf-zone-soft)}
+.sf-evolution .ev-auto-status[data-tone=ok] {color:var(--sf-ok)}
+.sf-evolution .ev-auto-status[data-tone=warn] {color:var(--sf-warn)}
+.sf-evolution .ev-auto-status[data-tone=danger] {color:var(--sf-danger);background:var(--sf-danger-soft)}
 .sf-evolution .ev-instruments label.ev-row {cursor:pointer;font-size:12px;gap:5px}
 .sf-evolution .ev-instruments input[type=checkbox] {margin:0;accent-color:var(--ev-icon)}
 .sf-evolution .ev-gauge {display:flex;align-items:center;gap:14px;flex-wrap:wrap}

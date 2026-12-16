@@ -1738,6 +1738,15 @@ export class M4DecisionEvolutionStore {
     };
   }
 
+  /** Exact count of unfinished batches across the whole table (not the 12-row display window). */
+  countActiveAnalysisBatches(): number {
+    return Number(
+      this.controlDb
+        .prepare("SELECT count(*) AS n FROM sf_analysis_batches WHERE status IN ('running', 'queued')")
+        .get()?.n ?? 0,
+    );
+  }
+
   /**
    * Anti-Recursion Gate (Gate 1/3): atomically UPSERTs `sf_sessions.is_analyst = 1`
    * even if `SessionRuntime`'s 150ms micro-batch has not yet flushed the session row!

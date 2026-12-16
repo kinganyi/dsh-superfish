@@ -3,9 +3,25 @@
  * (`src/host/routes/evolution-analysis-routes.ts`).
  */
 import { normalizeScopeIdZh } from "../../app/llm-runtime-helper.ts";
+import {
+  isAnalysisAutoRunGroupKind,
+  type AnalysisAutoRunner,
+} from "../../app/analysis-auto-runner.ts";
 import { parseAnalysisBatchItems, parseAnalysisGroupKind } from "../analysis-report.ts";
 import { parseEvolutionProposalKind } from "../../domain/decision-evolution.ts";
 import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
+
+/**
+ * `analysisAutoRunner` is injected by `host/index.ts` into the shared route-deps object.
+ * It stays optional here so existing callers/tests that build the older deps shape keep working.
+ */
+type EvolutionAnalysisDeps = RouteContext["deps"] & {
+  readonly analysisAutoRunner?: AnalysisAutoRunner;
+};
+
+function getAutoRunner(deps: RouteContext["deps"]): AnalysisAutoRunner | undefined {
+  return (deps as EvolutionAnalysisDeps).analysisAutoRunner;
+}
 
 export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Promise<boolean> {
   const { method, subpath, seg, isOwner, deps } = rctx;
@@ -231,6 +247,83 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
     return true;
   }
 
+  // Owner-only auto-run control: one process-wide loop ("single-flight") across the three
+  // main groups. `corpus_distill` remains manual-only; background state is process memory only.
+  if (method === "GET" && subpath === "/analysis/auto-run") {
+    if (!rctx.requireOwner()) return true;
+    const autoRunner = getAutoRunner(deps);
+    if (!autoRunner) {
+      rctx.sendJson(503, false, null, {
+        code: "AUTO_RUN_UNAVAILABLE",
+        message: "分析自动运行尚未初始化",
+      });
+      return true;
+    }
+    rctx.sendJson(200, true, { runs: autoRunner.getStates() }, null);
+    return true;
+  }
+
+  if (method === "POST" && subpath === "/analysis/auto-run") {
+    if (!rctx.requireOwner()) return true;
+    const parsedBody = await rctx.readJsonBodyOrReply();
+    if (!parsedBody) return true;
+    const b = parsedBody.body;
+    const action = b.action === "start" || b.action === "stop" ? b.action : null;
+    if (!action) {
+      rctx.sendJson(400, false, null, {
+        code: "INVALID_AUTO_RUN_ACTION",
+        message: "action 必须是 start 或 stop",
+      });
+      return true;
+    }
+    const rawGroupKind = typeof b.groupKind === "string" ? b.groupKind : "";
+    if (!isAnalysisAutoRunGroupKind(rawGroupKind)) {
+      rctx.sendJson(400, false, null, {
+        code: "AUTO_RUN_UNSUPPORTED",
+        message:
+          rawGroupKind === "corpus_distill"
+            ? "二阶深炼不支持自动运行，请从粗筛下拉菜单手动触发"
+            : `不支持自动运行的分组：${rawGroupKind || "(empty)"}`,
+      });
+      return true;
+    }
+    const autoRunner = getAutoRunner(deps);
+    if (!autoRunner) {
+      rctx.sendJson(503, false, null, {
+        code: "AUTO_RUN_UNAVAILABLE",
+        message: "分析自动运行尚未初始化",
+      });
+      return true;
+    }
+    if (action === "stop") {
+      const stopped = autoRunner.stop(rawGroupKind);
+      if (!stopped.ok) {
+        rctx.sendJson(400, false, null, { code: stopped.code, message: stopped.message });
+        return true;
+      }
+      rctx.sendJson(200, true, stopped.state, null);
+      return true;
+    }
+    const started = autoRunner.start(rawGroupKind, {
+      order: b.order === "oldest" ? "oldest" : "newest",
+      includeSubagents: b.includeSubagents === true,
+    });
+    if (!started.ok) {
+      const status =
+        started.code === "ANALYSIS_BUSY"
+          ? 409
+          : started.code === "AUTO_RUN_START_FAILED"
+            ? 500
+            : started.code === "AUTO_RUN_UNSUPPORTED"
+              ? 400
+              : 503;
+      rctx.sendJson(status, false, null, { code: started.code, message: started.message });
+      return true;
+    }
+    rctx.sendJson(200, true, started.state, null);
+    return true;
+  }
+
   if (method === "GET" && subpath === "/analysis/overview") {
     deps.analysisRunner?.reapStaleRunningBatches();
     await rctx.respondDomain(deps.engine.getAnalysisOverview());
@@ -239,9 +332,26 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
 
   if (method === "POST" && (subpath === "/analysis/batches/pull" || subpath === "/analysis/batches/run")) {
     if (!rctx.requireOwner()) return true;
+    if (getAutoRunner(deps)?.hasActiveRun()) {
+      rctx.sendJson(409, false, null, {
+        code: "ANALYSIS_BUSY",
+        message: "自动运行进行中，请先停止自动运行后再手动拉取批次",
+      });
+      return true;
+    }
     const parsedBody = await rctx.readJsonBodyOrReply();
     if (!parsedBody) return true;
     const b = parsedBody.body;
+    // Re-check after awaiting the request body: an auto-run may have started while this
+    // manual pull was still streaming. This check and pullNextAnalysisBatch below run in
+    // the same synchronous turn, so start() and manual pulls cannot both claim a batch.
+    if (getAutoRunner(deps)?.hasActiveRun()) {
+      rctx.sendJson(409, false, null, {
+        code: "ANALYSIS_BUSY",
+        message: "自动运行进行中，请先停止自动运行后再手动拉取批次",
+      });
+      return true;
+    }
     const gk = parseAnalysisGroupKind(b.groupKind);
     const order = b.order === "oldest" ? "oldest" : "newest";
     const includeSubagents = b.includeSubagents === true;

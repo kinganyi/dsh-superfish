@@ -39,6 +39,7 @@ const suites = [
   "verify-v28-session-hygiene",
   "verify-companion-store",
   "verify-companion-inquiry",
+  "verify-analysis-auto-run",
 ];
 const electronExe = resolveDshElectronNode();
 const runtimes = [{ label: "system node", cmd: process.execPath, env: process.env }];

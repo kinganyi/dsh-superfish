@@ -33,6 +33,95 @@ function isolatedReadTests(store, db) {
   assert.equal(changes(), before, "no write on owner reads");
 }
 
+/**
+ * Overview decision counts on a disposable DB: true pending backlog (all undecided proposals, not just the
+ * ready window), cumulative processed (adopted + rejected), and backward compatibility of the old fields.
+ * Fixture deliberately includes proposed rows in every ready_state and pending approvals in every ready_state,
+ * plus admitted/published/approved (adopted), rejected (negative), and withdrawn/expired (must be ignored).
+ */
+function overviewDecisionCountTests(base) {
+  const dataDir = join(base, "overview-counts");
+  const storage = SqliteStorage.open({ dataDir });
+  try {
+    const empty = storage.getOverviewCounts().counts;
+    assert.equal(empty.readyDecisions, 0, "empty DB readyDecisions");
+    assert.equal(empty.brewingDecisions, 0, "empty DB brewingDecisions");
+    assert.equal(empty.pendingDecisions, 0, "empty DB pendingDecisions");
+    assert.equal(empty.processedDecisions, 0, "empty DB processedDecisions");
+    assert.equal(empty.adoptedDecisions, 0, "empty DB adoptedDecisions");
+    assert.equal(empty.rejectedDecisions, 0, "empty DB rejectedDecisions");
+
+    const insertAdmission = storage.memoryDb.prepare(
+      `INSERT INTO mem_admissions
+         (proposal_id, scope_id, kind, title, body, content_hash, status, ready_state, proposed_by, proposed_at)
+       VALUES (?, 'scope-overview-counts', 'lesson', ?, ?, ?, ?, ?, 'verify-test', '2026-12-16T00:00:00.000Z')`,
+    );
+    let seq = 0;
+    const addAdmission = (status, readyState) => {
+      seq += 1;
+      const hex = seq.toString(16).padStart(64, "0");
+      insertAdmission.run(`adm_count_${seq}`, `待办口径测试 ${seq}`, `临时库测试正文 ${seq}`, hex, status, readyState);
+    };
+    for (let i = 0; i < 3; i += 1) addAdmission("proposed", "ready");
+    for (let i = 0; i < 4; i += 1) addAdmission("proposed", "brewing");
+    addAdmission("proposed", "decided");
+    addAdmission("proposed", "archived");
+    addAdmission("admitted", "decided");
+    for (let i = 0; i < 2; i += 1) addAdmission("published", "decided");
+    for (let i = 0; i < 2; i += 1) addAdmission("rejected", "decided");
+    addAdmission("withdrawn", "archived");
+
+    const insertApproval = storage.controlDb.prepare(
+      `INSERT INTO sf_approvals
+         (approval_id, subject_kind, subject_id, requested_by, requested_at, status, ready_state)
+       VALUES (?, 'ops', ?, 'verify-test', '2026-12-16T00:00:00.000Z', ?, ?)`,
+    );
+    let approvalSeq = 0;
+    const addApproval = (status, readyState) => {
+      approvalSeq += 1;
+      insertApproval.run(`apv_count_${approvalSeq}`, `subject_${approvalSeq}`, status, readyState);
+    };
+    for (let i = 0; i < 2; i += 1) addApproval("pending", "ready");
+    for (let i = 0; i < 2; i += 1) addApproval("pending", "brewing");
+    addApproval("pending", "decided");
+    addApproval("pending", "archived");
+    for (let i = 0; i < 4; i += 1) addApproval("approved", "decided");
+    for (let i = 0; i < 2; i += 1) addApproval("rejected", "decided");
+    addApproval("expired", "decided");
+    addApproval("withdrawn", "decided");
+
+    const check = (label, expected) => {
+      const counts = storage.getOverviewCounts().counts;
+      for (const key of ["readyDecisions", "brewingDecisions", "pendingDecisions", "processedDecisions", "adoptedDecisions", "rejectedDecisions"]) {
+        assert.equal(typeof counts[key], "number", `${label}: counts.${key} must be a number`);
+      }
+      assert.equal(counts.readyDecisions, expected.ready, `${label}: readyDecisions = ready approvals + ready admissions`);
+      assert.equal(counts.brewingDecisions, expected.brewing, `${label}: brewingDecisions keeps its legacy meaning`);
+      assert.equal(counts.pendingDecisions, expected.pending, `${label}: pendingDecisions = ALL proposed admissions + ALL pending approvals`);
+      assert.equal(counts.adoptedDecisions, expected.adopted, `${label}: adoptedDecisions = admitted/published + approved`);
+      assert.equal(counts.rejectedDecisions, expected.rejected, `${label}: rejectedDecisions = rejected + rejected`);
+      assert.equal(counts.processedDecisions, expected.adopted + expected.rejected, `${label}: processedDecisions = adopted + rejected`);
+      assert.equal(counts.processedDecisions, counts.adoptedDecisions + counts.rejectedDecisions, `${label}: processed invariant`);
+      return counts;
+    };
+
+    const seeded = check("seeded", { ready: 5, brewing: 6, pending: 15, adopted: 7, rejected: 4 });
+    assert.equal(seeded.pendingDecisions, 15, "proposed in decided/archived + pending approvals in decided/archived must count as pending");
+    assert.notEqual(seeded.pendingDecisions, seeded.readyDecisions, "pending must not collapse into the ready window");
+
+    // Simulate an owner decision + automatic refill from brewing: pending -1, processed +1, ready stays filled.
+    storage.memoryDb.prepare("UPDATE mem_admissions SET status = 'published' WHERE proposal_id = 'adm_count_1'").run();
+    storage.memoryDb.prepare("UPDATE mem_admissions SET ready_state = 'ready' WHERE proposal_id = 'adm_count_4'").run();
+    check("after adopt + refill", { ready: 5, brewing: 5, pending: 14, adopted: 8, rejected: 4 });
+
+    // A rejection is also "processed": pending -1, processed +1, rejected +1.
+    storage.controlDb.prepare("UPDATE sf_approvals SET status = 'rejected' WHERE approval_id = 'apv_count_1'").run();
+    check("after reject", { ready: 4, brewing: 5, pending: 13, adopted: 8, rejected: 5 });
+  } finally {
+    storage.close();
+  }
+}
+
 // Hold two independent SQLite writers at a barrier, then race a single request.
 // Production uses one handle under DirLock. This exercises the DB constraint too.
 function raceWriter(file, barrier, name) {
@@ -207,6 +296,7 @@ if (!isMainThread) {
         reopened.close();
       }
     }
+    overviewDecisionCountTests(base);
     console.log("PASS companion store: schema, race, atomic turns, private recall, revisions, deletion, backup and restart");
   } finally {
     storage?.close();

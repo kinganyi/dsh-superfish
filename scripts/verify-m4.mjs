@@ -115,6 +115,50 @@ async function main() {
     /<details className="ev-expand ev-admission"\s+open(?:\s|>)/.test(reviewDeskSource),
     "Evolution review desk 录入说明 must be expanded by default (details[open])",
   );
+  // 2026-12-16: 顶栏「进化」主徽标 = 累计已处理（已采纳 + 反例）；待办提醒 = 真实待办总数（全部未决提案），
+  // 不再用 ready 窗口的 99+ 截断；旧字段 readyDecisions / brewingDecisions 仍保留兼容。
+  const appSource = readFileSync(join(PLUGIN_DIR, "src/client/App.tsx"), "utf8");
+  const l1SlotsSource = readFileSync(join(PLUGIN_DIR, "src/client/l1-slots.tsx"), "utf8");
+  const frameSource = readFileSync(join(PLUGIN_DIR, "src/client/styles/frame.ts"), "utf8");
+  assert.ok(
+    appSource.includes("counts.processedDecisions") && appSource.includes("counts.pendingDecisions")
+      && appSource.includes("counts.readyDecisions") && appSource.includes("counts.brewingDecisions"),
+    "evolution topbar must read processed + true pending counts and keep ready/brewing fields for compatibility",
+  );
+  assert.ok(
+    appSource.includes("累计已处理") && appSource.includes("可立即拍板") && appSource.includes("排队/暂缓")
+      && appSource.includes("sf-route-todo-dot") && appSource.includes("sf-route-todo-label"),
+    "evolution topbar must keep full processed/pending breakdown + todo reminder",
+  );
+  assert.ok(
+    !appSource.includes("条待拍板") && !appSource.includes('"99+"'),
+    "old ready-only 99+ badge/tooltip must not return to the evolution topbar",
+  );
+  assert.ok(
+    l1SlotsSource.includes("counts.pendingDecisions") && l1SlotsSource.includes("条待办提案")
+      && l1SlotsSource.includes("可立即拍板"),
+    "sidebar badge and session panel must show true pending total with ready-to-decide breakdown",
+  );
+  assert.ok(
+    frameSource.includes(".sf-route-todo-dot") && frameSource.includes(".sf-route-todo-label"),
+    "topbar todo reminder styles must be present in frame.ts",
+  );
+  const clientBundleSource = readFileSync(join(PLUGIN_DIR, "lib", "client.js"), "utf8");
+  for (const marker of [
+    "processedDecisions",
+    "pendingDecisions",
+    "9999+",
+    "累计已处理",
+    "排队/暂缓",
+    "sf-route-todo-dot",
+    "条待办提案（其中可立即拍板",
+  ]) {
+    assert.ok(clientBundleSource.includes(marker), `built client bundle must contain evolution badge marker: ${marker}`);
+  }
+  assert.ok(
+    !clientBundleSource.includes("条待拍板") && !clientBundleSource.includes('"99+"') && !clientBundleSource.includes("'99+'"),
+    "built client bundle must not retain the old ready-only 99+ badge/tooltip",
+  );
 
   const tmp = mkdtempSync(join(tmpdir(), "sf-m4-"));
   try {

@@ -74,8 +74,21 @@ export interface OverviewSummary {
     readonly memories: number;
     readonly vaultDocs: number;
     readonly vaultBrokenLinks: number;
+    /** 可立即拍板：ready_state='ready' 且仍待决的 approvals + admissions。 */
     readonly readyDecisions: number;
+    /** 已进入预检/排队/暂缓（ready_state='brewing'）且仍待决的 approvals + admissions。 */
     readonly brewingDecisions: number;
+    /**
+     * 真实待办总数：全部尚未决策的提案，不按 ready_state 截断。
+     * = mem_admissions.status='proposed'（全部 ready_state）+ sf_approvals.status='pending'（全部 ready_state）。
+     */
+    readonly pendingDecisions: number;
+    /** 累计已处理 = 已采纳 + 反例：审批通过或拒绝都会 +1，不随补齐窗口变化。 */
+    readonly processedDecisions: number;
+    /** 已采纳：mem_admissions.status IN ('admitted','published') + sf_approvals.status='approved'。 */
+    readonly adoptedDecisions: number;
+    /** 反例：mem_admissions.status='rejected' + sf_approvals.status='rejected'。 */
+    readonly rejectedDecisions: number;
     readonly executors: number;
   };
 }

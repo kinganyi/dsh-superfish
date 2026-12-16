@@ -1,7 +1,7 @@
 import { useConversationScroll } from "../../hooks/useConversationScroll.ts";
 import { BusyLabel } from "../../components/BusyLabel.tsx";
 import { Feedback } from "../../components/Feedback.tsx";
-import { Fragment, useMemo, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   fetchSuperfish, jsonRequestInit, type BotBriefDto, type ProjectMembershipDto, type RoomDto,
   type RoomMessageAttachmentDto, type RoomMessageDto, type StreamDto,
@@ -10,7 +10,7 @@ import { Glyph } from "../../components/Icons.tsx";
 import { SfGlassModal } from "../../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
 import { formatIso } from "../../utils/format.ts";
-import { createEnterHandler } from "../../utils/keyboard.ts";
+import { createEnterHandler, isImeComposing } from "../../utils/keyboard.ts";
 import { ChatComposer, emptyDraft, type ChatDraft, type DraftPatch } from "./ChatComposer.tsx";
 import { ChatMessage, shortThreadTag } from "./ChatMessage.tsx";
 import { steeringStyles } from "./steeringStyles.ts";
@@ -37,6 +37,30 @@ function threadChoices(messages: readonly RoomMessageDto[]) {
   return options;
 }
 
+const FOCUSABLE_SELECTOR = [
+  "a[href]",
+  "button:not([disabled])",
+  'input:not([disabled]):not([type="hidden"])',
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  "summary",
+  '[tabindex]:not([tabindex="-1"])',
+].join(", ");
+
+function focusableWithin(root: HTMLElement): HTMLElement[] {
+  return Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) => {
+    if (el.tabIndex < 0) return false;
+    if (el.closest("[inert], [hidden], [aria-hidden='true']")) return false;
+    if (!el.getClientRects().length) return false;
+    return getComputedStyle(el).visibility !== "hidden";
+  });
+}
+
+function hasVisibleModal(): boolean {
+  return Array.from(document.querySelectorAll<HTMLElement>(".sf-modal-backdrop"))
+    .some((backdrop) => backdrop.getClientRects().length > 0);
+}
+
 export function SteeringConsole(props: {
   readonly projectKey: string;
   readonly projectId: string;
@@ -51,6 +75,8 @@ export function SteeringConsole(props: {
   readonly onMessagesChanged: () => Promise<void> | void;
   readonly onProjectChanged: () => Promise<void> | void;
   readonly openSession?: (sessionId: string) => void;
+  readonly focus: boolean;
+  readonly onToggleFocus: () => void;
   readonly onError: (err: { readonly code: string; readonly message: string }) => void;
   readonly onNotice: (msg: string) => void;
 }): ReactNode {
@@ -66,6 +92,11 @@ export function SteeringConsole(props: {
   const [submittingRoom, setSubmittingRoom] = useState(false);
   const [createError, setCreateError] = useState("");
   const [threadFilter, setThreadFilter] = useState<{ room: string; id: string } | null>(null);
+  const chatRef = useRef<HTMLElement>(null);
+  const focusToggleRef = useRef<HTMLButtonElement>(null);
+  const wasFocusedRef = useRef(props.focus);
+  const modalOpenRef = useRef(false);
+  modalOpenRef.current = creatingRoom || preview !== null;
   const roomId = props.selectedRoomId ?? "";
   const room = props.rooms.find(r => r.roomId === roomId);
   const main = Boolean(roomId && roomId === props.steeringRoomId);
@@ -85,6 +116,63 @@ export function SteeringConsole(props: {
         .sort((a, b) => (a.role === b.role ? (a.streamName ?? "").localeCompare(b.streamName ?? "", "zh-CN") : a.role === "pm" ? -1 : 1)),
     [props.memberships],
   );
+
+  // The focus layer is the same SteeringConsole, only re-composed by CSS. The
+  // room, drafts, composer instance and scroll hook above are never remounted.
+  useEffect(() => {
+    const wasFocused = wasFocusedRef.current;
+    wasFocusedRef.current = props.focus;
+    if (props.focus) {
+      const input = chatRef.current?.querySelector<HTMLTextAreaElement>(
+        ".sf-chat-compose textarea:not([disabled])",
+      );
+      (input ?? focusToggleRef.current)?.focus({ preventScroll: true });
+    } else if (wasFocused) {
+      focusToggleRef.current?.focus();
+    }
+  }, [props.focus]);
+
+  useEffect(() => {
+    if (!props.focus) return;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      // SfGlassModal (new room, image preview) and any other visible host
+      // dialog own Escape and Tab while open; never steal their keys.
+      if (isImeComposing(event) || event.defaultPrevented || modalOpenRef.current || hasVisibleModal()) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        props.onToggleFocus();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const chat = chatRef.current;
+      if (!chat) return;
+      // SfSelect closes its own listbox on Tab; don't race its focus handoff.
+      if (chat.querySelector(".sf-select-wrap .sf-select-menu")) return;
+      const items = focusableWithin(chat);
+      if (!items.length) {
+        event.preventDefault();
+        return;
+      }
+      const active = document.activeElement;
+      const first = items[0]!;
+      const last = items[items.length - 1]!;
+      if (!(active instanceof HTMLElement) || !chat.contains(active)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+        return;
+      }
+      if (event.shiftKey && active === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [props.focus, props.onToggleFocus]);
 
   const roomOptions = props.rooms.map(r => {
     const pending = drafts[r.roomId];
@@ -174,7 +262,14 @@ export function SteeringConsole(props: {
   return (
     <>
       <style>{steeringStyles}</style>
-      <section className="sf-glass sf-chat" aria-label="项目讨论">
+      <section
+        ref={chatRef}
+        className="sf-glass sf-chat"
+        data-focus={props.focus ? "true" : undefined}
+        role={props.focus ? "dialog" : undefined}
+        aria-modal={props.focus ? "true" : undefined}
+        aria-label={props.focus ? "项目推进小组专注模式" : "项目讨论"}
+      >
         <header className="sf-chat-head">
           <span className="sf-chat-emblem"><Glyph name="chat" size={20} /></span>
           <div className="sf-chat-title">
@@ -189,6 +284,17 @@ export function SteeringConsole(props: {
               {activeSteeringMembers.length} 位成员 · 可定向唤醒会话
             </small> : <small title={room?.topic}>{room?.topic || "项目专项讨论组"}</small>}
           </div>
+          <button
+            ref={focusToggleRef}
+            type="button"
+            className="sf-btn sf-btn-ghost sf-btn-sm sf-chat-focus-toggle"
+            aria-pressed={props.focus}
+            aria-label={props.focus ? "退出专注模式" : "开启专注模式"}
+            title={props.focus ? "退出专注模式（Esc）" : "在面板内展开专注模式"}
+            onClick={props.onToggleFocus}
+          >
+            <Glyph name={props.focus ? "compact" : "expand"} size={15} /><span>{props.focus ? "退出专注" : "专注"}</span>
+          </button>
           <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" aria-expanded={filterOpen}
             disabled={!roomId || (!messages.length && !filterOpen)} onClick={() => setThreadFilter(filterOpen ? null : { room: roomId, id: "" })}
             title="按讨论串筛选" aria-label="按讨论串筛选">
@@ -239,7 +345,7 @@ export function SteeringConsole(props: {
           </button>}
         </div>
         <ChatComposer key={roomId} main={main} members={activeSteeringMembers} draft={draft} update={update}
-          sending={sending} unavailable={!roomId} onSend={() => void send()} onPreview={setPreview} />
+          sending={sending} unavailable={!roomId} focus={props.focus} onSend={() => void send()} onPreview={setPreview} />
       </section>
 
       <SfGlassModal open={creatingRoom} title="新建讨论组" width={420}

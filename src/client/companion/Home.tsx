@@ -48,7 +48,7 @@ function Greeting({data,records,navigate}:{data:HomeSnapshot;records:(opts:Sheet
   } : project && (project.questions || project.blocked) ? {
     text:project.name + (project.questions ? " 有 "+project.questions+" 个问题等你决定":" 有 "+project.blocked+" 项任务受阻"),
     action:()=>navigate("projects",project.key),
-  } : data.ready ? {text:"有 "+data.ready+" 条进化提案等你拍板",action:()=>navigate("evolution")} : null;
+  } : data.ready ? {text:"有 "+data.ready+" 条进化提案可立即拍板",action:()=>navigate("evolution")} : null;
   return <header className="sf-hm-coast">
     <Sea/>
     <div className="sf-hm-greeting">

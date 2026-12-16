@@ -980,6 +980,7 @@ export interface StoragePort {
   }): boolean;
   getVaultCategoryVocabulary(limit?: number): readonly VaultCategoryVocabularyItem[];
   getAnalysisOverview(): AnalysisOverviewView;
+  countActiveAnalysisBatches(): number;
   pullNextAnalysisBatch(params: {
     readonly groupKind: AnalysisGroupKind;
     readonly batchSize?: number;

@@ -436,6 +436,11 @@ export class SqliteStorage implements StoragePort {
            (SELECT name   FROM sf_bots WHERE is_flagship = 1 AND status = 'active' LIMIT 1)  AS flagship_bot_name,
            (SELECT count(*) FROM sf_approvals WHERE ready_state = 'ready'   AND status = 'pending') AS ready_approvals,
            (SELECT count(*) FROM sf_approvals WHERE ready_state = 'brewing' AND status = 'pending') AS brewing_approvals,
+           -- 真实待办：全部 pending approvals（不限 ready_state）；与 memory 侧合并后为 pendingDecisions。
+           (SELECT count(*) FROM sf_approvals WHERE status = 'pending')  AS pending_approvals,
+           -- 累计已处理：审批通过 = 已采纳，拒绝 = 反例；expired/withdrawn 不计入。
+           (SELECT count(*) FROM sf_approvals WHERE status = 'approved') AS adopted_approvals,
+           (SELECT count(*) FROM sf_approvals WHERE status = 'rejected') AS rejected_approvals,
            (SELECT count(*) FROM sf_projects  WHERE status <> 'archived')   AS projects,
            (SELECT count(*) FROM sf_streams)                                AS streams,
            (SELECT count(*) FROM sf_docs      WHERE status = 'active')      AS docs,
@@ -460,6 +465,11 @@ export class SqliteStorage implements StoragePort {
         `SELECT
            (SELECT count(*) FROM mem_admissions WHERE ready_state = 'ready'   AND status = 'proposed') AS ready_admissions,
            (SELECT count(*) FROM mem_admissions WHERE ready_state = 'brewing' AND status = 'proposed') AS brewing_admissions,
+           -- 真实待办：所有 proposed（ready / brewing / decided / archived 全算），不被 ready 窗口截断。
+           (SELECT count(*) FROM mem_admissions WHERE status = 'proposed') AS pending_admissions,
+           -- 已采纳/反例；withdrawn 不计入。
+           (SELECT count(*) FROM mem_admissions WHERE status IN ('admitted', 'published')) AS adopted_admissions,
+           (SELECT count(*) FROM mem_admissions WHERE status = 'rejected') AS rejected_admissions,
            (SELECT count(*) FROM mem_entries WHERE status = 'active') AS memories,
            (SELECT count(*) FROM vault_doc)                           AS vault_docs,
            (SELECT count(*) FROM vault_link WHERE resolution IN ('missing', 'ambiguous')) AS vault_broken_links`,
@@ -467,6 +477,8 @@ export class SqliteStorage implements StoragePort {
       .get();
 
     const flagshipBotId = controlRow?.flagship_bot_id;
+    const adoptedDecisions = Number(controlRow?.adopted_approvals ?? 0) + Number(memoryRow?.adopted_admissions ?? 0);
+    const rejectedDecisions = Number(controlRow?.rejected_approvals ?? 0) + Number(memoryRow?.rejected_admissions ?? 0);
     return {
       schemaEdition: String(controlRow?.schema_edition ?? "v2.1-unified"),
       dataDir: this.dataDir,
@@ -491,6 +503,10 @@ export class SqliteStorage implements StoragePort {
         vaultBrokenLinks: Number(memoryRow?.vault_broken_links ?? 0),
         readyDecisions: Number(controlRow?.ready_approvals ?? 0) + Number(memoryRow?.ready_admissions ?? 0),
         brewingDecisions: Number(controlRow?.brewing_approvals ?? 0) + Number(memoryRow?.brewing_admissions ?? 0),
+        pendingDecisions: Number(controlRow?.pending_approvals ?? 0) + Number(memoryRow?.pending_admissions ?? 0),
+        processedDecisions: adoptedDecisions + rejectedDecisions,
+        adoptedDecisions,
+        rejectedDecisions,
         executors: Number(controlRow?.executors ?? 0),
       },
     };
@@ -912,6 +928,7 @@ export class SqliteStorage implements StoragePort {
   decideHighRiskApproval(params: Parameters<M4DecisionEvolutionStore["decideHighRiskApproval"]>[0]) { return this.m4.decideHighRiskApproval(params); }
   getVaultCategoryVocabulary(limit?: number) { return this.m4.getVaultCategoryVocabulary(limit); }
   getAnalysisOverview() { return this.m4.getAnalysisOverview(); }
+  countActiveAnalysisBatches() { return this.m4.countActiveAnalysisBatches(); }
   pullNextAnalysisBatch(params: Parameters<M4DecisionEvolutionStore["pullNextAnalysisBatch"]>[0]) { return this.m4.pullNextAnalysisBatch(params); }
   getAnalysisBatchOwner(batchId: string): {
     readonly batchId: string;

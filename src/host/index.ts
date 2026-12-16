@@ -16,6 +16,7 @@ import { HomeService } from "../app/home-service.ts";
 import { CompanionStore } from "../storage/companion-store.ts";
 import { AiTaskWorker } from "../app/ai-task-worker.ts";
 import { AnalysisRunner } from "../app/analysis-runner.ts";
+import { AnalysisAutoRunner } from "../app/analysis-auto-runner.ts";
 import {
   createDefaultHostAdapters,
   extractDshLiveEvent,
@@ -240,6 +241,7 @@ export {
 export { AiTaskWorker } from "../app/ai-task-worker.ts";
 export { parseAdmissionJudgeVerdict } from "../app/ai-task-worker.ts";
 export { AnalysisRunner } from "../app/analysis-runner.ts";
+export { AnalysisAutoRunner } from "../app/analysis-auto-runner.ts";
 export { installL1ActionCards, SUPERFISH_DECISION_ACTION } from "./l1-action-cards.ts";
 export { installQuestionWaterfall, QuestionRouterController } from "./question-waterfall.ts";
 export { installSteeringTools, buildSteeringToolDefinitions, resolveTrustedToolActor } from "./steering-tools.ts";
@@ -325,6 +327,7 @@ export interface SuperfishRuntimeHandle {
   readonly steeringDispatcher: SteeringDispatcher;
   readonly aiWorker: AiTaskWorker;
   readonly analysisRunner: AnalysisRunner;
+  readonly analysisAutoRunner: AnalysisAutoRunner;
   readonly executorRunner: ExternalExecutorRunner;
   readonly channelNotifier: ChannelNotifier;
   readonly questionRouter: QuestionRouterController;
@@ -925,6 +928,11 @@ function bootRuntime(
   // Reap any orphaned `running` batches left behind by a prior host exit
   analysisRunner.reapStaleRunningBatches();
 
+  const analysisAutoRunner = new AnalysisAutoRunner({
+    engine: panelEngine,
+    analysisRunner,
+  });
+
   const channelNotifier = new ChannelNotifier({ engine: panelEngine });
   let liveSessionController: DshSessionControllerFullLike | null = safeService<DshSessionControllerFullLike>(
     ctx,
@@ -1153,6 +1161,7 @@ function bootRuntime(
     outbox,
     corpusIngestClient,
     onAnalystSessionMarked,
+    isAnalysisAutoRunActive: () => analysisAutoRunner.hasActiveRun(),
     canReadOwnerPrivateCorpus: (actorId: string) => {
       const check = panelEngine.evaluatePolicy({
         actorKind: "bot",
@@ -1218,6 +1227,7 @@ function bootRuntime(
     outbox,
     triggerWorkerTick: () => aiWorker.tick(),
     analysisRunner,
+    analysisAutoRunner,
     llm: dynamicLlm,
     agentDefaultModel: dynamicDefaultModel,
     syncHostSessions,
@@ -1416,6 +1426,7 @@ function bootRuntime(
     const backfillDone = backfillScheduler.dispose().catch(() => {});
     // Tiering must settle BEFORE the ingest client is disposed (it drives the single writer).
     const tieringDone = tieringScheduler.dispose().catch(() => {});
+    try { analysisAutoRunner.dispose(); } catch { /* ignore */ }
     try { analysisRunner.dispose(); } catch { /* ignore */ }
     try { sessionRuntime.flushNow(); } catch { /* ignore */ }
     try { disposeSessionRuntime(); } catch { /* ignore */ }
@@ -1467,6 +1478,7 @@ function bootRuntime(
     steeringDispatcher,
     aiWorker,
     analysisRunner,
+    analysisAutoRunner,
     executorRunner,
     channelNotifier,
     questionRouter,

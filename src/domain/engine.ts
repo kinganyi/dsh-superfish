@@ -6314,6 +6314,15 @@ export class SuperfishEngine {
     }
   }
 
+  /** All unfinished batches (running/queued) — exact table count, not the display window. */
+  getActiveAnalysisBatchCount(): DomainResult<number> {
+    try {
+      return okResult(this.storage.countActiveAnalysisBatches());
+    } catch (err) {
+      return errResult("ANALYSIS_ACTIVE_COUNT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   pullNextAnalysisBatch(params: {
     readonly groupKind: AnalysisGroupKind;
     readonly batchSize?: number;

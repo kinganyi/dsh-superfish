@@ -77,6 +77,8 @@ export interface SteeringToolsDeps extends SteeringCoreToolsDeps {
     readonly sessionId: string;
     readonly sessionUid: string | null;
   }) => void;
+  /** Shared admission guard: during an owner auto-run no external tool may pull a batch. */
+  readonly isAnalysisAutoRunActive?: () => boolean;
   readonly canReadOwnerPrivateCorpus?: (actorId: string) => boolean;
 }
 
@@ -669,6 +671,7 @@ export function buildBaseToolDefinitions(
     ...buildAnalysisToolDefinitions({
       engine: deps.engine,
       onAnalystSessionMarked: deps.onAnalystSessionMarked,
+      isAnalysisAutoRunActive: deps.isAnalysisAutoRunActive,
     }),
     ...buildGovernanceToolDefinitions({
       engine: deps.engine,

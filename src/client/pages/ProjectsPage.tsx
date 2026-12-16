@@ -82,6 +82,8 @@ export function ProjectsPage(props: {
   const [patrol, setPatrol] = useState<ProjectPatrolReportDto | null>(null);
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
   const [messages, setMessages] = useState<readonly RoomMessageDto[]>([]);
+  const [chatFocus, setChatFocus] = useState<boolean>(false);
+  const projBodyRef = useRef<HTMLDivElement>(null);
 
   const [loading, setLoading] = useState<boolean>(true);
   const { notice, setNotice, error, setError } = useFeedback();
@@ -109,6 +111,10 @@ export function ProjectsPage(props: {
   const openDrawer = useCallback((tab: ManageDrawerTab): void => {
     setDrawerTab(tab);
     setDrawerOpen(true);
+  }, []);
+
+  const toggleChatFocus = useCallback((): void => {
+    setChatFocus((on) => !on);
   }, []);
 
   /**
@@ -237,8 +243,49 @@ export function ProjectsPage(props: {
     void loadList();
   }, [loadList]);
 
+  // Leaving the kept-alive projects tab must also release the focus layer.
+  useEffect(() => {
+    if (props.isActive === false) setChatFocus(false);
+  }, [props.isActive]);
+
+  // Focus mode is a real modal layer for assistive tech and wheel/touch too, not only a
+  // visual scrim: mark every sibling along the ancestor chain inert and block outside scroll.
+  useEffect(() => {
+    if (!chatFocus) return;
+    const body = projBodyRef.current;
+    if (!body) return;
+    const touched: HTMLElement[] = [];
+    let node: HTMLElement | null = body;
+    while (node && node !== document.body) {
+      const parent: HTMLElement | null = node.parentElement;
+      if (!parent) break;
+      for (const child of Array.from(parent.children)) {
+        if (child === node || !(child instanceof HTMLElement)) continue;
+        if (child.classList.contains("sf-focus-scrim") || child.classList.contains("sf-feedback-stack")) continue;
+        if (!child.hasAttribute("inert")) {
+          touched.push(child);
+          child.setAttribute("inert", "");
+        }
+      }
+      node = parent;
+    }
+    const blockOutsideScroll = (event: Event): void => {
+      const target = event.target;
+      if (target instanceof Node && body.contains(target)) return;
+      event.preventDefault();
+    };
+    window.addEventListener("wheel", blockOutsideScroll, { passive: false });
+    window.addEventListener("touchmove", blockOutsideScroll, { passive: false });
+    return () => {
+      for (const el of touched) el.removeAttribute("inert");
+      window.removeEventListener("wheel", blockOutsideScroll);
+      window.removeEventListener("touchmove", blockOutsideScroll);
+    };
+  }, [chatFocus]);
+
   useEffect(() => {
     selectedProjectRef.current = selectedKey;
+    setChatFocus(false);
     setView("streams");
     setAttentionOpen(true);
     setDetail(null);
@@ -368,8 +415,8 @@ export function ProjectsPage(props: {
         <div className="sf-logempty" role="status">正在同步项目与会话…</div> :
         <div className="sf-glass sf-logempty"><Glyph name="projects" size={32}/><strong>还没有项目</strong>新建项目后，可归入已有会话，为 BOT 分配工作线并跟进任务。<button className="sf-btn sf-btn-primary" onClick={()=>openDrawer("create")}>新建项目</button></div>)}
       {projectReady && (
-        <div className="sf-proj-body">
-          <div className="sf-proj-left">
+        <div ref={projBodyRef} className="sf-proj-body" data-chat-focus={chatFocus ? "true" : undefined}>
+          <div className="sf-proj-left" aria-hidden={chatFocus ? true : undefined}>
             <section className="sf-glass sf-goal">
               <div className="sf-gauge" aria-label={overallProgress?.label}>
                 <svg viewBox="0 0 100 100" fill="none" aria-hidden="true">
@@ -640,11 +687,23 @@ export function ProjectsPage(props: {
               }}
               onProjectChanged={refreshAll}
               openSession={props.openSession}
+              focus={chatFocus}
+              onToggleFocus={toggleChatFocus}
               onError={setError}
               onNotice={setNotice}
             />
           </div>
         </div>
+      )}
+      {projectReady && chatFocus && (
+        <button
+          type="button"
+          className="sf-focus-scrim"
+          aria-label="退出专注模式"
+          title="退出专注模式"
+          tabIndex={-1}
+          onClick={() => setChatFocus(false)}
+        />
       )}
 
       {/* Unified Right-Docked Liquid Glass Management Drawer */}

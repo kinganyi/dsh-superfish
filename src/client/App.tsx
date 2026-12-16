@@ -308,6 +308,15 @@ export function SuperfishMainPanel(props: {
   const activeDef = CONSOLE_TABS.find((t) => t.id === activeTab) ?? CONSOLE_TABS[0];
   const zone: ZoneId = activeDef.zone;
   const readyCount = overview?.counts.readyDecisions ?? 0;
+  // 顶栏「进化」：主数字看累计已处理（审批通过/拒绝均 +1），待办提醒看全部未决提案；
+  // 旧字段 readyDecisions / brewingDecisions 仅作兼容降级，不改变其它页面语义。
+  const pendingCount = overview?.counts.pendingDecisions ?? readyCount;
+  const processedCount = overview?.counts.processedDecisions ?? 0;
+  const adoptedCount = overview?.counts.adoptedDecisions ?? 0;
+  const rejectedCount = overview?.counts.rejectedDecisions ?? 0;
+  const brewingCount = overview?.counts.brewingDecisions ?? Math.max(0, pendingCount - readyCount);
+  const otherPendingCount = Math.max(0, pendingCount - readyCount - brewingCount);
+  const decisionSummary = `累计已处理 ${processedCount}（已采纳 ${adoptedCount} · 反例 ${rejectedCount}）· 待办 ${pendingCount}（可立即拍板 ${readyCount} · 排队/暂缓 ${brewingCount}${otherPendingCount > 0 ? ` · 其他未归类 ${otherPendingCount}` : ""}）`;
   const hasOpenOverlay = searchOpen || provenanceTarget !== null;
 
   // The ambient whale is one engine driving two surfaces: the deep backdrop behind the glass,
@@ -364,13 +373,28 @@ export function SuperfishMainPanel(props: {
             e.preventDefault();
             routes[index]?.focus();
           }}>
-            {CONSOLE_TABS.map(({ id, label }) => (
-              <button key={id} type="button" className="sf-route" aria-current={activeTab === id ? "page" : undefined}
-                onClick={() => activateTab(id)}>
-                <Glyph name={id} size={17} />{label}
-                {id === "evolution" && readyCount > 0 && <b title={readyCount + " 条待拍板"}>{readyCount > 99 ? "99+" : readyCount}</b>}
-              </button>
-            ))}
+            {CONSOLE_TABS.map(({ id, label }) => {
+              const isEvolution = id === "evolution";
+              return (
+                <button key={id} type="button" className="sf-route" aria-current={activeTab === id ? "page" : undefined}
+                  title={isEvolution ? decisionSummary : undefined}
+                  aria-label={isEvolution ? `进化 · ${decisionSummary}` : undefined}
+                  onClick={() => activateTab(id)}>
+                  <Glyph name={id} size={17} />{label}
+                  {isEvolution && processedCount > 0 && (
+                    <b title={`累计已处理 ${processedCount}（已采纳 ${adoptedCount} · 反例 ${rejectedCount}）`}>
+                      {processedCount > 9999 ? "9999+" : processedCount}
+                    </b>
+                  )}
+                  {isEvolution && pendingCount > 0 && (
+                    <>
+                      <span className="sf-route-todo-dot" aria-hidden="true" />
+                      <span className="sf-route-todo-label" aria-hidden="true">待办 {pendingCount}</span>
+                    </>
+                  )}
+                </button>
+              );
+            })}
           </nav>
           <button className="sf-finder" type="button" onClick={openSearchPalette} aria-label="联合检索" aria-keyshortcuts="Control+k Meta+k">
             <Glyph name="search" /><span>联合检索</span><kbd>Ctrl K</kbd>

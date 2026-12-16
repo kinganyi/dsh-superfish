@@ -11,6 +11,9 @@ import {
   jsonRequestInit,
   superfishApi,
   type AiTaskDto,
+  type AnalysisAutoRunGroupKindDto,
+  type AnalysisAutoRunListDto,
+  type AnalysisAutoRunStateDto,
   type AnalysisGroupKindDto,
   type AnalysisOverviewDto,
   type CorpusStorageOverviewDto,
@@ -79,6 +82,13 @@ export function EvolutionPage(props: {
   const [rejectReason, setRejectReason] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [ticking, setTicking] = useState(false);
+  const [autoRuns, setAutoRuns] = useState<readonly AnalysisAutoRunStateDto[]>([]);
+  const [autoPending, setAutoPending] = useState<AnalysisAutoRunGroupKindDto | null>(null);
+  const autoSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  const hasActiveAutoRun = autoRuns.some(
+    (run) => run.status === "running" || run.status === "stopping",
+  );
 
   // ── Corpus pipeline inputs ────────────────────────────────────────────────
   const [corpusOrder, setCorpusOrder] = useState<"newest" | "oldest">("newest");
@@ -90,6 +100,14 @@ export function EvolutionPage(props: {
   const [newScope, setNewScope] = useState("");
   const [newTitle, setNewTitle] = useState("");
   const [newBody, setNewBody] = useState("");
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      autoSeqRef.current += 1;
+    };
+  }, []);
 
   // ── Critical path: ONE request on first paint (`/evolution/inbox`) ──────────
   // Everything else (background tasks, corpus counters, global counts) is moved
@@ -111,7 +129,7 @@ export function EvolutionPage(props: {
     [analysis],
   );
   /** Engine view or a live batch = the only reason to read tasks / corpus / system counters. */
-  const analysisEnabled = view === "engine" || hasRunningBatch;
+  const analysisEnabled = view === "engine" || hasRunningBatch || hasActiveAutoRun;
 
   const tasksQuery = useSwrSuperfish<readonly AiTaskDto[]>("/evolution/tasks", {
     enabled: isActive && analysisEnabled,
@@ -143,6 +161,28 @@ export function EvolutionPage(props: {
     if (analysisEnabled) jobs.push(refreshTasks(), refreshCorpus(), refreshOverview());
     await Promise.all(jobs);
   }, [analysisEnabled, refreshCorpus, refreshInbox, refreshOverview, refreshTasks]);
+
+  const refreshAutoRuns = useCallback(async (): Promise<void> => {
+    const seq = autoSeqRef.current + 1;
+    autoSeqRef.current = seq;
+    try {
+      const res = await fetchSuperfish<AnalysisAutoRunListDto>("/analysis/auto-run");
+      if (!mountedRef.current || seq !== autoSeqRef.current) return;
+      if (res.ok) setAutoRuns(res.data.runs);
+    } catch {
+      // Status is an in-memory convenience read; a transient poll failure keeps the last state.
+    }
+  }, []);
+
+  const applyAutoRunState = useCallback((state: AnalysisAutoRunStateDto): void => {
+    // Invalidate any status GET already in flight so it cannot overwrite the fresh POST answer.
+    autoSeqRef.current += 1;
+    setAutoRuns((prev) => (
+      prev.some((run) => run.groupKind === state.groupKind)
+        ? prev.map((run) => (run.groupKind === state.groupKind ? state : run))
+        : [...prev, state]
+    ));
+  }, []);
 
   // ── Derived read models ───────────────────────────────────────────────────
   const highRisk = useMemo(() => inbox?.highRiskApprovals ?? [], [inbox]);
@@ -203,8 +243,17 @@ export function EvolutionPage(props: {
       }
       if (isBackfillRunning) void refreshCorpus();
     },
-    { enabled: isActive && (hasRunningBatch || isBackfillRunning), intervalMs: 1500 },
+    { enabled: isActive && (hasRunningBatch || hasActiveAutoRun || isBackfillRunning), intervalMs: 1500 },
   );
+  // Auto-run state is process-memory only. Poll while the engine tab is shown or a run is
+  // in flight anywhere on the page; refresh immediately when returning to the engine tab.
+  usePolling(refreshAutoRuns, {
+    enabled: isActive && autoPending === null && (view === "engine" || hasActiveAutoRun),
+    intervalMs: 1500,
+  });
+  useEffect(() => {
+    if (isActive && autoPending === null && view === "engine") void refreshAutoRuns();
+  }, [autoPending, isActive, refreshAutoRuns, view]);
   usePolling(refreshInbox, { enabled: isActive && pendingDelegations > 0, intervalMs: 2000 });
   const lastPendingCount = useRef(pendingDelegations);
   useEffect(() => {
@@ -672,6 +721,86 @@ export function EvolutionPage(props: {
     }
   };
 
+  const startAutoRun = async (kind: AnalysisAutoRunGroupKindDto): Promise<void> => {
+    if (busyId !== null || autoPending !== null) return;
+    setAutoPending(kind);
+    setError(null);
+    setNotice(null);
+    setResultId(null);
+    try {
+      const res = await superfishApi.startAnalysisAutoRun({
+        groupKind: kind,
+        ...(kind === "corpus_triage" ? { order: corpusOrder, includeSubagents } : {}),
+      });
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setError({ code: res.code, message: res.message });
+        return;
+      }
+      applyAutoRunState(res.data);
+      const groupLabel = ANALYSIS_GROUP_ZH[kind] ?? kind;
+      if (res.data.status === "running" || res.data.status === "stopping") {
+        setNotice(`已启动「${groupLabel}」自动运行：将逐批处理直到没有待分析样本，可随时点「停止自动运行」。`);
+      } else if (res.data.status === "done") {
+        setNotice(`「${groupLabel}」自动运行已完成：当前没有待处理样本。`);
+      } else if (res.data.status === "failed") {
+        setError({
+          code: "auto_run_failed",
+          message: res.data.lastError ?? `「${groupLabel}」自动运行失败`,
+        });
+      } else {
+        setNotice(`「${groupLabel}」自动运行未在运行中（当前状态：${res.data.status}）。`);
+      }
+      await reloadAfterMutation();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setError({
+        code: "auto_run_failed",
+        message: err instanceof Error ? err.message : "自动运行启动请求未能送达宿主",
+      });
+    } finally {
+      if (mountedRef.current) setAutoPending(null);
+    }
+  };
+
+  const stopAutoRun = async (kind: AnalysisAutoRunGroupKindDto): Promise<void> => {
+    if (autoPending !== null) return;
+    setAutoPending(kind);
+    setError(null);
+    setNotice(null);
+    setResultId(null);
+    try {
+      const res = await superfishApi.stopAnalysisAutoRun({ groupKind: kind });
+      if (!mountedRef.current) return;
+      if (!res.ok) {
+        setError({ code: res.code, message: res.message });
+        return;
+      }
+      applyAutoRunState(res.data);
+      const groupLabel = ANALYSIS_GROUP_ZH[kind] ?? kind;
+      if (res.data.status === "stopping") {
+        setNotice(`已请求停止「${groupLabel}」自动运行：正在中止当前批次，不会再拉取下一批。`);
+      } else if (res.data.status === "stopped") {
+        setNotice(`已停止「${groupLabel}」自动运行（已处理 ${res.data.itemsProcessed} 条）。`);
+      } else if (res.data.status === "failed") {
+        setNotice(`「${groupLabel}」自动运行已结束，但已有批次失败。`);
+      } else if (res.data.status === "done") {
+        setNotice(`「${groupLabel}」自动运行已完成。`);
+      } else {
+        setNotice(`「${groupLabel}」当前没有正在运行的自动任务。`);
+      }
+      await reloadAfterMutation();
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setError({
+        code: "auto_run_stop_failed",
+        message: err instanceof Error ? err.message : "停止自动运行请求未能送达宿主",
+      });
+    } finally {
+      if (mountedRef.current) setAutoPending(null);
+    }
+  };
+
   // ── Keyboard shortcuts (triple-muted: overlay/composer, IME, SfSelect) ────
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -873,10 +1002,12 @@ export function EvolutionPage(props: {
         {view === "engine" && (
           <AnalysisLab analysis={analysisSnapshot} tasks={tasksQuery.data} memoryCount={systemOverview?.counts.memories}
             busyId={busyId} ticking={ticking} onTick={() => void runWorkerTick()}
-            isPolling={hasRunningBatch || isBackfillRunning}
+            isPolling={hasRunningBatch || hasActiveAutoRun || isBackfillRunning}
             onAbort={id => void abortBatch(id)} onPull={(kind, size) => void pullBatch(kind, size)}
             corpusOrder={corpusOrder} onCorpusOrder={setCorpusOrder}
             includeSubagents={includeSubagents} onIncludeSubagents={setIncludeSubagents}
+            autoRuns={autoRuns} startingAuto={autoPending}
+            onAutoStart={kind => void startAutoRun(kind)} onAutoStop={kind => void stopAutoRun(kind)}
             taskError={tasksQuery.error && <ErrorBanner {...tasksQuery.error} onRetry={() => void refreshTasks()} />}
             backfill={
               <>

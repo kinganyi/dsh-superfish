@@ -1164,6 +1164,47 @@ export interface PullAnalysisBatchResponseDto {
   readonly running?: boolean;
 }
 
+export type AnalysisAutoRunGroupKindDto =
+  | "vault_analysis"
+  | "corpus_triage"
+  | "memory_consolidate";
+
+export type AnalysisAutoRunStatusDto =
+  | "idle"
+  | "running"
+  | "stopping"
+  | "done"
+  | "failed"
+  | "stopped";
+
+export interface AnalysisAutoRunStateDto {
+  readonly groupKind: AnalysisAutoRunGroupKindDto;
+  readonly status: AnalysisAutoRunStatusDto;
+  readonly currentBatchId: string | null;
+  readonly batchesStarted: number;
+  readonly itemsProcessed: number;
+  readonly lastError: string | null;
+  readonly startedAt: string | null;
+  readonly updatedAt: string;
+  readonly endedAt: string | null;
+  readonly order: "newest" | "oldest";
+  readonly includeSubagents: boolean;
+}
+
+export interface AnalysisAutoRunListDto {
+  readonly runs: readonly AnalysisAutoRunStateDto[];
+}
+
+export interface AnalysisAutoRunStartRequestDto {
+  readonly groupKind: AnalysisAutoRunGroupKindDto;
+  readonly order?: "newest" | "oldest";
+  readonly includeSubagents?: boolean;
+}
+
+export interface AnalysisAutoRunStopRequestDto {
+  readonly groupKind: AnalysisAutoRunGroupKindDto;
+}
+
 export interface SettingsOverviewDto {
   readonly prefs: {
     readonly quietMode: boolean;
@@ -1505,6 +1546,14 @@ export interface SuperfishApiClient {
   pullAnalysisBatch(
     body: PullAnalysisBatchRequestDto,
   ): Promise<FetchResult<PullAnalysisBatchResponseDto>>;
+  /** Owner-only: read the in-memory auto-run state for all supported groups. */
+  getAnalysisAutoRuns(): Promise<FetchResult<AnalysisAutoRunListDto>>;
+  startAnalysisAutoRun(
+    body: AnalysisAutoRunStartRequestDto,
+  ): Promise<FetchResult<AnalysisAutoRunStateDto>>;
+  stopAnalysisAutoRun(
+    body: AnalysisAutoRunStopRequestDto,
+  ): Promise<FetchResult<AnalysisAutoRunStateDto>>;
   runBackup(options?: {
     readonly includeCorpus?: boolean;
     readonly actor?: string;
@@ -1700,6 +1749,21 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
       return fetcher<PullAnalysisBatchResponseDto>(
         "/analysis/batches/pull",
         jsonRequestInit(body),
+      );
+    },
+    getAnalysisAutoRuns() {
+      return fetcher<AnalysisAutoRunListDto>("/analysis/auto-run");
+    },
+    startAnalysisAutoRun(body) {
+      return fetcher<AnalysisAutoRunStateDto>(
+        "/analysis/auto-run",
+        jsonRequestInit({ ...body, action: "start" }),
+      );
+    },
+    stopAnalysisAutoRun(body) {
+      return fetcher<AnalysisAutoRunStateDto>(
+        "/analysis/auto-run",
+        jsonRequestInit({ ...body, action: "stop" }),
       );
     },
     runBackup(options) {

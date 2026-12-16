@@ -19,6 +19,8 @@ import {
 
 export interface AnalysisToolsDeps {
   readonly engine: EngineForTools;
+  /** True while a process-wide analysis auto-run loop is active (owner-started). */
+  readonly isAnalysisAutoRunActive?: () => boolean;
   readonly onAnalystSessionMarked?: (info: {
     readonly host: string;
     readonly sessionId: string;
@@ -96,6 +98,14 @@ export function buildAnalysisToolDefinitions(
 
         const order = args.order === "oldest" ? "oldest" : "newest";
         const includeSubagents = args.includeSubagents === true;
+        if (deps.isAnalysisAutoRunActive?.()) {
+          return toLosslessJsonObject({
+            error: "ANALYSIS_BUSY",
+            message: "自动运行进行中，请等待完成或先停止自动运行后再拉取分析批次",
+            recordedBy: "tool:superfish_pull_analysis_batch",
+            delegationRef: actor.delegationRef,
+          });
+        }
         const res = deps.engine.pullNextAnalysisBatch({
           groupKind: gk,
           batchSize: typeof args.batchSize === "number" ? args.batchSize : undefined,

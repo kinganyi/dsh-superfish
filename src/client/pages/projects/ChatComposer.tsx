@@ -45,12 +45,13 @@ export const emptyDraft: ChatDraft = {
 
 export type DraftPatch = Partial<ChatDraft> | ((current: ChatDraft) => Partial<ChatDraft>);
 
-function fitInput(el: HTMLTextAreaElement) {
+function fitInput(el: HTMLTextAreaElement, focus: boolean) {
+  const limit = focus ? 240 : 110;
   const top = el.scrollTop;
   el.style.height = "auto";
   const height = el.scrollHeight;
-  el.style.height = Math.min(110, height) + "px";
-  el.style.overflowY = height > 110 ? "auto" : "hidden";
+  el.style.height = Math.min(limit, height) + "px";
+  el.style.overflowY = height > limit ? "auto" : "hidden";
   el.scrollTop = top;
 }
 
@@ -63,8 +64,10 @@ export function ChatComposer(props: {
   readonly members: readonly ProjectMembershipDto[];
   readonly onSend: () => void;
   readonly onPreview: (attachment: RoomMessageAttachmentDto) => void;
+  readonly focus?: boolean;
 }): ReactNode {
   const { draft, update, main, members, sending } = props;
+  const focus = props.focus === true;
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
@@ -95,8 +98,8 @@ export function ChatComposer(props: {
 
   // Height follows the text and wraps again when the DSH pane changes width.
   useLayoutEffect(() => {
-    if (inputRef.current) fitInput(inputRef.current);
-  }, [draft.body]);
+    if (inputRef.current) fitInput(inputRef.current, focus);
+  }, [draft.body, focus]);
   useLayoutEffect(() => {
     const input = inputRef.current;
     if (!input || typeof ResizeObserver !== "function") return;
@@ -104,11 +107,11 @@ export function ChatComposer(props: {
     const observer = new ResizeObserver(() => {
       if (input.offsetWidth === width) return;
       width = input.offsetWidth;
-      fitInput(input);
+      fitInput(input, focus);
     });
     observer.observe(input);
     return () => observer.disconnect();
-  }, []);
+  }, [focus]);
   useLayoutEffect(() => {
     if (draft.reply) inputRef.current?.focus();
   }, [draft.reply]);

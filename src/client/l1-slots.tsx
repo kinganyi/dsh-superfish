@@ -3,7 +3,8 @@ import { Glyph, SuperfishBrandMark } from "./components/Icons.tsx";
  * DSH 0.3.0-alpha.1 Native L1 Light Touchpoints (`src/client/l1-slots.tsx`).
  *
  * Registers strictly verified, non-intrusive L1 slots in DSH:
- *  1. `sidebar.panellist.trailing` — quiet dot (collapsed rail) or numeric pill (wide rail) ONLY when `readyDecisions > 0`.
+ *  1. `sidebar.panellist.trailing` — quiet dot (collapsed rail) or numeric pill (wide rail) ONLY when the true
+ *     pending backlog (`pendingDecisions`, all undecided proposals) is > 0; ready-to-decide stays in the label.
  *  2. `conversation.session.panel.section` — compact SuperFish session context card (theme-safe, resets cleanly on session change).
  *  3. `conversation.chat.assistant-actions` — quiet "好案例" / "反例" tagging feeding `HumanSignalBus`, persisted across virtual list unmounts.
  *  4. `ctx.actionCards` client body for `superfish.decision` — strict `ActionCardResult` verification, full terminal phases, theme-safe inputs.
@@ -100,28 +101,34 @@ function extractTextFromUnknown(val: unknown): string {
 }
 
 /**
- * 1. Sidebar trailing badge: quiet ready-decision indicator on the SuperFish rail entry.
+ * 1. Sidebar trailing badge: quiet pending-proposal indicator on the SuperFish rail entry.
+ *    Shows the true pending total (`pendingDecisions`, falling back to `readyDecisions` for older hosts).
  * Renders null when 0. Collapsed rail (`wide === false`) renders a compact dot so the icon is never obscured.
  */
 export function SuperfishSidebarBadge(props: {
   readonly wide?: boolean;
   readonly active?: boolean;
 } = {}): ReactNode {
-  const [count, setCount] = useState<number>(0);
+  const [counts, setCounts] = useState<{ readonly pending: number; readonly ready: number }>({
+    pending: 0,
+    ready: 0,
+  });
 
   usePolling(
     async () => {
       const res = await fetchSuperfish<OverviewDto>("/overview");
       if (res.ok) {
-        setCount(res.data.counts.readyDecisions);
+        const ready = res.data.counts.readyDecisions ?? 0;
+        const pending = res.data.counts.pendingDecisions ?? ready;
+        setCounts((prev) => (prev.pending === pending && prev.ready === ready ? prev : { pending, ready }));
       }
     },
     { enabled: true, intervalMs: 30_000, immediate: true },
   );
 
-  if (count <= 0) return null;
+  if (counts.pending <= 0) return null;
 
-  const label = `SuperFish 有 ${count} 条已就绪待拍板决策`;
+  const label = `SuperFish 有 ${counts.pending} 条待办提案（其中可立即拍板 ${counts.ready} 条）`;
 
   if (props.wide === false) {
     return (
@@ -170,17 +177,18 @@ export function SuperfishSidebarBadge(props: {
         justifyContent: "center",
         minWidth: 18,
         height: 18,
-        padding: "0 5px",
+        padding: "0 6px",
         borderRadius: 999,
         fontSize: 11,
         fontWeight: 650,
         background: "#a84d22",
         color: "#ffffff",
         lineHeight: 1,
+        whiteSpace: "nowrap",
         flexShrink: 0,
       }}
     >
-      {count > 99 ? "99+" : count}
+      {counts.pending}
     </span>
   );
 }
@@ -224,6 +232,8 @@ export function SuperfishSessionPanelSection(props: { readonly sessionId?: strin
   }, [props.sessionId]);
 
   if (!overview) return null;
+  const pendingCount = overview.counts.pendingDecisions ?? overview.counts.readyDecisions ?? 0;
+  const readyCount = overview.counts.readyDecisions ?? 0;
 
   return (
     <div
@@ -253,7 +263,7 @@ export function SuperfishSessionPanelSection(props: { readonly sessionId?: strin
         <span style={{ opacity: 0.72 }}>共享知识</span>
         <span>{overview.counts.memories} 记忆 · {overview.counts.vaultDocs} 文档</span>
       </div>
-      {overview.counts.readyDecisions > 0 && (
+      {pendingCount > 0 && (
         <div
           style={{
             marginTop: 2,
@@ -278,7 +288,7 @@ export function SuperfishSessionPanelSection(props: { readonly sessionId?: strin
               flexShrink: 0,
             }}
           />
-          <span>{overview.counts.readyDecisions} 条经验待拍板</span>
+          <span>{pendingCount} 条待办提案（可立即拍板 {readyCount} 条）</span>
         </div>
       )}
     </div>
