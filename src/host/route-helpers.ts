@@ -442,16 +442,29 @@ export async function respondDomain<T>(
       "DELIVERY_NOT_PENDING",
       "DELIVERY_INVALID",
     ]);
+    const patrolConflict = new Set([
+      "REMINDER_STALE",
+      "FOLLOWUP_CLOSED",
+      "FOLLOWUP_STATE_CONFLICT",
+      "KR_NOT_NUDGEABLE",
+      "NUDGE_RECIPIENT_UNAVAILABLE",
+      "NO_ASSIGNEE",
+    ]);
+    const patrolRateLimited = new Set(["URGE_COOLDOWN", "URGE_LIMIT"]);
     const codeStatus =
       result.code.endsWith("NOT_FOUND")
         ? 404
         : result.code === "POLICY_DENIED" || result.code === "HUMAN_GATE_REQUIRED" || result.code === "HUMAN_GATE_VIOLATION"
             || result.code === "ROLE_PERMISSION_DENIED" || result.code === "OWNER_REQUIRED"
+            || result.code === "FOLLOWUP_ASSIGNEE_MISMATCH"
           ? 403
           // v2.6: `DECIDER_IN_USE` (a `running` AI task still references the decider) is a state
           // conflict, exactly like an immutable published revision — 409, never 400.
           : result.code === "PUBLISHED_REVISION_IMMUTABLE" || result.code === "DECIDER_IN_USE" || krConflict.has(result.code)
+              || patrolConflict.has(result.code)
             ? 409
+          : patrolRateLimited.has(result.code)
+            ? 429
           : krUnprocessable.has(result.code)
             ? 422
           : 400;

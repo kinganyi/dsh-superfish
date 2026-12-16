@@ -662,6 +662,7 @@ await test("T3. All 24 superfish_* native tools pass real DSH assertToolDefiniti
       "superfish_propose_goal_change",
       "superfish_propose_key_result",
       "superfish_submit_kr_delivery",
+      "superfish_respond_patrol_followup",
       "superfish_read_steering",
       "superfish_session_spawn",
       "superfish_session_wake",
@@ -675,11 +676,11 @@ await test("T3. All 24 superfish_* native tools pass real DSH assertToolDefiniti
     ].sort();
 
     const actualNames = defs.map((d) => d.name).sort();
-    assert.equal(defs.length, 24, `Expected exactly 24 tools, got ${defs.length}: ${actualNames.join(", ")}`);
+    assert.equal(defs.length, 25, `Expected exactly 25 tools, got ${defs.length}: ${actualNames.join(", ")}`);
     assert.deepEqual(actualNames, expected22);
     assert.ok(actualNames.includes("superfish_record_function_outcome"), "the outcome-reporting tool must be registered");
     assert.equal(handle.toolRegistrationErrors.length, 0);
-    assert.equal(host.registeredTools.size, 24);
+    assert.equal(host.registeredTools.size, 25);
 
     for (const def of defs) {
       assert.equal(/(approve|reject)/i.test(def.name), false, `Tool must not expose approve/reject: ${def.name}`);

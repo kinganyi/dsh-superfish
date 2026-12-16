@@ -74,6 +74,8 @@ export const ID_PREFIX = Object.freeze({
   room: "rm",
   roomMessage: "msg",
   roomThread: "thr",
+  patrolFollowup: "pfu",
+  patrolUrge: "pgu",
   timelineLink: "tml",
   executor: "exe",
   event: "evt",

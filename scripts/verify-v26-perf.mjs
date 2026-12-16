@@ -195,7 +195,7 @@ const V26_CORPUS_INDEXES = [
 ];
 
 // ── T1 · PRAGMA tuning + the 3 pure-index migrations ─────────────────────────
-await test("T1. 3 index-heavy migrations (control v13 / memory v7 / corpus v4) + PRAGMA tuning + sqlite_stat1", () => {
+await test("T1. 3 index-heavy migrations (control v14 / memory v7 / corpus v4) + PRAGMA tuning + sqlite_stat1", () => {
   const dir = makeTempDir("t1-pragma");
   let st = null;
   try {
@@ -216,8 +216,9 @@ await test("T1. 3 index-heavy migrations (control v13 / memory v7 / corpus v4) +
     // v3.0 honest steering receipts added `0012_v30_steering_delivery_honesty.sql`
     // (queued/unavailable delivery_status values via lossless sf_room_messages rebuild), moving control 11 -> 12.
     // v3.1 KR governance added `0013_v31_kr_governance.sql` (KR proposals/deliveries + KR/root columns),
-    // moving control 12 -> 13.
-    assert.equal(health.control.version, 13, `control must be exactly v13 (0013_v31_kr_governance), got ${health.control.version}`);
+    // moving control 12 -> 13. v3.1 patrol follow-ups added `0014_v31_patrol_followups.sql`
+    // (sf_patrol_followups / sf_patrol_followup_urges), moving control 13 -> 14.
+    assert.equal(health.control.version, 14, `control must be exactly v14 (0014_v31_patrol_followups), got ${health.control.version}`);
     assert.equal(health.memory.version, 7, `memory must be exactly v7 (0007_v29_admission_note_and_ai_delegation), got ${health.memory.version}`);
     assert.equal(health.corpus.version, 4, `corpus must be exactly v4 (0004_v26_perf_indexes), got ${health.corpus.version}`);
 

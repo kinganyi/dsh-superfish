@@ -80,13 +80,38 @@ import {
   type TimelineLinkView,
   type UpdateProjectInput,
 } from "./projects.ts";
-import type {
-  GoalProposalStatus,
-  GoalProposalView,
-  ProjectMemberRole,
-  ProjectMembershipView,
-  RoomSteeringHopStats,
+import {
+  computeHopFromStats,
+  MAX_STEERING_HOPS,
+  type GoalProposalStatus,
+  type GoalProposalView,
+  type ProjectMemberRole,
+  type ProjectMembershipView,
+  type RoomSteeringHopStats,
 } from "./project-governance.ts";
+import type {
+  PatrolAssignee,
+  PatrolFollowupBatchItem,
+  PatrolFollowupBatchResult,
+  PatrolFollowupCreateResult,
+  PatrolFollowupView,
+  PatrolFollowupsView,
+  PatrolGoalRef,
+  PatrolReminder,
+  PatrolRespondResult,
+  KeyResultNudgeResult,
+} from "./patrol-followups.ts";
+import {
+  PATROL_URGE_COOLDOWN_MS,
+  PATROL_URGE_MAX_PER_WINDOW,
+  PATROL_URGE_WINDOW_MS,
+  buildPatrolReminders,
+  cooldownRemainingMs,
+  countUrgesInWindow,
+  extractGoalRefId,
+  normalizeCloseReason,
+  normalizeExplanation,
+} from "./patrol-followups.ts";
 import {
   canSubmitKrDelivery,
   krLifecycleAllowsSubmission,
@@ -2997,6 +3022,1607 @@ export class SuperfishEngine {
       return okResult(report);
     } catch (err) {
       return errResult("PATROL_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // ── v3.1 Patrol follow-ups: persistent, owner-gated action items over derived reminders ────
+
+  private patrolOwnerGate(
+    params: {
+      readonly actorId?: string;
+      readonly actorKind?: ActorKind;
+      readonly humanApprovalVerified?: boolean;
+      readonly attribution?: Partial<AttributionEnvelope>;
+    },
+    gate: { readonly action: string; readonly targetKind: string; readonly targetId: string; readonly denyMessage: string },
+  ): { readonly ok: true; readonly attr: AttributionEnvelope } | { readonly ok: false; readonly result: DomainResult<never> } {
+    const actorId = typeof params.actorId === "string" && params.actorId.trim() ? params.actorId.trim() : "owner";
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:patrol",
+      delegationRef: `human_gate:${gate.action}`,
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
+    if (
+      attr.actorKind !== "human"
+      || humanVerified !== true
+      || attr.recordedBy.startsWith("tool:")
+      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
+      || !attrCheck.ok
+    ) {
+      const traceId = nextId("trace");
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: gate.action,
+        targetKind: gate.targetKind,
+        targetId: gate.targetId,
+        decision: "deny",
+        reason: attrCheck.ok ? gate.denyMessage : `ATTRIBUTION_INCOMPLETE: ${attrCheck.reason ?? "四格归属留痕校验失败"}`,
+        traceId,
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return { ok: false, result: errResult("OWNER_REQUIRED", gate.denyMessage) };
+    }
+    return { ok: true, attr };
+  }
+
+  private patrolGoalRefView(followup: PatrolFollowupView): PatrolGoalRef | null {
+    if (followup.goalRefKind !== "key_result" || !followup.goalRefId) return null;
+    const refId = followup.goalRefId;
+    const kr = this.storage.getKeyResult(refId);
+    if (kr) {
+      return {
+        kind: "key_result",
+        id: refId,
+        refType: "kr",
+        title: kr.title,
+        status: null,
+        lifecycle: kr.lifecycle,
+        proposalId: kr.sourceProposalId,
+        krId: kr.krId,
+      };
+    }
+    const prop = this.storage.getKrProposal(refId);
+    if (prop) {
+      return {
+        kind: "key_result",
+        id: refId,
+        refType: "kr_proposal",
+        title: prop.title,
+        status: prop.status,
+        lifecycle: null,
+        proposalId: prop.proposalId,
+        krId: prop.appliedKrId ?? prop.krId,
+      };
+    }
+    return {
+      kind: "key_result",
+      id: refId,
+      refType: "kr_proposal",
+      title: null,
+      status: null,
+      lifecycle: null,
+      proposalId: null,
+      krId: null,
+    };
+  }
+
+  private enrichPatrolFollowup(followup: PatrolFollowupView): PatrolFollowupView {
+    return { ...followup, goalRef: this.patrolGoalRefView(followup) };
+  }
+
+  private patrolMessageDeliveryError(msg: RoomMessageView): string | null {
+    const detail = (msg.deliveryDetail ?? {}) as Record<string, unknown>;
+    const reason = typeof detail.reason === "string" && detail.reason.trim() ? detail.reason.trim() : null;
+    const rawTargets = Array.isArray(detail.targets) ? detail.targets : [];
+    const parts: string[] = [];
+    let anyPositive = false;
+    for (const raw of rawTargets) {
+      if (!raw || typeof raw !== "object") continue;
+      const t = raw as Record<string, unknown>;
+      const st = String(t.status ?? "");
+      if (st === "queued" || st === "delivered") {
+        anyPositive = true;
+        continue;
+      }
+      const text =
+        typeof t.reason === "string" && t.reason.trim()
+          ? t.reason.trim()
+          : typeof t.code === "string" && t.code.trim()
+            ? t.code.trim()
+            : "";
+      if (text) parts.push(`${String(t.botName ?? "目标")}：${text}`);
+    }
+    const status = msg.deliveryStatus;
+    const hasPositive = anyPositive || status === "queued" || status === "delivered" || status === "partial";
+    if (status === "queued" || status === "delivered") return null;
+    if (hasPositive) {
+      if (reason) return reason;
+      return parts.length > 0 ? [...new Set(parts)].join("；") : null;
+    }
+    if (reason) return reason;
+    if (parts.length > 0) return [...new Set(parts)].join("；");
+    if (status === "pending") return "尚未收到投递回执（投递仍在等待 dispatcher 处理）";
+    if (status === "recorded") return "消息仅留痕，未匹配到可唤醒的负责人会话";
+    return `未送达（${status}）`;
+  }
+
+  /** Reconcile the persisted follow-up delivery fields with the linked room message's current receipt. */
+  private syncPatrolFollowupDelivery(followup: PatrolFollowupView): PatrolFollowupView {
+    const responseTracked = followup.status === "explained" && followup.responseMessageId !== null;
+    const msgId = responseTracked ? followup.responseMessageId : (followup.messageId ?? followup.responseMessageId);
+    if (!msgId) return followup;
+    let msg: RoomMessageView | null = null;
+    try {
+      msg = this.storage.getRoomMessage(msgId);
+    } catch {
+      msg = null;
+    }
+    if (!msg) return followup;
+    const status = msg.deliveryStatus;
+    const detail = (msg.deliveryDetail ?? {}) as Record<string, unknown>;
+    const rawTargets = Array.isArray(detail.targets) ? detail.targets : [];
+    const anyPositive =
+      status === "queued"
+      || status === "delivered"
+      || status === "partial"
+      || rawTargets.some((raw) => {
+        if (!raw || typeof raw !== "object") return false;
+        const st = String((raw as Record<string, unknown>).status ?? "");
+        return st === "queued" || st === "delivered";
+      });
+    const lastError = this.patrolMessageDeliveryError(msg);
+    let nextStatus = followup.status;
+    if (followup.status === "pending" || followup.status === "urged") nextStatus = anyPositive ? "urged" : "pending";
+    if (
+      nextStatus === followup.status
+      && (followup.lastDeliveryStatus ?? null) === status
+      && (followup.lastError ?? null) === lastError
+    ) {
+      return followup;
+    }
+    const updatedAt = nowIso();
+    this.storage.updatePatrolFollowupDeliveryState({
+      followupId: followup.followupId,
+      ...(nextStatus !== followup.status ? { status: nextStatus } : {}),
+      lastDeliveryStatus: status,
+      lastError,
+      updatedAt,
+    });
+    return { ...followup, status: nextStatus, lastDeliveryStatus: status, lastError, updatedAt };
+  }
+
+  private patrolAssigneeFromFollowup(followup: PatrolFollowupView): PatrolAssignee {
+    return {
+      role: followup.assigneeRole,
+      membershipId: followup.assigneeMembershipId,
+      botId: followup.assigneeBotId,
+      botName: followup.assigneeBotName,
+      sessionUid: followup.assigneeSessionUid,
+      hostSessionId: null,
+    };
+  }
+
+  /** Explicit recipient mention: exact membership when known, otherwise explicit bot token. */
+  private patrolAssigneeMentions(assignee: PatrolAssignee): string[] {
+    return [assignee.membershipId ? `member:${assignee.membershipId}` : `bot:${assignee.botId}`];
+  }
+
+  private buildFollowupUrgeBody(params: {
+    readonly followupId: string;
+    readonly reminder: Pick<PatrolReminder, "summary" | "streamName" | "reminderKey">;
+    readonly assignee: PatrolAssignee;
+    readonly urgeNo: number;
+  }): string {
+    const { followupId, reminder, assignee, urgeNo } = params;
+    const roleLabel = assignee.role === "leader" ? "工作线负责人" : "项目经理（PM）";
+    const scope = reminder.streamName ? `工作线「${reminder.streamName}」：` : "";
+    const prefix = urgeNo <= 1 ? "【巡检催办】" : `【巡检再次催办 · 第 ${urgeNo} 次】`;
+    return [
+      `${prefix}请${roleLabel} ${assignee.botName || assignee.botId} 处理：${scope}${reminder.summary}`,
+      `催办项：${followupId}｜提醒键：${reminder.reminderKey}`,
+      `请在本线形成/更新关键成果 KR 提案后调用 superfish_respond_patrol_followup（followupId="${followupId}", outcome="goal_formed", goalRef=...），或说明当前无目标（outcome="no_goal", explanation=非空说明）。`,
+      `仅 Owner 可关闭催办项；催办送达不代表已读。`,
+    ].join("\n");
+  }
+
+  listPatrolFollowups(
+    projectKey: string,
+    options?: { readonly status?: "active" | "all" },
+  ): DomainResult<PatrolFollowupsView> {
+    try {
+      const detail = this.storage.getProjectDetail(projectKey);
+      if (!detail) return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
+      const projectId = detail.project.projectId;
+      const statusFilter = options?.status === "all" ? "all" : "active";
+      const activeRows = this.storage.listPatrolFollowups(projectId, { status: "active" });
+      const activeByKey = new Map<string, PatrolFollowupView>();
+      for (const row of activeRows) activeByKey.set(row.reminderKey, row);
+      const rows = statusFilter === "all"
+        ? this.storage.listPatrolFollowups(projectId, { status: "all" })
+        : activeRows;
+      const followups = rows.map((f) => this.enrichPatrolFollowup(this.syncPatrolFollowupDelivery(f)));
+      const reminders = buildPatrolReminders(detail).map((r) => {
+        const active = activeByKey.get(r.reminderKey);
+        return {
+          ...r,
+          activeFollowupId: active?.followupId ?? null,
+          activeFollowupStatus: active?.status ?? null,
+        };
+      });
+      return okResult({
+        projectId,
+        projectKey: detail.project.key,
+        projectName: detail.project.name,
+        statusFilter,
+        reminders,
+        followups,
+        activeCount: activeRows.length,
+        generatedAt: nowIso(),
+      });
+    } catch (err) {
+      return errResult("PATROL_FOLLOWUP_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getPatrolFollowup(followupId: string): DomainResult<PatrolFollowupView> {
+    const clean = typeof followupId === "string" ? followupId.trim() : "";
+    if (!clean) return errResult("INVALID_FOLLOWUP_ID", "followupId 必填");
+    try {
+      const row = this.storage.getPatrolFollowup(clean);
+      if (!row) return errResult("FOLLOWUP_NOT_FOUND", `未找到巡检催办项：${clean}`);
+      return okResult(this.enrichPatrolFollowup(this.syncPatrolFollowupDelivery(row)), [
+        { kind: "refresh_panel", scope: "projects" },
+      ]);
+    } catch (err) {
+      return errResult("PATROL_FOLLOWUP_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  createPatrolFollowup(params: {
+    readonly projectKey: string;
+    readonly reminderKey: string;
+    readonly actorId?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+    readonly now?: string;
+  }): DomainResult<PatrolFollowupCreateResult> {
+    const reminderKey = typeof params.reminderKey === "string" ? params.reminderKey.trim() : "";
+    if (!reminderKey) return errResult("REMINDER_KEY_REQUIRED", "reminderKey 必填");
+    const gate = this.patrolOwnerGate(params, {
+      action: "patrol.followup.create",
+      targetKind: "patrol_reminder",
+      targetId: reminderKey,
+      denyMessage: "创建巡检催办项仅限 Owner 显式操作",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    try {
+      const detail = this.storage.getProjectDetail(params.projectKey);
+      if (!detail) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+      const projectId = detail.project.projectId;
+      const reminder = buildPatrolReminders(detail).find((r) => r.reminderKey === reminderKey) ?? null;
+      if (!reminder) {
+        this.recordKrAudit(
+          attr,
+          "patrol.followup.create",
+          "patrol_reminder",
+          reminderKey,
+          "deny",
+          "REMINDER_STALE: 提醒已过期或不存在，请刷新后重试",
+          nextId("trace"),
+        );
+        return errResult("REMINDER_STALE", "提醒已过期或不存在（可能告警条件已消失），请刷新巡检后再试");
+      }
+      const existing = this.storage.getActivePatrolFollowup(projectId, reminderKey);
+      if (existing) {
+        this.recordKrAudit(
+          attr,
+          "patrol.followup.create",
+          "patrol_followup",
+          existing.followupId,
+          "allow",
+          "deduped=true: active follow-up already exists",
+          nextId("trace"),
+        );
+        return okResult({
+          followup: this.enrichPatrolFollowup(this.syncPatrolFollowupDelivery(existing)),
+          reminder,
+          deduped: true,
+          message: null,
+        });
+      }
+      const assignee = reminder.assignee;
+      if (!assignee || !assignee.botId) {
+        this.recordKrAudit(
+          attr,
+          "patrol.followup.create",
+          "patrol_reminder",
+          reminderKey,
+          "deny",
+          "NO_ASSIGNEE: 无活跃负责人且无可用 PM 绑定",
+          nextId("trace"),
+        );
+        return errResult("NO_ASSIGNEE", "该提醒当前没有可指派的负责人（无活跃 leader 且无 PM 绑定），无法创建催办");
+      }
+      const now = params.now ?? nowIso();
+      const room = detail.steeringRoom ?? this.storage.ensureSteeringRoom(projectId, "system");
+      const roomId = room.roomId;
+      const followupId = nextId("patrolFollowup");
+      const threadId = nextId("roomThread");
+      const mentions = this.patrolAssigneeMentions(assignee);
+      const body = this.buildFollowupUrgeBody({ followupId, reminder, assignee, urgeNo: 1 });
+      let dedupedRace = false;
+      const created = this.storage.runControlTx(() => {
+        const again = this.storage.getActivePatrolFollowup(projectId, reminderKey);
+        if (again) {
+          dedupedRace = true;
+          return { followup: again, message: null as RoomMessageView | null };
+        }
+        const msg = this.storage.postRoomMessage({
+          roomId,
+          sessionUid: null,
+          botId: null,
+          actor: attr.actorId,
+          kind: "decision",
+          body,
+          refs: [
+            followupId,
+            `patrol:${reminderKey}`,
+            ...(reminder.streamId ? [`stream:${reminder.streamId}`] : []),
+          ],
+          threadId,
+          hopCount: 0,
+          mentions,
+          deliveryStatus: "pending",
+          deliveryDetail: {
+            senderOrigin: "human_owner",
+            source: "patrol_followup",
+            followupId,
+            followupIds: [followupId],
+            reminderKey,
+            threadId,
+            targets: [],
+          },
+          dispatch: true,
+        });
+        if (!msg) throw codedError("ROOM_NOT_FOUND", `未找到项目推进组房间：${roomId}`);
+        const inserted = this.storage.insertPatrolFollowup({
+          followupId,
+          projectId,
+          streamId: reminder.streamId,
+          streamName: reminder.streamName ?? "",
+          reminderKey,
+          reminderKind: reminder.kind,
+          conditionKey: reminderKey,
+          summary: reminder.summary,
+          snapshot: reminder.snapshot,
+          assigneeRole: assignee.role,
+          assigneeMembershipId: assignee.membershipId,
+          assigneeBotId: assignee.botId,
+          assigneeBotName: assignee.botName,
+          assigneeSessionUid: assignee.sessionUid,
+          roomId,
+          status: "pending",
+          goalRefKind: null,
+          goalRefId: null,
+          explanation: "",
+          messageId: msg.messageId,
+          threadId,
+          urgeCount: 1,
+          lastUrgedAt: now,
+          lastDeliveryStatus: "pending",
+          lastError: null,
+          createdBy: attr.actorId,
+          createdAt: now,
+          updatedAt: now,
+        });
+        if (!inserted) throw codedError("FOLLOWUP_INSERT_FAILED", "巡检催办项写入失败");
+        this.storage.insertPatrolFollowupUrge({
+          followupId,
+          urgeNo: 1,
+          messageId: msg.messageId,
+          actorId: attr.actorId,
+          createdAt: now,
+        });
+        const traceId = nextId("trace");
+        const refs: Array<{ kind: string; id: string }> = [
+          { kind: "project", id: projectId },
+          ...(reminder.streamId ? [{ kind: "stream", id: reminder.streamId }] : []),
+          { kind: "room_message", id: msg.messageId },
+          { kind: "patrol_followup", id: followupId },
+        ];
+        const evt = this.storage.appendEvent({
+          type: "patrol.followup.created",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "patrol_followup", id: followupId },
+          payload: {
+            followupId,
+            projectId,
+            streamId: reminder.streamId,
+            reminderKey,
+            kind: reminder.kind,
+            alertKind: reminder.alertKind,
+            assigneeRole: assignee.role,
+            assigneeBotId: assignee.botId,
+            assigneeMembershipId: assignee.membershipId,
+            messageId: msg.messageId,
+            threadId,
+          },
+          refs,
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "patrol.followup.create",
+          "patrol_followup",
+          followupId,
+          "allow",
+          `kind=${reminder.kind} assignee=${assignee.role}:${assignee.botId} message=${msg.messageId}`,
+          traceId,
+          evt.eventId,
+        );
+        return { followup: inserted, message: msg };
+      });
+      if (dedupedRace || !created.message) {
+        return okResult({
+          followup: this.enrichPatrolFollowup(this.syncPatrolFollowupDelivery(created.followup)),
+          reminder,
+          deduped: true,
+          message: null,
+        });
+      }
+      const effects: Effect[] = [
+        { kind: "refresh_panel", scope: "projects" },
+        { kind: "dispatch_steering_message", roomId, messageId: created.message.messageId, projectId },
+      ];
+      return okResult(
+        {
+          followup: this.enrichPatrolFollowup(created.followup),
+          reminder,
+          deduped: false,
+          message: created.message,
+        },
+        effects,
+      );
+    } catch (err) {
+      return krResultFromError(err, "PATROL_FOLLOWUP_CREATE_FAILED");
+    }
+  }
+
+  urgePatrolFollowup(params: {
+    readonly followupId: string;
+    readonly projectKey?: string;
+    readonly actorId?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+    readonly now?: string;
+  }): DomainResult<PatrolFollowupCreateResult> {
+    const followupId = typeof params.followupId === "string" ? params.followupId.trim() : "";
+    if (!followupId) return errResult("INVALID_FOLLOWUP_ID", "followupId 必填");
+    const gate = this.patrolOwnerGate(params, {
+      action: "patrol.followup.urge",
+      targetKind: "patrol_followup",
+      targetId: followupId,
+      denyMessage: "再次催办巡检催办项仅限 Owner 显式操作",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    try {
+      const now = params.now ?? nowIso();
+      const nowMs = Number.isFinite(Date.parse(now)) ? Date.parse(now) : Date.now();
+      type UrgeOut =
+        | { readonly ok: true; readonly followup: PatrolFollowupView; readonly message: RoomMessageView; readonly roomId: string; readonly reminder: PatrolReminder }
+        | { readonly ok: false; readonly code: string; readonly message: string };
+      const out = this.storage.runControlTx<UrgeOut>(() => {
+        const row = this.storage.getPatrolFollowup(followupId);
+        if (!row) return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: `未找到巡检催办项：${followupId}` };
+        const detailForProject = params.projectKey ? this.storage.getProjectDetail(params.projectKey) : null;
+        if (params.projectKey && (!detailForProject || detailForProject.project.projectId !== row.projectId)) {
+          return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: `未找到巡检催办项：${followupId}` };
+        }
+        if (row.status === "closed") {
+          this.recordKrAudit(attr, "patrol.followup.urge", "patrol_followup", followupId, "deny", "FOLLOWUP_CLOSED: 已关闭催办项不可再次催办", nextId("trace"));
+          return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已关闭，不可再次催办（如需继续请重新创建）" };
+        }
+        const remaining = cooldownRemainingMs(row.lastUrgedAt, nowMs, PATROL_URGE_COOLDOWN_MS);
+        if (remaining > 0) {
+          const minutes = Math.max(1, Math.ceil(remaining / 60000));
+          this.recordKrAudit(attr, "patrol.followup.urge", "patrol_followup", followupId, "deny", `URGE_COOLDOWN: remaining=${minutes}min`, nextId("trace"));
+          return { ok: false, code: "URGE_COOLDOWN", message: `催办冷却中：30 分钟内不可重复催办，请约 ${minutes} 分钟后再试` };
+        }
+        const recent = countUrgesInWindow(row.urges.map((u) => u.createdAt), nowMs, PATROL_URGE_WINDOW_MS);
+        if (recent >= PATROL_URGE_MAX_PER_WINDOW) {
+          this.recordKrAudit(attr, "patrol.followup.urge", "patrol_followup", followupId, "deny", `URGE_LIMIT: count24h=${recent}`, nextId("trace"));
+          return { ok: false, code: "URGE_LIMIT", message: `24 小时内最多催办 ${PATROL_URGE_MAX_PER_WINDOW} 次（含首次），请稍后再试` };
+        }
+        const assignee = this.patrolAssigneeFromFollowup(row);
+        const detail = detailForProject ?? this.storage.getProjectDetail(row.projectId);
+        const roomId = row.roomId ?? detail?.steeringRoom?.roomId ?? this.storage.ensureSteeringRoom(row.projectId, "system").roomId;
+        const threadId = row.threadId && row.threadId.trim() ? row.threadId.trim() : nextId("roomThread");
+        const newCount = row.urgeCount + 1;
+        const reminder: PatrolReminder = {
+          reminderKey: row.reminderKey,
+          projectId: row.projectId,
+          kind: row.reminderKind,
+          alertKind: typeof row.snapshot.alertKind === "string" ? row.snapshot.alertKind : null,
+          streamId: row.streamId,
+          streamName: row.streamName,
+          summary: row.summary,
+          snapshot: row.snapshot,
+          assignee,
+          activeFollowupId: row.followupId,
+          activeFollowupStatus: row.status,
+        };
+        const msg = this.storage.postRoomMessage({
+          roomId,
+          sessionUid: null,
+          botId: null,
+          actor: attr.actorId,
+          kind: "decision",
+          body: this.buildFollowupUrgeBody({ followupId, reminder, assignee, urgeNo: newCount }),
+          refs: [followupId, `patrol:${row.reminderKey}`, ...(row.streamId ? [`stream:${row.streamId}`] : [])],
+          threadId,
+          hopCount: 0,
+          mentions: this.patrolAssigneeMentions(assignee),
+          deliveryStatus: "pending",
+          deliveryDetail: {
+            senderOrigin: "human_owner",
+            source: "patrol_followup_urge",
+            followupId,
+            followupIds: [followupId],
+            reminderKey: row.reminderKey,
+            urgeNo: newCount,
+            threadId,
+            targets: [],
+          },
+          dispatch: true,
+        });
+        if (!msg) throw codedError("ROOM_NOT_FOUND", `未找到项目推进组房间：${roomId}`);
+        const nextStatus = row.status === "pending" || row.status === "urged" ? "pending" : row.status;
+        this.storage.updatePatrolFollowupAfterMessage({
+          followupId,
+          messageId: msg.messageId,
+          threadId,
+          urgeCount: newCount,
+          lastUrgedAt: now,
+          status: nextStatus,
+          updatedAt: now,
+        });
+        this.storage.insertPatrolFollowupUrge({
+          followupId,
+          urgeNo: newCount,
+          messageId: msg.messageId,
+          actorId: attr.actorId,
+          createdAt: now,
+        });
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "patrol.followup.urged",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "patrol_followup", id: followupId },
+          payload: {
+            followupId,
+            projectId: row.projectId,
+            streamId: row.streamId,
+            reminderKey: row.reminderKey,
+            urgeCount: newCount,
+            messageId: msg.messageId,
+            threadId,
+            assigneeRole: assignee.role,
+            assigneeBotId: assignee.botId,
+          },
+          refs: [
+            { kind: "project", id: row.projectId },
+            ...(row.streamId ? [{ kind: "stream", id: row.streamId }] : []),
+            { kind: "room_message", id: msg.messageId },
+            { kind: "patrol_followup", id: followupId },
+          ],
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "patrol.followup.urge",
+          "patrol_followup",
+          followupId,
+          "allow",
+          `urgeNo=${newCount} assignee=${assignee.role}:${assignee.botId} message=${msg.messageId}`,
+          traceId,
+          evt.eventId,
+        );
+        const updated = this.storage.getPatrolFollowup(followupId)!;
+        return { ok: true, followup: updated, message: msg, roomId, reminder };
+      });
+      if (!out.ok) return errResult(out.code, out.message);
+      const effects: Effect[] = [
+        { kind: "refresh_panel", scope: "projects" },
+        { kind: "dispatch_steering_message", roomId: out.roomId, messageId: out.message.messageId, projectId: out.followup.projectId },
+      ];
+      return okResult(
+        {
+          followup: this.enrichPatrolFollowup(out.followup),
+          reminder: out.reminder,
+          deduped: false,
+          message: out.message,
+        },
+        effects,
+      );
+    } catch (err) {
+      return krResultFromError(err, "PATROL_FOLLOWUP_URGE_FAILED");
+    }
+  }
+
+  closePatrolFollowup(params: {
+    readonly followupId: string;
+    readonly projectKey?: string;
+    readonly reason: unknown;
+    readonly note?: unknown;
+    readonly actorId?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+    readonly now?: string;
+  }): DomainResult<PatrolFollowupView> {
+    const followupId = typeof params.followupId === "string" ? params.followupId.trim() : "";
+    if (!followupId) return errResult("INVALID_FOLLOWUP_ID", "followupId 必填");
+    const gate = this.patrolOwnerGate(params, {
+      action: "patrol.followup.close",
+      targetKind: "patrol_followup",
+      targetId: followupId,
+      denyMessage: "关闭巡检催办项仅限 Owner 显式操作",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    try {
+      const now = params.now ?? nowIso();
+      type CloseOut =
+        | { readonly ok: true; readonly followup: PatrolFollowupView }
+        | { readonly ok: false; readonly code: string; readonly message: string };
+      const out = this.storage.runControlTx<CloseOut>(() => {
+        const row = this.storage.getPatrolFollowup(followupId);
+        if (!row) return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: `未找到巡检催办项：${followupId}` };
+        if (params.projectKey) {
+          const detail = this.storage.getProjectDetail(params.projectKey);
+          if (!detail || detail.project.projectId !== row.projectId) {
+            return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: `未找到巡检催办项：${followupId}` };
+          }
+        }
+        if (row.status === "closed") {
+          return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已关闭，不能重复关闭" };
+        }
+        const normalized = normalizeCloseReason(params.reason, params.note);
+        if (!normalized.ok) {
+          this.recordKrAudit(attr, "patrol.followup.close", "patrol_followup", followupId, "deny", `${normalized.code}: ${normalized.message}`, nextId("trace"));
+          return { ok: false, code: normalized.code, message: normalized.message };
+        }
+        const changed = this.storage.closePatrolFollowupRow({
+          followupId,
+          actorId: attr.actorId,
+          closeReason: normalized.reason,
+          closeNote: normalized.note,
+          closedAt: now,
+        });
+        if (!changed) return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已关闭，不能重复关闭" };
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "patrol.followup.closed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "patrol_followup", id: followupId },
+          payload: {
+            followupId,
+            projectId: row.projectId,
+            streamId: row.streamId,
+            reminderKey: row.reminderKey,
+            priorStatus: row.status,
+            closeReason: normalized.reason,
+            closeNote: normalized.note,
+            closedBy: attr.actorId,
+          },
+          refs: [
+            { kind: "project", id: row.projectId },
+            ...(row.streamId ? [{ kind: "stream", id: row.streamId }] : []),
+            ...(row.messageId ? [{ kind: "room_message", id: row.messageId }] : []),
+            { kind: "patrol_followup", id: followupId },
+          ],
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "patrol.followup.close",
+          "patrol_followup",
+          followupId,
+          "allow",
+          `reason=${normalized.reason} priorStatus=${row.status}${normalized.note ? ` note=${normalized.note}` : ""}`,
+          traceId,
+          evt.eventId,
+        );
+        const updated = this.storage.getPatrolFollowup(followupId);
+        if (!updated) throw codedError("FOLLOWUP_GET_FAILED", "关闭后回读催办项失败");
+        return { ok: true, followup: updated };
+      });
+      if (!out.ok) return errResult(out.code, out.message);
+      return okResult(this.enrichPatrolFollowup(this.syncPatrolFollowupDelivery(out.followup)), [
+        { kind: "refresh_panel", scope: "projects" },
+      ]);
+    } catch (err) {
+      return krResultFromError(err, "PATROL_FOLLOWUP_CLOSE_FAILED");
+    }
+  }
+
+  createPatrolFollowupsBatch(params: {
+    readonly projectKey: string;
+    readonly reminderKeys?: unknown;
+    readonly all?: boolean;
+    readonly actorId?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+    readonly now?: string;
+  }): DomainResult<PatrolFollowupBatchResult> {
+    const gate = this.patrolOwnerGate(params, {
+      action: "patrol.followup.batch_create",
+      targetKind: "project",
+      targetId: String(params.projectKey ?? ""),
+      denyMessage: "批量催办巡检提醒仅限 Owner 显式操作",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    const all = params.all === true;
+    const keys = Array.isArray(params.reminderKeys)
+      ? [...new Set(params.reminderKeys.map((k) => String(k ?? "").trim()).filter((k) => k.length > 0))]
+      : [];
+    if (!all && keys.length === 0) {
+      return errResult("INVALID_BATCH_REQUEST", "批量催办请求需要 all:true 或非空 reminderKeys 列表");
+    }
+    try {
+      const detail = this.storage.getProjectDetail(params.projectKey);
+      if (!detail) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+      const projectId = detail.project.projectId;
+      const reminders = buildPatrolReminders(detail);
+      const byKey = new Map<string, PatrolReminder>();
+      for (const r of reminders) byKey.set(r.reminderKey, r);
+      const requested = all ? reminders.map((r) => r.reminderKey) : keys;
+      const now = params.now ?? nowIso();
+      const itemMap = new Map<string, PatrolFollowupBatchItem>();
+      const effects: Effect[] = [];
+      const makeItem = (
+        reminderKey: string,
+        over: Partial<Omit<PatrolFollowupBatchItem, "reminderKey">>,
+      ): PatrolFollowupBatchItem => ({
+        reminderKey,
+        ok: over.ok ?? false,
+        deduped: over.deduped ?? false,
+        followupId: over.followupId ?? null,
+        status: over.status ?? null,
+        followup: over.followup ?? null,
+        streamId: over.streamId ?? null,
+        summary: over.summary ?? null,
+        code: over.code ?? null,
+        message: over.message ?? null,
+      });
+      type Candidate = { readonly reminder: PatrolReminder; readonly assignee: PatrolAssignee };
+      const groups = new Map<string, { readonly assignee: PatrolAssignee; readonly candidates: Candidate[] }>();
+      for (const key of requested) {
+        const rem = byKey.get(key);
+        if (!rem) {
+          this.recordKrAudit(attr, "patrol.followup.create", "patrol_reminder", key, "deny", "REMINDER_STALE: 提醒已过期或不存在", nextId("trace"));
+          itemMap.set(key, makeItem(key, { ok: false, code: "REMINDER_STALE", message: "提醒已过期或不存在（可能告警条件已消失），请刷新巡检后再试" }));
+          continue;
+        }
+        const existing = this.storage.getActivePatrolFollowup(projectId, key);
+        if (existing) {
+          this.recordKrAudit(attr, "patrol.followup.create", "patrol_followup", existing.followupId, "allow", "deduped=true: active follow-up already exists", nextId("trace"));
+          itemMap.set(key, makeItem(key, {
+            ok: true,
+            deduped: true,
+            followupId: existing.followupId,
+            status: existing.status,
+            followup: this.enrichPatrolFollowup(this.syncPatrolFollowupDelivery(existing)),
+            streamId: existing.streamId,
+            summary: existing.summary,
+          }));
+          continue;
+        }
+        if (!rem.assignee || !rem.assignee.botId) {
+          this.recordKrAudit(attr, "patrol.followup.create", "patrol_reminder", key, "deny", "NO_ASSIGNEE: 无活跃负责人且无可用 PM 绑定", nextId("trace"));
+          itemMap.set(key, makeItem(key, { ok: false, streamId: rem.streamId, summary: rem.summary, code: "NO_ASSIGNEE", message: "该提醒当前没有可指派的负责人（无活跃 leader 且无 PM 绑定）" }));
+          continue;
+        }
+        const groupKey = `${rem.assignee.role}:${rem.assignee.botId}:${rem.assignee.membershipId ?? ""}`;
+        let group = groups.get(groupKey);
+        if (!group) {
+          group = { assignee: rem.assignee, candidates: [] };
+          groups.set(groupKey, group);
+        }
+        group.candidates.push({ reminder: rem, assignee: rem.assignee });
+      }
+
+      for (const group of groups.values()) {
+        try {
+          const room = detail.steeringRoom ?? this.storage.ensureSteeringRoom(projectId, "system");
+          type GroupCreated = { readonly followupId: string; readonly reminder: PatrolReminder; readonly view: PatrolFollowupView };
+          type GroupOut =
+            | { readonly ok: true; readonly items: PatrolFollowupBatchItem[]; readonly created: GroupCreated[]; readonly message: RoomMessageView | null; readonly roomId: string }
+            | { readonly ok: false; readonly code: string; readonly messageText: string };
+          const out = this.storage.runControlTx<GroupOut>(() => {
+            const items: PatrolFollowupBatchItem[] = [];
+            const fresh: Array<{ readonly reminder: PatrolReminder; readonly assignee: PatrolAssignee; readonly followupId: string }> = [];
+            for (const cand of group.candidates) {
+              const again = this.storage.getActivePatrolFollowup(projectId, cand.reminder.reminderKey);
+              if (again) {
+                items.push(makeItem(cand.reminder.reminderKey, {
+                  ok: true,
+                  deduped: true,
+                  followupId: again.followupId,
+                  status: again.status,
+                  followup: this.enrichPatrolFollowup(again),
+                  streamId: again.streamId,
+                  summary: again.summary,
+                }));
+                continue;
+              }
+              fresh.push({ reminder: cand.reminder, assignee: cand.assignee, followupId: nextId("patrolFollowup") });
+            }
+            if (fresh.length === 0) return { ok: true, items, created: [], message: null, roomId: room.roomId };
+            const assignee = group.assignee;
+            const threadId = nextId("roomThread");
+            const roleLabel = assignee.role === "leader" ? "工作线负责人" : "项目经理（PM）";
+            const lines = [
+              `【巡检批量催办 · 共 ${fresh.length} 项】请${roleLabel} ${assignee.botName || assignee.botId} 处理以下巡检提醒：`,
+              ...fresh.map((x, i) =>
+                `${i + 1}) [${x.followupId}] ${x.reminder.streamName ? `工作线「${x.reminder.streamName}」：` : ""}${x.reminder.summary}（提醒键 ${x.reminder.reminderKey}）`
+              ),
+              `请按 followupId 分别调用 superfish_respond_patrol_followup 回应：形成/更新本线 KR 提案后 outcome="goal_formed"，或 outcome="no_goal" 并给出非空说明（将 @PM）。`,
+              `仅 Owner 可关闭催办项；催办送达不代表已读。`,
+            ];
+            const refs = fresh.flatMap((x) => [
+              x.followupId,
+              `patrol:${x.reminder.reminderKey}`,
+              ...(x.reminder.streamId ? [`stream:${x.reminder.streamId}`] : []),
+            ]);
+            const msg = this.storage.postRoomMessage({
+              roomId: room.roomId,
+              sessionUid: null,
+              botId: null,
+              actor: attr.actorId,
+              kind: "decision",
+              body: lines.join("\n"),
+              refs,
+              threadId,
+              hopCount: 0,
+              mentions: this.patrolAssigneeMentions(assignee),
+              deliveryStatus: "pending",
+              deliveryDetail: {
+                senderOrigin: "human_owner",
+                source: "patrol_followup_batch",
+                followupIds: fresh.map((x) => x.followupId),
+                reminderKeys: fresh.map((x) => x.reminder.reminderKey),
+                threadId,
+                targets: [],
+              },
+              dispatch: true,
+            });
+            if (!msg) throw codedError("ROOM_NOT_FOUND", `未找到项目推进组房间：${room.roomId}`);
+            const created: GroupCreated[] = [];
+            for (const x of fresh) {
+              const inserted = this.storage.insertPatrolFollowup({
+                followupId: x.followupId,
+                projectId,
+                streamId: x.reminder.streamId,
+                streamName: x.reminder.streamName ?? "",
+                reminderKey: x.reminder.reminderKey,
+                reminderKind: x.reminder.kind,
+                conditionKey: x.reminder.reminderKey,
+                summary: x.reminder.summary,
+                snapshot: x.reminder.snapshot,
+                assigneeRole: x.assignee.role,
+                assigneeMembershipId: x.assignee.membershipId,
+                assigneeBotId: x.assignee.botId,
+                assigneeBotName: x.assignee.botName,
+                assigneeSessionUid: x.assignee.sessionUid,
+                roomId: room.roomId,
+                status: "pending",
+                goalRefKind: null,
+                goalRefId: null,
+                explanation: "",
+                messageId: msg.messageId,
+                threadId,
+                urgeCount: 1,
+                lastUrgedAt: now,
+                lastDeliveryStatus: "pending",
+                lastError: null,
+                createdBy: attr.actorId,
+                createdAt: now,
+                updatedAt: now,
+              });
+              if (!inserted) throw codedError("FOLLOWUP_INSERT_FAILED", "巡检催办项写入失败");
+              this.storage.insertPatrolFollowupUrge({
+                followupId: x.followupId,
+                urgeNo: 1,
+                messageId: msg.messageId,
+                actorId: attr.actorId,
+                createdAt: now,
+              });
+              const traceId = nextId("trace");
+              const evt = this.storage.appendEvent({
+                type: "patrol.followup.created",
+                actor: { kind: attr.actorKind, id: attr.actorId },
+                subject: { kind: "patrol_followup", id: x.followupId },
+                payload: {
+                  followupId: x.followupId,
+                  projectId,
+                  streamId: x.reminder.streamId,
+                  reminderKey: x.reminder.reminderKey,
+                  kind: x.reminder.kind,
+                  alertKind: x.reminder.alertKind,
+                  assigneeRole: x.assignee.role,
+                  assigneeBotId: x.assignee.botId,
+                  assigneeMembershipId: x.assignee.membershipId,
+                  messageId: msg.messageId,
+                  threadId,
+                  batch: true,
+                  batchSize: fresh.length,
+                },
+                refs: [
+                  { kind: "project", id: projectId },
+                  ...(x.reminder.streamId ? [{ kind: "stream", id: x.reminder.streamId }] : []),
+                  { kind: "room_message", id: msg.messageId },
+                  { kind: "patrol_followup", id: x.followupId },
+                ],
+                traceId,
+              });
+              this.recordKrAudit(
+                attr,
+                "patrol.followup.create",
+                "patrol_followup",
+                x.followupId,
+                "allow",
+                `batch=true batchSize=${fresh.length} kind=${x.reminder.kind} assignee=${x.assignee.role}:${x.assignee.botId} message=${msg.messageId}`,
+                traceId,
+                evt.eventId,
+              );
+              created.push({ followupId: x.followupId, reminder: x.reminder, view: inserted });
+            }
+            return { ok: true, items, created, message: msg, roomId: room.roomId };
+          });
+          if (!out.ok) {
+            for (const cand of group.candidates) {
+              itemMap.set(cand.reminder.reminderKey, makeItem(cand.reminder.reminderKey, {
+                ok: false,
+                streamId: cand.reminder.streamId,
+                summary: cand.reminder.summary,
+                code: out.code,
+                message: out.messageText,
+              }));
+            }
+            continue;
+          }
+          for (const it of out.items) itemMap.set(it.reminderKey, it);
+          for (const c of out.created) {
+            itemMap.set(c.reminder.reminderKey, makeItem(c.reminder.reminderKey, {
+              ok: true,
+              deduped: false,
+              followupId: c.followupId,
+              status: c.view.status,
+              followup: this.enrichPatrolFollowup(c.view),
+              streamId: c.reminder.streamId,
+              summary: c.reminder.summary,
+            }));
+          }
+          if (out.message) {
+            effects.push({ kind: "refresh_panel", scope: "projects" });
+            effects.push({ kind: "dispatch_steering_message", roomId: out.roomId, messageId: out.message.messageId, projectId });
+          }
+        } catch (err) {
+          const messageText = err instanceof Error ? err.message : String(err);
+          for (const cand of group.candidates) {
+            itemMap.set(cand.reminder.reminderKey, makeItem(cand.reminder.reminderKey, {
+              ok: false,
+              streamId: cand.reminder.streamId,
+              summary: cand.reminder.summary,
+              code: "FOLLOWUP_CREATE_FAILED",
+              message: messageText,
+            }));
+          }
+        }
+      }
+      const items = requested.map((k) => itemMap.get(k)).filter((x): x is PatrolFollowupBatchItem => Boolean(x));
+      const createdCount = items.filter((x) => x.ok && !x.deduped).length;
+      const dedupedCount = items.filter((x) => x.ok && x.deduped).length;
+      const failedCount = items.filter((x) => !x.ok).length;
+      return okResult({ items, createdCount, dedupedCount, failedCount }, effects);
+    } catch (err) {
+      return krResultFromError(err, "PATROL_FOLLOWUP_BATCH_FAILED");
+    }
+  }
+
+  respondPatrolFollowup(params: {
+    readonly followupId: string;
+    readonly outcome: string;
+    readonly explanation?: unknown;
+    readonly goalRef?: unknown;
+    readonly krId?: unknown;
+    readonly actorId: string;
+    readonly actorSessionUid?: string | null;
+    readonly hostSessionId?: string | null;
+    readonly delegationRef?: string | null;
+    readonly recordedBy?: string;
+    readonly now?: string;
+  }): DomainResult<PatrolRespondResult> {
+    const followupId = typeof params.followupId === "string" ? params.followupId.trim() : "";
+    if (!followupId) return errResult("INVALID_FOLLOWUP_ID", "followupId 必填");
+    const actorId = typeof params.actorId === "string" ? params.actorId.trim() : "";
+    const attr: AttributionEnvelope = {
+      actorKind: "bot",
+      actorId: actorId || "unknown-bot",
+      onBehalfOf: null,
+      recordedBy: (params.recordedBy ?? "tool:superfish_respond_patrol_followup").trim() || "tool:superfish_respond_patrol_followup",
+      delegationRef: params.delegationRef ?? null,
+    };
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!actorId || !attrCheck.ok) {
+      return errResult("INVALID_ATTRIBUTION", attrCheck.ok ? "缺少可信调用者身份" : (attrCheck.reason ?? "四格归属留痕失败"));
+    }
+    const deny = (code: string, message: string, targetId: string = followupId): DomainResult<PatrolRespondResult> => {
+      this.recordKrAudit(attr, "patrol.followup.respond", "patrol_followup", targetId, "deny", `${code}: ${message}`, nextId("trace"));
+      return errResult(code, message);
+    };
+    const outcome = typeof params.outcome === "string" ? params.outcome.trim() : "";
+    if (outcome !== "goal_formed" && outcome !== "no_goal") {
+      return deny("INVALID_OUTCOME", "outcome 必须是 goal_formed 或 no_goal");
+    }
+    try {
+      const row = this.storage.getPatrolFollowup(followupId);
+      if (!row) return deny("FOLLOWUP_NOT_FOUND", `未找到巡检催办项：${followupId}`);
+      const detail = this.storage.getProjectDetail(row.projectId);
+      if (!detail) return deny("PROJECT_NOT_FOUND", `未找到催办项所属项目：${row.projectId}`);
+      const memberships = this.storage.listProjectMemberships(row.projectId).filter((m) => m.status === "active");
+      if (row.assigneeBotId !== actorId) {
+        return deny("FOLLOWUP_ASSIGNEE_MISMATCH", "当前机器人不是该巡检催办项的指派负责人（需为本线 active leader 或指派给 PM 的 active PM），越权/跨线/worker 拒绝");
+      }
+      let assigneeMembership: ProjectMembershipView | null = null;
+      if (row.assigneeRole === "leader") {
+        assigneeMembership = memberships.find(
+          (m) => m.role === "leader" && m.streamId === row.streamId && m.botId === actorId,
+        ) ?? null;
+      } else {
+        assigneeMembership = memberships.find((m) => m.role === "pm" && m.botId === actorId) ?? null;
+      }
+      if (!assigneeMembership) {
+        return deny("FOLLOWUP_ASSIGNEE_MISMATCH", "当前机器人已不是该巡检催办项的指派负责人（membership 非 active 或岗位/工作线不匹配），拒绝回应");
+      }
+      if (
+        params.actorSessionUid
+        && assigneeMembership.sessionUid
+        && assigneeMembership.sessionUid !== params.actorSessionUid
+      ) {
+        return deny("FOLLOWUP_ASSIGNEE_MISMATCH", "当前会话不是该指派负责人绑定的会话，拒绝回应");
+      }
+      if (row.status === "closed") {
+        return deny("FOLLOWUP_CLOSED", "催办项已由 Owner 关闭，不可再回应");
+      }
+      const now = params.now ?? nowIso();
+      type RespOut =
+        | { readonly ok: true; readonly followup: PatrolFollowupView; readonly message: RoomMessageView | null; readonly roomId: string | null; readonly shouldDispatch: boolean }
+        | { readonly ok: false; readonly code: string; readonly message: string };
+
+      if (outcome === "goal_formed") {
+        if (!row.streamId) {
+          return deny("GOAL_STREAM_REQUIRED", "该催办项没有关联工作线，无法以本线 KR 形成目标；请改用 outcome=no_goal 说明");
+        }
+        // An explicit goalRef.kind must be key_result; never silently resolve a foreign kind's id.
+        if (params.goalRef && typeof params.goalRef === "object" && !Array.isArray(params.goalRef)) {
+          const rawKind = (params.goalRef as Record<string, unknown>).kind;
+          if (rawKind !== undefined && rawKind !== null && String(rawKind).trim() !== "" && String(rawKind).trim() !== "key_result") {
+            return deny("INVALID_GOAL_REF_KIND", "goalRef.kind 仅支持 key_result（本线 KR 或 KR 提案 ID）");
+          }
+        }
+        const refId = extractGoalRefId(params.goalRef, params.krId);
+        if (!refId) {
+          return deny("GOAL_REF_REQUIRED", "outcome=goal_formed 必须提供 goalRef（本线 KR 或本线 KR 提案 ID）");
+        }
+        const kr = this.storage.getKeyResult(refId);
+        const prop = this.storage.getKrProposal(refId);
+        const activeLifecycles: readonly string[] = ["active", "pending_acceptance", "achieved", "rework"];
+        let storedId: string | null = null;
+        let refKindForEvent: "key_result" | "kr_proposal" = "key_result";
+        if (kr) {
+          if (kr.projectId !== row.projectId) return deny("GOAL_REF_WRONG_PROJECT", "引用的关键成果不属于本项目");
+          if (kr.streamId !== row.streamId) return deny("GOAL_REF_WRONG_STREAM", "引用的关键成果不属于被催办的这条工作线");
+          const freshProposal = this.storage.listKrProposals(row.projectId).find((p) =>
+            (p.krId === kr.krId || p.appliedKrId === kr.krId)
+            && p.streamId === row.streamId
+            && p.proposedById === actorId
+            && (p.status === "proposed" || p.status === "approved")
+            && p.updatedAt >= row.createdAt
+          );
+          if (freshProposal) {
+            storedId = freshProposal.appliedKrId ?? freshProposal.proposalId;
+            refKindForEvent = freshProposal.appliedKrId ? "key_result" : "kr_proposal";
+          } else if (!activeLifecycles.includes(kr.lifecycle)) {
+            return deny("GOAL_REF_NOT_ACTIVE", `引用的关键成果状态为 ${kr.lifecycle}，不属于可计入目标的已认可/待审认可状态`);
+          } else if (kr.updatedAt < row.createdAt) {
+            return deny("GOAL_REF_TOO_OLD", "引用的关键成果早于本次催办创建，不能作为新形成目标的依据；请先提交新的本线 KR 提案");
+          } else {
+            storedId = kr.krId;
+            refKindForEvent = "key_result";
+          }
+        } else if (prop) {
+          if (prop.projectId !== row.projectId) return deny("GOAL_REF_WRONG_PROJECT", "引用的 KR 提案不属于本项目");
+          if (prop.streamId !== row.streamId) return deny("GOAL_REF_WRONG_STREAM", "引用的 KR 提案不属于被催办的这条工作线");
+          if (prop.status !== "proposed" && prop.status !== "approved") {
+            return deny("GOAL_REF_NOT_ACTIVE", `引用的 KR 提案状态为 ${prop.status}，不可作为待认可目标`);
+          }
+          if (prop.proposedById !== actorId) {
+            return deny("GOAL_REF_FORBIDDEN", "引用的 KR 提案不是由当前负责人提交，不能作为你的目标回应");
+          }
+          if (prop.updatedAt < row.createdAt && prop.createdAt < row.createdAt) {
+            return deny("GOAL_REF_TOO_OLD", "引用的 KR 提案早于本次催办创建，请先提交/更新本线 KR 提案");
+          }
+          storedId = prop.appliedKrId ?? prop.proposalId;
+          refKindForEvent = prop.appliedKrId ? "key_result" : "kr_proposal";
+        } else {
+          return deny("GOAL_REF_NOT_FOUND", `未找到引用的关键成果或 KR 提案：${refId}`);
+        }
+        const out = this.storage.runControlTx<RespOut>(() => {
+          const fresh = this.storage.getPatrolFollowup(followupId);
+          if (!fresh) return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: "巡检催办项不存在" };
+          if (fresh.status === "closed") return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已由 Owner 关闭，不可再回应" };
+          this.storage.updatePatrolFollowupResponse({
+            followupId,
+            status: "goal_formed",
+            goalRefKind: "key_result",
+            goalRefId: storedId,
+            explanation: typeof params.explanation === "string" ? params.explanation.trim() : "",
+            responseByBotId: actorId,
+            responseAt: now,
+            responseMessageId: null,
+            lastDeliveryStatus: fresh.lastDeliveryStatus,
+            lastError: fresh.lastError,
+            updatedAt: now,
+          });
+          const traceId = nextId("trace");
+          const evt = this.storage.appendEvent({
+            type: "patrol.followup.goal_formed",
+            actor: { kind: "bot", id: actorId },
+            subject: { kind: "patrol_followup", id: followupId },
+            payload: {
+              followupId,
+              projectId: row.projectId,
+              streamId: row.streamId,
+              reminderKey: row.reminderKey,
+              outcome: "goal_formed",
+              goalRefKind: "key_result",
+              goalRefId: storedId,
+              refKind: refKindForEvent,
+              responseByBotId: actorId,
+              responseAt: now,
+            },
+            refs: [
+              { kind: "project", id: row.projectId },
+              ...(row.streamId ? [{ kind: "stream", id: row.streamId }] : []),
+              { kind: "patrol_followup", id: followupId },
+              { kind: refKindForEvent, id: storedId },
+            ],
+            traceId,
+          });
+          this.recordKrAudit(
+            attr,
+            "patrol.followup.goal_formed",
+            "patrol_followup",
+            followupId,
+            "allow",
+            `goalRefKind=key_result goalRefId=${storedId} actorBotId=${actorId}`,
+            traceId,
+            evt.eventId,
+          );
+          const updated = this.storage.getPatrolFollowup(followupId);
+          if (!updated) throw codedError("FOLLOWUP_GET_FAILED", "回应后回读催办项失败");
+          return { ok: true, followup: updated, message: null, roomId: null, shouldDispatch: false };
+        });
+        if (!out.ok) return deny(out.code, out.message);
+        return okResult(
+          { followup: this.enrichPatrolFollowup(out.followup), message: null, outcome: "goal_formed" },
+          [{ kind: "refresh_panel", scope: "projects" }],
+        );
+      }
+
+      // outcome === "no_goal"
+      const expl = normalizeExplanation(params.explanation);
+      if (!expl.ok) return deny(expl.code, expl.message);
+      const room = detail.steeringRoom ?? this.storage.ensureSteeringRoom(row.projectId, "system");
+      const roomId = room.roomId;
+      const out = this.storage.runControlTx<RespOut>(() => {
+        const fresh = this.storage.getPatrolFollowup(followupId);
+        if (!fresh) return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: "巡检催办项不存在" };
+        if (fresh.status === "closed") return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已由 Owner 关闭，不可再回应" };
+        const threadId = fresh.threadId && fresh.threadId.trim() ? fresh.threadId.trim() : nextId("roomThread");
+        const stats = this.storage.getRoomSteeringHopStats(roomId, threadId, null);
+        const hop = computeHopFromStats(stats, null, MAX_STEERING_HOPS);
+        const blocked = hop.blockedByHopLimit;
+        const body = [
+          `【巡检催办回应 · 当前无目标】催办项 ${followupId}（${fresh.summary}）`,
+          expl.text,
+          `请 PM 知悉并评估是否需要形成本线关键成果 KR。`,
+        ].join("\n");
+        const deliveryStatus: RoomMessageDeliveryStatus = blocked ? "skipped" : "pending";
+        const msg = this.storage.postRoomMessage({
+          roomId,
+          sessionUid: params.actorSessionUid ?? assigneeMembership.sessionUid ?? null,
+          botId: actorId,
+          actor: assigneeMembership.botName || actorId,
+          kind: "status",
+          body,
+          refs: [followupId, ...(fresh.streamId ? [`stream:${fresh.streamId}`] : [])],
+          threadId,
+          hopCount: hop.effectiveHop,
+          mentions: ["role:pm"],
+          deliveryStatus,
+          deliveryDetail: blocked
+            ? {
+                senderOrigin: "bot",
+                source: "patrol_followup_no_goal",
+                followupId,
+                blockedByHopLimit: true,
+                reason: hop.reason,
+                hopCount: hop.effectiveHop,
+                threadHop: hop.threadHop,
+                roomHop: hop.roomHop,
+                nextHop: hop.effectiveHop + 1,
+                threadId,
+                targets: [],
+              }
+            : {
+                senderOrigin: "bot",
+                source: "patrol_followup_no_goal",
+                followupId,
+                hopCount: hop.effectiveHop,
+                nextHop: hop.effectiveHop + 1,
+                threadId,
+                targets: [],
+              },
+          dispatch: !blocked,
+        });
+        if (!msg) throw codedError("ROOM_NOT_FOUND", `未找到项目推进组房间：${roomId}`);
+        this.storage.updatePatrolFollowupResponse({
+          followupId,
+          status: "explained",
+          goalRefKind: null,
+          goalRefId: null,
+          explanation: expl.text,
+          responseByBotId: actorId,
+          responseAt: now,
+          responseMessageId: msg.messageId,
+          threadId,
+          lastDeliveryStatus: deliveryStatus,
+          lastError: blocked ? (hop.reason ?? "已达自动流转上限，未能通知 PM") : null,
+          updatedAt: now,
+        });
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "patrol.followup.explained",
+          actor: { kind: "bot", id: actorId },
+          subject: { kind: "patrol_followup", id: followupId },
+          payload: {
+            followupId,
+            projectId: row.projectId,
+            streamId: row.streamId,
+            reminderKey: row.reminderKey,
+            outcome: "no_goal",
+            explanation: expl.text,
+            responseMessageId: msg.messageId,
+            threadId,
+            mentions: ["role:pm"],
+            deliveryStatus,
+            responseByBotId: actorId,
+            responseAt: now,
+          },
+          refs: [
+            { kind: "project", id: row.projectId },
+            ...(row.streamId ? [{ kind: "stream", id: row.streamId }] : []),
+            { kind: "patrol_followup", id: followupId },
+            { kind: "room_message", id: msg.messageId },
+          ],
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "patrol.followup.explained",
+          "patrol_followup",
+          followupId,
+          "allow",
+          `responseMessageId=${msg.messageId} threadId=${threadId} mentions=role:pm delivery=${deliveryStatus} actorBotId=${actorId}`,
+          traceId,
+          evt.eventId,
+        );
+        const updated = this.storage.getPatrolFollowup(followupId);
+        if (!updated) throw codedError("FOLLOWUP_GET_FAILED", "回应后回读催办项失败");
+        return { ok: true, followup: updated, message: msg, roomId, shouldDispatch: !blocked };
+      });
+      if (!out.ok) return deny(out.code, out.message);
+      const effects: Effect[] = [{ kind: "refresh_panel", scope: "projects" }];
+      if (out.shouldDispatch && out.message) {
+        effects.push({ kind: "dispatch_steering_message", roomId: out.roomId ?? roomId, messageId: out.message.messageId, projectId: row.projectId });
+      }
+      return okResult(
+        { followup: this.enrichPatrolFollowup(out.followup), message: out.message, outcome: "no_goal" },
+        effects,
+      );
+    } catch (err) {
+      return krResultFromError(err, "PATROL_FOLLOWUP_RESPOND_FAILED");
+    }
+  }
+
+  /** Owner-only manual nudge for a Key Result; follows KR owner -> stream leader -> PM priority. */
+  nudgeKeyResult(params: {
+    readonly projectKey: string;
+    readonly krId: string;
+    readonly note?: unknown;
+    readonly actorId?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+    readonly now?: string;
+  }): DomainResult<KeyResultNudgeResult> {
+    const krId = typeof params.krId === "string" ? params.krId.trim() : "";
+    if (!krId) return errResult("INVALID_KR_ID", "krId 必填");
+    const gate = this.patrolOwnerGate(params, {
+      action: "project.kr.nudge",
+      targetKind: "key_result",
+      targetId: krId,
+      denyMessage: "关键成果手动催办仅限 Owner 显式操作",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    try {
+      const detail = this.storage.getProjectDetail(params.projectKey);
+      if (!detail) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+      const kr = detail.keyResults.find((k) => k.krId === krId) ?? null;
+      if (!kr) {
+        this.recordKrAudit(attr, "project.kr.nudge", "key_result", krId, "deny", "KR_NOT_FOUND: 不属于该项目或不存在", nextId("trace"));
+        return errResult("KR_NOT_FOUND", `未找到该项目的关键成果：${krId}`);
+      }
+      const nudgeable: readonly string[] = ["active", "rework", "pending_acceptance"];
+      if (!nudgeable.includes(kr.lifecycle)) {
+        this.recordKrAudit(attr, "project.kr.nudge", "key_result", krId, "deny", `KR_NOT_NUDGEABLE: lifecycle=${kr.lifecycle}`, nextId("trace"));
+        return errResult(
+          "KR_NOT_NUDGEABLE",
+          `关键成果当前状态为 ${kr.lifecycle}，不可催办（仅 active / rework / pending_acceptance 可催办；legacy_unreviewed / achieved / retired 拒绝）`,
+        );
+      }
+      const now = params.now ?? nowIso();
+      const note = typeof params.note === "string" ? params.note.trim() : "";
+      if (kr.lifecycle === "pending_acceptance") {
+        const enq = this.storage.enqueueAttention({
+          kind: "review",
+          targetKind: "human",
+          targetId: "owner",
+          sourceKind: "key_result",
+          sourceId: kr.krId,
+          projectId: kr.projectId,
+          reason: `关键成果「${kr.title}」交付待 Owner 验收`,
+          dedupKey: `kr:${kr.krId}:acceptance_waiting`,
+          topicKey: `kr:${kr.krId}`,
+        });
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.kr.nudged",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "key_result", id: kr.krId },
+          payload: {
+            krId: kr.krId,
+            projectId: kr.projectId,
+            streamId: kr.streamId,
+            lifecycle: kr.lifecycle,
+            mode: "owner_attention",
+            attentionId: enq.item.attentionId,
+            deduplicated: enq.deduplicated,
+          },
+          refs: [
+            { kind: "project", id: kr.projectId },
+            ...(kr.streamId ? [{ kind: "stream", id: kr.streamId }] : []),
+            { kind: "key_result", id: kr.krId },
+          ],
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "project.kr.nudge",
+          "key_result",
+          kr.krId,
+          "allow",
+          `mode=owner_attention attentionId=${enq.item.attentionId} deduplicated=${enq.deduplicated}`,
+          traceId,
+          evt.eventId,
+        );
+        return okResult(
+          {
+            krId: kr.krId,
+            projectId: kr.projectId,
+            mode: "owner_attention",
+            recipient: null,
+            messageId: null,
+            threadId: null,
+            roomId: null,
+            message: null,
+            deliveryStatus: enq.deduplicated ? "attention_already_open" : "attention_queued",
+            deliveryDetail: {
+              attentionId: enq.item.attentionId,
+              dedupKey: `kr:${kr.krId}:acceptance_waiting`,
+              deduplicated: enq.deduplicated,
+              targetKind: "human",
+              targetId: "owner",
+            },
+            lastError: null,
+            attention: enq.item as unknown as Record<string, unknown>,
+          },
+          [{ kind: "refresh_panel", scope: "overview" }, { kind: "refresh_panel", scope: "projects" }],
+        );
+      }
+      const memberships = this.storage.listProjectMemberships(kr.projectId).filter((m) => m.status === "active");
+      const wakeable = (m: ProjectMembershipView): boolean =>
+        Boolean(m.sessionUid && m.hostSessionId && m.sessionStatus && m.sessionStatus !== "closed" && m.sessionStatus !== "lost");
+      const sorted = (arr: readonly ProjectMembershipView[]): ProjectMembershipView[] =>
+        [...arr].sort((a, b) => {
+          const s = Number(wakeable(b)) - Number(wakeable(a));
+          if (s !== 0) return s;
+          return a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0;
+        });
+      type Source = "owner_bot" | "stream_leader" | "pm";
+      const toAssignee = (m: ProjectMembershipView, source: Source): PatrolAssignee & { readonly source: Source } => ({
+        role: m.role === "leader" ? "leader" : "pm",
+        membershipId: m.membershipId,
+        botId: m.botId,
+        botName: m.botName,
+        sessionUid: m.sessionUid,
+        hostSessionId: m.hostSessionId,
+        source,
+      });
+      let recipient: (PatrolAssignee & { readonly source: Source }) | null = null;
+      let mention = "";
+      if (kr.ownerBotId) {
+        const ownerMem = sorted(memberships.filter((m) => m.botId === kr.ownerBotId)).find(wakeable);
+        if (ownerMem) {
+          recipient = toAssignee(ownerMem, "owner_bot");
+          mention = `bot:${ownerMem.botId}`;
+        }
+      }
+      if (!recipient && kr.streamId) {
+        const leaderMem = sorted(memberships.filter((m) => m.role === "leader" && m.streamId === kr.streamId))[0];
+        if (leaderMem) {
+          recipient = toAssignee(leaderMem, "stream_leader");
+          mention = `stream:${kr.streamId}`;
+        }
+      }
+      if (!recipient) {
+        const pmMem = sorted(memberships.filter((m) => m.role === "pm"))[0];
+        if (pmMem) {
+          recipient = toAssignee(pmMem, "pm");
+          mention = "role:pm";
+        }
+      }
+      if (!recipient) {
+        this.recordKrAudit(
+          attr,
+          "project.kr.nudge",
+          "key_result",
+          kr.krId,
+          "deny",
+          "NUDGE_RECIPIENT_UNAVAILABLE: 无活跃 KR 负责人/本线 leader/PM 绑定",
+          nextId("trace"),
+        );
+        return errResult(
+          "NUDGE_RECIPIENT_UNAVAILABLE",
+          "未找到可用的催办收件人：KR 负责人不是 active 成员或未绑定可唤醒会话，本线无 active leader，项目无 active PM；未发送任何消息",
+        );
+      }
+      const room = detail.steeringRoom ?? this.storage.ensureSteeringRoom(kr.projectId, "system");
+      const threadId = nextId("roomThread");
+      const roleLabel = recipient.source === "owner_bot" ? "KR 负责人" : recipient.source === "stream_leader" ? "工作线负责人" : "项目经理（PM）";
+      const lines = [
+        `【关键成果催办】《${kr.title}》${kr.lifecycle === "rework" ? "（交付被退回，待重新提交）" : ""}`,
+        `关键成果：${kr.krId}｜项目：${detail.project.name}（${detail.project.key}）${kr.streamName ? `｜工作线：${kr.streamName}` : ""}｜当前状态：${kr.lifecycle}`,
+        `请${roleLabel} ${recipient.botName || recipient.botId} 按验收标准推进交付并提交证据：${kr.acceptance}`,
+        ...(kr.deliverable ? [`要交付：${kr.deliverable}`] : []),
+        ...(kr.visibleOutcome ? [`最终看到：${kr.visibleOutcome}`] : []),
+        ...(kr.dueAt ? [`截止：${kr.dueAt}`] : []),
+        ...(note ? [`Owner 备注：${note}`] : []),
+        `（本条为 Owner 手动催办；仅发送提醒，不代表已读或已达成。）`,
+      ];
+      const msg = this.storage.postRoomMessage({
+        roomId: room.roomId,
+        sessionUid: null,
+        botId: null,
+        actor: attr.actorId,
+        kind: "decision",
+        body: lines.join("\n"),
+        refs: [kr.krId],
+        threadId,
+        hopCount: 0,
+        mentions: [mention],
+        deliveryStatus: "pending",
+        deliveryDetail: {
+          senderOrigin: "human_owner",
+          source: "kr_nudge",
+          krId: kr.krId,
+          recipientSource: recipient.source,
+          recipientRole: recipient.role,
+          recipientBotId: recipient.botId,
+          recipientMembershipId: recipient.membershipId,
+          threadId,
+          targets: [],
+        },
+        dispatch: true,
+      });
+      if (!msg) throw codedError("ROOM_NOT_FOUND", `未找到项目推进组房间：${room.roomId}`);
+      const traceId = nextId("trace");
+      const evt = this.storage.appendEvent({
+        type: "project.kr.nudged",
+        actor: { kind: attr.actorKind, id: attr.actorId },
+        subject: { kind: "key_result", id: kr.krId },
+        payload: {
+          krId: kr.krId,
+          projectId: kr.projectId,
+          streamId: kr.streamId,
+          lifecycle: kr.lifecycle,
+          mode: "steering",
+          recipientSource: recipient.source,
+          recipientRole: recipient.role,
+          recipientBotId: recipient.botId,
+          messageId: msg.messageId,
+          threadId,
+          mention,
+        },
+        refs: [
+          { kind: "project", id: kr.projectId },
+          ...(kr.streamId ? [{ kind: "stream", id: kr.streamId }] : []),
+          { kind: "key_result", id: kr.krId },
+          { kind: "room_message", id: msg.messageId },
+          { kind: "bot", id: recipient.botId },
+        ],
+        traceId,
+      });
+      this.recordKrAudit(
+        attr,
+        "project.kr.nudge",
+        "key_result",
+        kr.krId,
+        "allow",
+        `mode=steering lifecycle=${kr.lifecycle} recipient=${recipient.source}:${recipient.botId} mention=${mention} message=${msg.messageId}`,
+        traceId,
+        evt.eventId,
+      );
+      const effects: Effect[] = [
+        { kind: "refresh_panel", scope: "projects" },
+        { kind: "dispatch_steering_message", roomId: room.roomId, messageId: msg.messageId, projectId: kr.projectId },
+      ];
+      return okResult(
+        {
+          krId: kr.krId,
+          projectId: kr.projectId,
+          mode: "steering",
+          recipient,
+          messageId: msg.messageId,
+          threadId,
+          roomId: room.roomId,
+          message: msg,
+          deliveryStatus: "pending",
+          deliveryDetail: msg.deliveryDetail,
+          lastError: null,
+          attention: null,
+        },
+        effects,
+      );
+    } catch (err) {
+      return krResultFromError(err, "KR_NUDGE_FAILED");
     }
   }
 
@@ -9816,6 +11442,9 @@ export const ENGINE_FOR_TOOLS_METHODS = [
   "getKeyResultDelivery",
   "listKeyResultNudgeCandidates",
   "patrolProject",
+  "listPatrolFollowups",
+  "getPatrolFollowup",
+  "respondPatrolFollowup",
   "listProjectMemberships",
   "findMembershipsBySessionUid",
   "assignProjectRole",
@@ -9973,6 +11602,13 @@ export type EngineForPanel = Pick<
   | "getKeyResultDelivery"
   | "listKeyResultNudgeCandidates"
   | "patrolProject"
+  | "listPatrolFollowups"
+  | "getPatrolFollowup"
+  | "createPatrolFollowup"
+  | "createPatrolFollowupsBatch"
+  | "urgePatrolFollowup"
+  | "closePatrolFollowup"
+  | "nudgeKeyResult"
   | "createQuestionTicket"
   | "listQuestionTickets"
   | "getQuestionTicket"

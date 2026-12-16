@@ -41,6 +41,7 @@ const suites = [
   "verify-companion-inquiry",
   "verify-analysis-auto-run",
   "verify-v31-kr-governance",
+  "verify-v31-patrol-followups",
 ];
 const electronExe = resolveDshElectronNode();
 const runtimes = [{ label: "system node", cmd: process.execPath, env: process.env }];

@@ -37,6 +37,7 @@ import { tryHandleCorpusStorageRoutes } from "./routes/corpus-storage-routes.ts"
 import { tryHandleEvolutionAnalysisRoutes } from "./routes/evolution-analysis-routes.ts";
 import { tryHandleMemoryVaultRoutes } from "./routes/memory-vault-routes.ts";
 import { tryHandleProjectsKrRoutes } from "./routes/projects-kr-routes.ts";
+import { tryHandleProjectsPatrolRoutes } from "./routes/projects-patrol-routes.ts";
 import { tryHandleProjectsRoutes } from "./routes/projects-routes.ts";
 import { tryHandleSessionsRoomsRoutes } from "./routes/sessions-rooms-routes.ts";
 import { tryHandleSettingsExecutorsRoutes } from "./routes/settings-executors-routes.ts";
@@ -66,6 +67,7 @@ const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
   tryHandleHomeRoutes,
   tryHandleGovernanceRoute,
   tryHandleProjectsKrRoutes,
+  tryHandleProjectsPatrolRoutes,
   tryHandleProjectsRoutes,
   tryHandleSessionsRoomsRoutes,
   tryHandleBotsFunctionsRoutes,
