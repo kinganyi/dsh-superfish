@@ -397,7 +397,7 @@ async function main() {
         acceptance: "画面无穿帮且节奏达标",
         requiredKinds: ["link"],
         ownerBotId: leaderA.botId,
-        actorId: "owner",
+        actorId: "owner", humanApprovalVerified: true,
       });
       assert.equal(krA.ok, true, `create KR A failed: ${krA.code ?? ""} ${krA.message ?? ""}`);
       const krB = engine.createKeyResult({
@@ -409,7 +409,7 @@ async function main() {
         acceptance: "连续 3 次渲染成功",
         requiredKinds: ["link"],
         ownerBotId: leaderB.botId,
-        actorId: "owner",
+        actorId: "owner", humanApprovalVerified: true,
       });
       assert.equal(krB.ok, true, `create KR B failed: ${krB.code ?? ""} ${krB.message ?? ""}`);
       const subA = engine.submitKeyResultDelivery({
@@ -418,14 +418,14 @@ async function main() {
         kind: "link",
         target: "https://example.com/episode-1-sample",
         note: "样片链接",
-        actorId: "owner",
+        actorId: "owner", humanApprovalVerified: true,
       });
       assert.equal(subA.ok, true, `submit KR A delivery failed: ${subA.code ?? ""} ${subA.message ?? ""}`);
       const accA = engine.acceptKeyResultDelivery({
         projectKey: proj.data.key,
         krId: krA.data.krId,
         deliveryId: subA.data.delivery.deliveryId,
-        actorId: "owner",
+        actorId: "owner", humanApprovalVerified: true,
         note: "Owner 已验收样片",
       });
       assert.equal(accA.ok, true, `accept KR A delivery failed: ${accA.code ?? ""} ${accA.message ?? ""}`);
@@ -437,14 +437,14 @@ async function main() {
         kind: "link",
         target: "https://example.com/render-pipeline-demo",
         note: "管线演示链接",
-        actorId: "owner",
+        actorId: "owner", humanApprovalVerified: true,
       });
       assert.equal(subB.ok, true, `submit KR B delivery failed: ${subB.code ?? ""} ${subB.message ?? ""}`);
       const rejB = engine.rejectKeyResultDelivery({
         projectKey: proj.data.key,
         krId: krB.data.krId,
         deliveryId: subB.data.delivery.deliveryId,
-        actorId: "owner",
+        actorId: "owner", humanApprovalVerified: true,
         note: "需重新交付可核验的运行记录",
       });
       assert.equal(rejB.ok, true, `reject KR B delivery failed: ${rejB.code ?? ""} ${rejB.message ?? ""}`);

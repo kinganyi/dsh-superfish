@@ -2222,7 +2222,7 @@ await test("T14. [O2+Y5 Adversarial] Leader cannot hijack another stream's KR; c
       visibleOutcome: "内容线可见结果",
       acceptance: "保持不变",
       requiredKinds: ["link"],
-      actorId: "owner",
+      actorId: "owner", humanApprovalVerified: true,
     }).data;
     const krProj = engine.createKeyResult({
       projectKey: fx.proj.key,
@@ -2232,7 +2232,7 @@ await test("T14. [O2+Y5 Adversarial] Leader cannot hijack another stream's KR; c
       visibleOutcome: "项目级可见结果",
       acceptance: "项目级验收",
       requiredKinds: ["link"],
-      actorId: "owner",
+      actorId: "owner", humanApprovalVerified: true,
     }).data;
     const krA = engine.createKeyResult({
       projectKey: fx.proj.key,
@@ -2242,7 +2242,7 @@ await test("T14. [O2+Y5 Adversarial] Leader cannot hijack another stream's KR; c
       visibleOutcome: "研发线可见结果",
       acceptance: "研发线验收",
       requiredKinds: ["link"],
-      actorId: "owner",
+      actorId: "owner", humanApprovalVerified: true,
     }).data;
 
     const leaderAExec = { callId: "c_o2_ldA", agent: { id: fx.leaderASess.sessionId } };

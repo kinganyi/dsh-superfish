@@ -753,87 +753,114 @@ async function main() {
       eq(f.urgeCount, 1);
       eq(f.urges.length, 1);
 
-      // Immediate HTTP urge is rate-limited by the 30-minute cooldown.
-      let res = await http("POST", `${base1}/patrol-followups/${A.followupId}/urge`, {}, OWNER_PEER);
-      eq(res.statusCode, 429, `immediate urge cooldown: ${JSON.stringify(res.json).slice(0, 160)}`);
-      eq(res.json.error?.code, "URGE_COOLDOWN");
-      f = expectOk(engine.getPatrolFollowup(A.followupId), "get A after cooldown deny");
-      eq(f.urgeCount, 1);
-      eq(f.urges.length, 1);
-
       const t0 = Date.parse(f.createdAt);
       ok(Number.isFinite(t0), "createdAt parseable");
       const iso = (offsetMs) => new Date(t0 + offsetMs).toISOString();
       const threadBefore = f.threadId;
       const msg1 = f.messageId;
 
+      // P2-1: the first delivery failed (skipped) and the follow-up is still pending. Owner retry
+      // via /urge must be allowed immediately — no 30-minute cooldown, no quota consumed by the
+      // failed attempt — and the successful retry turns pending→urged.
       dispatch.mode = "queued";
       dispatch.reason = "";
-      // +31min → second urge succeeds, delivered receipt queued turns pending→urged.
-      let up = engine.urgePatrolFollowup({ followupId: A.followupId, projectKey: P1.key, now: iso(31 * 60000), ...ownerOpts() });
-      let upd = expectOk(up, "urge #2 at +31min");
-      eq(upd.followup.urgeCount, 2);
-      await handle.outbox.flush(up.effects);
-      f = expectOk(engine.getPatrolFollowup(A.followupId), "get A after urge #2");
-      eq(f.status, "urged", "at least one queued target moves pending→urged");
-      eq(f.lastDeliveryStatus, "queued");
-      eq(f.lastError, null);
+      let res = await http("POST", `${base1}/patrol-followups/${A.followupId}/urge`, {}, OWNER_PEER);
+      eq(res.statusCode, 200, `immediate retry after failed delivery: ${JSON.stringify(res.json).slice(0, 220)}`);
+      eq(res.json.ok, true);
+      const fRetry = res.json.data.followup;
+      eq(fRetry.status, "urged", "successful retry turns pending→urged");
+      eq(fRetry.urgeCount, 2, "retry is recorded in the urge counter");
+      eq(fRetry.urges.length, 2, "retry is recorded in the urge ledger");
+      eq(fRetry.lastDeliveryStatus, "queued");
+      eq(fRetry.lastError, null);
+      eq(fRetry.threadId, threadBefore, "retry appends in the same thread");
+      ok(fRetry.messageId !== msg1, "retry creates a new message");
+      f = expectOk(engine.getPatrolFollowup(A.followupId), "get A after retry");
+      eq(f.status, "urged");
       eq(f.urgeCount, 2);
       eq(f.urges.length, 2);
-      eq(f.threadId, threadBefore, "explicit re-urge appends in the same thread");
-      ok(f.messageId !== msg1, "new message created for the urge");
       eq(f.urges[1].urgeNo, 2);
       eq(f.urges[1].messageId, f.messageId);
       eq(f.urges[1].actorId, "owner");
-      eq(f.urges[1].createdAt, iso(31 * 60000));
-      const m2 = expectOk(engine.getRoomMessage(f.messageId), "urge #2 message");
+      const retryMsg = expectOk(engine.getRoomMessage(f.messageId), "retry message");
+      eq(retryMsg.threadId, threadBefore);
+      eq(retryMsg.body.includes("第 2 次"), true, "retry message marks urgeNo 2");
+      ok(retryMsg.body.includes(A.followupId) && retryMsg.body.includes("尚未同步时间线任务树"));
+      deep([...retryMsg.mentions], [`member:${S.mem.leaderA.membershipId}`], "retry mentions the same assignee");
+      ok(dispatch.calls.some((c) => c.messageId === f.messageId && c.mode === "queued"), "dispatcher saw the retry message");
+      // Once the retry succeeded (status urged), the normal 30-minute cooldown applies again.
+      res = await http("POST", `${base1}/patrol-followups/${A.followupId}/urge`, {}, OWNER_PEER);
+      eq(res.statusCode, 429, `post-success urge inside 30min is rate-limited: ${JSON.stringify(res.json).slice(0, 160)}`);
+      eq(res.json.error?.code, "URGE_COOLDOWN");
+      f = expectOk(engine.getPatrolFollowup(A.followupId), "get A after cooldown deny");
+      eq(f.urgeCount, 2);
+      eq(f.urges.length, 2);
+
+      // +31min → next explicit urge succeeds, delivered receipt queued keeps status urged.
+      let up = engine.urgePatrolFollowup({ followupId: A.followupId, projectKey: P1.key, now: iso(31 * 60000), ...ownerOpts() });
+      let upd = expectOk(up, "urge #3 at +31min");
+      eq(upd.followup.urgeCount, 3);
+      await handle.outbox.flush(up.effects);
+      f = expectOk(engine.getPatrolFollowup(A.followupId), "get A after urge #3");
+      eq(f.status, "urged", "at least one queued target keeps status urged");
+      eq(f.lastDeliveryStatus, "queued");
+      eq(f.lastError, null);
+      eq(f.urgeCount, 3);
+      eq(f.urges.length, 3);
+      eq(f.threadId, threadBefore, "explicit re-urge appends in the same thread");
+      ok(f.messageId !== msg1 && f.messageId !== fRetry.messageId, "new message created for urge #3");
+      eq(f.urges[2].urgeNo, 3);
+      eq(f.urges[2].messageId, f.messageId);
+      eq(f.urges[2].actorId, "owner");
+      eq(f.urges[2].createdAt, iso(31 * 60000));
+      const m2 = expectOk(engine.getRoomMessage(f.messageId), "urge #3 message");
       eq(m2.threadId, threadBefore);
-      eq(m2.body.includes("第 2 次"), true, "second urge body marks urgeNo");
+      eq(m2.body.includes("第 3 次"), true, "third urge body marks urgeNo");
       ok(m2.body.includes(A.followupId) && m2.body.includes("尚未同步时间线任务树"));
       deep([...m2.mentions], [`member:${S.mem.leaderA.membershipId}`], "urge mentions same assignee");
       ok(m2.refs.includes(A.followupId) && m2.refs.includes(`patrol:${A.reminderKey}`), "urge refs include followupId + patrol key");
-      ok(dispatch.calls.some((c) => c.messageId === f.messageId && c.mode === "queued"), "dispatcher saw urge #2 message");
+      ok(dispatch.calls.some((c) => c.messageId === f.messageId && c.mode === "queued"), "dispatcher saw urge #3 message");
 
-      // +62min → third urge succeeds (3 in rolling 24h including creation).
+      // +62min → third SUCCESSFUL delivery (retry at ~t0, +31min, +62min); failed creation never counted.
       up = engine.urgePatrolFollowup({ followupId: A.followupId, projectKey: P1.key, now: iso(62 * 60000), ...ownerOpts() });
-      expectOk(up, "urge #3 at +62min");
+      expectOk(up, "urge #4 at +62min");
       await handle.outbox.flush(up.effects);
-      f = expectOk(engine.getPatrolFollowup(A.followupId), "get A after urge #3");
+      f = expectOk(engine.getPatrolFollowup(A.followupId), "get A after urge #4");
       eq(f.status, "urged");
-      eq(f.urgeCount, 3);
-      eq(f.urges.length, 3);
+      eq(f.urgeCount, 4);
+      eq(f.urges.length, 4);
       eq(f.threadId, threadBefore);
-      eq(f.urges[2].urgeNo, 3);
-      const m3 = expectOk(engine.getRoomMessage(f.messageId), "urge #3 message");
-      ok(m3.body.includes("第 3 次"), "third urge body marks urgeNo");
+      eq(f.urges[3].urgeNo, 4);
+      const m3 = expectOk(engine.getRoomMessage(f.messageId), "urge #4 message");
+      ok(m3.body.includes("第 4 次"), "fourth urge body marks urgeNo");
       eq(m3.threadId, threadBefore);
 
       // +95min → 3 urges already in the rolling 24h window → URGE_LIMIT (429 at HTTP).
       let limit = engine.urgePatrolFollowup({ followupId: A.followupId, projectKey: P1.key, now: iso(95 * 60000), ...ownerOpts() });
       expectErr(limit, "URGE_LIMIT", "4th urge inside 24h is rejected");
       f = expectOk(engine.getPatrolFollowup(A.followupId), "get A after limit deny");
-      eq(f.urgeCount, 3);
-      eq(f.urges.length, 3);
+      eq(f.urgeCount, 4);
+      eq(f.urges.length, 4);
       // HTTP maps URGE_LIMIT to 429: force the same state via a temporary row-time snapshot is covered by
       // engine-level boundary above; here we additionally assert the route's status mapping table entry.
       eq(PATROL_URGE_MAX_PER_WINDOW, 3, "max 3 urges per rolling 24h window");
       eq(PATROL_URGE_COOLDOWN_MS, 30 * 60 * 1000, "30-minute cooldown");
       eq(PATROL_URGE_WINDOW_MS, 24 * 60 * 60 * 1000, "24h rolling window");
 
-      // +24h+2min → first (creation) urge falls out of the window; +31m/+62m remain → allowed (4th).
+      // +24h+2min → the retry (~t0) falls out of the window; +31m/+62m remain → allowed (5th).
       up = engine.urgePatrolFollowup({ followupId: A.followupId, projectKey: P1.key, now: iso(24 * 3600 * 1000 + 2 * 60000), ...ownerOpts() });
       expectOk(up, "urge after rolling-window boundary");
       await handle.outbox.flush(up.effects);
-      f = expectOk(engine.getPatrolFollowup(A.followupId), "get A after 4th urge");
-      eq(f.urgeCount, 4);
-      eq(f.urges.length, 4, "urge ledger has one row per urge (incl. creation)");
-      deep(f.urges.map((u) => u.urgeNo), [1, 2, 3, 4], "urge ledger is gapless and ordered");
+      f = expectOk(engine.getPatrolFollowup(A.followupId), "get A after 5th urge");
+      eq(f.urgeCount, 5);
+      eq(f.urges.length, 5, "urge ledger has one row per urge (incl. creation + failed-delivery retry)");
+      deep(f.urges.map((u) => u.urgeNo), [1, 2, 3, 4, 5], "urge ledger is gapless and ordered");
       eq(f.status, "urged");
       const threadMsgs = expectOk(engine.listRoomMessages(f.roomId, 100, { threadId: threadBefore }), "thread messages");
-      eq(threadMsgs.length, 4, "creation + 3 explicit urges live in one thread");
-      eq(new Set(threadMsgs.map((m) => m.messageId)).size, 4, "each urge appended a distinct message");
+      eq(threadMsgs.length, 5, "creation + failed-delivery retry + 3 explicit urges live in one thread");
+      eq(new Set(threadMsgs.map((m) => m.messageId)).size, 5, "each urge appended a distinct message");
       ok(threadMsgs.every((m) => m.threadId === threadBefore));
-      eq(threadMsgs.filter((m) => m.mentions.includes(`member:${S.mem.leaderA.membershipId}`)).length, 4, "all thread messages mention the assignee");
+      eq(threadMsgs.filter((m) => m.mentions.includes(`member:${S.mem.leaderA.membershipId}`)).length, 5, "all thread messages mention the assignee");
 
       // Dispatcher throwing without a receipt keeps pending + non-empty last_error.
       dispatch.mode = "throw";
@@ -945,6 +972,36 @@ async function main() {
       eq(r.ok, false, "KR proposal older than the follow-up rejected");
       eq(r.error, "GOAL_REF_TOO_OLD");
 
+      // F4: a pre-existing KR whose updated_at is refreshed by a delivery submission or an Owner
+      // edit after the follow-up must NOT count as a newly formed goal. Only a same-line proposal
+      // submitted after the follow-up (or a newly created KR) qualifies.
+      {
+        const beforeOld = expectOk(engine.getKeyResult(S.oldKrB.krId), "old KR before F4 mutations");
+        eq(beforeOld.lifecycle, "active");
+        eq(beforeOld.streamId, streamB.streamId);
+        ok(beforeOld.createdAt < B.createdAt, "fixture: old KR created before follow-up B");
+        ok(beforeOld.updatedAt < B.createdAt, "fixture: old KR not touched after follow-up B yet");
+        const sub = engine.submitKeyResultDelivery({
+          projectKey: P1.key, krId: S.oldKrB.krId, kind: "link", target: "https://example.com/f4-old-kr-delivery",
+          actorId: leaderB.botId, actorKind: "bot", callerRole: "leader", callerStreamId: streamB.streamId, callerIsActiveMember: true,
+        });
+        const subData = expectOk(sub, "leaderB submits delivery against old KR");
+        eq(subData.keyResult.lifecycle, "pending_acceptance", "old KR moved to pending_acceptance by delivery");
+        ok(subData.keyResult.updatedAt >= B.createdAt, "old KR updated_at refreshed after follow-up by delivery submission");
+        eq(subData.keyResult.createdAt, beforeOld.createdAt, "delivery submission never changes KR createdAt");
+        r = await tool("superfish_respond_patrol_followup", { followupId: B.followupId, outcome: "goal_formed", goalRef: { kind: "key_result", id: S.oldKrB.krId } }, execLb);
+        eq(r.ok, false, "delivery-refreshed old KR is NOT a new goal");
+        eq(r.error, "GOAL_REF_TOO_OLD", `delivery-refreshed old KR error (got ${r.error}: ${r.message})`);
+        const ownerEdit = await http("PATCH", `${base1}/key-results/${S.oldKrB.krId}`, { baseVersion: beforeOld.version, title: "旧 KR 被 Owner 编辑后的标题" }, OWNER_PEER);
+        eq(ownerEdit.statusCode, 200, `Owner edits old KR: ${JSON.stringify(ownerEdit.json).slice(0, 200)}`);
+        ok(ownerEdit.json.data.updatedAt >= B.createdAt, "owner edit refreshes old KR updated_at after follow-up");
+        eq(ownerEdit.json.data.createdAt, beforeOld.createdAt, "owner edit never changes KR createdAt");
+        r = await tool("superfish_respond_patrol_followup", { followupId: B.followupId, outcome: "goal_formed", goalRef: { kind: "key_result", id: S.oldKrB.krId } }, execLb);
+        eq(r.ok, false, "Owner-edit-refreshed old KR is NOT a new goal");
+        eq(r.error, "GOAL_REF_TOO_OLD", "Owner-edit-refreshed old KR error code");
+        eq(expectOk(engine.getPatrolFollowup(B.followupId), "B after F4 negative responses").status, "pending", "rejected goal_formed never changes follow-up state");
+      }
+
       // fresh proposal on stream A → cross-stream for leaderB's follow-up → wrong stream
       const freshPropA = expectOk(engine.proposeKeyResult({
         projectKey: P1.key, title: "主线A 新目标提案", deliverable: "可核验交付", visibleOutcome: "可见成果", acceptance: "验收标准",
@@ -1053,6 +1110,11 @@ async function main() {
         attribution: { actorKind: "human", actorId: "owner", onBehalfOf: "human:owner", recordedBy: "tool:superfish_respond_patrol_followup", delegationRef: "human_gate:patrol.followup.close" },
       });
       expectErr(r, "OWNER_REQUIRED", "tool-recorded attribution cannot pass owner close gate");
+      // F5 fail-closed: omitting humanApprovalVerified must be denied (no implicit human pass).
+      r = engine.closePatrolFollowup({ followupId: A.followupId, projectKey: P1.key, reason: "dismissed", actorId: "owner", actorKind: "human" });
+      expectErr(r, "OWNER_REQUIRED", "omitted humanApprovalVerified patrol close is fail-closed");
+      r = engine.urgePatrolFollowup({ followupId: B.followupId, projectKey: P1.key, actorId: "owner", actorKind: "human" });
+      expectErr(r, "OWNER_REQUIRED", "omitted humanApprovalVerified patrol urge is fail-closed");
       eq(expectOk(engine.getPatrolFollowup(A.followupId), "A after denied close").status, "goal_formed", "denied closes do not change state");
 
       // owner close A with a standard reason
@@ -1214,7 +1276,7 @@ async function main() {
       }, OWNER_PEER);
       eq(krRes.statusCode, 201);
       const krAch = krRes.json.data;
-      let sub = expectOk(engine.submitKeyResultDelivery({ projectKey: P1.key, krId: krAch.krId, kind: "link", target: "https://example.com/nudge-achieved", actorId: "owner" }), "submit achieved evidence");
+      let sub = expectOk(engine.submitKeyResultDelivery({ projectKey: P1.key, krId: krAch.krId, kind: "link", target: "https://example.com/nudge-achieved", actorId: "owner", humanApprovalVerified: true }), "submit achieved evidence");
       eq(sub.keyResult.lifecycle, "pending_acceptance", "submit moves KR to pending_acceptance");
       const accRes = await http("POST", `${base1}/key-results/${krAch.krId}/deliveries/${sub.delivery.deliveryId}/accept`, { note: "验收通过" }, OWNER_PEER);
       eq(accRes.statusCode, 200, `accept: ${JSON.stringify(accRes?.json).slice(0, 200)}`);
@@ -1248,7 +1310,7 @@ async function main() {
       }, OWNER_PEER);
       eq(krRes.statusCode, 201);
       const krPend = krRes.json.data;
-      sub = expectOk(engine.submitKeyResultDelivery({ projectKey: P1.key, krId: krPend.krId, kind: "link", target: "https://example.com/nudge-pending", actorId: "owner" }), "submit pending evidence");
+      sub = expectOk(engine.submitKeyResultDelivery({ projectKey: P1.key, krId: krPend.krId, kind: "link", target: "https://example.com/nudge-pending", actorId: "owner", humanApprovalVerified: true }), "submit pending evidence");
       eq(expectOk(engine.getProjectDetail(P1.key), "detail cache after submit").keyResults.find((k) => k.krId === krPend.krId)?.lifecycle, "pending_acceptance", "project detail cache invalidated after submit");
       const msgCountBefore = expectOk(engine.listRoomMessages(expectOk(engine.getProjectDetail(P1.key), "detail room").steeringRoom.roomId, 500), "room count before").length;
       res = await http("POST", `${base1}/key-results/${krPend.krId}/nudge`, { note: "请 Owner 验收" }, OWNER_PEER);
@@ -1429,7 +1491,7 @@ async function main() {
         const evClosed = countType("patrol.followup.closed");
         const evNudged = countType("project.kr.nudged");
         eq(evCreated, 6, "created events: A, B, A2, overlap, batch C1, batch C2");
-        eq(evUrged, 3, "urged events: three successful explicit re-urges");
+        eq(evUrged, 4, "urged events: failed-delivery retry + three successful explicit re-urges");
         eq(evGoal, 2, "goal_formed events: fresh proposal (B) + new KR (A)");
         eq(evExplained, 1, "explained event: A no_goal");
         eq(evClosed, 3, "closed events: A, B, overlap");
@@ -1458,6 +1520,13 @@ async function main() {
         const goalPayload = JSON.parse(String(goalEv.payload));
         eq(goalPayload.refKind, "kr_proposal", "proposal-based goal records refKind=kr_proposal");
         ok(String(goalEv.refs).includes("patrol_followup"), "goal_formed event refs patrol_followup");
+        const retryEvRows = db.prepare("SELECT * FROM sf_events WHERE type = 'patrol.followup.urged'").all()
+          .filter((row) => JSON.parse(String(row.payload)).retryAfterFailedDelivery === true);
+        eq(retryEvRows.length, 1, "retry after failed delivery is a first-class audited urge event");
+        ok(String(retryEvRows[0].refs).includes("room_message") && String(retryEvRows[0].refs).includes("patrol_followup"), "retry event refs room_message + patrol_followup");
+        const retryAudit = db.prepare("SELECT * FROM sf_audit WHERE action = 'patrol.followup.urge' AND decision = 'allow' AND reason LIKE 'retry_after_failed_delivery %'").all();
+        eq(retryAudit.length, 1, "retry allow audit records retry_after_failed_delivery");
+        eq(String(retryAudit[0].event_id ?? ""), String(retryEvRows[0].event_id ?? ""), "retry audit links the urge event");
         const closedEv = db.prepare("SELECT * FROM sf_events WHERE type = 'patrol.followup.closed' AND payload LIKE ?").get(`%${S.followups.A.followupId}%`);
         ok(closedEv, "closed event for A exists");
         const closedPayload = JSON.parse(String(closedEv.payload));
@@ -1538,6 +1607,147 @@ async function main() {
       const detailAfter = expectOk(engine.getProjectDetail(P1.key), "detail after membership removal");
       eq(detailAfter.memberships.some((m) => m.membershipId === S.mem.leaderA.membershipId), false, "removed membership no longer in active detail (cache invalidated)");
       ok(detailAfter.memberships.some((m) => m.membershipId === S.mem.ownerBot.membershipId), "owner bot membership still active");
+    });
+
+    // ═══════════════════════════════════════════════════════════════════════════════════════
+    // T9 (P2-3). goalRef live projection: approve → active KR; achieved; reject; supersede; missing
+    // ═══════════════════════════════════════════════════════════════════════════════════════
+    await test("T9. P2-3 goalRef live projection: approve→live KR active/achieved lifecycle, reject→rejected, supersede→superseded, missing marker", async () => {
+      const { P1 } = S.projects;
+      const { B: streamB } = S.streams;
+      const { leaderB } = S.bots;
+      const base1 = `/projects/${P1.key}`;
+      dispatch.mode = "queued";
+      dispatch.reason = "";
+      let seq = 0;
+      const respondAsLeaderB = async (followupId, proposalId) => {
+        seq += 1;
+        return await tool("superfish_respond_patrol_followup", {
+          followupId, outcome: "goal_formed", goalRef: { kind: "key_result", id: proposalId },
+        }, { callId: `call-lb-t9-${seq}`, agent: { id: "patrol-host-lb" } });
+      };
+      const proposeAsLeaderB = (over) => expectOk(engine.proposeKeyResult({
+        projectKey: P1.key, title: "T9 主线B新目标提案", deliverable: "T9 交付物", visibleOutcome: "T9 可见成果", acceptance: "T9 验收标准",
+        requiredKinds: ["link"], streamId: streamB.streamId, rationale: "T9 live projection", proposedById: leaderB.botId, proposedByKind: "bot",
+        actorId: leaderB.botId, actorKind: "bot", ...over,
+      }), "T9 leaderB proposal");
+      const readGoalRef = (res, label) => expectOk(res, `T9 ${label}`).goalRef;
+
+      // ---- approve path: goal_formed → Owner approves → goalRef shows the LIVE active KR ----
+      let res = await http("POST", `${base1}/patrol-followups`, { reminderKey: S.reminders.B.reminderKey }, OWNER_PEER);
+      eq(res.statusCode, 201, `T9 create B2: ${JSON.stringify(res.json).slice(0, 240)}`);
+      const B2 = res.json.data.followup;
+      eq(B2.assigneeBotId, leaderB.botId, "B2 assigned to the active stream-B leader");
+      const propA = proposeAsLeaderB({ title: "T9 提案A：认可后 goalRef 必须转活跃 KR" });
+      eq(propA.status, "proposed");
+      let rr = await respondAsLeaderB(B2.followupId, propA.proposalId);
+      eq(rr.ok, true, `T9 goal_formed via proposal A: ${JSON.stringify(rr).slice(0, 240)}`);
+      eq(rr.followup.goalRef?.refType, "kr_proposal");
+      eq(rr.followup.goalRef?.status, "proposed");
+      eq(rr.followup.goalRef?.lifecycle, null);
+      eq(rr.followup.goalRef?.title, propA.title);
+      res = await http("POST", `${base1}/key-result-proposals/${propA.proposalId}/approve`, { note: "T9 认可提案 A" }, OWNER_PEER);
+      eq(res.statusCode, 200, `T9 approve proposal A: ${JSON.stringify(res.json).slice(0, 220)}`);
+      const krNew = res.json.data.keyResult;
+      eq(krNew.lifecycle, "active");
+      const liveA = readGoalRef(engine.getPatrolFollowup(B2.followupId), "get B2 after approve");
+      eq(liveA?.refType, "kr", "approved proposal's goalRef now resolves to the KR");
+      eq(liveA?.id, krNew.krId, "goalRef.id is the live KR id");
+      eq(liveA?.krId, krNew.krId);
+      eq(liveA?.proposalId, propA.proposalId, "originating proposalId retained for traceability");
+      eq(liveA?.lifecycle, "active", "goalRef.lifecycle reflects the live KR lifecycle");
+      eq(liveA?.status, krNew.status, "goalRef.status reflects the live KR status");
+      eq(liveA?.title, krNew.title, "goalRef.title reflects the live KR title");
+      const listA = expectOk(engine.listPatrolFollowups(P1.key, { status: "all" }), "T9 list after approve");
+      const listedA = listA.followups.find((f) => f.followupId === B2.followupId);
+      eq(listedA?.goalRef?.lifecycle, "active", "listPatrolFollowups goalRef is live after approve");
+      eq(listedA?.goalRef?.krId, krNew.krId);
+      eq(listedA?.goalRef?.refType, "kr");
+      const httpList = await http("GET", `${base1}/patrol-followups?status=all`, undefined, OWNER_PEER);
+      eq(httpList.statusCode, 200);
+      const httpListed = httpList.json.data.followups.find((f) => f.followupId === B2.followupId);
+      eq(httpListed?.goalRef?.lifecycle, "active", "HTTP list goalRef is live after approve");
+      eq(httpListed?.goalRef?.title, krNew.title);
+      // The live projection keeps tracking the same KR through later lifecycle changes.
+      const t9Sub = expectOk(engine.submitKeyResultDelivery({
+        projectKey: P1.key, krId: krNew.krId, kind: "link", target: "https://example.com/t9-achieved",
+        actorId: "owner", actorKind: "human", humanApprovalVerified: true,
+      }), "T9 owner submits delivery");
+      eq(readGoalRef(engine.getPatrolFollowup(B2.followupId), "B2 after delivery submit")?.lifecycle, "pending_acceptance", "goalRef tracks pending_acceptance");
+      expectOk(engine.acceptKeyResultDelivery({
+        projectKey: P1.key, krId: krNew.krId, deliveryId: t9Sub.delivery.deliveryId,
+        actorId: "owner", actorKind: "human", humanApprovalVerified: true,
+      }), "T9 owner accepts delivery");
+      eq(readGoalRef(engine.getPatrolFollowup(B2.followupId), "B2 after accept")?.lifecycle, "achieved", "goalRef live-updates again to achieved");
+      res = await http("POST", `${base1}/patrol-followups/${B2.followupId}/close`, { reason: "goal_formed", note: "T9 after approve" }, OWNER_PEER);
+      eq(res.statusCode, 200, "T9 close B2");
+
+      // ---- reject path: goal_formed → Owner rejects → goalRef.status becomes rejected ----
+      res = await http("POST", `${base1}/patrol-followups`, { reminderKey: S.reminders.B.reminderKey }, OWNER_PEER);
+      eq(res.statusCode, 201, `T9 create B3: ${JSON.stringify(res.json).slice(0, 200)}`);
+      const B3 = res.json.data.followup;
+      const propB = proposeAsLeaderB({ title: "T9 提案B：Owner 驳回后的 goalRef" });
+      rr = await respondAsLeaderB(B3.followupId, propB.proposalId);
+      eq(rr.ok, true, `T9 goal_formed via proposal B: ${JSON.stringify(rr).slice(0, 240)}`);
+      res = await http("POST", `${base1}/key-result-proposals/${propB.proposalId}/reject`, { note: "T9 驳回提案 B" }, OWNER_PEER);
+      eq(res.statusCode, 200, `T9 reject proposal B: ${JSON.stringify(res.json).slice(0, 200)}`);
+      const rejRef = readGoalRef(engine.getPatrolFollowup(B3.followupId), "B3 after reject");
+      eq(rejRef?.refType, "kr_proposal", "rejected proposal remains a proposal ref");
+      eq(rejRef?.status, "rejected", "goalRef.status is rejected (not the stale proposed state)");
+      eq(rejRef?.lifecycle, null);
+      eq(rejRef?.title, propB.title, "rejected proposal title preserved");
+      eq(rejRef?.proposalId, propB.proposalId);
+      eq(rejRef?.krId, null, "rejected create proposal has no KR");
+      const listB = expectOk(engine.listPatrolFollowups(P1.key, { status: "all" }), "T9 list after reject");
+      eq(listB.followups.find((f) => f.followupId === B3.followupId)?.goalRef?.status, "rejected", "list reflects rejected immediately");
+      res = await http("POST", `${base1}/patrol-followups/${B3.followupId}/close`, { reason: "dismissed", note: "T9 after reject" }, OWNER_PEER);
+      eq(res.statusCode, 200, "T9 close B3");
+
+      // ---- supersede path: goal_formed via revise proposal → Owner direct edit supersedes it ----
+      const krSupRes = await http("POST", `${base1}/key-results`, {
+        title: "T9 待修订 KR", deliverable: "T9 d", visibleOutcome: "T9 v", acceptance: "T9 a", requiredKinds: ["link"], streamId: streamB.streamId,
+      }, OWNER_PEER);
+      eq(krSupRes.statusCode, 201, `T9 create supersede KR: ${JSON.stringify(krSupRes.json).slice(0, 200)}`);
+      const krSup = krSupRes.json.data;
+      res = await http("POST", `${base1}/patrol-followups`, { reminderKey: S.reminders.B.reminderKey }, OWNER_PEER);
+      eq(res.statusCode, 201, `T9 create B4: ${JSON.stringify(res.json).slice(0, 200)}`);
+      const B4 = res.json.data.followup;
+      const propC = proposeAsLeaderB({ krId: krSup.krId, baseVersion: krSup.version, title: "T9 提案C：将被直接编辑 supersede" });
+      eq(propC.kind, "revise");
+      rr = await respondAsLeaderB(B4.followupId, propC.proposalId);
+      eq(rr.ok, true, `T9 goal_formed via proposal C: ${JSON.stringify(rr).slice(0, 240)}`);
+      eq(rr.followup.goalRef?.refType, "kr_proposal");
+      eq(rr.followup.goalRef?.status, "proposed");
+      eq(rr.followup.goalRef?.krId, krSup.krId);
+      res = await http("PATCH", `${base1}/key-results/${krSup.krId}`, { baseVersion: krSup.version, title: "T9 Owner 直接编辑后 KR" }, OWNER_PEER);
+      eq(res.statusCode, 200, `T9 direct edit: ${JSON.stringify(res.json).slice(0, 200)}`);
+      const supRef = readGoalRef(engine.getPatrolFollowup(B4.followupId), "B4 after direct edit");
+      eq(supRef?.refType, "kr_proposal");
+      eq(supRef?.status, "superseded", "goalRef.status live-updates to superseded after the direct edit");
+      eq(supRef?.lifecycle, null);
+      eq(supRef?.title, propC.title, "superseded proposal keeps its original title");
+      eq(supRef?.proposalId, propC.proposalId);
+      eq(supRef?.krId, krSup.krId, "superseded revise proposal still points at its KR id");
+      eq(expectOk(engine.getKeyResult(krSup.krId), "T9 KR after direct edit").title, "T9 Owner 直接编辑后 KR");
+      const listC = expectOk(engine.listPatrolFollowups(P1.key, { status: "all" }), "T9 list after supersede");
+      eq(listC.followups.find((f) => f.followupId === B4.followupId)?.goalRef?.status, "superseded", "list reflects superseded immediately");
+
+      // ---- missing target: deleted/invalid reference is explicitly marked, never shown active ----
+      {
+        const wdb = new DatabaseSync(join(S.dir, "control.sqlite"));
+        try {
+          wdb.prepare("UPDATE sf_patrol_followups SET goal_ref_id = 'kr_t9_deleted_target' WHERE followup_id = ?").run(B4.followupId);
+        } finally {
+          wdb.close();
+        }
+      }
+      const missingRef = readGoalRef(engine.getPatrolFollowup(B4.followupId), "B4 after target removed");
+      eq(missingRef?.lifecycle, "missing", "deleted/missing target is marked, never shown as active");
+      eq(missingRef?.status, "missing");
+      eq(missingRef?.title, null);
+      eq(missingRef?.refType, "kr");
+      eq(missingRef?.krId, null);
+      eq(missingRef?.proposalId, null);
     });
   } finally {
     try { handle.dispose(); } catch { /* ignore */ }

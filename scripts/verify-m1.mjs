@@ -568,7 +568,7 @@ await test("6. Project delete: confirmation gate, human gate, L2 deny, full 11-t
       acceptance: "验收通过",
       requiredKinds: ["link"],
       actorKind: "human",
-      actorId: "owner",
+      actorId: "owner", humanApprovalVerified: true,
     });
     assert.equal(seededKr.ok, true, `createKeyResult for delete fixture failed: ${seededKr.code ?? ""} ${seededKr.message ?? ""}`);
     engine.saveProjectGoal(proj.key, "总目标", "# 目标正文", "owner");
