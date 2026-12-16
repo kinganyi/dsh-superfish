@@ -2190,3 +2190,97 @@ export function removeProjectRoot(
 ): Promise<FetchResult<ProjectSummaryDto>> {
   return fetchSuperfish(krPath(projectKey, `/roots/${encodeURIComponent(rootId)}`), { method: "DELETE" });
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// v3.1 Patrol reminders & persistent follow-ups — Owner-only writes.
+// Types mirror `src/domain/patrol-followups.ts`; views are returned unchanged
+// inside the existing `FetchResult` envelope, so backend error codes
+// (REMINDER_STALE / NO_ASSIGNEE / URGE_COOLDOWN / URGE_LIMIT / OWNER_REQUIRED …)
+// pass through to the panel without translation.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type PatrolFollowupStatusDto = import("../domain/patrol-followups.ts").PatrolFollowupStatus;
+export type PatrolReminderKindDto = import("../domain/patrol-followups.ts").PatrolReminderKind;
+export type PatrolAssigneeRoleDto = import("../domain/patrol-followups.ts").PatrolAssigneeRole;
+export type PatrolCloseReasonDto = import("../domain/patrol-followups.ts").PatrolCloseReason;
+export type PatrolAssigneeDto = import("../domain/patrol-followups.ts").PatrolAssignee;
+export type PatrolReminderDto = import("../domain/patrol-followups.ts").PatrolReminder;
+export type PatrolGoalRefDto = import("../domain/patrol-followups.ts").PatrolGoalRef;
+export type PatrolUrgeDto = import("../domain/patrol-followups.ts").PatrolUrgeView;
+export type PatrolFollowupDto = import("../domain/patrol-followups.ts").PatrolFollowupView;
+export type PatrolFollowupsViewDto = import("../domain/patrol-followups.ts").PatrolFollowupsView;
+export type PatrolFollowupCreateResultDto = import("../domain/patrol-followups.ts").PatrolFollowupCreateResult;
+export type PatrolFollowupUrgeResultDto = import("../domain/patrol-followups.ts").PatrolFollowupCreateResult;
+export type PatrolFollowupBatchItemDto = import("../domain/patrol-followups.ts").PatrolFollowupBatchItem;
+export type PatrolFollowupBatchResultDto = import("../domain/patrol-followups.ts").PatrolFollowupBatchResult;
+
+/** Body for POST /projects/:key/patrol-followups/batch (all:true or a non-empty reminderKeys list). */
+export interface PatrolFollowupBatchRequestDto {
+  readonly reminderKeys?: readonly string[];
+  readonly all?: boolean;
+}
+
+/** Body for POST /projects/:key/patrol-followups/:id/close. */
+export interface PatrolFollowupCloseInputDto {
+  readonly reason: PatrolCloseReasonDto;
+  readonly note?: string;
+}
+
+/** Close response: `data.followup` is canonical (follow-up fields are also spread at `data`). */
+export interface PatrolFollowupCloseResultDto {
+  readonly followup: PatrolFollowupDto;
+}
+
+/** GET /projects/:key/patrol-followups?status=active|all — derived reminders + persisted follow-ups. */
+export function listPatrolFollowups(
+  projectKey: string,
+  status?: "active" | "all",
+): Promise<FetchResult<PatrolFollowupsViewDto>> {
+  const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+  return fetchSuperfish<PatrolFollowupsViewDto>(krPath(projectKey, `/patrol-followups${qs}`));
+}
+
+/** POST /projects/:key/patrol-followups {reminderKey} — one follow-up (HTTP 200 = deduped existing active row). */
+export function createPatrolFollowup(
+  projectKey: string,
+  reminderKey: string,
+): Promise<FetchResult<PatrolFollowupCreateResultDto>> {
+  return fetchSuperfish<PatrolFollowupCreateResultDto>(
+    krPath(projectKey, "/patrol-followups"),
+    jsonRequestInit({ reminderKey }),
+  );
+}
+
+/** POST /projects/:key/patrol-followups/batch {reminderKeys?, all?} — per-item results; failures are listed in `items`. */
+export function createPatrolFollowupsBatch(
+  projectKey: string,
+  body: PatrolFollowupBatchRequestDto,
+): Promise<FetchResult<PatrolFollowupBatchResultDto>> {
+  return fetchSuperfish<PatrolFollowupBatchResultDto>(
+    krPath(projectKey, "/patrol-followups/batch"),
+    jsonRequestInit(body),
+  );
+}
+
+/** POST /projects/:key/patrol-followups/:id/urge {} — Owner re-urge; 429/409 codes/messages pass through. */
+export function urgePatrolFollowup(
+  projectKey: string,
+  followupId: string,
+): Promise<FetchResult<PatrolFollowupUrgeResultDto>> {
+  return fetchSuperfish<PatrolFollowupUrgeResultDto>(
+    krPath(projectKey, `/patrol-followups/${encodeURIComponent(followupId)}/urge`),
+    jsonRequestInit({}),
+  );
+}
+
+/** POST /projects/:key/patrol-followups/:id/close {reason, note?} — Owner closes; `data.followup` is canonical. */
+export function closePatrolFollowup(
+  projectKey: string,
+  followupId: string,
+  body: PatrolFollowupCloseInputDto,
+): Promise<FetchResult<PatrolFollowupCloseResultDto>> {
+  return fetchSuperfish<PatrolFollowupCloseResultDto>(
+    krPath(projectKey, `/patrol-followups/${encodeURIComponent(followupId)}/close`),
+    jsonRequestInit(body),
+  );
+}
