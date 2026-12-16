@@ -160,6 +160,35 @@ await test("T1. control v9: host_archived/host_blank NOT NULL DEFAULT 0 + visibl
       db.exec("ALTER TABLE sf_function_revisions DROP COLUMN does_not_cover_json");
       db.exec("ALTER TABLE sf_function_revisions DROP COLUMN boundary_snapshot_at");
       db.exec("DROP TABLE sf_function_outcome_samples");
+      // v3.1 KR governance (0013): strip its additive tables/indexes/columns too so the
+      // rewound v8 schema replays 0009..0013 cleanly instead of hitting duplicate column names.
+      db.exec("DROP INDEX IF EXISTS idx_sf_kr_deliveries_project");
+      db.exec("DROP INDEX IF EXISTS idx_sf_kr_deliveries_kr");
+      db.exec("DROP TABLE IF EXISTS sf_kr_deliveries");
+      db.exec("DROP INDEX IF EXISTS idx_sf_kr_proposals_kr");
+      db.exec("DROP INDEX IF EXISTS idx_sf_kr_proposals_project");
+      db.exec("DROP TABLE IF EXISTS sf_kr_proposals");
+      db.exec("DROP INDEX IF EXISTS idx_sf_project_roots_purpose");
+      db.exec("ALTER TABLE sf_project_roots DROP COLUMN purpose");
+      db.exec("DROP INDEX IF EXISTS idx_sf_project_kr_source_proposal");
+      db.exec("DROP INDEX IF EXISTS idx_sf_project_kr_lifecycle");
+      for (const col of [
+        "lifecycle",
+        "version",
+        "deliverable",
+        "visible_outcome",
+        "deliverable_spec_json",
+        "approved_by",
+        "approved_at",
+        "achieved_by",
+        "achieved_at",
+        "due_at",
+        "source_proposal_id",
+        "retired_by",
+        "retired_at",
+      ]) {
+        db.exec(`ALTER TABLE sf_project_key_results DROP COLUMN ${col}`);
+      }
       db.prepare("DELETE FROM sf_migrations WHERE version >= 9").run();
       db.exec("PRAGMA user_version = 8");
     } finally {

@@ -315,6 +315,35 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       ctrl.exec("ALTER TABLE sf_function_revisions DROP COLUMN does_not_cover_json;");
       ctrl.exec("ALTER TABLE sf_function_revisions DROP COLUMN boundary_snapshot_at;");
       ctrl.exec("DROP TABLE IF EXISTS sf_function_outcome_samples;");
+      // v3.1 KR governance (0013): strip its additive tables/indexes/columns before rewinding
+      // to v5 so the replay of 0006..0013 does not hit "duplicate column name: lifecycle".
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_kr_deliveries_project;");
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_kr_deliveries_kr;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_kr_deliveries;");
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_kr_proposals_kr;");
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_kr_proposals_project;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_kr_proposals;");
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_project_roots_purpose;");
+      ctrl.exec("ALTER TABLE sf_project_roots DROP COLUMN purpose;");
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_project_kr_source_proposal;");
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_project_kr_lifecycle;");
+      for (const col of [
+        "lifecycle",
+        "version",
+        "deliverable",
+        "visible_outcome",
+        "deliverable_spec_json",
+        "approved_by",
+        "approved_at",
+        "achieved_by",
+        "achieved_at",
+        "due_at",
+        "source_proposal_id",
+        "retired_by",
+        "retired_at",
+      ]) {
+        ctrl.exec(`ALTER TABLE sf_project_key_results DROP COLUMN ${col};`);
+      }
       ctrl.exec(`
         CREATE TABLE sf_analysis_batches_v5 (
           batch_id            TEXT PRIMARY KEY,
