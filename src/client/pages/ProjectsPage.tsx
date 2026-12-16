@@ -23,7 +23,7 @@ import {
   ErrorBanner,
   StatusDot,
 } from "../components/Primitives.tsx";
-import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
+import { ProjectSwitcher, type ProjectSwitcherOption } from "../components/ProjectSwitcher.tsx";
 import { peekSuperfishCache, uiMemory } from "../cache.ts";
 import { usePolling } from "../hooks/usePolling.ts";
 import { GoalProposalBanner } from "./projects/GoalProposalBanner.tsx";
@@ -338,7 +338,12 @@ export function ProjectsPage(props: {
     async () => {
       if (!selectedKey || selectedKey !== selectedProjectRef.current) return;
       const roomSeq = roomSeqRef.current;
+      const unassignedPromise = fetchSuperfish<readonly SessionDto[]>("/sessions?unassigned=1");
       const data = await loadRoster(selectedKey, true);
+      const unassignedRes = await unassignedPromise;
+      if (unassignedRes.ok && selectedProjectRef.current === selectedKey) {
+        setUnassigned(unassignedRes.data);
+      }
       if (!data || roomSeq !== roomSeqRef.current) return;
       const roomId = selectedRoomRef.current;
       const mainRoomId = data.steeringRoom?.roomId ?? null;
@@ -380,7 +385,7 @@ export function ProjectsPage(props: {
     props.onOverviewChanged?.();
   }, [loadList, loadDetail, selectedKey, props.onOverviewChanged]);
 
-  const projectOptions: SfSelectOption[] = useMemo(
+  const projectOptions: ProjectSwitcherOption[] = useMemo(
     () =>
       projects.map((p) => ({
         value: p.key,
@@ -426,8 +431,8 @@ export function ProjectsPage(props: {
     <div className="sf-page sf-project">
       <style>{projectStyles}</style>
       <Seascape zone="warroom" title={projectOptions.length ?
-        <SfSelect ariaLabel="切换项目" value={selectedKey} options={projectOptions} onChange={setSelectedKey}
-          placeholder="选择项目"/> : loading ? "正在读取项目…" : "项目跟进"}
+        <ProjectSwitcher ariaLabel="切换项目" value={selectedKey} options={projectOptions} onChange={setSelectedKey}
+          onCreate={() => openDrawer("create")} placeholder="选择项目"/> : loading ? "正在读取项目…" : "项目跟进"}
         subtitle={projectReady && <>
           <StatusDot tone={STATUS_ZH[project.status]?.tone ?? "neutral"}/>
           {STATUS_ZH[project.status]?.label ?? project.status}
@@ -439,10 +444,16 @@ export function ProjectsPage(props: {
         actions={<>
           {projectReady && <>
             <button className="sf-btn sf-btn-sm sf-btn-primary" type="button" onClick={()=>openDrawer("goal")}><Glyph name="prefs" size={14}/>目标文档</button>
+            <button className="sf-btn sf-btn-sm sf-btn-ghost" type="button" onClick={()=>openDrawer("sessions")}
+              title="管理本项目会话，认领尚未归属项目的会话">
+              <Glyph name="users" size={14}/>会话归属{unassigned.length > 0 && ` · ${unassigned.length} 待领`}
+            </button>
             <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("roster")}><Glyph name="users" size={14}/>花名册 {memberships.filter(m=>m.status==="active").length}</button>
             <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("settings")}><Glyph name="settings" size={14}/>项目设置</button>
           </>}
-          <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("create")}><Glyph name="plus" size={14}/>新建项目</button>
+          {projectOptions.length === 0 && (
+            <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("create")}><Glyph name="plus" size={14}/>新建项目</button>
+          )}
         </>} />
       {!drawerOpen && feedback}
       {!projectReady && !error && (loading || selectedKey ?
@@ -620,10 +631,6 @@ export function ProjectsPage(props: {
                   <Glyph name={icon}/>{label}<small>{count}</small>
                 </button>)}
                 {view === "streams" && <div className="sf-stream-actions">
-                  <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" onClick={() => openDrawer("sessions")}
-                    title="管理本项目会话，认领尚未归属项目的会话">
-                    会话归属{unassigned.length > 0 && ` · ${unassigned.length} 待领`}
-                  </button>
                   <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("streams")}>
                     <Glyph name={detail.streams.length ? "settings" : "plus"} size={14}/>
                     {detail.streams.length ? "管理工作线" : "新建工作线"}
@@ -631,7 +638,7 @@ export function ProjectsPage(props: {
                 </div>}
               </div>
               <section hidden={view !== "streams"} aria-label="工作线与会话">
-                <SessionLog key={project.key} detail={detail} bots={bots} manage={() => openDrawer("sessions")}
+                <SessionLog key={project.key} detail={detail} bots={bots} memberships={memberships} manage={() => openDrawer("sessions")}
                   openSession={props.openSession} />
               </section>
 

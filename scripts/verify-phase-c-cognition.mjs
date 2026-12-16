@@ -1569,7 +1569,7 @@ await test("T9. Phase B P0 regressions: fail-closed owner gate, m4 bot scope_kin
   const engine = new SuperfishEngine(st);
   try {
     const bot = engine.createBot({ name: "P0回归BOT" }, "owner").data;
-    const proj = engine.createProject({ name: "P0回归项目", type: "code", defaultBotId: bot.botId }, "owner").data;
+    const proj = engine.createProject({ name: "P0回归项目", type: "code" }, "owner").data;
     const roomId = engine.getProjectDetail(proj.key).data.steeringRoom.roomId;
 
     // 9a. panel-routes with allowUnauthenticatedLocalOwner=false & peer=undefined MUST return 403 OWNER_REQUIRED
@@ -1697,7 +1697,7 @@ await test("T10. Blind review adversarial probes: R1 readonly-POST side-effect l
     const engine = new SuperfishEngine(st);
     try {
       const bot = engine.createBot({ name: "R1安全探针BOT" }, "owner").data;
-      const proj = engine.createProject({ name: "R1安全探针项目", type: "code", defaultBotId: bot.botId }, "owner").data;
+      const proj = engine.createProject({ name: "R1安全探针项目", type: "code" }, "owner").data;
       const memRes = engine.writeMemory({
         scopeKind: "bot",
         scopeId: bot.botId,

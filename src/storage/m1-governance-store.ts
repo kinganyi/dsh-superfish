@@ -160,20 +160,23 @@ export class M1GovernanceStore {
         }
       }
 
-      if (params.sessionUid !== undefined && params.sessionUid !== null && params.sessionUid.trim().length > 0) {
-        const sess = this.db
-          .prepare("SELECT session_uid FROM sf_sessions WHERE session_uid = ?")
-          .get(params.sessionUid.trim());
-        if (!sess) {
-          throw new Error(`SESSION_NOT_FOUND: 会话 "${params.sessionUid}" 不存在`);
-        }
-      }
       const cleanSessionUid =
         params.sessionUid === undefined
           ? undefined
           : params.sessionUid === null || params.sessionUid.trim().length === 0
             ? null
             : params.sessionUid.trim();
+      if (cleanSessionUid) {
+        const sess = this.db
+          .prepare("SELECT session_uid, bot_id FROM sf_sessions WHERE session_uid = ?")
+          .get(cleanSessionUid);
+        if (!sess) {
+          throw new Error(`SESSION_NOT_FOUND: 会话 "${cleanSessionUid}" 不存在`);
+        }
+        if (String(sess.bot_id) !== params.botId) {
+          throw new Error(`SESSION_BOT_MISMATCH: 会话 "${cleanSessionUid}" 不属于 BOT "${params.botId}"`);
+        }
+      }
 
       const presetId =
         typeof params.presetId === "string" && params.presetId.trim().length > 0
@@ -232,6 +235,13 @@ export class M1GovernanceStore {
         this.db
           .prepare("UPDATE sf_projects SET default_bot_id = ?, updated_at = ? WHERE project_id = ?")
           .run(params.botId, now, proj.projectId);
+        if (cleanSessionUid) {
+          // Dual-write the bound session into the role's project/scope so a bound membership and
+          // the session row can never disagree about project/stream ownership.
+          this.db
+            .prepare("UPDATE sf_sessions SET project_id = ?, stream_id = NULL, last_seen_at = ? WHERE session_uid = ?")
+            .run(proj.projectId, now, cleanSessionUid);
+        }
         return targetId;
       }
 
@@ -282,6 +292,11 @@ export class M1GovernanceStore {
         this.db
           .prepare("UPDATE sf_streams SET leader_bot_id = ?, leader_session_uid = ? WHERE stream_id = ? AND project_id = ?")
           .run(params.botId, nextLeaderSessionUid, streamId, proj.projectId);
+        if (cleanSessionUid) {
+          this.db
+            .prepare("UPDATE sf_sessions SET project_id = ?, stream_id = ?, last_seen_at = ? WHERE session_uid = ?")
+            .run(proj.projectId, streamId, now, cleanSessionUid);
+        }
         return targetId;
       }
 
@@ -307,6 +322,11 @@ export class M1GovernanceStore {
              WHERE membership_id = ?`,
           )
           .run(nextSess, presetId, title, assignedBy, now, targetId);
+        if (cleanSessionUid) {
+          this.db
+            .prepare("UPDATE sf_sessions SET project_id = ?, stream_id = ?, last_seen_at = ? WHERE session_uid = ?")
+            .run(proj.projectId, streamId, now, cleanSessionUid);
+        }
         return targetId;
       }
 
@@ -318,6 +338,11 @@ export class M1GovernanceStore {
            VALUES (?, ?, ?, ?, 'worker', ?, ?, ?, 'active', ?, ?, ?)`,
         )
         .run(targetId, proj.projectId, streamId, params.botId, cleanSessionUid ?? null, presetId, title, assignedBy, now, now);
+      if (cleanSessionUid) {
+        this.db
+          .prepare("UPDATE sf_sessions SET project_id = ?, stream_id = ?, last_seen_at = ? WHERE session_uid = ?")
+          .run(proj.projectId, streamId, now, cleanSessionUid);
+      }
       return targetId;
     });
 
@@ -348,6 +373,12 @@ export class M1GovernanceStore {
         this.db
           .prepare("UPDATE sf_streams SET leader_session_uid = ? WHERE stream_id = ? AND project_id = ?")
           .run(cleanSess, String(row.stream_id), String(row.project_id));
+      }
+      if (cleanSess) {
+        const nextStreamId = String(row.role) === "pm" ? null : (row.stream_id ? String(row.stream_id) : null);
+        this.db
+          .prepare("UPDATE sf_sessions SET project_id = ?, stream_id = ?, last_seen_at = ? WHERE session_uid = ?")
+          .run(String(row.project_id), nextStreamId, now, cleanSess);
       }
       return true;
     });

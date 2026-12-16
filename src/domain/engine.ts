@@ -87,6 +87,33 @@ import type {
   ProjectMembershipView,
   RoomSteeringHopStats,
 } from "./project-governance.ts";
+import {
+  normalizeBotName,
+  normalizeSessionTitle,
+  validateProjectRoleProvisionDraft,
+  type NormalizedProjectRoleProvision,
+} from "./role-provisioning.ts";
+
+function mapRoleProvisionError(err: unknown): DomainResult<ProjectMembershipView> {
+  const msg = err instanceof Error ? err.message : String(err);
+  const codes = [
+    "BOT_NOT_FOUND",
+    "BOT_RETIRED",
+    "STREAM_NOT_FOUND",
+    "STREAM_REQUIRED",
+    "SESSION_NOT_FOUND",
+    "SESSION_BOT_MISMATCH",
+    "SESSION_ALREADY_BOUND",
+    "SESSION_CLOSED",
+    "SESSION_ARCHIVED",
+  ];
+  for (const code of codes) {
+    if (msg.startsWith(code + ":")) {
+      return errResult(code, msg.slice(code.length + 1).trim());
+    }
+  }
+  return errResult("ROLE_ASSIGN_FAILED", msg);
+}
 import type {
   AssignProjectRoleInput,
   AttentionItemView,
@@ -300,6 +327,13 @@ function resolveAttributionEnvelope(defaults: {
       ? defaults.override.delegationRef
       : (defaults.delegationRef ?? null);
   return { actorKind, actorId, onBehalfOf, recordedBy, delegationRef };
+}
+
+/** v3.1 owner-only BOT rename result (version untouched; no `bot.version_updated` event). */
+export interface BotRenameOutcome {
+  readonly bot: BotDetailView;
+  readonly previousName: string;
+  readonly changed: boolean;
 }
 
 export class SuperfishEngine {
@@ -729,6 +763,15 @@ export class SuperfishEngine {
     if (!input.name || input.name.trim().length === 0) {
       return errResult("INVALID_PROJECT_NAME", "项目名称不能为空");
     }
+    // v3.1 — no entry may mint an active PM membership without a native session. Creating a
+    // project together with a default PM must go through `SteeringDispatcher.provisionProject`
+    // (three-factor validation + spawn + commit + rollback of the whole project on failure).
+    if (typeof input.defaultBotId === "string" && input.defaultBotId.trim().length > 0) {
+      return errResult(
+        "PROVISION_REQUIRED",
+        "新建项目并任命默认项目经理必须同时提供 Bot、会话名与角色，并经统一 provisioning 拉起原生会话后写入（请使用项目创建编排入口）",
+      );
+    }
     const attr = resolveAttributionEnvelope({
       actorKind: options?.actorKind ?? "human",
       actorId,
@@ -739,7 +782,7 @@ export class SuperfishEngine {
     if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
     try {
       const created = this.storage.runControlTx(() => {
-        const proj = this.storage.createProject(input);
+        const proj = this.storage.createProject({ ...input, defaultBotId: null });
         const traceId = nextId("trace");
         const evt = this.storage.appendEvent({
           type: "project.created",
@@ -1110,6 +1153,14 @@ export class SuperfishEngine {
     if (!params.name || params.name.trim().length === 0) {
       return errResult("INVALID_STREAM_NAME", "工作线名称不能为空");
     }
+    // v3.1 — a leader membership may never be minted session-less. Stream creation with a
+    // leader goes through `SteeringDispatcher.provisionStream` (spawn/bind + compensate stream).
+    if (typeof params.leaderBotId === "string" && params.leaderBotId.trim().length > 0) {
+      return errResult(
+        "PROVISION_REQUIRED",
+        "新建工作线并任命负责人必须同时提供 Bot、会话名与角色（leader 还需工作线），并经统一 provisioning 绑定原生会话",
+      );
+    }
     const attr = resolveAttributionEnvelope({
       actorKind: params.actorKind ?? "panel",
       actorId: params.actorId,
@@ -1118,7 +1169,7 @@ export class SuperfishEngine {
     });
     try {
       const created = this.storage.runControlTx(() => {
-        const st = this.storage.createStream(params);
+        const st = this.storage.createStream({ ...params, leaderBotId: null });
         if (!st) return null;
         this.storage.appendEvent({
           type: "stream.created",
@@ -1147,7 +1198,10 @@ export class SuperfishEngine {
     actorId: string,
     leaderSessionUid?: string | null,
     options?: CallAttributionOptions,
+    sessionTitle?: string | null,
   ): DomainResult<StreamView> {
+    if (!projectKey || projectKey.trim().length === 0) return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    if (!streamId || streamId.trim().length === 0) return errResult("STREAM_REQUIRED", "缺少工作线标识");
     const attr = resolveAttributionEnvelope({
       actorKind: options?.actorKind ?? "human",
       actorId,
@@ -1155,8 +1209,100 @@ export class SuperfishEngine {
       override: options?.attribution,
     });
     try {
+      const cleanLeaderBotId =
+        typeof leaderBotId === "string" && leaderBotId.trim().length > 0 ? leaderBotId.trim() : null;
+      const detailRes = this.getProjectDetail(projectKey.trim());
+      if (!detailRes.ok) return errResult(detailRes.code, detailRes.message);
+      const detail = detailRes.data;
+      const before = this.storage.listProjectMemberships(detail.project.projectId);
+      const prevLeader = before.find((m) => m.role === "leader" && m.streamId === streamId.trim()) ?? null;
+      const prevSessionUid = prevLeader?.sessionUid ?? null;
+
+      if (cleanLeaderBotId) {
+        const draft = validateProjectRoleProvisionDraft({
+          botId: cleanLeaderBotId,
+          role: "leader",
+          streamId: streamId.trim(),
+          sessionTitle,
+          sessionUid: leaderSessionUid,
+        });
+        if (!draft.ok) return errResult(draft.code, draft.message);
+        if (!draft.value.sessionUid) {
+          return errResult(
+            "SESSION_REQUIRED",
+            "改派工作线负责人必须绑定原生会话：选择已有会话（leaderSessionUid）或通过统一 provisioning 拉起新会话（必填会话名）",
+          );
+        }
+        const check = this.validateProjectRoleProvision({
+          projectKey: detail.project.key,
+          botId: draft.value.botId,
+          role: "leader",
+          streamId: draft.value.streamId,
+          sessionTitle: draft.value.sessionTitle,
+          sessionUid: draft.value.sessionUid,
+        });
+        if (!check.ok) return errResult(check.code, check.message);
+        const sess = check.data.session!;
+        const updated = this.storage.runControlTx(() => {
+          const st = this.storage.updateStreamLeader(
+            detail.project.key,
+            streamId.trim(),
+            draft.value.botId,
+            draft.value.sessionUid,
+          );
+          if (!st) return null;
+          this.storage.upsertSession({
+            host: sess.host,
+            sessionId: sess.sessionId,
+            botId: draft.value.botId,
+            projectId: st.projectId,
+            streamId: st.streamId,
+            title: draft.value.sessionTitle,
+            status: sess.status,
+            skipAutoMatch: true,
+          });
+          const leaderTraceId = nextId("trace");
+          const leaderEvt = this.storage.appendEvent({
+            type: "stream.leader_assigned",
+            actor: { kind: attr.actorKind, id: attr.actorId },
+            subject: { kind: "stream", id: st.streamId },
+            payload: {
+              leaderBotId: st.leaderBotId,
+              leaderSessionUid: st.leaderSessionUid,
+              sessionTitle: draft.value.sessionTitle,
+              role: "leader",
+            },
+            refs: [
+              { kind: "project", id: st.projectId },
+              { kind: "stream", id: st.streamId },
+            ],
+            traceId: leaderTraceId,
+          });
+          this.storage.appendAudit({
+            actorKind: attr.actorKind,
+            actorId: attr.actorId,
+            action: "project.role.assign",
+            targetKind: "stream",
+            targetId: st.streamId,
+            decision: "allow",
+            reason: `role=leader,stream=${st.streamId},bot=${draft.value.botId}`,
+            traceId: leaderTraceId,
+            eventId: leaderEvt.eventId,
+            onBehalfOf: attr.onBehalfOf,
+            recordedBy: attr.recordedBy,
+            delegationRef: attr.delegationRef,
+          });
+          return st;
+        });
+        if (!updated) return errResult("STREAM_NOT_FOUND", "未找到对应工作线");
+        if (prevSessionUid && prevSessionUid !== draft.value.sessionUid) {
+          this.retireRoleSessionIfUnbound(prevSessionUid, "stream_leader_replaced");
+        }
+        return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+      }
+
       const updated = this.storage.runControlTx(() => {
-        const st = this.storage.updateStreamLeader(projectKey, streamId, leaderBotId, leaderSessionUid);
+        const st = this.storage.updateStreamLeader(projectKey.trim(), streamId.trim(), null, null);
         if (!st) return null;
         this.storage.appendEvent({
           type: "stream.leader_assigned",
@@ -1172,9 +1318,13 @@ export class SuperfishEngine {
         return st;
       });
       if (!updated) return errResult("STREAM_NOT_FOUND", "未找到对应工作线");
+      if (prevSessionUid) this.retireRoleSessionIfUnbound(prevSessionUid, "stream_leader_cleared");
       return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
-      return errResult("STREAM_LEADER_FAILED", err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("STREAM_NOT_FOUND:")) return errResult("STREAM_NOT_FOUND", msg.slice("STREAM_NOT_FOUND:".length).trim());
+      if (msg.startsWith("BOT_NOT_FOUND:")) return errResult("BOT_NOT_FOUND", msg.slice("BOT_NOT_FOUND:".length).trim());
+      return errResult("STREAM_LEADER_FAILED", msg);
     }
   }
 
@@ -1184,6 +1334,12 @@ export class SuperfishEngine {
     actorId: string,
     options?: CallAttributionOptions,
   ): DomainResult<ProjectSummaryView> {
+    if (typeof patch.defaultBotId === "string" && patch.defaultBotId.trim().length > 0) {
+      return errResult(
+        "PROVISION_REQUIRED",
+        "变更项目经理必须同时提供 Bot、会话名与角色，并经统一 provisioning 绑定原生会话后写入（请使用角色 provisioning 入口）",
+      );
+    }
     const attr = resolveAttributionEnvelope({
       actorKind: options?.actorKind ?? "human",
       actorId,
@@ -1191,6 +1347,14 @@ export class SuperfishEngine {
       override: options?.attribution,
     });
     try {
+      let prevPmSessionUid: string | null = null;
+      if (patch.defaultBotId === null) {
+        const detailRes = this.getProjectDetail(projectKey);
+        if (detailRes.ok) {
+          const pm = (detailRes.data.memberships ?? []).find((m) => m.role === "pm" && m.status === "active");
+          prevPmSessionUid = pm?.sessionUid ?? null;
+        }
+      }
       const updated = this.storage.runControlTx(() => {
         const proj = this.storage.setProjectGovernance(projectKey, patch);
         if (!proj) return null;
@@ -1210,6 +1374,9 @@ export class SuperfishEngine {
         return proj;
       });
       if (!updated) return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
+      if (patch.defaultBotId === null && prevPmSessionUid) {
+        this.retireRoleSessionIfUnbound(prevPmSessionUid, "project_pm_cleared");
+      }
       return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
       return errResult("PROJECT_GOVERNANCE_FAILED", err instanceof Error ? err.message : String(err));
@@ -1836,6 +2003,9 @@ export class SuperfishEngine {
       if (msg.startsWith("INVALID_STREAM:")) {
         return errResult("INVALID_STREAM", msg.slice("INVALID_STREAM:".length).trim());
       }
+      if (msg.startsWith("PM_SESSION_STREAM_FORBIDDEN:")) {
+        return errResult("PM_SESSION_STREAM_FORBIDDEN", msg.slice("PM_SESSION_STREAM_FORBIDDEN:".length).trim());
+      }
       return errResult("CLAIM_FAILED", msg);
     }
   }
@@ -2238,21 +2408,101 @@ export class SuperfishEngine {
     }
   }
 
-  assignProjectRole(
+  /**
+   * v3.1 — unified three-factor validation for every role provisioning entry
+   * (Bot + explicit session title + role; leader also requires a stream).
+   * Performs zero writes. `sessionUid` is optional here because the dispatcher orchestrator
+   * spawns a native session first; all commit paths then call `provisionProjectRole` with it.
+   */
+  validateProjectRoleProvision(
+    params: {
+      readonly projectKey?: string | null;
+      readonly projectId?: string | null;
+      readonly botId?: string | null;
+      readonly role?: string | null;
+      readonly streamId?: string | null;
+      readonly sessionTitle?: string | null;
+      readonly sessionUid?: string | null;
+    },
+  ): DomainResult<NormalizedProjectRoleProvision & { readonly projectId: string; readonly projectKey: string; readonly session: SessionView | null }> {
+    const draft = validateProjectRoleProvisionDraft(params);
+    if (!draft.ok) return errResult(draft.code, draft.message);
+    const v = draft.value;
+    const lookup = (params.projectKey ?? params.projectId ?? "").trim();
+    if (!lookup) return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    const detailRes = this.getProjectDetail(lookup);
+    if (!detailRes.ok) return errResult(detailRes.code, detailRes.message);
+    const detail = detailRes.data;
+    const projectId = detail.project.projectId;
+
+    const bot = this.storage.getBotDetail(v.botId);
+    if (!bot) return errResult("BOT_NOT_FOUND", `BOT "${v.botId}" 不存在`);
+    if (bot.status === "retired") return errResult("BOT_RETIRED", `BOT「${bot.name}」已退役，不能指派项目岗位`);
+
+    if (v.role !== "pm" && v.streamId) {
+      const stream = detail.streams.find((s) => s.streamId === v.streamId && s.status === "active");
+      if (!stream) return errResult("STREAM_NOT_FOUND", `工作线 "${v.streamId}" 不存在、不属于该项目或已归档`);
+    }
+
+    let session: SessionView | null = null;
+    if (v.sessionUid) {
+      const sessRes = this.getSessionByUid(v.sessionUid);
+      if (!sessRes.ok || !sessRes.data) return errResult("SESSION_NOT_FOUND", `会话 "${v.sessionUid}" 不存在`);
+      session = sessRes.data;
+      if (session.host !== "dsh") return errResult("SESSION_NOT_FOUND", "目标会话不是可见的 DSH 根会话");
+      if (session.botId !== v.botId) {
+        return errResult("SESSION_BOT_MISMATCH", `该会话属于其他 BOT（${session.botName || session.botId}），不能绑定到此岗位`);
+      }
+      if (session.projectId !== null && session.projectId !== projectId) {
+        return errResult("SESSION_PROJECT_CONFLICT", "该会话已归属其他项目，不能绑定到当前项目岗位");
+      }
+      if (session.status === "closed") return errResult("SESSION_CLOSED", "该会话已关闭，不能绑定到岗位");
+      if (session.hostArchived === true) return errResult("SESSION_ARCHIVED", "该会话已归档，不能绑定到岗位");
+
+      const before = this.storage.listProjectMemberships(projectId);
+      const slot = before.find((m) =>
+        v.role === "pm"
+          ? m.role === "pm"
+          : v.role === "leader"
+            ? m.role === "leader" && m.streamId === v.streamId
+            : m.role === "worker" && m.botId === v.botId && (m.streamId ?? null) === (v.streamId ?? null),
+      );
+      const occupants = this.storage.findMembershipsBySessionUid(v.sessionUid);
+      const foreign = occupants.find((o) => o.projectId !== projectId || o.membershipId !== slot?.membershipId);
+      if (foreign) {
+        return errResult(
+          "SESSION_ALREADY_BOUND",
+          `该会话已绑定到岗位 ${foreign.membershipId}（${foreign.botName} · ${foreign.role}），请先解除或选择其他会话`,
+        );
+      }
+    }
+
+    return okResult({
+      ...v,
+      projectId,
+      projectKey: detail.project.key,
+      session,
+    });
+  }
+
+  /**
+   * v3.1 — unified engine commit entry for project role provisioning.
+   * Requires a bound `sessionUid` (the dispatcher orchestrator spawns or resolves it first and
+   * compensates the session on failure). Atomically upserts the membership, attaches the session
+   * (project/stream/title), writes the event + four-cell audit, and retires the replaced session.
+   */
+  provisionProjectRole(
     params: AssignProjectRoleInput & CallAttributionOptions,
   ): DomainResult<ProjectMembershipView> {
-    if (!params.projectKey || params.projectKey.trim().length === 0) {
-      return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
-    }
-    if (!params.botId || params.botId.trim().length === 0) {
-      return errResult("INVALID_BOT_ID", "BOT 标识不能为空");
-    }
-    const validRoles: readonly ProjectMemberRole[] = ["pm", "leader", "worker"];
-    if (!validRoles.includes(params.role)) {
-      return errResult("INVALID_ROLE", `不支持的项目岗位角色：${String(params.role)}`);
-    }
-    if (params.role === "leader" && (!params.streamId || params.streamId.trim().length === 0)) {
-      return errResult("STREAM_REQUIRED", "指派工作线负责人（leader）必须指定 streamId");
+    const check = this.validateProjectRoleProvision(params);
+    if (!check.ok) return errResult(check.code, check.message);
+    const v = check.data;
+    const session = v.session;
+    if (!v.sessionUid || !session) {
+      return errResult(
+        "SESSION_REQUIRED",
+        "指派岗位必须同时绑定原生会话：请提供 sessionTitle 并由统一 provisioning 拉起新会话，或选择已有会话（sessionUid）",
+      );
     }
     const attr = resolveAttributionEnvelope({
       actorKind: params.actorKind ?? "human",
@@ -2265,18 +2515,41 @@ export class SuperfishEngine {
       return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
     }
     try {
+      const before = this.storage.listProjectMemberships(v.projectId);
+      const prevSlot = before.find((m) =>
+        v.role === "pm"
+          ? m.role === "pm"
+          : v.role === "leader"
+            ? m.role === "leader" && m.streamId === v.streamId
+            : m.role === "worker" && m.botId === v.botId && (m.streamId ?? null) === (v.streamId ?? null),
+      );
+      const prevSessionUid = prevSlot?.sessionUid && prevSlot.sessionUid !== v.sessionUid ? prevSlot.sessionUid : null;
+
       const assigned = this.storage.runControlTx(() => {
         const member = this.storage.assignProjectRole({
-          projectKey: params.projectKey.trim(),
-          botId: params.botId.trim(),
-          role: params.role,
-          streamId: params.streamId ?? null,
-          sessionUid: params.sessionUid,
+          projectKey: v.projectKey,
+          botId: v.botId,
+          role: v.role,
+          streamId: v.streamId,
+          sessionUid: v.sessionUid,
+          sessionTitle: v.sessionTitle,
           presetId: params.presetId,
           title: params.title,
           assignedBy: attr.actorId,
         });
         if (!member) return null;
+        // Attach the session to the role's project/stream and pin the explicit title in the same tx.
+        const attached = this.storage.upsertSession({
+          host: session.host,
+          sessionId: session.sessionId,
+          botId: v.botId,
+          projectId: v.projectId,
+          streamId: v.streamId,
+          title: v.sessionTitle,
+          status: session.status,
+          skipAutoMatch: true,
+        });
+        if (!attached) return null;
         const traceId = nextId("trace");
         const evt = this.storage.appendEvent({
           type: "project.role_assigned",
@@ -2289,6 +2562,7 @@ export class SuperfishEngine {
             role: member.role,
             presetId: member.presetId,
             sessionUid: member.sessionUid,
+            sessionTitle: v.sessionTitle,
           },
           refs: [
             { kind: "project", id: member.projectId },
@@ -2304,7 +2578,7 @@ export class SuperfishEngine {
           targetKind: "project_membership",
           targetId: member.membershipId,
           decision: "allow",
-          reason: `role=${member.role},bot=${member.botId}`,
+          reason: `role=${member.role},bot=${member.botId},sessionTitle=${v.sessionTitle}`,
           traceId,
           eventId: evt.eventId,
           onBehalfOf: attr.onBehalfOf,
@@ -2314,14 +2588,78 @@ export class SuperfishEngine {
         return member;
       });
       if (!assigned) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+      if (prevSessionUid) this.retireRoleSessionIfUnbound(prevSessionUid, "membership_rebound");
       return okResult(assigned, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.startsWith("BOT_NOT_FOUND:")) return errResult("BOT_NOT_FOUND", msg.slice("BOT_NOT_FOUND:".length).trim());
-      if (msg.startsWith("STREAM_NOT_FOUND:")) return errResult("STREAM_NOT_FOUND", msg.slice("STREAM_NOT_FOUND:".length).trim());
-      if (msg.startsWith("STREAM_REQUIRED:")) return errResult("STREAM_REQUIRED", msg.slice("STREAM_REQUIRED:".length).trim());
-      if (msg.startsWith("SESSION_NOT_FOUND:")) return errResult("SESSION_NOT_FOUND", msg.slice("SESSION_NOT_FOUND:".length).trim());
-      return errResult("ROLE_ASSIGN_FAILED", msg);
+      return mapRoleProvisionError(err);
+    }
+  }
+
+  /** Back-compat entry: every assign now passes the unified three-factor provisioning gate. */
+  assignProjectRole(
+    params: AssignProjectRoleInput & CallAttributionOptions,
+  ): DomainResult<ProjectMembershipView> {
+    return this.provisionProjectRole(params);
+  }
+
+  /**
+   * v3.1 compensation/invariant helper: closes a role session that no active membership binds
+   * any more and detaches it from its project (never leaves an active roster-less project session).
+   */
+  retireRoleSessionIfUnbound(sessionUid: string, reason: string = "role_session_retired"): boolean {
+    const clean = typeof sessionUid === "string" ? sessionUid.trim() : "";
+    if (!clean) return false;
+    try {
+      const sessRes = this.getSessionByUid(clean);
+      if (!sessRes.ok || !sessRes.data) return false;
+      const stillBound = this.storage.findMembershipsBySessionUid(clean);
+      if (stillBound.length > 0) return false;
+      this.storage.upsertSession({
+        host: sessRes.data.host,
+        sessionId: sessRes.data.sessionId,
+        botId: sessRes.data.botId,
+        projectId: null,
+        streamId: null,
+        status: "closed",
+        closeReason: reason,
+        skipAutoMatch: true,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** v3.1 compensation: hard-deletes a just-created stream when leader provisioning fails. */
+  rollbackStreamProvision(projectKey: string, streamId: string): boolean {
+    try {
+      return this.storage.runControlTx(() => this.storage.deleteStream(projectKey, streamId));
+    } catch {
+      return false;
+    }
+  }
+
+  /** v3.1 compensation: hard-deletes a just-created project when PM provisioning fails. */
+  rollbackProjectProvision(projectKeyOrId: string, actorId: string = "owner"): boolean {
+    try {
+      const removed = this.storage.runControlTx(() => this.storage.deleteProject(projectKeyOrId));
+      if (!removed) return false;
+      this.storage.appendAudit({
+        actorKind: "plugin",
+        actorId,
+        action: "project.provision.rollback",
+        targetKind: "project",
+        targetId: removed.projectId,
+        decision: "allow",
+        reason: `pm_provision_failed:${removed.key}`,
+        traceId: nextId("trace"),
+        onBehalfOf: null,
+        recordedBy: "runtime:brand-provision-compensation",
+        delegationRef: null,
+      });
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -2406,6 +2744,7 @@ export class SuperfishEngine {
       return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
     }
     try {
+      const beforeRemove = this.storage.getProjectMembership(membershipId.trim());
       const removed = this.storage.runControlTx(() => {
         const existing = this.storage.getProjectMembership(membershipId.trim());
         const ok = this.storage.removeProjectMembership(projectKeyOrId.trim(), membershipId.trim());
@@ -2443,6 +2782,7 @@ export class SuperfishEngine {
         return true;
       });
       if (!removed) return errResult("MEMBERSHIP_NOT_FOUND", `未找到岗位记录：${membershipId}`);
+      if (beforeRemove?.sessionUid) this.retireRoleSessionIfUnbound(beforeRemove.sessionUid, "membership_removed");
       return okResult({ removed: true }, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
       return errResult("MEMBERSHIP_REMOVE_FAILED", err instanceof Error ? err.message : String(err));
@@ -2802,6 +3142,100 @@ export class SuperfishEngine {
       return okResult(created, [{ kind: "refresh_panel", scope: "bots" }]);
     } catch (err) {
       return errResult("BOT_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * v3.1 owner-only BOT rename. Validates trim/empty/control chars/≤80 UTF-8 bytes and same-scope
+   * uniqueness; updates `sf_bots.name` only (active_version + avoid frozen untouched).
+   * Emits `bot.renamed` + four-cell audit `bot.rename`. Temporal session-title linkage is
+   * orchestrated by `SteeringDispatcher.renameBot` (host rename + sf_sessions.title via renameSession).
+   */
+  renameBot(
+    botId: string,
+    rawName: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<BotRenameOutcome> {
+    if (!botId || botId.trim().length === 0) return errResult("INVALID_BOT_ID", "BOT 标识不能为空");
+    const nameCheck = normalizeBotName(rawName);
+    if (!nameCheck.ok) return errResult(nameCheck.code, nameCheck.message);
+    const cleanName = nameCheck.name;
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:bots",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const existing = this.storage.getBotDetail(botId.trim());
+      if (!existing) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+      if (existing.name === cleanName) {
+        return okResult({ bot: existing, previousName: existing.name, changed: false }, []);
+      }
+      // Same-scope uniqueness pre-check for a friendly 409 before SQLite's UNIQUE constraint fires.
+      const siblings = this.storage.listBots().filter(
+        (b) =>
+          b.botId !== existing.botId
+          && b.name === cleanName
+          && b.scopeKind === existing.scopeKind
+          && b.scopeId === existing.scopeId,
+      );
+      if (siblings.length > 0) {
+        return errResult(
+          "BOT_NAME_CONFLICT",
+          `同一作用域内已存在同名 BOT「${cleanName}」（名称必须唯一，请换一个名称）`,
+        );
+      }
+      const renamed = this.storage.runControlTx(() => {
+        const bot = this.storage.renameBot(existing.botId, cleanName);
+        if (!bot) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "bot.renamed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "bot", id: bot.botId },
+          payload: {
+            botId: bot.botId,
+            previousName: existing.name,
+            name: bot.name,
+            scopeKind: bot.scopeKind,
+            scopeId: bot.scopeId,
+            activeVersion: bot.activeVersion,
+          },
+          refs: [{ kind: "bot", id: bot.botId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "bot.rename",
+          targetKind: "bot",
+          targetId: bot.botId,
+          decision: "allow",
+          reason: `${existing.name} -> ${bot.name}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return bot;
+      });
+      if (!renamed) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+      return okResult(
+        { bot: renamed, previousName: existing.name, changed: true },
+        [{ kind: "refresh_panel", scope: "bots" }, { kind: "refresh_panel", scope: "projects" }],
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("BOT_NAME_CONFLICT:") || /UNIQUE constraint failed: sf_bots/i.test(msg)) {
+        return errResult("BOT_NAME_CONFLICT", msg.startsWith("BOT_NAME_CONFLICT:") ? msg.slice("BOT_NAME_CONFLICT:".length).trim() : "同一作用域内已存在同名 BOT");
+      }
+      if (msg.startsWith("BOT_NOT_FOUND:")) return errResult("BOT_NOT_FOUND", msg.slice("BOT_NOT_FOUND:".length).trim());
+      return errResult("BOT_RENAME_FAILED", msg);
     }
   }
 
@@ -8131,6 +8565,8 @@ export const ENGINE_FOR_TOOLS_METHODS = [
   "patrolProject",
   "listProjectMemberships",
   "findMembershipsBySessionUid",
+  "validateProjectRoleProvision",
+  "provisionProjectRole",
   "assignProjectRole",
   "bindMembershipSession",
   "removeProjectMembership",
@@ -8297,6 +8733,8 @@ export type EngineForPanel = Pick<
   | "updateRoomMessageDelivery"
   | "listProjectMemberships"
   | "findMembershipsBySessionUid"
+  | "validateProjectRoleProvision"
+  | "provisionProjectRole"
   | "assignProjectRole"
   | "bindMembershipSession"
   | "removeProjectMembership"
@@ -8309,6 +8747,7 @@ export type EngineForPanel = Pick<
   | "getBotDetail"
   | "createBot"
   | "updateBotVersion"
+  | "renameBot"
   | "freezeAvoid"
   | "setFlagshipBot"
   | "acquireBotWriter"
@@ -8454,8 +8893,20 @@ export type EngineForRuntime = Pick<
   | "getProjectDetail"
   | "listProjectMemberships"
   | "findMembershipsBySessionUid"
+  | "validateProjectRoleProvision"
+  | "provisionProjectRole"
   | "assignProjectRole"
   | "bindMembershipSession"
+  | "retireRoleSessionIfUnbound"
+  | "rollbackStreamProvision"
+  | "rollbackProjectProvision"
+  | "renameBot"
+  | "createProject"
+  | "createStream"
+  | "updateStreamLeader"
+  | "setProjectGovernance"
+  | "getBotDetail"
+  | "listBots"
   | "listGoalProposals"
   | "getGoalProposal"
   | "getSessionByHostId"

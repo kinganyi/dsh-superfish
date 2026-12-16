@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { Badge, SfConfirmAction, StatusDot } from "../../components/Primitives.tsx";
+import { Badge, SfConfirmAction, SfInlineEdit, StatusDot } from "../../components/Primitives.tsx";
 import type { BotDetailDto, FunctionBriefDto, FunctionDetailDto } from "../../api.ts";
 import { FUNCTION_STATUS_META } from "../../i18n-labels.ts";
 import { Diver, Insignia, Mark } from "./Mariners.tsx";
@@ -104,6 +104,8 @@ export function Profile(props: {
   readonly onSetFlagship: () => Promise<void>;
   readonly onOpenWriter: () => void;
   readonly onEditAvatar: () => void;
+  /** Owner-only rename: global BOT record + active session title linkage (three-factor safe). */
+  readonly onRename: (name: string) => Promise<void> | void;
 }): ReactNode {
   const { bot } = props;
   const active = bot.status === "active";
@@ -116,7 +118,14 @@ export function Profile(props: {
       </button>
       <div className="sf-crew-fill">
         <div className="sf-crew-row">
-          <h2>{bot.name}</h2>
+          <h2>
+            <SfInlineEdit
+              value={bot.name}
+              onCommit={(next) => props.onRename(next)}
+              style={{ font: "inherit", letterSpacing: "inherit" }}
+              title="点击改名（Owner 专属；全局生效：所有项目花名册/@提及同步更新，该 BOT 活跃会话标题中的旧名会自动替换为新名）"
+            />
+          </h2>
           {bot.isFlagship && <Badge tone="accent"><Mark name="star" size={13}/>默认主脑</Badge>}
           {bot.avoidFrozen && <Badge tone="warn"><Mark name="lock" size={13}/>红线冻结</Badge>}
         </div>

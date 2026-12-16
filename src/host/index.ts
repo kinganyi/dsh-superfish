@@ -178,6 +178,15 @@ export {
   type PromptSessionResult,
   type DispatchSteeringResult,
   type NotifyEscalatedTicketResult,
+  type ProvisionProjectRoleParams,
+  type ProvisionProjectRoleResult,
+  type RenameBotResult,
+  type ProvisionProjectParams,
+  type ProvisionProjectResult,
+  type ProvisionStreamParams,
+  type ProvisionStreamResult,
+  type ProvisionStreamLeaderParams,
+  type ProvisionStreamLeaderResult,
 } from "../app/steering-dispatcher.ts";
 export {
   MAX_STEERING_HOPS,
@@ -191,6 +200,17 @@ export {
   resolveEscalationChain,
   assertRoleCanPerformGovernance,
 } from "../domain/project-governance.ts";
+export {
+  MAX_SESSION_TITLE_UTF8_BYTES,
+  MAX_BOT_NAME_UTF8_BYTES,
+  utf8ByteLength,
+  truncateUtf8ToBytes,
+  normalizeSessionTitle,
+  normalizeBotName,
+  replaceBotNameInTitle,
+  validateProjectRoleProvisionDraft,
+  type NormalizedProjectRoleProvision,
+} from "../domain/role-provisioning.ts";
 export { buildGovernanceToolDefinitions, type GovernanceToolsDeps } from "./governance-tools.ts";
 export { buildSessionToolDefinitions, type SessionToolsDeps } from "./session-tools.ts";
 export { buildMemoryToolDefinitions, type MemoryToolsDeps } from "./memory-tools.ts";

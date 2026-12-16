@@ -28,6 +28,8 @@ import type {
 import { truncateUtf8Bytes } from "../app/steering-dispatcher.ts";
 import type { EngineForTools } from "../domain/engine.ts";
 import type { SessionView } from "../domain/projects.ts";
+import { normalizeSessionTitle } from "../domain/role-provisioning.ts";
+import { checkGovernancePermission } from "./governance-tools.ts";
 import {
   DEFAULT_TOOL_OUTPUT,
   resolveTrustedToolActor,
@@ -117,7 +119,7 @@ export function buildSessionToolDefinitions(
     {
       name: "superfish_session_spawn",
       description:
-        "拉起一个新的 DSH 原生独立根会话执行长任务（替代 de_session spawn）：严格校验 agentPreset 白名单、强制写入 sf_sessions 父子血缘（parent_session_uid），仅根会话可调用，禁止子代理递归拉起。",
+        "拉起一个新的 DSH 原生独立根会话执行长任务（替代 de_session spawn）：严格校验 agentPreset 白名单、强制写入 sf_sessions 父子血缘（parent_session_uid），仅根会话可调用，禁止子代理递归拉起。独立会话（不带 projectKey）只需 prompt；一旦带 projectKey 就必须同时提供 botId（Bot）+ sessionTitle（或 title，会话名）+ role（角色），leader 还需 streamId，缺一不写库、不建会话，并走统一角色 provisioning 绑定花名册。",
       parameters: {
         type: "object",
         properties: {
@@ -127,7 +129,20 @@ export function buildSessionToolDefinitions(
           },
           title: {
             type: "string",
-            description: "可选：会话标题（自动按 UTF-8 <= 80 字节安全截断）",
+            description: "独立会话可选：会话标题；带 projectKey 时作为 sessionTitle 的别名必填（≤80 UTF-8 字节、无换行）",
+          },
+          sessionTitle: {
+            type: "string",
+            description: "带 projectKey 时必填：会话名（≤80 UTF-8 字节、无换行/控制字符）",
+          },
+          role: {
+            type: "string",
+            enum: ["pm", "leader", "worker"],
+            description: "带 projectKey 时必填：项目岗位角色（pm | leader | worker）",
+          },
+          streamId: {
+            type: "string",
+            description: "带 projectKey 且 role=leader 时必填：工作线 ID",
           },
           cwd: {
             type: "string",
@@ -219,6 +234,101 @@ export function buildSessionToolDefinitions(
           });
         }
 
+        // v3.1 — project-bound spawn is a role provisioning entry: Bot + session title + role are mandatory.
+        const projectKeyArg =
+          typeof args.projectKey === "string" && args.projectKey.trim().length > 0 ? args.projectKey.trim() : "";
+        if (projectKeyArg) {
+          const roleRaw = String(args.role ?? "").trim();
+          if (!roleRaw) {
+            return toLosslessJsonObject({
+              ok: false,
+              error: "ROLE_REQUIRED",
+              message: "带 projectKey 拉起会话必须同时提供 Bot + 会话名 + 角色（role 必填：pm / leader / worker）",
+              recordedBy: "tool:superfish_session_spawn",
+            });
+          }
+          if (roleRaw !== "pm" && roleRaw !== "leader" && roleRaw !== "worker") {
+            return toLosslessJsonObject({
+              ok: false,
+              error: "INVALID_ROLE",
+              message: `不支持的项目岗位角色：${roleRaw}`,
+              recordedBy: "tool:superfish_session_spawn",
+            });
+          }
+          const targetBotId =
+            typeof args.botId === "string" && args.botId.trim().length > 0 ? args.botId.trim() : "";
+          if (!targetBotId) {
+            return toLosslessJsonObject({
+              ok: false,
+              error: "BOT_REQUIRED",
+              message: "带 projectKey 拉起会话必须同时提供 Bot + 会话名 + 角色（botId 必填）",
+              recordedBy: "tool:superfish_session_spawn",
+            });
+          }
+          const rawSessionTitle =
+            typeof args.sessionTitle === "string"
+              ? args.sessionTitle
+              : typeof args.title === "string"
+                ? args.title
+                : "";
+          const titleCheck = normalizeSessionTitle(rawSessionTitle);
+          if (!titleCheck.ok) {
+            return toLosslessJsonObject({
+              ok: false,
+              error: titleCheck.code,
+              message: titleCheck.message,
+              recordedBy: "tool:superfish_session_spawn",
+            });
+          }
+          const streamIdArg =
+            typeof args.streamId === "string" && args.streamId.trim().length > 0 ? args.streamId.trim() : null;
+          const role = roleRaw as "pm" | "leader" | "worker";
+          const requiredAction = role === "worker" ? "spawn_worker" : role === "leader" ? "spawn_leader" : "assign_leader";
+          const gate = checkGovernancePermission({
+            engine: deps.engine,
+            projectKey: projectKeyArg,
+            action: requiredAction,
+            targetStreamId: streamIdArg,
+            exec,
+            claimedCallerBotId: args.callerBotId,
+            toolName: "superfish_session_spawn",
+          });
+          if (!gate.ok) return gate.response;
+          const provisioned = await deps.steeringDispatcher.provisionProjectRole({
+            projectKey: gate.projectKey,
+            botId: targetBotId,
+            role,
+            streamId: streamIdArg,
+            sessionTitle: titleCheck.title,
+            cwd: extractExecCwd(exec) ?? undefined,
+            initialPrompt: prompt,
+            actorId: gate.actorId,
+            actorKind: "bot",
+            attribution: {
+              actorKind: "bot",
+              actorId: gate.actorId,
+              onBehalfOf: null,
+              recordedBy: "tool:superfish_session_spawn",
+              delegationRef: gate.delegationRef,
+            },
+          });
+          return toLosslessJsonObject(
+            provisioned.ok
+              ? {
+                  ...provisioned,
+                  membershipId: provisioned.membership.membershipId,
+                  recordedBy: "tool:superfish_session_spawn",
+                  delegationRef: gate.delegationRef,
+                }
+              : {
+                  ok: false,
+                  error: provisioned.code,
+                  message: provisioned.message,
+                  recordedBy: "tool:superfish_session_spawn",
+                },
+          );
+        }
+
         const parentCwd = callerSessionView?.cwd ?? extractExecCwd(exec);
         const explicitCwd =
           typeof args.cwd === "string" && args.cwd.trim().length > 0 ? args.cwd.trim() : null;
@@ -237,7 +347,12 @@ export function buildSessionToolDefinitions(
             typeof args.projectKey === "string" && args.projectKey.trim().length > 0
               ? args.projectKey.trim()
               : undefined,
-          title: typeof args.title === "string" ? args.title : undefined,
+          title:
+            typeof args.title === "string"
+              ? args.title
+              : typeof args.sessionTitle === "string"
+                ? args.sessionTitle
+                : undefined,
           cwd: explicitCwd,
           agentPreset:
             typeof args.agentPreset === "string" && args.agentPreset.trim().length > 0

@@ -28,7 +28,15 @@ import {
   resolveSteeringRecipients,
   type ProjectMemberRole,
 } from "../domain/project-governance.ts";
+import {
+  normalizeSessionTitle,
+  replaceBotNameInTitle,
+  validateProjectRoleProvisionDraft,
+} from "../domain/role-provisioning.ts";
 import type { RoomMessageDeliveryStatus } from "../domain/projects.ts";
+import type { BotDetailView } from "../domain/bots-functions.ts";
+import type { ProjectMembershipView } from "../domain/project-governance.ts";
+import type { CallAttributionOptions } from "../domain/engine.ts";
 import type { EffectsOutbox } from "./effects-outbox.ts";
 import {
   detectSubagentFromHostRecord,
@@ -195,6 +203,141 @@ export type SpawnRoleSessionResult =
       readonly code: string;
       readonly message: string;
     };
+
+/** v3.1 unified role provisioning input (Bot + session title + role; leader needs streamId). */
+export interface ProvisionProjectRoleParams {
+  readonly projectKey?: string;
+  readonly projectId?: string;
+  readonly botId?: string;
+  readonly role?: ProjectMemberRole | string;
+  readonly streamId?: string | null;
+  readonly sessionTitle?: string | null;
+  readonly sessionUid?: string | null;
+  readonly presetId?: string | null;
+  /** 岗位显示称谓（不是会话名） */
+  readonly title?: string;
+  readonly cwd?: string | null;
+  readonly initialPrompt?: string | null;
+  readonly actorId?: string;
+  readonly actorKind?: CallAttributionOptions["actorKind"];
+  readonly attribution?: CallAttributionOptions["attribution"];
+}
+
+export type ProvisionProjectRoleResult =
+  | {
+      readonly ok: true;
+      readonly mode: "spawn" | "bind";
+      readonly membership: ProjectMembershipView;
+      readonly membershipId: string;
+      readonly sessionUid: string;
+      readonly hostSessionId: string;
+      readonly title: string;
+      readonly hostRenamed: boolean;
+      readonly presetId: string | null;
+      readonly presetFallbackFrom?: string | null;
+      readonly workspaceId?: string | null;
+      readonly cwd?: string | null;
+      readonly initialPromptDelivery?: PromptSessionResult;
+    }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+export interface RenamedSessionReceipt {
+  readonly sessionUid: string;
+  readonly hostSessionId: string;
+  readonly title: string;
+  readonly hostRenamed: boolean;
+}
+
+export interface FailedSessionRenameReceipt {
+  readonly sessionUid: string;
+  readonly hostSessionId: string | null;
+  readonly title: string;
+  readonly code: string;
+  readonly message: string;
+}
+
+export type RenameBotResult =
+  | {
+      readonly ok: true;
+      readonly bot: BotDetailView;
+      readonly previousName: string;
+      readonly changed: boolean;
+      readonly sessionsRenamed: readonly RenamedSessionReceipt[];
+      readonly sessionsFailed: readonly FailedSessionRenameReceipt[];
+    }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+export interface ProvisionProjectParams {
+  readonly key?: string;
+  readonly name: string;
+  readonly type: "code" | "content" | "ops" | "mixed";
+  readonly contentKind?: "video" | "article" | null;
+  readonly rootPath?: string | null;
+  readonly pmBotId?: string | null;
+  readonly pmSessionTitle?: string | null;
+  readonly pmSessionUid?: string | null;
+  readonly pmPresetId?: string | null;
+  readonly pmCwd?: string | null;
+  readonly pmInitialPrompt?: string | null;
+  readonly actorId: string;
+  readonly actorKind?: CallAttributionOptions["actorKind"];
+  readonly attribution?: CallAttributionOptions["attribution"];
+}
+
+export type ProvisionProjectResult =
+  | {
+      readonly ok: true;
+      readonly project: import("../domain/projects.ts").ProjectSummaryView;
+      readonly membership: ProjectMembershipView | null;
+      readonly provision: ProvisionProjectRoleResult | null;
+    }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+export interface ProvisionStreamParams {
+  readonly projectKey: string;
+  readonly name: string;
+  readonly description?: string;
+  readonly weight?: number;
+  readonly leaderBotId?: string | null;
+  readonly leaderSessionTitle?: string | null;
+  readonly leaderSessionUid?: string | null;
+  readonly leaderPresetId?: string | null;
+  readonly leaderCwd?: string | null;
+  readonly leaderInitialPrompt?: string | null;
+  readonly actorId: string;
+  readonly actorKind?: CallAttributionOptions["actorKind"];
+  readonly attribution?: CallAttributionOptions["attribution"];
+}
+
+export type ProvisionStreamResult =
+  | {
+      readonly ok: true;
+      readonly stream: import("../domain/projects.ts").StreamView;
+      readonly leader: ProvisionProjectRoleResult | null;
+    }
+  | { readonly ok: false; readonly code: string; readonly message: string };
+
+export interface ProvisionStreamLeaderParams {
+  readonly projectKey: string;
+  readonly streamId: string;
+  readonly leaderBotId?: string | null;
+  readonly sessionTitle?: string | null;
+  readonly sessionUid?: string | null;
+  readonly presetId?: string | null;
+  readonly cwd?: string | null;
+  readonly initialPrompt?: string | null;
+  readonly actorId: string;
+  readonly actorKind?: CallAttributionOptions["actorKind"];
+  readonly attribution?: CallAttributionOptions["attribution"];
+}
+
+export type ProvisionStreamLeaderResult =
+  | {
+      readonly ok: true;
+      readonly stream: import("../domain/projects.ts").StreamView;
+      readonly leader: ProvisionProjectRoleResult | null;
+    }
+  | { readonly ok: false; readonly code: string; readonly message: string };
 
 export interface SpawnGeneralSessionParams {
   readonly parentSessionUid?: string | null;
@@ -1525,6 +1668,12 @@ export class SteeringDispatcher {
     if (this.disposed) {
       return { ok: false, code: "DISPATCHER_DISPOSED", message: "调度器已释放，无法创建会话" };
     }
+    // v3.1 — 三要素强校验：会话名必须由调用方显式给出，禁止任何自动拼接/默认标题兜底。
+    const titleCheck = normalizeSessionTitle(params.title);
+    if (!titleCheck.ok) {
+      return { ok: false, code: titleCheck.code, message: titleCheck.message };
+    }
+    const safeTitle = titleCheck.title;
     const sessionController = this.getSessionController();
     if (!sessionController || typeof sessionController.create !== "function") {
       return {
@@ -1549,14 +1698,45 @@ export class SteeringDispatcher {
       ? detail.streams.find((s) => s.streamId === normalizedStreamId) ?? null
       : null;
 
+    // Validate Bot / role / stream / title BEFORE any write (missing fields never create rows).
+    const roleDraft = validateProjectRoleProvisionDraft({
+      botId: params.botId,
+      role: params.role,
+      streamId: normalizedStreamId,
+      sessionTitle: safeTitle,
+    });
+    if (!roleDraft.ok) {
+      return { ok: false, code: roleDraft.code, message: roleDraft.message };
+    }
+    const preCheck = this.engine.validateProjectRoleProvision({
+      projectKey: detail.project.key,
+      botId: roleDraft.value.botId,
+      role: roleDraft.value.role,
+      streamId: roleDraft.value.streamId,
+      sessionTitle: safeTitle,
+    });
+    if (!preCheck.ok) {
+      return { ok: false, code: preCheck.code, message: preCheck.message };
+    }
+
     // Resolve preset with hard role rule (`pm`/`leader` -> `super-agent-pm`, `worker` -> `standard`)
     const { presetId, presetFallbackFrom } = await this.resolveAvailablePreset(params.role, params.presetId);
+    void streamObj;
 
-    // Choose safe title (UTF-8 <= 80 bytes)
-    const defaultTitle = streamObj
-      ? `${detail.project.name} · ${streamObj.name} ${roleLabelZh(params.role)}`
-      : `${detail.project.name} · ${roleLabelZh(params.role)}`;
-    const safeTitle = truncateUtf8Bytes(params.title?.trim() || defaultTitle, MAX_TITLE_UTF8_BYTES) || "SuperFish 会话";
+    // Pre-validate the target membership before spawning (bad membershipId must not mint a session).
+    const requestedMembershipId = params.membershipId?.trim() || null;
+    let targetMembership: ProjectMembershipView | null = null;
+    if (requestedMembershipId) {
+      const memRes = this.engine.listProjectMemberships(canonicalProjectId);
+      const found = memRes.ok ? memRes.data.find((m) => m.membershipId === requestedMembershipId) : undefined;
+      if (!found) {
+        return { ok: false, code: "MEMBERSHIP_NOT_FOUND", message: `未找到活跃岗位记录：${requestedMembershipId}` };
+      }
+      if (found.botId !== roleDraft.value.botId) {
+        return { ok: false, code: "MEMBERSHIP_MISMATCH", message: "目标岗位的 BOT 与请求不一致，拒绝拉起并绑定" };
+      }
+      targetMembership = found;
+    }
 
     // Select candidate cwd (explicit -> stream root -> first project root -> legacy rootPath)
     const explicitCwd =
@@ -1683,9 +1863,12 @@ export class SteeringDispatcher {
       }
     }
 
-    // Bind session to membership
-    let boundMembershipId: string | null = params.membershipId?.trim() || null;
-    if (boundMembershipId) {
+    // Bind session to membership — every failure MUST close the freshly spawned session so
+    // no active roster-less project session is left behind (v3.1 invariant).
+    let boundMembershipId: string | null = null;
+    if (targetMembership) {
+      boundMembershipId = targetMembership.membershipId;
+      const oldSessionUid = targetMembership.sessionUid;
       const bindRes = this.engine.bindMembershipSession(
         boundMembershipId,
         finalSessionUid,
@@ -1693,31 +1876,38 @@ export class SteeringDispatcher {
       );
       if (!bindRes.ok) {
         this.warn(`bindMembershipSession(${boundMembershipId}) failed: ${bindRes.code} ${bindRes.message}`);
-        return {
-          ok: false,
-          code: bindRes.code,
-          message: bindRes.message,
-        };
+        this.engine.retireRoleSessionIfUnbound(finalSessionUid, "bind_membership_failed");
+        return { ok: false, code: bindRes.code, message: bindRes.message };
+      }
+      if (oldSessionUid && oldSessionUid !== finalSessionUid) {
+        this.engine.retireRoleSessionIfUnbound(oldSessionUid, "membership_rebound");
       }
       if (this.outbox && bindRes.effects.length > 0) {
         await this.outbox.flush(bindRes.effects);
       }
     } else if (params.bindToRole !== false) {
-      const assignRes = this.engine.assignProjectRole({
+      const assignRes = this.engine.provisionProjectRole({
         projectKey: canonicalProjectId,
-        botId: params.botId,
-        role: params.role,
+        botId: roleDraft.value.botId,
+        role: roleDraft.value.role,
         streamId: normalizedStreamId,
+        sessionTitle: safeTitle,
         sessionUid: finalSessionUid,
         presetId,
-        title: safeTitle,
         assignedBy: params.actorId ?? "steering-dispatcher",
       });
-      if (assignRes.ok) {
-        boundMembershipId = assignRes.data.membershipId;
-        if (this.outbox && assignRes.effects.length > 0) {
-          await this.outbox.flush(assignRes.effects);
-        }
+      if (!assignRes.ok) {
+        this.warn(`provisionProjectRole failed: ${assignRes.code} ${assignRes.message}`);
+        this.engine.retireRoleSessionIfUnbound(finalSessionUid, "role_assign_failed");
+        return {
+          ok: false,
+          code: assignRes.code || "ROLE_ASSIGN_FAILED",
+          message: assignRes.message || "花名册岗位绑定失败，已回滚新会话",
+        };
+      }
+      boundMembershipId = assignRes.data.membershipId;
+      if (this.outbox && assignRes.effects.length > 0) {
+        await this.outbox.flush(assignRes.effects);
       }
     }
 
@@ -1743,6 +1933,441 @@ export class SteeringDispatcher {
       cwd: resolvedCwdForCreate,
       ...(initialPromptDelivery ? { initialPromptDelivery } : {}),
     };
+  }
+
+  /**
+   * v3.1 — the single orchestration entry for assigning a project role.
+   *  - Always validates Bot + explicit session title + role (+ stream for leader) first; invalid
+   *    input writes nothing.
+   *  - With `sessionUid`: binds the existing session (validated bot/project/occupancy), then pins
+   *    the title through `renameSession` (host rename + sf_sessions.title).
+   *  - Without `sessionUid`: spawns a native session with the explicit title, then commits the
+   *    membership; any commit failure closes & detaches the spawned session (compensation).
+   */
+  async provisionProjectRole(params: ProvisionProjectRoleParams): Promise<ProvisionProjectRoleResult> {
+    const pre = this.engine.validateProjectRoleProvision({
+      projectKey: params.projectKey ?? params.projectId,
+      botId: params.botId,
+      role: params.role,
+      streamId: params.streamId,
+      sessionTitle: params.sessionTitle,
+      sessionUid: params.sessionUid,
+    });
+    if (!pre.ok) return { ok: false, code: pre.code, message: pre.message };
+    const v = pre.data;
+    const actorId = params.actorId ?? "steering-dispatcher";
+    const attrOpts: CallAttributionOptions = {
+      ...(params.actorKind ? { actorKind: params.actorKind } : {}),
+      ...(params.attribution ? { attribution: params.attribution } : {}),
+    };
+
+    if (v.sessionUid && v.session) {
+      const committed = this.engine.provisionProjectRole({
+        projectKey: v.projectKey,
+        botId: v.botId,
+        role: v.role,
+        streamId: v.streamId,
+        sessionTitle: v.sessionTitle,
+        sessionUid: v.sessionUid,
+        presetId: params.presetId,
+        title: params.title,
+        assignedBy: actorId,
+        ...attrOpts,
+      });
+      if (!committed.ok) return { ok: false, code: committed.code, message: committed.message };
+      if (this.outbox && committed.effects.length > 0) await this.outbox.flush(committed.effects);
+      const renameRes = await this.syncSessionHostTitle(v.session.sessionId, v.sessionUid, v.sessionTitle);
+      const fresh = this.engine.listProjectMemberships(v.projectId);
+      const membership =
+        (fresh.ok ? fresh.data.find((m) => m.membershipId === committed.data.membershipId) : undefined) ?? committed.data;
+      return {
+        ok: true,
+        mode: "bind",
+        membership,
+        membershipId: membership.membershipId,
+        sessionUid: v.sessionUid,
+        hostSessionId: v.session.sessionId,
+        title: renameRes.title,
+        hostRenamed: renameRes.hostRenamed,
+        presetId: membership.presetId ?? null,
+      };
+    }
+
+    if (!this.getSessionController() || typeof this.getSessionController()!.create !== "function") {
+      return {
+        ok: false,
+        code: "SESSION_CONTROLLER_UNAVAILABLE",
+        message: "宿主未提供 sessionController.create，无法拉起原生 DSH 根会话",
+      };
+    }
+    const spawned = await this.spawnRoleSession({
+      projectKey: v.projectKey,
+      botId: v.botId,
+      role: v.role,
+      streamId: v.streamId,
+      title: v.sessionTitle,
+      presetId: params.presetId,
+      cwd: params.cwd,
+      initialPrompt: params.initialPrompt,
+      actorId,
+      bindToRole: false,
+    });
+    if (!spawned.ok) return { ok: false, code: spawned.code, message: spawned.message };
+
+    const committed = this.engine.provisionProjectRole({
+      projectKey: v.projectKey,
+      botId: v.botId,
+      role: v.role,
+      streamId: v.streamId,
+      sessionTitle: v.sessionTitle,
+      sessionUid: spawned.sessionUid,
+      presetId: spawned.presetId,
+      title: params.title,
+      assignedBy: actorId,
+      ...attrOpts,
+    });
+    if (!committed.ok) {
+      // Compensation: close + detach the freshly spawned session (no roster-less active session).
+      this.engine.retireRoleSessionIfUnbound(spawned.sessionUid, "role_provision_failed");
+      return { ok: false, code: committed.code, message: committed.message };
+    }
+    if (this.outbox && committed.effects.length > 0) await this.outbox.flush(committed.effects);
+    const fresh = this.engine.listProjectMemberships(v.projectId);
+    const membership =
+      (fresh.ok ? fresh.data.find((m) => m.membershipId === committed.data.membershipId) : undefined) ?? committed.data;
+    return {
+      ok: true,
+      mode: "spawn",
+      membership,
+      membershipId: membership.membershipId,
+      sessionUid: spawned.sessionUid,
+      hostSessionId: spawned.hostSessionId,
+      title: spawned.title,
+      hostRenamed: true,
+      presetId: spawned.presetId,
+      presetFallbackFrom: spawned.presetFallbackFrom,
+      workspaceId: spawned.workspaceId,
+      cwd: spawned.cwd,
+      ...(spawned.initialPromptDelivery ? { initialPromptDelivery: spawned.initialPromptDelivery } : {}),
+    };
+  }
+
+  /**
+   * v3.1 unified project creation entry. A default PM is provisioned atomically: create project
+   * (no session-less membership), spawn PM session, commit membership; on any failure the PM
+   * session is closed and the whole project is rolled back (no half-created project).
+   */
+  async provisionProject(params: ProvisionProjectParams): Promise<ProvisionProjectResult> {
+    const pmBotId = typeof params.pmBotId === "string" && params.pmBotId.trim().length > 0 ? params.pmBotId.trim() : null;
+    if (pmBotId) {
+      const draft = validateProjectRoleProvisionDraft({
+        botId: pmBotId,
+        role: "pm",
+        sessionTitle: params.pmSessionTitle,
+        sessionUid: params.pmSessionUid,
+      });
+      if (!draft.ok) return { ok: false, code: draft.code, message: draft.message };
+    }
+    const created = this.engine.createProject(
+      {
+        key: params.key,
+        name: params.name,
+        type: params.type,
+        contentKind: params.contentKind ?? null,
+        rootPath: params.rootPath ?? null,
+        defaultBotId: null,
+      },
+      params.actorId,
+      {
+        ...(params.actorKind ? { actorKind: params.actorKind } : {}),
+        ...(params.attribution ? { attribution: params.attribution } : {}),
+      },
+    );
+    if (!created.ok) return { ok: false, code: created.code, message: created.message };
+    if (!pmBotId) {
+      return { ok: true, project: created.data, membership: null, provision: null };
+    }
+    const provision = await this.provisionProjectRole({
+      projectKey: created.data.key,
+      botId: pmBotId,
+      role: "pm",
+      sessionTitle: params.pmSessionTitle,
+      sessionUid: params.pmSessionUid,
+      presetId: params.pmPresetId,
+      cwd: params.pmCwd,
+      initialPrompt: params.pmInitialPrompt,
+      actorId: params.actorId,
+      actorKind: params.actorKind,
+      attribution: params.attribution,
+    });
+    if (!provision.ok) {
+      this.engine.rollbackProjectProvision(created.data.key, params.actorId);
+      return { ok: false, code: provision.code, message: provision.message };
+    }
+    const fresh = this.engine.getProjectDetail(created.data.key);
+    return {
+      ok: true,
+      project: fresh.ok ? fresh.data.project : { ...created.data, defaultBotId: pmBotId },
+      membership: provision.membership,
+      provision,
+    };
+  }
+
+  /** v3.1 unified stream creation entry (optional leader must have Bot + session title + stream). */
+  async provisionStream(params: ProvisionStreamParams): Promise<ProvisionStreamResult> {
+    const leaderBotId =
+      typeof params.leaderBotId === "string" && params.leaderBotId.trim().length > 0 ? params.leaderBotId.trim() : null;
+    if (leaderBotId) {
+      const draft = validateProjectRoleProvisionDraft({
+        botId: leaderBotId,
+        role: "leader",
+        streamId: "__pending_stream__",
+        sessionTitle: params.leaderSessionTitle,
+        sessionUid: params.leaderSessionUid,
+      });
+      if (!draft.ok) return { ok: false, code: draft.code, message: draft.message };
+    }
+    const created = this.engine.createStream({
+      projectKey: params.projectKey,
+      name: params.name,
+      description: params.description,
+      weight: params.weight,
+      leaderBotId: null,
+      actorKind: params.actorKind,
+      actorId: params.actorId,
+      attribution: params.attribution,
+    });
+    if (!created.ok) return { ok: false, code: created.code, message: created.message };
+    if (!leaderBotId) return { ok: true, stream: created.data, leader: null };
+
+    const actorId = params.actorId;
+    const attrOpts: CallAttributionOptions = {
+      ...(params.actorKind ? { actorKind: params.actorKind } : {}),
+      ...(params.attribution ? { attribution: params.attribution } : {}),
+    };
+    let leaderResult: ProvisionProjectRoleResult;
+    if (typeof params.leaderSessionUid === "string" && params.leaderSessionUid.trim().length > 0) {
+      const bound = this.engine.updateStreamLeader(
+        params.projectKey,
+        created.data.streamId,
+        leaderBotId,
+        actorId,
+        params.leaderSessionUid.trim(),
+        attrOpts,
+        params.leaderSessionTitle,
+      );
+      if (!bound.ok) {
+        this.engine.rollbackStreamProvision(params.projectKey, created.data.streamId);
+        return { ok: false, code: bound.code, message: bound.message };
+      }
+      const titleCheck = normalizeSessionTitle(params.leaderSessionTitle);
+      const sessRes = this.engine.getSessionByUid(params.leaderSessionUid.trim());
+      const sessView = sessRes.ok && sessRes.data ? sessRes.data : null;
+      const renameRes =
+        titleCheck.ok && sessView
+          ? await this.syncSessionHostTitle(sessView.sessionId, sessView.sessionUid, titleCheck.title)
+          : { title: titleCheck.ok ? titleCheck.title : "", hostRenamed: false };
+      const membership = this.findActiveMembership(params.projectKey, "leader", created.data.streamId, leaderBotId);
+      leaderResult = {
+        ok: true,
+        mode: "bind",
+        membership: membership!,
+        membershipId: membership?.membershipId ?? "",
+        sessionUid: params.leaderSessionUid.trim(),
+        hostSessionId: sessView ? sessView.sessionId : "",
+        title: renameRes.title,
+        hostRenamed: renameRes.hostRenamed,
+        presetId: membership?.presetId ?? null,
+      };
+    } else {
+      leaderResult = await this.provisionProjectRole({
+        projectKey: params.projectKey,
+        botId: leaderBotId,
+        role: "leader",
+        streamId: created.data.streamId,
+        sessionTitle: params.leaderSessionTitle,
+        presetId: params.leaderPresetId,
+        cwd: params.leaderCwd,
+        initialPrompt: params.leaderInitialPrompt,
+        actorId,
+        actorKind: params.actorKind,
+        attribution: params.attribution,
+      });
+      if (!leaderResult.ok) {
+        this.engine.rollbackStreamProvision(params.projectKey, created.data.streamId);
+        return { ok: false, code: leaderResult.code, message: leaderResult.message };
+      }
+    }
+    const fresh = this.engine.getProjectDetail(params.projectKey);
+    const stream = fresh.ok
+      ? (fresh.data.streams.find((s) => s.streamId === created.data.streamId) ?? created.data)
+      : created.data;
+    return { ok: true, stream, leader: leaderResult };
+  }
+
+  /** v3.1 unified stream-leader change (clearing with null is allowed; assigning needs three factors). */
+  async provisionStreamLeader(params: ProvisionStreamLeaderParams): Promise<ProvisionStreamLeaderResult> {
+    const leaderBotId =
+      typeof params.leaderBotId === "string" && params.leaderBotId.trim().length > 0 ? params.leaderBotId.trim() : null;
+    const attrOpts: CallAttributionOptions = {
+      ...(params.actorKind ? { actorKind: params.actorKind } : {}),
+      ...(params.attribution ? { attribution: params.attribution } : {}),
+    };
+    if (!leaderBotId) {
+      const cleared = this.engine.updateStreamLeader(params.projectKey, params.streamId, null, params.actorId, null, attrOpts);
+      if (!cleared.ok) return { ok: false, code: cleared.code, message: cleared.message };
+      return { ok: true, stream: cleared.data, leader: null };
+    }
+    const draft = validateProjectRoleProvisionDraft({
+      botId: leaderBotId,
+      role: "leader",
+      streamId: params.streamId,
+      sessionTitle: params.sessionTitle,
+      sessionUid: params.sessionUid,
+    });
+    if (!draft.ok) return { ok: false, code: draft.code, message: draft.message };
+    if (draft.value.sessionUid) {
+      const bound = this.engine.updateStreamLeader(
+        params.projectKey,
+        params.streamId,
+        leaderBotId,
+        params.actorId,
+        draft.value.sessionUid,
+        attrOpts,
+        draft.value.sessionTitle,
+      );
+      if (!bound.ok) return { ok: false, code: bound.code, message: bound.message };
+      const sessRes = this.engine.getSessionByUid(draft.value.sessionUid);
+      const sessView = sessRes.ok && sessRes.data ? sessRes.data : null;
+      const renameRes = sessView
+        ? await this.syncSessionHostTitle(sessView.sessionId, sessView.sessionUid, draft.value.sessionTitle)
+        : { title: draft.value.sessionTitle, hostRenamed: false };
+      const membership = this.findActiveMembership(params.projectKey, "leader", params.streamId, leaderBotId);
+      return {
+        ok: true,
+        stream: bound.data,
+        leader: {
+          ok: true,
+          mode: "bind",
+          membership: membership!,
+          membershipId: membership?.membershipId ?? "",
+          sessionUid: draft.value.sessionUid,
+          hostSessionId: sessView ? sessView.sessionId : "",
+          title: renameRes.title,
+          hostRenamed: renameRes.hostRenamed,
+          presetId: membership?.presetId ?? null,
+        },
+      };
+    }
+    const spawned = await this.provisionProjectRole({
+      projectKey: params.projectKey,
+      botId: leaderBotId,
+      role: "leader",
+      streamId: params.streamId,
+      sessionTitle: draft.value.sessionTitle,
+      presetId: params.presetId,
+      cwd: params.cwd,
+      initialPrompt: params.initialPrompt,
+      actorId: params.actorId,
+      actorKind: params.actorKind,
+      attribution: params.attribution,
+    });
+    if (!spawned.ok) return { ok: false, code: spawned.code, message: spawned.message };
+    const fresh = this.engine.getProjectDetail(params.projectKey);
+    const stream = fresh.ok
+      ? (fresh.data.streams.find((s) => s.streamId === params.streamId) ?? null)
+      : null;
+    if (!stream) return { ok: false, code: "STREAM_NOT_FOUND", message: "未找到对应工作线" };
+    return { ok: true, stream, leader: spawned };
+  }
+
+  /**
+   * v3.1 owner-only BOT rename orchestration: rename the Bot record, then ALWAYS auto-sync active
+   * (active/opening/idle) session titles of that Bot that contain the old name via `renameSession`
+   * (host rename + sf_sessions.title). Partial failures are reported per session, never rolled back.
+   */
+  async renameBot(
+    botId: string,
+    rawName: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): Promise<RenameBotResult> {
+    const res = this.engine.renameBot(botId, rawName, actorId, options);
+    if (!res.ok) return { ok: false, code: res.code, message: res.message };
+    if (this.outbox && res.effects.length > 0) {
+      try {
+        await this.outbox.flush(res.effects);
+      } catch {
+        /* refresh_panel effect flush is best-effort */
+      }
+    }
+    const { bot, previousName, changed } = res.data;
+    if (!changed) {
+      return { ok: true, bot, previousName, changed: false, sessionsRenamed: [], sessionsFailed: [] };
+    }
+    const botSessionsRes = this.engine.listSessionsByBot(bot.botId);
+    const sessions = (botSessionsRes.ok ? botSessionsRes.data : []).filter(
+        (s) =>
+          (s.status === "active" || s.status === "opening" || s.status === "idle")
+          && s.hostArchived !== true
+          && typeof s.title === "string"
+          && s.title.includes(previousName),
+      );
+    const sessionsRenamed: RenamedSessionReceipt[] = [];
+    const sessionsFailed: FailedSessionRenameReceipt[] = [];
+    for (const s of sessions) {
+      const replaced = replaceBotNameInTitle(s.title ?? "", previousName, bot.name);
+      if (!replaced.changed) continue;
+      const renamed = await this.renameSession(s.sessionId, replaced.title);
+      if (renamed.ok) {
+        sessionsRenamed.push({
+          sessionUid: s.sessionUid,
+          hostSessionId: s.sessionId,
+          title: renamed.title,
+          hostRenamed: renamed.hostRenamed,
+        });
+      } else {
+        sessionsFailed.push({
+          sessionUid: s.sessionUid,
+          hostSessionId: s.sessionId,
+          title: replaced.title,
+          code: renamed.code,
+          message: renamed.message,
+        });
+      }
+    }
+    return { ok: true, bot, previousName, changed: true, sessionsRenamed, sessionsFailed };
+  }
+
+  private async syncSessionHostTitle(
+    hostSessionId: string,
+    sessionUid: string,
+    title: string,
+  ): Promise<{ readonly title: string; readonly hostRenamed: boolean }> {
+    const renamed = await this.renameSession(hostSessionId, title);
+    if (renamed.ok) return { title: renamed.title, hostRenamed: renamed.hostRenamed };
+    this.warn(`syncSessionHostTitle(${sessionUid}) failed: ${renamed.code} ${renamed.message}`);
+    return { title, hostRenamed: false };
+  }
+
+  private findActiveMembership(
+    projectKey: string,
+    role: ProjectMemberRole,
+    streamId: string | null,
+    botId: string,
+  ): ProjectMembershipView | null {
+    const detail = this.engine.getProjectDetail(projectKey);
+    if (!detail.ok) return null;
+    const memberships = this.engine.listProjectMemberships(detail.data.project.projectId);
+    const list = memberships.ok ? memberships.data : (detail.data.memberships ?? []);
+    return (
+      list.find(
+        (m) =>
+          m.role === role
+          && m.botId === botId
+          && (role === "pm" ? true : m.streamId === streamId),
+      ) ?? null
+    );
   }
 
   async dispatchSteeringMessage(params: {
@@ -1914,62 +2539,28 @@ export class SteeringDispatcher {
         : []),
     ].join("\n");
 
-    const sessionController = this.getSessionController();
     const receipts: TargetDispatchReceipt[] = [];
     const trackersByRequest = new Map<string, TrackedOutcome>();
 
     for (const target of resolution.targets) {
-      let hostSessionId = target.hostSessionId;
-      let autoSpawned = false;
+      const hostSessionId = target.hostSessionId;
+      const autoSpawned = false;
 
+      // v3.1 — dispatch must NEVER silently synthesize a session title and auto-spawn an
+      // unbound role. Targets without a bound native session are reported honestly as unbound.
       if (!hostSessionId) {
-        if (sessionController && typeof sessionController.create === "function") {
-          const roleTitle =
-            target.role === "pm"
-              ? `${detail.project.name} · 项目经理 · ${target.botName}`
-              : target.streamName
-                ? `${detail.project.name} · ${target.streamName}负责人 · ${target.botName}`
-                : `${detail.project.name} · ${roleLabelZh(target.role)} · ${target.botName}`;
-          const spawned = await this.spawnRoleSession({
-            projectId: detail.project.projectId,
-            botId: target.botId,
-            role: target.role,
-            streamId: target.streamId,
-            membershipId: target.membershipId,
-            presetId: target.presetId,
-            title: roleTitle,
-            actorId: "steering-dispatcher",
-          });
-          if (!spawned.ok) {
-            receipts.push({
-              membershipId: target.membershipId,
-              botId: target.botId,
-              botName: target.botName,
-              role: target.role,
-              hostSessionId: null,
-              autoSpawned: false,
-              status: "failed",
-              code: spawned.code,
-              reason: spawned.message,
-            });
-            continue;
-          }
-          hostSessionId = spawned.hostSessionId;
-          autoSpawned = true;
-        } else {
-          receipts.push({
-            membershipId: target.membershipId,
-            botId: target.botId,
-            botName: target.botName,
-            role: target.role,
-            hostSessionId: null,
-            autoSpawned: false,
-            status: "skipped",
-            code: "NO_HOST_SESSION",
-            reason: "no_host_session_and_no_controller",
-          });
-          continue;
-        }
+        receipts.push({
+          membershipId: target.membershipId,
+          botId: target.botId,
+          botName: target.botName,
+          role: target.role,
+          hostSessionId: null,
+          autoSpawned: false,
+          status: "skipped",
+          code: "NO_BOUND_SESSION",
+          reason: "该岗位尚未绑定原生会话（未拉起会话），系统不会自动生成会话名拉起；请由所有者逐条补拉并填写会话名后再投递",
+        });
+        continue;
       }
 
       const deliveryMode: "queue" | "steer" = (await this.isHostSessionRunning(hostSessionId)) ? "steer" : "queue";
@@ -2104,32 +2695,16 @@ export class SteeringDispatcher {
       `操作指引：若您可直接裁决，请调用 superfish_answer_question(ticketId="${ticket.ticketId}", ...)；若涉及项目总目标或需人类所有者最终拍板，请调用 superfish_escalate_question(ticketId="${ticket.ticketId}", target="human", ...)。`,
     ].join("\n");
 
-    let hostSessionId = pmMember.hostSessionId;
+    const hostSessionId = pmMember.hostSessionId;
     if (!hostSessionId) {
-      const controller = this.getSessionController();
-      if (controller && typeof controller.create === "function") {
-        const spawned = await this.spawnRoleSession({
-          projectId: detail.project.projectId,
-          botId: pmMember.botId,
-          role: "pm",
-          membershipId: pmMember.membershipId,
-          presetId: pmMember.presetId,
-          title: `${detail.project.name} · 项目经理 · ${pmMember.botName}`,
-          actorId: "steering-dispatcher",
-        });
-        if (!spawned.ok) {
-          return { ok: false, status: "failed", code: spawned.code, reason: spawned.message, hostSessionId: null };
-        }
-        hostSessionId = spawned.hostSessionId;
-      } else {
-        return {
-          ok: false,
-          status: "skipped",
-          code: "PM_NO_SESSION",
-          reason: "PM 岗位尚未绑定会话且宿主无 sessionController",
-          hostSessionId: null,
-        };
-      }
+      // v3.1 — no silent auto-spawn with a synthesized title: an unbound PM is reported honestly.
+      return {
+        ok: false,
+        status: "skipped",
+        code: "PM_NO_SESSION",
+        reason: "PM 岗位尚未绑定会话（未拉起会话）；系统不会自动生成会话名拉起，请由所有者逐条补拉并填写会话名后再升级通知",
+        hostSessionId: null,
+      };
     }
 
     const deliveryMode: "queue" | "steer" = (await this.isHostSessionRunning(hostSessionId)) ? "steer" : "queue";
