@@ -115,10 +115,28 @@ async function main() {
     clientCssSource.includes(".sf-root[data-compact=true] .sf-plate"),
     "only the explicit compact-mode toggle may hide the Seascape plate across views",
   );
-  // 项目页的「需要你处理」只能放有交互的待拍板/必答项；巡检与写面提醒是 PM/负责人跟进的被动提示。
+  // 项目页的「需要你处理」只放有交互的待拍板/必答项；巡检与写面提醒改由 v3.1 可催办/可关闭的巡检跟进面板承载，
+  // 不再保留「无需你操作」的旧被动提示，也不再在头部重复旧巡检计数。
   assert.ok(
-    clientCssSource.includes("巡检与风险提醒") && clientCssSource.includes("由 PM 与工作线负责人跟进，无需你操作"),
-    "Projects page must separate passive patrol/risk advisories from owner-actionable items",
+    clientCssSource.includes("巡检与风险提醒")
+      && clientCssSource.includes("可催办对应工作线负责人形成目标")
+      && clientCssSource.includes("由负责人向你说明，由你关闭待办"),
+    "Projects page must wire the v3.1 patrol follow-up workbench (owner can urge / close) for patrol & scope-overlap reminders",
+  );
+  assert.ok(
+    !clientCssSource.includes("由 PM 与工作线负责人跟进，无需你操作") && !clientCssSource.includes("条巡检提醒"),
+    "Projects page must not keep the old passive patrol advisory list/promise or a duplicate header count",
+  );
+  const projectsPageSource = readFileSync(join(PLUGIN_DIR, "src/client/pages/ProjectsPage.tsx"), "utf8");
+  const manageDrawerSource = readFileSync(join(PLUGIN_DIR, "src/client/pages/projects/ProjectManageDrawer.tsx"), "utf8");
+  assert.ok(
+    projectsPageSource.includes("<PatrolFollowupsPanel")
+      && /onChanged=\{async \(\) => \{\s*await refreshAll\(\);\s*\}\}/.test(projectsPageSource)
+      && projectsPageSource.includes("<KrGovernancePanel") === false
+      && manageDrawerSource.includes("<KrGovernancePanel")
+      && manageDrawerSource.includes("onChanged={props.onRefresh}")
+      && !manageDrawerSource.includes("/key-results") && !manageDrawerSource.includes("progressPct"),
+    "Projects page must wire PatrolFollowupsPanel and the KR tab must delegate only to KrGovernancePanel (no legacy KR field writes)",
   );
   assert.ok(
     clientCssSource.includes("项待你处理"),

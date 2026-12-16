@@ -13,7 +13,6 @@ import {
   type BotBriefDto,
   type DocContentDto,
   type ProjectDetailDto,
-  type ProjectKeyResultDto,
   type ProjectMembershipDto,
   type ProjectSummaryDto,
   type SessionDto,
@@ -29,6 +28,7 @@ import {
 } from "../../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
 import { GoalBlock } from "./GoalBlock.tsx";
+import { KrGovernancePanel } from "./KrGovernancePanel.tsx";
 import { ProjectRosterBar } from "./ProjectRosterBar.tsx";
 import { classifySessionScope } from "./sessionScope.ts";
 
@@ -45,13 +45,6 @@ const STATUS_OPTIONS: readonly SfSelectOption[] = [
   { value: "active", label: "推进中" },
   { value: "paused", label: "已暂停" },
   { value: "archived", label: "已归档" },
-];
-
-const KR_STATUS_OPTIONS: readonly SfSelectOption[] = [
-  { value: "pending", label: "未开始" },
-  { value: "in_progress", label: "进行中" },
-  { value: "at_risk", label: "有风险" },
-  { value: "achieved", label: "已达成" },
 ];
 
 const WEIGHT_OPTIONS: readonly SfSelectOption[] = [
@@ -101,11 +94,6 @@ export function ProjectManageDrawer(props: {
   const [streamLeaderSessionTitle, setStreamLeaderSessionTitle] = useState("");
   // Per-stream leader edit (requires an explicit session title — three-factor provisioning).
   const [leaderEdit, setLeaderEdit] = useState<{ readonly streamId: string; readonly botId: string; readonly sessionTitle: string } | null>(null);
-
-  // Create KR form
-  const [krTitle, setKrTitle] = useState("");
-  const [krAccept, setKrAccept] = useState("");
-  const [krStream, setKrStream] = useState("");
 
   // Add Root form
   const [rootPath, setRootPath] = useState("");
@@ -266,46 +254,6 @@ export function ProjectManageDrawer(props: {
     );
     if (!res.ok) {
       props.onError({ code: res.code, message: `调整权重失败：${res.message}` });
-      return;
-    }
-    await props.onRefresh();
-  };
-
-  const handleCreateKr = async (): Promise<void> => {
-    if (!detail || !krTitle.trim()) return;
-    setBusy("kr");
-    const res = await fetchSuperfish<ProjectKeyResultDto>(
-      `/projects/${encodeURIComponent(detail.project.key)}/key-results`,
-      jsonRequestInit({ title: krTitle.trim(), acceptance: krAccept.trim(), streamId: krStream || null }),
-    );
-    setBusy(null);
-    if (!res.ok) {
-      props.onError({ code: res.code, message: `新建关键成果失败：${res.message}` });
-      return;
-    }
-    setKrTitle("");
-    setKrAccept("");
-    props.onNotice("已新增关键成果");
-    await props.onRefresh();
-  };
-
-  const handleUpdateKr = async (kr: ProjectKeyResultDto, patch: Partial<ProjectKeyResultDto>): Promise<void> => {
-    if (!detail) return;
-    const res = await fetchSuperfish(
-      `/projects/${encodeURIComponent(detail.project.key)}/key-results`,
-      jsonRequestInit({ krId: kr.krId, title: kr.title, acceptance: kr.acceptance, ...patch }),
-    );
-    if (!res.ok) {
-      props.onError({ code: res.code, message: `更新关键成果失败：${res.message}` });
-      return;
-    }
-    await props.onRefresh();
-  };
-
-  const handleRemoveKr = async (krId: string): Promise<void> => {
-    const res = await fetchSuperfish(`/key-results/${encodeURIComponent(krId)}`, { method: "DELETE" });
-    if (!res.ok) {
-      props.onError({ code: res.code, message: `移除关键成果失败：${res.message}` });
       return;
     }
     await props.onRefresh();
@@ -638,61 +586,16 @@ export function ProjectManageDrawer(props: {
         </div>
       )}
 
-      {/* ── Key Results Management ── */}
+      {/* ── Key Results Management (v3.1 lifecycle-only governance panel; no legacy status/progress writes) ── */}
       {!isCreateMode && detail && props.tab === "krs" && (
-        <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-          <div className="sf-well" style={{ padding: 11, display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>新增关键成果 (KR)</div>
-            <input
-              className="sf-input"
-              placeholder="成果标题（可验证的交付结果）"
-              value={krTitle}
-              onChange={(e) => setKrTitle(e.target.value)}
-            />
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-              <input
-                className="sf-input"
-                style={{ flex: 1, minWidth: 150 }}
-                placeholder="验收判据"
-                value={krAccept}
-                onChange={(e) => setKrAccept(e.target.value)}
-              />
-              <SfSelect ariaLabel="关联工作线" value={krStream} options={streamOptions} onChange={setKrStream} style={{ minWidth: 130 }} />
-            </div>
-            <div style={{ display: "flex", justifyContent: "flex-end" }}>
-              <button
-                type="button"
-                className="sf-btn sf-btn-primary sf-btn-sm"
-                disabled={!krTitle.trim() || busy === "kr"}
-                onClick={() => void handleCreateKr()}
-              >
-                <BusyLabel busy={busy === "kr"} pending="保存中…">+ 新增关键成果</BusyLabel>
-              </button>
-            </div>
-          </div>
-
-          {detail.keyResults.map((kr) => (
-            <div key={kr.krId} className="sf-well" style={{ padding: "10px 12px", display: "flex", flexDirection: "column", gap: 6 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                <strong style={{ fontSize: 13 }}>{kr.title}</strong>
-                <span className="sf-mono" style={{ fontSize: 13, fontWeight: 700, color: "var(--sf-zone-accent)" }}>
-                  {kr.progressPct}%
-                </span>
-              </div>
-              {kr.acceptance && <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>验收：{kr.acceptance}</div>}
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                <SfSelect
-                  ariaLabel="状态"
-                  value={kr.status}
-                  options={KR_STATUS_OPTIONS}
-                  onChange={(v) => void handleUpdateKr(kr, { status: v as ProjectKeyResultDto["status"] })}
-                  style={{ minWidth: 108 }}
-                />
-                <SfConfirmAction label="移除" confirmLabel="确认移除" onConfirm={() => handleRemoveKr(kr.krId)} />
-              </div>
-            </div>
-          ))}
-        </div>
+        <KrGovernancePanel
+          projectKey={detail.project.key}
+          detail={detail}
+          bots={props.bots}
+          onChanged={props.onRefresh}
+          onNotice={props.onNotice}
+          onError={props.onError}
+        />
       )}
 
       {/* ── Sessions Claim / Unclaim / Reassign / Sync ── */}
