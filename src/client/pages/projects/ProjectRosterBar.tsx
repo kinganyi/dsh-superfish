@@ -28,8 +28,8 @@ const ROLE_ORDER: Readonly<Record<ProjectMemberRole, number>> = {
 };
 
 const ROLE_OPTIONS: readonly SfSelectOption<ProjectMemberRole>[] = [
-  { value: "pm", label: "项目经理", hint: "自动接入推进小组 · 使用项目统筹预设" },
-  { value: "leader", label: "工作线负责人", hint: "自动接入推进小组 · 负责指定工作线" },
+  { value: "pm", label: "项目经理", hint: "自动接入项目推进组 · 使用项目统筹预设" },
+  { value: "leader", label: "工作线负责人", hint: "自动接入项目推进组 · 负责指定工作线" },
   { value: "worker", label: "执行成员", hint: "一线执行岗位 · 使用一线执行预设" },
 ];
 
@@ -291,7 +291,7 @@ export function ProjectRosterBar(props: {
             在岗 {sortedActive.length} 人
           </Badge>
           <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-            项目经理与工作线负责人自动接入推进小组（当前 {steeringMemberCount} 位）
+            项目经理与工作线负责人自动接入项目推进组（当前 {steeringMemberCount} 位）
           </span>
         </div>
         <button
@@ -394,7 +394,7 @@ export function ProjectRosterBar(props: {
 
       {sortedActive.length === 0 ? (
         <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-          尚未配置项目岗位成员。点击「+ 指派岗位」安排项目经理或工作线负责人并拉起原生会话后，推进小组发言将自动定向唤醒对应成员。
+          尚未配置项目岗位成员。点击「+ 指派岗位」安排项目经理或工作线负责人并拉起原生会话后，项目推进组发言将自动定向唤醒对应成员。
         </div>
       ) : (
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>

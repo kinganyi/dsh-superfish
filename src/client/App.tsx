@@ -307,16 +307,9 @@ export function SuperfishMainPanel(props: {
   const palette = resolvePalette(themeMode, hostDark);
   const activeDef = CONSOLE_TABS.find((t) => t.id === activeTab) ?? CONSOLE_TABS[0];
   const zone: ZoneId = activeDef.zone;
-  const readyCount = overview?.counts.readyDecisions ?? 0;
-  // 顶栏「进化」：主数字看累计已处理（审批通过/拒绝均 +1），待办提醒看全部未决提案；
-  // 旧字段 readyDecisions / brewingDecisions 仅作兼容降级，不改变其它页面语义。
-  const pendingCount = overview?.counts.pendingDecisions ?? readyCount;
-  const processedCount = overview?.counts.processedDecisions ?? 0;
-  const adoptedCount = overview?.counts.adoptedDecisions ?? 0;
-  const rejectedCount = overview?.counts.rejectedDecisions ?? 0;
-  const brewingCount = overview?.counts.brewingDecisions ?? Math.max(0, pendingCount - readyCount);
-  const otherPendingCount = Math.max(0, pendingCount - readyCount - brewingCount);
-  const decisionSummary = `累计已处理 ${processedCount}（已采纳 ${adoptedCount} · 反例 ${rejectedCount}）· 待办 ${pendingCount}（可立即拍板 ${readyCount} · 排队/暂缓 ${brewingCount}${otherPendingCount > 0 ? ` · 其他未归类 ${otherPendingCount}` : ""}）`;
+  // 顶栏「进化」只显示真实待办 = 全部未决提案（pendingDecisions）；旧字段仅作兼容降级。
+  const pendingCount = overview?.counts.pendingDecisions ?? overview?.counts.readyDecisions ?? 0;
+  const evolutionPendingSummary = `待办提案 ${pendingCount}`;
   const hasOpenOverlay = searchOpen || provenanceTarget !== null;
 
   // The ambient whale is one engine driving two surfaces: the deep backdrop behind the glass,
@@ -377,20 +370,14 @@ export function SuperfishMainPanel(props: {
               const isEvolution = id === "evolution";
               return (
                 <button key={id} type="button" className="sf-route" aria-current={activeTab === id ? "page" : undefined}
-                  title={isEvolution ? decisionSummary : undefined}
-                  aria-label={isEvolution ? `进化 · ${decisionSummary}` : undefined}
+                  title={isEvolution ? evolutionPendingSummary : undefined}
+                  aria-label={isEvolution ? `进化 · ${evolutionPendingSummary}` : undefined}
                   onClick={() => activateTab(id)}>
                   <Glyph name={id} size={17} />{label}
-                  {isEvolution && processedCount > 0 && (
-                    <b title={`累计已处理 ${processedCount}（已采纳 ${adoptedCount} · 反例 ${rejectedCount}）`}>
-                      {processedCount > 9999 ? "9999+" : processedCount}
-                    </b>
-                  )}
                   {isEvolution && pendingCount > 0 && (
-                    <>
-                      <span className="sf-route-todo-dot" aria-hidden="true" />
-                      <span className="sf-route-todo-label" aria-hidden="true">待办 {pendingCount}</span>
-                    </>
+                    <b title={evolutionPendingSummary}>
+                      {pendingCount > 9999 ? "9999+" : pendingCount}
+                    </b>
                   )}
                 </button>
               );

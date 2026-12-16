@@ -37,10 +37,6 @@ export const frame = `
   height:4px; width:14px; right:6px; bottom:0; animation:sf-mark .25s var(--sf-ease);
 }
 .sf-route b { position:absolute; right:-4px; top:-4px; z-index:1; font:700 11px/17px var(--sf-font-mono); padding:0 5px; color:var(--sf-danger); border-radius:5px; background:var(--sf-danger-soft); }
-.sf-route-todo-dot { position:absolute; left:1px; top:1px; z-index:1; width:7px; height:7px; border-radius:50%; background:#e87722; box-shadow:0 0 0 2px var(--sf-surface); pointer-events:none; }
-.sf-route-todo-label { display:none; align-items:center; font:600 10.5px/1 var(--sf-font-mono); color:#b45309; background:rgba(217,119,6,.14); border:1px solid rgba(217,119,6,.32); border-radius:999px; padding:2px 5px; white-space:nowrap; }
-.sf-root[data-theme=dark] .sf-route-todo-label { color:#fdba74; background:rgba(245,158,11,.16); border-color:rgba(245,158,11,.36); }
-@container sf (min-width:1280px) { .sf-route-todo-label { display:inline-flex; } }
 .sf-finder { margin-left:auto; background:var(--sf-bg); border:1px solid var(--sf-hairline); color:var(--sf-ink-3); padding:6px 10px; gap:8px; }
 .sf-root kbd { font-size:11px; background:var(--sf-surface); border:1px solid var(--sf-border); border-radius:4px; padding:0 5px; }
 .sf-main { flex:1; min-height:0; display:flex; flex-direction:column; }

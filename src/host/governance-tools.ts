@@ -211,7 +211,7 @@ export function buildGovernanceToolDefinitions(
     {
       name: "superfish_assign_project_role",
       description:
-        "在 SuperFish 项目中指派或调整岗位（pm / leader / worker）。仅项目 PM 可指派 PM/Leader；工作线负责人仅可在本工作线内指派 Worker；Worker 无权执行。任命 leader 会自动同步工作线负责人并纳入推进小组。",
+        "在 SuperFish 项目中指派或调整岗位（pm / leader / worker）。仅项目 PM 可指派 PM/Leader；工作线负责人仅可在本工作线内指派 Worker；Worker 无权执行。任命 leader 会自动同步工作线负责人并纳入项目推进组。",
       parameters: {
         type: "object",
         properties: {
@@ -298,7 +298,7 @@ export function buildGovernanceToolDefinitions(
     {
       name: "superfish_manage_project",
       description:
-        "在推进小组讨论中直接配置项目结构：create_stream（建工作线）、update_stream_weight（调工作线权重）、upsert_kr（维护关键成果 KR）、bind_root（绑定本地工作目录）。PM 可全项目操作；Leader 仅可在本工作线内 upsert_kr / bind_root；Worker 无权操作。注意 bind_root 额外受六层策略能力 project.root.bind 管控：owner 通过人类身份校验可用，BOT 必须由 owner 显式授予匹配的 allow 策略（花名册里的 PM/Leader 岗位只给角色，不等于授权）。调用前先用 superfish_get_project_roster 查看 roots；若目录已由 owner 在面板绑定，直接使用现有根目录继续，不要重复调用 bind_root。POLICY_DENIED 只表示 BOT 没有 project.root.bind 授权，不代表目录未绑定。",
+        "在项目推进组讨论中直接配置项目结构：create_stream（建工作线）、update_stream_weight（调工作线权重）、upsert_kr（维护关键成果 KR）、bind_root（绑定本地工作目录）。PM 可全项目操作；Leader 仅可在本工作线内 upsert_kr / bind_root；Worker 无权操作。注意 bind_root 额外受六层策略能力 project.root.bind 管控：owner 通过人类身份校验可用，BOT 必须由 owner 显式授予匹配的 allow 策略（花名册里的 PM/Leader 岗位只给角色，不等于授权）。调用前先用 superfish_get_project_roster 查看 roots；若目录已由 owner 在面板绑定，直接使用现有根目录继续，不要重复调用 bind_root。POLICY_DENIED 只表示 BOT 没有 project.root.bind 授权，不代表目录未绑定。",
       parameters: {
         type: "object",
         properties: {
@@ -565,7 +565,7 @@ export function buildGovernanceToolDefinitions(
     {
       name: "superfish_propose_goal_change",
       description:
-        "由项目经理（PM）起草项目总目标变更草案并提交至人门待审队列，同时播报至推进小组供人类所有者一键确认。绝不直接覆盖总目标文档（正式生效仅限人类在面板确认）。",
+        "由项目经理（PM）起草项目总目标变更草案并提交至人门待审队列，同时播报至项目推进组供人类所有者一键确认。绝不直接覆盖总目标文档（正式生效仅限人类在面板确认）。",
       parameters: {
         type: "object",
         properties: {
@@ -573,7 +573,7 @@ export function buildGovernanceToolDefinitions(
           title: { type: "string", description: "新版总目标标题" },
           proposedContent: { type: "string", description: "提议的新版总目标完整 Markdown 正文" },
           rationale: { type: "string", description: "可选：变更原因与讨论依据说明" },
-          sourceMessageId: { type: "string", description: "可选：关联的推进小组讨论消息 ID" },
+          sourceMessageId: { type: "string", description: "可选：关联的项目推进组讨论消息 ID" },
           callerBotId: { type: "string", description: "可选：发起起草的 PM BOT ID" },
         },
         required: ["projectKey", "title", "proposedContent"],
@@ -630,7 +630,7 @@ export function buildGovernanceToolDefinitions(
             botId: gate.hostSessionId ? gate.actorId : null,
             actor: gate.actorId,
             kind: "decision",
-            body: `【待确认 · 项目总目标变更草案】《${res.data.title}》（草案号 ${res.data.proposalId}，基于 v${res.data.baseVersion}）${rationaleLine}\n请人类所有者在推进小组顶部审阅并点击「确认生效」或「退回」。`,
+            body: `【待确认 · 项目总目标变更草案】《${res.data.title}》（草案号 ${res.data.proposalId}，基于 v${res.data.baseVersion}）${rationaleLine}\n请人类所有者在项目推进组顶部审阅并点击「确认生效」或「退回」。`,
             refs: [res.data.proposalId],
             mentions: ["none"],
             deliveryStatus: "recorded",
@@ -659,7 +659,7 @@ export function buildGovernanceToolDefinitions(
     {
       name: "superfish_read_steering",
       description:
-        "读取指定 SuperFish 项目「项目推进小组」的最新消息记录（可按 threadId 过滤讨论串，最多 50 条），获取上下文与 threadId 后再发言跟进。",
+        "读取指定 SuperFish 项目「项目推进组」的最新消息记录（可按 threadId 过滤讨论串，最多 50 条），获取上下文与 threadId 后再发言跟进。",
       parameters: {
         type: "object",
         properties: {
@@ -685,7 +685,7 @@ export function buildGovernanceToolDefinitions(
           return toLosslessJsonObject({
             ok: false,
             error: "STEERING_ROOM_NOT_FOUND",
-            message: "该项目尚未初始化推进小组房间",
+            message: "该项目尚未初始化项目推进组房间",
           });
         }
         const rawLimit = typeof args.limit === "number" && Number.isFinite(args.limit) ? Math.floor(args.limit) : 20;

@@ -477,7 +477,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (!room) {
       gctx.sendJson(404, false, null, {
         code: "STEERING_ROOM_NOT_FOUND",
-        message: "该项目尚未初始化推进小组房间",
+        message: "该项目尚未初始化项目推进组房间",
       });
       return true;
     }
@@ -581,7 +581,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (!msgRes.ok || !msgRes.data) {
       gctx.sendJson(404, false, null, {
         code: "MESSAGE_NOT_FOUND",
-        message: `未找到推进小组消息：${seg[3]!}`,
+        message: `未找到项目推进组消息：${seg[3]!}`,
       });
       return true;
     }

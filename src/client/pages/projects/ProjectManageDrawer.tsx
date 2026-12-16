@@ -3,7 +3,7 @@ import { BusyLabel } from "../../components/BusyLabel.tsx";
  * 项目资产与治理抽屉 (`v2/src/client/pages/projects/ProjectManageDrawer.tsx`)。
  *
  * 承载所有管理、创建、编辑、岗位花名册、目录关联、会话归属、目标文档与关键成果维护能力，
- * 保证零功能丢失，同时让主视图保持极致纯净、聚焦「目标 / 分支线进度 / 待处理 / 推进小组」。
+ * 保证零功能丢失，同时让主视图保持极致纯净、聚焦「目标 / 分支线进度 / 待处理 / 项目推进组」。
  * 全部采用全站统一交互原语：`SfGlassDrawer` + `SfSelect` + `SfConfirmAction` + `SfInlineEdit`。
  */
 import { useState, type ReactNode } from "react";

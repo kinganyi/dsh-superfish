@@ -115,7 +115,7 @@ function roleResponsibilityAndTools(role: ProjectMemberRole): string {
     );
   }
   return (
-    "职权范围：专注本工作线一线执行与交付，默认不在顶层推进小组刷屏；遇阻塞提问由本线负责人或 PM 优先响应处理。\n"
+    "职权范围：专注本工作线一线执行与交付，默认不在顶层项目推进组刷屏；遇阻塞提问由本线负责人或 PM 优先响应处理。\n"
     + "常用只读工具：superfish_get_project_roster、superfish_read_steering。"
   );
 }
@@ -201,7 +201,7 @@ function renderRoleContext(
         const threadTag = m.threadId ? ` [thread:${m.threadId}]` : "";
         return `- [${m.kind}] ${m.actor}${threadTag}：${compactText(m.body, MAX_MESSAGE_SNIPPET_CHARS)}`;
       });
-      lines.push("推进小组近期关键消息：\n" + msgLines.join("\n"));
+      lines.push("项目推进组近期关键消息：\n" + msgLines.join("\n"));
     }
   }
 

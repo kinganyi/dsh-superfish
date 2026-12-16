@@ -115,47 +115,74 @@ async function main() {
     /<details className="ev-expand ev-admission"\s+open(?:\s|>)/.test(reviewDeskSource),
     "Evolution review desk 录入说明 must be expanded by default (details[open])",
   );
-  // 2026-12-16: 顶栏「进化」主徽标 = 累计已处理（已采纳 + 反例）；待办提醒 = 真实待办总数（全部未决提案），
-  // 不再用 ready 窗口的 99+ 截断；旧字段 readyDecisions / brewingDecisions 仍保留兼容。
+  // 2026-12-16 final口径: 唯一可见待办数字 = 全部未决提案 pendingDecisions。
+  // 顶栏「进化」显示它；左侧 SuperFish 入口不显示任何角标；进化页「待我拍板」页签也显示它；
+  // 旧字段 readyDecisions / brewingDecisions 仅保留后端兼容，不再作为用户可见的徽标数字。
   const appSource = readFileSync(join(PLUGIN_DIR, "src/client/App.tsx"), "utf8");
   const l1SlotsSource = readFileSync(join(PLUGIN_DIR, "src/client/l1-slots.tsx"), "utf8");
   const frameSource = readFileSync(join(PLUGIN_DIR, "src/client/styles/frame.ts"), "utf8");
+  const evolutionPageSource = readFileSync(join(PLUGIN_DIR, "src/client/pages/EvolutionPage.tsx"), "utf8");
+  const homeServiceSource = readFileSync(join(PLUGIN_DIR, "src/app/home-service.ts"), "utf8");
+  const focusCssSource = readFileSync(join(PLUGIN_DIR, "src/client/pages/projects/styles.ts"), "utf8");
+  const draftsSource = readFileSync(join(PLUGIN_DIR, "src/client/pages/projects/steeringDrafts.ts"), "utf8");
   assert.ok(
-    appSource.includes("counts.processedDecisions") && appSource.includes("counts.pendingDecisions")
-      && appSource.includes("counts.readyDecisions") && appSource.includes("counts.brewingDecisions"),
-    "evolution topbar must read processed + true pending counts and keep ready/brewing fields for compatibility",
+    appSource.includes("counts.pendingDecisions") && appSource.includes("counts.readyDecisions")
+      && appSource.includes("pendingCount") && appSource.includes("待办提案"),
+    "evolution topbar must read the true pending total and keep readyDecisions only as compatibility fallback",
   );
   assert.ok(
-    appSource.includes("累计已处理") && appSource.includes("可立即拍板") && appSource.includes("排队/暂缓")
-      && appSource.includes("sf-route-todo-dot") && appSource.includes("sf-route-todo-label"),
-    "evolution topbar must keep full processed/pending breakdown + todo reminder",
+    !appSource.includes("counts.processedDecisions") && !appSource.includes("累计已处理")
+      && !appSource.includes("可立即拍板") && !appSource.includes("sf-route-todo-dot")
+      && !appSource.includes("sf-route-todo-label"),
+    "evolution topbar must show only one pending badge (no processed count, ready-window breakdown, dot or extra label)",
   );
   assert.ok(
-    !appSource.includes("条待拍板") && !appSource.includes('"99+"'),
+    !appSource.includes("条待拍板") && !appSource.includes('"99+"') && !appSource.includes("sf-route-todo-dot"),
     "old ready-only 99+ badge/tooltip must not return to the evolution topbar",
   );
   assert.ok(
     l1SlotsSource.includes("counts.pendingDecisions") && l1SlotsSource.includes("条待办提案")
-      && l1SlotsSource.includes("可立即拍板"),
-    "sidebar badge and session panel must show true pending total with ready-to-decide breakdown",
+      && !l1SlotsSource.includes("可立即拍板"),
+    "session card must show only the true pending total; no ready-window number in reminders",
   );
   assert.ok(
-    !l1SlotsSource.includes("条待办提案（可立即拍板"),
+    /export function SuperfishSidebarBadge[\s\S]{0,220}return null;/.test(l1SlotsSource),
+    "left SuperFish rail entry must not render any badge content",
+  );
+  assert.ok(
+    !l1SlotsSource.includes("条待办提案（可立即拍板") && !l1SlotsSource.includes("条待办提案（其中可立即拍板"),
     "session context card must show only the real pending total (no ready-window number)",
   );
   assert.ok(
-    frameSource.includes(".sf-route-todo-dot") && frameSource.includes(".sf-route-todo-label"),
-    "topbar todo reminder styles must be present in frame.ts",
+    evolutionPageSource.includes("pendingDecisionCount") && evolutionPageSource.includes("counts.pendingDecisions")
+      && evolutionPageSource.includes('title: "待我拍板", count: pendingDecisionCount'),
+    "Evolution 待我拍板 tab must display the true pending total",
+  );
+  assert.ok(
+    homeServiceSource.includes("counts.pendingDecisions"),
+    "Home greeting must also use the true pending total instead of the ready window",
+  );
+  assert.ok(
+    frameSource.includes(".sf-route b") && !frameSource.includes(".sf-route-todo-dot") && !frameSource.includes(".sf-route-todo-label"),
+    "topbar badge CSS must keep only the single numeric badge style",
+  );
+  assert.ok(
+    focusCssSource.includes("--sf-focus-left") && focusCssSource.includes("--sf-focus-top")
+      && !focusCssSource.includes(".sf-focus-scrim") && !focusCssSource.includes("width:100vw"),
+    "focus mode must be bounded to the SuperFish content-area rectangle without a viewport scrim",
+  );
+  assert.ok(
+    draftsSource.includes("sessionStorage") && draftsSource.includes("loadSteeringDraft")
+      && draftsSource.includes("saveSteeringDraft"),
+    "steering drafts must persist across panel/tab unmounts and window reloads",
   );
   const clientBundleSource = readFileSync(join(PLUGIN_DIR, "lib", "client.js"), "utf8");
   for (const marker of [
-    "processedDecisions",
     "pendingDecisions",
     "9999+",
-    "累计已处理",
-    "排队/暂缓",
-    "sf-route-todo-dot",
-    "条待办提案（其中可立即拍板",
+    "待办提案",
+    "条待办提案",
+    "项目推进组",
   ]) {
     assert.ok(clientBundleSource.includes(marker), `built client bundle must contain evolution badge marker: ${marker}`);
   }
@@ -164,8 +191,16 @@ async function main() {
     "built client bundle must not retain the old ready-only 99+ badge/tooltip",
   );
   assert.ok(
+    !clientBundleSource.includes("sf-route-todo-dot") && !clientBundleSource.includes("sf-route-todo-label"),
+    "built client bundle must not render the extra orange dot/todo label on the evolution tab",
+  );
+  assert.ok(
     !clientBundleSource.includes("条待办提案（可立即拍板"),
     "built client bundle must not render the ready-only count inside the session context card",
+  );
+  assert.ok(
+    !clientBundleSource.includes("条待办提案（其中可立即拍板"),
+    "built client bundle must not render the old sidebar ready-window breakdown",
   );
 
   const tmp = mkdtempSync(join(tmpdir(), "sf-m4-"));

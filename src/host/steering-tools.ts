@@ -325,7 +325,7 @@ export function buildSteeringCoreToolDefinitions(
     },
     {
       name: "superfish_escalate_question",
-      description: "当团队 Leader 无法单独拍板或涉及总目标/关键成果调整时，将执行提问升级至项目经理或项目推进小组等待人类必答。",
+      description: "当团队 Leader 无法单独拍板或涉及总目标/关键成果调整时，将执行提问升级至项目经理或项目推进组等待人类必答。",
       parameters: {
         type: "object",
         properties: {
@@ -474,7 +474,7 @@ export function buildSteeringCoreToolDefinitions(
     {
       name: "superfish_post_steering",
       description:
-        "向指定项目的「项目推进小组」发言，汇报工作线进展、提议关键成果、定向 @ 协作成员或回复已有讨论串（自动递增 hop 防循环风暴）。",
+        "向指定项目的「项目推进组」发言，汇报工作线进展、提议关键成果、定向 @ 协作成员或回复已有讨论串（自动递增 hop 防循环风暴）。",
       parameters: {
         type: "object",
         properties: {
@@ -493,7 +493,7 @@ export function buildSteeringCoreToolDefinitions(
           },
           threadId: {
             type: "string",
-            description: "可选：讨论串 ID，回复推进小组已有消息时务必携带相同 threadId",
+            description: "可选：讨论串 ID，回复项目推进组已有消息时务必携带相同 threadId",
           },
           hopCount: {
             type: "integer",
@@ -531,7 +531,7 @@ export function buildSteeringCoreToolDefinitions(
           return toolErrorResponse(
             "superfish_post_steering",
             "ACTOR_SPOOFING_DENIED",
-            "禁止冒充人类身份（human:*）向项目推进小组发言",
+            "禁止冒充人类身份（human:*）向项目推进组发言",
           );
         }
 
@@ -556,7 +556,7 @@ export function buildSteeringCoreToolDefinitions(
             return toolErrorResponse(
               "superfish_post_steering",
               "ACTOR_SPOOFING_DENIED",
-              `禁止冒充其他已登记 BOT（${impersonated.name}）在项目推进小组发言`,
+              `禁止冒充其他已登记 BOT（${impersonated.name}）在项目推进组发言`,
             );
           }
         }
@@ -565,7 +565,7 @@ export function buildSteeringCoreToolDefinitions(
         if (!detail.ok || !detail.data.steeringRoom) {
           return toLosslessJsonObject({
             error: "STEERING_ROOM_NOT_FOUND",
-            message: "未找到项目推进小组",
+            message: "未找到项目推进组",
             recordedBy: "tool:superfish_post_steering",
           });
         }

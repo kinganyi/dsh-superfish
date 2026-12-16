@@ -608,12 +608,12 @@ export class M1ProjectsStore {
 
   ensureSteeringRoom(projectId: string, actorId: string): RoomView {
     const existing = this.db
-      .prepare("SELECT * FROM sf_rooms WHERE project_id = ? AND status = 'active' ORDER BY CASE WHEN name LIKE '%推进小组%' THEN 0 ELSE 1 END, created_at ASC LIMIT 1")
+      .prepare("SELECT * FROM sf_rooms WHERE project_id = ? AND status = 'active' ORDER BY CASE WHEN name LIKE '%项目推进组%' OR name LIKE '%项目推进小组%' THEN 0 ELSE 1 END, created_at ASC LIMIT 1")
       .get(projectId);
     if (existing) {
       return this.listRooms(projectId).find((r) => r.roomId === String(existing.room_id))!;
     }
-    return this.createRoom(projectId, "项目推进小组", "对齐总目标、拆分关键成果与权重、处理团队升级问题", actorId);
+    return this.createRoom(projectId, "项目推进组", "对齐总目标、拆分关键成果与权重、处理团队升级问题", actorId);
   }
 
   createProject(input: CreateProjectInput): ProjectSummaryView {

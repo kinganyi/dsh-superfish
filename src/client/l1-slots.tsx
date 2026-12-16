@@ -3,8 +3,8 @@ import { Glyph, SuperfishBrandMark } from "./components/Icons.tsx";
  * DSH 0.3.0-alpha.1 Native L1 Light Touchpoints (`src/client/l1-slots.tsx`).
  *
  * Registers strictly verified, non-intrusive L1 slots in DSH:
- *  1. `sidebar.panellist.trailing` — quiet dot (collapsed rail) or numeric pill (wide rail) ONLY when the true
- *     pending backlog (`pendingDecisions`, all undecided proposals) is > 0; ready-to-decide stays in the label.
+ *  1. `sidebar.panellist.trailing` — intentionally renders nothing; the single pending number lives on
+ *     the Evolution tab and inside the Evolution page so the rail stays uncluttered.
  *  2. `conversation.session.panel.section` — compact SuperFish session context card (theme-safe, resets cleanly on session change).
  *  3. `conversation.chat.assistant-actions` — quiet "好案例" / "反例" tagging feeding `HumanSignalBus`, persisted across virtual list unmounts.
  *  4. `ctx.actionCards` client body for `superfish.decision` — strict `ActionCardResult` verification, full terminal phases, theme-safe inputs.
@@ -12,7 +12,6 @@ import { Glyph, SuperfishBrandMark } from "./components/Icons.tsx";
 import { useCallback, useRef, useEffect, useState, type MouseEvent, type ReactNode } from "react";
 import { fetchSuperfish, jsonRequestInit, type DecisionProposalDto, type OverviewDto, type SessionDto } from "./api.ts";
 import { useFloatingPopover } from "./hooks/useFloatingPopover.ts";
-import { usePolling } from "./hooks/usePolling.ts";
 import { createEnterHandler } from "./utils/keyboard.ts";
 
 /** Chat slots live outside the console. Stay by the originating action without
@@ -100,97 +99,13 @@ function extractTextFromUnknown(val: unknown): string {
   return "";
 }
 
-/**
- * 1. Sidebar trailing badge: quiet pending-proposal indicator on the SuperFish rail entry.
- *    Shows the true pending total (`pendingDecisions`, falling back to `readyDecisions` for older hosts).
- * Renders null when 0. Collapsed rail (`wide === false`) renders a compact dot so the icon is never obscured.
- */
+/** 1. Sidebar trailing badge: owner asked the left rail entry to stay completely clean. */
 export function SuperfishSidebarBadge(props: {
   readonly wide?: boolean;
   readonly active?: boolean;
 } = {}): ReactNode {
-  const [counts, setCounts] = useState<{ readonly pending: number; readonly ready: number }>({
-    pending: 0,
-    ready: 0,
-  });
-
-  usePolling(
-    async () => {
-      const res = await fetchSuperfish<OverviewDto>("/overview");
-      if (res.ok) {
-        const ready = res.data.counts.readyDecisions ?? 0;
-        const pending = res.data.counts.pendingDecisions ?? ready;
-        setCounts((prev) => (prev.pending === pending && prev.ready === ready ? prev : { pending, ready }));
-      }
-    },
-    { enabled: true, intervalMs: 30_000, immediate: true },
-  );
-
-  if (counts.pending <= 0) return null;
-
-  const label = `SuperFish 有 ${counts.pending} 条待办提案（其中可立即拍板 ${counts.ready} 条）`;
-
-  if (props.wide === false) {
-    return (
-      <span
-        title={label}
-        aria-label={label}
-        role="status"
-        style={{
-          display: "inline-flex",
-          alignItems: "center",
-          justifyContent: "center",
-          width: 7,
-          height: 7,
-          borderRadius: "50%",
-          background: "#d97706",
-          boxShadow: "0 0 0 1.5px rgba(217, 119, 6, 0.25)",
-          flexShrink: 0,
-        }}
-      >
-        <span
-          style={{
-            position: "absolute",
-            width: 1,
-            height: 1,
-            padding: 0,
-            margin: -1,
-            overflow: "hidden",
-            clip: "rect(0, 0, 0, 0)",
-            whiteSpace: "nowrap",
-            border: 0,
-          }}
-        >
-          {label}
-        </span>
-      </span>
-    );
-  }
-
-  return (
-    <span
-      title={label}
-      aria-label={label}
-      style={{
-        display: "inline-flex",
-        alignItems: "center",
-        justifyContent: "center",
-        minWidth: 18,
-        height: 18,
-        padding: "0 6px",
-        borderRadius: 999,
-        fontSize: 11,
-        fontWeight: 650,
-        background: "#a84d22",
-        color: "#ffffff",
-        lineHeight: 1,
-        whiteSpace: "nowrap",
-        flexShrink: 0,
-      }}
-    >
-      {counts.pending}
-    </span>
-  );
+  void props;
+  return null;
 }
 
 /**

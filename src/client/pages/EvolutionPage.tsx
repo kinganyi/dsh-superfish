@@ -141,7 +141,7 @@ export function EvolutionPage(props: {
   });
   // Shares the exact `/overview` entry the shell already hydrated (0 extra cost).
   const overviewQuery = useSwrSuperfish<OverviewDto>("/overview", {
-    enabled: isActive && analysisEnabled,
+    enabled: isActive,
     staleTimeMs: 15_000,
   });
 
@@ -157,8 +157,8 @@ export function EvolutionPage(props: {
 
   /** Refresh only what is actually on screen after a successful mutation. */
   const reloadAfterMutation = useCallback(async (): Promise<void> => {
-    const jobs: Array<Promise<unknown>> = [refreshInbox()];
-    if (analysisEnabled) jobs.push(refreshTasks(), refreshCorpus(), refreshOverview());
+    const jobs: Array<Promise<unknown>> = [refreshInbox(), refreshOverview()];
+    if (analysisEnabled) jobs.push(refreshTasks(), refreshCorpus());
     await Promise.all(jobs);
   }, [analysisEnabled, refreshCorpus, refreshInbox, refreshOverview, refreshTasks]);
 
@@ -226,6 +226,8 @@ export function EvolutionPage(props: {
 
   const runningBatchCount = useMemo(() => batches.filter(isBatchLive).length, [batches]);
   const triageCount = highRisk.length + readyList.length;
+  // Owner-visible pending total: every undecided proposal, not the rate-limited ready window.
+  const pendingDecisionCount = systemOverview?.counts.pendingDecisions ?? systemOverview?.counts.readyDecisions ?? 0;
 
   // Slim 1500ms poll: only the cheap `/analysis/overview`, merged in place.
   // Refresh the heavy inbox when a batch stops, or while delegated decisions are pending.
@@ -887,7 +889,7 @@ export function EvolutionPage(props: {
   ]);
 
   const tabs: ReadonlyArray<{ id: EvolutionView; title: string; count: number }> = [
-    { id: "triage", title: "待我拍板", count: triageCount },
+    { id: "triage", title: "待我拍板", count: pendingDecisionCount },
     { id: "brewing", title: "酝酿与暂缓", count: brewingList.length },
     { id: "engine", title: "分析引擎", count: runningBatchCount },
     { id: "signals", title: "进化信号", count: signals.length },
@@ -986,7 +988,7 @@ export function EvolutionPage(props: {
                 <section className="ev-panel">
                   <QuietWater title="当前风险等级没有待处理项" actions={
                     <button type="button" className="sf-btn" onClick={() => setRiskFilter("all")}>
-                      查看全部 {triageCount} 条
+                      查看全部
                     </button>
                   }>切换筛选条件即可查看其他等级。高风险审批会始终置顶。</QuietWater>
                 </section>

@@ -14,6 +14,7 @@ import { createEnterHandler, isImeComposing } from "../../utils/keyboard.ts";
 import { ChatComposer, emptyDraft, type ChatDraft, type DraftPatch } from "./ChatComposer.tsx";
 import { ChatMessage, shortThreadTag } from "./ChatMessage.tsx";
 import { steeringStyles } from "./steeringStyles.ts";
+import { hasSteeringDraftContent, loadSteeringDraft, saveSteeringDraft } from "./steeringDrafts.ts";
 
 function threadOf(message: RoomMessageDto) {
   return message.threadId || message.messageId;
@@ -80,9 +81,17 @@ export function SteeringConsole(props: {
   readonly onError: (err: { readonly code: string; readonly message: string }) => void;
   readonly onNotice: (msg: string) => void;
 }): ReactNode {
-  // ProjectsPage keys this component by project. Drafts live only as long as
-  // their project, and each async edit captures its originating room.
-  const [drafts, setDrafts] = useState<Readonly<Record<string, ChatDraft>>>({});
+  // ProjectsPage keys this component by project. Drafts are kept per project + room in
+  // module memory + sessionStorage so switching tabs/projects or leaving the DSH panel
+  // never discards something the owner already typed.
+  const [drafts, setDrafts] = useState<Readonly<Record<string, ChatDraft>>>(() => {
+    const initial: Record<string, ChatDraft> = {};
+    for (const item of props.rooms) {
+      const saved = loadSteeringDraft(props.projectKey, item.roomId);
+      if (saved) initial[item.roomId] = saved;
+    }
+    return initial;
+  });
   const [preview, setPreview] = useState<RoomMessageAttachmentDto | null>(null);
   const [sending, setSending] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
@@ -100,7 +109,7 @@ export function SteeringConsole(props: {
   const roomId = props.selectedRoomId ?? "";
   const room = props.rooms.find(r => r.roomId === roomId);
   const main = Boolean(roomId && roomId === props.steeringRoomId);
-  const draft = drafts[roomId] ?? emptyDraft;
+  const draft = drafts[roomId] ?? loadSteeringDraft(props.projectKey, roomId) ?? emptyDraft;
   const busy = sending || !!retryingId || submittingRoom;
   const filterOpen = threadFilter?.room === roomId;
   const threadId = filterOpen ? threadFilter.id : "";
@@ -175,16 +184,19 @@ export function SteeringConsole(props: {
   }, [props.focus, props.onToggleFocus]);
 
   const roomOptions = props.rooms.map(r => {
-    const pending = drafts[r.roomId];
-    const hasDraft = pending && (pending.body || pending.attachments.length);
+    const pending = drafts[r.roomId] ?? loadSteeringDraft(props.projectKey, r.roomId);
+    const hasDraft = hasSteeringDraftContent(pending);
     const info = r.roomId === props.steeringRoomId ? "主讨论组" : r.topic || "项目讨论组";
-    return { value: r.roomId, label: r.name, hint: (hasDraft ? "草稿 · " : "") + info };
+    const label = r.roomId === props.steeringRoomId || r.name === "项目推进小组" ? "项目推进组" : r.name;
+    return { value: r.roomId, label, hint: (hasDraft ? "草稿 · " : "") + info };
   });
 
   function update(patch: DraftPatch) {
     setDrafts(all => {
-      const current = all[roomId] ?? emptyDraft;
-      return { ...all, [roomId]: { ...current, ...(typeof patch === "function" ? patch(current) : patch) } };
+      const current = all[roomId] ?? loadSteeringDraft(props.projectKey, roomId) ?? emptyDraft;
+      const next = { ...current, ...(typeof patch === "function" ? patch(current) : patch) };
+      saveSteeringDraft(props.projectKey, roomId, next);
+      return { ...all, [roomId]: next };
     });
   }
 
@@ -257,7 +269,7 @@ export function SteeringConsole(props: {
   };
 
 
-  const title = room?.name || (main ? "项目推进小组" : "选择讨论组");
+  const title = main ? "项目推进组" : (room?.name || "选择讨论组");
   const onCreateEnter = createEnterHandler(() => void createRoom());
   return (
     <>
@@ -268,7 +280,7 @@ export function SteeringConsole(props: {
         data-focus={props.focus ? "true" : undefined}
         role={props.focus ? "dialog" : undefined}
         aria-modal={props.focus ? "true" : undefined}
-        aria-label={props.focus ? "项目推进小组专注模式" : "项目讨论"}
+        aria-label={props.focus ? "项目推进组专注模式" : "项目讨论"}
       >
         <header className="sf-chat-head">
           <span className="sf-chat-emblem"><Glyph name="chat" size={20} /></span>

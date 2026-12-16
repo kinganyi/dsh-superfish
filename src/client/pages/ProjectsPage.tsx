@@ -248,20 +248,45 @@ export function ProjectsPage(props: {
     if (props.isActive === false) setChatFocus(false);
   }, [props.isActive]);
 
-  // Focus mode is a real modal layer for assistive tech and wheel/touch too, not only a
-  // visual scrim: mark every sibling along the ancestor chain inert and block outside scroll.
+  // Focus mode expands ONLY inside the SuperFish content area (.sf-main), never the whole
+  // DSH window. Fixed coordinates follow that rectangle; content-area siblings are inert
+  // while the SuperFish mast/status bar and the DSH sidebar stay reachable.
   useEffect(() => {
     if (!chatFocus) return;
     const body = projBodyRef.current;
     if (!body) return;
+    const main = body.closest(".sf-main");
+    if (!(main instanceof HTMLElement)) return;
+    const host = body.closest(".sf-project");
+    const varsHost = host instanceof HTMLElement ? host : body;
+    const updateBounds = (): void => {
+      const rect = main.getBoundingClientRect();
+      const top = Math.max(0, Math.round(rect.top));
+      const left = Math.max(0, Math.round(rect.left));
+      const width = Math.max(0, Math.round(Math.min(rect.width, window.innerWidth - left)));
+      const height = Math.max(0, Math.round(Math.min(rect.height, window.innerHeight - top)));
+      varsHost.style.setProperty("--sf-focus-top", top + "px");
+      varsHost.style.setProperty("--sf-focus-left", left + "px");
+      varsHost.style.setProperty("--sf-focus-width", width + "px");
+      varsHost.style.setProperty("--sf-focus-height", height + "px");
+    };
+    updateBounds();
+    const raf = window.requestAnimationFrame(updateBounds);
+    const observer = typeof ResizeObserver === "function" ? new ResizeObserver(updateBounds) : null;
+    observer?.observe(main);
+    const mast = body.closest(".sf-root")?.querySelector(".sf-mast");
+    if (mast instanceof HTMLElement) observer?.observe(mast);
+    window.addEventListener("resize", updateBounds);
+    window.addEventListener("scroll", updateBounds, true);
+    window.visualViewport?.addEventListener("resize", updateBounds);
     const touched: HTMLElement[] = [];
     let node: HTMLElement | null = body;
-    while (node && node !== document.body) {
+    while (node && node !== main) {
       const parent: HTMLElement | null = node.parentElement;
       if (!parent) break;
       for (const child of Array.from(parent.children)) {
         if (child === node || !(child instanceof HTMLElement)) continue;
-        if (child.classList.contains("sf-focus-scrim") || child.classList.contains("sf-feedback-stack")) continue;
+        if (child.classList.contains("sf-feedback-stack")) continue;
         if (!child.hasAttribute("inert")) {
           touched.push(child);
           child.setAttribute("inert", "");
@@ -271,15 +296,24 @@ export function ProjectsPage(props: {
     }
     const blockOutsideScroll = (event: Event): void => {
       const target = event.target;
-      if (target instanceof Node && body.contains(target)) return;
+      if (!(target instanceof Node) || !main.contains(target) || body.contains(target)) return;
       event.preventDefault();
     };
     window.addEventListener("wheel", blockOutsideScroll, { passive: false });
     window.addEventListener("touchmove", blockOutsideScroll, { passive: false });
     return () => {
+      window.cancelAnimationFrame(raf);
+      observer?.disconnect();
+      window.removeEventListener("resize", updateBounds);
+      window.removeEventListener("scroll", updateBounds, true);
+      window.visualViewport?.removeEventListener("resize", updateBounds);
       for (const el of touched) el.removeAttribute("inert");
       window.removeEventListener("wheel", blockOutsideScroll);
       window.removeEventListener("touchmove", blockOutsideScroll);
+      varsHost.style.removeProperty("--sf-focus-top");
+      varsHost.style.removeProperty("--sf-focus-left");
+      varsHost.style.removeProperty("--sf-focus-width");
+      varsHost.style.removeProperty("--sf-focus-height");
     };
   }, [chatFocus]);
 
@@ -695,17 +729,6 @@ export function ProjectsPage(props: {
           </div>
         </div>
       )}
-      {projectReady && chatFocus && (
-        <button
-          type="button"
-          className="sf-focus-scrim"
-          aria-label="退出专注模式"
-          title="退出专注模式"
-          tabIndex={-1}
-          onClick={() => setChatFocus(false)}
-        />
-      )}
-
       {/* Unified Right-Docked Liquid Glass Management Drawer */}
       <ProjectManageDrawer
         key={selectedKey}

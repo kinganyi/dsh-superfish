@@ -42,30 +42,17 @@ export const projectStyles = `
   .sf-log > .sf-tabs { padding:5px 8px 0; }
 }
 
-/* Steering focus layer: the existing .sf-proj-body is lifted in place above
-   a scrim; its children are never reparented or remounted. Deliberately no
-   transform/filter here so fixed SfSelect menus and SfGlassModal positioning
-   keep using their normal containing block. */
-.sf-focus-scrim {
-  position:fixed; inset:0; z-index:899; display:block; width:100%; height:100%; margin:0; padding:0;
-  border:0; border-radius:0; background:rgb(5 14 19 / .6); cursor:pointer;
-  -webkit-backdrop-filter:blur(3px); backdrop-filter:blur(3px);
-  -webkit-tap-highlight-color:transparent; animation:sf-focus-in .16s ease-out;
-}
-.sf-focus-scrim:focus { outline:none; }
-.sf-root[data-theme=dark] .sf-focus-scrim { background:rgb(0 4 8 / .72); }
-@keyframes sf-focus-in { from { opacity:0; } }
-@media (prefers-reduced-motion:reduce) { .sf-focus-scrim { animation:none; } }
+/* Steering focus layer: the existing .sf-proj-body is lifted in place to fill ONLY the
+   SuperFish content area (.sf-main). Its coordinates come from live DOM bounds set by
+   ProjectsPage; the DSH sidebar, SuperFish mast and status bar remain outside it.
+   Deliberately no transform/filter here so fixed SfSelect menus and SfGlassModal
+   positioning keep using their normal containing block. */
 .sf-proj-body[data-chat-focus="true"] {
-  position:fixed; inset:0; margin:auto;
-  width:min(1180px, calc(100vw - 48px));
-  width:min(1180px, calc(100vw - 48px), calc(100cqi - 48px));
-  height:min(900px, calc(100vh - 48px));
-  height:min(900px, calc(100dvh - 48px));
-  height:min(900px, calc(var(--sf-height, 100dvh) - 48px));
+  position:fixed; inset:auto; margin:0;
+  top:var(--sf-focus-top, 0px); left:var(--sf-focus-left, 0px);
+  width:var(--sf-focus-width, 100%); height:var(--sf-focus-height, 100%);
   display:block; overflow:hidden; z-index:900; min-width:0; min-height:0;
-  background:var(--sf-surface); border:1px solid var(--sf-border-strong); border-radius:18px;
-  box-shadow:0 30px 90px rgb(5 17 29 / .36), 0 4px 18px rgb(5 17 29 / .18);
+  background:var(--sf-surface); border:0; border-radius:0; box-shadow:none;
 }
 .sf-proj-body[data-chat-focus="true"] .sf-proj-left { display:none; }
 .sf-proj-body[data-chat-focus="true"] .sf-proj-right {
@@ -76,12 +63,5 @@ export const projectStyles = `
    FeedbackLayer on top while a modal is open. */
 .sf-root:has(.sf-proj-body[data-chat-focus="true"]):not(:has(.sf-proj-body[data-chat-focus="true"] .sf-modal-backdrop)) > .sf-feedback-stack {
   z-index:901;
-}
-@media (max-width:700px) {
-  .sf-proj-body[data-chat-focus="true"] {
-    inset:0; margin:0; width:100vw; width:100cqi; width:100%;
-    height:100vh; height:100dvh; height:100%;
-    max-width:none; max-height:none; border:0; border-radius:0; box-shadow:none;
-  }
 }
 `;
