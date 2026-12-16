@@ -587,20 +587,18 @@ function setupGovernanceFixture(engine) {
   const workerABot = engine.createBot({ name: "一线执行员", whenText: "专注研发线代码实现" }, "owner").data;
 
   const proj = engine.createProject(
-    { name: "超级项目V24", type: "code", defaultBotId: pmBot.botId },
+    { name: "超级项目V24", type: "code" },
     "owner",
   ).data;
   const streamA = engine.createStream({
     projectKey: proj.key,
     name: "研发线",
-    leaderBotId: leaderABot.botId,
     weight: 60,
     actorId: "owner",
   }).data;
   const streamB = engine.createStream({
     projectKey: proj.key,
     name: "内容线",
-    leaderBotId: leaderBBot.botId,
     weight: 40,
     actorId: "owner",
   }).data;
@@ -641,6 +639,7 @@ function setupGovernanceFixture(engine) {
     projectKey: proj.key,
     botId: pmBot.botId,
     role: "pm",
+    sessionTitle: pmSess.title,
     sessionUid: pmSess.sessionUid,
     assignedBy: "owner",
   }).data;
@@ -649,6 +648,7 @@ function setupGovernanceFixture(engine) {
     botId: leaderABot.botId,
     role: "leader",
     streamId: streamA.streamId,
+    sessionTitle: leaderASess.title,
     sessionUid: leaderASess.sessionUid,
     assignedBy: "owner",
   }).data;
@@ -657,6 +657,7 @@ function setupGovernanceFixture(engine) {
     botId: leaderBBot.botId,
     role: "leader",
     streamId: streamB.streamId,
+    sessionTitle: leaderBSess.title,
     sessionUid: leaderBSess.sessionUid,
     assignedBy: "owner",
   }).data;
@@ -665,6 +666,7 @@ function setupGovernanceFixture(engine) {
     botId: workerABot.botId,
     role: "worker",
     streamId: streamA.streamId,
+    sessionTitle: workerASess.title,
     sessionUid: workerASess.sessionUid,
     assignedBy: "owner",
   }).data;
@@ -704,7 +706,7 @@ await test("T1. Control v4 Schema, CHECK/partial UNIQUE constraints & sf_meta v2
     const edition = st.controlDb
       .prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'")
       .get();
-    assert.equal(String(edition?.value ?? ""), "v2.5-unified");
+    assert.equal(String(edition?.value ?? ""), "v3.1-unified");
 
     // Verify sf_project_memberships & sf_goal_proposals exist
     const tables = st.controlDb
@@ -882,7 +884,7 @@ await test("T2. Isolated prod control.sqlite v3->v4 lossless migration & SuperFi
     assert.equal(chain.verified, chain.total);
 
     const edition = st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get();
-    assert.equal(String(edition?.value ?? ""), "v2.5-unified");
+    assert.equal(String(edition?.value ?? ""), "v3.1-unified");
 
     // Verify `SuperFish自进化` PM auto-backfilled into `sf_project_memberships`
     const sfProj = st.controlDb
@@ -942,11 +944,10 @@ await test("T3. spawnRoleSession presets, fallback, anti-race pre-upsert + rollb
     const pmBot = engine.createBot({ name: "PM-T3", whenText: "统筹" }, "owner").data;
     const ldBot = engine.createBot({ name: "Leader-T3", whenText: "负责" }, "owner").data;
     const wkBot = engine.createBot({ name: "Worker-T3", whenText: "执行" }, "owner").data;
-    const proj = engine.createProject({ name: "SpawnProj", type: "code", defaultBotId: pmBot.botId }, "owner").data;
+    const proj = engine.createProject({ name: "SpawnProj", type: "code" }, "owner").data;
     const stA = engine.createStream({
       projectKey: proj.key,
       name: "Core",
-      leaderBotId: ldBot.botId,
       weight: 100,
       actorId: "owner",
     }).data;
@@ -956,6 +957,7 @@ await test("T3. spawnRoleSession presets, fallback, anti-race pre-upsert + rollb
       projectKey: proj.key,
       botId: pmBot.botId,
       role: "pm",
+      title: "T3 PM 会话",
       cwd: wsDirA,
       initialPrompt: "启动项目统筹",
     });
@@ -978,6 +980,7 @@ await test("T3. spawnRoleSession presets, fallback, anti-race pre-upsert + rollb
       botId: wkBot.botId,
       role: "worker",
       streamId: stA.streamId,
+      title: "T3 Worker 会话",
       cwd: wsDirB,
     });
     assert.equal(wkSpawn.ok, true);
@@ -996,6 +999,7 @@ await test("T3. spawnRoleSession presets, fallback, anti-race pre-upsert + rollb
       botId: ldBot.botId,
       role: "leader",
       streamId: stA.streamId,
+      title: "T3 Leader 会话",
       cwd: join(dir, "nonexistent-dir-xyz"),
     });
     assert.equal(ldSpawn.ok, true);
@@ -1015,6 +1019,7 @@ await test("T3. spawnRoleSession presets, fallback, anti-race pre-upsert + rollb
       botId: wkBot.botId,
       role: "worker",
       streamId: stA.streamId,
+      title: "T3 失败会话",
     });
     assert.equal(failSpawn.ok, false);
     assert.equal(failSpawn.code, "SESSION_CREATE_FAILED");
@@ -1324,12 +1329,14 @@ await test("T6. RBAC matrix across Worker, Leader (same vs cross stream) and PM 
       "ROLE_PERMISSION_DENIED",
     );
 
-    // 6b. Leader A: ALLOWED inside Stream A (upsert_kr, bind_root, spawn_worker)
+    // 6b. Leader A: inside Stream A (old upsert_kr is DEPRECATED_ACTION — AI can only propose via
+    // superfish_propose_key_result; bind_root, spawn_worker still allowed)
     const ldKr = await manageTool.execute(
       { projectKey: fx.proj.key, action: "upsert_kr", streamId: fx.streamA.streamId, title: "完成 API 联调" },
       leaderAExec,
     );
-    assert.equal(ldKr.ok, true);
+    assert.equal(ldKr.ok, false);
+    assert.equal(ldKr.error, "DEPRECATED_ACTION");
     const ldBind = await manageTool.execute(
       { projectKey: fx.proj.key, action: "bind_root", streamId: fx.streamA.streamId, path: "I:/work/stream-a-repo", label: "研发子仓" },
       leaderAExec,
@@ -1355,7 +1362,7 @@ await test("T6. RBAC matrix across Worker, Leader (same vs cross stream) and PM 
       "manage_project description must explain bind_root policy and roster-vs-grant distinction",
     );
     const ldSpawnWk = await spawnTool.execute(
-      { projectKey: fx.proj.key, role: "worker", botId: newWorkerBot.botId, streamId: fx.streamA.streamId },
+      { projectKey: fx.proj.key, role: "worker", botId: newWorkerBot.botId, streamId: fx.streamA.streamId, sessionTitle: "T6 执行员会话" },
       leaderAExec,
     );
     assert.equal(ldSpawnWk.ok, true);
@@ -1392,7 +1399,7 @@ await test("T6. RBAC matrix across Worker, Leader (same vs cross stream) and PM 
     const stCId = pmStream.stream.streamId;
 
     const pmAssignLd = await assignTool.execute(
-      { projectKey: fx.proj.key, botId: newLeaderBot.botId, role: "leader", streamId: stCId },
+      { projectKey: fx.proj.key, botId: newLeaderBot.botId, role: "leader", streamId: stCId, sessionTitle: "T6 验收线负责人" },
       pmExec,
     );
     assert.equal(pmAssignLd.ok, true);
@@ -1404,7 +1411,7 @@ await test("T6. RBAC matrix across Worker, Leader (same vs cross stream) and PM 
     assert.equal(pmWeight.ok, true);
 
     const pmSpawnLd = await spawnTool.execute(
-      { projectKey: fx.proj.key, role: "leader", botId: newLeaderBot.botId, streamId: stCId },
+      { projectKey: fx.proj.key, role: "leader", botId: newLeaderBot.botId, streamId: stCId, sessionTitle: "T6 验收线负责人（拉起）" },
       pmExec,
     );
     assert.equal(pmSpawnLd.ok, true);
@@ -1804,7 +1811,7 @@ await test("T11. All 11 Governance & Steering HTTP routes end-to-end closed loop
     const { engine, panelHandler } = handle;
     const pmBot = engine.createBot({ name: "HTTP-PM", whenText: "统筹" }, "owner").data;
     const wkBot = engine.createBot({ name: "HTTP-Worker", whenText: "执行" }, "owner").data;
-    const proj = engine.createProject({ name: "HTTP闭环项目", type: "code", defaultBotId: pmBot.botId }, "owner").data;
+    const proj = engine.createProject({ name: "HTTP闭环项目", type: "code" }, "owner").data;
     const stA = engine.createStream({ projectKey: proj.key, name: "主线", weight: 100, actorId: "owner" }).data;
     const base = `/superfish/api/projects/${proj.key}`;
 
@@ -1819,32 +1826,35 @@ await test("T11. All 11 Governance & Steering HTTP routes end-to-end closed loop
       panelHandler,
       "POST",
       `${base}/memberships`,
-      { botId: pmBot.botId, role: "pm", title: "总项目经理" },
+      { botId: pmBot.botId, role: "pm", title: "总项目经理", sessionTitle: "HTTP PM 会话" },
       OWNER_PEER,
     );
     assert.equal(r2pm.statusCode, 201);
     const pmMemId = r2pm.json.data.membershipId;
+    assert.equal(r2pm.json.data.spawn.ok, true, "POST /memberships must spawn a native session when no existing sessionUid is given");
+    assert.equal(r2pm.json.data.sessionTitle, "HTTP PM 会话");
 
     const r2wk = await callApi(
       panelHandler,
       "POST",
       `${base}/memberships`,
-      { botId: wkBot.botId, role: "worker", streamId: stA.streamId, title: "开发专员" },
+      { botId: wkBot.botId, role: "worker", streamId: stA.streamId, title: "开发专员", sessionTitle: "HTTP Worker 会话" },
       OWNER_PEER,
     );
     assert.equal(r2wk.statusCode, 201);
     const wkMemId = r2wk.json.data.membershipId;
 
-    // 3. POST /memberships/:id/spawn
+    // 3. POST /memberships/:id/spawn (explicit session name required; replaces the bound session)
     const r3 = await callApi(
       panelHandler,
       "POST",
       `${base}/memberships/${pmMemId}/spawn`,
-      { title: "HTTP PM 会话" },
+      { sessionTitle: "HTTP PM 会话 v2" },
       OWNER_PEER,
     );
     assert.equal(r3.statusCode, 201);
     assert.equal(r3.json.data.presetId, "super-agent-pm");
+    assert.equal(r3.json.data.title, "HTTP PM 会话 v2");
     const pmHostSid = r3.json.data.hostSessionId;
 
     // 4. POST /memberships/:id/wake
@@ -2125,7 +2135,6 @@ await test("T13. [O1 Adversarial] escalateTicket(target='pm') reports honest not
     const stNoPm = engine.createStream({
       projectKey: projNoPm.key,
       name: "无PM线",
-      leaderBotId: leaderBot.botId,
       weight: 100,
       actorId: "owner",
     }).data;
@@ -2204,25 +2213,36 @@ await test("T14. [O2+Y5 Adversarial] Leader cannot hijack another stream's KR; c
     const manageTool = host.registeredTools.get("superfish_manage_project");
     assert.ok(manageTool);
 
-    // Seed KR on Stream B, Stream A, and Project-level (streamId=null)
-    const krB = engine.upsertKeyResult({
+    // Seed KR on Stream B, Stream A, and Project-level (streamId=null) — Owner-created active KRs.
+    const krB = engine.createKeyResult({
       projectKey: fx.proj.key,
       streamId: fx.streamB.streamId,
       title: "内容线原始KR",
+      deliverable: "内容线交付物",
+      visibleOutcome: "内容线可见结果",
       acceptance: "保持不变",
-      actorId: "owner",
+      requiredKinds: ["link"],
+      actorId: "owner", humanApprovalVerified: true,
     }).data;
-    const krProj = engine.upsertKeyResult({
+    const krProj = engine.createKeyResult({
       projectKey: fx.proj.key,
       streamId: null,
       title: "项目级总KR",
-      actorId: "owner",
+      deliverable: "项目级交付物",
+      visibleOutcome: "项目级可见结果",
+      acceptance: "项目级验收",
+      requiredKinds: ["link"],
+      actorId: "owner", humanApprovalVerified: true,
     }).data;
-    const krA = engine.upsertKeyResult({
+    const krA = engine.createKeyResult({
       projectKey: fx.proj.key,
       streamId: fx.streamA.streamId,
       title: "研发线原始KR",
-      actorId: "owner",
+      deliverable: "研发线交付物",
+      visibleOutcome: "研发线可见结果",
+      acceptance: "研发线验收",
+      requiredKinds: ["link"],
+      actorId: "owner", humanApprovalVerified: true,
     }).data;
 
     const leaderAExec = { callId: "c_o2_ldA", agent: { id: fx.leaderASess.sessionId } };
@@ -2264,7 +2284,7 @@ await test("T14. [O2+Y5 Adversarial] Leader cannot hijack another stream's KR; c
     assert.equal(krProjAfter.streamId, null, "krProj.streamId must remain null");
     assert.equal(krProjAfter.title, "项目级总KR", "krProj.title must remain unchanged");
 
-    // Positive control: Leader A CAN update its own Stream A KR
+    // v3.1: even for its own Stream A KR, old upsert_kr is DEPRECATED_ACTION (AI must propose).
     const ownUpdate = await manageTool.execute(
       {
         projectKey: fx.proj.key,
@@ -2275,8 +2295,8 @@ await test("T14. [O2+Y5 Adversarial] Leader cannot hijack another stream's KR; c
       },
       leaderAExec,
     );
-    assert.equal(ownUpdate.ok, true);
-    assert.equal(ownUpdate.keyResult.title, "研发线更新后KR");
+    assert.equal(ownUpdate.ok, false);
+    assert.equal(ownUpdate.error, "DEPRECATED_ACTION");
 
     // Y5: Cross-project session sharing pmBot.botId & casual unbound session sharing pmBot.botId
     // MUST NOT inherit pinned PM governance rights on `fx.proj`!
@@ -2340,6 +2360,7 @@ await test("T15. [O3+Y4 Adversarial] Worker & unauthorized BOTs blocked from sup
       botId: workerBBot.botId,
       role: "worker",
       streamId: fx.streamB.streamId,
+      sessionTitle: workerBSess.title,
       sessionUid: workerBSess.sessionUid,
       assignedBy: "owner",
     });
@@ -2461,8 +2482,16 @@ await test("T15. [O3+Y4 Adversarial] Worker & unauthorized BOTs blocked from sup
       role: "worker",
       streamId: fx.streamA.streamId,
       membershipId: "pmb_nonexistent_9999",
+      title: "不该创建的会话",
     });
     assert.equal(badBind.ok, false, "spawnRoleSession must return ok=false when bindMembershipSession fails");
+    assert.equal(badBind.code, "MEMBERSHIP_NOT_FOUND");
+    const sessionsAfterBadBind = engine.listSessions({ projectId: fx.proj.projectId });
+    assert.equal(
+      (sessionsAfterBadBind.ok ? sessionsAfterBadBind.data : []).some((s) => s.title === "不该创建的会话"),
+      false,
+      "bad membershipId must fail before any session row is created",
+    );
   } finally {
     handle.dispose();
     safeRm(dir);
@@ -2810,6 +2839,7 @@ await test("T19. [O5+Debounce Adversarial] superfish_escalate_question RBAC bloc
       botId: workerBBot.botId,
       role: "worker",
       streamId: fx.streamB.streamId,
+      sessionTitle: workerBSess.title,
       sessionUid: workerBSess.sessionUid,
       assignedBy: "owner",
     });
@@ -3306,6 +3336,354 @@ await test("T23. Owner '高频截断，点击继续' resumes one blocked message
     handle.dispose();
     safeRm(dir);
   }
+});
+
+// ── T24: Steering session links, human-kind default & role protection ─────────
+await test("T24. Steering sessionLinks: owner single/multi, bot original session after rebind, system/record-only/missing/archived, batch & owner gate", async () => {
+  const dir = makeTempDir("t24-session-links");
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine, panelHandler } = handle;
+    const fx = setupGovernanceFixture(engine);
+    const postTool = host.registeredTools.get("superfish_post_steering");
+    assert.ok(postTool, "superfish_post_steering must be registered");
+    const base = `/superfish/api/projects/${fx.proj.key}`;
+    const roomUrl = `/superfish/api/rooms/${fx.steeringRoom.roomId}/messages`;
+
+    const roster = async () => {
+      const r = await callApi(panelHandler, "GET", `${base}/roster?limit=200`, undefined, OWNER_PEER);
+      assert.equal(r.statusCode, 200, "owner roster must be 200");
+      assert.equal(r.json.ok, true);
+      return r.json.data;
+    };
+    const roomList = async () => {
+      const r = await callApi(panelHandler, "GET", roomUrl, undefined, OWNER_PEER);
+      assert.equal(r.statusCode, 200, "owner room messages must be 200");
+      assert.equal(r.json.ok, true);
+      return r.json.data;
+    };
+    const byId = (messages, id) => messages.find((m) => m.messageId === id);
+    assert.notEqual(fx.pmSess.sessionUid, fx.pmSess.sessionId, "fixture must keep uid and hostSessionId distinct");
+
+    // 1. Owner single target: no `kind` sent → defaults to broadcast; one recipient link to host session.
+    const single = await callApi(panelHandler, "POST", `${base}/steering/post`, {
+      body: "单目标：@项目经理小鱼 请确认这条消息",
+      mentions: ["role:pm"],
+    }, OWNER_PEER);
+    assert.equal(single.statusCode, 201);
+    assert.equal(single.json.data.message.kind, "broadcast", "omitted kind must default to broadcast");
+    const singleId = single.json.data.message.messageId;
+    let roster0 = await roster();
+    let m = byId(roster0.steeringMessages, singleId);
+    assert.ok(m && Array.isArray(m.sessionLinks), "roster steeringMessages must expose sessionLinks");
+    assert.equal(m.sessionLinks.length, 1, "single owner target → exactly one recipient link");
+    assert.equal(m.sessionLinks[0].relation, "recipient");
+    assert.equal(m.sessionLinks[0].hostSessionId, fx.pmSess.sessionId, "recipient link must use the delivered hostSessionId");
+    assert.notEqual(m.sessionLinks[0].hostSessionId, fx.pmSess.sessionUid, "never use sessionUid as hostSessionId");
+    assert.equal(m.sessionLinks[0].available, true);
+    assert.equal(m.sessionLinks[0].archived, false);
+    assert.ok(
+      m.sessionLinks[0].label.includes("项目经理") && m.sessionLinks[0].label.includes(fx.pmBot.name),
+      "recipient label must carry role + bot name",
+    );
+    const room0 = await roomList();
+    const rm = byId(room0, singleId);
+    assert.ok(rm && Array.isArray(rm.sessionLinks), "GET /rooms/:id/messages must expose sessionLinks");
+    assert.deepEqual(rm.sessionLinks, m.sessionLinks, "roster and room messages must return identical links");
+    assert.equal(rm.kind, "broadcast", "old fields remain intact");
+
+    // 2. Owner multi-target (@all): one recipient link per distinct target session.
+    const multi = await callApi(panelHandler, "POST", `${base}/steering/post`, {
+      body: "多目标：请 @所有人 一起看这条",
+      mentions: ["all"],
+    }, OWNER_PEER);
+    assert.equal(multi.statusCode, 201);
+    const multiId = multi.json.data.message.messageId;
+    roster0 = await roster();
+    m = byId(roster0.steeringMessages, multiId);
+    const multiLinks = m.sessionLinks.filter((link) => link.relation === "recipient");
+    const multiHosts = new Set(multiLinks.map((link) => link.hostSessionId));
+    for (const expected of [fx.pmSess.sessionId, fx.leaderASess.sessionId, fx.leaderBSess.sessionId]) {
+      assert.ok(multiHosts.has(expected), `multi-target must include recipient session ${expected}`);
+    }
+    assert.equal(multiLinks.length, multiHosts.size, "no duplicate recipient entries");
+    assert.equal(multiLinks.length, 3, "@all should fan out to PM + both stream leaders");
+    assert.ok(multiLinks.every((link) => link.available === true), "all live targets are available");
+
+    // 3. Bot message → original sender session via sessionUid, even after membership rebind.
+    const botRes = await postTool.execute(
+      {
+        projectKey: fx.proj.key,
+        actor: fx.pmBot.name,
+        body: "BOT 原会话留言：改绑前发出",
+        botId: fx.pmBot.botId,
+      },
+      { callId: "call_link_t24_bot", agent: { id: fx.pmSess.sessionId } },
+    );
+    assert.ok(botRes.messageId, "bot steering post must return messageId");
+    const rebind = engine.bindMembershipSession(fx.pmMem.membershipId, fx.workerASess.sessionUid, "owner");
+    assert.equal(rebind.ok, true, "membership rebind should succeed");
+    const rosterRebound = await roster();
+    const pmMemberNow = rosterRebound.memberships.find((x) => x.membershipId === fx.pmMem.membershipId);
+    assert.equal(pmMemberNow.hostSessionId, fx.workerASess.sessionId, "current membership now points to another session");
+    const botMsg = byId(rosterRebound.steeringMessages, botRes.messageId);
+    assert.ok(botMsg && Array.isArray(botMsg.sessionLinks));
+    assert.equal(botMsg.sessionLinks.length, 1, "bot message exposes one sender link");
+    assert.equal(botMsg.sessionLinks[0].relation, "sender");
+    assert.equal(botMsg.sessionLinks[0].hostSessionId, fx.pmSess.sessionId, "rebind must not redirect to the new session");
+    assert.notEqual(botMsg.sessionLinks[0].hostSessionId, pmMemberNow.hostSessionId, "must not use current roster mapping");
+    assert.equal(botMsg.sessionLinks[0].sessionUid, fx.pmSess.sessionUid);
+    assert.notEqual(botMsg.sessionLinks[0].hostSessionId, botMsg.sessionLinks[0].sessionUid, "sender link hostSessionId is not the uid");
+    assert.equal(botMsg.sessionLinks[0].available, true);
+    assert.equal(botMsg.sessionLinks[0].archived, false);
+
+    // 4. System announcement with a source sessionUid still links to that source conversation.
+    const sysSource = engine.postRoomMessage({
+      roomId: fx.steeringRoom.roomId,
+      sessionUid: fx.workerASess.sessionUid,
+      botId: null,
+      actor: "system",
+      kind: "status",
+      body: "系统公告：源自执行会话",
+      deliveryStatus: "recorded",
+      deliveryDetail: { senderOrigin: "system" },
+      dispatch: false,
+    });
+    assert.equal(sysSource.ok, true);
+    // 5. Pure system broadcast with no source → no links at all.
+    const sysNone = engine.postRoomMessage({
+      roomId: fx.steeringRoom.roomId,
+      sessionUid: null,
+      botId: null,
+      actor: "system",
+      kind: "status",
+      body: "系统广播：无会话来源",
+      deliveryStatus: "recorded",
+      deliveryDetail: { senderOrigin: "system" },
+      dispatch: false,
+    });
+    assert.equal(sysNone.ok, true);
+
+    // 6. Owner record-only (`mentions:['none']`) → no recipient links even if delivery targets exist.
+    const recordOnly = await callApi(panelHandler, "POST", `${base}/steering/post`, {
+      body: "仅留痕，不唤醒任何人",
+      mentions: ["none"],
+      deliveryMode: "record_only",
+    }, OWNER_PEER);
+    assert.equal(recordOnly.statusCode, 201);
+    const recordOnlyId = recordOnly.json.data.message.messageId;
+
+    // 7. Delivery target whose hostSessionId is not in sf_sessions → available:false / missing (kept for explanation).
+    const ghost = engine.postRoomMessage({
+      roomId: fx.steeringRoom.roomId,
+      sessionUid: null,
+      botId: null,
+      actor: "owner",
+      kind: "broadcast",
+      body: "幽灵目标消息",
+      mentions: ["member:mem_ghost"],
+      deliveryStatus: "failed",
+      deliveryDetail: {
+        senderOrigin: "human_owner",
+        targets: [{
+          membershipId: "mem_ghost", botId: "bot_ghost", botName: "幽灵成员", role: "worker",
+          hostSessionId: "host-ghost-does-not-exist", autoSpawned: false, status: "failed",
+        }],
+      },
+      dispatch: false,
+    });
+    assert.equal(ghost.ok, true);
+
+    let allRoster = await roster();
+    let byMsg = (id) => byId(allRoster.steeringMessages, id);
+    const sysSourceLinks = byMsg(sysSource.data.messageId).sessionLinks;
+    assert.equal(sysSourceLinks.length, 1);
+    assert.equal(sysSourceLinks[0].relation, "sender");
+    assert.equal(sysSourceLinks[0].hostSessionId, fx.workerASess.sessionId, "system message with source sessionUid → source host session");
+    assert.equal(byMsg(sysNone.data.messageId).sessionLinks.length, 0, "pure system announcement has no links");
+    assert.equal(byMsg(recordOnlyId).sessionLinks.length, 0, "record-only message has no links");
+    const ghostLinks = byMsg(ghost.data.messageId).sessionLinks;
+    assert.equal(ghostLinks.length, 1, "missing target stays visible as a disabled link");
+    assert.equal(ghostLinks[0].relation, "recipient");
+    assert.equal(ghostLinks[0].hostSessionId, "host-ghost-does-not-exist");
+    assert.equal(ghostLinks[0].available, false);
+    assert.equal(ghostLinks[0].unavailableReason, "missing");
+
+    // 8. Archived target/sender → available:false, archived:true (both endpoints).
+    host.state.archivedSessionIds.push(fx.pmSess.sessionId);
+    const archivedRoster = await roster();
+    const archivedSingleLink = byId(archivedRoster.steeringMessages, singleId).sessionLinks[0];
+    assert.equal(archivedSingleLink.available, false);
+    assert.equal(archivedSingleLink.archived, true);
+    assert.equal(archivedSingleLink.unavailableReason, "archived");
+    assert.equal(archivedSingleLink.hostSessionId, fx.pmSess.sessionId, "archived link keeps original host id");
+    const archivedBotLink = byId(archivedRoster.steeringMessages, botRes.messageId).sessionLinks[0];
+    assert.equal(archivedBotLink.available, false);
+    assert.equal(archivedBotLink.archived, true);
+    const archivedRoom = await roomList();
+    const archivedRoomLink = byId(archivedRoom, singleId).sessionLinks[0];
+    assert.equal(archivedRoomLink.available, false);
+    assert.equal(archivedRoomLink.archived, true);
+    host.state.archivedSessionIds.length = 0;
+
+    // 9. Normal room POST (no kind) defaults to broadcast; legacy explicit kind still accepted.
+    const roomPlain = await callApi(panelHandler, "POST", roomUrl, { body: "普通讨论组的新消息" }, OWNER_PEER);
+    assert.equal(roomPlain.statusCode, 201);
+    assert.equal(roomPlain.json.data.kind, "broadcast", "room messages also default to broadcast without kind");
+    const roomLegacy = await callApi(panelHandler, "POST", roomUrl, { body: "旧客户端显式类别", kind: "handoff" }, OWNER_PEER);
+    assert.equal(roomLegacy.statusCode, 201);
+    assert.equal(roomLegacy.json.data.kind, "handoff", "legacy explicit kind remains accepted");
+
+    // 10. Owner permission: guest cannot read roster / room messages (peer gate → 403).
+    const guestRoster = await callApi(panelHandler, "GET", `${base}/roster`, undefined, GUEST_PEER);
+    assert.equal(guestRoster.statusCode, 403, "guest must be denied roster/sessionLinks");
+    const guestRoom = await callApi(panelHandler, "GET", roomUrl, undefined, GUEST_PEER);
+    assert.equal(guestRoom.statusCode, 403, "guest must be denied room message links");
+
+    // 11. Batch lookup: one listSessionsForLinks call per GET (no per-message N+1).
+    let lookups = 0;
+    const storage = engine.storage;
+    assert.ok(storage && typeof storage.listSessionsForLinks === "function", "engine storage must expose listSessionsForLinks");
+    const originalLookup = storage.listSessionsForLinks.bind(storage);
+    storage.listSessionsForLinks = (query) => {
+      lookups += 1;
+      return originalLookup(query);
+    };
+    try {
+      await roster();
+      assert.equal(lookups, 1, "GET /roster must batch-resolve all session links in one query");
+      await roomList();
+      assert.equal(lookups, 2, "GET /rooms/:id/messages must batch-resolve all session links in one query");
+    } finally {
+      storage.listSessionsForLinks = originalLookup;
+    }
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
+// ── T25: Static client guards for kind removal, session links & Ctrl+K cleanup ─
+await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K gone, 前往对话 + signals pagination wired, shortcuts retained", () => {
+  const src = (rel) => readFileSync(join(PLUGIN_DIR, "src", rel), "utf8");
+  const appSource = src("client/App.tsx");
+  const composerSource = src("client/pages/projects/ChatComposer.tsx");
+  const steeringSource = src("client/pages/projects/SteeringConsole.tsx");
+  const chatMessageSource = src("client/pages/projects/ChatMessage.tsx");
+  const draftsSource = src("client/pages/projects/steeringDrafts.ts");
+  const linkHelperSource = src("client/pages/projects/roomSessionLinks.ts");
+  const clientIndexSource = src("client/index.tsx");
+  const aboutSource = src("client/pages/settings/AboutSection.tsx");
+  const paletteSource = src("client/components/CommandPalette.tsx");
+  const provenanceSource = src("client/components/ProvenanceDrawer.tsx");
+  const activitySource = src("client/pages/evolution/Activity.tsx");
+  const evolutionSource = src("client/pages/EvolutionPage.tsx");
+  const clientBundle = readFileSync(join(PLUGIN_DIR, "lib/client.js"), "utf8");
+
+  // A. Message-kind selector is gone from the composer/draft/payload; history labels stay.
+  const kindSelectorGuard = (text) => {
+    assert.ok(!text.includes("MSG_KIND_OPTIONS"), "MSG_KIND_OPTIONS must be removed");
+    assert.ok(!text.includes("消息类型"), "composer must not render a 消息类型 selector");
+    assert.ok(!/\bkind\s*:/.test(text), "ChatDraft/emptyDraft must not carry kind");
+  };
+  kindSelectorGuard(composerSource);
+  assert.throws(
+    () => kindSelectorGuard(composerSource + "\nconst forged = { kind: \"decision\" };"),
+    "mutation: an extra kind field in ChatComposer must turn the guard red",
+  );
+  assert.ok(composerSource.includes("接收对象") && composerSource.includes("SfSelect"), "recipient selector remains");
+  assert.ok(!/\bkind\b/.test(steeringSource), "SteeringConsole must not read/send draft.kind");
+  assert.ok(!draftsSource.includes("kind"), "steeringDrafts must ignore legacy kind fields instead of reviving them");
+  assert.ok(draftsSource.includes("sessionStorage") && draftsSource.includes("loadSteeringDraft"), "draft persistence remains");
+  assert.ok(chatMessageSource.includes("MSG_KIND_LABEL") && chatMessageSource.includes("data-kind={m.kind}"),
+    "historical/AI/system kind labels and bubble kind style remain");
+
+  // B. Session link client plumbing.
+  assert.ok(chatMessageSource.includes("roomMessageLinks(m)") && chatMessageSource.includes("前往对话"),
+    "ChatMessage must render 前往对话 from resolved sessionLinks");
+  assert.ok(chatMessageSource.includes("sf-chat-session-links") && chatMessageSource.includes("aria-expanded={linksOpen}"),
+    "multi-target messages must expose an expandable selection list");
+  assert.ok(chatMessageSource.includes("aria-label={disabled ?") && chatMessageSource.includes("title={state.reason"),
+    "unavailable links must be disabled with title/aria reason");
+  assert.ok(!chatMessageSource.includes("进入对话"), "receipt must not duplicate the go-to-conversation entry");
+  assert.ok(linkHelperSource.includes("Array.isArray(m.sessionLinks)") && linkHelperSource.includes("deliveryDetail?.targets"),
+    "client prefers sessionLinks and falls back to delivery targets on old hosts");
+  assert.ok(steeringSource.includes("onOpenSession={openRoomSession}") && steeringSource.includes("OPEN_SESSION_FAILED")
+    && steeringSource.includes("props.onError") && steeringSource.includes("props.onNotice"),
+    "SteeringConsole must surface openSession failures via onError/onNotice");
+  assert.ok(clientIndexSource.includes("{ ok: false, message:") && clientIndexSource.includes("{ ok: true }")
+    && clientIndexSource.includes("ws.openSession(sessionId)"),
+    "openSession wrapper must return a result instead of swallowing failures");
+  assert.ok(clientBundle.includes("前往对话") && clientBundle.includes("sessionLinks"), "built client must include the new link UI");
+  assert.ok(clientBundle.includes("查看全部累计沉淀") && clientBundle.includes("返回近期反馈"), "built client must include signals-all UI");
+
+  // C. Ctrl/Cmd+K is no longer claimed by SuperFish (button click stays).
+  const ctrlKGuard = (text) => {
+    assert.ok(!text.includes("aria-keyshortcuts"), "no aria-keyshortcuts may remain in App.tsx");
+    assert.ok(!text.includes("<kbd>Ctrl K</kbd>"), "no Ctrl K <kbd> hint may remain in App.tsx");
+    assert.ok(!text.includes("Ctrl K  联合检索"), "status bar must not advertise Ctrl K");
+    assert.ok(
+      !/metaKey[\s\S]{0,80}ctrlKey[\s\S]{0,160}key\.toLowerCase\(\)\s*===\s*["']k["']/.test(text)
+        && !/ctrlKey[\s\S]{0,80}metaKey[\s\S]{0,160}key\.toLowerCase\(\)\s*===\s*["']k["']/.test(text),
+      "App.tsx must not register a Ctrl/Cmd+K keydown handler",
+    );
+  };
+  ctrlKGuard(appSource);
+  assert.throws(
+    () => ctrlKGuard(appSource + "\nif ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === \"k\") e.preventDefault();"),
+    "mutation: re-adding a Ctrl+K listener must turn the guard red",
+  );
+  assert.throws(
+    () => ctrlKGuard(appSource.replace("</footer>", "<kbd>Ctrl K</kbd></footer>")),
+    "mutation: re-adding the Ctrl K hint must turn the guard red",
+  );
+  const searchClickGuard = (text) => {
+    assert.ok(text.includes("onClick={openSearchPalette}") && text.includes('aria-label="联合检索"'),
+      "click-to-open search button must remain");
+    assert.ok(text.includes("<CommandPalette") && text.includes("Esc  关闭弹窗"), "palette + Esc hint remain");
+  };
+  searchClickGuard(appSource);
+  assert.throws(
+    () => searchClickGuard(appSource.replace("onClick={openSearchPalette}", "")),
+    "mutation: dropping the click entry must turn the guard red",
+  );
+  assert.ok(!aboutSource.includes("Ctrl / ⌘ + K") && aboutSource.includes("联合检索"), "AboutSection must describe the button entry");
+  assert.ok(!paletteSource.includes("Cmd/Ctrl+K") && paletteSource.includes("Escape") && paletteSource.includes("Enter"),
+    "CommandPalette comment cleaned, keyboard navigation retained");
+  assert.ok(!provenanceSource.includes("Cmd/Ctrl+K"), "ProvenanceDrawer comment cleaned");
+  // The internal frontend design doc was removed by the open-source sanitization; the public
+  // release tree must not reintroduce it just to satisfy a documentation-text assertion.
+  assert.ok(!existsSync(join(PLUGIN_DIR, "docs", "frontend-design.md")),
+    "internal frontend design doc must stay deleted in the open-source release tree");
+  assert.ok(!clientBundle.includes("aria-keyshortcuts") && !clientBundle.includes("Control+k Meta+k")
+    && !clientBundle.includes("<kbd>Ctrl K</kbd>") && !clientBundle.includes("Ctrl K  联合检索")
+    && !clientBundle.includes("Ctrl / ⌘ + K"), "built client must not include the removed Ctrl+K claims");
+  assert.ok(evolutionSource.includes('key === "j" || key === "k"') && evolutionSource.includes('(e.metaKey || e.ctrlKey) && e.key === "Enter"'),
+    "evolution J/K and Ctrl+Enter shortcuts remain");
+  assert.ok(appSource.includes('"ArrowLeft","ArrowRight","Home","End"') && appSource.includes("isImeComposing(e)"),
+    "main-nav arrow shortcuts and IME guard remain");
+
+  // D. Signals count + paged all-list wiring.
+  const signalsCountGuard = (pageText, activityText) => {
+    assert.ok(pageText.includes("distilledSignalsTotal") && pageText.includes("count: signalsTotal"),
+      "evolution tab must use the cumulative distilled total");
+    assert.ok(!pageText.includes("count: signals.length"), "tab count must not be the recent-20 length");
+    assert.ok(activityText.includes("signalsTotalDistilled") && activityText.includes("metrics?.signalsDistilled"),
+      "client must prefer signalsTotalDistilled and fall back to metrics.signalsDistilled");
+    assert.ok(activityText.includes("查看全部累计沉淀") && activityText.includes("返回近期反馈"),
+      "recent/all signals controls must be present");
+    assert.ok(activityText.includes("/evolution/signals?limit=") && activityText.includes("hasMore") && activityText.includes("mergeSignals")
+      && activityText.includes("signalId"), "paged signals API, hasMore and signalId dedupe must be wired");
+    assert.ok(activityText.includes("refreshSeq") && activityText.includes("有效案例"), "refresh propagation + effective-cases copy present");
+  };
+  signalsCountGuard(evolutionSource, activitySource);
+  assert.throws(
+    () => signalsCountGuard(evolutionSource.replace("count: signalsTotal", "count: inbox?.recentSignals?.length ?? 0"), activitySource),
+    "mutation: using recent-20 length as the tab count must turn the guard red",
+  );
+  assert.ok(clientBundle.includes("查看全部累计沉淀") && !clientBundle.includes("累计沉淀 20 条"),
+    "built client must not advertise the recent-20 window as the cumulative total");
 });
 
 const failed = results.filter((r) => r.status === "FAIL");

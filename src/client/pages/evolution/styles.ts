@@ -229,4 +229,9 @@ export const EVOLUTION_STYLES = `
 @keyframes ev-arrive {from{opacity:.4;transform:translateY(3px)} to{opacity:1;transform:none}}
 @keyframes ev-ripple {to{transform:translateX(-100px)}}
 @keyframes ev-rock {0%,100%{transform:rotate(-3deg)}50%{transform:rotate(3deg) translateY(-2px)}}
+.sf-evolution .ev-signal-error {padding:12px var(--ev-pad) 0}
+.sf-evolution .ev-signal-pager {
+  display:flex; align-items:center; justify-content:center; gap:10px; flex-wrap:wrap;
+  padding:10px var(--ev-pad) 16px; border-top:var(--ev-thin);
+}
 `;

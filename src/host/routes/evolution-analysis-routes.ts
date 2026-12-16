@@ -32,6 +32,17 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
     return true;
   }
 
+  // KPI-2 owner-only: cumulative distilled signals, paginated & fresh (no cache).
+  if (method === "GET" && subpath === "/evolution/signals") {
+    if (!rctx.requireOwner()) return true;
+    const rawLimit = Number(rctx.sp.get("limit") ?? 50);
+    const rawOffset = Number(rctx.sp.get("offset") ?? 0);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 50;
+    const offset = Number.isFinite(rawOffset) ? Math.max(0, Math.floor(rawOffset)) : 0;
+    await rctx.respondDomain(deps.engine.listDistilledSignals({ limit, offset }));
+    return true;
+  }
+
   if (method === "POST" && subpath === "/evolution/proposals") {
     if (!rctx.requireOwner()) return true;
     const parsedBody = await rctx.readJsonBodyOrReply();

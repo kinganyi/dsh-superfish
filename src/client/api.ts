@@ -226,6 +226,8 @@ export type SteeringTargetDeliveryStatus = "queued" | "delivered" | "unavailable
 /** One image attached to a steering-room message (`dataUrl` is a `data:image/...` URL). */
 export type RoomMessageAttachmentDto = import("../domain/projects.ts").RoomMessageAttachment;
 
+export type RoomSessionLinkDto = import("../domain/projects.ts").RoomSessionLinkView;
+
 export interface RoomMessageDto {
   readonly messageId: string;
   readonly roomId: string;
@@ -243,6 +245,8 @@ export interface RoomMessageDto {
   readonly deliveryStatus?: RoomMessageDeliveryStatus;
   readonly deliveryDetail?: Record<string, unknown>;
   readonly createdAt: string;
+  /** Additive (v2.10): resolved "go to conversation" links; absent on older hosts. */
+  readonly sessionLinks?: readonly RoomSessionLinkDto[];
 }
 
 export interface SteeringTargetReceiptDto {
@@ -301,6 +305,12 @@ export interface ProjectDetailDto {
   readonly questionTickets: readonly QuestionTicketDto[];
   readonly memberships?: readonly ProjectMembershipDto[];
   readonly goalProposals?: readonly GoalProposalDto[];
+  /** v3.1 KR governance: definition proposals (newest first). */
+  readonly krProposals?: readonly KrProposalDto[];
+  /** v3.1 KR governance: all delivery evidence rows of the project (newest first). */
+  readonly krDeliveries?: readonly KrDeliveryDto[];
+  /** v3.1 KR governance: roots explicitly bound with purpose='artifacts'. */
+  readonly artifactRoots?: readonly ProjectRootDto[];
 }
 
 export interface BotBriefDto {
@@ -545,6 +555,14 @@ export interface VaultDocSummaryDto {
 export interface VaultDocDetailDto extends VaultDocSummaryDto {
   readonly body: string;
   readonly frontmatter: Record<string, unknown>;
+  /** Raw SHA-256 of the real Markdown file on disk (optimistic-lock base for editing). */
+  readonly contentSha256?: string;
+  readonly observedSha256?: string | null;
+  readonly diskChanged?: boolean;
+  /** Raw decoded Markdown from disk (BOM stripped, original EOL) for the source editor. */
+  readonly sourceContent?: string;
+  readonly hasBom?: boolean;
+  readonly eol?: "lf" | "crlf";
   readonly outgoingLinks: ReadonlyArray<{
     readonly linkId: string;
     readonly lineNo: number;
@@ -558,6 +576,23 @@ export interface VaultDocDetailDto extends VaultDocSummaryDto {
     readonly fromRelPath: string;
     readonly lineNo: number;
   }>;
+}
+
+export interface VaultTrashEntryDto {
+  readonly trashId: string;
+  readonly docId: string;
+  readonly rootFingerprint: string;
+  readonly originalRelPath: string;
+  readonly trashRelPath: string;
+  readonly title: string;
+  readonly priorAiVisible: boolean;
+  readonly originalVersion: number;
+  readonly sourceSha256: string;
+  readonly sizeBytes: number;
+  readonly deletedBy: string;
+  readonly deletedAt: string;
+  readonly reason: string;
+  readonly versionCount: number;
 }
 
 export type VaultBrokenLinkDto = import("../domain/vault-push.ts").VaultBrokenLinkView;
@@ -766,6 +801,8 @@ export type HumanSignalDto = import("../domain/decision-evolution.ts").HumanSign
 export type EvolutionMetricsDto = import("../domain/decision-evolution.ts").EvolutionMetrics;
 
 export type EvolutionInboxDto = import("../domain/decision-evolution.ts").EvolutionInboxView;
+
+export type EvolutionSignalsPageDto = import("../domain/decision-evolution.ts").EvolutionSignalsPageView;
 
 export interface AiTaskDto {
   readonly taskId: string;
@@ -1879,3 +1916,371 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
 }
 
 export const superfishApi: SuperfishApiClient = createSuperfishApi();
+
+// ─────────────────────────────────────────────────────────────────────────────
+// v3.1 Key Result (KR) governance — Owner-only writes.
+// Types mirror `src/domain/kr-governance.ts` / `src/domain/patrol-followups.ts`.
+// Every mutation returns the existing `FetchResult` envelope so backend error
+// codes/messages (400/403/409/422 …) pass through unchanged.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type KrLifecycleDto = import("../domain/kr-governance.ts").KrLifecycle;
+export type KrProposalDto = import("../domain/kr-governance.ts").KrProposalView;
+export type KrProposalStatusDto = import("../domain/kr-governance.ts").KrProposalStatus;
+export type KrDeliveryDto = import("../domain/kr-governance.ts").KrDeliveryView;
+export type KrDeliveryKindDto = import("../domain/kr-governance.ts").KrDeliveryKind;
+export type KrDeliverableSpecDto = import("../domain/kr-governance.ts").KrDeliverableSpec;
+export type KrNudgeResultDto = import("../domain/patrol-followups.ts").KeyResultNudgeResult;
+
+/** Fields an Owner may set on a KR definition (no status/progressPct/achieved — frozen read-only). */
+export interface KrDefinitionEditsDto {
+  readonly title?: string;
+  readonly deliverable?: string;
+  readonly visibleOutcome?: string;
+  readonly acceptance?: string;
+  readonly requiredKinds?: readonly KrDeliveryKindDto[];
+  readonly deliverableSpec?: KrDeliverableSpecDto;
+  readonly streamId?: string | null;
+  readonly ownerBotId?: string | null;
+  readonly dueAt?: string | null;
+}
+
+export interface KrDefinitionInputDto {
+  readonly title: string;
+  readonly deliverable: string;
+  readonly visibleOutcome: string;
+  readonly acceptance: string;
+  readonly requiredKinds: readonly KrDeliveryKindDto[];
+  readonly streamId?: string | null;
+  readonly ownerBotId?: string | null;
+  readonly dueAt?: string | null;
+}
+
+export interface KrProposalCreateDto extends KrDefinitionInputDto {
+  readonly krId?: string | null;
+  readonly baseVersion?: number;
+  readonly rationale?: string;
+  readonly openQuestions?: readonly string[];
+  readonly sourceMessageId?: string | null;
+}
+
+export interface KrDeliverySubmitDto {
+  readonly kind: KrDeliveryKindDto;
+  readonly target: string;
+  readonly note?: string;
+  readonly supersedesDeliveryId?: string | null;
+}
+
+export interface KrProposalApprovalResultDto {
+  readonly proposal: KrProposalDto;
+  readonly keyResult: ProjectKeyResultDto;
+}
+
+export interface KrDeliveryMutationResultDto {
+  readonly delivery: KrDeliveryDto;
+  readonly keyResult: ProjectKeyResultDto;
+}
+
+function krPath(projectKey: string, suffix: string): string {
+  return `/projects/${encodeURIComponent(projectKey)}${suffix}`;
+}
+
+/** GET /projects/:key/key-result-proposals?status=… */
+export function listKrProposals(
+  projectKey: string,
+  status?: KrProposalStatusDto,
+): Promise<FetchResult<readonly KrProposalDto[]>> {
+  const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+  return fetchSuperfish<readonly KrProposalDto[]>(krPath(projectKey, `/key-result-proposals${qs}`));
+}
+
+/** POST /projects/:key/key-result-proposals — Owner drafts a proposal (optional path; AI uses tools). */
+export function createKrProposal(
+  projectKey: string,
+  body: KrProposalCreateDto,
+): Promise<FetchResult<KrProposalDto>> {
+  return fetchSuperfish(krPath(projectKey, "/key-result-proposals"), jsonRequestInit(body));
+}
+
+/** POST /projects/:key/key-result-proposals/:proposalId/approve — Owner approves, optionally with edits. */
+export function approveKrProposal(
+  projectKey: string,
+  proposalId: string,
+  body?: { readonly edits?: KrDefinitionEditsDto; readonly note?: string },
+): Promise<FetchResult<KrProposalApprovalResultDto>> {
+  return fetchSuperfish(
+    krPath(projectKey, `/key-result-proposals/${encodeURIComponent(proposalId)}/approve`),
+    jsonRequestInit(body ?? {}),
+  );
+}
+
+/** POST /projects/:key/key-result-proposals/:proposalId/reject — Owner rejects with optional note. */
+export function rejectKrProposal(
+  projectKey: string,
+  proposalId: string,
+  body?: { readonly note?: string },
+): Promise<FetchResult<KrProposalDto>> {
+  return fetchSuperfish(
+    krPath(projectKey, `/key-result-proposals/${encodeURIComponent(proposalId)}/reject`),
+    jsonRequestInit(body ?? {}),
+  );
+}
+
+/** POST /projects/:key/key-results — Owner creates an active v1 KR (no legacy status/progress fields). */
+export function createKr(
+  projectKey: string,
+  body: KrDefinitionInputDto,
+): Promise<FetchResult<ProjectKeyResultDto>> {
+  return fetchSuperfish(krPath(projectKey, "/key-results"), jsonRequestInit(body));
+}
+
+/**
+ * PATCH /projects/:key/key-results/:krId — Owner edits a KR definition with optimistic `baseVersion`.
+ * A stale version returns code `KR_VERSION_CONFLICT` (HTTP 409).
+ */
+export function updateKrDefinition(
+  projectKey: string,
+  krId: string,
+  body: { readonly baseVersion: number; readonly edits: KrDefinitionEditsDto },
+): Promise<FetchResult<ProjectKeyResultDto>> {
+  return fetchSuperfish(
+    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}`),
+    jsonRequestInit(body, "PATCH"),
+  );
+}
+
+/** POST /projects/:key/key-results/:krId/adopt-legacy — Owner reviews + adopts one legacy KR → active. */
+export function adoptLegacyKr(
+  projectKey: string,
+  krId: string,
+  body: KrDefinitionInputDto & { readonly note?: string },
+): Promise<FetchResult<KrProposalApprovalResultDto>> {
+  return fetchSuperfish(
+    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/adopt-legacy`),
+    jsonRequestInit(body),
+  );
+}
+
+/** POST /projects/:key/key-results/:krId/retire — soft retire (history/evidence retained). */
+export function retireKr(
+  projectKey: string,
+  krId: string,
+  body?: { readonly note?: string },
+): Promise<FetchResult<ProjectKeyResultDto>> {
+  return fetchSuperfish(
+    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/retire`),
+    jsonRequestInit(body ?? {}),
+  );
+}
+
+/** POST /projects/:key/key-results/:krId/reopen — Owner reopens an achieved/rework/retired KR → active. */
+export function reopenKr(
+  projectKey: string,
+  krId: string,
+  body?: { readonly note?: string },
+): Promise<FetchResult<ProjectKeyResultDto>> {
+  return fetchSuperfish(
+    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/reopen`),
+    jsonRequestInit(body ?? {}),
+  );
+}
+
+/** GET /projects/:key/key-results/:krId/deliveries — fresh delivery rows for one KR. */
+export function listKrDeliveries(
+  projectKey: string,
+  krId: string,
+): Promise<FetchResult<readonly KrDeliveryDto[]>> {
+  return fetchSuperfish(krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/deliveries`));
+}
+
+/** POST /projects/:key/key-results/:krId/deliveries — submit evidence (link http/https, or path inside artifacts root). */
+export function submitKrDelivery(
+  projectKey: string,
+  krId: string,
+  body: KrDeliverySubmitDto,
+): Promise<FetchResult<KrDeliveryMutationResultDto>> {
+  return fetchSuperfish(
+    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/deliveries`),
+    jsonRequestInit(body),
+  );
+}
+
+/** POST …/deliveries/:deliveryId/accept — Owner acceptance (the ONLY path to `achieved`). */
+export function acceptKrDelivery(
+  projectKey: string,
+  krId: string,
+  deliveryId: string,
+  body?: { readonly note?: string },
+): Promise<FetchResult<KrDeliveryMutationResultDto & { readonly achieved: boolean; readonly missingKinds: readonly KrDeliveryKindDto[] }>> {
+  return fetchSuperfish(
+    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/deliveries/${encodeURIComponent(deliveryId)}/accept`),
+    jsonRequestInit(body ?? {}),
+  );
+}
+
+/** POST …/deliveries/:deliveryId/reject — Owner rejects evidence → KR enters `rework`. */
+export function rejectKrDelivery(
+  projectKey: string,
+  krId: string,
+  deliveryId: string,
+  body?: { readonly note?: string },
+): Promise<FetchResult<KrDeliveryMutationResultDto>> {
+  return fetchSuperfish(
+    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/deliveries/${encodeURIComponent(deliveryId)}/reject`),
+    jsonRequestInit(body ?? {}),
+  );
+}
+
+/** POST …/deliveries/:deliveryId/withdraw — withdraw a pending (submitted) delivery. */
+export function withdrawKrDelivery(
+  projectKey: string,
+  krId: string,
+  deliveryId: string,
+): Promise<FetchResult<KrDeliveryMutationResultDto>> {
+  return fetchSuperfish(
+    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/deliveries/${encodeURIComponent(deliveryId)}/withdraw`),
+    jsonRequestInit({}),
+  );
+}
+
+/** POST …/deliveries/:deliveryId/reverify — Owner-triggered evidence re-validation (size/sha256, path containment). */
+export function reverifyKrDelivery(
+  projectKey: string,
+  krId: string,
+  deliveryId: string,
+): Promise<FetchResult<{ readonly delivery: KrDeliveryDto; readonly changed: boolean; readonly code: string | null }>> {
+  return fetchSuperfish(
+    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/deliveries/${encodeURIComponent(deliveryId)}/reverify`),
+    jsonRequestInit({}),
+  );
+}
+
+/** POST /projects/:key/key-results/:krId/nudge {note?} — Owner nudge (steering or owner_attention). */
+export function nudgeKr(
+  projectKey: string,
+  krId: string,
+  body?: { readonly note?: string },
+): Promise<FetchResult<KrNudgeResultDto>> {
+  return fetchSuperfish(
+    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/nudge`),
+    jsonRequestInit(body ?? {}),
+  );
+}
+
+/** POST /projects/:key/roots purpose=artifacts — Owner binds an artifacts evidence root (real directory). */
+export function addArtifactRoot(
+  projectKey: string,
+  body: { readonly path: string; readonly label?: string; readonly streamId?: string | null },
+): Promise<FetchResult<ProjectSummaryDto>> {
+  return fetchSuperfish(
+    krPath(projectKey, "/roots"),
+    jsonRequestInit({
+      path: body.path,
+      label: body.label,
+      ...(body.streamId ? { streamId: body.streamId } : {}),
+      purpose: "artifacts",
+    }),
+  );
+}
+
+/** DELETE /projects/:key/roots/:rootId — Owner unbinds a project root. */
+export function removeProjectRoot(
+  projectKey: string,
+  rootId: string,
+): Promise<FetchResult<ProjectSummaryDto>> {
+  return fetchSuperfish(krPath(projectKey, `/roots/${encodeURIComponent(rootId)}`), { method: "DELETE" });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// v3.1 Patrol reminders & persistent follow-ups — Owner-only writes.
+// Types mirror `src/domain/patrol-followups.ts`; views are returned unchanged
+// inside the existing `FetchResult` envelope, so backend error codes
+// (REMINDER_STALE / NO_ASSIGNEE / URGE_COOLDOWN / URGE_LIMIT / OWNER_REQUIRED …)
+// pass through to the panel without translation.
+// ─────────────────────────────────────────────────────────────────────────────
+
+export type PatrolFollowupStatusDto = import("../domain/patrol-followups.ts").PatrolFollowupStatus;
+export type PatrolReminderKindDto = import("../domain/patrol-followups.ts").PatrolReminderKind;
+export type PatrolAssigneeRoleDto = import("../domain/patrol-followups.ts").PatrolAssigneeRole;
+export type PatrolCloseReasonDto = import("../domain/patrol-followups.ts").PatrolCloseReason;
+export type PatrolAssigneeDto = import("../domain/patrol-followups.ts").PatrolAssignee;
+export type PatrolReminderDto = import("../domain/patrol-followups.ts").PatrolReminder;
+export type PatrolGoalRefDto = import("../domain/patrol-followups.ts").PatrolGoalRef;
+export type PatrolUrgeDto = import("../domain/patrol-followups.ts").PatrolUrgeView;
+export type PatrolFollowupDto = import("../domain/patrol-followups.ts").PatrolFollowupView;
+export type PatrolFollowupsViewDto = import("../domain/patrol-followups.ts").PatrolFollowupsView;
+export type PatrolFollowupCreateResultDto = import("../domain/patrol-followups.ts").PatrolFollowupCreateResult;
+export type PatrolFollowupUrgeResultDto = import("../domain/patrol-followups.ts").PatrolFollowupCreateResult;
+export type PatrolFollowupBatchItemDto = import("../domain/patrol-followups.ts").PatrolFollowupBatchItem;
+export type PatrolFollowupBatchResultDto = import("../domain/patrol-followups.ts").PatrolFollowupBatchResult;
+
+/** Body for POST /projects/:key/patrol-followups/batch (all:true or a non-empty reminderKeys list). */
+export interface PatrolFollowupBatchRequestDto {
+  readonly reminderKeys?: readonly string[];
+  readonly all?: boolean;
+}
+
+/** Body for POST /projects/:key/patrol-followups/:id/close. */
+export interface PatrolFollowupCloseInputDto {
+  readonly reason: PatrolCloseReasonDto;
+  readonly note?: string;
+}
+
+/** Close response: `data.followup` is canonical (follow-up fields are also spread at `data`). */
+export interface PatrolFollowupCloseResultDto {
+  readonly followup: PatrolFollowupDto;
+}
+
+/** GET /projects/:key/patrol-followups?status=active|all — derived reminders + persisted follow-ups. */
+export function listPatrolFollowups(
+  projectKey: string,
+  status?: "active" | "all",
+): Promise<FetchResult<PatrolFollowupsViewDto>> {
+  const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+  return fetchSuperfish<PatrolFollowupsViewDto>(krPath(projectKey, `/patrol-followups${qs}`));
+}
+
+/** POST /projects/:key/patrol-followups {reminderKey} — one follow-up (HTTP 200 = deduped existing active row). */
+export function createPatrolFollowup(
+  projectKey: string,
+  reminderKey: string,
+): Promise<FetchResult<PatrolFollowupCreateResultDto>> {
+  return fetchSuperfish<PatrolFollowupCreateResultDto>(
+    krPath(projectKey, "/patrol-followups"),
+    jsonRequestInit({ reminderKey }),
+  );
+}
+
+/** POST /projects/:key/patrol-followups/batch {reminderKeys?, all?} — per-item results; failures are listed in `items`. */
+export function createPatrolFollowupsBatch(
+  projectKey: string,
+  body: PatrolFollowupBatchRequestDto,
+): Promise<FetchResult<PatrolFollowupBatchResultDto>> {
+  return fetchSuperfish<PatrolFollowupBatchResultDto>(
+    krPath(projectKey, "/patrol-followups/batch"),
+    jsonRequestInit(body),
+  );
+}
+
+/** POST /projects/:key/patrol-followups/:id/urge {} — Owner re-urge; 429/409 codes/messages pass through. */
+export function urgePatrolFollowup(
+  projectKey: string,
+  followupId: string,
+): Promise<FetchResult<PatrolFollowupUrgeResultDto>> {
+  return fetchSuperfish<PatrolFollowupUrgeResultDto>(
+    krPath(projectKey, `/patrol-followups/${encodeURIComponent(followupId)}/urge`),
+    jsonRequestInit({}),
+  );
+}
+
+/** POST /projects/:key/patrol-followups/:id/close {reason, note?} — Owner closes; `data.followup` is canonical. */
+export function closePatrolFollowup(
+  projectKey: string,
+  followupId: string,
+  body: PatrolFollowupCloseInputDto,
+): Promise<FetchResult<PatrolFollowupCloseResultDto>> {
+  return fetchSuperfish<PatrolFollowupCloseResultDto>(
+    krPath(projectKey, `/patrol-followups/${encodeURIComponent(followupId)}/close`),
+    jsonRequestInit(body),
+  );
+}

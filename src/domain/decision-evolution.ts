@@ -278,8 +278,21 @@ export interface EvolutionInboxView {
   readonly highRiskApprovals: readonly PendingApprovalCardView[];
   readonly metrics: EvolutionMetrics;
   readonly recentSignals: readonly HumanSignalView[];
+  /** Cumulative distilled signals (owner口径 2026-12-16); equals `metrics.signalsDistilled`. */
+  readonly signalsTotal: number;
+  /** Alias of `signalsTotal` kept explicit for the UI tab/查看全部 count. */
+  readonly signalsTotalDistilled: number;
   readonly analysisOverview: AnalysisOverviewView;
   readonly maxReadyPerScope: number;
+}
+
+/** KPI-2: page over cumulative distilled signals only (`distilled_status='distilled'`). */
+export interface EvolutionSignalsPageView {
+  readonly items: readonly HumanSignalView[];
+  readonly total: number;
+  readonly limit: number;
+  readonly offset: number;
+  readonly hasMore: boolean;
 }
 
 const HIGH_RISK_SIGNAL_RE =

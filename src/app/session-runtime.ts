@@ -13,6 +13,7 @@
  *    and automatically matches `project_id` from `cwd` via longest-prefix `root_path` matching.
  */
 import type { EngineForRuntime } from "../domain/engine.ts";
+import { isRoleRetirementCloseReason } from "../domain/role-retirement.ts";
 import type { TimelineTaskInput, TimelineTaskStatus } from "../domain/timeline.ts";
 import type { Effect } from "../domain/types.ts";
 import type { DshEventLike, DshSessionMetaLike } from "./adapters/dsh-adapter.ts";
@@ -599,18 +600,49 @@ export class SessionRuntime {
           const existingSub = this.engine.getSessionByHostId("subagent", item.hostSessionId);
           targetHost = existingSub.ok && existingSub.data ? "subagent" : "dsh";
         }
+        // v3.1 P1-1: host lifecycle events (turn/start, agent idle, session/created) for a session
+        // that was locally retired must not resurrect its closed tombstone. `retireRoleSessionIfUnbound`
+        // stops the host session asynchronously; stop-induced idle/dispose events can arrive before
+        // or without a successful host archive, so strip revival statuses here until the session is
+        // explicitly re-bound to an active membership or explicitly reactivated by a caller.
+        // v3.1 P1-1a: `session/disposed` arrives as status=closed + closeReason=session_disposed.
+        // Letting that overwrite a role-retirement close reason breaks the very tombstone predicate
+        // (closed + isRoleRetirementCloseReason) used by host sync and cwd auto-match, so on an
+        // unbound retired tombstone revival/lost statuses and non-retirement close reasons are dropped.
+        let effectiveStatus = item.status;
+        let effectiveCloseReason = item.closeReason;
+        if (item.status !== undefined || item.closeReason !== undefined) {
+          try {
+            const priorRes = this.engine.getSessionByHostId(targetHost, item.hostSessionId);
+            const prior = priorRes.ok ? priorRes.data : null;
+            if (prior && prior.status === "closed" && isRoleRetirementCloseReason(prior.closeReason)) {
+              const boundRes = this.engine.findMembershipsBySessionUid(prior.sessionUid);
+              const activelyBound = boundRes.ok && boundRes.data.length > 0;
+              if (!activelyBound) {
+                // A `closed` status is already the tombstone state (keep it so the presence
+                // "ended" update below still runs); any revival-style / lost status is dropped.
+                if (item.status !== undefined && item.status !== "closed") effectiveStatus = undefined;
+                if (item.closeReason !== undefined && !isRoleRetirementCloseReason(item.closeReason)) {
+                  effectiveCloseReason = undefined;
+                }
+              }
+            }
+          } catch {
+            /* lookup is best effort; fall through to the normal persistence path */
+          }
+        }
         const sessRes = this.engine.upsertSession({
           host: targetHost,
           sessionId: item.hostSessionId,
           cwd: item.cwd,
           title: item.title,
           ...(resolvedParentUid ? { parentSessionUid: resolvedParentUid } : {}),
-          status: item.status,
-          closeReason: item.closeReason,
+          status: effectiveStatus,
+          closeReason: effectiveCloseReason,
         });
         if (sessRes.ok) {
           allEffects.push(...sessRes.effects);
-          if (item.status === "closed") {
+          if (effectiveStatus === "closed") {
             this.engine.upsertPresence({
               sessionUid: sessRes.data.sessionUid,
               status: "ended",

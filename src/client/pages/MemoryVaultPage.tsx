@@ -11,6 +11,7 @@ import {
   type VaultDocDetailDto,
   type VaultDocSummaryDto,
   type VaultImportBatchDto,
+  type VaultTrashEntryDto,
 } from "../api.ts";
 import { ChevronRightIcon, FolderIcon } from "../components/Icons.tsx";
 import {
@@ -24,16 +25,18 @@ import { MissingVaultDocsPanel } from "../components/managed-storage/MissingVaul
 import { useSwrSuperfish } from "../hooks/useSwrSuperfish.ts";
 import { MEMORY_KIND_LONG_ZH, MEMORY_KIND_ZH } from "../i18n-labels.ts";
 import { formatIso } from "../utils/format.ts";
+import { validateVaultRelPath } from "../../domain/vault-edit.ts";
 import { DualBrainGraphTab } from "./memory/graph/DualBrainGraphTab.tsx";
 
 import { Seascape } from "../components/Seascape.tsx";
 import { AtlasIcon, Blank, IndexList, Pending, QueryField } from "./memory/AtlasUI.tsx";
-import { DocumentReader } from "./memory/DocumentReader.tsx";
+import { DocumentReader, type DocumentReaderHandle } from "./memory/DocumentReader.tsx";
 import { MemoryReader } from "./memory/MemoryReader.tsx";
 import { VaultLedger } from "./memory/VaultLedger.tsx";
+import { VaultTrashPanel } from "./memory/VaultTrashPanel.tsx";
 import { atlasStyles } from "./memory/atlasStyles.ts";
 
-type CortexView = "graph" | "vault" | "memories" | "ops";
+type CortexView = "graph" | "vault" | "memories" | "ops" | "trash";
 type BatchSourceKind = "feishu" | "markdown" | "ai_ingest";
 type MemVisibilityFilter = "all" | "ai" | "human";
 
@@ -183,6 +186,8 @@ export function MemoryVaultPage(props: {
   const [selectedDocId, setSelectedDocId] = useState<string>("");
   const selectedId = useRef(selectedDocId);
   selectedId.current = selectedDocId;
+  /** v3.1: imperative editor handle so navigation flushes pending autosave first. */
+  const readerRef = useRef<DocumentReaderHandle | null>(null);
   const [vaultQuery, setVaultQuery] = useState<string>("");
   // Typing must never rebuild a 1000-document tree on the keystroke itself.
   const deferredVaultQuery = useDeferredValue(vaultQuery);
@@ -204,10 +209,18 @@ export function MemoryVaultPage(props: {
 
   // Drafts survive closing either dialog.
   const [newMemoryOpen, setNewMemoryOpen] = useState<boolean>(false);
+  const [newDocOpen, setNewDocOpen] = useState<boolean>(false);
   const [ingestOpen, setIngestOpen] = useState<boolean>(false);
   const [healOpen, setHealOpen] = useState<boolean>(false);
   const [formError, setFormError] = useState<ApiFailure | null>(null);
   const [submitting, setSubmitting] = useState<boolean>(false);
+
+  // New vault document form (v3.1 real Markdown file)
+  const [newDocPath, setNewDocPath] = useState<string>("");
+  const [newDocContent, setNewDocContent] = useState<string>("");
+  const [newDocAiVisible, setNewDocAiVisible] = useState<boolean>(true);
+  const [newDocError, setNewDocError] = useState<ApiFailure | null>(null);
+  const [newDocSubmitting, setNewDocSubmitting] = useState<boolean>(false);
 
   // New memory form
   const [memTitle, setMemTitle] = useState<string>("");
@@ -243,6 +256,10 @@ export function MemoryVaultPage(props: {
     enabled: isActive && view === "ops",
     staleTimeMs: 20_000,
   });
+  const trashQuery = useSwrSuperfish<readonly VaultTrashEntryDto[]>("/vault/trash", {
+    enabled: isActive,
+    staleTimeMs: 15_000,
+  });
   const docQuery = useSwrSuperfish<VaultDocDetailDto>(
     selectedDocId ? `/vault/docs/${encodeURIComponent(selectedDocId)}` : "",
     { enabled: isActive && view === "vault" && selectedDocId.length > 0, staleTimeMs: 30_000 },
@@ -262,6 +279,7 @@ export function MemoryVaultPage(props: {
   const refreshMemories = memoriesQuery.refresh;
   const refreshBrokenLinks = brokenLinksQuery.refresh;
   const refreshBatches = batchesQuery.refresh;
+  const refreshTrash = trashQuery.refresh;
 
   /**
    * Disk reconcile is now strictly human-triggered (`force` = fresh scan).
@@ -308,6 +326,13 @@ export function MemoryVaultPage(props: {
   useEffect(() => {
     if (view === "graph") setGraphVisited(true);
   }, [view]);
+
+  // v3.1: leaving the memory workspace (keep-alive hidden) flushes any pending autosave.
+  const wasActiveRef = useRef(isActive);
+  useEffect(() => {
+    if (wasActiveRef.current && !isActive) void readerRef.current?.flush();
+    wasActiveRef.current = isActive;
+  }, [isActive]);
 
   // 选中文档时自动展开其全部祖先目录，让目录树与右侧阅读台始终同步。
   useEffect(() => {
@@ -417,8 +442,22 @@ export function MemoryVaultPage(props: {
     setExpandedFolders(new Set());
   };
 
-  /** Focus one document and reveal every ancestor folder of it. */
-  const openVaultDoc = useCallback(
+  /** Flush the active document editor; blocks navigation on conflict / save failure (v3.1). */
+  const flushReader = useCallback(async (): Promise<boolean> => {
+    const handle = readerRef.current;
+    if (!handle) return true;
+    const ok = await handle.flush();
+    if (!ok) {
+      setError({
+        code: "VAULT_UNSAVED",
+        message: "当前文档有未保存的修改或保存冲突，已阻止切换；请在编辑区处理（保存冲突时可重新加载或复制当前文本）。",
+      });
+    }
+    return ok;
+  }, [setError]);
+
+  /** Focus one document and reveal every ancestor folder of it (state only, no flush). */
+  const revealVaultDoc = useCallback(
     (docId: string, relPath?: string): void => {
       if (!docId) return;
       const target = relPath ?? vaultDocs.find((d) => d.docId === docId)?.relPath ?? "";
@@ -434,15 +473,33 @@ export function MemoryVaultPage(props: {
     [vaultDocs],
   );
 
+  /** Focus one document after flushing pending edits (never loses an unsaved draft). */
+  const openVaultDoc = useCallback(
+    (docId: string, relPath?: string): void => {
+      if (!docId) return;
+      if (docId === selectedId.current) return;
+      void (async () => {
+        if (!(await flushReader())) return;
+        revealVaultDoc(docId, relPath);
+      })();
+    },
+    [flushReader, revealVaultDoc],
+  );
+
   const jumpToVaultDoc = (docId: string, line?: number, back = false): void => {
-    if (!back && selectedDocId && view === "vault" && (docId !== selectedDocId || line !== docLine)) {
-      setTrail((prev) => [...prev.slice(-39), {docId: selectedDocId, line: docLine}]);
-    }
-    setVaultQuery("");
-    setCategoryFilter("all");
-    setDocLine(line);
-    openVaultDoc(docId);
-    setView("vault");
+    void (async () => {
+      if (docId !== selectedId.current || line !== docLine) {
+        if (!(await flushReader())) return;
+      }
+      if (!back && selectedDocId && view === "vault" && (docId !== selectedDocId || line !== docLine)) {
+        setTrail((prev) => [...prev.slice(-39), {docId: selectedDocId, line: docLine}]);
+      }
+      setVaultQuery("");
+      setCategoryFilter("all");
+      setDocLine(line);
+      revealVaultDoc(docId);
+      setView("vault");
+    })();
   };
 
   const openNewMemory = (): void => {
@@ -453,6 +510,102 @@ export function MemoryVaultPage(props: {
   const openIngest = (): void => {
     setFormError(null);
     setIngestOpen(true);
+  };
+
+  // ── v3.1 Personal Knowledge Base: real-file create / edit / trash ─────────
+  const openNewDoc = (): void => {
+    setNewDocError(null);
+    setNewDocOpen(true);
+  };
+
+  const handleCreateVaultDoc = async (): Promise<void> => {
+    setNewDocError(null);
+    const pathCheck = validateVaultRelPath(newDocPath.trim());
+    if (!pathCheck.ok) {
+      setNewDocError({
+        code: pathCheck.code,
+        message: pathCheck.message || "请填写合法的知识库相对路径，例如 notes/我的笔记.md",
+      });
+      return;
+    }
+    const relPath = pathCheck.relPath;
+    if (!newDocContent.trim()) {
+      setNewDocError({ code: "EMPTY_CONTENT", message: "初始内容不能为空" });
+      return;
+    }
+    setNewDocSubmitting(true);
+    try {
+      if (!(await flushReader())) {
+        setNewDocError({ code: "VAULT_UNSAVED", message: "当前文档有未保存修改或保存冲突，请先处理后再新建文档。" });
+        return;
+      }
+      const res = await fetchSuperfish<VaultDocDetailDto>("/vault/docs", jsonRequestInit({
+        relPath,
+        content: newDocContent,
+        aiVisible: newDocAiVisible,
+      }));
+      if (!res.ok) {
+        setNewDocError({ code: res.code, message: `新建文档失败：${res.message}` });
+        return;
+      }
+      setNewDocOpen(false);
+      setNewDocPath("");
+      setNewDocContent("");
+      setNewDocAiVisible(true);
+      setVaultQuery("");
+      setCategoryFilter("all");
+      setDocLine(undefined);
+      setTrail([]);
+      setNotice(`已新建知识库文档「${res.data.title}」（${res.data.relPath}），已写入真实 Markdown 文件。`);
+      await refreshDocs();
+      revealVaultDoc(res.data.docId, res.data.relPath);
+      setView("vault");
+      onOverviewChanged?.();
+    } finally {
+      setNewDocSubmitting(false);
+    }
+  };
+
+  const handleDocUpdated = (next: VaultDocDetailDto): void => {
+    docQuery.mutate(next);
+    void refreshDocs();
+    onOverviewChanged?.();
+  };
+
+  const handleTrashDoc = async (doc: VaultDocDetailDto): Promise<boolean> => {
+    const res = await fetchSuperfish<VaultTrashEntryDto>(
+      `/vault/docs/${encodeURIComponent(doc.docId)}/trash`,
+      jsonRequestInit({ baseSha256: doc.contentSha256, reason: "owner_editor_delete" }),
+    );
+    if (!res.ok) {
+      setError({ code: res.code, message: `移入回收站失败：${res.message}` });
+      return false;
+    }
+    setNotice(
+      `已移入回收站：「${res.data.title}」（${res.data.originalRelPath}），保留 ${res.data.versionCount} 个历史版本，可在回收站恢复。`,
+    );
+    setSelectedDocId("");
+    setDocLine(undefined);
+    setTrail([]);
+    await Promise.all([refreshDocs(), refreshTrash()]);
+    onOverviewChanged?.();
+    return true;
+  };
+
+  const handleTrashRestored = async (doc: VaultDocDetailDto): Promise<void> => {
+    setVaultQuery("");
+    setCategoryFilter("all");
+    setDocLine(undefined);
+    setTrail([]);
+    await Promise.all([refreshDocs(), refreshTrash()]);
+    revealVaultDoc(doc.docId, doc.relPath);
+    setView("vault");
+    onOverviewChanged?.();
+  };
+
+  const handleTrashPurged = async (): Promise<void> => {
+    await Promise.all([refreshTrash(), refreshDocs()]);
+    onOverviewChanged?.();
   };
 
   const handleCreateMemory = async (): Promise<void> => {
@@ -482,7 +635,7 @@ export function MemoryVaultPage(props: {
     setMemKindFilter("all");
     setSelectedMemoryId(res.data.entry.entryId);
     setView("memories");
-    setNotice(`已记录共享记忆「${res.data.entry.title}」`);
+    setNotice(`已加入 AI 记忆库「${res.data.entry.title}」`);
     await Promise.all([refreshMemories(), refreshDocs()]);
     onOverviewChanged?.();
   };
@@ -606,28 +759,38 @@ export function MemoryVaultPage(props: {
     </>
   );
 
-  const switchView = (next: CortexView) => {
-    setFocus(false);
-    setView(next);
+  const switchView = (next: CortexView): void => {
+    if (next === view) return;
+    void (async () => {
+      if (view === "vault" && next !== "vault") {
+        if (!(await flushReader())) return;
+      }
+      setFocus(false);
+      setView(next);
+    })();
   };
   const previous = trail.at(-1);
   const focusToggle = () => setFocus(!focus);
   const brokenCount = brokenLinksQuery.data?.length ?? vaultDocs.reduce((sum, d) => sum + d.brokenLinkCount, 0);
   const tabs = [
     ["vault", "个人知识库", docsQuery.data?.length],
-    ["memories", "共享记忆", memoriesQuery.data?.length],
+    ["memories", "AI记忆库", memoriesQuery.data?.length],
     ["graph", "双脑图谱", undefined],
     ["ops", "断链与入库", brokenCount],
+    ["trash", "回收站", trashQuery.data?.length],
   ] as const;
   const enrichedTitle = docsQuery.data
     ? `${vaultDocs.length} 篇文档 · ${categories.length} 个分类 · ${vaultDocs.filter((doc) => doc.aiVisible).length} 篇 AI 可见`
-    : "查阅知识库、共享记忆与它们之间的联系";
+    : "查阅知识库、AI记忆库与它们之间的联系";
 
   return (
     <div className="sf-page sf-atlas">
       <style>{atlasStyles}</style>
       <Seascape zone="brain" title="知识记忆" subtitle={enrichedTitle} actions={
         <>
+          <button type="button" className="sf-btn sf-btn-sm" onClick={openNewDoc}>
+            <AtlasIcon name="doc" />新建文档
+          </button>
           <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" onClick={openNewMemory}>
             <AtlasIcon name="add" />新建记忆
           </button>
@@ -647,7 +810,7 @@ export function MemoryVaultPage(props: {
           ))}
         </div>
         <div className="atlas-row">
-          <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={onOpenSearch} title="联合检索（⌘K / Ctrl+K）">
+          <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={onOpenSearch} title="联合检索">
             <AtlasIcon name="search" /> 联合检索
           </button>
           <button type="button" className="sf-btn sf-btn-sm" disabled={reconciling}
@@ -662,6 +825,7 @@ export function MemoryVaultPage(props: {
         void refreshDocs();
         if (view === "memories") void refreshMemories();
         if (view === "ops") { void refreshBrokenLinks(); void refreshBatches(); }
+        if (view === "trash") void refreshTrash();
       }} />}
       {!healOpen && notice && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
       {showHealBanner && (
@@ -717,11 +881,21 @@ export function MemoryVaultPage(props: {
           {docQuery.error ? <div className="atlas-log"><ErrorBanner inline {...docQuery.error} onRetry={docQuery.refresh} /></div> :
             docLoading || (docsQuery.isLoading && !docsQuery.error) ? <Pending label="读取文档正文与双向链接…" /> :
             docDetail ? (
-              <DocumentReader key={`${docDetail.docId}-${docLine}`} doc={docDetail} line={docLine} editor={extensions?.DocumentEditorSlot}
+              <DocumentReader key={`${docDetail.docId}-${docLine}`} handleRef={readerRef} doc={docDetail} line={docLine} editor={extensions?.DocumentEditorSlot}
+                onDocUpdated={handleDocUpdated}
+                onTrash={handleTrashDoc}
+                onNotice={(message) => setNotice(message)}
                 onOpen={jumpToVaultDoc}
                 onBack={previous && (() => {
-                  setTrail(trail.slice(0, -1));
-                  jumpToVaultDoc(previous.docId, previous.line, true);
+                  void (async () => {
+                    if (!(await flushReader())) return;
+                    setTrail(trail.slice(0, -1));
+                    setVaultQuery("");
+                    setCategoryFilter("all");
+                    setDocLine(previous.line);
+                    revealVaultDoc(previous.docId);
+                    setView("vault");
+                  })();
                 })}
                 actions={{
                   aiVisible: docDetail.aiVisible, focus, onFocus: focusToggle, busy: savingPrivacy,
@@ -729,13 +903,16 @@ export function MemoryVaultPage(props: {
                   onInspect: () => onInspectProvenance("vault_doc", docDetail.docId),
                 }} />
             ) : <Blank title="从目录选择一篇文档">
-              <button className="sf-btn sf-btn-sm" type="button" onClick={openIngest}>录入文档</button>
+              <div className="atlas-row">
+                <button className="sf-btn sf-btn-primary sf-btn-sm" type="button" onClick={openNewDoc}>新建文档</button>
+                <button className="sf-btn sf-btn-sm" type="button" onClick={openIngest}>录入文档</button>
+              </div>
             </Blank>}
         </section>
       )}
 
       {view === "memories" && (
-        <section className="atlas-frame atlas-workbench" aria-label="共享记忆" data-focus={focus && !!focusMemory}>
+        <section className="atlas-frame atlas-workbench" aria-label="AI记忆库" data-focus={focus && !!focusMemory}>
           <aside className="atlas-index">
             <div className="atlas-index-tools">
               <QueryField label="检索标题、正文或标签" value={memQuery} onChange={setMemQuery} />
@@ -760,7 +937,7 @@ export function MemoryVaultPage(props: {
             </div>
             <IndexList label="记忆列表" selection={focusMemory?.entryId ?? ""}>
               {memoriesQuery.error ? <ErrorBanner inline {...memoriesQuery.error} onRetry={refreshMemories} /> :
-                memoriesQuery.isLoading ? <Pending label="读取共享记忆…" /> :
+                memoriesQuery.isLoading ? <Pending label="读取 AI 记忆库…" /> :
                 !filteredMemories.length ? <Blank title="没有匹配的记忆" /> :
                 visibleMemories.map((m) => (
                   <button type="button" className="atlas-item atlas-memory" key={m.entryId}
@@ -814,6 +991,18 @@ export function MemoryVaultPage(props: {
         <VaultLedger links={brokenLinksQuery} batches={batchesQuery} onOpen={jumpToVaultDoc}
           onRollback={handleRollbackBatch} rolling={rollingBackBatchId} onIngest={openIngest} />
       )}
+      {view === "trash" && (
+        <VaultTrashPanel
+          entries={trashQuery.data ?? []}
+          loading={trashQuery.isLoading}
+          error={trashQuery.error}
+          onRetry={refreshTrash}
+          onNotice={(message) => setNotice(message)}
+          onError={setError}
+          onRestored={handleTrashRestored}
+          onPurged={handleTrashPurged}
+        />
+      )}
 
       {onNavigateTab && <div className="atlas-row atlas-meta">
         相关工作区
@@ -821,7 +1010,7 @@ export function MemoryVaultPage(props: {
         <button type="button" className="atlas-wiki" onClick={() => onNavigateTab("evolution")}>进化分诊 ↗</button>
       </div>}
 
-      <SfGlassModal open={newMemoryOpen} title="新建共享记忆" width={600}
+      <SfGlassModal open={newMemoryOpen} title="新建 AI 记忆" width={600}
         onClose={() => { if (!submitting) setNewMemoryOpen(false); }}
         subtitle="记录跨会话的规则、事实与经验。"
         footer={<>
@@ -850,6 +1039,35 @@ export function MemoryVaultPage(props: {
           <label className="atlas-access">
             <input type="checkbox" checked={memAiVisible} onChange={(e) => setMemAiVisible(e.target.checked)} />
             允许 AI 在工作时检索与注入这条记忆
+          </label>
+        </div>
+      </SfGlassModal>
+
+      <SfGlassModal open={newDocOpen} title="新建知识库文档" width={680}
+        onClose={() => { if (!newDocSubmitting) setNewDocOpen(false); }}
+        subtitle="将在知识库目录写入真实 Markdown 文件（UTF-8 无 BOM · LF），并建立首个版本、全文索引与标签。"
+        footer={<>
+          <button type="button" className="sf-btn sf-btn-ghost" disabled={newDocSubmitting} onClick={() => setNewDocOpen(false)}>取消</button>
+          <button type="button" className="sf-btn sf-btn-primary"
+            disabled={newDocSubmitting || !newDocPath.trim() || !newDocContent.trim()}
+            onClick={() => void handleCreateVaultDoc()}>
+            <BusyLabel busy={newDocSubmitting} pending="创建中…">创建文档</BusyLabel>
+          </button>
+        </>}>
+        <div className="atlas-form">
+          {newDocError && <ErrorBanner {...newDocError} onDismiss={() => setNewDocError(null)} />}
+          <label>知识库相对路径（必填，必须以 .md 结尾）
+            <input className="sf-input sf-mono" value={newDocPath} onChange={(e) => setNewDocPath(e.target.value)}
+              placeholder="notes/我的笔记.md" aria-label="新文档相对路径" />
+            <small>禁止绝对路径、..、控制字符、Windows 保留名与 .superfish/.git/.tmp 目录；大小写不敏感查重。</small>
+          </label>
+          <label>初始内容（必填，Markdown；可包含 YAML frontmatter 与 [[双向链接]]）
+            <textarea className="sf-textarea" rows={10} value={newDocContent} onChange={(e) => setNewDocContent(e.target.value)}
+              placeholder={"# 标题\n\n正文…"} aria-label="新文档初始内容" />
+          </label>
+          <label className="atlas-access">
+            <input type="checkbox" checked={newDocAiVisible} onChange={(e) => setNewDocAiVisible(e.target.checked)} />
+            允许 AI 在工作时检索与注入这篇文档
           </label>
         </div>
       </SfGlassModal>

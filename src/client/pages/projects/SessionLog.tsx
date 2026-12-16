@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from "react";
-import type { BotBriefDto, ProjectDetailDto, SessionDto, StreamDto } from "../../api.ts";
+import type { BotBriefDto, ProjectDetailDto, ProjectMembershipDto, SessionDto, StreamDto } from "../../api.ts";
 import { SESSION_STATUS_META } from "../../i18n-labels.ts";
 import { Glyph, ChevronRightIcon, SuperfishBrandMark } from "../../components/Icons.tsx";
 import { Badge, ElectronicTrack4, StatusDot } from "../../components/Primitives.tsx";
@@ -7,10 +7,13 @@ import { SfSelect } from "../../components/SfSelect.tsx";
 import { formatIso } from "../../utils/format.ts";
 import { Diver } from "../bots/Mariners.tsx";
 import { streamStyles } from "./streamStyles.ts";
+import { groupProjectSessions } from "./sessionScope.ts";
 
 type LogProps = {
   readonly detail: ProjectDetailDto;
   readonly bots: readonly BotBriefDto[];
+  /** Active project memberships — used to derive the 「项目级（PM）」 group (no schema change). */
+  readonly memberships?: readonly ProjectMembershipDto[];
   readonly openSession?: (sessionId: string) => void;
   readonly manage: () => void;
 };
@@ -23,19 +26,14 @@ const taskStates = [
   ["done", "完成", "ok"],
 ] as const;
 
-export function SessionLog({ detail, bots, openSession, manage }: LogProps): ReactNode {
+export function SessionLog({ detail, bots, memberships, openSession, manage }: LogProps): ReactNode {
   const { streams, sessions } = detail;
-  const { grouped, unlinked } = useMemo(() => {
-    const grouped = new Map<string, SessionDto[]>(streams.map(s => [s.streamId, []]));
-    // Keep sessions with a missing/retired stream reachable, without inventing
-    // a stream or including these sessions in another stream's progress.
-    const unlinked: SessionDto[] = [];
-    for (const session of sessions) {
-      const group = session.streamId ? grouped.get(session.streamId) : undefined;
-      (group ?? unlinked).push(session);
-    }
-    return { grouped, unlinked };
-  }, [streams, sessions]);
+  // Derived classification: active PM membership exact binding (or legacy unbound PM fallback)
+  // forms the independent 「项目级（PM）」 group; stream-less others stay in 未分配工作线.
+  const { byStream, projectPm, unassigned } = useMemo(
+    () => groupProjectSessions(sessions, memberships ?? [], streams),
+    [streams, sessions, memberships],
+  );
   const botMap = useMemo(() => new Map(bots.map(b => [b.botId, b])), [bots]);
   return <div className="sf-streams">
     <style>{streamStyles}</style>
@@ -59,14 +57,19 @@ export function SessionLog({ detail, bots, openSession, manage }: LogProps): Rea
       </div>
     </div>}
     {streams.map(stream => <StreamGroup key={stream.streamId} stream={stream}
-      sessions={grouped.get(stream.streamId) ?? []} bots={botMap} manage={manage} openSession={openSession} />)}
-    {unlinked.length > 0 && <StreamGroup stream={null} sessions={unlinked}
+      sessions={byStream.get(stream.streamId) ?? []} bots={botMap} manage={manage} openSession={openSession} />)}
+    {projectPm.length > 0 && <StreamGroup stream={null} variant="pm" title="项目级（PM）" sessions={projectPm}
+      bots={botMap} manage={manage} openSession={openSession} />}
+    {unassigned.length > 0 && <StreamGroup stream={null} variant="unassigned" sessions={unassigned}
       bots={botMap} manage={manage} openSession={openSession} />}
   </div>;
 }
 
-function StreamGroup({ stream, sessions, bots, manage, openSession }: Pick<LogProps, "manage" | "openSession"> & {
+function StreamGroup({ stream, sessions, bots, manage, openSession, variant = "stream", title: titleOverride }: Pick<LogProps, "manage" | "openSession"> & {
   readonly stream: StreamDto | null;
+  /** `pm` = derived 项目级（PM） group; `unassigned` = stream-less non-PM sessions. */
+  readonly variant?: "stream" | "pm" | "unassigned";
+  readonly title?: string;
   readonly sessions: readonly SessionDto[];
   readonly bots: ReadonlyMap<string, BotBriefDto>;
 }): ReactNode {
@@ -82,16 +85,18 @@ function StreamGroup({ stream, sessions, bots, manage, openSession }: Pick<LogPr
       .sort((a, b) => updated(b).localeCompare(updated(a)));
   }, [sessions, filter, query, expanded]);
   const progress = stream?.progress;
-  const title = stream?.name || "未分配工作线";
+  const title = titleOverride ?? (stream?.name || "未分配工作线");
+  const isPm = variant === "pm";
   // Project details cap the session list; the stream's aggregate covers every session.
   const sessionCount = Math.max(stream?.sessionCount ?? 0, sessions.length);
   const filtering = Boolean(query || filter);
-  return <section className="sf-stream" data-unlinked={!stream} data-open={expanded}>
+  return <section className="sf-stream" data-unlinked={!stream && !isPm} data-pm={isPm ? "true" : undefined} data-open={expanded}>
     <div className="sf-stream-head">
       <button type="button" title={title} aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
         <ChevronRightIcon size={15} rotated={expanded} />
-        <Glyph name={stream ? "branch" : "chat"} />
+        <Glyph name={isPm ? "users" : stream ? "branch" : "chat"} />
         <strong>{title}</strong>
+        {isPm && <Badge tone="accent">项目级</Badge>}
         {stream?.status === "archived" && <Badge tone="neutral">已归档</Badge>}
         <span className="sf-stream-count">{sessionCount} 个会话</span>
         {progress && <b className="sf-stream-pct" data-blocked={progress.blockedLeaves > 0}
@@ -113,6 +118,7 @@ function StreamGroup({ stream, sessions, bots, manage, openSession }: Pick<LogPr
     </div>
     {expanded && <div className="sf-stream-children">
       {stream && <div className="sf-stream-caption"><span className="sf-mono">{stream.key}</span> {stream.description}</div>}
+      {isPm && <div className="sf-stream-caption">项目经理（PM）绑定的项目级会话 · 不挂工作线 · 直接向所有者汇报</div>}
       {sessionCount > sessions.length && <div className="sf-stream-caption">
         本次仅加载了其中 {sessions.length} 个会话，工作线进度包含全部会话。
       </div>}

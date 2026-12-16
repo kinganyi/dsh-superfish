@@ -4,6 +4,7 @@
  */
 import { nextId, nowIso } from "../domain/ids.ts";
 import { detectScopeOverlaps } from "../domain/presence-scope.ts";
+import { isRoleRetirementCloseReason } from "../domain/role-retirement.ts";
 import {
   computeHonestProgress,
   computeWeightedStreamProgress,
@@ -34,6 +35,7 @@ import {
   defaultPresetForProjectRole,
   type RoomSteeringHopStats,
 } from "../domain/project-governance.ts";
+import { parseStoredDeliverableSpec, type KrLifecycle } from "../domain/kr-governance.ts";
 import type {
   CreateProjectInput,
   PostRoomMessageInput,
@@ -126,6 +128,7 @@ function mapSessionRow(r: Record<string, unknown>): SessionView {
     openedAt: String(r.opened_at),
     lastSeenAt: r.last_seen_at === null || r.last_seen_at === undefined ? null : String(r.last_seen_at),
     closedAt: r.closed_at === null || r.closed_at === undefined ? null : String(r.closed_at),
+    closeReason: r.close_reason === null || r.close_reason === undefined ? null : String(r.close_reason),
     hostArchived: Number(r.host_archived ?? 0) === 1,
     hostBlank: Number(r.host_blank ?? 0) === 1,
   };
@@ -143,6 +146,54 @@ interface ProjectBatchContext {
   readonly openHumanQuestionsByProject: Map<string, number>;
   readonly botNameById: Map<string, string>;
   readonly flagshipBotName: string | null;
+}
+
+/** Shared KR read projection (with v3.1 lifecycle + delivery/proposal fact counts). */
+export const KR_SELECT_SQL = `SELECT kr.*, s.name AS stream_name, b.name AS owner_bot_name,
+  (SELECT count(*) FROM sf_kr_proposals p WHERE p.kr_id = kr.kr_id AND p.status = 'proposed') AS open_proposal_count,
+  (SELECT count(*) FROM sf_kr_deliveries d WHERE d.kr_id = kr.kr_id AND d.lifecycle = 'submitted') AS pending_delivery_count,
+  (SELECT count(*) FROM sf_kr_deliveries d WHERE d.kr_id = kr.kr_id AND d.validation_status = 'valid' AND d.lifecycle IN ('submitted','accepted')) AS valid_delivery_count,
+  (SELECT max(d.created_at) FROM sf_kr_deliveries d WHERE d.kr_id = kr.kr_id) AS latest_delivery_at
+  FROM sf_project_key_results kr
+  LEFT JOIN sf_streams s ON s.stream_id = kr.stream_id
+  LEFT JOIN sf_bots b ON b.bot_id = kr.owner_bot_id`;
+
+export function mapKeyResultRow(r: Record<string, unknown>): ProjectKeyResultView {
+  const spec = parseStoredDeliverableSpec(r.deliverable_spec_json);
+  return {
+    krId: String(r.kr_id),
+    projectId: String(r.project_id),
+    streamId: strOrNull(r.stream_id),
+    streamName: strOrNull(r.stream_name),
+    title: String(r.title),
+    acceptance: String(r.acceptance ?? ""),
+    status: String(r.status) as ProjectKeyResultView["status"],
+    ownerBotId: strOrNull(r.owner_bot_id),
+    ownerBotName: strOrNull(r.owner_bot_name),
+    progressPct: Number(r.progress_pct ?? 0),
+    updatedBy: String(r.updated_by ?? "owner"),
+    createdAt: String(r.created_at),
+    updatedAt: String(r.updated_at),
+    lifecycle: (String(r.lifecycle ?? "legacy_unreviewed") as KrLifecycle),
+    version: Number(r.version ?? 1),
+    deliverable: String(r.deliverable ?? ""),
+    visibleOutcome: String(r.visible_outcome ?? ""),
+    deliverableSpec: spec,
+    requiredKinds: spec.requiredKinds,
+    minValidDeliveries: spec.minValidDeliveries,
+    approvedBy: strOrNull(r.approved_by),
+    approvedAt: strOrNull(r.approved_at),
+    achievedBy: strOrNull(r.achieved_by),
+    achievedAt: strOrNull(r.achieved_at),
+    dueAt: strOrNull(r.due_at),
+    sourceProposalId: strOrNull(r.source_proposal_id),
+    retiredBy: strOrNull(r.retired_by),
+    retiredAt: strOrNull(r.retired_at),
+    openProposalCount: Number(r.open_proposal_count ?? 0),
+    pendingDeliveryCount: Number(r.pending_delivery_count ?? 0),
+    validDeliveryCount: Number(r.valid_delivery_count ?? 0),
+    latestDeliveryAt: strOrNull(r.latest_delivery_at),
+  };
 }
 
 export class M1ProjectsStore {
@@ -249,8 +300,8 @@ export class M1ProjectsStore {
 
     const keyResultCountByProject = new Map<string, number>();
     const krSql = projectIdFilter
-      ? "SELECT project_id, count(*) AS n FROM sf_project_key_results WHERE project_id = ? GROUP BY project_id"
-      : "SELECT project_id, count(*) AS n FROM sf_project_key_results GROUP BY project_id";
+      ? "SELECT project_id, count(*) AS n FROM sf_project_key_results WHERE project_id = ? AND lifecycle NOT IN ('legacy_unreviewed','retired') GROUP BY project_id"
+      : "SELECT project_id, count(*) AS n FROM sf_project_key_results WHERE lifecycle NOT IN ('legacy_unreviewed','retired') GROUP BY project_id";
     for (const r of projectIdFilter ? this.db.prepare(krSql).all(projectIdFilter) : this.db.prepare(krSql).all()) {
       keyResultCountByProject.set(String(r.project_id), Number(r.n ?? 0));
     }
@@ -339,6 +390,7 @@ export class M1ProjectsStore {
       path: String(r.path),
       label: String(r.label ?? ""),
       addedBy: String(r.added_by ?? "owner"),
+      purpose: String(r.purpose ?? "workspace") === "artifacts" ? "artifacts" : "workspace",
       createdAt: String(r.created_at),
     }));
   }
@@ -371,29 +423,13 @@ export class M1ProjectsStore {
   listKeyResults(projectId: string): readonly ProjectKeyResultView[] {
     const rows = this.db
       .prepare(
-        `SELECT kr.*, s.name AS stream_name, b.name AS owner_bot_name
-         FROM sf_project_key_results kr
-         LEFT JOIN sf_streams s ON s.stream_id = kr.stream_id
-         LEFT JOIN sf_bots b ON b.bot_id = kr.owner_bot_id
+        `${KR_SELECT_SQL}
          WHERE kr.project_id = ?
-         ORDER BY CASE kr.status WHEN 'at_risk' THEN 0 WHEN 'in_progress' THEN 1 WHEN 'pending' THEN 2 ELSE 3 END, kr.created_at ASC`,
+         ORDER BY CASE kr.lifecycle WHEN 'pending_acceptance' THEN 0 WHEN 'rework' THEN 1 WHEN 'active' THEN 2
+                  WHEN 'achieved' THEN 3 WHEN 'legacy_unreviewed' THEN 4 ELSE 5 END, kr.created_at ASC`,
       )
       .all(projectId);
-    return rows.map((r) => ({
-      krId: String(r.kr_id),
-      projectId: String(r.project_id),
-      streamId: r.stream_id === null || r.stream_id === undefined ? null : String(r.stream_id),
-      streamName: r.stream_name === null || r.stream_name === undefined ? null : String(r.stream_name),
-      title: String(r.title),
-      acceptance: String(r.acceptance ?? ""),
-      status: String(r.status) as ProjectKeyResultView["status"],
-      ownerBotId: r.owner_bot_id === null || r.owner_bot_id === undefined ? null : String(r.owner_bot_id),
-      ownerBotName: r.owner_bot_name === null || r.owner_bot_name === undefined ? null : String(r.owner_bot_name),
-      progressPct: Number(r.progress_pct ?? 0),
-      updatedBy: String(r.updated_by ?? "owner"),
-      createdAt: String(r.created_at),
-      updatedAt: String(r.updated_at),
-    }));
+    return rows.map(mapKeyResultRow);
   }
 
   private mapQuestionTicketRow(r: Record<string, unknown>): QuestionTicketView {
@@ -623,7 +659,10 @@ export class M1ProjectsStore {
     const normRoot = input.rootPath ? normalizePathString(input.rootPath) : null;
     const defaultBotId = input.defaultBotId && input.defaultBotId.trim().length > 0 ? input.defaultBotId.trim() : null;
     if (defaultBotId) {
-      this.assertBotExists(defaultBotId);
+      // v3.1: creating a project with a default PM MUST go through unified provisioning
+      // (Bot + session title + role, native session commit/compensation). The storage layer
+      // refuses to mint an unsessioned active PM membership on its own.
+      throw new Error("PROVISION_REQUIRED: 新建项目并任命默认项目经理必须经统一 provisioning 绑定原生会话");
     }
 
     inImmediateTx(this.db, () => {
@@ -658,15 +697,6 @@ export class M1ProjectsStore {
              VALUES (?, ?, NULL, ?, '主工作目录', 'owner', ?)`,
           )
           .run(nextId("projectRoot"), projectId, normRoot, now);
-      }
-      if (defaultBotId) {
-        this.db
-          .prepare(
-            `INSERT INTO sf_project_memberships
-             (membership_id, project_id, stream_id, bot_id, role, session_uid, preset_id, title, status, assigned_by, created_at, updated_at)
-             VALUES (?, ?, NULL, ?, 'pm', NULL, ?, '项目经理', 'active', 'owner', ?, ?)`,
-          )
-          .run(nextId("projectMembership"), projectId, defaultBotId, defaultPresetForProjectRole("pm"), now, now);
       }
       this.ensureSteeringRoom(projectId, "system");
     });
@@ -794,6 +824,14 @@ export class M1ProjectsStore {
         )
         .run(projectId);
 
+      // v3.1 KR governance: deliveries (kr_id RESTRICT) and proposals must be removed before KRs.
+      // Deliveries also reference sf_project_roots(root_id) — delete deliveries first.
+      const deliveryRes = this.db
+        .prepare("DELETE FROM sf_kr_deliveries WHERE project_id = ?")
+        .run(projectId);
+      const proposalRes = this.db
+        .prepare("DELETE FROM sf_kr_proposals WHERE project_id = ?")
+        .run(projectId);
       const rootRes = this.db
         .prepare("DELETE FROM sf_project_roots WHERE project_id = ?")
         .run(projectId);
@@ -827,6 +865,8 @@ export class M1ProjectsStore {
         detachedDocs: Number(docRes.changes),
         removedRoots: Number(rootRes.changes),
         removedKeyResults: Number(krRes.changes),
+        removedKrDeliveries: Number(deliveryRes.changes),
+        removedKrProposals: Number(proposalRes.changes),
         archivedRooms: Number(roomRes.changes),
         detachedTickets: Number(ticketRes.changes),
       };
@@ -865,9 +905,11 @@ export class M1ProjectsStore {
     readonly label?: string;
     readonly streamId?: string | null;
     readonly addedBy: string;
+    readonly purpose?: "workspace" | "artifacts";
   }): ProjectRootView | null {
     const normPath = normalizePathString(params.path);
     if (!normPath) return null;
+    const purpose: "workspace" | "artifacts" = params.purpose === "artifacts" ? "artifacts" : "workspace";
     const now = nowIso();
     const rootId = nextId("projectRoot");
     const projectId = inImmediateTx(this.db, () => {
@@ -876,14 +918,15 @@ export class M1ProjectsStore {
       const pid = String(proj.project_id);
       this.db
         .prepare(
-          `INSERT INTO sf_project_roots (root_id, project_id, stream_id, path, label, added_by, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
+          `INSERT INTO sf_project_roots (root_id, project_id, stream_id, path, label, added_by, created_at, purpose)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(project_id, path) DO UPDATE SET
              stream_id = COALESCE(excluded.stream_id, sf_project_roots.stream_id),
-             label = COALESCE(NULLIF(excluded.label, ''), sf_project_roots.label)`,
+             label = COALESCE(NULLIF(excluded.label, ''), sf_project_roots.label),
+             purpose = CASE WHEN excluded.purpose = 'artifacts' THEN 'artifacts' ELSE sf_project_roots.purpose END`,
         )
-        .run(rootId, pid, params.streamId ?? null, normPath, (params.label ?? "").trim(), params.addedBy, now);
-      if (!proj.root_path) {
+        .run(rootId, pid, params.streamId ?? null, normPath, (params.label ?? "").trim(), params.addedBy, now, purpose);
+      if (!proj.root_path && purpose === "workspace") {
         this.db.prepare("UPDATE sf_projects SET root_path = ?, updated_at = ? WHERE project_id = ?").run(normPath, now, pid);
       }
       return pid;
@@ -921,6 +964,11 @@ export class M1ProjectsStore {
     const streamId = nextId("stream");
     const key = deriveProjectKey(params.name, streamId.slice(-4));
     const now = nowIso();
+    if (params.leaderBotId && params.leaderBotId.trim().length > 0) {
+      // v3.1: a stream leader is only ever created by the unified provisioning orchestrator
+      // (which spawns/binds the native session and compensates the stream on failure).
+      throw new Error("PROVISION_REQUIRED: 建线并任命负责人必须经统一 provisioning 绑定原生会话");
+    }
     inImmediateTx(this.db, () => {
       this.db
         .prepare(
@@ -928,27 +976,6 @@ export class M1ProjectsStore {
            VALUES (?, ?, ?, ?, ?, 'active', ?, ?)`,
         )
         .run(streamId, projectId, key, params.name.trim(), (params.description ?? "").trim(), params.leaderBotId ?? null, now);
-      if (params.leaderBotId && params.leaderBotId.trim().length > 0) {
-        const leaderId = params.leaderBotId.trim();
-        this.assertBotExists(leaderId);
-        this.db
-          .prepare(
-            `INSERT INTO sf_project_memberships
-             (membership_id, project_id, stream_id, bot_id, role, session_uid, preset_id, title, status, assigned_by, created_at, updated_at)
-             VALUES (?, ?, ?, ?, 'leader', NULL, ?, ?, 'active', ?, ?, ?)`,
-          )
-          .run(
-            nextId("projectMembership"),
-            projectId,
-            streamId,
-            leaderId,
-            defaultPresetForProjectRole("leader"),
-            `${params.name.trim()} 负责人`,
-            params.actorId,
-            now,
-            now,
-          );
-      }
       if (typeof params.weight === "number" && params.weight >= 0) {
         this.db
           .prepare(
@@ -1057,7 +1084,8 @@ export class M1ProjectsStore {
       if (patch.defaultBotId !== undefined) {
         const trimmed = patch.defaultBotId === null ? null : patch.defaultBotId.trim() || null;
         if (trimmed !== null) {
-          this.assertBotExists(trimmed);
+          // v3.1: switching PM must go through unified provisioning (three factors + session).
+          throw new Error("PROVISION_REQUIRED: 变更项目经理必须经统一 provisioning 绑定原生会话");
         }
         nextBot = trimmed;
       }
@@ -1069,7 +1097,7 @@ export class M1ProjectsStore {
         .prepare("UPDATE sf_projects SET default_bot_id = ?, leader_question_intercept = ?, updated_at = ? WHERE project_id = ?")
         .run(nextBot, nextIntercept, now, pid);
 
-      // Dual-write sync to `sf_project_memberships` when defaultBotId changes
+      // Dual-write sync to `sf_project_memberships` when defaultBotId is cleared
       if (patch.defaultBotId !== undefined) {
         if (nextBot === null) {
           this.db
@@ -1077,24 +1105,6 @@ export class M1ProjectsStore {
               "UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE project_id = ? AND role = 'pm' AND status = 'active'",
             )
             .run(now, pid);
-        } else {
-          const activePm = this.db
-            .prepare("SELECT membership_id, bot_id FROM sf_project_memberships WHERE project_id = ? AND role = 'pm' AND status = 'active' LIMIT 1")
-            .get(pid);
-          if (!activePm || String(activePm.bot_id) !== nextBot) {
-            this.db
-              .prepare(
-                "UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE project_id = ? AND role = 'pm' AND status = 'active'",
-              )
-              .run(now, pid);
-            this.db
-              .prepare(
-                `INSERT INTO sf_project_memberships
-                 (membership_id, project_id, stream_id, bot_id, role, session_uid, preset_id, title, status, assigned_by, created_at, updated_at)
-                 VALUES (?, ?, NULL, ?, 'pm', NULL, ?, '项目经理', 'active', 'owner', ?, ?)`,
-              )
-              .run(nextId("projectMembership"), pid, nextBot, defaultPresetForProjectRole("pm"), now, now);
-          }
         }
       }
       return pid;
@@ -1273,9 +1283,12 @@ export class M1ProjectsStore {
       awaitingHumanTickets: detail.questionTickets.filter((t) => t.status === "awaiting_human").length,
       routedLeaderTickets: detail.questionTickets.filter((t) => t.status === "routed_to_leader" || t.status === "escalated_to_pm").length,
       keyResultsSummary: {
-        total: detail.keyResults.length,
-        achieved: detail.keyResults.filter((k) => k.status === "achieved").length,
-        atRisk: detail.keyResults.filter((k) => k.status === "at_risk").length,
+        // v3.1: only Owner-approved, non-legacy, non-retired KRs count; "achieved" = Owner accepted.
+        total: detail.keyResults.filter((k) => k.lifecycle !== "legacy_unreviewed" && k.lifecycle !== "retired").length,
+        achieved: detail.keyResults.filter((k) => k.lifecycle === "achieved").length,
+        atRisk: detail.keyResults.filter((k) => k.lifecycle === "rework").length,
+        legacyUnreviewed: detail.keyResults.filter((k) => k.lifecycle === "legacy_unreviewed").length,
+        pendingAcceptance: detail.keyResults.filter((k) => k.lifecycle === "pending_acceptance").length,
       },
     };
   }
@@ -1409,8 +1422,23 @@ export class M1ProjectsStore {
       if (hasExplicitProject && projectId === null && !hasExplicitStream) {
         streamId = null;
       }
+      // v3.1 P1-1: a retired role session (closed + role-retirement reason, no active membership)
+      // is a local tombstone. cwd auto-adoption must not silently reattach it to its old project;
+      // an explicit projectId (or an active membership binding) is the only legal reattachment.
+      const retiredTombstone =
+        !!existing
+        && String(existing.status) === "closed"
+        && isRoleRetirementCloseReason(existing.close_reason)
+        && !this.hasActiveMembershipForSessionUid(String(existing.session_uid));
       // v2.8: 子代理会话永不按 cwd 自动吸进项目（显式 projectId 语义保留）。
-      if (!input.skipAutoMatch && !hasExplicitProject && !projectId && input.cwd && input.host !== "subagent") {
+      if (
+        !input.skipAutoMatch
+        && !hasExplicitProject
+        && !projectId
+        && !retiredTombstone
+        && input.cwd
+        && input.host !== "subagent"
+      ) {
         const matched = this.resolveProjectByCwd(input.cwd);
         if (matched) {
           projectId = matched.projectId;
@@ -1438,7 +1466,34 @@ export class M1ProjectsStore {
       }
 
       const status = input.status ?? (existing ? String(existing.status) : "active");
-      const closedAt = status === "closed" || status === "lost" ? now : existing?.closed_at ?? null;
+      const existingStatus = existing ? String(existing.status) : null;
+      const existingCloseReason =
+        existing && existing.close_reason !== null && existing.close_reason !== undefined
+          ? String(existing.close_reason)
+          : null;
+      const closedState = status === "closed" || status === "lost";
+      // v3.1 P1-1a: a non-retirement close (notably `session_disposed`, reported when DSH stops
+      // an unarchived/failed-archive session) must never erase the role-retirement reason on an
+      // unbound tombstone; otherwise the next sync no longer recognizes it as retired and can
+      // re-adopt it by cwd. A role-retirement reason may still replace another retirement reason.
+      let effectiveCloseReason: string | null;
+      if (!closedState) {
+        // Explicit revival / reactivation (or host sync of an actively re-bound session)
+        // removes the local tombstone markers. `closed_at`/`close_reason` belong to the old life.
+        effectiveCloseReason = null;
+      } else if (input.closeReason !== undefined && input.closeReason !== null) {
+        const nextReason = String(input.closeReason);
+        effectiveCloseReason =
+          retiredTombstone && !isRoleRetirementCloseReason(nextReason)
+            ? existingCloseReason
+            : nextReason;
+      } else {
+        effectiveCloseReason =
+          existing && (existingStatus === "closed" || existingStatus === "lost")
+            ? existingCloseReason
+            : null;
+      }
+      const closedAt = closedState ? now : null;
 
       if (existing) {
         const uid = String(existing.session_uid);
@@ -1453,7 +1508,7 @@ export class M1ProjectsStore {
                status = ?,
                last_seen_at = ?,
                closed_at = ?,
-               close_reason = COALESCE(?, close_reason)
+               close_reason = ?
              WHERE session_uid = ?`,
           )
           .run(
@@ -1465,7 +1520,7 @@ export class M1ProjectsStore {
             status,
             now,
             closedAt,
-            input.closeReason ?? null,
+            effectiveCloseReason,
             uid,
           );
         return uid;
@@ -1492,12 +1547,25 @@ export class M1ProjectsStore {
           now,
           now,
           closedAt,
-          input.closeReason ?? null,
+          effectiveCloseReason,
         );
       return newUid;
     });
 
     return this.getSessionByUid(sessionUid)!;
+  }
+
+  /** v3.1 P1-1: whether any active project membership currently binds this session. */
+  private hasActiveMembershipForSessionUid(sessionUid: string): boolean {
+    if (!sessionUid) return false;
+    try {
+      const row = this.db
+        .prepare("SELECT 1 AS hit FROM sf_project_memberships WHERE session_uid = ? AND status = 'active' LIMIT 1")
+        .get(sessionUid);
+      return !!row;
+    } catch {
+      return false;
+    }
   }
 
   getSessionByUid(sessionUid: string): SessionView | null {
@@ -1585,6 +1653,37 @@ export class M1ProjectsStore {
     return rows.map(mapSessionRow);
   }
 
+  /**
+   * v2.10 steering links: batch lookup by internal session uid(s) and/or DSH host session id(s).
+   * Deliberately does NOT apply the visible-root filter (archived / removed-from-project rows are
+   * needed to report `available:false` instead of silently losing the historical conversation).
+   */
+  listSessionsForLinks(query: { readonly sessionUids?: readonly string[]; readonly hostSessionIds?: readonly string[] }): readonly SessionView[] {
+    const uids = Array.from(new Set((query.sessionUids ?? []).filter((x): x is string => typeof x === "string" && x.length > 0)));
+    const hostIds = Array.from(new Set((query.hostSessionIds ?? []).filter((x): x is string => typeof x === "string" && x.length > 0)));
+    if (!uids.length && !hostIds.length) return [];
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (uids.length) {
+      clauses.push(`s.session_uid IN (${uids.map(() => "?").join(",")})`);
+      params.push(...uids);
+    }
+    if (hostIds.length) {
+      clauses.push(`(s.host = 'dsh' AND s.session_id IN (${hostIds.map(() => "?").join(",")}))`);
+      params.push(...hostIds);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT s.*, b.name AS bot_name, p.key AS project_key
+         FROM sf_sessions s
+         LEFT JOIN sf_bots b ON b.bot_id = s.bot_id
+         LEFT JOIN sf_projects p ON p.project_id = s.project_id
+         WHERE ${clauses.join(" OR ")}`,
+      )
+      .all(...params);
+    return rows.map(mapSessionRow);
+  }
+
   claimSessionToProject(sessionUid: string, projectId: string, streamId?: string | null): SessionView | null {
     const ok = inImmediateTx(this.db, () => {
       const sess = this.db.prepare("SELECT session_uid FROM sf_sessions WHERE session_uid = ?").get(sessionUid);
@@ -1594,6 +1693,18 @@ export class M1ProjectsStore {
         throw new Error("PROJECT_ARCHIVED: 不能将会话归属到已归档的项目，请先恢复项目状态或选择其他项目");
       }
       const normalizedStreamId = streamId && streamId.trim().length > 0 ? streamId.trim() : null;
+      if (normalizedStreamId) {
+        // v3.1 — a session bound to an active PM membership is project-level (`stream_id = NULL`)
+        // and may never be assigned to a workstream. Ordinary/unbound sessions keep the old behavior.
+        const pmBound = this.db
+          .prepare(
+            "SELECT membership_id FROM sf_project_memberships WHERE session_uid = ? AND role = 'pm' AND status = 'active' LIMIT 1",
+          )
+          .get(sessionUid);
+        if (pmBound) {
+          throw new Error("PM_SESSION_STREAM_FORBIDDEN: 项目经理（PM）绑定的会话属于项目级，不挂工作线，不能设置 streamId");
+        }
+      }
       if (normalizedStreamId) {
         const st = this.db
           .prepare("SELECT stream_id FROM sf_streams WHERE stream_id = ? AND project_id = ?")
@@ -1612,6 +1723,22 @@ export class M1ProjectsStore {
       return true;
     });
     return ok ? this.getSessionByUid(sessionUid) : null;
+  }
+
+  /** v3.1 compensation helper: hard-deletes a just-created stream when leader provisioning fails. */
+  deleteStream(projectKey: string, streamId: string): boolean {
+    return inImmediateTx(this.db, () => {
+      const proj = this.db.prepare("SELECT project_id FROM sf_projects WHERE key = ? OR project_id = ?").get(projectKey, projectKey);
+      if (!proj) return false;
+      const pid = String(proj.project_id);
+      const row = this.db.prepare("SELECT stream_id FROM sf_streams WHERE stream_id = ? AND project_id = ?").get(streamId, pid);
+      if (!row) return false;
+      this.db.prepare("UPDATE sf_sessions SET stream_id = NULL, last_seen_at = ? WHERE stream_id = ?").run(nowIso(), streamId);
+      this.db.prepare("UPDATE sf_project_roots SET stream_id = NULL WHERE stream_id = ?").run(streamId);
+      this.db.prepare("DELETE FROM sf_stream_progress_weights WHERE stream_id = ?").run(streamId);
+      this.db.prepare("DELETE FROM sf_streams WHERE stream_id = ? AND project_id = ?").run(streamId, pid);
+      return true;
+    });
   }
 
   unclaimSessionFromProject(sessionUid: string): SessionView | null {

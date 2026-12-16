@@ -71,6 +71,8 @@ import type { DbMigrationHealth, OverviewSummary } from "../domain/types.ts";
 import { CorpusV3Store } from "./corpus-v3-store.ts";
 import { DirLock } from "./dir-lock.ts";
 import { M1GovernanceStore } from "./m1-governance-store.ts";
+import { M1PatrolStore } from "./m1-patrol-store.ts";
+import { M1KrStore } from "./m1-kr-store.ts";
 import { M1ProjectsStore } from "./m1-projects-store.ts";
 import { M2BotsFunctionsStore } from "./m2-bots-functions-store.ts";
 import { M3MemoryVaultStore } from "./m3-memory-vault-store.ts";
@@ -175,6 +177,8 @@ export class SqliteStorage implements StoragePort {
   private readonly locationManager: StorageLocationManager;
   private readonly m1: M1ProjectsStore;
   private readonly m1Gov: M1GovernanceStore;
+  private readonly m1Kr: M1KrStore;
+  private readonly m1Patrol: M1PatrolStore;
   private readonly m2: M2BotsFunctionsStore;
   private readonly m3: M3MemoryVaultStore;
   private readonly m4: M4DecisionEvolutionStore;
@@ -242,6 +246,8 @@ export class SqliteStorage implements StoragePort {
 
     this.m1 = new M1ProjectsStore(this.controlDb, this.files);
     this.m1Gov = new M1GovernanceStore(this.controlDb, this.m1);
+    this.m1Kr = new M1KrStore(this.controlDb, this.m1);
+    this.m1Patrol = new M1PatrolStore(this.controlDb);
     this.m2 = new M2BotsFunctionsStore(this.controlDb, this.files);
     this.m3 = new M3MemoryVaultStore({
       controlDb: this.controlDb,
@@ -677,7 +683,17 @@ export class SqliteStorage implements StoragePort {
   getFlagshipBot() { return this.m1.getFlagshipBot(); }
   listBotsBrief() { return this.m1.listBotsBrief(); }
   listProjects(): readonly ProjectSummaryView[] { return this.m1.listProjects(); }
-  getProjectDetail(projectKey: string): ProjectDetailView | null { return this.m1.getProjectDetail(projectKey); }
+  getProjectDetail(projectKey: string): ProjectDetailView | null {
+    const detail = this.m1.getProjectDetail(projectKey);
+    if (!detail) return null;
+    const projectId = detail.project.projectId;
+    return {
+      ...detail,
+      artifactRoots: detail.roots.filter((r) => r.purpose === "artifacts"),
+      krProposals: this.m1Kr.listKrProposalsByProject(projectId),
+      krDeliveries: this.m1Kr.listKrDeliveriesByProject(projectId),
+    };
+  }
   createProject(input: CreateProjectInput): ProjectSummaryView { return this.m1.createProject(input); }
   updateProject(projectKey: string, patch: UpdateProjectInput): ProjectSummaryView | null { return this.m1.updateProject(projectKey, patch); }
   deleteProject(projectKey: string): DeleteProjectResult | null { return this.m1.deleteProject(projectKey); }
@@ -686,6 +702,7 @@ export class SqliteStorage implements StoragePort {
   addProjectRoot(params: Parameters<M1ProjectsStore["addProjectRoot"]>[0]) { return this.m1.addProjectRoot(params); }
   removeProjectRoot(projectKey: string, rootId: string) { return this.m1.removeProjectRoot(projectKey, rootId); }
   createStream(params: Parameters<M1ProjectsStore["createStream"]>[0]) { return this.m1.createStream(params); }
+  deleteStream(projectKey: string, streamId: string): boolean { return this.m1.deleteStream(projectKey, streamId); }
   updateStreamLeader(projectKey: string, streamId: string, leaderBotId: string | null, leaderSessionUid?: string | null) {
     return this.m1.updateStreamLeader(projectKey, streamId, leaderBotId, leaderSessionUid);
   }
@@ -716,6 +733,7 @@ export class SqliteStorage implements StoragePort {
   ): boolean { return this.m1.markSessionHostFlags(hostSessionId, flags); }
   listSessions(filter?: { readonly projectId?: string | null; readonly unassignedOnly?: boolean }): readonly SessionView[] { return this.m1.listSessions(filter); }
   listSessionsByBot(botId: string): readonly SessionView[] { return this.m1.listSessionsByBot(botId); }
+  listSessionsForLinks(query: { readonly sessionUids?: readonly string[]; readonly hostSessionIds?: readonly string[] }): readonly SessionView[] { return this.m1.listSessionsForLinks(query); }
   claimSessionToProject(sessionUid: string, projectId: string, streamId?: string | null): SessionView | null { return this.m1.claimSessionToProject(sessionUid, projectId, streamId); }
   unclaimSessionFromProject(sessionUid: string): SessionView | null { return this.m1.unclaimSessionFromProject(sessionUid); }
   switchSessionBot(sessionUid: string, botId: string): SessionView | null { return this.m1.switchSessionBot(sessionUid, botId); }
@@ -803,12 +821,79 @@ export class SqliteStorage implements StoragePort {
   ): { readonly proposal: GoalProposalView; readonly appliedDoc: DocRecordView | null } | null {
     return this.m1Gov.settleGoalProposal(proposalId, decision, actorId, note);
   }
+  // ── v3.1 KR governance delegates ──────────────────────────────────────────
+  getKeyResult(krId: string) { return this.m1Kr.getKeyResult(krId); }
+  listKrProposals(projectKeyOrId: string, status?: Parameters<M1KrStore["listKrProposals"]>[1]) {
+    return this.m1Kr.listKrProposals(projectKeyOrId, status);
+  }
+  getKrProposal(proposalId: string) { return this.m1Kr.getKrProposal(proposalId); }
+  createKrProposal(params: Parameters<M1KrStore["createKrProposal"]>[0]) { return this.m1Kr.createKrProposal(params); }
+  rejectKrProposal(proposalId: string, actorId: string, note: string) {
+    return this.m1Kr.rejectKrProposal(proposalId, actorId, note);
+  }
+  settleKrProposalApproval(
+    proposalId: string,
+    actorId: string,
+    edits: Parameters<M1KrStore["settleKrProposalApproval"]>[2],
+    note: string,
+  ) {
+    return this.m1Kr.settleKrProposalApproval(proposalId, actorId, edits, note);
+  }
+  adoptLegacyKr(params: Parameters<M1KrStore["adoptLegacyKr"]>[0]) { return this.m1Kr.adoptLegacyKr(params); }
+  createKr(params: Parameters<M1KrStore["createKr"]>[0]) { return this.m1Kr.createKr(params); }
+  updateKrDefinition(params: Parameters<M1KrStore["updateKrDefinition"]>[0]) { return this.m1Kr.updateKrDefinition(params); }
+  getKrDelivery(deliveryId: string) { return this.m1Kr.getKrDelivery(deliveryId); }
+  listKrDeliveries(krId: string) { return this.m1Kr.listKrDeliveries(krId); }
+  listKrDeliveriesByProject(projectId: string) { return this.m1Kr.listKrDeliveriesByProject(projectId); }
+  submitKrDeliveryRow(params: Parameters<M1KrStore["submitKrDeliveryRow"]>[0]) { return this.m1Kr.submitKrDeliveryRow(params); }
+  acceptKrDeliveryRow(params: Parameters<M1KrStore["acceptKrDeliveryRow"]>[0]) { return this.m1Kr.acceptKrDeliveryRow(params); }
+  rejectKrDeliveryRow(params: Parameters<M1KrStore["rejectKrDeliveryRow"]>[0]) { return this.m1Kr.rejectKrDeliveryRow(params); }
+  withdrawKrDeliveryRow(params: Parameters<M1KrStore["withdrawKrDeliveryRow"]>[0]) { return this.m1Kr.withdrawKrDeliveryRow(params); }
+  updateKrDeliveryCheck(
+    deliveryId: string,
+    patch: Parameters<M1KrStore["updateKrDeliveryCheck"]>[1],
+  ) { return this.m1Kr.updateKrDeliveryCheck(deliveryId, patch); }
+  retireKrRow(params: Parameters<M1KrStore["retireKrRow"]>[0]) { return this.m1Kr.retireKrRow(params); }
+  reopenKrRow(params: Parameters<M1KrStore["reopenKrRow"]>[0]) { return this.m1Kr.reopenKrRow(params); }
+  listKrNudgeCandidates(
+    projectKeyOrId: string | null,
+    options?: Parameters<M1KrStore["listNudgeCandidates"]>[1],
+  ) { return this.m1Kr.listNudgeCandidates(projectKeyOrId, options); }
+
+  // ── v3.1 Patrol follow-ups ────────────────────────────────────────────────
+  getPatrolFollowup(followupId: string) { return this.m1Patrol.getPatrolFollowup(followupId); }
+  getActivePatrolFollowup(projectId: string, conditionKey: string) {
+    return this.m1Patrol.getActivePatrolFollowup(projectId, conditionKey);
+  }
+  listPatrolFollowups(projectId: string, options?: { readonly status?: "active" | "all" }) {
+    return this.m1Patrol.listPatrolFollowups(projectId, options);
+  }
+  listPatrolFollowupUrges(followupId: string) { return this.m1Patrol.listPatrolFollowupUrges(followupId); }
+  insertPatrolFollowup(params: Parameters<M1PatrolStore["insertPatrolFollowup"]>[0]) {
+    return this.m1Patrol.insertPatrolFollowup(params);
+  }
+  insertPatrolFollowupUrge(params: Parameters<M1PatrolStore["insertPatrolFollowupUrge"]>[0]) {
+    this.m1Patrol.insertPatrolFollowupUrge(params);
+  }
+  updatePatrolFollowupAfterMessage(params: Parameters<M1PatrolStore["updatePatrolFollowupAfterMessage"]>[0]) {
+    this.m1Patrol.updatePatrolFollowupAfterMessage(params);
+  }
+  updatePatrolFollowupDeliveryState(params: Parameters<M1PatrolStore["updatePatrolFollowupDeliveryState"]>[0]) {
+    this.m1Patrol.updatePatrolFollowupDeliveryState(params);
+  }
+  updatePatrolFollowupResponse(params: Parameters<M1PatrolStore["updatePatrolFollowupResponse"]>[0]) {
+    this.m1Patrol.updatePatrolFollowupResponse(params);
+  }
+  closePatrolFollowupRow(params: Parameters<M1PatrolStore["closePatrolFollowupRow"]>[0]) {
+    return this.m1Patrol.closePatrolFollowupRow(params);
+  }
 
   // ── M2 delegates ──────────────────────────────────────────────────────────
   listBots() { return this.m2.listBots(); }
   getBotDetail(botId: string) { return this.m2.getBotDetail(botId); }
   createBot(input: Parameters<M2BotsFunctionsStore["createBot"]>[0], actorId: string) { return this.m2.createBot(input, actorId); }
   updateBotVersion(botId: string, input: Parameters<M2BotsFunctionsStore["updateBotVersion"]>[1], actorId: string) { return this.m2.updateBotVersion(botId, input, actorId); }
+  renameBot(botId: string, name: string) { return this.m2.renameBot(botId, name); }
   freezeBotAvoid(botId: string, actorId: string) { return this.m2.freezeBotAvoid(botId, actorId); }
   setFlagshipBot(botId: string) { return this.m2.setFlagshipBot(botId); }
   acquireBotWriter(botId: string, sessionUid: string, ttlMs?: number) { return this.m2.acquireBotWriter(botId, sessionUid, ttlMs); }
@@ -885,6 +970,12 @@ export class SqliteStorage implements StoragePort {
   ingestVaultBatch(params: Parameters<M3MemoryVaultStore["ingestVaultBatch"]>[0]) { return this.m3.ingestVaultBatch(params); }
   listVaultImportBatches() { return this.m3.listVaultImportBatches(); }
   rollbackVaultImportBatch(batchId: string, reason: string) { return this.m3.rollbackVaultImportBatch(batchId, reason); }
+  createVaultDoc(params: Parameters<M3MemoryVaultStore["createVaultDoc"]>[0]) { return this.m3.createVaultDoc(params); }
+  updateVaultDocContent(params: Parameters<M3MemoryVaultStore["updateVaultDocContent"]>[0]) { return this.m3.updateVaultDocContent(params); }
+  trashVaultDoc(params: Parameters<M3MemoryVaultStore["trashVaultDoc"]>[0]) { return this.m3.trashVaultDoc(params); }
+  listVaultTrash() { return this.m3.listVaultTrash(); }
+  restoreVaultTrash(trashId: string, actorId: string) { return this.m3.restoreVaultTrash(trashId, actorId); }
+  purgeVaultTrash(params: Parameters<M3MemoryVaultStore["purgeVaultTrash"]>[0]) { return this.m3.purgeVaultTrash(params); }
   listVaultTags(limit?: number) { return this.m3.listVaultTags(limit); }
   backfillVaultTags() { return this.m3.backfillVaultTags(); }
   linkMemories(input: Parameters<M3MemoryVaultStore["linkMemories"]>[0]) { return this.m3.linkMemories(input); }
@@ -901,6 +992,7 @@ export class SqliteStorage implements StoragePort {
   runPreflightForProposal(proposalId: string) { return this.m4.runPreflightForProposal(proposalId); }
   getProposal(proposalId: string) { return this.m4.getProposal(proposalId); }
   getEvolutionInbox() { return this.m4.getEvolutionInbox(); }
+  listDistilledSignals(params?: { readonly limit?: number; readonly offset?: number }) { return this.m4.listDistilledSignals(params); }
   setAdmissionAiDelegation(proposalId: string, delegation: Parameters<M4DecisionEvolutionStore["setAdmissionAiDelegation"]>[1]) { return this.m4.setAdmissionAiDelegation(proposalId, delegation); }
   reconcilePendingAiDelegations() { return this.m4.reconcilePendingAiDelegations(); }
   getAiTask(taskId: string) { return this.m4.getAiTask(taskId); }

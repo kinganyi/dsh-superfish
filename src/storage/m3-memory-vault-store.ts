@@ -2,7 +2,16 @@
  * M3 Storage Delegate — Memory CRUD, Federated Bigram Search, 2-Hop Provenance,
  * Personal Knowledge Base (Vault) AI Batch Ingestion & Rollback, InjectAssembler, & PushEngine.
  */
-import { join } from "node:path";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+} from "node:fs";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import type { StoragePort } from "../domain/storage-port.ts";
 import {
   isValidMemoryLinkRel,
@@ -59,10 +68,28 @@ import {
   type MemoryEntryView,
   type PushCandidate,
   type VaultBrokenLinkView,
+  type VaultDocCreateResult,
   type VaultDocDetailView,
+  type VaultDocEditResult,
   type VaultDocSummaryView,
+  type VaultEditMode,
+  type VaultFailure,
   type VaultImportBatchView,
+  type VaultTrashEntryView,
+  type VaultTrashPurgeResult,
+  type VaultTrashRestoreResult,
+  type VaultTrashResult,
 } from "../domain/vault-push.ts";
+import {
+  decodeVaultBytes,
+  encodeVaultText,
+  isValidUtf8String,
+  splitFrontmatterRaw,
+  toLfText,
+  validateVaultRelPath,
+  vaultRelPathKey,
+  type VaultDecodedText,
+} from "../domain/vault-edit.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
 import {
   escapeLikePattern,
@@ -71,7 +98,12 @@ import {
   parseJsonSafe,
   strOrNull,
 } from "./store-helpers.ts";
-import { PathSecurityError, VersionedFileStore } from "./versioned-file-store.ts";
+import {
+  atomicWriteFile,
+  OptimisticLockError,
+  PathSecurityError,
+  VersionedFileStore,
+} from "./versioned-file-store.ts";
 
 function toVaultRelativePath(storageRel: string): string {
   const norm = storageRel.replace(/\\/g, "/").replace(/^\/+/, "");
@@ -1884,15 +1916,186 @@ export class M3MemoryVaultStore {
     });
   }
 
-  getVaultDocDetail(docId: string): VaultDocDetailView | null {
-    const r = this.memoryDb
+  /** Rebuilds all current-version wikilinks of one vault root against the live stem map. */
+  private rebuildVaultLinksInTx(rootFingerprint: string): void {
+    this.memoryDb
+      .prepare("DELETE FROM vault_link WHERE doc_id IN (SELECT doc_id FROM vault_doc WHERE root_fingerprint = ?)")
+      .run(rootFingerprint);
+    const docs = this.memoryDb
       .prepare(
-        `SELECT doc_id, root_fingerprint, rel_path, title, current_version,
-                presence, ai_visible, updated_at
-         FROM vault_doc WHERE doc_id = ?`,
+        `SELECT d.doc_id, d.rel_path, d.current_version, v.version_id, v.body
+         FROM vault_doc d
+         JOIN vault_version v ON v.doc_id = d.doc_id AND v.version = d.current_version
+         WHERE d.root_fingerprint = ? AND d.presence <> 'missing'
+         ORDER BY d.rel_path ASC`,
       )
-      .get(docId);
+      .all(rootFingerprint);
+    const stemToDocIds = new Map<string, string[]>();
+    for (const d of docs) {
+      const rel = String(d.rel_path);
+      const stem = rel.split("/").pop()!.replace(/\.md$/i, "").toLowerCase();
+      const arr = stemToDocIds.get(stem) ?? [];
+      const id = String(d.doc_id);
+      if (!arr.includes(id)) arr.push(id);
+      stemToDocIds.set(stem, arr);
+    }
+    const ins = this.memoryDb.prepare(
+      `INSERT OR IGNORE INTO vault_link
+       (link_id, version_id, doc_id, line_no, target_raw, target_norm, resolution, resolved_doc_id, candidates_json)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const d of docs) {
+      const relPath = String(d.rel_path);
+      const parsed = parseVaultMarkdown(relPath, String(d.body ?? ""));
+      for (const wl of parsed.wikilinks) {
+        const hits = stemToDocIds.get(wl.targetNorm) ?? [];
+        if (hits.length === 1) {
+          ins.run(nextId("link"), String(d.version_id), String(d.doc_id), wl.lineNo, wl.targetRaw, wl.targetNorm, "resolved", hits[0]!, "[]");
+        } else if (hits.length >= 2) {
+          ins.run(nextId("link"), String(d.version_id), String(d.doc_id), wl.lineNo, wl.targetRaw, wl.targetNorm, "ambiguous", null, JSON.stringify(hits));
+        } else {
+          ins.run(nextId("link"), String(d.version_id), String(d.doc_id), wl.lineNo, wl.targetRaw, wl.targetNorm, "missing", null, "[]");
+        }
+      }
+    }
+  }
+
+  private writeVaultFtsInTx(docId: string, version: number, title: string, content: string): void {
+    this.memoryDb.prepare("DELETE FROM vault_fts WHERE doc_id = ?").run(docId);
+    this.memoryDb
+      .prepare("INSERT INTO vault_fts (doc_id, version, tokens_title, tokens_body) VALUES (?, ?, ?, ?)")
+      .run(docId, version, ftsTerms(tokenize(title)).join(" "), ftsTerms(tokenize(content)).join(" "));
+  }
+
+  /** Tags from current Markdown plus stored frontmatter_json (covers ETL docs whose body omits YAML). */
+  private extractVaultTagsForVersion(
+    relPath: string,
+    content: string,
+    frontmatterJson?: string | null,
+  ): ExtractedVaultTag[] {
+    const parsed = parseVaultMarkdown(relPath, content);
+    const merged: ExtractedVaultTag[] = [...parsed.extractedTags];
+    const seen = new Set<string>(merged.map((t) => t.tag.toLowerCase()));
+    const storedFm = frontmatterJson
+      ? parseJsonSafe<Record<string, unknown>>(frontmatterJson, {})
+      : parsed.frontmatter;
+    for (const fmTag of extractFrontmatterTags(storedFm)) {
+      const clean = fmTag.trim().replace(/^#+/, "").replace(/\/+$/, "").trim();
+      if (!clean || clean.length > 64) continue;
+      const key = clean.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push({ tag: clean, source: "frontmatter" });
+    }
+    return merged;
+  }
+
+  private invalidateVaultDocMeta(docId: string): void {
+    try {
+      this.controlDb.prepare("DELETE FROM sf_vault_doc_meta WHERE doc_id = ?").run(docId);
+    } catch {
+      // Ignore on legacy control schemas without `sf_vault_doc_meta`
+    }
+  }
+
+  /**
+   * Records an external (out-of-app) disk modification as a new `vault_version` authored by
+   * `external`. The disk bytes are the source of truth and are never overwritten here.
+   */
+  private syncVaultDocFromDiskBuffer(
+    docId: string,
+    buf: Buffer,
+    decoded: VaultDecodedText,
+    rawSha256: string,
+  ): boolean {
+    const now = nowIso();
+    let changed = false;
+    inImmediateTx(this.memoryDb, () => {
+      const fresh = this.memoryDb
+        .prepare(
+          `SELECT doc_id, root_fingerprint, rel_path, current_version, presence, observed_sha256
+           FROM vault_doc WHERE doc_id = ?`,
+        )
+        .get(docId);
+      if (!fresh) return;
+      if (rawSha256 === (fresh.observed_sha256 ?? null) && String(fresh.presence) === "present") return;
+      const relPath = String(fresh.rel_path);
+      const rootFp = String(fresh.root_fingerprint);
+      const parsed = parseVaultMarkdown(relPath, decoded.text);
+      const nextVersion = Number(fresh.current_version ?? 0) + 1;
+      const versionId = nextId("vaultVersion");
+      this.memoryDb
+        .prepare(
+          `UPDATE vault_doc
+           SET title = ?, current_version = ?, presence = 'present', missing_since = NULL,
+               observed_sha256 = ?, observed_size = ?, updated_at = ?, last_checked_at = ?
+           WHERE doc_id = ?`,
+        )
+        .run(parsed.title, nextVersion, rawSha256, buf.length, now, now, docId);
+      this.memoryDb
+        .prepare(
+          `INSERT INTO vault_version
+           (version_id, doc_id, version, body, source_sha256, body_sha256, size_bytes, frontmatter_json, captured_at, captured_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'external')`,
+        )
+        .run(
+          versionId,
+          docId,
+          nextVersion,
+          decoded.text,
+          rawSha256,
+          bodyHash(decoded.text),
+          buf.length,
+          JSON.stringify(parsed.frontmatter),
+          now,
+        );
+      this.writeVaultFtsInTx(docId, nextVersion, parsed.title, decoded.text);
+      this.replaceVaultDocTagsInTx(docId, this.extractVaultTagsForVersion(relPath, decoded.text, JSON.stringify(parsed.frontmatter)), now);
+      this.invalidateVaultDocMeta(docId);
+      this.rebuildVaultLinksInTx(rootFp);
+      changed = true;
+    });
+    return changed;
+  }
+
+  getVaultDocDetail(docId: string): VaultDocDetailView | null {
+    const docSelect = `SELECT doc_id, root_fingerprint, rel_path, title, current_version,
+                presence, ai_visible, updated_at, observed_sha256
+         FROM vault_doc WHERE doc_id = ?`;
+    let r = this.memoryDb.prepare(docSelect).get(docId);
     if (!r) return null;
+
+    // v3.1: the real Markdown file is the source of truth. On read, an out-of-band disk change is
+    // recorded as a new `external` version (never overwritten); undecodable/missing disks are only
+    // reported via `diskChanged`.
+    let diskBuf: Buffer | null = null;
+    try {
+      diskBuf = this.vaultFiles.readBuffer(String(r.rel_path));
+    } catch {
+      diskBuf = null;
+    }
+    let decoded: ReturnType<typeof decodeVaultBytes> | null = null;
+    let diskHash: string | null = null;
+    if (diskBuf !== null) {
+      diskHash = sha256Hex(diskBuf);
+      decoded = decodeVaultBytes(diskBuf);
+      if (decoded.ok) {
+        const same = diskHash === (r.observed_sha256 ?? null) && String(r.presence) === "present";
+        if (!same) {
+          try {
+            this.syncVaultDocFromDiskBuffer(docId, diskBuf, decoded, diskHash);
+            r = this.memoryDb.prepare(docSelect).get(docId) ?? r;
+          } catch {
+            // keep serving the DB snapshot; diskChanged stays true
+          }
+        }
+      }
+    }
+    const observedSha256 = r.observed_sha256 === null || r.observed_sha256 === undefined
+      ? null
+      : String(r.observed_sha256);
+    const contentSha256 = diskHash ?? observedSha256 ?? "";
+    const diskChanged = diskBuf === null || diskHash !== observedSha256;
     const ver = this.memoryDb
       .prepare("SELECT version_id, body, frontmatter_json FROM vault_version WHERE doc_id = ? AND version = ?")
       .get(docId, Number(r.current_version));
@@ -1915,7 +2118,8 @@ export class M3MemoryVaultStore {
         `SELECT l.doc_id AS from_doc_id, d.title AS from_title, d.rel_path AS from_rel_path, l.line_no
          FROM vault_link l
          JOIN vault_doc d ON d.doc_id = l.doc_id
-         WHERE l.resolved_doc_id = ?
+         JOIN vault_version v ON v.version_id = l.version_id AND v.version = d.current_version
+         WHERE l.resolved_doc_id = ? AND d.presence <> 'missing' AND d.current_version = v.version
          ORDER BY d.title ASC LIMIT 40`,
       )
       .all(docId)
@@ -1955,6 +2159,12 @@ export class M3MemoryVaultStore {
       updatedAt: String(r.updated_at),
       body: ver ? String(ver.body) : "",
       frontmatter: ver ? parseJsonSafe<Record<string, unknown>>(ver.frontmatter_json, {}) : {},
+      contentSha256,
+      observedSha256,
+      diskChanged,
+      ...(decoded && decoded.ok
+        ? { sourceContent: decoded.text, hasBom: decoded.hasBom, eol: decoded.eol }
+        : {}),
       outgoingLinks,
       backlinks,
     };
@@ -2011,6 +2221,785 @@ export class M3MemoryVaultStore {
     return inserted;
   }
 
+  // ── v3.1 Vault document create / edit / trash / restore / purge ──────────
+
+  private vaultFailure(
+    code: string,
+    message: string,
+    detail?: Readonly<Record<string, unknown>>,
+  ): VaultFailure {
+    return detail ? { ok: false, code, message, detail } : { ok: false, code, message };
+  }
+
+  /** Same-volume rename; on EXDEV copies atomically (tmp + fsync + rename), verifies and unlinks. */
+  private moveVaultFile(fromAbs: string, toAbs: string): void {
+    mkdirSync(dirname(toAbs), { recursive: true });
+    try {
+      renameSync(fromAbs, toAbs);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "EXDEV") throw err;
+      const buf = readFileSync(fromAbs);
+      atomicWriteFile(toAbs, buf);
+      if (sha256Hex(readFileSync(toAbs)) !== sha256Hex(buf)) {
+        throw new Error("CROSS_VOLUME_COPY_VERIFY_FAILED");
+      }
+      unlinkSync(fromAbs);
+    }
+  }
+
+  private readVaultDocRowForEdit(docId: string): Record<string, unknown> | undefined {
+    return this.memoryDb
+      .prepare(
+        `SELECT doc_id, root_fingerprint, rel_path, title, current_version, presence, ai_visible,
+                observed_sha256, observed_size, health_reason, last_scan_id, last_checked_at,
+                created_at, updated_at, missing_since
+         FROM vault_doc WHERE doc_id = ?`,
+      )
+      .get(docId);
+  }
+
+  /**
+   * Owner creates a brand-new real Markdown file (`UTF-8`, no BOM, LF) plus `vault_doc`,
+   * `vault_version` #1, FTS, tags and rebuilt current-version links. Refuses duplicates
+   * (case-insensitive) and unsafe relative paths.
+   */
+  createVaultDoc(params: {
+    readonly relPath: string;
+    readonly content: string;
+    readonly aiVisible?: boolean;
+    readonly actorId: string;
+  }): VaultDocCreateResult {
+    const pathCheck = validateVaultRelPath(params.relPath);
+    if (!pathCheck.ok) return this.vaultFailure(pathCheck.code, pathCheck.message);
+    const relPath = pathCheck.relPath;
+    if (!isValidUtf8String(params.content)) {
+      return this.vaultFailure("INVALID_UTF8", "文档内容必须是有效的 UTF-8 文本");
+    }
+    let absPath: string;
+    try {
+      absPath = this.vaultFiles.resolvePath(relPath);
+    } catch (err) {
+      if (err instanceof PathSecurityError) return this.vaultFailure(err.code || "INVALID_VAULT_PATH", err.message);
+      return this.vaultFailure("INVALID_VAULT_PATH", err instanceof Error ? err.message : String(err));
+    }
+    if (existsSync(absPath)) {
+      return this.vaultFailure("VAULT_DOC_EXISTS", `同名文件已存在：${relPath}`, { relPath });
+    }
+    const rootFp = this.ensureDefaultVaultRoot();
+    const dup = this.memoryDb
+      .prepare("SELECT doc_id FROM vault_doc WHERE root_fingerprint = ? AND lower(rel_path) = lower(?) LIMIT 1")
+      .get(rootFp, relPath);
+    if (dup) {
+      return this.vaultFailure("VAULT_DOC_EXISTS", `同名文档已存在（大小写不敏感）：${relPath}`, {
+        existingDocId: String(dup.doc_id),
+        relPath,
+      });
+    }
+    const lfText = toLfText(params.content);
+    const rawBuf = Buffer.from(lfText, "utf8");
+    let writeRes;
+    try {
+      writeRes = this.vaultFiles.write(relPath, rawBuf, { expectedRawSha256: null });
+    } catch (err) {
+      if (err instanceof OptimisticLockError) {
+        return this.vaultFailure("VAULT_DOC_EXISTS", `同名文件已存在：${relPath}`, { relPath });
+      }
+      if (err instanceof PathSecurityError) return this.vaultFailure(err.code || "INVALID_VAULT_PATH", err.message);
+      return this.vaultFailure("VAULT_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+    const parsed = parseVaultMarkdown(relPath, lfText);
+    const now = nowIso();
+    const docId = nextId("vaultDoc");
+    const versionId = nextId("vaultVersion");
+    const actorId = params.actorId.trim() || "owner";
+    try {
+      inImmediateTx(this.memoryDb, () => {
+        const dupInTx = this.memoryDb
+          .prepare("SELECT doc_id FROM vault_doc WHERE root_fingerprint = ? AND lower(rel_path) = lower(?) LIMIT 1")
+          .get(rootFp, relPath);
+        if (dupInTx) throw new Error("VAULT_DOC_EXISTS");
+        this.memoryDb
+          .prepare(
+            `INSERT INTO vault_doc
+             (doc_id, root_fingerprint, rel_path, title, current_version, presence, ai_visible,
+              observed_sha256, observed_size, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 1, 'present', ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            docId,
+            rootFp,
+            relPath,
+            parsed.title,
+            params.aiVisible === false ? 0 : 1,
+            writeRes.rawSha256,
+            writeRes.sizeBytes,
+            now,
+            now,
+          );
+        this.memoryDb
+          .prepare(
+            `INSERT INTO vault_version
+             (version_id, doc_id, version, body, source_sha256, body_sha256, size_bytes, frontmatter_json, captured_at, captured_by)
+             VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            versionId,
+            docId,
+            lfText,
+            writeRes.rawSha256,
+            bodyHash(lfText),
+            writeRes.sizeBytes,
+            JSON.stringify(parsed.frontmatter),
+            now,
+            actorId,
+          );
+        this.writeVaultFtsInTx(docId, 1, parsed.title, lfText);
+        this.replaceVaultDocTagsInTx(docId, parsed.extractedTags, now);
+        // An explicit owner creation supersedes any old purge tombstone for the same path.
+        this.memoryDb
+          .prepare("DELETE FROM vault_tombstones WHERE root_fingerprint = ? AND lower(rel_path) = lower(?)")
+          .run(rootFp, relPath);
+        this.rebuildVaultLinksInTx(rootFp);
+        this.memoryDb
+          .prepare("UPDATE vault_root SET status = 'active', last_seen_at = ?, updated_at = ? WHERE root_fingerprint = ?")
+          .run(now, now, rootFp);
+      });
+    } catch (err) {
+      // Compensate only when the disk still holds the bytes we wrote.
+      try {
+        const cur = this.vaultFiles.readBuffer(relPath);
+        if (cur !== null && sha256Hex(cur) === writeRes.rawSha256) {
+          this.vaultFiles.remove(relPath);
+        }
+      } catch {
+        // best-effort compensation
+      }
+      if (err instanceof Error && err.message === "VAULT_DOC_EXISTS") {
+        return this.vaultFailure("VAULT_DOC_EXISTS", `同名文档已存在（大小写不敏感）：${relPath}`, { relPath });
+      }
+      return this.vaultFailure("VAULT_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+    const doc = this.getVaultDocDetail(docId);
+    if (!doc) return this.vaultFailure("VAULT_CREATE_FAILED", "文档已创建但无法读取详情");
+    return { ok: true, doc };
+  }
+
+  /**
+   * Edits a real Markdown file with raw-byte optimistic locking (`baseSha256`).
+   *  - `mode:"source"`: whole Markdown document (frontmatter included when present)
+   *  - `mode:"body"`: only the Markdown body; the original frontmatter prefix is preserved verbatim
+   * Original BOM + EOL style are re-applied; the incoming textarea text is treated as LF.
+   */
+  updateVaultDocContent(params: {
+    readonly docId: string;
+    readonly baseSha256: string;
+    readonly content: string;
+    readonly mode: VaultEditMode;
+    readonly actorId: string;
+  }): VaultDocEditResult {
+    const base = typeof params.baseSha256 === "string" ? params.baseSha256.trim().toLowerCase() : "";
+    if (!/^[0-9a-f]{64}$/.test(base)) {
+      return this.vaultFailure("INVALID_BASE_SHA256", "缺少或非法的 baseSha256（需为 64 位 SHA-256）");
+    }
+    if (params.mode !== "source" && params.mode !== "body") {
+      return this.vaultFailure("INVALID_EDIT_MODE", 'mode 必须是 "source" 或 "body"');
+    }
+    if (!isValidUtf8String(params.content)) {
+      return this.vaultFailure("INVALID_UTF8", "文档内容必须是有效的 UTF-8 文本");
+    }
+    const row = this.readVaultDocRowForEdit(params.docId);
+    if (!row) return this.vaultFailure("VAULT_DOC_NOT_FOUND", `未找到知识库文档：${params.docId}`);
+    if (String(row.presence) !== "present") {
+      return this.vaultFailure("VAULT_DOC_NOT_PRESENT", "该文档当前不在磁盘上，无法编辑", {
+        actualSha256: null,
+        currentVersion: Number(row.current_version ?? 0),
+      });
+    }
+    const relPath = String(row.rel_path);
+    let buf: Buffer | null;
+    try {
+      buf = this.vaultFiles.readBuffer(relPath);
+    } catch (err) {
+      return this.vaultFailure("INVALID_VAULT_PATH", err instanceof Error ? err.message : String(err));
+    }
+    const observed = row.observed_sha256 === null || row.observed_sha256 === undefined
+      ? null
+      : String(row.observed_sha256);
+    const currentVersion = Number(row.current_version ?? 0);
+    if (buf === null) {
+      return this.vaultFailure("VAULT_CONFLICT", "文件已被外部修改，请重新加载或保留当前文本", {
+        actualSha256: null,
+        observedSha256: observed,
+        currentVersion,
+        baseSha256: base,
+      });
+    }
+    const diskSha = sha256Hex(buf);
+    if (diskSha !== base || (observed !== null && observed !== diskSha)) {
+      return this.vaultFailure("VAULT_CONFLICT", "文件已被外部修改，请重新加载或保留当前文本", {
+        actualSha256: diskSha,
+        observedSha256: observed,
+        currentVersion,
+        baseSha256: base,
+      });
+    }
+    const decoded = decodeVaultBytes(buf);
+    if (!decoded.ok) {
+      return this.vaultFailure(decoded.code, decoded.message, { actualSha256: diskSha, currentVersion });
+    }
+    const inputLf = toLfText(params.content);
+    let newText: string;
+    if (params.mode === "source") {
+      newText = decoded.eol === "crlf" ? inputLf.replace(/\n/g, "\r\n") : inputLf;
+    } else {
+      const split = splitFrontmatterRaw(decoded.text);
+      const newBody = decoded.eol === "crlf" ? inputLf.replace(/\n/g, "\r\n") : inputLf;
+      newText = split.prefix + newBody;
+    }
+    const newBuf = encodeVaultText(newText, decoded.hasBom, decoded.eol);
+    const newSha = sha256Hex(newBuf);
+    if (newSha === diskSha) {
+      const doc = this.getVaultDocDetail(params.docId);
+      if (!doc) return this.vaultFailure("VAULT_DOC_NOT_FOUND", `未找到知识库文档：${params.docId}`);
+      return { ok: true, doc, unchanged: true, previousSha256: diskSha, version: currentVersion, mode: params.mode };
+    }
+    let writeRes;
+    try {
+      writeRes = this.vaultFiles.write(relPath, newBuf, { expectedRawSha256: diskSha });
+    } catch (err) {
+      if (err instanceof OptimisticLockError) {
+        return this.vaultFailure("VAULT_CONFLICT", "文件已被外部修改，请重新加载或保留当前文本", {
+          actualSha256: err.actualRawSha256,
+          observedSha256: observed,
+          currentVersion,
+        });
+      }
+      if (err instanceof PathSecurityError) return this.vaultFailure(err.code || "INVALID_VAULT_PATH", err.message);
+      return this.vaultFailure("VAULT_EDIT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+    const parsed = parseVaultMarkdown(relPath, newText);
+    const now = nowIso();
+    const nextVersion = currentVersion + 1;
+    const versionId = nextId("vaultVersion");
+    const actorId = params.actorId.trim() || "owner";
+    try {
+      inImmediateTx(this.memoryDb, () => {
+        this.memoryDb
+          .prepare(
+            `UPDATE vault_doc
+             SET title = ?, current_version = ?, presence = 'present', missing_since = NULL,
+                 observed_sha256 = ?, observed_size = ?, updated_at = ?, last_checked_at = ?
+             WHERE doc_id = ?`,
+          )
+          .run(parsed.title, nextVersion, writeRes.rawSha256, writeRes.sizeBytes, now, now, params.docId);
+        this.memoryDb
+          .prepare(
+            `INSERT INTO vault_version
+             (version_id, doc_id, version, body, source_sha256, body_sha256, size_bytes, frontmatter_json, captured_at, captured_by)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            versionId,
+            params.docId,
+            nextVersion,
+            newText,
+            writeRes.rawSha256,
+            bodyHash(newText),
+            writeRes.sizeBytes,
+            JSON.stringify(parsed.frontmatter),
+            now,
+            actorId,
+          );
+        this.writeVaultFtsInTx(params.docId, nextVersion, parsed.title, newText);
+        this.replaceVaultDocTagsInTx(
+          params.docId,
+          this.extractVaultTagsForVersion(relPath, newText, JSON.stringify(parsed.frontmatter)),
+          now,
+        );
+        this.rebuildVaultLinksInTx(String(row.root_fingerprint));
+        this.invalidateVaultDocMeta(params.docId);
+        this.memoryDb
+          .prepare("UPDATE vault_root SET status = 'active', last_seen_at = ?, updated_at = ? WHERE root_fingerprint = ?")
+          .run(now, now, String(row.root_fingerprint));
+      });
+    } catch (err) {
+      // Compensate ONLY when the disk still holds our new bytes — never overwrite an external change.
+      try {
+        const cur = this.vaultFiles.readBuffer(relPath);
+        if (cur !== null && sha256Hex(cur) === writeRes.rawSha256) {
+          atomicWriteFile(this.vaultFiles.resolvePath(relPath), buf);
+        }
+      } catch {
+        // best-effort compensation
+      }
+      return this.vaultFailure("VAULT_EDIT_FAILED", err instanceof Error ? err.message : String(err), {
+        actualSha256: writeRes.rawSha256,
+        currentVersion,
+      });
+    }
+    const doc = this.getVaultDocDetail(params.docId);
+    if (!doc) return this.vaultFailure("VAULT_DOC_NOT_FOUND", `未找到知识库文档：${params.docId}`);
+    return { ok: true, doc, unchanged: false, previousSha256: diskSha, version: nextVersion, mode: params.mode };
+  }
+
+  private mapVaultTrashRow(r: Record<string, unknown>): VaultTrashEntryView {
+    return {
+      trashId: String(r.trash_id),
+      docId: String(r.doc_id),
+      rootFingerprint: String(r.root_fingerprint),
+      originalRelPath: String(r.original_rel_path),
+      trashRelPath: String(r.trash_rel_path),
+      title: String(r.title || r.original_rel_path),
+      priorAiVisible: Number(r.prior_ai_visible ?? 1) === 1,
+      originalVersion: Number(r.original_version ?? 0),
+      sourceSha256: String(r.source_sha256),
+      sizeBytes: Number(r.size_bytes ?? 0),
+      deletedBy: String(r.deleted_by),
+      deletedAt: String(r.deleted_at),
+      reason: String(r.reason ?? ""),
+      versionCount: Number(r.version_count ?? 0),
+    };
+  }
+
+  private getVaultTrashEntry(trashId: string): VaultTrashEntryView | null {
+    const row = this.memoryDb
+      .prepare(
+        `SELECT t.*, (SELECT count(*) FROM vault_trash_versions tv WHERE tv.trash_id = t.trash_id) AS version_count
+         FROM vault_trash t WHERE t.trash_id = ?`,
+      )
+      .get(trashId);
+    return row ? this.mapVaultTrashRow(row) : null;
+  }
+
+  listVaultTrash(): readonly VaultTrashEntryView[] {
+    return this.memoryDb
+      .prepare(
+        `SELECT t.*, (SELECT count(*) FROM vault_trash_versions tv WHERE tv.trash_id = t.trash_id) AS version_count
+         FROM vault_trash t ORDER BY t.deleted_at DESC LIMIT 500`,
+      )
+      .all()
+      .map((r) => this.mapVaultTrashRow(r));
+  }
+
+  /**
+   * Moves the real Markdown file to `<vaultRoot>/.superfish/trash/<trashId>/<originalRelPath>`,
+   * archives the doc row + every historical version, removes the active rows and rebuilds links.
+   * A DB failure moves the file back (only when it still holds the original bytes).
+   */
+  trashVaultDoc(params: {
+    readonly docId: string;
+    readonly baseSha256?: string;
+    readonly reason?: string;
+    readonly actorId: string;
+  }): VaultTrashResult {
+    const row = this.readVaultDocRowForEdit(params.docId);
+    if (!row) return this.vaultFailure("VAULT_DOC_NOT_FOUND", `未找到知识库文档：${params.docId}`);
+    if (String(row.presence) !== "present") {
+      return this.vaultFailure("VAULT_DOC_NOT_PRESENT", "仅磁盘上存在的文档可移入回收站；缺失文档请使用缺失文档处理", {
+        currentVersion: Number(row.current_version ?? 0),
+      });
+    }
+    const relPath = String(row.rel_path);
+    let sourceAbs: string;
+    try {
+      sourceAbs = this.vaultFiles.resolvePath(relPath);
+    } catch (err) {
+      return this.vaultFailure("INVALID_VAULT_PATH", err instanceof Error ? err.message : String(err));
+    }
+    let st;
+    try {
+      st = lstatSync(sourceAbs);
+    } catch {
+      return this.vaultFailure("VAULT_FILE_MISSING", "磁盘文件不存在，无法移入回收站", {
+        actualSha256: null,
+        currentVersion: Number(row.current_version ?? 0),
+      });
+    }
+    if (!st.isFile()) {
+      return this.vaultFailure("VAULT_FILE_UNSAFE", "目标不是普通文件，拒绝移入回收站");
+    }
+    let buf: Buffer;
+    try {
+      buf = readFileSync(sourceAbs);
+    } catch (err) {
+      return this.vaultFailure("VAULT_FILE_MISSING", err instanceof Error ? err.message : String(err));
+    }
+    const diskSha = sha256Hex(buf);
+    const observed = row.observed_sha256 === null || row.observed_sha256 === undefined
+      ? null
+      : String(row.observed_sha256);
+    const currentVersion = Number(row.current_version ?? 0);
+    const base = typeof params.baseSha256 === "string" ? params.baseSha256.trim().toLowerCase() : "";
+    if ((base && base !== diskSha) || (observed !== null && observed !== diskSha)) {
+      return this.vaultFailure("VAULT_CONFLICT", "文件已被外部修改，请重新加载后再移入回收站", {
+        actualSha256: diskSha,
+        observedSha256: observed,
+        currentVersion,
+      });
+    }
+    const trashId = nextId("vaultTrash");
+    const trashRelPath = `.superfish/trash/${trashId}/${relPath}`;
+    let destAbs: string;
+    try {
+      destAbs = this.vaultFiles.resolvePath(trashRelPath);
+    } catch (err) {
+      return this.vaultFailure("INVALID_VAULT_PATH", err instanceof Error ? err.message : String(err));
+    }
+    if (existsSync(destAbs)) {
+      return this.vaultFailure("VAULT_TRASH_FAILED", "回收站目标路径已存在，拒绝覆盖");
+    }
+    const now = nowIso();
+    const actorId = params.actorId.trim() || "owner";
+    const reason = (params.reason ?? "").trim();
+    try {
+      this.moveVaultFile(sourceAbs, destAbs);
+    } catch (err) {
+      return this.vaultFailure("VAULT_TRASH_FAILED", err instanceof Error ? err.message : String(err));
+    }
+    const meta = {
+      presence: String(row.presence),
+      health_reason: String(row.health_reason ?? ""),
+      last_scan_id: row.last_scan_id ?? null,
+      last_checked_at: row.last_checked_at ?? null,
+      created_at: String(row.created_at),
+      updated_at: String(row.updated_at),
+      missing_since: row.missing_since ?? null,
+    };
+    try {
+      inImmediateTx(this.memoryDb, () => {
+        const fresh = this.memoryDb
+          .prepare("SELECT doc_id FROM vault_doc WHERE doc_id = ?")
+          .get(params.docId);
+        if (!fresh) throw new Error("VAULT_DOC_VANISHED");
+        this.memoryDb
+          .prepare(
+            `INSERT INTO vault_trash
+             (trash_id, doc_id, root_fingerprint, original_rel_path, trash_rel_path, title,
+              prior_ai_visible, original_version, source_sha256, size_bytes, deleted_by, deleted_at,
+              reason, doc_meta_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            trashId,
+            params.docId,
+            String(row.root_fingerprint),
+            relPath,
+            trashRelPath,
+            String(row.title || relPath),
+            Number(row.ai_visible ?? 1) === 1 ? 1 : 0,
+            currentVersion,
+            diskSha,
+            buf.length,
+            actorId,
+            now,
+            reason,
+            JSON.stringify(meta),
+          );
+        this.memoryDb
+          .prepare(
+            `INSERT INTO vault_trash_versions
+             (trash_id, version_id, doc_id, version, body, source_sha256, body_sha256, size_bytes,
+              mtime_ns, frontmatter_json, captured_at, captured_by)
+             SELECT ?, version_id, doc_id, version, body, source_sha256, body_sha256, size_bytes,
+                    0, frontmatter_json, captured_at, captured_by
+             FROM vault_version WHERE doc_id = ?`,
+          )
+          .run(trashId, params.docId);
+        this.memoryDb.prepare("DELETE FROM vault_link WHERE doc_id = ?").run(params.docId);
+        this.memoryDb.prepare("DELETE FROM vault_tag WHERE doc_id = ?").run(params.docId);
+        this.memoryDb.prepare("DELETE FROM vault_fts WHERE doc_id = ?").run(params.docId);
+        this.memoryDb.prepare("DELETE FROM vault_version WHERE doc_id = ?").run(params.docId);
+        this.memoryDb.prepare("DELETE FROM vault_doc WHERE doc_id = ?").run(params.docId);
+        this.rebuildVaultLinksInTx(String(row.root_fingerprint));
+      });
+    } catch (err) {
+      try {
+        if (
+          existsSync(destAbs)
+          && lstatSync(destAbs).isFile()
+          && sha256Hex(readFileSync(destAbs)) === diskSha
+          && !existsSync(sourceAbs)
+        ) {
+          this.moveVaultFile(destAbs, sourceAbs);
+        }
+      } catch {
+        // best-effort compensation
+      }
+      return this.vaultFailure("VAULT_TRASH_FAILED", err instanceof Error ? err.message : String(err), {
+        trashId,
+      });
+    }
+    const trash = this.getVaultTrashEntry(trashId);
+    if (!trash) return this.vaultFailure("VAULT_TRASH_FAILED", "移入回收站后无法读取回收站记录");
+    return { ok: true, trash };
+  }
+
+  /**
+   * Restores a trashed document to its original relative path: refuses occupied paths (no
+   * overwrite), verifies the trash file hash, preserves original doc_id / version history /
+   * ai_visible and does NOT create a new version. A DB failure moves the file back into trash.
+   */
+  restoreVaultTrash(trashId: string, actorId: string): VaultTrashRestoreResult {
+    const row = this.memoryDb.prepare("SELECT * FROM vault_trash WHERE trash_id = ?").get(trashId);
+    if (!row) return this.vaultFailure("VAULT_TRASH_NOT_FOUND", `未找到回收站记录：${trashId}`);
+    const relPath = String(row.original_rel_path);
+    const rootFp = String(row.root_fingerprint);
+    const sourceSha = String(row.source_sha256);
+    const occupied = this.memoryDb
+      .prepare("SELECT doc_id FROM vault_doc WHERE root_fingerprint = ? AND lower(rel_path) = lower(?) LIMIT 1")
+      .get(rootFp, relPath);
+    if (occupied) {
+      return this.vaultFailure("VAULT_TRASH_OCCUPIED", `原路径已被其他文档占用，无法恢复：${relPath}`, {
+        occupiedBy: "doc",
+        existingDocId: String(occupied.doc_id),
+        relPath,
+      });
+    }
+    let trashAbs: string;
+    let targetAbs: string;
+    try {
+      trashAbs = this.vaultFiles.resolvePath(String(row.trash_rel_path));
+      targetAbs = this.vaultFiles.resolvePath(relPath);
+    } catch (err) {
+      return this.vaultFailure("INVALID_VAULT_PATH", err instanceof Error ? err.message : String(err));
+    }
+    if (existsSync(targetAbs)) {
+      return this.vaultFailure("VAULT_TRASH_OCCUPIED", `原路径在磁盘上已被占用，无法恢复：${relPath}`, {
+        occupiedBy: "file",
+        relPath,
+      });
+    }
+    if (!existsSync(trashAbs)) {
+      return this.vaultFailure("VAULT_TRASH_FILE_CORRUPT", "回收站文件不存在，无法恢复");
+    }
+    let buf: Buffer;
+    try {
+      if (!lstatSync(trashAbs).isFile()) {
+        return this.vaultFailure("VAULT_TRASH_FILE_CORRUPT", "回收站目标不是普通文件，无法恢复");
+      }
+      buf = readFileSync(trashAbs);
+    } catch (err) {
+      return this.vaultFailure("VAULT_TRASH_FILE_CORRUPT", err instanceof Error ? err.message : String(err));
+    }
+    if (sha256Hex(buf) !== sourceSha) {
+      return this.vaultFailure("VAULT_TRASH_FILE_CORRUPT", "回收站文件校验失败（SHA-256 不匹配），无法恢复");
+    }
+    try {
+      this.moveVaultFile(trashAbs, targetAbs);
+    } catch (err) {
+      return this.vaultFailure("VAULT_RESTORE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+    const now = nowIso();
+    const actor = actorId.trim() || "owner";
+    let restoredVersion = 0;
+    try {
+      inImmediateTx(this.memoryDb, () => {
+        const occupiedInTx = this.memoryDb
+          .prepare("SELECT doc_id FROM vault_doc WHERE root_fingerprint = ? AND lower(rel_path) = lower(?) LIMIT 1")
+          .get(rootFp, relPath);
+        if (occupiedInTx) throw new Error("VAULT_TRASH_OCCUPIED");
+        const versions = this.memoryDb
+          .prepare("SELECT * FROM vault_trash_versions WHERE trash_id = ? ORDER BY version ASC")
+          .all(trashId);
+        if (versions.length === 0) throw new Error("VAULT_TRASH_VERSIONS_MISSING");
+        const meta = parseJsonSafe<Record<string, unknown>>(row.doc_meta_json, {});
+        const originalVersion = Number(row.original_version ?? 0);
+        const hasOriginal = versions.some((v) => Number(v.version) === originalVersion);
+        restoredVersion = hasOriginal ? originalVersion : Number(versions[versions.length - 1]!.version);
+        const createdAt = typeof meta.created_at === "string" && meta.created_at ? meta.created_at : now;
+        this.memoryDb
+          .prepare(
+            `INSERT INTO vault_doc
+             (doc_id, root_fingerprint, rel_path, title, current_version, presence, ai_visible,
+              observed_sha256, observed_size, health_reason, last_checked_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'present', ?, ?, ?, '', ?, ?, ?)`,
+          )
+          .run(
+            String(row.doc_id),
+            rootFp,
+            relPath,
+            String(row.title || relPath),
+            restoredVersion,
+            Number(row.prior_ai_visible ?? 1) === 1 ? 1 : 0,
+            sourceSha,
+            buf.length,
+            now,
+            createdAt,
+            now,
+          );
+        const insVer = this.memoryDb.prepare(
+          `INSERT INTO vault_version
+           (version_id, doc_id, version, body, source_sha256, body_sha256, size_bytes, mtime_ns,
+            frontmatter_json, captured_at, captured_by)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+        );
+        for (const v of versions) {
+          insVer.run(
+            String(v.version_id),
+            String(row.doc_id),
+            Number(v.version),
+            String(v.body),
+            String(v.source_sha256),
+            String(v.body_sha256),
+            Number(v.size_bytes),
+            String(v.frontmatter_json ?? "{}"),
+            String(v.captured_at),
+            String(v.captured_by),
+          );
+        }
+        const curVer = versions.find((v) => Number(v.version) === restoredVersion);
+        const body = curVer ? String(curVer.body) : "";
+        const fmJson = curVer ? String(curVer.frontmatter_json ?? "{}") : "{}";
+        this.writeVaultFtsInTx(String(row.doc_id), restoredVersion, String(row.title || relPath), body);
+        this.replaceVaultDocTagsInTx(
+          String(row.doc_id),
+          this.extractVaultTagsForVersion(relPath, body, fmJson),
+          now,
+        );
+        this.memoryDb.prepare("DELETE FROM vault_trash_versions WHERE trash_id = ?").run(trashId);
+        this.memoryDb.prepare("DELETE FROM vault_trash WHERE trash_id = ?").run(trashId);
+        this.rebuildVaultLinksInTx(rootFp);
+        this.memoryDb
+          .prepare("UPDATE vault_root SET status = 'active', last_seen_at = ?, updated_at = ? WHERE root_fingerprint = ?")
+          .run(now, now, rootFp);
+      });
+    } catch (err) {
+      try {
+        if (
+          existsSync(targetAbs)
+          && lstatSync(targetAbs).isFile()
+          && sha256Hex(readFileSync(targetAbs)) === sourceSha
+          && !existsSync(trashAbs)
+        ) {
+          this.moveVaultFile(targetAbs, trashAbs);
+        }
+      } catch {
+        // best-effort compensation
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg === "VAULT_TRASH_OCCUPIED") {
+        return this.vaultFailure("VAULT_TRASH_OCCUPIED", `原路径已被其他文档占用，无法恢复：${relPath}`, {
+          occupiedBy: "doc",
+          relPath,
+        });
+      }
+      return this.vaultFailure("VAULT_RESTORE_FAILED", msg);
+    }
+    const doc = this.getVaultDocDetail(String(row.doc_id));
+    if (!doc) return this.vaultFailure("VAULT_RESTORE_FAILED", "文档已恢复但无法读取详情");
+    return { ok: true, doc, trashId, restoredVersion };
+  }
+
+  /**
+   * Permanently deletes ONLY the controlled trash directory of this trashId, removes its trash
+   * rows and writes a `vault_tombstones` row. Requires explicit `confirm: true`; never expires
+   * automatically and never touches paths outside `<vaultRoot>/.superfish/trash/<trashId>/`.
+   */
+  purgeVaultTrash(params: {
+    readonly trashId: string;
+    readonly confirm: boolean;
+    readonly reason?: string;
+    readonly actorId: string;
+  }): VaultTrashPurgeResult {
+    if (params.confirm !== true) {
+      return this.vaultFailure("VAULT_PURGE_CONFIRM_REQUIRED", "彻底删除需要二次确认（confirm: true）");
+    }
+    const row = this.memoryDb.prepare("SELECT * FROM vault_trash WHERE trash_id = ?").get(params.trashId);
+    if (!row) return this.vaultFailure("VAULT_TRASH_NOT_FOUND", `未找到回收站记录：${params.trashId}`);
+    const trashId = String(row.trash_id);
+    const trashRel = String(row.trash_rel_path);
+    const prefix = `.superfish/trash/${trashId}/`;
+    if (!trashRel.startsWith(prefix)) {
+      return this.vaultFailure("VAULT_TRASH_PATH_UNSAFE", "回收站记录路径不在受控目录内，拒绝删除");
+    }
+    let trashDirAbs: string;
+    let trashFileAbs: string;
+    try {
+      trashDirAbs = this.vaultFiles.resolvePath(`.superfish/trash/${trashId}`);
+      trashFileAbs = this.vaultFiles.resolvePath(trashRel);
+    } catch (err) {
+      return this.vaultFailure("VAULT_TRASH_PATH_UNSAFE", err instanceof Error ? err.message : String(err));
+    }
+    const relFromDir = relative(trashDirAbs, trashFileAbs);
+    if (!relFromDir || relFromDir.startsWith("..") || isAbsolute(relFromDir)) {
+      return this.vaultFailure("VAULT_TRASH_PATH_UNSAFE", "回收站记录路径越出受控回收站目录，拒绝删除");
+    }
+    const countRow = this.memoryDb
+      .prepare("SELECT count(*) AS n FROM vault_trash_versions WHERE trash_id = ?")
+      .get(trashId);
+    const versionCount = Number(countRow?.n ?? 0);
+    let backup: Buffer | null = null;
+    if (existsSync(trashFileAbs)) {
+      try {
+        if (!lstatSync(trashFileAbs).isFile()) {
+          return this.vaultFailure("VAULT_TRASH_FILE_UNSAFE", "回收站目标不是普通文件，拒绝删除");
+        }
+        backup = readFileSync(trashFileAbs);
+      } catch (err) {
+        return this.vaultFailure("VAULT_PURGE_FAILED", err instanceof Error ? err.message : String(err));
+      }
+    }
+    try {
+      if (existsSync(trashDirAbs)) {
+        const dst = lstatSync(trashDirAbs);
+        if (!dst.isDirectory() || dst.isSymbolicLink()) {
+          return this.vaultFailure("VAULT_TRASH_PATH_UNSAFE", "回收站目录不是受控普通目录，拒绝删除");
+        }
+        rmSync(trashDirAbs, { recursive: true, force: true });
+      } else if (existsSync(trashFileAbs)) {
+        unlinkSync(trashFileAbs);
+      }
+    } catch (err) {
+      return this.vaultFailure("VAULT_PURGE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+    const now = nowIso();
+    const actor = params.actorId.trim() || "owner";
+    const reason = (params.reason ?? "").trim() || "trash_purged";
+    try {
+      inImmediateTx(this.memoryDb, () => {
+        this.memoryDb
+          .prepare(
+            `INSERT INTO vault_tombstones (root_fingerprint, rel_path, doc_id, reason, deleted_by, deleted_at)
+             VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT(root_fingerprint, rel_path) DO UPDATE SET
+               doc_id = excluded.doc_id,
+               reason = excluded.reason,
+               deleted_by = excluded.deleted_by,
+               deleted_at = excluded.deleted_at`,
+          )
+          .run(
+            String(row.root_fingerprint),
+            String(row.original_rel_path),
+            String(row.doc_id),
+            reason,
+            actor,
+            now,
+          );
+        this.memoryDb.prepare("DELETE FROM vault_trash_versions WHERE trash_id = ?").run(trashId);
+        this.memoryDb.prepare("DELETE FROM vault_trash WHERE trash_id = ?").run(trashId);
+      });
+    } catch (err) {
+      if (backup !== null) {
+        try {
+          mkdirSync(dirname(trashFileAbs), { recursive: true });
+          atomicWriteFile(trashFileAbs, backup);
+        } catch {
+          // best-effort compensation
+        }
+      }
+      return this.vaultFailure("VAULT_PURGE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+    return {
+      ok: true,
+      trashId,
+      docId: String(row.doc_id),
+      originalRelPath: String(row.original_rel_path),
+      purgedAt: now,
+      versionCount,
+    };
+  }
+
   /**
    * Controlled AI Batch Ingestion into Personal Knowledge Base (File-over-App).
    * Writes standard Markdown files atomically under `vault/<relPath>` via `VersionedFileStore`
@@ -2036,21 +3025,18 @@ export class M3MemoryVaultStore {
     const seenCleanRel = new Set<string>();
     for (const item of params.files) {
       const rawRel = typeof item.relPath === "string" ? item.relPath : "";
-      if (rawRel.trim().length === 0) {
-        throw new PathSecurityError("EMPTY_PATH", "Vault file relative path cannot be empty");
+      // v3.1: the same strict `.md` path rules as owner create (traversal / absolute / UNC /
+      // reserved names / internal directories are rejected before ANY write).
+      const pathCheck = validateVaultRelPath(rawRel);
+      if (!pathCheck.ok) {
+        throw new PathSecurityError(pathCheck.code, pathCheck.message);
       }
-      if (rawRel.includes("\0") || /^[A-Za-z]:/.test(rawRel) || rawRel.startsWith("\\\\") || rawRel.startsWith("//")) {
-        // Trigger canonical path security error before stripping leading slashes
-        this.vaultFiles.resolvePath(rawRel);
-      }
-      const cleanRel = rawRel.replace(/\\/g, "/").replace(/^\/+/, "");
-      if (cleanRel.length === 0) {
-        throw new PathSecurityError("EMPTY_PATH", "Vault file relative path cannot be empty");
-      }
-      if (seenCleanRel.has(cleanRel)) {
+      const cleanRel = pathCheck.relPath;
+      const pathKey = vaultRelPathKey(cleanRel);
+      if (seenCleanRel.has(pathKey)) {
         throw new Error(`DUPLICATE_VAULT_REL_PATH: 同一批次存在重复文件路径 ${cleanRel}`);
       }
-      seenCleanRel.add(cleanRel);
+      seenCleanRel.add(pathKey);
       const storageRel = `vault/${cleanRel}`;
       // Pre-validate against `..`, `.`, drive letters, UNC, root escape, and symlink/junction escapes
       this.vaultFiles.resolvePath(cleanRel);
@@ -2120,6 +3106,20 @@ export class M3MemoryVaultStore {
       }
     }
 
+    // Expected raw hashes for overwrite protection: a DB-indexed document is overwritten only when
+    // the disk still matches its DB-observed hash (external edits make ingest fail, never clobber).
+    // Brand-new paths keep legacy overwrite semantics via the current on-disk hash (or null = absent).
+    const expectedByRel = new Map<string, string | null>();
+    for (const item of validatedFiles) {
+      const prevBuffer = this.vaultFiles.readBuffer(item.cleanRel);
+      const snap = preWriteSnapshots.get(item.cleanRel);
+      if (prevBuffer !== null) {
+        expectedByRel.set(item.cleanRel, snap?.prevSha256 ?? sha256Hex(prevBuffer));
+      } else {
+        expectedByRel.set(item.cleanRel, null);
+      }
+    }
+
     // Phase 1 & 2: Reversible disk writes + atomic SQLite commit with full compensating rollback on any error
     const writtenThisBatch: Array<{
       readonly cleanRel: string;
@@ -2132,7 +3132,9 @@ export class M3MemoryVaultStore {
       const prepared = validatedFiles.map((item) => {
         const prevBuffer = this.vaultFiles.readBuffer(item.cleanRel);
         const existedBefore = prevBuffer !== null;
-        const writeRes = this.vaultFiles.write(item.cleanRel, item.content);
+        const writeRes = this.vaultFiles.write(item.cleanRel, item.content, {
+          expectedRawSha256: expectedByRel.get(item.cleanRel) ?? null,
+        });
         writtenThisBatch.push({
           cleanRel: item.cleanRel,
           storageRel: item.storageRel,
@@ -2151,21 +3153,6 @@ export class M3MemoryVaultStore {
       });
 
       inImmediateTx(this.memoryDb, () => {
-        // Build stem lookup for resolving wikilinks inside vault
-        const existingDocs = this.memoryDb
-          .prepare("SELECT doc_id, rel_path, title FROM vault_doc WHERE root_fingerprint = ?")
-          .all(rootFp);
-        const stemToDocIds = new Map<string, string[]>();
-        const addStem = (relPath: string, docId: string): void => {
-          const stem = relPath.split("/").pop()!.replace(/\.md$/i, "").toLowerCase();
-          const arr = stemToDocIds.get(stem) ?? [];
-          if (!arr.includes(docId)) arr.push(docId);
-          stemToDocIds.set(stem, arr);
-        };
-        for (const ed of existingDocs) addStem(String(ed.rel_path), String(ed.doc_id));
-
-        const docRecords: Array<{ docId: string; versionId: string; parsed: ReturnType<typeof parseVaultMarkdown> }> = [];
-
         for (const item of prepared) {
           const prev = this.memoryDb
             .prepare("SELECT doc_id, current_version FROM vault_doc WHERE root_fingerprint = ? AND rel_path = ?")
@@ -2237,29 +3224,11 @@ export class M3MemoryVaultStore {
             .prepare("INSERT INTO vault_fts (doc_id, version, tokens_title, tokens_body) VALUES (?, ?, ?, ?)")
             .run(docId, nextVer, ftsTerms(tokenize(item.parsed.title)).join(" "), ftsTerms(tokenize(item.content)).join(" "));
           this.replaceVaultDocTagsInTx(docId, item.parsed.extractedTags, now);
-
-          addStem(item.cleanRel, docId);
-          docRecords.push({ docId, versionId, parsed: item.parsed });
         }
 
-        // Resolve wikilinks
-        const insLink = this.memoryDb.prepare(
-          `INSERT OR IGNORE INTO vault_link
-           (link_id, version_id, doc_id, line_no, target_raw, target_norm, resolution, resolved_doc_id, candidates_json)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        );
-        for (const rec of docRecords) {
-          for (const wl of rec.parsed.wikilinks) {
-            const hits = stemToDocIds.get(wl.targetNorm) ?? [];
-            if (hits.length === 1) {
-              insLink.run(nextId("link"), rec.versionId, rec.docId, wl.lineNo, wl.targetRaw, wl.targetNorm, "resolved", hits[0]!, "[]");
-            } else if (hits.length >= 2) {
-              insLink.run(nextId("link"), rec.versionId, rec.docId, wl.lineNo, wl.targetRaw, wl.targetNorm, "ambiguous", null, JSON.stringify(hits));
-            } else {
-              insLink.run(nextId("link"), rec.versionId, rec.docId, wl.lineNo, wl.targetRaw, wl.targetNorm, "missing", null, "[]");
-            }
-          }
-        }
+        // v3.1: rebuild every current-version link across the root so old docs pointing at a
+        // newly ingested doc flip from missing → resolved (and backlinks stay current-only).
+        this.rebuildVaultLinksInTx(rootFp);
 
         this.memoryDb
           .prepare(
@@ -2334,23 +3303,60 @@ export class M3MemoryVaultStore {
     const row = this.memoryDb.prepare("SELECT * FROM vault_import_batches WHERE batch_id = ?").get(batchId);
     if (!row || String(row.status) === "rolled_back") return null;
 
-    const createdFiles = parseJsonSafe<string[]>(row.files_json, []);
+    const rootFp = String(row.root_fingerprint);
     const createdDocIds = parseJsonSafe<string[]>(row.doc_ids_json, []);
     const overwrittenDocs = parseJsonSafe<OverwrittenVaultDocRecord[]>(row.overwritten_docs_json, []);
-    const overwrittenPaths = new Set(overwrittenDocs.map((ov) => ov.storageRel));
     const now = nowIso();
+
+    // v3.1 rollback protection: never swallow later manual edits, trashed docs or external disk
+    // changes. Only documents still exactly at the batch's version (and matching disk bytes) roll back.
+    const createdToDelete: Array<{ readonly docId: string; readonly relPath: string }> = [];
+    for (const docId of createdDocIds) {
+      const cur = this.memoryDb
+        .prepare("SELECT rel_path, current_version, presence FROM vault_doc WHERE doc_id = ?")
+        .get(docId);
+      if (!cur || String(cur.presence) === "missing") continue;
+      if (Number(cur.current_version ?? 0) !== 1) continue;
+      createdToDelete.push({ docId, relPath: String(cur.rel_path) });
+    }
+    const overwrittenToRestore: Array<{ readonly ov: OverwrittenVaultDocRecord; readonly batchSha256: string }> = [];
+    for (const ov of overwrittenDocs) {
+      const cur = this.memoryDb
+        .prepare("SELECT current_version, presence FROM vault_doc WHERE doc_id = ?")
+        .get(ov.docId);
+      if (!cur || String(cur.presence) === "missing") continue;
+      if (Number(cur.current_version ?? 0) !== ov.prevVersion + 1) continue;
+      const batchVer = this.memoryDb
+        .prepare("SELECT source_sha256 FROM vault_version WHERE doc_id = ? AND version = ?")
+        .get(ov.docId, ov.prevVersion + 1);
+      if (!batchVer) continue;
+      const batchSha = String(batchVer.source_sha256);
+      let diskHash: string | null = null;
+      try {
+        const buf = this.vaultFiles.readBuffer(ov.relPath);
+        diskHash = buf ? sha256Hex(buf) : null;
+      } catch {
+        diskHash = null;
+      }
+      if (diskHash !== batchSha) continue;
+      overwrittenToRestore.push({ ov, batchSha256: batchSha });
+    }
+    const deletedCreatedPaths = new Set<string>();
 
     inImmediateTx(this.memoryDb, () => {
       // 1. Delete ONLY newly created docs belonging to this batch (`vault_tag` cascades too)
-      for (const docId of createdDocIds) {
+      for (const item of createdToDelete) {
+        const { docId, relPath } = item;
         this.memoryDb.prepare("DELETE FROM vault_fts WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_tag WHERE doc_id = ?").run(docId);
+        this.memoryDb.prepare("DELETE FROM vault_link WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_version WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_doc WHERE doc_id = ?").run(docId);
+        deletedCreatedPaths.add(toVaultRelativePath(relPath));
       }
 
       // 2. Restore every pre-existing overwritten doc back to its pre-batch version, FTS & tags
-      for (const ov of overwrittenDocs) {
+      for (const { ov } of overwrittenToRestore) {
         this.memoryDb
           .prepare("DELETE FROM vault_version WHERE doc_id = ? AND version > ?")
           .run(ov.docId, ov.prevVersion);
@@ -2389,25 +3395,31 @@ export class M3MemoryVaultStore {
         }
       }
 
+      // v3.1: rebuild every current-version link against the restored stem set.
+      this.rebuildVaultLinksInTx(rootFp);
+
       this.memoryDb
         .prepare("UPDATE vault_import_batches SET status = 'rolled_back', rolled_back_at = ?, rollback_reason = ? WHERE batch_id = ?")
         .run(now, reason || "owner_rollback", batchId);
     });
 
     // 3. Restore overwritten disk files atomically (NEVER delete them!)
-    for (const ov of overwrittenDocs) {
+    for (const { ov, batchSha256 } of overwrittenToRestore) {
       try {
-        this.vaultFiles.write(toVaultRelativePath(ov.storageRel), ov.prevContent);
+        this.vaultFiles.write(toVaultRelativePath(ov.relPath), ov.prevContent, {
+          expectedRawSha256: batchSha256,
+        });
       } catch {
         // best-effort disk restore after DB rollback
       }
     }
 
     // 4. Remove ONLY newly created disk files (guard against any overlap with overwritten files)
-    for (const rel of createdFiles) {
+    const overwrittenPaths = new Set(overwrittenToRestore.map(({ ov }) => toVaultRelativePath(ov.relPath)));
+    for (const rel of deletedCreatedPaths) {
       if (overwrittenPaths.has(rel)) continue;
       try {
-        this.vaultFiles.remove(toVaultRelativePath(rel));
+        this.vaultFiles.remove(rel);
       } catch {
         // best-effort file removal after DB rollback
       }
