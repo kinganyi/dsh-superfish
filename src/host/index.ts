@@ -39,6 +39,7 @@ import type {
   DshAgentsRuntimeLike,
   DshLlmRuntimeLike,
 } from "../app/llm-runtime-helper.ts";
+import { runWithoutInitiator } from "../app/llm-runtime-helper.ts";
 import { SessionRuntime } from "../app/session-runtime.ts";
 import {
   SteeringDispatcher,
@@ -59,6 +60,8 @@ import {
   type EngineForRuntime,
   type EngineForWorker,
 } from "../domain/engine.ts";
+import type { HostSessionArchiveHookResult } from "../domain/role-retirement.ts";
+import { isRoleRetirementCloseReason } from "../domain/role-retirement.ts";
 import { DirLockError } from "../storage/dir-lock.ts";
 import { SqliteStorage } from "../storage/sqlite-storage.ts";
 import { installAgentScopeGuards } from "./agent-scope-guard.ts";
@@ -443,10 +446,32 @@ export interface DshWorkspaceRegistryLike {
   readonly archivedSessionIds?: readonly string[];
 }
 
+/**
+ * v3.1 P1-1: DSH rc.2 throws `WorkspaceUnknownSessionError` when archiving a session that is
+ * neither live nor in session persistence. That is a definite benign miss (nothing to archive),
+ * not an archive failure; storage faults still propagate as themselves.
+ */
+function isUnknownHostSessionArchiveError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const rec = err as { readonly name?: unknown; readonly code?: unknown; readonly message?: unknown };
+  if (rec.name === "WorkspaceUnknownSessionError") return true;
+  if (rec.code === "WORKSPACE_UNKNOWN_SESSION" || rec.code === "SESSION_NOT_FOUND") return true;
+  return (
+    typeof rec.message === "string"
+    && /cannot archive session '.+': live sessions and session persistence hold no such session/.test(rec.message)
+  );
+}
+
 export interface SyncHostSessionsResult {
   readonly synced: number;
   readonly skippedArchived: number;
   readonly skippedSubagentOrBlank: number;
+  /**
+   * v3.1 P1-1: locally retired role sessions (closed + role-retirement reason, no active
+   * membership) that are still visible on the host. They are never resurrected to active/idle
+   * nor auto-attached to a project by cwd; `host_archived` stays truthful.
+   */
+  readonly skippedRetired?: number;
   /**
    * v2.6: sessions whose `(status, title, cwd)` already matched the store, so the per-boot
    * `upsertSession` write transaction (117 × `BEGIN IMMEDIATE` in production) was skipped.
@@ -467,13 +492,17 @@ export async function syncExistingHostSessions(
   ctx: HostContextLike,
   engine: Pick<
     EngineForRuntime,
-    "upsertSession" | "getSessionByHostId" | "resolveProjectIdByCwd" | "markSessionHostFlags"
+    | "upsertSession"
+    | "getSessionByHostId"
+    | "resolveProjectIdByCwd"
+    | "markSessionHostFlags"
+    | "findMembershipsBySessionUid"
   >,
   signal?: AbortSignal,
 ): Promise<SyncHostSessionsResult> {
   const sessionController = safeService<DshSessionControllerLike>(ctx, "sessionController");
   if (!sessionController || typeof sessionController.list !== "function") {
-    return { synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0, skippedUnchanged: 0 };
+    return { synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0, skippedRetired: 0, skippedUnchanged: 0 };
   }
   const workspaceRegistry = safeService<DshWorkspaceRegistryLike>(ctx, "workspaceRegistry");
   const archivedSet = readArchivedSessionSet(workspaceRegistry);
@@ -482,10 +511,10 @@ export async function syncExistingHostSessions(
   try {
     rawRes = await sessionController.list({}, signal);
   } catch {
-    return { synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0, skippedUnchanged: 0 };
+    return { synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0, skippedRetired: 0, skippedUnchanged: 0 };
   }
   if (signal?.aborted) {
-    return { synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0, skippedUnchanged: 0 };
+    return { synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0, skippedRetired: 0, skippedUnchanged: 0 };
   }
 
   const items: readonly DshSessionListItemLike[] = Array.isArray(rawRes)
@@ -497,14 +526,17 @@ export async function syncExistingHostSessions(
   let synced = 0;
   let skippedArchived = 0;
   let skippedSubagentOrBlank = 0;
+  let skippedRetired = 0;
   let skippedUnchanged = 0;
 
   const readExisting = typeof engine.getSessionByHostId === "function"
     ? (sessionId: string): {
+      readonly sessionUid: string;
       readonly status: string;
       readonly title: string | null;
       readonly cwd: string | null;
       readonly projectId: string | null;
+      readonly closeReason: string | null;
       readonly hostArchived: boolean;
       readonly hostBlank: boolean;
     } | null => {
@@ -512,10 +544,12 @@ export async function syncExistingHostSessions(
         const existingRes = engine.getSessionByHostId("dsh", sessionId);
         if (!existingRes || !existingRes.ok || !existingRes.data) return null;
         return {
+          sessionUid: existingRes.data.sessionUid,
           status: existingRes.data.status,
           title: existingRes.data.title,
           cwd: existingRes.data.cwd,
           projectId: existingRes.data.projectId,
+          closeReason: existingRes.data.closeReason ?? null,
           hostArchived: existingRes.data.hostArchived === true,
           hostBlank: existingRes.data.hostBlank === true,
         };
@@ -549,6 +583,18 @@ export async function syncExistingHostSessions(
       return engine.resolveProjectIdByCwd(cwd);
     } catch {
       return null;
+    }
+  };
+
+  // v3.1 P1-1: explicit re-binding lifts the retirement tombstone only when an ACTIVE membership
+  // currently points at the session (e.g. bindMembershipSession). No binding => tombstone holds.
+  const hasActiveMembership = (sessionUid: string): boolean => {
+    if (!sessionUid || typeof engine.findMembershipsBySessionUid !== "function") return false;
+    try {
+      const res = engine.findMembershipsBySessionUid(sessionUid);
+      return Boolean(res && res.ok && Array.isArray(res.data) && res.data.length > 0);
+    } catch {
+      return false;
     }
   };
 
@@ -587,6 +633,20 @@ export async function syncExistingHostSessions(
 
     // v2.6 zero-write fast path: only write when one of the three projected fields really changed.
     const existing = readExisting(sid);
+    // v3.1 P1-1: a locally retired role session is a tombstone. Even if its DSH session is still
+    // live (archive failed / not synced yet / user unarchived it), NEVER write status active/idle
+    // and never let upsertSession auto-adopt a project by cwd. Keep the local closed row (and clear
+    // a stale host_archived mirror so we never claim it is archived when the host says it is not).
+    if (
+      existing
+      && existing.status === "closed"
+      && isRoleRetirementCloseReason(existing.closeReason)
+      && !hasActiveMembership(existing.sessionUid)
+    ) {
+      if (existing.hostArchived) markHostFlags(sid, { archived: false });
+      skippedRetired += 1;
+      continue;
+    }
     if (existing && (existing.hostArchived || existing.hostBlank)) {
       // 会话重新可见：先清掉可见性标志，再走正常 upsert 刷新投影字段（不跳过写）。
       markHostFlags(sid, { archived: false, blank: false });
@@ -612,7 +672,7 @@ export async function syncExistingHostSessions(
     if (res.ok) synced += 1;
   }
 
-  return { synced, skippedArchived, skippedSubagentOrBlank, skippedUnchanged };
+  return { synced, skippedArchived, skippedSubagentOrBlank, skippedRetired, skippedUnchanged };
 }
 
 /**
@@ -668,10 +728,48 @@ function bootRuntime(
   let disposed = false;
   const isDisposed = (): boolean => disposed;
 
+  /**
+   * v3.1 P1-1 host retirement bridge: durably archive the DSH session and ask providers to stop
+   * its activity (`workspaceRegistry.archiveSession(id, { stopActivity: true })`, DSH 0.3.0-rc.2).
+   * Runs inside `agents.withoutInitiator` when available so background compensations never inherit
+   * an active caller turn. Unknown sessions resolve as `missing` (benign); real failures throw and
+   * are recorded by the engine as outcome `failed` without rolling back the local tombstone.
+   */
+  const archiveHostSessionForRoleRetirement = async (
+    hostSessionId: string,
+    reason: string,
+  ): Promise<HostSessionArchiveHookResult> => {
+    const clean = typeof hostSessionId === "string" ? hostSessionId.trim() : "";
+    if (!clean) return { status: "missing" };
+    const registry = safeService<DshWorkspaceRegistryFullLike>(ctx, "workspaceRegistry");
+    if (!registry || typeof registry.archiveSession !== "function") {
+      return { status: "unavailable", detail: "workspaceRegistry.archiveSession unavailable" };
+    }
+    const agents = safeService<DshAgentsRuntimeLike>(ctx, "agents");
+    try {
+      await runWithoutInitiator({ agents }, async () => {
+        await registry.archiveSession!(clean, { stopActivity: true });
+      });
+      return { status: "archived" };
+    } catch (err) {
+      if (isUnknownHostSessionArchiveError(err)) return { status: "missing", detail: clean };
+      const msg = err instanceof Error ? err.message : String(err);
+      try {
+        ctx.logger?.warn?.(
+          `[dsh-superfish] role-session retirement: host archive failed (${clean}, reason=${reason}): ${msg}`,
+        );
+      } catch {
+        /* logger must never mask the archive failure */
+      }
+      throw err;
+    }
+  };
+
   const engine = new SuperfishEngine(storage, {
     krDeliveryVerifier: createKrDeliveryVerifier({
       maxFileSizeBytes: resolveKrArtifactMaxBytes(config.krArtifactMaxBytes),
     }),
+    retireHostSession: archiveHostSessionForRoleRetirement,
   });
   const outbox = new EffectsOutbox();
   const panelEngine: EngineForPanel = engine;
@@ -1191,7 +1289,7 @@ function bootRuntime(
   let pendingSessionResync = false;
   const syncHostSessions = (scheduleFollowUpOnBusy: boolean = false): Promise<SyncHostSessionsResult> => {
     if (disposed) {
-      return Promise.resolve({ synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0 });
+      return Promise.resolve({ synced: 0, skippedArchived: 0, skippedSubagentOrBlank: 0, skippedRetired: 0 });
     }
     if (inFlightSessionSync) {
       if (scheduleFollowUpOnBusy) pendingSessionResync = true;
