@@ -191,7 +191,8 @@ node scripts/verify-all.mjs
 
 ## 项目状态与路线
 
-- 当前版本 **2.9.1**，已发布到 [npm](https://www.npmjs.com/package/dsh-superfish)（MIT）。
+- 当前版本 **2.10.0**，已发布到 [npm](https://www.npmjs.com/package/dsh-superfish)（MIT）。
+- 2.10.0 新增：全新空库首次启动自动出厂预置——9 个 BOT（超级肥鱼 + 8 个岗位）、9 份职能、4 个执行器入口、8 个模型决策器与后台任务预算 20，开箱即可使用。
 - 活跃开发中（v3.1 反馈迭代）；版本号 2.9.x 为当前发布口径，功能集对应 v3.1。
 - 规划中：开箱即用的演示数据与新手上手指引。
 
