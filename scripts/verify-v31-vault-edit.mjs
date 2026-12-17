@@ -128,9 +128,38 @@ await test("T1. Static UX contracts: AI记忆库 rename, Ctrl+K title removal, g
   assert.ok(page.includes("/vault/docs") && page.includes("baseSha256"), "editor/trash APIs wired in page");
 
   const reader = readFileSync(join(srcRoot, "pages", "memory", "DocumentReader.tsx"), "utf8");
+  // Owner feedback: only ONE editor entry — edit the real Markdown source itself.
+  // 「编辑正文」 and its body-only client mode are retired; the PUT API still accepts source/body.
+  for (const f of files) {
+    const text = readFileSync(f, "utf8");
+    assert.equal(text.includes("编辑正文"), false, `retired「编辑正文」entry in ${relative(PLUGIN_DIR, f)}`);
+  }
+  assert.equal(/edit-body/.test(reader), false, "DocumentReader must not keep the edit-body mode or its dead code");
+  assert.equal(/splitFrontmatterLf|draftForMode/.test(reader), false, "body-only editor helpers must be removed");
+  assert.ok(reader.includes('type ViewMode = "read" | "source" | "edit-source"'), "ViewMode is read | source | edit-source");
+  assert.equal((reader.match(/beginEdit\("/g) ?? []).length, 1, "exactly one edit entry calls beginEdit");
+  assert.ok(reader.includes('beginEdit("edit-source")'), "the single edit button enters edit-source (whole raw Markdown)");
+  assert.equal((reader.match(/aria-label="编辑原文"/g) ?? []).length, 1, "exactly one edit button labelled 编辑原文");
+  assert.equal((reader.match(/aria-pressed=\{mode === "edit-source"\}/g) ?? []).length, 1, "only one toggle for the edit mode");
+  assert.ok(reader.includes('void leaveEdit("source")'), "clicking the edit button again returns to the read-only source view");
+  assert.ok(reader.includes('mode: "source"'), "PUT /vault/docs/:id/content must send mode: source");
+  assert.equal(/mode:\s*"body"/.test(reader), false, "client must never send mode: body");
+  assert.ok(reader.includes("/vault/docs/${encodeURIComponent(target.docId)}/content"), "PUT target remains /vault/docs/:id/content");
+  assert.ok(
+    reader.includes('doc.presence === "present" && doc.diskChanged !== true && typeof doc.sourceContent === "string"'),
+    "canEdit requires a present, non-diverged, readable raw source",
+  );
+  assert.ok(
+    reader.includes("doc.diskChanged === prev.diskChanged") && reader.includes("doc.sourceContent === prev.sourceContent"),
+    "clean reader adopts a later readable detail even when contentSha256 is unchanged",
+  );
+  assert.ok(
+    /const editDisabled = !canEdit \|\| status === "saving" \|\| status === "conflict"/.test(reader),
+    "edit button is disabled only while unreadable/saving/conflicted",
+  );
+  assert.ok(reader.includes("readOnly={!canEdit}"), "textarea must be read-only whenever the file is not editable");
   for (const needle of [
     "baseSha256",
-    'mode: currentMode === "edit-source" ? "source" : "body"',
     "VAULT_CONFLICT",
     "文件已被外部修改，请重新加载或保留当前文本",
     "重新加载（丢弃当前修改）",
@@ -141,7 +170,6 @@ await test("T1. Static UX contracts: AI记忆库 rename, Ctrl+K title removal, g
     "保存中…",
     "已保存",
     "保存失败",
-    "编辑正文",
     "编辑原文",
     "移入回收站",
   ]) {
@@ -176,6 +204,8 @@ await test("T1. Static UX contracts: AI记忆库 rename, Ctrl+K title removal, g
   const builtClient = readFileSync(join(PLUGIN_DIR, "lib", "client.js"), "utf8");
   assert.equal(builtClient.includes("共享记忆"), false, "built lib/client.js must not contain stale「共享记忆」");
   assert.ok(builtClient.includes("AI记忆库"), "built client must contain AI记忆库");
+  assert.equal(builtClient.includes("编辑正文"), false, "built lib/client.js must not contain retired「编辑正文」");
+  assert.ok(builtClient.includes("编辑原文"), "built client must contain the single「编辑原文」entry");
   assert.ok(builtClient.includes("atlas-tidal"), "built client must contain the inert tidal layer");
   assert.equal(builtClient.includes("联合检索（⌘K"), false, "built client must not promise Ctrl+K on the vault search button");
 });
