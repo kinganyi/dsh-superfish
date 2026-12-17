@@ -183,6 +183,25 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 - **L2**：五页 + `ProvenanceDrawer` 两跳溯源 + 命令搜索 + 双脑图谱；
 - 颜色/布局/文案遵循 DSH 官方 UI 设计语言；深浅色主题与窄屏适配。
 
+### 4.10 首次启动出厂预置（factory preset）
+
+全新空数据目录第一次启动时，`bootRuntime()`（`src/host/index.ts`）在构造引擎后调用 `engine.applyFactoryPresetOnFirstRun()`，把一套开箱即可用的班底一次性写入：
+
+- **9 个 BOT**：旗舰主脑「超级肥鱼」（`flagship-preset.ts` 的 prompt + when/expected/avoid）+ 8 个软件团队岗位 BOT（提示词与边界文案来自出厂数据模块 `src/domain/factory-preset.ts`）；
+- **9 份职能**：`super-agent-pm`（走统一四门首次发布）+ 5 份已发布岗位职能（`prd-writing`、`architecture-design`、`code-implementation`、`test-and-route`、`independent-review`）；`security-audit`（review）、`release-canary`（draft）、`delivery-retro`（draft）按原状态预置但不发布；每份职能挂载到对应 BOT；
+- **4 个执行器种子**：Codex CLI / Claude Code CLI / Kimi CLI（enabled）+ 飞书/Webhook 通道（disabled，等用户配置）；默认执行器清单见 `flagship-preset.ts` 的 `DEFAULT_EXECUTOR_SEEDS`；
+- **8 个模型决策器**：`distill / extract / review / assign / function_candidate / taste_distill / function_draft / memory_consolidate` 全部指向 `model:dsh-default`；
+- **全局后台任务预算**：`global = 20`；并显式写入 `default_bot`、`theme_mode=auto`、`evolution_rate_limit`（每域 3 条）等偏好。
+
+安全与边界：
+
+- 只在**空库**执行：如果已有任何 BOT 或职能，直接跳过、不写任何行（已有数据的用户升级不受影响）；
+- 写入 `factory_preset_v1` 标记，之后不再执行（即使用户后来删光 BOT 也不会重新灌入）；
+- 发布职能不经人手点击，但**不伪造人类**：事件 `factory.preset.applied` 与 `sf_audit` 以非人类 `plugin / factory-preset` 身份留痕（`recordedBy=boot:factory-preset`、`delegationRef=factory:preset-v1`）；
+- 不预置任何 allow 策略（保持 default-deny + owner 隐式放行）；不推送、不启动分析组自动运行、不写演示数据。
+
+`applyForTest()` 默认关闭该开关（`factoryPresetOnBoot: false`），验证套件 `scripts/verify-v31-factory-preset.mjs` 用 `factoryPresetOnBoot: true` 显式打开后逐项断言；该套件已注册进 `verify-all`。
+
 ## 5. 权限与治理模型
 
 - **default-deny** 六层：能力授权、审批门、职能发布、记忆准入、内容外发、受控写。
@@ -197,7 +216,7 @@ node scripts/typecheck.mjs          # tsc 6 严格类型检查
 node scripts/build.mjs              # tsdown 三入口打包 + 写入 lib/build-stamp.json
 node scripts/build-artifact-check.mjs  # 产物指纹与源码对齐
 node scripts/boundary-check.mjs     # 五条硬边界静态守卫
-node scripts/verify-all.mjs         # 全量门禁（28 组验证脚本 + 5 项共享门禁 = 61 项，双运行时）
+node scripts/verify-all.mjs         # 全量门禁（29 组验证脚本 + 5 项共享门禁 = 63 项，双运行时）
 ```
 
 - `verify-all.mjs` 在**系统 Node** 与 **DSH Electron 自带 Node** 两个运行时上分别跑，缺第二运行时默认 fail-closed。
