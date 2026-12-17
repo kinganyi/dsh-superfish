@@ -54,6 +54,17 @@ export function normalizePathKey(raw: string): string {
 }
 
 /**
+ * Comparison key used to dedupe evidence roots (explicit artifacts roots + session workspaces):
+ * normalized path, with full case folding on Windows drive / UNC paths (NTFS is case-insensitive).
+ * POSIX paths keep their case.
+ */
+export function comparablePathKey(raw: string): string {
+  const key = normalizePathKey(raw);
+  if (!key) return "";
+  return /^[A-Za-z]:\//.test(key) || key.startsWith("//") ? key.toLowerCase() : key;
+}
+
+/**
  * Normalizes a policy constraint path (relative or absolute) for case-insensitive prefix matching
  * in `executors-policy.ts`.
  */

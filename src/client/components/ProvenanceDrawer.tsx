@@ -1,7 +1,7 @@
 import { useDialog } from "../hooks/useDialog.ts";
 /**
  * Global 2-Hop Provenance Drawer (`src/client/components/ProvenanceDrawer.tsx`).
- * Accessible from ANY console page or Cmd/Ctrl+K search hit.
+ * Accessible from ANY console page or a federated-search hit.
  * Supports `admission` provenance nodes, full-text + neighbor context rendering for
  * `corpus_segment` nodes, and 100% natural-Chinese node/edge labeling.
  */

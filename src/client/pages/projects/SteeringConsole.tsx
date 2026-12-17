@@ -4,15 +4,17 @@ import { Feedback } from "../../components/Feedback.tsx";
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   fetchSuperfish, jsonRequestInit, type BotBriefDto, type ProjectMembershipDto, type RoomDto,
-  type RoomMessageAttachmentDto, type RoomMessageDto, type StreamDto,
+  type RoomMessageAttachmentDto, type RoomMessageDto, type RoomSessionLinkDto, type StreamDto,
 } from "../../api.ts";
 import { Glyph } from "../../components/Icons.tsx";
 import { SfGlassModal } from "../../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
 import { formatIso } from "../../utils/format.ts";
 import { createEnterHandler, isImeComposing } from "../../utils/keyboard.ts";
+import { sessionOpenFailure, type OpenSessionHandler } from "../../utils/sessionOpen.ts";
 import { ChatComposer, emptyDraft, type ChatDraft, type DraftPatch } from "./ChatComposer.tsx";
 import { ChatMessage, shortThreadTag } from "./ChatMessage.tsx";
+import { roomSessionLinkState } from "./roomSessionLinks.ts";
 import { steeringStyles } from "./steeringStyles.ts";
 import { hasSteeringDraftContent, loadSteeringDraft, saveSteeringDraft } from "./steeringDrafts.ts";
 
@@ -75,7 +77,7 @@ export function SteeringConsole(props: {
   readonly messages: readonly RoomMessageDto[];
   readonly onMessagesChanged: () => Promise<void> | void;
   readonly onProjectChanged: () => Promise<void> | void;
-  readonly openSession?: (sessionId: string) => void;
+  readonly openSession?: OpenSessionHandler;
   readonly focus: boolean;
   readonly onToggleFocus: () => void;
   readonly onError: (err: { readonly code: string; readonly message: string }) => void;
@@ -225,9 +227,10 @@ export function SteeringConsole(props: {
   }
 
   async function send() {
-    const { body, kind, recipient, attachments, reply } = draft;
+    const { body, recipient, attachments, reply } = draft;
     if (!roomId || sending || (!body.trim() && !attachments.length) || attachments.some(att => !att.dataUrl)) return;
-    const payload: Record<string, unknown> = { body: body.trim() || "（图片）", kind };
+    // Human steering messages are plain broadcasts: the server defaults the category to broadcast.
+    const payload: Record<string, unknown> = { body: body.trim() || "（图片）" };
     if (attachments.length) payload.attachments = attachments;
     if (main) {
       if (reply) payload.threadId = reply.threadId;
@@ -266,6 +269,27 @@ export function SteeringConsole(props: {
     }
     props.onNotice("已重新尝试向目标成员投递该条推进消息");
     await Promise.all([props.onMessagesChanged(), props.onProjectChanged()]);
+  };
+
+  const openRoomSession = (link: RoomSessionLinkDto): void => {
+    const state = roomSessionLinkState(link);
+    if (state.reason || !link.hostSessionId) {
+      props.onNotice("无法前往对话：" + (state.reason || "原会话不可用"));
+      return;
+    }
+    if (!props.openSession) {
+      props.onError({ code: "OPEN_SESSION_UNAVAILABLE", message: "无法前往对话：当前环境不支持打开宿主对话" });
+      return;
+    }
+    let failure: string | null = null;
+    try {
+      failure = sessionOpenFailure(props.openSession(link.hostSessionId));
+    } catch (err) {
+      failure = err instanceof Error && err.message ? err.message : "宿主会话不存在或已归档";
+    }
+    if (failure) {
+      props.onError({ code: "OPEN_SESSION_FAILED", message: "无法前往对话：" + failure });
+    }
   };
 
 
@@ -344,7 +368,7 @@ export function SteeringConsole(props: {
                     main={main} filtered={threadId === tid} busy={busy} retrying={retryingId === m.messageId}
                     onFilter={() => setThreadFilter(threadId === tid ? null : { room: roomId, id: tid })}
                     onReply={() => update({ reply: { threadId: tid, snippet: m.body.replace(/\s+/g, " ").slice(0, 72) } })}
-                    onPreview={setPreview} onRetry={() => void handleRetry(m.messageId)} openSession={props.openSession} />
+                    onPreview={setPreview} onRetry={() => void handleRetry(m.messageId)} onOpenSession={openRoomSession} />
                 </Fragment>;
               })}
             </div>

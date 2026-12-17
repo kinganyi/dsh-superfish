@@ -14,6 +14,7 @@ import { Glyph, SuperfishBrandMark } from "./components/Icons.tsx";
 import { ErrorBanner, StatusDot } from "./components/Primitives.tsx";
 import { peekSuperfishCache, uiMemory } from "./cache.ts";
 import { isImeComposing } from "./utils/keyboard.ts";
+import type { OpenSessionHandler } from "./utils/sessionOpen.ts";
 import {
   detectDshDarkMode,
   resolvePalette,
@@ -41,7 +42,7 @@ export { CONSOLE_TABS, type ConsoleTabId } from "./navigation.ts";
 export { SuperfishBrandMark };
 
 export function SuperfishMainPanel(props: {
-  readonly openSession?: (sessionId: string) => void;
+  readonly openSession?: OpenSessionHandler;
 } = {}): ReactNode {
   // Restore the last visited tab from the module-level UI memory so returning
   // from a DSH conversation lands exactly where the human left off.
@@ -119,24 +120,6 @@ export function SuperfishMainPanel(props: {
   const openSearchPalette = useCallback((): void => {
     setProvenanceTarget(null);
     setSearchOpen(true);
-  }, []);
-
-  // Global Cmd/Ctrl+K shortcut for instant federated search
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const onKeyDown = (e: KeyboardEvent): void => {
-      if (isImeComposing(e) || !rootRef.current?.getClientRects().length) return;
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        setSearchOpen((prev) => {
-          const next = !prev;
-          if (next) setProvenanceTarget(null);
-          return next;
-        });
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
   // Sync live with DSH document.body[data-ds-dark-theme], documentElement[data-ds-theme-source,style], and OS matchMedia
@@ -383,8 +366,8 @@ export function SuperfishMainPanel(props: {
               );
             })}
           </nav>
-          <button className="sf-finder" type="button" onClick={openSearchPalette} aria-label="联合检索" aria-keyshortcuts="Control+k Meta+k">
-            <Glyph name="search" /><span>联合检索</span><kbd>Ctrl K</kbd>
+          <button className="sf-finder" type="button" onClick={openSearchPalette} aria-label="联合检索">
+            <Glyph name="search" /><span>联合检索</span>
           </button>
           <button type="button" className="sf-density" aria-label="紧凑模式" aria-pressed={compact}
             title={compact?"展开插画页头":"紧凑模式 · 收起插画页头"}
@@ -506,7 +489,7 @@ export function SuperfishMainPanel(props: {
           </button>
           {overview && <span className="sf-totals">项目 {overview.counts.projects}　记忆 {overview.counts.memories}　文档 {overview.counts.vaultDocs}　BOT {overview.counts.bots}</span>}
           {activeTab !== "home" && <button type="button" className="sf-quick-call" onClick={() => setQuick(true)}><Glyph name="chat" size={14}/>与 SuperFish 对话</button>}
-          <span className="sf-hints">{loading ? "同步中…" : "Ctrl K  联合检索　 ·　 Esc  关闭弹窗"}</span>
+          <span className="sf-hints">{loading ? "同步中…" : "Esc  关闭弹窗"}</span>
         </div>
       </footer>
 

@@ -421,15 +421,59 @@ export async function respondDomain<T>(
   okStatus: number = 200,
 ): Promise<void> {
   if (!result.ok) {
+    const krUnprocessable = new Set([
+      "ARTIFACT_AREA_NOT_BOUND",
+      "OUTSIDE_ARTIFACT_AREA",
+      "NOT_A_FILE",
+      "EMPTY_FILE",
+      "TOO_LARGE",
+      "HASH_FAILED",
+      "INVALID_LINK_TARGET",
+      "INVALID_ARTIFACT_PATH",
+      "KR_EVIDENCE_CHANGED",
+      "ARTIFACT_ROOT_NOT_FOUND",
+      "ARTIFACT_ROOT_NOT_DIRECTORY",
+    ]);
+    const krConflict = new Set([
+      "KR_VERSION_CONFLICT",
+      "PROPOSAL_NOT_PENDING",
+      "KR_STATE_CONFLICT",
+      "KR_ACHIEVED_REOPEN_REQUIRED",
+      "KR_DELIVERY_NOT_PENDING",
+      "DELIVERY_NOT_PENDING",
+      "DELIVERY_INVALID",
+    ]);
+    const patrolConflict = new Set([
+      "REMINDER_STALE",
+      "FOLLOWUP_CLOSED",
+      "FOLLOWUP_STATE_CONFLICT",
+      "KR_NOT_NUDGEABLE",
+      "NUDGE_RECIPIENT_UNAVAILABLE",
+      "NO_ASSIGNEE",
+    ]);
+    const patrolRateLimited = new Set(["URGE_COOLDOWN", "URGE_LIMIT"]);
     const codeStatus =
       result.code.endsWith("NOT_FOUND")
         ? 404
         : result.code === "POLICY_DENIED" || result.code === "HUMAN_GATE_REQUIRED" || result.code === "HUMAN_GATE_VIOLATION"
+            || result.code === "ROLE_PERMISSION_DENIED" || result.code === "OWNER_REQUIRED"
+            || result.code === "FOLLOWUP_ASSIGNEE_MISMATCH"
           ? 403
           // v2.6: `DECIDER_IN_USE` (a `running` AI task still references the decider) is a state
           // conflict, exactly like an immutable published revision — 409, never 400.
-          : result.code === "PUBLISHED_REVISION_IMMUTABLE" || result.code === "DECIDER_IN_USE"
+          : result.code === "PUBLISHED_REVISION_IMMUTABLE"
+            || result.code === "DECIDER_IN_USE"
+            || result.code === "BOT_NAME_CONFLICT"
+            || result.code === "SESSION_ALREADY_BOUND"
+            || result.code === "ROLE_SLOT_CONFLICT"
+            || result.code === "VAULT_DOC_NOT_MISSING"
+            || krConflict.has(result.code)
+            || patrolConflict.has(result.code)
             ? 409
+          : patrolRateLimited.has(result.code)
+            ? 429
+          : krUnprocessable.has(result.code)
+            ? 422
           : 400;
     sendJson(res, codeStatus, envelope(startedMs, false, null, { code: result.code, message: result.message }));
     return;

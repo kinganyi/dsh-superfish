@@ -12,7 +12,7 @@
  *     through `src/**`, so a build that silently misses a file cannot pass.
  *
  * Coverage:
- *   T1. PRAGMA tuning + the 3 pure-index migrations (control v11 / memory v7 / corpus v4),
+ *   T1. PRAGMA tuning + the 3 pure-index migrations (control v14 / memory v8 / corpus v4),
  *       `sqlite_stat1`, `cache_size` / `temp_store` and `foreign_key_check` = 0.
  *   T2. Query-plan anti-regression (`EXPLAIN QUERY PLAN`) on the six hottest reads.
  *   T3. `EngineCache` strong consistency + cross-connection `PRAGMA data_version` fallback.
@@ -195,7 +195,7 @@ const V26_CORPUS_INDEXES = [
 ];
 
 // ── T1 · PRAGMA tuning + the 3 pure-index migrations ─────────────────────────
-await test("T1. 3 pure-index migrations (control v12 / memory v7 / corpus v4) + PRAGMA tuning + sqlite_stat1", () => {
+await test("T1. 3 index-heavy migrations (control v14 / memory v8 / corpus v4) + PRAGMA tuning + sqlite_stat1", () => {
   const dir = makeTempDir("t1-pragma");
   let st = null;
   try {
@@ -215,8 +215,13 @@ await test("T1. 3 pure-index migrations (control v12 / memory v7 / corpus v4) + 
     // sf_function_revisions boundary snapshot columns), moving control 10 -> 11.
     // v3.0 honest steering receipts added `0012_v30_steering_delivery_honesty.sql`
     // (queued/unavailable delivery_status values via lossless sf_room_messages rebuild), moving control 11 -> 12.
-    assert.equal(health.control.version, 12, `control must be exactly v12 (0012_v30_steering_delivery_honesty), got ${health.control.version}`);
-    assert.equal(health.memory.version, 7, `memory must be exactly v7 (0007_v29_admission_note_and_ai_delegation), got ${health.memory.version}`);
+    // v3.1 KR governance added `0013_v31_kr_governance.sql` (KR proposals/deliveries + KR/root columns),
+    // moving control 12 -> 13; patrol follow-ups added `0014_v31_patrol_followups.sql`
+    // (sf_patrol_followups / sf_patrol_followup_urges), moving control 13 -> 14.
+    assert.equal(health.control.version, 14, `control must be exactly v14 (0014_v31_patrol_followups), got ${health.control.version}`);
+    // v3.1 vault editor added `memory/0008_v31_vault_trash.sql` (vault_trash / vault_trash_versions),
+    // moving memory 7 -> 8. Corpus is unchanged by that line.
+    assert.equal(health.memory.version, 8, `memory must be exactly v8 (0008_v31_vault_trash), got ${health.memory.version}`);
     assert.equal(health.corpus.version, 4, `corpus must be exactly v4 (0004_v26_perf_indexes), got ${health.corpus.version}`);
 
     const handleSets = [
@@ -267,11 +272,11 @@ await test("T1. 3 pure-index migrations (control v12 / memory v7 / corpus v4) + 
       assert.equal(String(scalar(db, "PRAGMA integrity_check")), "ok", `${label}: integrity_check must be ok`);
     }
 
-    // The table-level schema edition must NOT be bumped by an index-only release.
+    // v3.1 KR governance bumps control schema_edition to v3.1-unified; memory stayed at v2.5-unified.
     assert.equal(
       String(scalar(st.controlDb, "SELECT value FROM sf_meta WHERE key = 'schema_edition'")),
-      "v2.5-unified",
-      "control schema_edition must stay v2.5-unified for a pure-index migration",
+      "v3.1-unified",
+      "control schema_edition must be v3.1-unified after 0013_v31_kr_governance",
     );
     assert.equal(
       String(scalar(st.memoryDb, "SELECT value FROM mem_meta WHERE key = 'schema_edition'")),

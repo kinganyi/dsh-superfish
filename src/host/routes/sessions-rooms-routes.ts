@@ -6,6 +6,7 @@ import {
   validateRoomMessageAttachments,
 } from "../room-attachment-validation.ts";
 import { SAFE_ID_RE, type RouteContext } from "../route-helpers.ts";
+import { readArchivedSessionSet } from "../host-ctx.ts";
 
 export async function tryHandleSessionsRoomsRoutes(rctx: RouteContext): Promise<boolean> {
   const { method, subpath, seg, sp, isOwner, deps } = rctx;
@@ -98,7 +99,15 @@ export async function tryHandleSessionsRoomsRoutes(rctx: RouteContext): Promise<
 
   if (method === "GET" && seg.length === 3 && seg[0] === "rooms" && seg[2] === "messages" && SAFE_ID_RE.test(seg[1]!)) {
     const limit = Number(sp.get("limit") ?? 60);
-    await rctx.respondDomain(deps.engine.listRoomMessages(seg[1]!, Number.isFinite(limit) ? limit : 60));
+    const res = deps.engine.listRoomMessages(seg[1]!, Number.isFinite(limit) ? limit : 60);
+    if (!res.ok) {
+      await rctx.respondDomain(res);
+      return true;
+    }
+    // v2.10: attach "go to conversation" links (one batch lookup; archived/missing marked unavailable).
+    const archivedSet = readArchivedSessionSet(rctx.getWorkspaceRegistry?.());
+    const linked = res.data.length > 0 ? deps.engine.attachRoomSessionLinks(res.data, archivedSet) : null;
+    await rctx.respondDomain(linked?.ok ? linked : res);
     return true;
   }
 

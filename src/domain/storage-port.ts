@@ -61,6 +61,27 @@ import type {
   ProjectMembershipView,
   RoomSteeringHopStats,
 } from "./project-governance.ts";
+import type {
+  KrAcceptDeliveryStoreResult,
+  KrAdoptLegacyStoreInput,
+  KrCreateStoreInput,
+  KrDeliverySubmitStoreInput,
+  KrDeliveryView,
+  KrNudgeCandidateView,
+  KrProposalCreateInput,
+  KrProposalEdits,
+  KrProposalStatus,
+  KrProposalView,
+  KrSettleProposalStoreResult,
+  KrUpdateDefinitionStoreInput,
+} from "./kr-governance.ts";
+import type {
+  PatrolCloseReason,
+  PatrolFollowupInsertInput,
+  PatrolFollowupStatus,
+  PatrolFollowupView,
+  PatrolUrgeView,
+} from "./patrol-followups.ts";
 import type { ObservedSummary, UtilityScore } from "./function-scorecard.ts";
 
 export interface AnalysisBatchReport extends AnalysisBatchItems {
@@ -120,6 +141,7 @@ import type {
   AiDelegationView,
   DecisionProposalView,
   EvolutionInboxView,
+  EvolutionSignalsPageView,
   MarkSessionAnalystResult,
   PendingApprovalCardView,
   VaultCategoryVocabularyItem,
@@ -135,9 +157,15 @@ import type {
   MemoryEntryView,
   PushCandidate,
   VaultBrokenLinkView,
+  VaultDocCreateResult,
   VaultDocDetailView,
+  VaultDocEditResult,
   VaultDocSummaryView,
   VaultImportBatchView,
+  VaultTrashEntryView,
+  VaultTrashPurgeResult,
+  VaultTrashRestoreResult,
+  VaultTrashResult,
 } from "./vault-push.ts";
 import type { InjectContextMode, MemoryDecayClass, MemoryScopeKind } from "./memory-scope.ts";
 import type { TimelineMeasure } from "./timeline.ts";
@@ -258,6 +286,8 @@ export interface AssignProjectRoleInput {
   readonly role: ProjectMemberRole;
   readonly streamId?: string | null;
   readonly sessionUid?: string | null;
+  /** v3.1 — explicit session title (会话名); mandatory on every provisioning entry. */
+  readonly sessionTitle?: string | null;
   readonly presetId?: string | null;
   readonly title?: string;
   readonly assignedBy: string;
@@ -474,12 +504,28 @@ export interface StoragePort {
   deleteProject(projectKey: string): DeleteProjectResult | null;
   bindProjectRoot(projectKey: string, rootPath: string | null): ProjectSummaryView | null;
   listProjectRoots(projectId: string): readonly ProjectRootView[];
+  /**
+   * v3.1 KR evidence: materialize a project session's own workspace cwd as a real
+   * `sf_project_roots` row so path evidence can reference a stable `rootId` (FK).
+   * Idempotent by project + normalized path: an existing root row is reused regardless of
+   * its purpose; otherwise inserts purpose='artifacts' with a label such as 「会话工作区」.
+   * Returns null when the path is not an existing absolute directory (or project missing).
+   * Never called from read paths — only submit / accept / reverify materialize.
+   */
+  ensureSessionWorkspaceRoot(projectId: string, path: string, label?: string): ProjectRootView | null;
+  /**
+   * All project-bound sessions' non-empty cwds (including closed / archived history),
+   * active-first then most-recently-seen, deduped by normalized path. Used to derive the
+   * default KR evidence roots from each session's own workspace.
+   */
+  listProjectSessionWorkspaceCwds(projectId: string): readonly string[];
   addProjectRoot(params: {
     readonly projectKey: string;
     readonly path: string;
     readonly label?: string;
     readonly streamId?: string | null;
     readonly addedBy: string;
+    readonly purpose?: "workspace" | "artifacts";
   }): ProjectRootView | null;
   removeProjectRoot(projectKey: string, rootId: string): boolean;
   createStream(params: {
@@ -490,6 +536,8 @@ export interface StoragePort {
     readonly weight?: number;
     readonly actorId: string;
   }): StreamView | null;
+  /** v3.1 compensation: hard-delete a just-created stream (leader provisioning rollback only). */
+  deleteStream(projectKey: string, streamId: string): boolean;
   updateStreamLeader(projectKey: string, streamId: string, leaderBotId: string | null, leaderSessionUid?: string | null): StreamView | null;
   setProjectGovernance(
     projectKey: string,
@@ -561,6 +609,8 @@ export interface StoragePort {
   ): boolean;
   listSessions(filter?: { readonly projectId?: string | null; readonly unassignedOnly?: boolean }): readonly SessionView[];
   listSessionsByBot(botId: string): readonly SessionView[];
+  /** v2.10: unfiltered batch lookup for steering session links (includes archived rows). */
+  listSessionsForLinks(query: { readonly sessionUids?: readonly string[]; readonly hostSessionIds?: readonly string[] }): readonly SessionView[];
   claimSessionToProject(sessionUid: string, projectId: string, streamId?: string | null): SessionView | null;
   unclaimSessionFromProject(sessionUid: string): SessionView | null;
   switchSessionBot(sessionUid: string, botId: string): SessionView | null;
@@ -624,6 +674,110 @@ export interface StoragePort {
     note?: string,
   ): { readonly proposal: GoalProposalView; readonly appliedDoc: DocRecordView | null } | null;
 
+  // ── v3.1 KR governance: Owner-gated definitions & delivery evidence references ──
+  getKeyResult(krId: string): ProjectKeyResultView | null;
+  listKrProposals(projectKeyOrId: string, status?: KrProposalStatus): readonly KrProposalView[];
+  getKrProposal(proposalId: string): KrProposalView | null;
+  createKrProposal(params: KrProposalCreateInput): KrProposalView | null;
+  rejectKrProposal(proposalId: string, actorId: string, note: string): KrProposalView | null;
+  settleKrProposalApproval(
+    proposalId: string,
+    actorId: string,
+    edits: KrProposalEdits | null,
+    note: string,
+  ): KrSettleProposalStoreResult | null;
+  adoptLegacyKr(
+    params: KrAdoptLegacyStoreInput,
+  ): { readonly proposal: KrProposalView; readonly keyResult: ProjectKeyResultView } | null;
+  createKr(params: KrCreateStoreInput): ProjectKeyResultView | null;
+  updateKrDefinition(params: KrUpdateDefinitionStoreInput): ProjectKeyResultView | null;
+  getKrDelivery(deliveryId: string): KrDeliveryView | null;
+  listKrDeliveries(krId: string): readonly KrDeliveryView[];
+  listKrDeliveriesByProject(projectId: string): readonly KrDeliveryView[];
+  submitKrDeliveryRow(
+    params: KrDeliverySubmitStoreInput,
+  ): { readonly delivery: KrDeliveryView; readonly keyResult: ProjectKeyResultView };
+  acceptKrDeliveryRow(params: {
+    readonly krId: string;
+    readonly deliveryId: string;
+    readonly actorId: string;
+    readonly note: string;
+  }): KrAcceptDeliveryStoreResult;
+  rejectKrDeliveryRow(params: {
+    readonly krId: string;
+    readonly deliveryId: string;
+    readonly actorId: string;
+    readonly note: string;
+  }): { readonly delivery: KrDeliveryView; readonly keyResult: ProjectKeyResultView };
+  withdrawKrDeliveryRow(params: {
+    readonly deliveryId: string;
+    readonly actorId: string;
+  }): { readonly delivery: KrDeliveryView; readonly keyResult: ProjectKeyResultView };
+  updateKrDeliveryCheck(
+    deliveryId: string,
+    patch: { readonly validationStatus: "valid" | "invalid"; readonly validation: Record<string, unknown>; readonly checkedAt: string },
+  ): KrDeliveryView | null;
+  retireKrRow(params: { readonly krId: string; readonly actorId: string }): ProjectKeyResultView | null;
+  reopenKrRow(params: { readonly krId: string; readonly actorId: string }): ProjectKeyResultView | null;
+  listKrNudgeCandidates(
+    projectKeyOrId: string | null,
+    options?: { readonly now?: string; readonly staleAfterHours?: number },
+  ): readonly KrNudgeCandidateView[];
+
+  // ── v3.1 Patrol follow-ups (persistent, owner-gated) ─────────────────────
+  getPatrolFollowup(followupId: string): PatrolFollowupView | null;
+  getActivePatrolFollowup(projectId: string, conditionKey: string): PatrolFollowupView | null;
+  listPatrolFollowups(
+    projectId: string,
+    options?: { readonly status?: "active" | "all" },
+  ): readonly PatrolFollowupView[];
+  listPatrolFollowupUrges(followupId: string): readonly PatrolUrgeView[];
+  insertPatrolFollowup(input: PatrolFollowupInsertInput): PatrolFollowupView | null;
+  insertPatrolFollowupUrge(params: {
+    readonly followupId: string;
+    readonly urgeNo: number;
+    readonly messageId: string | null;
+    readonly actorId: string;
+    readonly createdAt: string;
+  }): void;
+  updatePatrolFollowupAfterMessage(params: {
+    readonly followupId: string;
+    readonly messageId: string;
+    readonly threadId: string;
+    readonly urgeCount: number;
+    readonly lastUrgedAt: string;
+    readonly status: PatrolFollowupStatus;
+    readonly updatedAt: string;
+  }): void;
+  updatePatrolFollowupDeliveryState(params: {
+    readonly followupId: string;
+    readonly status?: PatrolFollowupStatus;
+    readonly lastDeliveryStatus: string | null;
+    readonly lastError: string | null;
+    readonly updatedAt: string;
+  }): void;
+  updatePatrolFollowupResponse(params: {
+    readonly followupId: string;
+    readonly status: "goal_formed" | "explained";
+    readonly goalRefKind: "key_result" | null;
+    readonly goalRefId: string | null;
+    readonly explanation: string;
+    readonly responseByBotId: string;
+    readonly responseAt: string;
+    readonly responseMessageId: string | null;
+    readonly threadId?: string | null;
+    readonly lastDeliveryStatus: string | null;
+    readonly lastError: string | null;
+    readonly updatedAt: string;
+  }): void;
+  closePatrolFollowupRow(params: {
+    readonly followupId: string;
+    readonly actorId: string;
+    readonly closeReason: PatrolCloseReason;
+    readonly closeNote: string;
+    readonly closedAt: string;
+  }): boolean;
+
   // ── M2: BOT x Function Binary Ontology, Writers, Cases & Skills ─────────
   listBots(): readonly BotDetailView[];
   getBotDetail(botId: string): BotDetailView | null;
@@ -653,6 +807,8 @@ export interface StoragePort {
     },
     actorId: string,
   ): BotDetailView | null;
+  /** v3.1 owner-only BOT rename: updates `sf_bots.name` only (never bumps version). */
+  renameBot(botId: string, name: string): BotDetailView | null;
   freezeBotAvoid(botId: string, actorId: string): BotDetailView | null;
   setFlagshipBot(botId: string): BotDetailView | null;
   acquireBotWriter(botId: string, sessionUid: string, ttlMs?: number):
@@ -846,6 +1002,34 @@ export interface StoragePort {
   }): VaultImportBatchView;
   listVaultImportBatches(): readonly VaultImportBatchView[];
   rollbackVaultImportBatch(batchId: string, reason: string): VaultImportBatchView | null;
+  // v3.1 Personal Knowledge Base editor & owner trash (all mutations are owner-gated at the engine)
+  createVaultDoc(params: {
+    readonly relPath: string;
+    readonly content: string;
+    readonly aiVisible?: boolean;
+    readonly actorId: string;
+  }): VaultDocCreateResult;
+  updateVaultDocContent(params: {
+    readonly docId: string;
+    readonly baseSha256: string;
+    readonly content: string;
+    readonly mode: "source" | "body";
+    readonly actorId: string;
+  }): VaultDocEditResult;
+  trashVaultDoc(params: {
+    readonly docId: string;
+    readonly baseSha256?: string;
+    readonly reason?: string;
+    readonly actorId: string;
+  }): VaultTrashResult;
+  listVaultTrash(): readonly VaultTrashEntryView[];
+  restoreVaultTrash(trashId: string, actorId: string): VaultTrashRestoreResult;
+  purgeVaultTrash(params: {
+    readonly trashId: string;
+    readonly confirm: boolean;
+    readonly reason?: string;
+    readonly actorId: string;
+  }): VaultTrashPurgeResult;
   listVaultTags(limit?: number): readonly VaultTagStatView[];
   backfillVaultTags(): VaultTagBackfillResult;
   linkMemories(input: LinkMemoriesInput): LinkMemoriesResult;
@@ -883,6 +1067,8 @@ export interface StoragePort {
   /** v2.7 B1 — ready proposals for one proposer (used by the analysis-batch ready dispatch). */
   listReadyProposalsByProposer(proposedBy: string, limit?: number): readonly DecisionProposalView[];
   getEvolutionInbox(): EvolutionInboxView;
+  /** KPI-2: cumulative distilled-signal page (same predicate as the inbox tab counter). */
+  listDistilledSignals(params?: { readonly limit?: number; readonly offset?: number }): EvolutionSignalsPageView;
   adoptProposal(params: {
     readonly proposalId: string;
     readonly editedTitle?: string;

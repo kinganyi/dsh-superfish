@@ -873,6 +873,41 @@ export class M2BotsFunctionsStore {
     return this.getBotDetail(botId)!;
   }
 
+  /**
+   * v3.1 owner-only BOT rename. Updates ONLY `sf_bots.name` (never active_version / persona /
+   * avoid_frozen). Same-scope name collisions raise `BOT_NAME_CONFLICT`.
+   */
+  renameBot(botId: string, name: string): BotDetailView | null {
+    const clean = typeof name === "string" ? name.trim() : "";
+    if (!clean) throw new Error("BOT_NAME_REQUIRED: BOT 名称不能为空");
+    const ok = inImmediateTx(this.db, () => {
+      const row = this.db
+        .prepare("SELECT bot_id, name, scope_kind, scope_id FROM sf_bots WHERE bot_id = ?")
+        .get(botId);
+      if (!row) return false;
+      if (String(row.name) === clean) return true;
+      const conflict = this.db
+        .prepare(
+          "SELECT bot_id FROM sf_bots WHERE name = ? AND scope_kind = ? AND scope_id = ? AND bot_id <> ? LIMIT 1",
+        )
+        .get(clean, String(row.scope_kind), String(row.scope_id), botId);
+      if (conflict) {
+        throw new Error(`BOT_NAME_CONFLICT: 同一作用域内已存在同名 BOT「${clean}」`);
+      }
+      try {
+        this.db.prepare("UPDATE sf_bots SET name = ? WHERE bot_id = ?").run(clean, botId);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/UNIQUE constraint failed/i.test(msg)) {
+          throw new Error(`BOT_NAME_CONFLICT: 同一作用域内已存在同名 BOT「${clean}」`);
+        }
+        throw err;
+      }
+      return true;
+    });
+    return ok ? this.getBotDetail(botId) : null;
+  }
+
   updateBotVersion(botId: string, input: UpdateBotVersionInput, actorId: string): BotDetailView | null {
     const existing = this.getBotDetail(botId);
     if (!existing) return null;

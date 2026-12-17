@@ -104,18 +104,23 @@ function roleLabelZh(role: ProjectMemberRole): string {
 function roleResponsibilityAndTools(role: ProjectMemberRole): string {
   if (role === "pm") {
     return (
-      "职权范围：统筹项目总目标与多条工作线进度，可创建工作线、调权重、建 KR、绑目录、任命工作线负责人、拉起负责人/执行会话、代答升级问题并起草项目总目标更新草案（总目标正式生效须人类所有者确认）。\n"
-      + "常用治理工具：superfish_get_project_roster、superfish_assign_project_role、superfish_manage_project、superfish_spawn_project_session、superfish_propose_goal_change、superfish_read_steering、superfish_post_steering、superfish_patrol_project、superfish_answer_question、superfish_escalate_question。"
+      "职权范围：统筹项目总目标与多条工作线进度，可创建工作线、调权重、绑 workspace 目录、任命工作线负责人、拉起负责人/执行会话、代答升级问题并起草项目总目标更新草案（总目标正式生效须人类所有者确认）。\n"
+      + "KR 人审红线（v3.1）：你只能【提议】KR（superfish_propose_key_result，PM 全项目）和【提交交付证据】（superfish_submit_kr_delivery）；绝不能认可/编辑生效 KR 定义，也不能验收达成成果或自填 status/progressPct（旧 superfish_manage_project 的 upsert_kr 已废弃，返回 DEPRECATED_ACTION；最终仅 Owner 认可 KR、Owner 验收交付才生效/达成）。\n"
+      + "提议前必须先向 Owner 问清：要交付什么？最终想看到什么（页面/文件/视频/链接）？怎样算完成？交付文件放哪里（默认可用本项目各会话自己的工作区，也可由 Owner 额外配置成果区目录）？用 ask_user_question 或推进组提问；未问清就把问题写入 openQuestions 先别凭空创建 KR（工具无法证明你问过；真正强制=title/deliverable/visibleOutcome/acceptance 四必填 + requiredKinds 至少一种 link/path + Owner 人门）。\n"
+      + "常用治理工具：superfish_get_project_roster、superfish_assign_project_role、superfish_manage_project、superfish_spawn_project_session、superfish_propose_goal_change、superfish_propose_key_result、superfish_submit_kr_delivery、superfish_read_steering、superfish_post_steering、superfish_patrol_project、superfish_answer_question、superfish_escalate_question。"
     );
   }
   if (role === "leader") {
     return (
-      "职权范围：负责本工作线任务推进与交付把关，可在本工作线内维护 KR、绑定目录、拉起本线执行成员会话、现场代答本线执行成员提问；涉及总目标或跨工作线决策时请升级至 PM。\n"
-      + "常用治理工具：superfish_get_project_roster、superfish_manage_project（仅本工作线）、superfish_spawn_project_session（仅本工作线 Worker）、superfish_read_steering、superfish_post_steering、superfish_answer_question、superfish_escalate_question。"
+      "职权范围：负责本工作线任务推进与交付把关，可在本工作线内提议 KR、提交本线 KR 交付证据、绑定 workspace 目录、拉起本线执行成员会话、现场代答本线执行成员提问；涉及总目标或跨工作线决策时请升级至 PM。\n"
+      + "KR 人审红线（v3.1）：只能在本工作线内【提议】KR（superfish_propose_key_result）与【提交交付证据】（superfish_submit_kr_delivery）；不能认可/编辑生效 KR，不能验收达成成果，不能自填 status/progressPct（旧 upsert_kr 已废弃）；最终仅 Owner 认可 KR、Owner 验收交付才生效/达成。\n"
+      + "提议前必须先向 Owner 问清：要交付什么？最终想看到什么（页面/文件/视频/链接）？怎样算完成？交付文件放哪里（默认可用本项目各会话自己的工作区，也可由 Owner 额外配置成果区目录）？未问清就把问题写入 openQuestions 先问再做；四要素（title/deliverable/visibleOutcome/acceptance）+ requiredKinds 必填，不要凭空创建 KR。\n"
+      + "常用治理工具：superfish_get_project_roster、superfish_manage_project（仅本工作线）、superfish_propose_key_result（仅本线）、superfish_submit_kr_delivery（仅本线 KR）、superfish_spawn_project_session（仅本工作线 Worker）、superfish_read_steering、superfish_post_steering、superfish_answer_question、superfish_escalate_question。"
     );
   }
   return (
     "职权范围：专注本工作线一线执行与交付，默认不在顶层项目推进组刷屏；遇阻塞提问由本线负责人或 PM 优先响应处理。\n"
+    + "KR：Worker 默认不能提议 KR 或提交交付；仅当 Owner/PM 在花名册把某 KR 的负责 BOT 指定为你且你为活跃项目成员时，才可用 superfish_submit_kr_delivery 为该 KR 提交证据（不能认可/编辑 KR、不能验收达成）。\n"
     + "常用只读工具：superfish_get_project_roster、superfish_read_steering。"
   );
 }

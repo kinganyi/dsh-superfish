@@ -1,13 +1,14 @@
 import { BusyLabel } from "../../components/BusyLabel.tsx";
-import { useState, type ReactNode } from "react";
+import { useId, useState, type ReactNode } from "react";
 import type {
-  BotBriefDto, ProjectMembershipDto, RoomMessageAttachmentDto, RoomMessageDto, SteeringTargetReceiptDto, StreamDto,
+  BotBriefDto, ProjectMembershipDto, RoomMessageAttachmentDto, RoomMessageDto, RoomSessionLinkDto, SteeringTargetReceiptDto, StreamDto,
 } from "../../api.ts";
 import { ChevronDownIcon, Glyph } from "../../components/Icons.tsx";
 import { Badge, type Tone } from "../../components/Primitives.tsx";
 import { DELIVERY_STATUS_META, MSG_KIND_LABEL, PROJECT_ROLE_META } from "../../i18n-labels.ts";
 import { formatIso } from "../../utils/format.ts";
 import { Diver } from "../bots/Mariners.tsx";
+import { roomMessageLinks, roomSessionLinkState } from "./roomSessionLinks.ts";
 
 export function shortThreadTag(threadId: string): string {
   const clean = threadId.trim();
@@ -115,9 +116,12 @@ export function ChatMessage(props: {
   readonly onReply: () => void;
   readonly onPreview: (attachment: RoomMessageAttachmentDto) => void;
   readonly onRetry: () => void;
-  readonly openSession?: (sessionId: string) => void;
+  /** SteeringConsole owns the open attempt so failures surface as onError/onNotice. */
+  readonly onOpenSession?: (link: RoomSessionLinkDto) => void;
 }): ReactNode {
   const [expanded, setExpanded] = useState(false);
+  const [linksOpen, setLinksOpen] = useState(false);
+  const linksId = useId();
   const m = props.message;
   const mine = isOwnMessage(m);
   const member = (m.sessionUid && props.memberships.find(x => x.status === "active" && x.sessionUid === m.sessionUid))
@@ -129,6 +133,14 @@ export function ChatMessage(props: {
   const kind = MSG_KIND_LABEL[m.kind];
   const receipt = resolveDeliveryBadge(m);
   const targets = extractTargets(m.deliveryDetail);
+  const links = roomMessageLinks(m);
+  const linkState = (link: RoomSessionLinkDto) => {
+    const state = roomSessionLinkState(link);
+    if (!state.reason && !props.onOpenSession) {
+      return { reason: "当前环境不支持打开宿主对话", stateLabel: "不可用" };
+    }
+    return state;
+  };
   const reason = typeof m.deliveryDetail?.reason === "string" ? m.deliveryDetail.reason : "";
   const canExpand = Boolean(targets.length || reason);
   const canRetry = props.main && (
@@ -178,7 +190,7 @@ export function ChatMessage(props: {
             ))}
           </div>}
         </div>
-        {(receipt || m.threadId || props.main) && <div className="sf-chat-options">
+        {(receipt || m.threadId || props.main || links.length > 0) && <div className="sf-chat-options">
           {m.threadId && <button type="button" className="sf-chat-link" onClick={props.onFilter}
             aria-pressed={props.filtered} title={props.filtered ? "查看全部消息" : "只看这个讨论串"}>
             <Glyph name="branch" size={12} />{shortThreadTag(m.threadId)}
@@ -201,6 +213,44 @@ export function ChatMessage(props: {
             disabled={props.busy} title="回复并接续此讨论串">
             <Glyph name="reply" size={14} />回复
           </button>}
+          {links.length === 1 && (() => {
+            const link = links[0]!;
+            const state = linkState(link);
+            const disabled = Boolean(state.reason);
+            return (
+              <button type="button" className="sf-chat-link" disabled={disabled}
+                title={state.reason || `在 DSH 对话中查看「${link.label}」`}
+                aria-label={disabled ? `前往对话不可用：${state.reason}` : `前往${link.label}的对话`}
+                onClick={() => props.onOpenSession?.(link)}>
+                <Glyph name="go" size={12} />{disabled ? `前往对话（${state.stateLabel}）` : "前往对话"}
+              </button>
+            );
+          })()}
+          {links.length > 1 && (
+            <>
+              <button type="button" className="sf-chat-link" aria-expanded={linksOpen}
+                aria-controls={linksId} title="选择要前往的对话" onClick={() => setLinksOpen(v => !v)}>
+                <Glyph name="go" size={12} />前往对话 ({links.length})<ChevronDownIcon size={12} rotated={linksOpen} />
+              </button>
+              {linksOpen && (
+                <div className="sf-chat-session-links" id={linksId} role="group" aria-label="选择要前往的对话">
+                  {links.map((link, i) => {
+                    const state = linkState(link);
+                    const disabled = Boolean(state.reason);
+                    return (
+                      <button type="button" key={`${link.relation}:${link.hostSessionId ?? link.sessionUid ?? i}`}
+                        className="sf-chat-link" disabled={disabled}
+                        title={state.reason || `在 DSH 对话中查看「${link.label}」`}
+                        aria-label={disabled ? `前往${link.label}的对话不可用：${state.reason}` : `前往${link.label}的对话`}
+                        onClick={() => { setLinksOpen(false); props.onOpenSession?.(link); }}>
+                        <Glyph name="go" size={12} />{link.label}{disabled ? `（${state.stateLabel}）` : ""}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </>
+          )}
         </div>}
         {expanded && canExpand && <div className="sf-chat-receipts">
           {reason && <p>{reason}</p>}
@@ -212,11 +262,6 @@ export function ChatMessage(props: {
               <strong>{t.botName}</strong>
               <Badge tone={targetStatus?.tone}>{targetStatus?.label || "未知状态"}</Badge>
               {t.autoSpawned && <Badge tone="accent">已自动拉起会话</Badge>}
-              {t.hostSessionId && props.openSession && (
-                <button type="button" className="sf-chat-link" onClick={() => props.openSession!(t.hostSessionId!)}>
-                  进入对话<Glyph name="go" size={13} />
-                </button>
-              )}
               {t.reason && <p>{t.reason}</p>}
             </div>;
           })}

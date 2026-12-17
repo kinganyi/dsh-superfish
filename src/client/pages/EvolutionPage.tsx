@@ -29,7 +29,7 @@ import { usePolling } from "../hooks/usePolling.ts";
 import { useSwrSuperfish } from "../hooks/useSwrSuperfish.ts";
 import { AI_TASK_STATUS_META, ANALYSIS_GROUP_ZH, labelParkReason } from "../i18n-labels.ts";
 import { isImeComposing } from "../utils/keyboard.ts";
-import { Composer, Brewing, Signals } from "./evolution/Activity.tsx";
+import { Composer, Brewing, Signals, distilledSignalsTotal } from "./evolution/Activity.tsx";
 import { AnalysisLab, isBatchLive } from "./evolution/AnalysisLab.tsx";
 import { DecisionList, Approval, Proposal, RejectForm, DelegateForm, type QueueItem, type RiskFilter } from "./evolution/ReviewDesk.tsx";
 import { Glyph, QuietWater } from "./evolution/Shared.tsx";
@@ -84,6 +84,7 @@ export function EvolutionPage(props: {
   const [ticking, setTicking] = useState(false);
   const [autoRuns, setAutoRuns] = useState<readonly AnalysisAutoRunStateDto[]>([]);
   const [autoPending, setAutoPending] = useState<AnalysisAutoRunGroupKindDto | null>(null);
+  const [signalsRefreshSeq, setSignalsRefreshSeq] = useState(0);
   const autoSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const hasActiveAutoRun = autoRuns.some(
@@ -159,6 +160,8 @@ export function EvolutionPage(props: {
   const reloadAfterMutation = useCallback(async (): Promise<void> => {
     const jobs: Array<Promise<unknown>> = [refreshInbox(), refreshOverview()];
     if (analysisEnabled) jobs.push(refreshTasks(), refreshCorpus());
+    // Paged 沉淀列表 stays in step with inbox/after-decision refreshes too.
+    setSignalsRefreshSeq(seq => seq + 1);
     await Promise.all(jobs);
   }, [analysisEnabled, refreshCorpus, refreshInbox, refreshOverview, refreshTasks]);
 
@@ -189,7 +192,8 @@ export function EvolutionPage(props: {
   const readyList = useMemo(() => inbox?.ready ?? [], [inbox]);
   const brewingList = useMemo(() => inbox?.brewing ?? [], [inbox]);
   const metrics = inbox?.metrics;
-  const signals = inbox?.recentSignals ?? [];
+  // Owner口径: cumulative distilled signals (never the raw table count or the recent-20 preview).
+  const signalsTotal = distilledSignalsTotal(inbox);
   const analysisSnapshot = inbox?.analysisOverview ?? null;
   const batches = analysisSnapshot?.recentBatches ?? [];
 
@@ -892,7 +896,7 @@ export function EvolutionPage(props: {
     { id: "triage", title: "待我拍板", count: pendingDecisionCount },
     { id: "brewing", title: "酝酿与暂缓", count: brewingList.length },
     { id: "engine", title: "分析引擎", count: runningBatchCount },
-    { id: "signals", title: "进化信号", count: signals.length },
+    { id: "signals", title: "进化信号", count: signalsTotal },
   ];
   const alert = error && <ErrorBanner {...error} onDismiss={() => setError(null)} />;
   const resultReady = resultId && readyList.some(p => p.proposalId === resultId);
@@ -1000,7 +1004,9 @@ export function EvolutionPage(props: {
           <Brewing inbox={inbox} busyId={busyId} onInspect={openProvenance}
             onPreflight={p => void preflightProposal(p)} onAnalyze={() => setView("engine")} />
         )}
-        {inbox && view === "signals" && <Signals inbox={inbox} />}
+        {inbox && view === "signals" && (
+          <Signals inbox={inbox} refreshSeq={signalsRefreshSeq} isActive={isActive} />
+        )}
         {view === "engine" && (
           <AnalysisLab analysis={analysisSnapshot} tasks={tasksQuery.data} memoryCount={systemOverview?.counts.memories}
             busyId={busyId} ticking={ticking} onTick={() => void runWorkerTick()}

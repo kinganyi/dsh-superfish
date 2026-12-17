@@ -4,6 +4,13 @@
  */
 import type { TimelineMeasure } from "./timeline.ts";
 import type { GoalProposalView, ProjectMembershipView } from "./project-governance.ts";
+import type {
+  KrDeliverableSpec,
+  KrDeliveryKind,
+  KrDeliveryView,
+  KrLifecycle,
+  KrProposalView,
+} from "./kr-governance.ts";
 import { isSameOrSubPathKey, normalizePathKey } from "./path-utils.ts";
 
 export interface ProjectRootView {
@@ -15,6 +22,8 @@ export interface ProjectRootView {
   readonly label: string;
   readonly addedBy: string;
   readonly createdAt: string;
+  /** v3.1: `workspace` (cwd binding) or `artifacts` (evidence root: Owner-configured extra dir or materialized session workspace). */
+  readonly purpose: "workspace" | "artifacts";
 }
 
 export interface ProjectKeyResultView {
@@ -24,13 +33,35 @@ export interface ProjectKeyResultView {
   readonly streamName: string | null;
   readonly title: string;
   readonly acceptance: string;
+  /** Legacy read-only compatibility status; never written by new APIs, never drives completion. */
   readonly status: "pending" | "in_progress" | "at_risk" | "achieved";
   readonly ownerBotId: string | null;
   readonly ownerBotName: string | null;
+  /** Legacy read-only compatibility percentage; never written by new APIs. */
   readonly progressPct: number;
   readonly updatedBy: string;
   readonly createdAt: string;
   readonly updatedAt: string;
+  // ── v3.1 KR governance (authoritative lifecycle & Owner-approved definition) ──
+  readonly lifecycle: KrLifecycle;
+  readonly version: number;
+  readonly deliverable: string;
+  readonly visibleOutcome: string;
+  readonly deliverableSpec: KrDeliverableSpec;
+  readonly requiredKinds: readonly KrDeliveryKind[];
+  readonly minValidDeliveries: number;
+  readonly approvedBy: string | null;
+  readonly approvedAt: string | null;
+  readonly achievedBy: string | null;
+  readonly achievedAt: string | null;
+  readonly dueAt: string | null;
+  readonly sourceProposalId: string | null;
+  readonly retiredBy: string | null;
+  readonly retiredAt: string | null;
+  readonly openProposalCount: number;
+  readonly pendingDeliveryCount: number;
+  readonly validDeliveryCount: number;
+  readonly latestDeliveryAt: string | null;
 }
 
 export interface QuestionOptionSpec {
@@ -177,6 +208,8 @@ export interface ProjectPatrolReport {
     readonly total: number;
     readonly achieved: number;
     readonly atRisk: number;
+    readonly legacyUnreviewed?: number;
+    readonly pendingAcceptance?: number;
   };
 }
 
@@ -254,6 +287,12 @@ export interface SessionView {
   readonly lastSeenAt: string | null;
   readonly closedAt: string | null;
   /**
+   * v3.1 P1-1: why a session was closed (`role_provision_failed`, `membership_rebound`, ...).
+   * A closed row with a role-retirement reason is a local tombstone used by host sync / cwd
+   * auto-match guards (see domain/role-retirement.ts).
+   */
+  readonly closeReason?: string | null;
+  /**
    * v2.8 会话身份分级：宿主可见性镜像（DSH 侧栏已归档 / 空壳会话）。
    * 仅根会话会被 `syncExistingHostSessions` 写入；默认读路径已按此过滤，
    * 字段暴露用于同步逻辑与诊断，不要求 UI 消费。
@@ -321,6 +360,23 @@ export interface RoomMessageAttachment {
   readonly dataUrl: string;
 }
 
+/**
+ * Where a steering message can be reopened in the DSH conversation view.
+ * - `sender`: the original session that emitted a bot/system message (`sessionUid` → host id).
+ * - `recipient`: an owner-message delivery target (`deliveryDetail.targets[].hostSessionId`).
+ * `hostSessionId` is ALWAYS a DSH host session id — never the internal `sessionUid`.
+ */
+export interface RoomSessionLinkView {
+  readonly relation: "sender" | "recipient";
+  readonly hostSessionId: string | null;
+  readonly sessionUid?: string | null;
+  readonly label: string;
+  readonly botId?: string | null;
+  readonly archived?: boolean;
+  readonly available: boolean;
+  readonly unavailableReason?: "archived" | "missing" | "unavailable";
+}
+
 export interface RoomMessageView {
   readonly messageId: string;
   readonly roomId: string;
@@ -339,6 +395,8 @@ export interface RoomMessageView {
   readonly deliveryStatus: RoomMessageDeliveryStatus;
   readonly deliveryDetail: Record<string, unknown>;
   readonly createdAt: string;
+  /** Optional (additive): resolved "go to conversation" links; old clients ignore this field. */
+  readonly sessionLinks?: readonly RoomSessionLinkView[];
 }
 
 export interface HonestProgress {
@@ -385,6 +443,8 @@ export interface DeleteProjectImpact {
   readonly detachedDocs: number;
   readonly removedRoots: number;
   readonly removedKeyResults: number;
+  readonly removedKrDeliveries?: number;
+  readonly removedKrProposals?: number;
   readonly archivedRooms: number;
   readonly detachedTickets: number;
 }
@@ -414,6 +474,12 @@ export interface ProjectDetailView {
   readonly questionTickets: readonly QuestionTicketView[];
   readonly memberships?: readonly ProjectMembershipView[];
   readonly goalProposals?: readonly GoalProposalView[];
+  /** v3.1: pending/decided KR definition proposals (newest first). */
+  readonly krProposals?: readonly KrProposalView[];
+  /** v3.1: all delivery evidence rows for the project (history preserved, newest first). */
+  readonly krDeliveries?: readonly KrDeliveryView[];
+  /** v3.1: roots with purpose='artifacts' — Owner-configured artifacts dirs plus materialized session workspaces. */
+  readonly artifactRoots?: readonly ProjectRootView[];
 }
 
 export interface DiffLine {

@@ -1,7 +1,7 @@
 import { Glyph } from "./Icons.tsx";
 import { useDialog } from "../hooks/useDialog.ts";
 /**
- * Global `Cmd/Ctrl+K` Instant Federated Search Palette (`src/client/components/CommandPalette.tsx`).
+ * Federated Search Palette (`src/client/components/CommandPalette.tsx`), opened by the search buttons.
  * Searches MemoryDB + Personal Vault + CorpusDB (strict KB-10 labeling) in real time
  * with request-sequence race protection, IME composition guards, and explicit error display.
  */

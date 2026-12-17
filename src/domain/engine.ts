@@ -80,13 +80,92 @@ import {
   type TimelineLinkView,
   type UpdateProjectInput,
 } from "./projects.ts";
-import type {
-  GoalProposalStatus,
-  GoalProposalView,
-  ProjectMemberRole,
-  ProjectMembershipView,
-  RoomSteeringHopStats,
+import {
+  computeHopFromStats,
+  MAX_STEERING_HOPS,
+  type GoalProposalStatus,
+  type GoalProposalView,
+  type ProjectMemberRole,
+  type ProjectMembershipView,
+  type RoomSteeringHopStats,
 } from "./project-governance.ts";
+import type {
+  PatrolAssignee,
+  PatrolFollowupBatchItem,
+  PatrolFollowupBatchResult,
+  PatrolFollowupCreateResult,
+  PatrolFollowupView,
+  PatrolFollowupsView,
+  PatrolGoalRef,
+  PatrolReminder,
+  PatrolRespondResult,
+  KeyResultNudgeResult,
+} from "./patrol-followups.ts";
+import {
+  PATROL_URGE_COOLDOWN_MS,
+  PATROL_URGE_MAX_PER_WINDOW,
+  PATROL_URGE_WINDOW_MS,
+  buildPatrolReminders,
+  cooldownRemainingMs,
+  countUrgesInWindow,
+  extractGoalRefId,
+  normalizeCloseReason,
+  normalizeExplanation,
+} from "./patrol-followups.ts";
+import {
+  normalizeBotName,
+  normalizeSessionTitle,
+  validateProjectRoleProvisionDraft,
+  type NormalizedProjectRoleProvision,
+} from "./role-provisioning.ts";
+import type {
+  HostSessionRetireHook,
+  RoleSessionHostRetireOutcome,
+  RoleSessionHostRetireStatus,
+} from "./role-retirement.ts";
+import {
+  KR_ACHIEVED_REOPEN_REQUIRED,
+  canSubmitKrDelivery,
+  krLifecycleAllowsSubmission,
+  normalizeDueAt,
+  normalizeOpenQuestions,
+  parseDeliverableSpec,
+  parseStoredDeliverableSpec,
+  validateKrDefinitionFields,
+  validateLinkTarget,
+  type KrDeliverableSpec,
+  type KrDeliveryKind,
+  type KrDeliveryVerifierPort,
+  type KrDeliveryView,
+  type KrDefinitionFields,
+  type KrLifecycle,
+  type KrNudgeCandidateView,
+  type KrProposalEdits,
+  type KrProposalStatus,
+  type KrProposalView,
+  type KrVerificationRoot,
+} from "./kr-governance.ts";
+
+function mapRoleProvisionError(err: unknown): DomainResult<ProjectMembershipView> {
+  const msg = err instanceof Error ? err.message : String(err);
+  const codes = [
+    "BOT_NOT_FOUND",
+    "BOT_RETIRED",
+    "STREAM_NOT_FOUND",
+    "STREAM_REQUIRED",
+    "SESSION_NOT_FOUND",
+    "SESSION_BOT_MISMATCH",
+    "SESSION_ALREADY_BOUND",
+    "SESSION_CLOSED",
+    "SESSION_ARCHIVED",
+  ];
+  for (const code of codes) {
+    if (msg.startsWith(code + ":")) {
+      return errResult(code, msg.slice(code.length + 1).trim());
+    }
+  }
+  return errResult("ROLE_ASSIGN_FAILED", msg);
+}
 import type {
   AssignProjectRoleInput,
   AttentionItemView,
@@ -138,9 +217,11 @@ import {
   type AnalysisOverviewView,
   type DecisionProposalView,
   type EvolutionInboxView,
+  type EvolutionSignalsPageView,
   type AiDelegationView,
   type VaultCategoryVocabularyItem,
 } from "./decision-evolution.ts";
+import { attachRoomSessionLinks, collectRoomSessionLinkQuery } from "./room-session-links.ts";
 import {
   DECIDER_KINDS,
   evaluateSixLayerPolicy,
@@ -182,9 +263,10 @@ import type {
   VaultDocDetailView,
   VaultDocSummaryView,
   VaultImportBatchView,
+  VaultTrashEntryView,
 } from "./vault-push.ts";
 import { resolveMemoryScope, type MemoryScopeKind } from "./memory-scope.ts";
-import { hasPathTraversal } from "./path-utils.ts";
+import { comparablePathKey, hasPathTraversal } from "./path-utils.ts";
 import { measureAll, type TimelineTaskInput } from "./timeline.ts";
 import {
   errResult,
@@ -300,8 +382,103 @@ function resolveAttributionEnvelope(defaults: {
   return { actorKind, actorId, onBehalfOf, recordedBy, delegationRef };
 }
 
+/** v3.1 owner-only BOT rename result (version untouched; no `bot.version_updated` event). */
+export interface BotRenameOutcome {
+  readonly bot: BotDetailView;
+  readonly previousName: string;
+  readonly changed: boolean;
+}
+
+const KR_OWNER_EDIT_KEYS: ReadonlySet<string> = new Set([
+  "title",
+  "deliverable",
+  "visibleOutcome",
+  "acceptance",
+  "requiredKinds",
+  "deliverableSpec",
+  "streamId",
+  "ownerBotId",
+  "dueAt",
+]);
+const KR_FORBIDDEN_EDIT_KEYS: ReadonlySet<string> = new Set([
+  "status",
+  "progressPct",
+  "progress_pct",
+  "lifecycle",
+  "achieved",
+  "achievedBy",
+  "achievedAt",
+  "achieved_by",
+  "achieved_at",
+  "version",
+  "approvedBy",
+  "approvedAt",
+  "approved_by",
+  "approved_at",
+  "krId",
+  "projectId",
+]);
+
+/** Owner edits may only touch definition fields — never status / progress / lifecycle / achieved. */
+function normalizeKrOwnerEdits(raw: unknown):
+  | { readonly ok: true; readonly edits: KrProposalEdits | null }
+  | { readonly ok: false; readonly code: string; readonly message: string } {
+  if (raw === undefined || raw === null) return { ok: true, edits: null };
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, code: "INVALID_KR_EDIT", message: "edits 必须是对象，仅包含 KR 定义字段" };
+  }
+  const obj = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  let count = 0;
+  for (const [key, value] of Object.entries(obj)) {
+    if (value === undefined) continue;
+    if (KR_FORBIDDEN_EDIT_KEYS.has(key)) {
+      return {
+        ok: false,
+        code: "FIELD_NOT_ALLOWED",
+        message: `字段 ${key} 不可由 Owner 定义编辑写入：达成状态仅由 Owner 验收交付产生（achieved），进度百分比/旧状态已冻结只读`,
+      };
+    }
+    if (!KR_OWNER_EDIT_KEYS.has(key)) continue;
+    if (["title", "deliverable", "visibleOutcome", "acceptance"].includes(key)) {
+      if (typeof value !== "string") {
+        return { ok: false, code: "INVALID_KR_PROPOSAL", message: `${key} 必须是字符串` };
+      }
+      out[key] = value;
+      count += 1;
+      continue;
+    }
+    if (key === "streamId" || key === "ownerBotId" || key === "dueAt") {
+      if (value !== null && typeof value !== "string") {
+        return { ok: false, code: "INVALID_KR_PROPOSAL", message: `${key} 必须是字符串或 null` };
+      }
+      out[key] = key === "dueAt" ? value : (typeof value === "string" ? (value.trim() || null) : value);
+      count += 1;
+      continue;
+    }
+    // requiredKinds / deliverableSpec validated by parseDeliverableSpec
+    out[key] = value;
+    count += 1;
+  }
+  return { ok: true, edits: count > 0 ? (out as KrProposalEdits) : null };
+}
+
+function krResultFromError<T>(err: unknown, fallbackCode: string): DomainResult<T> {
+  const code = errorCodeOf(err) ?? fallbackCode;
+  let message = err instanceof Error ? err.message : String(err);
+  if (message.startsWith(`${code}: `)) message = message.slice(code.length + 2);
+  return errResult<T>(code, message);
+}
+
 export class SuperfishEngine {
   private readonly storage: StoragePort;
+  private readonly krDeliveryVerifier: KrDeliveryVerifierPort | null;
+  /** v3.1 P1-1: optional host archive bridge wired to DSH `workspaceRegistry.archiveSession`. */
+  private readonly retireHostSession: HostSessionRetireHook | null;
+  /** In-flight host-archive promises keyed by `${host}:${hostSessionId}`. */
+  private readonly hostRetireTasks = new Map<string, Promise<RoleSessionHostRetireOutcome>>();
+  /** Last (or pending) host-archive outcome for each retired role session, keyed by host id. */
+  private readonly hostRetireOutcomes = new Map<string, RoleSessionHostRetireOutcome>();
 
   /**
    * v2.7 B1 — proposal ids already announced to the human (ready card or attention fallback).
@@ -344,8 +521,16 @@ export class SuperfishEngine {
     { readonly report: StorageReconcileReport; readonly computedAtMs: number }
   >();
 
-  constructor(storage: StoragePort) {
+  constructor(
+    storage: StoragePort,
+    options?: {
+      readonly krDeliveryVerifier?: KrDeliveryVerifierPort | null;
+      readonly retireHostSession?: HostSessionRetireHook | null;
+    },
+  ) {
     this.storage = storage;
+    this.krDeliveryVerifier = options?.krDeliveryVerifier ?? null;
+    this.retireHostSession = options?.retireHostSession ?? null;
   }
 
   /**
@@ -727,6 +912,15 @@ export class SuperfishEngine {
     if (!input.name || input.name.trim().length === 0) {
       return errResult("INVALID_PROJECT_NAME", "项目名称不能为空");
     }
+    // v3.1 — no entry may mint an active PM membership without a native session. Creating a
+    // project together with a default PM must go through `SteeringDispatcher.provisionProject`
+    // (three-factor validation + spawn + commit + rollback of the whole project on failure).
+    if (typeof input.defaultBotId === "string" && input.defaultBotId.trim().length > 0) {
+      return errResult(
+        "PROVISION_REQUIRED",
+        "新建项目并任命默认项目经理必须同时提供 Bot、会话名与角色，并经统一 provisioning 拉起原生会话后写入（请使用项目创建编排入口）",
+      );
+    }
     const attr = resolveAttributionEnvelope({
       actorKind: options?.actorKind ?? "human",
       actorId,
@@ -737,7 +931,7 @@ export class SuperfishEngine {
     if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
     try {
       const created = this.storage.runControlTx(() => {
-        const proj = this.storage.createProject(input);
+        const proj = this.storage.createProject({ ...input, defaultBotId: null });
         const traceId = nextId("trace");
         const evt = this.storage.appendEvent({
           type: "project.created",
@@ -989,11 +1183,14 @@ export class SuperfishEngine {
     readonly path: string;
     readonly label?: string;
     readonly streamId?: string | null;
+    readonly purpose?: "workspace" | "artifacts";
     readonly actorKind?: ActorKind;
     readonly actorId: string;
+    readonly humanApprovalVerified?: boolean;
     readonly attribution?: Partial<AttributionEnvelope>;
   }): DomainResult<ProjectRootView> {
     const actorKind: ActorKind = params.actorKind ?? "bot";
+    const purpose: "workspace" | "artifacts" = params.purpose === "artifacts" ? "artifacts" : "workspace";
     if (!params.path || params.path.trim().length === 0 || hasPathTraversal(params.path)) {
       return errResult("INVALID_ROOT_PATH", "目录路径无效或包含非法穿越段");
     }
@@ -1007,9 +1204,44 @@ export class SuperfishEngine {
     if (!attrCheck.ok) {
       return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
     }
+    if (purpose === "artifacts") {
+      const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
+      if (
+        attr.actorKind !== "human"
+        || humanVerified !== true
+        || attr.recordedBy.startsWith("tool:")
+        || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
+      ) {
+        const traceId = nextId("trace");
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.root.bind",
+          targetKind: "project_root",
+          targetId: params.projectKey,
+          decision: "deny",
+          reason: "artifacts 成果区目录只能由已验人类所有者（Owner）显式绑定；AI/工具无权绑定成果区",
+          traceId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return errResult("HUMAN_GATE_REQUIRED", "artifacts 成果区目录只能由已验人类所有者（Owner）在面板显式绑定；AI/工具不可绑定成果区");
+      }
+    }
     try {
       const detail = this.storage.getProjectDetail(params.projectKey);
       if (!detail) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+
+      let effectivePath = params.path.trim();
+      if (purpose === "artifacts") {
+        if (!this.krDeliveryVerifier) {
+          return errResult("KR_DELIVERY_VERIFIER_UNAVAILABLE", "成果区目录校验器未挂载，无法校验目录真实性");
+        }
+        const rootCheck = this.krDeliveryVerifier.verifyArtifactRoot(effectivePath);
+        if (!rootCheck.ok) return errResult(rootCheck.code, rootCheck.message);
+        effectivePath = rootCheck.realPath;
+      }
 
       // Always evaluate 6-layer policy (L2 explicit deny overrides human owners too!)
       const check = this.evaluatePolicy({
@@ -1032,20 +1264,35 @@ export class SuperfishEngine {
       const added = this.storage.runControlTx(() => {
         const root = this.storage.addProjectRoot({
           projectKey: detail.project.key,
-          path: params.path,
+          path: effectivePath,
           label: params.label,
           streamId: params.streamId ?? null,
           addedBy: `${attr.actorKind}:${attr.actorId}`,
+          purpose,
         });
         if (!root) return null;
         const traceId = nextId("trace");
-        this.storage.appendEvent({
+        const evt = this.storage.appendEvent({
           type: "project.root_added",
           actor: { kind: attr.actorKind, id: attr.actorId },
           subject: { kind: "project", id: detail.project.projectId },
-          payload: { rootId: root.rootId, path: root.path, label: root.label, streamId: root.streamId },
+          payload: { rootId: root.rootId, path: root.path, label: root.label, streamId: root.streamId, purpose: root.purpose },
           refs: [{ kind: "project", id: detail.project.projectId }],
           traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "project.root.bind",
+          targetKind: "project_root",
+          targetId: root.rootId,
+          decision: "allow",
+          reason: `purpose=${root.purpose}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
         });
         return root;
       });
@@ -1108,6 +1355,14 @@ export class SuperfishEngine {
     if (!params.name || params.name.trim().length === 0) {
       return errResult("INVALID_STREAM_NAME", "工作线名称不能为空");
     }
+    // v3.1 — a leader membership may never be minted session-less. Stream creation with a
+    // leader goes through `SteeringDispatcher.provisionStream` (spawn/bind + compensate stream).
+    if (typeof params.leaderBotId === "string" && params.leaderBotId.trim().length > 0) {
+      return errResult(
+        "PROVISION_REQUIRED",
+        "新建工作线并任命负责人必须同时提供 Bot、会话名与角色（leader 还需工作线），并经统一 provisioning 绑定原生会话",
+      );
+    }
     const attr = resolveAttributionEnvelope({
       actorKind: params.actorKind ?? "panel",
       actorId: params.actorId,
@@ -1116,7 +1371,7 @@ export class SuperfishEngine {
     });
     try {
       const created = this.storage.runControlTx(() => {
-        const st = this.storage.createStream(params);
+        const st = this.storage.createStream({ ...params, leaderBotId: null });
         if (!st) return null;
         this.storage.appendEvent({
           type: "stream.created",
@@ -1145,7 +1400,10 @@ export class SuperfishEngine {
     actorId: string,
     leaderSessionUid?: string | null,
     options?: CallAttributionOptions,
+    sessionTitle?: string | null,
   ): DomainResult<StreamView> {
+    if (!projectKey || projectKey.trim().length === 0) return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    if (!streamId || streamId.trim().length === 0) return errResult("STREAM_REQUIRED", "缺少工作线标识");
     const attr = resolveAttributionEnvelope({
       actorKind: options?.actorKind ?? "human",
       actorId,
@@ -1153,8 +1411,103 @@ export class SuperfishEngine {
       override: options?.attribution,
     });
     try {
+      const cleanLeaderBotId =
+        typeof leaderBotId === "string" && leaderBotId.trim().length > 0 ? leaderBotId.trim() : null;
+      const detailRes = this.getProjectDetail(projectKey.trim());
+      if (!detailRes.ok) return errResult(detailRes.code, detailRes.message);
+      const detail = detailRes.data;
+      const before = this.storage.listProjectMemberships(detail.project.projectId);
+      const prevLeader = before.find((m) => m.role === "leader" && m.streamId === streamId.trim()) ?? null;
+      const prevSessionUid = prevLeader?.sessionUid ?? null;
+
+      if (cleanLeaderBotId) {
+        const draft = validateProjectRoleProvisionDraft({
+          botId: cleanLeaderBotId,
+          role: "leader",
+          streamId: streamId.trim(),
+          sessionTitle,
+          sessionUid: leaderSessionUid,
+        });
+        if (!draft.ok) return errResult(draft.code, draft.message);
+        if (!draft.value.sessionUid) {
+          return errResult(
+            "SESSION_REQUIRED",
+            "改派工作线负责人必须绑定原生会话：选择已有会话（leaderSessionUid）或通过统一 provisioning 拉起新会话（必填会话名）",
+          );
+        }
+        const check = this.validateProjectRoleProvision({
+          projectKey: detail.project.key,
+          botId: draft.value.botId,
+          role: "leader",
+          streamId: draft.value.streamId,
+          sessionTitle: draft.value.sessionTitle,
+          sessionUid: draft.value.sessionUid,
+        });
+        if (!check.ok) return errResult(check.code, check.message);
+        const sess = check.data.session!;
+        const updated = this.storage.runControlTx(() => {
+          const st = this.storage.updateStreamLeader(
+            detail.project.key,
+            streamId.trim(),
+            draft.value.botId,
+            draft.value.sessionUid,
+          );
+          if (!st) return null;
+          this.storage.upsertSession({
+            host: sess.host,
+            sessionId: sess.sessionId,
+            botId: draft.value.botId,
+            projectId: st.projectId,
+            streamId: st.streamId,
+            title: draft.value.sessionTitle,
+            status: sess.status,
+            skipAutoMatch: true,
+          });
+          const leaderTraceId = nextId("trace");
+          const leaderEvt = this.storage.appendEvent({
+            type: "stream.leader_assigned",
+            actor: { kind: attr.actorKind, id: attr.actorId },
+            subject: { kind: "stream", id: st.streamId },
+            payload: {
+              leaderBotId: st.leaderBotId,
+              leaderSessionUid: st.leaderSessionUid,
+              sessionTitle: draft.value.sessionTitle,
+              role: "leader",
+            },
+            refs: [
+              { kind: "project", id: st.projectId },
+              { kind: "stream", id: st.streamId },
+            ],
+            traceId: leaderTraceId,
+          });
+          this.storage.appendAudit({
+            actorKind: attr.actorKind,
+            actorId: attr.actorId,
+            action: "project.role.assign",
+            targetKind: "stream",
+            targetId: st.streamId,
+            decision: "allow",
+            reason: `role=leader,stream=${st.streamId},bot=${draft.value.botId}`,
+            traceId: leaderTraceId,
+            eventId: leaderEvt.eventId,
+            onBehalfOf: attr.onBehalfOf,
+            recordedBy: attr.recordedBy,
+            delegationRef: attr.delegationRef,
+          });
+          return st;
+        });
+        if (!updated) return errResult("STREAM_NOT_FOUND", "未找到对应工作线");
+        // v3.1 P1-1b: an explicit re-bind to a live session starts a new lifecycle; drop the
+        // previous retirement outcome so a later retirement archives the host session again.
+        this.clearHostRetirementOutcomeForSessionUid(draft.value.sessionUid);
+        if (prevSessionUid && prevSessionUid !== draft.value.sessionUid) {
+          this.retireRoleSessionIfUnbound(prevSessionUid, "stream_leader_replaced");
+        }
+        return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
+      }
+
       const updated = this.storage.runControlTx(() => {
-        const st = this.storage.updateStreamLeader(projectKey, streamId, leaderBotId, leaderSessionUid);
+        const st = this.storage.updateStreamLeader(projectKey.trim(), streamId.trim(), null, null);
         if (!st) return null;
         this.storage.appendEvent({
           type: "stream.leader_assigned",
@@ -1170,9 +1523,13 @@ export class SuperfishEngine {
         return st;
       });
       if (!updated) return errResult("STREAM_NOT_FOUND", "未找到对应工作线");
+      if (prevSessionUid) this.retireRoleSessionIfUnbound(prevSessionUid, "stream_leader_cleared");
       return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
-      return errResult("STREAM_LEADER_FAILED", err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("STREAM_NOT_FOUND:")) return errResult("STREAM_NOT_FOUND", msg.slice("STREAM_NOT_FOUND:".length).trim());
+      if (msg.startsWith("BOT_NOT_FOUND:")) return errResult("BOT_NOT_FOUND", msg.slice("BOT_NOT_FOUND:".length).trim());
+      return errResult("STREAM_LEADER_FAILED", msg);
     }
   }
 
@@ -1182,6 +1539,12 @@ export class SuperfishEngine {
     actorId: string,
     options?: CallAttributionOptions,
   ): DomainResult<ProjectSummaryView> {
+    if (typeof patch.defaultBotId === "string" && patch.defaultBotId.trim().length > 0) {
+      return errResult(
+        "PROVISION_REQUIRED",
+        "变更项目经理必须同时提供 Bot、会话名与角色，并经统一 provisioning 绑定原生会话后写入（请使用角色 provisioning 入口）",
+      );
+    }
     const attr = resolveAttributionEnvelope({
       actorKind: options?.actorKind ?? "human",
       actorId,
@@ -1189,6 +1552,14 @@ export class SuperfishEngine {
       override: options?.attribution,
     });
     try {
+      let prevPmSessionUid: string | null = null;
+      if (patch.defaultBotId === null) {
+        const detailRes = this.getProjectDetail(projectKey);
+        if (detailRes.ok) {
+          const pm = (detailRes.data.memberships ?? []).find((m) => m.role === "pm" && m.status === "active");
+          prevPmSessionUid = pm?.sessionUid ?? null;
+        }
+      }
       const updated = this.storage.runControlTx(() => {
         const proj = this.storage.setProjectGovernance(projectKey, patch);
         if (!proj) return null;
@@ -1208,13 +1579,21 @@ export class SuperfishEngine {
         return proj;
       });
       if (!updated) return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
+      if (patch.defaultBotId === null && prevPmSessionUid) {
+        this.retireRoleSessionIfUnbound(prevPmSessionUid, "project_pm_cleared");
+      }
       return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
       return errResult("PROJECT_GOVERNANCE_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
-  upsertKeyResult(params: {
+  /**
+   * @deprecated v3.1 — AI / legacy callers may NO LONGER create or mutate Key Results, status or
+   * progress directly. Use the Owner-gated KR methods (`proposeKeyResult`, `createKeyResult`,
+   * `updateKeyResultDefinition`, ...) instead. Kept as a non-throwing tombstone for compatibility.
+   */
+  upsertKeyResult(_params: {
     readonly projectKey: string;
     readonly krId?: string;
     readonly streamId?: string | null;
@@ -1227,43 +1606,1727 @@ export class SuperfishEngine {
     readonly actorId: string;
     readonly attribution?: Partial<AttributionEnvelope>;
   }): DomainResult<ProjectKeyResultView> {
-    if (!params.title || params.title.trim().length === 0) {
-      return errResult("INVALID_KR_TITLE", "关键成果标题不能为空");
-    }
+    return errResult(
+      "KR_UPSERT_DEPRECATED",
+      "upsertKeyResult 已废弃：AI/旧调用不得直接写入关键成果、status 或 progressPct；请用 superfish_propose_key_result 提议（Owner 认可），Owner 用 createKeyResult/updateKeyResultDefinition 维护定义",
+    );
+  }
+
+  /** @deprecated v3.1 — KRs are never hard-deleted; Owner retires them via `retireKeyResult`. */
+  deleteKeyResult(_krId: string): DomainResult<{ readonly deleted: boolean }> {
+    return errResult(
+      "KR_DELETE_DEPRECATED",
+      "deleteKeyResult 已废弃：关键成果不可硬删（交付证据保留历史），请由 Owner 退役（retireKeyResult）",
+    );
+  }
+
+  // ── v3.1 KR Governance: Owner-only approval/edit/acceptance + bot propose/submit ────────────
+
+  private recordKrAudit(
+    attr: AttributionEnvelope,
+    action: string,
+    targetKind: string,
+    targetId: string,
+    decision: "allow" | "deny",
+    reason: string,
+    traceId: string,
+    eventId?: string,
+  ): void {
+    this.storage.appendAudit({
+      actorKind: attr.actorKind,
+      actorId: attr.actorId,
+      action,
+      targetKind,
+      targetId,
+      decision,
+      reason,
+      traceId,
+      ...(eventId ? { eventId } : {}),
+      onBehalfOf: attr.onBehalfOf,
+      recordedBy: attr.recordedBy,
+      delegationRef: attr.delegationRef,
+    });
+  }
+
+  /**
+   * Human-gate guard for KR Owner actions. Non-human / unverified / tool-recorded / bot-prefixed
+   * actors are ALWAYS denied and leave an immutable deny audit row (same pattern as goal proposals).
+   */
+  private krHumanGate(
+    params: {
+      readonly actorId: string;
+      readonly actorKind?: ActorKind;
+      readonly humanApprovalVerified?: boolean;
+      readonly attribution?: Partial<AttributionEnvelope>;
+    },
+    gate: { readonly action: string; readonly targetKind: string; readonly targetId: string; readonly denyMessage: string },
+  ): { readonly ok: true; readonly attr: AttributionEnvelope } | { readonly ok: false; readonly result: DomainResult<never> } {
     const attr = resolveAttributionEnvelope({
-      actorKind: params.actorKind ?? "panel",
+      actorKind: params.actorKind ?? "human",
       actorId: params.actorId,
-      recordedBy: "domain:kr_upsert",
+      recordedBy: "panel:human_gate",
+      delegationRef: `human_gate:${gate.action}`,
       override: params.attribution,
     });
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    // Fail-closed by default: only an explicit transport-verified `true` passes the human gate.
+    const humanVerified = params.humanApprovalVerified === true;
+    if (
+      attr.actorKind !== "human"
+      || humanVerified !== true
+      || attr.recordedBy.startsWith("tool:")
+      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
+    ) {
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: gate.action,
+        targetKind: gate.targetKind,
+        targetId: gate.targetId,
+        decision: "deny",
+        reason: gate.denyMessage,
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return { ok: false, result: errResult("HUMAN_GATE_REQUIRED", gate.denyMessage) };
+    }
+    if (!attrCheck.ok) {
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: gate.action,
+        targetKind: gate.targetKind,
+        targetId: gate.targetId,
+        decision: "deny",
+        reason: `ATTRIBUTION_INCOMPLETE: ${attrCheck.reason ?? "四格归属留痕校验失败"}`,
+        traceId: nextId("trace"),
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return { ok: false, result: errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败") };
+    }
+    return { ok: true, attr };
+  }
+
+  private krProposalProjectMatches(projectKey: string | undefined, projectId: string): boolean {
+    if (!projectKey) return true;
+    const detail = this.storage.getProjectDetail(projectKey);
+    return detail !== null && detail.project.projectId === projectId;
+  }
+
+  private krKeyResultProjectMatches(projectKey: string | undefined, projectId: string): boolean {
+    if (!projectKey) return true;
+    const detail = this.storage.getProjectDetail(projectKey);
+    return detail !== null && detail.project.projectId === projectId;
+  }
+
+  /**
+   * Resolve every directory that may hold a path delivery's evidence for this project:
+   *  1. Owner-configured `purpose='artifacts'` roots (explicit extra evidence areas), plus
+   *     roots previously materialized for session workspaces;
+   *  2. each project-bound session's own workspace cwd (active, idle, closed, archived history),
+   *     materialized on demand as a real `sf_project_roots` row so `sf_kr_deliveries.root_id`
+   *     FK / CHECK and acceptance-time re-verification survive the session closing or leaving.
+   * Explicit roots come first for relative targets; sessions follow in deterministic
+   * (active-first) order; duplicate paths collapse onto the explicit row. Only path
+   * verification paths (submit / accept / reverify) call this — never a read-only GET.
+   */
+  private resolveKrVerificationRoots(
+    projectId: string,
+    options?: { readonly preferredRootId?: string | null },
+  ): KrVerificationRoot[] {
+    const roots: KrVerificationRoot[] = [];
+    const seen = new Set<string>();
+    const add = (r: { readonly rootId: string; readonly path: string }): void => {
+      const key = comparablePathKey(r.path);
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      roots.push({ rootId: r.rootId, projectId, path: r.path, purpose: "artifacts" });
+    };
+
+    let projectRoots: readonly ProjectRootView[] = [];
+    try {
+      projectRoots = this.storage.listProjectRoots(projectId);
+    } catch {
+      projectRoots = [];
+    }
+    // Accept/reverify: the delivery's original root row goes first when it still exists.
+    if (options?.preferredRootId) {
+      const preferred = projectRoots.find((r) => r.rootId === options.preferredRootId);
+      if (preferred) add(preferred);
+    }
+    for (const r of projectRoots) {
+      if (r.purpose === "artifacts") add(r);
+    }
+
+    let cwds: readonly string[] = [];
+    try {
+      cwds = this.storage.listProjectSessionWorkspaceCwds(projectId);
+    } catch {
+      cwds = [];
+    }
+    for (const rawCwd of cwds) {
+      const cwd = typeof rawCwd === "string" ? rawCwd.trim() : "";
+      if (!cwd) continue;
+      const key = comparablePathKey(cwd);
+      if (!key || seen.has(key)) continue;
+      let ensured: ProjectRootView | null = null;
+      try {
+        ensured = this.storage.ensureSessionWorkspaceRoot(projectId, cwd, "会话工作区");
+      } catch {
+        ensured = null;
+      }
+      // null = cwd is not an existing absolute directory: skip (never create a dangling root).
+      if (ensured) add(ensured);
+    }
+    return roots;
+  }
+
+  listKeyResultProposals(projectKeyOrId: string, status?: KrProposalStatus): DomainResult<readonly KrProposalView[]> {
+    try {
+      return okResult(this.storage.listKrProposals(projectKeyOrId, status));
+    } catch (err) {
+      return errResult("KR_PROPOSAL_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getKeyResultProposal(proposalId: string): DomainResult<KrProposalView> {
+    try {
+      const prop = this.storage.getKrProposal(proposalId);
+      if (!prop) return errResult("KR_PROPOSAL_NOT_FOUND", `未找到 KR 提案：${proposalId}`);
+      return okResult(prop);
+    } catch (err) {
+      return errResult("KR_PROPOSAL_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listKeyResultDeliveries(krId: string): DomainResult<readonly KrDeliveryView[]> {
+    try {
+      return okResult(this.storage.listKrDeliveries(krId));
+    } catch (err) {
+      return errResult("KR_DELIVERY_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getKeyResult(krId: string): DomainResult<ProjectKeyResultView> {
+    try {
+      const kr = this.storage.getKeyResult(krId);
+      if (!kr) return errResult("KR_NOT_FOUND", `未找到关键成果：${krId}`);
+      return okResult(kr);
+    } catch (err) {
+      return errResult("KR_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getKeyResultDelivery(deliveryId: string): DomainResult<KrDeliveryView> {
+    try {
+      const d = this.storage.getKrDelivery(deliveryId);
+      if (!d) return errResult("KR_DELIVERY_NOT_FOUND", `未找到交付证据：${deliveryId}`);
+      return okResult(d);
+    } catch (err) {
+      return errResult("KR_DELIVERY_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listKeyResultNudgeCandidates(
+    projectKeyOrId: string | null = null,
+    options?: { readonly now?: string; readonly staleAfterHours?: number },
+  ): DomainResult<readonly KrNudgeCandidateView[]> {
+    try {
+      return okResult(this.storage.listKrNudgeCandidates(projectKeyOrId, options));
+    } catch (err) {
+      return errResult("KR_NUDGE_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Propose a KR definition (create / revise / adopt_legacy). Bots may call this via
+   * `superfish_propose_key_result`; proposals NEVER enter the canonical KR list until Owner
+   * approves. Four business fields + explicit `requiredKinds` are mandatory.
+   */
+  proposeKeyResult(params: {
+    readonly projectKey: string;
+    readonly krId?: string | null;
+    readonly baseVersion?: number;
+    readonly title: string;
+    readonly deliverable: string;
+    readonly visibleOutcome: string;
+    readonly acceptance: string;
+    readonly requiredKinds?: unknown;
+    readonly deliverableSpec?: unknown;
+    readonly streamId?: string | null;
+    readonly ownerBotId?: string | null;
+    readonly dueAt?: string | null;
+    readonly rationale?: string;
+    readonly sourceMessageId?: string | null;
+    readonly openQuestions?: readonly string[];
+    readonly proposedById?: string;
+    readonly proposedByKind?: "bot" | "human" | "panel";
+    readonly actorKind?: ActorKind;
+    readonly actorId: string;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<KrProposalView> {
+    if (!params.projectKey || params.projectKey.trim().length === 0) {
+      return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    }
+    const fields = validateKrDefinitionFields(params);
+    if (!fields.ok) return errResult(fields.code, fields.message);
+    if (params.deliverableSpec === undefined && params.requiredKinds === undefined) {
+      return errResult(
+        "INVALID_KR_PROPOSAL",
+        "requiredKinds 必填：至少指定一种交付证据类型（link 和/或 path），未问清请先写 openQuestions 并询问 Owner",
+      );
+    }
+    const specParsed = params.deliverableSpec !== undefined
+      ? parseDeliverableSpec(params.deliverableSpec)
+      : parseDeliverableSpec(params.requiredKinds);
+    if (!specParsed.ok) return errResult(specParsed.code, specParsed.message);
+    let dueValue: string | null | undefined = undefined;
+    if (params.dueAt !== undefined) {
+      const due = normalizeDueAt(params.dueAt);
+      if (!due.ok) return errResult(due.code, due.message);
+      dueValue = due.value;
+    }
+    const proposedByKind = params.proposedByKind ?? "bot";
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? (proposedByKind === "bot" ? "bot" : "human"),
+      actorId: params.actorId,
+      recordedBy: proposedByKind === "bot" ? "tool:propose_kr" : "panel:projects",
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const created = this.storage.runControlTx(() => {
+        const prop = this.storage.createKrProposal({
+          projectKey: params.projectKey.trim(),
+          krId: params.krId ?? null,
+          baseVersion: params.baseVersion,
+          title: fields.value.title,
+          deliverable: fields.value.deliverable,
+          visibleOutcome: fields.value.visibleOutcome,
+          acceptance: fields.value.acceptance,
+          spec: specParsed.spec,
+          streamId: params.streamId,
+          ownerBotId: params.ownerBotId,
+          dueAt: dueValue,
+          rationale: (params.rationale ?? "").trim(),
+          openQuestions: normalizeOpenQuestions(params.openQuestions),
+          sourceMessageId: params.sourceMessageId ?? null,
+          proposedByKind,
+          proposedById: params.proposedById?.trim() || attr.actorId,
+        });
+        if (!prop) return null;
+        const traceId = nextId("trace");
+        const refs: Array<{ kind: string; id: string }> = [
+          { kind: "project", id: prop.projectId },
+          { kind: "kr_proposal", id: prop.proposalId },
+        ];
+        if (prop.krId) refs.push({ kind: "key_result", id: prop.krId });
+        const evt = this.storage.appendEvent({
+          type: "project.kr_proposal_proposed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "kr_proposal", id: prop.proposalId },
+          payload: {
+            projectId: prop.projectId,
+            krId: prop.krId,
+            kind: prop.kind,
+            baseVersion: prop.baseVersion,
+            title: prop.title,
+            requiredKinds: prop.requiredKinds,
+            proposedByKind: prop.proposedByKind,
+            proposedById: prop.proposedById,
+            openQuestions: prop.openQuestions,
+          },
+          refs,
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "project.kr.propose",
+          "kr_proposal",
+          prop.proposalId,
+          "allow",
+          `kind=${prop.kind} base_v${prop.baseVersion} requiredKinds=${prop.requiredKinds.join("+")}`,
+          traceId,
+          evt.eventId,
+        );
+        return prop;
+      });
+      if (!created) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+      return okResult(created, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return krResultFromError(err, "KR_PROPOSE_FAILED");
+    }
+  }
+
+  /** Human Gate ONLY (Owner panel / EngineForPanel; NEVER on EngineForTools). */
+  approveKeyResultProposal(params: {
+    readonly proposalId: string;
+    readonly projectKey?: string;
+    readonly actorId: string;
+    readonly note?: string;
+    readonly edits?: Record<string, unknown> | null;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<{ readonly proposal: KrProposalView; readonly keyResult: ProjectKeyResultView }> {
+    if (!params.proposalId || params.proposalId.trim().length === 0) {
+      return errResult("INVALID_PROPOSAL_ID", "KR 提案标识不能为空");
+    }
+    const gate = this.krHumanGate(params, {
+      action: "project.kr.approve",
+      targetKind: "kr_proposal",
+      targetId: params.proposalId.trim(),
+      denyMessage: "KR 定义认可/编辑采纳属于不可代人门，必须由已验人类所有者（Owner）显式确认；AI/工具不得批准",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    const normalizedEdits = normalizeKrOwnerEdits(params.edits);
+    if (!normalizedEdits.ok) return errResult(normalizedEdits.code, normalizedEdits.message);
+    try {
+      const probe = this.storage.getKrProposal(params.proposalId.trim());
+      if (!probe) return errResult("KR_PROPOSAL_NOT_FOUND", `未找到 KR 提案：${params.proposalId}`);
+      if (!this.krProposalProjectMatches(params.projectKey, probe.projectId)) {
+        return errResult("KR_PROPOSAL_NOT_FOUND", `未找到 KR 提案：${params.proposalId}`);
+      }
+      const settled = this.storage.runControlTx(() => {
+        const res = this.storage.settleKrProposalApproval(
+          params.proposalId.trim(),
+          attr.actorId,
+          normalizedEdits.edits,
+          params.note ?? "",
+        );
+        if (!res) return null;
+        const traceId = nextId("trace");
+        const kr = res.keyResult;
+        const evt = this.storage.appendEvent({
+          type: "project.kr_proposal_approved",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "kr_proposal", id: res.proposal.proposalId },
+          payload: {
+            projectId: kr.projectId,
+            krId: kr.krId,
+            kind: res.proposal.kind,
+            appliedVersion: res.proposal.appliedVersion,
+            editedByOwner: res.proposal.editedByOwner,
+            title: kr.title,
+            lifecycle: kr.lifecycle,
+            note: res.proposal.decisionNote,
+          },
+          refs: [
+            { kind: "project", id: kr.projectId },
+            { kind: "kr_proposal", id: res.proposal.proposalId },
+            { kind: "key_result", id: kr.krId },
+          ],
+          traceId,
+        });
+        if (res.proposal.kind !== "create" || res.proposal.editedByOwner) {
+          this.storage.appendEvent({
+            type: "project.kr_definition_edited",
+            actor: { kind: attr.actorKind, id: attr.actorId },
+            subject: { kind: "key_result", id: kr.krId },
+            payload: {
+              projectId: kr.projectId,
+              krId: kr.krId,
+              version: kr.version,
+              viaProposalId: res.proposal.proposalId,
+              kind: res.proposal.kind,
+              editedByOwner: res.proposal.editedByOwner,
+            },
+            refs: [
+              { kind: "project", id: kr.projectId },
+              { kind: "key_result", id: kr.krId },
+            ],
+            traceId,
+          });
+        }
+        for (const peerId of res.supersededProposalIds) {
+          this.storage.appendEvent({
+            type: "project.kr_proposal_superseded",
+            actor: { kind: attr.actorKind, id: attr.actorId },
+            subject: { kind: "kr_proposal", id: peerId },
+            payload: { projectId: kr.projectId, krId: kr.krId, supersededBy: res.proposal.proposalId },
+            refs: [
+              { kind: "project", id: kr.projectId },
+              { kind: "kr_proposal", id: peerId },
+              { kind: "kr_proposal", id: res.proposal.proposalId },
+            ],
+            traceId,
+          });
+        }
+        this.recordKrAudit(
+          attr,
+          "project.kr.approve",
+          "kr_proposal",
+          res.proposal.proposalId,
+          "allow",
+          `owner_approved kind=${res.proposal.kind} applied_v${res.proposal.appliedVersion}${res.proposal.editedByOwner ? " edited_by_owner" : ""}`,
+          traceId,
+          evt.eventId,
+        );
+        return res;
+      });
+      if (!settled) return errResult("KR_PROPOSAL_NOT_FOUND", `未找到 KR 提案：${params.proposalId}`);
+      return okResult(
+        { proposal: settled.proposal, keyResult: settled.keyResult },
+        [{ kind: "refresh_panel", scope: "projects" }],
+      );
+    } catch (err) {
+      return krResultFromError(err, "KR_APPROVE_FAILED");
+    }
+  }
+
+  /** Human Gate ONLY (Owner panel / EngineForPanel; NEVER on EngineForTools). */
+  rejectKeyResultProposal(params: {
+    readonly proposalId: string;
+    readonly projectKey?: string;
+    readonly actorId: string;
+    readonly note?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<KrProposalView> {
+    if (!params.proposalId || params.proposalId.trim().length === 0) {
+      return errResult("INVALID_PROPOSAL_ID", "KR 提案标识不能为空");
+    }
+    const gate = this.krHumanGate(params, {
+      action: "project.kr.reject",
+      targetKind: "kr_proposal",
+      targetId: params.proposalId.trim(),
+      denyMessage: "KR 提案裁决属于不可代人门，必须由已验人类所有者（Owner）操作；AI/工具不得驳回或批准",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    try {
+      const probe = this.storage.getKrProposal(params.proposalId.trim());
+      if (!probe) return errResult("KR_PROPOSAL_NOT_FOUND", `未找到 KR 提案：${params.proposalId}`);
+      if (!this.krProposalProjectMatches(params.projectKey, probe.projectId)) {
+        return errResult("KR_PROPOSAL_NOT_FOUND", `未找到 KR 提案：${params.proposalId}`);
+      }
+      const rejected = this.storage.runControlTx(() => {
+        const prop = this.storage.rejectKrProposal(params.proposalId.trim(), attr.actorId, params.note ?? "");
+        if (!prop) return null;
+        const traceId = nextId("trace");
+        const refs: Array<{ kind: string; id: string }> = [
+          { kind: "project", id: prop.projectId },
+          { kind: "kr_proposal", id: prop.proposalId },
+        ];
+        if (prop.krId) refs.push({ kind: "key_result", id: prop.krId });
+        const evt = this.storage.appendEvent({
+          type: "project.kr_proposal_rejected",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "kr_proposal", id: prop.proposalId },
+          payload: { projectId: prop.projectId, krId: prop.krId, kind: prop.kind, note: prop.decisionNote },
+          refs,
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "project.kr.reject",
+          "kr_proposal",
+          prop.proposalId,
+          "allow",
+          prop.decisionNote || "owner_rejected_kr_proposal",
+          traceId,
+          evt.eventId,
+        );
+        return prop;
+      });
+      if (!rejected) return errResult("KR_PROPOSAL_NOT_FOUND", `未找到 KR 提案：${params.proposalId}`);
+      return okResult(rejected, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return krResultFromError(err, "KR_REJECT_FAILED");
+    }
+  }
+
+  /** Human Gate ONLY: Owner directly creates an active v1 KR (approved_by=owner). */
+  createKeyResult(params: {
+    readonly projectKey: string;
+    readonly title: string;
+    readonly deliverable: string;
+    readonly visibleOutcome: string;
+    readonly acceptance: string;
+    readonly requiredKinds?: unknown;
+    readonly deliverableSpec?: unknown;
+    readonly streamId?: string | null;
+    readonly ownerBotId?: string | null;
+    readonly dueAt?: string | null;
+    readonly actorId: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<ProjectKeyResultView> {
+    const gate = this.krHumanGate(params, {
+      action: "project.kr.create",
+      targetKind: "project",
+      targetId: params.projectKey,
+      denyMessage: "KR 定义只能由已验人类所有者（Owner）创建或认可；AI/工具只能提议，不得直接创建生效 KR",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    const fields = validateKrDefinitionFields(params);
+    if (!fields.ok) return errResult(fields.code, fields.message);
+    if (params.deliverableSpec === undefined && params.requiredKinds === undefined) {
+      return errResult("INVALID_KR_DELIVERABLE_SPEC", "创建 KR 必须明确 requiredKinds：至少要求一种交付证据（link 和/或 path）");
+    }
+    const specParsed = params.deliverableSpec !== undefined
+      ? parseDeliverableSpec(params.deliverableSpec)
+      : parseDeliverableSpec(params.requiredKinds);
+    if (!specParsed.ok) return errResult(specParsed.code, specParsed.message);
+    const due = normalizeDueAt(params.dueAt ?? null);
+    if (!due.ok) return errResult(due.code, due.message);
+    const streamId = typeof params.streamId === "string" && params.streamId.trim() ? params.streamId.trim() : null;
+    const ownerBotId = typeof params.ownerBotId === "string" && params.ownerBotId.trim() ? params.ownerBotId.trim() : null;
     try {
       const saved = this.storage.runControlTx(() => {
-        const kr = this.storage.upsertKeyResult(params);
+        const kr = this.storage.createKr({
+          projectKey: params.projectKey.trim(),
+          fields: fields.value,
+          spec: specParsed.spec,
+          streamId,
+          ownerBotId,
+          dueAt: due.value,
+          actorId: attr.actorId,
+        });
         if (!kr) return null;
-        this.storage.appendEvent({
-          type: "project.kr.upserted",
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.kr_created",
           actor: { kind: attr.actorKind, id: attr.actorId },
           subject: { kind: "key_result", id: kr.krId },
-          payload: { projectId: kr.projectId, title: kr.title, status: kr.status, progressPct: kr.progressPct },
-          refs: [{ kind: "project", id: kr.projectId }],
-          traceId: nextId("trace"),
+          payload: {
+            projectId: kr.projectId,
+            krId: kr.krId,
+            title: kr.title,
+            lifecycle: kr.lifecycle,
+            version: kr.version,
+            requiredKinds: kr.requiredKinds,
+            approvedBy: attr.actorId,
+          },
+          refs: [
+            { kind: "project", id: kr.projectId },
+            { kind: "key_result", id: kr.krId },
+          ],
+          traceId,
         });
+        this.recordKrAudit(
+          attr,
+          "project.kr.create",
+          "key_result",
+          kr.krId,
+          "allow",
+          `owner_created_v1 requiredKinds=${kr.requiredKinds.join("+")}`,
+          traceId,
+          evt.eventId,
+        );
         return kr;
       });
       if (!saved) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
       return okResult(saved, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
-      return errResult("KR_UPSERT_FAILED", err instanceof Error ? err.message : String(err));
+      return krResultFromError(err, "KR_CREATE_FAILED");
     }
   }
 
-  deleteKeyResult(krId: string): DomainResult<{ readonly deleted: boolean }> {
+  /**
+   * Human Gate ONLY: Owner edits a KR definition with optimistic lock (`baseVersion`). Never touches
+   * lifecycle / status / progress_pct / achieved_*. Conflicts return `KR_VERSION_CONFLICT` (HTTP 409).
+   */
+  updateKeyResultDefinition(params: {
+    readonly krId: string;
+    readonly projectKey?: string;
+    readonly baseVersion: number;
+    readonly edits: Record<string, unknown>;
+    readonly actorId: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<ProjectKeyResultView> {
+    const gate = this.krHumanGate(params, {
+      action: "project.kr.update",
+      targetKind: "key_result",
+      targetId: params.krId,
+      denyMessage: "KR 定义编辑只能由已验人类所有者（Owner）操作；AI/工具只能提交修改提案",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    if (typeof params.baseVersion !== "number" || !Number.isInteger(params.baseVersion) || params.baseVersion < 1) {
+      return errResult("INVALID_BASE_VERSION", "编辑 KR 定义必须提供整数 baseVersion（乐观锁）");
+    }
+    const normalized = normalizeKrOwnerEdits(params.edits);
+    if (!normalized.ok) return errResult(normalized.code, normalized.message);
+    if (!normalized.edits) return errResult("INVALID_KR_EDIT", "没有可更新的 KR 定义字段");
+    const edits = normalized.edits;
     try {
-      const ok = this.storage.deleteKeyResult(krId);
-      if (!ok) return errResult("KR_NOT_FOUND", "未找到关键成果");
-      return okResult({ deleted: true }, [{ kind: "refresh_panel", scope: "projects" }]);
+      const current = this.storage.getKeyResult(params.krId);
+      if (!current) return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      if (!this.krKeyResultProjectMatches(params.projectKey, current.projectId)) {
+        return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      }
+      if (current.lifecycle === "retired") {
+        return errResult("KR_STATE_CONFLICT", "已退役的关键成果不可编辑（请先由 Owner 重新开启）");
+      }
+      if (current.lifecycle === "achieved") {
+        return errResult(
+          KR_ACHIEVED_REOPEN_REQUIRED,
+          "已达成 KR 需先重新开启再修改（请先由 Owner 执行 reopenKeyResult 后再编辑）",
+        );
+      }
+      if (current.version !== params.baseVersion) {
+        return errResult(
+          "KR_VERSION_CONFLICT",
+          `关键成果已被修改（当前 v${current.version}，提交基于 v${params.baseVersion}），请刷新后重试`,
+        );
+      }
+      const fields = validateKrDefinitionFields({
+        title: edits.title !== undefined ? edits.title : current.title,
+        deliverable: edits.deliverable !== undefined ? edits.deliverable : current.deliverable,
+        visibleOutcome: edits.visibleOutcome !== undefined ? edits.visibleOutcome : current.visibleOutcome,
+        acceptance: edits.acceptance !== undefined ? edits.acceptance : current.acceptance,
+      });
+      if (!fields.ok) return errResult(fields.code, fields.message);
+      let spec = current.deliverableSpec;
+      if (edits.deliverableSpec !== undefined || edits.requiredKinds !== undefined) {
+        const parsed = parseDeliverableSpec(edits.deliverableSpec !== undefined ? edits.deliverableSpec : edits.requiredKinds);
+        if (!parsed.ok) return errResult(parsed.code, parsed.message);
+        spec = parsed.spec;
+      }
+      const streamId = edits.streamId !== undefined
+        ? (typeof edits.streamId === "string" && edits.streamId.trim() ? edits.streamId.trim() : null)
+        : current.streamId;
+      const ownerBotId = edits.ownerBotId !== undefined
+        ? (typeof edits.ownerBotId === "string" && edits.ownerBotId.trim() ? edits.ownerBotId.trim() : null)
+        : current.ownerBotId;
+      const dueRaw = edits.dueAt !== undefined ? edits.dueAt : current.dueAt;
+      const due = normalizeDueAt(dueRaw);
+      if (!due.ok) return errResult(due.code, due.message);
+      const changedKeys = Object.keys(edits);
+      const saved = this.storage.runControlTx(() => {
+        // F3: pending peers are superseded atomically by the store when the version bumps;
+        // capture them first so each one also gets a `project.kr_proposal_superseded` event.
+        const pendingPeers = this.storage
+          .listKrProposals(current.projectId, "proposed")
+          .filter((p) => p.krId === current.krId);
+        const kr = this.storage.updateKrDefinition({
+          krId: current.krId,
+          expectedVersion: params.baseVersion,
+          fields: fields.value,
+          spec,
+          streamId,
+          ownerBotId,
+          dueAt: due.value,
+          actorId: attr.actorId,
+        });
+        if (!kr) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.kr_definition_edited",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "key_result", id: kr.krId },
+          payload: {
+            projectId: kr.projectId,
+            krId: kr.krId,
+            version: kr.version,
+            previousVersion: params.baseVersion,
+            changedKeys,
+            lifecycle: kr.lifecycle,
+            status: kr.status,
+            progressPct: kr.progressPct,
+          },
+          refs: [
+            { kind: "project", id: kr.projectId },
+            { kind: "key_result", id: kr.krId },
+          ],
+          traceId,
+        });
+        for (const peer of pendingPeers) {
+          this.storage.appendEvent({
+            type: "project.kr_proposal_superseded",
+            actor: { kind: attr.actorKind, id: attr.actorId },
+            subject: { kind: "kr_proposal", id: peer.proposalId },
+            payload: {
+              projectId: kr.projectId,
+              krId: kr.krId,
+              supersededBy: null,
+              reason: "owner_direct_edit",
+              version: kr.version,
+            },
+            refs: [
+              { kind: "project", id: kr.projectId },
+              { kind: "kr_proposal", id: peer.proposalId },
+              { kind: "key_result", id: kr.krId },
+            ],
+            traceId,
+          });
+        }
+        this.recordKrAudit(
+          attr,
+          "project.kr.update",
+          "key_result",
+          kr.krId,
+          "allow",
+          `owner_edited_v${kr.version} fields=${changedKeys.join(",")} lifecycle=${kr.lifecycle}`,
+          traceId,
+          evt.eventId,
+        );
+        return kr;
+      });
+      if (!saved) return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      return okResult(saved, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
-      return errResult("KR_DELETE_FAILED", err instanceof Error ? err.message : String(err));
+      return krResultFromError(err, "KR_UPDATE_FAILED");
+    }
+  }
+
+  /**
+   * Human Gate ONLY: Owner adopts ONE legacy_unreviewed KR (never bulk). Requires explicit
+   * deliverable / visibleOutcome / acceptance / requiredKinds and records an approved adopt_legacy
+   * proposal snapshot for traceability.
+   */
+  adoptLegacyKeyResult(params: {
+    readonly krId: string;
+    readonly projectKey?: string;
+    readonly title?: string;
+    readonly deliverable?: string;
+    readonly visibleOutcome?: string;
+    readonly acceptance?: string;
+    readonly requiredKinds?: unknown;
+    readonly deliverableSpec?: unknown;
+    readonly streamId?: string | null;
+    readonly ownerBotId?: string | null;
+    readonly dueAt?: string | null;
+    readonly note?: string;
+    readonly actorId: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<{ readonly proposal: KrProposalView; readonly keyResult: ProjectKeyResultView }> {
+    const gate = this.krHumanGate(params, {
+      action: "project.kr.adopt_legacy",
+      targetKind: "key_result",
+      targetId: params.krId,
+      denyMessage: "旧 KR 补审采纳属于不可代人门，只能由已验人类所有者（Owner）逐条认可；禁止批量或 AI 自动认可",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    if (params.deliverableSpec === undefined && params.requiredKinds === undefined) {
+      return errResult("INVALID_KR_DELIVERABLE_SPEC", "补审旧 KR 必须由 Owner 明确 requiredKinds（link 和/或 path，至少一种）");
+    }
+    const specParsed = params.deliverableSpec !== undefined
+      ? parseDeliverableSpec(params.deliverableSpec)
+      : parseDeliverableSpec(params.requiredKinds);
+    if (!specParsed.ok) return errResult(specParsed.code, specParsed.message);
+    let dueValue: string | null | undefined;
+    if (params.dueAt !== undefined) {
+      const due = normalizeDueAt(params.dueAt);
+      if (!due.ok) return errResult(due.code, due.message);
+      dueValue = due.value;
+    }
+    try {
+      const current = this.storage.getKeyResult(params.krId);
+      if (!current) return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      if (!this.krKeyResultProjectMatches(params.projectKey, current.projectId)) {
+        return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      }
+      if (current.lifecycle !== "legacy_unreviewed") {
+        return errResult("KR_STATE_CONFLICT", "仅 legacy_unreviewed 的旧关键成果可补审采纳（当前已是正式生命周期）");
+      }
+      const res = this.storage.runControlTx(() => {
+        // F3: pending peers (old baseVersion) are superseded atomically by the store on adoption;
+        // capture them first so each one also gets a `project.kr_proposal_superseded` event.
+        const pendingPeers = this.storage
+          .listKrProposals(current.projectId, "proposed")
+          .filter((p) => p.krId === current.krId);
+        const adopted = this.storage.adoptLegacyKr({
+          krId: params.krId,
+          title: params.title,
+          deliverable: params.deliverable ?? "",
+          visibleOutcome: params.visibleOutcome ?? "",
+          acceptance: params.acceptance ?? "",
+          spec: specParsed.spec,
+          streamId: params.streamId,
+          ownerBotId: params.ownerBotId,
+          dueAt: dueValue,
+          note: params.note ?? "",
+          actorId: attr.actorId,
+        });
+        if (!adopted) return null;
+        const traceId = nextId("trace");
+        const kr = adopted.keyResult;
+        const evt = this.storage.appendEvent({
+          type: "project.kr_proposal_approved",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "kr_proposal", id: adopted.proposal.proposalId },
+          payload: {
+            projectId: kr.projectId,
+            krId: kr.krId,
+            kind: "adopt_legacy",
+            appliedVersion: kr.version,
+            editedByOwner: true,
+            legacyAdopted: true,
+            lifecycle: kr.lifecycle,
+            note: adopted.proposal.decisionNote,
+          },
+          refs: [
+            { kind: "project", id: kr.projectId },
+            { kind: "kr_proposal", id: adopted.proposal.proposalId },
+            { kind: "key_result", id: kr.krId },
+          ],
+          traceId,
+        });
+        this.storage.appendEvent({
+          type: "project.kr_definition_edited",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "key_result", id: kr.krId },
+          payload: { projectId: kr.projectId, krId: kr.krId, version: kr.version, kind: "adopt_legacy", editedByOwner: true },
+          refs: [
+            { kind: "project", id: kr.projectId },
+            { kind: "key_result", id: kr.krId },
+          ],
+          traceId,
+        });
+        for (const peer of pendingPeers) {
+          this.storage.appendEvent({
+            type: "project.kr_proposal_superseded",
+            actor: { kind: attr.actorKind, id: attr.actorId },
+            subject: { kind: "kr_proposal", id: peer.proposalId },
+            payload: {
+              projectId: kr.projectId,
+              krId: kr.krId,
+              supersededBy: adopted.proposal.proposalId,
+              reason: "owner_adopt_legacy",
+              version: kr.version,
+            },
+            refs: [
+              { kind: "project", id: kr.projectId },
+              { kind: "kr_proposal", id: peer.proposalId },
+              { kind: "kr_proposal", id: adopted.proposal.proposalId },
+              { kind: "key_result", id: kr.krId },
+            ],
+            traceId,
+          });
+        }
+        this.recordKrAudit(
+          attr,
+          "project.kr.adopt_legacy",
+          "kr_proposal",
+          adopted.proposal.proposalId,
+          "allow",
+          `owner_adopted_legacy_v${kr.version} requiredKinds=${kr.requiredKinds.join("+")}`,
+          traceId,
+          evt.eventId,
+        );
+        return adopted;
+      });
+      if (!res) return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      return okResult(res, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return krResultFromError(err, "KR_ADOPT_FAILED");
+    }
+  }
+
+  /**
+   * Submit delivery evidence. Owner (panel) or trusted bot actors (PM / own-stream Leader / KR
+   * owner BOT active member) only; verification happens OUTSIDE the DB transaction. link is syntax
+   * only (never fetched); path is realpath-contained in the project's explicit artifacts roots or
+   * any project session's own workspace (materialized on demand) + streamed SHA-256.
+   * Failed verification writes deny audit + `project.kr_delivery_denied` and stores NO delivery row.
+   */
+  submitKeyResultDelivery(params: {
+    readonly projectKey?: string;
+    readonly krId: string;
+    readonly kind: KrDeliveryKind | string;
+    readonly target: string;
+    readonly note?: string;
+    readonly supersedesDeliveryId?: string | null;
+    readonly actorId: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+    readonly callerRole?: "pm" | "leader" | "worker" | null;
+    readonly callerStreamId?: string | null;
+    readonly callerIsActiveMember?: boolean;
+  }): DomainResult<{ readonly delivery: KrDeliveryView; readonly keyResult: ProjectKeyResultView }> {
+    const actorKind: ActorKind = params.actorKind ?? "human";
+    const attr = resolveAttributionEnvelope({
+      actorKind,
+      actorId: params.actorId,
+      recordedBy: actorKind === "human" ? "panel:projects" : "tool:submit_kr_delivery",
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    const kr = params.krId ? this.storage.getKeyResult(params.krId.trim()) : null;
+    if (!kr) return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+    if (!this.krKeyResultProjectMatches(params.projectKey, kr.projectId)) {
+      return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+    }
+    // Fail-closed: the Owner branch requires the transport to explicitly verify the human caller.
+    const ownerVerified = params.humanApprovalVerified === true;
+    const ownerAuthorized =
+      attr.actorKind === "human"
+      && ownerVerified === true
+      && !attr.recordedBy.startsWith("tool:")
+      && !NON_HUMAN_ACTOR_ID_RE.test(attr.actorId);
+    if (attr.actorKind === "human" && !ownerAuthorized) {
+      const traceId = nextId("trace");
+      this.recordKrAudit(
+        attr,
+        "project.kr_delivery.submit",
+        "key_result",
+        kr.krId,
+        "deny",
+        "HUMAN_GATE_REQUIRED: 提交交付的人类身份未经 owner 验证或经工具通道伪造",
+        traceId,
+      );
+      return errResult("HUMAN_GATE_REQUIRED", "仅已验人类所有者（Owner）可在面板提交交付；AI 请通过可信工具身份提交");
+    }
+    const permission = canSubmitKrDelivery({
+      ownerAuthorized,
+      callerRole: params.callerRole ?? null,
+      callerStreamId: params.callerStreamId ?? null,
+      actorId: attr.actorId,
+      krStreamId: kr.streamId,
+      krOwnerBotId: kr.ownerBotId,
+      callerIsActiveMember: params.callerIsActiveMember === true,
+    });
+    if (!permission.allowed) {
+      const traceId = nextId("trace");
+      const evt = this.storage.appendEvent({
+        type: "project.kr_delivery_denied",
+        actor: { kind: attr.actorKind, id: attr.actorId },
+        subject: { kind: "key_result", id: kr.krId },
+        payload: { projectId: kr.projectId, krId: kr.krId, code: "ROLE_PERMISSION_DENIED", message: permission.reason },
+        refs: [
+          { kind: "project", id: kr.projectId },
+          { kind: "key_result", id: kr.krId },
+        ],
+        traceId,
+      });
+      this.recordKrAudit(attr, "project.kr_delivery.submit", "key_result", kr.krId, "deny", permission.reason, traceId, evt.eventId);
+      return errResult("ROLE_PERMISSION_DENIED", permission.reason);
+    }
+    if (!krLifecycleAllowsSubmission(kr.lifecycle)) {
+      return errResult("KR_STATE_CONFLICT", `关键成果当前生命周期为 ${kr.lifecycle}，不接收新的交付证据`);
+    }
+    const kind = String(params.kind ?? "") as KrDeliveryKind;
+    if (kind !== "link" && kind !== "path") {
+      return errResult("INVALID_DELIVERY_KIND", "交付证据类型仅支持 link / path");
+    }
+    const target = typeof params.target === "string" ? params.target.trim() : "";
+    let verified: Extract<import("./kr-governance.ts").KrDeliveryVerifyResult, { readonly ok: true }> | null = null;
+    let failure: { readonly code: string; readonly message: string } | null = null;
+    if (kind === "link") {
+      const l = validateLinkTarget(target);
+      if (l.ok) verified = { ok: true, kind: "link", targetUrl: l.targetUrl };
+      else failure = { code: l.code, message: l.message };
+    } else if (!this.krDeliveryVerifier) {
+      return errResult("KR_DELIVERY_VERIFIER_UNAVAILABLE", "交付证据校验器未挂载，无法验证文件路径");
+    } else {
+      const roots = this.resolveKrVerificationRoots(kr.projectId);
+      const res = this.krDeliveryVerifier.verifyDelivery({ kind: "path", target, roots });
+      if (res.ok && res.kind === "path") verified = res;
+      else if (!res.ok) failure = { code: res.code, message: res.message };
+    }
+    if (!verified || failure) {
+      const code = failure?.code ?? "INVALID_DELIVERY_TARGET";
+      const message = failure?.message ?? "交付证据校验失败";
+      this.storage.runControlTx(() => {
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.kr_delivery_denied",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "key_result", id: kr.krId },
+          payload: { projectId: kr.projectId, krId: kr.krId, kind, code, message, targetPreview: target.slice(0, 200) },
+          refs: [
+            { kind: "project", id: kr.projectId },
+            { kind: "key_result", id: kr.krId },
+          ],
+          traceId,
+        });
+        this.recordKrAudit(attr, "project.kr_delivery.submit", "key_result", kr.krId, "deny", `${code}: ${message}`, traceId, evt.eventId);
+      });
+      return errResult(code, message);
+    }
+    const okVerified = verified;
+    try {
+      const saved = this.storage.runControlTx(() => {
+        const res = this.storage.submitKrDeliveryRow({
+          krId: kr.krId,
+          projectId: kr.projectId,
+          kind,
+          targetText: target,
+          verified: okVerified,
+          note: (params.note ?? "").trim(),
+          supersedesDeliveryId: params.supersedesDeliveryId ?? null,
+          submittedByKind: attr.actorKind === "human" ? "human" : attr.actorKind === "panel" ? "panel" : "bot",
+          submittedById: attr.actorId,
+        });
+        const traceId = nextId("trace");
+        const refs: Array<{ kind: string; id: string }> = [
+          { kind: "project", id: kr.projectId },
+          { kind: "key_result", id: kr.krId },
+          { kind: "kr_delivery", id: res.delivery.deliveryId },
+        ];
+        const evidencePayload =
+          okVerified.kind === "path"
+            ? { sha256: okVerified.sha256, sizeBytes: okVerified.sizeBytes, relPath: okVerified.relPath, rootId: okVerified.rootId }
+            : { targetUrl: okVerified.targetUrl };
+        const evt = this.storage.appendEvent({
+          type: "project.kr_delivery_submitted",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "kr_delivery", id: res.delivery.deliveryId },
+          payload: {
+            projectId: kr.projectId,
+            krId: kr.krId,
+            deliveryId: res.delivery.deliveryId,
+            kind,
+            supersedesDeliveryId: res.delivery.supersedesDeliveryId,
+            lifecycle: res.delivery.lifecycle,
+            ...evidencePayload,
+          },
+          refs,
+          traceId,
+        });
+        this.storage.appendEvent({
+          type: "project.kr_delivery_verified",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "kr_delivery", id: res.delivery.deliveryId },
+          payload: {
+            projectId: kr.projectId,
+            krId: kr.krId,
+            deliveryId: res.delivery.deliveryId,
+            kind,
+            validationStatus: res.delivery.validationStatus,
+            ...evidencePayload,
+          },
+          refs,
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "project.kr_delivery.submit",
+          "kr_delivery",
+          res.delivery.deliveryId,
+          "allow",
+          okVerified.kind === "path"
+            ? `kind=path relPath=${okVerified.relPath} sha256=${okVerified.sha256} size=${okVerified.sizeBytes}`
+            : `kind=link url=${okVerified.targetUrl}`,
+          traceId,
+          evt.eventId,
+        );
+        return res;
+      });
+      return okResult(saved, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return krResultFromError(err, "KR_DELIVERY_SUBMIT_FAILED");
+    }
+  }
+
+  /** Human Gate ONLY: Owner accepts ONE delivery. Re-verifies evidence BEFORE acceptance. */
+  acceptKeyResultDelivery(params: {
+    readonly krId: string;
+    readonly deliveryId: string;
+    readonly projectKey?: string;
+    readonly actorId: string;
+    readonly note?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<{
+    readonly delivery: KrDeliveryView;
+    readonly keyResult: ProjectKeyResultView;
+    readonly achieved: boolean;
+    readonly missingKinds: readonly KrDeliveryKind[];
+  }> {
+    const gate = this.krHumanGate(params, {
+      action: "project.kr.accept",
+      targetKind: "kr_delivery",
+      targetId: params.deliveryId,
+      denyMessage: "成果验收属于不可代人门：只有已验人类所有者（Owner）可以验收交付并产生 achieved；AI/工具不得验收",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    try {
+      const kr = this.storage.getKeyResult(params.krId);
+      if (!kr) return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      if (!this.krKeyResultProjectMatches(params.projectKey, kr.projectId)) {
+        return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      }
+      if (kr.lifecycle !== "pending_acceptance") {
+        return errResult("KR_STATE_CONFLICT", `关键成果当前生命周期为 ${kr.lifecycle}，不在待验收状态`);
+      }
+      const delivery = this.storage.getKrDelivery(params.deliveryId);
+      if (!delivery || delivery.krId !== kr.krId) {
+        return errResult("KR_DELIVERY_NOT_FOUND", `未找到该关键成果下的交付证据：${params.deliveryId}`);
+      }
+      if (delivery.lifecycle !== "submitted") {
+        return errResult("KR_DELIVERY_NOT_PENDING", `该交付证据当前状态为 ${delivery.lifecycle}，不可验收`);
+      }
+      if (delivery.validationStatus !== "valid") {
+        return errResult("DELIVERY_INVALID", "该交付证据校验未通过（invalid），请提交者重新交付后再验收");
+      }
+      let changed = false;
+      let cause: string | null = null;
+      let detailMessage = "";
+      if (delivery.kind === "link") {
+        const l = validateLinkTarget(delivery.targetUrl ?? "");
+        if (!l.ok) {
+          changed = true;
+          cause = l.code;
+          detailMessage = l.message;
+        }
+      } else {
+        if (!this.krDeliveryVerifier) {
+          return errResult("KR_DELIVERY_VERIFIER_UNAVAILABLE", "交付证据校验器未挂载，无法重验文件");
+        }
+        const roots = this.resolveKrVerificationRoots(kr.projectId, { preferredRootId: delivery.rootId });
+        const verified = this.krDeliveryVerifier.verifyDelivery({
+          kind: "path",
+          target: delivery.absPath ?? delivery.relPath ?? "",
+          roots,
+        });
+        if (!verified.ok) {
+          changed = true;
+          cause = verified.code;
+          detailMessage = verified.message;
+        } else if (verified.kind === "path") {
+          if (verified.sha256 !== delivery.sha256 || verified.sizeBytes !== delivery.sizeBytes) {
+            changed = true;
+            cause = "HASH_OR_SIZE_MISMATCH";
+            detailMessage = `成果文件自提交后已变化（提交时 ${String(delivery.sizeBytes)}B/${String(delivery.sha256).slice(0, 12)}…，当前 ${verified.sizeBytes}B/${verified.sha256.slice(0, 12)}…）`;
+          }
+        }
+      }
+      if (changed) {
+        const now = nowIso();
+        this.storage.runControlTx(() => {
+          this.storage.updateKrDeliveryCheck(delivery.deliveryId, {
+            validationStatus: "invalid",
+            validation: {
+              code: "KR_EVIDENCE_CHANGED",
+              changed: true,
+              cause,
+              message: detailMessage,
+              checkedAt: now,
+            },
+            checkedAt: now,
+          });
+          const traceId = nextId("trace");
+          const evt = this.storage.appendEvent({
+            type: "project.kr_delivery_denied",
+            actor: { kind: attr.actorKind, id: attr.actorId },
+            subject: { kind: "kr_delivery", id: delivery.deliveryId },
+            payload: {
+              projectId: kr.projectId,
+              krId: kr.krId,
+              deliveryId: delivery.deliveryId,
+              code: "KR_EVIDENCE_CHANGED",
+              cause,
+              detail: detailMessage,
+              stage: "acceptance_reverify",
+            },
+            refs: [
+              { kind: "project", id: kr.projectId },
+              { kind: "key_result", id: kr.krId },
+              { kind: "kr_delivery", id: delivery.deliveryId },
+            ],
+            traceId,
+          });
+          this.recordKrAudit(
+            attr,
+            "project.kr_delivery.accept",
+            "kr_delivery",
+            delivery.deliveryId,
+            "deny",
+            `KR_EVIDENCE_CHANGED: ${detailMessage}`,
+            traceId,
+            evt.eventId,
+          );
+        });
+        return errResult(
+          "KR_EVIDENCE_CHANGED",
+          `成果已变化或不可用（${detailMessage || cause || "证据不一致"}），本次拒收并已标记 invalid；请提交者重新交付后再验收`,
+        );
+      }
+      const result = this.storage.runControlTx(() => {
+        const res = this.storage.acceptKrDeliveryRow({
+          krId: kr.krId,
+          deliveryId: delivery.deliveryId,
+          actorId: attr.actorId,
+          note: params.note ?? "",
+        });
+        const traceId = nextId("trace");
+        const refs: Array<{ kind: string; id: string }> = [
+          { kind: "project", id: kr.projectId },
+          { kind: "key_result", id: kr.krId },
+          { kind: "kr_delivery", id: delivery.deliveryId },
+        ];
+        const evt = this.storage.appendEvent({
+          type: "project.kr_delivery_accepted",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "kr_delivery", id: delivery.deliveryId },
+          payload: {
+            projectId: kr.projectId,
+            krId: kr.krId,
+            deliveryId: delivery.deliveryId,
+            kind: delivery.kind,
+            sha256: delivery.sha256,
+            achieved: res.achieved,
+            acceptedCount: res.acceptedCount,
+            missingKinds: res.missingKinds,
+          },
+          refs,
+          traceId,
+        });
+        if (res.achieved) {
+          this.storage.appendEvent({
+            type: "project.kr_achieved",
+            actor: { kind: attr.actorKind, id: attr.actorId },
+            subject: { kind: "key_result", id: kr.krId },
+            payload: {
+              projectId: kr.projectId,
+              krId: kr.krId,
+              achievedBy: res.keyResult.achievedBy,
+              achievedAt: res.keyResult.achievedAt,
+              version: res.keyResult.version,
+              viaDeliveryId: delivery.deliveryId,
+            },
+            refs: [
+              { kind: "project", id: kr.projectId },
+              { kind: "key_result", id: kr.krId },
+              { kind: "kr_delivery", id: delivery.deliveryId },
+            ],
+            traceId,
+          });
+        }
+        this.recordKrAudit(
+          attr,
+          "project.kr_delivery.accept",
+          "kr_delivery",
+          delivery.deliveryId,
+          "allow",
+          res.achieved
+            ? `owner_accepted_delivery achieved=true acceptedCount=${res.acceptedCount}`
+            : `owner_accepted_delivery partial acceptedCount=${res.acceptedCount} missingKinds=${res.missingKinds.join("+")}`,
+          traceId,
+          evt.eventId,
+        );
+        return res;
+      });
+      return okResult(
+        {
+          delivery: result.delivery,
+          keyResult: result.keyResult,
+          achieved: result.achieved,
+          missingKinds: result.missingKinds,
+        },
+        [{ kind: "refresh_panel", scope: "projects" }],
+      );
+    } catch (err) {
+      return krResultFromError(err, "KR_ACCEPT_FAILED");
+    }
+  }
+
+  /** Human Gate ONLY: Owner rejects a pending delivery → KR moves to `rework`. */
+  rejectKeyResultDelivery(params: {
+    readonly krId: string;
+    readonly deliveryId: string;
+    readonly projectKey?: string;
+    readonly actorId: string;
+    readonly note?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<{ readonly delivery: KrDeliveryView; readonly keyResult: ProjectKeyResultView }> {
+    const gate = this.krHumanGate(params, {
+      action: "project.kr.reject_delivery",
+      targetKind: "kr_delivery",
+      targetId: params.deliveryId,
+      denyMessage: "成果退回属于不可代人门，只能由已验人类所有者（Owner）操作；AI/工具不得验收或退回",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    try {
+      const kr = this.storage.getKeyResult(params.krId);
+      if (!kr) return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      if (!this.krKeyResultProjectMatches(params.projectKey, kr.projectId)) {
+        return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      }
+      const res = this.storage.runControlTx(() => {
+        const out = this.storage.rejectKrDeliveryRow({
+          krId: kr.krId,
+          deliveryId: params.deliveryId,
+          actorId: attr.actorId,
+          note: params.note ?? "",
+        });
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.kr_delivery_rejected",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "kr_delivery", id: out.delivery.deliveryId },
+          payload: {
+            projectId: kr.projectId,
+            krId: kr.krId,
+            deliveryId: out.delivery.deliveryId,
+            kind: out.delivery.kind,
+            note: out.delivery.decisionNote,
+            lifecycle: out.keyResult.lifecycle,
+          },
+          refs: [
+            { kind: "project", id: kr.projectId },
+            { kind: "key_result", id: kr.krId },
+            { kind: "kr_delivery", id: out.delivery.deliveryId },
+          ],
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "project.kr_delivery.reject",
+          "kr_delivery",
+          out.delivery.deliveryId,
+          "allow",
+          out.delivery.decisionNote || "owner_rejected_delivery_rework",
+          traceId,
+          evt.eventId,
+        );
+        return out;
+      });
+      return okResult(res, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return krResultFromError(err, "KR_REJECT_DELIVERY_FAILED");
+    }
+  }
+
+  /**
+   * Withdraw a still-pending delivery. Allowed for the ORIGINAL submitter (by attribution) or a
+   * verified human Owner. Withdrawn deliveries stay in history (never physically deleted).
+   */
+  withdrawKeyResultDelivery(params: {
+    readonly deliveryId: string;
+    readonly krId?: string;
+    readonly actorId: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<{ readonly delivery: KrDeliveryView; readonly keyResult: ProjectKeyResultView }> {
+    const actorKind: ActorKind = params.actorKind ?? "human";
+    const attr = resolveAttributionEnvelope({
+      actorKind,
+      actorId: params.actorId,
+      recordedBy: actorKind === "human" ? "panel:projects" : "tool:withdraw_kr_delivery",
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    const isVerifiedOwner =
+      attr.actorKind === "human"
+      && params.humanApprovalVerified === true
+      && !attr.recordedBy.startsWith("tool:")
+      && !NON_HUMAN_ACTOR_ID_RE.test(attr.actorId);
+    try {
+      const delivery = this.storage.getKrDelivery(params.deliveryId);
+      if (!delivery || (params.krId && delivery.krId !== params.krId)) {
+        return errResult("KR_DELIVERY_NOT_FOUND", `未找到交付证据：${params.deliveryId}`);
+      }
+      if (!isVerifiedOwner) {
+        if (delivery.submittedByKind !== attr.actorKind || delivery.submittedById !== attr.actorId) {
+          const traceId = nextId("trace");
+          this.recordKrAudit(
+            attr,
+            "project.kr_delivery.withdraw",
+            "kr_delivery",
+            delivery.deliveryId,
+            "deny",
+            "仅原交付提交者本人或已验人类所有者可撤回待审交付",
+            traceId,
+          );
+          return errResult("POLICY_DENIED", "仅原交付提交者本人或已验人类所有者（Owner）可撤回待审交付");
+        }
+      }
+      const out = this.storage.runControlTx(() => {
+        const res = this.storage.withdrawKrDeliveryRow({ deliveryId: delivery.deliveryId, actorId: attr.actorId });
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.kr_delivery_withdrawn",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "kr_delivery", id: delivery.deliveryId },
+          payload: {
+            projectId: delivery.projectId,
+            krId: delivery.krId,
+            deliveryId: delivery.deliveryId,
+            byOwner: isVerifiedOwner,
+            lifecycle: res.keyResult.lifecycle,
+          },
+          refs: [
+            { kind: "project", id: delivery.projectId },
+            { kind: "key_result", id: delivery.krId },
+            { kind: "kr_delivery", id: delivery.deliveryId },
+          ],
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "project.kr_delivery.withdraw",
+          "kr_delivery",
+          delivery.deliveryId,
+          "allow",
+          isVerifiedOwner ? "owner_withdrew_pending_delivery" : "submitter_withdrew_pending_delivery",
+          traceId,
+          evt.eventId,
+        );
+        return res;
+      });
+      return okResult(out, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return krResultFromError(err, "KR_WITHDRAW_FAILED");
+    }
+  }
+
+  /** Human Gate ONLY: Owner retires a KR (soft; evidence history stays intact). */
+  retireKeyResult(params: {
+    readonly krId: string;
+    readonly projectKey?: string;
+    readonly actorId: string;
+    readonly note?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<ProjectKeyResultView> {
+    const gate = this.krHumanGate(params, {
+      action: "project.kr.retire",
+      targetKind: "key_result",
+      targetId: params.krId,
+      denyMessage: "KR 退役只能由已验人类所有者（Owner）操作；AI/工具不得删除或退役关键成果",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    try {
+      const current = this.storage.getKeyResult(params.krId);
+      if (!current) return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      if (!this.krKeyResultProjectMatches(params.projectKey, current.projectId)) {
+        return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      }
+      const retired = this.storage.runControlTx(() => {
+        const kr = this.storage.retireKrRow({ krId: current.krId, actorId: attr.actorId });
+        if (!kr) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.kr_retired",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "key_result", id: kr.krId },
+          payload: {
+            projectId: kr.projectId,
+            krId: kr.krId,
+            previousLifecycle: current.lifecycle,
+            note: (params.note ?? "").trim(),
+          },
+          refs: [
+            { kind: "project", id: kr.projectId },
+            { kind: "key_result", id: kr.krId },
+          ],
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "project.kr.retire",
+          "key_result",
+          kr.krId,
+          "allow",
+          (params.note ?? "").trim() || `owner_retired_from_${current.lifecycle}`,
+          traceId,
+          evt.eventId,
+        );
+        return kr;
+      });
+      if (!retired) return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      return okResult(retired, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return krResultFromError(err, "KR_RETIRE_FAILED");
+    }
+  }
+
+  /** Human Gate ONLY: Owner reopens an achieved / rework / retired / pending KR back to active. */
+  reopenKeyResult(params: {
+    readonly krId: string;
+    readonly projectKey?: string;
+    readonly actorId: string;
+    readonly note?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<ProjectKeyResultView> {
+    const gate = this.krHumanGate(params, {
+      action: "project.kr.reopen",
+      targetKind: "key_result",
+      targetId: params.krId,
+      denyMessage: "重新开启关键成果只能由已验人类所有者（Owner）操作；AI/工具不得改变验收或生命周期",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    try {
+      const current = this.storage.getKeyResult(params.krId);
+      if (!current) return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      if (!this.krKeyResultProjectMatches(params.projectKey, current.projectId)) {
+        return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      }
+      const reopened = this.storage.runControlTx(() => {
+        const kr = this.storage.reopenKrRow({ krId: current.krId, actorId: attr.actorId });
+        if (!kr) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.kr_reopened",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "key_result", id: kr.krId },
+          payload: {
+            projectId: kr.projectId,
+            krId: kr.krId,
+            previousLifecycle: current.lifecycle,
+            note: (params.note ?? "").trim(),
+          },
+          refs: [
+            { kind: "project", id: kr.projectId },
+            { kind: "key_result", id: kr.krId },
+          ],
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "project.kr.reopen",
+          "key_result",
+          kr.krId,
+          "allow",
+          (params.note ?? "").trim() || `owner_reopened_from_${current.lifecycle}`,
+          traceId,
+          evt.eventId,
+        );
+        return kr;
+      });
+      if (!reopened) return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      return okResult(reopened, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return krResultFromError(err, "KR_REOPEN_FAILED");
+    }
+  }
+
+  /**
+   * Human Gate (Owner read/check): re-verify a delivery evidence reference now. For a pending
+   * delivery an invalid result marks validation_status='invalid' (cannot be accepted). For an
+   * ALREADY ACCEPTED delivery a change never rolls back the achieved state — it only marks
+   * `evidenceChanged = true` in validation_json for read surfaces.
+   */
+  reverifyKeyResultDelivery(params: {
+    readonly deliveryId: string;
+    readonly actorId: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+  }): DomainResult<{ readonly delivery: KrDeliveryView; readonly changed: boolean; readonly code: string | null }> {
+    const gate = this.krHumanGate(params, {
+      action: "project.kr.reverify",
+      targetKind: "kr_delivery",
+      targetId: params.deliveryId,
+      denyMessage: "重新校验交付证据仅限已验人类所有者（Owner）面板操作",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    try {
+      const delivery = this.storage.getKrDelivery(params.deliveryId);
+      if (!delivery) return errResult("KR_DELIVERY_NOT_FOUND", `未找到交付证据：${params.deliveryId}`);
+      const now = nowIso();
+      let changed = false;
+      let code: string | null = null;
+      let message = "";
+      const extra: Record<string, unknown> = {};
+      if (delivery.kind === "link") {
+        const l = validateLinkTarget(delivery.targetUrl ?? "");
+        if (!l.ok) {
+          changed = true;
+          code = l.code;
+          message = l.message;
+        }
+      } else if (!this.krDeliveryVerifier) {
+        return errResult("KR_DELIVERY_VERIFIER_UNAVAILABLE", "交付证据校验器未挂载，无法重验文件");
+      } else {
+        const roots = this.resolveKrVerificationRoots(delivery.projectId, { preferredRootId: delivery.rootId });
+        const verified = this.krDeliveryVerifier.verifyDelivery({
+          kind: "path",
+          target: delivery.absPath ?? delivery.relPath ?? "",
+          roots,
+        });
+        if (!verified.ok) {
+          changed = true;
+          code = verified.code;
+          message = verified.message;
+        } else if (verified.kind === "path") {
+          if (verified.sha256 !== delivery.sha256 || verified.sizeBytes !== delivery.sizeBytes) {
+            changed = true;
+            code = "KR_EVIDENCE_CHANGED";
+            message = "成果文件自提交后已变化（SHA-256 或大小不一致）";
+          }
+          extra.sha256 = verified.sha256;
+          extra.sizeBytes = verified.sizeBytes;
+          extra.rootId = verified.rootId;
+          extra.relPath = verified.relPath;
+        }
+      }
+      const accepted = delivery.lifecycle === "accepted";
+      const nextStatus = accepted ? delivery.validationStatus : changed ? "invalid" : "valid";
+      const validation = {
+        code: changed ? (code ?? "KR_EVIDENCE_CHANGED") : "OK",
+        changed,
+        checkedAt: now,
+        ...(message ? { message } : {}),
+        ...extra,
+      };
+      const updated = this.storage.runControlTx(() => {
+        const view = this.storage.updateKrDeliveryCheck(delivery.deliveryId, {
+          validationStatus: nextStatus,
+          validation,
+          checkedAt: now,
+        });
+        if (!view) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: changed ? "project.kr_delivery_denied" : "project.kr_delivery_verified",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "kr_delivery", id: delivery.deliveryId },
+          payload: {
+            projectId: delivery.projectId,
+            krId: delivery.krId,
+            deliveryId: delivery.deliveryId,
+            changed,
+            code: changed ? code : "OK",
+            acceptedEvidenceChanged: accepted && changed,
+            stage: "reverify",
+          },
+          refs: [
+            { kind: "project", id: delivery.projectId },
+            { kind: "key_result", id: delivery.krId },
+            { kind: "kr_delivery", id: delivery.deliveryId },
+          ],
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "project.kr_delivery.reverify",
+          "kr_delivery",
+          delivery.deliveryId,
+          "allow",
+          changed ? `evidence_changed code=${code ?? "KR_EVIDENCE_CHANGED"}${accepted ? " (accepted state kept)" : ""}` : "evidence_ok",
+          traceId,
+          evt.eventId,
+        );
+        return view;
+      });
+      if (!updated) return errResult("KR_DELIVERY_NOT_FOUND", `未找到交付证据：${params.deliveryId}`);
+      return okResult({ delivery: updated, changed, code: changed ? code : null }, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return krResultFromError(err, "KR_REVERIFY_FAILED");
     }
   }
 
@@ -1274,6 +3337,1664 @@ export class SuperfishEngine {
       return okResult(report);
     } catch (err) {
       return errResult("PATROL_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // ── v3.1 Patrol follow-ups: persistent, owner-gated action items over derived reminders ────
+
+  private patrolOwnerGate(
+    params: {
+      readonly actorId?: string;
+      readonly actorKind?: ActorKind;
+      readonly humanApprovalVerified?: boolean;
+      readonly attribution?: Partial<AttributionEnvelope>;
+    },
+    gate: { readonly action: string; readonly targetKind: string; readonly targetId: string; readonly denyMessage: string },
+  ): { readonly ok: true; readonly attr: AttributionEnvelope } | { readonly ok: false; readonly result: DomainResult<never> } {
+    const actorId = typeof params.actorId === "string" && params.actorId.trim() ? params.actorId.trim() : "owner";
+    const attr = resolveAttributionEnvelope({
+      actorKind: params.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:patrol",
+      delegationRef: `human_gate:${gate.action}`,
+      override: params.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+    // Fail-closed by default: only an explicit transport-verified `true` passes the owner gate.
+    const humanVerified = params.humanApprovalVerified === true;
+    if (
+      attr.actorKind !== "human"
+      || humanVerified !== true
+      || attr.recordedBy.startsWith("tool:")
+      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
+      || !attrCheck.ok
+    ) {
+      const traceId = nextId("trace");
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: gate.action,
+        targetKind: gate.targetKind,
+        targetId: gate.targetId,
+        decision: "deny",
+        reason: attrCheck.ok ? gate.denyMessage : `ATTRIBUTION_INCOMPLETE: ${attrCheck.reason ?? "四格归属留痕校验失败"}`,
+        traceId,
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+      return { ok: false, result: errResult("OWNER_REQUIRED", gate.denyMessage) };
+    }
+    return { ok: true, attr };
+  }
+
+  private patrolGoalRefFromKr(kr: ProjectKeyResultView): PatrolGoalRef {
+    return {
+      kind: "key_result",
+      id: kr.krId,
+      refType: "kr",
+      title: kr.title,
+      status: kr.status,
+      lifecycle: kr.lifecycle,
+      proposalId: kr.sourceProposalId,
+      krId: kr.krId,
+    };
+  }
+
+  /**
+   * Project `goalRef` LIVE from storage on every read (never a creation-time snapshot).
+   * - A stored KR id → current KR title/status/lifecycle.
+   * - A stored proposal id that was approved and produced a KR → the LIVE KR (active / achieved /
+   *   retired …), with the originating proposalId retained for traceability.
+   * - A pending / rejected / superseded / withdrawn proposal → its current proposal status.
+   * - A deleted / missing target → explicit `missing` marker instead of a misleading active state.
+   */
+  private patrolGoalRefView(followup: PatrolFollowupView): PatrolGoalRef | null {
+    if (followup.goalRefKind !== "key_result" || !followup.goalRefId) return null;
+    const refId = followup.goalRefId;
+    const kr = this.storage.getKeyResult(refId);
+    if (kr) return this.patrolGoalRefFromKr(kr);
+    const prop = this.storage.getKrProposal(refId);
+    if (prop) {
+      if (prop.status === "approved" && prop.appliedKrId) {
+        const appliedKr = this.storage.getKeyResult(prop.appliedKrId);
+        if (appliedKr) {
+          return { ...this.patrolGoalRefFromKr(appliedKr), proposalId: prop.proposalId };
+        }
+      }
+      return {
+        kind: "key_result",
+        id: refId,
+        refType: "kr_proposal",
+        title: prop.title,
+        status: prop.status,
+        lifecycle: null,
+        proposalId: prop.proposalId,
+        krId: prop.appliedKrId ?? prop.krId,
+      };
+    }
+    return {
+      kind: "key_result",
+      id: refId,
+      refType: refId.startsWith("krProposal") ? "kr_proposal" : "kr",
+      title: null,
+      status: "missing",
+      lifecycle: "missing",
+      proposalId: null,
+      krId: null,
+    };
+  }
+
+  private enrichPatrolFollowup(followup: PatrolFollowupView): PatrolFollowupView {
+    return { ...followup, goalRef: this.patrolGoalRefView(followup) };
+  }
+
+  private patrolMessageDeliveryError(msg: RoomMessageView): string | null {
+    const detail = (msg.deliveryDetail ?? {}) as Record<string, unknown>;
+    const reason = typeof detail.reason === "string" && detail.reason.trim() ? detail.reason.trim() : null;
+    const rawTargets = Array.isArray(detail.targets) ? detail.targets : [];
+    const parts: string[] = [];
+    let anyPositive = false;
+    for (const raw of rawTargets) {
+      if (!raw || typeof raw !== "object") continue;
+      const t = raw as Record<string, unknown>;
+      const st = String(t.status ?? "");
+      if (st === "queued" || st === "delivered") {
+        anyPositive = true;
+        continue;
+      }
+      const text =
+        typeof t.reason === "string" && t.reason.trim()
+          ? t.reason.trim()
+          : typeof t.code === "string" && t.code.trim()
+            ? t.code.trim()
+            : "";
+      if (text) parts.push(`${String(t.botName ?? "目标")}：${text}`);
+    }
+    const status = msg.deliveryStatus;
+    const hasPositive = anyPositive || status === "queued" || status === "delivered" || status === "partial";
+    if (status === "queued" || status === "delivered") return null;
+    if (hasPositive) {
+      if (reason) return reason;
+      return parts.length > 0 ? [...new Set(parts)].join("；") : null;
+    }
+    if (reason) return reason;
+    if (parts.length > 0) return [...new Set(parts)].join("；");
+    if (status === "pending") return "尚未收到投递回执（投递仍在等待 dispatcher 处理）";
+    if (status === "recorded") return "消息仅留痕，未匹配到可唤醒的负责人会话";
+    return `未送达（${status}）`;
+  }
+
+  /** A delivery counts as successful only with a positive receipt (queued / delivered / partial). */
+  private patrolMessageHasPositiveReceipt(msg: RoomMessageView): boolean {
+    const status = msg.deliveryStatus;
+    if (status === "queued" || status === "delivered" || status === "partial") return true;
+    const detail = (msg.deliveryDetail ?? {}) as Record<string, unknown>;
+    const rawTargets = Array.isArray(detail.targets) ? detail.targets : [];
+    return rawTargets.some((raw) => {
+      if (!raw || typeof raw !== "object") return false;
+      const st = String((raw as Record<string, unknown>).status ?? "");
+      return st === "queued" || st === "delivered";
+    });
+  }
+
+  /** Reconcile the persisted follow-up delivery fields with the linked room message's current receipt. */
+  private syncPatrolFollowupDelivery(followup: PatrolFollowupView): PatrolFollowupView {
+    const responseTracked = followup.status === "explained" && followup.responseMessageId !== null;
+    const msgId = responseTracked ? followup.responseMessageId : (followup.messageId ?? followup.responseMessageId);
+    if (!msgId) return followup;
+    let msg: RoomMessageView | null = null;
+    try {
+      msg = this.storage.getRoomMessage(msgId);
+    } catch {
+      msg = null;
+    }
+    if (!msg) return followup;
+    const status = msg.deliveryStatus;
+    const anyPositive = this.patrolMessageHasPositiveReceipt(msg);
+    const lastError = this.patrolMessageDeliveryError(msg);
+    let nextStatus = followup.status;
+    if (followup.status === "pending" || followup.status === "urged") nextStatus = anyPositive ? "urged" : "pending";
+    if (
+      nextStatus === followup.status
+      && (followup.lastDeliveryStatus ?? null) === status
+      && (followup.lastError ?? null) === lastError
+    ) {
+      return followup;
+    }
+    const updatedAt = nowIso();
+    this.storage.updatePatrolFollowupDeliveryState({
+      followupId: followup.followupId,
+      ...(nextStatus !== followup.status ? { status: nextStatus } : {}),
+      lastDeliveryStatus: status,
+      lastError,
+      updatedAt,
+    });
+    return { ...followup, status: nextStatus, lastDeliveryStatus: status, lastError, updatedAt };
+  }
+
+  private patrolAssigneeFromFollowup(followup: PatrolFollowupView): PatrolAssignee {
+    return {
+      role: followup.assigneeRole,
+      membershipId: followup.assigneeMembershipId,
+      botId: followup.assigneeBotId,
+      botName: followup.assigneeBotName,
+      sessionUid: followup.assigneeSessionUid,
+      hostSessionId: null,
+    };
+  }
+
+  /** Explicit recipient mention: exact membership when known, otherwise explicit bot token. */
+  private patrolAssigneeMentions(assignee: PatrolAssignee): string[] {
+    return [assignee.membershipId ? `member:${assignee.membershipId}` : `bot:${assignee.botId}`];
+  }
+
+  private buildFollowupUrgeBody(params: {
+    readonly followupId: string;
+    readonly reminder: Pick<PatrolReminder, "summary" | "streamName" | "reminderKey">;
+    readonly assignee: PatrolAssignee;
+    readonly urgeNo: number;
+  }): string {
+    const { followupId, reminder, assignee, urgeNo } = params;
+    const roleLabel = assignee.role === "leader" ? "工作线负责人" : "项目经理（PM）";
+    const scope = reminder.streamName ? `工作线「${reminder.streamName}」：` : "";
+    const prefix = urgeNo <= 1 ? "【巡检催办】" : `【巡检再次催办 · 第 ${urgeNo} 次】`;
+    return [
+      `${prefix}请${roleLabel} ${assignee.botName || assignee.botId} 处理：${scope}${reminder.summary}`,
+      `催办项：${followupId}｜提醒键：${reminder.reminderKey}`,
+      `请在本线形成/更新关键成果 KR 提案后调用 superfish_respond_patrol_followup（followupId="${followupId}", outcome="goal_formed", goalRef=...），或说明当前无目标（outcome="no_goal", explanation=非空说明）。`,
+      `仅 Owner 可关闭催办项；催办送达不代表已读。`,
+    ].join("\n");
+  }
+
+  listPatrolFollowups(
+    projectKey: string,
+    options?: { readonly status?: "active" | "all" },
+  ): DomainResult<PatrolFollowupsView> {
+    try {
+      const detail = this.storage.getProjectDetail(projectKey);
+      if (!detail) return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
+      const projectId = detail.project.projectId;
+      const statusFilter = options?.status === "all" ? "all" : "active";
+      const activeRows = this.storage.listPatrolFollowups(projectId, { status: "active" });
+      const activeByKey = new Map<string, PatrolFollowupView>();
+      for (const row of activeRows) activeByKey.set(row.reminderKey, row);
+      const rows = statusFilter === "all"
+        ? this.storage.listPatrolFollowups(projectId, { status: "all" })
+        : activeRows;
+      const followups = rows.map((f) => this.enrichPatrolFollowup(this.syncPatrolFollowupDelivery(f)));
+      const reminders = buildPatrolReminders(detail).map((r) => {
+        const active = activeByKey.get(r.reminderKey);
+        return {
+          ...r,
+          activeFollowupId: active?.followupId ?? null,
+          activeFollowupStatus: active?.status ?? null,
+        };
+      });
+      return okResult({
+        projectId,
+        projectKey: detail.project.key,
+        projectName: detail.project.name,
+        statusFilter,
+        reminders,
+        followups,
+        activeCount: activeRows.length,
+        generatedAt: nowIso(),
+      });
+    } catch (err) {
+      return errResult("PATROL_FOLLOWUP_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getPatrolFollowup(followupId: string): DomainResult<PatrolFollowupView> {
+    const clean = typeof followupId === "string" ? followupId.trim() : "";
+    if (!clean) return errResult("INVALID_FOLLOWUP_ID", "followupId 必填");
+    try {
+      const row = this.storage.getPatrolFollowup(clean);
+      if (!row) return errResult("FOLLOWUP_NOT_FOUND", `未找到巡检催办项：${clean}`);
+      return okResult(this.enrichPatrolFollowup(this.syncPatrolFollowupDelivery(row)), [
+        { kind: "refresh_panel", scope: "projects" },
+      ]);
+    } catch (err) {
+      return errResult("PATROL_FOLLOWUP_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  createPatrolFollowup(params: {
+    readonly projectKey: string;
+    readonly reminderKey: string;
+    readonly actorId?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+    readonly now?: string;
+  }): DomainResult<PatrolFollowupCreateResult> {
+    const reminderKey = typeof params.reminderKey === "string" ? params.reminderKey.trim() : "";
+    if (!reminderKey) return errResult("REMINDER_KEY_REQUIRED", "reminderKey 必填");
+    const gate = this.patrolOwnerGate(params, {
+      action: "patrol.followup.create",
+      targetKind: "patrol_reminder",
+      targetId: reminderKey,
+      denyMessage: "创建巡检催办项仅限 Owner 显式操作",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    try {
+      const detail = this.storage.getProjectDetail(params.projectKey);
+      if (!detail) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+      const projectId = detail.project.projectId;
+      const reminder = buildPatrolReminders(detail).find((r) => r.reminderKey === reminderKey) ?? null;
+      if (!reminder) {
+        this.recordKrAudit(
+          attr,
+          "patrol.followup.create",
+          "patrol_reminder",
+          reminderKey,
+          "deny",
+          "REMINDER_STALE: 提醒已过期或不存在，请刷新后重试",
+          nextId("trace"),
+        );
+        return errResult("REMINDER_STALE", "提醒已过期或不存在（可能告警条件已消失），请刷新巡检后再试");
+      }
+      const existing = this.storage.getActivePatrolFollowup(projectId, reminderKey);
+      if (existing) {
+        this.recordKrAudit(
+          attr,
+          "patrol.followup.create",
+          "patrol_followup",
+          existing.followupId,
+          "allow",
+          "deduped=true: active follow-up already exists",
+          nextId("trace"),
+        );
+        return okResult({
+          followup: this.enrichPatrolFollowup(this.syncPatrolFollowupDelivery(existing)),
+          reminder,
+          deduped: true,
+          message: null,
+        });
+      }
+      const assignee = reminder.assignee;
+      if (!assignee || !assignee.botId) {
+        this.recordKrAudit(
+          attr,
+          "patrol.followup.create",
+          "patrol_reminder",
+          reminderKey,
+          "deny",
+          "NO_ASSIGNEE: 无活跃负责人且无可用 PM 绑定",
+          nextId("trace"),
+        );
+        return errResult("NO_ASSIGNEE", "该提醒当前没有可指派的负责人（无活跃 leader 且无 PM 绑定），无法创建催办");
+      }
+      const now = params.now ?? nowIso();
+      const room = detail.steeringRoom ?? this.storage.ensureSteeringRoom(projectId, "system");
+      const roomId = room.roomId;
+      const followupId = nextId("patrolFollowup");
+      const threadId = nextId("roomThread");
+      const mentions = this.patrolAssigneeMentions(assignee);
+      const body = this.buildFollowupUrgeBody({ followupId, reminder, assignee, urgeNo: 1 });
+      let dedupedRace = false;
+      const created = this.storage.runControlTx(() => {
+        const again = this.storage.getActivePatrolFollowup(projectId, reminderKey);
+        if (again) {
+          dedupedRace = true;
+          return { followup: again, message: null as RoomMessageView | null };
+        }
+        const msg = this.storage.postRoomMessage({
+          roomId,
+          sessionUid: null,
+          botId: null,
+          actor: attr.actorId,
+          kind: "decision",
+          body,
+          refs: [
+            followupId,
+            `patrol:${reminderKey}`,
+            ...(reminder.streamId ? [`stream:${reminder.streamId}`] : []),
+          ],
+          threadId,
+          hopCount: 0,
+          mentions,
+          deliveryStatus: "pending",
+          deliveryDetail: {
+            senderOrigin: "human_owner",
+            source: "patrol_followup",
+            followupId,
+            followupIds: [followupId],
+            reminderKey,
+            threadId,
+            targets: [],
+          },
+          dispatch: true,
+        });
+        if (!msg) throw codedError("ROOM_NOT_FOUND", `未找到项目推进组房间：${roomId}`);
+        const inserted = this.storage.insertPatrolFollowup({
+          followupId,
+          projectId,
+          streamId: reminder.streamId,
+          streamName: reminder.streamName ?? "",
+          reminderKey,
+          reminderKind: reminder.kind,
+          conditionKey: reminderKey,
+          summary: reminder.summary,
+          snapshot: reminder.snapshot,
+          assigneeRole: assignee.role,
+          assigneeMembershipId: assignee.membershipId,
+          assigneeBotId: assignee.botId,
+          assigneeBotName: assignee.botName,
+          assigneeSessionUid: assignee.sessionUid,
+          roomId,
+          status: "pending",
+          goalRefKind: null,
+          goalRefId: null,
+          explanation: "",
+          messageId: msg.messageId,
+          threadId,
+          urgeCount: 1,
+          lastUrgedAt: now,
+          lastDeliveryStatus: "pending",
+          lastError: null,
+          createdBy: attr.actorId,
+          createdAt: now,
+          updatedAt: now,
+        });
+        if (!inserted) throw codedError("FOLLOWUP_INSERT_FAILED", "巡检催办项写入失败");
+        this.storage.insertPatrolFollowupUrge({
+          followupId,
+          urgeNo: 1,
+          messageId: msg.messageId,
+          actorId: attr.actorId,
+          createdAt: now,
+        });
+        const traceId = nextId("trace");
+        const refs: Array<{ kind: string; id: string }> = [
+          { kind: "project", id: projectId },
+          ...(reminder.streamId ? [{ kind: "stream", id: reminder.streamId }] : []),
+          { kind: "room_message", id: msg.messageId },
+          { kind: "patrol_followup", id: followupId },
+        ];
+        const evt = this.storage.appendEvent({
+          type: "patrol.followup.created",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "patrol_followup", id: followupId },
+          payload: {
+            followupId,
+            projectId,
+            streamId: reminder.streamId,
+            reminderKey,
+            kind: reminder.kind,
+            alertKind: reminder.alertKind,
+            assigneeRole: assignee.role,
+            assigneeBotId: assignee.botId,
+            assigneeMembershipId: assignee.membershipId,
+            messageId: msg.messageId,
+            threadId,
+          },
+          refs,
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "patrol.followup.create",
+          "patrol_followup",
+          followupId,
+          "allow",
+          `kind=${reminder.kind} assignee=${assignee.role}:${assignee.botId} message=${msg.messageId}`,
+          traceId,
+          evt.eventId,
+        );
+        return { followup: inserted, message: msg };
+      });
+      if (dedupedRace || !created.message) {
+        return okResult({
+          followup: this.enrichPatrolFollowup(this.syncPatrolFollowupDelivery(created.followup)),
+          reminder,
+          deduped: true,
+          message: null,
+        });
+      }
+      const effects: Effect[] = [
+        { kind: "refresh_panel", scope: "projects" },
+        { kind: "dispatch_steering_message", roomId, messageId: created.message.messageId, projectId },
+      ];
+      return okResult(
+        {
+          followup: this.enrichPatrolFollowup(created.followup),
+          reminder,
+          deduped: false,
+          message: created.message,
+        },
+        effects,
+      );
+    } catch (err) {
+      return krResultFromError(err, "PATROL_FOLLOWUP_CREATE_FAILED");
+    }
+  }
+
+  urgePatrolFollowup(params: {
+    readonly followupId: string;
+    readonly projectKey?: string;
+    readonly actorId?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+    readonly now?: string;
+  }): DomainResult<PatrolFollowupCreateResult> {
+    const followupId = typeof params.followupId === "string" ? params.followupId.trim() : "";
+    if (!followupId) return errResult("INVALID_FOLLOWUP_ID", "followupId 必填");
+    const gate = this.patrolOwnerGate(params, {
+      action: "patrol.followup.urge",
+      targetKind: "patrol_followup",
+      targetId: followupId,
+      denyMessage: "再次催办巡检催办项仅限 Owner 显式操作",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    try {
+      const now = params.now ?? nowIso();
+      const nowMs = Number.isFinite(Date.parse(now)) ? Date.parse(now) : Date.now();
+      type UrgeOut =
+        | { readonly ok: true; readonly followup: PatrolFollowupView; readonly message: RoomMessageView; readonly roomId: string; readonly reminder: PatrolReminder }
+        | { readonly ok: false; readonly code: string; readonly message: string };
+      const out = this.storage.runControlTx<UrgeOut>(() => {
+        const found = this.storage.getPatrolFollowup(followupId);
+        if (!found) return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: `未找到巡检催办项：${followupId}` };
+        let row = found;
+        const detailForProject = params.projectKey ? this.storage.getProjectDetail(params.projectKey) : null;
+        if (params.projectKey && (!detailForProject || detailForProject.project.projectId !== row.projectId)) {
+          return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: `未找到巡检催办项：${followupId}` };
+        }
+        if (row.status === "closed") {
+          this.recordKrAudit(attr, "patrol.followup.urge", "patrol_followup", followupId, "deny", "FOLLOWUP_CLOSED: 已关闭催办项不可再次催办", nextId("trace"));
+          return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已关闭，不可再次催办（如需继续请重新创建）" };
+        }
+        // Reconcile with the linked room message before deciding whether this urge is a retry of a
+        // failed delivery or a normal follow-up urge.
+        if (row.status === "pending" || row.status === "urged") {
+          row = this.syncPatrolFollowupDelivery(row);
+        }
+        // P2-1: while still pending with an unsuccessful last delivery (skipped / failed / recorded /
+        // pending), Owner's retry must be immediate — neither the 30-min cooldown nor the 24h quota
+        // consumed by failed attempts may block it. Once a delivery succeeds (status→urged) the
+        // normal cooldown / 24h≤3 limits apply again.
+        const lastDeliverySucceeded =
+          row.lastDeliveryStatus === "queued"
+          || row.lastDeliveryStatus === "delivered"
+          || row.lastDeliveryStatus === "partial";
+        const retryAfterFailedDelivery = row.status === "pending" && !lastDeliverySucceeded;
+        if (!retryAfterFailedDelivery) {
+          const remaining = cooldownRemainingMs(row.lastUrgedAt, nowMs, PATROL_URGE_COOLDOWN_MS);
+          if (remaining > 0) {
+            const minutes = Math.max(1, Math.ceil(remaining / 60000));
+            this.recordKrAudit(attr, "patrol.followup.urge", "patrol_followup", followupId, "deny", `URGE_COOLDOWN: remaining=${minutes}min`, nextId("trace"));
+            return { ok: false, code: "URGE_COOLDOWN", message: `催办冷却中：30 分钟内不可重复催办，请约 ${minutes} 分钟后再试` };
+          }
+          // P2-1: only urges whose message actually got a positive receipt count toward the 24h
+          // cap. Failed delivery attempts never consume quota (failed retries are not counted).
+          const billableUrgeTimes = row.urges
+            .filter((u) => {
+              if (!u.messageId) return true;
+              const m = this.storage.getRoomMessage(u.messageId);
+              return m !== null && this.patrolMessageHasPositiveReceipt(m);
+            })
+            .map((u) => u.createdAt);
+          const recent = countUrgesInWindow(billableUrgeTimes, nowMs, PATROL_URGE_WINDOW_MS);
+          if (recent >= PATROL_URGE_MAX_PER_WINDOW) {
+            this.recordKrAudit(attr, "patrol.followup.urge", "patrol_followup", followupId, "deny", `URGE_LIMIT: count24h=${recent}`, nextId("trace"));
+            return { ok: false, code: "URGE_LIMIT", message: `24 小时内最多催办 ${PATROL_URGE_MAX_PER_WINDOW} 次（含首次），请稍后再试` };
+          }
+        }
+        const assignee = this.patrolAssigneeFromFollowup(row);
+        const detail = detailForProject ?? this.storage.getProjectDetail(row.projectId);
+        const roomId = row.roomId ?? detail?.steeringRoom?.roomId ?? this.storage.ensureSteeringRoom(row.projectId, "system").roomId;
+        const threadId = row.threadId && row.threadId.trim() ? row.threadId.trim() : nextId("roomThread");
+        const newCount = row.urgeCount + 1;
+        const reminder: PatrolReminder = {
+          reminderKey: row.reminderKey,
+          projectId: row.projectId,
+          kind: row.reminderKind,
+          alertKind: typeof row.snapshot.alertKind === "string" ? row.snapshot.alertKind : null,
+          streamId: row.streamId,
+          streamName: row.streamName,
+          summary: row.summary,
+          snapshot: row.snapshot,
+          assignee,
+          activeFollowupId: row.followupId,
+          activeFollowupStatus: row.status,
+        };
+        const msg = this.storage.postRoomMessage({
+          roomId,
+          sessionUid: null,
+          botId: null,
+          actor: attr.actorId,
+          kind: "decision",
+          body: this.buildFollowupUrgeBody({ followupId, reminder, assignee, urgeNo: newCount }),
+          refs: [followupId, `patrol:${row.reminderKey}`, ...(row.streamId ? [`stream:${row.streamId}`] : [])],
+          threadId,
+          hopCount: 0,
+          mentions: this.patrolAssigneeMentions(assignee),
+          deliveryStatus: "pending",
+          deliveryDetail: {
+            senderOrigin: "human_owner",
+            source: "patrol_followup_urge",
+            followupId,
+            followupIds: [followupId],
+            reminderKey: row.reminderKey,
+            urgeNo: newCount,
+            threadId,
+            targets: [],
+          },
+          dispatch: true,
+        });
+        if (!msg) throw codedError("ROOM_NOT_FOUND", `未找到项目推进组房间：${roomId}`);
+        const nextStatus = row.status === "pending" || row.status === "urged" ? "pending" : row.status;
+        this.storage.updatePatrolFollowupAfterMessage({
+          followupId,
+          messageId: msg.messageId,
+          threadId,
+          urgeCount: newCount,
+          lastUrgedAt: now,
+          status: nextStatus,
+          updatedAt: now,
+        });
+        this.storage.insertPatrolFollowupUrge({
+          followupId,
+          urgeNo: newCount,
+          messageId: msg.messageId,
+          actorId: attr.actorId,
+          createdAt: now,
+        });
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "patrol.followup.urged",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "patrol_followup", id: followupId },
+          payload: {
+            followupId,
+            projectId: row.projectId,
+            streamId: row.streamId,
+            reminderKey: row.reminderKey,
+            urgeCount: newCount,
+            messageId: msg.messageId,
+            threadId,
+            assigneeRole: assignee.role,
+            assigneeBotId: assignee.botId,
+            retryAfterFailedDelivery,
+          },
+          refs: [
+            { kind: "project", id: row.projectId },
+            ...(row.streamId ? [{ kind: "stream", id: row.streamId }] : []),
+            { kind: "room_message", id: msg.messageId },
+            { kind: "patrol_followup", id: followupId },
+          ],
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "patrol.followup.urge",
+          "patrol_followup",
+          followupId,
+          "allow",
+          `${retryAfterFailedDelivery ? "retry_after_failed_delivery " : ""}urgeNo=${newCount} assignee=${assignee.role}:${assignee.botId} message=${msg.messageId}`,
+          traceId,
+          evt.eventId,
+        );
+        const updated = this.storage.getPatrolFollowup(followupId)!;
+        return { ok: true, followup: updated, message: msg, roomId, reminder };
+      });
+      if (!out.ok) return errResult(out.code, out.message);
+      const effects: Effect[] = [
+        { kind: "refresh_panel", scope: "projects" },
+        { kind: "dispatch_steering_message", roomId: out.roomId, messageId: out.message.messageId, projectId: out.followup.projectId },
+      ];
+      return okResult(
+        {
+          followup: this.enrichPatrolFollowup(out.followup),
+          reminder: out.reminder,
+          deduped: false,
+          message: out.message,
+        },
+        effects,
+      );
+    } catch (err) {
+      return krResultFromError(err, "PATROL_FOLLOWUP_URGE_FAILED");
+    }
+  }
+
+  closePatrolFollowup(params: {
+    readonly followupId: string;
+    readonly projectKey?: string;
+    readonly reason: unknown;
+    readonly note?: unknown;
+    readonly actorId?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+    readonly now?: string;
+  }): DomainResult<PatrolFollowupView> {
+    const followupId = typeof params.followupId === "string" ? params.followupId.trim() : "";
+    if (!followupId) return errResult("INVALID_FOLLOWUP_ID", "followupId 必填");
+    const gate = this.patrolOwnerGate(params, {
+      action: "patrol.followup.close",
+      targetKind: "patrol_followup",
+      targetId: followupId,
+      denyMessage: "关闭巡检催办项仅限 Owner 显式操作",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    try {
+      const now = params.now ?? nowIso();
+      type CloseOut =
+        | { readonly ok: true; readonly followup: PatrolFollowupView }
+        | { readonly ok: false; readonly code: string; readonly message: string };
+      const out = this.storage.runControlTx<CloseOut>(() => {
+        const row = this.storage.getPatrolFollowup(followupId);
+        if (!row) return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: `未找到巡检催办项：${followupId}` };
+        if (params.projectKey) {
+          const detail = this.storage.getProjectDetail(params.projectKey);
+          if (!detail || detail.project.projectId !== row.projectId) {
+            return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: `未找到巡检催办项：${followupId}` };
+          }
+        }
+        if (row.status === "closed") {
+          return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已关闭，不能重复关闭" };
+        }
+        const normalized = normalizeCloseReason(params.reason, params.note);
+        if (!normalized.ok) {
+          this.recordKrAudit(attr, "patrol.followup.close", "patrol_followup", followupId, "deny", `${normalized.code}: ${normalized.message}`, nextId("trace"));
+          return { ok: false, code: normalized.code, message: normalized.message };
+        }
+        const changed = this.storage.closePatrolFollowupRow({
+          followupId,
+          actorId: attr.actorId,
+          closeReason: normalized.reason,
+          closeNote: normalized.note,
+          closedAt: now,
+        });
+        if (!changed) return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已关闭，不能重复关闭" };
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "patrol.followup.closed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "patrol_followup", id: followupId },
+          payload: {
+            followupId,
+            projectId: row.projectId,
+            streamId: row.streamId,
+            reminderKey: row.reminderKey,
+            priorStatus: row.status,
+            closeReason: normalized.reason,
+            closeNote: normalized.note,
+            closedBy: attr.actorId,
+          },
+          refs: [
+            { kind: "project", id: row.projectId },
+            ...(row.streamId ? [{ kind: "stream", id: row.streamId }] : []),
+            ...(row.messageId ? [{ kind: "room_message", id: row.messageId }] : []),
+            { kind: "patrol_followup", id: followupId },
+          ],
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "patrol.followup.close",
+          "patrol_followup",
+          followupId,
+          "allow",
+          `reason=${normalized.reason} priorStatus=${row.status}${normalized.note ? ` note=${normalized.note}` : ""}`,
+          traceId,
+          evt.eventId,
+        );
+        const updated = this.storage.getPatrolFollowup(followupId);
+        if (!updated) throw codedError("FOLLOWUP_GET_FAILED", "关闭后回读催办项失败");
+        return { ok: true, followup: updated };
+      });
+      if (!out.ok) return errResult(out.code, out.message);
+      return okResult(this.enrichPatrolFollowup(this.syncPatrolFollowupDelivery(out.followup)), [
+        { kind: "refresh_panel", scope: "projects" },
+      ]);
+    } catch (err) {
+      return krResultFromError(err, "PATROL_FOLLOWUP_CLOSE_FAILED");
+    }
+  }
+
+  createPatrolFollowupsBatch(params: {
+    readonly projectKey: string;
+    readonly reminderKeys?: unknown;
+    readonly all?: boolean;
+    readonly actorId?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+    readonly now?: string;
+  }): DomainResult<PatrolFollowupBatchResult> {
+    const gate = this.patrolOwnerGate(params, {
+      action: "patrol.followup.batch_create",
+      targetKind: "project",
+      targetId: String(params.projectKey ?? ""),
+      denyMessage: "批量催办巡检提醒仅限 Owner 显式操作",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    const all = params.all === true;
+    const keys = Array.isArray(params.reminderKeys)
+      ? [...new Set(params.reminderKeys.map((k) => String(k ?? "").trim()).filter((k) => k.length > 0))]
+      : [];
+    if (!all && keys.length === 0) {
+      return errResult("INVALID_BATCH_REQUEST", "批量催办请求需要 all:true 或非空 reminderKeys 列表");
+    }
+    try {
+      const detail = this.storage.getProjectDetail(params.projectKey);
+      if (!detail) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+      const projectId = detail.project.projectId;
+      const reminders = buildPatrolReminders(detail);
+      const byKey = new Map<string, PatrolReminder>();
+      for (const r of reminders) byKey.set(r.reminderKey, r);
+      const requested = all ? reminders.map((r) => r.reminderKey) : keys;
+      const now = params.now ?? nowIso();
+      const itemMap = new Map<string, PatrolFollowupBatchItem>();
+      const effects: Effect[] = [];
+      const makeItem = (
+        reminderKey: string,
+        over: Partial<Omit<PatrolFollowupBatchItem, "reminderKey">>,
+      ): PatrolFollowupBatchItem => ({
+        reminderKey,
+        ok: over.ok ?? false,
+        deduped: over.deduped ?? false,
+        followupId: over.followupId ?? null,
+        status: over.status ?? null,
+        followup: over.followup ?? null,
+        streamId: over.streamId ?? null,
+        summary: over.summary ?? null,
+        code: over.code ?? null,
+        message: over.message ?? null,
+      });
+      type Candidate = { readonly reminder: PatrolReminder; readonly assignee: PatrolAssignee };
+      const groups = new Map<string, { readonly assignee: PatrolAssignee; readonly candidates: Candidate[] }>();
+      for (const key of requested) {
+        const rem = byKey.get(key);
+        if (!rem) {
+          this.recordKrAudit(attr, "patrol.followup.create", "patrol_reminder", key, "deny", "REMINDER_STALE: 提醒已过期或不存在", nextId("trace"));
+          itemMap.set(key, makeItem(key, { ok: false, code: "REMINDER_STALE", message: "提醒已过期或不存在（可能告警条件已消失），请刷新巡检后再试" }));
+          continue;
+        }
+        const existing = this.storage.getActivePatrolFollowup(projectId, key);
+        if (existing) {
+          this.recordKrAudit(attr, "patrol.followup.create", "patrol_followup", existing.followupId, "allow", "deduped=true: active follow-up already exists", nextId("trace"));
+          itemMap.set(key, makeItem(key, {
+            ok: true,
+            deduped: true,
+            followupId: existing.followupId,
+            status: existing.status,
+            followup: this.enrichPatrolFollowup(this.syncPatrolFollowupDelivery(existing)),
+            streamId: existing.streamId,
+            summary: existing.summary,
+          }));
+          continue;
+        }
+        if (!rem.assignee || !rem.assignee.botId) {
+          this.recordKrAudit(attr, "patrol.followup.create", "patrol_reminder", key, "deny", "NO_ASSIGNEE: 无活跃负责人且无可用 PM 绑定", nextId("trace"));
+          itemMap.set(key, makeItem(key, { ok: false, streamId: rem.streamId, summary: rem.summary, code: "NO_ASSIGNEE", message: "该提醒当前没有可指派的负责人（无活跃 leader 且无 PM 绑定）" }));
+          continue;
+        }
+        const groupKey = `${rem.assignee.role}:${rem.assignee.botId}:${rem.assignee.membershipId ?? ""}`;
+        let group = groups.get(groupKey);
+        if (!group) {
+          group = { assignee: rem.assignee, candidates: [] };
+          groups.set(groupKey, group);
+        }
+        group.candidates.push({ reminder: rem, assignee: rem.assignee });
+      }
+
+      for (const group of groups.values()) {
+        try {
+          const room = detail.steeringRoom ?? this.storage.ensureSteeringRoom(projectId, "system");
+          type GroupCreated = { readonly followupId: string; readonly reminder: PatrolReminder; readonly view: PatrolFollowupView };
+          type GroupOut =
+            | { readonly ok: true; readonly items: PatrolFollowupBatchItem[]; readonly created: GroupCreated[]; readonly message: RoomMessageView | null; readonly roomId: string }
+            | { readonly ok: false; readonly code: string; readonly messageText: string };
+          const out = this.storage.runControlTx<GroupOut>(() => {
+            const items: PatrolFollowupBatchItem[] = [];
+            const fresh: Array<{ readonly reminder: PatrolReminder; readonly assignee: PatrolAssignee; readonly followupId: string }> = [];
+            for (const cand of group.candidates) {
+              const again = this.storage.getActivePatrolFollowup(projectId, cand.reminder.reminderKey);
+              if (again) {
+                items.push(makeItem(cand.reminder.reminderKey, {
+                  ok: true,
+                  deduped: true,
+                  followupId: again.followupId,
+                  status: again.status,
+                  followup: this.enrichPatrolFollowup(again),
+                  streamId: again.streamId,
+                  summary: again.summary,
+                }));
+                continue;
+              }
+              fresh.push({ reminder: cand.reminder, assignee: cand.assignee, followupId: nextId("patrolFollowup") });
+            }
+            if (fresh.length === 0) return { ok: true, items, created: [], message: null, roomId: room.roomId };
+            const assignee = group.assignee;
+            const threadId = nextId("roomThread");
+            const roleLabel = assignee.role === "leader" ? "工作线负责人" : "项目经理（PM）";
+            const lines = [
+              `【巡检批量催办 · 共 ${fresh.length} 项】请${roleLabel} ${assignee.botName || assignee.botId} 处理以下巡检提醒：`,
+              ...fresh.map((x, i) =>
+                `${i + 1}) [${x.followupId}] ${x.reminder.streamName ? `工作线「${x.reminder.streamName}」：` : ""}${x.reminder.summary}（提醒键 ${x.reminder.reminderKey}）`
+              ),
+              `请按 followupId 分别调用 superfish_respond_patrol_followup 回应：形成/更新本线 KR 提案后 outcome="goal_formed"，或 outcome="no_goal" 并给出非空说明（将 @PM）。`,
+              `仅 Owner 可关闭催办项；催办送达不代表已读。`,
+            ];
+            const refs = fresh.flatMap((x) => [
+              x.followupId,
+              `patrol:${x.reminder.reminderKey}`,
+              ...(x.reminder.streamId ? [`stream:${x.reminder.streamId}`] : []),
+            ]);
+            const msg = this.storage.postRoomMessage({
+              roomId: room.roomId,
+              sessionUid: null,
+              botId: null,
+              actor: attr.actorId,
+              kind: "decision",
+              body: lines.join("\n"),
+              refs,
+              threadId,
+              hopCount: 0,
+              mentions: this.patrolAssigneeMentions(assignee),
+              deliveryStatus: "pending",
+              deliveryDetail: {
+                senderOrigin: "human_owner",
+                source: "patrol_followup_batch",
+                followupIds: fresh.map((x) => x.followupId),
+                reminderKeys: fresh.map((x) => x.reminder.reminderKey),
+                threadId,
+                targets: [],
+              },
+              dispatch: true,
+            });
+            if (!msg) throw codedError("ROOM_NOT_FOUND", `未找到项目推进组房间：${room.roomId}`);
+            const created: GroupCreated[] = [];
+            for (const x of fresh) {
+              const inserted = this.storage.insertPatrolFollowup({
+                followupId: x.followupId,
+                projectId,
+                streamId: x.reminder.streamId,
+                streamName: x.reminder.streamName ?? "",
+                reminderKey: x.reminder.reminderKey,
+                reminderKind: x.reminder.kind,
+                conditionKey: x.reminder.reminderKey,
+                summary: x.reminder.summary,
+                snapshot: x.reminder.snapshot,
+                assigneeRole: x.assignee.role,
+                assigneeMembershipId: x.assignee.membershipId,
+                assigneeBotId: x.assignee.botId,
+                assigneeBotName: x.assignee.botName,
+                assigneeSessionUid: x.assignee.sessionUid,
+                roomId: room.roomId,
+                status: "pending",
+                goalRefKind: null,
+                goalRefId: null,
+                explanation: "",
+                messageId: msg.messageId,
+                threadId,
+                urgeCount: 1,
+                lastUrgedAt: now,
+                lastDeliveryStatus: "pending",
+                lastError: null,
+                createdBy: attr.actorId,
+                createdAt: now,
+                updatedAt: now,
+              });
+              if (!inserted) throw codedError("FOLLOWUP_INSERT_FAILED", "巡检催办项写入失败");
+              this.storage.insertPatrolFollowupUrge({
+                followupId: x.followupId,
+                urgeNo: 1,
+                messageId: msg.messageId,
+                actorId: attr.actorId,
+                createdAt: now,
+              });
+              const traceId = nextId("trace");
+              const evt = this.storage.appendEvent({
+                type: "patrol.followup.created",
+                actor: { kind: attr.actorKind, id: attr.actorId },
+                subject: { kind: "patrol_followup", id: x.followupId },
+                payload: {
+                  followupId: x.followupId,
+                  projectId,
+                  streamId: x.reminder.streamId,
+                  reminderKey: x.reminder.reminderKey,
+                  kind: x.reminder.kind,
+                  alertKind: x.reminder.alertKind,
+                  assigneeRole: x.assignee.role,
+                  assigneeBotId: x.assignee.botId,
+                  assigneeMembershipId: x.assignee.membershipId,
+                  messageId: msg.messageId,
+                  threadId,
+                  batch: true,
+                  batchSize: fresh.length,
+                },
+                refs: [
+                  { kind: "project", id: projectId },
+                  ...(x.reminder.streamId ? [{ kind: "stream", id: x.reminder.streamId }] : []),
+                  { kind: "room_message", id: msg.messageId },
+                  { kind: "patrol_followup", id: x.followupId },
+                ],
+                traceId,
+              });
+              this.recordKrAudit(
+                attr,
+                "patrol.followup.create",
+                "patrol_followup",
+                x.followupId,
+                "allow",
+                `batch=true batchSize=${fresh.length} kind=${x.reminder.kind} assignee=${x.assignee.role}:${x.assignee.botId} message=${msg.messageId}`,
+                traceId,
+                evt.eventId,
+              );
+              created.push({ followupId: x.followupId, reminder: x.reminder, view: inserted });
+            }
+            return { ok: true, items, created, message: msg, roomId: room.roomId };
+          });
+          if (!out.ok) {
+            for (const cand of group.candidates) {
+              itemMap.set(cand.reminder.reminderKey, makeItem(cand.reminder.reminderKey, {
+                ok: false,
+                streamId: cand.reminder.streamId,
+                summary: cand.reminder.summary,
+                code: out.code,
+                message: out.messageText,
+              }));
+            }
+            continue;
+          }
+          for (const it of out.items) itemMap.set(it.reminderKey, it);
+          for (const c of out.created) {
+            itemMap.set(c.reminder.reminderKey, makeItem(c.reminder.reminderKey, {
+              ok: true,
+              deduped: false,
+              followupId: c.followupId,
+              status: c.view.status,
+              followup: this.enrichPatrolFollowup(c.view),
+              streamId: c.reminder.streamId,
+              summary: c.reminder.summary,
+            }));
+          }
+          if (out.message) {
+            effects.push({ kind: "refresh_panel", scope: "projects" });
+            effects.push({ kind: "dispatch_steering_message", roomId: out.roomId, messageId: out.message.messageId, projectId });
+          }
+        } catch (err) {
+          const messageText = err instanceof Error ? err.message : String(err);
+          for (const cand of group.candidates) {
+            itemMap.set(cand.reminder.reminderKey, makeItem(cand.reminder.reminderKey, {
+              ok: false,
+              streamId: cand.reminder.streamId,
+              summary: cand.reminder.summary,
+              code: "FOLLOWUP_CREATE_FAILED",
+              message: messageText,
+            }));
+          }
+        }
+      }
+      const items = requested.map((k) => itemMap.get(k)).filter((x): x is PatrolFollowupBatchItem => Boolean(x));
+      const createdCount = items.filter((x) => x.ok && !x.deduped).length;
+      const dedupedCount = items.filter((x) => x.ok && x.deduped).length;
+      const failedCount = items.filter((x) => !x.ok).length;
+      return okResult({ items, createdCount, dedupedCount, failedCount }, effects);
+    } catch (err) {
+      return krResultFromError(err, "PATROL_FOLLOWUP_BATCH_FAILED");
+    }
+  }
+
+  respondPatrolFollowup(params: {
+    readonly followupId: string;
+    readonly outcome: string;
+    readonly explanation?: unknown;
+    readonly goalRef?: unknown;
+    readonly krId?: unknown;
+    readonly actorId: string;
+    readonly actorSessionUid?: string | null;
+    readonly hostSessionId?: string | null;
+    readonly delegationRef?: string | null;
+    readonly recordedBy?: string;
+    readonly now?: string;
+  }): DomainResult<PatrolRespondResult> {
+    const followupId = typeof params.followupId === "string" ? params.followupId.trim() : "";
+    if (!followupId) return errResult("INVALID_FOLLOWUP_ID", "followupId 必填");
+    const actorId = typeof params.actorId === "string" ? params.actorId.trim() : "";
+    const attr: AttributionEnvelope = {
+      actorKind: "bot",
+      actorId: actorId || "unknown-bot",
+      onBehalfOf: null,
+      recordedBy: (params.recordedBy ?? "tool:superfish_respond_patrol_followup").trim() || "tool:superfish_respond_patrol_followup",
+      delegationRef: params.delegationRef ?? null,
+    };
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!actorId || !attrCheck.ok) {
+      return errResult("INVALID_ATTRIBUTION", attrCheck.ok ? "缺少可信调用者身份" : (attrCheck.reason ?? "四格归属留痕失败"));
+    }
+    const deny = (code: string, message: string, targetId: string = followupId): DomainResult<PatrolRespondResult> => {
+      this.recordKrAudit(attr, "patrol.followup.respond", "patrol_followup", targetId, "deny", `${code}: ${message}`, nextId("trace"));
+      return errResult(code, message);
+    };
+    const outcome = typeof params.outcome === "string" ? params.outcome.trim() : "";
+    if (outcome !== "goal_formed" && outcome !== "no_goal") {
+      return deny("INVALID_OUTCOME", "outcome 必须是 goal_formed 或 no_goal");
+    }
+    try {
+      const row = this.storage.getPatrolFollowup(followupId);
+      if (!row) return deny("FOLLOWUP_NOT_FOUND", `未找到巡检催办项：${followupId}`);
+      const detail = this.storage.getProjectDetail(row.projectId);
+      if (!detail) return deny("PROJECT_NOT_FOUND", `未找到催办项所属项目：${row.projectId}`);
+      const memberships = this.storage.listProjectMemberships(row.projectId).filter((m) => m.status === "active");
+      if (row.assigneeBotId !== actorId) {
+        return deny("FOLLOWUP_ASSIGNEE_MISMATCH", "当前机器人不是该巡检催办项的指派负责人（需为本线 active leader 或指派给 PM 的 active PM），越权/跨线/worker 拒绝");
+      }
+      let assigneeMembership: ProjectMembershipView | null = null;
+      if (row.assigneeRole === "leader") {
+        assigneeMembership = memberships.find(
+          (m) => m.role === "leader" && m.streamId === row.streamId && m.botId === actorId,
+        ) ?? null;
+      } else {
+        assigneeMembership = memberships.find((m) => m.role === "pm" && m.botId === actorId) ?? null;
+      }
+      if (!assigneeMembership) {
+        return deny("FOLLOWUP_ASSIGNEE_MISMATCH", "当前机器人已不是该巡检催办项的指派负责人（membership 非 active 或岗位/工作线不匹配），拒绝回应");
+      }
+      if (
+        params.actorSessionUid
+        && assigneeMembership.sessionUid
+        && assigneeMembership.sessionUid !== params.actorSessionUid
+      ) {
+        return deny("FOLLOWUP_ASSIGNEE_MISMATCH", "当前会话不是该指派负责人绑定的会话，拒绝回应");
+      }
+      if (row.status === "closed") {
+        return deny("FOLLOWUP_CLOSED", "催办项已由 Owner 关闭，不可再回应");
+      }
+      const now = params.now ?? nowIso();
+      type RespOut =
+        | { readonly ok: true; readonly followup: PatrolFollowupView; readonly message: RoomMessageView | null; readonly roomId: string | null; readonly shouldDispatch: boolean }
+        | { readonly ok: false; readonly code: string; readonly message: string };
+
+      if (outcome === "goal_formed") {
+        if (!row.streamId) {
+          return deny("GOAL_STREAM_REQUIRED", "该催办项没有关联工作线，无法以本线 KR 形成目标；请改用 outcome=no_goal 说明");
+        }
+        // An explicit goalRef.kind must be key_result; never silently resolve a foreign kind's id.
+        if (params.goalRef && typeof params.goalRef === "object" && !Array.isArray(params.goalRef)) {
+          const rawKind = (params.goalRef as Record<string, unknown>).kind;
+          if (rawKind !== undefined && rawKind !== null && String(rawKind).trim() !== "" && String(rawKind).trim() !== "key_result") {
+            return deny("INVALID_GOAL_REF_KIND", "goalRef.kind 仅支持 key_result（本线 KR 或 KR 提案 ID）");
+          }
+        }
+        const refId = extractGoalRefId(params.goalRef, params.krId);
+        if (!refId) {
+          return deny("GOAL_REF_REQUIRED", "outcome=goal_formed 必须提供 goalRef（本线 KR 或本线 KR 提案 ID）");
+        }
+        const kr = this.storage.getKeyResult(refId);
+        const prop = this.storage.getKrProposal(refId);
+        const activeLifecycles: readonly string[] = ["active", "pending_acceptance", "achieved", "rework"];
+        const followupCreatedAt = row.createdAt;
+        // F4: only a KR proposal submitted AFTER this follow-up (status proposed), or one
+        // approved after it (decided_at = approved_at), is evidence of a newly formed goal.
+        // `updatedAt` on a pre-existing KR (refreshed by delivery submit / Owner edit) or on an
+        // old proposal is NOT evidence and never qualifies.
+        const proposalIsFreshAfterFollowup = (p: KrProposalView): boolean =>
+          (p.status === "proposed" && p.createdAt >= followupCreatedAt)
+          || (p.status === "approved" && p.decidedAt !== null && p.decidedAt >= followupCreatedAt);
+        let storedId: string | null = null;
+        let refKindForEvent: "key_result" | "kr_proposal" = "key_result";
+        if (kr) {
+          if (kr.projectId !== row.projectId) return deny("GOAL_REF_WRONG_PROJECT", "引用的关键成果不属于本项目");
+          if (kr.streamId !== row.streamId) return deny("GOAL_REF_WRONG_STREAM", "引用的关键成果不属于被催办的这条工作线");
+          const freshProposal = this.storage.listKrProposals(row.projectId).find((p) =>
+            (p.krId === kr.krId || p.appliedKrId === kr.krId)
+            && p.streamId === row.streamId
+            && p.proposedById === actorId
+            && proposalIsFreshAfterFollowup(p)
+          );
+          if (freshProposal) {
+            storedId = freshProposal.appliedKrId ?? freshProposal.proposalId;
+            refKindForEvent = freshProposal.appliedKrId ? "key_result" : "kr_proposal";
+          } else if (!activeLifecycles.includes(kr.lifecycle)) {
+            return deny("GOAL_REF_NOT_ACTIVE", `引用的关键成果状态为 ${kr.lifecycle}，不属于可计入目标的已认可/待审认可状态`);
+          } else if (kr.createdAt < followupCreatedAt) {
+            return deny(
+              "GOAL_REF_TOO_OLD",
+              "引用的关键成果早于本次催办创建，且没有催办后新提交/认可的本线 KR 提案；仅交付提交或编辑刷新 updatedAt 不算新形成目标",
+            );
+          } else {
+            storedId = kr.krId;
+            refKindForEvent = "key_result";
+          }
+        } else if (prop) {
+          if (prop.projectId !== row.projectId) return deny("GOAL_REF_WRONG_PROJECT", "引用的 KR 提案不属于本项目");
+          if (prop.streamId !== row.streamId) return deny("GOAL_REF_WRONG_STREAM", "引用的 KR 提案不属于被催办的这条工作线");
+          if (prop.status !== "proposed" && prop.status !== "approved") {
+            return deny("GOAL_REF_NOT_ACTIVE", `引用的 KR 提案状态为 ${prop.status}，不可作为待认可目标`);
+          }
+          if (prop.proposedById !== actorId) {
+            return deny("GOAL_REF_FORBIDDEN", "引用的 KR 提案不是由当前负责人提交，不能作为你的目标回应");
+          }
+          if (!proposalIsFreshAfterFollowup(prop)) {
+            return deny("GOAL_REF_TOO_OLD", "引用的 KR 提案早于本次催办创建且未在催办后获批，请先提交新的本线 KR 提案");
+          }
+          storedId = prop.appliedKrId ?? prop.proposalId;
+          refKindForEvent = prop.appliedKrId ? "key_result" : "kr_proposal";
+        } else {
+          return deny("GOAL_REF_NOT_FOUND", `未找到引用的关键成果或 KR 提案：${refId}`);
+        }
+        const out = this.storage.runControlTx<RespOut>(() => {
+          const fresh = this.storage.getPatrolFollowup(followupId);
+          if (!fresh) return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: "巡检催办项不存在" };
+          if (fresh.status === "closed") return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已由 Owner 关闭，不可再回应" };
+          this.storage.updatePatrolFollowupResponse({
+            followupId,
+            status: "goal_formed",
+            goalRefKind: "key_result",
+            goalRefId: storedId,
+            explanation: typeof params.explanation === "string" ? params.explanation.trim() : "",
+            responseByBotId: actorId,
+            responseAt: now,
+            responseMessageId: null,
+            lastDeliveryStatus: fresh.lastDeliveryStatus,
+            lastError: fresh.lastError,
+            updatedAt: now,
+          });
+          const traceId = nextId("trace");
+          const evt = this.storage.appendEvent({
+            type: "patrol.followup.goal_formed",
+            actor: { kind: "bot", id: actorId },
+            subject: { kind: "patrol_followup", id: followupId },
+            payload: {
+              followupId,
+              projectId: row.projectId,
+              streamId: row.streamId,
+              reminderKey: row.reminderKey,
+              outcome: "goal_formed",
+              goalRefKind: "key_result",
+              goalRefId: storedId,
+              refKind: refKindForEvent,
+              responseByBotId: actorId,
+              responseAt: now,
+            },
+            refs: [
+              { kind: "project", id: row.projectId },
+              ...(row.streamId ? [{ kind: "stream", id: row.streamId }] : []),
+              { kind: "patrol_followup", id: followupId },
+              { kind: refKindForEvent, id: storedId },
+            ],
+            traceId,
+          });
+          this.recordKrAudit(
+            attr,
+            "patrol.followup.goal_formed",
+            "patrol_followup",
+            followupId,
+            "allow",
+            `goalRefKind=key_result goalRefId=${storedId} actorBotId=${actorId}`,
+            traceId,
+            evt.eventId,
+          );
+          const updated = this.storage.getPatrolFollowup(followupId);
+          if (!updated) throw codedError("FOLLOWUP_GET_FAILED", "回应后回读催办项失败");
+          return { ok: true, followup: updated, message: null, roomId: null, shouldDispatch: false };
+        });
+        if (!out.ok) return deny(out.code, out.message);
+        return okResult(
+          { followup: this.enrichPatrolFollowup(out.followup), message: null, outcome: "goal_formed" },
+          [{ kind: "refresh_panel", scope: "projects" }],
+        );
+      }
+
+      // outcome === "no_goal"
+      const expl = normalizeExplanation(params.explanation);
+      if (!expl.ok) return deny(expl.code, expl.message);
+      const room = detail.steeringRoom ?? this.storage.ensureSteeringRoom(row.projectId, "system");
+      const roomId = room.roomId;
+      const out = this.storage.runControlTx<RespOut>(() => {
+        const fresh = this.storage.getPatrolFollowup(followupId);
+        if (!fresh) return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: "巡检催办项不存在" };
+        if (fresh.status === "closed") return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已由 Owner 关闭，不可再回应" };
+        const threadId = fresh.threadId && fresh.threadId.trim() ? fresh.threadId.trim() : nextId("roomThread");
+        const stats = this.storage.getRoomSteeringHopStats(roomId, threadId, null);
+        const hop = computeHopFromStats(stats, null, MAX_STEERING_HOPS);
+        const blocked = hop.blockedByHopLimit;
+        const body = [
+          `【巡检催办回应 · 当前无目标】催办项 ${followupId}（${fresh.summary}）`,
+          expl.text,
+          `请 PM 知悉并评估是否需要形成本线关键成果 KR。`,
+        ].join("\n");
+        const deliveryStatus: RoomMessageDeliveryStatus = blocked ? "skipped" : "pending";
+        const msg = this.storage.postRoomMessage({
+          roomId,
+          sessionUid: params.actorSessionUid ?? assigneeMembership.sessionUid ?? null,
+          botId: actorId,
+          actor: assigneeMembership.botName || actorId,
+          kind: "status",
+          body,
+          refs: [followupId, ...(fresh.streamId ? [`stream:${fresh.streamId}`] : [])],
+          threadId,
+          hopCount: hop.effectiveHop,
+          mentions: ["role:pm"],
+          deliveryStatus,
+          deliveryDetail: blocked
+            ? {
+                senderOrigin: "bot",
+                source: "patrol_followup_no_goal",
+                followupId,
+                blockedByHopLimit: true,
+                reason: hop.reason,
+                hopCount: hop.effectiveHop,
+                threadHop: hop.threadHop,
+                roomHop: hop.roomHop,
+                nextHop: hop.effectiveHop + 1,
+                threadId,
+                targets: [],
+              }
+            : {
+                senderOrigin: "bot",
+                source: "patrol_followup_no_goal",
+                followupId,
+                hopCount: hop.effectiveHop,
+                nextHop: hop.effectiveHop + 1,
+                threadId,
+                targets: [],
+              },
+          dispatch: !blocked,
+        });
+        if (!msg) throw codedError("ROOM_NOT_FOUND", `未找到项目推进组房间：${roomId}`);
+        this.storage.updatePatrolFollowupResponse({
+          followupId,
+          status: "explained",
+          goalRefKind: null,
+          goalRefId: null,
+          explanation: expl.text,
+          responseByBotId: actorId,
+          responseAt: now,
+          responseMessageId: msg.messageId,
+          threadId,
+          lastDeliveryStatus: deliveryStatus,
+          lastError: blocked ? (hop.reason ?? "已达自动流转上限，未能通知 PM") : null,
+          updatedAt: now,
+        });
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "patrol.followup.explained",
+          actor: { kind: "bot", id: actorId },
+          subject: { kind: "patrol_followup", id: followupId },
+          payload: {
+            followupId,
+            projectId: row.projectId,
+            streamId: row.streamId,
+            reminderKey: row.reminderKey,
+            outcome: "no_goal",
+            explanation: expl.text,
+            responseMessageId: msg.messageId,
+            threadId,
+            mentions: ["role:pm"],
+            deliveryStatus,
+            responseByBotId: actorId,
+            responseAt: now,
+          },
+          refs: [
+            { kind: "project", id: row.projectId },
+            ...(row.streamId ? [{ kind: "stream", id: row.streamId }] : []),
+            { kind: "patrol_followup", id: followupId },
+            { kind: "room_message", id: msg.messageId },
+          ],
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "patrol.followup.explained",
+          "patrol_followup",
+          followupId,
+          "allow",
+          `responseMessageId=${msg.messageId} threadId=${threadId} mentions=role:pm delivery=${deliveryStatus} actorBotId=${actorId}`,
+          traceId,
+          evt.eventId,
+        );
+        const updated = this.storage.getPatrolFollowup(followupId);
+        if (!updated) throw codedError("FOLLOWUP_GET_FAILED", "回应后回读催办项失败");
+        return { ok: true, followup: updated, message: msg, roomId, shouldDispatch: !blocked };
+      });
+      if (!out.ok) return deny(out.code, out.message);
+      const effects: Effect[] = [{ kind: "refresh_panel", scope: "projects" }];
+      if (out.shouldDispatch && out.message) {
+        effects.push({ kind: "dispatch_steering_message", roomId: out.roomId ?? roomId, messageId: out.message.messageId, projectId: row.projectId });
+      }
+      return okResult(
+        { followup: this.enrichPatrolFollowup(out.followup), message: out.message, outcome: "no_goal" },
+        effects,
+      );
+    } catch (err) {
+      return krResultFromError(err, "PATROL_FOLLOWUP_RESPOND_FAILED");
+    }
+  }
+
+  /** Owner-only manual nudge for a Key Result; follows KR owner -> stream leader -> PM priority. */
+  nudgeKeyResult(params: {
+    readonly projectKey: string;
+    readonly krId: string;
+    readonly note?: unknown;
+    readonly actorId?: string;
+    readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
+    readonly attribution?: Partial<AttributionEnvelope>;
+    readonly now?: string;
+  }): DomainResult<KeyResultNudgeResult> {
+    const krId = typeof params.krId === "string" ? params.krId.trim() : "";
+    if (!krId) return errResult("INVALID_KR_ID", "krId 必填");
+    const gate = this.patrolOwnerGate(params, {
+      action: "project.kr.nudge",
+      targetKind: "key_result",
+      targetId: krId,
+      denyMessage: "关键成果手动催办仅限 Owner 显式操作",
+    });
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    try {
+      const detail = this.storage.getProjectDetail(params.projectKey);
+      if (!detail) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+      const kr = detail.keyResults.find((k) => k.krId === krId) ?? null;
+      if (!kr) {
+        this.recordKrAudit(attr, "project.kr.nudge", "key_result", krId, "deny", "KR_NOT_FOUND: 不属于该项目或不存在", nextId("trace"));
+        return errResult("KR_NOT_FOUND", `未找到该项目的关键成果：${krId}`);
+      }
+      const nudgeable: readonly string[] = ["active", "rework", "pending_acceptance"];
+      if (!nudgeable.includes(kr.lifecycle)) {
+        this.recordKrAudit(attr, "project.kr.nudge", "key_result", krId, "deny", `KR_NOT_NUDGEABLE: lifecycle=${kr.lifecycle}`, nextId("trace"));
+        return errResult(
+          "KR_NOT_NUDGEABLE",
+          `关键成果当前状态为 ${kr.lifecycle}，不可催办（仅 active / rework / pending_acceptance 可催办；legacy_unreviewed / achieved / retired 拒绝）`,
+        );
+      }
+      const now = params.now ?? nowIso();
+      const note = typeof params.note === "string" ? params.note.trim() : "";
+      if (kr.lifecycle === "pending_acceptance") {
+        const enq = this.storage.enqueueAttention({
+          kind: "review",
+          targetKind: "human",
+          targetId: "owner",
+          sourceKind: "key_result",
+          sourceId: kr.krId,
+          projectId: kr.projectId,
+          reason: `关键成果「${kr.title}」交付待 Owner 验收`,
+          dedupKey: `kr:${kr.krId}:acceptance_waiting`,
+          topicKey: `kr:${kr.krId}`,
+        });
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.kr.nudged",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "key_result", id: kr.krId },
+          payload: {
+            krId: kr.krId,
+            projectId: kr.projectId,
+            streamId: kr.streamId,
+            lifecycle: kr.lifecycle,
+            mode: "owner_attention",
+            attentionId: enq.item.attentionId,
+            deduplicated: enq.deduplicated,
+          },
+          refs: [
+            { kind: "project", id: kr.projectId },
+            ...(kr.streamId ? [{ kind: "stream", id: kr.streamId }] : []),
+            { kind: "key_result", id: kr.krId },
+          ],
+          traceId,
+        });
+        this.recordKrAudit(
+          attr,
+          "project.kr.nudge",
+          "key_result",
+          kr.krId,
+          "allow",
+          `mode=owner_attention attentionId=${enq.item.attentionId} deduplicated=${enq.deduplicated}`,
+          traceId,
+          evt.eventId,
+        );
+        return okResult(
+          {
+            krId: kr.krId,
+            projectId: kr.projectId,
+            mode: "owner_attention",
+            recipient: null,
+            messageId: null,
+            threadId: null,
+            roomId: null,
+            message: null,
+            deliveryStatus: enq.deduplicated ? "attention_already_open" : "attention_queued",
+            deliveryDetail: {
+              attentionId: enq.item.attentionId,
+              dedupKey: `kr:${kr.krId}:acceptance_waiting`,
+              deduplicated: enq.deduplicated,
+              targetKind: "human",
+              targetId: "owner",
+            },
+            lastError: null,
+            attention: enq.item as unknown as Record<string, unknown>,
+          },
+          [{ kind: "refresh_panel", scope: "overview" }, { kind: "refresh_panel", scope: "projects" }],
+        );
+      }
+      const memberships = this.storage.listProjectMemberships(kr.projectId).filter((m) => m.status === "active");
+      const wakeable = (m: ProjectMembershipView): boolean =>
+        Boolean(m.sessionUid && m.hostSessionId && m.sessionStatus && m.sessionStatus !== "closed" && m.sessionStatus !== "lost");
+      const sorted = (arr: readonly ProjectMembershipView[]): ProjectMembershipView[] =>
+        [...arr].sort((a, b) => {
+          const s = Number(wakeable(b)) - Number(wakeable(a));
+          if (s !== 0) return s;
+          return a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0;
+        });
+      type Source = "owner_bot" | "stream_leader" | "pm";
+      const toAssignee = (m: ProjectMembershipView, source: Source): PatrolAssignee & { readonly source: Source } => ({
+        role: m.role === "leader" ? "leader" : "pm",
+        membershipId: m.membershipId,
+        botId: m.botId,
+        botName: m.botName,
+        sessionUid: m.sessionUid,
+        hostSessionId: m.hostSessionId,
+        source,
+      });
+      let recipient: (PatrolAssignee & { readonly source: Source }) | null = null;
+      let mention = "";
+      if (kr.ownerBotId) {
+        const ownerMem = sorted(memberships.filter((m) => m.botId === kr.ownerBotId)).find(wakeable);
+        if (ownerMem) {
+          recipient = toAssignee(ownerMem, "owner_bot");
+          mention = `bot:${ownerMem.botId}`;
+        }
+      }
+      if (!recipient && kr.streamId) {
+        const leaderMem = sorted(memberships.filter((m) => m.role === "leader" && m.streamId === kr.streamId))[0];
+        if (leaderMem) {
+          recipient = toAssignee(leaderMem, "stream_leader");
+          mention = `stream:${kr.streamId}`;
+        }
+      }
+      if (!recipient) {
+        const pmMem = sorted(memberships.filter((m) => m.role === "pm"))[0];
+        if (pmMem) {
+          recipient = toAssignee(pmMem, "pm");
+          mention = "role:pm";
+        }
+      }
+      if (!recipient) {
+        this.recordKrAudit(
+          attr,
+          "project.kr.nudge",
+          "key_result",
+          kr.krId,
+          "deny",
+          "NUDGE_RECIPIENT_UNAVAILABLE: 无活跃 KR 负责人/本线 leader/PM 绑定",
+          nextId("trace"),
+        );
+        return errResult(
+          "NUDGE_RECIPIENT_UNAVAILABLE",
+          "未找到可用的催办收件人：KR 负责人不是 active 成员或未绑定可唤醒会话，本线无 active leader，项目无 active PM；未发送任何消息",
+        );
+      }
+      const room = detail.steeringRoom ?? this.storage.ensureSteeringRoom(kr.projectId, "system");
+      const threadId = nextId("roomThread");
+      const roleLabel = recipient.source === "owner_bot" ? "KR 负责人" : recipient.source === "stream_leader" ? "工作线负责人" : "项目经理（PM）";
+      const lines = [
+        `【关键成果催办】《${kr.title}》${kr.lifecycle === "rework" ? "（交付被退回，待重新提交）" : ""}`,
+        `关键成果：${kr.krId}｜项目：${detail.project.name}（${detail.project.key}）${kr.streamName ? `｜工作线：${kr.streamName}` : ""}｜当前状态：${kr.lifecycle}`,
+        `请${roleLabel} ${recipient.botName || recipient.botId} 按验收标准推进交付并提交证据：${kr.acceptance}`,
+        ...(kr.deliverable ? [`要交付：${kr.deliverable}`] : []),
+        ...(kr.visibleOutcome ? [`最终看到：${kr.visibleOutcome}`] : []),
+        ...(kr.dueAt ? [`截止：${kr.dueAt}`] : []),
+        ...(note ? [`Owner 备注：${note}`] : []),
+        `（本条为 Owner 手动催办；仅发送提醒，不代表已读或已达成。）`,
+      ];
+      const msg = this.storage.postRoomMessage({
+        roomId: room.roomId,
+        sessionUid: null,
+        botId: null,
+        actor: attr.actorId,
+        kind: "decision",
+        body: lines.join("\n"),
+        refs: [kr.krId],
+        threadId,
+        hopCount: 0,
+        mentions: [mention],
+        deliveryStatus: "pending",
+        deliveryDetail: {
+          senderOrigin: "human_owner",
+          source: "kr_nudge",
+          krId: kr.krId,
+          recipientSource: recipient.source,
+          recipientRole: recipient.role,
+          recipientBotId: recipient.botId,
+          recipientMembershipId: recipient.membershipId,
+          threadId,
+          targets: [],
+        },
+        dispatch: true,
+      });
+      if (!msg) throw codedError("ROOM_NOT_FOUND", `未找到项目推进组房间：${room.roomId}`);
+      const traceId = nextId("trace");
+      const evt = this.storage.appendEvent({
+        type: "project.kr.nudged",
+        actor: { kind: attr.actorKind, id: attr.actorId },
+        subject: { kind: "key_result", id: kr.krId },
+        payload: {
+          krId: kr.krId,
+          projectId: kr.projectId,
+          streamId: kr.streamId,
+          lifecycle: kr.lifecycle,
+          mode: "steering",
+          recipientSource: recipient.source,
+          recipientRole: recipient.role,
+          recipientBotId: recipient.botId,
+          messageId: msg.messageId,
+          threadId,
+          mention,
+        },
+        refs: [
+          { kind: "project", id: kr.projectId },
+          ...(kr.streamId ? [{ kind: "stream", id: kr.streamId }] : []),
+          { kind: "key_result", id: kr.krId },
+          { kind: "room_message", id: msg.messageId },
+          { kind: "bot", id: recipient.botId },
+        ],
+        traceId,
+      });
+      this.recordKrAudit(
+        attr,
+        "project.kr.nudge",
+        "key_result",
+        kr.krId,
+        "allow",
+        `mode=steering lifecycle=${kr.lifecycle} recipient=${recipient.source}:${recipient.botId} mention=${mention} message=${msg.messageId}`,
+        traceId,
+        evt.eventId,
+      );
+      const effects: Effect[] = [
+        { kind: "refresh_panel", scope: "projects" },
+        { kind: "dispatch_steering_message", roomId: room.roomId, messageId: msg.messageId, projectId: kr.projectId },
+      ];
+      return okResult(
+        {
+          krId: kr.krId,
+          projectId: kr.projectId,
+          mode: "steering",
+          recipient,
+          messageId: msg.messageId,
+          threadId,
+          roomId: room.roomId,
+          message: msg,
+          deliveryStatus: "pending",
+          deliveryDetail: msg.deliveryDetail,
+          lastError: null,
+          attention: null,
+        },
+        effects,
+      );
+    } catch (err) {
+      return krResultFromError(err, "KR_NUDGE_FAILED");
     }
   }
 
@@ -1702,6 +5423,12 @@ export class SuperfishEngine {
       const previousSession = this.storage.getSessionByHostId(input.host, input.sessionId);
       const previousTitle = previousSession === null ? null : previousSession.title;
       const sess = this.storage.upsertSession(input);
+      // v3.1 P1-1b: an explicit revival/reactivation (or a legitimate host sync back to
+      // active/idle) retires the old tombstone lifecycle. Drop the stale archive outcome so
+      // the next retirement re-invokes archiveSession instead of trusting a historical `ok`.
+      if (sess.status !== "closed" && sess.status !== "lost") {
+        this.clearHostRetirementOutcome(input.host, input.sessionId);
+      }
       if (input.title !== undefined && previousTitle !== sess.title) {
         this.storage.appendAudit({
           actorKind: "worker",
@@ -1833,6 +5560,9 @@ export class SuperfishEngine {
       }
       if (msg.startsWith("INVALID_STREAM:")) {
         return errResult("INVALID_STREAM", msg.slice("INVALID_STREAM:".length).trim());
+      }
+      if (msg.startsWith("PM_SESSION_STREAM_FORBIDDEN:")) {
+        return errResult("PM_SESSION_STREAM_FORBIDDEN", msg.slice("PM_SESSION_STREAM_FORBIDDEN:".length).trim());
       }
       return errResult("CLAIM_FAILED", msg);
     }
@@ -2144,6 +5874,26 @@ export class SuperfishEngine {
     }
   }
 
+  /**
+   * v2.10: attach resolved "go to conversation" links to a batch of steering messages.
+   * One batch lookup per request (no N+1); archived/missing sessions come back `available:false`.
+   * Panel-only method (never exposed to `EngineForTools`).
+   */
+  attachRoomSessionLinks(
+    messages: readonly RoomMessageView[],
+    archivedHostIds?: ReadonlySet<string>,
+  ): DomainResult<readonly RoomMessageView[]> {
+    try {
+      const query = collectRoomSessionLinkQuery(messages);
+      const sessions = query.sessionUids.length || query.hostSessionIds.length
+        ? this.storage.listSessionsForLinks(query)
+        : [];
+      return okResult(attachRoomSessionLinks(messages, sessions, archivedHostIds));
+    } catch (err) {
+      return errResult("ROOM_SESSION_LINKS_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   getRoomSteeringHopStats(
     roomId: string,
     threadId?: string | null,
@@ -2216,21 +5966,101 @@ export class SuperfishEngine {
     }
   }
 
-  assignProjectRole(
+  /**
+   * v3.1 — unified three-factor validation for every role provisioning entry
+   * (Bot + explicit session title + role; leader also requires a stream).
+   * Performs zero writes. `sessionUid` is optional here because the dispatcher orchestrator
+   * spawns a native session first; all commit paths then call `provisionProjectRole` with it.
+   */
+  validateProjectRoleProvision(
+    params: {
+      readonly projectKey?: string | null;
+      readonly projectId?: string | null;
+      readonly botId?: string | null;
+      readonly role?: string | null;
+      readonly streamId?: string | null;
+      readonly sessionTitle?: string | null;
+      readonly sessionUid?: string | null;
+    },
+  ): DomainResult<NormalizedProjectRoleProvision & { readonly projectId: string; readonly projectKey: string; readonly session: SessionView | null }> {
+    const draft = validateProjectRoleProvisionDraft(params);
+    if (!draft.ok) return errResult(draft.code, draft.message);
+    const v = draft.value;
+    const lookup = (params.projectKey ?? params.projectId ?? "").trim();
+    if (!lookup) return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
+    const detailRes = this.getProjectDetail(lookup);
+    if (!detailRes.ok) return errResult(detailRes.code, detailRes.message);
+    const detail = detailRes.data;
+    const projectId = detail.project.projectId;
+
+    const bot = this.storage.getBotDetail(v.botId);
+    if (!bot) return errResult("BOT_NOT_FOUND", `BOT "${v.botId}" 不存在`);
+    if (bot.status === "retired") return errResult("BOT_RETIRED", `BOT「${bot.name}」已退役，不能指派项目岗位`);
+
+    if (v.role !== "pm" && v.streamId) {
+      const stream = detail.streams.find((s) => s.streamId === v.streamId && s.status === "active");
+      if (!stream) return errResult("STREAM_NOT_FOUND", `工作线 "${v.streamId}" 不存在、不属于该项目或已归档`);
+    }
+
+    let session: SessionView | null = null;
+    if (v.sessionUid) {
+      const sessRes = this.getSessionByUid(v.sessionUid);
+      if (!sessRes.ok || !sessRes.data) return errResult("SESSION_NOT_FOUND", `会话 "${v.sessionUid}" 不存在`);
+      session = sessRes.data;
+      if (session.host !== "dsh") return errResult("SESSION_NOT_FOUND", "目标会话不是可见的 DSH 根会话");
+      if (session.botId !== v.botId) {
+        return errResult("SESSION_BOT_MISMATCH", `该会话属于其他 BOT（${session.botName || session.botId}），不能绑定到此岗位`);
+      }
+      if (session.projectId !== null && session.projectId !== projectId) {
+        return errResult("SESSION_PROJECT_CONFLICT", "该会话已归属其他项目，不能绑定到当前项目岗位");
+      }
+      if (session.status === "closed") return errResult("SESSION_CLOSED", "该会话已关闭，不能绑定到岗位");
+      if (session.hostArchived === true) return errResult("SESSION_ARCHIVED", "该会话已归档，不能绑定到岗位");
+
+      const before = this.storage.listProjectMemberships(projectId);
+      const slot = before.find((m) =>
+        v.role === "pm"
+          ? m.role === "pm"
+          : v.role === "leader"
+            ? m.role === "leader" && m.streamId === v.streamId
+            : m.role === "worker" && m.botId === v.botId && (m.streamId ?? null) === (v.streamId ?? null),
+      );
+      const occupants = this.storage.findMembershipsBySessionUid(v.sessionUid);
+      const foreign = occupants.find((o) => o.projectId !== projectId || o.membershipId !== slot?.membershipId);
+      if (foreign) {
+        return errResult(
+          "SESSION_ALREADY_BOUND",
+          `该会话已绑定到岗位 ${foreign.membershipId}（${foreign.botName} · ${foreign.role}），请先解除或选择其他会话`,
+        );
+      }
+    }
+
+    return okResult({
+      ...v,
+      projectId,
+      projectKey: detail.project.key,
+      session,
+    });
+  }
+
+  /**
+   * v3.1 — unified engine commit entry for project role provisioning.
+   * Requires a bound `sessionUid` (the dispatcher orchestrator spawns or resolves it first and
+   * compensates the session on failure). Atomically upserts the membership, attaches the session
+   * (project/stream/title), writes the event + four-cell audit, and retires the replaced session.
+   */
+  provisionProjectRole(
     params: AssignProjectRoleInput & CallAttributionOptions,
   ): DomainResult<ProjectMembershipView> {
-    if (!params.projectKey || params.projectKey.trim().length === 0) {
-      return errResult("INVALID_PROJECT_KEY", "项目标识不能为空");
-    }
-    if (!params.botId || params.botId.trim().length === 0) {
-      return errResult("INVALID_BOT_ID", "BOT 标识不能为空");
-    }
-    const validRoles: readonly ProjectMemberRole[] = ["pm", "leader", "worker"];
-    if (!validRoles.includes(params.role)) {
-      return errResult("INVALID_ROLE", `不支持的项目岗位角色：${String(params.role)}`);
-    }
-    if (params.role === "leader" && (!params.streamId || params.streamId.trim().length === 0)) {
-      return errResult("STREAM_REQUIRED", "指派工作线负责人（leader）必须指定 streamId");
+    const check = this.validateProjectRoleProvision(params);
+    if (!check.ok) return errResult(check.code, check.message);
+    const v = check.data;
+    const session = v.session;
+    if (!v.sessionUid || !session) {
+      return errResult(
+        "SESSION_REQUIRED",
+        "指派岗位必须同时绑定原生会话：请提供 sessionTitle 并由统一 provisioning 拉起新会话，或选择已有会话（sessionUid）",
+      );
     }
     const attr = resolveAttributionEnvelope({
       actorKind: params.actorKind ?? "human",
@@ -2243,18 +6073,41 @@ export class SuperfishEngine {
       return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
     }
     try {
+      const before = this.storage.listProjectMemberships(v.projectId);
+      const prevSlot = before.find((m) =>
+        v.role === "pm"
+          ? m.role === "pm"
+          : v.role === "leader"
+            ? m.role === "leader" && m.streamId === v.streamId
+            : m.role === "worker" && m.botId === v.botId && (m.streamId ?? null) === (v.streamId ?? null),
+      );
+      const prevSessionUid = prevSlot?.sessionUid && prevSlot.sessionUid !== v.sessionUid ? prevSlot.sessionUid : null;
+
       const assigned = this.storage.runControlTx(() => {
         const member = this.storage.assignProjectRole({
-          projectKey: params.projectKey.trim(),
-          botId: params.botId.trim(),
-          role: params.role,
-          streamId: params.streamId ?? null,
-          sessionUid: params.sessionUid,
+          projectKey: v.projectKey,
+          botId: v.botId,
+          role: v.role,
+          streamId: v.streamId,
+          sessionUid: v.sessionUid,
+          sessionTitle: v.sessionTitle,
           presetId: params.presetId,
           title: params.title,
           assignedBy: attr.actorId,
         });
         if (!member) return null;
+        // Attach the session to the role's project/stream and pin the explicit title in the same tx.
+        const attached = this.storage.upsertSession({
+          host: session.host,
+          sessionId: session.sessionId,
+          botId: v.botId,
+          projectId: v.projectId,
+          streamId: v.streamId,
+          title: v.sessionTitle,
+          status: session.status,
+          skipAutoMatch: true,
+        });
+        if (!attached) return null;
         const traceId = nextId("trace");
         const evt = this.storage.appendEvent({
           type: "project.role_assigned",
@@ -2267,6 +6120,7 @@ export class SuperfishEngine {
             role: member.role,
             presetId: member.presetId,
             sessionUid: member.sessionUid,
+            sessionTitle: v.sessionTitle,
           },
           refs: [
             { kind: "project", id: member.projectId },
@@ -2282,7 +6136,7 @@ export class SuperfishEngine {
           targetKind: "project_membership",
           targetId: member.membershipId,
           decision: "allow",
-          reason: `role=${member.role},bot=${member.botId}`,
+          reason: `role=${member.role},bot=${member.botId},sessionTitle=${v.sessionTitle}`,
           traceId,
           eventId: evt.eventId,
           onBehalfOf: attr.onBehalfOf,
@@ -2292,14 +6146,333 @@ export class SuperfishEngine {
         return member;
       });
       if (!assigned) return errResult("PROJECT_NOT_FOUND", `未找到项目：${params.projectKey}`);
+      // v3.1 P1-1b: successful role binding is an explicit reuse of this session.
+      this.clearHostRetirementOutcomeForSessionUid(v.sessionUid);
+      if (prevSessionUid) this.retireRoleSessionIfUnbound(prevSessionUid, "membership_rebound");
       return okResult(assigned, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.startsWith("BOT_NOT_FOUND:")) return errResult("BOT_NOT_FOUND", msg.slice("BOT_NOT_FOUND:".length).trim());
-      if (msg.startsWith("STREAM_NOT_FOUND:")) return errResult("STREAM_NOT_FOUND", msg.slice("STREAM_NOT_FOUND:".length).trim());
-      if (msg.startsWith("STREAM_REQUIRED:")) return errResult("STREAM_REQUIRED", msg.slice("STREAM_REQUIRED:".length).trim());
-      if (msg.startsWith("SESSION_NOT_FOUND:")) return errResult("SESSION_NOT_FOUND", msg.slice("SESSION_NOT_FOUND:".length).trim());
-      return errResult("ROLE_ASSIGN_FAILED", msg);
+      return mapRoleProvisionError(err);
+    }
+  }
+
+  /** Back-compat entry: every assign now passes the unified three-factor provisioning gate. */
+  assignProjectRole(
+    params: AssignProjectRoleInput & CallAttributionOptions,
+  ): DomainResult<ProjectMembershipView> {
+    return this.provisionProjectRole(params);
+  }
+
+  /**
+   * v3.1 compensation/invariant helper: closes a role session that no active membership binds
+   * any more and detaches it from its project (never leaves an active roster-less project session).
+   *
+   * v3.1 P1-1: also kicks off the host-side retirement hook (`workspaceRegistry.archiveSession`)
+   * synchronously before returning, while persisting the local tombstone first. The hook is async:
+   * callers that must wait for host completion use `waitForHostSessionRetirement(sessionUid)` or
+   * `flushHostRetirements()`; `getHostSessionRetirement(sessionUid)` exposes the last/pending outcome.
+   * A host-archive failure never rolls back the local tombstone (still closed + detached + guarded).
+   */
+  retireRoleSessionIfUnbound(sessionUid: string, reason: string = "role_session_retired"): boolean {
+    const clean = typeof sessionUid === "string" ? sessionUid.trim() : "";
+    if (!clean) return false;
+    try {
+      const sessRes = this.getSessionByUid(clean);
+      if (!sessRes.ok || !sessRes.data) return false;
+      const sess = sessRes.data;
+      const stillBound = this.storage.findMembershipsBySessionUid(clean);
+      if (stillBound.length > 0) return false;
+      this.storage.upsertSession({
+        host: sess.host,
+        sessionId: sess.sessionId,
+        botId: sess.botId,
+        projectId: null,
+        streamId: null,
+        status: "closed",
+        closeReason: reason,
+        skipAutoMatch: true,
+      });
+      // Event + audit trail for the local tombstone (best effort: retirement already persisted).
+      try {
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "project.role_session_retired",
+          actor: { kind: "plugin", id: "role-retirement" },
+          subject: { kind: "session", id: clean },
+          payload: {
+            sessionUid: clean,
+            host: sess.host,
+            hostSessionId: sess.sessionId,
+            reason,
+            previousStatus: sess.status,
+            previousProjectId: sess.projectId,
+            previousStreamId: sess.streamId,
+          },
+          refs: [
+            { kind: "session", id: clean },
+            ...(sess.projectId ? [{ kind: "project", id: sess.projectId }] : []),
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: "plugin",
+          actorId: "role-retirement",
+          action: "project.role_session.retire",
+          targetKind: "session",
+          targetId: clean,
+          decision: "allow",
+          reason: `reason=${reason};hostSessionId=${sess.sessionId}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: null,
+          recordedBy: "runtime:role-retirement",
+          delegationRef: null,
+        });
+      } catch {
+        /* audit is best-effort; local closed state already committed */
+      }
+      this.startHostRetirement(sess, clean, reason);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private writeHostRetireAudit(outcome: RoleSessionHostRetireOutcome): void {
+    try {
+      this.storage.appendAudit({
+        actorKind: "plugin",
+        actorId: "role-retirement",
+        action: "project.role_session.host_archive",
+        targetKind: "session",
+        targetId: outcome.sessionUid,
+        decision: outcome.ok ? "allow" : "deny",
+        reason:
+          `hostSessionId=${outcome.hostSessionId ?? ""};status=${outcome.status};reason=${outcome.reason}`
+          + (outcome.error ? `;error=${outcome.error}` : ""),
+        traceId: nextId("trace"),
+        onBehalfOf: null,
+        recordedBy: "runtime:role-retirement",
+        delegationRef: null,
+      });
+    } catch {
+      /* audit is best-effort; the outcome remains readable through getHostSessionRetirement */
+    }
+  }
+
+  /** Drops the last host-archive outcome for one host session (audit rows stay untouched). */
+  private clearHostRetirementOutcome(host: string, hostSessionId: string): void {
+    const clean = typeof hostSessionId === "string" ? hostSessionId.trim() : "";
+    if (!clean) return;
+    this.hostRetireOutcomes.delete(`${host}:${clean}`);
+  }
+
+  /**
+   * v3.1 P1-1b: once a retired session is explicitly re-bound / revived, its previous archive
+   * outcome belongs to the old lifecycle and must not leak into the next retirement.
+   */
+  private clearHostRetirementOutcomeForSessionUid(sessionUid: string | null | undefined): void {
+    const clean = typeof sessionUid === "string" ? sessionUid.trim() : "";
+    if (!clean) return;
+    try {
+      const sess = this.storage.getSessionByUid(clean);
+      if (sess) this.clearHostRetirementOutcome(sess.host, sess.sessionId);
+    } catch {
+      /* best effort: a missing row cannot hold a host-archive outcome */
+    }
+  }
+
+  /**
+   * Fires the injected host hook synchronously (so the host archive is initiated before
+   * `retireRoleSessionIfUnbound` returns), tracks its promise, and records a testable outcome.
+   * Never throws: a synchronous or asynchronous hook failure becomes status `failed`.
+   */
+  private startHostRetirement(session: SessionView, sessionUid: string, reason: string): void {
+    const hostSessionId = typeof session.sessionId === "string" ? session.sessionId.trim() : "";
+    const key = `${session.host}:${hostSessionId}`;
+    const base = {
+      sessionUid,
+      host: session.host,
+      hostSessionId: hostSessionId || null,
+      reason,
+    };
+    if (session.host !== "dsh" || !hostSessionId) {
+      this.hostRetireOutcomes.set(key, {
+        ...base,
+        at: nowIso(),
+        status: "skipped",
+        ok: true,
+        error: null,
+      });
+      return;
+    }
+    // One archive attempt per key at a time. A completed outcome (including `archived`/`missing`)
+    // never short-circuits a later retirement: the host session may have been unarchived and
+    // reused in between, so archiveSession is invoked again (it is idempotent on the host side).
+    if (this.hostRetireTasks.has(key)) return;
+    const hook = this.retireHostSession;
+    if (typeof hook !== "function") {
+      const outcome: RoleSessionHostRetireOutcome = {
+        ...base,
+        at: nowIso(),
+        status: "unavailable",
+        ok: false,
+        error: "host retirement hook not configured",
+      };
+      this.hostRetireOutcomes.set(key, outcome);
+      this.writeHostRetireAudit(outcome);
+      return;
+    }
+    this.hostRetireOutcomes.set(key, { ...base, at: nowIso(), status: "pending", ok: false, error: null });
+    let raw: Promise<unknown> | unknown;
+    try {
+      raw = hook(hostSessionId, reason);
+    } catch (err) {
+      const outcome: RoleSessionHostRetireOutcome = {
+        ...base,
+        at: nowIso(),
+        status: "failed",
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+      this.hostRetireOutcomes.set(key, outcome);
+      this.writeHostRetireAudit(outcome);
+      return;
+    }
+    const task = (async (): Promise<RoleSessionHostRetireOutcome> => {
+      try {
+        const resolved = await raw;
+        let status: RoleSessionHostRetireStatus = "archived";
+        let detail: string | null = null;
+        if (resolved && typeof resolved === "object") {
+          const rec = resolved as { readonly status?: unknown; readonly detail?: unknown };
+          if (
+            rec.status === "archived"
+            || rec.status === "already_archived"
+            || rec.status === "missing"
+            || rec.status === "unavailable"
+          ) {
+            status = rec.status;
+          }
+          if (typeof rec.detail === "string" && rec.detail.trim().length > 0) detail = rec.detail.trim();
+        }
+        const ok = status === "archived" || status === "already_archived" || status === "missing";
+        const outcome: RoleSessionHostRetireOutcome = {
+          ...base,
+          at: nowIso(),
+          status,
+          ok,
+          error: ok ? (status === "missing" ? detail : null) : (detail ?? `host archive ${status}`),
+        };
+        this.hostRetireOutcomes.set(key, outcome);
+        this.writeHostRetireAudit(outcome);
+        return outcome;
+      } catch (err) {
+        const outcome: RoleSessionHostRetireOutcome = {
+          ...base,
+          at: nowIso(),
+          status: "failed",
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+        this.hostRetireOutcomes.set(key, outcome);
+        this.writeHostRetireAudit(outcome);
+        return outcome;
+      } finally {
+        this.hostRetireTasks.delete(key);
+      }
+    })();
+    this.hostRetireTasks.set(key, task);
+  }
+
+  /**
+   * Awaits the host-archive attempt started by `retireRoleSessionIfUnbound` for this session uid.
+   * Resolves with the final outcome, or null when the session was never retired/does not exist.
+   * Never rejects (hook failures resolve as status `failed`).
+   */
+  async waitForHostSessionRetirement(sessionUid: string): Promise<RoleSessionHostRetireOutcome | null> {
+    const clean = typeof sessionUid === "string" ? sessionUid.trim() : "";
+    if (!clean) return null;
+    try {
+      const sess = this.storage.getSessionByUid(clean);
+      if (!sess) return null;
+      const key = `${sess.host}:${sess.sessionId}`;
+      const task = this.hostRetireTasks.get(key);
+      if (task) {
+        try {
+          return await task;
+        } catch {
+          return this.hostRetireOutcomes.get(key) ?? null;
+        }
+      }
+      return this.hostRetireOutcomes.get(key) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Synchronous view of the last/pending host-retirement outcome (status `pending` while in flight). */
+  getHostSessionRetirement(sessionUid: string): RoleSessionHostRetireOutcome | null {
+    const clean = typeof sessionUid === "string" ? sessionUid.trim() : "";
+    if (!clean) return null;
+    try {
+      const sess = this.storage.getSessionByUid(clean);
+      if (!sess) return null;
+      return this.hostRetireOutcomes.get(`${sess.host}:${sess.sessionId}`) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Awaits every in-flight host-archive attempt (draining tasks spawned while waiting) and
+   * returns their outcomes. Never rejects, so callers can await completion before responding
+   * without risking a rollback on archive failure.
+   */
+  async flushHostRetirements(): Promise<readonly RoleSessionHostRetireOutcome[]> {
+    const results: RoleSessionHostRetireOutcome[] = [];
+    const seen = new Set<Promise<RoleSessionHostRetireOutcome>>();
+    for (let round = 0; round < 8 && this.hostRetireTasks.size > 0; round += 1) {
+      const batch = [...this.hostRetireTasks.values()].filter((p) => !seen.has(p));
+      if (batch.length === 0) break;
+      for (const p of batch) seen.add(p);
+      const settled = await Promise.allSettled(batch);
+      for (const s of settled) {
+        if (s.status === "fulfilled") results.push(s.value);
+      }
+    }
+    return results;
+  }
+
+  /** v3.1 compensation: hard-deletes a just-created stream when leader provisioning fails. */
+  rollbackStreamProvision(projectKey: string, streamId: string): boolean {
+    try {
+      return this.storage.runControlTx(() => this.storage.deleteStream(projectKey, streamId));
+    } catch {
+      return false;
+    }
+  }
+
+  /** v3.1 compensation: hard-deletes a just-created project when PM provisioning fails. */
+  rollbackProjectProvision(projectKeyOrId: string, actorId: string = "owner"): boolean {
+    try {
+      const removed = this.storage.runControlTx(() => this.storage.deleteProject(projectKeyOrId));
+      if (!removed) return false;
+      this.storage.appendAudit({
+        actorKind: "plugin",
+        actorId,
+        action: "project.provision.rollback",
+        targetKind: "project",
+        targetId: removed.projectId,
+        decision: "allow",
+        reason: `pm_provision_failed:${removed.key}`,
+        traceId: nextId("trace"),
+        onBehalfOf: null,
+        recordedBy: "runtime:brand-provision-compensation",
+        delegationRef: null,
+      });
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -2355,6 +6528,9 @@ export class SuperfishEngine {
         return member;
       });
       if (!updated) return errResult("MEMBERSHIP_NOT_FOUND", `未找到岗位记录：${membershipId}`);
+      // v3.1 P1-1b: an explicit membership re-bind clears the previous host-archive outcome;
+      // persisted audit rows remain the historical record.
+      this.clearHostRetirementOutcomeForSessionUid(updated.sessionUid);
       return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
       return errResult("MEMBERSHIP_BIND_FAILED", err instanceof Error ? err.message : String(err));
@@ -2384,6 +6560,7 @@ export class SuperfishEngine {
       return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
     }
     try {
+      const beforeRemove = this.storage.getProjectMembership(membershipId.trim());
       const removed = this.storage.runControlTx(() => {
         const existing = this.storage.getProjectMembership(membershipId.trim());
         const ok = this.storage.removeProjectMembership(projectKeyOrId.trim(), membershipId.trim());
@@ -2421,6 +6598,7 @@ export class SuperfishEngine {
         return true;
       });
       if (!removed) return errResult("MEMBERSHIP_NOT_FOUND", `未找到岗位记录：${membershipId}`);
+      if (beforeRemove?.sessionUid) this.retireRoleSessionIfUnbound(beforeRemove.sessionUid, "membership_removed");
       return okResult({ removed: true }, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
       return errResult("MEMBERSHIP_REMOVE_FAILED", err instanceof Error ? err.message : String(err));
@@ -2780,6 +6958,100 @@ export class SuperfishEngine {
       return okResult(created, [{ kind: "refresh_panel", scope: "bots" }]);
     } catch (err) {
       return errResult("BOT_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * v3.1 owner-only BOT rename. Validates trim/empty/control chars/≤80 UTF-8 bytes and same-scope
+   * uniqueness; updates `sf_bots.name` only (active_version + avoid frozen untouched).
+   * Emits `bot.renamed` + four-cell audit `bot.rename`. Temporal session-title linkage is
+   * orchestrated by `SteeringDispatcher.renameBot` (host rename + sf_sessions.title via renameSession).
+   */
+  renameBot(
+    botId: string,
+    rawName: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<BotRenameOutcome> {
+    if (!botId || botId.trim().length === 0) return errResult("INVALID_BOT_ID", "BOT 标识不能为空");
+    const nameCheck = normalizeBotName(rawName);
+    if (!nameCheck.ok) return errResult(nameCheck.code, nameCheck.message);
+    const cleanName = nameCheck.name;
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:bots",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const existing = this.storage.getBotDetail(botId.trim());
+      if (!existing) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+      if (existing.name === cleanName) {
+        return okResult({ bot: existing, previousName: existing.name, changed: false }, []);
+      }
+      // Same-scope uniqueness pre-check for a friendly 409 before SQLite's UNIQUE constraint fires.
+      const siblings = this.storage.listBots().filter(
+        (b) =>
+          b.botId !== existing.botId
+          && b.name === cleanName
+          && b.scopeKind === existing.scopeKind
+          && b.scopeId === existing.scopeId,
+      );
+      if (siblings.length > 0) {
+        return errResult(
+          "BOT_NAME_CONFLICT",
+          `同一作用域内已存在同名 BOT「${cleanName}」（名称必须唯一，请换一个名称）`,
+        );
+      }
+      const renamed = this.storage.runControlTx(() => {
+        const bot = this.storage.renameBot(existing.botId, cleanName);
+        if (!bot) return null;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "bot.renamed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "bot", id: bot.botId },
+          payload: {
+            botId: bot.botId,
+            previousName: existing.name,
+            name: bot.name,
+            scopeKind: bot.scopeKind,
+            scopeId: bot.scopeId,
+            activeVersion: bot.activeVersion,
+          },
+          refs: [{ kind: "bot", id: bot.botId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "bot.rename",
+          targetKind: "bot",
+          targetId: bot.botId,
+          decision: "allow",
+          reason: `${existing.name} -> ${bot.name}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return bot;
+      });
+      if (!renamed) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+      return okResult(
+        { bot: renamed, previousName: existing.name, changed: true },
+        [{ kind: "refresh_panel", scope: "bots" }, { kind: "refresh_panel", scope: "projects" }],
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("BOT_NAME_CONFLICT:") || /UNIQUE constraint failed: sf_bots/i.test(msg)) {
+        return errResult("BOT_NAME_CONFLICT", msg.startsWith("BOT_NAME_CONFLICT:") ? msg.slice("BOT_NAME_CONFLICT:".length).trim() : "同一作用域内已存在同名 BOT");
+      }
+      if (msg.startsWith("BOT_NOT_FOUND:")) return errResult("BOT_NOT_FOUND", msg.slice("BOT_NOT_FOUND:".length).trim());
+      return errResult("BOT_RENAME_FAILED", msg);
     }
   }
 
@@ -4843,6 +9115,295 @@ export class SuperfishEngine {
     }
   }
 
+  /** Shared four-slot event + audit writer for owner vault mutations (v3.1). */
+  private recordVaultMutation(
+    attr: ReturnType<typeof resolveAttributionEnvelope>,
+    params: {
+      readonly eventType: string;
+      readonly action: string;
+      readonly targetKind: string;
+      readonly targetId: string;
+      readonly refs: ReadonlyArray<{ readonly kind: string; readonly id: string }>;
+      readonly payload: Readonly<Record<string, unknown>>;
+      readonly reason: string;
+    },
+  ): void {
+    this.storage.runControlTx(() => {
+      const traceId = nextId("trace");
+      const evt = this.storage.appendEvent({
+        type: params.eventType,
+        actor: { kind: attr.actorKind, id: attr.actorId },
+        subject: { kind: params.targetKind, id: params.targetId },
+        payload: params.payload,
+        refs: params.refs,
+        traceId,
+      });
+      this.storage.appendAudit({
+        actorKind: attr.actorKind,
+        actorId: attr.actorId,
+        action: params.action,
+        targetKind: params.targetKind,
+        targetId: params.targetId,
+        decision: "allow",
+        reason: params.reason,
+        traceId,
+        eventId: evt.eventId,
+        onBehalfOf: attr.onBehalfOf,
+        recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+    });
+  }
+
+  /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). v3.1 */
+  createVaultDoc(
+    params: {
+      readonly relPath: string;
+      readonly content: string;
+      readonly aiVisible?: boolean;
+      readonly actorId?: string;
+    },
+    options?: CallAttributionOptions,
+  ): DomainResult<VaultDocDetailView> {
+    const actorId = params.actorId?.trim() || options?.attribution?.actorId || "owner";
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:vault",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.createVaultDoc({
+        relPath: params.relPath,
+        content: params.content,
+        ...(params.aiVisible !== undefined ? { aiVisible: params.aiVisible } : {}),
+        actorId: attr.actorId,
+      });
+      if (!res.ok) return errResult(res.code, res.message, res.detail);
+      this.recordVaultMutation(attr, {
+        eventType: "vault.doc_created",
+        action: "vault.doc.create",
+        targetKind: "vault_doc",
+        targetId: res.doc.docId,
+        refs: [{ kind: "vault_doc", id: res.doc.docId }],
+        payload: {
+          relPath: res.doc.relPath,
+          title: res.doc.title,
+          version: res.doc.currentVersion,
+          contentSha256: res.doc.contentSha256,
+          aiVisible: res.doc.aiVisible,
+        },
+        reason: `create ${res.doc.relPath}`,
+      });
+      return okResult(res.doc, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_CREATE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). v3.1 */
+  updateVaultDocContent(
+    docId: string,
+    params: {
+      readonly baseSha256: string;
+      readonly content: string;
+      readonly mode: "source" | "body";
+    },
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<VaultDocDetailView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:vault",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.updateVaultDocContent({
+        docId,
+        baseSha256: params.baseSha256,
+        content: params.content,
+        mode: params.mode,
+        actorId: attr.actorId,
+      });
+      if (!res.ok) return errResult(res.code, res.message, res.detail);
+      if (!res.unchanged) {
+        this.recordVaultMutation(attr, {
+          eventType: "vault.doc_edited",
+          action: "vault.doc.edit",
+          targetKind: "vault_doc",
+          targetId: docId,
+          refs: [{ kind: "vault_doc", id: docId }],
+          payload: {
+            relPath: res.doc.relPath,
+            version: res.version,
+            mode: res.mode,
+            contentSha256: res.doc.contentSha256,
+            previousSha256: res.previousSha256,
+          },
+          reason: `edit ${res.doc.relPath} (mode=${String(res.mode)} v${String(res.version)})`,
+        });
+      }
+      return okResult(res.doc, res.unchanged ? [] : [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_EDIT_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). v3.1 */
+  trashVaultDoc(
+    docId: string,
+    params: { readonly baseSha256?: string; readonly reason?: string },
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<VaultTrashEntryView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:vault",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.trashVaultDoc({
+        docId,
+        ...(params.baseSha256 !== undefined ? { baseSha256: params.baseSha256 } : {}),
+        ...(params.reason !== undefined ? { reason: params.reason } : {}),
+        actorId: attr.actorId,
+      });
+      if (!res.ok) return errResult(res.code, res.message, res.detail);
+      this.recordVaultMutation(attr, {
+        eventType: "vault.doc_trashed",
+        action: "vault.doc.trash",
+        targetKind: "vault_doc",
+        targetId: docId,
+        refs: [
+          { kind: "vault_doc", id: docId },
+          { kind: "vault_trash", id: res.trash.trashId },
+        ],
+        payload: {
+          trashId: res.trash.trashId,
+          relPath: res.trash.originalRelPath,
+          title: res.trash.title,
+          version: res.trash.originalVersion,
+          versionCount: res.trash.versionCount,
+          sourceSha256: res.trash.sourceSha256,
+        },
+        reason: `trash ${res.trash.originalRelPath}`,
+      });
+      return okResult(res.trash, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_TRASH_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). v3.1 */
+  listVaultTrash(): DomainResult<readonly VaultTrashEntryView[]> {
+    try {
+      return okResult(this.storage.listVaultTrash());
+    } catch (err) {
+      return errResult("VAULT_TRASH_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). v3.1 */
+  restoreVaultTrash(
+    trashId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<VaultDocDetailView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:vault",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.restoreVaultTrash(trashId, attr.actorId);
+      if (!res.ok) return errResult(res.code, res.message, res.detail);
+      this.recordVaultMutation(attr, {
+        eventType: "vault.trash_restored",
+        action: "vault.trash.restore",
+        targetKind: "vault_doc",
+        targetId: res.doc.docId,
+        refs: [
+          { kind: "vault_doc", id: res.doc.docId },
+          { kind: "vault_trash", id: trashId },
+        ],
+        payload: {
+          trashId,
+          relPath: res.doc.relPath,
+          restoredVersion: res.restoredVersion,
+          currentVersion: res.doc.currentVersion,
+          contentSha256: res.doc.contentSha256,
+        },
+        reason: `restore ${res.doc.relPath} (v${String(res.restoredVersion)})`,
+      });
+      return okResult(res.doc, [{ kind: "refresh_panel", scope: "memory" }]);
+    } catch (err) {
+      return errResult("VAULT_RESTORE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /** Owner / Panel Gate ONLY (NOT exposed on `EngineForTools`). v3.1 */
+  purgeVaultTrash(
+    trashId: string,
+    params: { readonly confirm: boolean; readonly reason?: string },
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{
+    readonly trashId: string;
+    readonly docId: string;
+    readonly originalRelPath: string;
+    readonly purgedAt: string;
+    readonly versionCount: number;
+  }> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:vault",
+      override: options?.attribution,
+    });
+    try {
+      const res = this.storage.purgeVaultTrash({
+        trashId,
+        confirm: params.confirm === true,
+        ...(params.reason !== undefined ? { reason: params.reason } : {}),
+        actorId: attr.actorId,
+      });
+      if (!res.ok) return errResult(res.code, res.message, res.detail);
+      this.recordVaultMutation(attr, {
+        eventType: "vault.trash_purged",
+        action: "vault.trash.purge",
+        targetKind: "vault_doc",
+        targetId: res.docId,
+        refs: [
+          { kind: "vault_doc", id: res.docId },
+          { kind: "vault_trash", id: trashId },
+        ],
+        payload: {
+          trashId,
+          docId: res.docId,
+          relPath: res.originalRelPath,
+          versionCount: res.versionCount,
+          reason: (params.reason ?? "").trim() || "trash_purged",
+        },
+        reason: `purge trash ${trashId} (${res.originalRelPath})`,
+      });
+      return okResult(
+        {
+          trashId: res.trashId,
+          docId: res.docId,
+          originalRelPath: res.originalRelPath,
+          purgedAt: res.purgedAt,
+          versionCount: res.versionCount,
+        },
+        [{ kind: "refresh_panel", scope: "memory" }],
+      );
+    } catch (err) {
+      return errResult("VAULT_PURGE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   listVaultTags(limit?: number): DomainResult<readonly VaultTagStatView[]> {
     try {
       const cacheKey = engineCacheKey(
@@ -5091,6 +9652,26 @@ export class SuperfishEngine {
       return okResult(this.evolutionInboxCache.set(key, this.storage.getEvolutionInbox()));
     } catch (err) {
       return errResult("INBOX_READ_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * KPI-2: cumulative distilled-signal pagination (owner-only HTTP route; never in tools).
+   * Reads storage directly (no cache) so counts and pages are fresh after every write.
+   */
+  listDistilledSignals(params?: { readonly limit?: number; readonly offset?: number }): DomainResult<EvolutionSignalsPageView> {
+    try {
+      const rawLimit = params?.limit;
+      const rawOffset = params?.offset;
+      const limit = typeof rawLimit === "number" && Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(100, Math.floor(rawLimit)))
+        : 50;
+      const offset = typeof rawOffset === "number" && Number.isFinite(rawOffset)
+        ? Math.max(0, Math.floor(rawOffset))
+        : 0;
+      return okResult(this.storage.listDistilledSignals({ limit, offset }));
+    } catch (err) {
+      return errResult("SIGNALS_READ_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -8085,10 +12666,21 @@ export const ENGINE_FOR_TOOLS_METHODS = [
   "addProjectRoot",
   "createStream",
   "updateStreamWeight",
-  "upsertKeyResult",
+  "proposeKeyResult",
+  "listKeyResultProposals",
+  "getKeyResultProposal",
+  "submitKeyResultDelivery",
+  "listKeyResultDeliveries",
+  "getKeyResultDelivery",
+  "listKeyResultNudgeCandidates",
   "patrolProject",
+  "listPatrolFollowups",
+  "getPatrolFollowup",
+  "respondPatrolFollowup",
   "listProjectMemberships",
   "findMembershipsBySessionUid",
+  "validateProjectRoleProvision",
+  "provisionProjectRole",
   "assignProjectRole",
   "bindMembershipSession",
   "removeProjectMembership",
@@ -8224,9 +12816,33 @@ export type EngineForPanel = Pick<
   | "createStream"
   | "updateStreamLeader"
   | "setProjectGovernance"
-  | "upsertKeyResult"
-  | "deleteKeyResult"
+  | "getKeyResult"
+  | "listKeyResultProposals"
+  | "getKeyResultProposal"
+  | "proposeKeyResult"
+  | "approveKeyResultProposal"
+  | "rejectKeyResultProposal"
+  | "createKeyResult"
+  | "updateKeyResultDefinition"
+  | "adoptLegacyKeyResult"
+  | "submitKeyResultDelivery"
+  | "acceptKeyResultDelivery"
+  | "rejectKeyResultDelivery"
+  | "withdrawKeyResultDelivery"
+  | "retireKeyResult"
+  | "reopenKeyResult"
+  | "reverifyKeyResultDelivery"
+  | "listKeyResultDeliveries"
+  | "getKeyResultDelivery"
+  | "listKeyResultNudgeCandidates"
   | "patrolProject"
+  | "listPatrolFollowups"
+  | "getPatrolFollowup"
+  | "createPatrolFollowup"
+  | "createPatrolFollowupsBatch"
+  | "urgePatrolFollowup"
+  | "closePatrolFollowup"
+  | "nudgeKeyResult"
   | "createQuestionTicket"
   | "listQuestionTickets"
   | "getQuestionTicket"
@@ -8239,6 +12855,9 @@ export type EngineForPanel = Pick<
   | "listSessionsByBot"
   | "getSessionByUid"
   | "getSessionByHostId"
+  | "waitForHostSessionRetirement"
+  | "getHostSessionRetirement"
+  | "flushHostRetirements"
   | "claimSessionToProject"
   | "unclaimSessionFromProject"
   | "switchSessionBot"
@@ -8249,11 +12868,14 @@ export type EngineForPanel = Pick<
   | "listRooms"
   | "postRoomMessage"
   | "listRoomMessages"
+  | "attachRoomSessionLinks"
   | "getRoomSteeringHopStats"
   | "getRoomMessage"
   | "updateRoomMessageDelivery"
   | "listProjectMemberships"
   | "findMembershipsBySessionUid"
+  | "validateProjectRoleProvision"
+  | "provisionProjectRole"
   | "assignProjectRole"
   | "bindMembershipSession"
   | "removeProjectMembership"
@@ -8266,6 +12888,7 @@ export type EngineForPanel = Pick<
   | "getBotDetail"
   | "createBot"
   | "updateBotVersion"
+  | "renameBot"
   | "freezeAvoid"
   | "setFlagshipBot"
   | "acquireBotWriter"
@@ -8305,6 +12928,12 @@ export type EngineForPanel = Pick<
   | "ingestVaultBatch"
   | "listVaultImportBatches"
   | "rollbackImportBatch"
+  | "createVaultDoc"
+  | "updateVaultDocContent"
+  | "trashVaultDoc"
+  | "listVaultTrash"
+  | "restoreVaultTrash"
+  | "purgeVaultTrash"
   | "listVaultTags"
   | "backfillVaultTags"
   | "linkMemories"
@@ -8316,6 +12945,7 @@ export type EngineForPanel = Pick<
   | "preflightEvolutionProposal"
   | "getEvolutionProposal"
   | "getEvolutionInbox"
+  | "listDistilledSignals"
   | "adoptEvolutionProposal"
   | "rejectEvolutionProposal"
   | "snoozeEvolutionProposal"
@@ -8410,8 +13040,23 @@ export type EngineForRuntime = Pick<
   | "getProjectDetail"
   | "listProjectMemberships"
   | "findMembershipsBySessionUid"
+  | "validateProjectRoleProvision"
+  | "provisionProjectRole"
   | "assignProjectRole"
   | "bindMembershipSession"
+  | "retireRoleSessionIfUnbound"
+  | "waitForHostSessionRetirement"
+  | "getHostSessionRetirement"
+  | "flushHostRetirements"
+  | "rollbackStreamProvision"
+  | "rollbackProjectProvision"
+  | "renameBot"
+  | "createProject"
+  | "createStream"
+  | "updateStreamLeader"
+  | "setProjectGovernance"
+  | "getBotDetail"
+  | "listBots"
   | "listGoalProposals"
   | "getGoalProposal"
   | "getSessionByHostId"

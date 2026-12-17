@@ -301,6 +301,23 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
     const ctrl = openSqlite(join(dir, "control.sqlite"));
     try {
       ctrl.exec("PRAGMA foreign_keys = OFF;");
+      // Roll the additive schema all the way back to v5 so 0006..0014 are really replayed:
+      // v3.1 KR governance (0013) added columns/indexes/tables, v3.1 patrol follow-ups (0014) added tables.
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_project_kr_lifecycle;");
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_project_kr_source_proposal;");
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_project_roots_purpose;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_kr_deliveries;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_kr_proposals;");
+      for (const col of [
+        "lifecycle", "version", "deliverable", "visible_outcome", "deliverable_spec_json",
+        "approved_by", "approved_at", "achieved_by", "achieved_at", "due_at",
+        "source_proposal_id", "retired_by", "retired_at",
+      ]) {
+        ctrl.exec(`ALTER TABLE sf_project_key_results DROP COLUMN ${col};`);
+      }
+      ctrl.exec("ALTER TABLE sf_project_roots DROP COLUMN purpose;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_patrol_followup_urges;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_patrol_followups;");
       ctrl.exec("DELETE FROM sf_migrations WHERE version >= 6;");
       // v2.8: the v5 downgrade must also strip the additive `0009_v28_session_visibility`
       // columns/index, otherwise the replayed 0009 hits "duplicate column name: host_archived".
@@ -458,7 +475,7 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       assert.equal(migrated.memoryDb.prepare("PRAGMA foreign_key_check").all().length, 0);
       assert.equal(
         String(migrated.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value),
-        "v2.5-unified",
+        "v3.1-unified",
       );
       assert.equal(
         String(migrated.memoryDb.prepare("SELECT value FROM mem_meta WHERE key = 'schema_edition'").get()?.value),
@@ -500,7 +517,7 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
 
       assert.equal(
         String(st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value),
-        "v2.5-unified",
+        "v3.1-unified",
       );
       assert.equal(
         String(st.memoryDb.prepare("SELECT value FROM mem_meta WHERE key = 'schema_edition'").get()?.value),
@@ -534,8 +551,8 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
   }
 });
 
-// ── T2: Phase C1 superfish_remember positive/negative closed loop + 22 tools real host validation ──
-await test("T2. Phase C1 superfish_remember closed loop, supersedes atomicity, 22 tools real validator & Proxy blocks", async () => {
+// ── T2: Phase C1 superfish_remember positive/negative closed loop + 25 tools real host validation ──
+await test("T2. Phase C1 superfish_remember closed loop, supersedes atomicity, 25 tools real validator & Proxy blocks", async () => {
   const dir = makeTempDir("t2-remember");
   const host = createMockHost({ validateToolsWithRealHost: true });
   const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
@@ -543,7 +560,7 @@ await test("T2. Phase C1 superfish_remember closed loop, supersedes atomicity, 2
     const { engine } = handle;
     const proxy = createToolsEngineProxy(engine);
 
-    // 2a. Verify all 22 tools pass real DSH assertToolDefinition & assertSupportedJsonSchema
+    // 2a. Verify all 25 tools pass real DSH assertToolDefinition & assertSupportedJsonSchema
     const all22 = buildAllSuperfishToolDefinitions({
       engine: proxy,
       questionRouter: handle.questionRouter,
@@ -551,9 +568,9 @@ await test("T2. Phase C1 superfish_remember closed loop, supersedes atomicity, 2
       channelNotifier: handle.channelNotifier,
       outbox: handle.outbox,
     });
-    assert.equal(all22.length, 22, `Expected 22 native tools, got ${all22.length}`);
-    assert.equal(host.registeredTools.size, 22);
-    assert.ok(all22.some((d) => d.name === "superfish_record_function_outcome"), "22nd outcome tool must be present");
+    assert.equal(all22.length, 25, `Expected 25 native tools, got ${all22.length}`);
+    assert.equal(host.registeredTools.size, 25);
+    assert.ok(all22.some((d) => d.name === "superfish_record_function_outcome"), "outcome tool must be present");
     assert.equal(handle.toolRegistrationErrors.length, 0);
     for (const def of all22) {
       validateToolWithRealHost(def);
@@ -1569,7 +1586,7 @@ await test("T9. Phase B P0 regressions: fail-closed owner gate, m4 bot scope_kin
   const engine = new SuperfishEngine(st);
   try {
     const bot = engine.createBot({ name: "P0回归BOT" }, "owner").data;
-    const proj = engine.createProject({ name: "P0回归项目", type: "code", defaultBotId: bot.botId }, "owner").data;
+    const proj = engine.createProject({ name: "P0回归项目", type: "code" }, "owner").data;
     const roomId = engine.getProjectDetail(proj.key).data.steeringRoom.roomId;
 
     // 9a. panel-routes with allowUnauthenticatedLocalOwner=false & peer=undefined MUST return 403 OWNER_REQUIRED
@@ -1697,7 +1714,7 @@ await test("T10. Blind review adversarial probes: R1 readonly-POST side-effect l
     const engine = new SuperfishEngine(st);
     try {
       const bot = engine.createBot({ name: "R1安全探针BOT" }, "owner").data;
-      const proj = engine.createProject({ name: "R1安全探针项目", type: "code", defaultBotId: bot.botId }, "owner").data;
+      const proj = engine.createProject({ name: "R1安全探针项目", type: "code" }, "owner").data;
       const memRes = engine.writeMemory({
         scopeKind: "bot",
         scopeId: bot.botId,

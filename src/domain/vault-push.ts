@@ -53,6 +53,19 @@ export interface VaultDocSummaryView {
 export interface VaultDocDetailView extends VaultDocSummaryView {
   readonly body: string;
   readonly frontmatter: Record<string, unknown>;
+  /**
+   * Raw SHA-256 of the real file bytes on disk (falls back to the DB observed hash when the file
+   * is missing). Editing uses this as the optimistic-lock base.
+   */
+  readonly contentSha256: string;
+  /** The DB `observed_sha256` at the time the detail was read (after any read-time external sync). */
+  readonly observedSha256?: string | null;
+  /** True when the disk bytes could not be reconciled with the DB (missing / undecodable / changed). */
+  readonly diskChanged?: boolean;
+  /** Raw decoded Markdown from disk (BOM stripped, original EOL) for the source editor. */
+  readonly sourceContent?: string;
+  readonly hasBom?: boolean;
+  readonly eol?: "lf" | "crlf";
   readonly outgoingLinks: ReadonlyArray<{
     readonly linkId: string;
     readonly lineNo: number;
@@ -67,6 +80,71 @@ export interface VaultDocDetailView extends VaultDocSummaryView {
     readonly lineNo: number;
   }>;
 }
+
+export type VaultEditMode = "source" | "body";
+
+export interface VaultTrashEntryView {
+  readonly trashId: string;
+  readonly docId: string;
+  readonly rootFingerprint: string;
+  readonly originalRelPath: string;
+  readonly trashRelPath: string;
+  readonly title: string;
+  readonly priorAiVisible: boolean;
+  readonly originalVersion: number;
+  readonly sourceSha256: string;
+  readonly sizeBytes: number;
+  readonly deletedBy: string;
+  readonly deletedAt: string;
+  readonly reason: string;
+  readonly versionCount: number;
+}
+
+export interface VaultFailure {
+  readonly ok: false;
+  readonly code: string;
+  readonly message: string;
+  readonly detail?: Readonly<Record<string, unknown>>;
+}
+
+export type VaultDocCreateResult =
+  | { readonly ok: true; readonly doc: VaultDocDetailView }
+  | VaultFailure;
+
+export type VaultDocEditResult =
+  | {
+      readonly ok: true;
+      readonly doc: VaultDocDetailView;
+      readonly unchanged: boolean;
+      readonly previousSha256: string | null;
+      readonly version: number;
+      readonly mode: VaultEditMode;
+    }
+  | VaultFailure;
+
+export type VaultTrashResult =
+  | { readonly ok: true; readonly trash: VaultTrashEntryView }
+  | VaultFailure;
+
+export type VaultTrashRestoreResult =
+  | {
+      readonly ok: true;
+      readonly doc: VaultDocDetailView;
+      readonly trashId: string;
+      readonly restoredVersion: number;
+    }
+  | VaultFailure;
+
+export type VaultTrashPurgeResult =
+  | {
+      readonly ok: true;
+      readonly trashId: string;
+      readonly docId: string;
+      readonly originalRelPath: string;
+      readonly purgedAt: string;
+      readonly versionCount: number;
+    }
+  | VaultFailure;
 
 export interface VaultBrokenLinkView {
   readonly linkId: string;
