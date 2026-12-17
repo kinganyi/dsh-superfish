@@ -44,6 +44,7 @@ const suites = [
   "verify-v31-vault-edit",
   "verify-v31-kr-governance",
   "verify-v31-patrol-followups",
+  "verify-v31-factory-preset",
 ];
 const electronExe = resolveDshElectronNode();
 const runtimes = [{ label: "system node", cmd: process.execPath, env: process.env }];

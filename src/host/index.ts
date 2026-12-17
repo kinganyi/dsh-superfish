@@ -385,6 +385,8 @@ export interface SuperfishPluginConfig {
   readonly corpusPreferDirect?: boolean;
   /** Strictly require >= 1 registered project root for `cwd_policy=project_root` executors (default true in production, false in `applyForTest`). */
   readonly strictExecutorProjectRoots?: boolean;
+  /** Seed the factory preset (9 BOTs / functions / executors / deciders / budget) on a brand-new empty data dir (default true in production, false in `applyForTest`). */
+  readonly factoryPresetOnBoot?: boolean;
   /** v3.1: max bytes for one artifacts-area KR delivery file (default 100 MiB; env SUPERFISH_KR_ARTIFACT_MAX_BYTES). */
   readonly krArtifactMaxBytes?: number;
 }
@@ -771,6 +773,23 @@ function bootRuntime(
     }),
     retireHostSession: archiveHostSessionForRoleRetirement,
   });
+
+  // First-run factory preset: on a brand-new empty data directory, seed the 9 BOTs,
+  // their functions, executor seeds, deciders and budget once. Existing databases are untouched.
+  if (config.factoryPresetOnBoot !== false) {
+    try {
+      const seeded = engine.applyFactoryPresetOnFirstRun();
+      if (seeded.ok && seeded.data.applied) {
+        ctx.logger?.info?.(
+          `[dsh-superfish] 出厂预置已应用：${String(seeded.data.bots)} 个 BOT、${String(seeded.data.functionsPublished)} 项已发布职能、${String(seeded.data.functionsDraft)} 项未发布职能、${String(seeded.data.executorsSeeded)} 个执行器、${String(seeded.data.decidersSeeded)} 个决策器`,
+        );
+      }
+    } catch (err) {
+      ctx.logger?.warn?.(
+        `[dsh-superfish] 出厂预置失败（不影响手动使用）：${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
   const outbox = new EffectsOutbox();
   const panelEngine: EngineForPanel = engine;
   const runtimeEngine: EngineForRuntime = engine;
@@ -1680,6 +1699,7 @@ export function applyForTest(
       corpusBackfillOnBoot: false,
       corpusPreferDirect: true,
       strictExecutorProjectRoots: false,
+      factoryPresetOnBoot: false,
       ...config,
     },
     true,

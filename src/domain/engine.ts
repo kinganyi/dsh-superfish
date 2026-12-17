@@ -249,6 +249,14 @@ import {
   FLAGSHIP_BOT_WHEN,
   FLAGSHIP_PM_FUNCTION_PACKAGE,
 } from "./flagship-preset.ts";
+import {
+  FACTORY_DECIDER_KINDS,
+  FACTORY_DECIDER_TARGET,
+  FACTORY_GLOBAL_BUDGET_UNITS,
+  FACTORY_PRESET_VERSION,
+  FACTORY_ROLE_BOTS,
+  FACTORY_ROLE_FUNCTIONS,
+} from "./factory-preset.ts";
 import type {
   FederatedSearchHit,
   FederatedSearchResponse,
@@ -12699,6 +12707,235 @@ export class SuperfishEngine {
       ]);
     } catch (err) {
       return errResult(errorCodeOf(err) ?? "FLAGSHIP_PRESET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Factory preset for a brand-new, empty data directory (first run only).
+   *
+   * This is the only path that creates published functions without an interactive owner click:
+   * it is the install-time factory preset, recorded under a non-human `plugin` actor
+   * (`factory-preset`, never a spoofed human) with its own event + audit. Existing databases
+   * are never touched: any existing BOT or function makes this a no-op.
+   */
+  applyFactoryPresetOnFirstRun(): DomainResult<{
+    readonly applied: boolean;
+    readonly reason: string;
+    readonly bots: number;
+    readonly functionsPublished: number;
+    readonly functionsDraft: number;
+    readonly executorsSeeded: number;
+    readonly decidersSeeded: number;
+  }> {
+    const actorId = "factory-preset";
+    const zero = {
+      applied: false,
+      bots: 0,
+      functionsPublished: 0,
+      functionsDraft: 0,
+      executorsSeeded: 0,
+      decidersSeeded: 0,
+    };
+    try {
+      if (this.storage.getSetting("factory_preset_v1") !== null) {
+        return okResult({ ...zero, reason: "already_applied" });
+      }
+      const existingBots = this.storage.listBots();
+      const existingFns = this.storage.listFunctions();
+      if (existingBots.length > 0 || existingFns.length > 0) {
+        return okResult({ ...zero, reason: "non_empty_db" });
+      }
+
+      const out = this.storage.runControlTx(() => {
+        const now = nowIso();
+        const traceId = nextId("trace");
+
+        // 1. Flagship BOT 超级肥鱼
+        let flagshipId: string;
+        let flagshipName: string;
+        const existingFlagship = this.storage.getFlagshipBot();
+        if (existingFlagship) {
+          flagshipId = existingFlagship.botId;
+          flagshipName = existingFlagship.name;
+        } else {
+          const created = this.storage.createBot(
+            {
+              name: "超级肥鱼",
+              scopeKind: "org",
+              scopeId: "org:default",
+              promptContent: FLAGSHIP_BOT_PROMPT,
+              whenText: FLAGSHIP_BOT_WHEN,
+              expectedText: FLAGSHIP_BOT_EXPECTED,
+              avoidText: FLAGSHIP_BOT_AVOID,
+              owner: "owner",
+            },
+            actorId,
+          );
+          this.storage.setFlagshipBot(created.botId);
+          flagshipId = created.botId;
+          flagshipName = created.name;
+        }
+
+        // 2. Super Agent PM function (import + publish through the unified gate, cold start)
+        const parsedPkg = parseFunctionPackage(FLAGSHIP_PM_FUNCTION_PACKAGE);
+        if (!parsedPkg.ok) throw codedError("INVALID_FLAGSHIP_PRESET", parsedPkg.message);
+        const pkg = parsedPkg.pkg;
+        const existingPm = this.storage.getFunctionDetail(pkg.slug);
+        let pmFn: FunctionDetailView;
+        if (existingPm && existingPm.status === "published") {
+          if (!flagshipPresetEquivalent(existingPm, pkg)) {
+            throw codedError("FLAGSHIP_PRESET_FUNCTION_DIVERGED", "已发布的 super-agent-pm 与当前出厂预设不一致");
+          }
+          pmFn = existingPm;
+        } else {
+          const imported = this.storage.importFunctionPackage(pkg, actorId, false);
+          const newest = [...(imported.revisions ?? [])].sort((a, b) => Number(b.revision) - Number(a.revision))[0];
+          if (!newest) throw codedError("FACTORY_PRESET_FAILED", "旗舰预设导入后未找到草案修订");
+          const published = this.storage.publishFunctionRevision(newest.revisionId, actorId, null, {
+            requirePrediction: false,
+            trustedProposalKind: "improve",
+          });
+          if (!published.ok) throw codedError(published.code, published.message);
+          pmFn = published.detail;
+        }
+        this.storage.mountBotFunction(flagshipId, pmFn.functionId, "旗舰默认主脑预设（Super Agent PM）", actorId);
+
+        // 3. Eight role BOTs + their functions (published ones ship published; the rest keep status)
+        let bots = 1;
+        let functionsPublished = 1;
+        let functionsDraft = 0;
+        for (const seed of FACTORY_ROLE_BOTS) {
+          const bot = this.storage.createBot(
+            {
+              name: seed.name,
+              roleKey: seed.roleKey,
+              scopeKind: "org",
+              scopeId: "org:default",
+              promptContent: seed.prompt,
+              whenText: seed.whenText,
+              expectedText: seed.expectedText,
+              avoidText: seed.avoidText,
+              owner: "owner",
+            },
+            actorId,
+          );
+          bots += 1;
+          const fnSeed = FACTORY_ROLE_FUNCTIONS.find((f) => f.slug === seed.functionSlug);
+          if (!fnSeed) continue;
+          const fn = this.storage.createFunction(
+            {
+              slug: fnSeed.slug,
+              name: fnSeed.name,
+              summary: fnSeed.summary,
+              level: fnSeed.level,
+              covers: [...fnSeed.covers],
+              doesNotCover: [...fnSeed.doesNotCover],
+              body: fnSeed.body,
+              steps: [],
+              status: fnSeed.status,
+              ownerBotId: bot.botId,
+            },
+            actorId,
+          );
+          this.storage.mountBotFunction(bot.botId, fn.functionId, "出厂预设岗位职能", actorId);
+          if (fnSeed.status === "published") functionsPublished += 1;
+          else functionsDraft += 1;
+        }
+
+        // 4. Executor seeds (3 CLI enabled + webhook reserved/disabled)
+        const existingKinds = new Set(this.storage.listExecutors().map((e) => e.kind));
+        let executorsSeeded = 0;
+        for (const seed of DEFAULT_EXECUTOR_SEEDS) {
+          if (!existingKinds.has(seed.kind)) {
+            this.storage.upsertExecutor(seed);
+            executorsSeeded += 1;
+          }
+        }
+
+        // 5. Eight model deciders -> DSH default model
+        let decidersSeeded = 0;
+        for (const kind of FACTORY_DECIDER_KINDS) {
+          this.storage.upsertDecider({
+            kind,
+            tierTag: "strong",
+            targetKind: "model",
+            targetRef: FACTORY_DECIDER_TARGET,
+            enabled: true,
+          });
+          decidersSeeded += 1;
+        }
+
+        // 6. Global AI budget + explicit preferences
+        this.storage.setBudgetLimit("global", FACTORY_GLOBAL_BUDGET_UNITS);
+        this.storage.setSetting("default_bot", { botId: flagshipId, name: flagshipName }, actorId);
+        this.storage.setSetting("theme_mode", { mode: "auto" }, actorId);
+        this.storage.setSetting("evolution_rate_limit", { maxReadyPerScope: 3 }, actorId);
+
+        // 7. Factory marker + event/audit under the non-human `plugin` factory actor
+        this.storage.setSetting(
+          "factory_preset_v1",
+          {
+            version: FACTORY_PRESET_VERSION,
+            appliedAt: now,
+            bots,
+            functionsPublished,
+            functionsDraft,
+            executorsSeeded,
+            decidersSeeded,
+            budgetUnits: FACTORY_GLOBAL_BUDGET_UNITS,
+          },
+          actorId,
+        );
+        const evt = this.storage.appendEvent({
+          type: "factory.preset.applied",
+          actor: { kind: "plugin", id: actorId },
+          subject: { kind: "system", id: "factory-preset:v1" },
+          payload: {
+            version: FACTORY_PRESET_VERSION,
+            bots,
+            functionsPublished,
+            functionsDraft,
+            executorsSeeded,
+            decidersSeeded,
+            budgetUnits: FACTORY_GLOBAL_BUDGET_UNITS,
+          },
+          refs: [
+            { kind: "system", id: "factory-preset:v1" },
+            { kind: "bot", id: flagshipId },
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: "plugin",
+          actorId,
+          action: "factory.preset.applied",
+          targetKind: "system",
+          targetId: "factory-preset:v1",
+          decision: "allow",
+          reason: `version=${FACTORY_PRESET_VERSION};bots=${bots};published=${functionsPublished};draft=${functionsDraft};executors=${executorsSeeded};deciders=${decidersSeeded};budget=${FACTORY_GLOBAL_BUDGET_UNITS}`,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: null,
+          recordedBy: "boot:factory-preset",
+          delegationRef: "factory:preset-v1",
+        });
+        return {
+          applied: true,
+          reason: "applied",
+          bots,
+          functionsPublished,
+          functionsDraft,
+          executorsSeeded,
+          decidersSeeded,
+        };
+      });
+
+      return okResult(out, [
+        { kind: "invalidate_skills", reason: "factory_preset_applied" },
+        { kind: "refresh_panel", scope: "overview" },
+      ]);
+    } catch (err) {
+      return errResult(errorCodeOf(err) ?? "FACTORY_PRESET_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
