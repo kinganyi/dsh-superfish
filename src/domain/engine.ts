@@ -3576,21 +3576,30 @@ export class SuperfishEngine {
       if (!detail) return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
       const projectId = detail.project.projectId;
       const statusFilter = options?.status === "all" ? "all" : "active";
-      const activeRows = this.storage.listPatrolFollowups(projectId, { status: "active" });
+      // One read of all rows: active rows feed `activeByKey`, closed rows suppress their reminder key.
+      const rowsAll = this.storage.listPatrolFollowups(projectId, { status: "all" });
+      const activeRows = rowsAll.filter((f) => f.status !== "closed");
       const activeByKey = new Map<string, PatrolFollowupView>();
       for (const row of activeRows) activeByKey.set(row.reminderKey, row);
-      const rows = statusFilter === "all"
-        ? this.storage.listPatrolFollowups(projectId, { status: "all" })
-        : activeRows;
+      const closedReminderKeys = new Set<string>();
+      for (const row of rowsAll) {
+        if (row.status === "closed") closedReminderKeys.add(row.reminderKey);
+      }
+      const rows = statusFilter === "all" ? rowsAll : activeRows;
       const followups = rows.map((f) => this.enrichPatrolFollowup(this.syncPatrolFollowupDelivery(f)));
-      const reminders = buildPatrolReminders(detail).map((r) => {
-        const active = activeByKey.get(r.reminderKey);
-        return {
-          ...r,
-          activeFollowupId: active?.followupId ?? null,
-          activeFollowupStatus: active?.status ?? null,
-        };
-      });
+      // `reminders` is the actionable projection: a reminder whose key already has a closed
+      // follow-up never resurfaces as an actionable reminder (closed rows stay in `followups`
+      // only when status=all for audit/history consumers). `activeCount` stays the active-row count.
+      const reminders = buildPatrolReminders(detail)
+        .filter((r) => !closedReminderKeys.has(r.reminderKey))
+        .map((r) => {
+          const active = activeByKey.get(r.reminderKey);
+          return {
+            ...r,
+            activeFollowupId: active?.followupId ?? null,
+            activeFollowupStatus: active?.status ?? null,
+          };
+        });
       return okResult({
         projectId,
         projectKey: detail.project.key,
@@ -3656,6 +3665,21 @@ export class SuperfishEngine {
         );
         return errResult("REMINDER_STALE", "提醒已过期或不存在（可能告警条件已消失），请刷新巡检后再试");
       }
+      const priorClosed = this.storage
+        .listPatrolFollowups(projectId, { status: "all" })
+        .find((f) => f.status === "closed" && f.reminderKey === reminderKey);
+      if (priorClosed) {
+        this.recordKrAudit(
+          attr,
+          "patrol.followup.create",
+          "patrol_followup",
+          priorClosed.followupId,
+          "deny",
+          "FOLLOWUP_CLOSED: 该巡检待办已关闭，不再重复创建",
+          nextId("trace"),
+        );
+        return errResult("FOLLOWUP_CLOSED", "该巡检待办已关闭，不再重复显示；如出现新的提醒条件会重新派生");
+      }
       const existing = this.storage.getActivePatrolFollowup(projectId, reminderKey);
       if (existing) {
         this.recordKrAudit(
@@ -3700,6 +3724,12 @@ export class SuperfishEngine {
         if (again) {
           dedupedRace = true;
           return { followup: again, message: null as RoomMessageView | null };
+        }
+        const closedAgain = this.storage
+          .listPatrolFollowups(projectId, { status: "all" })
+          .some((f) => f.status === "closed" && f.reminderKey === reminderKey);
+        if (closedAgain) {
+          throw codedError("FOLLOWUP_CLOSED", "该巡检待办已关闭，不再重复显示；如出现新的提醒条件会重新派生");
         }
         const msg = this.storage.postRoomMessage({
           roomId,
@@ -3867,7 +3897,7 @@ export class SuperfishEngine {
         }
         if (row.status === "closed") {
           this.recordKrAudit(attr, "patrol.followup.urge", "patrol_followup", followupId, "deny", "FOLLOWUP_CLOSED: 已关闭催办项不可再次催办", nextId("trace"));
-          return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已关闭，不可再次催办（如需继续请重新创建）" };
+          return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已关闭，不可再次催办" };
         }
         // Reconcile with the linked room message before deciding whether this urge is a retry of a
         // failed delivery or a normal follow-up urge.
@@ -4151,7 +4181,16 @@ export class SuperfishEngine {
       const reminders = buildPatrolReminders(detail);
       const byKey = new Map<string, PatrolReminder>();
       for (const r of reminders) byKey.set(r.reminderKey, r);
-      const requested = all ? reminders.map((r) => r.reminderKey) : keys;
+      const closedReminderKeys = new Set(
+        this.storage
+          .listPatrolFollowups(projectId, { status: "all" })
+          .filter((f) => f.status === "closed")
+          .map((f) => f.reminderKey),
+      );
+      const closedMessage = "该巡检待办已关闭，不再重复显示；如出现新的提醒条件会重新派生";
+      const requested = all
+        ? reminders.filter((r) => !closedReminderKeys.has(r.reminderKey)).map((r) => r.reminderKey)
+        : keys;
       const now = params.now ?? nowIso();
       const itemMap = new Map<string, PatrolFollowupBatchItem>();
       const effects: Effect[] = [];
@@ -4177,6 +4216,11 @@ export class SuperfishEngine {
         if (!rem) {
           this.recordKrAudit(attr, "patrol.followup.create", "patrol_reminder", key, "deny", "REMINDER_STALE: 提醒已过期或不存在", nextId("trace"));
           itemMap.set(key, makeItem(key, { ok: false, code: "REMINDER_STALE", message: "提醒已过期或不存在（可能告警条件已消失），请刷新巡检后再试" }));
+          continue;
+        }
+        if (closedReminderKeys.has(key)) {
+          this.recordKrAudit(attr, "patrol.followup.create", "patrol_reminder", key, "deny", "FOLLOWUP_CLOSED: 已关闭的巡检待办不可重新创建", nextId("trace"));
+          itemMap.set(key, makeItem(key, { ok: false, streamId: rem.streamId, summary: rem.summary, code: "FOLLOWUP_CLOSED", message: closedMessage }));
           continue;
         }
         const existing = this.storage.getActivePatrolFollowup(projectId, key);
@@ -4228,6 +4272,20 @@ export class SuperfishEngine {
                   followup: this.enrichPatrolFollowup(again),
                   streamId: again.streamId,
                   summary: again.summary,
+                }));
+                continue;
+              }
+              const closedAgain = this.storage
+                .listPatrolFollowups(projectId, { status: "all" })
+                .some((f) => f.status === "closed" && f.reminderKey === cand.reminder.reminderKey);
+              if (closedAgain) {
+                this.recordKrAudit(attr, "patrol.followup.create", "patrol_reminder", cand.reminder.reminderKey, "deny", "FOLLOWUP_CLOSED: 已关闭的巡检待办不可重新创建", nextId("trace"));
+                items.push(makeItem(cand.reminder.reminderKey, {
+                  ok: false,
+                  streamId: cand.reminder.streamId,
+                  summary: cand.reminder.summary,
+                  code: "FOLLOWUP_CLOSED",
+                  message: closedMessage,
                 }));
                 continue;
               }
