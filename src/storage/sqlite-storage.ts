@@ -699,6 +699,12 @@ export class SqliteStorage implements StoragePort {
   deleteProject(projectKey: string): DeleteProjectResult | null { return this.m1.deleteProject(projectKey); }
   bindProjectRoot(projectKey: string, rootPath: string | null): ProjectSummaryView | null { return this.m1.bindProjectRoot(projectKey, rootPath); }
   listProjectRoots(projectId: string) { return this.m1.listProjectRoots(projectId); }
+  ensureSessionWorkspaceRoot(projectId: string, path: string, label?: string) {
+    return this.m1.ensureSessionWorkspaceRoot(projectId, path, label);
+  }
+  listProjectSessionWorkspaceCwds(projectId: string) {
+    return this.m1.listProjectSessionWorkspaceCwds(projectId);
+  }
   addProjectRoot(params: Parameters<M1ProjectsStore["addProjectRoot"]>[0]) { return this.m1.addProjectRoot(params); }
   removeProjectRoot(projectKey: string, rootId: string) { return this.m1.removeProjectRoot(projectKey, rootId); }
   createStream(params: Parameters<M1ProjectsStore["createStream"]>[0]) { return this.m1.createStream(params); }

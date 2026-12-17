@@ -504,6 +504,21 @@ export interface StoragePort {
   deleteProject(projectKey: string): DeleteProjectResult | null;
   bindProjectRoot(projectKey: string, rootPath: string | null): ProjectSummaryView | null;
   listProjectRoots(projectId: string): readonly ProjectRootView[];
+  /**
+   * v3.1 KR evidence: materialize a project session's own workspace cwd as a real
+   * `sf_project_roots` row so path evidence can reference a stable `rootId` (FK).
+   * Idempotent by project + normalized path: an existing root row is reused regardless of
+   * its purpose; otherwise inserts purpose='artifacts' with a label such as 「会话工作区」.
+   * Returns null when the path is not an existing absolute directory (or project missing).
+   * Never called from read paths — only submit / accept / reverify materialize.
+   */
+  ensureSessionWorkspaceRoot(projectId: string, path: string, label?: string): ProjectRootView | null;
+  /**
+   * All project-bound sessions' non-empty cwds (including closed / archived history),
+   * active-first then most-recently-seen, deduped by normalized path. Used to derive the
+   * default KR evidence roots from each session's own workspace.
+   */
+  listProjectSessionWorkspaceCwds(projectId: string): readonly string[];
   addProjectRoot(params: {
     readonly projectKey: string;
     readonly path: string;

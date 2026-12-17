@@ -17,6 +17,12 @@
  *      responsible bot allowed; Worker/cross-line/outsider/spoof denied), link http/https-only,
  *      path must be a real non-empty file inside an artifacts root (traversal/NUL/UNC/outside/
  *      prefix-sibling/junction escape/dir/missing/0-byte/too-large rejected), sha256+size stored.
+ *  T8. Path evidence defaults to each project-bound session's own workspace cwd (materialized
+ *      as a real sf_project_roots row for the delivery.root_id FK); explicit artifacts roots stay
+ *      an optional extra. Relative/absolute/tool submissions succeed with no pre-bound artifacts
+ *      root; closed/unclaimed sessions still accept + reverify via the retained root row; tamper /
+ *      outside / junction escape / empty / oversize / non-file negatives still fail; a
+ *      workspace-purpose root alone is not evidence unless it is a session cwd.
  *  T5. Owner accept → achieved; tamper/delete before acceptance → KR_EVIDENCE_CHANGED + invalid;
  *      partial evidence; reject→rework→resubmit→accept; supersede/history retained (never
  *      physically deleted); submitter withdraw; soft retire; evidence referenced in place.
@@ -1518,6 +1524,215 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       eq(res.statusCode, 409, "approving superseded adopt proposal is 409");
       eq(res.json.error?.code, "PROPOSAL_NOT_PENDING");
       eq(expectOk(engine.getKeyResult(krLegacy.krId), "F3 adopted KR after failed approve").version, 2);
+    });
+
+    // ═══════════════════════════════════════════════════════════════════════════════════════
+    // T8 (owner feedback). Path evidence defaults to each project session's own workspace;
+    // explicit artifacts roots stay an optional extra; root rows are materialized for FK safety.
+    // ═══════════════════════════════════════════════════════════════════════════════════════
+    await test("T8. Path evidence defaults to project session workspaces (materialized rootId, relative/absolute/tool submit, accept+reverify, close/unclaim, safety negatives)", async () => {
+      const { engine } = S;
+      const ownerHuman = { actorId: "owner", actorKind: "human", humanApprovalVerified: true };
+      const wsBase = mkdtempSync(join(tmpdir(), "sf-v31-kr-ws-"));
+      tempDirs.push(wsBase);
+      const wsA = join(wsBase, "session-a");
+      const wsOtherDir = join(wsBase, "not-a-session-workspace");
+      const outsideDir = join(wsBase, "outside");
+      const evilDir = join(wsBase, "session-a-evil");
+      const wsTool = join(wsBase, "tool-session");
+      for (const d of [join(wsA, "results"), join(wsA, "folder"), wsOtherDir, outsideDir, evilDir, wsTool]) mkdirSync(d, { recursive: true });
+      writeFileSync(join(wsA, "results", "report.md"), "session workspace report v1\n");
+      writeFileSync(join(wsA, "abs-report.md"), "absolute path report v1\n");
+      writeFileSync(join(wsA, "tamper.txt"), "tamper v1\n");
+      writeFileSync(join(wsA, "close-me.txt"), "close-me v1\n");
+      writeFileSync(join(wsA, "unclaim-me.txt"), "unclaim-me v1\n");
+      writeFileSync(join(wsA, "empty.txt"), "");
+      writeFileSync(join(wsA, "big.bin"), Buffer.alloc(300, 0x41));
+      writeFileSync(join(outsideDir, "secret.txt"), "outside secret\n");
+      writeFileSync(join(evilDir, "evil.txt"), "prefix-similar sibling\n");
+      writeFileSync(join(wsOtherDir, "ws-only.txt"), "workspace-purpose root content\n");
+      writeFileSync(join(wsTool, "tool-report.md"), "tool session workspace report\n");
+      let junctionMade = false;
+      try {
+        symlinkSync(outsideDir, join(wsA, "escape-link"), "junction");
+        junctionMade = true;
+      } catch (e) {
+        console.log(`  [warn] T8 junction creation unavailable; junction-escape sub-assertion skipped (${e.code ?? e.message})`);
+      }
+
+      // Fresh project: no explicit artifacts root, no folder binding at all.
+      const p2 = expectOk(engine.createProject({ name: "v3.1 KR 会话工作区默认成果根", type: "code" }, "owner"), "create workspace-root project");
+      const mkPathKr = (title) => expectOk(engine.createKeyResult({ projectKey: p2.key, ...krDef({ title, requiredKinds: ["path"] }), ...ownerHuman }), `create KR ${title}`);
+      const submitPath = (krId, target) => engine.submitKeyResultDelivery({ projectKey: p2.key, krId, kind: "path", target, ...ownerHuman });
+
+      const krMissing = mkPathKr("无会话无成果区 KR");
+      let r = submitPath(krMissing.krId, "report.md");
+      expectErr(r, "ARTIFACT_AREA_NOT_BOUND", "path submit with no session cwd and no artifacts root");
+      ok(String(r.message ?? "").includes("项目尚无可用会话工作区且未配置成果区目录"), `ARTIFACT_AREA_NOT_BOUND explains the new default: ${r.message}`);
+      eq(expectOk(engine.listKeyResultDeliveries(krMissing.krId), "deliveries after no-root reject").length, 0, "no delivery stored without a usable root");
+      eq(expectOk(engine.getProjectDetail(p2.key), "detail before any session root").artifactRoots.length, 0, "read-only detail lists no auto root before a path check");
+
+      // A session whose cwd does not exist must neither materialize a root nor unlock evidence.
+      expectOk(engine.upsertSession({ host: "dsh", sessionId: "ws-p2-dead-cwd", botId: S.bots.pm.botId, projectId: p2.projectId, cwd: join(wsBase, "does-not-exist"), title: "不存在工作区的会话", status: "active", skipAutoMatch: true }), "upsert session with missing cwd");
+      r = submitPath(krMissing.krId, "report.md");
+      expectErr(r, "ARTIFACT_AREA_NOT_BOUND", "missing cwd session contributes no root");
+      eq(queryControl("SELECT count(*) AS n FROM sf_project_roots WHERE project_id = ?", p2.projectId)[0].n, 0, "no sf_project_roots row is materialized for a non-existent cwd");
+
+      // A workspace-purpose root that is not any session cwd never becomes a path-evidence root.
+      const wsBound = engine.addProjectRoot({ projectKey: p2.key, path: wsOtherDir, purpose: "workspace", actorKind: "human", actorId: "owner" });
+      ok(wsBound.ok === true, `workspace-purpose root bind: ${wsBound.code ?? ""} ${wsBound.message ?? ""}`);
+      const wsBoundRootId = wsBound.data.rootId;
+      r = submitPath(krMissing.krId, join(wsOtherDir, "ws-only.txt"));
+      expectErr(r, "ARTIFACT_AREA_NOT_BOUND", "workspace-purpose root alone (no session cwd, no artifacts root) is NOT a usable evidence root");
+      eq(queryControl("SELECT count(*) AS n FROM sf_project_roots WHERE project_id = ? AND purpose = 'artifacts'", p2.projectId)[0].n, 0, "binding a workspace-purpose root does not create an artifacts root");
+
+      // Bind a real session workspace cwd to the project (no Owner artifacts binding).
+      const sessA = expectOk(engine.upsertSession({ host: "dsh", sessionId: "ws-p2-session-a", botId: S.bots.ownerBot.botId, projectId: p2.projectId, cwd: wsA, title: "成果工作区会话 A", status: "active", skipAutoMatch: true }), "upsert real session workspace");
+      eq(expectOk(engine.getProjectDetail(p2.key), "detail after session bind, before submit").artifactRoots.length, 0, "binding a session does not write an auto root before evidence verification");
+      r = submitPath(krMissing.krId, join(wsOtherDir, "ws-only.txt"));
+      expectErr(r, "OUTSIDE_ARTIFACT_AREA", "workspace-purpose root stays outside the evidence area even once a session cwd root exists");
+      ok(String(r.message ?? "").includes("本项目会话工作区或已配置成果区目录"), `OUTSIDE_ARTIFACT_AREA names the allowed area: ${r.message}`);
+
+      // Relative path from the session cwd → success; rootId points at a real sf_project_roots row.
+      const krRel = mkPathKr("会话工作区相对路径 KR");
+      r = engine.submitKeyResultDelivery({ projectKey: p2.key, krId: krRel.krId, kind: "path", target: "results/report.md", note: "会话工作区相对路径", ...ownerHuman });
+      const relDelivery = expectOk(r, "owner submits relative path in session cwd").delivery;
+      ok(relDelivery.rootId && relDelivery.rootId !== wsBoundRootId, "relative delivery points at the materialized session root, not the workspace-purpose root");
+      eq(relDelivery.relPath, "results/report.md");
+      eq(normPath(relDelivery.absPath), normPath(realpathSync(join(wsA, "results", "report.md"))), "absPath is the real target");
+      const reportBytes = readFileSync(join(wsA, "results", "report.md"));
+      eq(relDelivery.sha256, sha256(reportBytes), "session-workspace delivery stores sha256");
+      eq(relDelivery.sizeBytes, reportBytes.length, "session-workspace delivery stores size");
+      const rootRow = queryControl("SELECT * FROM sf_project_roots WHERE root_id = ?", relDelivery.rootId)[0];
+      ok(rootRow, "sf_kr_deliveries.root_id REFERENCES a real sf_project_roots row");
+      eq(rootRow.project_id, p2.projectId, "materialized root belongs to the project");
+      eq(rootRow.purpose, "artifacts", "materialized session root purpose=artifacts");
+      eq(rootRow.label, "会话工作区", "materialized session root label");
+      eq(normPath(rootRow.path), normPath(realpathSync(wsA)), "materialized root path is the canonical session cwd");
+      const wsRootId = relDelivery.rootId;
+      const detAfter = expectOk(engine.getProjectDetail(p2.key), "detail after materialization");
+      ok(detAfter.artifactRoots.some((x) => x.rootId === wsRootId), "detail.artifactRoots includes the materialized session root");
+      ok(!detAfter.artifactRoots.some((x) => x.rootId === wsBoundRootId), "workspace-purpose root is NOT listed in artifactRoots");
+      ok(detAfter.roots.some((x) => x.rootId === wsBoundRootId && x.purpose === "workspace"), "explicit workspace-purpose root keeps its purpose");
+
+      // Absolute path inside the same session cwd → success, same materialized root.
+      const krAbs = mkPathKr("会话工作区绝对路径 KR");
+      const absDelivery = expectOk(submitPath(krAbs.krId, join(wsA, "abs-report.md")), "owner submits absolute path in session cwd").delivery;
+      eq(absDelivery.rootId, wsRootId, "absolute path resolves to the same materialized session root");
+      eq(absDelivery.relPath, "abs-report.md");
+      eq(absDelivery.sha256, sha256(readFileSync(join(wsA, "abs-report.md"))));
+      eq(queryControl("SELECT count(*) AS n FROM sf_project_roots WHERE project_id = ? AND path = ?", p2.projectId, rootRow.path)[0].n, 1, "session cwd is materialized once (idempotent)");
+
+      // Safety negatives inside / around the session workspace.
+      const krBad = mkPathKr("会话工作区安全负例 KR");
+      const badPaths = [
+        [join(outsideDir, "secret.txt"), "OUTSIDE_ARTIFACT_AREA", "absolute outside session cwd"],
+        [join(evilDir, "evil.txt"), "OUTSIDE_ARTIFACT_AREA", "prefix-similar sibling outside session cwd"],
+        ["escape-link/secret.txt", junctionMade ? "OUTSIDE_ARTIFACT_AREA" : null, "junction escape out of session cwd"],
+        ["folder", "NOT_A_FILE", "directory inside session cwd"],
+        ["missing.txt", "NOT_A_FILE", "missing file in session cwd"],
+        ["empty.txt", "EMPTY_FILE", "empty file in session cwd"],
+        ["big.bin", "TOO_LARGE", "oversize file in session cwd"],
+        [".", "OUTSIDE_ARTIFACT_AREA", "root directory itself is not a file"],
+        ["../outside/secret.txt", "INVALID_ARTIFACT_PATH", "parent traversal"],
+        ["results/../empty.txt", "INVALID_ARTIFACT_PATH", "embedded traversal"],
+      ];
+      for (const [target, code, label] of badPaths) {
+        if (code === null) { console.log("  [warn] skipping T8 junction-escape negative case (junction unavailable)"); continue; }
+        expectErr(submitPath(krBad.krId, target), code, `invalid session-workspace path (${label})`);
+      }
+      eq(expectOk(engine.listKeyResultDeliveries(krBad.krId), "krBad deliveries after invalid").length, 0, "invalid paths are never stored as deliveries");
+      eq(expectOk(engine.getKeyResult(krBad.krId), "krBad after invalid").lifecycle, "active", "failed submissions leave KR active");
+      const outsideAgain = submitPath(krBad.krId, join(outsideDir, "secret.txt"));
+      ok(String(outsideAgain.message ?? "").includes("本项目会话工作区或已配置成果区目录"), `OUTSIDE_ARTIFACT_AREA message names the allowed area: ${outsideAgain.message}`);
+      if (junctionMade) {
+        const escapeAgain = submitPath(krBad.krId, "escape-link/secret.txt");
+        expectErr(escapeAgain, "OUTSIDE_ARTIFACT_AREA", "junction escape stays rejected");
+        ok(String(escapeAgain.message ?? "").includes("本项目会话工作区或已配置成果区目录"), `junction escape message names the allowed area: ${escapeAgain.message}`);
+      }
+
+      // Sessions whose cwd equals an existing workspace-purpose root reuse that row (purpose untouched).
+      expectOk(engine.upsertSession({ host: "dsh", sessionId: "ws-p2-session-c", botId: S.bots.workerA.botId, projectId: p2.projectId, cwd: wsOtherDir, title: "复用工作区根会话 C", status: "idle", skipAutoMatch: true }), "upsert session C on existing workspace root");
+      const reuseSubmit = expectOk(submitPath(krMissing.krId, "ws-only.txt"), "session cwd matching a workspace-purpose root is allowed").delivery;
+      eq(reuseSubmit.rootId, wsBoundRootId, "ensureSessionWorkspaceRoot reuses the existing rootId regardless of purpose");
+      eq(queryControl("SELECT purpose FROM sf_project_roots WHERE root_id = ?", wsBoundRootId)[0].purpose, "workspace", "reused workspace root keeps purpose=workspace (no silent rewrite)");
+      eq(queryControl("SELECT count(*) AS n FROM sf_project_roots WHERE project_id = ? AND path = ?", p2.projectId, wsBound.data.path)[0].n, 1, "no duplicate root row for a session cwd already bound as workspace");
+      const reuseAccepted = expectOk(engine.acceptKeyResultDelivery({ krId: krMissing.krId, deliveryId: reuseSubmit.deliveryId, projectKey: p2.key, ...ownerHuman }), "owner accepts delivery through reused workspace row");
+      eq(reuseAccepted.achieved, true);
+      ok(!expectOk(engine.getProjectDetail(p2.key), "detail after C").artifactRoots.some((x) => x.rootId === wsBoundRootId), "reused workspace-purpose row still not an artifactRoot");
+
+      // Submissions to be accepted after closing / unclaiming the session.
+      const krTamper = mkPathKr("会话工作区篡改重验 KR");
+      const tamperDelivery = expectOk(submitPath(krTamper.krId, "tamper.txt"), "submit tamper target in session cwd").delivery;
+      const krClose = mkPathKr("关闭会话后验收 KR");
+      const closeDelivery = expectOk(submitPath(krClose.krId, "close-me.txt"), "submit close-me target in session cwd").delivery;
+      const krUnclaim = mkPathKr("移出会话后验收 KR");
+      const unclaimDelivery = expectOk(submitPath(krUnclaim.krId, "unclaim-me.txt"), "submit unclaim-me target in session cwd").delivery;
+
+      // Close the session: the materialized root row stays and acceptance still re-verifies the file.
+      expectOk(engine.upsertSession({ host: "dsh", sessionId: "ws-p2-session-a", botId: S.bots.ownerBot.botId, projectId: p2.projectId, status: "closed", skipAutoMatch: true }), "close session A");
+      eq(expectOk(engine.getSessionByHostId("dsh", "ws-p2-session-a"), "session A after close").status, "closed");
+      const closeAccepted = expectOk(engine.acceptKeyResultDelivery({ krId: krClose.krId, deliveryId: closeDelivery.deliveryId, projectKey: p2.key, ...ownerHuman }), "owner accepts after session closed");
+      eq(closeAccepted.achieved, true, "closed session's already-submitted delivery can still be accepted");
+      eq(queryControl("SELECT count(*) AS n FROM sf_project_roots WHERE root_id = ?", wsRootId)[0].n, 1, "materialized root row survives closing the session");
+      const reverified = expectOk(engine.reverifyKeyResultDelivery({ deliveryId: closeDelivery.deliveryId, ...ownerHuman }), "owner reverifies accepted session-workspace delivery");
+      eq(reverified.changed, false, "unchanged file re-verifies clean");
+      eq(reverified.code, null);
+      eq(reverified.delivery.validationStatus, "valid");
+
+      // Unclaim (move out of the project): root row persists; acceptance still succeeds.
+      expectOk(engine.unclaimSessionFromProject(sessA.sessionUid, "owner", { actorKind: "human" }), "unclaim session A from project");
+      eq(expectOk(engine.getSessionByUid(sessA.sessionUid), "session A after unclaim").projectId, null, "session A no longer bound to the project");
+      const unclaimAccepted = expectOk(engine.acceptKeyResultDelivery({ krId: krUnclaim.krId, deliveryId: unclaimDelivery.deliveryId, projectKey: p2.key, ...ownerHuman }), "owner accepts after session unclaimed");
+      eq(unclaimAccepted.achieved, true, "unclaimed session's already-submitted delivery can still be accepted");
+      ok(expectOk(engine.getProjectDetail(p2.key), "detail after unclaim").artifactRoots.some((x) => x.rootId === wsRootId), "materialized root still listed after session unclaimed");
+
+      // Tampered file after submission: accept still rejects; reverify flags the change.
+      writeFileSync(join(wsA, "tamper.txt"), "tamper v2 CHANGED content\n");
+      r = engine.acceptKeyResultDelivery({ krId: krTamper.krId, deliveryId: tamperDelivery.deliveryId, projectKey: p2.key, ...ownerHuman });
+      expectErr(r, "KR_EVIDENCE_CHANGED", "tampered file in session cwd rejected at acceptance");
+      eq(expectOk(engine.getKeyResult(krTamper.krId), "tampered KR lifecycle").lifecycle, "pending_acceptance", "tamper rejection never achieves the KR");
+      const tamperRe = expectOk(engine.reverifyKeyResultDelivery({ deliveryId: tamperDelivery.deliveryId, ...ownerHuman }), "owner reverify tampered session-workspace delivery");
+      eq(tamperRe.changed, true, "tamper detected by reverify (sha/size)");
+      eq(tamperRe.code, "KR_EVIDENCE_CHANGED");
+      eq(expectOk(engine.getKeyResultDelivery(tamperDelivery.deliveryId), "tampered delivery view").validationStatus, "invalid");
+
+      // AI/tool path: PM submits a relative path from its own project's session workspace via the tool.
+      expectOk(engine.upsertSession({ host: "dsh", sessionId: "ws-proj-tool-session", botId: S.bots.pm.botId, projectId: S.proj.projectId, cwd: wsTool, title: "PM 工具提交工作区会话", status: "active", skipAutoMatch: true }), "upsert PM tool session workspace");
+      const krTool = expectOk(engine.createKeyResult({ projectKey: S.proj.key, ...krDef({ title: "工具提交-会话工作区路径 KR", requiredKinds: ["path"] }), ...ownerHuman }), "create tool path KR");
+      const toolSub = await S.tool("superfish_submit_kr_delivery", { projectKey: S.proj.key, krId: krTool.krId, kind: "path", target: "tool-report.md", note: "PM 从会话工作区提交", callerBotId: S.bots.pm.botId });
+      ok(toolSub.ok === true, `tool PM submits path from session workspace: ${toolSub.error ?? ""} ${toolSub.message ?? ""}`);
+      eq(toolSub.delivery.kind, "path");
+      eq(toolSub.delivery.relPath, "tool-report.md");
+      eq(toolSub.delivery.submittedByKind, "bot");
+      eq(toolSub.delivery.submittedById, S.bots.pm.botId);
+      ok(toolSub.delivery.rootId && toolSub.delivery.rootId !== S.rootId, "tool delivery root is the materialized session workspace, not the explicit artifacts root");
+      const toolRootRow = queryControl("SELECT * FROM sf_project_roots WHERE root_id = ?", toolSub.delivery.rootId)[0];
+      ok(toolRootRow, "tool delivery root row exists in sf_project_roots");
+      eq(toolRootRow.purpose, "artifacts");
+      eq(normPath(toolRootRow.path), normPath(realpathSync(wsTool)));
+      eq(toolSub.delivery.sha256, sha256(readFileSync(join(wsTool, "tool-report.md"))));
+      const toolAccepted = expectOk(engine.acceptKeyResultDelivery({ krId: krTool.krId, deliveryId: toolSub.delivery.deliveryId, projectKey: S.proj.key, ...ownerHuman }), "owner accepts tool-submitted session-workspace evidence");
+      eq(toolAccepted.achieved, true);
+      eq(toolAccepted.keyResult.lifecycle, "achieved");
+
+      // Host-archived (DSH sidebar history) sessions bound to the project stay evidence sources.
+      const wsArch = join(wsBase, "archived-session");
+      mkdirSync(wsArch, { recursive: true });
+      writeFileSync(join(wsArch, "archived-report.md"), "archived session workspace report\n");
+      expectOk(engine.upsertSession({ host: "dsh", sessionId: "ws-proj-archived-session", botId: S.bots.leaderA.botId, projectId: S.proj.projectId, cwd: wsArch, title: "已归档历史会话", status: "idle", skipAutoMatch: true }), "upsert archived-history session");
+      expectOk(engine.markSessionHostFlags("ws-proj-archived-session", { archived: true }), "mark session host-archived");
+      ok(!expectOk(engine.listSessions({ projectId: S.proj.projectId }), "visible project sessions after archive").some((s) => s.sessionId === "ws-proj-archived-session"), "host-archived session is hidden from listSessions default visibility");
+      const krArch = expectOk(engine.createKeyResult({ projectKey: S.proj.key, ...krDef({ title: "归档会话工作区证据 KR", requiredKinds: ["path"] }), ...ownerHuman }), "create archived-history path KR");
+      const archSub = await S.tool("superfish_submit_kr_delivery", { projectKey: S.proj.key, krId: krArch.krId, kind: "path", target: "archived-report.md", callerBotId: S.bots.pm.botId });
+      ok(archSub.ok === true, `tool submits from archived session workspace: ${archSub.error ?? ""} ${archSub.message ?? ""}`);
+      const archRow = queryControl("SELECT * FROM sf_project_roots WHERE root_id = ?", archSub.delivery.rootId)[0];
+      ok(archRow && normPath(archRow.path) === normPath(realpathSync(wsArch)), "archived session workspace materialized as its own root row");
+
+      // Only used session workspaces materialize artifacts roots; explicit workspace bindings stay untouched.
+      eq(queryControl("SELECT count(*) AS n FROM sf_project_roots WHERE project_id = ?", p2.projectId)[0].n, 2, "p2 has exactly two roots: the materialized wsA artifacts root + the explicit workspace-purpose root");
+      eq(queryControl("SELECT count(*) AS n FROM sf_project_roots WHERE project_id = ? AND purpose = 'artifacts'", p2.projectId)[0].n, 1, "only the used session workspace became an artifacts-purpose root");
+      eq(queryControl("PRAGMA foreign_key_check").length, 0, "foreign_key_check clean");
     });
   } finally {
     try { controlDb?.close(); } catch { /* ignore */ }

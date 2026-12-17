@@ -22,7 +22,7 @@ export interface ProjectRootView {
   readonly label: string;
   readonly addedBy: string;
   readonly createdAt: string;
-  /** v3.1: `workspace` (cwd binding) or `artifacts` (Owner-bound evidence area). */
+  /** v3.1: `workspace` (cwd binding) or `artifacts` (evidence root: Owner-configured extra dir or materialized session workspace). */
   readonly purpose: "workspace" | "artifacts";
 }
 
@@ -478,7 +478,7 @@ export interface ProjectDetailView {
   readonly krProposals?: readonly KrProposalView[];
   /** v3.1: all delivery evidence rows for the project (history preserved, newest first). */
   readonly krDeliveries?: readonly KrDeliveryView[];
-  /** v3.1: roots explicitly bound with purpose='artifacts'. */
+  /** v3.1: roots with purpose='artifacts' — Owner-configured artifacts dirs plus materialized session workspaces. */
   readonly artifactRoots?: readonly ProjectRootView[];
 }
 

@@ -3,10 +3,12 @@
  *
  * Deterministic server-side evidence checks (NOT acceptance — only Owner accepts):
  *  - `link`: pure http/https syntax validation (never fetched; no SSRF).
- *  - `path`: must resolve inside an explicitly bound `purpose='artifacts'` project root after
- *    realpath() on BOTH root and target (defeats symlink / junction escapes), must be a regular
- *    non-empty file under the size cap; SHA-256 is streamed in 1 MiB chunks (the file is never
- *    copied or loaded whole).
+ *  - `path`: the engine resolves the evidence roots and hands them in as `roots` with
+ *    purpose='artifacts': Owner-configured artifacts directories plus each project session's own
+ *    workspace (materialized `sf_project_roots` rows). The target must resolve inside one of those
+ *    roots after realpath() on BOTH root and target (defeats symlink / junction escapes), must be
+ *    a regular non-empty file under the size cap; SHA-256 is streamed in 1 MiB chunks (the file is
+ *    never copied or loaded whole). A root that disappears / is unreadable never grants access.
  *
  * Returns structured codes: ARTIFACT_AREA_NOT_BOUND / OUTSIDE_ARTIFACT_AREA / NOT_A_FILE /
  * EMPTY_FILE / TOO_LARGE / HASH_FAILED / INVALID_LINK_TARGET / INVALID_ARTIFACT_PATH.
@@ -137,14 +139,15 @@ export function verifyKrDeliveryTarget(
     return {
       ok: false,
       code: "ARTIFACT_AREA_NOT_BOUND",
-      message: "该项目尚未由 Owner 绑定用途为 artifacts 的成果区目录，无法提交文件路径证据",
+      message: "项目尚无可用会话工作区且未配置成果区目录，无法提交文件路径证据",
     };
   }
 
   let accessibleRoots = 0;
   let sawOutside = false;
   let sawNotAFile = false;
-  let lastMessage = "";
+  let lastOutsideMessage = "";
+  let lastNotAFileMessage = "";
 
   for (const root of artifactRoots) {
     let realRoot: string;
@@ -164,6 +167,9 @@ export function verifyKrDeliveryTarget(
       candidate = resolve(realRoot, syntax.target);
       if (!insideRoot(realRoot, candidate)) {
         sawOutside = true;
+        if (!lastOutsideMessage) {
+          lastOutsideMessage = "成果文件不在本项目会话工作区或已配置成果区目录内（不能把根目录本身当作成果文件）";
+        }
         continue;
       }
     }
@@ -173,12 +179,12 @@ export function verifyKrDeliveryTarget(
       realTarget = realpathSync(candidate);
     } catch {
       sawNotAFile = true;
-      lastMessage = "成果文件不存在（或无法解析其真实路径）";
+      lastNotAFileMessage = "成果文件不存在（或无法解析其真实路径）";
       continue;
     }
     if (!insideRoot(realRoot, realTarget)) {
       sawOutside = true;
-      lastMessage = "成果文件的真实路径（realpath）逃出了 artifacts 成果区（symlink/junction 逃逸被拒绝）";
+      lastOutsideMessage = "成果文件的真实路径（realpath）不在本项目会话工作区或已配置成果区目录内（symlink/junction 逃逸被拒绝）";
       continue;
     }
     let st;
@@ -190,7 +196,7 @@ export function verifyKrDeliveryTarget(
     }
     if (!st.isFile()) {
       sawNotAFile = true;
-      lastMessage = "成果路径必须是普通文件，不能是目录";
+      lastNotAFileMessage = "成果路径必须是普通文件，不能是目录";
       continue;
     }
     if (st.size <= 0) {
@@ -222,27 +228,27 @@ export function verifyKrDeliveryTarget(
     return {
       ok: false,
       code: "ARTIFACT_AREA_NOT_BOUND",
-      message: "已绑定的 artifacts 成果区目录当前不存在或不可访问，请 Owner 重新绑定真实目录",
+      message: "项目的会话工作区与已配置成果区目录当前均不存在或不可访问，无法核验文件路径证据",
     };
   }
   if (sawOutside) {
     return {
       ok: false,
       code: "OUTSIDE_ARTIFACT_AREA",
-      message: lastMessage || "成果文件不在已绑定的 artifacts 成果区目录内（允许相对路径或成果区内绝对路径）",
+      message: lastOutsideMessage || "成果文件不在本项目会话工作区或已配置成果区目录内（允许相对路径或范围内的绝对路径）",
     };
   }
   if (sawNotAFile) {
-    return { ok: false, code: "NOT_A_FILE", message: lastMessage || "成果路径不存在或不是普通文件" };
+    return { ok: false, code: "NOT_A_FILE", message: lastNotAFileMessage || "成果路径不存在或不是普通文件" };
   }
   return {
     ok: false,
     code: "OUTSIDE_ARTIFACT_AREA",
-    message: "成果文件不在已绑定的 artifacts 成果区目录内（允许相对路径或成果区内绝对路径）",
+    message: "成果文件不在本项目会话工作区或已配置成果区目录内（允许相对路径或范围内的绝对路径）",
   };
 }
 
-/** Validates that an Owner-bound artifacts root is an existing real directory; returns realpath. */
+/** Validates that an Owner-configured extra artifacts root is an existing real directory; returns realpath. */
 export function verifyKrArtifactRoot(path: string): { readonly ok: true; readonly realPath: string } | { readonly ok: false; readonly code: string; readonly message: string } {
   if (typeof path !== "string" || path.trim().length === 0) {
     return { ok: false, code: "ARTIFACT_ROOT_NOT_FOUND", message: "成果区目录路径不能为空" };
