@@ -18,7 +18,7 @@ import { AtlasIcon, ReaderActions } from "./AtlasUI.tsx";
 type Link = VaultDocDetailDto["outgoingLinks"][number];
 type Open = (doc: string, line?: number) => void;
 
-type ViewMode = "read" | "source" | "edit-body" | "edit-source";
+type ViewMode = "read" | "source" | "edit-source";
 type SaveStatus = "idle" | "dirty" | "saving" | "saved" | "error" | "conflict";
 
 interface ConflictInfo {
@@ -144,34 +144,13 @@ function toLfText(input: string): string {
   return input.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
 }
 
-/** LF-normalized frontmatter split (same fence rules as the server-side body editor). */
-function splitFrontmatterLf(source: string): { readonly hasFrontmatter: boolean; readonly body: string } {
-  let pos = 0;
-  let first = true;
-  while (pos <= source.length) {
-    const nl = source.indexOf("\n", pos);
-    const contentEnd = nl < 0 ? source.length : nl;
-    const lineEnd = nl < 0 ? source.length : nl + 1;
-    const trimmed = source.slice(pos, contentEnd).trim();
-    if (first) {
-      if (trimmed !== "---") break;
-      first = false;
-    } else if (trimmed === "---" || trimmed === "...") {
-      return { hasFrontmatter: true, body: source.slice(lineEnd) };
-    }
-    if (nl < 0) break;
-    pos = lineEnd;
-  }
-  return { hasFrontmatter: false, body: source };
-}
-
 function rawSourceOf(doc: VaultDocDetailDto): string {
   return toLfText(doc.sourceContent ?? doc.body ?? "");
 }
 
-function draftForMode(doc: VaultDocDetailDto, mode: ViewMode): string {
-  const source = rawSourceOf(doc);
-  return mode === "edit-body" ? splitFrontmatterLf(source).body : source;
+/** A file is editable only when the server could read it as UTF-8 Markdown and it matches the index. */
+function isEditableDoc(doc: VaultDocDetailDto): boolean {
+  return doc.presence === "present" && doc.diskChanged !== true && typeof doc.sourceContent === "string";
 }
 
 export interface DocumentReaderProps {
@@ -253,15 +232,16 @@ export function DocumentReader(props: DocumentReaderProps) {
 
   const doOneSave = async (): Promise<boolean> => {
     const currentMode = modeRef.current;
-    if (currentMode !== "edit-body" && currentMode !== "edit-source") return true;
+    if (currentMode !== "edit-source") return true;
     if (conflictRef.current) return false;
+    const target = liveDocRef.current;
+    if (!isEditableDoc(target)) return false;
     const sendDraft = draftRef.current;
     if (sendDraft === baselineRef.current) {
       dirtyRef.current = false;
       updateStatus("idle");
       return true;
     }
-    const target = liveDocRef.current;
     updateStatus("saving");
     setStatusMessage("");
     let res: FetchResult<VaultDocDetailDto>;
@@ -271,7 +251,7 @@ export function DocumentReader(props: DocumentReaderProps) {
         jsonRequestInit({
           baseSha256: baseShaRef.current,
           content: sendDraft,
-          mode: currentMode === "edit-source" ? "source" : "body",
+          mode: "source",
         }, "PUT"),
       );
     } catch (err) {
@@ -364,14 +344,22 @@ export function DocumentReader(props: DocumentReaderProps) {
 
   // Adopt fresh server props only while the editor is clean; never clobber unsaved input.
   useEffect(() => {
-    if (doc.docId !== liveDocRef.current.docId) return;
-    if ((doc.contentSha256 ?? "") === (liveDocRef.current.contentSha256 ?? "")) return;
+    const prev = liveDocRef.current;
+    if (doc.docId !== prev.docId) return;
+    // Compare editability inputs too, not only the hash: a detail fetched while the vault was
+    // unreadable has no sourceContent/diskChanged=true; a later readable detail with the same
+    // contentSha256 must still be adopted so the edit button becomes available.
+    const same = (doc.contentSha256 ?? "") === (prev.contentSha256 ?? "")
+      && doc.diskChanged === prev.diskChanged
+      && doc.presence === prev.presence
+      && doc.sourceContent === prev.sourceContent;
+    if (same) return;
     if (dirtyRef.current || savingRef.current || conflictRef.current) return;
     liveDocRef.current = doc;
     setLiveDoc(doc);
     baseShaRef.current = doc.contentSha256 ?? "";
-    if (modeRef.current === "edit-body" || modeRef.current === "edit-source") {
-      const base = draftForMode(doc, modeRef.current);
+    if (modeRef.current === "edit-source" && isEditableDoc(doc)) {
+      const base = rawSourceOf(doc);
       draftRef.current = base;
       setDraft(base);
       baselineRef.current = base;
@@ -419,12 +407,9 @@ export function DocumentReader(props: DocumentReaderProps) {
     }
   };
 
-  const beginEdit = async (nextMode: "edit-body" | "edit-source"): Promise<void> => {
+  const beginEdit = async (nextMode: "edit-source"): Promise<void> => {
     if (modeRef.current === nextMode) return;
-    if ((modeRef.current === "edit-body" || modeRef.current === "edit-source") && dirtyRef.current) {
-      const ok = await runSaveRef.current();
-      if (!ok) return;
-    }
+    if (!isEditableDoc(liveDocRef.current)) return;
     if (savingRef.current) {
       try { await savingRef.current; } catch { /* reported above */ }
     }
@@ -432,7 +417,7 @@ export function DocumentReader(props: DocumentReaderProps) {
     clearTimer();
     setConflict(null);
     conflictRef.current = null;
-    const base = draftForMode(liveDocRef.current, nextMode);
+    const base = rawSourceOf(liveDocRef.current);
     draftRef.current = base;
     setDraft(base);
     baselineRef.current = base;
@@ -483,8 +468,8 @@ export function DocumentReader(props: DocumentReaderProps) {
     setConflict(null);
     dirtyRef.current = false;
     const curMode = modeRef.current;
-    if (curMode === "edit-body" || curMode === "edit-source") {
-      const base = draftForMode(res.data, curMode);
+    if (curMode === "edit-source") {
+      const base = rawSourceOf(res.data);
       draftRef.current = base;
       setDraft(base);
       baselineRef.current = base;
@@ -562,18 +547,18 @@ export function DocumentReader(props: DocumentReaderProps) {
   }, [mode]);
 
   const customEditor = Boolean(editor);
-  const isEditing = mode === "edit-body" || mode === "edit-source";
-  const canEdit = !customEditor
-    && liveDoc.presence === "present"
-    && liveDoc.diskChanged !== true
-    && typeof liveDoc.sourceContent === "string";
+  const isEditing = mode === "edit-source";
+  const canEdit = !customEditor && isEditableDoc(liveDoc);
   const editBlockedHint = liveDoc.presence !== "present"
     ? "磁盘文件缺失，无法编辑"
-    : liveDoc.diskChanged
+    : liveDoc.diskChanged === true
       ? "磁盘文件与索引不一致，请先重新加载"
-      : !canEdit
+      : !isEditableDoc(liveDoc)
         ? "文件不是可编辑的 UTF-8 Markdown"
-        : undefined;
+        : status === "conflict"
+          ? "文件已被外部修改，请先重新加载或保留当前文本"
+          : undefined;
+  const editDisabled = !canEdit || status === "saving" || status === "conflict";
   const saveLabel = status === "saving"
     ? "保存中…"
     : status === "saved"
@@ -601,18 +586,11 @@ export function DocumentReader(props: DocumentReaderProps) {
             <button type="button" aria-pressed={mode === "source"} onClick={() => void leaveEdit("source")}>原文</button>
           </div>}
           {!editor && (
-            <>
-              <button type="button" className="sf-btn sf-btn-sm" aria-pressed={mode === "edit-body"}
-                disabled={!canEdit || status === "saving"} title={editBlockedHint ?? "编辑正文（保留 frontmatter 原文）"}
-                onClick={() => { if (mode === "edit-body") void leaveEdit("read"); else void beginEdit("edit-body"); }}>
-                编辑正文
-              </button>
-              <button type="button" className="sf-btn sf-btn-sm" aria-pressed={mode === "edit-source"}
-                disabled={!canEdit || status === "saving"} title={editBlockedHint ?? "编辑整份 Markdown 原文（含 frontmatter）"}
-                onClick={() => { if (mode === "edit-source") void leaveEdit("source"); else void beginEdit("edit-source"); }}>
-                编辑原文
-              </button>
-            </>
+            <button type="button" className="sf-btn sf-btn-sm" aria-label="编辑原文" aria-pressed={mode === "edit-source"}
+              disabled={editDisabled} title={editBlockedHint ?? "编辑原文（整份 Markdown，含 frontmatter）"}
+              onClick={() => { if (mode === "edit-source") void leaveEdit("source"); else void beginEdit("edit-source"); }}>
+              编辑原文
+            </button>
           )}
         </div>
         <ReaderActions {...actionsWithTrash} />
@@ -637,14 +615,10 @@ export function DocumentReader(props: DocumentReaderProps) {
               <>
                 <div className="atlas-editbar" role="status" aria-live="polite">
                   <span className="atlas-savechip" data-state={status}>{saveLabel}</span>
-                  <span className="atlas-meta">
-                    {mode === "edit-body"
-                      ? "编辑正文 · 自动保留 YAML 原文与换行风格"
-                      : "编辑原文 · 整份 Markdown（含 frontmatter）"}
-                  </span>
+                  <span className="atlas-meta">编辑原文 · 整份 Markdown（含 frontmatter）</span>
                   <span className="atlas-meta">{draft.length} 字符</span>
                   {statusMessage && <span className="atlas-meta">{statusMessage}</span>}
-                  <button type="button" className="sf-btn sf-btn-sm" disabled={status === "saving" || status === "conflict"}
+                  <button type="button" className="sf-btn sf-btn-sm" disabled={editDisabled}
                     onClick={() => void runSaveRef.current()}>
                     {status === "saving" ? "保存中…" : "立即保存"}
                   </button>
@@ -684,8 +658,9 @@ export function DocumentReader(props: DocumentReaderProps) {
                 )}
                 <textarea
                   className="atlas-editor sf-textarea sf-mono"
-                  aria-label={mode === "edit-body" ? "编辑正文 Markdown" : "编辑原文 Markdown"}
+                  aria-label="编辑原文 Markdown"
                   value={draft}
+                  readOnly={!canEdit}
                   spellCheck={false}
                   onChange={(e) => handleDraftChange(e.target.value)}
                   onKeyDown={(e) => {
@@ -699,7 +674,7 @@ export function DocumentReader(props: DocumentReaderProps) {
             ) : !liveDoc.body ? "（空文档）"
             : mode === "source" ? <Source body={rawSourceOf(liveDoc)} line={line} />
             : <ReadingView doc={liveDoc} open={onOpen} />}
-          {!editor && !canEdit && editBlockedHint && liveDoc.presence === "present" && (
+          {!editor && !canEdit && editBlockedHint && (
             <div className="atlas-meta" style={{ marginTop: 10 }}>{editBlockedHint}</div>
           )}
         </div>
