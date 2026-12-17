@@ -59,5 +59,17 @@
   "homepage": "https://github.com/kinganyi/dsh-superfish#readme",
   "bugs": {
     "url": "https://github.com/kinganyi/dsh-superfish/issues"
-  }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "second-brain",
+    "ai-agents",
+    "memory",
+    "knowledge-base",
+    "project-governance",
+    "human-in-the-loop",
+    "sqlite",
+    "typescript"
+  ]
 }
