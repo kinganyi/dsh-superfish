@@ -1161,6 +1161,17 @@ await test("T11. UI static: roster fixed Grid columns (Bot→会话→角色), r
   assert.ok(page.includes("projectOptions.length === 0 &&") && page.includes("新建项目"), "header 新建项目 only when there are no projects");
   assert.ok(page.includes("ProjectSwitcher") && page.includes("onCreate={() => openDrawer(\"create\")}"));
   assert.ok(page.includes("/sessions?unassigned=1"), "unassigned counter must be refreshed from the host");
+  // Owner feedback 2026-12-17: left column order (Objective → Workstream / KeyResult tabs → attention → patrol) + bilingual headings.
+  const uiLeftStart = page.indexOf('className="sf-proj-left"');
+  const uiGoal = page.indexOf('<section className="sf-glass sf-goal">', uiLeftStart);
+  const uiLog = page.indexOf('<section className="sf-glass sf-log">', uiLeftStart);
+  const uiTabs = page.indexOf('<div className="sf-tabs" role="group" aria-label="项目跟进视图">', uiLog);
+  const uiAttention = page.indexOf("{ownerAttentionTotal > 0 && (", uiLeftStart);
+  const uiPatrol = page.indexOf("<PatrolFollowupsPanel", uiLeftStart);
+  assert.ok(uiLeftStart > 0 && uiGoal > uiLeftStart && uiGoal < uiLog && uiLog < uiTabs && uiTabs < uiAttention && uiAttention < uiPatrol,
+    "left column must run 项目目标 → 工作线/关键成果 tabs → 需要你处理 → PatrolFollowupsPanel");
+  assert.ok(page.includes("项目目标 / Objective") && page.includes("工作线 / Workstream") && page.includes("关键成果 / KeyResult")
+    && !page.includes("分支工作线") && !page.includes("整体进度"), "bilingual headings must replace the old 整体进度/分支工作线 labels");
 
   // ProjectSwitcher
   const sw = readSource("client/components/ProjectSwitcher.tsx");

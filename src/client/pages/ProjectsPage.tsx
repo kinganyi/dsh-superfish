@@ -80,6 +80,11 @@ function shortProjectCoord(projectId: string): string {
   return `PRJ·${m ? m[1].padStart(2, "0") : projectId.slice(-2).toUpperCase()}`;
 }
 
+/** KR list separator policy: a group's first row never draws a top border; later rows keep the hairline. */
+function krRowBorderTop(index: number): string {
+  return index === 0 ? "none" : "1px solid var(--sf-hairline)";
+}
+
 function extractGoalHeadline(markdown: string | null | undefined, fallback: string): string {
   if (!markdown) return fallback;
   for (const raw of markdown.split("\n")) {
@@ -566,7 +571,7 @@ export function ProjectsPage(props: {
     void runKrAction(
       `kr-retire:${kr.krId}`,
       () => retireKr(krProjectKey, kr.krId, { note: KR_RETIRE_NOTE }),
-      (data) => `已删除关键成果「${data.title}」：已从列表和计数中移除，历史与交付证据保留后台`,
+      (data) => `已删除关键成果「${data.title}」`,
     );
   };
 
@@ -598,8 +603,8 @@ export function ProjectsPage(props: {
 
   const projectReady = !!project && !!detail && project.key === selectedKey;
   const tabs = [
-    ["streams","分支工作线", detail?.streams.length ?? 0,"branch"],
-    ["results","关键成果",krCounts.formal,"target"],
+    ["streams","工作线 / Workstream", detail?.streams.length ?? 0,"branch"],
+    ["results","关键成果 / KeyResult",krCounts.formal,"target"],
   ] as const;
   const feedback = <>
     {error && <ErrorBanner {...error} inline={!projectReady && !drawerOpen} retryLabel="重新读取" onDismiss={() => setError(null)} onRetry={() => void refreshAll()} />}
@@ -650,7 +655,7 @@ export function ProjectsPage(props: {
                 <strong>{overallPct === null ? "—" : <>{overallPct}<small>%</small></>}</strong>
               </div>
               <div className="sf-goaltext">
-                <div><strong>整体进度</strong><span className="sf-mono">{shortProjectCoord(project.projectId)}</span></div>
+                <div><strong>项目目标 / Objective</strong><span className="sf-mono">{shortProjectCoord(project.projectId)}</span></div>
                 <button type="button" title={goalText} onClick={()=>openDrawer("goal")}>{goalText}<Glyph name="go" size={13}/></button>
                 <div className="sf-counts">
                   <span>完成 <b>{overallProgress?.doneLeaves ?? 0} / {overallProgress?.totalLeaves ?? 0}</b></span>
@@ -658,10 +663,386 @@ export function ProjectsPage(props: {
                   <span>阻塞 <b>{overallProgress?.blockedLeaves ?? 0}</b></span>
                 </div>
                 <ElectronicTrack4 done={overallProgress?.doneLeaves ?? 0} active={overallProgress?.activeLeaves ?? 0}
-                  blocked={overallProgress?.blockedLeaves ?? 0} total={overallProgress?.totalLeaves ?? 0} height={4} label="项目整体进度" />
+                  blocked={overallProgress?.blockedLeaves ?? 0} total={overallProgress?.totalLeaves ?? 0} height={4} label="项目目标进度" />
               </div>
             </section>
-            {/* 1. Attention Required (Compact 1-line kinetic rows by default so Branch Streams stay above the fold) */}
+            <section className="sf-glass sf-log">
+              <div className="sf-tabs" role="group" aria-label="项目跟进视图">
+                {tabs.map(([id,label,count,icon])=><button key={id} type="button" className="sf-tab"
+                  aria-pressed={view===id} data-current={view===id} onClick={()=>setView(id)}>
+                  <Glyph name={icon}/>{label}<small>{count}</small>
+                </button>)}
+                {view === "streams" && <div className="sf-stream-actions">
+                  <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("streams")}>
+                    <Glyph name={detail.streams.length ? "settings" : "plus"} size={14}/>
+                    {detail.streams.length ? "管理工作线" : "新建工作线"}
+                  </button>
+                </div>}
+              </div>
+              <section hidden={view !== "streams"} aria-label="工作线与会话">
+                <SessionLog key={project.key} detail={detail} bots={bots} memberships={memberships} manage={() => openDrawer("sessions")}
+                  openSession={props.openSession} />
+              </section>
+
+            {/* Key Results (inline Owner governance: approve/reject proposals, adopt/retire legacy, accept/reject/retire/reopen formal KRs) */}
+            <section ref={krSectionRef} hidden={view!=="results"} aria-label="关键成果与交付验收" style={{ scrollMarginTop: 12 }}>
+              <div className="sf-tech-head" style={{ borderBottom: krExpanded ? "1px solid var(--sf-hairline)" : "none" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="sf-btn sf-btn-ghost sf-btn-sm"
+                    style={{ padding: "1px 5px" }}
+                    onClick={() => setKrExpanded((v) => !v)}
+                    aria-expanded={krExpanded}
+                    aria-label={krExpanded ? "收起关键成果" : "展开关键成果"}
+                  >
+                    {krExpanded ? "▾" : "▸"}
+                  </button>
+
+                  <strong style={{ fontSize: 13, fontWeight: 700 }}>关键成果 / KeyResult</strong>
+                  <CoordTag title="正式 KR = 当前有效且未删除的正式 KR（不含已退役）；仅 Owner 验收交付后才计已达成">
+                    {`正式 ${krCounts.formal} · 已达成 ${krCounts.achieved}`}
+                  </CoordTag>
+                  <CoordTag title="KR 提案须经 Owner 认可后才成为正式 KR">
+                    {`待认可提案 ${pendingKrProposals}`}
+                  </CoordTag>
+                  {krCounts.legacy > 0 && (
+                    <CoordTag title="旧版 AI 创建的 KR 尚未经 Owner 补审：不计达成，也不计正式进度">
+                      {`历史待补审 ${krCounts.legacy}`}
+                    </CoordTag>
+                  )}
+                </div>
+                <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("krs")}>
+                  <Glyph name="folder" size={14}/>
+                  成果区目录
+                </button>
+              </div>
+
+              {krExpanded && (
+                <div style={{ padding: "4px 13px 8px" }}>
+                  {formalKrs.length === 0 && legacyKrs.length === 0 && proposedKrs.length === 0 ? (
+                    <div style={{ padding: "10px 0", fontSize: 13, color: "var(--sf-ink-3)", lineHeight: 1.6 }}>
+                      还没有关键成果。AI 起草 KR 提案后会出现在这里等待你认可；正式 KR 的交付证据也可以直接在这里验收。
+                    </div>
+                  ) : (
+                    <>
+                      {proposedKrs.length > 0 && (
+                        <div style={{ margin: "6px 0 2px" }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 4 }}>
+                            <Badge tone="accent">待你认可</Badge>
+                            <span style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
+                              {`${proposedKrs.length} 条 KR 提案等待你认可后才生效`}
+                            </span>
+                          </div>
+                          {proposedKrs.map((p) => {
+                            const approveKey = `proposal-approve:${p.proposalId}`;
+                            const rejectKey = `proposal-reject:${p.proposalId}`;
+                            return (
+                              <div
+                                key={p.proposalId}
+                                className="sf-well"
+                                style={{ padding: "8px 10px", margin: "5px 0", display: "flex", flexDirection: "column", gap: 6 }}
+                              >
+                                <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                                  <div style={{ minWidth: 0, flex: "1 1 180px" }}>
+                                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                      <Badge tone="warn">{krProposalKindLabel(p.kind)}</Badge>
+                                      <strong style={{ fontSize: 13, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>{p.title}</strong>
+                                    </div>
+                                    <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)", marginTop: 2 }}>
+                                      {p.streamName ? `${p.streamName} · ` : ""}
+                                      {p.ownerBotName ?? "未指派负责人"}
+                                      {p.dueAt ? ` · 截止 ${formatKrTime(p.dueAt)}` : ""}
+                                    </div>
+                                  </div>
+                                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                    <button
+                                      type="button"
+                                      className="sf-btn sf-btn-primary sf-btn-sm"
+                                      disabled={krBusy !== null}
+                                      onClick={() => handleApproveProposal(p)}
+                                    >
+                                      <BusyLabel busy={krBusy === approveKey} pending="认可中…">认可</BusyLabel>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="sf-btn sf-btn-sm"
+                                      disabled={krBusy !== null}
+                                      onClick={() => handleRejectProposal(p)}
+                                    >
+                                      <BusyLabel busy={krBusy === rejectKey} pending="拒绝中…">拒绝</BusyLabel>
+                                    </button>
+                                  </div>
+                                </div>
+                                <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)", lineHeight: 1.65, display: "grid", gap: 2 }}>
+                                  <div><b>交付什么：</b>{p.deliverable}</div>
+                                  <div><b>最终看到什么：</b>{p.visibleOutcome}</div>
+                                  <div><b>验收标准：</b>{p.acceptance}</div>
+                                  <div><b>证据要求：</b>{krRequiredKindsLabel(p.requiredKinds)}</div>
+                                  {p.openQuestions.length > 0 && (
+                                    <div style={{ color: "var(--sf-warn)" }}><b>待确认：</b>{p.openQuestions.join("；")}</div>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                      {formalKrs.map((kr, index) => {
+                        const meta = krLifecycleMeta(kr.lifecycle);
+                        const latest = latestKrDelivery(krDeliveries, kr.krId);
+                        const pendingDeliveries = submittedDeliveries(krDeliveries, kr.krId);
+                        const retireKey = `kr-retire:${kr.krId}`;
+                        const reopenKey = `kr-reopen:${kr.krId}`;
+                        return (
+                          <div
+                            key={kr.krId}
+                            className="sf-kr-row"
+                            style={{
+                              padding: "8px 0",
+                              borderTop: krRowBorderTop(index),
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 6,
+                            }}
+                          >
+                            <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                              <div style={{ minWidth: 0, flex: "1 1 180px" }}>
+                                <div style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
+                                  {kr.title}
+                                </div>
+                                <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)", marginTop: 2 }}>
+                                  {kr.streamName ? `${kr.streamName} · ` : ""}
+                                  {kr.ownerBotName ?? "未指派"}
+                                  {kr.dueAt ? ` · 截止 ${formatKrTime(kr.dueAt)}` : ""}
+                                </div>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 5 }}>
+                                  <span title={meta.hint}><Badge tone={meta.tone}>{meta.label}</Badge></span>
+                                  <Badge tone="neutral">{`有效证据 ${kr.validDeliveryCount}`}</Badge>
+                                  {latest ? (
+                                    <span title={`最新交付：${krKindLabel(latest.kind)} · ${formatKrTime(latest.createdAt)}`}>
+                                      <Badge tone={krDeliveryLifecycleTone(latest.lifecycle)}>
+                                        {`最新交付 · ${KR_DELIVERY_LIFECYCLE_LABEL[latest.lifecycle] ?? latest.lifecycle}`}
+                                      </Badge>
+                                    </span>
+                                  ) : (
+                                    <Badge tone="neutral">暂无交付</Badge>
+                                  )}
+                                </div>
+                              </div>
+                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                {krCanReopen(kr.lifecycle) && (krConfirm === reopenKey ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="sf-btn sf-btn-primary sf-btn-sm"
+                                      disabled={krBusy !== null}
+                                      onClick={() => handleReopenKr(kr)}
+                                    >
+                                      <BusyLabel busy={krBusy === reopenKey} pending="开启中…">确认重新开启</BusyLabel>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="sf-btn sf-btn-sm"
+                                      disabled={krBusy === reopenKey}
+                                      onClick={() => setKrConfirm(null)}
+                                    >
+                                      取消
+                                    </button>
+                                  </>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="sf-btn sf-btn-sm"
+                                    disabled={krBusy !== null}
+                                    onClick={() => setKrConfirm(reopenKey)}
+                                  >
+                                    重新开启
+                                  </button>
+                                ))}
+                                {krCanRetire(kr.lifecycle) && (krConfirm === retireKey ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="sf-btn sf-btn-danger sf-btn-sm"
+                                      disabled={krBusy !== null}
+                                      onClick={() => handleRetireKr(kr)}
+                                    >
+                                      <BusyLabel busy={krBusy === retireKey} pending="删除中…">确认删除</BusyLabel>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="sf-btn sf-btn-sm"
+                                      disabled={krBusy === retireKey}
+                                      onClick={() => setKrConfirm(null)}
+                                    >
+                                      取消
+                                    </button>
+                                  </>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="sf-btn sf-btn-sm"
+                                    disabled={krBusy !== null}
+                                    onClick={() => setKrConfirm(retireKey)}
+                                  >
+                                    删除
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            {pendingDeliveries.length > 0 && (
+                              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                                {pendingDeliveries.map((d) => {
+                                  const blockReason = krDeliveryAcceptBlock(d, kr.lifecycle);
+                                  const acceptKey = `delivery-accept:${d.deliveryId}`;
+                                  const rejectKey = `delivery-reject:${d.deliveryId}`;
+                                  const target = krDeliveryTarget(d);
+                                  const invalidReason = d.validationStatus !== "valid" ? krValidationReason(d.validation) : "";
+                                  return (
+                                    <div
+                                      key={d.deliveryId}
+                                      className="sf-well"
+                                      style={{
+                                        padding: "6px 8px",
+                                        display: "flex",
+                                        alignItems: "center",
+                                        justifyContent: "space-between",
+                                        gap: 8,
+                                        flexWrap: "wrap",
+                                      }}
+                                    >
+                                      <div style={{ minWidth: 0, flex: "1 1 220px", fontSize: 12.5, color: "var(--sf-ink-2)", lineHeight: 1.55 }}>
+                                        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                                          <Badge tone={d.validationStatus === "valid" ? "warn" : "danger"}>待验收交付</Badge>
+                                          <span>{`${krKindLabel(d.kind)} · ${formatKrTime(d.createdAt)}`}</span>
+                                        </div>
+                                        <div title={target} style={{ overflowWrap: "anywhere", marginTop: 2 }}>{target}</div>
+                                        {d.validationStatus !== "valid" && (
+                                          <div style={{ color: "var(--sf-warn)" }}>
+                                            {`校验未通过，不可验收${invalidReason ? `：${invalidReason}` : ""}`}
+                                          </div>
+                                        )}
+                                        {d.validationStatus === "valid" && blockReason && (
+                                          <div style={{ color: "var(--sf-ink-3)" }}>{blockReason}</div>
+                                        )}
+                                      </div>
+                                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                        <button
+                                          type="button"
+                                          className="sf-btn sf-btn-primary sf-btn-sm"
+                                          disabled={krBusy !== null || blockReason !== null}
+                                          title={blockReason ?? "验收通过该交付证据"}
+                                          onClick={() => handleAcceptDelivery(kr, d)}
+                                        >
+                                          <BusyLabel busy={krBusy === acceptKey} pending="验收中…">验收通过</BusyLabel>
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className="sf-btn sf-btn-sm"
+                                          disabled={krBusy !== null}
+                                          onClick={() => handleRejectDelivery(kr, d)}
+                                        >
+                                          <BusyLabel busy={krBusy === rejectKey} pending="退回中…">退回</BusyLabel>
+                                        </button>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+
+                      {legacyKrs.length > 0 && (
+                        <div style={{ marginTop: 8, paddingTop: 8 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 2 }}>
+                            <Badge tone="warn">历史待审</Badge>
+                            <span style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
+                              {`${legacyKrs.length} 项旧版 KR 待补审`}
+                            </span>
+                          </div>
+                          {legacyKrs.map((kr, index) => {
+                            const adoptKey = `legacy-adopt:${kr.krId}`;
+                            const retireKey = `kr-retire:${kr.krId}`;
+                            return (
+                              <div
+                                key={kr.krId}
+                                className="sf-kr-row"
+                                style={{
+                                  padding: "7px 0",
+                                  borderTop: krRowBorderTop(index),
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 10,
+                                  flexWrap: "wrap",
+                                }}
+                              >
+                                <div style={{ minWidth: 0, flex: "1 1 180px" }}>
+                                  <div style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
+                                    {kr.title}
+                                  </div>
+                                  <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
+                                    {kr.streamName ? `${kr.streamName} · ` : ""}
+                                    {kr.ownerBotName ?? "未指派"}
+                                  </div>
+                                </div>
+                                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                                  <button
+                                    type="button"
+                                    className="sf-btn sf-btn-primary sf-btn-sm"
+                                    disabled={krBusy !== null}
+                                    onClick={() => handleAdoptLegacy(kr)}
+                                  >
+                                    <BusyLabel busy={krBusy === adoptKey} pending="确认中…">确认生效</BusyLabel>
+                                  </button>
+                                  {krConfirm === retireKey ? (
+                                    <>
+                                      <button
+                                        type="button"
+                                        className="sf-btn sf-btn-danger sf-btn-sm"
+                                        disabled={krBusy !== null}
+                                        onClick={() => handleRetireKr(kr)}
+                                      >
+                                        <BusyLabel busy={krBusy === retireKey} pending="删除中…">确认删除</BusyLabel>
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="sf-btn sf-btn-sm"
+                                        disabled={krBusy === retireKey}
+                                        onClick={() => setKrConfirm(null)}
+                                      >
+                                        取消
+                                      </button>
+                                    </>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      className="sf-btn sf-btn-sm"
+                                        disabled={krBusy !== null}
+                                        onClick={() => setKrConfirm(retireKey)}
+                                      >
+                                      删除
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+            </section>
+            </section>
+
+            {/* Attention Required (compact actionable rows, shown below the Workstream / KeyResult panel) */}
             {ownerAttentionTotal > 0 && (
               <section className="sf-glass" style={{ overflow: "hidden" }}>
                 <div className="sf-tech-head">
@@ -788,387 +1169,6 @@ export function ProjectsPage(props: {
               pollMs={props.isActive === false ? 0 : 4000}
             />
 
-            <section className="sf-glass sf-log">
-              <div className="sf-tabs" role="group" aria-label="项目跟进视图">
-                {tabs.map(([id,label,count,icon])=><button key={id} type="button" className="sf-tab"
-                  aria-pressed={view===id} data-current={view===id} onClick={()=>setView(id)}>
-                  <Glyph name={icon}/>{label}<small>{count}</small>
-                </button>)}
-                {view === "streams" && <div className="sf-stream-actions">
-                  <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("streams")}>
-                    <Glyph name={detail.streams.length ? "settings" : "plus"} size={14}/>
-                    {detail.streams.length ? "管理工作线" : "新建工作线"}
-                  </button>
-                </div>}
-              </div>
-              <section hidden={view !== "streams"} aria-label="工作线与会话">
-                <SessionLog key={project.key} detail={detail} bots={bots} memberships={memberships} manage={() => openDrawer("sessions")}
-                  openSession={props.openSession} />
-              </section>
-
-            {/* 3. Key Results (inline Owner governance: approve/reject proposals, adopt/retire legacy, accept/reject/retire/reopen formal KRs) */}
-            <section ref={krSectionRef} hidden={view!=="results"} aria-label="关键成果与交付验收" style={{ scrollMarginTop: 12 }}>
-              <div className="sf-tech-head" style={{ borderBottom: krExpanded ? "1px solid var(--sf-hairline)" : "none" }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
-                  <button
-                    type="button"
-                    className="sf-btn sf-btn-ghost sf-btn-sm"
-                    style={{ padding: "1px 5px" }}
-                    onClick={() => setKrExpanded((v) => !v)}
-                    aria-expanded={krExpanded}
-                    aria-label={krExpanded ? "收起关键成果" : "展开关键成果"}
-                  >
-                    {krExpanded ? "▾" : "▸"}
-                  </button>
-
-                  <strong style={{ fontSize: 13, fontWeight: 700 }}>关键成果</strong>
-                  <CoordTag title="正式 KR = 当前有效且未删除的正式 KR（不含已退役）；仅 Owner 验收交付后才计已达成">
-                    {`正式 ${krCounts.formal} · 已达成 ${krCounts.achieved}`}
-                  </CoordTag>
-                  <CoordTag title="KR 提案须经 Owner 认可后才成为正式 KR">
-                    {`待认可提案 ${pendingKrProposals}`}
-                  </CoordTag>
-                  {krCounts.legacy > 0 && (
-                    <CoordTag title="旧版 AI 创建的 KR 尚未经 Owner 补审：不计达成，也不计正式进度">
-                      {`历史待补审 ${krCounts.legacy}`}
-                    </CoordTag>
-                  )}
-                </div>
-                <button type="button" className="sf-btn sf-btn-sm" onClick={() => openDrawer("krs")}>
-                  <Glyph name="folder" size={14}/>
-                  成果区目录
-                </button>
-              </div>
-
-              {krExpanded && (
-                <div style={{ padding: "4px 13px 8px" }}>
-                  {formalKrs.length === 0 && legacyKrs.length === 0 && proposedKrs.length === 0 ? (
-                    <div style={{ padding: "10px 0", fontSize: 13, color: "var(--sf-ink-3)", lineHeight: 1.6 }}>
-                      还没有关键成果。{krCounts.retired > 0 && "已删除的关键成果不再显示，历史与交付证据保留后台。"}AI 起草 KR 提案后会出现在这里等待你认可；正式 KR 的交付证据也可以直接在这里验收。
-                    </div>
-                  ) : (
-                    <>
-                      {proposedKrs.length > 0 && (
-                        <div style={{ margin: "6px 0 2px" }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 4 }}>
-                            <Badge tone="accent">待你认可</Badge>
-                            <span style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
-                              {`${proposedKrs.length} 条 KR 提案等待你认可后才生效`}
-                            </span>
-                          </div>
-                          {proposedKrs.map((p) => {
-                            const approveKey = `proposal-approve:${p.proposalId}`;
-                            const rejectKey = `proposal-reject:${p.proposalId}`;
-                            return (
-                              <div
-                                key={p.proposalId}
-                                className="sf-well"
-                                style={{ padding: "8px 10px", margin: "5px 0", display: "flex", flexDirection: "column", gap: 6 }}
-                              >
-                                <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                                  <div style={{ minWidth: 0, flex: "1 1 180px" }}>
-                                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                                      <Badge tone="warn">{krProposalKindLabel(p.kind)}</Badge>
-                                      <strong style={{ fontSize: 13, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>{p.title}</strong>
-                                    </div>
-                                    <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)", marginTop: 2 }}>
-                                      {p.streamName ? `${p.streamName} · ` : ""}
-                                      {p.ownerBotName ?? "未指派负责人"}
-                                      {p.dueAt ? ` · 截止 ${formatKrTime(p.dueAt)}` : ""}
-                                    </div>
-                                  </div>
-                                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                                    <button
-                                      type="button"
-                                      className="sf-btn sf-btn-primary sf-btn-sm"
-                                      disabled={krBusy !== null}
-                                      onClick={() => handleApproveProposal(p)}
-                                    >
-                                      <BusyLabel busy={krBusy === approveKey} pending="认可中…">认可</BusyLabel>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="sf-btn sf-btn-sm"
-                                      disabled={krBusy !== null}
-                                      onClick={() => handleRejectProposal(p)}
-                                    >
-                                      <BusyLabel busy={krBusy === rejectKey} pending="拒绝中…">拒绝</BusyLabel>
-                                    </button>
-                                  </div>
-                                </div>
-                                <div style={{ fontSize: 12.5, color: "var(--sf-ink-2)", lineHeight: 1.65, display: "grid", gap: 2 }}>
-                                  <div><b>交付什么：</b>{p.deliverable}</div>
-                                  <div><b>最终看到什么：</b>{p.visibleOutcome}</div>
-                                  <div><b>验收标准：</b>{p.acceptance}</div>
-                                  <div><b>证据要求：</b>{krRequiredKindsLabel(p.requiredKinds)}</div>
-                                  {p.openQuestions.length > 0 && (
-                                    <div style={{ color: "var(--sf-warn)" }}><b>待确认：</b>{p.openQuestions.join("；")}</div>
-                                  )}
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-
-                      {formalKrs.map((kr) => {
-                        const meta = krLifecycleMeta(kr.lifecycle);
-                        const latest = latestKrDelivery(krDeliveries, kr.krId);
-                        const pendingDeliveries = submittedDeliveries(krDeliveries, kr.krId);
-                        const retireKey = `kr-retire:${kr.krId}`;
-                        const reopenKey = `kr-reopen:${kr.krId}`;
-                        return (
-                          <div
-                            key={kr.krId}
-                            style={{
-                              padding: "8px 0",
-                              borderTop: "1px solid var(--sf-hairline)",
-                              display: "flex",
-                              flexDirection: "column",
-                              gap: 6,
-                            }}
-                          >
-                            <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                              <div style={{ minWidth: 0, flex: "1 1 180px" }}>
-                                <div style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
-                                  {kr.title}
-                                </div>
-                                <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)", marginTop: 2 }}>
-                                  {kr.streamName ? `${kr.streamName} · ` : ""}
-                                  {kr.ownerBotName ?? "未指派"}
-                                  {kr.dueAt ? ` · 截止 ${formatKrTime(kr.dueAt)}` : ""}
-                                </div>
-                                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 5 }}>
-                                  <span title={meta.hint}><Badge tone={meta.tone}>{meta.label}</Badge></span>
-                                  <Badge tone="neutral">{`有效证据 ${kr.validDeliveryCount}`}</Badge>
-                                  {latest ? (
-                                    <span title={`最新交付：${krKindLabel(latest.kind)} · ${formatKrTime(latest.createdAt)}`}>
-                                      <Badge tone={krDeliveryLifecycleTone(latest.lifecycle)}>
-                                        {`最新交付 · ${KR_DELIVERY_LIFECYCLE_LABEL[latest.lifecycle] ?? latest.lifecycle}`}
-                                      </Badge>
-                                    </span>
-                                  ) : (
-                                    <Badge tone="neutral">暂无交付</Badge>
-                                  )}
-                                </div>
-                              </div>
-                              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                                {krCanReopen(kr.lifecycle) && (krConfirm === reopenKey ? (
-                                  <>
-                                    <button
-                                      type="button"
-                                      className="sf-btn sf-btn-primary sf-btn-sm"
-                                      disabled={krBusy !== null}
-                                      onClick={() => handleReopenKr(kr)}
-                                    >
-                                      <BusyLabel busy={krBusy === reopenKey} pending="开启中…">确认重新开启</BusyLabel>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="sf-btn sf-btn-sm"
-                                      disabled={krBusy === reopenKey}
-                                      onClick={() => setKrConfirm(null)}
-                                    >
-                                      取消
-                                    </button>
-                                  </>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    className="sf-btn sf-btn-sm"
-                                    disabled={krBusy !== null}
-                                    onClick={() => setKrConfirm(reopenKey)}
-                                  >
-                                    重新开启
-                                  </button>
-                                ))}
-                                {krCanRetire(kr.lifecycle) && (krConfirm === retireKey ? (
-                                  <>
-                                    <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
-                                      删除后将从列表和计数中移除，历史与交付证据保留后台。
-                                    </span>
-                                    <button
-                                      type="button"
-                                      className="sf-btn sf-btn-danger sf-btn-sm"
-                                      disabled={krBusy !== null}
-                                      onClick={() => handleRetireKr(kr)}
-                                    >
-                                      <BusyLabel busy={krBusy === retireKey} pending="删除中…">确认删除</BusyLabel>
-                                    </button>
-                                    <button
-                                      type="button"
-                                      className="sf-btn sf-btn-sm"
-                                      disabled={krBusy === retireKey}
-                                      onClick={() => setKrConfirm(null)}
-                                    >
-                                      取消
-                                    </button>
-                                  </>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    className="sf-btn sf-btn-sm"
-                                    disabled={krBusy !== null}
-                                    onClick={() => setKrConfirm(retireKey)}
-                                    title="删除后将从列表和计数中移除，历史与交付证据保留后台"
-                                  >
-                                    删除
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-
-                            {pendingDeliveries.length > 0 && (
-                              <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                                {pendingDeliveries.map((d) => {
-                                  const blockReason = krDeliveryAcceptBlock(d, kr.lifecycle);
-                                  const acceptKey = `delivery-accept:${d.deliveryId}`;
-                                  const rejectKey = `delivery-reject:${d.deliveryId}`;
-                                  const target = krDeliveryTarget(d);
-                                  const invalidReason = d.validationStatus !== "valid" ? krValidationReason(d.validation) : "";
-                                  return (
-                                    <div
-                                      key={d.deliveryId}
-                                      className="sf-well"
-                                      style={{
-                                        padding: "6px 8px",
-                                        display: "flex",
-                                        alignItems: "center",
-                                        justifyContent: "space-between",
-                                        gap: 8,
-                                        flexWrap: "wrap",
-                                      }}
-                                    >
-                                      <div style={{ minWidth: 0, flex: "1 1 220px", fontSize: 12.5, color: "var(--sf-ink-2)", lineHeight: 1.55 }}>
-                                        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                                          <Badge tone={d.validationStatus === "valid" ? "warn" : "danger"}>待验收交付</Badge>
-                                          <span>{`${krKindLabel(d.kind)} · ${formatKrTime(d.createdAt)}`}</span>
-                                        </div>
-                                        <div title={target} style={{ overflowWrap: "anywhere", marginTop: 2 }}>{target}</div>
-                                        {d.validationStatus !== "valid" && (
-                                          <div style={{ color: "var(--sf-warn)" }}>
-                                            {`校验未通过，不可验收${invalidReason ? `：${invalidReason}` : ""}`}
-                                          </div>
-                                        )}
-                                        {d.validationStatus === "valid" && blockReason && (
-                                          <div style={{ color: "var(--sf-ink-3)" }}>{blockReason}</div>
-                                        )}
-                                      </div>
-                                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                                        <button
-                                          type="button"
-                                          className="sf-btn sf-btn-primary sf-btn-sm"
-                                          disabled={krBusy !== null || blockReason !== null}
-                                          title={blockReason ?? "验收通过该交付证据"}
-                                          onClick={() => handleAcceptDelivery(kr, d)}
-                                        >
-                                          <BusyLabel busy={krBusy === acceptKey} pending="验收中…">验收通过</BusyLabel>
-                                        </button>
-                                        <button
-                                          type="button"
-                                          className="sf-btn sf-btn-sm"
-                                          disabled={krBusy !== null}
-                                          onClick={() => handleRejectDelivery(kr, d)}
-                                        >
-                                          <BusyLabel busy={krBusy === rejectKey} pending="退回中…">退回</BusyLabel>
-                                        </button>
-                                      </div>
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            )}
-                          </div>
-                        );
-                      })}
-
-                      {legacyKrs.length > 0 && (
-                        <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px dashed var(--sf-hairline)" }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 2 }}>
-                            <Badge tone="warn">历史待审</Badge>
-                            <span style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
-                              {`${legacyKrs.length} 项旧版 KR 尚未经你补审，不计达成；确认生效后成为正式 KR，删除仅退役并保留历史与证据。`}
-                            </span>
-                          </div>
-                          {legacyKrs.map((kr) => {
-                            const adoptKey = `legacy-adopt:${kr.krId}`;
-                            const retireKey = `kr-retire:${kr.krId}`;
-                            return (
-                              <div
-                                key={kr.krId}
-                                style={{
-                                  padding: "7px 0",
-                                  borderTop: "1px solid var(--sf-hairline)",
-                                  display: "flex",
-                                  alignItems: "center",
-                                  justifyContent: "space-between",
-                                  gap: 10,
-                                  flexWrap: "wrap",
-                                }}
-                              >
-                                <div style={{ minWidth: 0, flex: "1 1 180px" }}>
-                                  <div style={{ fontSize: 13, fontWeight: 500, color: "var(--sf-ink)", overflowWrap: "anywhere" }}>
-                                    {kr.title}
-                                  </div>
-                                  <div style={{ fontSize: 12.5, color: "var(--sf-ink-3)" }}>
-                                    {kr.streamName ? `${kr.streamName} · ` : ""}
-                                    {kr.ownerBotName ?? "未指派"}
-                                  </div>
-                                </div>
-                                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                                  <button
-                                    type="button"
-                                    className="sf-btn sf-btn-primary sf-btn-sm"
-                                    disabled={krBusy !== null}
-                                    onClick={() => handleAdoptLegacy(kr)}
-                                  >
-                                    <BusyLabel busy={krBusy === adoptKey} pending="确认中…">确认生效</BusyLabel>
-                                  </button>
-                                  {krConfirm === retireKey ? (
-                                    <>
-                                      <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
-                                        删除后将从列表和计数中移除，历史与交付证据保留后台。
-                                      </span>
-                                      <button
-                                        type="button"
-                                        className="sf-btn sf-btn-danger sf-btn-sm"
-                                        disabled={krBusy !== null}
-                                        onClick={() => handleRetireKr(kr)}
-                                      >
-                                        <BusyLabel busy={krBusy === retireKey} pending="删除中…">确认删除</BusyLabel>
-                                      </button>
-                                      <button
-                                        type="button"
-                                        className="sf-btn sf-btn-sm"
-                                        disabled={krBusy === retireKey}
-                                        onClick={() => setKrConfirm(null)}
-                                      >
-                                        取消
-                                      </button>
-                                    </>
-                                  ) : (
-                                    <button
-                                      type="button"
-                                      className="sf-btn sf-btn-sm"
-                                      disabled={krBusy !== null}
-                                      onClick={() => setKrConfirm(retireKey)}
-                                      title="删除后将从列表和计数中移除，历史与交付证据保留后台"
-                                    >
-                                      删除
-                                    </button>
-                                  )}
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
-              )}
-            </section>
-            </section>
           </div>
 
           {/* RIGHT: Live Steering Console (Full-Height Liquid Glass Command Deck) */}

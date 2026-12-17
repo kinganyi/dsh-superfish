@@ -375,7 +375,8 @@ async function main() {
         && !projectsPageSource.includes("正式 KR = Owner 已认可的定义（含已退役）")
         && projectsPageSource.includes("正式 KR = 当前有效且未删除的正式 KR（不含已退役）")
         && projectsPageSource.includes("formalKrCounts(projectKeyResults)")
-        && projectsPageSource.includes('["results","关键成果",krCounts.formal,"target"]')
+        && projectsPageSource.includes('["streams","工作线 / Workstream", detail?.streams.length ?? 0,"branch"]')
+        && projectsPageSource.includes('["results","关键成果 / KeyResult",krCounts.formal,"target"]')
         && projectsPageSource.includes("正式 ${krCounts.formal} · 已达成 ${krCounts.achieved}"),
       "ProjectsPage must render/count only visible formal KRs (retired hidden; tab/header counts consistent)",
     );
@@ -389,11 +390,65 @@ async function main() {
       "only-retired projects must show the KR empty state; proposals and legacy rows must still render",
     );
     assert.ok(
-      projectsPageSource.includes("删除后将从列表和计数中移除，历史与交付证据保留后台")
+      !projectsPageSource.includes("删除后将从列表和计数中移除")
+        && !projectsPageSource.includes("历史与交付证据保留后台")
+        && !projectsPageSource.includes("确认生效后成为正式 KR")
+        && !projectsPageSource.includes("已从列表和计数中移除")
+        && projectsPageSource.includes("确认删除")
+        && projectsPageSource.includes("取消")
+        && projectsPageSource.includes("删除中…")
+        && projectsPageSource.includes("已删除关键成果「${data.title}」")
         && /const handleRetireKr = \(kr: ProjectKeyResultDto\): void => \{\s*void runKrAction\([\s\S]{0,300}retireKr\(krProjectKey, kr\.krId, \{ note: KR_RETIRE_NOTE \}\)/.test(projectsPageSource)
         && /async function runKrAction[\s\S]{0,1800}await refreshAll\(\);/.test(projectsPageSource),
-      "delete confirm must state list/count removal + history/evidence retention; success refreshes detail",
+      "delete confirm is the compact 确认删除/取消 pair with no explanatory retention copy; success notice is minimal and refreshes detail",
     );
+
+    // Owner feedback 2026-12-17 (layout): renamed headers, left-column order, first-row separator, bilingual tab fit.
+    {
+      const leftStart = projectsPageSource.indexOf('className="sf-proj-left"');
+      const goalIdx = projectsPageSource.indexOf('<section className="sf-glass sf-goal">', leftStart);
+      const logIdx = projectsPageSource.indexOf('<section className="sf-glass sf-log">', leftStart);
+      const tabsIdx = projectsPageSource.indexOf('<div className="sf-tabs" role="group" aria-label="项目跟进视图">', logIdx);
+      const krIdx = projectsPageSource.indexOf('ref={krSectionRef}', logIdx);
+      const attentionIdx = projectsPageSource.indexOf("{ownerAttentionTotal > 0 && (", leftStart);
+      const patrolIdx = projectsPageSource.indexOf("<PatrolFollowupsPanel", leftStart);
+      const rightIdx = projectsPageSource.indexOf("{/* RIGHT: Live Steering Console", leftStart);
+      assert.ok(
+        leftStart > 0 && goalIdx > leftStart && goalIdx < logIdx && logIdx < tabsIdx && tabsIdx < krIdx
+          && krIdx < attentionIdx && attentionIdx < patrolIdx && patrolIdx < rightIdx,
+        "left column order must be goal → sf-log (tabs + streams/results + KR) → attention section → PatrolFollowupsPanel",
+      );
+      assert.ok(
+        projectsPageSource.includes("项目目标 / Objective")
+          && projectsPageSource.includes('<strong style={{ fontSize: 13, fontWeight: 700 }}>关键成果 / KeyResult</strong>')
+          && projectsPageSource.includes('["streams","工作线 / Workstream", detail?.streams.length ?? 0,"branch"]')
+          && projectsPageSource.includes('["results","关键成果 / KeyResult",krCounts.formal,"target"]')
+          && !projectsPageSource.includes("分支工作线")
+          && !projectsPageSource.includes("整体进度"),
+        "owner-facing labels must be 项目目标 / Objective, 工作线 / Workstream and 关键成果 / KeyResult (no old labels)",
+      );
+      assert.ok(
+        projectsPageSource.includes("function krRowBorderTop(index: number): string {")
+          && projectsPageSource.includes('return index === 0 ? "none" : "1px solid var(--sf-hairline)";')
+          && /formalKrs\.map\(\(kr, index\) =>[\s\S]{0,1400}borderTop: krRowBorderTop\(index\)/.test(projectsPageSource)
+          && /legacyKrs\.map\(\(kr, index\) =>[\s\S]{0,1400}borderTop: krRowBorderTop\(index\)/.test(projectsPageSource)
+          && !projectsPageSource.includes('borderTop: "1px solid var(--sf-hairline)"')
+          && !projectsPageSource.includes('borderTop: "1px dashed var(--sf-hairline)"'),
+        "first row of each KR group draws no top border; later rows keep the hairline; legacy group has no dashed top border",
+      );
+      const projectStylesSource = readFileSync(join(PLUGIN_DIR, "src/client/pages/projects/styles.ts"), "utf8");
+      assert.ok(
+        projectStylesSource.includes(".sf-log > .sf-tabs > .sf-tab { flex:0 0 auto; white-space:nowrap; }")
+          && projectStylesSource.includes(".sf-log > .sf-tabs { padding:6px 16px 0; gap:8px 12px; }"),
+        "bilingual project tabs must stay single-line and non-shrinking so both tabs and the right-side action stay on one row",
+      );
+      assert.ok(
+        !projectsPageSource.includes("已删除的关键成果不再显示")
+          && projectsPageSource.includes("还没有关键成果。AI 起草 KR 提案后会出现在这里等待你认可；正式 KR 的交付证据也可以直接在这里验收。")
+          && projectsPageSource.includes("`${legacyKrs.length} 项旧版 KR 待补审`"),
+        "empty state and legacy heading must keep only functional guidance (no deleted/history/retention explanations)",
+      );
+    }
 
     // 成果区目录 view helpers: dedupe session cwd (case/slash-insensitive) and extra roots.
     const workspaces = defaultSessionWorkspaces([
