@@ -6,7 +6,7 @@
  * under both system Node and DSH Electron Node (`v24.22.3`).
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -129,15 +129,75 @@ async function main() {
   );
   const projectsPageSource = readFileSync(join(PLUGIN_DIR, "src/client/pages/ProjectsPage.tsx"), "utf8");
   const manageDrawerSource = readFileSync(join(PLUGIN_DIR, "src/client/pages/projects/ProjectManageDrawer.tsx"), "utf8");
+  const artifactRootsPanelSource = readFileSync(join(PLUGIN_DIR, "src/client/pages/projects/ArtifactRootsPanel.tsx"), "utf8");
+  const sessionLogSource = readFileSync(join(PLUGIN_DIR, "src/client/pages/projects/SessionLog.tsx"), "utf8");
+  const streamStylesSource = readFileSync(join(PLUGIN_DIR, "src/client/pages/projects/streamStyles.ts"), "utf8");
+  const iconsSource = readFileSync(join(PLUGIN_DIR, "src/client/components/Icons.tsx"), "utf8");
   assert.ok(
     projectsPageSource.includes("<PatrolFollowupsPanel")
       && /onChanged=\{async \(\) => \{\s*await refreshAll\(\);\s*\}\}/.test(projectsPageSource)
       && projectsPageSource.includes("<KrGovernancePanel") === false
-      && manageDrawerSource.includes("<KrGovernancePanel")
-      && manageDrawerSource.includes("onChanged={props.onRefresh}")
-      && !manageDrawerSource.includes("/key-results") && !manageDrawerSource.includes("progressPct"),
-    "Projects page must wire PatrolFollowupsPanel and the KR tab must delegate only to KrGovernancePanel (no legacy KR field writes)",
+      && !manageDrawerSource.includes("KrGovernancePanel")
+      && manageDrawerSource.includes("<ArtifactRootsPanel")
+      && manageDrawerSource.includes('{ id: "krs", label: "成果区目录" }')
+      && !manageDrawerSource.includes("/key-results") && !manageDrawerSource.includes("progressPct")
+      && artifactRootsPanelSource.includes("addArtifactRoot(") && artifactRootsPanelSource.includes("removeProjectRoot(")
+      && !artifactRootsPanelSource.includes("KrGovernancePanel") && !artifactRootsPanelSource.includes("/key-results"),
+    "Projects page must wire PatrolFollowupsPanel; the krs drawer tab must be 成果区目录 (ArtifactRootsPanel) only, with no KrGovernancePanel / KR writes",
   );
+  // Owner feedback: KR approve/reject/adopt/retire/reopen/accept/reject are inline on ProjectsPage.
+  assert.ok(
+    projectsPageSource.includes("approveKrProposal(") && projectsPageSource.includes("rejectKrProposal(")
+      && projectsPageSource.includes("adoptLegacyKr(") && projectsPageSource.includes("retireKr(")
+      && projectsPageSource.includes("reopenKr(") && projectsPageSource.includes("acceptKrDelivery(")
+      && projectsPageSource.includes("rejectKrDelivery(")
+      && projectsPageSource.includes("detail?.krProposals") && projectsPageSource.includes("pendingProposalList(")
+      && projectsPageSource.includes("submittedDeliveries(") && projectsPageSource.includes("krDeliveryAcceptBlock(")
+      && projectsPageSource.includes("legacyKrs.map") && projectsPageSource.includes("formalKrs.map")
+      && [">认可<", ">拒绝<", ">确认生效<", ">确认删除<", ">验收通过<", ">退回<"].every((t) => projectsPageSource.includes(t))
+      && /重新开启\s*<\/button>/.test(projectsPageSource)
+      && projectsPageSource.includes("成果区目录") && projectsPageSource.includes('<Glyph name="folder" size={14}/>'),
+    "ProjectsPage must directly render proposal / legacy / formal KR actions and inline delivery acceptance (no krs management drawer)",
+  );
+  assert.ok(
+    !/attention\.pendingKrProposals > 0[\s\S]{0,1500}openDrawer\("krs"\)/.test(projectsPageSource)
+      && !/attention\.pendingLegacyKrs > 0[\s\S]{0,1500}openDrawer\("krs"\)/.test(projectsPageSource)
+      && /attention\.pendingKrProposals > 0[\s\S]{0,1500}revealKrSection/.test(projectsPageSource)
+      && /attention\.pendingLegacyKrs > 0[\s\S]{0,1500}revealKrSection/.test(projectsPageSource)
+      && projectsPageSource.includes("查看关键成果") && projectsPageSource.includes("查看并处理")
+      && projectsPageSource.includes("scrollIntoView"),
+    "「需要你处理」 KR strips must reveal and scroll to the inline KR section, never open the krs drawer",
+  );
+  {
+    const walkClient = (dir) => readdirSync(dir, { withFileTypes: true }).flatMap((entry) =>
+      entry.isDirectory() ? walkClient(join(dir, entry.name)) : [join(dir, entry.name)]);
+    const clientFiles = walkClient(join(PLUGIN_DIR, "src/client")).filter((f) => /\.(ts|tsx)$/.test(f));
+    const leftovers = clientFiles.filter((f) => readFileSync(f, "utf8").includes("管理关键成果"));
+    assert.equal(leftovers.length, 0, `管理关键成果 must have 0 leftovers in src/client: ${leftovers.join(", ")}`);
+  }
+  // Owner feedback: PM-derived group gets no special highlight / badge / hook; name and grouping stay.
+  assert.ok(
+    sessionLogSource.includes("项目级（PM）") && sessionLogSource.includes('variant="pm"')
+      && !sessionLogSource.includes("data-pm") && !sessionLogSource.includes('tone="accent">项目级')
+      && !sessionLogSource.includes(">项目级</Badge>")
+      && !streamStylesSource.includes("data-pm")
+      && streamStylesSource.includes(".sf-stream[data-open=true] .sf-stream-head"),
+    "PM-derived group must keep its name/enumeration but have no data-pm hook, special highlight, or extra 项目级 badge",
+  );
+  // Owner feedback: header 会话归属 is plain text with a link icon and unified button class.
+  {
+    const headerStart = projectsPageSource.indexOf("actions={<>");
+    const headerEnd = projectsPageSource.indexOf("</>} />", headerStart);
+    const headerBlock = projectsPageSource.slice(headerStart, headerEnd);
+    assert.ok(
+      headerStart > 0 && headerEnd > headerStart
+        && headerBlock.includes('className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("sessions")}')
+        && headerBlock.includes('<Glyph name="link" size={14}/>会话归属')
+        && !headerBlock.includes("待领") && !headerBlock.includes("sf-btn-ghost")
+        && iconsSource.includes('"link":') && iconsSource.includes('"folder":'),
+      "header 会话归属 must be plain「会话归属」with a link icon and the shared sf-btn sf-btn-sm class (no 待领 count / ghost style)",
+    );
+  }
   assert.ok(
     clientCssSource.includes("项待你处理"),
     "project subtitle must count only owner-actionable items as pending owner work",
@@ -151,6 +211,18 @@ async function main() {
     );
     const { krCanEditDefinition, krCanReopen } = await import(
       pathToFileURL(join(clientPages, "projects", "krView.ts")).href
+    );
+    const {
+      LEGACY_ADOPT_NOTE,
+      buildLegacyAdoptPayload,
+      krCanRetire,
+      krDeliveryAcceptBlock,
+      krDeliveryTarget,
+      pendingProposalList,
+      submittedDeliveries,
+    } = await import(pathToFileURL(join(clientPages, "projects", "krQuickActions.ts")).href);
+    const { artifactRootRows, defaultSessionWorkspaces } = await import(
+      pathToFileURL(join(clientPages, "projects", "artifactRootsView.ts")).href
     );
     const { patrolGoalRefDisplay, patrolFollowupStatusMeta, patrolStatusMeta } = await import(
       pathToFileURL(join(clientPages, "projects", "patrolView.ts")).href
@@ -193,9 +265,76 @@ async function main() {
       projectsPageSource.includes("summarizeOwnerAttention(")
         && projectsPageSource.includes("attention.pendingKrProposals")
         && projectsPageSource.includes("attention.pendingLegacyKrs")
-        && /attention\.pendingKrProposals > 0[\s\S]{0,1500}openDrawer\("krs"\)/.test(projectsPageSource),
-      "ProjectsPage must derive its header/attention panel from summarizeOwnerAttention and link KR items to the KR drawer",
+        && /attention\.pendingKrProposals > 0[\s\S]{0,1500}revealKrSection/.test(projectsPageSource),
+      "ProjectsPage must derive its header/attention panel from summarizeOwnerAttention and link KR items to the inline KR section",
     );
+
+    // Inline KR helpers: legacy adoption sends a complete definition so the Owner's one click passes validation.
+    const legacyPayload = buildLegacyAdoptPayload({
+      krId: "kr-legacy-1", title: "旧成果", deliverable: "", visibleOutcome: "", acceptance: "",
+      deliverableSpec: { requiredKinds: [], minValidDeliveries: 1 }, streamId: null, ownerBotId: null, dueAt: null,
+    });
+    assert.equal(legacyPayload.title, "旧成果");
+    assert.equal(legacyPayload.deliverable, "旧成果");
+    assert.equal(legacyPayload.visibleOutcome, "旧成果");
+    assert.equal(legacyPayload.acceptance, "完成「旧成果」");
+    assert.deepEqual(legacyPayload.requiredKinds, ["link", "path"]);
+    assert.equal(legacyPayload.streamId, null);
+    assert.equal(legacyPayload.ownerBotId, null);
+    assert.equal(legacyPayload.dueAt, null);
+    assert.equal(legacyPayload.note, LEGACY_ADOPT_NOTE);
+    const legacyPayloadWithKinds = buildLegacyAdoptPayload({
+      krId: "kr-legacy-2", title: " 已有成果 ", deliverable: " 报告 ", visibleOutcome: " 页面 ", acceptance: " 验收 ",
+      deliverableSpec: { requiredKinds: ["path"], minValidDeliveries: 1 }, streamId: "s1", ownerBotId: "bot1",
+      dueAt: "2026-12-31T00:00:00.000Z",
+    });
+    assert.equal(legacyPayloadWithKinds.title, "已有成果");
+    assert.equal(legacyPayloadWithKinds.deliverable, "报告");
+    assert.equal(legacyPayloadWithKinds.visibleOutcome, "页面");
+    assert.equal(legacyPayloadWithKinds.acceptance, "验收");
+    assert.deepEqual(legacyPayloadWithKinds.requiredKinds, ["path"]);
+    assert.equal(legacyPayloadWithKinds.streamId, "s1");
+    assert.equal(legacyPayloadWithKinds.ownerBotId, "bot1");
+    assert.equal(legacyPayloadWithKinds.dueAt, "2026-12-31T00:00:00.000Z");
+
+    const pendingList = pendingProposalList([
+      { status: "proposed", proposalId: "p1" }, { status: "approved", proposalId: "p2" }, { status: "proposed", proposalId: "p3" },
+    ]);
+    assert.deepEqual(pendingList.map((p) => p.proposalId), ["p1", "p3"]);
+    assert.deepEqual(pendingProposalList(undefined), []);
+
+    const allDeliveries = [
+      { deliveryId: "d-old", krId: "kr1", lifecycle: "submitted", validationStatus: "valid", kind: "link", targetText: "https://old", targetUrl: "https://old", relPath: null, absPath: null, createdAt: "2026-12-16T00:00:00Z" },
+      { deliveryId: "d-new", krId: "kr1", lifecycle: "submitted", validationStatus: "invalid", kind: "path", targetText: "out/a.pdf", targetUrl: null, relPath: "out/a.pdf", absPath: "C:/work/out/a.pdf", createdAt: "2026-12-17T00:00:00Z" },
+      { deliveryId: "d-done", krId: "kr1", lifecycle: "accepted", validationStatus: "valid", kind: "link", targetText: "https://done", targetUrl: "https://done", relPath: null, absPath: null, createdAt: "2026-12-17T01:00:00Z" },
+      { deliveryId: "d-other", krId: "kr2", lifecycle: "submitted", validationStatus: "valid", kind: "link", targetText: "https://other", targetUrl: "https://other", relPath: null, absPath: null, createdAt: "2026-12-17T02:00:00Z" },
+    ];
+    const inlineDeliveries = submittedDeliveries(allDeliveries, "kr1");
+    assert.deepEqual(inlineDeliveries.map((d) => d.deliveryId), ["d-new", "d-old"], "only submitted deliveries of this KR, newest first");
+    assert.equal(krDeliveryTarget(inlineDeliveries[0]), "out/a.pdf");
+    assert.equal(krDeliveryTarget(inlineDeliveries[1]), "https://old");
+    assert.ok(krDeliveryAcceptBlock(inlineDeliveries[0], "pending_acceptance")?.includes("校验未通过"), "invalid evidence must be non-acceptable");
+    assert.equal(krDeliveryAcceptBlock(inlineDeliveries[1], "pending_acceptance"), null, "valid submitted delivery in pending_acceptance is acceptable");
+    assert.notEqual(krDeliveryAcceptBlock({ lifecycle: "submitted", validationStatus: "valid" }, "active"), null);
+    assert.notEqual(krDeliveryAcceptBlock({ lifecycle: "accepted", validationStatus: "valid" }, "pending_acceptance"), null);
+    assert.equal(krCanRetire("retired"), false, "retired KR must hide delete");
+    assert.equal(krCanRetire("active"), true);
+    assert.equal(krCanRetire("achieved"), true);
+    assert.equal(krCanRetire("legacy_unreviewed"), true);
+
+    // 成果区目录 view helpers: dedupe session cwd (case/slash-insensitive) and extra roots.
+    const workspaces = defaultSessionWorkspaces([
+      { cwd: "C:\\Work\\A" }, { cwd: "" }, { cwd: "c:/work/a/" }, { cwd: null }, { cwd: "C:\\Work\\B" },
+    ]);
+    assert.deepEqual(workspaces, ["C:\\Work\\A", "C:\\Work\\B"]);
+    const rootRows = artifactRootRows([
+      { rootId: "r1", path: "c:/work/a", label: "A" },
+      { rootId: "r2", path: "D:\\Artifacts", label: "Extra" },
+      { rootId: "r3", path: "d:/artifacts/", label: "Dup" },
+    ], [{ cwd: "C:\\Work\\A" }, { cwd: "C:\\Work\\B" }]);
+    assert.deepEqual(rootRows.map((r) => r.root.rootId), ["r1", "r2"], "extra artifact roots must dedupe by path");
+    assert.equal(rootRows[0].sameAsSessionWorkspace, true, "an artifact root matching a session workspace must be flagged");
+    assert.equal(rootRows[1].sameAsSessionWorkspace, false);
 
     // P1-2: active project overview polling refreshes lightweight detail even with the drawer closed
     // (header "待你处理" / proposed KR count); the KR drawer and its immediate-open refresh stay live.
@@ -220,10 +359,10 @@ async function main() {
       "ProjectsPage must refresh detail on KR drawer open/tab switch and poll lightweight detail for the active overview + KR drawer through the serialized 4s tick",
     );
     assert.ok(
-      krPanelSource.includes("onRefresh?:") && krPanelSource.includes("handleRefresh")
-        && krPanelSource.includes("await refreshSource()") && krPanelSource.includes(">刷新</BusyLabel>")
-        && manageDrawerSource.includes("onRefresh={props.onRefresh}"),
-      "KR panel must expose an explicit manual refresh wired to refreshAll",
+      artifactRootsPanelSource.includes("await props.onRefresh()")
+        && manageDrawerSource.includes("onRefresh={props.onRefresh}")
+        && artifactRootsPanelSource.includes("props.onError(") && artifactRootsPanelSource.includes("props.onNotice("),
+      "成果区目录 panel must refresh project detail after bind/unbind, wired to refreshAll, and surface backend code/message",
     );
 
     // P2-4: reopen is offered only for backend-reopenable lifecycles and wired to reopenKr.

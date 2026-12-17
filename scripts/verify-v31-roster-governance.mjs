@@ -1098,6 +1098,8 @@ await test("T10. PM-bound session claim forbids streamId; ordinary/unbound sessi
   assert.ok(sessionLog.includes('项目级（PM）'));
   assert.ok(sessionLog.includes('variant="pm"'));
   assert.ok(sessionLog.includes('readonly memberships?: readonly ProjectMembershipDto[]'));
+  assert.equal(sessionLog.includes("data-pm"), false, "PM-derived group must not carry a special highlight hook");
+  assert.equal(sessionLog.includes(">项目级</Badge>") || sessionLog.includes('tone="accent">项目级'), false, "PM group must not render an extra 项目级 badge");
   const projectsPage = readSource("client/pages/ProjectsPage.tsx");
   assert.ok(projectsPage.includes('<SessionLog') && projectsPage.includes('memberships={memberships}'));
   const drawer = readSource("client/pages/projects/ProjectManageDrawer.tsx");
@@ -1152,6 +1154,9 @@ await test("T11. UI static: roster fixed Grid columns (Bot→会话→角色), r
   const iSettings = actions.indexOf("项目设置");
   assert.ok(iGoal > 0 && iGoal < iSessions && iSessions < iRoster && iRoster < iSettings, "header button order must be 目标文档 → 会话归属 → 花名册 → 项目设置");
   assert.ok(actions.includes("openDrawer(\"sessions\")"));
+  assert.ok(actions.includes('<Glyph name="link" size={14}/>会话归属'), "会话归属 button must use the link glyph and plain「会话归属」text");
+  assert.ok(actions.includes('className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("sessions")}'), "会话归属 button class must match 花名册 / 项目设置 (sf-btn sf-btn-sm, no ghost)");
+  assert.equal(actions.includes("待领"), false, "会话归属 must not append an unassigned 待领 counter");
   assert.equal(page.includes('view === "streams" && <div className="sf-stream-actions">') && page.slice(page.indexOf('sf-stream-actions'), page.indexOf("</div>", page.indexOf('sf-stream-actions'))).includes("会话归属"), false, "会话归属 must not live in the streams tab row anymore");
   assert.ok(page.includes("projectOptions.length === 0 &&") && page.includes("新建项目"), "header 新建项目 only when there are no projects");
   assert.ok(page.includes("ProjectSwitcher") && page.includes("onCreate={() => openDrawer(\"create\")}"));

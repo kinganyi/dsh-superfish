@@ -42,7 +42,9 @@ const paths = {
   "security": "M12 2 3 6q0 12 9 16 9-4 9-16Z M8 12l3 3 5-6",
   "about": "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 8v.2 M11 11h1v5h1",
   "close": "M6 6l12 12M18 6 6 18",
-  "refresh": "M4 10a8 8 0 0 1 15-2l2 3m0-6v6h-6 M20 14A8 8 0 0 1 5 16l-2-3m0 6v-6h6"
+  "refresh": "M4 10a8 8 0 0 1 15-2l2 3m0-6v6h-6 M20 14A8 8 0 0 1 5 16l-2-3m0 6v-6h6",
+  "link": "M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1.2 1.2M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.2-1.2",
+  "folder": "M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"
 } as const;
 
 export function Glyph({ name, size = 16 }: { name: keyof typeof paths; size?: number }): ReactNode {
