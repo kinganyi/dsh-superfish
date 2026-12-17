@@ -1,0 +1,210 @@
+# 技术架构
+
+> 适用版本：`dsh-superfish@2.9.1`（代码状态 v3.1-feedback，2026-12-17）。
+> 本文给出整体架构、数据层、每个能力对应的模块与机制、权限模型与验证体系。
+
+## 1. 形态与约束
+
+| 项 | 取值 |
+|---|---|
+| 宿主 | DeepSeek Harness（DSH）`>=0.3.0-rc.2 <0.4.0` |
+| 运行时 | DSH 宿主 Node 进程；Node `>=24.22.3`（内置 `node:sqlite` + FTS5） |
+| 打包入口 | `lib/index.js`（宿主 ESM）· `lib/client.js`（浏览器 CJS）· `lib/corpus-worker.js`（语料写线程 ESM） |
+| 运行时依赖 | 无第三方 npm 依赖；`@deepseek-ai/*` 由宿主提供 |
+| 进程模型 | 单进程插件（Cordis bundle，`cordis.patch.yml` 插入插件行 + 客户端注入 6 个官方 UI 插件） |
+| 数据 | 本地 SQLite 三库，默认在 DSH 数据目录旁的 `.dsh-data/superfish/` |
+
+SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
+
+## 2. 五层单进程结构
+
+依赖方向严格单向：`client → host → app → domain → storage`。
+
+| 层 | 目录 | 职责 |
+|---|---|---|
+| **客户端** | `src/client/**` | React 渲染进程：L1 对话现场轻触点、L2 五页控制台、Soundings 主页、双脑图谱、两跳溯源抽屉 |
+| **宿主能力缝** | `src/host/**` | Cordis 插件入口 `apply()`、25 个 `superfish_*` 原生工具、`/superfish/api/*` 路由、上下文注入（开场注入包）、会话事件订阅、写面守卫、Action Cards、技能暴露 |
+| **应用编排** | `src/app/**` | 推进小组调度器、会话运行时、分析运行器与自动循环、AI 任务队列、效果 Outbox、语料采集/回填/分层调度器、5 个宿主适配器、Companion 服务 |
+| **领域内核** | `src/domain/**` | `SuperfishEngine` 聚合根（纯逻辑、零宿主依赖、零数据库构造）：BOT × 职能、项目治理、KR、巡检、记忆、语料、演化决策、两跳溯源、认知图谱 |
+| **存储** | `src/storage/**` | 唯一 `node:sqlite` 入口、三库迁移、目录锁、版本化文件原语、存储迁移、单写语料 Worker |
+
+### 2.1 五条硬边界（`scripts/boundary-check.mjs` 静态守卫）
+
+1. **领域层零宿主依赖**：`src/domain/**` 不 import `@deepseek-ai/*`，不碰 `node:http`，不构造 `DatabaseSync`（只依赖 `storage-port.ts` 抽象端口）。任何领域状态机都可以在纯 Node 里毫秒级测试。
+2. **编译期 `Pick` + 运行期 Proxy 的双重特权隔离**：`SuperfishEngine` 分别导出 `EngineForTools` / `EngineForPanel` / `EngineForRuntime` / `EngineForWorker` 窄化视图；AI 工具拿到的实例还要经过 `createToolsEngineProxy`——ES Proxy 只放行白名单方法，**物理屏蔽所有人类门与方法**（批准/发布/回滚/采纳/冻结等）；越权调用立刻抛 `ENGINE_SCOPE_VIOLATION`。
+3. **唯一 SQLite 入口**：全仓只有 `src/storage/sqlite-engine.ts` 允许 `import node:sqlite`。打开数据目录前必须持有 `.superfish.lock`（含 `.reap-claim.lock` 防 TOCTOU 竞态）。状态变更走每次 `< 5ms` 的同步事务，**事务内零 `await`**；读 64 位纳秒列统一 `prepareBigIntSafe()`。
+4. **客户端与宿主物理绝缘**：`src/client/**` 不 import `src/host|app|domain` 或 `node:*`；所有 `/superfish/api/*` 返回单层 `ApiEnvelope { ok, data, error, meta: { ts, durationMs } }`，带 `cache-control: no-store`。
+5. **单进程三库**：`control.sqlite` / `memory.sqlite` / `corpus.sqlite` 各用独立连接，**严禁跨库 `ATTACH DATABASE`**。
+
+### 2.2 事务与副作用
+
+`SuperfishEngine` 把一次操作的全部状态变迁收口在一个同步 SQLite 事务里，提交后返回纯数据 `Effect[]`（例如 `dispatch_steering_message`、`notify_ticket_escalated`、`schedule_ai_task`），由 `src/app/effects-outbox.ts` 异步投递。这样既保证原子性，又不会让 LLM/网络 I/O 卡住数据库事务。
+
+## 3. 数据层
+
+**25 份 SQL 迁移**：`control` 14 份、`memory` 8 份、`corpus` 3 份。全部由 `src/storage/migrator.ts` 启动时按版本前向迁移。
+
+### 3.1 `control.sqlite`（治理与运行控制）
+
+承载：项目与工作线、项目岗位（花名册）、关键成果（KR）提案/交付/验收、巡检催办、BOT 与职能（`sffunction@1`）及其修订、案例与实测 outcome、审批与注意力队列、决策演进、审计与事件链、会话登记、持久广播房间与消息（含附件）、分析批次、AI 任务、语料治理登记、托管存储登记等。
+
+要点：
+- `sf_events` 只追加的哈希链事件账本；
+- `sf_bots` / 职能的 `avoid` 红线由触发器保护不可逆；
+- 单写者：`sf_bot_writers` 上的部分唯一索引保证同一 BOT 同时只有一个活跃写会话；
+- 审计：六层裁决与受控写留四格（`actor` / `on_behalf_of` / `recorded_by` / `delegation_ref`）。
+
+### 3.2 `memory.sqlite`（记忆、知识库、认知图谱）
+
+- 记忆条目（含可见范围、来源引用）、记忆准入与修订、通知/推送状态；
+- 知识库文档（`vault_doc` / `vault_version` / 导入批次 `vault_import_batches` / 双链 `vault_link` / 删除墓碑与回收站）；
+- 认知图谱：`mem_links` 九种关系枚举；
+- 中文 bigram FTS5 索引（防单句致命依赖 unicode61 分词）。
+
+### 3.3 `corpus.sqlite`（语料）
+
+- 热库 `corpus.sqlite` + 只读冷分卷 + 外置大对象指针（分层存储），支持会话片段、事件、产物；
+- 写入由独立 `corpus-worker.ts` 线程单写（WAL 读写分离），检索经 FTS5；
+- 访问日志 `sf_corpus_access_log` 逐笔记录「哪条语料供给了哪只 BOT」。
+
+### 3.4 一致性原语
+
+- `VersionedFileStore`：原子写（临时文件 + rename）、LF 原始字节 SHA-256 乐观锁、路径防穿越、版本历史；
+- `StorageLocationManager` 与 `storage-relocation`：托管目录六阶段流式迁移、崩溃回滚、删文件自愈；
+- 备份/完整性：`integrity_check`、在线 SQLite backup。
+
+## 4. 能力架构
+
+### 4.1 项目与岗位治理
+
+- **领域**：`projects.ts`、`project-governance.ts`、`role-provisioning.ts`、`role-retirement.ts`、`kr-governance.ts`、`patrol-followups.ts`
+- **存储**：`m1-projects-store.ts`、`m1-kr-store.ts`、`m1-patrol-store.ts`、`m1-governance-store.ts`
+- **宿主**：`governance-routes.ts`、`projects-routes.ts`、`projects-kr-routes.ts`、`projects-patrol-routes.ts`、`governance-tools.ts`
+- **前端**：`pages/ProjectsPage.tsx`、`pages/projects/*`（项目跟进、花名册、推进小组、KR 治理、巡检面板、成果区、目标文档、项目设置）
+
+机制：
+- 组织：项目总目标文档 → 工作线（Workstream）→ 关键成果（KR）。
+- 花名册三列（Bot 名 → 会话名 → 角色）；岗位 provisioning 为单入口，三要素（Bot、会话名、角色）全入口强校验，失败补偿回滚。
+- Bot 改名联动活跃会话标题；退休走宿主归档 + 墓碑。
+- KR 生命周期与版本：提案（四要素：交付物、可见成果、验收标准、成果位置）→ owner 认可/编辑 → 交付证据（链接或文件路径，验收前重验 SHA-256）→ owner 验收或驳回。
+- 巡检：条件派生 → 催办项状态机 `pending → urged → goal_formed | explained | closed`；负责人以新 KR 或说明回应；owner 唯一可关闭；限频防打扰。
+
+### 4.2 项目推进小组（Steering）
+
+- **领域**：`project-governance.ts`（接收者解析、升级链、角色校验、`MAX_STEERING_HOPS = 2`）
+- **应用**：`steering-dispatcher.ts`（路由投递、跳数熔断、送达回执、放行、改名联动）
+- **宿主**：`steering-tools.ts`（`superfish_post_steering`、`superfish_read_steering` 等）、`question-waterfall.ts`、`l1-action-cards.ts`
+- **前端**：`pages/projects/SteeringConsole.tsx` 等
+
+消息流：
+1. 人在推进小组发言（默认 `broadcast`）或 BOT 经工具回帖；
+2. 引擎确定接收者（角色/`@` 提及/定向）→ 生成 `dispatch_steering_message` 效果；
+3. 调度器经宿主 `ctx.sessionController.prompt` 把消息投递给对应**真实根会话**并唤醒；
+4. 送达回执如实落库：`queued` / `delivered` / `unavailable`；
+5. 自动往来链到达 2 跳即熔断（`blockedByHopLimit`），等待人或新事件；owner 可对特定消息一键放行（`ownerResumed`）；
+6. 消息可携带附件/图片；每条消息记录 `sessionLinks` 供「前往对话」跳回原会话。
+
+### 4.3 记忆、知识库与认知图谱
+
+- **领域**：`memory-scope.ts`、`admission-gates.ts`、`vault-edit.ts`、`vault-push.ts`、`cognitive-graph.ts`、`search-provenance.ts`、`frontmatter.ts`、`redact.ts`
+- **存储**：`m3-memory-vault-store.ts`
+- **宿主**：`memory-tools.ts`（`superfish_remember` 等）、`memory-vault-routes.ts`
+- **前端**：`pages/MemoryVaultPage.tsx`、`pages/memory/*`（知识库、回收站、双脑图谱）
+
+机制：
+- **记忆**：条目带 `visibility` / `scope` / 来源引用；写共享或正式生效须准入门与人类签字（`role` 共享域强制提案）；改后采纳保留 `before → after` 差异与不可篡改修订计数；修订/删除留审计。
+- **知识库**：真实 Markdown 文件（File-over-App）；导入/编辑/删除均入版本与回收站；外部编辑器改动经哈希对账纳管，双链断裂告警。
+- **认知图谱**：`mem_links` 九类关系；双脑图谱可视化。
+- **两跳溯源**：`search-provenance.ts` 统一解析 `admission` / `memory` / `function` / `vault_doc` / `corpus_segment` / `event` 出处；中文 bigram FTS5 防表达式栈溢出。
+
+### 4.4 语料中枢
+
+- **领域**：`corpus-v3.ts`
+- **存储**：`corpus-v3-store.ts`、`corpus-worker.ts`（独立单写线程）
+- **应用**：`corpus-ingest-client.ts`、`corpus-backfill-scheduler.ts`、`corpus-tiering-scheduler.ts`、`adapters/*`（DSH、WorkBuddy、Antigravity、ZCode、Codex·Claude）
+- **宿主**：`corpus-tools.ts`（`superfish_search_corpus`、`superfish_ingest_corpus_turn`）、`corpus-ingest-routes.ts`、`corpus-storage-routes.ts`
+- **前端**：`pages/settings/corpus-storage/*`
+
+机制：多宿主采集与回填 → 分层（热库 / 冷分卷 / 外置大对象）→ FTS5 检索 → 逐笔访问留痕；存储位置可整体迁移。
+
+### 4.5 职能与演化
+
+- **领域**：`bots-functions.ts`、`function-admission.ts`、`function-scorecard.ts`、`decision-evolution.ts`、`admission-gates.ts`
+- **存储**：`m2-bots-functions-store.ts`、`m4-decision-evolution-store.ts`、`m5-attention-store.ts`
+- **应用**：`analysis-runner.ts`、`analysis-auto-runner.ts`、`ai-task-worker.ts`
+- **宿主**：`function-tools.ts`（`superfish_record_function_outcome`）、`analysis-tools.ts`（`superfish_pull_analysis_batch`、`superfish_report_analysis_batch`）、`evolution-analysis-routes.ts`
+- **前端**：`pages/BotsFunctionsPage.tsx`、`pages/EvolutionPage.tsx` 及子组件
+
+机制：
+- 职能版本生命周期 `draft → review → published`（可 `deprecated` / 熔断）；**发布与核定只归 owner**。
+- 四门（服务端实算）：`structure`、`size`、`replay`（确定性合同回放）、`no_regression`（以 live 为基线，各 ≥3 条真实 outcome 比较成功率）。另有独立 `utility = successRate × confidence`，不并入总分。
+- 反例/连败触发熔断；修订支持回滚；变更前后留快照。
+- 后台 AI 任务（`taste_distill`、`function_draft` 等）经 `AiTaskWorker` 异步执行；配额不足/超时 → `parked` + 确定性降级。
+- 三个分析组：知识库分析 / 全域语料（粗筛 + 深炼）/ 记忆整理；`analysis-auto-runner.ts` 以进程级单飞循环自动运行，只产候选。
+
+### 4.6 会话运行时、上下文注入与写面守卫
+
+- **应用**：`session-runtime.ts`、`host-session-identity.ts`
+- **领域**：`presence-scope.ts`、`timeline.ts`
+- **宿主**：`project-role-context.ts`、`shared-memory-context.ts`、`skills-provider.ts`、`agent-scope-guard.ts`、`l1-action-cards.ts`、`tool-presence.ts`
+
+机制：
+- 订阅宿主 `session/created|event|disposed|flush`、`agent/status` 等事件，登记真实会话；新会话默认归属旗舰主脑 BOT；
+- 开场上下文注入（固定前缀注入包 + 项目角色上下文 + 共享记忆上下文）；
+- 写面守卫挂载在 `agent.ctx.tools.guard`，按已声明写面拦截 `write` / `edit` / `apply_patch` 越界写，fail-closed；
+- 会话工具 `superfish_session_list / spawn / status / wake`、`superfish_spawn_project_session` 支撑多根会话编排。
+
+### 4.7 Companion（Soundings 主页）
+
+- **应用**：`home-service.ts`、`companion-inquiry.ts`、`companion-local.ts`、`companion-evidence.ts`
+- **领域**：`companion.ts`、`home.ts`
+- **存储**：`companion-store.ts`（`sf_companion_profile/threads/messages/records` + FTS5 `sf_companion_recall`）
+- **宿主**：`home-routes.ts`；**前端**：`client/companion/*`
+
+机制：owner-only 路由、no-store、请求体上限 256 KiB、`requestId + previousId` 幂等与 409 陈旧写入保护；本机查询（不调模型、不发资料）走整句锚定的本地检索；带上下文需显式开关并显示来源；记录修订保留版本，删除即清索引。
+
+### 4.8 能力缝：工具、路由、通知与外部执行器
+
+**25 个 `superfish_*` 原生工具**：
+
+- 记忆与语料：`superfish_remember`、`superfish_search_corpus`、`superfish_ingest_corpus_turn`
+- 职能与分析：`superfish_record_function_outcome`、`superfish_pull_analysis_batch`、`superfish_report_analysis_batch`
+- 项目与 KR：`superfish_get_project_roster`、`superfish_assign_project_role`、`superfish_bind_project_root`、`superfish_manage_project`、`superfish_propose_goal_change`、`superfish_propose_key_result`、`superfish_submit_kr_delivery`、`superfish_patrol_project`、`superfish_respond_patrol_followup`
+- 推进小组与提问：`superfish_post_steering`、`superfish_read_steering`、`superfish_answer_question`、`superfish_escalate_question`、`superfish_notify`
+- 会话编排：`superfish_session_list`、`superfish_session_spawn`、`superfish_session_status`、`superfish_session_wake`、`superfish_spawn_project_session`
+
+**12 个路由模块**（`src/host/routes/*`）：`projects-routes`、`projects-kr-routes`、`projects-patrol-routes`、`bots-functions-routes`、`memory-vault-routes`、`corpus-ingest-routes`、`corpus-storage-routes`、`evolution-analysis-routes`、`sessions-rooms-routes`、`attention-routes`、`home-routes`、`settings-executors-routes`；写操作与敏感读一律 owner 强鉴权，四格留痕。
+
+另有 `channel-notifier.ts`（渠道通知，受外发策略约束）、`external-executor-runner.ts`（外部执行器，受控写）、`llm-runtime-helper.ts`（走宿主 `ctx.llm`，不内置密钥）。
+
+### 4.9 前端
+
+- **L1**：`conversation.session.panel.section` 上的会话面板、`actionCards` 轻触点、`assistant-actions` 消息旁标例、`sidebar.panellist.trailing` 安静角标；
+- **L2**：五页 + `ProvenanceDrawer` 两跳溯源 + 命令搜索 + 双脑图谱；
+- 颜色/布局/文案遵循 DSH 官方 UI 设计语言；深浅色主题与窄屏适配。
+
+## 5. 权限与治理模型
+
+- **default-deny** 六层：能力授权、审批门、职能发布、记忆准入、内容外发、受控写。
+- **四格留痕**：任何有效放行裁决写齐 `actor` / `on_behalf_of` / `recorded_by` / `delegation_ref`，缺一即拒并写 `sf_audit`。
+- **物理隔离**：工具层的引擎实例经 Proxy 白名单；`EngineForTools` 中不得出现含 `approve`/`reject` 的方法名（静态检查）；程序独占区（事件链、迁移、签字位）不暴露给 AI。
+- **OK 边界诚实**：六层权限是协议内治理边界，不宣称操作系统级隔离。
+
+## 6. 构建、测试与验证
+
+```sh
+node scripts/typecheck.mjs          # tsc 6 严格类型检查
+node scripts/build.mjs              # tsdown 三入口打包 + 写入 lib/build-stamp.json
+node scripts/build-artifact-check.mjs  # 产物指纹与源码对齐
+node scripts/boundary-check.mjs     # 五条硬边界静态守卫
+node scripts/verify-all.mjs         # 全量门禁（28 组验证脚本 + 5 项共享门禁 = 61 项，双运行时）
+```
+
+- `verify-all.mjs` 在**系统 Node** 与 **DSH Electron 自带 Node** 两个运行时上分别跑，缺第二运行时默认 fail-closed。
+- 验证脚本覆盖：存储与迁移、记忆与知识库、认知图谱、语料 v3、职能准入与记分卡、推进小组与路由、分析自动运行、Companion 存储与问答、巡检催办、KR 治理、花名册治理、知识库编辑等（`scripts/verify-*.mjs`）。
+- 测试在临时目录的隔离副本上运行，不读写生产数据。
+- 构建产物带 `lib/build-stamp.json`（源码与产物 SHA-256），防止「跑旧码假绿」。
+
+## 7. 范围之外
+
+SuperFish 不做：宿主/聊天框、模型网关、通用 Bot 框架、操作系统沙箱。它站在宿主之下，承接会话留下的上下文、记忆与治理；智能来自宿主与大模型，秩序来自 SuperFish。
