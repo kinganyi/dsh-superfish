@@ -232,9 +232,17 @@ async function main() {
     const { artifactRootRows, defaultSessionWorkspaces } = await import(
       pathToFileURL(join(clientPages, "projects", "artifactRootsView.ts")).href
     );
-    const { patrolGoalRefDisplay, patrolFollowupStatusMeta, patrolStatusMeta } = await import(
-      pathToFileURL(join(clientPages, "projects", "patrolView.ts")).href
-    );
+    const {
+      buildPatrolRows,
+      closedPatrolReminderKeys,
+      patrolGoalRefDisplay,
+      patrolFollowupStatusMeta,
+      patrolStatusMeta,
+      selectClosedFollowups,
+      selectOrphanActiveFollowups,
+      summarizePatrolView,
+      visiblePatrolReminders,
+    } = await import(pathToFileURL(join(clientPages, "projects", "patrolView.ts")).href);
     const {
       SIGNALS_PAGE_LIMIT,
       SIGNALS_FILTER_DRAIN_MAX_PAGES,
@@ -503,6 +511,108 @@ async function main() {
         && patrolPanelSource.includes("patrolFollowupStatusMeta(row.activeStatus, followup?.goalRef ?? null)"),
       "PatrolFollowupsPanel must render badges through the goalRef-aware status helper",
     );
+
+    // Owner feedback v3.1 (closed patrol): closed reminders/follow-ups never render as actionable,
+    // and the panel shows no closed-history section and no closed-count badge (rows stay in DB/API).
+    {
+      const builtPatrolClient = readFileSync(join(PLUGIN_DIR, "lib", "client.js"), "utf8");
+      const rem = (key, extra = {}) => ({
+        reminderKey: key, kind: "patrol_alert", alertKind: "not_started", streamId: "s1",
+        streamName: "主线", summary: "尚未同步时间线任务树", snapshot: {},
+        assignee: { role: "pm", botId: "b1", botName: "PM" },
+        activeFollowupId: null, activeFollowupStatus: null, ...extra,
+      });
+      const fu = (id, key, status, extra = {}) => ({
+        followupId: id, projectId: "p1", streamId: "s1", streamName: "主线",
+        reminderKey: key, reminderKind: "patrol_alert", conditionKey: key,
+        kind: "patrol_alert", summary: "尚未同步时间线任务树", snapshot: {}, assignee: null,
+        assigneeRole: "pm", assigneeMembershipId: null, assigneeBotId: "b1", assigneeBotName: "PM", assigneeSessionUid: null,
+        roomId: null, status, goalRefKind: null, goalRefId: null, goalRef: null, explanation: "",
+        responseByBotId: null, responseAt: null, responseMessageId: null, messageId: null, threadId: null,
+        urgeCount: 1, lastUrgedAt: null, lastDeliveryStatus: "queued", lastError: null,
+        closeReason: null, closeNote: "", createdBy: "owner", createdAt: "2026-12-17T00:00:00.000Z",
+        updatedAt: "2026-12-17T00:00:00.000Z", closedBy: null, closedAt: null, urges: [],
+      });
+      const closedFu = (id, key) => fu(id, key, "closed", {
+        closeReason: "dismissed", closedBy: "owner", closedAt: "2026-12-17T01:00:00.000Z",
+      });
+      // Simulates an old/cached backend that still returns the closed reminder next to its closed row.
+      const stale = {
+        projectId: "p1", projectKey: "proj", projectName: "项目", statusFilter: "all",
+        reminders: [rem("k-closed"), rem("k-open", { activeFollowupId: "f-open", activeFollowupStatus: "urged" })],
+        followups: [closedFu("f-closed", "k-closed"), fu("f-open", "k-open", "urged")],
+        activeCount: 1, generatedAt: "2026-12-17T02:00:00.000Z",
+      };
+      assert.deepEqual([...closedPatrolReminderKeys(stale)], ["k-closed"]);
+      assert.deepEqual(
+        visiblePatrolReminders(stale).map((r) => r.reminderKey),
+        ["k-open"],
+        "closed-key reminders are suppressed from visible reminders",
+      );
+      const rows = buildPatrolRows(stale);
+      assert.deepEqual(rows.map((r) => r.reminder.reminderKey), ["k-open"], "buildPatrolRows only joins visible reminders");
+      assert.equal(rows[0].activeStatus, "urged");
+      assert.equal(rows[0].activeFollowupId, "f-open");
+      assert.deepEqual(
+        selectClosedFollowups(stale).map((f) => f.followupId),
+        ["f-closed"],
+        "closed rows stay available to audit helpers even though the panel does not render them",
+      );
+      const onlyClosed = {
+        ...stale,
+        reminders: [rem("k-closed")],
+        followups: [closedFu("f-closed", "k-closed")],
+        activeCount: 0,
+      };
+      assert.equal(visiblePatrolReminders(onlyClosed).length, 0, "a closed-only view exposes zero visible reminders");
+      const summaryClosed = summarizePatrolView(onlyClosed);
+      assert.equal(summaryClosed.reminderCount, 0, "reminderCount counts visible reminders only");
+      assert.equal(summaryClosed.unfollowedCount, 0, "unfollowedCount counts visible reminders only");
+      assert.equal(summaryClosed.closedCount, 1, "closed rows stay countable for audit helpers");
+      assert.equal(summaryClosed.activeCount, 0);
+      assert.equal(summarizePatrolView(stale).reminderCount, 1);
+      assert.equal(summarizePatrolView(stale).unfollowedCount, 0);
+      // An active follow-up whose reminder is suppressed is still closable as an orphan.
+      const orphanView = {
+        ...stale,
+        reminders: [rem("k-closed")],
+        followups: [closedFu("f-closed2", "k-closed"), fu("f-active-orphan", "k-closed", "urged")],
+        activeCount: 1,
+      };
+      assert.deepEqual(
+        selectOrphanActiveFollowups(orphanView).map((f) => f.followupId),
+        ["f-active-orphan"],
+        "suppressed reminders leave active rows orphan-closable",
+      );
+      // A normal active view keeps working unchanged.
+      const openOnly = {
+        ...stale,
+        reminders: [rem("k-open", { activeFollowupId: "f-open", activeFollowupStatus: "urged" })],
+        followups: [fu("f-open", "k-open", "urged")],
+      };
+      assert.deepEqual(visiblePatrolReminders(openOnly).map((r) => r.reminderKey), ["k-open"]);
+      assert.equal(summarizePatrolView(openOnly).unfollowedCount, 0);
+
+      assert.ok(
+        patrolPanelSource.includes("visiblePatrolReminders(")
+          && patrolPanelSource.includes("const reminderCount = visibleReminders.length;")
+          && patrolPanelSource.includes("visibleReminders.length === 0")
+          && patrolPanelSource.includes("rows.map((row) => renderReminderRow(row))"),
+        "PatrolFollowupsPanel must use visible reminders for header count, empty state and rows",
+      );
+      for (const marker of ["已关闭历史", "已关闭 ${closedCount}", "sf-patrol-closed", "selectClosedFollowups", "closedFollowups"]) {
+        assert.equal(patrolPanelSource.includes(marker), false, `PatrolFollowupsPanel must not render/call closed-history UI: ${marker}`);
+        assert.equal(builtPatrolClient.includes(marker), false, `built client.js must not contain closed-history UI marker: ${marker}`);
+      }
+      assert.ok(
+        !patrolPanelSource.includes("view.reminders")
+          && !patrolPanelSource.includes("sf-patrol-history")
+          && !patrolPanelSource.includes("sf-patrol-closed")
+          && !patrolPanelSource.includes("已关闭 ${closedCount}")
+          && !patrolPanelSource.includes("{closedCount > 0 && <CoordTag"),
+        "PatrolFollowupsPanel must not keep raw reminder counts, closed-history CSS, or a closed-count badge",
+      );
+    }
 
     // P2-5: kind filter drains all remaining pages (limit 100, capped, guarded, retryable).
     assert.equal(SIGNALS_PAGE_LIMIT, 100);
