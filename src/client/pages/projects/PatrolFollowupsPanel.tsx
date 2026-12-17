@@ -44,9 +44,9 @@ import {
   patrolGoalRefDisplay,
   patrolFollowupStatusMeta,
   patrolKindMeta,
-  selectClosedFollowups,
   selectOrphanActiveFollowups,
   shortPatrolText,
+  visiblePatrolReminders,
   type PatrolReminderRow,
 } from "./patrolView.ts";
 
@@ -124,10 +124,6 @@ const PATROL_PANEL_CSS = `
 .sf-patrol-panel .sf-patrol-radios { display:flex; flex-wrap:wrap; gap:6px 12px; align-items:center; }
 .sf-patrol-panel .sf-patrol-radio { display:inline-flex; align-items:center; gap:4px; font-size:12px; color:var(--sf-ink); cursor:pointer; }
 .sf-patrol-panel .sf-patrol-batch { border:1px solid var(--sf-hairline); border-radius:var(--sf-r-ctrl); padding:8px 10px; background:var(--sf-surface-subtle); font-size:12px; display:flex; flex-direction:column; gap:4px; min-width:0; overflow-wrap:anywhere; }
-.sf-patrol-panel .sf-patrol-closed { border-left:2.5px solid var(--sf-border-strong); background:var(--sf-surface-subtle); border-radius:0 var(--sf-r-ctrl) var(--sf-r-ctrl) 0; padding:7px 10px; display:flex; flex-direction:column; gap:3px; min-width:0; }
-.sf-patrol-panel .sf-patrol-history { min-width:0; }
-.sf-patrol-panel .sf-patrol-history > summary { cursor:pointer; font-size:12px; color:var(--sf-ink-2); padding:4px 2px; }
-.sf-patrol-panel .sf-patrol-historylist { display:flex; flex-direction:column; gap:6px; margin-top:4px; min-width:0; }
 .sf-patrol-panel .sf-patrol-live { font-size:11px; color:var(--sf-ink-3); line-height:1.5; min-height:16px; overflow-wrap:anywhere; }
 .sf-patrol-panel .sf-patrol-empty { padding:12px 6px; text-align:center; font-size:12px; color:var(--sf-ink-3); line-height:1.6; }
 .sf-patrol-panel button:focus-visible, .sf-patrol-panel summary:focus-visible, .sf-patrol-panel input:focus-visible, .sf-patrol-panel textarea:focus-visible { outline:2px solid var(--sf-zone-accent); outline-offset:1px; }
@@ -267,12 +263,11 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
   );
 
   const rows = useMemo(() => (view ? buildPatrolRows(view) : []), [view]);
+  const visibleReminders = useMemo(() => (view ? visiblePatrolReminders(view) : []), [view]);
   const orphanFollowups = useMemo(() => (view ? selectOrphanActiveFollowups(view) : []), [view]);
-  const closedFollowups = useMemo(() => (view ? selectClosedFollowups(view) : []), [view]);
 
   const activeCount = view?.activeCount ?? 0;
-  const reminderCount = view?.reminders.length ?? 0;
-  const closedCount = closedFollowups.length;
+  const reminderCount = visibleReminders.length;
   const initialLoading = !hasLoaded && view === null;
 
   const reportActionError = useCallback((scope: string, code: string, message: string): void => {
@@ -744,8 +739,7 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
                   tone={activeCount > 0 ? "accent" : "neutral"}
                   title={`进行中的催办 ${activeCount} 项`}
                 >{`跟进中 ${activeCount}`}</CoordTag>
-                <CoordTag title={`当前派生巡检提醒 ${reminderCount} 条`}>{`提醒 ${reminderCount}`}</CoordTag>
-                {closedCount > 0 && <CoordTag title="已关闭的催办待办">{`已关闭 ${closedCount}`}</CoordTag>}
+                <CoordTag title={`当前可操作的巡检提醒 ${reminderCount} 条`}>{`提醒 ${reminderCount}`}</CoordTag>
               </>
             ) : (
               <CoordTag title={hasLoaded ? "尚未加载到巡检数据" : "正在加载"}>
@@ -867,7 +861,7 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
 
         {view && (
           <>
-            {view.reminders.length === 0 && (
+            {visibleReminders.length === 0 && (
               <div className="sf-patrol-empty">
                 {view.activeCount > 0
                   ? "当前没有派生的巡检提醒，但仍有进行中的催办项（见下方）。"
@@ -908,54 +902,10 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
               </div>
             )}
 
-            {(view.reminders.length > 0 || orphanFollowups.length > 0) && (
+            {(visibleReminders.length > 0 || orphanFollowups.length > 0) && (
               <div className="sf-patrol-muted" style={{ fontSize: 11 }}>
                 {`仅项目 Owner 可催办或关闭待办 · ${PATROL_URGE_POLICY_TEXT}。`}
               </div>
-            )}
-
-            {closedFollowups.length > 0 && (
-              <details className="sf-patrol-history">
-                <summary>{`已关闭历史（${closedFollowups.length}）`}</summary>
-                <div className="sf-patrol-historylist">
-                  {closedFollowups.map((followup) => {
-                    const kind = patrolKindMeta(followup.kind ?? followup.reminderKind);
-                    const goal = patrolGoalRefDisplay(followup.goalRef);
-                    return (
-                      <div key={followup.followupId} className="sf-patrol-closed">
-                        <div className="sf-patrol-rowline">
-                          <Badge tone="neutral">{kind.label}</Badge>
-                          {followup.streamName && (
-                            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--sf-ink-2)", overflowWrap: "anywhere" }}>
-                              {followup.streamName}
-                            </span>
-                          )}
-                          <span className="sf-patrol-summary" style={{ fontWeight: 400 }}>
-                            {followup.summary}
-                          </span>
-                        </div>
-                        <div className="sf-patrol-muted">
-                          {`关闭原因：${closeReasonLabel(followup.closeReason)} · 关闭时间：${formatPatrolTime(followup.closedAt)} · 责任人：${followupAssigneeLabel(followup)}`}
-                        </div>
-                        {followup.closeNote && <div className="sf-patrol-muted">{`备注：${followup.closeNote}`}</div>}
-                        {goal && (
-                          <div className="sf-patrol-muted">{`关联目标：${goal.title}（${goal.badge}）`}</div>
-                        )}
-                        {followup.explanation.trim() && (
-                          <details>
-                            <summary style={{ fontSize: 12, color: "var(--sf-ink-3)", cursor: "pointer" }}>
-                              查看负责人说明
-                            </summary>
-                            <p className="sf-patrol-quote" style={{ marginTop: 4 }}>
-                              {followup.explanation}
-                            </p>
-                          </details>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </details>
             )}
           </>
         )}

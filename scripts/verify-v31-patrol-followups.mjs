@@ -19,8 +19,9 @@
  *      or accepted KR newer than the follow-up (old/cross-stream/cross-project/missing/invalid
  *      goalRef rejected); worker/cross-line/spoof rejected with deny audit.
  *  T5. Owner-only close (leader/tool-attributed human rejected); close without response with a
- *      free-text reason; closed leaves the active list (active=all keeps history) and frees the
- *      active-unique slot for a new round; derived patrolProject alerts stay intact.
+ *      free-text reason; closed reminder hides from actionable reminders, its row leaves the
+ *      active list (status=all keeps history for audit), the closed key refuses re-create
+ *      (FOLLOWUP_CLOSED, no row/message/audit gap); derived patrolProject alerts stay intact.
  *  T6. Owner-only KR nudge: legacy_unreviewed/achieved/retired rejected; recipient priority
  *      owner_bot→stream leader→PM, pending_acceptance owner-attention mode, rework accepted,
  *      no-recipient 409 and unreachable-session honest 502; message refs/mentions, events/audits.
@@ -28,6 +29,9 @@
  *      dedupe on repeat, partial failure item shape.
  *  T8. Event/audit chain completeness (created/urged/goal_formed/explained/closed + KR nudge),
  *      inactive-leader response rejected, cache invalidation checks.
+ *  T9. goalRef live projection over fresh reminder keys (closed keys never reopen).
+ *  T10. Closed-key suppression + no re-create for list/create/batch (partial and all-closed),
+ *      other reminder keys still create/close normally.
  */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -465,10 +469,19 @@ async function main() {
       eq(reportBefore.streams[0].alert, "尚未同步时间线任务树", "derived alert unchanged after migration");
       eq(reportBefore.streams[0].name, "遗留主线");
 
-      // valid row + active uniqueness
-      insertPatrolRow(cdb, { followup_id: "pfu_t_ok" });
+      // valid row + active uniqueness. The closed history row uses a different (non-derived)
+      // reminder key so the derived `not_started` reminder below stays actionable and linked.
+      insertPatrolRow(cdb, {
+        followup_id: "pfu_t_ok",
+        reminder_key: "patrol:prj_p13:strm_p13:open_tickets",
+        condition_key: "patrol:prj_p13:strm_p13:open_tickets",
+      });
       expectThrow("duplicate active (project_id, condition_key) rejected", () =>
-        insertPatrolRow(cdb, { followup_id: "pfu_t_dup" }));
+        insertPatrolRow(cdb, {
+          followup_id: "pfu_t_dup",
+          reminder_key: "patrol:prj_p13:strm_p13:open_tickets",
+          condition_key: "patrol:prj_p13:strm_p13:open_tickets",
+        }));
       cdb.prepare("UPDATE sf_patrol_followups SET status='closed', closed_at=?, closed_by='owner', close_reason='dismissed', close_note='test close' WHERE followup_id='pfu_t_ok'")
         .run("2026-12-16T01:00:00.000Z");
       insertPatrolRow(cdb, { followup_id: "pfu_t_dup" });
@@ -524,6 +537,7 @@ async function main() {
         eq(listed.followups[0].followupId, "pfu_t_dup");
         const all = expectOk(e2.listPatrolFollowups("patrol13", { status: "all" }), "all list on migrated DB");
         eq(all.followups.length, 2, "closed history still listable");
+        eq(all.reminders.length, 1, "closed history for another reminder key does not suppress the active reminder");
         const closed = all.followups.find((f) => f.followupId === "pfu_t_ok");
         eq(closed?.status, "closed");
         eq(closed?.closeReason, "dismissed");
@@ -1091,7 +1105,7 @@ async function main() {
     // ═══════════════════════════════════════════════════════════════════════════════════════
     // T5. owner-only close + no-response free-text close + re-create + alert persistence
     // ═══════════════════════════════════════════════════════════════════════════════════════
-    await test("T5. close: leader/tool-attributed human rejected; owner free-text close w/o response; closed leaves active (history kept), slot re-openable; derived alerts persist", async () => {
+    await test("T5. close: leader/tool-attributed human rejected; owner free-text close w/o response; closed reminder hidden (history kept for audit), closed key refuses re-create; derived alerts persist", async () => {
       const { P1 } = S.projects;
       const { A: streamA, B: streamB } = S.streams;
       const { leaderA } = S.bots;
@@ -1131,12 +1145,13 @@ async function main() {
       // closed item: absent from active list, visible with status=all via HTTP; alert reminder persists w/o active link
       let active = expectOk(engine.listPatrolFollowups(P1.key), "active after close A");
       eq(active.followups.some((f) => f.followupId === A.followupId), false, "closed follow-up absent from active list");
-      const remAAfterClose = active.reminders.find((x) => x.streamId === streamA.streamId);
-      ok(remAAfterClose, "derived stream A reminder still present after close");
-      eq(remAAfterClose.activeFollowupId, null, "no active follow-up linked after close");
+      eq(active.reminders.some((x) => x.streamId === streamA.streamId), false, "closed stream A reminder hidden from actionable reminders");
+      eq(active.reminders.some((x) => x.reminderKey === A.reminderKey), false, "closed reminder key not returned as actionable");
+      eq(active.reminders.length, 2, "other not-closed reminders remain actionable after close A");
       let allRes = await http("GET", `${base1}/patrol-followups?status=all`, undefined, OWNER_PEER);
       eq(allRes.statusCode, 200, "owner GET status=all");
       eq(allRes.json.data.statusFilter, "all");
+      eq(allRes.json.data.reminders.some((x) => x.reminderKey === A.reminderKey), false, "status=all hides the closed reminder too");
       const closedInAll = allRes.json.data.followups.find((f) => f.followupId === A.followupId);
       ok(closedInAll && closedInAll.status === "closed", "closed follow-up visible via HTTP status=all");
 
@@ -1164,24 +1179,30 @@ async function main() {
       eq(rep.streams.find((s) => s.streamId === streamB.streamId)?.alert, "尚未同步时间线任务树", "stream B alert remains");
       ok(rep.streams.every((s) => s.alert !== null || s.streamId === undefined), "all P1 streams still alerting");
 
-      // active slot freed → same reminderKey can open a new round (new followupId, history retained)
+      // closed key is final for this reminder condition: the same reminderKey cannot open a new round.
       dispatch.mode = "queued";
+      const countSql = (sql, ...params2) => {
+        const db = new DatabaseSync(join(S.dir, "control.sqlite"), { readOnly: true });
+        try { return Number(db.prepare(sql).get(...params2)?.n ?? 0); } finally { db.close(); }
+      };
+      const callsAtClose = dispatch.calls.length;
+      const msgsAtClose = countSql("SELECT count(*) AS n FROM sf_room_messages");
+      const rowsAtClose = countSql("SELECT count(*) AS n FROM sf_patrol_followups");
+      const denyClosedBefore = countSql("SELECT count(*) AS n FROM sf_audit WHERE action = 'patrol.followup.create' AND decision = 'deny' AND reason LIKE 'FOLLOWUP_CLOSED%'");
       res = await http("POST", `${base1}/patrol-followups`, { reminderKey: S.reminders.A.reminderKey }, OWNER_PEER);
-      eq(res.statusCode, 201, `re-create A after close: ${JSON.stringify(res.json).slice(0, 260)}`);
-      eq(res.json.data.deduped, false, "re-create after close is a fresh round");
-      const A2 = res.json.data.followup;
-      ok(A2.followupId !== A.followupId, "new followupId for the new round");
-      eq(A2.status, "urged", "fresh round dispatch receipt queued → urged");
-      eq(A2.urgeCount, 1);
-      eq(A2.reminderKey, A.reminderKey);
-      S.followups.A2 = A2;
-      active = expectOk(engine.listPatrolFollowups(P1.key), "active after re-create");
-      ok(active.followups.some((f) => f.followupId === A2.followupId), "new active round listed");
-      eq(active.followups.some((f) => f.followupId === A.followupId), false, "old closed round still excluded");
-      eq(active.reminders.find((x) => x.streamId === streamA.streamId).activeFollowupId, A2.followupId, "reminder links new round");
-      const allAfter = expectOk(engine.listPatrolFollowups(P1.key, { status: "all" }), "all after re-create");
-      ok(allAfter.followups.some((f) => f.followupId === A.followupId && f.status === "closed"), "closed round history retained");
-      ok(allAfter.followups.some((f) => f.followupId === A2.followupId && f.status === "urged"), "new round present in all");
+      eq(res.statusCode, 409, `re-create A after close must be refused: ${JSON.stringify(res.json).slice(0, 260)}`);
+      eq(res.json.ok, false);
+      eq(res.json.error?.code, "FOLLOWUP_CLOSED");
+      ok(String(res.json.error?.message ?? "").includes("该巡检待办已关闭"), "FOLLOWUP_CLOSED message explains the closed reminder");
+      eq(countSql("SELECT count(*) AS n FROM sf_patrol_followups"), rowsAtClose, "refused re-create leaves follow-up rows unchanged");
+      eq(countSql("SELECT count(*) AS n FROM sf_room_messages"), msgsAtClose, "refused re-create writes no room message");
+      eq(dispatch.calls.length, callsAtClose, "refused re-create dispatches nothing");
+      eq(countSql("SELECT count(*) AS n FROM sf_audit WHERE action = 'patrol.followup.create' AND decision = 'deny' AND reason LIKE 'FOLLOWUP_CLOSED%'"), denyClosedBefore + 1, "refused re-create writes a FOLLOWUP_CLOSED deny audit");
+      const allAfter = expectOk(engine.listPatrolFollowups(P1.key, { status: "all" }), "all after refused re-create");
+      eq(allAfter.followups.filter((f) => f.reminderKey === A.reminderKey).length, 1, "closed round history retained, no new round row");
+      eq(allAfter.followups.find((f) => f.followupId === A.followupId)?.status, "closed", "closed round still closed");
+      eq(allAfter.reminders.some((x) => x.reminderKey === A.reminderKey), false, "closed reminder stays hidden after refusal");
+      eq(allAfter.activeCount, 0, "no active follow-ups remain after closing A and B");
 
       // Overlap reminder (assigned PM) → create and close WITHOUT any response, using a free-text reason.
       res = await http("POST", `${base1}/patrol-followups`, { reminderKey: S.reminders.overlap.reminderKey }, OWNER_PEER);
@@ -1202,6 +1223,10 @@ async function main() {
       eq(closedOv.responseByBotId, null, "closed without any leader response");
       eq(closedOv.explanation, "");
       ok(closedOv.closedAt && closedOv.closedBy === "owner");
+      const p1AfterAllClosed = expectOk(engine.listPatrolFollowups(P1.key, { status: "all" }), "all after closing all P1 reminders");
+      eq(p1AfterAllClosed.reminders.length, 0, "all closed P1 reminders hidden from actionable list");
+      eq(p1AfterAllClosed.followups.filter((f) => f.status === "closed").length, 3, "three closed rows retained as history for audit");
+      eq(p1AfterAllClosed.activeCount, 0);
     });
 
     // ═══════════════════════════════════════════════════════════════════════════════════════
@@ -1490,7 +1515,7 @@ async function main() {
         const evExplained = countType("patrol.followup.explained");
         const evClosed = countType("patrol.followup.closed");
         const evNudged = countType("project.kr.nudged");
-        eq(evCreated, 6, "created events: A, B, A2, overlap, batch C1, batch C2");
+        eq(evCreated, 5, "created events: A, B, overlap, batch C1, batch C2 (closed A is not re-created)");
         eq(evUrged, 4, "urged events: failed-delivery retry + three successful explicit re-urges");
         eq(evGoal, 2, "goal_formed events: fresh proposal (B) + new KR (A)");
         eq(evExplained, 1, "explained event: A no_goal");
@@ -1562,6 +1587,7 @@ async function main() {
         }
         for (const [action, needle] of [
           ["patrol.followup.create", "REMINDER_STALE"],
+          ["patrol.followup.create", "FOLLOWUP_CLOSED"],
           ["patrol.followup.urge", "URGE_COOLDOWN"],
           ["patrol.followup.urge", "URGE_LIMIT"],
           ["patrol.followup.close", "仅限 Owner"],
@@ -1594,18 +1620,30 @@ async function main() {
       }
 
       // Deactivating the leader membership makes further responses by that bot fail closed.
-      const A2 = S.followups.A2;
-      expectOk(engine.removeProjectMembership(P1.key, S.mem.leaderA.membershipId, "owner", { actorKind: "human", humanApprovalVerified: true }), "remove leaderA membership");
-      const denied = await tool("superfish_respond_patrol_followup", { followupId: A2.followupId, outcome: "no_goal", explanation: "no longer leader" }, { callId: "call-la-inactive", agent: { id: "patrol-host-la" } });
+      // Closed P1 reminder keys never reopen, so this uses a fresh stream in P2 (new reminder key).
+      const { P2 } = S.projects;
+      const { pm } = S.bots;
+      const streamF = expectOk(engine.createStream({ projectKey: P2.key, name: "F-临时代理线", weight: 10, actorId: "owner" }), "create stream F for inactive-leader check");
+      const sessF = newSession("patrol-host-la-f", leaderA.botId, P2.projectId, streamF.streamId);
+      const memF = assign(P2.key, leaderA.botId, "leader", streamF.streamId, sessF, "巡检-LeaderA 临时线 F 会话");
+      const remF = expectOk(engine.listPatrolFollowups(P2.key), "P2 reminders before creating F follow-up").reminders.find((x) => x.streamId === streamF.streamId);
+      ok(remF, "stream F reminder derived");
+      eq(remF.assignee?.role, "leader", "stream F reminder assigned to its active leader");
+      eq(remF.assignee?.botId, leaderA.botId);
+      const fF = expectOk(engine.createPatrolFollowup({ projectKey: P2.key, reminderKey: remF.reminderKey, ...ownerOpts() }), "create follow-up F").followup;
+      expectOk(engine.removeProjectMembership(P2.key, memF.membershipId, "owner", { actorKind: "human", humanApprovalVerified: true }), "remove leaderA membership for stream F");
+      const denied = await tool("superfish_respond_patrol_followup", { followupId: fF.followupId, outcome: "no_goal", explanation: "no longer leader" }, { callId: "call-la-inactive", agent: { id: "patrol-host-la-f" } });
       eq(denied.ok, false, "inactive leader cannot respond");
       eq(denied.error, "FOLLOWUP_ASSIGNEE_MISMATCH");
-      const remindersAfter = expectOk(engine.listPatrolFollowups(P1.key), "reminders after leader removal").reminders;
-      const remA = remindersAfter.find((x) => x.streamId === S.streams.A.streamId);
-      ok(remA, "stream A reminder still derived");
-      eq(remA.assignee?.role, "pm", "without active leader the reminder now assigns PM (does not pretend to nudge leader)");
+      const remindersAfter = expectOk(engine.listPatrolFollowups(P2.key), "reminders after leader removal").reminders;
+      const remFAfter = remindersAfter.find((x) => x.streamId === streamF.streamId);
+      ok(remFAfter, "stream F reminder still derived while follow-up F is active");
+      eq(remFAfter.assignee?.role, "pm", "without active leader the reminder now assigns PM (does not pretend to nudge leader)");
+      eq(remFAfter.assignee?.botId, pm.botId);
       // DTO cache freshness: detail read after membership removal must reflect inactive membership immediately.
-      const detailAfter = expectOk(engine.getProjectDetail(P1.key), "detail after membership removal");
-      eq(detailAfter.memberships.some((m) => m.membershipId === S.mem.leaderA.membershipId), false, "removed membership no longer in active detail (cache invalidated)");
+      const detailAfterF = expectOk(engine.getProjectDetail(P2.key), "P2 detail after membership removal");
+      eq(detailAfterF.memberships.some((m) => m.membershipId === memF.membershipId), false, "removed membership no longer in active detail (cache invalidated)");
+      const detailAfter = expectOk(engine.getProjectDetail(P1.key), "P1 detail after membership removal");
       ok(detailAfter.memberships.some((m) => m.membershipId === S.mem.ownerBot.membershipId), "owner bot membership still active");
     });
 
@@ -1614,33 +1652,54 @@ async function main() {
     // ═══════════════════════════════════════════════════════════════════════════════════════
     await test("T9. P2-3 goalRef live projection: approve→live KR active/achieved lifecycle, reject→rejected, supersede→superseded, missing marker", async () => {
       const { P1 } = S.projects;
-      const { B: streamB } = S.streams;
       const { leaderB } = S.bots;
       const base1 = `/projects/${P1.key}`;
       dispatch.mode = "queued";
       dispatch.reason = "";
       let seq = 0;
-      const respondAsLeaderB = async (followupId, proposalId) => {
+      // Closed reminder keys never reopen, so each live-projection path gets its own fresh
+      // stream/reminder key (new reminder conditions keep deriving normally).
+      const mkT9Stream = (slug, name) => {
+        const stream = expectOk(engine.createStream({ projectKey: P1.key, name, weight: 10, actorId: "owner" }), `T9 create stream ${slug}`);
+        const sess = newSession(`patrol-host-lb-${slug}`, leaderB.botId, P1.projectId, stream.streamId);
+        const mem = assign(P1.key, leaderB.botId, "leader", stream.streamId, sess, `巡检-LeaderB ${name} 会话`);
+        ok(mem && mem.membershipId, `T9 leaderB membership for ${slug}`);
+        return { stream, sess, mem, execId: `patrol-host-lb-${slug}` };
+      };
+      const t9Approve = mkT9Stream("t9a", "T9-认可线");
+      const t9Reject = mkT9Stream("t9b", "T9-驳回线");
+      const t9Supersede = mkT9Stream("t9c", "T9-替代线");
+      const t9Reminders = expectOk(engine.listPatrolFollowups(P1.key), "T9 reminders for fresh streams").reminders;
+      const t9ReminderKey = (ctx, label) => {
+        const rem = t9Reminders.find((r) => r.streamId === ctx.stream.streamId);
+        ok(rem, `T9 reminder derived for ${label}`);
+        eq(rem.assignee?.botId, leaderB.botId, `T9 reminder assigned to leaderB for ${label}`);
+        return rem.reminderKey;
+      };
+      const t9ApproveKey = t9ReminderKey(t9Approve, "approve path");
+      const t9RejectKey = t9ReminderKey(t9Reject, "reject path");
+      const t9SupersedeKey = t9ReminderKey(t9Supersede, "supersede path");
+      const respondAsLeaderB = async (followupId, proposalId, execId) => {
         seq += 1;
         return await tool("superfish_respond_patrol_followup", {
           followupId, outcome: "goal_formed", goalRef: { kind: "key_result", id: proposalId },
-        }, { callId: `call-lb-t9-${seq}`, agent: { id: "patrol-host-lb" } });
+        }, { callId: `call-lb-t9-${seq}`, agent: { id: execId } });
       };
-      const proposeAsLeaderB = (over) => expectOk(engine.proposeKeyResult({
-        projectKey: P1.key, title: "T9 主线B新目标提案", deliverable: "T9 交付物", visibleOutcome: "T9 可见成果", acceptance: "T9 验收标准",
-        requiredKinds: ["link"], streamId: streamB.streamId, rationale: "T9 live projection", proposedById: leaderB.botId, proposedByKind: "bot",
+      const proposeAsLeaderB = (streamId, over) => expectOk(engine.proposeKeyResult({
+        projectKey: P1.key, title: "T9 主线新目标提案", deliverable: "T9 交付物", visibleOutcome: "T9 可见成果", acceptance: "T9 验收标准",
+        requiredKinds: ["link"], streamId, rationale: "T9 live projection", proposedById: leaderB.botId, proposedByKind: "bot",
         actorId: leaderB.botId, actorKind: "bot", ...over,
       }), "T9 leaderB proposal");
       const readGoalRef = (res, label) => expectOk(res, `T9 ${label}`).goalRef;
 
       // ---- approve path: goal_formed → Owner approves → goalRef shows the LIVE active KR ----
-      let res = await http("POST", `${base1}/patrol-followups`, { reminderKey: S.reminders.B.reminderKey }, OWNER_PEER);
+      let res = await http("POST", `${base1}/patrol-followups`, { reminderKey: t9ApproveKey }, OWNER_PEER);
       eq(res.statusCode, 201, `T9 create B2: ${JSON.stringify(res.json).slice(0, 240)}`);
       const B2 = res.json.data.followup;
-      eq(B2.assigneeBotId, leaderB.botId, "B2 assigned to the active stream-B leader");
-      const propA = proposeAsLeaderB({ title: "T9 提案A：认可后 goalRef 必须转活跃 KR" });
+      eq(B2.assigneeBotId, leaderB.botId, "B2 assigned to the active leader of the fresh stream");
+      const propA = proposeAsLeaderB(t9Approve.stream.streamId, { title: "T9 提案A：认可后 goalRef 必须转活跃 KR" });
       eq(propA.status, "proposed");
-      let rr = await respondAsLeaderB(B2.followupId, propA.proposalId);
+      let rr = await respondAsLeaderB(B2.followupId, propA.proposalId, t9Approve.execId);
       eq(rr.ok, true, `T9 goal_formed via proposal A: ${JSON.stringify(rr).slice(0, 240)}`);
       eq(rr.followup.goalRef?.refType, "kr_proposal");
       eq(rr.followup.goalRef?.status, "proposed");
@@ -1683,11 +1742,11 @@ async function main() {
       eq(res.statusCode, 200, "T9 close B2");
 
       // ---- reject path: goal_formed → Owner rejects → goalRef.status becomes rejected ----
-      res = await http("POST", `${base1}/patrol-followups`, { reminderKey: S.reminders.B.reminderKey }, OWNER_PEER);
+      res = await http("POST", `${base1}/patrol-followups`, { reminderKey: t9RejectKey }, OWNER_PEER);
       eq(res.statusCode, 201, `T9 create B3: ${JSON.stringify(res.json).slice(0, 200)}`);
       const B3 = res.json.data.followup;
-      const propB = proposeAsLeaderB({ title: "T9 提案B：Owner 驳回后的 goalRef" });
-      rr = await respondAsLeaderB(B3.followupId, propB.proposalId);
+      const propB = proposeAsLeaderB(t9Reject.stream.streamId, { title: "T9 提案B：Owner 驳回后的 goalRef" });
+      rr = await respondAsLeaderB(B3.followupId, propB.proposalId, t9Reject.execId);
       eq(rr.ok, true, `T9 goal_formed via proposal B: ${JSON.stringify(rr).slice(0, 240)}`);
       res = await http("POST", `${base1}/key-result-proposals/${propB.proposalId}/reject`, { note: "T9 驳回提案 B" }, OWNER_PEER);
       eq(res.statusCode, 200, `T9 reject proposal B: ${JSON.stringify(res.json).slice(0, 200)}`);
@@ -1705,16 +1764,16 @@ async function main() {
 
       // ---- supersede path: goal_formed via revise proposal → Owner direct edit supersedes it ----
       const krSupRes = await http("POST", `${base1}/key-results`, {
-        title: "T9 待修订 KR", deliverable: "T9 d", visibleOutcome: "T9 v", acceptance: "T9 a", requiredKinds: ["link"], streamId: streamB.streamId,
+        title: "T9 待修订 KR", deliverable: "T9 d", visibleOutcome: "T9 v", acceptance: "T9 a", requiredKinds: ["link"], streamId: t9Supersede.stream.streamId,
       }, OWNER_PEER);
       eq(krSupRes.statusCode, 201, `T9 create supersede KR: ${JSON.stringify(krSupRes.json).slice(0, 200)}`);
       const krSup = krSupRes.json.data;
-      res = await http("POST", `${base1}/patrol-followups`, { reminderKey: S.reminders.B.reminderKey }, OWNER_PEER);
+      res = await http("POST", `${base1}/patrol-followups`, { reminderKey: t9SupersedeKey }, OWNER_PEER);
       eq(res.statusCode, 201, `T9 create B4: ${JSON.stringify(res.json).slice(0, 200)}`);
       const B4 = res.json.data.followup;
-      const propC = proposeAsLeaderB({ krId: krSup.krId, baseVersion: krSup.version, title: "T9 提案C：将被直接编辑 supersede" });
+      const propC = proposeAsLeaderB(t9Supersede.stream.streamId, { krId: krSup.krId, baseVersion: krSup.version, title: "T9 提案C：将被直接编辑 supersede" });
       eq(propC.kind, "revise");
-      rr = await respondAsLeaderB(B4.followupId, propC.proposalId);
+      rr = await respondAsLeaderB(B4.followupId, propC.proposalId, t9Supersede.execId);
       eq(rr.ok, true, `T9 goal_formed via proposal C: ${JSON.stringify(rr).slice(0, 240)}`);
       eq(rr.followup.goalRef?.refType, "kr_proposal");
       eq(rr.followup.goalRef?.status, "proposed");
@@ -1748,6 +1807,210 @@ async function main() {
       eq(missingRef?.refType, "kr");
       eq(missingRef?.krId, null);
       eq(missingRef?.proposalId, null);
+    });
+
+    // ═══════════════════════════════════════════════════════════════════════════════════════
+    // T10. Closed follow-ups never resurface: hidden reminder/list, refused re-create, batch
+    // skips closed keys (explicit key reports FOLLOWUP_CLOSED), all-closed batch is a clean
+    // empty result; another reminder key still creates/closes normally.
+    // ═══════════════════════════════════════════════════════════════════════════════════════
+    await test("T10. closed reminder suppression + no re-create (single/batch/all-closed) + other reminders still work", async () => {
+      const { pm } = S.bots;
+      const P5 = expectOk(engine.createProject({ name: "巡检关闭回归项目", type: "code", key: "patrol-closed" }, "owner"), "create P5");
+      const G1 = expectOk(engine.createStream({ projectKey: P5.key, name: "关闭线-G1", weight: 34, actorId: "owner" }), "create G1");
+      const G2 = expectOk(engine.createStream({ projectKey: P5.key, name: "关闭线-G2", weight: 33, actorId: "owner" }), "create G2");
+      const G3 = expectOk(engine.createStream({ projectKey: P5.key, name: "关闭线-G3", weight: 33, actorId: "owner" }), "create G3");
+      const sessPm5 = newSession("patrol-host-pm5", pm.botId, P5.projectId, null);
+      const memPm5 = assign(P5.key, pm.botId, "pm", null, sessPm5, "巡检-PM 关闭回归会话");
+      ok(memPm5 && memPm5.membershipId, "P5 PM membership provisioned");
+      dispatch.mode = "queued";
+      dispatch.reason = "";
+      const base5 = `/projects/${P5.key}`;
+      const list5 = (status) => expectOk(engine.listPatrolFollowups(P5.key, status ? { status } : undefined), `P5 list ${status ?? "active"}`);
+      const countSql = (sql, ...params2) => {
+        const db = new DatabaseSync(join(S.dir, "control.sqlite"), { readOnly: true });
+        try { return Number(db.prepare(sql).get(...params2)?.n ?? 0); } finally { db.close(); }
+      };
+      const rowCount5 = () => countSql("SELECT count(*) AS n FROM sf_patrol_followups WHERE project_id = ?", P5.projectId);
+      const msgsCount = () => countSql("SELECT count(*) AS n FROM sf_room_messages");
+      const denyClosedCount = () => countSql("SELECT count(*) AS n FROM sf_audit WHERE action = 'patrol.followup.create' AND decision = 'deny' AND reason LIKE 'FOLLOWUP_CLOSED%'");
+
+      const log5 = list5(null);
+      eq(log5.reminders.length, 3, "P5 has three actionable reminders");
+      eq(log5.followups.length, 0);
+      eq(log5.activeCount, 0);
+      const keyOf = (stream) => {
+        const rem = log5.reminders.find((r) => r.streamId === stream.streamId);
+        ok(rem, `P5 reminder for ${stream.name}`);
+        eq(rem.assignee?.botId, pm.botId, "P5 reminder falls back to PM");
+        return rem.reminderKey;
+      };
+      const g1Key = keyOf(G1);
+      const g2Key = keyOf(G2);
+      const g3Key = keyOf(G3);
+
+      // 1) create G1 → close it → hidden from reminders, closed row retained in status=all
+      let res = await http("POST", `${base5}/patrol-followups`, { reminderKey: g1Key }, OWNER_PEER);
+      eq(res.statusCode, 201, `T10 create G1: ${JSON.stringify(res.json).slice(0, 240)}`);
+      const fG1 = res.json.data.followup;
+      eq(fG1.status, "urged");
+      let active5 = list5(null);
+      eq(active5.reminders.length, 3, "active follow-up still leaves its (not yet closed) reminder actionable");
+      eq(active5.reminders.find((r) => r.reminderKey === g1Key)?.activeFollowupId, fG1.followupId, "G1 reminder links its active follow-up");
+      eq(active5.activeCount, 1);
+      eq(active5.followups.length, 1);
+
+      res = await http("POST", `${base5}/patrol-followups/${fG1.followupId}/close`, { reason: "explained_accepted", note: "T10 close G1" }, OWNER_PEER);
+      eq(res.statusCode, 200, `T10 close G1: ${JSON.stringify(res.json).slice(0, 200)}`);
+      active5 = list5(null);
+      eq(active5.reminders.length, 2, "after close G1 only the other two reminders are actionable");
+      eq(active5.reminders.some((r) => r.reminderKey === g1Key), false, "closed G1 reminder hidden in active list");
+      eq(active5.followups.length, 0, "closed G1 row absent from active followups");
+      eq(active5.activeCount, 0);
+      let all5 = list5("all");
+      eq(all5.reminders.length, 2, "closed G1 reminder hidden with status=all too");
+      eq(all5.reminders.some((r) => r.reminderKey === g1Key), false, "G1 key never returned as actionable reminder");
+      eq(all5.followups.length, 1, "closed G1 history row retained in status=all");
+      eq(all5.followups[0].followupId, fG1.followupId);
+      eq(all5.followups[0].status, "closed");
+      eq(all5.followups[0].reminderKey, g1Key);
+      eq(all5.followups[0].closedBy, "owner");
+      eq(all5.followups[0].closeReason, "explained_accepted");
+      eq(all5.activeCount, 0);
+      ok(expectOk(engine.patrolProject(P5.key), "T10 patrolProject after G1 close").streams.every((s) => Boolean(s.alert)), "derived patrol alerts stay intact after close");
+
+      // 2) re-create the closed key → FOLLOWUP_CLOSED, no row, no room message, no dispatch, deny audit
+      const rowsAfterG1 = rowCount5();
+      const msgsAfterG1 = msgsCount();
+      const callsAfterG1 = dispatch.calls.length;
+      const deniesBefore = denyClosedCount();
+      const again = engine.createPatrolFollowup({ projectKey: P5.key, reminderKey: g1Key, ...ownerOpts() });
+      expectErr(again, "FOLLOWUP_CLOSED", "engine refuses to re-create a closed reminder key");
+      ok(String(again.message ?? "").includes("该巡检待办已关闭"), "FOLLOWUP_CLOSED message text");
+      res = await http("POST", `${base5}/patrol-followups`, { reminderKey: g1Key }, OWNER_PEER);
+      eq(res.statusCode, 409, `HTTP re-create closed key 409: ${JSON.stringify(res.json).slice(0, 200)}`);
+      eq(res.json.error?.code, "FOLLOWUP_CLOSED");
+      eq(rowCount5(), rowsAfterG1, "refused single re-create writes no follow-up row");
+      eq(msgsCount(), msgsAfterG1, "refused single re-create writes no room message");
+      eq(dispatch.calls.length, callsAfterG1, "refused single re-create dispatches nothing");
+      eq(denyClosedCount(), deniesBefore + 2, "both refused single creates wrote a FOLLOWUP_CLOSED deny audit");
+      eq(list5("all").followups.length, 1, "closed G1 row count unchanged after refusals");
+
+      // 3) another reminder key (G2) still creates/closes normally after G1 was closed
+      res = await http("POST", `${base5}/patrol-followups`, { reminderKey: g2Key }, OWNER_PEER);
+      eq(res.statusCode, 201, `T10 create G2 after G1 closed: ${JSON.stringify(res.json).slice(0, 220)}`);
+      const fG2 = res.json.data.followup;
+      eq(fG2.status, "urged");
+      eq(fG2.reminderKey, g2Key);
+      res = await http("POST", `${base5}/patrol-followups/${fG2.followupId}/close`, { reason: "dismissed", note: "T10 close G2" }, OWNER_PEER);
+      eq(res.statusCode, 200, "T10 close G2");
+      active5 = list5(null);
+      eq(active5.reminders.length, 1, "only G3 reminder remains actionable");
+      eq(active5.reminders[0].reminderKey, g3Key);
+      eq(active5.reminders[0].activeFollowupId, null, "G3 has no active follow-up yet");
+      all5 = list5("all");
+      eq(all5.reminders.length, 1);
+      eq(all5.followups.length, 2, "two closed rows retained");
+      ok(all5.followups.every((f) => f.status === "closed"));
+
+      // 4) batch all:true targets only visible reminders (G3); it never re-creates G1/G2
+      const callsBeforeBatch = dispatch.calls.length;
+      const rowsBeforeBatch = rowCount5();
+      res = await http("POST", `${base5}/patrol-followups/batch`, { all: true }, OWNER_PEER);
+      eq(res.statusCode, 200, `T10 batch all after partial close: ${JSON.stringify(res.json).slice(0, 260)}`);
+      eq(res.json.ok, true);
+      let d = res.json.data;
+      eq(d.items.length, 1, "batch all only processes the single unclosed reminder");
+      eq(d.items[0].reminderKey, g3Key, "batch item is the visible G3 reminder");
+      eq(d.items[0].ok, true);
+      eq(d.items[0].deduped, false);
+      eq(d.createdCount, 1);
+      eq(d.dedupedCount, 0);
+      eq(d.failedCount, 0);
+      const fG3 = d.items[0].followup;
+      ok(fG3 && fG3.status === "urged", "G3 follow-up created and dispatched");
+      eq(fG3.reminderKey, g3Key);
+      eq(rowCount5(), rowsBeforeBatch + 1, "batch all adds exactly one row (never closed keys)");
+      eq(countSql("SELECT count(*) AS n FROM sf_patrol_followups WHERE project_id = ? AND reminder_key = ? AND status = 'closed'", P5.projectId, g1Key), 1, "G1 stays a single closed row after batch all");
+      eq(countSql("SELECT count(*) AS n FROM sf_patrol_followups WHERE project_id = ? AND reminder_key = ? AND status = 'closed'", P5.projectId, g2Key), 1, "G2 stays a single closed row after batch all");
+      eq(dispatch.calls.length, callsBeforeBatch + 1, "batch all dispatches only the new G3 message");
+      const batchMsg = expectOk(engine.getRoomMessage(fG3.messageId), "T10 batch message");
+      ok(batchMsg.refs.includes(`patrol:${g3Key}`), "batch message refs the visible G3 reminder");
+      eq(batchMsg.refs.includes(`patrol:${g1Key}`), false, "batch message never refs the closed G1 reminder");
+      eq(batchMsg.refs.includes(`patrol:${g2Key}`), false, "batch message never refs the closed G2 reminder");
+      deep([...(batchMsg.deliveryDetail?.reminderKeys ?? [])], [g3Key], "batch delivery detail carries only visible reminder keys");
+
+      // 5) explicit batch keys: closed keys report FOLLOWUP_CLOSED, active dedupe and stale unchanged
+      const rowsBeforeExplicit = rowCount5();
+      const msgsBeforeExplicit = msgsCount();
+      const callsBeforeExplicit = dispatch.calls.length;
+      res = await http("POST", `${base5}/patrol-followups/batch`, { reminderKeys: [g1Key, g2Key, g3Key, "patrol:ghost:key:open_tickets"] }, OWNER_PEER);
+      eq(res.statusCode, 200, `T10 explicit batch with closed keys: ${JSON.stringify(res.json).slice(0, 260)}`);
+      d = res.json.data;
+      eq(d.items.length, 4);
+      eq(d.items[0].reminderKey, g1Key);
+      eq(d.items[0].ok, false);
+      eq(d.items[0].code, "FOLLOWUP_CLOSED");
+      eq(d.items[0].deduped, false);
+      eq(d.items[0].followupId, null);
+      ok(String(d.items[0].message ?? "").includes("该巡检待办已关闭"));
+      eq(d.items[1].reminderKey, g2Key);
+      eq(d.items[1].ok, false);
+      eq(d.items[1].code, "FOLLOWUP_CLOSED");
+      eq(d.items[2].reminderKey, g3Key);
+      eq(d.items[2].ok, true);
+      eq(d.items[2].deduped, true);
+      eq(d.items[2].followupId, fG3.followupId);
+      eq(d.items[3].reminderKey, "patrol:ghost:key:open_tickets");
+      eq(d.items[3].ok, false);
+      eq(d.items[3].code, "REMINDER_STALE");
+      eq(d.createdCount, 0);
+      eq(d.dedupedCount, 1);
+      eq(d.failedCount, 3);
+      eq(rowCount5(), rowsBeforeExplicit, "explicit batch with closed keys writes no row");
+      eq(msgsCount(), msgsBeforeExplicit, "explicit batch with closed keys posts no room message");
+      eq(dispatch.calls.length, callsBeforeExplicit, "explicit batch with closed keys dispatches nothing");
+
+      // 6) close the last reminder → all-closed: reminders empty, batch all empty/ok
+      res = await http("POST", `${base5}/patrol-followups/${fG3.followupId}/close`, { reason: "dismissed", note: "T10 close G3" }, OWNER_PEER);
+      eq(res.statusCode, 200, "T10 close G3");
+      active5 = list5(null);
+      eq(active5.reminders.length, 0, "no actionable reminders after all three closed");
+      eq(active5.followups.length, 0);
+      eq(active5.activeCount, 0);
+      all5 = list5("all");
+      eq(all5.reminders.length, 0, "status=all returns zero actionable reminders when all keys are closed");
+      eq(all5.followups.length, 3, "all three closed rows remain listable for audit");
+      ok(all5.followups.every((f) => f.status === "closed"));
+      eq(all5.activeCount, 0);
+      const rowsAllClosed = rowCount5();
+      const msgsAllClosed = msgsCount();
+      const callsAllClosed = dispatch.calls.length;
+      res = await http("POST", `${base5}/patrol-followups/batch`, { all: true }, OWNER_PEER);
+      eq(res.statusCode, 200, `all-closed batch all must be a clean empty success: ${JSON.stringify(res.json).slice(0, 220)}`);
+      eq(res.json.ok, true);
+      d = res.json.data;
+      eq(d.items.length, 0, "all-closed batch all has no items");
+      eq(d.createdCount, 0);
+      eq(d.dedupedCount, 0);
+      eq(d.failedCount, 0);
+      eq(rowCount5(), rowsAllClosed, "all-closed batch all never re-creates closed follow-ups");
+      eq(msgsCount(), msgsAllClosed, "all-closed batch all posts no room message");
+      eq(dispatch.calls.length, callsAllClosed, "all-closed batch all dispatches nothing");
+      // explicit batch where every key is closed → every item is FOLLOWUP_CLOSED, nothing created
+      res = await http("POST", `${base5}/patrol-followups/batch`, { reminderKeys: [g1Key, g2Key, g3Key] }, OWNER_PEER);
+      eq(res.statusCode, 200, "explicit all-closed batch returns 200 with per-item codes");
+      d = res.json.data;
+      eq(d.items.length, 3);
+      ok(d.items.every((x) => x.ok === false && x.code === "FOLLOWUP_CLOSED" && x.followupId === null), "every closed key reports FOLLOWUP_CLOSED");
+      eq(d.createdCount, 0);
+      eq(d.failedCount, 3);
+      eq(rowCount5(), rowsAllClosed, "explicit all-closed batch writes no row");
+      eq(msgsCount(), msgsAllClosed, "explicit all-closed batch posts no room message");
+      eq(dispatch.calls.length, callsAllClosed, "explicit all-closed batch dispatches nothing");
+      // single create of a closed key again → still refused
+      expectErr(engine.createPatrolFollowup({ projectKey: P5.key, reminderKey: g3Key, ...ownerOpts() }), "FOLLOWUP_CLOSED", "closed G3 key still refuses single create");
+      eq(rowCount5(), rowsAllClosed, "row count unchanged after the last refusal");
     });
   } finally {
     try { handle.dispose(); } catch { /* ignore */ }

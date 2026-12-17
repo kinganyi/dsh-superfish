@@ -321,6 +321,24 @@ export interface PatrolReminderRow {
   readonly activeFollowupId: string | null;
 }
 
+/** Reminder keys that already have a closed follow-up; those reminders must never render as actionable. */
+export function closedPatrolReminderKeys(view: PatrolFollowupsViewDto): ReadonlySet<string> {
+  const keys = new Set<string>();
+  for (const followup of view.followups) {
+    if (followup.status === "closed") keys.add(followup.reminderKey);
+  }
+  return keys;
+}
+
+/**
+ * Defensive filter for stale/cached payloads from older backends: a reminder whose key has any
+ * closed follow-up is suppressed. The backend already omits these from `view.reminders`.
+ */
+export function visiblePatrolReminders(view: PatrolFollowupsViewDto): readonly PatrolReminderDto[] {
+  const closedKeys = closedPatrolReminderKeys(view);
+  return closedKeys.size === 0 ? view.reminders : view.reminders.filter((r) => !closedKeys.has(r.reminderKey));
+}
+
 /** Join derived reminders to their active follow-up (by `activeFollowupId`, falling back to `reminderKey`). */
 export function buildPatrolRows(view: PatrolFollowupsViewDto): readonly PatrolReminderRow[] {
   const byId = new Map<string, PatrolFollowupDto>();
@@ -331,7 +349,7 @@ export function buildPatrolRows(view: PatrolFollowupsViewDto): readonly PatrolRe
       activeByKey.set(followup.reminderKey, followup);
     }
   }
-  return view.reminders.map((reminder) => {
+  return visiblePatrolReminders(view).map((reminder) => {
     const linked = reminder.activeFollowupId ? byId.get(reminder.activeFollowupId) ?? null : null;
     const followup = (linked && linked.status !== "closed" ? linked : null) ?? activeByKey.get(reminder.reminderKey) ?? null;
     const projected = reminder.activeFollowupStatus ?? null;
@@ -348,7 +366,7 @@ export function buildPatrolRows(view: PatrolFollowupsViewDto): readonly PatrolRe
 
 /** Active follow-ups whose reminder is no longer derived (alert condition cleared) — still closable by the Owner. */
 export function selectOrphanActiveFollowups(view: PatrolFollowupsViewDto): readonly PatrolFollowupDto[] {
-  const reminderKeys = new Set(view.reminders.map((r) => r.reminderKey));
+  const reminderKeys = new Set(visiblePatrolReminders(view).map((r) => r.reminderKey));
   return view.followups.filter((f) => f.status !== "closed" && !reminderKeys.has(f.reminderKey));
 }
 
@@ -365,10 +383,11 @@ export interface PatrolSummaryCounts {
 }
 
 export function summarizePatrolView(view: PatrolFollowupsViewDto): PatrolSummaryCounts {
+  const reminders = visiblePatrolReminders(view);
   return {
     activeCount: view.activeCount,
-    reminderCount: view.reminders.length,
+    reminderCount: reminders.length,
     closedCount: view.followups.filter((f) => f.status === "closed").length,
-    unfollowedCount: view.reminders.filter((r) => !r.activeFollowupId).length,
+    unfollowedCount: reminders.filter((r) => !r.activeFollowupId).length,
   };
 }

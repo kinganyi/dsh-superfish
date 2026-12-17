@@ -209,7 +209,15 @@ async function main() {
     const { shouldRefreshKrDetail, shouldRefreshProjectDetail } = await import(
       pathToFileURL(join(clientPages, "projects", "krRefresh.ts")).href
     );
-    const { krCanEditDefinition, krCanReopen } = await import(
+    const {
+      KR_FORMAL_LIFECYCLES,
+      KR_VISIBLE_FORMAL_LIFECYCLES,
+      formalKrCounts,
+      isVisibleKr,
+      krCanEditDefinition,
+      krCanReopen,
+      visibleFormalKrs,
+    } = await import(
       pathToFileURL(join(clientPages, "projects", "krView.ts")).href
     );
     const {
@@ -224,9 +232,17 @@ async function main() {
     const { artifactRootRows, defaultSessionWorkspaces } = await import(
       pathToFileURL(join(clientPages, "projects", "artifactRootsView.ts")).href
     );
-    const { patrolGoalRefDisplay, patrolFollowupStatusMeta, patrolStatusMeta } = await import(
-      pathToFileURL(join(clientPages, "projects", "patrolView.ts")).href
-    );
+    const {
+      buildPatrolRows,
+      closedPatrolReminderKeys,
+      patrolGoalRefDisplay,
+      patrolFollowupStatusMeta,
+      patrolStatusMeta,
+      selectClosedFollowups,
+      selectOrphanActiveFollowups,
+      summarizePatrolView,
+      visiblePatrolReminders,
+    } = await import(pathToFileURL(join(clientPages, "projects", "patrolView.ts")).href);
     const {
       SIGNALS_PAGE_LIMIT,
       SIGNALS_FILTER_DRAIN_MAX_PAGES,
@@ -321,6 +337,118 @@ async function main() {
     assert.equal(krCanRetire("active"), true);
     assert.equal(krCanRetire("achieved"), true);
     assert.equal(krCanRetire("legacy_unreviewed"), true);
+
+    // Owner feedback (v3.1): deleted (retired) KRs leave the project-page list and totals,
+    // while storage/audit keep the retired record (retired count stays hidden for consumers).
+    assert.deepEqual([...KR_VISIBLE_FORMAL_LIFECYCLES], ["active", "pending_acceptance", "rework", "achieved"]);
+    assert.ok(KR_FORMAL_LIFECYCLES.includes("retired"), "backend-compatible formal vocabulary keeps retired for audit/history");
+    const krLifecycleFixture = [
+      { lifecycle: "active" }, { lifecycle: "pending_acceptance" }, { lifecycle: "rework" },
+      { lifecycle: "achieved" }, { lifecycle: "retired" }, { lifecycle: "legacy_unreviewed" },
+    ];
+    const lifecycleCounts = formalKrCounts(krLifecycleFixture);
+    assert.equal(lifecycleCounts.formal, 4, "formal = active+pending_acceptance+rework+achieved only");
+    assert.equal(lifecycleCounts.active, 1);
+    assert.equal(lifecycleCounts.pendingAcceptance, 1);
+    assert.equal(lifecycleCounts.rework, 1);
+    assert.equal(lifecycleCounts.achieved, 1, "achieved excludes retired");
+    assert.equal(lifecycleCounts.legacy, 1, "legacy is still counted separately");
+    assert.equal(lifecycleCounts.retired, 1, "retired stays in the hidden audit-only bucket");
+    for (const lc of ["active", "pending_acceptance", "rework", "achieved"]) {
+      assert.equal(isVisibleKr({ lifecycle: lc }), true, `${lc} must stay visible`);
+    }
+    for (const lc of ["retired", "legacy_unreviewed", "unknown", "", null, undefined]) {
+      assert.equal(isVisibleKr({ lifecycle: lc }), false, `${String(lc)} must not be a visible formal KR`);
+    }
+    assert.deepEqual(
+      visibleFormalKrs(krLifecycleFixture).map((kr) => kr.lifecycle),
+      ["active", "pending_acceptance", "rework", "achieved"],
+      "KR list keeps visible formal rows only (retired and legacy excluded)",
+    );
+    const onlyRetiredCounts = formalKrCounts([{ lifecycle: "retired" }, { lifecycle: "retired" }]);
+    assert.equal(onlyRetiredCounts.formal, 0, "retired-only project must not show a formal count");
+    assert.equal(onlyRetiredCounts.achieved, 0);
+    assert.equal(visibleFormalKrs([{ lifecycle: "retired" }]).length, 0);
+    assert.ok(
+      projectsPageSource.includes("visibleFormalKrs(projectKeyResults)")
+        && !projectsPageSource.includes('kr.lifecycle !== "legacy_unreviewed")')
+        && !projectsPageSource.includes("正式 KR = Owner 已认可的定义（含已退役）")
+        && projectsPageSource.includes("正式 KR = 当前有效且未删除的正式 KR（不含已退役）")
+        && projectsPageSource.includes("formalKrCounts(projectKeyResults)")
+        && projectsPageSource.includes('["streams","工作线 / Workstream", detail?.streams.length ?? 0,"branch"]')
+        && projectsPageSource.includes('["results","关键成果 / KeyResult",krCounts.formal,"target"]')
+        && projectsPageSource.includes("正式 ${krCounts.formal} · 已达成 ${krCounts.achieved}"),
+      "ProjectsPage must render/count only visible formal KRs (retired hidden; tab/header counts consistent)",
+    );
+    assert.ok(
+      projectsPageSource.includes("formalKrs.length === 0 && legacyKrs.length === 0 && proposedKrs.length === 0")
+        && !projectsPageSource.includes("projectKeyResults.length === 0 && proposedKrs.length === 0")
+        && projectsPageSource.includes("还没有关键成果")
+        && projectsPageSource.includes("proposedKrs.map(")
+        && projectsPageSource.includes("legacyKrs.map")
+        && projectsPageSource.includes("formalKrs.map"),
+      "only-retired projects must show the KR empty state; proposals and legacy rows must still render",
+    );
+    assert.ok(
+      !projectsPageSource.includes("删除后将从列表和计数中移除")
+        && !projectsPageSource.includes("历史与交付证据保留后台")
+        && !projectsPageSource.includes("确认生效后成为正式 KR")
+        && !projectsPageSource.includes("已从列表和计数中移除")
+        && projectsPageSource.includes("确认删除")
+        && projectsPageSource.includes("取消")
+        && projectsPageSource.includes("删除中…")
+        && projectsPageSource.includes("已删除关键成果「${data.title}」")
+        && /const handleRetireKr = \(kr: ProjectKeyResultDto\): void => \{\s*void runKrAction\([\s\S]{0,300}retireKr\(krProjectKey, kr\.krId, \{ note: KR_RETIRE_NOTE \}\)/.test(projectsPageSource)
+        && /async function runKrAction[\s\S]{0,1800}await refreshAll\(\);/.test(projectsPageSource),
+      "delete confirm is the compact 确认删除/取消 pair with no explanatory retention copy; success notice is minimal and refreshes detail",
+    );
+
+    // Owner feedback 2026-12-17 (layout): renamed headers, left-column order, first-row separator, bilingual tab fit.
+    {
+      const leftStart = projectsPageSource.indexOf('className="sf-proj-left"');
+      const goalIdx = projectsPageSource.indexOf('<section className="sf-glass sf-goal">', leftStart);
+      const logIdx = projectsPageSource.indexOf('<section className="sf-glass sf-log">', leftStart);
+      const tabsIdx = projectsPageSource.indexOf('<div className="sf-tabs" role="group" aria-label="项目跟进视图">', logIdx);
+      const krIdx = projectsPageSource.indexOf('ref={krSectionRef}', logIdx);
+      const attentionIdx = projectsPageSource.indexOf("{ownerAttentionTotal > 0 && (", leftStart);
+      const patrolIdx = projectsPageSource.indexOf("<PatrolFollowupsPanel", leftStart);
+      const rightIdx = projectsPageSource.indexOf("{/* RIGHT: Live Steering Console", leftStart);
+      assert.ok(
+        leftStart > 0 && goalIdx > leftStart && goalIdx < logIdx && logIdx < tabsIdx && tabsIdx < krIdx
+          && krIdx < attentionIdx && attentionIdx < patrolIdx && patrolIdx < rightIdx,
+        "left column order must be goal → sf-log (tabs + streams/results + KR) → attention section → PatrolFollowupsPanel",
+      );
+      assert.ok(
+        projectsPageSource.includes("项目目标 / Objective")
+          && projectsPageSource.includes('<strong style={{ fontSize: 13, fontWeight: 700 }}>关键成果 / KeyResult</strong>')
+          && projectsPageSource.includes('["streams","工作线 / Workstream", detail?.streams.length ?? 0,"branch"]')
+          && projectsPageSource.includes('["results","关键成果 / KeyResult",krCounts.formal,"target"]')
+          && !projectsPageSource.includes("分支工作线")
+          && !projectsPageSource.includes("整体进度"),
+        "owner-facing labels must be 项目目标 / Objective, 工作线 / Workstream and 关键成果 / KeyResult (no old labels)",
+      );
+      assert.ok(
+        projectsPageSource.includes("function krRowBorderTop(index: number): string {")
+          && projectsPageSource.includes('return index === 0 ? "none" : "1px solid var(--sf-hairline)";')
+          && /formalKrs\.map\(\(kr, index\) =>[\s\S]{0,1400}borderTop: krRowBorderTop\(index\)/.test(projectsPageSource)
+          && /legacyKrs\.map\(\(kr, index\) =>[\s\S]{0,1400}borderTop: krRowBorderTop\(index\)/.test(projectsPageSource)
+          && !projectsPageSource.includes('borderTop: "1px solid var(--sf-hairline)"')
+          && !projectsPageSource.includes('borderTop: "1px dashed var(--sf-hairline)"'),
+        "first row of each KR group draws no top border; later rows keep the hairline; legacy group has no dashed top border",
+      );
+      const projectStylesSource = readFileSync(join(PLUGIN_DIR, "src/client/pages/projects/styles.ts"), "utf8");
+      assert.ok(
+        projectStylesSource.includes(".sf-log > .sf-tabs > .sf-tab { flex:0 0 auto; white-space:nowrap; }")
+          && projectStylesSource.includes(".sf-log > .sf-tabs { padding:6px 16px 0; gap:8px 12px; }"),
+        "bilingual project tabs must stay single-line and non-shrinking so both tabs and the right-side action stay on one row",
+      );
+      assert.ok(
+        !projectsPageSource.includes("已删除的关键成果不再显示")
+          && projectsPageSource.includes("还没有关键成果。AI 起草 KR 提案后会出现在这里等待你认可；正式 KR 的交付证据也可以直接在这里验收。")
+          && projectsPageSource.includes("`${legacyKrs.length} 项旧版 KR 待补审`"),
+        "empty state and legacy heading must keep only functional guidance (no deleted/history/retention explanations)",
+      );
+    }
 
     // 成果区目录 view helpers: dedupe session cwd (case/slash-insensitive) and extra roots.
     const workspaces = defaultSessionWorkspaces([
@@ -438,6 +566,108 @@ async function main() {
         && patrolPanelSource.includes("patrolFollowupStatusMeta(row.activeStatus, followup?.goalRef ?? null)"),
       "PatrolFollowupsPanel must render badges through the goalRef-aware status helper",
     );
+
+    // Owner feedback v3.1 (closed patrol): closed reminders/follow-ups never render as actionable,
+    // and the panel shows no closed-history section and no closed-count badge (rows stay in DB/API).
+    {
+      const builtPatrolClient = readFileSync(join(PLUGIN_DIR, "lib", "client.js"), "utf8");
+      const rem = (key, extra = {}) => ({
+        reminderKey: key, kind: "patrol_alert", alertKind: "not_started", streamId: "s1",
+        streamName: "主线", summary: "尚未同步时间线任务树", snapshot: {},
+        assignee: { role: "pm", botId: "b1", botName: "PM" },
+        activeFollowupId: null, activeFollowupStatus: null, ...extra,
+      });
+      const fu = (id, key, status, extra = {}) => ({
+        followupId: id, projectId: "p1", streamId: "s1", streamName: "主线",
+        reminderKey: key, reminderKind: "patrol_alert", conditionKey: key,
+        kind: "patrol_alert", summary: "尚未同步时间线任务树", snapshot: {}, assignee: null,
+        assigneeRole: "pm", assigneeMembershipId: null, assigneeBotId: "b1", assigneeBotName: "PM", assigneeSessionUid: null,
+        roomId: null, status, goalRefKind: null, goalRefId: null, goalRef: null, explanation: "",
+        responseByBotId: null, responseAt: null, responseMessageId: null, messageId: null, threadId: null,
+        urgeCount: 1, lastUrgedAt: null, lastDeliveryStatus: "queued", lastError: null,
+        closeReason: null, closeNote: "", createdBy: "owner", createdAt: "2026-12-17T00:00:00.000Z",
+        updatedAt: "2026-12-17T00:00:00.000Z", closedBy: null, closedAt: null, urges: [],
+      });
+      const closedFu = (id, key) => fu(id, key, "closed", {
+        closeReason: "dismissed", closedBy: "owner", closedAt: "2026-12-17T01:00:00.000Z",
+      });
+      // Simulates an old/cached backend that still returns the closed reminder next to its closed row.
+      const stale = {
+        projectId: "p1", projectKey: "proj", projectName: "项目", statusFilter: "all",
+        reminders: [rem("k-closed"), rem("k-open", { activeFollowupId: "f-open", activeFollowupStatus: "urged" })],
+        followups: [closedFu("f-closed", "k-closed"), fu("f-open", "k-open", "urged")],
+        activeCount: 1, generatedAt: "2026-12-17T02:00:00.000Z",
+      };
+      assert.deepEqual([...closedPatrolReminderKeys(stale)], ["k-closed"]);
+      assert.deepEqual(
+        visiblePatrolReminders(stale).map((r) => r.reminderKey),
+        ["k-open"],
+        "closed-key reminders are suppressed from visible reminders",
+      );
+      const rows = buildPatrolRows(stale);
+      assert.deepEqual(rows.map((r) => r.reminder.reminderKey), ["k-open"], "buildPatrolRows only joins visible reminders");
+      assert.equal(rows[0].activeStatus, "urged");
+      assert.equal(rows[0].activeFollowupId, "f-open");
+      assert.deepEqual(
+        selectClosedFollowups(stale).map((f) => f.followupId),
+        ["f-closed"],
+        "closed rows stay available to audit helpers even though the panel does not render them",
+      );
+      const onlyClosed = {
+        ...stale,
+        reminders: [rem("k-closed")],
+        followups: [closedFu("f-closed", "k-closed")],
+        activeCount: 0,
+      };
+      assert.equal(visiblePatrolReminders(onlyClosed).length, 0, "a closed-only view exposes zero visible reminders");
+      const summaryClosed = summarizePatrolView(onlyClosed);
+      assert.equal(summaryClosed.reminderCount, 0, "reminderCount counts visible reminders only");
+      assert.equal(summaryClosed.unfollowedCount, 0, "unfollowedCount counts visible reminders only");
+      assert.equal(summaryClosed.closedCount, 1, "closed rows stay countable for audit helpers");
+      assert.equal(summaryClosed.activeCount, 0);
+      assert.equal(summarizePatrolView(stale).reminderCount, 1);
+      assert.equal(summarizePatrolView(stale).unfollowedCount, 0);
+      // An active follow-up whose reminder is suppressed is still closable as an orphan.
+      const orphanView = {
+        ...stale,
+        reminders: [rem("k-closed")],
+        followups: [closedFu("f-closed2", "k-closed"), fu("f-active-orphan", "k-closed", "urged")],
+        activeCount: 1,
+      };
+      assert.deepEqual(
+        selectOrphanActiveFollowups(orphanView).map((f) => f.followupId),
+        ["f-active-orphan"],
+        "suppressed reminders leave active rows orphan-closable",
+      );
+      // A normal active view keeps working unchanged.
+      const openOnly = {
+        ...stale,
+        reminders: [rem("k-open", { activeFollowupId: "f-open", activeFollowupStatus: "urged" })],
+        followups: [fu("f-open", "k-open", "urged")],
+      };
+      assert.deepEqual(visiblePatrolReminders(openOnly).map((r) => r.reminderKey), ["k-open"]);
+      assert.equal(summarizePatrolView(openOnly).unfollowedCount, 0);
+
+      assert.ok(
+        patrolPanelSource.includes("visiblePatrolReminders(")
+          && patrolPanelSource.includes("const reminderCount = visibleReminders.length;")
+          && patrolPanelSource.includes("visibleReminders.length === 0")
+          && patrolPanelSource.includes("rows.map((row) => renderReminderRow(row))"),
+        "PatrolFollowupsPanel must use visible reminders for header count, empty state and rows",
+      );
+      for (const marker of ["已关闭历史", "已关闭 ${closedCount}", "sf-patrol-closed", "selectClosedFollowups", "closedFollowups"]) {
+        assert.equal(patrolPanelSource.includes(marker), false, `PatrolFollowupsPanel must not render/call closed-history UI: ${marker}`);
+        assert.equal(builtPatrolClient.includes(marker), false, `built client.js must not contain closed-history UI marker: ${marker}`);
+      }
+      assert.ok(
+        !patrolPanelSource.includes("view.reminders")
+          && !patrolPanelSource.includes("sf-patrol-history")
+          && !patrolPanelSource.includes("sf-patrol-closed")
+          && !patrolPanelSource.includes("已关闭 ${closedCount}")
+          && !patrolPanelSource.includes("{closedCount > 0 && <CoordTag"),
+        "PatrolFollowupsPanel must not keep raw reminder counts, closed-history CSS, or a closed-count badge",
+      );
+    }
 
     // P2-5: kind filter drains all remaining pages (limit 100, capped, guarded, retryable).
     assert.equal(SIGNALS_PAGE_LIMIT, 100);

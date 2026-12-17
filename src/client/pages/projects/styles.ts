@@ -23,7 +23,9 @@ export const projectStyles = `
 .sf-goaltext button:hover { color:var(--sf-zone-accent); }
 .sf-counts { font-size:12px; color:var(--sf-ink-3); justify-content:flex-start; flex-wrap:wrap; gap:4px 18px; }
 .sf-counts b { color:var(--sf-ink); }
-.sf-log > .sf-tabs { padding:6px 16px 0; }
+.sf-log > .sf-tabs { padding:6px 16px 0; gap:8px 12px; }
+.sf-log > .sf-tabs > .sf-tab { flex:0 0 auto; white-space:nowrap; }
+.sf-log > .sf-tabs > .sf-stream-actions { min-width:0; }
 .sf-log .sf-tab[data-current=true] { color:var(--sf-zone-accent); }
 .sf-log .sf-tab[data-current=true]::after { transform:scaleX(1); }
 .sf-log .sf-tab small { min-width:2ch; text-align:left; font-size:12px; }

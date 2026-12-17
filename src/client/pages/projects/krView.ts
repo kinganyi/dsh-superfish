@@ -38,6 +38,28 @@ export const KR_FORMAL_LIFECYCLES: readonly KrLifecycleDto[] = [
   "retired",
 ];
 
+/**
+ * Display-only vocabulary for the project page's live key-result list and its
+ * formal/achieved counts. Retired (Owner-deleted) KRs remain in storage, audit,
+ * history and API responses, but never render as current results or inflate
+ * `formal` / `achieved` (see `formalKrCounts`).
+ */
+export const KR_VISIBLE_FORMAL_LIFECYCLES: readonly KrLifecycleDto[] = [
+  "active",
+  "pending_acceptance",
+  "rework",
+  "achieved",
+];
+
+export function isVisibleKr(kr: { readonly lifecycle?: string | null }): boolean {
+  return KR_VISIBLE_FORMAL_LIFECYCLES.includes((kr.lifecycle ?? "") as KrLifecycleDto);
+}
+
+/** Current (non-legacy, non-retired) formal KRs rendered on the project page. */
+export function visibleFormalKrs<T extends { readonly lifecycle?: string | null }>(krs: readonly T[]): T[] {
+  return krs.filter(isVisibleKr);
+}
+
 /** Mirrors the storage `reopenKrRow` allow-list (Owner-only reopen back to active). */
 export const KR_REOPENABLE_LIFECYCLES: readonly KrLifecycleDto[] = [
   "pending_acceptance",
@@ -199,7 +221,12 @@ export function latestKrDelivery<T extends { readonly krId: string; readonly cre
   return best;
 }
 
-/** Formal (Owner-recognised) KRs exclude legacy_unreviewed rows. */
+/**
+ * Counts shown on the project page. `formal` / `achieved` include only visible
+ * formal KRs (`KR_VISIBLE_FORMAL_LIFECYCLES`): Owner-deleted `retired` rows are
+ * excluded from live totals and only kept in the separate `retired` bucket.
+ * `legacy_unreviewed` rows still count in `legacy` only.
+ */
 export function formalKrCounts(krs: ReadonlyArray<{ readonly lifecycle?: string | null }>): {
   readonly formal: number;
   readonly legacy: number;
@@ -222,12 +249,16 @@ export function formalKrCounts(krs: ReadonlyArray<{ readonly lifecycle?: string 
       legacy += 1;
       continue;
     }
+    if (lc === "retired") {
+      retired += 1;
+      continue;
+    }
+    if (!isVisibleKr(kr)) continue;
     formal += 1;
     if (lc === "achieved") achieved += 1;
     else if (lc === "pending_acceptance") pendingAcceptance += 1;
     else if (lc === "rework") rework += 1;
     else if (lc === "active") active += 1;
-    else if (lc === "retired") retired += 1;
   }
   return { formal, legacy, achieved, pendingAcceptance, rework, active, retired };
 }
