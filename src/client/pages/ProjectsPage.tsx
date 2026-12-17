@@ -53,6 +53,7 @@ import {
   krRequiredKindsLabel,
   krValidationReason,
   latestKrDelivery,
+  visibleFormalKrs,
 } from "./projects/krView.ts";
 import {
   KR_DELIVERY_REJECT_NOTE,
@@ -473,7 +474,8 @@ export function ProjectsPage(props: {
   const projectKeyResults = detail?.keyResults ?? [];
   const krCounts = formalKrCounts(projectKeyResults);
   const krDeliveries = detail?.krDeliveries ?? [];
-  const formalKrs = projectKeyResults.filter((kr) => kr.lifecycle !== "legacy_unreviewed");
+  // Owner-deleted (retired) KRs stay in storage/audit but leave the live list and totals.
+  const formalKrs = visibleFormalKrs(projectKeyResults);
   const legacyKrs = projectKeyResults.filter((kr) => kr.lifecycle === "legacy_unreviewed");
   // Proposed KR definitions are handled inline below; the count still comes from summarizeOwnerAttention.
   const proposedKrs = pendingProposalList(detail?.krProposals);
@@ -564,7 +566,7 @@ export function ProjectsPage(props: {
     void runKrAction(
       `kr-retire:${kr.krId}`,
       () => retireKr(krProjectKey, kr.krId, { note: KR_RETIRE_NOTE }),
-      (data) => `已删除关键成果「${data.title}」：历史与交付证据保留，不计达成`,
+      (data) => `已删除关键成果「${data.title}」：已从列表和计数中移除，历史与交付证据保留后台`,
     );
   };
 
@@ -820,7 +822,7 @@ export function ProjectsPage(props: {
                   </button>
 
                   <strong style={{ fontSize: 13, fontWeight: 700 }}>关键成果</strong>
-                  <CoordTag title="正式 KR = Owner 已认可的定义（含已退役）；仅 Owner 验收交付后才计已达成">
+                  <CoordTag title="正式 KR = 当前有效且未删除的正式 KR（不含已退役）；仅 Owner 验收交付后才计已达成">
                     {`正式 ${krCounts.formal} · 已达成 ${krCounts.achieved}`}
                   </CoordTag>
                   <CoordTag title="KR 提案须经 Owner 认可后才成为正式 KR">
@@ -840,9 +842,9 @@ export function ProjectsPage(props: {
 
               {krExpanded && (
                 <div style={{ padding: "4px 13px 8px" }}>
-                  {projectKeyResults.length === 0 && proposedKrs.length === 0 ? (
+                  {formalKrs.length === 0 && legacyKrs.length === 0 && proposedKrs.length === 0 ? (
                     <div style={{ padding: "10px 0", fontSize: 13, color: "var(--sf-ink-3)", lineHeight: 1.6 }}>
-                      还没有关键成果。AI 起草 KR 提案后会出现在这里等待你认可；正式 KR 的交付证据也可以直接在这里验收。
+                      还没有关键成果。{krCounts.retired > 0 && "已删除的关键成果不再显示，历史与交付证据保留后台。"}AI 起草 KR 提案后会出现在这里等待你认可；正式 KR 的交付证据也可以直接在这里验收。
                     </div>
                   ) : (
                     <>
@@ -982,6 +984,9 @@ export function ProjectsPage(props: {
                                 ))}
                                 {krCanRetire(kr.lifecycle) && (krConfirm === retireKey ? (
                                   <>
+                                    <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
+                                      删除后将从列表和计数中移除，历史与交付证据保留后台。
+                                    </span>
                                     <button
                                       type="button"
                                       className="sf-btn sf-btn-danger sf-btn-sm"
@@ -1005,7 +1010,7 @@ export function ProjectsPage(props: {
                                     className="sf-btn sf-btn-sm"
                                     disabled={krBusy !== null}
                                     onClick={() => setKrConfirm(retireKey)}
-                                    title="软删除：历史与交付证据保留，不计达成"
+                                    title="删除后将从列表和计数中移除，历史与交付证据保留后台"
                                   >
                                     删除
                                   </button>
@@ -1121,6 +1126,9 @@ export function ProjectsPage(props: {
                                   </button>
                                   {krConfirm === retireKey ? (
                                     <>
+                                      <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>
+                                        删除后将从列表和计数中移除，历史与交付证据保留后台。
+                                      </span>
                                       <button
                                         type="button"
                                         className="sf-btn sf-btn-danger sf-btn-sm"
@@ -1144,7 +1152,7 @@ export function ProjectsPage(props: {
                                       className="sf-btn sf-btn-sm"
                                       disabled={krBusy !== null}
                                       onClick={() => setKrConfirm(retireKey)}
-                                      title="软删除：历史与交付证据保留，不计达成"
+                                      title="删除后将从列表和计数中移除，历史与交付证据保留后台"
                                     >
                                       删除
                                     </button>

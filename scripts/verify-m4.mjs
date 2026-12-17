@@ -209,7 +209,15 @@ async function main() {
     const { shouldRefreshKrDetail, shouldRefreshProjectDetail } = await import(
       pathToFileURL(join(clientPages, "projects", "krRefresh.ts")).href
     );
-    const { krCanEditDefinition, krCanReopen } = await import(
+    const {
+      KR_FORMAL_LIFECYCLES,
+      KR_VISIBLE_FORMAL_LIFECYCLES,
+      formalKrCounts,
+      isVisibleKr,
+      krCanEditDefinition,
+      krCanReopen,
+      visibleFormalKrs,
+    } = await import(
       pathToFileURL(join(clientPages, "projects", "krView.ts")).href
     );
     const {
@@ -321,6 +329,63 @@ async function main() {
     assert.equal(krCanRetire("active"), true);
     assert.equal(krCanRetire("achieved"), true);
     assert.equal(krCanRetire("legacy_unreviewed"), true);
+
+    // Owner feedback (v3.1): deleted (retired) KRs leave the project-page list and totals,
+    // while storage/audit keep the retired record (retired count stays hidden for consumers).
+    assert.deepEqual([...KR_VISIBLE_FORMAL_LIFECYCLES], ["active", "pending_acceptance", "rework", "achieved"]);
+    assert.ok(KR_FORMAL_LIFECYCLES.includes("retired"), "backend-compatible formal vocabulary keeps retired for audit/history");
+    const krLifecycleFixture = [
+      { lifecycle: "active" }, { lifecycle: "pending_acceptance" }, { lifecycle: "rework" },
+      { lifecycle: "achieved" }, { lifecycle: "retired" }, { lifecycle: "legacy_unreviewed" },
+    ];
+    const lifecycleCounts = formalKrCounts(krLifecycleFixture);
+    assert.equal(lifecycleCounts.formal, 4, "formal = active+pending_acceptance+rework+achieved only");
+    assert.equal(lifecycleCounts.active, 1);
+    assert.equal(lifecycleCounts.pendingAcceptance, 1);
+    assert.equal(lifecycleCounts.rework, 1);
+    assert.equal(lifecycleCounts.achieved, 1, "achieved excludes retired");
+    assert.equal(lifecycleCounts.legacy, 1, "legacy is still counted separately");
+    assert.equal(lifecycleCounts.retired, 1, "retired stays in the hidden audit-only bucket");
+    for (const lc of ["active", "pending_acceptance", "rework", "achieved"]) {
+      assert.equal(isVisibleKr({ lifecycle: lc }), true, `${lc} must stay visible`);
+    }
+    for (const lc of ["retired", "legacy_unreviewed", "unknown", "", null, undefined]) {
+      assert.equal(isVisibleKr({ lifecycle: lc }), false, `${String(lc)} must not be a visible formal KR`);
+    }
+    assert.deepEqual(
+      visibleFormalKrs(krLifecycleFixture).map((kr) => kr.lifecycle),
+      ["active", "pending_acceptance", "rework", "achieved"],
+      "KR list keeps visible formal rows only (retired and legacy excluded)",
+    );
+    const onlyRetiredCounts = formalKrCounts([{ lifecycle: "retired" }, { lifecycle: "retired" }]);
+    assert.equal(onlyRetiredCounts.formal, 0, "retired-only project must not show a formal count");
+    assert.equal(onlyRetiredCounts.achieved, 0);
+    assert.equal(visibleFormalKrs([{ lifecycle: "retired" }]).length, 0);
+    assert.ok(
+      projectsPageSource.includes("visibleFormalKrs(projectKeyResults)")
+        && !projectsPageSource.includes('kr.lifecycle !== "legacy_unreviewed")')
+        && !projectsPageSource.includes("正式 KR = Owner 已认可的定义（含已退役）")
+        && projectsPageSource.includes("正式 KR = 当前有效且未删除的正式 KR（不含已退役）")
+        && projectsPageSource.includes("formalKrCounts(projectKeyResults)")
+        && projectsPageSource.includes('["results","关键成果",krCounts.formal,"target"]')
+        && projectsPageSource.includes("正式 ${krCounts.formal} · 已达成 ${krCounts.achieved}"),
+      "ProjectsPage must render/count only visible formal KRs (retired hidden; tab/header counts consistent)",
+    );
+    assert.ok(
+      projectsPageSource.includes("formalKrs.length === 0 && legacyKrs.length === 0 && proposedKrs.length === 0")
+        && !projectsPageSource.includes("projectKeyResults.length === 0 && proposedKrs.length === 0")
+        && projectsPageSource.includes("还没有关键成果")
+        && projectsPageSource.includes("proposedKrs.map(")
+        && projectsPageSource.includes("legacyKrs.map")
+        && projectsPageSource.includes("formalKrs.map"),
+      "only-retired projects must show the KR empty state; proposals and legacy rows must still render",
+    );
+    assert.ok(
+      projectsPageSource.includes("删除后将从列表和计数中移除，历史与交付证据保留后台")
+        && /const handleRetireKr = \(kr: ProjectKeyResultDto\): void => \{\s*void runKrAction\([\s\S]{0,300}retireKr\(krProjectKey, kr\.krId, \{ note: KR_RETIRE_NOTE \}\)/.test(projectsPageSource)
+        && /async function runKrAction[\s\S]{0,1800}await refreshAll\(\);/.test(projectsPageSource),
+      "delete confirm must state list/count removal + history/evidence retention; success refreshes detail",
+    );
 
     // 成果区目录 view helpers: dedupe session cwd (case/slash-insensitive) and extra roots.
     const workspaces = defaultSessionWorkspaces([
