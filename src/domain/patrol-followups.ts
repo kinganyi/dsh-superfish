@@ -122,8 +122,15 @@ export interface PatrolFollowupsView {
   readonly projectKey: string;
   readonly projectName: string;
   readonly statusFilter: "active" | "all";
+  /**
+   * Actionable (not closed) derived reminders. A reminder whose `reminderKey` already has a
+   * closed follow-up is omitted; closed rows remain in `followups` (status=all) for audit only
+   * and are not shown in the patrol panel.
+   */
   readonly reminders: readonly PatrolReminder[];
+  /** Follow-up rows: active rows for status=active; all rows including closed history for status=all. */
   readonly followups: readonly PatrolFollowupView[];
+  /** Number of active (non-closed) follow-up rows; independent of the closed-key reminder filter. */
   readonly activeCount: number;
   readonly generatedAt: string;
 }
