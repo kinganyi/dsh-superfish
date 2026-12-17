@@ -90,13 +90,12 @@ function StreamGroup({ stream, sessions, bots, manage, openSession, variant = "s
   // Project details cap the session list; the stream's aggregate covers every session.
   const sessionCount = Math.max(stream?.sessionCount ?? 0, sessions.length);
   const filtering = Boolean(query || filter);
-  return <section className="sf-stream" data-unlinked={!stream && !isPm} data-pm={isPm ? "true" : undefined} data-open={expanded}>
+  return <section className="sf-stream" data-unlinked={!stream && !isPm} data-open={expanded}>
     <div className="sf-stream-head">
       <button type="button" title={title} aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
         <ChevronRightIcon size={15} rotated={expanded} />
-        <Glyph name={isPm ? "users" : stream ? "branch" : "chat"} />
+        <Glyph name={stream ? "branch" : "chat"} />
         <strong>{title}</strong>
-        {isPm && <Badge tone="accent">项目级</Badge>}
         {stream?.status === "archived" && <Badge tone="neutral">已归档</Badge>}
         <span className="sf-stream-count">{sessionCount} 个会话</span>
         {progress && <b className="sf-stream-pct" data-blocked={progress.blockedLeaves > 0}

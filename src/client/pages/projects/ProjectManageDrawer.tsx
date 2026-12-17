@@ -2,7 +2,7 @@ import { BusyLabel } from "../../components/BusyLabel.tsx";
 /**
  * 项目资产与治理抽屉 (`v2/src/client/pages/projects/ProjectManageDrawer.tsx`)。
  *
- * 承载所有管理、创建、编辑、岗位花名册、目录关联、会话归属、目标文档与关键成果维护能力，
+ * 承载所有管理、创建、编辑、岗位花名册、目录关联、会话归属、目标文档与成果区目录配置能力，
  * 保证零功能丢失，同时让主视图保持极致纯净、聚焦「目标 / 分支线进度 / 待处理 / 项目推进组」。
  * 全部采用全站统一交互原语：`SfGlassDrawer` + `SfSelect` + `SfConfirmAction` + `SfInlineEdit`。
  */
@@ -28,7 +28,7 @@ import {
 } from "../../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
 import { GoalBlock } from "./GoalBlock.tsx";
-import { KrGovernancePanel } from "./KrGovernancePanel.tsx";
+import { ArtifactRootsPanel } from "./ArtifactRootsPanel.tsx";
 import { ProjectRosterBar } from "./ProjectRosterBar.tsx";
 import { classifySessionScope } from "./sessionScope.ts";
 
@@ -346,7 +346,7 @@ export function ProjectManageDrawer(props: {
     { id: "goal", label: "目标" },
     { id: "roster", label: "花名册" },
     { id: "streams", label: "分支线" },
-    { id: "krs", label: "关键成果" },
+    { id: "krs", label: "成果区目录" },
     { id: "sessions", label: `会话归属` },
     { id: "roots", label: "目录" },
     { id: "settings", label: "设置" },
@@ -358,7 +358,7 @@ export function ProjectManageDrawer(props: {
       width={800}
       coord={isCreateMode ? "NEW" : detail?.project.key.toUpperCase()}
       title={isCreateMode ? "新建项目" : `${detail?.project.name ?? "项目"} · 项目管理`}
-      subtitle={isCreateMode ? "创建新项目并指定默认统筹 BOT" : "目标文档、花名册、分支线、关键成果、会话归属与目录"}
+      subtitle={isCreateMode ? "创建新项目并指定默认统筹 BOT" : "目标文档、花名册、分支线、成果区目录、会话归属与目录"}
       onClose={props.onClose}
     >
       {!isCreateMode && detail && (
@@ -586,13 +586,11 @@ export function ProjectManageDrawer(props: {
         </div>
       )}
 
-      {/* ── Key Results Management (v3.1 lifecycle-only governance panel; no legacy status/progress writes) ── */}
+      {/* ── 成果区目录配置（KR 的认可/验收/删除已在项目页外部直接操作） ── */}
       {!isCreateMode && detail && props.tab === "krs" && (
-        <KrGovernancePanel
+        <ArtifactRootsPanel
           projectKey={detail.project.key}
           detail={detail}
-          bots={props.bots}
-          onChanged={props.onRefresh}
           onRefresh={props.onRefresh}
           onNotice={props.onNotice}
           onError={props.onError}

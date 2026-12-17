@@ -28,12 +28,6 @@ export const streamStyles = `
 .sf-stream[data-unlinked=true] .sf-stream-head strong { font-size:13px; color:var(--sf-ink-2); }
 .sf-stream[data-unlinked=true] .sf-stream-head:is(:hover,:focus-within) strong { color:var(--sf-zone-accent); }
 .sf-stream[data-unlinked=true] .sf-stream-count { margin-left:auto; }
-.sf-stream[data-pm=true] { position:relative; }
-.sf-stream[data-pm=true]::before { content:""; position:absolute; left:0; top:8px; bottom:8px; width:3px; border-radius:2px; background:var(--sf-zone-accent); opacity:.55; }
-.sf-stream[data-pm=true] .sf-stream-head { background:var(--sf-zone-soft); }
-.sf-stream[data-pm=true] .sf-stream-head strong { color:var(--sf-zone-accent); font-weight:700; }
-.sf-stream[data-pm=true] .sf-stream-head button > svg:nth-child(2) { color:var(--sf-zone-accent); }
-.sf-stream[data-pm=true] .sf-stream-count { margin-left:auto; }
 .sf-stream-children { margin-left:calc(var(--inset) + 7px); border-left:1px solid var(--sf-zone-line); }
 .sf-stream-caption { padding:12px var(--inset) 0; color:var(--sf-ink-3); font-size:12px; overflow-wrap:anywhere; }
 .sf-streams .sf-logbar,.sf-streams .sf-logbar label,.sf-streams .sf-logrow,.sf-streams .sf-logstate { display:flex; align-items:center; gap:8px; }
