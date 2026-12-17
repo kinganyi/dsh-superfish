@@ -2,7 +2,10 @@
  * M1 Storage Delegate — Projects, Goals, Streams, Sessions, Presence, Timelines & Rooms.
  * Uses `SqlDatabase` passed from `SqliteStorage` (never imports `node:sqlite` directly).
  */
+import { realpathSync, statSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { nextId, nowIso } from "../domain/ids.ts";
+import { comparablePathKey } from "../domain/path-utils.ts";
 import { detectScopeOverlaps } from "../domain/presence-scope.ts";
 import { isRoleRetirementCloseReason } from "../domain/role-retirement.ts";
 import {
@@ -397,6 +400,75 @@ export class M1ProjectsStore {
 
   listProjectRoots(projectId: string): readonly ProjectRootView[] {
     return this.readProjectRoots(projectId);
+  }
+
+  /**
+   * v3.1 KR evidence: materialize a session's own workspace cwd as a real `sf_project_roots`
+   * row so `sf_kr_deliveries.root_id` FK + CHECK constraints hold without an Owner pre-binding.
+   * - Only an existing, absolute, real directory qualifies (realpath resolves junctions/symlinks).
+   * - Idempotent by project + normalized path (Windows case/separator-insensitive): an existing
+   *   row is reused regardless of its purpose; otherwise a purpose='artifacts' row is inserted.
+   * - Never mutates/deletes an explicit root owned by the Owner; `removeProjectRoot` still works
+   *   and the root is simply re-materialized on the next submit/accept/reverify.
+   */
+  ensureSessionWorkspaceRoot(projectId: string, rawPath: string, label = "会话工作区"): ProjectRootView | null {
+    const input = typeof rawPath === "string" ? rawPath.trim() : "";
+    if (!input || input.includes("\0") || !isAbsolute(input)) return null;
+    let realDir: string;
+    try {
+      realDir = realpathSync(input);
+      if (!statSync(realDir).isDirectory()) return null;
+    } catch {
+      return null;
+    }
+    const normPath = normalizePathString(realDir);
+    const pathKey = comparablePathKey(normPath);
+    if (!pathKey) return null;
+    const pid = typeof projectId === "string" ? projectId.trim() : "";
+    if (!pid) return null;
+    return inImmediateTx(this.db, () => {
+      const proj = this.db.prepare("SELECT project_id FROM sf_projects WHERE project_id = ?").get(pid);
+      if (!proj) return null;
+      const existing = this.readProjectRoots(pid).find((r) => comparablePathKey(r.path) === pathKey);
+      if (existing) return existing;
+      const rootId = nextId("projectRoot");
+      this.db
+        .prepare(
+          `INSERT INTO sf_project_roots (root_id, project_id, stream_id, path, label, added_by, created_at, purpose)
+           VALUES (?, ?, NULL, ?, ?, 'system:session-workspace', ?, 'artifacts')`,
+        )
+        .run(rootId, pid, normPath, (label ?? "").trim() || "会话工作区", nowIso());
+      return this.readProjectRoots(pid).find((r) => r.rootId === rootId) ?? null;
+    });
+  }
+
+  /**
+   * v3.1 KR evidence: every project-bound session's cwd (active / idle / opening first, then
+   * closed / lost and host-archived history — past outputs stay reachable), deduped by normalized
+   * path. Rows with empty cwd are skipped; existence is checked later by ensureSessionWorkspaceRoot.
+   */
+  listProjectSessionWorkspaceCwds(projectId: string): readonly string[] {
+    const pid = typeof projectId === "string" ? projectId.trim() : "";
+    if (!pid) return [];
+    const rows = this.db
+      .prepare(
+        `SELECT cwd FROM sf_sessions
+          WHERE project_id = ? AND cwd IS NOT NULL AND length(trim(cwd)) > 0
+          ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'opening' THEN 1 WHEN 'idle' THEN 2 ELSE 3 END,
+                   COALESCE(last_seen_at, opened_at) DESC, session_uid ASC`,
+      )
+      .all(pid);
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const row of rows) {
+      const cwd = String(row.cwd ?? "").trim();
+      if (!cwd) continue;
+      const key = comparablePathKey(cwd);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(cwd);
+    }
+    return out;
   }
 
   /** Mutation readback is one stream. Avoid fetching all streams and doing two reads per sibling. */

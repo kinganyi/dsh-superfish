@@ -143,6 +143,7 @@ import {
   type KrProposalEdits,
   type KrProposalStatus,
   type KrProposalView,
+  type KrVerificationRoot,
 } from "./kr-governance.ts";
 
 function mapRoleProvisionError(err: unknown): DomainResult<ProjectMembershipView> {
@@ -265,7 +266,7 @@ import type {
   VaultTrashEntryView,
 } from "./vault-push.ts";
 import { resolveMemoryScope, type MemoryScopeKind } from "./memory-scope.ts";
-import { hasPathTraversal } from "./path-utils.ts";
+import { comparablePathKey, hasPathTraversal } from "./path-utils.ts";
 import { measureAll, type TimelineTaskInput } from "./timeline.ts";
 import {
   errResult,
@@ -1722,6 +1723,68 @@ export class SuperfishEngine {
     return detail !== null && detail.project.projectId === projectId;
   }
 
+  /**
+   * Resolve every directory that may hold a path delivery's evidence for this project:
+   *  1. Owner-configured `purpose='artifacts'` roots (explicit extra evidence areas), plus
+   *     roots previously materialized for session workspaces;
+   *  2. each project-bound session's own workspace cwd (active, idle, closed, archived history),
+   *     materialized on demand as a real `sf_project_roots` row so `sf_kr_deliveries.root_id`
+   *     FK / CHECK and acceptance-time re-verification survive the session closing or leaving.
+   * Explicit roots come first for relative targets; sessions follow in deterministic
+   * (active-first) order; duplicate paths collapse onto the explicit row. Only path
+   * verification paths (submit / accept / reverify) call this — never a read-only GET.
+   */
+  private resolveKrVerificationRoots(
+    projectId: string,
+    options?: { readonly preferredRootId?: string | null },
+  ): KrVerificationRoot[] {
+    const roots: KrVerificationRoot[] = [];
+    const seen = new Set<string>();
+    const add = (r: { readonly rootId: string; readonly path: string }): void => {
+      const key = comparablePathKey(r.path);
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      roots.push({ rootId: r.rootId, projectId, path: r.path, purpose: "artifacts" });
+    };
+
+    let projectRoots: readonly ProjectRootView[] = [];
+    try {
+      projectRoots = this.storage.listProjectRoots(projectId);
+    } catch {
+      projectRoots = [];
+    }
+    // Accept/reverify: the delivery's original root row goes first when it still exists.
+    if (options?.preferredRootId) {
+      const preferred = projectRoots.find((r) => r.rootId === options.preferredRootId);
+      if (preferred) add(preferred);
+    }
+    for (const r of projectRoots) {
+      if (r.purpose === "artifacts") add(r);
+    }
+
+    let cwds: readonly string[] = [];
+    try {
+      cwds = this.storage.listProjectSessionWorkspaceCwds(projectId);
+    } catch {
+      cwds = [];
+    }
+    for (const rawCwd of cwds) {
+      const cwd = typeof rawCwd === "string" ? rawCwd.trim() : "";
+      if (!cwd) continue;
+      const key = comparablePathKey(cwd);
+      if (!key || seen.has(key)) continue;
+      let ensured: ProjectRootView | null = null;
+      try {
+        ensured = this.storage.ensureSessionWorkspaceRoot(projectId, cwd, "会话工作区");
+      } catch {
+        ensured = null;
+      }
+      // null = cwd is not an existing absolute directory: skip (never create a dangling root).
+      if (ensured) add(ensured);
+    }
+    return roots;
+  }
+
   listKeyResultProposals(projectKeyOrId: string, status?: KrProposalStatus): DomainResult<readonly KrProposalView[]> {
     try {
       return okResult(this.storage.listKrProposals(projectKeyOrId, status));
@@ -2469,7 +2532,8 @@ export class SuperfishEngine {
   /**
    * Submit delivery evidence. Owner (panel) or trusted bot actors (PM / own-stream Leader / KR
    * owner BOT active member) only; verification happens OUTSIDE the DB transaction. link is syntax
-   * only (never fetched); path is realpath-contained in purpose='artifacts' roots + streamed SHA-256.
+   * only (never fetched); path is realpath-contained in the project's explicit artifacts roots or
+   * any project session's own workspace (materialized on demand) + streamed SHA-256.
    * Failed verification writes deny audit + `project.kr_delivery_denied` and stores NO delivery row.
    */
   submitKeyResultDelivery(params: {
@@ -2563,7 +2627,7 @@ export class SuperfishEngine {
     } else if (!this.krDeliveryVerifier) {
       return errResult("KR_DELIVERY_VERIFIER_UNAVAILABLE", "交付证据校验器未挂载，无法验证文件路径");
     } else {
-      const roots = this.storage.listProjectRoots(kr.projectId);
+      const roots = this.resolveKrVerificationRoots(kr.projectId);
       const res = this.krDeliveryVerifier.verifyDelivery({ kind: "path", target, roots });
       if (res.ok && res.kind === "path") verified = res;
       else if (!res.ok) failure = { code: res.code, message: res.message };
@@ -2720,7 +2784,7 @@ export class SuperfishEngine {
         if (!this.krDeliveryVerifier) {
           return errResult("KR_DELIVERY_VERIFIER_UNAVAILABLE", "交付证据校验器未挂载，无法重验文件");
         }
-        const roots = this.storage.listProjectRoots(kr.projectId);
+        const roots = this.resolveKrVerificationRoots(kr.projectId, { preferredRootId: delivery.rootId });
         const verified = this.krDeliveryVerifier.verifyDelivery({
           kind: "path",
           target: delivery.absPath ?? delivery.relPath ?? "",
@@ -3188,7 +3252,7 @@ export class SuperfishEngine {
       } else if (!this.krDeliveryVerifier) {
         return errResult("KR_DELIVERY_VERIFIER_UNAVAILABLE", "交付证据校验器未挂载，无法重验文件");
       } else {
-        const roots = this.storage.listProjectRoots(delivery.projectId);
+        const roots = this.resolveKrVerificationRoots(delivery.projectId, { preferredRootId: delivery.rootId });
         const verified = this.krDeliveryVerifier.verifyDelivery({
           kind: "path",
           target: delivery.absPath ?? delivery.relPath ?? "",

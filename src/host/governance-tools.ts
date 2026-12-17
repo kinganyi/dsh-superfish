@@ -155,7 +155,7 @@ export function buildGovernanceToolDefinitions(
     {
       name: "superfish_get_project_roster",
       description:
-        "查看 SuperFish 项目的岗位花名册（PM / 工作线负责人 / 执行成员）、活跃工作线、已绑定根目录 roots（含 path/label/addedBy/purpose）、artifacts 成果区 artifactRoots、当前项目总目标摘要、待人类确认的总目标草案列表，以及 KR 事实：keyResults（lifecycle/version/交付要求/验收事实）、krProposals（含待审 pendingKrProposals）、krDeliveries（证据与重验状态）、krNudgeCandidates（no_delivery/acceptance_waiting/rework 后端催办候选事实）。绑定目录前先看 roots：owner 已绑定的目录直接使用即可，无需再调用 bind_root；AI 只能提议 KR 与提交交付，不能认可/验收。",
+        "查看 SuperFish 项目的岗位花名册（PM / 工作线负责人 / 执行成员）、活跃工作线、已绑定根目录 roots（含 path/label/addedBy/purpose）、artifacts 证据根 artifactRoots（Owner 额外配置或会话工作区已物化的真实根）、当前项目总目标摘要、待人类确认的总目标草案列表，以及 KR 事实：keyResults（lifecycle/version/交付要求/验收事实）、krProposals（含待审 pendingKrProposals）、krDeliveries（证据与重验状态）、krNudgeCandidates（no_delivery/acceptance_waiting/rework 后端催办候选事实）。文件路径证据默认可用本项目各会话自己的工作区，无需 Owner 预先绑定成果区；也可使用 Owner 额外配置的成果区目录。绑定目录前先看 roots：owner 已绑定的目录直接使用即可，无需再调用 bind_root；AI 只能提议 KR 与提交交付，不能认可/验收。",
       parameters: {
         type: "object",
         properties: {
@@ -330,7 +330,7 @@ export function buildGovernanceToolDefinitions(
     {
       name: "superfish_manage_project",
       description:
-        "在项目推进组讨论中直接配置项目结构：create_stream（建工作线）、update_stream_weight（调工作线权重）、bind_root（绑定本地工作目录，仅 workspace 根）。PM 可全项目操作；Leader 仅可在本工作线内 bind_root；Worker 无权操作。upsert_kr 已废弃（调用返回 DEPRECATED_ACTION）：AI 不能直接创建/修改生效 KR 或自填 status/progressPct；KR 请用 superfish_propose_key_result 提议（Owner 认可/编辑后才生效），交付证据用 superfish_submit_kr_delivery，最终仅 Owner 验收才算达成。注意 bind_root 额外受六层策略能力 project.root.bind 管控：owner 通过人类身份校验可用，BOT 必须由 owner 显式授予匹配的 allow 策略（花名册里的 PM/Leader 岗位只给角色，不等于授权）；artifacts 成果区仅 Owner 可在面板绑定。调用前先用 superfish_get_project_roster 查看 roots；若目录已由 owner 在面板绑定，直接使用现有根目录继续，不要重复调用 bind_root。POLICY_DENIED 只表示 BOT 没有 project.root.bind 授权，不代表目录未绑定。",
+        "在项目推进组讨论中直接配置项目结构：create_stream（建工作线）、update_stream_weight（调工作线权重）、bind_root（绑定本地工作目录，仅 workspace 根）。PM 可全项目操作；Leader 仅可在本工作线内 bind_root；Worker 无权操作。upsert_kr 已废弃（调用返回 DEPRECATED_ACTION）：AI 不能直接创建/修改生效 KR 或自填 status/progressPct；KR 请用 superfish_propose_key_result 提议（Owner 认可/编辑后才生效），交付证据用 superfish_submit_kr_delivery，最终仅 Owner 验收才算达成。注意 bind_root 额外受六层策略能力 project.root.bind 管控：owner 通过人类身份校验可用，BOT 必须由 owner 显式授予匹配的 allow 策略（花名册里的 PM/Leader 岗位只给角色，不等于授权）；artifacts 成果区是 Owner 可在面板额外配置的目录，文件路径证据默认也可用本项目各会话自己的工作区，无需预先绑定成果区。调用前先用 superfish_get_project_roster 查看 roots；若目录已由 owner 在面板绑定，直接使用现有根目录继续，不要重复调用 bind_root。POLICY_DENIED 只表示 BOT 没有 project.root.bind 授权，不代表目录未绑定。",
       parameters: {
         type: "object",
         properties: {
@@ -741,7 +741,7 @@ export function buildGovernanceToolDefinitions(
       name: "superfish_propose_key_result",
       description:
         "提议关键成果（KR）定义草案（仅提议，不生效）。权限：项目 PM 可提议全项目 KR；工作线负责人（Leader）只能提议本工作线 KR；Worker 无权。"
-        + "【提议前必须先向 Owner 问清】要交付什么？最终想看到什么（页面/文件/视频/链接）？怎样算完成？文件放哪个成果区（需 Owner 先绑定 purpose=artifacts 的成果区）？"
+        + "【提议前必须先向 Owner 问清】要交付什么？最终想看到什么（页面/文件/视频/链接）？怎样算完成？交付文件放哪里（默认可用本项目各会话自己的工作区，也可由 Owner 额外配置成果区目录）？"
         + "用 ask_user_question 或推进组提问；未问清时把问题写入 openQuestions，先别凭空创建 KR。工具无法证明你问过；真正强制的是四必填业务字段 title/deliverable/visibleOutcome/acceptance + requiredKinds（至少一种 link/path）+ 仅 Owner 可认可/编辑采纳的人门。"
         + "可选 krId + baseVersion 提议修订已有 KR（旧 KR 须 Owner 逐条补审）；草案进入待审列表并公告推进组，Owner 认可/编辑后生效，AI 不能自行生效或填 status/progressPct。",
       parameters: {
@@ -755,7 +755,7 @@ export function buildGovernanceToolDefinitions(
           requiredKinds: {
             type: "array",
             items: { type: "string", enum: ["link", "path"] },
-            description: "必填：要求的交付证据类型（至少一种）：link=http/https 链接；path=成果区 artifacts 目录内的文件路径",
+            description: "必填：要求的交付证据类型（至少一种）：link=http/https 链接；path=成果文件路径（默认可用本项目各会话自己的工作区，或 Owner 额外配置的成果区目录）",
           },
           krId: { type: "string", description: "可选：修订已有 KR（或旧 legacy KR 补审）时提供目标 KR ID" },
           baseVersion: { type: "integer", description: "可选：修订已有 KR 时基于的版本号（乐观锁；不一致会冲突）" },
@@ -857,7 +857,7 @@ export function buildGovernanceToolDefinitions(
             body:
               `【待 Owner 认可 · KR 草案】《${res.data.title}》（${res.data.kind}，草案号 ${res.data.proposalId}）\n`
               + `要交付：${res.data.deliverable}\n最终看到：${res.data.visibleOutcome}\n验收标准：${res.data.acceptance}\n`
-              + `证据要求：${res.data.requiredKinds.map((k) => (k === "path" ? "成果区文件路径(path)" : "http/https 链接(link)")).join(" + ")}`
+              + `证据要求：${res.data.requiredKinds.map((k) => (k === "path" ? "成果文件路径(path)" : "http/https 链接(link)")).join(" + ")}`
               + `${openQuestionsLine}\n仅 Owner 可在项目中认可/编辑或退回；AI 不能自行生效。`,
             refs: [res.data.proposalId],
             mentions: ["none"],
@@ -885,15 +885,15 @@ export function buildGovernanceToolDefinitions(
       description:
         "为已由 Owner 认可（active / pending_acceptance / rework）的关键成果提交一条交付证据（仅提交证据，不代表验收）。"
         + "权限：项目 PM 可提交本项目任意 KR；工作线负责人仅可提交本线 KR；KR 负责 BOT（owner_bot_id）须为项目活跃成员；Worker 默认不可；Owner 不走本工具（面板提交）。"
-        + "kind=link 仅接受 http/https URL（≤2048，拒内嵌凭据/javascript/file/data/UNC，服务端不抓取）；kind=path 必须位于 Owner 绑定的 purpose=artifacts 成果区目录内的真实非空文件（防 symlink/junction 逃逸，≤100MiB 可配），系统记录 size+SHA-256，验收前会重验。"
+        + "kind=link 仅接受 http/https URL（≤2048，拒内嵌凭据/javascript/file/data/UNC，服务端不抓取）；kind=path 必须是本项目某会话自己的工作区或 Owner 额外配置的成果区目录内的真实非空文件（无需预先绑定成果区；防 symlink/junction 逃逸，≤100MiB 可配），系统记录 size+SHA-256，验收前会重验。"
         + "提交 actor 由宿主会话归属校对，冒充他人或人类会被拒绝并记 deny 审计。最终达成仅由 Owner 验收交付（accept）产生，AI 不能验收。",
       parameters: {
         type: "object",
         properties: {
           projectKey: { type: "string", description: "项目标识或项目 ID" },
           krId: { type: "string", description: "关键成果 KR ID" },
-          kind: { type: "string", enum: ["link", "path"], description: "证据类型：link=http/https 链接；path=成果区 artifacts 目录内的文件路径" },
-          target: { type: "string", description: "link：http/https URL；path：相对成果区根路径或成果区内绝对路径（不能含 ..）" },
+          kind: { type: "string", enum: ["link", "path"], description: "证据类型：link=http/https 链接；path=成果文件路径（默认可用本项目各会话自己的工作区，或已配置的成果区目录）" },
+          target: { type: "string", description: "link：http/https URL；path：相对于某个可用根（会话工作区或成果区）的路径，或范围内的绝对路径（不能含 ..）" },
           note: { type: "string", description: "可选：交付说明 / 变更说明" },
           callerBotId: { type: "string", description: "可选：发起提交的 BOT ID（宿主会自动校对防冒充）" },
         },
