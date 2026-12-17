@@ -1,4 +1,11 @@
 /**
+ * LEGACY / NOT MOUNTED — retained only for history and `verify-m4.mjs` static
+ * safety assertions. The live Owner actions are inline on `ProjectsPage`; the
+ * only drawer tab in this area is「成果区目录」(`ArtifactRootsPanel`). This
+ * file's old "must bind an artifacts root first" copy is outdated: path
+ * evidence now defaults to each project session's own workspace, with Owner
+ * artifacts roots as an optional extra. Do not wire this panel back in.
+ *
  * KrGovernancePanel — Owner-only v3.1 Key Result (KR) governance panel.
  *
  * Self-contained client component for the ProjectManageDrawer「关键成果」tab.

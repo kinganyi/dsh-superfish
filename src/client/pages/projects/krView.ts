@@ -1,6 +1,7 @@
 /**
  * v3.1 Key Result lifecycle presentation helpers shared by the project overview
- * (`ProjectsPage`) and the Owner governance panel (`KrGovernancePanel`).
+ * (`ProjectsPage`) and its inline Owner governance actions. The old standalone
+ * KR panel is no longer mounted; live Owner actions live on `ProjectsPage`.
  *
  * Lifecycle is the ONLY authoritative progress vocabulary. Legacy
  * `status` / `progressPct` columns are read-only compatibility data and must
@@ -72,7 +73,7 @@ export const KR_KIND_LABEL: Readonly<Record<KrDeliveryKindDto, string>> = {
 
 export const KR_KIND_HINT: Readonly<Record<KrDeliveryKindDto, string>> = {
   link: "仅接受 http/https URL（不抓取链接内容，由 Owner 人工审阅）",
-  path: "必须位于 Owner 绑定的 artifacts 成果区目录内的真实文件（相对路径或成果区内绝对路径）",
+  path: "可使用本项目各会话自身工作区内的真实文件，或 Owner 额外配置的成果区目录内文件（相对路径或成果区内绝对路径）；只校验引用并记录 SHA-256，不复制文件",
 };
 
 export const KR_DELIVERY_LIFECYCLE_LABEL: Readonly<Record<string, string>> = {
