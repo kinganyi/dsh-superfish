@@ -30,52 +30,44 @@ export type SettingsGroupId = import("../cache.ts").SettingsGroupMemory;
 
 interface SettingsModuleMeta {
   readonly id: SettingsGroupId;
-  readonly no: string;
   readonly label: string;
   readonly duty: string;
 }
 
-/** 工程顺序：先外发通道，再路由预算，然后存储、权限、偏好，最后才是排障用的健康与热备。 */
+/** 设置分组：外发通道、路由预算、存储、权限、偏好、健康检查与关于。 */
 const MODULES: readonly SettingsModuleMeta[] = [
   {
     id: "executors",
-    no: "01",
     label: "执行器与外发",
-    duty: "管理执行器、远程驻点，测试连接与派发权限。外发操作需要人工审批。",
+    duty: "管理执行器、远程驻点，测试连接与派发权限。外发需审批。",
   },
   {
     id: "models",
-    no: "02",
     label: "模型路由与预算",
     duty: "设置后台并发上限，为不同任务指定默认模型。",
   },
   {
     id: "storage",
-    no: "03",
-    label: "存储与语料分层",
-    duty: "管理目录迁移、语料分层、接入来源、令牌与审计。",
+    label: "存储与语料",
+    duty: "管理目录迁移、存储分层、接入来源、令牌与访问日志。",
   },
   {
     id: "security",
-    no: "04",
-    label: "权限策略与留痕",
-    duty: "试算权限、管理授权策略并查阅操作审计。",
+    label: "权限与审计",
+    duty: "模拟测试权限、管理授权规则并查看安全审计日志。",
   },
   {
     id: "prefs",
-    no: "05",
     label: "交互偏好",
     duty: "调整界面主题、免打扰与自动代答。",
   },
   {
     id: "health",
-    no: "06",
-    label: "三库健康与热备",
-    duty: "检查数据库、校验哈希链并管理在线备份。",
+    label: "健康检查与备份",
+    duty: "检查数据完整性并管理在线备份。",
   },
   {
     id: "about",
-    no: "07",
     label: "关于",
     duty: "查看插件版本、运行环境与数据目录。",
   },
@@ -184,7 +176,7 @@ export function SettingsPage(props: {
     // 写盘成功后由 cache 域的写后失效自动回灌总览，这里只需立即切换宿主调色板。
     themeHydratedRef.current = true;
     onThemeModeChange(mode);
-    setNotice(`主题已切换为「${THEME_LABEL[mode]}」并写入本地控制库。`);
+    setNotice(`主题已切换为「${THEME_LABEL[mode]}」。`);
   };
 
   const refreshAll = (): void => {
@@ -229,19 +221,14 @@ export function SettingsPage(props: {
           </>
         );
       case "storage":
-        return (
-          <>
-            <span className="sf-mono">{tailPath(props.health?.storageLocations?.corpusRoot)}</span>
-            {" · 冷热分卷"}
-          </>
-        );
+        return <span className="sf-mono">{tailPath(props.health?.storageLocations?.corpusRoot)}</span>;
       case "security":
         return (
           <>
             <span className="sf-mono">{data?.policies.length ?? 0}</span>
-            {" 策略 · "}
+            {" 条规则 · "}
             <span className="sf-mono">{data?.audits.length ?? 0}</span>
-            {" 审计"}
+            {" 条日志"}
           </>
         );
       case "prefs":
@@ -249,7 +236,7 @@ export function SettingsPage(props: {
           <>
             {THEME_LABEL[themeMode]}
             {" · "}
-            {data?.prefs.quietMode ? "静默免打扰" : "正常提醒"}
+            {data?.prefs.quietMode ? "免打扰" : "正常提醒"}
           </>
         );
       case "health":
@@ -258,7 +245,7 @@ export function SettingsPage(props: {
             <span style={{ display: "inline-block", marginRight: 5, verticalAlign: "middle" }}>
               <StatusDot tone={healthOk === null ? "neutral" : healthOk ? "ok" : "danger"} />
             </span>
-            {healthOk === null ? "读取中" : healthOk ? "三库健康" : "存在异常"}
+            {healthOk === null ? "读取中" : healthOk ? "状态正常" : "存在异常"}
             {" · "}
             <span className="sf-mono">{backups.length}</span>
             {" 快照"}
@@ -270,7 +257,7 @@ export function SettingsPage(props: {
   };
 
   const [query,setQuery] = useState("");
-  const matches = MODULES.filter(m => [m.label,m.duty,m.id,m.no].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
+  const matches = MODULES.filter(m => [m.label,m.duty,m.id].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
   const groupIcon = {executors:"executors",models:"branch",storage:"storage",security:"security",prefs:"settings",health:"pulse",about:"about"} as const;
   const settingsRef = useRef<HTMLDivElement>(null);
   useEffect(()=>{
@@ -303,7 +290,7 @@ export function SettingsPage(props: {
               if(e.key==="Escape") setQuery("");
             }}/></label>
           <nav aria-label="设置分组">
-            {matches.length===0 && <button className="sf-btn sf-btn-sm" onClick={()=>setQuery("")}>无匹配项，清空搜索</button>}
+            {matches.length===0 && <button className="sf-btn sf-btn-sm" onClick={()=>setQuery("")}>清空搜索</button>}
             {matches.map(m=><button key={m.id} className="sf-module" type="button" title={m.duty} aria-current={group===m.id?"page":undefined}
               onClick={()=>{setQuery("");setGroup(m.id);}}>
               <Glyph name={groupIcon[m.id]} size={17}/>
@@ -315,7 +302,6 @@ export function SettingsPage(props: {
         <section className="sf-sys-panel" aria-label={activeModule.label}>
           <header>
             <div><h2>{activeModule.label}</h2><p>{activeModule.duty}</p></div>
-            <span className="sf-index">{activeModule.no} / 07</span>
           </header>
           {bannerError && <ErrorBanner {...bannerError} inline={!data}
             retryLabel="重新读取" onDismiss={() => setError(null)}

@@ -1,5 +1,5 @@
 /**
- * Settings Group 5b: Immutable 4-Field Attribution Security Audit Trail
+ * 设置 · 安全审计日志
  * (`src/client/pages/settings/AuditsSection.tsx`).
  */
 import type { ReactNode } from "react";
@@ -24,7 +24,7 @@ export function AuditsSection(props: AuditsSectionProps): ReactNode {
   return (
     <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       <strong style={{ fontSize: 15 }}>
-        最近安全审计轨迹（不可篡改 · 四格留痕 · {props.audits.length} 条）
+        安全审计日志（{props.audits.length} 条）
       </strong>
       <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 5, maxHeight: 260 }}>
         {props.audits.slice(0, 30).map((a) => (
@@ -55,9 +55,9 @@ export function AuditsSection(props: AuditsSectionProps): ReactNode {
             </div>
             {(a.onBehalfOf || a.recordedBy || a.delegationRef || props.showTechIds) && (
               <div style={{ display: "flex", gap: 10, flexWrap: "wrap", fontSize: 13, color: "var(--sf-ink-3)" }}>
-                {a.onBehalfOf && <span>代签授权：{labelRequestedBy(a.onBehalfOf)}</span>}
-                {a.recordedBy && <span>留痕通道：{labelRecordedBy(a.recordedBy)}</span>}
-                {a.delegationRef && <span>授权凭据：{a.delegationRef}</span>}
+                {a.onBehalfOf && <span>授权自：{labelRequestedBy(a.onBehalfOf)}</span>}
+                {a.recordedBy && <span>记录来源：{labelRecordedBy(a.recordedBy)}</span>}
+                {a.delegationRef && <span>授权编号：{a.delegationRef}</span>}
                 {props.showTechIds && (
                   <span className="sf-mono">
                     [{a.actorKind}:{a.actorId} / {a.action}]
