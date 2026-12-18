@@ -4,7 +4,7 @@ import { fetchSuperfish, type DecisionProposalDto, type EvolutionInboxDto, type 
 import { Badge, ErrorBanner, SfGlassModal } from "../../components/Primitives.tsx";
 import { MEMORY_KIND_LONG_ZH, RISK_META, SIGNAL_KIND_LABELS, labelScopeShort } from "../../i18n-labels.ts";
 import { formatIso } from "../../utils/format.ts";
-import { Evidence, Glyph, QuietWater, type GlyphName } from "./Shared.tsx";
+import { Evidence, Glyph, QuietWater, riskTierLabel, type GlyphName } from "./Shared.tsx";
 import {
   SIGNALS_FILTER_DRAIN_MAX_PAGES,
   SIGNALS_PAGE_LIMIT,
@@ -14,6 +14,22 @@ import {
 
 type ProposalKind = DecisionProposalDto["kind"];
 const kinds: ProposalKind[] = ["rule", "lesson", "procedure", "preference"];
+
+function signalKindLabel(kind: string): string {
+  if (kind === "snooze") return "暂缓提醒";
+  return SIGNAL_KIND_LABELS[kind] ?? "其他反馈";
+}
+
+function signalTargetLabel(kind: string): string {
+  if (kind === "admission") return "进化提案";
+  if (kind === "conversation") return "对话";
+  return "反馈";
+}
+
+function signalActorLabel(actor: string): string {
+  if (!actor || actor === "owner" || actor === "human:owner") return "我";
+  return actor;
+}
 
 export function Composer(props: {
   open: boolean;
@@ -31,8 +47,8 @@ export function Composer(props: {
   onSubmit: () => void;
 }): ReactNode {
   return (
-    <SfGlassModal open={props.open} title="手动沉淀经验" width={600}
-      subtitle="后台会先检查冲突并回放历史案例。通过后，仍需你采纳才会生效。"
+    <SfGlassModal open={props.open} title="新建经验" width={600}
+      subtitle="提交后将自动检查，通过后需你确认。"
       onClose={() => { if (!props.busy) props.onClose(); }}
       footer={
         <div className="ev-row">
@@ -40,7 +56,7 @@ export function Composer(props: {
             onClick={props.onClose}>取消</button>
           <button type="button" className="sf-btn sf-btn-primary"
             disabled={!props.title.trim() || !props.body.trim() || props.busy} onClick={props.onSubmit}>
-            <BusyLabel busy={props.busy} pending="提交中…">提交并自动预检</BusyLabel>
+            <BusyLabel busy={props.busy} pending="提交中…">提交</BusyLabel>
           </button>
         </div>
       }>
@@ -57,7 +73,7 @@ export function Composer(props: {
         <label htmlFor="evo-new-scope">适用领域 <span className="ev-muted">选填</span></label>
         <input id="evo-new-scope" className="sf-input" disabled={props.busy}
           value={props.scope} onChange={event => props.setScope(event.target.value)}
-          placeholder="留空归入通用经验，或填写前端交付等领域" />
+          placeholder="不填则归入通用经验" />
         <label htmlFor="evo-new-title">标题</label>
         <input id="evo-new-title" className="sf-input" required data-dialog-focus disabled={props.busy}
           value={props.title} onChange={event => props.setTitle(event.target.value)}
@@ -85,16 +101,16 @@ export function Brewing(props: {
   const rows = snoozedOnly && pending.length ? pending : list;
   if (!list.length) return (
     <section className="ev-panel">
-      <QuietWater title="暂时没有酝酿中的提案" actions={
+      <QuietWater title="暂无待处理提案" actions={
         <button type="button" className="sf-btn" onClick={props.onAnalyze}>前往分析引擎</button>
-      }>暂缓的经验、待检查的提案和排队中的提案都能在这里找到。</QuietWater>
+      } />
     </section>
   );
   return (
     <section className="ev-panel">
       <div className="ev-toolbar ev-row">
-        <strong>预检队列</strong>
-        <span className="ev-muted">每个领域最多同时呈批 {props.inbox.maxReadyPerScope} 条。重新预检可将符合条件的提案送回「待我拍板」。</span>
+        <strong>酝酿与暂缓</strong>
+        <span className="ev-muted">每个领域最多同时展示 {props.inbox.maxReadyPerScope} 条待拍板提案。</span>
         {pending.length > 0 && (
           <button type="button" className="sf-chip ev-end" aria-pressed={snoozedOnly}
             data-active={snoozedOnly} onClick={() => setSnoozedOnly(!snoozedOnly)}>只看暂缓 · {pending.length}</button>
@@ -111,9 +127,9 @@ export function Brewing(props: {
                   <span className="ev-row">
                     <span className="ev-item-kind"><Glyph name={p.kind} />{MEMORY_KIND_LONG_ZH[p.kind]}</span>
                     <span>{labelScopeShort(p.scopeId)}</span>
-                    <Badge tone={risk?.tone}>{risk?.label ?? p.riskTier}</Badge>
+                    <Badge tone={risk?.tone}>{riskTierLabel(p.riskTier)}</Badge>
                     {p.preflight?.snoozed && <Badge tone="warn">已暂缓</Badge>}
-                    {p.preflight?.rateLimited && <Badge tone="warn">限流排队</Badge>}
+                    {p.preflight?.rateLimited && <Badge tone="warn">排队中</Badge>}
                     <time dateTime={p.proposedAt}>{formatIso(p.proposedAt, "minute")}</time>
                   </span>
                   <strong>{p.title}</strong>
@@ -123,7 +139,7 @@ export function Brewing(props: {
               <p className="ev-body">{p.storyCard.proposedBody}</p>
               <Evidence proposal={p} />
               <button type="button" className="sf-btn sf-btn-sm" onClick={() => props.onInspect(p)}>
-                <Glyph name="source" />查看出处
+                <Glyph name="source" />查看来源
               </button>
             </details>
             <button type="button" className="sf-btn ev-end" disabled={props.busyId !== null}
@@ -237,7 +253,7 @@ export function Signals(props: {
       setHasMore(page.hasMore === true);
     } catch (err) {
       if (mountedRef.current && seq === seqRef.current) {
-        setError({ code: "SIGNALS_LOAD_FAILED", message: err instanceof Error ? err.message : "读取沉淀信号失败" });
+        setError({ code: "SIGNALS_LOAD_FAILED", message: err instanceof Error ? err.message : "读取反馈记录失败" });
       }
     } finally {
       if (mountedRef.current && seq === seqRef.current) {
@@ -282,7 +298,7 @@ export function Signals(props: {
       setHasMore(more);
     } catch (err) {
       if (mountedRef.current && seq === seqRef.current) {
-        setError({ code: "SIGNALS_LOAD_FAILED", message: err instanceof Error ? err.message : "读取沉淀信号失败" });
+        setError({ code: "SIGNALS_LOAD_FAILED", message: err instanceof Error ? err.message : "读取反馈记录失败" });
       }
     } finally {
       if (mountedRef.current && seq === seqRef.current) {
@@ -328,7 +344,7 @@ export function Signals(props: {
       if (hasMoreRef.current) setDrainStopped(true);
     } catch (err) {
       if (mountedRef.current && seq === seqRef.current) {
-        setError({ code: "SIGNALS_LOAD_FAILED", message: err instanceof Error ? err.message : "读取沉淀信号失败" });
+        setError({ code: "SIGNALS_LOAD_FAILED", message: err instanceof Error ? err.message : "读取反馈记录失败" });
       }
     } finally {
       if (mountedRef.current && seq === seqRef.current) {
@@ -388,26 +404,26 @@ export function Signals(props: {
   return (
     <section className="ev-panel">
       <div className="ev-toolbar ev-row">
-        <strong>{mode === "all" ? "全部沉淀信号" : "近期反馈"}</strong>
+        <strong>反馈记录</strong>
         <span className="ev-muted">
-          累计沉淀 {displayTotal} 条信号 · 有效案例 {inbox.metrics.activeCases} 条
+          共 {displayTotal} 条 · 有效案例 {inbox.metrics.activeCases} 条
           {mode === "all" && items.length > 0 ? ` · 已加载 ${items.length} 条` : ""}
-          {mode === "all" && current !== "all" && drainingAll ? " · 正在加载其余信号以完成筛选…" : ""}
+          {mode === "all" && current !== "all" && drainingAll ? " · 正在加载其余记录…" : ""}
           {mode === "all" && current !== "all" && !drainingAll && hasMore && drainStopped
-            ? ` · 已自动加载 ${items.length} 条，仍有余页（可点「加载更多」继续）`
+            ? " · 还有未加载的记录"
             : ""}
         </span>
         {mode === "recent" ? (
           <button type="button" className="sf-btn sf-btn-sm ev-end" onClick={openAll}>
-            <Glyph name="signals" size={14} />查看全部累计沉淀 {signalsTotal} 条
+            <Glyph name="signals" size={14} />查看全部 {signalsTotal} 条
           </button>
         ) : (
           <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost ev-end" onClick={backToRecent}>
-            返回近期反馈
+            返回近期
           </button>
         )}
         {filterKinds.length > 1 && (
-          <div role="group" aria-label="按信号类型过滤" className="ev-row ev-end">
+          <div role="group" aria-label="按反馈类型筛选" className="ev-row ev-end">
             {(["all", ...filterKinds] as const).map(kind => (
               <button type="button" key={kind} className="sf-chip" data-active={kind === current}
                 aria-pressed={kind === current} onClick={() => chooseFilter(kind)}>
@@ -419,23 +435,23 @@ export function Signals(props: {
       </div>
       {error && mode === "all" && (
         <div className="ev-signal-error">
-          <ErrorBanner code={error.code} message={`读取全部沉淀信号失败：${error.message}`}
+          <ErrorBanner code={error.code} message={`读取反馈记录失败：${error.message}`}
             onRetry={() => void (failedAction === "more" ? loadMore() : loadFirst())} />
         </div>
       )}
       {mode === "all" && loading ? (
         <div className="ev-loading" role="status">
-          <Glyph name="signals" size={22} />正在读取全部沉淀信号…
+          <Glyph name="signals" size={22} />正在读取反馈记录…
         </div>
       ) : mode === "all" && drainingAll && signals.length === 0 ? (
         <div className="ev-loading" role="status">
-          <Glyph name="signals" size={22} />正在加载全部 {displayTotal} 条信号以完成筛选（已加载 {items.length} 条）…
+          <Glyph name="signals" size={22} />正在加载全部 {displayTotal} 条记录（已加载 {items.length} 条）…
         </div>
       ) : signals.length ? (
         <>
         {mode === "all" && drainingAll && (
           <div className="ev-loading" role="status">
-            <Glyph name="signals" size={22} />正在加载其余信号以完成筛选（已加载 {items.length} / 共 {displayTotal} 条）…
+            <Glyph name="signals" size={22} />正在加载其余记录（已加载 {items.length} / 共 {displayTotal} 条）…
           </div>
         )}
         <ol className="ev-log">
@@ -447,16 +463,16 @@ export function Signals(props: {
               <span className="ev-seal" data-kind={signal.kind}><Glyph name={signalIcons[signal.kind] ?? "signals"} /></span>
               <div className="ev-stack">
                 <div className="ev-row">
-                  <strong>{SIGNAL_KIND_LABELS[signal.kind] ?? signal.kind}</strong>
-                  {signal.distilledStatus === "distilled" ? <Badge tone="ok">已沉淀</Badge> :
-                    signal.distilledStatus === "pending" ? <Badge tone="warn">沉淀中</Badge> : <Badge>已跳过</Badge>}
+                  <strong>{signalKindLabel(signal.kind)}</strong>
+                  {signal.distilledStatus === "distilled" ? <Badge tone="ok">已整理</Badge> :
+                    signal.distilledStatus === "pending" ? <Badge tone="warn">整理中</Badge> : <Badge>已跳过</Badge>}
                 </div>
                 <p>{signal.summary}</p>
                 <details className="ev-expand">
-                  <summary><Glyph name="caret" size={13} />{signal.targetKind} · {signal.targetId}</summary>
-                  <p>记录人 {signal.actor} · {formatIso(signal.createdAt, "datetime")}</p>
-                  <p>信号 <code>{signal.signalId}</code></p>
-                  {signal.distilledCaseId && <p>关联案例 <code>{signal.distilledCaseId}</code></p>}
+                  <summary><Glyph name="caret" size={13} />{signalTargetLabel(signal.targetKind)}</summary>
+                  <p>记录人 {signalActorLabel(signal.actor)} · {formatIso(signal.createdAt, "datetime")}</p>
+                  <p>编号 {signal.signalId}</p>
+                  {signal.distilledCaseId && <p>关联案例 {signal.distilledCaseId}</p>}
                 </details>
               </div>
             </li>
@@ -464,26 +480,26 @@ export function Signals(props: {
         </ol>
         </>
       ) : mode === "all" && items.length === 0 ? (
-        <QuietWater title="尚无已沉淀信号">采纳、修订、拒绝或暂缓提案后，被有效沉淀的信号会累计在这里。</QuietWater>
+        <QuietWater title="暂无反馈记录">采纳、修订、拒绝或暂缓提案后，记录会显示在这里。</QuietWater>
       ) : mode === "all" ? (
-        <QuietWater title="当前筛选暂无信号">
+        <QuietWater title="当前筛选暂无记录">
           {hasMore
-            ? "筛选尚未覆盖全部信号（加载中断或达到单次上限），请重试「加载更多」后再查看。"
-            : `已加载的全部 ${items.length} 条信号中没有该类型，可切换其他类型查看。`}
+            ? "还有记录未加载，请点击「加载更多」。"
+            : `已加载的 ${items.length} 条记录中没有该类型。`}
         </QuietWater>
       ) : current !== "all" ? (
-        <QuietWater title="近期反馈中暂无该类型信号">可切换其他类型，或点击「查看全部累计沉淀」查看历史信号。</QuietWater>
+        <QuietWater title="近期暂无该类型记录">可切换其他类型，或查看全部记录。</QuietWater>
       ) : (
-        <QuietWater title="尚无进化信号">采纳、修订、拒绝或暂缓提案后，这里会记录相应的反馈。</QuietWater>
+        <QuietWater title="暂无反馈记录">采纳、修订、拒绝或暂缓提案后，这里会记录相应的反馈。</QuietWater>
       )}
       {mode === "all" && items.length > 0 && !loading && (
         <div className="ev-signal-pager">
           {hasMore ? (
             <button type="button" className="sf-btn" disabled={loadingMore || drainingAll} onClick={() => void loadMore()}>
-              <BusyLabel busy={loadingMore || drainingAll} pending={drainingAll ? "加载全部中…" : "加载中…"}>{`加载更多（已加载 ${items.length} / 共 ${displayTotal} 条）`}</BusyLabel>
+              <BusyLabel busy={loadingMore || drainingAll} pending={drainingAll ? "加载全部中…" : "加载中…"}>加载更多</BusyLabel>
             </button>
           ) : (
-            <span className="ev-muted">已显示全部 {displayTotal} 条已沉淀信号</span>
+            <span className="ev-muted">已显示全部 {displayTotal} 条记录</span>
           )}
         </div>
       )}
