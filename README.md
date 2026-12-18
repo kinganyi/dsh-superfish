@@ -10,6 +10,14 @@ SuperFish 是运行在 [DeepSeek Harness](https://github.com/deepseek-ai/deepsee
 
 ---
 
+## 介绍视频
+
+<video src="https://github.com/user-attachments/assets/164f9a32-4092-4e18-b5c4-ea05df1bf1b5" controls playsinline width="100%"></video>
+
+> 94 秒实机演示。若播放器未加载，可[点此直接观看](https://github.com/user-attachments/assets/164f9a32-4092-4e18-b5c4-ea05df1bf1b5)。
+
+---
+
 ## 为什么需要 SuperFish
 
 今天的 AI 客户端在单次会话里已经很强：能写代码、能调工具、能拉起子代理团队。可一旦关掉窗口、新开一个会话，一切归零——上周否掉的方案被重新端上来，刚对齐的口径要从头再讲。
