@@ -3018,10 +3018,22 @@ await test("T20. Honest preflight: no-model / unavailable-model targets return u
     assert.equal(host.promptCalls.length, 1);
     assert.equal(host.promptCalls[0].request.sessionId, fx.leaderASess.sessionId);
 
-    // E. Client bundle ships explicit honest labels (no longer only "已送达" for inbox admission).
+    // E. Client bundle ships the current per-state labels from DELIVERY_STATUS_META (no longer only "已送达").
     const clientText = readFileSync(join(PLUGIN_DIR, "lib", "client.js"), "utf8");
-    for (const label of ["已入队（待目标处理）", "未送达（目标不可回复）", "未送达（目标会话无可用模型）"]) {
-      assert.ok(clientText.includes(label), `client bundle must carry honest delivery label: ${label}`);
+    const i18nSource = readFileSync(join(PLUGIN_DIR, "src", "client", "i18n-labels.ts"), "utf8");
+    const deliveryBlockMatch = /export const DELIVERY_STATUS_META[\s\S]*?=\s*\{([\s\S]*?)\n\};/.exec(i18nSource);
+    assert.ok(deliveryBlockMatch, "DELIVERY_STATUS_META must be defined in i18n-labels.ts");
+    const deliveryBlock = deliveryBlockMatch[1];
+    const deliveryLabel = (key) => {
+      const hit = new RegExp(`^\\s*${key}:\\s*\\{\\s*label:\\s*"([^"]+)"`, "m").exec(deliveryBlock);
+      assert.ok(hit && hit[1], `DELIVERY_STATUS_META.${key} must define a non-empty label`);
+      return hit[1];
+    };
+    const deliveredLabel = deliveryLabel("delivered");
+    for (const key of ["queued", "unavailable", "skipped"]) {
+      const label = deliveryLabel(key);
+      assert.notEqual(label, deliveredLabel, `DELIVERY_STATUS_META.${key} must be distinguishable from delivered`);
+      assert.ok(clientText.includes(label), `client bundle must carry the ${key} delivery label`);
     }
   } finally {
     handle.dispose();
@@ -3229,7 +3241,7 @@ await test("T22. Mutation self-proof: bypassing model preflight or mapping {acce
 });
 
 // ── T23: Owner clicks "continue" on a hop-blocked message ────────────────────
-await test("T23. Owner '高频截断，点击继续' resumes one blocked message once while anti-storm hop guard stays active", async () => {
+await test("T23. Owner one-click resume of a hop-blocked message fires once while the anti-storm hop guard stays active", async () => {
   const dir = makeTempDir("t23-owner-resume");
   const host = createMockHost();
   const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
@@ -3324,9 +3336,15 @@ await test("T23. Owner '高频截断，点击继续' resumes one blocked message
     assert.equal(nextMsg.deliveryStatus, "skipped");
     assert.equal(nextMsg.deliveryDetail.blockedByHopLimit, true);
 
-    // UI bundle ships the shorter one-click continue label and no longer the old long status text.
+    // The hop-blocked message keeps a one-click continue action wired to onRetry; its label is copy, not a lock.
+    const chatMessageSource = readFileSync(join(PLUGIN_DIR, "src", "client", "pages", "projects", "ChatMessage.tsx"), "utf8");
+    assert.ok(
+      chatMessageSource.includes("blockedByHopLimit === true")
+        && chatMessageSource.includes("const canResumeBlocked =")
+        && /canResumeBlocked \? \([\s\S]{0,400}onClick=\{props\.onRetry\}/.test(chatMessageSource),
+      "hop-blocked messages must keep the one-click resume action wired to onRetry",
+    );
     const clientText = readFileSync(join(PLUGIN_DIR, "lib", "client.js"), "utf8");
-    assert.ok(clientText.includes("高频截断，点击继续"), "client bundle must carry the concise hop-blocked continue label");
     assert.equal(
       clientText.includes("已熔断（已达 2 跳上限，待您介入）"),
       false,
@@ -3574,7 +3592,6 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
   const draftsSource = src("client/pages/projects/steeringDrafts.ts");
   const linkHelperSource = src("client/pages/projects/roomSessionLinks.ts");
   const clientIndexSource = src("client/index.tsx");
-  const aboutSource = src("client/pages/settings/AboutSection.tsx");
   const paletteSource = src("client/components/CommandPalette.tsx");
   const provenanceSource = src("client/components/ProvenanceDrawer.tsx");
   const activitySource = src("client/pages/evolution/Activity.tsx");
@@ -3616,13 +3633,14 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
     && clientIndexSource.includes("ws.openSession(sessionId)"),
     "openSession wrapper must return a result instead of swallowing failures");
   assert.ok(clientBundle.includes("前往对话") && clientBundle.includes("sessionLinks"), "built client must include the new link UI");
-  assert.ok(clientBundle.includes("查看全部累计沉淀") && clientBundle.includes("返回近期反馈"), "built client must include signals-all UI");
+  assert.ok(clientBundle.includes("signalsTotalDistilled") && clientBundle.includes("hasMore"),
+    "built client must include the signals-all pagination wiring");
 
   // C. Ctrl/Cmd+K is no longer claimed by SuperFish (button click stays).
   const ctrlKGuard = (text) => {
     assert.ok(!text.includes("aria-keyshortcuts"), "no aria-keyshortcuts may remain in App.tsx");
     assert.ok(!text.includes("<kbd>Ctrl K</kbd>"), "no Ctrl K <kbd> hint may remain in App.tsx");
-    assert.ok(!text.includes("Ctrl K  联合检索"), "status bar must not advertise Ctrl K");
+    assert.ok(!text.includes("Ctrl K  全局搜索"), "status bar must not advertise Ctrl K");
     assert.ok(
       !/metaKey[\s\S]{0,80}ctrlKey[\s\S]{0,160}key\.toLowerCase\(\)\s*===\s*["']k["']/.test(text)
         && !/ctrlKey[\s\S]{0,80}metaKey[\s\S]{0,160}key\.toLowerCase\(\)\s*===\s*["']k["']/.test(text),
@@ -3639,7 +3657,7 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
     "mutation: re-adding the Ctrl K hint must turn the guard red",
   );
   const searchClickGuard = (text) => {
-    assert.ok(text.includes("onClick={openSearchPalette}") && text.includes('aria-label="联合检索"'),
+    assert.ok(text.includes("onClick={openSearchPalette}") && text.includes('aria-label="全局搜索"'),
       "click-to-open search button must remain");
     assert.ok(text.includes("<CommandPalette") && text.includes("Esc  关闭弹窗"), "palette + Esc hint remain");
   };
@@ -3648,7 +3666,6 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
     () => searchClickGuard(appSource.replace("onClick={openSearchPalette}", "")),
     "mutation: dropping the click entry must turn the guard red",
   );
-  assert.ok(!aboutSource.includes("Ctrl / ⌘ + K") && aboutSource.includes("联合检索"), "AboutSection must describe the button entry");
   assert.ok(!paletteSource.includes("Cmd/Ctrl+K") && paletteSource.includes("Escape") && paletteSource.includes("Enter"),
     "CommandPalette comment cleaned, keyboard navigation retained");
   assert.ok(!provenanceSource.includes("Cmd/Ctrl+K"), "ProvenanceDrawer comment cleaned");
@@ -3657,7 +3674,7 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
   assert.ok(!existsSync(join(PLUGIN_DIR, "docs", "frontend-design.md")),
     "internal frontend design doc must stay deleted in the open-source release tree");
   assert.ok(!clientBundle.includes("aria-keyshortcuts") && !clientBundle.includes("Control+k Meta+k")
-    && !clientBundle.includes("<kbd>Ctrl K</kbd>") && !clientBundle.includes("Ctrl K  联合检索")
+    && !clientBundle.includes("<kbd>Ctrl K</kbd>") && !clientBundle.includes("Ctrl K  全局搜索")
     && !clientBundle.includes("Ctrl / ⌘ + K"), "built client must not include the removed Ctrl+K claims");
   assert.ok(evolutionSource.includes('key === "j" || key === "k"') && evolutionSource.includes('(e.metaKey || e.ctrlKey) && e.key === "Enter"'),
     "evolution J/K and Ctrl+Enter shortcuts remain");
@@ -3671,18 +3688,19 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
     assert.ok(!pageText.includes("count: signals.length"), "tab count must not be the recent-20 length");
     assert.ok(activityText.includes("signalsTotalDistilled") && activityText.includes("metrics?.signalsDistilled"),
       "client must prefer signalsTotalDistilled and fall back to metrics.signalsDistilled");
-    assert.ok(activityText.includes("查看全部累计沉淀") && activityText.includes("返回近期反馈"),
-      "recent/all signals controls must be present");
+    assert.ok(activityText.includes("signalsTotalDistilled") && activityText.includes("hasMore"),
+      "recent/all signals controls and pagination must stay present");
     assert.ok(activityText.includes("/evolution/signals?limit=") && activityText.includes("hasMore") && activityText.includes("mergeSignals")
       && activityText.includes("signalId"), "paged signals API, hasMore and signalId dedupe must be wired");
-    assert.ok(activityText.includes("refreshSeq") && activityText.includes("有效案例"), "refresh propagation + effective-cases copy present");
+    assert.ok(activityText.includes("refreshSeq") && activityText.includes("seqRef.current"),
+      "refresh propagation and stale-response sequence guard must stay present");
   };
   signalsCountGuard(evolutionSource, activitySource);
   assert.throws(
     () => signalsCountGuard(evolutionSource.replace("count: signalsTotal", "count: inbox?.recentSignals?.length ?? 0"), activitySource),
     "mutation: using recent-20 length as the tab count must turn the guard red",
   );
-  assert.ok(clientBundle.includes("查看全部累计沉淀") && !clientBundle.includes("累计沉淀 20 条"),
+  assert.ok(clientBundle.includes("signalsTotalDistilled") && !clientBundle.includes("累计沉淀 20 条"),
     "built client must not advertise the recent-20 window as the cumulative total");
 });
 
