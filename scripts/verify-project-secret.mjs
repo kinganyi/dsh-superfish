@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Independent smoke test. No SuperFish database, models, or actual credentials.
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { createProjectSecretCodec } from "../src/host/project-secret.ts";
 
 const { seal, open, supported, dispose } = createProjectSecretCodec();
@@ -76,9 +78,81 @@ if (canUse) {
   await assert.rejects(seal(scope, id, text), /无法使用/);
 }
 dispose();
+
+if (canUse) {
+  // O-3.6: the helper has an injectable spawn seam and shortened deadlines for tests.
+  // Fake children speak the same 4-byte length frame using XOR with the 32-byte binding.
+  const echoHelper = [
+    "let buf = Buffer.alloc(0); let need = -1; let header = 0;",
+    "process.stdin.on('data', chunk => {",
+    "  buf = Buffer.concat([buf, chunk]);",
+    "  for (;;) {",
+    "    if (need < 0) { if (buf.length < 4) return; header = buf.readInt32LE(0); buf = buf.subarray(4); need = Math.abs(header); }",
+    "    if (buf.length < need) return;",
+    "    const body = buf.subarray(0, need); buf = buf.subarray(need);",
+    "    const out = Buffer.from(body.subarray(32));",
+    "    for (let i = 0; i < out.length; i++) out[i] ^= body[i % 32];",
+    "    const len = Buffer.alloc(4); len.writeUInt32LE(out.length);",
+    "    process.stdout.write(Buffer.concat([len, out]));",
+    "    need = -1;",
+    "  }",
+    "});",
+    "setInterval(() => {}, 1000);",
+  ].join("\n");
+  const spawnNode = (code) => () => spawn(process.execPath, ["-e", code], {
+    stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
+  });
+
+  // (a) helper exits abnormally before answering: both operations reject (no plaintext fallback).
+  const exited = createProjectSecretCodec({ spawnProcess: spawnNode("process.exit(7);"), jobTimeoutMs: 2000 });
+  await assert.rejects(exited.seal(scope, id, text), /无法使用 Windows 用户凭据保护/);
+  await assert.rejects(exited.open(scope, id, prefix + "AA=="), /无法使用 Windows 用户凭据保护/);
+  exited.dispose();
+
+  // (b) helper hangs past the per-job deadline: the in-flight job is rejected and the child killed.
+  let hangChild;
+  const hanging = createProjectSecretCodec({
+    spawnProcess: () => (hangChild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], {
+      stdio: ["pipe", "pipe", "ignore"], windowsHide: true,
+    })),
+    jobTimeoutMs: 120,
+    idleTimeoutMs: 5000,
+  });
+  const hangStart = performance.now();
+  await assert.rejects(hanging.seal(scope, id, text), /无法使用 Windows 用户凭据保护/);
+  const hangMs = performance.now() - hangStart;
+  assert.ok(hangMs < 2000, `injected 120ms job deadline should reject quickly, took ${Math.round(hangMs)}ms`);
+  await delay(50);
+  assert.ok(hangChild && (hangChild.killed || hangChild.exitCode !== null), "timed-out helper should be killed");
+  hanging.dispose();
+
+  // (c) a working helper serves a round-trip, exits after the injected idle window, and the next call
+  // starts a fresh helper. Without the idle timer the first child would remain alive and this fails.
+  const spawned = [];
+  const idling = createProjectSecretCodec({
+    spawnProcess: () => {
+      const child = spawn(process.execPath, ["-e", echoHelper], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+      spawned.push(child);
+      return child;
+    },
+    jobTimeoutMs: 3000,
+    idleTimeoutMs: 80,
+  });
+  const env = await idling.seal(scope, id, text);
+  assert.equal(spawned.length, 1, "first seal should start one helper");
+  assert.equal(await idling.open(scope, id, env), text, "fake helper round-trip must decode");
+  await delay(300);
+  assert.ok(spawned[0].killed || spawned[0].exitCode !== null, "idle helper should exit after the injected idle timeout");
+  await idling.seal(scope, id, text);
+  assert.equal(spawned.length, 2, "a new helper starts after the idle exit");
+  idling.dispose();
+  for (const child of spawned) if (child.exitCode === null && !child.killed) child.kill();
+  console.log({ fakeSpawn: "exit/timeout/idle-exit PASS", hangMs: Math.round(hangMs) });
+}
 console.log(JSON.stringify({
   status: "PASS",
   inputValidation: true,
   unavailablePlatform: "denied",
   currentUserRoundTripAndTamperChecks: canUse ? "PASS" : "SKIP (Windows PowerShell unavailable)",
+  childFailurePaths: canUse ? "PASS (injected fake helper)" : "SKIP (Windows PowerShell unavailable)",
 }));

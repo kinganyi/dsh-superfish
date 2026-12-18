@@ -15,13 +15,15 @@ const ACCOUNT = /(?:账号|帐号|用户名|账户|登录名|\b(?:user(?:name)?|
 const QUOTE_PAIRS: Record<string, string> = { '"': '"', "'": "'", "“": "”", "‘": "’", "\x60": "\x60" };
 
 function credential(text: string): LibraryInput | null {
-  const passwords = [...text.matchAll(credentialAssignment(PASSWORD_LABEL))];
-  const tokens = [...text.matchAll(credentialAssignment(TOKEN_LABEL))];
+  const loose = { naturalLanguage: "loose" } as const;
+  const passwords = [...text.matchAll(credentialAssignment(PASSWORD_LABEL, loose))];
+  const tokens = [...text.matchAll(credentialAssignment(TOKEN_LABEL, loose))];
   // Never guess which account or host goes with a value in a pasted credential list.
   if (passwords.length + tokens.length !== 1) return null;
   const password = passwords.length === 1;
   const match = (passwords[0] ?? tokens[0])!;
-  const [assignment, label, raw] = match;
+  const [assignment, label] = match;
+  const raw = (match[2] ?? match[3])!;
   const close = QUOTE_PAIRS[raw[0]];
   if (close && (!raw.endsWith(close) || raw.length < 3)) return null;
   const secret = close ? raw.slice(1, -1) : raw.split(/[，；。、]/, 1)[0];

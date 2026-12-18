@@ -59,6 +59,7 @@ const {
   ftsTerms,
   openSqlite,
   redactCorpusText,
+  redactMetaString,
   REDACT_RULES,
   saveStorageLocationsAtomic,
   SqliteStorage,
@@ -296,6 +297,49 @@ await test("T1. 11-rule credential redaction, dual SHA-256 separation & 200k-cha
   assert.equal(r.truncated, false);
   for (const rule of REDACT_RULES) {
     assert.ok(r.storedText.includes(`〔已脱敏:${rule.name}〕`), `Missing marker 〔已脱敏:${rule.name}〕`);
+  }
+
+  // O-1 regression guard: ordinary explanation sentences and an ordinary session title must stay
+  // byte-for-byte intact. Broad assignment redaction must not swallow prose through 是/为/is.
+  const proseKept = [
+    "the token is invalid",
+    "secret is required by the API",
+    "密码是用于登录的",
+    "密码为空时请先设置",
+    "密钥是成对生成的",
+    "password must be at least 8 chars",
+    "修复 token is invalid 报错",
+    "the token is base64-encoded",
+    "the token is 256-bit",
+  ];
+  for (const prose of proseKept) {
+    const corpusProse = redactCorpusText(prose);
+    assert.equal(redactMetaString(prose, 0), prose, `ordinary prose must not be redacted: ${prose}`);
+    assert.equal(corpusProse.storedText, prose, `ordinary prose must not be redacted: ${prose}`);
+    assert.equal(corpusProse.redactedCount, 0, `ordinary prose must not count as a redaction: ${prose}`);
+  }
+  assert.equal(redactCorpusText("密码是用于登录的，password=Abc12345").storedText, "密码是用于登录的，〔已脱敏:password〕");
+
+  // Explicit assignments still redact in full, including short values, quotes with spaces,
+  // missing closing quotes, a real token suffix and credential-like values after copulas.
+  const synthCopulaVal = "SynthFixture927_!";
+  const mustRedact = [
+    [`password=${synthApiKeyVal}`, synthApiKeyVal, "〔已脱敏:password〕"],
+    [`密码：${synthZhPwdVal}`, synthZhPwdVal, "〔已脱敏:password〕"],
+    [`GITHUB_TOKEN=${synthGithub}`, synthGithub, null],
+    [`密码是 "${synthZhPwdVal} 带空格"`, synthZhPwdVal, "〔已脱敏:password〕"],
+    [`密码是"${synthZhPwdVal}`, synthZhPwdVal, "〔已脱敏:password〕"],
+    [`密码是${synthCopulaVal}`, synthCopulaVal, "〔已脱敏:password〕"],
+    [`password is ${synthCopulaVal}`, synthCopulaVal, "〔已脱敏:password〕"],
+    [`access token is ${synthCopulaVal}`, synthCopulaVal, "〔已脱敏:token_env〕"],
+    ["token is abc123XYZ", "abc123XYZ", "〔已脱敏:token_env〕"],
+  ];
+  for (const [rawText, secretNeedle, exactMarker] of mustRedact) {
+    for (const out of [redactCorpusText(rawText).storedText, redactMetaString(rawText, 0)]) {
+      assert.equal(out.includes(secretNeedle), false, `credential must not survive redaction: ${rawText}`);
+      assert.ok(out.includes("已脱敏"), `credential must be marked redacted: ${rawText}`);
+      if (exactMarker) assert.equal(out, exactMarker, `unexpected redaction shape: ${rawText}`);
+    }
   }
 
   // Persist into real CorpusV3Store and verify zero plaintext residue in `text` AND `fts_tokens` + 200k truncation.

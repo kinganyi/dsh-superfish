@@ -92,6 +92,23 @@ try {
   assert.equal((await request("", { action: "archive", projectId, id, version: before.version })).ok, false);
   assert.equal((await get("/history?id=" + id)).length, 2);
 
+  // O-1: ordinary explanatory text in name/notes must pass clean(), not be rejected as a secret.
+  const proseTitle = "修复 token is invalid 报错";
+  const proseNote = [
+    "the token is invalid",
+    "secret is required by the API",
+    "密码是用于登录的",
+    "密码为空时请先设置",
+    "密钥是成对生成的",
+    "password must be at least 8 chars",
+  ].join("\n");
+  const proseDoc = await post({ action: "save", projectId, input: {
+    kind: "document", title: proseTitle, location: "/srv/docs/token-troubleshooting.md", note: proseNote, environment: "测试",
+  } });
+  const storedProse = await lookup(proseDoc.id);
+  assert.equal(storedProse.title, proseTitle, "ordinary explanation title must not be rejected or rewritten");
+  assert.equal(storedProse.note, proseNote, "ordinary explanation notes must not be rejected or rewritten");
+
   value(e.ingestVaultBatch({ sourceKind: "markdown", sourceLabel: "测试", files: [
     { relPath: "项目文档/项目说明.md", aiVisible: true, content: "# 项目说明\n\n测试文档" },
   ], actorId: "owner" }));
@@ -151,6 +168,11 @@ try {
   send("工作目录：/srv/project", 2);
   await andThen(async () => (await projectView()).items.find(i => i.location === "/srv/project"));
   const db = e.storage.controlDb;
+  // O-1: the real SessionRuntime persistence path must store an ordinary title unchanged.
+  h.sessionRuntime.onSessionCreated({ id: "title-hygiene-session", header: { title: proseTitle } });
+  h.sessionRuntime.flushNow();
+  const storedTitle = db.prepare("SELECT title FROM sf_sessions WHERE host='dsh' AND session_id=?").get("title-hygiene-session");
+  assert.equal(storedTitle?.title, proseTitle, "ordinary session title must reach the database verbatim");
   if ((await get()).supported) {
     send("生产服务器：192.0.2.8 账号：tester 密码：" + secret, 3);
     const c = await andThen(async () => (await get()).items.find(i => i.account === "tester"));
@@ -229,6 +251,165 @@ try {
     await act(await globalItem(c.id), "delete");
     assert.equal(await globalItem(c.id), undefined);
   }
+
+  // ── O-3: revocation, deletion and policy coverage (fictional fixtures only) ────────────
+  if ((await get()).supported) {
+    const life = value(e.createProject({ key: "lifecycle-review", name: "生命周期测试", type: "code" }, "owner"));
+    const lifeBot = value(e.createBot({ name: "生命周期测试成员", whenText: "测试" }, "owner")).botId;
+    const lifeStream = value(e.createStream({ projectKey: life.key, name: "生命周期测试线", actorId: "owner" }));
+    const lifeSid = "lifecycle-review-session";
+    const lifeWorkerSid = "lifecycle-review-worker";
+    const lifeSession = await bind(life, lifeSid, lifeBot, "pm");
+    const lifeWorkerSession = await bind(life, lifeWorkerSid, lifeBot, "worker", lifeStream.streamId);
+    const lifeView = () => get("?projectId=" + life.projectId);
+    const lifeItem = async (itemId) => {
+      const found = (await lifeView()).items.find(i => i.id === itemId);
+      assert.ok(found, "lifecycle fixture item missing: " + itemId);
+      return found;
+    };
+    const lifeSend = (sid, text, seq) => h.sessionRuntime.onSessionEvent({ id: sid, header: { title: lifeSession.title } }, {
+      type: "user/message", seq, surfaceOp: "append",
+      data: { id: "life-msg-" + seq, role: "user", source: { kind: "user", rpcId: "ui-life-" + seq }, content: [{ type: "text", text }] },
+    });
+
+    // 1. Paused/archived project => no session authorization; restoring active revives the shared grant.
+    const lifeCredSecret = randomUUID();
+    const lifeCred = await post({ action: "save", projectId: life.projectId, input: {
+      kind: "credential", title: "生命周期测试凭据", account: "lifecycle-acct", location: "lifecycle.invalid", secret: lifeCredSecret,
+    } });
+    await act(await lifeItem(lifeCred.id), "share", { projectId: life.projectId, shared: true });
+    assert.equal((await read(lifeSid, lifeCred.id)).secret, lifeCredSecret);
+    assert.equal((await read(lifeWorkerSid, lifeCred.id)).secret, lifeCredSecret);
+    assert.equal((await search(lifeSid, "lifecycle-acct")).length, 1);
+
+    value(e.updateProject(life.key, { status: "paused" }, "owner"));
+    for (const sid of [lifeSid, lifeWorkerSid]) {
+      assert.equal((await tool(sid, { action: "search", q: "" })).ok, false, "paused project must deny session search");
+      assert.equal((await read(sid, lifeCred.id)).ok, false, "paused project must deny credential reveal");
+    }
+    assert.deepEqual(await search(cid, "lifecycle-acct"), [], "other projects must never see lifecycle items");
+    value(e.updateProject(life.key, { status: "active" }, "owner"));
+    assert.equal((await read(lifeSid, lifeCred.id)).secret, lifeCredSecret, "restoring active revives the shared grant");
+    assert.equal((await read(lifeWorkerSid, lifeCred.id)).secret, lifeCredSecret);
+    value(e.updateProject(life.key, { status: "archived" }, "owner"));
+    assert.equal((await read(lifeSid, lifeCred.id)).ok, false, "archived project must deny credential reveal");
+    assert.equal((await tool(lifeWorkerSid, { action: "search", q: "lifecycle-acct" })).ok, false, "archived project must deny search");
+    value(e.updateProject(life.key, { status: "active" }, "owner"));
+    assert.equal((await read(lifeSid, lifeCred.id)).secret, lifeCredSecret);
+
+    // 2. Explicit grant is bound to the old sessionUid; roster removal revokes the replacement too.
+    const boundSecret = randomUUID();
+    const boundCred = await post({ action: "save", projectId: life.projectId, input: {
+      kind: "credential", title: "会话绑定测试凭据", account: "bound-acct", location: "bound.invalid", secret: boundSecret,
+    } });
+    const workerBefore = (await lifeView()).members.find(m => m.sessionUid === lifeWorkerSession.sessionUid);
+    assert.ok(workerBefore && workerBefore.botId === lifeBot);
+    await act(await lifeItem(boundCred.id), "grant", { projectId: life.projectId, readers: [workerBefore] });
+    assert.equal((await read(lifeWorkerSid, boundCred.id)).secret, boundSecret);
+    assert.equal((await read(lifeSid, boundCred.id)).ok, false, "only the granted worker session may read");
+    const replacementId = "lifecycle-review-worker-replaced";
+    const replacement = value(e.upsertSession({ host: "dsh", sessionId: replacementId, botId: lifeBot,
+      title: "替换后的生命周期会话", projectId: life.projectId, status: "active", streamId: lifeStream.streamId }));
+    value(e.bindMembershipSession(workerBefore.membershipId, replacement.sessionUid, "owner"));
+    const workerAfter = (await lifeView()).members.find(m => m.membershipId === workerBefore.membershipId);
+    assert.ok(workerAfter && workerAfter.sessionUid === replacement.sessionUid && workerAfter.sessionUid !== lifeWorkerSession.sessionUid);
+    assert.equal((await read(lifeWorkerSid, boundCred.id)).ok, false, "old sessionUid must lose access after replacement");
+    assert.equal((await read(replacementId, boundCred.id)).ok, false, "an existing grant must not silently follow the new sessionUid");
+    const replacementSearch = await tool(replacementId, { action: "search", q: "bound-acct" });
+    assert.equal(replacementSearch.ok, true, "the new session is a valid member and can search");
+    assert.deepEqual(replacementSearch.results, [], "but the old session-bound grant does not transfer");
+    await act(await lifeItem(boundCred.id), "grant", { projectId: life.projectId, readers: [workerAfter] });
+    assert.equal((await read(replacementId, boundCred.id)).secret, boundSecret, "explicit re-grant to the new session works");
+    assert.equal((await read(lifeWorkerSid, boundCred.id)).ok, false);
+    value(e.removeProjectMembership(life.key, workerBefore.membershipId, "owner"));
+    assert.equal((await read(replacementId, boundCred.id)).ok, false, "removed member must lose credential reveal");
+    assert.equal((await tool(replacementId, { action: "search", q: "bound-acct" })).ok, false, "removed member must lose search");
+
+    // 3. Policy scoping: credential.write only blocks credential capture; read denials block whole search.
+    const ordinaryProposal = await tool(lifeSid, { action: "propose", kind: "document", title: "策略测试文档", location: "/srv/lifecycle/docs/policy.md", environment: "测试" });
+    assert.equal(ordinaryProposal.ok, true, ordinaryProposal.message);
+    assert.equal(ordinaryProposal.status, "pending");
+    const ordinaryItem = await lifeItem(ordinaryProposal.id);
+    await act(ordinaryItem, "accept", { projectId: life.projectId });
+    const denyCredentialWrite = e.storage.createPolicy({ subjectKind: "bot", subjectId: lifeBot, capability: "credential.write",
+      scopeKind: "global", scopeId: "*", effect: "deny", grantedBy: "owner" });
+    const ordinaryWhileDenied = await tool(lifeSid, { action: "propose", kind: "service", title: "拒绝期间普通资料", location: "https://lifecycle.invalid/status", environment: "测试" });
+    assert.equal(ordinaryWhileDenied.ok, true, "credential.write deny must not block ordinary resource proposals");
+    assert.equal(ordinaryWhileDenied.status, "pending");
+    const countBeforeBlockedCapture = (await lifeView()).items.length;
+    const blockedCaptureSecret = randomUUID();
+    lifeSend(lifeSid, "生产服务器：192.0.2.55 账号：denied-lifecycle 密码：" + blockedCaptureSecret, 1);
+    await delay(400);
+    const afterBlockedCapture = await lifeView();
+    assert.equal(afterBlockedCapture.items.some(item => item.account === "denied-lifecycle"), false, "credential.write deny must stop live credential capture");
+    assert.equal(afterBlockedCapture.items.length, countBeforeBlockedCapture, "credential.write deny must not create a credential item");
+    e.storage.revokePolicy(denyCredentialWrite.policyId, "test");
+    const allowedCaptureSecret = randomUUID();
+    lifeSend(lifeSid, "生产服务器：192.0.2.56 账号：allowed-lifecycle 密码：" + allowedCaptureSecret, 2);
+    const capturedCredential = await andThen(async () => (await lifeView()).items.find(item => item.account === "allowed-lifecycle"));
+    assert.equal(capturedCredential.kind, "credential");
+    assert.equal((await read(lifeSid, capturedCredential.id)).secret, allowedCaptureSecret, "capture resumes after the deny is revoked");
+
+    const allowLibraryRead = e.storage.createPolicy({ subjectKind: "bot", subjectId: lifeBot, capability: "library.read",
+      scopeKind: "global", scopeId: "*", effect: "allow", grantedBy: "owner" });
+    const denyLibraryRead = e.storage.createPolicy({ subjectKind: "bot", subjectId: lifeBot, capability: "library.read",
+      scopeKind: "global", scopeId: "*", effect: "deny", grantedBy: "owner" });
+    assert.equal((await tool(lifeSid, { action: "search", q: "" })).ok, false, "library.read deny blocks whole search despite a global allow");
+    assert.equal((await read(lifeSid, lifeCred.id)).ok, false, "library.read deny also blocks credential reveal");
+    e.storage.revokePolicy(denyLibraryRead.policyId, "test");
+    const searchRestored = await tool(lifeSid, { action: "search", q: "" });
+    assert.equal(searchRestored.ok, true, "revoking library.read deny restores search");
+    assert.ok(searchRestored.results.some(item => item.id === ordinaryItem.id));
+    assert.ok(searchRestored.results.some(item => item.id === lifeCred.id));
+    const denyProjectRead = e.storage.createPolicy({ subjectKind: "bot", subjectId: lifeBot, capability: "project.read",
+      scopeKind: "project", scopeId: life.projectId, effect: "deny", grantedBy: "owner" });
+    assert.equal((await tool(lifeSid, { action: "search", q: "" })).ok, false, "project.read deny blocks whole search");
+    assert.equal((await tool(lifeSid, { action: "propose", kind: "service", title: "读取拒绝期间普通资料", location: "https://lifecycle.invalid/blocked" })).ok, false,
+      "read denial also blocks writes that need dedupe");
+    e.storage.revokePolicy(denyProjectRead.policyId, "test");
+    assert.equal((await tool(lifeSid, { action: "search", q: "" })).ok, true);
+    e.storage.revokePolicy(allowLibraryRead.policyId, "test");
+
+    // 4. Wildcard subject deny: credential.read hides credentials while ordinary search stays alive.
+    const wildcardDeny = e.storage.createPolicy({ subjectKind: "bot", subjectId: "*", capability: "credential.read",
+      scopeKind: "global", scopeId: "*", effect: "deny", grantedBy: "owner" });
+    assert.equal((await read(lifeSid, lifeCred.id)).ok, false, "subjectId=* deny must block credential reveal");
+    const wildcardSearch = await tool(lifeSid, { action: "search", q: "" });
+    assert.equal(wildcardSearch.ok, true, "credential.read deny must not block ordinary search");
+    assert.ok(wildcardSearch.results.some(item => item.id === ordinaryItem.id), "ordinary resource stays visible");
+    assert.equal(wildcardSearch.results.some(item => item.kind === "credential"), false, "credentials are filtered out");
+    e.storage.revokePolicy(wildcardDeny.policyId, "test");
+    assert.equal((await read(lifeSid, lifeCred.id)).secret, lifeCredSecret);
+    assert.ok((await tool(lifeSid, { action: "search", q: "lifecycle-acct" })).results.some(item => item.kind === "credential"));
+  }
+
+  // 5. Project deletion removes its ordinary resources/versions; other projects and global credentials survive.
+  const doomed = value(e.createProject({ key: "delete-review", name: "删除测试项目", type: "code" }, "owner"));
+  const keeperDoc = await post({ action: "save", projectId, input: { kind: "document", title: "保留项目的普通资料", location: "/srv/keeper/keep.md", environment: "测试" } });
+  const doomedDoc = await post({ action: "save", projectId: doomed.projectId, input: { kind: "document", title: "待删除项目的普通资料", location: "/srv/doomed/remove.md", environment: "测试" } });
+  const dualSecret = randomUUID();
+  const dualCred = await post({ action: "save", projectId: doomed.projectId, input: { kind: "credential", title: "跨项目测试凭据", account: "dual-acct", location: "dual.invalid", secret: dualSecret } });
+  await act(await globalItem(dualCred.id), "link", { projectId, shared: false });
+  const dualBefore = await globalItem(dualCred.id);
+  assert.equal(Number(dualBefore?.version), 2, "creating then linking a credential reaches version 2");
+  const countRow = (sql, ...args) => Number(db.prepare(sql).get(...args)?.n ?? 0);
+  assert.equal(countRow("SELECT COUNT(*) AS n FROM sf_library_items WHERE id=?", doomedDoc.id), 1);
+  assert.equal(countRow("SELECT COUNT(*) AS n FROM sf_library_versions WHERE item_id=?", doomedDoc.id), 1);
+  assert.equal(countRow("SELECT COUNT(*) AS n FROM sf_library_projects WHERE project_id=? AND item_id=?", doomed.projectId, doomedDoc.id), 1);
+  const deleted = value(e.deleteProject(doomed.key, { confirmed: true, actorId: "owner", attribution: {
+    onBehalfOf: "human:owner", recordedBy: "test:verify-project-library", delegationRef: "human:owner:verify-project-library",
+  } }));
+  assert.equal(deleted.key, doomed.key);
+  assert.equal(countRow("SELECT COUNT(*) AS n FROM sf_library_items WHERE id=?", doomedDoc.id), 0);
+  assert.equal(countRow("SELECT COUNT(*) AS n FROM sf_library_versions WHERE item_id=?", doomedDoc.id), 0);
+  assert.equal(countRow("SELECT COUNT(*) AS n FROM sf_library_projects WHERE project_id=?", doomed.projectId), 0);
+  assert.equal(countRow("SELECT COUNT(*) AS n FROM sf_projects WHERE project_id=?", doomed.projectId), 0);
+  assert.equal((await request("?projectId=" + doomed.projectId)).ok, false, "deleted project no longer has a library view");
+  assert.equal((await lookup(keeperDoc.id)).title, "保留项目的普通资料", "other projects' ordinary resources are untouched");
+  const dualAfter = await globalItem(dualCred.id);
+  assert.deepEqual(dualAfter?.links.map(link => link.projectId), [projectId], "credential keeps its other-project link after one project is deleted");
+  assert.equal(Number(dualAfter?.version), Number(dualBefore.version) + 1, "credential detach bumps the version once");
+
   await h.disposeAsync();
   h = run();
   assert.equal((await lookup(id)).version, 2);

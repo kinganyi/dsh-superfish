@@ -9,21 +9,88 @@ import { sha256Hex } from "./hashing.ts";
 export interface RedactRule {
   readonly name: string;
   readonly pattern: RegExp;
+  /**
+   * Optional gate for a deliberately broad pattern. A match that fails is left
+   * untouched (and uncounted); scanning continues after that match.
+   */
+  readonly accept?: (match: RegExpExecArray) => boolean;
 }
 
 export const DEFAULT_MAX_CORPUS_CHARS = 200_000;
 export const DEFAULT_MAX_META_CHARS = 1_024;
 
-// Keep assignment recognition and corpus filtering in sync. Credential capture only
-// accepts a subset of these matches, while redaction also protects short values,
-// quoted spaces, mixed Chinese/English labels and missing closing quotes.
+// Credential capture deliberately uses the loose natural-language form (it has its own
+// length/charset/context checks); corpus and metadata redaction use the strict default
+// so ordinary explanation sentences are never rewritten. Explicit assignments and quoted
+// values are still redacted in full (including short values and missing closing quotes).
 export const TOKEN_LABEL = /(?:\b[A-Za-z_][A-Za-z0-9_]{0,63})?(?:api[ _-]?key|access[ _-]?token|token|secret|密钥|令牌)/i;
 export const PASSWORD_LABEL = /(?:password|passwd|pwd|密码|口令)/i;
-export function credentialAssignment(label: RegExp): RegExp {
-  const sep = /["']?[ \t]*(?:(?:是|为)(?:[ \t]*[=:：])?|[=:：]|\bis\b)[ \t]*(?:\r?\n[ \t]*)?/;
-  const value = /(?:"[^"\r\n]*"?|'[^'\r\n]*'?|“[^”\r\n]*”?|‘[^’\r\n]*’?|\x60[^\x60\r\n]*\x60?|[^\s"'“‘\x60]+)/;
-  return new RegExp("(" + label.source + ")" + sep.source + "(" + value.source + ")", "ig");
+
+export interface CredentialAssignmentOptions {
+  /**
+   * How copulas (`是` / `为` / `is`) are handled. "strict" (the default) requires a
+   * quoted or clearly credential-like value. "loose" is the capture-only legacy form.
+   * Explicit `=`, `:`, `：` assignments always match the full value.
+   */
+  readonly naturalLanguage?: "strict" | "loose";
 }
+
+const SEP_STRONG = /["']?[ \t]*[=:：][ \t]*(?:\r?\n[ \t]*)?/;
+const SEP_COPULA = /["']?[ \t]*(?:是|为|\bis\b)(?:[ \t]*[=:：])?[ \t]*(?:\r?\n[ \t]*)?/;
+const VALUE = /(?:"[^"\r\n]*"?|'[^'\r\n]*'?|“[^”\r\n]*”?|‘[^’\r\n]*’?|\x60[^\x60\r\n]*\x60?|[^\s"'“‘\x60]+)/;
+// Copulas only take quoted values or a single ASCII graphic run; CJK prose after a copula
+// therefore never matches at all, instead of being swallowed and later rejected.
+const COPULA_VALUE_STRICT = /(?:"[^"\r\n]*"?|'[^'\r\n]*'?|“[^”\r\n]*”?|‘[^’\r\n]*’?|\x60[^\x60\r\n]*\x60?|[\x21-\x7e]+)/;
+const QUOTE_START = /^["'“‘\x60]/;
+const SENTENCE_TAIL = /[.,;:!?]+$/u;
+// Common technical prose like "base64-encoded" / "256-bit" must stay readable.
+const PROSE_TOKEN = /^(?:(?:utf|sha|md|ip|http|tls|ssl|base|oauth|rs|aes|ec|hmac|bcrypt|argon|v)\d+(?:[-_][a-z0-9]+)?|\d+(?:[._-]\d+)*(?:[-_](?:bit|bits|bytes?|chars?|characters?|kb|mb|gb|tb|px|ms|secs?|seconds?|mins?|minutes?|hours?|days?|weeks?|months?|years?|percent|times?)))$/i;
+
+/**
+ * Whether the value after a natural-language copula is clearly a credential rather than
+ * prose. Quoted values are always accepted (the quote is an explicit assignment marker).
+ * Unquoted values need to be ASCII and token-like: 8+ characters with mixed case,
+ * letters + digits, or a password-ish symbol (short 6–7 char forms require letters,
+ * digits and an uppercase letter). Plain words such as "invalid", "required",
+ * "密码是用于登录的" (CJK) and "the token is base64-encoded" are left alone.
+ */
+export function looksLikeCredentialValue(raw: string): boolean {
+  if (QUOTE_START.test(raw)) return raw.length >= 2;
+  const value = raw.replace(SENTENCE_TAIL, "");
+  if (value.length < 6 || value.length > 2048 || !/^[\x21-\x7e]+$/.test(value)) return false;
+  if (/^\d+$/.test(value)) return true;
+  if (PROSE_TOKEN.test(value)) return false;
+  const hasLower = /[a-z]/.test(value);
+  const upperCount = (value.match(/[A-Z]/g) ?? []).length;
+  const hasDigit = /\d/.test(value);
+  const hasSymbol = /[^A-Za-z0-9]/.test(value);
+  const hasPasswordSymbol = /[^A-Za-z0-9\-_.]/.test(value);
+  const mixedCase = hasLower && (upperCount >= 2 || (/^[a-z]/.test(value) && upperCount >= 1));
+  if (value.length < 8) return hasDigit && hasLower && upperCount >= 1;
+  if (mixedCase) return true;
+  if (hasDigit && (hasLower || hasSymbol)) return true;
+  if (hasPasswordSymbol && (hasLower || hasDigit)) return true;
+  return false;
+}
+
+/**
+ * Builds the assignment matcher for a credential label. Capture groups:
+ *   1 = label, 2 = value after `=`/`:`/`：`, 3 = value after a copula (`是`/`为`/`is`).
+ * Strict redaction consumers must also consult `looksLikeCredentialValue` for group 3;
+ * the built-in `REDACT_RULES` apply that gate through `RedactRule.accept`.
+ */
+export function credentialAssignment(label: RegExp, options: CredentialAssignmentOptions = {}): RegExp {
+  const strict = (options.naturalLanguage ?? "strict") !== "loose";
+  const copulaValue = strict ? COPULA_VALUE_STRICT : VALUE;
+  return new RegExp(
+    "(" + label.source + ")(?:" + SEP_STRONG.source + "(" + VALUE.source + ")|"
+      + SEP_COPULA.source + "(" + copulaValue.source + "))",
+    "ig",
+  );
+}
+
+const acceptCredentialAssignment = (match: RegExpExecArray): boolean =>
+  match[2] !== undefined || looksLikeCredentialValue(match[3] ?? "");
 
 /**
  * 11 ordered credential redaction rules.
@@ -69,10 +136,12 @@ export const REDACT_RULES: readonly RedactRule[] = Object.freeze([
   Object.freeze({
     name: "token_env",
     pattern: credentialAssignment(TOKEN_LABEL),
+    accept: acceptCredentialAssignment,
   }),
   Object.freeze({
     name: "password",
     pattern: credentialAssignment(PASSWORD_LABEL),
+    accept: acceptCredentialAssignment,
   }),
 ]);
 
@@ -100,11 +169,21 @@ function applyAllRules(input: string): {
     const re = new RegExp(rule.pattern.source, rule.pattern.flags);
     let ruleHits = 0;
     const replacement = `〔已脱敏:${rule.name}〕`;
-    const nextText = text.replace(re, () => {
+    let nextText = "";
+    let lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(text)) !== null) {
+      if (match[0].length === 0) {
+        re.lastIndex += 1;
+        continue;
+      }
+      if (rule.accept && !rule.accept(match)) continue;
+      nextText += text.slice(lastIndex, match.index) + replacement;
+      lastIndex = match.index + match[0].length;
       ruleHits += 1;
-      return replacement;
-    });
+    }
     if (ruleHits > 0) {
+      nextText += text.slice(lastIndex);
       text = nextText;
       redactedCount += ruleHits;
       matchedRules.push(rule.name);

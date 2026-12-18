@@ -98,11 +98,26 @@ function startProcess(executable: string) {
   });
 }
 
+/**
+ * Production omits every option. The spawn seam and shorter timeouts exist so the test
+ * suite can exercise child exit, per-job timeout and idle exit without waiting 20–30s.
+ */
+export interface ProjectSecretCodecOptions {
+  readonly spawnProcess?: (executable: string) => ReturnType<typeof startProcess>;
+  readonly jobTimeoutMs?: number;
+  readonly idleTimeoutMs?: number;
+}
+
 class DpapiPipe {
   private child?: ReturnType<typeof startProcess>;
   private jobs: Job[] = [];
   private timer?: ReturnType<typeof setTimeout>;
   private closed = false;
+  private readonly options: ProjectSecretCodecOptions;
+
+  constructor(options: ProjectSecretCodecOptions = {}) {
+    this.options = options;
+  }
 
   dispose() {
     this.closed = true;
@@ -117,7 +132,7 @@ class DpapiPipe {
   }
 
   private start(executable: string) {
-    const child = startProcess(executable);
+    const child = (this.options.spawnProcess ?? startProcess)(executable);
     this.child = child;
     const frame = Buffer.alloc(MAX_BLOB_BYTES + 4);
     let offset = 0;
@@ -153,7 +168,7 @@ class DpapiPipe {
     clearTimeout(this.timer);
     const job = this.jobs[0];
     if (!job) {
-      this.timer = setTimeout(() => this.stop(), 20_000);
+      this.timer = setTimeout(() => this.stop(), this.options.idleTimeoutMs ?? 20_000);
       return;
     }
     const executable = systemPowerShell();
@@ -174,14 +189,17 @@ class DpapiPipe {
   run(protect: boolean, input: Buffer): Promise<Buffer> {
     if (this.closed || this.jobs.length >= 32 || !systemPowerShell()) throw new Error(UNAVAILABLE);
     return new Promise((resolve, reject) => {
-      this.jobs.push({ header: protect ? input.length : -input.length, input, deadline: Date.now() + 30_000, resolve, reject });
+      this.jobs.push({
+        header: protect ? input.length : -input.length, input,
+        deadline: Date.now() + (this.options.jobTimeoutMs ?? 30_000), resolve, reject,
+      });
       if (this.jobs.length === 1) this.send();
     });
   }
 }
 
-export function createProjectSecretCodec() {
-  const pipe = new DpapiPipe();
+export function createProjectSecretCodec(options: ProjectSecretCodecOptions = {}) {
+  const pipe = new DpapiPipe(options);
   return {
     supported: projectSecretSupported,
     seal: sealProjectSecret.bind(null, pipe),

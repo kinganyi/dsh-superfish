@@ -130,6 +130,30 @@ runtime.dispose();
 assert.equal(calls.length, 1);
 assert.deepEqual(calls[0], [sid, readLibraryInputs(key)[0], true]);
 
+// O-1: an ordinary session title (contains "token is invalid") must reach storage verbatim,
+// both at session creation and when a session/title event updates it.
+const plainTitle = "修复 token is invalid 报错";
+const titleUpserts = [];
+const titleRuntime = new SessionRuntime({
+  engine: {
+    isAnalystSessionId: () => false,
+    getSessionByHostId: () => ({ ok: false }),
+    upsertSession: (s) => {
+      titleUpserts.push(s);
+      return { ok: true, effects: [], data: { sessionUid: "u-title" } };
+    },
+  },
+  outbox: { flush: async () => {} },
+});
+const titleSession = { id: "session-title", header: { title: plainTitle } };
+titleRuntime.onSessionCreated(titleSession);
+titleRuntime.flushNow();
+titleRuntime.onSessionEvent(titleSession, { type: "session/title", seq: 2, data: { title: plainTitle } });
+titleRuntime.flushNow();
+titleRuntime.dispose();
+assert.equal(titleUpserts.length, 2, "creation and title update should each persist");
+for (const upsert of titleUpserts) assert.equal(upsert.title, plainTitle, "ordinary session title must be persisted verbatim");
+
 const defs = buildAllSuperfishToolDefinitions({ engine: {}, library });
 const tool = defs.find((entry) => entry.name === "superfish_project_resource");
 assert.ok(tool);
