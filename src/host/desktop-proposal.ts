@@ -1,0 +1,49 @@
+/** Owner decision for a pending SuperFish companion proposal. Text/kind/dueAt come only from the stored assistant message. */
+import { CompanionError, type CompanionRecord } from "../domain/companion.ts";
+import type { CompanionStore } from "../storage/companion-store.ts";
+
+export interface DesktopProposalRequest {
+  readonly messageId: string;
+  readonly decision: "save" | "dismiss";
+}
+
+export type DesktopProposalResult =
+  | { readonly decision: "saved"; readonly record: CompanionRecord }
+  | { readonly decision: "dismissed"; readonly messageId: string };
+
+const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
+
+export function parseDesktopProposalRequest(value: unknown): DesktopProposalRequest {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new CompanionError("INVALID", "确认请求格式无效。");
+  const body = value as Record<string, unknown>;
+  if (typeof body.messageId !== "string" || !ID.test(body.messageId)) throw new CompanionError("INVALID", "messageId 无效。");
+  if (body.decision !== "save" && body.decision !== "dismiss") throw new CompanionError("INVALID", "decision 只能是 save 或 dismiss。");
+  return { messageId: body.messageId, decision: body.decision };
+}
+
+export function decideDesktopProposal(store: CompanionStore, input: DesktopProposalRequest): DesktopProposalResult {
+  const message = store.getMessage(input.messageId);
+  if (!message || message.role !== "assistant") throw new CompanionError("NOT_FOUND", "没有找到这条 SuperFish 回复。");
+  const pending = message.proposal;
+  if (!pending) {
+    if (message.savedRecordId) {
+      if (input.decision === "dismiss") throw new CompanionError("CONFLICT", "这条建议已经保存，可在 SuperFish 主页管理。");
+      const saved = store.getRecord(message.savedRecordId);
+      if (saved) return { decision: "saved", record: saved };
+    }
+    throw new CompanionError("NOT_FOUND", "这条回复没有待确认的建议。");
+  }
+  if (pending.kind !== "memory" && pending.kind !== "commitment" && pending.kind !== "reflection") {
+    throw new CompanionError("INVALID", "这项建议会影响 SuperFish 设置，请到超级肥鱼主页确认。");
+  }
+  if (input.decision === "dismiss") {
+    if (message.savedRecordId) throw new CompanionError("CONFLICT", "这条建议已经保存，可在 SuperFish 主页管理。");
+    return { decision: "dismissed", messageId: input.messageId };
+  }
+  // An already-confirmed message returns its existing record from saveRecord's messageId/idempotency check.
+  const record = store.saveRecord({
+    kind: pending.kind, text: pending.text, messageId: input.messageId,
+    ...(pending.kind === "commitment" ? { dueAt: pending.dueAt ?? null } : {}),
+  });
+  return { decision: "saved", record };
+}

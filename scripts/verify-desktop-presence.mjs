@@ -93,6 +93,9 @@ try {
   // Without a host-attached SuperFish conversation service the bridge never falls back to another model.
   assert.equal((await fetch(`${address.baseUrl}/v1/chat`, { method: "POST", headers: auth({ "Content-Type": "application/json" }), body: JSON.stringify({ requestId: "chat-unattached", text: "你好" }) })).status, 503);
   assert.equal((await fetch(`${address.baseUrl}/v1/chat`, { method: "POST", headers: auth({ "Content-Type": "application/json" }), body: JSON.stringify({ requestId: "chat-empty", text: "   " }) })).status, 400);
+  assert.equal((await fetch(`${address.baseUrl}/v1/chat/proposal`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ messageId: "cm_unattached", decision: "save" }) })).status, 401);
+  assert.equal((await fetch(`${address.baseUrl}/v1/chat/proposal`, { method: "POST", headers: auth({ "Content-Type": "application/json" }), body: JSON.stringify({ messageId: "cm_unattached", decision: "save" }) })).status, 503);
+  assert.equal((await fetch(`${address.baseUrl}/v1/chat/proposal`, { method: "POST", headers: auth({ "Content-Type": "application/json" }), body: JSON.stringify({ messageId: "cm_unattached", decision: "anything" }) })).status, 400);
   const snap = await (await fetch(`${address.baseUrl}/v1/snapshot`, { headers: auth() })).json();
   assert.equal(snap.protocolVersion, 1);
   assert.deepEqual(snap.items.map((i) => i.id).sort(), ["attention:att_review", "commitment:com_due"]);

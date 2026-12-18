@@ -57,6 +57,7 @@ try {
   const pairing = JSON.parse(readFileSync(h.desktopPresence.pairingFile, "utf8"));
   const auth = { Authorization: `Bearer ${pairing.token}`, "Content-Type": "application/json" };
   const chat = (body, headers = auth) => fetch(`${pairing.baseUrl}/v1/chat`, { method: "POST", headers, body: JSON.stringify(body) });
+  const propose = (body, headers = auth) => fetch(`${pairing.baseUrl}/v1/chat/proposal`, { method: "POST", headers, body: JSON.stringify(body) });
 
   assert.equal((await chat({ requestId: "chat-unauthorized", text: "你好" }, { "Content-Type": "application/json" })).status, 401);
   assert.equal((await chat({ requestId: "chat-invalid", text: "   " })).status, 400);
@@ -80,11 +81,32 @@ try {
   assert.equal((await replayRes.json()).turn.assistantId, first.assistantId);
   assert.equal(prompts.length, 0);
 
-  // The model proposal is not auto-persisted by the bridge; the owner must confirm using SuperFish's own API.
+  // The proposal is not auto-persisted; the owner confirms it through the paired bridge without free-form write access.
   assert.deepEqual(await api("/companion/records"), []);
-  const saved = await api("/companion/save", { ...first.proposal, messageId: first.assistantId });
+  assert.equal((await propose({ messageId: first.assistantId, decision: "save" }, { "Content-Type": "application/json" })).status, 401);
+  assert.equal((await propose({ messageId: first.assistantId, decision: "write-anything" })).status, 400);
+  assert.equal((await propose({ messageId: "cm_missing", decision: "save" })).status, 404);
+  assert.deepEqual(await api("/companion/records"), []);
+  // Caller-supplied kind/text are ignored: the server saves only its own stored pending proposal.
+  const confirmedRes = await propose({ messageId: first.assistantId, decision: "save", kind: "memory", text: "伪造内容不应保存" });
+  assert.equal(confirmedRes.status, 200);
+  const confirmed = await confirmedRes.json();
+  assert.equal(confirmed.ok, true);
+  assert.equal(confirmed.result.decision, "saved");
+  const saved = confirmed.result.record;
   assert.equal(saved.kind, "memory");
+  assert.equal(saved.text, "潮汐航标在海岸东侧");
+  assert.equal(saved.messageId, first.assistantId);
+  const recordsAfterConfirm = await api("/companion/records");
+  assert.equal(recordsAfterConfirm.length, 1);
+  assert.equal(recordsAfterConfirm[0].text, "潮汐航标在海岸东侧");
+  // Network retry of confirmation is idempotent; it does not create another revision or duplicate record.
+  const retryConfirm = await (await propose({ messageId: first.assistantId, decision: "save" })).json();
+  assert.equal(retryConfirm.result.decision, "saved");
+  assert.equal(retryConfirm.result.record.id, saved.id);
+  assert.equal(retryConfirm.result.record.version, 1);
   assert.equal((await api("/companion/records")).length, 1);
+  assert.equal((await propose({ messageId: first.assistantId, decision: "dismiss" })).status, 409);
   const ownMessages = await api(`/companion/messages?thread=${encodeURIComponent(first.threadId)}`);
   assert.equal(ownMessages.length, 2);
   assert.equal(ownMessages[1].id, first.assistantId);
@@ -116,9 +138,21 @@ try {
   assert.equal(conflict.status, 409);
   assert.equal((await conflict.json()).error.code, "CONFLICT");
 
+  // Dismissing a different pending suggestion leaves SuperFish's stored memory untouched and calls no model.
+  const pendingRes = await chat({ requestId: "chat-turn-0005", text: "记住：这条只在测试里放弃" });
+  assert.equal(pendingRes.status, 200);
+  const pendingTurn = (await pendingRes.json()).turn;
+  assert.equal(pendingTurn.proposal.kind, "memory");
+  const dismissedRes = await propose({ messageId: pendingTurn.assistantId, decision: "dismiss" });
+  assert.equal(dismissedRes.status, 200);
+  const dismissed = (await dismissedRes.json()).result;
+  assert.deepEqual(dismissed, { decision: "dismissed", messageId: pendingTurn.assistantId });
+  assert.equal((await api("/companion/records")).length, 1);
+  assert.equal(prompts.length, 2);
+
   await h.disposeAsync();
   h = null;
-  console.log(JSON.stringify({ status: "PASS", mode: "real host bridge -> SuperFish HomeService/CompanionStore -> scripted DSH model", turns: 3, localMemoryProposalModelCalls: 0, modelBackedTurns: prompts.length, ownMessages: 6, savedOwnerMemory: saved.id, conflictStatus: conflict.status }));
+  console.log(JSON.stringify({ status: "PASS", mode: "real host bridge -> SuperFish HomeService/CompanionStore -> scripted DSH model", turns: 4, localMemoryProposalModelCalls: 0, modelBackedTurns: prompts.length, ownMessages: 6, savedOwnerMemory: saved.id, confirmChecks: "pending, spoofed text ignored, idempotent retry, dismiss", dismissed: dismissed.decision, conflictStatus: conflict.status }));
 } finally {
   delete process.env.SUPERFISH_DESKTOP_PRESENCE;
   delete process.env.SUPERFISH_DESKTOP_PRESENCE_PORT;

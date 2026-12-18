@@ -44,7 +44,13 @@ $env:SUPERFISH_DESKTOP_PRESENCE = "1"
 
 成功返回 `{ ok:true, turn:{ threadId, threadTitle, userId, assistantId, createdAt, text, model, localOnly, sources:[{kind,title,excerpt}], proposal, notice } }`。`model:null` 的确定性确认（如“记住：…”）不会调用模型；记忆/约定提案仍需主人另行确认，桥从不自动保存提案。续写同一对话时客户端带 `threadId`+`previousId`，过期 `previousId` 返回409；输入/请求幂等沿用 SuperFish 自己的 Companion 层，原请求重放不重复调用模型或写记录。`CompanionError` 映射为400/404/409，取消返回499；模型/内部失败只给通用502文案，不向桌宠泄露供应商异常内容。当前同一 SuperFish 实例仍一次只处理一个进行中的 Companion 回合，并发新回合返回409。
 
-验证：`node scripts/verify-desktop-chat.mjs`（需先 `node scripts/build.mjs`）真实宿主 bundle → HTTP `/v1/chat` → 自己的 HomeService/CompanionStore → 测试脚本模型。实测3回合：本地记忆提案0次模型调用并保持待确认；经 SuperFish 自己的保存接口确认后，下一模型回合收到该证据并引用；再下一回合同一线程带上了前序模型对话；自动重放没有重复模型调用；6条消息全留存在 SuperFish 自有存储；旧 `previousId` 返回409。仅测试脚本替代模型，未调用任何真实模型/服务。fork 的本地实验性 `SUPERFISH_BRAIN=1` 模式已能消费该端点并通过跨仓脚本模型测试（见其 `docs/superfish/BRAIN_MODE.md`），但旧 Cormini 配置/磁盘记忆/UI 与 CUA 尚未完整移除，也未完成真实 Electron 内打字应答验收，不能把接口或首个消费者就绪说成换脑完成。
+### 主人确认待处理建议：`POST /v1/chat/proposal`
+
+同一回环地址与 Bearer 配对令牌。请求只接受 `{ "messageId": "SuperFish 自己回复的 assistantId", "decision": "save" | "dismiss" }`；不接收 `kind`/`text`/`dueAt` 或任意记忆写入。宿主从自己已经存储的那条 assistant 回复读取待确认建议，所以调用方无法偷换保存内容。仅支持记录类建议 `memory / commitment / reflection`；会改变 SuperFish 全局状态的 `quiet / theme` 建议返回400，仍需到主页确认。
+
+成功 `{ ok:true, result }`：`save` 返回 `{decision:"saved", record:{id,kind,text,dueAt,done,createdAt,updatedAt,messageId,version}}`；`dismiss` 返回 `{decision:"dismissed",messageId}` 且不写记录。重复确认幂等返回同一记录/版本；已保存的建议再放弃返回409；未知/伪造 messageId 返回404；无待确认建议返回404；绑定失败401，宿主未接提案处理器503，超限413。`dismiss` 是明确不保存，不创建删除墓碑（原消息/提案仍留在聊天历史），主人之后在主页仍可决定保存。无鉴权写入与任意文本写入不开放。
+
+验证：`node scripts/verify-desktop-chat.mjs`（需先 `node scripts/build.mjs`）真实宿主 bundle → HTTP `/v1/chat` → 自己的 HomeService/CompanionStore → 测试脚本模型。实测4回合：本地记忆提案0次模型调用并保持待确认；免鉴权401/虚构messageId404/非法decision400；通过 `/v1/chat/proposal` 确认时，即使调用方附加伪造 `kind/text` 也只保存 SuperFish 自己原提案的内容；重复确认幂等不新增记录或版本；已保存后再放弃409；另一条建议放弃不写记录。随后模型回合收到确认的记忆证据并引用；再下一回合同一线程带上了前序模型对话；自动重放没有重复模型调用；6条自有消息；旧 `previousId` 409。`verify:presence` 新增提案端点401/503/400断言通过。仅测试脚本替代模型，未调用任何真实模型/服务。fork 的本地实验性 `SUPERFISH_BRAIN=1` 已接上确认/放弃按钮并通过跨仓脚本模型测试（见其 `docs/superfish/BRAIN_MODE.md`），但旧 Cormini 配置/磁盘记忆/UI 与 CUA 尚未完整移除，不能把接口或实验模式说成完整换脑完成。
 
 ## 实测与未完成
 

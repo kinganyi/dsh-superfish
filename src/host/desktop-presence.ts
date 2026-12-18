@@ -1,18 +1,22 @@
 /**
  * SuperFish desktop presence exporter (MIT).
  *
- * A local-only, read-only projection of already-decided owner attention and due commitments.
- * It never exposes corpus/memory bodies, never accepts approvals, and keeps display receipts
- * separate from SuperFish's authoritative attention state. The wire protocol is intentionally
- * reimplemented here without importing AGPL desktop-shell code.
+ * A loopback-only, bearer-authenticated bridge for the owner's desktop pet:
+ * - read-only projection of already-decided owner attention and due commitments, whose display
+ *   receipts never mutate SuperFish's authoritative attention state;
+ * - the owner's own companion conversation through SuperFish's HomeService;
+ * - an explicit save/dismiss choice for a pending companion suggestion already stored by SuperFish.
+ * It never exposes corpus/project-memory bodies, accepts arbitrary memory text, or grants approvals.
+ * The wire protocol is intentionally reimplemented here without importing AGPL desktop-shell code.
  */
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
-import type { CompanionRecord } from "../domain/companion.ts";
+import { CompanionError, type CompanionRecord } from "../domain/companion.ts";
 import type { AttentionItemView } from "../domain/storage-port.ts";
 import { join } from "node:path";
+import { parseDesktopProposalRequest, type DesktopProposalRequest } from "./desktop-proposal.ts";
 
 export type PresenceKind = "question" | "approval" | "reminder" | "commitment" | "attention";
 export type ReceiptAction = "shown" | "dismissed";
@@ -68,6 +72,8 @@ export interface DesktopPresenceExportOptions {
   readonly log?: (level: "info" | "warn", event: string, fields?: Record<string, unknown>) => void;
   /** SuperFish's own conversation service. Present only when the host attaches it. */
   readonly chat?: (input: DesktopChatRequest, signal: AbortSignal) => Promise<unknown>;
+  /** Owner decision for a pending proposal; accepts only its message id and save/dismiss, never free-form memory text. */
+  readonly decideProposal?: (input: DesktopProposalRequest, signal: AbortSignal) => Promise<unknown>;
 }
 
 export interface DesktopChatRequest {
@@ -386,6 +392,7 @@ export class DesktopPresenceExporter {
     if (req.method === "GET" && url.pathname === "/v1/snapshot") return this.reply(res, 200, this.snapshot());
     if (req.method === "GET" && url.pathname === "/v1/events") return this.events(req, res, url);
     if (req.method === "POST" && url.pathname === "/v1/chat") return await this.receiveChat(req, res);
+    if (req.method === "POST" && url.pathname === "/v1/chat/proposal") return await this.receiveProposal(req, res);
     if (req.method === "GET" && url.pathname === "/v1/receipts") {
       const clientId = url.searchParams.get("clientId") ?? "";
       if (!ITEM_ID.test(clientId)) return this.failure(res, 400, "INVALID_ID", "invalid clientId");
@@ -501,6 +508,49 @@ export class DesktopPresenceExporter {
       if (error instanceof DesktopChatError) {
         if (error.status === 499) { return this.failure(res, 499, error.code, error.message); }
         return this.failure(res, error.status, error.code, error.message);
+      }
+      throw error;
+    } finally {
+      res.off("close", onClose);
+    }
+  }
+
+  /** Confirms or dismisses a pending proposal already stored in SuperFish; no arbitrary record write is exposed. */
+  private async receiveProposal(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const abort = new AbortController();
+    const onClose = () => { if (!res.writableEnded) abort.abort(); };
+    res.on("close", onClose);
+    try {
+      let raw = "";
+      for await (const chunk of req) {
+        raw += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+        if (Buffer.byteLength(raw) > 8 * 1024) return this.failure(res, 413, "BODY_TOO_LARGE", "确认请求过大");
+      }
+      let body: unknown;
+      try { body = JSON.parse(raw); } catch { throw new DesktopChatError(400, "INVALID_JSON", "请求正文必须是 JSON"); }
+      const input = parseDesktopProposalRequest(body);
+      if (!this.opts.decideProposal) throw new DesktopChatError(503, "CHAT_UNAVAILABLE", "SuperFish 提案确认服务尚未连接");
+      let result: unknown;
+      try {
+        result = await this.opts.decideProposal(input, abort.signal);
+      } catch (error) {
+        if (error instanceof DesktopChatError) throw error;
+        if (abort.signal.aborted) throw new DesktopChatError(499, "ABORTED", "确认请求已取消");
+        if (error instanceof CompanionError) {
+          const status = error.code === "NOT_FOUND" ? 404 : error.code === "CONFLICT" ? 409 : 400;
+          throw new DesktopChatError(status, error.code, error.message);
+        }
+        this.log("warn", "desktop-proposal-failed", { error: error instanceof Error ? error.message : String(error) });
+        throw new DesktopChatError(502, "PROPOSAL_UNAVAILABLE", "SuperFish 暂时无法处理这条建议，请稍后再试");
+      }
+      if (abort.signal.aborted || res.writableEnded) return;
+      return this.reply(res, 200, { ok: true, result });
+    } catch (error) {
+      if (res.headersSent) { res.end(); return; }
+      if (error instanceof DesktopChatError) return this.failure(res, error.status, error.code, error.message);
+      if (error instanceof CompanionError) {
+        const status = error.code === "NOT_FOUND" ? 404 : error.code === "CONFLICT" ? 409 : 400;
+        return this.failure(res, status, error.code, error.message);
       }
       throw error;
     } finally {
