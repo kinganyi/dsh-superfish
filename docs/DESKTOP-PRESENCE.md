@@ -36,6 +36,16 @@ $env:SUPERFISH_DESKTOP_PRESENCE = "1"
 | `POST /v1/receipts` | 幂等记录 `{receiptId,clientId,itemId,itemRevision,action:"shown"|"dismissed"}`；相同请求返回 `duplicate:true`，同 ID 改内容拒绝；过期修订/不存在项目拒绝 |
 | `GET /v1/receipts?clientId=<id>` | 读取该桌宠自己的展示回执账本 |
 
+## 对话桥（同一配对的第二能力，待桌宠端接入）
+
+`POST /v1/chat` 使用同一个回环地址与 Bearer 配对令牌，把一条桌宠对话交给 SuperFish 自己的 `HomeService.ask`（CompanionStore + 其 DSH 模型路由）。它不调用 `cortico-provider-coo`，不创建/读取 Coopanion 的 `PARTNER.md` 或 Git 记忆。宿主没有挂载 `home` 时返回503，绝不回退到别的模型。
+
+请求 JSON：`{ "requestId": "稳定幂等键", "text": "1–4000字符", "threadId"?: "已有SuperFish对话", "previousId"?: "该对话最后一条assistant消息", "includeLocalHistory"?: false }`；正文上限64KiB。只有拥有配对令牌的本机客户端可调用，没有工具执行、审批或设置接口。
+
+成功返回 `{ ok:true, turn:{ threadId, threadTitle, userId, assistantId, createdAt, text, model, localOnly, sources:[{kind,title,excerpt}], proposal, notice } }`。`model:null` 的确定性确认（如“记住：…”）不会调用模型；记忆/约定提案仍需主人另行确认，桥从不自动保存提案。续写同一对话时客户端带 `threadId`+`previousId`，过期 `previousId` 返回409；输入/请求幂等沿用 SuperFish 自己的 Companion 层，原请求重放不重复调用模型或写记录。`CompanionError` 映射为400/404/409，取消返回499；模型/内部失败只给通用502文案，不向桌宠泄露供应商异常内容。当前同一 SuperFish 实例仍一次只处理一个进行中的 Companion 回合，并发新回合返回409。
+
+验证：`node scripts/verify-desktop-chat.mjs`（需先 `node scripts/build.mjs`）真实宿主 bundle → HTTP `/v1/chat` → 自己的 HomeService/CompanionStore → 测试脚本模型。实测3回合：本地记忆提案0次模型调用并保持待确认；经 SuperFish 自己的保存接口确认后，下一模型回合收到该证据并引用；再下一回合同一线程带上了前序模型对话；自动重放没有重复模型调用；6条消息全留存在 SuperFish 自有存储；旧 `previousId` 返回409。仅测试脚本替代模型，未调用任何真实模型/服务。桌宠 fork 尚未消费本端点，旧 Cormini 大脑仍待旁路，不能把接口就绪说成换脑完成。
+
 ## 实测与未完成
 
 - `node scripts/verify-desktop-presence.mjs`：投影过滤/截断/修订稳定性、真实 HTTP 鉴权、回执幂等与不改源、原始 SSE 更新/移除、重启保留令牌与账本。当前 PASS。

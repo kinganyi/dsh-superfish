@@ -13,6 +13,7 @@
  */
 import { dirname, join, resolve } from "node:path";
 import { HomeService } from "../app/home-service.ts";
+import { CompanionError } from "../domain/companion.ts";
 import { CompanionStore } from "../storage/companion-store.ts";
 import { AiTaskWorker } from "../app/ai-task-worker.ts";
 import { AnalysisRunner } from "../app/analysis-runner.ts";
@@ -78,7 +79,7 @@ import {
   type SharedMemoryInjectionMode,
 } from "./shared-memory-context.ts";
 import { installSuperfishSkillsProvider } from "./skills-provider.ts";
-import { DesktopPresenceExporter } from "./desktop-presence.ts";
+import { DesktopChatError, DesktopPresenceExporter } from "./desktop-presence.ts";
 import {
   mountOptionalService,
   readArchivedSessionSet,
@@ -1423,6 +1424,31 @@ function bootRuntime(
         stateDirectory: join(dataDir, "desktop-presence"),
         port,
         log: presenceLog,
+        chat: home ? async (input, signal) => {
+          try {
+            const turn = await home.ask(input, signal);
+            return {
+              threadId: turn.thread.id,
+              threadTitle: turn.thread.title,
+              userId: turn.user.id,
+              assistantId: turn.assistant.id,
+              createdAt: turn.assistant.createdAt,
+              text: turn.assistant.text,
+              model: turn.assistant.model ?? null,
+              localOnly: turn.assistant.localOnly === true,
+              sources: (turn.assistant.sources ?? []).map((source) => ({ kind: source.kind, title: source.title, excerpt: source.excerpt })),
+              proposal: turn.assistant.proposal ?? null,
+              notice: turn.assistant.notice ?? null,
+            };
+          } catch (err) {
+            if (err instanceof CompanionError) {
+              const status = err.code === "NOT_FOUND" ? 404 : err.code === "CONFLICT" ? 409 : err.code === "INVALID" ? 400 : 400;
+              throw new DesktopChatError(status, err.code, err.message);
+            }
+            if (signal.aborted || (err instanceof Error && err.name === "AbortError")) throw new DesktopChatError(499, "ABORTED", "对话请求已取消");
+            throw new DesktopChatError(502, "CHAT_UNAVAILABLE", "SuperFish 暂时无法回答，请稍后再试");
+          }
+        } : undefined,
         feed: () => {
           const attention = engine.listAttentionItems();
           return { attention: attention.ok ? attention.data : [], commitments: home?.store.dueCommitments(30) ?? [] };

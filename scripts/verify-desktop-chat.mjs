@@ -1,0 +1,128 @@
+#!/usr/bin/env node
+/** Real host smoke: authenticated desktop chat bridge runs SuperFish's own CompanionStore + inquiry path. */
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { applyForTest } from "../lib/index.js";
+
+const dir = mkdtempSync(join(tmpdir(), "sf-desktop-chat-"));
+const prompts = [];
+const llm = {
+  isModelInCatalog: (provider, model) => provider === "test" && model === "one",
+  async *stream({ provider, model, messages, signal }) {
+    const p = JSON.parse(messages[0].content[0].text);
+    prompts.push({ provider, model, ...p });
+    if (signal?.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
+    const reply = p.question.includes("第三次")
+      ? { text: "接着聊：我们刚才在说潮汐航标。" }
+      : p.question.includes("第二次")
+        ? { text: "你之前确认过：潮汐航标在东岸 [1]。" }
+        : { text: "东岸的潮汐航标，等你确认后我会记住。", proposal: { kind: "memory", text: "潮汐航标在海岸东侧" } };
+    yield { type: "text-delta", delta: JSON.stringify(reply) };
+    yield { type: "finish", reason: { kind: "stop" } };
+  },
+};
+
+process.env.SUPERFISH_DESKTOP_PRESENCE = "1";
+process.env.SUPERFISH_DESKTOP_PRESENCE_PORT = "0";
+let h;
+let server;
+try {
+  h = applyForTest({ llm, agentDefaultModel: { currentSelection: () => ({ provider: "test", model: "one" }) } }, {
+    dataDir: dir, aiWorkerEnabled: false, allowUnauthenticatedLocalOwner: false,
+  });
+  server = createServer((req, res) => { void h.panelHandler(req, res, { principal: { kind: "owner" } }); });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const webBase = `http://127.0.0.1:${server.address().port}`;
+  const api = async (path, body) => {
+    const res = await fetch(`${webBase}/superfish/api${path}`, {
+      method: body === undefined ? "GET" : "POST", headers: { "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const json = await res.json();
+    assert.equal(res.status, 200, `${path} ${JSON.stringify(json.error ?? "")}`);
+    return json.data;
+  };
+  await api("/companion/preferences", { modelRef: "test/one", allowContext: true, quiet: true });
+  assert.ok(h.desktopPresence, "opting in starts desktop bridge endpoint");
+  const deadline = Date.now() + 5000;
+  while (!h.desktopPresence.address) {
+    if (Date.now() > deadline) throw new Error("desktop bridge not listening");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const pairing = JSON.parse(readFileSync(h.desktopPresence.pairingFile, "utf8"));
+  const auth = { Authorization: `Bearer ${pairing.token}`, "Content-Type": "application/json" };
+  const chat = (body, headers = auth) => fetch(`${pairing.baseUrl}/v1/chat`, { method: "POST", headers, body: JSON.stringify(body) });
+
+  assert.equal((await chat({ requestId: "chat-unauthorized", text: "你好" }, { "Content-Type": "application/json" })).status, 401);
+  assert.equal((await chat({ requestId: "chat-invalid", text: "   " })).status, 400);
+  assert.equal((await chat({ requestId: "chat-too-long", text: "鲸".repeat(4001) })).status, 400);
+
+  const firstInput = { requestId: "chat-turn-0001", text: "记住：潮汐航标在海岸东侧" };
+  const firstRes = await chat(firstInput);
+  assert.equal(firstRes.status, 200);
+  const first = (await firstRes.json()).turn;
+  // A memory proposal is confirmed through SuperFish's own deterministic owner prompt, not silently written.
+  assert.equal(first.text, "这是要保留的共同记忆吗？确认后，其他对话也能找回这条记录。");
+  assert.equal(first.model, null);
+  assert.equal(first.localOnly, false);
+  assert.equal(first.proposal.kind, "memory");
+  assert.ok(first.threadId && first.assistantId);
+  assert.equal(prompts.length, 0, "a pending local memory proposal does not invoke any model");
+
+  // Exact replay is answered by SuperFish's own idempotent turn store, not another model call.
+  const replayRes = await chat(firstInput);
+  assert.equal(replayRes.status, 200);
+  assert.equal((await replayRes.json()).turn.assistantId, first.assistantId);
+  assert.equal(prompts.length, 0);
+
+  // The model proposal is not auto-persisted by the bridge; the owner must confirm using SuperFish's own API.
+  assert.deepEqual(await api("/companion/records"), []);
+  const saved = await api("/companion/save", { ...first.proposal, messageId: first.assistantId });
+  assert.equal(saved.kind, "memory");
+  assert.equal((await api("/companion/records")).length, 1);
+  const ownMessages = await api(`/companion/messages?thread=${encodeURIComponent(first.threadId)}`);
+  assert.equal(ownMessages.length, 2);
+  assert.equal(ownMessages[1].id, first.assistantId);
+
+  const secondRes = await chat({ requestId: "chat-turn-0002", text: "第二次：之前记的那件事是什么？", threadId: first.threadId, previousId: first.assistantId });
+  assert.equal(secondRes.status, 200);
+  const second = (await secondRes.json()).turn;
+  assert.equal(second.text, "你之前确认过：潮汐航标在东岸 [1]。");
+  assert.equal(second.model, "test/one");
+  assert.equal(second.threadId, first.threadId);
+  assert.equal(prompts.length, 1);
+  assert.equal(Array.isArray(prompts[0].history), true);
+  assert.equal(prompts[0].evidence.some((e) => String(e.title).includes("潮汐航标") || String(e.excerpt).includes("潮汐航标")), true);
+  assert.equal(second.sources.some((s) => s.excerpt.includes("潮汐航标")), true);
+  assert.equal((await api(`/companion/messages?thread=${encodeURIComponent(first.threadId)}`)).length, 4);
+
+  // A following model-backed turn on the same SuperFish thread receives the previous conversation window.
+  const thirdRes = await chat({ requestId: "chat-turn-0003", text: "第三次：接着聊", threadId: first.threadId, previousId: second.assistantId });
+  assert.equal(thirdRes.status, 200);
+  const third = (await thirdRes.json()).turn;
+  assert.equal(third.text, "接着聊：我们刚才在说潮汐航标。");
+  assert.equal(third.threadId, first.threadId);
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[1].history.length >= 2, true, "previous model-backed turns are passed to the chosen DSH model on the same thread");
+  assert.equal((await api(`/companion/messages?thread=${encodeURIComponent(first.threadId)}`)).length, 6);
+
+  // Error separation: a stale previousId is a conflict; missing thread is not found.
+  const conflict = await chat({ requestId: "chat-turn-0004", text: "过期续写", threadId: first.threadId, previousId: first.userId });
+  assert.equal(conflict.status, 409);
+  assert.equal((await conflict.json()).error.code, "CONFLICT");
+
+  await h.disposeAsync();
+  h = null;
+  console.log(JSON.stringify({ status: "PASS", mode: "real host bridge -> SuperFish HomeService/CompanionStore -> scripted DSH model", turns: 3, localMemoryProposalModelCalls: 0, modelBackedTurns: prompts.length, ownMessages: 6, savedOwnerMemory: saved.id, conflictStatus: conflict.status }));
+} finally {
+  delete process.env.SUPERFISH_DESKTOP_PRESENCE;
+  delete process.env.SUPERFISH_DESKTOP_PRESENCE_PORT;
+  try { await h?.disposeAsync(); } catch { /* ignore */ }
+  try { server?.close(); } catch { /* ignore */ }
+  rmSync(dir, { recursive: true, force: true });
+}

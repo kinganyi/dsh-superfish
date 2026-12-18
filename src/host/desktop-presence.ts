@@ -66,6 +66,49 @@ export interface DesktopPresenceExportOptions {
   readonly pollIntervalMs?: number;
   readonly now?: () => number;
   readonly log?: (level: "info" | "warn", event: string, fields?: Record<string, unknown>) => void;
+  /** SuperFish's own conversation service. Present only when the host attaches it. */
+  readonly chat?: (input: DesktopChatRequest, signal: AbortSignal) => Promise<unknown>;
+}
+
+export interface DesktopChatRequest {
+  readonly requestId: string;
+  readonly text: string;
+  readonly threadId?: string;
+  readonly previousId?: string;
+  readonly includeLocalHistory?: boolean;
+}
+
+export class DesktopChatError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "DesktopChatError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/** Only opaque ids and bounded plain conversation text cross the local bridge. */
+export function parseDesktopChatRequest(value: unknown): DesktopChatRequest {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new DesktopChatError(400, "INVALID_CHAT", "对话请求格式无效");
+  const body = value as Record<string, unknown>;
+  if (typeof body.requestId !== "string" || !ITEM_ID.test(body.requestId)) throw new DesktopChatError(400, "INVALID_CHAT", "requestId 无效");
+  if (typeof body.text !== "string") throw new DesktopChatError(400, "INVALID_CHAT", "text 必须是字符串");
+  const text = body.text.replace(/\u0000/g, "").trim();
+  const length = Array.from(text).length;
+  if (length === 0 || length > 4000) throw new DesktopChatError(400, "INVALID_CHAT", "text 长度需在 1–4000 字符之间");
+  for (const key of ["threadId", "previousId"] as const) {
+    const id = body[key];
+    if (id !== undefined && (typeof id !== "string" || !ITEM_ID.test(id))) throw new DesktopChatError(400, "INVALID_CHAT", `${key} 无效`);
+  }
+  if (body.includeLocalHistory !== undefined && typeof body.includeLocalHistory !== "boolean") throw new DesktopChatError(400, "INVALID_CHAT", "includeLocalHistory 必须是布尔值");
+  return {
+    requestId: body.requestId, text,
+    ...(typeof body.threadId === "string" ? { threadId: body.threadId } : {}),
+    ...(typeof body.previousId === "string" ? { previousId: body.previousId } : {}),
+    ...(typeof body.includeLocalHistory === "boolean" ? { includeLocalHistory: body.includeLocalHistory } : {}),
+  };
 }
 
 const ITEM_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
@@ -342,6 +385,7 @@ export class DesktopPresenceExporter {
     const url = new URL(req.url ?? "/", "http://loopback.invalid");
     if (req.method === "GET" && url.pathname === "/v1/snapshot") return this.reply(res, 200, this.snapshot());
     if (req.method === "GET" && url.pathname === "/v1/events") return this.events(req, res, url);
+    if (req.method === "POST" && url.pathname === "/v1/chat") return await this.receiveChat(req, res);
     if (req.method === "GET" && url.pathname === "/v1/receipts") {
       const clientId = url.searchParams.get("clientId") ?? "";
       if (!ITEM_ID.test(clientId)) return this.failure(res, 400, "INVALID_ID", "invalid clientId");
@@ -421,5 +465,46 @@ export class DesktopPresenceExporter {
     this.receipts.set(receiptId, receipt);
     this.saveReceipts();
     return this.reply(res, 200, { ok: true, duplicate: false, receipt });
+  }
+
+  /**
+   * Runs one turn in SuperFish's owner-only conversation service. The host owns model selection,
+   * memory and persistence; this transport never falls back to a Coopanion/Cortico model endpoint.
+   */
+  private async receiveChat(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const abort = new AbortController();
+    const onClose = () => { if (!res.writableEnded) abort.abort(); };
+    res.on("close", onClose);
+    try {
+      let raw = "";
+      for await (const chunk of req) {
+        raw += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+        if (Buffer.byteLength(raw) > 64 * 1024) return this.failure(res, 413, "BODY_TOO_LARGE", "对话请求过大");
+      }
+      let body: unknown;
+      try { body = JSON.parse(raw); } catch { throw new DesktopChatError(400, "INVALID_JSON", "请求正文必须是 JSON"); }
+      const input = parseDesktopChatRequest(body);
+      if (!this.opts.chat) throw new DesktopChatError(503, "CHAT_UNAVAILABLE", "SuperFish 对话服务尚未连接");
+      let turn: unknown;
+      try {
+        turn = await this.opts.chat(input, abort.signal);
+      } catch (error) {
+        if (error instanceof DesktopChatError) throw error;
+        if (abort.signal.aborted) throw new DesktopChatError(499, "ABORTED", "对话请求已取消");
+        this.log("warn", "desktop-presence-chat-failed", { error: error instanceof Error ? error.message : String(error) });
+        throw new DesktopChatError(502, "CHAT_UNAVAILABLE", "SuperFish 暂时无法回答，请稍后再试");
+      }
+      if (abort.signal.aborted || res.writableEnded) return;
+      return this.reply(res, 200, { ok: true, turn });
+    } catch (error) {
+      if (res.headersSent) { res.end(); return; }
+      if (error instanceof DesktopChatError) {
+        if (error.status === 499) { return this.failure(res, 499, error.code, error.message); }
+        return this.failure(res, error.status, error.code, error.message);
+      }
+      throw error;
+    } finally {
+      res.off("close", onClose);
+    }
   }
 }
