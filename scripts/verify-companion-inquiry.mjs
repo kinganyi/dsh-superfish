@@ -215,12 +215,17 @@ try {
   const optedIn = await ask("带上之前的本地问答", localOptAnswer, {includeLocalHistory:true});
   assert.equal(optedIn.assistant.model, "test/one");
   assert.ok(last().history.some(m => m.role === "user" && m.text === "本地勾选起点"));
+  // The local lookup returns the most recent cited records (not a fixed fixture record); compare
+  // against the actual local answer this run produced instead of a brittle record-title literal.
+  const localOptText = String(localOptAnswer.assistant.text ?? "");
+  const localOptExcerpt = String(localOptAnswer.assistant.sources[0]?.excerpt ?? "");
+  assert.ok(localOptExcerpt.length > 0 && localOptText.includes(localOptExcerpt),
+    "local lookup answer carries its cited record excerpt");
+  assert.match(localOptText, /长期记忆/, "local lookup answer labels the record with the canonical 长期记忆");
   assert.ok(
-    last().history.some(m => m.role === "assistant" && m.text.includes("长期记忆") && m.text.includes("潮汐航标")),
+    last().history.some(m => m.role === "assistant" && m.text === localOptText),
     "explicitly opted-in local answers must be included even when allowContext=false",
   );
-  assert.match(JSON.stringify(last().history), /长期记忆/, "opted-in local answer labels the record with the canonical 长期记忆");
-  assert.match(JSON.stringify(last().history), /潮汐航标/, "opted-in local answer keeps its cited record excerpt");
   // Default continuation window = exactly the latest seven usable Q&A rounds, not seven
   // raw rounds sliced before filtering.
   await config("model:test/one", false);
