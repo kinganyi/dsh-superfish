@@ -13,6 +13,7 @@ const steps = [
   { name: "host-upgrade-check (DSH 0.3.0)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "host-upgrade-check.mjs")] },
   { name: "host-upgrade-check --self-test", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "host-upgrade-check.mjs"), "--self-test"] },
   { name: "build + build-artifact-check", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "build.mjs")] },
+  { name: "copy-lint (static copy gate)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "copy-lint.mjs")] },
 ];
 
 const suites = [
@@ -57,7 +58,7 @@ if (electronExe) {
   runtimes.push({ label: "DSH Electron Node", cmd: electronExe, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
 } else {
   if (process.env.DSH_ALLOW_SINGLE_RUNTIME !== "1") {
-    const expectedGates = 5 + suites.length * 2;
+    const expectedGates = 6 + suites.length * 2;
     console.error(
       `DSH Electron unavailable. Dual-runtime verification is required (expected ${expectedGates}/${expectedGates} gates). `
       + "Set DSH_ELECTRON to the DSH Electron executable, or explicitly set DSH_ALLOW_SINGLE_RUNTIME=1 "
