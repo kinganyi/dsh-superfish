@@ -123,7 +123,7 @@ export function SfInlineEdit(props: {
         className="sf-inline-edit-btn"
         style={props.style}
         disabled={props.disabled}
-        title={props.title ?? "点击行内编辑（Enter 保存 / Esc 取消）"}
+        title={props.title ?? "点击编辑"}
         onClick={() => !props.disabled && setEditing(true)}
       >
         <span>{props.value}</span>
@@ -229,7 +229,7 @@ export function SfGlassModal(props: {
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
             {props.headerActions}
             <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={props.onClose}>
-              关闭 <span className="sf-mono" style={{ fontSize: 13, opacity: 0.7 }}>ESC</span>
+              关闭 <span className="sf-mono" style={{ fontSize: 13, opacity: 0.7 }}>Esc</span>
             </button>
           </div>
         </header>
@@ -315,12 +315,12 @@ function errorBannerHeading(code: string): string {
     upper === "HTTP_401" ||
     upper === "HTTP_403"
   ) {
-    return "权限或审批未通过";
+    return "无权限或需审批";
   }
   if (upper === "NOT_FOUND" || upper === "HTTP_404" || upper.endsWith("_NOT_FOUND")) {
-    return "未找到目标对象";
+    return "内容不存在";
   }
-  return "操作未通过";
+  return "操作失败";
 }
 
 export function ErrorBanner(props: {

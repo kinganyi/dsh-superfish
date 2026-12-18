@@ -155,7 +155,7 @@ export function ProvenanceDrawer(props: {
       className="sf-modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="两跳血缘溯源弹窗"
+      aria-label="来源与关联"
       onClick={(e) => {
         if (e.target === e.currentTarget) props.onClose();
       }}
@@ -168,7 +168,7 @@ export function ProvenanceDrawer(props: {
               setTrail(list=>list.slice(0,-1));
               props.onNavigate(last.kind,last.id);
             }}>返回上一级</button>}
-            <strong style={{ fontSize: 18 }}>两跳溯源</strong>
+            <strong style={{ fontSize: 18 }}>来源与关联</strong>
             <Badge tone="accent">{PROVENANCE_KIND_ZH[normalized.kind] ?? normalized.kind}</Badge>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -177,20 +177,20 @@ export function ProvenanceDrawer(props: {
               className="sf-btn sf-btn-sm"
               onClick={() => setShowTechId((v) => !v)}
             >
-              {showTechId ? "隐藏编号" : "技术编号"}
+              {showTechId ? "隐藏 ID" : "显示 ID"}
             </button>
             <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={props.onClose}>
-              关闭 ESC
+              关闭 Esc
             </button>
           </div>
         </div>
 
         <div className="sf-modal-body sf-pane-scroll">
           {loading ? (
-            <div style={{ color: "var(--sf-ink-3)", fontSize: 13 }}>正在解析两跳上下游关联…</div>
+            <div style={{ color: "var(--sf-ink-3)", fontSize: 13 }}>正在加载关联信息…</div>
           ) : err ? (
             <div role="alert" style={{ color: "var(--sf-danger)", fontSize: 13 }}>
-              溯源解析失败：{err}
+              加载失败：{err}
             </div>
           ) : graph ? (
             <>
@@ -207,7 +207,6 @@ export function ProvenanceDrawer(props: {
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                  <Badge tone="accent">当前节点</Badge>
                   <Badge tone="neutral">{PROVENANCE_KIND_ZH[graph.root.kind] ?? graph.root.kind}</Badge>
                   {isCorpusRoot && corpusMeta?.role && (
                     <Badge tone="neutral">{CORPUS_ROLE_ZH[corpusMeta.role] ?? corpusMeta.role}</Badge>
@@ -245,7 +244,7 @@ export function ProvenanceDrawer(props: {
                       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                         {corpusMeta.host && (
                           <span>
-                            <strong>所属宿主：</strong>
+                            <strong>来源：</strong>
                             {labelCorpusAdapter(corpusMeta.host)}
                           </span>
                         )}
@@ -262,9 +261,9 @@ export function ProvenanceDrawer(props: {
                           {corpusMeta.title}
                         </div>
                       )}
-                      {(corpusMeta.pointer || corpusMeta.loc) && (
+                      {showTechId && (corpusMeta.pointer || corpusMeta.loc) && (
                         <div className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)", wordBreak: "break-all" }}>
-                          门牌位置：{corpusMeta.pointer || `${corpusMeta.loc}${corpusMeta.part ? `.${corpusMeta.part}` : ""}`}
+                          位置：{corpusMeta.pointer || `${corpusMeta.loc}${corpusMeta.part ? `.${corpusMeta.part}` : ""}`}
                         </div>
                       )}
                     </div>
@@ -273,7 +272,7 @@ export function ProvenanceDrawer(props: {
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
                         <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>
-                          原始语料正文（{fullText.length} 字 · 非权威原始证据）
+                          对话原文（{fullText.length} 字）
                         </span>
                         {isLongFullText && (
                           <button
@@ -282,7 +281,7 @@ export function ProvenanceDrawer(props: {
                             style={{ fontSize: 13, padding: "2px 8px" }}
                             onClick={() => setFullTextExpanded((v) => !v)}
                           >
-                            {fullTextExpanded ? "收起正文" : `展开全文 (${fullText.length} 字)`}
+                            {fullTextExpanded ? "收起全文" : "展开全文"}
                           </button>
                         )}
                       </div>
@@ -308,8 +307,8 @@ export function ProvenanceDrawer(props: {
                           onClick={() => setShowNeighbors((v) => !v)}
                         >
                           {showNeighbors
-                            ? "收起前后上下文邻段"
-                            : `查看前后上下文邻段（前 ${contextBefore.length} 段 / 后 ${contextAfter.length} 段）`}
+                            ? "收起上下文"
+                            : `查看上下文（前 ${contextBefore.length} / 后 ${contextAfter.length}）`}
                         </button>
 
                         {showNeighbors && (
@@ -332,7 +331,7 @@ export function ProvenanceDrawer(props: {
                                 padding: "2px 0",
                               }}
                             >
-                              ── 当前溯源片段 #{graph.root.id} ──
+                              ── 当前位置 ──
                             </div>
 
                             {contextAfter.map((seg) => (
@@ -358,10 +357,10 @@ export function ProvenanceDrawer(props: {
               {/* Hop 1 */}
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 <strong style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
-                  01　直接关联 ({graph.hop1.length})
+                  直接关联 ({graph.hop1.length})
                 </strong>
                 {graph.hop1.length === 0 ? (
-                  <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>暂无直接上下游关联。</div>
+                  <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>暂无直接关联</div>
                 ) : (
                   graph.hop1.map((edge, idx) => (
                     <button
@@ -396,7 +395,7 @@ export function ProvenanceDrawer(props: {
               {graph.hop2.length > 0 && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                   <strong style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
-                    02　扩展上下文 ({graph.hop2.length})
+                    间接关联 ({graph.hop2.length})
                   </strong>
                   {graph.hop2.map((edge, idx) => (
                     <button

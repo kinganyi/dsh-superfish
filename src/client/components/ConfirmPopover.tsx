@@ -107,7 +107,7 @@ export function ConfirmPopover(props: {
           </button>
           <button type="button" className="sf-btn sf-btn-danger sf-btn-sm" style={props.buttonStyle}
             disabled={props.busy || props.disabled} onClick={() => void props.onConfirm()}>
-            {props.busy ? (props.busyLabel ?? "处理中…") : (props.confirmLabel ?? "确认执行")}
+            {props.busy ? (props.busyLabel ?? "处理中…") : (props.confirmLabel ?? "确认")}
           </button>
           {props.timeoutMs !== undefined && (
             <span className="sf-confirm-bar" aria-hidden="true" style={{ animationDuration: props.timeoutMs + "ms" }} />

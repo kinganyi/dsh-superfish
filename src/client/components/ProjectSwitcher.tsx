@@ -251,7 +251,7 @@ export function ProjectSwitcher(props: {
               }
               aria-label="搜索项目"
               autoComplete="off"
-              placeholder="搜索项目名称或提示…"
+              placeholder="搜索项目…"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={() => {
