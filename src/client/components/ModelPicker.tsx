@@ -5,9 +5,9 @@
  *  - Zero browser native dropdown controls and zero dynamic CSS color-mixing functions.
  *  - Fixed-position popover with automatic viewport clamping / flip-above so it is never clipped.
  *  - Top quick search box (IME-safe) filtering by model name, provider name, or model ID.
- *  - Top pinned presets: "跟随 DSH 当前默认模型" (`model:dsh-default`) & "内置程序规则（不调模型）" (`impl:builtin`).
+ *  - Top pinned presets: "跟随 DSH 默认模型" (`model:dsh-default`) & "本地规则（不使用模型）" (`impl:builtin`).
  *  - Provider-grouped model catalog with selected checkmark & secondary ID hint.
- *  - Collapsible bottom "手动输入自定义模型标识" escape hatch for uncommon overrides.
+ *  - Collapsible bottom "手动填写模型" escape hatch for uncommon overrides.
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import type { LlmModelsCatalogDto } from "../api.ts";
@@ -34,32 +34,29 @@ export function resolveModelDisplayInfo(
     const def = catalog?.defaultSelection;
     if (def) {
       const prov = catalog?.providers.find((p) => p.id === def.provider);
-      const mod = prov?.models.find((m) => m.id === def.model);
       return {
-        label: `跟随 DSH 默认模型（${mod?.name ?? def.model}）`,
+        label: "跟随 DSH 默认模型",
         providerBadge: prov?.name ?? def.provider,
         subLabel: `${def.provider}/${def.model}`,
       };
     }
     return {
-      label: "跟随 DSH 当前默认模型",
+      label: "跟随 DSH 默认模型",
       providerBadge: "默认",
     };
   }
 
   if (lower === "impl:builtin" || lower === "builtin") {
     return {
-      label: "内置程序规则（不调模型）",
-      providerBadge: "内置",
-      subLabel: "impl:builtin",
+      label: "本地规则（不使用模型）",
+      providerBadge: "本地",
     };
   }
 
   if (lower.startsWith("impl:")) {
     return {
-      label: `内置实现 · ${ref.slice(5)}`,
-      providerBadge: "内置",
-      subLabel: ref,
+      label: `本地规则 · ${ref.slice(5)}`,
+      providerBadge: "本地",
     };
   }
 
@@ -195,12 +192,12 @@ export function ModelPicker(props: {
         const mod = prov?.models.find((m) => m.id === sel.model);
         return `${prov?.name ?? sel.provider} · ${mod?.name ?? sel.model}`;
       })()
-    : "自动跟随当前 DSH 主模型";
+    : "跟随 DSH 默认模型";
 
   const showQuickPresets =
     !query.trim()
     || "跟随默认模型default".includes(query.trim().toLowerCase())
-    || "内置程序规则builtin".includes(query.trim().toLowerCase());
+    || "本地规则builtin".includes(query.trim().toLowerCase());
 
   return (
     <div
@@ -214,7 +211,7 @@ export function ModelPicker(props: {
         className="sf-select-trigger"
         aria-haspopup="listbox"
         aria-expanded={open}
-        aria-label={props.ariaLabel ?? "选择后台模型"}
+        aria-label={props.ariaLabel ?? "选择模型"}
         disabled={props.disabled}
         onClick={toggleOpen}
         style={{ width: "100%", justifyContent: "space-between" }}
@@ -287,7 +284,7 @@ export function ModelPicker(props: {
                 triggerRef.current?.focus();
               }
             }}
-            placeholder="搜索模型名称、供应商或模型 ID…"
+            placeholder="搜索模型或供应商…"
           />
 
           {/* Scrollable Groups */}
@@ -317,7 +314,7 @@ export function ModelPicker(props: {
                 >
                   <div style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0 }}>
                     <span style={{ fontWeight: defaultSelected ? 600 : 500, fontSize: 13 }}>
-                      跟随 DSH 当前默认模型
+                      跟随 DSH 默认模型
                     </span>
                     <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>{defSelectionText}</span>
                   </div>
@@ -333,10 +330,7 @@ export function ModelPicker(props: {
                 >
                   <div style={{ display: "flex", flexDirection: "column", gap: 1, minWidth: 0 }}>
                     <span style={{ fontWeight: builtinSelected ? 600 : 500, fontSize: 13 }}>
-                      内置程序规则（不调模型）
-                    </span>
-                    <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-                      零模型消耗，仅走确定性本地规则
+                      本地规则（不使用模型）
                     </span>
                   </div>
                   {builtinSelected && <CheckMarkIcon />}
@@ -346,13 +340,13 @@ export function ModelPicker(props: {
 
             {props.loading ? (
               <div style={{ padding: "12px 8px", fontSize: 13, color: "var(--sf-ink-3)", textAlign: "center" }}>
-                正在读取 DSH 已配置模型目录…
+                正在加载模型列表…
               </div>
             ) : filteredProviders.length === 0 ? (
               <div style={{ padding: "12px 8px", fontSize: 13, color: "var(--sf-ink-3)", textAlign: "center" }}>
                 {query.trim()
                   ? `未找到匹配「${query.trim()}」的模型`
-                  : "当前宿主未枚举到已登录模型，可选择「跟随 DSH 默认模型」或下方手动输入。"}
+                  : "未检测到可用模型，可使用默认模型或在下方手动填写。"}
               </div>
             ) : (
               filteredProviders.map((prov) => (
@@ -433,7 +427,7 @@ export function ModelPicker(props: {
                 padding: "2px 4px",
               }}
             >
-              {showCustom ? "▾ 收起自定义模型标识" : "▸ 手动输入自定义模型标识"}
+              {showCustom ? "▾ 收起自定义模型" : "▸ 手动填写模型"}
             </button>
             {showCustom && (
               <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
@@ -446,7 +440,7 @@ export function ModelPicker(props: {
                     () => pickValue(customDraft.trim()),
                     { guard: () => Boolean(customDraft.trim()) },
                   )}
-                  placeholder="如 model:provider/model-id"
+                  placeholder="例如 provider/model-id"
                 />
                 <button
                   type="button"

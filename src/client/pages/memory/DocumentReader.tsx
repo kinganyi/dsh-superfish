@@ -478,7 +478,7 @@ export function DocumentReader(props: DocumentReaderProps) {
     updateStatus("idle");
     setStatusMessage("");
     callbacksRef.current.onDocUpdated?.(res.data);
-    callbacksRef.current.onNotice?.("已重新加载磁盘上的最新内容，当前未保存的修改已丢弃。");
+    callbacksRef.current.onNotice?.("已重新加载最新内容");
   };
 
   const copyDraft = async (): Promise<void> => {
@@ -508,11 +508,7 @@ export function DocumentReader(props: DocumentReaderProps) {
       }
     }
     setCopied(ok);
-    callbacksRef.current.onNotice?.(
-      ok
-        ? "当前文本已复制到剪贴板；可在外部编辑器手动处理后重新加载。"
-        : "复制失败，请手动选中编辑区文本复制。",
-    );
+    callbacksRef.current.onNotice?.(ok ? "已复制到剪贴板" : "复制失败，请手动选中文本复制");
   };
 
   const confirmTrash = async (): Promise<void> => {
@@ -550,13 +546,13 @@ export function DocumentReader(props: DocumentReaderProps) {
   const isEditing = mode === "edit-source";
   const canEdit = !customEditor && isEditableDoc(liveDoc);
   const editBlockedHint = liveDoc.presence !== "present"
-    ? "磁盘文件缺失，无法编辑"
+    ? "本地文件缺失，无法编辑"
     : liveDoc.diskChanged === true
-      ? "磁盘文件与索引不一致，请先重新加载"
+      ? "本地文件已变更，请重新加载"
       : !isEditableDoc(liveDoc)
-        ? "文件不是可编辑的 UTF-8 Markdown"
+        ? "此文件不支持在线编辑"
         : status === "conflict"
-          ? "文件已被外部修改，请先重新加载或保留当前文本"
+          ? "文件已被外部修改，请先处理冲突"
           : undefined;
   const editDisabled = !canEdit || status === "saving" || status === "conflict";
   const saveLabel = status === "saving"
@@ -587,7 +583,7 @@ export function DocumentReader(props: DocumentReaderProps) {
           </div>}
           {!editor && (
             <button type="button" className="sf-btn sf-btn-sm" aria-label="编辑原文" aria-pressed={mode === "edit-source"}
-              disabled={editDisabled} title={editBlockedHint ?? "编辑原文（整份 Markdown，含 frontmatter）"}
+              disabled={editDisabled} title={editBlockedHint ?? "编辑 Markdown 原文"}
               onClick={() => { if (mode === "edit-source") void leaveEdit("source"); else void beginEdit("edit-source"); }}>
               编辑原文
             </button>
@@ -602,7 +598,7 @@ export function DocumentReader(props: DocumentReaderProps) {
           <h2>{liveDoc.title}</h2>
           <div className="atlas-row atlas-meta">
             {liveDoc.category && <Badge tone="accent">{liveDoc.category}</Badge>}
-            <Badge tone={liveDoc.aiVisible ? "ok" : "warn"}>{liveDoc.aiVisible ? "AI 可见" : "仅人类可见"}</Badge>
+            <Badge tone={liveDoc.aiVisible ? "ok" : "warn"}>{liveDoc.aiVisible ? "AI 可见" : "对 AI 隐藏"}</Badge>
             <span>v{liveDoc.currentVersion}</span>
             <span>{formatIso(liveDoc.updatedAt, "minute")} 更新</span>
             {(mode === "source" || isEditing) && line && <Badge tone="warn">第 {line} 行</Badge>}
@@ -615,7 +611,6 @@ export function DocumentReader(props: DocumentReaderProps) {
               <>
                 <div className="atlas-editbar" role="status" aria-live="polite">
                   <span className="atlas-savechip" data-state={status}>{saveLabel}</span>
-                  <span className="atlas-meta">编辑原文 · 整份 Markdown（含 frontmatter）</span>
                   <span className="atlas-meta">{draft.length} 字符</span>
                   {statusMessage && <span className="atlas-meta">{statusMessage}</span>}
                   <button type="button" className="sf-btn sf-btn-sm" disabled={editDisabled}
@@ -625,16 +620,11 @@ export function DocumentReader(props: DocumentReaderProps) {
                 </div>
                 {conflict && (
                   <div className="atlas-conflict" role="alert" data-kind="conflict">
-                    <strong>文件已被外部修改，请重新加载或保留当前文本</strong>
-                    <span>
-                      自动保存已暂停，不会覆盖外部修改。磁盘版本
-                      {conflict.actualSha256 ? ` ${conflict.actualSha256.slice(0, 12)}…` : "（缺失）"}
-                      {conflict.currentVersion !== null ? ` · 当前索引 v${conflict.currentVersion}` : ""}
-                      。可复制当前文本后手动处理，或重新加载磁盘上的最新内容（丢弃当前修改）。
-                    </span>
+                    <strong>文件已被外部修改，自动保存已暂停</strong>
+                    <span>请先复制备份，或重新加载最新版本（将丢弃当前修改）。</span>
                     <div className="atlas-row">
                       <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" onClick={() => void reloadFromServer()}>
-                        重新加载（丢弃当前修改）
+                        重新加载最新版本
                       </button>
                       <button type="button" className="sf-btn sf-btn-sm" onClick={() => void copyDraft()}>
                         {copied ? "已复制" : "复制当前文本"}
@@ -697,7 +687,7 @@ export function DocumentReader(props: DocumentReaderProps) {
       </div>
       <SfGlassModal open={trashOpen} title="移入回收站？" width={560}
         onClose={() => { if (!trashBusy) setTrashOpen(false); }}
-        subtitle="真实 Markdown 文件会移动到知识库受控回收站目录，保留全部历史版本，可随时恢复或彻底删除。"
+        subtitle="移入回收站后可随时恢复，历史版本也会一并保留。"
         footer={<>
           <button type="button" className="sf-btn sf-btn-ghost" disabled={trashBusy} onClick={() => setTrashOpen(false)}>取消</button>
           <button type="button" className="sf-btn sf-btn-primary" disabled={trashBusy} onClick={() => void confirmTrash()}>
@@ -707,8 +697,7 @@ export function DocumentReader(props: DocumentReaderProps) {
         <div className="atlas-form">
           <div><strong>{liveDoc.title}</strong></div>
           <div className="atlas-meta sf-mono">{liveDoc.relPath}</div>
-          <div className="atlas-meta">当前版本 v{liveDoc.currentVersion} · AI 可见性设置将一并保留。</div>
-          <div className="atlas-meta">删除后文档将从目录、全文检索、标签与图谱中移除；可在「回收站」恢复或二次确认彻底删除。</div>
+          <div className="atlas-meta">当前版本 v{liveDoc.currentVersion} · 可见性设置将一并保留。</div>
         </div>
       </SfGlassModal>
     </article>

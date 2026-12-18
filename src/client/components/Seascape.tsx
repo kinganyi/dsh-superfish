@@ -3,11 +3,11 @@ import type { ZoneId } from "../theme.ts";
 import { seascapeAtlas } from "./seascapeAtlas.ts";
 
 const plates = {
-  warroom: [0, "PROJECTS"],
-  brain: [1, "MEMORY"],
-  beings: [2, "ROSTER"],
-  evolution: [3, "EVOLUTION"],
-  system: [4, "SYSTEM"],
+  warroom: 0,
+  brain: 1,
+  beings: 2,
+  evolution: 3,
+  system: 4,
 } as const;
 
 export function Seascape({ zone, title, subtitle, actions }: {
@@ -16,7 +16,7 @@ export function Seascape({ zone, title, subtitle, actions }: {
   readonly subtitle?: ReactNode;
   readonly actions?: ReactNode;
 }): ReactNode {
-  const [index, name] = plates[zone];
+  const index = plates[zone];
   return (
     <header className="sf-horizon">
       <div className="sf-plate" aria-hidden="true">
@@ -27,7 +27,6 @@ export function Seascape({ zone, title, subtitle, actions }: {
         <div className="sf-sighting" />
       </div>
       <div className="sf-caption">
-        <div className="sf-index"><i />0{index + 1} &nbsp;/&nbsp; {name}</div>
         <div className="sf-title">{title}</div>
         {subtitle && <div className="sf-summary">{subtitle}</div>}
       </div>

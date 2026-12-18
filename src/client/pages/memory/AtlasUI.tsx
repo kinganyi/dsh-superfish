@@ -52,7 +52,7 @@ export function QueryField(props: { label: string; value: string; onChange: (tex
       <input ref={input} aria-label={props.label} className="sf-input" value={props.value}
         placeholder={props.label} onChange={(e) => props.onChange(e.target.value)} />
       {props.value && (
-        <button type="button" className="atlas-icon" aria-label="清空检索词"
+        <button type="button" className="atlas-icon" aria-label="清空搜索"
           onClick={() => { props.onChange(""); input.current?.focus(); }}>
           <AtlasIcon name="close" />
         </button>
@@ -108,15 +108,15 @@ export function ReaderActions(props: {
   return (
     <div className="atlas-row">
       <button className="sf-btn sf-btn-sm" type="button" onClick={props.onTogglePrivacy}
-        disabled={props.busy} title={props.aiVisible ? "隐藏后仅人类可见" : "开放后允许 AI 检索与注入"}>
+        disabled={props.busy} title={props.aiVisible ? "隐藏后 AI 将无法读取" : "开放后允许 AI 读取"}>
         {props.busy ? "更新中…" : props.aiVisible ? "对 AI 隐藏" : "对 AI 开放"}
       </button>
       <button className="sf-btn sf-btn-sm sf-btn-soft" type="button" onClick={props.onInspect}>
-        <AtlasIcon name="graph" /> 两跳溯源
+        <AtlasIcon name="graph" /> 查看来源
       </button>
       {props.onTrash && (
         <button className="sf-btn sf-btn-sm sf-btn-ghost" type="button" onClick={props.onTrash}
-          disabled={props.busy || props.trashBusy === true} title="移入知识库回收站（保留历史版本，可恢复）">
+          disabled={props.busy || props.trashBusy === true}>
           <AtlasIcon name="trash" /> 移入回收站
         </button>
       )}

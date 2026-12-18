@@ -6,7 +6,7 @@ import {
   type VaultTrashEntryDto,
 } from "../../api.ts";
 import { Badge, ErrorBanner, SfGlassModal } from "../../components/Primitives.tsx";
-import { formatIso } from "../../utils/format.ts";
+import { formatBytes, formatIso } from "../../utils/format.ts";
 import { AtlasIcon, Blank, Pending } from "./AtlasUI.tsx";
 
 /**
@@ -41,9 +41,7 @@ export function VaultTrashPanel(props: {
         props.onError({ code: res.code, message: `恢复失败：${res.message}` });
         return;
       }
-      props.onNotice(
-        `已恢复知识库文档「${res.data.title}」到 ${res.data.relPath}（docId、AI 可见性与全部历史版本保持不变）。`,
-      );
+      props.onNotice(`已恢复「${res.data.title}」到 ${res.data.relPath}`);
       await props.onRestored(res.data);
     } finally {
       setRestoringId(null);
@@ -61,15 +59,13 @@ export function VaultTrashPanel(props: {
         jsonRequestInit({ confirm: true, reason: "owner_trash_purge" }),
       );
       if (!res.ok) {
-        const message = `彻底删除失败：${res.message}`;
+        const message = `永久删除失败：${res.message}`;
         setPurgeError(message);
         props.onError({ code: res.code, message });
         return;
       }
       setPurgeTarget(null);
-      props.onNotice(
-        `已彻底删除回收站文档「${target.title}」（${target.originalRelPath}）及 ${res.data.versionCount} 个历史版本，并写入删除墓碑。`,
-      );
+      props.onNotice(`已永久删除「${target.title}」及 ${res.data.versionCount} 个历史版本`);
       await props.onPurged();
     } finally {
       setPurging(false);
@@ -80,9 +76,7 @@ export function VaultTrashPanel(props: {
     <section className="atlas-frame" aria-label="知识库回收站">
       <div className="atlas-tools">
         <strong><AtlasIcon name="trash" /> 回收站</strong>
-        <span className="atlas-meta">
-          移入回收站的文档保留真实 Markdown 文件与全部历史版本；不会自动过期，仅 Owner 可恢复或彻底删除。
-        </span>
+        <span className="atlas-meta">回收站文档不会自动清理，可随时恢复或永久删除。</span>
         <button type="button" className="sf-btn sf-btn-sm sf-btn-soft" onClick={() => void props.onRetry()}>
           刷新
         </button>
@@ -93,7 +87,7 @@ export function VaultTrashPanel(props: {
         ) : loading && entries.length === 0 ? (
           <Pending label="读取回收站…" />
         ) : entries.length === 0 ? (
-          <Blank title="回收站为空">从文档工具栏「移入回收站」的文档会出现在这里，可恢复原路径与版本史。</Blank>
+          <Blank title="回收站为空" />
         ) : (
           entries.map((entry) => (
             <section key={entry.trashId} className="atlas-trash-card" aria-label={`回收站文档 ${entry.title}`}>
@@ -103,7 +97,7 @@ export function VaultTrashPanel(props: {
                   <strong>{entry.title}</strong>
                   <Badge tone="neutral">{entry.versionCount} 个版本</Badge>
                   <Badge tone={entry.priorAiVisible ? "ok" : "warn"}>
-                    {entry.priorAiVisible ? "原 AI 可见" : "原仅人类可见"}
+                    {entry.priorAiVisible ? "原 AI 可见" : "原对 AI 隐藏"}
                   </Badge>
                 </div>
                 <div className="atlas-row">
@@ -115,15 +109,13 @@ export function VaultTrashPanel(props: {
                   <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost"
                     disabled={restoringId !== null || purging}
                     onClick={() => { setPurgeError(""); setPurgeTarget(entry); }}>
-                    彻底删除
+                    永久删除
                   </button>
                 </div>
               </div>
               <div className="atlas-meta sf-mono">{entry.originalRelPath}</div>
               <div className="atlas-meta">
-                删除于 {formatIso(entry.deletedAt, "minute")} · {entry.deletedBy}
-                {entry.reason ? ` · 原因：${entry.reason}` : ""} · {entry.sizeBytes} 字节 · SHA-256{" "}
-                {entry.sourceSha256.slice(0, 12)}…
+                删除于 {formatIso(entry.deletedAt, "minute")} · {formatBytes(entry.sizeBytes)}
               </div>
             </section>
           ))
@@ -131,17 +123,17 @@ export function VaultTrashPanel(props: {
       </div>
       <SfGlassModal
         open={purgeTarget !== null}
-        title="彻底删除回收站文档？"
+        title="永久删除文档？"
         width={580}
         onClose={() => { if (!purging) setPurgeTarget(null); }}
-        subtitle="此操作不可撤销：将删除回收站内的真实 Markdown 文件、全部历史版本与回收站记录，并写入删除墓碑。"
+        subtitle="此操作不可撤销，文档及全部历史版本将被永久删除。"
         footer={
           <>
             <button type="button" className="sf-btn sf-btn-ghost" disabled={purging}
               onClick={() => setPurgeTarget(null)}>取消</button>
             <button type="button" className="sf-btn sf-btn-primary" disabled={purging}
               onClick={() => void confirmPurge()}>
-              {purging ? "删除中…" : "确认彻底删除"}
+              {purging ? "删除中…" : "确认永久删除"}
             </button>
           </>
         }
@@ -153,10 +145,7 @@ export function VaultTrashPanel(props: {
             <div className="atlas-meta sf-mono">{purgeTarget.originalRelPath}</div>
             <div className="atlas-meta">
               将删除 {purgeTarget.versionCount} 个历史版本（当前 v{purgeTarget.originalVersion}），
-              文件大小 {purgeTarget.sizeBytes} 字节；恢复将不再可能。
-            </div>
-            <div className="atlas-meta">
-              删除后同名路径可由 Owner 重新新建文档（新建会显式清除该墓碑）。
+              共 {formatBytes(purgeTarget.sizeBytes)}。
             </div>
           </div>
         )}
