@@ -5,7 +5,7 @@ import type {
 import type { HomeSnapshot } from "../../domain/home.ts";
 import { fetchSuperfish, jsonRequestInit } from "../api.ts";
 
-export const labels = { memory: "共同记忆", commitment: "约定", reflection: "自我观察", origin: "诞生之前" } as const;
+export const labels = { memory: "长期记忆", commitment: "待办", reflection: "反思笔记", origin: "背景资料" } as const;
 export type Kind = keyof typeof labels;
 export type Shelf = Kind | "threads";
 

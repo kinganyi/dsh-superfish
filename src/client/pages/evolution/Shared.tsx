@@ -3,6 +3,59 @@ import type { DecisionProposalDto } from "../../api.ts";
 import { Badge } from "../../components/Primitives.tsx";
 import { ChevronRightIcon } from "../../components/Icons.tsx";
 
+const ANALYSIS_GROUP_LABELS: Readonly<Record<string, string>> = {
+  vault_analysis: "知识库分析",
+  corpus_triage: "对话初筛",
+  corpus_distill: "对话深度提炼",
+  memory_consolidate: "记忆与职能整理",
+};
+
+export function analysisGroupLabel(kind: string): string {
+  return ANALYSIS_GROUP_LABELS[kind] ?? "分析任务";
+}
+
+export function riskTierLabel(tier: string): string {
+  if (tier === "low") return "低风险";
+  if (tier === "medium") return "中风险";
+  if (tier === "high") return "高风险";
+  return "待评估";
+}
+
+const ANALYSIS_PHASE_LABELS: Readonly<Record<string, string>> = {
+  queued: "已排队",
+  running_llm: "模型分析中",
+  reporting: "汇总中",
+  done: "已完成",
+  failed: "执行失败",
+  aborted: "已中止",
+};
+
+export function analysisPhaseLabel(phase: string): string {
+  return ANALYSIS_PHASE_LABELS[phase] ?? "处理中";
+}
+
+const PARK_REASON_LABELS: Readonly<Record<string, string>> = {
+  llm_service_unavailable: "模型服务暂不可用",
+  llm_route_unavailable: "暂无可用的模型",
+  budget_exhausted: "后台任务已满，稍后继续",
+  llm_timeout: "模型响应超时，稍后继续",
+  timeout: "任务超时，稍后继续",
+  rate_limited: "请求较多，稍后继续",
+  worker_disposed: "后台任务已停止",
+  no_model_configured: "未配置可用模型",
+  stream_error: "模型响应中断",
+};
+
+export function parkReasonLabel(reason: string | null | undefined): string {
+  if (!reason) return "";
+  const trimmed = reason.trim();
+  if (trimmed in PARK_REASON_LABELS) return PARK_REASON_LABELS[trimmed]!;
+  for (const [key, label] of Object.entries(PARK_REASON_LABELS)) {
+    if (trimmed.startsWith(`${key}:`)) return label;
+  }
+  return "任务已暂停，稍后继续";
+}
+
 const paths = {
   triage: "M3 13 6 4h12l3 9v6H3z M3 13h5l2 3h4l2-3h5 M9 9h6",
   brewing: "M5 3h14M5 21h14M7 3v4c0 3 3 4 5 5-2 1-5 2-5 5v4M17 3v4c0 3-3 4-5 5 2 1 5 2 5 5v4M9 7h6M10 17h4",
@@ -40,7 +93,7 @@ export function Glyph({ name, size = 16 }: { name: GlyphName; size?: number }): 
 
 export function QuietWater({ title, children, actions }: {
   title: string;
-  children: ReactNode;
+  children?: ReactNode;
   actions?: ReactNode;
 }): ReactNode {
   return (
@@ -59,7 +112,7 @@ export function QuietWater({ title, children, actions }: {
         </g>
       </svg>
       <h3>{title}</h3>
-      <p>{children}</p>
+      {children ? <p>{children}</p> : null}
       {actions && <div className="ev-row">{actions}</div>}
     </div>
   );
@@ -107,7 +160,7 @@ export function Evidence({ proposal: p }: { proposal: DecisionProposalDto }): Re
           {p.tags && p.tags.length > 0 && (
             <div className="ev-row"><Glyph name="tag" />{p.tags.map(tag => <Badge key={tag}>{tag}</Badge>)}</div>
           )}
-          {p.supersedesEntryId && <p>将取代原条目 <code>{p.supersedesEntryId}</code></p>}
+          {p.supersedesEntryId && <p>将取代旧条目</p>}
         </div>
       </details>
     </section>

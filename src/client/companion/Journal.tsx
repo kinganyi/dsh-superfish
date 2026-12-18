@@ -16,11 +16,11 @@ interface Props {
 }
 
 const hints = {
-  origin: "只作为诞生前的史料。默认留在本机，只有你在发送前明确附上，才供当轮阅读。",
-  memory: "由你确认的经历和偏好。开启上下文后，其他对话也能按需找回。",
-  reflection: "保留当时的判断和修改过程。观察可以改变，不会写成人格指令。",
-  commitment: "在 SuperFish 面板内提示到期的约定。关闭宿主后不会发系统通知。",
-  threads: "可按对话内容检索。删除对话后，单独保存的记录会保留。",
+  origin: "仅在发送前手动附加时提供给模型。",
+  memory: "开启上下文共享后可在对话中引用。",
+  reflection: "记录思考与复盘笔记。",
+  commitment: "仅在应用内提醒。",
+  threads: "删除对话不影响已单独保存的记录。",
 };
 const shelves: Shelf[] = ["threads", "memory", "commitment", "reflection", "origin"];
 const pageSize = 16;
@@ -115,16 +115,16 @@ export function Journal(props: Props): ReactNode {
   const file = async (f: File) => {
     if (!draft) return;
     setError("");
-    if (f.size > 128000) return setError("请选择 32,000 字以内的 UTF-8 文本。");
+    if (f.size > 128000) return setError("请选择 32,000 字以内的文本文件。");
     setBusy(true);
     try {
       const text = await f.text();
-      if (!text.trim() || text.includes("\0") || text.includes("\uFFFD") || text.length>32000) setError("文件应为非空 UTF-8 文本，最多 32,000 字。");
+      if (!text.trim() || text.includes("\0") || text.includes("\uFFFD") || text.length>32000) setError("文件需为非空文本，最多 32,000 字。");
       else setDraft({...draft,text});
     } catch { setError("文件读取失败。"); }
     finally {setBusy(false);}
   };
-  return <SfGlassModal open width={680} title={draft ? (draft.id ? "修订" : "保存") + labels[draft.kind] : selected ? "记录详情" : "共同记录"}
+  return <SfGlassModal open width={680} title={draft ? (draft.id ? "修订" : "保存") + labels[draft.kind] : selected ? "记录详情" : "记录"}
     onClose={close} subtitle={draft ? hints[draft.kind] : undefined}
     footer={<>
       {error && <span className="sf-hm-error" role="alert">{error}</span>}
@@ -138,33 +138,33 @@ export function Journal(props: Props): ReactNode {
       {!draft.id && draft.kind !== "origin" && <SfSelect<Kind> ariaLabel="记录类别" value={draft.kind}
         options={([ "memory","commitment","reflection" ] as const).map(value=>({value,label:labels[value]}))}
         onChange={kind=>setDraft({...draft,kind,done:false,dueAt:null})}/>}
-      {draft.kind==="origin" && <label className="sf-hm-file">从本机读取 Markdown 或文本
+      {draft.kind==="origin" && <label className="sf-hm-file">选择 Markdown 或文本文件
         <input type="file" accept=".md,.txt,text/plain,text/markdown" disabled={busy} onChange={e=>{const f=e.target.files?.[0];if(f) void file(f);}}/>
       </label>}
       <textarea className="sf-textarea" aria-label="记录内容" placeholder="写下想留下的内容…" rows={6}
         value={draft.text} disabled={busy} maxLength={draft.kind==="origin"?32000:4000}
         onChange={e=>setDraft({...draft,text:e.target.value})}/>
-      {draft.kind==="commitment" && <label className="sf-hm-row">提醒时间（本地，可留空）
+      {draft.kind==="commitment" && <label className="sf-hm-row">提醒时间（选填）
         <input className="sf-input" type="datetime-local" value={localTime(draft.dueAt,true)}
           onChange={e=>setDraft({...draft,dueAt:e.target.value ? new Date(e.target.value).toISOString() : null})}/></label>}
       {draft.messageId && source && source.id === draft.messageId && <details className="sf-hm-evidence">
         <summary>{draft.id ? "原消息 · 修订依据" : "来源消息"} · {source.role==="user"?"我":"SuperFish"}</summary>
         <p className="sf-hm-prose">{source.text}</p>
       </details>}
-    </> : selected ? (loading ? "正在翻阅…" : entry && <>
+    </> : selected ? (loading ? "加载中…" : entry && <>
       <div className="sf-hm-row"><strong>{labels[entry.kind]} · 第 {entry.version} 版</strong>
         <span className="sf-hm-muted">{localTime(entry.updatedAt)}</span>
-        {entry.kind==="commitment" && <span>{entry.done?"已履约":localTime(entry.dueAt)||"未定时间"}</span>}</div>
+        {entry.kind==="commitment" && <span>{entry.done?"已完成":localTime(entry.dueAt)||"未定时间"}</span>}</div>
       <p className="sf-hm-prose">{entry.text}</p>
       <div className="sf-hm-row">
-        {entry.kind==="origin" && <button className="sf-btn sf-btn-primary" onClick={()=>props.onAttach(entry)}>附到下一条消息</button>}
-        {entry.kind==="commitment" && <button className="sf-btn sf-btn-primary" disabled={busy} onClick={()=>void save({...entry,done:!entry.done})}>{entry.done?"恢复约定":"标记已履约"}</button>}
+        {entry.kind==="origin" && <button className="sf-btn sf-btn-primary" onClick={()=>props.onAttach(entry)}>附到当前对话</button>}
+        {entry.kind==="commitment" && <button className="sf-btn sf-btn-primary" disabled={busy} onClick={()=>void save({...entry,done:!entry.done})}>{entry.done?"标为未完成":"标为完成"}</button>}
         <button className="sf-btn" onClick={()=>setDraft(entry)}>修订</button>
         <SfConfirmAction label="删除" confirmLabel="永久删除全部版本" busy={busy} onConfirm={()=>remove(entry.id)}/>
       </div>
-      <p className="sf-hm-muted">删除会移除全部修订和检索索引。历史对话中的原文、引用及已有备份会保留。</p>
+      <p className="sf-hm-muted">删除后不影响原对话和已有备份。</p>
       {source && <details><summary>查看来源消息 · {source.role==="user"?"我":"SuperFish"}</summary><p className="sf-hm-prose">{source.text}</p></details>}
-      {history.slice(1).map(v=><details key={v.version}><summary>第 {v.version} 版 · {localTime(v.updatedAt)} {v.done?"已履约":localTime(v.dueAt)}</summary><p className="sf-hm-prose">{v.text}</p>
+      {history.slice(1).map(v=><details key={v.version}><summary>第 {v.version} 版 · {localTime(v.updatedAt)} {v.done?"已完成":localTime(v.dueAt)}</summary><p className="sf-hm-prose">{v.text}</p>
         <button className="sf-btn sf-btn-sm" disabled={busy} onClick={()=>setDraft({...v,version:entry.version})}>用这版修订</button></details>)}
     </>) : <>
       <div className="sf-hm-row">{shelves.map(k=><button key={k} className={"sf-btn sf-btn-sm "+(shelf===k?"sf-btn-ink":"sf-btn-ghost")}
@@ -172,15 +172,15 @@ export function Journal(props: Props): ReactNode {
       <p className="sf-hm-muted">{hints[shelf]}</p>
       <div className="sf-hm-row">
         <input type="search" className="sf-input" aria-label="搜索记录" style={{flex:"1 1 130px"}} value={q} maxLength={160} placeholder="搜索内容…" onChange={e=>{setQ(e.target.value);setPage(0);}}/>
-        {shelf==="commitment" && <label><input type="checkbox" checked={openOnly} onChange={e=>{setOpenOnly(e.target.checked);setPage(0);}}/>只看未履约</label>}
-        {shelf!=="threads" && <button className="sf-btn sf-btn-primary" onClick={()=>setDraft({kind:shelf,text:""})}><Glyph name="plus"/>{shelf==="origin"?"导入前史":"新建"}</button>}
+        {shelf==="commitment" && <label><input type="checkbox" checked={openOnly} onChange={e=>{setOpenOnly(e.target.checked);setPage(0);}}/>只看未完成</label>}
+        {shelf!=="threads" && <button className="sf-btn sf-btn-primary" onClick={()=>setDraft({kind:shelf,text:""})}><Glyph name="plus"/>{shelf==="origin"?"导入资料":"新建"}</button>}
       </div>
       <div className="sf-hm-items" aria-busy={loading}>
         {!loading && !items.length && <p className="sf-hm-empty">{q?"没有找到相符的内容。":"这里还没有记录。"}</p>}
         {items.slice(0,pageSize).map(item=><div className="sf-hm-row" key={item.id}>
           <button className="sf-hm-item" disabled={loading||busy} onClick={()=>"title" in item ? props.onOpen(item):setSelected(item.id)}>
             <span>{"title" in item?item.title:item.text}</span>
-            <small>{"done" in item && (item.done?"已履约 · ":item.dueAt?"到期 "+localTime(item.dueAt)+" · ":"")}{localTime(item.updatedAt)}</small>
+            <small>{"done" in item && (item.done?"已完成 · ":item.dueAt?"到期 "+localTime(item.dueAt)+" · ":"")}{localTime(item.updatedAt)}</small>
           </button>
           {"title" in item && <SfConfirmAction label="删除" busy={busy} disabled={loading} confirmLabel="永久删除对话" onConfirm={()=>remove(item.id,true)}/>}
         </div>)}
