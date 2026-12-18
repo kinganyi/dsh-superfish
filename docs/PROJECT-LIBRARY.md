@@ -77,4 +77,5 @@ node scripts/verify-library-browser.mjs
 | `scripts/verify-project-secret.mjs` | Windows 本人加解密、保护服务不可用时拒绝、跨条目换包、篡改、Unicode、大小边界、并发隔离、关闭时拒绝未完成操作 |
 | `scripts/verify-project-library-session.mjs` | 用户来源、子代理、回填、工作区、识别、语料过滤、角色上下文和参数伪造 |
 | `scripts/verify-project-library.mjs` | 构建后的面板、真实 SQLite、注册工具、跨项目与成员、拒绝规则、轮换、并发撤权、删除、重启 |
-| `scripts/verify-all.mjs` | 5 项共享静态及构建检查，34 组脚本分别运行于系统 Node 与 DSH Electron Node（共 73 项） |
+| `scripts/copy-lint.mjs` | 静态文案门禁（零依赖 TS/TSX 词法）：扫描 `src/client` 与 27 个后端直吐文案源，硬禁词 / 幽灵入口 / 称谓违规 exit 1，长括号与超长句仅告警；`--self-test` 验证注释、类型、键剥离与变异必红 |
+| `scripts/verify-all.mjs` | 6 项共享静态及构建检查（含 `copy-lint`），34 组脚本分别运行于系统 Node 与 DSH Electron Node（共 74 项） |
