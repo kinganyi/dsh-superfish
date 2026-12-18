@@ -50,8 +50,8 @@ function safeRm(dir) {
 }
 
 const ROLE_BOTS = [
-  "产品经理 许清楚", "架构师 高见远", "工程师 寇豆码", "QA 工程师 严过关",
-  "评审官 甄明察", "安全官 杜渐微", "发布工程师 车稳达", "复盘官 温故知",
+  "产品经理", "系统架构师", "开发工程师", "测试工程师",
+  "代码评审", "安全审计", "发布工程师", "项目复盘",
 ];
 const PUBLISHED_ROLE_FUNCTIONS = [
   "prd-writing", "architecture-design", "code-implementation", "test-and-route", "independent-review",
