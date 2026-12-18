@@ -174,8 +174,10 @@ try {
     );
     assert.equal(cred.ok, false, "credential-shaped body must not publish");
     assert.equal(cred.code, "ADMISSION_GATE_FAILED");
-    assert.match(cred.message, /structure/);
-    assert.match(cred.message, /凭证/);
+    // Plain-Chinese gate summary names the blocking gate (the detailed 凭证 reason is covered by
+    // the direct evaluateFunctionRevisionGates structure-gate checks in verify-function-admission).
+    assert.match(cred.message, /^未通过发布检查：结构检查未通过/);
+    assert.doesNotMatch(cred.message, /用例回放|历史回归/);
     const credRows = Number(readDb((db) => db.prepare("SELECT count(*) AS n FROM sf_functions WHERE slug = 'credential-probe'").get()).n);
     assert.equal(credRows, 0, "blocked create must roll back completely");
     console.log("  [B] first publish cold start gates + structure block OK");
@@ -225,9 +227,7 @@ try {
     const fail1 = engine.publishFunctionRevision(draftId, "owner");
     assert.equal(fail1.ok, false, "draft with only self-reported gates must not publish");
     assert.equal(fail1.code, "ADMISSION_GATE_FAILED");
-    assert.match(fail1.message, /replay=not_run/);
-    assert.match(fail1.message, /no_regression=not_run/);
-    assert.match(fail1.message, /阻断门=replay、no_regression/);
+    assert.match(fail1.message, /^未通过发布检查：用例回放、历史回归未通过/);
     assert.equal(String(functionRow(strictFnId).current_revision_id), strictV1);
 
     const addCase = engine.addFunctionCase(
@@ -245,8 +245,8 @@ try {
     const fail2 = engine.publishFunctionRevision(draftId, "owner");
     assert.equal(fail2.ok, false);
     assert.equal(fail2.code, "ADMISSION_GATE_FAILED");
-    assert.match(fail2.message, /replay=pass/);
-    assert.match(fail2.message, /阻断门=no_regression/);
+    assert.match(fail2.message, /^未通过发布检查：历史回归未通过/);
+    assert.doesNotMatch(fail2.message, /用例回放/);
     assert.equal(String(functionRow(strictFnId).current_revision_id), strictV1);
 
     // 3 real outcomes on the live (v1) revision.
@@ -337,8 +337,8 @@ try {
     const failReg = engine.publishFunctionRevision(dId, "owner");
     assert.equal(failReg.ok, false, "candidate 2/3 success must not beat a 3/3 baseline");
     assert.equal(failReg.code, "ADMISSION_GATE_FAILED");
-    assert.match(failReg.message, /no_regression=fail/);
-    assert.match(failReg.message, /阻断门=no_regression/);
+    assert.match(failReg.message, /^未通过发布检查：历史回归未通过/);
+    assert.doesNotMatch(failReg.message, /用例回放/);
     assert.equal(String(functionRow(strictFnId).current_revision_id), liveV2);
     assert.equal(String(revisionRow(dId).status), "draft");
 
@@ -400,7 +400,7 @@ try {
     assert.equal(impTrue.ok, false, "import(true) on an existing live slug must be blocked");
     assert.equal(impTrue.code, "ADMISSION_GATE_FAILED");
     assert.match(impTrue.message, /publish=false/);
-    assert.match(impTrue.message, /阻断门=no_regression|阻断门=replay/);
+    assert.match(impTrue.message, /^未通过发布检查：(?:历史回归|用例回放)/);
     assert.equal(String(functionRow(strictFnId).current_revision_id), liveRevBeforeE, "blocked import+publish must not switch live");
     assert.equal(revisionCount(strictFnId), revCountAfterDraft, "blocked import+publish must roll back its draft insert");
 
@@ -440,7 +440,7 @@ try {
     const sp2 = engine.setFunctionStatus(dFnId, "published", "owner", "再次尝试");
     assert.equal(sp2.ok, false);
     assert.equal(sp2.code, "ADMISSION_GATE_FAILED");
-    assert.match(sp2.message, /replay=not_run/);
+    assert.match(sp2.message, /^未通过发布检查：缺少用例回放结果/);
     assert.equal(String(functionRow(dFnId).status), "draft");
     assert.equal(String(revisionRow(dRevId).status), "draft");
 
@@ -455,9 +455,8 @@ try {
     const reenable = engine.setFunctionStatus(strictFnId, "published", "owner", "尝试直接重新启用当前旧修订");
     assert.equal(reenable.ok, false, "draft-status Function must not reuse candidateIsCurrentLive exemption");
     assert.equal(reenable.code, "ADMISSION_GATE_FAILED");
-    assert.match(reenable.message, /no_regression=not_run/);
-    assert.match(reenable.message, /候选即当前基线/);
-    assert.match(reenable.message, /阻断门=no_regression/);
+    assert.match(reenable.message, /^未通过发布检查：历史回归未通过/);
+    assert.doesNotMatch(reenable.message, /用例回放/);
     assert.equal(String(functionRow(strictFnId).status), "draft");
     assert.equal(String(functionRow(strictFnId).current_revision_id), curLiveId);
     console.log("  [E] import(false) draft-only, import(true) blocked+rolled back, setFunctionStatus gated + no draft-status exemption OK");
@@ -524,9 +523,8 @@ try {
     const r1Fail = engine.publishFunctionRevision(r1DraftId, "owner");
     assert.equal(r1Fail.ok, false, "contextJson.proposalKind=merge must NOT waive no_regression");
     assert.equal(r1Fail.code, "ADMISSION_GATE_FAILED");
-    assert.match(r1Fail.message, /replay=pass/);
-    assert.match(r1Fail.message, /no_regression=not_run/);
-    assert.match(r1Fail.message, /阻断门=no_regression/);
+    assert.match(r1Fail.message, /^未通过发布检查：历史回归未通过/);
+    assert.doesNotMatch(r1Fail.message, /用例回放/);
     assert.equal(String(functionRow(r1FnId).current_revision_id), r1Create.data.currentRevisionId);
     assert.equal(String(functionRow(r1FnId).status), "published");
 
@@ -590,8 +588,7 @@ try {
     const r1DepNoEvidence = engine.publishFunctionRevision(r1DepDraftId, "owner");
     assert.equal(r1DepNoEvidence.ok, false, "context proposalKind=deprecate must NOT waive gates on a normal publish");
     assert.equal(r1DepNoEvidence.code, "ADMISSION_GATE_FAILED");
-    assert.match(r1DepNoEvidence.message, /no_regression=not_run/);
-    assert.match(r1DepNoEvidence.message, /阻断门=no_regression/);
+    assert.match(r1DepNoEvidence.message, /^未通过发布检查：历史回归未通过/);
     assert.equal(String(functionRow(r1DepFnId).status), "published", "normal publish without trusted intent must not deprecate");
 
     for (let i = 0; i < 3; i += 1) {
@@ -772,9 +769,8 @@ try {
     const r2NoSamples = engine.setFunctionStatus(r2FnId, "published", "owner", "无样本解冻", r2HumanOpts);
     assert.equal(r2NoSamples.ok, false);
     assert.equal(r2NoSamples.code, "ADMISSION_GATE_FAILED");
-    assert.match(r2NoSamples.message, /replay=pass/);
-    assert.match(r2NoSamples.message, /no_regression=not_run/);
-    assert.match(r2NoSamples.message, /阻断门=no_regression/);
+    assert.match(r2NoSamples.message, /^未通过发布检查：历史回归未通过/);
+    assert.doesNotMatch(r2NoSamples.message, /用例回放/);
     assert.equal(String(functionRow(r2FnId).status), "blocked");
     assert.equal(String(functionRow(r2FnId).current_revision_id), r2V1);
     assert.equal(Number(functionRow(r2FnId).failure_streak), 3);
@@ -900,7 +896,7 @@ try {
     });
     assert.equal(badMerge.ok, false, "merge with unverified copied cases must be blocked");
     assert.equal(badMerge.code, "ADMISSION_GATE_FAILED");
-    assert.match(badMerge.message, /replay=/);
+    assert.match(badMerge.message, /^未通过发布检查：.*用例回放/);
     assert.equal(String(functionRow(t2Id).current_revision_id), t2.data.currentRevisionId);
     assert.equal(String(functionRow(s2Id).status), "published", "rolled back merge must not deprecate sources");
     assert.equal(revisionCount(t2Id), t2RevsBefore, "rolled back merge must not leave a revision");
