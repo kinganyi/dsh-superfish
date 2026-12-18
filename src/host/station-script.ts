@@ -112,6 +112,11 @@ function Get-UserProfilePath {
   return $up.Trim().TrimEnd('\')
 }
 
+function Get-StationTaskName([string]$nodeId) {
+  # Task Scheduler task names cannot contain path separators; nodeIds are normally stn_<ULID>.
+  return 'SuperFishStation_' + ($nodeId -replace '[^A-Za-z0-9_.-]', '_')
+}
+
 function Normalize-WorkDir([string]$raw) {
   if ($null -eq $raw -or $raw.Length -eq 0) { Throw-Coded 'INVALID_STATION_WORK_DIR' 'workDir is empty' }
   $raw = $raw.Trim()
@@ -760,8 +765,174 @@ function Invoke-Initialize($p) {
     }
   }
 
-  # 7) start worker only when it is not already alive (never start a duplicate)
+  # 7/8) worker lifecycle: Windows Task Scheduler current-user task (preferred, survives SSH close)
+  #      -> WMI Win32_Process.Create fallback + HKCU Run legacy logon launcher.
+  # The old detached cmd.exe/Start-Process child stayed inside the OpenSSH session job and was
+  # killed as soon as the SSH channel closed; Task Scheduler hosts the worker outside that job.
   if (-not $failed) {
+    $taskName = Get-StationTaskName $nodeId
+    $vbsPath = Join-Path (Join-Path $stationDir 'bin') 'start-worker-hidden.vbs'
+    $taskXmlPath = Join-Path (Join-Path $stationDir 'bin') 'worker-task.xml'
+    $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
+    $valueName = 'SuperFishStation_' + $nodeId
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $schtasksExe = Join-Path $env:SystemRoot 'System32\schtasks.exe'
+    if ($p.testSchtasksExe) {
+      try {
+        $candSched = Assert-OptionalWinPath ([string]$p.testSchtasksExe) 'INVALID_STATION_SCHEDULER' 'testSchtasksExe'
+        if ($candSched -and [System.IO.File]::Exists($candSched)) { $schtasksExe = $candSched }
+      } catch { }
+    }
+    $vbsCmd = '"' + $nodeExe + '" "' + $workerPath + '" --root "' + $work + '"'
+    $vbsText = [string]::Join([string][char]13 + [string][char]10, @(
+      'Set sh = CreateObject("WScript.Shell")',
+      ('sh.CurrentDirectory = "' + $work.Replace('"', '""') + '"'),
+      ('sh.Run "' + $vbsCmd.Replace('"', '""') + '", 0, False')
+    ))
+
+    function Invoke-SchTasks([string[]]$schArgs) {
+      $oldEap = $ErrorActionPreference
+      try {
+        $ErrorActionPreference = 'Continue'
+        $out = (& $schtasksExe @schArgs 2>&1 | Out-String)
+        $code = $LASTEXITCODE
+        if ($null -eq $code) { $code = 0 }
+        return @{ exitCode = [int]$code; output = [string]$out }
+      } catch {
+        return @{ exitCode = -1; output = [string]$_.Exception.Message }
+      } finally {
+        $ErrorActionPreference = $oldEap
+      }
+    }
+
+    function Remove-LegacyRunValue {
+      try {
+        $props = Get-ItemProperty -Path $runKey -ErrorAction SilentlyContinue
+        if ($null -ne $props -and $props.PSObject.Properties.Name -contains $valueName) {
+          Remove-ItemProperty -Path $runKey -Name $valueName -ErrorAction Stop
+          return $true
+        }
+      } catch { }
+      return $false
+    }
+
+    function Set-LegacyRunValue {
+      $runValue = '"' + $wscript + '" //B //Nologo "' + $vbsPath + '"'
+      $old = $null
+      try {
+        $props = Get-ItemProperty -Path $runKey -ErrorAction SilentlyContinue
+        if ($null -ne $props -and $props.PSObject.Properties.Name -contains $valueName) { $old = [string]$props.$valueName }
+      } catch { }
+      if ($old -eq $runValue) { return $false }
+      Set-ItemProperty -Path $runKey -Name $valueName -Value $runValue -ErrorAction Stop
+      return $true
+    }
+
+    function Ensure-WorkerTask {
+      $vbsSame = $false
+      if ([System.IO.File]::Exists($vbsPath)) {
+        try { $vbsSame = ([System.IO.File]::ReadAllText($vbsPath) -ceq $vbsText) } catch { $vbsSame = $false }
+      }
+      $vbsChanged = $false
+      if (-not $vbsSame) {
+        [System.IO.File]::WriteAllText($vbsPath, $vbsText, [System.Text.Encoding]::Unicode)
+        $vbsChanged = $true
+      }
+      $userId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+      if ([string]::IsNullOrWhiteSpace($userId)) { $userId = [string]$env:USERDOMAIN + '\' + [string]$env:USERNAME }
+      $escUser = [System.Security.SecurityElement]::Escape([string]$userId)
+      $escWscript = [System.Security.SecurityElement]::Escape([string]$wscript)
+      $escVbs = [System.Security.SecurityElement]::Escape([string]$vbsPath)
+      $escTask = [System.Security.SecurityElement]::Escape([string]$taskName)
+      $xmlLines = @(
+        '<?xml version="1.0" encoding="UTF-16"?>',
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
+        '  <RegistrationInfo>',
+        ('    <Description>SuperFish remote station worker (' + $escTask + ')</Description>'),
+        '  </RegistrationInfo>',
+        '  <Triggers>',
+        '    <LogonTrigger>',
+        '      <Enabled>true</Enabled>',
+        ('      <UserId>' + $escUser + '</UserId>'),
+        '    </LogonTrigger>',
+        '  </Triggers>',
+        '  <Principals>',
+        '    <Principal id="Author">',
+        ('      <UserId>' + $escUser + '</UserId>'),
+        '      <LogonType>InteractiveToken</LogonType>',
+        '      <RunLevel>LeastPrivilege</RunLevel>',
+        '    </Principal>',
+        '  </Principals>',
+        '  <Settings>',
+        '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>',
+        '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>',
+        '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>',
+        '    <AllowHardTerminate>true</AllowHardTerminate>',
+        '    <StartWhenAvailable>true</StartWhenAvailable>',
+        '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>',
+        '    <AllowStartOnDemand>true</AllowStartOnDemand>',
+        '    <Enabled>true</Enabled>',
+        '    <Hidden>false</Hidden>',
+        '    <RunOnlyIfIdle>false</RunOnlyIfIdle>',
+        '    <WakeToRun>false</WakeToRun>',
+        '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>',
+        '    <Priority>7</Priority>',
+        '  </Settings>',
+        '  <Actions Context="Author">',
+        '    <Exec>',
+        ('      <Command>' + $escWscript + '</Command>'),
+        ('      <Arguments>//B //Nologo &quot;' + $escVbs + '&quot;</Arguments>'),
+        '    </Exec>',
+        '  </Actions>',
+        '</Task>',
+        ''
+      )
+      $xmlText = ($xmlLines -join [string][char]10)
+      $sameXml = $false
+      if ([System.IO.File]::Exists($taskXmlPath)) {
+        try { $sameXml = ([System.IO.File]::ReadAllText($taskXmlPath) -ceq $xmlText) } catch { $sameXml = $false }
+      }
+      $q = Invoke-SchTasks @('/Query', '/TN', $taskName)
+      $taskExists = ($q.exitCode -eq 0)
+      $created = $false
+      if (-not ($taskExists -and $sameXml)) {
+        Write-TextAtomic $taskXmlPath $xmlText ([System.Text.Encoding]::Unicode)
+        $cr = Invoke-SchTasks @('/Create', '/TN', $taskName, '/XML', $taskXmlPath, '/F')
+        if ($cr.exitCode -ne 0) {
+          $crOut = ([string]$cr.output).Replace([string][char]13, ' ').Replace([string][char]10, ' ').Trim()
+          if ($crOut.Length -gt 200) { $crOut = $crOut.Substring(0, 200) }
+          throw ('SCHTASKS_CREATE_FAILED::exit=' + [string]$cr.exitCode + ' ' + $crOut)
+        }
+        $created = $true
+      }
+      return @{ created = $created; changed = ($created -or $vbsChanged); vbsChanged = $vbsChanged; taskName = $taskName; xmlPath = $taskXmlPath }
+    }
+
+    function Wait-WorkerFresh([long]$startedAtMs, [int]$attempts) {
+      for ($i = 0; $i -lt $attempts; $i++) {
+        Start-Sleep -Milliseconds 250
+        $w2 = Get-WorkerInfo $work
+        if ($w2.exists -and $w2.pidAlive -and $w2.alive) {
+          try {
+            $hbMs = [DateTimeOffset]::Parse([string]$w2.heartbeatAt).ToUnixTimeMilliseconds()
+            if ($hbMs -ge ($startedAtMs - 2000)) { return $w2 }
+          } catch { }
+        }
+      }
+      return $null
+    }
+
+    $taskEnsured = $false
+    $taskInfo = $null
+    $scheduleError = ''
+    $wmiError = ''
+    $waitAttempts = 40
+    if ($p.testWorkerWaitAttempts) {
+      try {
+        $n = [int]$p.testWorkerWaitAttempts
+        if ($n -ge 1 -and $n -le 80) { $waitAttempts = $n }
+      } catch { }
+    }
     try {
       $w = Get-WorkerInfo $work
       if ($w.exists -and $w.pid -gt 0 -and $w.pidAlive) {
@@ -772,39 +943,51 @@ function Invoke-Initialize($p) {
           $failed = $true
         }
       } else {
-        $argString = '"' + $workerPath + '" --root "' + $work + '"'
-        $startedAtMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-        # Detached start WITHOUT Start-Process -RedirectStandardOutput/-RedirectStandardError: on
-        # Windows those switches make PowerShell create the child with bInheritHandles=true, so
-        # the long-lived worker inherits the remote PowerShell/SSH stdout pipe and keeps the SSH
-        # channel open until it exits (blocking initialize for the full wall timeout). Instead,
-        # ShellExecute a hidden cmd.exe that redirects the worker's stdout/stderr into
-        # station/logs/worker.stdout.log and worker.host.stderr.log; cmd waits for the worker, but
-        # it is detached from the SSH pipe. Worker also writes its own worker.log/task logs.
-        $stdoutLog = Join-Path $stationDir 'logs\worker.host.stdout.log'
-        $stderrLog = Join-Path $stationDir 'logs\worker.host.stderr.log'
-        $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
-        $cmdInner = '"' + $nodeExe + '" "' + $workerPath + '" --root "' + $work + '" >> "' + $stdoutLog + '" 2>> "' + $stderrLog + '"'
-        $cmdArgs = '/d /s /c "' + $cmdInner + '"'
-        $sp = Start-Process -FilePath $cmdExe -ArgumentList $cmdArgs -WorkingDirectory $work -WindowStyle Hidden -PassThru
-        $fresh = $false
-        $startedWorkerPid = $null
-        for ($i = 0; $i -lt 30; $i++) {
-          Start-Sleep -Milliseconds 200
-          $w2 = Get-WorkerInfo $work
-          if ($w2.exists -and $w2.pidAlive -and $w2.alive) {
-            try {
-              $hbMs = [DateTimeOffset]::Parse([string]$w2.heartbeatAt).ToUnixTimeMilliseconds()
-              if ($hbMs -ge ($startedAtMs - 2000)) { $fresh = $true; $startedWorkerPid = $w2.pid; break }
-            } catch { }
+        $startedWorker = $null
+        $workerStartVia = ''
+        if ($p.registerAutostart -eq $true) {
+          try {
+            $taskInfo = Ensure-WorkerTask
+            $taskEnsured = $true
+            $runStartedAtMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            $runRes = Invoke-SchTasks @('/Run', '/TN', $taskName)
+            if ($runRes.exitCode -ne 0) {
+              $runOut = ([string]$runRes.output).Replace([string][char]13, ' ').Replace([string][char]10, ' ').Trim()
+              if ($runOut.Length -gt 160) { $runOut = $runOut.Substring(0, 160) }
+              throw ('SCHTASKS_RUN_FAILED::exit=' + [string]$runRes.exitCode + ' ' + $runOut)
+            }
+            $w2 = Wait-WorkerFresh $runStartedAtMs $waitAttempts
+            if ($null -eq $w2) { throw 'SCHEDULED_TASK_NO_HEARTBEAT::worker scheduled task run did not produce a fresh heartbeat' }
+            $startedWorker = $w2
+            $workerStartVia = 'scheduled task'
+          } catch {
+            $scheduleError = [string]$_.Exception.Message
           }
-          try { if ($sp.HasExited) { break } } catch { }
         }
-        if ($fresh) {
+        if ($null -eq $startedWorker -and $p.testDisableWmiFallback -eq $true) {
+          $wmiError = 'WMI_DISABLED_BY_TEST'
+        } elseif ($null -eq $startedWorker) {
+          try {
+            $wmiStartedAtMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+            $wmiRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $vbsCmd }
+            $wmiCode = -1
+            try { if ($null -ne $wmiRes) { $wmiCode = [int]$wmiRes.ReturnValue } } catch { $wmiCode = -1 }
+            if ($null -eq $wmiRes -or $wmiCode -ne 0) { throw ('WMI_CREATE_FAILED::return=' + [string]$wmiCode) }
+            $w2 = Wait-WorkerFresh $wmiStartedAtMs $waitAttempts
+            if ($null -eq $w2) { throw 'WMI_NO_HEARTBEAT::worker WMI start did not produce a fresh heartbeat' }
+            $startedWorker = $w2
+            $workerStartVia = 'wmi fallback'
+          } catch {
+            $wmiError = [string]$_.Exception.Message
+          }
+        }
+        if ($null -ne $startedWorker) {
           $hasChanged = $true
-          Add-Step 'worker' 'ok' ("worker started hidden pid=" + [string]$startedWorkerPid + "; fresh heartbeat observed")
+          Add-Step 'worker' 'ok' ("worker started via " + $workerStartVia + " pid=" + [string]$startedWorker.pid + "; fresh heartbeat observed")
         } else {
-          Add-Step 'worker' 'failed' 'worker process started but no fresh heartbeat was observed'
+          $errCombined = (($scheduleError + ' | ' + $wmiError).Replace([string][char]13, ' ').Replace([string][char]10, ' ').Trim())
+          if ($errCombined.Length -gt 300) { $errCombined = $errCombined.Substring(0, 300) }
+          Add-Step 'worker' 'failed' ('could not start worker: ' + $errCombined)
           $failed = $true
         }
       }
@@ -813,45 +996,35 @@ function Invoke-Initialize($p) {
       $failed = $true
       Add-Step 'worker' 'failed' 'could not start worker process'
     }
-  }
 
-  # 8) user-level logon autostart (HKCU Run, current user only) — optional, policy-denied => skipped
-  if (-not $failed) {
-    try {
-      if ($p.registerAutostart -ne $true) {
-        Add-Step 'autostart' 'skipped' 'autostart not requested'
-      } else {
-        $vbsPath = Join-Path $stationDir 'bin\start-worker-hidden.vbs'
-        $cmd = '"' + $nodeExe + '" "' + $workerPath + '" --root "' + $work + '"'
-        $vbsLine = 'sh.Run "' + $cmd.Replace('"', '""') + '", 0, False'
-        $vbsText = [string]::Join([string][char]13 + [string][char]10, @('Set sh = CreateObject("WScript.Shell")', $vbsLine))
-        $vbsExists = [System.IO.File]::Exists($vbsPath)
-        $vbsSame = $false
-        if ($vbsExists) { try { $vbsSame = ([System.IO.File]::ReadAllText($vbsPath) -ceq $vbsText) } catch { $vbsSame = $false } }
-        $valueName = 'SuperFishStation_' + $nodeId
-        $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
-        $runValue = '"' + $wscript + '" //B //Nologo "' + $vbsPath + '"'
-        $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-        $oldValue = $null
+    if (-not $failed) {
+      try {
+        if ($p.registerAutostart -ne $true) {
+          Add-Step 'autostart' 'skipped' 'autostart not requested'
+        } else {
+          if (-not $taskEnsured) {
+            $taskInfo = Ensure-WorkerTask
+            $taskEnsured = $true
+          }
+          $legacyRemoved = Remove-LegacyRunValue
+          if ($taskInfo.changed -or $legacyRemoved) {
+            $hasChanged = $true
+            Add-Step 'autostart' 'ok' ("scheduled task ONLOGON registered (" + $taskName + ", wscript hidden launcher)" + $(if ($legacyRemoved) { '; legacy HKCU Run removed' } else { '' }))
+          } else {
+            Add-Step 'autostart' 'skipped' ("scheduled task ONLOGON already registered; unchanged (" + $taskName + ")")
+          }
+        }
+      } catch {
+        $autoErr = ([string]$_.Exception.Message).Replace([string][char]13, ' ').Replace([string][char]10, ' ').Trim()
+        if ($autoErr.Length -gt 160) { $autoErr = $autoErr.Substring(0, 160) }
         try {
-          $props = Get-ItemProperty -Path $runKey -ErrorAction Stop
-          if ($props.PSObject.Properties.Name -contains $valueName) { $oldValue = [string]$props.$valueName }
-        } catch { $oldValue = $null }
-        $changedAuto = $false
-        if (-not $vbsSame) {
-          [System.IO.File]::WriteAllText($vbsPath, $vbsText, [System.Text.Encoding]::Unicode)
-          $changedAuto = $true
+          $changedRun = Set-LegacyRunValue
+          if ($changedRun) { $hasChanged = $true }
+          Add-Step 'autostart' 'ok' ("Task Scheduler unavailable (" + $autoErr + "); fallback HKCU Run registered for current user (" + $valueName + ")")
+        } catch {
+          Add-Step 'autostart' 'skipped' ("autostart registration unavailable (Task Scheduler and HKCU Run failed); worker does not survive logout/reboot")
         }
-        if ($oldValue -ne $runValue) {
-          Set-ItemProperty -Path $runKey -Name $valueName -Value $runValue -ErrorAction Stop
-          $changedAuto = $true
-        }
-        if ($changedAuto) { $hasChanged = $true; Add-Step 'autostart' 'ok' 'per-user logon autostart registered (HKCU Run, hidden wscript launcher)' }
-        else { Add-Step 'autostart' 'skipped' 'per-user logon autostart already registered; unchanged' }
       }
-    } catch {
-      _ = $_
-      Add-Step 'autostart' 'skipped' 'HKCU Run autostart is unavailable or denied; worker was started for this session only'
     }
   }
 
@@ -1048,21 +1221,50 @@ function Invoke-RemoveAutostart($p) {
   $work = Normalize-WorkDir ([string]$p.workDir)
   $nodeId = [string]$p.nodeId
   if ($nodeId -notmatch '^[A-Za-z0-9_.:-]{1,128}$') { Throw-Coded 'INVALID_STATION_ID' 'nodeId is invalid' }
+  $taskName = Get-StationTaskName $nodeId
   $removed = $false
+  $taskDeleteExit = $null
+  # 1) scheduled task (idempotent: deleting a non-existent task just yields a non-zero exit)
+  try {
+    $schtasksExe = Join-Path $env:SystemRoot 'System32\schtasks.exe'
+    if ($p.testSchtasksExe) {
+      try {
+        $candSched = Assert-OptionalWinPath ([string]$p.testSchtasksExe) 'INVALID_STATION_SCHEDULER' 'testSchtasksExe'
+        if ($candSched -and [System.IO.File]::Exists($candSched)) { $schtasksExe = $candSched }
+      } catch { }
+    }
+    $oldEap = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = 'Continue'
+      $out = (& $schtasksExe /Delete /TN $taskName /F 2>&1 | Out-String)
+      $code = $LASTEXITCODE
+      if ($null -ne $code) { $taskDeleteExit = [int]$code }
+      if ($taskDeleteExit -eq 0) { $removed = $true }
+    } finally {
+      $ErrorActionPreference = $oldEap
+    }
+  } catch {
+    $taskDeleteExit = -1
+  }
+  # 2) legacy HKCU Run value (only our exact value name)
+  $runRemoved = $false
   try {
     $valueName = 'SuperFishStation_' + $nodeId
     $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     $props = Get-ItemProperty -Path $runKey -ErrorAction SilentlyContinue
     if ($null -ne $props -and $props.PSObject.Properties.Name -contains $valueName) {
       Remove-ItemProperty -Path $runKey -Name $valueName -ErrorAction Stop
+      $runRemoved = $true
       $removed = $true
     }
   } catch { }
+  # 3) our hidden VBS launcher
+  $vbsRemoved = $false
   try {
     $vbsPath = Join-Path (Join-Path $work 'station\bin') 'start-worker-hidden.vbs'
-    if ([System.IO.File]::Exists($vbsPath)) { [System.IO.File]::Delete($vbsPath); $removed = $true }
+    if ([System.IO.File]::Exists($vbsPath)) { [System.IO.File]::Delete($vbsPath); $vbsRemoved = $true; $removed = $true }
   } catch { }
-  return @{ removed = $removed; nodeId = $nodeId }
+  return @{ removed = $removed; nodeId = $nodeId; taskName = $taskName; taskDeleteExit = $taskDeleteExit; runRemoved = $runRemoved; vbsRemoved = $vbsRemoved }
 }
 
 try {

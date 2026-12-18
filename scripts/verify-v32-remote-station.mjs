@@ -33,8 +33,8 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -2284,6 +2284,306 @@ await test("T8. file-staged transport: scp upload of large request, tiny stdin {
     eq(res.code, "SSH_AUTH_FAILED");
     eq(h.state.mainCalls.length, 0, "main ssh not called when scp upload fails");
     eq(h.state.cleanupCalls.length, 0);
+  }
+});
+
+// ── T9: real local PowerShell script + fake schtasks.exe (no real Task Scheduler/HKCU/remote) ──
+await test("T9. PS worker scheduling via fake schtasks: task XML/VBS, idempotent skip, no restart when alive, restart after death, no-heartbeat failure, remove_autostart cleanup", async () => {
+  mkdirSync(join(PLUGIN_DIR, ".tmp"), { recursive: true });
+  const psRoot = mkdtempSync(join(PLUGIN_DIR, ".tmp", "sf-station-ps-"));
+  const tempProfile = join(psRoot, "profile");
+  const fakeDshPath = join(psRoot, "fake-dsh.mjs");
+  const fakeKeeperPath = join(psRoot, "fake-keeper.mjs");
+  const fakeSchtasksPath = join(psRoot, "fake-schtasks.mjs");
+  const fakeSchtasksCmdPath = join(psRoot, "fake-schtasks.cmd");
+  const statePath = join(psRoot, "scheduler-state.json");
+  const workDir = join(psRoot, "station-root");
+  const nodeId = "stn_test_sched_0001";
+  const keepers = new Set();
+  const requestFiles = [];
+  let psSeq = 0;
+  const isPidAlive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const killKeeper = (pid) => {
+    try {
+      process.kill(pid);
+    } catch {
+      /* already dead */
+    }
+  };
+  const waitPidDead = async (pid) => {
+    for (let i = 0; i < 40; i += 1) {
+      if (!isPidAlive(pid)) return true;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return !isPidAlive(pid);
+  };
+  try {
+    mkdirSync(join(tempProfile, ".dsh"), { recursive: true });
+    mkdirSync(join(tempProfile, "AppData", "Local"), { recursive: true });
+    mkdirSync(join(tempProfile, "AppData", "Roaming"), { recursive: true });
+    writeFileSync(join(tempProfile, ".dsh", ".credentials.yaml"), "refs: {}\n", "utf8");
+    writeFileSync(fakeDshPath, [
+      "import fs from 'node:fs';",
+      "import path from 'node:path';",
+      "const a = process.argv.slice(2);",
+      "if (a.includes('--version')) { process.stdout.write('0.3.0-rc.4\\n'); process.exit(0); }",
+      "if (a.includes('--dump-default-config')) {",
+      "  const profile = a[a.indexOf('--profile') + 1];",
+      "  const dir = path.join(process.env.DSH_HOME, 'profiles', profile);",
+      "  fs.mkdirSync(dir, { recursive: true });",
+      "  fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name: 'dsh-profile-' + profile, private: true, dependencies: {}, dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-headless'] } } }, null, 2));",
+      "  process.exit(0);",
+      "}",
+      "if (a.includes('--dump-config')) { process.stdout.write('id: credentials\\nprovider: deepseek-official\\nmodel: deepseek-flash\\n'); process.exit(0); }",
+      "process.exit(2);",
+    ].join("\n"), "utf8");
+    writeFileSync(fakeKeeperPath, [
+      "import fs from 'node:fs';",
+      "import path from 'node:path';",
+      "const wd = process.argv[2]; const nid = process.argv[3];",
+      "const stateDir = path.join(wd, 'station', 'state'); fs.mkdirSync(stateDir, { recursive: true });",
+      "const file = path.join(stateDir, 'worker.json'); const startedAt = new Date().toISOString();",
+      "function tick() {",
+      "  try { const payload = { nodeId: nid, pid: process.pid, version: '1.0.0', startedAt, heartbeatAt: new Date().toISOString(), currentTaskId: null, state: 'idle' };",
+      "    const tmp = file + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(payload)); fs.renameSync(tmp, file); } catch {}",
+      "}",
+      "tick(); const iv = setInterval(tick, 200);",
+      "setTimeout(() => { clearInterval(iv); process.exit(0); }, 120000);",
+    ].join("\n"), "utf8");
+    writeFileSync(fakeSchtasksPath, [
+      "import fs from 'node:fs';",
+      "import { spawn } from 'node:child_process';",
+      "const statePath = process.env.SF_FAKE_SCHTASKS_STATE;",
+      "const args = process.argv.slice(2);",
+      "function load() { try { return JSON.parse(fs.readFileSync(statePath, 'utf8')); } catch { return { taskCreated: false, taskName: '', xmlContent: '', createdCount: 0, runCount: 0, deleteCount: 0, calls: [] }; } }",
+      "function save(s) { fs.writeFileSync(statePath, JSON.stringify(s)); }",
+      "const s = load(); s.calls = Array.isArray(s.calls) ? s.calls : []; s.calls.push(args.slice());",
+      "const get = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : ''; };",
+      "if (args[0] === '/Query') { save(s); process.exit(s.taskCreated && get('/TN') === s.taskName ? 0 : 1); }",
+      "if (args[0] === '/Create') { const tn = get('/TN'); const xml = get('/XML'); let content = ''; try { content = fs.readFileSync(xml, 'utf16le').replace(/^\\uFEFF/, ''); } catch {} s.taskName = tn; s.xmlPath = xml; s.xmlContent = content; s.taskCreated = true; s.createdCount = (s.createdCount ?? 0) + 1; save(s); process.exit(0); }",
+      "if (args[0] === '/Run') { s.runCount = (s.runCount ?? 0) + 1; save(s); if (s.mode !== 'noStart') { const c = spawn(process.execPath, [process.env.SF_FAKE_KEEPER, process.env.SF_FAKE_WORKDIR, process.env.SF_FAKE_NODEID], { detached: true, stdio: 'ignore', env: process.env, windowsHide: true }); c.unref(); } process.exit(0); }",
+      "if (args[0] === '/Delete') { const tn = get('/TN'); const had = s.taskCreated && tn === s.taskName; s.deleteCount = (s.deleteCount ?? 0) + 1; if (had) { s.taskCreated = false; save(s); process.exit(0); } save(s); process.exit(1); }",
+      "save(s); process.exit(1);",
+    ].join("\n"), "utf8");
+    writeFileSync(fakeSchtasksCmdPath, `@echo off\r\n"${process.execPath}" "${fakeSchtasksPath}" %*\r\n`, "utf8");
+
+    const resetScheduler = (mode = "ok") => {
+      writeFileSync(statePath, JSON.stringify({ mode, taskName: "", xmlPath: "", xmlContent: "", createdCount: 0, runCount: 0, deleteCount: 0, calls: [] }), "utf8");
+    };
+    const readScheduler = () => JSON.parse(readFileSync(statePath, "utf8"));
+    const workerSource = readFileSync(join(PLUGIN_DIR, "lib", "station-worker.mjs"));
+    const workerSha = createHash("sha256").update(workerSource).digest("hex");
+    const makePayload = (wd, nid, extra = {}) => {
+      const creds = join(tempProfile, ".dsh", ".credentials.yaml");
+      return {
+        workDir: wd,
+        nodeId: nid,
+        profile: "superfish-station",
+        nodeExe: process.execPath,
+        dshEntry: fakeDshPath,
+        dshHome: join(wd, "home"),
+        credentialsPath: creds,
+        patchContent: buildStationProfilePatch(creds),
+        workerSourceBase64: workerSource.toString("base64"),
+        workerSha256: workerSha,
+        workerVersion: "1.0.0",
+        taskTimeoutMs: 900000,
+        registerAutostart: true,
+        testSchtasksExe: fakeSchtasksCmdPath,
+        testWorkerWaitAttempts: 12,
+        ...extra,
+      };
+    };
+    const invokePs = (payload) => {
+      const reqPath = join(tmpdir(), `sf-station-${randomBytes(16).toString("hex")}.json`);
+      requestFiles.push(reqPath);
+      writeFileSync(reqPath, JSON.stringify({ ...payload, stationScript: getStationRemoteScript() }), "utf8");
+      const env = {
+        ...process.env,
+        USERPROFILE: tempProfile,
+        APPDATA: join(tempProfile, "AppData", "Roaming"),
+        LOCALAPPDATA: join(tempProfile, "AppData", "Local"),
+        SF_FAKE_SCHTASKS_STATE: statePath,
+        SF_FAKE_WORKDIR: workDir,
+        SF_FAKE_NODEID: nodeId,
+        SF_FAKE_KEEPER: fakeKeeperPath,
+      };
+      // Use file-backed stdout/stderr instead of pipes: the fake scheduled-task keeper is a
+      // long-lived detached process that may inherit the stdout handle; with pipes spawnSync would
+      // wait for pipe EOF until its timeout even though PowerShell already exited.
+      const outFile = join(psRoot, `ps-out-${++psSeq}.log`);
+      const errFile = join(psRoot, `ps-err-${psSeq}.log`);
+      const outFd = openSync(outFile, "w");
+      const errFd = openSync(errFile, "w");
+      let r;
+      try {
+        r = spawnSync("powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", buildStationBootstrapEncodedCommand()], {
+          input: JSON.stringify({ inputPath: reqPath }),
+          encoding: "utf8",
+          env,
+          timeout: 90000,
+          windowsHide: true,
+          stdio: ["pipe", outFd, errFd],
+        });
+      } finally {
+        try {
+          closeSync(outFd);
+          closeSync(errFd);
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        rmSync(reqPath, { force: true });
+      } catch {
+        /* ignore */
+      }
+      if (r.error) throw r.error;
+      const psStdout = readFileSync(outFile, "utf8");
+      const psStderr = readFileSync(errFile, "utf8");
+      const markers = psStdout.split(/\r?\n/).filter((l) => l.startsWith("SF_STATION_JSON:"));
+      if (markers.length === 0) {
+        console.error("T9 PowerShell stderr tail:", psStderr.slice(0, 1200));
+        throw new Error(`T9 PS harness returned no marker (exit=${String(r.status)})`);
+      }
+      return JSON.parse(markers[markers.length - 1].slice("SF_STATION_JSON:".length));
+    };
+
+    // 1) first initialize creates the ONLOGON scheduled task + VBS and runs it; keeper heartbeat fresh
+    resetScheduler("ok");
+    const payload = makePayload(workDir, nodeId);
+    const r1 = invokePs({ op: "initialize", ...payload });
+    ok(r1.ok === true, `T9 init1 ok: ${r1.ok ? "" : `${r1.code} ${r1.message}`}`);
+    if (!r1.ok) throw new Error("T9 init1 failed");
+    eq(r1.data.ready, true, "T9 init1 ready");
+    eq(r1.data.changed, true, "T9 init1 changed");
+    const step1 = (name) => r1.data.steps.find((s) => s.name === name);
+    eq(step1("worker").status, "ok");
+    ok(step1("worker").detail.includes("scheduled task") && step1("worker").detail.includes("fresh heartbeat"), `T9 worker step: ${step1("worker").detail}`);
+    eq(step1("autostart").status, "ok");
+    ok(step1("autostart").detail.includes("scheduled task ONLOGON registered") && step1("autostart").detail.includes("SuperFishStation_"), `T9 autostart step: ${step1("autostart").detail}`);
+    const st1 = readScheduler();
+    eq(st1.taskName, `SuperFishStation_${nodeId}`);
+    eq(st1.createdCount, 1, "T9 one /Create");
+    eq(st1.runCount, 1, "T9 one /Run");
+    ok(st1.xmlContent.includes("<LogonTrigger>") && st1.xmlContent.includes("<Enabled>true</Enabled>"), "T9 task XML has enabled logon trigger");
+    ok(st1.xmlContent.includes("<LogonType>InteractiveToken</LogonType>") && st1.xmlContent.includes("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+    ok(st1.xmlContent.includes("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"), "T9 task has no execution time limit");
+    ok(st1.xmlContent.includes("wscript.exe") && st1.xmlContent.includes("//B //Nologo &quot;") && st1.xmlContent.includes("start-worker-hidden.vbs&quot;"), "T9 task action uses hidden wscript launcher");
+    const vbsPath = join(workDir, "station", "bin", "start-worker-hidden.vbs");
+    ok(existsSync(vbsPath), "T9 VBS launcher written");
+    const vbsText = readFileSync(vbsPath, "utf16le").replace(/^\uFEFF/, "");
+    ok(vbsText.includes("Set sh = CreateObject(\"WScript.Shell\")") && vbsText.includes("sh.CurrentDirectory = ") && vbsText.includes("worker.mjs") && vbsText.includes("--root"), "T9 VBS sets cwd and runs worker hidden");
+    const workerStatePath = join(workDir, "station", "state", "worker.json");
+    const w1 = JSON.parse(readFileSync(workerStatePath, "utf8"));
+    keepers.add(w1.pid);
+    ok(isPidAlive(w1.pid), "T9 fake scheduled-task keeper is alive");
+
+    // 2) second initialize while worker alive: task exists & definition unchanged -> no Create/Run; worker skipped
+    const r2 = invokePs({ op: "initialize", ...payload });
+    ok(r2.ok === true, "T9 init2 ok");
+    eq(r2.data.ready, true);
+    eq(r2.data.changed, false, "T9 init2 changed=false");
+    const wStep2 = r2.data.steps.find((s) => s.name === "worker");
+    const aStep2 = r2.data.steps.find((s) => s.name === "autostart");
+    eq(wStep2.status, "skipped");
+    ok(wStep2.detail.includes("already running") && wStep2.detail.includes(`pid=${w1.pid}`), `T9 init2 worker skipped: ${wStep2.detail}`);
+    eq(aStep2.status, "skipped");
+    ok(aStep2.detail.includes("already registered"), `T9 init2 autostart skipped: ${aStep2.detail}`);
+    const st2 = readScheduler();
+    eq(st2.createdCount, 1, "T9 task exists+same XML -> no re-create");
+    eq(st2.runCount, 1, "T9 already-running worker -> no second /Run");
+    eq(JSON.parse(readFileSync(workerStatePath, "utf8")).pid, w1.pid, "T9 same worker pid, no duplicate");
+
+    // 3) worker dead -> task definition unchanged (Create skipped) but /Run restarts it
+    killKeeper(w1.pid);
+    ok(await waitPidDead(w1.pid), "T9 first keeper stopped");
+    keepers.delete(w1.pid);
+    await new Promise((r) => setTimeout(r, 300));
+    const r3 = invokePs({ op: "initialize", ...payload });
+    ok(r3.ok === true, "T9 init3 ok");
+    eq(r3.data.ready, true);
+    eq(r3.data.changed, true, "T9 init3 changed=true (worker re-started)");
+    const wStep3 = r3.data.steps.find((s) => s.name === "worker");
+    eq(wStep3.status, "ok");
+    ok(wStep3.detail.includes("scheduled task"), `T9 init3 worker restarted: ${wStep3.detail}`);
+    const st3 = readScheduler();
+    eq(st3.createdCount, 1, "T9 task definition unchanged -> /Create skipped");
+    eq(st3.runCount, 2, "T9 /Run used again after worker death");
+    const w3 = JSON.parse(readFileSync(workerStatePath, "utf8"));
+    keepers.add(w3.pid);
+    ok(w3.pid !== w1.pid && isPidAlive(w3.pid), "T9 new keeper pid after restart");
+
+    // 4) no fresh heartbeat + WMI disabled (test seam): honest failed step, ready=false
+    killKeeper(w3.pid);
+    await waitPidDead(w3.pid);
+    keepers.delete(w3.pid);
+    const workDir2 = join(psRoot, "station-nostart");
+    const nodeId2 = "stn_test_sched_nostart";
+    const station1SchedulerState = readScheduler();
+    resetScheduler("noStart");
+    const payload2 = makePayload(workDir2, nodeId2, { testWorkerWaitAttempts: 2, testDisableWmiFallback: true });
+    const r4 = invokePs({ op: "initialize", ...payload2 });
+    ok(r4.ok === true, `T9 no-heartbeat initialize returns structured steps: ${r4.ok ? "" : `${r4.code} ${r4.message}`}`);
+    eq(r4.data.ready, false, "T9 no fresh heartbeat -> ready false");
+    const wStep4 = r4.data.steps.find((s) => s.name === "worker");
+    eq(wStep4.status, "failed");
+    ok(wStep4.detail.includes("SCHEDULED_TASK_NO_HEARTBEAT") && wStep4.detail.includes("WMI_DISABLED_BY_TEST"), `T9 no-heartbeat step detail: ${wStep4.detail}`);
+    ok(r4.data.steps.some((s) => s.status === "failed"), "T9 failed steps reported");
+    eq(r4.data.steps.some((s) => s.name === "autostart"), false, "T9 autostart step not faked after worker failure");
+    // restore station 1 scheduler state (the noStart scenario reused the shared fake state file)
+    writeFileSync(statePath, JSON.stringify(station1SchedulerState), "utf8");
+
+    // 5) remove_autostart deletes our scheduled task + VBS; idempotent second call; no unrelated task touched
+    const beforeRemove = readScheduler();
+    eq(beforeRemove.taskCreated, true);
+    const r5 = invokePs({ op: "remove_autostart", workDir, nodeId, testSchtasksExe: fakeSchtasksCmdPath });
+    ok(r5.ok === true, `T9 remove_autostart ok: ${r5.ok ? "" : `${r5.code} ${r5.message}`}`);
+    eq(r5.data.taskName, `SuperFishStation_${nodeId}`);
+    eq(r5.data.taskDeleteExit, 0, "T9 fake schtasks /Delete exit 0");
+    eq(r5.data.removed, true);
+    eq(r5.data.vbsRemoved, true);
+    ok(!existsSync(vbsPath), "T9 VBS deleted by remove_autostart");
+    const st5 = readScheduler();
+    eq(st5.taskCreated, false, "T9 scheduled task marked deleted");
+    eq(st5.deleteCount, 1);
+    ok(st5.calls.some((c) => c[0] === "/Delete" && c.includes("/TN") && c.includes(`SuperFishStation_${nodeId}`) && c.includes("/F")), "T9 delete targeted only our task name with /F");
+    const r6 = invokePs({ op: "remove_autostart", workDir, nodeId, testSchtasksExe: fakeSchtasksCmdPath });
+    ok(r6.ok === true, "T9 second remove_autostart ok (idempotent)");
+    eq(r6.data.removed, false);
+    eq(r6.data.taskDeleteExit, 1, "T9 non-existent task delete exit 1 ignored");
+    eq(readScheduler().deleteCount, 2);
+  } finally {
+    for (const pid of keepers) {
+      killKeeper(pid);
+    }
+    // best-effort kill a keeper recorded on disk if it was not tracked above
+    try {
+      const wf = JSON.parse(readFileSync(join(workDir, "station", "state", "worker.json"), "utf8"));
+      if (wf && Number.isInteger(wf.pid)) killKeeper(wf.pid);
+    } catch {
+      /* ignore */
+    }
+    for (const f of requestFiles) {
+      try {
+        rmSync(f, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+    await new Promise((r) => setTimeout(r, 250));
+    try {
+      rmSync(psRoot, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+    } catch {
+      /* ignore transient Windows handles */
+    }
   }
 });
 
