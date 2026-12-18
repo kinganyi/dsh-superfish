@@ -1,6 +1,6 @@
 # 技术架构
 
-> 适用版本：`dsh-superfish@2.9.1`（代码状态 v3.1-feedback，2026-12-17）。
+> 适用版本：`dsh-superfish@2.11.0`（2.11.0 整合分支，2026-12-19）。
 > 本文给出整体架构、数据层、每个能力对应的模块与机制、权限模型与验证体系。
 
 ## 1. 形态与约束
@@ -42,7 +42,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 
 ## 3. 数据层
 
-**25 份 SQL 迁移**：`control` 14 份、`memory` 8 份、`corpus` 3 份。全部由 `src/storage/migrator.ts` 启动时按版本前向迁移。
+**26 份 SQL 迁移**：`control` 15 份、`memory` 8 份、`corpus` 3 份。全部由 `src/storage/migrator.ts` 启动时按版本前向迁移。
 
 ### 3.1 `control.sqlite`（治理与运行控制）
 
@@ -181,7 +181,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 - 推进小组与提问：`superfish_post_steering`、`superfish_read_steering`、`superfish_answer_question`、`superfish_escalate_question`、`superfish_notify`
 - 会话编排：`superfish_session_list`、`superfish_session_spawn`、`superfish_session_status`、`superfish_session_wake`、`superfish_spawn_project_session`
 
-**13 个路由模块**（`src/host/routes/*`）：`projects-routes`、`projects-kr-routes`、`projects-patrol-routes`、`bots-functions-routes`、`memory-vault-routes`、`corpus-ingest-routes`、`corpus-storage-routes`、`evolution-analysis-routes`、`sessions-rooms-routes`、`attention-routes`、`home-routes`、`library-routes`、`settings-executors-routes`；写操作与敏感读一律 owner 强鉴权，四格留痕。
+**14 个路由模块**（`src/host/routes/*`）：`projects-routes`、`projects-kr-routes`、`projects-patrol-routes`、`bots-functions-routes`、`memory-vault-routes`、`corpus-ingest-routes`、`corpus-storage-routes`、`evolution-analysis-routes`、`sessions-rooms-routes`、`attention-routes`、`home-routes`、`library-routes`、`settings-executors-routes`、`stations-routes`；写操作与敏感读一律 owner 强鉴权，四格留痕。
 
 另有 `channel-notifier.ts`（渠道通知，受外发策略约束）、`external-executor-runner.ts`（外部执行器，受控写）、`llm-runtime-helper.ts`（走宿主 `ctx.llm`，不内置密钥）。
 
@@ -224,7 +224,7 @@ node scripts/typecheck.mjs          # tsc 6 严格类型检查
 node scripts/build.mjs              # tsdown 三入口打包 + 写入 lib/build-stamp.json
 node scripts/build-artifact-check.mjs  # 产物指纹与源码对齐
 node scripts/boundary-check.mjs     # 五条硬边界静态守卫
-node scripts/verify-all.mjs         # 全量门禁（32 组验证脚本 × 2 + 5 项共享门禁 = 69 项，双运行时）
+node scripts/verify-all.mjs         # 全量门禁（34 组验证脚本 × 2 + 5 项共享门禁 = 73 项，双运行时）
 ```
 
 - `verify-all.mjs` 在**系统 Node** 与 **DSH Electron 自带 Node** 两个运行时上分别跑，缺第二运行时默认 fail-closed。

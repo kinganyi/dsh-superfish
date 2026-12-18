@@ -50,12 +50,12 @@ const andThen = async (fn) => {
 
 try {
   const e = h.engine;
-  const project = value(e.createProject({ key: "coast", name: "海岸", type: "code" }, "owner"));
+  const project = value(e.createProject({ key: "example-project", name: "示例项目", type: "code" }, "owner"));
   const other = value(e.createProject({ key: "second", name: "外部", type: "code" }, "owner"));
   const projectId = project.projectId;
-  const workerBot = value(e.createBot({ name: "河流", whenText: "设计" }, "owner")).botId;
-  const pm = value(e.createBot({ name: "远洋", whenText: "PM" }, "owner")).botId;
-  const stream = value(e.createStream({ projectKey: project.key, name: "体验", actorId: "owner" }));
+  const workerBot = value(e.createBot({ name: "示例执行成员", whenText: "设计" }, "owner")).botId;
+  const pm = value(e.createBot({ name: "示例项目经理", whenText: "PM" }, "owner")).botId;
+  const stream = value(e.createStream({ projectKey: project.key, name: "项目交付", actorId: "owner" }));
   const bind = async (p, sessionId, botId, role, streamId) => {
     const sessionTitle = sessionId + " 事务";
     const s = value(e.upsertSession({ host: "dsh", sessionId, botId, title: sessionTitle, projectId: p.projectId, status: "active", streamId }));
@@ -93,20 +93,20 @@ try {
   assert.equal((await get("/history?id=" + id)).length, 2);
 
   value(e.ingestVaultBatch({ sourceKind: "markdown", sourceLabel: "测试", files: [
-    { relPath: "手册/航线.md", aiVisible: true, content: "# 航线\n\n测试手册" },
+    { relPath: "项目文档/项目说明.md", aiVisible: true, content: "# 项目说明\n\n测试文档" },
   ], actorId: "owner" }));
   const doc = (await projectView()).sources.find(s => s.kind === "vault");
   assert.ok(doc);
   const linked = await post({ ...add, input: { kind: "document", title: doc.title, location: doc.location,
     ref: { kind: "vault", id: doc.id } } });
   assert.equal((await lookup(linked.id)).refState, "current");
-  assert.equal((await search(cid, "航线")).length, 1);
+  assert.equal((await search(cid, "项目说明")).length, 1);
   e.storage.setVaultDocAiVisible(doc.id, false);
-  assert.equal((await search(cid, "航线")).length, 0);
+  assert.equal((await search(cid, "项目说明")).length, 0);
   e.storage.setVaultDocAiVisible(doc.id, true);
   e.storage.memoryDb.prepare("UPDATE vault_doc SET current_version=current_version+1 WHERE doc_id=?").run(doc.id);
   assert.equal((await lookup(linked.id)).refState, "changed");
-  assert.equal((await search(cid, "航线")).length, 0);
+  assert.equal((await search(cid, "项目说明")).length, 0);
   e.storage.memoryDb.prepare("UPDATE vault_doc SET presence='missing' WHERE doc_id=?").run(doc.id);
   assert.equal((await lookup(linked.id)).refState, "missing");
 
@@ -148,12 +148,12 @@ try {
     type: "user/message", seq, surfaceOp: "append",
     data: { id: "m" + seq, role: "user", source: { kind: "user", rpcId: "ui-" + seq }, content: [{ type: "text", text }] },
   });
-  send("工作目录：/srv/coast", 2);
-  await andThen(async () => (await projectView()).items.find(i => i.location === "/srv/coast"));
+  send("工作目录：/srv/project", 2);
+  await andThen(async () => (await projectView()).items.find(i => i.location === "/srv/project"));
   const db = e.storage.controlDb;
   if ((await get()).supported) {
-    send("生产服务器：192.0.2.8 账号：tide 密码：" + secret, 3);
-    const c = await andThen(async () => (await get()).items.find(i => i.account === "tide"));
+    send("生产服务器：192.0.2.8 账号：tester 密码：" + secret, 3);
+    const c = await andThen(async () => (await get()).items.find(i => i.account === "tester"));
     assert.ok(!c.links[0].shared && c.sessionId === cid);
     assert.equal((await read(cid, c.id)).secret, secret);
     assert.equal((await reveal(c)).secret, secret);
@@ -162,10 +162,10 @@ try {
     assert.ok(reads.some(r => r.actor.includes(session.sessionUid)));
     assert.ok(!JSON.stringify(reads).includes(secret));
     assert.equal((await request("/reads?id=" + c.id, undefined, guest)).ok, false);
-    assert.equal((await search(cid, "tide"))[0].credentialRef, "sfcred://" + c.id);
+    assert.equal((await search(cid, "tester"))[0].credentialRef, "sfcred://" + c.id);
     assert.equal((await read(sibling, c.id)).ok, false);
     assert.equal((await read(external, c.id)).ok, false);
-    assert.equal((await get("/search?q=tide")).length, 0);
+    assert.equal((await get("/search?q=tester")).length, 0);
     const denyWrite = e.storage.createPolicy({ subjectKind: "bot", subjectId: pm, capability: "library.write",
       scopeKind: "global", scopeId: "*", effect: "deny", grantedBy: "owner" });
     assert.equal((await tool(cid, { ...suggestion, location: "/home/other" })).ok, false);
@@ -187,10 +187,10 @@ try {
     const veto = e.storage.createPolicy({ subjectKind: "bot", subjectId: workerBot, capability: "credential.read",
       scopeKind: "session", scopeId: sibling, effect: "deny", grantedBy: "owner" });
     assert.equal((await read(sibling, c.id)).ok, false);
-    assert.deepEqual(await search(sibling, "tide"), []);
+    assert.deepEqual(await search(sibling, "tester"), []);
     assert.equal((await search(sibling, "可安装")).length, 1);
     e.storage.revokePolicy(veto.policyId, "test");
-    assert.equal((await search(sibling, "tide")).length, 1);
+    assert.equal((await search(sibling, "tester")).length, 1);
     const inFlight = read(sibling, c.id);
     await act(await lookup(c.id), "share", { projectId, shared: false });
     assert.equal((await inFlight).ok, false, "concurrent revocation must win");
@@ -198,7 +198,7 @@ try {
     assert.equal((await read(external, c.id)).secret, secret);
     await act(await lookup(c.id), "grant", { projectId, readers: [members.find(m => m.botId === pm)] });
     const rotated = randomUUID();
-    send("生产服务器：192.0.2.8 账号：tide 密码：" + rotated, 4);
+    send("生产服务器：192.0.2.8 账号：tester 密码：" + rotated, 4);
     const revision = await andThen(async () => (await get()).items.find(i => i.conflict?.id === c.id));
     assert.equal(revision.conflict.projects, 2);
     assert.equal((await read(cid, revision.id)).ok, false);
@@ -208,7 +208,7 @@ try {
     assert.equal((await read(external, c.id)).secret, rotated);
     assert.equal(await globalItem(revision.id), undefined);
     await act(await lookup(c.id), "grant", { projectId, readers: [] });
-    await act(await lookup(c.id), "save", { input: { kind: "credential", title: "新版凭据", account: "tide", secret: next } });
+    await act(await lookup(c.id), "save", { input: { kind: "credential", title: "新版凭据", account: "tester", secret: next } });
     assert.equal((await read(cid, c.id)).ok, false, "rotation must drop writer privilege");
     assert.equal((await read(external, c.id)).secret, next);
     await act(await globalItem(c.id), "archive");

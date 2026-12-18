@@ -138,7 +138,7 @@ flowchart TB
 4. **客户端与宿主物理绝缘**：`src/client/**` 不 import 任何宿主或服务端模块；所有 `/superfish/api/*` 返回统一的单层 `ApiEnvelope`。
 5. **单进程三库**：`control.sqlite`（治理、项目、职能、审计）、`memory.sqlite`（记忆、知识库、认知图谱）、`corpus.sqlite`（语料，独立 Worker 单写）——三库分离、严禁跨库 `ATTACH`。
 
-**数据与一致性**：25 份 SQL 迁移（control 14 / memory 8 / corpus 3）；`sf_events` 事件哈希链；SQLite 约束与触发器兜底；中文 bigram FTS5；乐观锁以原始字节 SHA-256 判定；所有写操作可回溯、可备份。
+**数据与一致性**：26 份 SQL 迁移（control 15 / memory 8 / corpus 3）；`sf_events` 事件哈希链；SQLite 约束与触发器兜底；中文 bigram FTS5；乐观锁以原始字节 SHA-256 判定；所有写操作可回溯、可备份。
 
 更细的分层、每层职责、各能力的模块与数据表对照、权限模型见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
 

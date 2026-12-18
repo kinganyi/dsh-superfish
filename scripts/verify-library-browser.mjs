@@ -17,7 +17,7 @@ const seed = execFileSync(process.execPath, ["scripts/seed-companion-preview.mjs
 });
 const target = resolve(/Synthetic preview only: (.+)/.exec(seed)[1]);
 assert.equal(dirname(target), resolve(PLUGIN_DIR, ".tmp"));
-assert.ok(target.startsWith(resolve(PLUGIN_DIR, ".tmp", "tide-")));
+assert.ok(target.startsWith(resolve(PLUGIN_DIR, ".tmp", "project-library-")));
 const proc = spawn(process.execPath, ["scripts/preview-server.mjs", "--port", process.env.SF_QA_PORT || "41998",
   "--data-dir", target], { cwd: PLUGIN_DIR, windowsHide: true, stdio: ["ignore", "pipe", "inherit"] });
 const exit = once(proc, "exit");
@@ -77,9 +77,9 @@ try {
   await p.locator(".sfl-entry").filter({hasText:"外部测试账号"}).click();
   await wait("renamed");
   await button("引用已有");
-  await p.locator(".sfl-picker .sfl-entry").filter({hasText:"月相记录"}).click();
+  await p.locator(".sfl-picker .sfl-entry").filter({hasText:"验收标准"}).click();
   await p.locator("form.sfl-stack button[type=submit]").click();
-  await p.locator(".sfl-detail h2").filter({hasText:"月相记录"}).waitFor();
+  await p.locator(".sfl-detail h2").filter({hasText:"验收标准"}).waitFor();
   await click("查看来源");await wait("当前来源 · 只读");
   await p.keyboard.press("Escape");await button("新增资料");
   await p.getByPlaceholder("写一个容易找到的名字").fill("独立环境");
@@ -93,15 +93,15 @@ try {
   await p.keyboard.press("Escape");
   await p.goto(url + "?theme=dark");
   await p.locator(".sf-finder").click();
-  await p.getByLabel("联合检索关键词").fill("map-kit");
-  await wait("离线地图工具链");
+  await p.getByLabel("联合检索关键词").fill("tools-kit");
+  await wait("构建工具链");
   await p.keyboard.press("Enter");
-  await p.locator(".sfl-detail h2").filter({hasText:"离线地图工具链"}).waitFor();
+  await p.locator(".sfl-detail h2").filter({hasText:"构建工具链"}).waitFor();
   await p.setViewportSize({ width: 515, height: 710 });
   await button("返回列表");
-  await p.locator(".sfl-entry").filter({hasText:"观测站 · 登录账号"}).click();
+  await p.locator(".sfl-entry").filter({hasText:"测试服务器 · 登录账号"}).click();
   await button("管理凭据");
-  await p.locator('.sf-library[data-global=true] .sfl-detail h2').filter({hasText:"观测站 · 登录账号"}).waitFor();
+  await p.locator('.sf-library[data-global=true] .sfl-detail h2').filter({hasText:"测试服务器 · 登录账号"}).waitFor();
   assert.deepEqual(errors,[]);
   console.log("PASS real browser: multiline secret masking, cancel/resume, save, reveal, away+15s hide, project link, individual grant, edit without rotation, project navigation, source link+read, add/archive/restore");
 } finally {
