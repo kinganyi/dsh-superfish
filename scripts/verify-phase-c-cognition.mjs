@@ -1424,8 +1424,9 @@ await test("T8. Phase C3/C4 Function HTTP PATCH edit, publish->skills sync, 409 
     assert.equal(ownerPubNoEvidence.statusCode, 400, "publish without replay case / observed samples must be blocked");
     assert.equal(ownerPubNoEvidence.json?.ok, false);
     assert.equal(ownerPubNoEvidence.json?.error?.code, "ADMISSION_GATE_FAILED");
-    assert.match(String(ownerPubNoEvidence.json?.error?.message ?? ""), /replay=not_run/);
-    assert.match(String(ownerPubNoEvidence.json?.error?.message ?? ""), /no_regression=not_run/);
+    // The gate summary lists blocking gates in plain Chinese (no raw replay=… / no_regression=… tokens).
+    const ownerPubNoEvidenceMessage = String(ownerPubNoEvidence.json?.error?.message ?? "");
+    assert.match(ownerPubNoEvidenceMessage, /^未通过发布检查：用例回放、历史回归未通过/);
     assert.equal(engine.getFunctionDetail(fnMain.functionId).data.currentRevisionId, rev1Id, "blocked publish must not switch live");
 
     // Real evidence: an active golden case whose expected tokens hit the patched revision text,
