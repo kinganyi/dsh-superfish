@@ -16,7 +16,7 @@ $env:SUPERFISH_DESKTOP_PRESENCE = "1"
 
 插件启动后只绑定 `127.0.0.1`，日志会打印回环地址与配对文件路径，例如 `<dataDir>/desktop-presence/pairing.json`。该文件含 `baseUrl`、`clientId`（默认 `desktop-pet`）与随机 Bearer 令牌，仅本机当前用户可读；同目录 `presence-token` 在重启间复用，`receipts.json` 存展示回执。**不要把配对文件或令牌提交到仓库、发群或写入日志。** 不设置该环境变量时导出端完全不启动。
 
-桌宠 fork 的 Core 目前用三个环境变量接入（见其 `docs/superfish/PRESENCE_BRIDGE.md`）：`SUPERFISH_PRESENCE_URL` 取 `pairing.json` 的 `baseUrl`，`SUPERFISH_PRESENCE_TOKEN` 取其 `token`，`SUPERFISH_PRESENCE_CLIENT_ID` 缺省 `desktop-pet`。自动读取配对文件尚未实现，现阶段由使用者本机配置。
+桌宠 fork 的 Core 用 `SUPERFISH_PRESENCE_PAIRING_FILE` 指向本导出端日志给出的 `pairing.json` 路径即可自动读取回环地址、令牌和默认设备 ID；不必把密钥写入命令或仓库。它的 `docs/superfish/PRESENCE_BRIDGE.md` 也保留显式 `SUPERFISH_PRESENCE_URL`/`SUPERFISH_PRESENCE_TOKEN` 方式（两者同时设置时优先）。`pairing.json` 只用于本机两个进程配对，不可放进共享目录或发给他人。
 
 ## 导出什么与不导出什么
 
