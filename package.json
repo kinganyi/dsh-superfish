@@ -43,6 +43,8 @@
     "verify:boundary": "node scripts/boundary-check.mjs",
     "verify:artifacts": "node scripts/build-artifact-check.mjs",
     "verify:copy": "node scripts/copy-lint.mjs",
+    "verify:presence": "node scripts/verify-desktop-presence.mjs",
+    "verify:chat": "node scripts/verify-desktop-chat.mjs",
     "verify:m0": "node scripts/verify-m0.mjs",
     "verify:all": "node scripts/verify-all.mjs",
     "etl": "node scripts/run-etl.mjs"

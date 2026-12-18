@@ -17,6 +17,7 @@ import { LibraryService } from "../app/library-service.ts";
 import { LibraryStore } from "../storage/library-store.ts";
 import { createProjectSecretCodec } from "./project-secret.ts";
 import { captureLibraryMessage } from "../app/library-capture.ts";
+import { CompanionError } from "../domain/companion.ts";
 import { CompanionStore } from "../storage/companion-store.ts";
 import { AiTaskWorker } from "../app/ai-task-worker.ts";
 import { AnalysisRunner } from "../app/analysis-runner.ts";
@@ -85,6 +86,8 @@ import {
   type SharedMemoryInjectionMode,
 } from "./shared-memory-context.ts";
 import { installSuperfishSkillsProvider } from "./skills-provider.ts";
+import { DesktopChatError, DesktopPresenceExporter } from "./desktop-presence.ts";
+import { decideDesktopProposal } from "./desktop-proposal.ts";
 import {
   mountOptionalService,
   readArchivedSessionSet,
@@ -447,6 +450,8 @@ export interface SuperfishRuntimeHandle {
   readonly corpusIngestClient: CorpusIngestClient;
   readonly backfillScheduler: CorpusBackfillScheduler;
   readonly toolRegistrationErrors: readonly string[];
+  /** Optional local desktop-shell export; present only when SUPERFISH_DESKTOP_PRESENCE=1. */
+  readonly desktopPresence?: DesktopPresenceExporter;
   dispose(): void;
   disposeAsync(): Promise<void>;
 }
@@ -1486,6 +1491,73 @@ function bootRuntime(
   } catch {
     ctx.logger?.error?.("[dsh-superfish] 个人档案初始化失败，请检查控制库状态。");
   }
+  let desktopPresence: DesktopPresenceExporter | undefined;
+  if (process.env.SUPERFISH_DESKTOP_PRESENCE === "1") {
+    const presenceLog = (level: "info" | "warn", event: string, fields: Record<string, unknown> = {}) => {
+      if (level === "info") ctx.logger?.info?.(`[dsh-superfish] ${event}`, fields);
+      else ctx.logger?.warn?.(`[dsh-superfish] ${event}`, fields);
+    };
+    try {
+      const rawPort = process.env.SUPERFISH_DESKTOP_PRESENCE_PORT?.trim();
+      const port = rawPort ? Number(rawPort) : 4317;
+      const exporter = new DesktopPresenceExporter({
+        stateDirectory: join(dataDir, "desktop-presence"),
+        port,
+        log: presenceLog,
+        chat: home ? async (input, signal) => {
+          try {
+            const turn = await home.ask(input, signal);
+            return {
+              threadId: turn.thread.id,
+              threadTitle: turn.thread.title,
+              userId: turn.user.id,
+              assistantId: turn.assistant.id,
+              createdAt: turn.assistant.createdAt,
+              text: turn.assistant.text,
+              model: turn.assistant.model ?? null,
+              localOnly: turn.assistant.localOnly === true,
+              sources: (turn.assistant.sources ?? []).map((source) => ({ kind: source.kind, title: source.title, excerpt: source.excerpt })),
+              proposal: turn.assistant.proposal ?? null,
+              notice: turn.assistant.notice ?? null,
+            };
+          } catch (err) {
+            if (err instanceof CompanionError) {
+              const status = err.code === "NOT_FOUND" ? 404 : err.code === "CONFLICT" ? 409 : err.code === "INVALID" ? 400 : 400;
+              throw new DesktopChatError(status, err.code, err.message);
+            }
+            if (signal.aborted || (err instanceof Error && err.name === "AbortError")) throw new DesktopChatError(499, "ABORTED", "对话请求已取消");
+            throw new DesktopChatError(502, "CHAT_UNAVAILABLE", "SuperFish 暂时无法回答，请稍后再试");
+          }
+        } : undefined,
+        decideProposal: home ? async (input, signal) => {
+          if (signal.aborted) throw new DesktopChatError(499, "ABORTED", "确认请求已取消");
+          try {
+            return decideDesktopProposal(home.store, input);
+          } catch (err) {
+            if (err instanceof CompanionError) {
+              const status = err.code === "NOT_FOUND" ? 404 : err.code === "CONFLICT" ? 409 : 400;
+              throw new DesktopChatError(status, err.code, err.message);
+            }
+            throw new DesktopChatError(502, "PROPOSAL_UNAVAILABLE", "SuperFish 暂时无法处理这条建议，请稍后再试");
+          }
+        } : undefined,
+        feed: () => {
+          const attention = engine.listAttentionItems();
+          return { attention: attention.ok ? attention.data : [], commitments: home?.store.dueCommitments(30) ?? [] };
+        },
+      });
+      desktopPresence = exporter;
+      void exporter.start().then((address) => {
+        ctx.logger?.info?.(`[dsh-superfish] 桌宠提醒导出已启动：${address.baseUrl}；配对文件 ${exporter.pairingFile}`);
+      }).catch((err: unknown) => {
+        if (desktopPresence === exporter) desktopPresence = undefined;
+        ctx.logger?.warn?.(`[dsh-superfish] 桌宠提醒导出启动失败：${err instanceof Error ? err.message : String(err)}`);
+      });
+    } catch (err) {
+      desktopPresence = undefined;
+      presenceLog("warn", "桌面提醒导出未启动", { error: err instanceof Error ? err.message : String(err) });
+    }
+  }
   const routeDeps = {
     library,
     home,
@@ -1709,13 +1781,14 @@ function bootRuntime(
     const backfillDone = backfillScheduler.dispose().catch(() => {});
     // Tiering must settle BEFORE the ingest client is disposed (it drives the single writer).
     const tieringDone = tieringScheduler.dispose().catch(() => {});
+    const presenceDone = desktopPresence?.stop().catch(() => {}) ?? Promise.resolve();
     try { analysisAutoRunner.dispose(); } catch { /* ignore */ }
     try { analysisRunner.dispose(); } catch { /* ignore */ }
     try { sessionRuntime.flushNow(); } catch { /* ignore */ }
     try { disposeSessionRuntime(); } catch { /* ignore */ }
     const ingestDone = corpusIngestClient.dispose().catch(() => {});
     const stationDone = stationRelay.drain().catch(() => {});
-    pendingDrainPromise = Promise.allSettled([backfillDone, tieringDone, ingestDone, stationDone]).then(() => undefined);
+    pendingDrainPromise = Promise.allSettled([backfillDone, tieringDone, ingestDone, stationDone, presenceDone]).then(() => undefined);
     return pendingDrainPromise;
   };
 
@@ -1771,6 +1844,7 @@ function bootRuntime(
     panelHandler,
     corpusIngestClient,
     backfillScheduler,
+    desktopPresence,
     toolRegistrationErrors: disposeSteeringTools.registrationErrors,
     dispose,
     disposeAsync,

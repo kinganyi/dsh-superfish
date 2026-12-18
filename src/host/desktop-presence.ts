@@ -1,0 +1,560 @@
+/**
+ * SuperFish desktop presence exporter (MIT).
+ *
+ * A loopback-only, bearer-authenticated bridge for the owner's desktop pet:
+ * - read-only projection of already-decided owner attention and due commitments, whose display
+ *   receipts never mutate SuperFish's authoritative attention state;
+ * - the owner's own companion conversation through SuperFish's HomeService;
+ * - an explicit save/dismiss choice for a pending companion suggestion already stored by SuperFish.
+ * It never exposes corpus/project-memory bodies, accepts arbitrary memory text, or grants approvals.
+ * The wire protocol is intentionally reimplemented here without importing AGPL desktop-shell code.
+ */
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { AddressInfo, Socket } from "node:net";
+import { CompanionError, type CompanionRecord } from "../domain/companion.ts";
+import type { AttentionItemView } from "../domain/storage-port.ts";
+import { join } from "node:path";
+import { parseDesktopProposalRequest, type DesktopProposalRequest } from "./desktop-proposal.ts";
+
+export type PresenceKind = "question" | "approval" | "reminder" | "commitment" | "attention";
+export type ReceiptAction = "shown" | "dismissed";
+
+export interface PresenceExportItem {
+  readonly id: string;
+  readonly kind: PresenceKind;
+  readonly title: string;
+  readonly summary: string;
+  readonly sourceRevision: string;
+  readonly priority: number;
+  readonly createdAt: string;
+  readonly dueAt: string | null;
+  readonly expiresAt: string | null;
+  readonly openTarget: string | null;
+}
+
+export interface PresenceSnapshot {
+  readonly protocolVersion: 1;
+  readonly serverInstanceId: string;
+  readonly sequence: number;
+  readonly generatedAt: string;
+  readonly items: readonly PresenceExportItem[];
+}
+
+type Delta =
+  | { readonly type: "upsert"; readonly sequence: number; readonly item: PresenceExportItem }
+  | { readonly type: "remove"; readonly sequence: number; readonly id: string };
+
+export interface PresenceFeed {
+  readonly attention?: readonly AttentionItemView[];
+  readonly commitments?: readonly CompanionRecord[];
+}
+
+export interface PresenceExportReceipt {
+  readonly receiptId: string;
+  readonly clientId: string;
+  readonly itemId: string;
+  readonly itemRevision: string;
+  readonly action: ReceiptAction;
+  readonly receivedAt: string;
+}
+
+export interface DesktopPresenceExportOptions {
+  readonly stateDirectory: string;
+  readonly feed: () => PresenceFeed;
+  readonly host?: "127.0.0.1" | "::1";
+  readonly port?: number;
+  /** Optional explicit token (>=32 chars); normally reused/generated from the private state directory. */
+  readonly token?: string;
+  readonly pollIntervalMs?: number;
+  readonly now?: () => number;
+  readonly log?: (level: "info" | "warn", event: string, fields?: Record<string, unknown>) => void;
+  /** SuperFish's own conversation service. Present only when the host attaches it. */
+  readonly chat?: (input: DesktopChatRequest, signal: AbortSignal) => Promise<unknown>;
+  /** Owner decision for a pending proposal; accepts only its message id and save/dismiss, never free-form memory text. */
+  readonly decideProposal?: (input: DesktopProposalRequest, signal: AbortSignal) => Promise<unknown>;
+}
+
+export interface DesktopChatRequest {
+  readonly requestId: string;
+  readonly text: string;
+  readonly threadId?: string;
+  readonly previousId?: string;
+  readonly includeLocalHistory?: boolean;
+}
+
+export class DesktopChatError extends Error {
+  readonly status: number;
+  readonly code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "DesktopChatError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/** Only opaque ids and bounded plain conversation text cross the local bridge. */
+export function parseDesktopChatRequest(value: unknown): DesktopChatRequest {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new DesktopChatError(400, "INVALID_CHAT", "对话请求格式无效");
+  const body = value as Record<string, unknown>;
+  if (typeof body.requestId !== "string" || !ITEM_ID.test(body.requestId)) throw new DesktopChatError(400, "INVALID_CHAT", "requestId 无效");
+  if (typeof body.text !== "string") throw new DesktopChatError(400, "INVALID_CHAT", "text 必须是字符串");
+  const text = body.text.replace(/\u0000/g, "").trim();
+  const length = Array.from(text).length;
+  if (length === 0 || length > 4000) throw new DesktopChatError(400, "INVALID_CHAT", "text 长度需在 1–4000 字符之间");
+  for (const key of ["threadId", "previousId"] as const) {
+    const id = body[key];
+    if (id !== undefined && (typeof id !== "string" || !ITEM_ID.test(id))) throw new DesktopChatError(400, "INVALID_CHAT", `${key} 无效`);
+  }
+  if (body.includeLocalHistory !== undefined && typeof body.includeLocalHistory !== "boolean") throw new DesktopChatError(400, "INVALID_CHAT", "includeLocalHistory 必须是布尔值");
+  return {
+    requestId: body.requestId, text,
+    ...(typeof body.threadId === "string" ? { threadId: body.threadId } : {}),
+    ...(typeof body.previousId === "string" ? { previousId: body.previousId } : {}),
+    ...(typeof body.includeLocalHistory === "boolean" ? { includeLocalHistory: body.includeLocalHistory } : {}),
+  };
+}
+
+const ITEM_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
+const REVISION = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,95}$/;
+const RECEIPT_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,199}$/;
+const PENDING_STATUSES = new Set(["open", "delivered", "escalated"]);
+const ATTENTION_TITLES: Readonly<Record<string, string>> = {
+  approval: "有一项事情等你确认",
+  review: "有一项内容等你评审",
+  ready: "有一项已经准备好，等你看一眼",
+  stuck: "有事项受阻，需要你留意",
+  alert: "SuperFish 有一件事想提醒你",
+};
+
+function nowIso(clock: () => number): string {
+  return new Date(clock()).toISOString();
+}
+
+function chars(text: string, max: number): string {
+  return Array.from(text).slice(0, max).join("");
+}
+
+function plain(text: unknown, max: number): string {
+  if (typeof text !== "string") return "";
+  return chars(text.replace(/[\u0000-\u001F\u007F-\u009F]/g, " ").replace(/\s+/g, " ").trim(), max).trim();
+}
+
+function isoOrNull(value: unknown): string | null {
+  if (typeof value !== "string" || value.trim() === "") return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+}
+
+function revision(fields: readonly unknown[]): string {
+  return createHash("sha256").update(JSON.stringify(fields)).digest("hex").slice(0, 32);
+}
+
+function safeId(prefix: string, raw: string): string | null {
+  if (typeof raw !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(raw) || raw.length > 150) return null;
+  const id = `${prefix}${raw}`;
+  return ITEM_ID.test(id) ? id : null;
+}
+
+/**
+ * Projects only human-owner, immediately deliverable attention in a still-pending state and due,
+ * unfinished commitments. Silent/digest delivery and non-actionable kinds never become pet reminders.
+ */
+export function projectPresenceFeed(feed: PresenceFeed, now = Date.now()): PresenceExportItem[] {
+  const out = new Map<string, PresenceExportItem>();
+  for (const row of feed.attention ?? []) {
+    if (row.targetKind !== "human" || row.targetId !== "owner" || row.deliveryMode !== "immediate") continue;
+    if (!PENDING_STATUSES.has(row.status)) continue;
+    const title = ATTENTION_TITLES[row.kind];
+    if (!title) continue;
+    const id = safeId("attention:", row.attentionId);
+    if (!id) continue;
+    const expiresAt = isoOrNull(row.expiresAt);
+    if (expiresAt !== null && Date.parse(expiresAt) <= now) continue;
+    const summary = plain(row.reason, 240);
+    const createdAt = isoOrNull(row.createdAt) ?? new Date(now).toISOString();
+    const dueAt = isoOrNull(row.dueAt);
+    const priority = Math.max(0, Math.min(100, Number.isFinite(row.priority) ? Math.trunc(row.priority) : 0));
+    const kind: PresenceKind = row.kind === "approval" || row.kind === "review" ? "approval" : "attention";
+    const sourceRevision = revision([kind, title, summary, priority, createdAt, dueAt, expiresAt]);
+    out.set(id, Object.freeze({ id, kind, title, summary, sourceRevision, priority, createdAt, dueAt, expiresAt, openTarget: null }));
+  }
+  for (const record of feed.commitments ?? []) {
+    if (record.kind !== "commitment" || record.done || record.dueAt === null || record.dueAt === undefined) continue;
+    const dueAt = isoOrNull(record.dueAt);
+    if (dueAt === null || Date.parse(dueAt) > now) continue;
+    const id = safeId("commitment:", record.id);
+    if (!id) continue;
+    const kind: PresenceKind = "commitment";
+    const title = "有一个约定到时间了";
+    const summary = plain(record.text, 240);
+    const createdAt = isoOrNull(record.createdAt) ?? new Date(now).toISOString();
+    const priority = 80;
+    const expiresAt = null;
+    const sourceRevision = revision([kind, title, summary, priority, createdAt, dueAt, expiresAt]);
+    out.set(id, Object.freeze({ id, kind, title, summary, sourceRevision, priority, createdAt, dueAt, expiresAt, openTarget: null }));
+  }
+  return [...out.values()];
+}
+
+interface StoredReceipts {
+  readonly version: 1;
+  readonly receipts: PresenceExportReceipt[];
+}
+
+/**
+ * Loopback HTTP/SSE exporter consumed by the local desktop shell. Tokens, pairing details and
+ * receipts are owner-private files under the instance's data directory, never in logs.
+ */
+export class DesktopPresenceExporter {
+  private readonly opts: DesktopPresenceExportOptions;
+  private readonly clock: () => number;
+  private readonly log: (level: "info" | "warn", event: string, fields?: Record<string, unknown>) => void;
+  private readonly host: "127.0.0.1" | "::1";
+  private readonly requestedPort: number;
+  private readonly maxEvents = 512;
+  private readonly receipts = new Map<string, PresenceExportReceipt>();
+  private readonly items = new Map<string, PresenceExportItem>();
+  private readonly deltas: Delta[] = [];
+  private readonly clients = new Map<ServerResponse, NodeJS.Timeout>();
+  private readonly instance = randomUUID();
+  private readonly receiptFile: string;
+  readonly tokenFile: string;
+  readonly pairingFile: string;
+  private http: Server | null = null;
+  private timer: NodeJS.Timeout | null = null;
+  private token = "";
+  private sequence = 0;
+  private baseUrl = "";
+  private listening = false;
+
+  constructor(opts: DesktopPresenceExportOptions) {
+    this.opts = opts;
+    this.clock = opts.now ?? Date.now;
+    this.host = opts.host ?? "127.0.0.1";
+    if (this.host !== "127.0.0.1" && this.host !== "::1") throw new Error("desktop presence exporter only binds loopback");
+    this.requestedPort = opts.port ?? 0;
+    if (!Number.isInteger(this.requestedPort) || this.requestedPort < 0 || this.requestedPort > 65535) throw new Error("invalid desktop presence port");
+    const poll = opts.pollIntervalMs ?? 1000;
+    if (!Number.isFinite(poll) || poll < 20) throw new Error("desktop presence poll interval must be at least 20 ms");
+    this.log = opts.log ?? (() => {});
+    mkdirSync(opts.stateDirectory, { recursive: true });
+    this.tokenFile = join(opts.stateDirectory, "presence-token");
+    this.pairingFile = join(opts.stateDirectory, "pairing.json");
+    this.receiptFile = join(opts.stateDirectory, "receipts.json");
+    this.loadReceipts();
+  }
+
+  get address(): { readonly baseUrl: string; readonly host: string; readonly port: number } | null {
+    if (!this.listening || !this.http) return null;
+    const info = this.http.address() as AddressInfo;
+    return { baseUrl: this.baseUrl, host: this.host, port: info.port };
+  }
+
+  async start(): Promise<{ readonly baseUrl: string; readonly host: string; readonly port: number }> {
+    if (this.listening) throw new Error("desktop presence exporter is already listening");
+    this.token = this.resolveToken();
+    this.refresh();
+    const server = createServer((req, res) => { void this.handle(req, res).catch((error) => {
+      this.log("warn", "desktop-presence-request-failed", { error: error instanceof Error ? error.message : String(error) });
+      if (!res.headersSent) this.reply(res, 500, { ok: false, error: { code: "INTERNAL", message: "exporter failure" } });
+      else res.end();
+    }); });
+    server.on("clientError", (_error, socket: Socket) => socket.destroy());
+    this.http = server;
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(this.requestedPort, this.host, () => { server.off("error", reject); resolve(); });
+    });
+    this.listening = true;
+    const port = (server.address() as AddressInfo).port;
+    this.baseUrl = `http://${this.host === "::1" ? "[::1]" : this.host}:${port}`;
+    this.timer = setInterval(() => this.refresh(), this.opts.pollIntervalMs ?? 1000);
+    this.timer.unref();
+    this.writePrivate(this.pairingFile, `${JSON.stringify({
+      version: 1, protocolVersion: 1, baseUrl: this.baseUrl, token: this.token, clientId: "desktop-pet",
+    }, null, 2)}\n`);
+    return this.address!;
+  }
+
+  async stop(): Promise<void> {
+    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    for (const [res, heartbeat] of this.clients) { clearInterval(heartbeat); res.end(); }
+    this.clients.clear();
+    const server = this.http;
+    this.http = null;
+    this.listening = false;
+    if (!server) return;
+    await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections?.(); });
+  }
+
+  /** Re-reads the authoritative source and emits only genuine display changes. */
+  refresh(): void {
+    let next: Map<string, PresenceExportItem>;
+    try {
+      next = new Map(projectPresenceFeed(this.opts.feed(), this.clock()).map((item) => [item.id, item]));
+    } catch (error) {
+      this.log("warn", "desktop-presence-source-failed", { error: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+    for (const id of [...this.items.keys()]) {
+      if (next.has(id)) continue;
+      this.items.delete(id);
+      this.emit({ type: "remove", sequence: ++this.sequence, id });
+    }
+    for (const [id, item] of next) {
+      if (this.items.has(id) && JSON.stringify(this.items.get(id)) === JSON.stringify(item)) continue;
+      this.items.set(id, item);
+      this.emit({ type: "upsert", sequence: ++this.sequence, item });
+    }
+  }
+
+  private emit(delta: Delta): void {
+    this.deltas.push(delta);
+    while (this.deltas.length > this.maxEvents) this.deltas.shift();
+    for (const res of this.clients.keys()) {
+      if (!res.writableEnded) this.sse(res, delta.type, delta.sequence, delta);
+    }
+  }
+
+  private snapshot(): PresenceSnapshot {
+    return { protocolVersion: 1, serverInstanceId: this.instance, sequence: this.sequence, generatedAt: nowIso(this.clock), items: [...this.items.values()] };
+  }
+
+  private resolveToken(): string {
+    if (typeof this.opts.token === "string" && this.opts.token.length >= 32) return this.opts.token;
+    if (existsSync(this.tokenFile)) {
+      const persisted = readFileSync(this.tokenFile, "utf8").trim();
+      if (persisted.length >= 32) return persisted;
+    }
+    const token = randomBytes(32).toString("base64url");
+    this.writePrivate(this.tokenFile, `${token}\n`);
+    return token;
+  }
+
+  private writePrivate(path: string, content: string): void {
+    const temp = `${path}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+    writeFileSync(temp, content, { encoding: "utf8", mode: 0o600 });
+    renameSync(temp, path);
+  }
+
+  private loadReceipts(): void {
+    if (!existsSync(this.receiptFile)) return;
+    try {
+      const parsed = JSON.parse(readFileSync(this.receiptFile, "utf8")) as Partial<StoredReceipts>;
+      if (parsed.version !== 1 || !Array.isArray(parsed.receipts)) throw new Error("unsupported receipt store");
+      for (const receipt of parsed.receipts) {
+        if (typeof receipt?.receiptId !== "string" || this.receipts.has(receipt.receiptId)) throw new Error("duplicate or invalid receipt");
+        this.receipts.set(receipt.receiptId, Object.freeze({ ...receipt }));
+      }
+    } catch (error) {
+      this.log("warn", "desktop-presence-receipts-ignored", { error: error instanceof Error ? error.message : String(error) });
+      this.receipts.clear();
+    }
+  }
+
+  private saveReceipts(): void {
+    const data: StoredReceipts = { version: 1, receipts: [...this.receipts.values()] };
+    this.writePrivate(this.receiptFile, `${JSON.stringify(data, null, 2)}\n`);
+  }
+
+  private authorized(req: IncomingMessage): boolean {
+    const header = req.headers.authorization;
+    if (typeof header !== "string" || !header.startsWith("Bearer ")) return false;
+    const got = Buffer.from(header.slice(7), "utf8");
+    const want = Buffer.from(this.token, "utf8");
+    return got.length === want.length && timingSafeEqual(got, want);
+  }
+
+  private reply(res: ServerResponse, status: number, value: unknown): void {
+    const body = JSON.stringify(value);
+    res.statusCode = status;
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Length", Buffer.byteLength(body));
+    res.end(body);
+  }
+
+  private failure(res: ServerResponse, status: number, code: string, message: string): void {
+    this.reply(res, status, { ok: false, error: { code, message } });
+  }
+
+  private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    if (!this.authorized(req)) {
+      res.setHeader("WWW-Authenticate", "Bearer");
+      return this.failure(res, 401, "UNAUTHORIZED", "missing or invalid token");
+    }
+    const url = new URL(req.url ?? "/", "http://loopback.invalid");
+    if (req.method === "GET" && url.pathname === "/v1/snapshot") return this.reply(res, 200, this.snapshot());
+    if (req.method === "GET" && url.pathname === "/v1/events") return this.events(req, res, url);
+    if (req.method === "POST" && url.pathname === "/v1/chat") return await this.receiveChat(req, res);
+    if (req.method === "POST" && url.pathname === "/v1/chat/proposal") return await this.receiveProposal(req, res);
+    if (req.method === "GET" && url.pathname === "/v1/receipts") {
+      const clientId = url.searchParams.get("clientId") ?? "";
+      if (!ITEM_ID.test(clientId)) return this.failure(res, 400, "INVALID_ID", "invalid clientId");
+      return this.reply(res, 200, { ok: true, receipts: [...this.receipts.values()].filter((r) => r.clientId === clientId) });
+    }
+    if (req.method === "POST" && url.pathname === "/v1/receipts") return await this.receiveReceipt(req, res);
+    return this.failure(res, 404, "NOT_FOUND", "unknown route");
+  }
+
+  private events(req: IncomingMessage, res: ServerResponse, url: URL): void {
+    this.refresh();
+    const rawSince = req.headers["last-event-id"] ?? url.searchParams.get("since");
+    let since: number | null = null;
+    if (rawSince !== undefined && rawSince !== null && rawSince !== "") {
+      if (typeof rawSince !== "string" || !/^\d+$/.test(rawSince) || !Number.isSafeInteger(Number(rawSince))) {
+        return this.failure(res, 400, "INVALID_SEQUENCE", "since must be a non-negative integer");
+      }
+      since = Number(rawSince);
+    }
+    const instance = url.searchParams.get("instance");
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8", "Connection": "keep-alive", "Cache-Control": "no-store", "X-Accel-Buffering": "no",
+    });
+    res.write(": connected\n\n");
+    const oldest = this.deltas.length > 0 ? this.deltas[0]!.sequence - 1 : this.sequence;
+    const foreign = instance !== null && instance !== this.instance;
+    if (foreign || since === null || since > this.sequence || since < oldest) {
+      this.sse(res, "snapshot", this.sequence, this.snapshot());
+    } else {
+      for (const delta of this.deltas) if (delta.sequence > since) this.sse(res, delta.type, delta.sequence, delta);
+    }
+    const heartbeat = setInterval(() => { if (!res.writableEnded) res.write(`: heartbeat ${this.clock()}\n\n`); }, 15_000);
+    heartbeat.unref();
+    this.clients.set(res, heartbeat);
+    const cleanup = () => {
+      const held = this.clients.get(res);
+      if (held) clearInterval(held);
+      this.clients.delete(res);
+    };
+    req.on("close", cleanup);
+    res.on("close", cleanup);
+  }
+
+  private sse(res: ServerResponse, event: string, id: number, value: unknown): void {
+    res.write(`event: ${event}\nid: ${id}\ndata: ${JSON.stringify(value)}\n\n`);
+  }
+
+  private async receiveReceipt(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    let raw = "";
+    for await (const chunk of req) {
+      raw += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      if (Buffer.byteLength(raw) > 16 * 1024) return this.failure(res, 413, "BODY_TOO_LARGE", "request body too large");
+    }
+    let body: Record<string, unknown>;
+    try { body = JSON.parse(raw) as Record<string, unknown>; } catch { return this.failure(res, 400, "INVALID_JSON", "body must be JSON"); }
+    if (typeof body !== "object" || body === null || Array.isArray(body)) return this.failure(res, 400, "INVALID_RECEIPT", "body must be an object");
+    const receiptId = body.receiptId;
+    const clientId = body.clientId;
+    const itemId = body.itemId;
+    const itemRevision = body.itemRevision;
+    const action = body.action;
+    if (typeof receiptId !== "string" || !RECEIPT_ID.test(receiptId) || typeof clientId !== "string" || !ITEM_ID.test(clientId)
+      || typeof itemId !== "string" || !ITEM_ID.test(itemId) || typeof itemRevision !== "string" || !REVISION.test(itemRevision)
+      || (action !== "shown" && action !== "dismissed")) return this.failure(res, 400, "INVALID_RECEIPT", "receipt fields are invalid");
+    this.refresh();
+    const existing = this.receipts.get(receiptId);
+    if (existing) {
+      if (existing.clientId === clientId && existing.itemId === itemId && existing.itemRevision === itemRevision && existing.action === action) {
+        return this.reply(res, 200, { ok: true, duplicate: true, receipt: existing });
+      }
+      return this.failure(res, 400, "RECEIPT_ID_REUSED", "receiptId belongs to another receipt");
+    }
+    const current = this.items.get(itemId);
+    if (!current) return this.failure(res, 400, "ITEM_NOT_FOUND", "item is not in the current projection");
+    if (current.sourceRevision !== itemRevision) return this.failure(res, 400, "STALE_REVISION", "item revision does not match display");
+    const receipt: PresenceExportReceipt = Object.freeze({ receiptId, clientId, itemId, itemRevision, action, receivedAt: nowIso(this.clock) });
+    this.receipts.set(receiptId, receipt);
+    this.saveReceipts();
+    return this.reply(res, 200, { ok: true, duplicate: false, receipt });
+  }
+
+  /**
+   * Runs one turn in SuperFish's owner-only conversation service. The host owns model selection,
+   * memory and persistence; this transport never falls back to a Coopanion/Cortico model endpoint.
+   */
+  private async receiveChat(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const abort = new AbortController();
+    const onClose = () => { if (!res.writableEnded) abort.abort(); };
+    res.on("close", onClose);
+    try {
+      let raw = "";
+      for await (const chunk of req) {
+        raw += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+        if (Buffer.byteLength(raw) > 64 * 1024) return this.failure(res, 413, "BODY_TOO_LARGE", "对话请求过大");
+      }
+      let body: unknown;
+      try { body = JSON.parse(raw); } catch { throw new DesktopChatError(400, "INVALID_JSON", "请求正文必须是 JSON"); }
+      const input = parseDesktopChatRequest(body);
+      if (!this.opts.chat) throw new DesktopChatError(503, "CHAT_UNAVAILABLE", "SuperFish 对话服务尚未连接");
+      let turn: unknown;
+      try {
+        turn = await this.opts.chat(input, abort.signal);
+      } catch (error) {
+        if (error instanceof DesktopChatError) throw error;
+        if (abort.signal.aborted) throw new DesktopChatError(499, "ABORTED", "对话请求已取消");
+        this.log("warn", "desktop-presence-chat-failed", { error: error instanceof Error ? error.message : String(error) });
+        throw new DesktopChatError(502, "CHAT_UNAVAILABLE", "SuperFish 暂时无法回答，请稍后再试");
+      }
+      if (abort.signal.aborted || res.writableEnded) return;
+      return this.reply(res, 200, { ok: true, turn });
+    } catch (error) {
+      if (res.headersSent) { res.end(); return; }
+      if (error instanceof DesktopChatError) {
+        if (error.status === 499) { return this.failure(res, 499, error.code, error.message); }
+        return this.failure(res, error.status, error.code, error.message);
+      }
+      throw error;
+    } finally {
+      res.off("close", onClose);
+    }
+  }
+
+  /** Confirms or dismisses a pending proposal already stored in SuperFish; no arbitrary record write is exposed. */
+  private async receiveProposal(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const abort = new AbortController();
+    const onClose = () => { if (!res.writableEnded) abort.abort(); };
+    res.on("close", onClose);
+    try {
+      let raw = "";
+      for await (const chunk of req) {
+        raw += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+        if (Buffer.byteLength(raw) > 8 * 1024) return this.failure(res, 413, "BODY_TOO_LARGE", "确认请求过大");
+      }
+      let body: unknown;
+      try { body = JSON.parse(raw); } catch { throw new DesktopChatError(400, "INVALID_JSON", "请求正文必须是 JSON"); }
+      const input = parseDesktopProposalRequest(body);
+      if (!this.opts.decideProposal) throw new DesktopChatError(503, "CHAT_UNAVAILABLE", "SuperFish 提案确认服务尚未连接");
+      let result: unknown;
+      try {
+        result = await this.opts.decideProposal(input, abort.signal);
+      } catch (error) {
+        if (error instanceof DesktopChatError) throw error;
+        if (abort.signal.aborted) throw new DesktopChatError(499, "ABORTED", "确认请求已取消");
+        if (error instanceof CompanionError) {
+          const status = error.code === "NOT_FOUND" ? 404 : error.code === "CONFLICT" ? 409 : 400;
+          throw new DesktopChatError(status, error.code, error.message);
+        }
+        this.log("warn", "desktop-proposal-failed", { error: error instanceof Error ? error.message : String(error) });
+        throw new DesktopChatError(502, "PROPOSAL_UNAVAILABLE", "SuperFish 暂时无法处理这条建议，请稍后再试");
+      }
+      if (abort.signal.aborted || res.writableEnded) return;
+      return this.reply(res, 200, { ok: true, result });
+    } catch (error) {
+      if (res.headersSent) { res.end(); return; }
+      if (error instanceof DesktopChatError) return this.failure(res, error.status, error.code, error.message);
+      if (error instanceof CompanionError) {
+        const status = error.code === "NOT_FOUND" ? 404 : error.code === "CONFLICT" ? 409 : 400;
+        return this.failure(res, status, error.code, error.message);
+      }
+      throw error;
+    } finally {
+      res.off("close", onClose);
+    }
+  }
+}
