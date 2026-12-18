@@ -619,7 +619,7 @@ await test("6. Client lib/client.js: DecisionCardBody strict act() validation, 5
     const initialTree = renderOnce();
     const adoptBtn = findNode(
       initialTree,
-      (n) => n.tag === "button" && collectText(n).includes("采纳上线"),
+      (n) => n.tag === "button" && collectText(n).trim() === "采纳",
     );
     assert.ok(adoptBtn && typeof adoptBtn.props.onClick === "function", "Adopt button must be rendered");
     await adoptBtn.props.onClick();
@@ -632,7 +632,7 @@ await test("6. Client lib/client.js: DecisionCardBody strict act() validation, 5
   const treeUndef = await testDecisionActOutcome(async () => undefined);
   const textUndef = collectText(treeUndef);
   assert.ok(findNode(treeUndef, (n) => n.props?.role === "alert"), "act()=undefined must render role=alert");
-  assert.ok(textUndef.includes("操作未完成") && textUndef.includes("操作未能确认"), `Expected error copy, got: ${textUndef}`);
+  assert.ok(textUndef.includes("操作未完成") && textUndef.includes("操作失败"), `Expected error copy, got: ${textUndef}`);
   assert.equal(textUndef.includes("已采纳"), false, "act()=undefined MUST NOT claim success!");
 
   // 6d. act() returns { status: "refused", reason: "仅限主人操作" } -> MUST show real refusal reason, NEVER fake success!
@@ -649,7 +649,7 @@ await test("6. Client lib/client.js: DecisionCardBody strict act() validation, 5
   }));
   const textSettled = collectText(treeSettled);
   assert.equal(findNode(treeSettled, (n) => n.props?.role === "alert"), null, "settled result must not render alert");
-  assert.ok(textSettled.includes("已采纳上线"), `Expected settled success text, got: ${textSettled}`);
+  assert.ok(textSettled.includes("已采纳"), `Expected settled success text, got: ${textSettled}`);
   assert.equal(/[✓✗]/.test(textSettled), false, `Client copy must not contain ✓/✗ decorative glyphs: ${textSettled}`);
 
   // 6f. Terminal phases (`dismissed` / `snoozed`) + missing proposalId fallback
