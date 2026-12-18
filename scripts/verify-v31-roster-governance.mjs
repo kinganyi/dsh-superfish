@@ -257,24 +257,37 @@ await test("T1. Pure helpers: three-factor validation, titles/BOT names, roster 
   };
   const unboundView = deriveRosterRowView(baseM);
   assert.equal(unboundView.botLabel, "小鱼");
-  assert.equal(unboundView.sessionLabel, "未拉起会话");
+  assert.equal(unboundView.sessionBound, false);
   assert.equal(unboundView.needsSpawn, true);
+  assert.equal(unboundView.primaryAction, "spawn");
+  assert.equal(typeof unboundView.sessionLabel, "string");
+  assert.ok(unboundView.sessionLabel.length > 0);
   assert.equal(unboundView.roleLabel, "工作线负责人");
   assert.equal(unboundView.streamLabel, "研发线");
-  assert.ok(unboundView.presetLabel.includes("super-agent-pm"));
-  assert.ok(unboundView.tooltip.includes("预设"));
+  assert.equal(typeof unboundView.presetLabel, "string");
+  assert.ok(unboundView.presetLabel.length > 0);
+  assert.equal(typeof unboundView.tooltip, "string");
+  assert.ok(unboundView.tooltip.length > 0);
+  assert.equal(deriveRosterRowView({ ...baseM, role: "worker" }).roleLabel, "执行成员");
   const untitled = deriveRosterRowView({ ...baseM, sessionUid: "u1", hostSessionId: "h1", sessionTitle: "  ", sessionStatus: "idle" });
-  assert.equal(untitled.sessionLabel, "未命名会话");
-  assert.equal(untitled.sessionStatusLabel, "空闲待命");
+  assert.equal(untitled.sessionBound, true);
   assert.equal(untitled.needsSpawn, false);
+  assert.equal(untitled.primaryAction, "open");
+  assert.equal(typeof untitled.sessionLabel, "string");
+  assert.ok(untitled.sessionLabel.length > 0);
+  assert.equal(typeof untitled.sessionStatusLabel, "string");
+  assert.ok(untitled.sessionStatusLabel.length > 0);
   const titled = deriveRosterRowView({ ...baseM, role: "pm", streamName: null, sessionUid: "u1", hostSessionId: "h1", sessionTitle: "PM 主会话", sessionStatus: "active" });
   assert.equal(titled.sessionLabel, "PM 主会话");
-  assert.equal(titled.sessionStatusLabel, "运行中");
+  assert.equal(titled.sessionBound, true);
+  assert.equal(titled.needsSpawn, false);
   assert.equal(titled.roleLabel, "项目经理");
   assert.equal(titled.streamLabel, null);
   const archived = deriveRosterRowView({ ...baseM, sessionUid: "u1", hostSessionId: "h1", sessionTitle: "旧会话", archived: true });
   assert.equal(archived.needsSpawn, true);
-  assert.equal(archived.sessionStatusLabel, "会话已归档");
+  assert.equal(archived.sessionTone, "danger");
+  assert.equal(typeof archived.sessionStatusLabel, "string");
+  assert.ok(archived.sessionStatusLabel.length > 0);
 
   // classifySessionScope / groupProjectSessions
   const streams = [{ streamId: "s1", status: "active" }, { streamId: "s2", status: "active" }];
@@ -750,7 +763,8 @@ await test("T7. Dispatch/escalation never silently spawn unbound targets; legacy
     assert.equal(dispatchRes.targets[0].status, "skipped");
     assert.equal(dispatchRes.targets[0].code, "NO_BOUND_SESSION");
     assert.equal(dispatchRes.targets[0].autoSpawned, false);
-    assert.ok(String(dispatchRes.targets[0].reason).includes("补拉"));
+    assert.equal(typeof dispatchRes.targets[0].reason, "string");
+    assert.ok(dispatchRes.targets[0].reason.length > 0, "skipped dispatch must explain the missing session without copy coupling");
     assert.equal(host.state.prompts.length, 0);
     assert.equal(activeMemberships(engine, proj.key).length, 2, "unbound roster rows remain, not deleted/auto-spawned");
 
@@ -1044,7 +1058,7 @@ await test("T9. Bot rename: owner-only PATCH /bots/:id, trim/control/80B, same-s
 });
 
 // ── T10. PM session scope server guard + HTTP claim + static UI classification assertions ──
-await test("T10. PM-bound session claim forbids streamId; ordinary/unbound session claim keeps old behavior; UI passes memberships & renders 项目级（PM）", async () => {
+await test("T10. PM-bound session claim forbids streamId; ordinary/unbound session claim keeps old behavior; UI passes memberships & renders the project-PM group", async () => {
   const rt = newRuntime("t10-pm-scope");
   try {
     const { engine, dispatcher, handle } = rt;
@@ -1095,8 +1109,7 @@ await test("T10. PM-bound session claim forbids streamId; ordinary/unbound sessi
   // static UI assertions (no React test harness in repo)
   const sessionLog = readSource("client/pages/projects/SessionLog.tsx");
   assert.ok(sessionLog.includes('groupProjectSessions'));
-  assert.ok(sessionLog.includes('项目级（PM）'));
-  assert.ok(sessionLog.includes('variant="pm"'));
+  assert.ok(sessionLog.includes('variant="pm"') && /variant="pm"[\s\S]{0,160}projectPm/.test(sessionLog));
   assert.ok(sessionLog.includes('readonly memberships?: readonly ProjectMembershipDto[]'));
   assert.equal(sessionLog.includes("data-pm"), false, "PM-derived group must not carry a special highlight hook");
   assert.equal(sessionLog.includes(">项目级</Badge>") || sessionLog.includes('tone="accent">项目级'), false, "PM group must not render an extra 项目级 badge");
@@ -1104,7 +1117,6 @@ await test("T10. PM-bound session claim forbids streamId; ordinary/unbound sessi
   assert.ok(projectsPage.includes('<SessionLog') && projectsPage.includes('memberships={memberships}'));
   const drawer = readSource("client/pages/projects/ProjectManageDrawer.tsx");
   assert.ok(drawer.includes('classifySessionScope'));
-  assert.ok(drawer.includes('项目级（PM）· 不挂工作线'));
   const pmBranchIdx = drawer.indexOf("isPmBound ?");
   const pmBranchEnd = drawer.indexOf(") : detail.streams.length > 0 && (", pmBranchIdx);
   assert.ok(pmBranchIdx > 0 && pmBranchEnd > pmBranchIdx);
@@ -1125,23 +1137,44 @@ await test("T11. UI static: roster fixed Grid columns (Bot→会话→角色), r
   assert.ok(roster.includes("@container (max-width:600px)"));
   assert.ok(roster.includes('"bot role" "session session" "actions actions"'));
   assert.ok(roster.includes("deriveRosterRowView"));
-  assert.ok(rosterView.includes("未拉起会话") && rosterView.includes("未命名会话"));
-  assert.ok(rosterView.includes("项目经理") && rosterView.includes("工作线负责人") && rosterView.includes("执行成员"));
-  assert.ok(rosterView.includes("预设") && rosterView.includes("tooltip"));
+  assert.ok(rosterView.includes("export function deriveRosterRowView(") && roster.includes("deriveRosterRowView(m,"),
+    "roster rows must render through the pure deriveRosterRowView model; labels may change with the copy policy");
   // assign form order Bot → 会话名 → 角色 & required markers
   const assignStart = roster.indexOf("sf-roster-assign");
   const assignEnd = roster.indexOf("sortedActive.length === 0");
   const assignBlock = roster.slice(assignStart, assignEnd);
-  const aBot = assignBlock.indexOf("指派 BOT 成员");
-  const aTitle = assignBlock.indexOf("会话名（必填）");
-  const aRole = assignBlock.indexOf("岗位角色（必填）");
-  assert.ok(aBot > 0 && aBot < aTitle && aTitle < aRole, "assign form order must be BOT → 会话名 → 角色");
+  const aBot = assignBlock.indexOf('ariaLabel="指派 BOT 成员"');
+  const aTitle = assignBlock.indexOf("value={sessionTitleDraft}");
+  const aRole = assignBlock.indexOf("value={roleDraft}");
+  assert.ok(aBot > 0 && aBot < aTitle && aTitle < aRole, "assign form control order must be BOT → 会话名 → 角色");
   assert.ok(assignBlock.includes("sessionTitle: title"));
   assert.ok(roster.includes('jsonRequestInit({ sessionTitle: title })'), "back-fill spawn must send an explicit sessionTitle");
-  assert.ok(roster.includes("逐条补拉") && roster.includes("不会批量拉起"));
-  assert.ok(roster.includes("改 Bot 名") && roster.includes("全局生效") && roster.includes("/bots/${encodeURIComponent(m.botId)}"));
-  assert.ok(roster.includes("补拉原生会话必须填写会话名"));
-  assert.ok(roster.includes("改绑会话") && roster.includes("改绑会话必须填写会话名"));
+  const spawnStart = roster.indexOf("const handleSpawn = async");
+  const spawnEnd = roster.indexOf("const handleRemove = async", spawnStart);
+  const spawnBlock = roster.slice(spawnStart, spawnEnd);
+  assert.ok(
+    spawnStart > 0 && spawnEnd > spawnStart
+      && spawnBlock.includes("SESSION_TITLE_REQUIRED")
+      && spawnBlock.includes("jsonRequestInit({ sessionTitle: title })")
+      && spawnBlock.includes("/memberships/${encodeURIComponent(m.membershipId)}/spawn"),
+    "per-row spawn must require a session title and call the single-membership spawn endpoint",
+  );
+  const rebindStart = roster.indexOf("const handleRebind = async");
+  const rebindEnd = roster.indexOf("const handleRenameBot = async", rebindStart);
+  const rebindBlock = roster.slice(rebindStart, rebindEnd);
+  assert.ok(
+    rebindStart > 0 && rebindEnd > rebindStart
+      && rebindBlock.includes("SESSION_TITLE_REQUIRED")
+      && rebindBlock.includes("sessionUid: rebindDraft")
+      && rebindBlock.includes("sessionTitle: title"),
+    "rebind must require a session title and send sessionUid + sessionTitle",
+  );
+  assert.ok(
+    roster.includes("handleRenameBot")
+      && roster.includes('jsonRequestInit({ name: clean }, "PATCH")')
+      && roster.includes("/bots/${encodeURIComponent(m.botId)}"),
+    "inline BOT rename must PATCH the selected bot endpoint",
+  );
 
   // Header actions order: 目标文档 → 会话归属 → 花名册 → 项目设置; persistent on both views
   const page = readSource("client/pages/ProjectsPage.tsx");
@@ -1197,7 +1230,10 @@ await test("T11. UI static: roster fixed Grid columns (Bot→会话→角色), r
   const botsPage = readSource("client/pages/BotsFunctionsPage.tsx");
   assert.ok(botsPage.includes("handleRenameBot") && botsPage.includes('jsonRequestInit({ name: clean }, "PATCH")'));
   assert.ok(botsPage.includes("/bots/${encodeURIComponent(selectedBot.botId)}"));
-  assert.ok(botsPage.includes("活跃会话标题联动"));
+  assert.ok(
+    botsPage.includes("sessionsRenamed") && botsPage.includes("sessionsFailed") && botsPage.includes("hostRenamed"),
+    "rename notice must summarize per-session rename outcomes from structured fields",
+  );
   const cacheSrc = readSource("client/cache.ts");
   assert.ok(cacheSrc.includes('"/projects", "/sessions"'));
 });
@@ -1393,7 +1429,7 @@ await test("T17. P1-1b: explicit revival/rebind clears the archived outcome and 
 
 // ── Summary ─────────────────────────────────────────────────────────────────
 // ── T12. Legacy unbound roster row: kept visible, explicit one-by-one back-fill requires session name ──
-await test("T12. Legacy unbound rows survive, are marked 未拉起会话, and only back-fill one-by-one with an explicit required session title (no batch spawn)", async () => {
+await test("T12. Legacy unbound rows survive, are marked as unbound, and only back-fill one-by-one with an explicit required session title (no batch spawn)", async () => {
   const rt = newRuntime("t12-legacy-backfill");
   try {
     const { engine, host, handle } = rt;
