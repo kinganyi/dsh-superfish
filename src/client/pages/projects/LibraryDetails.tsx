@@ -80,15 +80,15 @@ function ProtectedValue({ item, supported, notice }: Pick<DetailProps, "item" | 
     try {
       await navigator.clipboard.writeText(secret.current.textContent);
       hide();
-      notice("已复制明文。请留意设备的剪贴板历史。");
+      notice("已复制，请留意剪贴板。");
     } catch {
-      setFailure("当前无法访问剪贴板，请选中明文手动复制。");
+      setFailure("无法访问剪贴板，请手动选中复制。");
     }
   };
 
   return <div className="sfl-field" ref={area}>
     <div className="sfl-row"><Glyph name="security" />密码或密钥
-      <small>查看 15 秒后或离开时隐藏</small>
+      <small>15 秒后或离开时自动隐藏</small>
     </div>
     <div className="sfl-value sfl-protected">
       {phase !== "visible" && <span aria-label="已隐藏">••••••••</span>}
@@ -102,7 +102,7 @@ function ProtectedValue({ item, supported, notice }: Pick<DetailProps, "item" | 
       </div>
     </div>
     {failure && <small className="sfl-warning" role="alert">{failure}</small>}
-    {!supported && <small className="sfl-warning">此设备暂时无法解密凭据。</small>}
+    {!supported && <small className="sfl-warning">此设备暂无法查看凭据。</small>}
   </div>;
 }
 
@@ -130,7 +130,7 @@ function RecentReads({ id }: { id: string }) {
     return () => controller.abort();
   }, [id]);
   return <section className="sfl-history">
-    <strong>明文读取记录 · 最近 30 次</strong>
+    <strong>读取记录 · 最近 30 次</strong>
     {error ? <small role="alert">{error}</small> : !rows ? <small>正在读取…</small> :
       rows.length === 0 ? <small>暂无读取记录。</small> :
       rows.map((row, i) => <div className="sfl-row" key={i}>
@@ -164,7 +164,6 @@ function Versions({ id }: { id: string }) {
     {records.map(record => <details key={record.version}>
       <summary><b>v{record.version}</b> · {formatLocalTime(record.updatedAt)} · {stateLabels[record.state]}</summary>
       <p>{record.title} · {originLabels[record.source]}</p>
-      {record.sourceRevision && <p>引用版本 {record.sourceRevision}</p>}
       <code>{[record.environment, record.location, record.account].filter(Boolean).join(" · ")}</code>
       {record.note && <p>{record.note}</p>}
       {record.links.map(link => <small key={link.projectId}>
@@ -196,7 +195,7 @@ function SourcePreview({ item }: { item: LibraryItem }) {
     {open && <SfGlassModal open title={data?.title || item.title} subtitle="当前来源 · 只读" width={700} onClose={() => setOpen(false)}>
       {failed ? <p role="alert">{failed}</p> : data ?
         <><div style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere", lineHeight: 1.8 }}>{data.text || "暂无正文"}</div>
-          {data.truncated && <small>仅显示前 64000 个字符。</small>}</> : <p role="status">正在读取来源…</p>}
+          {data.truncated && <small>内容较长，仅显示开头部分。</small>}</> : <p role="status">正在读取来源…</p>}
     </SfGlassModal>}
   </>;
 }
@@ -219,10 +218,11 @@ function ReaderPicker({ item, link, members, busy, submit }: Pick<DetailProps, "
       width={490} onClose={() => { if (!busy) setOpen(false); }}>
       <div className="sfl-stack">
         <div className="sfl-callout"><Glyph name="security" size={21} /><div>
-          <strong>{link.shared ? "将从全项目共享改为指定会话" : "只有你和勾选的会话可以访问"}</strong>
-          <p>{credential ? "允许直接读取明文，内容可能进入模型和宿主会话历史。" : "知识来源的 AI 可见性始终生效。"}更换成员或绑定新会话后须重新指定。</p>
+          <strong>{link.shared ? "改为仅指定会话可访问" : "仅你和所选会话可访问"}</strong>
+          <p>{credential ? "被授权的会话可直接读取明文，内容可能进入模型和对话历史。" : "来源对 AI 隐藏时仍无法读取。"}</p>
+          <p>成员或会话变更后需重新指定。</p>
         </div></div>
-        {!options.length && <p>当前没有可用会话。请先在花名册中绑定项目成员。</p>}
+        {!options.length && <p>暂无可选会话，请先为项目成员绑定会话。</p>}
         {options.map(member => <label className="sfl-permission" key={member.membershipId}>
           <input type="checkbox" checked={ids.includes(member.membershipId)} onChange={event => {
             setIds(event.currentTarget.checked ? [...ids, member.membershipId] : ids.filter(id => id !== member.membershipId));
@@ -234,7 +234,7 @@ function ReaderPicker({ item, link, members, busy, submit }: Pick<DetailProps, "
             setOpen(false);
             submit({ action: "grant", id: item.id, projectId: link.projectId, version: item.version,
               readers: selected.map(({ sessionUid, botId, membershipId }) => ({ sessionUid, botId, membershipId })) });
-          }}>{ids.length ? "仅授权 " + ids.length + " 个会话" : "仅本人可访问"}</button>
+          }}>{ids.length ? "授权所选会话" : "仅本人可访问"}</button>
         </div>
       </div>
     </SfGlassModal>}
@@ -260,7 +260,7 @@ function ProjectLinks({ item, members, projects, projectId, busy, submit }: Deta
 
   return <section className="sfl-links">
     <div className="sfl-row">
-      <strong>{projectId ? "项目访问权限" : "引用项目 · " + links.length}</strong>
+      <strong>{projectId ? "项目访问权限" : "引用项目"}</strong>
       {!projectId && active && available.length > 0 &&
         <button type="button" className="sf-btn sf-btn-sm" aria-expanded={adding} disabled={busy}
           onClick={() => setAdding(!adding)}><Glyph name={adding ? "close" : "plus"} size={14}/>{adding ? "取消" : "关联项目"}</button>}
@@ -285,13 +285,16 @@ function ProjectLinks({ item, members, projects, projectId, busy, submit }: Deta
           <button type="button" className="sf-btn sf-btn-sm" disabled={busy}
             onClick={() => submit({ action: "share", ...identity, projectId: link.projectId, shared: false })}>停止共享</button> :
           <SfConfirmAction label={credential ? "共享明文" : "共享"} disabled={busy}
-            confirmLabel={credential ? "允许项目全部 BOT 读取明文" : "确认项目内共享"}
+            confirmLabel={credential ? "确认共享明文" : "确认共享"}
             onConfirm={() => submit({ action: "share", ...identity, projectId: link.projectId, shared: true })} />)}
         {credential && <SfConfirmAction label="解除引用" disabled={busy} confirmLabel="确认移出项目"
           onConfirm={() => submit({ action: "unlink", ...identity, projectId: link.projectId })} />}
       </div>
     </div>)}
-    {credential && links.length > 0 && <small>获授权的会话无需逐次确认，明文可能进入模型和会话历史。解除引用后将拒绝新的读取。</small>}
+    {credential && links.length > 0 && <>
+      <small>获授权的会话可直接读取明文，内容可能进入模型和对话历史。</small>
+      <small>解除引用后不再允许读取。</small>
+    </>}
   </section>;
 }
 
@@ -315,7 +318,6 @@ export function LibraryDetails(props: DetailProps) {
         <Badge tone="accent"><Glyph name={category.icon} size={14}/>{category.label}</Badge>
         {item.environment && <Badge>{item.environment}</Badge>}
         {!active && <Badge tone={pending ? "warn" : "neutral"}>{stateLabels[item.state]}</Badge>}
-        <small className="sf-mono">v{item.version}</small>
       </div>
       <div className="sfl-heading">
         <h2>{item.title}</h2>
@@ -335,8 +337,8 @@ export function LibraryDetails(props: DetailProps) {
       {pending && <>
         {item.conflict ? <div className="sfl-callout"><Glyph name="security" /><div>
           <strong>「{item.conflict.title}」已有不同的密钥或密码</strong>
-          <p>核对明文后再替换。原有 {item.conflict.projects} 个项目将同步使用新值，旧值无法从版本历史恢复。</p>
-          <SfConfirmAction label="更新原凭据" disabled={busy} confirmLabel="确认替换原明文"
+          <p>替换后，{item.conflict.projects} 个引用项目都会使用新值，旧值无法恢复。</p>
+          <SfConfirmAction label="更新原凭据" disabled={busy} confirmLabel="确认替换"
             onConfirm={() => submit({ action: "rotate", id: item.id, version: item.version,
               targetId: item.conflict!.id, targetVersion: item.conflict!.version })} />
         </div></div> : command("确认收录", () => action("accept"), true)}
@@ -346,7 +348,7 @@ export function LibraryDetails(props: DetailProps) {
       {credential && <CopyButton text={"sfcred://" + item.id} label="复制引用" onFallback={() => props.notice("请在下方手动复制凭据引用。")} />}
       {!projectCredential && active && <>
         {command("编辑", edit, true)}
-        <SfConfirmAction label="归档" disabled={busy} confirmLabel={credential && item.links.length ? "暂停所有项目访问并归档" : "确认归档"}
+        <SfConfirmAction label="归档" disabled={busy} confirmLabel={credential && item.links.length ? "归档并暂停访问" : "确认归档"}
           onConfirm={() => action("archive")} />
       </>}
       {(item.state === "ignored" || (item.state === "archived" && !projectCredential)) &&
@@ -361,17 +363,15 @@ export function LibraryDetails(props: DetailProps) {
     </div>
     {reads && <RecentReads id={item.id} />}
     {history && <Versions id={item.id} />}
-    {projectCredential && !props.onCredential && <small>请在「知识记忆 → 密码与凭证」统一编辑或归档凭据。</small>}
+    {projectCredential && !props.onCredential && <small>请在「知识记忆 → 密码与凭证」中编辑或归档凭据。</small>}
     {item.ref && <div className="sfl-callout">
       <Glyph name="link" />
       <div>
         <strong>{sourceLabels[item.ref.kind]} · {item.refState === "missing" ? "来源缺失" :
           item.refState === "changed" ? "来源已有更新" : "已引用"}</strong>
-        {item.sourceRevision && <p>引用版本 {item.sourceRevision}{item.currentRevision && item.currentRevision !== item.sourceRevision &&
-          " · 当前 " + item.currentRevision}</p>}
-        {item.refState !== "missing" && item.sourceHidden && <p className="sfl-warning">来源仅本人可见，项目 BOT 无法检索此引用。</p>}
+        {item.refState !== "missing" && item.sourceHidden && <p className="sfl-warning">来源对 AI 隐藏，项目 BOT 无法读取此引用。</p>}
         {item.refState !== "missing" && item.kind === "document" && <SourcePreview item={item} />}
-        {item.refState === "missing" && <p>保留上次引用的位置，请检查来源是否已移除。</p>}
+        {item.refState === "missing" && <p>来源已移除，上次位置仍然保留。</p>}
         {item.refState === "changed" && <>
           {item.currentLocation && <p>{item.currentLocation}</p>}
           {active && command("核对更新", edit)}

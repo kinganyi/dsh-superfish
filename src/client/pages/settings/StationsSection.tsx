@@ -43,8 +43,6 @@ const DEFAULT_STATION_WORKDIR = ["D:", "app", "superfish-remote"].join("\\");
  */
 const PROBE_TIMEOUT_MS = SUPERFISH_STATION_PROBE_TIMEOUT_MS;
 const INIT_TIMEOUT_MS = SUPERFISH_STATION_INITIALIZE_TIMEOUT_MS;
-const PROBE_TIMEOUT_SECONDS = Math.round(PROBE_TIMEOUT_MS / 1000);
-const INIT_TIMEOUT_SECONDS = Math.round(INIT_TIMEOUT_MS / 1000);
 const TASK_LIMIT = 8;
 const PROBE_DETAIL_LIMIT = 220;
 const INIT_DETAIL_LIMIT = 260;
@@ -105,12 +103,12 @@ const MUTED_LINE_STYLE: CSSProperties = {
 
 function stationStatusMeta(raw: string | null | undefined): { readonly label: string; readonly tone: Tone } {
   const meta = raw ? STATION_STATUS_META[raw] : undefined;
-  return meta ?? { label: raw || "待探测", tone: "neutral" };
+  return meta ?? { label: raw ? "未知状态" : "待探测", tone: "neutral" };
 }
 
 function taskStatusMeta(raw: string | undefined): { readonly label: string; readonly tone: Tone } {
   const meta = raw ? STATION_TASK_STATUS_META[raw] : undefined;
-  return meta ?? { label: raw || "未知状态", tone: "neutral" };
+  return meta ?? { label: "未知状态", tone: "neutral" };
 }
 
 function clip(text: string | null | undefined, max: number): string {
@@ -135,7 +133,7 @@ const WORKER_STATE_LABEL: Readonly<Record<string, string>> = {
   offline: "未运行",
 };
 
-/** One short worker line from `StationView.workerState` (object or raw JSON text); "" when absent. */
+/** One short line about the station program from `StationView.workerState`; "" when absent. */
 function summarizeWorkerState(raw: unknown): string {
   let value: unknown = raw;
   if (typeof value === "string") {
@@ -144,7 +142,7 @@ function summarizeWorkerState(raw: unknown): string {
     try {
       value = JSON.parse(text);
     } catch {
-      return `Worker：${clip(text, 80)}`;
+      return "驻点程序状态未知";
     }
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) return "";
@@ -157,35 +155,43 @@ function summarizeWorkerState(raw: unknown): string {
     return "";
   };
   const stateRaw = firstString("state", "status");
-  const state = stateRaw ? (WORKER_STATE_LABEL[stateRaw.toLowerCase()] ?? stateRaw) : "";
-  const version = firstString("version", "workerVersion");
-  const heartbeat = firstString("heartbeatAt", "lastHeartbeatAt", "heartbeat");
-  const parts: string[] = [];
-  if (state) parts.push(state);
-  if (version) parts.push(version.startsWith("v") ? version : `v${version}`);
-  if (heartbeat) parts.push(`心跳 ${formatIso(heartbeat, "short", heartbeat)}`);
-  if (parts.length === 0) {
-    const running = rec.running;
-    if (typeof running === "boolean") return `Worker：${running ? "运行中" : "未运行"}`;
-    return "";
-  }
-  return `Worker：${parts.join(" · ")}`;
+  if (stateRaw) return `驻点程序：${WORKER_STATE_LABEL[stateRaw.toLowerCase()] ?? "状态未知"}`;
+  const running = rec.running;
+  if (typeof running === "boolean") return `驻点程序：${running ? "运行中" : "未运行"}`;
+  return "";
 }
 
 function taskCountText(st: StationDto): string {
   const parts: string[] = [];
   if (typeof st.pendingTaskCount === "number") parts.push(`待处理 ${st.pendingTaskCount}`);
   if (typeof st.runningTaskCount === "number") parts.push(`运行中 ${st.runningTaskCount}`);
-  if (parts.length === 0 && typeof st.activeTaskCount === "number") parts.push(`活动 ${st.activeTaskCount}`);
+  if (parts.length === 0 && typeof st.activeTaskCount === "number") parts.push(`${st.activeTaskCount} 条`);
   return parts.length > 0 ? `任务：${parts.join(" · ")}` : "";
 }
 
 function stepStatusLabel(status: string | undefined): string {
-  return status === "ok" ? "成功" : status === "skipped" ? "跳过" : status === "failed" ? "失败" : status || "未知";
+  return status === "ok" ? "成功" : status === "skipped" ? "跳过" : status === "failed" ? "失败" : "未知";
 }
 
 function stepStatusColor(status: string | undefined): string {
   return status === "ok" ? "var(--sf-ok)" : status === "failed" ? "var(--sf-danger)" : "var(--sf-ink-3)";
+}
+
+const STEP_NAME_LABEL: Readonly<Record<string, string>> = {
+  directories: "工作目录",
+  config: "驻点配置",
+  worker_asset: "驻点程序文件",
+  profile: "专用配置",
+  profile_patch: "配置补丁",
+  profile_validate: "配置校验",
+  worker: "驻点程序",
+  worker_restart: "重启驻点程序",
+  autostart: "开机自启",
+  ready_check: "就绪检查",
+};
+
+function stepNameLabel(name: string | undefined): string {
+  return (name && STEP_NAME_LABEL[name]) || "步骤";
 }
 
 function readTaskList(data: unknown): readonly StationTaskDto[] {
@@ -243,8 +249,8 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
       onError({
         code: res.code,
         message: timedOut
-          ? `探测「${st.name}」等待超过 ${PROBE_TIMEOUT_SECONDS} 秒仍未返回：远端可能仍在处理，建议稍后重新探测查看实际状态。`
-          : `探测「${st.name}」失败：${res.message}。远端可能仍在处理，建议稍后重新探测查看实际状态。`,
+          ? `探测「${st.name}」超时，远端可能仍在处理，请稍后重试。`
+          : `探测「${st.name}」失败：${res.message}`,
       });
       return;
     }
@@ -253,7 +259,7 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
     const detail = res.data?.detail ?? "";
     const meta = stationStatusMeta(status);
     setProbeNotes((prev) => ({ ...prev, [id]: { status, detail, at: res.data?.probedAt } }));
-    onNotice(`探测完成「${st.name}」：${meta.label}${detail ? ` · ${detail}` : ""}`);
+    onNotice(`探测完成「${st.name}」：${meta.label}`);
     await q.refresh();
   };
 
@@ -273,8 +279,8 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
       const err: InitError = {
         code: res.code,
         message: timedOut
-          ? `初始化「${st.name}」等待超过 ${INIT_TIMEOUT_SECONDS} 秒仍未返回：远端可能仍在初始化，请稍后点「刷新」或重新探测查看实际状态；确认前请不要重复初始化。`
-          : `初始化「${st.name}」未成功：${res.message}。远端可能仍处于中间状态，建议先重新探测查看实际状态，确认原因后再决定是否重试。`,
+          ? `初始化「${st.name}」超时，远端可能仍在处理。请先刷新或重新探测确认，勿重复初始化。`
+          : `初始化「${st.name}」未成功：${res.message}。请先重新探测确认状态后再重试。`,
       };
       setInitErrors((prev) => ({ ...prev, [id]: err }));
       onError(err);
@@ -283,18 +289,14 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
     const data = res.data ?? {};
     setInitResults((prev) => ({ ...prev, [id]: data }));
     if (data.ready === true) {
-      onNotice(
-        `远程驻点「${st.name}」初始化完成${data.changed === false ? "（已是最新，无改动）" : ""}，工作区已就绪。`,
-      );
+      onNotice(`已初始化「${st.name}」`);
     } else {
       // Never pretend ready: mark the failure, name the first failed step and keep the steps visible.
       const failedStep = (data.steps ?? []).find((step) => step.status === "failed");
-      const why = failedStep
-        ? `${failedStep.name || "步骤"}：${clip(failedStep.detail, 120) || "未成功"}`
-        : "尚有步骤未成功";
+      const why = failedStep ? `${stepNameLabel(failedStep.name)}未成功` : "尚有步骤未成功";
       const err: InitError = {
         code: "STATION_NOT_READY",
-        message: `「${st.name}」初始化已执行，但尚未就绪（${why}）。请查看该驻点的初始化步骤，确认原因后再决定是否重试。`,
+        message: `「${st.name}」尚未就绪：${why}。请展开步骤详情查看原因后重试。`,
       };
       setInitErrors((prev) => ({ ...prev, [id]: err }));
       onError(err);
@@ -321,11 +323,7 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
       });
       return;
     }
-    onNotice(
-      nextEnabled
-        ? `已启用远程驻点「${st.name}」。`
-        : `已停用远程驻点「${st.name}」：停用后不会向该驻点派发任务。`,
-    );
+    onNotice(nextEnabled ? `已启用「${st.name}」` : `已停用「${st.name}」`);
     await q.refresh();
     onOverviewChanged?.();
   };
@@ -344,17 +342,17 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
     if (!res.ok) {
       // The engine's actual code is RUNTIME_NODE_IN_USE; keep STATION_IN_USE as an old alias.
       const hint = res.code === "RUNTIME_NODE_IN_USE" || res.code === "STATION_IN_USE"
-        ? "仍有 BOT 的运行位置指向该驻点：请先到「BOT 角色 → 运行位置」改回本机或其他驻点。"
+        ? "该驻点仍是 BOT 的运行位置，请先在 BOT 设置中改回本机或其他驻点。"
         : res.code === "STATION_HAS_ACTIVE_TASKS"
-          ? "该驻点还有未结束的任务：请等待任务完成或失败后再移除。"
+          ? "该驻点还有未结束的任务，请等待任务结束后再移除。"
           : "";
       onError({
         code: res.code,
-        message: hint ? `${hint}（${res.message}）` : `移除「${st.name}」失败：${res.message}`,
+        message: hint || `移除「${st.name}」失败：${res.message}`,
       });
       return;
     }
-    onNotice(`已移除本地驻点登记「${st.name}」：只移除本地登记，不删除远端文件。`);
+    onNotice(`已移除登记「${st.name}」`);
     await q.refresh();
     onOverviewChanged?.();
   };
@@ -380,7 +378,7 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
       ...prev,
       [id]: res.ok
         ? { status: "loaded", tasks: readTaskList(res.data) }
-        : { status: "error", tasks: [], error: `${res.code}：${res.message}` },
+        : { status: "error", tasks: [], error: res.message },
     }));
     setBusyKey(null);
   };
@@ -404,11 +402,11 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
     setBusyKey(null);
     if (!res.ok) {
       // Keep the details open and every typed value intact; the top ErrorBanner shows the reason.
-      onError({ code: res.code, message: `保存远程驻点失败：${res.message}` });
+      onError({ code: res.code, message: `保存驻点失败：${res.message}` });
       return;
     }
     const addedName = res.data?.name || formName.trim();
-    onNotice(`已保存远程驻点「${addedName}」。下一步：探测可用性 → 初始化工作区。`);
+    onNotice(`已保存「${addedName}」`);
     setFormName("");
     setFormHost("");
     setFormSshUser("");
@@ -432,10 +430,10 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
         <div style={{ minWidth: 0 }}>
           <strong style={{ fontSize: 15 }}>远程驻点</strong>
           <div style={{ ...MUTED_LINE_STYLE, marginTop: 2 }}>
-            把 BOT 的运行位置放到另一台已装 DSH 的机器。移除只会解除本地登记，不会删除远端文件。
+            把 BOT 的运行位置设到另一台装有 DSH 的机器。
           </div>
           <div style={{ ...MUTED_LINE_STYLE, marginTop: 2 }}>
-            仅支持 Windows 远端与推进组房间消息派发；远端使用自己的模型凭据，不复制本机密钥，也不自动传输图片附件。
+            仅支持 Windows 与推进组房间任务；远端使用自己的模型凭据，不传图片附件。
           </div>
         </div>
         <button
@@ -463,12 +461,12 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
       )}
       {hasData && q.error && (
         <div style={{ fontSize: 13, color: "var(--sf-warn)", overflowWrap: "anywhere" }}>
-          列表可能不是最新：{q.error.message}（可点右上角「刷新」重试）
+          列表可能不是最新：{q.error.message}
         </div>
       )}
       {hasData && !q.isLoading && stations.length === 0 && (
         <div style={MUTED_LINE_STYLE}>
-          还没有远程驻点。添加一个后，就能在 BOT 的「运行位置」里选择它。
+          暂无远程驻点。
         </div>
       )}
 
@@ -554,7 +552,7 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                       disabled={actionsDisabled || !active}
                       onClick={() => void probeStation(st)}
                     >
-                      <BusyLabel busy={probing} pending="探测中…">探测可用性</BusyLabel>
+                      <BusyLabel busy={probing} pending="探测中…">探测</BusyLabel>
                     </button>
                     <button
                       type="button"
@@ -562,7 +560,7 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                       disabled={actionsDisabled || !active}
                       onClick={() => void initializeStation(st)}
                     >
-                      <BusyLabel busy={initializing} pending="初始化中…">初始化工作区</BusyLabel>
+                      <BusyLabel busy={initializing} pending="初始化中…">初始化</BusyLabel>
                     </button>
                     <button
                       type="button"
@@ -586,8 +584,8 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                       </BusyLabel>
                     </button>
                     <InlineConfirmButton
-                      label="移除本地登记"
-                      confirmLabel="确认移除（只移除本地登记，不删除远端文件）"
+                      label="移除登记"
+                      confirmLabel="确认移除，不删远端文件"
                       cancelLabel="取消"
                       busyLabel="移除中…"
                       busy={removing}
@@ -615,26 +613,29 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                     }}
                   >
                     <div style={{ fontWeight: 600 }}>
-                      初始化结果：{initResult.ready === true ? "已就绪" : "尚未就绪"}
-                      {initResult.changed === false ? "（无改动）" : ""}
+                      初始化{initResult.ready === true ? "完成" : "未完成"}
+                      {initResult.changed === false ? "，无需改动" : ""}
                     </div>
                     {(initResult.steps ?? []).length > 0 && (
-                      <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 2, color: "var(--sf-ink-2)" }}>
-                        {(initResult.steps ?? []).map((step: StationInitStepDto, index: number) => (
-                          <li key={`${step.name ?? "step"}:${index}`} style={{ overflowWrap: "anywhere" }}>
-                            <span style={{ fontWeight: 600, color: stepStatusColor(step.status) }}>
-                              {step.name || "步骤"} · {stepStatusLabel(step.status)}
-                            </span>
-                            {step.detail ? ` — ${clip(step.detail, INIT_DETAIL_LIMIT)}` : ""}
-                          </li>
-                        ))}
-                      </ol>
+                      <details>
+                        <summary style={{ cursor: "pointer", color: "var(--sf-ink-2)" }}>步骤详情</summary>
+                        <ol style={{ margin: 0, paddingLeft: 20, display: "flex", flexDirection: "column", gap: 2, color: "var(--sf-ink-2)" }}>
+                          {(initResult.steps ?? []).map((step: StationInitStepDto, index: number) => (
+                            <li key={`${step.name ?? "step"}:${index}`} style={{ overflowWrap: "anywhere" }}>
+                              <span style={{ fontWeight: 600, color: stepStatusColor(step.status) }}>
+                                {stepNameLabel(step.name)} · {stepStatusLabel(step.status)}
+                              </span>
+                              {step.detail ? ` — ${clip(step.detail, INIT_DETAIL_LIMIT)}` : ""}
+                            </li>
+                          ))}
+                        </ol>
+                      </details>
                     )}
                   </div>
                 )}
                 {initError && (
                   <div role="alert" style={{ fontSize: 13, color: "var(--sf-danger)", overflowWrap: "anywhere" }}>
-                    {initError.message}（{initError.code}）
+                    {initError.message}
                   </div>
                 )}
 
@@ -661,7 +662,7 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                     )}
                     {taskPanel?.status === "loaded" && taskPanel.tasks.length > 0 && (
                       <>
-                        <div style={MUTED_LINE_STYLE}>最近 {taskPanel.tasks.length} 条任务（最多 {TASK_LIMIT} 条）：</div>
+                        <div style={MUTED_LINE_STYLE}>最近 {taskPanel.tasks.length} 条任务：</div>
                         {taskPanel.tasks.map((task) => {
                           const tMeta = taskStatusMeta(task.status);
                           const bot = task.botNameSnapshot || task.botName || task.botId || "未知 BOT";
@@ -684,13 +685,6 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", fontSize: 13, minWidth: 0 }}>
                                 <Badge tone={tMeta.tone}>{tMeta.label}</Badge>
                                 <strong style={{ overflowWrap: "anywhere" }}>{bot}</strong>
-                                <span
-                                  className="sf-mono"
-                                  title={taskId}
-                                  style={{ color: "var(--sf-ink-3)", overflowWrap: "anywhere" }}
-                                >
-                                  {taskId.length > 16 ? `${taskId.slice(0, 16)}…` : taskId}
-                                </span>
                                 {at && <span style={{ color: "var(--sf-ink-3)" }}>{at}</span>}
                               </div>
                               {err && (
@@ -739,7 +733,7 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
               />
             </label>
             <label htmlFor={`${fieldId}-host`} style={FIELD_STYLE}>
-              <span style={FIELD_LABEL_STYLE}>Tailscale 地址 / 主机名（必填）</span>
+              <span style={FIELD_LABEL_STYLE}>主机地址（必填）</span>
               <input
                 id={`${fieldId}-host`}
                 className="sf-input"
@@ -774,7 +768,7 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                 className="sf-input sf-mono"
                 value={formWorkDir}
                 onChange={(event) => setFormWorkDir(event.target.value)}
-                placeholder="远端用于工作区、专用 DSH Home 与驻点文件的目录"
+                placeholder="远端用于存放任务文件的目录"
                 autoComplete="off"
                 spellCheck={false}
                 required
@@ -785,11 +779,11 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
 
           <details>
             <summary style={{ cursor: "pointer", fontSize: 13, color: "var(--sf-ink-3)" }}>
-              高级选项：Node 路径 / DSH 入口（留空自动探测）
+              高级选项
             </summary>
             <div style={{ ...FORM_GRID_STYLE, marginTop: 8 }}>
               <label htmlFor={`${fieldId}-node`} style={FIELD_STYLE}>
-                <span style={FIELD_LABEL_STYLE}>Node 可执行文件路径（可选）</span>
+                <span style={FIELD_LABEL_STYLE}>Node 路径（可选）</span>
                 <input
                   id={`${fieldId}-node`}
                   className="sf-input sf-mono"
@@ -826,7 +820,7 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
               <BusyLabel busy={busyKey === "add"} pending="保存中…">保存驻点</BusyLabel>
             </button>
             <span style={FIELD_HINT_STYLE}>
-              SSH 复用本机已有的 OpenSSH 配置与密钥互信；这里不收集密码或私钥。保存后可再探测、初始化工作区。
+              使用本机 SSH 配置登录，不保存密码或私钥。
             </span>
           </div>
         </form>

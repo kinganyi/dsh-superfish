@@ -25,7 +25,7 @@ function clean(value: unknown, max: number, multiline = false): string {
   check(typeof value === "string" && value.length <= max && value.isWellFormed()
     && !(multiline ? /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/ : /[\x00-\x1f\x7f]/).test(value), "字段过长或包含无效字符。");
   check(redactMetaString(value, 0) === value && !/[\w+.-]+:\/\/[^/\s]*@|[?&](?:token|key|secret|signature|password|auth|sig|api_key)=/i.test(value),
-    "普通字段疑似包含凭据，请将密码或密钥单独保存。");
+    "这里不能填写密码或密钥，请保存到凭据库。");
   return value.trim();
 }
 function fields(input: LibraryInput) {
@@ -40,7 +40,7 @@ function fields(input: LibraryInput) {
   check(input.kind === "credential" || (!input.secret && !account), "账号和密钥请保存到凭据库。");
   if (input.secret !== undefined) {
     check(typeof input.secret === "string" && input.secret.isWellFormed() && Buffer.byteLength(input.secret) <= 16384,
-      "密码或密钥需为 16 KiB 以内的文本。");
+      "密码或密钥过长，无法保存。");
     if (input.secret.length >= 4) check(![title, location, note, account, environment].some(v => v.includes(input.secret!)),
       "请从其他字段移除密钥或密码。");
   }
@@ -74,8 +74,8 @@ function sameActor(a: Principal, b: Principal | null) {
   return !!b && a.membershipId === b.membershipId && a.projectId === b.projectId && a.uid === b.uid && a.botId === b.botId && a.sessionId === b.sessionId;
 }
 const stale = "资料已更新，请刷新后重试。";
-const duplicate = "已有相同位置、账号和环境的资料。请编辑原记录或区分使用环境。";
-const guarded = "无法使用本机凭据保护服务，请检查 Windows 用户和运行环境。";
+const duplicate = "已有相同位置、账号和环境的资料，请编辑原记录或更换环境。";
+const guarded = "本机凭据保护不可用，请检查 Windows 账户与运行环境。";
 
 export class LibraryService {
   private readonly store: LibraryStore;
@@ -404,7 +404,7 @@ export class LibraryService {
           if (create && p) item.links.push({ projectId: p.projectId, name: p.name, readers: [], shared: m.shared ?? data.kind !== "credential" });
           else if (link && m.shared !== undefined) link.shared = m.shared;
           if (data.kind === "credential") {
-            check(!old || !p, "请在「密码与凭证」统一编辑，修改会同步至所有关联项目。");
+            check(!old || !p, "请在「密码与凭证」中编辑，修改会同步到所有关联项目。");
             check(!m.input?.ref && (replacement || record.sealed), "请输入密码或密钥。");
             if (replacement) {
               record.sealed = replacement;

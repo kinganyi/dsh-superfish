@@ -31,7 +31,7 @@ export async function tryHandleLibraryRoutes(ctx: RouteContext): Promise<boolean
     switch (subpath) {
       case "/library": return ok(await service.mutate(b as unknown as LibraryMutation));
       case "/library/reveal": {
-        if (typeof b.id !== "string" || typeof b.version !== "number") throw new LibraryError("请选择凭据版本。");
+        if (typeof b.id !== "string" || typeof b.version !== "number") throw new LibraryError("凭据信息不完整，请刷新后重试。");
         return ok({ secret: await service.revealOwner(b.id, b.version) });
       }
       default: return false;
@@ -39,7 +39,7 @@ export async function tryHandleLibraryRoutes(ctx: RouteContext): Promise<boolean
   } catch (error) {
     if (!ctx.res.destroyed) {
       if (error instanceof LibraryError) ctx.sendJson(400, false, null, { code: "LIBRARY_INVALID", message: error.message });
-      else ctx.sendJson(503, false, null, { code: "LIBRARY_UNAVAILABLE", message: "资料库暂不可用，请检查本机存储和凭据保护服务。" });
+      else ctx.sendJson(503, false, null, { code: "LIBRARY_UNAVAILABLE", message: "资料服务暂不可用，请稍后重试。" });
     }
     return true;
   }

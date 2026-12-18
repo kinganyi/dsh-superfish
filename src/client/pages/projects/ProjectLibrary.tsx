@@ -27,7 +27,7 @@ interface LibrarySelection {
 
 const messages = {
   save: "已保存", accept: "已收录", ignore: "已移至已忽略", restore: "已恢复",
-  archive: "已归档", link: "已关联项目", unlink: "已解除引用", share: "已更新访问权限", grant: "已更新授权会话", rotate: "已更新原凭据，保留现有项目引用", delete: "已删除凭据",
+  archive: "已归档", link: "已关联项目", unlink: "已解除引用", share: "已更新访问权限", grant: "已更新授权会话", rotate: "已更新原凭据", delete: "已删除凭据",
 };
 
 export function ProjectLibrary(props: ProjectLibraryProps) {
@@ -125,7 +125,6 @@ function LibraryBrowser({ projectId, projectName, itemId, onCredential, openSess
   const newItem = () => setEditor({ type: "new", draft: kind ? { kind, title: "" } : undefined });
   const alert = error && <ErrorBanner {...error} onDismiss={() => setError(null)} />;
   const locked = busy || loading;
-  const empty = !query && !kind && selection.state === "active" && !items.length;
   const selectedId = current?.id;
 
   useEffect(() => {
@@ -141,7 +140,7 @@ function LibraryBrowser({ projectId, projectName, itemId, onCredential, openSess
     <style>{libraryStyles}</style>
     {notice && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
     {!editor && !!data && alert}
-    <section className="sf-library" data-global={global} aria-label={global ? "系统凭据库" : "项目资料目录"}>
+    <section className="sf-library" data-global={global} aria-label={global ? "凭据库" : "项目资料目录"}>
       {!data ? <div className="sfl-empty">
         {error ? <ErrorBanner inline {...error} onRetry={() => void load(itemId)} /> : <span role="status">正在读取…</span>}
       </div> : <div className="sfl-body" data-detail={selection.detail && !!current}>
@@ -187,10 +186,9 @@ function LibraryBrowser({ projectId, projectName, itemId, onCredential, openSess
             })}
             {!filtered.length && <div className="sfl-empty">
               <strong>{filterActive ? "没有匹配的记录" : "暂无" + stateLabels[selection.state] + (global ? "凭据" : "资料")}</strong>
-              {empty && <small>{global ? "在这里保存密码和 API Key，再按需关联项目。" : "新增位置和账号，或引用已有文档、记忆与凭据。"}</small>}
             </div>}
           </div>
-          {global && !data.supported && <small className="sfl-warning">此设备暂不支持凭据加解密。</small>}
+          {global && !data.supported && <small className="sfl-warning">此设备暂无法保存或查看凭据。</small>}
         </aside>
         {current ? <LibraryDetails key={current.id + ":" + current.version} item={current}
           onCredential={onCredential ? id => { onClose?.(); onCredential(id); } : undefined}
@@ -200,10 +198,7 @@ function LibraryBrowser({ projectId, projectName, itemId, onCredential, openSess
           notice={setNotice} edit={() => setEditor({ type: "edit", item: current })} submit={submit} /> :
           <div className="sfl-empty sfl-guide">
             <Glyph name={global ? "security" : "folder"} size={36} />
-            <strong>{filterActive ? "换个关键词试试" : global ? "统一管理账号和密钥" : "把项目常用资料放在一起"}</strong>
-            {filterActive ? <button type="button" className="sf-btn sf-btn-sm" onClick={() => reset()}>清除筛选</button> :
-              <p>{global ? "一份凭据可以关联多个项目。可以授权整个项目，也可以只选几个会话。" :
-                "从知识库、AI 记忆、工作区、产出和凭据库引用已有内容。会话提出的建议可在「待确认」中处理。"}</p>}
+            {filterActive && <button type="button" className="sf-btn sf-btn-sm" onClick={() => reset()}>清除筛选</button>}
           </div>}
       </div>}
     </section>

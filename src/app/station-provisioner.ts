@@ -500,12 +500,12 @@ export class StationProvisioner {
     const mk = (status: RuntimeNodeProbeStatus, code: string | undefined, detail: string): StationProbeResult => {
       const items: StationProbeCheckItem[] = [
         { name: "os", ok: isWindows, ...(isWindows ? {} : { code: code ?? "UNSUPPORTED_OS" }), detail: isWindows ? `Windows (${checks.os.name || "windows"})` : "仅支持 Windows 远端" },
-        { name: "node", ok: nodeSatisfies, ...(nodeSatisfies ? {} : { code: "NODE_VERSION" }), detail: nodePath ? `${nodePath} ${nodeVersion}` : "未发现兼具 >= 24.22.3 的 Node" },
-        { name: "dsh", ok: dshSatisfies, ...(dshSatisfies ? {} : { code: "DSH_VERSION" }), detail: dshPath ? `${dshPath} ${dshVersion}` : "未发现 0.3.0-rc.4 DSH 入口" },
-        { name: "workDir", ok: !workDir.foreign && !workDir.unmanagedContent && !workDir.isReparse, detail: workDir.markerMine ? "已有本驻点标记" : workDir.foreign ? "属于其它驻点" : workDir.unmanagedContent ? "非空且无本系统标记" : "不存在或为空（待初始化）" },
-        { name: "profile", ok: !(profile.exists && !profile.managed), detail: profile.exists ? (profile.managed ? "受管专用 profile" : "已存在同名非受管 profile") : "尚不存在（待初始化）" },
-        { name: "credentials", ok: credentials.exists, detail: credentials.exists ? "远端凭据文件存在（不读取内容）" : "远端 USERPROFILE\\.dsh\\.credentials.yaml 不存在" },
-        { name: "worker", ok: worker.fresh, detail: worker.exists ? `pid=${worker.pid ?? "?"} heartbeat=${worker.heartbeatAt ?? "无"}${worker.fresh ? "" : "（未运行或心跳过期）"}` : "worker 未运行" },
+        { name: "node", ok: nodeSatisfies, ...(nodeSatisfies ? {} : { code: "NODE_VERSION" }), detail: nodePath ? `${nodePath} ${nodeVersion}` : "未发现可用 Node（需 24.22.3 及以上）" },
+        { name: "dsh", ok: dshSatisfies, ...(dshSatisfies ? {} : { code: "DSH_VERSION" }), detail: dshPath ? `${dshPath} ${dshVersion}` : "未发现可用 DSH（需 0.3.0-rc.4）" },
+        { name: "workDir", ok: !workDir.foreign && !workDir.unmanagedContent && !workDir.isReparse, detail: workDir.markerMine ? "已有本驻点标记" : workDir.foreign ? "属于其他驻点" : workDir.unmanagedContent ? "目录非空，无法确认归属" : "不存在或为空（待初始化）" },
+        { name: "profile", ok: !(profile.exists && !profile.managed), detail: profile.exists ? (profile.managed ? "专用配置可用" : "存在同名配置但不受管理") : "尚不存在（待初始化）" },
+        { name: "credentials", ok: credentials.exists, detail: credentials.exists ? "远端已有模型凭据" : "远端缺少模型凭据" },
+        { name: "worker", ok: worker.fresh, detail: worker.exists ? (worker.fresh ? "驻点程序运行正常" : "驻点程序未运行或已失联") : "驻点程序未运行" },
       ];
       (checks as { items: readonly StationProbeCheckItem[] }).items = items;
       const p: StationProbeResult = { status, detail, probedAt, ...(code ? { code } : {}), checks };
@@ -519,67 +519,67 @@ export class StationProvisioner {
     if (!isWindows) {
       status = "incompatible";
       code = "UNSUPPORTED_OS";
-      detail = "不兼容：仅支持 Windows 远端（UNSUPPORTED_OS）";
+      detail = "仅支持 Windows 远端。";
     } else if (node.nodeExe.trim() && nodePath.toLowerCase() !== node.nodeExe.trim().toLowerCase()) {
       status = "incompatible";
       code = "NODE_EXE_INVALID";
-      detail = `手填的 Node 路径不可用（${node.nodeExe.trim()}），请修正 nodeExe 或清空后让系统自动发现`;
+      detail = "手填的 Node 路径不可用，请修正或留空后重新探测。";
     } else if (!nodePath) {
       status = "needs_init";
       code = "NEED_NODE_EXE";
-      detail = "待初始化：未发现可用 Node（需要 >= 24.22.3）。请安装 Node 或在驻点高级设置中手填 nodeExe";
+      detail = "待初始化：未发现可用 Node（需 24.22.3 及以上）。请安装 Node，或在「高级选项」中填写 Node 路径。";
     } else if (!nodeSatisfies) {
       status = "incompatible";
       code = "NODE_VERSION_UNSUPPORTED";
-      detail = `不兼容：远端 Node ${nodeVersion || "（未知版本）"} 低于 24.22.3；可在高级设置手填满足版本的 nodeExe`;
+      detail = `不兼容：远端 Node 版本 ${nodeVersion || "（未知）"} 过低，需要 24.22.3 及以上。`;
     } else if (node.dshEntry.trim() && dshPath.toLowerCase() !== node.dshEntry.trim().toLowerCase()) {
       status = "incompatible";
       code = "DSH_ENTRY_INVALID";
-      detail = `手填的 DSH 入口不可用（${node.dshEntry.trim()}），请修正 dshEntry 或清空后让系统自动发现`;
+      detail = "手填的 DSH 入口不可用，请修正或留空后重新探测。";
     } else if (!dshPath) {
       status = "needs_init";
       code = "NEED_DSH_ENTRY";
-      detail = "待初始化：未发现 DSH 入口（需要 0.3.0-rc.4 的 apps/cli/lib/bin.js）。请在驻点高级设置中手填 dshEntry";
+      detail = "待初始化：未发现可用 DSH（需 0.3.0-rc.4）。请安装 DSH，或在「高级选项」中填写入口。";
     } else if (!dshSatisfies) {
       status = "incompatible";
       code = "DSH_VERSION_MISMATCH";
-      detail = `不兼容：远端 DSH 版本 ${dshVersion || "（未知）"} 不是 0.3.0-rc.4（需要 Node 运行 apps/cli/lib/bin.js）`;
+      detail = `不兼容：远端 DSH 版本 ${dshVersion || "（未知）"} 不符合要求，需要 0.3.0-rc.4。`;
     } else if (workDir.isReparse) {
       status = "incompatible";
       code = "STATION_UNSAFE_REPARSE";
-      detail = "不兼容：工作目录或其子目录是重解析点/junction/符号链接，拒绝访问与初始化（STATION_UNSAFE_REPARSE）";
+      detail = "不兼容：工作目录包含符号链接或重解析点，请更换目录。";
     } else if (workDir.foreign) {
       status = "incompatible";
       code = "STATION_WORKDIR_FOREIGN";
-      detail = "工作目录属于另一个驻点（station/config.json 的 nodeId 不一致），拒绝覆盖";
+      detail = "不兼容：该工作目录属于另一个驻点，请更换目录。";
     } else if (!workDir.markerMine && workDir.unmanagedContent) {
       status = "incompatible";
       code = "STATION_WORKDIR_NOT_EMPTY";
-      detail = "工作目录非空且没有本系统的驻点标记，拒绝初始化以免覆盖已有内容；请换一个空目录";
+      detail = "不兼容：工作目录非空且不属于现有驻点，请换一个新目录。";
     } else if (profile.exists && !profile.managed) {
       status = "incompatible";
       code = "STATION_PROFILE_NOT_MANAGED";
-      detail = "远端已存在同名 profile，但不是本系统管理的 headless 驻点 profile；拒绝覆盖/删除";
+      detail = "不兼容：远端已有同名配置且不受本插件管理，无法继续。";
     } else if (workDir.markerMine) {
       if (!profile.exists || !profile.patchExists || !worker.fresh) {
         status = "needs_init";
         code = "STATION_NEEDS_FINISH";
         detail = !profile.exists
-          ? "待续做初始化：专用 profile 尚未创建"
+          ? "待初始化：专用配置尚未创建。"
           : !profile.patchExists
-            ? "待续做初始化：专用 profile 补丁 cordis.patch.yml 尚未写入"
-            : "待续做初始化：worker 未运行或心跳过期；可再次执行初始化拉起 worker";
+            ? "待初始化：配置补丁尚未写入。"
+            : "待初始化：驻点程序未运行，可重新初始化。";
       } else {
         status = "ready";
-        detail = `远端就绪：Node ${nodeVersion} · DSH ${dshVersion} · worker 运行中（心跳 ${worker.heartbeatAt}）`;
+        detail = `已就绪：Node ${nodeVersion} · DSH ${dshVersion} · 驻点程序运行中。`;
       }
     } else if (!credentials.exists) {
       status = "needs_init";
       code = "STATION_CREDENTIALS_MISSING";
-      detail = `待初始化：远端凭据文件不存在（${credentialsPath || "USERPROFILE\\.dsh\\.credentials.yaml"}）；不会复制本机凭据，请先在远端准备模型凭据`;
+      detail = "待初始化：远端缺少模型凭据，请先在远端配置；不会复制本机凭据。";
     } else {
       status = "needs_init";
-      detail = `待初始化：Node ${nodeVersion} · DSH ${dshVersion}；工作目录 ${node.workDir}`;
+      detail = "待初始化：可开始初始化。";
     }
 
     const resultObj = mk(status, code, detail);
@@ -698,7 +698,7 @@ export class StationProvisioner {
       return {
         ok: false,
         code: "INVALID_STATION_DSH_HOME",
-        message: "驻点的 DSH_HOME 必须是 <workDir>\\home（专用隔离 home，不能复用其它目录）",
+        message: "驻点的 DSH 配置目录必须位于工作目录内。",
         probe: probeRes,
         station: probeRes.station,
       };
@@ -706,22 +706,22 @@ export class StationProvisioner {
     const nodeExe = (stationAfterProbe.nodeExe || checks.node.path || "").trim();
     const dshEntry = (stationAfterProbe.dshEntry || checks.dsh.path || "").trim();
     if (!nodeExe || !checks.node.satisfies) {
-      return { ok: false, code: "NEED_NODE_EXE", message: "未发现可用 Node（>= 24.22.3），请检查 nodeExe / 自动发现", probe: probeRes, station: probeRes.station };
+      return { ok: false, code: "NEED_NODE_EXE", message: "未发现可用 Node，请检查 Node 路径，或留空后重新探测。", probe: probeRes, station: probeRes.station };
     }
     if (!dshEntry || !checks.dsh.satisfies) {
-      return { ok: false, code: "NEED_DSH_ENTRY", message: "未发现可用 DSH 入口（0.3.0-rc.4），请检查 dshEntry / 自动发现", probe: probeRes, station: probeRes.station };
+      return { ok: false, code: "NEED_DSH_ENTRY", message: "未发现可用 DSH，请检查 DSH 入口，或留空后重新探测。", probe: probeRes, station: probeRes.station };
     }
     if (!checks.userProfile) {
-      return { ok: false, code: "STATION_CREDENTIALS_MISSING", message: "远端未返回 USERPROFILE，无法确定远端凭据文件位置", probe: probeRes, station: probeRes.station };
+      return { ok: false, code: "STATION_CREDENTIALS_MISSING", message: "无法确定远端模型凭据的位置。", probe: probeRes, station: probeRes.station };
     }
     const credentialsPath = winJoin(checks.userProfile, ".dsh", ".credentials.yaml");
     if (!checks.credentials.exists) {
-      return { ok: false, code: "STATION_CREDENTIALS_MISSING", message: `远端凭据文件不存在（${credentialsPath}）；请先在远端准备模型凭据，不会复制本机凭据`, probe: probeRes, station: probeRes.station };
+      return { ok: false, code: "STATION_CREDENTIALS_MISSING", message: "远端缺少模型凭据，请先在远端配置；不会复制本机凭据。", probe: probeRes, station: probeRes.station };
     }
 
     const worker = this.resolveWorkerSource();
     if (!worker) {
-      return { ok: false, code: "STATION_WORKER_ASSET_MISSING", message: "构建产物缺少 station-worker.mjs，请重新执行 node scripts/build.mjs", probe: probeRes, station: probeRes.station };
+      return { ok: false, code: "STATION_WORKER_ASSET_MISSING", message: "插件安装不完整，缺少驻点程序文件，请重新安装或更新插件。", probe: probeRes, station: probeRes.station };
     }
     const profile = node.profile || STATION_PROFILE_NAME;
     const patchContent = buildStationProfilePatch(credentialsPath);
@@ -750,7 +750,7 @@ export class StationProvisioner {
         options: { ...(opts?.signal ? { signal: opts.signal } : {}), timeoutMs: 230_000 },
       });
     } catch (err) {
-      const message = `初始化调用异常：${err instanceof Error ? err.message : String(err)}`;
+      const message = `初始化失败：${err instanceof Error ? err.message : String(err)}`;
       const station = await this.recordProbe(
         node.nodeId,
         { status: "error", detail: clipStationText(message, 500) },
@@ -798,14 +798,14 @@ export class StationProvisioner {
     let ready = claimReady && workerFresh && !steps.some((s) => s.status === "failed");
     if (!ready && !steps.some((s) => s.status === "failed")) {
       const detail = claimReady
-        ? "未观察到 worker 实际新鲜心跳（或心跳已过期），不能判定就绪"
-        : "远端引导脚本未确认就绪";
+        ? "驻点程序尚未确认在线。"
+        : "远端初始化未确认完成。";
       steps = [...steps, { name: "ready_check", status: "failed", detail }];
     }
     const changed = data.changed === true;
     const firstFailed = steps.find((s) => s.status === "failed");
-    const detailReady = `初始化完成：Node ${checks.node.version} · DSH ${checks.dsh.version} · worker 已就绪（心跳 ${workerSummary.heartbeatAt ?? "已确认"}）`;
-    const detailFailed = `初始化未完成：${firstFailed ? `${firstFailed.name} - ${firstFailed.detail}` : "未确认就绪"}`;
+    const detailReady = `初始化完成：Node ${checks.node.version} · DSH ${checks.dsh.version} · 驻点程序运行中。`;
+    const detailFailed = firstFailed ? "初始化未完成，请查看步骤详情。" : "初始化未完成。";
     const workerState = {
       exists: true,
       alive: workerSummary.alive,
