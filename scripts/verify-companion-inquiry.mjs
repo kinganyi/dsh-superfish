@@ -216,10 +216,11 @@ try {
   assert.equal(optedIn.assistant.model, "test/one");
   assert.ok(last().history.some(m => m.role === "user" && m.text === "本地勾选起点"));
   assert.ok(
-    last().history.some(m => m.role === "assistant" && /这次找到了这些记录|共同记忆/.test(m.text)),
+    last().history.some(m => m.role === "assistant" && m.text.includes("长期记忆") && m.text.includes("潮汐航标")),
     "explicitly opted-in local answers must be included even when allowContext=false",
   );
-  assert.match(JSON.stringify(last().history), /这次找到了这些记录/, "opted-in local answer keeps its cited record excerpt");
+  assert.match(JSON.stringify(last().history), /长期记忆/, "opted-in local answer labels the record with the canonical 长期记忆");
+  assert.match(JSON.stringify(last().history), /潮汐航标/, "opted-in local answer keeps its cited record excerpt");
   // Default continuation window = exactly the latest seven usable Q&A rounds, not seven
   // raw rounds sliced before filtering.
   await config("model:test/one", false);
