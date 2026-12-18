@@ -23,6 +23,7 @@ import { HealthBackupSection } from "./settings/HealthBackupSection.tsx";
 import { ModelsBudgetSection } from "./settings/ModelsBudgetSection.tsx";
 import { PoliciesSection } from "./settings/PoliciesSection.tsx";
 import { PrefsSection } from "./settings/PrefsSection.tsx";
+import { StationsSection } from "./settings/StationsSection.tsx";
 import { StorageCorpusSection } from "./settings/StorageCorpusSection.tsx";
 
 export type SettingsGroupId = import("../cache.ts").SettingsGroupMemory;
@@ -40,7 +41,7 @@ const MODULES: readonly SettingsModuleMeta[] = [
     id: "executors",
     no: "01",
     label: "执行器与外发",
-    duty: "管理执行器，测试连接与派发权限。外发操作需要人工审批。",
+    duty: "管理执行器、远程驻点，测试连接与派发权限。外发操作需要人工审批。",
   },
   {
     id: "models",
@@ -330,6 +331,12 @@ export function SettingsPage(props: {
                 <ExecutorsSection
                   executors={data?.executors ?? []}
                   onReload={handleReload}
+                  onOverviewChanged={onOverviewChanged}
+                  onError={setError}
+                  onNotice={setNotice}
+                />
+                <StationsSection
+                  isActive={isActive && group === "executors"}
                   onOverviewChanged={onOverviewChanged}
                   onError={setError}
                   onNotice={setNotice}

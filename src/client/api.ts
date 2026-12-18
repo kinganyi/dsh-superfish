@@ -223,6 +223,16 @@ export type RoomMessageDeliveryStatus =
 
 export type SteeringTargetDeliveryStatus = "queued" | "delivered" | "unavailable" | "failed" | "skipped";
 
+/** v3.2 remote-station task state carried by an additive `SteeringTargetReceiptDto.remoteState`. */
+export type SteeringRemoteTaskState =
+  | "queued"
+  | "submitted"
+  | "accepted"
+  | "running"
+  | "completed"
+  | "replied"
+  | "failed";
+
 /** One image attached to a steering-room message (`dataUrl` is a `data:image/...` URL). */
 export type RoomMessageAttachmentDto = import("../domain/projects.ts").RoomMessageAttachment;
 
@@ -264,6 +274,14 @@ export interface SteeringTargetReceiptDto {
   readonly acceptedAt?: string;
   /** ISO time when SuperFish observed the target Session actually consume/complete the turn. */
   readonly confirmedAt?: string;
+  /**
+   * v3.2 remote-station dispatch: additive receipt fields. Local BOT targets omit them and
+   * keep the original five-value `status` semantics untouched.
+   */
+  readonly taskId?: string;
+  readonly nodeId?: string;
+  readonly nodeName?: string;
+  readonly remoteState?: SteeringRemoteTaskState;
 }
 
 export interface ProjectRosterDto {
@@ -373,6 +391,106 @@ export interface BotDetailDto extends BotBriefDto {
   readonly currentVersion: BotVersionDto | null;
   readonly activeWriter: BotWriterDto | null;
   readonly mountedFunctions: readonly FunctionBriefDto[];
+  /** v3.2 运行位置：远程驻点 nodeId；缺省/null/空串 = 本机（旧宿主数据默认本机）。 */
+  readonly runtimeNodeId?: string | null;
+  /** v3.2 读时 JOIN 的驻点显示名；旧数据缺省，可用驻点列表或 nodeId 兜底。 */
+  readonly runtimeNodeName?: string | null;
+}
+
+// ── v3.2 Remote Stations (设置 → 执行器与外发 → 远程驻点 / BOT 运行位置) ───────
+
+/** Mirrors `RuntimeNodeProbeStatus`; unexpected runtime strings fall back to the "unknown" UI meta. */
+export type StationProbeStatusDto =
+  | "unknown"
+  | "needs_init"
+  | "ready"
+  | "offline"
+  | "incompatible"
+  | "error";
+
+/** `GET /stations` item / `StationView`. Fields beyond the core ones are tolerated as optional. */
+export interface StationDto {
+  readonly nodeId: string;
+  readonly name: string;
+  readonly transport?: string;
+  readonly host: string;
+  readonly sshUser: string;
+  readonly port?: number;
+  readonly workDir: string;
+  readonly nodeExe?: string;
+  readonly dshEntry?: string;
+  readonly dshHome?: string;
+  readonly profile?: string;
+  readonly enabled?: boolean;
+  readonly lastProbeStatus?: StationProbeStatusDto;
+  readonly lastProbeDetail?: string;
+  readonly lastProbeAt?: string | null;
+  readonly lastInitAt?: string | null;
+  /** Worker.json summary (object) or its raw JSON text — read defensively, never trusted as HTML. */
+  readonly workerState?: unknown;
+  readonly createdAt?: string;
+  readonly updatedAt?: string;
+  readonly pendingTaskCount?: number;
+  readonly runningTaskCount?: number;
+  readonly activeTaskCount?: number;
+  readonly lastError?: string | null;
+}
+
+/** `POST /stations/:nodeId/probe` response. Offline / needs_init arrive as HTTP 200 data. */
+export interface StationProbeResultDto {
+  readonly status: StationProbeStatusDto;
+  readonly detail?: string;
+  readonly probedAt?: string;
+  readonly station?: StationDto;
+  readonly checks?: unknown;
+}
+
+export interface StationInitStepDto {
+  readonly name?: string;
+  readonly status?: "ok" | "skipped" | "failed" | string;
+  readonly detail?: string;
+}
+
+/** `POST /stations/:nodeId/initialize` response — `ready:false` must never be shown as a success. */
+export interface StationInitializeResultDto {
+  readonly station?: StationDto;
+  readonly ready?: boolean;
+  readonly changed?: boolean;
+  readonly steps?: readonly StationInitStepDto[];
+  readonly worker?: unknown;
+}
+
+export type StationTaskStatusDto =
+  | "queued"
+  | "submitted"
+  | "accepted"
+  | "running"
+  | "completed"
+  | "replied"
+  | "failed";
+
+/** `GET /stations/:nodeId/tasks?limit=N` item (debug/receipt view, not a new task model). */
+export interface StationTaskDto {
+  readonly taskId: string;
+  readonly nodeId?: string | null;
+  readonly nodeName?: string;
+  readonly nodeNameSnapshot?: string;
+  readonly botId?: string;
+  readonly botName?: string;
+  readonly botNameSnapshot?: string;
+  readonly status?: StationTaskStatusDto;
+  readonly attempts?: number;
+  readonly lastError?: string;
+  readonly errorCode?: string;
+  readonly errorDetail?: string;
+  readonly createdAt?: string;
+  readonly updatedAt?: string;
+  readonly submittedAt?: string | null;
+  readonly acceptedAt?: string | null;
+  readonly startedAt?: string | null;
+  readonly completedAt?: string | null;
+  readonly repliedAt?: string | null;
+  readonly ackedAt?: string | null;
 }
 
 export type FunctionRevisionStatusDto =

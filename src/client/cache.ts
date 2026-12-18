@@ -189,6 +189,8 @@ export function isSuperfishLongRunningPath(path: string): boolean {
   if (pathname.startsWith("/executors/") && (pathname.endsWith("/probe") || pathname.endsWith("/dispatch"))) {
     return true;
   }
+  // v3.2 remote stations: probe / initialize / poll may block on an SSH round-trip or worker boot.
+  if (/^\/stations\/[^/]+\/(?:probe|initialize|poll)$/.test(pathname)) return true;
   if (pathname === "/vault/rebuild" || pathname === "/graph/build-links") return true;
   return false;
 }
@@ -225,6 +227,7 @@ const STALE_TIME_RULES: ReadonlyArray<{ readonly prefix: string; readonly staleT
   { prefix: "/memories", staleTimeMs: 30_000 },
   { prefix: "/functions", staleTimeMs: 30_000 },
   { prefix: "/bots", staleTimeMs: 30_000 },
+  { prefix: "/stations", staleTimeMs: 15_000 },
   { prefix: "/sessions", staleTimeMs: 20_000 },
   { prefix: "/projects", staleTimeMs: 10_000 },
   { prefix: "/rooms", staleTimeMs: 10_000 },
@@ -261,6 +264,12 @@ const MUTATION_DOMAIN_RULES: readonly MutationDomainRule[] = [
     // BOT rename changes read-time JOIN names in rosters, sessions and stream leaders, so the
     // write must also invalidate project/session caches (v3.1).
     invalidate: ["/bots", "/functions", "/overview", "/graph/dual-brain", "/projects", "/sessions"],
+  },
+  {
+    resources: ["stations"],
+    // Station registry / probe / initialize / enable writes change the settings overview, the
+    // BOT runtime-location view and project rosters that read the station label (v3.2).
+    invalidate: ["/stations", "/settings/overview", "/overview", "/bots", "/projects"],
   },
   {
     resources: ["memories", "vault", "graph"],

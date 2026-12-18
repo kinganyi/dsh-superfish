@@ -200,6 +200,44 @@ export const EXECUTOR_CWD_POLICY_ZH: Readonly<Record<string, string>> = {
   explicit: "显式指定",
 };
 
+/** v3.2 远程驻点：最近探测状态（`lastProbeStatus`）。状态用文字表达，颜色只做辅助。 */
+export const STATION_STATUS_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "neutral" | "danger" | "accent" }>
+> = {
+  unknown: { label: "待探测", tone: "neutral" },
+  needs_init: { label: "待初始化", tone: "neutral" },
+  ready: { label: "就绪", tone: "ok" },
+  offline: { label: "离线", tone: "warn" },
+  incompatible: { label: "不兼容", tone: "danger" },
+  error: { label: "异常", tone: "danger" },
+};
+
+/** v3.2 远程驻点任务状态（`StationTaskView.status`），仅用于驻点卡片里的任务摘要。 */
+export const STATION_TASK_STATUS_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "neutral" | "danger" | "accent" }>
+> = {
+  queued: { label: "待投递", tone: "neutral" },
+  submitted: { label: "已投递远端", tone: "accent" },
+  accepted: { label: "远端已认领", tone: "accent" },
+  running: { label: "远端执行中", tone: "accent" },
+  completed: { label: "远端结果已取回", tone: "accent" },
+  replied: { label: "已回复原线程", tone: "ok" },
+  failed: { label: "任务失败", tone: "danger" },
+};
+
+/** v3.2 推进组消息回执：target.remoteState 的远端文案。不改本地 5 状态的既有词表。 */
+export const REMOTE_TARGET_STATE_META: Readonly<
+  Record<string, { readonly label: string; readonly tone: "ok" | "warn" | "neutral" | "danger" | "accent" }>
+> = {
+  queued: { label: "待远端回执", tone: "accent" },
+  submitted: { label: "待远端认领", tone: "accent" },
+  accepted: { label: "远端已认领", tone: "accent" },
+  running: { label: "远端处理中", tone: "accent" },
+  completed: { label: "远端已出结果", tone: "accent" },
+  replied: { label: "远端已回执", tone: "ok" },
+  failed: { label: "远端任务失败", tone: "danger" },
+};
+
 export const TIER_ZH: Readonly<Record<string, string>> = {
   fast: "轻量档",
   standard: "标准档",
