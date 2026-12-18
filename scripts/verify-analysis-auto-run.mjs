@@ -751,7 +751,7 @@ await test("routes: owner-only GET/POST, 400/503 validation, and 409 manual-pull
   });
   assert.equal(distill.status, 400);
   assert.equal(distill.body.error.code, "AUTO_RUN_UNSUPPORTED");
-  assert.match(distill.body.error.message, /深炼/);
+  assert.match(distill.body.error.message, /深度提炼/);
   const unknownGroup = await callRoute({
     method: "POST",
     engine,
