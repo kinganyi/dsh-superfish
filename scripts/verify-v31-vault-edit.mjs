@@ -121,7 +121,7 @@ await test("T1. Static UX contracts: AI 记忆库 rename, Ctrl+K title removal, 
   assert.ok(page.includes("AI 记忆库"), "loading/toast sentence should read AI 记忆库");
   assert.ok(page.includes("新建 AI 记忆"), "new-memory modal title must be renamed");
   assert.ok(page.includes('aria-label="AI 记忆库"'), "memories section aria-label must read AI 记忆库");
-  assert.ok(page.includes("AI 记忆库与它们之间的联系"), "subtitle must use the canonical spaced AI 记忆库");
+  assert.ok(page.includes("个人知识库与 AI 记忆库"), "subtitle must use the canonical spaced AI 记忆库");
   assert.equal(/⌘K|Ctrl\+K/.test(page), false, "MemoryVaultPage must not promise any Ctrl+K shortcut");
   assert.match(page, /onClick=\{onOpenSearch\}[\s\S]{0,160}全局搜索/,
     "search button click handler and the canonical 全局搜索 label must stay wired");
@@ -183,7 +183,7 @@ await test("T1. Static UX contracts: AI 记忆库 rename, Ctrl+K title removal, 
   assert.equal(reader.includes("重新加载（丢弃当前修改）"), false,
     "conflict reload button must not keep the old parenthetical label");
   const trashPanel = readFileSync(join(srcRoot, "pages", "memory", "VaultTrashPanel.tsx"), "utf8");
-  for (const needle of ["/restore", "/purge", "confirm: true", "彻底删除", "确认彻底删除", "恢复"]) {
+  for (const needle of ["/restore", "/purge", "confirm: true", "永久删除", "确认永久删除", "恢复"]) {
     assert.ok(trashPanel.includes(needle), `VaultTrashPanel must contain: ${needle}`);
   }
 
