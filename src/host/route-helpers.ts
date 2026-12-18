@@ -16,6 +16,8 @@ import type { AnalysisRunner } from "../app/analysis-runner.ts";
 import type { CorpusBackfillScheduler } from "../app/corpus-backfill-scheduler.ts";
 import type { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
 import type { EffectsOutbox } from "../app/effects-outbox.ts";
+import type { StationProvisioner } from "../app/station-provisioner.ts";
+import type { StationRelay } from "../app/station-relay.ts";
 import type {
   DshAgentDefaultModelLike,
   DshLlmRuntimeLike,
@@ -88,6 +90,9 @@ export interface PanelRouteDeps {
     readonly skippedSubagentOrBlank: number;
   }>;
   readonly executorRunner?: ExternalExecutorRunner;
+  /** v3.2 remote stations: optional so old unit-test route deps keep compiling (routes answer 503). */
+  readonly stationProvisioner?: StationProvisioner;
+  readonly stationRelay?: StationRelay;
   readonly channelNotifier?: ChannelNotifier;
   readonly questionRouter?: QuestionRouterController;
   readonly steeringDispatcher?: SteeringDispatcher;

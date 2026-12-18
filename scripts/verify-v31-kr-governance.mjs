@@ -3,7 +3,7 @@
  * v3.1 KR Governance Verification Suite (`scripts/verify-v31-kr-governance.mjs`).
  *
  * Imports ONLY the compiled `../lib/index.js` runtime (identical to the real DSH host) and exercises:
- *  T1. control v12→v14 migration (isolated os.tmpdir DB; 0013 KR + 0014 patrol), legacy KRs preserved byte-for-byte but
+ *  T1. control v12→v15 migration (isolated os.tmpdir DB; 0013 KR + 0014 patrol + 0015 remote station), legacy KRs preserved byte-for-byte but
  *      lifecycle=legacy_unreviewed / not counted as achieved / readable / CHECK+FK / idempotent;
  *      legacy single-item Owner adopt (adopt_legacy proposal + events).
  *  T2. AI tool surface cannot reach human gates (allowlist + runtime Proxy), bot/tool-recorded/
@@ -380,7 +380,7 @@ async function main() {
 
   try {
     // ── T1 ────────────────────────────────────────────────────────────────────────────────
-await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewed (not achieved), CHECK/FK/idempotent, Owner adopt", async () => {
+await test("T1. control v12→v15 migration keeps legacy KRs as legacy_unreviewed (not achieved), CHECK/FK/idempotent, Owner adopt", async () => {
       const mdir = mkdtempSync(join(tmpdir(), "sf-v31-kr-mig-"));
       tempDirs.push(mdir);
       buildV12ControlDb(mdir);
@@ -388,9 +388,9 @@ await test("T1. control v12→v14 migration keeps legacy KRs as legacy_unreviewe
       let st = SqliteStorage.open({ dataDir: mdir });
       let health = st.getMigrationHealth();
       ok(health.control.ok === true, `control migration health: ${JSON.stringify(health.control)}`);
-    ok(health.control.version === 14, `control version must be exactly v14 (0013 KR + 0014 patrol), got ${health.control.version}`);
+    ok(health.control.version === 15, `control version must be exactly v15 (0013 KR + 0014 patrol + 0015 remote station), got ${health.control.version}`);
       const edition = st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get();
-      eq(String(edition?.value ?? ""), "v3.1-unified", "schema_edition updated by 0013");
+      eq(String(edition?.value ?? ""), "v3.2-unified", "schema_edition updated by 0015");
 
       const migrated = st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 13").get();
       eq(Number(migrated?.n ?? 0), 1, "0013 recorded exactly once in sf_migrations ledger");

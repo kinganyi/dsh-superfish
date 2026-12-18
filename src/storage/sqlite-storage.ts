@@ -80,6 +80,7 @@ import { M4DecisionEvolutionStore } from "./m4-decision-evolution-store.ts";
 import { M5AttentionStore } from "./m5-attention-store.ts";
 import { M5CorpusGovernanceStore } from "./m5-corpus-governance-store.ts";
 import { M5ExecutorsPolicyStore } from "./m5-executors-policy-store.ts";
+import { M5RuntimeStationStore } from "./m5-runtime-station-store.ts";
 import { ensureMigrations, hasPendingMigrations, verifyMigrations } from "./migrator.ts";
 import {
   inImmediateTx,
@@ -185,6 +186,7 @@ export class SqliteStorage implements StoragePort {
   private readonly m5: M5ExecutorsPolicyStore;
   private readonly m5Attention: M5AttentionStore;
   private readonly m5Corpus: M5CorpusGovernanceStore;
+  private readonly m5Stations: M5RuntimeStationStore;
   private readonly dirLock: DirLock | null;
   private corpusRelocationHooks: CorpusRelocationExternalHooks | null = null;
   private closed = false;
@@ -272,6 +274,7 @@ export class SqliteStorage implements StoragePort {
       dataDir,
     });
     this.m5Attention = new M5AttentionStore(this.controlDb);
+    this.m5Stations = new M5RuntimeStationStore(this.controlDb);
     this.locationManager = new StorageLocationManager({
       dataDir,
       controlDb: this.controlDb,
@@ -1086,6 +1089,25 @@ export class SqliteStorage implements StoragePort {
     return this.m5.updateExecutorProbe(executorId, status, detail);
   }
   deleteExecutor(executorId: string) { return this.m5.deleteExecutor(executorId); }
+
+  // ── v3.2 Remote Station delegates (runtime nodes + station tasks) ─────────
+  listRuntimeNodes() { return this.m5Stations.listRuntimeNodes(); }
+  getRuntimeNode(nodeId: string) { return this.m5Stations.getRuntimeNode(nodeId); }
+  insertRuntimeNode(input: Parameters<M5RuntimeStationStore["insertRuntimeNode"]>[0]) { return this.m5Stations.insertRuntimeNode(input); }
+  updateRuntimeNodeRow(nodeId: string, patch: Parameters<M5RuntimeStationStore["updateRuntimeNodeRow"]>[1]) { return this.m5Stations.updateRuntimeNodeRow(nodeId, patch); }
+  recordRuntimeNodeProbe(nodeId: string, update: Parameters<M5RuntimeStationStore["recordRuntimeNodeProbe"]>[1]) { return this.m5Stations.recordRuntimeNodeProbe(nodeId, update); }
+  deleteRuntimeNodeRow(nodeId: string) { return this.m5Stations.deleteRuntimeNodeRow(nodeId); }
+  countBotsForRuntimeNode(nodeId: string) { return this.m5Stations.countBotsForRuntimeNode(nodeId); }
+  countActiveStationTasksForNode(nodeId: string) { return this.m5Stations.countActiveStationTasksForNode(nodeId); }
+  setBotRuntimeNode(botId: string, runtimeNodeId: string | null) { return this.m2.setBotRuntimeNode(botId, runtimeNodeId); }
+  getBotRuntimeNode(botId: string) { return this.m2.getBotRuntimeNode(botId); }
+  createStationTaskRow(input: Parameters<M5RuntimeStationStore["createStationTaskRow"]>[0]) { return this.m5Stations.createStationTaskRow(input); }
+  findStationTaskByRoomBot(roomMessageId: string, botId: string) { return this.m5Stations.findStationTaskByRoomBot(roomMessageId, botId); }
+  getStationTask(taskId: string) { return this.m5Stations.getStationTask(taskId); }
+  listStationTasks(opts?: Parameters<M5RuntimeStationStore["listStationTasks"]>[0]) { return this.m5Stations.listStationTasks(opts); }
+  listActiveStationTasks() { return this.m5Stations.listActiveStationTasks(); }
+  updateStationTaskRow(taskId: string, patch: Parameters<M5RuntimeStationStore["updateStationTaskRow"]>[1]) { return this.m5Stations.updateStationTaskRow(taskId, patch); }
+  markStationTaskReplied(taskId: string, update: Parameters<M5RuntimeStationStore["markStationTaskReplied"]>[1]) { return this.m5Stations.markStationTaskReplied(taskId, update); }
   deleteDecider(deciderId: string) { return this.m5.deleteDecider(deciderId); }
   listPolicies() { return this.m5.listPolicies(); }
   createPolicy(input: Parameters<M5ExecutorsPolicyStore["createPolicy"]>[0]) { return this.m5.createPolicy(input); }

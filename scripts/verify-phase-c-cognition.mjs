@@ -318,6 +318,12 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       ctrl.exec("ALTER TABLE sf_project_roots DROP COLUMN purpose;");
       ctrl.exec("DROP TABLE IF EXISTS sf_patrol_followup_urges;");
       ctrl.exec("DROP TABLE IF EXISTS sf_patrol_followups;");
+      // v3.2 remote station (0015): strip new tables + the sf_bots.runtime_node_id column/index
+      // (with its partial index dropped first) so replaying 0015 does not hit duplicate objects.
+      ctrl.exec("DROP TABLE IF EXISTS sf_station_tasks;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_runtime_nodes;");
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_bots_runtime_node;");
+      ctrl.exec("ALTER TABLE sf_bots DROP COLUMN runtime_node_id;");
       ctrl.exec("DELETE FROM sf_migrations WHERE version >= 6;");
       // v2.8: the v5 downgrade must also strip the additive `0009_v28_session_visibility`
       // columns/index, otherwise the replayed 0009 hits "duplicate column name: host_archived".
@@ -475,7 +481,7 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       assert.equal(migrated.memoryDb.prepare("PRAGMA foreign_key_check").all().length, 0);
       assert.equal(
         String(migrated.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value),
-        "v3.1-unified",
+        "v3.2-unified",
       );
       assert.equal(
         String(migrated.memoryDb.prepare("SELECT value FROM mem_meta WHERE key = 'schema_edition'").get()?.value),
@@ -517,7 +523,7 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
 
       assert.equal(
         String(st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value),
-        "v3.1-unified",
+        "v3.2-unified",
       );
       assert.equal(
         String(st.memoryDb.prepare("SELECT value FROM mem_meta WHERE key = 'schema_edition'").get()?.value),
@@ -1946,6 +1952,12 @@ await test("T10. Blind review adversarial probes: R1 readonly-POST side-effect l
       try {
         // Downgrade control.sqlite to v5 with populated parent + child rows
         ctrl.exec("PRAGMA foreign_keys = OFF;");
+        // v3.2 remote station (0015): strip additive objects/column too so a future replay order that
+        // reaches 0015 after the FK-disabled 0006 guard cannot hit duplicate table/column errors.
+        ctrl.exec("DROP TABLE IF EXISTS sf_station_tasks;");
+        ctrl.exec("DROP TABLE IF EXISTS sf_runtime_nodes;");
+        ctrl.exec("DROP INDEX IF EXISTS idx_sf_bots_runtime_node;");
+        ctrl.exec("ALTER TABLE sf_bots DROP COLUMN runtime_node_id;");
         ctrl.exec("DELETE FROM sf_migrations WHERE version >= 6;");
         // v2.8: same additive-migration strip as T1 so the ledger truly matches a v5 schema.
         ctrl.exec("DROP INDEX IF EXISTS idx_sf_sessions_visible;");

@@ -45,6 +45,8 @@ import type {
 } from "../app/llm-runtime-helper.ts";
 import { runWithoutInitiator } from "../app/llm-runtime-helper.ts";
 import { SessionRuntime } from "../app/session-runtime.ts";
+import { StationProvisioner } from "../app/station-provisioner.ts";
+import { StationRelay } from "../app/station-relay.ts";
 import {
   SteeringDispatcher,
   type DshAgentPresetsLike,
@@ -75,6 +77,7 @@ import {
   type ExecutorCaptureRecord,
 } from "./external-executor-runner.ts";
 import { installL1ActionCards, installProposalReadyDispatch } from "./l1-action-cards.ts";
+import { createOpenSshTransport } from "./station-ssh.ts";
 import { installProjectRoleContext } from "./project-role-context.ts";
 import { installQuestionWaterfall, type QuestionRouterController } from "./question-waterfall.ts";
 import {
@@ -123,6 +126,35 @@ export {
 export { computeLineDiff, matchProjectByCwd, normalizePathString, computeHonestProgress } from "../domain/projects.ts";
 export { SessionRuntime, SESSION_EVENT_WHITELIST } from "../app/session-runtime.ts";
 export { installAgentScopeGuards } from "./agent-scope-guard.ts";
+export {
+  StationProvisioner,
+  buildStationProfilePatch,
+  nodeVersionSatisfies,
+  dshVersionSatisfies,
+  STATION_PROFILE_NAME,
+  STATION_TASK_TIMEOUT_MS,
+} from "../app/station-provisioner.ts";
+export { StationRelay } from "../app/station-relay.ts";
+export { buildStationTaskPrompt, STATION_PROMPT_MAX_BYTES } from "../app/station-prompt.ts";
+export {
+  aggregateSteeringDeliveryStatus,
+  persistTargetReceipt,
+  persistDispatchReceipts,
+} from "../app/steering-receipts.ts";
+export {
+  createOpenSshTransport,
+  buildOpenSshArgs,
+  buildOpenSshEnv,
+  buildStationBootstrapEncodedCommand,
+  buildStationScpArgs,
+  buildStationTempQueryEncodedCommand,
+  buildStationDeleteEncodedCommand,
+  getStationBootstrapLoaderText,
+  getStationRemoteScript,
+  validateRemoteTempDir,
+  isStationRemoteRequestPath,
+  STATION_OP_TIMEOUTS_MS,
+} from "./station-ssh.ts";
 export {
   installSuperfishSkillsProvider,
   SUPERFISH_SKILL_PROVIDER_NAME,
@@ -393,6 +425,8 @@ export interface SuperfishPluginConfig {
   readonly factoryPresetOnBoot?: boolean;
   /** v3.1: max bytes for one artifacts-area KR delivery file (default 100 MiB; env SUPERFISH_KR_ARTIFACT_MAX_BYTES). */
   readonly krArtifactMaxBytes?: number;
+  /** v3.2: start the remote-station relay background poller on boot (default true in production, false in `applyForTest`). */
+  readonly stationRelayOnBoot?: boolean;
 }
 
 export interface SuperfishRuntimeHandle {
@@ -405,6 +439,8 @@ export interface SuperfishRuntimeHandle {
   readonly analysisRunner: AnalysisRunner;
   readonly analysisAutoRunner: AnalysisAutoRunner;
   readonly executorRunner: ExternalExecutorRunner;
+  readonly stationProvisioner: StationProvisioner;
+  readonly stationRelay: StationRelay;
   readonly channelNotifier: ChannelNotifier;
   readonly questionRouter: QuestionRouterController;
   readonly panelHandler: PanelRequestHandler;
@@ -807,6 +843,22 @@ function bootRuntime(
   }
   const toolsEngineProxy = createToolsEngineProxy(engine);
 
+  // v3.2 Remote Stations: one production OpenSSH transport shared by the provisioner (probe /
+  // initialize) and the relay (enqueue / status / fetch_artifact / ack). applyForTest defaults the
+  // relay timer off; tests swapped the transport via setTransport(fake) and call pollAllOnce().
+  const stationTransport = createOpenSshTransport({ logger: ctx.logger });
+  const stationProvisioner = new StationProvisioner({
+    transport: stationTransport,
+    engine: runtimeEngine,
+    logger: ctx.logger,
+  });
+  const stationRelay = new StationRelay({
+    engine: runtimeEngine,
+    transport: stationTransport,
+    logger: ctx.logger,
+    artifactsRoot: join(dataDir, "station-artifacts"),
+  });
+
   // ── Corpus v3 Single-Writer Client & Multi-Host Backfill Scheduler ────────
   const initialLocations = storage.getStorageLocations();
   const corpusIngestClient = new CorpusIngestClient({
@@ -1192,6 +1244,13 @@ function bootRuntime(
     engine: runtimeEngine,
     outbox,
     logger: ctx.logger,
+    onRemoteTaskEnqueued: (task) => {
+      try {
+        stationRelay.kick(task.nodeId ?? undefined);
+      } catch {
+        /* a wake-up hint must never break dispatch */
+      }
+    },
   });
 
   const collectAllowedProjectRoots = (): readonly string[] => {
@@ -1441,6 +1500,8 @@ function bootRuntime(
     agentDefaultModel: dynamicDefaultModel,
     syncHostSessions,
     executorRunner,
+    stationProvisioner,
+    stationRelay,
     channelNotifier,
     questionRouter,
     steeringDispatcher,
@@ -1582,6 +1643,17 @@ function bootRuntime(
     backfillScheduler.startPeriodicWatch(DEFAULT_BACKFILL_WATCH_INTERVAL_MS);
   }
 
+  // v3.2: production boot starts the station relay poller (unref timer; applyForTest defaults off).
+  if (config.stationRelayOnBoot !== false) {
+    try {
+      stationRelay.start();
+    } catch (err) {
+      ctx.logger?.warn?.(
+        `[dsh-superfish] 远程驻点轮询启动失败（不影响本机功能）：${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
   // v2.7: automatic four-tier housekeeping runs independently of the backfill switch —
   // sealing cold volumes and folding expired tool summaries are separate concerns.
   tieringScheduler.start();
@@ -1606,6 +1678,7 @@ function bootRuntime(
     try { disposeDispatchSteering(); } catch { /* ignore */ }
     try { disposeNotifyEscalated(); } catch { /* ignore */ }
     try { disposeProposalReady(); } catch { /* ignore */ }
+    try { stationRelay.dispose(); } catch { /* ignore */ }
     try { steeringDispatcher.dispose(); } catch { /* ignore */ }
     try { disposeSessionQueryMount(); } catch { /* ignore */ }
     try { disposeSessionPersistenceMount(); } catch { /* ignore */ }
@@ -1641,7 +1714,8 @@ function bootRuntime(
     try { sessionRuntime.flushNow(); } catch { /* ignore */ }
     try { disposeSessionRuntime(); } catch { /* ignore */ }
     const ingestDone = corpusIngestClient.dispose().catch(() => {});
-    pendingDrainPromise = Promise.allSettled([backfillDone, tieringDone, ingestDone]).then(() => undefined);
+    const stationDone = stationRelay.drain().catch(() => {});
+    pendingDrainPromise = Promise.allSettled([backfillDone, tieringDone, ingestDone, stationDone]).then(() => undefined);
     return pendingDrainPromise;
   };
 
@@ -1690,6 +1764,8 @@ function bootRuntime(
     analysisRunner,
     analysisAutoRunner,
     executorRunner,
+    stationProvisioner,
+    stationRelay,
     channelNotifier,
     questionRouter,
     panelHandler,
@@ -1722,6 +1798,7 @@ export function applyForTest(
       corpusPreferDirect: true,
       strictExecutorProjectRoots: false,
       factoryPresetOnBoot: false,
+      stationRelayOnBoot: false,
       ...config,
     },
     true,

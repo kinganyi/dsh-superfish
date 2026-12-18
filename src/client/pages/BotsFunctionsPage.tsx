@@ -10,6 +10,7 @@ import {
   type FunctionDetailDto,
   type MemoryEntryDto,
   type SessionDto,
+  type StationDto,
 } from "../api.ts";
 import {
   Badge,
@@ -22,6 +23,7 @@ import {
 } from "../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../components/SfSelect.tsx";
 import { useRequestGuard } from "../hooks/useRequestGuard.ts";
+import { useSwrSuperfish } from "../hooks/useSwrSuperfish.ts";
 import {
   CASE_KIND_ZH,
   CASE_SOURCE_ZH,
@@ -29,6 +31,7 @@ import {
   MEMORY_KIND_ZH,
   FUNCTION_STATUS_META,
   SESSION_STATUS_META,
+  STATION_STATUS_META,
 } from "../i18n-labels.ts";
 import { formatIso } from "../utils/format.ts";
 import { createEnterHandler } from "../utils/keyboard.ts";
@@ -56,6 +59,14 @@ const CASE_KIND_OPTIONS: readonly SfSelectOption<"golden" | "negative">[] = [
   { value: "golden", label: "正例（希望保持的做法）", hint: "沉淀为黄金对照用例" },
   { value: "negative", label: "反例（必须避免的做法）", hint: "沉淀为反面警示用例" },
 ];
+
+/** SfSelect only speaks strings: this sentinel is 本机（默认） and maps to API `nodeId: null`. */
+const LOCAL_RUNTIME_VALUE = "__local__";
+
+function stationStatusMeta(raw: string | null | undefined): { readonly label: string; readonly tone: Tone } {
+  const meta = raw ? STATION_STATUS_META[raw] : undefined;
+  return meta ?? { label: raw || "待探测", tone: "neutral" };
+}
 
 const FIELD_LABEL: CSSProperties = {
   fontSize: 13,
@@ -183,6 +194,13 @@ export function BotsFunctionsPage(props: {
   }>>({});
   const [savingVersion, setSavingVersion] = useState<boolean>(false);
   const [freezing, setFreezing] = useState<boolean>(false);
+
+  // ── Remote runtime location (v3.2; independent from persona-contract saving) ──
+  const stationsQuery = useSwrSuperfish<readonly StationDto[]>("/stations", {
+    enabled: props.isActive !== false,
+  });
+  const [runtimeDrafts, setRuntimeDrafts] = useState<Record<string, string>>({});
+  const [savingRuntime, setSavingRuntime] = useState<boolean>(false);
 
   // ── Single-writer lease console ────────────────────────────────────────────
   const [writerTargetSession, setWriterTargetSession] = useState<string>("");
@@ -333,6 +351,48 @@ export function BotsFunctionsPage(props: {
     () => bots.find((b) => b.botId === selectedBotId) ?? null,
     [bots, selectedBotId],
   );
+
+  // ── Remote runtime location derived values (v3.2) ──────────────────────────
+  const stationList: readonly StationDto[] = Array.isArray(stationsQuery.data) ? stationsQuery.data : [];
+  const runtimeSaved = selectedBot?.runtimeNodeId ? selectedBot.runtimeNodeId : LOCAL_RUNTIME_VALUE;
+  const runtimeDraft = selectedBot ? (runtimeDrafts[selectedBot.botId] ?? runtimeSaved) : LOCAL_RUNTIME_VALUE;
+  const runtimeDirty = Boolean(selectedBot) && runtimeDraft !== runtimeSaved;
+  const runtimeStation = runtimeDraft === LOCAL_RUNTIME_VALUE
+    ? null
+    : (stationList.find((station) => station.nodeId === runtimeDraft) ?? null);
+  const runtimeOptions: readonly SfSelectOption[] = (() => {
+    const options: SfSelectOption[] = [
+      { value: LOCAL_RUNTIME_VALUE, label: "本机（默认）", hint: "在本机 DSH 进程执行" },
+    ];
+    for (const station of stationList) {
+      const status = stationStatusMeta(station.lastProbeStatus).label;
+      options.push({
+        value: station.nodeId,
+        label: station.name,
+        hint: `${station.enabled === false ? "已停用 · " : ""}${status}${station.host ? ` · ${station.host}` : ""}`,
+      });
+    }
+    if (selectedBot) {
+      const savedId = selectedBot.runtimeNodeId ?? "";
+      for (const id of [runtimeDraft, savedId]) {
+        if (!id || id === LOCAL_RUNTIME_VALUE || options.some((option) => option.value === id)) continue;
+        options.push({
+          value: id,
+          label: id === savedId ? (selectedBot.runtimeNodeName ?? id) : id,
+          hint: "不在当前驻点列表（可能已被移除）",
+        });
+      }
+    }
+    return options;
+  })();
+  let runtimeBlockReason = "";
+  if (runtimeDraft !== LOCAL_RUNTIME_VALUE && !runtimeStation) {
+    if (stationsQuery.error) runtimeBlockReason = "远程驻点列表读取失败，暂时无法确认所选驻点；请点「重试」后再保存。";
+    else if (stationsQuery.data === null) runtimeBlockReason = "正在读取远程驻点列表…";
+    else runtimeBlockReason = "所选驻点已不在本地登记中，请改选其他驻点或本机。";
+  } else if (runtimeStation && runtimeStation.enabled === false) {
+    runtimeBlockReason = "所选驻点已停用，请先到「设置 → 执行器与外发 → 远程驻点」启用后再保存。";
+  }
 
   const selectedFnBrief = useMemo(
     () => functions.find((f) => f.functionId === selectedFnId) ?? null,
@@ -557,6 +617,41 @@ export function BotsFunctionsPage(props: {
     setNotice(parts.join("；"));
     await loadAll();
     if (selectedBot.botId) await loadBotExtras(selectedBot.botId);
+    onOverviewChanged?.();
+  };
+
+  // v3.2 runtime location: its own endpoint (PATCH /bots/:botId/runtime-node {nodeId}),
+  // its own draft map and its own busy flag — never mixed with rename / persona version saves.
+  const handleSaveRuntime = async (): Promise<void> => {
+    if (!selectedBot || savingRuntime || !runtimeDirty || runtimeBlockReason) return;
+    const botId = selectedBot.botId;
+    const botName = selectedBot.name;
+    const nextId = runtimeDraft === LOCAL_RUNTIME_VALUE ? null : runtimeDraft;
+    setSavingRuntime(true);
+    setError(null);
+    const res = await fetchSuperfish<BotDetailDto>(
+      `/bots/${encodeURIComponent(botId)}/runtime-node`,
+      jsonRequestInit({ nodeId: nextId }, "PATCH"),
+    );
+    setSavingRuntime(false);
+    if (!res.ok) {
+      setError({ code: res.code, message: `保存「${botName}」的运行位置失败：${res.message}` });
+      return;
+    }
+    const updated = res.data;
+    if (updated && typeof updated.botId === "string") {
+      setBots((prev) => prev.map((bot) => (bot.botId === botId ? updated : bot)));
+    }
+    setRuntimeDrafts((prev) => {
+      const next = { ...prev };
+      delete next[botId];
+      return next;
+    });
+    const nodeLabel = updated?.runtimeNodeName ?? (nextId === null ? "" : nextId);
+    setNotice(nextId === null
+      ? `已将「${updated?.name ?? botName}」的运行位置保存为：本机（默认）。`
+      : `已将「${updated?.name ?? botName}」的运行位置保存为远程驻点「${nodeLabel}」。保存的是绑定配置；离线驻点恢复后生效。`);
+    await loadAll();
     onOverviewChanged?.();
   };
 
@@ -865,6 +960,17 @@ export function BotsFunctionsPage(props: {
     (selectedBot.currentVersion?.expectedText ?? "") !== expectedDraft ||
     (!selectedBot.avoidFrozen && (selectedBot.currentVersion?.avoidText ?? "") !== avoidDraft)
   );
+  const runtimeSelectedMeta = runtimeStation ? stationStatusMeta(runtimeStation.lastProbeStatus) : null;
+  const runtimeSavedName = runtimeStation?.name ?? selectedBot?.runtimeNodeName ?? runtimeSaved;
+  const runtimeSummary = !selectedBot
+    ? ""
+    : runtimeDirty
+      ? (runtimeDraft === LOCAL_RUNTIME_VALUE
+        ? "有未保存的改动：将保存为「本机（默认）」。点击「保存运行位置」后生效。"
+        : `有未保存的改动：将保存为远程驻点「${runtimeStation?.name ?? runtimeDraft}」。点击「保存运行位置」后生效。`)
+      : runtimeSaved === LOCAL_RUNTIME_VALUE
+        ? "当前：本机（默认），在本机 DSH 进程执行。"
+        : `当前：远程驻点「${runtimeSavedName}」${runtimeSelectedMeta ? `（${runtimeSelectedMeta.label}）` : ""}。`;
 
   const revealSelection = (): void => {
     const node = viewAnchor.current;
@@ -955,6 +1061,97 @@ export function BotsFunctionsPage(props: {
                 onEditAvatar={() => openDialog("avatar")}
                 onRename={handleRenameBot}
                 onSetFlagship={handleSetFlagship} onOpenWriter={openWriterModal}/>
+              <div
+                role="group"
+                aria-label="运行位置"
+                style={{
+                  margin: "0 var(--crew-pad) 10px",
+                  padding: "9px 12px",
+                  borderRadius: 8,
+                  border: "1px solid var(--sf-hairline)",
+                  background: "var(--sf-surface-subtle)",
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 10,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ minWidth: 0, flex: "1 1 240px", display: "flex", flexDirection: "column", gap: 3 }}>
+                  <span style={SECTION_TITLE}>运行位置</span>
+                  <span className="sf-crew-meta" style={{ overflowWrap: "anywhere" }}>{runtimeSummary}</span>
+                  {runtimeDraft !== LOCAL_RUNTIME_VALUE && (
+                    <span className="sf-crew-meta" style={{ overflowWrap: "anywhere" }}>
+                      仅支持 Windows 远端；仅推进组房间消息会派往远端，远端使用自己的模型凭据，不自动传输图片附件。
+                    </span>
+                  )}
+                  {runtimeStation && runtimeStation.enabled !== false && runtimeSelectedMeta && (
+                    <span className="sf-crew-meta" style={{ overflowWrap: "anywhere" }}>
+                      所选驻点状态：{runtimeSelectedMeta.label}
+                      {runtimeStation.lastProbeStatus === "offline"
+                        ? "（仍可保存；离线期间不会执行，恢复后生效）"
+                        : runtimeStation.lastProbeStatus === "needs_init"
+                          ? "（可保存；首次执行前请先在设置中初始化工作区）"
+                          : runtimeStation.lastProbeStatus === "incompatible"
+                            ? "（可保存；需先修复远端环境才能执行）"
+                            : runtimeStation.lastProbeStatus === "error"
+                              ? "（可保存；建议先查看设置中的探测详情）"
+                              : ""}
+                    </span>
+                  )}
+                  {runtimeBlockReason && (
+                    <span
+                      style={{
+                        fontSize: 13,
+                        color: stationsQuery.data === null && !stationsQuery.error ? "var(--sf-ink-3)" : "var(--sf-danger)",
+                        overflowWrap: "anywhere",
+                      }}
+                    >
+                      {runtimeBlockReason}
+                    </span>
+                  )}
+                  {stationsQuery.error && (
+                    <span className="sf-crew-meta" style={{ color: "var(--sf-warn)", overflowWrap: "anywhere" }}>
+                      驻点列表读取失败：{stationsQuery.error.message}
+                      <button
+                        type="button"
+                        className="sf-btn sf-btn-sm sf-btn-ghost"
+                        onClick={() => void stationsQuery.refresh()}
+                      >
+                        重试
+                      </button>
+                    </span>
+                  )}
+                  {!stationsQuery.error && stationsQuery.data === null && runtimeDraft === LOCAL_RUNTIME_VALUE && (
+                    <span className="sf-crew-meta">正在读取远程驻点列表…</span>
+                  )}
+                  {!stationsQuery.error && stationsQuery.data !== null && stationList.length === 0 && (
+                    <span className="sf-crew-meta" style={{ overflowWrap: "anywhere" }}>
+                      还没有远程驻点。可到「设置 → 执行器与外发 → 远程驻点」添加。
+                    </span>
+                  )}
+                </div>
+                <div className="sf-crew-row" style={{ flexWrap: "wrap", alignItems: "center", flex: "0 1 auto", minWidth: 0 }}>
+                  <SfSelect
+                    ariaLabel="BOT 运行位置"
+                    value={runtimeDraft}
+                    options={runtimeOptions}
+                    onChange={(next) => {
+                      if (!selectedBot || savingRuntime) return;
+                      setRuntimeDrafts((prev) => ({ ...prev, [selectedBot.botId]: next }));
+                    }}
+                    disabled={savingRuntime}
+                    style={{ minWidth: 190, maxWidth: 280 }}
+                  />
+                  <button
+                    type="button"
+                    className="sf-btn sf-btn-primary sf-btn-sm"
+                    disabled={savingRuntime || !runtimeDirty || Boolean(runtimeBlockReason)}
+                    onClick={() => void handleSaveRuntime()}
+                  >
+                    <BusyLabel busy={savingRuntime} pending="保存中…">保存运行位置</BusyLabel>
+                  </button>
+                </div>
+              </div>
               <CrewTabs<EntityView> label="角色档案" value={entityView} onPick={setEntityView}
                 items={[
                   ["rack", "职能装配", mountedFunctions.length],

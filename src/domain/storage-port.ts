@@ -83,6 +83,15 @@ import type {
   PatrolUrgeView,
 } from "./patrol-followups.ts";
 import type { ObservedSummary, UtilityScore } from "./function-scorecard.ts";
+import type {
+  NormalizedRuntimeNodeProbe,
+  RuntimeNodeTransport,
+  RuntimeNodeView,
+  StationTaskArtifact,
+  StationTaskRowInsert,
+  StationTaskStatePatch,
+  StationTaskView,
+} from "./runtime-stations.ts";
 
 export interface AnalysisBatchReport extends AnalysisBatchItems {
   readonly batchId: string;
@@ -1232,6 +1241,78 @@ export interface StoragePort {
   }): ExecutorView;
   updateExecutorProbe(executorId: string, status: ExecutorProbeStatus, detail: string): ExecutorView | null;
   deleteExecutor(executorId: string): boolean;
+
+  // ── v3.2 Remote Station: Runtime Nodes (`sf_runtime_nodes`) & Station Tasks ─
+  listRuntimeNodes(): readonly RuntimeNodeView[];
+  getRuntimeNode(nodeId: string): RuntimeNodeView | null;
+  /** Inserts a new node (storage assigns `stn_<ULID>` + timestamps); UNIQUE(name) is enforced by SQLite. */
+  insertRuntimeNode(input: {
+    readonly name: string;
+    readonly transport: RuntimeNodeTransport;
+    readonly host: string;
+    readonly sshUser: string;
+    readonly port: number;
+    readonly workDir: string;
+    readonly nodeExe: string;
+    readonly dshEntry: string;
+    readonly dshHome: string;
+    readonly profile: string;
+    readonly enabled: boolean;
+  }): RuntimeNodeView;
+  updateRuntimeNodeRow(
+    nodeId: string,
+    patch: {
+      readonly name?: string;
+      readonly host?: string;
+      readonly sshUser?: string;
+      readonly port?: number;
+      readonly workDir?: string;
+      readonly nodeExe?: string;
+      readonly dshEntry?: string;
+      readonly dshHome?: string;
+      readonly profile?: string;
+      readonly enabled?: boolean;
+      /** Connection-locating fields changed → old probe proof no longer applies. */
+      readonly resetProbe?: boolean;
+    },
+  ): RuntimeNodeView | null;
+  recordRuntimeNodeProbe(nodeId: string, update: NormalizedRuntimeNodeProbe): RuntimeNodeView | null;
+  deleteRuntimeNodeRow(nodeId: string): boolean;
+  countBotsForRuntimeNode(nodeId: string): number;
+  /** Tasks in non-terminal statuses (`queued|submitted|accepted|running|completed`) bound to a node. */
+  countActiveStationTasksForNode(nodeId: string): number;
+  /** BOT location setter — updates ONLY `sf_bots.runtime_node_id`, never name / version / persona. */
+  setBotRuntimeNode(botId: string, runtimeNodeId: string | null): BotDetailView | null;
+  /** Sync read for the dispatcher hot path: null = local default (or unknown bot). */
+  getBotRuntimeNode(botId: string): string | null;
+  createStationTaskRow(input: StationTaskRowInsert): StationTaskView;
+  findStationTaskByRoomBot(roomMessageId: string, botId: string): StationTaskView | null;
+  getStationTask(taskId: string): StationTaskView | null;
+  listStationTasks(opts?: {
+    readonly nodeId?: string;
+    readonly activeOnly?: boolean;
+    readonly limit?: number;
+  }): readonly StationTaskView[];
+  /** Active = non-terminal OR `replied` with `acked_at IS NULL`; newest first. */
+  listActiveStationTasks(): readonly StationTaskView[];
+  /** Trusted raw row update; the Engine validates the transition and passes only changed columns. */
+  updateStationTaskRow(taskId: string, patch: StationTaskStatePatch): StationTaskView | null;
+  /**
+   * Atomic reply CAS: `UPDATE ... SET status='replied', reply_message_id = ?, ... WHERE task_id = ?
+   * AND reply_message_id IS NULL AND status NOT IN ('replied','failed')`. Null when the CAS loses.
+   */
+  markStationTaskReplied(
+    taskId: string,
+    update: {
+      readonly replyMessageId: string;
+      readonly repliedAt: string;
+      readonly completedAt: string;
+      readonly resultText: string;
+      readonly resultJson: Record<string, unknown>;
+      readonly artifacts: readonly StationTaskArtifact[];
+      readonly sessionId: string;
+    },
+  ): StationTaskView | null;
 
   listPolicies(): readonly PolicyView[];
   createPolicy(input: {

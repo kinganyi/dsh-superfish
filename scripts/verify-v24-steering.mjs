@@ -706,7 +706,7 @@ await test("T1. Control v4 Schema, CHECK/partial UNIQUE constraints & sf_meta v2
     const edition = st.controlDb
       .prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'")
       .get();
-    assert.equal(String(edition?.value ?? ""), "v3.1-unified");
+  assert.equal(String(edition?.value ?? ""), "v3.2-unified");
 
     // Verify sf_project_memberships & sf_goal_proposals exist
     const tables = st.controlDb
@@ -884,7 +884,7 @@ await test("T2. Isolated prod control.sqlite v3->v4 lossless migration & SuperFi
     assert.equal(chain.verified, chain.total);
 
     const edition = st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get();
-    assert.equal(String(edition?.value ?? ""), "v3.1-unified");
+  assert.equal(String(edition?.value ?? ""), "v3.2-unified");
 
     // Verify `SuperFish自进化` PM auto-backfilled into `sf_project_memberships`
     const sfProj = st.controlDb

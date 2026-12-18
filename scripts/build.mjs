@@ -105,7 +105,24 @@ if (result.status !== 0) {
 const copiedMigrations = copyMigrations();
 console.log(`✓ copied ${copiedMigrations.length} SQL migrations into lib/migrations/`);
 
-const artifactNames = ["index.js", "client.js", "index.d.ts", "corpus-worker.js", ...copiedMigrations];
+// v3.2 remote station: the thin worker is a plain .mjs asset (not TS-compiled) shipped next to
+// lib/index.js. StationProvisioner reads it from `dirname(import.meta.url)/station-worker.mjs`.
+function copyStationWorker() {
+  const src = join(PLUGIN_DIR, "src", "host", "station", "worker.mjs");
+  const dst = join(LIB, "station-worker.mjs");
+  if (!existsSync(src) || statSync(src).size === 0) {
+    throw new Error(`build: station worker source is missing or empty: ${src}`);
+  }
+  copyFileSync(src, dst);
+  if (statSync(dst).size === 0) {
+    throw new Error(`build: copied station worker is 0 bytes: ${dst}`);
+  }
+  return "station-worker.mjs";
+}
+const stationWorkerArtifact = copyStationWorker();
+console.log("✓ copied station worker into lib/station-worker.mjs");
+
+const artifactNames = ["index.js", "client.js", "index.d.ts", "corpus-worker.js", stationWorkerArtifact, ...copiedMigrations];
 const sourceFp = sourceTreeFingerprint(PLUGIN_DIR);
 const stamp = {
   version: 2,

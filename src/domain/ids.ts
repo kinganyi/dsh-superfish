@@ -78,6 +78,10 @@ export const ID_PREFIX = Object.freeze({
   patrolUrge: "pgu",
   timelineLink: "tml",
   executor: "exe",
+  /** v3.2 Remote Station — locally registered remote runtime node (`stn_<ULID>`). */
+  runtimeNode: "stn",
+  /** v3.2 Remote Station — durable task (`stask_<ULID>`). */
+  stationTask: "stask",
   event: "evt",
   audit: "aud",
   policy: "pol",

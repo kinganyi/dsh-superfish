@@ -1,11 +1,12 @@
 import { BusyLabel } from "../../components/BusyLabel.tsx";
 import { useId, useState, type ReactNode } from "react";
 import type {
-  BotBriefDto, ProjectMembershipDto, RoomMessageAttachmentDto, RoomMessageDto, RoomSessionLinkDto, SteeringTargetReceiptDto, StreamDto,
+  BotBriefDto, ProjectMembershipDto, RoomMessageAttachmentDto, RoomMessageDto, RoomSessionLinkDto, SteeringRemoteTaskState,
+  SteeringTargetReceiptDto, StreamDto,
 } from "../../api.ts";
 import { ChevronDownIcon, Glyph } from "../../components/Icons.tsx";
 import { Badge, type Tone } from "../../components/Primitives.tsx";
-import { DELIVERY_STATUS_META, MSG_KIND_LABEL, PROJECT_ROLE_META } from "../../i18n-labels.ts";
+import { DELIVERY_STATUS_META, MSG_KIND_LABEL, PROJECT_ROLE_META, REMOTE_TARGET_STATE_META } from "../../i18n-labels.ts";
 import { formatIso } from "../../utils/format.ts";
 import { Diver } from "../bots/Mariners.tsx";
 import { roomMessageLinks, roomSessionLinkState } from "./roomSessionLinks.ts";
@@ -19,6 +20,30 @@ export function shortThreadTag(threadId: string): string {
 const TARGET_STATUSES: ReadonlySet<SteeringTargetReceiptDto["status"]> = new Set([
   "queued", "delivered", "unavailable", "failed", "skipped",
 ]);
+
+const REMOTE_TASK_STATES: ReadonlySet<SteeringRemoteTaskState> = new Set([
+  "queued", "submitted", "accepted", "running", "completed", "replied", "failed",
+]);
+
+function asRemoteTaskState(raw: unknown): SteeringRemoteTaskState | undefined {
+  return typeof raw === "string" && REMOTE_TASK_STATES.has(raw as SteeringRemoteTaskState)
+    ? (raw as SteeringRemoteTaskState)
+    : undefined;
+}
+
+/** v3.2 additive receipt fields: local BOT targets never carry any of them. */
+function isRemoteTarget(target: SteeringTargetReceiptDto): boolean {
+  return target.remoteState !== undefined || target.taskId !== undefined || target.nodeId !== undefined;
+}
+
+/** Per-target remote state label; falls back to the legacy target status when remoteState is absent. */
+function remoteTargetMeta(target: SteeringTargetReceiptDto): { readonly label: string; readonly tone: Tone } {
+  const meta = target.remoteState ? REMOTE_TARGET_STATE_META[target.remoteState] : undefined;
+  if (meta) return meta;
+  if (target.status === "failed") return { label: "远端任务失败", tone: "danger" };
+  if (target.status === "delivered") return { label: "远端已回执", tone: "ok" };
+  return { label: "待远端回执", tone: "accent" };
+}
 
 function extractTargets(detail: Record<string, unknown> | undefined): readonly SteeringTargetReceiptDto[] {
   if (!detail || !Array.isArray(detail.targets)) return [];
@@ -43,6 +68,10 @@ function extractTargets(detail: Record<string, unknown> | undefined): readonly S
       requestId: typeof rec.requestId === "string" ? rec.requestId : undefined,
       acceptedAt: typeof rec.acceptedAt === "string" ? rec.acceptedAt : undefined,
       confirmedAt: typeof rec.confirmedAt === "string" ? rec.confirmedAt : undefined,
+      taskId: typeof rec.taskId === "string" ? rec.taskId : undefined,
+      nodeId: typeof rec.nodeId === "string" ? rec.nodeId : undefined,
+      nodeName: typeof rec.nodeName === "string" ? rec.nodeName : undefined,
+      remoteState: asRemoteTaskState(rec.remoteState),
     });
   }
   return out;
@@ -91,6 +120,22 @@ function resolveDeliveryBadge(m: RoomMessageDto): { readonly label: string; read
   if ((m.deliveryStatus === "unavailable" || m.deliveryStatus === "failed") && targets.some((t) => t.status === "unavailable")) {
     return { label: "未送达（目标会话无可用模型）", tone: "danger" };
   }
+  // v3.2 remote-station receipts: remote-aware wording only when every target is remote.
+  // Local and mixed target lists keep the original delivery wording; the expandable receipts
+  // still show each remote target's own state / node / task id.
+  const remote = targets.filter(isRemoteTarget);
+  if (remote.length > 0 && remote.length === targets.length) {
+    if (remote.some((t) => t.status === "failed" || t.remoteState === "failed")) {
+      return { label: "远端任务失败", tone: "danger" };
+    }
+    if (remote.every((t) => t.remoteState === "replied" || (t.remoteState === undefined && t.status === "delivered"))) {
+      return { label: "远端已回执", tone: "ok" };
+    }
+    if (remote.some((t) => t.remoteState === "accepted" || t.remoteState === "running" || t.remoteState === "completed")) {
+      return { label: "远端处理中", tone: "accent" };
+    }
+    return { label: "已派发 · 待远端回执", tone: "accent" };
+  }
   const meta = DELIVERY_STATUS_META[m.deliveryStatus];
   return meta ? { label: meta.label, tone: meta.tone } : null;
 }
@@ -133,6 +178,7 @@ export function ChatMessage(props: {
   const kind = MSG_KIND_LABEL[m.kind];
   const receipt = resolveDeliveryBadge(m);
   const targets = extractTargets(m.deliveryDetail);
+  const allTargetsRemote = targets.length > 0 && targets.every(isRemoteTarget);
   const links = roomMessageLinks(m);
   const linkState = (link: RoomSessionLinkDto) => {
     const state = roomSessionLinkState(link);
@@ -158,7 +204,7 @@ export function ChatMessage(props: {
   const status = receipt && (
     <span className="sf-chat-status" data-tone={receipt.tone}>
       {receipt.label}
-      {targets.length > 0 && " " + targets.filter(t => t.status === "delivered" || t.status === "queued").length + "/" + targets.length}
+      {targets.length > 0 && !allTargetsRemote && " " + targets.filter(t => t.status === "delivered" || t.status === "queued").length + "/" + targets.length}
       {canExpand && <ChevronDownIcon size={12} rotated={expanded} />}
     </span>
   );
@@ -257,11 +303,20 @@ export function ChatMessage(props: {
           {targets.map((t, i) => {
             const targetStatus = DELIVERY_STATUS_META[t.status];
             const targetRole = PROJECT_ROLE_META[t.role];
+            const remoteMeta = isRemoteTarget(t) ? remoteTargetMeta(t) : null;
             return <div key={i}>
               <Badge tone={targetRole?.tone}>{targetRole?.label || "执行成员"}</Badge>
               <strong>{t.botName}</strong>
-              <Badge tone={targetStatus?.tone}>{targetStatus?.label || "未知状态"}</Badge>
+              {remoteMeta
+                ? <Badge tone={remoteMeta.tone}>{remoteMeta.label}</Badge>
+                : <Badge tone={targetStatus?.tone}>{targetStatus?.label || "未知状态"}</Badge>}
               {t.autoSpawned && <Badge tone="accent">已自动拉起会话</Badge>}
+              {isRemoteTarget(t) && (t.nodeName || t.nodeId) && (
+                <span style={{ fontSize: 12, color: "var(--sf-ink-3)", overflowWrap: "anywhere" }} title={t.taskId}>
+                  {" "}远端驻点：{t.nodeName || t.nodeId}
+                  {t.taskId ? ` · 任务 ${t.taskId.length > 18 ? `${t.taskId.slice(0, 18)}…` : t.taskId}` : ""}
+                </span>
+              )}
               {t.reason && <p>{t.reason}</p>}
             </div>;
           })}

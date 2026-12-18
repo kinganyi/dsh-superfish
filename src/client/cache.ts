@@ -169,6 +169,28 @@ export function releaseSuperfishInflight(path: string, promise: unknown): void {
 export const SUPERFISH_DEFAULT_TIMEOUT_MS = 12_000;
 export const SUPERFISH_LONG_TIMEOUT_MS = 45_000;
 
+/**
+ * Remote-station control-plane fallback budgets (v3.2). Probe / initialize are long SSH
+ * round-trips: the server caps the probe op at 90s and initialize at 230s, and initialize
+ * first runs another probe (up to 90s) plus transport staging (TEMP query 15s + SCP 30s).
+ * The client waits longer than that worst case instead of reporting a fake TIMEOUT while
+ * the host keeps writing the remote side. These are per-path fallbacks only: ordinary
+ * requests stay at 12s and every other long-running endpoint stays at 45s.
+ */
+export const SUPERFISH_STATION_PROBE_TIMEOUT_MS = 150_000;
+export const SUPERFISH_STATION_INITIALIZE_TIMEOUT_MS = 420_000;
+/** Manual one-round poll can run several SSH ops (status / enqueue / fetch / ack). */
+export const SUPERFISH_STATION_POLL_TIMEOUT_MS = 300_000;
+
+/** Station control paths with their own fallback budget; null for every other path. */
+function stationControlTimeoutMs(pathname: string): number | null {
+  const match = /^\/stations\/[^/]+\/(probe|initialize|poll)$/.exec(pathname);
+  if (!match) return null;
+  if (match[1] === "probe") return SUPERFISH_STATION_PROBE_TIMEOUT_MS;
+  if (match[1] === "initialize") return SUPERFISH_STATION_INITIALIZE_TIMEOUT_MS;
+  return SUPERFISH_STATION_POLL_TIMEOUT_MS;
+}
+
 function splitRequestPath(path: string): { pathname: string; query: string } {
   const qIndex = path.indexOf("?");
   if (qIndex < 0) return { pathname: path, query: "" };
@@ -189,6 +211,8 @@ export function isSuperfishLongRunningPath(path: string): boolean {
   if (pathname.startsWith("/executors/") && (pathname.endsWith("/probe") || pathname.endsWith("/dispatch"))) {
     return true;
   }
+  // v3.2 remote stations: probe / initialize / poll may block on an SSH round-trip or worker boot.
+  if (/^\/stations\/[^/]+\/(?:probe|initialize|poll)$/.test(pathname)) return true;
   if (pathname === "/vault/rebuild" || pathname === "/graph/build-links") return true;
   return false;
 }
@@ -197,6 +221,8 @@ export function resolveSuperfishTimeoutMs(path: string, explicitTimeoutMs?: numb
   if (typeof explicitTimeoutMs === "number" && Number.isFinite(explicitTimeoutMs) && explicitTimeoutMs > 0) {
     return Math.trunc(explicitTimeoutMs);
   }
+  const stationBudget = stationControlTimeoutMs(splitRequestPath(path).pathname);
+  if (stationBudget !== null) return stationBudget;
   return isSuperfishLongRunningPath(path) ? SUPERFISH_LONG_TIMEOUT_MS : SUPERFISH_DEFAULT_TIMEOUT_MS;
 }
 
@@ -225,6 +251,7 @@ const STALE_TIME_RULES: ReadonlyArray<{ readonly prefix: string; readonly staleT
   { prefix: "/memories", staleTimeMs: 30_000 },
   { prefix: "/functions", staleTimeMs: 30_000 },
   { prefix: "/bots", staleTimeMs: 30_000 },
+  { prefix: "/stations", staleTimeMs: 15_000 },
   { prefix: "/sessions", staleTimeMs: 20_000 },
   { prefix: "/projects", staleTimeMs: 10_000 },
   { prefix: "/rooms", staleTimeMs: 10_000 },
@@ -261,6 +288,12 @@ const MUTATION_DOMAIN_RULES: readonly MutationDomainRule[] = [
     // BOT rename changes read-time JOIN names in rosters, sessions and stream leaders, so the
     // write must also invalidate project/session caches (v3.1).
     invalidate: ["/bots", "/functions", "/overview", "/graph/dual-brain", "/projects", "/sessions"],
+  },
+  {
+    resources: ["stations"],
+    // Station registry / probe / initialize / enable writes change the settings overview, the
+    // BOT runtime-location view and project rosters that read the station label (v3.2).
+    invalidate: ["/stations", "/settings/overview", "/overview", "/bots", "/projects"],
   },
   {
     resources: ["memories", "vault", "graph"],

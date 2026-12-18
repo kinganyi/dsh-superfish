@@ -277,6 +277,26 @@ import { resolveMemoryScope, type MemoryScopeKind } from "./memory-scope.ts";
 import { comparablePathKey, hasPathTraversal } from "./path-utils.ts";
 import { measureAll, type TimelineTaskInput } from "./timeline.ts";
 import {
+  canTransitionStationTask,
+  isStationRecord,
+  isStationTaskStatus,
+  normalizeCreateRuntimeNodeInput,
+  normalizeRuntimeNodeProbeInput,
+  normalizeUpdateRuntimeNodePatch,
+  type CompleteStationTaskWithReplyResult,
+  type CreateRuntimeNodeInput,
+  type CreateStationTaskInput,
+  type RecordRuntimeNodeProbeInput,
+  type RuntimeNodeView,
+  type SetBotRuntimeNodeResult,
+  type StationTaskReplyInput,
+  type StationTaskResultMeta,
+  type StationTaskStatePatch,
+  type StationTaskStatus,
+  type StationTaskView,
+  type UpdateRuntimeNodePatch,
+} from "./runtime-stations.ts";
+import {
   errResult,
   okResult,
   type DoctorReport,
@@ -314,6 +334,29 @@ function errorCodeOf(err: unknown): string | null {
 /** Error carrying a storage-layer code so a transaction can roll back and the catch can map it. */
 function codedError(code: string, message: string): Error & { readonly code: string } {
   return Object.assign(new Error(message), { code });
+}
+
+/** v3.2 Remote Station — attribution envelope helper (actor id absent → system actor). */
+function stationAttribution(
+  options: CallAttributionOptions | undefined,
+  actorId: string | undefined,
+  recordedBy: string,
+): AttributionEnvelope {
+  const clean = typeof actorId === "string" ? actorId.trim() : "";
+  const actorKind: ActorKind = options?.actorKind ?? (clean.length > 0 ? "human" : "plugin");
+  return resolveAttributionEnvelope({
+    actorKind,
+    actorId: clean.length > 0 ? clean : "system",
+    recordedBy,
+    override: options?.attribution,
+  });
+}
+
+/** v3.2 Remote Station — maps a coded storage/validation error to a DomainResult failure. */
+function stationFailure<T>(err: unknown, fallbackCode: string): DomainResult<T> {
+  const code = errorCodeOf(err) ?? fallbackCode;
+  const message = err instanceof Error ? err.message : String(err);
+  return errResult<T>(code, message);
 }
 
 function positiveIntEnv(name: string, fallback: number): number {
@@ -12940,6 +12983,908 @@ export class SuperfishEngine {
   }
 
 
+  // ── v3.2 Remote Station: Runtime Nodes (`sf_runtime_nodes`) ───────────────
+
+  listRuntimeNodes(): DomainResult<readonly RuntimeNodeView[]> {
+    try {
+      return okResult(this.storage.listRuntimeNodes());
+    } catch (err) {
+      return errResult("STATION_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  getRuntimeNode(nodeId: string): DomainResult<RuntimeNodeView> {
+    try {
+      const id = typeof nodeId === "string" ? nodeId.trim() : "";
+      if (!id) return errResult("INVALID_STATION_ID", "驻点标识不能为空");
+      const node = this.storage.getRuntimeNode(id);
+      if (!node) return errResult("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${id}`);
+      return okResult(node);
+    } catch (err) {
+      return errResult("STATION_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  createRuntimeNode(
+    input: CreateRuntimeNodeInput,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<RuntimeNodeView> {
+    const normalized = normalizeCreateRuntimeNodeInput(input);
+    if (!normalized.ok) return errResult(normalized.code, normalized.message);
+    const attr = stationAttribution(options, actorId, "panel:stations");
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    const fields = normalized.value;
+    try {
+      const created = this.storage.runControlTx(() => {
+        if (this.storage.listRuntimeNodes().some((n) => n.name === fields.name)) {
+          throw codedError("STATION_NAME_CONFLICT", `已存在同名驻点「${fields.name}」`);
+        }
+        const node = this.storage.insertRuntimeNode(fields);
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "station.created",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "runtime_node", id: node.nodeId },
+          payload: { nodeId: node.nodeId, name: node.name, transport: node.transport, enabled: node.enabled },
+          refs: [{ kind: "runtime_node", id: node.nodeId }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "station.create",
+          targetKind: "runtime_node",
+          targetId: node.nodeId,
+          decision: "allow",
+          reason: "owner_created_station",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return node;
+      });
+      return okResult(created, [{ kind: "refresh_panel", scope: "stations" }]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (errorCodeOf(err) === "STATION_NAME_CONFLICT" || /UNIQUE constraint failed: sf_runtime_nodes/i.test(msg)) {
+        return errResult("STATION_NAME_CONFLICT", `已存在同名驻点「${fields.name}」`);
+      }
+      return stationFailure(err, "STATION_CREATE_FAILED");
+    }
+  }
+
+  updateRuntimeNode(
+    nodeId: string,
+    patch: UpdateRuntimeNodePatch,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<RuntimeNodeView> {
+    const id = typeof nodeId === "string" ? nodeId.trim() : "";
+    if (!id) return errResult("INVALID_STATION_ID", "驻点标识不能为空");
+    const normalized = normalizeUpdateRuntimeNodePatch(patch);
+    if (!normalized.ok) return errResult(normalized.code, normalized.message);
+    const attr = stationAttribution(options, actorId, "panel:stations");
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    const p = normalized.value;
+    try {
+      const existing = this.storage.getRuntimeNode(id);
+      if (!existing) return errResult("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${id}`);
+      const changed: string[] = [];
+      if (p.name !== undefined && p.name !== existing.name) changed.push("name");
+      if (p.host !== undefined && p.host !== existing.host) changed.push("host");
+      if (p.sshUser !== undefined && p.sshUser !== existing.sshUser) changed.push("sshUser");
+      if (p.port !== undefined && p.port !== existing.port) changed.push("port");
+      if (p.workDir !== undefined && p.workDir !== existing.workDir) changed.push("workDir");
+      if (p.nodeExe !== undefined && p.nodeExe !== existing.nodeExe) changed.push("nodeExe");
+      if (p.dshEntry !== undefined && p.dshEntry !== existing.dshEntry) changed.push("dshEntry");
+      if (p.dshHome !== undefined && p.dshHome !== existing.dshHome) changed.push("dshHome");
+      if (p.profile !== undefined && p.profile !== existing.profile) changed.push("profile");
+      if (p.enabled !== undefined && p.enabled !== existing.enabled) changed.push("enabled");
+      if (changed.length === 0) return okResult(existing, []);
+      if (changed.includes("name") && p.name !== undefined) {
+        if (this.storage.listRuntimeNodes().some((n) => n.nodeId !== id && n.name === p.name)) {
+          return errResult("STATION_NAME_CONFLICT", `已存在同名驻点「${p.name}」`);
+        }
+      }
+      // Connection-locating fields changed → the previous probe / init proof no longer applies.
+      const locating = new Set(["host", "sshUser", "port", "workDir", "nodeExe", "dshEntry", "dshHome", "profile"]);
+      const resetProbe = changed.some((k) => locating.has(k));
+      const updated = this.storage.runControlTx(() => {
+        const row = this.storage.updateRuntimeNodeRow(id, { ...p, resetProbe });
+        if (!row) throw codedError("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${id}`);
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "station.updated",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "runtime_node", id },
+          payload: {
+            nodeId: id,
+            name: row.name,
+            transport: row.transport,
+            enabled: row.enabled,
+            changedFields: changed,
+          },
+          refs: [{ kind: "runtime_node", id }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "station.update",
+          targetKind: "runtime_node",
+          targetId: id,
+          decision: "allow",
+          reason: "owner_updated_station",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return row;
+      });
+      return okResult(updated, [{ kind: "refresh_panel", scope: "stations" }]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (errorCodeOf(err) === "STATION_NAME_CONFLICT" || /UNIQUE constraint failed: sf_runtime_nodes/i.test(msg)) {
+        return errResult("STATION_NAME_CONFLICT", "已存在同名驻点");
+      }
+      return stationFailure(err, "STATION_UPDATE_FAILED");
+    }
+  }
+
+  /**
+   * Internal / service probe writer: updates only probe / init / worker-state fields + bumps
+   * updated_at. Emits one lightweight `station.probe_recorded` event; no audit spam, no network I/O.
+   */
+  recordRuntimeNodeProbe(
+    nodeId: string,
+    update: RecordRuntimeNodeProbeInput,
+    actorId?: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<RuntimeNodeView> {
+    const id = typeof nodeId === "string" ? nodeId.trim() : "";
+    if (!id) return errResult("INVALID_STATION_ID", "驻点标识不能为空");
+    const normalized = normalizeRuntimeNodeProbeInput(update);
+    if (!normalized.ok) return errResult(normalized.code, normalized.message);
+    const attr = stationAttribution(options, actorId, "station:probe");
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const updated = this.storage.runControlTx(() => {
+        const row = this.storage.recordRuntimeNodeProbe(id, normalized.value);
+        if (!row) throw codedError("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${id}`);
+        this.storage.appendEvent({
+          type: "station.probe_recorded",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "runtime_node", id },
+          payload: {
+            nodeId: id,
+            status: row.lastProbeStatus,
+            hasWorkerState: normalized.value.workerState !== undefined,
+            lastInitAt: row.lastInitAt,
+          },
+          refs: [{ kind: "runtime_node", id }],
+          traceId: nextId("trace"),
+        });
+        return row;
+      });
+      return okResult(updated, [{ kind: "refresh_panel", scope: "stations" }]);
+    } catch (err) {
+      return stationFailure(err, "STATION_PROBE_FAILED");
+    }
+  }
+
+  deleteRuntimeNode(
+    nodeId: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly deleted: true; readonly nodeId: string }> {
+    const id = typeof nodeId === "string" ? nodeId.trim() : "";
+    if (!id) return errResult("INVALID_STATION_ID", "驻点标识不能为空");
+    const attr = stationAttribution(options, actorId, "panel:stations");
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const out = this.storage.runControlTx(() => {
+        const existing = this.storage.getRuntimeNode(id);
+        if (!existing) throw codedError("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${id}`);
+        if (this.storage.countBotsForRuntimeNode(id) > 0) {
+          throw codedError("RUNTIME_NODE_IN_USE", "仍有 BOT 绑定该驻点；请先把这些 BOT 的运行位置改回本机或其它驻点");
+        }
+        if (this.storage.countActiveStationTasksForNode(id) > 0) {
+          throw codedError("STATION_HAS_ACTIVE_TASKS", "该驻点仍有未结束任务，不能移除本地登记");
+        }
+        if (!this.storage.deleteRuntimeNodeRow(id)) {
+          throw codedError("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${id}`);
+        }
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "station.deleted",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "runtime_node", id },
+          payload: { nodeId: id, name: existing.name },
+          refs: [{ kind: "runtime_node", id }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "station.delete",
+          targetKind: "runtime_node",
+          targetId: id,
+          decision: "allow",
+          reason: "owner_removed_station_registration",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return { deleted: true as const, nodeId: id };
+      });
+      return okResult(out, [{ kind: "refresh_panel", scope: "stations" }]);
+    } catch (err) {
+      return stationFailure(err, "STATION_DELETE_FAILED");
+    }
+  }
+
+  // ── v3.2 Remote Station: BOT runtime location ─────────────────────────────
+
+  /**
+   * Owner-only runtime location switch for an ordinary BOT. Never changes name / role /
+   * activeVersion / persona / sessions; `null` resets to the historical local default.
+   */
+  setBotRuntimeNode(
+    botId: string,
+    rawNodeId: string | null,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<SetBotRuntimeNodeResult> {
+    const id = typeof botId === "string" ? botId.trim() : "";
+    if (!id) return errResult("INVALID_BOT_ID", "BOT 标识不能为空");
+    let nextNodeId: string | null;
+    if (rawNodeId === null) {
+      nextNodeId = null;
+    } else if (typeof rawNodeId === "string") {
+      nextNodeId = rawNodeId.trim();
+      if (nextNodeId.length === 0) {
+        return errResult("INVALID_RUNTIME_NODE_ID", "驻点标识不能为空字符串；传 null 表示本机默认");
+      }
+    } else {
+      return errResult("INVALID_RUNTIME_NODE_ID", "驻点标识必须是字符串或 null");
+    }
+    const attr = stationAttribution(options, actorId, "panel:bots");
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const existing = this.storage.getBotDetail(id);
+      if (!existing) return errResult("BOT_NOT_FOUND", `BOT not found: ${id}`);
+      if (nextNodeId !== null) {
+        const node = this.storage.getRuntimeNode(nextNodeId);
+        if (!node) return errResult("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${nextNodeId}`);
+        if (!node.enabled) return errResult("RUNTIME_NODE_DISABLED", `驻点已停用，不能绑定：${node.name}`);
+      }
+      if (existing.runtimeNodeId === nextNodeId) {
+        return okResult({ bot: existing, previousNodeId: existing.runtimeNodeId, changed: false }, []);
+      }
+      const updated = this.storage.runControlTx(() => {
+        const bot = this.storage.setBotRuntimeNode(id, nextNodeId);
+        if (!bot) throw codedError("BOT_NOT_FOUND", `BOT not found: ${id}`);
+        const traceId = nextId("trace");
+        const refs: Array<{ readonly kind: string; readonly id: string }> = [{ kind: "bot", id }];
+        if (nextNodeId !== null) refs.push({ kind: "runtime_node", id: nextNodeId });
+        const evt = this.storage.appendEvent({
+          type: "bot.runtime_node_changed",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "bot", id },
+          payload: { botId: id, previousNodeId: existing.runtimeNodeId, runtimeNodeId: nextNodeId },
+          refs,
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "bot.runtime_node_changed",
+          targetKind: "bot",
+          targetId: id,
+          decision: "allow",
+          reason: nextNodeId !== null ? "owner_bound_runtime_node" : "owner_reset_local",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return bot;
+      });
+      return okResult({ bot: updated, previousNodeId: existing.runtimeNodeId, changed: true }, [
+        { kind: "refresh_panel", scope: "bots" },
+        { kind: "refresh_panel", scope: "projects" },
+      ]);
+    } catch (err) {
+      return stationFailure(err, "BOT_RUNTIME_NODE_SET_FAILED");
+    }
+  }
+
+  /**
+   * Dispatcher hot-path read: synchronous, read-only, returns `null` for local default / unknown
+   * bot. Unexpected storage errors are NOT swallowed (they must never silently route a remote BOT
+   * back to the local runtime).
+   */
+  getBotRuntimeNode(botId: string): string | null {
+    if (typeof botId !== "string" || botId.trim().length === 0) return null;
+    return this.storage.getBotRuntimeNode(botId.trim());
+  }
+
+  // ── v3.2 Remote Station: Durable station tasks ─────────────────────────────
+
+  createStationTaskIfAbsent(
+    input: CreateStationTaskInput,
+    actorId?: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<{ readonly task: StationTaskView; readonly created: boolean }> {
+    if (!isStationRecord(input)) return errResult("INVALID_STATION_TASK_INPUT", "任务入队参数必须是对象");
+    const nodeId = typeof input.nodeId === "string" ? input.nodeId.trim() : "";
+    const botId = typeof input.botId === "string" ? input.botId.trim() : "";
+    const roomId = typeof input.roomId === "string" ? input.roomId.trim() : "";
+    const roomMessageId = typeof input.roomMessageId === "string" ? input.roomMessageId.trim() : "";
+    const threadId = typeof input.threadId === "string" ? input.threadId.trim() : "";
+    const projectId =
+      input.projectId === null || input.projectId === undefined
+        ? null
+        : typeof input.projectId === "string"
+          ? (input.projectId.trim() || null)
+          : "";
+    const membershipId =
+      input.membershipId === null || input.membershipId === undefined
+        ? null
+        : typeof input.membershipId === "string"
+          ? (input.membershipId.trim() || null)
+          : "";
+    if (!nodeId || !botId || !roomId || !roomMessageId || !threadId) {
+      return errResult("INVALID_STATION_TASK_INPUT", "nodeId / botId / roomId / roomMessageId / threadId 均不能为空");
+    }
+    if (typeof projectId !== "string" && projectId !== null) {
+      return errResult("INVALID_STATION_TASK_INPUT", "projectId 必须是字符串或 null");
+    }
+    if (typeof membershipId !== "string" && membershipId !== null) {
+      return errResult("INVALID_STATION_TASK_INPUT", "membershipId 必须是字符串或 null");
+    }
+    const rawHop = input.hopCount === undefined ? 0 : input.hopCount;
+    if (typeof rawHop !== "number" || !Number.isInteger(rawHop) || rawHop < 0 || rawHop > 16) {
+      return errResult("INVALID_STATION_TASK_HOP", "hopCount 必须是 0..16 的整数");
+    }
+    if (input.promptText !== undefined && typeof input.promptText !== "string") {
+      return errResult("INVALID_STATION_TASK_INPUT", "promptText 必须是字符串");
+    }
+    const promptText = typeof input.promptText === "string" ? input.promptText : "";
+    if (input.payload !== undefined && !isStationRecord(input.payload)) {
+      return errResult("INVALID_STATION_TASK_PAYLOAD", "payload 必须是对象");
+    }
+    const payload: Record<string, unknown> = input.payload ?? {};
+    const attr = stationAttribution(options, actorId, "station:dispatch");
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      // Idempotent get-or-create: same (room_message_id, bot_id) → existing row, never reset state.
+      const existing = this.storage.findStationTaskByRoomBot(roomMessageId, botId);
+      if (existing) return okResult({ task: existing, created: false }, []);
+      const node = this.storage.getRuntimeNode(nodeId);
+      if (!node) return errResult("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${nodeId}`);
+      const bot = this.storage.getBotDetail(botId);
+      if (!bot) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
+      const sourceMessage = this.storage.getRoomMessage(roomMessageId);
+      if (!sourceMessage) return errResult("STATION_ROOM_MESSAGE_NOT_FOUND", `原消息不存在：${roomMessageId}`);
+      if (sourceMessage.roomId !== roomId) {
+        return errResult("STATION_ROOM_MESSAGE_MISMATCH", "roomMessageId 不属于指定房间 roomId");
+      }
+      const outcome = this.storage.runControlTx(() => {
+        const again = this.storage.findStationTaskByRoomBot(roomMessageId, botId);
+        if (again) return { task: again, created: false as const };
+        const task = this.storage.createStationTaskRow({
+          nodeId,
+          nodeNameSnapshot: node.name,
+          botId,
+          botNameSnapshot: bot.name,
+          projectId,
+          roomId,
+          roomMessageId,
+          membershipId,
+          threadId,
+          hopCount: rawHop,
+          promptText,
+          payload,
+        });
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "station.task.enqueued",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "station_task", id: task.taskId },
+          payload: {
+            taskId: task.taskId,
+            nodeId,
+            botId,
+            roomId,
+            roomMessageId,
+            threadId,
+            hopCount: rawHop,
+            status: task.status,
+          },
+          refs: [
+            { kind: "station_task", id: task.taskId },
+            { kind: "runtime_node", id: nodeId },
+            { kind: "bot", id: botId },
+            { kind: "room_message", id: roomMessageId },
+          ],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "station.task.enqueued",
+          targetKind: "station_task",
+          targetId: task.taskId,
+          decision: "allow",
+          reason: "remote_station_task_enqueued",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return { task, created: true as const };
+      });
+      if (!outcome.created) return okResult(outcome, []);
+      return okResult(outcome, [
+        { kind: "refresh_panel", scope: "projects" },
+        { kind: "refresh_panel", scope: "stations" },
+      ]);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/UNIQUE constraint failed: sf_station_tasks/i.test(msg)) {
+        const raced = this.storage.findStationTaskByRoomBot(roomMessageId, botId);
+        if (raced) return okResult({ task: raced, created: false }, []);
+      }
+      return stationFailure(err, "STATION_TASK_CREATE_FAILED");
+    }
+  }
+
+  getStationTask(taskId: string): DomainResult<StationTaskView> {
+    try {
+      const id = typeof taskId === "string" ? taskId.trim() : "";
+      if (!id) return errResult("INVALID_STATION_TASK_ID", "任务标识不能为空");
+      const task = this.storage.getStationTask(id);
+      if (!task) return errResult("STATION_TASK_NOT_FOUND", `Station task not found: ${id}`);
+      return okResult(task);
+    } catch (err) {
+      return errResult("STATION_TASK_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * v3.2 dispatcher read-only lookup: the durable station task for one (room message, bot) pair
+   * (UNIQUE(room_message_id, bot_id)), or null when none exists. Used to keep dispatch replay
+   * idempotent and to never redirect an existing remote task after a BOT runtime-location change.
+   */
+  findStationTaskByRoomBot(roomMessageId: string, botId: string): StationTaskView | null {
+    const mid = typeof roomMessageId === "string" ? roomMessageId.trim() : "";
+    const bid = typeof botId === "string" ? botId.trim() : "";
+    if (!mid || !bid) return null;
+    return this.storage.findStationTaskByRoomBot(mid, bid) ?? null;
+  }
+
+  listStationTasks(opts?: {
+    readonly nodeId?: string;
+    readonly limit?: number;
+    readonly activeOnly?: boolean;
+  }): DomainResult<readonly StationTaskView[]> {
+    try {
+      const nodeId = typeof opts?.nodeId === "string" && opts.nodeId.trim().length > 0 ? opts.nodeId.trim() : undefined;
+      const rawLimit = typeof opts?.limit === "number" && Number.isFinite(opts.limit) ? Math.trunc(opts.limit) : 50;
+      const limit = Math.min(200, Math.max(1, rawLimit));
+      return okResult(
+        this.storage.listStationTasks({ nodeId, activeOnly: opts?.activeOnly === true, limit }),
+      );
+    } catch (err) {
+      return errResult("STATION_TASK_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  listActiveStationTasks(): DomainResult<readonly StationTaskView[]> {
+    try {
+      return okResult(this.storage.listActiveStationTasks());
+    } catch (err) {
+      return errResult("STATION_TASK_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Trusted host relay state update (never exposed on EngineForTools). Validates the state
+   * machine, terminal immutability, `replied` reply/timestamp invariants and result honesty.
+   */
+  updateStationTaskState(
+    taskId: string,
+    patch: StationTaskStatePatch,
+    actorId?: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<StationTaskView> {
+    const id = typeof taskId === "string" ? taskId.trim() : "";
+    if (!id) return errResult("INVALID_STATION_TASK_ID", "任务标识不能为空");
+    if (!isStationRecord(patch)) return errResult("INVALID_STATION_TASK_INPUT", "任务状态更新必须是对象");
+    const attr = stationAttribution(options, actorId, "station:relay");
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
+    try {
+      const existing = this.storage.getStationTask(id);
+      if (!existing) return errResult("STATION_TASK_NOT_FOUND", `Station task not found: ${id}`);
+      const p = patch as StationTaskStatePatch;
+      const fields: Record<string, unknown> = {};
+      if (p.status !== undefined) {
+        if (!isStationTaskStatus(p.status)) {
+          return errResult("INVALID_STATION_TASK_STATUS", `未知任务状态：${String(p.status)}`);
+        }
+        fields.status = p.status;
+      }
+      for (const key of ["errorCode", "errorDetail", "lastError", "resultText", "sessionId"] as const) {
+        const value = p[key];
+        if (value === undefined) continue;
+        if (typeof value !== "string") return errResult("INVALID_STATION_TASK_INPUT", `${key} 必须是字符串`);
+        fields[key] = value;
+      }
+      if (p.resultJson !== undefined) {
+        if (!isStationRecord(p.resultJson)) return errResult("INVALID_STATION_TASK_RESULT_JSON", "resultJson 必须是对象");
+        fields.resultJson = p.resultJson;
+      }
+      if (p.artifacts !== undefined) {
+        if (!Array.isArray(p.artifacts)) return errResult("INVALID_STATION_TASK_ARTIFACTS", "artifacts 必须是数组");
+        fields.artifacts = p.artifacts;
+      }
+      for (const key of [
+        "submittedAt",
+        "acceptedAt",
+        "startedAt",
+        "completedAt",
+        "ackedAt",
+        "repliedAt",
+        "nextRetryAt",
+        "replyMessageId",
+      ] as const) {
+        const value = p[key];
+        if (value === undefined) continue;
+        if (value !== null && typeof value !== "string") {
+          return errResult("INVALID_STATION_TASK_INPUT", `${key} 必须是时间戳字符串或 null`);
+        }
+        fields[key] = typeof value === "string" ? (value.trim().length > 0 ? value.trim() : null) : null;
+      }
+      if (p.attempts !== undefined) {
+        if (typeof p.attempts !== "number" || !Number.isInteger(p.attempts) || p.attempts < 0) {
+          return errResult("INVALID_STATION_TASK_ATTEMPTS", "attempts 必须是非负整数");
+        }
+        fields.attempts = p.attempts;
+      }
+
+      const from = existing.status;
+      const to = (fields.status as StationTaskStatus | undefined) ?? from;
+      if (fields.status !== undefined && !canTransitionStationTask(from, to)) {
+        return errResult("STATION_TASK_STATE_CONFLICT", `任务状态不能从 ${from} 变更为 ${to}`);
+      }
+      if (fields.status !== undefined && to !== from) {
+        if (to === "submitted") {
+          if (fields.submittedAt === undefined) fields.submittedAt = nowIso();
+          if (fields.attempts === undefined) fields.attempts = existing.attempts + 1;
+        } else if (to === "accepted") {
+          if (fields.acceptedAt === undefined) fields.acceptedAt = nowIso();
+        } else if (to === "running") {
+          if (fields.startedAt === undefined) fields.startedAt = nowIso();
+        } else if (to === "completed") {
+          if (fields.completedAt === undefined) fields.completedAt = nowIso();
+        } else if (to === "replied") {
+          if (fields.repliedAt === undefined) fields.repliedAt = nowIso();
+          if (fields.completedAt === undefined && existing.completedAt === null) fields.completedAt = nowIso();
+        } else if (to === "failed") {
+          if (fields.completedAt === undefined && existing.completedAt === null) fields.completedAt = nowIso();
+        }
+      }
+
+      const nextStatus = to;
+      const nextErrorCode = fields.errorCode !== undefined ? String(fields.errorCode) : existing.errorCode;
+      if (nextStatus === "failed" && nextErrorCode.trim().length === 0) {
+        return errResult("STATION_TASK_ERROR_CODE_REQUIRED", "failed 终态必须提供非空 errorCode");
+      }
+      if (nextStatus === "failed" && fields.lastError === undefined && existing.lastError.trim().length === 0) {
+        const detail = fields.errorDetail !== undefined ? String(fields.errorDetail) : existing.errorDetail;
+        fields.lastError = (detail.trim() || nextErrorCode || "station_task_failed").slice(0, 2000);
+      }
+      const nextResultText = fields.resultText !== undefined ? String(fields.resultText) : existing.resultText;
+      const nextArtifacts = fields.artifacts !== undefined ? (fields.artifacts as readonly unknown[]) : existing.artifacts;
+      if (
+        (nextStatus === "completed" || nextStatus === "replied")
+        && nextResultText.trim().length === 0
+        && nextArtifacts.length === 0
+      ) {
+        return errResult("STATION_TASK_RESULT_EMPTY", "completed/replied 任务必须有非空 resultText 或至少一个 artifact");
+      }
+      if (nextStatus === "replied") {
+        const nextReplyId =
+          fields.replyMessageId !== undefined ? (fields.replyMessageId as string | null) : existing.replyMessageId;
+        if (nextReplyId === null || nextReplyId === "") {
+          return errResult("STATION_TASK_REPLY_REQUIRED", "replied 终态必须提供 replyMessageId");
+        }
+        if (fields.replyMessageId !== undefined || fields.status !== undefined) {
+          const replyMsg = this.storage.getRoomMessage(nextReplyId);
+          if (!replyMsg) return errResult("STATION_TASK_REPLY_NOT_FOUND", `回复消息不存在：${nextReplyId}`);
+          if (replyMsg.roomId !== existing.roomId || replyMsg.botId !== existing.botId) {
+            return errResult("STATION_TASK_REPLY_MISMATCH", "回复消息必须属于同一房间且由该任务 BOT 发出");
+          }
+        }
+        if (fields.repliedAt === undefined && existing.repliedAt === null) fields.repliedAt = nowIso();
+        if (fields.repliedAt === null) {
+          return errResult("STATION_TASK_REPLY_REQUIRED", "replied 终态必须提供 repliedAt");
+        }
+      }
+
+      const effective: Record<string, unknown> = {};
+      const existingRecord = existing as unknown as Record<string, unknown>;
+      for (const [key, value] of Object.entries(fields)) {
+        const current = existingRecord[key];
+        const same =
+          (value !== null && typeof value === "object") || (current !== null && typeof current === "object")
+            ? JSON.stringify(value) === JSON.stringify(current)
+            : value === current;
+        if (!same) effective[key] = value;
+      }
+      if (Object.keys(effective).length === 0) return okResult(existing, []);
+      if (existing.status === "replied" || existing.status === "failed") {
+        // Terminal rows are immutable except for the post-reply outbox-ACK marker. In particular a
+        // late failure / result / reply id can never overwrite a terminal task.
+        const disallowed = Object.keys(effective).filter((key) => key !== "ackedAt");
+        if (disallowed.length > 0) {
+          return errResult(
+            "STATION_TASK_STATE_CONFLICT",
+            `终态任务（${existing.status}）不可再修改：${disallowed.join(", ")}`,
+          );
+        }
+      }
+      const updated = this.storage.runControlTx(() => {
+        const row = this.storage.updateStationTaskRow(id, effective as StationTaskStatePatch);
+        if (!row) throw codedError("STATION_TASK_NOT_FOUND", `Station task not found: ${id}`);
+        const traceId = nextId("trace");
+        const statusChanged = row.status !== existing.status;
+        const type = row.status === "replied" && statusChanged ? "station.task.replied" : "station.task.state_changed";
+        const refs: Array<{ readonly kind: string; readonly id: string }> = [
+          { kind: "station_task", id },
+          { kind: "bot", id: row.botId },
+        ];
+        if (row.nodeId !== null) refs.push({ kind: "runtime_node", id: row.nodeId });
+        const evt = this.storage.appendEvent({
+          type,
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "station_task", id },
+          payload: {
+            taskId: id,
+            from: existing.status,
+            to: row.status,
+            statusChanged,
+            attempts: row.attempts,
+            errorCode: row.status === "failed" ? row.errorCode.slice(0, 120) : "",
+            hasResult: row.resultText.trim().length > 0 || row.artifacts.length > 0,
+          },
+          refs,
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: type,
+          targetKind: "station_task",
+          targetId: id,
+          decision: "allow",
+          reason: statusChanged ? `station_task_${existing.status}_to_${row.status}` : "station_task_fields_updated",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return row;
+      });
+      return okResult(updated, [
+        { kind: "refresh_panel", scope: "projects" },
+        { kind: "refresh_panel", scope: "stations" },
+      ]);
+    } catch (err) {
+      return stationFailure(err, "STATION_TASK_STATE_UPDATE_FAILED");
+    }
+  }
+
+  /**
+   * Atomically inserts the one BOT reply for a station task and flips the task to `replied`
+   * (`reply_message_id`, `replied_at`, `completed_at`, `result_*`) in the SAME control.sqlite
+   * transaction. Replays after `replied` return the existing reply (`createdReply=false`) without
+   * inserting a second message or event. The reply actor is always the task BOT's current name
+   * (never a human / caller-supplied actor); `dispatch:false` so a remote reply never re-dispatches.
+   */
+  completeStationTaskWithReply(
+    taskId: string,
+    replyInput: StationTaskReplyInput,
+    resultMeta?: StationTaskResultMeta,
+  ): DomainResult<CompleteStationTaskWithReplyResult> {
+    const id = typeof taskId === "string" ? taskId.trim() : "";
+    if (!id) return errResult("INVALID_STATION_TASK_ID", "任务标识不能为空");
+    const body = typeof replyInput?.body === "string" ? replyInput.body.trim() : "";
+    if (body.length === 0) return errResult("STATION_TASK_REPLY_EMPTY", "BOT 回复正文不能为空");
+    const refs: string[] = Array.isArray(replyInput?.refs) ? replyInput.refs.map((r) => String(r)) : [];
+    try {
+      const outcome = this.storage.runControlTx(() => {
+        const task = this.storage.getStationTask(id);
+        if (!task) throw codedError("STATION_TASK_NOT_FOUND", `Station task not found: ${id}`);
+        if (task.status === "replied") {
+          if (task.replyMessageId === null) {
+            throw codedError("STATION_TASK_STATE_CONFLICT", "任务已 replied 但缺少 reply_message_id");
+          }
+          const existingReply = this.storage.getRoomMessage(task.replyMessageId);
+          if (!existingReply) {
+            throw codedError("STATION_TASK_STATE_CONFLICT", "任务已 replied 但回复消息不存在");
+          }
+          return { task, reply: existingReply, createdReply: false as const };
+        }
+        if (task.status === "failed") {
+          throw codedError("STATION_TASK_STATE_CONFLICT", "failed 为终态，不能写入 BOT 回复");
+        }
+        if (task.replyMessageId !== null) {
+          // Defensive recovery: a reply id is already linked — never insert a second message.
+          const existingReply = this.storage.getRoomMessage(task.replyMessageId);
+          if (!existingReply) {
+            throw codedError("STATION_TASK_STATE_CONFLICT", "任务回复关联缺失，无法保证只回一次");
+          }
+          const now = nowIso();
+          const repaired = this.storage.updateStationTaskRow(id, {
+            status: "replied",
+            repliedAt: task.repliedAt ?? now,
+            completedAt: task.completedAt ?? now,
+          });
+          if (!repaired) throw codedError("STATION_TASK_STATE_CONFLICT", "任务状态冲突");
+          const traceId = nextId("trace");
+          const repairedEvt = this.storage.appendEvent({
+            type: "station.task.replied",
+            actor: { kind: "bot", id: task.botId },
+            subject: { kind: "station_task", id },
+            payload: {
+              taskId: id,
+              nodeId: task.nodeId,
+              botId: task.botId,
+              roomId: task.roomId,
+              roomMessageId: task.roomMessageId,
+              replyMessageId: existingReply.messageId,
+              createdReply: false,
+              status: "replied",
+            },
+            refs: [{ kind: "station_task", id }, { kind: "bot", id: task.botId }, { kind: "room_message", id: existingReply.messageId }],
+            traceId,
+          });
+          this.storage.appendAudit({
+            actorKind: "bot",
+            actorId: task.botId,
+            action: "station.task.replied",
+            targetKind: "station_task",
+            targetId: id,
+            decision: "allow",
+            reason: "remote_station_reply_recovered",
+            traceId,
+            eventId: repairedEvt.eventId,
+            onBehalfOf: null,
+            recordedBy: "domain:station_task_reply",
+            delegationRef: null,
+          });
+          return { task: repaired, reply: existingReply, createdReply: false as const };
+        }
+
+        const bot = this.storage.getBotDetail(task.botId);
+        if (!bot) throw codedError("BOT_NOT_FOUND", `BOT not found: ${task.botId}`);
+        const resultText = resultMeta?.resultText !== undefined ? resultMeta.resultText : task.resultText;
+        if (typeof resultText !== "string") {
+          throw codedError("INVALID_STATION_TASK_RESULT_META", "resultText 必须是字符串");
+        }
+        const resultJson = resultMeta?.resultJson !== undefined ? resultMeta.resultJson : task.resultJson;
+        if (!isStationRecord(resultJson)) {
+          throw codedError("INVALID_STATION_TASK_RESULT_JSON", "resultJson 必须是对象");
+        }
+        const artifacts = resultMeta?.artifacts !== undefined ? resultMeta.artifacts : task.artifacts;
+        if (!Array.isArray(artifacts)) {
+          throw codedError("INVALID_STATION_TASK_ARTIFACTS", "artifacts 必须是数组");
+        }
+        const sessionId = resultMeta?.sessionId !== undefined ? resultMeta.sessionId : task.sessionId;
+        if (typeof sessionId !== "string") {
+          throw codedError("INVALID_STATION_TASK_RESULT_META", "sessionId 必须是字符串");
+        }
+        if (resultText.trim().length === 0 && artifacts.length === 0) {
+          throw codedError("STATION_TASK_RESULT_EMPTY", "completed/replied 任务必须有非空 resultText 或至少一个 artifact");
+        }
+        const now = nowIso();
+        const reply = this.storage.postRoomMessage({
+          roomId: task.roomId,
+          sessionUid: null,
+          botId: task.botId,
+          actor: bot.name,
+          kind: "status",
+          body,
+          refs,
+          threadId: task.threadId,
+          hopCount: task.hopCount,
+          mentions: [],
+          deliveryStatus: "recorded",
+          deliveryDetail: {
+            senderOrigin: "bot",
+            stationTaskId: task.taskId,
+            stationNodeId: task.nodeId,
+            remoteReply: true,
+          },
+          dispatch: false,
+        });
+        if (!reply) throw codedError("STATION_TASK_ROOM_NOT_FOUND", `房间不存在：${task.roomId}`);
+        const updated = this.storage.markStationTaskReplied(id, {
+          replyMessageId: reply.messageId,
+          repliedAt: now,
+          completedAt: task.completedAt ?? now,
+          resultText,
+          resultJson,
+          artifacts,
+          sessionId,
+        });
+        if (!updated) throw codedError("STATION_TASK_STATE_CONFLICT", "任务回复 CAS 失败：状态已变化");
+        const traceId = nextId("trace");
+        const replyRefs: Array<{ readonly kind: string; readonly id: string }> = [
+          { kind: "station_task", id },
+          { kind: "bot", id: task.botId },
+          { kind: "room_message", id: task.roomMessageId },
+          { kind: "room_message", id: reply.messageId },
+        ];
+        if (task.nodeId !== null) replyRefs.push({ kind: "runtime_node", id: task.nodeId });
+        const evt = this.storage.appendEvent({
+          type: "station.task.replied",
+          actor: { kind: "bot", id: task.botId },
+          subject: { kind: "station_task", id },
+          payload: {
+            taskId: id,
+            nodeId: task.nodeId,
+            botId: task.botId,
+            roomId: task.roomId,
+            roomMessageId: task.roomMessageId,
+            replyMessageId: reply.messageId,
+            createdReply: true,
+            status: "replied",
+          },
+          refs: replyRefs,
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: "bot",
+          actorId: task.botId,
+          action: "station.task.replied",
+          targetKind: "station_task",
+          targetId: id,
+          decision: "allow",
+          reason: "remote_station_reply_recorded",
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: null,
+          recordedBy: "domain:station_task_reply",
+          delegationRef: null,
+        });
+        return { task: updated, reply, createdReply: true as const };
+      });
+      return okResult(outcome, [{ kind: "refresh_panel", scope: "projects" }]);
+    } catch (err) {
+      return stationFailure(err, "STATION_TASK_REPLY_FAILED");
+    }
+  }
+
   close(): void {
     this.storage.close();
   }
@@ -13268,6 +14213,21 @@ export type EngineForPanel = Pick<
   | "upsertExecutor"
   | "recordExecutorProbe"
   | "deleteExecutor"
+  | "listRuntimeNodes"
+  | "getRuntimeNode"
+  | "createRuntimeNode"
+  | "updateRuntimeNode"
+  | "recordRuntimeNodeProbe"
+  | "deleteRuntimeNode"
+  | "setBotRuntimeNode"
+  | "getBotRuntimeNode"
+  | "findStationTaskByRoomBot"
+  | "createStationTaskIfAbsent"
+  | "getStationTask"
+  | "listStationTasks"
+  | "listActiveStationTasks"
+  | "updateStationTaskState"
+  | "completeStationTaskWithReply"
   | "listPolicies"
   | "createPolicy"
   | "revokePolicy"
@@ -13387,6 +14347,21 @@ export type EngineForRuntime = Pick<
   | "getAnalystSessionKeySet"
   | "getTombstoneKeySet"
   | "markSessionAnalyst"
+  | "listRuntimeNodes"
+  | "getRuntimeNode"
+  | "createRuntimeNode"
+  | "updateRuntimeNode"
+  | "recordRuntimeNodeProbe"
+  | "deleteRuntimeNode"
+  | "setBotRuntimeNode"
+  | "getBotRuntimeNode"
+  | "findStationTaskByRoomBot"
+  | "createStationTaskIfAbsent"
+  | "getStationTask"
+  | "listStationTasks"
+  | "listActiveStationTasks"
+  | "updateStationTaskState"
+  | "completeStationTaskWithReply"
 >;
 
 export type EngineForWorker = Pick<

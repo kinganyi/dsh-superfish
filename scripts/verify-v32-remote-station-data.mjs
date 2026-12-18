@@ -1,0 +1,1266 @@
+#!/usr/bin/env node
+/**
+ * v3.2 Remote Station Data-Layer Verification Suite (`scripts/verify-v32-remote-station-data.mjs`).
+ *
+ * Imports ONLY the compiled `../lib/index.js` runtime (identical to the real DSH host) and runs
+ * against isolated os.tmpdir() databases. Never touches production data, SSH, or any real node.
+ *
+ *  T1. Fresh DB → control v15 / schema_edition v3.2-unified / 26 SQL migrations (0015 present),
+ *      new tables/indexes/columns/FKs (bots RESTRICT; task node SET NULL; reply SET NULL…),
+ *      CHECK failability, FK failability, idempotent reopen (0015 ledger row exactly once).
+ *  T2. Real v14 fixture (migrations 1..14 + ledger + seeded project/bot/room) upgrades losslessly:
+ *      old BOT preserved with runtime_node_id NULL, edition v3.2-unified, version 15, FK clean.
+ *  T3. Runtime node CRUD: defaults, validation failures (host/sshUser/port/workDir/profile/paths),
+ *      STATION_NAME_CONFLICT, update whitelist (probe fields FIELD_NOT_ALLOWED), probe writer
+ *      (truncation, workerState, lastInitAt, no audit spam, probe reset on locating change),
+ *      unreferenced delete, BOT-bound delete RUNTIME_NODE_IN_USE (+ raw FK RESTRICT).
+ *  T4. setBotRuntimeNode: null default / bind / same-value no-op / missing node / disabled node /
+ *      invalid ids, BotDetailView.runtimeNodeId+runtimeNodeName (get/list), name+activeVersion
+ *      untouched, listBots cache invalidated, rename/version keep binding, reset to local,
+ *      events + audits + effects, raw FK rejects missing node.
+ *  T5. createStationTaskIfAbsent: UNIQUE(room_message_id,bot_id) get-or-create returns same task
+ *      created=false, no state reset / no duplicate event, invalid input codes, duplicate raw
+ *      INSERT rejected; legal / illegal state transitions, skip-merge, terminal immutability,
+ *      failed requires errorCode, completed/replied result honesty, replied requires reply id,
+ *      listStationTasks ordering/filter/limit, listActiveStationTasks semantics, ackedAt only.
+ *  T6. completeStationTaskWithReply atomicity: same control.sqlite transaction inserts exactly one
+ *      BOT reply (botId, sessionUid null, actor=bot.name, kind status, thread/hop, mentions [],
+ *      deliveryStatus recorded, deliveryDetail senderOrigin bot + stationTaskId/nodeId + remoteReply,
+ *      dispatch false) and flips task replied; replay same/different body → createdReply=false,
+ *      same reply, zero new messages/events; mid-transaction failure (circular result JSON) rolls
+ *      back the already-inserted reply; empty body rejected; failed task rejected; completed
+ *      recovery reuses stored result; delete node with only terminal history → task kept with
+ *      node_id NULL + snapshot preserved; ACK after replied allowed then leaves active list.
+ *  T7. Narrow-port containment: ENGINE_FOR_TOOLS_METHODS excludes every station method; runtime
+ *      tools Proxy throws ENGINE_SCOPE_VIOLATION for station reads/writes; spoofed attribution
+ *      rejected (data-layer guard; owner HTTP gating is M2/M4).
+ */
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { pathToFileURL } from "node:url";
+import { PLUGIN_DIR } from "./toolchain.mjs";
+
+const hostMod = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
+const {
+  applyForTest,
+  createToolsEngineProxy,
+  ENGINE_FOR_TOOLS_METHODS,
+  SqliteStorage,
+} = hostMod;
+
+const results = [];
+let assertionCount = 0;
+
+async function test(name, fn) {
+  const t0 = Date.now();
+  try {
+    await fn();
+    results.push({ name, ok: true, ms: Date.now() - t0 });
+    console.log(`  ✓ ${name} (${Date.now() - t0}ms)`);
+  } catch (err) {
+    results.push({ name, ok: false, ms: Date.now() - t0, err });
+    console.log(`  ✗ ${name} (${Date.now() - t0}ms)`);
+    console.error(err && err.stack ? err.stack : err);
+  }
+}
+
+function eq(actual, expected, msg) {
+  assertionCount += 1;
+  if (msg === undefined) assert.equal(actual, expected);
+  else assert.equal(actual, expected, msg);
+}
+function ok(value, msg) {
+  assertionCount += 1;
+  if (msg === undefined) assert.ok(value);
+  else assert.ok(value, msg);
+}
+function deep(actual, expected, msg) {
+  assertionCount += 1;
+  if (msg === undefined) assert.deepEqual(actual, expected);
+  else assert.deepEqual(actual, expected, msg);
+}
+function expectOk(res, label) {
+  ok(res && res.ok === true, `${label}: expected ok, got ${res && res.code}: ${res && res.message}`);
+  return res && res.data;
+}
+function expectErr(res, code, label) {
+  ok(res && res.ok === false, `${label}: expected failure ${code}, got ok=${res && res.ok}`);
+  eq(res && res.code, code, `${label}: error code (message=${res && res.message})`);
+  if (res && res.ok === false) deep(res.effects, [], `${label}: error result has no effects`);
+  return res;
+}
+function expectThrow(label, fn) {
+  let threw = false;
+  try {
+    fn();
+  } catch {
+    threw = true;
+  }
+  ok(threw, `${label}: expected SQLite constraint failure`);
+}
+function hasEffect(res, scope) {
+  return Boolean(res && Array.isArray(res.effects) && res.effects.some((e) => e.kind === "refresh_panel" && e.scope === scope));
+}
+
+const nowIso = () => new Date().toISOString();
+const STRICT_ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const sha256Hex = (text) => createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
+
+const tempDirs = [];
+function makeDir(label) {
+  const dir = mkdtempSync(join(tmpdir(), `sf-v32-station-${label}-`));
+  tempDirs.push(dir);
+  return dir;
+}
+function safeRm(dir) {
+  try {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 80 });
+  } catch {
+    /* ignore transient Windows handle release */
+  }
+}
+
+function createMockHost() {
+  const registeredTools = new Map();
+  const ctx = {
+    get(name) {
+      if (name === "tools") {
+        return {
+          register(def) {
+            registeredTools.set(def.name, def);
+            return () => registeredTools.delete(def.name);
+          },
+        };
+      }
+      if (name === "agents") {
+        return { get() { return undefined; }, list() { return []; } };
+      }
+      return undefined;
+    },
+    on() {
+      return () => {};
+    },
+    logger: { warn() {}, info() {}, error() {}, debug() {} },
+  };
+  return { ctx, registeredTools };
+}
+
+function makeRuntime(label) {
+  const dir = makeDir(label);
+  const host = createMockHost();
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  return { dir, host, handle, engine: handle.engine };
+}
+function disposeRuntime(rt) {
+  try {
+    rt.handle.dispose();
+  } catch {
+    /* ignore */
+  }
+}
+
+// ── raw (second connection) read helpers for assertions against the live temp DB ───────────────
+function withRawDb(dir, fn) {
+  const db = new DatabaseSync(join(dir, "control.sqlite"));
+  try {
+    db.exec("PRAGMA busy_timeout = 5000;");
+    return fn(db);
+  } finally {
+    db.close();
+  }
+}
+function countRows(dir, sql, ...params) {
+  return Number(withRawDb(dir, (db) => db.prepare(sql).get(...params)?.n ?? 0));
+}
+const eventCount = (dir, type) => countRows(dir, "SELECT count(*) AS n FROM sf_events WHERE type = ?", type);
+const auditCount = (dir, action) => countRows(dir, "SELECT count(*) AS n FROM sf_audit WHERE action = ?", action);
+function eventRow(dir, type) {
+  return withRawDb(dir, (db) => db.prepare("SELECT * FROM sf_events WHERE type = ? ORDER BY seq DESC LIMIT 1").get(type));
+}
+function auditRow(dir, action) {
+  return withRawDb(dir, (db) => db.prepare("SELECT * FROM sf_audit WHERE action = ? ORDER BY ts DESC, audit_id DESC LIMIT 1").get(action));
+}
+const messageCount = (dir) => countRows(dir, "SELECT count(*) AS n FROM sf_room_messages");
+function controlDbInfo(dir) {
+  return withRawDb(dir, (db) => ({
+    integrity: String(db.prepare("PRAGMA integrity_check").get()?.integrity_check ?? ""),
+    fkErrors: db.prepare("PRAGMA foreign_key_check").all().length,
+  }));
+}
+
+// ── engine setup helpers ───────────────────────────────────────────────────────────────────────
+function seedBase(engine, tag = "a") {
+  const p = expectOk(
+    engine.createProject({ key: `stn-${tag}`, name: `驻点测试项目${tag}`, type: "code" }, "owner"),
+    "create project",
+  );
+  const b = expectOk(engine.createBot({ name: `任务BOT${tag}`, scopeKind: "org" }, "owner"), "create bot");
+  const r = expectOk(engine.createRoom(p.projectId, `驻点测试房间${tag}`, "", "owner"), "create room");
+  return { projectId: p.projectId, botId: b.botId, botName: b.name, roomId: r.roomId };
+}
+function postSourceMessage(engine, roomId, body) {
+  return expectOk(
+    engine.postRoomMessage({
+      roomId,
+      actor: "owner",
+      kind: "decision",
+      body,
+      mentions: ["none"],
+      deliveryStatus: "recorded",
+      dispatch: false,
+    }),
+    "post source room message",
+  );
+}
+const effectiveThreadId = (msg) => msg.threadId || msg.messageId;
+
+function taskInput(base, nodeId, msg, extra = {}) {
+  return {
+    nodeId,
+    botId: base.botId,
+    projectId: base.projectId,
+    roomId: base.roomId,
+    roomMessageId: msg.messageId,
+    membershipId: null,
+    threadId: effectiveThreadId(msg),
+    hopCount: 2,
+    promptText: "请远端在 workspace 执行无害任务并回复。",
+    payload: { test: true, nested: { a: 1 } },
+    ...extra,
+  };
+}
+
+async function main() {
+  const migDir = join(PLUGIN_DIR, "lib", "migrations", "control");
+  const migFiles = readdirSync(migDir).filter((f) => /^\d+_.+\.sql$/.test(f)).sort();
+  const mig0015Sql = readFileSync(join(migDir, "0015_v32_remote_station.sql"), "utf8").replace(/\r\n/g, "\n");
+  const mig0015Checksum = sha256Hex(mig0015Sql);
+
+  // ═══════════════════════════════════════════════════════════════════════════════════════════
+  // T1 — fresh migration / schema / constraints / idempotent reopen
+  // ═══════════════════════════════════════════════════════════════════════════════════════════
+  await test("T1. fresh control v15 + v3.2-unified + 26 SQL manifest, CHECK/FK failability, idempotent reopen", async () => {
+    eq(migFiles.length, 15, "control migration files = 15 (0001..0015)");
+    ok(migFiles.includes("0015_v32_remote_station.sql"), "0015_v32_remote_station.sql present in lib/migrations/control");
+    const memFiles = readdirSync(join(PLUGIN_DIR, "lib", "migrations", "memory")).filter((f) => f.endsWith(".sql"));
+    const corpusFiles = readdirSync(join(PLUGIN_DIR, "lib", "migrations", "corpus")).filter((f) => f.endsWith(".sql"));
+    eq(migFiles.length + memFiles.length + corpusFiles.length, 26, "26 SQL migrations total (15 control + 8 memory + 3 corpus)");
+    ok(!/--\s*@disable-foreign-keys/.test(mig0015Sql.split("\n").slice(0, 10).join("\n")), "0015 has no top-of-file --disable-foreign-keys directive (additive)");
+    ok(/UPDATE sf_meta[\s\S]*v3\.2-unified/.test(mig0015Sql), "0015 SQL updates sf_meta.schema_edition to v3.2-unified");
+
+    const dir = makeDir("t1-fresh");
+    let st = null;
+    try {
+      st = SqliteStorage.open({ dataDir: dir });
+      const health = st.getMigrationHealth();
+      ok(health.control.ok === true, `control migration health ok: ${JSON.stringify(health.control)}`);
+      eq(health.control.version, 15, "control version = 15");
+      eq(Number(st.controlDb.prepare("PRAGMA user_version").get()?.user_version ?? 0), 15, "PRAGMA user_version = 15");
+      eq(Number(st.controlDb.prepare("PRAGMA foreign_keys").get()?.foreign_keys ?? 0), 1, "control DB opened with foreign_keys=ON");
+      eq(health.memory.version, 8, "memory version stays 8");
+      eq(health.corpus.version, 4, "corpus version stays 4");
+
+      const db = st.controlDb;
+      const ledger15 = db.prepare("SELECT * FROM sf_migrations WHERE version = 15").all();
+      eq(ledger15.length, 1, "0015 ledger row recorded exactly once");
+      eq(String(ledger15[0]?.name), "0015_v32_remote_station.sql", "0015 migration name recorded");
+      eq(String(ledger15[0]?.checksum), mig0015Checksum, "0015 checksum equals sha256(LF-normalized SQL)");
+      ok(STRICT_ISO_RE.test(String(ledger15[0]?.applied_at)), "0015 applied_at is strict UTC ISO");
+      eq(Number(db.prepare("SELECT count(*) AS n FROM sf_migrations").get()?.n ?? 0), 15, "total control ledger rows = 15");
+
+      const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('sf_runtime_nodes','sf_station_tasks') ORDER BY name").all().map((r) => String(r.name));
+      deep(tables, ["sf_runtime_nodes", "sf_station_tasks"], "new tables created");
+      const idxNames = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'index'").all().map((r) => String(r.name)));
+      for (const idx of [
+        "uq_sf_runtime_nodes_name",
+        "idx_sf_runtime_nodes_enabled",
+        "idx_sf_bots_runtime_node",
+        "uq_sf_station_tasks_room_bot",
+        "idx_sf_station_tasks_node_status",
+        "idx_sf_station_tasks_status_updated",
+        "idx_sf_station_tasks_room_message",
+      ]) {
+        ok(idxNames.has(idx), `index exists: ${idx}`);
+      }
+      const botCols = db.prepare("PRAGMA table_info('sf_bots')").all();
+      const rnc = botCols.find((c) => String(c.name) === "runtime_node_id");
+      ok(Boolean(rnc), "sf_bots.runtime_node_id column added");
+      eq(Number(rnc?.notnull ?? -1), 0, "runtime_node_id is nullable");
+      eq(rnc?.dflt_value ?? null, null, "runtime_node_id has no non-NULL default (NULL = local default)");
+
+      const botFks = db.prepare("PRAGMA foreign_key_list('sf_bots')").all().filter((r) => String(r.from) === "runtime_node_id");
+      eq(botFks.length, 1, "sf_bots.runtime_node_id FK declared");
+      eq(String(botFks[0]?.table), "sf_runtime_nodes", "sf_bots FK → sf_runtime_nodes");
+      eq(String(botFks[0]?.to), "node_id", "sf_bots FK → node_id");
+      eq(String(botFks[0]?.on_delete ?? "").toUpperCase(), "RESTRICT", "sf_bots.runtime_node_id ON DELETE RESTRICT (never silent local fallback)");
+      const taskFks = new Map(db.prepare("PRAGMA foreign_key_list('sf_station_tasks')").all().map((r) => [String(r.from), r]));
+      eq(String(taskFks.get("node_id")?.table), "sf_runtime_nodes", "task node_id FK → sf_runtime_nodes");
+      eq(String(taskFks.get("node_id")?.on_delete ?? "").toUpperCase(), "SET NULL", "task node_id ON DELETE SET NULL (history retained)");
+      eq(String(taskFks.get("bot_id")?.table), "sf_bots", "task bot_id FK → sf_bots");
+      eq(String(taskFks.get("room_message_id")?.table), "sf_room_messages", "task room_message_id FK → sf_room_messages");
+      eq(String(taskFks.get("room_message_id")?.on_delete ?? "").toUpperCase(), "CASCADE", "task room_message_id ON DELETE CASCADE");
+      eq(String(taskFks.get("reply_message_id")?.table), "sf_room_messages", "task reply_message_id FK → sf_room_messages");
+      eq(String(taskFks.get("reply_message_id")?.on_delete ?? "").toUpperCase(), "SET NULL", "task reply_message_id ON DELETE SET NULL");
+
+      eq(String(db.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value ?? ""), "v3.2-unified", "control schema_edition = v3.2-unified");
+      eq(String(st.memoryDb.prepare("SELECT value FROM mem_meta WHERE key = 'schema_edition'").get()?.value ?? ""), "v2.5-unified", "memory edition untouched");
+
+      // ── raw CHECK / FK failability on sf_runtime_nodes ──
+      const now = nowIso();
+      const baseNode = {
+        node_id: "stn_t1", name: "Raw Node", transport: "ssh", host: "100.64.0.9", ssh_user: "owner", port: 22,
+        work_dir: "D:\\app\\sf", node_exe: "", dsh_entry: "", dsh_home: "", profile: "superfish-station", enabled: 1,
+        last_probe_status: "unknown", last_probe_detail: "", worker_state_json: "{}", created_at: now, updated_at: now,
+      };
+      const nodeCols = Object.keys(baseNode);
+      const insertNode = (over = {}) => {
+        const r = { ...baseNode, ...over };
+        db.prepare(`INSERT INTO sf_runtime_nodes (${nodeCols.join(",")}) VALUES (${nodeCols.map(() => "?").join(",")})`).run(...nodeCols.map((c) => r[c]));
+      };
+      insertNode();
+      expectThrow("CHECK empty node name", () => insertNode({ node_id: "stn_bad1", name: "   " }));
+      expectThrow("CHECK unknown transport", () => insertNode({ node_id: "stn_bad2", name: "N2", transport: "wss" }));
+      expectThrow("CHECK port out of range", () => insertNode({ node_id: "stn_bad3", name: "N3", port: 70000 }));
+      expectThrow("CHECK enabled only 0|1", () => insertNode({ node_id: "stn_bad4", name: "N4", enabled: 2 }));
+      expectThrow("CHECK unknown probe status", () => insertNode({ node_id: "stn_bad5", name: "N5", last_probe_status: "almost_ready" }));
+      expectThrow("CHECK worker_state_json json_valid", () => insertNode({ node_id: "stn_bad6", name: "N6", worker_state_json: "{oops" }));
+      expectThrow("UNIQUE node name", () => insertNode({ node_id: "stn_bad7", name: "Raw Node" }));
+
+      db.prepare("INSERT INTO sf_bots (bot_id,name,scope_kind,scope_id,created_at) VALUES (?,?,?,?,?)").run("bot_t1", "RawBot", "org", "org:default", now);
+      expectThrow("FK rejects BOT bound to missing node", () => db.prepare("UPDATE sf_bots SET runtime_node_id='stn_missing' WHERE bot_id='bot_t1'").run());
+      db.prepare("UPDATE sf_bots SET runtime_node_id='stn_t1' WHERE bot_id='bot_t1'").run();
+      expectThrow("FK RESTRICT blocks deleting a BOT-bound node", () => db.prepare("DELETE FROM sf_runtime_nodes WHERE node_id='stn_t1'").run());
+      db.prepare("UPDATE sf_bots SET runtime_node_id=NULL WHERE bot_id='bot_t1'").run();
+      db.prepare("DELETE FROM sf_runtime_nodes WHERE node_id='stn_t1'").run();
+
+      // ── raw CHECK / FK failability on sf_station_tasks ──
+      db.prepare("INSERT INTO sf_projects (project_id,key,name,type,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?)").run("prj_t1", "t1proj", "T1项目", "code", "active", now, now);
+      db.prepare("INSERT INTO sf_rooms (room_id,project_id,name,topic,status,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)").run("rm_t1", "prj_t1", "T1房间", "", "active", "owner", now, now);
+      db.prepare("INSERT INTO sf_room_messages (message_id,room_id,actor,kind,body,created_at) VALUES (?,?,?,?,?,?)").run("msg_t1", "rm_t1", "owner", "broadcast", "t1 source", now);
+      db.prepare(
+        "INSERT INTO sf_station_tasks (task_id,node_id,bot_id,room_id,room_message_id,thread_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+      ).run("stask_t1", null, "bot_t1", "rm_t1", "msg_t1", "msg_t1", now, now);
+      expectThrow("UNIQUE(room_message_id, bot_id)", () =>
+        db.prepare(
+          "INSERT INTO sf_station_tasks (task_id,node_id,bot_id,room_id,room_message_id,thread_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        ).run("stask_t1_dup", null, "bot_t1", "rm_t1", "msg_t1", "msg_t1", now, now));
+      expectThrow("CHECK invalid task status", () => db.prepare("UPDATE sf_station_tasks SET status='bogus' WHERE task_id='stask_t1'").run());
+      expectThrow("CHECK replied requires reply_message_id + replied_at", () =>
+        db.prepare("UPDATE sf_station_tasks SET status='replied', reply_message_id=NULL, replied_at=NULL, result_text='ok' WHERE task_id='stask_t1'").run());
+      expectThrow("CHECK completed requires non-empty result_text or artifact", () =>
+        db.prepare("UPDATE sf_station_tasks SET status='completed', result_text='   ', artifacts_json='[]' WHERE task_id='stask_t1'").run());
+      expectThrow("CHECK hop_count 0..16", () => db.prepare("UPDATE sf_station_tasks SET hop_count=99 WHERE task_id='stask_t1'").run());
+      expectThrow("CHECK attempts >= 0", () => db.prepare("UPDATE sf_station_tasks SET attempts=-1 WHERE task_id='stask_t1'").run());
+      expectThrow("CHECK payload_json json_valid", () => db.prepare("UPDATE sf_station_tasks SET payload_json='{oops' WHERE task_id='stask_t1'").run());
+      expectThrow("CHECK empty thread_id rejected", () => db.prepare("UPDATE sf_station_tasks SET thread_id='   ' WHERE task_id='stask_t1'").run());
+      expectThrow("FK rejects task reply_message_id pointing at missing message", () =>
+        db.prepare("UPDATE sf_station_tasks SET reply_message_id='msg_missing' WHERE task_id='stask_t1'").run());
+      expectThrow("FK rejects task bot_id pointing at missing BOT", () =>
+        db.prepare("UPDATE sf_station_tasks SET bot_id='bot_missing' WHERE task_id='stask_t1'").run());
+      expectThrow("FK rejects task node_id pointing at missing node", () =>
+        db.prepare("UPDATE sf_station_tasks SET node_id='stn_missing' WHERE task_id='stask_t1'").run());
+
+      const infoBefore = controlDbInfo(dir);
+      eq(infoBefore.integrity, "ok", "integrity_check ok");
+      eq(infoBefore.fkErrors, 0, "foreign_key_check clean");
+      const nodeCountBefore = Number(db.prepare("SELECT count(*) AS n FROM sf_runtime_nodes").get()?.n ?? 0);
+      const taskCountBefore = Number(db.prepare("SELECT count(*) AS n FROM sf_station_tasks").get()?.n ?? 0);
+      st.close();
+      st = null;
+
+      st = SqliteStorage.open({ dataDir: dir });
+      eq(st.getMigrationHealth().control.version, 15, "reopen stays at control 15");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 ledger row still exactly once after reopen");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations").get()?.n ?? 0), 15, "no migration re-applied on reopen");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_runtime_nodes").get()?.n ?? 0), nodeCountBefore, "node rows unchanged on reopen");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_station_tasks").get()?.n ?? 0), taskCountBefore, "task rows unchanged on reopen");
+      eq(String(st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value ?? ""), "v3.2-unified", "edition still v3.2-unified after reopen");
+      st.close();
+      st = null;
+    } finally {
+      try { st?.close(); } catch { /* ignore */ }
+    }
+  });
+
+  // ═══════════════════════════════════════════════════════════════════════════════════════════
+  // T2 — real v14 DB → v15 upgrade preserves old data & NULL local default
+  // ═══════════════════════════════════════════════════════════════════════════════════════════
+  await test("T2. real v14 fixture → v15 additive upgrade preserves old BOT/project/room; runtime_node_id NULL", async () => {
+    const dir = makeDir("t2-v14");
+    const now = nowIso();
+    let st = null;
+    try {
+      const raw = new DatabaseSync(join(dir, "control.sqlite"));
+      try {
+        raw.exec("PRAGMA foreign_keys = OFF;");
+        let applied = 0;
+        for (const f of migFiles) {
+          const ver = Number.parseInt(f.split("_")[0], 10);
+          if (ver > 14) continue;
+          const sql = readFileSync(join(migDir, f), "utf8").replace(/\r\n/g, "\n");
+          raw.exec(sql);
+          raw.prepare("INSERT INTO sf_migrations (version,name,checksum,applied_at) VALUES (?,?,?,?)").run(ver, f, sha256Hex(sql), now);
+          applied += 1;
+        }
+        eq(applied, 14, "v14 fixture built from real migrations 0001..0014");
+        raw.exec("PRAGMA user_version = 14;");
+        raw.prepare("INSERT INTO sf_projects (project_id,key,name,type,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?)").run("prj_v14", "legacyv14", "旧库项目", "code", "active", now, now);
+        raw.prepare("INSERT INTO sf_bots (bot_id,name,scope_kind,scope_id,created_at) VALUES (?,?,?,?,?)").run("bot_v14", "旧库V14 BOT", "org", "org:default", now);
+        raw.prepare("INSERT INTO sf_rooms (room_id,project_id,name,topic,status,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)").run("rm_v14", "prj_v14", "旧库房间", "", "active", "owner", now, now);
+      } finally {
+        raw.close();
+      }
+
+      st = SqliteStorage.open({ dataDir: dir });
+      const health = st.getMigrationHealth();
+      ok(health.control.ok === true, "upgraded control health ok");
+      eq(health.control.version, 15, "v14 fixture upgrades to control v15");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 14").get()?.n ?? 0), 1, "0014 ledger row preserved");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 applied exactly once during v14 → v15");
+      eq(String(st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value ?? ""), "v3.2-unified", "schema_edition v3.2-unified after 0015");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_projects WHERE project_id='prj_v14' AND name='旧库项目'").get()?.n ?? 0), 1, "old project row preserved");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_rooms WHERE room_id='rm_v14' AND name='旧库房间'").get()?.n ?? 0), 1, "old room row preserved");
+      const botRaw = st.controlDb.prepare("SELECT name, typeof(runtime_node_id) AS t, runtime_node_id FROM sf_bots WHERE bot_id='bot_v14'").get();
+      eq(String(botRaw?.name ?? ""), "旧库V14 BOT", "old BOT name preserved");
+      eq(String(botRaw?.t ?? ""), "null", "old BOT runtime_node_id is SQL NULL (local default)");
+      const legacyBot = st.getBotDetail("bot_v14");
+      ok(Boolean(legacyBot), "storage.getBotDetail returns migrated old BOT");
+      eq(legacyBot?.runtimeNodeId, null, "BotDetailView.runtimeNodeId null for migrated old BOT");
+      eq(legacyBot?.runtimeNodeName, null, "BotDetailView.runtimeNodeName null for migrated old BOT");
+      ok(Object.prototype.hasOwnProperty.call(legacyBot ?? {}, "runtimeNodeId"), "runtimeNodeId is an own property (not undefined)");
+      ok(st.listBots().every((b) => b.runtimeNodeId === null && b.runtimeNodeName === null), "listBots old rows all local default");
+      eq(st.getBotRuntimeNode("bot_v14"), null, "storage.getBotRuntimeNode(bot_v14) === null");
+      eq(controlDbInfo(dir).integrity, "ok", "upgraded integrity_check ok");
+      eq(controlDbInfo(dir).fkErrors, 0, "upgraded foreign_key_check clean");
+      st.close();
+      st = null;
+    } finally {
+      try { st?.close(); } catch { /* ignore */ }
+    }
+
+    const rt = { dir, handle: null };
+    try {
+      const host = createMockHost();
+      rt.handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+      const engine = rt.handle.engine;
+      const bot = expectOk(engine.getBotDetail("bot_v14"), "engine.getBotDetail on upgraded v14 DB");
+      eq(bot.runtimeNodeId, null, "engine BotDetailView.runtimeNodeId null after upgrade");
+      eq(bot.runtimeNodeName, null, "engine BotDetailView.runtimeNodeName null after upgrade");
+      eq(engine.getBotRuntimeNode("bot_v14"), null, "engine.getBotRuntimeNode null for migrated old BOT");
+      const listed = expectOk(engine.listBots(), "engine.listBots after upgrade");
+      const listedOld = listed.find((b) => b.botId === "bot_v14");
+      ok(Boolean(listedOld), "migrated BOT visible in listBots");
+      eq(listedOld?.runtimeNodeId, null, "listBots migrated BOT runtimeNodeId null");
+      deep(engine.listRuntimeNodes(), { ok: true, data: [], effects: [] }, "no runtime node seeded for legacy DB");
+    } finally {
+      try { rt.handle?.dispose(); } catch { /* ignore */ }
+    }
+  });
+
+  // ═══════════════════════════════════════════════════════════════════════════════════════════
+  // T3 — runtime node CRUD / validation / probe / delete guards
+  // ═══════════════════════════════════════════════════════════════════════════════════════════
+  await test("T3. runtime node CRUD + validation + STATION_NAME_CONFLICT + probe writer + delete guards", async () => {
+    const rt = makeRuntime("t3");
+    try {
+      const { engine, dir } = rt;
+      const auditCreate0 = auditCount(dir, "station.create");
+      const evtCreate0 = eventCount(dir, "station.created");
+      const cr = engine.createRuntimeNode({ name: "  西南驻点  ", host: "100.64.0.10", sshUser: "owner" }, "owner");
+      const nodeA = expectOk(cr, "create node A with defaults");
+      ok(nodeA.nodeId.startsWith("stn_"), "node id has stn_ prefix");
+      eq(nodeA.name, "西南驻点", "node name trimmed");
+      eq(nodeA.transport, "ssh", "transport fixed ssh");
+      eq(nodeA.host, "100.64.0.10", "host stored");
+      eq(nodeA.sshUser, "owner", "sshUser stored");
+      eq(nodeA.port, 22, "default port 22");
+      eq(nodeA.workDir, "D:\\app\\superfish-remote", "default workDir = D:\\app\\superfish-remote");
+      eq(nodeA.nodeExe, "", "default nodeExe empty (auto detect)");
+      eq(nodeA.dshEntry, "", "default dshEntry empty");
+      eq(nodeA.dshHome, "", "default dshHome empty (provisioner fills)");
+      eq(nodeA.profile, "superfish-station", "default profile superfish-station");
+      eq(nodeA.enabled, true, "new node enabled by default");
+      eq(nodeA.lastProbeStatus, "unknown", "initial probe status unknown");
+      eq(nodeA.lastProbeDetail, "", "initial probe detail empty");
+      eq(nodeA.lastProbeAt, null, "initial lastProbeAt null");
+      eq(nodeA.lastInitAt, null, "initial lastInitAt null");
+      deep(nodeA.workerState, {}, "initial workerState {}");
+      ok(STRICT_ISO_RE.test(nodeA.createdAt) && STRICT_ISO_RE.test(nodeA.updatedAt), "createdAt/updatedAt strict UTC ISO");
+      ok(hasEffect(cr, "stations"), "createRuntimeNode returns refresh_panel scope stations");
+      eq(auditCount(dir, "station.create") - auditCreate0, 1, "station.create audit +1");
+      eq(eventCount(dir, "station.created") - evtCreate0, 1, "station.created event +1");
+      const createAudit = auditRow(dir, "station.create");
+      eq(String(createAudit.actor_id), "owner", "station.create audit actor owner");
+      eq(String(createAudit.target_id), nodeA.nodeId, "station.create audit target node");
+      ok(Boolean(createAudit.event_id), "station.create audit links event");
+      const createEvt = eventRow(dir, "station.created");
+      deep(JSON.parse(String(createEvt.actor)), { kind: "human", id: "owner" }, "station.created event actor human owner");
+      ok(!String(createEvt.payload).includes("100.64.0.10") && !String(createEvt.payload).includes("superfish-remote"), "station.created payload omits host/workDir");
+      ok(!JSON.stringify(createEvt).includes("100.64.0.10"), "station.created event does not leak host anywhere");
+
+      // failable invalid creation inputs (no rows created)
+      const invalidCases = [
+        ["empty name", { name: "   ", host: "h", sshUser: "u" }, "INVALID_STATION_NAME"],
+        ["bad host starts with dash", { name: "x1", host: "-bad", sshUser: "u" }, "INVALID_STATION_HOST"],
+        ["bad host whitespace", { name: "x2", host: "bad host", sshUser: "u" }, "INVALID_STATION_HOST"],
+        ["bad ssh user", { name: "x3", host: "h", sshUser: "bad user" }, "INVALID_STATION_SSH_USER"],
+        ["bad port 0", { name: "x4", host: "h", sshUser: "u", port: 0 }, "INVALID_STATION_PORT"],
+        ["bad port float", { name: "x5", host: "h", sshUser: "u", port: 22.5 }, "INVALID_STATION_PORT"],
+        ["bad workDir relative", { name: "x6", host: "h", sshUser: "u", workDir: "relative\\dir" }, "INVALID_STATION_WORK_DIR"],
+        ["bad workDir drive root", { name: "x7", host: "h", sshUser: "u", workDir: "D:\\" }, "INVALID_STATION_WORK_DIR"],
+        ["bad workDir traversal", { name: "x8", host: "h", sshUser: "u", workDir: "D:\\app\\..\\Windows" }, "INVALID_STATION_WORK_DIR"],
+        ["bad workDir system dir", { name: "x9", host: "h", sshUser: "u", workDir: "C:\\Windows\\system32" }, "INVALID_STATION_WORK_DIR"],
+        ["bad profile", { name: "x10", host: "h", sshUser: "u", profile: "bad profile!" }, "INVALID_STATION_PROFILE"],
+        ["bad nodeExe relative", { name: "x11", host: "h", sshUser: "u", nodeExe: "not\\abs.exe" }, "INVALID_STATION_NODE_EXE"],
+      ];
+      for (const [label, input, code] of invalidCases) {
+        expectErr(engine.createRuntimeNode(input, "owner"), code, `createRuntimeNode rejects ${label}`);
+      }
+      expectErr(engine.createRuntimeNode({ name: "西南驻点", host: "100.64.0.11", sshUser: "owner" }, "owner"), "STATION_NAME_CONFLICT", "duplicate node name");
+      eq(expectOk(engine.listRuntimeNodes(), "list nodes").length, 1, "invalid/conflict creations created no rows");
+      eq(auditCount(dir, "station.create") - auditCreate0, 1, "rejected creations wrote no audit");
+
+      // trailing slash is normalized on workDir; custom fields persist
+      const nodeC = expectOk(engine.createRuntimeNode({
+        name: "驻点C", host: "station-c.local", sshUser: "ops", workDir: "E:\\remote\\sf\\", port: 2222,
+        nodeExe: "D:\\app\\tools\\node.exe", dshEntry: "D:\\app\\deepseek-harness\\apps\\cli\\lib\\bin.js",
+        dshHome: "E:\\remote\\home", profile: "custom-prof",
+      }, "owner"), "create node C custom fields");
+      eq(nodeC.workDir, "E:\\remote\\sf", "workDir trailing slash normalized away");
+      eq(nodeC.port, 2222, "custom port persisted");
+      eq(nodeC.profile, "custom-prof", "custom profile persisted");
+      eq(nodeC.nodeExe, "D:\\app\\tools\\node.exe", "nodeExe persisted");
+
+      const fetched = expectOk(engine.getRuntimeNode(nodeC.nodeId), "getRuntimeNode existing");
+      eq(fetched.nodeId, nodeC.nodeId, "getRuntimeNode returns matching node");
+      eq(fetched.name, "驻点C", "getRuntimeNode returns stored name");
+      expectErr(engine.getRuntimeNode("stn_missing"), "RUNTIME_NODE_NOT_FOUND", "getRuntimeNode missing");
+      expectErr(engine.getRuntimeNode(""), "INVALID_STATION_ID", "getRuntimeNode empty id");
+
+      // update whitelist + duplicate + missing
+      const evtUpdated0 = eventCount(dir, "station.updated");
+      const auditUpdated0 = auditCount(dir, "station.update");
+      expectErr(engine.updateRuntimeNode(nodeC.nodeId, { lastProbeStatus: "ready" }, "owner"), "FIELD_NOT_ALLOWED", "update rejects lastProbeStatus");
+      expectErr(engine.updateRuntimeNode(nodeC.nodeId, { workerState: { x: 1 } }, "owner"), "FIELD_NOT_ALLOWED", "update rejects workerState");
+      expectErr(engine.updateRuntimeNode(nodeC.nodeId, { nodeId: "stn_x" }, "owner"), "FIELD_NOT_ALLOWED", "update rejects nodeId");
+      expectErr(engine.updateRuntimeNode(nodeC.nodeId, { name: "西南驻点" }, "owner"), "STATION_NAME_CONFLICT", "update duplicate name conflict");
+      expectErr(engine.updateRuntimeNode("stn_missing", { name: "x" }, "owner"), "RUNTIME_NODE_NOT_FOUND", "update missing node");
+      ok(Number(engine.getRuntimeNode(nodeC.nodeId).data?.port) === 2222, "rejected updates left node C unchanged");
+      const evDisabled = engine.updateRuntimeNode(nodeC.nodeId, { enabled: false }, "owner");
+      const nodeCDis = expectOk(evDisabled, "disable node C");
+      eq(nodeCDis.enabled, false, "update enabled=false persisted");
+      ok(hasEffect(evDisabled, "stations"), "updateRuntimeNode returns refresh_panel stations");
+      const evRenamed = engine.updateRuntimeNode(nodeC.nodeId, { name: "驻点C改", host: "station-c2.local" }, "owner");
+      const nodeCRen = expectOk(evRenamed, "rename/rehost node C");
+      eq(nodeCRen.name, "驻点C改", "name updated");
+      eq(nodeCRen.host, "station-c2.local", "host updated");
+      eq(auditCount(dir, "station.update") - auditUpdated0, 2, "two real updates wrote two station.update audits");
+      eq(eventCount(dir, "station.updated") - evtUpdated0, 2, "two real updates wrote two station.updated events");
+      eq(String(auditRow(dir, "station.update").target_id), nodeC.nodeId, "station.update audit targets node C");
+      const evNoop = engine.updateRuntimeNode(nodeC.nodeId, { name: "驻点C改" }, "owner");
+      expectOk(evNoop, "no-op update ok");
+      deep(evNoop.effects, [], "no-op update returns no effects");
+      eq(Number(eventCount(dir, "station.updated")) - evtUpdated0, 2, "no-op update wrote no event");
+      eq(expectOk(engine.getRuntimeNode(nodeC.nodeId), "get node C").updatedAt, nodeCRen.updatedAt, "no-op update did not bump updatedAt");
+
+      // probe writer
+      const probeAudit0 = auditCount(dir, "station.probe_recorded");
+      expectErr(engine.recordRuntimeNodeProbe(nodeC.nodeId, { status: "weird", detail: "" }), "INVALID_PROBE_STATUS", "probe rejects unknown status");
+      expectErr(engine.recordRuntimeNodeProbe(nodeC.nodeId, { status: "ready", detail: "ok", nodeExe: "relative\\node.exe" }), "INVALID_STATION_NODE_EXE", "probe rejects relative nodeExe");
+      expectErr(engine.recordRuntimeNodeProbe("stn_missing", { status: "ready", detail: "ok" }), "RUNTIME_NODE_NOT_FOUND", "probe missing node");
+      const probeRes = engine.recordRuntimeNodeProbe(nodeC.nodeId, {
+        status: "needs_init", detail: "x".repeat(700), nodeExe: "D:\\app\\tools\\node-v24\\node.exe",
+        dshEntry: "D:\\app\\dsh\\bin.js", dshHome: "E:\\remote\\home2", workerState: { pid: 4321, state: "idle" },
+        lastInitAt: "2026-12-18T01:02:03.000Z",
+      }, "owner");
+      const probed = expectOk(probeRes, "probe update needs_init");
+      eq(probed.lastProbeStatus, "needs_init", "probe status updated");
+      eq(probed.lastProbeDetail.length, 500, "probe detail truncated to 500 chars");
+      ok(STRICT_ISO_RE.test(String(probed.lastProbeAt)), "lastProbeAt stamped strict ISO");
+      eq(probed.nodeExe, "D:\\app\\tools\\node-v24\\node.exe", "probe filled nodeExe");
+      eq(probed.dshEntry, "D:\\app\\dsh\\bin.js", "probe filled dshEntry");
+      eq(probed.dshHome, "E:\\remote\\home2", "probe filled dshHome");
+      deep(probed.workerState, { pid: 4321, state: "idle" }, "probe persisted workerState object");
+      eq(probed.lastInitAt, "2026-12-18T01:02:03.000Z", "probe set lastInitAt");
+      ok(hasEffect(probeRes, "stations"), "recordRuntimeNodeProbe returns refresh_panel stations");
+      eq(eventCount(dir, "station.probe_recorded") >= 1, true, "station.probe_recorded event written");
+      eq(auditCount(dir, "station.probe_recorded") - probeAudit0, 0, "probe writes no audit rows (no audit spam)");
+      const probedReady = expectOk(engine.recordRuntimeNodeProbe(nodeC.nodeId, { status: "ready", detail: "ok" }, "owner"), "probe ready");
+      eq(probedReady.lastProbeStatus, "ready", "probe status ready");
+      eq(probedReady.nodeExe, "D:\\app\\tools\\node-v24\\node.exe", "probe without nodeExe keeps previous value");
+      eq(probedReady.lastInitAt, "2026-12-18T01:02:03.000Z", "probe without lastInitAt keeps previous value");
+      const nameOnly = expectOk(engine.updateRuntimeNode(nodeC.nodeId, { name: "驻点C二改" }, "owner"), "rename only keeps probe");
+      eq(nameOnly.lastProbeStatus, "ready", "name-only update keeps probe status");
+      eq(nameOnly.lastInitAt, "2026-12-18T01:02:03.000Z", "name-only update keeps lastInitAt");
+      const rehost = expectOk(engine.updateRuntimeNode(nodeC.nodeId, { host: "station-c3.local" }, "owner"), "rehost resets probe");
+      eq(rehost.lastProbeStatus, "unknown", "locating-field change resets probe status to unknown");
+      eq(rehost.lastProbeDetail, "", "locating-field change clears probe detail");
+      eq(rehost.lastProbeAt, null, "locating-field change clears lastProbeAt");
+      eq(rehost.lastInitAt, null, "locating-field change clears stale lastInitAt");
+      eq(rehost.nodeExe, "D:\\app\\tools\\node-v24\\node.exe", "rehost keeps configured nodeExe");
+
+      // delete unreferenced node C
+      const delEvt0 = eventCount(dir, "station.deleted");
+      const delAud0 = auditCount(dir, "station.delete");
+      const del = engine.deleteRuntimeNode(nodeC.nodeId, "owner");
+      deep(expectOk(del, "delete unreferenced node C"), { deleted: true, nodeId: nodeC.nodeId }, "delete returns {deleted:true,nodeId}");
+      ok(hasEffect(del, "stations"), "deleteRuntimeNode returns refresh_panel stations");
+      expectErr(engine.getRuntimeNode(nodeC.nodeId), "RUNTIME_NODE_NOT_FOUND", "deleted node no longer readable");
+      eq(eventCount(dir, "station.deleted") - delEvt0, 1, "station.deleted event +1");
+      eq(auditCount(dir, "station.delete") - delAud0, 1, "station.delete audit +1");
+      expectErr(engine.deleteRuntimeNode(nodeC.nodeId, "owner"), "RUNTIME_NODE_NOT_FOUND", "deleting missing node");
+
+      // BOT-bound node cannot be deleted (Engine friendly code + raw FK RESTRICT)
+      const bot = expectOk(engine.createBot({ name: "T3绑定BOT", scopeKind: "org" }, "owner"), "create bot for binding guard");
+      expectOk(engine.setBotRuntimeNode(bot.botId, nodeA.nodeId, "owner"), "bind bot to node A");
+      expectErr(engine.deleteRuntimeNode(nodeA.nodeId, "owner"), "RUNTIME_NODE_IN_USE", "delete node bound to a BOT refused");
+      expectThrow("raw DELETE of BOT-bound node refused by FK RESTRICT", () => withRawDb(dir, (db) => db.prepare("DELETE FROM sf_runtime_nodes WHERE node_id = ?").run(nodeA.nodeId)));
+      expectOk(engine.getRuntimeNode(nodeA.nodeId), "node A still exists after refused deletes");
+      expectOk(engine.setBotRuntimeNode(bot.botId, null, "owner"), "clear binding");
+      deep(expectOk(engine.deleteRuntimeNode(nodeA.nodeId, "owner"), "delete node A once unbound"), { deleted: true, nodeId: nodeA.nodeId }, "unbound node deletes cleanly");
+    } finally {
+      disposeRuntime(rt);
+    }
+  });
+
+  // ═══════════════════════════════════════════════════════════════════════════════════════════
+  // T4 — setBotRuntimeNode / BotDetail fields / invariants
+  // ═══════════════════════════════════════════════════════════════════════════════════════════
+  await test("T4. setBotRuntimeNode bind/no-op/disabled/missing/null + BotDetail fields + rename/version untouched", async () => {
+    const rt = makeRuntime("t4");
+    try {
+      const { engine, dir } = rt;
+      const base = seedBase(engine, "b");
+      const nodeA = expectOk(engine.createRuntimeNode({ name: "T4驻点A", host: "100.64.1.1", sshUser: "owner" }, "owner"), "create node A");
+      const nodeB = expectOk(engine.createRuntimeNode({ name: "T4驻点B", host: "100.64.1.2", sshUser: "owner" }, "owner"), "create node B");
+
+      const listBefore = expectOk(engine.listBots(), "prime listBots cache");
+      const botBefore = listBefore.find((b) => b.botId === base.botId);
+      ok(Boolean(botBefore), "seeded bot in listBots");
+      eq(botBefore?.runtimeNodeId, null, "new BOT runtimeNodeId null (local default)");
+      eq(botBefore?.runtimeNodeName, null, "new BOT runtimeNodeName null");
+      ok(Object.prototype.hasOwnProperty.call(botBefore ?? {}, "runtimeNodeId"), "listBots BOT own-property runtimeNodeId");
+      const versionRows0 = countRows(dir, "SELECT count(*) AS n FROM sf_bot_versions WHERE bot_id = ?", base.botId);
+      ok(versionRows0 > 0, "seeded bot has version rows");
+      const evtSet0 = eventCount(dir, "bot.runtime_node_changed");
+      const audSet0 = auditCount(dir, "bot.runtime_node_changed");
+
+      const setRes = engine.setBotRuntimeNode(base.botId, nodeA.nodeId, "owner");
+      const set = expectOk(setRes, "bind bot to node A");
+      eq(set.changed, true, "first bind changed=true");
+      eq(set.previousNodeId, null, "previousNodeId null");
+      eq(set.bot.runtimeNodeId, nodeA.nodeId, "bind returns runtimeNodeId");
+      eq(set.bot.runtimeNodeName, "T4驻点A", "bind returns runtimeNodeName");
+      eq(set.bot.name, botBefore.name, "binding never renames BOT");
+      eq(set.bot.roleKey, botBefore.roleKey, "binding never changes roleKey");
+      eq(set.bot.scopeKind, botBefore.scopeKind, "binding never changes scopeKind");
+      eq(set.bot.scopeId, botBefore.scopeId, "binding never changes scopeId");
+      eq(set.bot.activeVersion, botBefore.activeVersion, "binding never bumps activeVersion");
+      eq(set.bot.owner, botBefore.owner, "binding never changes owner");
+
+      // note: nodeA.name is "T4驻点A" — node name does not change BOT name
+      eq(countRows(dir, "SELECT count(*) AS n FROM sf_bot_versions WHERE bot_id = ?", base.botId), versionRows0, "binding never inserts sf_bot_versions");
+      eq(eventCount(dir, "bot.runtime_node_changed") - evtSet0, 1, "bot.runtime_node_changed event +1");
+      eq(auditCount(dir, "bot.runtime_node_changed") - audSet0, 1, "bot.runtime_node_changed audit +1");
+      ok(hasEffect(setRes, "bots") && hasEffect(setRes, "projects"), "setBotRuntimeNode effects bots + projects");
+      const setAudit = auditRow(dir, "bot.runtime_node_changed");
+      eq(String(setAudit.actor_kind), "human", "audit actorKind human");
+      eq(String(setAudit.actor_id), "owner", "audit actorId owner");
+      eq(String(setAudit.on_behalf_of), "human:owner", "audit onBehalfOf human:owner");
+      eq(String(setAudit.recorded_by), "panel:bots", "audit recordedBy panel:bots");
+      eq(String(setAudit.decision), "allow", "audit decision allow");
+      ok(Boolean(setAudit.event_id), "audit linked to event");
+      const setEvt = eventRow(dir, "bot.runtime_node_changed");
+      deep(JSON.parse(String(setEvt.actor)), { kind: "human", id: "owner" }, "event actor human owner");
+      ok(String(setEvt.payload).includes(nodeA.nodeId), "event payload records bound node id");
+
+      eq(engine.getBotRuntimeNode(base.botId), nodeA.nodeId, "engine.getBotRuntimeNode returns node A");
+      const afterBind = expectOk(engine.listBots(), "listBots after bind (cache invalidated)");
+      eq(afterBind.find((b) => b.botId === base.botId)?.runtimeNodeId, nodeA.nodeId, "listBots reflects new binding (control cache invalidated)");
+      eq(afterBind.find((b) => b.botId === base.botId)?.runtimeNodeName, "T4驻点A", "listBots reflects runtimeNodeName");
+      const detail = expectOk(engine.getBotDetail(base.botId), "getBotDetail after bind");
+      eq(detail.runtimeNodeId, nodeA.nodeId, "getBotDetail runtimeNodeId");
+      eq(detail.runtimeNodeName, "T4驻点A", "getBotDetail runtimeNodeName");
+
+      const evtBeforeNoop = eventCount(dir, "bot.runtime_node_changed");
+      const noopRes = engine.setBotRuntimeNode(base.botId, nodeA.nodeId, "owner");
+      const noop = expectOk(noopRes, "same-value bind is no-op");
+      eq(noop.changed, false, "same-value bind changed=false");
+      eq(noop.previousNodeId, nodeA.nodeId, "same-value bind previousNodeId nodeA");
+      deep(noopRes.effects, [], "same-value bind returns no effects");
+      eq(eventCount(dir, "bot.runtime_node_changed"), evtBeforeNoop, "same-value bind writes no event");
+
+      expectErr(engine.setBotRuntimeNode(base.botId, "stn_missing", "owner"), "RUNTIME_NODE_NOT_FOUND", "bind missing node");
+      expectThrow("raw UPDATE sf_bots to missing node rejected by FK", () => withRawDb(dir, (db) => db.prepare("UPDATE sf_bots SET runtime_node_id = 'stn_missing' WHERE bot_id = ?").run(base.botId)));
+      expectOk(engine.updateRuntimeNode(nodeB.nodeId, { enabled: false }, "owner"), "disable node B");
+      expectErr(engine.setBotRuntimeNode(base.botId, nodeB.nodeId, "owner"), "RUNTIME_NODE_DISABLED", "bind disabled node refused");
+      eq(engine.getBotRuntimeNode(base.botId), nodeA.nodeId, "binding unchanged after refused attempts");
+      expectErr(engine.setBotRuntimeNode(base.botId, "", "owner"), "INVALID_RUNTIME_NODE_ID", "empty string node id rejected (null means local)");
+      expectErr(engine.setBotRuntimeNode(base.botId, undefined, "owner"), "INVALID_RUNTIME_NODE_ID", "undefined node id rejected");
+      expectErr(engine.setBotRuntimeNode("bot_missing", nodeA.nodeId, "owner"), "BOT_NOT_FOUND", "bind missing BOT");
+      expectThrow("raw DELETE of binding node refused by FK RESTRICT", () => withRawDb(dir, (db) => db.prepare("DELETE FROM sf_runtime_nodes WHERE node_id = ?").run(nodeA.nodeId)));
+      expectErr(engine.deleteRuntimeNode(nodeA.nodeId, "owner"), "RUNTIME_NODE_IN_USE", "delete node A while bound refused");
+
+      // renameBot / updateBotVersion preserve the runtime binding & do not touch it
+      const renamed = expectOk(engine.renameBot(base.botId, "T4改名后的BOT", "owner"), "renameBot with remote binding");
+      eq(renamed.bot.name, "T4改名后的BOT", "renameBot changed name");
+      eq(renamed.bot.runtimeNodeId, nodeA.nodeId, "renameBot preserves runtimeNodeId");
+      eq(renamed.bot.runtimeNodeName, "T4驻点A", "renameBot preserves runtimeNodeName");
+      eq(renamed.bot.activeVersion, botBefore.activeVersion, "renameBot still does not bump version");
+      const versioned = expectOk(engine.updateBotVersion(base.botId, { whenText: "远端新版本条件" }, "owner"), "updateBotVersion with remote binding");
+      eq(versioned.activeVersion, botBefore.activeVersion + 1, "updateBotVersion bumps activeVersion by 1");
+      eq(versioned.name, "T4改名后的BOT", "updateBotVersion keeps renamed name");
+      eq(versioned.runtimeNodeId, nodeA.nodeId, "updateBotVersion preserves runtimeNodeId");
+      eq(versioned.runtimeNodeName, "T4驻点A", "updateBotVersion preserves runtimeNodeName");
+
+      // reset to local (null) — clears binding, never local-silently
+      const evtReset0 = eventCount(dir, "bot.runtime_node_changed");
+      const resetRes = engine.setBotRuntimeNode(base.botId, null, "owner");
+      const reset = expectOk(resetRes, "reset BOT runtime to local (null)");
+      eq(reset.changed, true, "reset changed=true");
+      eq(reset.previousNodeId, nodeA.nodeId, "reset previousNodeId nodeA");
+      eq(reset.bot.runtimeNodeId, null, "reset runtimeNodeId null");
+      eq(reset.bot.runtimeNodeName, null, "reset runtimeNodeName null");
+      eq(engine.getBotRuntimeNode(base.botId), null, "engine.getBotRuntimeNode null after reset");
+      eq(eventCount(dir, "bot.runtime_node_changed") - evtReset0, 1, "reset wrote one bot.runtime_node_changed event");
+      eq(expectOk(engine.listBots(), "listBots after reset").find((b) => b.botId === base.botId)?.runtimeNodeId, null, "listBots shows null after reset");
+      eq(engine.getBotRuntimeNode("bot_missing"), null, "getBotRuntimeNode unknown bot returns null");
+      eq(engine.getBotRuntimeNode(""), null, "getBotRuntimeNode empty id returns null");
+      // after reset the node is no longer in use
+      deep(expectOk(engine.deleteRuntimeNode(nodeA.nodeId, "owner"), "delete node A after BOT reset"), { deleted: true, nodeId: nodeA.nodeId }, "unbound node A deletable");
+    } finally {
+      disposeRuntime(rt);
+    }
+  });
+
+  // ═══════════════════════════════════════════════════════════════════════════════════════════
+  // T5 — createStationTaskIfAbsent idempotency + state machine
+  // ═══════════════════════════════════════════════════════════════════════════════════════════
+  await test("T5. station task get-or-create idempotency + create-if-absent row identity + legal/illegal transitions", async () => {
+    const rt = makeRuntime("t5");
+    try {
+      const { engine, dir } = rt;
+      const base = seedBase(engine, "c");
+      const node = expectOk(engine.createRuntimeNode({ name: "T5驻点", host: "100.64.2.1", sshUser: "owner" }, "owner"), "create node T5");
+      const msg1 = postSourceMessage(engine, base.roomId, "T5 原始任务消息 1");
+      const msgBad = postSourceMessage(engine, base.roomId, "T5 用于坏输入验证的消息");
+      eq(Number(engine.listStationTasks().data?.length ?? 0), 0, "fresh DB has zero station tasks");
+
+      // invalid inputs (no task created)
+      expectErr(engine.createStationTaskIfAbsent(taskInput(base, "stn_missing", msgBad), "owner"), "RUNTIME_NODE_NOT_FOUND", "create task missing node");
+      expectErr(engine.createStationTaskIfAbsent({ ...taskInput(base, node.nodeId, msgBad), botId: "bot_missing" }, "owner"), "BOT_NOT_FOUND", "create task missing bot");
+      expectErr(engine.createStationTaskIfAbsent({ ...taskInput(base, node.nodeId, msgBad), roomMessageId: "msg_missing" }, "owner"), "STATION_ROOM_MESSAGE_NOT_FOUND", "create task missing source message");
+      expectErr(engine.createStationTaskIfAbsent({ ...taskInput(base, node.nodeId, msgBad), roomId: "rm_other" }, "owner"), "STATION_ROOM_MESSAGE_MISMATCH", "create task wrong room for source message");
+      expectErr(engine.createStationTaskIfAbsent({ ...taskInput(base, node.nodeId, msgBad), hopCount: 17 }, "owner"), "INVALID_STATION_TASK_HOP", "create task hop out of range");
+      expectErr(engine.createStationTaskIfAbsent({ ...taskInput(base, node.nodeId, msgBad), threadId: "" }, "owner"), "INVALID_STATION_TASK_INPUT", "create task empty threadId");
+      expectErr(engine.createStationTaskIfAbsent({ ...taskInput(base, node.nodeId, msgBad), promptText: 42 }, "owner"), "INVALID_STATION_TASK_INPUT", "create task non-string promptText");
+      expectErr(engine.createStationTaskIfAbsent({ ...taskInput(base, node.nodeId, msgBad), payload: [] }, "owner"), "INVALID_STATION_TASK_PAYLOAD", "create task non-object payload");
+      eq(Number(engine.listStationTasks().data?.length ?? 0), 0, "rejected task inputs created no rows");
+
+      const evtEnq0 = eventCount(dir, "station.task.enqueued");
+      const audEnq0 = auditCount(dir, "station.task.enqueued");
+      const createRes = engine.createStationTaskIfAbsent(taskInput(base, node.nodeId, msg1), "owner");
+      const created = expectOk(createRes, "create station task");
+      ok(created.created === true, "first create created=true");
+      const task = created.task;
+      ok(task.taskId.startsWith("stask_"), "task id has stask_ prefix");
+      eq(task.nodeId, node.nodeId, "task nodeId");
+      eq(task.nodeNameSnapshot, "T5驻点", "task nodeNameSnapshot");
+      eq(task.nodeName, "T5驻点", "task nodeName resolved");
+      eq(task.botId, base.botId, "task botId");
+      eq(task.botNameSnapshot, base.botName, "task botNameSnapshot");
+      eq(task.projectId, base.projectId, "task projectId");
+      eq(task.roomId, base.roomId, "task roomId");
+      eq(task.roomMessageId, msg1.messageId, "task roomMessageId");
+      eq(task.membershipId, null, "task membershipId null");
+      eq(task.threadId, effectiveThreadId(msg1), "task threadId = effectiveThreadId (messageId fallback, never NULL)");
+      eq(task.hopCount, 2, "task hopCount");
+      eq(task.promptText, taskInput(base, node.nodeId, msg1).promptText, "task promptText snapshot");
+      deep(task.payload, { test: true, nested: { a: 1 } }, "task payload snapshot");
+      eq(task.status, "queued", "new task queued");
+      eq(task.attempts, 0, "new task attempts 0");
+      eq(task.errorCode, "", "new task errorCode empty");
+      eq(task.errorDetail, "", "new task errorDetail empty");
+      eq(task.lastError, "", "new task lastError empty");
+      eq(task.resultText, "", "new task resultText empty");
+      deep(task.resultJson, {}, "new task resultJson {}");
+      deep(task.artifacts, [], "new task artifacts []");
+      eq(task.sessionId, "", "new task sessionId empty");
+      eq(task.replyMessageId, null, "new task replyMessageId null");
+      ok(STRICT_ISO_RE.test(task.createdAt) && STRICT_ISO_RE.test(task.updatedAt), "task createdAt/updatedAt strict ISO");
+      for (const k of ["submittedAt", "acceptedAt", "startedAt", "completedAt", "repliedAt", "ackedAt", "nextRetryAt"]) {
+        eq(task[k], null, `new task ${k} null`);
+      }
+      ok(hasEffect(createRes, "projects") && hasEffect(createRes, "stations"), "createStationTaskIfAbsent returns projects+stations effects");
+      eq(eventCount(dir, "station.task.enqueued") - evtEnq0, 1, "station.task.enqueued event +1");
+      eq(auditCount(dir, "station.task.enqueued") - audEnq0, 1, "station.task.enqueued audit +1");
+      eq(String(auditRow(dir, "station.task.enqueued").target_id), task.taskId, "enqueue audit targets task");
+      const enqEvt = eventRow(dir, "station.task.enqueued");
+      ok(!String(enqEvt.payload).includes("请远端在 workspace") && !String(enqEvt.payload).includes("nested"), "enqueued event payload omits prompt text / payload body");
+
+      // replay: same row, created=false, no new events, no reset
+      const replayRes = engine.createStationTaskIfAbsent(taskInput(base, node.nodeId, msg1, { promptText: "不同的重放 prompt 不应覆盖" }), "owner");
+      const replay = expectOk(replayRes, "replayed createStationTaskIfAbsent");
+      eq(replay.created, false, "replay created=false");
+      eq(replay.task.taskId, task.taskId, "replay returns same taskId");
+      deep(replay.task, task, "replay returns identical task snapshot (no reset)");
+      deep(replayRes.effects, [], "replay returns no effects");
+      eq(eventCount(dir, "station.task.enqueued") - evtEnq0, 1, "replay wrote no extra enqueue event");
+      eq(auditCount(dir, "station.task.enqueued") - audEnq0, 1, "replay wrote no extra enqueue audit");
+
+      // raw duplicate (room_message_id, bot_id) rejected by UNIQUE
+      const now = nowIso();
+      expectThrow("raw duplicate (room_message_id, bot_id) rejected by UNIQUE", () =>
+        withRawDb(dir, (db) => db.prepare(
+          "INSERT INTO sf_station_tasks (task_id,node_id,bot_id,room_id,room_message_id,thread_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
+        ).run("stask_dup_t5", node.nodeId, base.botId, base.roomId, msg1.messageId, msg1.messageId, now, now)));
+
+      // ── state machine on task 1 (queued → submitted → running → completed) ──
+      expectErr(engine.updateStationTaskState(task.taskId, { status: "replied" }, "relay"), "STATION_TASK_STATE_CONFLICT", "queued→replied rejected (must finalize via atomic reply)");
+      expectErr(engine.updateStationTaskState(task.taskId, { status: "bogus" }, "relay"), "INVALID_STATION_TASK_STATUS", "unknown status rejected");
+      expectErr(engine.updateStationTaskState(task.taskId, { status: "submitted", attempts: -1 }, "relay"), "INVALID_STATION_TASK_ATTEMPTS", "negative attempts rejected");
+      expectErr(engine.updateStationTaskState(task.taskId, { status: "submitted", resultJson: [] }, "relay"), "INVALID_STATION_TASK_RESULT_JSON", "non-object resultJson rejected");
+      expectErr(engine.updateStationTaskState("stask_missing", { status: "submitted" }, "relay"), "STATION_TASK_NOT_FOUND", "update missing task");
+
+      const evtState0 = eventCount(dir, "station.task.state_changed");
+      const sub1 = expectOk(engine.updateStationTaskState(task.taskId, { status: "submitted" }, "relay"), "queued→submitted");
+      eq(sub1.status, "submitted", "submitted status set");
+      eq(sub1.attempts, 1, "submitted auto-increments attempts 0→1 when omitted");
+      ok(STRICT_ISO_RE.test(String(sub1.submittedAt)), "submittedAt auto-stamped strict ISO");
+      eq(sub1.startedAt, null, "no fabricated startedAt on submitted");
+      eq(sub1.completedAt, null, "no fabricated completedAt on submitted");
+      eq(eventCount(dir, "station.task.state_changed") - evtState0, 1, "state change event +1");
+      const subAudit = auditRow(dir, "station.task.state_changed");
+      eq(String(subAudit.target_id), task.taskId, "state audit targets task");
+      eq(String(subAudit.actor_id), "relay", "state audit actor relay");
+      eq(String(subAudit.reason), "station_task_queued_to_submitted", "state audit reason is concise status transition");
+      eq(Number(eventCount(dir, "station.task.state_changed")), 1, "exactly one state_changed event so far");
+
+      // replay of status update same status, no change: no new event, attempts unchanged
+      const subNoopRes = engine.updateStationTaskState(task.taskId, { status: "submitted" }, "relay");
+      expectOk(subNoopRes, "submitted again is no-op");
+      deep(subNoopRes.effects, [], "no-op status update returns no effects");
+      eq(eventCount(dir, "station.task.state_changed"), 1, "no-op submitted wrote no event");
+      expectOk(engine.getStationTask(task.taskId), "get task after noop");
+      eq(expectOk(engine.getStationTask(task.taskId), "read task").attempts, 1, "no-op submitted did not re-increment attempts");
+
+      // after state advanced, get-or-create still returns existing row (even with different nodeId/payload) without reset
+      const replayAfterSubmit = expectOk(engine.createStationTaskIfAbsent(taskInput(base, node.nodeId, msg1, { payload: { changed: true } }), "owner"), "replay after state advanced");
+      eq(replayAfterSubmit.created, false, "replay after state advanced created=false");
+      eq(replayAfterSubmit.task.taskId, task.taskId, "replay after state advanced same taskId");
+      eq(replayAfterSubmit.task.status, "submitted", "replay after state advanced preserves status");
+      eq(replayAfterSubmit.task.attempts, 1, "replay after state advanced preserves attempts");
+      eq(eventCount(dir, "station.task.enqueued") - evtEnq0, 1, "post-advance replay wrote no enqueue event");
+
+      // skip-merge: submitted → running directly; backward accepted rejected
+      const run = expectOk(engine.updateStationTaskState(task.taskId, { status: "running" }, "relay"), "submitted→running (skip merge)");
+      eq(run.status, "running", "status running");
+      ok(STRICT_ISO_RE.test(String(run.startedAt)), "running auto-stamped startedAt");
+      eq(run.acceptedAt, null, "skipped accepted not fabricated");
+      expectErr(engine.updateStationTaskState(task.taskId, { status: "accepted" }, "relay"), "STATION_TASK_STATE_CONFLICT", "running→accepted backward rejected");
+      eq(expectOk(engine.getStationTask(task.taskId), "read task").status, "running", "backward rejected leaves status running");
+      // completed requires result honesty
+      expectErr(engine.updateStationTaskState(task.taskId, { status: "completed" }, "relay"), "STATION_TASK_RESULT_EMPTY", "completed without result rejected");
+      expectErr(engine.updateStationTaskState(task.taskId, { status: "completed", resultText: "   ", artifacts: [] }, "relay"), "STATION_TASK_RESULT_EMPTY", "completed with whitespace-only result rejected");
+      eq(expectOk(engine.getStationTask(task.taskId), "read task").status, "running", "result-empty rejection leaves status running");
+      const completed = expectOk(engine.updateStationTaskState(task.taskId, { status: "completed", resultText: "远端结果 v1", resultJson: { ok: true } }, "relay"), "running→completed with result");
+      eq(completed.status, "completed", "status completed");
+      ok(STRICT_ISO_RE.test(String(completed.completedAt)), "completed auto-stamped completedAt");
+      eq(completed.replyMessageId, null, "completed does not fabricate reply");
+      eq(completed.repliedAt, null, "completed does not fabricate repliedAt");
+      eq(completed.resultText, "远端结果 v1", "resultText stored");
+      deep(completed.resultJson, { ok: true }, "resultJson stored");
+
+      // replied via direct state update needs a real same-room same-BOT reply message & timestamps
+      expectErr(engine.updateStationTaskState(task.taskId, { status: "replied", replyMessageId: null }, "relay"), "STATION_TASK_REPLY_REQUIRED", "replied without replyMessageId rejected");
+      expectErr(engine.updateStationTaskState(task.taskId, { status: "replied", replyMessageId: msg1.messageId, repliedAt: now }, "relay"), "STATION_TASK_REPLY_MISMATCH", "replied pointing at unowned/non-BOT message rejected");
+      expectErr(engine.updateStationTaskState(task.taskId, { status: "replied", replyMessageId: "msg_missing", repliedAt: now }, "relay"), "STATION_TASK_REPLY_NOT_FOUND", "replied pointing at missing message rejected");
+      eq(expectOk(engine.getStationTask(task.taskId), "read task").status, "completed", "rejected replied transitions leave status completed");
+      // backward from completed rejected
+      expectErr(engine.updateStationTaskState(task.taskId, { status: "running" }, "relay"), "STATION_TASK_STATE_CONFLICT", "completed→running backward rejected");
+      eq(expectOk(engine.getStationTask(task.taskId), "read task").status, "completed", "backward rejected leaves status completed");
+
+      // ── second task: queued → failed rules; terminal immutability; active list; filters ──
+      const msg2 = postSourceMessage(engine, base.roomId, "T5 原始任务消息 2");
+      const task2 = expectOk(engine.createStationTaskIfAbsent(taskInput(base, node.nodeId, msg2), "owner"), "create task 2").task;
+      eq(task2.status, "queued", "task 2 queued");
+      expectErr(engine.updateStationTaskState(task2.taskId, { status: "failed" }, "relay"), "STATION_TASK_ERROR_CODE_REQUIRED", "failed without errorCode rejected");
+      expectErr(engine.updateStationTaskState(task2.taskId, { status: "failed", errorCode: "  " }, "relay"), "STATION_TASK_ERROR_CODE_REQUIRED", "failed with blank errorCode rejected");
+      const failed = expectOk(engine.updateStationTaskState(task2.taskId, { status: "failed", errorCode: "WORKER_TIMEOUT", errorDetail: "exceeded wall clock" }, "relay"), "queued→failed with errorCode");
+      eq(failed.status, "failed", "task 2 failed");
+      eq(failed.errorCode, "WORKER_TIMEOUT", "errorCode stored");
+      eq(failed.errorDetail, "exceeded wall clock", "errorDetail stored");
+      eq(failed.lastError, "exceeded wall clock", "lastError auto-filled from detail");
+      ok(STRICT_ISO_RE.test(String(failed.completedAt)), "failed auto-stamped completedAt");
+      eq(failed.resultText, "", "failed does not fake result");
+      eq(failed.replyMessageId, null, "failed does not fake reply");
+      expectErr(engine.updateStationTaskState(task2.taskId, { status: "running" }, "relay"), "STATION_TASK_STATE_CONFLICT", "failed→running terminal regression rejected");
+      expectErr(engine.updateStationTaskState(task2.taskId, { status: "queued" }, "relay"), "STATION_TASK_STATE_CONFLICT", "failed→queued terminal regression rejected");
+      expectErr(engine.updateStationTaskState(task2.taskId, { errorCode: "LATE_OVERRIDE" }, "relay"), "STATION_TASK_STATE_CONFLICT", "failed terminal fields immutable (errorCode override rejected)");
+      expectErr(engine.updateStationTaskState(task2.taskId, { resultText: "伪造成功" }, "relay"), "STATION_TASK_STATE_CONFLICT", "failed terminal result immutable");
+      const ackedFailed = expectOk(engine.updateStationTaskState(task2.taskId, { ackedAt: nowIso() }, "relay"), "ack terminal failed task allowed");
+      eq(ackedFailed.status, "failed", "acking failed task keeps status");
+      ok(STRICT_ISO_RE.test(String(ackedFailed.ackedAt)), "ackedAt stored on failed task");
+      eq(ackedFailed.errorCode, "WORKER_TIMEOUT", "acking failed task keeps errorCode");
+
+      // list filters & ordering: task2 newer than task1; task1 completed (active), task2 failed (inactive)
+      const listed = expectOk(engine.listStationTasks({ nodeId: node.nodeId }), "listStationTasks by node");
+      eq(listed.length, 2, "two tasks for node");
+      eq(listed[0].taskId, task2.taskId, "listStationTasks ordered created_at DESC (newest first)");
+      eq(listed[1].taskId, task.taskId, "oldest task last");
+      const limited = expectOk(engine.listStationTasks({ nodeId: node.nodeId, limit: 1 }), "listStationTasks limit 1");
+      eq(limited.length, 1, "limit respected");
+      eq(limited[0].taskId, task2.taskId, "limit returns newest");
+      eq(expectOk(engine.listStationTasks({ nodeId: node.nodeId, limit: 0 }), "listStationTasks limit 0 clamped").length, 1, "limit 0 clamped to 1");
+      eq(expectOk(engine.listStationTasks({ nodeId: node.nodeId, limit: 9999 }), "listStationTasks huge limit clamped").length, 2, "huge limit clamped (still 2 rows)");
+      eq(expectOk(engine.listStationTasks({ nodeId: "stn_other" }), "listStationTasks other node").length, 0, "node filter excludes others");
+      const activeListed = expectOk(engine.listStationTasks({ nodeId: node.nodeId, activeOnly: true }), "listStationTasks activeOnly");
+      eq(activeListed.length, 1, "activeOnly excludes failed terminal");
+      eq(activeListed[0].taskId, task.taskId, "activeOnly keeps non-terminal completed");
+      const activeAll = expectOk(engine.listActiveStationTasks(), "listActiveStationTasks");
+      eq(activeAll.length, 1, "listActiveStationTasks excludes failed terminal");
+      eq(activeAll[0].taskId, task.taskId, "listActiveStationTasks includes completed (unreplied)");
+      expectErr(engine.getStationTask("stask_missing"), "STATION_TASK_NOT_FOUND", "getStationTask missing");
+
+      // further legal jumps: task3 queued → running directly then → completed; task4 submitted then failed
+      const msg3 = postSourceMessage(engine, base.roomId, "T5 原始任务消息 3");
+      const task3 = expectOk(engine.createStationTaskIfAbsent(taskInput(base, node.nodeId, msg3), "owner"), "create task 3").task;
+      const skipRun = expectOk(engine.updateStationTaskState(task3.taskId, { status: "running" }, "relay"), "queued→running skip jump allowed");
+      eq(skipRun.status, "running", "task3 running via forward skip");
+      eq(skipRun.attempts, 0, "skip jump did not fabricate submit attempts");
+      eq(skipRun.submittedAt, null, "skip jump did not fabricate submittedAt");
+      const skipDone = expectOk(engine.updateStationTaskState(task3.taskId, { status: "completed", resultText: "", artifacts: [{ relPath: "a.txt", sizeBytes: 1, sha256: "b".repeat(64), transferable: true }] }, "relay"), "completed via artifact-only allowed");
+      eq(skipDone.status, "completed", "artifact-only completed accepted");
+      eq(skipDone.resultText, "", "artifact-only completed keeps empty resultText");
+      eq(skipDone.artifacts.length, 1, "artifact recorded");
+      const msg4 = postSourceMessage(engine, base.roomId, "T5 原始任务消息 4");
+      const task4 = expectOk(engine.createStationTaskIfAbsent(taskInput(base, node.nodeId, msg4), "owner"), "create task 4").task;
+      const sub4 = expectOk(engine.updateStationTaskState(task4.taskId, { status: "submitted" }, "relay"), "task4 submitted");
+      eq(sub4.attempts, 1, "task4 attempts 1");
+      const failed4 = expectOk(engine.updateStationTaskState(task4.taskId, { status: "failed", errorCode: "SUBMIT_FAILED" }, "relay"), "submitted→failed allowed");
+      eq(failed4.status, "failed", "task4 failed from submitted");
+      eq(failed4.errorCode, "SUBMIT_FAILED", "task4 errorCode");
+      eq(failed4.attempts, 1, "task4 attempts preserved on failure");
+
+      // updateStationTaskState effects include projects+stations for real changes
+      const changeRes = engine.updateStationTaskState(task3.taskId, { sessionId: "remote-sess-1" }, "relay");
+      expectOk(changeRes, "metadata-only update on nonterminal task");
+      ok(hasEffect(changeRes, "projects") && hasEffect(changeRes, "stations"), "state update effects projects+stations");
+      eq(expectOk(engine.getStationTask(task3.taskId), "read task3").sessionId, "remote-sess-1", "sessionId metadata update stored");
+
+      // tasks are isolated across bots / messages: create second bot and task for msg1 with bot2 → new task allowed
+      const bot2 = expectOk(engine.createBot({ name: "任务BOT二", scopeKind: "org" }, "owner"), "create second bot");
+      const other = expectOk(engine.createStationTaskIfAbsent({ ...taskInput(base, node.nodeId, msg1), botId: bot2.botId }, "owner"), "create task for other bot same message");
+      eq(other.created, true, "same message for a different BOT creates a distinct task");
+      ok(other.task.taskId !== task.taskId, "distinct task id per bot");
+      eq(other.task.botId, bot2.botId, "distinct task botId");
+    } finally {
+      disposeRuntime(rt);
+    }
+  });
+
+  // ═══════════════════════════════════════════════════════════════════════════════════════════
+  // T6 — completeStationTaskWithReply atomicity / exactly-once reply / recovery
+  // ═══════════════════════════════════════════════════════════════════════════════════════════
+  await test("T6. atomic completeStationTaskWithReply: one BOT reply, replay createdReply=false, rollback leaves no orphan, recovery, node history", async () => {
+    const rt = makeRuntime("t6");
+    try {
+      const { engine, dir } = rt;
+      const base = seedBase(engine, "d");
+      const node = expectOk(engine.createRuntimeNode({ name: "T6驻点", host: "100.64.3.1", sshUser: "owner" }, "owner"), "create node T6");
+      const msg1 = postSourceMessage(engine, base.roomId, "T6 原始任务消息 1");
+      const task = expectOk(engine.createStationTaskIfAbsent(taskInput(base, node.nodeId, msg1), "owner"), "create task for reply").task;
+
+      // active task blocks node deletion (engine friendly guard)
+      expectErr(engine.deleteRuntimeNode(node.nodeId, "owner"), "STATION_HAS_ACTIVE_TASKS", "delete node with active queued task refused");
+      eq(Number(messageCount(dir)), 1, "only the source message exists before reply");
+      eq(Number(eventCount(dir, "station.task.replied")), 0, "no replied event before reply");
+
+      const before = messageCount(dir);
+      const replyBody = "  已完成：workspace 新增 out.txt。  ";
+      const resultMeta = {
+        resultText: "已完成：workspace 新增 out.txt。",
+        resultJson: { ok: true, lines: 1 },
+        artifacts: [{ relPath: "out.txt", sizeBytes: 5, sha256: "a".repeat(64), transferable: true }],
+        sessionId: "remote-session-1",
+      };
+      const completeRes = engine.completeStationTaskWithReply(
+        task.taskId,
+        { body: replyBody, actor: "伪造的human请求者", refs: ["rel-1"] },
+        resultMeta,
+      );
+      const done = expectOk(completeRes, "completeStationTaskWithReply main path");
+      const repliedTask = done.task;
+      const reply = done.reply;
+      eq(done.createdReply, true, "first completion createdReply=true");
+      eq(repliedTask.taskId, task.taskId, "task returned");
+      eq(repliedTask.status, "replied", "task status replied");
+      ok(repliedTask.replyMessageId === reply.messageId, "task replyMessageId equals inserted reply id");
+      ok(STRICT_ISO_RE.test(String(repliedTask.repliedAt)), "task repliedAt strict ISO");
+      eq(repliedTask.completedAt, repliedTask.repliedAt, "task completedAt filled for completed→replied");
+      eq(repliedTask.resultText, resultMeta.resultText, "resultText stored");
+      deep(repliedTask.resultJson, { ok: true, lines: 1 }, "resultJson stored");
+      deep(repliedTask.artifacts, resultMeta.artifacts, "artifacts stored");
+      eq(repliedTask.sessionId, "remote-session-1", "sessionId stored");
+      eq(repliedTask.attempts, 0, "attempts untouched by direct completion");
+      ok(hasEffect(completeRes, "projects"), "completeStationTaskWithReply returns refresh_panel projects");
+      eq(completeRes.effects.length, 1, "exactly one refresh effect (projects) returned");
+
+      eq(reply.roomId, task.roomId, "reply roomId = task.room_id");
+      eq(reply.botId, task.botId, "reply botId = task.bot_id");
+      eq(reply.sessionUid, null, "reply sessionUid null (no local session)");
+      eq(reply.actor, base.botName, "reply actor = current bot.name (caller actor ignored)");
+      ok(reply.actor !== "伪造的human请求者", "reply actor is not the spoofed caller string");
+      eq(reply.kind, "status", "reply kind status");
+      eq(reply.body, replyBody.trim(), "reply body trimmed/stored verbatim");
+      eq(reply.threadId, task.threadId, "reply threadId = task.thread_id (original effective thread)");
+      eq(reply.hopCount, task.hopCount, "reply hopCount = task.hop_count");
+      deep(reply.mentions, [], "reply mentions [] (no re-dispatch mentions)");
+      eq(reply.deliveryStatus, "recorded", "reply deliveryStatus recorded");
+      deep(reply.deliveryDetail, { senderOrigin: "bot", stationTaskId: task.taskId, stationNodeId: node.nodeId, remoteReply: true }, "reply deliveryDetail senderOrigin bot + stationTaskId/nodeId + remoteReply");
+      deep(reply.refs, ["rel-1"], "reply refs stored");
+      deep(reply.attachments, [], "reply has no attachments");
+      eq(reply.botName, base.botName, "reply botName resolves to bot.name");
+
+      // raw DB evidence
+      const replyRow = withRawDb(dir, (db) => db.prepare("SELECT * FROM sf_room_messages WHERE message_id = ?").get(reply.messageId));
+      eq(String(replyRow.session_uid ?? "NULL"), "NULL", "DB reply session_uid NULL");
+      eq(String(replyRow.bot_id), task.botId, "DB reply bot_id");
+      eq(String(replyRow.actor), base.botName, "DB reply actor bot.name");
+      eq(String(replyRow.kind), "status", "DB reply kind status");
+      eq(String(replyRow.body), replyBody.trim(), "DB reply body");
+      eq(String(replyRow.thread_id), task.threadId, "DB reply thread_id");
+      eq(Number(replyRow.hop_count), 2, "DB reply hop_count");
+      eq(String(replyRow.mentions_json), "[]", "DB reply mentions_json []");
+      eq(String(replyRow.delivery_status), "recorded", "DB reply delivery_status recorded");
+      deep(JSON.parse(String(replyRow.delivery_detail_json)), { senderOrigin: "bot", stationTaskId: task.taskId, stationNodeId: node.nodeId, remoteReply: true }, "DB reply delivery_detail_json");
+      deep(JSON.parse(String(replyRow.refs_json)), ["rel-1"], "DB reply refs_json");
+      const taskRow = withRawDb(dir, (db) => db.prepare("SELECT status, reply_message_id, replied_at, completed_at, result_text, result_json, artifacts_json, session_id FROM sf_station_tasks WHERE task_id = ?").get(task.taskId));
+      eq(String(taskRow.status), "replied", "DB task status replied");
+      eq(String(taskRow.reply_message_id), reply.messageId, "DB task reply_message_id");
+      eq(String(taskRow.replied_at), repliedTask.repliedAt, "DB task replied_at");
+      eq(String(taskRow.result_text), resultMeta.resultText, "DB task result_text");
+      eq(String(taskRow.session_id), "remote-session-1", "DB task session_id");
+      deep(JSON.parse(String(taskRow.artifacts_json)), resultMeta.artifacts, "DB task artifacts_json");
+
+      eq(Number(messageCount(dir)), before + 1, "exactly one new room message inserted");
+      eq(Number(countRows(dir, "SELECT count(*) AS n FROM sf_room_messages WHERE body = ?", replyBody.trim())), 1, "reply body exists exactly once");
+      eq(Number(countRows(dir, "SELECT count(*) AS n FROM sf_room_messages WHERE bot_id = ? AND thread_id = ?", task.botId, task.threadId)), 1, "exactly one BOT reply in the original thread");
+      eq(Number(eventCount(dir, "station.task.replied")), 1, "one station.task.replied event");
+      eq(Number(auditCount(dir, "station.task.replied")), 1, "one station.task.replied audit");
+      const repEvt = eventRow(dir, "station.task.replied");
+      deep(JSON.parse(String(repEvt.actor)), { kind: "bot", id: task.botId }, "replied event actor is the bot (never a human)");
+      ok(!String(repEvt.payload).includes("已完成") && !String(repEvt.payload).includes("out.txt"), "replied event payload omits reply/result text");
+      ok(String(repEvt.payload).includes(reply.messageId), "replied event payload records replyMessageId");
+      const repAudit = auditRow(dir, "station.task.replied");
+      eq(String(repAudit.actor_kind), "bot", "replied audit actor_kind bot");
+      eq(String(repAudit.actor_id), task.botId, "replied audit actor_id = task bot");
+      eq(repAudit.on_behalf_of ?? null, null, "replied audit on_behalf_of null (not a human signature)");
+      eq(String(repAudit.recorded_by), "domain:station_task_reply", "replied audit recorded_by");
+      eq(String(repAudit.decision), "allow", "replied audit decision allow");
+      eq(String(repAudit.reason), "remote_station_reply_recorded", "replied audit reason concise/no body");
+      ok(!String(repAudit.reason).includes("已完成"), "audit reason does not contain reply body");
+      ok(Boolean(repAudit.event_id) && Boolean(repAudit.trace_id), "replied audit links event + trace");
+      eq(controlDbInfo(dir).fkErrors, 0, "foreign_key_check clean after reply");
+      eq(controlDbInfo(dir).integrity, "ok", "integrity_check ok after reply");
+
+      // replay same call: createdReply=false, no duplicate message/event/audit, original reply body wins
+      const evtRepliedCount1 = eventCount(dir, "station.task.replied");
+      const auditRepliedCount1 = auditCount(dir, "station.task.replied");
+      const replayed = engine.completeStationTaskWithReply(task.taskId, { body: replyBody, actor: "another" }, resultMeta);
+      const replayedData = expectOk(replayed, "replay completeStationTaskWithReply");
+      eq(replayedData.createdReply, false, "replay createdReply=false");
+      eq(replayedData.reply.messageId, reply.messageId, "replay returns existing reply id");
+      eq(replayedData.reply.body, replyBody.trim(), "replay returns existing reply body");
+      eq(replayedData.task.status, "replied", "replay task still replied");
+      eq(replayedData.task.repliedAt, repliedTask.repliedAt, "replay task repliedAt unchanged");
+      eq(replayedData.task.resultText, resultMeta.resultText, "replay task resultText unchanged");
+      eq(Number(messageCount(dir)), before + 1, "replay inserted zero new messages");
+      eq(Number(eventCount(dir, "station.task.replied")), evtRepliedCount1, "replay wrote zero new replied events");
+      eq(Number(auditCount(dir, "station.task.replied")), auditRepliedCount1, "replay wrote zero new replied audits");
+      ok(hasEffect(replayed, "projects"), "replay still flushes refresh_panel projects");
+
+      // replay with a different body must not insert a second message or overwrite the reply
+      const replayedDiff = engine.completeStationTaskWithReply(task.taskId, { body: "重复的第二个回复不应出现" });
+      const replayedDiffData = expectOk(replayedDiff, "replay with different body");
+      eq(replayedDiffData.createdReply, false, "differing replay createdReply=false");
+      eq(replayedDiffData.reply.messageId, reply.messageId, "differing replay returns original reply id");
+      eq(replayedDiffData.reply.body, replyBody.trim(), "differing replay returns original body");
+      eq(Number(messageCount(dir)), before + 1, "differing replay inserted zero messages");
+      eq(Number(countRows(dir, "SELECT count(*) AS n FROM sf_room_messages WHERE body LIKE ?", "%第二个回复%")), 0, "differing body never persisted");
+
+      // ── atomic rollback: failure inside task UPDATE after the reply INSERT rolls back the reply ──
+      const msg2 = postSourceMessage(engine, base.roomId, "T6 原始任务消息 2 (rollback)");
+      const task2 = expectOk(engine.createStationTaskIfAbsent(taskInput(base, node.nodeId, msg2), "owner"), "create rollback task").task;
+      const beforeRollback = messageCount(dir);
+      const evtBeforeRollback = eventCount(dir, "station.task.replied");
+      const circular = { ok: true };
+      circular.self = circular;
+      const bad = engine.completeStationTaskWithReply(task2.taskId, { body: "不应留下任何回复" }, { resultText: "x", resultJson: circular });
+      ok(bad.ok === false, "circular resultJson makes task UPDATE fail → ok=false");
+      eq(bad.code, "STATION_TASK_REPLY_FAILED", "failure surfaced as STATION_TASK_REPLY_FAILED");
+      eq(Number(messageCount(dir)), beforeRollback, "rolled back reply INSERT (no orphan message)");
+      eq(Number(countRows(dir, "SELECT count(*) AS n FROM sf_room_messages WHERE body = ?", "不应留下任何回复")), 0, "rolled back reply body absent");
+      const task2After = expectOk(engine.getStationTask(task2.taskId), "read task2 after rollback");
+      eq(task2After.status, "queued", "task2 still queued after rollback");
+      eq(task2After.replyMessageId, null, "task2 replyMessageId still null after rollback");
+      eq(task2After.repliedAt, null, "task2 repliedAt still null after rollback");
+      eq(Number(eventCount(dir, "station.task.replied")), Number(evtBeforeRollback), "rollback wrote no station.task.replied event");
+      eq(Number(auditCount(dir, "station.task.replied")), Number(auditRepliedCount1), "rollback wrote no station.task.replied audit");
+
+      // empty body rejected before any write; state unchanged
+      expectErr(engine.completeStationTaskWithReply(task2.taskId, { body: "   " }), "STATION_TASK_REPLY_EMPTY", "empty reply body rejected");
+      eq(expectOk(engine.getStationTask(task2.taskId), "read task2").status, "queued", "empty-body rejection leaves task queued");
+      eq(Number(messageCount(dir)), beforeRollback, "empty-body rejection inserted no message");
+
+      // failed task can never receive a BOT reply
+      expectOk(engine.updateStationTaskState(task2.taskId, { status: "failed", errorCode: "WORKER_TIMEOUT", errorDetail: "timed out" }, "relay"), "fail task2");
+      expectErr(engine.completeStationTaskWithReply(task2.taskId, { body: "失败后不应回复" }, { resultText: "x" }), "STATION_TASK_STATE_CONFLICT", "complete failed task rejected");
+      eq(Number(messageCount(dir)), beforeRollback, "failed task reply inserted no message");
+      eq(expectOk(engine.getStationTask(task2.taskId), "read task2 failed").replyMessageId, null, "failed task replyMessageId remains null");
+
+      // ── completed recovery: task already has stored result → reply without resultMeta reuses it ──
+      const msg3 = postSourceMessage(engine, base.roomId, "T6 原始任务消息 3 (recovery)");
+      const task3 = expectOk(engine.createStationTaskIfAbsent(taskInput(base, node.nodeId, msg3), "owner"), "create recovery task").task;
+      expectOk(engine.updateStationTaskState(task3.taskId, { status: "submitted" }, "relay"), "task3 submitted");
+      expectOk(engine.updateStationTaskState(task3.taskId, { status: "running" }, "relay"), "task3 running");
+      const task3Completed = expectOk(engine.updateStationTaskState(task3.taskId, { status: "completed", resultText: "预收集结果", sessionId: "remote-session-3" }, "relay"), "task3 completed with result");
+      const beforeRecovery = messageCount(dir);
+      const recoveredRes = engine.completeStationTaskWithReply(task3.taskId, { body: "恢复后的回复" });
+      const recovered = expectOk(recoveredRes, "recover completed task without resultMeta");
+      eq(recovered.createdReply, true, "recovery inserted the missing reply");
+      eq(recovered.task.status, "replied", "recovery task replied");
+      eq(recovered.task.resultText, "预收集结果", "recovery reuses stored resultText");
+      eq(recovered.task.sessionId, "remote-session-3", "recovery reuses stored sessionId");
+      eq(recovered.task.completedAt, task3Completed.completedAt, "recovery keeps prior completedAt");
+      ok(STRICT_ISO_RE.test(String(recovered.task.repliedAt)), "recovery stamped repliedAt");
+      eq(recovered.reply.body, "恢复后的回复", "recovery reply body");
+      eq(recovered.reply.threadId, task3.threadId, "recovery reply in original thread");
+      eq(Number(messageCount(dir)), beforeRecovery + 1, "recovery inserted exactly one reply");
+
+      // ── ACK semantics after replied + terminal immutability + history survives node deletion ──
+      const activeWithUnacked = expectOk(engine.listActiveStationTasks(), "listActiveStationTasks before ACK");
+      ok(activeWithUnacked.some((t) => t.taskId === task.taskId), "replied but unacked task stays in active list");
+      ok(activeWithUnacked.some((t) => t.taskId === task2.taskId), "failed but unacked task stays in active list");
+      const acked = expectOk(engine.updateStationTaskState(task.taskId, { ackedAt: nowIso() }, "station-relay"), "record ackedAt on replied task");
+      eq(acked.status, "replied", "ACK keeps replied status");
+      ok(STRICT_ISO_RE.test(String(acked.ackedAt)), "ackedAt stored");
+      expectErr(engine.updateStationTaskState(task.taskId, { resultText: "篡改终态结果" }, "relay"), "STATION_TASK_STATE_CONFLICT", "replied terminal result immutable");
+      expectErr(engine.updateStationTaskState(task.taskId, { status: "failed", errorCode: "LATE_FAILURE" }, "relay"), "STATION_TASK_STATE_CONFLICT", "replied→failed terminal regression rejected");
+      eq(expectOk(engine.getStationTask(task.taskId), "read task1 after rejected terminal edits").resultText, resultMeta.resultText, "rejected terminal edits left result intact");
+      const activeAfterAck = expectOk(engine.listActiveStationTasks(), "listActiveStationTasks after ACK");
+      ok(!activeAfterAck.some((t) => t.taskId === task.taskId), "acked replied task leaves active list");
+      const replayAfterAck = engine.completeStationTaskWithReply(task.taskId, { body: "ACK 后重放" });
+      eq(expectOk(replayAfterAck, "replay after ACK").createdReply, false, "replay after ACK still createdReply=false");
+      eq(Number(messageCount(dir)), beforeRecovery + 1, "replay after ACK inserted no new message");
+
+      // node deletion is refused while any replied/failed task is still unacked (acked_at IS NULL).
+      expectErr(engine.deleteRuntimeNode(node.nodeId, "owner"), "STATION_HAS_ACTIVE_TASKS", "delete refused while replied-unacked task3 exists");
+      ok(activeAfterAck.some((t) => t.taskId === task3.taskId), "replied-unacked task3 remains active after task1 ACK");
+      // task2 is failed and still unacked: must block deletion until acked.
+      const task2BeforeAck = expectOk(engine.getStationTask(task2.taskId), "read task2 before ACK");
+      eq(task2BeforeAck.status, "failed", "task2 failed");
+      eq(task2BeforeAck.ackedAt, null, "task2 is failed-unacked before ACK");
+      ok(activeAfterAck.some((t) => t.taskId === task2.taskId), "failed-unacked task2 remains active");
+      expectErr(engine.deleteRuntimeNode(node.nodeId, "owner"), "STATION_HAS_ACTIVE_TASKS", "delete refused while failed-unacked task2 exists");
+      expectOk(engine.updateStationTaskState(task3.taskId, { ackedAt: nowIso() }, "station-relay"), "ack replied task3");
+      expectErr(engine.deleteRuntimeNode(node.nodeId, "owner"), "STATION_HAS_ACTIVE_TASKS", "delete still refused with only failed-unacked task2");
+      expectOk(engine.updateStationTaskState(task2.taskId, { ackedAt: nowIso() }, "station-relay"), "ack failed task2");
+      ok(!expectOk(engine.listActiveStationTasks(), "listActiveStationTasks after terminal ACKs").some((t) => t.taskId === task2.taskId || t.taskId === task3.taskId), "acked terminal tasks leave active list");
+      // node deletion: only terminal tasks remain, all ACKed
+      const delRes = engine.deleteRuntimeNode(node.nodeId, "owner");
+      const deleted = expectOk(delRes, "delete node with only terminal history allowed");
+      deep(deleted, { deleted: true, nodeId: node.nodeId }, "node delete result");
+      const hist = expectOk(engine.getStationTask(task.taskId), "historical task readable after node delete");
+      eq(hist.nodeId, null, "historical task node_id is SQL NULL after node delete (FK SET NULL)");
+      eq(hist.nodeNameSnapshot, "T6驻点", "historical task nodeNameSnapshot preserved");
+      eq(hist.nodeName, "T6驻点", "historical task nodeName resolves from snapshot after node deletion");
+      eq(hist.status, "replied", "historical task status preserved");
+      eq(hist.replyMessageId, reply.messageId, "historical task reply link preserved");
+      const histRow = withRawDb(dir, (db) => db.prepare("SELECT node_id, typeof(node_id) AS t, node_name_snapshot FROM sf_station_tasks WHERE task_id = ?").get(task.taskId));
+      eq(String(histRow.t), "null", "DB node_id typeof null after node delete");
+      eq(String(histRow.node_name_snapshot), "T6驻点", "DB node_name_snapshot preserved");
+      eq(Number(countRows(dir, "SELECT count(*) AS n FROM sf_station_tasks WHERE task_id = ?", task.taskId)), 1, "historical task row retained");
+      const histReply = expectOk(engine.getRoomMessage(reply.messageId), "reply still readable after node delete");
+      eq(histReply.messageId, reply.messageId, "reply message remains after node delete");
+      eq(controlDbInfo(dir).fkErrors, 0, "foreign_key_check clean after node delete history retention");
+    } finally {
+      disposeRuntime(rt);
+    }
+  });
+
+  // ═══════════════════════════════════════════════════════════════════════════════════════════
+  // T7 — narrow ports / tools proxy containment / attribution guard
+  // ═══════════════════════════════════════════════════════════════════════════════════════════
+  await test("T7. EngineForTools allowlist excludes every station method; tools proxy blocks station access; spoofed attribution rejected", async () => {
+    const stationMethods = [
+      "listRuntimeNodes",
+      "getRuntimeNode",
+      "createRuntimeNode",
+      "updateRuntimeNode",
+      "recordRuntimeNodeProbe",
+      "deleteRuntimeNode",
+      "setBotRuntimeNode",
+      "getBotRuntimeNode",
+      "createStationTaskIfAbsent",
+      "getStationTask",
+      "listStationTasks",
+      "listActiveStationTasks",
+      "updateStationTaskState",
+      "completeStationTaskWithReply",
+    ];
+    for (const m of stationMethods) {
+      ok(!ENGINE_FOR_TOOLS_METHODS.includes(m), `ENGINE_FOR_TOOLS_METHODS excludes station method ${m}`);
+    }
+
+    const rt = makeRuntime("t7");
+    try {
+      const { engine, dir } = rt;
+      const proxy = createToolsEngineProxy(engine);
+      eq(typeof proxy.listBots, "function", "tools proxy still exposes existing allowlisted read listBots");
+      for (const m of stationMethods) {
+        let err = null;
+        try {
+          // property access alone must throw through the proxy get trap
+          const val = proxy[m];
+          void val;
+        } catch (e) {
+          err = e;
+        }
+        ok(err !== null && /ENGINE_SCOPE_VIOLATION/.test(String(err && err.message)), `tools proxy blocks + reads station method ${m}`);
+      }
+
+      // data-layer attribution guard: non-human actor with a spoofed `human:` actor id is rejected
+      const nodesBefore = Number(engine.listRuntimeNodes().data?.length ?? 0);
+      const spoof = engine.createRuntimeNode(
+        { name: "伪造归属驻点", host: "100.64.9.9", sshUser: "owner" },
+        "owner",
+        { attribution: { actorKind: "bot", actorId: "human:owner" } },
+      );
+      expectErr(spoof, "INVALID_ATTRIBUTION", "spoofed human: actor id on a bot actor rejected by attribution guard");
+      eq(Number(engine.listRuntimeNodes().data?.length ?? 0), nodesBefore, "rejected attribution wrote no node");
+      eq(auditCount(dir, "station.create"), 0, "rejected attribution wrote no station.create audit");
+    } finally {
+      disposeRuntime(rt);
+    }
+  });
+
+  const passed = results.filter((r) => r.ok).length;
+  const failed = results.length - passed;
+  const totalMs = results.reduce((a, r) => a + r.ms, 0);
+  for (const d of tempDirs) safeRm(d);
+  console.log(`\n[verify-v32-remote-station-data] node=${process.version} tests=${passed}/${results.length} assertions=${assertionCount} time=${totalMs}ms`);
+  if (failed > 0) {
+    console.error(`FAIL ${failed}/${results.length}:`);
+    for (const r of results.filter((x) => !x.ok)) console.error(`  - ${r.name}: ${r.err?.message ?? r.err}`);
+    process.exitCode = 1;
+  } else {
+    console.log(`PASS ${passed}/${results.length}`);
+  }
+}
+
+await main();
