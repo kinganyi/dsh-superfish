@@ -546,8 +546,8 @@ export class StationProvisioner {
       detail = `不兼容：远端 DSH 版本 ${dshVersion || "（未知）"} 不是 0.3.0-rc.4（需要 Node 运行 apps/cli/lib/bin.js）`;
     } else if (workDir.isReparse) {
       status = "incompatible";
-      code = "STATION_WORKDIR_NOT_EMPTY";
-      detail = "工作目录是重解析点/符号链接，拒绝使用；请换一个普通目录";
+      code = "STATION_UNSAFE_REPARSE";
+      detail = "不兼容：工作目录或其子目录是重解析点/junction/符号链接，拒绝访问与初始化（STATION_UNSAFE_REPARSE）";
     } else if (workDir.foreign) {
       status = "incompatible";
       code = "STATION_WORKDIR_FOREIGN";
@@ -678,7 +678,7 @@ export class StationProvisioner {
     }
     if (probeRes.status === "incompatible") {
       const probeCode = probeRes.code ?? "STATION_INCOMPATIBLE";
-      if (probeCode === "STATION_WORKDIR_NOT_EMPTY" || probeCode === "STATION_WORKDIR_FOREIGN" || probeCode === "STATION_PROFILE_NOT_MANAGED") {
+      if (probeCode === "STATION_WORKDIR_NOT_EMPTY" || probeCode === "STATION_WORKDIR_FOREIGN" || probeCode === "STATION_PROFILE_NOT_MANAGED" || probeCode === "STATION_UNSAFE_REPARSE") {
         return { ok: false, code: probeCode, message: probeRes.detail, causeCode: probeCode, probe: probeRes, station: probeRes.station };
       }
       return { ok: false, code: "STATION_INCOMPATIBLE", causeCode: probeCode, message: probeRes.detail, probe: probeRes, station: probeRes.station };

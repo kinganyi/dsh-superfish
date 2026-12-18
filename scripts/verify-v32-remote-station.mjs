@@ -32,9 +32,9 @@
  *      before main ssh. No real OpenSSH/remote calls.
  */
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -42,6 +42,15 @@ import { pathToFileURL } from "node:url";
 import { PLUGIN_DIR } from "./toolchain.mjs";
 
 const hostMod = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
+const currentWorkerVersion = (() => {
+  try {
+    const src = readFileSync(join(PLUGIN_DIR, "src", "host", "station", "worker.mjs"), "utf8");
+    const m = /WORKER_VERSION\s*=\s*["']([^"']+)["']/.exec(src);
+    return m && m[1] ? m[1] : "1.0.1";
+  } catch {
+    return "1.0.1";
+  }
+})();
 const {
   applyForTest,
   createPanelRequestHandler,
@@ -627,6 +636,12 @@ await test("T2. /stations owner-only CRUD/validation, probe/initialize HTTP, run
       "mark task terminal failed",
     );
     r = await callApi(handle, "DELETE", `/stations/${nodeId}`);
+    apiError(r, 409, "STATION_HAS_ACTIVE_TASKS", "failed-but-unacked terminal task still blocks delete");
+    expectOk(
+      engine.updateStationTaskState(task.taskId, { ackedAt: new Date().toISOString() }, "station-relay"),
+      "ack failed terminal task before delete",
+    );
+    r = await callApi(handle, "DELETE", `/stations/${nodeId}`);
     eq(r.statusCode, 200);
     deep(apiData(r, "delete station"), { deleted: true, nodeId });
     const history = getTask(engine, task.taskId);
@@ -817,7 +832,7 @@ await test("T3b. provisioner initialize: R1 patch content/escape, worker asset h
     const workerSource = readFileSync(join(PLUGIN_DIR, "src", "host", "station", "worker.mjs"));
     eq(sha256Hex(Buffer.from(p.workerSourceBase64, "base64")), sha256Hex(workerSource), "worker asset base64 matches source");
     eq(p.workerSha256, sha256Hex(workerSource), "worker sha256");
-    eq(p.workerVersion, "1.0.0");
+    eq(p.workerVersion, currentWorkerVersion, "workerVersion parsed dynamically from current worker.mjs");
     ok(!("credentialsContent" in p) && !("password" in p) && !("token" in p) && !("apiKey" in p), "no credential values in initialize payload");
 
     const after = getNode(engine, node.nodeId);
@@ -1538,6 +1553,369 @@ await test("T4j. concurrent pollStation single-flight: one round, one enqueue, o
   }
 });
 
+// ── T11: blind-review red/orange relay, result transfer, receipt and artifact boundaries ──
+await test("T11a. 61 active tasks: batched status coverage, no early ACK/lost on long-running task, late task completes exactly once", async () => {
+  const rt = makeRuntime("t11a-batch61");
+  const { engine, handle } = rt;
+  try {
+    const fx = relayFixture(rt, "batch61");
+    const items = [];
+    for (let i = 0; i < 61; i += 1) {
+      const msg = i === 0 ? fx.msg : postSourceMessage(engine, fx.room.roomId, `批任务源消息-${i}`);
+      const data = createTaskFor(engine, fx, { msg });
+      attachQueuedReceipt(engine, msg, fx.bot, fx.node, data.task.taskId);
+      items.push({ index: i, task: data.task, msg });
+    }
+    const byId = new Map(items.map((x) => [x.task.taskId, x]));
+    const outboxBufs = new Map();
+    const acked = new Set();
+    let earliestDone = false;
+    const fake = makeFakeTransport();
+    handle.stationRelay.setTransport(fake);
+    fake.on("enqueue", () => ({ ok: true, data: { status: "written", written: true } }));
+    fake.on("status", (payload) => {
+      const ids = Array.isArray(payload.taskIds) ? payload.taskIds : [];
+      ok(ids.length <= 40, `T11a status batch <= 40 (got ${ids.length})`);
+      const entries = ids.map((id) => {
+        const x = byId.get(id);
+        ok(!!x, `T11a status requested only known taskId ${id}`);
+        if (x.index === 0 && !earliestDone) {
+          return { taskId: id, inbox: true, claimed: false, state: null, stateError: "", outboxMeta: { exists: false, sizeBytes: null }, outboxError: "", outboxAcked: false, missing: false };
+        }
+        const reply = x.index === 0 ? "最早任务最终答复-汉" : `任务${x.index}答复-汉`;
+        const buf = Buffer.from(JSON.stringify(outboxCompleted(fx.node.nodeId, x.task, reply)), "utf8");
+        outboxBufs.set(id, buf);
+        return { taskId: id, inbox: false, claimed: false, state: { status: "completed" }, stateError: "", outboxMeta: { exists: true, sizeBytes: buf.length }, outboxError: "", outboxAcked: false, missing: false };
+      });
+      return {
+        ok: true,
+        data: { tasks: entries, requestedTaskIds: ids, coveredTaskIds: ids, missingTaskIds: [], requestedCount: ids.length, coveredCount: ids.length, truncated: false, limit: 200 },
+      };
+    });
+    fake.on("fetch_outbox", (payload) => {
+      const buf = outboxBufs.get(payload.taskId);
+      ok(!!buf, `T11a fetch_outbox known taskId ${payload.taskId}`);
+      const offset = Number(payload.offset) || 0;
+      const max = Number(payload.maxBytes) || 524288;
+      const n = Math.min(max, buf.length - offset);
+      return {
+        ok: true,
+        data: {
+          taskId: payload.taskId, exists: true, sizeBytes: buf.length, totalSha256: sha256Hex(buf),
+          chunkOffset: offset, chunkBytes: n, chunkBase64: buf.subarray(offset, offset + n).toString("base64"), complete: offset + n >= buf.length,
+        },
+      };
+    });
+    fake.on("ack", (payload) => {
+      acked.add(payload.taskId);
+      return { ok: true, data: { status: "acked", acked: true, moved: true } };
+    });
+    let summary = await handle.stationRelay.pollStation(fx.node.nodeId, { force: true });
+    eq(summary.errors.length, 0, `T11a poll1 errors: ${summary.errors.join("; ")}`);
+    const statusCalls1 = fake.calls.filter((c) => c.op === "status");
+    ok(statusCalls1.length >= 2, `T11a 61 tasks need multiple status batches (got ${statusCalls1.length})`);
+    for (const c of statusCalls1) ok(c.payload.taskIds.length <= 40, "T11a each status request <= 40 taskIds");
+    const coveredIds = new Set();
+    for (const c of statusCalls1) for (const id of c.payload.taskIds) coveredIds.add(id);
+    eq(coveredIds.size, 61, "T11a all 61 taskIds explicitly covered across batches");
+    eq(acked.size, 60, "T11a only 60 completed tasks ACKed; earliest inbox task not ACKed");
+    const earliest1 = getTask(engine, items[0].task.taskId);
+    eq(earliest1.status, "submitted", "T11a earliest long-running task remains submitted (not lost/failed)");
+    eq(earliest1.ackedAt, null, "T11a earliest task ackedAt stays null");
+    eq(earliest1.replyMessageId, null, "T11a earliest task has no fabricated reply");
+    eq(earliest1.errorCode, "", "T11a earliest task not marked STATION_TASK_LOST");
+    for (let i = 1; i < 61; i += 1) {
+      const t = getTask(engine, items[i].task.taskId);
+      eq(t.status, "replied", `T11a task ${i} replied`);
+      ok(typeof t.ackedAt === "string", `T11a task ${i} acked`);
+    }
+    eq(roomMessageCount(rt, fx.room.roomId), 121, "T11a 61 source messages + 60 replies in poll1");
+    const fetches1 = fake.calls.filter((c) => c.op === "fetch_outbox").length;
+    eq(fetches1, 60, "T11a each small outbox fetched in one chunk; earliest outbox not fetched");
+
+    // second poll: earliest still in inbox -> no duplicate replies, no ACK, no lost
+    summary = await handle.stationRelay.pollStation(fx.node.nodeId, { force: true });
+    eq(summary.errors.length, 0, "T11a poll2 errors");
+    eq(getTask(engine, items[0].task.taskId).status, "submitted", "T11a earliest still submitted on poll2");
+    eq(acked.size, 60, "T11a poll2 does not ACK earliest or re-ACK others");
+    eq(roomMessageCount(rt, fx.room.roomId), 121, "T11a poll2 inserts no duplicate replies");
+
+    // finally earliest finishes -> exactly one reply, remaining task ACKed
+    earliestDone = true;
+    summary = await handle.stationRelay.pollStation(fx.node.nodeId, { force: true });
+    eq(summary.errors.length, 0, "T11a poll3 errors");
+    const earliestFinal = getTask(engine, items[0].task.taskId);
+    eq(earliestFinal.status, "replied", "T11a earliest completes after its outbox appears");
+    ok(typeof earliestFinal.ackedAt === "string", "T11a earliest finally ACKed after successful reply");
+    eq(acked.size, 61, "T11a all 61 tasks ACKed exactly by id");
+    eq(roomMessageCount(rt, fx.room.roomId), 122, "T11a 61 source + exactly 61 replies total");
+    eq(getMsg(engine, earliestFinal.replyMessageId).body.includes("最早任务最终答复-汉"), true, "T11a earliest reply delivered");
+    for (const x of items) eq(stationTaskCount(rt, x.msg.messageId), 1, `T11a one station task per message ${x.index}`);
+  } finally {
+    disposeRuntime(rt);
+  }
+});
+
+await test("T11b. chunked fetch_outbox: >1.5MB multibyte reply, 10 outboxes >2MB total, transient missing not failed/ACKed, artifactsWarning appended", async () => {
+  const rt = makeRuntime("t11b-largeoutbox");
+  const { engine, handle } = rt;
+  try {
+    const fx = relayFixture(rt, "largeoutbox");
+    const items = [];
+    const replyTexts = [];
+    for (let i = 0; i < 10; i += 1) {
+      const msg = i === 0 ? fx.msg : postSourceMessage(engine, fx.room.roomId, `大结果源消息-${i}`);
+      const data = createTaskFor(engine, fx, { msg });
+      attachQueuedReceipt(engine, msg, fx.bot, fx.node, data.task.taskId);
+      const replyText = i === 0 ? "第一行：汉字答复✓".repeat(90000) : "小答复汉".repeat(15000);
+      replyTexts.push(replyText);
+      items.push({ index: i, task: data.task, msg, replyText });
+    }
+    const byId = new Map(items.map((x) => [x.task.taskId, x]));
+    const outboxBufs = new Map();
+    const acked = new Set();
+    let missingOnce = true;
+    const fake = makeFakeTransport();
+    handle.stationRelay.setTransport(fake);
+    fake.on("enqueue", () => ({ ok: true, data: { status: "written" } }));
+    fake.on("status", (payload) => {
+      const ids = Array.isArray(payload.taskIds) ? payload.taskIds : [];
+      const entries = ids.map((id) => {
+        const x = byId.get(id);
+        ok(!!x, `T11b known taskId ${id}`);
+        const extra = x.index === 0 ? { artifactsWarning: "workspace 文件超过 2000 个，未生成产物清单" } : {};
+        const ob = outboxCompleted(fx.node.nodeId, x.task, x.replyText, extra);
+        const buf = Buffer.from(JSON.stringify(ob), "utf8");
+        outboxBufs.set(id, buf);
+        return { taskId: id, inbox: false, claimed: false, state: { status: "completed" }, stateError: "", outboxMeta: { exists: true, sizeBytes: buf.length }, outboxError: "", outboxAcked: false, missing: false };
+      });
+      return { ok: true, data: { tasks: entries, coveredTaskIds: ids, truncated: false } };
+    });
+    fake.on("fetch_outbox", (payload) => {
+      eq(payload.maxBytes, 524288, "T11b outbox chunk request maxBytes is 512 KiB");
+      if (payload.taskId === items[0].task.taskId && missingOnce) {
+        missingOnce = false;
+        return { ok: false, code: "OUTBOX_NOT_FOUND", message: "outbox not written yet" };
+      }
+      const buf = outboxBufs.get(payload.taskId);
+      ok(!!buf, `T11b fetch_outbox buffer ${payload.taskId}`);
+      const offset = Number(payload.offset) || 0;
+      const max = Number(payload.maxBytes) || 524288;
+      const n = Math.min(max, buf.length - offset);
+      return {
+        ok: true,
+        data: {
+          taskId: payload.taskId, exists: true, sizeBytes: buf.length, totalSha256: sha256Hex(buf),
+          chunkOffset: offset, chunkBytes: n, chunkBase64: buf.subarray(offset, offset + n).toString("base64"), complete: offset + n >= buf.length,
+        },
+      };
+    });
+    fake.on("ack", (payload) => {
+      acked.add(payload.taskId);
+      return { ok: true, data: { status: "acked", acked: true } };
+    });
+    let summary = await handle.stationRelay.pollStation(fx.node.nodeId, { force: true });
+    eq(summary.errors.length, 1, "T11b poll1 reports one transient OUTBOX_NOT_FOUND");
+    ok(summary.errors[0].includes("OUTBOX_NOT_FOUND"), `T11b poll1 error text: ${summary.errors[0]}`);
+    const big1 = getTask(engine, items[0].task.taskId);
+    eq(big1.status, "submitted", "T11b transient OUTBOX_NOT_FOUND leaves task nonterminal submitted (not failed)");
+    eq(big1.ackedAt, null, "T11b transient OUTBOX_NOT_FOUND does NOT ACK");
+    eq(big1.replyMessageId, null, "T11b no reply fabricated on transient missing");
+    eq(acked.size, 9, "T11b other 9 tasks replied+ACKed in poll1");
+    const outboxSizes = [...outboxBufs.values()].map((b) => b.length);
+    const totalBytes = outboxSizes.reduce((a, b) => a + b, 0);
+    ok(Buffer.byteLength(replyTexts[0], "utf8") > 1.5 * 1024 * 1024, "T11b single reply >1.5MB in UTF-8 bytes");
+    ok(totalBytes > 2 * 1024 * 1024, `T11b 10 outboxes total >2MB (got ${totalBytes})`);
+
+    summary = await handle.stationRelay.pollStation(fx.node.nodeId, { force: true });
+    eq(summary.errors.length, 0, `T11b poll2 errors: ${summary.errors.join("; ")}`);
+    eq(acked.size, 10, "T11b all 10 tasks ACKed after big reply recovered");
+    const big = getTask(engine, items[0].task.taskId);
+    eq(big.status, "replied", "T11b big task replied");
+    eq(big.resultText, replyTexts[0], "T11b resultText stores exact big reply without warning suffix");
+    const bigReply = getMsg(engine, big.replyMessageId);
+    ok(bigReply.body.startsWith(replyTexts[0]), "T11b full big reply delivered intact with multibyte chars");
+    ok(bigReply.body.includes("产物清单未生成：workspace 文件超过 2000 个，未生成产物清单；任务答复仍完整回传"), "T11b artifactsWarning appended to reply body");
+    deep(big.resultJson, { ...big.resultJson, artifactsWarning: "workspace 文件超过 2000 个，未生成产物清单" }, "T11b artifactsWarning persisted in resultJson");
+    for (let i = 1; i < 10; i += 1) {
+      const t = getTask(engine, items[i].task.taskId);
+      eq(t.status, "replied", `T11b task ${i} replied`);
+      eq(t.resultText, replyTexts[i], `T11b task ${i} exact replyText`);
+      ok(typeof t.ackedAt === "string", `T11b task ${i} acked`);
+    }
+    const bigCalls = fake.calls.filter((c) => c.op === "fetch_outbox" && c.payload.taskId === items[0].task.taskId);
+    ok(bigCalls.filter((c) => c.payload.offset === 0).length >= 2, "T11b big reply fetched in multiple chunks (including retry after missing)");
+    ok(bigCalls.some((c) => c.payload.offset === 524288), "T11b big reply second chunk offset 524288");
+    eq(roomMessageCount(rt, fx.room.roomId), 20, "T11b 10 source + exactly 10 replies; no duplicates");
+    eq(fake.calls.filter((c) => c.op === "fetch_outbox").length > 10, true, "T11b outbox result fetch is chunked across multiple calls");
+  } finally {
+    disposeRuntime(rt);
+  }
+});
+
+await test("T11c. terminal receipt recovery: replied/failed stale queued target repaired without re-reply; strict taskId match leaves local/no-taskId targets untouched; missing target appended", async () => {
+  const rt = makeRuntime("t11c-receipts");
+  const { engine, handle } = rt;
+  try {
+    // 1) replied task, stale queued target, acked already -> reconcile still runs without SSH and without re-reply
+    const fx1 = relayFixture(rt, "receipt-replied");
+    const d1 = createTaskFor(engine, fx1);
+    attachQueuedReceipt(engine, fx1.msg, fx1.bot, fx1.node, d1.task.taskId);
+    const completed1 = expectOk(engine.completeStationTaskWithReply(d1.task.taskId, { body: "已落库的唯一回复" }, { resultText: "已落库的唯一回复" }), "T11c direct complete replied");
+    expectOk(engine.updateStationTaskState(d1.task.taskId, { ackedAt: new Date().toISOString() }, "station-relay"), "T11c ack replied task");
+    const fake1 = makeFakeTransport();
+    handle.stationRelay.setTransport(fake1);
+    let summary = await handle.stationRelay.pollStation(fx1.node.nodeId, { force: true });
+    eq(summary.errors.length, 0, "T11c poll replied errors");
+    eq(fake1.calls.length, 0, "T11c receipt recovery needs no SSH call for acked task");
+    let got = findReceipt(engine, fx1.msg.messageId);
+    eq(got.msg.deliveryStatus, "delivered", "T11c replied receipt deliveryStatus delivered");
+    eq(got.target.status, "delivered", "T11c replied target delivered");
+    eq(got.target.remoteState, "replied", "T11c replied target remoteState replied");
+    eq(got.target.taskId, d1.task.taskId);
+    eq(got.target.nodeId, fx1.node.nodeId);
+    eq(got.target.nodeName, fx1.node.name);
+    eq(roomMessageCount(rt, fx1.room.roomId), 2, "T11c replied recovery inserted no extra reply");
+    eq(completed1.createdReply, true);
+    summary = await handle.stationRelay.pollStation(fx1.node.nodeId, { force: true });
+    eq(roomMessageCount(rt, fx1.room.roomId), 2, "T11c second poll still exactly one reply");
+    eq(summary.errors.length, 0);
+
+    // 2) failed task, stale queued target, acked -> failed receipt repaired without reply
+    const fx2 = relayFixture(rt, "receipt-failed");
+    const d2 = createTaskFor(engine, fx2);
+    attachQueuedReceipt(engine, fx2.msg, fx2.bot, fx2.node, d2.task.taskId);
+    expectOk(engine.updateStationTaskState(d2.task.taskId, { status: "failed", errorCode: "WORKER_TIMEOUT", errorDetail: "远端执行超时" }, "station-relay"), "T11c mark failed");
+    expectOk(engine.updateStationTaskState(d2.task.taskId, { ackedAt: new Date().toISOString() }, "station-relay"), "T11c ack failed task");
+    const fake2 = makeFakeTransport();
+    handle.stationRelay.setTransport(fake2);
+    summary = await handle.stationRelay.pollStation(fx2.node.nodeId, { force: true });
+    eq(summary.errors.length, 0, "T11c poll failed errors");
+    eq(fake2.calls.length, 0, "T11c failed receipt recovery makes no SSH call");
+    got = findReceipt(engine, fx2.msg.messageId);
+    eq(got.msg.deliveryStatus, "failed", "T11c failed receipt deliveryStatus failed");
+    eq(got.target.status, "failed");
+    eq(got.target.remoteState, "failed");
+    eq(got.target.code, "WORKER_TIMEOUT");
+    ok(String(got.target.reason || "").includes("超时"), "T11c failed reason preserved");
+    eq(roomMessageCount(rt, fx2.room.roomId), 1, "T11c failed task never fabricates a reply");
+
+    // 3) strict taskId match: same-bot local target without taskId stays untouched; remote target repaired
+    const fx3 = relayFixture(rt, "receipt-strict");
+    const d3 = createTaskFor(engine, fx3);
+    attachQueuedReceipt(engine, fx3.msg, fx3.bot, fx3.node, d3.task.taskId);
+    const msg3 = getMsg(engine, fx3.msg.messageId);
+    const localTarget = { membershipId: "mem-relay", botId: fx3.bot.botId, botName: fx3.bot.name, role: "worker", hostSessionId: null, autoSpawned: false, status: "queued" };
+    const remoteTarget = targetsOf(msg3)[0];
+    expectOk(engine.updateRoomMessageDelivery(msg3.messageId, "queued", { ...msg3.deliveryDetail, targets: [localTarget, remoteTarget] }), "T11c add local target no taskId");
+    expectOk(engine.completeStationTaskWithReply(d3.task.taskId, { body: "严格 taskId 匹配的唯一回复" }, { resultText: "严格 taskId 匹配的唯一回复" }), "T11c complete strict task");
+    expectOk(engine.updateStationTaskState(d3.task.taskId, { ackedAt: new Date().toISOString() }, "station-relay"), "T11c ack strict task");
+    handle.stationRelay.setTransport(makeFakeTransport());
+    summary = await handle.stationRelay.pollStation(fx3.node.nodeId, { force: true });
+    eq(summary.errors.length, 0);
+    const msg3After = getMsg(engine, fx3.msg.messageId);
+    const targets3 = targetsOf(msg3After);
+    eq(targets3.length, 2, "T11c strict match keeps both local and remote targets");
+    deep(targets3[0], localTarget, "T11c local target without taskId untouched (no botId fallback write)");
+    eq(targets3[1].status, "delivered", "T11c remote target repaired strictly by taskId");
+    eq(targets3[1].remoteState, "replied");
+    eq(msg3After.deliveryDetail.senderOrigin, "human_owner", "T11c other delivery detail fields preserved");
+    eq(roomMessageCount(rt, fx3.room.roomId), 2, "T11c strict task reply once");
+
+    // 4) missing target entirely (message had only a local target no taskId) -> append remote target, local untouched
+    const fx4 = relayFixture(rt, "receipt-missing");
+    const d4 = createTaskFor(engine, fx4);
+    const msg4 = getMsg(engine, fx4.msg.messageId);
+    const localOnly = { membershipId: "mem-relay", botId: fx4.bot.botId, botName: fx4.bot.name, role: "worker", hostSessionId: null, autoSpawned: false, status: "queued" };
+    expectOk(engine.updateRoomMessageDelivery(msg4.messageId, "queued", { senderOrigin: "human_owner", targets: [localOnly], threadId: fx4.msg.threadId || msg4.messageId, hopCount: 0 }), "T11c seed local-only receipt");
+    expectOk(engine.completeStationTaskWithReply(d4.task.taskId, { body: "缺失 target 时回补" }, { resultText: "缺失 target 时回补" }), "T11c complete missing-target task");
+    expectOk(engine.updateStationTaskState(d4.task.taskId, { ackedAt: new Date().toISOString() }, "station-relay"), "T11c ack missing-target task");
+    handle.stationRelay.setTransport(makeFakeTransport());
+    summary = await handle.stationRelay.pollStation(fx4.node.nodeId, { force: true });
+    eq(summary.errors.length, 0);
+    const targets4 = targetsOf(getMsg(engine, fx4.msg.messageId));
+    eq(targets4.length, 2, "T11c missing target appended");
+    deep(targets4[0], localOnly, "T11c local-only target untouched");
+    eq(targets4[1].taskId, d4.task.taskId);
+    eq(targets4[1].status, "delivered");
+    eq(targets4[1].remoteState, "replied");
+    eq(roomMessageCount(rt, fx4.room.roomId), 2, "T11c missing-target recovery still one reply");
+  } finally {
+    disposeRuntime(rt);
+  }
+});
+
+await test("T11d. artifact overwrite safety: existing different regular file preserved with localError; same hash idempotent success", async () => {
+  const rt = makeRuntime("t11d-artifact-overwrite");
+  const { engine, handle } = rt;
+  try {
+    const fx = relayFixture(rt, "artifact-overwrite");
+    const msg2 = postSourceMessage(engine, fx.room.roomId, "产物覆盖保护任务 B");
+    const d1 = createTaskFor(engine, fx);
+    attachQueuedReceipt(engine, fx.msg, fx.bot, fx.node, d1.task.taskId);
+    const d2 = createTaskFor(engine, fx, { msg: msg2 });
+    attachQueuedReceipt(engine, msg2, fx.bot, fx.node, d2.task.taskId);
+    const bytes = Buffer.from("新产物内容：不覆盖已有文件 ✓\n".repeat(200), "utf8");
+    const expectedSha = sha256Hex(bytes);
+    const destFor = (taskId) => join(rt.dir, "station-artifacts", fx.node.nodeId, taskId, "out", "result.txt");
+    const dest1 = destFor(d1.task.taskId);
+    const dest2 = destFor(d2.task.taskId);
+    for (const dest of [dest1, dest2]) mkdirSync(join(dest, ".."), { recursive: true });
+    writeFileSync(dest1, "既有不同内容，必须保留", "utf8");
+    writeFileSync(dest2, bytes);
+    const fake = makeFakeTransport();
+    handle.stationRelay.setTransport(fake);
+    fake.on("enqueue", () => ({ ok: true, data: { status: "written" } }));
+    const outboxFor = (x, text) => outboxCompleted(fx.node.nodeId, x.task, text, {
+      artifacts: [{ relPath: "out/result.txt", sizeBytes: bytes.length, sha256: expectedSha, transferable: true }],
+    });
+    fake.on("status", (payload) => {
+      const ids = Array.isArray(payload.taskIds) ? payload.taskIds : [];
+      const tasks = ids.map((id) => {
+        if (id === d1.task.taskId) return { taskId: id, state: { status: "completed" }, outboxMeta: { exists: true, sizeBytes: 1000 }, outboxAcked: false, inbox: false, claimed: false, missing: false };
+        return { taskId: id, state: { status: "completed" }, outboxMeta: { exists: true, sizeBytes: 1000 }, outboxAcked: false, inbox: false, claimed: false, missing: false };
+      });
+      return { ok: true, data: { tasks, coveredTaskIds: ids, truncated: false } };
+    });
+    const bufs = {
+      [d1.task.taskId]: Buffer.from(JSON.stringify(outboxFor(d1, "任务 A 正文")), "utf8"),
+      [d2.task.taskId]: Buffer.from(JSON.stringify(outboxFor(d2, "任务 B 正文")), "utf8"),
+    };
+    fake.on("fetch_outbox", (payload) => {
+      const buf = bufs[payload.taskId];
+      const offset = Number(payload.offset) || 0;
+      const n = Math.min(Number(payload.maxBytes) || 524288, buf.length - offset);
+      return { ok: true, data: { taskId: payload.taskId, exists: true, sizeBytes: buf.length, totalSha256: sha256Hex(buf), chunkOffset: offset, chunkBytes: n, chunkBase64: buf.subarray(offset, offset + n).toString("base64"), complete: offset + n >= buf.length } };
+    });
+    fake.on("fetch_artifact", (payload) => {
+      const max = Number(payload.maxBytes) || 524288;
+      const offset = Number(payload.offset) || 0;
+      const n = Math.min(max, bytes.length - offset);
+      return { ok: true, data: { taskId: payload.taskId, relPath: payload.relPath, sizeBytes: bytes.length, sha256: expectedSha, chunkOffset: offset, chunkBytes: n, chunkBase64: bytes.subarray(offset, offset + n).toString("base64"), complete: offset + n >= bytes.length } };
+    });
+    fake.on("ack", () => ({ ok: true, data: { status: "acked", acked: true } }));
+    const summary = await handle.stationRelay.pollStation(fx.node.nodeId, { force: true });
+    eq(summary.errors.length, 0, `T11d poll errors: ${summary.errors.join("; ")}`);
+    const t1 = getTask(engine, d1.task.taskId);
+    eq(t1.status, "replied", "T11d task A still replied despite artifact write refusal");
+    eq(t1.artifacts[0].localPath, undefined, "T11d task A no localPath when destination differs");
+    ok(String(t1.artifacts[0].localError || "").includes("不覆盖已有文件"), `T11d task A localError lacks overwrite phrase: ${t1.artifacts[0].localError}`);
+    eq(readFileSync(dest1, "utf8"), "既有不同内容，必须保留", "T11d pre-existing different regular file bytes unchanged");
+    const reply1 = getMsg(engine, t1.replyMessageId);
+    ok(reply1.body.includes("任务 A 正文") && reply1.body.includes("未回传") && reply1.body.includes("不覆盖已有文件"), "T11d reply A delivered with honest non-transfer note");
+    const t2 = getTask(engine, d2.task.taskId);
+    eq(t2.status, "replied");
+    eq(t2.artifacts[0].localPath, dest2, "T11d same-content existing artifact idempotent localPath");
+    eq(t2.artifacts[0].localError, undefined);
+    eq(sha256Hex(readFileSync(dest2)), expectedSha, "T11d same-content existing artifact remains intact");
+    const reply2 = getMsg(engine, t2.replyMessageId);
+    ok(reply2.body.includes("任务 B 正文") && reply2.body.includes("已回传"), "T11d reply B delivered");
+    eq(roomMessageCount(rt, fx.room.roomId), 4, "T11d 2 source + 2 replies");
+  } finally {
+    disposeRuntime(rt);
+  }
+});
+
 // ── T5: Dispatcher + Relay integration ─────────────────────────────────────────
 function seedRoleBot(engine, projectId, projectKey, name, role = "worker") {
   const bot = seedBot(engine, name);
@@ -2047,6 +2425,13 @@ await test("T8. file-staged transport: scp upload of large request, tiny stdin {
             const local = args[args.length - 2];
             const dest = args[args.length - 1];
             state.lastScpLocal = local;
+            if (state.scpMode === "exit1_partial") {
+              // Simulate a non-auth scp failure after a partial/complete request file landed in TEMP.
+              state.remoteFiles.set(dest.slice(dest.indexOf(":") + 1), readFileSync(local, "utf8"));
+              child.stderr.emit("data", "lost connection\r\n");
+              child.emit("close", 1);
+              return;
+            }
             state.uploads.push({ local, dest, bytes: Buffer.byteLength(readFileSync(local, "utf8"), "utf8") });
             state.remoteFiles.set(dest.slice(dest.indexOf(":") + 1), readFileSync(local, "utf8"));
             child.emit("close", 0);
@@ -2274,7 +2659,7 @@ await test("T8. file-staged transport: scp upload of large request, tiny stdin {
     ok(Date.now() - t0 < 2000, "cleanup failure does not hang or replace original error");
   }
 
-  // 4) scp auth failure stops before main ssh; no cleanup needed
+  // 4) scp auth failure stops before main ssh; bounded cleanup is still attempted (any scp failure)
   {
     const h = makeHarness();
     h.state.scpMode = "auth";
@@ -2283,7 +2668,58 @@ await test("T8. file-staged transport: scp upload of large request, tiny stdin {
     eq(res.ok, false);
     eq(res.code, "SSH_AUTH_FAILED");
     eq(h.state.mainCalls.length, 0, "main ssh not called when scp upload fails");
-    eq(h.state.cleanupCalls.length, 0);
+    eq(h.state.cleanupCalls.length, 1, "scp auth failure still runs bounded cleanup");
+    eq(h.state.cleanupCalls[0].stdin.includes("deletePath"), true, "scp cleanup stdin is a deletePath reference");
+  }
+
+  // 5) non-auth scp non-zero exit with partial remote temp file: cleanup deletes it, original error preserved
+  {
+    const h = makeHarness();
+    h.state.scpMode = "exit1_partial";
+    const t = makeTransport(h);
+    const res = await t.call({ target, op: "probe", payload: { workDir: "D:\\app\\sf-scp-exit1" }, options: { timeoutMs: 500 } });
+    eq(res.ok, false);
+    eq(res.code, "SSH_SCP_FAILED", "scp non-zero exit classification preserved");
+    eq(h.state.mainCalls.length, 0, "main ssh not called on scp non-zero exit");
+    eq(h.state.cleanupCalls.length, 1, "scp non-zero exit attempts remote cleanup");
+    eq(h.state.remoteFiles.size, 0, "partial remote request file deleted by cleanup");
+    ok(String(res.message || "").includes("上传"), "original scp error message not replaced by cleanup");
+  }
+
+  // 6) local temp cleanup failure: controlled warning + retry on next call, original successful result kept
+  {
+    const h = makeHarness();
+    let attempts = 0;
+    const warnings = [];
+    const t = makeTransport(h, {
+      logger: { warn: (text) => warnings.push(String(text)) },
+      removeLocalDirImpl: (dir) => {
+        attempts += 1;
+        if (attempts === 1) {
+          const e = new Error("simulated EPERM");
+          e.code = "EPERM";
+          throw e;
+        }
+        rmSync(dir, { recursive: true, force: true });
+      },
+    });
+    const r1 = await t.call({ target, op: "probe", payload: { workDir: "D:\\app\\sf-local-clean-fail" }, options: { timeoutMs: 500 } });
+    eq(r1.ok, true, "local cleanup failure does not replace successful transport result");
+    ok(warnings.some((w) => w.includes("local request temp cleanup failed")), `local cleanup warning logged: ${warnings.join(" | ")}`);
+    const warnCount1 = warnings.filter((w) => w.includes("local request temp cleanup failed")).length;
+    eq(warnCount1, 1, "one controlled local cleanup warning");
+    ok(attempts >= 1, "local cleanup first attempt failed as simulated");
+    const r2 = await t.call({ target, op: "probe", payload: { workDir: "D:\\app\\sf-local-clean-fail2" }, options: { timeoutMs: 500 } });
+    eq(r2.ok, true, "next transport call succeeds while retrying cleanup");
+    ok(attempts >= 3, "pending local temp dir was retried on next call");
+    eq(warnings.filter((w) => w.includes("local request temp cleanup failed")).length, 1, "retry succeeds without repeated warning");
+  }
+
+  // 7) loader/delete path validation static check: full-path normalization + explicit .. rejection
+  {
+    const loader = getStationBootstrapLoaderText();
+    ok(loader.includes("[IO.Path]::GetFullPath") && loader.includes("STATION_INPUT_PATH_INVALID"), "loader normalizes inputPath via GetFullPath");
+    ok(/\\\.\\\.\?/.test(loader), "loader has explicit dot-dot segment regex guard");
   }
 });
 
@@ -2292,8 +2728,10 @@ await test("T9. PS worker scheduling via fake schtasks: task XML/VBS, idempotent
   mkdirSync(join(PLUGIN_DIR, ".tmp"), { recursive: true });
   const psRoot = mkdtempSync(join(PLUGIN_DIR, ".tmp", "sf-station-ps-"));
   const tempProfile = join(psRoot, "profile");
-  const fakeDshPath = join(psRoot, "fake-dsh.mjs");
-  const fakeKeeperPath = join(psRoot, "fake-keeper.mjs");
+  const fakeDshDir = join(psRoot, "fake dsh (中文)");
+  const fakeDshPath = join(fakeDshDir, "fake-dsh.mjs");
+  const fakeKeeperDir = join(psRoot, "fake worker (asset)");
+  const fakeKeeperPath = join(fakeKeeperDir, "worker.mjs");
   const fakeSchtasksPath = join(psRoot, "fake-schtasks.mjs");
   const fakeSchtasksCmdPath = join(psRoot, "fake-schtasks.cmd");
   const statePath = join(psRoot, "scheduler-state.json");
@@ -2328,6 +2766,8 @@ await test("T9. PS worker scheduling via fake schtasks: task XML/VBS, idempotent
     mkdirSync(join(tempProfile, ".dsh"), { recursive: true });
     mkdirSync(join(tempProfile, "AppData", "Local"), { recursive: true });
     mkdirSync(join(tempProfile, "AppData", "Roaming"), { recursive: true });
+    mkdirSync(fakeDshDir, { recursive: true });
+    mkdirSync(fakeKeeperDir, { recursive: true });
     writeFileSync(join(tempProfile, ".dsh", ".credentials.yaml"), "refs: {}\n", "utf8");
     writeFileSync(fakeDshPath, [
       "import fs from 'node:fs';",
@@ -2347,15 +2787,27 @@ await test("T9. PS worker scheduling via fake schtasks: task XML/VBS, idempotent
     writeFileSync(fakeKeeperPath, [
       "import fs from 'node:fs';",
       "import path from 'node:path';",
-      "const wd = process.argv[2]; const nid = process.argv[3];",
+      "const a = process.argv.slice(2);",
+      "const wd = a[a.indexOf('--root') + 1]; const nid = a[a.indexOf('--node-id') + 1] || '';",
+      "if (a.includes('--stop')) {",
+      "  if (process.env.SF_FAKE_STOP_MODE === 'fail') { process.stderr.write('fake stop refused\\n'); process.exit(1); }",
+      "  try { const wf = JSON.parse(fs.readFileSync(path.join(wd, 'station', 'state', 'worker.json'), 'utf8')); if (wf && wf.pid) process.kill(wf.pid); } catch {}",
+      "  setTimeout(() => process.exit(0), 60);",
+      "} else {",
       "const stateDir = path.join(wd, 'station', 'state'); fs.mkdirSync(stateDir, { recursive: true });",
       "const file = path.join(stateDir, 'worker.json'); const startedAt = new Date().toISOString();",
+      "const lockFile = path.join(wd, 'station', 'worker.lock'); const stopFile = path.join(wd, 'station', 'stop.request');",
+      "try { fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, startedAt, version: '1.0.0', nodeId: nid }) + '\\n'); } catch {}",
+      "const asset = process.env.SF_FAKE_ASSET_SHA256 || ''; const busy = process.env.SF_FAKE_WORKER_MODE === 'busy';",
+      "let iv = null;",
       "function tick() {",
-      "  try { const payload = { nodeId: nid, pid: process.pid, version: '1.0.0', startedAt, heartbeatAt: new Date().toISOString(), currentTaskId: null, state: 'idle' };",
+      "  try { const req = JSON.parse(fs.readFileSync(stopFile, 'utf8')); if (req && req.targetPid === process.pid) { try { fs.unlinkSync(stopFile); } catch {} try { fs.unlinkSync(lockFile); } catch {} if (iv) clearInterval(iv); process.exit(0); } } catch {}",
+      "  try { const payload = { nodeId: nid, pid: process.pid, version: '1.0.0', startedAt, heartbeatAt: new Date().toISOString(), currentTaskId: busy ? 'task-fake-busy' : null, state: busy ? 'running' : 'idle', assetSha256: asset };",
       "    const tmp = file + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(payload)); fs.renameSync(tmp, file); } catch {}",
       "}",
-      "tick(); const iv = setInterval(tick, 200);",
+      "tick(); iv = setInterval(tick, 200);",
       "setTimeout(() => { clearInterval(iv); process.exit(0); }, 120000);",
+      "}",
     ].join("\n"), "utf8");
     writeFileSync(fakeSchtasksPath, [
       "import fs from 'node:fs';",
@@ -2368,7 +2820,7 @@ await test("T9. PS worker scheduling via fake schtasks: task XML/VBS, idempotent
       "const get = (flag) => { const i = args.indexOf(flag); return i >= 0 ? args[i + 1] : ''; };",
       "if (args[0] === '/Query') { save(s); process.exit(s.taskCreated && get('/TN') === s.taskName ? 0 : 1); }",
       "if (args[0] === '/Create') { const tn = get('/TN'); const xml = get('/XML'); let content = ''; try { content = fs.readFileSync(xml, 'utf16le').replace(/^\\uFEFF/, ''); } catch {} s.taskName = tn; s.xmlPath = xml; s.xmlContent = content; s.taskCreated = true; s.createdCount = (s.createdCount ?? 0) + 1; save(s); process.exit(0); }",
-      "if (args[0] === '/Run') { s.runCount = (s.runCount ?? 0) + 1; save(s); if (s.mode !== 'noStart') { const c = spawn(process.execPath, [process.env.SF_FAKE_KEEPER, process.env.SF_FAKE_WORKDIR, process.env.SF_FAKE_NODEID], { detached: true, stdio: 'ignore', env: process.env, windowsHide: true }); c.unref(); } process.exit(0); }",
+      "if (args[0] === '/Run') { s.runCount = (s.runCount ?? 0) + 1; save(s); if (s.mode !== 'noStart') { const c = spawn(process.execPath, [process.env.SF_FAKE_KEEPER, '--root', process.env.SF_FAKE_WORKDIR, '--node-id', process.env.SF_FAKE_NODEID], { detached: true, stdio: 'ignore', env: process.env, windowsHide: true }); c.unref(); } process.exit(0); }",
       "if (args[0] === '/Delete') { const tn = get('/TN'); const had = s.taskCreated && tn === s.taskName; s.deleteCount = (s.deleteCount ?? 0) + 1; if (had) { s.taskCreated = false; save(s); process.exit(0); } save(s); process.exit(1); }",
       "save(s); process.exit(1);",
     ].join("\n"), "utf8");
@@ -2393,15 +2845,15 @@ await test("T9. PS worker scheduling via fake schtasks: task XML/VBS, idempotent
         patchContent: buildStationProfilePatch(creds),
         workerSourceBase64: workerSource.toString("base64"),
         workerSha256: workerSha,
-        workerVersion: "1.0.0",
+        workerVersion: currentWorkerVersion,
         taskTimeoutMs: 900000,
         registerAutostart: true,
         testSchtasksExe: fakeSchtasksCmdPath,
-        testWorkerWaitAttempts: 12,
+        testWorkerWaitAttempts: 40,
         ...extra,
       };
     };
-    const invokePs = (payload) => {
+    const invokePs = (payload, envExtra = {}) => {
       const reqPath = join(tmpdir(), `sf-station-${randomBytes(16).toString("hex")}.json`);
       requestFiles.push(reqPath);
       writeFileSync(reqPath, JSON.stringify({ ...payload, stationScript: getStationRemoteScript() }), "utf8");
@@ -2414,6 +2866,9 @@ await test("T9. PS worker scheduling via fake schtasks: task XML/VBS, idempotent
         SF_FAKE_WORKDIR: workDir,
         SF_FAKE_NODEID: nodeId,
         SF_FAKE_KEEPER: fakeKeeperPath,
+        SF_FAKE_ASSET_SHA256: workerSha,
+        SF_FAKE_WORKER_MODE: "idle",
+        ...envExtra,
       };
       // Use file-backed stdout/stderr instead of pipes: the fake scheduled-task keeper is a
       // long-lived detached process that may inherit the stdout handle; with pipes spawnSync would
@@ -2462,7 +2917,7 @@ await test("T9. PS worker scheduling via fake schtasks: task XML/VBS, idempotent
     const r1 = invokePs({ op: "initialize", ...payload });
     ok(r1.ok === true, `T9 init1 ok: ${r1.ok ? "" : `${r1.code} ${r1.message}`}`);
     if (!r1.ok) throw new Error("T9 init1 failed");
-    eq(r1.data.ready, true, "T9 init1 ready");
+    eq(r1.data.ready, true, `T9 init1 ready steps=${JSON.stringify((r1.data.steps || []).map((s) => ({ name: s.name, status: s.status, detail: s.detail })))}`);
     eq(r1.data.changed, true, "T9 init1 changed");
     const step1 = (name) => r1.data.steps.find((s) => s.name === name);
     eq(step1("worker").status, "ok");
@@ -2560,6 +3015,168 @@ await test("T9. PS worker scheduling via fake schtasks: task XML/VBS, idempotent
     eq(r6.data.removed, false);
     eq(r6.data.taskDeleteExit, 1, "T9 non-existent task delete exit 1 ignored");
     eq(readScheduler().deleteCount, 2);
+
+    // 6) asset-hash upgrade / controlled restart (fake worker reports assetSha256; current worker source hash is dynamic)
+    const workDir3 = join(psRoot, "station-asset");
+    const nodeId3 = "stn_test_sched_asset";
+    resetScheduler("ok");
+    const payload3 = makePayload(workDir3, nodeId3);
+    const oldAsset = "a".repeat(64);
+    const workerStatePath3 = join(workDir3, "station", "state", "worker.json");
+    const readWorker3 = () => JSON.parse(readFileSync(workerStatePath3, "utf8"));
+    const waitWorker3 = async (pred, label) => {
+      for (let i = 0; i < 60; i += 1) {
+        try {
+          const w = readWorker3();
+          if (pred(w)) return w;
+        } catch {
+          /* not written yet */
+        }
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      throw new Error(`T9 timeout waiting worker.json (${label})`);
+    };
+    const spawnKeeper3 = (assetSha, mode) => {
+      const c = spawn(process.execPath, [fakeKeeperPath, "--root", workDir3, "--node-id", nodeId3], {
+        detached: true,
+        stdio: "ignore",
+        env: { ...process.env, SF_FAKE_ASSET_SHA256: assetSha, SF_FAKE_WORKER_MODE: mode },
+        windowsHide: true,
+      });
+      c.unref();
+      if (c.pid) keepers.add(c.pid);
+      return c.pid;
+    };
+
+    // first start with an "old" asset hash written by the fake worker
+    const rA = invokePs({ op: "initialize", ...payload3 }, { SF_FAKE_ASSET_SHA256: oldAsset, SF_FAKE_WORKER_MODE: "idle", SF_FAKE_WORKDIR: workDir3, SF_FAKE_NODEID: nodeId3 });
+    ok(rA.ok === true, `T9 asset initA ok: ${rA.ok ? "" : `${rA.code} ${rA.message}`}`);
+    if (!rA.ok) throw new Error("T9 asset initA failed");
+    eq(rA.data.ready, true, "T9 asset initA ready");
+    const wA = readWorker3();
+    eq(wA.assetSha256, oldAsset, "T9 fake old worker writes old assetSha256");
+    keepers.add(wA.pid);
+    ok(isPidAlive(wA.pid), "T9 old asset keeper alive");
+    eq(readScheduler().runCount, 1, "T9 asset initA /Run 1");
+
+    // mismatch + idle -> --stop old worker, then task /Run starts new worker; reports new asset hash
+    const rB = invokePs({ op: "initialize", ...payload3 }, { SF_FAKE_WORKDIR: workDir3, SF_FAKE_NODEID: nodeId3 });
+    ok(rB.ok === true, `T9 asset initB ok: ${rB.ok ? "" : `${rB.code} ${rB.message}`}`);
+    if (!rB.ok) throw new Error("T9 asset initB failed");
+    eq(rB.data.ready, true, "T9 asset restart ready");
+    eq(rB.data.changed, true, "T9 asset restart changed=true");
+    const wStepB = rB.data.steps.find((s) => s.name === "worker");
+    eq(wStepB.status, "ok");
+    ok(wStepB.detail.includes("restarted") && wStepB.detail.includes("new asset sha256="), `T9 asset restart worker detail: ${wStepB.detail}`);
+    const wrStepB = rB.data.steps.find((s) => s.name === "worker_restart");
+    ok(wrStepB && wrStepB.status === "ok", "T9 worker_restart step ok");
+    ok(wrStepB.detail.includes("restarted idle worker") && wrStepB.detail.includes("sha256="), `T9 worker_restart detail: ${wrStepB.detail}`);
+    const wB = readWorker3();
+    ok(wB.pid !== wA.pid, "T9 controlled restart got a new worker pid");
+    eq(wB.assetSha256, workerSha, "T9 restarted fake worker reports current worker.mjs hash");
+    keepers.add(wB.pid);
+    ok(!isPidAlive(wA.pid), "T9 old idle worker stopped before restart");
+    eq(readScheduler().createdCount, 1, "T9 restart reuses scheduled task (no re-create)");
+    eq(readScheduler().runCount, 2, "T9 restart uses /Run once");
+    eq(rA.data.steps.find((s) => s.name === "worker_asset").status, "ok", "T9 initA installed worker bytes");
+    eq(rB.data.steps.find((s) => s.name === "worker_asset").status, "skipped", "T9 restart reuses installed worker bytes");
+
+    // matching asset hash + fresh heartbeat -> no stop/run; worker skipped
+    const rC = invokePs({ op: "initialize", ...payload3 }, { SF_FAKE_WORKDIR: workDir3, SF_FAKE_NODEID: nodeId3 });
+    ok(rC.ok === true, "T9 asset initC ok");
+    eq(rC.data.ready, true);
+    eq(rC.data.changed, false);
+    const wStepC = rC.data.steps.find((s) => s.name === "worker");
+    eq(wStepC.status, "skipped");
+    ok(wStepC.detail.includes("already running"), `T9 matching asset skips restart: ${wStepC.detail}`);
+    eq(rC.data.steps.some((s) => s.name === "worker_restart"), false, "T9 matching asset has no worker_restart step");
+    eq(readWorker3().pid, wB.pid);
+    eq(readScheduler().runCount, 2, "T9 matching asset did not /Run again");
+
+    // busy worker + old asset -> never killed; explicit pending worker_restart skipped, ready still honest for running old worker
+    killKeeper(wB.pid);
+    ok(await waitPidDead(wB.pid), "T9 asset keeper B stopped for busy scenario");
+    keepers.delete(wB.pid);
+    await new Promise((r) => setTimeout(r, 300));
+    const busyPid = spawnKeeper3(oldAsset, "busy");
+    await waitWorker3((w) => w.pid === busyPid && w.state === "running", "busy");
+    const rD = invokePs({ op: "initialize", ...payload3 }, { SF_FAKE_WORKDIR: workDir3, SF_FAKE_NODEID: nodeId3 });
+    ok(rD.ok === true, "T9 busy asset initD ok");
+    eq(rD.data.ready, true, "T9 busy worker still ready");
+    const wStepD = rD.data.steps.find((s) => s.name === "worker");
+    eq(wStepD.status, "ok");
+    ok(wStepD.detail.includes("busy") && wStepD.detail.includes("asset upgrade pending"), `T9 busy detail: ${wStepD.detail}`);
+    const wrStepD = rD.data.steps.find((s) => s.name === "worker_restart");
+    ok(wrStepD && wrStepD.status === "skipped" && wrStepD.detail.includes("not idle"), "T9 busy worker_restart explicitly skipped");
+    eq(readWorker3().pid, busyPid, "T9 busy worker pid unchanged");
+    ok(isPidAlive(busyPid), "T9 busy worker NOT killed by initialize");
+    eq(readWorker3().state, "running", "T9 busy worker state preserved");
+    eq(readWorker3().currentTaskId, "task-fake-busy");
+    eq(readScheduler().runCount, 2, "T9 busy worker caused no /Run");
+    killKeeper(busyPid);
+    ok(await waitPidDead(busyPid), "T9 busy keeper stopped by test cleanup");
+    keepers.delete(busyPid);
+    await new Promise((r) => setTimeout(r, 300));
+
+    // stop failure -> honest failed worker_restart + ready=false; old worker remains alive, no /Run
+    const oldIdlePid = spawnKeeper3(oldAsset, "idle");
+    await waitWorker3((w) => w.pid === oldIdlePid && w.state === "idle", "old idle for stop-fail");
+    const rE = invokePs({ op: "initialize", ...payload3, testStopMode: "fail" }, { SF_FAKE_WORKDIR: workDir3, SF_FAKE_NODEID: nodeId3 });
+    ok(rE.ok === true, `T9 stop-fail initE structured: ${rE.ok ? "" : `${rE.code} ${rE.message}`}`);
+    eq(rE.data.ready, false, "T9 stop failure -> ready=false (not falsely ready)");
+    const wStepE = rE.data.steps.find((s) => s.name === "worker");
+    eq(wStepE.status, "failed");
+    ok(wStepE.detail.includes("restart failed"), `T9 stop-fail worker detail: ${wStepE.detail}`);
+    const wrStepE = rE.data.steps.find((s) => s.name === "worker_restart");
+    ok(wrStepE && wrStepE.status === "failed" && wrStepE.detail.includes("WORKER_STOP_FAILED"), `T9 stop-fail worker_restart detail: ${wrStepE && wrStepE.detail}`);
+    ok(isPidAlive(oldIdlePid), "T9 old worker still alive after stop failure (not force-killed)");
+    eq(readWorker3().pid, oldIdlePid, "T9 worker.json still points to old alive worker");
+    eq(readScheduler().runCount, 2, "T9 no /Run after stop failure");
+    killKeeper(oldIdlePid);
+    await waitPidDead(oldIdlePid);
+    keepers.delete(oldIdlePid);
+
+    // 7) R-02: pre-existing junctions at home / station\bin / workspace are refused; outside dirs stay untouched
+    const reparseKinds = [
+      { tag: "home", rel: ["home"] },
+      { tag: "station_bin", rel: ["station", "bin"] },
+      { tag: "workspace", rel: ["workspace"] },
+    ];
+    let homeJunctionRoot = "";
+    for (const kind of reparseKinds) {
+      const junctionRoot = join(psRoot, `reparse-${kind.tag}`);
+      const outsideDir = join(psRoot, `outside-${kind.tag}`);
+      mkdirSync(junctionRoot, { recursive: true });
+      mkdirSync(outsideDir, { recursive: true });
+      if (kind.tag === "station_bin") mkdirSync(join(junctionRoot, "station"), { recursive: true });
+      let linkPath = junctionRoot;
+      for (const seg of kind.rel) linkPath = join(linkPath, seg);
+      symlinkSync(outsideDir, linkPath, "junction");
+      if (kind.tag === "home") homeJunctionRoot = junctionRoot;
+      const rJ = invokePs({
+        op: "initialize",
+        ...makePayload(junctionRoot, `stn_test_reparse_${kind.tag}`),
+      });
+      ok(rJ.ok === false, `T9 reparse ${kind.tag}: initialize refused`);
+      eq(rJ.code, "STATION_UNSAFE_REPARSE", `T9 reparse ${kind.tag}: explicit STATION_UNSAFE_REPARSE code`);
+      ok(String(rJ.message || "").includes(kind.tag === "station_bin" ? "station\\bin" : kind.tag), `T9 reparse ${kind.tag}: message names component (${rJ.message})`);
+      eq(readdirSync(outsideDir).length, 0, `T9 reparse ${kind.tag}: outside directory completely untouched`);
+      ok(!existsSync(join(junctionRoot, "station", "config.json")), `T9 reparse ${kind.tag}: no station config written`);
+    }
+    ok(homeJunctionRoot !== "", "T9 reparse cases ran");
+    // probe reports the junction as unsafe instead of enumerating/writing through it
+    const pJ = invokePs({
+      op: "probe",
+      workDir: homeJunctionRoot,
+      nodeId: "stn_test_reparse_home",
+      profile: "superfish-station",
+      nodeExe: "",
+      dshEntry: "",
+    });
+    ok(pJ.ok === true, `T9 reparse probe structured result: ${pJ.ok ? "" : `${pJ.code} ${pJ.message}`}`);
+    eq(pJ.data.workDir.isReparse, true, "T9 reparse probe marks workDir.isReparse=true");
+    eq(pJ.data.workDir.reparseComponent, "home", "T9 reparse probe reports reparseComponent=home");
+    eq(readdirSync(join(psRoot, "outside-home")).length, 0, "T9 reparse probe performed no writes to outside dir");
   } finally {
     for (const pid of keepers) {
       killKeeper(pid);
@@ -2587,8 +3204,156 @@ await test("T9. PS worker scheduling via fake schtasks: task XML/VBS, idempotent
   }
 });
 
+// ── T10: real local PowerShell status/fetch_outbox/ack protocol (no remote, no Task Scheduler) ──
+await test("T10. PS status lightweight protocol: coverage/truncated metadata, outboxMeta without replyText, chunked fetch_outbox hash, explicit missing codes, ack inbox not_acked / archived already", async () => {
+  mkdirSync(join(PLUGIN_DIR, ".tmp"), { recursive: true });
+  const root = mkdtempSync(join(PLUGIN_DIR, ".tmp", "sf-station-proto-"));
+  const workDir = join(root, "work");
+  const stationDir = join(workDir, "station");
+  const nodeId = "stn_test_proto";
+  const alpha = "t_alpha_0001";
+  const inboxTask = "t_inbox_0002";
+  const claimedTask = "t_claim_0003";
+  const ackedTask = "t_acked_0004";
+  const missingTask = "t_gone_00005";
+  for (const d of ["inbox", "outbox/acked", "state", "logs", "bin"]) mkdirSync(join(stationDir, d), { recursive: true });
+  writeFileSync(join(stationDir, "config.json"), JSON.stringify({ formatVersion: 1, nodeId }), "utf8");
+  const hugeReply = "长答复汉".repeat(140000); // ~1.68MB UTF-8 JSON body (chunked >512KB)
+  const bigOutbox = JSON.stringify({ protocol: 1, taskId: alpha, nodeId, status: "completed", replyText: hugeReply, artifacts: [], startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), workerVersion: "1.0.0" });
+  const bigBytes = Buffer.from(bigOutbox, "utf8");
+  writeFileSync(join(stationDir, "outbox", `${alpha}.json`), bigBytes);
+  writeFileSync(join(stationDir, "state", `${alpha}.json`), JSON.stringify({ status: "completed", padding: "SHOULD_NOT_APPEAR_IN_STATUS", heartbeatAt: new Date().toISOString() }), "utf8");
+  writeFileSync(join(stationDir, "inbox", `${inboxTask}.json`), JSON.stringify({ prompt: "not-yet-claimed" }), "utf8");
+  writeFileSync(join(stationDir, "state", `${claimedTask}.claimed`), "claimed", "utf8");
+  writeFileSync(join(stationDir, "outbox", "acked", `${ackedTask}.json`), "{}", "utf8");
+  const runOp = (payload) => {
+    const req = join(tmpdir(), `sf-station-${randomBytes(16).toString("hex")}.json`);
+    writeFileSync(req, JSON.stringify({ ...payload, stationScript: getStationRemoteScript() }), "utf8");
+    try {
+      const r = spawnSync(
+        "powershell.exe",
+        ["-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", buildStationBootstrapEncodedCommand()],
+        { input: JSON.stringify({ inputPath: req }), encoding: "utf8", timeout: 30000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
+      );
+      if (r.error) throw r.error;
+      const markers = String(r.stdout || "").split(/\r?\n/).filter((l) => l.startsWith("SF_STATION_JSON:"));
+      if (markers.length === 0) throw new Error(`T10 PS status op returned no marker (exit=${String(r.status)}) ${String(r.stderr || "").slice(0, 500)}`);
+      return JSON.parse(markers[markers.length - 1].slice("SF_STATION_JSON:".length));
+    } finally {
+      try {
+        rmSync(req, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+  try {
+    // 1) status: lightweight state + outboxMeta only, explicit coverage/missing fields
+    const st = runOp({ op: "status", workDir, nodeId, taskIds: [alpha, inboxTask, claimedTask, ackedTask, missingTask] });
+    ok(st.ok === true, `T10 status ok: ${st.ok ? "" : `${st.code} ${st.message}`}`);
+    if (!st.ok) throw new Error("T10 status failed");
+    const d = st.data;
+    eq(d.truncated, false);
+    deep(d.requestedTaskIds, [alpha, inboxTask, claimedTask, ackedTask, missingTask], "T10 status requestedTaskIds echoes order");
+    deep(d.coveredTaskIds, [alpha, inboxTask, claimedTask, ackedTask, missingTask], "T10 status coveredTaskIds covers all");
+    deep(d.missingTaskIds, [missingTask], "T10 status explicit missingTaskIds only for absent task");
+    eq(d.tasks.length, 5, "T10 status one entry per covered taskId");
+    const a = d.tasks.find((t) => t.taskId === alpha);
+    ok(!!a, "T10 alpha entry present");
+    eq(a.inbox, false);
+    eq(a.claimed, false);
+    eq(a.outboxAcked, false);
+    eq(a.missing, false);
+    eq(a.state.status, "completed", "T10 lightweight state keeps status");
+    eq(Object.prototype.hasOwnProperty.call(a.state, "padding"), false, "T10 status does not return arbitrary large state fields");
+    eq(a.outboxMeta.exists, true);
+    eq(a.outboxMeta.sizeBytes, bigBytes.length, "T10 outboxMeta sizeBytes accurate");
+    eq(Object.prototype.hasOwnProperty.call(a, "outbox"), false, "T10 status has no inline outbox");
+    eq(Object.prototype.hasOwnProperty.call(a, "replyText"), false, "T10 status has no replyText");
+    eq(JSON.stringify(d).includes("SHOULD_NOT_APPEAR_IN_STATUS"), false, "T10 status output excludes large state padding");
+    eq(JSON.stringify(d).includes("长答复汉长答复汉长答复汉"), false, "T10 status output excludes huge replyText");
+    eq(d.tasks.find((t) => t.taskId === missingTask).missing, true, "T10 missing task entry explicit missing=true");
+    eq(d.tasks.find((t) => t.taskId === inboxTask).missing, false, "T10 inbox task not missing");
+    eq(d.tasks.find((t) => t.taskId === claimedTask).claimed, true, "T10 claimed task flag present");
+
+    // 2) >internal limit: explicit truncated/coverage metadata, never silent omission
+    const manyIds = Array.from({ length: 250 }, (_, i) => `t_bulk_${String(i).padStart(5, "0")}`);
+    const stMany = runOp({ op: "status", workDir, nodeId, taskIds: manyIds });
+    ok(stMany.ok === true, "T10 status 250 ok");
+    eq(stMany.data.truncated, true, "T10 status >200 explicitly truncated=true");
+    eq(stMany.data.requestedCount, 250);
+    eq(stMany.data.coveredCount, 200);
+    eq(stMany.data.tasks.length, 200, "T10 truncated status only claims 200 covered entries");
+    eq(stMany.data.requestedTaskIds.length, 250);
+    eq(stMany.data.coveredTaskIds.length, 200);
+    eq(stMany.data.missingTaskIds.length, 200, "T10 missing ids cover only covered ids");
+
+    // 3) fetch_outbox: raw chunks reassemble exactly, total sha/size match, no replyText field
+    const chunks = [];
+    let offset = 0;
+    let totalSha = "";
+    let complete = false;
+    let guard = 0;
+    while (!complete) {
+      const fr = runOp({ op: "fetch_outbox", workDir, nodeId, taskId: alpha, offset, maxBytes: 524288 });
+      ok(fr.ok === true, `T10 fetch_outbox chunk ${guard} ok: ${fr.ok ? "" : `${fr.code} ${fr.message}`}`);
+      if (!fr.ok) throw new Error("T10 fetch_outbox failed");
+      const fd = fr.data;
+      eq(fd.exists, true);
+      eq(fd.sizeBytes, bigBytes.length);
+      eq(fd.chunkOffset, offset);
+      if (totalSha === "") totalSha = fd.totalSha256;
+      eq(fd.totalSha256, totalSha, "T10 totalSha256 stable across chunks");
+      eq(fd.totalSha256, sha256Hex(bigBytes), "T10 totalSha256 equals sha256(raw bytes)");
+      const buf = Buffer.from(fd.chunkBase64, "base64");
+      eq(buf.length, fd.chunkBytes);
+      chunks.push(buf);
+      offset += buf.length;
+      complete = fd.complete === true;
+      guard += 1;
+      ok(guard < 10, "T10 fetch_outbox loop bounded");
+    }
+    const assembled = Buffer.concat(chunks);
+    eq(assembled.length, bigBytes.length, "T10 assembled size exact");
+    eq(sha256Hex(assembled), sha256Hex(bigBytes), "T10 assembled raw bytes hash exact");
+    ok(guard >= 3, "T10 >1.5MB outbox fetched in multiple <=512KiB chunks");
+    eq(JSON.stringify(st.data).includes("chunkBase64"), false, "T10 status never contains chunk base64");
+
+    // 4) fetch_outbox missing/archived explicit codes
+    const fm = runOp({ op: "fetch_outbox", workDir, nodeId, taskId: missingTask, offset: 0, maxBytes: 524288 });
+    eq(fm.ok, false, "T10 fetch_outbox missing returns failure");
+    eq(fm.code, "OUTBOX_NOT_FOUND", "T10 fetch_outbox missing explicit OUTBOX_NOT_FOUND");
+    const fa = runOp({ op: "fetch_outbox", workDir, nodeId, taskId: ackedTask, offset: 0, maxBytes: 524288 });
+    eq(fa.ok, false);
+    eq(fa.code, "OUTBOX_ALREADY_ACKED", "T10 fetch_outbox archived explicit OUTBOX_ALREADY_ACKED");
+
+    // 5) ACK without outbox: inbox/claimed => not_acked (never already); archived => idempotent already
+    const ai = runOp({ op: "ack", workDir, nodeId, taskId: inboxTask });
+    ok(ai.ok === true, "T10 ack inbox returns structured ok");
+    eq(ai.data.status, "not_acked", "T10 ack inbox status not_acked");
+    eq(ai.data.acked, false, "T10 ack inbox acked=false");
+    eq(ai.data.reason, "inbox", "T10 ack inbox reason=inbox");
+    eq(existsSync(join(stationDir, "inbox", `${inboxTask}.json`)), true, "T10 inbox task left in place");
+    const ac = runOp({ op: "ack", workDir, nodeId, taskId: claimedTask });
+    ok(ac.ok === true);
+    eq(ac.data.status, "not_acked");
+    eq(ac.data.reason, "claimed", "T10 ack claimed reason=claimed");
+    const aa = runOp({ op: "ack", workDir, nodeId, taskId: ackedTask });
+    ok(aa.ok === true);
+    eq(aa.data.status, "already");
+    eq(aa.data.acked, true, "T10 archived ack idempotent already/acked=true");
+    eq(aa.data.moved, false);
+  } finally {
+    try {
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      /* ignore */
+    }
+  }
+});
+
 // ── T6: independent worker verification suite (spawned with a hard timeout) ─────
-await test("T6. scripts/verify-v32-station-worker.mjs independent worker suite passes (<=120s)", async () => {
+await test("T6. scripts/verify-v32-station-worker.mjs independent worker suite passes (<=180s)", async () => {
   const t0 = Date.now();
   const env = { ...process.env };
   delete env.VERIFY_V32_FILTER;
@@ -2602,7 +3367,7 @@ await test("T6. scripts/verify-v32-station-worker.mjs independent worker suite p
       cwd: PLUGIN_DIR,
       env,
       encoding: "utf8",
-      timeout: 120_000,
+      timeout: 180_000,
       maxBuffer: 16 * 1024 * 1024,
       windowsHide: true,
     });

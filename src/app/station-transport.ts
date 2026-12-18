@@ -14,6 +14,7 @@ export type StationOp =
   | "initialize"
   | "enqueue"
   | "status"
+  | "fetch_outbox"
   | "fetch_artifact"
   | "ack"
   | "remove_autostart";
@@ -23,6 +24,7 @@ export const STATION_TRANSPORT_OPS: readonly StationOp[] = Object.freeze([
   "initialize",
   "enqueue",
   "status",
+  "fetch_outbox",
   "fetch_artifact",
   "ack",
   "remove_autostart",

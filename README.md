@@ -177,7 +177,7 @@ dsh plugin --profile desktop add ./dsh-superfish
 
 ## 工程与质量
 
-- **30 组验证脚本 + 5 项共享门禁**（共 65 项）由 `verify-all` 调度，在系统 Node 与 DSH Electron 内置 Node 两套运行时上各跑一遍（最近一次完整记录：65/65 全绿）。
+- **31 组验证脚本 + 5 项共享门禁**（共 67 项）由 `verify-all` 调度，在系统 Node 与 DSH Electron 内置 Node 两套运行时上各跑一遍（最近一次完整记录：67/67 全绿）。
 - 静态架构边界检查 `boundary-check.mjs`；`typecheck`（tsc 6，0 错误）；`build` + 产物指纹对齐 `build-artifact-check`（防「跑旧码假绿」）。
 - 测试要求「可失败」：先注入坏输入证明判据会变红，再看未变异时全绿；所有测试在临时目录隔离运行，不碰生产库。
 

@@ -120,8 +120,9 @@ function targetRecord(item: TargetDispatchReceipt): Record<string, unknown> {
 export function receiptMatchesTarget(item: TargetDispatchReceipt, match: ReceiptTargetMatch): boolean {
   const rec = targetRecord(item);
   if (match.taskId) {
-    if (typeof rec.taskId === "string" && rec.taskId === match.taskId) return true;
-    if (typeof rec.taskId === "string" && rec.taskId !== match.taskId) return false;
+    // Relay-side receipt repair/update is strictly keyed by taskId: never fall back to botId or
+    // membershipId (a local target for the same bot has no taskId and must never be touched).
+    return typeof rec.taskId === "string" && rec.taskId === match.taskId;
   }
   if (match.requestId) {
     if (typeof rec.requestId === "string" && rec.requestId !== match.requestId) return false;

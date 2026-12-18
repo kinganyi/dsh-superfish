@@ -1145,6 +1145,7 @@ async function main() {
       // ── ACK semantics after replied + terminal immutability + history survives node deletion ──
       const activeWithUnacked = expectOk(engine.listActiveStationTasks(), "listActiveStationTasks before ACK");
       ok(activeWithUnacked.some((t) => t.taskId === task.taskId), "replied but unacked task stays in active list");
+      ok(activeWithUnacked.some((t) => t.taskId === task2.taskId), "failed but unacked task stays in active list");
       const acked = expectOk(engine.updateStationTaskState(task.taskId, { ackedAt: nowIso() }, "station-relay"), "record ackedAt on replied task");
       eq(acked.status, "replied", "ACK keeps replied status");
       ok(STRICT_ISO_RE.test(String(acked.ackedAt)), "ackedAt stored");
@@ -1157,7 +1158,20 @@ async function main() {
       eq(expectOk(replayAfterAck, "replay after ACK").createdReply, false, "replay after ACK still createdReply=false");
       eq(Number(messageCount(dir)), beforeRecovery + 1, "replay after ACK inserted no new message");
 
-      // node deletion: only terminal tasks remain (task1 replied+acked, task2 failed+acked? unacked, task3 replied unacked)
+      // node deletion is refused while any replied/failed task is still unacked (acked_at IS NULL).
+      expectErr(engine.deleteRuntimeNode(node.nodeId, "owner"), "STATION_HAS_ACTIVE_TASKS", "delete refused while replied-unacked task3 exists");
+      ok(activeAfterAck.some((t) => t.taskId === task3.taskId), "replied-unacked task3 remains active after task1 ACK");
+      // task2 is failed and still unacked: must block deletion until acked.
+      const task2BeforeAck = expectOk(engine.getStationTask(task2.taskId), "read task2 before ACK");
+      eq(task2BeforeAck.status, "failed", "task2 failed");
+      eq(task2BeforeAck.ackedAt, null, "task2 is failed-unacked before ACK");
+      ok(activeAfterAck.some((t) => t.taskId === task2.taskId), "failed-unacked task2 remains active");
+      expectErr(engine.deleteRuntimeNode(node.nodeId, "owner"), "STATION_HAS_ACTIVE_TASKS", "delete refused while failed-unacked task2 exists");
+      expectOk(engine.updateStationTaskState(task3.taskId, { ackedAt: nowIso() }, "station-relay"), "ack replied task3");
+      expectErr(engine.deleteRuntimeNode(node.nodeId, "owner"), "STATION_HAS_ACTIVE_TASKS", "delete still refused with only failed-unacked task2");
+      expectOk(engine.updateStationTaskState(task2.taskId, { ackedAt: nowIso() }, "station-relay"), "ack failed task2");
+      ok(!expectOk(engine.listActiveStationTasks(), "listActiveStationTasks after terminal ACKs").some((t) => t.taskId === task2.taskId || t.taskId === task3.taskId), "acked terminal tasks leave active list");
+      // node deletion: only terminal tasks remain, all ACKed
       const delRes = engine.deleteRuntimeNode(node.nodeId, "owner");
       const deleted = expectOk(delRes, "delete node with only terminal history allowed");
       deep(deleted, { deleted: true, nodeId: node.nodeId }, "node delete result");

@@ -66,6 +66,7 @@ export const STATION_OP_TIMEOUTS_MS: Readonly<Record<StationOp, number>> = Objec
   initialize: 240_000,
   enqueue: 30_000,
   status: 30_000,
+  fetch_outbox: 60_000,
   fetch_artifact: 60_000,
   ack: 30_000,
   remove_autostart: 30_000,
@@ -90,6 +91,8 @@ export interface OpenSshTransportOptions {
   readonly tempQueryTimeoutMs?: number;
   readonly scpTimeoutMs?: number;
   readonly cleanupTimeoutMs?: number;
+  /** Test seam: replace the local temp-dir remover (default rmSync) to simulate cleanup failures. */
+  readonly removeLocalDirImpl?: (dir: string) => void;
 }
 
 const ENV_ALLOW_EXACT: ReadonlySet<string> = new Set(
@@ -337,6 +340,11 @@ const REMOTE_FAILURE_MESSAGES: Readonly<Record<string, string>> = Object.freeze(
   INVALID_STATION_ID: "驻点标识不合法",
   INVALID_STATION_PROFILE: "远端 profile 名称不合法",
   INVALID_STATION_WORK_DIR: "工作目录不合法",
+  OUTBOX_NOT_FOUND: "远端 outbox 不存在（结果可能尚未写出）",
+  OUTBOX_ALREADY_ACKED: "远端 outbox 已被 ACK 归档",
+  OUTBOX_TOO_LARGE: "远端 outbox 超过 32 MiB 协议上限，未自动丢弃",
+  INVALID_OUTBOX_RANGE: "远端 outbox 分块范围不合法",
+  INVALID_OUTBOX: "远端 outbox 结果格式不合法",
   STATION_INPUT_PATH_INVALID: "远端临时请求文件路径校验失败",
   STATION_INPUT_MISSING: "远端临时请求文件不存在（可能已被清理）",
   STATION_BOOTSTRAP_NO_SCRIPT: "远端引导缺少静态脚本",
@@ -469,6 +477,12 @@ export function createOpenSshTransport(options: OpenSshTransportOptions = {}): S
   /** Per-station serial tail: each call awaits the previous call's completion. */
   const tails = new Map<string, Promise<void>>();
   const remoteTempCache = new Map<string, string>();
+  const pendingLocalCleanupDirs = new Set<string>();
+  const removeLocalDirImpl =
+    options.removeLocalDirImpl ??
+    ((dir: string): void => {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 40 });
+    });
   const encodedCommand = buildStationBootstrapEncodedCommand();
   const tempQueryEncoded = buildStationTempQueryEncodedCommand();
   const deleteEncoded = buildStationDeleteEncodedCommand();
@@ -480,6 +494,24 @@ export function createOpenSshTransport(options: OpenSshTransportOptions = {}): S
       /* logging must never break transport */
     }
   };
+
+  /** Remove a local request temp dir; on failure retain it for a bounded retry on the next call. */
+  function removeLocalDir(dir: string): boolean {
+    try {
+      removeLocalDirImpl(dir);
+      pendingLocalCleanupDirs.delete(dir);
+      return true;
+    } catch (err) {
+      pendingLocalCleanupDirs.add(dir);
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      logWarn(`local request temp cleanup failed (will retry): ${typeof code === "string" ? code : "unknown_error"}`);
+      return false;
+    }
+  }
+
+  function retryPendingLocalCleanups(): void {
+    for (const dir of [...pendingLocalCleanupDirs]) removeLocalDir(dir);
+  }
 
   function killTree(child: ChildProcess | null): void {
     if (!child) return;
@@ -713,6 +745,7 @@ export function createOpenSshTransport(options: OpenSshTransportOptions = {}): S
       "远端 SSH 操作超时，已终止本机 ssh 进程树；未完成的任务保持原状态等待下轮幂等重试";
 
     if (signal?.aborted) return transportFailure("SSH_CANCELLED", "SSH 操作已取消");
+    retryPendingLocalCleanups();
 
     const scpPath = options.scpPath ?? resolveOpenSshTool("scp.exe", env);
     if (!scpPath) {
@@ -740,13 +773,10 @@ export function createOpenSshTransport(options: OpenSshTransportOptions = {}): S
     let localFile: string | null = null;
     const removeLocal = (): void => {
       if (localDir) {
-        try {
-          rmSync(localDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 40 });
-        } catch {
-          /* best effort */
-        }
+        const dir = localDir;
         localDir = null;
         localFile = null;
+        removeLocalDir(dir);
       }
     };
 
@@ -779,14 +809,15 @@ export function createOpenSshTransport(options: OpenSshTransportOptions = {}): S
       removeLocal();
       const scpRawFail = rawFailureOrNull(scpRaw, "上传驻点临时请求文件超时（SCP 未完成）");
       if (scpRawFail) {
-        if (!scpRawFail.ok && (scpRawFail.code === "SSH_TIMEOUT" || scpRawFail.code === "SSH_CANCELLED" || scpRawFail.code === "SSH_OUTPUT_OVERFLOW")) {
-          await cleanupRemoteRequest(target, sshPath, remotePath);
-        }
+        // Any scp failure may have left a partial/complete request file: attempt a bounded cleanup
+        // of our own unique temp name, preserving the original failure even if cleanup fails.
+        await cleanupRemoteRequest(target, sshPath, remotePath);
         logWarn(`${op} upload failed code=${scpRawFail.ok ? "?" : scpRawFail.code} node=${target.nodeId}`);
         return scpRawFail;
       }
       if (scpRaw.exitCode !== 0) {
         const scpFail = classifyScpFailure(scpRaw.exitCode, scpRaw.stderr);
+        await cleanupRemoteRequest(target, sshPath, remotePath);
         logWarn(`${op} upload failed code=${scpFail.ok ? "?" : scpFail.code} node=${target.nodeId}`);
         return scpFail;
       }

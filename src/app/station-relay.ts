@@ -25,7 +25,7 @@
  *    further DB write; in-flight tasks are never marked failed because of a local shutdown.
  */
 import { createHash, randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import type { CallAttributionOptions, EngineForRuntime } from "../domain/engine.ts";
 import {
@@ -50,6 +50,8 @@ import {
 export const STATION_ARTIFACT_MAX_FILE_BYTES = 8 * 1024 * 1024;
 export const STATION_ARTIFACT_MAX_FILES = 20;
 export const STATION_ARTIFACT_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
+export const STATION_OUTBOX_MAX_BYTES = 32 * 1024 * 1024;
+export const STATION_OUTBOX_CHUNK_BYTES = 524288;
 export const STATION_RELAY_ACTIVE_POLL_MS = 10_000;
 export const STATION_RELAY_IDLE_POLL_MS = 45_000;
 export const STATION_RELAY_MAX_BACKOFF_MS = 60_000;
@@ -161,17 +163,28 @@ function sanitizeRemoteCode(raw: unknown, fallback: string): string {
   return fallback;
 }
 
-export function composeStationReplyBody(replyText: string, artifacts: readonly StationTaskArtifact[]): string {
-  if (artifacts.length === 0) return replyText;
-  const lines: string[] = ["", "", "---", "产物回传："];
-  for (const a of artifacts) {
-    const relPath = typeof a.relPath === "string" ? a.relPath : "(unknown)";
-    const size = typeof a.sizeBytes === "number" ? a.sizeBytes : 0;
-    const sha = typeof a.sha256 === "string" ? a.sha256 : "";
-    if (typeof a.localPath === "string" && a.localPath.length > 0) {
-      lines.push(`- \`${relPath}\` → 已回传：\`${a.localPath}\`（${size} 字节，sha256 ${sha.slice(0, 12)}…）`);
-    } else {
-      lines.push(`- \`${relPath}\` → 未回传：${typeof a.localError === "string" && a.localError ? a.localError : "保留在远端工作目录"}（${size} 字节）`);
+export function composeStationReplyBody(
+  replyText: string,
+  artifacts: readonly StationTaskArtifact[],
+  artifactsWarning?: string,
+): string {
+  const warning = typeof artifactsWarning === "string" ? artifactsWarning.trim() : "";
+  if (artifacts.length === 0 && warning.length === 0) return replyText;
+  const lines: string[] = ["", "", "---"];
+  if (warning.length > 0) {
+    lines.push(`产物清单未生成：${warning}；任务答复仍完整回传`);
+  }
+  if (artifacts.length > 0) {
+    lines.push("产物回传：");
+    for (const a of artifacts) {
+      const relPath = typeof a.relPath === "string" ? a.relPath : "(unknown)";
+      const size = typeof a.sizeBytes === "number" ? a.sizeBytes : 0;
+      const sha = typeof a.sha256 === "string" ? a.sha256 : "";
+      if (typeof a.localPath === "string" && a.localPath.length > 0) {
+        lines.push(`- \`${relPath}\` → 已回传：\`${a.localPath}\`（${size} 字节，sha256 ${sha.slice(0, 12)}…）`);
+      } else {
+        lines.push(`- \`${relPath}\` → 未回传：${typeof a.localError === "string" && a.localError ? a.localError : "保留在远端工作目录"}（${size} 字节）`);
+      }
     }
   }
   return `${replyText}\n${lines.join("\n")}`;
@@ -412,6 +425,9 @@ export class StationRelay {
       else defaultStatus = "queued";
       const withStatus: Partial<TargetDispatchReceipt> = {
         ...patch,
+        taskId: task.taskId,
+        ...(task.nodeId ? { nodeId: task.nodeId } : {}),
+        nodeName: task.nodeName,
         ...(patch.remoteState === undefined ? { remoteState: task.status } : {}),
         ...(patch.status === undefined ? { status: defaultStatus } : {}),
       };
@@ -445,15 +461,66 @@ export class StationRelay {
     }
   }
 
-  private countPending(nodeId: string): number {
+  /**
+   * Terminal receipt recovery (crash window after reply/failure commit, before receipt write).
+   * Runs on every enabled-node poll without contacting the remote; strictly matches target by
+   * taskId (never by botId fallback), preserves other targets/detail fields and never re-replies.
+   */
+  private reconcileTerminalReceipts(nodeId: string): void {
     try {
       const res = this.engine.listStationTasks({ nodeId, limit: 200 });
+      if (!res.ok) return;
+      for (const t of res.data) {
+        if (t.nodeId !== nodeId) continue;
+        if (t.status !== "replied" && t.status !== "failed") continue;
+        const msgRes = this.engine.getRoomMessage(t.roomMessageId);
+        if (!msgRes.ok || !msgRes.data) continue;
+        const detail = isPlainStationRecord(msgRes.data.deliveryDetail) ? msgRes.data.deliveryDetail : {};
+        const targets = Array.isArray(detail.targets) ? detail.targets : [];
+        let rec: Record<string, unknown> | null = null;
+        for (const item of targets) {
+          if (isPlainStationRecord(item) && item.taskId === t.taskId) {
+            rec = item;
+            break;
+          }
+        }
+        let satisfied = false;
+        if (rec) {
+          if (t.status === "replied") {
+            satisfied = rec.status === "delivered" && rec.remoteState === "replied" && rec.taskId === t.taskId;
+          } else {
+            satisfied =
+              rec.status === "failed"
+              && rec.remoteState === "failed"
+              && rec.taskId === t.taskId
+              && rec.code === (t.errorCode || "STATION_TASK_FAILED");
+          }
+          if (satisfied && t.nodeId !== null && rec.nodeId !== t.nodeId) satisfied = false;
+          if (satisfied && t.nodeName && rec.nodeName !== t.nodeName) satisfied = false;
+        }
+        if (satisfied) continue;
+        if (t.status === "replied") {
+          this.patchReceipt(t, { status: "delivered", remoteState: "replied" });
+        } else {
+          const code = t.errorCode || "STATION_TASK_FAILED";
+          this.patchReceipt(t, {
+            status: "failed",
+            remoteState: "failed",
+            code,
+            reason: clipText(t.errorDetail || t.lastError || "远端任务失败", 200),
+          });
+        }
+      }
+    } catch (err) {
+      this.warn(`terminal receipt reconciliation failed for node ${nodeId}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private countPending(nodeId: string): number {
+    try {
+      const res = this.engine.listActiveStationTasks();
       if (!res.ok) return 0;
-      return res.data.filter((t) => {
-        if (t.nodeId !== nodeId) return false;
-        if (t.status === "queued" || t.status === "submitted" || t.status === "accepted" || t.status === "running" || t.status === "completed") return true;
-        return (t.status === "replied" || t.status === "failed") && t.ackedAt === null;
-      }).length;
+      return res.data.filter((t) => t.nodeId === nodeId).length;
     } catch {
       return 0;
     }
@@ -636,6 +703,193 @@ export class StationRelay {
     return true;
   }
 
+  /**
+   * Lightweight batched status fetch. The host splits requests into chunks (<=40 taskIds) and each
+   * remote response must explicitly cover every requested id; truncated/incomplete coverage is
+   * resolved by recursively splitting the batch, never by silently treating omitted ids as lost.
+   */
+  private async fetchRemoteStatusEntries(
+    node: RuntimeNodeView,
+    taskIds: readonly string[],
+    ctrl: AbortController,
+  ): Promise<
+    | { readonly ok: true; readonly entries: Map<string, Record<string, unknown>> }
+    | { readonly ok: false; readonly failure: string; readonly message: string }
+  > {
+    type EntriesResult =
+      | { readonly ok: true; readonly entries: Map<string, Record<string, unknown>> }
+      | { readonly ok: false; readonly failure: string; readonly message: string };
+    const target = stationTargetFromNode(node);
+    const fetchBatch = async (ids: readonly string[]): Promise<EntriesResult> => {
+      if (ids.length === 0) return { ok: true, entries: new Map() };
+      let res: StationTransportResult;
+      try {
+        res = await this.transport.call({
+          target,
+          op: "status",
+          payload: { workDir: node.workDir, nodeId: node.nodeId, taskIds: [...ids] },
+          options: { signal: ctrl.signal, timeoutMs: this.statusTimeoutMs },
+        });
+      } catch (err) {
+        res = { ok: false, code: "REMOTE_SCRIPT_ERROR", message: err instanceof Error ? err.message : String(err) };
+      }
+      if (this.disposed) return { ok: false, failure: "disposed", message: "relay disposed" };
+      if (!res.ok) return { ok: false, failure: `status:${res.code}`, message: res.message };
+      const rawTasks = Array.isArray(res.data.tasks) ? res.data.tasks : [];
+      const entries = new Map<string, Record<string, unknown>>();
+      const idSet = new Set(ids);
+      for (const item of rawTasks) {
+        if (isPlainStationRecord(item) && typeof item.taskId === "string" && idSet.has(item.taskId)) {
+          entries.set(item.taskId, item);
+        }
+      }
+      const covered =
+        Array.isArray(res.data.coveredTaskIds)
+          ? new Set(res.data.coveredTaskIds.filter((x): x is string => typeof x === "string"))
+          : null;
+      const uncovered = ids.filter((id) => !entries.has(id) && !(covered !== null && covered.has(id)));
+      const truncated = res.data.truncated === true;
+      if ((truncated || uncovered.length > 0) && ids.length > 1) {
+        if (this.disposed) return { ok: false, failure: "disposed", message: "relay disposed" };
+        const mid = Math.ceil(ids.length / 2);
+        const left = await fetchBatch(ids.slice(0, mid));
+        if (!left.ok) return left;
+        if (this.disposed) return { ok: false, failure: "disposed", message: "relay disposed" };
+        const right = await fetchBatch(ids.slice(mid));
+        if (!right.ok) return right;
+        return { ok: true, entries: new Map([...left.entries, ...right.entries]) };
+      }
+      if (truncated || uncovered.length > 0) {
+        return {
+          ok: false,
+          failure: truncated ? "status:TRUNCATED" : "status:COVERAGE_INCOMPLETE",
+          message: "remote status did not cover the requested taskId",
+        };
+      }
+      return { ok: true, entries };
+    };
+    const out = new Map<string, Record<string, unknown>>();
+    for (let i = 0; i < taskIds.length; i += 40) {
+      const chunk = taskIds.slice(i, i + 40);
+      const r = await fetchBatch(chunk);
+      if (!r.ok) return r;
+      for (const [id, item] of r.entries) out.set(id, item);
+      if (this.disposed) return { ok: false, failure: "disposed", message: "relay disposed" };
+    }
+    return { ok: true, entries: out };
+  }
+
+  /**
+   * Fetch the full outbox JSON in raw-byte chunks (`fetch_outbox`) and verify total size + SHA-256
+   * and UTF-8 JSON before delegating to the existing outbox validator.
+   */
+  private async fetchAndHandleOutbox(
+    task: StationTaskView,
+    node: RuntimeNodeView,
+    ctrl: AbortController,
+    s: { fetched: number; replied: number; failed: number; acked: number; artifactsFetched: number },
+    errors: string[],
+  ): Promise<void> {
+    if (this.disposed) return;
+    let offset = 0;
+    let size = -1;
+    let totalSha = "";
+    let complete = false;
+    let guard = 0;
+    const chunks: Buffer[] = [];
+    const chunkSize = STATION_OUTBOX_CHUNK_BYTES;
+    while (!complete) {
+      if (this.disposed) return;
+      let res: StationTransportResult;
+      try {
+        res = await this.transport.call({
+          target: stationTargetFromNode(node),
+          op: "fetch_outbox",
+          payload: { workDir: node.workDir, nodeId: node.nodeId, taskId: task.taskId, offset, maxBytes: chunkSize },
+          options: { signal: ctrl.signal, timeoutMs: this.fetchTimeoutMs },
+        });
+      } catch (err) {
+        res = { ok: false, code: "REMOTE_SCRIPT_ERROR", message: err instanceof Error ? err.message : String(err) };
+      }
+      if (this.disposed) return;
+      if (!res.ok) {
+        if (res.code === "OUTBOX_NOT_FOUND" || res.code === "OUTBOX_ALREADY_ACKED") {
+          errors.push(`${task.taskId}:outbox:${res.code}`);
+          this.warn(`outbox unavailable during fetch for task ${task.taskId}: ${res.code}`);
+          return; // transient/race: keep local task state, never ACK or fail on this alone
+        }
+        if (res.code === "OUTBOX_TOO_LARGE") {
+          errors.push(`${task.taskId}:outbox:${res.code}`);
+          this.updateTask(task.taskId, {
+            lastError: clipText(`远端 outbox 超过协议上限（${res.message}），未自动丢弃结果，请人工检查`, 600),
+          }, errors);
+          return; // explicit error, do NOT fail+ACK/lose the result
+        }
+        errors.push(`${task.taskId}:outbox:${res.code}`);
+        this.updateTask(task.taskId, {
+          lastError: clipText(`拉取远端 outbox 失败（${res.code}）：${res.message}`, 600),
+        }, errors);
+        return;
+      }
+      const d = res.data;
+      const chunkOffset = Number(d.chunkOffset);
+      const chunkBytes = Number(d.chunkBytes);
+      const totalBytes = Number(d.sizeBytes);
+      const sha = typeof d.totalSha256 === "string" ? d.totalSha256.toLowerCase() : "";
+      const b64 = typeof d.chunkBase64 === "string" ? d.chunkBase64 : "";
+      if (
+        !Number.isFinite(totalBytes)
+        || totalBytes < 0
+        || totalBytes > STATION_OUTBOX_MAX_BYTES
+        || !/^[0-9a-f]{64}$/.test(sha)
+        || chunkOffset !== offset
+        || !Number.isInteger(chunkBytes)
+        || chunkBytes < 0
+      ) {
+        await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端 outbox 分块元数据不合法", ctrl, s, errors, true);
+        return;
+      }
+      if (size < 0) {
+        size = totalBytes;
+        totalSha = sha;
+      } else if (size !== totalBytes || totalSha !== sha) {
+        await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端 outbox 分块之间的大小/SHA-256 不一致", ctrl, s, errors, true);
+        return;
+      }
+      const buf = Buffer.from(b64, "base64");
+      if (buf.length !== chunkBytes) {
+        await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端 outbox 分块长度不匹配", ctrl, s, errors, true);
+        return;
+      }
+      chunks.push(buf);
+      offset += buf.length;
+      complete = d.complete === true;
+      if (offset > size || (complete ? offset !== size : (buf.length === 0 || offset >= size))) {
+        await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端 outbox 分块序列不完整", ctrl, s, errors, true);
+        return;
+      }
+      guard += 1;
+      if (guard > Math.ceil(Math.max(1, size) / chunkSize) + 4) {
+        await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端 outbox 分块次数异常", ctrl, s, errors, true);
+        return;
+      }
+    }
+    const full = Buffer.concat(chunks);
+    const actualSha = createHash("sha256").update(full).digest("hex");
+    if (full.length !== size || actualSha !== totalSha) {
+      await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端 outbox 总 SHA-256 校验失败", ctrl, s, errors, true);
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(full.toString("utf8"));
+    } catch {
+      await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端 outbox 不是合法 UTF-8 JSON", ctrl, s, errors, true);
+      return;
+    }
+    await this.handleOutbox(task, node, parsed, ctrl, s, errors);
+  }
+
   private async internalPollStation(nodeId: string, force: boolean): Promise<StationPollSummary> {
     const s: { -readonly [K in keyof StationPollSummary]: StationPollSummary[K] } & { errors: string[] } = {
       ...emptySummary(nodeId),
@@ -662,19 +916,15 @@ export class StationRelay {
     };
 
     try {
-      // ── Load active tasks (+ failed rows whose remote outbox has not been ACKed yet) ──
-      const byId = new Map<string, StationTaskView>();
+      // Repair terminal receipts first even when there are no due/active tasks or no SSH needed.
+      this.reconcileTerminalReceipts(nodeId);
+      if (this.disposed) return finish("disposed");
+      // ── Load ALL active tasks (nonterminal + replied/failed awaiting ACK); never a latest-200 window ──
       const activeRes = this.engine.listActiveStationTasks();
-      if (activeRes.ok) {
-        for (const t of activeRes.data) if (t.nodeId === nodeId) byId.set(t.taskId, t);
-      }
-      const listRes = this.engine.listStationTasks({ nodeId, limit: 200 });
-      if (listRes.ok) {
-        for (const t of listRes.data) {
-          if (t.nodeId === nodeId && t.status === "failed" && t.ackedAt === null) byId.set(t.taskId, t);
-        }
-      }
-      let tasks = [...byId.values()].sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
+      if (!activeRes.ok) errors.push(`active:${activeRes.code}`);
+      const tasks = (activeRes.ok ? activeRes.data : [])
+        .filter((t) => t.nodeId === nodeId)
+        .sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : 0));
       const due = tasks.filter((t) => this.isDue(t, force));
       if (due.length === 0) return finish(tasks.length > 0 ? "backoff" : "idle");
 
@@ -766,9 +1016,12 @@ export class StationRelay {
       if (this.disposed) return finish("disposed");
 
       // ── 2) refresh local state; determine which tasks need a remote status/ACK ──
-      const freshRes = this.engine.listStationTasks({ nodeId, limit: 200 });
+      const freshRes = this.engine.listActiveStationTasks();
       if (freshRes.ok) current = freshRes.data.filter((t) => t.nodeId === nodeId);
-      else current = tasks;
+      else {
+        current = tasks;
+        errors.push(`active:${freshRes.code}`);
+      }
       const isNeeded = (t: StationTaskView): boolean => {
         if (t.status === "queued") return false;
         if (t.status === "failed" || t.status === "replied") return t.ackedAt === null;
@@ -780,34 +1033,24 @@ export class StationRelay {
       const statusTasks = needed.filter((t) => t.status !== "replied" && t.status !== "failed");
       const remoteById = new Map<string, Record<string, unknown>>();
       if (statusTasks.length > 0) {
-        let stRes: StationTransportResult;
-        try {
-          stRes = await this.transport.call({
-            target,
-            op: "status",
-            payload: { workDir: node.workDir, nodeId, taskIds: statusTasks.map((t) => t.taskId) },
-            options: { signal: ctrl.signal, timeoutMs: this.statusTimeoutMs },
-          });
-        } catch (err) {
-          stRes = { ok: false, code: "REMOTE_SCRIPT_ERROR", message: err instanceof Error ? err.message : String(err) };
-        }
+        const stBatch = await this.fetchRemoteStatusEntries(node, statusTasks.map((t) => t.taskId), ctrl);
         if (this.disposed) return finish("disposed");
-        if (!stRes.ok) {
-          errors.push(`status:${stRes.code}`);
+        if (!stBatch.ok) {
+          errors.push(stBatch.failure);
+          const failCode = stBatch.failure.startsWith("status:") ? stBatch.failure.slice("status:".length) : stBatch.failure;
           const next = this.iso(this.now() + this.backoffMs(Math.max(0, ...statusTasks.map((t) => t.attempts))));
           for (const t of statusTasks) {
             if (t.status === "submitted" || t.status === "accepted" || t.status === "running" || t.status === "completed") {
               this.updateTask(t.taskId, {
-                lastError: clipText(`状态查询失败（${stRes.code}）：${stRes.message}`, 600),
+                lastError: clipText(`状态查询失败（${failCode}）：${stBatch.message}`, 600),
                 nextRetryAt: next,
               }, errors);
             }
           }
           return finish();
         }
-        const rawTasks = Array.isArray(stRes.data.tasks) ? stRes.data.tasks : [];
-        for (const item of rawTasks) {
-          if (isPlainStationRecord(item) && typeof item.taskId === "string") remoteById.set(item.taskId, item);
+        for (const [tid, item] of stBatch.entries) {
+          remoteById.set(tid, item);
         }
       }
 
@@ -827,9 +1070,14 @@ export class StationRelay {
           );
           continue;
         }
-        const hasOutbox = remote.outbox !== undefined && remote.outbox !== null;
-        if (hasOutbox) {
+        const legacyInlineOutbox = remote.outbox !== undefined && remote.outbox !== null;
+        if (legacyInlineOutbox) {
           await this.handleOutbox(task, node, remote.outbox, ctrl, s, errors);
+          continue;
+        }
+        const outboxMeta = isPlainStationRecord(remote.outboxMeta) ? remote.outboxMeta : null;
+        if (outboxMeta && outboxMeta.exists === true) {
+          await this.fetchAndHandleOutbox(task, node, ctrl, s, errors);
           continue;
         }
         if (task.status === "completed") {
@@ -859,8 +1107,16 @@ export class StationRelay {
           }
           if (rawState === "failed") {
             const stErr = isPlainStationRecord(state.error) ? state.error : {};
-            const code = sanitizeRemoteCode(stErr.code, "WORKER_FAILED");
-            const detail = typeof stErr.message === "string" && stErr.message.trim() ? stErr.message : "远端 worker 报告任务失败";
+            const code = sanitizeRemoteCode(
+              stErr.code ?? state.errorCode,
+              "WORKER_FAILED",
+            );
+            const detail =
+              typeof stErr.message === "string" && stErr.message.trim()
+                ? stErr.message
+                : typeof state.errorMessage === "string" && state.errorMessage.trim()
+                  ? state.errorMessage
+                  : "远端 worker 报告任务失败";
             await this.failTask(task, node, code, clipText(detail, 500), ctrl, s, errors, true);
             continue;
           }
@@ -873,7 +1129,7 @@ export class StationRelay {
           }
           continue;
         }
-        if (remote.inbox === true) {
+        if (remote.inbox === true || remote.claimed === true) {
           if (task.status === "queued") {
             // Defensive: a previous enqueue confirmed the remote inbox but the local DB write was lost.
             const u = this.updateTask(task.taskId, { status: "submitted", attempts: task.attempts + 1, lastError: "", nextRetryAt: null }, errors);
@@ -888,7 +1144,11 @@ export class StationRelay {
           await this.failTask(task, node, "STATION_RESULT_LOST", "远端结果已被 ACK 但本地尚未回复，无法补回结果", ctrl, s, errors, true);
           continue;
         }
-        // No inbox/state/outbox records at all: never re-execute an accepted/submitted task.
+        // If the authoritative batch explicitly reports a record exists (e.g. unreadable oversized
+        // state) we must NOT treat it as lost; wait for a future poll.
+        if (remote.missing === false) continue;
+        // Only after full batch coverage and confirmed missing status: never re-execute, mark lost
+        // after the grace threshold.
         const anchor = Date.parse(task.updatedAt || task.submittedAt || task.createdAt);
         if (Number.isFinite(anchor) && this.now() - anchor > this.lostAfterMs) {
           await this.failTask(
@@ -931,6 +1191,12 @@ export class StationRelay {
     if (this.disposed) return false;
     if (!res.ok) {
       errors.push(`${task.taskId}:ack:${res.code}`);
+      return false;
+    }
+    const ackData = isPlainStationRecord(res.data) ? res.data : {};
+    const ackStatus = typeof ackData.status === "string" ? ackData.status : "";
+    if (ackData.acked === false || ackStatus === "not_acked" || ackStatus === "not_found" || ackStatus === "missing") {
+      errors.push(`${task.taskId}:ack:${ackStatus || "not_acked"}${typeof ackData.reason === "string" && ackData.reason ? `:${ackData.reason}` : ""}`);
       return false;
     }
     const updated = this.updateTask(task.taskId, { ackedAt: this.iso() }, errors);
@@ -1029,6 +1295,10 @@ export class StationRelay {
       }
     }
     if (this.disposed) return;
+    const artifactsWarning =
+      isPlainStationRecord(outboxRaw) && typeof outboxRaw.artifactsWarning === "string"
+        ? clipText(outboxRaw.artifactsWarning.trim(), 500)
+        : "";
     const resultJson: Record<string, unknown> = {
       protocol: 1,
       status: "completed",
@@ -1037,8 +1307,9 @@ export class StationRelay {
       ...(ob.startedAt ? { startedAt: ob.startedAt } : {}),
       ...(ob.finishedAt ? { finishedAt: ob.finishedAt } : {}),
       artifactCount: artifacts.length,
+      ...(artifactsWarning ? { artifactsWarning } : {}),
     };
-    const body = composeStationReplyBody(ob.replyText, artifacts);
+    const body = composeStationReplyBody(ob.replyText, artifacts, artifactsWarning);
     await this.finalizeReply(task, node, ob.replyText, body, resultJson, artifacts, ob.sessionId, ctrl, s, errors);
   }
 
@@ -1050,7 +1321,8 @@ export class StationRelay {
     errors: string[],
   ): Promise<void> {
     const artifacts = task.artifacts;
-    const body = composeStationReplyBody(task.resultText, artifacts);
+    const warning = typeof task.resultJson.artifactsWarning === "string" ? task.resultJson.artifactsWarning : "";
+    const body = composeStationReplyBody(task.resultText, artifacts, warning);
     await this.finalizeReply(task, node, task.resultText, body, task.resultJson, artifacts, task.sessionId, ctrl, s, errors);
   }
 
@@ -1197,8 +1469,22 @@ export class StationRelay {
       } catch {
         existing = null;
       }
-      if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
-        return { ok: false, localError: "本地目标已存在且不是普通文件（拒绝跟随符号链接），未覆盖" };
+      if (existing) {
+        if (existing.isSymbolicLink() || !existing.isFile()) {
+          return { ok: false, localError: "本地目标已存在且不是普通文件（拒绝跟随符号链接），未覆盖" };
+        }
+        let existingBytes: Buffer;
+        try {
+          existingBytes = readFileSync(dest);
+        } catch {
+          return { ok: false, localError: "读取已有本地普通文件失败，不覆盖已有文件" };
+        }
+        const existingSha = createHash("sha256").update(existingBytes).digest("hex");
+        if (existingBytes.length === meta.sizeBytes && existingSha === meta.sha256) {
+          // Same verified content already present: idempotent success, do not rewrite.
+          return { ok: true, localPath: dest };
+        }
+        return { ok: false, localError: "本地目标已存在不同内容的普通文件，不覆盖已有文件（保留原文件）" };
       }
       const tmp = `${dest}.tmp-${randomBytes(6).toString("hex")}`;
       writeFileSync(tmp, full, { mode: 0o600 });

@@ -49,6 +49,40 @@ function Test-Reparse([string]$path) {
   } catch { return $false }
 }
 
+function Find-ReparseComponent([string]$root, [string]$rel) {
+  if ([string]::IsNullOrEmpty($rel)) { if (Test-Reparse $root) { return '.' }; return '' }
+  $cur = $root
+  $acc = ''
+  foreach ($seg in @($rel.Split([char]92))) {
+    if ($seg -eq '') { continue }
+    if ($acc -eq '') { $acc = $seg } else { $acc = $acc + '\' + $seg }
+    $cur = Join-Path $cur $seg
+    try {
+      $it = Get-Item -LiteralPath $cur -Force -ErrorAction Stop
+      if (($it.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { return $acc }
+    } catch { break }
+  }
+  return ''
+}
+
+function Get-StationReparseHit([string]$root, [string]$profile) {
+  # Check workDir root and every existing component we will read/write (no following of junctions).
+  if ([System.IO.Directory]::Exists($root) -or [System.IO.File]::Exists($root)) {
+    if (Test-Reparse $root) { return '.' }
+  }
+  $rels = @(
+    'station', 'station\bin', 'station\inbox', 'station\outbox', 'station\outbox\acked', 'station\state', 'station\logs',
+    'station\config.json', 'station\bin\worker.mjs', 'station\bin\start-worker-hidden.vbs', 'station\bin\worker-task.xml',
+    'workspace', 'home', 'home\profiles', ('home\profiles\' + $profile),
+    ('home\profiles\' + $profile + '\package.json'), ('home\profiles\' + $profile + '\cordis.patch.yml')
+  )
+  foreach ($rel in $rels) {
+    $hit = Find-ReparseComponent $root $rel
+    if ($hit -ne '') { return $hit }
+  }
+  return ''
+}
+
 function Get-Utf8NoBom { return (New-Object System.Text.UTF8Encoding($false)) }
 
 function Write-TextAtomic([string]$path, [string]$text, $encoding) {
@@ -173,10 +207,33 @@ function Test-DshVersionSatisfies([string]$version) {
   return $false
 }
 
+function ConvertTo-WinArg([string]$arg) {
+  # Windows CRT/Double-quote argv quoting: preserves spaces, quotes, trailing backslashes.
+  $s = [string]$arg
+  if ($s.Length -gt 0 -and $s -notmatch '[\s"]') { return $s }
+  $out = '"'
+  $bs = 0
+  for ($i = 0; $i -lt $s.Length; $i++) {
+    $c = $s[$i]
+    if ($c -eq [char]92) { $bs++; continue }
+    if ($c -eq [char]34) {
+      if ($bs -gt 0) { $out += ('\' * ($bs * 2 + 1)) }
+      $out += '"'
+      $bs = 0
+      continue
+    }
+    if ($bs -gt 0) { $out += ('\' * $bs); $bs = 0 }
+    $out += $c
+  }
+  if ($bs -gt 0) { $out += ('\' * ($bs * 2)) }
+  $out += '"'
+  return $out
+}
+
 function Invoke-NodeCapture([string]$nodePath, [string[]]$arguments, [int]$timeoutMs, [string]$workingDir, [hashtable]$envSet) {
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $nodePath
-  $psi.Arguments = (@($arguments) -join ' ')
+  $psi.Arguments = (@($arguments) | ForEach-Object { ConvertTo-WinArg ([string]$_) } ) -join ' '
   $psi.WorkingDirectory = $workingDir
   $psi.UseShellExecute = $false
   $psi.CreateNoWindow = $true
@@ -328,20 +385,25 @@ function Invoke-Probe($p) {
   } catch { }
 
   # ── Directory state (strictly read-only) ──
+  # Check workDir and every existing component we may touch for reparse points/junctions/symlinks.
+  # If anything is a reparse point we do NOT enumerate/read through it; report unsafe only.
+  $reparseHit = Get-StationReparseHit $work $profile
   $workExists = [System.IO.Directory]::Exists($work)
   $workIsFile = [System.IO.File]::Exists($work)
-  $workReparse = $false
-  if ($workExists) { $workReparse = Test-Reparse $work }
+  $workReparse = ($reparseHit -ne '')
   $stationDir = Join-Path $work 'station'
   $configPath = Join-Path $stationDir 'config.json'
-  $configExists = [System.IO.File]::Exists($configPath)
+  $configExists = $false
   $configValid = $false
   $configNodeId = ''
-  if ($configExists) {
-    $cfg = Read-JsonFile $configPath
-    if ($null -ne $cfg -and $cfg.formatVersion -eq 1 -and $cfg.nodeId) {
-      $configValid = $true
-      $configNodeId = [string]$cfg.nodeId
+  if (-not $workReparse) {
+    $configExists = [System.IO.File]::Exists($configPath)
+    if ($configExists) {
+      $cfg = Read-JsonFile $configPath
+      if ($null -ne $cfg -and $cfg.formatVersion -eq 1 -and $cfg.nodeId) {
+        $configValid = $true
+        $configNodeId = [string]$cfg.nodeId
+      }
     }
   }
   $nonEmpty = $false
@@ -357,26 +419,35 @@ function Invoke-Probe($p) {
   # ── Profile state ──
   $homeDir = Join-Path $work 'home'
   $profileDir = Join-Path (Join-Path $homeDir 'profiles') $profile
-  $profileExists = [System.IO.Directory]::Exists($profileDir)
-  $pkgPath = Join-Path $profileDir 'package.json'
-  $hasPkg = [System.IO.File]::Exists($pkgPath)
+  $profileExists = $false
   $pkgName = ''
   $bundles = @()
   $profileManaged = $false
-  if ($hasPkg) {
-    $pkg = Read-JsonFile $pkgPath
-    if ($null -ne $pkg) {
-      $pkgName = [string]$pkg.name
-      if ($pkg.dsh -and $pkg.dsh.profile -and $pkg.dsh.profile.bundles) { $bundles = @($pkg.dsh.profile.bundles) }
-      $hasBase = $false; $hasHeadless = $false
-      foreach ($b in $bundles) { if ([string]$b -eq '@deepseek-ai/dsh-base') { $hasBase = $true }; if ([string]$b -eq '@deepseek-ai/dsh-headless') { $hasHeadless = $true } }
-      if ($pkgName -eq ('dsh-profile-' + $profile) -and $hasBase -and $hasHeadless) { $profileManaged = $true }
+  $patchExists = $false
+  $hasPkg = $false
+  if (-not $workReparse) {
+    $profileExists = [System.IO.Directory]::Exists($profileDir)
+    $pkgPath = Join-Path $profileDir 'package.json'
+    $hasPkg = [System.IO.File]::Exists($pkgPath)
+    if ($hasPkg) {
+      $pkg = Read-JsonFile $pkgPath
+      if ($null -ne $pkg) {
+        $pkgName = [string]$pkg.name
+        if ($pkg.dsh -and $pkg.dsh.profile -and $pkg.dsh.profile.bundles) { $bundles = @($pkg.dsh.profile.bundles) }
+        $hasBase = $false; $hasHeadless = $false
+        foreach ($b in $bundles) { if ([string]$b -eq '@deepseek-ai/dsh-base') { $hasBase = $true }; if ([string]$b -eq '@deepseek-ai/dsh-headless') { $hasHeadless = $true } }
+        if ($pkgName -eq ('dsh-profile-' + $profile) -and $hasBase -and $hasHeadless) { $profileManaged = $true }
+      }
     }
+    $patchExists = [System.IO.File]::Exists((Join-Path $profileDir 'cordis.patch.yml'))
   }
-  $patchExists = [System.IO.File]::Exists((Join-Path $profileDir 'cordis.patch.yml'))
 
   # ── Worker heartbeat ──
-  $workerInfo = Get-WorkerInfo $work
+  if (-not $workReparse) {
+    $workerInfo = Get-WorkerInfo $work
+  } else {
+    $workerInfo = @{ exists = $false; state = $null; pid = 0; pidAlive = $false; heartbeatAt = $null; stale = $true; alive = $false; version = '' }
+  }
   $workerPublic = @{
     exists = $workerInfo.exists; pid = $workerInfo.pid; pidAlive = $workerInfo.pidAlive
     heartbeatAt = $workerInfo.heartbeatAt; stale = $workerInfo.stale; alive = $workerInfo.alive
@@ -507,7 +578,7 @@ function Invoke-Probe($p) {
     }
     user = @{ name = [string]$env:USERNAME; userProfile = $userProfile; home = $userProfile }
     workDir = @{
-      path = $work; exists = $workExists; isReparse = $workReparse; isFile = $workIsFile
+      path = $work; exists = $workExists; isReparse = $workReparse; reparseComponent = $reparseHit; isFile = $workIsFile
       configExists = $configExists; configValid = $configValid; configNodeId = $configNodeId
       nonEmpty = $nonEmpty; parentExists = $parentExists
     }
@@ -539,7 +610,37 @@ function Get-WorkerInfo([string]$work) {
   if ($null -ne $obj) {
     try { if ($obj.pid) { $pidVal = [int]$obj.pid } } catch { $pidVal = 0 }
     if ($pidVal -gt 0) {
-      try { $proc = Get-Process -Id $pidVal -ErrorAction Stop; $pidAlive = $true } catch { $pidAlive = $false }
+      $procAlive = $false
+      try { $proc = Get-Process -Id $pidVal -ErrorAction Stop; $procAlive = $true } catch { $procAlive = $false }
+      if ($procAlive) {
+        # PID-reuse guard: only count the PID as our worker when its command line names worker.mjs
+        # with --root <this workDir> (checked via CIM). If CIM is unavailable, fall back to comparing
+        # the process start time with worker.json.startedAt (bounded), never treating a stale/mismatched
+        # unrelated PID as a live worker that permanently blocks initialize.
+        $verified = $false
+        $cimOk = $false
+        try {
+          $cim = Get-CimInstance Win32_Process -Filter ("ProcessId=" + [string]$pidVal) -ErrorAction Stop
+          $cl = ''
+          if ($null -ne $cim -and $cim.CommandLine) { $cl = [string]$cim.CommandLine }
+          if ($cl -ne '') {
+            $cimOk = $true
+            $rootNorm = $work.TrimEnd('\')
+            if ($cl -match '(?i)worker\.mjs' -and $cl -match '(?i)--root' -and $cl.IndexOf($rootNorm, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $verified = $true }
+          }
+        } catch { $cimOk = $false }
+        if (-not $cimOk) {
+          try {
+            $pobj = Get-Process -Id $pidVal -ErrorAction Stop
+            if ($null -ne $obj -and $obj.startedAt) {
+              $st = [DateTime]::Parse([string]$obj.startedAt, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+              $diff = [Math]::Abs(($pobj.StartTime.ToUniversalTime() - $st).TotalSeconds)
+              if ($diff -le 180) { $verified = $true }
+            }
+          } catch { $verified = $false }
+        }
+        $pidAlive = $verified
+      }
     }
     if ($obj.heartbeatAt) {
       try {
@@ -579,6 +680,13 @@ function Invoke-Initialize($p) {
   $configPath = Join-Path $stationDir 'config.json'
   $profileDir = Join-Path (Join-Path $homeDir 'profiles') $profile
 
+  # Refuse a workDir that is itself a reparse point or has any existing station component that is a
+  # junction/symlink/reparse point (prevents writing outside workDir through e.g. home or station\bin).
+  $reparseHitInit = Get-StationReparseHit $work $profile
+  if ($reparseHitInit -ne '') {
+    Throw-Coded 'STATION_UNSAFE_REPARSE' ("workDir or station subpath is a reparse point/junction/symlink: " + $reparseHitInit)
+  }
+
   $expectedCred = Join-Path (Join-Path (Get-UserProfilePath) '.dsh') '.credentials.yaml'
   $credPath = Assert-OptionalWinPath ([string]$p.credentialsPath) 'INVALID_STATION_CREDENTIALS_PATH' 'credentialsPath'
   if ($credPath -ieq '' -or $credPath.TrimEnd('\') -ine $expectedCred) { Throw-Coded 'INVALID_STATION_CREDENTIALS_PATH' 'credentialsPath must be the remote USERPROFILE credential file' }
@@ -592,7 +700,7 @@ function Invoke-Initialize($p) {
   $workExists = [System.IO.Directory]::Exists($work)
   if ([System.IO.File]::Exists($work)) { Throw-Coded 'STATION_WORKDIR_NOT_EMPTY' 'workDir exists as a file' }
   if ($workExists) {
-    if (Test-Reparse $work) { Throw-Coded 'STATION_WORKDIR_NOT_EMPTY' 'workDir must not be a reparse point' }
+    if (Test-Reparse $work) { Throw-Coded 'STATION_UNSAFE_REPARSE' 'workDir must not be a reparse point' }
     if ([System.IO.File]::Exists($configPath)) {
       $c = Read-JsonFile $configPath
       if ($null -eq $c -or $c.formatVersion -ne 1 -or -not $c.nodeId) { Throw-Coded 'STATION_WORKDIR_NOT_EMPTY' 'station/config.json is not a valid marker' }
@@ -609,6 +717,13 @@ function Invoke-Initialize($p) {
 
   $hasChanged = $false
   $failed = $false
+  $taskTimeoutMsValue = 900000
+  if ($p.taskTimeoutMs) {
+    try {
+      $tmpTimeout = [int]$p.taskTimeoutMs
+      if ($tmpTimeout -ge 100 -and $tmpTimeout -le 3600000) { $taskTimeoutMsValue = $tmpTimeout }
+    } catch { }
+  }
   $createdAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
   if ($null -ne $existingCfg -and $existingCfg.createdAt) { $createdAt = [string]$existingCfg.createdAt }
 
@@ -624,13 +739,29 @@ function Invoke-Initialize($p) {
     $failed = $true
     Add-Step 'directories' 'failed' 'could not create station directories'
   }
+  if (-not $failed) {
+    # Re-check after creating missing dirs and before any file write (bounded TOCTOU mitigation).
+    $hitAfterDirs = Get-StationReparseHit $work $profile
+    if ($hitAfterDirs -ne '') {
+      Throw-Coded 'STATION_UNSAFE_REPARSE' ("station directory became a reparse point/junction/symlink before write: " + $hitAfterDirs)
+    }
+    $workRootNorm = [System.IO.Path]::GetFullPath($work).TrimEnd('\') + '\'
+    foreach ($d in $dirs) {
+      if ([System.IO.Directory]::Exists($d)) {
+        $fullD = [System.IO.Path]::GetFullPath($d)
+        if ($fullD.StartsWith($workRootNorm, [System.StringComparison]::OrdinalIgnoreCase) -eq $false) {
+          Throw-Coded 'STATION_UNSAFE_REPARSE' 'station directory resolved outside workDir'
+        }
+      }
+    }
+  }
 
   # 2) config marker
   if (-not $failed) {
     try {
       $config = [ordered]@{
         formatVersion = 1; nodeId = $nodeId; root = $work; workDir = $work; workspaceDir = $workspace; artifactsDir = $artifacts
-        dshHome = $homeDir; nodeExe = $nodeExe; dshEntry = $dshEntry; profile = $profile; taskTimeoutMs = 900000
+        dshHome = $homeDir; nodeExe = $nodeExe; dshEntry = $dshEntry; profile = $profile; taskTimeoutMs = $taskTimeoutMsValue
         createdAt = $createdAt; updatedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ'); workerVersion = [string]$p.workerVersion
       }
       $same = $false
@@ -654,6 +785,7 @@ function Invoke-Initialize($p) {
 
   # 3) worker asset install
   $workerPath = Join-Path $stationDir 'bin\worker.mjs'
+  $workerSha = ''
   if (-not $failed) {
     try {
       $srcB64 = [string]$p.workerSourceBase64
@@ -671,6 +803,7 @@ function Invoke-Initialize($p) {
         $hasChanged = $true
         Add-Step 'worker_asset' 'ok' ("station/bin/worker.mjs installed sha256=" + $srcHash.Substring(0, 12) + " version=" + [string]$p.workerVersion)
       }
+      $workerSha = Get-FileSha256Hex $workerPath
     } catch {
       $em = $_.Exception.Message
       $failed = $true
@@ -936,11 +1069,104 @@ function Invoke-Initialize($p) {
     try {
       $w = Get-WorkerInfo $work
       if ($w.exists -and $w.pid -gt 0 -and $w.pidAlive) {
-        if ($w.alive) {
-          Add-Step 'worker' 'skipped' ("worker already running pid=" + [string]$w.pid + "; heartbeat is fresh")
-        } else {
+        if (-not $w.alive) {
           Add-Step 'worker' 'failed' ("worker process exists pid=" + [string]$w.pid + " but heartbeat is stale; refusing to start a duplicate")
           $failed = $true
+        } else {
+          $curAsset = ''
+          try { if ($null -ne $w.state -and $w.state.assetSha256) { $curAsset = [string]$w.state.assetSha256 } } catch { $curAsset = '' }
+          $assetMatches = ($curAsset -ne '' -and $workerSha -ne '' -and $curAsset -ieq $workerSha)
+          if ($assetMatches) {
+            Add-Step 'worker' 'skipped' ("worker already running pid=" + [string]$w.pid + "; heartbeat is fresh")
+          } else {
+            $idleNow = $false
+            try { if ($null -ne $w.state -and [string]$w.state.state -eq 'idle' -and [string]::IsNullOrWhiteSpace([string]$w.state.currentTaskId)) { $idleNow = $true } } catch { $idleNow = $false }
+            if (-not $idleNow) {
+              $curState = ''; try { $curState = [string]$w.state.state } catch { }
+              $curTask = ''; try { $curTask = [string]$w.state.currentTaskId } catch { }
+              $curAssetShort = 'missing'
+              if ($curAsset -ne '') { $curAssetShort = $curAsset.Substring(0, [Math]::Min(12, $curAsset.Length)) }
+              Add-Step 'worker' 'ok' ("worker busy (state=" + $curState + ", currentTaskId=" + $curTask + "); asset upgrade pending, old worker left running pid=" + [string]$w.pid + "; rerun initialize when idle")
+              Add-Step 'worker_restart' 'skipped' ("asset upgrade pending: worker not idle (old assetSha256=" + $curAssetShort + ", new=" + $workerSha.Substring(0, 12) + "); not stopping running worker")
+            } else {
+              $restartErr = ''
+              try {
+                $oldPid = $w.pid
+                if ($p.testStopMode -eq 'fail') { throw 'WORKER_STOP_FAILED::test stop failure' }
+                $stopRes = Invoke-NodeCapture $nodeExe @($workerPath, '--root', $work, '--stop') 20000 $work $null
+                if ($stopRes.timedOut -or $stopRes.exitCode -ne 0) { throw ('WORKER_STOP_FAILED::stop exit=' + [string]$stopRes.exitCode + ' timedOut=' + [string]$stopRes.timedOut) }
+                $dead = $false
+                for ($di = 0; $di -lt 60; $di++) {
+                  try { $null = Get-Process -Id $oldPid -ErrorAction Stop } catch { $dead = $true; break }
+                  Start-Sleep -Milliseconds 200
+                }
+                if (-not $dead) { throw ('WORKER_STOP_TIMEOUT::old worker pid=' + [string]$oldPid + ' did not exit after --stop') }
+                $startedWorker = $null
+                $workerStartVia = ''
+                $scheduleError = ''
+                $wmiError = ''
+                $runStartedAtMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                if ($p.registerAutostart -eq $true) {
+                  try {
+                    $taskInfo = Ensure-WorkerTask
+                    $taskEnsured = $true
+                    $runRes = Invoke-SchTasks @('/Run', '/TN', $taskName)
+                    if ($runRes.exitCode -ne 0) {
+                      $runOut = ([string]$runRes.output).Replace([string][char]13, ' ').Replace([string][char]10, ' ').Trim()
+                      if ($runOut.Length -gt 160) { $runOut = $runOut.Substring(0, 160) }
+                      throw ('SCHTASKS_RUN_FAILED::exit=' + [string]$runRes.exitCode + ' ' + $runOut)
+                    }
+                    $wNew = Wait-WorkerFresh $runStartedAtMs $waitAttempts
+                    if ($null -eq $wNew) { throw 'SCHEDULED_TASK_NO_HEARTBEAT::restarted worker did not produce a fresh heartbeat' }
+                    if ($wNew.pid -eq $oldPid) { throw 'WORKER_RESTART_SAME_PID::worker pid did not change after stop/run' }
+                    $startedWorker = $wNew
+                    $workerStartVia = 'scheduled task'
+                  } catch { $scheduleError = [string]$_.Exception.Message }
+                }
+                if ($null -eq $startedWorker -and $p.testDisableWmiFallback -eq $true) {
+                  $wmiError = 'WMI_DISABLED_BY_TEST'
+                } elseif ($null -eq $startedWorker) {
+                  try {
+                    $wmiStartedAtMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+                    $wmiRes = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $vbsCmd }
+                    $wmiCode = -1
+                    try { if ($null -ne $wmiRes) { $wmiCode = [int]$wmiRes.ReturnValue } } catch { $wmiCode = -1 }
+                    if ($null -eq $wmiRes -or $wmiCode -ne 0) { throw ('WMI_CREATE_FAILED::return=' + [string]$wmiCode) }
+                    $wNew = Wait-WorkerFresh $wmiStartedAtMs $waitAttempts
+                    if ($null -eq $wNew) { throw 'WMI_NO_HEARTBEAT::restarted worker WMI start did not produce a fresh heartbeat' }
+                    if ($wNew.pid -eq $oldPid) { throw 'WORKER_RESTART_SAME_PID::worker pid did not change after stop/wmi start' }
+                    $startedWorker = $wNew
+                    $workerStartVia = 'wmi fallback'
+                  } catch { $wmiError = [string]$_.Exception.Message }
+                }
+                if ($null -eq $startedWorker) {
+                  $errCombined = (($scheduleError + ' | ' + $wmiError).Replace([string][char]13, ' ').Replace([string][char]10, ' ').Trim())
+                  if ($errCombined.Length -gt 240) { $errCombined = $errCombined.Substring(0, 240) }
+                  throw ('WORKER_RESTART_FAILED::' + $errCombined)
+                }
+                $newAsset = ''
+                try { if ($null -ne $startedWorker.state -and $startedWorker.state.assetSha256) { $newAsset = [string]$startedWorker.state.assetSha256 } } catch { $newAsset = '' }
+                $assetNote = ''
+                if ($newAsset -ne '') {
+                  if ($newAsset -ine $workerSha) { throw ('WORKER_RESTART_ASSET_MISMATCH::restarted worker assetSha256=' + $newAsset.Substring(0, [Math]::Min(12, $newAsset.Length)) + ' expected=' + $workerSha.Substring(0, 12)) }
+                  $assetNote = ' assetSha256=' + $newAsset.Substring(0, 12)
+                } else {
+                  $assetNote = ' (legacy worker does not report assetSha256)'
+                }
+                $curAssetShort = 'missing'
+                if ($curAsset -ne '') { $curAssetShort = $curAsset.Substring(0, [Math]::Min(12, $curAsset.Length)) }
+                $hasChanged = $true
+                Add-Step 'worker' 'ok' ("worker restarted via " + $workerStartVia + " pid=" + [string]$startedWorker.pid + "; fresh heartbeat observed; new asset sha256=" + $workerSha.Substring(0, 12) + $assetNote)
+                Add-Step 'worker_restart' 'ok' ("restarted idle worker from old asset " + $curAssetShort + " to new asset sha256=" + $workerSha.Substring(0, 12) + $assetNote)
+              } catch {
+                $restartErr = ([string]$_.Exception.Message).Replace([string][char]13, ' ').Replace([string][char]10, ' ').Trim()
+                if ($restartErr.Length -gt 300) { $restartErr = $restartErr.Substring(0, 300) }
+                Add-Step 'worker' 'failed' ('worker asset upgrade restart failed: ' + $restartErr)
+                Add-Step 'worker_restart' 'failed' $restartErr
+                $failed = $true
+              }
+            }
+          }
         }
       } else {
         $startedWorker = $null
@@ -1095,24 +1321,76 @@ function Invoke-Status($p) {
   if ($null -eq $cfg -or $cfg.formatVersion -ne 1) { Throw-Coded 'STATION_CONFIG_MISSING' 'station/config.json is missing or invalid' }
   if ($p.nodeId -and [string]$cfg.nodeId -ne [string]$p.nodeId) { Throw-Coded 'STATION_NODE_ID_MISMATCH' 'station config nodeId does not match' }
   $wf = Get-WorkerInfo $work
-  $taskIds = @()
-  if ($p.taskIds) { foreach ($t in @($p.taskIds)) { if ([string]$t -match '^[A-Za-z0-9_-]{8,64}$') { $taskIds += [string]$t } } }
+  $allIds = New-List
+  $seenIds = @{}
+  if ($p.taskIds) {
+    foreach ($t in @($p.taskIds)) {
+      $tidStr = [string]$t
+      if ($tidStr -match '^[A-Za-z0-9_-]{8,64}$' -and -not $seenIds.ContainsKey($tidStr)) {
+        $seenIds[$tidStr] = $true
+        [void]$allIds.Add($tidStr)
+      }
+    }
+  }
+  $limit = 200
+  $truncated = ($allIds.Count -gt $limit)
+  $covered = @()
+  if ($truncated) { $covered = @($allIds | Select-Object -First $limit) } else { $covered = @($allIds) }
   $tasks = New-List
-  foreach ($tid in ($taskIds | Select-Object -Unique)) {
-    if ($tasks.Count -ge 60) { break }
+  $missingIds = New-List
+  foreach ($tid in $covered) {
     $inboxFile = Join-Path $stationDir ('inbox\' + $tid + '.json')
+    $claimedFile = Join-Path $stationDir ('state\' + $tid + '.claimed')
     $stateFile = Join-Path $stationDir ('state\' + $tid + '.json')
     $outboxFile = Join-Path $stationDir ('outbox\' + $tid + '.json')
     $ackedFile = Join-Path $stationDir ('outbox\acked\' + $tid + '.json')
-    $st = Read-SmallJsonFile $stateFile 262144
-    $ob = Read-SmallJsonFile $outboxFile 1500000
+    $inboxExists = [System.IO.File]::Exists($inboxFile)
+    $claimedExists = [System.IO.File]::Exists($claimedFile)
+    $outboxAcked = [System.IO.File]::Exists($ackedFile)
+    # Lightweight state: never return arbitrary large worker state fields, only the few fields relay uses.
+    $st = Read-SmallJsonFile $stateFile 65536
+    $stateLite = $null
+    $stateError = ''
+    if ($st.exists) {
+      if ([string]$st.error -ne '') { $stateError = [string]$st.error }
+      elseif ($null -ne $st.value) {
+        $stateLite = @{
+          status = [string]$st.value.status
+          heartbeatAt = [string]$st.value.heartbeatAt
+          startedAt = [string]$st.value.startedAt
+          finishedAt = [string]$st.value.finishedAt
+        }
+        try {
+          if ($st.value.error) {
+            $stateLite.errorCode = [string]$st.value.error.code
+            $stateLite.errorMessage = [string]$st.value.error.message
+            $stateLite.error = @{ code = [string]$st.value.error.code; message = [string]$st.value.error.message }
+          }
+        } catch { }
+      }
+    }
+    # Lightweight outbox metadata only (never embed replyText/outbox JSON in status).
+    $outboxMeta = @{ exists = $false; sizeBytes = $null }
+    $outboxError = ''
+    if ([System.IO.File]::Exists($outboxFile)) {
+      try {
+        $fi = New-Object System.IO.FileInfo($outboxFile)
+        $outboxMeta.exists = $true
+        $outboxMeta.sizeBytes = [long]$fi.Length
+      } catch { $outboxError = 'OUTBOX_STAT_FAILED' }
+    }
+    $isMissing = (-not ($inboxExists -or $claimedExists -or $outboxMeta.exists -or $outboxAcked -or $st.exists))
+    if ($isMissing) { [void]$missingIds.Add($tid) }
     $entry = @{
       taskId = $tid
-      inbox = [System.IO.File]::Exists($inboxFile)
-      state = $(if ($null -ne $st.value) { $st.value } else { $null })
-      outbox = $(if ($null -ne $ob.value) { $ob.value } else { $null })
-      outboxError = [string]$ob.error
-      outboxAcked = [System.IO.File]::Exists($ackedFile)
+      inbox = $inboxExists
+      claimed = $claimedExists
+      state = $stateLite
+      stateError = $stateError
+      outboxMeta = $outboxMeta
+      outboxError = $outboxError
+      outboxAcked = $outboxAcked
+      missing = $isMissing
     }
     [void]$tasks.Add($entry)
   }
@@ -1131,7 +1409,60 @@ function Invoke-Status($p) {
     station = @{ nodeId = [string]$cfg.nodeId; configValid = $true }
     worker = @{ exists = $wf.exists; pid = $wf.pid; pidAlive = $wf.pidAlive; heartbeatAt = $wf.heartbeatAt; stale = $wf.stale; alive = $wf.alive; version = $wf.version; state = $wf.state }
     tasks = @($tasks)
+    requestedTaskIds = @($allIds)
+    coveredTaskIds = @($covered)
+    missingTaskIds = @($missingIds)
+    requestedCount = $allIds.Count
+    coveredCount = $covered.Count
+    truncated = $truncated
+    limit = $limit
     outboxTaskIds = @($outboxIds)
+  }
+}
+
+function Invoke-FetchOutbox($p) {
+  $work = Normalize-WorkDir ([string]$p.workDir)
+  $taskId = [string]$p.taskId
+  if ($taskId -notmatch '^[A-Za-z0-9_-]{8,64}$') { Throw-Coded 'INVALID_STATION_TASK_ID' 'taskId is invalid' }
+  $stationDir = Join-Path $work 'station'
+  $cfg = Read-JsonFile (Join-Path $stationDir 'config.json')
+  if ($null -eq $cfg -or $cfg.formatVersion -ne 1) { Throw-Coded 'STATION_CONFIG_MISSING' 'station/config.json is missing or invalid' }
+  if ($p.nodeId -and [string]$cfg.nodeId -ne [string]$p.nodeId) { Throw-Coded 'STATION_NODE_ID_MISMATCH' 'station config nodeId does not match' }
+  $outboxFile = Join-Path $stationDir ('outbox\' + $taskId + '.json')
+  $ackedFile = Join-Path $stationDir ('outbox\acked\' + $taskId + '.json')
+  if (-not [System.IO.File]::Exists($outboxFile)) {
+    if ([System.IO.File]::Exists($ackedFile)) { Throw-Coded 'OUTBOX_ALREADY_ACKED' 'outbox was already acked' }
+    Throw-Coded 'OUTBOX_NOT_FOUND' 'outbox file not found'
+  }
+  $fi = New-Object System.IO.FileInfo($outboxFile)
+  $size = [long]$fi.Length
+  $maxOutboxBytes = 33554432
+  if ($size -gt $maxOutboxBytes) { Throw-Coded 'OUTBOX_TOO_LARGE' 'outbox exceeds the 32 MiB protocol limit' }
+  $offset = [long]0
+  if ($p.offset) { try { $offset = [long]$p.offset } catch { Throw-Coded 'INVALID_OUTBOX_RANGE' 'offset is invalid' } }
+  if ($offset -lt 0 -or $offset -gt $size) { Throw-Coded 'INVALID_OUTBOX_RANGE' 'offset is outside outbox' }
+  $maxBytes = 524288
+  if ($p.maxBytes) {
+    try {
+      $n = [int]$p.maxBytes
+      if ($n -lt 1) { $n = 1 }
+      if ($n -gt 524288) { $n = 524288 }
+      $maxBytes = $n
+    } catch { }
+  }
+  $bytes = [System.IO.File]::ReadAllBytes($outboxFile)
+  $size = [long]$bytes.Length
+  if ($size -gt $maxOutboxBytes) { Throw-Coded 'OUTBOX_TOO_LARGE' 'outbox exceeds the 32 MiB protocol limit' }
+  if ($offset -gt $size) { Throw-Coded 'INVALID_OUTBOX_RANGE' 'offset is outside outbox' }
+  $sha = Get-Sha256HexOfBytes $bytes
+  $toRead = [int][Math]::Min([long]$maxBytes, ($size - $offset))
+  if ($toRead -lt 0) { $toRead = 0 }
+  $chunk = New-Object byte[] $toRead
+  if ($toRead -gt 0) { [System.Array]::Copy($bytes, [int]$offset, $chunk, 0, $toRead) }
+  return @{
+    taskId = $taskId; exists = $true; sizeBytes = $size; totalSha256 = $sha
+    chunkOffset = $offset; chunkBytes = $toRead; chunkBase64 = [Convert]::ToBase64String($chunk)
+    complete = (($offset + $toRead) -ge $size)
   }
 }
 
@@ -1209,7 +1540,16 @@ function Invoke-Ack($p) {
   $ackedDir = Join-Path $stationDir 'outbox\acked'
   $ackedFile = Join-Path $ackedDir ($taskId + '.json')
   if (-not [System.IO.File]::Exists($outboxFile)) {
-    return @{ status = 'already'; acked = $true; moved = $false; taskId = $taskId }
+    # Idempotent only when the acked archive really exists. If the task is still in inbox / claimed
+    # / state there is nothing safe to acknowledge yet -> explicit not_acked (never fake "already").
+    if ([System.IO.File]::Exists($ackedFile)) {
+      return @{ status = 'already'; acked = $true; moved = $false; taskId = $taskId }
+    }
+    $ackReason = 'outbox_missing'
+    if ([System.IO.File]::Exists((Join-Path $stationDir ('inbox\' + $taskId + '.json')))) { $ackReason = 'inbox' }
+    elseif ([System.IO.File]::Exists((Join-Path $stationDir ('state\' + $taskId + '.claimed')))) { $ackReason = 'claimed' }
+    elseif ([System.IO.File]::Exists((Join-Path $stationDir ('state\' + $taskId + '.json')))) { $ackReason = 'state' }
+    return @{ status = 'not_acked'; acked = $false; moved = $false; taskId = $taskId; reason = $ackReason }
   }
   [System.IO.Directory]::CreateDirectory($ackedDir) | Out-Null
   if ([System.IO.File]::Exists($ackedFile)) { [System.IO.File]::Delete($ackedFile) }
@@ -1275,6 +1615,7 @@ try {
     'initialize' { $data = Invoke-Initialize $p }
     'enqueue' { $data = Invoke-Enqueue $p }
     'status' { $data = Invoke-Status $p }
+    'fetch_outbox' { $data = Invoke-FetchOutbox $p }
     'fetch_artifact' { $data = Invoke-FetchArtifact $p }
     'ack' { $data = Invoke-Ack $p }
     'remove_autostart' { $data = Invoke-RemoveAutostart $p }
@@ -1320,7 +1661,8 @@ export const STATION_BOOTSTRAP_POWERSHELL = [
   "  $ref=$raw|ConvertFrom-Json",
   "  $inputPath=[string]$ref.inputPath",
   "  if ($inputPath -notmatch '^(?i)[A-Za-z]:[\\\\/].*[\\\\/]sf-station-[0-9a-f]{32}\\.json$') { throw 'STATION_INPUT_PATH_INVALID' }",
-  "  $cand=$inputPath.Replace('/','\\')",
+  "  if ($inputPath -match '(^|[\\\\/])\\.\\.?([\\\\/]|$)') { throw 'STATION_INPUT_PATH_INVALID' }",
+  "  try { $cand=[IO.Path]::GetFullPath($inputPath.Replace('/','\\')) } catch { throw 'STATION_INPUT_PATH_INVALID' }",
   "  $tmpNorm=[IO.Path]::GetTempPath().Replace('/','\\').TrimEnd('\\')",
   "  $envNorm=''; if ($env:TEMP) { $envNorm=([string]$env:TEMP).Replace('/','\\').TrimEnd('\\') }",
   "  $underTmp=$cand.StartsWith($tmpNorm+'\\',[StringComparison]::OrdinalIgnoreCase)",
@@ -1364,8 +1706,9 @@ export const STATION_DELETE_POWERSHELL = [
   "  $raw=[Console]::In.ReadToEnd()",
   "  $ref=$raw|ConvertFrom-Json",
   "  $p=[string]$ref.deletePath",
-  "  $cand=$p.Replace('/','\\')",
   "  if ($p -notmatch '^(?i)[A-Za-z]:[\\\\/].*[\\\\/]sf-station-[0-9a-f]{32}\\.json$') { [Console]::Out.WriteLine('SF_STATION_CLEANUP:invalid'); exit 0 }",
+  "  if ($p -match '(^|[\\\\/])\\.\\.?([\\\\/]|$)') { [Console]::Out.WriteLine('SF_STATION_CLEANUP:invalid'); exit 0 }",
+  "  try { $cand=[IO.Path]::GetFullPath($p.Replace('/','\\')) } catch { [Console]::Out.WriteLine('SF_STATION_CLEANUP:invalid'); exit 0 }",
   "  $tmpNorm=[IO.Path]::GetTempPath().Replace('/','\\').TrimEnd('\\')",
   "  $envNorm=''; if ($env:TEMP) { $envNorm=([string]$env:TEMP).Replace('/','\\').TrimEnd('\\') }",
   "  $underTmp=$cand.StartsWith($tmpNorm+'\\',[StringComparison]::OrdinalIgnoreCase)",

@@ -46,6 +46,7 @@ const suites = [
   "verify-v31-patrol-followups",
   "verify-v31-factory-preset",
   "verify-v32-remote-station",
+  "verify-v32-remote-station-data",
 ];
 const electronExe = resolveDshElectronNode();
 const runtimes = [{ label: "system node", cmd: process.execPath, env: process.env }];

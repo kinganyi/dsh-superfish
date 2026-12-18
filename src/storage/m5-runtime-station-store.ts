@@ -25,7 +25,8 @@ const TASK_SELECT = `SELECT t.*, n.name AS live_node_name
 
 const ACTIVE_TASK_PREDICATE =
   `(t.status IN ('queued', 'submitted', 'accepted', 'running', 'completed')
-    OR (t.status = 'replied' AND t.acked_at IS NULL))`;
+    OR (t.status = 'replied' AND t.acked_at IS NULL)
+    OR (t.status = 'failed' AND t.acked_at IS NULL))`;
 
 function asRecord(raw: unknown): Record<string, unknown> {
   if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) return raw as Record<string, unknown>;
@@ -214,8 +215,8 @@ export class M5RuntimeStationStore {
   countActiveStationTasksForNode(nodeId: string): number {
     const row = this.db
       .prepare(
-        `SELECT count(*) AS n FROM sf_station_tasks
-         WHERE node_id = ? AND status IN ('queued', 'submitted', 'accepted', 'running', 'completed')`,
+        `SELECT count(*) AS n FROM sf_station_tasks t
+         WHERE t.node_id = ? AND ${ACTIVE_TASK_PREDICATE}`,
       )
       .get(nodeId);
     return Number(row?.n ?? 0);
