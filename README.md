@@ -12,9 +12,9 @@ SuperFish 是运行在 [DeepSeek Harness](https://github.com/deepseek-ai/deepsee
 
 ## 介绍视频
 
-<video src="https://github.com/user-attachments/assets/164f9a32-4092-4e18-b5c4-ea05df1bf1b5" controls playsinline width="100%"></video>
+<video src="https://github.com/user-attachments/assets/7b5e9ea9-2eb8-4d1a-aee0-082eff760c7c" controls width="840"></video>
 
-> 94 秒实机演示。若播放器未加载，可[点此直接观看](https://github.com/user-attachments/assets/164f9a32-4092-4e18-b5c4-ea05df1bf1b5)。
+> 94 秒实机演示。若播放器未加载，可[点此直接观看](https://github.com/user-attachments/assets/7b5e9ea9-2eb8-4d1a-aee0-082eff760c7c)。
 
 ---
 
