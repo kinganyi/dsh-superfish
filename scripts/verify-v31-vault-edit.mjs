@@ -4,7 +4,7 @@
  *
  * Strictly isolated in `os.tmpdir()` (temporary dataDir + temporary vaultRoot + temporary SQLite DBs;
  * zero writes to production data dirs). Covers:
- *  1. Static UX contracts: 「共享记忆」→「AI记忆库」, MemoryVaultPage Ctrl+K title removal,
+ *  1. Static UX contracts: 「共享记忆」→「AI 记忆库」, MemoryVaultPage Ctrl+K title removal,
  *     dual-brain background curve layer (inert, aria-hidden, slice + CSS edge fade), editor/trash UI.
  *  2. Memory migration v7 → v8 upgrade (vault_trash / vault_trash_versions, ledger, user_version).
  *  3. Owner create: real UTF-8 LF .md file, raw contentSha256, duplicates (case-insensitive 409),
@@ -109,7 +109,7 @@ function listSourceFiles(dir) {
 console.log(`[verify-v31-vault-edit] node=${process.version} platform=${process.platform}`);
 
 // ── T1. Static UX contracts ──────────────────────────────────────────────────
-await test("T1. Static UX contracts: AI记忆库 rename, Ctrl+K title removal, graph background layer, editor/trash client wiring", () => {
+await test("T1. Static UX contracts: AI 记忆库 rename, Ctrl+K title removal, graph background layer, editor/trash client wiring", () => {
   const srcRoot = join(PLUGIN_DIR, "src", "client");
   const files = listSourceFiles(srcRoot);
   for (const f of files) {
@@ -117,13 +117,14 @@ await test("T1. Static UX contracts: AI记忆库 rename, Ctrl+K title removal, g
     assert.equal(text.includes("共享记忆"), false, `stale user-visible「共享记忆」in ${relative(PLUGIN_DIR, f)}`);
   }
   const page = readFileSync(join(srcRoot, "pages", "MemoryVaultPage.tsx"), "utf8");
-  assert.ok(page.includes('"AI记忆库"'), "tab label must be exactly AI记忆库");
+  assert.match(page, /\[\s*"memories"\s*,\s*"AI 记忆库"\s*,/, "memories tab label must use the canonical spaced AI 记忆库");
   assert.ok(page.includes("AI 记忆库"), "loading/toast sentence should read AI 记忆库");
   assert.ok(page.includes("新建 AI 记忆"), "new-memory modal title must be renamed");
-  assert.ok(page.includes('aria-label="AI记忆库"'), "memories section aria-label must be renamed");
-  assert.ok(page.includes("AI记忆库与它们之间的联系"), "subtitle must be renamed");
+  assert.ok(page.includes('aria-label="AI 记忆库"'), "memories section aria-label must read AI 记忆库");
+  assert.ok(page.includes("AI 记忆库与它们之间的联系"), "subtitle must use the canonical spaced AI 记忆库");
   assert.equal(/⌘K|Ctrl\+K/.test(page), false, "MemoryVaultPage must not promise any Ctrl+K shortcut");
-  assert.ok(page.includes('onClick={onOpenSearch} title="联合检索"'), "search button click + plain title kept");
+  assert.match(page, /onClick=\{onOpenSearch\}[\s\S]{0,160}全局搜索/,
+    "search button click handler and the canonical 全局搜索 label must stay wired");
   assert.ok(page.includes("新建文档") && page.includes("回收站") && page.includes("VaultTrashPanel"), "vault create + trash view wired");
   assert.ok(page.includes("/vault/docs") && page.includes("baseSha256"), "editor/trash APIs wired in page");
 
@@ -161,8 +162,8 @@ await test("T1. Static UX contracts: AI记忆库 rename, Ctrl+K title removal, g
   for (const needle of [
     "baseSha256",
     "VAULT_CONFLICT",
-    "文件已被外部修改，请重新加载或保留当前文本",
-    "重新加载（丢弃当前修改）",
+    "文件已被外部修改",
+    "自动保存已暂停",
     "复制当前文本",
     "AUTOSAVE_DEBOUNCE_MS",
     "beforeunload",
@@ -175,6 +176,12 @@ await test("T1. Static UX contracts: AI记忆库 rename, Ctrl+K title removal, g
   ]) {
     assert.ok(reader.includes(needle), `DocumentReader must contain: ${needle}`);
   }
+  assert.ok(
+    reader.includes("onClick={() => void reloadFromServer()}") && reader.includes("onClick={() => void copyDraft()}"),
+    "conflict recovery must keep explicit reload and copy actions",
+  );
+  assert.equal(reader.includes("重新加载（丢弃当前修改）"), false,
+    "conflict reload button must not keep the old parenthetical label");
   const trashPanel = readFileSync(join(srcRoot, "pages", "memory", "VaultTrashPanel.tsx"), "utf8");
   for (const needle of ["/restore", "/purge", "confirm: true", "彻底删除", "确认彻底删除", "恢复"]) {
     assert.ok(trashPanel.includes(needle), `VaultTrashPanel must contain: ${needle}`);
@@ -187,7 +194,7 @@ await test("T1. Static UX contracts: AI记忆库 rename, Ctrl+K title removal, g
   assert.equal(pane.includes("{backdrop}"), false, "interactive SVG must not render backdrop inside gRef");
   const tidalIdx = pane.indexOf('className="atlas-tidal"');
   const fieldIdx = pane.indexOf("<TidalField");
-  const interactiveIdx = pane.indexOf("交互式知识图谱");
+  const interactiveIdx = pane.indexOf('role="group"');
   assert.ok(tidalIdx > 0 && fieldIdx > tidalIdx && interactiveIdx > fieldIdx, "TidalField must sit in the inert layer BEFORE the interactive SVG");
   assert.equal((pane.match(/<TidalField/g) ?? []).length, 1, "exactly one TidalField render");
   const gIdx = pane.indexOf("ref={attachGraphGroup}");
@@ -203,11 +210,11 @@ await test("T1. Static UX contracts: AI记忆库 rename, Ctrl+K title removal, g
 
   const builtClient = readFileSync(join(PLUGIN_DIR, "lib", "client.js"), "utf8");
   assert.equal(builtClient.includes("共享记忆"), false, "built lib/client.js must not contain stale「共享记忆」");
-  assert.ok(builtClient.includes("AI记忆库"), "built client must contain AI记忆库");
+  assert.ok(builtClient.includes("AI 记忆库"), "built client must contain AI 记忆库");
   assert.equal(builtClient.includes("编辑正文"), false, "built lib/client.js must not contain retired「编辑正文」");
   assert.ok(builtClient.includes("编辑原文"), "built client must contain the single「编辑原文」entry");
   assert.ok(builtClient.includes("atlas-tidal"), "built client must contain the inert tidal layer");
-  assert.equal(builtClient.includes("联合检索（⌘K"), false, "built client must not promise Ctrl+K on the vault search button");
+  assert.equal(builtClient.includes("全局搜索（⌘K"), false, "built client must not promise Ctrl+K on the vault search button");
 });
 
 // ── T2. Memory migration v7 → v8 ─────────────────────────────────────────────
