@@ -56,4 +56,4 @@ $env:SUPERFISH_DESKTOP_PRESENCE = "1"
 
 - `node scripts/verify-desktop-presence.mjs`：投影过滤/截断/修订稳定性、真实 HTTP 鉴权、回执幂等与不改源、原始 SSE 更新/移除、重启保留令牌与账本。当前 PASS。
 - 跨仓实测（本地临时脚本）：MIT SuperFish 导出端 → AGPL fork `SuperfishPresenceClient`/`SuperfishPresenceRuntime` 真实 HTTP/SSE，收到关注项与到期约定、分别回写3条 `shown`、来源修订重新提醒、来源处理后消失、最终投影0项。PASS。
-- 未做真实 Electron 窗口目视验收；Core 的 `dialog` 映射由假呈现器测试。当前仅“提醒直推”通车，**记忆/对话大脑仍是 Coopanion 原状**；真实换脑仍需停用其自有模型/记忆/CUA并接入 SuperFish 唯一上下文，不在本模块范围内，不得把本功能宣传为已换脑。
+- 未做真实模型或人工视觉/截图验收。fork 的实验性 `SUPERFISH_BRAIN=1`／粘性模式已消费本模块的提醒、对话与提案确认，真实 Electron 程序化打字、按钮确认和无环境变量重启已通过（限隔离确定性测试端点）；旧磁盘 Key/旧记忆/旧 UI/CUA 源文件未移除，仍不是完整生产换脑或公开发行，见 fork 的 `docs/superfish/MVP_ACCEPTANCE.md`。
