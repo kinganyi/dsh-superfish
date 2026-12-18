@@ -415,7 +415,7 @@ function Invoke-Probe($p) {
     $ln = Join-Path $env:LOCALAPPDATA 'Programs\nodejs\node.exe'
     if ([System.IO.File]::Exists($ln)) { Add-NodeCandidate $ln 'local-appdata' }
   }
-  # Additional drive-level patterns (non-hardcoded): X:\app\node*, X:\node-v*
+  # Additional drive-level patterns (non-hardcoded): <drive>/app/node-v*, <drive>/node-v*
   foreach ($root in $roots) {
     foreach ($base in @((Join-Path $root 'app'), $root)) {
       if ([System.IO.Directory]::Exists($base)) {
@@ -447,7 +447,7 @@ function Invoke-Probe($p) {
       }
     }
   }
-  # Heuristic: sibling of the node runtime's app dir: X:\app\<deepseek|harness dirs>\apps\cli\lib\bin.js
+  # Heuristic: sibling of the node runtime's app dir: <drive>/app/<deepseek|harness dirs>/apps/cli/lib/bin.js
   $appDirs = New-List
   $seenApp = @{}
   if ($null -ne $probeNode) {
@@ -772,11 +772,15 @@ function Invoke-Initialize($p) {
           $failed = $true
         }
       } else {
-        $stdoutLog = Join-Path $stationDir 'logs\worker.host.stdout.log'
-        $stderrLog = Join-Path $stationDir 'logs\worker.host.stderr.log'
         $argString = '"' + $workerPath + '" --root "' + $work + '"'
         $startedAtMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-        $sp = Start-Process -FilePath $nodeExe -ArgumentList $argString -WorkingDirectory $work -WindowStyle Hidden -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -PassThru
+        # Start-Process WITHOUT -RedirectStandardOutput/-RedirectStandardError: on Windows those
+        # switches create the worker through CreateProcess with bInheritHandles=true, so the
+        # detached worker inherits the remote PowerShell/SSH stdout pipe and keeps the SSH channel
+        # open until it exits (blocking initialize for the full wall timeout). Plain ShellExecute
+        # (no redirect) gives the worker its own handles; worker writes its own logs under
+        # station/logs/ (worker.log, per-task logs, state/worker.json heartbeat).
+        $sp = Start-Process -FilePath $nodeExe -ArgumentList $argString -WorkingDirectory $work -WindowStyle Hidden -PassThru
         $fresh = $false
         for ($i = 0; $i -lt 30; $i++) {
           Start-Sleep -Milliseconds 200
