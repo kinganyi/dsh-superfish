@@ -41,6 +41,9 @@ const CAPABILITY_OPTIONS: readonly SfSelectOption[] = [
   { value: "outcome.read", label: CAPABILITY_ZH["outcome.read"]! },
 ];
 
+const LIBRARY_OPTIONS = ["credential.read", "credential.write", "library.read", "library.write"]
+  .map(value => ({ value, label: CAPABILITY_ZH[value]!, hint: "只在此处设置拒绝规则，授权在项目资料中管理。" }));
+
 export interface PoliciesSectionProps {
   readonly policies: readonly PolicyDto[];
   readonly showTechIds: boolean;
@@ -66,6 +69,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
   const [polSubjectId, setPolSubjectId] = useState("*");
   const [polCap, setPolCap] = useState("project.root.bind");
   const [polEffect, setPolEffect] = useState<"allow" | "deny">("allow");
+  const libraryRule = LIBRARY_OPTIONS.some(option => option.value === polCap);
   const [polReason, setPolReason] = useState("");
 
   const evaluatePolicyTest = async (): Promise<void> => {
@@ -103,7 +107,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
         capability: polCap.trim(),
         scopeKind: "global",
         scopeId: "*",
-        effect: polEffect,
+        effect: libraryRule ? "deny" : polEffect,
         reason: polReason.trim() || "设置页手动授权",
         actor: "owner",
       }),
@@ -208,7 +212,10 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
             ariaLabel="授权对象类型"
             value={polSubjectKind}
             options={SUBJECT_KIND_OPTIONS}
-            onChange={setPolSubjectKind}
+            onChange={value => {
+              setPolSubjectKind(value);
+              if (value !== "bot" && libraryRule) setPolCap("project.read");
+            }}
             style={{ minWidth: 138 }}
           />
           <input
@@ -221,14 +228,14 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
           <SfSelect
             ariaLabel="操作权限"
             value={polCap}
-            options={CAPABILITY_OPTIONS}
+            options={polSubjectKind === "bot" ? [...CAPABILITY_OPTIONS, ...LIBRARY_OPTIONS] : CAPABILITY_OPTIONS}
             onChange={setPolCap}
             style={{ minWidth: 195 }}
           />
           <SfSelect
             ariaLabel="允许或拒绝"
-            value={polEffect}
-            options={EFFECT_OPTIONS}
+            value={libraryRule ? "deny" : polEffect}
+            options={libraryRule ? EFFECT_OPTIONS.filter(o => o.value === "deny") : EFFECT_OPTIONS}
             onChange={setPolEffect}
             style={{ minWidth: 110 }}
           />
@@ -249,6 +256,7 @@ export function PoliciesSection(props: PoliciesSectionProps): ReactNode {
           </button>
         </div>
 
+        {libraryRule && <p>此处的拒绝规则优先于项目授权。指定会话或共享请在项目资料里操作。</p>}
         <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 240 }}>
           {props.policies.map((p) => (
             <div

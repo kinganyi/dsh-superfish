@@ -76,6 +76,43 @@ try {
       value(e.upsertPresence({sessionUid:session.sessionUid,status:"active"}));
     }
   }
+  if (process.argv.includes("--library")) {
+    const projectId = project.projectId;
+    const api = async (body) => {
+      let result;
+      await h.panelHandler({ method: body ? "POST" : "GET", url: "/superfish/api/library?projectId=" + projectId, body },
+        { writeHead() {}, end(data) { result = JSON.parse(String(data)); } }, { principal: { kind: "owner" } });
+      if (!result.ok) throw new Error(result.error.message);
+      return result.data;
+    };
+    const save = (input, opts = {}) => api({ action: "save", projectId, input, ...opts });
+    for (let i = 0; i < 3; i++) {
+      const s = value(e.getSessionByHostId("dsh", "tide-sample-" + i + "-0"));
+      value(await e.assignProjectRole({ projectKey: "tide", streamId: s.streamId, botId: s.botId,
+        sessionUid: s.sessionUid, sessionTitle: s.title, assignedBy: owner, role: "leader" }));
+    }
+    value(e.writeMemory({ scopeKind: "project", scopeId: projectId, kind: "rule", title: "观测站时间与潮高单位",
+      body: "潮位按米记录，现场日志统一标注 UTC+8。跨日观测需写明观测日期。", aiVisible: true, createdByKind: "human", createdById: owner }));
+    const { sources, supported } = await api();
+    const link = async (source, note) => save({ kind: "document", title: source.title, location: source.location,
+      ref: { kind: source.kind, id: source.id }, note });
+    if (supported) {
+      await save({ kind: "credential", title: "海图服务 · API Key", location: "https://maps.tide.invalid", account: "coast-reader",
+        environment: "试读", secret: "preview-only-map-key", note: "虚构凭据，仅用于本机体验。可用「指定会话」选择允许访问的成员。" });
+      await save({ kind: "credential", title: "观测站 · 登录账号", location: "192.0.2.17", account: "tide-viewer", secret: "preview-only",
+        note: "演示用账号，不能用于登录。", environment: "测试" }, { shared: true });
+    }
+    await save({ kind: "artifact", title: "手册 · 试读版导出", location: "D:\\Tide\\deliveries\\handbook.pdf", note: "交给校对组的 PDF 文件。" });
+    await save({ kind: "dependency", title: "离线地图工具链", location: "/opt/tide/map-kit", environment: "构建机" });
+    await save({ kind: "machine", title: "海湾观测站", location: "192.0.2.17", note: "通过测试网络连接，登录账号见同名凭据。", environment: "测试" });
+    await save({ kind: "workspace", title: "潮汐手册源文件", location: "D:\\Tide\\handbook", environment: "本机" });
+    await link(sources.find(s => s.kind === "memory"), "用于核对图例与时间格式。");
+    await link(sources.find(s => s.kind === "project"), "引用项目目标，更新后在这里核对。");
+    const doc = sources.find(s => s.kind === "vault" && s.location.endsWith("回归清单.md"));
+    const entry = await link(doc, "手册发布前逐项核对。");
+    await save({ kind: "document", title: "试读版验收清单", location: doc.location,
+      note: "发布前请核对地图标注、夜间阅读体验与离线数据。", ref: { kind: doc.kind, id: doc.id } }, { id: entry.id, version: 1 });
+  }
   const note = await post("ask",{requestId:"example-memory",text:"请记住，潮汐计划的试读版需要保留离线地图。"});
   await post("save",{...note.assistant.proposal,messageId:note.assistant.id});
   await post("save",{kind:"commitment",text:"一起核对潮汐手册的试读反馈",dueAt:new Date(Date.now()-60000).toISOString()});

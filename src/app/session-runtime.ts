@@ -13,6 +13,7 @@
  *    and automatically matches `project_id` from `cwd` via longest-prefix `root_path` matching.
  */
 import type { EngineForRuntime } from "../domain/engine.ts";
+import { redactMetaString } from "../domain/redact.ts";
 import { isRoleRetirementCloseReason } from "../domain/role-retirement.ts";
 import type { TimelineTaskInput, TimelineTaskStatus } from "../domain/timeline.ts";
 import type { Effect } from "../domain/types.ts";
@@ -250,11 +251,12 @@ export class SessionRuntime {
       ?? readNonEmptyString(s.cwd)
       ?? readNonEmptyString(raw.header?.cwd)
       ?? readNonEmptyString(raw.cwd);
-    const title =
+    const rawTitle =
       readNonEmptyString(s.header?.title)
       ?? readNonEmptyString(s.title)
       ?? readNonEmptyString(raw.header?.title)
       ?? readNonEmptyString(raw.title);
+    const title = rawTitle ? redactMetaString(rawTitle, 0) : rawTitle;
     const parentSession =
       readNonEmptyString(s.header?.parentSession)
       ?? readNonEmptyString(s.header?.parentSessionId)
@@ -459,7 +461,7 @@ export class SessionRuntime {
     const meta = this.upsertCachedSessionMeta(id, session);
 
     if (type === "session/title" && typeof data.title === "string" && data.title.trim().length > 0) {
-      meta.title = data.title.trim();
+      meta.title = redactMetaString(data.title.trim(), 0);
     } else if (type === "workspace-root/change" || type === "session/cwd") {
       const nextCwd =
         readNonEmptyString(data.cwd)
@@ -515,7 +517,7 @@ export class SessionRuntime {
     }
 
     if (type === "session/title" && typeof data.title === "string") {
-      patch.title = data.title;
+      patch.title = redactMetaString(data.title, 0);
     } else if (type === "workspace-root/change" || type === "session/cwd") {
       const nextCwd =
         readNonEmptyString(data.cwd)

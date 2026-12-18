@@ -2,6 +2,7 @@
  * M1 Storage Delegate — Projects, Goals, Streams, Sessions, Presence, Timelines & Rooms.
  * Uses `SqlDatabase` passed from `SqliteStorage` (never imports `node:sqlite` directly).
  */
+import { LibraryStore } from "./library-store.ts";
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { nextId, nowIso } from "../domain/ids.ts";
@@ -854,6 +855,8 @@ export class M1ProjectsStore {
       const projectId = String(proj.project_id);
       const key = String(proj.key);
       const name = String(proj.name);
+
+      LibraryStore.detachProject(this.db, projectId);
 
       // Ordered FK-safe cleanup across all 11 tables referencing sf_projects (ZERO memory.sqlite deletion!)
       const sessRes = this.db

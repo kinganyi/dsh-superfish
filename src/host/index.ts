@@ -13,6 +13,10 @@
  */
 import { dirname, join, resolve } from "node:path";
 import { HomeService } from "../app/home-service.ts";
+import { LibraryService } from "../app/library-service.ts";
+import { LibraryStore } from "../storage/library-store.ts";
+import { createProjectSecretCodec } from "./project-secret.ts";
+import { captureLibraryMessage } from "../app/library-capture.ts";
 import { CompanionStore } from "../storage/companion-store.ts";
 import { AiTaskWorker } from "../app/ai-task-worker.ts";
 import { AnalysisRunner } from "../app/analysis-runner.ts";
@@ -794,6 +798,13 @@ function bootRuntime(
   const panelEngine: EngineForPanel = engine;
   const runtimeEngine: EngineForRuntime = engine;
   const workerEngine: EngineForWorker = engine;
+  const projectSecrets = createProjectSecretCodec();
+  let library: LibraryService | undefined;
+  try {
+    library = new LibraryService(new LibraryStore(storage.controlDb, storage.memoryDb), storage, projectSecrets);
+  } catch {
+    ctx.logger?.error?.("[dsh-superfish] 项目资料初始化失败，请检查控制库状态。");
+  }
   const toolsEngineProxy = createToolsEngineProxy(engine);
 
   // ── Corpus v3 Single-Writer Client & Multi-Host Backfill Scheduler ────────
@@ -1020,6 +1031,13 @@ function bootRuntime(
         });
       }
       if (extracted.segments.length === 0) return;
+      if (library && event.type === "user/message") {
+        // Only live DSH entries are eligible. Neither backfill nor a caller-provided
+        // projectId / inferred cwd may authorize capture.
+        void captureLibraryMessage(library, sessionMeta, event, extracted.segments[0]!, () => sessionRuntime.flushNow()).catch(() => {
+          ctx.logger?.warn?.("[dsh-superfish] 项目资料自动收录失败，请检查项目归属和本机凭据保护服务。");
+        });
+      }
       const sessView = runtimeEngine.getSessionByHostId("dsh", sid);
       const liveSess = sessView.ok ? sessView.data : null;
       const resolvedCwd = extracted.cwdUpdate ?? sessionMeta.cwd ?? liveSess?.cwd ?? null;
@@ -1341,6 +1359,7 @@ function bootRuntime(
   });
   const disposeSteeringTools = installSuperfishTools({
     ctx,
+    library,
     engine: toolsEngineProxy,
     questionRouter,
     steeringDispatcher,
@@ -1371,6 +1390,7 @@ function bootRuntime(
   });
   const disposeProjectRoleContext = installProjectRoleContext({
     ctx,
+    library,
     engine: runtimeEngine,
     logger: ctx.logger,
   });
@@ -1408,6 +1428,7 @@ function bootRuntime(
     ctx.logger?.error?.("[dsh-superfish] 个人档案初始化失败，请检查控制库状态。");
   }
   const routeDeps = {
+    library,
     home,
     prefix,
     engine: panelEngine,
@@ -1610,6 +1631,7 @@ function bootRuntime(
     }
     shutdownStarted = true;
     disposed = true;
+    projectSecrets.dispose();
     teardownServicesSync();
     const backfillDone = backfillScheduler.dispose().catch(() => {});
     // Tiering must settle BEFORE the ingest client is disposed (it drives the single writer).

@@ -2,6 +2,7 @@ import { Feedback, useFeedback } from "../components/Feedback.tsx";
 import { Glyph } from "../components/Icons.tsx";
 import { Seascape } from "../components/Seascape.tsx";
 import { SessionLog } from "./projects/SessionLog.tsx";
+import { ProjectLibrary } from "./projects/ProjectLibrary.tsx";
 import { projectStyles } from "./projects/styles.ts";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
@@ -102,6 +103,8 @@ const BOTS_BRIEF_STALE_MS = 60_000;
 
 export function ProjectsPage(props: {
   readonly requestedKey?: string | null;
+  readonly onCredential?: (id: string) => void;
+  readonly libraryItemId?: string | null;
   readonly onKeyHandled?: () => void;
   /** Keep-Alive gate: while the tab is hidden no polling / hidden refresh runs. */
   readonly isActive?: boolean;
@@ -136,6 +139,7 @@ export function ProjectsPage(props: {
   const [expandedAttentionId, setExpandedAttentionId] = useState<string | null>(null);
   // Unified Glass Drawer for all management / creation / editing actions
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
+  const [library, setLibrary] = useState<{ projectKey: string; itemId?: string } | null>(null);
   const [drawerTab, setDrawerTab] = useState<ManageDrawerTab>("goal");
 
   // Selection changes synchronously, before its request resolves. Late detail,
@@ -444,8 +448,17 @@ export function ProjectsPage(props: {
   useEffect(() => {
     if (!props.requestedKey) return;
     setSelectedKey(props.requestedKey);
+    if (props.libraryItemId) {
+      setDrawerOpen(false);
+      setChatFocus(false);
+    }
+    setLibrary(props.libraryItemId ? { projectKey: props.requestedKey, itemId: props.libraryItemId } : null);
     props.onKeyHandled?.();
-  }, [props.requestedKey, props.onKeyHandled]);
+  }, [props.requestedKey, props.libraryItemId, props.onKeyHandled]);
+
+  useEffect(() => {
+    if (props.isActive === false) setLibrary(null);
+  }, [props.isActive]);
 
   // Remember the human's project so the next panel mount lands here directly.
   useEffect(() => {
@@ -626,6 +639,9 @@ export function ProjectsPage(props: {
         actions={<>
           {projectReady && <>
             <button className="sf-btn sf-btn-sm sf-btn-primary" type="button" onClick={()=>openDrawer("goal")}><Glyph name="prefs" size={14}/>目标文档</button>
+            <button className="sf-btn sf-btn-sm" type="button" onClick={() => setLibrary({ projectKey: project.key })}>
+              <Glyph name="folder" size={14}/>项目资料{detail.libraryPending ? <span title="有新资料待确认" className="sf-mono">{detail.libraryPending}</span> : null}
+            </button>
             <button className="sf-btn sf-btn-sm" type="button" onClick={()=>openDrawer("sessions")}
               title="管理本项目会话，认领尚未归属项目的会话">
               <Glyph name="link" size={14}/>会话归属
@@ -638,6 +654,10 @@ export function ProjectsPage(props: {
           )}
         </>} />
       {!drawerOpen && feedback}
+      {projectReady && props.isActive !== false && library?.projectKey === project.key && (
+        <ProjectLibrary key={project.projectId} projectId={project.projectId} projectName={project.name}
+          onCredential={props.onCredential} itemId={library.itemId} openSession={props.openSession} onClose={() => setLibrary(null)} />
+      )}
       {!projectReady && !error && (loading || selectedKey ?
         <div className="sf-logempty" role="status">正在同步项目与会话…</div> :
         <div className="sf-glass sf-logempty"><Glyph name="projects" size={32}/><strong>还没有项目</strong>新建项目后，可归入已有会话，为 BOT 分配工作线并跟进任务。<button className="sf-btn sf-btn-primary" onClick={()=>openDrawer("create")}>新建项目</button></div>)}

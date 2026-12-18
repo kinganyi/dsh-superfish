@@ -47,7 +47,8 @@ export function SuperfishMainPanel(props: {
   // Restore the last visited tab from the module-level UI memory so returning
   // from a DSH conversation lands exactly where the human left off.
   const [quick, setQuick] = useState(false);
-  const [requestedProject, setRequestedProject] = useState<string | null>(null);
+  const [requestedCredential, setRequestedCredential] = useState<string>();
+  const [requestedProject, setRequestedProject] = useState<{ key: string; itemId?: string } | null>(null);
   const [compact, setCompact] = useState(uiMemory.compact);
   const [activeTab, setActiveTab] = useState<ConsoleTabId>(() => uiMemory.lastActiveTab);
   // Keep-Alive bookkeeping: once a tab has been visited it stays mounted and is
@@ -394,14 +395,16 @@ export function SuperfishMainPanel(props: {
             survive) while `isActive` gates polling and hidden requests. */}
         <Home active={activeTab === "home"} quick={quick} onClose={() => setQuick(false)}
           onTheme={setThemeMode} onNavigate={(tab, key) => {
-            if (tab === "projects" && key) setRequestedProject(key);
+            if (tab === "projects" && key) setRequestedProject({ key });
             activateTab(tab);
           }} onSource={(kind,id) => { setQuick(false); setProvenanceTarget({kind,id}); }} />
 
         {visitedTabs.has("projects") && (
           <WorkspaceView active={activeTab === "projects"}>
             <ProjectsPage
-              requestedKey={requestedProject} onKeyHandled={() => setRequestedProject(null)}
+              onCredential={id => { setRequestedCredential(id); activateTab("memory"); }}
+              requestedKey={requestedProject?.key} libraryItemId={requestedProject?.itemId}
+              onKeyHandled={() => setRequestedProject(null)}
               isActive={activeTab === "projects"}
               openSession={props.openSession}
               onOverviewChanged={() => void refreshOverviewOnly()}
@@ -412,6 +415,7 @@ export function SuperfishMainPanel(props: {
         {visitedTabs.has("memory") && (
           <WorkspaceView active={activeTab === "memory"}>
             <MemoryVaultPage
+              requestedCredential={requestedCredential} clearRequest={setRequestedCredential}
               isActive={activeTab === "memory"}
               onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
               onOpenSearch={openSearchPalette}
@@ -496,6 +500,10 @@ export function SuperfishMainPanel(props: {
       <CommandPalette
         open={searchOpen}
         onClose={() => setSearchOpen(false)}
+        onOpenLibrary={(key, itemId) => {
+          setRequestedProject({ key, itemId });
+          activateTab("projects");
+        }}
         onInspectProvenance={(kind, id) => setProvenanceTarget({ kind, id })}
       />
       <ProvenanceDrawer

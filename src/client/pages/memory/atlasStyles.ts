@@ -13,7 +13,7 @@ export const atlasStyles = `
   .sf-page.sf-atlas {gap:8px;padding-block:9px}
 }
 @container sf (max-width:545px) {
-  .sf-atlas .atlas-nav .sf-tabs {width:100%;justify-content:space-between;gap:4px;flex-wrap:nowrap}
+  .sf-atlas .atlas-nav .sf-tabs {width:100%;justify-content:space-between;gap:4px;flex-wrap:wrap}
   .sf-atlas .atlas-nav .sf-tab {font-size:12px;height:33px;flex-shrink:0;gap:3px}
   .sf-atlas .atlas-nav .sf-tab svg {display:none}
 }
