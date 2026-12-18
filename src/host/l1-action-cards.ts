@@ -105,7 +105,7 @@ export function installL1ActionCards(deps: {
       snooze: {},
     },
     openPhases: ["ready", "snoozed"],
-    statusGuidance: "SuperFish 已记录用户在对话中对该决策的反馈，并已同步到记忆与进化闭环。",
+    statusGuidance: "已记录该决策反馈并更新相关记忆。",
     async reconcile(agent, proposal): Promise<void> {
       const res = deps.engine.getEvolutionProposal(proposal.details.proposalId);
       if (!res.ok) return;
@@ -145,7 +145,7 @@ export function installL1ActionCards(deps: {
           proposalId: id,
           editedTitle: typeof payload?.title === "string" ? payload.title : undefined,
           editedBody: typeof payload?.body === "string" ? payload.body : undefined,
-          note: typeof payload?.note === "string" ? payload.note : "l1_action_card",
+          note: typeof payload?.note === "string" ? payload.note : "",
           actorKind: "human",
           actorId: actor,
           attribution,
@@ -196,7 +196,7 @@ export function installL1ActionCards(deps: {
       if (verb === "snooze") {
         const res = deps.engine.snoozeEvolutionProposal({
           proposalId: id,
-          reason: typeof payload?.reason === "string" ? payload.reason : "snoozed_from_l1",
+          reason: typeof payload?.reason === "string" ? payload.reason : "暂缓处理",
           actorId: actor,
         });
         if (!res.ok) return { status: "refused", reason: res.message };
@@ -214,7 +214,7 @@ export function installL1ActionCards(deps: {
         return { status: "settled", decision };
       }
 
-      return { status: "refused", reason: `unsupported_verb:${verb}` };
+      return { status: "refused", reason: `不支持的操作：${verb}` };
     },
   });
 }

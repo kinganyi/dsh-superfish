@@ -174,7 +174,7 @@ export async function tryHandleProjectsKrRoutes(rctx: RouteContext): Promise<boo
     if (!kr.ok || kr.data.projectId !== detail.data.project.projectId) {
       rctx.sendJson(404, false, null, {
         code: "KR_NOT_FOUND",
-        message: `未找到该项目下的关键成果：${seg[3]}`,
+        message: "未找到该关键成果",
       });
       return true;
     }
@@ -209,7 +209,7 @@ export async function tryHandleProjectsKrRoutes(rctx: RouteContext): Promise<boo
     if (forbidden.length > 0) {
       rctx.sendJson(400, false, null, {
         code: "FIELD_NOT_ALLOWED",
-        message: `新建 KR 不接受 ${forbidden.join("、")}：status/progressPct 已冻结只读，达成仅由 Owner 验收交付产生`,
+        message: "新建关键成果时不能设置状态、进度等由系统维护的字段",
       });
       return true;
     }

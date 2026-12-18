@@ -112,27 +112,27 @@ export function evaluateStructureGate(params: {
 }): GateResult {
   const kind = params.kind.trim();
   if (!(ADMISSION_KINDS as readonly string[]).includes(kind)) {
-    return { status: "fail", detail: `kind 必须是 ${ADMISSION_KINDS.join(" / ")}（收到 ${JSON.stringify(kind)}）` };
+    return { status: "fail", detail: "不支持的内容类型，请重新选择" };
   }
 
   const title = params.title;
   if (title.length < TITLE_MIN_CHARS || title.length > TITLE_MAX_CHARS) {
-    return { status: "fail", detail: `标题长度必须 ${String(TITLE_MIN_CHARS)}–${String(TITLE_MAX_CHARS)} 字（实际 ${String(title.length)}）` };
+    return { status: "fail", detail: `标题长度需在 ${String(TITLE_MIN_CHARS)}–${String(TITLE_MAX_CHARS)} 字之间（当前 ${String(title.length)} 字）` };
   }
 
   const bodyBytes = utf8Bytes(params.body);
   const limit = bodyLimitFor(kind);
   if (bodyBytes < 1 || bodyBytes > limit) {
-    return { status: "fail", detail: `正文必须 1–${String(limit)} 字节（实际 ${String(bodyBytes)}）` };
+    return { status: "fail", detail: `正文长度需在 1–${String(limit)} 字节之间（当前 ${String(bodyBytes)} 字节）` };
   }
 
   for (const pattern of SUSPICIOUS_PATTERNS) {
     if (pattern.test(params.body) || pattern.test(title)) {
-      return { status: "fail", detail: "疑似凭证（BEGIN 块 / sk- / 32+ 位十六进制长串），禁止写入记忆库" };
+      return { status: "fail", detail: "疑似凭证：内容包含密钥或访问令牌，请删除后再试" };
     }
   }
 
-  return { status: "pass", detail: `结构检查通过（${String(bodyBytes)}/${String(limit)} 字节）` };
+  return { status: "pass", detail: "结构检查通过" };
 }
 
 /**
@@ -148,7 +148,7 @@ export function evaluateSizeGate(params: {
   const bodyBytes = utf8Bytes(params.body);
   const limit = bodyLimitFor(params.kind.trim());
   if (bodyBytes > limit) {
-    return { status: "fail", detail: `正文 ${String(bodyBytes)} 字节 > 上限 ${String(limit)} 字节` };
+    return { status: "fail", detail: `正文超过上限（${String(limit)} 字节）` };
   }
 
   // Quota is only meaningful when the caller knows the current usage; absent that, size is
@@ -156,12 +156,12 @@ export function evaluateSizeGate(params: {
   if (params.usedInScope !== undefined) {
     const quota = params.scopeQuota ?? DEFAULT_SCOPE_QUOTA;
     if (quota > 0 && params.usedInScope >= quota) {
-      return { status: "fail", detail: `该作用域已满（${String(params.usedInScope)}/${String(quota)}）` };
+      return { status: "fail", detail: `该范围已满（${String(params.usedInScope)}/${String(quota)}）` };
     }
-    return { status: "pass", detail: `${String(bodyBytes)}/${String(limit)} 字节；配额 ${String(params.usedInScope)}/${String(quota)}` };
+    return { status: "pass", detail: `大小检查通过：${String(bodyBytes)}/${String(limit)} 字节，使用量 ${String(params.usedInScope)}/${String(quota)}` };
   }
 
-  return { status: "pass", detail: `${String(bodyBytes)}/${String(limit)} 字节（未提供作用域用量，跳过配额判定）` };
+  return { status: "pass", detail: `大小检查通过：${String(bodyBytes)}/${String(limit)} 字节` };
 }
 
 /**
@@ -174,11 +174,11 @@ export function evaluateReplayGate(evidence: unknown): GateResult {
   if (value === undefined || value === null || typeof value !== "object") {
     return {
       status: "not_run",
-      detail: "缺 replay 证据：需要 replay.{status=\"pass\"|\"fail\"|\"not_run\", exit_code, command, output_digest}",
+      detail: "缺少用例回放结果，无法确认是否通过",
     };
   }
   if (String(value.status) === "not_run") {
-    return { status: "not_run", detail: String(value.reason ?? "回放未运行") };
+    return { status: "not_run", detail: String(value.reason ?? "尚未进行用例回放") };
   }
   const exitCode = Number(value.exit_code ?? -1);
   if (String(value.status) === "pass" && exitCode === 0) {
@@ -189,7 +189,7 @@ export function evaluateReplayGate(evidence: unknown): GateResult {
       output_digest: typeof value.output_digest === "string" ? value.output_digest : "",
     };
   }
-  return { status: "fail", detail: "replay 证据不是 pass/exit_code=0（回放失败或摘要不匹配）" };
+  return { status: "fail", detail: "用例回放未通过（回放失败或结果不匹配）" };
 }
 
 /**
@@ -201,11 +201,11 @@ export function evaluateNoRegressionGate(evidence: unknown): GateResult {
   if (value === undefined || value === null || typeof value !== "object") {
     return {
       status: "not_run",
-      detail: "缺 no_regression 证据：需要 no_regression.{status, failed, passed, baseline}，且 baseline 必须是当前已上线版本",
+      detail: "缺少历史回归结果，无法确认是否退化",
     };
   }
   if (String(value.status) === "not_run") {
-    return { status: "not_run", detail: String(value.reason ?? "不回归未运行") };
+    return { status: "not_run", detail: String(value.reason ?? "尚未进行历史回归对比") };
   }
   const failed = Number(value.failed ?? -1);
   if (String(value.status) === "pass" && failed === 0) {
@@ -218,7 +218,7 @@ export function evaluateNoRegressionGate(evidence: unknown): GateResult {
   }
   return {
     status: "fail",
-    detail: `不回归未通过（failed=${String(Number.isFinite(failed) ? failed : "?")}）；基线须为当前已上线版本`,
+    detail: `历史回归未通过：${Number.isFinite(failed) ? `${String(failed)} 条用例失败` : "存在失败用例"}，基线应为当前已发布版本`,
   };
 }
 
@@ -267,8 +267,18 @@ export function evaluateGates(
 
 /** Human-readable one-liner for a gate bundle, for error messages and audit rows. */
 export function describeGates(result: GatesResult): string {
-  const parts = GATE_ORDER.map((name) => `${name}=${result[name].status}`);
-  return `四门：${parts.join(" / ")}（总体 ${result.overall}）`;
+  const gateLabel: Readonly<Record<GateName, string>> = {
+    structure: "结构检查",
+    size: "大小检查",
+    replay: "用例回放",
+    no_regression: "历史回归",
+  };
+  const statusLabel: Readonly<Record<GateStatus, string>> = {
+    pass: "通过",
+    fail: "未通过",
+    not_run: "未完成",
+  };
+  return `发布检查：${GATE_ORDER.map((name) => `${gateLabel[name]}${statusLabel[result[name].status]}`).join("、")}`;
 }
 
 /** Read a gate bundle back out of a stored `gates_json` payload, tolerating legacy / empty shapes. */

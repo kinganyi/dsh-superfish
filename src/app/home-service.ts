@@ -52,7 +52,7 @@ export class HomeService {
   }
 
   assertIdle(): void {
-    if (this.disposed || this.active) throw new CompanionError("CONFLICT", "请先等待当前对话结束，或停止回答。");
+    if (this.disposed || this.active) throw new CompanionError("CONFLICT", "上一条回复正在生成，请稍候或先停止。");
   }
 
   async ask(input: CompanionQuestion, signal: AbortSignal): Promise<CompanionTurn> {
@@ -69,7 +69,7 @@ export class HomeService {
       throw new CompanionError("CONFLICT", "这段对话已在别处更新，请重新打开后继续。");
     }
     const origin = originId ? this.store.getRecord(originId) : null;
-    if (originId && origin?.kind !== "origin") throw new CompanionError("NOT_FOUND", "没有找到这份前史。");
+    if (originId && origin?.kind !== "origin") throw new CompanionError("NOT_FOUND", "未找到该背景资料。");
     const { modelRef, allowContext, id, createdAt } = this.store.profile();
     const records = modelRef === "local" || !this.deps.llm?.stream ? [] : this.store.recall(text, 14);
     const ctrl = this.active = new AbortController();

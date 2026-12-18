@@ -245,7 +245,7 @@ function createWebhookAdapter(config: {
         return {
           ok: true,
           code: "DRY_RUN_OK",
-          message: `${config.label} 渠道预演通过（未外发网络请求）`,
+          message: `${config.label} 预演通过`,
           dryRun: true,
           detail: {
             channel: config.id,
@@ -260,7 +260,7 @@ function createWebhookAdapter(config: {
         return {
           ok: false,
           code: "CHANNEL_NOT_CONFIGURED",
-          message: `未配置 ${config.label} 外发凭证（请通过环境变量 ${config.envVarName} 或 ~/.dsh/.credentials.yaml 提供 HTTPS Webhook 地址）`,
+          message: `未配置 ${config.label} 外发凭证（请设置环境变量 ${config.envVarName}）`,
         };
       }
 
@@ -268,7 +268,7 @@ function createWebhookAdapter(config: {
         return {
           ok: false,
           code: "INVALID_CHANNEL_ENDPOINT",
-          message: `${config.label} 外发地址必须使用合法 HTTPS URL（凭证值已脱敏）`,
+          message: `${config.label} 外发地址必须是合法的 HTTPS 地址`,
         };
       }
 
@@ -314,14 +314,12 @@ function createWebhookAdapter(config: {
           externalMessageId,
           dryRun: false,
         };
-      } catch (err) {
-        const reason = err instanceof Error ? err.message : String(err);
-        // Never leak webhook URL in error message
-        const safeReason = reason.replace(/https?:\/\/\S+/gi, "[REDACTED_URL]");
+      } catch {
+        // Never leak the webhook URL or a raw network error to the caller.
         return {
           ok: false,
           code: "CHANNEL_SEND_FAILED",
-          message: `${config.label} 外发异常：${safeReason}`,
+          message: `${config.label} 外发失败，请检查网络或凭证`,
         };
       } finally {
         clearTimeout(timer);
@@ -355,15 +353,15 @@ export class ChannelNotifier {
     // 1. In-app console queue (`web`) — zero public network traffic
     this.registerAdapter({
       id: "web",
-      label: "站内控制台队列",
+      label: "站内通知",
       isExternal: false,
       async send(req: ChannelSendRequest): Promise<ChannelSendResult> {
         return {
           ok: true,
           code: req.dryRun ? "DRY_RUN_OK" : "QUEUED_WEB",
           message: req.dryRun
-            ? "站内控制台通知预演通过"
-            : "已写入站内控制台注意力队列（/superfish/api/attention）",
+            ? "站内通知预演通过"
+            : "已加入站内通知队列",
           externalMessageId: req.attentionId,
           dryRun: req.dryRun,
         };
@@ -433,7 +431,7 @@ export class ChannelNotifier {
       return {
         ok: false,
         code: "UNSUPPORTED_CHANNEL",
-        message: `不支持的通知渠道「${channel}」（当前已注册：${[...this.adapters.keys()].join(", ")}）`,
+        message: `不支持的通知渠道「${channel}」`,
         channel,
         style,
         delivered: false,
@@ -444,7 +442,7 @@ export class ChannelNotifier {
       return {
         ok: false,
         code: "OWNER_REQUIRED",
-        message: "仅经过验证的宿主所有者（owner）可执行该人类身份外发操作",
+        message: "仅项目负责人可执行外发操作",
         channel,
         style,
         delivered: false,
@@ -600,7 +598,7 @@ export class ChannelNotifier {
         return {
           ok: true,
           code: "DEDUPLICATED",
-          message: "24 小时内已投递过相同通知，已自动去重防刷屏",
+          message: "24 小时内已发送过相同通知，已自动去重",
           channel,
           style,
           delivered: false,
@@ -616,7 +614,7 @@ export class ChannelNotifier {
       return {
         ok: true,
         code: "DEDUPLICATED",
-        message: "24 小时内已投递过相同通知，已自动去重防刷屏",
+        message: "24 小时内已发送过相同通知，已自动去重",
         channel,
         style,
         delivered: false,
@@ -631,7 +629,7 @@ export class ChannelNotifier {
       return {
         ok: true,
         code: "DEDUPLICATED",
-        message: "24 小时内已有相同的待处理站内通知，已自动合并计数",
+        message: "24 小时内已有相同的待处理通知，已自动合并计数",
         channel,
         style,
         delivered: false,
@@ -649,7 +647,7 @@ export class ChannelNotifier {
       return {
         ok: true,
         code: "SUPPRESSED_BY_DOWNGRADE",
-        message: `主题「${topicKey}」因连续被忽略已自动降级为静默（level=${downgradeLevel}），仅记录不外发`,
+        message: `主题「${topicKey}」已自动设为静音，不再外发通知`,
         channel,
         style,
         delivered: false,
@@ -666,7 +664,7 @@ export class ChannelNotifier {
       return {
         ok: true,
         code: "QUEUED_FOR_DIGEST",
-        message: `主题「${topicKey}」因多次被忽略已降级为摘要模式（level=${downgradeLevel}），已入队等待汇总投递`,
+        message: `主题「${topicKey}」已设为摘要通知，将合并发送`,
         channel,
         style,
         delivered: false,

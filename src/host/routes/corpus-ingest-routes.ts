@@ -27,7 +27,7 @@ export async function tryHandleCorpusIngestRoutes(rctx: RouteContext): Promise<b
 
   if (method === "POST" && subpath === "/corpus/ingest") {
     if (!deps.corpusIngestClient) {
-      rctx.sendJson(503, false, null, { code: "CORPUS_INGEST_UNAVAILABLE", message: "实时语料写入管线未挂载" });
+      rctx.sendJson(503, false, null, { code: "CORPUS_INGEST_UNAVAILABLE", message: "语料接收服务暂未就绪，请稍后重试" });
       return true;
     }
     const parsedBody = await rctx.readJsonBodyOrReply();
@@ -73,13 +73,13 @@ export async function tryHandleCorpusIngestRoutes(rctx: RouteContext): Promise<b
     } else {
       rctx.sendJson(401, false, null, {
         code: "UNAUTHORIZED",
-        message: "需要有效的 Bearer 收录令牌（sfct_...）或本地所有者身份方可上报语料",
+        message: "需要有效的访问令牌或本地权限",
       });
       return true;
     }
 
     if (!sessionId) {
-      rctx.sendJson(400, false, null, { code: "INVALID_SESSION_ID", message: "sessionId 不能为空" });
+      rctx.sendJson(400, false, null, { code: "INVALID_SESSION_ID", message: "会话标识不能为空" });
       return true;
     }
 
@@ -95,7 +95,7 @@ export async function tryHandleCorpusIngestRoutes(rctx: RouteContext): Promise<b
     if (segments.length === 0) {
       rctx.sendJson(400, false, null, {
         code: "EMPTY_SEGMENTS",
-        message: "segments 至少需包含 1 条有效片段（loc/role/text）",
+        message: "请至少提供一条有效内容",
       });
       return true;
     }
@@ -168,12 +168,12 @@ export async function tryHandleCorpusIngestRoutes(rctx: RouteContext): Promise<b
     if (!VALID_IM_CHANNELS.has(channel)) {
       rctx.sendJson(400, false, null, {
         code: "INVALID_IM_CHANNEL",
-        message: `不支持的 IM 渠道「${seg[2]!}」，仅支持 feishu / wecom / weixin / qq`,
+        message: "不支持的消息渠道",
       });
       return true;
     }
     if (!deps.corpusIngestClient) {
-      rctx.sendJson(503, false, null, { code: "CORPUS_INGEST_UNAVAILABLE", message: "实时语料写入管线未挂载" });
+      rctx.sendJson(503, false, null, { code: "CORPUS_INGEST_UNAVAILABLE", message: "语料接收服务暂未就绪，请稍后重试" });
       return true;
     }
     const parsedBody = await rctx.readJsonBodyOrReply();
@@ -203,7 +203,7 @@ export async function tryHandleCorpusIngestRoutes(rctx: RouteContext): Promise<b
           ? String(secretsSetting.data[channel]).trim()
           : (process.env.SUPERFISH_IM_WEBHOOK_SECRET ?? "").trim();
       if (!channelSecret || !verifyHmacSha256Signature(parsedBody.rawText, channelSecret, sigHeader)) {
-        rctx.sendJson(401, false, null, { code: "INVALID_SIGNATURE", message: "IM Webhook HMAC-SHA256 签名校验失败" });
+        rctx.sendJson(401, false, null, { code: "INVALID_SIGNATURE", message: "消息签名校验失败" });
         return true;
       }
       actorId = `im-webhook:${channel}`;
@@ -214,7 +214,7 @@ export async function tryHandleCorpusIngestRoutes(rctx: RouteContext): Promise<b
     } else {
       rctx.sendJson(401, false, null, {
         code: "UNAUTHORIZED",
-        message: "IM Webhook 需提供有效 Bearer 收录令牌（sfct_...）或 HMAC-SHA256 签名",
+        message: "需要有效的访问令牌或消息签名",
       });
       return true;
     }
@@ -228,7 +228,7 @@ export async function tryHandleCorpusIngestRoutes(rctx: RouteContext): Promise<b
     if (!externalThreadId || !text) {
       rctx.sendJson(400, false, null, {
         code: "INVALID_IM_PAYLOAD",
-        message: "externalThreadId（或 threadId）与 text 不能为空",
+        message: "会话标识和消息内容不能为空",
       });
       return true;
     }

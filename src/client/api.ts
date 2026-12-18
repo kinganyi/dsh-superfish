@@ -1565,14 +1565,14 @@ async function executeSuperfishRequest<T>(
       return {
         ok: false,
         code: `HTTP_${res.status}`,
-        message: `非 JSON 响应 (HTTP ${res.status})`,
+        message: `服务返回格式异常（HTTP ${res.status}）`,
       };
     }
     if (!res.ok || !parsed.ok || parsed.data === undefined) {
       return {
         ok: false,
         code: parsed.error?.code ?? `HTTP_${res.status}`,
-        message: parsed.error?.message ?? `请求失败 (HTTP ${res.status})`,
+        message: parsed.error?.message ?? `请求失败（HTTP ${res.status}）`,
         ...(parsed.data !== null && parsed.data !== undefined ? { detailData: parsed.data } : {}),
       };
     }
@@ -1582,9 +1582,9 @@ async function executeSuperfishRequest<T>(
       durationMs: parsed.meta?.durationMs ?? 0,
       ts: parsed.meta?.ts ?? "",
     };
-  } catch (err) {
+  } catch {
     if (timedOut) {
-      return { ok: false, code: "TIMEOUT", message: "请求超时，请点击重试" };
+      return { ok: false, code: "TIMEOUT", message: "请求超时，请稍后重试" };
     }
     if (controller.signal.aborted) {
       return { ok: false, code: "ABORTED", message: "请求已取消" };
@@ -1592,7 +1592,7 @@ async function executeSuperfishRequest<T>(
     return {
       ok: false,
       code: "NETWORK_UNREACHABLE",
-      message: err instanceof Error ? err.message : "无法连接到 SuperFish 宿主接口",
+      message: "无法连接本地服务，请确认 DSH 正在运行",
     };
   } finally {
     clearTimeout(timer);

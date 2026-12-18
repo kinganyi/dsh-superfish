@@ -126,14 +126,14 @@ export function apply(ctx: ClientContext): void {
         ? (ctx.get("uiWorkspace") as UiWorkspacePort | undefined)
         : undefined;
       if (!ws || typeof ws.openSession !== "function") {
-        return { ok: false, message: "当前环境不支持打开宿主对话" };
+        return { ok: false, message: "当前环境不支持打开对话" };
       }
       ws.openSession(sessionId);
       return { ok: true };
     } catch (err) {
       // Never throw into the panel; tell the caller why navigation failed instead of silently swallowing it.
       const detail = err instanceof Error && err.message ? err.message : "";
-      return { ok: false, message: detail || "宿主会话不存在或已归档" };
+      return { ok: false, message: detail && /[\u4e00-\u9fff]/.test(detail) ? detail : "该会话不存在或已归档" };
     }
   };
 
