@@ -376,7 +376,7 @@ async function main() {
         && projectsPageSource.includes("formalKrCounts(projectKeyResults)")
         && projectsPageSource.includes('["streams","工作线 / Workstream", detail?.streams.length ?? 0,"branch"]')
         && projectsPageSource.includes('["results","关键成果 / KeyResult",krCounts.formal,"target"]')
-        && projectsPageSource.includes("正式 ${krCounts.formal} · 已达成 ${krCounts.achieved}"),
+        && projectsPageSource.includes("关键成果 ${krCounts.formal} · 已达成 ${krCounts.achieved}"),
       "ProjectsPage must render/count only visible formal KRs (retired hidden; tab/header counts consistent)",
     );
     assert.ok(
@@ -733,7 +733,7 @@ async function main() {
     "old ready-only 99+ badge/tooltip must not return to the evolution topbar",
   );
   assert.ok(
-    l1SlotsSource.includes("counts.pendingDecisions") && l1SlotsSource.includes("条待办提案")
+    l1SlotsSource.includes("counts.pendingDecisions") && l1SlotsSource.includes("条待拍板提案")
       && !l1SlotsSource.includes("可立即拍板"),
     "session card must show only the true pending total; no ready-window number in reminders",
   );
@@ -742,7 +742,7 @@ async function main() {
     "left SuperFish rail entry must not render any badge content",
   );
   assert.ok(
-    !l1SlotsSource.includes("条待办提案（可立即拍板") && !l1SlotsSource.includes("条待办提案（其中可立即拍板"),
+    !l1SlotsSource.includes("条待拍板提案（可立即拍板") && !l1SlotsSource.includes("条待拍板提案（其中可立即拍板"),
     "session context card must show only the real pending total (no ready-window number)",
   );
   assert.ok(
@@ -773,13 +773,14 @@ async function main() {
     "pendingDecisions",
     "9999+",
     "待办提案",
-    "条待办提案",
+    "条待拍板提案",
     "项目推进组",
   ]) {
     assert.ok(clientBundleSource.includes(marker), `built client bundle must contain evolution badge marker: ${marker}`);
   }
   assert.ok(
-    !clientBundleSource.includes("条待拍板") && !clientBundleSource.includes('"99+"') && !clientBundleSource.includes("'99+'"),
+    !/条待拍板(?!提案)/.test(clientBundleSource)
+      && !clientBundleSource.includes('"99+"') && !clientBundleSource.includes("'99+'"),
     "built client bundle must not retain the old ready-only 99+ badge/tooltip",
   );
   assert.ok(
@@ -787,11 +788,11 @@ async function main() {
     "built client bundle must not render the extra orange dot/todo label on the evolution tab",
   );
   assert.ok(
-    !clientBundleSource.includes("条待办提案（可立即拍板"),
+    !clientBundleSource.includes("条待拍板提案（可立即拍板"),
     "built client bundle must not render the ready-only count inside the session context card",
   );
   assert.ok(
-    !clientBundleSource.includes("条待办提案（其中可立即拍板"),
+    !clientBundleSource.includes("条待拍板提案（其中可立即拍板"),
     "built client bundle must not render the old sidebar ready-window breakdown",
   );
 
