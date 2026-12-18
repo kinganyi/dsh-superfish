@@ -434,7 +434,7 @@ if (existsSync(prodControl) && existsSync(prodMemory)) {
       const roCtrl = openSqlite(join(copyDir, "control.sqlite"), { readOnly: true });
       try {
         const metaEdition = roCtrl.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get();
-        assert.equal(String(metaEdition?.value ?? ""), "v3.1-unified");
+  assert.equal(String(metaEdition?.value ?? ""), "v3.2-unified");
       } finally {
         roCtrl.close();
       }

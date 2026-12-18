@@ -88,6 +88,10 @@ export interface BotDetailView {
   readonly owner: string | null;
   readonly createdAt: string;
   readonly lastSeenAt: string | null;
+  /** v3.2 Remote Station: null = historical local runtime (default); non-null = bound remote node. */
+  readonly runtimeNodeId: string | null;
+  /** v3.2 Remote Station: display name of the bound node (null when local / missing). */
+  readonly runtimeNodeName: string | null;
   readonly currentVersion: BotVersionView | null;
   readonly activeWriter: BotWriterView | null;
   readonly mountedFunctions: readonly FunctionBriefView[];

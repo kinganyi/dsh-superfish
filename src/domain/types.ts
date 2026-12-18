@@ -5,7 +5,7 @@
 export type Effect =
   | { readonly kind: "invalidate_skills"; readonly reason: string }
   | { readonly kind: "schedule_ai_task"; readonly taskId: string; readonly taskKind: string }
-  | { readonly kind: "refresh_panel"; readonly scope: "overview" | "projects" | "bots" | "memory" | "evolution" | "settings" }
+  | { readonly kind: "refresh_panel"; readonly scope: "overview" | "projects" | "bots" | "memory" | "evolution" | "settings" | "stations" }
   | { readonly kind: "emit_notification"; readonly level: "info" | "warn"; readonly message: string }
   | { readonly kind: "dispatch_steering_message"; readonly roomId: string; readonly messageId: string; readonly projectId: string | null }
   | { readonly kind: "notify_ticket_escalated"; readonly ticketId: string; readonly projectId: string | null; readonly target: "pm" | "human" }
