@@ -10,19 +10,20 @@
  *   station/outbox/*.json     终态结果（等待本地 relay ACK）
  *   station/outbox/acked/     已 ACK 归档（worker 不自动清理）
  *   station/state/<id>.json   任务状态 accepted / running / completed / failed
- *   station/state/worker.json worker 心跳
- *   station/state/<id>.claimed 认领后的原始任务文件（审计）
+ *   station/state/worker.json worker 心跳（含 assetSha256：启动时自身 worker.mjs 的哈希）
+ *   station/state/<id>.claimed 认领后的临时任务文件（仅在执行/恢复期间保留；终态后删除，不长期留存 prompt）
  *   station/logs/             受控日志（不含 prompt 全文与凭据）
  *   station/worker.lock       单实例锁（pid + startedAt）
  *
  * 单任务生命周期（单并发、串行）：
  *   inbox/<taskId>.json --原子 rename--> state/<taskId>.claimed
- *   -> state accepted -> workspace sha256 快照 -> spawn DSH（prompt 走 UTF-8 stdin）
+ *   -> state accepted -> 尽力做 workspace sha256 快照（失败/超限只跳过产物采集，不阻塞任务）
+ *   -> spawn DSH（prompt 走 UTF-8 stdin）
  *   -> state running（心跳）-> 用户墙钟超时 / 停止请求：先标状态，再杀整棵进程树
  *   -> 解析 --json NDJSON：首个 session 的 sessionId + 最后一个 final
- *   -> 采集变更 artifacts 元数据（不内嵌文件内容）
+ *   -> 采集变更 artifacts 元数据（不内嵌文件内容；采集失败不清空/改写 DSH 的真实答复）
  *   -> 原子写 outbox/<taskId>.json（tmp 写 UTF-8 无 BOM 后 rename）
- *   -> state completed/failed -> 下一个任务
+ *   -> state completed/failed -> 清理 .claimed（原始 prompt）-> 下一个任务
  *
  * 安全与协议要点（实现理由见各处注释）：
  *   - prompt 绝不进 argv / 日志；只经 child.stdin.end(prompt, 'utf8') 传给 DSH。
@@ -38,12 +39,17 @@
  *     POSIX 用 detached 进程组的 kill(-pid, SIGTERM) -> SIGKILL 兜底。
  *   - 双执行防护：单实例锁 + inbox->claimed 原子 rename + 认领前按 state/outbox 去重 +
  *     outbox 存在即拒绝覆盖 + 启动恢复只写 WORKER_INTERRUPTED failed，绝不重跑旧任务。
- *   - 产物：任务前后各遍历 workspace 普通文件（不跟随 symlink/junction、跳过 .git），
+ *   - 产物：任务前后各遍历 workspace 普通文件（不跟随 symlink/junction；跳过 node_modules/.git/
+ *     .venv/venv/dist/build/__pycache__ 目录整棵），
  *     比对 sha256/size/mtime；新增、内容变化或元数据变化的文件列出；执行中被删除的文件忽略。
  *     默认 transferable = 单文件 <= 8 MiB、最多 20 个、累计 <= 32 MiB；超出仍列元数据但
  *     transferable:false。可选 config 字段只能收紧限额（用于测试/运维）。
+ *     快照超限/失败绝不使任务未执行或丢弃模型答复：outbox 照按 DSH 结果写，artifacts:[]，
+ *     并附可选 artifactsWarning 供 relay 在回复末尾如实标注。
  *   - 资源上限：快照最多 2000 个普通文件；stdout/stderr 原始诊断各保留前 256 KiB；
  *     logs/<taskId>.log 与 logs/worker.log 都有字节上限；stdout 单行解析上限 32 Mi 字符。
+ *   - 单实例锁若指向存活 pid，先核对命令行确属「本 root 的 worker.mjs」：真同根才拒绝；
+ *     无关存活进程（PID 复用）按陈旧锁接管；核验失败保守拒绝。
  *
  * CLI:
  *   worker.mjs [--root <workDir>] [--once] [--daemon]
@@ -56,10 +62,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-export const WORKER_VERSION = '1.0.0';
+export const WORKER_VERSION = '1.0.1';
 export const WORKER_PROTOCOL = 1;
 export const DEFAULT_PROFILE = 'superfish-station';
 
@@ -85,6 +91,9 @@ export const MAX_POLL_INTERVAL_MS = 30_000;
 
 export const MAX_SNAPSHOT_FILES = 2000;
 export const MAX_WORKSPACE_DEPTH = 64;
+/** 常见大型依赖/内部目录：整棵跳过，不纳入产物快照（Windows 名称大小写不敏感）。 */
+export const SNAPSHOT_IGNORED_DIRS = Object.freeze(['node_modules', '.git', '.venv', 'venv', 'dist', 'build', '__pycache__']);
+const SNAPSHOT_IGNORED_DIR_SET = new Set(SNAPSHOT_IGNORED_DIRS);
 export const ARTIFACT_MAX_FILE_BYTES = 8 * 1024 * 1024;
 export const ARTIFACT_MAX_FILES = 20;
 export const ARTIFACT_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
@@ -96,6 +105,8 @@ export const MAX_WORKER_LOG_BYTES = 128 * 1024;
 export const MAX_ERROR_MESSAGE_CHARS = 600;
 export const MAX_STDOUT_LINE_CHARS = 32 * 1024 * 1024;
 const KILL_CLOSE_GRACE_MS = 15_000;
+const LOCK_WRITE_SETTLE_MS = 400; // wx 创建后写入 pid 的瞬时窗口；空/坏锁超过此年龄按 stale 清理
+const LOCK_IDENTITY_QUERY_TIMEOUT_MS = 8_000;
 
 const TASK_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const NODE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -590,16 +601,188 @@ function tryCreateLockFile(lockPath, text) {
   return true;
 }
 
+/** 解析 Windows 进程 CommandLine（CommandLineToArgvW 风格：引号、反斜杠转义）；仅用于只读身份核验。 */
+export function parseWindowsCommandLine(commandLine) {
+  const text = String(commandLine || '');
+  const args = [];
+  let i = 0;
+  while (i < text.length) {
+    while (i < text.length && /[ \t\r\n]/.test(text[i])) i += 1;
+    if (i >= text.length) break;
+    let arg = '';
+    let inQuotes = false;
+    while (i < text.length) {
+      const ch = text[i];
+      if (ch === '\\') {
+        let slashes = 0;
+        while (i < text.length && text[i] === '\\') { slashes += 1; i += 1; }
+        if (i < text.length && text[i] === '"') {
+          arg += '\\'.repeat(Math.floor(slashes / 2));
+          if (slashes % 2 === 1) {
+            arg += '"';
+            i += 1;
+          } else {
+            inQuotes = !inQuotes;
+            i += 1;
+          }
+        } else {
+          arg += '\\'.repeat(slashes);
+        }
+        continue;
+      }
+      if (ch === '"') {
+        if (inQuotes && i + 1 < text.length && text[i + 1] === '"') {
+          arg += '"';
+          i += 2;
+        } else {
+          inQuotes = !inQuotes;
+          i += 1;
+        }
+        continue;
+      }
+      if (!inQuotes && /[ \t\r\n]/.test(ch)) break;
+      arg += ch;
+      i += 1;
+    }
+    args.push(arg);
+  }
+  return args;
+}
+
+/** 路径比较规范化：Windows 下斜杠→反斜杠、大小写不敏感、去尾分隔符。 */
+function normalizePathForCompare(value) {
+  let s = String(value == null ? '' : value);
+  if (process.platform === 'win32') {
+    s = s.replace(/\//g, '\\');
+    try { s = path.win32.resolve(s); } catch { /* keep original */ }
+    s = s.replace(/\\+$/, '');
+    if (/^[a-z]:$/i.test(s)) s += '\\';
+    return s.toLowerCase();
+  }
+  try { s = path.resolve(s); } catch { /* keep original */ }
+  s = s.replace(/\/+$/, '');
+  return s.length > 0 ? s : '/';
+}
+
+/**
+ * 判断一条进程 argv 是否属于「本 root 的 worker.mjs」：
+ *   - 脚本 token 必须规范化匹配当前 worker 自身路径或 <root>/station/bin/worker.mjs；
+ *   - 带 --root 时必须与 cfg.root 规范化相等（相对路径无法证明 → unknown）；
+ *   - 不带 --root 时按默认 root（脚本位置上推）推导，必须等于 cfg.root。
+ * 返回 'same-root-worker' | 'other-or-unrelated' | 'unknown'（worker 形态但无法证明，保守处理）。
+ */
+export function classifyWorkerCommandTokens(tokens, cfg, selfPath) {
+  if (!Array.isArray(tokens) || tokens.length === 0) return 'unknown';
+  const expectedPaths = new Set([
+    normalizePathForCompare(selfPath),
+    normalizePathForCompare(path.join(cfg.stationDir, 'bin', 'worker.mjs')),
+  ]);
+  const scriptIndex = tokens.findIndex((token) => expectedPaths.has(normalizePathForCompare(token)));
+  if (scriptIndex === -1) return 'other-or-unrelated';
+
+  let rootSeen = false;
+  let rootValue = null;
+  let rootMissingValue = false;
+  for (let i = scriptIndex + 1; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (token === '--root') {
+      rootSeen = true;
+      const next = i + 1 < tokens.length ? tokens[i + 1] : null;
+      if (typeof next !== 'string' || next.trim() === '') { rootMissingValue = true; rootValue = null; break; }
+      rootValue = next;
+      rootMissingValue = false;
+      i += 1;
+    } else if (token.startsWith('--root=')) {
+      rootSeen = true;
+      const value = token.slice('--root='.length);
+      if (value.trim() === '') { rootMissingValue = true; rootValue = null; break; }
+      rootValue = value;
+      rootMissingValue = false;
+    }
+  }
+  if (!rootSeen) {
+    const defaultRoot = path.resolve(selfPath, '../../..');
+    return normalizePathForCompare(tokens[scriptIndex]) === normalizePathForCompare(selfPath)
+      && normalizePathForCompare(defaultRoot) === normalizePathForCompare(cfg.root)
+      ? 'same-root-worker'
+      : 'other-or-unrelated';
+  }
+  if (rootMissingValue || typeof rootValue !== 'string' || rootValue.trim() === '') return 'unknown';
+  const candidate = rootValue.trim();
+  const isAbsolute = process.platform === 'win32' ? path.win32.isAbsolute(candidate) : path.isAbsolute(candidate);
+  if (!isAbsolute) return 'unknown';
+  return normalizePathForCompare(candidate) === normalizePathForCompare(cfg.root) ? 'same-root-worker' : 'other-or-unrelated';
+}
+
+/**
+ * 只读查询 pid 的 argv。Windows 用静态 PowerShell 脚本 + 环境变量传 PID（不拼命令行），
+ * 输出 UTF-8 的 Base64（避免控制台代码页破坏中文路径）；任何失败返回 {ok:false} 由调用者保守处理。
+ * POSIX 读 /proc/<pid>/cmdline（NUL 分隔）；不可读时 {ok:false}。
+ */
+function queryProcessCommandLineTokens(pid) {
+  if (process.platform === 'win32') {
+    const systemRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+    const preferred = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const psExe = fs.existsSync(preferred) ? preferred : 'powershell.exe';
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      "$ProgressPreference = 'SilentlyContinue'",
+      "$id = [int]$env:SF_WORKER_LOCK_PID",
+      "$p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id)",
+      "if ($null -eq $p -or [string]::IsNullOrEmpty([string]$p.CommandLine)) { exit 2 }",
+      "[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$p.CommandLine)))",
+    ].join('; ');
+    let result;
+    try {
+      result = spawnSync(psExe, ['-NoProfile', '-NonInteractive', '-Command', script], {
+        windowsHide: true,
+        encoding: 'utf8',
+        timeout: LOCK_IDENTITY_QUERY_TIMEOUT_MS,
+        maxBuffer: 256 * 1024,
+        env: { ...process.env, SF_WORKER_LOCK_PID: String(pid) },
+      });
+    } catch {
+      return { ok: false, tokens: null, error: 'spawn_failed' };
+    }
+    if (!result || result.error || result.status !== 0 || typeof result.stdout !== 'string') {
+      return { ok: false, tokens: null, error: result && result.error ? String(result.error.code || result.error.message || result.error) : `exit=${result ? result.status : 'null'}` };
+    }
+    const b64 = result.stdout.trim();
+    if (b64.length === 0 || !/^[A-Za-z0-9+/=]+$/.test(b64)) return { ok: false, tokens: null, error: 'bad_output' };
+    let commandLine;
+    try { commandLine = Buffer.from(b64, 'base64').toString('utf8'); } catch { return { ok: false, tokens: null, error: 'decode_failed' }; }
+    if (!commandLine.trim()) return { ok: false, tokens: null, error: 'empty_commandline' };
+    return { ok: true, tokens: parseWindowsCommandLine(commandLine), error: null };
+  }
+  try {
+    const raw = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+    const tokens = raw.split('\u0000').filter((token) => token.length > 0);
+    if (tokens.length === 0) return { ok: false, tokens: null, error: 'empty_cmdline' };
+    return { ok: true, tokens, error: null };
+  } catch {
+    return { ok: false, tokens: null, error: 'proc_read_failed' };
+  }
+}
+
+/** 三态身份核验：'same-root-worker' 拒绝；'other-or-unrelated' 视为 PID 复用陈旧锁接管；'unknown' 保守拒绝。 */
+function classifyLiveLockHolder(cfg, pid, selfPath = path.resolve(fileURLToPath(import.meta.url))) {
+  const query = queryProcessCommandLineTokens(pid);
+  if (!query.ok) return 'unknown';
+  return classifyWorkerCommandTokens(query.tokens, cfg, selfPath);
+}
+
 /**
  * 单实例锁：wx 创建 worker.lock（pid + startedAt + nodeId + version）。
- * 已存在 → 读 pid，process.kill(pid,0) 存活则拒绝（含同进程重入）；不存活则按 stale 清理后重试。
- * stale 清理用 rename 隔离 + 复核内容，避免把另一并发启动者刚写的新锁误删。
+ * 已存在 → 读 pid：process.kill(pid,0) 存活时不能只凭存活判占用（O4 PID 复用），必须核对命令行
+ * 确属「本 root 的 worker.mjs」才拒绝；无关存活进程（PID 复用）按陈旧锁接管；核验失败保守拒绝。
+ * 不存活 / 空锁 / 坏 JSON（给瞬时写入窗口后）按 stale 清理重试。stale 清理用 rename 隔离 + 复核内容，
+ * 避免把另一并发启动者刚写的新锁误删。
  */
 export function acquireWorkerLock(cfg) {
   const startedAt = isoNow();
   const payload = { pid: process.pid, startedAt, nodeId: cfg.nodeId, version: WORKER_VERSION };
   const text = `${JSON.stringify(payload)}\n`;
-  for (let attempt = 0; attempt < 10; attempt += 1) {
+  for (let attempt = 0; attempt < 80; attempt += 1) {
     if (tryCreateLockFile(cfg.lockPath, text)) return { ...payload, lockPath: cfg.lockPath };
     let raw;
     try {
@@ -612,17 +795,29 @@ export function acquireWorkerLock(cfg) {
     try { existing = JSON.parse(stripBom(raw)); } catch { existing = null; }
     const existingPid = existing && Number.isInteger(existing.pid) && existing.pid > 0 ? existing.pid : null;
     if (existingPid !== null && isPidAlive(existingPid)) {
-      const error = new Error(`已有同根 worker 在运行（pid=${existingPid}），拒绝重复启动`);
-      error.code = 'WORKER_LOCK_BUSY';
-      error.holderPid = existingPid;
-      throw error;
+      // O4：pid 存活不等于锁属于 worker。核对命令行：确认同根 worker 或无法核验 → 拒绝；
+      // 只有已证明是无关进程（PID 复用）才把当前锁当陈旧锁接管（继续走隔离/重命名清理）。
+      const holder = classifyLiveLockHolder(cfg, existingPid);
+      if (holder === 'same-root-worker') {
+        const error = new Error(`已有同根 worker 在运行（pid=${existingPid}），拒绝重复启动`);
+        error.code = 'WORKER_LOCK_BUSY';
+        error.holderPid = existingPid;
+        throw error;
+      }
+      if (holder === 'unknown') {
+        const error = new Error(`worker.lock 指向存活进程 pid=${existingPid}，但无法确认其为本 root worker，保守拒绝启动`);
+        error.code = 'WORKER_LOCK_BUSY';
+        error.holderPid = existingPid;
+        throw error;
+      }
+      // holder === 'other-or-unrelated'：存活进程与本 root worker 无关（PID 复用）→ 视为陈旧锁继续接管。
     }
     if (existingPid === null) {
-      // 可能撞上另一进程刚 wx 创建但尚未写完的瞬间：短暂等待；仍是无效内容且陈旧才按 stale 处理。
+      // 可能撞上另一进程刚 wx 创建但尚未写完的瞬间：只给短暂写入窗口；空/坏锁超过窗口按 stale 清理。
       let st = null;
       try { st = fs.statSync(cfg.lockPath); } catch { /* ignore */ }
-      if (st && Date.now() - st.mtimeMs < 1500) {
-        sleepSync(40);
+      if (st && Date.now() - st.mtimeMs < LOCK_WRITE_SETTLE_MS) {
+        sleepSync(30);
         continue;
       }
     }
@@ -782,12 +977,26 @@ async function hashFileSha256(filePath) {
 }
 
 /**
+ * O3：启动时一次性计算本 worker 自身文件的 SHA-256（64 位小写 hex，按磁盘原始字节）。
+ * 结果保存在 runtime 中并写入每次 worker.json 心跳；运行期间 host 覆盖磁盘资产后旧进程仍上报
+ * 启动时的旧哈希，host 才能发现「运行中资产 != 新安装资产」并受控重启（心跳绝不可重新读盘哈希）。
+ */
+export function computeSelfAssetSha256(selfUrl = import.meta.url) {
+  const selfPath = path.resolve(fileURLToPath(selfUrl));
+  const hash = crypto.createHash('sha256');
+  hash.update(fs.readFileSync(selfPath));
+  return hash.digest('hex');
+}
+
+/**
  * 遍历 workspace 内普通文件并逐个 sha256。不跟随 symlink/junction（lstat isSymbolicLink），
- * 跳过任意层名为 .git 的目录；最多 maxFiles 个普通文件（超出抛 WORKSPACE_SNAPSHOT_LIMIT）。
+ * 跳过任意层位于 SNAPSHOT_IGNORED_DIRS 的目录整棵；最多 maxFiles 个普通文件（超出抛
+ * WORKSPACE_SNAPSHOT_LIMIT）。tolerateReadErrors=true 时单个目录/文件读取/哈希失败跳过不抛。
  * 返回 Map<relPath, {sizeBytes, mtimeMs, sha256}>。relPath 统一用 `/`。
  */
 export async function snapshotWorkspace(workspaceDir, { maxFiles = MAX_SNAPSHOT_FILES, tolerateReadErrors = false } = {}) {
-  const found = [];
+  // 第一遍只用 dirent（不逐文件 lstat）：先判上限，超限时无需为数千个文件做任何 stat/hash。
+  const candidates = [];
   const stack = [{ dir: workspaceDir, rel: '', depth: 0 }];
   while (stack.length > 0) {
     const cur = stack.pop();
@@ -796,37 +1005,51 @@ export async function snapshotWorkspace(workspaceDir, { maxFiles = MAX_SNAPSHOT_
       dirents = fs.readdirSync(cur.dir, { withFileTypes: true });
     } catch (error) {
       if (error && error.code === 'ENOENT' && cur.rel !== '') continue;
-      if (tolerateReadErrors && error && ['EPERM', 'EACCES'].includes(error.code) && cur.rel !== '') continue;
+      if (tolerateReadErrors && cur.rel !== '') continue;
       throw error;
     }
     for (const dirent of dirents) {
       const name = dirent.name;
       if (!name || name === '.' || name === '..') continue;
+      if (dirent.isSymbolicLink()) continue; // 不跟随 symlink / junction / reparse point
       const rel = cur.rel ? `${cur.rel}/${name}` : name;
       const absPath = path.join(cur.dir, name);
-      let lst;
-      try {
-        lst = fs.lstatSync(absPath);
-      } catch (error) {
-        if (error && (error.code === 'ENOENT' || (tolerateReadErrors && ['EPERM', 'EACCES'].includes(error.code)))) continue;
-        throw error;
-      }
-      if (lst.isSymbolicLink()) continue; // 不跟随 symlink / junction / reparse point
-      if (lst.isDirectory()) {
-        if (name === '.git') continue;
+      if (dirent.isDirectory()) {
+        if (SNAPSHOT_IGNORED_DIR_SET.has(name.toLowerCase())) continue; // 跳过整棵依赖/内部目录
         if (cur.depth + 1 > MAX_WORKSPACE_DEPTH) continue;
+        // 目录数通常很少：lstat 一次确认不是 reparse/symlink 再入栈。
+        try {
+          const dlst = fs.lstatSync(absPath);
+          if (dlst.isSymbolicLink() || !dlst.isDirectory()) continue;
+        } catch (error) {
+          if (error && (error.code === 'ENOENT' || tolerateReadErrors)) continue;
+          throw error;
+        }
         stack.push({ dir: absPath, rel, depth: cur.depth + 1 });
         continue;
       }
-      if (!lst.isFile()) continue; // FIFO/socket/设备等非普通文件不采集
+      if (!dirent.isFile()) continue; // FIFO/socket/设备等非普通文件不采集
       if (!isSafeRelPath(rel)) continue;
-      if (found.length >= maxFiles) {
+      if (candidates.length >= maxFiles) {
         const error = new Error(`工作区普通文件数超过快照上限 ${maxFiles}`);
         error.code = 'WORKSPACE_SNAPSHOT_LIMIT';
         throw error;
       }
-      found.push({ relPath: rel, absPath, sizeBytes: lst.size, mtimeMs: lst.mtimeMs });
+      candidates.push({ relPath: rel, absPath });
     }
+  }
+  // 第二遍：对（≤maxFiles 个）候选逐个 lstat 取 size/mtime，并复核非 symlink 的普通文件。
+  const found = [];
+  for (const candidate of candidates) {
+    let lst;
+    try {
+      lst = fs.lstatSync(candidate.absPath);
+    } catch (error) {
+      if (error && (error.code === 'ENOENT' || tolerateReadErrors)) continue;
+      throw error;
+    }
+    if (lst.isSymbolicLink() || !lst.isFile()) continue;
+    found.push({ relPath: candidate.relPath, absPath: candidate.absPath, sizeBytes: lst.size, mtimeMs: lst.mtimeMs });
   }
   found.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
   const files = new Map();
@@ -836,7 +1059,7 @@ export async function snapshotWorkspace(workspaceDir, { maxFiles = MAX_SNAPSHOT_
       sha256 = await hashFileSha256(entry.absPath);
     } catch (error) {
       if (error && error.code === 'ENOENT') continue; // 快照过程中消失：忽略（执行后再出现按新增处理）
-      if (tolerateReadErrors && error && ['EPERM', 'EACCES'].includes(error.code)) continue;
+      if (tolerateReadErrors) continue; // 单文件哈希/读取错误不拖垮整次采集（执行后采集为容忍模式）
       throw error;
     }
     files.set(entry.relPath, { sizeBytes: entry.sizeBytes, mtimeMs: entry.mtimeMs, sha256 });
@@ -861,6 +1084,12 @@ export async function collectChangedArtifacts(cfg, before) {
   });
 }
 
+/** 产物采集不可用时的可选 outbox 说明（供 relay 在回复末尾如实标注；绝不改写 replyText/status）。 */
+function artifactWarningFor(error) {
+  if (error && error.code === 'WORKSPACE_SNAPSHOT_LIMIT') return '产物清单未生成：工作区文件数量超过上限';
+  return '产物清单未生成：工作区快照失败';
+}
+
 // ---------------------------------------------------------------------------
 // Outbox / state 构造与 DSH 结果判定
 // ---------------------------------------------------------------------------
@@ -880,6 +1109,9 @@ function buildOutbox(cfg, task, v) {
     workerVersion: WORKER_VERSION,
   };
   if (typeof v.sessionId === 'string' && v.sessionId.length > 0) outbox.sessionId = v.sessionId;
+  if (typeof v.artifactsWarning === 'string' && v.artifactsWarning.trim().length > 0) {
+    outbox.artifactsWarning = oneline(v.artifactsWarning, 200);
+  }
   if (v.status === 'failed') {
     const e = isPlainObject(v.error) ? v.error : {};
     outbox.error = {
@@ -902,6 +1134,42 @@ function writeOutboxAtomic(cfg, taskId, outbox) {
 
 function writeTaskStateFile(cfg, taskId, state) {
   writeFileAtomicSync(path.join(cfg.stateDir, `${taskId}.json`), `${JSON.stringify(state, null, 2)}\n`);
+}
+
+function unlinkWithRetrySync(filePath, attempts = 5) {
+  let lastError = null;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      fs.unlinkSync(filePath);
+      return true;
+    } catch (error) {
+      if (error && error.code === 'ENOENT') return false;
+      lastError = error;
+      if (i < attempts - 1) sleepSync(15 * (i + 1));
+    }
+  }
+  throw lastError;
+}
+
+/**
+ * Y-02：终态 outbox 已原子落盘且 state 已写终态后，删除 state/<taskId>.claimed（原始任务含 prompt 全文）。
+ * 只在终态持久化成功后调用；清理失败只记日志，绝不回滚终态，下次启动恢复/清理可重试。
+ */
+function cleanupClaimedPromptFile(cfg, taskId, log) {
+  if (!isSafeTaskId(taskId)) return false;
+  const claimedPath = path.join(cfg.stateDir, `${taskId}.claimed`);
+  try {
+    const removed = unlinkWithRetrySync(claimedPath);
+    if (removed) {
+      const message = 'claimed 原件已清理：终态后不保留 prompt 全文';
+      if (typeof log === 'function') log(message); else appendTaskLog(cfg, taskId, message);
+    }
+    return removed;
+  } catch (error) {
+    const message = `claimed 清理失败: ${errBrief(error)}`;
+    if (typeof log === 'function') log(message); else appendTaskLog(cfg, taskId, message);
+    return false;
+  }
 }
 
 function extractUpstreamDetail(run) {
@@ -1318,6 +1586,9 @@ async function finalizeTask(cfg, task, state, runtime, verdict, log) {
     };
   }
   const artifacts = Array.isArray(verdict.artifacts) ? verdict.artifacts : [];
+  const artifactsWarning = typeof verdict.artifactsWarning === 'string' && verdict.artifactsWarning.trim().length > 0
+    ? verdict.artifactsWarning
+    : undefined;
   const outbox = buildOutbox(cfg, task, {
     status: ok ? 'completed' : 'failed',
     replyText: ok ? String(verdict.replyText) : '',
@@ -1325,6 +1596,7 @@ async function finalizeTask(cfg, task, state, runtime, verdict, log) {
     startedAt,
     finishedAt,
     sessionId: typeof verdict.sessionId === 'string' && verdict.sessionId.length > 0 ? verdict.sessionId : undefined,
+    artifactsWarning,
     error,
   });
 
@@ -1340,16 +1612,20 @@ async function finalizeTask(cfg, task, state, runtime, verdict, log) {
   if (verdict.cancelled === true) state.cancelled = true;
   state.artifactsCount = outbox.artifacts.length;
   state.transferableArtifacts = outbox.artifacts.filter((item) => item.transferable === true).length;
+  if (outbox.artifactsWarning) state.artifactsWarning = outbox.artifactsWarning; else delete state.artifactsWarning;
   if (ok) state.replyChars = outbox.replyText.length;
   const t0 = Date.parse(startedAt);
   const t1 = Date.parse(finishedAt);
   state.durationMs = Number.isFinite(t0) && Number.isFinite(t1) ? Math.max(0, t1 - t0) : 0;
+  let statePersisted = false;
   try {
     writeTaskStateFile(cfg, task.taskId, state);
+    statePersisted = true;
   } catch (error2) {
     log(`state write failed after outbox: ${errBrief(error2)}`);
   }
-  log(`finished status=${outbox.status}${outbox.error ? ` code=${outbox.error.code}` : ''} artifacts=${artifacts.length} durationMs=${state.durationMs}`);
+  if (statePersisted) cleanupClaimedPromptFile(cfg, task.taskId, log);
+  log(`finished status=${outbox.status}${outbox.error ? ` code=${outbox.error.code}` : ''} artifacts=${artifacts.length}${artifactsWarning ? ' artifactsWarning=yes' : ''} durationMs=${state.durationMs}`);
   return outbox;
 }
 
@@ -1373,6 +1649,7 @@ async function executeClaimedTask(cfg, task, runtime) {
   };
   let outbox = null;
   let before = null;
+  let artifactsWarning = '';
 
   runtime.currentTaskId = taskId;
   runtime.activeState = state;
@@ -1386,28 +1663,23 @@ async function executeClaimedTask(cfg, task, runtime) {
   }
 
   try {
-    // 1) 执行前快照：全量 sha256 + size/mtime；任何内部失败 → 不启动 DSH 直接 failed。
+    // 1) 执行前快照：只用于产物 diff；失败/超限绝不能使任务不执行（O1）。
+    //    失败时记 artifactsWarning，照常启动 DSH；之后不再尝试采集（artifacts:[]）。
     try {
       before = await snapshotWorkspace(cfg.workspaceDir, { maxFiles: MAX_SNAPSHOT_FILES });
+      log(`snapshot before files=${before.size}`);
     } catch (error) {
-      log(`snapshot before failed: ${errBrief(error)}`);
-      const tooMany = error && error.code === 'WORKSPACE_SNAPSHOT_LIMIT';
-      outbox = await finalizeTask(cfg, task, state, runtime, {
-        ok: false,
-        error: tooMany
-          ? { code: 'WORKSPACE_TOO_LARGE', message: `工作区文件数超过快照上限 ${MAX_SNAPSHOT_FILES}，任务未执行` }
-          : { code: 'WORKER_INTERNAL_ERROR', message: '工作区快照失败，任务未执行' },
-        artifacts: [],
-      }, log);
-      return outbox;
+      before = null;
+      artifactsWarning = artifactWarningFor(error);
+      log(`snapshot before skipped (execution continues): ${errBrief(error)} warning=${artifactsWarning}`);
     }
-    log(`snapshot before files=${before.size}`);
 
     if (runtime.stopRequested) {
       outbox = await finalizeTask(cfg, task, state, runtime, {
         ok: false,
         error: { code: 'WORKER_STOPPING', message: '远端 worker 正在停止，任务未执行' },
         artifacts: [],
+        artifactsWarning: artifactsWarning || undefined,
         cancelled: true,
       }, log);
       return outbox;
@@ -1432,24 +1704,20 @@ async function executeClaimedTask(cfg, task, runtime) {
     Object.assign(state, pickRunDiagnostics(run));
     const verdict = evaluateDshRun(run, cfg, state);
 
-    // 3) 执行后产物采集（成功/失败/超时都尽量列出；失败不改变失败结论）。
+    // 3) 执行后产物采集：仅当执行前快照可用。失败/超限绝不清空/改写 replyText 与 status（O1）；
+    //    只降级为 artifacts:[] + 可选 artifactsWarning，供 relay 在回复末尾如实标注。
     let artifacts = [];
-    try {
-      artifacts = await collectChangedArtifacts(cfg, before);
-      log(`artifacts collected changed=${artifacts.length} transferable=${artifacts.filter((a) => a.transferable === true).length}`);
-    } catch (error) {
-      log(`artifact collection failed: ${errBrief(error)}`);
-      if (verdict.ok) {
-        verdict.ok = false;
-        verdict.replyText = '';
-        verdict.error = {
-          code: error && error.code === 'WORKSPACE_SNAPSHOT_LIMIT' ? 'WORKSPACE_TOO_LARGE' : 'WORKER_INTERNAL_ERROR',
-          message: error && error.code === 'WORKSPACE_SNAPSHOT_LIMIT'
-            ? `产物清单超过快照上限 ${MAX_SNAPSHOT_FILES}，任务未完成`
-            : '产物采集失败，任务未完成',
-        };
+    if (before) {
+      try {
+        artifacts = await collectChangedArtifacts(cfg, before);
+        log(`artifacts collected changed=${artifacts.length} transferable=${artifacts.filter((a) => a.transferable === true).length}`);
+      } catch (error) {
+        log(`artifact collection skipped (verdict preserved): ${errBrief(error)}`);
+        artifacts = [];
+        artifactsWarning = artifactWarningFor(error);
       }
-      artifacts = [];
+    } else {
+      log('artifact collection skipped: no pre-snapshot baseline');
     }
 
     outbox = await finalizeTask(cfg, task, state, runtime, {
@@ -1458,6 +1726,7 @@ async function executeClaimedTask(cfg, task, runtime) {
       sessionId: verdict.sessionId,
       error: verdict.error,
       artifacts,
+      artifactsWarning: artifactsWarning || undefined,
       timedOut: state.timedOut === true,
       cancelled: state.cancelled === true,
     }, log);
@@ -1470,6 +1739,7 @@ async function executeClaimedTask(cfg, task, runtime) {
           ok: false,
           error: { code: 'WORKER_INTERNAL_ERROR', message: 'worker 内部错误，任务未完成' },
           artifacts: [],
+          artifactsWarning: artifactsWarning || undefined,
           timedOut: state.timedOut === true,
           cancelled: state.cancelled === true,
         }, log);
@@ -1517,6 +1787,19 @@ function sanitizeStem(stem) {
   return cleaned || 'invalid';
 }
 
+/** 重复投递归档与已执行任务同内容：只写脱敏标记，不让同一 prompt 以 .duplicate 形式长期留存。 */
+function redactDuplicateArchive(targetPath, stem, reason) {
+  try {
+    writeFileAtomicSync(targetPath, `${JSON.stringify({
+      taskId: stem,
+      archiveKind: 'duplicate',
+      archivedAt: isoNow(),
+      promptRedacted: true,
+      reason: oneline(reason, 200),
+    }, null, 2)}\n`);
+  } catch { /* 脱敏失败不阻塞；归档仍被隔离在 state 内 */ }
+}
+
 function archiveInboxProblem(cfg, fullPath, stem, kind, reason) {
   const safeStem = isSafeTaskId(stem) ? stem : sanitizeStem(stem);
   const target = uniqueArchivePath(cfg.stateDir, `${safeStem}.${kind}`);
@@ -1527,6 +1810,7 @@ function archiveInboxProblem(cfg, fullPath, stem, kind, reason) {
     appendWorkerLog(cfg, `inbox ${kind} archive failed file=${sanitizeStem(stem)} error=${errBrief(error)}`);
     return;
   }
+  if (kind === 'duplicate') redactDuplicateArchive(target, safeStem, reason);
   appendWorkerLog(cfg, `inbox ${kind} file=${sanitizeStem(stem)} reason=${oneline(reason, 220)}`);
   if (isSafeTaskId(stem)) appendTaskLog(cfg, stem, `inbox ${kind}: ${oneline(reason, 220)}`);
 }
@@ -1541,6 +1825,7 @@ function archiveClaimedProblem(cfg, stem, kind, reason) {
     appendWorkerLog(cfg, `claimed ${kind} archive failed taskId=${stem} error=${errBrief(error)}`);
     return;
   }
+  if (kind === 'duplicate') redactDuplicateArchive(target, stem, reason);
   appendWorkerLog(cfg, `claimed ${kind} taskId=${stem} reason=${oneline(reason, 220)}`);
   appendTaskLog(cfg, stem, `claimed ${kind}: ${oneline(reason, 220)}`);
 }
@@ -1695,7 +1980,13 @@ async function recoverOneTask(cfg, stem, stateExists, claimedExists, runtime) {
       return 0;
     }
     state = parsed.value;
-    if (state.status !== 'accepted' && state.status !== 'running') return 0; // 已有终态
+    if (state.status !== 'accepted' && state.status !== 'running') {
+      // 已有终态：兼容旧版本遗留的 .claimed（含 prompt 全文），启动时补清且不改终态。
+      if (claimedExists) {
+        cleanupClaimedPromptFile(cfg, stem, (message) => appendTaskLog(cfg, stem, `recovery: ${oneline(message, 240)}`));
+      }
+      return 0;
+    }
   } else if (claimedExists) {
     // 认领后尚未写 accepted 就崩溃：按 accepted 遗留恢复。
     const now = isoNow();
@@ -1753,7 +2044,12 @@ async function recoverOneTask(cfg, stem, stateExists, claimedExists, runtime) {
       state.heartbeatAt = now;
       state.interruptedAt = now;
     }
-    try { writeTaskStateFile(cfg, stem, state); } catch (error) { appendWorkerLog(cfg, `recovery state write failed taskId=${stem}: ${errBrief(error)}`); }
+    let statePersisted = false;
+    try {
+      writeTaskStateFile(cfg, stem, state);
+      statePersisted = true;
+    } catch (error) { appendWorkerLog(cfg, `recovery state write failed taskId=${stem}: ${errBrief(error)}`); }
+    if (statePersisted) cleanupClaimedPromptFile(cfg, stem, recoverLog);
     appendWorkerLog(cfg, `recovery reconciled existing outbox taskId=${stem} reconciled=${reconciled}`);
     recoverLog(reconciled ? `existing outbox reconciled status=${ob.status}; not overwritten` : 'existing outbox unreadable; left untouched');
     return 1;
@@ -1799,7 +2095,12 @@ async function recoverOneTask(cfg, stem, stateExists, claimedExists, runtime) {
   state.heartbeatAt = now;
   state.interruptedAt = now;
   if (typeof outbox.sessionId === 'string' && outbox.sessionId) state.sessionId = outbox.sessionId;
-  try { writeTaskStateFile(cfg, stem, state); } catch (error) { appendWorkerLog(cfg, `recovery state write failed taskId=${stem}: ${errBrief(error)}`); }
+  let statePersisted = false;
+  try {
+    writeTaskStateFile(cfg, stem, state);
+    statePersisted = true;
+  } catch (error) { appendWorkerLog(cfg, `recovery state write failed taskId=${stem}: ${errBrief(error)}`); }
+  if (statePersisted) cleanupClaimedPromptFile(cfg, stem, recoverLog);
   appendWorkerLog(cfg, `recovery interrupted taskId=${stem} -> failed WORKER_INTERRUPTED`);
   recoverLog('interrupted -> failed WORKER_INTERRUPTED (not re-executed)');
   return 1;
@@ -1852,10 +2153,11 @@ export async function recoverInterrupted(cfg, runtime) {
 // worker 心跳 / 停止 / 信号 / 主循环
 // ---------------------------------------------------------------------------
 
-function createRuntime(cfg, lock) {
+function createRuntime(cfg, lock, assetSha256) {
   return {
     cfg,
     lock,
+    assetSha256,
     startedAt: isoNow(),
     currentTaskId: null,
     activeState: null,
@@ -1881,6 +2183,7 @@ function writeWorkerState(runtime, forcedState) {
     nodeId: cfg.nodeId,
     pid: process.pid,
     version: WORKER_VERSION,
+    assetSha256: runtime.assetSha256,
     startedAt: runtime.startedAt,
     heartbeatAt: isoNow(),
     currentTaskId: forcedState === 'idle' ? null : (runtime.currentTaskId ?? null),
@@ -2047,7 +2350,7 @@ export async function main(argv = process.argv.slice(2)) {
   let runtime = null;
   try {
     ensureRuntimeDirs(cfg);
-    runtime = createRuntime(cfg, lock);
+    runtime = createRuntime(cfg, lock, computeSelfAssetSha256());
     writeWorkerState(runtime);
     startRuntime(runtime);
     appendWorkerLog(cfg, `started mode=${args.mode} pid=${process.pid} version=${WORKER_VERSION} nodeId=${cfg.nodeId}`);
