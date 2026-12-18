@@ -42,6 +42,7 @@
     "verify:contract:self-test": "node scripts/host-upgrade-check.mjs --self-test",
     "verify:boundary": "node scripts/boundary-check.mjs",
     "verify:artifacts": "node scripts/build-artifact-check.mjs",
+    "verify:copy": "node scripts/copy-lint.mjs",
     "verify:m0": "node scripts/verify-m0.mjs",
     "verify:all": "node scripts/verify-all.mjs",
     "etl": "node scripts/run-etl.mjs"
