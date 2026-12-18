@@ -437,9 +437,8 @@ async function main() {
     const blockedBySelfReport = engine.publishFunctionRevision(gateDraftId, "owner");
     assert.equal(blockedBySelfReport.ok, false, "A7: self-reported gatesJson must not publish a revision of a live function");
     assert.equal(blockedBySelfReport.code, "ADMISSION_GATE_FAILED");
-    assert.match(String(blockedBySelfReport.message), /replay=not_run/);
-    assert.match(String(blockedBySelfReport.message), /no_regression=not_run/);
-    assert.match(String(blockedBySelfReport.message), /阻断门=replay、no_regression/);
+    // Plain-Chinese gate summary: both blocking gates are named (no raw status=… tokens).
+    assert.match(String(blockedBySelfReport.message), /^未通过发布检查：用例回放、历史回归未通过/);
     assert.equal(engine.getFunctionDetail(gateFnId).data.currentRevisionId, gateLiveV1, "A7: blocked publish must not switch live");
 
     // (2) active case contract added (replay pass) but no observed samples -> no_regression blocks.
@@ -452,8 +451,9 @@ async function main() {
     const blockedNoSamples = engine.publishFunctionRevision(gateDraftId, "owner");
     assert.equal(blockedNoSamples.ok, false, "A7: replay pass alone must not bypass no_regression");
     assert.equal(blockedNoSamples.code, "ADMISSION_GATE_FAILED");
-    assert.match(String(blockedNoSamples.message), /replay=pass/);
-    assert.match(String(blockedNoSamples.message), /阻断门=no_regression/);
+    // Replay is no longer listed as blocking; only 历史回归 remains blocking.
+    assert.match(String(blockedNoSamples.message), /^未通过发布检查：历史回归未通过/);
+    assert.doesNotMatch(String(blockedNoSamples.message), /用例回放/);
     assert.equal(engine.getFunctionDetail(gateFnId).data.currentRevisionId, gateLiveV1);
 
     // (3) real live baseline samples (v1) + candidate trial samples bound to the draft via revisionId.
@@ -792,8 +792,7 @@ async function main() {
     const noEvidenceRepair = engine.setFunctionStatus(guardFnId, "published", "owner", "修复后解冻", repairUnblockBody);
     assert.equal(noEvidenceRepair.ok, false, "C2#4: prediction alone must not pass the four gates");
     assert.equal(noEvidenceRepair.code, "ADMISSION_GATE_FAILED");
-    assert.match(String(noEvidenceRepair.message), /replay=not_run/);
-    assert.match(String(noEvidenceRepair.message), /no_regression=not_run/);
+    assert.match(String(noEvidenceRepair.message), /^未通过发布检查：用例回放、历史回归未通过/);
     assert.equal(engine.getFunctionDetail(guardFnId).data.status, "blocked");
 
     // Active acceptance case whose expected tokens hit the repair revision body.
@@ -806,8 +805,8 @@ async function main() {
     const replayOnlyRepair = engine.setFunctionStatus(guardFnId, "published", "owner", "修复后解冻", repairUnblockBody);
     assert.equal(replayOnlyRepair.ok, false, "C2#4: replay pass with no candidate trial samples must still block");
     assert.equal(replayOnlyRepair.code, "ADMISSION_GATE_FAILED");
-    assert.match(String(replayOnlyRepair.message), /replay=pass/);
-    assert.match(String(replayOnlyRepair.message), /no_regression=not_run/);
+    assert.match(String(replayOnlyRepair.message), /^未通过发布检查：历史回归未通过/);
+    assert.doesNotMatch(String(replayOnlyRepair.message), /用例回放/);
     assert.equal(engine.getFunctionDetail(guardFnId).data.status, "blocked");
 
     // Candidate trial samples bound to the repair revision via revisionId. Live baseline is 0/3
