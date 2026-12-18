@@ -75,6 +75,9 @@ export const BACKEND_FILES = [
   "src/app/station-relay.ts",
   "src/app/station-prompt.ts",
   "src/host/routes/stations-routes.ts",
+  "src/app/analysis-auto-runner.ts",
+  "src/app/ai-task-worker.ts",
+  "src/host/memory-tools.ts",
 ];
 
 /** 07 硬禁词表 + 本波追加词（全站 0）。 */

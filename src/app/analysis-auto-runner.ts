@@ -214,15 +214,15 @@ export class AnalysisAutoRunner {
         code: "AUTO_RUN_UNSUPPORTED",
         message:
           groupKind === "corpus_distill"
-            ? "二阶深炼不支持自动运行，请从「粗筛」下拉菜单手动触发深炼批次"
-            : `不支持自动运行的分析分组：${String(groupKind)}`,
+            ? "对话深度提炼不支持自动运行，请从「对话初筛」菜单手动启动"
+            : "该分析分组不支持自动运行",
       };
     }
     if (this.disposed) {
       return {
         ok: false,
         code: "AUTO_RUN_DISPOSED",
-        message: "宿主正在退出或自动运行器已释放，无法启动自动运行",
+        message: "自动运行当前不可用，请稍后重试",
       };
     }
     const rec = this.runs.get(groupKind)!;

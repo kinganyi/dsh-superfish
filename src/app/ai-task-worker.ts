@@ -104,7 +104,7 @@ const TASTE_DISTILL_SYSTEM_PROMPT =
   '{"action":"NONE"|"NEW","kind":"preference","scopeId":"通用经验","title":"...","body":"...","rationale":"..."}';
 
 const ADMISSION_JUDGE_SYSTEM_PROMPT =
-  "你是 SuperFish 的记忆准入评审官。人类所有者已明确授权你代其裁决一条待拍板记忆是否准入（采纳上线或拒绝）。" +
+  "你是 SuperFish 的记忆准入评审助手。用户已授权你代其判断一条待确认记忆是否准入（采纳或拒绝）。" +
   "只依据给定材料独立判断，不要臆造材料外事实。采纳标准：事实正确、边界清楚、可复用，且不与已有规则冲突；" +
   "纯技术类条目重点核对技术判断是否成立、是否有前提条件/版本或场景限定。若内容含糊、证据不足、可能误导或只是低价值重复，应拒绝；不要因为『看起来专业』而采纳。" +
   "仅输出严格 JSON（不要附加解释或 markdown）：" +
@@ -184,7 +184,7 @@ function buildAdmissionJudgePrompt(payload: Record<string, unknown>): string {
       `预检事实: passed=${String(p.passed ?? "")}, conflictCount=${String(p.conflictCount ?? 0)}, replayTotalCases=${String(p.replayTotalCases ?? 0)}, replayFailedTitles=${Array.isArray(p.replayFailedTitles) ? p.replayFailedTitles.length : 0}`,
     );
   }
-  lines.push("请裁决：这条提案应被采纳上线（action=\"adopt\"）还是拒绝（action=\"reject\"）？只返回严格 JSON。");
+  lines.push("请判断：这条提案应被采纳（action=\"adopt\"）还是拒绝（action=\"reject\"）？只返回严格 JSON。");
   return lines.join("\n\n");
 }
 
@@ -915,7 +915,7 @@ function buildJudgePrompt(kind: string, payload: Record<string, unknown>): strin
           : "";
     const diffSummary = typeof payload.diffSummary === "string" ? payload.diffSummary : "";
     return [
-      `任务类型: taste_distill（改后采纳品味剖析）`,
+      `任务类型: taste_distill（修改后偏好分析）`,
       `所属作用域: ${scope}`,
       `原提案号: ${typeof payload.proposalId === "string" ? payload.proposalId : ""}`,
       diffSummary ? `客观变更统计: ${diffSummary}` : "",
@@ -923,7 +923,7 @@ function buildJudgePrompt(kind: string, payload: Record<string, unknown>): strin
       `--- 修改后标题 ---\n${editedTitle}`,
       `--- 修改前正文节选 ---\n${origExcerpt}`,
       `--- 修改后定稿节选 ---\n${editedExcerpt}`,
-      "请仅基于上述客观差异判断是否值得沉淀为一条可复用的偏好草稿（kind=preference）；无显著稳定偏好则返回 NONE。",
+      "请仅基于上述客观差异判断是否值得整理为一条可复用的偏好草稿（kind=preference）；无显著稳定偏好则返回 NONE。",
     ]
       .filter(Boolean)
       .join("\n\n");
