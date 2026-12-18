@@ -18,6 +18,10 @@ import {
   type StationProbeStatusDto,
   type StationTaskDto,
 } from "../../api.ts";
+import {
+  SUPERFISH_STATION_INITIALIZE_TIMEOUT_MS,
+  SUPERFISH_STATION_PROBE_TIMEOUT_MS,
+} from "../../cache.ts";
 import { BusyLabel } from "../../components/BusyLabel.tsx";
 import { Badge, ErrorBanner, InlineConfirmButton, type Tone } from "../../components/Primitives.tsx";
 import { useSwrSuperfish } from "../../hooks/useSwrSuperfish.ts";
@@ -31,8 +35,16 @@ import { formatIso } from "../../utils/format.ts";
  */
 const DEFAULT_STATION_WORKDIR = ["D:", "app", "superfish-remote"].join("\\");
 
-/** Initialize can create a profile / start the worker; give it more than the shared 45s budget. */
-const INIT_TIMEOUT_MS = 120_000;
+/**
+ * Client wait budgets for the two slow station operations. They come from the shared cache.ts
+ * fallbacks (server worst case + margin) so a slow SSH link is never reported as a fake
+ * failure while the host keeps working. Server caps: probe 90s; initialize pre-probe + 230s
+ * SSH op (+ transport staging). Do not lower these without re-checking the server budgets.
+ */
+const PROBE_TIMEOUT_MS = SUPERFISH_STATION_PROBE_TIMEOUT_MS;
+const INIT_TIMEOUT_MS = SUPERFISH_STATION_INITIALIZE_TIMEOUT_MS;
+const PROBE_TIMEOUT_SECONDS = Math.round(PROBE_TIMEOUT_MS / 1000);
+const INIT_TIMEOUT_SECONDS = Math.round(INIT_TIMEOUT_MS / 1000);
 const TASK_LIMIT = 8;
 const PROBE_DETAIL_LIMIT = 220;
 const INIT_DETAIL_LIMIT = 260;
@@ -221,11 +233,19 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
     onError(null);
     const res = await fetchSuperfish<StationProbeResultDto>(
       `/stations/${encodeURIComponent(id)}/probe`,
-      jsonRequestInit({}),
+      { ...jsonRequestInit({}), timeoutMs: PROBE_TIMEOUT_MS },
     );
     setBusyKey(null);
     if (!res.ok) {
-      onError({ code: res.code, message: `探测「${st.name}」失败：${res.message}` });
+      // A client-side timeout does not cancel the host request: say so instead of calling it a
+      // plain failure, and point at a fresh probe (read-only) rather than any retry loop.
+      const timedOut = res.code === "TIMEOUT" || res.code === "ABORTED";
+      onError({
+        code: res.code,
+        message: timedOut
+          ? `探测「${st.name}」等待超过 ${PROBE_TIMEOUT_SECONDS} 秒仍未返回：远端可能仍在处理，建议稍后重新探测查看实际状态。`
+          : `探测「${st.name}」失败：${res.message}。远端可能仍在处理，建议稍后重新探测查看实际状态。`,
+      });
       return;
     }
     // An HTTP 200 answer is structured data: offline / needs_init are normal outcomes, not errors.
@@ -249,7 +269,13 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
     );
     setBusyKey(null);
     if (!res.ok) {
-      const err: InitError = { code: res.code, message: `初始化「${st.name}」失败：${res.message}` };
+      const timedOut = res.code === "TIMEOUT" || res.code === "ABORTED";
+      const err: InitError = {
+        code: res.code,
+        message: timedOut
+          ? `初始化「${st.name}」等待超过 ${INIT_TIMEOUT_SECONDS} 秒仍未返回：远端可能仍在初始化，请稍后点「刷新」或重新探测查看实际状态；确认前请不要重复初始化。`
+          : `初始化「${st.name}」未成功：${res.message}。远端可能仍处于中间状态，建议先重新探测查看实际状态，确认原因后再决定是否重试。`,
+      };
       setInitErrors((prev) => ({ ...prev, [id]: err }));
       onError(err);
       return;
@@ -268,7 +294,7 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
         : "尚有步骤未成功";
       const err: InitError = {
         code: "STATION_NOT_READY",
-        message: `「${st.name}」初始化已执行，但尚未就绪（${why}）。请查看该驻点的初始化步骤后重试。`,
+        message: `「${st.name}」初始化已执行，但尚未就绪（${why}）。请查看该驻点的初始化步骤，确认原因后再决定是否重试。`,
       };
       setInitErrors((prev) => ({ ...prev, [id]: err }));
       onError(err);
@@ -316,7 +342,8 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
     setBusyKey(null);
     setConfirmRemoveId(null);
     if (!res.ok) {
-      const hint = res.code === "STATION_IN_USE"
+      // The engine's actual code is RUNTIME_NODE_IN_USE; keep STATION_IN_USE as an old alias.
+      const hint = res.code === "RUNTIME_NODE_IN_USE" || res.code === "STATION_IN_USE"
         ? "仍有 BOT 的运行位置指向该驻点：请先到「BOT 角色 → 运行位置」改回本机或其他驻点。"
         : res.code === "STATION_HAS_ACTIVE_TASKS"
           ? "该驻点还有未结束的任务：请等待任务完成或失败后再移除。"
@@ -406,6 +433,9 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
           <strong style={{ fontSize: 15 }}>远程驻点</strong>
           <div style={{ ...MUTED_LINE_STYLE, marginTop: 2 }}>
             把 BOT 的运行位置放到另一台已装 DSH 的机器。移除只会解除本地登记，不会删除远端文件。
+          </div>
+          <div style={{ ...MUTED_LINE_STYLE, marginTop: 2 }}>
+            仅支持 Windows 远端与推进组房间消息派发；远端使用自己的模型凭据，不复制本机密钥，也不自动传输图片附件。
           </div>
         </div>
         <button
@@ -604,7 +634,7 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                 )}
                 {initError && (
                   <div role="alert" style={{ fontSize: 13, color: "var(--sf-danger)", overflowWrap: "anywhere" }}>
-                    初始化失败（{initError.code}）：{initError.message}
+                    {initError.message}（{initError.code}）
                   </div>
                 )}
 

@@ -1079,9 +1079,14 @@ export function BotsFunctionsPage(props: {
                 <div style={{ minWidth: 0, flex: "1 1 240px", display: "flex", flexDirection: "column", gap: 3 }}>
                   <span style={SECTION_TITLE}>运行位置</span>
                   <span className="sf-crew-meta" style={{ overflowWrap: "anywhere" }}>{runtimeSummary}</span>
+                  {runtimeDraft !== LOCAL_RUNTIME_VALUE && (
+                    <span className="sf-crew-meta" style={{ overflowWrap: "anywhere" }}>
+                      仅支持 Windows 远端；仅推进组房间消息会派往远端，远端使用自己的模型凭据，不自动传输图片附件。
+                    </span>
+                  )}
                   {runtimeStation && runtimeStation.enabled !== false && runtimeSelectedMeta && (
                     <span className="sf-crew-meta" style={{ overflowWrap: "anywhere" }}>
-                      所选取驻点状态：{runtimeSelectedMeta.label}
+                      所选驻点状态：{runtimeSelectedMeta.label}
                       {runtimeStation.lastProbeStatus === "offline"
                         ? "（仍可保存；离线期间不会执行，恢复后生效）"
                         : runtimeStation.lastProbeStatus === "needs_init"
