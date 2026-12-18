@@ -44,11 +44,13 @@ const hostPath = join(LIB, "index.js");
 const clientPath = join(LIB, "client.js");
 const dtsPath = join(LIB, "index.d.ts");
 const corpusWorkerPath = join(LIB, "corpus-worker.js");
+const stationWorkerPath = join(LIB, "station-worker.mjs");
 
 check("lib/index.js exists & non-empty", sizeOf(hostPath) > 0, `size=${sizeOf(hostPath)}`);
 check("lib/client.js exists & non-empty", sizeOf(clientPath) > 0, `size=${sizeOf(clientPath)}`);
 check("lib/index.d.ts exists & non-empty", sizeOf(dtsPath) > 0, `size=${sizeOf(dtsPath)}`);
 check("lib/corpus-worker.js exists & non-empty", sizeOf(corpusWorkerPath) > 0, `size=${sizeOf(corpusWorkerPath)}`);
+check("lib/station-worker.mjs exists & non-empty", sizeOf(stationWorkerPath) > 0, `size=${sizeOf(stationWorkerPath)}`);
 
 // The full shipped migration set (26 SQL files / 3 databases: control 15, memory 8, corpus 3). Every one of these MUST be present
 // in `lib/migrations/` — a missing file silently degrades a fresh install to an older schema, so
@@ -118,6 +120,7 @@ for (const m of requiredMigrations) {
 const clientText = existsSync(clientPath) ? readFileSync(clientPath, "utf8") : "";
 const hostText = existsSync(hostPath) ? readFileSync(hostPath, "utf8") : "";
 const corpusWorkerText = existsSync(corpusWorkerPath) ? readFileSync(corpusWorkerPath, "utf8") : "";
+const stationWorkerText = existsSync(stationWorkerPath) ? readFileSync(stationWorkerPath, "utf8") : "";
 
 check(
   "client bundle carries __ModuleLoader__ envelope",
@@ -151,6 +154,14 @@ check(
   "corpus-worker bundle is ESM exporting protocol version",
   /\bexport\b/.test(corpusWorkerText) && corpusWorkerText.includes("CORPUS_WORKER_PROTOCOL_VERSION"),
 );
+check(
+  "station-worker asset is the standalone thin worker (ESM protocol + version exports)",
+  /\bexport\b/.test(stationWorkerText)
+    && stationWorkerText.includes("WORKER_PROTOCOL")
+    && stationWorkerText.includes("WORKER_VERSION")
+    && !stationWorkerText.includes("from \"../")
+    && !stationWorkerText.includes("from '../"),
+);
 
 // Verify build-stamp.json freshness
 if (!existsSync(STAMP_PATH)) {
@@ -164,6 +175,10 @@ if (!existsSync(STAMP_PATH)) {
     `stamp=${stamp.src?.sha256?.slice(0, 12)} current=${currentSrc.sha256.slice(0, 12)}`,
   );
   const currentArtifacts = artifactFingerprints(LIB, Object.keys(stamp.artifacts ?? {}));
+  check(
+    "build-stamp artifact manifest includes station-worker.mjs",
+    Object.prototype.hasOwnProperty.call(stamp.artifacts ?? {}, "station-worker.mjs"),
+  );
   for (const [name, expectedSha] of Object.entries(stamp.artifacts ?? {})) {
     check(
       `artifact fingerprint matches: lib/${name}`,

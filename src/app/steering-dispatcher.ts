@@ -27,17 +27,30 @@ import {
   MAX_STEERING_HOPS,
   resolveSteeringRecipients,
   type ProjectMemberRole,
+  type SteeringDispatchTarget,
 } from "../domain/project-governance.ts";
 import {
   normalizeSessionTitle,
   replaceBotNameInTitle,
   validateProjectRoleProvisionDraft,
 } from "../domain/role-provisioning.ts";
-import type { RoomMessageDeliveryStatus } from "../domain/projects.ts";
+import type { RoomMessageDeliveryStatus, RoomMessageView } from "../domain/projects.ts";
 import type { BotDetailView } from "../domain/bots-functions.ts";
+import type { RuntimeNodeView, StationTaskView } from "../domain/runtime-stations.ts";
 import type { ProjectMembershipView } from "../domain/project-governance.ts";
 import type { CallAttributionOptions } from "../domain/engine.ts";
 import type { EffectsOutbox } from "./effects-outbox.ts";
+import {
+  aggregateDeliveryReason,
+  aggregateSteeringDeliveryStatus,
+  persistDispatchReceipts,
+  type TargetDeliveryStatus,
+  type TargetDispatchReceipt,
+} from "./steering-receipts.ts";
+import { buildStationTaskPrompt } from "./station-prompt.ts";
+
+export type { TargetDeliveryStatus, TargetDispatchReceipt } from "./steering-receipts.ts";
+export { aggregateSteeringDeliveryStatus } from "./steering-receipts.ts";
 import {
   detectSubagentFromHostRecord,
   extractHostSessionId,
@@ -139,6 +152,8 @@ export interface SteeringDispatcherOptions {
   readonly outbox?: EffectsOutbox;
   readonly promptTimeoutMs?: number;
   readonly logger?: SteeringDispatcherLoggerLike | null;
+  /** v3.2: called synchronously after a remote station task row is first persisted (relay kick). */
+  readonly onRemoteTaskEnqueued?: (task: StationTaskView) => void;
 }
 
 export interface PromptSessionParams {
@@ -389,27 +404,6 @@ export type RenameSessionResult =
       readonly message: string;
     };
 
-export type TargetDeliveryStatus = "queued" | "delivered" | "unavailable" | "failed" | "skipped";
-
-export interface TargetDispatchReceipt {
-  readonly membershipId: string;
-  readonly botId: string;
-  readonly botName: string;
-  readonly role: ProjectMemberRole;
-  readonly hostSessionId: string | null;
-  readonly autoSpawned: boolean;
-  readonly status: TargetDeliveryStatus;
-  readonly code?: string;
-  readonly reason?: string;
-  readonly requestId?: string;
-  /** ISO time when the host accepted the prompt into the Session inbox. */
-  readonly acceptedAt?: string;
-  /** ISO time when SuperFish observed the target Session consume/finish or fail the turn. */
-  readonly confirmedAt?: string;
-  /** Observed run stage: accepted -> consumed (user/message entered turn) -> completed | error. */
-  readonly runStage?: "accepted" | "consumed" | "completed" | "error";
-}
-
 export interface DispatchSteeringResult {
   readonly messageId: string;
   readonly status: RoomMessageDeliveryStatus;
@@ -522,39 +516,6 @@ const MODEL_UNAVAILABLE_TURN_CODES: ReadonlySet<string> = new Set([
   "AUTH",
 ]);
 
-/**
- * Aggregates per-target receipts into the room-level status. `delivered` is only returned when every
- * target was CONFIRMED processed; pure inbox admission stays `queued`; an all-unavailable room is
- * `unavailable`; mixed accepted/failed outcomes are `partial`.
- */
-export function aggregateSteeringDeliveryStatus(
-  receipts: readonly TargetDispatchReceipt[],
-): RoomMessageDeliveryStatus {
-  if (receipts.length === 0) return "skipped";
-  const first = receipts[0]!.status;
-  if (receipts.every((r) => r.status === first)) return first;
-  const hasPositive = receipts.some((r) => r.status === "queued" || r.status === "delivered");
-  if (hasPositive) return "partial";
-  if (receipts.every((r) => r.status === "unavailable")) return "unavailable";
-  if (receipts.some((r) => r.status === "failed")) return "failed";
-  if (receipts.some((r) => r.status === "unavailable")) return "unavailable";
-  return "skipped";
-}
-
-function aggregateDeliveryReason(
-  receipts: readonly TargetDispatchReceipt[],
-  status: RoomMessageDeliveryStatus,
-): string | null {
-  if (status === "queued" || status === "delivered") return null;
-  const parts: string[] = [];
-  for (const r of receipts) {
-    if (r.status === "queued" || r.status === "delivered") continue;
-    const text = r.reason ? `${r.botName}：${r.reason}` : r.code ? `${r.botName}：${r.code}` : "";
-    if (text && !parts.includes(text)) parts.push(text);
-  }
-  return parts.length > 0 ? parts.join("；") : null;
-}
-
 interface TrackedOutcome {
   readonly requestId: string;
   readonly hostSessionId: string;
@@ -579,6 +540,7 @@ export class SteeringDispatcher {
   private readonly outbox?: EffectsOutbox;
   private readonly promptTimeoutMs: number;
   private readonly logger: SteeringDispatcherLoggerLike | null;
+  private readonly onRemoteTaskEnqueued: ((task: StationTaskView) => void) | null;
   private readonly activeControllers = new Set<AbortController>();
   private readonly pendingOutcomes = new Map<string, TrackedOutcome>();
   private readonly sessionActiveTurns = new Map<string, { readonly turn: number; readonly startSeq: number | null }>();
@@ -600,6 +562,7 @@ export class SteeringDispatcher {
         ? options.promptTimeoutMs
         : DEFAULT_PROMPT_TIMEOUT_MS;
     this.logger = options.logger ?? null;
+    this.onRemoteTaskEnqueued = typeof options.onRemoteTaskEnqueued === "function" ? options.onRemoteTaskEnqueued : null;
     let unsubscribe: (() => void) | null = null;
     if (typeof options.subscribeSessionEvents === "function") {
       try {
@@ -2404,6 +2367,225 @@ export class SteeringDispatcher {
     );
   }
 
+  /** Maps an already-persisted remote task (idempotent replay) back to a target receipt. */
+  private existingTaskReceipt(target: SteeringDispatchTarget, task: StationTaskView): TargetDispatchReceipt {
+    const base = {
+      membershipId: target.membershipId,
+      botId: target.botId,
+      botName: target.botName,
+      role: target.role,
+      hostSessionId: target.hostSessionId ?? null,
+      autoSpawned: false,
+    };
+    const extra = {
+      taskId: task.taskId,
+      ...(task.nodeId ? { nodeId: task.nodeId } : {}),
+      nodeName: task.nodeName,
+    };
+    if (task.status === "failed") {
+      return {
+        ...base,
+        status: "failed",
+        ...extra,
+        remoteState: "failed",
+        code: task.errorCode || "STATION_TASK_FAILED",
+        reason: task.errorDetail || task.lastError || "远端任务失败",
+      };
+    }
+    if (task.status === "replied") {
+      return { ...base, status: "delivered", ...extra, remoteState: "replied" };
+    }
+    return { ...base, status: "queued", ...extra, remoteState: task.status };
+  }
+
+  /**
+   * Synchronous remote-task enqueue (DB only — no SSH, no await). Creates the durable task via
+   * `createStationTaskIfAbsent` (UNIQUE(room_message_id, bot_id)); an existing task is never reset
+   * or reassigned, even if the BOT's runtime location has since changed. Disabled/missing nodes
+   * never fall back to local: disabled nodes yield a persisted failed task (`RUNTIME_NODE_DISABLED`).
+   */
+  private enqueueRemoteTarget(params: {
+    readonly msg: RoomMessageView;
+    readonly target: SteeringDispatchTarget;
+    readonly projectId: string;
+    readonly projectKey: string;
+    readonly projectName: string;
+    readonly effectiveThreadId: string;
+    readonly effectiveHop: number;
+    readonly senderKind: "human" | "bot" | "system";
+    readonly resumeBlockedByOwner: boolean;
+    readonly runtimeNodeId: string;
+  }): TargetDispatchReceipt {
+    const { msg, target, runtimeNodeId } = params;
+    const base = {
+      membershipId: target.membershipId,
+      botId: target.botId,
+      botName: target.botName,
+      role: target.role,
+      hostSessionId: target.hostSessionId ?? null,
+      autoSpawned: false,
+    };
+    let node: RuntimeNodeView | null = null;
+    try {
+      const nodeRes = this.engine.getRuntimeNode(runtimeNodeId);
+      node = nodeRes.ok ? nodeRes.data : null;
+    } catch (err) {
+      this.warn(`getRuntimeNode(${runtimeNodeId}) failed: ${err instanceof Error ? err.message : String(err)}`);
+      node = null;
+    }
+    if (!node) {
+      return {
+        ...base,
+        status: "failed",
+        code: "RUNTIME_NODE_NOT_FOUND",
+        reason: "BOT 绑定的远程驻点已不存在；不会回落本机，请所有者改回本机运行位置后重试",
+      };
+    }
+    let bot: BotDetailView | null = null;
+    try {
+      const botRes = this.engine.getBotDetail(target.botId);
+      bot = botRes.ok ? botRes.data : null;
+    } catch {
+      bot = null;
+    }
+    let promptText: string;
+    try {
+      promptText = buildStationTaskPrompt({
+        bot,
+        botId: target.botId,
+        botName: target.botName || bot?.name || target.botId,
+        role: target.role,
+        nodeName: node.name,
+        project: { projectId: params.projectId, key: params.projectKey, name: params.projectName },
+        roomId: msg.roomId,
+        threadId: params.effectiveThreadId,
+        effectiveHop: params.effectiveHop,
+        maxHops: MAX_STEERING_HOPS,
+        sender: { actor: msg.actor, kind: msg.kind, senderKind: params.senderKind },
+        body: msg.body,
+        attachmentCount: Array.isArray(msg.attachments) ? msg.attachments.length : 0,
+        ownerResume: params.resumeBlockedByOwner,
+      });
+    } catch (err) {
+      this.warn(`buildStationTaskPrompt failed: ${err instanceof Error ? err.message : String(err)}`);
+      promptText = [
+        "【SuperFish 远程驻点任务】",
+        `你是 BOT「${target.botName || target.botId}」，正在远程驻点「${node.name}」执行项目推进组任务。`,
+        "只允许在当前远程工作目录内创建/修改文件；不要访问工作目录之外的文件，不要对外发送消息或执行需人工确认的动作；本地 SuperFish 工具在这里不可用。",
+        "你的最终答复会由本地 SuperFish 自动发回原推进组线程，请直接给出最终答复。",
+        "",
+        `项目：${params.projectName}（${params.projectKey}）｜房间：${msg.roomId}｜threadId：${params.effectiveThreadId}｜发送人：${msg.actor}`,
+        "原始消息正文：",
+        msg.body,
+      ].join("\n");
+    }
+    const payload: Record<string, unknown> = {
+      source: "steering_dispatch",
+      role: target.role,
+      membershipId: target.membershipId,
+      presetId: target.presetId,
+      matchedBy: target.matchedBy,
+      streamId: target.streamId ?? null,
+      sender: { actor: msg.actor, kind: msg.kind, senderKind: params.senderKind },
+      effectiveHop: params.effectiveHop,
+      attachments: Array.isArray(msg.attachments) ? msg.attachments.length : 0,
+      nodeName: node.name,
+      messageId: msg.messageId,
+      threadId: params.effectiveThreadId,
+      ownerResumed: params.resumeBlockedByOwner === true,
+    };
+    const actor = "host:steering-dispatcher";
+    const attr: CallAttributionOptions = {
+      actorKind: "worker",
+      humanApprovalVerified: false,
+      attribution: {
+        actorKind: "worker",
+        actorId: actor,
+        onBehalfOf: null,
+        recordedBy: "host:steering-dispatcher",
+        delegationRef: msg.messageId,
+      },
+    };
+    let createdResult;
+    try {
+      createdResult = this.engine.createStationTaskIfAbsent(
+        {
+          nodeId: node.nodeId,
+          botId: target.botId,
+          projectId: params.projectId,
+          roomId: msg.roomId,
+          roomMessageId: msg.messageId,
+          membershipId: target.membershipId,
+          threadId: params.effectiveThreadId,
+          hopCount: params.effectiveHop,
+          promptText,
+          payload,
+        },
+        actor,
+        attr,
+      );
+    } catch (err) {
+      this.warn(`createStationTaskIfAbsent failed: ${err instanceof Error ? err.message : String(err)}`);
+      return { ...base, status: "failed", code: "STATION_ENQUEUE_FAILED", reason: "创建远端任务失败；不会回落本机" };
+    }
+    if (!createdResult.ok) {
+      return {
+        ...base,
+        status: "failed",
+        code: createdResult.code,
+        reason: createdResult.message,
+      };
+    }
+    let task = createdResult.data.task;
+    const created = createdResult.data.created;
+    if (!created) {
+      // A task already exists (concurrent dispatch / replay after location change): never reset it.
+      return this.existingTaskReceipt(target, task);
+    }
+    if (!node.enabled) {
+      const detail = `远程驻点「${node.name}」已停用，任务未投递；请启用驻点或把 BOT 的运行位置改回本机`;
+      try {
+        const failedRes = this.engine.updateStationTaskState(
+          task.taskId,
+          { status: "failed", errorCode: "RUNTIME_NODE_DISABLED", errorDetail: detail, lastError: detail, completedAt: nowIso() },
+          actor,
+          attr,
+        );
+        if (failedRes.ok) task = failedRes.data;
+      } catch (err) {
+        this.warn(`failed to mark disabled-node task ${task.taskId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (task.status !== "failed") {
+        return {
+          ...base,
+          status: "failed",
+          taskId: task.taskId,
+          ...(task.nodeId ? { nodeId: task.nodeId } : {}),
+          nodeName: task.nodeName,
+          remoteState: "failed",
+          code: "RUNTIME_NODE_DISABLED",
+          reason: detail,
+        };
+      }
+      return this.existingTaskReceipt(target, task);
+    }
+    if (this.onRemoteTaskEnqueued) {
+      try {
+        this.onRemoteTaskEnqueued(task);
+      } catch (err) {
+        this.warn(`onRemoteTaskEnqueued callback failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return {
+      ...base,
+      status: "queued",
+      taskId: task.taskId,
+      ...(task.nodeId ? { nodeId: task.nodeId } : {}),
+      nodeName: task.nodeName,
+      remoteState: task.status,
+    };
+  }
+
   async dispatchSteeringMessage(params: {
     readonly roomId: string;
     readonly messageId: string;
@@ -2580,6 +2762,64 @@ export class SteeringDispatcher {
       const hostSessionId = target.hostSessionId;
       const autoSpawned = false;
 
+      // v3.2 remote-station routing: decided solely by the target BOT's runtime_node_id and/or an
+      // already-persisted station task for this (message, bot). Synchronous DB work only — no SSH
+      // and no await in this branch. Old mock engines without the runtime reader keep the
+      // historical local path untouched.
+      let runtimeNodeId: string | null = null;
+      const hasRuntimeReader = typeof (this.engine as { getBotRuntimeNode?: unknown }).getBotRuntimeNode === "function";
+      if (hasRuntimeReader) {
+        try {
+          runtimeNodeId = this.engine.getBotRuntimeNode(target.botId);
+        } catch (err) {
+          this.warn(`runtime location lookup failed for ${target.botId}: ${err instanceof Error ? err.message : String(err)}`);
+          receipts.push({
+            membershipId: target.membershipId,
+            botId: target.botId,
+            botName: target.botName,
+            role: target.role,
+            hostSessionId: hostSessionId ?? null,
+            autoSpawned: false,
+            status: "failed",
+            code: "RUNTIME_NODE_LOOKUP_FAILED",
+            reason: "读取 BOT 运行位置失败；为避免误投，不会回落本机",
+          });
+          continue;
+        }
+      }
+      if (hasRuntimeReader && typeof (this.engine as { findStationTaskByRoomBot?: unknown }).findStationTaskByRoomBot === "function") {
+        let existingTask: StationTaskView | null = null;
+        try {
+          existingTask = this.engine.findStationTaskByRoomBot(msg.messageId, target.botId) ?? null;
+        } catch (err) {
+          this.warn(`existing station task lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+          existingTask = null;
+        }
+        if (existingTask) {
+          // Replay idempotency & post-location-change safety: never create a second task, never
+          // redirect an existing remote task to local; report the task's CURRENT state.
+          receipts.push(this.existingTaskReceipt(target, existingTask));
+          continue;
+        }
+      }
+      if (runtimeNodeId) {
+        receipts.push(
+          this.enqueueRemoteTarget({
+            msg,
+            target,
+            projectId: detail.project.projectId,
+            projectKey: detail.project.key,
+            projectName: detail.project.name,
+            effectiveThreadId,
+            effectiveHop,
+            senderKind,
+            resumeBlockedByOwner,
+            runtimeNodeId,
+          }),
+        );
+        continue;
+      }
+
       // v3.1 — dispatch must NEVER silently synthesize a session title and auto-spawn an
       // unbound role. Targets without a bound native session are reported honestly as unbound.
       if (!hostSessionId) {
@@ -2652,19 +2892,21 @@ export class SteeringDispatcher {
       }
     }
 
-    const finalStatus = aggregateSteeringDeliveryStatus(receipts);
-    const finalReason = aggregateDeliveryReason(receipts, finalStatus);
-    this.engine.updateRoomMessageDelivery(msg.messageId, finalStatus, {
-      targets: receipts,
+    // v3.2: shared read-modify-write helper. Local-only messages keep the historical receipts
+    // exactly; messages involving a remote target merge against the latest persisted detail so a
+    // relay that already advanced that target during the loop is never overwritten with stale
+    // `queued` state. Aggregate status stays inside the historical five-value set.
+    const persisted = persistDispatchReceipts(this.engine, msg.messageId, receipts, {
       nextHop: resolution.nextHop,
       hopCount: effectiveHop,
       threadId: effectiveThreadId,
       blockedByHopLimit: false,
       dispatchedAt: nowIso(),
-      reason: finalReason,
       outcomeUpdatedAt: nowIso(),
       ...(resumeBlockedByOwner ? { ownerResumed: true, ownerResumedAt: nowIso() } : {}),
     });
+    const finalStatus = persisted.status;
+    const finalReason = persisted.reason;
     for (const receipt of receipts) {
       if (receipt.requestId && receipt.status !== "queued") {
         this.removeTrackedOutcome(receipt.requestId);
@@ -2676,7 +2918,7 @@ export class SteeringDispatcher {
       status: finalStatus,
       blockedByHopLimit: false,
       nextHop: resolution.nextHop,
-      targets: receipts,
+      targets: persisted.targets,
       reason: finalReason,
     };
   }

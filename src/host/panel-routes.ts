@@ -41,6 +41,7 @@ import { tryHandleProjectsPatrolRoutes } from "./routes/projects-patrol-routes.t
 import { tryHandleProjectsRoutes } from "./routes/projects-routes.ts";
 import { tryHandleSessionsRoomsRoutes } from "./routes/sessions-rooms-routes.ts";
 import { tryHandleSettingsExecutorsRoutes } from "./routes/settings-executors-routes.ts";
+import { tryHandleStationsRoutes } from "./routes/stations-routes.ts";
 import { listToolsSafe, type DshToolsServiceLike } from "./tool-presence.ts";
 
 export {
@@ -71,6 +72,7 @@ const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
   tryHandleProjectsRoutes,
   tryHandleSessionsRoomsRoutes,
   tryHandleBotsFunctionsRoutes,
+  tryHandleStationsRoutes,
   tryHandleMemoryVaultRoutes,
   tryHandleEvolutionAnalysisRoutes,
   tryHandleSettingsExecutorsRoutes,

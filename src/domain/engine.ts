@@ -13467,6 +13467,18 @@ export class SuperfishEngine {
     }
   }
 
+  /**
+   * v3.2 dispatcher read-only lookup: the durable station task for one (room message, bot) pair
+   * (UNIQUE(room_message_id, bot_id)), or null when none exists. Used to keep dispatch replay
+   * idempotent and to never redirect an existing remote task after a BOT runtime-location change.
+   */
+  findStationTaskByRoomBot(roomMessageId: string, botId: string): StationTaskView | null {
+    const mid = typeof roomMessageId === "string" ? roomMessageId.trim() : "";
+    const bid = typeof botId === "string" ? botId.trim() : "";
+    if (!mid || !bid) return null;
+    return this.storage.findStationTaskByRoomBot(mid, bid) ?? null;
+  }
+
   listStationTasks(opts?: {
     readonly nodeId?: string;
     readonly limit?: number;
@@ -14209,6 +14221,7 @@ export type EngineForPanel = Pick<
   | "deleteRuntimeNode"
   | "setBotRuntimeNode"
   | "getBotRuntimeNode"
+  | "findStationTaskByRoomBot"
   | "createStationTaskIfAbsent"
   | "getStationTask"
   | "listStationTasks"
@@ -14342,6 +14355,7 @@ export type EngineForRuntime = Pick<
   | "deleteRuntimeNode"
   | "setBotRuntimeNode"
   | "getBotRuntimeNode"
+  | "findStationTaskByRoomBot"
   | "createStationTaskIfAbsent"
   | "getStationTask"
   | "listStationTasks"

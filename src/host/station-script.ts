@@ -696,8 +696,12 @@ function Invoke-Initialize($p) {
           if ($null -ne $inside) { Throw-Coded 'STATION_PROFILE_NOT_MANAGED' 'profile directory is not empty and has no package.json' }
         }
         $envs = @{ DSH_HOME = $homeDir; DSH_AGENTS_HOME = (Join-Path $homeDir '.agents'); DSH_TELEMETRY_DISABLED = '1' }
-        $r = Invoke-NodeCapture $nodeExe @('--profile', $profile, '--from-default-profile', 'headless', '--dump-default-config') 90000 $workspace $envs
-        if ($r.timedOut -or $r.exitCode -ne 0 -or -not [System.IO.File]::Exists($pkgPath)) { Throw-Coded 'STATION_PROFILE_INIT_FAILED' 'official headless profile dump failed' }
+        $r = Invoke-NodeCapture $nodeExe @($dshEntry, '--profile', $profile, '--from-default-profile', 'headless', '--dump-default-config') 90000 $workspace $envs
+        if ($r.timedOut -or $r.exitCode -ne 0 -or -not [System.IO.File]::Exists($pkgPath)) {
+          $errtail = ''
+          try { if ($r.stderr) { $errtail = ([string]$r.stderr).Substring(0, [Math]::Min(180, ([string]$r.stderr).Length)).Replace([string][char]13, ' ').Replace([string][char]10, ' ') } } catch { }
+          Throw-Coded 'STATION_PROFILE_INIT_FAILED' ("official headless profile dump failed exit=" + [string]$r.exitCode + " timedOut=" + [string]$r.timedOut + " stderr=" + $errtail)
+        }
         $hasChanged = $true
         Add-Step 'profile' 'ok' 'dedicated profile created from shipped headless template (one-time, boot-free dump)'
       }
@@ -738,7 +742,7 @@ function Invoke-Initialize($p) {
   if (-not $failed) {
     try {
       $envs = @{ DSH_HOME = $homeDir; DSH_AGENTS_HOME = (Join-Path $homeDir '.agents'); DSH_TELEMETRY_DISABLED = '1' }
-      $r = Invoke-NodeCapture $nodeExe @('--profile', $profile, '--dump-config') 90000 $workspace $envs
+      $r = Invoke-NodeCapture $nodeExe @($dshEntry, '--profile', $profile, '--dump-config') 90000 $workspace $envs
       $outText = [string]$r.stdout
       $hasCred = ($outText -match 'credentials')
       $hasProv = ($outText -match 'deepseek-official')

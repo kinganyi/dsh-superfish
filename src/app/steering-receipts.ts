@@ -15,10 +15,10 @@
  *    existing local flow (zero behaviour change).
  */
 import { nowIso } from "../domain/ids.ts";
+import type { EngineForRuntime } from "../domain/engine.ts";
 import type { ProjectMemberRole } from "../domain/project-governance.ts";
-import type { RoomMessageDeliveryStatus, RoomMessageView } from "../domain/projects.ts";
+import type { RoomMessageDeliveryStatus } from "../domain/projects.ts";
 import type { StationTaskStatus } from "../domain/runtime-stations.ts";
-import type { DomainResult } from "../domain/types.ts";
 
 export type TargetDeliveryStatus = "queued" | "delivered" | "unavailable" | "failed" | "skipped";
 
@@ -46,14 +46,7 @@ export interface TargetDispatchReceipt {
   readonly remoteState?: StationTaskStatus;
 }
 
-export interface SteeringReceiptEnginePort {
-  getRoomMessage(messageId: string): DomainResult<RoomMessageView>;
-  updateRoomMessageDelivery(
-    messageId: string,
-    deliveryStatus: RoomMessageDeliveryStatus,
-    deliveryDetail: Record<string, unknown>,
-  ): DomainResult<RoomMessageView>;
-}
+export type SteeringReceiptEnginePort = Pick<EngineForRuntime, "getRoomMessage" | "updateRoomMessageDelivery">;
 
 function asRecord(value: unknown): Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
