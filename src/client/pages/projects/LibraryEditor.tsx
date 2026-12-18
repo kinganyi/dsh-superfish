@@ -40,8 +40,8 @@ export function LibrarySearch({ value, onChange, label }: {
 export function SharingChoice({ checked, onChange }: { checked: boolean; onChange: (next: boolean) => void }) {
   return <label className="sfl-permission">
     <input type="checkbox" checked={checked} onChange={e => onChange(e.currentTarget.checked)} />
-    <span><strong>允许本项目全部 BOT 读取明文</strong>
-      <small>开启后无需逐次确认。明文可能进入模型和会话历史。保存后也可以单独指定会话。</small>
+    <span><strong>允许项目 BOT 读取明文</strong>
+      <small>无需逐次确认，明文可能进入模型和对话历史。</small>
     </span>
   </label>;
 }
@@ -113,12 +113,12 @@ function ReferencePicker({ data, projectId, busy, onChoose, submit }: {
             onClick={() => "version" in row ? setChosen(row) : onChoose(row)}>
             <span><strong>{row.title}</strong><small>{"account" in row ?
               [row.environment, row.account, row.location].filter(Boolean).join(" · ") : row.location}</small></span>
-            {"visible" in row && !row.visible && <Badge>仅本人</Badge>}
+            {"visible" in row && !row.visible && <Badge>对 AI 隐藏</Badge>}
             {linked ? <Badge>已引用</Badge> : <Glyph name="plus" />}
           </button>;
-        }) : <p>{query.trim() ? "没有符合条件的记录" : isCredential ? "没有可引用的凭据。可在项目资料中新建账号与密钥。" : "此来源中暂无可引用的内容"}</p>}
+        }) : <p>{query.trim() ? "没有符合条件的记录" : isCredential ? "暂无可引用的凭据" : "此来源中暂无可引用的内容"}</p>}
     </div>
-    <small>{isCredential ? "跨项目共用同一份凭据，在凭据库更新后各项目同步生效。" : "保留原始来源与位置。源内容变动时可在项目资料里查看和更新引用。"}</small>
+    <small>{isCredential ? "凭据在各项目共用，更新后会同步生效。" : "引用保留原始来源；来源更新后可在项目资料中核对。"}</small>
   </div>;
 }
 
@@ -152,7 +152,7 @@ export function LibraryEditor({ mode, projectId, projectName, data, busy, error,
     setDirty(true);
   };
 
-  return <SfGlassModal open title={title} subtitle={projectName || "系统凭据库"} onClose={requestClose} width={560}>
+  return <SfGlassModal open title={title} subtitle={projectName || "凭据库"} onClose={requestClose} width={560}>
     {error}
     {picking && projectId ?
       <ReferencePicker data={data} projectId={projectId} busy={busy} submit={submit} onChoose={source => {
@@ -198,7 +198,7 @@ export function LibraryEditor({ mode, projectId, projectName, data, busy, error,
               onChange={e => update({ account: e.currentTarget.value })} />
           </label>}
           <label className="sfl-field">环境
-            <input className="sf-input" maxLength={80} value={draft.environment ?? ""} placeholder="如测试、生产或个人设备（选填）"
+            <input className="sf-input" maxLength={80} value={draft.environment ?? ""} placeholder="如测试、生产（选填）"
               onChange={e => update({ environment: e.currentTarget.value })} />
           </label>
         </div>
@@ -206,18 +206,19 @@ export function LibraryEditor({ mode, projectId, projectName, data, busy, error,
           {typeof CSS !== "undefined" && CSS.supports("-webkit-text-security", "disc") ?
             <textarea className="sf-textarea sfl-secret" rows={2} {...secretProps} /> :
             <input className="sf-input" type="password" {...secretProps} />}
-          {!data.supported && <small className="sfl-warning">此设备的凭据保护不可用，暂时无法保存密钥。</small>}
+          {!data.supported && <small className="sfl-warning">此设备暂不支持保存密钥。</small>}
         </label>}
         <label className="sfl-field">说明
-          <textarea rows={2} className="sf-textarea" maxLength={2000} value={draft.note ?? ""} placeholder="用途或注意事项（选填）。请勿填写密码、密钥或带令牌的链接。"
+          <textarea rows={2} className="sf-textarea" maxLength={2000} value={draft.note ?? ""} placeholder="用途或注意事项（选填）"
             onChange={e => update({ note: e.currentTarget.value })} />
+          <small>请勿填写密码、密钥或带令牌的链接。</small>
         </label>
         {projectId && (credential ? <SharingChoice checked={shared} onChange={next => { setShared(next); setDirty(true); }} />
           : <label className="sfl-permission">
             <input type="checkbox" checked={shared} onChange={e => { setShared(e.currentTarget.checked); setDirty(true); }} />
-            允许本项目 BOT 查阅此资料（遵循来源的 AI 可见性）
+            <span><strong>允许项目 BOT 查阅此资料</strong><small>来源对 AI 隐藏时仍无法读取。</small></span>
           </label>)}
-        {credential && !!item?.links.length && <small className="sfl-warning">保存后将同步更新 {item.links.length} 个引用项目。</small>}
+        {credential && !!item?.links.length && <small className="sfl-warning">保存后将更新 {item.links.length} 个引用项目。</small>}
         <div className="sfl-row sfl-end">
           <button className="sf-btn" type="button" disabled={busy} onClick={requestClose}>取消</button>
           <button className="sf-btn sf-btn-primary" type="submit"

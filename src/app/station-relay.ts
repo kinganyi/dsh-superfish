@@ -178,12 +178,10 @@ export function composeStationReplyBody(
     lines.push("产物回传：");
     for (const a of artifacts) {
       const relPath = typeof a.relPath === "string" ? a.relPath : "(unknown)";
-      const size = typeof a.sizeBytes === "number" ? a.sizeBytes : 0;
-      const sha = typeof a.sha256 === "string" ? a.sha256 : "";
       if (typeof a.localPath === "string" && a.localPath.length > 0) {
-        lines.push(`- \`${relPath}\` → 已回传：\`${a.localPath}\`（${size} 字节，sha256 ${sha.slice(0, 12)}…）`);
+        lines.push(`- \`${relPath}\` → 已回传：\`${a.localPath}\``);
       } else {
-        lines.push(`- \`${relPath}\` → 未回传：${typeof a.localError === "string" && a.localError ? a.localError : "保留在远端工作目录"}（${size} 字节）`);
+        lines.push(`- \`${relPath}\` → 未回传：${typeof a.localError === "string" && a.localError ? a.localError : "保留在远端工作目录"}`);
       }
     }
   }
@@ -213,16 +211,16 @@ function validateOutboxEnvelope(
   raw: unknown,
   task: StationTaskView,
 ): { readonly ok: true; readonly value: NormalizedOutbox } | { readonly ok: false; readonly detail: string } {
-  if (!isPlainStationRecord(raw)) return { ok: false, detail: "outbox 不是 JSON 对象" };
-  if (raw.protocol !== 1) return { ok: false, detail: "outbox.protocol 必须为 1" };
-  if (raw.taskId !== task.taskId) return { ok: false, detail: "outbox.taskId 与任务不一致" };
-  if (raw.nodeId !== task.nodeId) return { ok: false, detail: "outbox.nodeId 与任务不一致" };
+  if (!isPlainStationRecord(raw)) return { ok: false, detail: "远端结果格式异常。" };
+  if (raw.protocol !== 1) return { ok: false, detail: "远端结果版本不受支持。" };
+  if (raw.taskId !== task.taskId) return { ok: false, detail: "远端结果与当前任务不匹配。" };
+  if (raw.nodeId !== task.nodeId) return { ok: false, detail: "远端结果与当前任务不匹配。" };
   if (raw.botId !== undefined && raw.botId !== "" && raw.botId !== task.botId) {
-    return { ok: false, detail: "outbox.botId 与任务不一致" };
+    return { ok: false, detail: "远端结果与当前任务不匹配。" };
   }
   const statusRaw = raw.status;
   if (statusRaw !== "completed" && statusRaw !== "failed") {
-    return { ok: false, detail: "outbox.status 非法" };
+    return { ok: false, detail: "远端结果状态异常。" };
   }
   const workerVersion = typeof raw.workerVersion === "string" ? raw.workerVersion : "";
   const startedAt = typeof raw.startedAt === "string" ? raw.startedAt : "";
@@ -248,43 +246,43 @@ function validateOutboxEnvelope(
     };
   }
   const replyText = typeof raw.replyText === "string" ? raw.replyText : "";
-  if (replyText.trim().length === 0) return { ok: false, detail: "outbox.replyText 为空，拒绝写入伪造回复" };
+  if (replyText.trim().length === 0) return { ok: false, detail: "远端返回了空回复。" };
   if (raw.artifacts !== undefined && !Array.isArray(raw.artifacts)) {
-    return { ok: false, detail: "outbox.artifacts 必须是数组" };
+    return { ok: false, detail: "远端产物清单格式异常。" };
   }
   const rawArtifacts: unknown[] = Array.isArray(raw.artifacts) ? raw.artifacts : [];
   if (rawArtifacts.length > STATION_ARTIFACT_MAX_FILES) {
-    return { ok: false, detail: `outbox.artifacts 数量超过 ${STATION_ARTIFACT_MAX_FILES} 个上限` };
+    return { ok: false, detail: `产物数量超过上限（最多 ${STATION_ARTIFACT_MAX_FILES} 个）。` };
   }
   const artifacts: ArtifactMeta[] = [];
   let transferableCount = 0;
   let transferableTotal = 0;
   for (let i = 0; i < rawArtifacts.length; i += 1) {
     const item = rawArtifacts[i];
-    if (!isPlainStationRecord(item)) return { ok: false, detail: `artifacts[${i}] 不是对象` };
+    if (!isPlainStationRecord(item)) return { ok: false, detail: "远端产物信息格式异常。" };
     if (!isSafeArtifactRelPath(item.relPath)) {
-      return { ok: false, detail: `artifacts[${i}].relPath 不合法（只允许无穿越的相对路径）` };
+      return { ok: false, detail: "远端产物路径无效。" };
     }
     const sizeBytes = item.sizeBytes;
     if (typeof sizeBytes !== "number" || !Number.isInteger(sizeBytes) || sizeBytes < 0 || sizeBytes > 1e12) {
-      return { ok: false, detail: `artifacts[${i}].sizeBytes 不合法` };
+      return { ok: false, detail: "远端产物大小异常。" };
     }
     const sha256 = typeof item.sha256 === "string" ? item.sha256.toLowerCase() : "";
     if (!/^[0-9a-f]{64}$/.test(sha256)) {
-      return { ok: false, detail: `artifacts[${i}].sha256 不合法` };
+      return { ok: false, detail: "远端产物校验信息异常。" };
     }
     if (typeof item.transferable !== "boolean") {
-      return { ok: false, detail: `artifacts[${i}].transferable 必须是布尔值` };
+      return { ok: false, detail: "远端产物状态异常。" };
     }
     const transferable = item.transferable;
     if (transferable) {
       if (sizeBytes > STATION_ARTIFACT_MAX_FILE_BYTES) {
-        return { ok: false, detail: `artifacts[${i}] 标记可回传但超过 8 MiB 单文件上限` };
+        return { ok: false, detail: "单个产物超过可回传的大小上限。" };
       }
       transferableCount += 1;
       transferableTotal += sizeBytes;
       if (transferableCount > STATION_ARTIFACT_MAX_FILES || transferableTotal > STATION_ARTIFACT_MAX_TOTAL_BYTES) {
-        return { ok: false, detail: "可回传产物超过数量或总大小上限（20 个 / 32 MiB）" };
+        return { ok: false, detail: "可回传的产物超过数量或总大小上限。" };
       }
     }
     artifacts.push({ relPath: item.relPath, sizeBytes, sha256, transferable });
@@ -733,7 +731,7 @@ export class StationRelay {
       } catch (err) {
         res = { ok: false, code: "REMOTE_SCRIPT_ERROR", message: err instanceof Error ? err.message : String(err) };
       }
-      if (this.disposed) return { ok: false, failure: "disposed", message: "relay disposed" };
+      if (this.disposed) return { ok: false, failure: "disposed", message: "本地服务已停止" };
       if (!res.ok) return { ok: false, failure: `status:${res.code}`, message: res.message };
       const rawTasks = Array.isArray(res.data.tasks) ? res.data.tasks : [];
       const entries = new Map<string, Record<string, unknown>>();
@@ -750,11 +748,11 @@ export class StationRelay {
       const uncovered = ids.filter((id) => !entries.has(id) && !(covered !== null && covered.has(id)));
       const truncated = res.data.truncated === true;
       if ((truncated || uncovered.length > 0) && ids.length > 1) {
-        if (this.disposed) return { ok: false, failure: "disposed", message: "relay disposed" };
+        if (this.disposed) return { ok: false, failure: "disposed", message: "本地服务已停止" };
         const mid = Math.ceil(ids.length / 2);
         const left = await fetchBatch(ids.slice(0, mid));
         if (!left.ok) return left;
-        if (this.disposed) return { ok: false, failure: "disposed", message: "relay disposed" };
+        if (this.disposed) return { ok: false, failure: "disposed", message: "本地服务已停止" };
         const right = await fetchBatch(ids.slice(mid));
         if (!right.ok) return right;
         return { ok: true, entries: new Map([...left.entries, ...right.entries]) };
@@ -763,7 +761,7 @@ export class StationRelay {
         return {
           ok: false,
           failure: truncated ? "status:TRUNCATED" : "status:COVERAGE_INCOMPLETE",
-          message: "remote status did not cover the requested taskId",
+          message: "远端返回的任务状态不完整",
         };
       }
       return { ok: true, entries };
@@ -774,7 +772,7 @@ export class StationRelay {
       const r = await fetchBatch(chunk);
       if (!r.ok) return r;
       for (const [id, item] of r.entries) out.set(id, item);
-      if (this.disposed) return { ok: false, failure: "disposed", message: "relay disposed" };
+      if (this.disposed) return { ok: false, failure: "disposed", message: "本地服务已停止" };
     }
     return { ok: true, entries: out };
   }
@@ -821,13 +819,13 @@ export class StationRelay {
         if (res.code === "OUTBOX_TOO_LARGE") {
           errors.push(`${task.taskId}:outbox:${res.code}`);
           this.updateTask(task.taskId, {
-            lastError: clipText(`远端 outbox 超过协议上限（${res.message}），未自动丢弃结果，请人工检查`, 600),
+            lastError: clipText("远端结果过大，未自动丢弃，请人工检查。", 600),
           }, errors);
           return; // explicit error, do NOT fail+ACK/lose the result
         }
         errors.push(`${task.taskId}:outbox:${res.code}`);
         this.updateTask(task.taskId, {
-          lastError: clipText(`拉取远端 outbox 失败（${res.code}）：${res.message}`, 600),
+          lastError: clipText(`读取远端结果失败：${res.message}`, 600),
         }, errors);
         return;
       }
@@ -846,45 +844,45 @@ export class StationRelay {
         || !Number.isInteger(chunkBytes)
         || chunkBytes < 0
       ) {
-        await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端 outbox 分块元数据不合法", ctrl, s, errors, true);
+        await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端结果分块信息异常。", ctrl, s, errors, true);
         return;
       }
       if (size < 0) {
         size = totalBytes;
         totalSha = sha;
       } else if (size !== totalBytes || totalSha !== sha) {
-        await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端 outbox 分块之间的大小/SHA-256 不一致", ctrl, s, errors, true);
+        await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端结果分块校验不一致。", ctrl, s, errors, true);
         return;
       }
       const buf = Buffer.from(b64, "base64");
       if (buf.length !== chunkBytes) {
-        await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端 outbox 分块长度不匹配", ctrl, s, errors, true);
+        await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端结果分块长度异常。", ctrl, s, errors, true);
         return;
       }
       chunks.push(buf);
       offset += buf.length;
       complete = d.complete === true;
       if (offset > size || (complete ? offset !== size : (buf.length === 0 || offset >= size))) {
-        await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端 outbox 分块序列不完整", ctrl, s, errors, true);
+        await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端结果不完整。", ctrl, s, errors, true);
         return;
       }
       guard += 1;
       if (guard > Math.ceil(Math.max(1, size) / chunkSize) + 4) {
-        await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端 outbox 分块次数异常", ctrl, s, errors, true);
+        await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端结果分块异常。", ctrl, s, errors, true);
         return;
       }
     }
     const full = Buffer.concat(chunks);
     const actualSha = createHash("sha256").update(full).digest("hex");
     if (full.length !== size || actualSha !== totalSha) {
-      await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端 outbox 总 SHA-256 校验失败", ctrl, s, errors, true);
+      await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端结果校验失败。", ctrl, s, errors, true);
       return;
     }
     let parsed: unknown;
     try {
       parsed = JSON.parse(full.toString("utf8"));
     } catch {
-      await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端 outbox 不是合法 UTF-8 JSON", ctrl, s, errors, true);
+      await this.failTask(task, node, "STATION_OUTBOX_INVALID", "远端结果无法解析。", ctrl, s, errors, true);
       return;
     }
     await this.handleOutbox(task, node, parsed, ctrl, s, errors);
@@ -935,13 +933,13 @@ export class StationRelay {
           const u = this.updateTask(task.taskId, {
             status: "failed",
             errorCode: "STATION_TASK_PROMPT_EMPTY",
-            errorDetail: "任务提示词为空，未投递",
-            lastError: "任务提示词为空，未投递",
+            errorDetail: "任务内容为空，未发送。",
+            lastError: "任务内容为空，未发送。",
             completedAt: this.iso(),
           }, errors);
           if (u) {
             s.failed += 1;
-            this.patchReceipt(u, { status: "failed", remoteState: "failed", code: "STATION_TASK_PROMPT_EMPTY", reason: "任务提示词为空，未投递" });
+            this.patchReceipt(u, { status: "failed", remoteState: "failed", code: "STATION_TASK_PROMPT_EMPTY", reason: "任务内容为空，未发送。" });
           }
           continue;
         }
@@ -1037,12 +1035,11 @@ export class StationRelay {
         if (this.disposed) return finish("disposed");
         if (!stBatch.ok) {
           errors.push(stBatch.failure);
-          const failCode = stBatch.failure.startsWith("status:") ? stBatch.failure.slice("status:".length) : stBatch.failure;
           const next = this.iso(this.now() + this.backoffMs(Math.max(0, ...statusTasks.map((t) => t.attempts))));
           for (const t of statusTasks) {
             if (t.status === "submitted" || t.status === "accepted" || t.status === "running" || t.status === "completed") {
               this.updateTask(t.taskId, {
-                lastError: clipText(`状态查询失败（${failCode}）：${stBatch.message}`, 600),
+                lastError: clipText(`状态查询失败：${stBatch.message}`, 600),
                 nextRetryAt: next,
               }, errors);
             }
@@ -1066,7 +1063,7 @@ export class StationRelay {
         if (outboxError) {
           await this.failTask(
             task, node, "STATION_OUTBOX_INVALID",
-            clipText(`远端 outbox 无法读取：${outboxError}`, 300), ctrl, s, errors, true,
+            clipText(`远端结果无法读取：${outboxError}`, 300), ctrl, s, errors, true,
           );
           continue;
         }
@@ -1086,7 +1083,7 @@ export class StationRelay {
           if (task.resultText.trim().length > 0) {
             await this.finalizeStoredReply(task, node, ctrl, s, errors);
           } else if (remote.outboxAcked === true) {
-            await this.failTask(task, node, "STATION_RESULT_LOST", "远端结果已被 ACK 但本地未保存结果，无法补回复", ctrl, s, errors, true);
+            await this.failTask(task, node, "STATION_RESULT_LOST", "远端结果已确认，但本地未保存结果，无法补回回复。", ctrl, s, errors, true);
           }
           continue;
         }
@@ -1116,14 +1113,14 @@ export class StationRelay {
                 ? stErr.message
                 : typeof state.errorMessage === "string" && state.errorMessage.trim()
                   ? state.errorMessage
-                  : "远端 worker 报告任务失败";
+                  : "远端驻点程序报告任务失败。";
             await this.failTask(task, node, code, clipText(detail, 500), ctrl, s, errors, true);
             continue;
           }
           if (rawState === "completed") {
             if (remote.outboxAcked === true) {
               if (task.resultText.trim().length > 0) await this.finalizeStoredReply(task, node, ctrl, s, errors);
-              else await this.failTask(task, node, "STATION_RESULT_LOST", "远端结果已被 ACK 但本地尚未收到结果，无法补回复", ctrl, s, errors, true);
+              else await this.failTask(task, node, "STATION_RESULT_LOST", "远端结果已确认，但本地尚未收到结果，无法补回回复。", ctrl, s, errors, true);
             }
             continue;
           }
@@ -1141,7 +1138,7 @@ export class StationRelay {
           continue;
         }
         if (remote.outboxAcked === true) {
-          await this.failTask(task, node, "STATION_RESULT_LOST", "远端结果已被 ACK 但本地尚未回复，无法补回结果", ctrl, s, errors, true);
+          await this.failTask(task, node, "STATION_RESULT_LOST", "远端结果已确认，但本地尚未完成回复。", ctrl, s, errors, true);
           continue;
         }
         // If the authoritative batch explicitly reports a record exists (e.g. unreadable oversized
@@ -1153,7 +1150,7 @@ export class StationRelay {
         if (Number.isFinite(anchor) && this.now() - anchor > this.lostAfterMs) {
           await this.failTask(
             task, node, "STATION_TASK_LOST",
-            "远端找不到该任务的 inbox/state/outbox 记录（已超过等待阈值）；为避免重复执行不自动重投，请人工检查",
+            "远端找不到该任务的记录；为避免重复执行，不会自动重试，请人工检查。",
             ctrl, s, errors, true,
           );
         }
@@ -1216,7 +1213,7 @@ export class StationRelay {
     ack: boolean,
   ): Promise<void> {
     const code = sanitizeRemoteCode(codeRaw, "STATION_TASK_FAILED");
-    const detail = clipText(detailRaw || "远端任务失败", 500);
+    const detail = clipText(detailRaw || "远端任务失败。", 500);
     let current = task;
     if (task.status !== "failed") {
       const u = this.updateTask(task.taskId, {
@@ -1269,7 +1266,7 @@ export class StationRelay {
           sizeBytes: meta.sizeBytes,
           sha256: meta.sha256,
           transferable: false,
-          localError: "产物超过回传上限或标记为不可回传，保留在远端工作目录",
+          localError: "产物超过回传上限或不可回传，保留在远端工作目录。",
         });
         continue;
       }
@@ -1378,7 +1375,7 @@ export class StationRelay {
       }
       if (fresh.ok && fresh.data.status === "failed") return;
       errors.push(`${task.taskId}:reply:${replyRes.code}`);
-      this.updateTask(task.taskId, { lastError: clipText(`回复落库失败（${replyRes.code}）：${replyRes.message}`, 600) }, errors);
+      this.updateTask(task.taskId, { lastError: clipText(`保存回复失败：${replyRes.message}`, 600) }, errors);
       return;
     }
     s.replied += 1;
@@ -1396,7 +1393,7 @@ export class StationRelay {
     ctrl: AbortController,
   ): Promise<{ readonly ok: true; readonly localPath: string } | { readonly ok: false; readonly localError: string }> {
     if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(node.nodeId) || !/^[A-Za-z0-9_-]{8,64}$/.test(task.taskId)) {
-      return { ok: false, localError: "本地标识不合法，拒绝写入产物目录" };
+      return { ok: false, localError: "本地标识无效，未保存产物。" };
     }
     let offset = 0;
     let complete = false;
@@ -1404,7 +1401,7 @@ export class StationRelay {
     const chunks: Buffer[] = [];
     const maxCalls = Math.ceil(meta.sizeBytes / this.fetchChunkBytes) + 4;
     while (!complete) {
-      if (this.disposed) return { ok: false, localError: "本地 relay 已停止，产物未回传" };
+      if (this.disposed) return { ok: false, localError: "本地服务已停止，产物未回传。" };
       let res: StationTransportResult;
       try {
         res = await this.transport.call({
@@ -1423,10 +1420,10 @@ export class StationRelay {
           options: { signal: ctrl.signal, timeoutMs: this.fetchTimeoutMs },
         });
       } catch (err) {
-        return { ok: false, localError: `拉取产物异常：${err instanceof Error ? err.message : String(err)}` };
+        return { ok: false, localError: `获取产物失败：${err instanceof Error ? err.message : String(err)}` };
       }
-      if (this.disposed) return { ok: false, localError: "本地 relay 已停止，产物未回传" };
-      if (!res.ok) return { ok: false, localError: `${res.code}：${clipText(res.message, 120)}` };
+      if (this.disposed) return { ok: false, localError: "本地服务已停止，产物未回传。" };
+      if (!res.ok) return { ok: false, localError: `获取产物失败：${clipText(res.message, 120)}` };
       const d = res.data;
       const chunkOffset = Number(d.chunkOffset);
       const chunkBytes = Number(d.chunkBytes);
@@ -1434,24 +1431,24 @@ export class StationRelay {
       const sha = typeof d.sha256 === "string" ? d.sha256.toLowerCase() : "";
       const b64 = typeof d.chunkBase64 === "string" ? d.chunkBase64 : "";
       if (!Number.isFinite(totalBytes) || totalBytes !== meta.sizeBytes || sha !== meta.sha256 || chunkOffset !== offset || !Number.isInteger(chunkBytes) || chunkBytes < 0) {
-        return { ok: false, localError: "远端分块元数据与 outbox 不一致，已拒绝" };
+        return { ok: false, localError: "远端产物信息不一致，已拒绝。" };
       }
       const buf = Buffer.from(b64, "base64");
-      if (buf.length !== chunkBytes) return { ok: false, localError: "远端分块长度不匹配，已拒绝" };
+      if (buf.length !== chunkBytes) return { ok: false, localError: "远端产物数据不完整，已拒绝。" };
       chunks.push(buf);
       offset += buf.length;
       complete = d.complete === true;
-      if (offset > meta.sizeBytes) return { ok: false, localError: "远端分块超过预期大小，已拒绝" };
+      if (offset > meta.sizeBytes) return { ok: false, localError: "远端产物大小异常，已拒绝。" };
       if (complete ? offset !== meta.sizeBytes : (buf.length === 0 || offset >= meta.sizeBytes)) {
-        return { ok: false, localError: "远端分块序列不完整，已拒绝" };
+        return { ok: false, localError: "远端产物数据不完整，已拒绝。" };
       }
       calls += 1;
-      if (calls > maxCalls) return { ok: false, localError: "远端分块次数异常，已拒绝" };
+      if (calls > maxCalls) return { ok: false, localError: "远端产物数据异常，已拒绝。" };
     }
     const full = Buffer.concat(chunks);
     const actualSha = createHash("sha256").update(full).digest("hex");
     if (full.length !== meta.sizeBytes || actualSha !== meta.sha256) {
-      return { ok: false, localError: "产物 sha256/大小校验失败，未写入本地" };
+      return { ok: false, localError: "产物 sha256 校验失败，未保存到本地。" };
     }
     try {
       const segs = meta.relPath.split("/");
@@ -1461,7 +1458,7 @@ export class StationRelay {
       const dest = join(base, fileName);
       const relCheck = relative(base, dest);
       if (relCheck === "" || relCheck.startsWith("..") || isAbsolute(relCheck)) {
-        return { ok: false, localError: "产物路径逃逸出本地任务目录，已拒绝" };
+        return { ok: false, localError: "产物路径无效，已拒绝。" };
       }
       let existing: ReturnType<typeof lstatSync> | null = null;
       try {
@@ -1471,20 +1468,20 @@ export class StationRelay {
       }
       if (existing) {
         if (existing.isSymbolicLink() || !existing.isFile()) {
-          return { ok: false, localError: "本地目标已存在且不是普通文件（拒绝跟随符号链接），未覆盖" };
+          return { ok: false, localError: "本地已有同名项且无法覆盖，未保存。" };
         }
         let existingBytes: Buffer;
         try {
           existingBytes = readFileSync(dest);
         } catch {
-          return { ok: false, localError: "读取已有本地普通文件失败，不覆盖已有文件" };
+          return { ok: false, localError: "无法读取已有本地文件，不覆盖已有文件。" };
         }
         const existingSha = createHash("sha256").update(existingBytes).digest("hex");
         if (existingBytes.length === meta.sizeBytes && existingSha === meta.sha256) {
           // Same verified content already present: idempotent success, do not rewrite.
           return { ok: true, localPath: dest };
         }
-        return { ok: false, localError: "本地目标已存在不同内容的普通文件，不覆盖已有文件（保留原文件）" };
+        return { ok: false, localError: "本地已有不同内容的同名文件，不覆盖已有文件。" };
       }
       const tmp = `${dest}.tmp-${randomBytes(6).toString("hex")}`;
       writeFileSync(tmp, full, { mode: 0o600 });
@@ -1496,11 +1493,11 @@ export class StationRelay {
         } catch {
           /* ignore */
         }
-        return { ok: false, localError: `本地产物写入失败：${err instanceof Error ? err.message : String(err)}` };
+        return { ok: false, localError: `保存产物失败：${err instanceof Error ? err.message : String(err)}` };
       }
       return { ok: true, localPath: dest };
     } catch (err) {
-      return { ok: false, localError: `本地产物目录不可用：${err instanceof Error ? err.message : String(err)}` };
+      return { ok: false, localError: `产物目录不可用：${err instanceof Error ? err.message : String(err)}` };
     }
   }
 

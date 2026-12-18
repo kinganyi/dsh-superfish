@@ -22,7 +22,7 @@ export function buildLibraryTool(
   const denied = () => toolErrorResponse(TOOL, "ACCESS_DENIED", "当前会话无权访问该项目资料，或资料已失效。");
   return {
     name: TOOL,
-    description: "仅操作当前宿主会话所属项目的资料。先 search 查重，缺少时 propose 长期有用、已核实的非敏感位置，交给用户审核。绝不在参数中传密码、密钥。仅执行用户授权的具体任务确需凭据时，以已知凭据 id 单条 reveal，不向用户或其他工具复述明文。",
+    description: "仅操作当前会话所属项目的资料。先 search 查重，缺少时 propose 长期有用、已核实的非敏感位置，交给用户审核。绝不在参数中传密码、密钥。仅执行用户授权的具体任务确需凭据时，以已知凭据 id 单条 reveal，不向用户或其他工具复述明文。",
     parameters: {
       type: "object",
       properties: {
@@ -83,7 +83,7 @@ export function buildLibraryTool(
         }
       } catch {
         // Neither a storage exception nor its input belongs in a model-visible response.
-        return toolErrorResponse(TOOL, "LIBRARY_UNAVAILABLE", "无法访问此资料，请检查权限、资料状态及本机凭据保护服务。");
+        return toolErrorResponse(TOOL, "LIBRARY_UNAVAILABLE", "无法访问此资料，请检查权限和资料状态。");
       }
     },
   };

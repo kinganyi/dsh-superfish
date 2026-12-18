@@ -200,7 +200,7 @@ export async function tryHandleStationsRoutes(rctx: RouteContext): Promise<boole
       if (activeCount > 0) {
         rctx.sendJson(409, false, null, {
           code: "STATION_HAS_ACTIVE_TASKS",
-          message: "该驻点仍有未结束任务：只能修改名称或启用/停用；连接与工作目录字段待任务结束或失败后再改",
+          message: "该驻点仍有未结束任务，请等待任务结束后再修改连接信息。",
         });
         return true;
       }
@@ -248,7 +248,7 @@ export async function tryHandleStationsRoutes(rctx: RouteContext): Promise<boole
   if (seg.length === 3 && seg[2] === "probe" && method === "POST") {
     const provisioner = deps.stationProvisioner;
     if (!provisioner) {
-      rctx.sendJson(503, false, null, { code: "STATION_SERVICE_UNAVAILABLE", message: "远程驻点服务尚未装配（stationProvisioner 不可用）" });
+      rctx.sendJson(503, false, null, { code: "STATION_SERVICE_UNAVAILABLE", message: "远程驻点服务暂不可用，请稍后重试。" });
       return true;
     }
     const nodeRes = engine.getRuntimeNode(nodeId);
@@ -285,7 +285,7 @@ export async function tryHandleStationsRoutes(rctx: RouteContext): Promise<boole
   if (seg.length === 3 && seg[2] === "initialize" && method === "POST") {
     const provisioner = deps.stationProvisioner;
     if (!provisioner) {
-      rctx.sendJson(503, false, null, { code: "STATION_SERVICE_UNAVAILABLE", message: "远程驻点服务尚未装配（stationProvisioner 不可用）" });
+      rctx.sendJson(503, false, null, { code: "STATION_SERVICE_UNAVAILABLE", message: "远程驻点服务暂不可用，请稍后重试。" });
       return true;
     }
     const parsed = await rctx.readJsonBodyOrReply();
@@ -330,7 +330,7 @@ export async function tryHandleStationsRoutes(rctx: RouteContext): Promise<boole
   if (seg.length === 3 && seg[2] === "poll" && method === "POST") {
     const relay = deps.stationRelay;
     if (!relay) {
-      rctx.sendJson(503, false, null, { code: "STATION_SERVICE_UNAVAILABLE", message: "远程驻点中转服务尚未装配（stationRelay 不可用）" });
+      rctx.sendJson(503, false, null, { code: "STATION_SERVICE_UNAVAILABLE", message: "远程驻点服务暂不可用，请稍后重试。" });
       return true;
     }
     const nodeRes = engine.getRuntimeNode(nodeId);
@@ -350,7 +350,7 @@ export async function tryHandleStationsRoutes(rctx: RouteContext): Promise<boole
     } catch (err) {
       rctx.sendJson(502, false, null, {
         code: "STATION_POLL_FAILED",
-        message: `立即检查远程驻点失败：${err instanceof Error ? err.message : String(err)}`,
+        message: `检查远程驻点失败：${err instanceof Error ? err.message : String(err)}`,
       });
     }
     return true;

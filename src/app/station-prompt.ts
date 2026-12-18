@@ -72,7 +72,7 @@ function roleLabelZh(role: string | null | undefined): string {
 }
 
 function senderKindLabel(kind: string | undefined): string {
-  if (kind === "human") return "人类所有者";
+  if (kind === "human") return "用户";
   if (kind === "bot") return "BOT";
   if (kind === "system") return "系统";
   return kind || "未知";
@@ -116,17 +116,17 @@ export function buildStationTaskPrompt(input: StationPromptInput): string {
     "- 原消息中的图片附件未随任务传输，不会出现在你的上下文中；如文字不足以完成任务，请在最终答复中说明需要用户在本机补充或重发。",
     "- 你的最终答复正文会由本地 SuperFish 自动发回原推进组线程（无需你调用任何工具）；请直接给出用户会读到的最终答复。",
     "",
-    "二、你的角色资料（现行版本摘要）",
+    "二、你的角色资料（当前版本摘要）",
     `- 名称：${botName}`,
-    `- 角色键：${clipText(bot?.roleKey ?? "（未设置）", 120)}`,
+    `- 角色标识：${clipText(bot?.roleKey ?? "（未设置）", 120)}`,
     `- 适用场景（when）：${whenText}`,
     `- 期望表现（expected）：${expectedText}`,
-    `- 红线禁忌（avoid）：${avoidText}`,
-    `- 已挂载职能：${functionsText}`,
+    `- 禁止项（avoid）：${avoidText}`,
+    `- 已添加职能：${functionsText}`,
     "",
     "三、任务上下文",
     `- 项目：${projectLine}`,
-    `- 项目推进组房间：${clipText(input.roomId, 160)}｜讨论串 threadId：${clipText(input.threadId, 160)}`,
+    `- 项目推进组房间：${clipText(input.roomId, 160)}｜讨论串：${clipText(input.threadId, 160)}`,
     `- 发送人：${clipText(input.sender.actor || "未知", 160)}（${senderKindLabel(input.sender.senderKind)}，消息类型 ${clipText(input.sender.kind, 40)}）`,
     `- 有效跳数：${input.effectiveHop}/${input.maxHops}`,
     `- 远程驻点：${nodeName}`,

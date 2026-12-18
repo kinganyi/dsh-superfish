@@ -16,7 +16,7 @@ export const categories = {
 } as const;
 
 export const kindOptions = libraryKinds.map(value => ({ value, label: categories[value].label }));
-export const sourceLabels = { vault: "知识库", memory: "项目记忆", project: "项目文档", workspace: "工作区", artifact: "产出" };
+export const sourceLabels = { vault: "知识库", memory: "AI 记忆库", project: "项目文档", workspace: "工作区", artifact: "项目产出" };
 export const stateLabels = { active: "在用", pending: "待确认", archived: "已归档", ignored: "已忽略" };
 export const originLabels = { owner: "本人", session: "会话", agent: "BOT" };
 
