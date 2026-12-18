@@ -121,12 +121,6 @@ function initializeErrorStatus(code: string): number {
   return 502;
 }
 
-function expectedStationForError(rctx: RouteContext, body: Record<string, unknown>): { act?: string; at?: never } {
-  // (actor is read from body; kept as a small helper so every write branch uses the same rule)
-  const actor = rctx.actorFromBody(body, rctx.isOwner);
-  return { act: actor };
-}
-
 /** Small helper to read actor/attribution consistently on no-body actions. */
 function actionActor(rctx: RouteContext): { readonly actor: string; readonly attr: ReturnType<RouteContext["panelAttribution"]> } {
   const actor = "owner";
@@ -365,6 +359,3 @@ export async function tryHandleStationsRoutes(rctx: RouteContext): Promise<boole
   // Unknown /stations/... → let the router fall through to its 404.
   return false;
 }
-
-/** @internal exported for tests only: unused helper kept for potential future actor diagnostics */
-export const _expectedStationForError = expectedStationForError;

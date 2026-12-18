@@ -413,7 +413,7 @@ export class StationProvisioner {
           nodeExe: node.nodeExe.trim(),
           dshEntry: node.dshEntry.trim(),
         },
-        options: { ...(opts?.signal ? { signal: opts.signal } : {}), timeoutMs: 55_000 },
+        options: { ...(opts?.signal ? { signal: opts.signal } : {}), timeoutMs: 90_000 },
       });
     } catch (err) {
       const detail = `探测异常：${err instanceof Error ? err.message : String(err)}`;
@@ -421,7 +421,7 @@ export class StationProvisioner {
     }
 
     if (!result.ok) {
-      const status = classifyTransportFailureStatus(result.code);
+      const status: RuntimeNodeProbeStatus = result.code === "UNSUPPORTED_OS" ? "incompatible" : classifyTransportFailureStatus(result.code);
       const detail = result.message;
       const checks = emptyChecks(detail);
       return finish(status, detail, checks, result.code);

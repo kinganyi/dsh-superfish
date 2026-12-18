@@ -278,6 +278,15 @@ function classifyStderrAndExit(exitCode: number | null, stderrText: string): Sta
   if (/Connection refused|Could not resolve hostname|No route to host|Network is unreachable|Name or service not known|Temporary failure in name resolution/i.test(stderr)) {
     return transportFailure("SSH_CONNECT_FAILED", "无法连接远端 SSH 服务：请检查地址、端口、网络与远端 sshd 是否在监听。");
   }
+  if (
+    exitCode === 127
+    || /powershell(?:\.exe)?[^\r\n]*(?:not found|not recognized|No such file)|['"]?powershell(?:\.exe)?['"]?\s+(?:is not recognized|command not found)|command not found[^\r\n]*powershell/i.test(stderr)
+  ) {
+    return transportFailure(
+      "UNSUPPORTED_OS",
+      "仅支持 Windows 远端：远端 SSH 会话未找到 Windows PowerShell（powershell.exe）。",
+    );
+  }
   return transportFailure(
     "REMOTE_SCRIPT_ERROR",
     `远端 PowerShell 引导脚本执行失败（exit ${exitCode === null ? "null" : String(exitCode)}）`,

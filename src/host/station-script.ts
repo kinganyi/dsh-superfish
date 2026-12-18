@@ -774,28 +774,35 @@ function Invoke-Initialize($p) {
       } else {
         $argString = '"' + $workerPath + '" --root "' + $work + '"'
         $startedAtMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-        # Start-Process WITHOUT -RedirectStandardOutput/-RedirectStandardError: on Windows those
-        # switches create the worker through CreateProcess with bInheritHandles=true, so the
-        # detached worker inherits the remote PowerShell/SSH stdout pipe and keeps the SSH channel
-        # open until it exits (blocking initialize for the full wall timeout). Plain ShellExecute
-        # (no redirect) gives the worker its own handles; worker writes its own logs under
-        # station/logs/ (worker.log, per-task logs, state/worker.json heartbeat).
-        $sp = Start-Process -FilePath $nodeExe -ArgumentList $argString -WorkingDirectory $work -WindowStyle Hidden -PassThru
+        # Detached start WITHOUT Start-Process -RedirectStandardOutput/-RedirectStandardError: on
+        # Windows those switches make PowerShell create the child with bInheritHandles=true, so
+        # the long-lived worker inherits the remote PowerShell/SSH stdout pipe and keeps the SSH
+        # channel open until it exits (blocking initialize for the full wall timeout). Instead,
+        # ShellExecute a hidden cmd.exe that redirects the worker's stdout/stderr into
+        # station/logs/worker.stdout.log and worker.host.stderr.log; cmd waits for the worker, but
+        # it is detached from the SSH pipe. Worker also writes its own worker.log/task logs.
+        $stdoutLog = Join-Path $stationDir 'logs\worker.host.stdout.log'
+        $stderrLog = Join-Path $stationDir 'logs\worker.host.stderr.log'
+        $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+        $cmdInner = '"' + $nodeExe + '" "' + $workerPath + '" --root "' + $work + '" >> "' + $stdoutLog + '" 2>> "' + $stderrLog + '"'
+        $cmdArgs = '/d /s /c "' + $cmdInner + '"'
+        $sp = Start-Process -FilePath $cmdExe -ArgumentList $cmdArgs -WorkingDirectory $work -WindowStyle Hidden -PassThru
         $fresh = $false
+        $startedWorkerPid = $null
         for ($i = 0; $i -lt 30; $i++) {
           Start-Sleep -Milliseconds 200
           $w2 = Get-WorkerInfo $work
           if ($w2.exists -and $w2.pidAlive -and $w2.alive) {
             try {
               $hbMs = [DateTimeOffset]::Parse([string]$w2.heartbeatAt).ToUnixTimeMilliseconds()
-              if ($hbMs -ge ($startedAtMs - 2000)) { $fresh = $true; break }
+              if ($hbMs -ge ($startedAtMs - 2000)) { $fresh = $true; $startedWorkerPid = $w2.pid; break }
             } catch { }
           }
           try { if ($sp.HasExited) { break } } catch { }
         }
         if ($fresh) {
           $hasChanged = $true
-          Add-Step 'worker' 'ok' ("worker started hidden pid=" + [string]$sp.Id + "; fresh heartbeat observed")
+          Add-Step 'worker' 'ok' ("worker started hidden pid=" + [string]$startedWorkerPid + "; fresh heartbeat observed")
         } else {
           Add-Step 'worker' 'failed' 'worker process started but no fresh heartbeat was observed'
           $failed = $true
