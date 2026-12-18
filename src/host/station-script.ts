@@ -1092,17 +1092,83 @@ try {
 
 /**
  * Tiny STATIC loader passed through `powershell.exe -EncodedCommand` (UTF-16LE base64).
- * Reads UTF-8 JSON from stdin; runs `stationScript` (always the local constant above, attached by
- * the host transport — never task/message/remote content) with the parsed payload as `$p`.
+ *
+ * Why a file-staged request is required: Windows OpenSSH relays the remote command through
+ * cmd/PowerShell and a large stdin stream (>= ~10 KB) deadlocks before `[Console]::In.ReadToEnd()`
+ * returns. Therefore stdin now carries only a <1 KB JSON reference `{ inputPath }`; the full request
+ * JSON (static stationScript + operation payload/prompt) is uploaded by scp to a random file under
+ * the remote TEMP directory and referenced by that path.
+ *
+ * The loader:
+ *  - accepts only `<drive>:\...\sf-station-<32 lowercase hex>.json` under the remote temp root;
+ *  - reads the UTF-8 JSON into memory and DELETES the temp file immediately (before parsing/running
+ *    anything, also in a finally block) so long-running work never leaves a sensitive prompt on disk;
+ *  - runs `stationScript` (always the local compile-time constant above from the host request —
+ *    never task text / model text / remote content) through a ScriptBlock with `$p` as argument;
+ *  - writes a structured SF_STATION_JSON error line on loader failure (no raw path leaked).
  */
 export const STATION_BOOTSTRAP_POWERSHELL = [
   "$ProgressPreference='SilentlyContinue'",
   "[Console]::InputEncoding=New-Object System.Text.UTF8Encoding($false)",
   "[Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false)",
   "$OutputEncoding=[Console]::OutputEncoding",
-  "$raw=[Console]::In.ReadToEnd()",
-  "$p=$raw|ConvertFrom-Json",
-  "$script=[string]$p.stationScript",
-  "if([string]::IsNullOrWhiteSpace($script)){throw 'STATION_BOOTSTRAP_NO_SCRIPT'}",
-  "& ([ScriptBlock]::Create($script)) $p",
-].join("; ");
+  "$cand=''",
+  "try {",
+  "  $raw=[Console]::In.ReadToEnd()",
+  "  $ref=$raw|ConvertFrom-Json",
+  "  $inputPath=[string]$ref.inputPath",
+  "  if ($inputPath -notmatch '^(?i)[A-Za-z]:[\\\\/].*[\\\\/]sf-station-[0-9a-f]{32}\\.json$') { throw 'STATION_INPUT_PATH_INVALID' }",
+  "  $cand=$inputPath.Replace('/','\\')",
+  "  $tmpNorm=[IO.Path]::GetTempPath().Replace('/','\\').TrimEnd('\\')",
+  "  $envNorm=''; if ($env:TEMP) { $envNorm=([string]$env:TEMP).Replace('/','\\').TrimEnd('\\') }",
+  "  $underTmp=$cand.StartsWith($tmpNorm+'\\',[StringComparison]::OrdinalIgnoreCase)",
+  "  if ($envNorm -and $cand.StartsWith($envNorm+'\\',[StringComparison]::OrdinalIgnoreCase)) { $underTmp=$true }",
+  "  if (-not $underTmp) { throw 'STATION_INPUT_PATH_INVALID' }",
+  "  if (-not [IO.File]::Exists($cand)) { throw 'STATION_INPUT_MISSING' }",
+  "  $txt=[IO.File]::ReadAllText($cand,[Text.UTF8Encoding]::new($false))",
+  "  try { [IO.File]::Delete($cand) } catch { }",
+  "  $p=$txt|ConvertFrom-Json",
+  "  $stationScript=[string]$p.stationScript",
+  "  if ([string]::IsNullOrWhiteSpace($stationScript)) { throw 'STATION_BOOTSTRAP_NO_SCRIPT' }",
+  "  & ([ScriptBlock]::Create($stationScript)) $p",
+  "} catch {",
+  "  $m=[string]$_.Exception.Message",
+  "  $code='REMOTE_SCRIPT_ERROR'; $msg='remote station bootstrap failed'",
+  "  if ($m -match '^(STATION_INPUT_PATH_INVALID|STATION_INPUT_MISSING|STATION_BOOTSTRAP_NO_SCRIPT)$') { $code=$m; $msg='station request file is invalid or missing' } else { try { [Console]::Error.WriteLine($m) } catch { } }",
+  "  [Console]::Out.WriteLine('SF_STATION_JSON:{\"ok\":false,\"code\":\"'+$code+'\",\"message\":\"'+$msg+'\"}')",
+  "  throw",
+  "} finally {",
+  "  try { if ($cand -and [IO.File]::Exists($cand) -and $cand -match '(?i)sf-station-[0-9a-f]{32}\\.json$') { [IO.File]::Delete($cand) } } catch { }",
+  "}",
+].join("\n");
+
+/** Tiny static command that returns the remote `$env:TEMP` (no stdin read, tiny command line). */
+export const STATION_TEMP_QUERY_POWERSHELL = [
+  "$ProgressPreference='SilentlyContinue'",
+  "try { [Console]::OutputEncoding=New-Object System.Text.UTF8Encoding($false) } catch { }",
+  "$t=[string]$env:TEMP",
+  "if ([string]::IsNullOrWhiteSpace($t)) { try { $t=[IO.Path]::GetTempPath() } catch { } }",
+  "[Console]::Out.WriteLine('SF_STATION_TEMP:' + $t)",
+].join("\n");
+
+/**
+ * Tiny static best-effort cleanup command used only when the main request failed without the
+ * loader's own finally running (timeout / cancel / overflow / transport failure). Reads
+ * `{ deletePath }` from tiny stdin, validates the strict temp-file shape and deletes it.
+ */
+export const STATION_DELETE_POWERSHELL = [
+  "$ProgressPreference='SilentlyContinue'",
+  "try {",
+  "  $raw=[Console]::In.ReadToEnd()",
+  "  $ref=$raw|ConvertFrom-Json",
+  "  $p=[string]$ref.deletePath",
+  "  $cand=$p.Replace('/','\\')",
+  "  if ($p -notmatch '^(?i)[A-Za-z]:[\\\\/].*[\\\\/]sf-station-[0-9a-f]{32}\\.json$') { [Console]::Out.WriteLine('SF_STATION_CLEANUP:invalid'); exit 0 }",
+  "  $tmpNorm=[IO.Path]::GetTempPath().Replace('/','\\').TrimEnd('\\')",
+  "  $envNorm=''; if ($env:TEMP) { $envNorm=([string]$env:TEMP).Replace('/','\\').TrimEnd('\\') }",
+  "  $underTmp=$cand.StartsWith($tmpNorm+'\\',[StringComparison]::OrdinalIgnoreCase)",
+  "  if ($envNorm -and $cand.StartsWith($envNorm+'\\',[StringComparison]::OrdinalIgnoreCase)) { $underTmp=$true }",
+  "  if (-not $underTmp) { [Console]::Out.WriteLine('SF_STATION_CLEANUP:invalid'); exit 0 }",
+  "  if ([IO.File]::Exists($cand)) { [IO.File]::Delete($cand); [Console]::Out.WriteLine('SF_STATION_CLEANUP:deleted') } else { [Console]::Out.WriteLine('SF_STATION_CLEANUP:missing') }",
+  "} catch { [Console]::Out.WriteLine('SF_STATION_CLEANUP:error') }",
+].join("\n");

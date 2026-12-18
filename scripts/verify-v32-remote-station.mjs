@@ -25,11 +25,16 @@
  *  T6  Runs the standalone `scripts/verify-v32-station-worker.mjs` worker suite (timeout <= 120s).
  *  T7  Unit checks: versions, R1 patch, prompt builder cap/attachments/no dataUrl, OpenSSH argv/env,
  *      invalid target / missing ssh errors.
+ *  T8  File-staged transport with injected fake ssh/scp spawn: large enqueue prompt (>64 KiB)
+ *      travels only inside the uploaded temp request file; main ssh stdin is tiny {inputPath};
+ *      scp argv/env/path validation; remote temp file deleted by loader; timeout triggers
+ *      bounded best-effort cleanup; cleanup failure keeps original error; scp auth failure stops
+ *      before main ssh. No real OpenSSH/remote calls.
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -48,7 +53,13 @@ const {
   buildOpenSshArgs,
   buildOpenSshEnv,
   buildStationBootstrapEncodedCommand,
+  buildStationScpArgs,
+  buildStationTempQueryEncodedCommand,
+  buildStationDeleteEncodedCommand,
+  getStationBootstrapLoaderText,
   getStationRemoteScript,
+  validateRemoteTempDir,
+  isStationRemoteRequestPath,
   createOpenSshTransport,
   aggregateSteeringDeliveryStatus,
   SqliteStorage,
@@ -1948,6 +1959,332 @@ await test("T7. unit checks: versions, R1 patch, prompt cap/attachment/no dataUr
   r = await t.call({ target: { nodeId: "stn_1", host: "100.64.0.10", sshUser: "tester", port: 22 }, op: "probe", payload: {} });
   eq(r.ok, false);
   eq(r.code, "SSH_NOT_FOUND");
+
+  // file-staged transport primitives (large stdin is never used; static loader stays small)
+  const loaderText = getStationBootstrapLoaderText();
+  const loaderEncodedLen = buildStationBootstrapEncodedCommand().length;
+  ok(loaderEncodedLen < 8000, `static loader -EncodedCommand stays below Windows command-line limit (len=${loaderEncodedLen})`);
+  ok(loaderText.includes("inputPath") && loaderText.includes("sf-station-[0-9a-f]{32}") && loaderText.includes("GetTempPath"));
+  ok(loaderText.includes("[IO.File]::Delete($cand)") && loaderText.includes("finally"), "loader deletes remote request file in finally");
+  ok(!loaderText.includes("D:\\app") && !loaderText.includes("prompt"), "loader contains no target path/prompt text");
+  ok(buildStationTempQueryEncodedCommand().length < 2000 && buildStationDeleteEncodedCommand().length < 4096);
+  const loaderDecoded = Buffer.from(buildStationBootstrapEncodedCommand(), "base64").toString("utf16le");
+  eq(loaderDecoded, loaderText);
+  eq(validateRemoteTempDir("C:\\Users\\tester\\AppData\\Local\\Temp\\"), "C:\\Users\\tester\\AppData\\Local\\Temp");
+  eq(validateRemoteTempDir("C:/Users/tester/AppData/Local/Temp"), "C:\\Users\\tester\\AppData\\Local\\Temp");
+  for (const bad of ["", "relative", "C:\\", "C:\\a\\..\\b", "C:\\a\"b", "C:\\a\nb", "/tmp"]) {
+    eq(validateRemoteTempDir(bad), null, `validateRemoteTempDir rejects ${JSON.stringify(bad)}`);
+  }
+  const goodRemote = `C:/Users/tester/AppData/Local/Temp/sf-station-${"a".repeat(32)}.json`;
+  ok(isStationRemoteRequestPath(goodRemote, "C:\\Users\\tester\\AppData\\Local\\Temp"));
+  ok(!isStationRemoteRequestPath(`C:/Users/tester/AppData/Local/Temp/other-${"a".repeat(32)}.json`));
+  ok(!isStationRemoteRequestPath(`C:/Users/tester/AppData/Local/Temp/sf-station-${"a".repeat(31)}.json`));
+  ok(!isStationRemoteRequestPath(`C:/Users/tester/AppData/Local/Other/sf-station-${"a".repeat(32)}.json`, "C:\\Users\\tester\\AppData\\Local\\Temp"));
+  ok(!isStationRemoteRequestPath(`C:/Users/tester/AppData/Local/Temp/../sf-station-${"a".repeat(32)}.json`, "C:\\Users\\tester\\AppData\\Local\\Temp"));
+  const scpArgs = buildStationScpArgs({ nodeId: "stn_1", host: "100.64.0.10", sshUser: "tester", port: 2222 }, "C:\\Temp\\req.json", goodRemote);
+  deep(scpArgs.slice(0, 2), ["-s", "-q"]);
+  ok(scpArgs.includes("StrictHostKeyChecking=yes") && !scpArgs.some((a) => /accept-new|StrictHostKeyChecking=no/i.test(a)));
+  ok(scpArgs.includes("User=tester") && scpArgs.includes("-P") && scpArgs.includes("2222"));
+  eq(scpArgs[scpArgs.length - 2], "C:\\Temp\\req.json");
+  eq(scpArgs[scpArgs.length - 1], `100.64.0.10:${goodRemote}`);
+  ok(!scpArgs.join(" ").includes("prompt"));
+});
+
+// ── T8: file-staged transport with injected fake ssh/scp spawn (no real OpenSSH) ───────────────
+await test("T8. file-staged transport: scp upload of large request, tiny stdin {inputPath}, remote delete, timeout cleanup, no prompt in argv/stdin", async () => {
+  const { EventEmitter } = await import("node:events");
+  const tempDir = "C:\\Users\\tester\\AppData\\Local\\Temp";
+  const target = { nodeId: "stn_t8", host: "100.113.157.102", sshUser: "chuanzhang", port: 22 };
+  const expectedScript = getStationRemoteScript();
+  const loaderText = getStationBootstrapLoaderText();
+  function makeHarness() {
+    const state = {
+      remoteFiles: new Map(),
+      uploads: [],
+      scpCalls: [],
+      mainCalls: [],
+      cleanupCalls: [],
+      tempQueries: 0,
+      loaderDeletes: [],
+      requests: [],
+      mainMode: "ok",
+      cleanupMode: "ok",
+      scpMode: "ok",
+      lastScpLocal: null,
+    };
+    let pidSeq = 9000;
+    const spawnImpl = (cmd, args, spawnOpts) => {
+      const child = new EventEmitter();
+      child.pid = pidSeq++;
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.stdin = new EventEmitter();
+      child._stdin = "";
+      child.stdin.end = (data) => {
+        child._stdin = data === undefined || data === null ? "" : String(data);
+      };
+      child.kill = () => {
+        setImmediate(() => child.emit("close", null));
+      };
+      // Fake children are pure EventEmitters (no OS handles). Keep the Node event loop alive while
+      // one is open so the transport's real (unref'ed) wall timer can fire in timeout tests.
+      const keepAlive = setTimeout(() => {}, 30_000);
+      child.once("close", () => clearTimeout(keepAlive));
+      setImmediate(() => {
+        try {
+          const base = String(cmd).split(/[\\/]/).pop().toLowerCase();
+          if (base === "taskkill.exe") {
+            child.emit("close", 0);
+            return;
+          }
+          if (base === "scp.exe") {
+            state.scpCalls.push({ args, env: spawnOpts.env });
+            if (state.scpMode === "auth") {
+              child.stderr.emit("data", "Permission denied (publickey).\r\n");
+              child.emit("close", 255);
+              return;
+            }
+            const local = args[args.length - 2];
+            const dest = args[args.length - 1];
+            state.lastScpLocal = local;
+            state.uploads.push({ local, dest, bytes: Buffer.byteLength(readFileSync(local, "utf8"), "utf8") });
+            state.remoteFiles.set(dest.slice(dest.indexOf(":") + 1), readFileSync(local, "utf8"));
+            child.emit("close", 0);
+            return;
+          }
+          if (base !== "ssh.exe") {
+            child.emit("close", 1);
+            return;
+          }
+          const encIdx = args.indexOf("-EncodedCommand");
+          const enc = encIdx >= 0 ? args[encIdx + 1] : "";
+          let text = "";
+          try {
+            text = Buffer.from(String(enc), "base64").toString("utf16le");
+          } catch {
+            text = "";
+          }
+          const stdin = child._stdin || "";
+          if (text.includes("SF_STATION_TEMP:")) {
+            state.tempQueries += 1;
+            child.stdout.emit("data", `SF_STATION_TEMP:${tempDir}\r\n`);
+            child.emit("close", 0);
+            return;
+          }
+          if (text.includes("SF_STATION_CLEANUP:")) {
+            state.cleanupCalls.push({ args, stdin, env: spawnOpts.env, loaderText: text });
+            if (state.cleanupMode === "timeout") return;
+            if (state.cleanupMode === "fail") {
+              child.stderr.emit("data", "cleanup failed\r\n");
+              child.emit("close", 1);
+              return;
+            }
+            let ref = null;
+            try {
+              ref = JSON.parse(stdin);
+            } catch {
+              ref = null;
+            }
+            if (ref && state.remoteFiles.delete(ref.deletePath)) {
+              child.stdout.emit("data", "SF_STATION_CLEANUP:deleted\r\n");
+            } else {
+              child.stdout.emit("data", "SF_STATION_CLEANUP:missing\r\n");
+            }
+            child.emit("close", 0);
+            return;
+          }
+          if (!text.includes("$stationScript=")) {
+            child.stderr.emit("data", "unexpected ssh script\r\n");
+            child.emit("close", 1);
+            return;
+          }
+          state.mainCalls.push({ args, stdin, stdinBytes: Buffer.byteLength(stdin, "utf8"), env: spawnOpts.env, loaderText: text });
+          if (state.mainMode === "timeout") return; // leave open: wall timer + killTree must settle it
+          if (state.mainMode === "no_marker") {
+            child.stderr.emit("data", "Host key verification failed.\r\n");
+            child.emit("close", 255);
+            return;
+          }
+          let ref = null;
+          try {
+            ref = JSON.parse(stdin);
+          } catch {
+            ref = null;
+          }
+          const remotePath = ref && ref.inputPath;
+          const content = remotePath ? state.remoteFiles.get(remotePath) : undefined;
+          if (content === undefined) {
+            child.stderr.emit("data", "remote request file missing\r\n");
+            child.emit("close", 1);
+            return;
+          }
+          state.remoteFiles.delete(remotePath);
+          state.loaderDeletes.push(remotePath);
+          const req = JSON.parse(content);
+          state.requests.push(req);
+          const promptLength = req.task && typeof req.task.prompt === "string" ? req.task.prompt.length : 0;
+          child.stdout.emit("data", "SF_STATION_JSON:" + JSON.stringify({
+            ok: true,
+            data: {
+              echoOp: req.op,
+              scriptMatches: req.stationScript === expectedScript,
+              promptLength,
+              requestBytes: Buffer.byteLength(content, "utf8"),
+              inputPath: remotePath,
+            },
+          }) + "\r\n");
+          child.emit("close", 0);
+        } catch (err) {
+          child.stderr.emit("data", String(err && err.stack ? err.stack : err));
+          child.emit("close", 1);
+        }
+      });
+      return child;
+    };
+    return { state, spawnImpl };
+  }
+  const fakeEnv = {
+    SystemRoot: "C:\\Windows",
+    PATH: "C:\\Windows\\System32",
+    USERPROFILE: "C:\\Users\\tester",
+    DSH_HOME: "C:\\Users\\tester\\.dsh",
+    DEEPSEEK_API_KEY: "sk-must-not-reach-child",
+  };
+  const makeTransport = (h, extra = {}) =>
+    createOpenSshTransport({
+      sshPath: "C:\\fake\\ssh.exe",
+      scpPath: "C:\\fake\\scp.exe",
+      spawnImpl: h.spawnImpl,
+      env: fakeEnv,
+      localTempRoot: makeDir("t8-local"),
+      killGraceMs: 20,
+      cleanupTimeoutMs: 150,
+      tempQueryTimeoutMs: 150,
+      scpTimeoutMs: 200,
+      ...extra,
+    });
+
+  // 1) large enqueue payload: full request JSON goes via scp file; main ssh stdin is tiny {inputPath}
+  {
+    const h = makeHarness();
+    const localRoot = makeDir("t8-big-local");
+    const t = makeTransport(h, { localTempRoot: localRoot });
+    const bigPrompt = "远程任务提示词-".repeat(9000); // 9 * 8 * 3 = 216 KB Chinese prompt
+    ok(Buffer.byteLength(bigPrompt, "utf8") > 64 * 1024, "test prompt exceeds 64 KiB UTF-8");
+    const task = {
+      protocol: 1,
+      taskId: "stask_t8_big",
+      nodeId: target.nodeId,
+      prompt: bigPrompt,
+      createdAt: new Date().toISOString(),
+    };
+    const res = await t.call({
+      target,
+      op: "enqueue",
+      payload: { workDir: "D:\\app\\sf-t8", nodeId: target.nodeId, taskId: task.taskId, task },
+      options: { timeoutMs: 2000 },
+    });
+    ok(res.ok === true, `staged enqueue ok: ${res.ok ? "" : `${res.code} ${res.message}`}`);
+    eq(res.data.echoOp, "enqueue");
+    eq(res.data.scriptMatches, true);
+    eq(res.data.promptLength, bigPrompt.length);
+    ok(res.data.requestBytes > 200 * 1024, `uploaded request file carries the full large prompt (${res.data.requestBytes} bytes)`);
+    eq(h.state.tempQueries, 1, "remote TEMP queried once (cached per target)");
+    eq(h.state.scpCalls.length, 1);
+    eq(h.state.mainCalls.length, 1);
+    eq(h.state.cleanupCalls.length, 0, "no cleanup needed on success (loader deletes in finally)");
+    const scpCall = h.state.scpCalls[0];
+    deep(scpCall.args.slice(0, 2), ["-s", "-q"]);
+    ok(scpCall.args.includes("-o") && scpCall.args.includes("StrictHostKeyChecking=yes"));
+    ok(!scpCall.args.some((a) => /accept-new|StrictHostKeyChecking=no/i.test(a)));
+    ok(scpCall.args.includes("User=chuanzhang") && scpCall.args.includes("-P") && scpCall.args.includes("22"));
+    const remotePath = scpCall.args[scpCall.args.length - 1].slice(scpCall.args[scpCall.args.length - 1].indexOf(":") + 1);
+    ok(isStationRemoteRequestPath(remotePath, tempDir), `remote temp path strict shape: ${remotePath}`);
+    ok(isStationRemoteRequestPath(remotePath, "C:\\Users\\tester\\AppData\\Local\\Temp"));
+    eq(scpCall.args[scpCall.args.length - 1], `100.113.157.102:${remotePath}`);
+    ok(!(("DSH_HOME" in scpCall.env) || ("DEEPSEEK_API_KEY" in scpCall.env)), "scp receives only allow-listed env");
+    eq(scpCall.env.USERPROFILE, "C:\\Users\\tester");
+    const upload = h.state.uploads[0];
+    eq(upload.dest, scpCall.args[scpCall.args.length - 1]);
+    ok(upload.bytes > 200 * 1024);
+    eq(h.state.requests.length, 1);
+    eq(h.state.requests[0].task.prompt, bigPrompt, "full prompt round-tripped through uploaded request file");
+    eq(h.state.requests[0].stationScript, expectedScript);
+    eq(h.state.requests[0].workDir, "D:\\app\\sf-t8");
+    eq(h.state.loaderDeletes.length, 1, "loader deleted the remote request file");
+    eq(h.state.loaderDeletes[0], remotePath);
+    eq(h.state.remoteFiles.size, 0, "no remote temp request file left after success");
+    const mainCall = h.state.mainCalls[0];
+    ok(mainCall.stdinBytes < 1024, `main ssh stdin is a tiny reference (${mainCall.stdinBytes} bytes)`);
+    deep(Object.keys(JSON.parse(mainCall.stdin)), ["inputPath"], "main ssh stdin carries only {inputPath}");
+    eq(JSON.parse(mainCall.stdin).inputPath, remotePath);
+    ok(!mainCall.args.join(" ").includes("远程任务提示词-") && !mainCall.args.join(" ").includes("D:\\app\\sf-t8"), "no prompt/workDir in ssh argv");
+    ok(!mainCall.stdin.includes("远程任务提示词-") && !mainCall.stdin.includes("stationScript"), "no prompt/stationScript in ssh stdin");
+    eq(mainCall.loaderText, loaderText, "main ssh runs the tiny static loader");
+    ok(!("DSH_HOME" in mainCall.env) || mainCall.env.DSH_HOME === undefined, "main ssh receives no DSH_ env");
+    ok(!("DEEPSEEK_API_KEY" in mainCall.env));
+    eq(h.state.remoteFiles.size, 0);
+    ok(existsSync(localRoot) && readdirSync(localRoot).length === 0, "local request temp dir cleaned after upload");
+    ok(!existsSync(h.state.lastScpLocal), "local request file removed");
+
+    // second call reuses cached remote TEMP (no extra query)
+    const res2 = await t.call({ target, op: "status", payload: { workDir: "D:\\app\\sf-t8", nodeId: target.nodeId, taskIds: [] }, options: { timeoutMs: 2000 } });
+    ok(res2.ok === true);
+    eq(res2.data.echoOp, "status");
+    eq(h.state.tempQueries, 1, "remote TEMP cache reused by second call");
+    eq(h.state.scpCalls.length, 2);
+    eq(h.state.remoteFiles.size, 0);
+  }
+
+  // 2) main ssh wall timeout -> SSH_TIMEOUT, killTree + cleanup deletes the uploaded remote request
+  {
+    const h = makeHarness();
+    h.state.mainMode = "timeout";
+    const t = makeTransport(h);
+    const t0 = Date.now();
+    const res = await t.call({ target, op: "probe", payload: { workDir: "D:\\app\\sf-timeout" }, options: { timeoutMs: 80 } });
+    eq(res.ok, false);
+    eq(res.code, "SSH_TIMEOUT");
+    ok(Date.now() - t0 < 3000, "timeout settles promptly including bounded cleanup");
+    eq(h.state.uploads.length, 1);
+    eq(h.state.mainCalls.length, 1);
+    eq(h.state.cleanupCalls.length, 1, "timeout triggers best-effort remote cleanup");
+    eq(h.state.remoteFiles.size, 0, "cleanup deleted the remote request file after timeout");
+    const cleanup = h.state.cleanupCalls[0];
+    ok(cleanup.loaderText.includes("SF_STATION_CLEANUP:") && cleanup.loaderText.includes("deletePath"));
+    ok(!cleanup.args.join(" ").includes("sf-station-"), "dynamic remote path is not placed on the ssh command line");
+    const cleanupRef = JSON.parse(cleanup.stdin);
+    deep(Object.keys(cleanupRef), ["deletePath"]);
+    ok(isStationRemoteRequestPath(cleanupRef.deletePath, tempDir));
+    ok(h.state.mainCalls[0].stdinBytes < 1024);
+  }
+
+  // 3) main ssh fails without marker + cleanup also fails: original failure returned, cleanup attempted once
+  {
+    const h = makeHarness();
+    h.state.mainMode = "no_marker";
+    h.state.cleanupMode = "fail";
+    const t = makeTransport(h);
+    const t0 = Date.now();
+    const res = await t.call({ target, op: "probe", payload: { workDir: "D:\\app\\sf-nomarker" }, options: { timeoutMs: 500 } });
+    eq(res.ok, false);
+    eq(res.code, "SSH_HOST_KEY_UNVERIFIED", "no-marker exit classification preserved");
+    eq(h.state.cleanupCalls.length, 1, "cleanup failure is still attempted");
+    eq(h.state.remoteFiles.size, 1, "simulated cleanup failure leaves remote temp file for retry/ops");
+    ok(Date.now() - t0 < 2000, "cleanup failure does not hang or replace original error");
+  }
+
+  // 4) scp auth failure stops before main ssh; no cleanup needed
+  {
+    const h = makeHarness();
+    h.state.scpMode = "auth";
+    const t = makeTransport(h);
+    const res = await t.call({ target, op: "probe", payload: { workDir: "D:\\app\\sf-scp" }, options: { timeoutMs: 500 } });
+    eq(res.ok, false);
+    eq(res.code, "SSH_AUTH_FAILED");
+    eq(h.state.mainCalls.length, 0, "main ssh not called when scp upload fails");
+    eq(h.state.cleanupCalls.length, 0);
+  }
 });
 
 // ── T6: independent worker verification suite (spawned with a hard timeout) ─────

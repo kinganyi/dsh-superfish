@@ -142,7 +142,13 @@ export {
   buildOpenSshArgs,
   buildOpenSshEnv,
   buildStationBootstrapEncodedCommand,
+  buildStationScpArgs,
+  buildStationTempQueryEncodedCommand,
+  buildStationDeleteEncodedCommand,
+  getStationBootstrapLoaderText,
   getStationRemoteScript,
+  validateRemoteTempDir,
+  isStationRemoteRequestPath,
   STATION_OP_TIMEOUTS_MS,
 } from "./station-ssh.ts";
 export {
