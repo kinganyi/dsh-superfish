@@ -1,10 +1,10 @@
 import { BusyLabel } from "../BusyLabel.tsx";
 /**
- * Shared Missing Vault Documents Self-Healing Panel
+ * 缺失文档处理面板
  * (`src/client/components/managed-storage/MissingVaultDocsPanel.tsx`).
  *
  * Eliminates cross-page duplication between `MemoryVaultPage` and `SettingsPage`
- * for one-click snapshot restoration and double-confirmed permanent tombstone deletion.
+ * for snapshot restoration and double-confirmed permanent deletion.
  */
 import { useState, type ReactNode } from "react";
 import { superfishApi, type VaultMissingDocDto } from "../../api.ts";
@@ -40,7 +40,7 @@ export function MissingVaultDocsPanel(props: MissingVaultDocsPanelProps): ReactN
     }
     setConfirmDeleteDocId(null);
     props.onNotice(
-      `已从历史快照 v${res.data.restoredVersion} 一键还原「${doc.title}」至磁盘（${res.data.relPath}），全文索引已恢复。`,
+      `已还原「${doc.title}」（v${res.data.restoredVersion}）。`,
     );
     await props.onChanged();
   };
@@ -53,13 +53,11 @@ export function MissingVaultDocsPanel(props: MissingVaultDocsPanelProps): ReactN
     if (!res.ok) {
       props.onError({
         code: res.code,
-        message: `确认永久删除「${doc.title}」失败：${res.message}`,
+        message: `永久删除「${doc.title}」失败：${res.message}`,
       });
       return;
     }
-    props.onNotice(
-      `已确认永久删除「${doc.title}」（${res.data.relPath}）并登记防复活墓碑。`,
-    );
+    props.onNotice(`已永久删除「${doc.title}」。`);
     await props.onChanged();
   };
 
@@ -107,7 +105,7 @@ export function MissingVaultDocsPanel(props: MissingVaultDocsPanelProps): ReactN
                   <strong style={{ fontSize: 13 }}>{doc.title}</strong>
                   <Badge tone="neutral">v{doc.currentVersion}</Badge>
                   <Badge tone={doc.hasSnapshot ? "ok" : "warn"}>
-                    {doc.hasSnapshot ? "有历史快照可还原" : "无快照"}
+                    {doc.hasSnapshot ? "可从快照还原" : "无快照"}
                   </Badge>
                 </div>
                 <div
@@ -116,7 +114,7 @@ export function MissingVaultDocsPanel(props: MissingVaultDocsPanelProps): ReactN
                 >
                   {doc.relPath}
                   {doc.missingSince
-                    ? ` · 首次检测缺失：${formatIso(doc.missingSince, "datetime")}`
+                    ? ` · 缺失于 ${formatIso(doc.missingSince, "datetime")}`
                     : ""}
                 </div>
               </div>
@@ -129,11 +127,11 @@ export function MissingVaultDocsPanel(props: MissingVaultDocsPanelProps): ReactN
                   disabled={!doc.hasSnapshot || isRestoring || isDeleting}
                   onClick={() => void handleRestore(doc)}
                 >
-                  <BusyLabel busy={isRestoring} pending="还原中…">从快照一键还原</BusyLabel>
+                  <BusyLabel busy={isRestoring} pending="还原中…">从快照还原</BusyLabel>
                 </button>
                 <InlineConfirmButton
-                  label="确认永久删除（防复活）"
-                  confirmLabel="确认写入墓碑并永久删除"
+                  label="永久删除"
+                  confirmLabel="确认永久删除"
                   busyLabel="删除中…"
                   busy={isDeleting}
                   disabled={isRestoring || isDeleting}
