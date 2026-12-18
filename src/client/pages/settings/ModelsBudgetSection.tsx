@@ -25,20 +25,20 @@ import { AI_TASK_KIND_ZH, labelScopeShort, TIER_ZH } from "../../i18n-labels.ts"
 
 /** Must stay byte-identical to the backend `DECIDER_KINDS` (8 controlled purposes). */
 const DECIDER_KIND_OPTIONS: readonly SfSelectOption[] = [
-  { value: "distill", label: AI_TASK_KIND_ZH.distill!, hint: "从历史协作与语料中沉淀候选经验" },
+  { value: "distill", label: AI_TASK_KIND_ZH.distill!, hint: "从历史协作中提炼候选经验" },
   { value: "extract", label: AI_TASK_KIND_ZH.extract!, hint: "对知识库文档分类与提炼摘要" },
-  { value: "review", label: AI_TASK_KIND_ZH.review!, hint: "后台复盘与回归核查" },
+  { value: "review", label: AI_TASK_KIND_ZH.review!, hint: "复盘历史任务并检查结果" },
   { value: "assign", label: AI_TASK_KIND_ZH.assign!, hint: "评估任务与 BOT 职能匹配" },
-  { value: "function_candidate", label: AI_TASK_KIND_ZH.function_candidate!, hint: "识别可沉淀为标准技能的重复套路" },
-  { value: "taste_distill", label: AI_TASK_KIND_ZH.taste_distill!, hint: "异步分析改后采纳中的写作与协作偏好" },
+  { value: "function_candidate", label: AI_TASK_KIND_ZH.function_candidate!, hint: "识别可复用为标准职能的重复做法" },
+  { value: "taste_distill", label: AI_TASK_KIND_ZH.taste_distill!, hint: "分析改动被采纳的原因，提炼偏好" },
   { value: "function_draft", label: AI_TASK_KIND_ZH.function_draft!, hint: "为需要迭代的职能起草修订草案" },
-  { value: "memory_consolidate", label: AI_TASK_KIND_ZH.memory_consolidate!, hint: "记忆去重归并并打磨职能边界" },
+  { value: "memory_consolidate", label: AI_TASK_KIND_ZH.memory_consolidate!, hint: "整理重复记忆，明确职能分工" },
 ];
 
 const TIER_OPTIONS: readonly SfSelectOption[] = [
-  { value: "fast", label: `${TIER_ZH.fast}（快速/低成本）` },
-  { value: "standard", label: `${TIER_ZH.standard}（日常均衡）` },
-  { value: "strong", label: `${TIER_ZH.strong}（复杂研判）` },
+  { value: "fast", label: TIER_ZH.fast!, hint: "快速、低成本" },
+  { value: "standard", label: TIER_ZH.standard!, hint: "日常均衡" },
+  { value: "strong", label: TIER_ZH.strong!, hint: "复杂研判" },
 ];
 
 export interface ModelsBudgetSectionProps {
@@ -142,16 +142,14 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
         res.code === "DECIDER_IN_USE"
           ? {
               code: res.code,
-              message: "该模型路由正被一个后台任务使用（分析 / 复盘 / 记忆整理正在进行），请等它跑完再删除。",
+              message: "该模型路由正被后台任务使用，请等待任务结束后再删除。",
             }
           : { code: res.code, message: `删除模型路由失败：${res.message}` },
       );
       return;
     }
     if (editingDeciderId === d.deciderId) resetDeciderForm();
-    props.onNotice(
-      `已删除「${AI_TASK_KIND_ZH[d.kind] ?? d.kind}」· ${TIER_ZH[d.tierTag] ?? d.tierTag} 的模型路由，后续同类任务将回落到 DSH 默认模型。`,
-    );
+    props.onNotice("已删除模型路由，后续使用 DSH 默认模型。");
     await props.onReload();
   };
 
@@ -162,7 +160,7 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
       <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
         <strong style={{ fontSize: 15 }}>后台并发上限</strong>
         <div style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
-          控制后台同时运行的分析与复盘任务上限，满额自动暂存。
+          设置后台同时运行的任务数上限，满额后自动排队。
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
           <input
@@ -170,7 +168,7 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
             style={{ width: 195 }}
             value={budgetScope}
             onChange={(e) => setBudgetScope(e.target.value)}
-            placeholder="作用范围（留空默认全局）"
+            placeholder="作用范围，留空为全局"
           />
           <input
             className="sf-input sf-num"
@@ -204,11 +202,11 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
             <strong>{isEditing ? "编辑模型路由" : "按任务选择模型"}</strong>
             <span role="status">{props.loadingModels && !props.llmCatalog ? "模型目录加载中…" : ""}</span>
           </div>
-          <p>为后台知识库分析、语料筛选与复盘任务指定模型。编辑后会直接更新原路由，保存即生效。</p>
+          <p>为知识库分析、语料筛选与复盘任务指定模型。</p>
         </div>
         <div className="sf-routing-form" data-editing={isEditing}>
           <SfSelect
-            ariaLabel="决策器用途"
+            ariaLabel="任务类型"
             value={decKind}
             options={DECIDER_KIND_OPTIONS}
             onChange={setDecKind}
@@ -222,7 +220,7 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
             style={{ minWidth: "min(185px, 100%)" }}
           />
           <ModelPicker
-            ariaLabel="选择后台决策模型"
+            ariaLabel="选择后台任务模型"
             value={decRef}
             catalog={props.llmCatalog}
             loading={props.loadingModels}
@@ -241,7 +239,7 @@ export function ModelsBudgetSection(props: ModelsBudgetSectionProps): ReactNode 
 
         {props.deciders.length === 0 ? (
           <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-            当前未指定自定义模型，后台复盘默认跟随 DSH 宿主当前主模型。
+            尚未指定模型，默认使用 DSH 模型。
           </div>
         ) : (
           <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 260 }}>

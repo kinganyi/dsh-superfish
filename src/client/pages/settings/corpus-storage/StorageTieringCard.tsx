@@ -1,6 +1,6 @@
 import { BusyLabel } from "../../../components/BusyLabel.tsx";
 /**
- * Storage Card 2: 4-Tier Storage Tiering, Hot Watermark & L2 Cold Volumes
+ * 存储 · 存储分层与容量管理
  * (`src/client/pages/settings/corpus-storage/StorageTieringCard.tsx`).
  */
 import { useEffect, useState, type ReactNode } from "react";
@@ -47,12 +47,10 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
     });
     setBusyKey(null);
     if (!res.ok) {
-      props.onError({ code: res.code, message: `保存分层参数失败：${res.message}` });
+      props.onError({ code: res.code, message: `保存存储设置失败：${res.message}` });
       return;
     }
-    props.onNotice(
-      `四层存储分层策略已保存（热库保留 ${hotRetentionDays} 天 / 上限 ${hotMaxMb} MB / 工具摘要保留 ${toolSummaryRetentionDays} 天）。`,
-    );
+    props.onNotice("存储分层设置已保存。");
     await props.onRefreshStorage();
   };
 
@@ -68,19 +66,19 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
         : await superfishApi.updateCorpusTiering({ action: "roll_volume", force: false });
     setBusyKey(null);
     if (!res.ok) {
-      props.onError({ code: res.code, message: `分层维护执行失败：${res.message}` });
+      props.onError({ code: res.code, message: `操作失败：${res.message}` });
       return;
     }
     if ("action" in res.data && res.data.action === "fold_tools") {
-      props.onNotice(
-        `已完成超期工具摘要折叠：压缩 ${res.data.result.segmentsDeleted} 条超期工具记录，更新 ${res.data.result.sessionsUpdated} 个会话统计。`,
-      );
+      props.onNotice(`已清理 ${res.data.result.segmentsDeleted} 条超期工具日志。`);
     } else if ("action" in res.data && res.data.action === "roll_volume") {
       const r = res.data.result;
       props.onNotice(
         r.rolled
-          ? `已封存新的只读冷分卷「${r.volume?.label ?? r.volume?.fileName ?? ""}」：归档 ${r.sessionsMoved} 个会话、${r.segmentsMoved} 条对话段。`
-          : `当前热库未达到归档条件，无需封卷（${r.reason}）。`,
+          ? `已归档 ${r.sessionsMoved} 个会话、${r.segmentsMoved} 条对话。`
+          : r.reason === "no_sessions_available"
+            ? "暂无可归档的会话。"
+            : "尚未超出保留期限或容量上限，无需归档。",
       );
     }
     await props.onRefreshStorage();
@@ -90,9 +88,9 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
     <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <div>
-          <strong style={{ fontSize: 15 }}>四层存储分层与容量水位</strong>
+          <strong style={{ fontSize: 15 }}>存储分层与容量管理</strong>
           <div style={{ fontSize: 13, color: "var(--sf-ink-3)", marginTop: 2 }}>
-            L1 活跃热库承载近期高频全文检索；超期工具摘要自动折叠统计；超出时间窗或水位后封存为 L2 只读冷分卷。
+            近期对话保存在活跃库；超期工具日志自动压缩，历史对话按期限或容量归档。
           </div>
         </div>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -102,7 +100,7 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
             disabled={busyKey === "tiering:fold_tools"}
             onClick={() => void runTieringAction("fold_tools")}
           >
-            <BusyLabel busy={busyKey === "tiering:fold_tools"} pending="折叠中…">立即折叠超期工具摘要</BusyLabel>
+            <BusyLabel busy={busyKey === "tiering:fold_tools"} pending="清理中…">清理超期日志</BusyLabel>
           </button>
           <button
             type="button"
@@ -110,7 +108,7 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
             disabled={busyKey === "tiering:roll_volume"}
             onClick={() => void runTieringAction("roll_volume")}
           >
-            <BusyLabel busy={busyKey === "tiering:roll_volume"} pending="封卷中…">立即归档冷分卷</BusyLabel>
+            <BusyLabel busy={busyKey === "tiering:roll_volume"} pending="归档中…">立即归档</BusyLabel>
           </button>
         </div>
       </div>
@@ -119,15 +117,14 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 13 }}>
             <span className="sf-num">
-              <strong>L1 热库体积：</strong>
+              <strong>活跃库占用：</strong>
               {formatBytes(corpusInfo.hotDbBytes)} / {formatBytes(corpusInfo.hotMaxBytes)}（
               {Math.min(100, Math.round(corpusInfo.hotUsageRatio * 100))}%）
             </span>
             <span className="sf-num" style={{ color: "var(--sf-ink-2)" }}>
-              对话段 <strong>{corpusInfo.dialogueSegments}</strong> · 工具摘要段{" "}
+              对话段 <strong>{corpusInfo.dialogueSegments}</strong> · 工具日志段{" "}
               <strong>{corpusInfo.toolSummarySegments}</strong> · 总会话{" "}
-              <strong>{corpusInfo.totalSessions}</strong> · 墓碑{" "}
-              <strong>{corpusInfo.tombstonesCount}</strong>
+              <strong>{corpusInfo.totalSessions}</strong>
             </span>
           </div>
           <LinearProgressBar
@@ -147,7 +144,7 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
 
       <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "flex-end" }}>
         <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13, color: "var(--sf-ink-2)" }}>
-          热库保留天数（默认 180）
+          活跃库保留天数
           <input
             className="sf-input sf-num"
             type="number"
@@ -159,7 +156,7 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
           />
         </label>
         <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13, color: "var(--sf-ink-2)" }}>
-          热库容量上限 MB（默认 1536）
+          活跃库容量上限（MB）
           <input
             className="sf-input sf-num"
             type="number"
@@ -170,7 +167,7 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
           />
         </label>
         <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 13, color: "var(--sf-ink-2)" }}>
-          工具摘要保留天数（默认 90）
+          工具日志保留天数
           <input
             className="sf-input sf-num"
             type="number"
@@ -187,7 +184,7 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
             checked={includeReasoningInput}
             onChange={(e) => setIncludeReasoningInput(e.target.checked)}
           />
-          收录模型思考过程（默认关）
+          收录模型思考过程
         </label>
         <button
           type="button"
@@ -195,22 +192,22 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
           disabled={busyKey === "tiering:save"}
           onClick={() => void saveTieringConfig()}
         >
-          <BusyLabel busy={busyKey === "tiering:save"} pending="保存中…">保存分层策略</BusyLabel>
+          <BusyLabel busy={busyKey === "tiering:save"} pending="保存中…">保存设置</BusyLabel>
         </button>
       </div>
 
       <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 6 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
           <strong style={{ fontSize: 13 }}>
-            L2 只读冷分卷清单（{corpusInfo?.coldVolumes.length ?? 0} 卷）
+            历史归档分卷（{corpusInfo?.coldVolumes.length ?? 0} 个）
           </strong>
           {(corpusInfo?.missingVolumesCount ?? 0) > 0 && (
-            <Badge tone="warn">磁盘缺失 {corpusInfo!.missingVolumesCount} 卷（检索已自动降级跳过）</Badge>
+            <Badge tone="warn">缺失 {corpusInfo!.missingVolumesCount} 个</Badge>
           )}
         </div>
         {!corpusInfo || corpusInfo.coldVolumes.length === 0 ? (
           <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-            当前尚无已封存的 L2 只读冷分卷（所有历史对话均在 L1 热库中高速可用）。
+            暂无历史归档分卷。
           </div>
         ) : (
           <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 190 }}>
@@ -239,12 +236,12 @@ export function StorageTieringCard(props: StorageTieringCardProps): ReactNode {
                       <span className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>{vol.fileName}</span>
                     </div>
                     <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-                      时间窗：{formatIso(vol.minOccurredAt, "date")} ~ {formatIso(vol.maxOccurredAt, "date")}
-                      {" · "}封卷于 {formatIso(vol.sealedAt, "minute")}
+                      对话时间：{formatIso(vol.minOccurredAt, "date")} ~ {formatIso(vol.maxOccurredAt, "date")}
+                      {" · "}归档于 {formatIso(vol.sealedAt, "minute")}
                     </div>
                   </div>
                   <span className="sf-num" style={{ color: "var(--sf-ink-2)", whiteSpace: "nowrap" }}>
-                    {vol.sessionCount} 会话 · {vol.segmentCount} 段 · {formatBytes(vol.sizeBytes)}
+                    {vol.sessionCount} 个会话 · {vol.segmentCount} 条对话 · {formatBytes(vol.sizeBytes)}
                   </span>
                 </div>
               );

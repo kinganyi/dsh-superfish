@@ -1,6 +1,6 @@
 import { BusyLabel } from "../../components/BusyLabel.tsx";
 /**
- * Settings Group 2: External Executors & Flagship Preset (`src/client/pages/settings/ExecutorsSection.tsx`).
+ * 设置 · 外部执行器与默认预设（`src/client/pages/settings/ExecutorsSection.tsx`）。
  */
 import { useState, type ReactNode } from "react";
 import {
@@ -22,7 +22,7 @@ const EXECUTOR_KIND_OPTIONS: readonly SfSelectOption<ExecutorDto["kind"]>[] = [
   { value: "cli_claude", label: "Claude Code 命令行执行器" },
   { value: "cli_kimi", label: "Kimi 命令行执行器" },
   { value: "cli_custom", label: "自定义本地命令执行器" },
-  { value: "channel_webhook", label: "对外消息通道（需人工审批）" },
+  { value: "channel_webhook", label: "对外消息通道", hint: "外发需审批" },
 ];
 
 export interface ExecutorsSectionProps {
@@ -58,17 +58,17 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
       return;
     }
     props.onNotice(
-      `旗舰主脑预设已应用：「${res.data.botName}」已挂载并上线 Super Agent PM 职能，新增预置执行器 ${res.data.executorsSeeded} 项。`,
+      `默认预设已应用，新增 ${res.data.executorsSeeded} 个执行器。`,
     );
     await props.onReload();
     props.onOverviewChanged?.();
   };
 
-  const probeExecutor = async (executorId: string): Promise<void> => {
-    setBusyKey(`probe:${executorId}`);
+  const probeExecutor = async (ex: ExecutorDto): Promise<void> => {
+    setBusyKey(`probe:${ex.executorId}`);
     props.onError(null);
     const res = await fetchSuperfish<{ readonly status: string; readonly detail: string }>(
-      `/executors/${encodeURIComponent(executorId)}/probe`,
+      `/executors/${encodeURIComponent(ex.executorId)}/probe`,
       jsonRequestInit({}),
     );
     setBusyKey(null);
@@ -76,7 +76,9 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
       props.onError({ code: res.code, message: res.message });
       return;
     }
-    props.onNotice(`探测结果（${res.data.status === "ready" ? "已就绪" : "不可用"}）：${res.data.detail}`);
+    props.onNotice(
+      res.data.status === "ready" ? `「${ex.name}」连接正常。` : `「${ex.name}」连接不可用。`,
+    );
     await props.onReload();
   };
 
@@ -89,22 +91,25 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
         dryRun: true,
         actorKind: "human",
         actor: "owner",
-        summary: `控制台策略干跑测试：${ex.name}`,
+        summary: `权限模拟测试：${ex.name}`,
       }),
     );
     setBusyKey(null);
     if (res.ok) {
-      const msg = res.data.message || "干跑校验通过，当前策略允许调度";
-      setDryRunResultByExec((prev) => ({ ...prev, [ex.executorId]: { ok: true, text: `通过：${msg}` } }));
-      props.onNotice(`「${ex.name}」策略干跑通过：${msg}`);
+      const msg = "模拟测试通过，当前规则允许调度。";
+      setDryRunResultByExec((prev) => ({ ...prev, [ex.executorId]: { ok: true, text: msg } }));
+      props.onNotice(`「${ex.name}」模拟测试通过。`);
       await props.onReload();
       return;
     }
     const detail = res.detailData as ExecutorDispatchResultDto | undefined;
-    const approvalHint = detail?.approvalId ? "（已生成待审批单，可在「进化」页高风险区独立确认）" : "";
-    const text = `拦截（${res.code}）：${res.message}${approvalHint}`;
+    const approvalHint = detail?.approvalId ? "已生成待审批单，请前往「进化」页处理。" : "";
+    const text = `未通过：${res.message}${approvalHint ? ` ${approvalHint}` : ""}`;
     setDryRunResultByExec((prev) => ({ ...prev, [ex.executorId]: { ok: false, text } }));
-    props.onError({ code: res.code, message: `「${ex.name}」策略干跑未放行：${res.message}${approvalHint}` });
+    props.onError({
+      code: res.code,
+      message: `「${ex.name}」模拟测试未通过：${res.message}${approvalHint ? ` ${approvalHint}` : ""}`,
+    });
     await props.onReload();
   };
 
@@ -120,7 +125,7 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
       props.onError({ code: res.code, message: res.message });
       return;
     }
-    props.onNotice(`已删除外部执行器「${ex.name}」并记录审计。`);
+    props.onNotice(`已删除执行器「${ex.name}」。`);
     await props.onReload();
     props.onOverviewChanged?.();
   };
@@ -158,9 +163,9 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
       <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
           <div>
-            <strong style={{ fontSize: 15 }}>旗舰预设 · 超级肥鱼 × Super Agent PM</strong>
+            <strong style={{ fontSize: 15 }}>推荐默认预设</strong>
             <div style={{ fontSize: 13, color: "var(--sf-ink-2)", marginTop: 2 }}>
-              一键将「Super Agent PM」总控职能发布并挂载到旗舰主脑「超级肥鱼」，同时预置 Codex / Claude Code / Kimi 执行器与外发审批通道。
+              为默认 BOT「超级肥鱼」启用总控职能，并预置常用执行器与外发通道。
             </div>
           </div>
           <button
@@ -169,7 +174,7 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
             disabled={busyKey === "preset"}
             onClick={() => void applyFlagshipPreset()}
           >
-            <BusyLabel busy={busyKey === "preset"} pending="应用中…">应用旗舰主脑预设</BusyLabel>
+            <BusyLabel busy={busyKey === "preset"} pending="应用中…">应用默认预设</BusyLabel>
           </button>
         </div>
       </div>
@@ -178,7 +183,7 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
         <strong style={{ fontSize: 15 }}>执行器列表</strong>
         {props.executors.length === 0 ? (
           <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-            尚未配置外部执行器；可点击上方「应用旗舰主脑预设」一键初始化，或在下方手动新增。
+            尚未添加执行器。
           </div>
         ) : (
           <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 320 }}>
@@ -205,16 +210,13 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
                         <Badge tone="neutral">{EXECUTOR_KIND_LABEL[ex.kind] ?? ex.kind}</Badge>
                         <Badge tone={probeMeta.tone}>{probeMeta.label}</Badge>
                         {(ex.kind === "channel_webhook" || ex.capabilityTier === "remote") && (
-                          <Badge tone="warn">外发人工审批保护</Badge>
+                          <Badge tone="warn">外发需审批</Badge>
                         )}
                       </div>
                       <div style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
-                        命令：{ex.command || "（未配置）"} · 工作目录策略：
+                        命令：{ex.command || "未配置"} · 工作目录：
                         {EXECUTOR_CWD_POLICY_ZH[ex.cwdPolicy] ?? ex.cwdPolicy}
                       </div>
-                      {ex.lastProbeDetail && (
-                        <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>{ex.lastProbeDetail}</div>
-                      )}
                     </div>
 
                     <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", flexShrink: 0 }}>
@@ -222,18 +224,18 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
                         type="button"
                         className="sf-btn"
                         disabled={busyKey === `probe:${ex.executorId}`}
-                        onClick={() => void probeExecutor(ex.executorId)}
+                        onClick={() => void probeExecutor(ex)}
                       >
-                        <BusyLabel busy={busyKey === `probe:${ex.executorId}`} pending="探测中…">探测可用性</BusyLabel>
+                        <BusyLabel busy={busyKey === `probe:${ex.executorId}`} pending="测试中…">测试连接</BusyLabel>
                       </button>
                       <button
                         type="button"
                         className="sf-btn"
                         disabled={busyKey === `dryrun:${ex.executorId}`}
                         onClick={() => void dryRunExecutor(ex)}
-                        title="不实际执行命令，仅演练 6 层权限与人工审批门"
+                        title="仅检查权限与审批，不执行命令"
                       >
-                        <BusyLabel busy={busyKey === `dryrun:${ex.executorId}`} pending="测试中…">策略干跑测试</BusyLabel>
+                        <BusyLabel busy={busyKey === `dryrun:${ex.executorId}`} pending="测试中…">权限模拟测试</BusyLabel>
                       </button>
                       <InlineConfirmButton
                         label="删除"
@@ -258,7 +260,7 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
                         color: dryRes.ok ? "var(--sf-ok)" : "var(--sf-warn)",
                       }}
                     >
-                      策略干跑结果：{dryRes.text}
+                      模拟测试结果：{dryRes.text}
                     </div>
                   )}
                 </div>
@@ -282,14 +284,14 @@ export function ExecutorsSection(props: ExecutorsSectionProps): ReactNode {
               style={{ flex: 1, minWidth: 130 }}
               value={execName}
               onChange={(e) => setExecName(e.target.value)}
-              placeholder="显示名称"
+              placeholder="执行器名称"
             />
             <input
               className="sf-input"
               style={{ flex: 1, minWidth: 160 }}
               value={execCmd}
               onChange={(e) => setExecCmd(e.target.value)}
-              placeholder={execKind === "channel_webhook" ? "外部 Webhook 地址 (https://...)" : "本地可执行文件名（如 codex）"}
+              placeholder={execKind === "channel_webhook" ? "外部 Webhook 地址（https://...）" : "本地可执行文件名（如 codex）"}
             />
             <button
               type="button"

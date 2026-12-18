@@ -1,6 +1,6 @@
 import { BusyLabel } from "../../../components/BusyLabel.tsx";
 /**
- * Storage Card 1: Managed Storage Locations, 6-Phase Relocation & Disk Self-Healing
+ * 存储 · 存储位置、整体迁移与目录检查
  * (`src/client/pages/settings/corpus-storage/StorageRelocationCard.tsx`).
  */
 import { useState, type ReactNode } from "react";
@@ -20,8 +20,8 @@ import { labelDiskReconcileIssue, labelRelocationPhase } from "../../../i18n-lab
 import { formatBytes, formatIso } from "../../../utils/format.ts";
 
 const STORAGE_KIND_OPTIONS: readonly SfSelectOption<ManagedStorageKindDto>[] = [
-  { value: "corpus", label: "迁移全域语料库", hint: "包含 L1 热库、L2 只读冷分卷与语料大对象" },
-  { value: "vault", label: "迁移个人知识库", hint: "包含本地 Markdown 文档目录与版本锚点" },
+  { value: "corpus", label: "迁移语料库", hint: "包含活跃库、历史归档分卷与附件" },
+  { value: "vault", label: "迁移个人知识库", hint: "包含知识库文档目录与历史版本" },
 ];
 
 export interface StorageRelocationCardProps {
@@ -82,7 +82,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
     setPreflightResult(res.data);
     if (res.data.ok) {
       props.onNotice(
-        `预检通过：共 ${res.data.totalFiles} 个文件（${formatBytes(res.data.totalBytes)}），目标磁盘剩余 ${formatBytes(res.data.availableBytes)}，可安全启动整体迁移。`,
+        `预检通过：${res.data.totalFiles} 个文件，目标磁盘可用 ${formatBytes(res.data.availableBytes)}。`,
       );
     } else {
       props.onError({
@@ -111,7 +111,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
     setPreflightResult(null);
     props.onActiveRelocationJobChange(res.data.job);
     props.onNotice(
-      `已启动${relocateKind === "corpus" ? "全域语料库" : "个人知识库"}整体迁移任务，下方进度条将每秒实时刷新。`,
+      `已开始${relocateKind === "corpus" ? "语料库" : "个人知识库"}迁移，可在下方查看进度。`,
     );
   };
 
@@ -122,7 +122,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
     const res = await superfishApi.reconcileStorage(true);
     setBusyKey(null);
     if (!res.ok) {
-      props.onError({ code: res.code, message: `盘面对账失败：${res.message}` });
+      props.onError({ code: res.code, message: `目录检查失败：${res.message}` });
       return;
     }
     props.onReconcileInfoChange(res.data);
@@ -136,15 +136,15 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
       const issueCount = res.data.report.issues.length;
       props.onNotice(
         issueCount === 0
-          ? "盘面对账完成：托管语料库、冷分卷与知识库目录均与磁盘完全一致。"
-          : `盘面对账完成：共检出 ${issueCount} 项盘面差异（缺失知识库文档 ${res.data.missingVaultDocs.length} 篇、缺失冷分卷 ${res.data.report.corpusMissingVolumesCount} 个）。`,
+          ? "检查通过，未发现文件缺失或损坏。"
+          : `发现 ${issueCount} 项差异，请查看检查结果。`,
       );
     }
   };
 
   const handleRebindVaultRoot = async (): Promise<void> => {
     if (!rebindFingerprint.trim() || !rebindNewPath.trim()) {
-      props.onError({ code: "INVALID_PARAMS", message: "请填写待重绑的知识库根指纹与新目录绝对路径。" });
+      props.onError({ code: "INVALID_PARAMS", message: "请填写目录标识和新目录路径。" });
       return;
     }
     setBusyKey("vault:rebind");
@@ -156,11 +156,11 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
     });
     setBusyKey(null);
     if (!res.ok) {
-      props.onError({ code: res.code, message: `重绑知识库目录失败：${res.message}` });
+      props.onError({ code: res.code, message: `重新绑定知识库目录失败：${res.message}` });
       return;
     }
     setRebindNewPath("");
-    props.onNotice(`已将知识库根目录重新绑定至 ${res.data.newRootPath}，并完成盘面复检。`);
+    props.onNotice("知识库目录已重新绑定。");
     await Promise.all([props.onRefreshStorage(), runDiskReconcile(false)]);
     props.onOverviewChanged?.();
   };
@@ -169,9 +169,9 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
     <div className="sf-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
         <div>
-          <strong style={{ fontSize: 15 }}>托管存储位置与整体迁移（语料库 + 知识库）</strong>
+          <strong style={{ fontSize: 15 }}>存储位置与整体迁移</strong>
           <div style={{ fontSize: 13, color: "var(--sf-ink-3)", marginTop: 2 }}>
-            采用「预检 → 静默刷盘 → 流式复制 → SHA-256 逐字节校验 → 原子切换」六阶段闭环，失败自动回滚不丢数据。
+            迁移会自动校验文件完整性，失败时原目录保持不变。
           </div>
         </div>
         <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -189,7 +189,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
             disabled={busyKey === "storage:reconcile"}
             onClick={() => void runDiskReconcile(true)}
           >
-            <BusyLabel busy={busyKey === "storage:reconcile"} pending="对账扫描中…">立即盘面对账（删文件/删分卷自愈）</BusyLabel>
+            <BusyLabel busy={busyKey === "storage:reconcile"} pending="检查中…">检查目录一致性</BusyLabel>
           </button>
         </div>
       </div>
@@ -198,8 +198,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
       <div className="sf-grid-2">
         <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--sf-surface-subtle)", border: "1px solid var(--sf-border)", display: "flex", flexDirection: "column", gap: 4 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-            <strong style={{ fontSize: 13 }}>全域语料托管目录</strong>
-            <Badge tone="accent">L1 热库 + L2 冷分卷</Badge>
+            <strong style={{ fontSize: 13 }}>语料库目录</strong>
           </div>
           <div className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-2)", wordBreak: "break-all" }}>
             {storageInfo?.locations.corpusRoot ?? corpusInfo?.corpusRoot ?? "读取中…"}
@@ -207,15 +206,14 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
         </div>
         <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--sf-surface-subtle)", border: "1px solid var(--sf-border)", display: "flex", flexDirection: "column", gap: 4 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
-            <strong style={{ fontSize: 13 }}>个人知识库托管目录</strong>
+            <strong style={{ fontSize: 13 }}>知识库目录</strong>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <Badge tone="ok">标准 Markdown</Badge>
               <button
                 type="button"
                 className="sf-btn"
                 style={{ padding: "2px 8px", fontSize: 13 }}
                 onClick={() => setShowRebindForm((v) => !v)}
-                title="目录被移动或删除后，可在此重新绑定到新位置"
+                title="目录移动或丢失后可重新绑定"
               >
                 {showRebindForm ? "收起重绑" : "重绑目录"}
               </button>
@@ -249,7 +247,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
               setRelocateTarget(e.target.value);
               setPreflightResult(null);
             }}
-            placeholder="输入目标目录绝对路径（例如 /data/superfish-storage）"
+            placeholder="输入新目录的绝对路径"
           />
           <button
             type="button"
@@ -275,7 +273,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
             checked={relocateCleanup}
             onChange={(e) => setRelocateCleanup(e.target.checked)}
           />
-          校验通过后自动清理源目录（默认不勾选，保留旧目录副本更安全）
+          校验通过后删除原目录
         </label>
 
         {preflightResult && (
@@ -293,20 +291,20 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
           >
             <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <Badge tone={preflightResult.ok ? "ok" : "danger"}>
-                {preflightResult.ok ? "预检通过" : "预检存在阻断项"}
+                {preflightResult.ok ? "预检通过" : "无法迁移"}
               </Badge>
               <span className="sf-num">
-                文件数：{preflightResult.totalFiles} · 总大小：{formatBytes(preflightResult.totalBytes)} · 需预留空间：{formatBytes(preflightResult.requiredBytes)} · 目标盘余量：{formatBytes(preflightResult.availableBytes)}
+                文件 {preflightResult.totalFiles} 个 · 共 {formatBytes(preflightResult.totalBytes)} · 需要 {formatBytes(preflightResult.requiredBytes)} · 目标磁盘可用 {formatBytes(preflightResult.availableBytes)}
               </span>
             </div>
             {preflightResult.targetNonEmpty && (
               <div style={{ fontSize: 13, color: "var(--sf-warn)" }}>
-                提示：目标目录非空，迁移会仅覆盖同名目标文件并保留其他文件。
+                目标目录非空，同名文件会被覆盖，其他文件保留。
               </div>
             )}
             {preflightResult.issues.length > 0 && (
               <div style={{ fontSize: 13, color: "var(--sf-danger)" }}>
-                阻断原因：{preflightResult.issues.join("；")}
+                未通过原因：{preflightResult.issues.join("；")}
               </div>
             )}
           </div>
@@ -327,7 +325,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                 <strong style={{ fontSize: 13 }}>
-                  {activeRelocationJob.kind === "corpus" ? "全域语料库迁移" : "个人知识库迁移"}
+                  {activeRelocationJob.kind === "corpus" ? "语料库迁移" : "个人知识库迁移"}
                 </strong>
                 <Badge tone={labelRelocationPhase(activeRelocationJob.phase).tone}>
                   {labelRelocationPhase(activeRelocationJob.phase).label}
@@ -337,7 +335,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
                 </span>
               </div>
               {activeRelocationJob.status === "running" && (
-                <Badge tone="accent">实时刷新中 · 1s</Badge>
+                <Badge tone="accent">自动更新</Badge>
               )}
             </div>
 
@@ -355,22 +353,22 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
 
             <div className="sf-num" style={{ display: "flex", justifyContent: "space-between", gap: 8, flexWrap: "wrap", fontSize: 13, color: "var(--sf-ink-2)" }}>
               <span>
-                已迁移文件：{activeRelocationJob.copiedFiles} / {activeRelocationJob.totalFiles}（已校验 {activeRelocationJob.verifiedFiles}）
+                已迁移 {activeRelocationJob.copiedFiles} / {activeRelocationJob.totalFiles} 个文件 · 已校验 {activeRelocationJob.verifiedFiles} 个
               </span>
               <span>
-                已迁移字节：{formatBytes(activeRelocationJob.copiedBytes)} / {formatBytes(activeRelocationJob.totalBytes)}
+                已迁移大小：{formatBytes(activeRelocationJob.copiedBytes)} / {formatBytes(activeRelocationJob.totalBytes)}
               </span>
             </div>
 
             {activeRelocationJob.currentFile && (
               <div className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-3)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                当前处理文件：{activeRelocationJob.currentFile}
+                正在迁移：{activeRelocationJob.currentFile}
               </div>
             )}
 
             {activeRelocationJob.errorMessage && (
               <div role="alert" style={{ fontSize: 13, color: "var(--sf-danger)" }}>
-                迁移异常：{activeRelocationJob.errorMessage}
+                迁移失败：{activeRelocationJob.errorMessage}
               </div>
             )}
           </div>
@@ -379,7 +377,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
         {(storageInfo?.history.length ?? 0) > 0 && (
           <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
             <span style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>
-              历史迁移记录 ({storageInfo!.history.length})
+              迁移记录（{storageInfo!.history.length}）
             </span>
             <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 5, maxHeight: 140 }}>
               {storageInfo!.history.slice(0, 8).map((job) => {
@@ -408,7 +406,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
                       </span>
                     </div>
                     <span className="sf-num" style={{ fontSize: 13, color: "var(--sf-ink-3)", whiteSpace: "nowrap" }}>
-                      {job.totalFiles} 文件 · {formatBytes(job.totalBytes)} · {formatIso(job.startedAt, "minute")}
+                      {job.totalFiles} 个文件 · {formatBytes(job.totalBytes)} · {formatIso(job.startedAt, "minute")}
                     </span>
                   </div>
                 );
@@ -418,35 +416,35 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
         )}
       </div>
 
-      {/* Disk Reconciliation & 5-Scenario Self-Healing Results */}
+      {/* 目录检查结果 */}
       {reconcileInfo && (
         <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
             <strong style={{ fontSize: 13 }}>
-              盘面对账与 5 类自愈扫描结果（{formatIso(reconcileInfo.report.checkedAt, "datetime")}）
+              目录检查结果（{formatIso(reconcileInfo.report.checkedAt, "datetime")}）
             </strong>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               <Badge tone={reconcileInfo.report.corpusHotPresent ? "ok" : "danger"}>
-                L1 热库：{reconcileInfo.report.corpusHotPresent ? "在位" : "缺失"}
+                语料活跃库：{reconcileInfo.report.corpusHotPresent ? "正常" : "缺失"}
               </Badge>
               <Badge tone={rootMissingIssue ? "danger" : "ok"}>
-                知识库目录：{rootMissingIssue ? "缺失" : "在位"}
+                知识库目录：{rootMissingIssue ? "缺失" : "正常"}
               </Badge>
               <Badge tone={reconcileInfo.report.vaultMissingDocsCount > 0 ? "warn" : "ok"}>
                 缺失文档：{reconcileInfo.report.vaultMissingDocsCount}
               </Badge>
               <Badge tone={reconcileInfo.report.corpusMissingVolumesCount > 0 ? "warn" : "ok"}>
-                缺失冷分卷：{reconcileInfo.report.corpusMissingVolumesCount}
+                缺失归档分卷：{reconcileInfo.report.corpusMissingVolumesCount}
               </Badge>
               <Badge tone="neutral">
-                外部源已清理：{reconcileInfo.report.corpusDeletedSourcesCount}
+                已清理源目录：{reconcileInfo.report.corpusDeletedSourcesCount}
               </Badge>
             </div>
           </div>
 
           {reconcileInfo.report.issues.length === 0 ? (
             <div style={{ fontSize: 13, color: "var(--sf-ok)" }}>
-              全部 5 类自愈探针检查通过，未发现磁盘缺失或损坏。
+              检查通过，未发现文件缺失或损坏。
             </div>
           ) : (
             <div className="sf-pane-scroll" style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 220 }}>
@@ -481,7 +479,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
 
           <MissingVaultDocsPanel
             missingDocs={reconcileInfo.missingVaultDocs}
-            heading={`待处置缺失知识库文档（${reconcileInfo.missingVaultDocs.length} 篇）`}
+            heading={`缺失文档（${reconcileInfo.missingVaultDocs.length} 篇）`}
             cardTone="warn"
             onError={props.onError}
             onNotice={props.onNotice}
@@ -494,12 +492,11 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
         </div>
       )}
 
-      {/* Rebind entry: ALWAYS reachable from the vault-directory card above,
-          never gated behind 「立即盘面对账」 having been clicked first. */}
+      {/* 重绑入口始终可从上方知识库目录卡片打开，不依赖先点击目录检查。 */}
       {(showRebindForm || rootMissingIssue !== null) && (
         <div style={{ borderTop: "1px solid var(--sf-border)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong style={{ fontSize: 13 }}>重绑个人知识库目录</strong>
+            <strong style={{ fontSize: 13 }}>重新绑定知识库目录</strong>
             <button
               type="button"
               className="sf-btn"
@@ -525,14 +522,15 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
                 gap: 3,
               }}
             >
-              <span>知识库整目录缺失，已自动回填根指纹；把新目录路径填入下方即可完成重绑。</span>
+              <span>知识库目录已丢失，请填写新目录路径完成重新绑定。</span>
               <span className="sf-mono" style={{ fontSize: 13, wordBreak: "break-all" }}>
                 缺失目录：{rootMissingIssue.absPath || rootMissingIssue.relPath}
               </span>
             </div>
           ) : (
             <div style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>
-              目录被移动、迁移或重建后，把知识库根重新绑定到已存在的新目录即可；库内历史快照与版本锚点不会丢失。根指纹可在下方填写，或先点「立即盘面对账」自动回填。
+              <div>目录被移动后，可重新绑定到新目录，历史版本不会丢失。</div>
+              <div>不知道目录标识时，点「检查目录一致性」可自动获取。</div>
             </div>
           )}
 
@@ -542,14 +540,14 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
               style={{ width: 210 }}
               value={rebindFingerprint}
               onChange={(e) => setRebindFingerprint(e.target.value)}
-              placeholder="知识库根指纹 (rootFingerprint)"
+              placeholder="目录标识（先点检查可自动获取）"
             />
             <input
               className="sf-input sf-mono"
               style={{ flex: 1, minWidth: 220 }}
               value={rebindNewPath}
               onChange={(e) => setRebindNewPath(e.target.value)}
-              placeholder="输入已存在的新知识库目录绝对路径"
+              placeholder="新知识库目录的绝对路径"
             />
             <button
               type="button"
@@ -557,7 +555,7 @@ export function StorageRelocationCard(props: StorageRelocationCardProps): ReactN
               disabled={busyKey === "vault:rebind" || !rebindFingerprint.trim() || !rebindNewPath.trim()}
               onClick={() => void handleRebindVaultRoot()}
             >
-              <BusyLabel busy={busyKey === "vault:rebind"} pending="重绑中…">重绑新目录</BusyLabel>
+              <BusyLabel busy={busyKey === "vault:rebind"} pending="绑定中…">重新绑定</BusyLabel>
             </button>
           </div>
         </div>

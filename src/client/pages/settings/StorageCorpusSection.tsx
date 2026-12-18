@@ -44,8 +44,7 @@ export function StorageCorpusSection(props: StorageCorpusSectionProps): ReactNod
 
   const loadStorageAndCorpus = useCallback(async () => {
     setStorageLoading(true);
-    // `/corpus/access-logs` is deliberately NOT here: it lives behind the folded
-    // 「展开查看留痕」 button and used to block this whole group on first paint.
+    // `/corpus/access-logs` 不在这里按需读取：它位于折叠的访问日志里，避免首屏被拖慢。
     const [locRes, corpRes, tokRes] = await Promise.all([
       superfishApi.getStorageLocations(),
       superfishApi.getCorpusOverview(),
@@ -67,13 +66,13 @@ export function StorageCorpusSection(props: StorageCorpusSectionProps): ReactNod
     setStorageLoading(false);
   }, [onError]);
 
-  /** On-demand load for the privacy audit trail (folded by default). */
+  /** 按需读取访问日志（默认折叠）。 */
   const loadAccessLogs = useCallback(async (): Promise<void> => {
     setAccessLogsLoading(true);
     const res = await superfishApi.listCorpusAccessLogs(60);
     setAccessLogsLoading(false);
     if (!res.ok) {
-      onError({ code: res.code, message: `供数留痕读取失败：${res.message}` });
+      onError({ code: res.code, message: `访问日志读取失败：${res.message}` });
       return;
     }
     setAccessLogs(res.data);
@@ -93,12 +92,12 @@ export function StorageCorpusSection(props: StorageCorpusSectionProps): ReactNod
       if (res.data.status !== "running") {
         if (res.data.status === "done") {
           onNotice(
-            `${res.data.kind === "corpus" ? "全域语料库" : "个人知识库"}整体迁移已完成并切换至新目录：${res.data.targetPath}`,
+            `${res.data.kind === "corpus" ? "语料库" : "知识库"}整体迁移已完成。`,
           );
         } else {
           onError({
             code: res.data.errorCode ?? "RELOCATION_FAILED",
-            message: res.data.errorMessage ?? "整体迁移未完成，原有目录已安全保持不变。",
+            message: res.data.errorMessage ?? "整体迁移未完成，原目录未改动。",
           });
         }
         await loadStorageAndCorpus();
@@ -112,7 +111,7 @@ export function StorageCorpusSection(props: StorageCorpusSectionProps): ReactNod
   return (
     <>
       <div className="sf-tabs" role="group" aria-label="存储选项">
-        {["目录与迁移","语料分层","接入来源","令牌与审计"].map((title,i)=>
+        {["目录与迁移","存储分层","接入来源","令牌与日志"].map((title,i)=>
           <button key={title} className="sf-tab" aria-pressed={section===i} onClick={()=>setSection(i)}>{title}</button>)}
       </div>
       <div hidden={section!==0}>
