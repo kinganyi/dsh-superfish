@@ -259,8 +259,8 @@ function replayTextOf(revision: FunctionRevisionGateRevision): string {
 
 function rateText(observed: ObservedSummary): string {
   const rate = observed.samples > 0 ? observed.successCount / observed.samples : 0;
-  const pct = (rate * 100).toFixed(2);
-  return `成功率 ${pct}%（${String(observed.successCount)}/${String(observed.samples)}，samples=${String(observed.samples)}）`;
+  const pct = (rate * 100).toFixed(1).replace(/\.0$/, "");
+  return `成功率 ${pct}%（${String(observed.successCount)}/${String(observed.samples)}）`;
 }
 
 /**
@@ -310,15 +310,15 @@ export function evaluateFunctionRevisionGates(params: FunctionRevisionGateInput)
 
   let replay: GateResult;
   if (match.total === 0) {
-    const reason = "无 active 验收案例（冷启动，不计通过）";
+    const reason = "暂无验收用例（冷启动）";
     const base = evaluateReplayGate({ status: "not_run", reason });
     replay = {
       ...base,
       method: DETERMINISTIC_REPLAY_METHOD,
-      detail: `${reason}；${DETERMINISTIC_REPLAY_METHOD}：确定性文本契约回放，非真实命令执行`,
+      detail: reason,
     };
   } else if (match.failed > 0) {
-    const failReason = `确定性文本契约回放未通过：${String(match.failed)} 条反例被违背（${match.failedTitles.join("、")}）`;
+    const failReason = `文本规则校验未通过：${String(match.failed)} 条反例未通过（${match.failedTitles.join("、")}）`;
     const base = evaluateReplayGate({ status: "fail", exit_code: 1, command, reason: failReason });
     replay = {
       ...base,
@@ -327,17 +327,16 @@ export function evaluateFunctionRevisionGates(params: FunctionRevisionGateInput)
       command,
       method: DETERMINISTIC_REPLAY_METHOD,
       detail:
-        `${failReason}；另有 ${String(match.passed)} 条通过、${String(match.unverified)} 条正向未验证；`
-        + "确定性文本契约回放，非真实命令执行",
+        `${failReason}；另有 ${String(match.passed)} 条通过、${String(match.unverified)} 条正例待验证`,
     };
   } else if (match.unverified > 0) {
     const reason =
-      `确定性文本契约回放：${String(match.passed)}/${String(match.total)} 命中，${String(match.unverified)} 条正向未验证`;
+      `文本规则校验：${String(match.passed)}/${String(match.total)} 条用例命中，${String(match.unverified)} 条正例待验证`;
     const base = evaluateReplayGate({ status: "not_run", reason });
     replay = {
       ...base,
       method: DETERMINISTIC_REPLAY_METHOD,
-      detail: `${reason}；非真实命令执行`,
+      detail: reason,
     };
   } else {
     // All active cases matched (positive hits, no negative violation). Digest is stable JSON with
@@ -361,31 +360,27 @@ export function evaluateFunctionRevisionGates(params: FunctionRevisionGateInput)
       ...base,
       method: DETERMINISTIC_REPLAY_METHOD,
       detail:
-        `确定性文本契约回放通过：${String(match.passed)}/${String(match.total)} 条 active 案例全部命中，无反例违背；`
-        + "非真实命令执行",
+        `文本规则校验通过：${String(match.passed)}/${String(match.total)} 条用例匹配，无反例违反`,
     };
   }
 
   // ── no_regression: only real observed samples against the CURRENT LIVE revision ────────
   let noRegression: GateResult;
   if (liveRevision === null) {
-    noRegression = evaluateNoRegressionGate({ status: "not_run", reason: "冷启动：无已上线基线" });
+    noRegression = evaluateNoRegressionGate({ status: "not_run", reason: "冷启动：暂无已发布基线" });
   } else if (liveRevision.revisionId === revision.revisionId) {
     const base = evaluateNoRegressionGate({ status: "not_run", reason: "候选即当前基线" });
     noRegression = { ...base, baseline: liveRevision.revisionId };
   } else {
     const candidateSamples = candidateObserved?.samples ?? 0;
     const baselineSamples = liveRevision.observed?.samples ?? 0;
-    const missingObserved = candidateObserved === null || liveRevision.observed === null;
     const enoughSamples =
       candidateSamples >= MIN_SAMPLES_FOR_SCORE && baselineSamples >= MIN_SAMPLES_FOR_SCORE;
 
     if (!enoughSamples) {
       const reason =
-        `不回归未运行（样本不足）：候选 samples=${String(candidateSamples)}，基线 samples=${String(baselineSamples)}，`
-        + `门槛 MIN_SAMPLES_FOR_SCORE=${String(MIN_SAMPLES_FOR_SCORE)}`
-        + (missingObserved ? "（null 记为 0 条实测样本，不合成通过）" : "")
-        + `；baseline=${liveRevision.revisionId}`;
+        `样本不足，暂无法对比回归（当前 ${String(candidateSamples)}/${String(MIN_SAMPLES_FOR_SCORE)} 条，`
+        + `基线 ${String(baselineSamples)}/${String(MIN_SAMPLES_FOR_SCORE)} 条）`;
       const base = evaluateNoRegressionGate({ status: "not_run", reason });
       noRegression = { ...base, baseline: liveRevision.revisionId };
     } else {
@@ -396,10 +391,7 @@ export function evaluateFunctionRevisionGates(params: FunctionRevisionGateInput)
       });
       if (comparison === null) {
         // Defensive fallback: both sides met the sample threshold, so this should be unreachable.
-        const reason =
-          `不回归未运行（compareNoRegression 未给出可比结果）：候选 samples=${String(candidateSamples)}，`
-          + `基线 samples=${String(baselineSamples)}，门槛 MIN_SAMPLES_FOR_SCORE=${String(MIN_SAMPLES_FOR_SCORE)}；`
-          + `baseline=${liveRevision.revisionId}`;
+        const reason = "样本不足，暂无法对比回归";
         const base = evaluateNoRegressionGate({ status: "not_run", reason });
         noRegression = { ...base, baseline: liveRevision.revisionId };
       } else if (comparison.failed > 0) {
@@ -416,8 +408,7 @@ export function evaluateFunctionRevisionGates(params: FunctionRevisionGateInput)
           passed: comparison.passed,
           failed: comparison.failed,
           detail:
-            `不回归未通过：候选 ${rateText(candidateObserved!)} 低于基线 ${rateText(liveRevision.observed!)}；`
-            + `baseline=${comparison.baseline}`,
+            `回归未通过：候选 ${rateText(candidateObserved!)} 低于基线 ${rateText(liveRevision.observed!)}`,
         };
       } else {
         const base = evaluateNoRegressionGate({
@@ -433,8 +424,7 @@ export function evaluateFunctionRevisionGates(params: FunctionRevisionGateInput)
           passed: comparison.passed,
           failed: comparison.failed,
           detail:
-            `不回归通过：候选 ${rateText(candidateObserved!)} 不低于基线 ${rateText(liveRevision.observed!)}；`
-            + `baseline=${comparison.baseline}`,
+            `回归通过：候选 ${rateText(candidateObserved!)} 不低于基线 ${rateText(liveRevision.observed!)}`,
         };
       }
     }
@@ -494,11 +484,21 @@ export function summarizeGateBlocking(evaluation: {
   readonly gates: GatesResult;
   readonly blocking: readonly GateName[];
 }): string {
-  const parts = (["structure", "size", "replay", "no_regression"] as const).map((name) => {
-    const gate = evaluation.gates[name];
-    const detail = gate.detail && gate.detail.trim().length > 0 ? `：${gate.detail}` : "";
-    return `${name}=${gate.status}${detail}`;
-  });
-  const blockingText = evaluation.blocking.length > 0 ? evaluation.blocking.join("、") : "无";
-  return `四门实算（总体 ${evaluation.gates.overall}）：${parts.join("；")}；阻断门=${blockingText}`;
+  const label: Readonly<Record<GateName, string>> = {
+    structure: "结构检查",
+    size: "内容大小检查",
+    replay: "用例回放",
+    no_regression: "历史回归",
+  };
+  if (evaluation.blocking.length === 0) {
+    return evaluation.gates.overall === "pass" ? "发布检查通过" : "发布检查未全部完成";
+  }
+  if (
+    evaluation.blocking.length === 1
+    && evaluation.blocking[0] === "replay"
+    && evaluation.gates.replay.status === "not_run"
+  ) {
+    return "未通过发布检查：缺少用例回放结果";
+  }
+  return `未通过发布检查：${evaluation.blocking.map((name) => label[name]).join("、")}未通过`;
 }

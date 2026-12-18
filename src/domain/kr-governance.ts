@@ -190,7 +190,7 @@ export function parseDeliverableSpec(input: unknown): DeliverableSpecParseResult
     return {
       ok: false,
       code: "INVALID_KR_DELIVERABLE_SPEC",
-      message: "requiredKinds 必填且不能为空：至少要求一种交付证据类型（link 和/或 path）",
+      message: "请选择至少一种交付类型：链接或文件",
     };
   }
   const kinds: KrDeliveryKind[] = [];
@@ -200,7 +200,7 @@ export function parseDeliverableSpec(input: unknown): DeliverableSpecParseResult
       return {
         ok: false,
         code: "INVALID_KR_DELIVERABLE_SPEC",
-        message: `requiredKinds 仅支持 link / path，收到：${String(item)}`,
+        message: "不支持的交付类型，请选择链接或文件",
       };
     }
     if (!kinds.includes(kind)) kinds.push(kind);
@@ -209,7 +209,7 @@ export function parseDeliverableSpec(input: unknown): DeliverableSpecParseResult
     return {
       ok: false,
       code: "INVALID_KR_DELIVERABLE_SPEC",
-      message: "requiredKinds 必填且不能为空：至少要求一种交付证据类型（link 和/或 path）",
+      message: "请选择至少一种交付类型：链接或文件",
     };
   }
   let minValidDeliveries = 1;
@@ -219,7 +219,7 @@ export function parseDeliverableSpec(input: unknown): DeliverableSpecParseResult
       return {
         ok: false,
         code: "INVALID_KR_DELIVERABLE_SPEC",
-        message: "minValidDeliveries 必须是 1..10 的整数",
+        message: "有效交付数量需为 1 到 10 的整数",
       };
     }
     minValidDeliveries = num;
@@ -228,7 +228,7 @@ export function parseDeliverableSpec(input: unknown): DeliverableSpecParseResult
     return {
       ok: false,
       code: "INVALID_KR_DELIVERABLE_SPEC",
-      message: `minValidDeliveries（${minValidDeliveries}）不能超过 requiredKinds 的种类数（${kinds.length}）：每类证据验收后只保留最近一条 accepted，旧 accepted 自动 superseded`,
+      message: `有效交付数量（${minValidDeliveries}）不能超过所选交付类型数（${kinds.length}）`,
     };
   }
   return { ok: true, spec: { requiredKinds: kinds, minValidDeliveries } };
@@ -275,27 +275,27 @@ export function validateKrDefinitionFields(input: {
   const visibleOutcome = typeof input.visibleOutcome === "string" ? input.visibleOutcome.trim() : "";
   const acceptance = typeof input.acceptance === "string" ? input.acceptance.trim() : "";
   const missing: string[] = [];
-  if (!title) missing.push("title（要达成什么）");
-  if (!deliverable) missing.push("deliverable（要交付什么）");
-  if (!visibleOutcome) missing.push("visibleOutcome（最终看到什么：页面/文件/视频/链接）");
-  if (!acceptance) missing.push("acceptance（怎样算完成 / 验收标准）");
+  if (!title) missing.push("目标");
+  if (!deliverable) missing.push("交付物");
+  if (!visibleOutcome) missing.push("可见结果");
+  if (!acceptance) missing.push("验收标准");
   if (missing.length > 0) {
     return {
       ok: false,
       code: "INVALID_KR_PROPOSAL",
-      message: `KR 定义四要素必填：${missing.join("、")}`,
+      message: `请填写关键成果的：${missing.join("、")}`,
     };
   }
   if (title.length > 300) {
-    return { ok: false, code: "INVALID_KR_PROPOSAL", message: "title 最长 300 字符" };
+    return { ok: false, code: "INVALID_KR_PROPOSAL", message: "标题不能超过 300 字" };
   }
-  for (const [label, value] of [
-    ["deliverable", deliverable],
-    ["visibleOutcome", visibleOutcome],
-    ["acceptance", acceptance],
+  for (const [value, zh] of [
+    [deliverable, "交付物"],
+    [visibleOutcome, "可见结果"],
+    [acceptance, "验收标准"],
   ] as const) {
     if (value.length > 8000) {
-      return { ok: false, code: "INVALID_KR_PROPOSAL", message: `${label} 最长 8000 字符` };
+      return { ok: false, code: "INVALID_KR_PROPOSAL", message: `${zh}不能超过 8000 字` };
     }
   }
   return {
@@ -311,13 +311,13 @@ export type DueAtNormalization =
 export function normalizeDueAt(raw: unknown): DueAtNormalization {
   if (raw === undefined || raw === null) return { ok: true, value: null };
   if (typeof raw !== "string") {
-    return { ok: false, code: "INVALID_DUE_AT", message: "dueAt 必须是 ISO 日期时间字符串或 null" };
+    return { ok: false, code: "INVALID_DUE_AT", message: "截止时间格式不正确" };
   }
   const trimmed = raw.trim();
   if (!trimmed) return { ok: true, value: null };
   const ms = Date.parse(trimmed);
   if (!Number.isFinite(ms)) {
-    return { ok: false, code: "INVALID_DUE_AT", message: `dueAt 不是合法日期时间：${trimmed}` };
+    return { ok: false, code: "INVALID_DUE_AT", message: "截止时间格式不正确" };
   }
   return { ok: true, value: new Date(ms).toISOString() };
 }
@@ -350,7 +350,7 @@ export type LinkValidation =
  */
 export function validateLinkTarget(raw: unknown): LinkValidation {
   if (typeof raw !== "string") {
-    return { ok: false, code: "INVALID_LINK_TARGET", message: "链接交付必须是字符串 URL" };
+    return { ok: false, code: "INVALID_LINK_TARGET", message: "请输入有效的链接" };
   }
   const trimmed = raw.trim();
   if (trimmed.length === 0) {
@@ -360,37 +360,37 @@ export function validateLinkTarget(raw: unknown): LinkValidation {
     return {
       ok: false,
       code: "INVALID_LINK_TARGET",
-      message: `链接长度超过上限 ${MAX_KR_LINK_LENGTH} 字符`,
+      message: `链接不能超过 ${MAX_KR_LINK_LENGTH} 个字符`,
     };
   }
   if (CONTROL_CHARS_RE.test(trimmed)) {
-    return { ok: false, code: "INVALID_LINK_TARGET", message: "链接包含控制字符" };
+    return { ok: false, code: "INVALID_LINK_TARGET", message: "链接包含不可见字符" };
   }
   if (trimmed.includes("\\") || trimmed.startsWith("//")) {
-    return { ok: false, code: "INVALID_LINK_TARGET", message: "不接受 UNC/反斜杠链接，仅支持标准 http/https URL" };
+    return { ok: false, code: "INVALID_LINK_TARGET", message: "链接需以 http:// 或 https:// 开头" };
   }
   let url: URL;
   try {
     url = new URL(trimmed);
   } catch {
-    return { ok: false, code: "INVALID_LINK_TARGET", message: "链接不是合法的 URL" };
+    return { ok: false, code: "INVALID_LINK_TARGET", message: "链接格式不正确" };
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") {
     return {
       ok: false,
       code: "INVALID_LINK_TARGET",
-      message: `链接协议仅允许 http/https，拒绝 ${url.protocol.replace(/:$/, "")}`,
+      message: "链接需以 http:// 或 https:// 开头",
     };
   }
   if (!url.hostname) {
-    return { ok: false, code: "INVALID_LINK_TARGET", message: "链接缺少主机名" };
+    return { ok: false, code: "INVALID_LINK_TARGET", message: "链接缺少域名" };
   }
   if (url.username.length > 0 || url.password.length > 0) {
-    return { ok: false, code: "INVALID_LINK_TARGET", message: "链接内嵌凭据（username/password）被拒绝" };
+    return { ok: false, code: "INVALID_LINK_TARGET", message: "链接不能包含账号或密码" };
   }
   const href = url.toString();
   if (href.length > MAX_KR_LINK_LENGTH) {
-    return { ok: false, code: "INVALID_LINK_TARGET", message: `链接长度超过上限 ${MAX_KR_LINK_LENGTH} 字符` };
+    return { ok: false, code: "INVALID_LINK_TARGET", message: `链接不能超过 ${MAX_KR_LINK_LENGTH} 个字符` };
   }
   return { ok: true, targetUrl: href };
 }
@@ -406,7 +406,7 @@ export type ArtifactTargetSyntax =
  */
 export function validateArtifactTargetSyntax(raw: unknown): ArtifactTargetSyntax {
   if (typeof raw !== "string") {
-    return { ok: false, code: "INVALID_ARTIFACT_PATH", message: "文件交付路径必须是字符串" };
+    return { ok: false, code: "INVALID_ARTIFACT_PATH", message: "请输入文件路径" };
   }
   const target = raw.trim();
   if (target.length === 0) {
@@ -416,16 +416,16 @@ export function validateArtifactTargetSyntax(raw: unknown): ArtifactTargetSyntax
     return { ok: false, code: "INVALID_ARTIFACT_PATH", message: "文件路径过长" };
   }
   if (CONTROL_CHARS_RE.test(target)) {
-    return { ok: false, code: "INVALID_ARTIFACT_PATH", message: "文件路径包含 NUL 或控制字符" };
+    return { ok: false, code: "INVALID_ARTIFACT_PATH", message: "文件路径包含不可见字符" };
   }
   if (target.startsWith("\\\\") || target.startsWith("//")) {
-    return { ok: false, code: "INVALID_ARTIFACT_PATH", message: "不接受 UNC 网络路径作为成果文件" };
+    return { ok: false, code: "INVALID_ARTIFACT_PATH", message: "不支持网络共享路径，请使用本机文件" };
   }
   if (hasPathTraversal(target)) {
-    return { ok: false, code: "INVALID_ARTIFACT_PATH", message: "文件路径包含非法穿越段 .. 或 NUL" };
+    return { ok: false, code: "INVALID_ARTIFACT_PATH", message: "文件路径不能包含 .." };
   }
   if (/^[A-Za-z]:(?![\\/])/.test(target)) {
-    return { ok: false, code: "INVALID_ARTIFACT_PATH", message: "不接受盘符相对路径（如 C:foo）" };
+    return { ok: false, code: "INVALID_ARTIFACT_PATH", message: "请填写完整路径或项目内的相对路径" };
   }
   const absolute = /^[A-Za-z]:[\\/]/.test(target) || target.startsWith("/");
   return { ok: true, target, absolute };
@@ -506,7 +506,7 @@ export function canSubmitKrDelivery(params: {
   }
   return {
     allowed: false,
-    reason: "仅 Owner、项目 PM、本工作线 Leader（仅本线 KR）或该 KR 的负责 BOT（须为活跃项目成员）可提交交付证据",
+    reason: "仅你、项目经理、本工作线负责人或该关键成果的负责 BOT 可提交交付证据",
   };
 }
 

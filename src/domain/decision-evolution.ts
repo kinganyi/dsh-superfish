@@ -364,7 +364,7 @@ export function runBackgroundPreflight(params: {
   const conflictSummary = exactDup
     ? `与现有记忆「${exactDup.title}」内容完全重复`
     : titleDup
-      ? `与现有记忆「${titleDup.title}」同名，建议合并或改名后再上线`
+      ? `与现有记忆「${titleDup.title}」同名，建议合并或改名后再提交`
       : null;
 
   // Automated replay over active `sf_function_cases` — delegated to the shared deterministic
@@ -380,15 +380,15 @@ export function runBackgroundPreflight(params: {
     ? null
     : unverifiedPositiveCases > 0
       ? passedCases === 0
-        ? `纯静态文本预检：未命中 ${activeCases.length} 条历史正向用例关键词（零命中，未虚报通过率）`
-        : `纯静态文本预检：特征命中 ${passedCases}/${activeCases.length} 条用例，另有 ${unverifiedPositiveCases} 条未命中待人工复核`
-      : `纯静态文本预检：${passedCases}/${activeCases.length} 条历史用例对照通过`;
+        ? "自动预检：未匹配到历史正例关键词（需人工复核）"
+        : `自动预检：命中 ${passedCases}/${activeCases.length} 条用例，另有 ${unverifiedPositiveCases} 条待人工复核`
+      : `自动预检：${passedCases}/${activeCases.length} 条历史用例对照通过`;
 
   let blockingReason: string | null = null;
-  if (!structureOk) blockingReason = "标题或正文过于简略，后台需补充完整上下文";
-  else if (!sizeOk) blockingReason = `内容大小 ${bodyBytes} 字节超过单条 32 KB 上限`;
+  if (!structureOk) blockingReason = "标题或正文过于简略，请补充内容";
+  else if (!sizeOk) blockingReason = "内容超过单条 32 KB 上限";
   else if (exactDup) blockingReason = conflictSummary;
-  else if (failedTitles.length > 0) blockingReason = `未通过历史反例回归对照：${failedTitles.join("、")}`;
+  else if (failedTitles.length > 0) blockingReason = `未通过历史反例检查：${failedTitles.join("、")}`;
 
   return {
     passed: blockingReason === null,
@@ -410,7 +410,7 @@ const KIND_HUMAN_LABEL: Readonly<Record<string, string>> = {
   rule: "一条长期规则",
   lesson: "一条实战教训",
   procedure: "一套标准操作流程",
-  preference: "一条您的个人偏好",
+  preference: "一条个人偏好",
 };
 
 const SCOPE_DISPLAY_ZH: Readonly<Record<string, string>> = {
@@ -469,13 +469,13 @@ export function buildHumanStoryCard(params: {
   const domainName = formatScopeDisplayName(params.scopeId, params.linkedFunctionName);
   const isVerifiedHuman = params.proposerKind === "human";
   const originBy = isVerifiedHuman
-    ? "您此前提交的草稿"
+    ? "你提交的草稿"
     : params.proposedBy.startsWith("worker") || params.proposedBy.startsWith("ai")
-      ? "后台智能复盘从近期协作中提炼"
-      : "系统协作沉淀";
+      ? "来自近期复盘"
+      : "来自近期协作记录";
 
-  const originStory = `${originBy}，建议为「${domainName}」沉淀${kindText}。`;
-  const impactSummary = `采纳后，后续涉及「${domainName}」的工作会自动参考这条经验，减少重复沟通与返工。`;
+  const originStory = `${originBy}，建议新增${kindText}（适用于「${domainName}」）。`;
+  const impactSummary = `适用于「${domainName}」。`;
 
   let safetyBadge = "后台正在自动核查冲突与历史案例…";
   let preflightBadge = safetyBadge;
@@ -484,49 +484,49 @@ export function buildHumanStoryCard(params: {
 
   if (params.preflight) {
     if (params.preflight.snoozed === true) {
-      safetyBadge = "已暂缓 · 已收起至后台酝酿区";
+      safetyBadge = "已暂缓";
       preflightBadge = "已暂缓";
       preflightSummary =
         params.preflight.blockingReason
-        ?? "已由您暂缓处理（已收起至后台酝酿区，随时可点「重新呈批」恢复）";
+        ?? "已暂缓，可随时恢复处理。";
     } else if (params.preflight.rateLimited === true) {
-      safetyBadge = "预检已通过 · 限流排队等候中";
+      safetyBadge = "预检已通过 · 排队等候中";
       preflightBadge = safetyBadge;
       preflightSummary =
         params.preflight.blockingReason
-        ?? "当前领域待拍板数量已达上限，本条已通过核查并排队等候自动顶上。";
+        ?? "当前待处理数量已达上限，本条已通过检查并排队等候。";
     } else if (!params.preflight.passed) {
-      safetyBadge = `后台核查未通过：${params.preflight.blockingReason ?? "需进一步整理"}`;
-      preflightBadge = "核查未通过";
-      preflightSummary = params.preflight.blockingReason ?? "后台预检未通过，需进一步整理后再呈批。";
+      safetyBadge = `预检未通过：${params.preflight.blockingReason ?? "需进一步整理"}`;
+      preflightBadge = "预检未通过";
+      preflightSummary = params.preflight.blockingReason ?? "预检未通过，请整理后重试。";
     } else if (params.preflight.coldStart) {
-      safetyBadge = "格式与冲突核查通过（全新领域）";
+      safetyBadge = "格式与冲突检查通过（全新领域）";
       preflightBadge = safetyBadge;
-      preflightSummary = "格式与冲突核查通过，当前领域暂无历史对照用例。";
-      coldStartNote = "全新领域、尚无历史对照，采纳后系统将自动跟踪实战效果并逐步建立基线。";
+      preflightSummary = "格式与冲突检查通过，当前领域暂无历史对照用例。";
+      coldStartNote = "全新领域，暂无历史对照用例。";
     } else if (
       (params.preflight.replayUnverifiedCount ?? 0) > 0 ||
       params.preflight.replayPassedCases < params.preflight.replayTotalCases
     ) {
-      safetyBadge = `静态预检通过 · 特征命中 ${params.preflight.replayPassedCases}/${params.preflight.replayTotalCases} 条用例`;
+      safetyBadge = `预检通过 · 命中 ${params.preflight.replayPassedCases}/${params.preflight.replayTotalCases} 条用例`;
       preflightBadge = safetyBadge;
       preflightSummary =
         params.preflight.replayNote
-        ?? `纯静态文本对照命中 ${params.preflight.replayPassedCases}/${params.preflight.replayTotalCases} 条用例，无冲突。`;
+        ?? `自动预检命中 ${params.preflight.replayPassedCases}/${params.preflight.replayTotalCases} 条用例，无冲突。`;
     } else {
-      safetyBadge = `已完成 ${params.preflight.replayPassedCases}/${params.preflight.replayTotalCases} 条历史对照验证，无冲突`;
+      safetyBadge = `已完成 ${params.preflight.replayPassedCases}/${params.preflight.replayTotalCases} 条历史用例对照，无冲突`;
       preflightBadge = safetyBadge;
       preflightSummary = params.preflight.replayNote ?? safetyBadge;
     }
   }
 
   const evidenceBasis = isVerifiedHuman
-    ? "依据：由您本人直接录入，并已通过格式与冲突核查。"
+    ? "依据：由你本人直接录入，并已通过格式与冲突检查。"
     : params.proposedBy.startsWith("analysis:")
-      ? `依据：由后台分析批次从真实文档/语料片段中提取并附带溯源指针。`
+      ? "依据：来自文档与历史对话分析。"
       : params.proposedBy.startsWith("worker")
-        ? "依据：后台复盘对比近期实战记录后提炼，点击右上角「查看来龙去脉」可核查完整上下游证据。"
-        : "依据：由系统协作沉淀并经过历史案例回归核对。";
+        ? "依据：来自近期对话复盘。"
+        : "依据：来自近期协作记录。";
 
   return {
     headline: params.title,
@@ -579,7 +579,7 @@ export function distillEditPreference(originalBody: string, editedBody: string):
     originalExcerpt,
     editedExcerpt,
     // Strictly factual verbatim comparison — NEVER invent synthetic rules on behalf of the human!
-    distilledExpected: `【人类定稿原文】${editedExcerpt}`,
+    distilledExpected: `【定稿原文】${editedExcerpt}`,
     distilledAvoid: `【修订前原稿】${originalExcerpt}`,
   };
 }
