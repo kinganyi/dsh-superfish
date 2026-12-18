@@ -62,7 +62,7 @@ try {
   await wait("指定会话");
   await button("指定会话");
   await p.locator(".sfl-stack input[type=checkbox]").first().check();
-  await button("仅授权 1 个会话");
+  await button("授权所选会话");
   await p.locator(".sfl-link").filter({hasText:"本人和"}).waitFor();
   await button("编辑");
   await p.getByPlaceholder("用户名或邮箱（选填）").fill("renamed");
@@ -93,7 +93,7 @@ try {
   await p.keyboard.press("Escape");
   await p.goto(url + "?theme=dark");
   await p.locator(".sf-finder").click();
-  await p.getByLabel("联合检索关键词").fill("tools-kit");
+  await p.getByLabel("搜索关键词").fill("tools-kit");
   await wait("构建工具链");
   await p.keyboard.press("Enter");
   await p.locator(".sfl-detail h2").filter({hasText:"构建工具链"}).waitFor();
