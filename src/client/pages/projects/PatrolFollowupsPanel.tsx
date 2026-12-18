@@ -288,7 +288,7 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
         if (mountedRef.current) {
           propsRef.current.onError({
             code: "PATROL_ON_CHANGED_FAILED",
-            message: `操作已生效，但页面数据刷新（onChanged）失败：${thrownMessage(err)}`,
+            message: `操作已生效，但页面刷新失败：${thrownMessage(err)}`,
           });
         }
       }
@@ -343,7 +343,7 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
       if (!mountedRef.current || propsRef.current.projectKey !== key) return;
       if (!res.ok) {
         const stale = res.code === "REMINDER_STALE";
-        reportActionError(token, res.code, stale ? `${res.message}（正在重新拉取最新巡检列表）` : res.message);
+        reportActionError(token, res.code, stale ? `${res.message}（正在刷新列表）` : res.message);
         if (stale) await runLoad("after");
         return;
       }
@@ -381,7 +381,7 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
       const next = res.data.followup;
       const delivery = deliveryStatusLabel(next.lastDeliveryStatus);
       const tail = next.lastError ? `；${shortPatrolText(next.lastError, 80)}` : "";
-      await finishMutation(`已发起第 ${next.urgeCount} 次催办（投递：${delivery}${tail}）`);
+      await finishMutation(`已发起第 ${next.urgeCount} 次催办：${delivery}${tail}`);
     } catch (err) {
       if (mountedRef.current && propsRef.current.projectKey === key) {
         reportActionError(token, "PATROL_FOLLOWUP_URGE_FAILED", thrownMessage(err));
@@ -466,7 +466,7 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
       }}
     >
       <div style={{ minWidth: 0, flex: "1 1 180px" }}>
-        <b>{error.code}</b>：{error.message}
+        {error.message}
       </div>
       <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={() => setActionError(null)}>
         知道了
@@ -495,11 +495,11 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
             最近催办：<b>{formatPatrolTime(followup.lastUrgedAt)}</b>
           </span>
           <span>
-            投递状态：<b>{deliveryStatusLabel(followup.lastDeliveryStatus)}</b>
+            发送状态：<b>{deliveryStatusLabel(followup.lastDeliveryStatus)}</b>
           </span>
           <span>创建：{formatPatrolTime(followup.createdAt)}</span>
         </div>
-        {followup.lastError && <div className="sf-patrol-warn">投递错误：{followup.lastError}</div>}
+        {followup.lastError && <div className="sf-patrol-warn">发送错误：{followup.lastError}</div>}
         {goal && (
           <div className="sf-patrol-box">
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -519,14 +519,14 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
         )}
         {(followup.threadId || followup.responseMessageId) && (
           <div className="sf-patrol-box">
-            <div className="sf-patrol-muted">回复 / 会话线索（可在项目推进组对话中按 ID 查找）</div>
+            <div className="sf-patrol-muted">关联讨论串与回复消息</div>
             {followup.threadId && (
               <div className="sf-patrol-idrow">
-                <span>threadId</span>
+                <span>讨论串</span>
                 <code className="sf-patrol-code">{followup.threadId}</code>
                 <CopyButton
                   text={followup.threadId}
-                  label="复制 threadId"
+                  label="复制讨论串编号"
                   copiedLabel="已复制"
                   style={{ minHeight: 24, padding: "1px 6px", fontSize: 11 }}
                 />
@@ -534,11 +534,11 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
             )}
             {followup.responseMessageId && (
               <div className="sf-patrol-idrow">
-                <span>responseMessageId</span>
+                <span>回复消息</span>
                 <code className="sf-patrol-code">{followup.responseMessageId}</code>
                 <CopyButton
                   text={followup.responseMessageId}
-                  label="复制 responseMessageId"
+                  label="复制消息编号"
                   copiedLabel="已复制"
                   style={{ minHeight: 24, padding: "1px 6px", fontSize: 11 }}
                 />
@@ -662,11 +662,11 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
             <div className="sf-patrol-rowhead" style={{ alignItems: "center" }}>
               <span className="sf-patrol-muted" style={{ flex: "1 1 180px", minWidth: 0 }}>
                 {detailPending ? (
-                  `已存在进行中的催办（${status?.label ?? "处理中"}）${row.activeFollowupId ? ` · ${row.activeFollowupId}` : ""}，详情尚未载入，请刷新。`
+                  "已有进行中的催办，请刷新查看详情。"
                 ) : reminder.assignee ? (
                   `催办对象：${assigneeLabel(reminder.assignee)}`
                 ) : (
-                  "暂无负责人，请先指派负责人或 PM（当前催办会被后端拒绝）"
+                  "暂无负责人，请先指派负责人或项目经理"
                 )}
               </span>
               <div className="sf-patrol-answer">
@@ -691,7 +691,7 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
                     title={
                       reminder.assignee
                         ? `向 ${assigneeLabel(reminder.assignee)} 发起催办`
-                        : "当前没有可催办的负责人或 PM，请先完成指派"
+                        : "请先指派负责人或项目经理"
                     }
                   >
                     <Glyph name="send" size={13} />
@@ -714,9 +714,7 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
     : refreshing
       ? "正在刷新巡检提醒…"
       : lastLoadedAt
-        ? `最近更新 ${formatPatrolTime(lastLoadedAt)} · ${
-            pollMs > 0 ? `每 ${Math.round(pollMs / 100) / 10} 秒自动刷新` : "自动刷新已关闭"
-          }`
+        ? `更新于 ${formatPatrolTime(lastLoadedAt)}`
         : "";
   const batchFailed = batchResult ? batchResult.items.filter((item) => !item.ok) : [];
 
@@ -747,9 +745,6 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
               </CoordTag>
             )}
           </div>
-          <p className="sf-patrol-desc">
-            可催办对应工作线负责人形成目标；无目标时由负责人向你说明，由你关闭待办。
-          </p>
         </div>
         <div className="sf-patrol-actions">
           <button
@@ -770,9 +765,7 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
             onClick={() => void handleBatch()}
             disabled={busy !== null || refreshing || !view || reminderCount === 0}
             title={
-              reminderCount > 0
-                ? "为全部当前巡检提醒发起催办；已有进行中催办的会自动去重"
-                : "当前没有可催办的巡检提醒"
+              reminderCount > 0 ? "催办全部未处理的提醒" : "当前没有可催办的巡检提醒"
             }
           >
             <Glyph name="send" size={13} />
@@ -802,7 +795,7 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
           <ErrorBanner
             inline
             code={loadError.code}
-            message={`刷新失败（已保留上次成功数据）：${loadError.message}`}
+            message={`刷新失败：${loadError.message}`}
             onRetry={handleRefresh}
           />
         )}
@@ -827,14 +820,13 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
               <ul style={{ margin: 0, paddingLeft: 18, display: "flex", flexDirection: "column", gap: 2 }}>
                 {batchFailed.map((item, idx) => (
                   <li key={`${item.reminderKey}-${idx}`} style={{ overflowWrap: "anywhere" }}>
-                    {shortPatrolText(item.summary, 60) || item.reminderKey}：{item.message ?? "失败"}
-                    {item.code ? `（${item.code}）` : ""}
+                    {shortPatrolText(item.summary, 60) || "该提醒"}：{item.message ?? "失败"}
                   </li>
                 ))}
               </ul>
             )}
             {batchResult.failedCount === 0 && batchResult.createdCount === 0 && batchResult.dedupedCount > 0 && (
-              <div className="sf-patrol-muted">这些提醒均已有进行中的催办项，可在下方查看进度或再次催办。</div>
+              <div className="sf-patrol-muted">提醒均已催办。</div>
             )}
           </div>
         )}
@@ -855,7 +847,7 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
         )}
         {!initialLoading && !view && !loadError && (
           <div className="sf-patrol-empty">
-            {projectKey ? "尚未加载到巡检数据，请点击「刷新」重试。" : "尚未选择项目。"}
+            {projectKey ? "加载失败，请刷新重试。" : "尚未选择项目。"}
           </div>
         )}
 
@@ -864,8 +856,8 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
             {visibleReminders.length === 0 && (
               <div className="sf-patrol-empty">
                 {view.activeCount > 0
-                  ? "当前没有派生的巡检提醒，但仍有进行中的催办项（见下方）。"
-                  : "当前没有巡检提醒或进行中的催办。可点击「刷新」获取最新巡检结果。"}
+                  ? "暂无新提醒，下方仍有跟进中的催办。"
+                  : "暂无巡检提醒。"}
               </div>
             )}
             {rows.map((row) => renderReminderRow(row))}
@@ -876,7 +868,7 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
                   {`其他进行中的催办（${orphanFollowups.length}）`}
                 </div>
                 <div className="sf-patrol-muted">
-                  这些催办项对应的巡检提醒当前已不再出现（告警条件可能已解除），仍可查看进度、再次催办或关闭待办。
+                  对应提醒已消除，可继续跟进或关闭。
                 </div>
                 {orphanFollowups.map((followup) => {
                   const kind = patrolKindMeta(followup.kind ?? followup.reminderKind);
@@ -902,11 +894,6 @@ export function PatrolFollowupsPanel(props: PatrolFollowupsPanelProps): ReactNod
               </div>
             )}
 
-            {(visibleReminders.length > 0 || orphanFollowups.length > 0) && (
-              <div className="sf-patrol-muted" style={{ fontSize: 11 }}>
-                {`仅项目 Owner 可催办或关闭待办 · ${PATROL_URGE_POLICY_TEXT}。`}
-              </div>
-            )}
           </>
         )}
       </div>

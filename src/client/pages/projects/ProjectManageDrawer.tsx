@@ -108,7 +108,7 @@ export function ProjectManageDrawer(props: {
 
   const botOptions: SfSelectOption[] = [
     { value: "", label: "未指派" },
-    ...bots.map((b) => ({ value: b.botId, label: b.isFlagship ? `${b.name}（主脑）` : b.name })),
+    ...bots.map((b) => ({ value: b.botId, label: b.isFlagship ? `${b.name}（默认）` : b.name })),
   ];
 
   const streamOptions: SfSelectOption[] = [
@@ -119,7 +119,7 @@ export function ProjectManageDrawer(props: {
   const handleCreateProject = async (): Promise<void> => {
     if (!newName.trim()) return;
     if (newPmBotId && !newPmSessionTitle.trim()) {
-      props.onError({ code: "SESSION_TITLE_REQUIRED", message: "选择默认项目经理 BOT 后必须填写 PM 会话名（≤80 UTF-8 字节）" });
+      props.onError({ code: "SESSION_TITLE_REQUIRED", message: "请填写项目经理会话名" });
       return;
     }
     setBusy("create");
@@ -171,10 +171,10 @@ export function ProjectManageDrawer(props: {
     );
     setBusy(null);
     if (!res.ok) {
-      props.onError({ code: res.code, message: `切换治理失败：${res.message}` });
+      props.onError({ code: res.code, message: `更新设置失败：${res.message}` });
       return;
     }
-    props.onNotice("负责人现场代答开关已更新");
+    props.onNotice("负责人优先答复已更新");
     await props.onRefresh();
   };
 
@@ -198,7 +198,7 @@ export function ProjectManageDrawer(props: {
   const handleCreateStream = async (): Promise<void> => {
     if (!detail || !streamName.trim()) return;
     if (streamLeader && !streamLeaderSessionTitle.trim()) {
-      props.onError({ code: "SESSION_TITLE_REQUIRED", message: "选择负责人后必须填写负责人会话名（≤80 UTF-8 字节）" });
+      props.onError({ code: "SESSION_TITLE_REQUIRED", message: "请填写负责人会话名" });
       return;
     }
     setBusy("stream");
@@ -227,7 +227,7 @@ export function ProjectManageDrawer(props: {
   const handleStreamLeader = async (streamId: string, leaderBotId: string, sessionTitle: string): Promise<void> => {
     if (!detail) return;
     if (leaderBotId && !sessionTitle.trim()) {
-      props.onError({ code: "SESSION_TITLE_REQUIRED", message: "改派负责人必须填写会话名（≤80 UTF-8 字节）" });
+      props.onError({ code: "SESSION_TITLE_REQUIRED", message: "请填写负责人会话名" });
       return;
     }
     const res = await fetchSuperfish(
@@ -329,10 +329,10 @@ export function ProjectManageDrawer(props: {
     const res = await fetchSuperfish("/sessions/sync", jsonRequestInit({}));
     setBusy(null);
     if (!res.ok) {
-      props.onError({ code: res.code, message: `同步宿主会话失败：${res.message}` });
+      props.onError({ code: res.code, message: `同步会话失败：${res.message}` });
       return;
     }
-    props.onNotice("已同步宿主活跃会话");
+    props.onNotice("已同步活跃会话");
     await props.onRefresh();
   };
 
@@ -345,7 +345,7 @@ export function ProjectManageDrawer(props: {
   const drawerTabs: ReadonlyArray<{ readonly id: ManageDrawerTab; readonly label: string }> = [
     { id: "goal", label: "目标" },
     { id: "roster", label: "花名册" },
-    { id: "streams", label: "分支线" },
+    { id: "streams", label: "工作线" },
     { id: "krs", label: "成果区目录" },
     { id: "sessions", label: `会话归属` },
     { id: "roots", label: "目录" },
@@ -358,7 +358,7 @@ export function ProjectManageDrawer(props: {
       width={800}
       coord={isCreateMode ? "NEW" : detail?.project.key.toUpperCase()}
       title={isCreateMode ? "新建项目" : `${detail?.project.name ?? "项目"} · 项目管理`}
-      subtitle={isCreateMode ? "创建新项目并指定默认统筹 BOT" : "目标文档、花名册、分支线、成果区目录、会话归属与目录"}
+      subtitle={isCreateMode ? "配置基本信息与项目经理" : undefined}
       onClose={props.onClose}
     >
       {!isCreateMode && detail && (
@@ -400,7 +400,7 @@ export function ProjectManageDrawer(props: {
           </label>
           {newPmBotId && (
             <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 13 }}>
-              <span style={{ color: "var(--sf-ink-2)", fontWeight: 600 }}>PM 会话名（必填，将拉起原生会话）</span>
+              <span style={{ color: "var(--sf-ink-2)", fontWeight: 600 }}>项目经理会话名（必填）</span>
               <input
                 className="sf-input"
                 placeholder="例如：漫剧项目 · 项目经理"
@@ -408,7 +408,6 @@ export function ProjectManageDrawer(props: {
                 value={newPmSessionTitle}
                 onChange={(e) => setNewPmSessionTitle(e.target.value)}
               />
-              <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>必须同时提供 BOT + 会话名 + 角色；拉起失败会整体回滚，不留无会话花名册。</span>
             </label>
           )}
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
@@ -492,7 +491,7 @@ export function ProjectManageDrawer(props: {
       {!isCreateMode && detail && props.tab === "streams" && (
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div className="sf-well" style={{ padding: 11, display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>新建分支工作线</div>
+            <div style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>新建工作线</div>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               <input
                 className="sf-input"
@@ -512,7 +511,7 @@ export function ProjectManageDrawer(props: {
             {streamLeader && (
               <input
                 className="sf-input"
-                placeholder="负责人会话名（必填，≤80 UTF-8 字节）"
+                placeholder="输入负责人会话名（必填）"
                 aria-label="负责人会话名"
                 value={streamLeaderSessionTitle}
                 onChange={(e) => setStreamLeaderSessionTitle(e.target.value)}
@@ -558,7 +557,7 @@ export function ProjectManageDrawer(props: {
                   <input
                     className="sf-input"
                     style={{ flex: 1, minWidth: 150 }}
-                    placeholder={leaderEdit.botId ? "负责人会话名（必填；留空将拒绝改派）" : "清空负责人无需会话名"}
+                    placeholder={leaderEdit.botId ? "输入负责人会话名（必填）" : "清空负责人无需会话名"}
                     aria-label="负责人会话名"
                     value={leaderEdit.sessionTitle}
                     disabled={!leaderEdit.botId}
@@ -606,14 +605,14 @@ export function ProjectManageDrawer(props: {
               <button className="sf-chip" data-active={assigned} aria-pressed={assigned} onClick={()=>setAssigned(true)}>本项目 {detail.sessions.length}</button>
             </div>
             <button type="button" className="sf-btn sf-btn-sm" disabled={busy === "sync"} onClick={() => void handleSyncSessions()}>
-              <BusyLabel busy={busy === "sync"} pending="同步中…">同步宿主会话</BusyLabel>
+              <BusyLabel busy={busy === "sync"} pending="同步中…">同步会话</BusyLabel>
             </button>
           </div>
           <input type="search" className="sf-input" value={find} onChange={e=>setFind(e.target.value)} aria-label="筛选会话" placeholder="输入会话标题、BOT 或路径" />
           {(assigned || unassigned.length > 0) && !(assigned ? detail.sessions : unassigned).some(matches) && <div className="sf-logempty">没有匹配的会话</div>}
           {!assigned && (unassigned.length === 0 ? (
             <div className="sf-well" style={{ padding: 12, fontSize: 13, color: "var(--sf-ink-3)" }}>
-              当前没有未归属项目的游离会话。
+              暂无待归入的会话。
             </div>
           ) : (
             unassigned.filter(matches).map((s) => (
@@ -660,9 +659,8 @@ export function ProjectManageDrawer(props: {
                     <span
                       className="sf-crew-meta"
                       style={{ fontSize: 12, color: "var(--sf-ink-2)", padding: "4px 8px", borderRadius: 6, background: "var(--sf-zone-soft)" }}
-                      title="该项目会话由 active PM 岗位精确绑定，属于项目级（PM），不挂工作线"
                     >
-                      项目级（PM）· 不挂工作线
+                      项目经理会话
                     </span>
                   ) : detail.streams.length > 0 && (
                     <SfSelect ariaLabel="会话所属工作线" value={s.streamId ?? ""}
@@ -690,7 +688,7 @@ export function ProjectManageDrawer(props: {
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div className="sf-well" style={{ padding: 11, display: "flex", flexDirection: "column", gap: 8 }}>
             <div style={{ fontSize: 13, fontWeight: 600, color: "var(--sf-ink-2)" }}>关联本地工作目录</div>
-            <input className="sf-input" placeholder="绝对路径（如 D:\\work\\my-project）" value={rootPath} onChange={(e) => setRootPath(e.target.value)} />
+            <input className="sf-input" placeholder="输入目录绝对路径" value={rootPath} onChange={(e) => setRootPath(e.target.value)} />
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
               <input className="sf-input" style={{ flex: 1 }} placeholder="用途备注（如 主仓库）" value={rootLabel} onChange={(e) => setRootLabel(e.target.value)} />
               <SfSelect ariaLabel="绑定工作线" value={rootStream} options={streamOptions} onChange={setRootStream} style={{ minWidth: 130 }} />
@@ -727,7 +725,7 @@ export function ProjectManageDrawer(props: {
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
           <div className="sf-well" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>项目名称（点击文字改名）</span>
+              <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>项目名称</span>
               <SfInlineEdit
                 value={detail.project.name}
                 style={{ fontSize: 13, fontWeight: 700 }}
@@ -755,7 +753,7 @@ export function ProjectManageDrawer(props: {
               />
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-              <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>负责人现场代答拦截</span>
+              <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>负责人优先答复</span>
               <button
                 type="button"
                 className={`sf-btn sf-btn-sm ${detail.project.leaderQuestionIntercept ? "sf-btn-primary" : ""}`}
@@ -780,8 +778,8 @@ export function ProjectManageDrawer(props: {
             }}
           >
             <div>
-              <div style={{ fontSize: 13, fontWeight: 700, color: "var(--sf-danger)" }}>危险操作：删除项目</div>
-              <div style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>仅从项目管理索引中移除，不删除磁盘代码。</div>
+              <div style={{ fontSize: 13, fontWeight: 700, color: "var(--sf-danger)" }}>删除项目</div>
+              <div style={{ fontSize: 13, color: "var(--sf-ink-2)" }}>仅移除项目记录，不会删除本地文件。</div>
             </div>
             <SfConfirmAction
               label="删除项目"

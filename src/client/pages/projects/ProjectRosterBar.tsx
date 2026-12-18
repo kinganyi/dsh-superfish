@@ -25,7 +25,7 @@ import {
 } from "../../api.ts";
 import { Badge, StatusDot } from "../../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
-import { PRESET_LABEL_ZH, PROJECT_ROLE_META } from "../../i18n-labels.ts";
+import { PROJECT_ROLE_META } from "../../i18n-labels.ts";
 import { deriveRosterRowView } from "./rosterView.ts";
 
 const ROLE_ORDER: Readonly<Record<ProjectMemberRole, number>> = {
@@ -35,8 +35,8 @@ const ROLE_ORDER: Readonly<Record<ProjectMemberRole, number>> = {
 };
 
 const ROLE_OPTIONS: readonly SfSelectOption<ProjectMemberRole>[] = [
-  { value: "pm", label: "项目经理", hint: "项目级 · 不挂工作线 · 自动接入项目推进组" },
-  { value: "leader", label: "工作线负责人", hint: "必须指定工作线 · 自动接入项目推进组" },
+  { value: "pm", label: "项目经理", hint: "统筹项目，自动加入推进组" },
+  { value: "leader", label: "工作线负责人", hint: "负责指定工作线，自动加入推进组" },
   { value: "worker", label: "执行成员", hint: "一线执行岗位 · 可指定工作线" },
 ];
 
@@ -161,7 +161,7 @@ export function ProjectRosterBar(props: {
       { value: "", label: "请选择 BOT 成员…" },
       ...props.bots.map((b) => ({
         value: b.botId,
-        label: b.isFlagship ? `${b.name}（默认主脑）` : b.name,
+        label: b.isFlagship ? `${b.name}（默认）` : b.name,
       })),
     ],
     [props.bots],
@@ -174,7 +174,7 @@ export function ProjectRosterBar(props: {
 
   const sessionAssignOptions: readonly SfSelectOption[] = useMemo(() => {
     const base: SfSelectOption[] = [
-      { value: "", label: botIdDraft ? "不绑定已有会话 · 按上方会话名新拉起" : "先选择 BOT 成员" },
+      { value: "", label: botIdDraft ? "新建会话" : "先选择 BOT 成员" },
     ];
     return [
       ...base,
@@ -190,7 +190,7 @@ export function ProjectRosterBar(props: {
     const base: SfSelectOption[] =
       roleDraft === "leader"
         ? [{ value: "", label: "请选择负责的工作线（必选）…" }]
-        : [{ value: "", label: "不限定工作线（全项目机动）" }];
+        : [{ value: "", label: "不限定工作线" }];
     return [
       ...base,
       ...activeStreams.map((s) => ({
@@ -240,15 +240,9 @@ export function ProjectRosterBar(props: {
     }
     const roleLabel = PROJECT_ROLE_META[roleDraft]?.label ?? "项目成员";
     if (bindingExisting) {
-      const unconfirmed = res.data.bind?.hostRenamed === false;
-      props.onNotice(
-        `已指派${roleLabel}岗位并绑定已有会话「${res.data.bind?.title ?? title}」${unconfirmed ? "（宿主标题改名未确认，本地已记录）" : ""}`,
-      );
+      props.onNotice(`已指派${roleLabel}岗位并绑定已有会话「${res.data.bind?.title ?? title}」`);
     } else if (res.data.spawn?.ok) {
-      const fallbackText = res.data.spawn.presetFallbackFrom
-        ? `（预设已回退为 ${PRESET_LABEL_ZH[res.data.spawn.presetId ?? ""] ?? res.data.spawn.presetId ?? ""}）`
-        : "";
-      props.onNotice(`已指派${roleLabel}岗位并拉起原生会话「${res.data.spawn.title ?? title}」${fallbackText}`);
+      props.onNotice(`已指派${roleLabel}岗位并创建会话「${res.data.spawn.title ?? title}」`);
     } else {
       props.onNotice(`已指派${roleLabel}岗位并绑定会话「${title}」`);
     }
@@ -267,7 +261,7 @@ export function ProjectRosterBar(props: {
     if (!title) {
       props.onError({
         code: "SESSION_TITLE_REQUIRED",
-        message: "补拉原生会话必须填写会话名（≤80 个 UTF-8 字节，无换行/控制字符）；旧的无会话岗位不会自动批量拉起",
+        message: "请填写会话名称。",
       });
       return;
     }
@@ -283,15 +277,10 @@ export function ProjectRosterBar(props: {
     );
     setSpawningId(null);
     if (!res.ok) {
-      props.onError({ code: res.code, message: `拉起原生会话失败：${res.message}` });
+      props.onError({ code: res.code, message: `创建会话失败：${res.message}` });
       return;
     }
-    const presetText = PRESET_LABEL_ZH[res.data.presetId ?? m.presetId] ?? res.data.presetId ?? m.presetId;
-    props.onNotice(
-      res.data.presetFallbackFrom
-        ? `已为「${m.botName}」拉起原生会话「${res.data.title ?? title}」（已自动回退使用 ${presetText}）`
-        : `已为「${m.botName}」拉起原生会话「${res.data.title ?? title}」（${presetText}）`,
-    );
+    props.onNotice(`已为「${m.botName}」创建会话「${res.data.title ?? title}」`);
     setSpawnPanelId(null);
     setSpawnTitleDraft("");
     await props.onChanged();
@@ -321,7 +310,7 @@ export function ProjectRosterBar(props: {
     if (!title) {
       props.onError({
         code: "SESSION_TITLE_REQUIRED",
-        message: "改绑会话必须填写会话名（将写入所选会话的标题，≤80 UTF-8 字节）",
+        message: "请填写会话名称。",
       });
       return;
     }
@@ -373,14 +362,9 @@ export function ProjectRosterBar(props: {
       props.onError({ code: res.code, message: `修改 BOT 名称失败：${res.message}` });
       return;
     }
-    const renamedCount = res.data.sessionsRenamed?.length ?? 0;
     const failedCount = res.data.sessionsFailed?.length ?? 0;
-    const unconfirmed = (res.data.sessionsRenamed ?? []).filter((r) => r.hostRenamed === false).length;
-    const suffix =
-      renamedCount > 0 || failedCount > 0
-        ? `；活跃会话标题联动 ${renamedCount} 个成功${unconfirmed > 0 ? `（其中 ${unconfirmed} 个宿主改名未确认）` : ""}、${failedCount} 个失败`
-        : "";
-    props.onNotice(`已更新 BOT 名称「${m.botName}」→「${res.data.name ?? clean}」（全局生效：所有项目花名册与 @提及均按新名）${suffix}`);
+    const suffix = failedCount > 0 ? `，${failedCount} 个会话改名失败` : "";
+    props.onNotice(`已改名为「${res.data.name ?? clean}」${suffix}`);
     setRenameId(null);
     await props.onChanged();
   };
@@ -403,11 +387,11 @@ export function ProjectRosterBar(props: {
           </Badge>
           {sortedActive.length > 0 && (
             <Badge tone={unboundCount > 0 ? "warn" : "ok"}>
-              已绑定 {boundCount}{unboundCount > 0 ? ` · 未拉起 ${unboundCount}` : ""}
+              已关联 {boundCount}{unboundCount > 0 ? ` · 待建会话 ${unboundCount}` : ""}
             </Badge>
           )}
           <span style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-            项目经理与工作线负责人自动接入项目推进组（当前 {steeringMemberCount} 位）
+            推进组成员 {steeringMemberCount} 位
           </span>
         </div>
         <button
@@ -494,31 +478,25 @@ export function ProjectRosterBar(props: {
             disabled={!canSubmitAssign}
             title={
               !botIdDraft
-                ? "必须先选择 BOT（三要素：Bot + 会话名 + 角色）"
+                ? "请先选择 BOT"
                 : !sessionTitleDraft.trim()
-                  ? "必须填写会话名（≤80 UTF-8 字节，无换行）"
+                  ? "请填写会话名"
                   : roleDraft === "leader" && !streamIdDraft
-                    ? "指派工作线负责人时必须先选择一条活跃工作线"
+                    ? "请选择工作线"
                     : existingSessionUid
-                      ? "把所选已有会话绑定到该岗位，并按上方会话名同步标题"
-                      : "由系统按上方会话名拉起新的原生 DSH 会话并绑定岗位；失败会整体回滚"
+                      ? "保存并绑定会话"
+                      : "保存并创建会话"
             }
             onClick={() => void handleAssign()}
           >
             <BusyLabel busy={submittingAssign} pending="指派中…">确认指派</BusyLabel>
           </button>
-          <div className="sf-roster-warn">
-            三要素必填：BOT + 会话名（≤80 UTF-8 字节、无换行）+ 角色（负责人还需工作线）。
-            {existingSessionUid
-              ? "已选择已有会话：将把它改绑到该岗位并更新会话标题，不新拉起会话。"
-              : "未选择已有会话：保存时由系统拉起新的原生会话；拉起或绑定失败会回滚，不会留下无会话花名册。"}
-          </div>
         </div>
       )}
 
       {sortedActive.length === 0 ? (
         <div style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
-          尚未配置项目岗位成员。点击「+ 指派岗位」安排项目经理或工作线负责人，必须同时填写 BOT、会话名与角色后拉起原生会话。
+          暂无岗位成员。
         </div>
       ) : (
         <div className="sf-roster-wrap">
@@ -540,7 +518,7 @@ export function ProjectRosterBar(props: {
               const rebindOptions: SfSelectOption[] = [
                 {
                   value: "",
-                  label: candidates.length > 0 ? "请选择要绑定的已有会话…" : "当前没有可绑定的可见根会话",
+                  label: candidates.length > 0 ? "请选择要绑定的已有会话…" : "暂无可绑定的会话",
                 },
                 ...candidates.map((s) => ({
                   value: s.sessionUid,
@@ -559,12 +537,12 @@ export function ProjectRosterBar(props: {
                   <div className="sf-roster-c sf-roster-bot" title={view.botLabel}>
                     <div className="sf-roster-botline">
                       <strong>{view.botLabel}</strong>
-                      {!view.sessionBound && <Badge tone="warn">未拉起</Badge>}
+                      {!view.sessionBound && <Badge tone="warn">未创建</Badge>}
                     </div>
                     <button
                       type="button"
                       className="sf-roster-link"
-                      title="修改 BOT 名称（Owner 专属）：全局生效，所有项目花名册与 @提及同步更新；该 BOT 活跃会话标题中的旧名会自动替换为新名"
+                      title="全局修改 BOT 名称"
                       onClick={() => {
                         const next = renameId === m.membershipId ? null : m.membershipId;
                         setRenameId(next);
@@ -573,7 +551,7 @@ export function ProjectRosterBar(props: {
                         setRebindId(null);
                       }}
                     >
-                      改 Bot 名
+                      改 BOT 名
                     </button>
                   </div>
 
@@ -602,7 +580,6 @@ export function ProjectRosterBar(props: {
                         className="sf-btn sf-btn-primary"
                         style={{ padding: "2px 8px", fontSize: 13 }}
                         disabled={isSpawning || isRemoving}
-                        title="逐条补拉：必须填写会话名（旧的无会话岗位不会自动批量拉起）"
                         onClick={() => {
                           const next = spawnPanelId === m.membershipId ? null : m.membershipId;
                           setSpawnPanelId(next);
@@ -611,7 +588,7 @@ export function ProjectRosterBar(props: {
                           setRenameId(null);
                         }}
                       >
-                        <BusyLabel busy={isSpawning} pending="拉起中…">拉起原生会话</BusyLabel>
+                        <BusyLabel busy={isSpawning} pending="创建中…">创建会话</BusyLabel>
                       </button>
                     ) : (
                       props.openSession && (
@@ -672,8 +649,8 @@ export function ProjectRosterBar(props: {
                     <div className="sf-roster-panel">
                       <input
                         className="sf-input"
-                        aria-label={`补拉会话名（${m.botName}）`}
-                        placeholder="必填：会话名（≤80 个 UTF-8 字节，无换行）"
+                        aria-label={`会话名（${m.botName}）`}
+                        placeholder="输入会话名（必填）"
                         value={spawnTitleDraft}
                         maxLength={120}
                         onChange={(e) => setSpawnTitleDraft(e.target.value)}
@@ -684,7 +661,7 @@ export function ProjectRosterBar(props: {
                         disabled={isSpawning || !spawnTitleDraft.trim()}
                         onClick={() => void handleSpawn(m)}
                       >
-                        <BusyLabel busy={isSpawning} pending="拉起中…">确认补拉</BusyLabel>
+                        <BusyLabel busy={isSpawning} pending="创建中…">确认创建</BusyLabel>
                       </button>
                       <button
                         type="button"
@@ -697,7 +674,7 @@ export function ProjectRosterBar(props: {
                         取消
                       </button>
                       <div className="sf-roster-warn">
-                        该岗位当前未绑定原生会话（旧数据或归档会话）。补拉必须显式填写会话名，系统不会自动生成标题，也不会批量拉起其它旧岗位。
+                        该岗位暂未关联会话，请填写名称以新建。
                       </div>
                     </div>
                   )}
@@ -719,7 +696,7 @@ export function ProjectRosterBar(props: {
                       <input
                         className="sf-input"
                         aria-label={`改绑会话名（${m.botName}）`}
-                        placeholder="会话名（必填，将写入所选会话标题）"
+                        placeholder="输入会话名（必填）"
                         value={rebindTitleDraft}
                         maxLength={120}
                         onChange={(e) => setRebindTitleDraft(e.target.value)}
@@ -744,7 +721,7 @@ export function ProjectRosterBar(props: {
                         取消
                       </button>
                       <div className="sf-roster-warn">
-                        改绑会把该岗位指向所选会话，并按上方会话名更新会话标题（宿主 + 本地）；原会话若不再绑定任何岗位将被关闭并从项目解绑。
+                        改绑后将更新会话名称，原空闲会话将自动解绑。
                       </div>
                     </div>
                   )}
@@ -754,7 +731,7 @@ export function ProjectRosterBar(props: {
                       <input
                         className="sf-input"
                         aria-label={`BOT 新名称（${m.botName}）`}
-                        placeholder="新的 BOT 名称（≤80 UTF-8 字节，无换行/控制字符）"
+                        placeholder="输入新的 BOT 名称"
                         value={renameDraft}
                         maxLength={120}
                         onChange={(e) => setRenameDraft(e.target.value)}
@@ -778,7 +755,7 @@ export function ProjectRosterBar(props: {
                         取消
                       </button>
                       <div className="sf-roster-warn">
-                        改 BOT 名是全局操作（Owner 专属）：影响该 BOT 在所有项目中的花名册、行动线与 @提及；改名时该 BOT 的活跃会话标题若包含旧名会自动替换为新名，逐会话结果会如实提示（个别失败不会回滚改名）。
+                        改名将在所有项目生效，并同步更新关联会话标题。
                       </div>
                     </div>
                   )}

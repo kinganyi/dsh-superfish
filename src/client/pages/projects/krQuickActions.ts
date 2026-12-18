@@ -10,10 +10,10 @@ import type {
   ProjectKeyResultDto,
 } from "../../api.ts";
 
-export const LEGACY_ADOPT_NOTE = "Owner 在项目页确认生效";
-export const PROPOSAL_REJECT_NOTE = "Owner 在项目页驳回";
-export const KR_RETIRE_NOTE = "Owner 在项目页删除（历史与证据保留）";
-export const KR_DELIVERY_REJECT_NOTE = "Owner 在项目页退回交付";
+export const LEGACY_ADOPT_NOTE = "我在项目页确认生效";
+export const PROPOSAL_REJECT_NOTE = "我在项目页驳回";
+export const KR_RETIRE_NOTE = "我在项目页删除";
+export const KR_DELIVERY_REJECT_NOTE = "我在项目页退回交付";
 
 export type LegacyKrDefinition = Pick<
   ProjectKeyResultDto,
@@ -83,7 +83,7 @@ export function krDeliveryAcceptBlock(
   krLifecycle: string | null | undefined,
 ): string | null {
   if (delivery.lifecycle !== "submitted") return "该交付不在待验收状态";
-  if (delivery.validationStatus !== "valid") return "该交付证据校验未通过（invalid），请提交者重新交付后再验收";
+  if (delivery.validationStatus !== "valid") return "交付校验未通过，请重新提交后再验收";
   if (krLifecycle !== "pending_acceptance") return "关键成果当前不在待验收状态，暂不可验收";
   return null;
 }
