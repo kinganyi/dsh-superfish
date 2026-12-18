@@ -268,8 +268,9 @@ await test("3. sffunction@1 / SKILL.md import/export, live ctx.skills provider &
     assert.equal(noCaseUnblock.statusCode, 400, "unfreeze with prediction only must still be blocked by the four gates");
     assert.equal(noCaseUnblock.json?.ok, false);
     assert.equal(noCaseUnblock.json?.error?.code, "ADMISSION_GATE_FAILED");
-    assert.match(String(noCaseUnblock.json?.error?.message ?? ""), /replay=not_run/);
-    assert.match(String(noCaseUnblock.json?.error?.message ?? ""), /no_regression=not_run/);
+    assert.match(String(noCaseUnblock.json?.error?.message ?? ""), /未通过发布检查/);
+    assert.match(String(noCaseUnblock.json?.error?.message ?? ""), /用例回放/);
+    assert.match(String(noCaseUnblock.json?.error?.message ?? ""), /历史回归/);
     assert.equal(handle.engine.getFunctionDetail(fnId).data.status, "blocked");
 
     // Active acceptance case: its expected tokens must hit the revised body (deterministic replay).
