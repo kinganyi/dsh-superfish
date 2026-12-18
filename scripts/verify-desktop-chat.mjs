@@ -68,7 +68,7 @@ try {
   assert.equal(firstRes.status, 200);
   const first = (await firstRes.json()).turn;
   // A memory proposal is confirmed through SuperFish's own deterministic owner prompt, not silently written.
-  assert.equal(first.text, "这是要保留的共同记忆吗？确认后，其他对话也能找回这条记录。");
+assert.equal(first.text, "确认保存为长期记忆？");
   assert.equal(first.model, null);
   assert.equal(first.localOnly, false);
   assert.equal(first.proposal.kind, "memory");
