@@ -242,7 +242,7 @@ await test("initial states are idle for the 3 supported groups; corpus_distill i
   const distill = auto.start("corpus_distill");
   assert.equal(distill.ok, false);
   assert.equal(distill.code, "AUTO_RUN_UNSUPPORTED");
-  assert.match(distill.message, /深炼/);
+  assert.match(distill.message, /深度提炼/);
   assert.equal(auto.start("not-a-group").ok, false);
   assert.equal(auto.start("not-a-group").code, "AUTO_RUN_UNSUPPORTED");
   assert.equal(auto.stop("corpus_distill").ok, false);

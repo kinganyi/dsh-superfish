@@ -218,7 +218,7 @@ try {
     .find((t) => t.name === "superfish_remember");
   assert.ok(rememberTool, "superfish_remember definition must exist");
   assert.ok(String(rememberTool.description).includes("待拍板"), "tool description must mention role proposals need human admission");
-  assert.ok(String(rememberTool.description).includes("四格"), "tool description must mention four-cell audit");
+  assert.ok(String(rememberTool.description).includes("安全审计日志"), "tool description must mention audit logging");
 
   const toolWrite = await rememberTool.execute(
     {
