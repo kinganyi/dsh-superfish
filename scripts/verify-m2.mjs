@@ -290,9 +290,12 @@ await test("3. sffunction@1 / SKILL.md import/export, live ctx.skills provider &
     assert.equal(noSamplesUnblock.statusCode, 400, "unfreeze without real observed samples must still be blocked");
     assert.equal(noSamplesUnblock.json?.ok, false);
     assert.equal(noSamplesUnblock.json?.error?.code, "ADMISSION_GATE_FAILED");
-    assert.match(String(noSamplesUnblock.json?.error?.message ?? ""), /replay=pass/);
-    assert.match(String(noSamplesUnblock.json?.error?.message ?? ""), /no_regression=not_run/);
-    assert.match(String(noSamplesUnblock.json?.error?.message ?? ""), /阻断门=no_regression/);
+    // The publish-gate summary now names only the blocking gates in plain Chinese (no raw
+    // `replay=pass` / `no_regression=not_run` tokens). With the active case replay already passed,
+    // the single blocking gate must be 历史回归 — and 用例回放 must not be listed as blocking.
+    const noSamplesMessage = String(noSamplesUnblock.json?.error?.message ?? "");
+    assert.match(noSamplesMessage, /^未通过发布检查：历史回归未通过/);
+    assert.doesNotMatch(noSamplesMessage, /用例回放/);
     assert.equal(handle.engine.getFunctionDetail(fnId).data.status, "blocked");
 
     // Real candidate trial samples, recorded WITH revisionId. Trial results are isolated from the
