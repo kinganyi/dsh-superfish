@@ -197,8 +197,8 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
             {createdToken.plainToken}
           </div>
           <div className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-2)", lineHeight: 1.55 }}>
-            <div>协议上报：POST /superfish/api/corpus/ingest（请求头：Authorization: Bearer &lt;令牌&gt;）</div>
-            <div>IM 桥接：POST /superfish/api/corpus/im-webhook/feishu（支持 feishu / wecom / weixin / qq）</div>
+            <div>协议上报：POST /superfish/api/corpus/ingest · 请求头：Authorization: Bearer &lt;令牌&gt;</div>
+            <div>IM 桥接：POST /superfish/api/corpus/im-webhook/feishu · 支持 feishu / wecom / weixin / qq</div>
           </div>
         </div>
       )}
