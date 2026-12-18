@@ -10,8 +10,8 @@ function record(value: unknown): Record<string, unknown> {
 
 function samples(rev: FunctionRevisionDto) {
   const observed = rev.observedJson;
-  if (typeof observed?.samples !== "number") return "暂无实测统计";
-  return `${observed.samples} 次实测 · 成功 ${observed.successCount ?? "—"} · 失败 ${observed.failureCount ?? "—"}`;
+  if (typeof observed?.samples !== "number") return "暂无测试记录";
+  return `${observed.samples} 次测试 · 成功 ${observed.successCount ?? "—"} · 失败 ${observed.failureCount ?? "—"}`;
 }
 
 export function RevisionEvidence({ fn, rev, dirty, busy, setBusy, onNotice, onReload, onError }: {
@@ -57,10 +57,10 @@ export function RevisionEvidence({ fn, rev, dirty, busy, setBusy, onNotice, onRe
       setResult(null);
       setExecutionId("");
       setNote("");
-      onNotice(rollback ? `已回滚至 v${rev.revision} 并重新上线。`
-        : response.data.deduplicated ? "该执行记录已存在，未重复计入。"
-        : response.data.circuitBroken ? "已记录本次失败，当前职能已熔断。"
-        : `已记录 v${rev.revision} 的实测结果。`);
+      onNotice(rollback ? `已回滚至 v${rev.revision} 并重新发布。`
+        : response.data.deduplicated ? "该记录已存在，未重复计入。"
+        : response.data.circuitBroken ? "已记录失败，职能已自动暂停。"
+        : `已记录 v${rev.revision} 的测试结果。`);
       await onReload(fn.functionId);
     } finally {
       setConfirm(false);
@@ -69,9 +69,9 @@ export function RevisionEvidence({ fn, rev, dirty, busy, setBusy, onNotice, onRe
   };
   const actionLabel = rollback ? `回滚到 v${rev.revision}` : current ? "记录运行结果" : "记录试运行结果";
   return (
-    <section className="sf-crew-form" aria-label="准入证据">
+    <section className="sf-crew-form" aria-label="校验与测试记录">
       <div className="sf-crew-row sf-crew-apart">
-        <h3>准入证据 · v{rev.revision}</h3>
+        <h3>校验与测试记录 · v{rev.revision}</h3>
         {(trialable || rollback) && <button type="button" className="sf-btn sf-btn-sm" disabled={busy || dirty}
           aria-expanded={open} onClick={() => { setOpen(!open); setConfirm(false); setResult(null); }}>
           {open ? "收起" : actionLabel}
@@ -82,7 +82,7 @@ export function RevisionEvidence({ fn, rev, dirty, busy, setBusy, onNotice, onRe
         {!current && live && <span className="sf-crew-meta">当前 v{live.revision} · {samples(live)}</span>}
       </div>
       {hasGates ? <details className="sf-crew-manual">
-        <summary>查看准入快照 {typeof policy.evaluatedAt === "string" && formatIso(policy.evaluatedAt, "minute")}</summary>
+        <summary>查看检查结果 {typeof policy.evaluatedAt === "string" && formatIso(policy.evaluatedAt, "minute")}</summary>
         {gates.map(([key, title]) => {
           const gate = record(rev.gatesJson?.[key]);
           return <div key={key} className="sf-crew-row sf-crew-log">
@@ -94,31 +94,31 @@ export function RevisionEvidence({ fn, rev, dirty, busy, setBusy, onNotice, onRe
             {typeof gate.detail === "string" && <span className="sf-crew-meta">{gate.detail}</span>}
           </div>;
         })}
-        <details><summary>原始证据</summary><pre className="sf-pre">{JSON.stringify(rev.gatesJson, null, 2)}</pre></details>
-      </details> : <span className="sf-crew-meta">暂无准入快照。发布时由服务器检查结构、规模、案例回放及无回归。</span>}
+        <details><summary>原始数据（JSON）</summary><pre className="sf-pre">{JSON.stringify(rev.gatesJson, null, 2)}</pre></details>
+      </details> : <span className="sf-crew-meta">暂无检查记录，发布时会自动校验。</span>}
       {rev.observedJson && Object.keys(rev.observedJson).length > 0 && <details className="sf-crew-manual">
-        <summary>查看实际观测记录</summary><pre className="sf-pre">{JSON.stringify(rev.observedJson, null, 2)}</pre>
+        <summary>查看测试数据</summary><pre className="sf-pre">{JSON.stringify(rev.observedJson, null, 2)}</pre>
       </details>}
-      {dirty && <span className="sf-crew-meta">请先保存修改，再对照已保存的版本记录试运行结果。</span>}
+      {dirty && <span className="sf-crew-meta">请先保存修改，再记录测试结果。</span>}
       {open && !dirty && (rollback || trialable) && <>
-        {rollback ? <p className="sf-crew-danger">将替换当前 v{live?.revision}，恢复 v{rev.revision} 的正文和适用边界，重置连续失败次数并重新上线。服务器将核验发布快照。</p> : <>
-          <p>仅记录已完成的真实执行，此处不会启动任务。{current ? "结果会影响连续失败次数和熔断状态。" : "候选版本试运行不影响线上熔断状态。"}</p>
-          <div className="sf-crew-row" role="group" aria-label="实际结果">
+        {rollback ? <p className="sf-crew-danger">回滚后将恢复为 v{rev.revision} 并重新发布，同时清零连续失败次数。</p> : <>
+          <p>仅登记测试结果，不会触发实际执行。{current ? "结果会影响连续失败次数，达到上限将自动暂停。" : "候选版本的结果不影响当前发布状态。"}</p>
+          <div className="sf-crew-row" role="group" aria-label="测试结果">
             {[true, false].map(ok => <button key={String(ok)} type="button" className={`sf-btn sf-btn-sm${result === ok ? " sf-btn-primary" : ""}`}
               aria-pressed={result === ok} disabled={busy} onClick={() => { setResult(ok); setConfirm(false); }}>{ok ? "成功" : "失败"}</button>)}
           </div>
-          <label className="sf-crew-field">执行 ID（选填，用于去重）
+          <label className="sf-crew-field">执行 ID（选填）
             <input className="sf-input" value={executionId} maxLength={200} disabled={busy}
               onChange={e => { setExecutionId(e.target.value); setConfirm(false); }}/>
           </label>
         </>}
-        <label className="sf-crew-field">{rollback ? "回滚原因（必填，将写入审计）" : "实测说明（选填）"}
+        <label className="sf-crew-field">{rollback ? "回滚原因（必填）" : "测试说明（选填）"}
           <textarea className="sf-textarea" rows={2} maxLength={rollback ? 500 : 200} value={note} disabled={busy}
             onChange={e => { setNote(e.target.value); setConfirm(false); }}/>
         </label>
         <div className="sf-crew-row">
-          <InlineConfirmButton label={actionLabel} confirmLabel={rollback ? `确认回滚 v${live?.revision} → v${rev.revision} 并上线`
-            : `确认记录 v${rev.revision} 实测${result ? "成功" : "失败"}`}
+          <InlineConfirmButton label={actionLabel} confirmLabel={rollback ? `确认回滚至 v${rev.revision} 并发布`
+            : `确认记录 v${rev.revision} 测试${result ? "成功" : "失败"}`}
             disabled={!valid} busy={busy} confirming={confirm} onConfirmingChange={setConfirm} onConfirm={submit}/>
         </div>
       </>}

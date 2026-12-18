@@ -53,7 +53,7 @@ export function AvatarPicker({ bot, value, onChange, busy, onBusy, disabled, chi
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const locked = disabled || busy;
-  const label = value === null ? "角色默认" : typeof value === "number" ? SUIT_NAMES[value] : "自定义图片";
+  const label = value === null ? "默认头像" : typeof value === "number" ? SUIT_NAMES[value] : "自定义图片";
   useEffect(() => {
     alive.current = true;
     return () => {
@@ -92,7 +92,7 @@ export function AvatarPicker({ bot, value, onChange, busy, onBusy, disabled, chi
   };
   const axis = source.current && (source.current.width > source.current.height ? "左右" : "上下");
   return (
-    <section className="sf-avatar" aria-label="角色头像" aria-busy={busy} data-dragging={dragging}
+    <section className="sf-avatar" aria-label="头像" aria-busy={busy} data-dragging={dragging}
       onDragOver={(event) => {
         if (!event.dataTransfer.types.includes("Files")) return;
         event.preventDefault();
@@ -118,11 +118,11 @@ export function AvatarPicker({ bot, value, onChange, busy, onBusy, disabled, chi
         </span>
         {children ?? <div>
           <h3>{bot.name}</h3>
-          <span className="sf-crew-meta">选择潜水服，或拖入、粘贴自己的图片。</span>
+          <span className="sf-crew-meta">选择内置头像，或拖入、粘贴图片。</span>
         </div>}
       </div>
       <div className="sf-crew-row sf-crew-apart">
-        <strong role="status">角色头像 · {busy ? "读取中…" : label}</strong>
+        <strong role="status">头像 · {busy ? "读取中…" : label}</strong>
         <div className="sf-crew-row">
           <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" disabled={locked || value === null}
             onClick={() => pick(null)}>恢复默认</button>
@@ -157,7 +157,7 @@ export function AvatarPicker({ bot, value, onChange, busy, onBusy, disabled, chi
           </label>
         ))}
       </div>
-      <span className="sf-crew-meta">支持 PNG、JPG、WebP，最大 8 MB。头像仅保存在当前浏览器，不跨设备同步。</span>
+      <span className="sf-crew-meta">支持 PNG、JPG、WebP（最大 8 MB），仅保存在本地浏览器。</span>
       {error && <Feedback tone="danger" message={error} onDismiss={() => setError(null)} />}
     </section>
   );
@@ -171,7 +171,7 @@ export function EditAvatar({ bot, onClose }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   return (
-    <SfGlassModal open title="更换头像" coord="BOT.AVATAR" width={560} onClose={onClose}
+    <SfGlassModal open title="更换头像" width={560} onClose={onClose}
       footer={<>
         <button type="button" className="sf-btn sf-btn-sm sf-btn-ghost" onClick={onClose}>取消</button>
         <button type="button" className="sf-btn sf-btn-sm sf-btn-primary" disabled={busy} onClick={() => {
