@@ -64,13 +64,13 @@ function messageDeliveryError(msg: RoomMessageView): string | null {
     const t = raw as Record<string, unknown>;
     const st = String(t.status ?? "");
     if (st === "queued" || st === "delivered") continue;
-    const text = typeof t.reason === "string" && t.reason.trim() ? t.reason.trim() : typeof t.code === "string" && t.code.trim() ? t.code.trim() : "";
+    const text = typeof t.reason === "string" && t.reason.trim() ? t.reason.trim() : "";
     if (text) parts.push(`${String(t.botName ?? "目标")}：${text}`);
   }
   if (reason) return reason;
   if (parts.length > 0) return [...new Set(parts)].join("；");
-  if (msg.deliveryStatus === "pending") return "尚未收到投递回执（投递仍在等待 dispatcher 处理）";
-  if (msg.deliveryStatus === "recorded") return "消息仅留痕，未匹配到可唤醒的负责人会话";
+  if (msg.deliveryStatus === "pending") return "消息尚未发送，请稍候";
+  if (msg.deliveryStatus === "recorded") return "已记录消息，未找到可通知的负责人会话";
   return null;
 }
 
@@ -326,7 +326,7 @@ export async function tryHandleProjectsPatrolRoutes(rctx: RouteContext): Promise
       if (!okDelivery) {
         rctx.sendJson(502, false, data, {
           code: "NUDGE_DELIVERY_FAILED",
-          message: data.lastError ?? `关键成果催办未送达（${data.deliveryStatus}），不宣称已送达`,
+          message: data.lastError ?? "关键成果催办未送达",
         });
         return true;
       }

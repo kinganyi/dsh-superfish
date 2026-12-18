@@ -362,7 +362,7 @@ export class QuestionRouterController {
         const escalated = this.engine.escalateQuestionTicket({
           ticketId: ticket.ticketId,
           target: "human",
-          leaderContext: `等待上级负责人答复已超时（${Math.round(this.pendingTimeoutMs / 1000)}s），已自动升级为人类必答并释放挂起状态。`,
+          leaderContext: "上级负责人超时未答复，已转交由你处理。",
           actorKind: "worker",
           actorId: "question-waterfall",
         });
@@ -429,15 +429,15 @@ export class QuestionRouterController {
 
     const targetLabel =
       route.action === "escalate_to_pm"
-        ? `项目经理 · ${route.targetBotName ?? "PM"}`
+        ? (route.targetBotName ? `项目经理 · ${route.targetBotName}` : "项目经理")
         : (route.targetBotName ?? "团队负责人");
     const nextEscalateHint =
       route.action === "escalate_to_pm"
-        ? `若需人类最终拍板，请调用 superfish_escalate_question(ticketId="${ticketId}", target="human")。`
+        ? `若需用户最终确认，请调用 superfish_escalate_question(ticketId="${ticketId}", target="human")。`
         : `若无法定夺或涉及总目标/跨线决策，请调用 superfish_escalate_question(ticketId="${ticketId}", target="pm" 或 "human")。`;
 
     const summary = questions.map((q) => `- [${q.id}] ${q.question}`).join("\n");
-    const text = `[SuperFish 提问路由 · ${targetLabel}] 下级执行会话发来提问（单号 ${ticketId}），执行已暂停等待答复：\n${summary}\n若您可直接裁决，请调用 superfish_answer_question；${nextEscalateHint}`;
+    const text = `[SuperFish 提问路由 · ${targetLabel}] 下级执行会话发来提问（单号 ${ticketId}），执行已暂停等待答复：\n${summary}\n若可直接答复，请调用 superfish_answer_question；${nextEscalateHint}`;
 
     // 1. Prefer exact live online agent steer
     try {
@@ -548,7 +548,7 @@ export class QuestionRouterController {
                 content: [
                   {
                     type: "text",
-                    text: `[SuperFish 升级工单 · 项目经理] 工作线负责人将提问单 ${res.data.ticketId} 升级给您把关：\n${summary}\n背景说明：${params.leaderContext}${params.recommendation ? `\n建议方案：${params.recommendation}` : ""}\n请调用 superfish_answer_question 答复，或 superfish_escalate_question(target="human") 升级给人类所有者。`,
+                    text: `[SuperFish 升级工单 · 项目经理] 工作线负责人将提问单 ${res.data.ticketId} 升级给你把关：\n${summary}\n背景说明：${params.leaderContext}${params.recommendation ? `\n建议方案：${params.recommendation}` : ""}\n请调用 superfish_answer_question 答复，或 superfish_escalate_question(target="human") 升级给用户。`,
                   },
                 ],
               });
@@ -556,17 +556,17 @@ export class QuestionRouterController {
               notifyReason = undefined;
             }
           } else if (!notifyReason) {
-            notifyReason = pmMember ? "PM 岗位尚未绑定可唤醒会话" : "项目尚未指派活跃项目经理（PM）";
+            notifyReason = pmMember ? "项目经理尚未创建会话" : "项目尚未指派项目经理";
           }
-        } catch (err) {
+        } catch {
           if (!notifyReason) {
-            notifyReason = err instanceof Error ? err.message : String(err);
+            notifyReason = "通知项目经理失败，请稍后重试";
           }
         }
       }
 
       if (!notifiedPm && !notifyReason) {
-        notifyReason = "无活跃项目经理或可唤醒宿主会话";
+        notifyReason = "没有可通知的项目经理会话";
       }
     }
 

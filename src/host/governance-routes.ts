@@ -162,15 +162,15 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
       gctx.sendJson(400, false, null, {
         code: roleRaw ? "INVALID_ROLE" : "ROLE_REQUIRED",
         message: roleRaw
-          ? `不支持的项目岗位角色：${roleRaw}（仅支持 pm / leader / worker）`
-          : "岗位角色必填：必须同时提供 Bot、会话名和角色（pm / leader / worker）",
+          ? "不支持该岗位角色，请重新选择"
+          : "请填写 BOT、会话名和岗位角色",
       });
       return true;
     }
     if (!steeringDispatcher) {
       gctx.sendJson(503, false, null, {
         code: "DISPATCHER_UNAVAILABLE",
-        message: "宿主会话编排器未就绪，无法完成三要素强校验与原生会话绑定",
+        message: "会话服务暂未就绪，请稍后重试",
       });
       return true;
     }
@@ -266,7 +266,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (!steeringDispatcher) {
       gctx.sendJson(503, false, null, {
         code: "DISPATCHER_UNAVAILABLE",
-        message: "宿主会话编排器未就绪，无法拉起原生会话",
+        message: "会话服务暂未就绪，请稍后重试",
       });
       return true;
     }
@@ -285,7 +285,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (!member) {
       gctx.sendJson(404, false, null, {
         code: "MEMBERSHIP_NOT_FOUND",
-        message: `未找到活跃岗位记录：${seg[3]!}`,
+        message: "未找到该岗位成员",
       });
       return true;
     }
@@ -342,7 +342,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (!steeringDispatcher) {
       gctx.sendJson(503, false, null, {
         code: "DISPATCHER_UNAVAILABLE",
-        message: "宿主会话编排器未就绪，无法唤醒会话",
+        message: "会话服务暂未就绪，请稍后重试",
       });
       return true;
     }
@@ -354,7 +354,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     const b = bodyRes.body;
     const text = String(b.prompt ?? b.text ?? b.message ?? "").trim();
     if (!text) {
-      gctx.sendJson(400, false, null, { code: "EMPTY_PROMPT", message: "唤醒提示词不能为空" });
+      gctx.sendJson(400, false, null, { code: "EMPTY_PROMPT", message: "请输入要发送的内容" });
       return true;
     }
 
@@ -367,14 +367,14 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (!member) {
       gctx.sendJson(404, false, null, {
         code: "MEMBERSHIP_NOT_FOUND",
-        message: `未找到活跃岗位记录：${seg[3]!}`,
+        message: "未找到该岗位成员",
       });
       return true;
     }
     if (!member.hostSessionId) {
       gctx.sendJson(400, false, null, {
         code: "NO_BOUND_SESSION",
-        message: "该岗位尚未绑定宿主会话，请先点击拉起会话",
+        message: "该岗位尚未创建会话，请先创建会话",
       });
       return true;
     }
@@ -524,7 +524,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (!room) {
       gctx.sendJson(404, false, null, {
         code: "STEERING_ROOM_NOT_FOUND",
-        message: "该项目尚未初始化项目推进组房间",
+        message: "项目推进组尚未创建",
       });
       return true;
     }
@@ -615,7 +615,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (!steeringDispatcher) {
       gctx.sendJson(503, false, null, {
         code: "DISPATCHER_UNAVAILABLE",
-        message: "宿主会话编排器未就绪，无法重试投递",
+        message: "会话服务暂未就绪，请稍后重试",
       });
       return true;
     }
@@ -628,7 +628,7 @@ export async function tryHandleGovernanceRoute(gctx: GovernanceRouteContext): Pr
     if (!msgRes.ok || !msgRes.data) {
       gctx.sendJson(404, false, null, {
         code: "MESSAGE_NOT_FOUND",
-        message: `未找到项目推进组消息：${seg[3]!}`,
+        message: "未找到该消息",
       });
       return true;
     }
