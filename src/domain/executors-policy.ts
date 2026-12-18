@@ -393,13 +393,12 @@ function matchesPolicy(p: PolicyView, input: SixLayerPolicyInput): boolean {
   return true;
 }
 
-/**
- * Deterministic 6-layer fail-closed policy evaluation.
- */
-export function evaluateSixLayerPolicy(
+/** Shared identity and explicit-deny checks. A null result NEVER constitutes a grant.
+ * Callers must still prove authorization, e.g. a live, scoped project membership and link. */
+export function policyVeto(
   policies: readonly PolicyView[],
   input: SixLayerPolicyInput,
-): SixLayerPolicyVerdict {
+): SixLayerPolicyVerdict | null {
   const now = input.nowIso ?? nowIso();
   const actorId = input.actorId.trim();
 
@@ -423,10 +422,8 @@ export function evaluateSixLayerPolicy(
     };
   }
 
-  const active = policies.filter((p) => isPolicyActive(p, now));
-
   // Layer 2: Explicit DENY overrides every allow (including human owner)
-  const denyMatch = active.find((p) => p.effect === "deny" && matchesPolicy(p, input));
+  const denyMatch = policies.find((p) => p.effect === "deny" && isPolicyActive(p, now) && matchesPolicy(p, input));
   if (denyMatch) {
     return {
       allowed: false,
@@ -436,6 +433,20 @@ export function evaluateSixLayerPolicy(
       requiresHumanGate: false,
     };
   }
+
+  return null;
+}
+
+/** Deterministic 6-layer fail-closed policy evaluation. */
+export function evaluateSixLayerPolicy(
+  policies: readonly PolicyView[],
+  input: SixLayerPolicyInput,
+): SixLayerPolicyVerdict {
+  const now = input.nowIso ?? nowIso();
+  const veto = policyVeto(policies, { ...input, nowIso: now });
+  if (veto) return veto;
+  const actorId = input.actorId.trim();
+  const active = policies.filter((p) => isPolicyActive(p, now));
 
   // Layer 4 pre-check: capability tier restriction
   if (input.capabilityTier === "restricted" && MUTATING_OR_EXEC_RE.test(input.capability)) {

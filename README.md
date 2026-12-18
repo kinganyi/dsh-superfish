@@ -116,7 +116,7 @@ flowchart TB
       direction TB
       L1["L1 对话现场<br/>Action Cards · 会话面板 · 侧栏角标"]
       L2["L2 五页控制台 · Soundings 主页<br/>React 客户端"]
-      Host["宿主能力缝<br/>25 个 superfish_* 工具 · /superfish/api 路由 · 上下文注入 · 会话事件 · 写面守卫"]
+      Host["宿主能力缝<br/>26 个 superfish_* 工具 · /superfish/api 路由 · 上下文注入 · 会话事件 · 写面守卫"]
       App["应用编排<br/>推进小组调度 · 会话运行时 · 分析循环 · AI 任务队列 · 效果 Outbox · 宿主适配器"]
       Dom["领域内核 SuperfishEngine<br/>BOT × 职能 · 项目治理 · 记忆 · 语料 · 演化决策 · 两跳溯源"]
       DB[("control.sqlite<br/>memory.sqlite<br/>corpus.sqlite + Corpus Worker")]
@@ -143,6 +143,14 @@ flowchart TB
 更细的分层、每层职责、各能力的模块与数据表对照、权限模型见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
 
 ---
+
+## 2.11.0 预览功能
+
+- 在「项目跟进 → 项目资料」找设备、工作区、依赖、文档、服务和产出。可以直接引用知识库、项目记忆、目标文档和交付物，在来源变更时核对更新。
+- 在「知识记忆 → 密码与凭证」保存单份凭据。按项目关联，指定允许访问的成员会话，或选择整个项目共享。密码和密钥由 Windows 当前用户加密保护，账号和说明属于可检索元数据。
+- 绑定项目的会话可收录明确且可复用的位置与凭据，AI 提交的建议和有歧义的内容进入待确认。获授权会话能读取单条明文，内容可能进入模型及 DSH 历史。
+
+详见[项目资料与密码凭证使用、合入和回退说明](./docs/PROJECT-LIBRARY.md)。
 
 ## 安装与上手
 
@@ -185,7 +193,7 @@ dsh plugin --profile desktop add ./dsh-superfish
 
 ## 工程与质量
 
-- **29 组验证脚本 + 5 项共享门禁**（共 63 项）由 `verify-all` 调度，在系统 Node 与 DSH Electron 内置 Node 两套运行时上各跑一遍（最近一次完整记录：63/63 全绿）。
+- `verify-all` 在系统 Node 和 DSH Electron 内置 Node 上各运行 32 组验证脚本，另有 5 项共享门禁，共 69 项。
 - 静态架构边界检查 `boundary-check.mjs`；`typecheck`（tsc 6，0 错误）；`build` + 产物指纹对齐 `build-artifact-check`（防「跑旧码假绿」）。
 - 测试要求「可失败」：先注入坏输入证明判据会变红，再看未变异时全绿；所有测试在临时目录隔离运行，不碰生产库。
 
@@ -199,9 +207,9 @@ node scripts/verify-all.mjs
 
 ## 项目状态与路线
 
-- 当前版本 **2.10.0**，已发布到 [npm](https://www.npmjs.com/package/dsh-superfish)（MIT）。
+- 本分支版本 **2.11.0** 待集成，上一版本 **2.10.0** 已发布到 [npm](https://www.npmjs.com/package/dsh-superfish)（MIT）。
 - 2.10.0 新增：全新空库首次启动自动出厂预置——9 个 BOT（超级肥鱼 + 8 个岗位）、9 份职能、4 个执行器入口、8 个模型决策器与后台任务预算 20，开箱即可使用。
-- 活跃开发中（v3.1 反馈迭代）；版本号 2.9.x 为当前发布口径，功能集对应 v3.1。
+- 活跃开发中，功能集沿用 v3.1。
 - 规划中：开箱即用的演示数据与新手上手指引。
 
 ## 参与贡献与反馈

@@ -569,7 +569,8 @@ await test("T2. Phase C1 superfish_remember closed loop, supersedes atomicity, 2
       outbox: handle.outbox,
     });
     assert.equal(all22.length, 25, `Expected 25 native tools, got ${all22.length}`);
-    assert.equal(host.registeredTools.size, 25);
+    assert.equal(host.registeredTools.size, 26);
+    validateToolWithRealHost(host.registeredTools.get("superfish_project_resource"));
     assert.ok(all22.some((d) => d.name === "superfish_record_function_outcome"), "outcome tool must be present");
     assert.equal(handle.toolRegistrationErrors.length, 0);
     for (const def of all22) {

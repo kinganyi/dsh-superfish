@@ -155,16 +155,7 @@ export function formatKrBytes(bytes: number | null | undefined): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function formatKrTime(iso: string | null | undefined): string {
-  if (!iso) return "";
-  const ms = Date.parse(iso);
-  if (!Number.isFinite(ms)) return iso;
-  try {
-    return new Date(ms).toLocaleString("zh-CN", { hour12: false });
-  } catch {
-    return iso;
-  }
-}
+export { formatLocalTime as formatKrTime } from "../../utils/format.ts";
 
 /** ISO instant → value for `<input type="datetime-local">` (local time, minute precision). */
 export function krIsoToLocalInput(iso: string | null | undefined): string {

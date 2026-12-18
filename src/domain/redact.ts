@@ -14,6 +14,17 @@ export interface RedactRule {
 export const DEFAULT_MAX_CORPUS_CHARS = 200_000;
 export const DEFAULT_MAX_META_CHARS = 1_024;
 
+// Keep assignment recognition and corpus filtering in sync. Credential capture only
+// accepts a subset of these matches, while redaction also protects short values,
+// quoted spaces, mixed Chinese/English labels and missing closing quotes.
+export const TOKEN_LABEL = /(?:\b[A-Za-z_][A-Za-z0-9_]{0,63})?(?:api[ _-]?key|access[ _-]?token|token|secret|密钥|令牌)/i;
+export const PASSWORD_LABEL = /(?:password|passwd|pwd|密码|口令)/i;
+export function credentialAssignment(label: RegExp): RegExp {
+  const sep = /["']?[ \t]*(?:(?:是|为)(?:[ \t]*[=:：])?|[=:：]|\bis\b)[ \t]*(?:\r?\n[ \t]*)?/;
+  const value = /(?:"[^"\r\n]*"?|'[^'\r\n]*'?|“[^”\r\n]*”?|‘[^’\r\n]*’?|\x60[^\x60\r\n]*\x60?|[^\s"'“‘\x60]+)/;
+  return new RegExp("(" + label.source + ")" + sep.source + "(" + value.source + ")", "ig");
+}
+
 /**
  * 11 ordered credential redaction rules.
  * Always executed in order; every match is replaced with `〔已脱敏:<ruleName>〕`.
@@ -57,11 +68,11 @@ export const REDACT_RULES: readonly RedactRule[] = Object.freeze([
   }),
   Object.freeze({
     name: "token_env",
-    pattern: /\b[A-Za-z0-9_]*(?:token|secret|api[_-]?key)["']?\s*[=:：]\s*["']?[^\s"'`,;}\])]{6,}/gi,
+    pattern: credentialAssignment(TOKEN_LABEL),
   }),
   Object.freeze({
     name: "password",
-    pattern: /(?:password|passwd|pwd|密码|口令)["']?\s*[=:：]\s*["']?[^\s"'`,;}\])]{4,}/gi,
+    pattern: credentialAssignment(PASSWORD_LABEL),
   }),
 ]);
 

@@ -29,6 +29,7 @@ import {
   type WebServerLike,
   type WebServerPeerLike,
 } from "./route-helpers.ts";
+import { tryHandleLibraryRoutes } from "./routes/library-routes.ts";
 import { tryHandleHomeRoutes } from "./routes/home-routes.ts";
 import { tryHandleAttentionRoutes } from "./routes/attention-routes.ts";
 import { tryHandleBotsFunctionsRoutes } from "./routes/bots-functions-routes.ts";
@@ -64,6 +65,7 @@ const READONLY_POST_PATHS: ReadonlySet<string> = new Set([
 type DomainRouteHandler = (rctx: RouteContext) => Promise<boolean>;
 
 const DOMAIN_ROUTES: readonly DomainRouteHandler[] = [
+  tryHandleLibraryRoutes,
   tryHandleHomeRoutes,
   tryHandleGovernanceRoute,
   tryHandleProjectsKrRoutes,

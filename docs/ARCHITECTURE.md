@@ -23,7 +23,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 | 层 | 目录 | 职责 |
 |---|---|---|
 | **客户端** | `src/client/**` | React 渲染进程：L1 对话现场轻触点、L2 五页控制台、Soundings 主页、双脑图谱、两跳溯源抽屉 |
-| **宿主能力缝** | `src/host/**` | Cordis 插件入口 `apply()`、25 个 `superfish_*` 原生工具、`/superfish/api/*` 路由、上下文注入（开场注入包）、会话事件订阅、写面守卫、Action Cards、技能暴露 |
+| **宿主能力缝** | `src/host/**` | Cordis 插件入口 `apply()`、26 个 `superfish_*` 原生工具、`/superfish/api/*` 路由、上下文注入（开场注入包）、会话事件订阅、写面守卫、Action Cards、技能暴露 |
 | **应用编排** | `src/app/**` | 推进小组调度器、会话运行时、分析运行器与自动循环、AI 任务队列、效果 Outbox、语料采集/回填/分层调度器、5 个宿主适配器、Companion 服务 |
 | **领域内核** | `src/domain/**` | `SuperfishEngine` 聚合根（纯逻辑、零宿主依赖、零数据库构造）：BOT × 职能、项目治理、KR、巡检、记忆、语料、演化决策、两跳溯源、认知图谱 |
 | **存储** | `src/storage/**` | 唯一 `node:sqlite` 入口、三库迁移、目录锁、版本化文件原语、存储迁移、单写语料 Worker |
@@ -163,17 +163,25 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 
 机制：owner-only 路由、no-store、请求体上限 256 KiB、`requestId + previousId` 幂等与 409 陈旧写入保护；本机查询（不调模型、不发资料）走整句锚定的本地检索；带上下文需显式开关并显示来源；记录修订保留版本，删除即清索引。
 
+### 项目资料与凭据
+
+- `src/domain/library.ts` 定义条目、来源、权限和操作。应用层 `LibraryService` 处理来源解析、查重、版本校验、项目共享和会话授权。权限层复用 `policyVeto` 处理身份和显式拒绝，另行要求花名册和条目授权。
+- `LibraryStore` 在控制库内幂等初始化四张扩展表。密文只放当前记录，修订和访问记录不含密钥。引用通过源 ID 解析，查询知识库及项目记忆时只读元数据。项目删除联动由 `M1ProjectsStore` 在同一事务执行。
+- `library-capture.ts` 从实时用户消息识别候选，工具 `superfish_project_resource` 的调用身份取自宿主。面板走独立 owner 路由，禁止前端共享缓存。加解密由 `src/host/project-secret.ts` 提供，应用层不依赖具体平台。
+- 见[权限边界、数据生命周期、部署和回退](./PROJECT-LIBRARY.md)。
+
 ### 4.8 能力缝：工具、路由、通知与外部执行器
 
-**25 个 `superfish_*` 原生工具**：
+**26 个 `superfish_*` 原生工具**：
 
+- 项目资料与凭据使用 `superfish_project_resource`，启动时依赖资料服务成功初始化。
 - 记忆与语料：`superfish_remember`、`superfish_search_corpus`、`superfish_ingest_corpus_turn`
 - 职能与分析：`superfish_record_function_outcome`、`superfish_pull_analysis_batch`、`superfish_report_analysis_batch`
 - 项目与 KR：`superfish_get_project_roster`、`superfish_assign_project_role`、`superfish_bind_project_root`、`superfish_manage_project`、`superfish_propose_goal_change`、`superfish_propose_key_result`、`superfish_submit_kr_delivery`、`superfish_patrol_project`、`superfish_respond_patrol_followup`
 - 推进小组与提问：`superfish_post_steering`、`superfish_read_steering`、`superfish_answer_question`、`superfish_escalate_question`、`superfish_notify`
 - 会话编排：`superfish_session_list`、`superfish_session_spawn`、`superfish_session_status`、`superfish_session_wake`、`superfish_spawn_project_session`
 
-**12 个路由模块**（`src/host/routes/*`）：`projects-routes`、`projects-kr-routes`、`projects-patrol-routes`、`bots-functions-routes`、`memory-vault-routes`、`corpus-ingest-routes`、`corpus-storage-routes`、`evolution-analysis-routes`、`sessions-rooms-routes`、`attention-routes`、`home-routes`、`settings-executors-routes`；写操作与敏感读一律 owner 强鉴权，四格留痕。
+**13 个路由模块**（`src/host/routes/*`）：`projects-routes`、`projects-kr-routes`、`projects-patrol-routes`、`bots-functions-routes`、`memory-vault-routes`、`corpus-ingest-routes`、`corpus-storage-routes`、`evolution-analysis-routes`、`sessions-rooms-routes`、`attention-routes`、`home-routes`、`library-routes`、`settings-executors-routes`；写操作与敏感读一律 owner 强鉴权，四格留痕。
 
 另有 `channel-notifier.ts`（渠道通知，受外发策略约束）、`external-executor-runner.ts`（外部执行器，受控写）、`llm-runtime-helper.ts`（走宿主 `ctx.llm`，不内置密钥）。
 
@@ -216,7 +224,7 @@ node scripts/typecheck.mjs          # tsc 6 严格类型检查
 node scripts/build.mjs              # tsdown 三入口打包 + 写入 lib/build-stamp.json
 node scripts/build-artifact-check.mjs  # 产物指纹与源码对齐
 node scripts/boundary-check.mjs     # 五条硬边界静态守卫
-node scripts/verify-all.mjs         # 全量门禁（29 组验证脚本 + 5 项共享门禁 = 63 项，双运行时）
+node scripts/verify-all.mjs         # 全量门禁（32 组验证脚本 × 2 + 5 项共享门禁 = 69 项，双运行时）
 ```
 
 - `verify-all.mjs` 在**系统 Node** 与 **DSH Electron 自带 Node** 两个运行时上分别跑，缺第二运行时默认 fail-closed。

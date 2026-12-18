@@ -35,8 +35,9 @@ import { MemoryReader } from "./memory/MemoryReader.tsx";
 import { VaultLedger } from "./memory/VaultLedger.tsx";
 import { VaultTrashPanel } from "./memory/VaultTrashPanel.tsx";
 import { atlasStyles } from "./memory/atlasStyles.ts";
+import { CredentialLibrary } from "./projects/ProjectLibrary.tsx";
 
-type CortexView = "graph" | "vault" | "memories" | "ops" | "trash";
+type CortexView = "graph" | "vault" | "memories" | "credentials" | "ops" | "trash";
 type BatchSourceKind = "feishu" | "markdown" | "ai_ingest";
 type MemVisibilityFilter = "all" | "ai" | "human";
 
@@ -154,6 +155,8 @@ const DEFAULT_INGEST_PATH = "inbox/飞书笔记.md";
 export function MemoryVaultPage(props: {
   /** Keep-alive gate: a hidden page issues zero requests. */
   readonly isActive?: boolean;
+  readonly requestedCredential?: string;
+  readonly clearRequest?: (value: undefined) => void;
   readonly onInspectProvenance: (kind: string, id: string) => void;
   readonly onOpenSearch: () => void;
   readonly onNavigateTab?: (tab: "projects" | "memory" | "bots" | "evolution" | "settings") => void;
@@ -759,6 +762,22 @@ export function MemoryVaultPage(props: {
     </>
   );
 
+  const [credentialId, setCredentialId] = useState<string>();
+  const { requestedCredential, clearRequest } = props;
+  useEffect(() => {
+    if (!isActive || !requestedCredential) return;
+    let canceled = false;
+    void flushReader().then(ok => {
+      if (canceled) return;
+      clearRequest?.(undefined);
+      if (!ok) return;
+      setFocus(false);
+      setCredentialId(requestedCredential);
+      setView("credentials");
+    });
+    return () => { canceled = true; };
+  }, [isActive, requestedCredential, clearRequest, flushReader]);
+
   const switchView = (next: CortexView): void => {
     if (next === view) return;
     void (async () => {
@@ -766,6 +785,7 @@ export function MemoryVaultPage(props: {
         if (!(await flushReader())) return;
       }
       setFocus(false);
+      setCredentialId(undefined);
       setView(next);
     })();
   };
@@ -776,6 +796,7 @@ export function MemoryVaultPage(props: {
     ["vault", "个人知识库", docsQuery.data?.length],
     ["memories", "AI记忆库", memoriesQuery.data?.length],
     ["graph", "双脑图谱", undefined],
+    ["credentials", "密码与凭证", undefined],
     ["ops", "断链与入库", brokenCount],
     ["trash", "回收站", trashQuery.data?.length],
   ] as const;
@@ -786,7 +807,8 @@ export function MemoryVaultPage(props: {
   return (
     <div className="sf-page sf-atlas">
       <style>{atlasStyles}</style>
-      <Seascape zone="brain" title="知识记忆" subtitle={enrichedTitle} actions={
+      <Seascape zone="brain" title={view === "credentials" ? "密码与凭证" : "知识记忆"}
+        subtitle={view === "credentials" ? "密钥由当前 Windows 用户加密保管。项目只保存引用。" : enrichedTitle} actions={view !== "credentials" &&
         <>
           <button type="button" className="sf-btn sf-btn-sm" onClick={openNewDoc}>
             <AtlasIcon name="doc" />新建文档
@@ -804,12 +826,12 @@ export function MemoryVaultPage(props: {
           {tabs.map(([id, label, count]) => (
             <button type="button" role="tab" key={id} aria-selected={view === id} className="sf-tab"
               onClick={() => switchView(id)}>
-              <AtlasIcon name={id} />{label}
-              {id !== "graph" && <span className={id === "ops" && count ? "atlas-issue" : "atlas-count"}>{count ?? "–"}</span>}
+              <AtlasIcon name={id === "credentials" ? "privacy" : id} />{label}
+              {id !== "graph" && id !== "credentials" && <span className={id === "ops" && count ? "atlas-issue" : "atlas-count"}>{count ?? "–"}</span>}
             </button>
           ))}
         </div>
-        <div className="atlas-row">
+        {view !== "credentials" && <div className="atlas-row">
           <button type="button" className="sf-btn sf-btn-ghost sf-btn-sm" onClick={onOpenSearch} title="联合检索">
             <AtlasIcon name="search" /> 联合检索
           </button>
@@ -817,7 +839,7 @@ export function MemoryVaultPage(props: {
             onClick={() => void runVaultReconcile(true)} title="核对知识库与本地磁盘，处理缺失文档">
             <AtlasIcon name="disk" /> <BusyLabel busy={reconciling} pending="对账中…">盘面对账</BusyLabel>
           </button>
-        </div>
+        </div>}
       </div>
 
       {!healOpen && error && <ErrorBanner {...error} retryLabel="重新读取" onDismiss={() => setError(null)} onRetry={() => {
@@ -828,7 +850,8 @@ export function MemoryVaultPage(props: {
         if (view === "trash") void refreshTrash();
       }} />}
       {!healOpen && notice && <Feedback key={notice.id} tone="ok" message={notice.message} onDismiss={() => setNotice(null)} />}
-      {showHealBanner && (
+      {view === "credentials" && isActive && <CredentialLibrary itemId={credentialId} />}
+      {view !== "credentials" && showHealBanner && (
         <div className="atlas-split sf-alert-strip" data-tone="warn" role="status">
           <div>
             <strong>{vaultRootMissing ? "知识库托管目录在磁盘上不存在" : `${missingVaultDocs.length} 篇文档已从磁盘缺失`}</strong>
@@ -1004,7 +1027,7 @@ export function MemoryVaultPage(props: {
         />
       )}
 
-      {onNavigateTab && <div className="atlas-row atlas-meta">
+      {view !== "credentials" && onNavigateTab && <div className="atlas-row atlas-meta">
         相关工作区
         <button type="button" className="atlas-wiki" onClick={() => onNavigateTab("bots")}>职能库 ↗</button>
         <button type="button" className="atlas-wiki" onClick={() => onNavigateTab("evolution")}>进化分诊 ↗</button>

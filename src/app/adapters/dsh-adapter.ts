@@ -546,6 +546,16 @@ export function extractDshLiveEvent(
   }
 
   if (eventType === "assistant/message") {
+    // DSH rc.4 wraps assistant messages. Correlate only library calls here;
+    // neither their arguments nor previously uncollected text enter the memo.
+    const nested = data.message as Record<string, unknown> | undefined;
+    if (Array.isArray(nested?.content) && options.toolCallCache) {
+      for (const part of nested.content) {
+        if (part?.type !== "tool-call" || part.name !== "superfish_project_resource") continue;
+        const id = readNonEmptyStr(part.id) ?? readNonEmptyStr(part.toolCallId);
+        if (id) options.toolCallCache.set(id, { toolName: part.name });
+      }
+    }
     const rawContent = data.content;
     let partIdx = 0;
 
@@ -661,7 +671,7 @@ export function extractDshLiveEvent(
             ?? "unknown_tool";
           const args = block.input ?? block.args ?? block.arguments;
           if (callId && options.toolCallCache) {
-            options.toolCallCache.set(callId, { toolName, args });
+            options.toolCallCache.set(callId, toolName === "superfish_project_resource" ? { toolName } : { toolName, args });
           }
         }
       }
@@ -692,8 +702,10 @@ export function extractDshLiveEvent(
       };
     }
 
+    const nested = data.message as Record<string, unknown> | undefined;
     const callId =
       readNonEmptyStr(data.toolCallId)
+      ?? readNonEmptyStr(nested?.toolCallId)
       ?? readNonEmptyStr(data.callId)
       ?? readNonEmptyStr(data.id);
     const cached = callId ? options.toolCallCache?.get(callId) : undefined;
@@ -702,6 +714,16 @@ export function extractDshLiveEvent(
       ?? readNonEmptyStr(data.name)
       ?? cached?.toolName
       ?? "unknown_tool";
+
+    // Never summarize a library operation. The host's result can include a
+    // revealed value and error summaries may echo a malformed argument. This
+    // applies equally to live events and replay from the DSH session log.
+    if (toolName === "superfish_project_resource" || cached?.toolName === "superfish_project_resource") {
+      return {
+        segments: [], shadowLocs: [], replacedRange: null, titleUpdate: null, cwdUpdate: null,
+        skippedReason: "private_library_tool",
+      };
+    }
 
     const isError =
       data.isError === true

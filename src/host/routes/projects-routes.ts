@@ -125,7 +125,12 @@ export async function tryHandleProjectsRoutes(rctx: RouteContext): Promise<boole
   }
 
   if (method === "GET" && seg.length === 2 && seg[0] === "projects" && SAFE_ID_RE.test(seg[1]!)) {
-    await rctx.respondDomain(deps.engine.getProjectDetail(seg[1]!));
+    const result = deps.engine.getProjectDetail(seg[1]!);
+    // Reuse the existing live refresh. No records, titles or account fields in the project cache.
+    if (result.ok && deps.library && isOwner) {
+      const libraryPending = deps.library.pending(result.data.project.projectId);
+      await rctx.respondDomain({ ...result, data: { ...result.data, libraryPending } });
+    } else await rctx.respondDomain(result);
     return true;
   }
 

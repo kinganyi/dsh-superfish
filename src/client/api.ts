@@ -280,6 +280,7 @@ export interface ProjectRosterDto {
 export type ProjectPatrolReportDto = import("../domain/projects.ts").ProjectPatrolReport;
 
 export interface ProjectDetailDto {
+  readonly libraryPending?: number;
   readonly project: ProjectSummaryDto;
   readonly goalDoc: (DocRecordDto & {
     readonly content: string;
@@ -1366,7 +1367,7 @@ export async function fetchSuperfish<T>(
   const { timeoutMs: explicitTimeoutMs, ...requestInit } = init ?? {};
   const method = (requestInit.method ?? "GET").toUpperCase();
   // Private conversations and archive downloads never enter the shared renderer SWR cache.
-  if (path === "/companion" || path.startsWith("/companion/")) {
+  if (/^\/(?:companion|library)(?:[/?]|$)/.test(path)) {
     return executeSuperfishRequest<T>(path, requestInit, explicitTimeoutMs);
   }
   const isReadRequest = method === "GET";
