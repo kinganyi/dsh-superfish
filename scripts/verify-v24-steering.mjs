@@ -3197,9 +3197,13 @@ await test("T22. Mutation self-proof: bypassing model preflight or mapping {acce
     const runCopy = (label, mutate, only) => {
       const dir = join(root, label);
       mkdirSync(join(dir, "scripts"), { recursive: true });
+      // T20 now cross-checks the shipped bundle against the canonical DELIVERY_STATUS_META labels,
+      // so the isolated copy needs that one source module as well as lib/ and scripts/.
+      mkdirSync(join(dir, "src", "client"), { recursive: true });
       cpSync(join(PLUGIN_DIR, "lib"), join(dir, "lib"), { recursive: true });
       copyFileSync(join(PLUGIN_DIR, "scripts", "toolchain.mjs"), join(dir, "scripts", "toolchain.mjs"));
       copyFileSync(join(PLUGIN_DIR, "scripts", "verify-v24-steering.mjs"), join(dir, "scripts", "verify-v24-steering.mjs"));
+      copyFileSync(join(PLUGIN_DIR, "src", "client", "i18n-labels.ts"), join(dir, "src", "client", "i18n-labels.ts"));
       if (mutate) {
         const indexPath = join(dir, "lib", "index.js");
         const before = readFileSync(indexPath, "utf8");
