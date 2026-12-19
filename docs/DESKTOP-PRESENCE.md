@@ -2,7 +2,7 @@
 
 > Owner：`src/host/desktop-presence.ts`、`src/host/index.ts` 的 `SUPERFISH_DESKTOP_PRESENCE` 启动分支。2026-12-19 本地开发版，尚未发布 npm 版本。
 
-SuperFish 作为唯一权威，把**已形成的、给主人的展示提醒**通过回环 HTTP 提供给本地桌宠外壳。它不搬移记忆/语料数据库，不把模型 Key 暴露给外壳，不允许外壳批准待办或改写注意力状态。桌宠端的独立 AGPL 适配在本地 `I:\app\superfish-desktop-lab\core\superfish-presence`。
+SuperFish 作为唯一权威，把**已形成的、给主人的展示提醒**通过回环 HTTP 提供给本地桌宠外壳。它不搬移记忆/语料数据库，不把模型 Key 暴露给外壳，不允许外壳批准待办或改写注意力状态。桌宠端的独立 AGPL 适配位于同机单独的桌宠适配仓库，核心实现见其 `core/superfish-presence` 目录（按本机检出位置放置）。
 
 ## 启动与配对
 

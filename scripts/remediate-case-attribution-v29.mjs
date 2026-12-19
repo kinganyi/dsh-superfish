@@ -1,42 +1,55 @@
 #!/usr/bin/env node
 /**
- * remediate-case-attribution-v29.mjs — v29「历史校准案例按证据回绑职能」一次性运维脚本
+ * remediate-case-attribution-v29.mjs — 按证据回绑职能案例的一次性运维脚本
  * ---------------------------------------------------------------------------------------------
- * 背景（用户 2026-12-15 拍板，见工作区 .tmp/v29-loop-fix/DESIGN.md 第三节）：
- *   - fn_role_ai_manju（AI 漫剧专家）上 35/36 条案例混装了通用域/内容运营域的案例；
- *   - 按证据把 7 条案例回绑到正确职能：6 条 -> 新建 draft「通用协作偏好校准」，
- *     1 条（内容运营）-> 既有「内容策划方法论」(content-planning-method)；
- *   - 其余案例（AI漫剧 scope）一律不动；不发布任何职能；不改 memory.sqlite。
+ * 用途：
+ *   - 把一批来源有争议的职能案例按证据回绑到正确职能：一部分转到新建的 draft 职能，
+ *     其余转到既有目标职能；不迁移清单以外的案例，不发布任何职能，不改 memory.sqlite。
+ *   - 仓库只内置一套合成自测夹具（SELFTEST_SCENARIO），不含任何真实生产标识、会话或业务标题。
+ *     对真实库执行 dry-run / apply / rollback 时，必须由操作者通过外部 `--plan <path>` 传入
+ *     私有案例清单与职能映射（JSON，不随仓库提交）；缺参或结构不符直接拒绝，不做任何写入。
+ *
+ * 外部计划（--plan，version = 1）：
+ *   {
+ *     "version": 1,
+ *     "sourceFunction": { "id", "slug", "name", "alias" },
+ *     "contentFunction": { "id", "slug", "name" },
+ *     "generalFunction": { "id", "slug", "name", "summary", "level", "revisionId", "proposedBy",
+ *                          "body", "stepsJson", "aliases": [string, ...] },
+ *     "evidenceScopes": [string, ...],
+ *     "cases": [{ "caseId", "title", "kind", "sourceKind", "sourceRef", "scope", "target" }]
+ *   }
+ *   - target 取 "general" 或 "content"；所有案例的 from 为 sourceFunction.id，to 按 target 推导。
+ *   - scope 为 null 表示由 source_kind='human_tag' 提供证据（与既有证据校验口径一致）。
+ *   - 可选：case.admissionStatus / case.admissionTitle 只用于 --selftest 夹具种子，可省略。
  *
  * 安全契约：
  *   - 默认 DRY-RUN：只以 `readOnly: true` 打开 control.sqlite / memory.sqlite，不停机、不写文件、退出 0。
  *   - 只有显式 `--apply` 才写；写前用 node:sqlite `backup()` 做在线一致备份到时间戳目录并打印路径；
  *     写入全部在一个 `BEGIN IMMEDIATE ... COMMIT` 事务里完成，失败即 ROLLBACK。
- *   - 精确 7 条清单（case_id + 标题 + 当前/目标 function_id）由只读审计生产库得出并写死在本文件 `CASES`；
- *     apply / dry-run 会按 source_ref 动态查 `memory.sqlite.mem_admissions.scope_id` 复核这 7 条
- *     （5 条来自 admissions：general×3 / 通用经验×1 / 内容运营×1；2 条 source_kind='human_tag'），
- *     并把「规则推导集合」与常量集合做双向比对；不一致即报错不写。
+ *   - 清单（case_id + 标题 + 当前/目标 function_id）与目标职能对象只来自 `--plan` 或内置自测夹具；
+ *     dry-run / apply 按 source_ref 动态查 `memory.sqlite.mem_admissions.scope_id` 复核清单，
+ *     并把「规则推导集合」与清单集合做双向比对；不一致即报错不写。
  *     若 dataDir 下没有 memory.sqlite（仅临时自测夹具），回退为显式 case_id 清单 + 标题/source_kind 断言，
  *     并在输出与 receipt 的 evidence.mode 里如实记录 fallback。
- *   - 幂等：7 条全部已在目标职能 -> `alreadyApplied`，不写；若混杂/异常 -> 报错且不写。
+ *   - 幂等：清单内案例全部已在目标职能 -> `alreadyApplied`，不写；若混杂/异常 -> 报错且不写。
  *   - `--rollback --receipt <path>`：读取本脚本 apply 写出的 receipt，先备份当前库，再在单个事务内
- *     恢复 7 条案例的 function_id/updated_at，删除本次创建的 2 条 alias、1 条 revision、1 个 function
- *     （删除前验证无其它引用）；已回滚则 `alreadyRolledBack` 幂等退出 0。
+ *     恢复清单内案例的 function_id/updated_at，删除本次创建的 aliases/revision/function（删除前验证无其它引用）；
+ *     已回滚则 `alreadyRolledBack` 幂等退出 0。
  *   - 不触碰任何其它文件，不触碰 memory.sqlite 的数据，不发布任何职能，不写密钥。
  *
  * 生产执行建议（本脚本不会自动执行 apply）：
- *   1) 先 `node scripts/remediate-case-attribution-v29.mjs` 看 7 条名单与计数；
- *   2) 暂停 autopilot / 宿主写入（如 `node tools/analysis-autopilot.mjs stop`，等待在途批次结束），
- *      避免脚本执行期间新的案例/职能写入与备份窗口交错；
- *   3) `node scripts/remediate-case-attribution-v29.mjs --apply`（默认备份目录
+ *   1) 操作者从私有渠道准备 --plan 文件（放在仓库外或 .tmp/ 等未跟踪位置），先 dry-run 看名单与计数；
+ *   2) 暂停 autopilot / 宿主写入并等待在途批次结束，避免脚本执行期间新写入与备份窗口交错；
+ *   3) `node scripts/remediate-case-attribution-v29.mjs --apply --plan <path>`（默认备份目录
  *      <backup-root>/<timestamp>/），记录输出的 backupPath 与 receipt；
- *   4) 需要撤销：`node scripts/remediate-case-attribution-v29.mjs --rollback --receipt <path>`；
+ *   4) 需要撤销：`node scripts/remediate-case-attribution-v29.mjs --rollback --receipt <path> --plan <path>`；
  *   5) 恢复 autopilot。
  *
- * 用法：node scripts/remediate-case-attribution-v29.mjs [--help]
- *       node scripts/remediate-case-attribution-v29.mjs [--dry-run] [--data-dir <dir>] [--backup-dir <dir>]
- *       node scripts/remediate-case-attribution-v29.mjs --apply [--data-dir <dir>] [--backup-dir <dir>]
- *       node scripts/remediate-case-attribution-v29.mjs --rollback --receipt <path> [--data-dir <dir>] [--backup-dir <dir>]
+ * 用法：node scripts/remediate-case-attribution-v29.mjs --help
+ *       node scripts/remediate-case-attribution-v29.mjs --plan <path> [--dry-run] [--data-dir <dir>] [--backup-dir <dir>]
+ *       node scripts/remediate-case-attribution-v29.mjs --apply --plan <path> [--data-dir <dir>] [--backup-dir <dir>]
+ *       node scripts/remediate-case-attribution-v29.mjs --rollback --receipt <path> --plan <path> [--data-dir <dir>] [--backup-dir <dir>]
  *       node scripts/remediate-case-attribution-v29.mjs --selftest
  *
  * 退出码：0 成功/幂等/DRY-RUN 计划有效；1 校验或执行失败；2 用法错误。
@@ -67,23 +80,125 @@ const DEFAULT_DATA_DIR = process.env.SUPERFISH_DATA_DIR || join(homedir(), ".dsh
 const DEFAULT_BACKUP_ROOT = process.env.SUPERFISH_BACKUP_DIR || join(homedir(), ".dsh-backups", "superfish");
 const BUSY_TIMEOUT_MS = 10000;
 
-// ── 目标职能标识 ─────────────────────────────────────────────────────────────
-const MANJU_FUNCTION_ID = "fn_role_ai_manju";
-const MANJU_SLUG = "ai-manju";
-const GENERAL_FUNCTION_ID = "fn_general_calibration";
-const GENERAL_SLUG = "general-calibration";
-const GENERAL_NAME = "通用协作偏好校准";
-const GENERAL_SUMMARY = "沉淀用户在通用审批与协作中反馈的通用偏好、流程与反例";
-const GENERAL_LEVEL = "L1";
-const GENERAL_REVISION_ID = "fvr_v29_general_calibration_001";
-const PROPOSED_BY = "script:remediate-case-attribution-v29";
-const GENERAL_BODY =
-  "# 通用协作偏好校准\n\n本职能用于沉淀跨领域的通用协作偏好、流程建议与反例；当前为待审阅草案，尚未发布。";
-const STEPS_JSON = "[]";
-const NEW_ALIASES = ["general", "通用经验"];
-const CONTENT_FUNCTION_ID = "fn_42B1A93E50B346A1B4018523";
-const CONTENT_SLUG = "content-planning-method";
-const EVIDENCE_SCOPES = ["general", "通用经验", "内容运营"];
+// ── 内置合成自测夹具（仅 --selftest 使用；全部标识与文案都是虚构占位）──────────────
+const SELFTEST_SCENARIO = Object.freeze({
+  version: 1,
+  sourceFunction: {
+    id: "fn_selftest_source",
+    slug: "selftest-source",
+    name: "自测原职能",
+    alias: "自测原别名",
+  },
+  contentFunction: {
+    id: "fn_selftest_content",
+    slug: "selftest-content",
+    name: "自测目标职能",
+  },
+  generalFunction: {
+    id: "fn_selftest_general",
+    slug: "selftest-general",
+    name: "自测通用职能",
+    summary: "自测占位摘要：跨领域协作偏好与反例",
+    level: "L1",
+    revisionId: "fvr_selftest_general_001",
+    proposedBy: "script:remediate-case-attribution-v29",
+    body: "# 自测通用职能\n\n自测占位正文：用于验证草稿创建、迁移与回滚；尚未发布。",
+    stepsJson: "[]",
+    aliases: ["selftest-alias-a", "合成别名乙"],
+  },
+  evidenceScopes: ["合成范围甲", "合成范围乙", "合成范围丙"],
+  cases: [
+    {
+      caseId: "fca_selftest_attr_01",
+      title: "合成样例 01：流程说明定稿对照",
+      kind: "calibration",
+      sourceKind: "edit_diff",
+      sourceRef: "adm_selftest_attr_01",
+      scope: "合成范围甲",
+      target: "general",
+    },
+    {
+      caseId: "fca_selftest_attr_02",
+      title: "合成样例 02：约束说明定稿对照",
+      kind: "calibration",
+      sourceKind: "edit_diff",
+      sourceRef: "adm_selftest_attr_02",
+      scope: "合成范围甲",
+      target: "general",
+    },
+    {
+      caseId: "fca_selftest_attr_03",
+      title: "合成样例 03：拒绝反例记录",
+      kind: "negative",
+      sourceKind: "reject_reason",
+      sourceRef: "adm_selftest_attr_03",
+      scope: "合成范围甲",
+      target: "general",
+      admissionStatus: "rejected",
+    },
+    {
+      caseId: "fca_selftest_attr_04",
+      title: "合成样例 04：流程说明定稿对照",
+      kind: "calibration",
+      sourceKind: "edit_diff",
+      sourceRef: "adm_selftest_attr_04",
+      scope: "合成范围乙",
+      target: "general",
+    },
+    {
+      caseId: "fca_selftest_attr_05",
+      title: "合成样例 05：对话反例",
+      kind: "negative",
+      sourceKind: "human_tag",
+      sourceRef: "session-selftest-tag-01",
+      scope: null,
+      target: "general",
+    },
+    {
+      caseId: "fca_selftest_attr_06",
+      title: "合成样例 06：对话好例",
+      kind: "golden",
+      sourceKind: "human_tag",
+      sourceRef: "session-selftest-tag-02",
+      scope: null,
+      target: "general",
+    },
+    {
+      caseId: "fca_selftest_attr_07",
+      title: "合成样例 07：领域样例定稿对照",
+      kind: "calibration",
+      sourceKind: "edit_diff",
+      sourceRef: "adm_selftest_attr_07",
+      scope: "合成范围丙",
+      target: "content",
+    },
+  ],
+});
+
+// ── 当前生效的清单（由 --plan 外部输入或内置合成夹具装载）─────────────────────────
+let SOURCE_FUNCTION_ID = "";
+let SOURCE_SLUG = "";
+let SOURCE_NAME = "";
+let SOURCE_ALIAS = "";
+let CONTENT_FUNCTION_ID = "";
+let CONTENT_SLUG = "";
+let CONTENT_NAME = "";
+let GENERAL_FUNCTION_ID = "";
+let GENERAL_SLUG = "";
+let GENERAL_NAME = "";
+let GENERAL_SUMMARY = "";
+let GENERAL_LEVEL = "";
+let GENERAL_REVISION_ID = "";
+let PROPOSED_BY = "";
+let GENERAL_BODY = "";
+let STEPS_JSON = "";
+let NEW_ALIASES = [];
+let EVIDENCE_SCOPES = [];
+let GENERAL_BODY_HASH = "";
+let STEPS_HASH = "";
+let CASES = [];
+let SAFE_CASE_IDS = [];
+let CASE_BY_ID = new Map();
 
 // ── 哈希口径（与引擎 v1 caliber 对齐）─────────────────────────────────────────
 // 引擎 `computeRevisionBodyHash` = sha256Hex(normalizeText(body))，normalizeText = NFKC + trim；
@@ -94,115 +209,139 @@ function sha256Hex(material) {
 function normalizeText(text) {
   return String(text).normalize("NFKC").trim();
 }
-const GENERAL_BODY_HASH = sha256Hex(normalizeText(GENERAL_BODY));
-const STEPS_HASH = sha256Hex(STEPS_JSON);
 
-// ── 证据驱动的精确 7 条清单（2026-12-15 对生产库只读核对后固化）────────────────
-// 规则：① mem_admissions.scope_id='general' 的案例 3 条；② '通用经验' 1 条；
-//       ③ source_kind='human_tag' 2 条；④ '内容运营' 1 条。
-// 注意：fca_01M9QA1JN7005T3NBCEAXSVM52（长篇世界观）经审计属 AI漫剧 scope，不迁移；
-//       fca_01M9V3FW2GPTMGASVY2D4ARW3N（渠道适配器反例）是审计后新增的 AI漫剧案例，同样保留。
-// 前 6 条（general 3 + 通用经验 1 + human_tag 2）-> fn_general_calibration；
-// 内容运营 1 条 -> fn_42B1A93E50B346A1B4018523。
-const CASES = Object.freeze([
-  {
-    caseId: "fca_01M9Q8NZJKRRA7JTCQ4Q9EHHFV",
-    title: "定稿对照：内容量产商务协作流程参考",
-    kind: "calibration",
-    sourceKind: "edit_diff",
-    sourceRef: "adm_01M9Q8GXZ553DAN223RG47RW01",
-    scope: "general",
-    from: MANJU_FUNCTION_ID,
-    to: GENERAL_FUNCTION_ID,
-  },
-  {
-    caseId: "fca_01M9Q8XES4X55AM2ZGESYR1WF3",
-    title: "定稿对照：不要用执行层超载填补结构性缺口",
-    kind: "calibration",
-    sourceKind: "edit_diff",
-    sourceRef: "adm_01M9Q8GM9DE6QMQRSFQ496FNV6",
-    scope: "general",
-    from: MANJU_FUNCTION_ID,
-    to: GENERAL_FUNCTION_ID,
-  },
-  {
-    caseId: "fca_01M9Q8YAXHWH2ATCJ8SFX1JSXC",
-    title: "拒绝反例：AI视频代运营先书面化需求再批量产出",
-    kind: "negative",
-    sourceKind: "reject_reason",
-    sourceRef: "adm_01M9Q8GPEFBP06YG99FNME3PMR",
-    scope: "general",
-    from: MANJU_FUNCTION_ID,
-    to: GENERAL_FUNCTION_ID,
-  },
-  {
-    caseId: "fca_01M9QA4NE85DQ34C8HJK3GJ2CH",
-    title: "定稿对照：AI参与的自动化流水线尽可能脚本化",
-    kind: "calibration",
-    sourceKind: "edit_diff",
-    sourceRef: "adm_01M9Q9VJKCT38D102D91PZGJ92",
-    scope: "通用经验",
-    from: MANJU_FUNCTION_ID,
-    to: GENERAL_FUNCTION_ID,
-  },
-  {
-    caseId: "fca_01M9R1V39MMDCNH77E3CP9M7SA",
-    title: "对话反例：0ae72784-f3c",
-    kind: "negative",
-    sourceKind: "human_tag",
-    sourceRef: "session-aae64b29-d32e-4f74-936d-305481e14799",
-    scope: null,
-    from: MANJU_FUNCTION_ID,
-    to: GENERAL_FUNCTION_ID,
-  },
-  {
-    caseId: "fca_01M9RSYT07KKQDXPBR9SKMH18P",
-    title: "对话好案例：c3f47f7d-222",
-    kind: "golden",
-    sourceKind: "human_tag",
-    sourceRef: "session-4fb317ba-f15b-4a1a-85a3-f0110029c61a",
-    scope: null,
-    from: MANJU_FUNCTION_ID,
-    to: GENERAL_FUNCTION_ID,
-  },
-  {
-    caseId: "fca_01M9QTEFSHDDMVAP0YH0KF4FGM",
-    title: "定稿对照：AI 课程内容差异化设计原则参考",
-    kind: "calibration",
-    sourceKind: "edit_diff",
-    sourceRef: "adm_01M9QT9559EKGN6AMXGNJ6FNWA",
-    scope: "内容运营",
-    from: MANJU_FUNCTION_ID,
-    to: CONTENT_FUNCTION_ID,
-  },
-]);
-const SAFE_CASE_IDS = CASES.map((c) => c.caseId).slice().sort();
-const CASE_BY_ID = new Map(CASES.map((c) => [c.caseId, c]));
+function scenarioString(obj, key, label) {
+  const value = obj && obj[key];
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`plan.${label} 必须是非空字符串`);
+  }
+  return value;
+}
+
+function applyScenario(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("plan 必须是 JSON 对象");
+  if (raw.version !== 1) throw new Error(`plan.version 必须是 1（收到 ${JSON.stringify(raw.version)}）`);
+  const src = raw.sourceFunction;
+  const content = raw.contentFunction;
+  const general = raw.generalFunction;
+  if (!src || typeof src !== "object") throw new Error("plan.sourceFunction 缺失");
+  if (!content || typeof content !== "object") throw new Error("plan.contentFunction 缺失");
+  if (!general || typeof general !== "object") throw new Error("plan.generalFunction 缺失");
+
+  const sourceId = scenarioString(src, "id", "sourceFunction.id");
+  const sourceSlug = scenarioString(src, "slug", "sourceFunction.slug");
+  const sourceName = scenarioString(src, "name", "sourceFunction.name");
+  const sourceAlias = scenarioString(src, "alias", "sourceFunction.alias");
+  const contentId = scenarioString(content, "id", "contentFunction.id");
+  const contentSlug = scenarioString(content, "slug", "contentFunction.slug");
+  const contentName = scenarioString(content, "name", "contentFunction.name");
+  const generalId = scenarioString(general, "id", "generalFunction.id");
+  const generalSlug = scenarioString(general, "slug", "generalFunction.slug");
+  const generalName = scenarioString(general, "name", "generalFunction.name");
+  const generalSummary = scenarioString(general, "summary", "generalFunction.summary");
+  const generalLevel = scenarioString(general, "level", "generalFunction.level");
+  const generalRevisionId = scenarioString(general, "revisionId", "generalFunction.revisionId");
+  const proposedBy = scenarioString(general, "proposedBy", "generalFunction.proposedBy");
+  const generalBody = scenarioString(general, "body", "generalFunction.body");
+  const stepsJson = scenarioString(general, "stepsJson", "generalFunction.stepsJson");
+  if (sourceId === generalId || sourceId === contentId || generalId === contentId) {
+    throw new Error("plan 中 sourceFunction / contentFunction / generalFunction 的 id 必须互不相同");
+  }
+  if (!Array.isArray(general.aliases) || general.aliases.length === 0) {
+    throw new Error("plan.generalFunction.aliases 必须是非空字符串数组");
+  }
+  const aliases = general.aliases.map((x, i) => scenarioString({ x }, "x", `generalFunction.aliases[${i}]`));
+  if (new Set(aliases).size !== aliases.length) throw new Error("plan.generalFunction.aliases 存在重复项");
+  if (!Array.isArray(raw.evidenceScopes) || raw.evidenceScopes.length === 0) {
+    throw new Error("plan.evidenceScopes 必须是非空字符串数组");
+  }
+  const evidenceScopes = raw.evidenceScopes.map((x, i) => scenarioString({ x }, "x", `evidenceScopes[${i}]`));
+  if (!Array.isArray(raw.cases) || raw.cases.length === 0) throw new Error("plan.cases 必须是非空数组");
+  const seen = new Set();
+  const cases = raw.cases.map((c, i) => {
+    const at = `cases[${i}]`;
+    if (!c || typeof c !== "object" || Array.isArray(c)) throw new Error(`plan.${at} 必须是对象`);
+    for (const key of ["caseId", "title", "kind", "sourceKind", "sourceRef"]) {
+      scenarioString(c, key, `${at}.${key}`);
+    }
+    if (c.target !== "general" && c.target !== "content") {
+      throw new Error(`plan.${at}.target 必须是 "general" 或 "content"`);
+    }
+    if (c.scope !== null && c.scope !== undefined && typeof c.scope !== "string") {
+      throw new Error(`plan.${at}.scope 必须是字符串或 null`);
+    }
+    if (seen.has(c.caseId)) throw new Error(`plan.${at}.caseId 重复: ${c.caseId}`);
+    seen.add(c.caseId);
+    return Object.freeze({
+      caseId: c.caseId,
+      title: c.title,
+      kind: c.kind,
+      sourceKind: c.sourceKind,
+      sourceRef: c.sourceRef,
+      scope: c.scope ?? null,
+      target: c.target,
+      from: sourceId,
+      to: c.target === "content" ? contentId : generalId,
+      admissionStatus: typeof c.admissionStatus === "string" && c.admissionStatus ? c.admissionStatus : "published",
+      admissionTitle: typeof c.admissionTitle === "string" && c.admissionTitle ? c.admissionTitle : null,
+    });
+  });
+
+  SOURCE_FUNCTION_ID = sourceId;
+  SOURCE_SLUG = sourceSlug;
+  SOURCE_NAME = sourceName;
+  SOURCE_ALIAS = sourceAlias;
+  CONTENT_FUNCTION_ID = contentId;
+  CONTENT_SLUG = contentSlug;
+  CONTENT_NAME = contentName;
+  GENERAL_FUNCTION_ID = generalId;
+  GENERAL_SLUG = generalSlug;
+  GENERAL_NAME = generalName;
+  GENERAL_SUMMARY = generalSummary;
+  GENERAL_LEVEL = generalLevel;
+  GENERAL_REVISION_ID = generalRevisionId;
+  PROPOSED_BY = proposedBy;
+  GENERAL_BODY = generalBody;
+  STEPS_JSON = stepsJson;
+  NEW_ALIASES = Object.freeze(aliases);
+  EVIDENCE_SCOPES = Object.freeze(evidenceScopes);
+  GENERAL_BODY_HASH = sha256Hex(normalizeText(GENERAL_BODY));
+  STEPS_HASH = sha256Hex(STEPS_JSON);
+  CASES = Object.freeze(cases);
+  SAFE_CASE_IDS = CASES.map((c) => c.caseId).slice().sort();
+  CASE_BY_ID = new Map(CASES.map((c) => [c.caseId, c]));
+}
+
+applyScenario(SELFTEST_SCENARIO);
 
 const USAGE = `
-${TOOL} — 按证据把 7 条历史校准案例回绑职能（默认 DRY-RUN，只读）
+${TOOL} — 按证据把清单内案例回绑职能（默认 DRY-RUN，只读；清单需 --plan 外部输入）
 
 用法：
-  node scripts/${TOOL}.mjs [--dry-run] [--data-dir <dir>] [--backup-dir <dir>]
-  node scripts/${TOOL}.mjs --apply [--data-dir <dir>] [--backup-dir <dir>]
-  node scripts/${TOOL}.mjs --rollback --receipt <path> [--data-dir <dir>] [--backup-dir <dir>]
-  node scripts/${TOOL}.mjs --selftest
   node scripts/${TOOL}.mjs --help
+  node scripts/${TOOL}.mjs --plan <path> [--dry-run] [--data-dir <dir>] [--backup-dir <dir>]
+  node scripts/${TOOL}.mjs --apply --plan <path> [--data-dir <dir>] [--backup-dir <dir>]
+  node scripts/${TOOL}.mjs --rollback --receipt <path> --plan <path> [--data-dir <dir>] [--backup-dir <dir>]
+  node scripts/${TOOL}.mjs --selftest
 
 选项：
-  --dry-run            只读打印 7 条迁移名单/计数/证据校验；不写任何文件（默认行为）。
+  --plan <path>        必填（--selftest / --help 除外）：外部私有 JSON 计划，描述职能映射与
+                       案例清单（caseId / title / kind / sourceKind / sourceRef / scope / target）。
+                       仓库只带合成自测夹具，不内置任何真实生产标识；生产清单请放仓库外或不入库。
+  --dry-run            只读打印清单/计数/证据校验；不写任何文件（未给 --apply / --rollback 时的默认行为）。
   --apply              写操作：先 backup() 备份 control.sqlite，再在单个 BEGIN IMMEDIATE 事务内：
-                         1) 新建 draft 职能 fn_general_calibration + draft revision + 2 条别名；
-                         2) 6 条案例迁到 fn_general_calibration；1 条内容运营案例迁到 content-planning-method；
-                       写 receipt-case-attribution.json；幂等（已迁移 -> alreadyApplied，不写）。
-  --rollback           读 --receipt，先备份当前 control.sqlite，再在单个事务内还原 7 条案例并删除
-                       本次创建的 alias / revision / function（校验无其它引用）；已回滚 -> alreadyRolledBack。
+                         1) 新建 draft 职能 + draft revision + aliases；
+                         2) 按清单把案例从 sourceFunction 迁到 generalFunction / contentFunction；
+                         并写 receipt-case-attribution.json；幂等（已迁移 -> alreadyApplied，不写）。
+  --rollback           读 --receipt（并需同一 --plan），先备份当前 control.sqlite，再在单个事务内还原
+                       清单内案例并删除本次创建的 alias / revision / function（校验无其它引用）；
+                       已回滚 -> alreadyRolledBack。
   --receipt <path>     --rollback 必填：apply 写出的 receipt-case-attribution.json 路径。
   --data-dir <dir>     数据目录，默认 ${DEFAULT_DATA_DIR}
   --backup-dir <dir>   本次备份/receipt 写入的目录；默认
                        ${DEFAULT_BACKUP_ROOT}\\<UTC 时间戳>\\
                        （显式给出时按给定目录原样使用，不再追加时间戳）。
-  --selftest           在系统临时目录用真实迁移 schema 建夹具，验证 dry-run 不写 / apply / 幂等 /
+  --selftest           在系统临时目录用真实迁移 schema 建合成夹具，验证 dry-run 不写 / apply / 幂等 /
                        部分异常拒绝 / rollback 完全还原 / 回滚幂等 / 无 memory.sqlite 回退；不触碰生产目录。
   -h, --help           显示本帮助。
 
@@ -364,7 +503,7 @@ function evaluateEvidence(dataDir, allCases) {
   }
   const admByPid = new Map(admissions.map((a) => [a.proposal_id, a]));
 
-  // 规则推导：案例的来源 admission 属于 general/通用经验/内容运营，或 source_kind='human_tag'。
+  // 规则推导：案例的来源 admission 属于 plan.evidenceScopes，或 source_kind='human_tag'。
   const ruleIds = [];
   for (const row of allCases) {
     const adm = admByPid.get(row.source_ref);
@@ -444,7 +583,7 @@ function evaluateState(db, paths) {
   const allCases = plainRows(db.prepare("SELECT * FROM sf_function_cases ORDER BY created_at, case_id").all());
   const caseById = new Map(allCases.map((c) => [c.case_id, c]));
   const targets = {
-    manju: plain(db.prepare("SELECT * FROM sf_functions WHERE function_id = ?").get(MANJU_FUNCTION_ID)),
+    source: plain(db.prepare("SELECT * FROM sf_functions WHERE function_id = ?").get(SOURCE_FUNCTION_ID)),
     content: plain(db.prepare("SELECT * FROM sf_functions WHERE function_id = ?").get(CONTENT_FUNCTION_ID)),
     generalById: plain(db.prepare("SELECT * FROM sf_functions WHERE function_id = ?").get(GENERAL_FUNCTION_ID)),
     generalBySlug: plain(db.prepare("SELECT * FROM sf_functions WHERE slug = ?").get(GENERAL_SLUG)),
@@ -453,7 +592,9 @@ function evaluateState(db, paths) {
     db.prepare("SELECT * FROM sf_function_revisions WHERE revision_id = ?").get(GENERAL_REVISION_ID),
   );
   const aliasRows = plainRows(
-    db.prepare("SELECT * FROM sf_function_scope_aliases WHERE alias IN ('general', '通用经验') ORDER BY alias").all(),
+    db.prepare(
+      `SELECT * FROM sf_function_scope_aliases WHERE alias IN (${NEW_ALIASES.map(() => "?").join(", ")}) ORDER BY alias`,
+    ).all(...NEW_ALIASES),
   );
 
   const casePlans = [];
@@ -511,7 +652,7 @@ function evaluateState(db, paths) {
     cases: casePlans,
     evidence: null,
     targets: {
-      manjuExists: !!targets.manju && targets.manju.slug === MANJU_SLUG,
+      sourceExists: !!targets.source && targets.source.slug === SOURCE_SLUG,
       contentExists: !!targets.content && targets.content.slug === CONTENT_SLUG,
       generalExists: !!targets.generalById || !!targets.generalBySlug,
       generalRevisionExists: !!generalRevision,
@@ -539,14 +680,14 @@ function evaluateState(db, paths) {
     const migrated = casePlans.filter((p) => p.state === "target").map((p) => p.case_id);
     const remaining = casePlans.filter((p) => p.state === "original").map((p) => p.case_id);
     errors.push(
-      `部分案例已迁移（${migrated.length}/7）：已在目标=${JSON.stringify(migrated)}，仍在原职能=${JSON.stringify(remaining)}；疑似上次执行不完整，拒绝继续写入，请人工核对或 --rollback。`,
+      `部分案例已迁移（${migrated.length}/${CASES.length}）：已在目标=${JSON.stringify(migrated)}，仍在原职能=${JSON.stringify(remaining)}；疑似上次执行不完整，拒绝继续写入，请人工核对或 --rollback。`,
     );
     return out;
   }
   if (state === "applied") {
     // 幂等：7 条均已在目标职能 -> alreadyApplied（不再要求其它对象状态；仅做信息性提示）。
-    if (!out.targets.generalExists) warnings.push("7 条已在目标职能，但未找到 fn_general_calibration（仅信息提示，不写入）");
-    if (!out.targets.generalRevisionExists) warnings.push("未找到 fvr_v29_general_calibration_001（仅信息提示，不写入）");
+    if (!out.targets.generalExists) warnings.push(`${CASES.length} 条已在目标职能，但未找到 ${GENERAL_FUNCTION_ID}（仅信息提示，不写入）`);
+    if (!out.targets.generalRevisionExists) warnings.push(`未找到 ${GENERAL_REVISION_ID}（仅信息提示，不写入）`);
     return out;
   }
 
@@ -556,7 +697,7 @@ function evaluateState(db, paths) {
       errors.push(`案例 ${p.case_id} 标题与常量断言不一致：实际「${p.row.title}」，期望「${p.title}」`);
     }
   }
-  if (!out.targets.manjuExists) errors.push(`原职能 ${MANJU_FUNCTION_ID} (slug=${MANJU_SLUG}) 不存在或 slug 不符，拒绝执行`);
+  if (!out.targets.sourceExists) errors.push(`原职能 ${SOURCE_FUNCTION_ID} (slug=${SOURCE_SLUG}) 不存在或 slug 不符，拒绝执行`);
   if (!out.targets.contentExists) {
     errors.push(`目标职能 ${CONTENT_FUNCTION_ID} (slug=${CONTENT_SLUG}) 不存在或 slug 不符，拒绝执行`);
   }
@@ -568,7 +709,7 @@ function evaluateState(db, paths) {
   }
   if (out.targets.aliasRows.length > 0) {
     errors.push(
-      `别名 general / 通用经验 已存在（${JSON.stringify(out.targets.aliasRows.map((a) => ({ alias: a.alias, function_id: a.function_id })))}），存在冲突，拒绝继续。`,
+      `别名 ${NEW_ALIASES.join(" / ")} 已存在（${JSON.stringify(out.targets.aliasRows.map((a) => ({ alias: a.alias, function_id: a.function_id })))}），存在冲突，拒绝继续。`,
     );
   }
 
@@ -598,7 +739,7 @@ function printPlan(plan, { mode }) {
     if (ev) {
       console.log(
         ev.memoryAvailable
-          ? `证据模式       : memory.sqlite → mem_admissions.scope_id（规则推导 ${ev.ruleDerivedIds.length} 条，与常量 7 条比对：${ev.ruleSetMatched ? "一致" : "不一致"}）`
+          ? `证据模式       : memory.sqlite → mem_admissions.scope_id（规则推导 ${ev.ruleDerivedIds.length} 条，与脚本清单 ${CASES.length} 条比对：${ev.ruleSetMatched ? "一致" : "不一致"}）`
           : `证据模式       : 显式 case_id 清单回退（未找到 memory.sqlite；仅做标题/source_kind 断言，scope_id 未动态校验）`,
       );
     } else if (plan.state === "applied") {
@@ -616,14 +757,16 @@ function printPlan(plan, { mode }) {
     console.log(`拟新建 draft 职能: ${GENERAL_FUNCTION_ID} (slug=${GENERAL_SLUG}, name=${GENERAL_NAME}, level=${GENERAL_LEVEL}, status=draft, revision=1, current_revision_id=${GENERAL_REVISION_ID})`);
     console.log(`拟新建 revision  : body_hash=${GENERAL_BODY_HASH} steps_hash=${STEPS_HASH} (sha256("[]")) proposed_by=${PROPOSED_BY}`);
     console.log(`拟新建别名       : ${NEW_ALIASES.map((a) => `${a} → ${GENERAL_FUNCTION_ID}`).join("；")}（origin=manual）`);
+    const expectedGeneral = CASES.filter((c) => c.to === GENERAL_FUNCTION_ID).length;
+    const expectedContent = CASES.filter((c) => c.to === CONTENT_FUNCTION_ID).length;
     console.log(
       `预期迁移后       : ${Object.entries(plan.counts.casesByFunction)
         .map(([k, v]) => `${k}=${v}`)
-        .join(", ")} → ${GENERAL_FUNCTION_ID}=6, ${CONTENT_FUNCTION_ID}=1, ${MANJU_FUNCTION_ID}=${(plan.counts.casesByFunction[MANJU_FUNCTION_ID] ?? 0) - 7}`,
+        .join(", ")} → ${GENERAL_FUNCTION_ID}=${expectedGeneral}, ${CONTENT_FUNCTION_ID}=${expectedContent}, ${SOURCE_FUNCTION_ID}=${(plan.counts.casesByFunction[SOURCE_FUNCTION_ID] ?? 0) - CASES.length}`,
     );
-    console.log(`其余案例保持不变 : ${plan.counts.casesTotal - CASES.length} 条（含 fn_role_ai_manju 上全部 AI漫剧案例）`);
+    console.log(`其余案例保持不变 : ${plan.counts.casesTotal - CASES.length} 条（含 ${SOURCE_FUNCTION_ID} 上其余案例）`);
   } else if (plan.state === "applied") {
-    console.log("alreadyApplied：7 条案例均已处于目标职能，无需写入（幂等）。");
+    console.log(`alreadyApplied：${CASES.length} 条案例均已处于目标职能，无需写入（幂等）。`);
   }
   for (const w of plan.warnings) console.log(`[提示] ${w}`);
   for (const e of plan.errors) console.error(`[错误] ${e}`);
@@ -698,7 +841,7 @@ async function cmdApply({ dataDir, backupDirOpt }) {
     const plan = evaluateState(db, { dataDir, controlPath });
     if (plan.state === "applied") {
       db.exec("COMMIT");
-      console.log("alreadyApplied：备份后、写前复验发现 7 条已在目标职能，未写入。备份保留于: " + backupPath);
+      console.log(`alreadyApplied：备份后、写前复验发现 ${CASES.length} 条已在目标职能，未写入。备份保留于: ` + backupPath);
       return 0;
     }
     if (plan.state !== "pending" || plan.errors.length > 0) {
@@ -768,7 +911,7 @@ async function cmdApply({ dataDir, backupDirOpt }) {
       createdAliases.push({ alias, function_id: GENERAL_FUNCTION_ID, origin: "manual", created_at: now });
     }
 
-    // 3.4 迁移 7 条案例（仅 function_id 与 updated_at 变化）
+    // 3.4 迁移清单内案例（仅 function_id 与 updated_at 变化）
     const migratedCases = [];
     const updCase = db.prepare(
       `UPDATE sf_function_cases SET function_id = ?, updated_at = ? WHERE case_id = ? AND function_id = ?`,
@@ -811,10 +954,15 @@ async function cmdApply({ dataDir, backupDirOpt }) {
         throw new Error(`事务内校验失败：非目标案例 ${b.case_id} 被意外改动`);
       }
     }
-    const cntManju = afterCasesRows.filter((r) => r.function_id === MANJU_FUNCTION_ID).length;
+    const cntSource = afterCasesRows.filter((r) => r.function_id === SOURCE_FUNCTION_ID).length;
     const cntGeneral = afterCasesRows.filter((r) => r.function_id === GENERAL_FUNCTION_ID).length;
     const cntContent = afterCasesRows.filter((r) => r.function_id === CONTENT_FUNCTION_ID).length;
-    if (cntGeneral !== 6 || cntContent !== beforeCases.filter((r) => r.function_id === CONTENT_FUNCTION_ID).length + 1) {
+    const expectedGeneralCount = CASES.filter((c) => c.to === GENERAL_FUNCTION_ID).length;
+    const expectedContentCount = CASES.filter((c) => c.to === CONTENT_FUNCTION_ID).length;
+    if (
+      cntGeneral !== expectedGeneralCount ||
+      cntContent !== beforeCases.filter((r) => r.function_id === CONTENT_FUNCTION_ID).length + expectedContentCount
+    ) {
       throw new Error(`事务内校验失败：迁移后条数异常（general=${cntGeneral}, content=${cntContent}）`);
     }
     const afterAliases = plainRows(
@@ -840,7 +988,7 @@ async function cmdApply({ dataDir, backupDirOpt }) {
     }
 
     db.exec("COMMIT");
-    txResult = { plan, migratedCases, createdAliases, cntManju, cntGeneral, cntContent, beforeCases };
+    txResult = { plan, migratedCases, createdAliases, cntSource, cntGeneral, cntContent, beforeCases };
   } catch (err) {
     rollbackQuietly(db);
     throw err;
@@ -951,7 +1099,7 @@ async function cmdApply({ dataDir, backupDirOpt }) {
     .map(([k, v]) => `${k}=${v}`)
     .join(", ");
   console.log("=== APPLY 成功 ===");
-  console.log(`已迁移 7 条案例；fn_role_ai_manju 剩余 ${txResult.cntManju} 条；${GENERAL_FUNCTION_ID}=${txResult.cntGeneral}；${CONTENT_FUNCTION_ID}=${txResult.cntContent}`);
+  console.log(`已迁移 ${CASES.length} 条案例；${SOURCE_FUNCTION_ID} 剩余 ${txResult.cntSource} 条；${GENERAL_FUNCTION_ID}=${txResult.cntGeneral}；${CONTENT_FUNCTION_ID}=${txResult.cntContent}`);
   console.log(`写入后案例计数: 总数=${afterPlan.counts.casesTotal} | 按职能: ${byFn}`);
   console.log(`新建 draft 职能: ${GENERAL_FUNCTION_ID}（${GENERAL_NAME}）; revision=${GENERAL_REVISION_ID}; 别名=${NEW_ALIASES.join(", ")}`);
   console.log(`backupPath : ${backupPath}`);
@@ -985,7 +1133,7 @@ function validateReceipt(receipt) {
       errors.push(`receipt 中 ${rc.case_id} 的 title 与脚本常量不一致`);
     }
   }
-  if (seen.size !== CASES.length) errors.push("receipt.cases 与脚本 7 条清单不相等");
+  if (seen.size !== CASES.length) errors.push(`receipt.cases 与脚本 ${CASES.length} 条清单不相等`);
   const created = receipt.created;
   if (!created || !created.function || created.function.function_id !== GENERAL_FUNCTION_ID) {
     errors.push(`receipt.created.function.function_id 必须是 ${GENERAL_FUNCTION_ID}`);
@@ -1076,7 +1224,7 @@ function evaluateRollback(db, receipt) {
     else {
       state = "invalid";
       errors.push(
-        "7 条案例已回到原职能，但本次新建的对象仍存在（职能/revision/别名），无法判定为已回滚，拒绝自动删除；请人工核对。",
+        `${CASES.length} 条案例已回到原职能，但本次新建的对象仍存在（职能/revision/别名），无法判定为已回滚，拒绝自动删除；请人工核对。`,
       );
     }
   } else if (atTarget === CASES.length) {
@@ -1094,7 +1242,7 @@ function evaluateRollback(db, receipt) {
         errors.push(`receipt.created.aliases 中的别名 ${a.alias} 当前不存在于 ${GENERAL_FUNCTION_ID}`);
       }
     }
-    // 其它引用检查：除了本次 6 条待还原的案例、1 条 revision、receipt 中的别名外，不应有其它引用。
+    // 其它引用检查：除了本次待还原的案例、revision 与 receipt 中的别名外，不应有其它引用。
     const extraCases = plainRows(
       db.prepare("SELECT case_id FROM sf_function_cases WHERE function_id = ? ORDER BY case_id").all(GENERAL_FUNCTION_ID),
     ).filter((r) => !receipt.cases.some((rc) => rc.case_id === r.case_id && rc.to === GENERAL_FUNCTION_ID));
@@ -1188,7 +1336,7 @@ async function cmdRollback({ dataDir, receiptPath, backupDirOpt }) {
   }
   if (pre.state === "alreadyRolledBack") {
     printRollbackPlan(pre, { mode: "ROLLBACK（只读预检）" });
-    console.log("alreadyRolledBack：7 条已回原职能且本次创建对象已不存在，幂等无操作（未写任何内容，未创建备份）。");
+    console.log(`alreadyRolledBack：${CASES.length} 条已回原职能且本次创建对象已不存在，幂等无操作（未写任何内容，未创建备份）。`);
     return 0;
   }
   if (pre.state !== "pending" || pre.errors.length > 0) {
@@ -1366,15 +1514,16 @@ async function cmdRollback({ dataDir, receiptPath, backupDirOpt }) {
     return 1;
   }
   console.log("=== ROLLBACK 成功 ===");
-  console.log(`已还原 7 条案例；删除别名 ${summary.deletedAliases.length} 条、revision ${GENERAL_REVISION_ID}、职能 ${GENERAL_FUNCTION_ID}`);
+  console.log(`已还原 ${CASES.length} 条案例；删除别名 ${summary.deletedAliases.length} 条、revision ${GENERAL_REVISION_ID}、职能 ${GENERAL_FUNCTION_ID}`);
   console.log(`回滚前备份 : ${backupPath}`);
   console.log(`回滚 receipt: ${rollbackReceiptPath}`);
   return 0;
 }
 
 // ── 自测（仅系统临时目录；用已构建 lib 的真实 SqliteStorage.open 生成 v10 schema）──
-function runCli(scriptPath, args) {
-  const r = spawnSync(process.execPath, [scriptPath, ...args], {
+function runCli(scriptPath, args, planPath) {
+  const argv = planPath ? ["--plan", planPath, ...args] : args;
+  const r = spawnSync(process.execPath, [scriptPath, ...argv], {
     encoding: "utf8",
     windowsHide: true,
     maxBuffer: 32 * 1024 * 1024,
@@ -1416,11 +1565,11 @@ function seedCaseAttributionFixture(fixtureDir) {
             covers_json, does_not_cover_json, failure_streak, created_at, updated_at)
          VALUES (?, ?, ?, ?, 'L1', 'published', 1, NULL, '[]', '[]', 0, ?, ?)`,
       );
-      insFn.run(MANJU_FUNCTION_ID, MANJU_SLUG, "AI 漫剧专家", "自测占位：AI 漫剧专家", T0, T0);
-      insFn.run(CONTENT_FUNCTION_ID, CONTENT_SLUG, "内容策划方法论", "自测占位：内容策划方法论", T0, T0);
+      insFn.run(SOURCE_FUNCTION_ID, SOURCE_SLUG, SOURCE_NAME, `自测占位：${SOURCE_NAME}`, T0, T0);
+      insFn.run(CONTENT_FUNCTION_ID, CONTENT_SLUG, CONTENT_NAME, `自测占位：${CONTENT_NAME}`, T0, T0);
       db.prepare(
-        "INSERT INTO sf_function_scope_aliases (alias, function_id, origin, created_at) VALUES ('AI漫剧', ?, 'seed', ?)",
-      ).run(MANJU_FUNCTION_ID, T0);
+        "INSERT INTO sf_function_scope_aliases (alias, function_id, origin, created_at) VALUES (?, ?, 'seed', ?)",
+      ).run(SOURCE_ALIAS, SOURCE_FUNCTION_ID, T0);
 
       const insCase = db.prepare(
         `INSERT INTO sf_function_cases
@@ -1429,7 +1578,7 @@ function seedCaseAttributionFixture(fixtureDir) {
          VALUES (?, ?, ?, ?, ?, ?, '{}', '', '', 'active', 'selftest', ?, ?)`,
       );
       for (const c of CASES) {
-        insCase.run(c.caseId, MANJU_FUNCTION_ID, c.kind, c.sourceKind, c.sourceRef, c.title, T0, T1);
+        insCase.run(c.caseId, SOURCE_FUNCTION_ID, c.kind, c.sourceKind, c.sourceRef, c.title, T0, T1);
       }
       for (let i = 1; i <= 28; i += 1) {
         const id = `fca_selftest_ai_${String(i).padStart(2, "0")}`;
@@ -1437,11 +1586,11 @@ function seedCaseAttributionFixture(fixtureDir) {
         const sourceKind = i % 2 === 1 ? "edit_diff" : "reject_reason";
         insCase.run(
           id,
-          MANJU_FUNCTION_ID,
+          SOURCE_FUNCTION_ID,
           kind,
           sourceKind,
           `adm_selftest_ai_${String(i).padStart(2, "0")}`,
-          `自测占位：AI漫剧历史案例 ${String(i).padStart(2, "0")}`,
+          `自测占位：源职能历史案例 ${String(i).padStart(2, "0")}`,
           T0,
           T1,
         );
@@ -1460,28 +1609,21 @@ function seedCaseAttributionFixture(fixtureDir) {
            (proposal_id, scope_id, kind, title, body, content_hash, status, proposed_by, proposed_at)
          VALUES (?, ?, 'lesson', ?, ?, ?, ?, 'selftest', ?)`,
       );
-      const admTitles = new Map([
-        ["adm_01M9Q8GXZ553DAN223RG47RW01", "内容量产协作闭环流程"],
-        ["adm_01M9Q8GM9DE6QMQRSFQ496FNV6", "不要用执行层超载填补结构性缺口"],
-        ["adm_01M9Q8GPEFBP06YG99FNME3PMR", "AI视频代运营先书面化需求再批量产出"],
-        ["adm_01M9Q9VJKCT38D102D91PZGJ92", "自动化流水线按「脚本 70% + AI 30%」分工"],
-        ["adm_01M9QT9559EKGN6AMXGNJ6FNWA", "AI 课程内容差异化设计原则"],
-      ]);
       for (const c of CASES) {
         if (c.sourceKind === "human_tag") continue;
         insAdm.run(
           c.sourceRef,
           c.scope,
-          admTitles.get(c.sourceRef) ?? `自测占位准入 ${c.sourceRef}`,
+          c.admissionTitle ?? `自测占位准入 ${c.sourceRef}`,
           `自测占位正文 ${c.sourceRef}`,
           sha256Hex("selftest-admission:" + c.sourceRef),
-          c.caseId === "fca_01M9Q8YAXHWH2ATCJ8SFX1JSXC" ? "rejected" : "published",
+          c.admissionStatus,
           T0,
         );
       }
       for (let i = 1; i <= 28; i += 1) {
         const pid = `adm_selftest_ai_${String(i).padStart(2, "0")}`;
-        insAdm.run(pid, "AI漫剧", `自测 AI漫剧准入 ${String(i).padStart(2, "0")}`, `自测占位正文 ${pid}`, sha256Hex("selftest-filler:" + pid), "published", T0);
+        insAdm.run(pid, "自测原范围", `自测原职能准入 ${String(i).padStart(2, "0")}`, `自测占位正文 ${pid}`, sha256Hex("selftest-filler:" + pid), "published", T0);
       }
       db.exec("COMMIT");
     } finally {
@@ -1519,6 +1661,8 @@ async function runSelftest() {
     return 1;
   }
   const root = mkdtempSync(join(tmpdir(), "sf-v29-case-attr-selftest-"));
+  const planPath = join(root, "selftest-plan.json");
+  writeFileSync(planPath, `${JSON.stringify(SELFTEST_SCENARIO, null, 2)}\n`, "utf8");
   const tmpRoot = resolve(tmpdir());
   let pass = 0;
   let failed = 0;
@@ -1547,12 +1691,12 @@ async function runSelftest() {
     expect(existsSync(memoryPath), "夹具 memory.sqlite 存在");
     const original = snapshotControl(controlPath);
     expect(original.cases.length === 35, "夹具 35 条案例（7 目标 + 28 占位）", String(original.cases.length));
-    expect(original.cases.filter((c) => c.function_id === MANJU_FUNCTION_ID).length === 35, "夹具初始 35 条都在 fn_role_ai_manju");
+    expect(original.cases.filter((c) => c.function_id === SOURCE_FUNCTION_ID).length === 35, `夹具初始 35 条都在 ${SOURCE_FUNCTION_ID}`);
     copyFileSync(controlPath, join(root, "fixture-original-control.sqlite"));
 
     // 1) dry-run 只读
     const dryBackup = join(root, "dry-run-backup-should-not-exist");
-    let r = runCli(scriptPath, ["--data-dir", fixtureDir, "--backup-dir", dryBackup]);
+    let r = runCli(scriptPath, ["--data-dir", fixtureDir, "--backup-dir", dryBackup], planPath);
     expect(r.status === 0, "dry-run exit 0", `status=${r.status} stderr=${r.stderr}`);
     expect(r.stdout.includes("DRY-RUN"), "dry-run 输出含 DRY-RUN 标识");
     for (const c of CASES) {
@@ -1572,7 +1716,7 @@ async function runSelftest() {
       }
     }
     let negBackup = join(root, "neg-title-backup");
-    r = runCli(scriptPath, ["--data-dir", fixtureDir, "--apply", "--backup-dir", negBackup]);
+    r = runCli(scriptPath, ["--data-dir", fixtureDir, "--apply", "--backup-dir", negBackup], planPath);
     expect(r.status !== 0, "apply 拒绝标题断言不符（非 0 退出）", `status=${r.status}`);
     expect((r.stdout + r.stderr).includes("标题"), "标题断言失败信息可读");
     expect(!existsSync(negBackup), "预检失败时不创建备份目录");
@@ -1588,7 +1732,7 @@ async function runSelftest() {
 
     // 3) apply
     const backupDir = join(root, "backup-apply");
-    r = runCli(scriptPath, ["--data-dir", fixtureDir, "--apply", "--backup-dir", backupDir]);
+    r = runCli(scriptPath, ["--data-dir", fixtureDir, "--apply", "--backup-dir", backupDir], planPath);
     expect(r.status === 0, "apply exit 0", `status=${r.status}\n${r.stderr}\n${r.stdout.slice(-800)}`);
     const backupPath = join(backupDir, "control.sqlite");
     const receiptPath = join(backupDir, "receipt-case-attribution.json");
@@ -1598,9 +1742,9 @@ async function runSelftest() {
     const receipt = readReceipt(receiptPath);
     const afterApply = snapshotControl(controlPath);
     expect(afterApply.cases.length === original.cases.length, "apply 后案例总数不变（35）");
-    expect(afterApply.cases.filter((c) => c.function_id === GENERAL_FUNCTION_ID).length === 6, "apply 后 fn_general_calibration 下 6 条");
-    expect(afterApply.cases.filter((c) => c.function_id === CONTENT_FUNCTION_ID).length === 1, "apply 后 content-planning-method 下 1 条");
-    expect(afterApply.cases.filter((c) => c.function_id === MANJU_FUNCTION_ID).length === 28, "apply 后 fn_role_ai_manju 保留 28 条占位案例");
+    expect(afterApply.cases.filter((c) => c.function_id === GENERAL_FUNCTION_ID).length === 6, `apply 后 ${GENERAL_FUNCTION_ID} 下 6 条`);
+    expect(afterApply.cases.filter((c) => c.function_id === CONTENT_FUNCTION_ID).length === 1, `apply 后 ${CONTENT_FUNCTION_ID} 下 1 条`);
+    expect(afterApply.cases.filter((c) => c.function_id === SOURCE_FUNCTION_ID).length === 28, `apply 后 ${SOURCE_FUNCTION_ID} 保留 28 条占位案例`);
     const afterById = new Map(afterApply.cases.map((c) => [c.case_id, c]));
     for (const b of original.cases) {
       const a = afterById.get(b.case_id);
@@ -1647,19 +1791,19 @@ async function runSelftest() {
     expect(afterApply.aliases.length === original.aliases.length + 2, "apply 只新增 2 条别名");
     for (const alias of NEW_ALIASES) {
       const row = afterApply.aliases.find((a) => a.alias === alias && a.function_id === GENERAL_FUNCTION_ID);
-      expect(!!row && row.origin === "manual" && row.created_at === receipt.timestamp, `新别名 ${alias} → fn_general_calibration（manual）`);
+      expect(!!row && row.origin === "manual" && row.created_at === receipt.timestamp, `新别名 ${alias} → ${GENERAL_FUNCTION_ID}（manual）`);
     }
-    expect(afterApply.aliases.some((a) => a.alias === "AI漫剧" && a.function_id === MANJU_FUNCTION_ID), "既有别名 AI漫剧 → fn_role_ai_manju 保留");
+    expect(afterApply.aliases.some((a) => a.alias === SOURCE_ALIAS && a.function_id === SOURCE_FUNCTION_ID), `既有别名 ${SOURCE_ALIAS} → ${SOURCE_FUNCTION_ID} 保留`);
     // receipt 断言
     expect(receipt.tool === TOOL && receipt.migratedCount === 7 && receipt.preservedCount === 28, "receipt: tool/migratedCount=7/preservedCount=28");
-    expect(receipt.before.casesTotal === 35 && receipt.after.casesTotal === 35 && receipt.after.casesByFunction[GENERAL_FUNCTION_ID] === 6 && receipt.after.casesByFunction[MANJU_FUNCTION_ID] === 28, "receipt: before/after 计数正确");
+    expect(receipt.before.casesTotal === 35 && receipt.after.casesTotal === 35 && receipt.after.casesByFunction[GENERAL_FUNCTION_ID] === 6 && receipt.after.casesByFunction[SOURCE_FUNCTION_ID] === 28, "receipt: before/after 计数正确");
     expect(receipt.backupPath === backupPath && receipt.evidence.mode === "memory.sqlite:mem_admissions" && receipt.evidence.ruleSetMatched === true, "receipt: backupPath 与 evidence(memory) 记录正确");
     expect(Array.isArray(receipt.cases) && receipt.cases.length === 7 && receipt.cases.every((c) => c.from && c.to && c.updated_atBefore && c.updated_atAfter === receipt.timestamp), "receipt: 7 条 cases 明细完整");
     expect(receipt.created.aliases.length === 2 && receipt.created.revision.body_hash === sha256Hex(normalizeText(GENERAL_BODY)), "receipt: created 明细完整");
 
     // 4) 幂等二次 apply
     const backupDir2 = join(root, "backup-second");
-    r = runCli(scriptPath, ["--data-dir", fixtureDir, "--apply", "--backup-dir", backupDir2]);
+    r = runCli(scriptPath, ["--data-dir", fixtureDir, "--apply", "--backup-dir", backupDir2], planPath);
     expect(r.status === 0, "第二次 apply exit 0");
     expect(r.stdout.includes("alreadyApplied"), "第二次 apply 报告 alreadyApplied");
     expect(sameJson(snapshotControl(controlPath), afterApply), "第二次 apply 不改库");
@@ -1669,14 +1813,14 @@ async function runSelftest() {
     {
       const db = openReadWrite(controlPath);
       try {
-        db.prepare("UPDATE sf_function_cases SET function_id = ? WHERE case_id = ?").run(MANJU_FUNCTION_ID, CASES[0].caseId);
+        db.prepare("UPDATE sf_function_cases SET function_id = ? WHERE case_id = ?").run(SOURCE_FUNCTION_ID, CASES[0].caseId);
       } finally {
         db.close();
       }
     }
     const partialSnap = snapshotControl(controlPath);
     const backupDir3 = join(root, "backup-partial");
-    r = runCli(scriptPath, ["--data-dir", fixtureDir, "--apply", "--backup-dir", backupDir3]);
+    r = runCli(scriptPath, ["--data-dir", fixtureDir, "--apply", "--backup-dir", backupDir3], planPath);
     expect(r.status !== 0, "部分已迁移状态 apply 被拒绝（非 0）");
     expect(sameJson(snapshotControl(controlPath), partialSnap), "部分已迁移状态 apply 不写库");
     expect(!existsSync(backupDir3), "部分已迁移状态不建备份目录");
@@ -1693,7 +1837,7 @@ async function runSelftest() {
 
     // 6) rollback
     const rollbackDir = join(root, "backup-rollback");
-    r = runCli(scriptPath, ["--rollback", "--receipt", receiptPath, "--data-dir", fixtureDir, "--backup-dir", rollbackDir]);
+    r = runCli(scriptPath, ["--rollback", "--receipt", receiptPath, "--data-dir", fixtureDir, "--backup-dir", rollbackDir], planPath);
     expect(r.status === 0, "rollback exit 0", `status=${r.status}\n${r.stderr}\n${r.stdout.slice(-800)}`);
     const afterRollback = snapshotControl(controlPath);
     expect(sameJson(afterRollback, original), "rollback 完全还原：案例/职能/revision/别名/步骤 与原始快照逐字段一致");
@@ -1706,7 +1850,7 @@ async function runSelftest() {
 
     // 7) 幂等二次 rollback
     const rollbackDir2 = join(root, "backup-rollback-again");
-    r = runCli(scriptPath, ["--rollback", "--receipt", receiptPath, "--data-dir", fixtureDir, "--backup-dir", rollbackDir2]);
+    r = runCli(scriptPath, ["--rollback", "--receipt", receiptPath, "--data-dir", fixtureDir, "--backup-dir", rollbackDir2], planPath);
     expect(r.status === 0, "第二次 rollback exit 0");
     expect(r.stdout.includes("alreadyRolledBack"), "第二次 rollback 报告 alreadyRolledBack");
     expect(sameJson(snapshotControl(controlPath), original), "第二次 rollback 不改库");
@@ -1714,13 +1858,13 @@ async function runSelftest() {
 
     // 8) 回滚后可再次 apply 并回滚（可重复执行）
     const backupDir4 = join(root, "backup-reapply");
-    r = runCli(scriptPath, ["--data-dir", fixtureDir, "--apply", "--backup-dir", backupDir4]);
+    r = runCli(scriptPath, ["--data-dir", fixtureDir, "--apply", "--backup-dir", backupDir4], planPath);
     expect(r.status === 0, "rollback 后再次 apply exit 0", `status=${r.status}\n${r.stderr}`);
     const receipt2Path = join(backupDir4, "receipt-case-attribution.json");
     expect(existsSync(receipt2Path), "再次 apply 生成新 receipt");
     expect(snapshotControl(controlPath).cases.filter((c) => c.function_id === GENERAL_FUNCTION_ID).length === 6, "再次 apply 迁移 6 条到 general");
     const rollbackDir3 = join(root, "backup-rollback-reapply");
-    r = runCli(scriptPath, ["--rollback", "--receipt", receipt2Path, "--data-dir", fixtureDir, "--backup-dir", rollbackDir3]);
+    r = runCli(scriptPath, ["--rollback", "--receipt", receipt2Path, "--data-dir", fixtureDir, "--backup-dir", rollbackDir3], planPath);
     expect(r.status === 0, "再次 apply 后 rollback exit 0", `status=${r.status}\n${r.stderr}`);
     expect(sameJson(snapshotControl(controlPath), original), "再次 apply→rollback 后仍与原始快照一致");
 
@@ -1730,12 +1874,12 @@ async function runSelftest() {
     copyFileSync(join(root, "fixture-original-control.sqlite"), join(fallbackDir, "control.sqlite"));
     expect(!existsSync(join(fallbackDir, "memory.sqlite")), "回退夹具没有 memory.sqlite");
     const backupDir5 = join(root, "backup-fallback");
-    r = runCli(scriptPath, ["--data-dir", fallbackDir, "--apply", "--backup-dir", backupDir5]);
+    r = runCli(scriptPath, ["--data-dir", fallbackDir, "--apply", "--backup-dir", backupDir5], planPath);
     expect(r.status === 0, "无 memory.sqlite 回退 apply exit 0", `status=${r.status}\n${r.stderr}\n${r.stdout.slice(-600)}`);
     const fbReceipt = readReceipt(join(backupDir5, "receipt-case-attribution.json"));
     expect(fbReceipt.evidence.mode === "explicit-case-id-fallback" && fbReceipt.evidence.memoryAvailable === false, "fallback receipt 记录 explicit-case-id-fallback");
     expect(snapshotControl(join(fallbackDir, "control.sqlite")).cases.filter((c) => c.function_id === GENERAL_FUNCTION_ID).length === 6, "fallback apply 迁移 6 条到 general");
-    r = runCli(scriptPath, ["--rollback", "--receipt", join(backupDir5, "receipt-case-attribution.json"), "--data-dir", fallbackDir, "--backup-dir", join(root, "backup-fallback-rollback")]);
+    r = runCli(scriptPath, ["--rollback", "--receipt", join(backupDir5, "receipt-case-attribution.json"), "--data-dir", fallbackDir, "--backup-dir", join(root, "backup-fallback-rollback")], planPath);
     expect(r.status === 0, "fallback rollback exit 0", `status=${r.status}\n${r.stderr}`);
     expect(sameJson(snapshotControl(join(fallbackDir, "control.sqlite")), original), "fallback rollback 还原原始快照");
 
@@ -1754,7 +1898,7 @@ async function runSelftest() {
       }
     }
     const failBackupDir = join(root, "backup-fail-tx");
-    r = runCli(scriptPath, ["--data-dir", failDir, "--apply", "--backup-dir", failBackupDir]);
+    r = runCli(scriptPath, ["--data-dir", failDir, "--apply", "--backup-dir", failBackupDir], planPath);
     expect(r.status !== 0, "事务内 UPDATE 失败时 apply 非 0 退出");
     expect((r.stdout + r.stderr).includes("SELFTEST_BLOCK_UPDATE"), "失败输出包含底层错误（SELFTEST_BLOCK_UPDATE）");
     expect(sameJson(snapshotControl(join(failDir, "control.sqlite")), original), "事务失败 ROLLBACK 后完全回到原始快照（新建职能/revision/别名均未留下）");
@@ -1787,6 +1931,7 @@ function parseCli(argv) {
     dataDir: null,
     backupDir: null,
     receipt: null,
+    plan: null,
   };
   const valueOf = (arg, i) => {
     const eq = arg.indexOf("=");
@@ -1816,6 +1961,11 @@ function parseCli(argv) {
       if (!value) throw new UsageError("--receipt 不能为空");
       opts.receipt = value;
       i = next;
+    } else if (a === "--plan" || a.startsWith("--plan=")) {
+      const { value, next } = valueOf(a, i);
+      if (!value) throw new UsageError("--plan 不能为空");
+      opts.plan = value;
+      i = next;
     } else {
       throw new UsageError(`未知参数: ${a}`);
     }
@@ -1840,8 +1990,8 @@ async function main() {
     return 0;
   }
   if (opts.selftest) {
-    if (opts.apply || opts.rollback || opts.dataDir || opts.backupDir || opts.receipt || opts.dryRun) {
-      console.error("[用法错误] --selftest 不能与 --apply / --rollback / --data-dir / --backup-dir / --receipt / --dry-run 混用。");
+    if (opts.apply || opts.rollback || opts.dataDir || opts.backupDir || opts.receipt || opts.dryRun || opts.plan) {
+      console.error("[用法错误] --selftest 不能与 --apply / --rollback / --data-dir / --backup-dir / --receipt / --dry-run / --plan 混用。");
       return 2;
     }
     return await runSelftest();
@@ -1860,6 +2010,16 @@ async function main() {
   }
   if (opts.receipt && !opts.rollback) {
     console.error("[用法错误] --receipt 仅用于 --rollback。");
+    return 2;
+  }
+  if (!opts.plan) {
+    console.error("[用法错误] 非 --selftest 操作必须通过 --plan <path> 显式提供私有案例清单；仓库只带合成自测夹具。");
+    return 2;
+  }
+  try {
+    applyScenario(JSON.parse(readFileSync(resolve(opts.plan), "utf8")));
+  } catch (err) {
+    console.error(`[错误] 无法加载 --plan: ${err instanceof Error ? err.message : String(err)}`);
     return 2;
   }
   const dataDir = resolve(opts.dataDir ?? DEFAULT_DATA_DIR);

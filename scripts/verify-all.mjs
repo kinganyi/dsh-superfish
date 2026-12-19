@@ -15,6 +15,8 @@ const sharedSteps = [
   { name: "build + build-artifact-check", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "build.mjs")] },
   { name: "copy-lint (static copy gate)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "copy-lint.mjs")] },
   { name: "copy-lint --self-test", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "copy-lint.mjs"), "--self-test"] },
+  { name: "privacy-check (public repo & package surface)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "privacy-check.mjs")] },
+  { name: "privacy-check --self-test", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "privacy-check.mjs"), "--self-test"] },
 ];
 const steps = [...sharedSteps];
 

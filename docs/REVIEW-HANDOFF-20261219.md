@@ -5,7 +5,7 @@
 ## 0. 给审查 Agent 的独立审查约定
 
 1. **不要相信实现方自述或本文件的结论**：先独立阅读源码、迁移与测试，再对照本文件；本文件用于定位范围，不作为通过依据。
-2. **先只读、后验证**：不要修改主仓文件、生产数据库、`I:\app\DSH-Home\home\profiles`、远端主机，也不要 push、发布 npm、切正式。需要跑构建/测试时使用仓库脚本（测试自建临时库）；不要在 `profiles/desktop` 或 `home/profiles` 下执行 `pnpm install`。
+2. **先只读、后验证**：不要修改主仓文件、生产数据库、`<DSH_HOME>/profiles`、远端主机，也不要 push、发布 npm、切正式。需要跑构建/测试时使用仓库脚本（测试自建临时库）；不要在 `profiles/desktop` 或 `home/profiles` 下执行 `pnpm install`。
 3. **不碰明文秘密**：不要读取、复制、输出或写入任何密码、API Key、Token、私钥；不要调用凭据解密或让秘密进入审查报告。涉及凭据请用代码与测试夹具审查。
 4. **报告格式**：每条发现给出严重级别、文件:行号、触发条件/复现步骤、实测或可确定的证据、影响范围、建议修法；无法验证的写 `unjudgeable` 并附所需取证命令，不得写成已通过。
    - **红（阻塞）**：安全越权/明文泄露/数据丢失或不可恢复、核心链路确定性错误、迁移破坏。
@@ -18,18 +18,18 @@
 
 | 项目 | 事实（送审时点） |
 | --- | --- |
-| 插件源码仓 | `I:\app\dsh-superfish`（唯一插件源码仓；独立 Git 仓） |
+| 插件源码仓 | 本仓库根目录（唯一插件源码仓；独立 Git 仓） |
 | 分支 / 源码基线 | `main`；源码基线 `4408ac4`（完整 `4408ac4be3c7d7bf9c692dfd8df79ca11f44760f`；`feat(host): wire DSH session alerts into authenticated presence feed`）。本送审文件随后以 docs-only 提交合入；审查时以 `git rev-parse HEAD` 为准（源码应与该基线一致，除非审查期间有新提交）。 |
 | 版本 | `dsh-superfish@2.11.0`（本地集成版本；**未发布 npm、未 push、未切正式**；npm 最新已发布版本 2.10.0） |
-| 环境 | Windows；DSH 0.3.0-rc.4；宿主代码基线 `I:\app\dsh-build\src-0.3.0-rc.4`；系统 Node v26.14.0；DSH Electron Node v24.22.3 |
-| 桌面安装 | `I:\app\DSH-Home\home\profiles\desktop` 通过 link 指向 `I:\app\dsh-superfish`；已安装 `2.11.0` |
+| 环境 | Windows；DSH 0.3.0-rc.4；宿主代码基线 `<DSH_SOURCE>`（0.3.0-rc.4 检出）；系统 Node v26.14.0；DSH Electron Node v24.22.3 |
+| 桌面安装 | `<DSH_HOME>/profiles/desktop` 通过 link 指向本仓库根目录；已安装 `2.11.0` |
 | 当前构建指纹 | `lib/build-stamp.json`: `builtAt 2026-12-19T04:32:43.403Z`，`src` sha256 `ecbdcb517c0d7cfd10e256883e38f5e26a1adc497c68b07ba9be244401c1f897`，`295 files`；`node scripts/build-artifact-check.mjs` 在送审前通过 |
-| 生产运行数据 | `I:\app\DSH-Home\.dsh-data\superfish\`（`control.sqlite` / `memory.sqlite` / `corpus.sqlite`，只读查证；禁止审查写入） |
-| 研发认知工作区 | `I:\app\DSH-Home\workspace\superfish-工作区`（`docs/00`–`07`、`SESSION_STATE.md`、`AGENTS.md`、治理工具；不是业务源码） |
+| 生产运行数据 | `<SuperFish dataDir>`（默认 `~/.dsh-data/superfish/`；`control.sqlite` / `memory.sqlite` / `corpus.sqlite`，只读查证；禁止审查写入） |
+| 研发认知工作区 | 独立的研发认知工作区根目录（`docs/00`–`07`、`SESSION_STATE.md`、`AGENTS.md`、治理工具；不是业务源码） |
 
 ### 1.1 关键时间线与基线局限
 
-- 最近一次**完整双运行时全量门禁**是在 **`ee098b3`** 上实跑：`node scripts/verify-all.mjs` → `verify-all PASSED (74/74 gates green)`，EXIT 0；日志 `I:\app\DSH-Home\workspace\superfish-工作区\.tmp\remote-station\logs\rt-main-verify-all.log`（250,674 B，sha256 `a8c6ce5cbf152a8a9fc838793a4c91573cdcc3f0bf125c73329e163735df2253`，2026-12-19 12:11–12:12 CST）。
+- 最近一次**完整双运行时全量门禁**是在 **`ee098b3`** 上实跑：`node scripts/verify-all.mjs` → `verify-all PASSED (74/74 gates green)`，EXIT 0；日志见研发工作区 `.tmp/remote-station/logs/rt-main-verify-all.log`（250,674 B，sha256 `a8c6ce5cbf152a8a9fc838793a4c91573cdcc3f0bf125c73329e163735df2253`，2026-12-19 12:11–12:12 CST）。
 - 当前 HEAD `4408ac4` 在 `ee098b3` 之上还有两个由另一工作线加入的提交：
   - `9b7199d feat(host): normalize DSH session lifecycle and pending-input alerts`
   - `4408ac4 feat(host): wire DSH session alerts into authenticated presence feed`
@@ -130,17 +130,17 @@ SuperFish 是挂载在 DeepSeek Harness（DSH）里的单进程插件，目标�
 | Edge 隔离 QA | PASS：8 页签固定高度 633.59px / y 稳定；3 成员中仅 1 个设 QA 远程驻点、其余本机；刷新持久；API 回读一致、`boundMembershipCount=1`；花名册远程徽标；BOT 页无旧入口；普通资料全员可见文案正确；0 console error | `.tmp/remote-station/rt-ui-qa/qa-report.json`、同目录截图 |
 | 后端独立提交测试 | `feat/runtime-scope-backend @ d286809`：remote 28/28、data 7/7、m4/v24/roster/m2/v26/v28/v29/v31/phase-c 等旧受影响套件 PASS | worker 回执；PM 合并后 74 门复验以上表为准 |
 
-> 工作区目录：`I:\app\DSH-Home\workspace\superfish-工作区\.tmp\remote-station\`。`.tmp` 是本地运行证据目录，不属于 git 跟踪交付；若审查环境没有这些文件，请直接在当前 HEAD 重跑命令获取新证据。
+> 工作区目录（相对研发认知工作区）：`.tmp/remote-station/`。`.tmp` 是本地运行证据目录，不属于 git 跟踪交付；若审查环境没有这些文件，请直接在当前 HEAD 重跑命令获取新证据。
 
 ### 4.2 如何复现
 
-PowerShell 环境准备（仓库脚本按需读取 `DSH_SOURCE` 等；不要改 profile）：
+PowerShell 环境准备（以下尖括号为占位符，按本机实际路径替换；仓库脚本按需读取 `DSH_SOURCE` 等；不要改 profile）：
 
 ```powershell
-$env:DSH_SOURCE = 'I:\app\dsh-build\src-0.3.0-rc.4'
-$env:DSH_HOME   = 'I:\app\DSH-Home\home'
-$env:DSH_ELECTRON = 'I:\app\DSH-Home\app\DeepSeek Harness.exe'
-Set-Location 'I:\app\dsh-superfish'
+$env:DSH_SOURCE = '<DSH_SOURCE_DIR>'
+$env:DSH_HOME   = '<DSH_HOME_DIR>'
+$env:DSH_ELECTRON = '<DSH_INSTALL_DIR>\app\DeepSeek Harness.exe'
+Set-Location '<REPO_ROOT>'
 ```
 
 只读/低副作用检查：
@@ -192,7 +192,7 @@ node scripts/verify-all.mjs
 
 ```text
 审查代表：<agent/模型>
-审查对象：I:\app\dsh-superfish @ <git rev-parse HEAD>
+审查对象：<REPO_ROOT> @ <git rev-parse HEAD>
 审查时间：<ISO/CST>
 实跑命令与结果：<command → exit code / 关键读数 / 日志路径>
 
