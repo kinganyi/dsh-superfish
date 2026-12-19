@@ -1683,11 +1683,6 @@ export interface SuperfishApiClient {
       readonly action?: CorpusAccessActionDto;
     },
   ): Promise<FetchResult<readonly CorpusAccessLogDto[]>>;
-  deleteCorpusSession(
-    host: string,
-    sessionId: string,
-    reason?: string,
-  ): Promise<FetchResult<DeleteCorpusSessionResultDto>>;
   getStorageLocations(): Promise<FetchResult<StorageLocationsOverviewDto>>;
   preflightStorageRelocation(body: {
     readonly kind: ManagedStorageKindDto;
@@ -1715,8 +1710,6 @@ export interface SuperfishApiClient {
   pullAnalysisBatch(
     body: PullAnalysisBatchRequestDto,
   ): Promise<FetchResult<PullAnalysisBatchResponseDto>>;
-  /** Owner-only: read the in-memory auto-run state for all supported groups. */
-  getAnalysisAutoRuns(): Promise<FetchResult<AnalysisAutoRunListDto>>;
   startAnalysisAutoRun(
     body: AnalysisAutoRunStartRequestDto,
   ): Promise<FetchResult<AnalysisAutoRunStateDto>>;
@@ -1727,23 +1720,6 @@ export interface SuperfishApiClient {
     readonly includeCorpus?: boolean;
     readonly actor?: string;
   }): Promise<FetchResult<BackupManifestDto>>;
-  listAttentionItems(filters?: {
-    readonly status?: AttentionStatusDto;
-    readonly projectId?: string;
-    readonly topicKey?: string;
-    readonly limit?: number;
-  }): Promise<FetchResult<readonly AttentionItemDto[]>>;
-  ackAttentionItem(
-    attentionId: string,
-    actor?: string,
-  ): Promise<FetchResult<AttentionItemDto>>;
-  dismissAttentionItem(
-    attentionId: string,
-    actor?: string,
-  ): Promise<FetchResult<AttentionItemDto>>;
-  dispatchNotification(
-    body: ChannelNotifyRequestDto,
-  ): Promise<FetchResult<ChannelDispatchResultDto>>;
   getDualBrainGraph(params?: {
     readonly humanDepth?: BrainGraphDepth;
     readonly aiDepth?: BrainGraphDepth;
@@ -1751,7 +1727,6 @@ export interface SuperfishApiClient {
     readonly aiFocusId?: string | null;
     readonly maxNodesPerSide?: number;
   }): Promise<FetchResult<DualBrainGraphDto>>;
-  listVaultTags(limit?: number): Promise<FetchResult<readonly VaultTagStatDto[]>>;
   backfillVaultTags(): Promise<FetchResult<VaultTagBackfillDto>>;
   buildMemoryLinks(body?: {
     readonly scopeKind?: string;
@@ -1867,12 +1842,6 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
         `/corpus/access-logs${suffix ? `?${suffix}` : ""}`,
       );
     },
-    deleteCorpusSession(host, sessionId, reason) {
-      return fetcher<DeleteCorpusSessionResultDto>(
-        `/corpus/sessions/${encodeURIComponent(host)}/${encodeURIComponent(sessionId)}`,
-        jsonRequestInit({ actor: "owner", ...(reason ? { reason } : {}) }, "DELETE"),
-      );
-    },
     getStorageLocations() {
       return fetcher<StorageLocationsOverviewDto>("/storage/locations");
     },
@@ -1920,9 +1889,6 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
         jsonRequestInit(body),
       );
     },
-    getAnalysisAutoRuns() {
-      return fetcher<AnalysisAutoRunListDto>("/analysis/auto-run");
-    },
     startAnalysisAutoRun(body) {
       return fetcher<AnalysisAutoRunStateDto>(
         "/analysis/auto-run",
@@ -1946,35 +1912,6 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
         }),
       );
     },
-    listAttentionItems(filters) {
-      const qs = new URLSearchParams();
-      if (filters?.status) qs.set("status", filters.status);
-      if (filters?.projectId) qs.set("projectId", filters.projectId);
-      if (filters?.topicKey) qs.set("topicKey", filters.topicKey);
-      if (typeof filters?.limit === "number" && Number.isFinite(filters.limit) && filters.limit > 0) {
-        qs.set("limit", String(Math.trunc(filters.limit)));
-      }
-      const suffix = qs.toString();
-      return fetcher<readonly AttentionItemDto[]>(`/attention${suffix ? `?${suffix}` : ""}`);
-    },
-    ackAttentionItem(attentionId, actor = "owner") {
-      return fetcher<AttentionItemDto>(
-        `/attention/${encodeURIComponent(attentionId)}/ack`,
-        jsonRequestInit({ actor }),
-      );
-    },
-    dismissAttentionItem(attentionId, actor = "owner") {
-      return fetcher<AttentionItemDto>(
-        `/attention/${encodeURIComponent(attentionId)}/dismiss`,
-        jsonRequestInit({ actor }),
-      );
-    },
-    dispatchNotification(body) {
-      return fetcher<ChannelDispatchResultDto>(
-        "/notify",
-        jsonRequestInit({ actor: "owner", ...body }),
-      );
-    },
     getDualBrainGraph(params) {
       const qs = new URLSearchParams();
       if (params?.humanDepth !== undefined) qs.set("humanDepth", String(params.humanDepth));
@@ -1986,12 +1923,6 @@ export function createSuperfishApi(fetcher: SuperfishFetcher = fetchSuperfish): 
       }
       const suffix = qs.toString();
       return fetcher<DualBrainGraphDto>(`/graph/dual-brain${suffix ? `?${suffix}` : ""}`);
-    },
-    listVaultTags(limit = 50) {
-      const qs = new URLSearchParams();
-      if (Number.isFinite(limit) && limit > 0) qs.set("limit", String(Math.trunc(limit)));
-      const suffix = qs.toString();
-      return fetcher<readonly VaultTagStatDto[]>(`/vault/tags${suffix ? `?${suffix}` : ""}`);
     },
     backfillVaultTags() {
       return fetcher<VaultTagBackfillDto>("/graph/backfill-tags", jsonRequestInit({ actor: "owner" }));
@@ -2117,23 +2048,6 @@ function krPath(projectKey: string, suffix: string): string {
   return `/projects/${encodeURIComponent(projectKey)}${suffix}`;
 }
 
-/** GET /projects/:key/key-result-proposals?status=… */
-export function listKrProposals(
-  projectKey: string,
-  status?: KrProposalStatusDto,
-): Promise<FetchResult<readonly KrProposalDto[]>> {
-  const qs = status ? `?status=${encodeURIComponent(status)}` : "";
-  return fetchSuperfish<readonly KrProposalDto[]>(krPath(projectKey, `/key-result-proposals${qs}`));
-}
-
-/** POST /projects/:key/key-result-proposals — Owner drafts a proposal (optional path; AI uses tools). */
-export function createKrProposal(
-  projectKey: string,
-  body: KrProposalCreateDto,
-): Promise<FetchResult<KrProposalDto>> {
-  return fetchSuperfish(krPath(projectKey, "/key-result-proposals"), jsonRequestInit(body));
-}
-
 /** POST /projects/:key/key-result-proposals/:proposalId/approve — Owner approves, optionally with edits. */
 export function approveKrProposal(
   projectKey: string,
@@ -2156,14 +2070,6 @@ export function rejectKrProposal(
     krPath(projectKey, `/key-result-proposals/${encodeURIComponent(proposalId)}/reject`),
     jsonRequestInit(body ?? {}),
   );
-}
-
-/** POST /projects/:key/key-results — Owner creates an active v1 KR (no legacy status/progress fields). */
-export function createKr(
-  projectKey: string,
-  body: KrDefinitionInputDto,
-): Promise<FetchResult<ProjectKeyResultDto>> {
-  return fetchSuperfish(krPath(projectKey, "/key-results"), jsonRequestInit(body));
 }
 
 /**
@@ -2217,26 +2123,6 @@ export function reopenKr(
   );
 }
 
-/** GET /projects/:key/key-results/:krId/deliveries — fresh delivery rows for one KR. */
-export function listKrDeliveries(
-  projectKey: string,
-  krId: string,
-): Promise<FetchResult<readonly KrDeliveryDto[]>> {
-  return fetchSuperfish(krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/deliveries`));
-}
-
-/** POST /projects/:key/key-results/:krId/deliveries — submit evidence (link http/https, or path inside artifacts root). */
-export function submitKrDelivery(
-  projectKey: string,
-  krId: string,
-  body: KrDeliverySubmitDto,
-): Promise<FetchResult<KrDeliveryMutationResultDto>> {
-  return fetchSuperfish(
-    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/deliveries`),
-    jsonRequestInit(body),
-  );
-}
-
 /** POST …/deliveries/:deliveryId/accept — Owner acceptance (the ONLY path to `achieved`). */
 export function acceptKrDelivery(
   projectKey: string,
@@ -2259,42 +2145,6 @@ export function rejectKrDelivery(
 ): Promise<FetchResult<KrDeliveryMutationResultDto>> {
   return fetchSuperfish(
     krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/deliveries/${encodeURIComponent(deliveryId)}/reject`),
-    jsonRequestInit(body ?? {}),
-  );
-}
-
-/** POST …/deliveries/:deliveryId/withdraw — withdraw a pending (submitted) delivery. */
-export function withdrawKrDelivery(
-  projectKey: string,
-  krId: string,
-  deliveryId: string,
-): Promise<FetchResult<KrDeliveryMutationResultDto>> {
-  return fetchSuperfish(
-    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/deliveries/${encodeURIComponent(deliveryId)}/withdraw`),
-    jsonRequestInit({}),
-  );
-}
-
-/** POST …/deliveries/:deliveryId/reverify — Owner-triggered evidence re-validation (size/sha256, path containment). */
-export function reverifyKrDelivery(
-  projectKey: string,
-  krId: string,
-  deliveryId: string,
-): Promise<FetchResult<{ readonly delivery: KrDeliveryDto; readonly changed: boolean; readonly code: string | null }>> {
-  return fetchSuperfish(
-    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/deliveries/${encodeURIComponent(deliveryId)}/reverify`),
-    jsonRequestInit({}),
-  );
-}
-
-/** POST /projects/:key/key-results/:krId/nudge {note?} — Owner nudge (steering or owner_attention). */
-export function nudgeKr(
-  projectKey: string,
-  krId: string,
-  body?: { readonly note?: string },
-): Promise<FetchResult<KrNudgeResultDto>> {
-  return fetchSuperfish(
-    krPath(projectKey, `/key-results/${encodeURIComponent(krId)}/nudge`),
     jsonRequestInit(body ?? {}),
   );
 }
