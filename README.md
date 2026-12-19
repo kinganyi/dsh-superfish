@@ -190,6 +190,7 @@ dsh plugin --profile desktop add ./dsh-superfish
 - **数据在你自己机器上**：默认位于 DSH 数据目录旁的 `.dsh-data/superfish/`（`control.sqlite` / `memory.sqlite` / `corpus.sqlite`）；可在「设置 → 存储」查看并整体迁移。插件不向云端上传你的数据。
 - **采集默认全开，供给按级过滤**：语料与记忆默认记录；注入上下文、响应检索、把语料供出时按可见范围过滤，并逐笔写入访问日志。
 - **诚实的安全边界**：六层权限是协议内的治理边界，用于防止遵守工具约定的 AI 越界；它不替代操作系统账户隔离或全盘加密。
+- **受控自进化（ADR-4 Wave-3）**：KR 验收/退回与委托结算后由系统静默写入 `sf_function_outcome_samples`（固定枚举 note + 幂等 execution_id + 项目名册隔离 + `outcome_sampling` 上限设置）；普通项目/成员绑定会话不能拉取分析批次或被标 `is_analyst`，`dsh-adapter` 过滤 `[SuperFish`/`sf-*`/`msg_sf_*` 自指消息；`AnalysisRunner` 遵守 `sf_ai_budget`。详见 [`docs/RSI-SILENT-SAMPLING.md`](./docs/RSI-SILENT-SAMPLING.md)。
 
 ---
 
