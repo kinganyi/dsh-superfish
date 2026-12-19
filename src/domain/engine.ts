@@ -1200,7 +1200,7 @@ export class SuperfishEngine {
           targetKind: "project",
           targetId: res.projectId,
           decision: "allow",
-          reason: `owner_deleted_project(sessions=${res.detachedSessions},streams=${res.removedStreams},docs=${res.detachedDocs},roots=${res.removedRoots},krs=${res.removedKeyResults},rooms=${res.archivedRooms},tickets=${res.detachedTickets})`,
+          reason: `owner_deleted_project(sessions=${res.detachedSessions},streams=${res.removedStreams},docs=${res.detachedDocs},roots=${res.removedRoots},krs=${res.removedKeyResults},stationTasks=${res.removedStationTasks ?? 0},rooms=${res.archivedRooms},tickets=${res.detachedTickets})`,
           traceId,
           eventId: evt.eventId,
           onBehalfOf: attr.onBehalfOf,
@@ -13336,6 +13336,13 @@ export class SuperfishEngine {
       if (!existing) return errResult("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在：${id}`);
       if (existing.status !== "active") return errResult("MEMBERSHIP_INACTIVE", `项目成员会话已停用：${id}`);
       if (nextNodeId !== null) {
+        if (this.storage.getProjectStatusById(existing.projectId) === "archived") {
+          return errResult("PROJECT_ARCHIVED", `项目已归档，不能为成员会话绑定远端驻点：${existing.projectId}`);
+        }
+        const boundBot = this.storage.getBotDetail(existing.botId);
+        if (!boundBot || boundBot.status === "retired") {
+          return errResult("BOT_RETIRED", `BOT 已退役，不能为其成员会话绑定远端驻点：${existing.botId}`);
+        }
         const node = this.storage.getRuntimeNode(nextNodeId);
         if (!node) return errResult("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${nextNodeId}`);
         if (!node.enabled) return errResult("RUNTIME_NODE_DISABLED", `驻点已停用，不能绑定：${node.name}`);
@@ -13345,7 +13352,7 @@ export class SuperfishEngine {
       }
       const updated = this.storage.runControlTx(() => {
         const matched = this.storage.setMembershipRuntimeNode(id, nextNodeId);
-        if (!matched) throw codedError("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在或已停用：${id}`);
+        if (!matched) throw codedError("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在、已停用，或其所属项目已归档 / BOT 已退役：${id}`);
         const traceId = nextId("trace");
         const refs: Array<{ readonly kind: string; readonly id: string }> = [
           { kind: "membership", id },

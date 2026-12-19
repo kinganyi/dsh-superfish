@@ -686,6 +686,7 @@ export class SqliteStorage implements StoragePort {
   getFlagshipBot() { return this.m1.getFlagshipBot(); }
   listBotsBrief() { return this.m1.listBotsBrief(); }
   listProjects(): readonly ProjectSummaryView[] { return this.m1.listProjects(); }
+  getProjectStatusById(projectId: string): string | null { return this.m1.getProjectStatusById(projectId); }
   getProjectDetail(projectKey: string): ProjectDetailView | null {
     const detail = this.m1.getProjectDetail(projectKey);
     if (!detail) return null;
