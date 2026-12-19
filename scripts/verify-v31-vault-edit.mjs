@@ -1157,6 +1157,157 @@ await test("T7. Legacy confirm-delete requires presence=missing; ingest path rul
   }
 });
 
+// ── T8. BUG-R9: EOF frontmatter boundary + CRLF body edits + case-insensitive ingest rollback ──
+await test("T8. BUG-R9: no-trailing-EOL frontmatter body edit inserts EOL (LF/CRLF), keeps fence/title; case-insensitive ingest rollback restores original bytes; external edit survives rollback", async () => {
+  const dir = makeTempDir("fm-eof");
+  const handle = applyForTest({ webServer: { register: () => () => {} } }, { dataDir: dir });
+  try {
+    const vaultDir = join(dir, "vault");
+    const cases = [
+      {
+        relPath: "notes/eof-lf.md",
+        first: "---\ntitle: T\n---",
+        title: "T",
+        edited: "---\ntitle: T\n---\n# Hello\n",
+        again: "---\ntitle: T\n---\n# Again\n",
+        eol: "lf",
+      },
+      {
+        relPath: "notes/eof-dots.md",
+        first: "---\ntitle: Dot\n...",
+        title: "Dot",
+        edited: "---\ntitle: Dot\n...\n# Hello\n",
+        again: "---\ntitle: Dot\n...\n# Again\n",
+        eol: "lf",
+      },
+      {
+        relPath: "notes/eof-crlf.md",
+        first: "---\r\ntitle: T\r\ntags: [旧标签]\r\n---",
+        title: "T",
+        edited: "---\r\ntitle: T\r\ntags: [旧标签]\r\n---\r\n# Hello\r\nline2\r\n",
+        again: "---\r\ntitle: T\r\ntags: [旧标签]\r\n---\r\n# Again\r\n",
+        eol: "crlf",
+      },
+    ];
+    for (const c of cases) {
+      // Ingest seeds raw bytes (createVaultDoc normalizes EOL, so it cannot seed a CRLF fixture).
+      const seededRes = await apiCall(handle, "POST", "/vault/ingest", {
+        sourceKind: "markdown",
+        sourceLabel: "eof frontmatter seed",
+        files: [{ relPath: c.relPath, content: c.first, aiVisible: true }],
+      }, OWNER_PEER);
+      assert.equal(seededRes.statusCode, 201, `seed ${c.relPath}: ${seededRes.raw}`);
+      const docId = seededRes.json.data.docIds[0];
+      const abs = join(vaultDir, ...c.relPath.split("/"));
+      assert.equal(readFileSync(abs, "utf8"), c.first, `seed ${c.relPath} must be byte-exact`);
+      let doc = (await apiCall(handle, "GET", `/vault/docs/${docId}`, undefined, OWNER_PEER)).json.data;
+      assert.equal(doc.title, c.title);
+      assert.equal(doc.eol, c.eol);
+
+      // Body edit: closing fence has no trailing EOL -> a separator must be inserted before the body.
+      const body = c.eol === "crlf" ? "# Hello\nline2\n" : "# Hello\n";
+      const editedRes = await apiCall(handle, "PUT", `/vault/docs/${docId}/content`, {
+        baseSha256: doc.contentSha256,
+        content: body,
+        mode: "body",
+      }, OWNER_PEER);
+      assert.equal(editedRes.statusCode, 200, `body edit ${c.relPath}: ${editedRes.raw}`);
+      assert.equal(readFileSync(abs, "utf8"), c.edited, `${c.relPath}: closing fence must be separated from body, EOL preserved`);
+      assert.equal(readFileSync(abs, "utf8").includes("---#"), false, "frontmatter fence must never glue to body");
+      doc = (await apiCall(handle, "GET", `/vault/docs/${docId}`, undefined, OWNER_PEER)).json.data;
+      assert.equal(doc.title, c.title, "frontmatter title must survive body edit");
+      assert.equal(doc.eol, c.eol);
+      assert.match(doc.body, /# Hello/, "edited body must be readable");
+      if (c.relPath.includes("crlf")) {
+        assert.ok(doc.tags.includes("旧标签"), "frontmatter tags survive CRLF body edit");
+        assert.equal(/[^\r]\n/.test(readFileSync(abs, "utf8")), false, "CRLF document must not contain bare LF");
+      }
+
+      // A second body edit stays well-formed (boundary is stable, never grows/shrinks separators).
+      const againRes = await apiCall(handle, "PUT", `/vault/docs/${docId}/content`, {
+        baseSha256: doc.contentSha256,
+        content: "# Again\n",
+        mode: "body",
+      }, OWNER_PEER);
+      assert.equal(againRes.statusCode, 200, `second body edit ${c.relPath}: ${againRes.raw}`);
+      assert.equal(readFileSync(abs, "utf8"), c.again, `${c.relPath}: repeated edit must stay well-formed`);
+    }
+
+    // Empty body with no-trailing-EOL frontmatter stays byte-identical (no gratuitous newline).
+    const emptySeed = await apiCall(handle, "POST", "/vault/docs", { relPath: "notes/eof-empty.md", content: "---\ntitle: E\n---" }, OWNER_PEER);
+    assert.equal(emptySeed.statusCode, 201);
+    const emptyEdit = await apiCall(handle, "PUT", `/vault/docs/${emptySeed.json.data.docId}/content`, {
+      baseSha256: emptySeed.json.data.contentSha256,
+      content: "",
+      mode: "body",
+    }, OWNER_PEER);
+    assert.equal(emptyEdit.statusCode, 200);
+    assert.equal(emptyEdit.json.data.currentVersion, 1, "empty body edit is a no-op (no new version)");
+    assert.equal(emptyEdit.json.data.contentSha256, emptySeed.json.data.contentSha256);
+    assert.equal(readFileSync(join(vaultDir, "notes", "eof-empty.md"), "utf8"), "---\ntitle: E\n---");
+
+    // No frontmatter: body mode still replaces the whole text without inventing a fence/newline.
+    const plainSeed = await apiCall(handle, "POST", "/vault/docs", { relPath: "notes/plain.md", content: "# Old" }, OWNER_PEER);
+    assert.equal(plainSeed.statusCode, 201);
+    const plainEdit = await apiCall(handle, "PUT", `/vault/docs/${plainSeed.json.data.docId}/content`, {
+      baseSha256: plainSeed.json.data.contentSha256,
+      content: "# New\n",
+      mode: "body",
+    }, OWNER_PEER);
+    assert.equal(plainEdit.statusCode, 200);
+    assert.equal(readFileSync(join(vaultDir, "notes", "plain.md"), "utf8"), "# New\n");
+
+    // ── case-insensitive ingest: existing `MixedCase.md` must be found for `mixedcase.md`,
+    //    updated in place (single DB row), and rollback must restore it instead of unlinking it.
+    const mixedSeed = await apiCall(handle, "POST", "/vault/docs", { relPath: "notes/MixedCase.md", content: "# Original\n\nuser-owned bytes\n" }, OWNER_PEER);
+    assert.equal(mixedSeed.statusCode, 201, `seed mixed case: ${mixedSeed.raw}`);
+    const mixedDocId = mixedSeed.json.data.docId;
+    const mixedAbs = join(vaultDir, "notes", "MixedCase.md");
+    const ing = await apiCall(handle, "POST", "/vault/ingest", {
+      sourceKind: "markdown",
+      sourceLabel: "case variant overwrite",
+      files: [{ relPath: "notes/mixedcase.md", content: "# Ingested\n\nbatch bytes\n", aiVisible: true }],
+    }, OWNER_PEER);
+    assert.equal(ing.statusCode, 201, `case variant ingest: ${ing.raw}`);
+    assert.equal(ing.json.data.docIds.length, 0, "case variant must overwrite the indexed doc, not create a new one");
+    let mixedDoc = (await apiCall(handle, "GET", `/vault/docs/${mixedDocId}`, undefined, OWNER_PEER)).json.data;
+    assert.equal(mixedDoc.relPath, "notes/MixedCase.md");
+    assert.equal(mixedDoc.currentVersion, 2);
+    assert.equal(readFileSync(mixedAbs, "utf8"), "# Ingested\n\nbatch bytes\n");
+    let memDb = openSqlite(join(dir, "memory.sqlite"), { readOnly: true });
+    try {
+      const rows = memDb.prepare("SELECT doc_id, rel_path, current_version FROM vault_doc WHERE lower(rel_path) = lower(?)").all("notes/mixedcase.md");
+      assert.equal(rows.length, 1, "case-insensitive vault identity must keep a single vault_doc row");
+      assert.equal(String(rows[0].doc_id), mixedDocId);
+    } finally {
+      memDb.close();
+    }
+    const rb = await apiCall(handle, "POST", `/vault/batches/${ing.json.data.batchId}/rollback`, { reason: "case rollback" }, OWNER_PEER);
+    assert.equal(rb.statusCode, 200, `case variant rollback: ${rb.raw}`);
+    assert.equal(existsSync(mixedAbs), true, "rollback must restore, never unlink, the pre-existing MixedCase.md file");
+    assert.equal(readFileSync(mixedAbs, "utf8"), "# Original\n\nuser-owned bytes\n", "rollback restores original user bytes");
+    mixedDoc = (await apiCall(handle, "GET", `/vault/docs/${mixedDocId}`, undefined, OWNER_PEER)).json.data;
+    assert.equal(mixedDoc.currentVersion, 1);
+
+    // ── rollback must not delete a batch-created file edited externally (DB still at v1).
+    const extIng = await apiCall(handle, "POST", "/vault/ingest", {
+      sourceKind: "markdown",
+      sourceLabel: "external edit protection",
+      files: [{ relPath: "notes/ext-edited.md", content: "# Batch\n\nbatch bytes\n", aiVisible: true }],
+    }, OWNER_PEER);
+    assert.equal(extIng.statusCode, 201);
+    const extAbs = join(vaultDir, "notes", "ext-edited.md");
+    writeFileSync(extAbs, utf8("# User Edited\n\noutside the DB\n"));
+    const extRb = await apiCall(handle, "POST", `/vault/batches/${extIng.json.data.batchId}/rollback`, { reason: "external edit" }, OWNER_PEER);
+    assert.equal(extRb.statusCode, 200);
+    assert.equal(existsSync(extAbs), true, "rollback must keep an externally edited batch-created file");
+    assert.equal(readFileSync(extAbs, "utf8"), "# User Edited\n\noutside the DB\n", "external edit bytes preserved");
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
 const failed = results.filter((r) => r.status === "FAIL");
 console.log(`\n[verify-v31-vault-edit] ${results.length - failed.length}/${results.length} PASS`);
 if (failed.length > 0) {

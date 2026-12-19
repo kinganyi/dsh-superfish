@@ -8,6 +8,7 @@ import { extractDshLiveEvent } from "../src/app/adapters/dsh-adapter.ts";
 import { SessionRuntime } from "../src/app/session-runtime.ts";
 import { redactCorpusText, redactMetaString } from "../src/domain/redact.ts";
 import { installProjectRoleContext } from "../src/host/project-role-context.ts";
+import { installSharedMemoryContext, SHARED_MEMORY_CONTEXT_NAME } from "../src/host/shared-memory-context.ts";
 import { buildAllSuperfishToolDefinitions } from "../src/host/tool-registry.ts";
 
 const secret = ["Synth", "Fixture", "927", "_!"].join("");
@@ -206,4 +207,70 @@ const prompt = context.text({ session: { id: sid } });
 assert.ok(prompt.includes(tool.name) && !prompt.includes(secret));
 assert.equal(context.text({ session: { id: sid } }), prompt);
 dispose();
+
+// O-03 injection path: the shared-memory systemPrompt.context entry forwards the bound session's
+// botId + sessionUid (+ projectId only in full mode) to assembleInjectContext and degrades safely.
+{
+  const calls = [];
+  const prompts = [];
+  const boundSession = { sessionUid: "u-inject-1", botId: "bot-1", projectId: "project-1" };
+  const injectEngine = {
+    getSessionByHostId: (host, id) => id === sid
+      ? { ok: true, data: boundSession, effects: [] }
+      : { ok: true, data: null, effects: [] },
+    assembleInjectContext: (params) => {
+      calls.push(params);
+      return {
+        ok: true,
+        data: {
+          staticPrefix: "STATIC-BOT-IDENTITY",
+          dynamicContext: params.mode === "bot-only"
+            ? "## BOT-ONLY-MEMORY"
+            : "## 相关历史记忆\n- 项目记忆\n- 当前会话",
+        },
+      };
+    },
+  };
+  const fakeCtx = {
+    systemPrompt: {
+      context: (entry) => {
+        prompts.push(entry);
+        return () => {
+          const idx = prompts.indexOf(entry);
+          if (idx >= 0) prompts.splice(idx, 1);
+        };
+      },
+    },
+  };
+  const offFull = installSharedMemoryContext({ ctx: fakeCtx, engine: injectEngine, mode: "full", maxMemories: 5 });
+  assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].name, SHARED_MEMORY_CONTEXT_NAME);
+  const fullText = prompts[0].text({ session: { id: sid } });
+  assert.ok(fullText.includes("STATIC-BOT-IDENTITY"));
+  assert.ok(fullText.includes("项目记忆") && fullText.includes("当前会话"));
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].botId, "bot-1");
+  assert.equal(calls[0].projectId, "project-1");
+  assert.equal(calls[0].sessionUid, "u-inject-1");
+  assert.equal(calls[0].mode, "full");
+  assert.equal(calls[0].maxMemories, 5);
+  offFull();
+
+  const offBot = installSharedMemoryContext({ ctx: fakeCtx, engine: injectEngine, mode: "bot-only", maxMemories: 5 });
+  const botText = prompts[0].text({ session: { id: sid } });
+  assert.ok(botText.includes("BOT-ONLY-MEMORY") && !botText.includes("项目记忆"));
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].mode, "bot-only");
+  assert.equal(calls[1].projectId, null, "bot-only must not forward projectId");
+  assert.equal(calls[1].sessionUid, "u-inject-1");
+  offBot();
+
+  const offNeg = installSharedMemoryContext({ ctx: fakeCtx, engine: injectEngine, mode: "full" });
+  const callsBefore = calls.length;
+  assert.equal(prompts[0].text({ session: { id: "unbound-session" } }), "");
+  assert.equal(prompts[0].text({}), "");
+  assert.equal(calls.length, callsBefore, "unbound/missing host session must not assemble memory context");
+  offNeg();
+}
+
 console.log("PASS project library: owner capture, DSH lifecycle, tools, scope, corpus filtering, role context");
