@@ -69,6 +69,22 @@ export class AnalysisBatchConflictError extends Error {
   }
 }
 
+/**
+ * ADR-4 runtime/evolution isolation: a project-bound session is a normal business session and may
+ * never be silently marked `is_analyst=1` or pull an evolution batch. The error carries a stable
+ * code so the engine/tool layers surface a typed refusal instead of a generic failure.
+ */
+export class AnalysisSessionIsolationError extends Error {
+  readonly code = "ANALYSIS_SESSION_NOT_DEDICATED";
+
+  constructor() {
+    super(
+      "ANALYSIS_SESSION_NOT_DEDICATED: 该会话已绑定项目/成员席位，属于普通业务会话，不能拉取分析批次或被标记为分析会话；请使用未绑定项目的专用分析会话",
+    );
+    this.name = "AnalysisSessionIsolationError";
+  }
+}
+
 // Type-only compatibility exports. The domain owns the wire and persistence contracts.
 export type { AiTaskRowView, AnalysisProposalInput, AnalysisProgressWrite as M4AnalysisBatchProgressPatch };
 
@@ -1784,6 +1800,41 @@ export class M4DecisionEvolutionStore {
   }
 
   /**
+   * ADR-4 runtime/evolution isolation: rejects a session that is bound to a project (directly via
+   * `sf_sessions.project_id` / `stream_id` or through a seat in `sf_project_memberships`). Unbound
+   * sessions are the dedicated analysis sessions this guard allows through.
+   */
+  private assertDedicatedAnalysisSession(sessionUidOrHostSid: string): void {
+    const clean = typeof sessionUidOrHostSid === "string" ? sessionUidOrHostSid.trim() : "";
+    if (!clean) return;
+    const row = this.controlDb
+      .prepare(
+        `SELECT s.project_id, s.stream_id,
+                EXISTS(
+                  SELECT 1 FROM sf_project_memberships m WHERE m.session_uid = s.session_uid
+                ) AS member_bound
+           FROM sf_sessions s
+          WHERE s.session_uid = ? OR s.session_id = ?
+          ORDER BY CASE WHEN s.session_uid = ? THEN 0 ELSE 1 END
+          LIMIT 1`,
+      )
+      .get(clean, clean, clean) as
+      | {
+          readonly project_id?: unknown;
+          readonly stream_id?: unknown;
+          readonly member_bound?: unknown;
+        }
+      | undefined;
+    if (!row) return;
+    const hasProject = row.project_id !== null && row.project_id !== undefined;
+    const hasStream = row.stream_id !== null && row.stream_id !== undefined;
+    const memberBound = Number(row.member_bound ?? 0) === 1;
+    if (hasProject || hasStream || memberBound) {
+      throw new AnalysisSessionIsolationError();
+    }
+  }
+
+  /**
    * Anti-Recursion Gate (Gate 1/3): atomically UPSERTs `sf_sessions.is_analyst = 1`
    * even if `SessionRuntime`'s 150ms micro-batch has not yet flushed the session row!
    * Also attempts best-effort mirror onto `corpus_session` if writable, returning coordinates
@@ -1797,6 +1848,8 @@ export class M4DecisionEvolutionStore {
     if (!clean) {
       throw new Error("INVALID_ANALYST_SESSION: sessionUidOrHostSid cannot be empty");
     }
+    // ADR-4: normal project/member-bound business sessions are never silently marked as analysts.
+    this.assertDedicatedAnalysisSession(clean);
     const now = nowIso();
     let result: { sessionUid: string; host: string; sessionId: string; created: boolean };
 
@@ -1901,6 +1954,9 @@ export class M4DecisionEvolutionStore {
           ? params.analystSessionUid.trim()
           : null;
       if (cleanAnalystSid) {
+        // ADR-4: refuse BEFORE any mutation — a project/member-bound business session can neither
+        // pull an evolution batch nor be silently marked is_analyst=1.
+        this.assertDedicatedAnalysisSession(cleanAnalystSid);
         this.markSessionAnalyst(cleanAnalystSid);
       }
 

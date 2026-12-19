@@ -915,6 +915,8 @@ export interface StoragePort {
     actor: string,
     options?: FunctionOutcomeRecordOptions,
   ): FunctionOutcomeRecordResult | null;
+  /** ADR-4: rolling-window count of ledger samples attributed to one actor (silent-sampling cap). */
+  countFunctionOutcomeSamplesByActorSince(actorId: string, sinceIso: string): number;
   rollbackFunctionRevision(params: {
     readonly functionId: string;
     readonly targetRevisionId: string;

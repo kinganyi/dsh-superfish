@@ -750,6 +750,25 @@ export function extractDshLiveEvent(
       };
     }
 
+    // ADR-4 / audit LLM08 (self-referential pollution): SuperFish's own injected prompts (steering
+    // room messages, escalation tickets, delegation continuations, role wake-ups) reuse the `user`
+    // role. They are system chatter, not human dialogue — never ingest them into the corpus.
+    const rpcId = readNonEmptyStr(sourceObj?.rpcId) ?? "";
+    if (
+      /^sf[-_]/i.test(rpcId)
+      || /^msg_sf_/i.test(msgId ?? "")
+      || /^\s*[\[【]\s*SuperFish/i.test(text)
+    ) {
+      return {
+        segments: [],
+        shadowLocs: [],
+        replacedRange: null,
+        titleUpdate: null,
+        cwdUpdate: null,
+        skippedReason: "self_referential_superfish",
+      };
+    }
+
     if (seq !== null) {
       options.dialogueSeqs?.add(seq);
     }

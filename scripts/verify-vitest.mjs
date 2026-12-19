@@ -2,12 +2,11 @@
 /**
  * Vitest gate for `tests/*.test.ts` (`scripts/verify-vitest.mjs`).
  *
- * The plugin repo intentionally carries no devDependencies, so the 6 API-level
- * Vitest suites (4 original alert/presence suites + 2 regression suites added
- * by R-01/R-08) are executed with the Vitest CLI bundled inside the DSH
- * checkout (located through `toolchain.mjs`). This keeps the suites inside
- * `verify-all` without adding packages to the plugin or installing anything
- * into a DSH profile.
+ * The plugin repo intentionally carries no devDependencies, so every `tests/*.test.ts` file
+ * (alert/presence, R-01/R-08 regressions, ADR-2 delegations, Wave-3 ADR-4 RSI sampling/isolation)
+ * is executed with the Vitest CLI bundled inside the DSH checkout (located through
+ * `toolchain.mjs`). The directory is discovered dynamically; this keeps the suites inside
+ * `verify-all` without adding packages to the plugin or installing anything into a DSH profile.
  *
  * Run standalone: `node scripts/verify-vitest.mjs`
  * Exit: 0 only when every `tests/*.test.ts` file passes.

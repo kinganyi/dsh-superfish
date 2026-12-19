@@ -49,6 +49,7 @@ import type {
 } from "./cognitive-graph.ts";
 import { verifyHashCaliber } from "./hashing.ts";
 import { nextId, nowIso } from "./ids.ts";
+import { sampleSilentOutcomes, type SilentOutcomeCause } from "./outcome-sampling.ts";
 import type { ObservedSummary, UtilityScore } from "./function-scorecard.ts";
 import {
   detectScopeOverlaps,
@@ -3031,6 +3032,17 @@ export class SuperfishEngine {
         );
         return res;
       });
+      // ADR-4 silent sampling: best-effort, bounded, idempotent; runs AFTER the business commit and
+      // never changes (or fails) the acceptance result. Only a bot-submitted delivery is attributed.
+      if (delivery.submittedByKind === "bot") {
+        this.sampleSilentOutcomeForBots({
+          projectId: kr.projectId,
+          botIds: [delivery.submittedById],
+          success: true,
+          cause: "kr_delivery_accepted",
+          executionId: `outcome:kr_delivery:${delivery.deliveryId}:accepted`,
+        });
+      }
       return okResult(
         {
           delivery: result.delivery,
@@ -3110,6 +3122,16 @@ export class SuperfishEngine {
         );
         return out;
       });
+      // ADR-4 silent sampling: failed/rejected outcomes are real evidence too (rework signal).
+      if (res.delivery.submittedByKind === "bot") {
+        this.sampleSilentOutcomeForBots({
+          projectId: kr.projectId,
+          botIds: [res.delivery.submittedById],
+          success: false,
+          cause: "kr_delivery_rejected",
+          executionId: `outcome:kr_delivery:${res.delivery.deliveryId}:rejected`,
+        });
+      }
       return okResult(res, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
       return krResultFromError(err, "KR_REJECT_DELIVERY_FAILED");
@@ -8456,6 +8478,33 @@ export class SuperfishEngine {
     }
   }
 
+  /**
+   * ADR-4 / Wave-3 — silent, project-scoped, bounded real-outcome sampling for governed transitions.
+   * Best-effort by construction: any storage / settings / attribution fault is swallowed so the
+   * business transition (acceptance, rejection, settlement) has already committed and stays intact.
+   */
+  private sampleSilentOutcomeForBots(params: {
+    readonly projectId: string;
+    readonly botIds: readonly string[];
+    readonly success: boolean;
+    readonly cause: SilentOutcomeCause;
+    readonly executionId: string;
+  }): void {
+    try {
+      sampleSilentOutcomes(this.storage, {
+        projectId: params.projectId,
+        botIds: params.botIds,
+        success: params.success,
+        cause: params.cause,
+        executionId: params.executionId,
+        record: (functionId, success, note, actor, options) =>
+          this.recordFunctionOutcome(functionId, success, note, actor, options),
+      });
+    } catch {
+      /* silent sampling must never affect the business result */
+    }
+  }
+
   recordFunctionOutcome(
     functionId: string,
     success: boolean,
@@ -11168,7 +11217,8 @@ export class SuperfishEngine {
       const out = this.storage.pullNextAnalysisBatch(params);
       return okResult(out, [{ kind: "refresh_panel", scope: "evolution" }]);
     } catch (err) {
-      return errResult("ANALYSIS_PULL_FAILED", err instanceof Error ? err.message : String(err));
+      // Preserve typed storage refusals (e.g. ANALYSIS_SESSION_NOT_DEDICATED) for callers/tests.
+      return errResult(errorCodeOf(err) ?? "ANALYSIS_PULL_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -11192,7 +11242,8 @@ export class SuperfishEngine {
       const res = this.storage.markSessionAnalyst(sessionUidOrHostSid, options);
       return okResult(res);
     } catch (err) {
-      return errResult("MARK_ANALYST_FAILED", err instanceof Error ? err.message : String(err));
+      // Preserve typed isolation refusals (ANALYSIS_SESSION_NOT_DEDICATED).
+      return errResult(errorCodeOf(err) ?? "MARK_ANALYST_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 
