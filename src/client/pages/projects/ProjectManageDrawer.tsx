@@ -29,10 +29,11 @@ import {
 import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
 import { GoalBlock } from "./GoalBlock.tsx";
 import { ArtifactRootsPanel } from "./ArtifactRootsPanel.tsx";
+import { ProjectRuntimePanel } from "./ProjectRuntimePanel.tsx";
 import { ProjectRosterBar } from "./ProjectRosterBar.tsx";
 import { classifySessionScope } from "./sessionScope.ts";
 
-export type ManageDrawerTab = "goal" | "roster" | "streams" | "krs" | "sessions" | "roots" | "settings" | "create";
+export type ManageDrawerTab = "goal" | "roster" | "streams" | "krs" | "sessions" | "runtime" | "roots" | "settings" | "create";
 
 const TYPE_OPTIONS: readonly SfSelectOption[] = [
   { value: "code", label: "软件研发" },
@@ -348,6 +349,7 @@ export function ProjectManageDrawer(props: {
     { id: "streams", label: "工作线" },
     { id: "krs", label: "成果区目录" },
     { id: "sessions", label: `会话归属` },
+    { id: "runtime", label: "运行位置" },
     { id: "roots", label: "目录" },
     { id: "settings", label: "设置" },
   ];
@@ -685,6 +687,17 @@ export function ProjectManageDrawer(props: {
             );
           })}
         </div>
+      )}
+
+      {/* ── Runtime Location per Project Member Session ── */}
+      {!isCreateMode && detail && props.tab === "runtime" && (
+        <ProjectRuntimePanel
+          projectKey={detail.project.key}
+          memberships={props.memberships}
+          onRefresh={props.onRefresh}
+          onError={props.onError}
+          onNotice={props.onNotice}
+        />
       )}
 
       {/* ── Project Roots ── */}

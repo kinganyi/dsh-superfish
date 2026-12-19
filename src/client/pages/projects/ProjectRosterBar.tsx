@@ -538,6 +538,11 @@ export function ProjectRosterBar(props: {
                     <div className="sf-roster-botline">
                       <strong>{view.botLabel}</strong>
                       {!view.sessionBound && <Badge tone="warn">未创建</Badge>}
+                      {m.runtimeNodeId && (
+                        <span title={`运行位置：远程驻点「${m.runtimeNodeName || m.runtimeNodeId}」`}>
+                          <Badge tone="accent">远程</Badge>
+                        </span>
+                      )}
                     </div>
                     <button
                       type="button"
