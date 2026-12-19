@@ -49,6 +49,7 @@ const suites = [
   "verify-v31-kr-governance",
   "verify-v31-patrol-followups",
   "verify-v31-factory-preset",
+  "verify-r09-storage-integrity",
   "verify-v32-remote-station",
   "verify-v32-remote-station-data",
 ];

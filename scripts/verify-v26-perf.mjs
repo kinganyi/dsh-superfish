@@ -222,7 +222,9 @@ await test("T1. 3 index-heavy migrations (control v15 / memory v8 / corpus v4) +
     // sf_bots.runtime_node_id), moving control 14 -> 15.
     // v3.3 membership runtime scope added `0016_v33_membership_runtime.sql` (membership runtime_node_id
     // + backfill/clear legacy bots column + room+membership task uniqueness), moving control 15 -> 16.
-    assert.equal(health.control.version, 16, `control must be exactly v16 (0016_v33_membership_runtime), got ${health.control.version}`);
+    // R-09 root-unbind integrity added `0017_v34_root_unbind_integrity.sql` (delivery root SET NULL),
+    // moving control 16 -> 17.
+    assert.equal(health.control.version, 17, `control must be exactly v17 (0017_v34_root_unbind_integrity), got ${health.control.version}`);
     // v3.1 vault editor added `memory/0008_v31_vault_trash.sql` (vault_trash / vault_trash_versions),
     // moving memory 7 -> 8. Corpus is unchanged by that line.
     assert.equal(health.memory.version, 8, `memory must be exactly v8 (0008_v31_vault_trash), got ${health.memory.version}`);
