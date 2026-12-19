@@ -16,6 +16,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchSuperfish } from "../api.ts";
 import {
+  barrierSuperfishCache,
   dropSuperfishCache,
   peekSuperfishCache,
   resolveSuperfishStaleTimeMs,
@@ -197,6 +198,9 @@ export function useSwrSuperfish<T>(
         // or another surface would resurrect the value that was just cleared.
         dropSuperfishCache(path);
       } else {
+        // A GET already in flight for this key must not overwrite the
+        // optimistic value (or be reused by the next surface asking for it).
+        barrierSuperfishCache(path);
         writeSuperfishCache<T>(path, {
           data: value,
           ts: "",

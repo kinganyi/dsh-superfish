@@ -110,6 +110,16 @@ export function dropSuperfishCache(path: string): void {
   cacheEntries.delete(path);
 }
 
+/**
+ * Start a new cache generation for `path` and detach any GET already in
+ * flight for it, without deleting the current entry. Used before an
+ * optimistic write so a pre-write response can neither be shared nor stored.
+ */
+export function barrierSuperfishCache(path: string): void {
+  cacheEpoch += 1;
+  inFlight.delete(path);
+}
+
 export function clearSuperfishCache(): void {
   cacheEpoch += 1;
   inFlight.clear();
