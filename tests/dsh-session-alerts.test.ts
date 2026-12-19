@@ -581,3 +581,55 @@ describe("active feed 排序与生命周期", () => {
     expect(store.onTurnEnd({ sessionId: "s-order", turn: 1, reason: { kind: "completed" } })?.action).toBe("created");
   });
 });
+
+describe("有界容量与会话清理（R-01）", () => {
+  it("超过 maxAlerts 时先淘汰最旧已解决墓碑；active 保留最新提醒", () => {
+    let now = 1_000;
+    const store = new DshSessionAlerts({ now: () => now, maxAlerts: 3 });
+    store.onTurnEnd({ sessionId: "s-a", turn: 1, reason: { kind: "completed" } });
+    now += 1;
+    store.onTurnEnd({ sessionId: "s-b", turn: 1, reason: { kind: "completed" } });
+    now += 1;
+    const pending = store.onQuestionRequest({ sessionId: "s-c", callId: "c1", questions: [{ question: "？" }] })!.alert;
+    expect(store.size).toBe(3);
+    expect(store.resolvePending("waiting_answer", pending.id)).toBe(true);
+    now += 1;
+    store.onTurnEnd({ sessionId: "s-d", turn: 1, reason: { kind: "completed" } });
+    expect(store.size).toBe(3);
+    expect(store.getAlert(pending.id)).toBeUndefined();
+    expect(store.getAlert("turn:s-a:1")).toBeDefined();
+    expect(store.getAlert("turn:s-b:1")).toBeDefined();
+    expect(store.getAlert("turn:s-d:1")).toBeDefined();
+  });
+
+  it("全部 active 时淘汰最低优先级的最旧提醒，高优 waiting_approval 保留", () => {
+    let now = 1_000;
+    const store = new DshSessionAlerts({ now: () => now, maxAlerts: 2 });
+    store.onTurnEnd({ sessionId: "s-a", turn: 1, reason: { kind: "completed" } });
+    now += 1;
+    store.onApprovalRequest({ sessionId: "s-a", callId: "a-1", toolName: "bash" });
+    now += 1;
+    store.onTurnEnd({ sessionId: "s-b", turn: 1, reason: { kind: "completed" } });
+    expect(store.size).toBe(2);
+    expect(store.getAlert("turn:s-a:1")).toBeUndefined();
+    expect(store.getAlert("pending:s-a:waiting_approval:a-1")).toBeDefined();
+    expect(store.getAlert("turn:s-b:1")).toBeDefined();
+  });
+
+  it("clearSession 同时清掉该会话 active 与 resolved 墓碑，不影响其他会话", () => {
+    let now = 1_000;
+    const store = new DshSessionAlerts({ now: () => now });
+    store.onTurnEnd({ sessionId: "s-1", turn: 1, reason: { kind: "completed" } });
+    const q = store.onQuestionRequest({ sessionId: "s-1", callId: "c1", questions: [{ question: "？" }] })!.alert;
+    store.resolvePending("waiting_answer", q.id);
+    store.onTurnEnd({ sessionId: "s-2", turn: 1, reason: { kind: "completed" } });
+    expect(store.size).toBe(3);
+    expect(store.clearSession("s-1")).toBe(2);
+    expect(store.getAlert("turn:s-1:1")).toBeUndefined();
+    expect(store.getAlert(q.id)).toBeUndefined();
+    expect(store.getAlert("turn:s-2:1")).toBeDefined();
+    expect(store.clearSession("")).toBe(0);
+    expect(store.clearSession("s-2")).toBe(1);
+    expect(store.size).toBe(0);
+  });
+});
