@@ -5,7 +5,8 @@
  * detects overlapping write scopes across active sessions, and extracts
  * file target paths from write tool calls deterministically.
  */
-import { normalizePathString, type PresenceView, type ScopeOverlapWarning } from "./projects.ts";
+import { hasPathTraversal, isSameOrSubPathKey, normalizeConstraintPathKey } from "./path-utils.ts";
+import type { PresenceView, ScopeOverlapWarning } from "./projects.ts";
 
 /** Tool names recognized as mutating files on disk. */
 export const WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
@@ -24,6 +25,33 @@ export const WRITE_TOOL_NAMES: ReadonlySet<string> = new Set([
   "rename_file",
 ]);
 
+/**
+ * Shell / terminal / arbitrary-code tools can write anywhere on disk without exposing a path
+ * argument. When a session has declared a restricted write scope, these tools are denied by the
+ * host guard; they remain allowed when the session has NOT locked a write scope.
+ */
+export const SHELL_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "shell",
+  "bash",
+  "sh",
+  "zsh",
+  "powershell",
+  "pwsh",
+  "cmd",
+  "terminal",
+  "exec",
+  "exec_command",
+  "run_command",
+  "run_shell",
+  "execute",
+  "execute_command",
+  "process",
+  "spawn",
+  "node",
+  "python",
+  "python3",
+]);
+
 const PATH_ARG_KEYS = [
   "path",
   "Path",
@@ -31,29 +59,39 @@ const PATH_ARG_KEYS = [
   "filePath",
   "target_path",
   "targetPath",
+  "target",
   "TargetFile",
   "destination",
+  "destination_path",
+  "destinationPath",
   "dest",
+  "dest_path",
+  "destPath",
   "source",
   "from",
+  "to",
+  "to_path",
+  "toPath",
   "old_path",
   "oldPath",
+  "new_path",
+  "newPath",
   "src",
 ] as const;
 
 const APPLY_PATCH_PATH_RE = /^\*\*\*\s+(?:(?:Update|Add|Delete)\s+File|Move to):\s*(.+)$/gm;
 const APPLY_PATCH_HEADER_RE = /^\*\*\*\s+(?:Begin Patch|(?:Update|Add|Delete)\s+File:|Move to:)/m;
 
-function stripLeadingDotSlash(normalized: string): string {
-  let cur = normalized;
-  while (cur.startsWith("./")) {
-    cur = cur.slice(2);
-  }
-  return cur;
-}
-
 export function isWriteToolName(toolName: string): boolean {
   return WRITE_TOOL_NAMES.has(toolName.trim().toLowerCase());
+}
+
+export function isShellToolName(toolName: string): boolean {
+  const name = toolName.trim().toLowerCase();
+  if (!name) return false;
+  if (SHELL_TOOL_NAMES.has(name)) return true;
+  if (name.startsWith("superfish_")) return false;
+  return /(?:^|[_.\-/:])(shell|bash|powershell|pwsh|terminal|exec)(?:$|[_.\-/:])/.test(name);
 }
 
 /**
@@ -101,17 +139,13 @@ export function extractTargetPathsFromArgs(args: unknown, toolName?: string): st
  * Rejects any `..` traversal segment in `targetPath`.
  */
 export function isPathWithinScope(targetPath: string, scopePrefix: string): boolean {
-  if (!targetPath || !scopePrefix) return false;
-  if (/(^|[\\/])\.\.([\\/]|$)/.test(targetPath)) return false;
-  const normTarget = stripLeadingDotSlash(normalizePathString(targetPath));
-  const normScope = stripLeadingDotSlash(normalizePathString(scopePrefix));
+  if (typeof targetPath !== "string" || typeof scopePrefix !== "string") return false;
+  if (!targetPath.trim() || !scopePrefix.trim()) return false;
+  if (hasPathTraversal(targetPath) || hasPathTraversal(scopePrefix)) return false;
+  const normTarget = normalizeConstraintPathKey(targetPath);
+  const normScope = normalizeConstraintPathKey(scopePrefix);
   if (!normTarget || !normScope) return false;
-  const targetAbs = normTarget.startsWith("/") || /^[a-z]:/i.test(normTarget);
-  const scopeAbs = normScope.startsWith("/") || /^[a-z]:/i.test(normScope);
-  if (targetAbs !== scopeAbs) return false;
-  if (normTarget === normScope) return true;
-  const prefix = normScope.endsWith("/") ? normScope : `${normScope}/`;
-  return normTarget.startsWith(prefix);
+  return isSameOrSubPathKey(normTarget, normScope);
 }
 
 export interface WriteScopeCheckResult {
@@ -140,11 +174,11 @@ export function evaluateWriteScope(
     };
   }
   for (const target of targetPaths) {
-    if (/(^|[\\/])\.\.([\\/]|$)/.test(target)) {
+    if (hasPathTraversal(target)) {
       return {
         allowed: false,
         deniedPath: target,
-        reason: `路径包含非法越界段 (..): ${target}`,
+        reason: `路径包含非法越界段 (..) 或 NUL 字节: ${target}`,
       };
     }
     const ok = declaredScopes.some((scope) => isPathWithinScope(target, scope));

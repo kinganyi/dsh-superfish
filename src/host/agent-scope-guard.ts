@@ -15,10 +15,13 @@
  *   so BOTH `'agent/disposed'` AND plugin teardown (`ctx.effect`) clean up 100% of guards/listeners
  *   with zero leaked references!
  */
+import { realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, resolve as resolvePath } from "node:path";
 import { extractHostSessionId } from "../app/host-session-identity.ts";
 import type { EngineForRuntime } from "../domain/engine.ts";
 import {
   extractTargetPathsFromArgs,
+  isShellToolName,
   isWriteToolName,
 } from "../domain/presence-scope.ts";
 import { safeService, type HostContextLike } from "./host-ctx.ts";
@@ -26,7 +29,12 @@ import { safeService, type HostContextLike } from "./host-ctx.ts";
 interface AgentRefLike {
   readonly id?: string;
   readonly sessionId?: string;
-  readonly session?: { readonly id?: string };
+  readonly cwd?: string;
+  readonly session?: {
+    readonly id?: string;
+    readonly cwd?: string;
+    readonly header?: { readonly cwd?: string };
+  };
 }
 
 interface ToolExecutionLike {
@@ -64,6 +72,55 @@ function extractRawArgs(exec: ToolExecutionLike): unknown {
   return exec.arguments !== undefined ? exec.arguments : exec.args;
 }
 
+function extractCwd(execAgent: AgentRefLike | undefined, fallbackAgent: AgentRefLike | undefined): string | null {
+  for (const candidate of [
+    execAgent?.cwd,
+    execAgent?.session?.cwd,
+    execAgent?.session?.header?.cwd,
+    fallbackAgent?.cwd,
+    fallbackAgent?.session?.cwd,
+    fallbackAgent?.session?.header?.cwd,
+  ]) {
+    if (typeof candidate === "string" && candidate.trim().length > 0) return candidate.trim();
+  }
+  return null;
+}
+
+/**
+ * Resolves an existing path (or the nearest existing ancestor of a not-yet-created target) through
+ * `realpathSync.native`, collapsing symlinks / junctions / 8.3 short names before write-scope
+ * comparison. Relative paths are anchored at the host-injected session cwd.
+ */
+export function resolveScopePathWithRealpath(rawPath: string, cwd: string | null): string {
+  if (typeof rawPath !== "string" || rawPath.trim().length === 0) return rawPath;
+  const raw = rawPath.trim();
+  if (raw.includes("\0")) return raw;
+  let absolute = raw;
+  if (!isAbsolute(raw) && !/^[A-Za-z]:[\\/]/.test(raw) && !raw.startsWith("\\\\")) {
+    if (!cwd) return raw;
+    absolute = resolvePath(cwd, raw);
+  }
+  try {
+    absolute = resolvePath(absolute);
+  } catch {
+    return raw;
+  }
+  let current = absolute;
+  const tail: string[] = [];
+  for (let depth = 0; depth < 64; depth += 1) {
+    try {
+      const real = typeof realpathSync.native === "function" ? realpathSync.native(current) : realpathSync(current);
+      return tail.length > 0 ? join(real, ...tail) : real;
+    } catch {
+      const parent = dirname(current);
+      if (!parent || parent === current) break;
+      tail.unshift(basename(current));
+      current = parent;
+    }
+  }
+  return absolute;
+}
+
 export function installAgentScopeGuards(deps: {
   readonly ctx: HostContextLike;
   readonly engine: EngineForRuntime;
@@ -94,14 +151,31 @@ export function installAgentScopeGuards(deps: {
     if (agent.ctx.tools && typeof agent.ctx.tools.guard === "function") {
       const undoGuard = agent.ctx.tools.guard((exec: ToolExecutionLike) => {
         const toolName = typeof exec.name === "string" ? exec.name : "";
-        if (!isWriteToolName(toolName)) return undefined;
         const sid = resolveSessionId(exec.agent, agent);
         if (!sid) return undefined;
         const rawArgs = extractRawArgs(exec);
+        const cwd = extractCwd(exec.agent, agent);
+        // Shell / terminal tools can write arbitrary paths without exposing a path argument:
+        // when the session has locked a restricted write scope they are denied fail-closed.
+        if (isShellToolName(toolName)) {
+          const shellCheck = deps.engine.checkSessionWriteScope(sid, [], { cwd });
+          if (!shellCheck.allowed) {
+            return {
+              reason:
+                shellCheck.reason
+                ?? `SuperFish 写域守卫：已锁定写域 [${toolName}] 的会话禁止调用 Shell/终端/代码执行工具`,
+            };
+          }
+          return undefined;
+        }
+        if (!isWriteToolName(toolName)) return undefined;
         const targets = extractTargetPathsFromArgs(rawArgs, toolName);
         // Always delegate to checkSessionWriteScope (even when targets.length === 0) so
         // fail-closed blocks unparseable / pathless write tool calls when scopes are locked.
-        const check = deps.engine.checkSessionWriteScope(sid, targets);
+        const check = deps.engine.checkSessionWriteScope(sid, targets, {
+          cwd,
+          resolvePath: resolveScopePathWithRealpath,
+        });
         if (!check.allowed) {
           return {
             reason:
