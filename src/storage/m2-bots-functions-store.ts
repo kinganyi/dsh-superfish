@@ -1132,14 +1132,14 @@ export class M2BotsFunctionsStore {
       return {
         ok: false,
         code: "BOT_WRITER_NOT_HELD",
-        message: `BOT ${botId} 当前没有活跃的单写者租约`,
+        message: `BOT ${botId} 当前没有可释放的编辑权限`,
       };
     }
     if (!fromSessionUid || current.sessionUid !== fromSessionUid) {
       return {
         ok: false,
         code: "BOT_WRITER_NOT_HOLDER",
-        message: `会话 ${fromSessionUid} 并非 BOT ${botId} 的当前活跃单写者`,
+        message: `会话 ${fromSessionUid} 当前不持有 BOT ${botId} 的编辑权限`,
       };
     }
     const now = nowIso();
