@@ -1,5 +1,6 @@
 /**
- * Pure TypeScript implementation of SuperFish v1 `sf_events` hash-chain & secret redaction.
+ * Pure TypeScript implementation of SuperFish v1 `sf_events` hash-chain.
+ * Secret-key redaction lives in `governance-kernel.ts` and is re-exported here for compatibility.
  *
  * Byte-for-byte compatible with Python `superfish.core.eventlog`:
  * - `GENESIS_HASH = "sha256:" + "0".repeat(64)`
@@ -8,29 +9,12 @@
  * - `computeEventHash`: `"sha256:" + sha256(canonicalJson(material))`
  */
 import { sha256Hex } from "./hashing.ts";
+import { redactSecrets, SECRET_KEY_NAMES } from "./governance-kernel.ts";
+
+export { redactSecrets, SECRET_KEY_NAMES };
 
 export const GENESIS_HASH = `sha256:${"0".repeat(64)}`;
 export const EVENT_SCHEMA = "sfevt@1";
-
-export const SECRET_KEY_NAMES: ReadonlySet<string> = new Set([
-  "token",
-  "secret",
-  "password",
-  "passwd",
-  "api_key",
-  "apikey",
-  "access_token",
-  "refresh_token",
-  "private_key",
-  "authorization",
-  "bearer",
-  "cookie",
-  "credential",
-  "credentials",
-]);
-
-const SECRET_KEY_PATTERN =
-  /secret|token|password|passwd|api[_-]?key|private[_-]?key|credential|authorization|bearer|cookie/i;
 
 function canonicalJsonInner(value: unknown, seen: WeakSet<object>): string {
   if (value === null || value === undefined) return "null";
@@ -206,30 +190,4 @@ export function verifyEventChain(rows: Iterable<StoredEventRow>): HashChainVerif
     firstBrokenSeq: null,
     reason: null,
   };
-}
-
-function redactSecretsInner(value: unknown, seen: WeakSet<object>): unknown {
-  if (value === null || value === undefined || typeof value !== "object") return value;
-  if (seen.has(value)) return "[Circular]";
-  seen.add(value);
-  try {
-    if (Array.isArray(value)) {
-      return value.map((item) => redactSecretsInner(item, seen));
-    }
-    const out: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
-      if (SECRET_KEY_NAMES.has(key.toLowerCase()) || SECRET_KEY_PATTERN.test(key)) {
-        out[key] = "[REDACTED]";
-      } else {
-        out[key] = redactSecretsInner(val, seen);
-      }
-    }
-    return out;
-  } finally {
-    seen.delete(value);
-  }
-}
-
-export function redactSecrets<T>(value: T): T {
-  return redactSecretsInner(value, new WeakSet<object>()) as T;
 }

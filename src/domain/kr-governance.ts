@@ -12,7 +12,7 @@
  *    and Owner adoption; every new proposal / Owner-created KR must declare `requiredKinds`
  *    explicitly (at least one of link / path).
  */
-import { hasPathTraversal } from "./path-utils.ts";
+import { hasPathTraversal } from "./governance-kernel.ts";
 
 export type KrLifecycle =
   | "legacy_unreviewed"

@@ -28,6 +28,8 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 | **领域内核** | `src/domain/**` | `SuperfishEngine` 聚合根（纯逻辑、零宿主依赖、零数据库构造）：BOT × 职能、项目治理、KR、巡检、记忆、语料、演化决策、两跳溯源、认知图谱 |
 | **存储** | `src/storage/**` | 唯一 `node:sqlite` 入口、三库迁移、目录锁、版本化文件原语、存储迁移、单写语料 Worker |
 
+领域层小 TCB：`src/domain/governance-kernel.ts`（≤400 行）集中 fail-closed 人门判定 `assertHumanGate`、四格归属校验/解析、策略输入归一化 `normalizePolicyInput`/`normalizePolicySubject`、受审控制事务 `runAuditedControlTx`，以及 `hasPathTraversal`/`redactSecrets` 安全原语；`executors-policy.ts`、`path-utils.ts`、`events-hashchain.ts` 保留原路径 re-export，对外 API 不变。
+
 ### 2.1 五条硬边界（`scripts/boundary-check.mjs` 静态守卫）
 
 1. **领域层零宿主依赖**：`src/domain/**` 不 import `@deepseek-ai/*`，不碰 `node:http`，不构造 `DatabaseSync`（只依赖 `storage-port.ts` 抽象端口）。任何领域状态机都可以在纯 Node 里毫秒级测试。
@@ -214,6 +216,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 
 - **default-deny** 六层：能力授权、审批门、职能发布、记忆准入、内容外发、受控写。
 - **四格留痕**：任何有效放行裁决写齐 `actor` / `on_behalf_of` / `recorded_by` / `delegation_ref`，缺一即拒并写 `sf_audit`。
+- **小 TCB**：人门统一走 `governance-kernel.ts` 的 fail-closed `assertHumanGate`（缺失显式 `humanApprovalVerified`、非人类 provenance 或 `tool:` 通道一律拒并留 deny 审计）；受审控制写经 `runAuditedControlTx` 在一个 control 事务内落业务写入、哈希链事件与四格 allow 审计，任一步异常整体回滚。
 - **物理隔离**：工具层的引擎实例经 Proxy 白名单；`EngineForTools` 中不得出现含 `approve`/`reject` 的方法名（静态检查）；程序独占区（事件链、迁移、签字位）不暴露给 AI。
 - **OK 边界诚实**：六层权限是协议内治理边界，不宣称操作系统级隔离。
 
@@ -231,6 +234,7 @@ node scripts/verify-all.mjs         # 全量门禁（49 组验证脚本 × 2 + V
 - `verify-all.mjs` 的默认行为保持全量串行 fail-fast；局部回归用 `--only <id[,id]>`（套件名匹配双运行时，`@system`/`@electron` 精确限定）、`--from <id>`（在本次选择中续跑，含该门）、`--keep-going`（跑完并汇总全部失败，非零退出）、`--list`、`--out-dir`。每次运行写 `run-*.json|log` 与 `latest.*`，记录每门 `durationMs`、退出码、失败列表；子集通过明确标记 subset，`fullRun` 只在全选且双运行时实际跑完时为真。
 - 共享门禁含 `verify-all-selftest.mjs`，以假门注入证明参数解析、选择/续跑、fail-fast 与 keep-going 汇总、spawn 错误、每门计时和诚实标签；新增/删除套件须同步更新它的计数断言与本文件计数。
 - 验证脚本覆盖：存储与迁移、记忆与知识库、认知图谱、语料 v3、职能准入与记分卡、推进小组与路由、分析自动运行、Companion 存储与问答、巡检催办、KR 治理、花名册治理、知识库编辑等（`scripts/verify-*.mjs`）。
+- `tests/w3-governance-kernel.test.ts`（Vitest）直接覆盖小 TCB：归属信封、人门拒绝/审计、策略归一化等价矩阵、`runAuditedControlTx` 成功/空操作/异常回滚、路径与脱敏原语，以及引擎 `createPolicy`/`revokePolicy`/`approveOutboundRequest` 的审计与事件字段等价。
 - 确定性属性/失败注入门禁 `verify-property-matrix.mjs`：零外部依赖的固定种子伪随机 + 穷举矩阵，覆盖六层策略（归一化/拒绝优先/人门四格）、路径安全（绝对/UNC/`..`/Windows 边界）、委托与唤醒状态机（幂等/重放/非法迁移）、KR 多交付/退回/验收、记忆作用域隔离、`dsh-adapter` 自指/敏感过滤；6 组性质各自带正常对照，并在隔离副本中逐组注入单点变异要求必红（10 个变异体，不污染真实 worktree/DB）。
 - 验证走 Artifact Truth：主机符号从构建产物 `lib/index.js` 导入，纯客户端视图辅助与 worker/子进程存储原语从不发布的 `lib/test-exports.js`（非 `package.json#files`）导入；`verify-v26-perf` 的查询计划取生产 API 实际 prepare 的 SQL，不再手抄。
 - 测试在临时目录的隔离副本上运行，不读写生产数据。

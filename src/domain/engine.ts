@@ -228,11 +228,8 @@ import {
   DECIDER_KINDS,
   evaluateSixLayerPolicy,
   isValidDeciderKind,
-  validateAttributionEnvelope,
   validateExecutorCommand,
-  type ActorKind,
   type AiBudgetView,
-  type AttributionEnvelope,
   type AuditRowView,
   type BackupManifestView,
   type DeciderView,
@@ -243,6 +240,19 @@ import {
   type SixLayerPolicyInput,
   type SixLayerPolicyVerdict,
 } from "./executors-policy.ts";
+import {
+  assertHumanGate as evaluateHumanGate,
+  hasPathTraversal,
+  NON_HUMAN_ACTOR_ID_RE,
+  resolveAttributionEnvelope,
+  runAuditedControlTx,
+  validateAttributionEnvelope,
+  type ActorKind,
+  type AttributionEnvelope,
+  type HumanGateDecision,
+  type HumanGateParams,
+  type HumanGateSpec,
+} from "./governance-kernel.ts";
 import {
   DEFAULT_EXECUTOR_SEEDS,
   FLAGSHIP_BOT_AVOID,
@@ -276,7 +286,7 @@ import type {
   VaultTrashEntryView,
 } from "./vault-push.ts";
 import { resolveMemoryScope, type MemoryScopeKind } from "./memory-scope.ts";
-import { comparablePathKey, hasPathTraversal } from "./path-utils.ts";
+import { comparablePathKey } from "./path-utils.ts";
 import { measureAll, type TimelineTaskInput } from "./timeline.ts";
 import {
   canTransitionStationTask,
@@ -321,8 +331,6 @@ export interface CallAttributionOptions {
 export interface SetFunctionStatusOptions extends CallAttributionOptions {
   readonly unblockRevisionId?: string | null;
 }
-
-const NON_HUMAN_ACTOR_ID_RE = /^(?:bot_|worker:|tool:|system$|plugin:|runtime:)/i;
 
 /** Extracts a machine-readable `code` from storage-layer errors (FunctionAdmissionError etc.). */
 function errorCodeOf(err: unknown): string | null {
@@ -408,32 +416,6 @@ const MAX_ACTIVE_FILES = 100;
  * <0.1 ms while any real mutation still invalidates the slot through the generation key.
  */
 const RECONCILE_SOFT_TTL_MS = 60_000;
-
-function resolveAttributionEnvelope(defaults: {
-  readonly actorKind: ActorKind;
-  readonly actorId: string;
-  readonly recordedBy: string;
-  readonly onBehalfOf?: string | null;
-  readonly delegationRef?: string | null;
-  readonly override?: Partial<AttributionEnvelope>;
-}): AttributionEnvelope {
-  const actorKind = defaults.override?.actorKind ?? defaults.actorKind;
-  const actorId = (defaults.override?.actorId ?? defaults.actorId).trim() || "unknown";
-  const recordedBy = (defaults.override?.recordedBy ?? defaults.recordedBy).trim() || "domain:engine";
-  const onBehalfOf =
-    defaults.override?.onBehalfOf !== undefined
-      ? defaults.override.onBehalfOf
-      : defaults.onBehalfOf !== undefined
-        ? defaults.onBehalfOf
-        : actorKind === "human"
-          ? `human:${actorId.replace(/^human:/i, "")}`
-          : null;
-  const delegationRef =
-    defaults.override?.delegationRef !== undefined
-      ? defaults.override.delegationRef
-      : (defaults.delegationRef ?? null);
-  return { actorKind, actorId, onBehalfOf, recordedBy, delegationRef };
-}
 
 /** v3.1 owner-only BOT rename result (version untouched; no `bot.version_updated` event). */
 export interface BotRenameOutcome {
@@ -1696,77 +1678,8 @@ export class SuperfishEngine {
    *  - all four attribution slots (actor / onBehalfOf / recordedBy / delegationRef) are complete.
    * Every rejection appends an immutable deny audit row and returns a typed DomainResult error.
    */
-  private assertHumanGate(
-    params: {
-      readonly actorId?: string;
-      readonly actorKind?: ActorKind;
-      readonly humanApprovalVerified?: boolean;
-      readonly attribution?: Partial<AttributionEnvelope>;
-    },
-    gate: {
-      readonly action: string;
-      readonly targetKind: string;
-      readonly targetId: string;
-      readonly denyMessage: string;
-      readonly denyCode?: string;
-      readonly recordedBy?: string;
-      readonly delegationRef?: string;
-      readonly defaultActorId?: string;
-    },
-  ): { readonly ok: true; readonly attr: AttributionEnvelope } | { readonly ok: false; readonly result: DomainResult<never> } {
-    const rawActorId =
-      typeof params.actorId === "string" && params.actorId.trim().length > 0
-        ? params.actorId.trim()
-        : (gate.defaultActorId ?? "");
-    const attr = resolveAttributionEnvelope({
-      actorKind: params.actorKind ?? "human",
-      actorId: rawActorId,
-      recordedBy: gate.recordedBy ?? "panel:human_gate",
-      delegationRef: gate.delegationRef ?? `human_gate:${gate.action}`,
-      override: params.attribution,
-    });
-    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    const humanVerified = params.humanApprovalVerified === true;
-    const denyCode = gate.denyCode ?? "HUMAN_GATE_REQUIRED";
-    if (
-      attr.actorKind !== "human"
-      || humanVerified !== true
-      || rawActorId.length === 0
-      || attr.recordedBy.startsWith("tool:")
-      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
-    ) {
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: gate.action,
-        targetKind: gate.targetKind,
-        targetId: gate.targetId,
-        decision: "deny",
-        reason: gate.denyMessage,
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return { ok: false, result: errResult(denyCode, gate.denyMessage) };
-    }
-    if (!attrCheck.ok) {
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: gate.action,
-        targetKind: gate.targetKind,
-        targetId: gate.targetId,
-        decision: "deny",
-        reason: `ATTRIBUTION_INCOMPLETE: ${attrCheck.reason ?? "四格归属留痕校验失败"}`,
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return { ok: false, result: errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败") };
-    }
-    return { ok: true, attr };
+  private assertHumanGate(params: HumanGateParams, gate: HumanGateSpec): HumanGateDecision {
+    return evaluateHumanGate(this.storage, params, gate);
   }
 
   /**
@@ -6967,45 +6880,40 @@ export class SuperfishEngine {
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
     try {
-      const settled = this.storage.runControlTx(() => {
-        const res = this.storage.settleGoalProposal(params.proposalId.trim(), "approved", attr.actorId, params.note);
-        if (!res || !res.appliedDoc) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "project.goal_proposal_approved",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "goal_proposal", id: res.proposal.proposalId },
-          payload: {
-            projectId: res.proposal.projectId,
-            appliedDocId: res.appliedDoc.docId,
-            version: res.appliedDoc.version,
-            path: res.appliedDoc.path,
-            sha256: res.appliedDoc.sha256,
-            note: res.proposal.decisionNote,
-          },
-          refs: [
-            { kind: "project", id: res.proposal.projectId },
-            { kind: "goal_proposal", id: res.proposal.proposalId },
-            { kind: "doc", id: res.appliedDoc.docId },
-          ],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "project.goal.approve",
-          targetKind: "goal_proposal",
-          targetId: res.proposal.proposalId,
-          decision: "allow",
-          reason: `owner_approved_goal_v${res.appliedDoc.version}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return { proposal: res.proposal, appliedDoc: res.appliedDoc };
-      });
+      const settled = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (res) => ({
+            action: "project.goal.approve",
+            targetKind: "goal_proposal",
+            targetId: res.proposal.proposalId,
+            reason: `owner_approved_goal_v${res.appliedDoc.version}`,
+          }),
+          event: (res) => ({
+            type: "project.goal_proposal_approved",
+            subject: { kind: "goal_proposal", id: res.proposal.proposalId },
+            payload: {
+              projectId: res.proposal.projectId,
+              appliedDocId: res.appliedDoc.docId,
+              version: res.appliedDoc.version,
+              path: res.appliedDoc.path,
+              sha256: res.appliedDoc.sha256,
+              note: res.proposal.decisionNote,
+            },
+            refs: [
+              { kind: "project", id: res.proposal.projectId },
+              { kind: "goal_proposal", id: res.proposal.proposalId },
+              { kind: "doc", id: res.appliedDoc.docId },
+            ],
+          }),
+        },
+        () => {
+          const res = this.storage.settleGoalProposal(params.proposalId.trim(), "approved", attr.actorId, params.note);
+          if (!res || !res.appliedDoc) return null;
+          return { proposal: res.proposal, appliedDoc: res.appliedDoc };
+        },
+      );
       if (!settled) return errResult("PROPOSAL_NOT_FOUND", `未找到目标变更草案：${params.proposalId}`);
       return okResult(settled, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -7039,40 +6947,35 @@ export class SuperfishEngine {
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
     try {
-      const settled = this.storage.runControlTx(() => {
-        const res = this.storage.settleGoalProposal(params.proposalId.trim(), "rejected", attr.actorId, params.note);
-        if (!res) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "project.goal_proposal_rejected",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "goal_proposal", id: res.proposal.proposalId },
-          payload: {
-            projectId: res.proposal.projectId,
-            note: res.proposal.decisionNote,
-          },
-          refs: [
-            { kind: "project", id: res.proposal.projectId },
-            { kind: "goal_proposal", id: res.proposal.proposalId },
-          ],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "project.goal.reject",
-          targetKind: "goal_proposal",
-          targetId: res.proposal.proposalId,
-          decision: "allow",
-          reason: res.proposal.decisionNote || "owner_rejected_goal_proposal",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return res.proposal;
-      });
+      const settled = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (proposal) => ({
+            action: "project.goal.reject",
+            targetKind: "goal_proposal",
+            targetId: proposal.proposalId,
+            reason: proposal.decisionNote || "owner_rejected_goal_proposal",
+          }),
+          event: (proposal) => ({
+            type: "project.goal_proposal_rejected",
+            subject: { kind: "goal_proposal", id: proposal.proposalId },
+            payload: {
+              projectId: proposal.projectId,
+              note: proposal.decisionNote,
+            },
+            refs: [
+              { kind: "project", id: proposal.projectId },
+              { kind: "goal_proposal", id: proposal.proposalId },
+            ],
+          }),
+        },
+        () => {
+          const res = this.storage.settleGoalProposal(params.proposalId.trim(), "rejected", attr.actorId, params.note);
+          if (!res) return null;
+          return res.proposal;
+        },
+      );
       if (!settled) return errResult("PROPOSAL_NOT_FOUND", `未找到目标变更草案：${params.proposalId}`);
       return okResult(settled, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -10899,38 +10802,30 @@ export class SuperfishEngine {
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
     try {
-      const ok = this.storage.runControlTx(() => {
-        const decided = this.storage.decideHighRiskApproval(params);
-        if (!decided) return false;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "approval.high_risk_decided",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "approval", id: params.approvalId },
-          payload: {
-            approvalId: params.approvalId,
-            decision: params.decision,
-            note: params.note ?? "",
-          },
-          refs: [{ kind: "approval", id: params.approvalId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: params.decision === "approved" ? "approval.high_risk.approve" : "approval.high_risk.reject",
-          targetKind: "approval",
-          targetId: params.approvalId,
-          decision: params.decision === "approved" ? "allow" : "deny",
-          reason: params.note || "high_risk_human_gate",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return true;
-      });
+      const ok = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: params.decision === "approved" ? "approval.high_risk.approve" : "approval.high_risk.reject",
+            targetKind: "approval",
+            targetId: params.approvalId,
+            reason: params.note || "high_risk_human_gate",
+            decision: params.decision === "approved" ? "allow" : "deny",
+          }),
+          event: () => ({
+            type: "approval.high_risk_decided",
+            subject: { kind: "approval", id: params.approvalId },
+            payload: {
+              approvalId: params.approvalId,
+              decision: params.decision,
+              note: params.note ?? "",
+            },
+            refs: [{ kind: "approval", id: params.approvalId }],
+          }),
+        },
+        () => (this.storage.decideHighRiskApproval(params) ? true : null),
+      );
       if (!ok) return errResult("APPROVAL_NOT_FOUND", `未找到待处理高风险审批单：${params.approvalId}`);
       return okResult(
         { approvalId: params.approvalId, decision: params.decision },
@@ -11534,38 +11429,30 @@ export class SuperfishEngine {
       ...(typeof input.grantedBy === "string" ? { grantedBy: input.grantedBy.trim() } : {}),
     };
     try {
-      const created = this.storage.runControlTx(() => {
-        const pol = this.storage.createPolicy(normalizedInput);
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "policy.created",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "policy", id: pol.policyId },
-          payload: {
-            subjectKind: pol.subjectKind,
-            subjectId: pol.subjectId,
-            capability: pol.capability,
-            effect: pol.effect,
-          },
-          refs: [{ kind: "policy", id: pol.policyId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "policy.create",
-          targetKind: "policy",
-          targetId: pol.policyId,
-          decision: "allow",
-          reason: pol.reason ?? "owner_policy_grant",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return pol;
-      });
+      const created = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (pol) => ({
+            action: "policy.create",
+            targetKind: "policy",
+            targetId: pol.policyId,
+            reason: pol.reason ?? "owner_policy_grant",
+          }),
+          event: (pol) => ({
+            type: "policy.created",
+            subject: { kind: "policy", id: pol.policyId },
+            payload: {
+              subjectKind: pol.subjectKind,
+              subjectId: pol.subjectId,
+              capability: pol.capability,
+              effect: pol.effect,
+            },
+            refs: [{ kind: "policy", id: pol.policyId }],
+          }),
+        },
+        () => this.storage.createPolicy(normalizedInput),
+      );
       return okResult(created, [{ kind: "refresh_panel", scope: "settings" }]);
     } catch (err) {
       return errResult("POLICY_CREATE_FAILED", err instanceof Error ? err.message : String(err));
@@ -11597,24 +11484,19 @@ export class SuperfishEngine {
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
     try {
-      const revoked = this.storage.runControlTx(() => {
-        const pol = this.storage.revokePolicy(policyId, reason);
-        if (!pol) return null;
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "policy.revoke",
-          targetKind: "policy",
-          targetId: policyId,
-          decision: "allow",
-          reason: reason || "owner_policy_revoke",
-          traceId: nextId("trace"),
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return pol;
-      });
+      const revoked = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "policy.revoke",
+            targetKind: "policy",
+            targetId: policyId,
+            reason: reason || "owner_policy_revoke",
+          }),
+        },
+        () => this.storage.revokePolicy(policyId, reason),
+      );
       if (!revoked) return errResult("POLICY_NOT_FOUND", `Active policy not found: ${policyId}`);
       return okResult(revoked, [{ kind: "refresh_panel", scope: "settings" }]);
     } catch (err) {
@@ -11731,34 +11613,25 @@ export class SuperfishEngine {
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
     try {
-      const ok = this.storage.runControlTx(() => {
-        const approved = this.storage.approveOutboundRequest(approvalId, attr.actorId);
-        if (!approved) return false;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "executor.outbound_approved",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "approval", id: approvalId },
-          payload: { approvalId },
-          refs: [{ kind: "approval", id: approvalId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "executor.outbound.approve",
-          targetKind: "approval",
-          targetId: approvalId,
-          decision: "allow",
-          reason: "layer5_human_gate_approved",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return true;
-      });
+      const ok = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "executor.outbound.approve",
+            targetKind: "approval",
+            targetId: approvalId,
+            reason: "layer5_human_gate_approved",
+          }),
+          event: () => ({
+            type: "executor.outbound_approved",
+            subject: { kind: "approval", id: approvalId },
+            payload: { approvalId },
+            refs: [{ kind: "approval", id: approvalId }],
+          }),
+        },
+        () => (this.storage.approveOutboundRequest(approvalId, attr.actorId) ? true : null),
+      );
       if (!ok) return errResult("APPROVAL_NOT_FOUND", `Pending outbound approval not found: ${approvalId}`);
       return okResult({ approved: true });
     } catch (err) {

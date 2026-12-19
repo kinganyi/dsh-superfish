@@ -4,25 +4,14 @@
  *
  * Layer 2 pure domain module: ZERO `node:fs` / `node:path` / host dependencies.
  * Used uniformly by `projects.ts`, `storage-location.ts`, `executors-policy.ts`, and `engine.ts`.
+ * `hasPathTraversal` lives in `governance-kernel.ts` and is re-exported here for compatibility.
  */
+import { hasPathTraversal } from "./governance-kernel.ts";
+
+export { hasPathTraversal };
 
 export const WIN_DRIVE_PATH_RE = /^([A-Za-z]):[\\/]/;
 export const WIN_UNC_PREFIX_RE = /^\/\/[^/]+\/[^/]+/;
-
-/**
- * Returns true if the raw path contains NUL bytes or any `..` parent-traversal path segment
- * across either `/` or `\` separators. Trailing dots/spaces are stripped by Win32 path parsing
- * (`".. "` resolves to the parent directory), so they are checked on the canonical segment too.
- */
-export function hasPathTraversal(raw: string): boolean {
-  if (typeof raw !== "string") return false;
-  if (raw.includes("\0")) return true;
-  return raw.split(/[\\/]+/).some((seg) => {
-    // Win32 trims trailing spaces/dots, so ".. ", "...", ".. ." all resolve to a parent segment.
-    if (!/^[. ]+$/.test(seg)) return seg === "..";
-    return (seg.match(/\./g)?.length ?? 0) >= 2;
-  });
-}
 
 /**
  * Pure string check for absolute POSIX (`/foo`), Windows drive (`C:\foo`, `C:/foo`),

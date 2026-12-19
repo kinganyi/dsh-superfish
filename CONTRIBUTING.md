@@ -51,6 +51,7 @@ node scripts/verify-all.mjs --only verify-property-matrix@system --keep-going
 
 1. `src/domain/**` 保持零宿主依赖、零 `node:sqlite`、零 `node:http`；纯函数与状态机优先。
 2. 状态变更走 `SuperfishEngine` 的同步短事务；副作用用 `Effect[]` 返回，不在事务内 `await`。
+   人门/四格归属/策略归一化/受审控制事务复用 `src/domain/governance-kernel.ts`（小 TCB），不要另起一套门禁或审计口径；`assertHumanGate` 必须保持 fail-closed 且拒绝优先留痕。
 3. 新 SQL 迁移一律追加在 `src/storage/migrations/{control,memory,corpus}/`，按序号递增，不改已发布迁移。
 4. 新增工具以 `superfish_` 前缀注册；不占用官方独占槽位与工具名；工具层拿的是经 Proxy 白名单的引擎实例。
 5. 面向人的文案用平实中文，不暴露表名与报错栈；需要呈批的卡片遵循「熟件呈批」。

@@ -11,9 +11,9 @@ import {
   computeEventHash,
   EVENT_SCHEMA,
   GENESIS_HASH,
-  redactSecrets,
   type StoredEventRow,
 } from "../domain/events-hashchain.ts";
+import { redactSecrets } from "../domain/governance-kernel.ts";
 import { nextId, nowIso } from "../domain/ids.ts";
 import type { ProjectDetailView } from "../domain/projects.ts";
 import type { FederatedSearchHit } from "../domain/search-provenance.ts";
