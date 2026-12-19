@@ -1683,6 +1683,46 @@ export class SuperfishEngine {
     return evaluateHumanGate(this.storage, params, gate);
   }
 
+  /** Function lifecycle gates: legacy panel attribution, but the identity/deny checks live in the kernel. */
+  private functionHumanGate(
+    actorId: string,
+    options: CallAttributionOptions | undefined,
+    gate: {
+      readonly action: string;
+      readonly targetKind: string;
+      readonly targetId: string;
+      readonly denyMessage: string;
+      readonly denyReason: string;
+      readonly delegationRef: string;
+    },
+  ): HumanGateDecision {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:human_gate",
+      delegationRef: gate.delegationRef,
+      override: options?.attribution,
+    });
+    return this.assertHumanGate(
+      {
+        actorId: attr.actorId,
+        actorKind: attr.actorKind,
+        humanApprovalVerified: options?.humanApprovalVerified ?? attr.actorKind === "human",
+        attribution: attr,
+      },
+      {
+        action: gate.action,
+        targetKind: gate.targetKind,
+        targetId: gate.targetId,
+        denyMessage: gate.denyMessage,
+        denyReason: gate.denyReason,
+        recordedBy: "panel:human_gate",
+        delegationRef: gate.delegationRef,
+        auditIncompleteAttribution: false,
+      },
+    );
+  }
+
   /**
    * Human-gate guard for KR Owner actions. Delegates to the single fail-closed primitive.
    */
@@ -7660,33 +7700,25 @@ export class SuperfishEngine {
         }
       }
 
-      const created = this.storage.runControlTx(() => {
-        const fn = this.storage.createFunction(input, attr.actorId);
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "function.created",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "function", id: fn.functionId },
-          payload: { slug: fn.slug, name: fn.name, level: fn.level, status: fn.status },
-          refs: [{ kind: "function", id: fn.functionId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: fn.status === "published" ? "function.create_and_publish" : "function.create",
-          targetKind: "function",
-          targetId: fn.functionId,
-          decision: "allow",
-          reason: `slug=${fn.slug},level=${fn.level},status=${fn.status}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return fn;
-      });
+      const created = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (fn) => ({
+            action: fn.status === "published" ? "function.create_and_publish" : "function.create",
+            targetKind: "function",
+            targetId: fn.functionId,
+            reason: `slug=${fn.slug},level=${fn.level},status=${fn.status}`,
+          }),
+          event: (fn) => ({
+            type: "function.created",
+            subject: { kind: "function", id: fn.functionId },
+            payload: { slug: fn.slug, name: fn.name, level: fn.level, status: fn.status },
+            refs: [{ kind: "function", id: fn.functionId }],
+          }),
+        },
+        () => this.storage.createFunction(input, attr.actorId),
+      );
       return okResult(created, [
         ...(created.status === "published"
           ? [{ kind: "invalidate_skills" as const, reason: `created:${created.slug}` }]
@@ -7752,33 +7784,25 @@ export class SuperfishEngine {
         }
       }
 
-      const fn = this.storage.runControlTx(() => {
-        const imported = this.storage.importFunctionPackage(parsed.pkg, attr.actorId, publishImmediately);
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "function.imported",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "function", id: imported.functionId },
-          payload: { slug: imported.slug, revision: imported.revision, status: imported.status, stepCount: imported.steps.length },
-          refs: [{ kind: "function", id: imported.functionId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: publishImmediately ? "function.import_and_publish" : "function.import",
-          targetKind: "function",
-          targetId: imported.functionId,
-          decision: "allow",
-          reason: `slug=${imported.slug},rev=${imported.revision},status=${imported.status}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return imported;
-      });
+      const fn = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (imported) => ({
+            action: publishImmediately ? "function.import_and_publish" : "function.import",
+            targetKind: "function",
+            targetId: imported.functionId,
+            reason: `slug=${imported.slug},rev=${imported.revision},status=${imported.status}`,
+          }),
+          event: (imported) => ({
+            type: "function.imported",
+            subject: { kind: "function", id: imported.functionId },
+            payload: { slug: imported.slug, revision: imported.revision, status: imported.status, stepCount: imported.steps.length },
+            refs: [{ kind: "function", id: imported.functionId }],
+          }),
+        },
+        () => this.storage.importFunctionPackage(parsed.pkg, attr.actorId, publishImmediately),
+      );
       return okResult(fn, [
         { kind: "invalidate_skills", reason: `imported:${fn.slug}` },
         { kind: "refresh_panel", scope: "bots" },
@@ -7920,51 +7944,42 @@ export class SuperfishEngine {
         }
       }
 
-      const updated = this.storage.runControlTx(() => {
-        let fn: FunctionDetailView | null;
-        if (status === "published" && unblockRevisionId) {
-          // v2.9 — unfreezing by binding a higher repair revision truly PUBLISHES that revision
-          // through the unified gate (prediction + four gates); it never just flips a status bit.
-          const published = this.storage.publishFunctionRevision(unblockRevisionId, attr.actorId, null);
-          if (!published.ok) throw codedError(published.code, published.message);
-          fn = published.detail;
-        } else {
-          fn = this.storage.setFunctionStatus(functionId, status, attr.actorId, reason);
-        }
-        if (!fn) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "function.status_changed",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "function", id: functionId },
-          payload: {
-            slug: fn.slug,
-            status: fn.status,
-            requestedStatus: status,
-            reason: reason ?? "",
-            ...(unblockRevisionId ? { unblockRevisionId } : {}),
-          },
-          refs: [{ kind: "function", id: functionId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: `function.status.${fn.status}`,
-          targetKind: "function",
-          targetId: functionId,
-          decision: "allow",
-          reason: unblockRevisionId
-            ? `${reason || "owner_status_change"} | unblock_revision=${unblockRevisionId}`
-            : reason || "owner_status_change",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return fn;
-      });
+      const updated = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (fn) => ({
+            action: `function.status.${fn.status}`,
+            targetKind: "function",
+            targetId: functionId,
+            reason: unblockRevisionId
+              ? `${reason || "owner_status_change"} | unblock_revision=${unblockRevisionId}`
+              : reason || "owner_status_change",
+          }),
+          event: (fn) => ({
+            type: "function.status_changed",
+            subject: { kind: "function", id: functionId },
+            payload: {
+              slug: fn.slug,
+              status: fn.status,
+              requestedStatus: status,
+              reason: reason ?? "",
+              ...(unblockRevisionId ? { unblockRevisionId } : {}),
+            },
+            refs: [{ kind: "function", id: functionId }],
+          }),
+        },
+        () => {
+          if (status === "published" && unblockRevisionId) {
+            // v2.9 — unfreezing by binding a higher repair revision truly PUBLISHES that revision
+            // through the unified gate (prediction + four gates); it never just flips a status bit.
+            const published = this.storage.publishFunctionRevision(unblockRevisionId, attr.actorId, null);
+            if (!published.ok) throw codedError(published.code, published.message);
+            return published.detail;
+          }
+          return this.storage.setFunctionStatus(functionId, status, attr.actorId, reason);
+        },
+      );
       if (!updated) return errResult("FUNCTION_NOT_FOUND", `Function not found: ${functionId}`);
       return okResult(updated, [
         { kind: "invalidate_skills", reason: `status:${updated.slug}:${updated.status}` },
@@ -8060,43 +8075,42 @@ export class SuperfishEngine {
     const attrCheck = validateAttributionEnvelope(attr);
     if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
     try {
-      const res = this.storage.runControlTx(() => {
-        const updated = this.storage.updateFunctionRevisionDraft(revisionId.trim(), patch, attr.actorId);
-        if (!updated.ok) return updated;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "function.revision_edited",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "function_revision", id: updated.revision.revisionId },
-          payload: {
-            functionId: updated.revision.functionId,
-            revision: updated.revision.revision,
-            status: updated.revision.status,
-          },
-          refs: [
-            { kind: "function", id: updated.revision.functionId },
-            { kind: "function_revision", id: updated.revision.revisionId },
-          ],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "function.revision.edit",
-          targetKind: "function_revision",
-          targetId: updated.revision.revisionId,
-          decision: "allow",
-          reason: "human_draft_edit",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return updated;
-      });
-      if (!res.ok) return errResult(res.code, res.message);
-      return okResult(res.revision, [{ kind: "refresh_panel", scope: "bots" }]);
+      const failure: { current: { readonly code: string; readonly message: string } | null } = { current: null };
+      const rev = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (updated) => ({
+            action: "function.revision.edit",
+            targetKind: "function_revision",
+            targetId: updated.revisionId,
+            reason: "human_draft_edit",
+          }),
+          event: (updated) => ({
+            type: "function.revision_edited",
+            subject: { kind: "function_revision", id: updated.revisionId },
+            payload: {
+              functionId: updated.functionId,
+              revision: updated.revision,
+              status: updated.status,
+            },
+            refs: [
+              { kind: "function", id: updated.functionId },
+              { kind: "function_revision", id: updated.revisionId },
+            ],
+          }),
+        },
+        () => {
+          const updated = this.storage.updateFunctionRevisionDraft(revisionId.trim(), patch, attr.actorId);
+          if (!updated.ok) {
+            failure.current = { code: updated.code, message: updated.message };
+            return null;
+          }
+          return updated.revision;
+        },
+      );
+      if (!rev) return errResult(failure.current!.code, failure.current!.message);
+      return okResult(rev, [{ kind: "refresh_panel", scope: "bots" }]);
     } catch (err) {
       return errResult("FUNCTION_REVISION_EDIT_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -8162,37 +8176,17 @@ export class SuperfishEngine {
     if (!revisionId || revisionId.trim().length === 0) {
       return errResult("INVALID_REVISION_ID", "修订版本 ID 不能为空");
     }
-    const attr = resolveAttributionEnvelope({
-      actorKind: options?.actorKind ?? "human",
-      actorId,
-      recordedBy: "panel:human_gate",
+    const gate = this.functionHumanGate(actorId, options, {
+      action: "function.revision.publish",
+      targetKind: "function_revision",
+      targetId: revisionId.trim(),
+      denyMessage: "职能发布属于不可代人门，必须由已通过身份校验的你本人在面板显式批准生效",
+      denyReason: "职能发布生效属于不可代人门，禁止 AI 或非人类主体签发上线",
       delegationRef: approvalId ? `approval:${approvalId}` : "human_gate:function.publish",
-      override: options?.attribution,
     });
-    const humanVerified = options?.humanApprovalVerified ?? (attr.actorKind === "human");
-    if (
-      attr.actorKind !== "human"
-      || humanVerified !== true
-      || attr.recordedBy.startsWith("tool:")
-      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
-    ) {
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: "function.revision.publish",
-        targetKind: "function_revision",
-        targetId: revisionId.trim(),
-        decision: "deny",
-        reason: "职能发布生效属于不可代人门，禁止 AI 或非人类主体签发上线",
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return errResult("HUMAN_GATE_REQUIRED", "职能发布属于不可代人门，必须由已通过身份校验的你本人在面板显式批准生效");
-    }
-    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    const humanVerified = options?.humanApprovalVerified ?? attr.actorKind === "human";
     // R1 — trusted publish intent ONLY from the explicit engine option (route reads explicit body
     // `publishIntent`). Never derived from editable revision context.
     const trustedProposalKind = options?.publishIntent === "deprecate" ? "deprecate" : "improve";
@@ -8214,45 +8208,39 @@ export class SuperfishEngine {
         return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
       }
 
-      const res = this.storage.runControlTx(() => {
-        const published = this.storage.publishFunctionRevision(revisionId.trim(), attr.actorId, approvalId ?? null, {
-          trustedProposalKind,
-        });
-        if (!published.ok) return published;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "function.revision_published",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "function", id: published.detail.functionId },
-          payload: {
-            slug: published.detail.slug,
-            revisionId: published.revision.revisionId,
-            revision: published.revision.revision,
-            approvalId: approvalId ?? null,
-          },
-          refs: [
-            { kind: "function", id: published.detail.functionId },
-            { kind: "function_revision", id: published.revision.revisionId },
-          ],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "function.revision.publish",
-          targetKind: "function_revision",
-          targetId: published.revision.revisionId,
-          decision: "allow",
-          reason: `owner_published_rev_${published.revision.revision}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return published;
-      });
-      if (!res.ok) return errResult(res.code, res.message);
+      const res = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (published) => ({
+            action: "function.revision.publish",
+            targetKind: "function_revision",
+            targetId: published.revision.revisionId,
+            reason: `owner_published_rev_${published.revision.revision}`,
+          }),
+          event: (published) => ({
+            type: "function.revision_published",
+            subject: { kind: "function", id: published.detail.functionId },
+            payload: {
+              slug: published.detail.slug,
+              revisionId: published.revision.revisionId,
+              revision: published.revision.revision,
+              approvalId: approvalId ?? null,
+            },
+            refs: [
+              { kind: "function", id: published.detail.functionId },
+              { kind: "function_revision", id: published.revision.revisionId },
+            ],
+          }),
+        },
+        () => {
+          const published = this.storage.publishFunctionRevision(revisionId.trim(), attr.actorId, approvalId ?? null, {
+            trustedProposalKind,
+          });
+          if (!published.ok) throw codedError(published.code, published.message);
+          return published;
+        },
+      );
       return okResult(
         { detail: res.detail, revision: res.revision },
         [
@@ -8275,37 +8263,17 @@ export class SuperfishEngine {
     input: MergeFunctionsInput,
     options?: CallAttributionOptions,
   ): DomainResult<MergeFunctionsResult> {
-    const attr = resolveAttributionEnvelope({
-      actorKind: options?.actorKind ?? "human",
-      actorId: input.actorId,
-      recordedBy: "panel:human_gate",
+    const gate = this.functionHumanGate(input.actorId, options, {
+      action: "function.merge",
+      targetKind: "function",
+      targetId: input.targetFunctionId,
+      denyMessage: "职能合并属于不可代人门，必须由已通过身份校验的你本人在面板显式批准执行",
+      denyReason: "职能合并与归档属于不可代人门，禁止 AI 或非人类主体直接执行",
       delegationRef: "human_gate:function.merge",
-      override: options?.attribution,
     });
-    const humanVerified = options?.humanApprovalVerified ?? (attr.actorKind === "human");
-    if (
-      attr.actorKind !== "human"
-      || humanVerified !== true
-      || attr.recordedBy.startsWith("tool:")
-      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
-    ) {
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: "function.merge",
-        targetKind: "function",
-        targetId: input.targetFunctionId,
-        decision: "deny",
-        reason: "职能合并与归档属于不可代人门，禁止 AI 或非人类主体直接执行",
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return errResult("HUMAN_GATE_REQUIRED", "职能合并属于不可代人门，必须由已通过身份校验的你本人在面板显式批准执行");
-    }
-    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    const humanVerified = options?.humanApprovalVerified ?? attr.actorKind === "human";
 
     try {
       const pubCheck = this.evaluatePolicy({
@@ -8324,46 +8292,40 @@ export class SuperfishEngine {
         return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
       }
 
-      const res = this.storage.runControlTx(() => {
-        const merged = this.storage.mergeFunctions({ ...input, actorId: attr.actorId });
-        if (!merged.ok) return merged;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "function.merged",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "function", id: merged.result.target.functionId },
-          payload: {
-            targetFunctionId: merged.result.target.functionId,
-            revisionId: merged.result.revision.revisionId,
-            revision: merged.result.revision.revision,
-            deprecatedSourceIds: merged.result.deprecatedSourceIds,
-            copiedStepCount: merged.result.copiedStepCount,
-            copiedCaseCount: merged.result.copiedCaseCount,
-            mergeStrategy: "deep_copy",
-          },
-          refs: [
-            { kind: "function", id: merged.result.target.functionId },
-            ...merged.result.deprecatedSourceIds.map((id) => ({ kind: "function", id })),
-          ],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "function.merge",
-          targetKind: "function",
-          targetId: merged.result.target.functionId,
-          decision: "allow",
-          reason: `deep_copy_merged(${merged.result.deprecatedSourceIds.join(",")})`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return merged;
-      });
-      if (!res.ok) return errResult(res.code, res.message);
+      const res = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (merged) => ({
+            action: "function.merge",
+            targetKind: "function",
+            targetId: merged.result.target.functionId,
+            reason: `deep_copy_merged(${merged.result.deprecatedSourceIds.join(",")})`,
+          }),
+          event: (merged) => ({
+            type: "function.merged",
+            subject: { kind: "function", id: merged.result.target.functionId },
+            payload: {
+              targetFunctionId: merged.result.target.functionId,
+              revisionId: merged.result.revision.revisionId,
+              revision: merged.result.revision.revision,
+              deprecatedSourceIds: merged.result.deprecatedSourceIds,
+              copiedStepCount: merged.result.copiedStepCount,
+              copiedCaseCount: merged.result.copiedCaseCount,
+              mergeStrategy: "deep_copy",
+            },
+            refs: [
+              { kind: "function", id: merged.result.target.functionId },
+              ...merged.result.deprecatedSourceIds.map((id) => ({ kind: "function", id })),
+            ],
+          }),
+        },
+        () => {
+          const merged = this.storage.mergeFunctions({ ...input, actorId: attr.actorId });
+          if (!merged.ok) throw codedError(merged.code, merged.message);
+          return merged;
+        },
+      );
       return okResult(res.result, [
         { kind: "invalidate_skills", reason: `merged:${res.result.target.slug}` },
         { kind: "refresh_panel", scope: "bots" },
@@ -8427,58 +8389,50 @@ export class SuperfishEngine {
       override: options?.attribution,
     });
     try {
-      const res = this.storage.runControlTx(() => {
-        const recorded = this.storage.recordFunctionOutcome(functionId, success, note, attr.actorId, {
-          revisionId: options?.revisionId,
-          executionId: options?.executionId,
-          source: options?.source,
-          actorKind: attr.actorKind,
-        });
-        if (!recorded) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: recorded.circuitBroken ? "function.circuit_broken" : "function.outcome_recorded",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "function", id: functionId },
-          payload: {
-            success,
-            failureStreak: recorded.detail.failureStreak,
-            circuitBroken: recorded.circuitBroken,
-            note,
-            revisionId: recorded.revisionId,
-            trial: recorded.trial,
-            deduplicated: recorded.deduplicated,
-            ...(recorded.revisionId ? { targetRevisionId: recorded.revisionId } : {}),
-            ...(options?.executionId ? { executionId: String(options.executionId).trim().slice(0, 200) } : {}),
-          },
-          refs: [
-            { kind: "function", id: functionId },
-            ...(recorded.revisionId
-              ? [{ kind: "function_revision" as const, id: recorded.revisionId }]
-              : []),
-          ],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: recorded.circuitBroken ? "function.circuit_break" : "function.outcome.record",
-          targetKind: "function",
-          targetId: functionId,
-          decision: "allow",
-          reason:
-            `success=${String(success)},failureStreak=${recorded.detail.failureStreak}`
-            + (recorded.revisionId ? `,revisionId=${recorded.revisionId}` : "")
-            + `,trial=${String(recorded.trial)},deduplicated=${String(recorded.deduplicated)}`
-            + (note ? `,note=${note.slice(0, 120)}` : ""),
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return recorded;
-      });
+      const res = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (recorded) => ({
+            action: recorded.circuitBroken ? "function.circuit_break" : "function.outcome.record",
+            targetKind: "function",
+            targetId: functionId,
+            reason:
+              `success=${String(success)},failureStreak=${recorded.detail.failureStreak}`
+              + (recorded.revisionId ? `,revisionId=${recorded.revisionId}` : "")
+              + `,trial=${String(recorded.trial)},deduplicated=${String(recorded.deduplicated)}`
+              + (note ? `,note=${note.slice(0, 120)}` : ""),
+          }),
+          event: (recorded) => ({
+            type: recorded.circuitBroken ? "function.circuit_broken" : "function.outcome_recorded",
+            subject: { kind: "function", id: functionId },
+            payload: {
+              success,
+              failureStreak: recorded.detail.failureStreak,
+              circuitBroken: recorded.circuitBroken,
+              note,
+              revisionId: recorded.revisionId,
+              trial: recorded.trial,
+              deduplicated: recorded.deduplicated,
+              ...(recorded.revisionId ? { targetRevisionId: recorded.revisionId } : {}),
+              ...(options?.executionId ? { executionId: String(options.executionId).trim().slice(0, 200) } : {}),
+            },
+            refs: [
+              { kind: "function", id: functionId },
+              ...(recorded.revisionId
+                ? [{ kind: "function_revision" as const, id: recorded.revisionId }]
+                : []),
+            ],
+          }),
+        },
+        () =>
+          this.storage.recordFunctionOutcome(functionId, success, note, attr.actorId, {
+            revisionId: options?.revisionId,
+            executionId: options?.executionId,
+            source: options?.source,
+            actorKind: attr.actorKind,
+          }),
+      );
       if (!res) return errResult("FUNCTION_NOT_FOUND", `Function not found: ${functionId}`);
       return okResult(res, [
         ...(res.circuitBroken
@@ -8517,37 +8471,17 @@ export class SuperfishEngine {
     if (!cleanTargetId) return errResult("ROLLBACK_TARGET_INVALID", "targetRevisionId 不能为空");
     if (!cleanReason) return errResult("ROLLBACK_REASON_REQUIRED", "回滚必须提供非空 reason 说明");
 
-    const attr = resolveAttributionEnvelope({
-      actorKind: options?.actorKind ?? "human",
-      actorId,
-      recordedBy: "panel:human_gate",
+    const gate = this.functionHumanGate(actorId, options, {
+      action: "function.revision.rollback",
+      targetKind: "function_revision",
+      targetId: cleanTargetId,
+      denyMessage: "职能版本回滚属于不可代人门，必须由已通过身份校验的你本人在面板显式批准执行",
+      denyReason: "职能版本回滚属于不可代人门，禁止 AI 或非人类主体执行",
       delegationRef: "human_gate:function.rollback",
-      override: options?.attribution,
     });
-    const humanVerified = options?.humanApprovalVerified ?? (attr.actorKind === "human");
-    if (
-      attr.actorKind !== "human"
-      || humanVerified !== true
-      || attr.recordedBy.startsWith("tool:")
-      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
-    ) {
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: "function.revision.rollback",
-        targetKind: "function_revision",
-        targetId: cleanTargetId,
-        decision: "deny",
-        reason: "职能版本回滚属于不可代人门，禁止 AI 或非人类主体执行",
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return errResult("HUMAN_GATE_REQUIRED", "职能版本回滚属于不可代人门，必须由已通过身份校验的你本人在面板显式批准执行");
-    }
-    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    const humanVerified = options?.humanApprovalVerified ?? attr.actorKind === "human";
 
     try {
       const pubCheck = this.evaluatePolicy({
@@ -8567,51 +8501,45 @@ export class SuperfishEngine {
         return errResult("POLICY_DENIED", pubCheck.ok ? pubCheck.data.reason : pubCheck.message);
       }
 
-      const res = this.storage.runControlTx(() => {
-        const rolled = this.storage.rollbackFunctionRevision({
-          functionId: cleanFunctionId,
-          targetRevisionId: cleanTargetId,
-          expectedCurrentRevisionId: cleanExpected,
-          reason: cleanReason,
-          actorId: attr.actorId,
-        });
-        if (!rolled.ok) return rolled;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "function.revision_rolled_back",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "function", id: cleanFunctionId },
-          payload: {
+      const res = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "function.revision.rollback",
+            targetKind: "function_revision",
+            targetId: cleanTargetId,
+            reason: `owner_rollback:${cleanReason}`,
+          }),
+          event: (rolled) => ({
+            type: "function.revision_rolled_back",
+            subject: { kind: "function", id: cleanFunctionId },
+            payload: {
+              functionId: cleanFunctionId,
+              slug: rolled.detail.slug,
+              fromRevisionId: rolled.fromRevisionId,
+              toRevisionId: rolled.toRevisionId,
+              reason: cleanReason,
+            },
+            refs: [
+              { kind: "function", id: cleanFunctionId },
+              { kind: "function_revision", id: rolled.fromRevisionId },
+              { kind: "function_revision", id: rolled.toRevisionId },
+            ],
+          }),
+        },
+        () => {
+          const rolled = this.storage.rollbackFunctionRevision({
             functionId: cleanFunctionId,
-            slug: rolled.detail.slug,
-            fromRevisionId: rolled.fromRevisionId,
-            toRevisionId: rolled.toRevisionId,
+            targetRevisionId: cleanTargetId,
+            expectedCurrentRevisionId: cleanExpected,
             reason: cleanReason,
-          },
-          refs: [
-            { kind: "function", id: cleanFunctionId },
-            { kind: "function_revision", id: rolled.fromRevisionId },
-            { kind: "function_revision", id: rolled.toRevisionId },
-          ],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "function.revision.rollback",
-          targetKind: "function_revision",
-          targetId: cleanTargetId,
-          decision: "allow",
-          reason: `owner_rollback:${cleanReason}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return rolled;
-      });
-      if (!res.ok) return errResult(res.code, res.message);
+            actorId: attr.actorId,
+          });
+          if (!rolled.ok) throw codedError(rolled.code, rolled.message);
+          return rolled;
+        },
+      );
       return okResult(
         { detail: res.detail, fromRevisionId: res.fromRevisionId, toRevisionId: res.toRevisionId },
         [

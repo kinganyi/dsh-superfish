@@ -108,6 +108,8 @@ export interface HumanGateSpec {
   readonly action: string; readonly targetKind: string; readonly targetId: string;
   readonly denyMessage: string; readonly denyCode?: string; readonly recordedBy?: string;
   readonly delegationRef?: string; readonly defaultActorId?: string; readonly denyReason?: string;
+  /** Legacy callers that returned POLICY_DENIED silently on incomplete attribution pass false. */
+  readonly auditIncompleteAttribution?: boolean;
 }
 
 export type HumanGateDecision =
@@ -166,6 +168,9 @@ export function assertHumanGate(
   }
   if (!attrCheck.ok) {
     const reason = attrCheck.reason ?? "四格归属留痕校验失败";
+    if (gate.auditIncompleteAttribution === false) {
+      return { ok: false, result: errResult("POLICY_DENIED", reason) };
+    }
     return deny("POLICY_DENIED", reason, `ATTRIBUTION_INCOMPLETE: ${reason}`);
   }
   return { ok: true, attr };
