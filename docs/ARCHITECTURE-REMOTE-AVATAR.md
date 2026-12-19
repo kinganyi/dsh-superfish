@@ -1,7 +1,7 @@
 # SuperFish 本地会话 × 远端持久分身 可执行架构设计
 
-> 版本：`v0.6 盲审修订稿`｜日期：2026-12-19｜主笔：Super Agent PM（超级肥鱼）｜状态：已按独立异构盲审（GPT-6 Luna）R1–R7/O1–O8/Y1–Y3 修订；待复审与 owner 决策；本文不实施业务代码。
-> **修订优先效力**：§13（v0.2）、§14（v0.3）、§15（v0.4）、§16（v0.5）为完整替代条款；优先级 **§17 > §16 > §15 > §14 > §13**（与前文冲突时依次适用）（尤其是 endpoint 唯一键、bridge 幂等/等待协议、异步通知来源、Worker 锁、MCP 回程、共享机 ACL、事件唯一账本、兼容矩阵、Wave 0 gate）。其余章节为背景与细节，仍须与 §13 合读。
+> 版本：`v0.7 盲审修订稿`｜日期：2026-12-19｜主笔：Super Agent PM（超级肥鱼）｜状态：已按独立异构盲审（GPT-6 Luna）R1–R7/O1–O8/Y1–Y3 修订；待复审与 owner 决策；本文不实施业务代码。
+> **修订优先效力**：§13（v0.2）、§14（v0.3）、§15（v0.4）、§16（v0.5）为完整替代条款；优先级 **§18 > §17 > §16 > §15 > §14 > §13**（与前文冲突时依次适用）（尤其是 endpoint 唯一键、bridge 幂等/等待协议、异步通知来源、Worker 锁、MCP 回程、共享机 ACL、事件唯一账本、兼容矩阵、Wave 0 gate）。其余章节为背景与细节，仍须与 §13 合读。
 > 取证基线：`I:\app\dsh-superfish @ ae3f896067f787d25b85afbce240759ce7cca13b`（main，2.11.0 本地集成）；DSH `0.3.0-rc.4` 源码 `I:\app\dsh-build\src-0.3.0-rc.4`。
 > 证据报告（只读取证，本设计的事实底稿；路径相对 `I:\app\DSH-Home\workspace\superfish-工作区\.tmp\remote-station\design-research\`）：`dsh.md`（625 行，DSH 宿主能力）、`sf.md`（427 行，SuperFish 现状）、`remote.md`（536 行，Worker/部署）。
 > 实施前置：`dsh-superfish_full_20261219` 审计为 **BLOCK**；Wave 0 红项（尤其 R-01/R-03/R-04/R-05/R-06/R-07/R-09）清零前不得在本设计上直接发布。本文设计以“审计修复后的安全/远程基线”为目标，worker v2 须与 R-03/R-04/R-05 修复合流，不能重复造两套实现。
@@ -720,13 +720,12 @@ CREATE TABLE sf_avatar_bridge_resumes (
   updated_at        TEXT NOT NULL,
   PRIMARY KEY (bridge_request_id, answer_version)
 );
--- sf_avatar_jobs 追加：resume_from_bridge_id TEXT NULL, consumed_answer_version INTEGER NULL,
+-- 【已删除：§17.2/§18.1 明确 jobs 不再含 resume_from_bridge_id/consumed_answer_version】
 -- parent_job_id TEXT NULL, partial_result_ref TEXT NULL, resume_context_json TEXT NULL,
 -- cancel_requested_at TEXT NULL, cancelled_by TEXT NULL, lease_owner TEXT NULL,
 -- lease_expires_at TEXT NULL, fencing_token INTEGER NULL, remote_execution_id TEXT NULL,
 -- outbox_seq INTEGER NULL, outbox_ack_at TEXT NULL, row_version INTEGER NOT NULL DEFAULT 1.
-CREATE UNIQUE INDEX uq_avatar_job_resume ON sf_avatar_jobs(resume_from_bridge_id, consumed_answer_version)
-  WHERE resume_from_bridge_id IS NOT NULL;
+
 -- sf_avatar_outbox 统一投递表（取代旧“仅 event outbox”定义）：
 CREATE TABLE sf_avatar_outbox (
   delivery_id TEXT PRIMARY KEY,
@@ -874,3 +873,28 @@ CREATE TABLE sf_avatar_bridge_resumes (
 ---
 
 > v0.6 结论：通过删除重复消费字段/索引、按 topic 正交传输状态、把 inline Broker 完全移出 MVP 并改为 deferred-only 桥，关闭第五轮 R1–R3 的可执行阻塞。当前可进入隔离 Phase0A/0B Spike 计划；业务实现/迁移/启用仍需独立复审、owner 决策（§14.10）及 Wave0 BLOCK 解除。最终文档优先级：§17 > §16 > §15 > §14 > §13；旧 schema/旧 inline 必选描述不得复制。
+
+---
+
+## 18. v0.7 第六轮盲审收敛修订（最终优先：§18 > §17 > §16 > §15 > §14 > §13）
+
+> 回应第六轮复审两项橙：旧 schema 仍含 jobs 重复 resume 字段；deferred 双域无法跨主机原子。本版直接删除旧重复字段描述，并把跨主机语义改为**幂等摄入/双域 ACK/孤儿恢复**（不再声称 control 与远端文件原子）。仍待独立复审；Phase0 Spike 可做，业务实现/迁移/启用受复审 + Wave0 + owner 门限制。
+
+### 18.1 R1 · 旧 schema 的 `consumed_answer_version`/`resume_from_bridge_id` 在 jobs 中不存在
+
+- **最终事实（覆盖 §15.1/§16.2/所有旧文）**：`sf_avatar_jobs` 不包含 `resume_from_bridge_id`、`consumed_answer_version` 两列，也不建立 `uq_avatar_job_resume`；`§15.1` 旧 DDL 注释/索引/`§16.2` 的 CHECK+索引方案全部作废删除。唯一权威关系是 `sf_avatar_bridge_resumes(bridge_request_id, answer_version) PK` + `UNIQUE(child_job_id)`；child job 没写任何“已消费版本”字段——**resume 行创建 = 回答被接纳并预留唯一 child job**，不是“已消费”；实际执行/结果只读 `jobs.status`，取消/失败是 job 状态变化，不撤销 resume 行（保留审计/幂等，不把已取消 child 复用；重新续聊必须新 job/新 answer_version）。任何实现如从旧章节复制这两列/索引一律视为错误；Phase0 前从文档生成的最终迁移 DDL 必须仅按 §17.2/本节。
+- 重复/取消语义：同 `(bridge_request_id, answer_version)` 永远最多一个 child；回答被接纳后 child queued 即“已预留”，若 child cancelled/failed，原回答不可再生成第二个 child；需要重试由 owner/账号显式创建新 job（新 idempotency，必要时新 answer_version/bridge_request），resume 表保留旧记录供审计。`answer_version` 仅 `deferred_resume` 回答成功 CAS 递增一次；普通 broker_reply/deny/expired/cancelled 不递增也不写 resume 行。
+
+### 18.2 R2 · Deferred 桥双域协议：不承诺跨主机原子，改用幂等摄入 + ACK + 孤儿/对账
+
+- **两个域**：远端文件域（MCP 桥脚本在 `<station>\avatars\<endpointId>\state\<jobId>\bridge\*.req.json` 原子写入并 fsync/rename；写入成功后才向 DSH 返回 `{status:"deferred", bridgeRequestId, bridgeManifestHash}`）；本地 Control 域（`sf_avatar_bridge_requests` 等）。不声称二者同一数据库事务；用协议保证最终一致/无孤儿永久悬挂/无重复副作用：
+  1. **请求稳定身份**：`bridge_request_id = UUID` 由桥脚本生成并持久写入请求文件；`bridge_instance_id + seq` 同 job 内单调（§14.5 job-scoped 计数器）；`request_hash` 对 canonical payload（endpointId/jobId/remoteSessionId/requestId/nonce/seq/kind/question/refs/expiresAt）sha256；请求文件包含 `manifestHash/deferredJobId`。文件写成功后才返回 deferred；若写失败，ask_local 返回错误（不得伪造 deferred）。
+  2. **本地幂等摄入**：Relay 独立 bridge lane 读取请求文件，调用 `POST ingest`；本地在一个 control 事务中按 `UNIQUE(endpoint_id, request_nonce)`/`UNIQUE(job_id, request_remote_seq)` + `request_hash` 执行：不存在则插入 `sf_avatar_bridge_requests(status='pending', deferred_job_id=jobId, ...)`；同 key 同 hash 返回既有记录并回 ACK（不重复创建/不重复通知）；同 key 不同 hash → `REPLAY_MISMATCH`、不摄入、审计。摄入 ACK 为 `{bridgeRequestId, requestHash, ingestedAt, ackVersion}` 原子写入 answer/ack 文件回远端（请求已持久化即可 ACK=ingested，不代表已回答/批准）；本地 ACK 丢失可重试，幂等返回同一 ACK。摄入事实事件 `bridge.request.ingested` 写 sf_events/outbox。
+  3. **Worker needs_local 与本地 job 汇合**：Worker 仅依据本 job 的结构化 deferred latch（请求文件清单/哈希）将 job 终态置 `needs_local`，outbox 结果携带 `deferredRequestIds[] + bridgeManifestHash + remoteSessionId`；本地 Relay 取回 job final 后必须 **摄取该清单的全部 bridge 请求**（或已有本地记录且 hash 一致）才能把本地 job CAS 为 `needs_local`；若 final 先到请求未到，本地 job 暂记 `finalizing`（非终态可重查，不占 DSH 执行锁，不通知用户/不建 child），继续 bridge lane 拉取；若请求文件确认丢失/过期/清单 hash 不匹配 → job `failed` 并审计，不把部分请求当完整；若请求先到（孤儿）本地先持久 pending（关联 deferred_job_id 可能尚无 final），不触发本地 BOT 通知/child（必须等 job needs_local 终态且清单确认）；孤儿超过 `expires_at`/对账超时→`expired`（或 failed），ACK 后可清理远端文件。
+  4. **不阻塞/不依赖马上回答**：远端 MCP `ask_local` 在返回 deferred 后不再等待本地(answer/ACK)；远端 DSH 结束退出；本地 ACK=ingested 只是文件摄入确认，后续回答仍按 §17.2 原子创建唯一 child job resume（new job）。本地可在 ACK 中携带 `pending` 语义（仅摄入），不会把 pending 误当 answered。本地 crash 在摄入后未 ACK：重启重试同 request 返回既有 ACK；远端文件保留至 ACK/过期清理；本地 crash 在 ACK 后未记录 outbox：job final 对账时按 `deferredRequestIds` 重查既有 bridge_request（幂等），不丢需求；若本地崩溃在 responder answer 前，pending 保留，用户/BOT 下次可回答或过期。
+  5. **孤儿清理/幂等**：`bridge_request` 过期时间由请求 expiresAt 与本地上限取 min，未关联 needs_local job final 的 pending 不向用户提示（仅审计），到期 expired；后续 final 到达不再复活 expired，job 标记 failed/needs_local-with-expired 结果可审计，不自动重试同一 prompt；重复摄入/重复 ACK/重复回答均幂等且不重复 child；`bridge_request` 的可查询状态与 `sf_events` 因果链（request.ingested / job.needs_local / bridge.answered / resume_enqueued）保持，outbox 分别负责 bridge 摄取/事件/派送（§17.1）。
+  6. **Phase0/实现验证**：断网在写文件后/ACK 前、Relay 崩溃、本地 DB 事务失败、重复摄入、请求先到/final 先到/两者都丢失、孤儿过期、清单 hash 不一致、双域 ACK 丢失重试；必须验证不出现永久悬挂或重复 child；如 Bridge 文件/摄入协议无法通过，禁用 Phase1B，仅保留 Phase1A（无 bridge）。
+
+---
+
+> v0.7 结论：删除旧 schema 的 jobs resume 字段/索引（唯一事实只在 `sf_avatar_bridge_resumes`）；把 deferred 双域改为稳定 requestId + 幂等摄入 + ingested ACK + manifest 汇合 + 孤儿过期/对账，不再声称跨主机原子。仍待独立复审；Phase0A/0B 隔离 Spike 可做，业务实现/迁移/启用继续受复审 + Wave0 BLOCK + owner 决策门限制。
