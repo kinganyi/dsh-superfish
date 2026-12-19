@@ -107,7 +107,7 @@ export interface HumanGateParams {
 export interface HumanGateSpec {
   readonly action: string; readonly targetKind: string; readonly targetId: string;
   readonly denyMessage: string; readonly denyCode?: string; readonly recordedBy?: string;
-  readonly delegationRef?: string; readonly defaultActorId?: string;
+  readonly delegationRef?: string; readonly defaultActorId?: string; readonly denyReason?: string;
 }
 
 export type HumanGateDecision =
@@ -162,7 +162,7 @@ export function assertHumanGate(
     || attr.recordedBy.startsWith("tool:")
     || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
   ) {
-    return deny(denyCode, gate.denyMessage, gate.denyMessage);
+    return deny(denyCode, gate.denyMessage, gate.denyReason ?? gate.denyMessage);
   }
   if (!attrCheck.ok) {
     const reason = attrCheck.reason ?? "四格归属留痕校验失败";
@@ -277,6 +277,12 @@ export interface AuditedControlSpec<T> {
   readonly attr: AttributionEnvelope;
   readonly audit: (result: T) => AuditedControlOutcome;
   readonly event?: (result: T) => AuditedControlEvent;
+  /** Multiple hash-chained events for one transaction (all share the trace); `eventId` is the first. */
+  readonly events?: (result: T) => readonly AuditedControlEvent[];
+  /** Extra four-slot audit rows appended after `audit`, with the same traceId/eventId. */
+  readonly additionalAudits?: (
+    result: T, eventId: string | null, traceId: string,
+  ) => readonly AuditedControlOutcome[];
 }
 
 /**
@@ -298,20 +304,25 @@ export function runAuditedControlTx<T extends NonNullable<unknown>>(
     if (result === null) return null;
     const traceId = nextId("trace");
     const audit = spec.audit(result);
-    const event = spec.event?.(result);
-    const eventId = event
-      ? storage.appendEvent({
-          type: event.type, actor: { kind: spec.attr.actorKind, id: spec.attr.actorId },
-          subject: event.subject, payload: event.payload, refs: event.refs, traceId,
-        }).eventId
-      : null;
-    storage.appendAudit({
-      actorKind: spec.attr.actorKind, actorId: spec.attr.actorId, action: audit.action,
-      targetKind: audit.targetKind, targetId: audit.targetId, decision: audit.decision ?? "allow",
-      reason: audit.reason, traceId, ...(eventId !== null ? { eventId } : {}),
-      onBehalfOf: spec.attr.onBehalfOf, recordedBy: spec.attr.recordedBy,
-      delegationRef: spec.attr.delegationRef,
-    });
+    const events = spec.events?.(result) ?? (spec.event ? [spec.event(result)] : []);
+    let eventId: string | null = null;
+    for (const event of events) {
+      const written = storage.appendEvent({
+        type: event.type, actor: { kind: spec.attr.actorKind, id: spec.attr.actorId },
+        subject: event.subject, payload: event.payload, refs: event.refs, traceId,
+      }).eventId;
+      if (eventId === null) eventId = written;
+    }
+    const audits = [audit, ...(spec.additionalAudits?.(result, eventId, traceId) ?? [])];
+    for (const a of audits) {
+      storage.appendAudit({
+        actorKind: spec.attr.actorKind, actorId: spec.attr.actorId, action: a.action,
+        targetKind: a.targetKind, targetId: a.targetId, decision: a.decision ?? "allow",
+        reason: a.reason, traceId, ...(eventId !== null ? { eventId } : {}),
+        onBehalfOf: spec.attr.onBehalfOf, recordedBy: spec.attr.recordedBy,
+        delegationRef: spec.attr.delegationRef,
+      });
+    }
     return result;
   });
 }
