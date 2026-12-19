@@ -1,7 +1,8 @@
 # ADR-2 薄委托底账 `sf_delegations` 与事件驱动续做
 
-> 归属：`task_id=i8-w2-delegations` · `delegation_ref=tree-bc441b21be00afba/i8-w2-delegations@v1` · `actor=w2-delegations`
-> 范围：Wave 2 / ADR-2 的最小可合并垂直切片。**零新增 UI / 零新增用户表单 / 零新外部渠道**。
+> 归属（基础切片）：`task_id=i8-w2-delegations` · `delegation_ref=tree-bc441b21be00afba/i8-w2-delegations@v1` · `actor=w2-delegations`
+> 续作（自动建档 / 派发 / 回执接线）：`task_id=i8-w2-delegations-wire` · `delegation_ref=tree-bc441b21be00afba/i8-w2-delegations-wire@v1` · `actor=w2-delegations-wire`
+> 范围：Wave 2 / ADR-2 的最小可合并垂直切片 + 确定性自动建档接线。**零新增 UI / 零新增用户表单 / 零新外部渠道**。
 
 ## 1. 它解决什么
 
@@ -14,7 +15,7 @@
 - 不改 `SteeringConsole`、会话页、项目页等任何前端；不新增表单、按钮、工具或群聊广播。
 - 不绕过 KR 人审：`delegation.validation_passed` 只是"独立验证通过"，KR 绑定的委托仍停在 `waiting_validation`，直到所有者 `acceptKeyResultDelivery` 产生 `project.kr_achieved` 才 `done`。
 - 不自动对外发送；不向远端驻点/外部渠道投递（`host !== 'dsh'` 直接 `blocked`）。
-- 不自动创建委托（复杂派工自动建档留作残余，见 §8）；本切片提供系统调用的领域 API。
+- 自动建档只从**明确指派**的推进组交办消息触发（确定性规则见 §7.1）；普通闲聊/广播/角色级点名/默认收件人/引擎生成的巡检提醒都不建，不猜自然语言意图。
 
 ## 2. 数据模型（control 迁移 `0020_v36_delegations.sql`，v19 → v20）
 
@@ -70,13 +71,15 @@ queued ──依赖满足/事件──▶ active ──KR 交付提交──▶ 
 | `delegation.timeout` | 责任会话一次超时唤醒（计 `attempts`/预算） |
 | `delegation.dependency_released` | 按 `{kind,ref,on,version?}` 解除依赖 |
 | `delegation.cancelled` / `delegation.resumed` | 所有者“停” / 恢复（`resetAttempts` 可选） |
+| `delegation.assignment_dispatched` | dispatcher 派发完成后记录的真实逐目标回执：目标受理（`queued`/`delivered`）→ 该 `source_message_id`+席位的 `queued` 委托转 `active`；失败（`failed`/`unavailable`/`skipped`）→ `queued/active` 委托转 `blocked`（`DISPATCH_FAILED:<code>`）。只记状态，永不唤醒 |
+| `delegation.target_receipt` | 本地目标会话回合终态回执（宿主 `turn/end` 经既有 outcome tracker）：完成 → 写 `resumeState.lastReceiptStatus=delivered` 并追加同状态转移 `target_receipt_confirmed`（若仍 `queued` 则转 `active`），不重复唤醒；失败/不可用 → `blocked`（`TARGET_RECEIPT_FAILED:<code>`）。永不唤醒 |
 | `project.membership_removed` | 对应 `to_membership_id` 的非终态委托 → `blocked`（`RESPONSIBLE_MEMBERSHIP_INACTIVE`） |
 | `project.membership_session_bound` | 席位绑定的会话发生变化（含从无到有）→ `blocked`（`RESPONSIBLE_SESSION_CHANGED`），**绝不自动改绑** |
 | `project.role_session_retired` | 责任会话被退役 → `blocked`（`RESPONSIBLE_SESSION_RETIRED`） |
 
 引擎只为 4 个已有 KR 事件 payload 增加了 `krVersion` 字段（`submitted / accepted / rejected / withdrawn`），其余事件结构不变。
 
-新增事件（由本切片的协调器自身写入，纯追加）：`delegation.created`、`delegation.followup_dispatched`、`delegation.validation_failed`、`delegation.validation_passed`、`delegation.timeout`、`delegation.dependency_released`、`delegation.cancelled`、`delegation.resumed`。全部走现有 `sf_events` 哈希链，无新审计旁路。
+新增事件（由本切片的协调器自身写入，纯追加）：`delegation.created`、`delegation.followup_dispatched`、`delegation.validation_failed`、`delegation.validation_passed`、`delegation.timeout`、`delegation.dependency_released`、`delegation.cancelled`、`delegation.resumed`、`delegation.assignment_dispatched`、`delegation.target_receipt`。全部走现有 `sf_events` 哈希链，无新审计旁路。
 
 ## 4. 幂等、乱序、重启
 
@@ -92,7 +95,7 @@ queued ──依赖满足/事件──▶ active ──KR 交付提交──▶ 
 2. `budget_ref`：预算不存在 → `BUDGET_REF_NOT_FOUND`；`used ≥ max` → `BUDGET_EXHAUSTED`；每次真实受理扣 1。
 3. 项目不存在 / `status != 'active'`（paused、archived）→ `blocked`（`PROJECT_PAUSED` / `PROJECT_NOT_ACTIVE`）。
 4. KR：缺失/跨项目/版本不一致/退役/已达成/非可行动生命周期 → `blocked`（`KR_VERSION_CHANGED`、`KR_RETIRED`…）。
-5. 责任席位：不存在/`status != 'active'`/属别项目/属别工作线 → `blocked`；`membership.session_uid !== delegation.to_session_uid` → `RESPONSIBLE_SESSION_CHANGED`。
+5. 责任席位：不存在/`status != 'active'`/属别项目/属别工作线 → `blocked`；`membership.session_uid !== delegation.to_session_uid` → `RESPONSIBLE_SESSION_CHANGED`；**`membership.runtime_node_id` 非空（v3.3 远端驻点）→ `blocked`（`RESPONSIBLE_MEMBERSHIP_REMOTE_UNSUPPORTED`）**。coordinator 只有本地 `promptSession` 端口：绝不本地回落、不改投同 BOT 其它会话、不广播、不发远端。
 6. 责任会话：必须是同一 BOT、`host === 'dsh'`、非 `closed/lost`（→ 可重试 `RESPONSIBLE_SESSION_OFFLINE`）、有原生 `host_session_id`。**绝不回退到同 BOT 的其它席位、其它项目或其它会话。**
 7. 无绑定会话的席位在创建时即被拒（`NO_BOUND_SESSION`）；`from_session_uid`/`from_membership_id`/`source_message_id` 均校验归属同一项目。
 
@@ -119,23 +122,52 @@ queued ──依赖满足/事件──▶ active ──KR 交付提交──▶ 
 - `cancelDelegation(id, reason?)`（所有者“停”）→ 取消未投递槽位
 - `resumeDelegation(id, { resetAttempts? })` → `Promise<DomainResult<DelegationView>>`
 - `tick()` → `{ eventsProcessed, wakeupsCreated, wakeupsDelivered, wakeupsFailed, blocked, completed }`
+- `intakeSteeringAssignment(input)` → `SteeringAssignmentIntakeResult`（dispatcher 自动调用；纯规则见 `src/domain/delegation-intake.ts`；校验失败返回 `rejected` 且不建行）
+- `recordAssignmentDispatchOutcome(input)` / `recordTargetReceipt(input)` → `{ recorded, eventId? }`（dispatcher 自动调用；只写上述可信事件，由同一事件泵消费；无相关非终态委托时不写事件）
 
 存储层：`src/storage/m1-delegations-store.ts`（`M1DelegationsStore`，已从 `lib/index.js` 导出）。
-纯领域规则：`src/domain/delegations.ts`（类型、状态机表、依赖匹配、唤醒文案、幂等键）。
+纯领域规则：`src/domain/delegations.ts`（类型、状态机表、依赖匹配、唤醒文案、幂等键）、`src/domain/delegation-intake.ts`（自动建档强意图规则）。
+
+## 7.1 自动建档与派发/回执接线（ADR-2 续作 · 确定性规则）
+
+### 触发点（无新监听、无新通道）
+- `SteeringDispatcher.dispatchSteeringMessage` 在既有收件人解析、跳数熔断、`none` 留痕、零目标早退**之后**、真正投递**之前**调用 `delegationIntake.intakeSteeringAssignment`（先写底账再投递）。投递循环完成并写出既有 receipt 后调用 `recordAssignmentDispatchOutcome`；本地目标回合终态（`updateTrackedReceipt(..., terminal=true)`）调用 `recordTargetReceipt`。三处回调均 `try/catch` 只记 warn，绝不改变/阻断原有投递；未注入端口的 mock dispatcher 测试保持 no-op。
+- 宿主（`src/host/index.ts`）先构造 `DelegationCoordinator`，再把同一个实例作为 `delegationIntake` 传给 `SteeringDispatcher`；原 `storage.onEventAppended → queueMicrotask(tick)` 事件泵不变。未新增任何直接发消息通道：自动续做仍只走唯一 `SteeringDispatcher.promptSession`（归档/模型就绪/initiator 等检查全部保留），普通派发仍由原 dispatcher/station relay 负责。
+
+### 强意图规则（纯函数，全部满足才建档；否则不建）
+1. **发送人**：`senderKind=human` 的本人消息（`deliveryDetail.source` 为空且非 `system`）；或 `senderKind=bot` 且其 `sessionUid` 绑定到**本项目**一个 `status=active` 的 `pm|leader` 席位。worker / 未知 BOT 会话、system、以及带 `deliveryDetail.source` 的引擎生成消息（`patrol_followup*`、`kr_nudge` 等）一律不建。
+2. **收件人**：`resolveSteeringRecipients` 解析出的**全部** target 都是个体点名：`matchedBy` 为 `member:<membershipId>` / `bot:<botId>` / `bot_name:<name>`（后者覆盖正文 `@名称` 经既有 resolver 解析）。只要含 `@all`、`role:pm`、`role:leader`、`stream:*` 或人类默认收件人（`default_pm` / `default_leaders_no_pm`）→ 不建；`@none` 也不建。
+3. **交办意图**：消息 `kind` 为 `handoff`/`decision`，或**去掉 `@mention` 记号后的正文**含封闭的确定性交办动词表（负责/交给/安排/指派/返工/重做/修复/交付/验证/复测/实现/修改/处理/跟进/推进/完成/提交/补充/排查/定位/核对/测试/…含英文 fix/implement/deliver/verify/retest/review 等）之一。寒暄、感谢、提问即使 @ 到某成员也不建；`@` 名字里带「修复」的 BOT 不会被误当动词；无 LLM、无向量、无打分/模糊匹配。
+4. **绑定实时校验**：逐 target 复用 `createDelegation` 校验，失败即拒且不建行：席位 active 且属本项目/工作线、有绑定会话与原生 `hostSessionId`、会话属同 BOT、KR 当前版本/生命周期/项目/工作线一致、来源消息存在且房间属本项目。无绑定会话 → `NO_BOUND_SESSION`；跨项目 target（即使绕过 resolver 直接喂给 coordinator）→ `MEMBERSHIP_PROJECT_MISMATCH` 等。
+5. **远端席位**：`membership.runtime_node_id != null` 时先建档再立即 `blocked`（`RESPONSIBLE_MEMBERSHIP_REMOTE_UNSUPPORTED`）；后续任何真实唤醒前 `checkWakeGate` 再查实时 `runtime_node_id` → 同样 blocked，不调用本地 `promptSession`、不回落同 BOT 其它会话、不广播。
+
+### 字段来源（可靠才填，不猜）
+- `project_id` / `from_membership_id` / `from_session_uid`（人类为 null；BOT 为按发送 `sessionUid` 查到的 active 席位/会话）/ `to_membership_id` / `to_session_uid` / `stream_id`（target 席位工作线；未指定时的 KR 回退沿用 `createDelegation`）/ `source_message_id` 全部来自已持久化消息与实时花名册。
+- `write_scopes`：仅从结构化行 `写面范围:` / `写面:` / `write_scopes:`（逗号/顿号/分号分隔，≤20 项、每项 ≤200 字）或系统调用方显式 `writeScopes` 提取；没有则 `[]`（续做提示沿用「未限定；遵守原会话与成员权限」），不扫读自由文本。
+- `kr_id` / `kr_version`：仅当 `refs` 中恰好指向本项目**一个** KR（裸 KR id 或 `kr:<id>`）时钉住当时版本；0 个/多个/未知 → `null`（不猜正文或讨论串）。已退役/已达成等由 `createDelegation` 拒绝建行。
+- `depends_on`：自动建档固定 `[]`（推进组消息没有可靠的依赖语法，不误挂依赖）；仍需系统经 `createDelegation` 显式传入。
+- `delivery_condition`：交办正文 trim 后前 500 字；`max_auto_followups` 默认 3、`budget_ref` 为 null，沿用既有上限/预算/暂停/撤权熔断；`resumeState` 记 `origin="steering_intake"`、来源房间/线程、`matchedBy`、`senderKind`。
+- 幂等键：沿用 `buildDelegationIdempotencyKey(projectId, sourceMessageId, toMembershipId, streamId, krId, krVersion, deliveryCondition)`。同一条消息重放/重复解析 → 返回既有行原样（含 `cancelled`/`done`/`blocked`），不重置状态、不改绑、不追加唤醒；新消息 = 新委托。状态推进只由可信事件/回执驱动，不覆盖已有委托。
+
+### 状态联动（全部经既有事件泵消费，不另起监听）
+- 派发成功（目标 receipt `queued`/`delivered`）：`queued → active`（`assignment_dispatched`，无额外 prompt、`attempts` 不增）。
+- 派发失败（`failed`/`unavailable`/`skipped`）：`queued/active → blocked`（`DISPATCH_FAILED:<code>`）。
+- 目标本地回合终态：完成 → 写 `resumeState.lastReceiptStatus/lastReceiptAt/lastReceiptRequestId`，追加同状态转移 `target_receipt_confirmed`（若仍 `queued` 则转 `active`），不产生新唤醒；失败/不可用 → `blocked`（`TARGET_RECEIPT_FAILED:<code>`）。终态回执只对 `queued|active` 生效：`waiting_validation`/`needs_rework`/终态的晚到回执不会让状态倒退。
+- 既有 KR `submitted/rejected/accepted/achieved`、`delegation.validation_failed/passed`、撤权/会话改绑/退役、暂停/预算/最大次数、owner stop、恢复等联动不变（§3/§5），auto-created 行同样受全部闸门约束。自动建档不创建 wakeup。
 
 ## 8. 残余 / 后续可扩展点（本切片明确未做）
 
-- **自动建档**：在推进组明确点名派工 / 返工时由 dispatcher 自动 `createDelegation`（含"先写席位/委托再投递"的一体化改造）尚未接线；当前委托由系统 API 建立（测试即模拟系统调用）。
+- **语义型交办 / 复杂派工**：自动建档只认上述确定性强意图（个体点名 + 交办动词 / `handoff|decision`）。未点名到个体的 `role:*`/`stream:*`/默认 PM、隐含任务、自然语言中的返工暗示、多个 KR 的依赖拆分不会自动建档（宁可保守漏建，不误建）；`depends_on` 仍由系统 API 显式传入。新消息创建新委托，不复用/改写既有委托（只由可信事实推进状态）。
 - **复杂 KR 绑定**：一个 KR 多人/多工作线的角色分工、任务树 `sf_*_tasks` 一级依赖、证据 `evidence_ref` 细粒度版本化与 `revalidation`。
 - **前端展示**：原 `SessionLog` / 项目页行内"做什么 / 最近变化 / 等谁 / 下一步"展示与手动恢复/停止入口（零新增表单约束下的只读呈现）。
-- **远端驻点**：`host !== 'dsh'` 的席位目前直接 `blocked`；远端投递协议未接。
+- **远端驻点**：`membership.runtime_node_id` 非空的席位在自动建档与唤醒闸门均 `blocked`（`RESPONSIBLE_MEMBERSHIP_REMOTE_UNSUPPORTED`）；普通派发仍由既有 station relay 负责，协调器的远端自动续做协议仍未接（`host !== 'dsh'` 亦维持直接 `blocked`）。
 - **预算来源**：当前只有 `sf_delegation_budgets` 的显式每引用上限；未接入 `sf_ai_budget` 的模型用量口径。
 - **宿主 live 验证**：真实桌面 DSH 进程内的 `sessionController.prompt` 端到端唤醒仍 `unjudgeable`（单测用注入的 prompt 端口）。
 - **自动重试退避**：固定线性退避（默认 500ms × tries）；无指数退避/抖动。
 
 ## 9. 验收与证据
 
-- 单测/集成：`tests/delegations.test.ts`（7 个 Vitest 用例，合成临时 DB + 真实 `applyForTest` 引擎/迁移；覆盖最小样例、重放/延迟、隔离/撤权/无绑定、熔断、生产接线(事件观察者微任务 + 启动对账)、离线/重启/不确定投递、fresh/upgrade 迁移）。
-- 构建产物套件：`scripts/verify-delegations.mjs`（经 `lib/index.js` 跑通 D1–D3；已登记进 `verify-all.mjs` 的 `SUITES`；ADR-2 合并时为 48 套件 / 108 门，Wave3 属性门禁并入后现状为 49 套件 / 110 门）。
+- 单测/集成：`tests/delegations.test.ts`（12 个 Vitest 用例，合成临时 DB + 真实 `applyForTest` 引擎/迁移；原 7 例覆盖最小样例、重放/延迟、隔离/撤权/无绑定、熔断、生产接线(事件观察者微任务 + 启动对账)、离线/重启/不确定投递、fresh/upgrade 迁移；新增 5 例覆盖确定性指令启发式、明确指派建档/闲聊广播不建/重放幂等、派发→交付→退回返工→重提→所有者验收状态推进、派发失败/回合终态回执/owner stop，以及远端/暂停/撤权/无绑定/跨项目 fail-closed）。
+- 构建产物套件：`scripts/verify-delegations.mjs`（经 `lib/index.js` 跑通 D1–D5：原 D1–D3 回归 + D4 自动建档/重放 + D5 返工唤醒/远端 blocked；已登记进 `verify-all.mjs` 的 `SUITES`；现状仍为 49 套件 / 110 门，33 SQL / 39 artifacts；未新增套件/门禁计数）。
 - 计数同步：`build-artifact-check.mjs`（33 SQL / 39 文件）、`verify-all-selftest.mjs`（110 门）、`verify-w2-storage.mjs`、`verify-v26-perf.mjs`、`verify-v29-loop-closure.mjs`、`verify-v31-kr-governance.mjs`、`verify-v32-remote-station*.mjs`、`README.md`、`CONTRIBUTING.md`、`docs/ARCHITECTURE.md`、`docs/PROJECT-LIBRARY.md`。
 - 详见提交信息与回执；未实跑的门不宣称通过。

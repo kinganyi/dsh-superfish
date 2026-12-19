@@ -47,6 +47,7 @@ import {
   type TargetDispatchReceipt,
 } from "./steering-receipts.ts";
 import { buildStationTaskPrompt } from "./station-prompt.ts";
+import type { SteeringDelegationPort } from "../domain/delegation-intake.ts";
 
 export type { TargetDeliveryStatus, TargetDispatchReceipt } from "./steering-receipts.ts";
 export { aggregateSteeringDeliveryStatus } from "./steering-receipts.ts";
@@ -153,6 +154,11 @@ export interface SteeringDispatcherOptions {
   readonly logger?: SteeringDispatcherLoggerLike | null;
   /** v3.2: called synchronously after a remote station task row is first persisted (relay kick). */
   readonly onRemoteTaskEnqueued?: (task: StationTaskView) => void;
+  /**
+   * ADR-2 optional ledger bridge (honest no-op when absent, e.g. mock-engine dispatcher tests).
+   * Fire-and-record only: it can never alter recipient resolution, hop limits or delivery.
+   */
+  readonly delegationIntake?: SteeringDelegationPort | null;
 }
 
 export interface PromptSessionParams {
@@ -540,6 +546,7 @@ export class SteeringDispatcher {
   private readonly promptTimeoutMs: number;
   private readonly logger: SteeringDispatcherLoggerLike | null;
   private readonly onRemoteTaskEnqueued: ((task: StationTaskView) => void) | null;
+  private readonly delegationIntake: SteeringDelegationPort | null;
   private readonly activeControllers = new Set<AbortController>();
   private readonly pendingOutcomes = new Map<string, TrackedOutcome>();
   private readonly sessionActiveTurns = new Map<string, { readonly turn: number; readonly startSeq: number | null }>();
@@ -562,6 +569,7 @@ export class SteeringDispatcher {
         : DEFAULT_PROMPT_TIMEOUT_MS;
     this.logger = options.logger ?? null;
     this.onRemoteTaskEnqueued = typeof options.onRemoteTaskEnqueued === "function" ? options.onRemoteTaskEnqueued : null;
+    this.delegationIntake = options.delegationIntake ?? null;
     let unsubscribe: (() => void) | null = null;
     if (typeof options.subscribeSessionEvents === "function") {
       try {
@@ -1352,7 +1360,27 @@ export class SteeringDispatcher {
     entry.patch = { ...entry.patch, ...patch };
     if (terminal) entry.terminal = true;
     this.persistOutcomePatch(entry, entry.patch);
-    if (terminal) this.removeTrackedOutcome(entry.requestId);
+    if (terminal) {
+      this.removeTrackedOutcome(entry.requestId);
+      // ADR-2: terminal local turn receipt (completed / failed / unavailable) is a trusted fact
+      // for the delegation ledger. Recorded as an event; never re-prompts or re-broadcasts.
+      if (this.delegationIntake) {
+        try {
+          const merged = entry.patch;
+          this.delegationIntake.recordTargetReceipt({
+            messageId: entry.messageId,
+            membershipId: entry.membershipId,
+            requestId: entry.requestId,
+            status: merged.status ?? "",
+            ...(merged.runStage ? { runStage: merged.runStage } : {}),
+            ...(merged.code ? { code: merged.code } : {}),
+            ...(merged.reason ? { reason: merged.reason } : {}),
+          });
+        } catch (err) {
+          this.warn(`delegation target receipt failed (${entry.messageId}/${entry.membershipId}): ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
   }
 
   /**
@@ -2757,6 +2785,35 @@ export class SteeringDispatcher {
       };
     }
 
+    // ADR-2: deterministic delegation-ledger auto-intake, strictly BEFORE delivery ("write the
+    // ledger first, then prompt"). Only messages passing the narrow strong-intent gates in
+    // `domain/delegation-intake.ts` create rows; this never changes who gets messaged.
+    if (this.delegationIntake) {
+      try {
+        this.delegationIntake.intakeSteeringAssignment({
+          projectId: detail.project.projectId,
+          senderKind,
+          targets: resolution.targets,
+          message: {
+            messageId: msg.messageId,
+            roomId: msg.roomId,
+            actor: msg.actor,
+            kind: msg.kind,
+            body: msg.body,
+            mentions: msg.mentions,
+            refs: msg.refs,
+            threadId: msg.threadId,
+            sessionUid: msg.sessionUid,
+            botId: msg.botId,
+            hopCount: msg.hopCount,
+            deliveryDetail: msg.deliveryDetail,
+          },
+        });
+      } catch (err) {
+        this.warn(`delegation intake failed for message ${msg.messageId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+
     const promptText = [
       `[SuperFish 项目推进组消息]`,
       `项目：${detail.project.name}（${detail.project.key}）`,
@@ -2926,6 +2983,27 @@ export class SteeringDispatcher {
     });
     const finalStatus = persisted.status;
     const finalReason = persisted.reason;
+    // ADR-2: record the dispatcher's real per-target receipts as a trusted ledger event. The
+    // coordinator pump consumes it (queued -> active on acceptance; blocked on failure). No event
+    // is emitted when this message has no non-terminal delegation row.
+    if (this.delegationIntake) {
+      try {
+        this.delegationIntake.recordAssignmentDispatchOutcome({
+          projectId: detail.project.projectId,
+          messageId: msg.messageId,
+          roomId: msg.roomId,
+          targets: persisted.targets.map((t) => ({
+            membershipId: t.membershipId,
+            status: t.status,
+            ...(t.code ? { code: t.code } : {}),
+            ...(t.reason ? { reason: t.reason } : {}),
+            ...(t.requestId ? { requestId: t.requestId } : {}),
+          })),
+        });
+      } catch (err) {
+        this.warn(`delegation dispatch receipt failed for message ${msg.messageId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     for (const receipt of receipts) {
       if (receipt.requestId && receipt.status !== "queued") {
         this.removeTrackedOutcome(receipt.requestId);

@@ -101,6 +101,20 @@ function makeHost() {
 }
 
 const live = (rig, id) => ok(rig.handle.delegations.getDelegation(id), "get delegation");
+const roomOf = (rig) => ok(rig.handle.engine.getProjectDetail(rig.project.key), "project detail").steeringRoom.roomId;
+async function postRoom(rig, payload) {
+  const raw = rig.handle.engine.postRoomMessage({
+    roomId: roomOf(rig),
+    actor: "owner",
+    kind: "broadcast",
+    deliveryStatus: "pending",
+    deliveryDetail: { senderOrigin: "human_owner" },
+    ...payload,
+  });
+  const msg = ok(raw, "post room message");
+  await rig.handle.outbox.flush(raw.effects);
+  return msg;
+}
 const submit = (rig, target, supersedesDeliveryId) => ok(rig.engine.submitKeyResultDelivery({
   projectKey: rig.project.key, krId: rig.kr.krId, kind: "link", target,
   actorId: rig.devBot.botId, actorKind: "bot", callerHostSessionId: rig.dev.sessionId,
@@ -238,6 +252,113 @@ await test("D3. fail-closed: revoked responsible membership blocks rework; owner
     await rig.handle.delegations.tick();
     assert.equal(live(rig, d2.delegationId).status, "cancelled");
     assert.equal(rig.prompts.length, 1);
+} finally {
+    rig.cleanup();
+  }
+});
+
+await test("D4. built auto-intake: explicit @member + directive creates one bound delegation; chit-chat/broadcast do not; replay is idempotent", async () => {
+  const rig = makeHost();
+  try {
+    const h = rig.handle;
+    // Chit-chat with an explicit mention and a pure broadcast must never create a ledger row.
+    await postRoom(rig, { body: "谢谢 @开发 辛苦了", mentions: [`member:${rig.dev.member.membershipId}`] });
+    await postRoom(rig, { body: "大家讨论一下这个方向", mentions: ["all"] });
+    await h.delegations.tick();
+    assert.equal(ok(h.delegations.listDelegations({ projectId: rig.project.projectId }), "list empty").length, 0);
+    // Explicit owner assignment to one concrete seat, with structured write scope + KR ref.
+    const msg = await postRoom(rig, {
+      body: "请负责修复登录缺陷并交付证据。\n写面：src/auth, tests/auth",
+      mentions: [`member:${rig.dev.member.membershipId}`],
+      refs: [rig.kr.krId],
+    });
+    assert.equal(rig.prompts.at(-1).hostSessionId, rig.dev.sess.sessionId, "existing dispatcher still delivers the assignment prompt");
+    let rows = ok(h.delegations.listDelegations({ projectId: rig.project.projectId }), "list one");
+    assert.equal(rows.length, 1);
+    const d = rows[0];
+    assert.equal(d.sourceMessageId, msg.messageId);
+    assert.equal(d.status, "queued", "ledger written before dispatch outcome is pumped");
+    assert.equal(d.projectId, rig.project.projectId);
+    assert.equal(d.streamId, rig.streamA.streamId);
+    assert.equal(d.krId, rig.kr.krId);
+    assert.equal(d.krVersion, rig.kr.version);
+    assert.equal(d.toMembershipId, rig.dev.member.membershipId);
+    assert.equal(d.toSessionUid, rig.dev.sess.sessionUid);
+    assert.deepEqual(d.writeScopes, ["src/auth", "tests/auth"]);
+    assert.deepEqual(d.dependsOn, []);
+    await h.delegations.tick();
+    assert.equal(live(rig, d.delegationId).status, "active");
+    assert.equal(live(rig, d.delegationId).attempts, 0);
+    assert.equal(ok(h.delegations.listWakeups(d.delegationId), "wakeups").length, 0);
+    // Replaying the same message never creates/overwrites another delegation or stacks wakeups.
+    await h.steeringDispatcher.dispatchSteeringMessage({ roomId: roomOf(rig), messageId: msg.messageId, projectId: rig.project.projectId });
+    await h.delegations.tick();
+    await h.delegations.tick();
+    rows = ok(h.delegations.listDelegations({ projectId: rig.project.projectId }), "list after replay");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].delegationId, d.delegationId);
+    assert.equal(rows[0].status, "active");
+    assert.equal(ok(h.delegations.listWakeups(d.delegationId), "wakeups after replay").length, 0);
+  } finally {
+    rig.cleanup();
+  }
+});
+
+await test("D5. built auto-intake: owner reject wakes only the responsible session; remote seat is blocked fail-closed without prompt", async () => {
+  const rig = makeHost();
+  try {
+    const h = rig.handle;
+    const msg = await postRoom(rig, {
+      body: "请负责修复登录缺陷并交付证据",
+      mentions: [`member:${rig.dev.member.membershipId}`],
+      refs: [rig.kr.krId],
+    });
+    await h.delegations.tick();
+    const d = ok(h.delegations.listDelegations({ projectId: rig.project.projectId }), "list auto")[0];
+    assert.equal(d.sourceMessageId, msg.messageId);
+    assert.equal(live(rig, d.delegationId).status, "active");
+    const delivery = submit(rig, "https://example.com/built-auto-intake-v1");
+    await h.delegations.tick();
+    assert.equal(live(rig, d.delegationId).status, "waiting_validation");
+    ok(rig.engine.rejectKeyResultDelivery({
+      krId: rig.kr.krId, deliveryId: delivery, projectKey: rig.project.key,
+      actorId: "owner", actorKind: "human", humanApprovalVerified: true, note: "请返工后重新交付",
+    }), "owner reject");
+    await h.delegations.tick();
+    assert.equal(live(rig, d.delegationId).status, "needs_rework");
+    assert.equal(rig.prompts.at(-1).hostSessionId, rig.dev.sess.sessionId, "rework wake goes only to the bound responsible session");
+    assert.match(rig.prompts.at(-1).text, /委托续做/);
+
+    // Remote seat: coordinator records the delegation then blocks it (local-only promptSession, no broadcast).
+    const node = ok(rig.engine.createRuntimeNode({ name: "built-remote-node", host: "100.64.0.12", sshUser: "tester" }, "owner"), "runtime node");
+    ok(rig.engine.setMembershipRuntimeNode(rig.verify.member.membershipId, node.nodeId, "owner"), "bind remote seat");
+    const probe = ok(rig.engine.postRoomMessage({
+      roomId: roomOf(rig), actor: "owner", kind: "broadcast", body: "请验证修复结果并交付复测结论",
+      mentions: [`member:${rig.verify.member.membershipId}`], deliveryStatus: "pending",
+      deliveryDetail: { senderOrigin: "human_owner" }, dispatch: false,
+    }), "remote probe");
+    const promptsBeforeRemote = rig.prompts.length;
+    const res = h.delegations.intakeSteeringAssignment({
+      projectId: rig.project.projectId,
+      senderKind: "human",
+      targets: [{
+        membershipId: rig.verify.member.membershipId, botId: rig.verifyBot.botId, role: "leader",
+        streamId: rig.streamB.streamId, sessionUid: rig.verify.sess.sessionUid, hostSessionId: rig.verify.sess.sessionId,
+        matchedBy: `member:${rig.verify.member.membershipId}`,
+      }],
+      message: {
+        messageId: probe.messageId, roomId: roomOf(rig), actor: "owner", kind: "broadcast",
+        body: "请验证修复结果并交付复测结论", mentions: [`member:${rig.verify.member.membershipId}`], refs: [],
+        threadId: null, sessionUid: null, botId: null, hopCount: 0, deliveryDetail: { senderOrigin: "human_owner" },
+      },
+    });
+    assert.equal(res.eligible, true);
+    assert.equal(res.accepted.length, 1);
+    assert.equal(res.accepted[0].status, "blocked");
+    const remoteRow = live(rig, res.accepted[0].delegationId);
+    assert.equal(remoteRow.blockedReason, "RESPONSIBLE_MEMBERSHIP_REMOTE_UNSUPPORTED");
+    assert.equal(rig.prompts.length, promptsBeforeRemote, "remote seat never receives a local prompt / broadcast");
+    assert.equal(ok(h.delegations.listWakeups(remoteRow.delegationId), "remote wakeups").length, 0);
   } finally {
     rig.cleanup();
   }

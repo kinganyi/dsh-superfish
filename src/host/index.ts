@@ -1325,7 +1325,47 @@ function bootRuntime(
   const getLlmCatalog = (): DshLlmRuntimeLike | null =>
     (liveLlm ?? safeService<DshLlmRuntimeLike>(ctx, "llm")) ? dynamicLlm : null;
 
-  const steeringDispatcher = new SteeringDispatcher({
+  // ADR-2 thin delegation ledger coordinator (zero UI / zero new form). Delivery reuses the ONE
+  // existing local session prompt path (`steeringDispatcher.promptSession`: archived / model
+  // readiness / initiator guards stay in force). No room broadcast and no remote channel.
+  // Constructed before the dispatcher so the dispatcher's optional `delegationIntake` bridge can
+  // be wired at construction; the promptSession closure is only invoked after boot completes.
+  const delegationStore = new M1DelegationsStore(storage.controlDb);
+  const delegationCoordinator: DelegationCoordinator = new DelegationCoordinator({
+    store: delegationStore,
+    promptSession: (params) => steeringDispatcher.promptSession(params),
+    appendEvent: (input) => storage.appendEvent({
+      type: input.type,
+      actor: input.actor,
+      subject: input.subject,
+      payload: input.payload,
+      refs: input.refs,
+      traceId: input.traceId,
+    }),
+    // ADR-4 silent real-outcome sampling on delegation settlement (best-effort, never blocks).
+    onDelegationSettled: (info) => {
+      if (!info.botId) return;
+      try {
+        sampleSilentOutcomes(storage, {
+          projectId: info.projectId,
+          botIds: [info.botId],
+          success: info.success,
+          cause: "delegation_done",
+          executionId: info.executionId,
+          record: (functionId, success, note, actor, options) =>
+            engine.recordFunctionOutcome(functionId, success, note, actor, options),
+        });
+      } catch (err) {
+        ctx.logger?.warn?.(
+          `[dsh-superfish] silent outcome sampling failed for delegation ${info.delegationId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    },
+    logger: ctx.logger,
+    autoWakeEnabled: config.delegationAutoWake !== false,
+  });
+
+  const steeringDispatcher: SteeringDispatcher = new SteeringDispatcher({
     getSessionController,
     getWorkspaceRegistry,
     getAgentPresets,
@@ -1363,44 +1403,9 @@ function bootRuntime(
         /* a wake-up hint must never break dispatch */
       }
     },
-  });
-
-  // ADR-2 thin delegation ledger coordinator (zero UI / zero new form). Delivery reuses the ONE
-  // existing local session prompt path (`steeringDispatcher.promptSession`: archived / model
-  // readiness / initiator guards stay in force). No room broadcast and no remote channel.
-  const delegationStore = new M1DelegationsStore(storage.controlDb);
-  const delegationCoordinator = new DelegationCoordinator({
-    store: delegationStore,
-    promptSession: (params) => steeringDispatcher.promptSession(params),
-    appendEvent: (input) => storage.appendEvent({
-      type: input.type,
-      actor: input.actor,
-      subject: input.subject,
-      payload: input.payload,
-      refs: input.refs,
-      traceId: input.traceId,
-    }),
-    // ADR-4 silent real-outcome sampling on delegation settlement (best-effort, never blocks).
-    onDelegationSettled: (info) => {
-      if (!info.botId) return;
-      try {
-        sampleSilentOutcomes(storage, {
-          projectId: info.projectId,
-          botIds: [info.botId],
-          success: info.success,
-          cause: "delegation_done",
-          executionId: info.executionId,
-          record: (functionId, success, note, actor, options) =>
-            engine.recordFunctionOutcome(functionId, success, note, actor, options),
-        });
-      } catch (err) {
-        ctx.logger?.warn?.(
-          `[dsh-superfish] silent outcome sampling failed for delegation ${info.delegationId}: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    },
-    logger: ctx.logger,
-    autoWakeEnabled: config.delegationAutoWake !== false,
+    // ADR-2: deterministic auto-intake + event-sourced dispatch/receipt outcomes for the ledger.
+    // Fire-and-record only; recipient resolution / hop limit / permissions are unchanged.
+    delegationIntake: delegationCoordinator,
   });
 
   const collectAllowedProjectRoots = (): readonly string[] => {
