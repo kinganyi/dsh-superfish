@@ -352,7 +352,7 @@ export class M5ExecutorsPolicyStore {
     const params: unknown[] = filter?.phase ? [filter.phase] : [];
     const limit = Math.max(1, Math.min(200, Math.floor(filter?.limit ?? 50)));
     return this.controlDb
-      .prepare(`SELECT * FROM sf_destructive_intents ${where} ORDER BY recorded_at DESC, rowid DESC LIMIT ?`)
+      .prepare(`SELECT * FROM sf_destructive_intents ${where} ORDER BY recorded_at DESC, intent_id DESC LIMIT ?`)
       .all(...params, limit)
       .map((r) => this.mapDestructiveIntent(r));
   }

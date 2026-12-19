@@ -52,7 +52,7 @@ check("lib/index.d.ts exists & non-empty", sizeOf(dtsPath) > 0, `size=${sizeOf(d
 check("lib/corpus-worker.js exists & non-empty", sizeOf(corpusWorkerPath) > 0, `size=${sizeOf(corpusWorkerPath)}`);
 check("lib/station-worker.mjs exists & non-empty", sizeOf(stationWorkerPath) > 0, `size=${sizeOf(stationWorkerPath)}`);
 
-// The full shipped migration set (28 SQL files / 3 databases: control 17, memory 8, corpus 3). Every one of these MUST be present
+// The full shipped migration set (32 SQL files / 3 databases: control 19, memory 9, corpus 4). Every one of these MUST be present
 // in `lib/migrations/` — a missing file silently degrades a fresh install to an older schema, so
 // this list is part of the artifact fingerprint contract, not a convenience.
 const requiredMigrations = [
@@ -73,6 +73,8 @@ const requiredMigrations = [
   "migrations/control/0015_v32_remote_station.sql",
   "migrations/control/0016_v33_membership_runtime.sql",
   "migrations/control/0017_v34_root_unbind_integrity.sql",
+  "migrations/control/0018_v35_storage_perf_indexes.sql",
+  "migrations/control/0019_v35_store_schema_adoption.sql",
   "migrations/memory/0001_v21_memory.sql",
   "migrations/memory/0002_v23_memory_hardening.sql",
   "migrations/memory/0003_v24_memory_sharing.sql",
@@ -81,11 +83,13 @@ const requiredMigrations = [
   "migrations/memory/0006_v26_perf_indexes.sql",
   "migrations/memory/0007_v29_admission_note_and_ai_delegation.sql",
   "migrations/memory/0008_v31_vault_trash.sql",
+  "migrations/memory/0009_v35_mem_access_retention.sql",
   "migrations/corpus/0001_v21_corpus.sql",
   "migrations/corpus/0003_v3_corpus_realtime_tiered.sql",
   "migrations/corpus/0004_v26_perf_indexes.sql",
+  "migrations/corpus/0005_v35_tool_stats_json_guard.sql",
 ];
-// The shipped artifact contract is exactly: 5 build outputs + 28 SQL migrations = 33 files.
+// The shipped artifact contract is exactly: 5 build outputs + 32 SQL migrations = 37 files.
 // `lib/build-stamp.json` (the manifest) and source maps are build metadata rather than independently
 // shipped runtime artifacts, so they stay outside this set. The generated tsconfig lives in the
 // git-ignored `.tmp/` directory (it embeds machine-specific absolute `typeRoots`), never in `lib/`.
@@ -98,14 +102,14 @@ const requiredBuildArtifacts = [
 ];
 const requiredArtifacts = [...requiredBuildArtifacts, ...requiredMigrations];
 check(
-  "shipped artifact manifest is complete (33 files: 5 build outputs + 28 SQL migrations)",
-  requiredArtifacts.length === 33 && new Set(requiredArtifacts).size === 33,
+  "shipped artifact manifest is complete (37 files: 5 build outputs + 32 SQL migrations)",
+  requiredArtifacts.length === 37 && new Set(requiredArtifacts).size === 37,
   `manifest lists ${String(requiredArtifacts.length)} entries / ${String(new Set(requiredArtifacts).size)} unique`,
 );
 check(
-  "shipped migration manifest is complete (28 SQL files)",
-  requiredMigrations.length === 28,
-  `expected 28 migrations, manifest lists ${String(requiredMigrations.length)}`,
+  "shipped migration manifest is complete (32 SQL files)",
+  requiredMigrations.length === 32,
+  `expected 32 migrations, manifest lists ${String(requiredMigrations.length)}`,
 );
 for (const m of requiredMigrations) {
   check(`lib/${m} exists & non-empty`, sizeOf(join(LIB, m)) > 0);
@@ -248,7 +252,7 @@ if (!existsSync(STAMP_PATH)) {
   );
   const unexpectedArtifacts = stampedKeys.filter((name) => !expectedSet.has(name)).sort();
   check(
-    "build-stamp artifact manifest equals the full 33-file shipped set",
+    `build-stamp artifact manifest equals the full ${String(requiredArtifacts.length)}-file shipped set`,
     missingArtifacts.length === 0 && unexpectedArtifacts.length === 0 && stampedKeys.length === requiredArtifacts.length,
     `missing=[${missingArtifacts.join(", ")}] unexpected=[${unexpectedArtifacts.join(", ")}] stamped=${String(stampedKeys.length)}`,
   );

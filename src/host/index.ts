@@ -70,7 +70,7 @@ import {
 import type { HostSessionArchiveHookResult } from "../domain/role-retirement.ts";
 import { isRoleRetirementCloseReason } from "../domain/role-retirement.ts";
 import { DirLockError } from "../storage/dir-lock.ts";
-import { SqliteStorage } from "../storage/sqlite-storage.ts";
+import { SqliteStorage, type MemoryAccessRetentionOptions } from "../storage/sqlite-storage.ts";
 import { installAgentScopeGuards } from "./agent-scope-guard.ts";
 import { ChannelNotifier } from "./channel-notifier.ts";
 import {
@@ -438,6 +438,10 @@ export interface SuperfishPluginConfig {
   readonly krArtifactMaxBytes?: number;
   /** v3.2: start the remote-station relay background poller on boot (default true in production, false in `applyForTest`). */
   readonly stationRelayOnBoot?: boolean;
+  /** Wave2 Y-01: bounded mem_access telemetry retention (defaults 30 days / 250k rows; false disables). */
+  readonly memoryAccessRetention?: false | MemoryAccessRetentionOptions;
+  /** Wave2 Y-01: periodic mem_access retention interval in ms (default 3_600_000; 0 disables timer). */
+  readonly memoryAccessRetentionIntervalMs?: number;
 }
 
 export interface SuperfishRuntimeHandle {
@@ -764,7 +768,10 @@ function bootRuntime(
 
   let storage: SqliteStorage;
   try {
-    storage = SqliteStorage.open({ dataDir });
+    storage = SqliteStorage.open({
+      dataDir,
+      ...(config.memoryAccessRetention !== undefined ? { memoryAccessRetention: config.memoryAccessRetention } : {}),
+    });
   } catch (err) {
     if (err instanceof DirLockError) {
       const holderPid = err.holder?.pid ?? "未知";
@@ -1752,6 +1759,34 @@ function bootRuntime(
   // sealing cold volumes and folding expired tool summaries are separate concerns.
   tieringScheduler.start();
 
+  // Wave2 Y-01: rolling mem_access retention runs incrementally on boot (inside SqliteStorage.open)
+  // and then hourly. The timer is unref'ed and cleared on teardown; a retention failure is
+  // diagnostic only and must never take down the host or block chat.
+  let memoryRetentionTimer: ReturnType<typeof setInterval> | null = null;
+  if (config.memoryAccessRetention !== false) {
+    const rawInterval = config.memoryAccessRetentionIntervalMs;
+    const retentionIntervalMs = typeof rawInterval === "number" && Number.isFinite(rawInterval)
+      ? Math.max(0, Math.trunc(rawInterval))
+      : 3_600_000;
+    if (retentionIntervalMs > 0) {
+      memoryRetentionTimer = setInterval(() => {
+        if (disposed) return;
+        try {
+          storage.runMemoryAccessRetention(
+            typeof config.memoryAccessRetention === "object" && config.memoryAccessRetention !== null
+              ? config.memoryAccessRetention
+              : {},
+          );
+        } catch (err) {
+          ctx.logger?.warn?.(
+            `[dsh-superfish] memory access retention skipped: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }, retentionIntervalMs);
+      memoryRetentionTimer.unref?.();
+    }
+  }
+
   let disposePromise: Promise<void> | null = null;
   let shutdownStarted = false;
   let storageClosed = false;
@@ -1765,6 +1800,10 @@ function bootRuntime(
   };
 
   const teardownServicesSync = (): void => {
+    if (memoryRetentionTimer) {
+      clearInterval(memoryRetentionTimer);
+      memoryRetentionTimer = null;
+    }
     home?.dispose();
     try { sessionSyncAbort.abort(); } catch { /* ignore */ }
     try { disposeRoutes(); } catch { /* ignore */ }

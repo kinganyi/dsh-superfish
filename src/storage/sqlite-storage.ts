@@ -81,6 +81,11 @@ import { M5AttentionStore } from "./m5-attention-store.ts";
 import { M5CorpusGovernanceStore } from "./m5-corpus-governance-store.ts";
 import { M5ExecutorsPolicyStore } from "./m5-executors-policy-store.ts";
 import { M5RuntimeStationStore } from "./m5-runtime-station-store.ts";
+import {
+  runMemoryAccessRetention,
+  type MemoryAccessRetentionOptions,
+  type MemoryAccessRetentionResult,
+} from "./memory-access-retention.ts";
 import { ensureMigrations, hasPendingMigrations, verifyMigrations } from "./migrator.ts";
 import {
   inImmediateTx,
@@ -90,6 +95,7 @@ import {
   wrapMutationTrackingDatabase,
   type SqlDatabase,
 } from "./sqlite-engine.ts";
+import { parseJsonSafe } from "./store-helpers.ts";
 import {
   loadStorageLocations,
   StorageLocationManager,
@@ -102,6 +108,13 @@ import {
 export interface OpenStorageOptions {
   readonly dataDir: string;
   readonly lock?: boolean;
+  /**
+   * Wave2 Y-01: bounded rolling retention for `mem_access` telemetry. Defaults to the safe
+   * policy (30 days, 250k hard row cap, 4 batches on boot). Pass `false` to disable automatic
+   * maintenance, or an options object to tune it. Explicit `storage.runMemoryAccessRetention()`
+   * calls remain available either way.
+   */
+  readonly memoryAccessRetention?: false | MemoryAccessRetentionOptions;
 }
 
 export interface CorpusRelocationExternalHooks {
@@ -110,6 +123,11 @@ export interface CorpusRelocationExternalHooks {
 }
 
 export type { StorageGenerations };
+export type {
+  MemoryAccessRetentionOptions,
+  MemoryAccessRetentionResult,
+  MemoryAccessVacuumMode,
+} from "./memory-access-retention.ts";
 
 function openAndMigrateCorpusReadOnly(
   corpusRoot: string,
@@ -339,6 +357,21 @@ export class SqliteStorage implements StoragePort {
         openedCorpus.missingOnBoot,
         dirLock,
       );
+      // Wave2 Y-01: incremental telemetry-retention pass. Bounded per boot (4 batches by
+      // default) so startup never stalls while a large backlog drains over later runs. Any
+      // failure here is non-fatal: retention must never block the host from opening its data.
+      if (options.memoryAccessRetention !== false) {
+        try {
+          storage.runMemoryAccessRetention({
+            maxBatchesPerRun: 4,
+            ...(typeof options.memoryAccessRetention === "object" && options.memoryAccessRetention !== null
+              ? options.memoryAccessRetention
+              : {}),
+          });
+        } catch {
+          // Best-effort housekeeping; explicit maintenance calls surface errors.
+        }
+      }
       // Cache the migration health once per boot: `/health` must never re-read migration files.
       storage.primeMigrationHealth();
       return storage;
@@ -354,6 +387,14 @@ export class SqliteStorage implements StoragePort {
   /** Registers external corpus single-writer / backfill hooks for zero-lock relocation hot-swapping. */
   setCorpusRelocationHooks(hooks: CorpusRelocationExternalHooks | null): void {
     this.corpusRelocationHooks = hooks;
+  }
+
+  /**
+   * Wave2 Y-01: run bounded rolling retention for `mem_access` manually/periodically.
+   * Wraps the tracked memory handle so caches are invalidated like any other write.
+   */
+  runMemoryAccessRetention(options: MemoryAccessRetentionOptions = {}): MemoryAccessRetentionResult {
+    return runMemoryAccessRetention(this.memoryDb, options);
   }
 
   /** Closes main-thread read-only `corpus.sqlite` handle prior to managed relocation or teardown. */
@@ -671,7 +712,7 @@ export class SqliteStorage implements StoragePort {
       .prepare("SELECT value_json FROM sf_settings_kv WHERE key = ?")
       .get(key);
     if (!row) return null;
-    return JSON.parse(String(row.value_json)) as Record<string, unknown>;
+    return parseJsonSafe<Record<string, unknown> | null>(String(row.value_json), null);
   }
 
   setSetting(key: string, value: Record<string, unknown>, updatedBy: string): void {

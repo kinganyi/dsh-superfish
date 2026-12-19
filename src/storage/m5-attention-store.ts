@@ -349,7 +349,7 @@ export class M5AttentionStore {
     const limit = Math.max(1, Math.min(200, Math.floor(filter?.limit ?? 50)));
     const rows = this.controlDb
       .prepare(
-        `SELECT * FROM sf_attention ${where} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+        `SELECT * FROM sf_attention ${where} ORDER BY created_at DESC, attention_id DESC LIMIT ?`,
       )
       .all(...params, limit);
     return rows.map((r) => mapAttentionRow(r));

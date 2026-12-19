@@ -73,6 +73,10 @@ export interface CorpusIngestClientOptions {
   readonly maxQueueSize?: number;
   /** Per-RPC worker request timeout in ms (default 30_000). */
   readonly requestTimeoutMs?: number;
+  /** Long-running cold-volume maintenance timeout in ms (default 1_800_000; never below requestTimeoutMs). */
+  readonly rollVolumeTimeoutMs?: number;
+  /** Fold-tool-summary maintenance timeout in ms (default 120_000; never below requestTimeoutMs). */
+  readonly maintenanceTimeoutMs?: number;
   /** Max wait for the worker `__ready__` handshake before degrading to direct mode (default 15_000). */
   readonly workerReadyTimeoutMs?: number;
   /** Optional non-fatal warning sink (worker handshake degradation reasons are reported here). */
@@ -127,6 +131,8 @@ const DEFAULT_BACKFILL_BATCH_SIZE = 32;
 const DEFAULT_BACKFILL_YIELD_MS = 40;
 const DEFAULT_MAX_QUEUE_SIZE = 256;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const DEFAULT_ROLL_VOLUME_TIMEOUT_MS = 30 * 60_000;
+const DEFAULT_MAINTENANCE_TIMEOUT_MS = 2 * 60_000;
 const DEFAULT_WORKER_READY_TIMEOUT_MS = 15_000;
 /** Bounded wait for a failed-handshake worker thread to actually exit before the direct fallback. */
 const DEFAULT_FAILED_WORKER_TERMINATE_TIMEOUT_MS = 5_000;
@@ -216,6 +222,8 @@ export class CorpusIngestClient {
   private readonly backfillYieldMs: number;
   private readonly maxQueueSize: number;
   private readonly requestTimeoutMs: number;
+  private readonly rollVolumeTimeoutMs: number;
+  private readonly maintenanceTimeoutMs: number;
   private readonly workerReadyTimeoutMs: number;
   private readonly logger?: { readonly warn: (...args: unknown[]) => void };
   private readonly onCorpusMutated?: (writeSeq?: number) => void;
@@ -280,6 +288,14 @@ export class CorpusIngestClient {
       options.requestTimeoutMs != null && options.requestTimeoutMs >= 1_000
         ? Math.trunc(options.requestTimeoutMs)
         : DEFAULT_REQUEST_TIMEOUT_MS;
+    this.rollVolumeTimeoutMs =
+      options.rollVolumeTimeoutMs != null && options.rollVolumeTimeoutMs >= 1_000
+        ? Math.trunc(options.rollVolumeTimeoutMs)
+        : DEFAULT_ROLL_VOLUME_TIMEOUT_MS;
+    this.maintenanceTimeoutMs =
+      options.maintenanceTimeoutMs != null && options.maintenanceTimeoutMs >= 1_000
+        ? Math.trunc(options.maintenanceTimeoutMs)
+        : DEFAULT_MAINTENANCE_TIMEOUT_MS;
     this.workerReadyTimeoutMs =
       options.workerReadyTimeoutMs != null && options.workerReadyTimeoutMs >= 1_000
         ? Math.trunc(options.workerReadyTimeoutMs)
@@ -508,23 +524,24 @@ export class CorpusIngestClient {
     });
 
     worker.on("error", (err: Error) => {
-      if (this.worker === worker) {
-        this.worker = null;
-        // N1: never advertise `closed` while a quiesce drain still owns the queue.
-        if (!this.paused && !this.disposed && !this.quiescing) {
-          this.mode = "closed";
-        }
+      // A worker already replaced after a timeout/handshake failure must never reject RPCs
+      // that belong to the fresh replacement worker.
+      if (this.worker !== worker) return;
+      this.worker = null;
+      // N1: never advertise `closed` while a quiesce drain still owns the queue.
+      if (!this.paused && !this.disposed && !this.quiescing) {
+        this.mode = "closed";
       }
       this.rejectAllPending(new Error(`CORPUS_WORKER_ERROR: ${err.message}`));
     });
 
     worker.on("exit", (code: number) => {
-      if (this.worker === worker) {
-        this.worker = null;
-        // N1: never advertise `closed` while a quiesce drain still owns the queue.
-        if (!this.paused && !this.disposed && !this.quiescing) {
-          this.mode = "closed";
-        }
+      // Late exit of a recycled worker (terminate() is async) is not an exit of the active one.
+      if (this.worker !== worker) return;
+      this.worker = null;
+      // N1: never advertise `closed` while a quiesce drain still owns the queue.
+      if (!this.paused && !this.disposed && !this.quiescing) {
+        this.mode = "closed";
       }
       if (this.pending.size > 0) {
         this.rejectAllPending(
@@ -629,6 +646,38 @@ export class CorpusIngestClient {
     return `cw_${String(this.reqCounter)}`;
   }
 
+  /**
+   * Action-class timeouts (audit 08 Wave2 §⑤): ordinary RPCs keep the 30 s guard, while the
+   * mandatory cold-volume roll and the fold pass get explicit longer budgets instead of being
+   * killed mid-copy by the generic RPC timer.
+   */
+  private timeoutForAction(action: CorpusWorkerRequest["action"]): number {
+    if (action === "roll_volume") return Math.max(this.requestTimeoutMs, this.rollVolumeTimeoutMs);
+    if (action === "fold_tools") return Math.max(this.requestTimeoutMs, this.maintenanceTimeoutMs);
+    return this.requestTimeoutMs;
+  }
+
+  /**
+   * A timed-out RPC must not leave the single-worker thread continuing to mutate the DB or
+   * chewing queued messages: terminate it, reject its remaining pending RPCs honestly, and let
+   * the next request transparently restart a fresh worker.
+   */
+  private recycleTimedOutWorker(
+    worker: Worker,
+    action: CorpusWorkerRequest["action"],
+    timeoutMs: number,
+  ): void {
+    if (this.worker !== worker) return;
+    this.worker = null;
+    if (!this.paused && !this.disposed && !this.quiescing) this.mode = "closed";
+    const reason = `CORPUS_WORKER_TIMEOUT_RECYCLED: action=${action} exceeded ${String(timeoutMs)}ms; worker terminated`;
+    this.logger?.warn(`[corpus-ingest] ${reason}`);
+    this.rejectAllPending(new Error(reason));
+    void worker.terminate().catch(() => {
+      // Termination is best-effort; exit/error listeners clean up any late frames.
+    });
+  }
+
   private async sendRequest<T extends CorpusWorkerResultPayload>(
     payload:
       | { readonly action: "ping" }
@@ -689,6 +738,7 @@ export class CorpusIngestClient {
 
     if (this.mode === "worker" && this.worker) {
       const worker = this.worker;
+      const rpcTimeoutMs = this.timeoutForAction(payload.action);
       return new Promise<T>((resolveReq, rejectReq) => {
         const timer = setTimeout(() => {
           const entry = this.pending.get(reqId);
@@ -696,10 +746,11 @@ export class CorpusIngestClient {
           this.pending.delete(reqId);
           entry.reject(
             new Error(
-              `CORPUS_WORKER_TIMEOUT: action=${payload.action} exceeded ${String(this.requestTimeoutMs)}ms`,
+              `CORPUS_WORKER_TIMEOUT: action=${payload.action} exceeded ${String(rpcTimeoutMs)}ms`,
             ),
           );
-        }, this.requestTimeoutMs);
+          this.recycleTimedOutWorker(worker, payload.action, rpcTimeoutMs);
+        }, rpcTimeoutMs);
         timer.unref?.();
 
         this.pending.set(reqId, {

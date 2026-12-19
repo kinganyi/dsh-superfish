@@ -155,7 +155,17 @@ export interface RollColdVolumeOptions {
   readonly force?: boolean;
   readonly nowIso?: string;
   readonly maxSessionsPerVolume?: number;
+  /**
+   * Wave2 Y-01: maximum segment rows planned into one cold volume (default 10_000).
+   * Whole sessions are selected oldest-first; once adding the next session would exceed the
+   * budget the roll stops and the remaining sessions stay hot for the following roll. A single
+   * oversized session is still moved whole (at most one) to preserve whole-session atomicity.
+   */
+  readonly maxSegmentsPerVolume?: number;
 }
+
+/** Audit 07 §1.3: safe cold-volume step size so the first production roll cannot stall the hot DB. */
+const DEFAULT_MAX_SEGMENTS_PER_VOLUME = 10_000;
 
 export interface RollColdVolumeResult {
   readonly rolled: boolean;
@@ -1373,12 +1383,17 @@ export class CorpusV3Store {
         : DEFAULT_CORPUS_TIERING_CONFIG.hotMaxBytes;
     const cutoffIso = new Date(refMs - retentionDays * 86_400_000).toISOString();
     const maxSessions = Math.max(1, Math.min(200, Math.trunc(options?.maxSessionsPerVolume ?? 200)));
+    const maxSegments = Math.max(
+      1,
+      Math.min(100_000, Math.trunc(options?.maxSegmentsPerVolume ?? DEFAULT_MAX_SEGMENTS_PER_VOLUME)),
+    );
 
     const hotBytes = fileSizeOrZero(this.hotDbPath);
     const overWaterMark = hotBytes >= hotMaxBytes;
 
-    // Pick oldest whole sessions first
-    let targetSessions = this.db
+    // Pick oldest whole sessions first (expired by retention; on forced/size pressure fall back
+    // to the oldest sessions regardless of age).
+    let candidates = this.db
       .prepare(
         `SELECT * FROM corpus_session
          WHERE COALESCE(last_event_at, started_at, '') <> ''
@@ -1387,9 +1402,8 @@ export class CorpusV3Store {
          LIMIT ?`,
       )
       .all(cutoffIso, maxSessions);
-
-    if (targetSessions.length === 0 && (force || overWaterMark)) {
-      targetSessions = this.db
+    if (candidates.length === 0 && (force || overWaterMark)) {
+      candidates = this.db
         .prepare(
           `SELECT * FROM corpus_session
            ORDER BY COALESCE(last_event_at, started_at, '') ASC, host ASC, session_id ASC
@@ -1398,7 +1412,7 @@ export class CorpusV3Store {
         .all(maxSessions);
     }
 
-    if (targetSessions.length === 0) {
+    if (candidates.length === 0) {
       return {
         rolled: false,
         reason: force ? "no_sessions_available" : "within_retention_and_size_budget",
@@ -1415,15 +1429,38 @@ export class CorpusV3Store {
       };
     }
 
-    // Collect EVERY tier of the target sessions + sources (using BigInt-safe read for corpus_source!)
+    // Whole-session step budget: stop before a session would push the volume past the segment
+    // budget. The first session is always included whole (even if oversized) to preserve the
+    // whole-session atomic-move invariant.
+    const countSessionSegments = this.db.prepare(
+      "SELECT COUNT(*) AS n FROM corpus_segment WHERE host = ? AND session_id = ?",
+    );
+    const targetSessions: Array<Record<string, unknown>> = [];
+    let plannedSegments = 0;
+    for (const ses of candidates) {
+      const n = Number(countSessionSegments.get(String(ses.host), String(ses.session_id))?.n ?? 0);
+      if (targetSessions.length > 0 && n > 0 && plannedSegments + n > maxSegments) break;
+      targetSessions.push(ses);
+      plannedSegments += n;
+    }
+
+    // Collect all-tier accounting and time bounds via SQL aggregates only. Segment rows are
+    // streamed straight from the hot DB into the cold file below — never materialized into a JS
+    // array (`movedSegments`) as the previous implementation did.
     const sessionKeys: Array<{ readonly host: string; readonly sessionId: string }> = targetSessions.map((r) => ({
       host: String(r.host),
       sessionId: String(r.session_id),
     }));
-
+    const stmtKindCounts = this.db.prepare(
+      `SELECT record_kind, COUNT(*) AS n, MIN(occurred_at) AS min_at, MAX(occurred_at) AS max_at, MAX(id) AS max_id
+       FROM corpus_segment WHERE host = ? AND session_id = ? GROUP BY record_kind`,
+    );
+    const stmtSourceCount = this.db.prepare(
+      "SELECT COUNT(*) AS n FROM corpus_source WHERE host = ? AND session_id = ?",
+    );
     const stmtReadAllSegs = this.db.prepare(
       `SELECT * FROM corpus_segment
-       WHERE host = ? AND session_id = ?
+       WHERE host = ? AND session_id = ? AND id <= ?
        ORDER BY id ASC`,
     );
     const stmtReadSourceBigInt = prepareBigIntSafe(
@@ -1435,40 +1472,44 @@ export class CorpusV3Store {
        FROM corpus_source
        WHERE host = ? AND session_id = ?`,
     );
-
-    const movedSegments: Array<Record<string, unknown>> = [];
     const segmentCountBySession = new Map<string, number>();
+    const maxSegmentIdBySession = new Map<string, number>();
     const segmentsByKind = { dialogue: 0, toolSummary: 0, reasoning: 0 };
-    const sources: Array<Record<string, unknown>> = [];
+    let segmentsBeforeTotal = 0;
+    let sourcesBeforeTotal = 0;
     let minOccurredAt: string | null = null;
     let maxOccurredAt: string | null = null;
 
     for (const key of sessionKeys) {
-      const segs = stmtReadAllSegs.all(key.host, key.sessionId);
-      segmentCountBySession.set(`${key.host}\0${key.sessionId}`, segs.length);
-      for (const seg of segs) {
-        movedSegments.push(seg);
-        switch (normalizeRecordKind(seg.record_kind)) {
+      const mapKey = `${key.host}\0${key.sessionId}`;
+      let sessionSegments = 0;
+      for (const r of stmtKindCounts.all(key.host, key.sessionId)) {
+        const n = Number(r.n ?? 0);
+        sessionSegments += n;
+        switch (normalizeRecordKind(r.record_kind)) {
           case "tool_summary":
-            segmentsByKind.toolSummary += 1;
+            segmentsByKind.toolSummary += n;
             break;
           case "reasoning":
-            segmentsByKind.reasoning += 1;
+            segmentsByKind.reasoning += n;
             break;
           default:
-            segmentsByKind.dialogue += 1;
+            segmentsByKind.dialogue += n;
             break;
         }
-        const occ = strOrNull(seg.occurred_at);
-        if (occ) {
-          if (minOccurredAt === null || occ < minOccurredAt) minOccurredAt = occ;
-          if (maxOccurredAt === null || occ > maxOccurredAt) maxOccurredAt = occ;
+        const minAt = strOrNull(r.min_at);
+        const maxAt = strOrNull(r.max_at);
+        if (minAt && (minOccurredAt === null || minAt < minOccurredAt)) minOccurredAt = minAt;
+        if (maxAt && (maxOccurredAt === null || maxAt > maxOccurredAt)) maxOccurredAt = maxAt;
+        const maxId = Number(r.max_id ?? 0);
+        if (Number.isFinite(maxId) && maxId > 0) {
+          const previousMax = maxSegmentIdBySession.get(mapKey) ?? 0;
+          if (maxId > previousMax) maxSegmentIdBySession.set(mapKey, maxId);
         }
       }
-      const srcRows = stmtReadSourceBigInt.all(key.host, key.sessionId);
-      for (const src of srcRows) {
-        sources.push(src);
-      }
+      segmentCountBySession.set(mapKey, sessionSegments);
+      segmentsBeforeTotal += sessionSegments;
+      sourcesBeforeTotal += Number(stmtSourceCount.get(key.host, key.sessionId)?.n ?? 0);
     }
 
     // Fallback occurred_at bounds from sessions if sessions had 0 segments
@@ -1496,9 +1537,10 @@ export class CorpusV3Store {
     try {
       coldDb = openSqlite(tmpPath);
       ensureMigrations(coldDb, "corpus");
+      const cold = coldDb;
 
-      inImmediateTx(coldDb, () => {
-        const insSession = coldDb!.prepare(
+      inImmediateTx(cold, () => {
+        const insSession = cold.prepare(
           `INSERT INTO corpus_session (
              host, session_id, sid8, title, cwd, workspace, project, project_source,
              citizen_id, origin, parent_session, delegation_depth, conversation_type,
@@ -1548,7 +1590,7 @@ export class CorpusV3Store {
           );
         }
 
-        const insSegment = coldDb!.prepare(
+        const insSegment = cold.prepare(
           `INSERT INTO corpus_segment (
              id, host, session_id, loc, part, role, msg_id, turn, step,
              occurred_at, text, chars, redacted_count, raw_sha256, stored_sha256,
@@ -1561,41 +1603,7 @@ export class CorpusV3Store {
              ?, ?, ?, ?, ?, ?, ?
            )`,
         );
-
-        for (const seg of movedSegments) {
-          insSegment.run(
-            Number(seg.id),
-            String(seg.host),
-            String(seg.session_id),
-            String(seg.loc),
-            Number(seg.part ?? 0),
-            String(seg.role),
-            strOrNull(seg.msg_id),
-            numOrNull(seg.turn),
-            numOrNull(seg.step),
-            String(seg.occurred_at),
-            String(seg.text),
-            Number(seg.chars ?? 0),
-            Number(seg.redacted_count ?? 0),
-            String(seg.raw_sha256),
-            String(seg.stored_sha256),
-            Number(seg.byte_from ?? 0),
-            Number(seg.byte_to ?? 0),
-            String(seg.offset_space ?? "utf8_bytes"),
-            Number(seg.shadowed ?? 0),
-            String(seg.ingested_at),
-            String(seg.fts_tokens ?? ""),
-            String(seg.record_kind ?? "dialogue"),
-            String(seg.source_kind ?? ""),
-            strOrNull(seg.speaker_id),
-            strOrNull(seg.speaker_name),
-            strOrNull(seg.tool_name),
-            strOrNull(seg.tool_status),
-            String(seg.ingest_mode ?? "file_scan"),
-          );
-        }
-
-        const insSource = coldDb!.prepare(
+        const insSource = cold.prepare(
           `INSERT INTO corpus_source (
              host, session_id, path, format, bytes_total, mtime_ns,
              events_seen, segments_kept, status, first_ingested_at, last_ingested_at,
@@ -1609,52 +1617,98 @@ export class CorpusV3Store {
            )`,
         );
 
-        for (const src of sources) {
-          insSource.run(
-            String(src.host),
-            String(src.session_id),
-            String(src.path),
-            String(src.format),
-            toSqlInt64Param(src.bytes_total as number | bigint),
-            toSqlInt64Param(src.mtime_ns as number | bigint),
-            toSqlInt64Param(src.events_seen as number | bigint),
-            toSqlInt64Param(src.segments_kept as number | bigint),
-            String(src.status ?? "ok"),
-            String(src.first_ingested_at),
-            String(src.last_ingested_at),
-            String(src.source_key ?? ""),
-            src.last_seq_seen == null ? null : toSqlInt64Param(src.last_seq_seen as number | bigint),
-            src.last_line_seen == null ? null : toSqlInt64Param(src.last_line_seen as number | bigint),
-            src.last_step_idx == null ? null : toSqlInt64Param(src.last_step_idx as number | bigint),
-            String(src.revision_token ?? ""),
-            String(src.degraded_reason ?? ""),
-          );
+        for (const key of sessionKeys) {
+          const maxId = maxSegmentIdBySession.get(`${key.host}\0${key.sessionId}`) ?? 0;
+          if (maxId > 0) {
+            const segIter = stmtReadAllSegs.iterate(key.host, key.sessionId, maxId) as IterableIterator<
+              Record<string, unknown>
+            >;
+            for (const seg of segIter) {
+              insSegment.run(
+                Number(seg.id),
+                String(seg.host),
+                String(seg.session_id),
+                String(seg.loc),
+                Number(seg.part ?? 0),
+                String(seg.role),
+                strOrNull(seg.msg_id),
+                numOrNull(seg.turn),
+                numOrNull(seg.step),
+                String(seg.occurred_at),
+                String(seg.text),
+                Number(seg.chars ?? 0),
+                Number(seg.redacted_count ?? 0),
+                String(seg.raw_sha256),
+                String(seg.stored_sha256),
+                Number(seg.byte_from ?? 0),
+                Number(seg.byte_to ?? 0),
+                String(seg.offset_space ?? "utf8_bytes"),
+                Number(seg.shadowed ?? 0),
+                String(seg.ingested_at),
+                String(seg.fts_tokens ?? ""),
+                String(seg.record_kind ?? "dialogue"),
+                String(seg.source_kind ?? ""),
+                strOrNull(seg.speaker_id),
+                strOrNull(seg.speaker_name),
+                strOrNull(seg.tool_name),
+                strOrNull(seg.tool_status),
+                String(seg.ingest_mode ?? "file_scan"),
+              );
+            }
+          }
+          for (const src of stmtReadSourceBigInt.all(key.host, key.sessionId)) {
+            insSource.run(
+              String(src.host),
+              String(src.session_id),
+              String(src.path),
+              String(src.format),
+              toSqlInt64Param(src.bytes_total as number | bigint),
+              toSqlInt64Param(src.mtime_ns as number | bigint),
+              toSqlInt64Param(src.events_seen as number | bigint),
+              toSqlInt64Param(src.segments_kept as number | bigint),
+              String(src.status ?? "ok"),
+              String(src.first_ingested_at),
+              String(src.last_ingested_at),
+              String(src.source_key ?? ""),
+              src.last_seq_seen == null ? null : toSqlInt64Param(src.last_seq_seen as number | bigint),
+              src.last_line_seen == null ? null : toSqlInt64Param(src.last_line_seen as number | bigint),
+              src.last_step_idx == null ? null : toSqlInt64Param(src.last_step_idx as number | bigint),
+              String(src.revision_token ?? ""),
+              String(src.degraded_reason ?? ""),
+            );
+          }
         }
       });
 
       // Verify exact row counts before sealing
-      const coldSessionsCount = this.count(coldDb, "SELECT COUNT(*) AS n FROM corpus_session");
-      const coldSegmentsCount = this.count(coldDb, "SELECT COUNT(*) AS n FROM corpus_segment");
+      const coldSessionsCount = this.count(cold, "SELECT COUNT(*) AS n FROM corpus_session");
+      const coldSegmentsCount = this.count(cold, "SELECT COUNT(*) AS n FROM corpus_segment");
+      const coldSourceCount = this.count(cold, "SELECT COUNT(*) AS n FROM corpus_source");
       if (coldSessionsCount !== targetSessions.length) {
         throw new Error(
           `COLD_VOLUME_COUNT_MISMATCH: expected ${String(targetSessions.length)} sessions, got ${String(coldSessionsCount)}`,
         );
       }
-      if (coldSegmentsCount !== movedSegments.length) {
+      if (coldSegmentsCount !== segmentsBeforeTotal) {
         throw new Error(
-          `COLD_VOLUME_COUNT_MISMATCH: expected ${String(movedSegments.length)} segments (all tiers), got ${String(coldSegmentsCount)}`,
+          `COLD_VOLUME_COUNT_MISMATCH: expected ${String(segmentsBeforeTotal)} segments (all tiers), got ${String(coldSegmentsCount)}`,
+        );
+      }
+      if (coldSourceCount !== sourcesBeforeTotal) {
+        throw new Error(
+          `COLD_VOLUME_COUNT_MISMATCH: expected ${String(sourcesBeforeTotal)} sources, got ${String(coldSourceCount)}`,
         );
       }
       const coldDialogueCount = this.count(
-        coldDb,
+        cold,
         "SELECT COUNT(*) AS n FROM corpus_segment WHERE record_kind = 'dialogue'",
       );
       const coldToolSummaryCount = this.count(
-        coldDb,
+        cold,
         "SELECT COUNT(*) AS n FROM corpus_segment WHERE record_kind = 'tool_summary'",
       );
       const coldReasoningCount = this.count(
-        coldDb,
+        cold,
         "SELECT COUNT(*) AS n FROM corpus_segment WHERE record_kind = 'reasoning'",
       );
       if (
@@ -1668,11 +1722,11 @@ export class CorpusV3Store {
       }
 
       // Seal compact single-file SQLite (`journal_mode = DELETE` + `VACUUM` + `integrity_check`)
-      coldDb.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-      coldDb.exec("PRAGMA journal_mode = DELETE");
-      coldDb.exec("VACUUM");
+      cold.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      cold.exec("PRAGMA journal_mode = DELETE");
+      cold.exec("VACUUM");
 
-      const integrity = checkSqliteIntegrityOk(coldDb);
+      const integrity = checkSqliteIntegrityOk(cold);
       if (!integrity.ok) {
         throw new Error(`COLD_VOLUME_INTEGRITY_FAILED: ${integrity.detail}`);
       }
@@ -1699,7 +1753,9 @@ export class CorpusV3Store {
       let conserved = false;
       let conservedTotal = 0;
 
-      // Atomically register volume and purge moved sessions from hot DB
+      // Atomically register the volume and purge ONLY the segment ids that were copied
+      // (`id <= max_id` snapshot). If a newer hot row arrives concurrently, it is not deleted;
+      // the conservation check then fails and this transaction rolls the whole move back.
       inImmediateTx(this.db, () => {
         this.db
           .prepare(
@@ -1715,7 +1771,7 @@ export class CorpusV3Store {
             minOccurredAt,
             maxOccurredAt,
             targetSessions.length,
-            movedSegments.length,
+            segmentsBeforeTotal,
             sizeBytes,
             sha256,
             sealedAt,
@@ -1723,7 +1779,7 @@ export class CorpusV3Store {
           );
 
         const delSegs = this.db.prepare(
-          "DELETE FROM corpus_segment WHERE host = ? AND session_id = ?",
+          "DELETE FROM corpus_segment WHERE host = ? AND session_id = ? AND id <= ?",
         );
         const delSrcs = this.db.prepare(
           "DELETE FROM corpus_source WHERE host = ? AND session_id = ?",
@@ -1733,8 +1789,11 @@ export class CorpusV3Store {
         );
 
         for (const key of sessionKeys) {
-          const r = delSegs.run(key.host, key.sessionId);
-          hotDeletedSegments += Number(r.changes ?? 0);
+          const maxId = maxSegmentIdBySession.get(`${key.host}\0${key.sessionId}`) ?? 0;
+          if (maxId > 0) {
+            const r = delSegs.run(key.host, key.sessionId, maxId);
+            hotDeletedSegments += Number(r.changes ?? 0);
+          }
           delSrcs.run(key.host, key.sessionId);
           delSess.run(key.host, key.sessionId);
         }
@@ -1754,10 +1813,12 @@ export class CorpusV3Store {
           + segmentsByKind.reasoning
           + hotRemainingSegments
           + foldedToolSummarySegments;
-        conserved = conservedTotal === movedSegments.length && hotRemainingSegments === 0;
+        conserved = conservedTotal === segmentsBeforeTotal
+          && hotDeletedSegments === segmentsBeforeTotal
+          && hotRemainingSegments === 0;
         if (!conserved) {
           throw new Error(
-            `COLD_VOLUME_CONSERVATION_FAILED: before=${String(movedSegments.length)} dialogue=${String(segmentsByKind.dialogue)} tool_summary=${String(segmentsByKind.toolSummary)} reasoning=${String(segmentsByKind.reasoning)} hotRemaining=${String(hotRemainingSegments)} folded=${String(foldedToolSummarySegments)}`,
+            `COLD_VOLUME_CONSERVATION_FAILED: before=${String(segmentsBeforeTotal)} dialogue=${String(segmentsByKind.dialogue)} tool_summary=${String(segmentsByKind.toolSummary)} reasoning=${String(segmentsByKind.reasoning)} hotDeleted=${String(hotDeletedSegments)} hotRemaining=${String(hotRemainingSegments)} folded=${String(foldedToolSummarySegments)}`,
           );
         }
       });
@@ -1778,7 +1839,7 @@ export class CorpusV3Store {
         minOccurredAt,
         maxOccurredAt,
         sessionCount: targetSessions.length,
-        segmentCount: movedSegments.length,
+        segmentCount: segmentsBeforeTotal,
         sizeBytes,
         sha256,
         sealedAt,
@@ -1790,15 +1851,15 @@ export class CorpusV3Store {
         reason: force ? "forced" : overWaterMark ? "hot_size_threshold" : "hot_retention_expired",
         volume: volumeView,
         sessionsMoved: targetSessions.length,
-        segmentsMoved: movedSegments.length,
+        segmentsMoved: segmentsBeforeTotal,
         hotDeletedSegments,
-        segmentsBeforeTotal: movedSegments.length,
+        segmentsBeforeTotal,
         segmentsCopiedByKind: { ...segmentsByKind },
         hotRemainingSegments,
         foldedToolSummarySegments,
         conserved,
         conservationDetail:
-          `conserved ${String(conservedTotal)}/${String(movedSegments.length)}: cold(dialogue=${String(segmentsByKind.dialogue)}, tool_summary=${String(segmentsByKind.toolSummary)}, reasoning=${String(segmentsByKind.reasoning)}) + hotRemaining=${String(hotRemainingSegments)} + folded=${String(foldedToolSummarySegments)}`,
+          `conserved ${String(conservedTotal)}/${String(segmentsBeforeTotal)}: cold(dialogue=${String(segmentsByKind.dialogue)}, tool_summary=${String(segmentsByKind.toolSummary)}, reasoning=${String(segmentsByKind.reasoning)}) + hotRemaining=${String(hotRemainingSegments)} + folded=${String(foldedToolSummarySegments)}`,
       };
     } catch (err) {
       try {
