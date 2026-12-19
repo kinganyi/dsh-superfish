@@ -245,6 +245,19 @@ if (!isMainThread) {
     const next = first.commitTurn({
       threadId: turn.thread.id, previousId: turn.assistant.id, requestId: "key-2", text: "第二轮", reply,
     });
+    // O-10/O-21: replay must keep savedRecordId, while a stale previousId is refused inside the
+    // commit transaction (CAS) and leaves no partial user/assistant rows behind.
+    const replayRecord = first.saveRecord({ kind: "memory", text: "重放保留已保存记录", messageId: next.assistant.id });
+    assert.equal(first.replayTurn({ threadId: turn.thread.id, previousId: turn.assistant.id, requestId: "key-2", text: "第二轮" }).assistant.savedRecordId, replayRecord.id);
+    assert.equal(first.commitTurn({ threadId: turn.thread.id, previousId: turn.assistant.id, requestId: "key-2", text: "第二轮", reply }).assistant.savedRecordId, replayRecord.id);
+    assert.throws(
+      () => first.commitTurn({ threadId: turn.thread.id, previousId: turn.assistant.id, requestId: "key-stale", text: "过期前序", reply }),
+      { code: "CONFLICT" },
+      "stale previousId must be refused inside commitTurn (CAS)",
+    );
+    assert.equal(first.messages(turn.thread.id).length, 4, "stale commit wrote no rows");
+    assert.equal(first.replayTurn({ requestId: "key-stale", text: "过期前序", threadId: turn.thread.id, previousId: turn.assistant.id }), null);
+    assert.equal(first.deleteRecord(replayRecord.id), true, "temporary replay record removed so existing counts stay valid");
     const unlinked = first.commitTurn({ ...ask, requestId: "key-3", text: "第二段", reply: { ...reply, text: "LITERAL %_" } });
     assert.deepEqual(first.messages(turn.thread.id, { limit: 2 }), [next.user, next.assistant]);
     assert.deepEqual(first.messages(turn.thread.id, { limit: 2, offset: 2 }), [turn.user, turn.assistant]);

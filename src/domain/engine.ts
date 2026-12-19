@@ -5713,6 +5713,9 @@ export class SuperfishEngine {
       if (msg.startsWith("PM_SESSION_STREAM_FORBIDDEN:")) {
         return errResult("PM_SESSION_STREAM_FORBIDDEN", msg.slice("PM_SESSION_STREAM_FORBIDDEN:".length).trim());
       }
+      if (msg.startsWith("SESSION_ROLE_BOUND:")) {
+        return errResult("SESSION_ROLE_BOUND", msg.slice("SESSION_ROLE_BOUND:".length).trim());
+      }
       return errResult("CLAIM_FAILED", msg);
     }
   }
@@ -5813,7 +5816,11 @@ export class SuperfishEngine {
       if (!updated) return errResult("BOT_SWITCH_FAILED", "Session or active BOT not found");
       return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
-      return errResult("BOT_SWITCH_FAILED", err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("SESSION_ROLE_BOUND:")) {
+        return errResult("SESSION_ROLE_BOUND", msg.slice("SESSION_ROLE_BOUND:".length).trim());
+      }
+      return errResult("BOT_SWITCH_FAILED", msg);
     }
   }
 
@@ -6693,7 +6700,19 @@ export class SuperfishEngine {
       this.clearHostRetirementOutcomeForSessionUid(updated.sessionUid);
       return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
-      return errResult("MEMBERSHIP_BIND_FAILED", err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      for (const code of [
+        "MEMBERSHIP_INACTIVE",
+        "SESSION_BOT_MISMATCH",
+        "SESSION_PROJECT_CONFLICT",
+        "SESSION_ALREADY_BOUND",
+        "SESSION_NOT_FOUND",
+      ]) {
+        if (msg.startsWith(`${code}:`)) {
+          return errResult(code, msg.slice(code.length + 1).trim());
+        }
+      }
+      return errResult("MEMBERSHIP_BIND_FAILED", msg);
     }
   }
 

@@ -1826,6 +1826,29 @@ export class M1ProjectsStore {
           throw new Error("INVALID_STREAM: 所选工作线不属于目标项目");
         }
       }
+      // A session bound to an active seat may not be re-owned here: its project and stream are
+      // determined by the seat (membership). Only an exact no-op (same project + same stream) is
+      // allowed; any other claim would leave the seat pointing at a session owned elsewhere.
+      const seatBound = this.db
+        .prepare(
+          `SELECT membership_id, project_id, stream_id, role FROM sf_project_memberships
+           WHERE session_uid = ? AND status = 'active' ORDER BY created_at ASC, membership_id ASC`,
+        )
+        .all(sessionUid);
+      for (const seat of seatBound) {
+        const seatProject = String(seat.project_id);
+        const seatStream = seat.stream_id === null || seat.stream_id === undefined ? null : String(seat.stream_id);
+        if (seatProject !== projectId) {
+          throw new Error(
+            `SESSION_ROLE_BOUND: 会话已绑定岗位 ${String(seat.membership_id)}（${String(seat.role)}）且属于其他项目，请先在花名册中移出或改绑该岗位`,
+          );
+        }
+        if (seatStream !== normalizedStreamId) {
+          throw new Error(
+            `SESSION_ROLE_BOUND: 会话已绑定岗位 ${String(seat.membership_id)}（${String(seat.role)}），其工作线由花名册决定，不能在此改派；请先在花名册中改绑或移出该岗位`,
+          );
+        }
+      }
       const now = nowIso();
       this.db
         .prepare("UPDATE sf_sessions SET project_id = ?, stream_id = ?, last_seen_at = ? WHERE session_uid = ?")
@@ -1874,6 +1897,15 @@ export class M1ProjectsStore {
       const sess = this.db.prepare("SELECT session_uid FROM sf_sessions WHERE session_uid = ?").get(sessionUid);
       if (!sess) return false;
       const now = nowIso();
+      // Taking a session out of its project also releases every active seat that pins it, and
+      // the legacy `sf_streams.leader_session_uid` mirror. Otherwise an active membership would
+      // still point at a project-less session and later steering would be routed across projects.
+      this.db
+        .prepare("UPDATE sf_project_memberships SET session_uid = NULL, updated_at = ? WHERE session_uid = ? AND status = 'active'")
+        .run(now, sessionUid);
+      this.db
+        .prepare("UPDATE sf_streams SET leader_session_uid = NULL WHERE leader_session_uid = ?")
+        .run(sessionUid);
       this.db
         .prepare("UPDATE sf_sessions SET project_id = NULL, stream_id = NULL, last_seen_at = ? WHERE session_uid = ?")
         .run(now, sessionUid);
@@ -1893,6 +1925,20 @@ export class M1ProjectsStore {
       const now = nowIso();
       const prevBotId = String(sess.bot_id);
       if (prevBotId !== botId) {
+        // Switching the BOT of a seat-bound session would tear `membership.bot_id == session.bot_id`.
+        // The roster is the single owner of role seats, so refuse and point there instead of
+        // silently leaving a seat pointing at a session of another BOT.
+        const seat = this.db
+          .prepare(
+            `SELECT membership_id, bot_id, role FROM sf_project_memberships
+             WHERE session_uid = ? AND status = 'active' ORDER BY created_at ASC, membership_id ASC LIMIT 1`,
+          )
+          .get(sessionUid);
+        if (seat && String(seat.bot_id) !== botId) {
+          throw new Error(
+            `SESSION_ROLE_BOUND: 该会话已绑定岗位 ${String(seat.membership_id)}（${String(seat.role)}，BOT ${String(seat.bot_id)}），不能在会话归属中直接更换执行 BOT；请先在花名册中移出或改绑该岗位`,
+          );
+        }
         // Release any active single-writer lock held by this session on the previous BOT
         this.db
           .prepare(

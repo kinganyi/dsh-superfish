@@ -273,7 +273,9 @@ export class CompanionStore {
   }
 
   private findTurn(requestId: string, expectedHash: string): CompanionTurn | null {
-    const rows = this.db.prepare("SELECT * FROM sf_companion_messages WHERE request_id=? ORDER BY seq")
+    // Use the shared message projection so replayed turns keep `savedRecordId` (the current
+    // record confirmation linked to the assistant message), identical to `messages()`/`getMessage()`.
+    const rows = this.db.prepare(messageQuery + " WHERE m.request_id=? ORDER BY m.seq")
       .all(stringValue(requestId, 128, "请求标识"));
     if (!rows.length) return null;
     if (rows[0].request_hash !== expectedHash) {
@@ -294,6 +296,22 @@ export class CompanionStore {
     return inImmediateTx(this.db, () => {
       const existing = this.findTurn(requestId, hash);
       if (existing) return existing;
+      // Optimistic-concurrency CAS inside the commit transaction: `previousId` must still be the
+      // thread's newest message. Two asks can pass the pre-inference check in parallel; the
+      // slower one would otherwise append a second reply onto a thread that has already moved on.
+      if (input.threadId == null) {
+        if (input.previousId != null) {
+          throw new CompanionError("CONFLICT", "这段对话已在别处更新，请重新打开后继续。");
+        }
+      } else {
+        const latest = this.db
+          .prepare("SELECT id FROM sf_companion_messages WHERE thread_id=? ORDER BY seq DESC LIMIT 1")
+          .get(input.threadId);
+        const latestId: string | undefined = latest ? String(latest.id) : undefined;
+        if (input.previousId !== latestId) {
+          throw new CompanionError("CONFLICT", "这段对话已在别处更新，请重新打开后继续。");
+        }
+      }
       const now = nowIso();
       const id = input.threadId ?? "ct_" + generateUlid();
       if (input.threadId == null) {
