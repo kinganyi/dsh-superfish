@@ -66,6 +66,19 @@ export function mapDelegationRow(r: Record<string, unknown>): DelegationView {
   };
 }
 
+export function mapMembershipState(r: Record<string, unknown>): DelegationMembershipState {
+  return {
+    membershipId: String(r.membership_id),
+    projectId: String(r.project_id),
+    streamId: strOrNull(r.stream_id),
+    botId: String(r.bot_id),
+    role: String(r.role),
+    status: String(r.status),
+    sessionUid: strOrNull(r.session_uid),
+    runtimeNodeId: strOrNull(r.runtime_node_id),
+  };
+}
+
 export function mapDelegationWakeupRow(r: Record<string, unknown>): DelegationWakeupView {
   const target = strOrNull(r.target_status);
   return {
@@ -158,6 +171,12 @@ export interface DelegationMembershipState {
   readonly role: string;
   readonly status: string;
   readonly sessionUid: string | null;
+  /**
+   * v3.3 membership-scoped runtime location (`sf_project_memberships.runtime_node_id`).
+   * Non-null means the seat executes on a remote station; the coordinator only delivers through
+   * the local DSH `promptSession` path, so such seats must fail closed (no local fallback).
+   */
+  readonly runtimeNodeId: string | null;
 }
 
 export interface DelegationSessionState {
@@ -371,19 +390,21 @@ export class M1DelegationsStore {
   getMembershipState(membershipId: string): DelegationMembershipState | null {
     const r = this.db
       .prepare(
-        "SELECT membership_id, project_id, stream_id, bot_id, role, status, session_uid FROM sf_project_memberships WHERE membership_id = ?",
+        "SELECT membership_id, project_id, stream_id, bot_id, role, status, session_uid, runtime_node_id FROM sf_project_memberships WHERE membership_id = ?",
       )
       .get(membershipId);
     if (!r) return null;
-    return {
-      membershipId: String(r.membership_id),
-      projectId: String(r.project_id),
-      streamId: strOrNull(r.stream_id),
-      botId: String(r.bot_id),
-      role: String(r.role),
-      status: String(r.status),
-      sessionUid: strOrNull(r.session_uid),
-    };
+    return mapMembershipState(r);
+  }
+
+  /** Active membership of one project bound to a given session (used to authenticate BOT senders). */
+  findActiveMembershipBySessionUid(projectId: string, sessionUid: string): DelegationMembershipState | null {
+    const r = this.db
+      .prepare(
+        "SELECT membership_id, project_id, stream_id, bot_id, role, status, session_uid, runtime_node_id FROM sf_project_memberships WHERE project_id = ? AND session_uid = ? AND status = 'active' LIMIT 1",
+      )
+      .get(projectId, sessionUid);
+    return r ? mapMembershipState(r) : null;
   }
 
   getSessionState(sessionUid: string): DelegationSessionState | null {
