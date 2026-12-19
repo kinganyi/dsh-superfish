@@ -1,7 +1,7 @@
 # SuperFish 本地会话 × 远端持久分身 可执行架构设计
 
-> 版本：`v0.8 盲审修订稿`｜日期：2026-12-19｜主笔：Super Agent PM（超级肥鱼）｜状态：已按独立异构盲审（GPT-6 Luna）R1–R7/O1–O8/Y1–Y3 修订；待复审与 owner 决策；本文不实施业务代码。
-> **修订优先效力**：§13（v0.2）、§14（v0.3）、§15（v0.4）、§16（v0.5）为完整替代条款；优先级 **§19 > §18 > §17 > §16 > §15 > §14 > §13**（与前文冲突时依次适用）（尤其是 endpoint 唯一键、bridge 幂等/等待协议、异步通知来源、Worker 锁、MCP 回程、共享机 ACL、事件唯一账本、兼容矩阵、Wave 0 gate）。其余章节为背景与细节，仍须与 §13 合读。
+> 版本：`v0.9 盲审修订稿`｜日期：2026-12-19｜主笔：Super Agent PM（超级肥鱼）｜状态：已按独立异构盲审（GPT-6 Luna）R1–R7/O1–O8/Y1–Y3 修订；待复审与 owner 决策；本文不实施业务代码。
+> **修订优先效力**：§13（v0.2）、§14（v0.3）、§15（v0.4）、§16（v0.5）为完整替代条款；优先级 **§20 > §19 > §18 > §17 > §16 > §15 > §14 > §13**（与前文冲突时依次适用）（尤其是 endpoint 唯一键、bridge 幂等/等待协议、异步通知来源、Worker 锁、MCP 回程、共享机 ACL、事件唯一账本、兼容矩阵、Wave 0 gate）。其余章节为背景与细节，仍须与 §13 合读。
 > 取证基线：`dsh-superfish @ ae3f896067f787d25b85afbce240759ce7cca13b`（main，2.11.0 本地集成）；DSH `0.3.0-rc.4` 源码（本机 `DSH_SOURCE` 检出）。
 > 证据报告（只读取证，本设计的事实底稿；路径相对研发认知工作区 `.tmp/remote-station/design-research/`）：`dsh.md`（625 行，DSH 宿主能力）、`sf.md`（427 行，SuperFish 现状）、`remote.md`（536 行，Worker/部署）。
 > 实施前置：`dsh-superfish_full_20261219` 审计为 **BLOCK**；Wave 0 红项（尤其 R-01/R-03/R-04/R-05/R-06/R-07/R-09）清零前不得在本设计上直接发布。本文设计以“审计修复后的安全/远程基线”为目标，worker v2 须与 R-03/R-04/R-05 修复合流，不能重复造两套实现。
@@ -925,3 +925,40 @@ CREATE TABLE sf_avatar_bridge_resumes (
 ---
 
 > v0.8 结论：一次性预留锚不可复用+显式 retry 新请求、finalizing 独立 lane 公平游标/硬期限/不复活、摄入 ACK 与 answer 文件/schema 彻底分离。请独立复审确认是否可进入隔离 Phase0A/0B Spike；业务实现/迁移/启用仍须复审通过+Wave0 BLOCK 解除+owner 决策。
+
+---
+
+## 20. v0.9 第八轮盲审收口（最高优先：§20 > §19 > §18 > §17 > §16 > §15 > §14 > §13）
+
+> 只收口第八轮 2 项橙；仍待独立复审；本版仅为设计文档更新，不实施代码；Phase0A/0B 隔离 Spike 可做，业务实现/迁移/启用仍受复审+Wave0/owner 门限制。
+
+### 20.1 显式 retry 复用 answer 快照的授权与版本重验
+
+- `retry_from_bridge(旧 bridge_request_id, reason)` 是**显式人工动作**（owner；本地 BOT 只能作为发起者，不得自我批准）：它创建新的 `bridge_request` 行（§19.1：新 requestId/nonce/seq/hash、新 answer_version=1、新 child job、新 resume 锚；旧锚不可复用），但**绝不复用旧 answer 作为新的授权依据**：旧 answer 只是待重送的文本快照，不是动作许可。
+- 提交 `retry_from_bridge` 前，Host 在**同一控制事务**内按当前状态重新解析并比较：
+  - `currentGrant`（当前 PolicyEngine/成员/项目授权版本、scope 与有效期）与旧请求绑定的 `grantId/grantVersion`：若 grant 已撤销、过期、权限或目标范围收窄、成员/端点暂停 → `RETRY_GRANT_STALE`，不创建新请求/child；必须由 owner 重新确认新 grant。
+  - `currentTarget`（项目 KR 当前版本/目标 hash、原 job/任务目标版本、endpoint/session 归属、项目/工作区根快照）：若与旧请求 `targetVersion/targetHash` 不同 → `RETRY_TARGET_CHANGED`，不得把旧 answer 自动套到新目标上；owner 必须重新查看差异并确认。
+  - 仅当两版本均一致**且** owner 通过现有交互确认（`confirm_retry`，包含 `oldRequestId/oldAnswerVersion/answerHash/targetVersion/grantVersion` 摘要）时，服务才记录 `retry_confirmation { confirmedBy: "human:<ownerId>", confirmedAt, confirmationHash, targetVersion, grantVersion, action: "retry_from_bridge" }` 并创建新请求。**仅点击“重试”而不核验版本/授权视为无效**；若目标或 grant 变化，需重新收集 answer/重新确认，不做静默重送。
+  - `confirmationHash = sha256(canonicalJson({action, oldRequestId, oldAnswerVersion, answerHash, targetId, targetVersion, grantId, grantVersion, confirmedBy}))`，写入新 request/child 事务与审计；重放同 confirmation 不新建第二个 child（同 key/version 幂等）；新 request 的 `resolution_kind='deferred_resume'`、answer 为新输入或 owner 确认的旧快照，`confirmation_ref` 必填；`retry_of_request_id` 记录旧 request，旧行保持只读。
+- 任何自动化（Coordinator/重试循环/模型）不得发起 `retry_from_bridge`；`indeterminate` 仍须先对账远端结果，不能自动重送。
+
+### 20.2 `finalizing` 的唯一终态优先级、清单/迟到证据与 bridge lane 公平调度
+
+- **收件范围**：job 进入 finalizing 时的 `bridge_manifest_hash` + `deferred_request_ids` 是不可变清单；只有清单内且 `request_hash` 匹配的记录参与本次 needs_local 汇合；清单外/后到的请求不参与、不复活终态，统一按孤儿规则处理。
+- **确定性终态优先级（每个 job 仅一次 CAS，先到先得）**：
+  1. `cancelled`（用户/owner 在终态前明确取消且 worker 确认）> 后续 final；取消后迟到证据只记录不改变终态。
+  2. 有效的 `completed`/`failed` worker final（经任务/outbox 严格身份/哈希校验）直接成为终态；不得被 bridge 摄入状态覆盖。
+  3. 对 `needs_local` final：唯有在 `finalizing_deadline_at` 前**收齐清单全部请求**（含每项 hash 校验通过、或确认 item 标记为 `missing`/`expired` 的合法终态）才 CAS 为 `needs_local`；**到期仍缺任何清单项 → `failed`（`BRIDGE_INGEST_DEADLINE`）**，此后到达的请求不再关联该 job（孤儿规则过期），绝不把一个已 failed 的 job 复活为 needs_local。
+  4. 清单 hash 不匹配/请求内容 hash 冲突 → `failed`（`BRIDGE_MANIFEST_MISMATCH`），不重试/不自动合并；记录冲突证据。
+  5. 若对同一 job 收到两个互斥的有效 final（例如不同终态/不同清单 hash）：第一个合法 CAS 生效；后续作为 `late_conflict_evidence` 记事件并标记审计告警；若无法判定哪个 final 是权威（如均为合法签名但冲突）→ job `indeterminate`（需 owner 对账），**不得自动创建 child/resume**。
+  6. 迟到 final：在 job 已进入任何终态后到达 → 只追加 `late_final_evidence` 事件，不参与状态机；若系统尚未收到合法 final 但 deadline 已过 → job failed，迟到 final 不复活。`late_final` 与 `late_request` 永不触发通知/child。
+- **孤儿 pending**：任何未被某个 `needs_local` final 清单确认的 request，保留到 `expires_at`；到期或关联 job 已终态（completed/failed/cancelled/interrupted/indeterminate）且未在清单中 → CAS `expired`（审计记录 orphan reason），不向模型/用户提示、不建 child、不可后补复活；若请求先于 final 到达，允许以 `deferred_job_id` 暂存 pending，等待 final 清单确认，超过 finalizing/orphan 期限仍按过期处理。迟到 answer 对 expired/终态请求返回 `ANSWER_EXPIRED/ANSWER_NOT_REQUESTED`。
+- **Bridge lane 公平调度与持久游标/ACK**：
+  - 每个 endpoint 维护持久 `bridge_cursor`（最后已提交摄入项的单调序号）；Relay 每 tick 做 **weighted round-robin**：有 finalizing deadline 的 endpoint 权重最高、普通 pending endpoint 次之、仅 ACK 清理最低；保证每个活跃 endpoint 在 `laneQuantumMs`（建议 ≤1s）内至少获得一次 poll 槽，单 tick 每 endpoint 有界读取（上限条数/字节），慢/故障 endpoint 用独立退避不阻塞其他 endpoint；所有 tick 的调度公平性对 `finalizing` 同样成立（不因普通轮询饥饿）。
+  - 摄入顺序：读请求文件 → 幂等事务摄入 → 提交后推进 `bridge_cursor` 并写 ACK 文件；ACK 丢失重试同 request/hash 返回同一 ACK，不重复推进/不重复通知；cursor 只前移，重启从持久 cursor 恢复，不重放已 ACK 项为新建。cursor 与 finalizing deadline 互不阻塞；即使某 endpoint 断网，其 finalizing deadline 仍按墙钟触发 failed，不延长等待。
+  - `finalizing_deadline_at` 默认 `min(120s, 清单请求最小 expiresAt)`，在 job 进入 finalizing 的事务中持久化；重启/时钟变化不无限顺延；超时由确定性守护任务（非客户端连接生命周期）执行 CAS failed；在 deadline 到前完成最后一项摄入仍有效（以控制事务 CAS 时间为准）。每 endpoint/每 job 的 poll 次数/字节计入审计，便于验证公平性。
+- **测试（Phase0/实现必需）**：并发/重复 final、清单缺失/哈希冲突、deadline 先于/晚于最后一项、迟到 final/迟到 request 不复活、orphan 过期、双 final 冲突 indeterminate、重启游标恢复、ACK 丢失重复、多个 endpoint 中一慢一快仍有公平槽位、finalizing 不饿死普通请求、长清单分页不丢项；任何状态边只能由 CAS 触发，不允许时间排序/模型文本直接改终态。
+
+---
+
+> v0.9 结论：已明确重试的快照需要当前 grant/目标重验与 owner 显式确认；`finalizing` 的清单范围、终态优先级、迟到/孤儿处理和 bridge lane 公平游标/ACK 可验证。当前仍仅可进行隔离 Phase0A/0B Spike；业务实现/迁移/启用需第五轮复审通过、Wave 0 独立签字与 owner 决策。优先级：§20 > §19 > §18 > §17 > §16 > §15 > §14 > §13；前文冲突以本节为准。
