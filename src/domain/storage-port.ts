@@ -508,6 +508,8 @@ export interface StoragePort {
   listBotsBrief(): ReadonlyArray<{ readonly botId: string; readonly name: string; readonly isFlagship: boolean; readonly status: string }>;
   listProjects(): readonly ProjectSummaryView[];
   getProjectDetail(projectKey: string): ProjectDetailView | null;
+  /** Side-effect-free project status read (`active` | `paused` | `archived`), null when missing. */
+  getProjectStatusById(projectId: string): string | null;
   createProject(input: CreateProjectInput): ProjectSummaryView;
   updateProject(projectKey: string, patch: UpdateProjectInput): ProjectSummaryView | null;
   deleteProject(projectKey: string): DeleteProjectResult | null;

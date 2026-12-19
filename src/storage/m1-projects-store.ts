@@ -635,6 +635,12 @@ export class M1ProjectsStore {
     return rows.map((r) => this.buildProjectSummary(r, ctx));
   }
 
+  /** Side-effect-free project status read (used by runtime-binding / archive guards). */
+  getProjectStatusById(projectId: string): string | null {
+    const row = this.db.prepare("SELECT status FROM sf_projects WHERE project_id = ?").get(projectId);
+    return row ? String(row.status) : null;
+  }
+
   getProjectDetail(projectKey: string): ProjectDetailView | null {
     const row = this.db.prepare("SELECT * FROM sf_projects WHERE key = ? OR project_id = ?").get(projectKey, projectKey);
     if (!row) return null;

@@ -733,6 +733,11 @@ export const DISK_RECONCILE_ISSUE_ZH: Readonly<
     hint: "已移出搜索，可从快照还原或永久删除。",
     tone: "warn",
   },
+  vault_path_invalid: {
+    title: "知识库文档路径不安全",
+    hint: "该文档记录的路径已越出知识库目录，已拒绝读取并移出搜索；请核对文档路径后再处理。",
+    tone: "danger",
+  },
   vault_root_missing: {
     title: "知识库目录缺失",
     hint: "目录可能已被移动、改名或删除，可重新绑定目录。已保存的快照不受影响。",

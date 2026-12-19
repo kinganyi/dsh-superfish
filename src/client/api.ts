@@ -1251,6 +1251,7 @@ export interface StartStorageRelocationResultDto {
 
 export type DiskReconcileIssueCodeDto =
   | "vault_file_missing"
+  | "vault_path_invalid"
   | "vault_root_missing"
   | "corpus_hot_missing"
   | "corpus_volume_missing"

@@ -55,6 +55,7 @@ const suites = [
   "verify-v31-patrol-followups",
   "verify-v31-factory-preset",
   "verify-r09-storage-integrity",
+  "verify-o04-storage-reliability",
   "verify-station-script-ps51",
   "verify-v32-station-worker",
   "verify-v32-remote-station",
