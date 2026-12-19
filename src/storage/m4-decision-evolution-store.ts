@@ -1166,7 +1166,7 @@ export class M4DecisionEvolutionStore {
         rateLimited: false,
         snoozed: true,
         snoozedAt,
-        blockingReason: "已由您暂缓处理（已收起至后台酝酿区，随时可点「重新呈批」恢复）",
+        blockingReason: "已由你暂缓处理（已收起至后台稍后处理区，随时可点「恢复处理」重新开启）",
       };
 
       this.memoryDb

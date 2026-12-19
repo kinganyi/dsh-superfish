@@ -552,7 +552,7 @@ export function evaluateSixLayerPolicy(
     return {
       allowed: true,
       layer: "L6_allowed_audited",
-      reason: isHumanGated ? "人类所有者显式确认通过 Layer 5/6 人门" : "人类所有者显式身份校验通过",
+      reason: isHumanGated ? "你本人显式确认通过 Layer 5/6 人门" : "你本人显式身份校验通过",
       matchedPolicyId: null,
       requiresHumanGate: false,
     };

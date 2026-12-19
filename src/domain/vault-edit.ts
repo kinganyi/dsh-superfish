@@ -130,7 +130,7 @@ export function decodeVaultBytes(buf: Uint8Array): VaultDecodeResult {
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(payload);
   } catch {
-    return { ok: false, code: "INVALID_UTF8", message: "文件不是有效的 UTF-8 文本，无法在编辑器中修改" };
+    return { ok: false, code: "INVALID_UTF8", message: "文件不是有效的文本编码，无法在编辑器中修改" };
   }
   if (CONTROL_CHARS_RE.test(text) && /[\u0000]/.test(text)) {
     return { ok: false, code: "BINARY_CONTENT", message: "文件包含 NUL 字节，疑似二进制文件，拒绝编辑" };

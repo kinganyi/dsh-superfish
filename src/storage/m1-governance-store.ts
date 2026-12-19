@@ -617,7 +617,7 @@ export class M1GovernanceStore {
         roomId: room.roomId,
         actor: actorId,
         kind: "decision",
-        body: `【项目总目标已确认生效】v${savedDoc.version}《${savedDoc.title}》（由人类所有者 ${actorId} 批准草案 ${proposalId}）${noteSuffix}`,
+        body: `【项目总目标已确认生效】v${savedDoc.version}《${savedDoc.title}》（由你（${actorId}）批准草案 ${proposalId}）${noteSuffix}`,
         refs: [proposalId, savedDoc.docId],
         mentions: ["none"],
         deliveryStatus: "recorded",

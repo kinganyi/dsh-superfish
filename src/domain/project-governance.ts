@@ -809,7 +809,7 @@ export function resolveEscalationChain(params: {
       targetSessionUid: null,
       targetHostSessionId: null,
       targetMembershipId: null,
-      reason: "提问者为项目经理（PM），直达人类所有者不拦截",
+      reason: "提问者为项目经理（PM），直达你本人不拦截",
     };
   }
 
@@ -836,7 +836,7 @@ export function resolveEscalationChain(params: {
       targetSessionUid: null,
       targetHostSessionId: null,
       targetMembershipId: null,
-      reason: "项目暂无独立活跃 PM，工作线负责人提问直达人类所有者",
+      reason: "项目暂无独立活跃 PM，工作线负责人提问直达你本人",
     };
   }
 
@@ -876,7 +876,7 @@ export function resolveEscalationChain(params: {
     targetSessionUid: null,
     targetHostSessionId: null,
     targetMembershipId: null,
-    reason: "未配置可承接的工作线负责人或 PM，提问直达人类所有者",
+    reason: "未配置可承接的工作线负责人或 PM，提问直达你本人",
   };
 }
 
@@ -906,7 +906,7 @@ export function assertRoleCanPerformGovernance(
       return {
         allowed: false,
         code: "ROLE_PERMISSION_DENIED",
-        message: `工作线负责人（leader）无权执行项目级治理操作 ${action}，请由项目经理（pm）或人类所有者操作`,
+        message: `工作线负责人（leader）无权执行项目级治理操作 ${action}，请由项目经理（pm）或你本人操作`,
       };
     }
     const own = typeof actorStreamId === "string" ? actorStreamId.trim() : "";

@@ -222,7 +222,7 @@ function validateReadonlyArgs(
       return {
         ok: false,
         code: "READONLY_POLICY_VIOLATION",
-        message: `只读策略（cwd_policy=readonly）禁止传递写权限模式参数：${raw} ${nextRaw}`,
+        message: `只读策略（cwd_policy=readonly）禁止传递写入模式参数：${raw} ${nextRaw}`,
       };
     }
   }

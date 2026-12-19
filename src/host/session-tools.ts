@@ -129,11 +129,11 @@ export function buildSessionToolDefinitions(
           },
           title: {
             type: "string",
-            description: "独立会话可选：会话标题；带 projectKey 时作为 sessionTitle 的别名必填（≤80 UTF-8 字节、无换行）",
+            description: "独立会话可选：会话标题；带 projectKey 时作为 sessionTitle 的别名必填（≤80 字节、无换行）",
           },
           sessionTitle: {
             type: "string",
-            description: "带 projectKey 时必填：会话名（≤80 UTF-8 字节、无换行/控制字符）",
+            description: "带 projectKey 时必填：会话名（≤80 字节、无换行/控制字符）",
           },
           role: {
             type: "string",
@@ -388,7 +388,7 @@ export function buildSessionToolDefinitions(
         properties: {
           sessionId: {
             type: "string",
-            description: "目标会话 ID（支持 DSH 宿主 sessionId 或 SuperFish sessionUid）",
+            description: "目标会话 ID（支持 DSH 宿主会话 ID 或 SuperFish 会话 UID）",
           },
           prompt: {
             type: "string",
@@ -640,17 +640,17 @@ export function buildSessionToolDefinitions(
     {
       name: "superfish_session_status",
       description:
-        "查询单个 SuperFish 纳管会话的精确状态与血缘信息（支持 sessionUid 或 hostSessionId），并可选通过 newTitle 调用宿主改名并同步落库。",
+        "查询单个 SuperFish 纳管会话的精确状态与血缘信息（支持 SuperFish 会话 UID 或宿主会话 ID），并可选通过 newTitle 调用宿主改名并同步落库。",
       parameters: {
         type: "object",
         properties: {
           sessionId: {
             type: "string",
-            description: "目标会话 ID（支持 DSH 宿主 sessionId 或 SuperFish sessionUid）",
+            description: "目标会话 ID（支持 DSH 宿主会话 ID 或 SuperFish 会话 UID）",
           },
           newTitle: {
             type: "string",
-            description: "可选：为该会话设置新标题（自动按 UTF-8 <= 80 字节截断并同步宿主与 sf_sessions）",
+            description: "可选：为该会话设置新标题（自动按 80 字节上限截断并同步宿主与 sf_sessions）",
           },
         },
         required: ["sessionId"],

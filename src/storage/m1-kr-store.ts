@@ -210,12 +210,12 @@ export class M1KrStore {
         throw krErr("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
       }
       if (kr.lifecycle === "retired") {
-        throw krErr("KR_STATE_CONFLICT", "已退役的关键成果不可再提议修改（请先由 Owner 重新开启）");
+        throw krErr("KR_STATE_CONFLICT", "已退役的关键成果不可再提议修改（请先由你重新开启）");
       }
       if (kr.lifecycle === "achieved") {
         throw krErr(
           KR_ACHIEVED_REOPEN_REQUIRED,
-          "已达成 KR 需先重新开启再修改（请先由 Owner 执行 reopenKeyResult 后再提交修订提案）",
+          "已达成 KR 需先重新开启再修改（请先由你执行 reopenKeyResult 后再提交修订提案）",
         );
       }
       krId = kr.krId;
@@ -396,7 +396,7 @@ export class M1KrStore {
           if (existingKr.lifecycle === "achieved") {
             throw krErr(
               KR_ACHIEVED_REOPEN_REQUIRED,
-              "已达成 KR 需先重新开启再修改（请先由 Owner 执行 reopenKeyResult 后再通过修订提案）",
+              "已达成 KR 需先重新开启再修改（请先由你执行 reopenKeyResult 后再通过修订提案）",
             );
           }
         }
@@ -536,12 +536,12 @@ export class M1KrStore {
       const kr = this.getKeyResult(params.krId);
       if (!kr) return null;
       if (kr.lifecycle === "retired") {
-        throw krErr("KR_STATE_CONFLICT", "已退役的关键成果不可编辑（请先由 Owner 重新开启）");
+        throw krErr("KR_STATE_CONFLICT", "已退役的关键成果不可编辑（请先由你重新开启）");
       }
       if (kr.lifecycle === "achieved") {
         throw krErr(
           KR_ACHIEVED_REOPEN_REQUIRED,
-          "已达成 KR 需先重新开启再修改（请先由 Owner 执行 reopenKeyResult）",
+          "已达成 KR 需先重新开启再修改（请先由你执行 reopenKeyResult）",
         );
       }
       if (kr.version !== params.expectedVersion) {

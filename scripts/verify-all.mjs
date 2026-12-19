@@ -4,6 +4,7 @@
  * Executes every static & dynamic gate sequentially; any failure exits 1 immediately.
  */
 import { spawnSync } from "node:child_process";
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { PLUGIN_DIR, resolveDshElectronNode } from "./toolchain.mjs";
 
@@ -62,7 +63,28 @@ const suites = [
   "verify-v32-station-worker",
   "verify-v32-remote-station",
   "verify-v32-remote-station-data",
+  "verify-preview-safety",
 ];
+
+// Explicitly optional suites: not part of the offline deterministic gate below because they
+// require locally installed external browser tooling (Playwright + Edge). Keep every other
+// `scripts/verify-*.mjs` either in `suites` or in this list; the guard below fails closed on drift.
+const OPTIONAL_SUITES = ["verify-library-browser"];
+const VERIFY_HELPERS = ["verify-all", "verify-vitest"];
+const discoveredVerifyScripts = readdirSync(join(PLUGIN_DIR, "scripts"))
+  .filter((name) => name.startsWith("verify-") && name.endsWith(".mjs"))
+  .map((name) => name.slice(0, -4));
+const accountedVerifyScripts = new Set([...suites, ...OPTIONAL_SUITES, ...VERIFY_HELPERS]);
+const unaccountedVerifyScripts = discoveredVerifyScripts.filter((name) => !accountedVerifyScripts.has(name));
+const missingVerifyScripts = [...suites, ...OPTIONAL_SUITES].filter((name) => !discoveredVerifyScripts.includes(name));
+if (unaccountedVerifyScripts.length > 0 || missingVerifyScripts.length > 0) {
+  console.error(
+    "verify-all script registry drift: "
+      + `unaccounted=[${unaccountedVerifyScripts.join(", ")}] missing=[${missingVerifyScripts.join(", ")}]. `
+      + "Add the suite to `suites` or explicitly justify it in OPTIONAL_SUITES.",
+  );
+  process.exit(1);
+}
 const electronExe = resolveDshElectronNode();
 const runtimes = [{ label: "system node", cmd: process.execPath, env: process.env }];
 const expectedGates = sharedSteps.length + suites.length * 2 + 2; // + Vitest per runtime
@@ -90,6 +112,16 @@ for (const { label, cmd, env } of runtimes) {
     env,
   });
 }
+
+const plannedGateCount = sharedSteps.length + suites.length * runtimes.length + runtimes.length;
+if (steps.length !== plannedGateCount) {
+  console.error(`verify-all step plan mismatch: planned=${plannedGateCount} built=${steps.length}`);
+  process.exit(1);
+}
+console.log(
+  `verify-all plan: ${plannedGateCount} gates (${sharedSteps.length} shared + ${suites.length} suites x ${runtimes.length}`
+    + ` + ${runtimes.length} Vitest); optional not counted: ${OPTIONAL_SUITES.join(", ")} (requires Playwright + Edge)`,
+);
 
 for (const step of steps) {
   console.log(`\n=== [${step.name}] ===`);

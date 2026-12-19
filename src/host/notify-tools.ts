@@ -77,7 +77,7 @@ export function buildNotifyToolDefinitions(
           },
           humanApprovalId: {
             type: "string",
-            description: "可选：人类所有者已批准的外发审批单号（apr_...），用于通过 Layer 5 人门校验",
+            description: "可选：你已批准的外发审批单号（apr_...），用于通过 Layer 5 人门校验",
           },
           dryRun: {
             type: "boolean",
