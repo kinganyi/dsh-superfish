@@ -14,6 +14,7 @@ import {
   createReadStream,
   createWriteStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -165,6 +166,12 @@ interface CopiedFileManifestEntry extends ManagedFileEntry {
   readonly sourceSha256: string;
 }
 
+interface PromotedFileRecord {
+  readonly destAbsPath: string;
+  backupAbsPath: string | null;
+  promoted: boolean;
+}
+
 interface MutableRelocationJob {
   readonly jobId: string;
   readonly kind: ManagedStorageKind;
@@ -235,10 +242,21 @@ function isFileSafe(absPath: string): boolean {
   }
 }
 
+/** lstat-based existence check: a dangling symlink / junction still counts as an existing entry. */
+function pathEntryExists(absPath: string): boolean {
+  try {
+    lstatSync(absPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function isExcludedVaultEntry(name: string, isDir: boolean): boolean {
   if (name === ".git" || name === ".tmp") return true;
   if (name.startsWith(".tmp.") || name.endsWith(".tmp")) return true;
   if (name.startsWith(".sf-relocate-stage-")) return true;
+  if (name.startsWith(".sf-relocate-backup-")) return true;
   if (!isDir) {
     if (name.endsWith(".lock") || name.startsWith(".~lock.") || name.startsWith("~$")) return true;
     if (/^\..*lock$/i.test(name)) return true;
@@ -941,13 +959,35 @@ export class StorageLocationManager {
             const existingEntries = readdirSync(resolvedTarget);
             targetNonEmpty = existingEntries.length > 0;
             if (targetNonEmpty) {
-              if (kind === "corpus" && existsSync(join(resolvedTarget, "corpus.sqlite"))) {
+              // A non-empty destination is allowed only when none of the managed files would
+              // overwrite an existing entry. A silent same-name overwrite is unrecoverable
+              // user-data loss (and the old rollback deleted those pre-existing files).
+              const conflicts: string[] = [];
+              for (const entry of managedFiles) {
+                let destAbsPath: string;
+                try {
+                  destAbsPath = resolveSafeSubpath(resolvedTarget, entry.relPath);
+                } catch (err) {
+                  blockingIssues.push(
+                    `目标目录内路径不安全，无法写入受管文件 ${entry.relPath}：${err instanceof Error ? err.message : String(err)}`,
+                  );
+                  continue;
+                }
+                if (pathEntryExists(destAbsPath)) conflicts.push(entry.relPath);
+              }
+              const targetHasCorpusDb = kind === "corpus" && pathEntryExists(join(resolvedTarget, "corpus.sqlite"));
+              if (conflicts.length > 0) {
+                const preview = conflicts.slice(0, 5).join("、");
+                blockingIssues.push(
+                  `目标目录中已存在同名文件或目录（${String(conflicts.length)} 项：${preview}${conflicts.length > 5 ? " 等" : ""}），为防止覆盖已有文件已拒绝迁移：${resolvedTarget}`,
+                );
+              } else if (targetHasCorpusDb) {
                 blockingIssues.push(
                   `目标目录已存在 corpus.sqlite，为防止覆盖已有语料库已拒绝迁移：${resolvedTarget}`,
                 );
               } else {
                 advisoryIssues.push(
-                  `目标目录非空（当前包含 ${String(existingEntries.length)} 项内容），迁移将在该目录写入受管文件，请确认无同名冲突`,
+                  `目标目录非空（当前包含 ${String(existingEntries.length)} 项内容），未发现同名冲突，迁移只写入受管文件，其余内容保持不动`,
                 );
               }
             }
@@ -1064,11 +1104,14 @@ export class StorageLocationManager {
     const stageDir = isNonEmptyAbsolute(targetPath)
       ? join(targetPath, `.sf-relocate-stage-${job.jobId}`)
       : "";
+    const backupDir = isNonEmptyAbsolute(targetPath)
+      ? join(targetPath, `.sf-relocate-backup-${job.jobId}`)
+      : "";
     const preExistingTargetDir = isNonEmptyAbsolute(targetPath) && existsSync(targetPath);
 
     let quiesced = false;
     let switched = false;
-    const promotedDestinations: string[] = [];
+    const promotedFiles: PromotedFileRecord[] = [];
 
     try {
       // ── Phase 1: preflight ───────────────────────────────────────────────
@@ -1180,8 +1223,28 @@ export class StorageLocationManager {
       // Promote verified staged files into their final positions under targetPath
       for (const item of copiedManifest) {
         mkdirSync(dirname(item.destAbsPath), { recursive: true });
+        const record: PromotedFileRecord = {
+          destAbsPath: item.destAbsPath,
+          backupAbsPath: null,
+          promoted: false,
+        };
+        if (pathEntryExists(item.destAbsPath)) {
+          // A colliding entry created after preflight (TOCTOU) must never be overwritten and
+          // later unlink-deleted. Move it aside first so rollback can restore it byte-exact.
+          if (isDirectorySafe(item.destAbsPath)) {
+            throw new RelocationStepError(
+              "TARGET_CONFLICT",
+              `目标路径已存在同名目录：${item.relPath}，拒绝覆盖`,
+            );
+          }
+          const backupAbsPath = join(backupDir, `${String(promotedFiles.length)}.bak`);
+          mkdirSync(backupDir, { recursive: true });
+          renameSync(item.destAbsPath, backupAbsPath);
+          record.backupAbsPath = backupAbsPath;
+        }
+        promotedFiles.push(record);
         renameSync(item.stageAbsPath, item.destAbsPath);
-        promotedDestinations.push(item.destAbsPath);
+        record.promoted = true;
 
         if (item.relPath.toLowerCase().endsWith(".sqlite")) {
           // O1: the promoted target itself must be a readable, quick_check-clean SQLite file
@@ -1244,6 +1307,14 @@ export class StorageLocationManager {
       this.locations = savedConfig;
       switched = true;
       this.persistJob(job, true);
+      // The switch is now committed: backups of any pre-existing target entries are obsolete.
+      if (backupDir) {
+        try {
+          rmSync(backupDir, { recursive: true, force: true });
+        } catch {
+          // best-effort cleanup of obsolete backups after a committed switch
+        }
+      }
 
       // ── Phase 6: cleanup ─────────────────────────────────────────────────
       job.phase = "cleanup";
@@ -1263,26 +1334,51 @@ export class StorageLocationManager {
       this.persistJob(job, true);
       this.removeRelocationMarker();
     } catch (err) {
-      // Roll back staged/promoted target files when switch has NOT been committed
-      if (stageDir && existsSync(stageDir)) {
-        try {
-          rmSync(stageDir, { recursive: true, force: true });
-        } catch {
-          // best-effort staging cleanup
-        }
-      }
+      // Roll back staged/promoted target files when switch has NOT been committed.
+      // Restore every backed-up pre-existing target entry BEFORE removing staging/backup dirs.
       if (!switched) {
-        for (let i = promotedDestinations.length - 1; i >= 0; i -= 1) {
-          const dst = promotedDestinations[i]!;
+        let backupRestoreIncomplete = false;
+        for (let i = promotedFiles.length - 1; i >= 0; i -= 1) {
+          const record = promotedFiles[i]!;
           try {
-            if (existsSync(dst)) unlinkSync(dst);
+            if (record.promoted && pathEntryExists(record.destAbsPath)) unlinkSync(record.destAbsPath);
           } catch {
-            // best-effort rollback
+            // best-effort rollback of our own promoted file
+          }
+          if (record.backupAbsPath && pathEntryExists(record.backupAbsPath)) {
+            try {
+              renameSync(record.backupAbsPath, record.destAbsPath);
+            } catch (restoreErr) {
+              backupRestoreIncomplete = true;
+              job.warnings.push(
+                `回滚时恢复目标原有文件失败（备份已保留在 ${record.backupAbsPath}）：${restoreErr instanceof Error ? restoreErr.message : String(restoreErr)}`,
+              );
+            }
+          }
+        }
+        if (stageDir && existsSync(stageDir)) {
+          try {
+            rmSync(stageDir, { recursive: true, force: true });
+          } catch {
+            // best-effort staging cleanup
+          }
+        }
+        if (backupDir && existsSync(backupDir) && !backupRestoreIncomplete) {
+          try {
+            rmSync(backupDir, { recursive: true, force: true });
+          } catch {
+            // best-effort cleanup of a now-empty backup dir
           }
         }
         if (!preExistingTargetDir && isNonEmptyAbsolute(targetPath)) {
           pruneEmptySubdirsBottomUp(targetPath, targetPath);
           safeRemoveDirIfEmpty(targetPath);
+        }
+      } else if (stageDir && existsSync(stageDir)) {
+        try {
+          rmSync(stageDir, { recursive: true, force: true });
+        } catch {
+          // best-effort staging cleanup
         }
       }
 
@@ -1765,8 +1861,24 @@ export class StorageLocationManager {
         let absPath: string;
         try {
           absPath = resolveSafeSubpath(root.diskPath, relPath);
-        } catch {
-          absPath = join(root.diskPath, relPath);
+        } catch (err) {
+          // Never fall back to a raw join(): traversal / absolute / symlink-escaping rel_path
+          // values must not be read from outside the vault root (and indexed into vault_fts).
+          // Treat the unreachable path as missing and surface an explicit error issue instead.
+          docsToMarkMissing.push({ docId });
+          issues.push({
+            issueId: nextId("reconcileIssue"),
+            kind: "vault",
+            code: "vault_path_invalid",
+            severity: "error",
+            targetId: docId,
+            relPath,
+            absPath: root.diskPath,
+            detail: `知识库文档相对路径未通过安全检查（目录穿越、绝对路径或符号链接逃逸），已拒绝读取并移出检索索引：${err instanceof Error ? err.message : String(err)}`,
+            canRestoreFromSnapshot: false,
+            detectedAt: checkedAt,
+          });
+          continue;
         }
 
         const onDisk = existsSync(absPath) && isFileSafe(absPath);
