@@ -187,7 +187,14 @@ export interface DshSessionAlertsOptions {
   readonly now?: () => number;
   /** 默认忽略子代理；仅显式打开时才接收 origin === "subagent" 或 delegationDepth > 0。 */
   readonly includeSubagents?: boolean;
+  /** 内存提醒表（active + resolved 墓碑）的容量上限；默认 DEFAULT_MAX_SESSION_ALERTS。 */
+  readonly maxAlerts?: number;
 }
+
+/** 内存提醒表默认总容量；超出时先淘汰已解决墓碑，再淘汰低优先级旧提醒。 */
+export const DEFAULT_MAX_SESSION_ALERTS = 200;
+/** 会话标题缓存默认上限（插件可用 maxTitles 覆盖）。 */
+export const DEFAULT_MAX_SESSION_TITLES = 256;
 
 interface AlertMeta {
   readonly turn?: number;
@@ -211,6 +218,10 @@ type TerminalDraft =
 
 function nonEmpty(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function positiveInteger(value: number | undefined, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback;
 }
 
 function validTurn(value: unknown): number | undefined {
@@ -533,14 +544,33 @@ function compareAlerts(a: SessionAlert, b: SessionAlert): number {
   return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 }
 
+/** 容量淘汰比较：已解决墓碑优先；其余按优先级数值大者（更不重要）优先，再按最旧更新时间。 */
+function shouldEvict(candidate: SessionAlert, victim: SessionAlert): boolean {
+  const candidateResolved = candidate.status === "resolved";
+  const victimResolved = victim.status === "resolved";
+  if (candidateResolved !== victimResolved) return candidateResolved;
+  if (!candidateResolved && !victimResolved && candidate.priority !== victim.priority) {
+    return candidate.priority > victim.priority;
+  }
+  if (candidate.updatedAt !== victim.updatedAt) return candidate.updatedAt < victim.updatedAt;
+  return candidate.id < victim.id;
+}
+
 export class DshSessionAlerts {
   private readonly alerts = new Map<string, SessionAlert>();
   private readonly now: () => number;
   private readonly includeSubagents: boolean;
+  private readonly maxAlerts: number;
 
   constructor(options: DshSessionAlertsOptions = {}) {
     this.now = options.now ?? Date.now;
     this.includeSubagents = options.includeSubagents === true;
+    this.maxAlerts = positiveInteger(options.maxAlerts, DEFAULT_MAX_SESSION_ALERTS);
+  }
+
+  /** 当前内存中的提醒条数（含 resolved 墓碑），用于容量诊断与测试。 */
+  get size(): number {
+    return this.alerts.size;
   }
 
   /** 归一化 turn/end；返回 created / updated / unchanged，无法识别（含子代理、forked、idle）返回 undefined。 */
@@ -746,6 +776,20 @@ export class DshSessionAlerts {
     this.alerts.clear();
   }
 
+  /** 清掉某个会话的全部提醒（含墓碑），返回删除条数；用于 session/disposed 生命周期清理。 */
+  clearSession(sessionId: string): number {
+    const id = nonEmpty(sessionId);
+    if (id === undefined) return 0;
+    let removed = 0;
+    for (const [key, item] of [...this.alerts]) {
+      if (item.sessionId === id) {
+        this.alerts.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   private context(input: SessionAlertContext): NormalizedContext | undefined {
     const sessionId = nonEmpty(input.sessionId);
     if (!sessionId) return undefined;
@@ -769,6 +813,7 @@ export class DshSessionAlerts {
 
   private commit(existing: SessionAlert | undefined, candidate: SessionAlert, at: number): AlertChange {
     if (!existing) {
+      this.ensureCapacityForNewEntry();
       this.alerts.set(candidate.id, candidate);
       return { action: "created", alert: candidate };
     }
@@ -797,6 +842,21 @@ export class DshSessionAlerts {
     }) as SessionAlert;
     this.alerts.set(item.id, resolved);
     return true;
+  }
+
+  private ensureCapacityForNewEntry(): void {
+    while (this.alerts.size >= this.maxAlerts) {
+      let victimKey: string | undefined;
+      let victim: SessionAlert | undefined;
+      for (const [key, candidate] of this.alerts) {
+        if (victim === undefined || shouldEvict(candidate, victim)) {
+          victimKey = key;
+          victim = candidate;
+        }
+      }
+      if (victimKey === undefined) break;
+      this.alerts.delete(victimKey);
+    }
   }
 }
 
@@ -946,10 +1006,20 @@ function titleForHostValue(
   meta: HostSessionMeta,
   titles: Map<string, string>,
   value: unknown,
+  maxTitles: number = DEFAULT_MAX_SESSION_TITLES,
 ): string | undefined {
   const cached = meta.sessionId !== undefined ? titles.get(meta.sessionId) : undefined;
   const title = cached ?? meta.title ?? readProjectedTitle(ctx, value);
-  if (title !== undefined && meta.sessionId !== undefined) titles.set(meta.sessionId, title);
+  if (title !== undefined && meta.sessionId !== undefined) {
+    // LRU：命中的标题移到 Map 尾部；超限时从最久未用的一端淘汰，缓存严格有界。
+    titles.delete(meta.sessionId);
+    titles.set(meta.sessionId, title);
+    while (titles.size > maxTitles) {
+      const oldest = titles.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      titles.delete(oldest);
+    }
+  }
   return title;
 }
 
@@ -1035,18 +1105,22 @@ function reportHostObserverError(ctx: DshSessionAlertHostContext, event: string,
   }
 }
 
+interface WaterfallSettlementWatch {
+  settle(): void;
+  attach(result: unknown): void;
+}
+
 /**
- * 旁路挂到 waterfall：同步 return next()，保持同一个返回值/异常；只在旁路挂 then/abort 监听，
- * 结算或取消时把本请求产生的等待提醒标为 resolved。不 await、不包装、不修改 next 的返回值。
+ * 旁听一个 waterfall 结果的生命周期：只在旁路挂 then/abort 监听，
+ * 结算或取消时把本请求产生的等待提醒标为 resolved。不 await、不包装、不修改原返回值。
  */
-function passWaterfall(
-  next: unknown,
+function createWaterfallSettlementWatch(
   signal: unknown,
   alertId: string | undefined,
   kind: PendingSessionAlertKind,
   tracker: DshSessionAlerts,
   ctx: DshSessionAlertHostContext,
-): unknown {
+): WaterfallSettlementWatch {
   let settled = false;
   let removeAbort = (): void => {};
   const settle = (): void => {
@@ -1076,49 +1150,116 @@ function passWaterfall(
   } catch {
     removeAbort = () => {};
   }
+  return {
+    settle,
+    attach(result: unknown): void {
+      let then: unknown;
+      try {
+        then = result !== null && (typeof result === "object" || typeof result === "function")
+          ? (result as { then?: unknown }).then
+          : undefined;
+      } catch {
+        then = undefined;
+      }
+      if (typeof then === "function") {
+        try {
+          void Promise.resolve(result).then(settle, settle);
+        } catch {
+          /* 观察挂接失败时保留原始返回行为 */
+        }
+      } else {
+        settle();
+      }
+      if (abort?.aborted === true) settle();
+    },
+  };
+}
+
+/**
+ * 旁路挂到 waterfall：同步 return next()，保持同一个返回值/异常；只在旁路挂 then/abort 监听，
+ * 结算或取消时把本请求产生的等待提醒标为 resolved。不 await、不包装、不修改 next 的返回值。
+ */
+function passWaterfall(
+  next: unknown,
+  signal: unknown,
+  alertId: string | undefined,
+  kind: PendingSessionAlertKind,
+  tracker: DshSessionAlerts,
+  ctx: DshSessionAlertHostContext,
+): unknown {
+  const watch = createWaterfallSettlementWatch(signal, alertId, kind, tracker, ctx);
   if (typeof next !== "function") {
-    settle();
+    watch.settle();
     return undefined;
   }
   let result: unknown;
   try {
     result = (next as () => unknown)();
   } catch (error) {
-    settle();
+    watch.settle();
     throw error;
   }
-  let then: unknown;
-  try {
-    then = result !== null && (typeof result === "object" || typeof result === "function")
-      ? (result as { then?: unknown }).then
-      : undefined;
-  } catch {
-    then = undefined;
-  }
-  if (typeof then === "function") {
-    try {
-      void Promise.resolve(result).then(settle, settle);
-    } catch {
-      /* 观察挂接失败时保留原始返回行为 */
-    }
-  } else {
-    settle();
-  }
-  if (abort?.aborted === true) settle();
+  watch.attach(result);
   return result;
 }
 
+/** 用于 question-router 的末端放行观察：alert 已建立，只需挂上结果/取消的结算旁听。 */
+function observeWaterfallResult(
+  result: unknown,
+  signal: unknown,
+  alertId: string | undefined,
+  kind: PendingSessionAlertKind,
+  tracker: DshSessionAlerts,
+  ctx: DshSessionAlertHostContext,
+): void {
+  createWaterfallSettlementWatch(signal, alertId, kind, tracker, ctx).attach(result);
+}
+
+/** 只读观察源：`QuestionRouterController.observeHumanQuestions` 的结构契约（避免循环依赖）。 */
+export interface DshHumanQuestionPass {
+  readonly request: unknown;
+  readonly signal?: unknown;
+  readonly result: unknown;
+}
+
+export interface DshHumanQuestionSource {
+  observeHumanQuestions(observer: (pass: DshHumanQuestionPass) => void): () => void;
+}
+
+export interface DshSessionAlertsPluginOptions {
+  /**
+   * `installQuestionWaterfall` 返回的 controller：只观察最终放行给人类的提问。
+   * 传入后本插件不再注册 `user-questions/request` waterfall 监听，绝不抢在治理路由之前误报。
+   */
+  readonly humanQuestionSource?: DshHumanQuestionSource;
+  /** 会话标题缓存上限；默认 DEFAULT_MAX_SESSION_TITLES。 */
+  readonly maxTitles?: number;
+}
+
 /**
- * 创建 Host 旁听适配器并挂上四类根 ctx 监听。它只调用传入的 tracker；不修改/应答任何请求。
+ * 创建 Host 旁听适配器并挂上根 ctx 监听。它只调用传入的 tracker；不修改/应答任何请求。
  * `dispose()` 幂等解除监听，不清理 tracker 中已有 active 提醒（由宿主决定）。
  */
 export function createDshSessionAlertsPlugin(
   ctx: DshSessionAlertHostContext,
   tracker: DshSessionAlerts,
+  options: DshSessionAlertsPluginOptions = {},
 ): DshSessionAlertsPluginHandle {
   const titles = new Map<string, string>();
+  const maxTitles = positiveInteger(options.maxTitles, DEFAULT_MAX_SESSION_TITLES);
   const disposers: Array<() => void> = [];
   const attached: string[] = [];
+  let disposed = false;
+
+  const rememberTitle = (sessionId: string, title: string): void => {
+    titles.delete(sessionId);
+    titles.set(sessionId, title);
+    while (titles.size > maxTitles) {
+      const oldest = titles.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      titles.delete(oldest);
+    }
+  };
 
   const register = (
     event: string,
@@ -1153,12 +1294,12 @@ export function createDshSessionAlertsPlugin(
         if (meta.sessionId === undefined) return;
         const data = asRecord(readProperty(ev, "data"));
         const title = nonEmpty(readProperty(data, "title")) ?? meta.title ?? readProjectedTitle(ctx, session);
-        if (title !== undefined) titles.set(meta.sessionId, title);
+        if (title !== undefined) rememberTitle(meta.sessionId, title);
         return;
       }
       if (type !== "turn/end") return;
       const meta = hostSessionMeta(session);
-      const context = hostAlertContext(meta, titleForHostValue(ctx, meta, titles, session));
+      const context = hostAlertContext(meta, titleForHostValue(ctx, meta, titles, session, maxTitles));
       if (!context) return;
       const data = asRecord(readProperty(ev, "data")) ?? {};
       const turn = readProperty(data, "turn") ?? readProperty(ev, "turn");
@@ -1177,7 +1318,7 @@ export function createDshSessionAlertsPlugin(
       const turn = readProperty(record, "turn");
       if (typeof turn !== "number") return;
       const meta = hostSessionMeta(record);
-      const context = hostAlertContext(meta, titleForHostValue(ctx, meta, titles, record));
+      const context = hostAlertContext(meta, titleForHostValue(ctx, meta, titles, record, maxTitles));
       if (!context) return;
       const step = readProperty(record, "step");
       tracker.onError({
@@ -1191,31 +1332,6 @@ export function createDshSessionAlertsPlugin(
     }
   }, { global: true });
 
-  register("user-questions/request", (request: unknown, next: unknown): unknown => {
-    let alertId: string | undefined;
-    let signal: unknown;
-    try {
-      const record = asRecord(request);
-      signal = readProperty(record, "signal");
-      if (record) {
-        const meta = hostSessionMeta(record);
-        const context = hostAlertContext(meta, titleForHostValue(ctx, meta, titles, record));
-        if (context) {
-          const questions = pickQuestionInputs(readProperty(record, "questions"));
-          const input: UserQuestionRequestInput = {
-            ...context,
-            ...pickPendingIdentity(record),
-            ...(questions !== undefined ? { questions } : {}),
-          };
-          alertId = tracker.onQuestionRequest(input)?.alert.id;
-        }
-      }
-    } catch (error) {
-      reportHostObserverError(ctx, "user-questions/request", error);
-    }
-    return passWaterfall(next, signal, alertId, "waiting_answer", tracker, ctx);
-  }, { prepend: true, global: true });
-
   register("approval/request", (request: unknown, next: unknown): unknown => {
     let alertId: string | undefined;
     let signal: unknown;
@@ -1224,7 +1340,7 @@ export function createDshSessionAlertsPlugin(
       signal = readProperty(record, "signal");
       if (record) {
         const meta = hostSessionMeta(record);
-        const context = hostAlertContext(meta, titleForHostValue(ctx, meta, titles, record));
+        const context = hostAlertContext(meta, titleForHostValue(ctx, meta, titles, record, maxTitles));
         if (context) {
           const toolName = readProperty(record, "toolName");
           const reason = readProperty(record, "reason");
@@ -1243,7 +1359,59 @@ export function createDshSessionAlertsPlugin(
     return passWaterfall(next, signal, alertId, "waiting_approval", tracker, ctx);
   }, { prepend: true, global: true });
 
-  let disposed = false;
+  // 会话销毁即释放：清掉该会话的提醒（含墓碑）与标题缓存，避免常驻进程无限留存。
+  const onDisposed = (payload: unknown): void => {
+    try {
+      const sessionId = hostSessionId(payload);
+      if (sessionId === undefined) return;
+      titles.delete(sessionId);
+      tracker.clearSession(sessionId);
+    } catch (error) {
+      reportHostObserverError(ctx, "session/disposed", error);
+    }
+  };
+  register("session/disposed", onDisposed, { global: true });
+  register("agent/disposed", onDisposed, { global: true });
+
+  // 只观测治理路由真正放行给人类的提问：不注册 user-questions/request waterfall 监听。
+  const source = options.humanQuestionSource;
+  if (source && typeof source.observeHumanQuestions === "function") {
+    try {
+      const off = source.observeHumanQuestions((pass) => {
+        if (disposed) return;
+        let alertId: string | undefined;
+        let signal: unknown;
+        try {
+          const record = asRecord(pass.request);
+          signal = pass.signal ?? readProperty(record, "signal");
+          if (record) {
+            const meta = hostSessionMeta(record);
+            const context = hostAlertContext(meta, titleForHostValue(ctx, meta, titles, record, maxTitles));
+            if (context) {
+              const questions = pickQuestionInputs(readProperty(record, "questions"));
+              const input: UserQuestionRequestInput = {
+                ...context,
+                ...pickPendingIdentity(record),
+                ...(questions !== undefined ? { questions } : {}),
+              };
+              alertId = tracker.onQuestionRequest(input)?.alert.id;
+            }
+          }
+        } catch (error) {
+          reportHostObserverError(ctx, "user-questions/request", error);
+        }
+        try {
+          observeWaterfallResult(pass.result, signal, alertId, "waiting_answer", tracker, ctx);
+        } catch (error) {
+          reportHostObserverError(ctx, "user-questions/request", error);
+        }
+      });
+      if (typeof off === "function") disposers.push(off);
+    } catch (error) {
+      reportHostObserverError(ctx, "observe:user-questions/request", error);
+    }
+  }
+
   return {
     attached: Object.freeze([...attached]),
     dispose(): void {

@@ -54,15 +54,45 @@ function createFakeHost(services: Record<string, unknown> = {}) {
   return { ctx, handlers, calls, warns, emit, listener };
 }
 
-function setup(services: Record<string, unknown> = {}) {
+interface HumanPass {
+  readonly request: unknown;
+  readonly signal?: unknown;
+  readonly result: unknown;
+}
+
+function createFakeHumanSource() {
+  const observers = new Set<(pass: HumanPass) => void>();
+  return {
+    observeHumanQuestions(observer: (pass: HumanPass) => void): () => void {
+      observers.add(observer);
+      return () => {
+        observers.delete(observer);
+      };
+    },
+    pass(request: unknown, result: unknown, signal?: unknown): void {
+      const event: HumanPass = { request, ...(signal !== undefined ? { signal } : {}), result };
+      for (const observer of [...observers]) observer(event);
+    },
+    get observerCount(): number {
+      return observers.size;
+    },
+  };
+}
+
+function setup(services: Record<string, unknown> = {}, options: { maxTitles?: number } = {}) {
   let now = 10_000;
   const tracker = new DshSessionAlerts({ now: () => now });
   const host = createFakeHost(services);
-  const handle: DshSessionAlertsPluginHandle = createDshSessionAlertsPlugin(host.ctx, tracker);
+  const source = createFakeHumanSource();
+  const handle: DshSessionAlertsPluginHandle = createDshSessionAlertsPlugin(host.ctx, tracker, {
+    humanQuestionSource: source,
+    ...(options.maxTitles !== undefined ? { maxTitles: options.maxTitles } : {}),
+  });
   return {
     ...host,
     tracker,
     handle,
+    source,
     tick(ms = 1) {
       now += ms;
     },
@@ -77,20 +107,23 @@ function fakeAgent(sessionId: string, cwd = "I:\\work", extraHeader: Record<stri
 }
 
 describe("createDshSessionAlertsPlugin 接线", () => {
-  it("注册四类根 ctx 事件，waterfall 使用 prepend/global，其余使用 global", () => {
+  it("注册根 ctx 监听但不注册 user-questions/request waterfall；提问仅经人类放行观察口旁听", () => {
     const { calls, handle } = setup();
     expect(handle.attached).toEqual([
       "session/event",
       "agent/error",
-      "user-questions/request",
       "approval/request",
+      "session/disposed",
+      "agent/disposed",
     ]);
     expect(calls).toEqual([
       { event: "session/event", options: { global: true } },
       { event: "agent/error", options: { global: true } },
-      { event: "user-questions/request", options: { prepend: true, global: true } },
       { event: "approval/request", options: { prepend: true, global: true } },
+      { event: "session/disposed", options: { global: true } },
+      { event: "agent/disposed", options: { global: true } },
     ]);
+    expect(calls.some((call) => call.event === "user-questions/request")).toBe(false);
   });
 
   it("session/event(turn/end) 带上 header 元数据与能拿到的标题，子代理默认忽略", () => {
@@ -175,9 +208,8 @@ describe("createDshSessionAlertsPlugin 接线", () => {
 });
 
 describe("waterfall 旁听放行", () => {
-  it("user-questions/request：先见提醒再立即调用 next()，原样返回结果；摘要不含 detail/description", async () => {
+  it("通过 humanQuestionSource 仅在放行后观察 user-questions：摘要脱敏、原请求不变、结算后 resolved", async () => {
     const host = setup();
-    const listener = host.listener("user-questions/request");
     const request = {
       agent: fakeAgent("s-q", "I:\\q"),
       questions: [{
@@ -191,15 +223,12 @@ describe("waterfall 旁听放行", () => {
       wait: { callId: "call-q-1", timed: true },
     };
     const snapshot = JSON.stringify(request);
-    let duringNext: readonly SessionAlert[] = [];
     const answer = { answers: [{ id: "q1", selected: ["发布"] }] };
-    const downstream = vi.fn(async () => {
-      duringNext = host.tracker.activeItems();
-      return answer;
-    });
-    const returned = listener(request, downstream);
-    expect(downstream).toHaveBeenCalledTimes(1);
-    const waiting = duringNext[0] as WaitingAnswerSessionAlert;
+    const downstream = Promise.resolve(answer);
+    // 未收到 route 的放行通知前，本插件不应凭空产生提醒（静默拦截的提问不会到这里）。
+    expect(host.tracker.activeItems()).toHaveLength(0);
+    host.source.pass(request, downstream);
+    const waiting = host.tracker.activeItems()[0] as WaitingAnswerSessionAlert;
     expect(waiting).toMatchObject({
       kind: "waiting_answer",
       pendingRef: "call-q-1",
@@ -209,7 +238,7 @@ describe("waterfall 旁听放行", () => {
     expect(JSON.stringify(host.tracker.activeItems())).not.toContain("TOP_SECRET_PLAN");
     expect(JSON.stringify(host.tracker.activeItems())).not.toContain("SECRET_DESC");
     expect(JSON.stringify(request)).toBe(snapshot);
-    await expect(returned).resolves.toBe(answer);
+    await expect(downstream).resolves.toBe(answer);
     await Promise.resolve();
     expect(host.tracker.getAlert(waiting.id)).toMatchObject({
       status: "resolved",
@@ -219,32 +248,19 @@ describe("waterfall 旁听放行", () => {
     expect(host.tracker.activeItems()).toHaveLength(0);
   });
 
-  it("user-questions 的下游拒绝、同步抛错与 signal abort 都原样透传并撤销提醒", async () => {
+  it("放行后的下游拒绝与 signal abort 都撤销提醒；非 thenable 结果立即结算", async () => {
     const host = setup();
-    const listener = host.listener("user-questions/request");
     const agent = fakeAgent("s-q2", "I:\\q2");
 
     const failure = new Error("downstream rejected");
     const rejected = Promise.reject(failure);
     const reqReject = { agent, questions: [{ id: "q", question: "会拒绝吗？" }], wait: { callId: "call-q-rej" } };
-    const returnedReject = listener(reqReject, () => rejected);
-    expect(returnedReject).toBe(rejected);
+    host.source.pass(reqReject, rejected);
     const rejectAlert = host.tracker.activeItems().find((alert) => alert.key.endsWith(":call-q-rej"));
     expect(rejectAlert?.kind).toBe("waiting_answer");
-    await expect(returnedReject as Promise<unknown>).rejects.toBe(failure);
+    await expect(rejected).rejects.toBe(failure);
     await Promise.resolve();
     expect(host.tracker.getAlert(rejectAlert!.id)?.status).toBe("resolved");
-
-    const thrown = new Error("sync downstream failure");
-    const reqThrow = { agent, questions: [{ question: "同步抛错" }], wait: { callId: "call-q-sync" } };
-    expect(() => listener(reqThrow, () => {
-      throw thrown;
-    })).toThrow(thrown);
-    expect(host.tracker.getAlert("pending:s-q2:waiting_answer:call-q-sync")).toMatchObject({
-      status: "resolved",
-      resolvedBy: "resolved",
-    });
-    expect(host.tracker.activeItems()).toHaveLength(0);
 
     const controller = new AbortController();
     const never = new Promise<never>(() => {});
@@ -254,12 +270,22 @@ describe("waterfall 旁听放行", () => {
       wait: { callId: "call-q-abort" },
       signal: controller.signal,
     };
-    const returnedAbort = listener(reqAbort, () => never);
-    expect(returnedAbort).toBe(never);
+    host.source.pass(reqAbort, never, controller.signal);
     const abortAlert = host.tracker.activeItems().find((alert) => alert.key.endsWith(":call-q-abort"));
     expect(abortAlert?.status).toBe("active");
     controller.abort();
     expect(host.tracker.getAlert(abortAlert!.id)?.status).toBe("resolved");
+    expect(host.tracker.activeItems()).toHaveLength(0);
+
+    // 同步结果（非 thenable）在观察时立即结算为 resolved 墓碑
+    host.source.pass(
+      { agent, wait: { callId: "call-q-sync" }, questions: [{ question: "同步结果" }] },
+      { answers: [] },
+    );
+    expect(host.tracker.getAlert("pending:s-q2:waiting_answer:call-q-sync")).toMatchObject({
+      status: "resolved",
+      resolvedBy: "resolved",
+    });
     expect(host.tracker.activeItems()).toHaveLength(0);
   });
 
@@ -342,7 +368,7 @@ describe("waterfall 旁听放行", () => {
 });
 
 describe("旁听隔离与释放", () => {
-  it("tracker 抛错不阻断 turn/end 或 waterfall；dispose 幂等解除监听", async () => {
+  it("tracker 抛错不阻断 turn/end 或人类提问旁听；dispose 幂等解除监听与观察订阅", async () => {
     const host = setup();
     const tracker = host.tracker;
     const session = { id: "s-x", header: { id: "s-x", cwd: "I:\\x", origin: "main", delegationDepth: 0 } };
@@ -359,32 +385,81 @@ describe("旁听隔离与释放", () => {
     const questionSpy = vi.spyOn(tracker, "onQuestionRequest").mockImplementation(() => {
       throw new Error("observer boom");
     });
-    const listener = host.listener("user-questions/request");
     const value = Promise.resolve("still-delivered");
-    let called = 0;
     const request = {
       agent: fakeAgent("s-y", "I:\\y"),
       questions: [{ question: "Q" }],
       wait: { callId: "call-y-1" },
     };
-    const returned = listener(request, () => {
-      called += 1;
-      return value;
-    });
-    expect(called).toBe(1);
-    expect(returned).toBe(value);
-    await expect(returned).resolves.toBe("still-delivered");
+    expect(() => host.source.pass(request, value)).not.toThrow();
+    await expect(value).resolves.toBe("still-delivered");
+    expect(host.warns.length).toBeGreaterThan(0);
     questionSpy.mockRestore();
 
     expect(host.handlers.get("session/event")).toHaveLength(1);
+    expect([...host.handlers.keys()].includes("user-questions/request")).toBe(false);
+    expect(host.source.observerCount).toBe(1);
     host.handle.dispose();
     host.handle.dispose();
-    expect(host.handle.attached).toHaveLength(4);
+    expect(host.handle.attached).toHaveLength(5);
     expect(host.handlers.get("session/event")).toHaveLength(0);
     expect(host.handlers.get("agent/error")).toHaveLength(0);
-    expect(host.handlers.get("user-questions/request")).toHaveLength(0);
     expect(host.handlers.get("approval/request")).toHaveLength(0);
+    expect(host.handlers.get("session/disposed")).toHaveLength(0);
+    expect(host.handlers.get("agent/disposed")).toHaveLength(0);
+    expect(host.source.observerCount).toBe(0);
     host.emit("session/event", session, { type: "turn/end", data: { turn: 2, reason: { kind: "completed" } } });
+    host.source.pass(request, Promise.resolve("late"));
     expect(tracker.activeItems()).toHaveLength(0);
+  });
+
+  it("session/disposed 与 agent/disposed 清理该会话提醒（含墓碑）", () => {
+    let now = 10_000;
+    const tracker = new DshSessionAlerts({ now: () => now });
+    const host = createFakeHost();
+    const source = createFakeHumanSource();
+    const handle = createDshSessionAlertsPlugin(host.ctx, tracker, { humanQuestionSource: source });
+    const s1 = { id: "s-1", header: { id: "s-1", cwd: "I:\\1", origin: "main", delegationDepth: 0 } };
+    const s2 = { id: "s-2", header: { id: "s-2", cwd: "I:\\2", origin: "main", delegationDepth: 0 } };
+    host.emit("session/event", s1, { type: "session/title", data: { title: "会话一" } });
+    host.emit("session/event", s1, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
+    host.emit("session/event", s2, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
+    const q = tracker.onQuestionRequest({ sessionId: "s-2", callId: "c-tomb", questions: [{ question: "？" }] })!.alert;
+    tracker.resolvePending("waiting_answer", q.id);
+    expect(tracker.getAlert("turn:s-1:1")?.title).toBe("会话一");
+    expect(tracker.size).toBe(3);
+    host.emit("session/disposed", { id: "s-1" });
+    expect(tracker.getAlert("turn:s-1:1")).toBeUndefined();
+    expect(tracker.getAlert("turn:s-2:1")).toBeDefined();
+    expect(tracker.getAlert(q.id)).toBeDefined();
+    host.emit("agent/disposed", { agent: { id: "s-2" } });
+    expect(tracker.size).toBe(0);
+    handle.dispose();
+  });
+
+  it("titles 缓存有界（maxTitles），超限淘汰最久未用标题", () => {
+    const tracker = new DshSessionAlerts();
+    const host = createFakeHost();
+    const handle = createDshSessionAlertsPlugin(host.ctx, tracker, { maxTitles: 2 });
+    for (const id of ["t-1", "t-2", "t-3"]) {
+      host.emit(
+        "session/event",
+        { id, header: { id, cwd: "I:\\t", origin: "main", delegationDepth: 0 } },
+        { type: "session/title", data: { title: `标题-${id}` } },
+      );
+    }
+    host.emit(
+      "session/event",
+      { id: "t-1", header: { id: "t-1", cwd: "I:\\t", origin: "main", delegationDepth: 0 } },
+      { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } },
+    );
+    expect(tracker.getAlert("turn:t-1:1")?.title).toBeUndefined();
+    host.emit(
+      "session/event",
+      { id: "t-3", header: { id: "t-3", cwd: "I:\\t", origin: "main", delegationDepth: 0 } },
+      { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } },
+    );
+    expect(tracker.getAlert("turn:t-3:1")?.title).toBe("标题-t-3");
+    handle.dispose();
   });
 });
