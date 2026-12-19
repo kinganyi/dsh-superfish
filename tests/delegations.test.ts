@@ -7,6 +7,11 @@ import { DelegationCoordinator } from "../src/app/delegation-coordinator.ts";
 import { M1DelegationsStore } from "../src/storage/m1-delegations-store.ts";
 import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
 import type { DelegationView, DelegationWakeupView } from "../src/domain/delegations.ts";
+import {
+  extractWriteScopesFromBody,
+  hasDelegationDirective,
+  isIndividualDelegationTargetMatcher,
+} from "../src/domain/delegation-intake.ts";
 
 type Listener = (...args: unknown[]) => unknown;
 
@@ -784,5 +789,672 @@ describe("ADR-2 thin delegation ledger", () => {
     const blockedDev = live(rig.handle, d1.delegationId);
     expect(blockedDev.status).toBe("blocked");
     expect(blockedDev.blockedReason).toBe("WAKEUP_OUTCOME_UNCERTAIN_ON_RESTART");
+  });
+});
+
+function steeringRoomId(rig: Rig): string {
+  const detail = expectOk(rig.handle.engine.getProjectDetail(rig.project.key), "project detail") as {
+    steeringRoom?: { roomId: string } | null;
+  };
+  if (!detail.steeringRoom) throw new Error("steering room missing");
+  return detail.steeringRoom.roomId;
+}
+
+interface PostOptions {
+  readonly actor?: string;
+  readonly kind?: "broadcast" | "handoff" | "status" | "decision";
+  readonly body: string;
+  readonly mentions?: string[];
+  readonly refs?: string[];
+  readonly threadId?: string;
+  readonly sessionUid?: string | null;
+  readonly botId?: string | null;
+  readonly hopCount?: number;
+  readonly deliveryDetail?: Record<string, unknown>;
+}
+
+async function postAndDispatch(rig: Rig, opts: PostOptions): Promise<{ messageId: string }> {
+  const raw = rig.handle.engine.postRoomMessage({
+    roomId: steeringRoomId(rig),
+    actor: opts.actor ?? "owner",
+    kind: opts.kind ?? "broadcast",
+    body: opts.body,
+    mentions: opts.mentions ?? [],
+    refs: opts.refs ?? [],
+    ...(opts.threadId ? { threadId: opts.threadId } : {}),
+    ...(opts.sessionUid !== undefined ? { sessionUid: opts.sessionUid } : {}),
+    ...(opts.botId !== undefined ? { botId: opts.botId } : {}),
+    ...(opts.hopCount !== undefined ? { hopCount: opts.hopCount } : {}),
+    deliveryDetail: opts.deliveryDetail ?? { senderOrigin: (opts.actor ?? "owner") === "owner" ? "human_owner" : "bot" },
+  });
+  const msg = expectOk(raw, "post room message") as { messageId: string };
+  await rig.handle.outbox.flush(raw.effects ?? []);
+  return msg;
+}
+
+function memberTarget(rig: Rig, which: "dev" | "verify") {
+  return which === "dev"
+    ? {
+        membershipId: rig.devMember.membershipId,
+        botId: rig.devBot.botId,
+        role: "leader",
+        streamId: rig.streamDev.streamId,
+        sessionUid: rig.devSession.sessionUid,
+        hostSessionId: rig.devSession.sessionId,
+        matchedBy: `member:${rig.devMember.membershipId}`,
+      }
+    : {
+        membershipId: rig.verifyMember.membershipId,
+        botId: rig.verifyBot.botId,
+        role: "leader",
+        streamId: rig.streamVerify.streamId,
+        sessionUid: rig.verifySession.sessionUid,
+        hostSessionId: rig.verifySession.sessionId,
+        matchedBy: `member:${rig.verifyMember.membershipId}`,
+      };
+}
+
+function delegationRowForMessage(rig: Rig, messageId: string): DelegationView[] {
+  const res = rig.handle.delegations.listDelegations({ projectId: rig.project.projectId });
+  const rows = expectOk(res, "list delegations") as DelegationView[];
+  return rows.filter((d) => d.sourceMessageId === messageId);
+}
+
+function simulateHostTurn(
+  rig: Rig,
+  input: { readonly hostSessionId: string; readonly requestId: string; readonly turn: number; readonly outcome: "completed" | "error" },
+): void {
+  const dispatcher = rig.handle.steeringDispatcher as unknown as {
+    handleHostSessionEvent: (notice: { sessionId: string; type: string; seq?: number; data: Record<string, unknown> }) => void;
+  };
+  dispatcher.handleHostSessionEvent({ sessionId: input.hostSessionId, type: "turn/start", seq: 101, data: { turn: input.turn } });
+  dispatcher.handleHostSessionEvent({
+    sessionId: input.hostSessionId,
+    type: "user/message",
+    seq: 102,
+    data: { source: { rpcId: input.requestId } },
+  });
+  dispatcher.handleHostSessionEvent({
+    sessionId: input.hostSessionId,
+    type: "turn/end",
+    seq: 103,
+    data:
+      input.outcome === "completed"
+        ? { turn: input.turn, reason: { kind: "completed" } }
+        : { turn: input.turn, reason: { kind: "error", error: { code: "TURN_CRASH", message: "synthetic turn crash" } } },
+  });
+}
+
+function requestIdForMembership(rig: Rig, messageId: string, membershipId: string): string {
+  const msg = expectOk(rig.handle.engine.getRoomMessage(messageId), "room message") as {
+    deliveryDetail: { targets?: Array<{ membershipId: string; requestId?: string }> };
+  };
+  const target = (msg.deliveryDetail.targets ?? []).find((t) => t.membershipId === membershipId);
+  if (!target?.requestId) throw new Error("target requestId missing");
+  return target.requestId;
+}
+
+describe("ADR-2 steering auto-intake wiring", () => {
+  it("deterministic directive heuristic: @mention names cannot fake a verb; only explicit write-scope labels are parsed", () => {
+    // A BOT whose display name itself contains a directive verb must not turn a greeting into work.
+    expect(hasDelegationDirective("@修复大师 你好")).toBe(false);
+    expect(hasDelegationDirective("@修复大师 今天辛苦了")).toBe(false);
+    expect(hasDelegationDirective("关于登录缺陷，大家怎么看？")).toBe(false);
+    // Real directive verbs (Chinese or English) outside the mention token are recognized.
+    expect(hasDelegationDirective("@修复大师 请修复登录缺陷")).toBe(true);
+    expect(hasDelegationDirective("Please fix the flaky build")).toBe(true);
+    expect(hasDelegationDirective("请负责回归测试并交付报告")).toBe(true);
+    // Only a clearly labelled line becomes write scopes; prose is never scraped.
+    expect(extractWriteScopesFromBody("请修复\n写面：src/a, tests/a")).toEqual(["src/a", "tests/a"]);
+    expect(extractWriteScopesFromBody("请修复 src/a 和 tests/a 的问题")).toEqual([]);
+    // Only individual seat matchers count (never all / role:* / stream:* / default_pm).
+    expect(isIndividualDelegationTargetMatcher("member:mem_1")).toBe(true);
+    expect(isIndividualDelegationTargetMatcher("bot:bot_1")).toBe(true);
+    expect(isIndividualDelegationTargetMatcher("bot_name:开发负责人")).toBe(true);
+    expect(isIndividualDelegationTargetMatcher("all")).toBe(false);
+    expect(isIndividualDelegationTargetMatcher("role:pm")).toBe(false);
+    expect(isIndividualDelegationTargetMatcher("role:leader")).toBe(false);
+    expect(isIndividualDelegationTargetMatcher("stream:stream_1")).toBe(false);
+    expect(isIndividualDelegationTargetMatcher("default_pm")).toBe(false);
+  });
+
+  it("auto-intake: only explicit individually-addressed owner/leader assignments create a delegation (deterministic rules)", async () => {
+    const rig = await createRig();
+    const e = rig.handle.engine;
+    const roomId = steeringRoomId(rig);
+    const listAll = () => {
+      const res = rig.handle.delegations.listDelegations({ projectId: rig.project.projectId });
+      return expectOk(res, "list delegations") as DelegationView[];
+    };
+
+    // Chit-chat that @-mentions a concrete member but carries no assignment directive → nothing.
+    await postAndDispatch(rig, { body: "谢谢 @开发 辛苦了", mentions: [`member:${rig.devMember.membershipId}`] });
+    // Broadcast @all, role-level mention, and the human default recipient (PM fallback) → nothing.
+    await postAndDispatch(rig, { body: "大家讨论一下这个方向", mentions: ["all"] });
+    await postAndDispatch(rig, { body: "请项目经理推进验收", mentions: ["role:pm"] });
+    await postAndDispatch(rig, { body: "请推进验收" });
+    // Engine-generated notices are never assignments even when the text looks directive.
+    await postAndDispatch(rig, {
+      body: "请修复构建并在完成后交付",
+      mentions: [`member:${rig.devMember.membershipId}`],
+      deliveryDetail: { senderOrigin: "human_owner", source: "patrol_followup" },
+    });
+    await tick(rig);
+    expect(listAll()).toHaveLength(0);
+    const promptsAfterNoise = rig.prompts.length;
+
+    // Explicit human-owner assignment to one concrete seat → one delegation written BEFORE dispatch.
+    const assigned = await postAndDispatch(rig, {
+      body: "请负责修复登录缺陷并交付证据。\n写面：src/auth, tests/auth",
+      mentions: [`member:${rig.devMember.membershipId}`],
+      refs: [rig.kr.krId],
+    });
+    expect(rig.prompts).toHaveLength(promptsAfterNoise + 1);
+    expect(rig.prompts.at(-1)!.hostSessionId).toBe(rig.devSession.sessionId);
+    let rows = delegationRowForMessage(rig, assigned.messageId);
+    expect(rows).toHaveLength(1);
+    const d = rows[0]!;
+    expect(d.status).toBe("queued"); // dispatch outcome event not yet pumped
+    expect(d.projectId).toBe(rig.project.projectId);
+    expect(d.streamId).toBe(rig.streamDev.streamId);
+    expect(d.krId).toBe(rig.kr.krId);
+    expect(d.krVersion).toBe(rig.kr.version);
+    expect(d.fromMembershipId).toBeNull();
+    expect(d.fromSessionUid).toBeNull();
+    expect(d.toMembershipId).toBe(rig.devMember.membershipId);
+    expect(d.toSessionUid).toBe(rig.devSession.sessionUid);
+    expect(d.writeScopes).toEqual(["src/auth", "tests/auth"]);
+    expect(d.dependsOn).toEqual([]);
+    expect(d.deliveryCondition).toContain("修复登录缺陷");
+    expect(d.resumeState.origin).toBe("steering_intake");
+    await tick(rig);
+    expect(live(rig.handle, d.delegationId).status).toBe("active");
+    expect(live(rig.handle, d.delegationId).attempts).toBe(0);
+    expect(rig.prompts).toHaveLength(promptsAfterNoise + 1);
+    expect(wakeups(rig.handle, d.delegationId)).toHaveLength(0);
+    expect(
+      expectOk(rig.handle.delegations.listTransitions(d.delegationId), "transitions").some(
+        (t) => t.cause === "assignment_dispatched" && t.fromStatus === "queued" && t.toStatus === "active",
+      ),
+    ).toBe(true);
+
+    // Replaying the same message (intake + dispatch outcome) never creates/overwrites a delegation.
+    await rig.handle.steeringDispatcher.dispatchSteeringMessage({
+      roomId,
+      messageId: assigned.messageId,
+      projectId: rig.project.projectId,
+    });
+    await tick(rig);
+    await tick(rig);
+    rows = delegationRowForMessage(rig, assigned.messageId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.delegationId).toBe(d.delegationId);
+    expect(rows[0]!.status).toBe("active");
+    expect(rows[0]!.attempts).toBe(0);
+    expect(wakeups(rig.handle, d.delegationId)).toHaveLength(0);
+
+    // Verified project PM/Leader BOT sender: explicit individual assignment still qualifies.
+    await postAndDispatch(rig, {
+      actor: "Dlg-PM",
+      kind: "handoff",
+      body: "请验证修复结果并交付复测结论",
+      mentions: [`member:${rig.verifyMember.membershipId}`],
+      sessionUid: rig.pmSession.sessionUid,
+      botId: rig.pmBot.botId,
+      hopCount: 1,
+    });
+    await tick(rig);
+    const leaderRows = delegationRowForMessage(rig, listAll()[1]!.sourceMessageId!);
+    expect(leaderRows).toHaveLength(1);
+    const fromLeader = leaderRows[0]!;
+    expect(fromLeader.fromMembershipId).toBe(rig.pmMember.membershipId);
+    expect(fromLeader.fromSessionUid).toBe(rig.pmSession.sessionUid);
+    expect(fromLeader.streamId).toBe(rig.streamVerify.streamId);
+    expect(fromLeader.krId).toBeNull();
+    expect(fromLeader.status).toBe("active");
+    expect(listAll()).toHaveLength(2);
+
+    // A BOT session that is NOT an active PM/Leader of this project cannot auto-create a ledger row.
+    const outsider = expectOk(e.createBot({ name: "Dlg-Outsider", whenText: "无关" }, "owner"), "outsider bot") as { botId: string };
+    const outsiderSess = expectOk(
+      e.upsertSession({ host: "dsh", sessionId: "dlg-outsider-session", botId: outsider.botId, title: "外部会话", status: "active", skipAutoMatch: true }),
+      "outsider sess",
+    ) as { sessionUid: string };
+    const probe = expectOk(
+      e.postRoomMessage({
+        roomId,
+        actor: "Dlg-Outsider",
+        kind: "handoff",
+        body: "请修复并交付",
+        mentions: [`member:${rig.devMember.membershipId}`],
+        sessionUid: outsiderSess.sessionUid,
+        botId: outsider.botId,
+        hopCount: 1,
+        deliveryStatus: "pending",
+        deliveryDetail: { senderOrigin: "bot" },
+        dispatch: false,
+      }),
+      "probe message",
+    ) as { messageId: string };
+    const denied = rig.handle.delegations.intakeSteeringAssignment({
+      projectId: rig.project.projectId,
+      senderKind: "bot",
+      targets: [memberTarget(rig, "dev")],
+      message: {
+        messageId: probe.messageId,
+        roomId,
+        actor: "Dlg-Outsider",
+        kind: "handoff",
+        body: "请修复并交付",
+        mentions: [`member:${rig.devMember.membershipId}`],
+        refs: [],
+        threadId: null,
+        sessionUid: outsiderSess.sessionUid,
+        botId: outsider.botId,
+        hopCount: 1,
+        deliveryDetail: { senderOrigin: "bot" },
+      },
+    });
+    expect(denied.eligible).toBe(false);
+    expect(denied.reason).toBe("sender_not_pm_or_leader");
+    expect(delegationRowForMessage(rig, probe.messageId)).toHaveLength(0);
+    expect(listAll()).toHaveLength(2);
+  });
+
+  it("auto-created delegation follows trusted KR facts: dispatch → active → waiting_validation → reject/rework wake → resubmit → owner accept → done", async () => {
+    const rig = await createRig();
+    const assigned = await postAndDispatch(rig, {
+      body: "请负责修复登录缺陷并交付证据",
+      mentions: [`member:${rig.devMember.membershipId}`],
+      refs: [rig.kr.krId],
+    });
+    const d = delegationRowForMessage(rig, assigned.messageId)[0]!;
+    await tick(rig);
+    expect(live(rig.handle, d.delegationId).status).toBe("active");
+    expect(rig.prompts).toHaveLength(1);
+    expect(rig.prompts[0]!.hostSessionId).toBe(rig.devSession.sessionId);
+
+    const delivery1 = submitLink(rig, "https://example.com/auto-intake-v1");
+    await tick(rig);
+    expect(live(rig.handle, d.delegationId).status).toBe("waiting_validation");
+    expect(live(rig.handle, d.delegationId).evidenceRef).toBe(delivery1);
+    expect(rig.prompts).toHaveLength(1);
+
+    // Existing owner rework fact (project.kr_delivery_rejected) → needs_rework + one wake to the
+    // ONE responsible session bound to the delegation (not a broadcast, not a room message).
+    expectOk(
+      rig.handle.engine.rejectKeyResultDelivery({
+        krId: rig.kr.krId,
+        deliveryId: delivery1,
+        projectKey: rig.project.key,
+        actorId: "owner",
+        actorKind: "human",
+        humanApprovalVerified: true,
+        note: "请按退回意见修复后重新交付",
+      }),
+      "owner reject",
+    );
+    await tick(rig);
+    expect(live(rig.handle, d.delegationId).status).toBe("needs_rework");
+    expect(rig.prompts).toHaveLength(2);
+    expect(rig.prompts[1]!.hostSessionId).toBe(rig.devSession.sessionId);
+    expect(rig.prompts[1]!.text).toContain("委托续做");
+    expect(wakeups(rig.handle, d.delegationId)).toHaveLength(1);
+    expect(live(rig.handle, d.delegationId).attempts).toBe(1);
+
+    // A rejected delivery cannot be superseded; a newer delivery for the same KR is accepted.
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    const delivery2 = submitLink(rig, "https://example.com/auto-intake-v2");
+    await tick(rig);
+    expect(live(rig.handle, d.delegationId).status).toBe("waiting_validation");
+    expect(live(rig.handle, d.delegationId).evidenceRef).toBe(delivery2);
+    expect(rig.prompts).toHaveLength(2);
+
+    expectOk(
+      rig.handle.engine.acceptKeyResultDelivery({
+        krId: rig.kr.krId,
+        deliveryId: delivery2,
+        projectKey: rig.project.key,
+        actorId: "owner",
+        actorKind: "human",
+        humanApprovalVerified: true,
+      }),
+      "owner accept",
+    );
+    await tick(rig);
+    expect(live(rig.handle, d.delegationId).status).toBe("done");
+    expect(live(rig.handle, d.delegationId).completedAt).toBeTruthy();
+    expect(rig.prompts).toHaveLength(2);
+    // Replay/idempotency after the terminal state: no resurrection, no extra wake.
+    await tick(rig);
+    rig.store.setEventCursor(0, new Date().toISOString());
+    await tick(rig);
+    expect(live(rig.handle, d.delegationId).status).toBe("done");
+    expect(rig.prompts).toHaveLength(2);
+  });
+
+  it("auto-created delegation fail-closed facts: dispatch failure, target turn failure receipt, completed receipt, owner stop", async () => {
+    const rig = await createRig();
+    // (a) dispatch failure → queued delegation blocks with DISPATCH_FAILED:<code>, never wakes.
+    rig.setPrompt(async (p) => ({
+      ok: false,
+      status: "unavailable",
+      code: "MODEL_UNAVAILABLE",
+      reason: "synthetic no model",
+      requestId: p.requestId,
+      hostSessionId: p.hostSessionId,
+    }));
+    const failing = await postAndDispatch(rig, {
+      body: "请修复构建脚本并交付补丁",
+      mentions: [`member:${rig.devMember.membershipId}`],
+    });
+    const dFail = delegationRowForMessage(rig, failing.messageId)[0]!;
+    expect(dFail.status).toBe("queued");
+    expect(rig.prompts).toHaveLength(1);
+    await tick(rig);
+    const blockedByDispatch = live(rig.handle, dFail.delegationId);
+    expect(blockedByDispatch.status).toBe("blocked");
+    expect(blockedByDispatch.blockedReason).toBe("DISPATCH_FAILED:MODEL_UNAVAILABLE");
+    expect(rig.prompts).toHaveLength(1);
+    expect(wakeups(rig.handle, dFail.delegationId)).toHaveLength(0);
+
+    // Restore healthy prompts.
+    rig.setPrompt(async (params) => ({
+      ok: true,
+      status: "queued",
+      requestId: params.requestId ?? "req",
+      hostSessionId: params.hostSessionId,
+    }));
+
+    // (b) successful target turn receipt is recorded as a fact without any extra prompt.
+    const completedMsg = await postAndDispatch(rig, {
+      body: "请修复登录页并交付结果",
+      mentions: [`member:${rig.devMember.membershipId}`],
+    });
+    const dOk = delegationRowForMessage(rig, completedMsg.messageId)[0]!;
+    await tick(rig);
+    expect(live(rig.handle, dOk.delegationId).status).toBe("active");
+    expect(rig.prompts).toHaveLength(2);
+    const reqOk = requestIdForMembership(rig, completedMsg.messageId, rig.devMember.membershipId);
+    simulateHostTurn(rig, { hostSessionId: rig.devSession.sessionId, requestId: reqOk, turn: 11, outcome: "completed" });
+    await tick(rig);
+    const afterCompleted = live(rig.handle, dOk.delegationId);
+    expect(afterCompleted.status).toBe("active");
+    expect(afterCompleted.resumeState.lastReceiptStatus).toBe("delivered");
+    expect(rig.prompts).toHaveLength(2);
+    expect(
+      expectOk(rig.handle.delegations.listTransitions(dOk.delegationId), "transitions").some(
+        (t) => t.cause === "target_receipt_confirmed" && t.fromStatus === "active" && t.toStatus === "active",
+      ),
+    ).toBe(true);
+
+    // (c) failed target turn receipt → blocked TARGET_RECEIPT_FAILED:<code>, never re-prompts.
+    const crashedMsg = await postAndDispatch(rig, {
+      body: "请排查构建缓存问题并交付说明",
+      mentions: [`member:${rig.devMember.membershipId}`],
+    });
+    const dCrash = delegationRowForMessage(rig, crashedMsg.messageId)[0]!;
+    await tick(rig);
+    expect(live(rig.handle, dCrash.delegationId).status).toBe("active");
+    expect(rig.prompts).toHaveLength(3);
+    const reqCrash = requestIdForMembership(rig, crashedMsg.messageId, rig.devMember.membershipId);
+    simulateHostTurn(rig, { hostSessionId: rig.devSession.sessionId, requestId: reqCrash, turn: 12, outcome: "error" });
+    await tick(rig);
+    const afterCrash = live(rig.handle, dCrash.delegationId);
+    expect(afterCrash.status).toBe("blocked");
+    expect(afterCrash.blockedReason).toBe("TARGET_RECEIPT_FAILED:TURN_CRASH");
+    expect(rig.prompts).toHaveLength(3);
+    expect(wakeups(rig.handle, dCrash.delegationId)).toHaveLength(0);
+
+    // (d) owner "stop" is final: replaying the source message never resurrects/overwrites it.
+    expectOk(rig.handle.delegations.cancelDelegation(dCrash.delegationId, "owner_stop"), "owner stop");
+    await rig.handle.steeringDispatcher.dispatchSteeringMessage({
+      roomId: steeringRoomId(rig),
+      messageId: crashedMsg.messageId,
+      projectId: rig.project.projectId,
+    });
+    await tick(rig);
+    expect(live(rig.handle, dCrash.delegationId).status).toBe("cancelled");
+    expect(delegationRowForMessage(rig, crashedMsg.messageId)).toHaveLength(1);
+  });
+
+  it("auto-created delegation fail-closed: remote seat, paused project, revoked membership, unbound session, cross-project", async () => {
+    // (a) remote membership intake → row recorded then blocked (local-only coordinator never wakes it).
+    {
+      const rig = await createRig();
+      const node = expectOk(
+        rig.handle.engine.createRuntimeNode({ name: "dlg-remote-node", host: "100.64.0.10", sshUser: "tester" }, "owner"),
+        "create runtime node",
+      ) as { nodeId: string };
+      expectOk(rig.handle.engine.setMembershipRuntimeNode(rig.devMember.membershipId, node.nodeId, "owner"), "bind remote");
+      const probe = expectOk(
+        rig.handle.engine.postRoomMessage({
+          roomId: steeringRoomId(rig),
+          actor: "owner",
+          kind: "broadcast",
+          body: "请修复远端构建并交付日志",
+          mentions: [`member:${rig.devMember.membershipId}`],
+          deliveryStatus: "pending",
+          deliveryDetail: { senderOrigin: "human_owner" },
+          dispatch: false,
+        }),
+        "remote probe message",
+      ) as { messageId: string };
+      const res = rig.handle.delegations.intakeSteeringAssignment({
+        projectId: rig.project.projectId,
+        senderKind: "human",
+        targets: [memberTarget(rig, "dev")],
+        message: {
+          messageId: probe.messageId,
+          roomId: steeringRoomId(rig),
+          actor: "owner",
+          kind: "broadcast",
+          body: "请修复远端构建并交付日志",
+          mentions: [`member:${rig.devMember.membershipId}`],
+          refs: [],
+          threadId: null,
+          sessionUid: null,
+          botId: null,
+          hopCount: 0,
+          deliveryDetail: { senderOrigin: "human_owner" },
+        },
+      });
+      expect(res.eligible).toBe(true);
+      expect(res.accepted).toHaveLength(1);
+      expect(res.accepted[0]!.status).toBe("blocked");
+      const remoteRow = live(rig.handle, res.accepted[0]!.delegationId);
+      expect(remoteRow.blockedReason).toBe("RESPONSIBLE_MEMBERSHIP_REMOTE_UNSUPPORTED");
+      expect(rig.prompts).toHaveLength(0);
+      expect(wakeups(rig.handle, remoteRow.delegationId)).toHaveLength(0);
+    }
+    // (b) wake gate re-checks live runtime location: seat moved remote after creation → blocked, no prompt.
+    {
+      const rig = await createRig();
+      const { d1, d2 } = createDevAndVerifyDelegations(rig);
+      const delivery = submitLink(rig, "https://example.com/remote-gate-v1");
+      await tick(rig);
+      expect(rig.prompts).toHaveLength(1); // verifier wake
+      const node = expectOk(
+        rig.handle.engine.createRuntimeNode({ name: "dlg-remote-node-2", host: "100.64.0.11", sshUser: "tester" }, "owner"),
+        "create runtime node 2",
+      ) as { nodeId: string };
+      expectOk(rig.handle.engine.setMembershipRuntimeNode(rig.devMember.membershipId, node.nodeId, "owner"), "bind remote 2");
+      expectOk(
+        rig.handle.delegations.recordValidationOutcome({
+          delegationId: d2.delegationId,
+          result: "failed",
+          krId: rig.kr.krId,
+          deliveryId: delivery,
+          note: "fail after moving remote",
+        }),
+        "validation failed while remote",
+      );
+      await tick(rig);
+      const blocked = live(rig.handle, d1.delegationId);
+      expect(blocked.status).toBe("blocked");
+      expect(blocked.blockedReason).toBe("RESPONSIBLE_MEMBERSHIP_REMOTE_UNSUPPORTED");
+      expect(rig.prompts).toHaveLength(1);
+    }
+    // (c) paused project → rework wake for auto-created delegation blocked PROJECT_PAUSED, no prompt.
+    {
+      const rig = await createRig();
+      const assigned = await postAndDispatch(rig, {
+        body: "请修复结算对账缺陷并交付证据",
+        mentions: [`member:${rig.devMember.membershipId}`],
+        refs: [rig.kr.krId],
+      });
+      const d = delegationRowForMessage(rig, assigned.messageId)[0]!;
+      await tick(rig);
+      const delivery = submitLink(rig, "https://example.com/paused-auto-v1");
+      await tick(rig);
+      expect(live(rig.handle, d.delegationId).status).toBe("waiting_validation");
+      expectOk(rig.handle.engine.updateProject(rig.project.key, { status: "paused" }, "owner"), "pause project");
+      expectOk(
+        rig.handle.engine.rejectKeyResultDelivery({
+          krId: rig.kr.krId,
+          deliveryId: delivery,
+          projectKey: rig.project.key,
+          actorId: "owner",
+          actorKind: "human",
+          humanApprovalVerified: true,
+          note: "暂停期间退回",
+        }),
+        "reject while paused",
+      );
+      await tick(rig);
+      const blocked = live(rig.handle, d.delegationId);
+      expect(blocked.status).toBe("blocked");
+      expect(blocked.blockedReason).toBe("PROJECT_PAUSED");
+      expect(rig.prompts).toHaveLength(1);
+      expect(wakeups(rig.handle, d.delegationId).some((w) => w.status === "dispatched")).toBe(false);
+    }
+    // (d) revoked responsible membership blocks the auto-created delegation; later rework fact never wakes it.
+    {
+      const rig = await createRig();
+      const assigned = await postAndDispatch(rig, {
+        body: "请修复权限校验缺陷并交付证据",
+        mentions: [`member:${rig.devMember.membershipId}`],
+        refs: [rig.kr.krId],
+      });
+      const d = delegationRowForMessage(rig, assigned.messageId)[0]!;
+      await tick(rig);
+      const delivery = submitLink(rig, "https://example.com/revoked-auto-v1");
+      await tick(rig);
+      expectOk(rig.handle.engine.removeProjectMembership(rig.project.key, rig.devMember.membershipId, "owner"), "revoke dev seat");
+      await tick(rig);
+      let row = live(rig.handle, d.delegationId);
+      expect(row.status).toBe("blocked");
+      expect(row.blockedReason).toBe("RESPONSIBLE_MEMBERSHIP_INACTIVE");
+      expectOk(
+        rig.handle.engine.rejectKeyResultDelivery({
+          krId: rig.kr.krId,
+          deliveryId: delivery,
+          projectKey: rig.project.key,
+          actorId: "owner",
+          actorKind: "human",
+          humanApprovalVerified: true,
+          note: "撤权后退回",
+        }),
+        "reject after revoke",
+      );
+      await tick(rig);
+      row = live(rig.handle, d.delegationId);
+      expect(row.status).toBe("blocked");
+      expect(rig.prompts).toHaveLength(1);
+      expect(wakeups(rig.handle, d.delegationId)).toHaveLength(0);
+    }
+    // (e) unbound session → no delegation created (dispatch reports the existing NO_BOUND_SESSION receipt).
+    // (f) cross-project target membership → intake rejects MEMBERSHIP_PROJECT_MISMATCH, no row.
+    {
+      const rig = await createRig();
+      const e = rig.handle.engine;
+      const extraStream = expectOk(
+        e.createStream({ projectKey: rig.project.key, name: "无绑定线", weight: 5, actorId: "owner" }),
+        "extra stream",
+      ) as { streamId: string };
+      const extraSess = expectOk(
+        e.upsertSession({ host: "dsh", sessionId: "dlg-unbound-session", botId: rig.verifyBot.botId, title: "临时席位", status: "active", skipAutoMatch: true }),
+        "extra session",
+      ) as { sessionUid: string };
+      const extraMember = expectOk(
+        e.provisionProjectRole({
+          projectKey: rig.project.key,
+          botId: rig.verifyBot.botId,
+          role: "leader",
+          streamId: extraStream.streamId,
+          sessionUid: extraSess.sessionUid,
+          sessionTitle: "临时席位",
+          assignedBy: "owner",
+        }),
+        "extra member",
+      ) as { membershipId: string };
+      const controlDb = (e as unknown as {
+        storage: { controlDb: { prepare: (s: string) => { run: (...a: unknown[]) => unknown } } };
+      }).storage.controlDb;
+      controlDb.prepare("UPDATE sf_project_memberships SET session_uid = NULL WHERE membership_id = ?").run(extraMember.membershipId);
+      const unboundMsg = await postAndDispatch(rig, {
+        body: "请修复未绑定席位的任务",
+        mentions: [`member:${extraMember.membershipId}`],
+      });
+      await tick(rig);
+      expect(delegationRowForMessage(rig, unboundMsg.messageId)).toHaveLength(0);
+      expect(rig.prompts).toHaveLength(0);
+      const unboundReceipt = expectOk(e.getRoomMessage(unboundMsg.messageId), "unbound room message") as {
+        deliveryDetail: { targets?: Array<{ code?: string; status?: string }> };
+      };
+      expect(unboundReceipt.deliveryDetail.targets?.[0]?.code).toBe("NO_BOUND_SESSION");
+
+      // Cross-project membership passed programmatically to the coordinator must be rejected.
+      const project2 = expectOk(e.createProject({ name: "另一个项目-自动建档", type: "code" }, "owner"), "project2") as { projectId: string; key: string };
+      const stream2 = expectOk(e.createStream({ projectKey: project2.key, name: "二线", weight: 100, actorId: "owner" }), "stream2") as { streamId: string };
+      const sess2 = expectOk(e.upsertSession({ host: "dsh", sessionId: "dlg-p2-auto", botId: rig.verifyBot.botId, title: "二项目会话", status: "active", skipAutoMatch: true }), "p2 session") as { sessionUid: string };
+      const member2 = expectOk(
+        e.provisionProjectRole({ projectKey: project2.key, botId: rig.verifyBot.botId, role: "leader", streamId: stream2.streamId, sessionUid: sess2.sessionUid, sessionTitle: "二项目会话", assignedBy: "owner" }),
+        "p2 member",
+      ) as { membershipId: string };
+      const probe = expectOk(
+        e.postRoomMessage({
+          roomId: steeringRoomId(rig),
+          actor: "owner",
+          body: "请修复跨项目缺陷",
+          mentions: [`member:${member2.membershipId}`],
+          deliveryStatus: "pending",
+          deliveryDetail: { senderOrigin: "human_owner" },
+          dispatch: false,
+        }),
+        "cross project probe",
+      ) as { messageId: string };
+      const cross = rig.handle.delegations.intakeSteeringAssignment({
+        projectId: rig.project.projectId,
+        senderKind: "human",
+        targets: [{
+          membershipId: member2.membershipId,
+          botId: rig.verifyBot.botId,
+          role: "leader",
+          streamId: stream2.streamId,
+          sessionUid: sess2.sessionUid,
+          hostSessionId: "dlg-p2-auto",
+          matchedBy: `member:${member2.membershipId}`,
+        }],
+        message: {
+          messageId: probe.messageId,
+          roomId: steeringRoomId(rig),
+          actor: "owner",
+          kind: "broadcast",
+          body: "请修复跨项目缺陷",
+          mentions: [`member:${member2.membershipId}`],
+          refs: [],
+          threadId: null,
+          sessionUid: null,
+          botId: null,
+          hopCount: 0,
+          deliveryDetail: { senderOrigin: "human_owner" },
+        },
+      });
+      expect(cross.eligible).toBe(true);
+      expect(cross.accepted).toHaveLength(0);
+      expect(cross.rejected).toEqual([{ membershipId: member2.membershipId, code: "MEMBERSHIP_PROJECT_MISMATCH" }]);
+      expect(delegationRowForMessage(rig, probe.messageId)).toHaveLength(0);
+    }
   });
 });

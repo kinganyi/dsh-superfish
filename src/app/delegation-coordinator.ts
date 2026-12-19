@@ -43,6 +43,15 @@ import {
   type DelegationView,
   type DelegationWakeupView,
 } from "../domain/delegations.ts";
+import {
+  classifyDelegationIntake,
+  type DelegationIntakeSenderRole,
+  type DelegationIntakeTarget,
+  type SteeringAssignmentDispatchOutcome,
+  type SteeringAssignmentIntakeRequest,
+  type SteeringAssignmentIntakeResult,
+  type SteeringTargetReceiptObservation,
+} from "../domain/delegation-intake.ts";
 import type { M1DelegationsStore, DelegationWakeContext } from "../storage/m1-delegations-store.ts";
 
 export interface DelegationPromptParams {
@@ -478,6 +487,246 @@ export class DelegationCoordinator {
     } catch (err) {
       return errResult("DELEGATION_CREATE_FAILED", err instanceof Error ? err.message : String(err));
     }
+  }
+
+  // ── Steering assignment intake (automatic delegation ledger wiring) ────────────────────────
+
+  /**
+   * Deterministic auto-intake called by `SteeringDispatcher.dispatchSteeringMessage` AFTER the
+   * existing recipient resolution + hop-limit / explicit-`none` guards and BEFORE any prompt is
+   * delivered ("write the ledger first, then dispatch"). It never changes who is messaged:
+   * the dispatcher still delivers exactly its own resolution.targets through its own channels.
+   *
+   * Only a message passing the pure strong-intent gates in `domain/delegation-intake.ts` creates
+   * rows (human owner or verified project PM/Leader sender + individually addressed active seats
+   * + a deterministic directive). Binding failures (unbound session, cross-project seat, stale
+   * session binding, retired/achieved KR …) are returned as `rejected` and create nothing.
+   *
+   * Idempotency: the stable key is the existing `buildDelegationIdempotencyKey` over
+   * (project, source_message_id, to_membership, stream, KR, version, delivery condition), so a
+   * replayed message returns the existing row untouched — a cancelled/done delegation is never
+   * resurrected or overwritten. Remote seats are recorded then blocked fail-closed because the
+   * coordinator can only deliver through the local DSH `promptSession` path.
+   */
+  intakeSteeringAssignment(input: SteeringAssignmentIntakeRequest): SteeringAssignmentIntakeResult {
+    const projectId = asStr(input?.projectId);
+    if (!projectId) return { eligible: false, reason: "invalid_project", accepted: [], rejected: [] };
+    const rawMessage = input.message;
+    const messageId = asStr(rawMessage?.messageId);
+    const body = typeof rawMessage?.body === "string" ? rawMessage.body : "";
+    if (!messageId || !body.trim()) {
+      return { eligible: false, reason: "invalid_message", accepted: [], rejected: [] };
+    }
+
+    let senderRole: DelegationIntakeSenderRole = "unknown";
+    let fromMembershipId: string | null = null;
+    if (input.senderKind === "human") {
+      senderRole = "owner";
+    } else if (input.senderKind === "bot") {
+      const senderSessionUid = asStr(rawMessage.sessionUid);
+      if (senderSessionUid) {
+        const senderMembership = this.store.findActiveMembershipBySessionUid(projectId, senderSessionUid);
+        if (senderMembership) {
+          fromMembershipId = senderMembership.membershipId;
+          senderRole =
+            senderMembership.role === "pm" || senderMembership.role === "leader" || senderMembership.role === "worker"
+              ? senderMembership.role
+              : "unknown";
+        }
+      }
+    }
+
+    const snapshot = {
+      messageId,
+      roomId: asStr(rawMessage.roomId) ?? "",
+      actor: asStr(rawMessage.actor) ?? "",
+      kind: asStr(rawMessage.kind) ?? "",
+      body,
+      mentions: Array.isArray(rawMessage.mentions)
+        ? rawMessage.mentions.filter((x): x is string => typeof x === "string")
+        : [],
+      refs: Array.isArray(rawMessage.refs)
+        ? rawMessage.refs.filter((x): x is string => typeof x === "string")
+        : [],
+      threadId: asStr(rawMessage.threadId),
+      sessionUid: asStr(rawMessage.sessionUid),
+      botId: asStr(rawMessage.botId),
+      hopCount: typeof rawMessage.hopCount === "number" ? rawMessage.hopCount : 0,
+      deliveryDetail:
+        rawMessage.deliveryDetail && typeof rawMessage.deliveryDetail === "object"
+          ? rawMessage.deliveryDetail
+          : {},
+    };
+    const targets: DelegationIntakeTarget[] = (Array.isArray(input.targets) ? input.targets : [])
+      .filter((t): t is DelegationIntakeTarget => typeof t === "object" && t !== null)
+      .map((t) => ({
+        membershipId: typeof t.membershipId === "string" ? t.membershipId.trim() : "",
+        botId: typeof t.botId === "string" ? t.botId : "",
+        role: typeof t.role === "string" ? t.role : "",
+        streamId: asStr(t.streamId),
+        sessionUid: asStr(t.sessionUid),
+        hostSessionId: asStr(t.hostSessionId),
+        matchedBy: typeof t.matchedBy === "string" ? t.matchedBy : "",
+      }))
+      .filter((t) => t.membershipId.length > 0);
+    const explicitWriteScopes = Array.isArray(input.writeScopes)
+      ? input.writeScopes.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+      : null;
+    const classification = classifyDelegationIntake({
+      senderKind: input.senderKind,
+      senderRole,
+      message: snapshot,
+      targets,
+      ...(explicitWriteScopes && explicitWriteScopes.length > 0 ? { explicitWriteScopes } : {}),
+    });
+    if (!classification.eligible) {
+      return { eligible: false, reason: classification.reason, accepted: [], rejected: [] };
+    }
+
+    // KR binding comes ONLY from explicit structured `refs` pointing at a KR of THIS project and
+    // exactly one distinct KR; multiple/unknown refs leave krId null (never guessed from prose).
+    const krIds = new Set<string>();
+    for (const rawRef of snapshot.refs) {
+      const ref = rawRef.trim();
+      if (!ref) continue;
+      const candidate = ref.startsWith("kr:") ? ref.slice(3).trim() : ref;
+      if (!candidate) continue;
+      const kr = this.store.getKrState(candidate);
+      if (kr && kr.projectId === projectId) krIds.add(kr.krId);
+    }
+    let krId: string | null = null;
+    let krVersion: number | null = null;
+    if (krIds.size === 1) {
+      krId = [...krIds][0]!;
+      krVersion = this.store.getKrState(krId)?.version ?? null;
+    }
+
+    const deliveryCondition = body.trim().slice(0, 500);
+    const accepted: Array<{ readonly delegationId: string; readonly status: DelegationStatus }> = [];
+    const rejected: Array<{ readonly membershipId: string; readonly code: string }> = [];
+    for (const target of classification.targets) {
+      const created = this.createDelegation({
+        projectId,
+        ...(krId && krVersion !== null ? { krId, krVersion } : {}),
+        streamId: target.streamId ?? null,
+        fromMembershipId,
+        fromSessionUid: input.senderKind === "bot" ? snapshot.sessionUid : null,
+        toMembershipId: target.membershipId,
+        ...(target.sessionUid ? { toSessionUid: target.sessionUid } : {}),
+        dependsOn: [],
+        writeScopes: [...classification.writeScopes],
+        sourceMessageId: messageId,
+        deliveryCondition,
+        resumeState: {
+          origin: "steering_intake",
+          sourceRoomId: snapshot.roomId || null,
+          sourceThreadId: snapshot.threadId,
+          matchedBy: target.matchedBy,
+          senderKind: input.senderKind,
+        },
+      });
+      if (!created.ok) {
+        rejected.push({ membershipId: target.membershipId, code: created.code });
+        continue;
+      }
+      let d = created.data;
+      const membership = this.store.getMembershipState(target.membershipId);
+      if (membership?.runtimeNodeId && !isDelegationTerminal(d.status) && d.status !== "blocked") {
+        // Fail closed: the coordinator's only delivery port is the LOCAL DSH promptSession; a
+        // remote-station seat must never be woken locally or fall back to another session.
+        this.blockDelegation(d, "RESPONSIBLE_MEMBERSHIP_REMOTE_UNSUPPORTED", {
+          now: this.nowIso(),
+          detail: { membershipId: target.membershipId, runtimeNodeId: membership.runtimeNodeId, stage: "intake" },
+        });
+        d = this.store.getDelegation(d.delegationId) ?? d;
+      }
+      accepted.push({ delegationId: d.delegationId, status: d.status });
+    }
+    return { eligible: true, reason: classification.reason, accepted, rejected };
+  }
+
+  /**
+   * Record the dispatcher's per-target delivery receipts as one trusted, hash-chained event.
+   * The ledger is updated only when the pump consumes the event (same model as KR/validation
+   * facts). No event is emitted when no non-terminal delegation references this message.
+   */
+  recordAssignmentDispatchOutcome(input: SteeringAssignmentDispatchOutcome): { readonly recorded: boolean; readonly eventId?: string } {
+    const projectId = asStr(input?.projectId);
+    const messageId = asStr(input?.messageId);
+    if (!projectId || !messageId) return { recorded: false };
+    const rawTargets = Array.isArray(input.targets) ? input.targets : [];
+    const targets = rawTargets
+      .filter((t): t is NonNullable<typeof t> => typeof t === "object" && t !== null)
+      .map((t) => ({
+        membershipId: asStr(t.membershipId) ?? "",
+        status: asStr(t.status) ?? "failed",
+        ...(asStr(t.code) ? { code: asStr(t.code) } : {}),
+        ...(asStr(t.reason) ? { reason: asStr(t.reason)!.slice(0, 300) } : {}),
+        ...(asStr(t.requestId) ? { requestId: asStr(t.requestId) } : {}),
+      }))
+      .filter((t) => t.membershipId.length > 0);
+    if (targets.length === 0) return { recorded: false };
+    const related = this.store
+      .listDelegations({ projectId, nonTerminalOnly: true })
+      .filter((d) => d.sourceMessageId === messageId);
+    if (related.length === 0) return { recorded: false };
+    const roomId = asStr(input.roomId);
+    const emitted = this.emitEvent({
+      type: "delegation.assignment_dispatched",
+      actor: { kind: "plugin", id: "delegation-coordinator" },
+      subject: { kind: "room_message", id: messageId },
+      payload: { projectId, messageId, ...(roomId ? { roomId } : {}), targets },
+      refs: [
+        { kind: "project", id: projectId },
+        { kind: "room_message", id: messageId },
+        ...related.map((d) => ({ kind: "delegation", id: d.delegationId })),
+      ],
+      traceId: nextId("trace"),
+    });
+    return emitted ? { recorded: true, eventId: emitted.eventId } : { recorded: false };
+  }
+
+  /**
+   * Record a terminal local target receipt observed by the existing `SteeringDispatcher` outcome
+   * tracker (host turn/end). Also event-sourced: the pump blocks the delegation on a failed /
+   * unavailable target turn or refreshes it on a completed one; it never re-prompts anyone.
+   */
+  recordTargetReceipt(input: SteeringTargetReceiptObservation): { readonly recorded: boolean; readonly eventId?: string } {
+    const messageId = asStr(input?.messageId);
+    const membershipId = asStr(input?.membershipId);
+    const status = asStr(input?.status);
+    if (!messageId || !membershipId || !status) return { recorded: false };
+    const related = this.store
+      .listDelegations({ nonTerminalOnly: true })
+      .filter((d) => d.sourceMessageId === messageId && d.toMembershipId === membershipId);
+    if (related.length === 0) return { recorded: false };
+    const projectId = related[0]!.projectId;
+    const runStage = asStr(input.runStage);
+    const code = asStr(input.code);
+    const reason = asStr(input.reason);
+    const requestId = asStr(input.requestId);
+    const emitted = this.emitEvent({
+      type: "delegation.target_receipt",
+      actor: { kind: "plugin", id: "delegation-coordinator" },
+      subject: { kind: "room_message", id: messageId },
+      payload: {
+        projectId,
+        messageId,
+        membershipId,
+        status,
+        ...(runStage ? { runStage } : {}),
+        ...(code ? { code } : {}),
+        ...(reason ? { reason: reason.slice(0, 300) } : {}),
+        ...(requestId ? { requestId } : {}),
+      },
+      refs: [
+        { kind: "project", id: projectId },
+        { kind: "room_message", id: messageId },
+        ...related.map((d) => ({ kind: "delegation", id: d.delegationId })),
+      ],
+      traceId: nextId("trace"),
+    });
+    return emitted ? { recorded: true, eventId: emitted.eventId } : { recorded: false };
   }
 
   /**
@@ -1087,6 +1336,137 @@ export class DelegationCoordinator {
         return;
       }
 
+      case "delegation.assignment_dispatched": {
+        const messageId = asStr(p.messageId);
+        if (!messageId) return;
+        const projectId = asStr(p.projectId);
+        const rawTargets = Array.isArray(p.targets) ? p.targets : [];
+        for (const raw of rawTargets) {
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+          const rec = raw as Record<string, unknown>;
+          const membershipId = asStr(rec.membershipId);
+          if (!membershipId) continue;
+          const dispatchStatus = asStr(rec.status) ?? "failed";
+          const code = asStr(rec.code);
+          const requestId = asStr(rec.requestId);
+          const succeeded = dispatchStatus === "queued" || dispatchStatus === "delivered";
+          const matches = this.store
+            .listDelegations({ ...(projectId ? { projectId } : {}), nonTerminalOnly: true })
+            .filter((d) => d.sourceMessageId === messageId && d.toMembershipId === membershipId);
+          for (const m of matches) {
+            const d = this.store.getDelegation(m.delegationId);
+            if (!d || isDelegationTerminal(d.status)) continue;
+            if (succeeded) {
+              // The assignment was accepted by the target session: queued -> active. Never re-wake
+              // (the dispatcher already delivered the one prompt) and never un-block a remote seat.
+              if (d.status !== "queued") continue;
+              const patched = this.store.patchDelegation(
+                d.delegationId,
+                d.rowVersion,
+                {
+                  status: "active",
+                  lastEventId: ev.eventId,
+                  resumeState: {
+                    ...d.resumeState,
+                    lastDispatchStatus: dispatchStatus,
+                    lastDispatchAt: ev.ts,
+                    lastDispatchRequestId: requestId ?? null,
+                    lastDispatchCode: null,
+                  },
+                },
+                now,
+              );
+              if (patched) {
+                this.store.recordTransition({
+                  delegationId: d.delegationId,
+                  transitionKey: `${d.delegationId}|${ev.eventId}|assignment_dispatched`,
+                  cause: "assignment_dispatched",
+                  eventId: ev.eventId,
+                  eventSeq: ev.seq,
+                  fromStatus: d.status,
+                  toStatus: "active",
+                  detail: { dispatchStatus, requestId: requestId ?? null },
+                  createdAt: now,
+                });
+              }
+            } else if (d.status === "queued" || d.status === "active") {
+              this.blockDelegation(d, `DISPATCH_FAILED:${code ?? dispatchStatus}`, {
+                now,
+                eventId: ev.eventId,
+                eventSeq: ev.seq,
+                detail: { dispatchStatus, code: code ?? null, reason: asStr(rec.reason) ?? "" },
+              });
+            }
+          }
+        }
+        return;
+      }
+
+      case "delegation.target_receipt": {
+        const messageId = asStr(p.messageId);
+        const membershipId = asStr(p.membershipId);
+        if (!messageId || !membershipId) return;
+        const projectId = asStr(p.projectId);
+        const receiptStatus = asStr(p.status) ?? "";
+        const code = asStr(p.code);
+        const delivered = receiptStatus === "delivered";
+        const failed = receiptStatus === "failed" || receiptStatus === "unavailable";
+        if (!delivered && !failed) return;
+        const requestId = asStr(p.requestId);
+        const matches = this.store
+          .listDelegations({ ...(projectId ? { projectId } : {}), nonTerminalOnly: true })
+          .filter((d) => d.sourceMessageId === messageId && d.toMembershipId === membershipId);
+        for (const m of matches) {
+          const d = this.store.getDelegation(m.delegationId);
+          if (!d || isDelegationTerminal(d.status)) continue;
+          if (delivered) {
+            if (d.status !== "queued" && d.status !== "active") continue;
+            const nextStatus: DelegationStatus = d.status === "queued" ? "active" : d.status;
+            const patched = this.store.patchDelegation(
+              d.delegationId,
+              d.rowVersion,
+              {
+                ...(nextStatus !== d.status ? { status: nextStatus } : {}),
+                lastEventId: ev.eventId,
+                resumeState: {
+                  ...d.resumeState,
+                  lastReceiptStatus: receiptStatus,
+                  lastReceiptAt: ev.ts,
+                  lastReceiptRequestId: requestId ?? null,
+                },
+              },
+              now,
+            );
+            if (patched) {
+              this.store.recordTransition({
+                delegationId: d.delegationId,
+                transitionKey: `${d.delegationId}|${ev.eventId}|target_receipt_confirmed`,
+                cause: "target_receipt_confirmed",
+                eventId: ev.eventId,
+                eventSeq: ev.seq,
+                fromStatus: d.status,
+                toStatus: nextStatus,
+                detail: { receiptStatus, requestId: requestId ?? null, runStage: asStr(p.runStage) ?? null },
+                createdAt: now,
+              });
+            }
+          } else if (d.status === "queued" || d.status === "active") {
+            this.blockDelegation(d, `TARGET_RECEIPT_FAILED:${code ?? receiptStatus}`, {
+              now,
+              eventId: ev.eventId,
+              eventSeq: ev.seq,
+              detail: {
+                receiptStatus,
+                code: code ?? null,
+                reason: asStr(p.reason) ?? "",
+                requestId: requestId ?? null,
+              },
+            });
+          }
+        }
+        return;
+      }
+
       case "project.membership_removed": {
         const membershipId = subjectId ?? asStr(p.membershipId);
         if (!membershipId) return;
@@ -1388,6 +1768,7 @@ export class DelegationCoordinator {
     if (!ctx.membership) return { ok: false, code: "RESPONSIBLE_MEMBERSHIP_NOT_FOUND", retryable: false };
     if (ctx.membership.status !== "active") return { ok: false, code: "RESPONSIBLE_MEMBERSHIP_INACTIVE", retryable: false };
     if (ctx.membership.projectId !== d.projectId) return { ok: false, code: "RESPONSIBLE_MEMBERSHIP_PROJECT_MISMATCH", retryable: false };
+    if (ctx.membership.runtimeNodeId) return { ok: false, code: "RESPONSIBLE_MEMBERSHIP_REMOTE_UNSUPPORTED", retryable: false };
     if (d.streamId && ctx.membership.streamId !== d.streamId) return { ok: false, code: "RESPONSIBLE_MEMBERSHIP_STREAM_MISMATCH", retryable: false };
     if (!d.toSessionUid) return { ok: false, code: "NO_RESPONSIBLE_SESSION", retryable: false };
     if (ctx.membership.sessionUid !== d.toSessionUid) return { ok: false, code: "RESPONSIBLE_SESSION_CHANGED", retryable: false };
