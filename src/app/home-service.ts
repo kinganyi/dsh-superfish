@@ -78,6 +78,7 @@ export class HomeService {
       combined.throwIfAborted();
       const reply = await inquireCompanion({
         ...this.deps, signal: combined, modelRef, allowContext, identity: { id, createdAt },
+        delivery: input.delivery,
         localRecords: () => this.store.ownerRecall(text),
         records, history, text, origin: origin ?? undefined,
         includeLocalHistory: input.includeLocalHistory === true,

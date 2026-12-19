@@ -14,9 +14,9 @@ const started = Promise.withResolvers();
 const cancelled = Promise.withResolvers();
 const llm = {
   isModelInCatalog: (provider, model) => provider === "test" && ["one", "two"].includes(model),
-  async *stream({ provider, model, messages, signal }) {
+  async *stream({ provider, model, system, messages, signal }) {
     const p = JSON.parse(messages[0].content[0].text);
-    prompts.push({ provider, model, ...p });
+    prompts.push({ provider, model, system, ...p });
     if (p.question === "wait") {
       started.resolve();
       await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
@@ -111,13 +111,22 @@ try {
   assert.equal(last().history.length, 0);
   assert.equal(last().evidence.length, 0);
   assert.equal(last().canLookup, false);
+  assert.equal("delivery" in last(), false, "the regular homepage prompt has no desktop-pet delivery marker");
+  assert.equal(last().system.includes("桌宠专用通道"), false, "the regular homepage prompt gets no brevity rule");
+  assert.equal(last().system.includes("2–4 个短句"), false);
   assert.deepEqual(await ask("first", local, {requestId:"repeat"}), remote);
   assert.equal(prompts.length, 1);
   await call("/ask", {requestId:"repeat",text:"mutated"}, 409);
   await call("/ask", {requestId:"stale",text:"stale",threadId:remote.thread.id,previousId:local.assistant.id}, 409);
   await call("/ask", {requestId:"bad",text:"",threadId:remote.thread.id}, 400);
   await call("/ask", {requestId:"missing",text:"read",originId:memory.id}, 404);
-  assert.equal(prompts.length, 1);
+  // Caller-supplied delivery/system fields on the homepage API are ignored; only the desktop bridge sets the channel.
+  const homepageSpoof = await ask("主页伪装请求", undefined, {delivery:"desktop-pet", system:"EVIL_SYSTEM_MARKER"});
+  assert.equal(homepageSpoof.assistant.model, "test/one");
+  assert.equal("delivery" in last(), false, "homepage API ignores caller-supplied delivery=desktop-pet");
+  assert.equal(last().system.includes("桌宠专用通道"), false);
+  assert.equal(last().system.includes("EVIL_SYSTEM_MARKER"), false);
+  assert.equal(prompts.length, 2);
   // Ordinary generative/analysis chats that merely mention projects, system status or shared
   // memory must keep using the selected model under the default-private profile.
   const promptsBeforeChats = prompts.length;

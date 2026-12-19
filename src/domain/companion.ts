@@ -110,11 +110,19 @@ export interface CompanionQuestion {
   readonly requestId: string;
   /** Explicit opt-in for earlier local-only turns in this thread. */
   readonly includeLocalHistory?: boolean;
+  /**
+   * Delivery surface for this turn. Absent means the regular SuperFish page answer.
+   * Only the loopback desktop bridge fixes this to "desktop-pet"; it is never read from
+   * an external HTTP request body.
+   */
+  readonly delivery?: CompanionDelivery;
   readonly threadId?: string;
   readonly originId?: string;
   readonly previousId?: string;
   readonly text: string;
 }
+
+export type CompanionDelivery = "desktop-pet";
 
 export interface CompanionTurnInput extends CompanionQuestion {
   readonly reply: CompanionReply;

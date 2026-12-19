@@ -115,9 +115,13 @@ function stringValue(value: unknown, max: number, label: string, empty = false):
 }
 
 function questionHash(input: CompanionQuestion): string {
+  if (input.delivery !== undefined && input.delivery !== "desktop-pet") {
+    throw new CompanionError("INVALID", "未知的答复通道。");
+  }
   return sha256Hex(JSON.stringify([
     stringValue(input.text, 8000, "消息"), input.threadId ?? null, input.previousId ?? null, input.originId ?? null,
     ...(input.includeLocalHistory ? [true] : []),
+    ...(input.delivery === "desktop-pet" ? [input.delivery] : []),
   ]));
 }
 

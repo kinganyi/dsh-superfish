@@ -13,7 +13,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypt
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
-import { CompanionError, type CompanionRecord } from "../domain/companion.ts";
+import { CompanionError, type CompanionDelivery, type CompanionRecord } from "../domain/companion.ts";
 import { redactPresenceText } from "../domain/presence-redact.ts";
 import type { AttentionItemView } from "../domain/storage-port.ts";
 import { join } from "node:path";
@@ -86,6 +86,11 @@ export interface DesktopChatRequest {
   readonly threadId?: string;
   readonly previousId?: string;
   readonly includeLocalHistory?: boolean;
+  /**
+   * Fixed by this loopback desktop bridge; never copied from the HTTP request body.
+   * It asks HomeService for the desktop-pet brief delivery channel only.
+   */
+  readonly delivery: CompanionDelivery;
 }
 
 export class DesktopChatError extends Error {
@@ -114,7 +119,7 @@ export function parseDesktopChatRequest(value: unknown): DesktopChatRequest {
   }
   if (body.includeLocalHistory !== undefined && typeof body.includeLocalHistory !== "boolean") throw new DesktopChatError(400, "INVALID_CHAT", "includeLocalHistory 必须是布尔值");
   return {
-    requestId: body.requestId, text,
+    requestId: body.requestId, text, delivery: "desktop-pet",
     ...(typeof body.threadId === "string" ? { threadId: body.threadId } : {}),
     ...(typeof body.previousId === "string" ? { previousId: body.previousId } : {}),
     ...(typeof body.includeLocalHistory === "boolean" ? { includeLocalHistory: body.includeLocalHistory } : {}),

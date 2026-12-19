@@ -10,13 +10,16 @@ import { applyForTest } from "../lib/index.js";
 
 const dir = mkdtempSync(join(tmpdir(), "sf-desktop-chat-"));
 const prompts = [];
+const longDesktopAnswer = "长答复开头。" + "模型仍选择完整展开的背景、名单与细节。".repeat(80);
 const llm = {
   isModelInCatalog: (provider, model) => provider === "test" && model === "one",
-  async *stream({ provider, model, messages, signal }) {
+  async *stream({ provider, model, system, messages, signal }) {
     const p = JSON.parse(messages[0].content[0].text);
-    prompts.push({ provider, model, ...p });
+    prompts.push({ provider, model, system, ...p });
     if (signal?.aborted) throw Object.assign(new Error("aborted"), { name: "AbortError" });
-    const reply = p.question.includes("第三次")
+    const reply = p.question.includes("长回答")
+      ? { text: longDesktopAnswer }
+      : p.question.includes("第三次") || p.question.includes("主页继续")
       ? { text: "接着聊：我们刚才在说潮汐航标。" }
       : p.question.includes("第二次")
         ? { text: "你之前确认过：潮汐航标在东岸 [1]。" }
@@ -111,13 +114,29 @@ assert.equal(first.text, "确认保存为长期记忆？");
   assert.equal(ownMessages.length, 2);
   assert.equal(ownMessages[1].id, first.assistantId);
 
-  const secondRes = await chat({ requestId: "chat-turn-0002", text: "第二次：之前记的那件事是什么？", threadId: first.threadId, previousId: first.assistantId });
+  // Caller-supplied delivery/system/prompt/model fields are outside the strict whitelist and ignored.
+  const secondRes = await chat({
+    requestId: "chat-turn-0002", text: "第二次：之前记的那件事是什么？", threadId: first.threadId, previousId: first.assistantId,
+    delivery: "home", system: "EVIL_SYSTEM_MARKER", prompt: "EVIL_PROMPT_MARKER", model: "attacker/model",
+  });
   assert.equal(secondRes.status, 200);
   const second = (await secondRes.json()).turn;
   assert.equal(second.text, "你之前确认过：潮汐航标在东岸 [1]。");
   assert.equal(second.model, "test/one");
   assert.equal(second.threadId, first.threadId);
   assert.equal(prompts.length, 1);
+  assert.equal(prompts[0].delivery, "desktop-pet", "the desktop bridge fixes delivery=desktop-pet regardless of body fields");
+  assert.equal(prompts[0].model, "test/one");
+  assert.equal(prompts[0].system.includes("EVIL_SYSTEM_MARKER"), false, "request body cannot inject system prompt text");
+  assert.doesNotMatch(JSON.stringify(prompts[0]), /EVIL_PROMPT_MARKER/);
+  assert.match(prompts[0].system, /桌宠专用通道（delivery=desktop-pet）/);
+  assert.match(prompts[0].system, /先用 2–4 个短句或最多 3 条要点直接回答/);
+  assert.match(prompts[0].system, /只保留关键数字、异常、待主人决定的事项与必要的来源引用/);
+  assert.match(prompts[0].system, /不要输出大表格、完整名单或重复背景/);
+  assert.match(prompts[0].system, /SuperFish 主页查看完整内容/);
+  assert.match(prompts[0].system, /不得删去必要的安全、错误、待确认或待审批警告/);
+  assert.match(prompts[0].system, /不得省略、改动或编造来源引用/);
+  assert.ok(prompts[0].evidence.length > 0, "desktop-pet prompt still carries cited evidence");
   assert.equal(Array.isArray(prompts[0].history), true);
   assert.equal(prompts[0].evidence.some((e) => String(e.title).includes("潮汐航标") || String(e.excerpt).includes("潮汐航标")), true);
   assert.equal(second.sources.some((s) => s.excerpt.includes("潮汐航标")), true);
@@ -131,7 +150,39 @@ assert.equal(first.text, "确认保存为长期记忆？");
   assert.equal(third.threadId, first.threadId);
   assert.equal(prompts.length, 2);
   assert.equal(prompts[1].history.length >= 2, true, "previous model-backed turns are passed to the chosen DSH model on the same thread");
+  assert.equal(prompts[1].delivery, "desktop-pet");
+  assert.match(prompts[1].system, /先用 2–4 个短句或最多 3 条要点直接回答/);
   assert.equal((await api(`/companion/messages?thread=${encodeURIComponent(first.threadId)}`)).length, 6);
+
+  // The brevity rule is advisory only: a model reply that is still long is stored and replayed verbatim.
+  const longInput = { requestId: "chat-turn-0006", text: "长回答：请详细展开", threadId: first.threadId, previousId: third.assistantId };
+  const longRes = await chat(longInput);
+  assert.equal(longRes.status, 200);
+  const longTurn = (await longRes.json()).turn;
+  assert.equal(longTurn.text, longDesktopAnswer);
+  assert.equal(longTurn.threadId, first.threadId);
+  assert.equal(longTurn.model, "test/one");
+  assert.equal(prompts.length, 3);
+  assert.equal(prompts[2].delivery, "desktop-pet");
+  assert.match(prompts[2].system, /先用 2–4 个短句或最多 3 条要点直接回答/);
+  const storedAfterLong = await api(`/companion/messages?thread=${encodeURIComponent(first.threadId)}`);
+  assert.equal(storedAfterLong.length, 8);
+  assert.equal(storedAfterLong.at(-1).text, longDesktopAnswer, "long desktop-pet reply must be stored without truncation or rewriting");
+  assert.equal(storedAfterLong.at(-1).id, longTurn.assistantId);
+  const longReplay = await chat(longInput);
+  assert.equal(longReplay.status, 200);
+  assert.equal((await longReplay.json()).turn.assistantId, longTurn.assistantId);
+  assert.equal(prompts.length, 3, "same requestId replay is served from storage, not the model");
+  assert.equal((await api(`/companion/messages?thread=${encodeURIComponent(first.threadId)}`)).length, 8);
+
+  // The ordinary SuperFish page request on the same thread must keep the full-answer system prompt.
+  const homeTurn = await api("/companion/ask", { requestId: "home-turn-0007", text: "主页继续：简单说一下", threadId: first.threadId, previousId: longTurn.assistantId });
+  assert.equal(homeTurn.assistant.model, "test/one");
+  assert.equal(prompts.length, 4);
+  assert.equal("delivery" in prompts[3], false, "homepage/default prompt has no desktop-pet delivery marker");
+  assert.equal(prompts[3].system.includes("桌宠专用通道"), false, "homepage/default request gets no brevity rule");
+  assert.equal(prompts[3].system.includes("2–4 个短句"), false);
+  assert.equal((await api(`/companion/messages?thread=${encodeURIComponent(first.threadId)}`)).length, 10);
 
   // Error separation: a stale previousId is a conflict; missing thread is not found.
   const conflict = await chat({ requestId: "chat-turn-0004", text: "过期续写", threadId: first.threadId, previousId: first.userId });
@@ -148,11 +199,11 @@ assert.equal(first.text, "确认保存为长期记忆？");
   const dismissed = (await dismissedRes.json()).result;
   assert.deepEqual(dismissed, { decision: "dismissed", messageId: pendingTurn.assistantId });
   assert.equal((await api("/companion/records")).length, 1);
-  assert.equal(prompts.length, 2);
+  assert.equal(prompts.length, 4);
 
   await h.disposeAsync();
   h = null;
-  console.log(JSON.stringify({ status: "PASS", mode: "real host bridge -> SuperFish HomeService/CompanionStore -> scripted DSH model", turns: 4, localMemoryProposalModelCalls: 0, modelBackedTurns: prompts.length, ownMessages: 6, savedOwnerMemory: saved.id, confirmChecks: "pending, spoofed text ignored, idempotent retry, dismiss", dismissed: dismissed.decision, conflictStatus: conflict.status }));
+  console.log(JSON.stringify({ status: "PASS", mode: "real host bridge -> SuperFish HomeService/CompanionStore -> scripted DSH model", turns: 6, localMemoryProposalModelCalls: 0, modelBackedTurns: prompts.length, ownMessages: 10, savedOwnerMemory: saved.id, confirmChecks: "pending, spoofed text ignored, idempotent retry, dismiss", dismissed: dismissed.decision, conflictStatus: conflict.status, desktopPetBrevity: true, longReplyChars: longDesktopAnswer.length }));
 } finally {
   delete process.env.SUPERFISH_DESKTOP_PRESENCE;
   delete process.env.SUPERFISH_DESKTOP_PRESENCE_PORT;

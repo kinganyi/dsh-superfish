@@ -3,7 +3,7 @@
  * projection. It never receives the engine, API tools, private transcripts or write capabilities.
  */
 import type {
-  CompanionMessage, CompanionProposal, CompanionRecord, CompanionReply, CompanionSource,
+  CompanionDelivery, CompanionMessage, CompanionProposal, CompanionRecord, CompanionReply, CompanionSource,
 } from "../domain/companion.ts";
 import type { EngineForPanel } from "../domain/engine.ts";
 import {
@@ -39,6 +39,8 @@ export interface CompanionInquiry {
   readonly signal: AbortSignal;
   /** A one-turn attachment explicitly selected by the owner, never auto-recalled. */
   readonly origin?: { readonly id: string; readonly text: string };
+  /** Present only for the desktop-pet delivery channel; absent for regular page/default turns. */
+  readonly delivery?: CompanionDelivery;
 }
 
 const MAX_ORIGIN = 24_000;
@@ -57,6 +59,16 @@ const SYSTEM = [
   "仅在确有必要时附一个 proposal，格式 {\"kind\":\"memory|commitment|reflection\",\"text\":\"待使用者核对的简短内容\"}。所有建议都需使用者另行确认。",
   "如果 canLookup 为 true 且确需补充信息，可以先改为只输出 {\"lookup\":\"简短关键词\"}，最多补查一次。可查项目进度、工作线、进化分析、系统状态、BOT 名单及 AI 可见的公开知识。不可查私人记录、历史对话或会话。",
 ].join("\n");
+
+const DESKTOP_PET_BRIEF = [
+  "本次答复经桌宠专用通道（delivery=desktop-pet）展示。在遵守以上全部规则和 JSON 格式的前提下，请优先做到简洁：",
+  "先用 2–4 个短句或最多 3 条要点直接回答；只保留关键数字、异常、待主人决定的事项与必要的来源引用 [序号]；不要输出大表格、完整名单或重复背景；细节较多时只提示主人到 SuperFish 主页查看完整内容。",
+  "简洁不得删去必要的安全、错误、待确认或待审批警告，也不得省略、改动或编造来源引用；无法确认时直接说明，不要猜测。",
+].join("\n");
+
+function systemFor(input: CompanionInquiry): string {
+  return input.delivery === "desktop-pet" ? SYSTEM + "\n" + DESKTOP_PET_BRIEF : SYSTEM;
+}
 
 async function selectedModel(input: CompanionInquiry): Promise<{ provider: string; model: string } | null> {
   // resolveLlmRoute intentionally falls back to other providers for background jobs.
@@ -101,6 +113,7 @@ function promptFor(
     now: new Date().toISOString(),
     identitySince: input.identity.createdAt,
     model, history,
+    ...(input.delivery === "desktop-pet" ? { delivery: input.delivery } : {}),
     canLookup: input.allowContext && !lookup,
     lookup, contextEnabled: input.allowContext,
     evidence: sources.map(({ kind, title, excerpt }, i) => ({ n: i + 1, kind, title, excerpt })),
@@ -157,7 +170,7 @@ async function ask(
   for (let step = 0; step < 2; step++) {
     signal.throwIfAborted();
     const reply = await streamLlmText({ llm, agents: input.agents }, {
-      ...route, system: SYSTEM, prompt: promptFor(input, model, sources, lookup),
+      ...route, system: systemFor(input), prompt: promptFor(input, model, sources, lookup),
       signal, timeoutMs: TURN_TIMEOUT_MS, maxTokens: 3200,
     });
     signal.throwIfAborted();
