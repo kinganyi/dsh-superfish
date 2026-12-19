@@ -86,6 +86,7 @@ import {
   inImmediateTx,
   openSqlite,
   optimizeBeforeClose,
+  registerSqliteDbAlias,
   wrapMutationTrackingDatabase,
   type SqlDatabase,
 } from "./sqlite-engine.ts";
@@ -245,6 +246,10 @@ export class SqliteStorage implements StoragePort {
       prepare: (sql: string) => this._corpusDb.prepare(sql),
       close: () => this._corpusDb.close(),
     };
+    // The facade is not a native DatabaseSync; tell backupSqlite()/unwrapRawSqliteDb() how to
+    // reach the *current* native handle (including after relocation hot-swaps or degraded
+    // in-memory corpus fallbacks).
+    registerSqliteDbAlias(dynamicCorpusDb, () => this._corpusDb);
 
     this.m1 = new M1ProjectsStore(this.controlDb, this.files);
     this.m1Gov = new M1GovernanceStore(this.controlDb, this.m1);

@@ -656,6 +656,9 @@ export class M5ExecutorsPolicyStore {
         : null;
 
     const needCorpusHandle = includeCorpus || options?.corpusVolumesSummary === undefined;
+    // `this.corpusDb` may be SqliteStorage's dynamic read-only facade (not a native handle).
+    // backupSqlite() unwraps that facade to the live native handle through its alias resolver,
+    // including the degraded in-memory corpus fallback when the on-disk path is unavailable.
     const tempCorpusDb: SqlDatabase | null =
       needCorpusHandle && customCorpusPath && existsSync(customCorpusPath)
         ? openSqlite(customCorpusPath, { readOnly: true })

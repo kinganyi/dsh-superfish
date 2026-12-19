@@ -132,6 +132,17 @@ const txDepthMap = new WeakMap<SqlDatabase, number>();
  * native handle no matter how many proxies stack up.
  */
 const rawDbMap = new WeakMap<SqlDatabase, SqlDatabase>();
+/**
+ * Dynamic aliases (e.g. the read-only `dynamicCorpusDb` facade that follows corpus handle
+ * hot-swaps) resolve to their *current* native handle on every unwrap. A plain WeakMap entry
+ * would pin the handle opened at construction time and go stale after a relocation.
+ */
+const rawDbAliasResolvers = new WeakMap<SqlDatabase, () => SqlDatabase>();
+
+/** Register a facade that delegates to a possibly-changing native `SqlDatabase` handle. */
+export function registerSqliteDbAlias(alias: SqlDatabase, resolveRaw: () => SqlDatabase): void {
+  rawDbAliasResolvers.set(alias, resolveRaw);
+}
 
 /**
  * Resolves a (possibly proxied) `SqlDatabase` to the native `DatabaseSync` instance underneath it.
@@ -140,11 +151,24 @@ const rawDbMap = new WeakMap<SqlDatabase, SqlDatabase>();
 export function unwrapRawSqliteDb(db: SqlDatabase): SqlDatabase {
   let cursor = db;
   // The map is collapsed on insert, but walk defensively (bounded) in case a wrapper is built
-  // by hand without going through `wrapMutationTrackingDatabase()`.
-  for (let depth = 0; depth < 8; depth += 1) {
+  // by hand without going through `wrapMutationTrackingDatabase()`, or a dynamic alias resolves
+  // to another mapped wrapper.
+  for (let depth = 0; depth < 16; depth += 1) {
     const next = rawDbMap.get(cursor);
-    if (next === undefined || next === cursor) break;
-    cursor = next;
+    if (next !== undefined && next !== cursor) {
+      cursor = next;
+      continue;
+    }
+    const resolver = rawDbAliasResolvers.get(cursor);
+    if (resolver === undefined) break;
+    let resolved: SqlDatabase;
+    try {
+      resolved = resolver();
+    } catch {
+      break;
+    }
+    if (resolved === cursor) break;
+    cursor = resolved;
   }
   return cursor;
 }
@@ -168,20 +192,86 @@ const SQL_MUTATING_KEYWORDS: ReadonlySet<string> = new Set([
   "analyze",
 ]);
 
-const SQL_COMMENT_OR_SPACE_RE = /^(?:\s+|--[^\n]*\n|\/\*[\s\S]*?\*\/)*/;
 const SQL_CTE_WRITE_RE = /\b(?:insert|update|delete|replace)\b/i;
 
-function firstSqlKeyword(sql: string): string {
-  const stripped = sql.replace(SQL_COMMENT_OR_SPACE_RE, "");
-  const match = /^[A-Za-z_]+/.exec(stripped);
+/**
+ * Split a SQL script into statements for mutation classification.
+ *
+ * Semicolons inside `--` line comments, `/* … *\/` block comments, single-quoted string
+ * literals (including `''` escapes), double-quoted / backtick identifiers and `[...]`
+ * identifiers are NOT statement separators. Comments and literal bodies are replaced by a
+ * single space so keywords inside them cannot be mistaken for data-changing statements.
+ */
+function splitSqlStatements(sql: string): string[] {
+  const statements: string[] = [];
+  let current = "";
+  let i = 0;
+  const n = sql.length;
+  while (i < n) {
+    const ch = sql[i];
+    const next = i + 1 < n ? sql[i + 1] : "";
+    if (ch === "-" && next === "-") {
+      i += 2;
+      while (i < n && sql[i] !== "\n") i += 1;
+      current += " ";
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i + 1 < n && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
+      i = Math.min(n, i + 2);
+      current += " ";
+      continue;
+    }
+    if (ch === "'" || ch === "\"" || ch === "`") {
+      const quote = ch;
+      i += 1;
+      while (i < n) {
+        if (sql[i] === quote) {
+          if (i + 1 < n && sql[i + 1] === quote) {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      current += " ";
+      continue;
+    }
+    if (ch === "[") {
+      i += 1;
+      while (i < n && sql[i] !== "]") i += 1;
+      if (i < n) i += 1;
+      current += " ";
+      continue;
+    }
+    if (ch === ";") {
+      if (current.trim().length > 0) statements.push(current);
+      current = "";
+      i += 1;
+      continue;
+    }
+    current += ch;
+    i += 1;
+  }
+  if (current.trim().length > 0) statements.push(current);
+  return statements;
+}
+
+function firstSqlKeyword(strippedSql: string): string {
+  const match = /^[A-Za-z_]+/.exec(strippedSql.trimStart());
   return match ? match[0].toLowerCase() : "";
 }
 
 function isMutatingStatementSql(sql: string): boolean {
-  const keyword = firstSqlKeyword(sql);
-  if (SQL_MUTATING_KEYWORDS.has(keyword)) return true;
-  // `WITH ... INSERT/UPDATE/DELETE` (CTE write) is a mutation even though it starts with `WITH`.
-  if (keyword === "with") return SQL_CTE_WRITE_RE.test(sql);
+  for (const statement of splitSqlStatements(sql)) {
+    const keyword = firstSqlKeyword(statement);
+    if (SQL_MUTATING_KEYWORDS.has(keyword)) return true;
+    // `WITH ... INSERT/UPDATE/DELETE` (CTE write) is a mutation even though it starts with `WITH`.
+    if (keyword === "with" && SQL_CTE_WRITE_RE.test(statement)) return true;
+  }
   return false;
 }
 
@@ -189,11 +279,7 @@ function isMutatingExecSql(sql: string): boolean {
   // `exec()` may carry several statements; treat any data/schema-changing statement as a mutation.
   // Transaction control (`BEGIN` / `COMMIT` / `ROLLBACK` / `SAVEPOINT` / `RELEASE`) and `PRAGMA`
   // never invalidate read caches on their own.
-  for (const chunk of sql.split(";")) {
-    if (firstSqlKeyword(chunk).length === 0) continue;
-    if (isMutatingStatementSql(chunk)) return true;
-  }
-  return false;
+  return isMutatingStatementSql(sql);
 }
 
 function applySqliteProfile(db: SqlDatabase, profile: SqliteProfile, readOnly: boolean): void {
@@ -319,9 +405,25 @@ export function wrapMutationTrackingDatabase(
           notify();
           return result;
         },
-        get: (...params: unknown[]) => stmt.get(...params),
-        all: (...params: unknown[]) => stmt.all(...params),
-        iterate: (...params: unknown[]) => stmt.iterate(...params),
+        // `INSERT/UPDATE/DELETE ... RETURNING` is executed through get()/all()/iterate() and DOES
+        // write; every successful such call must bump the generation just like run().
+        get(...params: unknown[]): Record<string, unknown> | undefined {
+          const result = stmt.get(...params);
+          notify();
+          return result;
+        },
+        all(...params: unknown[]): Array<Record<string, unknown>> {
+          const result = stmt.all(...params);
+          notify();
+          return result;
+        },
+        iterate(...params: unknown[]): IterableIterator<Record<string, unknown>> {
+          // node:sqlite steps the statement lazily; notifying at hand-out is conservative (an
+          // unused iterator causes at most a redundant invalidation, never a stale read).
+          const iter = stmt.iterate(...params);
+          notify();
+          return iter;
+        },
       };
       if (typeof stmt.setReadBigInts === "function") {
         tracked.setReadBigInts = (enabled: boolean) => stmt.setReadBigInts?.(enabled);
@@ -378,10 +480,13 @@ export function readPragmaInt(db: SqlDatabase, pragma: string): number {
 }
 
 export function inImmediateTx<T>(db: SqlDatabase, fn: () => T): T {
-  const depth = txDepthMap.get(db) ?? 0;
+  // Key by the bottom-most native handle: a nested call may arrive through a different wrapper
+  // or through the raw handle, and all of them share the same SQLite transaction.
+  const txKey = unwrapRawSqliteDb(db);
+  const depth = txDepthMap.get(txKey) ?? 0;
   if (depth === 0) {
     db.exec("BEGIN IMMEDIATE");
-    txDepthMap.set(db, 1);
+    txDepthMap.set(txKey, 1);
     try {
       const result = fn();
       db.exec("COMMIT");
@@ -394,13 +499,13 @@ export function inImmediateTx<T>(db: SqlDatabase, fn: () => T): T {
       }
       throw err;
     } finally {
-      txDepthMap.set(db, 0);
+      txDepthMap.set(txKey, 0);
     }
   }
 
   const sp = `sf_sp_${String(depth)}`;
   db.exec(`SAVEPOINT ${sp}`);
-  txDepthMap.set(db, depth + 1);
+  txDepthMap.set(txKey, depth + 1);
   try {
     const result = fn();
     db.exec(`RELEASE SAVEPOINT ${sp}`);
@@ -414,7 +519,7 @@ export function inImmediateTx<T>(db: SqlDatabase, fn: () => T): T {
     }
     throw err;
   } finally {
-    txDepthMap.set(db, depth);
+    txDepthMap.set(txKey, depth);
   }
 }
 
