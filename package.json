@@ -14,7 +14,13 @@
     "./package.json": "./package.json"
   },
   "files": [
-    "lib",
+    "lib/index.js",
+    "lib/index.d.ts",
+    "lib/client.js",
+    "lib/corpus-worker.js",
+    "lib/station-worker.mjs",
+    "lib/build-stamp.json",
+    "lib/migrations",
     "src",
     "cordis.patch.yml",
     "package.json"
@@ -42,6 +48,7 @@
     "verify:contract:self-test": "node scripts/host-upgrade-check.mjs --self-test",
     "verify:boundary": "node scripts/boundary-check.mjs",
     "verify:artifacts": "node scripts/build-artifact-check.mjs",
+    "verify:privacy": "node scripts/privacy-check.mjs",
     "verify:copy": "node scripts/copy-lint.mjs",
     "verify:presence": "node scripts/verify-desktop-presence.mjs",
     "verify:chat": "node scripts/verify-desktop-chat.mjs",

@@ -17,14 +17,14 @@ node scripts/typecheck.mjs            # 类型检查
 node scripts/build.mjs                # 构建 lib/ 并写 build-stamp
 node scripts/build-artifact-check.mjs # 校验产物指纹
 node scripts/boundary-check.mjs       # 架构硬边界
-node scripts/verify-all.mjs           # 全量门禁（40 组验证脚本 + Vitest 套件 × 2 运行时 + 7 项共享门禁 = 89 项，双运行时）
+node scripts/verify-all.mjs           # 全量门禁（40 组验证脚本 + Vitest 套件 × 2 运行时 + 9 项共享门禁 = 91 项，双运行时）
 ```
 
 单套验证可单独跑，如 `node scripts/verify-v31-kr-governance.mjs`、`node scripts/verify-v24-steering.mjs`。
 
 ## 提交前请确认
 
-- [ ] `typecheck`、`build-artifact-check`、`boundary-check` 通过；改动涉及行为时跑过对应的 `verify-*.mjs`。
+- [ ] `typecheck`、`build-artifact-check`、`boundary-check`、`privacy-check` 通过；改动涉及行为时跑过对应的 `verify-*.mjs`。
 - [ ] 不提交 `lib/`、`.tmp/`、`.selftest-tmp/`、日志与本地数据库（`.gitignore` 已排除）。
 - [ ] 没有把本机绝对路径、个人邮箱、内部项目名、令牌等写进源码、注释或测试夹具。
 - [ ] 没有绕过人的最终裁决权（职能发布、记忆准入、KR 认可/验收等），没有让 AI 工具能触达程序独占区。

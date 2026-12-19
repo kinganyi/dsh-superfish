@@ -50,8 +50,8 @@
 2. 从插件源码目录按顺序运行下面命令。环境变量示例对应本机验证环境。无需在 DSH 的 profiles 目录安装依赖，构建不可并发。
 
 ```powershell
-$env:DSH_SOURCE = 'I:/app/dsh-build/src-0.3.0-rc.4'
-$env:DSH_ELECTRON = 'I:/app/DSH-Home/app/DeepSeek Harness.exe'
+$env:DSH_SOURCE = '<DSH_SOURCE_DIR>'  # 含 node_modules 的 DSH 源码检出（本机验证为 0.3.0-rc.4）
+$env:DSH_ELECTRON = '<DSH_INSTALL_DIR>\app\DeepSeek Harness.exe'  # 按实际安装位置替换
 node scripts/verify-all.mjs
 node scripts/seed-companion-preview.mjs --library
 ```
@@ -67,7 +67,7 @@ node scripts/seed-companion-preview.mjs --library
 Windows 环境可用已安装的 Playwright 和 Edge 单独执行下面的脚本。它用新建的虚构项目检查新增、取消、修改、引用、指定会话、明文自动隐藏、归档、深色联合检索跳转及窄窗口。默认测试端口为 41998，可用 `SF_QA_PORT` 指定其他空闲端口。测试不访问供人查看的预览。
 
 ```powershell
-$env:SF_PLAYWRIGHT = 'I:/app/MOGA-src/node_modules/playwright/index.mjs'
+$env:SF_PLAYWRIGHT = '<PLAYWRIGHT_PACKAGE_ENTRY>'  # 指向已安装 Playwright 的入口 index.mjs
 node scripts/verify-library-browser.mjs
 ```
 
@@ -79,4 +79,4 @@ node scripts/verify-library-browser.mjs
 | `scripts/verify-project-library-session.mjs` | 用户来源、子代理、回填、工作区、识别、语料过滤、角色上下文和参数伪造 |
 | `scripts/verify-project-library.mjs` | 构建后的面板、真实 SQLite、注册工具、跨项目与成员、拒绝规则、轮换、并发撤权、删除、重启 |
 | `scripts/copy-lint.mjs` | 静态文案门禁（零依赖 TS/TSX 词法）：扫描 `src/client` 与 27 个后端直吐文案源，硬禁词 / 幽灵入口 / 称谓违规 exit 1，长括号与超长句仅告警；`--self-test` 验证注释、类型、键剥离与变异必红 |
-| `scripts/verify-all.mjs` | 7 项共享静态及构建检查（含 `copy-lint` 及 `--self-test`），40 组脚本 + Vitest 套件分别运行于系统 Node 与 DSH Electron Node（共 89 项） |
+| `scripts/verify-all.mjs` | 9 项共享静态及构建检查（含 `copy-lint`、`privacy-check` 及各自 `--self-test`），40 组脚本 + Vitest 套件分别运行于系统 Node 与 DSH Electron Node（共 91 项） |

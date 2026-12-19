@@ -2,8 +2,8 @@
 
 > 版本：`v0.8 盲审修订稿`｜日期：2026-12-19｜主笔：Super Agent PM（超级肥鱼）｜状态：已按独立异构盲审（GPT-6 Luna）R1–R7/O1–O8/Y1–Y3 修订；待复审与 owner 决策；本文不实施业务代码。
 > **修订优先效力**：§13（v0.2）、§14（v0.3）、§15（v0.4）、§16（v0.5）为完整替代条款；优先级 **§19 > §18 > §17 > §16 > §15 > §14 > §13**（与前文冲突时依次适用）（尤其是 endpoint 唯一键、bridge 幂等/等待协议、异步通知来源、Worker 锁、MCP 回程、共享机 ACL、事件唯一账本、兼容矩阵、Wave 0 gate）。其余章节为背景与细节，仍须与 §13 合读。
-> 取证基线：`I:\app\dsh-superfish @ ae3f896067f787d25b85afbce240759ce7cca13b`（main，2.11.0 本地集成）；DSH `0.3.0-rc.4` 源码 `I:\app\dsh-build\src-0.3.0-rc.4`。
-> 证据报告（只读取证，本设计的事实底稿；路径相对 `I:\app\DSH-Home\workspace\superfish-工作区\.tmp\remote-station\design-research\`）：`dsh.md`（625 行，DSH 宿主能力）、`sf.md`（427 行，SuperFish 现状）、`remote.md`（536 行，Worker/部署）。
+> 取证基线：`dsh-superfish @ ae3f896067f787d25b85afbce240759ce7cca13b`（main，2.11.0 本地集成）；DSH `0.3.0-rc.4` 源码（本机 `DSH_SOURCE` 检出）。
+> 证据报告（只读取证，本设计的事实底稿；路径相对研发认知工作区 `.tmp/remote-station/design-research/`）：`dsh.md`（625 行，DSH 宿主能力）、`sf.md`（427 行，SuperFish 现状）、`remote.md`（536 行，Worker/部署）。
 > 实施前置：`dsh-superfish_full_20261219` 审计为 **BLOCK**；Wave 0 红项（尤其 R-01/R-03/R-04/R-05/R-06/R-07/R-09）清零前不得在本设计上直接发布。本文设计以“审计修复后的安全/远程基线”为目标，worker v2 须与 R-03/R-04/R-05 修复合流，不能重复造两套实现。
 
 ---
@@ -20,7 +20,7 @@
 - 不让本地和远端两个模型同时竞答同一条用户消息；不默认镜像完整本地会话/凭据库到远端。
 - 不修改远端 DSH 程序本体；远端只是标准 DSH + 专用 profile + 本项目的薄 Worker/桥接工具/配置。
 - 不以“完全权限”绕过失败根因；远程权限是显式策略，不是默认继承本地权限。
-- 不破坏既有产品红线：KR 人审、四格归属、六层策略、凭据不出宿主、零新增用户学习成本（参考 `I:\app\codex项目空间\output\SuperFish-项目跟进研判.md`：让人看得见成果、让 AI 接得住工作；不新增表单/流程术语）。
+- 不破坏既有产品红线：KR 人审、四格归属、六层策略、凭据不出宿主、零新增用户学习成本（参考工作区留存的《SuperFish-项目跟进研判》：让人看得见成果、让 AI 接得住工作；不新增表单/流程术语）。
 - 本文只交付设计；代码实施、迁移、真机验证、发布另行经 owner 拍板。
 
 ### 0.3 术语
@@ -471,14 +471,14 @@ Worker：
 
 ## 12. 证据索引
 
-- 宿主能力证据全文：`I:\app\DSH-Home\workspace\superfish-工作区\.tmp\remote-station\design-research\dsh.md`（625 行）
+- 宿主能力证据全文：研发认知工作区 `.tmp/remote-station/design-research/dsh.md`（625 行）
   - headless/resume：`headless/src/index.ts:191-209,224-277,357-367,403-433`；JSONL/preset/lock：`base/cordis.patch.yml:142-170`、`preset-registry/src/index.ts:80-94`、`session-controller/src/agent.ts:300-319`；GUI 列表：`session-controller/src/list.ts:110-142`；SDK：`sdk/server/src/server.ts:363-383,449-467`；本地 prompt：`session-controller/src/index.ts:275-306`；拦截：`agent/src/runtime-types.ts:338-374`、`llm/src/index.ts:65-78`；MCP：`mcp-client/README.zh.md:28-76`、`base/cordis.patch.yml:535-536`。
 - SuperFish 现状证据全文：`design-research/sf.md`（427 行）
   - memberships：`migrations/control/0004:8-42`、`0016:16-17`；dispatcher：`steering-dispatcher.ts:2765-2821,1437-1591`；station tasks：`migrations/control/0015:46-86`、`engine.ts:13345-13476`；tools/context：`tool-registry.ts:28-36`、`station-prompt.ts:10-17,81-170`、`engine.ts:13919-14046`；strict 回执：`steering-receipts.ts:120-141`。
 - 远端 Worker/部署证据全文：`design-research/remote.md`（536 行）
-  - worker args/会话：`src/host/station/worker.mjs:1460-1483`；恢复：`worker.mjs:1966-2113`；profile R1：`station-provisioner.ts:205-220`；布局/自启动：`station-script.ts:730-741,762-766,814-877,901-1255`；Relay/传输：`station-relay.ts`、`station-transport.ts`；审计 `R-03/R-04/R-05` 见 `I:\app\Antigravity\Agy审查AI\audits\dsh-superfish_full_20261219\`。
-- 产品配套参考：`I:\app\codex项目空间\output\SuperFish-项目跟进研判.md`（薄委托底账、可见成果/接得住工作、零学习成本与验收顺序）。
-- 审计总纲：`I:\app\Antigravity\Agy审查AI\audits\dsh-superfish_full_20261219\00_审查总览与执行摘要.md`（BLOCK；Wave 0 清单）。
+  - worker args/会话：`src/host/station/worker.mjs:1460-1483`；恢复：`worker.mjs:1966-2113`；profile R1：`station-provisioner.ts:205-220`；布局/自启动：`station-script.ts:730-741,762-766,814-877,901-1255`；Relay/传输：`station-relay.ts`、`station-transport.ts`；审计 `R-03/R-04/R-05` 见独立审计交付 `dsh-superfish_full_20261219`（`00_审查总览与执行摘要.md` 及对应分报告）。
+- 产品配套参考：工作区留存的《SuperFish-项目跟进研判》（薄委托底账、可见成果/接得住工作、零学习成本与验收顺序）。
+- 审计总纲：独立审计交付 `dsh-superfish_full_20261219/00_审查总览与执行摘要.md`（BLOCK；Wave 0 清单）。
 
 ---
 

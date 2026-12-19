@@ -2,7 +2,9 @@
 /**
  * Build entrypoint: `node scripts/build.mjs`
  *
- * 1. Generates `lib/tsconfig.build.json` with dynamically discovered `@types/*`.
+ * 1. Generates `.tmp/tsconfig.build.json` with dynamically discovered `@types/*`.
+ *    The generated config contains machine-specific absolute paths; it stays in git-ignored
+ *    `.tmp/` and is never written under the published `lib/` directory.
  * 2. Runs `tsdown` for both `lib/index.js` (+ `.d.ts`) and `lib/client.js`.
  * 3. Copies SQL migrations from `src/storage/migrations/**` to `lib/migrations/**`.
  * 4. Writes `lib/build-stamp.json` (source + artifact SHA-256 fingerprint).
@@ -48,12 +50,17 @@ function writeBuildTsconfig() {
       "react/jsx-runtime": [reactTypes.jsxRuntime],
     };
   }
-  const file = join(LIB, "tsconfig.build.json");
+  // Do not place this file in `lib/`: `package.json#files` whitelists published runtime artifacts
+  // and the generated typeRoots/paths embed machine-specific absolute paths. `.tmp/` is git-ignored.
+  const file = join(PLUGIN_DIR, ".tmp", "tsconfig.build.json");
+  const legacyFile = join(LIB, "tsconfig.build.json");
+  if (existsSync(legacyFile)) rmSync(legacyFile, { force: true });
   const config = {
     extends: "../tsconfig.json",
     compilerOptions,
     include: ["../src/**/*.ts", "../src/**/*.tsx"],
   };
+  mkdirSync(dirname(file), { recursive: true });
   mkdirSync(LIB, { recursive: true });
   writeFileSync(file, `${JSON.stringify(config, null, 2)}\n`, "utf8");
   return file;

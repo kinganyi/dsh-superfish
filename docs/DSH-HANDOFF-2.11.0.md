@@ -6,8 +6,8 @@
 
 | 交付项 | 位置 |
 | --- | --- |
-| 主仓 | `I:\app\dsh-superfish` |
-| 开发工作树 | `I:\app\codex\worktrees\project-library\dsh-superfish` |
+| 主仓 | 本仓库根目录（按本机检出位置） |
+| 开发工作树 | 本机另建的 `project-library` 工作树（按检出位置） |
 | 待合分支 | `codex/project-library`，本机 Git 已有此分支，无须从远端拉取 |
 | 功能提交 | `b95d553e07bd21e286457156f73d37d5fffd71ac`，包含代码、验证脚本和使用说明 |
 | 开发起点 | `ae9a5fb`。交接时主线为 `ad80f89`，期间主线仅改 README 视频。已用 `git merge-tree --write-tree main HEAD` 模拟合并，无冲突 |
@@ -59,13 +59,13 @@ git merge-tree --write-tree HEAD codex/project-library
 以下路径对应本次 Windows 验证环境，迁移时换成目标 DSH 的源码和可执行文件。所有命令在插件源码根目录运行。按顺序执行，上一项出错时先查看日志。一次只运行一个构建，`verify-all` 已经包含构建。不要在 DSH 的 profiles 目录安装依赖。
 
 ```powershell
-$env:DSH_SOURCE = 'I:/app/dsh-build/src-0.3.0-rc.4'
-$env:DSH_ELECTRON = 'I:/app/DSH-Home/app/DeepSeek Harness.exe'
+$env:DSH_SOURCE = '<DSH_SOURCE_DIR>'  # 含 node_modules 的 DSH 源码检出（本机验证为 0.3.0-rc.4）
+$env:DSH_ELECTRON = '<DSH_INSTALL_DIR>\app\DeepSeek Harness.exe'  # 按实际安装位置替换
 node scripts/verify-all.mjs
 ```
 
 ```powershell
-$env:SF_PLAYWRIGHT = 'I:/app/MOGA-src/node_modules/playwright/index.mjs'
+$env:SF_PLAYWRIGHT = '<PLAYWRIGHT_PACKAGE_ENTRY>'  # 指向已安装 Playwright 的入口 index.mjs
 node scripts/verify-library-browser.mjs
 ```
 
