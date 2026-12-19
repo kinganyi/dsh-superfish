@@ -356,13 +356,17 @@ export function ProjectManageDrawer(props: {
     <SfGlassDrawer
       open={props.open}
       width={800}
+      panelStyle={{ height: "min(820px, 88vh)" }}
       coord={isCreateMode ? "NEW" : detail?.project.key.toUpperCase()}
       title={isCreateMode ? "新建项目" : `${detail?.project.name ?? "项目"} · 项目管理`}
       subtitle={isCreateMode ? "配置基本信息与项目经理" : undefined}
       onClose={props.onClose}
     >
       {!isCreateMode && detail && (
-        <div className="sf-subtabs" style={{ flexWrap: "wrap", width: "100%" }}>
+        <div className="sf-subtabs" style={{
+          flexWrap: "wrap", width: "100%", position: "sticky", top: 0, zIndex: 2,
+          background: "var(--sf-surface)",
+        }}>
           {drawerTabs.map((t) => (
             <button
               key={t.id}

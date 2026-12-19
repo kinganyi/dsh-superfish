@@ -73,7 +73,12 @@ function LibraryBrowser({ projectId, projectName, itemId, onCredential, openSess
     setData(result.data);
     if (target) {
       const item = result.data.items.find(item => item.id === target);
-      if (item && after !== "archive" && after !== "ignore") {
+      if (after === "accept") {
+        // 收录后条目已离开「待确认」，保留当前状态页签并顺延到下一条待确认资料。
+        select(prev => prev.state === "pending"
+          ? { state: "pending", detail: prev.detail }
+          : { state: item?.state ?? prev.state, id: item ? target : prev.id, detail: !!item });
+      } else if (item && after !== "archive" && after !== "ignore") {
         setKind("");
         setQuery("");
         select({ id: target, state: item.state, detail: true });

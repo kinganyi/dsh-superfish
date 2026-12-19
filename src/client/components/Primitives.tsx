@@ -194,6 +194,7 @@ export function SfGlassModal(props: {
   readonly onClose: () => void;
   readonly footer?: ReactNode;
   readonly width?: number;
+  readonly panelStyle?: CSSProperties;
   readonly children: ReactNode;
 }): ReactNode {
   const dialog = useDialog(props.open, props.onClose);
@@ -214,7 +215,7 @@ export function SfGlassModal(props: {
       <FeedbackLayer>
       <div
         className="sf-modal-panel"
-        style={props.width ? { width: props.width } : undefined}
+        style={{ ...(props.width ? { width: props.width } : {}), ...(props.panelStyle ?? {}) }}
       >
         <header className="sf-modal-head">
           <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
