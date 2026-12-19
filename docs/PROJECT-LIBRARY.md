@@ -79,4 +79,4 @@ node scripts/verify-library-browser.mjs
 | `scripts/verify-project-library-session.mjs` | 用户来源、子代理、回填、工作区、识别、语料过滤、角色上下文和参数伪造 |
 | `scripts/verify-project-library.mjs` | 构建后的面板、真实 SQLite、注册工具、跨项目与成员、拒绝规则、轮换、并发撤权、删除、重启 |
 | `scripts/copy-lint.mjs` | 静态文案门禁（零依赖 TS/TSX 词法）：扫描 `src/client` 与 `src/` 下其余全部 TS/TSX/JS/MJS/CJS/JSX 后端源（自动发现，不靠手工清单），硬禁词 / 幽灵入口 / 称谓违规 exit 1，长括号与超长句仅告警；`--self-test` 验证注释、类型、键剥离与变异必红 |
-| `scripts/verify-all.mjs` | 9 项共享静态及构建检查（含 `copy-lint`、`privacy-check` 及各自 `--self-test`），45 组脚本 + Vitest 套件分别运行于系统 Node 与 DSH Electron Node（共 101 项；另 `verify-library-browser` 需外部 Playwright + Edge，不纳入离线门禁） |
+| `scripts/verify-all.mjs` | 10 项共享静态/构建/调度器自测检查（含 `copy-lint`、`privacy-check` 及各自 `--self-test`、`verify-all-selftest`），45 组脚本 + Vitest 套件分别运行于系统 Node 与 DSH Electron Node（共 102 项；另 `verify-library-browser` 需外部 Playwright + Edge，不纳入离线门禁）。支持 `--only`、`--from`、`--keep-going`、`--list`、`--out-dir`；默认全量串行，每次写每门计时与 JSON 汇总，子集不冒充全量 |

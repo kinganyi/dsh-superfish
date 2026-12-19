@@ -195,7 +195,8 @@ dsh plugin --profile desktop add ./dsh-superfish
 
 ## 工程与质量
 
-- **45 组验证脚本 + 1 组 Vitest 套件（`tests/*.test.ts`）+ 9 项共享门禁**（共 101 项）由 `verify-all` 调度，在系统 Node 与 DSH Electron 内置 Node 两套运行时上各跑一遍。
+- **45 组验证脚本 + 1 组 Vitest 套件（`tests/*.test.ts`）+ 10 项共享门禁**（共 102 项）由 `verify-all` 调度，在系统 Node 与 DSH Electron 内置 Node 两套运行时上各跑一遍。共享门禁含调度器自测 `verify-all-selftest.mjs`（参数、断点续跑、keep-going 汇总、计时与子集标签）。
+- 验证套件只读构建产物：主机能力从 `lib/index.js` 导入，纯客户端视图辅助及 worker/子进程用的存储原语从**不发布**的 `lib/test-exports.js` 导入（不在 `package.json#files`）；构建后产物由 `build-artifact-check` 校验指纹。
 - 静态文案门禁 `copy-lint.mjs`：扫描 `src/client` 与后端直吐文案源，硬禁词、幽灵入口、`您` / `Owner` 违规即失败，长括号与超长句只打印告警；`node scripts/copy-lint.mjs --self-test` 可自证词法提取与变异会失败。
 - 公共仓隐私与可发布性门禁 `privacy-check.mjs`：拦截文档/发布源码里的机器绝对路径、生产形态记录 ID、迁移脚本硬编码会话 UUID，以及发布包混入生成的 `tsconfig.build.json` / `.map`；`--self-test` 以变异夹具自证会失败。
 - 静态架构边界检查 `boundary-check.mjs`；`typecheck`（tsc 6，0 错误）；`build` + 产物指纹对齐 `build-artifact-check`（防「跑旧码假绿」）。
@@ -206,6 +207,18 @@ node scripts/typecheck.mjs
 node scripts/build.mjs
 node scripts/verify-all.mjs
 ```
+
+`verify-all` 默认仍是双运行时全量串行、遇首个失败即停。需要局部回归时可选择子集（子集结果只标记 subset，不会冒充全量通过）；每次运行都会写出每门耗时、失败汇总与 JSON：
+
+```sh
+node scripts/verify-all.mjs --only typecheck,copy-lint
+node scripts/verify-all.mjs --only verify-m0@system
+node scripts/verify-all.mjs --only typecheck,boundary-check,copy-lint --from boundary-check
+node scripts/verify-all.mjs --only verify-v26-perf@system,verify-vitest@system --keep-going
+node scripts/verify-all.mjs --list
+```
+
+`--only` 接受共享门 id、套件名（默认匹配两个运行时）或 `@system` / `@electron` 限定 id；`--from` 在本次选择中定位并续跑（含该门）；`--keep-going` 跑完所有所选门、列出全部失败并以首个失败的非零码退出；`--out-dir` 可改保存 `.tmp/verify-all/run-*.json|log` 与 `latest.*` 的目录。
 
 ---
 

@@ -389,6 +389,67 @@ export { CorpusBackfillScheduler } from "../app/corpus-backfill-scheduler.ts";
 export { CorpusTieringScheduler } from "../app/corpus-tiering-scheduler.ts";
 export { createDefaultHostAdapters, extractDshLiveEvent } from "../app/adapters/index.ts";
 
+// ── Test-seam re-exports (Artifact Truth) ────────────────────────────────────────────────
+// Verification suites import the built `lib/index.js` bundle, so every host symbol a suite
+// exercises must be part of the shipped host artifact. These are real production exports
+// (same modules, same build); no test-only implementation lives here. Pure client-side
+// view helpers come from the separate non-shipped `lib/test-exports.js` build artifact.
+export {
+  ANALYSIS_AUTO_RUN_GROUP_KINDS,
+  isAnalysisAutoRunGroupKind,
+} from "../app/analysis-auto-runner.ts";
+export { tryHandleEvolutionAnalysisRoutes } from "./routes/evolution-analysis-routes.ts";
+export { buildAnalysisToolDefinitions } from "./analysis-tools.ts";
+export { createRouteContext } from "./route-helpers.ts";
+export { CompanionStore } from "../storage/companion-store.ts";
+export {
+  DesktopChatError,
+  DesktopPresenceExporter,
+  projectPresenceFeed,
+} from "./desktop-presence.ts";
+export { readLibraryInputs, captureLibraryMessage } from "../app/library-capture.ts";
+export { createProjectSecretCodec } from "./project-secret.ts";
+export {
+  MigrationForeignKeyError,
+  ensureMigrations,
+  hasPendingMigrations,
+  loadMigrations,
+  verifyMigrations,
+} from "../storage/migrator.ts";
+export {
+  RealpathCache,
+  resolveSafeSubpath,
+  atomicWriteFile,
+  renameSyncWithRetry,
+} from "../storage/versioned-file-store.ts";
+export {
+  wrapMutationTrackingDatabase,
+  unwrapRawSqliteDb,
+  registerSqliteDbAlias,
+  inImmediateTx,
+} from "../storage/sqlite-engine.ts";
+export { policyVeto } from "../domain/executors-policy.ts";
+export {
+  comparablePathKey,
+  hasPathTraversal,
+  isAbsolutePathString,
+  isSameOrSubPathKey,
+  normalizeConstraintPathKey,
+  normalizePathKey,
+} from "../domain/path-utils.ts";
+export { isPathWithinScope, isShellToolName } from "../domain/presence-scope.ts";
+export { resolveScopePathWithRealpath } from "./agent-scope-guard.ts";
+export {
+  ROLE_RETIREMENT_CLOSE_REASONS,
+  isRoleRetirementCloseReason,
+} from "../domain/role-retirement.ts";
+export {
+  STATION_REMOTE_POWERSHELL_SCRIPT,
+  STATION_BOOTSTRAP_POWERSHELL,
+  STATION_TEMP_QUERY_POWERSHELL,
+  STATION_DELETE_POWERSHELL,
+} from "./station-script.ts";
+
 export const name = "dsh-superfish";
 
 /**

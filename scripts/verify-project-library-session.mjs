@@ -1,15 +1,24 @@
 /**
- * Runs directly on the checked-out TS via Node's built-in type stripping.
- * No production DB, host, network, or bundled plugin is required.
+ * Runs against the built host artifact `lib/index.js` (Artifact Truth).
+ * No production DB, host, or network is required.
  */
 import assert from "node:assert/strict";
-import { readLibraryInputs, captureLibraryMessage } from "../src/app/library-capture.ts";
-import { extractDshLiveEvent } from "../src/app/adapters/dsh-adapter.ts";
-import { SessionRuntime } from "../src/app/session-runtime.ts";
-import { redactCorpusText, redactMetaString } from "../src/domain/redact.ts";
-import { installProjectRoleContext } from "../src/host/project-role-context.ts";
-import { installSharedMemoryContext, SHARED_MEMORY_CONTEXT_NAME } from "../src/host/shared-memory-context.ts";
-import { buildAllSuperfishToolDefinitions } from "../src/host/tool-registry.ts";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { PLUGIN_DIR } from "./toolchain.mjs";
+
+const {
+  readLibraryInputs,
+  captureLibraryMessage,
+  extractDshLiveEvent,
+  SessionRuntime,
+  redactCorpusText,
+  redactMetaString,
+  installProjectRoleContext,
+  installSharedMemoryContext,
+  SHARED_MEMORY_CONTEXT_NAME,
+  buildAllSuperfishToolDefinitions,
+} = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
 
 const secret = ["Synth", "Fixture", "927", "_!"].join("");
 const pass = "生产服务器：10.12.0.4:22，用户名：deploy，密码为“" + secret + " !”";

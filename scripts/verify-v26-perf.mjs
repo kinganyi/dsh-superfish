@@ -37,6 +37,7 @@ const {
   applyForTest,
   backupSqlite,
   CorpusBackfillScheduler,
+  CorpusV3Store,
   createDefaultHostAdapters,
   openSqlite,
   SqliteStorage,
@@ -80,6 +81,26 @@ function safeRm(dir) {
 function planText(db, sql, params = []) {
   const rows = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params);
   return rows.map((r) => String(r.detail ?? "")).join(" | ");
+}
+
+/**
+ * Runs a production storage API on a throw-away DB and records every SQL string it prepares.
+ * T2 plans those captured statements (never hand-copied SQL), so a production query change
+ * cannot silently pass against a stale test copy.
+ */
+function capturePreparedSql(db, fn) {
+  const original = db.prepare.bind(db);
+  const captured = [];
+  db.prepare = (sql) => {
+    captured.push(String(sql));
+    return original(sql);
+  };
+  try {
+    fn();
+  } finally {
+    db.prepare = original;
+  }
+  return captured;
 }
 
 function assertNoTempBTree(plan, label) {
@@ -300,35 +321,33 @@ await test("T1. 3 index-heavy migrations (control v15 / memory v8 / corpus v4) +
 });
 
 // ── T2 · Query-plan anti-regression ──────────────────────────────────────────
-await test("T2. EXPLAIN QUERY PLAN anti-regression on the 6 hottest reads (0 TEMP B-TREE)", () => {
+await test("T2. EXPLAIN QUERY PLAN anti-regression on the 6 hottest reads captured from production APIs (0 TEMP B-TREE)", () => {
   const dir = makeTempDir("t2-plan");
   let st = null;
   try {
     st = SqliteStorage.open({ dataDir: dir });
 
-    // 2a. probeFtsSamples: must anchor on the INTEGER PRIMARY KEY and never sort.
-    //     (verbatim copy of the exported `CORPUS_FTS_SAMPLE_SEEK_SQL` constant)
-    const ftsSeekSql = `SELECT id, fts_tokens FROM corpus_segment
-         WHERE id >= ?
-           AND +record_kind = 'dialogue' AND +shadowed = 0 AND length(fts_tokens) > 0
-         ORDER BY id ASC
-         LIMIT 1`;
+    // 2a. probeFtsSamples: the production constant exported by `corpus-v3-store.ts`
+    //     (`CorpusV3Store.FTS_SAMPLE_SEEK_SQL`) must anchor on the INTEGER PRIMARY KEY and never sort.
+    const ftsSeekSql = String(CorpusV3Store.FTS_SAMPLE_SEEK_SQL || "");
+    assert.ok(
+      ftsSeekSql.includes("FROM corpus_segment") && ftsSeekSql.includes("LIMIT 1"),
+      `production CORPUS_FTS_SAMPLE_SEEK_SQL must be loadable from lib/index.js — got: ${ftsSeekSql.slice(0, 120)}`,
+    );
     const ftsPlan = planText(st.corpusDb, ftsSeekSql, [1]);
     assert.match(ftsPlan, /INTEGER PRIMARY KEY/i, `probeFtsSamples must seek the rowid PK — ${ftsPlan}`);
     assertNoTempBTree(ftsPlan, "probeFtsSamples");
 
     // 2b. getAnalysisOverview: analyst-exclusion subtraction must stay covering (no 133k random
-    //     table lookups, no table scan of corpus_segment).
-    const overviewSql = `SELECT
-             (SELECT COUNT(*) FROM corpus_segment WHERE record_kind = 'dialogue' AND shadowed = 0)
-             - COALESCE(
-                 (SELECT COUNT(*)
-                  FROM corpus_session s
-                  JOIN corpus_segment c
-                    ON c.host = s.host AND c.session_id = s.session_id
-                   AND c.record_kind = 'dialogue' AND c.shadowed = 0
-                  WHERE s.is_analyst = 1),
-                 0) AS n`;
+    //     table lookups, no table scan of corpus_segment). SQL is captured from the real call.
+    const overviewSqls = capturePreparedSql(st.corpusDb, () => { st.getAnalysisOverview(); });
+    const overviewSql = overviewSqls.find(
+      (sql) => /FROM corpus_segment/.test(sql) && /corpus_session s/.test(sql) && /COALESCE\(/.test(sql),
+    );
+    assert.ok(
+      overviewSql,
+      `getAnalysisOverview must execute the coverage-subtraction SQL through the captured corpus connection; got ${overviewSqls.length} statement(s)`,
+    );
     const overviewPlan = planText(st.corpusDb, overviewSql);
     assertNoTempBTree(overviewPlan, "getAnalysisOverview");
     assert.equal(
@@ -343,26 +362,30 @@ await test("T2. EXPLAIN QUERY PLAN anti-regression on the 6 hottest reads (0 TEM
     );
 
     // 2c. pullNextAnalysisBatch("corpus_triage"): the pinned ordered walk over the dialogue index.
-    const triageSql = `SELECT c.id, c.host, c.session_id, c.loc, c.part, c.role, c.occurred_at, c.text,
-                    s.title AS session_title, s.privacy_tier
-             FROM corpus_segment c INDEXED BY ix_cseg_dialogue_id
-             JOIN corpus_session s ON s.host = c.host AND s.session_id = c.session_id
-             WHERE c.shadowed = 0
-               AND c.record_kind = 'dialogue'
-               AND COALESCE(s.is_analyst, 0) = 0
-               AND s.origin = 'main'
-             ORDER BY c.id DESC
-             LIMIT ?`;
+    //     SQL + LIMIT parameter are captured from the real storage call (pageSize = max(batchSize*3, 200)).
+    const triageSqls = capturePreparedSql(st.corpusDb, () => {
+      st.pullNextAnalysisBatch({ groupKind: "corpus_triage", batchSize: 20 });
+    });
+    const triageSql = triageSqls.find(
+      (sql) => /FROM corpus_segment c\b/.test(sql) && /INDEXED BY ix_cseg_dialogue_id/.test(sql),
+    );
+    assert.ok(
+      triageSql,
+      `pullNextAnalysisBatch(corpus_triage) must execute the INDEXED BY ix_cseg_dialogue_id query; got ${triageSqls.length} statement(s)`,
+    );
     const triagePlan = planText(st.corpusDb, triageSql, [200]);
     assert.match(triagePlan, /ix_cseg_dialogue_id/i, `triage pull must use ix_cseg_dialogue_id — ${triagePlan}`);
     assertNoTempBTree(triagePlan, "pullNextAnalysisBatch(corpus_triage)");
 
     // 2d. listMemories: the (status, updated_at DESC) index must remove the sort entirely.
-    const memoriesSql = `SELECT e.*, u.uses, u.successes, u.failures, u.failure_streak
-         FROM mem_entries e
-         LEFT JOIN mem_utility u ON u.entry_id = e.entry_id
-         WHERE e.status = 'active'
-         ORDER BY e.updated_at DESC LIMIT ?`;
+    const memoriesSqls = capturePreparedSql(st.memoryDb, () => { st.listMemories({ limit: 150 }); });
+    const memoriesSql = memoriesSqls.find(
+      (sql) => /FROM mem_entries e\b/.test(sql) && /ORDER BY e\.updated_at DESC/.test(sql),
+    );
+    assert.ok(
+      memoriesSql,
+      `listMemories must execute the active-status ordered query; got ${memoriesSqls.length} statement(s)`,
+    );
     const memoriesPlan = planText(st.memoryDb, memoriesSql, [150]);
     assert.match(
       memoriesPlan,
@@ -372,15 +395,22 @@ await test("T2. EXPLAIN QUERY PLAN anti-regression on the 6 hottest reads (0 TEM
     assertNoTempBTree(memoriesPlan, "listMemories");
 
     // 2e. listAudits: ordered by the pre-existing ts DESC index, no sorter.
-    const auditsPlan = planText(st.controlDb, "SELECT * FROM sf_audit ORDER BY ts DESC LIMIT ?", [50]);
+    const auditsSqls = capturePreparedSql(st.controlDb, () => { st.listAudits(50); });
+    const auditsSql = auditsSqls.find((sql) => /FROM sf_audit\b/.test(sql) && /ORDER BY ts DESC/.test(sql));
+    assert.ok(auditsSql, `listAudits must execute the ts DESC query; got ${auditsSqls.length} statement(s)`);
+    const auditsPlan = planText(st.controlDb, auditsSql, [50]);
     assert.match(auditsPlan, /idx_sf_audit_ts/i, `listAudits must walk idx_sf_audit_ts — ${auditsPlan}`);
     assertNoTempBTree(auditsPlan, "listAudits");
 
     // 2f. getCorpusLatestEventAt: the split MAX() form must resolve MAX(last_event_at) by index.
-    const latestSql = `SELECT COALESCE(
-             (SELECT MAX(last_event_at) FROM corpus_session WHERE last_event_at IS NOT NULL),
-             (SELECT MAX(started_at) FROM corpus_session WHERE started_at IS NOT NULL)
-           ) AS latest`;
+    const latestSqls = capturePreparedSql(st.corpusDb, () => { st.getCorpusLatestEventAt(); });
+    const latestSql = latestSqls.find(
+      (sql) => /MAX\(last_event_at\)/.test(sql) && /MAX\(started_at\)/.test(sql),
+    );
+    assert.ok(
+      latestSql,
+      `getCorpusLatestEventAt must execute the split MAX() query; got ${latestSqls.length} statement(s)`,
+    );
     const latestPlan = planText(st.corpusDb, latestSql);
     assert.match(latestPlan, /ix_cses_last_event_at/i, `getCorpusLatestEventAt must use ix_cses_last_event_at — ${latestPlan}`);
     assertNoTempBTree(latestPlan, "getCorpusLatestEventAt");
@@ -402,7 +432,7 @@ await test("T2. EXPLAIN QUERY PLAN anti-regression on the 6 hottest reads (0 TEM
     );
 
     st.controlDb.exec("DROP INDEX idx_sf_audit_ts");
-    const mutatedAudits = planText(st.controlDb, "SELECT * FROM sf_audit ORDER BY ts DESC LIMIT ?", [50]);
+    const mutatedAudits = planText(st.controlDb, auditsSql, [50]);
     assert.equal(
       mutatedAudits.includes("idx_sf_audit_ts"),
       false,
@@ -710,16 +740,34 @@ await test("T5. GET /llm/models — 3s per-provider hard cap, SWR cache (0 repea
     const warm = await server.request("GET", "/llm/models");
     const warmMs = Date.now() - warmMs0;
     assert.equal(warm.status, 200);
-    assert.ok(warmMs < 1_000, `a cache hit must answer in well under 1s, took ${String(warmMs)}ms`);
+    // A cache hit must be far cheaper than any uncached path (which waits on the hung provider's
+    // 3s cap). Budget: max(250ms scheduling floor, one fifth of the measured cold request), capped
+    // at 750ms. Failability control: the cache-bypassed request in 5c must pay the cap again and
+    // be several times slower; if the cache stopped working, warmMs would also be ~3s and fail.
+    const warmBudgetMs = Math.min(750, Math.max(250, Math.round(coldMs / 5)));
+    assert.ok(
+      warmMs < warmBudgetMs,
+      `a cache hit must answer from memory, not wait for the uncached provider path (budget ${String(warmBudgetMs)}ms = cold/5), took ${String(warmMs)}ms`,
+    );
     assert.deepEqual(
       [...probes.entries()].sort(),
       [...probesAfterCold.entries()].sort(),
       "a fresh cache hit must not re-probe any provider",
     );
 
-    // 5c. `?refresh=1` forces exactly one more probe per provider.
+    // 5c. `?refresh=1` forces exactly one more probe per provider and re-pays the 3s hung-provider cap.
+    const forcedMs0 = Date.now();
     const forced = await server.request("GET", "/llm/models?refresh=1");
+    const forcedMs = Date.now() - forcedMs0;
     assert.equal(forced.status, 200);
+    assert.ok(
+      forcedMs >= 2_500,
+      `?refresh=1 must bypass the cache and await the hung provider's ~3s cap, took ${String(forcedMs)}ms`,
+    );
+    assert.ok(
+      warmMs * 4 < forcedMs,
+      `a warm cache hit (${String(warmMs)}ms) must be several times faster than an uncached refresh (${String(forcedMs)}ms)`,
+    );
     for (const id of ["p_fast", "p_hung"]) {
       assert.equal(
         probes.get(id),

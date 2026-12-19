@@ -31,33 +31,27 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { PLUGIN_DIR } from "./toolchain.mjs";
 
-import {
+const hostMod = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
+const {
+  applyForTest,
+  createToolsEngineProxy,
+  ENGINE_FOR_TOOLS_METHODS,
   evaluateSixLayerPolicy,
   policyVeto,
-} from "../src/domain/executors-policy.ts";
-import {
   comparablePathKey,
   hasPathTraversal,
   isAbsolutePathString,
   isSameOrSubPathKey,
   normalizeConstraintPathKey,
   normalizePathKey,
-} from "../src/domain/path-utils.ts";
-import {
   evaluateWriteScope,
   extractTargetPathsFromArgs,
   isPathWithinScope,
   isShellToolName,
-} from "../src/domain/presence-scope.ts";
-import { resolveCallerProjectRole } from "../src/domain/project-governance.ts";
-import { installAgentScopeGuards, resolveScopePathWithRealpath } from "../src/host/agent-scope-guard.ts";
-import { buildGovernanceToolDefinitions } from "../src/host/governance-tools.ts";
-
-const hostMod = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
-const {
-  applyForTest,
-  createToolsEngineProxy,
-  ENGINE_FOR_TOOLS_METHODS,
+  resolveCallerProjectRole,
+  installAgentScopeGuards,
+  resolveScopePathWithRealpath,
+  buildGovernanceToolDefinitions,
 } = hostMod;
 
 const tempDirs = [];

@@ -13,8 +13,9 @@
  *      output for zero-backslash quotes and a real CreateProcess round-trip: `node -e` echoes the
  *      argv it actually received, which must equal the original argument vector.
  *
- * Uses only built-ins, the generated script constants (imported from src, no lib/build dependency) and
- * local Windows PowerShell 5.1. No remote/SSH traffic, no production data.
+ * Uses only built-ins, the generated script constants from the built host artifact (`lib/index.js`;
+ * source text is read only for the static legacy-pattern assertion) and local Windows PowerShell 5.1.
+ * No remote/SSH traffic, no production data.
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -27,6 +28,7 @@ const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(SCRIPT_DIR, "..");
 const STATION_SCRIPT_SRC = join(REPO_ROOT, "src", "host", "station-script.ts");
 const IS_WIN = process.platform === "win32";
+const hostBundle = await import(pathToFileURL(join(REPO_ROOT, "lib", "index.js")).href);
 
 let checks = 0;
 function check(condition, message) {
@@ -145,11 +147,10 @@ async function main() {
     console.log("verify-station-script-ps51: SKIP (Windows PowerShell 5.1 required for the AST gate)");
     return 0;
   }
-  const mod = await import(pathToFileURL(STATION_SCRIPT_SRC).href);
-  const remote = String(mod.STATION_REMOTE_POWERSHELL_SCRIPT || "");
-  const bootstrap = String(mod.STATION_BOOTSTRAP_POWERSHELL || "");
-  const tempQuery = String(mod.STATION_TEMP_QUERY_POWERSHELL || "");
-  const deleteScript = String(mod.STATION_DELETE_POWERSHELL || "");
+  const remote = String(hostBundle.STATION_REMOTE_POWERSHELL_SCRIPT || "");
+  const bootstrap = String(hostBundle.STATION_BOOTSTRAP_POWERSHELL || "");
+  const tempQuery = String(hostBundle.STATION_TEMP_QUERY_POWERSHELL || "");
+  const deleteScript = String(hostBundle.STATION_DELETE_POWERSHELL || "");
   check(remote.length > 1000, "remote station script constant loaded");
   check(bootstrap.length > 100 && tempQuery.length > 40 && deleteScript.length > 40, "helper script constants loaded");
 

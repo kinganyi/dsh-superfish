@@ -1,23 +1,25 @@
 #!/usr/bin/env node
 /**
  * Verification suite for "自动运行" (analysis auto-run loop + owner-only routes + conflict guard).
- * Runs directly against TypeScript sources (no build/DB/model/network); uses deterministic
+ * Runs against the built host artifact `lib/index.js` (Artifact Truth); uses deterministic
  * fake engines/runners and deferred outcomes so it never waits on a real model.
  */
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
-import {
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { PLUGIN_DIR } from "./toolchain.mjs";
+
+const {
   AnalysisAutoRunner,
   ANALYSIS_AUTO_RUN_GROUP_KINDS,
   isAnalysisAutoRunGroupKind,
-} from "../src/app/analysis-auto-runner.ts";
-import { tryHandleEvolutionAnalysisRoutes } from "../src/host/routes/evolution-analysis-routes.ts";
-import { buildAnalysisToolDefinitions } from "../src/host/analysis-tools.ts";
-import {
+  tryHandleEvolutionAnalysisRoutes,
+  buildAnalysisToolDefinitions,
   createRouteContext,
   isVerifiedHumanOwner,
   parseSafeSubpath,
-} from "../src/host/route-helpers.ts";
+} = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
 
 const unhandled = [];
 process.on("unhandledRejection", (reason) => {
