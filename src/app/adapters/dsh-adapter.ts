@@ -17,6 +17,9 @@
  *    entries in `shadowLocs`.
  *  - Prevents recursive ingestion of `superfish-analyst` sessions and any descendant
  *    subagents by tracing `parentSession` chains.
+ *  - Skips SuperFish-generated user-role messages (`msg_sf_*` ids, `sf-*` rpcIds, or
+ *    `[SuperFish …]` / `【SuperFish …】` text) so prompts posted by delegation wake-ups,
+ *    steering, and question routing never re-enter the corpus as human dialogue.
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -206,9 +209,29 @@ const SENSITIVE_FIELD_KEY =
   /^(?:secret|password|passwd|pwd|token|api[_-]?key|apikey|access[_-]?token|access[_-]?key|secret[_-]?key|private[_-]?key|privatekey|credential|credentials|credential[_-]?ref|credentialref|authorization|cookie|session[_-]?token)$/i;
 const SENSITIVE_FIELD_KEY_CJK = /密码|密钥|口令|令牌|凭证/;
 const SENSITIVE_INLINE_MARKER = /sfcred:\/\/|superfish_project_resource/i;
+const SELF_REFERENTIAL_TEXT_RE = /^\s*[\[【]SuperFish/i;
+const SELF_REFERENTIAL_RPC_ID_RE = /^sf[-_]/i;
+const SELF_REFERENTIAL_MSG_ID_RE = /^msg_sf_/;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * True for SuperFish-generated user-role messages (delegation wake prompts, steering posts,
+ * question/upgrade tickets). The host re-posts them as `user/message`; ingesting them would feed
+ * the system's own prompts back into the corpus (self-referential loop, ADR-4). Ordinary owner
+ * input uses a non-`sf-` rpcId and normal ids; text that merely mentions SuperFish is unaffected.
+ */
+function isSuperfishSelfReferentialUserMessage(
+  data: Record<string, unknown>,
+  text: string,
+  msgId: string | null,
+): boolean {
+  if (SELF_REFERENTIAL_TEXT_RE.test(text)) return true;
+  const source = isPlainRecord(data.source) ? data.source : null;
+  if (typeof source?.rpcId === "string" && SELF_REFERENTIAL_RPC_ID_RE.test(source.rpcId.trim())) return true;
+  return msgId !== null && SELF_REFERENTIAL_MSG_ID_RE.test(msgId);
 }
 
 function readToolCallIdFromRecord(rec: Record<string, unknown>): string | null {
@@ -747,6 +770,20 @@ export function extractDshLiveEvent(
         titleUpdate: null,
         cwdUpdate: null,
         skippedReason: "empty_user_message",
+      };
+    }
+
+    // ADR-4: never ingest SuperFish's own prompts (delegation/steering/question routing) as if
+    // they were human dialogue. This runs BEFORE dialogueSeqs tracking so compaction cannot
+    // resurrect a synthetic prompt as original human input.
+    if (isSuperfishSelfReferentialUserMessage(data, text, msgId)) {
+      return {
+        segments: [],
+        shadowLocs: [],
+        replacedRange: null,
+        titleUpdate: null,
+        cwdUpdate: null,
+        skippedReason: "self_referential_message",
       };
     }
 

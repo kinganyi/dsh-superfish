@@ -122,6 +122,7 @@ export const SUITES = [
   "verify-preview-safety",
   "verify-w2-storage",
   "verify-delegations",
+  "verify-property-matrix",
 ];
 
 // Explicitly optional suites: not part of the offline deterministic gate below because they

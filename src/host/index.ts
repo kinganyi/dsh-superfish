@@ -72,6 +72,7 @@ import {
 } from "../domain/engine.ts";
 import type { HostSessionArchiveHookResult } from "../domain/role-retirement.ts";
 import { isRoleRetirementCloseReason } from "../domain/role-retirement.ts";
+import { sampleSilentOutcomes } from "../domain/outcome-sampling.ts";
 import { DirLockError } from "../storage/dir-lock.ts";
 import { SqliteStorage, type MemoryAccessRetentionOptions } from "../storage/sqlite-storage.ts";
 import { installAgentScopeGuards } from "./agent-scope-guard.ts";
@@ -1379,6 +1380,25 @@ function bootRuntime(
       refs: input.refs,
       traceId: input.traceId,
     }),
+    // ADR-4 silent real-outcome sampling on delegation settlement (best-effort, never blocks).
+    onDelegationSettled: (info) => {
+      if (!info.botId) return;
+      try {
+        sampleSilentOutcomes(storage, {
+          projectId: info.projectId,
+          botIds: [info.botId],
+          success: info.success,
+          cause: "delegation_done",
+          executionId: info.executionId,
+          record: (functionId, success, note, actor, options) =>
+            engine.recordFunctionOutcome(functionId, success, note, actor, options),
+        });
+      } catch (err) {
+        ctx.logger?.warn?.(
+          `[dsh-superfish] silent outcome sampling failed for delegation ${info.delegationId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    },
     logger: ctx.logger,
     autoWakeEnabled: config.delegationAutoWake !== false,
   });

@@ -1181,6 +1181,59 @@ export class AnalysisRunner {
     );
   }
 
+  /**
+   * ADR-4 / audit LLM10 — honours the existing `sf_ai_budget` table for analysis batches:
+   *  - one running analysis batch consumes 1 in-flight unit;
+   *  - running `sf_ai_tasks` rows count by their `estimate_units` (same unit as the task lease gate);
+   *  - an `analysis` scope row overrides the `global` row.
+   * When no budget row exists, legacy behaviour is preserved (per-batch `maxLlmCallsPerBatch` only).
+   */
+  private checkAnalysisBudget(): { readonly ok: true } | { readonly ok: false; readonly message: string } {
+    try {
+      const budgetCapable = this.engine as typeof this.engine & {
+        listBudgets?: () => {
+          readonly ok: boolean;
+          readonly data?: readonly { readonly scope: string; readonly limitUnits: number }[];
+        };
+        listAiTasks?: (limit?: number) => {
+          readonly ok: boolean;
+          readonly data?: readonly { readonly status?: string; readonly estimateUnits?: number }[];
+        };
+      };
+      if (typeof budgetCapable.listBudgets !== "function") return { ok: true };
+      const budgetsRes = budgetCapable.listBudgets();
+      if (!budgetsRes || budgetsRes.ok !== true) return { ok: true };
+      const budgets = budgetsRes.data ?? [];
+      const scoped = budgets.find((b) => b.scope === "analysis") ?? budgets.find((b) => b.scope === "global");
+      if (!scoped) return { ok: true };
+      const limitRaw = Number(scoped.limitUnits);
+      const limit = Number.isFinite(limitRaw) ? Math.max(0, Math.floor(limitRaw)) : 0;
+      let inFlight = this.activeRuns.size + 1;
+      try {
+        if (typeof budgetCapable.listAiTasks === "function") {
+          const tasksRes = budgetCapable.listAiTasks(500);
+          if (tasksRes && tasksRes.ok && tasksRes.data) {
+            for (const task of tasksRes.data) {
+              if (task.status === "running") inFlight += Math.max(1, Math.floor(Number(task.estimateUnits ?? 1)));
+            }
+          }
+        }
+      } catch {
+        // Task snapshot unavailable: count local analysis runs only.
+      }
+      if (inFlight <= limit) return { ok: true };
+      return {
+        ok: false,
+        message:
+          `AI 预算已用尽（scope=${scoped.scope}, limit=${limit}，当前在途=${inFlight}）：本批未调用模型即停止，`
+          + `请等待在途任务结束或在「设置 → 模型与预算」调整上限`,
+      };
+    } catch {
+      // Budget read failures must not break analysis on databases without the budget table.
+      return { ok: true };
+    }
+  }
+
   getActiveBatchIds(): ReadonlySet<string> {
     return new Set(this.activeRuns.keys());
   }
@@ -1324,6 +1377,14 @@ export class AnalysisRunner {
         await this.outbox.flush(rep.effects);
       }
       return { batchId, status: "done", processedCount: 0, modelUsed: "", errorMessage: null };
+    }
+
+    // ADR-4 / audit LLM10: analysis batches now count against the existing `sf_ai_budget` table
+    // (one running analysis batch = 1 in-flight unit; an `analysis` scope row overrides `global`).
+    const budgetGate = this.checkAnalysisBudget();
+    if (!budgetGate.ok) {
+      this.engine.failAnalysisBatch(batchId, budgetGate.message, 0, "failed");
+      return { batchId, status: "failed", processedCount: 0, modelUsed: "", errorMessage: budgetGate.message };
     }
 
     if (!this.llm || typeof this.llm.stream !== "function") {

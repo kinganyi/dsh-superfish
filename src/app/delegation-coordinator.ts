@@ -74,11 +74,25 @@ export interface DelegationCoordinatorLogger {
   warn?(...args: unknown[]): void;
 }
 
+export interface DelegationSettledInfo {
+  readonly delegationId: string;
+  readonly projectId: string;
+  readonly botId: string | null;
+  readonly cause: string;
+  readonly executionId: string;
+  readonly success: boolean;
+}
+
 export interface DelegationCoordinatorOptions {
   readonly store: M1DelegationsStore;
   readonly promptSession: (params: DelegationPromptParams) => Promise<DelegationPromptResult>;
   /** `storage.appendEvent` (hash-chained). Absent in pure unit rigs: audit events are skipped. */
   readonly appendEvent?: (input: DelegationEventAppendInput) => { readonly eventId: string; readonly seq?: number };
+  /**
+   * ADR-4: best-effort silent outcome sampling hook. Invoked AFTER the settlement transaction
+   * commits, once per delegation that reaches `done`; a thrown error never affects the ledger.
+   */
+  readonly onDelegationSettled?: (info: DelegationSettledInfo) => void;
   readonly now?: () => string;
   readonly logger?: DelegationCoordinatorLogger | null;
   /** Master switch for automatic follow-up delivery (event consumption still advances). */
@@ -166,6 +180,7 @@ export class DelegationCoordinator {
   private readonly store: M1DelegationsStore;
   private readonly promptSession: DelegationCoordinatorOptions["promptSession"];
   private readonly appendEvent: DelegationCoordinatorOptions["appendEvent"];
+  private readonly onDelegationSettled: DelegationCoordinatorOptions["onDelegationSettled"];
   private readonly nowFn: () => string;
   private readonly logger: DelegationCoordinatorLogger | null;
   private readonly autoWakeEnabled: boolean;
@@ -174,6 +189,13 @@ export class DelegationCoordinator {
   private readonly maxEventsPerTick: number;
   private readonly maxWakeupsPerTick: number;
   private readonly maxRoundsPerTick: number;
+  /** Settlements committed in this tick, drained only after the event transaction commits. */
+  private pendingSettlements: Array<{
+    readonly delegationId: string;
+    readonly projectId: string;
+    readonly toMembershipId: string;
+    readonly cause: string;
+  }> = [];
   private booted = false;
   private disposed = false;
   private inFlight: Promise<DelegationTickResult> | null = null;
@@ -190,6 +212,7 @@ export class DelegationCoordinator {
     this.store = options.store;
     this.promptSession = options.promptSession;
     this.appendEvent = options.appendEvent;
+    this.onDelegationSettled = options.onDelegationSettled;
     this.nowFn = options.now ?? (() => new Date().toISOString());
     this.logger = options.logger ?? null;
     this.autoWakeEnabled = options.autoWakeEnabled !== false;
@@ -677,9 +700,13 @@ export class DelegationCoordinator {
             this.store.setEventCursor(ev.seq, now);
           });
         } catch (err) {
+          // Rolled back: a settlement recorded inside the failed transaction is not real.
+          this.pendingSettlements.length = 0;
           this.warn(`event ${ev.seq} (${ev.type}) failed; cursor kept for retry: ${err instanceof Error ? err.message : String(err)}`);
           break;
         }
+        // ADR-4: sample real outcomes only after the settlement transaction has committed.
+        this.drainSettledOutcomes();
         eventsProcessed += 1;
         acted = true;
       }
@@ -1240,7 +1267,40 @@ export class DelegationCoordinator {
       detail,
       createdAt: now,
     });
+    if (status === "done") {
+      // Queued (not sampled) here: the enclosing event transaction may still roll back.
+      this.pendingSettlements.push({
+        delegationId: d.delegationId,
+        projectId: d.projectId,
+        toMembershipId: d.toMembershipId,
+        cause,
+      });
+    }
     return true;
+  }
+
+  /** Drain committed settlements through the optional ADR-4 sampler; never throws. */
+  private drainSettledOutcomes(): void {
+    if (this.pendingSettlements.length === 0) return;
+    const pending = this.pendingSettlements.splice(0);
+    if (!this.onDelegationSettled) return;
+    for (const p of pending) {
+      try {
+        const membership = this.store.getMembershipState(p.toMembershipId);
+        this.onDelegationSettled({
+          delegationId: p.delegationId,
+          projectId: p.projectId,
+          botId: membership?.botId ?? null,
+          cause: p.cause,
+          executionId: `outcome:delegation:${p.delegationId}:done`,
+          success: true,
+        });
+      } catch (err) {
+        this.warn(
+          `silent outcome sampling for delegation ${p.delegationId} failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
   }
 
   private releaseDepsForFact(fact: DelegationFact, ev: DelegationEventRow, now: string, scopeProjectId?: string): void {

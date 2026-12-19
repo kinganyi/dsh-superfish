@@ -190,12 +190,14 @@ dsh plugin --profile desktop add ./dsh-superfish
 - **数据在你自己机器上**：默认位于 DSH 数据目录旁的 `.dsh-data/superfish/`（`control.sqlite` / `memory.sqlite` / `corpus.sqlite`）；可在「设置 → 存储」查看并整体迁移。插件不向云端上传你的数据。
 - **采集默认全开，供给按级过滤**：语料与记忆默认记录；注入上下文、响应检索、把语料供出时按可见范围过滤，并逐笔写入访问日志。
 - **诚实的安全边界**：六层权限是协议内的治理边界，用于防止遵守工具约定的 AI 越界；它不替代操作系统账户隔离或全盘加密。
+- **受控自进化（ADR-4 Wave-3）**：KR 验收/退回与委托结算后由系统静默写入 `sf_function_outcome_samples`（固定枚举 note + 幂等 execution_id + 项目名册隔离 + `outcome_sampling` 上限设置）；普通项目/成员绑定会话不能拉取分析批次或被标 `is_analyst`，`dsh-adapter` 过滤 `[SuperFish`/`sf-*`/`msg_sf_*` 自指消息；`AnalysisRunner` 遵守 `sf_ai_budget`。详见 [`docs/RSI-SILENT-SAMPLING.md`](./docs/RSI-SILENT-SAMPLING.md)。
 
 ---
 
 ## 工程与质量
 
-- **48 组验证脚本 + 1 组 Vitest 套件（`tests/*.test.ts`）+ 10 项共享门禁**（共 108 项）由 `verify-all` 调度，在系统 Node 与 DSH Electron 内置 Node 两套运行时上各跑一遍。共享门禁含调度器自测 `verify-all-selftest.mjs`（参数、断点续跑、keep-going 汇总、计时与子集标签）。
+- **49 组验证脚本 + 1 组 Vitest 套件（`tests/*.test.ts`）+ 10 项共享门禁**（共 110 项）由 `verify-all` 调度，在系统 Node 与 DSH Electron 内置 Node 两套运行时上各跑一遍。共享门禁含调度器自测 `verify-all-selftest.mjs`（参数、断点续跑、keep-going 汇总、计时与子集标签）。
+- **确定性属性/失败注入门禁** `verify-property-matrix.mjs`：零外部依赖（内置固定种子伪随机 + 穷举矩阵），覆盖六层策略与四格归属（归一化/拒绝优先/人门）、路径安全（绝对/UNC/`..`/Windows 边界）、委托与唤醒状态机（幂等/重放/非法迁移）、KR 多交付/退回/验收、记忆作用域隔离、`dsh-adapter` 自指与敏感过滤；每轮在隔离副本中对每组性质注入单点变异，要求对照组全绿且变异体必红。
 - 验证套件只读构建产物：主机能力从 `lib/index.js` 导入，纯客户端视图辅助及 worker/子进程用的存储原语从**不发布**的 `lib/test-exports.js` 导入（不在 `package.json#files`）；构建后产物由 `build-artifact-check` 校验指纹。
 - 静态文案门禁 `copy-lint.mjs`：扫描 `src/client` 与后端直吐文案源，硬禁词、幽灵入口、`您` / `Owner` 违规即失败，长括号与超长句只打印告警；`node scripts/copy-lint.mjs --self-test` 可自证词法提取与变异会失败。
 - 公共仓隐私与可发布性门禁 `privacy-check.mjs`：拦截文档/发布源码里的机器绝对路径、生产形态记录 ID、迁移脚本硬编码会话 UUID，以及发布包混入生成的 `tsconfig.build.json` / `.map`；`--self-test` 以变异夹具自证会失败。

@@ -136,6 +136,6 @@ queued ──依赖满足/事件──▶ active ──KR 交付提交──▶ 
 ## 9. 验收与证据
 
 - 单测/集成：`tests/delegations.test.ts`（7 个 Vitest 用例，合成临时 DB + 真实 `applyForTest` 引擎/迁移；覆盖最小样例、重放/延迟、隔离/撤权/无绑定、熔断、生产接线(事件观察者微任务 + 启动对账)、离线/重启/不确定投递、fresh/upgrade 迁移）。
-- 构建产物套件：`scripts/verify-delegations.mjs`（经 `lib/index.js` 跑通 D1–D3；已登记进 `verify-all.mjs` 的 `SUITES`，门数 47→48 套件、106→108 门）。
-- 计数同步：`build-artifact-check.mjs`（33 SQL / 39 文件）、`verify-all-selftest.mjs`（108 门）、`verify-w2-storage.mjs`、`verify-v26-perf.mjs`、`verify-v29-loop-closure.mjs`、`verify-v31-kr-governance.mjs`、`verify-v32-remote-station*.mjs`、`README.md`、`CONTRIBUTING.md`。
+- 构建产物套件：`scripts/verify-delegations.mjs`（经 `lib/index.js` 跑通 D1–D3；已登记进 `verify-all.mjs` 的 `SUITES`；ADR-2 合并时为 48 套件 / 108 门，Wave3 属性门禁并入后现状为 49 套件 / 110 门）。
+- 计数同步：`build-artifact-check.mjs`（33 SQL / 39 文件）、`verify-all-selftest.mjs`（110 门）、`verify-w2-storage.mjs`、`verify-v26-perf.mjs`、`verify-v29-loop-closure.mjs`、`verify-v31-kr-governance.mjs`、`verify-v32-remote-station*.mjs`、`README.md`、`CONTRIBUTING.md`、`docs/ARCHITECTURE.md`、`docs/PROJECT-LIBRARY.md`。
 - 详见提交信息与回执；未实跑的门不宣称通过。
