@@ -57,11 +57,12 @@ node scripts/verify-all.mjs                # 103 门；第二运行时自动发�
 
 - 双运行时运行 Electron 时需设 `ELECTRON_RUN_AS_NODE=1`，并传入脚本绝对路径（或直接由 `verify-all` 调度）。
 - 2026-12-19 收尾实测：typecheck `errors:0`；`build` 尾部 `build-artifact-check PASS`；copy-lint、boundary、privacy 均 `EXIT 0`；上述受影响套件系统 Node 全绿，Electron Node 下 `verify-y03-cleanup`（5/5）、`verify-hive-retire`（8/8）、`verify-m0`（8/8）、`verify-m1`（7/7）、`verify-phase-c-cognition`（10/10）、`verify-r09-storage-integrity`（7/7）通过；`verify-o09-storage-hardening` 首轮 Electron 出现 1 次 T5 DirLock 多进程竞态残留偶发失败，随后连续 3 次均 10/10 PASS。
+- 全量 `verify-all` 收尾尝试（系统 Node）：plan 103 门；9 项共享门禁与 `verify-m0`–`verify-m6` 通过后停于 `verify-v23-hardening` T4。原因为 `preview-server` 的 `.superfish.lock` mtime 快照在两个子进程期间跨过 live DSH 宿主约 5.003s 一次的生产锁心跳（隔离单跑同套件仍 14/15，仅 T4 同一断言；其余 14 项及隔离迁移演练通过）；与本分支改动无关，未改生产锁、未停宿主，也未据此宣称全量 103/103。
 - 本次未改 schema/迁移/数据；回退只需按上表 `git revert` 对应提交，无生产数据回滚步骤。
 
 ## 五、残余与后续
 
-1. 上述 o09 T5 在 Electron 首轮出现一次 `.superfish.lock.reap-claim.lock` 残留（非本线改动的 DirLock 逻辑，系统 Node 与 Electron 重跑均通过）；属既有偶发，建议后续单列排查，不计入本线已修复项。
+1. 环境性偶发（均非本线改动，未修复、未写成绿）：① o09 T5 在 Electron 首轮出现一次 `.superfish.lock.reap-claim.lock` 残留，系统 Node 与 Electron 重跑均通过，建议单列排查 DirLock 多进程竞态；② v23 T4 在 live DSH 宿主持有生产锁时与宿主每约 5s 的锁心跳抢 mtime 快照，建议测试侧在 live host 持有锁时跳过 mtime 断言或改为存在性/内容断言，单列处理。
 2. `run-etl.mjs` / `etl-from-frozen.ts` 仍留，需产品决策是否下线。
 3. 归档两条 hive 迁移脚本的已知缺陷仅在 README 记档，未修复也不应执行。
 4. 本线只收敛 `sqlite-storage.ts` 的机械透传；审计 06 其余冗余/过度设计项未在本分支处理。
