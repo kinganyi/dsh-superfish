@@ -195,7 +195,7 @@ dsh plugin --profile desktop add ./dsh-superfish
 
 ## 工程与质量
 
-- **34 组验证脚本 + 6 项共享门禁**（共 74 项）由 `verify-all` 调度，在系统 Node 与 DSH Electron 内置 Node 两套运行时上各跑一遍。
+- **40 组验证脚本 + 1 组 Vitest 套件（`tests/*.test.ts`）+ 7 项共享门禁**（共 89 项）由 `verify-all` 调度，在系统 Node 与 DSH Electron 内置 Node 两套运行时上各跑一遍。
 - 静态文案门禁 `copy-lint.mjs`：扫描 `src/client` 与后端直吐文案源，硬禁词、幽灵入口、`您` / `Owner` 违规即失败，长括号与超长句只打印告警；`node scripts/copy-lint.mjs --self-test` 可自证词法提取与变异会失败。
 - 静态架构边界检查 `boundary-check.mjs`；`typecheck`（tsc 6，0 错误）；`build` + 产物指纹对齐 `build-artifact-check`（防「跑旧码假绿」）。
 - 测试要求「可失败」：先注入坏输入证明判据会变红，再看未变异时全绿；所有测试在临时目录隔离运行，不碰生产库。

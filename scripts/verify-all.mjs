@@ -7,14 +7,16 @@ import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { PLUGIN_DIR, resolveDshElectronNode } from "./toolchain.mjs";
 
-const steps = [
+const sharedSteps = [
   { name: "typecheck (strict 0 errors)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "typecheck.mjs")] },
   { name: "boundary-check (5-layer & security)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "boundary-check.mjs")] },
   { name: "host-upgrade-check (DSH 0.3.0)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "host-upgrade-check.mjs")] },
   { name: "host-upgrade-check --self-test", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "host-upgrade-check.mjs"), "--self-test"] },
   { name: "build + build-artifact-check", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "build.mjs")] },
   { name: "copy-lint (static copy gate)", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "copy-lint.mjs")] },
+  { name: "copy-lint --self-test", cmd: process.execPath, args: [join(PLUGIN_DIR, "scripts", "copy-lint.mjs"), "--self-test"] },
 ];
+const steps = [...sharedSteps];
 
 const suites = [
   "verify-m0",
@@ -25,6 +27,7 @@ const suites = [
   "verify-m5",
   "verify-m6",
   "verify-v23-hardening",
+  "verify-r07-security",
   "verify-bot-shared-memory",
   "verify-v24-steering",
   "verify-hive-retire",
@@ -44,22 +47,26 @@ const suites = [
   "verify-project-library",
   "verify-companion-store",
   "verify-companion-inquiry",
+  "verify-desktop-presence",
+  "verify-desktop-chat",
   "verify-analysis-auto-run",
   "verify-v31-vault-edit",
   "verify-v31-kr-governance",
   "verify-v31-patrol-followups",
   "verify-v31-factory-preset",
   "verify-r09-storage-integrity",
+  "verify-station-script-ps51",
+  "verify-v32-station-worker",
   "verify-v32-remote-station",
   "verify-v32-remote-station-data",
 ];
 const electronExe = resolveDshElectronNode();
 const runtimes = [{ label: "system node", cmd: process.execPath, env: process.env }];
+const expectedGates = sharedSteps.length + suites.length * 2 + 2; // + Vitest per runtime
 if (electronExe) {
   runtimes.push({ label: "DSH Electron Node", cmd: electronExe, env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" } });
 } else {
   if (process.env.DSH_ALLOW_SINGLE_RUNTIME !== "1") {
-    const expectedGates = 6 + suites.length * 2;
     console.error(
       `DSH Electron unavailable. Dual-runtime verification is required (expected ${expectedGates}/${expectedGates} gates). `
       + "Set DSH_ELECTRON to the DSH Electron executable, or explicitly set DSH_ALLOW_SINGLE_RUNTIME=1 "
@@ -73,6 +80,12 @@ for (const { label, cmd, env } of runtimes) {
   for (const suite of suites) {
     steps.push({ name: suite + " (" + label + ")", cmd, args: [join(PLUGIN_DIR, "scripts", suite + ".mjs")], env });
   }
+  steps.push({
+    name: "vitest tests/*.test.ts (" + label + ")",
+    cmd,
+    args: [join(PLUGIN_DIR, "scripts", "verify-vitest.mjs")],
+    env,
+  });
 }
 
 for (const step of steps) {

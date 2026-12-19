@@ -85,7 +85,7 @@ const requiredMigrations = [
   "migrations/corpus/0003_v3_corpus_realtime_tiered.sql",
   "migrations/corpus/0004_v26_perf_indexes.sql",
 ];
-// The shipped artifact contract is exactly: 5 build outputs + 27 SQL migrations = 32 files.
+// The shipped artifact contract is exactly: 5 build outputs + 28 SQL migrations = 33 files.
 // `lib/build-stamp.json` (the manifest), `lib/tsconfig.build.json` and source maps are build
 // metadata rather than independently shipped runtime artifacts, so they stay outside this set.
 const requiredBuildArtifacts = [
@@ -97,8 +97,8 @@ const requiredBuildArtifacts = [
 ];
 const requiredArtifacts = [...requiredBuildArtifacts, ...requiredMigrations];
 check(
-  "shipped artifact manifest is complete (32 files: 5 build outputs + 27 SQL migrations)",
-  requiredArtifacts.length === 32 && new Set(requiredArtifacts).size === 32,
+  "shipped artifact manifest is complete (33 files: 5 build outputs + 28 SQL migrations)",
+  requiredArtifacts.length === 33 && new Set(requiredArtifacts).size === 33,
   `manifest lists ${String(requiredArtifacts.length)} entries / ${String(new Set(requiredArtifacts).size)} unique`,
 );
 check(
@@ -208,7 +208,7 @@ if (!existsSync(STAMP_PATH)) {
   );
   const unexpectedArtifacts = stampedKeys.filter((name) => !expectedSet.has(name)).sort();
   check(
-    "build-stamp artifact manifest equals the full 32-file shipped set",
+    "build-stamp artifact manifest equals the full 33-file shipped set",
     missingArtifacts.length === 0 && unexpectedArtifacts.length === 0 && stampedKeys.length === requiredArtifacts.length,
     `missing=[${missingArtifacts.join(", ")}] unexpected=[${unexpectedArtifacts.join(", ")}] stamped=${String(stampedKeys.length)}`,
   );

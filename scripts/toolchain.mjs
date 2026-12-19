@@ -112,6 +112,35 @@ export function resolveTsc() {
   return null;
 }
 
+/**
+ * Locates the Vitest CLI bundled with a DSH checkout (`node_modules/vitest/vitest.mjs`)
+ * so `tests/*.test.ts` can run without adding dependencies to the plugin repo.
+ * `DSH_VITEST` may point directly at a vitest entry point.
+ */
+export function resolveVitest() {
+  const explicit = process.env.DSH_VITEST;
+  if (typeof explicit === "string" && explicit.trim()) {
+    const entry = resolve(explicit);
+    if (!existsSync(entry)) throw new Error(`Invalid DSH_VITEST path: ${entry}`);
+    let version = "unknown";
+    try {
+      const pkgPath = join(dirname(entry), "package.json");
+      if (existsSync(pkgPath)) version = JSON.parse(readFileSync(pkgPath, "utf8")).version ?? "unknown";
+    } catch { /* version is informational only */ }
+    return { entry, version, root: dirname(entry), how: "DSH_VITEST env" };
+  }
+  for (const { root, how } of dshRootCandidates()) {
+    const entry = join(root, "node_modules", "vitest", "vitest.mjs");
+    if (!existsSync(entry)) continue;
+    let version = "unknown";
+    try {
+      version = JSON.parse(readFileSync(join(dirname(entry), "package.json"), "utf8")).version ?? "unknown";
+    } catch { /* version is informational only */ }
+    return { entry, version, root, how };
+  }
+  return null;
+}
+
 export function resolveTypeRoots() {
   const roots = [];
   const seen = new Set();
