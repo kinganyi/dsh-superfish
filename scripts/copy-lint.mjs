@@ -4,7 +4,7 @@
  *
  * 扫描范围（默认当前仓库）：
  *   - `src/client/**\/*.{ts,tsx}` 全部文件；
- *   - 后端直吐 / 预设 / 新功能用户可见文案源文件（BACKEND_FILES，显式清单）。
+ *   - `src/` 下除 `src/client/` 外的全部后端 TS/TSX 源文件（自动发现，不维护手工清单）。
  *
  * 实现：零依赖、仅 Node 内置模块的 TS/TSX 轻量词法器。
  *   - 跳过 `//`、`/* *\/`、JSX `{/* *\/}` 注释；
@@ -46,39 +46,13 @@ const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const HERE = dirname(SCRIPT_PATH);
 const REPO_ROOT = dirname(HERE);
 
-/** 后端直吐文案源（只按字符串字面量检查）。 */
-export const BACKEND_FILES = [
-  "src/domain/decision-evolution.ts",
-  "src/domain/function-admission.ts",
-  "src/domain/admission-gates.ts",
-  "src/domain/flagship-preset.ts",
-  "src/domain/factory-preset.ts",
-  "src/host/l1-action-cards.ts",
-  "src/app/home-service.ts",
-  "src/app/companion-local.ts",
-  "src/app/companion-inquiry.ts",
-  "src/app/companion-evidence.ts",
-  "src/host/governance-routes.ts",
-  "src/host/channel-notifier.ts",
-  "src/host/question-waterfall.ts",
-  "src/domain/kr-governance.ts",
-  "src/host/routes/projects-routes.ts",
-  "src/host/routes/projects-kr-routes.ts",
-  "src/host/routes/evolution-analysis-routes.ts",
-  "src/host/routes/corpus-ingest-routes.ts",
-  "src/host/routes/projects-patrol-routes.ts",
-  "src/app/library-service.ts",
-  "src/app/library-capture.ts",
-  "src/host/library-tool.ts",
-  "src/host/routes/library-routes.ts",
-  "src/app/station-provisioner.ts",
-  "src/app/station-relay.ts",
-  "src/app/station-prompt.ts",
-  "src/host/routes/stations-routes.ts",
-  "src/app/analysis-auto-runner.ts",
-  "src/app/ai-task-worker.ts",
-  "src/host/memory-tools.ts",
-];
+/**
+ * 当前仓库后端扫描范围快照（`src/**` 除 `src/client/**` 外的全部 TS/TSX）。
+ * 实际扫描按给定 root 自动发现，新增后端文件无需登记即可被检查。
+ */
+export const BACKEND_FILES = Object.freeze(
+  discoverBackendFiles(REPO_ROOT).map((abs) => toPosix(relative(REPO_ROOT, abs))),
+);
 
 /** 07 硬禁词表 + 本波追加词（全站 0）。 */
 export const HARD_WORDS = [
@@ -1317,6 +1291,22 @@ function walkTsFiles(dir) {
   return out.sort();
 }
 
+/** `src/` 下除 `src/client/` 外的全部 TS/TSX 文件（Windows 大小写不敏感）。 */
+function discoverBackendFiles(root) {
+  const srcDir = join(root, "src");
+  if (!existsSync(srcDir)) return [];
+  const clientKey = normalizeDirKey(join(srcDir, "client"));
+  return walkTsFiles(srcDir).filter((abs) => {
+    const key = normalizeDirKey(abs);
+    return key !== clientKey && !key.startsWith(clientKey + sep);
+  });
+}
+
+function normalizeDirKey(value) {
+  const abs = resolve(value);
+  return process.platform === "win32" ? abs.toLowerCase() : abs;
+}
+
 function collectTargets(root, explicitFiles) {
   const list = [];
   if (explicitFiles && explicitFiles.length > 0) {
@@ -1335,8 +1325,8 @@ function collectTargets(root, explicitFiles) {
       list.push({ abs, rel, mode: "client" });
     }
   }
-  for (const rel of BACKEND_FILES) {
-    const abs = join(root, rel);
+  for (const abs of discoverBackendFiles(root)) {
+    const rel = toPosix(relative(root, abs));
     list.push({ abs, rel, mode: "backend" });
   }
   const seen = new Set();
@@ -1668,8 +1658,10 @@ function runSelfTest(opts = {}) {
   try {
     mkdirSync(join(tmpRoot, "src", "client"), { recursive: true });
     mkdirSync(join(tmpRoot, "src", "app"), { recursive: true });
+    mkdirSync(join(tmpRoot, "src", "domain"), { recursive: true });
     writeFileSync(join(tmpRoot, "src", "client", "Good.tsx"), GOOD_CLIENT, "utf8");
     writeFileSync(join(tmpRoot, "src", "app", "GoodBackend.ts"), GOOD_BACKEND, "utf8");
+    writeFileSync(join(tmpRoot, "src", "domain", "AutoDiscoveredNew.ts"), 'export const message = "请确认您的选择";\n', "utf8");
     writeFileSync(join(tmpRoot, "src", "client", "Bad.tsx"), 'export const Bad = () => <p>这是主脑文本，请您确认 Owner 的墓碑。</p>;\n', "utf8");
     writeFileSync(join(tmpRoot, "src", "client", "WarnOnly.tsx"), `export const W = () => <p>${"景".repeat(37)}</p>;\n`, "utf8");
 
@@ -1717,6 +1709,14 @@ function runSelfTest(opts = {}) {
       assert(res.status === 1, `expected exit 1, got ${res.status}`);
       const report = JSON.parse(res.stdout);
       assert(report.pass === false && report.files.missing.includes("src/client/NoSuchFile.tsx"), JSON.stringify(report.files));
+    });
+
+    check("默认范围自动发现新增后端文件：无需登记清单也会检查并拦截", () => {
+      const report = runCopyLint(tmpRoot);
+      const hit = report.violations.find((v) => v.file === "src/domain/AutoDiscoveredNew.ts" && v.word === "您");
+      assert(Boolean(hit), `new backend file was not discovered/checked: ${JSON.stringify(report.violations)}`);
+      assert(report.files.backend === 2, `expected both backend files discovered, got ${report.files.backend}`);
+      assert(report.files.missing.length === 0, JSON.stringify(report.files.missing));
     });
   } finally {
     rmSync(tmpRoot, { recursive: true, force: true });

@@ -43,7 +43,7 @@ export function buildAnalysisToolDefinitions(
             type: "string",
             enum: [...ANALYSIS_GROUP_KINDS],
             description:
-              "vault_analysis（知识库分类与提炼）| corpus_triage（语料一阶粗筛）| corpus_distill（高价值二阶深炼）| memory_consolidate（记忆整理与职能打磨）",
+              "vault_analysis（知识库分类与提炼）| corpus_triage（语料一阶粗筛）| corpus_distill（高价值对话深度提炼）| memory_consolidate（记忆整理与职能打磨）",
           },
           batchSize: { type: "integer", description: "单批样本数量（知识库建议 10，语料粗筛建议 50）" },
           analystSessionUid: { type: "string", description: "当前分析者会话 ID，系统将自动标记防递归" },
@@ -159,7 +159,7 @@ export function buildAnalysisToolDefinitions(
           batchId: { type: "string", description: "批次号（anb_...）" },
           classifications: {
             type: "array",
-            description: "知识库分类 [{ docId, category, summary }]",
+            description: "知识库分类（每项：文档编号、分类、摘要）",
             items: {
               type: "object",
               properties: {

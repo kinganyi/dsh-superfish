@@ -1020,7 +1020,7 @@ export class M2BotsFunctionsStore {
       return {
         ok: false,
         code: "BOT_WRITER_BUSY",
-        message: `BOT ${botId} 当前单写者被会话 ${current.sessionUid} 持有，需显式交接或等待过期接管`,
+        message: `BOT ${botId} 当前由会话 ${current.sessionUid} 占用写入，需显式交接或等待过期接管`,
       };
     }
 
@@ -1046,7 +1046,7 @@ export class M2BotsFunctionsStore {
       return {
         ok: false,
         code: "BOT_WRITER_NOT_HOLDER",
-        message: `会话 ${fromSessionUid} 并非 BOT ${botId} 的当前活跃单写者`,
+        message: `会话 ${fromSessionUid} 并非 BOT ${botId} 的当前活跃写入会话`,
       };
     }
     const now = nowIso();
@@ -1085,7 +1085,7 @@ export class M2BotsFunctionsStore {
         return {
           ok: false,
           code: "BOT_WRITER_NOT_EXPIRED",
-          message: `当前单写者尚未过期（expiresAt=${String(current.expiresAt)}），拒绝未授权抢占`,
+          message: `当前写入占用尚未过期（expiresAt=${String(current.expiresAt)}），拒绝未授权抢占`,
         };
       }
     }
@@ -1929,7 +1929,7 @@ export class M2BotsFunctionsStore {
           code: "MERGE_STRATEGY_REQUIRED",
           message:
             "合并提案必须显式声明 mergeStrategy='deep_copy' 及非空 mergeSourceIds；"
-            + "来源职能须从既有职能中选择（不允许自合并），且案例与步骤一律深拷贝而非共享引用",
+            + "来源职能须从既有职能中选择（不允许自合并），且案例与步骤一律完整复制而非共享引用",
         };
       }
     }
@@ -2271,7 +2271,7 @@ export class M2BotsFunctionsStore {
         status: targetStatus === "published" ? "draft" : "proposed",
         actorId: input.actorId,
         now,
-        whyChange: input.whyChange ?? `深拷贝合并职能：${sourceDetails.map((s) => s.name).join("、")}`,
+        whyChange: input.whyChange ?? `完整复制合并职能：${sourceDetails.map((s) => s.name).join("、")}`,
         predictionJson: input.predictionJson ?? { expectedImpact: "收敛重叠职能并保留全部历史案例与步骤" },
         contextJson: revContext,
         coversJson: mergedCovers,
@@ -2392,7 +2392,7 @@ export class M2BotsFunctionsStore {
     if (currentStatus === "blocked" && (status === "draft" || status === "review")) {
       throw new FunctionAdmissionError(
         "BLOCKED_FROZEN_UNTIL_UNBLOCK",
-        `职能当前处于熔断状态（blocked），不得降级为 ${status} 绕过解冻；必须由人类所有者绑定更高修复修订并发布（补齐 prediction / active 案例 / 实测样本后走统一解冻发布）`,
+        `职能当前处于熔断状态（blocked），不得降级为 ${status} 绕过解冻；必须由你本人绑定更高修复修订并发布（补齐 prediction / active 案例 / 实测样本后走统一解冻发布）`,
       );
     }
     if (currentStatus === "blocked" && status === "published") {

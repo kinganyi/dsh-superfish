@@ -125,7 +125,7 @@ export function buildFunctionToolDefinitions(
           return toolErrorResponse(
             RECORD_OUTCOME_TOOL,
             "TRIAL_OUTCOME_REQUIRES_OWNER",
-            "工具仅可回报当前 live 修订的执行结果；候选修订试运行样本必须由人类所有者经面板 API 按 revisionId 记录",
+            "工具仅可回报当前 live 修订的执行结果；候选修订试运行样本必须由你本人经面板 API 按 revisionId 记录",
             { delegationRef: actor.delegationRef },
           );
         }

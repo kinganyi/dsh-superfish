@@ -464,7 +464,7 @@ async function verifyDestinationFile(
   if (actualSha256 !== expectedSha256) {
     return {
       ok: false,
-      reason: `SHA-256 逐字节校验失配（expected=${expectedSha256.slice(0, 12)} actual=${actualSha256.slice(0, 12)}）`,
+      reason: `逐字节内容校验失配（expected=${expectedSha256.slice(0, 12)} actual=${actualSha256.slice(0, 12)}）`,
     };
   }
   if (checkSqliteHeader && totalRead > 0) {

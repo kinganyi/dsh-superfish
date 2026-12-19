@@ -212,7 +212,7 @@ async function sealProjectSecret(pipe: DpapiPipe, scope: string, itemId: string,
   const entropy = binding(scope, itemId);
   if (typeof plaintext !== "string" || !plaintext.length || plaintext.length > MAX_SECRET_BYTES
       || !plaintext.isWellFormed() || Buffer.byteLength(plaintext) > MAX_SECRET_BYTES) {
-    throw new Error("凭据必须是非空文本，UTF-8 编码后最多 16 KiB。");
+    throw new Error("凭据必须是非空文本，编码后最多 16 KiB。");
   }
   const input = Buffer.alloc(entropy.length + Buffer.byteLength(plaintext));
   entropy.copy(input);

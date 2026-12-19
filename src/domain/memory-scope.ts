@@ -105,7 +105,7 @@ export function resolveMemoryScope(input: ResolveMemoryScopeInput): ResolveMemor
     return {
       ok: false,
       code: "MEMORY_SCOPE_UNRESOLVED",
-      message: "无法确定会话级记忆归属域：显式指定 scopeKind='session' 时必须提供有效的 scopeId 或 sessionUid",
+      message: "无法确定会话级记忆归属域：显式指定 scopeKind='session' 时必须提供有效的 scopeId 或会话 ID",
     };
   }
 

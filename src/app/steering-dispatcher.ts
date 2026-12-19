@@ -2474,7 +2474,7 @@ export class SteeringDispatcher {
         "只允许在当前远程工作目录内创建/修改文件；不要访问工作目录之外的文件，不要对外发送消息或执行需人工确认的动作；本地 SuperFish 工具在这里不可用。",
         "你的最终答复会由本地 SuperFish 自动发回原推进组线程，请直接给出最终答复。",
         "",
-        `项目：${params.projectName}（${params.projectKey}）｜房间：${msg.roomId}｜threadId：${params.effectiveThreadId}｜发送人：${msg.actor}`,
+        `项目：${params.projectName}（${params.projectKey}）｜房间：${msg.roomId}｜讨论串 ID：${params.effectiveThreadId}｜发送人：${msg.actor}`,
         "原始消息正文：",
         msg.body,
       ].join("\n");
@@ -2752,7 +2752,7 @@ export class SteeringDispatcher {
     const promptText = [
       `[SuperFish 项目推进组消息]`,
       `项目：${detail.project.name}（${detail.project.key}）`,
-      `项目推进组房间：${msg.roomId}｜讨论串 threadId：${effectiveThreadId}｜当前跳数：${effectiveHop}/${MAX_STEERING_HOPS}`,
+      `项目推进组房间：${msg.roomId}｜讨论串 ID：${effectiveThreadId}｜当前跳数：${effectiveHop}/${MAX_STEERING_HOPS}`,
       `发送人：${msg.actor}（${msg.kind}）`,
       `正文：`,
       msg.body,
@@ -2760,7 +2760,7 @@ export class SteeringDispatcher {
         ? [`〔附件：图片×${msg.attachments.length}，请在 SuperFish「项目推进组」查看〕`]
         : []),
       ``,
-      `操作指引：如需回复，请调用 superfish_post_steering 并携带相同的 threadId="${effectiveThreadId}"；仅在确需下游岗位介入时使用 @ 点名，切勿无故循环点名。`,
+      `操作指引：如需回复，请调用 superfish_post_steering 并携带相同的讨论串 ID；仅在确需下游岗位介入时使用 @ 点名，切勿无故循环点名。`,
       ...(resumeBlockedByOwner
         ? ["发起人已在面板点击继续：本条被高频截断的消息获一次性放行；请仅处理本条，不要循环互聊。"]
         : []),
@@ -2979,7 +2979,7 @@ export class SteeringDispatcher {
       ...(ticket.leaderContext ? [`负责人背景说明：${ticket.leaderContext}`] : []),
       ...(ticket.recommendation ? [`负责人建议方案：${ticket.recommendation}`] : []),
       ``,
-      `操作指引：若您可直接裁决，请调用 superfish_answer_question(ticketId="${ticket.ticketId}", ...)；若涉及项目总目标或需人类所有者最终拍板，请调用 superfish_escalate_question(ticketId="${ticket.ticketId}", target="human", ...)。`,
+      `操作指引：若你可直接裁决，请调用 superfish_answer_question(ticketId="${ticket.ticketId}", ...)；若涉及项目总目标或需你最终拍板，请调用 superfish_escalate_question(ticketId="${ticket.ticketId}", target="human", ...)。`,
     ].join("\n");
 
     const hostSessionId = pmMember.hostSessionId;

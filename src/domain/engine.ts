@@ -488,7 +488,7 @@ function normalizeKrOwnerEdits(raw: unknown):
       return {
         ok: false,
         code: "FIELD_NOT_ALLOWED",
-        message: `字段 ${key} 不可由 Owner 定义编辑写入：达成状态仅由 Owner 验收交付产生（achieved），进度百分比/旧状态已冻结只读`,
+        message: `字段 ${key} 不可由你定义编辑写入：达成状态仅由你验收交付产生（achieved），进度百分比/旧状态已冻结只读`,
       };
     }
     if (!KR_OWNER_EDIT_KEYS.has(key)) continue;
@@ -1140,7 +1140,7 @@ export class SuperfishEngine {
         action: "project.delete",
         targetKind: "project",
         targetId: projectKey.trim(),
-        denyMessage: "彻底删除项目属于不可逆人门边界，必须由已验人类所有者显式确认",
+        denyMessage: "彻底删除项目属于不可逆人门边界，必须由已通过身份校验的你本人显式确认",
         delegationRef: "human_gate:project.delete",
       },
     );
@@ -1249,7 +1249,7 @@ export class SuperfishEngine {
           action: "project.root.bind",
           targetKind: "project_root",
           targetId: params.projectKey,
-          denyMessage: "artifacts 成果区目录只能由已验人类所有者（Owner）在面板显式绑定；AI/工具不可绑定成果区",
+          denyMessage: "artifacts 成果区目录只能由已通过身份校验的你本人在面板显式绑定；AI/工具不可绑定成果区",
           delegationRef: "human_gate:project.kr.artifact_root",
         },
       );
@@ -1647,7 +1647,7 @@ export class SuperfishEngine {
   }): DomainResult<ProjectKeyResultView> {
     return errResult(
       "KR_UPSERT_DEPRECATED",
-      "upsertKeyResult 已废弃：AI/旧调用不得直接写入关键成果、status 或 progressPct；请用 superfish_propose_key_result 提议（Owner 认可），Owner 用 createKeyResult/updateKeyResultDefinition 维护定义",
+      "upsertKeyResult 已废弃：AI/旧调用不得直接写入关键成果、status 或 progressPct；请用 superfish_propose_key_result 提议（你认可），你用 createKeyResult/updateKeyResultDefinition 维护定义",
     );
   }
 
@@ -1655,7 +1655,7 @@ export class SuperfishEngine {
   deleteKeyResult(_krId: string): DomainResult<{ readonly deleted: boolean }> {
     return errResult(
       "KR_DELETE_DEPRECATED",
-      "deleteKeyResult 已废弃：关键成果不可硬删（交付证据保留历史），请由 Owner 退役（retireKeyResult）",
+      "deleteKeyResult 已废弃：关键成果不可硬删（交付证据保留历史），请由你退役（retireKeyResult）",
     );
   }
 
@@ -1953,7 +1953,7 @@ export class SuperfishEngine {
     if (params.deliverableSpec === undefined && params.requiredKinds === undefined) {
       return errResult(
         "INVALID_KR_PROPOSAL",
-        "requiredKinds 必填：至少指定一种交付证据类型（link 和/或 path），未问清请先写 openQuestions 并询问 Owner",
+        "requiredKinds 必填：至少指定一种交付证据类型（link 和/或 path），未问清请先写 openQuestions 并询问你",
       );
     }
     const specParsed = params.deliverableSpec !== undefined
@@ -2057,7 +2057,7 @@ export class SuperfishEngine {
       action: "project.kr.approve",
       targetKind: "kr_proposal",
       targetId: params.proposalId.trim(),
-      denyMessage: "KR 定义认可/编辑采纳属于不可代人门，必须由已验人类所有者（Owner）显式确认；AI/工具不得批准",
+      denyMessage: "KR 定义认可/编辑采纳属于不可代人门，必须由已通过身份校验的你本人显式确认；AI/工具不得批准",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -2173,7 +2173,7 @@ export class SuperfishEngine {
       action: "project.kr.reject",
       targetKind: "kr_proposal",
       targetId: params.proposalId.trim(),
-      denyMessage: "KR 提案裁决属于不可代人门，必须由已验人类所有者（Owner）操作；AI/工具不得驳回或批准",
+      denyMessage: "KR 提案裁决属于不可代人门，必须由已通过身份校验的你本人操作；AI/工具不得驳回或批准",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -2240,7 +2240,7 @@ export class SuperfishEngine {
       action: "project.kr.create",
       targetKind: "project",
       targetId: params.projectKey,
-      denyMessage: "KR 定义只能由已验人类所有者（Owner）创建或认可；AI/工具只能提议，不得直接创建生效 KR",
+      denyMessage: "KR 定义只能由已通过身份校验的你本人创建或认可；AI/工具只能提议，不得直接创建生效 KR",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -2326,7 +2326,7 @@ export class SuperfishEngine {
       action: "project.kr.update",
       targetKind: "key_result",
       targetId: params.krId,
-      denyMessage: "KR 定义编辑只能由已验人类所有者（Owner）操作；AI/工具只能提交修改提案",
+      denyMessage: "KR 定义编辑只能由已通过身份校验的你本人操作；AI/工具只能提交修改提案",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -2344,12 +2344,12 @@ export class SuperfishEngine {
         return errResult("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
       }
       if (current.lifecycle === "retired") {
-        return errResult("KR_STATE_CONFLICT", "已退役的关键成果不可编辑（请先由 Owner 重新开启）");
+        return errResult("KR_STATE_CONFLICT", "已退役的关键成果不可编辑（请先由你重新开启）");
       }
       if (current.lifecycle === "achieved") {
         return errResult(
           KR_ACHIEVED_REOPEN_REQUIRED,
-          "已达成 KR 需先重新开启再修改（请先由 Owner 执行 reopenKeyResult 后再编辑）",
+          "已达成 KR 需先重新开启再修改（请先由你执行 reopenKeyResult 后再编辑）",
         );
       }
       if (current.version !== params.baseVersion) {
@@ -2485,12 +2485,12 @@ export class SuperfishEngine {
       action: "project.kr.adopt_legacy",
       targetKind: "key_result",
       targetId: params.krId,
-      denyMessage: "旧 KR 补审采纳属于不可代人门，只能由已验人类所有者（Owner）逐条认可；禁止批量或 AI 自动认可",
+      denyMessage: "旧 KR 补审采纳属于不可代人门，只能由已通过身份校验的你本人逐条认可；禁止批量或 AI 自动认可",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
     if (params.deliverableSpec === undefined && params.requiredKinds === undefined) {
-      return errResult("INVALID_KR_DELIVERABLE_SPEC", "补审旧 KR 必须由 Owner 明确 requiredKinds（link 和/或 path，至少一种）");
+      return errResult("INVALID_KR_DELIVERABLE_SPEC", "补审旧 KR 必须由你明确 requiredKinds（link 和/或 path，至少一种）");
     }
     const specParsed = params.deliverableSpec !== undefined
       ? parseDeliverableSpec(params.deliverableSpec)
@@ -2665,7 +2665,7 @@ export class SuperfishEngine {
         "HUMAN_GATE_REQUIRED: 提交交付的人类身份未经 owner 验证或经工具通道伪造",
         traceId,
       );
-      return errResult("HUMAN_GATE_REQUIRED", "仅已验人类所有者（Owner）可在面板提交交付；AI 请通过可信工具身份提交");
+      return errResult("HUMAN_GATE_REQUIRED", "仅已通过身份校验的你本人可在面板提交交付；AI 请通过可信工具身份提交");
     }
     // SECURITY (R-07): NEVER trust callerRole / callerStreamId / callerIsActiveMember flags from
     // the request. Re-derive role + stream + active membership from the persisted roster and the
@@ -2858,7 +2858,7 @@ export class SuperfishEngine {
       action: "project.kr.accept",
       targetKind: "kr_delivery",
       targetId: params.deliveryId,
-      denyMessage: "成果验收属于不可代人门：只有已验人类所有者（Owner）可以验收交付并产生 achieved；AI/工具不得验收",
+      denyMessage: "成果验收属于不可代人门：只有已通过身份校验的你本人可以验收交付并产生 achieved；AI/工具不得验收",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -3058,7 +3058,7 @@ export class SuperfishEngine {
       action: "project.kr.reject_delivery",
       targetKind: "kr_delivery",
       targetId: params.deliveryId,
-      denyMessage: "成果退回属于不可代人门，只能由已验人类所有者（Owner）操作；AI/工具不得验收或退回",
+      denyMessage: "成果退回属于不可代人门，只能由已通过身份校验的你本人操作；AI/工具不得验收或退回",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -3153,10 +3153,10 @@ export class SuperfishEngine {
             "kr_delivery",
             delivery.deliveryId,
             "deny",
-            "仅原交付提交者本人或已验人类所有者可撤回待审交付",
+            "仅原交付提交者本人或已通过身份校验的你本人可撤回待审交付",
             traceId,
           );
-          return errResult("POLICY_DENIED", "仅原交付提交者本人或已验人类所有者（Owner）可撤回待审交付");
+          return errResult("POLICY_DENIED", "仅原交付提交者本人或已通过身份校验的你本人可撤回待审交付");
         }
       }
       const out = this.storage.runControlTx(() => {
@@ -3212,7 +3212,7 @@ export class SuperfishEngine {
       action: "project.kr.retire",
       targetKind: "key_result",
       targetId: params.krId,
-      denyMessage: "KR 退役只能由已验人类所有者（Owner）操作；AI/工具不得删除或退役关键成果",
+      denyMessage: "KR 退役只能由已通过身份校验的你本人操作；AI/工具不得删除或退役关键成果",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -3275,7 +3275,7 @@ export class SuperfishEngine {
       action: "project.kr.reopen",
       targetKind: "key_result",
       targetId: params.krId,
-      denyMessage: "重新开启关键成果只能由已验人类所有者（Owner）操作；AI/工具不得改变验收或生命周期",
+      denyMessage: "重新开启关键成果只能由已通过身份校验的你本人操作；AI/工具不得改变验收或生命周期",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -3341,7 +3341,7 @@ export class SuperfishEngine {
       action: "project.kr.reverify",
       targetKind: "kr_delivery",
       targetId: params.deliveryId,
-      denyMessage: "重新校验交付证据仅限已验人类所有者（Owner）面板操作",
+      denyMessage: "重新校验交付证据仅限已通过身份校验的你本人面板操作",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -3377,7 +3377,7 @@ export class SuperfishEngine {
           if (verified.sha256 !== delivery.sha256 || verified.sizeBytes !== delivery.sizeBytes) {
             changed = true;
             code = "KR_EVIDENCE_CHANGED";
-            message = "成果文件自提交后已变化（SHA-256 或大小不一致）";
+            message = "成果文件自提交后已变化（内容校验值或大小不一致）";
           }
           extra.sha256 = verified.sha256;
           extra.sizeBytes = verified.sizeBytes;
@@ -3646,7 +3646,7 @@ export class SuperfishEngine {
       `${prefix}请${roleLabel} ${assignee.botName || assignee.botId} 处理：${scope}${reminder.summary}`,
       `催办项：${followupId}｜提醒键：${reminder.reminderKey}`,
       `请在本线形成/更新关键成果 KR 提案后调用 superfish_respond_patrol_followup（followupId="${followupId}", outcome="goal_formed", goalRef=...），或说明当前无目标（outcome="no_goal", explanation=非空说明）。`,
-      `仅 Owner 可关闭催办项；催办送达不代表已读。`,
+      `仅你可关闭催办项；催办送达不代表已读。`,
     ].join("\n");
   }
 
@@ -3727,7 +3727,7 @@ export class SuperfishEngine {
       action: "patrol.followup.create",
       targetKind: "patrol_reminder",
       targetId: reminderKey,
-      denyMessage: "创建巡检催办项仅限 Owner 显式操作",
+      denyMessage: "创建巡检催办项仅限你显式操作",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -3960,7 +3960,7 @@ export class SuperfishEngine {
       action: "patrol.followup.urge",
       targetKind: "patrol_followup",
       targetId: followupId,
-      denyMessage: "再次催办巡检催办项仅限 Owner 显式操作",
+      denyMessage: "再次催办巡检催办项仅限你显式操作",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -4152,7 +4152,7 @@ export class SuperfishEngine {
       action: "patrol.followup.close",
       targetKind: "patrol_followup",
       targetId: followupId,
-      denyMessage: "关闭巡检催办项仅限 Owner 显式操作",
+      denyMessage: "关闭巡检催办项仅限你显式操作",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -4246,7 +4246,7 @@ export class SuperfishEngine {
       action: "patrol.followup.batch_create",
       targetKind: "project",
       targetId: String(params.projectKey ?? ""),
-      denyMessage: "批量催办巡检提醒仅限 Owner 显式操作",
+      denyMessage: "批量催办巡检提醒仅限你显式操作",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -4384,7 +4384,7 @@ export class SuperfishEngine {
                 `${i + 1}) [${x.followupId}] ${x.reminder.streamName ? `工作线「${x.reminder.streamName}」：` : ""}${x.reminder.summary}（提醒键 ${x.reminder.reminderKey}）`
               ),
               `请按 followupId 分别调用 superfish_respond_patrol_followup 回应：形成/更新本线 KR 提案后 outcome="goal_formed"，或 outcome="no_goal" 并给出非空说明（将 @PM）。`,
-              `仅 Owner 可关闭催办项；催办送达不代表已读。`,
+              `仅你可关闭催办项；催办送达不代表已读。`,
             ];
             const refs = fresh.flatMap((x) => [
               x.followupId,
@@ -4610,7 +4610,7 @@ export class SuperfishEngine {
         return deny("FOLLOWUP_ASSIGNEE_MISMATCH", "当前会话不是该指派负责人绑定的会话，拒绝回应");
       }
       if (row.status === "closed") {
-        return deny("FOLLOWUP_CLOSED", "催办项已由 Owner 关闭，不可再回应");
+        return deny("FOLLOWUP_CLOSED", "催办项已由你关闭，不可再回应");
       }
       const now = params.now ?? nowIso();
       type RespOut =
@@ -4688,7 +4688,7 @@ export class SuperfishEngine {
         const out = this.storage.runControlTx<RespOut>(() => {
           const fresh = this.storage.getPatrolFollowup(followupId);
           if (!fresh) return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: "巡检催办项不存在" };
-          if (fresh.status === "closed") return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已由 Owner 关闭，不可再回应" };
+          if (fresh.status === "closed") return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已由你关闭，不可再回应" };
           this.storage.updatePatrolFollowupResponse({
             followupId,
             status: "goal_formed",
@@ -4756,7 +4756,7 @@ export class SuperfishEngine {
       const out = this.storage.runControlTx<RespOut>(() => {
         const fresh = this.storage.getPatrolFollowup(followupId);
         if (!fresh) return { ok: false, code: "FOLLOWUP_NOT_FOUND", message: "巡检催办项不存在" };
-        if (fresh.status === "closed") return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已由 Owner 关闭，不可再回应" };
+        if (fresh.status === "closed") return { ok: false, code: "FOLLOWUP_CLOSED", message: "催办项已由你关闭，不可再回应" };
         const threadId = fresh.threadId && fresh.threadId.trim() ? fresh.threadId.trim() : nextId("roomThread");
         const stats = this.storage.getRoomSteeringHopStats(roomId, threadId, null);
         const hop = computeHopFromStats(stats, null, MAX_STEERING_HOPS);
@@ -4891,7 +4891,7 @@ export class SuperfishEngine {
       action: "project.kr.nudge",
       targetKind: "key_result",
       targetId: krId,
-      denyMessage: "关键成果手动催办仅限 Owner 显式操作",
+      denyMessage: "关键成果手动催办仅限你显式操作",
     });
     if (!gate.ok) return gate.result;
     const attr = gate.attr;
@@ -4921,7 +4921,7 @@ export class SuperfishEngine {
           sourceKind: "key_result",
           sourceId: kr.krId,
           projectId: kr.projectId,
-          reason: `关键成果「${kr.title}」交付待 Owner 验收`,
+          reason: `关键成果「${kr.title}」交付待你验收`,
           dedupKey: `kr:${kr.krId}:acceptance_waiting`,
           topicKey: `kr:${kr.krId}`,
         });
@@ -5047,8 +5047,8 @@ export class SuperfishEngine {
         ...(kr.deliverable ? [`要交付：${kr.deliverable}`] : []),
         ...(kr.visibleOutcome ? [`最终看到：${kr.visibleOutcome}`] : []),
         ...(kr.dueAt ? [`截止：${kr.dueAt}`] : []),
-        ...(note ? [`Owner 备注：${note}`] : []),
-        `（本条为 Owner 手动催办；仅发送提醒，不代表已读或已达成。）`,
+        ...(note ? [`你备注：${note}`] : []),
+        `（本条为你手动催办；仅发送提醒，不代表已读或已达成。）`,
       ];
       const msg = this.storage.postRoomMessage({
         roomId: room.roomId,
@@ -5159,7 +5159,7 @@ export class SuperfishEngine {
           const firstQ = ticket.questions[0]?.question ?? "新执行提问";
           const summary =
             ticket.status === "awaiting_human"
-              ? `【待您必答 · 执行暂停】${ticket.sourceBotName ?? "执行成员"} 提问：${firstQ}`
+              ? `【待你必答 · 执行暂停】${ticket.sourceBotName ?? "执行成员"} 提问：${firstQ}`
               : `【现场提问已转交负责人】${ticket.sourceBotName ?? "执行成员"} → ${ticket.leaderBotName ?? "团队负责人"}：${firstQ}`;
           this.storage.postRoomMessage({
             roomId: room.roomId,
@@ -5343,7 +5343,7 @@ export class SuperfishEngine {
             .map((a) => [...a.selected, ...(a.custom ? [a.custom] : [])].join(" / "))
             .filter(Boolean)
             .join("；");
-          const byLabel = params.handledByKind === "human" ? "您（人类拍板）" : ((ticket.leaderBotName ?? rawHandlerId) || "负责人");
+          const byLabel = params.handledByKind === "human" ? "你（人类拍板）" : ((ticket.leaderBotName ?? rawHandlerId) || "负责人");
           this.storage.postRoomMessage({
             roomId: room.roomId,
             actor: byLabel,
@@ -6219,7 +6219,7 @@ export class SuperfishEngine {
     if (!v.sessionUid || !session) {
       return errResult(
         "SESSION_REQUIRED",
-        "指派岗位必须同时绑定原生会话：请提供 sessionTitle 并由统一 provisioning 拉起新会话，或选择已有会话（sessionUid）",
+        "指派岗位必须同时绑定原生会话：请提供 sessionTitle 并由统一 provisioning 拉起新会话，或选择已有会话",
       );
     }
     const attr = resolveAttributionEnvelope({
@@ -6879,7 +6879,7 @@ export class SuperfishEngine {
       action: "project.goal.approve",
       targetKind: "goal_proposal",
       targetId: params.proposalId.trim(),
-      denyMessage: "项目总目标变更属于不可代人门，必须由已验人类所有者在面板显式确认生效",
+      denyMessage: "项目总目标变更属于不可代人门，必须由已通过身份校验的你本人在面板显式确认生效",
       delegationRef: "human_gate:project.goal.approve",
     });
     if (!gate.ok) return gate.result;
@@ -6951,7 +6951,7 @@ export class SuperfishEngine {
       action: "project.goal.reject",
       targetKind: "goal_proposal",
       targetId: params.proposalId.trim(),
-      denyMessage: "项目总目标变更裁决属于不可代人门，必须由已验人类所有者操作",
+      denyMessage: "项目总目标变更裁决属于不可代人门，必须由已通过身份校验的你本人操作",
       delegationRef: "human_gate:project.goal.reject",
     });
     if (!gate.ok) return gate.result;
@@ -7790,7 +7790,7 @@ export class SuperfishEngine {
       if (beforeDetail && beforeDetail.status === "blocked" && (status === "draft" || status === "review")) {
         return errResult(
           "BLOCKED_FROZEN_UNTIL_UNBLOCK",
-          `职能「${beforeDetail.name}」当前处于熔断状态（blocked），不得降级为 ${status} 绕过解冻；必须由人类所有者绑定并发布更高修复修订（补齐 prediction、active 案例与实测样本后走统一解冻发布）`,
+          `职能「${beforeDetail.name}」当前处于熔断状态（blocked），不得降级为 ${status} 绕过解冻；必须由你本人绑定并发布更高修复修订（补齐 prediction、active 案例与实测样本后走统一解冻发布）`,
         );
       }
       if (beforeDetail && (beforeDetail.status === "deprecated" || beforeDetail.status === "retired") && status === "published") {
@@ -7839,7 +7839,7 @@ export class SuperfishEngine {
               targetKind: "function",
               targetId: functionId,
               decision: "deny",
-              reason: `HUMAN_GATE_REQUIRED: 退化护栏解冻仅限人类所有者（actorKind=${attr.actorKind}）`,
+              reason: `HUMAN_GATE_REQUIRED: 退化护栏解冻仅限你本人（actorKind=${attr.actorKind}）`,
               traceId: nextId("trace"),
               onBehalfOf: attr.onBehalfOf,
               recordedBy: attr.recordedBy,
@@ -7847,7 +7847,7 @@ export class SuperfishEngine {
             });
             return errResult(
               "HUMAN_GATE_REQUIRED",
-              `职能「${before.name}」当前处于熔断状态（blocked），解冻必须由人类所有者签字确认；非人类主体（actorKind=${attr.actorKind}）无权解除退化护栏`,
+              `职能「${before.name}」当前处于熔断状态（blocked），解冻必须由你本人签字确认；非人类主体（actorKind=${attr.actorKind}）无权解除退化护栏`,
             );
           }
           const liveRevision = before.currentRevisionId
@@ -8154,7 +8154,7 @@ export class SuperfishEngine {
         recordedBy: attr.recordedBy,
         delegationRef: attr.delegationRef,
       });
-      return errResult("HUMAN_GATE_REQUIRED", "职能发布属于不可代人门，必须由已验人类所有者在面板显式批准生效");
+      return errResult("HUMAN_GATE_REQUIRED", "职能发布属于不可代人门，必须由已通过身份校验的你本人在面板显式批准生效");
     }
     const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
     if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
@@ -8267,7 +8267,7 @@ export class SuperfishEngine {
         recordedBy: attr.recordedBy,
         delegationRef: attr.delegationRef,
       });
-      return errResult("HUMAN_GATE_REQUIRED", "职能合并属于不可代人门，必须由已验人类所有者在面板显式批准执行");
+      return errResult("HUMAN_GATE_REQUIRED", "职能合并属于不可代人门，必须由已通过身份校验的你本人在面板显式批准执行");
     }
     const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
     if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
@@ -8482,7 +8482,7 @@ export class SuperfishEngine {
         recordedBy: attr.recordedBy,
         delegationRef: attr.delegationRef,
       });
-      return errResult("HUMAN_GATE_REQUIRED", "职能版本回滚属于不可代人门，必须由已验人类所有者在面板显式批准执行");
+      return errResult("HUMAN_GATE_REQUIRED", "职能版本回滚属于不可代人门，必须由已通过身份校验的你本人在面板显式批准执行");
     }
     const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
     if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
@@ -8726,7 +8726,7 @@ export class SuperfishEngine {
     if (resolvedScope.scopeKind === "role" && input.createdByKind !== "human") {
       return errResult(
         "ROLE_SCOPE_HUMAN_ONLY",
-        "共享 role 作用域只能由人类所有者直接写入；AI/BOT 必须提交记忆准入提案并由人类确认",
+        "共享 role 作用域只能由你本人直接写入；AI/BOT 必须提交记忆准入提案并由人类确认",
       );
     }
     const cleanSupersedesId =
@@ -8980,7 +8980,7 @@ export class SuperfishEngine {
       }
       // Defense in depth: even if a permissive policy were granted, only a human may erase memory.
       if (attr.actorKind !== "human") {
-        return errResult("HUMAN_GATE_REQUIRED", "永久遗忘记忆仅限人类所有者执行，BOT 只能发起破坏性意向");
+        return errResult("HUMAN_GATE_REQUIRED", "永久遗忘记忆仅限你本人执行，BOT 只能发起破坏性意向");
       }
 
       const res = this.storage.forgetMemory({ entryId: cleanId, reason: cleanReason, actorId: attr.actorId });
@@ -9854,7 +9854,7 @@ export class SuperfishEngine {
         targetKind: "admission",
         targetId: params.proposalId,
         decision: "deny",
-        reason: `HUMAN_GATE_REQUIRED: 跨会话记忆准入仅限人类所有者签字（actorKind=${admissionActorKind}）`,
+        reason: `HUMAN_GATE_REQUIRED: 跨会话记忆准入仅限你本人签字（actorKind=${admissionActorKind}）`,
         traceId: nextId("trace"),
         onBehalfOf: attr.onBehalfOf,
         recordedBy: attr.recordedBy,
@@ -9862,7 +9862,7 @@ export class SuperfishEngine {
       });
       return errResult(
         "HUMAN_GATE_REQUIRED",
-        `跨会话记忆准入（mem_admission.admit）必须由人类所有者签字放行；${admissionActorKind} 主体只能提案，不得自行采纳发布`,
+        `跨会话记忆准入（mem_admission.admit）必须由你本人签字放行；${admissionActorKind} 主体只能提案，不得自行采纳发布`,
       );
     }
     try {
@@ -10131,13 +10131,13 @@ export class SuperfishEngine {
         targetKind: "admission",
         targetId: params.proposalId,
         decision: "deny",
-        reason: `HUMAN_GATE_REQUIRED: 授权 AI 判断必须由人类所有者显式点击（actorKind=${attr.actorKind}）`,
+        reason: `HUMAN_GATE_REQUIRED: 授权 AI 判断必须由你本人显式点击（actorKind=${attr.actorKind}）`,
         traceId: nextId("trace"),
         onBehalfOf: attr.onBehalfOf,
         recordedBy: attr.recordedBy,
         delegationRef: attr.delegationRef,
       });
-      return errResult("HUMAN_GATE_REQUIRED", "只有人类所有者可以授权 AI 代理裁决记忆准入");
+      return errResult("HUMAN_GATE_REQUIRED", "只有你本人可以授权 AI 代理裁决记忆准入");
     }
     try {
       this.storage.reconcilePendingAiDelegations();
@@ -10727,7 +10727,7 @@ export class SuperfishEngine {
       action: params.decision === "approved" ? "approval.high_risk.approve" : "approval.high_risk.reject",
       targetKind: "approval",
       targetId: params.approvalId,
-      denyMessage: "高风险审批裁决属于不可代人门，必须由已验人类所有者显式作出",
+      denyMessage: "高风险审批裁决属于不可代人门，必须由已通过身份校验的你本人显式作出",
       delegationRef: `approval:${params.approvalId}`,
     });
     if (!gate.ok) return gate.result;
@@ -10892,13 +10892,13 @@ export class SuperfishEngine {
           targetKind: "destructive_intent",
           targetId: cleanId,
           decision: "deny",
-          reason: `HUMAN_GATE_REQUIRED: 破坏性意向只能由人类所有者裁决（actorKind=${attr.actorKind}）`,
+          reason: `HUMAN_GATE_REQUIRED: 破坏性意向只能由你本人裁决（actorKind=${attr.actorKind}）`,
           traceId: nextId("trace"),
           onBehalfOf: attr.onBehalfOf,
           recordedBy: attr.recordedBy,
           delegationRef: attr.delegationRef,
         });
-        return errResult("HUMAN_GATE_REQUIRED", "破坏性系统意向只能由人类所有者裁决，BOT 不得自批");
+        return errResult("HUMAN_GATE_REQUIRED", "破坏性系统意向只能由你本人裁决，BOT 不得自批");
       }
       // Four-cell attribution applies to the HUMAN decision that actually executes: no signature,
       // no destruction. (BOT callers were already refused above with HUMAN_GATE_REQUIRED.)
@@ -11556,7 +11556,7 @@ export class SuperfishEngine {
         action: "executor.outbound.approve",
         targetKind: "approval",
         targetId: approvalId,
-        denyMessage: "外发审批属于 Layer 5 人类门禁，必须由已验人类所有者显式批准",
+        denyMessage: "外发审批属于 Layer 5 人类门禁，必须由已通过身份校验的你本人显式批准",
         delegationRef: `approval:${approvalId}`,
       },
     );
@@ -12665,13 +12665,13 @@ export class SuperfishEngine {
         targetKind: "function",
         targetId: pkg.slug,
         decision: "deny",
-        reason: "应用旗舰主脑预设会发布/更新职能，属于不可代人门，禁止 AI 或非人类主体签发",
+        reason: "应用旗舰预设会发布/更新职能，属于不可代人门，禁止 AI 或非人类主体签发",
         traceId: nextId("trace"),
         onBehalfOf: attr.onBehalfOf,
         recordedBy: attr.recordedBy,
         delegationRef: attr.delegationRef,
       });
-      return errResult("HUMAN_GATE_REQUIRED", "应用旗舰主脑预设属于不可代人门，必须由已验人类所有者在面板显式批准");
+      return errResult("HUMAN_GATE_REQUIRED", "应用旗舰预设属于不可代人门，必须由已通过身份校验的你本人在面板显式批准");
     }
     const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
     if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
@@ -12767,7 +12767,7 @@ export class SuperfishEngine {
         }
 
         // 3. Mount `super-agent-pm` onto flagship BOT idempotently
-        this.storage.mountBotFunction(flagship.botId, fn.functionId, "旗舰默认主脑预设（Super Agent PM）", attr.actorId);
+        this.storage.mountBotFunction(flagship.botId, fn.functionId, "旗舰默认预设（Super Agent PM）", attr.actorId);
 
         // 4. Seed default Phase 1/2 external executors if not already present
         const existingKinds = new Set(this.storage.listExecutors().map((e) => e.kind));
@@ -12910,7 +12910,7 @@ export class SuperfishEngine {
           if (!published.ok) throw codedError(published.code, published.message);
           pmFn = published.detail;
         }
-        this.storage.mountBotFunction(flagshipId, pmFn.functionId, "旗舰默认主脑预设（Super Agent PM）", actorId);
+        this.storage.mountBotFunction(flagshipId, pmFn.functionId, "旗舰默认预设（Super Agent PM）", actorId);
 
         // 3. Eight role BOTs + their functions (published ones ship published; the rest keep status)
         let bots = 1;
@@ -13430,7 +13430,7 @@ export class SuperfishEngine {
           : "";
     const membershipId = typeof input.membershipId === "string" ? input.membershipId.trim() : "";
     if (!nodeId || !botId || !roomId || !roomMessageId || !threadId || !membershipId) {
-      return errResult("INVALID_STATION_TASK_INPUT", "nodeId / botId / membershipId / roomId / roomMessageId / threadId 均不能为空");
+      return errResult("INVALID_STATION_TASK_INPUT", "节点、BOT、成员、房间、消息与讨论串标识均不能为空");
     }
     if (typeof projectId !== "string" && projectId !== null) {
       return errResult("INVALID_STATION_TASK_INPUT", "projectId 必须是字符串或 null");

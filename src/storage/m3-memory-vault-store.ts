@@ -2274,7 +2274,7 @@ export class M3MemoryVaultStore {
     if (!pathCheck.ok) return this.vaultFailure(pathCheck.code, pathCheck.message);
     const relPath = pathCheck.relPath;
     if (!isValidUtf8String(params.content)) {
-      return this.vaultFailure("INVALID_UTF8", "文档内容必须是有效的 UTF-8 文本");
+      return this.vaultFailure("INVALID_UTF8", "文档内容必须是有效的文本编码");
     }
     let absPath: string;
     try {
@@ -2400,13 +2400,13 @@ export class M3MemoryVaultStore {
   }): VaultDocEditResult {
     const base = typeof params.baseSha256 === "string" ? params.baseSha256.trim().toLowerCase() : "";
     if (!/^[0-9a-f]{64}$/.test(base)) {
-      return this.vaultFailure("INVALID_BASE_SHA256", "缺少或非法的 baseSha256（需为 64 位 SHA-256）");
+      return this.vaultFailure("INVALID_BASE_SHA256", "缺少或非法的 baseSha256（需为 64 位十六进制校验值）");
     }
     if (params.mode !== "source" && params.mode !== "body") {
       return this.vaultFailure("INVALID_EDIT_MODE", 'mode 必须是 "source" 或 "body"');
     }
     if (!isValidUtf8String(params.content)) {
-      return this.vaultFailure("INVALID_UTF8", "文档内容必须是有效的 UTF-8 文本");
+      return this.vaultFailure("INVALID_UTF8", "文档内容必须是有效的文本编码");
     }
     const row = this.readVaultDocRowForEdit(params.docId);
     if (!row) return this.vaultFailure("VAULT_DOC_NOT_FOUND", `未找到知识库文档：${params.docId}`);
@@ -2783,7 +2783,7 @@ export class M3MemoryVaultStore {
       return this.vaultFailure("VAULT_TRASH_FILE_CORRUPT", err instanceof Error ? err.message : String(err));
     }
     if (sha256Hex(buf) !== sourceSha) {
-      return this.vaultFailure("VAULT_TRASH_FILE_CORRUPT", "回收站文件校验失败（SHA-256 不匹配），无法恢复");
+      return this.vaultFailure("VAULT_TRASH_FILE_CORRUPT", "回收站文件校验失败（内容校验值不匹配），无法恢复");
     }
     try {
       this.moveVaultFile(trashAbs, targetAbs);

@@ -704,7 +704,7 @@ async function main() {
       ok(mA.body.includes(fA.followupId) && mA.body.includes(rA.reminderKey), "message body includes followupId + reminderKey");
       ok(mA.body.includes("尚未同步时间线任务树"), "message body includes reminder summary");
       ok(mA.body.includes("superfish_respond_patrol_followup"), "message body names the respond tool");
-      ok(mA.body.includes("仅 Owner 可关闭"), "message body states owner-only close");
+      ok(mA.body.includes("仅你可关闭"), "message body states owner-only close");
       S.followups.A = fA;
       S.followups.Amessage = mA;
 
@@ -1267,7 +1267,7 @@ async function main() {
       eq(m1.threadId, d.threadId);
       ok(m1.refs.includes(S.krActiveA.krId), "nudge message refs include krId");
       ok(m1.body.includes(S.krActiveA.krId) && m1.body.includes(S.krActiveA.title), "nudge body carries krId + title");
-      ok(m1.body.includes("Owner 备注：请优先推进主线A成果"), "Owner note included");
+        ok(m1.body.includes("你备注：请优先推进主线A成果"), "owner note included");
       ok(m1.body.includes("不代表已读或已达成"), "nudge message never claims read/achieved");
 
       // Bind ownerBot membership to a session → owner_bot becomes wakeable and takes priority.
@@ -1596,7 +1596,7 @@ async function main() {
           ["patrol.followup.create", "FOLLOWUP_CLOSED"],
           ["patrol.followup.urge", "URGE_COOLDOWN"],
           ["patrol.followup.urge", "URGE_LIMIT"],
-          ["patrol.followup.close", "仅限 Owner"],
+          ["patrol.followup.close", "仅限你"],
           ["project.kr.nudge", "KR_NOT_NUDGEABLE"],
           ["project.kr.nudge", "NUDGE_RECIPIENT_UNAVAILABLE"],
         ]) {
