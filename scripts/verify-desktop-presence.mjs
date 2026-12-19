@@ -1,13 +1,19 @@
 #!/usr/bin/env node
 /** MIT desktop-presence exporter invariants on a disposable directory and real loopback HTTP. */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { DesktopPresenceExporter, projectPresenceFeed } from "../src/host/desktop-presence.ts";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DesktopChatError, DesktopPresenceExporter, projectPresenceFeed } from "../src/host/desktop-presence.ts";
+import { DshSessionAlerts } from "../src/host/dsh-session-alerts.ts";
 
 const NOW = Date.parse("2026-12-19T04:00:00.000Z");
 const iso = (offsetMs) => new Date(NOW + offsetMs).toISOString();
+const PLUGIN_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
+const SYNTHETIC_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGljLXNpZ25hdHVyZQ";
+const O06_LEAKS = ["json-token-42", "url-password-7", "abc123", "mut-secret-123", "eyJhbGci", "alice", "/home/", "/var/lib", "/etc/", "C:/Users", "private.json", "secret.txt", "secret.conf", "chat-secret"];
 
 function attention(id, overrides = {}) {
   return {
@@ -69,6 +75,41 @@ function commitment(id, overrides = {}) {
   const irrelevant = projectPresenceFeed({ attention: [attention("att_review", { status: "delivered", deliveredAt: iso(1), dedupCount: 4 })] }, NOW)[0];
   assert.notEqual(changed.sourceRevision, original.sourceRevision);
   assert.equal(irrelevant.sourceRevision, original.sourceRevision);
+}
+
+// O-06: attention / commitments / session alerts all use the shared structured redaction.
+// Normal prose survives; JSON quoted keys, JWTs, URL passwords and forward-slash paths do not.
+{
+  const projected = projectPresenceFeed({
+    attention: [attention("att_o06", { reason: `请确认 {"token": "json-token-42"} 与 JWT ${SYNTHETIC_JWT}，读取 /var/lib/sf/private.json 后继续` })],
+    commitments: [commitment("com_o06", { text: "旧约定 password=abc123，请检查 C:/Users/alice/project/secret.txt 与 /home/alice/private/plan.md" })],
+  }, NOW);
+  const serialized = JSON.stringify(projected);
+  for (const leak of O06_LEAKS) assert.ok(!serialized.includes(leak), `O-06 leak survived projection: ${leak}`);
+  const att = projected.find((item) => item.id === "attention:att_o06");
+  const com = projected.find((item) => item.id === "commitment:com_o06");
+  assert.ok(att.summary.includes("请确认"), "attention normal prose must survive redaction");
+  assert.ok(att.summary.includes("后继续"), "attention trailing prose must survive redaction");
+  assert.ok(att.summary.includes("[已隐藏]") && att.summary.includes("[路径已隐藏]"), "attention must carry redaction markers");
+  assert.ok(com.summary.includes("旧约定") && com.summary.includes("请检查"), "commitment normal prose must survive redaction");
+  assert.ok(com.summary.includes("[已隐藏]") && com.summary.includes("[路径已隐藏]"), "commitment must carry redaction markers");
+  assert.equal(projectPresenceFeed({ attention: [attention("att_normal", { reason: "请查看 https://example.test/docs/guide 后确认，读/写与 A/B 测试正常" })] }, NOW)[0].summary,
+    "请查看 https://example.test/docs/guide 后确认，读/写与 A/B 测试正常", "ordinary URLs, slashes and prose must not be over-redacted");
+}
+
+// O-06: the same raw callId in two sessions must never silently resolve the wrong session.
+{
+  const store = new DshSessionAlerts();
+  const a = store.onQuestionRequest({ sessionId: "s-o06-a", callId: "same-call", questions: [{ question: "A" }] }).alert;
+  const b = store.onQuestionRequest({ sessionId: "s-o06-b", callId: "same-call", questions: [{ question: "B" }] }).alert;
+  assert.equal(store.resolvePending("waiting_answer", "same-call"), false, "ambiguous bare callId must not resolve");
+  assert.equal(store.listActive().length, 2);
+  assert.equal(store.resolvePending("waiting_answer", a.id, "s-o06-b"), false, "a scoped id from another session must not resolve");
+  assert.equal(store.resolvePending("waiting_answer", "same-call", "s-o06-b"), true);
+  assert.equal(store.getAlert(b.id).status, "resolved");
+  assert.equal(store.getAlert(a.id).status, "active");
+  assert.equal(store.resolvePending("waiting_answer", "same-call"), true);
+  assert.equal(store.getAlert(a.id).status, "resolved");
 }
 
 const stateDirectory = mkdtempSync(join(tmpdir(), "sf-desktop-presence-"));
@@ -170,7 +211,6 @@ try {
   assert.equal((await duplicateAfterRestart.json()).duplicate, true);
   await second.stop();
   second = null;
-  console.log(JSON.stringify({ status: "PASS", checks: "projection, auth, receipts, SSE, restart", tokenPersisted: true }));
 } catch (error) {
   console.error(error);
   process.exitCode = 1;
@@ -178,4 +218,149 @@ try {
   try { await first?.stop(); } catch { /* ignore */ }
   try { await second?.stop(); } catch { /* ignore */ }
   rmSync(stateDirectory, { recursive: true, force: true });
+}
+
+// O-06: snapshot, SSE, log and error-response channels carry the same redacted text.
+if (!process.exitCode) {
+  const dir = mkdtempSync(join(tmpdir(), "sf-desktop-presence-o06-http-"));
+  const logs = [];
+  const token = "sf-o06-test-token-0123456789abcdef0123456789";
+  let failFeed = false;
+  const exporter = new DesktopPresenceExporter({
+    stateDirectory: dir,
+    port: 0,
+    token,
+    now: () => NOW,
+    pollIntervalMs: 20,
+    log: (level, event, fields) => logs.push({ level, event, fields }),
+    feed: () => {
+      if (failFeed) throw new Error("feed failed token=abc123 at C:/Users/alice/secret.txt");
+      return {
+        attention: [attention("att_o06_http", { reason: `请确认 {"token": "json-token-42"} 与 JWT ${SYNTHETIC_JWT}，读取 /home/alice/private/plan.md 后继续` })],
+        commitments: [commitment("com_o06_http", { text: "约定 password=abc123，查看 /etc/secret.conf 后回复" })],
+      };
+    },
+    chat: async () => { throw new DesktopChatError(400, "INVALID_CHAT", "bad token=chat-secret at https://svc:url-password-7@example.test/cb /home/alice/chat.txt"); },
+  });
+  try {
+    const address = await exporter.start();
+    const auth = { Authorization: `Bearer ${token}` };
+    const snapshotResponse = await fetch(`${address.baseUrl}/v1/snapshot`, { headers: auth });
+    assert.equal(snapshotResponse.status, 200);
+    const snapText = await snapshotResponse.text();
+    for (const leak of O06_LEAKS) assert.ok(!snapText.includes(leak), `O-06 leak survived snapshot: ${leak}`);
+    assert.ok(snapText.includes("请确认") && snapText.includes("后继续") && snapText.includes("后回复"), "snapshot normal prose must survive");
+
+    const stream = await fetch(`${address.baseUrl}/v1/events`, { headers: { ...auth, Accept: "text/event-stream" } });
+    assert.equal(stream.status, 200);
+    const reader = stream.body.getReader();
+    const decoder = new TextDecoder();
+    let eventText = "";
+    const deadline = Date.now() + 4000;
+    while (!eventText.includes("attention:att_o06_http")) {
+      if (Date.now() > deadline) throw new Error("SSE timeout waiting for redacted snapshot");
+      const chunk = await Promise.race([reader.read(), new Promise((resolve) => setTimeout(() => resolve({ timeout: true }), 250))]);
+      if (chunk?.done) throw new Error("SSE closed early");
+      if (chunk?.value) eventText += decoder.decode(chunk.value, { stream: true });
+    }
+    await reader.cancel();
+    for (const leak of O06_LEAKS) assert.ok(!eventText.includes(leak), `O-06 leak survived SSE: ${leak}`);
+    assert.ok(eventText.includes("请确认") && eventText.includes("后继续"), "SSE normal prose must survive");
+
+    failFeed = true;
+    exporter.refresh();
+    failFeed = false;
+    const logText = JSON.stringify(logs);
+    for (const leak of O06_LEAKS) assert.ok(!logText.includes(leak), `O-06 leak survived log: ${leak}`);
+    assert.ok(logText.includes("desktop-presence-source-failed"));
+    assert.ok(logText.includes("feed failed") && logText.includes("[已隐藏]") && logText.includes("[路径已隐藏]"));
+
+    const chatResponse = await fetch(`${address.baseUrl}/v1/chat`, {
+      method: "POST", headers: { ...auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ requestId: "o06-error-case", text: "你好" }),
+    });
+    assert.equal(chatResponse.status, 400);
+    const errorText = await chatResponse.text();
+    for (const leak of O06_LEAKS) assert.ok(!errorText.includes(leak), `O-06 leak survived error response: ${leak}`);
+    assert.ok(errorText.includes("bad") && errorText.includes("[已隐藏]") && errorText.includes("[路径已隐藏]"));
+  } catch (error) {
+    console.error(error);
+    process.exitCode = 1;
+  } finally {
+    try { await exporter.stop(); } catch { /* ignore */ }
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// O-06 mutation self-proof on a disposable copy: control passes, both single-point regressions fail.
+if (!process.exitCode) {
+  const root = mkdtempSync(join(tmpdir(), "sf-presence-o06-mutations-"));
+  try {
+    const probe = [
+      'import assert from "node:assert/strict";',
+      'import { projectPresenceFeed } from "./src/host/desktop-presence.ts";',
+      'import { DshSessionAlerts } from "./src/host/dsh-session-alerts.ts";',
+      'const now = Date.parse("2026-12-19T04:00:00.000Z");',
+      'const row = { attentionId: "att_mut", kind: "review", targetKind: "human", targetId: "owner", deliveryMode: "immediate", status: "open", priority: 1, createdAt: new Date(now).toISOString(), expiresAt: null, dueAt: null, reason: "请确认 token=mut-secret-123，剩余正常文本" };',
+      'const items = projectPresenceFeed({ attention: [row] }, now);',
+      'assert.equal(items.length, 1);',
+      'assert.ok(!JSON.stringify(items).includes("mut-secret-123"), "redaction mutant survived: credential leaked");',
+      'assert.ok(items[0].summary.includes("剩余正常文本"), "normal summary text must survive");',
+      'const store = new DshSessionAlerts();',
+      'store.onQuestionRequest({ sessionId: "s-mut-a", callId: "same-call", questions: [{ question: "A" }] });',
+      'store.onQuestionRequest({ sessionId: "s-mut-b", callId: "same-call", questions: [{ question: "B" }] });',
+      'assert.equal(store.resolvePending("waiting_answer", "same-call"), false, "ambiguous callId must not resolve");',
+      'assert.equal(store.listActive().length, 2);',
+      'assert.equal(store.resolvePending("waiting_answer", "same-call", "s-mut-a"), true);',
+      'console.log("O06_MUTATION_PROBE_PASS");',
+      '',
+    ].join("\n");
+    const cases = [
+      { name: "control", file: null, from: null, to: null, expectExitZero: true },
+      {
+        name: "redaction-bypass",
+        file: "src/domain/presence-redact.ts",
+        from: '  if (typeof raw !== "string" || raw.length === 0) return "";',
+        to: '  if (typeof raw !== "string" || raw.length === 0) return "";\n  return raw;',
+        expectExitZero: false,
+      },
+      {
+        name: "ambiguous-callid-first-match",
+        file: "src/host/dsh-session-alerts.ts",
+        from: "      if (matches.length !== 1) return false;",
+        to: "      if (matches.length === 0) return false;",
+        expectExitZero: false,
+      },
+    ];
+    for (const c of cases) {
+      const dir = join(root, c.name);
+      cpSync(join(PLUGIN_DIR, "src"), join(dir, "src"), { recursive: true });
+      writeFileSync(join(dir, "probe.mjs"), probe, "utf8");
+      if (c.file) {
+        const target = join(dir, c.file);
+        const before = readFileSync(target, "utf8");
+        assert.ok(before.includes(c.from), `mutation anchor missing for ${c.name}`);
+        writeFileSync(target, before.replace(c.from, c.to), "utf8");
+      }
+      const res = spawnSync(process.execPath, [join(dir, "probe.mjs")], { cwd: dir, encoding: "utf8", env: process.env });
+      if (c.expectExitZero) {
+        assert.equal(res.status, 0, `O-06 control probe must pass: ${res.stderr || res.stdout}`);
+      } else {
+        assert.notEqual(res.status, 0, `O-06 ${c.name} mutation was not caught (exit ${String(res.status)})`);
+      }
+    }
+  } catch (error) {
+    console.error(error);
+    process.exitCode = 1;
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+if (!process.exitCode) {
+  console.log(JSON.stringify({
+    status: "PASS",
+    checks: "projection, auth, receipts, SSE, restart, redaction(all channels), callId isolation, mutation self-proof",
+    tokenPersisted: true,
+  }));
 }

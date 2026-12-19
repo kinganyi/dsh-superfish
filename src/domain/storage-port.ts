@@ -101,6 +101,8 @@ export interface AnalysisBatchReport extends AnalysisBatchItems {
 export interface AnalysisProgressWrite extends AnalysisBatchProgressPatch {
   readonly managedBy?: "analysis_runner" | "external_bot";
   readonly distilledSegmentIds?: readonly number[];
+  /** O-05: memory-consolidate entries fully persisted in this chunk (`mem:<entryId>[:hash]`). */
+  readonly completedEntryIds?: readonly string[];
 }
 
 export type FunctionOutcomeSource = "tool" | "api" | "manual" | "trial" | "legacy";
@@ -508,6 +510,8 @@ export interface StoragePort {
   listBotsBrief(): ReadonlyArray<{ readonly botId: string; readonly name: string; readonly isFlagship: boolean; readonly status: string }>;
   listProjects(): readonly ProjectSummaryView[];
   getProjectDetail(projectKey: string): ProjectDetailView | null;
+  /** Side-effect-free project status read (`active` | `paused` | `archived`), null when missing. */
+  getProjectStatusById(projectId: string): string | null;
   createProject(input: CreateProjectInput): ProjectSummaryView;
   updateProject(projectKey: string, patch: UpdateProjectInput): ProjectSummaryView | null;
   deleteProject(projectKey: string): DeleteProjectResult | null;
@@ -631,6 +635,10 @@ export interface StoragePort {
     readonly treeUpdatedAt?: string | null;
     readonly metrics: TimelineMeasure;
   }): TimelineLinkView;
+  removeTimelineTree(params: {
+    readonly dshSessionId: string;
+    readonly dshTreeId: string;
+  }): boolean;
 
   upsertPresence(params: {
     readonly sessionUid: string;
@@ -827,6 +835,9 @@ export interface StoragePort {
     | { readonly ok: true; readonly writer: BotWriterView }
     | { readonly ok: false; readonly code: string; readonly message: string };
   takeoverBotWriter(botId: string, toSessionUid: string, reason: string, force?: boolean, ttlMs?: number):
+    | { readonly ok: true; readonly writer: BotWriterView }
+    | { readonly ok: false; readonly code: string; readonly message: string };
+  releaseBotWriter(botId: string, fromSessionUid: string, reason: string):
     | { readonly ok: true; readonly writer: BotWriterView }
     | { readonly ok: false; readonly code: string; readonly message: string };
   mountBotFunction(botId: string, functionId: string, note: string, actorId: string): boolean;

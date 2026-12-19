@@ -4097,6 +4097,206 @@ await test("T20. R-02 extractDshLiveEvent: rc.4 nested names + tool/call memo + 
   assert.equal(stickyResult.skippedReason, "private_library_tool");
 });
 
+// ============================================================================
+// T21 · O-05: Claude sidechain isolation, path-keyed watermarks, legacy self-heal
+// ============================================================================
+await test("T21. O-05 Claude agent-*.jsonl never overwrites main session; path watermarks resume Codex/Claude; legacy corrupt row self-heals", async () => {
+  const baseTmp = makeTempDir("t21-o05-claude");
+  const dataDir = join(baseTmp, "data");
+  const claudeHome = join(baseTmp, "claude-home");
+  const codexHome = join(baseTmp, "codex-home");
+  mkdirSync(dataDir, { recursive: true });
+  const parentUuid = "11111111-1111-4111-8111-111111111111";
+  const claudeProjDir = join(claudeHome, "projects", "proj-o05");
+  mkdirSync(claudeProjDir, { recursive: true });
+  const mainPath = join(claudeProjDir, `${parentUuid}.jsonl`);
+  const agentPath = join(claudeProjDir, "agent-sub-o05.jsonl");
+  const nestedSubDir = join(claudeProjDir, parentUuid, "subagents");
+  mkdirSync(nestedSubDir, { recursive: true });
+  const nestedAgentPath = join(nestedSubDir, "nested-worker-o05.jsonl");
+  const codexDir = join(codexHome, "sessions", "2026", "12", "19");
+  mkdirSync(codexDir, { recursive: true });
+  const codexPath = join(codexDir, "rollout-2026-12-19-o05.jsonl");
+
+  writeFileSync(mainPath, [
+    JSON.stringify({ type: "user", sessionId: parentUuid, cwd: baseTmp, timestamp: isoDaysAgo(0), message: { role: "user", content: "主会话用户问题甲" } }),
+    JSON.stringify({ type: "assistant", sessionId: parentUuid, cwd: baseTmp, timestamp: isoDaysAgo(0, 1), message: { role: "assistant", content: [{ type: "text", text: "主会话助手回答甲" }] } }),
+  ].join("\n") + "\n", "utf8");
+  writeFileSync(agentPath, [
+    JSON.stringify({ type: "user", sessionId: parentUuid, isSidechain: true, cwd: baseTmp, timestamp: isoDaysAgo(0, 2), message: { role: "user", content: "子代理调研任务乙" } }),
+    JSON.stringify({ type: "assistant", sessionId: parentUuid, isSidechain: true, cwd: baseTmp, timestamp: isoDaysAgo(0, 3), message: { role: "assistant", content: [{ type: "text", text: "子代理调研结论乙" }] } }),
+  ].join("\n") + "\n", "utf8");
+  writeFileSync(nestedAgentPath, [
+    JSON.stringify({ type: "user", sessionId: parentUuid, isSidechain: true, cwd: baseTmp, timestamp: isoDaysAgo(0, 4), message: { role: "user", content: "嵌套 subagents 目录子会话丙" } }),
+  ].join("\n") + "\n", "utf8");
+  writeFileSync(codexPath, [
+    JSON.stringify({ type: "session_meta", timestamp: isoDaysAgo(0), payload: { id: "codex-o05-uuid", cwd: baseTmp } }),
+    JSON.stringify({ type: "response_item", timestamp: isoDaysAgo(0, 1), payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Codex O-05 水位测试丁" }] } }),
+  ].join("\n") + "\n", "utf8");
+
+  const handle = applyForTest(
+    { webServer: { register: () => () => {} } },
+    { dataDir, corpusPreferDirect: true },
+  );
+  let scheduler = null;
+  try {
+    const adapters = createDefaultHostAdapters({
+      dsh: { sessionPersistence: { list: async () => [], open: async () => ({ persistedEventCount: 0, readEvents: () => [] }) } },
+    });
+    scheduler = new CorpusBackfillScheduler(
+      {
+        adapters,
+        resolveProjectIdByCwd: (cwd) => handle.engine.resolveProjectIdByCwd(cwd),
+        isAnalystSession: (_h, sid) => handle.engine.isAnalystSessionId(sid),
+        isTombstoned: (h, sid) => handle.engine.isCorpusSessionTombstoned(h, sid),
+        listWatermarks: (h) => handle.engine.listCorpusSourceWatermarks(h).data ?? [],
+        emitBatch: async (batch) => {
+          const p = handle.corpusIngestClient.enqueueBackfill(batch);
+          await handle.corpusIngestClient.flushNow();
+          return p;
+        },
+        markSessionShadowed: (h, sid, locs) => handle.corpusIngestClient.markSessionShadowed(h, sid, locs),
+      },
+      {
+        batchYieldMs: 0,
+        maxBatchesPerSecond: 1000,
+        bucketBurst: 100,
+        config: {
+          includeReasoning: false,
+          includeToolSummaries: true,
+          workbuddyHome: join(baseTmp, "absent-workbuddy"),
+          antigravityHome: join(baseTmp, "absent-agy"),
+          antigravityCliHome: join(baseTmp, "absent-agy-cli"),
+          zcodeHome: join(baseTmp, "absent-zcode"),
+          codexHome,
+          claudeHome,
+        },
+      },
+    );
+
+    const run1 = await scheduler.triggerBackfillNow({ maxAgeDays: null });
+    assert.equal(run1.aborted, false);
+    let roDb = openSqlite(join(dataDir, "corpus.sqlite"), { readOnly: true });
+    try {
+      const mainSes = roDb.prepare("SELECT origin, parent_session, delegation_depth FROM corpus_session WHERE host = 'claude' AND session_id = ?").get(parentUuid);
+      assert.ok(mainSes, "main Claude session must exist under the parent UUID");
+      assert.equal(mainSes.origin, "main", "main session must stay origin=main (never downgraded by agent file)");
+      assert.equal(mainSes.parent_session, null);
+      assert.equal(Number(mainSes.delegation_depth), 0);
+      const mainSegs = roDb.prepare("SELECT text FROM corpus_segment WHERE host = 'claude' AND session_id = ?").all(parentUuid).map((r) => String(r.text)).join("\n");
+      assert.ok(mainSegs.includes("主会话用户问题甲") && mainSegs.includes("主会话助手回答甲"), "main session dialogue must be intact");
+      assert.equal(mainSegs.includes("子代理"), false, "subagent text must never bleed into the main session");
+
+      const agentSes = roDb.prepare("SELECT origin, parent_session, delegation_depth FROM corpus_session WHERE host = 'claude' AND session_id = 'agent-sub-o05'").get();
+      assert.ok(agentSes, "agent-*.jsonl must get its own file-level session id");
+      assert.equal(agentSes.origin, "subagent");
+      assert.equal(agentSes.parent_session, parentUuid, "agent session keeps parent link");
+      assert.equal(Number(agentSes.delegation_depth), 1);
+      const agentText = roDb.prepare("SELECT text FROM corpus_segment WHERE host = 'claude' AND session_id = 'agent-sub-o05'").all().map((r) => String(r.text)).join("\n");
+      assert.ok(agentText.includes("子代理调研任务乙") && agentText.includes("子代理调研结论乙"));
+      assert.equal(agentText.includes("主会话"), false, "agent session must not contain parent dialogue");
+
+      const nestedSes = roDb.prepare("SELECT origin, parent_session FROM corpus_session WHERE host = 'claude' AND session_id = 'nested-worker-o05'").get();
+      assert.ok(nestedSes, "subagents/ directory file is isolated under its own stem");
+      assert.equal(nestedSes.origin, "subagent");
+      assert.equal(nestedSes.parent_session, parentUuid);
+      const nestedText = roDb.prepare("SELECT text FROM corpus_segment WHERE host = 'claude' AND session_id = 'nested-worker-o05'").all().map((r) => String(r.text)).join("\n");
+      assert.ok(nestedText.includes("嵌套 subagents 目录子会话丙"));
+
+      const codexSes = roDb.prepare("SELECT origin FROM corpus_session WHERE host = 'codex' AND session_id = 'codex-o05-uuid'").get();
+      assert.ok(codexSes, "Codex logical session id comes from session_meta.id");
+      assert.equal(codexSes.origin, "main");
+      const cxTexts = roDb.prepare("SELECT text FROM corpus_segment WHERE host = 'codex' AND session_id = 'codex-o05-uuid'").all().map((r) => String(r.text)).join("\n");
+      assert.ok(cxTexts.includes("Codex O-05 水位测试丁"));
+
+      const claudeSource = roDb.prepare("SELECT path, bytes_total FROM corpus_source WHERE host = 'claude' AND session_id = ?").get(parentUuid);
+      assert.equal(claudeSource.path.replace(/\\/g, "/").toLowerCase(), mainPath.replace(/\\/g, "/").toLowerCase());
+      assert.equal(Number(claudeSource.bytes_total), statSync(mainPath).size);
+    } finally {
+      roDb.close();
+    }
+
+    // Unchanged files -> ZERO rescans (Codex must now hit its path-keyed watermark too).
+    const run2 = await scheduler.triggerBackfillNow({ maxAgeDays: null });
+    assert.equal(run2.totalSegmentsAdded, 0);
+    assert.equal(run2.results.find((r) => r.adapterId === "claude")?.filesScanned ?? -1, 0, "unchanged Claude files must be skipped by watermark");
+    assert.equal(run2.results.find((r) => r.adapterId === "codex")?.filesScanned ?? -1, 0, "unchanged Codex file must be skipped by path-keyed watermark");
+
+    // Append one line to the AGENT file only -> incremental resume touches only that file.
+    appendFileSync(agentPath, `${JSON.stringify({ type: "user", sessionId: parentUuid, isSidechain: true, cwd: baseTmp, timestamp: isoDaysAgo(0, 9), message: { role: "user", content: "子代理追加上下文丙" } })}\n`, "utf8");
+    const run3 = await scheduler.triggerBackfillNow({ maxAgeDays: null });
+    assert.equal(run3.totalSegmentsAdded, 1, "appending to agent file must add exactly one new segment");
+    const claudeRun3 = run3.results.find((r) => r.adapterId === "claude");
+    assert.equal(claudeRun3?.filesScanned ?? -1, 1, "only the changed agent file is rescanned");
+    assert.equal(run3.results.find((r) => r.adapterId === "codex")?.filesScanned ?? -1, 0);
+
+    // ── Legacy corruption rehearsal: reproduce the exact pre-fix DB damage, then prove the next
+    // scan self-heals visibility/identity while keeping agent lineage out of the main session.
+    let rwDb = openSqlite(join(dataDir, "corpus.sqlite"));
+    try {
+      rwDb.prepare("DELETE FROM corpus_segment WHERE host = 'claude' AND session_id IN ('agent-sub-o05', 'nested-worker-o05')").run();
+      rwDb.prepare("DELETE FROM corpus_source WHERE host = 'claude' AND session_id IN ('agent-sub-o05', 'nested-worker-o05')").run();
+      rwDb.prepare("DELETE FROM corpus_session WHERE host = 'claude' AND session_id IN ('agent-sub-o05', 'nested-worker-o05')").run();
+      rwDb.prepare("UPDATE corpus_session SET origin = 'subagent', parent_session = 'legacy-bad-parent', delegation_depth = 1 WHERE host = 'claude' AND session_id = ?").run(parentUuid);
+      rwDb.prepare("UPDATE corpus_source SET path = ?, bytes_total = ? WHERE host = 'claude' AND session_id = ?").run(agentPath, statSync(agentPath).size, parentUuid);
+      const legacyCorruptText = "旧版子代理覆写残留";
+      const legacyCorruptHash = createHash("sha256").update(legacyCorruptText).digest("hex");
+      rwDb.prepare("UPDATE corpus_segment SET text = ?, chars = ?, raw_sha256 = ?, stored_sha256 = ? WHERE host = 'claude' AND session_id = ? AND loc = 'line=1' AND part = 0")
+        .run(legacyCorruptText, legacyCorruptText.length, legacyCorruptHash, legacyCorruptHash, parentUuid);
+    } finally {
+      rwDb.close();
+    }
+    const run4 = await scheduler.triggerBackfillNow({ maxAgeDays: null });
+    assert.equal(run4.aborted, false);
+    roDb = openSqlite(join(dataDir, "corpus.sqlite"), { readOnly: true });
+    try {
+      const healed = roDb.prepare("SELECT origin, parent_session, delegation_depth FROM corpus_session WHERE host = 'claude' AND session_id = ?").get(parentUuid);
+      assert.equal(healed.origin, "main", "main session origin must heal to main");
+      assert.equal(healed.parent_session, null, "stale subagent parent link must be cleared");
+      assert.equal(Number(healed.delegation_depth), 0, "delegation depth must reset to 0");
+      const restored = roDb.prepare("SELECT text FROM corpus_segment WHERE host = 'claude' AND session_id = ? AND loc = 'line=1' AND part = 0").get(parentUuid);
+      assert.equal(String(restored.text), "主会话用户问题甲", "overwritten main line must be restored by path-mismatch recovery rescan");
+      const healedAgent = roDb.prepare("SELECT origin, parent_session FROM corpus_session WHERE host = 'claude' AND session_id = 'agent-sub-o05'").get();
+      assert.ok(healedAgent);
+      assert.equal(healedAgent.origin, "subagent");
+      assert.equal(healedAgent.parent_session, parentUuid);
+      const agentAll = roDb.prepare("SELECT text FROM corpus_segment WHERE host = 'claude' AND session_id = 'agent-sub-o05'").all().map((r) => String(r.text)).join("\n");
+      assert.ok(agentAll.includes("子代理追加上下文丙"), "agent history is re-ingested under its own isolated session");
+    } finally {
+      roDb.close();
+    }
+
+    // O-05: a DSH ordinary fork carrying ONLY `parentSession` (no origin/delegationDepth) is a
+    // visible root session — its live corpus metadata must stay origin=main, depth=0 with lineage.
+    handle.sessionRuntime.onSessionCreated({
+      id: "o05-fork-live",
+      header: { cwd: baseTmp, title: "O05 Fork Live", parentSession: parentUuid },
+    });
+    handle.sessionRuntime.onSessionEvent(
+      { id: "o05-fork-live", header: { cwd: baseTmp, title: "O05 Fork Live", parentSession: parentUuid } },
+      { type: "user/message", timestamp: isoDaysAgo(0), data: { source: { kind: "user" }, content: "父会话分叉根会话 live 事件仍为主会话" } },
+    );
+    handle.sessionRuntime.flushNow();
+    await handle.corpusIngestClient.flushNow();
+    roDb = openSqlite(join(dataDir, "corpus.sqlite"), { readOnly: true });
+    try {
+      const live = roDb
+        .prepare("SELECT origin, parent_session, delegation_depth FROM corpus_session WHERE host = 'dsh' AND session_id = 'o05-fork-live'")
+        .get();
+      assert.ok(live, "live DSH fork session must be ingested");
+      assert.equal(live.origin, "main", "parentSession-only fork must NOT be downgraded to origin=subagent");
+      assert.equal(Number(live.delegation_depth), 0, "parentSession-only fork keeps delegationDepth 0");
+      assert.equal(live.parent_session, parentUuid, "fork lineage is preserved without hiding the root session");
+    } finally {
+      roDb.close();
+    }
+  } finally {
+    if (scheduler) await scheduler.dispose();
+    await handle.disposeAsync();
+    safeRm(baseTmp);
+  }
+});
+
 // ── Summary & Exit Code ──────────────────────────────────────────────────────
 const passed = results.filter((r) => r.status === "PASS").length;
 const failed = results.filter((r) => r.status === "FAIL").length;

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSH 0.3.0-alpha.1 Host Upgrade Contract Checker (`scripts/host-upgrade-check.mjs`).
+ * DSH 0.3.0-rc.4 Host Upgrade Contract Checker (`scripts/host-upgrade-check.mjs`).
  *
  * Three-state logic: `ok` | `missing` | `unknown`.
  * Rule: `unknown` is NEVER a pass — any P0 entry that is not `ok` exits 1.

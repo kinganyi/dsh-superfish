@@ -1324,9 +1324,10 @@ await test("T16. P1-1a: session_disposed keeps the role-retirement tombstone (no
     host.state.archiveFailIds.delete(wk2Res.hostSessionId);
 
     // 5) Explicit rebind + sync still resurrects the disposed tombstone and clears its local close markers.
-    const wk3 = engine.createBot({ name: "T16-Worker3" }, "owner").data;
-    engine.storage.assignProjectRole({ projectKey: proj.key, botId: wk3.botId, role: "worker", streamId: stream.streamId, assignedBy: "owner" });
-    const m3 = activeMemberships(engine, proj.key).find((m) => m.botId === wk3.botId && m.role === "worker");
+    // O-10: `oldUid` belongs to the original worker BOT `wk`; give it a matching fresh seat in a
+    // second workstream instead of the old cross-BOT membership bind (now refused).
+    const stream2 = engine.createStream({ projectKey: proj.key, name: "T16-线二", actorId: "owner" }).data;
+    const m3 = engine.storage.assignProjectRole({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream2.streamId, assignedBy: "owner" });
     assert.ok(m3, "synthetic active membership must exist for the explicit rebind");
     const bind3 = engine.bindMembershipSession(m3.membershipId, oldUid, "owner");
     assert.equal(bind3.ok, true);
@@ -1342,7 +1343,7 @@ await test("T16. P1-1a: session_disposed keeps the role-retirement tombstone (no
     assertNoRosterlessActiveSession(engine, proj.key);
 
     // 6) Ordinary non-tombstone sessions still record session_disposed on dispose.
-    engine.upsertSession({ host: "dsh", sessionId: "host-t16-plain", botId: wk3.botId, title: "T16 普通会话", cwd: rt.dir, status: "active", skipAutoMatch: true });
+    engine.upsertSession({ host: "dsh", sessionId: "host-t16-plain", botId: wk.botId, title: "T16 普通会话", cwd: rt.dir, status: "active", skipAutoMatch: true });
     handle.sessionRuntime.onSessionDisposed({ sessionId: "host-t16-plain" });
     const plain = sessionRow(engine, "host-t16-plain");
     assert.equal(plain.status, "closed");
@@ -1381,9 +1382,9 @@ await test("T17. P1-1b: explicit revival/rebind clears the archived outcome and 
 
     // 2) Simulate DSH unarchive + explicit rebind (active membership) + normal host sync back to active.
     host.workspaceRegistry.archivedSessionIds = host.workspaceRegistry.archivedSessionIds.filter((id) => id !== hostId);
-    const wk2 = engine.createBot({ name: "T17-Worker2" }, "owner").data;
-    engine.storage.assignProjectRole({ projectKey: proj.key, botId: wk2.botId, role: "worker", streamId: stream.streamId, assignedBy: "owner" });
-    const m2 = activeMemberships(engine, proj.key).find((m) => m.botId === wk2.botId && m.role === "worker");
+    // O-10: `uid` belongs to `wk`; after its first membership was removed, re-open a fresh
+    // active seat for that same BOT (the previous seat is inactive, so the slot is free).
+    const m2 = engine.storage.assignProjectRole({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, assignedBy: "owner" });
     assert.ok(m2, "new active membership must exist for the explicit rebind");
     const bind = engine.bindMembershipSession(m2.membershipId, uid, "owner");
     assert.equal(bind.ok, true);
@@ -1676,9 +1677,11 @@ await test("T14. P1-1: live host / host events / cwd upsert never resurrect a re
     assert.equal(sessionRow(engine, oldHostId).status, "closed");
     assert.equal(sessionRow(engine, oldHostId).close_reason, "role_session_retired");
     assert.equal(engine.getHostSessionRetirement(oldUid)?.status, "archived");
-    const wk2 = engine.createBot({ name: "T14-Worker2" }, "owner").data;
-    engine.storage.assignProjectRole({ projectKey: proj.key, botId: wk2.botId, role: "worker", streamId: stream.streamId, assignedBy: "owner" });
-    const m2 = activeMemberships(engine, proj.key).find((m) => m.botId === wk2.botId && m.role === "worker");
+    // O-10: a seat only binds a session of its own BOT. `oldUid` belongs to `wk`, while
+    // `replacement` keeps `wk`'s first worker seat; a second workstream gives that same BOT a
+    // matching fresh active seat (no cross-BOT membership bind).
+    const stream2 = engine.createStream({ projectKey: proj.key, name: "T14-线二", actorId: "owner" }).data;
+    const m2 = engine.storage.assignProjectRole({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream2.streamId, assignedBy: "owner" });
     assert.ok(m2, "synthetic unbound active membership must exist before explicit rebind");
     const bind2 = engine.bindMembershipSession(m2.membershipId, oldUid, "owner");
     assert.equal(bind2.ok, true);

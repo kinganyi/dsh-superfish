@@ -711,11 +711,11 @@ export function planDynamicDelegation(params: {
 
     if (bot.isFlagship) {
       score += 4;
-      reasons.push("默认旗舰主脑兜底协调");
+      reasons.push("默认旗舰 BOT 兜底协调");
     }
     if (!bot.activeWriter) {
       score += 2;
-      reasons.push("当前无单写者冲突");
+      reasons.push("当前无写入占用冲突");
     }
 
     scored.push({ bot, score, reasons, usableFunctions });
@@ -741,7 +741,7 @@ export function planDynamicDelegation(params: {
     `任务摘要：${params.taskSummary}`,
     best.usableFunctions.length > 0
       ? `生效职能：${best.usableFunctions.map((f) => `${f.name} (skill:${f.slug})`).join("、")}`
-      : `生效职能：通用主脑协作`,
+      : `生效职能：通用旗舰 BOT 协作`,
   ];
   if (ver?.expectedText) handoffLines.push(`期望产出：${ver.expectedText}`);
   if (ver?.avoidText) {

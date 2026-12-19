@@ -99,7 +99,7 @@ const VAULT_SYSTEM_PROMPT =
   "若候选结论与已有记忆（existingMemories）语义重复，请返回 verdict='duplicate' 而不要生成重复提案；若是对已有记忆的修订升级，可填写 supersedesEntryId。" +
   "提案的 scopeId 必须使用简洁中文领域名（如「通用经验」「AI漫剧」「软件研发」「内容运营」「个人偏好」），严禁输出英文 general。" +
   "必须仅输出严格 JSON（不要输出解释性文字）：" +
-  '{"classifications":[{"docId":"...","category":"中文分类","summary":"一句话中文摘要","tags":["标签"]}],"proposals":[{"scopeId":"通用经验","kind":"rule"|"lesson"|"procedure"|"preference","title":"标题","body":"具体可执行正文","tags":["标签"],"supersedesEntryId":null,"verdict":"new"|"duplicate"}]}';
+  '{"classifications":[{"documentId":"...","category":"中文分类","summary":"一句话中文摘要","tags":["标签"]}],"proposals":[{"scopeId":"通用经验","kind":"rule"|"lesson"|"procedure"|"preference","title":"标题","body":"具体可执行正文","tags":["标签"],"supersedesEntryId":null,"verdict":"new"|"duplicate"}]}';
 
 const CORPUS_TRIAGE_SYSTEM_PROMPT =
   "你是 SuperFish 历史语料一阶粗筛助手。请判断每条历史对话片段是否值得沉淀长期经验：" +
@@ -110,7 +110,7 @@ const CORPUS_TRIAGE_SYSTEM_PROMPT =
   '{"triageVerdicts":[{"segmentId":123,"verdict":"high_value"|"junk"|"skip"|"duplicate","reason":"25字以内中文理由"}]}';
 
 const CORPUS_DISTILL_SYSTEM_PROMPT =
-  "你是 SuperFish 高价值语料二阶深炼助手。请将输入的高价值对话片段提炼为清晰、可验证、可直接复用的中文候选经验提案（规则/教训/流程/偏好），严禁编造片段中不存在的事实；若片段不足以提炼稳定经验则 proposals 返回空数组。" +
+  "你是 SuperFish 高价值语料深度提炼助手。请将输入的高价值对话片段提炼为清晰、可验证、可直接复用的中文候选经验提案（规则/教训/流程/偏好），严禁编造片段中不存在的事实；若片段不足以提炼稳定经验则 proposals 返回空数组。" +
   "若候选结论与已有记忆（existingMemories）语义重复，请标记 verdict='duplicate' 而不要提出重复提案；若是对某条已有记忆的修订/取代，可附带 supersedesEntryId。" +
   "每条提案必须附带 segmentIds 数组（例如 [123]），严格引用本批输入片段中支撑该提案的真实 segmentId，严禁编造或遗漏 segmentIds。" +
   "提案的 scopeId 必须使用简洁中文领域名（如「通用经验」「AI漫剧」「软件研发」「内容运营」「个人偏好」），严禁输出英文 general。" +
@@ -493,7 +493,7 @@ function normalizeClassifications(
     for (const item of raw) {
       if (!item || typeof item !== "object") continue;
       const obj = item as Record<string, unknown>;
-      const docId = typeof obj.docId === "string" ? obj.docId.trim() : "";
+      const docId = typeof obj.documentId === "string" ? obj.documentId.trim() : (typeof obj.docId === "string" ? obj.docId.trim() : "");
       if (!docId || !validDocIds.has(docId)) continue;
       const category = typeof obj.category === "string" && obj.category.trim() ? obj.category.trim().slice(0, 40) : "未分类";
       const summary = typeof obj.summary === "string" ? obj.summary.trim().slice(0, 260) : "";
@@ -577,7 +577,7 @@ const VAULT_ANALYSIS_HANDLER: AnalysisGroupHandler<VaultAnalysisContext, void> =
   },
   buildPrompt(chunk, context) {
     const docsPayload = chunk.map((it) => ({
-      docId: String(it.docId ?? ""),
+      documentId: String(it.docId ?? ""),
       relPath: String(it.relPath ?? ""),
       title: String(it.title ?? ""),
       excerpt: String(it.excerpt ?? "").slice(0, 1100),
@@ -587,7 +587,7 @@ const VAULT_ANALYSIS_HANDLER: AnalysisGroupHandler<VaultAnalysisContext, void> =
     return {
       system: VAULT_SYSTEM_PROMPT,
       prompt:
-        `请分析以下 ${docsPayload.length} 篇个人知识库文档，严格按 JSON 格式返回每篇的 docId/category/summary/tags 及可选高价值 proposals（与已有记忆重复时标 duplicate）：${vocabBlock}${memBlock}\n\n`
+        `请分析以下 ${docsPayload.length} 篇个人知识库文档，严格按 JSON 格式返回每篇的 documentId/category/summary/tags 及可选高价值 proposals（与已有记忆重复时标 duplicate）：${vocabBlock}${memBlock}\n\n`
         + JSON.stringify(docsPayload, null, 2),
       maxTokens: 4096,
     };
@@ -648,7 +648,7 @@ const CORPUS_TRIAGE_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, void> = {
   },
 };
 
-const CORPUS_DISTILL_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, CorpusDistillProposal[]> = {
+const CORPUS_DISTILL_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, void> = {
   groupKind: "corpus_distill",
   preferredModelKinds: ["distill", "extract", "review"],
   defaultChunkSize: 4,
@@ -658,7 +658,6 @@ const CORPUS_DISTILL_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, CorpusDi
       existingMemories: prefetchExistingMemories(engine, 15, buildSampleQuery(sample)),
     };
   },
-  createAccumulator: () => [],
   buildPrompt(chunk, context) {
     const distillPayload = chunk.map((it) => ({
       segmentId: Number(it.segmentId),
@@ -674,23 +673,27 @@ const CORPUS_DISTILL_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, CorpusDi
     return {
       system: CORPUS_DISTILL_SYSTEM_PROMPT,
       prompt:
-        `请对以下 ${distillPayload.length} 条高价值历史对话片段进行二阶深炼，提炼真正可复用的候选经验提案（每条必须附带 segmentIds 数组引用真实输入 segmentId；若与已有记忆重复请标 verdict='duplicate'）：${memBlock}\n\n`
+        `请对以下 ${distillPayload.length} 条高价值历史对话片段进行深度提炼，提炼真正可复用的候选经验提案（每条必须附带 segmentIds 数组引用真实输入 segmentId；若与已有记忆重复请标 verdict='duplicate'）：${memBlock}\n\n`
         + JSON.stringify(distillPayload, null, 2),
       maxTokens: 4096,
     };
   },
-  commitChunk({ engine, batchId, chunk, parsedObj, processedCount, totalItems, currentLabel, modelUsed, acc }) {
+  commitChunk({ engine, batchId, chunk, parsedObj, processedCount, totalItems, currentLabel, modelUsed }) {
     const validatedDistill = sanitizeDistillProposals(parsedObj.proposals, chunk);
-    acc.push(...validatedDistill);
+    const distilledSegmentIds = chunk
+      .map((it) => Number(it.segmentId))
+      .filter((n) => Number.isFinite(n));
+    // O-05: persist this chunk's proposals and `distilled_at` stamps NOW — never hold them in an
+    // in-memory accumulator that evaporates when a later chunk fails. Completed chunks survive
+    // failure/retry (items become done + distilled) and are not re-billed to the model.
     return engine.updateAnalysisBatchProgress(batchId, {
       processedCount,
       phase: processedCount >= totalItems ? "reporting" : "running_llm",
       currentLabel: processedCount >= totalItems ? "正在汇总批次结果…" : currentLabel,
       modelUsed,
+      ...(validatedDistill.length > 0 ? { proposals: validatedDistill } : {}),
+      ...(distilledSegmentIds.length > 0 ? { distilledSegmentIds } : {}),
     });
-  },
-  finalizeArgs(acc) {
-    return acc.length > 0 ? { proposals: acc } : {};
   },
 };
 
@@ -765,6 +768,26 @@ function processConsolidateFunctionProposals(params: {
     .map((it) => (typeof it.entryId === "string" ? it.entryId.trim() : ""))
     .filter(Boolean);
   const actorId = `analysis-runner:memory_consolidate:${params.modelUsed}`;
+  // O-05 idempotency: retries/crashes after LLM completion can replay the same chunk. Do not
+  // create another `draft -> proposed` revision when the target already has an open revision
+  // with the exact same body; also deduplicate repeated proposals inside this response.
+  const openRevisionBodies = new Map<string, Set<string>>();
+  const hasOpenRevisionWithBody = (fnId: string, bodyText: string): boolean => {
+    let bodies = openRevisionBodies.get(fnId);
+    if (!bodies) {
+      bodies = new Set<string>();
+      const detailRes = params.engine.getFunctionDetail(fnId);
+      if (detailRes.ok) {
+        for (const rev of detailRes.data.revisions ?? []) {
+          if (rev.status === "draft" || rev.status === "proposed") {
+            bodies.add(String(rev.body ?? "").trim());
+          }
+        }
+      }
+      openRevisionBodies.set(fnId, bodies);
+    }
+    return bodies.has(bodyText.trim());
+  };
 
   for (const item of params.raw) {
     if (!item || typeof item !== "object") continue;
@@ -863,6 +886,16 @@ function processConsolidateFunctionProposals(params: {
       whyChange || `${proposalKind} 职能修订待审`,
     );
 
+    if (hasOpenRevisionWithBody(targetFunctionId, effectiveBody)) {
+      params.rejected?.push({
+        proposalKind,
+        reasonCode: "DUPLICATE_OPEN_REVISION",
+        targetFunctionId,
+        detail: "目标职能已存在相同正文的草案/待审修订，已跳过重复创建",
+      });
+      continue;
+    }
+
     // Strict Human-Gate boundary: draft -> submit to `proposed` ONLY; NEVER publish or merge!
     const draftRes = params.engine.createFunctionRevisionDraft(
       targetFunctionId,
@@ -884,6 +917,7 @@ function processConsolidateFunctionProposals(params: {
     );
     if (draftRes.ok) {
       params.engine.submitFunctionRevisionProposal(draftRes.data.revisionId, actorId);
+      openRevisionBodies.get(targetFunctionId)?.add(effectiveBody.trim());
     }
   }
 
@@ -959,12 +993,16 @@ const MEMORY_CONSOLIDATE_HANDLER: AnalysisGroupHandler<MemoryConsolidateContext,
       rejected,
     });
     const combinedProposals = [...memProposals, ...createFnProposals];
+    const completedEntryIds = chunk
+      .map((it) => String(it.entryId ?? "").trim())
+      .filter(Boolean);
     return engine.updateAnalysisBatchProgress(batchId, {
       processedCount,
       phase: processedCount >= totalItems ? "reporting" : "running_llm",
       currentLabel: processedCount >= totalItems ? "正在汇总记忆整理批次…" : currentLabel,
       modelUsed,
       proposals: combinedProposals,
+      ...(completedEntryIds.length > 0 ? { completedEntryIds } : {}),
       ...(rejected.length > 0 ? { rejectedProposals: rejected } : {}),
     });
   },

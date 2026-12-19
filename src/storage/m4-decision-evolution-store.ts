@@ -1166,7 +1166,7 @@ export class M4DecisionEvolutionStore {
         rateLimited: false,
         snoozed: true,
         snoozedAt,
-        blockingReason: "已由您暂缓处理（已收起至后台酝酿区，随时可点「重新呈批」恢复）",
+        blockingReason: "已由你暂缓处理（已收起至后台稍后处理区，随时可点「恢复处理」重新开启）",
       };
 
       this.memoryDb
@@ -2377,7 +2377,10 @@ export class M4DecisionEvolutionStore {
   private applyAnalysisBatchItemsTx(
     batchId: string,
     now: string,
-    input: Pick<AnalysisProgressWrite, "classifications" | "triageVerdicts" | "distilledSegmentIds">,
+    input: Pick<
+      AnalysisProgressWrite,
+      "classifications" | "triageVerdicts" | "distilledSegmentIds" | "completedEntryIds"
+    >,
   ): {
     readonly classificationsAdded: number;
     readonly triageAdded: number;
@@ -2449,6 +2452,22 @@ export class M4DecisionEvolutionStore {
       markSegDone.run(now, batchId, segId);
     }
 
+    // O-05: memory_consolidate commits each chunk's claims as `done` immediately (same durability
+    // contract as `distilledSegmentIds`). A later chunk failure re-releases ONLY still-claimed
+    // items, so already persisted chunks are never re-consolidated on retry.
+    const markMemDone = this.controlDb.prepare(
+      `UPDATE sf_analysis_batch_items
+       SET status = 'done', updated_at = ?
+       WHERE batch_id = ? AND status = 'claimed'
+         AND (item_key = ? OR (substr(item_key, 1, ?) = ? AND substr(item_key, ?, 1) = ':'))`,
+    );
+    for (const rawEntryId of input.completedEntryIds ?? []) {
+      const entryId = typeof rawEntryId === "string" ? rawEntryId.trim() : "";
+      if (!entryId) continue;
+      const prefix = `mem:${entryId}`;
+      markMemDone.run(now, batchId, prefix, prefix.length, prefix, prefix.length + 1);
+    }
+
     return { classificationsAdded, triageAdded, keptAdded, junkAdded };
   }
 
@@ -2500,7 +2519,8 @@ export class M4DecisionEvolutionStore {
     const hasControlUpdates =
       (patch.classifications && patch.classifications.length > 0)
       || (patch.triageVerdicts && patch.triageVerdicts.length > 0)
-      || (patch.distilledSegmentIds && patch.distilledSegmentIds.length > 0);
+      || (patch.distilledSegmentIds && patch.distilledSegmentIds.length > 0)
+      || (patch.completedEntryIds && patch.completedEntryIds.length > 0);
 
     if (hasControlUpdates) {
       const delta = inImmediateTx(this.controlDb, () =>
@@ -2508,6 +2528,7 @@ export class M4DecisionEvolutionStore {
           classifications: patch.classifications,
           triageVerdicts: patch.triageVerdicts,
           distilledSegmentIds: patch.distilledSegmentIds,
+          completedEntryIds: patch.completedEntryIds,
         }),
       );
       classificationsAdded = delta.classificationsAdded;

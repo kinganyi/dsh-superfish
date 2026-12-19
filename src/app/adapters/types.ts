@@ -81,6 +81,13 @@ export interface CorpusAdapterContext {
   ) => boolean;
   readonly isTombstoned: (host: string, sessionId: string) => boolean;
   readonly getWatermark: (host: string, sessionId: string) => CorpusSourceWatermark | null;
+  /**
+   * O-05: watermark lookup keyed by the normalized source file path (case-insensitive,
+   * slash-normalized). File-backed adapters whose logical session id can differ from the file
+   * stem MUST resolve their watermark this way so one round's source row can never be looked up
+   * under another key (and two files can never share/pollute one watermark).
+   */
+  readonly getWatermarkByPath?: (host: string, filePath: string) => CorpusSourceWatermark | null;
   readonly emitBatch: (
     batch: CorpusIngestBatchInput,
     priority: CorpusAdapterEmitPriority,

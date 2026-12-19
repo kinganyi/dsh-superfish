@@ -403,7 +403,7 @@ export function buildSteeringCoreToolDefinitions(
                 return toolErrorResponse(
                   "superfish_escalate_question",
                   "ROLE_PERMISSION_DENIED",
-                  "工单已处于待项目经理处理态，仅该项目活跃项目经理（PM）有权升级给人类所有者",
+                  "工单已处于待项目经理处理态，仅该项目活跃项目经理（PM）有权升级给你本人",
                 );
               }
             } else if (!isDesignatedLeader && !isStreamLeader && !isActivePm) {
@@ -493,7 +493,7 @@ export function buildSteeringCoreToolDefinitions(
           },
           threadId: {
             type: "string",
-            description: "可选：讨论串 ID，回复项目推进组已有消息时务必携带相同 threadId",
+            description: "可选：讨论串 ID，回复项目推进组已有消息时务必携带相同讨论串 ID",
           },
           hopCount: {
             type: "integer",

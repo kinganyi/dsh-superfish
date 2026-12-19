@@ -35,10 +35,11 @@
 - 凭据默认只供本人和在该项目写入的成员会话使用。本人手工创建时默认只供本人。可以点「指定会话」勾选成员，清空后只保留本人，也可共享给整个项目。项目共享包含以后加入的有效成员。只关联凭据不会自动共享给其他 BOT。另一个项目即使使用同一 BOT 也必须独立授权。
 - 单项授权绑定花名册记录、BOT 和内部会话 ID。会话被替换、项目暂停或归档、成员移除、解除引用、凭据归档时，之前的读取资格不足以取得明文。项目暂停后恢复、凭据恢复后，仍有效的关联权限会重新生效。手工轮换清除原自动写入者的隐式权限，保留本人指定的授权和项目共享。
 - 在「设置 → 权限策略与留痕」可为 BOT 追加拒绝规则。支持 `library.read`、`library.write`、`credential.read`、`credential.write`，并遵循项目读写和通配符拒绝。拒绝优先，普通全局允许规则无法绕开花名册与资料授权。关闭读取也会阻止需要先行查重的自动写入。
+- 普通资料随项目关联始终对项目内全部成员可查阅，不设「指定会话」或「停止共享」；历史未共享的普通资料可在详情中设为全员可查阅。只有凭据才按会话或项目授权。
 - `sfcred://<id>` 是引用标识。仅获授权的会话能通过 `reveal` 按需取得单条明文，无需逐次确认。解密前后均核验版本和授权。详情的「读取记录」展示最近 30 次通过服务取得明文的事件，本机查重和换绑不算主动查阅。
 - 密码或密钥按 [Windows DPAPI 当前用户保护](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 加密，最多 16 KiB UTF-8。保护服务首次使用时按需启动，连续操作复用进程，空闲 20 秒或插件关闭后退出。每次按需解密，不缓存明文。保护服务不可用时拒绝保存和解密，普通资料仍可使用。标题、服务地址、登录账号、说明、权限和版本等元数据可在本地数据库中读到。相同 Windows 账号下能运行任意代码的程序不在此保护边界内。
 - 这版不写 `.env`、明文临时文件、不向整个命令行环境注入凭据。运行中的会话可回显环境变量或读取文件。参考 [OWASP 密钥管理指南](https://cheatsheetseries.owasp.org/cheatsheets/Secrets_Management_Cheat_Sheet.html)。受限任务可在未来通过专用执行器在执行端解引用。
-- 发给 DSH 的原始消息、主动读取的工具返回值仍可能进入模型供应商和宿主历史。插件的语料过滤只处理识别出的格式和可关联的工具结果，不能追溯清除用户或模型在其他消息中的明文。面板展示 15 秒后或失焦时隐藏，主动复制会进入系统剪贴板。撤销授权只阻止新的读取，已泄露时请在上游服务轮换。
+- 发给 DSH 的原始消息、主动读取的工具返回值仍可能进入模型供应商和宿主历史。插件的语料过滤只处理识别出的格式和可关联的工具结果，不能追溯清除用户或模型在其他消息中的明文。面板展示 15 秒后或失焦时隐藏，主动复制会进入系统剪贴板。外部接入令牌只在创建成功后短暂显示，超时、失焦或离开页面后即清除。撤销授权只阻止新的读取，已泄露时请在上游服务轮换。
 - 版本历史不保留旧密钥。归档可恢复，永久删除需先解除所有项目引用。备份、SQLite 日志和文件系统可能留存旧密文。仅把数据库复制到另一台机器或另一个 Windows 账号不能保证可解密，务必另备上游恢复方式。
 
 ## DSH 侧合入与验证
@@ -49,8 +50,8 @@
 2. 从插件源码目录按顺序运行下面命令。环境变量示例对应本机验证环境。无需在 DSH 的 profiles 目录安装依赖，构建不可并发。
 
 ```powershell
-$env:DSH_SOURCE = 'I:/app/dsh-build/src-0.3.0-rc.4'
-$env:DSH_ELECTRON = 'I:/app/DSH-Home/app/DeepSeek Harness.exe'
+$env:DSH_SOURCE = '<DSH_SOURCE_DIR>'  # 含 node_modules 的 DSH 源码检出（本机验证为 0.3.0-rc.4）
+$env:DSH_ELECTRON = '<DSH_INSTALL_DIR>\app\DeepSeek Harness.exe'  # 按实际安装位置替换
 node scripts/verify-all.mjs
 node scripts/seed-companion-preview.mjs --library
 ```
@@ -66,7 +67,7 @@ node scripts/seed-companion-preview.mjs --library
 Windows 环境可用已安装的 Playwright 和 Edge 单独执行下面的脚本。它用新建的虚构项目检查新增、取消、修改、引用、指定会话、明文自动隐藏、归档、深色联合检索跳转及窄窗口。默认测试端口为 41998，可用 `SF_QA_PORT` 指定其他空闲端口。测试不访问供人查看的预览。
 
 ```powershell
-$env:SF_PLAYWRIGHT = 'I:/app/MOGA-src/node_modules/playwright/index.mjs'
+$env:SF_PLAYWRIGHT = '<PLAYWRIGHT_PACKAGE_ENTRY>'  # 指向已安装 Playwright 的入口 index.mjs
 node scripts/verify-library-browser.mjs
 ```
 
@@ -77,5 +78,5 @@ node scripts/verify-library-browser.mjs
 | `scripts/verify-project-secret.mjs` | Windows 本人加解密、保护服务不可用时拒绝、跨条目换包、篡改、Unicode、大小边界、并发隔离、关闭时拒绝未完成操作 |
 | `scripts/verify-project-library-session.mjs` | 用户来源、子代理、回填、工作区、识别、语料过滤、角色上下文和参数伪造 |
 | `scripts/verify-project-library.mjs` | 构建后的面板、真实 SQLite、注册工具、跨项目与成员、拒绝规则、轮换、并发撤权、删除、重启 |
-| `scripts/copy-lint.mjs` | 静态文案门禁（零依赖 TS/TSX 词法）：扫描 `src/client` 与 27 个后端直吐文案源，硬禁词 / 幽灵入口 / 称谓违规 exit 1，长括号与超长句仅告警；`--self-test` 验证注释、类型、键剥离与变异必红 |
-| `scripts/verify-all.mjs` | 7 项共享静态及构建检查（含 `copy-lint` 及 `--self-test`），40 组脚本 + Vitest 套件分别运行于系统 Node 与 DSH Electron Node（共 89 项） |
+| `scripts/copy-lint.mjs` | 静态文案门禁（零依赖 TS/TSX 词法）：扫描 `src/client` 与 `src/` 下其余全部 TS/TSX/JS/MJS/CJS/JSX 后端源（自动发现，不靠手工清单），硬禁词 / 幽灵入口 / 称谓违规 exit 1，长括号与超长句仅告警；`--self-test` 验证注释、类型、键剥离与变异必红 |
+| `scripts/verify-all.mjs` | 9 项共享静态及构建检查（含 `copy-lint`、`privacy-check` 及各自 `--self-test`），45 组脚本 + Vitest 套件分别运行于系统 Node 与 DSH Electron Node（共 101 项；另 `verify-library-browser` 需外部 Playwright + Edge，不纳入离线门禁） |

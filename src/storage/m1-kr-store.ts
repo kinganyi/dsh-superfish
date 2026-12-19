@@ -210,12 +210,12 @@ export class M1KrStore {
         throw krErr("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
       }
       if (kr.lifecycle === "retired") {
-        throw krErr("KR_STATE_CONFLICT", "已退役的关键成果不可再提议修改（请先由 Owner 重新开启）");
+        throw krErr("KR_STATE_CONFLICT", "已退役的关键成果不可再提议修改（请先由你重新开启）");
       }
       if (kr.lifecycle === "achieved") {
         throw krErr(
           KR_ACHIEVED_REOPEN_REQUIRED,
-          "已达成 KR 需先重新开启再修改（请先由 Owner 执行 reopenKeyResult 后再提交修订提案）",
+          "已达成 KR 需先重新开启再修改（请先由你执行 reopenKeyResult 后再提交修订提案）",
         );
       }
       krId = kr.krId;
@@ -396,7 +396,7 @@ export class M1KrStore {
           if (existingKr.lifecycle === "achieved") {
             throw krErr(
               KR_ACHIEVED_REOPEN_REQUIRED,
-              "已达成 KR 需先重新开启再修改（请先由 Owner 执行 reopenKeyResult 后再通过修订提案）",
+              "已达成 KR 需先重新开启再修改（请先由你执行 reopenKeyResult 后再通过修订提案）",
             );
           }
         }
@@ -536,12 +536,12 @@ export class M1KrStore {
       const kr = this.getKeyResult(params.krId);
       if (!kr) return null;
       if (kr.lifecycle === "retired") {
-        throw krErr("KR_STATE_CONFLICT", "已退役的关键成果不可编辑（请先由 Owner 重新开启）");
+        throw krErr("KR_STATE_CONFLICT", "已退役的关键成果不可编辑（请先由你重新开启）");
       }
       if (kr.lifecycle === "achieved") {
         throw krErr(
           KR_ACHIEVED_REOPEN_REQUIRED,
-          "已达成 KR 需先重新开启再修改（请先由 Owner 执行 reopenKeyResult）",
+          "已达成 KR 需先重新开启再修改（请先由你执行 reopenKeyResult）",
         );
       }
       if (kr.version !== params.expectedVersion) {
@@ -874,29 +874,42 @@ export class M1KrStore {
     readonly actorId: string;
     readonly note: string;
   }): { readonly delivery: KrDeliveryView; readonly keyResult: ProjectKeyResultView } {
-    const kr = this.getKeyResult(params.krId);
-    if (!kr) throw krErr("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
-    if (kr.lifecycle !== "pending_acceptance") {
-      throw krErr("KR_STATE_CONFLICT", `关键成果当前生命周期为 ${kr.lifecycle}，不在待验收状态`);
-    }
-    const delivery = this.getKrDelivery(params.deliveryId);
-    if (!delivery || delivery.krId !== kr.krId) {
-      throw krErr("DELIVERY_NOT_FOUND", `未找到该关键成果下的交付证据：${params.deliveryId}`);
-    }
-    if (delivery.lifecycle !== "submitted") {
-      throw krErr("DELIVERY_NOT_PENDING", `该交付证据当前状态为 ${delivery.lifecycle}，不可退回`);
-    }
-    const now = nowIso();
-    this.db
-      .prepare(
-        `UPDATE sf_kr_deliveries SET lifecycle = 'rejected', decided_by = ?, decided_at = ?, decision_note = ?, updated_at = ?
-         WHERE delivery_id = ?`,
-      )
-      .run(params.actorId, now, params.note.trim(), now, delivery.deliveryId);
-    this.db
-      .prepare("UPDATE sf_project_key_results SET lifecycle = 'rework', updated_at = ? WHERE kr_id = ?")
-      .run(now, kr.krId);
-    return { delivery: this.getKrDelivery(delivery.deliveryId)!, keyResult: this.getKeyResult(kr.krId)! };
+    return inImmediateTx(this.db, () => {
+      const kr = this.getKeyResult(params.krId);
+      if (!kr) throw krErr("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      if (kr.lifecycle !== "pending_acceptance") {
+        throw krErr("KR_STATE_CONFLICT", `关键成果当前生命周期为 ${kr.lifecycle}，不在待验收状态`);
+      }
+      const delivery = this.getKrDelivery(params.deliveryId);
+      if (!delivery || delivery.krId !== kr.krId) {
+        throw krErr("DELIVERY_NOT_FOUND", `未找到该关键成果下的交付证据：${params.deliveryId}`);
+      }
+      if (delivery.lifecycle !== "submitted") {
+        throw krErr("DELIVERY_NOT_PENDING", `该交付证据当前状态为 ${delivery.lifecycle}，不可退回`);
+      }
+      const now = nowIso();
+      this.db
+        .prepare(
+          `UPDATE sf_kr_deliveries SET lifecycle = 'rejected', decided_by = ?, decided_at = ?, decision_note = ?, updated_at = ?
+           WHERE delivery_id = ?`,
+        )
+        .run(params.actorId, now, params.note.trim(), now, delivery.deliveryId);
+      // Rejecting one delivery must not strand the KR's other still-pending deliveries:
+      // only when no sibling `submitted` delivery remains does the KR fall back to `rework`.
+      // While a sibling remains, the KR stays `pending_acceptance` so it can still be accepted
+      // (or rejected in turn).
+      const remaining = this.db
+        .prepare("SELECT count(*) AS n FROM sf_kr_deliveries WHERE kr_id = ? AND lifecycle = 'submitted'")
+        .get(kr.krId);
+      if (Number(remaining?.n ?? 0) === 0) {
+        this.db
+          .prepare("UPDATE sf_project_key_results SET lifecycle = 'rework', updated_at = ? WHERE kr_id = ?")
+          .run(now, kr.krId);
+      } else {
+        this.db.prepare("UPDATE sf_project_key_results SET updated_at = ? WHERE kr_id = ?").run(now, kr.krId);
+      }
+      return { delivery: this.getKrDelivery(delivery.deliveryId)!, keyResult: this.getKeyResult(kr.krId)! };
+    });
   }
 
   withdrawKrDeliveryRow(params: {

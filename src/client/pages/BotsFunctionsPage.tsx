@@ -614,43 +614,70 @@ export function BotsFunctionsPage(props: {
     await loadAll();
   };
 
-  const handleWriterTakeover = async (mode: "takeover" | "release"): Promise<void> => {
+  /**
+   * Truthful release: ask the host to close the current lease row held by its
+   * real session. Never invent a fake released-session id or take over into a
+   * new 30-minute lease.
+   */
+  const handleWriterRelease = async (): Promise<void> => {
+    const bot = selectedBot;
+    const fromSessionUid = bot?.activeWriter?.sessionUid;
+    if (!bot || !fromSessionUid) return;
+    setWriterBusy(true);
+    setError(null);
+    try {
+      const res = await fetchSuperfish(
+        `/bots/${encodeURIComponent(bot.botId)}/writer/release`,
+        jsonRequestInit({
+          fromSessionUid,
+          reason: writerReason.trim() || "owner_panel_release",
+          actor: "owner",
+        }),
+      );
+      if (!res.ok) {
+        setError({ code: res.code, message: `释放编辑权限失败：${res.message}` });
+        return;
+      }
+      closeModal();
+      setWriterReason("");
+      setNotice(`已释放「${bot.name}」的编辑权限`);
+      await loadAll();
+    } finally {
+      setWriterBusy(false);
+    }
+  };
+
+  const handleWriterTakeover = async (): Promise<void> => {
     if (!selectedBot) return;
-    const targetUid = mode === "release" ? `panel-released-${Date.now()}` : writerTargetSession.trim();
+    const targetUid = writerTargetSession.trim();
     if (!targetUid) return;
     setWriterBusy(true);
     setError(null);
-    const res = await fetchSuperfish(
-      `/bots/${encodeURIComponent(selectedBot.botId)}/writer/takeover`,
-      {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          toSessionUid: targetUid,
-          reason:
-            writerReason.trim()
-            || (mode === "release" ? "在控制台释放原会话的编辑权限" : "owner_panel_takeover"),
-          actor: "owner",
-          force: true,
-        }),
-      },
-    );
-    setWriterBusy(false);
-    if (!res.ok) {
-      setError({
-        code: res.code,
-        message: `${mode === "release" ? "释放编辑权限" : "接管编辑权限"}失败：${res.message}`,
-      });
-      return;
+    try {
+      const res = await fetchSuperfish(
+        `/bots/${encodeURIComponent(selectedBot.botId)}/writer/takeover`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            toSessionUid: targetUid,
+            reason: writerReason.trim() || "owner_panel_takeover",
+            actor: "owner",
+            force: true,
+          }),
+        },
+      );
+      if (!res.ok) {
+        setError({ code: res.code, message: `接管编辑权限失败：${res.message}` });
+        return;
+      }
+      closeModal();
+      setWriterReason("");
+      setNotice(`已将「${selectedBot.name}」的编辑权限切换至目标会话`);
+      await loadAll();
+    } finally {
+      setWriterBusy(false);
     }
-    closeModal();
-    setWriterReason("");
-    setNotice(
-      mode === "release"
-        ? `已释放「${selectedBot.name}」的编辑权限`
-        : `已将「${selectedBot.name}」的编辑权限切换至目标会话`,
-    );
-    await loadAll();
   };
 
   const handleToggleMount = async (fnId: string, mounted: boolean): Promise<void> => {
@@ -1354,7 +1381,7 @@ export function BotsFunctionsPage(props: {
         footer={
           <>
             <SfConfirmAction label="释放编辑权限" confirmLabel="确认释放" busy={writerBusy}
-              disabled={!selectedBot?.activeWriter} onConfirm={() => handleWriterTakeover("release")}/>
+              disabled={!selectedBot?.activeWriter} onConfirm={() => handleWriterRelease()}/>
             <button
               type="button"
               className="sf-btn sf-btn-sm sf-btn-primary"
@@ -1364,7 +1391,7 @@ export function BotsFunctionsPage(props: {
               <BusyLabel busy={writerBusy} pending="处理中…">移交编辑权限</BusyLabel>
             </button>
             <SfConfirmAction key={writerTargetSession} label="接管编辑权限" confirmLabel="确认接管" busy={writerBusy}
-              disabled={!writerTargetSession.trim()} onConfirm={() => handleWriterTakeover("takeover")}/>
+              disabled={!writerTargetSession.trim()} onConfirm={() => handleWriterTakeover()}/>
           </>
         }
       >

@@ -6,15 +6,27 @@
  * (via DSH's exact `window.__ModuleLoader__.load` envelope) using local React 19
  * from DSH's pnpm store (100% offline, zero external CDN).
  *
+ * Safety model (fail-closed):
+ *   - Only freshly seeded synthetic preview directories under `<plugin>/.tmp/project-library-*`
+ *     are accepted, verified through realpath so junctions / 8.3 aliases cannot escape.
+ *   - Production data is never opened; `--allow-live-write` was removed.
+ *   - The host's unauthenticated-local-owner switch stays off. The preview layer bridges a
+ *     per-process HttpOnly SameSite=Strict cookie, checks Host and same-origin Origin/Referer
+ *     on writes, then passes a synthetic preview principal to the panel handler.
+ *
  * Usage:
- *   node scripts/preview-server.mjs [--port 41973] --data-dir <isolated-dir>
- *   node scripts/preview-server.mjs --allow-live-write   # explicit opt-in for live prod dir
+ *   node scripts/seed-companion-preview.mjs --library
+ *   node scripts/preview-server.mjs [--port 41973] --data-dir <printed-project-library-dir>
  */
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createServer } from "node:http";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { dshHomeDir, PLUGIN_DIR, resolveDshSourceRoot } from "./toolchain.mjs";
+import { PLUGIN_DIR, resolveDshSourceRoot } from "./toolchain.mjs";
+
+const PREVIEW_COOKIE = "sf_preview_session";
+const SYNTHETIC_DIR_RE = /^project-library-[A-Za-z0-9_-]+$/i;
 
 function parseArgs(argv) {
   let port = 41973;
@@ -28,23 +40,99 @@ function parseArgs(argv) {
   return { port, dataDir, allowLiveWrite };
 }
 
-function normalizePathKey(p) {
-  const resolved = resolve(p).replace(/\\/g, "/");
-  const trimmed = resolved.length > 3 ? resolved.replace(/\/+$/, "") : resolved;
-  return process.platform === "win32" ? trimmed.toLowerCase() : trimmed;
+function stripLongPathPrefix(value) {
+  return value.startsWith("\\\\?\\") ? value.slice(4) : value;
 }
 
-function collectProductionDataDirKeys(hostDefaultDataDir) {
-  const keys = new Set();
-  if (typeof hostDefaultDataDir === "string" && hostDefaultDataDir.length > 0) {
-    keys.add(normalizePathKey(hostDefaultDataDir));
+function lexicalKey(value) {
+  const abs = resolve(value);
+  return process.platform === "win32" ? abs.toLowerCase() : abs;
+}
+
+function realPathKey(value) {
+  return lexicalKey(stripLongPathPrefix(realpathSync.native(value)));
+}
+
+function failClosed(message) {
+  console.error(
+    [
+      "======================================================================",
+      "【安全拦截】preview-server 只允许打开隔离的合成试读目录，已拒绝启动。",
+      message,
+      "请先运行：node scripts/seed-companion-preview.mjs --library",
+      "然后仅使用其输出的 --data-dir 路径启动；生产目录与 --allow-live-write 不再受支持。",
+      "======================================================================",
+    ].join("\n"),
+  );
+  process.exit(2);
+}
+
+/**
+ * Accept only a directly seeded directory under `<plugin>/.tmp/project-library-*`.
+ * Realpath validation blocks Windows junctions / symlinks / 8.3 aliases escaping the sandbox.
+ */
+function resolveIsolatedSyntheticDataDir(rawDataDir) {
+  if (!rawDataDir) failClosed("缺少 --data-dir：预览必须使用专门生成的隔离合成数据目录。");
+  const allowedRoot = resolve(PLUGIN_DIR, ".tmp");
+  if (!existsSync(allowedRoot) || !statSync(allowedRoot).isDirectory()) {
+    failClosed("隔离预览根目录不存在（应先运行 seed-companion-preview.mjs）。");
   }
-  const home = dshHomeDir();
-  const dshSiblingProd = join(dirname(home), ".dsh-data", "superfish");
-  keys.add(normalizePathKey(dshSiblingProd));
-  const explicitProd = join(dirname(PLUGIN_DIR), "DSH-Home", ".dsh-data", "superfish");
-  keys.add(normalizePathKey(explicitProd));
-  return keys;
+  if (lstatSync(allowedRoot).isSymbolicLink()) {
+    failClosed("隔离预览根目录是符号链接或目录联接，拒绝跟随。");
+  }
+  const allowedRootReal = stripLongPathPrefix(realpathSync.native(allowedRoot));
+  if (realPathKey(allowedRoot) !== lexicalKey(allowedRootReal)) {
+    failClosed("隔离预览根目录的真实路径与其自身不一致（可能被目录联接或短路径重定向）。");
+  }
+  const candidate = resolve(rawDataDir);
+  if (!existsSync(candidate)) {
+    failClosed(`数据目录不存在，拒绝使用；仅接受已生成的合成试读目录：${candidate}`);
+  }
+  const candidateStat = lstatSync(candidate);
+  if (candidateStat.isSymbolicLink() || !candidateStat.isDirectory()) {
+    failClosed("--data-dir 必须是真实目录，不能是符号链接、目录联接或普通文件。");
+  }
+  const realCandidate = stripLongPathPrefix(realpathSync.native(candidate));
+  const realCandidateKey = lexicalKey(realCandidate);
+  if (!realCandidateKey.startsWith(realPathKey(allowedRoot) + (process.platform === "win32" ? "\\" : "/"))) {
+    failClosed("--data-dir 的真实路径不在隔离预览根目录下。");
+  }
+  if (lexicalKey(dirname(realCandidate)) !== realPathKey(allowedRoot)) {
+    failClosed("--data-dir 必须直接位于隔离预览根目录下。");
+  }
+  if (!SYNTHETIC_DIR_RE.test(basename(realCandidate))) {
+    failClosed("--data-dir 必须是 seed-companion-preview.mjs 生成的 project-library-* 合成目录。");
+  }
+  for (const entry of readdirSync(realCandidate)) {
+    if (lstatSync(join(realCandidate, entry)).isSymbolicLink()) {
+      failClosed(`合成数据目录内存在符号链接/目录联接：${entry}`);
+    }
+  }
+  return realCandidate;
+}
+
+function hasValidCookie(req, expectedToken) {
+  const header = req.headers.cookie;
+  if (typeof header !== "string" || header.length === 0) return false;
+  const expected = Buffer.from(expectedToken, "utf8");
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() !== PREVIEW_COOKIE) continue;
+    const supplied = Buffer.from(part.slice(eq + 1).trim(), "utf8");
+    return supplied.length === expected.length && timingSafeEqual(supplied, expected);
+  }
+  return false;
+}
+
+function sendSecurityDeny(res, code, message, asJson) {
+  if (asJson) {
+    res.writeHead(403, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
+    res.end(JSON.stringify({ ok: false, data: null, error: { code, message }, meta: { ts: new Date().toISOString(), durationMs: 0 } }));
+  } else {
+    res.writeHead(403, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+    res.end(message);
+  }
 }
 
 function findPnpmPkg(pnpmDir, prefix) {
@@ -62,27 +150,11 @@ function wrapCjsModule(id, code) {
 
 async function main() {
   const { port, dataDir, allowLiveWrite } = parseArgs(process.argv.slice(2));
-  const hostMod = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
-  const defaultProdDir = hostMod.resolveDefaultDataDir();
-  const resolvedDataDir = dataDir || defaultProdDir;
-  const prodKeys = collectProductionDataDirKeys(defaultProdDir);
-
-  if (prodKeys.has(normalizePathKey(resolvedDataDir)) && !allowLiveWrite) {
-    console.error(
-      [
-        "======================================================================",
-        "【安全拦截】preview-server 默认拒绝直接打开 SuperFish 生产数据目录！",
-        `目标目录：${resolvedDataDir}`,
-        "原因：预览服务会持有 .superfish.lock 目录锁并可能向 SQLite 写入数据，",
-        "      与运行中的 DSH 桌面端冲突或导致生产库锁死。",
-        "安全用法：请先拷贝一份隔离目录，或指定临时目录启动预览：",
-        "  node scripts/preview-server.mjs --data-dir <隔离副本目录>",
-        "如确需在停止 DSH 后直连生产库，请显式追加 --allow-live-write 参数。",
-        "======================================================================",
-      ].join("\n"),
-    );
-    process.exit(2);
+  if (allowLiveWrite) {
+    failClosed("--allow-live-write 已移除：预览服务不再允许连接生产数据目录。");
   }
+  const resolvedDataDir = resolveIsolatedSyntheticDataDir(dataDir);
+  const hostMod = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
 
   const dshRoot = resolveDshSourceRoot();
   if (!dshRoot) throw new Error("Cannot locate DSH source root for offline React 19 modules");
@@ -109,8 +181,9 @@ async function main() {
   const handle = hostMod.applyForTest({}, {
     dataDir: resolvedDataDir,
     aiWorkerEnabled: false,
-    allowUnauthenticatedLocalOwner: true,
+    allowUnauthenticatedLocalOwner: false,
   });
+  const previewSessionToken = randomBytes(32).toString("hex");
 
   const vendorBundle = Object.entries(vendorFiles)
     .map(([id, filePath]) => wrapCjsModule(id, readFileSync(filePath, "utf8")))
@@ -174,8 +247,51 @@ async function main() {
 
   const server = createServer((req, res) => {
     const url = req.url ?? "/";
-    if (url.startsWith("/superfish/api")) {
-      void handle.panelHandler(req, res);
+    const method = (req.method ?? "GET").toUpperCase();
+    const expectedHost = `127.0.0.1:${boundPort}`;
+    const expectedOrigin = `http://127.0.0.1:${boundPort}`;
+    const isApi = url.startsWith("/superfish/api");
+    res.setHeader("x-content-type-options", "nosniff");
+    res.setHeader("x-frame-options", "DENY");
+    res.setHeader("referrer-policy", "no-referrer");
+
+    if (req.headers.host !== expectedHost) {
+      sendSecurityDeny(res, "PREVIEW_HOST_REJECTED", "preview-server: Host 校验失败", isApi);
+      return;
+    }
+    if (isApi) {
+      const fetchSite = req.headers["sec-fetch-site"];
+      if (
+        !hasValidCookie(req, previewSessionToken)
+        || (typeof fetchSite === "string" && fetchSite !== "same-origin" && fetchSite !== "none")
+      ) {
+        sendSecurityDeny(res, "PREVIEW_UNAUTHORIZED", "preview-server: 需要本页预览会话", true);
+        return;
+      }
+      if (method !== "GET" && method !== "HEAD") {
+        const origin = req.headers.origin;
+        let sameOrigin = typeof origin === "string" && origin === expectedOrigin;
+        if (!sameOrigin && typeof origin !== "string" && typeof req.headers.referer === "string") {
+          try {
+            sameOrigin = new URL(req.headers.referer).origin === expectedOrigin;
+          } catch {
+            sameOrigin = false;
+          }
+        }
+        if (!sameOrigin) {
+          sendSecurityDeny(res, "PREVIEW_CSRF_BLOCKED", "preview-server: 仅接受来自本页的同源写入", true);
+          return;
+        }
+      }
+      void handle.panelHandler(req, res, {
+        id: "preview-local",
+        principal: { kind: "owner", id: "preview-local" },
+      });
+      return;
+    }
+    if (method !== "GET" && method !== "HEAD") {
+      res.writeHead(405, { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" });
+      res.end("Method Not Allowed");
       return;
     }
     if (url === "/__preview/vendor.js") {
@@ -188,18 +304,28 @@ async function main() {
       res.end(readFileSync(join(PLUGIN_DIR, "lib", "client.js"), "utf8"));
       return;
     }
+    if (!hasValidCookie(req, previewSessionToken)) {
+      res.setHeader("set-cookie", `${PREVIEW_COOKIE}=${previewSessionToken}; Path=/; HttpOnly; SameSite=Strict`);
+    }
     res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
     res.end(html);
   });
 
+  let boundPort = port;
   server.listen(port, "127.0.0.1", () => {
-    console.log(JSON.stringify({ ready: true, url: `http://127.0.0.1:${port}/`, dataDir: resolvedDataDir }));
+    const address = server.address();
+    boundPort = address && typeof address === "object" ? address.port : port;
+    console.log(JSON.stringify({ ready: true, url: `http://127.0.0.1:${boundPort}/`, dataDir: resolvedDataDir }));
   });
 
   const shutdown = () => {
-    server.close(() => {
-      handle.dispose();
-      process.exit(0);
+    server.close(async () => {
+      try {
+        if (typeof handle.disposeAsync === "function") await handle.disposeAsync();
+        else handle.dispose();
+      } finally {
+        process.exit(0);
+      }
     });
   };
   process.on("SIGINT", shutdown);

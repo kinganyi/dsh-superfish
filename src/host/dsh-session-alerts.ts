@@ -7,6 +7,7 @@
  *  - 终态按 sessionId + turn 去重；等待类按 sessionId + kind + (callId | timeout.id | 指纹) 去重。
  *  - resolved 提醒保留为墓碑：重复输入不会把它重新激活或重新提醒。
  */
+import { redactPresenceText } from "../domain/presence-redact.ts";
 
 export type SessionAlertKind =
   | "completed"
@@ -263,10 +264,13 @@ function cleanLine(text: string, maxChars: number): { readonly text: string; rea
   if (firstIndex < 0) return { text: "", truncated: skippedStackLine };
   const first = lines[firstIndex] ?? "";
   const dropped = skippedStackLine || lines.slice(firstIndex + 1).some((line) => line.trim().length > 0);
-  const normalized = first
+  const flattened = first
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+  // 所有进入提醒状态的自由文本（标题/cwd/问题/选项/工具名/reason/错误摘要）在源头统一脱敏；
+  // presence 投影层会再执行一次（幂等），覆盖 attention/commitments 等其他来源。
+  const normalized = redactPresenceText(flattened);
   const chars = Array.from(normalized);
   if (chars.length > maxChars) {
     return { text: `${chars.slice(0, Math.max(0, maxChars - 1)).join("")}…`, truncated: true };
@@ -717,25 +721,30 @@ export class DshSessionAlerts {
 
   /**
    * 将指定等待提醒标记为 resolved（保留墓碑，防止重放再次提醒）。
-   * 可传完整 key、id，或 DS 侧原始 callId/timeout.id。
+   * 可传完整 key、id，或 DS 侧原始 callId/timeout.id；原始 ref 跨会话重名时必须同时给
+   * sessionId。未给 sessionId 且命中多个同名 active 提醒时返回 false，绝不猜测首个会话。
    */
-  resolvePending(kind: PendingSessionAlertKind, keyOrId: string): boolean {
+  resolvePending(kind: PendingSessionAlertKind, keyOrId: string, sessionId?: string): boolean {
     if (kind !== "waiting_answer" && kind !== "waiting_approval") return false;
     const token = nonEmpty(keyOrId);
     if (!token) return false;
+    const scope = nonEmpty(sessionId);
     let item = this.alerts.get(token) ?? this.alerts.get(`pending:${token}`);
+    if (item && scope !== undefined && item.sessionId !== scope) return false;
     if (!item) {
+      const matches: SessionAlert[] = [];
       for (const candidate of this.alerts.values()) {
         if (
           candidate.status === "active"
-          && (candidate.kind === "waiting_answer" || candidate.kind === "waiting_approval")
           && candidate.kind === kind
           && candidate.pendingRef === token
+          && (scope === undefined || candidate.sessionId === scope)
         ) {
-          item = candidate;
-          break;
+          matches.push(candidate);
         }
       }
+      if (matches.length !== 1) return false;
+      item = matches[0];
     }
     if (!item || item.status !== "active" || item.kind !== kind || !isPendingKind(item.kind)) return false;
     return this.resolveStored(item, "resolved", this.now());

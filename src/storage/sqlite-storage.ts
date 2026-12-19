@@ -86,6 +86,7 @@ import {
   inImmediateTx,
   openSqlite,
   optimizeBeforeClose,
+  registerSqliteDbAlias,
   wrapMutationTrackingDatabase,
   type SqlDatabase,
 } from "./sqlite-engine.ts";
@@ -245,6 +246,10 @@ export class SqliteStorage implements StoragePort {
       prepare: (sql: string) => this._corpusDb.prepare(sql),
       close: () => this._corpusDb.close(),
     };
+    // The facade is not a native DatabaseSync; tell backupSqlite()/unwrapRawSqliteDb() how to
+    // reach the *current* native handle (including after relocation hot-swaps or degraded
+    // in-memory corpus fallbacks).
+    registerSqliteDbAlias(dynamicCorpusDb, () => this._corpusDb);
 
     this.m1 = new M1ProjectsStore(this.controlDb, this.files);
     this.m1Gov = new M1GovernanceStore(this.controlDb, this.m1);
@@ -686,6 +691,7 @@ export class SqliteStorage implements StoragePort {
   getFlagshipBot() { return this.m1.getFlagshipBot(); }
   listBotsBrief() { return this.m1.listBotsBrief(); }
   listProjects(): readonly ProjectSummaryView[] { return this.m1.listProjects(); }
+  getProjectStatusById(projectId: string): string | null { return this.m1.getProjectStatusById(projectId); }
   getProjectDetail(projectKey: string): ProjectDetailView | null {
     const detail = this.m1.getProjectDetail(projectKey);
     if (!detail) return null;
@@ -754,6 +760,10 @@ export class SqliteStorage implements StoragePort {
     readonly treeUpdatedAt?: string | null;
     readonly metrics: TimelineMeasure;
   }): TimelineLinkView { return this.m1.upsertTimelineLink(params); }
+  removeTimelineTree(params: {
+    readonly dshSessionId: string;
+    readonly dshTreeId: string;
+  }): boolean { return this.m1.removeTimelineTree(params); }
 
   upsertPresence(params: {
     readonly sessionUid: string;
@@ -908,6 +918,7 @@ export class SqliteStorage implements StoragePort {
   acquireBotWriter(botId: string, sessionUid: string, ttlMs?: number) { return this.m2.acquireBotWriter(botId, sessionUid, ttlMs); }
   transferBotWriter(botId: string, fromSessionUid: string, toSessionUid: string, reason: string, ttlMs?: number) { return this.m2.transferBotWriter(botId, fromSessionUid, toSessionUid, reason, ttlMs); }
   takeoverBotWriter(botId: string, toSessionUid: string, reason: string, force?: boolean, ttlMs?: number) { return this.m2.takeoverBotWriter(botId, toSessionUid, reason, force, ttlMs); }
+  releaseBotWriter(botId: string, fromSessionUid: string, reason: string) { return this.m2.releaseBotWriter(botId, fromSessionUid, reason); }
   mountBotFunction(botId: string, functionId: string, note: string, actorId: string) { return this.m2.mountBotFunction(botId, functionId, note, actorId); }
   unmountBotFunction(botId: string, functionId: string, actorId: string) { return this.m2.unmountBotFunction(botId, functionId, actorId); }
   listFunctions(filter?: Parameters<M2BotsFunctionsStore["listFunctions"]>[0]) { return this.m2.listFunctions(filter); }

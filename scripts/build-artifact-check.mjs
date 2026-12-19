@@ -86,8 +86,9 @@ const requiredMigrations = [
   "migrations/corpus/0004_v26_perf_indexes.sql",
 ];
 // The shipped artifact contract is exactly: 5 build outputs + 28 SQL migrations = 33 files.
-// `lib/build-stamp.json` (the manifest), `lib/tsconfig.build.json` and source maps are build
-// metadata rather than independently shipped runtime artifacts, so they stay outside this set.
+// `lib/build-stamp.json` (the manifest) and source maps are build metadata rather than independently
+// shipped runtime artifacts, so they stay outside this set. The generated tsconfig lives in the
+// git-ignored `.tmp/` directory (it embeds machine-specific absolute `typeRoots`), never in `lib/`.
 const requiredBuildArtifacts = [
   "index.js",
   "client.js",
@@ -139,6 +140,7 @@ const clientText = existsSync(clientPath) ? readFileSync(clientPath, "utf8") : "
 const hostText = existsSync(hostPath) ? readFileSync(hostPath, "utf8") : "";
 const corpusWorkerText = existsSync(corpusWorkerPath) ? readFileSync(corpusWorkerPath, "utf8") : "";
 const stationWorkerText = existsSync(stationWorkerPath) ? readFileSync(stationWorkerPath, "utf8") : "";
+const dtsText = existsSync(dtsPath) ? readFileSync(dtsPath, "utf8") : "";
 
 check(
   "client bundle carries __ModuleLoader__ envelope",
@@ -180,6 +182,44 @@ check(
     && !stationWorkerText.includes("from \"../")
     && !stationWorkerText.includes("from '../"),
 );
+
+check(
+  "lib/tsconfig.build.json is not generated (machine-specific paths stay in git-ignored .tmp/)",
+  !existsSync(join(LIB, "tsconfig.build.json")),
+  "legacy lib/tsconfig.build.json found",
+);
+{
+  // Never ship build-machine roots or user-specific paths in the published bundles.
+  // Keep the marker list assembled from fragments so this checker's own source stays clean.
+  const machineSpecific = new RegExp(
+    [
+      "(?<![A-Za-z0-9_])I:[\\\\/]+app[\\\\/]",
+      "DSH-Home",
+      "dsh-build",
+      "[\\\\/]worktrees[\\\\/]",
+      "superfish" + "-工作区",
+      "codex" + "项目空间",
+      "MOGA" + "-src",
+      "superfish" + "-desktop-lab",
+      "155" + "96",
+    ].join("|"),
+  );
+  const shipped = [
+    ["lib/index.js", hostText],
+    ["lib/client.js", clientText],
+    ["lib/index.d.ts", dtsText],
+    ["lib/corpus-worker.js", corpusWorkerText],
+    ["lib/station-worker.mjs", stationWorkerText],
+  ];
+  const leaked = shipped
+    .filter(([, text]) => machineSpecific.test(text))
+    .map(([name]) => name);
+  check(
+    "published runtime artifacts contain no build-machine paths or personal roots",
+    leaked.length === 0,
+    `leaked: ${leaked.join(", ")}`,
+  );
+}
 
 // Verify build-stamp.json freshness
 if (!existsSync(STAMP_PATH)) {

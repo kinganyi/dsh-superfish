@@ -28,6 +28,17 @@ const ACTIVE_TASK_PREDICATE =
     OR (t.status = 'replied' AND t.acked_at IS NULL)
     OR (t.status = 'failed' AND t.acked_at IS NULL))`;
 
+/**
+ * A seat is routable only while it is active AND its project is not archived AND its BOT is not
+ * retired. Active rows left behind by the old 0016 backfill (archived project / retired BOT) are
+ * stale bindings: they must not count as in-use, route work, or keep the node RESTRICT-locked.
+ */
+const ROUTABLE_MEMBERSHIP_PREDICATE = `status = 'active'
+  AND EXISTS (SELECT 1 FROM sf_projects p
+              WHERE p.project_id = sf_project_memberships.project_id AND p.status <> 'archived')
+  AND EXISTS (SELECT 1 FROM sf_bots b
+              WHERE b.bot_id = sf_project_memberships.bot_id AND b.status <> 'retired')`;
+
 function asRecord(raw: unknown): Record<string, unknown> {
   if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) return raw as Record<string, unknown>;
   return {};
@@ -201,10 +212,15 @@ export class M5RuntimeStationStore {
   }
 
   deleteRuntimeNodeRow(nodeId: string): boolean {
-    // Defensive: inactive memberships should already have been unbound on deactivation; clear any
-    // stale inactive reference so the RESTRICT FK never blocks deletion for a non-routable seat.
+    // Defensive: inactive memberships should already have been unbound on deactivation; also clear
+    // stale active rows of archived projects / retired BOTs (legacy 0016 backfill) so the RESTRICT
+    // FK never blocks deletion for a seat that is no longer routable.
     this.db
-      .prepare("UPDATE sf_project_memberships SET runtime_node_id = NULL WHERE runtime_node_id = ? AND status <> 'active'")
+      .prepare(
+        `UPDATE sf_project_memberships
+         SET runtime_node_id = NULL
+         WHERE runtime_node_id = ? AND NOT (${ROUTABLE_MEMBERSHIP_PREDICATE})`,
+      )
       .run(nodeId);
     const info = this.db.prepare("DELETE FROM sf_runtime_nodes WHERE node_id = ?").run(nodeId);
     return Number(info.changes ?? 0) > 0;
@@ -212,23 +228,38 @@ export class M5RuntimeStationStore {
 
   countActiveMembershipsForRuntimeNode(nodeId: string): number {
     const row = this.db
-      .prepare("SELECT count(*) AS n FROM sf_project_memberships WHERE runtime_node_id = ? AND status = 'active'")
+      .prepare(
+        `SELECT count(*) AS n FROM sf_project_memberships
+         WHERE runtime_node_id = ? AND ${ROUTABLE_MEMBERSHIP_PREDICATE}`,
+      )
       .get(nodeId);
     return Number(row?.n ?? 0);
   }
 
   setMembershipRuntimeNode(membershipId: string, runtimeNodeId: string | null): boolean {
-    const info = this.db
-      .prepare(
-        "UPDATE sf_project_memberships SET runtime_node_id = ?, updated_at = ? WHERE membership_id = ? AND status = 'active'",
-      )
-      .run(runtimeNodeId, nowIso(), membershipId);
+    // Binding requires a routable seat (active + project not archived + BOT not retired); clearing
+    // back to local stays possible for any active seat so stale legacy bindings can be released.
+    const info = runtimeNodeId === null
+      ? this.db
+          .prepare(
+            "UPDATE sf_project_memberships SET runtime_node_id = NULL, updated_at = ? WHERE membership_id = ? AND status = 'active'",
+          )
+          .run(nowIso(), membershipId)
+      : this.db
+          .prepare(
+            `UPDATE sf_project_memberships SET runtime_node_id = ?, updated_at = ?
+             WHERE membership_id = ? AND ${ROUTABLE_MEMBERSHIP_PREDICATE}`,
+          )
+          .run(runtimeNodeId, nowIso(), membershipId);
     return Number(info.changes ?? 0) > 0;
   }
 
   getMembershipRuntimeNode(membershipId: string): string | null {
     const row = this.db
-      .prepare("SELECT runtime_node_id FROM sf_project_memberships WHERE membership_id = ? AND status = 'active'")
+      .prepare(
+        `SELECT runtime_node_id FROM sf_project_memberships
+         WHERE membership_id = ? AND ${ROUTABLE_MEMBERSHIP_PREDICATE}`,
+      )
       .get(membershipId);
     if (!row) return null;
     return strOrNull(row.runtime_node_id);
@@ -319,9 +350,39 @@ export class M5RuntimeStationStore {
   }
 
   findStationTaskByRoomMembership(roomMessageId: string, membershipId: string): StationTaskView | null {
+    // v3.3 idempotency: a task created before the upgrade has membership_id NULL but is still the
+    // task for this (room_message, BOT). Reuse it only for that exact BOT inside its own project
+    // (project_id direct, or legacy NULL project resolved through the task's room). A membership-
+    // bound row always wins. Without this, replay after 0016 would create a second task/reply.
     const row = this.db
-      .prepare(`${TASK_SELECT} WHERE t.room_message_id = ? AND t.membership_id = ? LIMIT 1`)
-      .get(roomMessageId, membershipId);
+      .prepare(
+        `${TASK_SELECT}
+         WHERE t.room_message_id = ?
+           AND (
+             t.membership_id = ?
+             OR (
+               t.membership_id IS NULL
+               AND EXISTS (
+                 SELECT 1 FROM sf_project_memberships m
+                 WHERE m.membership_id = ?
+                   AND m.bot_id = t.bot_id
+                   AND (
+                     t.project_id = m.project_id
+                     OR (
+                       t.project_id IS NULL
+                       AND EXISTS (
+                         SELECT 1 FROM sf_rooms r
+                         WHERE r.room_id = t.room_id AND r.project_id = m.project_id
+                       )
+                     )
+                   )
+               )
+             )
+           )
+         ORDER BY CASE WHEN t.membership_id = ? THEN 0 ELSE 1 END, t.created_at ASC, t.task_id ASC
+         LIMIT 1`,
+      )
+      .get(roomMessageId, membershipId, membershipId, membershipId);
     return row ? this.mapStationTask(row) : null;
   }
 
