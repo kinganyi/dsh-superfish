@@ -401,8 +401,14 @@ export class LibraryService {
         case "save": {
           check(data && item.state === "active" && (!old || item.kind === data.kind));
           check(p || data.kind === "credential");
-          if (create && p) item.links.push({ projectId: p.projectId, name: p.name, readers: [], shared: m.shared ?? data.kind !== "credential" });
-          else if (link && m.shared !== undefined) link.shared = m.shared;
+          if (create && p) {
+            check(data.kind === "credential" || m.shared !== false, "普通资料对项目内全部成员可查阅，不能取消共享。");
+            item.links.push({ projectId: p.projectId, name: p.name, readers: [],
+              shared: data.kind === "credential" ? (m.shared ?? false) : true });
+          } else if (link && m.shared !== undefined) {
+            check(credential || m.shared, "普通资料对项目内全部成员可查阅，不能取消共享。");
+            link.shared = m.shared;
+          }
           if (data.kind === "credential") {
             check(!old || !p, "请在「密码与凭证」中编辑，修改会同步到所有关联项目。");
             check(!m.input?.ref && (replacement || record.sealed), "请输入密码或密钥。");
@@ -441,11 +447,13 @@ export class LibraryService {
           break;
         case "share":
           check(link && item.state === "active" && typeof m.shared === "boolean");
+          check(credential || m.shared, "普通资料对项目内全部成员可查阅，不能取消共享。");
           link.shared = m.shared;
           link.readers = link.readers.filter(r => r.author);
           break;
         case "grant": {
           check(p && link && item.state === "active" && Array.isArray(m.readers));
+          check(credential, "只有凭据可以指定可访问的会话。");
           const members = this.members(p.projectId);
           check(m.readers.length <= members.length);
           link.readers = m.readers.map(reader => {

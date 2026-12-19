@@ -27,10 +27,16 @@ try {
   const { url, dataDir } = JSON.parse(msg);
   assert.equal(resolve(dataDir), target);
   browser = await chromium.launch({ channel: process.env.SF_BROWSER_CHANNEL || "msedge", headless: true });
-  const p = await browser.newPage({ viewport: { width: 1059, height: 871 } });
+  const context = await browser.newContext({
+    viewport: { width: 1059, height: 871 },
+    permissions: ["clipboard-read", "clipboard-write"],
+  });
+  const p = await context.newPage();
   p.setDefaultTimeout(40000);
   const errors = [];
+  const consoleLines = [];
   p.on("pageerror", err => errors.push(err.message));
+  p.on("console", message => consoleLines.push(message.text()));
   const click = async text => p.getByText(text, { exact: true }).first().click();
   const button = async name => p.getByRole("button", { name, exact: true }).first().click();
   const wait = async text => p.getByText(text, { exact: true }).first().waitFor({ timeout: 40000 });
@@ -90,6 +96,36 @@ try {
   await p.locator(".sfl-toolbar button").filter({hasText:"已归档"}).click();
   await button("恢复使用");
   await p.locator(".sfl-detail h2").filter({hasText:"独立环境"}).waitFor();
+  // O-01: ordinary resources are visibly whole-project and cannot be narrowed from the editor.
+  const ordinaryDetail = p.locator(".sfl-detail");
+  assert.ok((await ordinaryDetail.innerText()).includes("项目内全员可查阅"), "ordinary detail shows whole-project visibility");
+  assert.ok((await ordinaryDetail.innerText()).includes("本项目内全部成员会话和 BOT 均可查阅，无需逐个授权。"), "ordinary detail explains whole-project access");
+  assert.equal(await ordinaryDetail.getByRole("button", { name: "指定会话", exact: true }).count(), 0, "ordinary resource has no per-session grants");
+  assert.equal(await ordinaryDetail.getByRole("button", { name: "停止共享", exact: true }).count(), 0, "ordinary resource has no stop-sharing control");
+  await button("编辑");
+  const ordinaryForm = p.locator("form.sfl-stack");
+  assert.equal(await ordinaryForm.locator("input[type=checkbox]").count(), 0, "ordinary resource editor has no sharing checkbox");
+  assert.ok((await ordinaryForm.innerText()).includes("项目内全员可查阅"), "ordinary editor displays the fixed policy");
+  await button("保存");
+  await p.locator(".sfl-detail h2").filter({hasText:"独立环境"}).waitFor();
+  assert.ok((await p.locator(".sfl-detail").innerText()).includes("项目内全员可查阅"), "saving an ordinary edit keeps whole-project visibility");
+
+  // O-01: a legacy unshared ordinary item must be described honestly and can be restored to whole-project access.
+  await p.getByLabel("搜索名称、位置、环境或说明").fill("历史单独授权");
+  await p.locator(".sfl-entry").filter({hasText:"历史单独授权资料"}).click();
+  await p.locator(".sfl-detail h2").filter({hasText:"历史单独授权资料"}).waitFor();
+  const legacyDetail = p.locator(".sfl-detail");
+  const legacyText = await legacyDetail.innerText();
+  assert.ok(legacyText.includes("仅本人"), "legacy unshared ordinary resource shows its actual limited readers");
+  assert.ok(!legacyText.includes("本项目内全部成员会话和 BOT 均可查阅"), "legacy unshared ordinary resource does not claim whole-project access");
+  assert.ok(legacyText.includes("尚未设为全员可查阅；设置后项目内全员可查阅。"), "legacy unshared ordinary resource explains how to restore access");
+  assert.equal(await legacyDetail.getByRole("button", { name: "指定会话", exact: true }).count(), 0);
+  assert.equal(await legacyDetail.getByRole("button", { name: "停止共享", exact: true }).count(), 0);
+  await button("设为全员可查阅");
+  await button("确认全员可查阅");
+  await legacyDetail.getByText("项目内全员可查阅", { exact: true }).first().waitFor();
+  await legacyDetail.getByText("本项目内全部成员会话和 BOT 均可查阅，无需逐个授权。", { exact: true }).first().waitFor();
+  await p.getByLabel("搜索名称、位置、环境或说明").fill("");
   await p.keyboard.press("Escape");
   await p.goto(url + "?theme=dark");
   await p.locator(".sf-finder").click();
@@ -102,8 +138,86 @@ try {
   await p.locator(".sfl-entry").filter({hasText:"测试服务器 · 登录账号"}).click();
   await button("管理凭据");
   await p.locator('.sf-library[data-global=true] .sfl-detail h2').filter({hasText:"测试服务器 · 登录账号"}).waitFor();
+
+  // ── O-01: one-time corpus token display is short-lived and absent from lists/logs/storage. ──
+  await p.setViewportSize({ width: 1059, height: 871 });
+  await click("设置");
+  await click("存储与语料");
+  await click("令牌与日志");
+  const tokenName = p.getByPlaceholder("令牌名称（如 飞书桥接）");
+  await tokenName.waitFor();
+  const htmlCount = (secret) => p.evaluate((value) => (document.documentElement.innerHTML.match(new RegExp(value, "g")) || []).length, secret);
+  const createToken = async (name) => {
+    const response = p.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/superfish/api/corpus/tokens"));
+    await tokenName.fill(name);
+    await p.getByRole("button", { name: "新建接入令牌", exact: true }).click();
+    const payload = await (await response).json();
+    assert.ok(payload.ok === true, "token creation API succeeds");
+    return payload.data;
+  };
+  const tokenVisible = "令牌仅显示一次，15 秒后或离开时自动隐藏。";
+  const tokenHidden = "令牌已隐藏。如未保存，请吊销后重新创建。";
+
+  const token1 = await createToken("O-01 浏览器令牌一");
+  assert.ok(token1.plainToken.startsWith("sfct_"), "server returns a one-time token");
+  await wait(tokenVisible);
+  await p.getByText(/已创建令牌（1）/).first().waitFor();
+  assert.equal(await htmlCount(token1.plainToken), 1, "one-time token renders in exactly one DOM node");
+  assert.ok(await p.evaluate((value) => document.body.innerText.includes(value), token1.plainToken), "created token is readable while active");
+  const tokenList1 = await p.locator("div.sf-pane-scroll").filter({ hasText: "O-01 浏览器令牌一" }).first().innerText();
+  assert.ok(tokenList1.includes(token1.tokenPrefix), "token list shows the short prefix");
+  assert.ok(!tokenList1.includes(token1.plainToken), "token list never contains the plaintext token");
+  const webStorage = await p.evaluate(() => JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }));
+  assert.ok(!webStorage.includes(token1.plainToken), "plaintext token is absent from web storage");
+  const listedTokens = await p.evaluate(async () => (await (await fetch("/superfish/api/corpus/tokens")).json()).data);
+  assert.ok(!JSON.stringify(listedTokens).includes(token1.plainToken), "token listing API returns metadata only");
+  assert.ok(listedTokens.every((row) => !("plainToken" in row)), "token listing API has no plaintext field");
+
+  await button("复制令牌");
+  await wait(tokenHidden);
+  assert.equal(await htmlCount(token1.plainToken), 0, "copying wipes the plaintext from the document");
+  assert.ok(await p.evaluate(async () => navigator.clipboard.readText()) === token1.plainToken, "copy writes the displayed token to the clipboard");
+  assert.ok(!(await p.evaluate((value) => document.body.innerText.includes(value), token1.plainToken)), "hidden token is absent from visible text");
+  assert.equal(await p.getByRole("button", { name: "复制令牌", exact: true }).count(), 0, "copy control disappears once the token is hidden");
+
+  const token2 = await createToken("O-01 浏览器令牌二");
+  await wait(tokenVisible);
+  assert.equal(await htmlCount(token2.plainToken), 1);
+  await click("外部接入令牌与访问日志");
+  await p.waitForFunction((value) => !document.documentElement.innerHTML.includes(value), token2.plainToken);
+  assert.equal(await htmlCount(token2.plainToken), 0, "pointer/focus outside the token panel wipes it");
+  await wait(tokenHidden);
+
+  const token3 = await createToken("O-01 浏览器令牌三");
+  await wait(tokenVisible);
+  await click("目录与迁移");
+  await p.waitForFunction((value) => !document.documentElement.innerHTML.includes(value), token3.plainToken);
+  assert.equal(await htmlCount(token3.plainToken), 0, "switching storage sub-tab wipes the token from the kept-alive DOM");
+  await click("令牌与日志");
+  assert.equal(await htmlCount(token3.plainToken), 0, "token stays wiped after returning to the token tab");
+
+  const token4 = await createToken("O-01 浏览器令牌四");
+  await wait(tokenVisible);
+  await click("项目跟进");
+  await p.waitForFunction((value) => !document.documentElement.innerHTML.includes(value), token4.plainToken);
+  assert.equal(await htmlCount(token4.plainToken), 0, "leaving the settings page wipes the token");
+  await click("设置");
+  await tokenName.waitFor({ state: "visible" });
+  assert.equal(await htmlCount(token4.plainToken), 0, "returning to settings never restores the plaintext token");
+
+  const token5 = await createToken("O-01 浏览器令牌五");
+  await wait(tokenVisible);
+  const timerStarted = Date.now();
+  await p.waitForFunction((value) => !document.documentElement.innerHTML.includes(value), token5.plainToken, { timeout: 20000 });
+  assert.ok(Date.now() - timerStarted < 20000, "token auto-hides on the short timer");
+  assert.equal(await htmlCount(token5.plainToken), 0, "timed-out token is gone from the document");
+  await wait(tokenHidden);
+
+  for (const token of [token1, token2, token3, token4, token5]) {
+    assert.ok(!consoleLines.some((line) => line.includes(token.plainToken)), "console output must never contain a plaintext token");
+  }
   assert.deepEqual(errors,[]);
-  console.log("PASS real browser: multiline secret masking, cancel/resume, save, reveal, away+15s hide, project link, individual grant, edit without rotation, project navigation, source link+read, add/archive/restore");
+  console.log("PASS real browser: multiline secret masking, cancel/resume, save, reveal, away+15s hide, project link, individual grant, edit without rotation, project navigation, source link+read, add/archive/restore, O-01 ordinary sharing policy and one-time token wipe/copy/hide paths");
 } finally {
   await browser?.close();
   if (proc.exitCode === null) proc.kill();
