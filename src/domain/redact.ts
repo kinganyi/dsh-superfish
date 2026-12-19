@@ -1,7 +1,10 @@
 /**
  * Pure Domain Credential Redaction & Text Sanitization (`src/domain/redact.ts`).
  *
- * Implements the 11-rule ordered redaction pipeline (superset of frozen `fish_corpus_redact.py`).
+ * Implements the ordered credential redaction pipeline: the 11 original rules (superset of
+ * frozen `fish_corpus_redact.py`) followed by hardened patterns for cloud secret keys, JWT,
+ * Basic auth, URL-embedded passwords and Feishu/Lark bot webhooks. Assignment rules keep the
+ * strict natural-language gate so ordinary prose (e.g. "the token is invalid") is never rewritten.
  * Pure domain layer: depends ONLY on `./hashing.ts` (SHA-256). Zero SQLite/HTTP/FS/host imports.
  */
 import { sha256Hex } from "./hashing.ts";
@@ -25,6 +28,8 @@ export const DEFAULT_MAX_META_CHARS = 1_024;
 // values are still redacted in full (including short values and missing closing quotes).
 export const TOKEN_LABEL = /(?:\b[A-Za-z_][A-Za-z0-9_]{0,63})?(?:api[ _-]?key|access[ _-]?token|token|secret|密钥|令牌)/i;
 export const PASSWORD_LABEL = /(?:password|passwd|pwd|密码|口令)/i;
+/** Cloud/secret-key assignments that the original generic labels did not span (e.g. `AWS_SECRET_ACCESS_KEY=`). */
+const SECRET_KEY_LABEL = /(?:\b[A-Za-z_][A-Za-z0-9_]{0,48})?(?:secret[ _-]?(?:access[ _-]?)?key|client[ _-]?secret)/i;
 
 export interface CredentialAssignmentOptions {
   /**
@@ -93,7 +98,18 @@ const acceptCredentialAssignment = (match: RegExpExecArray): boolean =>
   match[2] !== undefined || looksLikeCredentialValue(match[3] ?? "");
 
 /**
- * 11 ordered credential redaction rules.
+ * Basic-auth payloads are base64 credentials. Reject dictionary prose ("Basic authentication")
+ * so documentation text is not rewritten: accept only values with base64 signals (digit, `+`, `/`,
+ * `=`) or genuinely mixed-case runs, and never a plain capitalized English word.
+ */
+function acceptBasicAuth(match: RegExpExecArray): boolean {
+  const value = match[0].replace(/^Basic[ \t]+/i, "");
+  if (value.length < 8 || /^[A-Z]?[a-z]+$/.test(value)) return false;
+  return /[0-9+/=]/.test(value) || (/[a-z]/.test(value) && /[A-Z]/.test(value));
+}
+
+/**
+ * Ordered credential redaction rules (the 11 legacy rules retained in order + hardened formats).
  * Always executed in order; every match is replaced with `〔已脱敏:<ruleName>〕`.
  */
 export const REDACT_RULES: readonly RedactRule[] = Object.freeze([
@@ -103,7 +119,8 @@ export const REDACT_RULES: readonly RedactRule[] = Object.freeze([
   }),
   Object.freeze({
     name: "openai_key",
-    pattern: /sk-[A-Za-z0-9_-]{20,}/g,
+    // `sk-…` plus Stripe-style `sk_live_` / `sk_test_` / `rk_live_` secret keys.
+    pattern: /(?:sk-[A-Za-z0-9_-]{20,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9_-]{16,})/g,
   }),
   Object.freeze({
     name: "github_token",
@@ -114,16 +131,41 @@ export const REDACT_RULES: readonly RedactRule[] = Object.freeze([
     pattern: /(?:AKIA|ASIA)[0-9A-Z]{16}/g,
   }),
   Object.freeze({
+    name: "secret_key_assignment",
+    pattern: credentialAssignment(SECRET_KEY_LABEL),
+    accept: acceptCredentialAssignment,
+  }),
+  Object.freeze({
+    name: "jwt",
+    // Compact JWS: base64url header (`eyJ…`) + payload + signature. Bearer-prefixed JWTs are
+    // already consumed by `bearer_token`; this closes bare-copy variants.
+    pattern: /\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])/g,
+  }),
+  Object.freeze({
+    name: "basic_auth",
+    pattern: /\bBasic[ \t]+[A-Za-z0-9+/]{8,}={0,2}/g,
+    accept: acceptBasicAuth,
+  }),
+  Object.freeze({
+    name: "url_password",
+    // Redact only the password segment of `scheme://user:password@host`, preserving the URL.
+    pattern: /(?<=[a-z][a-z0-9+.-]{1,15}:\/\/[^\s/@:]{1,64}:)[^\s/:@]{2,128}(?=@)/gi,
+  }),
+  Object.freeze({
+    name: "feishu_webhook",
+    pattern: /(?:https?:\/\/)?open\.(?:feishu\.cn|larksuite\.com)\/open-apis\/bot\/v2\/hook\/[A-Za-z0-9-]{16,}/gi,
+  }),
+  Object.freeze({
     name: "private_key",
-    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    pattern: /-----BEGIN (?:[A-Z0-9]{1,16} ){0,3}PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9]{1,16} ){0,3}PRIVATE KEY-----/g,
   }),
   Object.freeze({
     name: "private_key_orphan",
-    pattern: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g,
+    pattern: /-----BEGIN (?:[A-Z0-9]{1,16} ){0,3}PRIVATE KEY-----[\s\S]*$/g,
   }),
   Object.freeze({
     name: "private_key_bare",
-    pattern: /BEGIN [A-Z0-9 ]*PRIVATE KEY/g,
+    pattern: /BEGIN (?:[A-Z0-9]{1,16} ){0,3}PRIVATE KEY/g,
   }),
   Object.freeze({
     name: "base64_blob",

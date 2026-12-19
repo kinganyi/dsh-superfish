@@ -28,6 +28,7 @@ import {
   type CorpusSegmentInput,
   type CorpusSessionInput,
 } from "../../domain/corpus-v3.ts";
+import { redactMetaString } from "../../domain/redact.ts";
 import {
   DEFAULT_BATCH_SEGMENT_LIMIT,
   createSliceBudget,
@@ -159,6 +160,12 @@ export interface ExtractDshLiveEventOptions {
   /** Optional per-session callId -> tool metadata map shared across events. */
   readonly toolCallCache?: Map<string, DshToolCallMemo>;
   /**
+   * True when this session is already known to call `superfish_project_resource`. Unresolvable
+   * `tool/result` events from such a session are always skipped, even after a restart evicted
+   * the in-memory memo map.
+   */
+  readonly credentialSession?: boolean;
+  /**
    * Optional per-session set of `seq` values known to be `tool/result` events.
    * When present, `surfaceOp = { op: 'replace', startSeq, endSeq }` restricts
    * `shadowLocs` strictly to `tool/result` seqs so human `dialogue` stays searchable.
@@ -180,6 +187,234 @@ export interface DshLiveExtractResult {
 // ── Internal Extraction Helpers ──────────────────────────────────────────────
 
 const ANALYST_PRESET_ID = "superfish-analyst";
+const PRIVATE_LIBRARY_TOOL = "superfish_project_resource";
+const TOOL_CALL_BLOCK_TYPES: ReadonlySet<string> = new Set([
+  "tool-call",
+  "tool_call",
+  "tool_use",
+  "function",
+]);
+const MAX_TOOL_CALL_MEMOS_PER_SESSION = 4_096;
+const MAX_TOOL_CALL_ARGS_CHARS = 1_024;
+const MAX_CACHED_TOOL_SESSIONS = 256;
+const TOOL_LOOKBACK_CHUNK_EVENTS = 512;
+/**
+ * Structured field names that identify credential material. Only consulted for `tool/result`
+ * events whose toolName cannot be confirmed — known public tools keep their normal summaries.
+ */
+const SENSITIVE_FIELD_KEY =
+  /^(?:secret|password|passwd|pwd|token|api[_-]?key|apikey|access[_-]?token|access[_-]?key|secret[_-]?key|private[_-]?key|privatekey|credential|credentials|credential[_-]?ref|credentialref|authorization|cookie|session[_-]?token)$/i;
+const SENSITIVE_FIELD_KEY_CJK = /密码|密钥|口令|令牌|凭证/;
+const SENSITIVE_INLINE_MARKER = /sfcred:\/\/|superfish_project_resource/i;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function readToolCallIdFromRecord(rec: Record<string, unknown>): string | null {
+  return readNonEmptyStr(rec.toolCallId)
+    ?? readNonEmptyStr(rec.callId)
+    ?? readNonEmptyStr(rec.tool_call_id)
+    ?? readNonEmptyStr(rec.id);
+}
+
+function readToolNameFromRecord(rec: Record<string, unknown>): string | null {
+  const direct =
+    readNonEmptyStr(rec.toolName)
+    ?? readNonEmptyStr(rec.tool_name)
+    ?? readNonEmptyStr(rec.name);
+  if (direct) return direct;
+  const fn = isPlainRecord(rec.function) ? rec.function : null;
+  return readNonEmptyStr(fn?.name);
+}
+
+function readToolArgsFromRecord(rec: Record<string, unknown>): unknown {
+  if (rec.arguments !== undefined) return rec.arguments;
+  if (rec.input !== undefined) return rec.input;
+  if (rec.args !== undefined) return rec.args;
+  const fn = isPlainRecord(rec.function) ? rec.function : null;
+  return fn?.arguments ?? fn?.args ?? fn?.input;
+}
+
+/**
+ * Records a `callId -> toolName` memo for the rest of a session.
+ *
+ * Privacy invariants:
+ *  - `superfish_project_resource` never stores its arguments, only the tool name.
+ *  - Other tools keep bounded arguments (<= 1 KiB) so huge diffs/source blobs never accumulate.
+ *  - The map is LRU-bounded; losing an entry is safe because the tool name is re-derived from
+ *    the persisted session log before a `tool/result` is classified (see `lookupToolCallInHistory`).
+ */
+function rememberToolCall(
+  cache: Map<string, DshToolCallMemo> | undefined,
+  callId: string | null,
+  toolName: string | null,
+  args?: unknown,
+): void {
+  if (!cache || !callId || !toolName) return;
+  const existing = cache.get(callId);
+  // Once a call is known to touch the credential library it can never be downgraded.
+  if (existing?.toolName === PRIVATE_LIBRARY_TOOL && toolName !== PRIVATE_LIBRARY_TOOL) return;
+  if (existing) cache.delete(callId);
+  if (cache.size >= MAX_TOOL_CALL_MEMOS_PER_SESSION) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  if (toolName === PRIVATE_LIBRARY_TOOL) {
+    cache.set(callId, { toolName });
+    return;
+  }
+  const candidateArgs = args !== undefined ? args : existing?.args;
+  let boundedArgs: unknown;
+  if (candidateArgs !== undefined) {
+    try {
+      const encoded = typeof candidateArgs === "string" ? candidateArgs : JSON.stringify(candidateArgs);
+      if (encoded !== undefined && encoded.length <= MAX_TOOL_CALL_ARGS_CHARS) boundedArgs = candidateArgs;
+    } catch {
+      // Non-serializable args are simply omitted; extraction must never throw over a memo.
+    }
+  }
+  cache.set(callId, boundedArgs === undefined ? { toolName } : { toolName, args: boundedArgs });
+}
+
+/** Collects `tool-call` / `tool_call` / `tool_use` blocks (including OpenAI `function` shape). */
+function collectToolCallMemosFromContent(
+  content: unknown,
+  cache: Map<string, DshToolCallMemo> | undefined,
+): void {
+  if (!cache || !Array.isArray(content)) return;
+  for (const raw of content) {
+    if (!isPlainRecord(raw)) continue;
+    const kind = String(raw.type ?? "").trim().toLowerCase();
+    if (kind !== "" && !TOOL_CALL_BLOCK_TYPES.has(kind)) continue;
+    const name = readToolNameFromRecord(raw);
+    const id = readToolCallIdFromRecord(raw);
+    if (!name || !id) continue;
+    rememberToolCall(cache, id, name, readToolArgsFromRecord(raw));
+  }
+}
+
+function hasPrivateLibraryMemo(cache: Map<string, DshToolCallMemo> | undefined): boolean {
+  if (!cache) return false;
+  for (const memo of cache.values()) {
+    if (memo.toolName === PRIVATE_LIBRARY_TOOL) return true;
+  }
+  return false;
+}
+
+/** Canonical callId of a `tool/result` across rc.4 (`message.toolCallId` / `message.source.callId`) and legacy shapes. */
+function readToolResultCallId(data: Record<string, unknown>): string | null {
+  const message = isPlainRecord(data.message) ? data.message : null;
+  const source = message && isPlainRecord(message.source) ? message.source : null;
+  return readNonEmptyStr(data.toolCallId)
+    ?? readNonEmptyStr(message?.toolCallId)
+    ?? readNonEmptyStr(data.callId)
+    ?? readNonEmptyStr(source?.callId)
+    ?? readNonEmptyStr(data.tool_call_id)
+    ?? readNonEmptyStr(message?.tool_call_id)
+    ?? readNonEmptyStr(data.id);
+}
+
+/**
+ * Resolves an explicit tool name carried by a `tool/result` payload: top-level `toolName`/`name`,
+ * nested `message.toolName`, or a nested `tool_call` / `tool_use` / `function` object (the
+ * variants emitted by DSH rc.4 / other transcript producers). Returns null if none exists.
+ */
+function resolveExplicitToolName(data: Record<string, unknown>, callId: string | null): string | null {
+  const message = isPlainRecord(data.message) ? data.message : null;
+  const direct = readToolNameFromRecord(data);
+  if (direct) return direct;
+  if (message) {
+    const nestedDirect = readToolNameFromRecord(message);
+    if (nestedDirect) return nestedDirect;
+  }
+  const holders: Record<string, unknown>[] = message ? [data, message] : [data];
+  const pickFromList = (value: unknown): Record<string, unknown> | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    const records = value.filter(isPlainRecord);
+    const matching = callId ? records.find((rec) => readToolCallIdFromRecord(rec) === callId) : undefined;
+    return matching ?? (records.length === 1 ? records[0] : undefined);
+  };
+  for (const holder of holders) {
+    for (const key of ["tool_call", "toolCall", "tool_use", "toolUse", "function"]) {
+      const value = holder[key];
+      if (isPlainRecord(value)) {
+        const name = readToolNameFromRecord(value);
+        if (name) return name;
+      } else {
+        const picked = pickFromList(value);
+        if (picked) {
+          const name = readToolNameFromRecord(picked);
+          if (name) return name;
+        }
+      }
+    }
+    for (const key of ["tool_calls", "toolCalls"]) {
+      const picked = pickFromList(holder[key]);
+      if (picked) {
+        const name = readToolNameFromRecord(picked);
+        if (name) return name;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Conservative credential-material detector for `tool/result` events whose toolName cannot be
+ * confirmed. Walks only a bounded prefix of the raw payload, looking for credential field names,
+ * token shapes already covered by `redact.ts`, library refs, or an inline `"secret":` payload.
+ */
+function payloadHasSensitiveTraits(root: Record<string, unknown>): boolean {
+  let budget = 512;
+  const stack: Array<{ readonly value: unknown; readonly depth: number; readonly key: string | null }> = [
+    { value: root, depth: 0, key: null },
+  ];
+  while (stack.length > 0 && budget > 0) {
+    const item = stack.pop()!;
+    budget -= 1;
+    const { value, depth, key } = item;
+    if (value == null) continue;
+    if (key !== null && (SENSITIVE_FIELD_KEY.test(key) || SENSITIVE_FIELD_KEY_CJK.test(key))) {
+      if (typeof value === "string" ? value.trim().length > 0 : true) return true;
+    }
+    if (typeof value === "string") {
+      if (value.length === 0) continue;
+      if (SENSITIVE_INLINE_MARKER.test(value)) return true;
+      try {
+        if (redactMetaString(value, 0) !== value) return true;
+      } catch {
+        // A rule failure must not crash extraction; fail-closed behaviour is handled by caller.
+      }
+      // Bare revealed passwords have no label or known prefix (the audit's key escape from the
+      // legacy 11 rules). Only standalone 12+ char ASCII tokens with mixed case/digits qualify.
+      for (const rawToken of value.split(/[\s,;，；、]+/)) {
+        const token = rawToken
+          .replace(/^[("'“”‘’{\[]+/, "")
+          .replace(/[)"'“”‘’}\]},.;:]+$/, "");
+        if (token.length < 12 || token.length > 256) continue;
+        if (!/^[\x21-\x7e]+$/.test(token) || token.includes("/")) continue;
+        if (!/[A-Za-z]/.test(token) || !/\d/.test(token)) continue;
+        const mixedCase = /[a-z]/.test(token) && /[A-Z]/.test(token);
+        const symbol = /[^A-Za-z0-9]/.test(token);
+        if ((mixedCase && symbol) || (mixedCase && /\d/.test(token)) || (symbol && /\d/.test(token))) return true;
+      }
+      continue;
+    }
+    if (depth >= 8) continue;
+    if (Array.isArray(value)) {
+      const start = Math.max(0, value.length - 32);
+      for (let i = value.length - 1; i >= start; i -= 1) {
+        stack.push({ value: value[i], depth: depth + 1, key: null });
+      }
+    } else if (typeof value === "object") {
+      for (const [childKey, childValue] of Object.entries(value as Record<string, unknown>)) {
+        stack.push({ value: childValue, depth: depth + 1, key: childKey });
+      }
+    }
+  }
+  return false;
+}
 
 function parseSurfaceOp(raw: DshSurfaceOpLike): {
   readonly op: "append" | "replace" | "other";
@@ -546,16 +781,12 @@ export function extractDshLiveEvent(
   }
 
   if (eventType === "assistant/message") {
-    // DSH rc.4 wraps assistant messages. Correlate only library calls here;
-    // neither their arguments nor previously uncollected text enter the memo.
-    const nested = data.message as Record<string, unknown> | undefined;
-    if (Array.isArray(nested?.content) && options.toolCallCache) {
-      for (const part of nested.content) {
-        if (part?.type !== "tool-call" || part.name !== "superfish_project_resource") continue;
-        const id = readNonEmptyStr(part.id) ?? readNonEmptyStr(part.toolCallId);
-        if (id) options.toolCallCache.set(id, { toolName: part.name });
-      }
-    }
+    // DSH rc.4 wraps assistant messages under `data.message.content`; legacy shapes keep the
+    // blocks at `data.content`. Memoize every tool call (bounded args, library args never kept)
+    // so a `tool/result` in this or a later round can still be attributed to its tool.
+    const nested = isPlainRecord(data.message) ? data.message : undefined;
+    if (nested) collectToolCallMemosFromContent(nested.content, options.toolCallCache);
+    if (Array.isArray(data.content)) collectToolCallMemosFromContent(data.content, options.toolCallCache);
     const rawContent = data.content;
     let partIdx = 0;
 
@@ -660,19 +891,10 @@ export function extractDshLiveEvent(
           continue;
         }
 
-        if (bType === "tool-call" || bType === "tool_call" || bType === "tool_use") {
-          const callId =
-            readNonEmptyStr(block.toolCallId)
-            ?? readNonEmptyStr(block.callId)
-            ?? readNonEmptyStr(block.id);
-          const toolName =
-            readNonEmptyStr(block.toolName)
-            ?? readNonEmptyStr(block.name)
-            ?? "unknown_tool";
-          const args = block.input ?? block.args ?? block.arguments;
-          if (callId && options.toolCallCache) {
-            options.toolCallCache.set(callId, toolName === "superfish_project_resource" ? { toolName } : { toolName, args });
-          }
+        if (bType === "tool-call" || bType === "tool_call" || bType === "tool_use" || bType === "function") {
+          const callId = readToolCallIdFromRecord(block);
+          const toolName = readToolNameFromRecord(block);
+          rememberToolCall(options.toolCallCache, callId, toolName, readToolArgsFromRecord(block));
         }
       }
     }
@@ -684,6 +906,26 @@ export function extractDshLiveEvent(
       titleUpdate: null,
       cwdUpdate: null,
       skippedReason: segments.length === 0 ? "no_extractable_assistant_blocks" : null,
+    };
+  }
+
+  // DSH rc.4 records each model-requested invocation as its own `tool/call` event:
+  // `{ turn, step, callId, name, arguments }`. It never produces a corpus segment, but it is
+  // the durable bridge that lets a later (even post-restart) `tool/result` be attributed.
+  if (eventType === "tool/call") {
+    const callId = readNonEmptyStr(data.callId)
+      ?? readNonEmptyStr(data.toolCallId)
+      ?? readNonEmptyStr(data.tool_call_id)
+      ?? readNonEmptyStr(data.id);
+    const toolName = readToolNameFromRecord(data) ?? resolveExplicitToolName(data, callId);
+    rememberToolCall(options.toolCallCache, callId, toolName, readToolArgsFromRecord(data));
+    return {
+      segments: [],
+      shadowLocs: [],
+      replacedRange: null,
+      titleUpdate: null,
+      cwdUpdate: null,
+      skippedReason: "tool_call_memo",
     };
   }
 
@@ -702,31 +944,46 @@ export function extractDshLiveEvent(
       };
     }
 
-    const nested = data.message as Record<string, unknown> | undefined;
-    const callId =
-      readNonEmptyStr(data.toolCallId)
-      ?? readNonEmptyStr(nested?.toolCallId)
-      ?? readNonEmptyStr(data.callId)
-      ?? readNonEmptyStr(data.id);
+    const nested = isPlainRecord(data.message) ? data.message : undefined;
+    const callId = readToolResultCallId(data);
     const cached = callId ? options.toolCallCache?.get(callId) : undefined;
-    const toolName =
+    const explicitToolName =
       readNonEmptyStr(data.toolName)
       ?? readNonEmptyStr(data.name)
-      ?? cached?.toolName
-      ?? "unknown_tool";
+      ?? readNonEmptyStr(nested?.toolName)
+      ?? readNonEmptyStr(nested?.name)
+      ?? resolveExplicitToolName(data, callId);
+    const rawToolName = explicitToolName ?? cached?.toolName ?? null;
+    const toolName = rawToolName && rawToolName !== "unknown_tool" ? rawToolName : null;
 
     // Never summarize a library operation. The host's result can include a
     // revealed value and error summaries may echo a malformed argument. This
     // applies equally to live events and replay from the DSH session log.
-    if (toolName === "superfish_project_resource" || cached?.toolName === "superfish_project_resource") {
+    if (toolName === PRIVATE_LIBRARY_TOOL || cached?.toolName === PRIVATE_LIBRARY_TOOL) {
       return {
         segments: [], shadowLocs: [], replacedRange: null, titleUpdate: null, cwdUpdate: null,
         skippedReason: "private_library_tool",
       };
     }
 
+    // Fail-closed for unconfirmed tool names: an unknown tool could be the credential library
+    // whose memo was lost (restart, LRU eviction, truncation between call and result). Never
+    // derive a summary from its payload, and record a distinct reason for auditability.
+    if (toolName === null) {
+      const credentialSession = options.credentialSession === true || hasPrivateLibraryMemo(options.toolCallCache);
+      return {
+        segments: [], shadowLocs: [], replacedRange: null, titleUpdate: null, cwdUpdate: null,
+        skippedReason: credentialSession
+          ? "unknown_tool_credential_session"
+          : payloadHasSensitiveTraits(data)
+            ? "unknown_tool_sensitive"
+            : "unknown_tool_fail_closed",
+      };
+    }
+
     const isError =
       data.isError === true
+      || nested?.isError === true
       || data.ok === false
       || readNonEmptyStr(data.status)?.toLowerCase() === "error"
       || readNonEmptyStr(data.status)?.toLowerCase() === "failed"
@@ -807,10 +1064,132 @@ export class DshBackfillAdapter implements CorpusAdapter {
 
   private readonly sessionPersistence: DshSessionPersistenceLike | null;
   private readonly sessionQuery: DshSessionQueryLike | null;
+  /**
+   * Bounded cross-round memo (same adapter instance / process lifetime). It is a pure cache:
+   * every miss is recovered from the persisted DSH session log by `lookupToolCallInHistory`.
+   */
+  private readonly sessionToolCallCaches = new Map<string, Map<string, DshToolCallMemo>>();
+  /** Sessions observed calling the credential library, kept for fail-closed classification. */
+  private readonly credentialSessions = new Set<string>();
 
   constructor(options: DshBackfillAdapterOptions = {}) {
     this.sessionPersistence = options.sessionPersistence ?? null;
     this.sessionQuery = options.sessionQuery ?? null;
+  }
+
+  private getSessionToolCallCache(sessionId: string): Map<string, DshToolCallMemo> {
+    const existing = this.sessionToolCallCaches.get(sessionId);
+    if (existing) {
+      // Refresh LRU insertion order.
+      this.sessionToolCallCaches.delete(sessionId);
+      this.sessionToolCallCaches.set(sessionId, existing);
+      return existing;
+    }
+    if (this.sessionToolCallCaches.size >= MAX_CACHED_TOOL_SESSIONS) {
+      const oldest = this.sessionToolCallCaches.keys().next().value;
+      if (oldest !== undefined) this.sessionToolCallCaches.delete(oldest);
+    }
+    const created = new Map<string, DshToolCallMemo>();
+    this.sessionToolCallCaches.set(sessionId, created);
+    return created;
+  }
+
+  private markCredentialSession(sessionId: string): void {
+    if (this.credentialSessions.has(sessionId)) return;
+    if (this.credentialSessions.size >= MAX_CACHED_TOOL_SESSIONS * 4) {
+      const oldest = this.credentialSessions.values().next().value;
+      if (oldest !== undefined) this.credentialSessions.delete(oldest);
+    }
+    this.credentialSessions.add(sessionId);
+  }
+
+  /**
+   * Re-derives `callId -> toolName` from the durable session log when a `tool/result` arrives in
+   * a later round than its call (e.g. round 1 stopped at the assistant tool-call block, or the
+   * plugin restarted). Reads persisted events strictly before `beforeSeq` in bounded chunks.
+   */
+  private async lookupToolCallInHistory(
+    sessionId: string,
+    callId: string,
+    beforeSeq: number,
+    fallbackPersistedCount: number | null,
+    cache: Map<string, DshToolCallMemo>,
+  ): Promise<{ readonly found: boolean; readonly sawPrivateLibrary: boolean }> {
+    let sawPrivateLibrary = hasPrivateLibraryMemo(cache);
+    let hi = beforeSeq;
+    while (hi > 0) {
+      const lo = Math.max(0, hi - TOOL_LOOKBACK_CHUNK_EVENTS);
+      let res: Awaited<ReturnType<DshBackfillAdapter["readSessionEventsRange"]>>;
+      try {
+        res = await this.readSessionEventsRange(sessionId, lo, fallbackPersistedCount);
+      } catch {
+        // Fail closed: the caller still classifies the result as unknown (never summarized).
+        break;
+      }
+      for (const prior of res.events) {
+        const priorSeq = readNonNegInt(prior.seq);
+        if (priorSeq === null || priorSeq < lo || priorSeq >= hi) continue;
+        const priorType = typeof prior.type === "string" ? prior.type.trim() : "";
+        const priorData = isPlainRecord(prior.data) ? prior.data : {};
+        if (priorType === "tool/call") {
+          const id = readNonEmptyStr(priorData.callId)
+            ?? readNonEmptyStr(priorData.toolCallId)
+            ?? readNonEmptyStr(priorData.id);
+          const name = readToolNameFromRecord(priorData);
+          rememberToolCall(cache, id, name, readToolArgsFromRecord(priorData));
+        } else if (priorType === "assistant/message") {
+          const priorMessage = isPlainRecord(priorData.message) ? priorData.message : null;
+          collectToolCallMemosFromContent(priorMessage?.content, cache);
+          collectToolCallMemosFromContent(priorData.content, cache);
+        }
+      }
+      sawPrivateLibrary = sawPrivateLibrary || hasPrivateLibraryMemo(cache);
+      if (cache.has(callId)) return { found: true, sawPrivateLibrary };
+      hi = lo;
+    }
+    return { found: cache.has(callId), sawPrivateLibrary };
+  }
+
+  /**
+   * Before extracting a `tool/result`, ensures its callId has a memo if the call exists anywhere
+   * earlier in the persisted session. Lookback only runs on a memo miss, so steady-state scans
+   * pay nothing while restarts/truncated rounds stay attributable.
+   */
+  private async warmToolCallMemoForResult(
+    sessionId: string,
+    event: DshEventLike,
+    eventSeq: number | null,
+    persistedEventCount: number | null,
+    cache: Map<string, DshToolCallMemo>,
+  ): Promise<void> {
+    const data = isPlainRecord(event.data) ? event.data : {};
+    const callId = readToolResultCallId(data);
+    if (!callId) return;
+    if (cache.has(callId)) return;
+    const explicit = resolveExplicitToolName(data, callId);
+    if (explicit === PRIVATE_LIBRARY_TOOL) {
+      rememberToolCall(cache, callId, explicit, undefined);
+      this.markCredentialSession(sessionId);
+      return;
+    }
+    // History is authoritative for rc.4 results (no explicit name) and for sessions already
+    // known to use the credential library, so a conflicting secondary name can never downgrade
+    // a credential call. Legacy results that carry a trustworthy explicit name skip the read.
+    const suspiciousSession = this.credentialSessions.has(sessionId) || hasPrivateLibraryMemo(cache);
+    if (eventSeq !== null && (explicit === null || suspiciousSession)) {
+      const result = await this.lookupToolCallInHistory(
+        sessionId,
+        callId,
+        eventSeq,
+        persistedEventCount,
+        cache,
+      );
+      if (result.sawPrivateLibrary) this.markCredentialSession(sessionId);
+      if (cache.has(callId)) return;
+    }
+    if (explicit && explicit !== "unknown_tool") {
+      rememberToolCall(cache, callId, explicit, undefined);
+    }
   }
 
   detectPaths(config?: CorpusAdapterConfig): readonly string[] {
@@ -1148,7 +1527,8 @@ export class DshBackfillAdapter implements CorpusAdapter {
         revision: revisionToken,
       };
 
-      const toolCallCache = new Map<string, DshToolCallMemo>();
+      const toolCallCache = this.getSessionToolCallCache(sessionId);
+      let credentialSessionSeen = this.credentialSessions.has(sessionId);
       const toolResultSeqs = new Set<number>();
       const dialogueSeqs = new Set<number>();
       const pendingSegments: CorpusSegmentInput[] = [];
@@ -1214,14 +1594,40 @@ export class DshBackfillAdapter implements CorpusAdapter {
         if (evSeq !== null && (maxSeqProcessed === null || evSeq > maxSeqProcessed)) {
           maxSeqProcessed = evSeq;
         }
+        const evType = typeof ev.type === "string" ? ev.type.trim() : "";
+        if (evType === "tool/result") {
+          await this.warmToolCallMemoForResult(
+            sessionId,
+            ev,
+            evSeq,
+            readRes.persistedEventCount,
+            toolCallCache,
+          );
+          if (
+            !credentialSessionSeen
+            && (this.credentialSessions.has(sessionId) || hasPrivateLibraryMemo(toolCallCache))
+          ) {
+            credentialSessionSeen = true;
+            this.markCredentialSession(sessionId);
+          }
+        }
         const extracted = extractDshLiveEvent(meta, ev, {
           includeReasoning: ctx.config.includeReasoning,
           includeToolSummaries: ctx.config.includeToolSummaries,
           ingestMode: "file_scan",
           toolCallCache,
+          credentialSession: credentialSessionSeen,
           toolResultSeqs,
           dialogueSeqs,
         });
+        if (
+          !credentialSessionSeen
+          && (evType === "tool/call" || evType === "assistant/message")
+          && hasPrivateLibraryMemo(toolCallCache)
+        ) {
+          credentialSessionSeen = true;
+          this.markCredentialSession(sessionId);
+        }
         if (extracted.titleUpdate) currentTitle = extracted.titleUpdate;
         if (extracted.cwdUpdate) currentCwd = extracted.cwdUpdate;
         for (const loc of extracted.shadowLocs) pendingShadowLocs.add(loc);

@@ -5,7 +5,7 @@
  *  - L0 External Blobs (`<corpusRoot>/corpus-blobs/<ab>/<sha256>`) with atomic dedup & honest missing check
  *  - L1 Hot SQLite (`<corpusRoot>/corpus.sqlite`) with:
  *      - Anti-resurrection (`corpus_tombstones`) & anti-recursion (`is_analyst` / `analystSessionIds`) guards
- *      - 11-rule credential redaction + 200k-char truncation degradation logging
+ *      - ordered credential redaction + 200k-char truncation degradation logging
  *      - Conditional FTS5 purity (ONLY `record_kind = 'dialogue'` gets `fts_tokens`; `tool_summary`/`reasoning` stay `""`)
  *      - Idempotent upsert + session counter/watermark sync + `corpus_source` / `corpus_degraded` maintenance
  *      - 90-day `tool_summary` auto-folding into `corpus_session.tool_stats_json` + `incremental_vacuum(64)`
@@ -541,7 +541,7 @@ export class CorpusV3Store {
    *  - Tombstoned sessions are skipped without resurrection (`tombstonedSkipped`).
    *  - Analyst sessions (`session.isAnalyst === true`, `options.analystSessionIds`, or already
    *    mirrored `is_analyst = 1`) are skipped to prevent recursive self-ingestion.
-   *  - Every segment runs through 11-rule `redactCorpusText` with 200k-char truncation logged
+   *  - Every segment runs through ordered `redactCorpusText` with 200k-char truncation logged
    *    to `corpus_degraded`.
    *  - ONLY `record_kind = 'dialogue'` computes `fts_tokens`; `tool_summary` and `reasoning`
    *    always persist `fts_tokens = ""` so FTS5 stays 100% clean.
