@@ -195,7 +195,8 @@ dsh plugin --profile desktop add ./dsh-superfish
 
 ## 工程与质量
 
-- **48 组验证脚本 + 1 组 Vitest 套件（`tests/*.test.ts`）+ 10 项共享门禁**（共 108 项）由 `verify-all` 调度，在系统 Node 与 DSH Electron 内置 Node 两套运行时上各跑一遍。共享门禁含调度器自测 `verify-all-selftest.mjs`（参数、断点续跑、keep-going 汇总、计时与子集标签）。
+- **49 组验证脚本 + 1 组 Vitest 套件（`tests/*.test.ts`）+ 10 项共享门禁**（共 110 项）由 `verify-all` 调度，在系统 Node 与 DSH Electron 内置 Node 两套运行时上各跑一遍。共享门禁含调度器自测 `verify-all-selftest.mjs`（参数、断点续跑、keep-going 汇总、计时与子集标签）。
+- **确定性属性/失败注入门禁** `verify-property-matrix.mjs`：零外部依赖（内置固定种子伪随机 + 穷举矩阵），覆盖六层策略与四格归属（归一化/拒绝优先/人门）、路径安全（绝对/UNC/`..`/Windows 边界）、委托与唤醒状态机（幂等/重放/非法迁移）、KR 多交付/退回/验收、记忆作用域隔离、`dsh-adapter` 自指与敏感过滤；每轮在隔离副本中对每组性质注入单点变异，要求对照组全绿且变异体必红。
 - 验证套件只读构建产物：主机能力从 `lib/index.js` 导入，纯客户端视图辅助及 worker/子进程用的存储原语从**不发布**的 `lib/test-exports.js` 导入（不在 `package.json#files`）；构建后产物由 `build-artifact-check` 校验指纹。
 - 静态文案门禁 `copy-lint.mjs`：扫描 `src/client` 与后端直吐文案源，硬禁词、幽灵入口、`您` / `Owner` 违规即失败，长括号与超长句只打印告警；`node scripts/copy-lint.mjs --self-test` 可自证词法提取与变异会失败。
 - 公共仓隐私与可发布性门禁 `privacy-check.mjs`：拦截文档/发布源码里的机器绝对路径、生产形态记录 ID、迁移脚本硬编码会话 UUID，以及发布包混入生成的 `tsconfig.build.json` / `.map`；`--self-test` 以变异夹具自证会失败。

@@ -224,13 +224,14 @@ node scripts/typecheck.mjs          # tsc 6 严格类型检查
 node scripts/build.mjs              # tsdown 四入口打包（运行时 3 + 非发布 test-exports）+ 写入 lib/build-stamp.json
 node scripts/build-artifact-check.mjs  # 产物指纹与源码对齐
 node scripts/boundary-check.mjs     # 五条硬边界静态守卫
-node scripts/verify-all.mjs         # 全量门禁（47 组验证脚本 × 2 + Vitest 套件 × 2 + 10 项共享门禁 = 106 项，双运行时）
+node scripts/verify-all.mjs         # 全量门禁（49 组验证脚本 × 2 + Vitest 套件 × 2 + 10 项共享门禁 = 110 项，双运行时）
 ```
 
 - `verify-all.mjs` 在**系统 Node** 与 **DSH Electron 自带 Node** 两个运行时上分别跑，缺第二运行时默认 fail-closed。
 - `verify-all.mjs` 的默认行为保持全量串行 fail-fast；局部回归用 `--only <id[,id]>`（套件名匹配双运行时，`@system`/`@electron` 精确限定）、`--from <id>`（在本次选择中续跑，含该门）、`--keep-going`（跑完并汇总全部失败，非零退出）、`--list`、`--out-dir`。每次运行写 `run-*.json|log` 与 `latest.*`，记录每门 `durationMs`、退出码、失败列表；子集通过明确标记 subset，`fullRun` 只在全选且双运行时实际跑完时为真。
 - 共享门禁含 `verify-all-selftest.mjs`，以假门注入证明参数解析、选择/续跑、fail-fast 与 keep-going 汇总、spawn 错误、每门计时和诚实标签；新增/删除套件须同步更新它的计数断言与本文件计数。
 - 验证脚本覆盖：存储与迁移、记忆与知识库、认知图谱、语料 v3、职能准入与记分卡、推进小组与路由、分析自动运行、Companion 存储与问答、巡检催办、KR 治理、花名册治理、知识库编辑等（`scripts/verify-*.mjs`）。
+- 确定性属性/失败注入门禁 `verify-property-matrix.mjs`：零外部依赖的固定种子伪随机 + 穷举矩阵，覆盖六层策略（归一化/拒绝优先/人门四格）、路径安全（绝对/UNC/`..`/Windows 边界）、委托与唤醒状态机（幂等/重放/非法迁移）、KR 多交付/退回/验收、记忆作用域隔离、`dsh-adapter` 自指/敏感过滤；6 组性质各自带正常对照，并在隔离副本中逐组注入单点变异要求必红（10 个变异体，不污染真实 worktree/DB）。
 - 验证走 Artifact Truth：主机符号从构建产物 `lib/index.js` 导入，纯客户端视图辅助与 worker/子进程存储原语从不发布的 `lib/test-exports.js`（非 `package.json#files`）导入；`verify-v26-perf` 的查询计划取生产 API 实际 prepare 的 SQL，不再手抄。
 - 测试在临时目录的隔离副本上运行，不读写生产数据。
 - 构建产物带 `lib/build-stamp.json`（源码与产物 SHA-256），防止「跑旧码假绿」。
