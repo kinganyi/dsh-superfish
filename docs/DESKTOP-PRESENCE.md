@@ -56,4 +56,4 @@ $env:SUPERFISH_DESKTOP_PRESENCE = "1"
 
 - `node scripts/verify-desktop-presence.mjs`：投影过滤/截断/修订稳定性、真实 HTTP 鉴权、回执幂等与不改源、原始 SSE 更新/移除、重启保留令牌与账本。当前 PASS。
 - 跨仓实测（本地临时脚本）：MIT SuperFish 导出端 → AGPL fork `SuperfishPresenceClient`/`SuperfishPresenceRuntime` 真实 HTTP/SSE，收到关注项与到期约定、分别回写3条 `shown`、来源修订重新提醒、来源处理后消失、最终投影0项。PASS。
-- 未做真实模型或人工视觉/截图验收。fork 的实验性 `SUPERFISH_BRAIN=1`／粘性模式已消费本模块的提醒、对话与提案确认，真实 Electron 程序化打字、按钮确认和无环境变量重启已通过（限隔离确定性测试端点）；旧磁盘 Key/旧记忆/旧 UI/CUA 源文件未移除，仍不是完整生产换脑或公开发行，见 fork 的 `docs/superfish/MVP_ACCEPTANCE.md`。
+- 已完成一次受主人费用授权的真实模型最小试跑（2026-12-19，隔离数据）：经当前 DSH 的 `magpie/group/deepseek-v4.1-flash` 子代理读取实际 SuperFish 提示，真实答复正确引用已保留的长期记忆 `[1]`、没有编造其它记录；但经子代理/文件代理往返约 101.9 秒，超过测试代理 50 秒等待，宿主按设计回退本地兜底。把同一完成文本在不再调用模型的情况下回放给真实宿主/Electron，宿主记为模型归属并绑定长期记忆来源，验证了解析与显示契约，**不等于实时真实模型验收通过**。该试跑只用文字，未进行语音/TTS/音效测试；主人不在电脑旁时已停止所有桌宠窗口与测试宿主。仍未做人工视觉/截图验收。fork 的实验性 `SUPERFISH_BRAIN=1`／粘性模式已消费本模块的提醒、对话与提案确认，真实 Electron 程序化打字、按钮确认和无环境变量重启已通过（限隔离端点）；旧磁盘 Key/旧记忆/旧 UI/CUA 源文件未移除，仍不是完整生产换脑或公开发行，见 fork 的 `docs/superfish/MVP_ACCEPTANCE.md`。
