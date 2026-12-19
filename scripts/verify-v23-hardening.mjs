@@ -1767,7 +1767,7 @@ await test("15. T15 O-05: corpus_distill persists each chunk (proposals + distil
           async *stream(opts) {
             const sys = String(opts.system ?? "");
             const promptText = String(opts?.messages?.[0]?.content?.[0]?.text ?? "");
-            if (sys.includes("二阶深炼")) {
+            if (sys.includes("高价值语料深度提炼助手")) {
               const arr = extractTrailingArray(promptText);
               const segIds = arr.map((it) => Number(it.segmentId)).filter((n) => Number.isFinite(n));
               observed.push({ kind: "distill", count: segIds.length });
