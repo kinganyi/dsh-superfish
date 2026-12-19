@@ -1,7 +1,7 @@
 # SuperFish 本地会话 × 远端持久分身 可执行架构设计
 
-> 版本：`v0.7 盲审修订稿`｜日期：2026-12-19｜主笔：Super Agent PM（超级肥鱼）｜状态：已按独立异构盲审（GPT-6 Luna）R1–R7/O1–O8/Y1–Y3 修订；待复审与 owner 决策；本文不实施业务代码。
-> **修订优先效力**：§13（v0.2）、§14（v0.3）、§15（v0.4）、§16（v0.5）为完整替代条款；优先级 **§18 > §17 > §16 > §15 > §14 > §13**（与前文冲突时依次适用）（尤其是 endpoint 唯一键、bridge 幂等/等待协议、异步通知来源、Worker 锁、MCP 回程、共享机 ACL、事件唯一账本、兼容矩阵、Wave 0 gate）。其余章节为背景与细节，仍须与 §13 合读。
+> 版本：`v0.8 盲审修订稿`｜日期：2026-12-19｜主笔：Super Agent PM（超级肥鱼）｜状态：已按独立异构盲审（GPT-6 Luna）R1–R7/O1–O8/Y1–Y3 修订；待复审与 owner 决策；本文不实施业务代码。
+> **修订优先效力**：§13（v0.2）、§14（v0.3）、§15（v0.4）、§16（v0.5）为完整替代条款；优先级 **§19 > §18 > §17 > §16 > §15 > §14 > §13**（与前文冲突时依次适用）（尤其是 endpoint 唯一键、bridge 幂等/等待协议、异步通知来源、Worker 锁、MCP 回程、共享机 ACL、事件唯一账本、兼容矩阵、Wave 0 gate）。其余章节为背景与细节，仍须与 §13 合读。
 > 取证基线：`I:\app\dsh-superfish @ ae3f896067f787d25b85afbce240759ce7cca13b`（main，2.11.0 本地集成）；DSH `0.3.0-rc.4` 源码 `I:\app\dsh-build\src-0.3.0-rc.4`。
 > 证据报告（只读取证，本设计的事实底稿；路径相对 `I:\app\DSH-Home\workspace\superfish-工作区\.tmp\remote-station\design-research\`）：`dsh.md`（625 行，DSH 宿主能力）、`sf.md`（427 行，SuperFish 现状）、`remote.md`（536 行，Worker/部署）。
 > 实施前置：`dsh-superfish_full_20261219` 审计为 **BLOCK**；Wave 0 红项（尤其 R-01/R-03/R-04/R-05/R-06/R-07/R-09）清零前不得在本设计上直接发布。本文设计以“审计修复后的安全/远程基线”为目标，worker v2 须与 R-03/R-04/R-05 修复合流，不能重复造两套实现。
@@ -898,3 +898,30 @@ CREATE TABLE sf_avatar_bridge_resumes (
 ---
 
 > v0.7 结论：删除旧 schema 的 jobs resume 字段/索引（唯一事实只在 `sf_avatar_bridge_resumes`）；把 deferred 双域改为稳定 requestId + 幂等摄入 + ingested ACK + manifest 汇合 + 孤儿过期/对账，不再声称跨主机原子。仍待独立复审；Phase0A/0B 隔离 Spike 可做，业务实现/迁移/启用继续受复审 + Wave0 BLOCK + owner 决策门限制。
+
+---
+
+## 19. v0.8 第七轮盲审收口（最终优先：§19 > §18 > §17 > §16 > §15 > §14 > §13）
+
+> 仅收口第七轮 3 项橙。仍待独立复审；Phase0A/0B 隔离 Spike 可做，业务实现/迁移/启用受复审+Wave0+owner 门限制。
+
+### 19.1 取消/失败后的重续规则（reservation 不复用）
+
+- `sf_avatar_bridge_resumes` 的 `(bridge_request_id, answer_version)` 是**一次性预留锚**：child job 处于 `cancelled/failed/interrupted/indeterminate/completed/needs_local` 任一终态后，该锚不可复用、不可再建第二个 child，也不能通过再次 answer 同 request/version 续聊；原 answer 与 child 永久保留审计。
+- 明确重续协议：只有 owner（或本地 BOT 经 owner 已确认的本地交互）可显式 `retry_from_bridge(bridgeRequestId, reason)`；本地在单事务中创建**新的** `bridge_request` 行 `new_request_id`（`parent_bridge_request_id=旧id`, `retry_seq=旧.retry_seq+1`, 新 nonce、新 request_remote_seq/job 序号、新 request_hash），新 bridge_request 状态直接 `answered` 且 `answer_version=1`、`resolution_kind='deferred_resume'`（answer 为新输入或经用户确认的原 answer 快照），新 child job（新 idempotency key、parent_job_id=旧 child、same endpoint/session）、新 resume 锚 `(new_request_id,1)`；旧行只读。自动化不得重试/重续；用户再次发新消息是新任务（新 request/job）；`indeterminate` 必须先对账远端结果，不允许自动重续。测试：终态后重复 answer/重复 retry 返回既有/拒绝、不新建第二 child；取消后显式 retry 生成新 request 锚且旧锚保持唯一。
+
+### 19.2 `finalizing` 桥收件公平性、游标与期限
+
+- `finalizing` 不是终态/不占 endpoint 执行锁；本地 job 进入 `finalizing` 时保存 `bridge_manifest_hash/deferred_request_ids/expected_count`、`finalizing_deadline_at`（默认 `min(120s, 请求 expiresAt)`，可配）、`bridge_cursor`（每 endpoint 单调、持久化于 control/relay state）。
+- 独立 bridge lane 必须按 **round-robin 每 endpoint 公平轮询**（每轮最多 N 项/≤1s 周期；bridge 请求优先于普通 status/outbox 轮询；不与长 job 串行队列共用连接池队列），每项摄入后游标 ACK 递增；finalizing 任务不阻塞新的完整 job 或本地回答；过期/断网按退避但保留 deadline 计时。若在 deadline 前收齐清单 → 按 §18 汇合/转 `needs_local` 并通知；到期仍缺请求/ACK → job `failed`（`BRIDGE_INGEST_TIMEOUT`，记录缺失清单/游标，审计；不自动新建/重发 child）；稍后迟到请求按孤儿规则到期/被拒，不再把它们接到已 failed job（可 owner 显式新 job）。每 endpoint 游标/ACK 幂等；重复摄入不推进重复状态。测试：final 先到/慢请求/多 endpoint 公平/大清单限流/断网后恢复不超 deadline 误判/迟到请求不复活 failed job；确保不存在无限 finalizing。
+
+### 19.3 摄入 ACK 文件与业务 answer 文件/schema 完全分离
+
+- 远端请求文件：`<job>/bridge/<bridge_request_id>.req.json`（含 canonical request+hash+nonce+seq+expiresAt+manifestHash）。
+- 本地→远端只在**摄入后**写 `<job>/bridge/<bridge_request_id>.ack.json`，schema：`{v:"avatar-ingest-ack-v1", bridgeRequestId, nonce, requestHash, manifestHash, ingestedAt, ackVersion, endpointId, jobId}` + 本地签名/指纹；**禁止含 answer/answerHash/answerVersion/业务文本**；远端桥脚本/Worker 验签后仅作为请求已可靠被本地摄入的清理凭据（可更新 state/允许 retention 清理），不向模型返回 answer。ACK 丢失重试幂等；
+- 业务回答只通过**新 child job** 的 prompt/ContextBundle（`answer_json/answer_hash/answer_version`、resolution_kind=deferred_resume）传递，写在 `sf_avatar_bridge_requests`（resume 锚）/job/事件中；不写 `.ack.json`、不通过 bridge 轮询回传、不接受 bridge 的 answer 文件（删除 §14.1/§15.4 中“写 answer.json 回远端桥并验签”的路线；Ed25519 answer 签名仅保留给本地→本地/审计答案快照或未来独立通道，不再作为 MCP 回程必需）。远端模型只能从新 child job resume 的 DSH 用户消息得到 answer；本 job 在 deferred 后已结束。远端 `.req.json` 在收到 ACK 后可标记 ingested 并保留至 retention；未收到 ACK 的请求过期后本地写入拒绝/清理事件并由 owner/Policy 处理，不自动回答。
+- Phase0B/1B 验证：摄入 ACK 无业务字段；篡改/跨 job ACK 拒绝；answer 只能经 child job 出现；旧方案 MCP 内联等待/answer 写入不再实现。
+
+---
+
+> v0.8 结论：一次性预留锚不可复用+显式 retry 新请求、finalizing 独立 lane 公平游标/硬期限/不复活、摄入 ACK 与 answer 文件/schema 彻底分离。请独立复审确认是否可进入隔离 Phase0A/0B Spike；业务实现/迁移/启用仍须复审通过+Wave0 BLOCK 解除+owner 决策。
