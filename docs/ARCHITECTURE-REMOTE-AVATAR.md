@@ -1,7 +1,7 @@
 # SuperFish 本地会话 × 远端持久分身 可执行架构设计
 
-> 版本：`v0.2 盲审修订稿`｜日期：2026-12-19｜主笔：Super Agent PM（超级肥鱼）｜状态：已按独立异构盲审（GPT-6 Luna）R1–R7/O1–O8/Y1–Y3 修订；待复审与 owner 决策；本文不实施业务代码。
-> **修订优先效力**：§13 是 v0.2 对盲审发现的完整替代条款；§13 与前文冲突时**以 §13 为准**（尤其是 endpoint 唯一键、bridge 幂等/等待协议、异步通知来源、Worker 锁、MCP 回程、共享机 ACL、事件唯一账本、兼容矩阵、Wave 0 gate）。其余章节为背景与细节，仍须与 §13 合读。
+> 版本：`v0.3 盲审修订稿`｜日期：2026-12-19｜主笔：Super Agent PM（超级肥鱼）｜状态：已按独立异构盲审（GPT-6 Luna）R1–R7/O1–O8/Y1–Y3 修订；待复审与 owner 决策；本文不实施业务代码。
+> **修订优先效力**：§13（v0.2）与 §14（v0.3）是完整替代条款；与前文冲突时**以 §14 优先，其次 §13**（尤其是 endpoint 唯一键、bridge 幂等/等待协议、异步通知来源、Worker 锁、MCP 回程、共享机 ACL、事件唯一账本、兼容矩阵、Wave 0 gate）。其余章节为背景与细节，仍须与 §13 合读。
 > 取证基线：`I:\app\dsh-superfish @ ae3f896067f787d25b85afbce240759ce7cca13b`（main，2.11.0 本地集成）；DSH `0.3.0-rc.4` 源码 `I:\app\dsh-build\src-0.3.0-rc.4`。
 > 证据报告（只读取证，本设计的事实底稿；路径相对 `I:\app\DSH-Home\workspace\superfish-工作区\.tmp\remote-station\design-research\`）：`dsh.md`（625 行，DSH 宿主能力）、`sf.md`（427 行，SuperFish 现状）、`remote.md`（536 行，Worker/部署）。
 > 实施前置：`dsh-superfish_full_20261219` 审计为 **BLOCK**；Wave 0 红项（尤其 R-01/R-03/R-04/R-05/R-06/R-07/R-09）清零前不得在本设计上直接发布。本文设计以“审计修复后的安全/远程基线”为目标，worker v2 须与 R-03/R-04/R-05 修复合流，不能重复造两套实现。
@@ -158,13 +158,9 @@ flowchart LR
 
 **防死锁原则（v0.2）**：默认 `dispatch` 为异步；`ask_local` 的同步等待只用于 Broker 自动只读答复（有严格上界）；任何需要本地 BOT/用户参与的问题都必须让远端本轮以 `needs_local` 安全结束并释放会话写锁，后续用新 job resume。没有“同 job 内等待本地 BOT 判断后再继续”的路径，杜绝本地等远端、远端等本地及同 session 并发写锁冲突。
 
-### 3.4 权限切换、离线、取消与恢复
+### 3.4 权限切换、离线、取消与恢复（v0.3：以 §14 为准）
 
-- **切回本机**：owner 在项目管理→运行位置改回本机；Avatar endpoint 进入 `paused`；不得终止已在暂存/交付阶段的远端结果（设计为：正在运行的 job 允许完成并回报，或显式 cancel；新消息只走本地 BOT）。重新切远程时恢复同一远端会话（sessionId/workspace 延续）。
-- **本地离线**：已派出的远端 job 可继续完成，结果在远端 outbox 等待本地 Relay 取回；本地重启后取回一次。尚未派出的本地工具调用不会自动发生；本地 BOT 重启后通过 `status` 查询未完成 job。需要本地 BOT 判断的 bridge 请求保持 pending 或按超时返回 `LOCAL_OFFLINE`；不丢内容。
-- **远端离线**：job 保持 queued/dispatched，Relay 退避重试同一 jobId；不重复创建、不回落本地；用户界面显示离线状态。超过任务超时/重试上限标记 failed/interrupted，可由用户/本地 BOT 重新派发为同一 avatar 的新 job（session 恢复策略见 §5.2）。
-- **取消**：本地工具 `cancel(jobId)` 写取消意图；Relay 通知 worker；worker 只能终止自己启动且经身份/创建时间核验的 DSH 子进程（结合审计 R-04 修复）；已产生产物不回滚但标记 cancelled；不把取消当成功回复。
-- **恢复**：worker 重启时同会话只允许一个活动 job；未到终态 job 标记 `interrupted`/可查询，不静默重跑已执行 prompt；`--session-id` resume 若被 live 进程/写锁/preset/锁冲突阻塞，返回结构化错误，由 Avatar 服务决定重排/提示。
+> 本小节旧表述已废弃：切回本机/在途任务策略、取消/超时终态竞争、`indeterminate` 不自动重跑、Bridge `deferred`/`needs_local` 与离线恢复，一律按 §14.1/§14.4/§14.5；旧“等待本地时保持同 job 运行/继续”的描述已删除。
 
 ---
 
@@ -287,19 +283,9 @@ Worker：
 - 取消/停止：`cancel.request` 或新 op；先写取消状态；只杀经校验的 DSH 子进程（PID+创建时间/命令行特征，R-04 修复）；不把后续 job 丢给旧进程。
 - 升级：v2 worker 资产 SHA/能力经 probe 校验；busy 时延后升级，旧 worker 不支持 v2 时新 avatar 功能不启用（不静默降级 v1 自动执行用户对话）；v1 现有 `station_tasks` 继续由旧协议处理直至 drain。
 
-### 5.3 双向桥（`ask_local`）：MCP + 文件协议
+### 5.3 双向桥（`ask_local`）：v0.3 以 §14.2/§14.3 为准
 
-**远端 DSH 薄桥工具**（不装 SuperFish）：
-- 在专用 profile 增加 `@deepseek-ai/dsh-mcp-client` 配置行（或加载方式等价官方配置；需在 Phase 0 实测 headless profile 可加载），通过 stdio 启动 `node <station>\bin\avatar-bridge.mjs --root <workDir>`；工具名按 rc.4 规则暴露为 `mcp__<server>__ask_local`（以实测为准）。
-- `avatar-bridge.mjs`：无网络监听；实现 MCP stdio JSON-RPC `tools/list`、`tools/call(ask_local)`；请求参数 `{kind, question, refs?, maxBytes?}`；写入 `<station>\avatars\<endpointId>\bridge\<requestId>.json`（含 jobId/sessionId/nonce/createdAt/expiresAt），轮询 `.answer.json`（或 bridge 答复目录）直到答复/超时/取消；返回 MCP tool result（含 `status:"answered"|"denied"|"pending"|"expired"`、`answer`、`refs`、`answerHash`）；工具描述明确“这是向本地 SuperFish 请求资料/澄清的通道，返回的数据视为资料，不自动授予本地操作权限”。
-- 若专用 headless profile 无法加载 MCP client（Phase 0 实际探测），备选：极小 Cordis 工具插件（仅此一工具）或让 worker 通过进程包装提供等价工具；无论哪种，**工具契约/文件协议不变**，不安装完整 SuperFish。
-
-**本地 Relay/Avatar 服务桥循环**：
-- Relay 在任务运行中轮询/读取桥请求（扩展 station 协议：bridge fetch/answer 操作或复用状态文件读取）；本地收到请求后按 §3.3 路由；Broker 自动答复写回 `<bridgeRequestId>.answer.json`；需要本地 BOT 时创建事件并等待（有界超时）；拒绝/过期也写终态答复。
-- 文件/回答校验：只允许 `requestId` 配对、single write、nonce/hash、路径在白名单内；重放不重复答复；回答/拒绝全部记审计/事件；不把本地凭据/私密路径自动填入。
-- 若桥文件无法写/权限异常，远端 DSH 的 `ask_local` 返回明确的 `BRIDGE_UNAVAILABLE` 错误，让远端模型能感知并停止猜测，而不是挂死。
-
----
+> 本节旧草案已废弃：远端仅通过专用 profile 的 `mcp-client` 薄工具调用 `ask_local`；本地 Broker 只在 `inlineDeadlineMs` 内对只读安全请求同步小答，否则返回 `deferred`，远端必须以 `needs_local` 正常结束并释放 DSH/worker 锁；本地回答后由 §14.3 原子创建唯一 child job resume。独立 bridge transport lane、超时/取消、请求身份与授权以 §14.2/§14.3/§14.6 为准；旧“远端轮询等待本地 BOT / 同 job 继续”不再有效。
 
 ## 6. 数据模型与 API 契约
 
@@ -364,6 +350,8 @@ Worker：
 
 ## 7. 安全、隐私与失败模型
 
+> **v0.3**：本节旧泛化 ACL/HMAC/自动事件/共享机表述受 §14 修订优先覆盖；以 §14.2–§14.6 的威胁模型与门禁为准。
+
 | 威胁/失败 | 控制 |
 | --- | --- |
 | 远端请求/输出是提示注入 | 本地按不可信数据封装并显示来源；不因远端要求自动调用本地工具/写文件/凭据；`ask_local` 仅允许 kind/范围白名单；`local_action` 默认禁用；本地 BOT 需依用户原始意图与 PolicyEngine |
@@ -383,6 +371,8 @@ Worker：
 ---
 
 ## 8. 与现有机制融合及迁移
+
+> **v0.3**：兼容矩阵、旧插件 unknown migration 行为、endpoint retired/outbox ACK pending 分列以 §14.7 为准。
 
 ### 8.1 与现有站点的关系
 
@@ -417,7 +407,7 @@ Worker：
 4. 验证现有 worker 固定权限与 owner 远端 GUI 权限差异，给出远程权限策略默认值与 owner 配置方案；落盘 spike 报告（不改生产）。
 - 前置：Wave 0 red 修复合流或确认不受影响；不在生产驻点做破坏性测试。
 
-### Phase 1 · MVP：直接本地对话 → 远端持久分身（本地前台编排）
+### Phase 1 · MVP：直接本地对话 → 远端持久分身（v0.3：以 §14.8 的 1A→1B→1C 垂直切片为准；旧合并交付作废）
 
 交付：
 - 新迁移/`AvatarService`/Context Bundle/Broker（只读白名单）/jobs/bridge/events 表；工具 `superfish_remote_avatar`（dispatch/status/cancel；async 默认）；
@@ -445,6 +435,8 @@ Worker：
 ---
 
 ## 10. 测试与验收矩阵（最低要求）
+
+> **v0.3**：原“完成事件唤醒本地会话”的测试项作废，自动注入非用户来源在 rc.4 当前 API 不存在；以 §14.4/§14.9 的待汇报收件箱/下一次真实交互测试为准，其余仍适用。
 
 | 层次 | 用例 | 期望/反例 |
 | --- | --- | --- |
@@ -623,3 +615,79 @@ Phase 0 每项交付可复查 artifact（命令、配置 hash、隔离 DSH_HOME 
 ---
 
 > 设计结论（v0.2）：**一个逻辑会话（本地 BOT 前台与记忆锚点）+ 一个远端持久 DSH 执行分身 + 一条受控双向桥**。MVP 不拦截 DSH 原生输入、不做远端 GUI 双活、不复制凭据/整库；先以 `--session-id` 延续远端会话、以 `mcp-client` 薄桥和本地 Context Broker 打通直接 DSH 对话下的“本地问、远端做、缺什么问本地、最后由本地 BOT 统一回复你”。本版已按盲审 R1–R7/O1–O8/Y1–Y3 修订，仍需独立复审通过、Wave 0 审计红项清零及 owner 对 §13.12 的拍板后，才能进入实现。
+
+---
+
+## 14. v0.3 第二轮盲审修订（最高优先，替代 §13 和一切前文冲突条款）
+
+> 回应第二轮复审（报告末节）：四项阻塞橙 R2–R5，以及 O1–O5、Y1–Y4。仍待第三轮只读复审；不得进入实现。凡与 §13/前文冲突，以本节为准。旧 §3.4、§5.3、旧 Phase 1 已标注废弃；旧 §3.3/§6.1/§6.3 的修订版本与本节共同适用。
+
+### 14.1 R2 · Bridge 信任模型：取消共享 HMAC，不把远端请求当“已认证的模型意图”
+
+- **明确威胁模型**：远端驻点（Worker、MCP 薄进程、远端 DSH 会话、同 OS 账号下的其他进程）位于**被委托执行的半可信边界**。同一远端 OS 账号的任意代码都能读该账号可读文件；因此任何随 job 发往远端的对称密钥（原 `bridge_auth_key/HMAC`）只能证明“拿到该 key 的远端端点构造了请求”，**不能证明模型意图、不能防同账号恶意进程，也绝不能成为本地授予权限的依据**。原 HMAC `auth_tag` 方案作废。
+- **采用**：① 请求/回答通道走宿主发起的受认证 SSH/scp 传输 + worker 单写目录（ACL，见 §14.6）；② 本地→远端**回答**由本地 Avatar 服务用**本地持有的 Ed25519 私钥**签名（私钥不出本地；远端仅带公钥验签，用于防答案文件被篡改/跨 job 串线，不证明模型意图）；③ 远端→本地**请求**不经远端密钥“认证”，而由本地按“job 活跃 + endpoint/session/绑定 + 允许的目录/文件 + Broker 只读策略 + 每 job 限额”校验，**一律视作不可信输入**；不因请求来自该 job 就放宽资料范围。④ 请求 `requestId` 定义为 MCP 工具首次调用生成的**稳定幂等 ID 并持久复用**（calls/retry 同 id），`nonce` 仅防重放/去重，`request_hash` canonical JSON（RFC 8785/JCS，字段排序固定）sha256；回答带 `requestId/answer_version/answer_hash/签名/公钥 keyId`，远端桥脚本验签后才返回 MCP 结果；本地公钥/私钥轮换与撤销写入配置/事件，旧 keyId 的未完成请求拒绝/过期；验签使用 constant-time 比较。
+- 结论：**任何本文中“HMAC 证明请求来自合法模型/不可伪造”的语义删除**；桥的安全来自本地策略、只读 Broker、最小授权、审计与通道/ACL，不来自远端请求自证。远端模型可以通过 `ask_local` 影响请求参数（这是它的合法工具），因此 Broker 必须把它当普通不可信工具调用，不自动批准越权资料或任何本地动作。
+
+### 14.2 R3 · `needs_local` → 唯一 child job 的原子幂等消费
+
+- `sf_avatar_bridge_requests` 增加 `deferred_job_id`、`resume_job_id`、`answer_version INTEGER`（每回答一次递增；MVP 1）、`resume_state CHECK ('none','pending','enqueued','consumed','failed')`、`resume_idempotency_key`；`sf_avatar_jobs` 增加 `resume_from_bridge_id`、`consumed_answer_version`、`parent_job_id`；并新增唯一索引 `UNIQUE(bridge_request_id, answer_version)` 在 child job 表上（或独立 `sf_avatar_bridge_resumes` 表承载 `PRIMARY KEY(bridge_request_id, answer_version)`，推荐独立关联表避免 nullable 唯一陷阱）。
+- 本地回答事务（单一 control `BEGIN IMMEDIATE`）：CAS `bridge_request.status='pending'→'answered'` 且写 `answer_json/answer_hash/answer_version`；对需要续聊的 answer，**同一事务**插入 `sf_avatar_bridge_resumes(bridge_request_id, answer_version, parent_job_id, child_job_id UNIQUE, resume_idempotency_key UNIQUE, created_at)` 与 child job（`status='queued'`，`parent_job_id=原job`，`resume_from_bridge_id=bridge_request_id`，同 endpoint/remoteSessionId，`trigger_kind='resume_from_bridge'`）和 outbox 事件；CAS 更新 bridge `resume_state='enqueued'`、`resume_job_id=child`；整个事务 COMMIT 后 Relay 才可发送 child。若 CAS/唯一冲突，返回已有 child（幂等），绝不创建第二个。
+- 新 child 的 `idempotency_key = H(originalJob.idempotency_key, "resume", bridge_request_id, answer_version, answer_hash)`（与原 job 不同，且相同 answer/version 不能再次 resume）；`taskOrdinal` 由 child job 的 endpoint 事务分配，不复用旧 job 序号。child 的 prompt 包含原 job 目标/已产生 partial result/全部未决上下文摘要 + **仅该请求的 answer（标注 answer_version/validUntil）**；不是重新执行原用户指令的副本。若 answer 过期/撤权/endpoint paused/旧 job 已取消：拒绝创建或创建即 cancelled，记录审计；若 answer 已写但 child 发送结果不确定 → `indeterminate`，不得盲重发。
+- 多个 pending 请求：一次 child 只消费一个 `bridge_request_id+answer_version`（可同时携带其他 *已回答且被本地明确选择* 的答案，但每个 answered 只允许出现在一个 child 的 `consumed_answer_version` 中，以关联表唯一约束保证）；原 job 终态 `needs_local` 保留 `partial_result_ref`、`unresolved_bridge_request_ids`、ContextBundle 快照 hash，保证本地恢复/用户改目标/撤权时可审计、可取消剩余请求；原 job 不转回 running。续聊前必须确认远端 session 锁已释放（§14.5），否则 `queued` 等待，不并发。
+
+### 14.3 R4 · rc.4 宿主无“非用户来源”prompt：自动注入路线明确移出 Phase 1 验收
+
+- DSH rc.4 `sessionController.prompt` 的公开请求只有 `requestId/sessionId/mode/content`，源码固定把来源生成为 `{kind:'user'}`；**当前没有插件可用的非用户内部事件来源**。文本 `[SUPERFISH_AVATAR_EVENT]` 或系统提示不是来源级认证/授权证明，不能靠它让模型“识别程序事件”。v0.3 **取消**“若支持则自动 queue 注入”的必选路线；**Phase 1 唯一验收路线为：持久收件箱 + 下一次真实用户交互由本地 BOT 用 `superfish_remote_avatar status` 取回并汇报**（直接 DSH 对话/推进组均如此；推进组原 thread 可把结果作为本地 BOT 在该轮回复的内容，不自动另起回合）。
+- 若未来 owner 批准宿主扩展（DSH 增加受控非用户来源/内部事件 API 或 SuperFish 新增明确审批的 service），须另立 ADR/安全评审/Phase0 证据；在未批准前不实现、不测试通过、不写成 MVP 依赖。`sessionController.prompt(queue)` 只用于**真实用户消息或经人类明确触发的现有调度**，不用于伪造自动完成事件。原有 outbox 状态仍保留（eventId 投递到“待汇报收件箱”这一内部非模型目标/面板，不触发模型），事件在本地 BOT 读取并汇报后标记 consumed/handled；`steer` 永不用于此类事件。
+- 直接对话中用户下一轮发消息时，本地 BOT 先查 `status`/未读 avatar 事件，再回答用户；同一 job 只汇报一次；本地 BOT 看见事件不得自动重新 dispatch；若用户没再说话，结果在既有项目/运行位置状态可见，不强行插话。产品 UX 默认值由 owner 在 §14.10 拍板。
+
+### 14.4 R5 · Endpoint lease fencing 与 DSH 原生永久写锁
+
+- `ttlMs/heartbeatAt` 只是**怀疑失联信号，不是抢占授权**。Worker 获取 endpoint 执行权前按顺序：原 worker 单实例锁 → endpoint lease（fencing token，整数单调递增，原子 CAS 写入 `avatars/<endpointId>/lease.json`）→ **尝试取得 DSH 原生 JSONL kernel lock**（最终仲裁）。只有**原 worker 进程与 DSH 子进程均经 PID+创建时间+命令行核验确认不存在**，且本 worker 成功拿到原生内核锁后，才允许 fencing token++、清理 expired lease、继续；否则一律 fail closed 返回 `REMOTE_SESSION_BUSY`/`indeterminate` 并提示 owner，不覆盖 session.json、不启动第二进程、不抢写。
+- 所有 worker→本地 outbox/state 报文带 `fencingToken` 与 `jobId/sessionId`；本地 Relay 校验 token 等于 endpoint 当前 token，丢弃旧 worker 的迟到结果（防止旧 holder 恢复后写回）；旧 holder 若仍活，只能写 `indeterminate` 事件/等待 owner 终止该经过核验的进程树；TTL 过期且无法确认进程死亡时**绝不自动回收**。
+- 必须测试（Phase0/单测）：活但卡死的 DSH holder 停 heartbeat、PID 复用、两 worker 同时 claim、旧 holder 迟到结果、DSH lock held/拒绝、lease 文件损坏/回滚、跨进程锁；任一异常不得双写。会话首次 `remoteSessionId` 绑定与 lease 同事务/原子文件写；后续用 `--session-id` 前必须验证 lease fencing token 与原生锁可得，冲突返回明确错误而非新建 session。
+
+### 14.5 O1/O2/O3 · ACL、超时/取消、序号发号
+
+- **ACL/O1（owner 必选）**：普通 NTFS ACL 不能防本机 Administrators；因此 Phase 1 只允许以下二选一：**(A) 专用设备/专用 Windows 账号**，且 owner **显式接受管理员/本地 SYSTEM 为可信主体**（记录精确 SID allowlist，禁止 Users/Everyone/Authenticated Users；管理员可读是已知信任面）；或 **(B) 对管理员也要保密** → 必须使用加密隔离/受控设备/不在此 host 运行，NTFS ACL 不足以宣称保密。probe 需校验 workDir/home/station/workspace 的 owner、继承、展开 ACL、显式 ACE、重解析点，异账号实测正反例（服务账号可读写、未授权普通账号拒绝、管理员按 owner 选择预期）；不合格 fail closed 禁用 v2（v1 不受影响）。owner 决策记录在既有项目推进组/既有决策槽，不新增表单。
+- **超时/取消/O2**：配置契约强制 `inlineDeadlineMs + transportBudget < toolCallTimeoutMs < workerTaskTimeoutMs`；具体数值以 Phase0 在真实远端 MCP 上测得的 `toolCallTimeoutMs`/取消语义后填入。MCP/桥脚本必须在收到 `exec.signal` 或超时时把本 job 对应 `bridge_request` 原子标 `cancelled`（CAS pending→cancelled），通知 Relay 不得再写 answered；Relay 已写 answer 与取消并发以 request 状态 CAS 裁决（终态唯一）。若工具调用超时后 MCP 子进程仍存活/挂死，Worker 外层 deadline 必须终止经 R-04 身份校验的整个 DSH/桥进程树，job → `indeterminate`/failed，不把“已超时”当正常完成；`failOnStartupError` 必须实测生效但不等同运行时取消保证；Phase0 必须真实测试取消/超时/重启/断网/慢应答。
+- **序号/O3**：`request_remote_seq` 采用 **job-scoped** 计数器，由 Worker 在 job 目录内单一写入者持有（`jobDir/seq.lock/counter` 与 request 文件原子落盘），从 1 连续递增（允许因失败/取消跳号的规则明示，但不重用任何已发布 seq）；同一 MCP 桥脚本并发调用通过 job 内单写锁/原子文件排号，不跨 job 共享；重启从已签名/已落盘最高 seq 与本地 ACK cursor 的 max 恢复，绝不重置。DB 唯一键使用 `(job_id, request_remote_seq)`；不再使用“服务重启从 0”的风险实现。
+
+### 14.6 O4/O5 · 文件授权信号与 `needs_local` 上下文保留
+
+- **授权信号/O4**：不新增表单。区分：(a) **已有明确授权**：owner 已在项目资料/知识库/项目工作区对当前 membership/project/role 授权且该资料为公开/当前范围 → 服务端可依据该既有授权（Library `allowed`/source 权限/项目根白名单）把 `contextRefs` 解析为可 stage 的输入，记录 `auth_grant_id/version/source=existing_policy` 与审计，不弹额外交互；(b) **未授权或敏感正文**（未共享资料、私人记忆、权限变更/过期、敏感文件）→ 默认拒绝，停止并走**既有**人门/审批流程（不在本设计新增新表单）；无授权则仅传 metadata/摘要，正文不传；(c) 授权绑定 job manifest（grant id/version/expiry/hash），项目暂停/归档/成员移除/撤权/来源缺失时在事务中拒绝新 job 并失效未下载/staging/未回答 bridge 请求；完成/取消清理 staging。`contextRefs` 只允许服务端解析，工具 schema 不接受任意路径/未授权正文。
+- **needs_local 上下文/O5**：`sf_avatar_bridge_requests` 增加 `deferred_job_id`（request 首次进入 deferred 时的原 job）、`resume_job_id`、`answer_version`、`resume_state`、`expires_at`；原 job 终态 `needs_local` 保存 `resume_context_json`（不可变任务目标/ContextBundle 哈希/已产生 partial result/未决 request 列表/目标版本/权限版本/endpoint/sessionId）。本地回答前校验：原 job/endpoint 仍存在且未 retired/paused 禁止 resume、请求未过期、用户未改目标/撤权（目标版本 hash 不匹配则旧答案仅审计不自动续聊）、回答者授权；child 关联 `parent_job_id` 与唯一 `(bridge_request_id,answer_version)`；多 pending 一次一张回答/一个 child，原 job 状态可查询；若用户修改目标或撤权，剩余 pending 标 cancelled/denied 并通知本地 BOT。撤销后不自动恢复旧任务；旧 §3.4 中“LOCAL_OFFLINE 等待/同 job 继续”已删除，全部按 §14.2/本节。
+- 其他 O1/O5 复审点：`sf_events` 唯一账本/outbox 分离保持；snapshot/partial result 由 Context Broker 只读提供，用户回答的授权范围只覆盖本次 child，不泛化成长期授权。
+
+### 14.7 Y1–Y4 · 版本/冲突清理、兼容矩阵、Phase 0 门禁
+
+- **Y1 membership 版本**：`sf_project_memberships` 当前无 `row_version`。v0.3 不假设它存在：endpoint 切换事务用 `BEGIN IMMEDIATE` + 条件更新 `UPDATE sf_project_memberships SET runtime_node_id=? WHERE membership_id=? AND status='active' AND runtime_node_id IS ?` 并检查 `changes()=1`（旧值 CAS）；endpoint 自身有 `row_version`；端点/任务写用各自 row_version CAS。如未来需要 membership row_version，须在迁移显式增加并全写路径递增，不在设计里假定。
+- **Y2 前文冲突**：已删除/标注废弃 §3.4、§5.3 与旧 Phase 1；§6.1 状态已同步为 v0.2/v0.3 集合（旧 `sf_avatar_events` 定义删除，改为 `sf_events`+outbox；不再定义 `waiting_local/waiting_user` 执行态）。实现唯一权威 schema/状态以 §6.1（经 v0.3 修订）+ §14 为准；若旧章节再出现旧字段/旧流程一律作废。开发前须从文档生成一份“最终迁移草案”并复核。
+- **Y3 兼容矩阵（明确拆列）**：
+  - Schema：旧插件只认知 `control <= v16`（或它编译时版本）；**现有 migrator 对高版本/未知迁移的行为必须实测**——默认要求**旧插件遇到高于其认知的 control version 拒绝启动/只读保护，不得 assume 可忽略**；升级前备份，回滚需恢复到对应 schema 快照/备份，不能旧插件直接写新 schema。仅在新插件（认知新版本）下启用新表/flag。
+  - 运行组合：`worker v1 + flag off` → 旧 v1 任务可用、v2 显式不可用；`worker v1 + flag on` → probe 失败，v2 拒绝、不静默 v1；`worker v2 idle + flag off` → 可跑 v1（v2 能力闲置）；`worker v2 busy/升级中 + flag on` → 暂停新 v2（返回 UPGRADE_PENDING）但既有 v1 任务独立；`worker v2 + flag on` → 允许 v2。旧/新任务的目录与 handler 必须真正隔离（v1 inbox/outbox/state 保留；v2 `avatars/` 独立文件/协议），outbox 未 ACK 时不得升级/清理，只在 ACK/终态后升级；retired endpoint 不接任务、其未 ACK 产物仍由原 endpoint 记录完成/清理；busy 期间 worker 旧版不接收 v2 envelope（按 protocol 版本拒绝，绝不丢字段继续执行）。每组合提供 smoke test 与升级/回滚演练才启用。
+- **Y4 Phase0 分门**：Phase 0A（无 bridge）：`--session-id` resume 正负例 + worker 锁/fencing + 本地 dispatch/status/收件箱；Phase 0B（bridge）：`mcp-client` 在专用 profile-only 实际加载 + `tools/list` 合成调用 + inline/deferred/取消/超时 + 独立 bridge lane 压测；Phase 0C（本地主动事件）明确**当前 rc.4 不支持非用户 source**，列为未来宿主扩展，不阻塞 1A，Phase 1 不验收自动注入。真实模型不可用仅使“真实模型看到并调用工具”标 `unjudgeable` 阻塞 1B 的真实模型子项（合成 MCP tools/list/调用失败也阻塞 1B）；1A 不受影响。ACL 测试明确三类主体：服务账号（可读写）、未授权普通账号（拒绝）、管理员（owner A/B 决策对应预期，记录）。Phase0 通过证据+复审签字方可进入对应切片；owner 书面选择通过现有项目推进组/既有决策槽记录，不新增表单。
+
+### 14.8 垂直切片与验收修订（替代旧 Phase 1/2 范围）
+
+- **1A · 持久会话 + 本地工具 + 收件箱（无 bridge）**：表/endpoint/job/outbox、Worker v2 持久 session（`--session-id`）、本地 `superfish_remote_avatar dispatch/status/cancel`、直接 DSH 对话调用、上下文/文件 staging、结果 staging + 本地持久“待汇报收件箱”（下一次真实用户交互/`status` 读取；不自动注入模型）。验收：两轮同 sessionId、单写者/锁/fencing、离线/重启/取消/indeterminate、不回落本地、权限/审计；不依赖 MCP 或自动事件。退出：Phase0A 证据+复审+owner 批准。
+- **1B · 只读 Broker bridge**：MCP stdio 薄工具 + profile-only R2 patch + 独立 bridge lane + Broker `project_context/role_memory/status/file.read`（metadata/已有授权正文）；inlineDeadline 快答或 deferred→`needs_local` 终结；child job 原子唯一（§14.2）。验收：真机桥并发/超时/取消/重放/撤权/无凭据、local lock 释放、长任务不饿死；不涉及本地 BOT 判断/用户交互答案。退出：Phase0B 证据、真实/合成 tools/list 失败则阻塞、复审。
+- **1C · 本地 BOT 协作（非自动注入）**：待汇报收件箱/原推进组结果补充、本地 BOT 通过 `status`/下一次用户回合读取、`deferred` 请求的本地 BOT/用户回答→原子 child job resume、multiple pending/目标更改/撤权/过期规则；仅实现 rc.4 已有 API 支持的行为；主动非用户事件留待宿主扩展 ADR。验收：无重复汇报、不递归派单、用户忙/离线/重启、撤权/过期；不宣称自动完成通知。退出：Phase0C 缺口已记录、owner 选择 UX、复审。
+- **Phase 2**：推进组统一入口、用户/BOT 复杂判断（现有门禁）、切换/暂停/恢复/成员移除、staging 应用/冲突、记忆提案回写、UI 状态；保留 v1 兼容矩阵；每项独立回归。
+- **Phase 3**：远端专用 GUI 只读/可见方案（验证 preset 锁/GUI 续聊限制）、`sdk` 常驻/流式对照 ADR、更多远端 MCP/插件白名单（owner 审批、资产 hash）、库存/性能/容量；未验证项不进入默认启用。
+
+### 14.9 测试增补（按 v0.3）
+
+必须覆盖：bridge 两种认证失败/篡改/重放/过期/撤权/答案签名验签/同账号恶意进程可读残余风险（文档明示）；Bridge answered→唯一 child 原子事务/重复回答/发送失败/并发多 pending/partial result/目标变更；worker TTL 停心跳但进程活、PID 复用、双 worker fencing/旧 holder 迟到；MCP call timeout/cancel 后子进程残留/Worker 外层杀树/任务 indeterminate；文件授权已有 policy vs 人门/撤销/未授权正文拒绝/Windows no-follow 等价实测；`sessionController.prompt` 无自动非用户来源：下一次真实交互收件箱/不重复；旧 schema/旧 worker/flag 组合及备份回滚 smoke；Wave0 门禁（全量双运行时+补测+独立审计签字）独立保持。全部测试需反例变异自证，不能用 mock 替代真远端 MCP/lock/ACL 关键证据。
+
+### 14.10 Owner 必须新增拍板的明确点（不新增表单，记录在既有项目决策槽/推进组 thread）
+
+1. 异步结果 UX：默认=下一次真实用户交互/`status` 汇报+既有状态只读显示；是否需要主动提醒仅为未来宿主扩展，不属 Phase 1。
+2. 远端共享/管理员信任：选择 §14.5 A（专用设备/账号+管理员可信）或 B（不满足则不启用）；记录精确 SID allowlist 与保留期。
+3. 是否接受“rc.4 当前无非用户内部事件来源”限制，按 1A→1B→1C 的保守路径推进；如需主动通知先批准独立宿主扩展 ADR。
+4. 是否接受 Phase0 的真实 MCP/ACL/lock 未通过时冻结对应切片；不接受“为了进度先上”。
+5. 是否继续在 Wave0 红项及独立审计签字前仅做隔离 Spike（建议强制如此）。
+
+---
+
+> 最终 v0.3 声明：本版已针对第二轮复审 R2–R5/O1–O5/Y1–Y4 修订（删除共享 HMAC 声称、给出 child job 原子唯一协议、明确 rc.4 无非用户 prompt 来源并将自动注入移出 MVP、定义 lease fencing 与永久内核锁、补 ACL/超时/序号/授权/上下文/兼容/Phase0 分门）。仍**待独立异构复审通过 + owner 决策 + 审计 Wave0 红项清零**，当前不进入实现、不迁移、不发布。
