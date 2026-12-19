@@ -2762,6 +2762,23 @@ export class M2BotsFunctionsStore {
   }
 
   /**
+   * ADR-4 silent-sampling brake: count the ledger rows written by one sampler actor inside the
+   * rolling window. Backed by the existing `(revision_id, observed_at)` index; the ledger is
+   * append-only and tiny compared with events.
+   */
+  countFunctionOutcomeSamplesByActorSince(actorId: string, sinceIso: string): number {
+    const cleanActor = typeof actorId === "string" ? actorId.trim() : "";
+    const cleanSince = typeof sinceIso === "string" ? sinceIso.trim() : "";
+    if (!cleanActor || !cleanSince) return 0;
+    const row = this.db
+      .prepare(
+        "SELECT count(*) AS n FROM sf_function_outcome_samples WHERE actor_id = ? AND observed_at >= ?",
+      )
+      .get(cleanActor, cleanSince);
+    return Math.max(0, Number(row?.n ?? 0));
+  }
+
+  /**
    * v2.9 — human-gated rollback to a previously published (now `superseded`) revision.
    * CAS on `expectedCurrentRevisionId`, requires the target's immutable boundary snapshot
    * (`boundary_snapshot_at` non-null) + `published_at`; restores covers / doesNotCover from that

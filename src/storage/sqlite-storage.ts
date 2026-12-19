@@ -1075,6 +1075,7 @@ const SAME_NAME_FORWARDS = {
     "getFunctionRevision", "findFunctionsReferencingMemory", "createFunctionRevisionDraft",
     "updateFunctionRevisionDraft", "submitFunctionRevisionProposal", "publishFunctionRevision",
     "mergeFunctions", "setFunctionStatus", "recordFunctionOutcome",
+    "countFunctionOutcomeSamplesByActorSince",
     "rollbackFunctionRevision", "addFunctionCase",
   ],
   m4: [
