@@ -4,7 +4,7 @@
  *
  * 扫描范围（默认当前仓库）：
  *   - `src/client/**\/*.{ts,tsx}` 全部文件；
- *   - `src/` 下除 `src/client/` 外的全部后端 TS/TSX 源文件（自动发现，不维护手工清单）。
+ *   - `src/` 下除 `src/client/` 外的全部后端 TS/TSX/JS/MJS/CJS/JSX 源文件（自动发现，不维护手工清单）。
  *
  * 实现：零依赖、仅 Node 内置模块的 TS/TSX 轻量词法器。
  *   - 跳过 `//`、`/* *\/`、JSX `{/* *\/}` 注释；
@@ -45,9 +45,10 @@ import { fileURLToPath } from "node:url";
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const HERE = dirname(SCRIPT_PATH);
 const REPO_ROOT = dirname(HERE);
+const SOURCE_EXT_RE = /\.(?:[cm]?ts|tsx|[cm]?js|jsx)$/i;
 
 /**
- * 当前仓库后端扫描范围快照（`src/**` 除 `src/client/**` 外的全部 TS/TSX）。
+ * 当前仓库后端扫描范围快照（`src/**` 除 `src/client/**` 外的全部 TS/TSX/JS/MJS/CJS/JSX）。
  * 实际扫描按给定 root 自动发现，新增后端文件无需登记即可被检查。
  */
 export const BACKEND_FILES = Object.freeze(
@@ -1277,26 +1278,26 @@ export function lintSourceText(file, source, mode) {
   };
 }
 
-function walkTsFiles(dir) {
+function walkSourceFiles(dir) {
   const out = [];
   const walk = (current) => {
     for (const entry of readdirSync(current, { withFileTypes: true })) {
       if (entry.name === "node_modules" || entry.name === ".tmp" || entry.name === ".git") continue;
       const full = join(current, entry.name);
       if (entry.isDirectory()) walk(full);
-      else if (/\.(ts|tsx)$/i.test(entry.name)) out.push(full);
+      else if (SOURCE_EXT_RE.test(entry.name)) out.push(full);
     }
   };
   walk(dir);
   return out.sort();
 }
 
-/** `src/` 下除 `src/client/` 外的全部 TS/TSX 文件（Windows 大小写不敏感）。 */
+/** `src/` 下除 `src/client/` 外的全部脚本源（Windows 大小写不敏感）。 */
 function discoverBackendFiles(root) {
   const srcDir = join(root, "src");
   if (!existsSync(srcDir)) return [];
   const clientKey = normalizeDirKey(join(srcDir, "client"));
-  return walkTsFiles(srcDir).filter((abs) => {
+  return walkSourceFiles(srcDir).filter((abs) => {
     const key = normalizeDirKey(abs);
     return key !== clientKey && !key.startsWith(clientKey + sep);
   });
@@ -1320,7 +1321,7 @@ function collectTargets(root, explicitFiles) {
   }
   const clientDir = join(root, "src", "client");
   if (existsSync(clientDir)) {
-    for (const abs of walkTsFiles(clientDir)) {
+    for (const abs of walkSourceFiles(clientDir)) {
       const rel = toPosix(relative(root, abs));
       list.push({ abs, rel, mode: "client" });
     }
@@ -1662,6 +1663,7 @@ function runSelfTest(opts = {}) {
     writeFileSync(join(tmpRoot, "src", "client", "Good.tsx"), GOOD_CLIENT, "utf8");
     writeFileSync(join(tmpRoot, "src", "app", "GoodBackend.ts"), GOOD_BACKEND, "utf8");
     writeFileSync(join(tmpRoot, "src", "domain", "AutoDiscoveredNew.ts"), 'export const message = "请确认您的选择";\n', "utf8");
+    writeFileSync(join(tmpRoot, "src", "domain", "AutoDiscoveredWorker.mjs"), 'export const message = "请确认您的选择";\n', "utf8");
     writeFileSync(join(tmpRoot, "src", "client", "Bad.tsx"), 'export const Bad = () => <p>这是主脑文本，请您确认 Owner 的墓碑。</p>;\n', "utf8");
     writeFileSync(join(tmpRoot, "src", "client", "WarnOnly.tsx"), `export const W = () => <p>${"景".repeat(37)}</p>;\n`, "utf8");
 
@@ -1715,7 +1717,9 @@ function runSelfTest(opts = {}) {
       const report = runCopyLint(tmpRoot);
       const hit = report.violations.find((v) => v.file === "src/domain/AutoDiscoveredNew.ts" && v.word === "您");
       assert(Boolean(hit), `new backend file was not discovered/checked: ${JSON.stringify(report.violations)}`);
-      assert(report.files.backend === 2, `expected both backend files discovered, got ${report.files.backend}`);
+      const mjsHit = report.violations.find((v) => v.file === "src/domain/AutoDiscoveredWorker.mjs" && v.word === "您");
+      assert(Boolean(mjsHit), `new .mjs backend file was not discovered/checked: ${JSON.stringify(report.violations)}`);
+      assert(report.files.backend === 3, `expected all backend files discovered, got ${report.files.backend}`);
       assert(report.files.missing.length === 0, JSON.stringify(report.files.missing));
     });
   } finally {
