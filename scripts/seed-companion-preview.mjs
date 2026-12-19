@@ -112,6 +112,13 @@ try {
     const entry = await link(doc, "项目文档发布前逐项核对。");
     await save({ kind: "document", title: "试读版验收清单", location: doc.location,
       note: "发布前请核对页面标注、深色模式体验与离线数据。", ref: { kind: doc.kind, id: doc.id } }, { id: entry.id, version: 1 });
+    // O-01 browser fixture: a legacy ordinary resource saved before 2922e2a (shared=false).
+    const legacy = await save({ kind: "machine", title: "历史单独授权资料", location: "legacy.example.invalid", environment: "测试",
+      note: "仅用于核对历史未共享普通资料的显示与恢复。" });
+    const legacyRow = e.storage.controlDb.prepare("SELECT metadata FROM sf_library_items WHERE id=?").get(legacy.id);
+    const legacyMeta = JSON.parse(String(legacyRow.metadata));
+    for (const itemLink of legacyMeta.links) itemLink.shared = false;
+    e.storage.controlDb.prepare("UPDATE sf_library_items SET metadata=? WHERE id=?").run(JSON.stringify(legacyMeta), legacy.id);
   }
   const note = await post("ask",{requestId:"example-memory",text:"请记住，示例项目的试读版需要保留离线检索。"});
   await post("save",{...note.assistant.proposal,messageId:note.assistant.id});

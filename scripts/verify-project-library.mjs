@@ -383,6 +383,36 @@ try {
     assert.ok((await tool(lifeSid, { action: "search", q: "lifecycle-acct" })).results.some(item => item.kind === "credential"));
   }
 
+  // ── O-01: ordinary project resources stay visible to the whole project; only credentials carry grants. ──
+  const shareInput = { kind: "document", title: "共享口径测试资料", location: "/srv/docs/share-policy.md", environment: "测试" };
+  const shareDoc = await post({ action: "save", projectId, input: shareInput });
+  const shareView = await lookup(shareDoc.id);
+  assert.equal(shareView.links[0].shared, true, "new ordinary project resources default to whole-project visibility");
+  assert.equal((await search(sibling, "共享口径测试资料")).length, 1, "every active project member session can read an ordinary resource");
+  for (const [action, extra] of [
+    ["share", { shared: false }],
+    ["grant", { readers: [(await projectView()).members[0]] }],
+    ["save", { shared: false, input: { ...shareInput, note: "尝试取消共享" } }],
+  ]) {
+    const denied = await request("", { action, id: shareDoc.id, version: shareView.version, projectId, ...extra });
+    assert.equal(denied.ok, false, `ordinary resource must reject ${String(action)} that narrows visibility`);
+  }
+  const shareAfterDenied = await lookup(shareDoc.id);
+  assert.equal(shareAfterDenied.version, shareView.version, "rejected narrowing attempts must not bump the version");
+  assert.equal(shareAfterDenied.links[0].shared, true, "ordinary resource stays shared after rejected attempts");
+  assert.equal((await search(sibling, "共享口径测试资料")).length, 1, "member visibility is unchanged after rejected attempts");
+
+  // A legacy row can still be unshared; the owner-facing "设为全员可查阅" action restores it (share=true is allowed).
+  const legacyRow = db.prepare("SELECT metadata FROM sf_library_items WHERE id=?").get(shareDoc.id);
+  const legacyMeta = JSON.parse(String(legacyRow.metadata));
+  legacyMeta.links[0].shared = false;
+  db.prepare("UPDATE sf_library_items SET metadata=? WHERE id=?").run(JSON.stringify(legacyMeta), shareDoc.id);
+  assert.equal((await search(sibling, "共享口径测试资料")).length, 0, "legacy unshared ordinary resource is not exposed to other members");
+  const healed = await act(await lookup(shareDoc.id), "share", { projectId, shared: true });
+  assert.equal(healed.saved, true, "share=true restores whole-project visibility for a legacy ordinary resource");
+  assert.equal((await lookup(shareDoc.id)).links[0].shared, true, "legacy row is shared again");
+  assert.equal((await search(sibling, "共享口径测试资料")).length, 1, "member can read again after the restore");
+
   // 5. Project deletion removes its ordinary resources/versions; other projects and global credentials survive.
   const doomed = value(e.createProject({ key: "delete-review", name: "删除测试项目", type: "code" }, "owner"));
   const keeperDoc = await post({ action: "save", projectId, input: { kind: "document", title: "保留项目的普通资料", location: "/srv/keeper/keep.md", environment: "测试" } });
