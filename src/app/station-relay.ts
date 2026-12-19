@@ -326,6 +326,10 @@ export class StationRelay {
   private timerRoundActive = false;
   private kickPending = false;
   private consecutiveErrors = 0;
+  /** Per-node consecutive error streaks (a failing station must not back off every other station). */
+  private readonly nodeErrorStreak = new Map<string, number>();
+  /** Per-node earliest next automatic poll time (ms epoch); timer rounds skip nodes before this. */
+  private readonly nodeNextDueAt = new Map<string, number>();
   private readonly controllers = new Set<AbortController>();
   private readonly activeRuns = new Set<Promise<StationPollSummary>>();
   private readonly nodeRuns = new Map<string, Promise<StationPollSummary>>();
@@ -552,24 +556,69 @@ export class StationRelay {
     this.timerRoundActive = true;
     let summary: StationPollAllSummary | null = null;
     try {
-      summary = await this.pollAllOnce();
+      summary = await this.pollAllOnce({ respectBackoff: true });
     } catch (err) {
       this.warn(`timer poll failed: ${err instanceof Error ? err.message : String(err)}`);
     }
     this.timerRoundActive = false;
     if (!this.started || this.disposed) return;
-    if (summary && summary.errors.length === 0) this.consecutiveErrors = 0;
-    else this.consecutiveErrors += 1;
+    const nowMs = this.now();
+    let globalErrorDelay: number | null = null;
+    if (summary) {
+      if (summary.nodes.length === 0 && summary.errors.length > 0) {
+        // Engine-level failure (listRuntimeNodes/listActiveStationTasks) has no per-node attribution.
+        this.consecutiveErrors += 1;
+        globalErrorDelay = Math.min(this.maxBackoffMs, 5_000 * Math.pow(2, Math.min(4, this.consecutiveErrors - 1)));
+      } else {
+        this.consecutiveErrors = 0;
+      }
+      for (const nodeSummary of summary.nodes) {
+        const prior = this.nodeErrorStreak.get(nodeSummary.nodeId) ?? 0;
+        const streak = nodeSummary.errors.length > 0 ? prior + 1 : 0;
+        if (streak > 0) this.nodeErrorStreak.set(nodeSummary.nodeId, streak);
+        else this.nodeErrorStreak.delete(nodeSummary.nodeId);
+        // Each station keeps its own backoff streak: one poisoned task/station can no longer push
+        // every healthy station's poll period to maxBackoffMs (60s).
+        const delay = streak > 0
+          ? Math.min(this.maxBackoffMs, 5_000 * Math.pow(2, Math.min(4, streak - 1)))
+          : nodeSummary.pending > 0
+            ? this.activePollMs
+            : this.idlePollMs;
+        this.nodeNextDueAt.set(nodeSummary.nodeId, nowMs + delay);
+      }
+    } else {
+      this.consecutiveErrors += 1;
+    }
     if (this.kickPending) {
       this.kickPending = false;
+      this.nodeNextDueAt.clear();
       this.arm(150);
       return;
     }
+    let enabledIds: Set<string> | null = null;
+    try {
+      const nodesRes = this.engine.listRuntimeNodes();
+      if (nodesRes.ok) enabledIds = new Set(nodesRes.data.filter((n) => n.enabled).map((n) => n.nodeId));
+    } catch {
+      enabledIds = null;
+    }
+    let nextDue = Number.POSITIVE_INFINITY;
+    for (const [nodeId, at] of [...this.nodeNextDueAt]) {
+      if (enabledIds !== null && !enabledIds.has(nodeId)) {
+        this.nodeNextDueAt.delete(nodeId);
+        this.nodeErrorStreak.delete(nodeId);
+        continue;
+      }
+      if (at < nextDue) nextDue = at;
+    }
     let delay: number;
-    if (summary && summary.errors.length > 0) {
+    if (globalErrorDelay !== null) {
+      // Engine-level failure: back off globally; never spin on stale per-node due times.
+      delay = globalErrorDelay;
+    } else if (nextDue !== Number.POSITIVE_INFINITY) {
+      delay = Math.max(0, nextDue - nowMs);
+    } else if (summary === null) {
       delay = Math.min(this.maxBackoffMs, 5_000 * Math.pow(2, Math.min(4, this.consecutiveErrors - 1)));
-    } else if (summary && summary.pending > 0) {
-      delay = this.activePollMs;
     } else {
       delay = this.idlePollMs;
     }
@@ -584,8 +633,9 @@ export class StationRelay {
   }
 
   /** Wake the relay shortly after a new remote task is persisted (never runs SSH synchronously). */
-  kick(_nodeId?: string): void {
+  kick(nodeId?: string): void {
     if (!this.started || this.disposed) return;
+    if (nodeId) this.nodeNextDueAt.delete(nodeId);
     if (this.timerRoundActive) {
       this.kickPending = true;
       return;
@@ -613,6 +663,8 @@ export class StationRelay {
         /* ignore */
       }
     }
+    this.nodeNextDueAt.clear();
+    this.nodeErrorStreak.clear();
   }
 
   /** Wait for currently running poll rounds to settle (after dispose/abort). */
@@ -628,7 +680,7 @@ export class StationRelay {
 
   // ── Public polling API ────────────────────────────────────────────────────
 
-  async pollAllOnce(opts?: { readonly force?: boolean }): Promise<StationPollAllSummary> {
+  async pollAllOnce(opts?: { readonly force?: boolean; readonly respectBackoff?: boolean }): Promise<StationPollAllSummary> {
     if (this.disposed) {
       return { nodes: [], fetched: 0, finalized: 0, acked: 0, errors: [], pending: 0 };
     }
@@ -641,7 +693,9 @@ export class StationRelay {
     if (!nodesRes.ok) {
       return { nodes: [], fetched: 0, finalized: 0, acked: 0, errors: [nodesRes.code], pending: 0 };
     }
-    const nodes = nodesRes.data.filter((n) => n.enabled && !this.disposed);
+    const nowMs = this.now();
+    const nodes = nodesRes.data.filter((n) => n.enabled && !this.disposed
+      && (opts?.respectBackoff !== true || (this.nodeNextDueAt.get(n.nodeId) ?? 0) <= nowMs));
     const nodesOut: StationPollSummary[] = [];
     for (const node of nodes) {
       if (this.disposed) break;
@@ -930,12 +984,17 @@ export class StationRelay {
       for (const task of due.filter((t) => t.status === "queued")) {
         if (this.disposed) return finish("disposed");
         if (task.promptText.trim().length === 0) {
+          const localFailedAt = this.iso();
           const u = this.updateTask(task.taskId, {
             status: "failed",
             errorCode: "STATION_TASK_PROMPT_EMPTY",
             errorDetail: "任务内容为空，未发送。",
             lastError: "任务内容为空，未发送。",
-            completedAt: this.iso(),
+            completedAt: localFailedAt,
+            // Local pre-send failure: no remote Outbox will ever exist -> mark ACKed now so the
+            // relay never enters the endless SSH ack/outbox_missing loop. errorCode/errorDetail
+            // stay as the audit reason.
+            ackedAt: localFailedAt,
           }, errors);
           if (u) {
             s.failed += 1;
@@ -989,12 +1048,16 @@ export class StationRelay {
           || res.code === "INVALID_STATION_TASK_ID"
           || res.code === "INVALID_STATION_ID";
         if (permanent) {
+          const localFailedAt = this.iso();
           const u = this.updateTask(task.taskId, {
             status: "failed",
             errorCode: res.code,
             errorDetail: clipText(res.message, 500),
             lastError: clipText(res.message, 500),
-            completedAt: this.iso(),
+            completedAt: localFailedAt,
+            // Permanently rejected before/failed at enqueue (conflict, mismatch, invalid task): the
+            // task is terminally failed locally and must not be retried via remote ACK forever.
+            ackedAt: localFailedAt,
           }, errors);
           if (u) {
             s.failed += 1;
@@ -1192,8 +1255,18 @@ export class StationRelay {
     }
     const ackData = isPlainStationRecord(res.data) ? res.data : {};
     const ackStatus = typeof ackData.status === "string" ? ackData.status : "";
+    const ackReason = typeof ackData.reason === "string" ? ackData.reason : "";
+    if (task.status === "failed" && ackReason === "outbox_missing") {
+      // A locally-failed task (RUNTIME_NODE_DISABLED, empty prompt, ...) never produced a remote
+      // Outbox. When the station explicitly reports outbox_missing (not inbox/claimed/state), there
+      // is nothing left to ACK: finalize the row locally. errorCode/errorDetail keep the audit reason.
+      const updated = this.updateTask(task.taskId, { ackedAt: this.iso() }, errors);
+      if (!updated) return false;
+      s.acked += 1;
+      return true;
+    }
     if (ackData.acked === false || ackStatus === "not_acked" || ackStatus === "not_found" || ackStatus === "missing") {
-      errors.push(`${task.taskId}:ack:${ackStatus || "not_acked"}${typeof ackData.reason === "string" && ackData.reason ? `:${ackData.reason}` : ""}`);
+      errors.push(`${task.taskId}:ack:${ackStatus || "not_acked"}${ackReason ? `:${ackReason}` : ""}`);
       return false;
     }
     const updated = this.updateTask(task.taskId, { ackedAt: this.iso() }, errors);

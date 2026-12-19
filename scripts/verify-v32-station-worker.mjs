@@ -1051,9 +1051,12 @@ test('14 单实例锁 + 运行中 --stop: 第二 worker 被拒(exit 3) 不重复
   check(exists(stationDir(s, 'worker.lock')), '常驻期间持有 worker.lock');
 
   // 第二个 worker 同 root 启动：必须被 lock 拒绝，不能处理任何东西。
+  const secondStarted = Date.now();
   const second = await runWorkerOnce(s);
+  const secondMs = Date.now() - secondStarted;
   eq(second.code, 3, `第二个 worker 应 exit 3 (stderr=${second.stderr.slice(0, 300)})`);
   check(second.stderr.includes('已有同根 worker 在运行'), `O4: 真实同根活跃 worker 的命令行核验后仍应拒绝（stderr=${second.stderr.slice(0, 300)}）`);
+  check(secondMs < 6000, `O4: 活跃同根心跳快速路径应避免冷启 PS/WMI（实际 ${secondMs}ms，旧 8s 超时路径实测 9-15s）`);
   eq(countInvocations(s), 1, '第二个 worker 未重复执行');
   check(!exists(outboxPath(s, task.taskId)), '任务仍在运行，尚无 outbox');
 
@@ -1433,6 +1436,144 @@ test('23 O4 PID 复用: 锁指向存活无关进程（当前验证进程）→ �
   check(!exists(lockPath), '坏锁接管后退出释放锁');
   const leftovers = fs.readdirSync(stationDir(s)).filter((n) => n.includes('stale-'));
   eq(leftovers, [], 'stale 隔离文件不应残留');
+});
+
+test('24 classifyWorkerCommandTokens: 默认根/异路径/相对 cwd 不再误判 other-or-unrelated；无关进程仍可接管 PID 复用锁', async () => {
+  const m = await import(pathToFileURL(WORKER_SRC).href);
+  const root = path.join(TEMP_BASE, 'classify-root');
+  const stationDirPath = path.join(root, 'station');
+  const cfg = {
+    root,
+    stationDir: stationDirPath,
+    dshEntry: path.join(root, 'tools', 'fake-dsh.mjs'),
+    profile: 'superfish-station',
+    nodeId: BASELINE_NODE_ID,
+  };
+  const self = path.join(stationDirPath, 'bin', 'worker.mjs');
+  const otherSelf = path.join(TEMP_BASE, 'another-copy', 'station', 'bin', 'worker.mjs');
+  const nodeExe = 'C:\\Program Files\\nodejs\\node.exe';
+  eq(m.classifyWorkerCommandTokens([nodeExe, self], cfg, self), 'same-root-worker', '无 --root 默认根推导 = 同根');
+  eq(m.classifyWorkerCommandTokens([nodeExe, self], cfg, otherSelf), 'same-root-worker', '新 worker 的 selfPath 在异处：按持有人脚本 token 推导默认根 → 同根（旧代码误判 other 并抢锁）');
+  eq(m.classifyWorkerCommandTokens([nodeExe, self, '--root', root], cfg, self), 'same-root-worker');
+  eq(m.classifyWorkerCommandTokens([nodeExe, self, `--root=${root}`], cfg, self), 'same-root-worker');
+  eq(m.classifyWorkerCommandTokens([nodeExe, self, '--root', root.toUpperCase()], cfg, self), 'same-root-worker', 'Windows 路径大小写不敏感');
+  eq(m.classifyWorkerCommandTokens([nodeExe, self, '--root', path.join(TEMP_BASE, 'other-root')], cfg, self), 'other-or-unrelated', '绝对 --root 证明为其它 root');
+  eq(m.classifyWorkerCommandTokens([nodeExe, self, '--root', 'relative-root'], cfg, self), 'unknown', '相对 --root 无法证明 → 保守 unknown');
+  eq(m.classifyWorkerCommandTokens([nodeExe, path.join('station', 'bin', 'worker.mjs')], cfg, self), 'unknown', '相对脚本 token 不能按新进程 cwd 解析 → 保守 unknown，绝不抢锁');
+  eq(m.classifyWorkerCommandTokens([nodeExe, '.\\station\\bin\\worker.mjs'], cfg, self), 'unknown');
+  eq(m.classifyWorkerCommandTokens([nodeExe, path.join(TEMP_BASE, 'foreign-root', 'station', 'bin', 'worker.mjs')], cfg, self), 'unknown', '其它 root 的 worker 形态路径不可证明 → 保守 unknown');
+  eq(m.classifyWorkerCommandTokens([nodeExe, path.join(TEMP_BASE, 'verify-v32-station-worker.mjs')], cfg, self), 'other-or-unrelated', '验证器自身 node 进程非 worker 形态 → PID 复用可接管');
+  eq(m.classifyWorkerCommandTokens(['C:\\Windows\\System32\\notepad.exe'], cfg, self), 'other-or-unrelated');
+  eq(m.classifyWorkerCommandTokens([], cfg, self), 'unknown');
+  eq(m.parseWmiCimDate('20261219155237.151773+480'), Date.UTC(2026, 11, 19, 7, 52, 37, 151), 'WMI CIM_DATETIME 时区换算');
+  eq(m.parseWmiCimDate('not-a-date'), null);
+});
+
+test('25 childPid 身份核验: 仅创建时间+命令特征匹配才杀；PID 复用/查询失败/旧状态缺失一律不杀；真实 WMI 查询可用', async () => {
+  const m = await import(pathToFileURL(WORKER_SRC).href);
+  const s = createStation('child-identity');
+  for (const sub of ['state', 'logs', 'outbox', 'outbox/acked', 'inbox']) fs.mkdirSync(stationDir(s, sub), { recursive: true });
+  const cfg = m.loadConfig(s.root);
+  const fakeEntry = path.join(s.root, 'tools', 'fake-dsh.mjs');
+  const tokensFor = (entry, profile = 'superfish-station') => [
+    'C:\\Program Files\\nodejs\\node.exe', entry, '--profile', profile, '--json',
+    '--permission-mode', 'workspace-write', '--approval-policy', 'never',
+  ];
+  const startIso = new Date().toISOString();
+  const identityOk = { ok: true, createdAtMs: Date.parse(startIso) + 350, tokens: tokensFor(fakeEntry) };
+  const recorded = { childStartedAt: startIso, childEntry: fakeEntry, childProfile: 'superfish-station' };
+  eq(m.classifyRecordedChildIdentity(recorded, cfg, identityOk), 'match', '创建时间在容差内 + dshEntry/--profile 匹配');
+  eq(m.classifyRecordedChildIdentity({ ...recorded, childStartedAt: new Date(Date.parse(startIso) - 60_000).toISOString() }, cfg, identityOk), 'mismatch', '创建时间相差 60s → PID 复用');
+  eq(m.classifyRecordedChildIdentity({ ...recorded, childProfile: 'other-profile' }, cfg, identityOk), 'mismatch', 'profile 不符');
+  eq(m.classifyRecordedChildIdentity({ ...recorded, childEntry: path.join(s.root, 'tools', 'other-entry.mjs') }, cfg, identityOk), 'mismatch', 'dshEntry 不符');
+  eq(m.classifyRecordedChildIdentity(recorded, cfg, { ok: false, error: 'wmi_timeout' }), 'unknown', '查询失败 → 不杀');
+  eq(m.classifyRecordedChildIdentity({ childEntry: fakeEntry, childProfile: 'superfish-station' }, cfg, identityOk), 'unknown', '缺 childStartedAt → unknown');
+  eq(m.classifyRecordedChildIdentity(recorded, cfg, { ok: true, createdAtMs: identityOk.createdAtMs, tokens: ['C:\\Windows\\System32\\notepad.exe'] }), 'mismatch', '命令特征不符');
+
+  const stateBase = (taskId, extra = {}) => ({
+    protocol: 1, taskId, nodeId: s.cfg.nodeId, botId: 'bot_verify_01', botName: '验证 BOT', status: 'running',
+    pid: 999999, childPid: null, attempts: 1, acceptedAt: startIso, heartbeatAt: startIso, startedAt: startIso, ...extra,
+  });
+  const spawnSleeper = () => spawnCaptured(process.execPath, ['-e', 'setInterval(() => {}, 1000);']);
+
+  // 1) mismatch（PID 复用/时间不符）→ 绝不 taskkill；任务仍按 WORKER_INTERRUPTED 终结
+  const sleeperA = spawnSleeper();
+  await sleep(80);
+  const idA = 'stask_verify_childpid_mismatch_0001';
+  writeJson(statePath(s, idA), stateBase(idA, {
+    childPid: sleeperA.pid, childEntry: fakeEntry, childProfile: 'superfish-station',
+    childStartedAt: new Date(Date.parse(startIso) - 120_000).toISOString(),
+  }));
+  let queried = 0;
+  let recovered = await m.recoverInterrupted(cfg, {}, {
+    queryIdentity: (pid) => { queried += 1; eq(pid, sleeperA.pid); return { ok: true, createdAtMs: Date.now(), tokens: tokensFor(fakeEntry) }; },
+  });
+  eq(recovered, 1, 'mismatch case recovered one task');
+  eq(queried, 1, 'mismatch case queried identity once');
+  await sleep(250);
+  check(isPidAlive(sleeperA.pid), '时间不符的存活进程不得被误杀（PID 复用防护）');
+  eq(readJson(outboxPath(s, idA)).error.code, 'WORKER_INTERRUPTED');
+  const logA = fs.readFileSync(stationDir(s, 'logs', `${idA}.log`), 'utf8');
+  check(logA.includes('identity mismatch') && logA.includes('refusing to kill'), `mismatch log: ${logA.slice(-400)}`);
+  forceKillTree(sleeperA.pid);
+  await sleep(100);
+
+  // 2) 查询失败（unknown）→ 不杀
+  const sleeperB = spawnSleeper();
+  await sleep(80);
+  const idB = 'stask_verify_childpid_unknown_0001';
+  writeJson(statePath(s, idB), stateBase(idB, {
+    childPid: sleeperB.pid, childEntry: fakeEntry, childProfile: 'superfish-station', childStartedAt: new Date().toISOString(),
+  }));
+  recovered = await m.recoverInterrupted(cfg, {}, { queryIdentity: () => ({ ok: false, error: 'wmi_timeout' }) });
+  eq(recovered, 1);
+  await sleep(250);
+  check(isPidAlive(sleeperB.pid), '身份无法核验的存活进程不得被误杀');
+  const logB = fs.readFileSync(stationDir(s, 'logs', `${idB}.log`), 'utf8');
+  check(logB.includes('identity unverifiable') && logB.includes('refusing to kill'), `unknown log: ${logB.slice(-400)}`);
+  forceKillTree(sleeperB.pid);
+  await sleep(100);
+
+  // 3) 旧状态缺身份字段 → 不查不杀
+  const sleeperC = spawnSleeper();
+  await sleep(80);
+  const idC = 'stask_verify_childpid_legacy_0001';
+  writeJson(statePath(s, idC), stateBase(idC, { childPid: sleeperC.pid }));
+  let legacyQueried = 0;
+  recovered = await m.recoverInterrupted(cfg, {}, { queryIdentity: () => { legacyQueried += 1; return identityOk; } });
+  eq(recovered, 1);
+  eq(legacyQueried, 0, 'legacy state (no childStartedAt/childEntry/childProfile) → no identity query');
+  await sleep(250);
+  check(isPidAlive(sleeperC.pid), '缺身份字段的旧状态不得凭 childPid 强杀');
+  const logC = fs.readFileSync(stationDir(s, 'logs', `${idC}.log`), 'utf8');
+  check(logC.includes('identity fields missing') && logC.includes('refusing to kill'), `legacy log: ${logC.slice(-400)}`);
+  forceKillTree(sleeperC.pid);
+  await sleep(100);
+
+  // 4) match（创建时间 + 命令特征都对）→ 仍应杀树
+  const sleeperD = spawnSleeper();
+  await sleep(80);
+  const idD = 'stask_verify_childpid_match_0001';
+  writeJson(statePath(s, idD), stateBase(idD, {
+    childPid: sleeperD.pid, childEntry: fakeEntry, childProfile: 'superfish-station', childStartedAt: new Date().toISOString(),
+  }));
+  recovered = await m.recoverInterrupted(cfg, {}, {
+    queryIdentity: () => ({ ok: true, createdAtMs: Date.now(), tokens: tokensFor(fakeEntry) }),
+  });
+  eq(recovered, 1);
+  await waitPidDead(sleeperD.pid, 5000);
+  check(!isPidAlive(sleeperD.pid), '身份匹配的孤儿 DSH 进程树必须被杀');
+  eq(readJson(outboxPath(s, idD)).error.code, 'WORKER_INTERRUPTED');
+  const logD = fs.readFileSync(stationDir(s, 'logs', `${idD}.log`), 'utf8');
+  check(logD.includes('identity verified') && logD.includes('killing tree'), `match log: ${logD.slice(-400)}`);
+
+  // 5) 真实查询冒烟：当前验证进程 pid 的创建时间/命令行可由 WMI(cscript) 或 PowerShell 回退读出
+  const real = m.queryProcessIdentity(process.pid);
+  check(real.ok === true, `queryProcessIdentity(current pid) failed: ${real.error || 'unknown'}`);
+  check(typeof real.createdAtMs === 'number' && Math.abs(Date.now() - real.createdAtMs) < 5 * 60_000, `createdAtMs sane: ${real.createdAtMs}`);
+  check(Array.isArray(real.tokens) && real.tokens.length > 0, 'tokens non-empty');
+  const cmdline = real.tokens.join(' ').toLowerCase();
+  check(cmdline.includes('node') || cmdline.includes('electron') || cmdline.includes('deepseek') || cmdline.includes('verify-v32-station-worker'), `current process command line tokens: ${cmdline.slice(0, 300)}`);
 });
 
 // ---------------------------------------------------------------------------
