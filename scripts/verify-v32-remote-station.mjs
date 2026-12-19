@@ -22,7 +22,7 @@
  *      targets carry taskId/nodeId/remoteState, replay does not duplicate/redirect, relay completes
  *      -> delivered/replied once; local BOT regression (NO_BOUND_SESSION, no station task); disabled
  *      node fails without local fallback; mixed local+remote receipt merge keeps both targets.
- *  T6  Runs the standalone `scripts/verify-v32-station-worker.mjs` worker suite (timeout <= 120s).
+ *  T6  Runs the standalone `scripts/verify-v32-station-worker.mjs` worker suite once (timeout 240s, no retry).
  *  T7  Unit checks: versions, R1 patch, prompt builder cap/attachments/no dataUrl, OpenSSH argv/env,
  *      invalid target / missing ssh errors.
  *  T8  File-staged transport with injected fake ssh/scp spawn: large enqueue prompt (>64 KiB)
@@ -1601,6 +1601,207 @@ await test("T4j. concurrent pollStation single-flight: one round, one enqueue, o
   }
 });
 
+await test("T4k. R-05 local pre-send failures are ackedAt immediately and never enter the SSH ACK poison loop", async () => {
+  const rt = makeRuntime("t4k-local-fail");
+  const { engine, handle } = rt;
+  try {
+    // 1) empty prompt: failed locally in relay before enqueue; ackedAt set, zero transport calls.
+    const fx1 = relayFixture(rt, "empty-prompt");
+    const emptyTask = await relaySeedTask(rt, fx1, { promptText: "   \n " });
+    const fake = makeFakeTransport();
+    handle.stationRelay.setTransport(fake);
+    let acks = 0;
+    fake.on("ack", () => { acks += 1; return { ok: true, data: { status: "acked" } }; });
+    fake.on("enqueue", () => { throw new Error("empty prompt must not be enqueued"); });
+    fake.on("status", () => { throw new Error("no status fetch for local failure"); });
+    const s1 = await handle.stationRelay.pollStation(fx1.node.nodeId, { force: true });
+    const t1 = getTask(engine, emptyTask.taskId);
+    eq(t1.status, "failed");
+    eq(t1.errorCode, "STATION_TASK_PROMPT_EMPTY");
+    ok(typeof t1.ackedAt === "string", "empty-prompt local failure gets ackedAt immediately");
+    ok(typeof t1.completedAt === "string" && t1.completedAt <= t1.ackedAt);
+    eq(acks, 0, "no SSH ack for local pre-send failure");
+    eq(fake.calls.length, 0, "no transport call at all for empty-prompt task");
+    eq(s1.errors.length, 0, `local pre-send failure is terminal, not retryable: ${s1.errors.join("; ")}`);
+    await handle.stationRelay.pollStation(fx1.node.nodeId, { force: true });
+    eq(fake.calls.length, 0, "second poll sends nothing (no poison loop)");
+    eq(acks, 0);
+
+    // 2) permanent enqueue rejection: failed + ackedAt locally, no ack call now or later.
+    const fx2 = relayFixture(rt, "permanent-enqueue");
+    const rejTask = await relaySeedTask(rt, fx2);
+    fake.on("enqueue", () => ({ ok: false, code: "STATION_INBOX_CONFLICT", message: "inbox conflict" }));
+    const s2 = await handle.stationRelay.pollStation(fx2.node.nodeId, { force: true });
+    const t2 = getTask(engine, rejTask.taskId);
+    eq(t2.status, "failed");
+    eq(t2.errorCode, "STATION_INBOX_CONFLICT");
+    ok(t2.errorDetail.includes("inbox conflict"));
+    ok(typeof t2.ackedAt === "string", "permanent enqueue failure is ackedAt immediately");
+    eq(acks, 0, "permanent enqueue failure never calls SSH ack");
+    eq(s2.errors.length, 0);
+    const callsAfter2 = fake.calls.length;
+    await handle.stationRelay.pollStation(fx2.node.nodeId, { force: true });
+    eq(fake.calls.length, callsAfter2, "permanent enqueue failure is not retried");
+  } finally {
+    disposeRuntime(rt);
+  }
+});
+
+await test("T4l. R-05 failed task with no remote outbox: not_acked:outbox_missing finalizes ackedAt (audit reason kept); other reasons still retry", async () => {
+  const rt = makeRuntime("t4l-outbox-missing");
+  const { engine, handle } = rt;
+  try {
+    const fx = relayFixture(rt, "outbox-missing");
+    const task = await relaySeedTask(rt, fx);
+    const detail = "远程驻点已停用，任务未投递";
+    expectOk(engine.updateStationTaskState(task.taskId, {
+      status: "failed", errorCode: "RUNTIME_NODE_DISABLED", errorDetail: detail, lastError: detail, completedAt: new Date().toISOString(),
+    }, "station-relay"), "seed legacy locally-failed unacked row");
+    eq(getTask(engine, task.taskId).ackedAt, null);
+    const fake = makeFakeTransport();
+    handle.stationRelay.setTransport(fake);
+    let acks = 0;
+    let mode = "inbox";
+    fake.on("ack", () => {
+      acks += 1;
+      if (mode === "inbox") return { ok: true, data: { status: "not_acked", acked: false, moved: false, taskId: task.taskId, reason: "inbox" } };
+      return { ok: true, data: { status: "not_acked", acked: false, moved: false, taskId: task.taskId, reason: "outbox_missing" } };
+    });
+    fake.on("status", () => { throw new Error("failed terminal task must not fetch status"); });
+
+    // reason=inbox: remote may still produce an outbox -> must NOT finalize; retried.
+    let summary = await handle.stationRelay.pollStation(fx.node.nodeId, { force: true });
+    eq(acks, 1);
+    eq(getTask(engine, task.taskId).ackedAt, null, "not_acked:inbox must not be finalized");
+    eq(summary.errors.length, 1);
+    ok(summary.errors[0].includes(`${task.taskId}:ack:not_acked:inbox`), summary.errors[0]);
+
+    // explicit outbox_missing: no remote outbox will ever exist -> finalize locally, keep audit fields.
+    mode = "outbox_missing";
+    summary = await handle.stationRelay.pollStation(fx.node.nodeId, { force: true });
+    eq(acks, 2);
+    eq(summary.errors.length, 0, `outbox_missing finalized silently: ${summary.errors.join("; ")}`);
+    const t = getTask(engine, task.taskId);
+    ok(typeof t.ackedAt === "string", "outbox_missing marks ackedAt");
+    eq(t.status, "failed");
+    eq(t.errorCode, "RUNTIME_NODE_DISABLED", "audit errorCode kept");
+    eq(t.errorDetail, detail, "audit errorDetail kept");
+    eq(t.lastError, detail, "audit lastError kept");
+    const callsAfter = fake.calls.length;
+    await handle.stationRelay.pollStation(fx.node.nodeId, { force: true });
+    eq(acks, 2, "no repeat SSH ack after outbox_missing finalized");
+    eq(fake.calls.length, callsAfter, "terminal acked row sends nothing on later polls");
+  } finally {
+    disposeRuntime(rt);
+  }
+});
+
+await test("T4m. R-05 per-node backoff isolation: a failing station streak no longer slows a healthy station's timer polls", async () => {
+  const rt = makeRuntime("t4m-node-backoff");
+  const { engine, handle } = rt;
+  try {
+    const fxBad = relayFixture(rt, "backoff-bad");
+    const fxGood = relayFixture(rt, "backoff-good");
+    const badTask = await relaySeedTask(rt, fxBad);
+    const goodTask = await relaySeedTask(rt, fxGood);
+    const fake = makeFakeTransport();
+    let badStatus = 0;
+    let goodStatus = 0;
+    fake.on("enqueue", () => ({ ok: true, data: { status: "written" } }));
+    fake.on("status", (payload) => {
+      const ids = Array.isArray(payload.taskIds) ? payload.taskIds : [];
+      if (ids.includes(badTask.taskId)) {
+        badStatus += 1;
+        return { ok: false, code: "SSH_TIMEOUT", message: "bad station unreachable" };
+      }
+      goodStatus += 1;
+      return {
+        ok: true,
+        data: {
+          tasks: ids.map((id) => ({
+            taskId: id, inbox: false, claimed: false, state: { status: "running" }, stateError: "",
+            outboxMeta: { exists: false, sizeBytes: null }, outboxError: "", outboxAcked: false, missing: false,
+          })),
+          coveredTaskIds: ids,
+          truncated: false,
+        },
+      };
+    });
+    fake.on("ack", () => ({ ok: true, data: { status: "acked" } }));
+
+    const pendingTimers = [];
+    const timers = {
+      set: (fn, ms) => { const h = { fn, ms, cleared: false, fired: false }; pendingTimers.push(h); return h; },
+      clear: (h) => { if (h) h.cleared = true; },
+    };
+    const waitUntil = async (fn, label, timeoutMs = 5000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (fn()) return;
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      throw new Error(`timeout waiting for ${label}`);
+    };
+    let nowMs = Date.now();
+    const relay = new hostMod.StationRelay({
+      engine,
+      transport: fake,
+      artifactsRoot: join(rt.dir, "t4m-artifacts"),
+      now: () => nowMs,
+      activePollMs: 120,
+      idlePollMs: 600,
+      maxBackoffMs: 5000,
+      timers,
+    });
+    const live = () => pendingTimers.filter((h) => !h.cleared);
+    const fire = async (h, before) => {
+      h.fired = true;
+      h.fn();
+      await waitUntil(() => pendingTimers.length > before && pendingTimers.slice(before).some((x) => !x.cleared && !x.fired), "relay timer re-armed");
+    };
+    try {
+      relay.start(0);
+      eq(live().length, 1, "start arms one timer");
+      let h = live()[live().length - 1];
+      eq(h.ms, 0);
+      let before = pendingTimers.length;
+      h.fired = true;
+      h.fn();
+      await waitUntil(() => badStatus >= 1 && goodStatus >= 1, "round 1 polls both stations");
+      await waitUntil(() => pendingTimers.length > before && pendingTimers.slice(before).some((x) => !x.cleared && !x.fired), "timer armed after round 1");
+      eq(badStatus, 1);
+      eq(goodStatus, 1);
+      let next = live()[live().length - 1];
+      eq(next.ms, 120, "next timer follows healthy station activePollMs (120ms), not the failing station's 5000ms backoff");
+
+      // 120ms later: only the healthy station is due; the failing station keeps its own backoff.
+      nowMs += 125;
+      before = pendingTimers.length;
+      await fire(next, before);
+      await waitUntil(() => goodStatus >= 2, "healthy station polled at its own cadence");
+      eq(badStatus, 1, "failing station NOT polled at the healthy 120ms cadence");
+      eq(goodStatus, 2);
+      next = live()[live().length - 1];
+      ok(next.ms <= 120, `healthy cadence preserved (ms=${next.ms})`);
+
+      // Past the failing station's 5000ms backoff: both are polled; bad streak=2 -> 10000ms capped 5000ms.
+      nowMs += 5000;
+      before = pendingTimers.length;
+      await fire(next, before);
+      await waitUntil(() => badStatus >= 2 && goodStatus >= 3, "both stations polled once bad backoff expires");
+      eq(badStatus, 2);
+      eq(goodStatus, 3, "healthy station kept its cadence while the failing station backed off");
+      next = live()[live().length - 1];
+      eq(next.ms, 120, "healthy cadence preserved after bad streak=2");
+    } finally {
+      relay.dispose();
+      await relay.drain();
+    }
+  } finally {
+    disposeRuntime(rt);
+  }
+});
+
 // ── T11: blind-review red/orange relay, result transfer, receipt and artifact boundaries ──
 await test("T11a. 61 active tasks: batched status coverage, no early ACK/lost on long-running task, late task completes exactly once", async () => {
   const rt = makeRuntime("t11a-batch61");
@@ -2192,6 +2393,9 @@ await test("T5b. local BOT regression: no runtime binding -> NO_BOUND_SESSION sk
       eq(task.status, "failed");
       eq(task.errorCode, "RUNTIME_NODE_DISABLED");
       eq(task.nodeId, node.nodeId);
+      ok(typeof task.ackedAt === "string", "R-05: disabled-node local failure is pre-ACKed (never enqueued remotely)");
+      ok(typeof task.completedAt === "string" && task.completedAt <= task.ackedAt, "R-05: completedAt/ackedAt both recorded");
+      eq(task.errorDetail.includes("已停用"), true, "R-05: audit reason kept on pre-ACKed local failure");
       eq(roomMessageCount(rt, room.roomId), 1, "no BOT reply on disabled node");
     } finally {
       disposeRuntime(rt);
@@ -3340,7 +3544,7 @@ await test("T9. PS worker scheduling via fake schtasks: task XML/VBS, idempotent
     const rC = invokePs({ op: "initialize", ...payload3 }, { SF_FAKE_WORKDIR: workDir3, SF_FAKE_NODEID: nodeId3 });
     ok(rC.ok === true, "T9 asset initC ok");
     eq(rC.data.ready, true);
-    eq(rC.data.changed, false);
+    eq(rC.data.changed, false, `T9 initC changed=false; steps=${JSON.stringify(rC.data.steps)} scheduler=${JSON.stringify(readScheduler()).slice(0, 1200)}`);
     const wStepC = rC.data.steps.find((s) => s.name === "worker");
     eq(wStepC.status, "skipped");
     ok(wStepC.detail.includes("already running"), `T9 matching asset skips restart: ${wStepC.detail}`);
@@ -3608,36 +3812,28 @@ await test("T10. PS status lightweight protocol: coverage/truncated metadata, ou
 });
 
 // ── T6: independent worker verification suite (spawned with a hard timeout) ─────
-await test("T6. scripts/verify-v32-station-worker.mjs independent worker suite passes (<=180s)", async () => {
+await test("T6. scripts/verify-v32-station-worker.mjs independent worker suite passes (single run, <=240s)", async () => {
   const t0 = Date.now();
   const env = { ...process.env };
   delete env.VERIFY_V32_FILTER;
-  // The standalone worker suite has a few sub-second timing assertions around a daemon loop;
-  // on a loaded Windows host one of them can occasionally lose the race. Retry once on failure
-  // (the second run must still pass cleanly with exit 0 + SUMMARY 0 failed).
-  let lastChild = null;
-  let passed = false;
-  for (let attempt = 1; attempt <= 2 && !passed; attempt += 1) {
-    const child = spawnSync(process.execPath, [join(PLUGIN_DIR, "scripts", "verify-v32-station-worker.mjs")], {
-      cwd: PLUGIN_DIR,
-      env,
-      encoding: "utf8",
-      timeout: 180_000,
-      maxBuffer: 16 * 1024 * 1024,
-      windowsHide: true,
-    });
-    if (child.error) throw child.error;
-    lastChild = child;
-    const summaryOk = /SUMMARY:\s+\d+\s+passed,\s+0\s+failed/.test(String(child.stdout || ""));
-    if (child.status === 0 && summaryOk) {
-      passed = true;
-      break;
-    }
-    console.error(`worker suite attempt ${attempt} failed (exit ${String(child.status)}); stdout tail:\n` + logTail(child.stdout, 40));
+  // R-04: the former 2-attempt retry band-aid masked the real 8s PowerShell+CIM lock-query timeout.
+  // The worker now uses a fresh-heartbeat fast path + lightweight WMI (cscript) query + 30s PS
+  // fallback, so the worker suite must pass on a SINGLE run with exit 0 and SUMMARY 0 failed.
+  const child = spawnSync(process.execPath, [join(PLUGIN_DIR, "scripts", "verify-v32-station-worker.mjs")], {
+    cwd: PLUGIN_DIR,
+    env,
+    encoding: "utf8",
+    timeout: 240_000,
+    maxBuffer: 16 * 1024 * 1024,
+    windowsHide: true,
+  });
+  if (child.error) throw child.error;
+  if (child.status !== 0) {
+    console.error("worker suite stdout tail:\n" + logTail(child.stdout, 40));
     console.error("worker suite stderr tail:\n" + logTail(child.stderr, 20));
   }
-  eq(lastChild?.status, 0, `worker verify exit code (elapsed ${Date.now() - t0}ms; timeout=${lastChild?.signal ?? "none"})`);
-  ok(/SUMMARY:\s+\d+\s+passed,\s+0\s+failed/.test(String(lastChild?.stdout || "")), "worker suite SUMMARY reports 0 failed");
+  eq(child.status, 0, `worker verify exit code (elapsed ${Date.now() - t0}ms; timeout=${child.signal ?? "none"})`);
+  ok(/SUMMARY:\s+\d+\s+passed,\s+0\s+failed/.test(String(child.stdout || "")), "worker suite SUMMARY reports 0 failed (single run, no retry)");
 });
 
 // ── Summary & cleanup ───────────────────────────────────────────────────────────
