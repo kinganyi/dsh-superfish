@@ -5272,45 +5272,44 @@ export class SuperfishEngine {
         override: params.attribution,
       });
 
-      const updated = this.storage.runControlTx(() => {
-        const ticket = this.storage.resolveQuestionTicket({
-          ...params,
-          answers: normalizedAnswers,
-        });
-        if (!ticket) return null;
-        if (ticket.projectId && params.status === "answered") {
-          const room = this.storage.ensureSteeringRoom(ticket.projectId, rawHandlerId || "owner");
-          const ansPreview = (normalizedAnswers ?? [])
-            .map((a) => [...a.selected, ...(a.custom ? [a.custom] : [])].join(" / "))
-            .filter(Boolean)
-            .join("；");
-          const byLabel = params.handledByKind === "human" ? "你（人类拍板）" : ((ticket.leaderBotName ?? rawHandlerId) || "负责人");
-          this.storage.postRoomMessage({
-            roomId: room.roomId,
-            actor: byLabel,
-            kind: "decision",
-            body: `【已答复并恢复执行】答复人：${byLabel} → ${ansPreview}`,
-            refs: [ticket.ticketId],
-            mentions: ["none"],
-            deliveryStatus: "recorded",
-            deliveryDetail: { senderOrigin: "system" },
+      const updated = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (ticket) => ({
+            action: `question.ticket.${params.status}`,
+            targetKind: "question_ticket",
+            targetId: ticket.ticketId,
+            reason: existing.status === "awaiting_human" ? "human_answered_awaiting_ticket" : `resolved:${params.status}`,
+          }),
+        },
+        () => {
+          const ticket = this.storage.resolveQuestionTicket({
+            ...params,
+            answers: normalizedAnswers,
           });
-        }
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: `question.ticket.${params.status}`,
-          targetKind: "question_ticket",
-          targetId: ticket.ticketId,
-          decision: "allow",
-          reason: existing.status === "awaiting_human" ? "human_answered_awaiting_ticket" : `resolved:${params.status}`,
-          traceId: nextId("trace"),
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return ticket;
-      });
+          if (!ticket) return null;
+          if (ticket.projectId && params.status === "answered") {
+            const room = this.storage.ensureSteeringRoom(ticket.projectId, rawHandlerId || "owner");
+            const ansPreview = (normalizedAnswers ?? [])
+              .map((a) => [...a.selected, ...(a.custom ? [a.custom] : [])].join(" / "))
+              .filter(Boolean)
+              .join("；");
+            const byLabel = params.handledByKind === "human" ? "你（人类拍板）" : ((ticket.leaderBotName ?? rawHandlerId) || "负责人");
+            this.storage.postRoomMessage({
+              roomId: room.roomId,
+              actor: byLabel,
+              kind: "decision",
+              body: `【已答复并恢复执行】答复人：${byLabel} → ${ansPreview}`,
+              refs: [ticket.ticketId],
+              mentions: ["none"],
+              deliveryStatus: "recorded",
+              deliveryDetail: { senderOrigin: "system" },
+            });
+          }
+          return ticket;
+        },
+      );
       if (!updated) return errResult("TICKET_NOT_OPEN", "该提问单已关闭或不存在");
       return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -5359,34 +5358,25 @@ export class SuperfishEngine {
           return errResult("POLICY_DENIED", check.ok ? check.data.reason : check.message);
         }
       }
-      const updated = this.storage.runControlTx(() => {
-        const proj = this.storage.bindProjectRoot(projectKey, rootPath);
-        if (!proj) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "project.root_bound",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "project", id: proj.projectId },
-          payload: { key: proj.key, rootPath: proj.rootPath },
-          refs: [{ kind: "project", id: proj.projectId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "project.bind_root",
-          targetKind: "project",
-          targetId: proj.projectId,
-          decision: "allow",
-          reason: "owner_action",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return proj;
-      });
+      const updated = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (proj) => ({
+            action: "project.bind_root",
+            targetKind: "project",
+            targetId: proj.projectId,
+            reason: "owner_action",
+          }),
+          event: (proj) => ({
+            type: "project.root_bound",
+            subject: { kind: "project", id: proj.projectId },
+            payload: { key: proj.key, rootPath: proj.rootPath },
+            refs: [{ kind: "project", id: proj.projectId }],
+          }),
+        },
+        () => this.storage.bindProjectRoot(projectKey, rootPath),
+      );
       if (!updated) return errResult("PROJECT_NOT_FOUND", `Project not found: ${projectKey}`);
       return okResult(updated, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -8932,41 +8922,32 @@ export class SuperfishEngine {
 
       const res = this.storage.forgetMemory({ entryId: cleanId, reason: cleanReason, actorId: attr.actorId });
       if (!res.ok) return errResult(res.code, res.message);
-      const traceId = nextId("trace");
-      const eventId = this.storage.runControlTx(() => {
-        const evt = this.storage.appendEvent({
-          type: "memory.forgotten",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "memory", id: cleanId },
-          payload: {
-            reason: cleanReason,
-            scopeKind: entry.scopeKind,
-            scopeId: entry.scopeId,
-            tombstoneEntryId: res.tombstoneEntryId,
-            ftsRowsDeleted: res.ftsRowsDeleted,
-            linksRemoved: res.linksRemoved,
-          },
-          refs: [{ kind: "memory", id: cleanId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "memory.forget",
-          targetKind: "memory",
-          targetId: cleanId,
-          decision: "allow",
-          reason: `permanent_forget: ${cleanReason}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return evt.eventId;
-      });
-      // `eventId` is intentionally part of the audit trail, not of the returned payload.
-      void eventId;
+      runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "memory.forget",
+            targetKind: "memory",
+            targetId: cleanId,
+            reason: `permanent_forget: ${cleanReason}`,
+          }),
+          event: () => ({
+            type: "memory.forgotten",
+            subject: { kind: "memory", id: cleanId },
+            payload: {
+              reason: cleanReason,
+              scopeKind: entry.scopeKind,
+              scopeId: entry.scopeId,
+              tombstoneEntryId: res.tombstoneEntryId,
+              ftsRowsDeleted: res.ftsRowsDeleted,
+              linksRemoved: res.linksRemoved,
+            },
+            refs: [{ kind: "memory", id: cleanId }],
+          }),
+        },
+        () => true,
+      );
       return okResult(
         {
           entry: res.entry,
