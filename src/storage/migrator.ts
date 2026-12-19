@@ -22,6 +22,34 @@ import {
 
 export type DbKind = "control" | "memory" | "corpus";
 
+export interface MigrationForeignKeyViolation {
+  readonly table: string;
+  readonly rowid: number | string;
+  readonly parent: string;
+  readonly fkid: number;
+}
+
+/** Structured, machine-readable failure raised before COMMIT when a migration leaves FK violations. */
+export class MigrationForeignKeyError extends Error {
+  readonly code = "MIGRATION_FOREIGN_KEY_VIOLATION";
+  readonly db: DbKind;
+  readonly version: number;
+  readonly migration: string;
+  readonly violations: readonly MigrationForeignKeyViolation[];
+
+  constructor(kind: DbKind, migration: MigrationFile, violations: readonly MigrationForeignKeyViolation[]) {
+    super(
+      `MIGRATION_FOREIGN_KEY_VIOLATION: foreign_key_check failed for ${kind} v${migration.version} (${migration.name}): `
+        + `${violations.length} violation(s), sample=${JSON.stringify(violations.slice(0, 5))}; transaction rolled back`,
+    );
+    this.name = "MigrationForeignKeyError";
+    this.db = kind;
+    this.version = migration.version;
+    this.migration = migration.name;
+    this.violations = violations;
+  }
+}
+
 const MIGRATION_TABLE: Readonly<Record<DbKind, string>> = {
   control: "sf_migrations",
   memory: "mem_migrations",
@@ -131,6 +159,42 @@ function readExistingMigrations(
 }
 
 /**
+ * Only frozen v1/v2 corpus baselines use the legacy `1..2` ledger. A modern corpus DB has
+ * `1 = 0001_v21_corpus.sql` and no v2; treating it as legacy would permanently bypass 0001 checks.
+ */
+function detectLegacyCorpusBaseline(
+  kind: DbKind,
+  existing: ReadonlyMap<number, { readonly name: string; readonly checksum: string }>,
+): boolean {
+  if (kind !== "corpus" || existing.size === 0) return false;
+  if (existing.has(2)) return true;
+  const v1 = existing.get(1);
+  return v1 !== undefined && v1.name !== "0001_v21_corpus.sql";
+}
+
+function readForeignKeysState(db: SqlDatabase): number {
+  const row = db.prepare("PRAGMA foreign_keys").get() as Record<string, unknown> | undefined;
+  return row ? Number(Object.values(row)[0] ?? -1) : -1;
+}
+
+function isTransactionActive(db: SqlDatabase): boolean {
+  return (db as SqlDatabase).isTransaction === true;
+}
+
+function readForeignKeyViolations(db: SqlDatabase): MigrationForeignKeyViolation[] {
+  return db.prepare("PRAGMA foreign_key_check").all().map((row) => {
+    const rawRowid = row.rowid;
+    const numericRowid = typeof rawRowid === "bigint" ? Number(rawRowid) : Number(rawRowid);
+    return {
+      table: String(row.table ?? ""),
+      rowid: rawRowid !== undefined && rawRowid !== null && Number.isFinite(numericRowid) ? numericRowid : String(rawRowid ?? ""),
+      parent: String(row.parent ?? ""),
+      fkid: Number(row.fkid ?? 0),
+    };
+  });
+}
+
+/**
  * Pure read-only check: returns true if the given DB still needs one or more migrations applied.
  * Used by `SqliteStorage.open()` to decide whether `corpus.sqlite` can stay strictly read-only.
  */
@@ -139,8 +203,7 @@ export function hasPendingMigrations(db: SqlDatabase, kind: DbKind): boolean {
   const migrations = loadMigrations(kind);
   if (!tableExists(db, table)) return migrations.length > 0;
   const existing = readExistingMigrations(db, table);
-  const isLegacyCorpusBaseline =
-    kind === "corpus" && existing.size > 0 && tableExists(db, "corpus_segment_fts");
+  const isLegacyCorpusBaseline = detectLegacyCorpusBaseline(kind, existing);
 
   for (const mig of migrations) {
     if (isLegacyCorpusBaseline && mig.version <= LEGACY_CORPUS_MAX_VERSION) {
@@ -164,8 +227,16 @@ export function ensureMigrations(db: SqlDatabase, kind: DbKind): {
   // If corpus DB was restored via backup from frozen v1/v2 (versions 1..2 already present in corpus_migrations),
   // skip ONLY versions `<= LEGACY_CORPUS_MAX_VERSION` (2) so pre-existing baseline tables are preserved
   // while 0003+ migrations ALWAYS execute and enforce strict checksum verification!
-  const isLegacyCorpusBaseline =
-    kind === "corpus" && existing.size > 0 && tableExists(db, "corpus_segment_fts");
+  const isLegacyCorpusBaseline = detectLegacyCorpusBaseline(kind, existing);
+  const hasPendingFkRebuild = migrations.some(
+    (mig) => !existing.has(mig.version) && hasDisableForeignKeysDirective(mig.sql),
+  );
+  if (hasPendingFkRebuild && isTransactionActive(db)) {
+    throw new Error(
+      "MIGRATION_FK_DISABLE_FAILED: ensureMigrations must not run inside an outer transaction "
+        + "(PRAGMA foreign_keys cannot be toggled inside a transaction; no migration was applied)",
+    );
+  }
 
   let applied = 0;
   for (const mig of migrations) {
@@ -183,6 +254,12 @@ export function ensureMigrations(db: SqlDatabase, kind: DbKind): {
     }
     const applyInTx = (): void => {
       db.exec(mig.sql);
+      if (hasDisableForeignKeysDirective(mig.sql)) {
+        const violations = readForeignKeyViolations(db);
+        if (violations.length > 0) {
+          throw new MigrationForeignKeyError(kind, mig, violations);
+        }
+      }
       db.prepare(
         `INSERT INTO ${table} (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)`,
       ).run(mig.version, mig.name, mig.checksum, nowIso());
@@ -191,29 +268,28 @@ export function ensureMigrations(db: SqlDatabase, kind: DbKind): {
       }
     };
 
-    if (hasDisableForeignKeysDirective(mig.sql)) {
-      // PRAGMA foreign_keys MUST be toggled outside any transaction; restore & verify immediately after.
+    const needsFkToggle = hasDisableForeignKeysDirective(mig.sql);
+    let previousFkState: number | null = null;
+    if (needsFkToggle) {
+      // PRAGMA foreign_keys MUST be toggled outside any transaction. Capture & restore the
+      // connection's original mode (do not silently turn an OFF caller connection into ON).
+      previousFkState = readForeignKeysState(db);
       db.exec("PRAGMA foreign_keys = OFF;");
-      const fkRow = db.prepare("PRAGMA foreign_keys").get() as Record<string, unknown> | undefined;
-      const fkState = fkRow ? Number(Object.values(fkRow)[0] ?? -1) : -1;
+      const fkState = readForeignKeysState(db);
       if (fkState !== 0) {
+        if (previousFkState === 1) db.exec("PRAGMA foreign_keys = ON;");
         throw new Error(
-          `MIGRATION_FK_DISABLE_FAILED: PRAGMA foreign_keys remained ${String(fkState)} before ${kind} v${mig.version} (${mig.name}); ensureMigrations must not run inside an outer transaction`,
+          `MIGRATION_FK_DISABLE_FAILED: PRAGMA foreign_keys remained ${String(fkState)} before ${kind} v${mig.version} (${mig.name}); `
+            + "ensureMigrations must not run inside an outer transaction",
         );
       }
-      try {
-        inImmediateTx(db, applyInTx);
-      } finally {
-        db.exec("PRAGMA foreign_keys = ON;");
-      }
-      const fkViolations = db.prepare("PRAGMA foreign_key_check").all();
-      if (fkViolations.length > 0) {
-        throw new Error(
-          `Foreign key check failed after ${kind} v${mig.version} (${mig.name}): ${fkViolations.length} violation(s), sample=${JSON.stringify(fkViolations.slice(0, 5))}`,
-        );
-      }
-    } else {
+    }
+    try {
       inImmediateTx(db, applyInTx);
+    } finally {
+      if (previousFkState !== null) {
+        db.exec(`PRAGMA foreign_keys = ${previousFkState === 0 ? "OFF" : "ON"};`);
+      }
     }
     existing.set(mig.version, { name: mig.name, checksum: mig.checksum });
     applied += 1;
@@ -261,8 +337,7 @@ export function verifyMigrations(
     byVer.set(Number(r.version), { name: String(r.name), checksum: String(r.checksum) });
   }
 
-  const isLegacyCorpusBaseline =
-    kind === "corpus" && appliedRows.length > 0 && tableExists(db, "corpus_segment") && tableExists(db, "corpus_segment_fts");
+  const isLegacyCorpusBaseline = detectLegacyCorpusBaseline(kind, byVer);
   const maxAppliedVer = appliedRows.reduce((acc, r) => Math.max(acc, Number(r.version)), 0);
 
   for (const mig of expected) {

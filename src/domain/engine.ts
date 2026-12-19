@@ -1195,6 +1195,7 @@ export class SuperfishEngine {
             detachedDocs: res.detachedDocs,
             removedRoots: res.removedRoots,
             removedKeyResults: res.removedKeyResults,
+            removedStationTasks: res.removedStationTasks ?? 0,
             archivedRooms: res.archivedRooms,
             detachedTickets: res.detachedTickets,
             memoriesPreserved: true,

@@ -30,6 +30,8 @@ export interface SqlStatement {
 }
 
 export interface SqlDatabase {
+  /** Native `node:sqlite` connection-state flag (absent only on minimal test doubles). */
+  readonly isTransaction?: boolean;
   exec(sql: string): void;
   prepare(sql: string): SqlStatement;
   close(): void;
@@ -301,6 +303,9 @@ export function wrapMutationTrackingDatabase(
   };
 
   const wrapped: SqlDatabase = {
+    get isTransaction(): boolean {
+      return (db as SqlDatabase).isTransaction === true;
+    },
     exec(sql: string): void {
       db.exec(sql);
       if (isMutatingExecSql(sql)) notify();

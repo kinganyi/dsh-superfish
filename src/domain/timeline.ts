@@ -164,3 +164,65 @@ export function measureAll(tasks: readonly TimelineTaskInput[]): Map<string | nu
   out.set(null, root);
   return out;
 }
+
+/**
+ * Combine multiple independent root measures (for example, several DSH timeline trees
+ * attached to one session) into the single `TimelineMeasure` shape stored on
+ * `sf_sessions.timeline_summary_json`. Leaf counts and titles are summed; progress and
+ * bucket fractions are weighted by each tree's leaf count so summaries stay compatible
+ * with `computeHonestProgress`.
+ */
+export function aggregateTimelineMeasures(
+  measures: ReadonlyArray<TimelineMeasure | null | undefined>,
+): TimelineMeasure {
+  const valid = measures.filter(
+    (m): m is TimelineMeasure =>
+      m !== null
+      && m !== undefined
+      && Number.isFinite(m.totalLeaves)
+      && m.totalLeaves > 0
+      && typeof m.progress === "number"
+      && m.parts !== null
+      && typeof m.parts === "object",
+  );
+  const parts: Record<"done" | "active" | "pending" | "blocked", { fraction: number; leaves: number; titles: string[] }> = {
+    done: { fraction: 0, leaves: 0, titles: [] },
+    active: { fraction: 0, leaves: 0, titles: [] },
+    pending: { fraction: 0, leaves: 0, titles: [] },
+    blocked: { fraction: 0, leaves: 0, titles: [] },
+  };
+  if (valid.length === 0) {
+    return { progress: 0, status: "pending", totalLeaves: 0, parts };
+  }
+
+  const totalLeaves = valid.reduce((sum, m) => sum + m.totalLeaves, 0);
+  let progress = 0;
+  for (const m of valid) {
+    const weight = m.totalLeaves / totalLeaves;
+    progress += Math.max(0, Math.min(1, m.progress)) * weight;
+    for (const key of ["done", "active", "pending", "blocked"] as const) {
+      const slice = m.parts[key];
+      if (!slice || typeof slice !== "object") continue;
+      parts[key].fraction += Math.max(0, Number.isFinite(slice.fraction) ? slice.fraction : 0) * weight;
+      parts[key].leaves += Number.isFinite(slice.leaves) ? Math.max(0, slice.leaves) : 0;
+      if (Array.isArray(slice.titles)) parts[key].titles.push(...slice.titles);
+    }
+  }
+
+  const statuses = valid.map((m) => m.status);
+  const status: TimelineTaskStatus = statuses.every((s) => s === "done")
+    ? "done"
+    : statuses.some((s) => s === "blocked")
+      ? "blocked"
+      : statuses.some((s) => s === "active" || s === "done")
+        ? "active"
+        : statuses.every((s) => s === "paused")
+          ? "paused"
+          : "pending";
+  return {
+    progress: Math.max(0, Math.min(1, progress)),
+    status,
+    totalLeaves,
+    parts,
+  };
+}
