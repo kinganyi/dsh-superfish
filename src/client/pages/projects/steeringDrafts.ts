@@ -11,6 +11,32 @@ import type { ChatDraft } from "./ChatComposer.tsx";
 
 const STORAGE_PREFIX = "superfish.steeringDraft.v2:";
 const memory = new Map<string, ChatDraft>();
+const listeners = new Set<(projectKey: string, roomId: string) => void>();
+
+function notifyDraftChange(projectKey: string, roomId: string): void {
+  for (const listener of [...listeners]) {
+    try {
+      listener(projectKey, roomId);
+    } catch {
+      // A listener must never break the persistence path.
+    }
+  }
+}
+
+/**
+ * Subscribe to durable draft writes/clears (including those made by another
+ * mounted SteeringConsole instance for the same project). This keeps a
+ * remounted composer in sync when an in-flight send started before a project
+ * switch resolves and clears the stored draft.
+ */
+export function subscribeSteeringDraftChanges(
+  listener: (projectKey: string, roomId: string) => void,
+): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
 
 function storageKey(projectKey: string, roomId: string): string {
   return STORAGE_PREFIX + projectKey + ":" + roomId;
@@ -71,12 +97,7 @@ export function saveSteeringDraft(projectKey: string, roomId: string, draft: Cha
   if (!projectKey || !roomId) return;
   const key = storageKey(projectKey, roomId);
   if (!draft.body && draft.attachments.length === 0 && !draft.reply) {
-    memory.delete(key);
-    try {
-      if (typeof sessionStorage !== "undefined") sessionStorage.removeItem(key);
-    } catch {
-      // Storage may be unavailable (private mode/quota); the in-memory copy is already cleared.
-    }
+    clearSteeringDraft(projectKey, roomId);
     return;
   }
   memory.set(key, draft);
@@ -91,4 +112,18 @@ export function saveSteeringDraft(projectKey: string, roomId: string, draft: Cha
   } catch {
     // Module memory still restores the draft across panel/tab unmounts in this renderer.
   }
+  notifyDraftChange(projectKey, roomId);
+}
+
+/** Remove a persisted draft from both module memory and sessionStorage. */
+export function clearSteeringDraft(projectKey: string, roomId: string): void {
+  if (!projectKey || !roomId) return;
+  const key = storageKey(projectKey, roomId);
+  memory.delete(key);
+  try {
+    if (typeof sessionStorage !== "undefined") sessionStorage.removeItem(key);
+  } catch {
+    // Storage may be unavailable (private mode/quota); the in-memory copy is already cleared.
+  }
+  notifyDraftChange(projectKey, roomId);
 }

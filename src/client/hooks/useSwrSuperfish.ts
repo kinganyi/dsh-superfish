@@ -16,6 +16,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { fetchSuperfish } from "../api.ts";
 import {
+  barrierSuperfishCache,
+  dropSuperfishCache,
   peekSuperfishCache,
   resolveSuperfishStaleTimeMs,
   subscribeSuperfishCache,
@@ -79,6 +81,8 @@ export function useSwrSuperfish<T>(
   const mountedRef = useRef<boolean>(true);
   /** Newest cache entry already rendered, used to adopt external writes. */
   const appliedAtRef = useRef<number>(state.path === path ? state.fetchedAt : 0);
+  const stateRef = useRef(state);
+  stateRef.current = state;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -114,16 +118,23 @@ export function useSwrSuperfish<T>(
     if (!mountedRef.current || seq !== seqRef.current) return;
     setValidating(false);
     if (res.ok) {
+      const fetchedAt = Date.now();
       setError(null);
-      appliedAtRef.current = Date.now();
-      setState({ path, data: res.data, fetchedAt: Date.now(), ts: res.ts });
+      appliedAtRef.current = fetchedAt;
+      setState({ path, data: res.data, fetchedAt, ts: res.ts });
     } else {
       setError({ code: res.code, message: res.message });
     }
   }, [path, timeoutMs]);
 
-  // A different resource must never inherit the previous error message.
+  // A different resource must never inherit the previous error message, and
+  // its cache entries must be compared against its own watermark — not the
+  // previous path's (possibly much newer) timestamp. Use the watermark of the
+  // payload this render actually shows for the new path: the cached entry on a
+  // cold path switch, or the already-held state when returning to the path it
+  // still belongs to (which may itself be older than the cache now).
   useEffect(() => {
+    appliedAtRef.current = current.fetchedAt;
     setError(null);
   }, [path]);
 
@@ -133,12 +144,13 @@ export function useSwrSuperfish<T>(
     const entry = peekSuperfishCache<T>(path);
     if (entry && entry.fetchedAt > appliedAtRef.current) {
       // Another page (or a direct `fetchSuperfish` call) already refreshed this
-      // key while we were hidden — adopt it instead of issuing a duplicate GET.
+      // key while we were hidden — adopt it instead of issuing a duplicate GET,
+      // but still revalidate it below when it is already past its freshness TTL.
       applyEntry(path, entry);
-      return;
     }
-    const stale = !entry || Date.now() - entry.fetchedAt > staleTimeMs;
-    if (stale) void run();
+    const latest = peekSuperfishCache<T>(path);
+    const fresh = latest !== undefined && Date.now() - latest.fetchedAt <= staleTimeMs;
+    if (!fresh) void run();
   }, [applyEntry, enabled, path, run, staleTimeMs]);
 
   // Domain invalidation → silent revalidate (data stays on screen meanwhile).
@@ -176,21 +188,31 @@ export function useSwrSuperfish<T>(
 
   const mutate = useCallback(
     (next: T | null | SwrUpdater<T>): void => {
-      setState((previous) => {
-        const base = previous.path === path ? previous : readState<T>(path);
-        const value =
-          typeof next === "function" ? (next as SwrUpdater<T>)(base.data) : (next as T | null);
-        if (value !== null) {
-          writeSuperfishCache<T>(path, {
-            data: value,
-            ts: "",
-            fetchedAt: Date.now(),
-            durationMs: 0,
-          });
-        }
-        appliedAtRef.current = Date.now();
-        return { path, data: value, fetchedAt: Date.now(), ts: "" };
-      });
+      const previous = stateRef.current;
+      const base = previous.path === path ? previous : readState<T>(path);
+      const value =
+        typeof next === "function" ? (next as SwrUpdater<T>)(base.data) : (next as T | null);
+      const fetchedAt = Date.now();
+      if (value === null) {
+        // Clearing must also drop the durable cache entry; otherwise a remount
+        // or another surface would resurrect the value that was just cleared.
+        dropSuperfishCache(path);
+      } else {
+        // A GET already in flight for this key must not overwrite the
+        // optimistic value (or be reused by the next surface asking for it).
+        barrierSuperfishCache(path);
+        writeSuperfishCache<T>(path, {
+          data: value,
+          ts: "",
+          fetchedAt,
+          durationMs: 0,
+        });
+      }
+      // Optimistic state wins over any read that was already in flight.
+      seqRef.current += 1;
+      setValidating(false);
+      appliedAtRef.current = fetchedAt;
+      if (mountedRef.current) setState({ path, data: value, fetchedAt, ts: "" });
     },
     [path],
   );
@@ -202,7 +224,8 @@ export function useSwrSuperfish<T>(
   return {
     data: current.data,
     error,
-    isLoading: current.data === null,
+    // A failed request with no cached data is settled, not loading forever.
+    isLoading: current.data === null && validating,
     isValidating: validating,
     fetchedAt: current.fetchedAt,
     ts: current.ts,

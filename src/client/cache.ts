@@ -37,6 +37,19 @@ const cacheEntries = new Map<string, SuperfishCacheEntry<unknown>>();
 /** Shared GET promises, keyed by request path (query string included). */
 const inFlight = new Map<string, Promise<unknown>>();
 
+/**
+ * Monotonic generation counter for the renderer cache. A write mutation bumps
+ * it before dropping cache entries and in-flight reads, so a GET that was
+ * already in flight before the write can never write its stale payload back
+ * with a fresh timestamp.
+ */
+let cacheEpoch = 0;
+
+/** Current cache generation; captured by `fetchSuperfish` before a GET awaits. */
+export function superfishCacheEpoch(): number {
+  return cacheEpoch;
+}
+
 /** Per-path change subscribers (used by `useSwrSuperfish`). */
 const cacheListeners = new Map<string, Set<() => void>>();
 
@@ -92,10 +105,24 @@ export function writeSuperfishCache<T>(path: string, entry: SuperfishCacheEntry<
 }
 
 export function dropSuperfishCache(path: string): void {
+  cacheEpoch += 1;
+  inFlight.delete(path);
   cacheEntries.delete(path);
 }
 
+/**
+ * Start a new cache generation for `path` and detach any GET already in
+ * flight for it, without deleting the current entry. Used before an
+ * optimistic write so a pre-write response can neither be shared nor stored.
+ */
+export function barrierSuperfishCache(path: string): void {
+  cacheEpoch += 1;
+  inFlight.delete(path);
+}
+
 export function clearSuperfishCache(): void {
+  cacheEpoch += 1;
+  inFlight.clear();
   cacheEntries.clear();
 }
 
@@ -281,7 +308,7 @@ interface MutationDomainRule {
 const MUTATION_DOMAIN_RULES: readonly MutationDomainRule[] = [
   {
     resources: ["projects", "rooms", "sessions", "key-results", "streams", "goals"],
-    invalidate: ["/projects", "/rooms", "/sessions", "/key-results", "/overview"],
+    invalidate: ["/projects", "/rooms", "/sessions", "/key-results", "/overview", "/stations"],
   },
   {
     resources: ["bots", "functions"],
@@ -309,7 +336,7 @@ const MUTATION_DOMAIN_RULES: readonly MutationDomainRule[] = [
   },
   {
     resources: ["corpus", "storage"],
-    invalidate: ["/corpus", "/storage", "/overview"],
+    invalidate: ["/corpus", "/storage", "/overview", "/vault"],
   },
   {
     resources: ["attention", "notify"],
@@ -342,8 +369,14 @@ export function resolveSuperfishInvalidationPrefixes(path: string): readonly str
  */
 export function invalidateSuperfishByMutation(path: string): readonly string[] {
   const prefixes = resolveSuperfishInvalidationPrefixes(path);
+  cacheEpoch += 1;
   const touched = new Set<string>();
 
+  // A read started before this write must not be reused by a subscriber's
+  // revalidation, nor be allowed to repopulate the cache afterwards.
+  for (const key of [...inFlight.keys()]) {
+    if (prefixes.some((prefix) => keyMatchesPrefix(key, prefix))) inFlight.delete(key);
+  }
   for (const key of [...cacheEntries.keys()]) {
     if (prefixes.some((prefix) => keyMatchesPrefix(key, prefix))) {
       cacheEntries.delete(key);
@@ -361,6 +394,8 @@ export function invalidateSuperfishByMutation(path: string): readonly string[] {
 
 /** Force every live subscriber of `path` to revalidate (used after in-place mutations). */
 export function notifySuperfishCachePath(path: string): void {
+  cacheEpoch += 1;
+  inFlight.delete(path);
   if (cacheEntries.has(path)) cacheEntries.delete(path);
   notifySuperfishCache(path);
 }

@@ -1110,6 +1110,53 @@ export class M2BotsFunctionsStore {
     return { ok: true, writer: this.getActiveWriter(botId)! };
   }
 
+  /**
+   * Release the active single-writer lease without granting it to a successor.
+   * `fromSessionUid` must still match the holder: a stale panel action must not
+   * release a lease that has just been transferred elsewhere. No new active
+   * row is inserted — the partial unique index stays free for the next real
+   * session to acquire. The historical terminal status value is reused because
+   * `sf_bot_writers.status` only allows ('active','transferred_out'); the
+   * release is recorded in `released_at` / `release_reason`.
+   */
+  releaseBotWriter(botId: string, fromSessionUid: string, reason: string): {
+    readonly ok: true;
+    readonly writer: BotWriterView;
+  } | {
+    readonly ok: false;
+    readonly code: string;
+    readonly message: string;
+  } {
+    const current = this.getActiveWriter(botId);
+    if (!current) {
+      return {
+        ok: false,
+        code: "BOT_WRITER_NOT_HELD",
+        message: `BOT ${botId} 当前没有活跃的单写者租约`,
+      };
+    }
+    if (!fromSessionUid || current.sessionUid !== fromSessionUid) {
+      return {
+        ok: false,
+        code: "BOT_WRITER_NOT_HOLDER",
+        message: `会话 ${fromSessionUid} 并非 BOT ${botId} 的当前活跃单写者`,
+      };
+    }
+    const now = nowIso();
+    const releaseReason = reason.trim() || "owner_panel_release";
+    this.db
+      .prepare(
+        `UPDATE sf_bot_writers
+         SET status = 'transferred_out', released_at = ?, release_reason = ?
+         WHERE writer_id = ? AND status = 'active'`,
+      )
+      .run(now, releaseReason, current.writerId);
+    return {
+      ok: true,
+      writer: { ...current, status: "transferred_out", releasedAt: now, releaseReason },
+    };
+  }
+
   // ── Mount / Unmount BOT x Function ────────────────────────────────────────
 
   mountBotFunction(botId: string, functionId: string, note: string, actorId: string): boolean {

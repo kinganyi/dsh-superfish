@@ -16,7 +16,19 @@ import { ChatComposer, emptyDraft, type ChatDraft, type DraftPatch } from "./Cha
 import { ChatMessage, shortThreadTag } from "./ChatMessage.tsx";
 import { roomSessionLinkState } from "./roomSessionLinks.ts";
 import { steeringStyles } from "./steeringStyles.ts";
-import { hasSteeringDraftContent, loadSteeringDraft, saveSteeringDraft } from "./steeringDrafts.ts";
+import {
+  clearSteeringDraft,
+  hasSteeringDraftContent,
+  loadSteeringDraft,
+  saveSteeringDraft,
+  subscribeSteeringDraftChanges,
+} from "./steeringDrafts.ts";
+import {
+  runSteeringSendOnce,
+  steeringDraftSignature,
+  steeringPayloadSignature,
+  steeringRoomFlightKey,
+} from "./steeringSend.ts";
 
 function threadOf(message: RoomMessageDto) {
   return message.threadId || message.messageId;
@@ -103,6 +115,9 @@ export function SteeringConsole(props: {
   const [submittingRoom, setSubmittingRoom] = useState(false);
   const [createError, setCreateError] = useState("");
   const [threadFilter, setThreadFilter] = useState<{ room: string; id: string } | null>(null);
+  const draftsRef = useRef<Readonly<Record<string, ChatDraft>>>(drafts);
+  const aliveRef = useRef(true);
+  const sendingRef = useRef(false);
   const chatRef = useRef<HTMLElement>(null);
   const focusToggleRef = useRef<HTMLButtonElement>(null);
   const wasFocusedRef = useRef(props.focus);
@@ -127,6 +142,31 @@ export function SteeringConsole(props: {
         .sort((a, b) => (a.role === b.role ? (a.streamName ?? "").localeCompare(b.streamName ?? "", "zh-CN") : a.role === "pm" ? -1 : 1)),
     [props.memberships],
   );
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  // Another mounted SteeringConsole for this project may finish an in-flight
+  // send and clear the durable draft after we remounted. Re-sync from storage
+  // so a project switch back never re-displays an already-sent message.
+  useEffect(() => subscribeSteeringDraftChanges((changedProjectKey) => {
+    if (changedProjectKey !== props.projectKey) return;
+    const previous = draftsRef.current;
+    const next: Record<string, ChatDraft> = {};
+    let changed = false;
+    for (const item of props.rooms) {
+      const saved = loadSteeringDraft(props.projectKey, item.roomId);
+      if (saved) next[item.roomId] = saved;
+      if (JSON.stringify(saved ?? null) !== JSON.stringify(previous[item.roomId] ?? null)) changed = true;
+    }
+    if (!changed) return;
+    draftsRef.current = next;
+    setDrafts(next);
+  }), [props.projectKey, props.rooms]);
 
   // The focus layer is the same SteeringConsole, only re-composed by CSS. The
   // room, drafts, composer instance and scroll hook above are never remounted.
@@ -194,12 +234,13 @@ export function SteeringConsole(props: {
   });
 
   function update(patch: DraftPatch) {
-    setDrafts(all => {
-      const current = all[roomId] ?? loadSteeringDraft(props.projectKey, roomId) ?? emptyDraft;
-      const next = { ...current, ...(typeof patch === "function" ? patch(current) : patch) };
-      saveSteeringDraft(props.projectKey, roomId, next);
-      return { ...all, [roomId]: next };
-    });
+    // Persist first, outside any setState updater: React may replay or skip
+    // updaters (StrictMode / unmount), and side effects there are not reliable.
+    const current = draftsRef.current[roomId] ?? loadSteeringDraft(props.projectKey, roomId) ?? emptyDraft;
+    const next = { ...current, ...(typeof patch === "function" ? patch(current) : patch) };
+    draftsRef.current = { ...draftsRef.current, [roomId]: next };
+    setDrafts(draftsRef.current);
+    saveSteeringDraft(props.projectKey, roomId, next);
   }
 
   async function createRoom() {
@@ -226,32 +267,67 @@ export function SteeringConsole(props: {
     }
   }
 
+  /**
+   * Clear the durable + in-memory draft for the exact room the message was
+   * sent from, without depending on this component instance still being
+   * mounted. If the owner typed something else meanwhile, keep the newer text.
+   */
+  function clearSentDraft(originProjectKey: string, originRoomId: string, snapshotSignature: string): void {
+    const stored = loadSteeringDraft(originProjectKey, originRoomId);
+    const stateDraft = draftsRef.current[originRoomId];
+    const storedMatches = stored === undefined || steeringDraftSignature(stored) === snapshotSignature;
+    const stateMatches = stateDraft === undefined || steeringDraftSignature(stateDraft) === snapshotSignature;
+    if (!storedMatches || !stateMatches) return;
+    clearSteeringDraft(originProjectKey, originRoomId);
+    if (!aliveRef.current || draftsRef.current[originRoomId] === undefined) return;
+    const next = { ...draftsRef.current };
+    delete next[originRoomId];
+    draftsRef.current = next;
+    setDrafts(next);
+  }
+
   async function send() {
-    const { body, recipient, attachments, reply } = draft;
-    if (!roomId || sending || (!body.trim() && !attachments.length) || attachments.some(att => !att.dataUrl)) return;
+    const draftSnapshot = draft;
+    const { body, recipient, attachments, reply } = draftSnapshot;
+    if (!roomId || sendingRef.current || (!body.trim() && !attachments.length) || attachments.some(att => !att.dataUrl)) return;
+    // Capture the origin before awaiting: switching projects unmounts this
+    // instance, and the eventual success must still clear this exact draft.
+    const originProjectKey = props.projectKey;
+    const originRoomId = roomId;
+    const originMain = main;
+    const originThreadId = threadId;
     // Human steering messages are plain broadcasts: the server defaults the category to broadcast.
     const payload: Record<string, unknown> = { body: body.trim() || "（图片）" };
     if (attachments.length) payload.attachments = attachments;
-    if (main) {
+    if (originMain) {
       if (reply) payload.threadId = reply.threadId;
       if (recipient !== "default") payload.mentions = [recipient];
       if (recipient === "none") payload.deliveryMode = "record_only";
     }
-    const path = main ? "/projects/" + encodeURIComponent(props.projectKey) + "/steering/post"
-      : "/rooms/" + encodeURIComponent(roomId) + "/messages";
+    const path = originMain ? "/projects/" + encodeURIComponent(originProjectKey) + "/steering/post"
+      : "/rooms/" + encodeURIComponent(originRoomId) + "/messages";
+    const snapshotSignature = steeringDraftSignature(draftSnapshot);
+    sendingRef.current = true;
     setSending(true);
     try {
-      const res = await fetchSuperfish<RoomMessageDto>(path, jsonRequestInit(payload));
+      // Shares an already in-flight POST for the same room + payload (rapid
+      // double submit, or re-entering the project before the first reply lands).
+      const res = await runSteeringSendOnce(
+        steeringRoomFlightKey(originProjectKey, originRoomId),
+        steeringPayloadSignature(payload),
+        () => fetchSuperfish<RoomMessageDto>(path, jsonRequestInit(payload)),
+      );
       if (!res.ok) {
         update({ error: "消息发送失败：" + res.message });
         return;
       }
-      update({ body: "", reply: null, attachments: [], error: "" });
-      if (threadId && threadId !== reply?.threadId) setThreadFilter(null);
+      clearSentDraft(originProjectKey, originRoomId, snapshotSignature);
+      if (originThreadId && originThreadId !== reply?.threadId) setThreadFilter(null);
       scroll.jump();
-      await Promise.all([props.onMessagesChanged(), main && props.onProjectChanged()]);
+      await Promise.all([props.onMessagesChanged(), originMain && props.onProjectChanged()]);
     } finally {
-      setSending(false);
+      sendingRef.current = false;
+      if (aliveRef.current) setSending(false);
     }
   }
 

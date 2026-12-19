@@ -829,6 +829,9 @@ export interface StoragePort {
   takeoverBotWriter(botId: string, toSessionUid: string, reason: string, force?: boolean, ttlMs?: number):
     | { readonly ok: true; readonly writer: BotWriterView }
     | { readonly ok: false; readonly code: string; readonly message: string };
+  releaseBotWriter(botId: string, fromSessionUid: string, reason: string):
+    | { readonly ok: true; readonly writer: BotWriterView }
+    | { readonly ok: false; readonly code: string; readonly message: string };
   mountBotFunction(botId: string, functionId: string, note: string, actorId: string): boolean;
   unmountBotFunction(botId: string, functionId: string, actorId: string): boolean;
 

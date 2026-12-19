@@ -16,6 +16,7 @@ import {
   peekSuperfishInflight,
   releaseSuperfishInflight,
   resolveSuperfishTimeoutMs,
+  superfishCacheEpoch,
   trackSuperfishInflight,
   writeSuperfishCache,
 } from "./cache.ts";
@@ -1505,15 +1506,21 @@ export async function fetchSuperfish<T>(
   }
 
   const task = (async (): Promise<FetchResult<T>> => {
+    // Capture the cache generation before awaiting. A successful write bumps
+    // the epoch while this read is in flight; its (now stale) response must
+    // not be cached as if it were read after the write.
+    const epoch = superfishCacheEpoch();
     const result = await executeSuperfishRequest<T>(path, requestInit, explicitTimeoutMs);
     if (result.ok) {
       if (isReadRequest) {
-        writeSuperfishCache<T>(path, {
-          data: result.data,
-          ts: result.ts,
-          fetchedAt: Date.now(),
-          durationMs: result.durationMs,
-        });
+        if (superfishCacheEpoch() === epoch) {
+          writeSuperfishCache<T>(path, {
+            data: result.data,
+            ts: result.ts,
+            fetchedAt: Date.now(),
+            durationMs: result.durationMs,
+          });
+        }
       } else {
         invalidateSuperfishByMutation(path);
       }

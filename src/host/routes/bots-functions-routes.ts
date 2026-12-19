@@ -292,6 +292,18 @@ export async function tryHandleBotsFunctionsRoutes(rctx: RouteContext): Promise<
       );
       return true;
     }
+    if (seg[3] === "release") {
+      await rctx.respondDomain(
+        deps.engine.releaseWriter(
+          seg[1]!,
+          String(b.fromSessionUid ?? ""),
+          String(b.reason ?? ""),
+          actor,
+          rctx.panelAttribution(isOwner, actor),
+        ),
+      );
+      return true;
+    }
   }
 
   if (method === "GET" && subpath === "/functions") {

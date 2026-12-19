@@ -7449,6 +7449,63 @@ export class SuperfishEngine {
     }
   }
 
+  /**
+   * Owner Gate: release the active single-writer lease without handing it to
+   * another session. The predecessor session is recorded truthfully; no fake
+   * session identity and no successor lease is ever inserted.
+   */
+  releaseWriter(
+    botId: string,
+    fromSessionUid: string,
+    reason: string,
+    actorId: string,
+    options?: CallAttributionOptions,
+  ): DomainResult<BotWriterView> {
+    const attr = resolveAttributionEnvelope({
+      actorKind: options?.actorKind ?? "human",
+      actorId,
+      recordedBy: "panel:bots",
+      override: options?.attribution,
+    });
+    const attrCheck = validateAttributionEnvelope(attr);
+    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    const releaseReason = reason.trim() || "owner_panel_release";
+    try {
+      const res = this.storage.runControlTx(() => {
+        const released = this.storage.releaseBotWriter(botId, fromSessionUid, releaseReason);
+        if (!released.ok) return released;
+        const traceId = nextId("trace");
+        const evt = this.storage.appendEvent({
+          type: "bot.writer_released",
+          actor: { kind: attr.actorKind, id: attr.actorId },
+          subject: { kind: "bot", id: botId },
+          payload: { fromSessionUid, reason: releaseReason, releasedAt: released.writer.releasedAt },
+          refs: [{ kind: "bot", id: botId }, { kind: "session", id: fromSessionUid }],
+          traceId,
+        });
+        this.storage.appendAudit({
+          actorKind: attr.actorKind,
+          actorId: attr.actorId,
+          action: "bot.writer.release",
+          targetKind: "bot",
+          targetId: botId,
+          decision: "allow",
+          reason: releaseReason,
+          traceId,
+          eventId: evt.eventId,
+          onBehalfOf: attr.onBehalfOf,
+          recordedBy: attr.recordedBy,
+          delegationRef: attr.delegationRef,
+        });
+        return released;
+      });
+      if (!res.ok) return errResult(res.code, res.message);
+      return okResult(res.writer, [{ kind: "refresh_panel", scope: "bots" }]);
+    } catch (err) {
+      return errResult("BOT_WRITER_RELEASE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   mountBotFunction(
     botId: string,
     functionId: string,
@@ -14182,6 +14239,7 @@ export type EngineForPanel = Pick<
   | "acquireBotWriter"
   | "transferWriter"
   | "takeoverWriter"
+  | "releaseWriter"
   | "mountBotFunction"
   | "unmountBotFunction"
   | "listFunctions"
