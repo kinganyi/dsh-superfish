@@ -154,11 +154,18 @@ function Read-TextUtf8([string]$path) {
 }
 
 function Read-JsonFile([string]$path) {
-  try {
-    $raw = Read-TextUtf8 $path
-    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
-    return ($raw | ConvertFrom-Json)
-  } catch { return $null }
+  # worker.json is rewritten atomically (tmp+rename) on every heartbeat. On Windows a reader can
+  # transiently hit a sharing/delete-pending error while the replacement is in flight; a bounded
+  # retry keeps that from being mistaken for "file missing / worker not alive".
+  for ($attempt = 0; $attempt -lt 5; $attempt++) {
+    if (-not [System.IO.File]::Exists($path)) { return $null }
+    try {
+      $raw = Read-TextUtf8 $path
+      if (-not [string]::IsNullOrWhiteSpace($raw)) { return ($raw | ConvertFrom-Json) }
+    } catch { }
+    Start-Sleep -Milliseconds 30
+  }
+  return $null
 }
 
 function Get-UserProfilePath {

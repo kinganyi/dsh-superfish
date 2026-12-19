@@ -3543,7 +3543,7 @@ await test("T9. PS worker scheduling via fake schtasks: task XML/VBS, idempotent
     // matching asset hash + fresh heartbeat -> no stop/run; worker skipped
     const rC = invokePs({ op: "initialize", ...payload3 }, { SF_FAKE_WORKDIR: workDir3, SF_FAKE_NODEID: nodeId3 });
     ok(rC.ok === true, "T9 asset initC ok");
-    eq(rC.data.ready, true);
+    eq(rC.data.ready, true, `T9 initC ready=true; steps=${JSON.stringify(rC.data.steps)} worker=${JSON.stringify(rC.data.worker)}`);
     eq(rC.data.changed, false, `T9 initC changed=false; steps=${JSON.stringify(rC.data.steps)} scheduler=${JSON.stringify(readScheduler()).slice(0, 1200)}`);
     const wStepC = rC.data.steps.find((s) => s.name === "worker");
     eq(wStepC.status, "skipped");
