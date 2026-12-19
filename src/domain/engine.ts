@@ -861,32 +861,28 @@ export class SuperfishEngine {
       return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
     }
     try {
-      const traceId = nextId("trace");
-      this.storage.runControlTx(() => {
-        this.storage.setSetting(key, value, attr.actorId);
-        const evt = this.storage.appendEvent({
-          type: "settings.updated",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "setting", id: key },
-          payload: { key },
-          refs: [{ kind: "setting", id: key }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "settings.update",
-          targetKind: "setting",
-          targetId: key,
-          decision: "allow",
-          reason: "panel_owner_update",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-      });
+      runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "settings.update",
+            targetKind: "setting",
+            targetId: key,
+            reason: "panel_owner_update",
+          }),
+          event: () => ({
+            type: "settings.updated",
+            subject: { kind: "setting", id: key },
+            payload: { key },
+            refs: [{ kind: "setting", id: key }],
+          }),
+        },
+        () => {
+          this.storage.setSetting(key, value, attr.actorId);
+          return true;
+        },
+      );
       return okResult(
         { key, updatedAt: nowIso() },
         [{ kind: "refresh_panel", scope: "settings" }],
@@ -1152,47 +1148,38 @@ export class SuperfishEngine {
         return errResult("POLICY_DENIED", policyRes.ok ? policyRes.data.reason : policyRes.message);
       }
 
-      const deleted = this.storage.runControlTx(() => {
-        const res = this.storage.deleteProject(projectKey.trim());
-        if (!res) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "project.deleted",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "project", id: res.projectId },
-          payload: {
-            projectId: res.projectId,
-            key: res.key,
-            name: res.name,
-            detachedSessions: res.detachedSessions,
-            removedStreams: res.removedStreams,
-            detachedDocs: res.detachedDocs,
-            removedRoots: res.removedRoots,
-            removedKeyResults: res.removedKeyResults,
-            removedStationTasks: res.removedStationTasks ?? 0,
-            archivedRooms: res.archivedRooms,
-            detachedTickets: res.detachedTickets,
-            memoriesPreserved: true,
-          },
-          refs: [{ kind: "project", id: res.projectId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "project.deleted",
-          targetKind: "project",
-          targetId: res.projectId,
-          decision: "allow",
-          reason: `owner_deleted_project(sessions=${res.detachedSessions},streams=${res.removedStreams},docs=${res.detachedDocs},roots=${res.removedRoots},krs=${res.removedKeyResults},stationTasks=${res.removedStationTasks ?? 0},rooms=${res.archivedRooms},tickets=${res.detachedTickets})`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return res;
-      });
+      const deleted = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (res) => ({
+            action: "project.deleted",
+            targetKind: "project",
+            targetId: res.projectId,
+            reason: `owner_deleted_project(sessions=${res.detachedSessions},streams=${res.removedStreams},docs=${res.detachedDocs},roots=${res.removedRoots},krs=${res.removedKeyResults},stationTasks=${res.removedStationTasks ?? 0},rooms=${res.archivedRooms},tickets=${res.detachedTickets})`,
+          }),
+          event: (res) => ({
+            type: "project.deleted",
+            subject: { kind: "project", id: res.projectId },
+            payload: {
+              projectId: res.projectId,
+              key: res.key,
+              name: res.name,
+              detachedSessions: res.detachedSessions,
+              removedStreams: res.removedStreams,
+              detachedDocs: res.detachedDocs,
+              removedRoots: res.removedRoots,
+              removedKeyResults: res.removedKeyResults,
+              removedStationTasks: res.removedStationTasks ?? 0,
+              archivedRooms: res.archivedRooms,
+              detachedTickets: res.detachedTickets,
+              memoriesPreserved: true,
+            },
+            refs: [{ kind: "project", id: res.projectId }],
+          }),
+        },
+        () => this.storage.deleteProject(projectKey.trim()),
+      );
       if (!deleted) return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
       return okResult(deleted, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -1284,41 +1271,33 @@ export class SuperfishEngine {
         return errResult("POLICY_DENIED", check.ok ? check.data.reason : check.message);
       }
 
-      const added = this.storage.runControlTx(() => {
-        const root = this.storage.addProjectRoot({
-          projectKey: detail.project.key,
-          path: effectivePath,
-          label: params.label,
-          streamId: params.streamId ?? null,
-          addedBy: `${attr.actorKind}:${attr.actorId}`,
-          purpose,
-        });
-        if (!root) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "project.root_added",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "project", id: detail.project.projectId },
-          payload: { rootId: root.rootId, path: root.path, label: root.label, streamId: root.streamId, purpose: root.purpose },
-          refs: [{ kind: "project", id: detail.project.projectId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "project.root.bind",
-          targetKind: "project_root",
-          targetId: root.rootId,
-          decision: "allow",
-          reason: `purpose=${root.purpose}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return root;
-      });
+      const added = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (root) => ({
+            action: "project.root.bind",
+            targetKind: "project_root",
+            targetId: root.rootId,
+            reason: `purpose=${root.purpose}`,
+          }),
+          event: (root) => ({
+            type: "project.root_added",
+            subject: { kind: "project", id: detail.project.projectId },
+            payload: { rootId: root.rootId, path: root.path, label: root.label, streamId: root.streamId, purpose: root.purpose },
+            refs: [{ kind: "project", id: detail.project.projectId }],
+          }),
+        },
+        () =>
+          this.storage.addProjectRoot({
+            projectKey: detail.project.key,
+            path: effectivePath,
+            label: params.label,
+            streamId: params.streamId ?? null,
+            addedBy: `${attr.actorKind}:${attr.actorId}`,
+            purpose,
+          }),
+      );
       if (!added) return errResult("ROOT_ADD_FAILED", "绑定工作目录失败");
 
       return okResult(added, [{ kind: "refresh_panel", scope: "projects" }]);
@@ -1340,24 +1319,19 @@ export class SuperfishEngine {
       override: options?.attribution,
     });
     try {
-      const ok = this.storage.runControlTx(() => {
-        const removed = this.storage.removeProjectRoot(projectKey, rootId);
-        if (!removed) return false;
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "project.root.unbind",
-          targetKind: "project_root",
-          targetId: rootId,
-          decision: "allow",
-          reason: "owner_unbound_directory",
-          traceId: nextId("trace"),
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return true;
-      });
+      const ok = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "project.root.unbind",
+            targetKind: "project_root",
+            targetId: rootId,
+            reason: "owner_unbound_directory",
+          }),
+        },
+        () => (this.storage.removeProjectRoot(projectKey, rootId) ? true : null),
+      );
       if (!ok) return errResult("ROOT_NOT_FOUND", "未找到对应的工作目录绑定");
       return okResult({ removed: true }, [{ kind: "refresh_panel", scope: "projects" }]);
     } catch (err) {
@@ -1583,24 +1557,19 @@ export class SuperfishEngine {
           prevPmSessionUid = pm?.sessionUid ?? null;
         }
       }
-      const updated = this.storage.runControlTx(() => {
-        const proj = this.storage.setProjectGovernance(projectKey, patch);
-        if (!proj) return null;
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "project.governance.update",
-          targetKind: "project",
-          targetId: proj.projectId,
-          decision: "allow",
-          reason: `intercept=${String(proj.leaderQuestionIntercept)}`,
-          traceId: nextId("trace"),
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return proj;
-      });
+      const updated = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (proj) => ({
+            action: "project.governance.update",
+            targetKind: "project",
+            targetId: proj.projectId,
+            reason: `intercept=${String(proj.leaderQuestionIntercept)}`,
+          }),
+        },
+        () => this.storage.setProjectGovernance(projectKey, patch),
+      );
       if (!updated) return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
       if (patch.defaultBotId === null && prevPmSessionUid) {
         this.retireRoleSessionIfUnbound(prevPmSessionUid, "project_pm_cleared");
@@ -7267,34 +7236,25 @@ export class SuperfishEngine {
       if (!policyRes.ok || !policyRes.data.allowed) {
         return errResult("POLICY_DENIED", policyRes.ok ? policyRes.data.reason : policyRes.message);
       }
-      const updated = this.storage.runControlTx(() => {
-        const bot = this.storage.freezeBotAvoid(botId, attr.actorId);
-        if (!bot) return null;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "bot.avoid_frozen",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "bot", id: botId },
-          payload: { botId, activeVersion: bot.activeVersion, irreversible: true },
-          refs: [{ kind: "bot", id: botId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "bot.freeze_avoid",
-          targetKind: "bot",
-          targetId: botId,
-          decision: "allow",
-          reason: "irreversible_human_gate",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return bot;
-      });
+      const updated = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "bot.freeze_avoid",
+            targetKind: "bot",
+            targetId: botId,
+            reason: "irreversible_human_gate",
+          }),
+          event: (bot) => ({
+            type: "bot.avoid_frozen",
+            subject: { kind: "bot", id: botId },
+            payload: { botId, activeVersion: bot.activeVersion, irreversible: true },
+            refs: [{ kind: "bot", id: botId }],
+          }),
+        },
+        () => this.storage.freezeBotAvoid(botId, attr.actorId),
+      );
       if (!updated) return errResult("BOT_NOT_FOUND", `BOT not found: ${botId}`);
       return okResult(updated, [{ kind: "refresh_panel", scope: "bots" }]);
     } catch (err) {
@@ -7362,36 +7322,35 @@ export class SuperfishEngine {
       override: options?.attribution,
     });
     try {
-      const res = this.storage.runControlTx(() => {
-        const transferred = this.storage.transferBotWriter(botId, fromSessionUid, toSessionUid, reason);
-        if (!transferred.ok) return transferred;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "bot.writer_transferred",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "bot", id: botId },
-          payload: { fromSessionUid, toSessionUid, reason },
-          refs: [{ kind: "bot", id: botId }, { kind: "session", id: toSessionUid }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "bot.writer.transfer",
-          targetKind: "bot",
-          targetId: botId,
-          decision: "allow",
-          reason: reason || "explicit_transfer",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return transferred;
-      });
-      if (!res.ok) return errResult(res.code, res.message);
-      return okResult(res.writer, [{ kind: "refresh_panel", scope: "bots" }]);
+      const failure: { current: { readonly code: string; readonly message: string } | null } = { current: null };
+      const writer = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "bot.writer.transfer",
+            targetKind: "bot",
+            targetId: botId,
+            reason: reason || "explicit_transfer",
+          }),
+          event: () => ({
+            type: "bot.writer_transferred",
+            subject: { kind: "bot", id: botId },
+            payload: { fromSessionUid, toSessionUid, reason },
+            refs: [{ kind: "bot", id: botId }, { kind: "session", id: toSessionUid }],
+          }),
+        },
+        () => {
+          const transferred = this.storage.transferBotWriter(botId, fromSessionUid, toSessionUid, reason);
+          if (!transferred.ok) {
+            failure.current = { code: transferred.code, message: transferred.message };
+            return null;
+          }
+          return transferred.writer;
+        },
+      );
+      if (!writer) return errResult(failure.current!.code, failure.current!.message);
+      return okResult(writer, [{ kind: "refresh_panel", scope: "bots" }]);
     } catch (err) {
       return errResult("BOT_WRITER_TRANSFER_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -7432,36 +7391,35 @@ export class SuperfishEngine {
       if (!policyRes.ok || !policyRes.data.allowed) {
         return errResult("POLICY_DENIED", policyRes.ok ? policyRes.data.reason : policyRes.message);
       }
-      const res = this.storage.runControlTx(() => {
-        const taken = this.storage.takeoverBotWriter(botId, toSessionUid, reason, force);
-        if (!taken.ok) return taken;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "bot.writer_taken_over",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "bot", id: botId },
-          payload: { toSessionUid, reason, force },
-          refs: [{ kind: "bot", id: botId }, { kind: "session", id: toSessionUid }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "bot.writer.takeover",
-          targetKind: "bot",
-          targetId: botId,
-          decision: "allow",
-          reason: reason || (force ? "forced_human_takeover" : "expired_takeover"),
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return taken;
-      });
-      if (!res.ok) return errResult(res.code, res.message);
-      return okResult(res.writer, [{ kind: "refresh_panel", scope: "bots" }]);
+      const failure: { current: { readonly code: string; readonly message: string } | null } = { current: null };
+      const writer = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "bot.writer.takeover",
+            targetKind: "bot",
+            targetId: botId,
+            reason: reason || (force ? "forced_human_takeover" : "expired_takeover"),
+          }),
+          event: () => ({
+            type: "bot.writer_taken_over",
+            subject: { kind: "bot", id: botId },
+            payload: { toSessionUid, reason, force },
+            refs: [{ kind: "bot", id: botId }, { kind: "session", id: toSessionUid }],
+          }),
+        },
+        () => {
+          const taken = this.storage.takeoverBotWriter(botId, toSessionUid, reason, force);
+          if (!taken.ok) {
+            failure.current = { code: taken.code, message: taken.message };
+            return null;
+          }
+          return taken.writer;
+        },
+      );
+      if (!writer) return errResult(failure.current!.code, failure.current!.message);
+      return okResult(writer, [{ kind: "refresh_panel", scope: "bots" }]);
     } catch (err) {
       return errResult("BOT_WRITER_TAKEOVER_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -7489,36 +7447,35 @@ export class SuperfishEngine {
     if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
     const releaseReason = reason.trim() || "owner_panel_release";
     try {
-      const res = this.storage.runControlTx(() => {
-        const released = this.storage.releaseBotWriter(botId, fromSessionUid, releaseReason);
-        if (!released.ok) return released;
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "bot.writer_released",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "bot", id: botId },
-          payload: { fromSessionUid, reason: releaseReason, releasedAt: released.writer.releasedAt },
-          refs: [{ kind: "bot", id: botId }, { kind: "session", id: fromSessionUid }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "bot.writer.release",
-          targetKind: "bot",
-          targetId: botId,
-          decision: "allow",
-          reason: releaseReason,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return released;
-      });
-      if (!res.ok) return errResult(res.code, res.message);
-      return okResult(res.writer, [{ kind: "refresh_panel", scope: "bots" }]);
+      const failure: { current: { readonly code: string; readonly message: string } | null } = { current: null };
+      const writer = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "bot.writer.release",
+            targetKind: "bot",
+            targetId: botId,
+            reason: releaseReason,
+          }),
+          event: (released) => ({
+            type: "bot.writer_released",
+            subject: { kind: "bot", id: botId },
+            payload: { fromSessionUid, reason: releaseReason, releasedAt: released.releasedAt },
+            refs: [{ kind: "bot", id: botId }, { kind: "session", id: fromSessionUid }],
+          }),
+        },
+        () => {
+          const released = this.storage.releaseBotWriter(botId, fromSessionUid, releaseReason);
+          if (!released.ok) {
+            failure.current = { code: released.code, message: released.message };
+            return null;
+          }
+          return released.writer;
+        },
+      );
+      if (!writer) return errResult(failure.current!.code, failure.current!.message);
+      return okResult(writer, [{ kind: "refresh_panel", scope: "bots" }]);
     } catch (err) {
       return errResult("BOT_WRITER_RELEASE_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -9877,84 +9834,73 @@ export class SuperfishEngine {
       ];
 
       let tasteTaskId: string | null = null;
-      this.storage.runControlTx(() => {
-        if (res.wasEdited) {
-          const pref = distillEditPreference(originalBody, editedBody);
-          const diffSummary = `已改 ${pref.changedLines} 处，+${pref.addedChars} / -${pref.removedChars} 字`;
-          const tasteTask = this.storage.enqueueAiTask({
-            kind: "taste_distill",
-            scope: res.proposal.scopeId,
+      runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: res.wasEdited ? "evolution.edit_adopt" : "evolution.adopt",
+            targetKind: "admission",
+            targetId: params.proposalId,
+            reason: params.note ?? "human_decision",
+          }),
+          event: () => ({
+            type: res.wasEdited ? "evolution.edit_adopted" : "evolution.adopted",
+            subject: { kind: "admission", id: params.proposalId },
             payload: {
-              scopeId: res.proposal.scopeId,
-              proposalId: params.proposalId,
-              originalTitle,
-              editedTitle,
-              originalBody,
-              editedBody,
-              diffSummary,
-              originalExcerpt: pref.originalExcerpt,
-              editedExcerpt: pref.editedExcerpt,
+              publishedEntryId: res.publishedEntryId,
+              wasEdited: res.wasEdited,
+              signalId: res.signalId,
+              distilledCaseId: res.distilledCaseId,
+              ...(params.admissionNote?.trim() ? { admissionNote: params.admissionNote.trim() } : {}),
+              ...(tasteTaskId ? { tasteTaskId } : {}),
             },
-            estimateUnits: 1,
-          });
-          tasteTaskId = tasteTask.taskId;
-          effects.push({
-            kind: "schedule_ai_task",
-            taskId: tasteTask.taskId,
-            taskKind: "taste_distill",
-          });
-        }
-
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: res.wasEdited ? "evolution.edit_adopted" : "evolution.adopted",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "admission", id: params.proposalId },
-          payload: {
-            publishedEntryId: res.publishedEntryId,
-            wasEdited: res.wasEdited,
-            signalId: res.signalId,
-            distilledCaseId: res.distilledCaseId,
-            ...(params.admissionNote?.trim() ? { admissionNote: params.admissionNote.trim() } : {}),
-            ...(tasteTaskId ? { tasteTaskId } : {}),
-          },
-          refs: [
-            { kind: "admission", id: params.proposalId },
-            { kind: "memory", id: res.publishedEntryId },
+            refs: [
+              { kind: "admission", id: params.proposalId },
+              { kind: "memory", id: res.publishedEntryId },
+            ],
+          }),
+          // v2.9: an adopted proposal publishes a memory entry; record its own four-cell
+          // `memory.written` allow audit (same trace/event as the adoption audit).
+          additionalAudits: () => [
+            {
+              action: "memory.written",
+              targetKind: "memory",
+              targetId: res.publishedEntryId,
+              reason: `scope=${res.proposal.scopeId} kind=${res.proposal.kind} via=admission:${params.proposalId}${res.wasEdited ? " edited" : ""}`,
+            },
           ],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: res.wasEdited ? "evolution.edit_adopt" : "evolution.adopt",
-          targetKind: "admission",
-          targetId: params.proposalId,
-          decision: "allow",
-          reason: params.note ?? "human_decision",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        // v2.9: an adopted proposal publishes a memory entry; record its own four-cell
-        // `memory.written` allow audit (same trace/event as the adoption audit).
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "memory.written",
-          targetKind: "memory",
-          targetId: res.publishedEntryId,
-          decision: "allow",
-          reason: `scope=${res.proposal.scopeId} kind=${res.proposal.kind} via=admission:${params.proposalId}${res.wasEdited ? " edited" : ""}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-      });
+        },
+        () => {
+          if (res.wasEdited) {
+            const pref = distillEditPreference(originalBody, editedBody);
+            const diffSummary = `已改 ${pref.changedLines} 处，+${pref.addedChars} / -${pref.removedChars} 字`;
+            const tasteTask = this.storage.enqueueAiTask({
+              kind: "taste_distill",
+              scope: res.proposal.scopeId,
+              payload: {
+                scopeId: res.proposal.scopeId,
+                proposalId: params.proposalId,
+                originalTitle,
+                editedTitle,
+                originalBody,
+                editedBody,
+                diffSummary,
+                originalExcerpt: pref.originalExcerpt,
+                editedExcerpt: pref.editedExcerpt,
+              },
+              estimateUnits: 1,
+            });
+            tasteTaskId = tasteTask.taskId;
+            effects.push({
+              kind: "schedule_ai_task",
+              taskId: tasteTask.taskId,
+              taskKind: "taste_distill",
+            });
+          }
+          return true;
+        },
+      );
 
       // v2.9 — after a calibration case was distilled (edit_adopt included), maybe auto-enqueue a
       // function_draft task. Invoked after the storage transaction has committed (never inside).
@@ -10000,36 +9946,31 @@ export class SuperfishEngine {
     try {
       const res = this.storage.rejectProposal(params);
       if (!res.ok) return errResult(res.code, res.message);
-      this.storage.runControlTx(() => {
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "evolution.rejected",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "admission", id: params.proposalId },
-          payload: {
-            reason: params.reason,
-            signalId: res.signalId,
-            distilledCaseId: res.distilledCaseId,
-            downgradeLevel: res.downgradeLevel,
-          },
-          refs: [{ kind: "admission", id: params.proposalId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "evolution.reject",
-          targetKind: "admission",
-          targetId: params.proposalId,
-          decision: "deny",
-          reason: params.reason || "human_rejected",
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-      });
+      runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "evolution.reject",
+            targetKind: "admission",
+            targetId: params.proposalId,
+            decision: "deny",
+            reason: params.reason || "human_rejected",
+          }),
+          event: () => ({
+            type: "evolution.rejected",
+            subject: { kind: "admission", id: params.proposalId },
+            payload: {
+              reason: params.reason,
+              signalId: res.signalId,
+              distilledCaseId: res.distilledCaseId,
+              downgradeLevel: res.downgradeLevel,
+            },
+            refs: [{ kind: "admission", id: params.proposalId }],
+          }),
+        },
+        () => true,
+      );
       const rejectEffects: Effect[] = [{ kind: "refresh_panel", scope: "evolution" }];
       if (res.distilledCaseId) {
         const auto = this.maybeEnqueueAutoFunctionDraft(res.proposal.scopeId, res.distilledCaseId);
@@ -10065,22 +10006,29 @@ export class SuperfishEngine {
       override: params.attribution,
     });
     try {
-      const res = this.storage.snoozeProposal(params);
-      if (!res.ok) return errResult(res.code, res.message);
+      const failure: { current: { readonly code: string; readonly message: string } | null } = { current: null };
       // v2.9: snoozing is a human decision too — leave a four-cell `evolution.snooze` audit row.
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: "evolution.snooze",
-        targetKind: "admission",
-        targetId: params.proposalId,
-        decision: "allow",
-        reason: typeof params.reason === "string" && params.reason.trim().length > 0 ? params.reason.trim() : "snoozed",
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
+      const res = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "evolution.snooze",
+            targetKind: "admission",
+            targetId: params.proposalId,
+            reason: typeof params.reason === "string" && params.reason.trim().length > 0 ? params.reason.trim() : "snoozed",
+          }),
+        },
+        () => {
+          const out = this.storage.snoozeProposal(params);
+          if (!out.ok) {
+            failure.current = { code: out.code, message: out.message };
+            return null;
+          }
+          return { signalId: out.signalId, downgradeLevel: out.downgradeLevel };
+        },
+      );
+      if (!res) return errResult(failure.current!.code, failure.current!.message);
       return okResult(
         { signalId: res.signalId, downgradeLevel: res.downgradeLevel },
         [{ kind: "refresh_panel", scope: "evolution" }],
@@ -10178,31 +10126,25 @@ export class SuperfishEngine {
         recordedBy: attr.recordedBy,
       };
       this.storage.setAdmissionAiDelegation(proposal.proposalId, delegation);
-      this.storage.runControlTx(() => {
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "evolution.ai_delegated",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "admission", id: proposal.proposalId },
-          payload: { authorizationId, taskId: task.taskId },
-          refs: [{ kind: "admission", id: proposal.proposalId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "evolution.ai_delegate",
-          targetKind: "admission",
-          targetId: proposal.proposalId,
-          decision: "allow",
-          reason: `owner_authorized_ai_admission_judge:${authorizationId}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: authorizationId,
-        });
-      });
+      runAuditedControlTx(
+        this.storage,
+        {
+          attr: { ...attr, delegationRef: authorizationId },
+          audit: () => ({
+            action: "evolution.ai_delegate",
+            targetKind: "admission",
+            targetId: proposal.proposalId,
+            reason: `owner_authorized_ai_admission_judge:${authorizationId}`,
+          }),
+          event: () => ({
+            type: "evolution.ai_delegated",
+            subject: { kind: "admission", id: proposal.proposalId },
+            payload: { authorizationId, taskId: task.taskId },
+            refs: [{ kind: "admission", id: proposal.proposalId }],
+          }),
+        },
+        () => true,
+      );
       return okResult(
         { authorizationId, taskId: task.taskId, proposal: this.storage.getProposal(proposal.proposalId)! },
         [
@@ -10294,60 +10236,48 @@ export class SuperfishEngine {
           { kind: "invalidate_skills", reason: `evolution_adopted:${params.proposalId}` },
           { kind: "refresh_panel", scope: "evolution" },
         ];
-        this.storage.runControlTx(() => {
-          const traceId = nextId("trace");
-          const evt = this.storage.appendEvent({
-            type: "evolution.adopted",
-            actor: { kind: attr.actorKind, id: attr.actorId },
-            subject: { kind: "admission", id: params.proposalId },
-            payload: {
-              publishedEntryId: res.publishedEntryId,
-              wasEdited: res.wasEdited,
-              signalId: res.signalId,
-              distilledCaseId: res.distilledCaseId,
-              via: "ai_delegated",
-              authorizationId: params.authorizationId,
-              taskId: params.taskId,
-              modelUsed: params.modelUsed ?? null,
-              confidence: params.confidence ?? null,
-              reason,
-            },
-            refs: [
-              { kind: "admission", id: params.proposalId },
-              { kind: "memory", id: res.publishedEntryId },
+        runAuditedControlTx(
+          this.storage,
+          {
+            attr,
+            audit: () => ({
+              action: res.wasEdited ? "evolution.edit_adopt" : "evolution.adopt",
+              targetKind: "admission",
+              targetId: params.proposalId,
+              reason: `ai_delegated:${reason}`,
+            }),
+            event: () => ({
+              type: "evolution.adopted",
+              subject: { kind: "admission", id: params.proposalId },
+              payload: {
+                publishedEntryId: res.publishedEntryId,
+                wasEdited: res.wasEdited,
+                signalId: res.signalId,
+                distilledCaseId: res.distilledCaseId,
+                via: "ai_delegated",
+                authorizationId: params.authorizationId,
+                taskId: params.taskId,
+                modelUsed: params.modelUsed ?? null,
+                confidence: params.confidence ?? null,
+                reason,
+              },
+              refs: [
+                { kind: "admission", id: params.proposalId },
+                { kind: "memory", id: res.publishedEntryId },
+              ],
+            }),
+            // v2.9: AI-delegated adoption also leaves a four-cell `memory.written` allow audit.
+            additionalAudits: () => [
+              {
+                action: "memory.written",
+                targetKind: "memory",
+                targetId: res.publishedEntryId,
+                reason: `scope=${proposal.scopeId} kind=${proposal.kind} via=ai_delegated:${params.authorizationId}${res.wasEdited ? " edited" : ""}`,
+              },
             ],
-            traceId,
-          });
-          this.storage.appendAudit({
-            actorKind: attr.actorKind,
-            actorId: attr.actorId,
-            action: res.wasEdited ? "evolution.edit_adopt" : "evolution.adopt",
-            targetKind: "admission",
-            targetId: params.proposalId,
-            decision: "allow",
-            reason: `ai_delegated:${reason}`,
-            traceId,
-            eventId: evt.eventId,
-            onBehalfOf: attr.onBehalfOf,
-            recordedBy: attr.recordedBy,
-            delegationRef: attr.delegationRef,
-          });
-          // v2.9: AI-delegated adoption also leaves a four-cell `memory.written` allow audit.
-          this.storage.appendAudit({
-            actorKind: attr.actorKind,
-            actorId: attr.actorId,
-            action: "memory.written",
-            targetKind: "memory",
-            targetId: res.publishedEntryId,
-            decision: "allow",
-            reason: `scope=${proposal.scopeId} kind=${proposal.kind} via=ai_delegated:${params.authorizationId}${res.wasEdited ? " edited" : ""}`,
-            traceId,
-            eventId: evt.eventId,
-            onBehalfOf: attr.onBehalfOf,
-            recordedBy: attr.recordedBy,
-            delegationRef: attr.delegationRef,
-          });
-        });
+          },
+          () => true,
+        );
         this.storage.setAdmissionAiDelegation(proposal.proposalId, {
           ...delegation,
           status: "done",
@@ -10385,41 +10315,36 @@ export class SuperfishEngine {
         });
         return errResult(res.code, res.message);
       }
-      this.storage.runControlTx(() => {
-        const traceId = nextId("trace");
-        const evt = this.storage.appendEvent({
-          type: "evolution.rejected",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "admission", id: params.proposalId },
-          payload: {
-            reason,
-            signalId: res.signalId,
-            distilledCaseId: res.distilledCaseId,
-            downgradeLevel: res.downgradeLevel,
-            via: "ai_delegated",
-            authorizationId: params.authorizationId,
-            taskId: params.taskId,
-            modelUsed: params.modelUsed ?? null,
-            confidence: params.confidence ?? null,
-          },
-          refs: [{ kind: "admission", id: params.proposalId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "evolution.reject",
-          targetKind: "admission",
-          targetId: params.proposalId,
-          decision: "deny",
-          reason: `ai_delegated:${reason}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-      });
+      runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "evolution.reject",
+            targetKind: "admission",
+            targetId: params.proposalId,
+            decision: "deny",
+            reason: `ai_delegated:${reason}`,
+          }),
+          event: () => ({
+            type: "evolution.rejected",
+            subject: { kind: "admission", id: params.proposalId },
+            payload: {
+              reason,
+              signalId: res.signalId,
+              distilledCaseId: res.distilledCaseId,
+              downgradeLevel: res.downgradeLevel,
+              via: "ai_delegated",
+              authorizationId: params.authorizationId,
+              taskId: params.taskId,
+              modelUsed: params.modelUsed ?? null,
+              confidence: params.confidence ?? null,
+            },
+            refs: [{ kind: "admission", id: params.proposalId }],
+          }),
+        },
+        () => true,
+      );
       this.storage.setAdmissionAiDelegation(proposal.proposalId, {
         ...delegation,
         status: "done",
@@ -10797,44 +10722,45 @@ export class SuperfishEngine {
       if (verdict.ok && !verdict.data.allowed && verdict.data.layer === "L2_explicit_deny") {
         return errResult("POLICY_DENIED", verdict.data.reason);
       }
-      const created = this.storage.createDestructiveIntent({
-        action: "memory.forget",
-        subjectId: params.subjectId,
-        reason: params.reason,
-        requestedBy: attr.actorId,
-      });
-      if (!created.ok) return errResult(created.code, created.message);
-      const traceId = nextId("trace");
-      this.storage.runControlTx(() => {
-        const evt = this.storage.appendEvent({
-          type: "destructive_intent.created",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "destructive_intent", id: created.intent.intentId },
-          payload: {
-            action: created.intent.action,
-            subjectKind: created.intent.subjectKind,
-            subjectId: created.intent.subjectId,
-            phase: created.intent.phase,
-          },
-          refs: [{ kind: "memory", id: created.intent.subjectId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "destructive.intent.create",
-          targetKind: "destructive_intent",
-          targetId: created.intent.intentId,
-          decision: "allow",
-          reason: `pending proposal only — BOT cannot self-approve (${params.reason || "no reason"})`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-      });
-      return okResult(created.intent, [{ kind: "refresh_panel", scope: "memory" }]);
+      const failure: { current: { readonly code: string; readonly message: string } | null } = { current: null };
+      const created = runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: (intent) => ({
+            action: "destructive.intent.create",
+            targetKind: "destructive_intent",
+            targetId: intent.intentId,
+            reason: `pending proposal only — BOT cannot self-approve (${params.reason || "no reason"})`,
+          }),
+          event: (intent) => ({
+            type: "destructive_intent.created",
+            subject: { kind: "destructive_intent", id: intent.intentId },
+            payload: {
+              action: intent.action,
+              subjectKind: intent.subjectKind,
+              subjectId: intent.subjectId,
+              phase: intent.phase,
+            },
+            refs: [{ kind: "memory", id: intent.subjectId }],
+          }),
+        },
+        () => {
+          const out = this.storage.createDestructiveIntent({
+            action: "memory.forget",
+            subjectId: params.subjectId,
+            reason: params.reason,
+            requestedBy: attr.actorId,
+          });
+          if (!out.ok) {
+            failure.current = { code: out.code, message: out.message };
+            return null;
+          }
+          return out.intent;
+        },
+      );
+      if (!created) return errResult(failure.current!.code, failure.current!.message);
+      return okResult(created, [{ kind: "refresh_panel", scope: "memory" }]);
     } catch (err) {
       return errResult("DESTRUCTIVE_INTENT_CREATE_FAILED", err instanceof Error ? err.message : String(err));
     }
@@ -10942,37 +10868,32 @@ export class SuperfishEngine {
       });
       if (!decided.ok) return errResult(decided.code, decided.message);
 
-      const traceId = nextId("trace");
-      this.storage.runControlTx(() => {
-        const evt = this.storage.appendEvent({
-          type: "destructive_intent.decided",
-          actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "destructive_intent", id: cleanId },
-          payload: {
-            decision: params.decision,
-            phase: decided.intent.phase,
-            subjectId: existing.subjectId,
-            forgot,
-            note: params.note ?? "",
-          },
-          refs: [{ kind: "memory", id: existing.subjectId }],
-          traceId,
-        });
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "destructive.intent.decide",
-          targetKind: "destructive_intent",
-          targetId: cleanId,
-          decision: params.decision === "approve" ? "allow" : "deny",
-          reason: params.note || `destructive_intent_${params.decision}`,
-          traceId,
-          eventId: evt.eventId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-      });
+      runAuditedControlTx(
+        this.storage,
+        {
+          attr,
+          audit: () => ({
+            action: "destructive.intent.decide",
+            targetKind: "destructive_intent",
+            targetId: cleanId,
+            decision: params.decision === "approve" ? "allow" : "deny",
+            reason: params.note || `destructive_intent_${params.decision}`,
+          }),
+          event: () => ({
+            type: "destructive_intent.decided",
+            subject: { kind: "destructive_intent", id: cleanId },
+            payload: {
+              decision: params.decision,
+              phase: decided.intent.phase,
+              subjectId: existing.subjectId,
+              forgot,
+              note: params.note ?? "",
+            },
+            refs: [{ kind: "memory", id: existing.subjectId }],
+          }),
+        },
+        () => true,
+      );
       return okResult(
         { intent: decided.intent, forgot },
         [{ kind: "refresh_panel", scope: "memory" }],
