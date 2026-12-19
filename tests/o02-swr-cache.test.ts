@@ -225,6 +225,35 @@ describe("O-02 cache / useSwrSuperfish regressions", () => {
     await waitFor(() => expect(second.result.current.data).toBe("late-network-value"));
   });
 
+  it("mutate(乐观值) 压过在途旧 GET：旧响应不再写回缓存，也不污染后续刷新", async () => {
+    const path = uniquePath("mutate-optimistic");
+    const pending = deferred<FakeFetchResponse>();
+    let gets = 0;
+    const fetchMock = vi.fn(() => {
+      gets += 1;
+      return pending.promise;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { result } = renderHook(() => useSwrSuperfish<string>(path));
+    await waitFor(() => expect(gets).toBe(1));
+    act(() => {
+      result.current.mutate("optimistic-value");
+    });
+    expect(result.current.data).toBe("optimistic-value");
+    expect(peekSuperfishCache<string>(path)?.data).toBe("optimistic-value");
+
+    // The pre-optimistic GET lands late; neither cache nor hook may revert.
+    await act(async () => {
+      pending.resolve(jsonResponse("late-pre-optimistic-read"));
+      await Promise.resolve();
+    });
+    await act(async () => { await Promise.resolve(); });
+    expect(peekSuperfishCache<string>(path)?.data).toBe("optimistic-value");
+    expect(result.current.data).toBe("optimistic-value");
+    expect(result.current.isValidating).toBe(false);
+  });
+
   it("并发 refresh()/在途 GET 共享唯一网络请求（single-flight 去重）", async () => {
     const path = uniquePath("refresh");
     const pending = deferred<FakeFetchResponse>();
