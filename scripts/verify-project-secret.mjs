@@ -3,8 +3,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { createProjectSecretCodec } from "../src/host/project-secret.ts";
+import { pathToFileURL } from "node:url";
+import { PLUGIN_DIR } from "./toolchain.mjs";
+
+const { createProjectSecretCodec } = await import(
+  pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href
+);
 
 const { seal, open, supported, dispose } = createProjectSecretCodec();
 

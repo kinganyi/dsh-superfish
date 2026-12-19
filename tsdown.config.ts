@@ -81,4 +81,25 @@ const corpusWorker: UserConfig = {
   },
 };
 
-export default [host, client, corpusWorker] satisfies UserConfig[];
+/**
+ * Non-shipped test-only artifact (`lib/test-exports.js`, absent from package.json#files).
+ * Exposes pure client view helpers to verification suites without testing `src/*.ts` directly
+ * and without pulling React/client `.d.ts` files into the shipped host bundle.
+ */
+const testExports: UserConfig = {
+  name: `${ID}/test-exports`,
+  entry: { "test-exports": "src/host/test-exports.ts" },
+  outDir: "lib",
+  format: ["esm"],
+  platform: "node",
+  target: "es2024",
+  fixedExtension: false,
+  dts: false,
+  sourcemap: true,
+  clean: false,
+  deps: {
+    neverBundle: [/^@deepseek-ai\//, /^node:/],
+  },
+};
+
+export default [host, client, corpusWorker, testExports] satisfies UserConfig[];

@@ -206,12 +206,10 @@ async function main() {
   );
   // ── Blind-review UX fixes: pure client helpers + wiring assertions ─────────────────────
   {
-    const clientPages = join(PLUGIN_DIR, "src", "client", "pages");
-    const { summarizeOwnerAttention } = await import(pathToFileURL(join(clientPages, "projects", "projectAttention.ts")).href);
-    const { shouldRefreshKrDetail, shouldRefreshProjectDetail } = await import(
-      pathToFileURL(join(clientPages, "projects", "krRefresh.ts")).href
-    );
     const {
+      summarizeOwnerAttention,
+      shouldRefreshKrDetail,
+      shouldRefreshProjectDetail,
       KR_FORMAL_LIFECYCLES,
       KR_VISIBLE_FORMAL_LIFECYCLES,
       formalKrCounts,
@@ -219,10 +217,6 @@ async function main() {
       krCanEditDefinition,
       krCanReopen,
       visibleFormalKrs,
-    } = await import(
-      pathToFileURL(join(clientPages, "projects", "krView.ts")).href
-    );
-    const {
       LEGACY_ADOPT_NOTE,
       buildLegacyAdoptPayload,
       krCanRetire,
@@ -230,11 +224,8 @@ async function main() {
       krDeliveryTarget,
       pendingProposalList,
       submittedDeliveries,
-    } = await import(pathToFileURL(join(clientPages, "projects", "krQuickActions.ts")).href);
-    const { artifactRootRows, defaultSessionWorkspaces } = await import(
-      pathToFileURL(join(clientPages, "projects", "artifactRootsView.ts")).href
-    );
-    const {
+      artifactRootRows,
+      defaultSessionWorkspaces,
       buildPatrolRows,
       closedPatrolReminderKeys,
       patrolGoalRefDisplay,
@@ -244,13 +235,11 @@ async function main() {
       selectOrphanActiveFollowups,
       summarizePatrolView,
       visiblePatrolReminders,
-    } = await import(pathToFileURL(join(clientPages, "projects", "patrolView.ts")).href);
-    const {
       SIGNALS_PAGE_LIMIT,
       SIGNALS_FILTER_DRAIN_MAX_PAGES,
       collectSignalFilterKinds,
       planSignalFilterDrain,
-    } = await import(pathToFileURL(join(clientPages, "evolution", "signalPaging.ts")).href);
+    } = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "test-exports.js")).href);
 
     const patrolPanelSource = readFileSync(join(PLUGIN_DIR, "src/client/pages/projects/PatrolFollowupsPanel.tsx"), "utf8");
     const activitySource = readFileSync(join(PLUGIN_DIR, "src/client/pages/evolution/Activity.tsx"), "utf8");

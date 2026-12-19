@@ -18,14 +18,15 @@ import { pathToFileURL } from "node:url";
 import { PLUGIN_DIR } from "./toolchain.mjs";
 
 const hostBundle = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
-const { SqliteStorage, openSqlite } = hostBundle;
 const {
+  SqliteStorage,
+  openSqlite,
   MigrationForeignKeyError,
   ensureMigrations,
   hasPendingMigrations,
   loadMigrations,
   verifyMigrations,
-} = await import(pathToFileURL(join(PLUGIN_DIR, "src", "storage", "migrator.ts")).href);
+} = hostBundle;
 
 const results = [];
 async function test(name, fn) {

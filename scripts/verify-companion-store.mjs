@@ -1,13 +1,19 @@
 #!/usr/bin/env node
-/** Source-level storage invariants on Node 24+, using only disposable directories. */
+/** Built-artifact storage invariants on Node 24+, using only disposable directories. */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
-import { CompanionStore } from "../src/storage/companion-store.ts";
-import { openSqlite } from "../src/storage/sqlite-engine.ts";
-import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
+import { PLUGIN_DIR } from "./toolchain.mjs";
+
+// The race writers run in worker threads. Never load the full host bundle in a worker: its
+// corpus-worker channel keeps the thread alive and the main thread would wait forever for the
+// worker's `exit` event. The small test-exports artifact carries only the storage primitives.
+const { CompanionStore, openSqlite, SqliteStorage } = isMainThread
+  ? await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href)
+  : await import(pathToFileURL(join(PLUGIN_DIR, "lib", "test-exports.js")).href);
 
 const ask = { text: "请检查灯塔计划", requestId: "key-1" };
 const reply = {

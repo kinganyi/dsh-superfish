@@ -5,13 +5,14 @@ import { spawnSync } from "node:child_process";
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { DesktopChatError, DesktopPresenceExporter, projectPresenceFeed } from "../src/host/desktop-presence.ts";
-import { DshSessionAlerts } from "../src/host/dsh-session-alerts.ts";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const NOW = Date.parse("2026-12-19T04:00:00.000Z");
 const iso = (offsetMs) => new Date(NOW + offsetMs).toISOString();
 const PLUGIN_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
+const { DesktopChatError, DesktopPresenceExporter, projectPresenceFeed, DshSessionAlerts } = await import(
+  pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href
+);
 const SYNTHETIC_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGljLXNpZ25hdHVyZQ";
 const O06_LEAKS = ["json-token-42", "url-password-7", "abc123", "mut-secret-123", "eyJhbGci", "alice", "/home/", "/var/lib", "/etc/", "C:/Users", "private.json", "secret.txt", "secret.conf", "chat-secret"];
 

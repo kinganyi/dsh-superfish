@@ -17,10 +17,24 @@ node scripts/typecheck.mjs            # 类型检查
 node scripts/build.mjs                # 构建 lib/ 并写 build-stamp
 node scripts/build-artifact-check.mjs # 校验产物指纹
 node scripts/boundary-check.mjs       # 架构硬边界
-node scripts/verify-all.mjs           # 全量门禁（46 组验证脚本 × 2 运行时 + Vitest 套件 × 2 运行时 + 9 项共享门禁 = 103 项，双运行时）
+node scripts/verify-all.mjs           # 全量门禁（47 组验证脚本 × 2 运行时 + Vitest 套件 × 2 运行时 + 10 项共享门禁 = 106 项，双运行时）
 ```
 
-单套验证可单独跑，如 `node scripts/verify-v31-kr-governance.mjs`、`node scripts/verify-v24-steering.mjs`。
+单套验证可单独跑，如 `node scripts/verify-v31-kr-governance.mjs`、`node scripts/verify-v24-steering.mjs`。改了共享工具或只影响少数门时，用调度器局部回归（默认仍是串行 fail-fast；子集只标记 subset）：
+
+```sh
+node scripts/verify-all.mjs --list
+node scripts/verify-all.mjs --only typecheck,boundary-check
+node scripts/verify-all.mjs --only verify-m0@system
+node scripts/verify-all.mjs --only typecheck,boundary-check,copy-lint --from boundary-check
+node scripts/verify-all.mjs --only verify-v26-perf@system,verify-vitest@system --keep-going
+```
+
+- `--only a,b`：共享门 id、套件名（匹配两个运行时）或带 `@system` / `@electron` 的 id；空值/未知门名 exit 2。
+- `--from name`：在本次 `--only` 选择（或全量）中定位第一门并包含它续跑；不在选择内即 exit 2。
+- `--keep-going`：失败后继续跑完所选门，最后列出全部失败并返回首个失败的非零退出码；默认首个失败即停，其余记 `not_run`。
+- 每次运行写出 `run-*.json` / `run-*.log` 及 `latest.json` / `latest.log`（默认 `.tmp/verify-all/`，`--out-dir` 可改），含每门 `durationMs`、状态和总计；全量与子集标签分开，子集通过不会写成全量通过。
+- `verify-all-selftest.mjs` 是共享门之一，用假门故障注入自证上述行为；改了调度器请先跑它。
 
 ## 提交前请确认
 

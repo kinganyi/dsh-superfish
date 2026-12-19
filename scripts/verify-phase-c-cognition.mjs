@@ -49,6 +49,7 @@ const {
   createPanelRequestHandler,
   createToolsEngineProxy,
   defaultDecayClassForMemoryKind,
+  ensureMigrations,
   evaluateSixLayerPolicy,
   openSqlite,
   parseVaultMarkdown,
@@ -58,7 +59,6 @@ const {
   syncExistingHostSessions,
   verifyEventChain,
 } = hostBundle;
-const { ensureMigrations } = await import(pathToFileURL(join(PLUGIN_DIR, "src", "storage", "migrator.ts")).href);
 
 // Load REAL DSH 0.3.0-alpha.1 `assertToolDefinition` & `assertSupportedJsonSchema`
 const dshSource = resolveDshSourceRoot();

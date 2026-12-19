@@ -44,7 +44,7 @@ import { PLUGIN_DIR } from "./toolchain.mjs";
 const hostMod = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
 const currentWorkerVersion = (() => {
   try {
-    const src = readFileSync(join(PLUGIN_DIR, "src", "host", "station", "worker.mjs"), "utf8");
+    const src = readFileSync(join(PLUGIN_DIR, "lib", "station-worker.mjs"), "utf8");
     const m = /WORKER_VERSION\s*=\s*["']([^"']+)["']/.exec(src);
     return m && m[1] ? m[1] : "1.0.1";
   } catch {
@@ -877,10 +877,10 @@ await test("T3b. provisioner initialize: R1 patch content/escape, worker asset h
     ok(!p.patchContent.includes("authorization") && !p.patchContent.includes("deepseek-account"), "R1 patch does not enable authorization/deepseek-account");
     eq(p.taskTimeoutMs, 900000);
     eq(p.registerAutostart, true);
-    const workerSource = readFileSync(join(PLUGIN_DIR, "src", "host", "station", "worker.mjs"));
-    eq(sha256Hex(Buffer.from(p.workerSourceBase64, "base64")), sha256Hex(workerSource), "worker asset base64 matches source");
-    eq(p.workerSha256, sha256Hex(workerSource), "worker sha256");
-    eq(p.workerVersion, currentWorkerVersion, "workerVersion parsed dynamically from current worker.mjs");
+    const workerSource = readFileSync(join(PLUGIN_DIR, "lib", "station-worker.mjs"));
+    eq(sha256Hex(Buffer.from(p.workerSourceBase64, "base64")), sha256Hex(workerSource), "worker asset base64 matches built worker artifact");
+    eq(p.workerSha256, sha256Hex(workerSource), "worker sha256 matches built worker artifact");
+    eq(p.workerVersion, currentWorkerVersion, "workerVersion parsed dynamically from built worker artifact");
     ok(!("credentialsContent" in p) && !("password" in p) && !("token" in p) && !("apiKey" in p), "no credential values in initialize payload");
 
     const after = getNode(engine, node.nodeId);
