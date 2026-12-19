@@ -100,7 +100,7 @@ describe("真实 Host 接线（applyForTest + Fake ctx）", () => {
       host.emitGlobal("session/event", session, { type: "session/title", data: { title: "宿主接线标题" } });
       host.emitGlobal("session/event", session, { type: "turn/end", data: { turn: 1, reason: { kind: "completed" } } });
       const completed = handle.sessionAlerts.getAlert("turn:s-host:1");
-      expect(completed).toMatchObject({ kind: "completed", title: "宿主接线标题", cwd: "I:\\host-proj" });
+      expect(completed).toMatchObject({ kind: "completed", title: "宿主接线标题", cwd: "[路径已隐藏]" });
       exporter.refresh();
       const firstSnapshot = await snapshot();
       expect(firstSnapshot.items.map((item) => item.id)).toEqual(["session:turn:s-host:1"]);

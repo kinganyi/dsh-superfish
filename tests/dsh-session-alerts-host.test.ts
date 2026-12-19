@@ -145,7 +145,7 @@ describe("createDshSessionAlertsPlugin 接线", () => {
       id: "turn:s-main:3",
       kind: "completed",
       title: "修复登录",
-      cwd: "I:\\proj",
+      cwd: "[路径已隐藏]",
       turn: 3,
     });
     expect(host.tracker.activeItems()).toHaveLength(1);
@@ -188,7 +188,7 @@ describe("createDshSessionAlertsPlugin 接线", () => {
       id: "turn:s-err:5",
       kind: "error",
       title: "投影标题·错误会话",
-      cwd: "I:\\err",
+      cwd: "[路径已隐藏]",
       revision: 1,
       error: { message: "provider down", source: "agent-error", step: 2 },
     });
