@@ -88,7 +88,8 @@ export interface CorpusIngestClientOptions {
   /**
    * Heavier timeout for maintenance RPCs in ms: a 572 MB cold-volume roll runs VACUUM +
    * integrity_check + SHA-256 in the worker. Applies to `roll_volume` when `rollVolumeTimeoutMs`
-   * is omitted, and to `checkpoint_and_close` / `fold_tools` (defaults 300_000 / 120_000).
+   * is omitted, and to `fold_tools` (default 120_000). When set it also applies to
+   * `checkpoint_and_close`; otherwise that shutdown RPC keeps the ordinary request timeout.
    */
   readonly maintenanceTimeoutMs?: number;
   /** Base backoff before a crashed/timed-out worker is respawned (default 1_000; exponential). */
@@ -161,7 +162,6 @@ const DEFAULT_MAX_QUEUE_SIZE = 256;
 const DEFAULT_MAX_QUEUE_BYTES = 32 * 1024 * 1024;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 const DEFAULT_ROLL_VOLUME_TIMEOUT_MS = 30 * 60_000;
-const DEFAULT_CHECKPOINT_TIMEOUT_MS = 300_000;
 const DEFAULT_FOLD_TOOLS_TIMEOUT_MS = 2 * 60_000;
 const DEFAULT_WORKER_READY_TIMEOUT_MS = 15_000;
 const DEFAULT_WORKER_RESTART_BACKOFF_MS = 1_000;
@@ -775,17 +775,17 @@ export class CorpusIngestClient {
    * Tiered RPC deadlines: ordinary ingest keeps the short guard, while the mandatory cold-volume
    * roll and the other maintenance passes get explicit longer budgets. `rollVolumeTimeoutMs`
    * overrides the roll budget; otherwise an explicit maintenance budget (or the 30-minute default)
-   * governs it. `checkpoint_and_close` and `fold_tools` use the maintenance budget.
+   * governs it. `fold_tools` uses the maintenance budget; `checkpoint_and_close` only uses an
+   * explicit maintenance budget and otherwise keeps the ordinary RPC gear.
    */
   private rpcTimeoutMsFor(action: CorpusWorkerRequest["action"]): number {
     if (action === "roll_volume") {
       return Math.max(this.requestTimeoutMs, this.rollVolumeTimeoutMs);
     }
     if (action === "checkpoint_and_close") {
-      return Math.max(
-        this.requestTimeoutMs,
-        this.maintenanceTimeoutMs ?? DEFAULT_CHECKPOINT_TIMEOUT_MS,
-      );
+      return this.maintenanceTimeoutMs === null
+        ? this.requestTimeoutMs
+        : Math.max(this.requestTimeoutMs, this.maintenanceTimeoutMs);
     }
     if (action === "fold_tools") {
       return Math.max(
