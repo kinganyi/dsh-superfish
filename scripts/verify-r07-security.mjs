@@ -694,7 +694,8 @@ if (process.env.R07_SELF_TEST === "1" && ONLY.length === 0) {
           const fp = join(dir, mutation.file);
           let text = readFileSync(fp, "utf8").replace(/\r\n/g, "\n");
           if (typeof mutation.from === "string") {
-            assert.ok(text.includes(mutation.from), `${label}: mutation anchor missing in ${mutation.file}: ${mutation.from.slice(0, 80)}`);
+            const hits = text.split(mutation.from).length - 1;
+            assert.equal(hits, 1, `${label}: mutation anchor must occur exactly once in ${mutation.file} (found ${hits}): ${mutation.from.slice(0, 80)}`);
             text = text.replace(mutation.from, mutation.to);
           } else {
             const next = mutation.transform(text);
@@ -719,30 +720,32 @@ if (process.env.R07_SELF_TEST === "1" && ONLY.length === 0) {
         {
           label: "m1-path-kind-collapse",
           only: "T1,T4",
-          file: "src/domain/path-utils.ts",
-          from: '  if (parts.kind === "posix") return renderPathParts(parts);',
-          to: '  if (parts.kind === "posix") return renderPathParts(parts).replace(/^\\/+/, "").toLowerCase();',
+          // The suite loads the BUILT bundle, so the bypass must be applied to the bundle
+          // (mutating src/*.ts alone was a no-op and left this self-proof unable to fail).
+          file: "lib/index.js",
+          from: 'if (parts.kind === "posix") return renderPathParts(parts);',
+          to: 'if (parts.kind === "posix") return renderPathParts(parts).replace(/^\\/+/, "").toLowerCase();',
         },
         {
           label: "m2-policy-no-normalization",
           only: "T2,T3",
-          file: "src/domain/executors-policy.ts",
-          from: '    ? value.replace(/[\\s\\u0000-\\u001f\\u007f]+/g, "").toLowerCase()',
-          to: "    ? value.trim()",
+          file: "lib/index.js",
+          from: 'value.replace(/[\\s\\u0000-\\u001f\\u007f]+/g, "").toLowerCase()',
+          to: "value.trim()",
         },
         {
           label: "m3-drop-to-target-key",
           only: "T5",
-          file: "src/domain/presence-scope.ts",
-          from: '  "to",\n  "to_path",',
-          to: '  "to_path",',
+          file: "lib/index.js",
+          from: '\t"to",\n\t"to_path",',
+          to: '\t"to_path",',
         },
         {
           label: "m4-role-bot-fallback-bypass",
           only: "T7",
-          file: "src/domain/project-governance.ts",
-          from: "    if (hostSessionId !== null && isPinnedToOtherSession(byBot)) {",
-          to: "    if (false && hostSessionId !== null && isPinnedToOtherSession(byBot)) {",
+          file: "lib/index.js",
+          from: "if (hostSessionId !== null && isPinnedToOtherSession(byBot)) continue;",
+          to: "if (false && hostSessionId !== null && isPinnedToOtherSession(byBot)) continue;",
         },
         {
           label: "m5-allowlist-add-deleteProject",
@@ -775,9 +778,9 @@ if (process.env.R07_SELF_TEST === "1" && ONLY.length === 0) {
         {
           label: "m9-shell-gate-bypassed",
           only: "T6",
-          file: "src/host/agent-scope-guard.ts",
-          from: "        if (isShellToolName(toolName)) {",
-          to: "        if (false && isShellToolName(toolName)) {",
+          file: "lib/index.js",
+          from: "if (isShellToolName(toolName)) {",
+          to: "if (false && isShellToolName(toolName)) {",
         },
       ];
       for (const mutation of mutations) {

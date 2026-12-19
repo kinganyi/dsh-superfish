@@ -17,7 +17,7 @@ node scripts/typecheck.mjs            # 类型检查
 node scripts/build.mjs                # 构建 lib/ 并写 build-stamp
 node scripts/build-artifact-check.mjs # 校验产物指纹
 node scripts/boundary-check.mjs       # 架构硬边界
-node scripts/verify-all.mjs           # 全量门禁（48 组验证脚本 × 2 运行时 + Vitest 套件 × 2 运行时 + 10 项共享门禁 = 108 项，双运行时）
+node scripts/verify-all.mjs           # 全量门禁（49 组验证脚本 × 2 运行时 + Vitest 套件 × 2 运行时 + 10 项共享门禁 = 110 项，双运行时）
 ```
 
 单套验证可单独跑，如 `node scripts/verify-v31-kr-governance.mjs`、`node scripts/verify-v24-steering.mjs`。改了共享工具或只影响少数门时，用调度器局部回归（默认仍是串行 fail-fast；子集只标记 subset）：
@@ -28,6 +28,7 @@ node scripts/verify-all.mjs --only typecheck,boundary-check
 node scripts/verify-all.mjs --only verify-m0@system
 node scripts/verify-all.mjs --only typecheck,boundary-check,copy-lint --from boundary-check
 node scripts/verify-all.mjs --only verify-v26-perf@system,verify-vitest@system --keep-going
+node scripts/verify-all.mjs --only verify-property-matrix@system --keep-going
 ```
 
 - `--only a,b`：共享门 id、套件名（匹配两个运行时）或带 `@system` / `@electron` 的 id；空值/未知门名 exit 2。

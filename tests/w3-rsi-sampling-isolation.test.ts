@@ -695,21 +695,21 @@ describe("ADR-4 runtime / evolution isolation", () => {
 
     const selfByRpc = extractDshLiveEvent(meta, makeEvent({ source: { kind: "user", rpcId: "sf-9f0c" } }));
     expect(selfByRpc.segments).toHaveLength(0);
-    expect(selfByRpc.skippedReason).toBe("self_referential_superfish");
+    expect(selfByRpc.skippedReason).toBe("self_referential_message");
 
     const selfByRpc2 = extractDshLiveEvent(meta, makeEvent({ source: { kind: "user", rpcId: "sf_abc" } }));
     expect(selfByRpc2.segments).toHaveLength(0);
 
     const selfById = extractDshLiveEvent(meta, makeEvent({ id: "msg_sf_42" }));
     expect(selfById.segments).toHaveLength(0);
-    expect(selfById.skippedReason).toBe("self_referential_superfish");
+    expect(selfById.skippedReason).toBe("self_referential_message");
 
     const selfByDelegationText = extractDshLiveEvent(
       meta,
       makeEvent({}, "[SuperFish 委托续做｜事件驱动，仅发给唯一责任会话，不是群聊广播]\n委托：dlg_1"),
     );
     expect(selfByDelegationText.segments).toHaveLength(0);
-    expect(selfByDelegationText.skippedReason).toBe("self_referential_superfish");
+    expect(selfByDelegationText.skippedReason).toBe("self_referential_message");
 
     const selfByCnBracket = extractDshLiveEvent(meta, makeEvent({}, "【SuperFish 项目推进组消息】\n消息正文"));
     expect(selfByCnBracket.segments).toHaveLength(0);
