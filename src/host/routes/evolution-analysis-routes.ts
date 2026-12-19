@@ -252,6 +252,7 @@ export async function tryHandleEvolutionAnalysisRoutes(rctx: RouteContext): Prom
         actorKind: attr.actorKind,
         actorId: actor,
         note: typeof b.note === "string" ? b.note : undefined,
+        humanApprovalVerified: isOwner,
         attribution: attr.attribution,
       }),
     );

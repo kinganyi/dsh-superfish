@@ -9,7 +9,7 @@
  *  - Executor command validation blocks shell metacharacters before `execFile` is ever called.
  */
 import { nowIso } from "./ids.ts";
-import { hasPathTraversal, normalizeConstraintPathKey } from "./path-utils.ts";
+import { hasPathTraversal, isSameOrSubPathKey, normalizeConstraintPathKey } from "./path-utils.ts";
 
 export type ExecutorKind = "cli_codex" | "cli_kimi" | "cli_claude" | "cli_custom" | "channel_webhook";
 export type ExecutorCwdPolicy = "project_root" | "explicit" | "readonly";
@@ -311,9 +311,49 @@ export interface SixLayerPolicyVerdict {
 }
 
 function isPolicyActive(p: PolicyView, nowIso: string): boolean {
-  if (p.revokedAt !== null) return false;
-  if (p.expiresAt !== null && p.expiresAt <= nowIso) return false;
-  return true;
+  if (typeof p.revokedAt === "string" && p.revokedAt.trim().length > 0) return false;
+  if (p.revokedAt !== null && p.revokedAt !== undefined) return false;
+  if (p.expiresAt === null || p.expiresAt === undefined) return true;
+  const expiresMs = Date.parse(p.expiresAt);
+  const nowMs = Date.parse(nowIso);
+  // Fail-closed on an unparseable expiry timestamp: an ambiguous grant is not active.
+  if (!Number.isFinite(expiresMs)) return false;
+  return expiresMs > (Number.isFinite(nowMs) ? nowMs : Date.now());
+}
+
+// ── Policy identity canonicalization (R-07) ────────────────────────────────────────────────────
+// All policy matching goes through these pure helpers. Both the policy record and the evaluation
+// input are normalized the same way, so whitespace / casing / legacy aliases can never cause an
+// explicit DENY, restricted-tier block or L5 human gate to be skipped.
+function canonicalActorKind(value: unknown): string {
+  const kind = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (kind === "owner" || kind === "user") return "human";
+  return kind;
+}
+
+function canonicalCapability(value: unknown): string {
+  // Capability names are dot-delimited identifiers. Drop all whitespace so " executor . dispatch "
+  // cannot evade the mutating/exec regex or the human-gated capability set.
+  return typeof value === "string"
+    ? value.replace(/[\s\u0000-\u001f\u007f]+/g, "").toLowerCase()
+    : "";
+}
+
+function canonicalScopeKind(value: unknown): string {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+function canonicalScopeId(value: unknown): string {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+function canonicalActorId(value: unknown, actorKind: string): string {
+  let id = typeof value === "string" ? value.trim().toLowerCase() : "";
+  // `human:owner` and `owner` are the same verified human identity for policy matching.
+  if (actorKind === "human" || actorKind === "principal") {
+    id = id.replace(/^human:/, "");
+  }
+  return id;
 }
 
 /**
@@ -350,31 +390,41 @@ function evaluatePolicyConstraints(
     }
   }
 
-  if (Array.isArray(constraints.allowedPaths) && constraints.allowedPaths.length > 0) {
-    const allowedPrefixes = constraints.allowedPaths
-      .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
-      .map((v) => normalizeConstraintPathKey(v.trim()));
-    if (allowedPrefixes.length > 0) {
-      const rawTarget = typeof input.targetPath === "string" ? input.targetPath.trim() : "";
-      if (rawTarget && hasPathTraversal(rawTarget)) {
-        return {
-          ok: false,
-          reason: `目标路径「${input.targetPath}」包含非法父目录穿越段（..）或 NUL 字节，已拒绝`,
-        };
-      }
-      const target = rawTarget ? normalizeConstraintPathKey(rawTarget) : "";
-      if (!target) {
-        return { ok: false, reason: "策略约束 allowedPaths 要求提供目标路径" };
-      }
-      const matched = allowedPrefixes.some(
-        (prefix) => prefix === "*" || target === prefix || target.startsWith(`${prefix}/`),
-      );
-      if (!matched) {
-        return {
-          ok: false,
-          reason: `目标路径「${input.targetPath}」不在策略约束 allowedPaths 允许范围内`,
-        };
-      }
+  // `allowedPaths` is fail-closed whenever the constraint key is present: an empty list, a list of
+  // blanks/placeholders or an invalid target must never silently turn into "unrestricted".
+  if (Object.prototype.hasOwnProperty.call(constraints, "allowedPaths")) {
+    const rawAllowed = constraints.allowedPaths;
+    if (!Array.isArray(rawAllowed) || rawAllowed.length === 0) {
+      return { ok: false, reason: "策略约束 allowedPaths 为空或格式非法，按 fail-closed 原则拒绝" };
+    }
+    const wildcardAllowed = rawAllowed.some((v) => typeof v === "string" && v.trim() === "*");
+    const allowedPrefixes = rawAllowed
+      .filter((v): v is string => typeof v === "string" && v.trim().length > 0 && v.trim() !== "*")
+      .map((v) => normalizeConstraintPathKey(v.trim()))
+      .filter((key) => key.length > 0 && !hasPathTraversal(key));
+    if (!wildcardAllowed && allowedPrefixes.length === 0) {
+      return { ok: false, reason: "策略约束 allowedPaths 没有任何有效路径前缀，按 fail-closed 原则拒绝" };
+    }
+    const rawTarget = typeof input.targetPath === "string" ? input.targetPath.trim() : "";
+    if (!rawTarget) {
+      return { ok: false, reason: "策略约束 allowedPaths 要求提供目标路径" };
+    }
+    if (hasPathTraversal(rawTarget)) {
+      return {
+        ok: false,
+        reason: `目标路径「${input.targetPath}」包含非法父目录穿越段（..）或 NUL 字节，已拒绝`,
+      };
+    }
+    const target = normalizeConstraintPathKey(rawTarget);
+    if (!target) {
+      return { ok: false, reason: "策略约束 allowedPaths 要求提供有效目标路径" };
+    }
+    const matched = wildcardAllowed || allowedPrefixes.some((prefix) => isSameOrSubPathKey(target, prefix));
+    if (!matched) {
+      return {
+        ok: false,
+        reason: `目标路径「${input.targetPath}」不在策略约束 allowedPaths 允许范围内`,
+      };
     }
   }
 
@@ -382,14 +432,28 @@ function evaluatePolicyConstraints(
 }
 
 function matchesPolicy(p: PolicyView, input: SixLayerPolicyInput): boolean {
+  const policySubjectKind = canonicalActorKind(p.subjectKind);
+  const inputActorKind = canonicalActorKind(input.actorKind);
   const subjectKindMatch =
-    p.subjectKind === input.actorKind || (input.actorKind === "human" && p.subjectKind === "principal");
+    policySubjectKind === "*"
+    || policySubjectKind === inputActorKind
+    || (inputActorKind === "human" && policySubjectKind === "principal")
+    || (inputActorKind === "principal" && policySubjectKind === "human");
   if (!subjectKindMatch) return false;
-  if (p.subjectId !== "*" && p.subjectId !== input.actorId) return false;
-  if (p.capability !== "*" && p.capability !== input.capability) return false;
-  const scopeKindMatch = p.scopeKind === "global" || p.scopeKind === input.scopeKind;
+  const policySubjectId = canonicalActorId(p.subjectId, policySubjectKind);
+  const inputActorId = canonicalActorId(input.actorId, inputActorKind);
+  if (policySubjectId !== "*" && policySubjectId !== inputActorId) return false;
+  const policyCapability = canonicalCapability(p.capability);
+  const inputCapability = canonicalCapability(input.capability);
+  if (policyCapability !== "*" && policyCapability !== inputCapability) return false;
+  const policyScopeKind = canonicalScopeKind(p.scopeKind);
+  const inputScopeKind = canonicalScopeKind(input.scopeKind);
+  const scopeKindMatch =
+    policyScopeKind === "global" || policyScopeKind === "*" || policyScopeKind === inputScopeKind;
   if (!scopeKindMatch) return false;
-  if (p.scopeId !== "*" && p.scopeId !== "global" && p.scopeId !== input.scopeId) return false;
+  const policyScopeId = canonicalScopeId(p.scopeId);
+  const inputScopeId = canonicalScopeId(input.scopeId);
+  if (policyScopeId !== "*" && policyScopeId !== "global" && policyScopeId !== inputScopeId) return false;
   return true;
 }
 
@@ -400,7 +464,7 @@ export function policyVeto(
   input: SixLayerPolicyInput,
 ): SixLayerPolicyVerdict | null {
   const now = input.nowIso ?? nowIso();
-  const actorId = input.actorId.trim();
+  const actorId = typeof input.actorId === "string" ? input.actorId.trim() : "";
 
   // Layer 1: Identity sanity — reject empty identity or spoofed `human:` prefix from non-human actors
   if (!actorId) {
@@ -412,7 +476,16 @@ export function policyVeto(
       requiresHumanGate: false,
     };
   }
-  if (input.actorKind !== "human" && /^human:/i.test(actorId)) {
+  if (canonicalCapability(input.capability).length === 0) {
+    return {
+      allowed: false,
+      layer: "L1_identity",
+      reason: "缺少有效的策略能力标识",
+      matchedPolicyId: null,
+      requiresHumanGate: false,
+    };
+  }
+  if (canonicalActorKind(input.actorKind) !== "human" && /^human:/i.test(actorId)) {
     return {
       allowed: false,
       layer: "L1_identity",
@@ -445,11 +518,14 @@ export function evaluateSixLayerPolicy(
   const now = input.nowIso ?? nowIso();
   const veto = policyVeto(policies, { ...input, nowIso: now });
   if (veto) return veto;
-  const actorId = input.actorId.trim();
+  const actorId = typeof input.actorId === "string" ? input.actorId.trim() : "";
+  const capability = canonicalCapability(input.capability);
+  const actorKind = canonicalActorKind(input.actorKind);
   const active = policies.filter((p) => isPolicyActive(p, now));
 
   // Layer 4 pre-check: capability tier restriction
-  if (input.capabilityTier === "restricted" && MUTATING_OR_EXEC_RE.test(input.capability)) {
+  const capabilityTier = typeof input.capabilityTier === "string" ? input.capabilityTier.trim().toLowerCase() : "";
+  if (capabilityTier === "restricted" && MUTATING_OR_EXEC_RE.test(capability)) {
     return {
       allowed: false,
       layer: "L4_capability_tier",
@@ -460,7 +536,7 @@ export function evaluateSixLayerPolicy(
   }
 
   // Layer 5: Outbound & destructive Human Gate — NEVER auto-approved by bot/worker/plugin policies!
-  const isHumanGated = HUMAN_GATED_CAPABILITIES.has(input.capability);
+  const isHumanGated = HUMAN_GATED_CAPABILITIES.has(capability);
   if (isHumanGated && input.humanApprovalVerified !== true) {
     return {
       allowed: false,
@@ -472,7 +548,7 @@ export function evaluateSixLayerPolicy(
   }
 
   // Layer 3: Explicit grant match (human owner has implicit local grant when not denied & L5 passed)
-  if (input.actorKind === "human") {
+  if (actorKind === "human") {
     return {
       allowed: true,
       layer: "L6_allowed_audited",

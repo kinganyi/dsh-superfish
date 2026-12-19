@@ -69,6 +69,7 @@ async function main() {
         scopeId: "*",
         effect: "allow",
         grantedBy: "owner",
+        humanApprovalVerified: true,
         reason: "allow local dispatch",
       });
       assert.equal(allowPol.ok, true);
@@ -104,6 +105,7 @@ async function main() {
         scopeId: "*",
         effect: "allow",
         grantedBy: "owner",
+        humanApprovalVerified: true,
         reason: "policy grant cannot bypass Layer 5 human gate",
       });
       const outboundBlocked = engine.evaluatePolicy({
@@ -127,6 +129,7 @@ async function main() {
         scopeId: "*",
         effect: "deny",
         grantedBy: "owner",
+        humanApprovalVerified: true,
         reason: "emergency freeze",
       });
       assert.equal(denyPol.ok, true);
@@ -140,7 +143,7 @@ async function main() {
       assert.equal(ownerDenied.data.allowed, false);
       assert.equal(ownerDenied.data.layer, "L2_explicit_deny");
       // Revoke the emergency deny so subsequent tests proceed
-      assert.equal(engine.revokePolicy(denyPol.data.policyId, "owner", "clear freeze").ok, true);
+      assert.equal(engine.revokePolicy(denyPol.data.policyId, "owner", "clear freeze", { humanApprovalVerified: true }).ok, true);
 
       // Check immutable audit trail recorded decisions
       const audits = engine.listAudits(50);
@@ -302,7 +305,7 @@ async function main() {
       assert.ok(dispBlocked.approvalId, "Must create pending sf_approvals record for owner!");
 
       // Owner approves the outbound request -> dispatch now passes Layer 5/6!
-      assert.equal(engine.approveOutboundRequest(dispBlocked.approvalId, "owner").ok, true);
+      assert.equal(engine.approveOutboundRequest(dispBlocked.approvalId, "owner", { humanApprovalVerified: true }).ok, true);
       const dispApproved = await executorRunner.dispatch({
         executorId: whExec.data.executorId,
         actorKind: "bot",

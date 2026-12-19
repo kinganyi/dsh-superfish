@@ -150,18 +150,19 @@ function renderRoleContext(
     activeMembership = bySessRes.data[0] ?? null;
   }
 
-  // Fallback: if session belongs to a project, match active membership by botId + streamId
+  // Fallback ONLY by exact session identity (session_uid or host_session_id). A role prompt must
+  // never be rendered for a casual/unbound session merely because it shares a botId with a pinned
+  // PM/Leader (R-07 role-inheritance fix).
   if (!activeMembership && sess.projectId) {
     const projMemRes = engine.listProjectMemberships(sess.projectId);
     if (projMemRes && projMemRes.ok && projMemRes.data.length > 0) {
       activeMembership =
         projMemRes.data.find(
-          (m) => m.status === "active" && m.botId === sess.botId && m.streamId === sess.streamId,
-        )
-        ?? projMemRes.data.find(
-          (m) => m.status === "active" && m.botId === sess.botId && m.role === "pm",
-        )
-        ?? null;
+          (m) =>
+            m.status === "active"
+            && ((m.sessionUid !== null && m.sessionUid === sess.sessionUid)
+              || (m.hostSessionId !== null && m.hostSessionId === hostSessionId)),
+        ) ?? null;
     }
   }
 
@@ -244,6 +245,9 @@ export function installProjectRoleContext(
         try {
           const hostSessionId = extractHostSessionId(context);
           if (!hostSessionId) return "";
+          // Subagents inherit the parent conversation but not the parent's project membership.
+          // Only live root sessions receive project-role context.
+          if (isSubagentExecContext(context)) return "";
           // v2.6: memo keyed by `(controlGen, hostSessionId)`. `controlGen` advances on every
           // control-DB write (role assignment / goal doc / steering message / roster change), so a
           // hit is always byte-identical to a fresh render and a write is visible on the next turn.

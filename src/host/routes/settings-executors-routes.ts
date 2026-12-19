@@ -291,6 +291,7 @@ export async function tryHandleSettingsExecutorsRoutes(rctx: RouteContext): Prom
         grantedBy: actor,
         reason: typeof b.reason === "string" ? b.reason : "",
         actorKind: attr.actorKind,
+        humanApprovalVerified: isOwner,
         attribution: attr.attribution,
       }),
       201,
