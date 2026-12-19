@@ -47,6 +47,7 @@ const MEMBERSHIP_SELECT = `
   SELECT m.*,
          b.name AS bot_name,
          st.name AS stream_name,
+         rn.name AS runtime_node_name,
          s.session_id AS host_session_id,
          s.title AS session_title,
          s.status AS session_status
@@ -54,6 +55,7 @@ const MEMBERSHIP_SELECT = `
   LEFT JOIN sf_bots b ON b.bot_id = m.bot_id
   LEFT JOIN sf_streams st ON st.stream_id = m.stream_id
   LEFT JOIN sf_sessions s ON s.session_uid = m.session_uid
+  LEFT JOIN sf_runtime_nodes rn ON rn.node_id = m.runtime_node_id
 `;
 
 export class M1GovernanceStore {
@@ -218,7 +220,7 @@ export class M1GovernanceStore {
         } else {
           this.db
             .prepare(
-              "UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE project_id = ? AND role = 'pm' AND status = 'active'",
+              "UPDATE sf_project_memberships SET status = 'inactive', runtime_node_id = NULL, updated_at = ? WHERE project_id = ? AND role = 'pm' AND status = 'active'",
             )
             .run(now, proj.projectId);
           targetId = nextId("projectMembership");
@@ -273,7 +275,7 @@ export class M1GovernanceStore {
           this.db
             .prepare(
               `UPDATE sf_project_memberships
-               SET status = 'inactive', updated_at = ?
+               SET status = 'inactive', runtime_node_id = NULL, updated_at = ?
                WHERE project_id = ? AND stream_id = ? AND role = 'leader' AND status = 'active'`,
             )
             .run(now, proj.projectId, streamId);
@@ -399,7 +401,7 @@ export class M1GovernanceStore {
       if (!row) return false;
 
       this.db
-        .prepare("UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE membership_id = ?")
+        .prepare("UPDATE sf_project_memberships SET status = 'inactive', runtime_node_id = NULL, updated_at = ? WHERE membership_id = ?")
         .run(now, membershipId);
 
       if (String(row.role) === "pm") {

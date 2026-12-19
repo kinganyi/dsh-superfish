@@ -676,12 +676,13 @@ export class M1ProjectsStore {
     const questionTickets = this.listQuestionTickets({ projectId, limit: 50 });
     const memberships = this.db
       .prepare(
-        `SELECT m.*, b.name AS bot_name, st.name AS stream_name,
+        `SELECT m.*, b.name AS bot_name, st.name AS stream_name, rn.name AS runtime_node_name,
                 s.session_id AS host_session_id, s.title AS session_title, s.status AS session_status
          FROM sf_project_memberships m
          LEFT JOIN sf_bots b ON b.bot_id = m.bot_id
          LEFT JOIN sf_streams st ON st.stream_id = m.stream_id
          LEFT JOIN sf_sessions s ON s.session_uid = m.session_uid
+         LEFT JOIN sf_runtime_nodes rn ON rn.node_id = m.runtime_node_id
          WHERE m.project_id = ? AND m.status = 'active'
          ORDER BY CASE m.role WHEN 'pm' THEN 0 WHEN 'leader' THEN 1 ELSE 2 END, m.created_at ASC`,
       )
@@ -1098,7 +1099,7 @@ export class M1ProjectsStore {
       if (cleanBotId === null) {
         this.db
           .prepare(
-            "UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE project_id = ? AND stream_id = ? AND role = 'leader' AND status = 'active'",
+            "UPDATE sf_project_memberships SET status = 'inactive', runtime_node_id = NULL, updated_at = ? WHERE project_id = ? AND stream_id = ? AND role = 'leader' AND status = 'active'",
           )
           .run(now, pid, streamId);
       } else {
@@ -1114,7 +1115,7 @@ export class M1ProjectsStore {
         } else {
           this.db
             .prepare(
-              "UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE project_id = ? AND stream_id = ? AND role = 'leader' AND status = 'active'",
+              "UPDATE sf_project_memberships SET status = 'inactive', runtime_node_id = NULL, updated_at = ? WHERE project_id = ? AND stream_id = ? AND role = 'leader' AND status = 'active'",
             )
             .run(now, pid, streamId);
           const validSess =
@@ -1177,7 +1178,7 @@ export class M1ProjectsStore {
         if (nextBot === null) {
           this.db
             .prepare(
-              "UPDATE sf_project_memberships SET status = 'inactive', updated_at = ? WHERE project_id = ? AND role = 'pm' AND status = 'active'",
+            "UPDATE sf_project_memberships SET status = 'inactive', runtime_node_id = NULL, updated_at = ? WHERE project_id = ? AND role = 'pm' AND status = 'active'",
             )
             .run(now, pid);
         }

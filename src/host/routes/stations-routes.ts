@@ -23,6 +23,8 @@ export interface StationView extends RuntimeNodeView {
   readonly pendingTaskCount: number;
   readonly runningTaskCount: number;
   readonly activeTaskCount: number;
+  /** v3.3: active project member sessions whose runtime location is this station. */
+  readonly boundMembershipCount: number;
   readonly lastError: string | null;
 }
 
@@ -48,10 +50,10 @@ const HTTP_UNPROCESSABLE_CODES: ReadonlySet<string> = new Set([
 
 function isActiveTask(t: StationTaskView): boolean {
   if (t.status === "queued" || t.status === "submitted" || t.status === "accepted" || t.status === "running" || t.status === "completed") return true;
-  return t.status === "replied" && t.ackedAt === null;
+  return (t.status === "replied" || t.status === "failed") && t.ackedAt === null;
 }
 
-function toStationView(node: RuntimeNodeView, tasks: readonly StationTaskView[]): StationView {
+function toStationView(node: RuntimeNodeView, tasks: readonly StationTaskView[], boundMembershipCount = 0): StationView {
   const own = tasks.filter((t) => t.nodeId === node.nodeId);
   const pending = own.filter((t) => t.status === "queued" || t.status === "submitted" || t.status === "accepted" || t.status === "completed").length;
   const running = own.filter((t) => t.status === "running").length;
@@ -74,7 +76,15 @@ function toStationView(node: RuntimeNodeView, tasks: readonly StationTaskView[])
       }
     }
   }
-  return { ...node, pendingTaskCount: pending, runningTaskCount: running, activeTaskCount: active, lastError };
+  return { ...node, pendingTaskCount: pending, runningTaskCount: running, activeTaskCount: active, boundMembershipCount, lastError };
+}
+
+function boundMembershipCountFor(rctx: RouteContext, nodeId: string): number {
+  try {
+    return rctx.engine.countActiveMembershipsForRuntimeNode(nodeId);
+  } catch {
+    return 0;
+  }
 }
 
 function listTasksForNode(rctx: RouteContext, nodeId: string, limit = 200): readonly StationTaskView[] {
@@ -142,7 +152,7 @@ export async function tryHandleStationsRoutes(rctx: RouteContext): Promise<boole
     }
     const tasksRes = engine.listStationTasks({ limit: 200 });
     const tasks = tasksRes.ok ? tasksRes.data : [];
-    rctx.sendJson(200, true, nodesRes.data.map((n) => toStationView(n, tasks)), null);
+    rctx.sendJson(200, true, nodesRes.data.map((n) => toStationView(n, tasks, boundMembershipCountFor(rctx, n.nodeId))), null);
     return true;
   }
 
@@ -169,7 +179,7 @@ export async function tryHandleStationsRoutes(rctx: RouteContext): Promise<boole
       return true;
     }
     if (res.effects.length > 0) await deps.outbox.flush(res.effects);
-    rctx.sendJson(201, true, toStationView(res.data, []), null);
+    rctx.sendJson(201, true, toStationView(res.data, [], boundMembershipCountFor(rctx, res.data.nodeId)), null);
     return true;
   }
 
@@ -212,7 +222,7 @@ export async function tryHandleStationsRoutes(rctx: RouteContext): Promise<boole
       return true;
     }
     if (res.effects.length > 0) await deps.outbox.flush(res.effects);
-    rctx.sendJson(200, true, toStationView(res.data, listTasksForNode(rctx, nodeId, 200)), null);
+    rctx.sendJson(200, true, toStationView(res.data, listTasksForNode(rctx, nodeId, 200), boundMembershipCountFor(rctx, nodeId)), null);
     return true;
   }
 
@@ -270,7 +280,9 @@ export async function tryHandleStationsRoutes(rctx: RouteContext): Promise<boole
       });
       return true;
     }
-    const stationRes = result.station ? { station: toStationView(result.station, listTasksForNode(rctx, nodeId, 200)) } : {};
+    const stationRes = result.station
+      ? { station: toStationView(result.station, listTasksForNode(rctx, nodeId, 200), boundMembershipCountFor(rctx, nodeId)) }
+      : {};
     rctx.sendJson(200, true, {
       status: result.status,
       detail: result.detail,
@@ -318,7 +330,7 @@ export async function tryHandleStationsRoutes(rctx: RouteContext): Promise<boole
     const freshNode = engine.getRuntimeNode(nodeId);
     const station = freshNode.ok ? freshNode.data : outcome.station;
     rctx.sendJson(200, true, {
-      station: toStationView(station, listTasksForNode(rctx, nodeId, 200)),
+      station: toStationView(station, listTasksForNode(rctx, nodeId, 200), boundMembershipCountFor(rctx, nodeId)),
       ready: outcome.ready,
       changed: outcome.changed,
       steps: outcome.steps.map((s) => ({ name: s.name, status: s.status, detail: s.detail })),

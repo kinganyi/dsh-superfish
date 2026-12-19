@@ -122,7 +122,12 @@ export function receiptMatchesTarget(item: TargetDispatchReceipt, match: Receipt
   if (match.taskId) {
     // Relay-side receipt repair/update is strictly keyed by taskId: never fall back to botId or
     // membershipId (a local target for the same bot has no taskId and must never be touched).
-    return typeof rec.taskId === "string" && rec.taskId === match.taskId;
+    if (typeof rec.taskId !== "string" || rec.taskId !== match.taskId) return false;
+    // When both sides carry a membershipId, the same taskId can only belong to that same seat.
+    if (match.membershipId && typeof rec.membershipId === "string" && rec.membershipId.length > 0 && rec.membershipId !== match.membershipId) {
+      return false;
+    }
+    return true;
   }
   if (match.requestId) {
     if (typeof rec.requestId === "string" && rec.requestId !== match.requestId) return false;
@@ -131,9 +136,7 @@ export function receiptMatchesTarget(item: TargetDispatchReceipt, match: Receipt
     }
   }
   if (!match.botId || rec.botId !== match.botId) return false;
-  if (match.membershipId && typeof rec.membershipId === "string" && rec.membershipId.length > 0) {
-    return rec.membershipId === match.membershipId;
-  }
+  if (match.membershipId) return rec.membershipId === match.membershipId;
   return true;
 }
 

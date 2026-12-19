@@ -91,56 +91,6 @@ export async function tryHandleBotsFunctionsRoutes(rctx: RouteContext): Promise<
     return true;
   }
 
-  // ── PATCH /bots/:botId/runtime-node — owner-only runtime location switch ───
-  // Body: { nodeId: string | null } (null = local default). Independent from rename: never touches
-  // name / activeVersion / persona / sessions; `changed:false` when the value is unchanged.
-  if (method === "PATCH" && seg.length === 3 && seg[0] === "bots" && seg[2] === "runtime-node" && SAFE_ID_RE.test(seg[1]!)) {
-    if (!rctx.requireOwner()) return true;
-    const parsedBody = await rctx.readJsonBodyOrReply();
-    if (!parsedBody) return true;
-    const b = parsedBody.body;
-    if (!Object.prototype.hasOwnProperty.call(b, "nodeId")) {
-      rctx.sendJson(400, false, null, {
-        code: "INVALID_RUNTIME_NODE_ID",
-        message: "请求体必须包含 nodeId（远程驻点字符串，或 null 表示本机默认）",
-      });
-      return true;
-    }
-    const rawNodeId = b.nodeId;
-    if (rawNodeId !== null && typeof rawNodeId !== "string") {
-      rctx.sendJson(400, false, null, {
-        code: "INVALID_RUNTIME_NODE_ID",
-        message: "nodeId 必须是字符串或 null",
-      });
-      return true;
-    }
-    const actor = rctx.actorFromBody(b, isOwner);
-    const res = deps.engine.setBotRuntimeNode(
-      seg[1]!,
-      rawNodeId === null ? null : rawNodeId,
-      actor,
-      rctx.panelAttribution(isOwner, actor),
-    );
-    if (!res.ok) {
-      const status = res.code.endsWith("NOT_FOUND")
-        ? 404
-        : res.code === "RUNTIME_NODE_DISABLED"
-          ? 409
-          : 400;
-      rctx.sendJson(status, false, null, { code: res.code, message: res.message });
-      return true;
-    }
-    if (res.effects.length > 0) {
-      await deps.outbox.flush(res.effects);
-    }
-    rctx.sendJson(200, true, {
-      ...res.data.bot,
-      previousNodeId: res.data.previousNodeId,
-      changed: res.data.changed,
-    }, null);
-    return true;
-  }
-
   // ── PATCH /bots/:botId — owner-only rename (no AI rename tool) ─────────────
   // Body: { name }. Returns BotDetailView fields + `{ previousName, changed, sessionsRenamed,
   // sessionsFailed }`; active session titles containing the old name are synced via

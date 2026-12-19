@@ -2400,8 +2400,8 @@ export class SteeringDispatcher {
 
   /**
    * Synchronous remote-task enqueue (DB only — no SSH, no await). Creates the durable task via
-   * `createStationTaskIfAbsent` (UNIQUE(room_message_id, bot_id)); an existing task is never reset
-   * or reassigned, even if the BOT's runtime location has since changed. Disabled/missing nodes
+   * `createStationTaskIfAbsent` (UNIQUE(room_message_id, membership_id)); an existing task is never
+   * reset or reassigned, even if the member session's runtime location has since changed. Disabled/missing nodes
    * never fall back to local: disabled nodes yield a persisted failed task (`RUNTIME_NODE_DISABLED`).
    */
   private enqueueRemoteTarget(params: {
@@ -2438,7 +2438,7 @@ export class SteeringDispatcher {
         ...base,
         status: "failed",
         code: "RUNTIME_NODE_NOT_FOUND",
-        reason: "BOT 绑定的远程驻点已不存在；不会回落本机，请所有者改回本机运行位置后重试",
+        reason: "成员会话绑定的远程驻点已不存在；不会回落本机，请所有者改回本机运行位置后重试",
       };
     }
     let bot: BotDetailView | null = null;
@@ -2762,17 +2762,17 @@ export class SteeringDispatcher {
       const hostSessionId = target.hostSessionId;
       const autoSpawned = false;
 
-      // v3.2 remote-station routing: decided solely by the target BOT's runtime_node_id and/or an
-      // already-persisted station task for this (message, bot). Synchronous DB work only — no SSH
+      // v3.3 membership-scoped remote routing: decided solely by target.membershipId's runtime_node_id
+      // and/or an already-persisted station task for this (message, membership). Sync DB only — no SSH
       // and no await in this branch. Old mock engines without the runtime reader keep the
       // historical local path untouched.
       let runtimeNodeId: string | null = null;
-      const hasRuntimeReader = typeof (this.engine as { getBotRuntimeNode?: unknown }).getBotRuntimeNode === "function";
+      const hasRuntimeReader = typeof (this.engine as { getMembershipRuntimeNode?: unknown }).getMembershipRuntimeNode === "function";
       if (hasRuntimeReader) {
         try {
-          runtimeNodeId = this.engine.getBotRuntimeNode(target.botId);
+          runtimeNodeId = this.engine.getMembershipRuntimeNode(target.membershipId);
         } catch (err) {
-          this.warn(`runtime location lookup failed for ${target.botId}: ${err instanceof Error ? err.message : String(err)}`);
+          this.warn(`runtime location lookup failed for membership ${target.membershipId}: ${err instanceof Error ? err.message : String(err)}`);
           receipts.push({
             membershipId: target.membershipId,
             botId: target.botId,
@@ -2782,15 +2782,15 @@ export class SteeringDispatcher {
             autoSpawned: false,
             status: "failed",
             code: "RUNTIME_NODE_LOOKUP_FAILED",
-            reason: "读取 BOT 运行位置失败；为避免误投，不会回落本机",
+            reason: "读取成员会话的运行位置失败；为避免误投，不会回落本机",
           });
           continue;
         }
       }
-      if (hasRuntimeReader && typeof (this.engine as { findStationTaskByRoomBot?: unknown }).findStationTaskByRoomBot === "function") {
+      if (hasRuntimeReader && typeof (this.engine as { findStationTaskByRoomMembership?: unknown }).findStationTaskByRoomMembership === "function") {
         let existingTask: StationTaskView | null = null;
         try {
-          existingTask = this.engine.findStationTaskByRoomBot(msg.messageId, target.botId) ?? null;
+          existingTask = this.engine.findStationTaskByRoomMembership(msg.messageId, target.membershipId) ?? null;
         } catch (err) {
           this.warn(`existing station task lookup failed: ${err instanceof Error ? err.message : String(err)}`);
           existingTask = null;

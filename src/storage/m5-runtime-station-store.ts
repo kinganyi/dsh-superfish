@@ -201,15 +201,37 @@ export class M5RuntimeStationStore {
   }
 
   deleteRuntimeNodeRow(nodeId: string): boolean {
+    // Defensive: inactive memberships should already have been unbound on deactivation; clear any
+    // stale inactive reference so the RESTRICT FK never blocks deletion for a non-routable seat.
+    this.db
+      .prepare("UPDATE sf_project_memberships SET runtime_node_id = NULL WHERE runtime_node_id = ? AND status <> 'active'")
+      .run(nodeId);
     const info = this.db.prepare("DELETE FROM sf_runtime_nodes WHERE node_id = ?").run(nodeId);
     return Number(info.changes ?? 0) > 0;
   }
 
-  countBotsForRuntimeNode(nodeId: string): number {
+  countActiveMembershipsForRuntimeNode(nodeId: string): number {
     const row = this.db
-      .prepare("SELECT count(*) AS n FROM sf_bots WHERE runtime_node_id = ?")
+      .prepare("SELECT count(*) AS n FROM sf_project_memberships WHERE runtime_node_id = ? AND status = 'active'")
       .get(nodeId);
     return Number(row?.n ?? 0);
+  }
+
+  setMembershipRuntimeNode(membershipId: string, runtimeNodeId: string | null): boolean {
+    const info = this.db
+      .prepare(
+        "UPDATE sf_project_memberships SET runtime_node_id = ?, updated_at = ? WHERE membership_id = ? AND status = 'active'",
+      )
+      .run(runtimeNodeId, nowIso(), membershipId);
+    return Number(info.changes ?? 0) > 0;
+  }
+
+  getMembershipRuntimeNode(membershipId: string): string | null {
+    const row = this.db
+      .prepare("SELECT runtime_node_id FROM sf_project_memberships WHERE membership_id = ? AND status = 'active'")
+      .get(membershipId);
+    if (!row) return null;
+    return strOrNull(row.runtime_node_id);
   }
 
   countActiveStationTasksForNode(nodeId: string): number {
@@ -296,10 +318,10 @@ export class M5RuntimeStationStore {
     return this.getStationTask(taskId)!;
   }
 
-  findStationTaskByRoomBot(roomMessageId: string, botId: string): StationTaskView | null {
+  findStationTaskByRoomMembership(roomMessageId: string, membershipId: string): StationTaskView | null {
     const row = this.db
-      .prepare(`${TASK_SELECT} WHERE t.room_message_id = ? AND t.bot_id = ? LIMIT 1`)
-      .get(roomMessageId, botId);
+      .prepare(`${TASK_SELECT} WHERE t.room_message_id = ? AND t.membership_id = ? LIMIT 1`)
+      .get(roomMessageId, membershipId);
     return row ? this.mapStationTask(row) : null;
   }
 

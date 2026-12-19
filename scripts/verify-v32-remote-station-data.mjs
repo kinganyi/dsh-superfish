@@ -199,8 +199,49 @@ function seedBase(engine, tag = "a") {
     "create project",
   );
   const b = expectOk(engine.createBot({ name: `任务BOT${tag}`, scopeKind: "org" }, "owner"), "create bot");
+  const sess = expectOk(
+    engine.upsertSession({ host: "dsh", sessionId: `host-${b.botId}`, botId: b.botId, projectId: p.projectId, title: `驻点测试会话${tag}` }),
+    "create member session",
+  );
+  const m = expectOk(
+    engine.assignProjectRole({
+      projectKey: p.key,
+      botId: b.botId,
+      role: "worker",
+      sessionTitle: sess.title,
+      sessionUid: sess.sessionUid,
+      assignedBy: "owner",
+    }),
+    "assign member role",
+  );
   const r = expectOk(engine.createRoom(p.projectId, `驻点测试房间${tag}`, "", "owner"), "create room");
-  return { projectId: p.projectId, botId: b.botId, botName: b.name, roomId: r.roomId };
+  return {
+    projectId: p.projectId,
+    projectKey: p.key,
+    botId: b.botId,
+    botName: b.name,
+    roomId: r.roomId,
+    sessionUid: sess.sessionUid,
+    membershipId: m.membershipId,
+    membership: m,
+  };
+}
+function seedMemberForBot(engine, base, bot, tag) {
+  const sess = expectOk(
+    engine.upsertSession({ host: "dsh", sessionId: `host-${bot.botId}-${tag}`, botId: bot.botId, projectId: base.projectId, title: `驻点成员会话-${tag}` }),
+    "create additional member session",
+  );
+  return expectOk(
+    engine.assignProjectRole({
+      projectKey: base.projectKey,
+      botId: bot.botId,
+      role: "worker",
+      sessionTitle: sess.title,
+      sessionUid: sess.sessionUid,
+      assignedBy: "owner",
+    }),
+    "assign additional member role",
+  );
 }
 function postSourceMessage(engine, roomId, body) {
   return expectOk(
@@ -225,7 +266,7 @@ function taskInput(base, nodeId, msg, extra = {}) {
     projectId: base.projectId,
     roomId: base.roomId,
     roomMessageId: msg.messageId,
-    membershipId: null,
+    membershipId: base.membershipId,
     threadId: effectiveThreadId(msg),
     hopCount: 2,
     promptText: "请远端在 workspace 执行无害任务并回复。",
@@ -239,18 +280,25 @@ async function main() {
   const migFiles = readdirSync(migDir).filter((f) => /^\d+_.+\.sql$/.test(f)).sort();
   const mig0015Sql = readFileSync(join(migDir, "0015_v32_remote_station.sql"), "utf8").replace(/\r\n/g, "\n");
   const mig0015Checksum = sha256Hex(mig0015Sql);
+  const mig0016Sql = readFileSync(join(migDir, "0016_v33_membership_runtime.sql"), "utf8").replace(/\r\n/g, "\n");
+  const mig0016Checksum = sha256Hex(mig0016Sql);
 
   // ═══════════════════════════════════════════════════════════════════════════════════════════
   // T1 — fresh migration / schema / constraints / idempotent reopen
   // ═══════════════════════════════════════════════════════════════════════════════════════════
-  await test("T1. fresh control v15 + v3.2-unified + 26 SQL manifest, CHECK/FK failability, idempotent reopen", async () => {
-    eq(migFiles.length, 15, "control migration files = 15 (0001..0015)");
+  await test("T1. fresh control v16 + v3.2-unified + 27 SQL manifest, membership runtime schema, CHECK/FK failability, idempotent reopen", async () => {
+    eq(migFiles.length, 16, "control migration files = 16 (0001..0016)");
     ok(migFiles.includes("0015_v32_remote_station.sql"), "0015_v32_remote_station.sql present in lib/migrations/control");
+    ok(migFiles.includes("0016_v33_membership_runtime.sql"), "0016_v33_membership_runtime.sql present in lib/migrations/control");
     const memFiles = readdirSync(join(PLUGIN_DIR, "lib", "migrations", "memory")).filter((f) => f.endsWith(".sql"));
     const corpusFiles = readdirSync(join(PLUGIN_DIR, "lib", "migrations", "corpus")).filter((f) => f.endsWith(".sql"));
-    eq(migFiles.length + memFiles.length + corpusFiles.length, 26, "26 SQL migrations total (15 control + 8 memory + 3 corpus)");
+    eq(migFiles.length + memFiles.length + corpusFiles.length, 27, "27 SQL migrations total (16 control + 8 memory + 3 corpus)");
     ok(!/--\s*@disable-foreign-keys/.test(mig0015Sql.split("\n").slice(0, 10).join("\n")), "0015 has no top-of-file --disable-foreign-keys directive (additive)");
     ok(/UPDATE sf_meta[\s\S]*v3\.2-unified/.test(mig0015Sql), "0015 SQL updates sf_meta.schema_edition to v3.2-unified");
+    ok(!/--\s*@disable-foreign-keys/.test(mig0016Sql.split("\n").slice(0, 10).join("\n")), "0016 has no top-of-file --disable-foreign-keys directive (additive)");
+    ok(/ALTER TABLE sf_project_memberships[\s\S]*ADD COLUMN runtime_node_id TEXT REFERENCES sf_runtime_nodes/i.test(mig0016Sql), "0016 adds membership runtime FK column");
+    ok(/UPDATE sf_project_memberships[\s\S]*status = 'active'[\s\S]*UPDATE sf_bots SET runtime_node_id = NULL/i.test(mig0016Sql), "0016 backfills active memberships then clears legacy BOT bindings");
+    ok(/DROP INDEX IF EXISTS uq_sf_station_tasks_room_bot/i.test(mig0016Sql) && /uq_sf_station_tasks_room_membership/i.test(mig0016Sql), "0016 swaps task uniqueness to room+membership");
 
     const dir = makeDir("t1-fresh");
     let st = null;
@@ -258,8 +306,8 @@ async function main() {
       st = SqliteStorage.open({ dataDir: dir });
       const health = st.getMigrationHealth();
       ok(health.control.ok === true, `control migration health ok: ${JSON.stringify(health.control)}`);
-      eq(health.control.version, 15, "control version = 15");
-      eq(Number(st.controlDb.prepare("PRAGMA user_version").get()?.user_version ?? 0), 15, "PRAGMA user_version = 15");
+      eq(health.control.version, 16, "control version = 16");
+      eq(Number(st.controlDb.prepare("PRAGMA user_version").get()?.user_version ?? 0), 16, "PRAGMA user_version = 16");
       eq(Number(st.controlDb.prepare("PRAGMA foreign_keys").get()?.foreign_keys ?? 0), 1, "control DB opened with foreign_keys=ON");
       eq(health.memory.version, 8, "memory version stays 8");
       eq(health.corpus.version, 4, "corpus version stays 4");
@@ -270,7 +318,12 @@ async function main() {
       eq(String(ledger15[0]?.name), "0015_v32_remote_station.sql", "0015 migration name recorded");
       eq(String(ledger15[0]?.checksum), mig0015Checksum, "0015 checksum equals sha256(LF-normalized SQL)");
       ok(STRICT_ISO_RE.test(String(ledger15[0]?.applied_at)), "0015 applied_at is strict UTC ISO");
-      eq(Number(db.prepare("SELECT count(*) AS n FROM sf_migrations").get()?.n ?? 0), 15, "total control ledger rows = 15");
+      const ledger16 = db.prepare("SELECT * FROM sf_migrations WHERE version = 16").all();
+      eq(ledger16.length, 1, "0016 ledger row recorded exactly once");
+      eq(String(ledger16[0]?.name), "0016_v33_membership_runtime.sql", "0016 migration name recorded");
+      eq(String(ledger16[0]?.checksum), mig0016Checksum, "0016 checksum equals sha256(LF-normalized SQL)");
+      ok(STRICT_ISO_RE.test(String(ledger16[0]?.applied_at)), "0016 applied_at is strict UTC ISO");
+      eq(Number(db.prepare("SELECT count(*) AS n FROM sf_migrations").get()?.n ?? 0), 16, "total control ledger rows = 16");
 
       const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('sf_runtime_nodes','sf_station_tasks') ORDER BY name").all().map((r) => String(r.name));
       deep(tables, ["sf_runtime_nodes", "sf_station_tasks"], "new tables created");
@@ -279,13 +332,27 @@ async function main() {
         "uq_sf_runtime_nodes_name",
         "idx_sf_runtime_nodes_enabled",
         "idx_sf_bots_runtime_node",
-        "uq_sf_station_tasks_room_bot",
+        "idx_sf_project_memberships_runtime_node",
+        "uq_sf_station_tasks_room_membership",
+        "uq_sf_station_tasks_room_bot_legacy",
         "idx_sf_station_tasks_node_status",
         "idx_sf_station_tasks_status_updated",
         "idx_sf_station_tasks_room_message",
       ]) {
         ok(idxNames.has(idx), `index exists: ${idx}`);
       }
+      ok(!idxNames.has("uq_sf_station_tasks_room_bot"), "old room+bot unique index dropped");
+      const idxSql = (name) => String(db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND name=?").get(name)?.sql ?? "");
+      ok(/room_message_id,\s*membership_id/i.test(idxSql("uq_sf_station_tasks_room_membership")) && /WHERE\s+membership_id IS NOT NULL/i.test(idxSql("uq_sf_station_tasks_room_membership")), "new unique index is partial (room_message_id, membership_id) WHERE membership_id IS NOT NULL");
+      ok(/room_message_id,\s*bot_id/i.test(idxSql("uq_sf_station_tasks_room_bot_legacy")) && /WHERE\s+membership_id IS NULL/i.test(idxSql("uq_sf_station_tasks_room_bot_legacy")), "legacy partial unique index keeps (room_message_id, bot_id) WHERE membership_id IS NULL");
+      const memCols = db.prepare("PRAGMA table_info('sf_project_memberships')").all();
+      const memRuntimeCol = memCols.find((c) => String(c.name) === "runtime_node_id");
+      ok(Boolean(memRuntimeCol), "sf_project_memberships.runtime_node_id column added");
+      eq(Number(memRuntimeCol?.notnull ?? -1), 0, "membership runtime_node_id is nullable");
+      const memFks = db.prepare("PRAGMA foreign_key_list('sf_project_memberships')").all().filter((r) => String(r.from) === "runtime_node_id");
+      eq(memFks.length, 1, "membership runtime_node_id FK declared");
+      eq(String(memFks[0]?.table), "sf_runtime_nodes", "membership FK → sf_runtime_nodes");
+      eq(String(memFks[0]?.on_delete ?? "").toUpperCase(), "RESTRICT", "membership runtime_node_id ON DELETE RESTRICT");
       const botCols = db.prepare("PRAGMA table_info('sf_bots')").all();
       const rnc = botCols.find((c) => String(c.name) === "runtime_node_id");
       ok(Boolean(rnc), "sf_bots.runtime_node_id column added");
@@ -335,19 +402,38 @@ async function main() {
       db.prepare("UPDATE sf_bots SET runtime_node_id='stn_t1' WHERE bot_id='bot_t1'").run();
       expectThrow("FK RESTRICT blocks deleting a BOT-bound node", () => db.prepare("DELETE FROM sf_runtime_nodes WHERE node_id='stn_t1'").run());
       db.prepare("UPDATE sf_bots SET runtime_node_id=NULL WHERE bot_id='bot_t1'").run();
-      db.prepare("DELETE FROM sf_runtime_nodes WHERE node_id='stn_t1'").run();
 
       // ── raw CHECK / FK failability on sf_station_tasks ──
       db.prepare("INSERT INTO sf_projects (project_id,key,name,type,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?)").run("prj_t1", "t1proj", "T1项目", "code", "active", now, now);
+      db.prepare("INSERT INTO sf_bots (bot_id,name,scope_kind,scope_id,created_at) VALUES (?,?,?,?,?)").run("bot_t1b", "RawBotB", "org", "org:default", now);
+      const insMem = db.prepare("INSERT INTO sf_project_memberships (membership_id,project_id,stream_id,bot_id,role,status,assigned_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)");
+      insMem.run("pmb_t1a", "prj_t1", null, "bot_t1", "worker", "active", "owner", now, now);
+      insMem.run("pmb_t1b", "prj_t1", null, "bot_t1b", "worker", "active", "owner", now, now);
+      expectThrow("FK rejects membership runtime bound to missing node", () =>
+        db.prepare("UPDATE sf_project_memberships SET runtime_node_id='stn_missing' WHERE membership_id='pmb_t1a'").run());
+      db.prepare("UPDATE sf_project_memberships SET runtime_node_id='stn_t1' WHERE membership_id='pmb_t1a'").run();
+      expectThrow("FK RESTRICT blocks deleting a membership-bound node", () => db.prepare("DELETE FROM sf_runtime_nodes WHERE node_id='stn_t1'").run());
+      db.prepare("UPDATE sf_project_memberships SET runtime_node_id=NULL WHERE membership_id='pmb_t1a'").run();
+      db.prepare("DELETE FROM sf_runtime_nodes WHERE node_id='stn_t1'").run();
       db.prepare("INSERT INTO sf_rooms (room_id,project_id,name,topic,status,created_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)").run("rm_t1", "prj_t1", "T1房间", "", "active", "owner", now, now);
       db.prepare("INSERT INTO sf_room_messages (message_id,room_id,actor,kind,body,created_at) VALUES (?,?,?,?,?,?)").run("msg_t1", "rm_t1", "owner", "broadcast", "t1 source", now);
       db.prepare(
         "INSERT INTO sf_station_tasks (task_id,node_id,bot_id,room_id,room_message_id,thread_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
       ).run("stask_t1", null, "bot_t1", "rm_t1", "msg_t1", "msg_t1", now, now);
-      expectThrow("UNIQUE(room_message_id, bot_id)", () =>
+      expectThrow("legacy UNIQUE(room_message_id, bot_id) WHERE membership_id IS NULL", () =>
         db.prepare(
           "INSERT INTO sf_station_tasks (task_id,node_id,bot_id,room_id,room_message_id,thread_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
         ).run("stask_t1_dup", null, "bot_t1", "rm_t1", "msg_t1", "msg_t1", now, now));
+      db.prepare(
+        "INSERT INTO sf_station_tasks (task_id,node_id,bot_id,room_id,room_message_id,membership_id,thread_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+      ).run("stask_t1m", null, "bot_t1", "rm_t1", "msg_t1", "pmb_t1a", "msg_t1", now, now);
+      expectThrow("UNIQUE(room_message_id, membership_id) rejected duplicate seat task", () =>
+        db.prepare(
+          "INSERT INTO sf_station_tasks (task_id,node_id,bot_id,room_id,room_message_id,membership_id,thread_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        ).run("stask_t1m_dup", null, "bot_t1", "rm_t1", "msg_t1", "pmb_t1a", "msg_t1", now, now));
+      db.prepare(
+        "INSERT INTO sf_station_tasks (task_id,node_id,bot_id,room_id,room_message_id,membership_id,thread_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+      ).run("stask_t1m2", null, "bot_t1b", "rm_t1", "msg_t1", "pmb_t1b", "msg_t1", now, now);
       expectThrow("CHECK invalid task status", () => db.prepare("UPDATE sf_station_tasks SET status='bogus' WHERE task_id='stask_t1'").run());
       expectThrow("CHECK replied requires reply_message_id + replied_at", () =>
         db.prepare("UPDATE sf_station_tasks SET status='replied', reply_message_id=NULL, replied_at=NULL, result_text='ok' WHERE task_id='stask_t1'").run());
@@ -373,9 +459,10 @@ async function main() {
       st = null;
 
       st = SqliteStorage.open({ dataDir: dir });
-      eq(st.getMigrationHealth().control.version, 15, "reopen stays at control 15");
+      eq(st.getMigrationHealth().control.version, 16, "reopen stays at control 16");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 ledger row still exactly once after reopen");
-      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations").get()?.n ?? 0), 15, "no migration re-applied on reopen");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 16").get()?.n ?? 0), 1, "0016 ledger row still exactly once after reopen");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations").get()?.n ?? 0), 16, "no migration re-applied on reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_runtime_nodes").get()?.n ?? 0), nodeCountBefore, "node rows unchanged on reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_station_tasks").get()?.n ?? 0), taskCountBefore, "task rows unchanged on reopen");
       eq(String(st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value ?? ""), "v3.2-unified", "edition still v3.2-unified after reopen");
@@ -389,7 +476,7 @@ async function main() {
   // ═══════════════════════════════════════════════════════════════════════════════════════════
   // T2 — real v14 DB → v15 upgrade preserves old data & NULL local default
   // ═══════════════════════════════════════════════════════════════════════════════════════════
-  await test("T2. real v14 fixture → v15 additive upgrade preserves old BOT/project/room; runtime_node_id NULL", async () => {
+  await test("T2. real v14 fixture → v16 additive upgrade preserves old BOT/project/room; v15 BOT binding backfills active memberships and clears bots.runtime_node_id", async () => {
     const dir = makeDir("t2-v14");
     const now = nowIso();
     let st = null;
@@ -418,9 +505,12 @@ async function main() {
       st = SqliteStorage.open({ dataDir: dir });
       const health = st.getMigrationHealth();
       ok(health.control.ok === true, "upgraded control health ok");
-      eq(health.control.version, 15, "v14 fixture upgrades to control v15");
+      eq(health.control.version, 16, "v14 fixture upgrades to control v16");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 14").get()?.n ?? 0), 1, "0014 ledger row preserved");
-      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 applied exactly once during v14 → v15");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 applied exactly once during v14 → v16");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 16").get()?.n ?? 0), 1, "0016 applied exactly once during v14 → v16");
+      const pCols = st.controlDb.prepare("PRAGMA table_info('sf_project_memberships')").all().map((c) => String(c.name));
+      ok(pCols.includes("runtime_node_id"), "0016 membership runtime_node_id column present on upgraded v14 DB");
       eq(String(st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value ?? ""), "v3.2-unified", "schema_edition v3.2-unified after 0015");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_projects WHERE project_id='prj_v14' AND name='旧库项目'").get()?.n ?? 0), 1, "old project row preserved");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_rooms WHERE room_id='rm_v14' AND name='旧库房间'").get()?.n ?? 0), 1, "old room row preserved");
@@ -433,7 +523,8 @@ async function main() {
       eq(legacyBot?.runtimeNodeName, null, "BotDetailView.runtimeNodeName null for migrated old BOT");
       ok(Object.prototype.hasOwnProperty.call(legacyBot ?? {}, "runtimeNodeId"), "runtimeNodeId is an own property (not undefined)");
       ok(st.listBots().every((b) => b.runtimeNodeId === null && b.runtimeNodeName === null), "listBots old rows all local default");
-      eq(st.getBotRuntimeNode("bot_v14"), null, "storage.getBotRuntimeNode(bot_v14) === null");
+      eq(st.getMembershipRuntimeNode("pmb_missing"), null, "storage.getMembershipRuntimeNode(unknown) === null");
+      eq(st.countActiveMembershipsForRuntimeNode("stn_missing"), 0, "storage.countActiveMembershipsForRuntimeNode(unknown) === 0");
       eq(controlDbInfo(dir).integrity, "ok", "upgraded integrity_check ok");
       eq(controlDbInfo(dir).fkErrors, 0, "upgraded foreign_key_check clean");
       st.close();
@@ -450,7 +541,7 @@ async function main() {
       const bot = expectOk(engine.getBotDetail("bot_v14"), "engine.getBotDetail on upgraded v14 DB");
       eq(bot.runtimeNodeId, null, "engine BotDetailView.runtimeNodeId null after upgrade");
       eq(bot.runtimeNodeName, null, "engine BotDetailView.runtimeNodeName null after upgrade");
-      eq(engine.getBotRuntimeNode("bot_v14"), null, "engine.getBotRuntimeNode null for migrated old BOT");
+      eq(engine.getMembershipRuntimeNode("pmb_missing"), null, "engine.getMembershipRuntimeNode null for missing membership");
       const listed = expectOk(engine.listBots(), "engine.listBots after upgrade");
       const listedOld = listed.find((b) => b.botId === "bot_v14");
       ok(Boolean(listedOld), "migrated BOT visible in listBots");
@@ -458,6 +549,51 @@ async function main() {
       deep(engine.listRuntimeNodes(), { ok: true, data: [], effects: [] }, "no runtime node seeded for legacy DB");
     } finally {
       try { rt.handle?.dispose(); } catch { /* ignore */ }
+    }
+
+    // v15 fixture with an existing BOT-level binding: active memberships inherit it; bots cleared.
+    const dir15 = makeDir("t2-v15-backfill");
+    let st15 = null;
+    try {
+      const raw = new DatabaseSync(join(dir15, "control.sqlite"));
+      try {
+        raw.exec("PRAGMA foreign_keys = OFF;");
+        let applied = 0;
+        for (const f of migFiles) {
+          const ver = Number.parseInt(f.split("_")[0], 10);
+          if (ver > 15) continue;
+          const sql = readFileSync(join(migDir, f), "utf8").replace(/\r\n/g, "\n");
+          raw.exec(sql);
+          raw.prepare("INSERT INTO sf_migrations (version,name,checksum,applied_at) VALUES (?,?,?,?)").run(ver, f, sha256Hex(sql), now);
+          applied += 1;
+        }
+        eq(applied, 15, "v15 fixture built from real migrations 0001..0015");
+        raw.exec("PRAGMA user_version = 15;");
+        raw.prepare("INSERT INTO sf_runtime_nodes (node_id,name,host,ssh_user,work_dir,created_at,updated_at) VALUES (?,?,?,?,?,?,?)").run("stn_legacybind", "旧驻点", "100.64.0.20", "owner", "D:\\app\\legacy-remote", now, now);
+        raw.prepare("INSERT INTO sf_projects (project_id,key,name,type,status,created_at,updated_at) VALUES (?,?,?,?,?,?,?)").run("prj_v15", "legacyv15", "旧库项目V15", "code", "active", now, now);
+        raw.prepare("INSERT INTO sf_bots (bot_id,name,scope_kind,scope_id,runtime_node_id,created_at) VALUES (?,?,?,?,?,?)").run("bot_v15", "旧库绑定BOT", "org", "org:default", "stn_legacybind", now);
+        raw.prepare("INSERT INTO sf_project_memberships (membership_id,project_id,stream_id,bot_id,role,status,assigned_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)").run("pmb_v15_active", "prj_v15", null, "bot_v15", "worker", "active", "owner", now, now);
+        raw.prepare("INSERT INTO sf_project_memberships (membership_id,project_id,stream_id,bot_id,role,status,assigned_by,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)").run("pmb_v15_inactive", "prj_v15", null, "bot_v15", "worker", "inactive", "owner", now, now);
+      } finally {
+        raw.close();
+      }
+      st15 = SqliteStorage.open({ dataDir: dir15 });
+      eq(st15.getMigrationHealth().control.version, 16, "v15 fixture upgrades to control v16");
+      const activeBind = st15.controlDb.prepare("SELECT runtime_node_id FROM sf_project_memberships WHERE membership_id='pmb_v15_active'").get();
+      const inactiveBind = st15.controlDb.prepare("SELECT runtime_node_id FROM sf_project_memberships WHERE membership_id='pmb_v15_inactive'").get();
+      const legacyBotBind = st15.controlDb.prepare("SELECT runtime_node_id FROM sf_bots WHERE bot_id='bot_v15'").get();
+      eq(activeBind?.runtime_node_id, "stn_legacybind", "0016 copies BOT binding to active membership");
+      eq(inactiveBind?.runtime_node_id ?? null, null, "0016 leaves inactive membership runtime_node_id NULL");
+      eq(legacyBotBind?.runtime_node_id ?? null, null, "0016 clears legacy sf_bots.runtime_node_id");
+      const activeMem = st15.listProjectMemberships("prj_v15", { includeInactive: true }).find((m) => m.membershipId === "pmb_v15_active");
+      eq(activeMem?.runtimeNodeId, "stn_legacybind", "active membership view exposes runtimeNodeId after backfill");
+      eq(activeMem?.runtimeNodeName, "旧驻点", "active membership view resolves runtimeNodeName");
+      eq(st15.getMembershipRuntimeNode("pmb_v15_active"), "stn_legacybind", "storage.getMembershipRuntimeNode returns backfilled node for active seat");
+      eq(st15.getMembershipRuntimeNode("pmb_v15_inactive"), null, "storage.getMembershipRuntimeNode returns null for inactive seat");
+      eq(st15.countActiveMembershipsForRuntimeNode("stn_legacybind"), 1, "one active membership counted on backfilled node");
+      eq(controlDbInfo(dir15).fkErrors, 0, "v15 backfill foreign_key_check clean");
+    } finally {
+      try { st15?.close(); } catch { /* ignore */ }
     }
   });
 
@@ -614,13 +750,13 @@ async function main() {
       eq(auditCount(dir, "station.delete") - delAud0, 1, "station.delete audit +1");
       expectErr(engine.deleteRuntimeNode(nodeC.nodeId, "owner"), "RUNTIME_NODE_NOT_FOUND", "deleting missing node");
 
-      // BOT-bound node cannot be deleted (Engine friendly code + raw FK RESTRICT)
-      const bot = expectOk(engine.createBot({ name: "T3绑定BOT", scopeKind: "org" }, "owner"), "create bot for binding guard");
-      expectOk(engine.setBotRuntimeNode(bot.botId, nodeA.nodeId, "owner"), "bind bot to node A");
-      expectErr(engine.deleteRuntimeNode(nodeA.nodeId, "owner"), "RUNTIME_NODE_IN_USE", "delete node bound to a BOT refused");
-      expectThrow("raw DELETE of BOT-bound node refused by FK RESTRICT", () => withRawDb(dir, (db) => db.prepare("DELETE FROM sf_runtime_nodes WHERE node_id = ?").run(nodeA.nodeId)));
+      // membership-bound node cannot be deleted (Engine friendly code + raw FK RESTRICT)
+      const bindBase = seedBase(engine, "t3bind");
+      expectOk(engine.setMembershipRuntimeNode(bindBase.membershipId, nodeA.nodeId, "owner"), "bind member session to node A");
+      expectErr(engine.deleteRuntimeNode(nodeA.nodeId, "owner"), "RUNTIME_NODE_IN_USE", "delete node bound to an active project membership refused");
+      expectThrow("raw DELETE of membership-bound node refused by FK RESTRICT", () => withRawDb(dir, (db) => db.prepare("DELETE FROM sf_runtime_nodes WHERE node_id = ?").run(nodeA.nodeId)));
       expectOk(engine.getRuntimeNode(nodeA.nodeId), "node A still exists after refused deletes");
-      expectOk(engine.setBotRuntimeNode(bot.botId, null, "owner"), "clear binding");
+      expectOk(engine.setMembershipRuntimeNode(bindBase.membershipId, null, "owner"), "clear membership binding");
       deep(expectOk(engine.deleteRuntimeNode(nodeA.nodeId, "owner"), "delete node A once unbound"), { deleted: true, nodeId: nodeA.nodeId }, "unbound node deletes cleanly");
     } finally {
       disposeRuntime(rt);
@@ -628,9 +764,9 @@ async function main() {
   });
 
   // ═══════════════════════════════════════════════════════════════════════════════════════════
-  // T4 — setBotRuntimeNode / BotDetail fields / invariants
+  // T4 — setMembershipRuntimeNode / project membership runtime scope invariants
   // ═══════════════════════════════════════════════════════════════════════════════════════════
-  await test("T4. setBotRuntimeNode bind/no-op/disabled/missing/null + BotDetail fields + rename/version untouched", async () => {
+  await test("T4. setMembershipRuntimeNode bind/no-op/disabled/missing/inactive/null + membership fields + bot fields decoupled + remove clears binding", async () => {
     const rt = makeRuntime("t4");
     try {
       const { engine, dir } = rt;
@@ -638,100 +774,136 @@ async function main() {
       const nodeA = expectOk(engine.createRuntimeNode({ name: "T4驻点A", host: "100.64.1.1", sshUser: "owner" }, "owner"), "create node A");
       const nodeB = expectOk(engine.createRuntimeNode({ name: "T4驻点B", host: "100.64.1.2", sshUser: "owner" }, "owner"), "create node B");
 
-      const listBefore = expectOk(engine.listBots(), "prime listBots cache");
-      const botBefore = listBefore.find((b) => b.botId === base.botId);
-      ok(Boolean(botBefore), "seeded bot in listBots");
-      eq(botBefore?.runtimeNodeId, null, "new BOT runtimeNodeId null (local default)");
-      eq(botBefore?.runtimeNodeName, null, "new BOT runtimeNodeName null");
-      ok(Object.prototype.hasOwnProperty.call(botBefore ?? {}, "runtimeNodeId"), "listBots BOT own-property runtimeNodeId");
+      const detailBefore = expectOk(engine.getProjectDetail(base.projectKey), "getProjectDetail before bind");
+      const memBefore = detailBefore.memberships.find((m) => m.membershipId === base.membershipId);
+      ok(Boolean(memBefore), "seeded membership in project detail");
+      eq(memBefore?.runtimeNodeId, null, "new membership runtimeNodeId null (local default)");
+      eq(memBefore?.runtimeNodeName, null, "new membership runtimeNodeName null");
+      eq(engine.getMembershipRuntimeNode(base.membershipId), null, "getMembershipRuntimeNode null default");
+      eq(engine.countActiveMembershipsForRuntimeNode(nodeA.nodeId), 0, "active membership count 0 before bind");
+      const botBefore = expectOk(engine.getBotDetail(base.botId), "getBotDetail before");
+      eq(botBefore.runtimeNodeId, null, "BotDetailView deprecated runtimeNodeId always null");
+      eq(botBefore.runtimeNodeName, null, "BotDetailView deprecated runtimeNodeName always null");
       const versionRows0 = countRows(dir, "SELECT count(*) AS n FROM sf_bot_versions WHERE bot_id = ?", base.botId);
-      ok(versionRows0 > 0, "seeded bot has version rows");
-      const evtSet0 = eventCount(dir, "bot.runtime_node_changed");
-      const audSet0 = auditCount(dir, "bot.runtime_node_changed");
+      const evtSet0 = eventCount(dir, "membership.runtime_node_changed");
+      const audSet0 = auditCount(dir, "membership.runtime_node_changed");
 
-      const setRes = engine.setBotRuntimeNode(base.botId, nodeA.nodeId, "owner");
-      const set = expectOk(setRes, "bind bot to node A");
+      const setRes = engine.setMembershipRuntimeNode(base.membershipId, nodeA.nodeId, "owner");
+      const set = expectOk(setRes, "bind membership to node A");
       eq(set.changed, true, "first bind changed=true");
       eq(set.previousNodeId, null, "previousNodeId null");
-      eq(set.bot.runtimeNodeId, nodeA.nodeId, "bind returns runtimeNodeId");
-      eq(set.bot.runtimeNodeName, "T4驻点A", "bind returns runtimeNodeName");
-      eq(set.bot.name, botBefore.name, "binding never renames BOT");
-      eq(set.bot.roleKey, botBefore.roleKey, "binding never changes roleKey");
-      eq(set.bot.scopeKind, botBefore.scopeKind, "binding never changes scopeKind");
-      eq(set.bot.scopeId, botBefore.scopeId, "binding never changes scopeId");
-      eq(set.bot.activeVersion, botBefore.activeVersion, "binding never bumps activeVersion");
-      eq(set.bot.owner, botBefore.owner, "binding never changes owner");
+      eq(set.membership.membershipId, base.membershipId, "result membership id");
+      eq(set.membership.runtimeNodeId, nodeA.nodeId, "bind returns membership.runtimeNodeId");
+      eq(set.membership.runtimeNodeName, "T4驻点A", "bind returns membership.runtimeNodeName");
+      eq(set.membership.botId, base.botId, "binding never changes membership botId");
+      eq(set.membership.projectId, base.projectId, "binding never changes membership projectId");
+      eq(set.membership.status, "active", "binding keeps membership active");
 
-      // note: nodeA.name is "T4驻点A" — node name does not change BOT name
       eq(countRows(dir, "SELECT count(*) AS n FROM sf_bot_versions WHERE bot_id = ?", base.botId), versionRows0, "binding never inserts sf_bot_versions");
-      eq(eventCount(dir, "bot.runtime_node_changed") - evtSet0, 1, "bot.runtime_node_changed event +1");
-      eq(auditCount(dir, "bot.runtime_node_changed") - audSet0, 1, "bot.runtime_node_changed audit +1");
-      ok(hasEffect(setRes, "bots") && hasEffect(setRes, "projects"), "setBotRuntimeNode effects bots + projects");
-      const setAudit = auditRow(dir, "bot.runtime_node_changed");
+      eq(eventCount(dir, "membership.runtime_node_changed") - evtSet0, 1, "membership.runtime_node_changed event +1");
+      eq(auditCount(dir, "membership.runtime_node_changed") - audSet0, 1, "membership.runtime_node_changed audit +1");
+      ok(hasEffect(setRes, "projects") && hasEffect(setRes, "stations") && hasEffect(setRes, "bots"), "setMembershipRuntimeNode effects projects + stations + bots");
+      const setAudit = auditRow(dir, "membership.runtime_node_changed");
       eq(String(setAudit.actor_kind), "human", "audit actorKind human");
       eq(String(setAudit.actor_id), "owner", "audit actorId owner");
       eq(String(setAudit.on_behalf_of), "human:owner", "audit onBehalfOf human:owner");
-      eq(String(setAudit.recorded_by), "panel:bots", "audit recordedBy panel:bots");
+      eq(String(setAudit.recorded_by), "panel:governance", "audit recordedBy panel:governance");
       eq(String(setAudit.decision), "allow", "audit decision allow");
+      eq(String(setAudit.target_kind), "membership", "audit targetKind membership");
+      eq(String(setAudit.target_id), base.membershipId, "audit targetId membershipId");
+      eq(String(setAudit.action), "membership.runtime_node_changed", "audit action membership.runtime_node_changed");
       ok(Boolean(setAudit.event_id), "audit linked to event");
-      const setEvt = eventRow(dir, "bot.runtime_node_changed");
+      const setEvt = eventRow(dir, "membership.runtime_node_changed");
       deep(JSON.parse(String(setEvt.actor)), { kind: "human", id: "owner" }, "event actor human owner");
-      ok(String(setEvt.payload).includes(nodeA.nodeId), "event payload records bound node id");
+      deep(JSON.parse(String(setEvt.subject)), { kind: "membership", id: base.membershipId }, "event subject membership/id");
+      const setPayload = JSON.parse(String(setEvt.payload));
+      eq(setPayload.membershipId, base.membershipId, "event payload membershipId");
+      eq(setPayload.projectId, base.projectId, "event payload projectId");
+      eq(setPayload.botId, base.botId, "event payload botId");
+      eq(setPayload.previousNodeId, null, "event payload previousNodeId null");
+      eq(setPayload.runtimeNodeId, nodeA.nodeId, "event payload runtimeNodeId");
+      const setRefs = JSON.parse(String(setEvt.refs));
+      for (const [kind, id] of [["membership", base.membershipId], ["project", base.projectId], ["bot", base.botId], ["runtime_node", nodeA.nodeId]]) {
+        ok(setRefs.some((r) => r.kind === kind && r.id === id), `event refs include ${kind}:${id}`);
+      }
 
-      eq(engine.getBotRuntimeNode(base.botId), nodeA.nodeId, "engine.getBotRuntimeNode returns node A");
-      const afterBind = expectOk(engine.listBots(), "listBots after bind (cache invalidated)");
-      eq(afterBind.find((b) => b.botId === base.botId)?.runtimeNodeId, nodeA.nodeId, "listBots reflects new binding (control cache invalidated)");
-      eq(afterBind.find((b) => b.botId === base.botId)?.runtimeNodeName, "T4驻点A", "listBots reflects runtimeNodeName");
-      const detail = expectOk(engine.getBotDetail(base.botId), "getBotDetail after bind");
-      eq(detail.runtimeNodeId, nodeA.nodeId, "getBotDetail runtimeNodeId");
-      eq(detail.runtimeNodeName, "T4驻点A", "getBotDetail runtimeNodeName");
+      eq(engine.getMembershipRuntimeNode(base.membershipId), nodeA.nodeId, "engine.getMembershipRuntimeNode returns node A");
+      eq(engine.countActiveMembershipsForRuntimeNode(nodeA.nodeId), 1, "active membership count 1 for node A");
+      const detailAfter = expectOk(engine.getProjectDetail(base.projectKey), "getProjectDetail after bind");
+      const memAfter = detailAfter.memberships.find((m) => m.membershipId === base.membershipId);
+      eq(memAfter?.runtimeNodeId, nodeA.nodeId, "getProjectDetail membership runtimeNodeId");
+      eq(memAfter?.runtimeNodeName, "T4驻点A", "getProjectDetail membership runtimeNodeName");
+      const listedMems = expectOk(engine.listProjectMemberships(base.projectId), "listProjectMemberships after bind");
+      eq(listedMems.find((m) => m.membershipId === base.membershipId)?.runtimeNodeName, "T4驻点A", "listProjectMemberships includes runtimeNodeName");
+      const botAfter = expectOk(engine.getBotDetail(base.botId), "getBotDetail after bind");
+      eq(botAfter.runtimeNodeId, null, "BOT detail does not expose membership runtime binding");
+      eq(botAfter.runtimeNodeName, null, "BOT detail runtimeNodeName stays null");
 
-      const evtBeforeNoop = eventCount(dir, "bot.runtime_node_changed");
-      const noopRes = engine.setBotRuntimeNode(base.botId, nodeA.nodeId, "owner");
+      const evtBeforeNoop = eventCount(dir, "membership.runtime_node_changed");
+      const audBeforeNoop = auditCount(dir, "membership.runtime_node_changed");
+      const noopRes = engine.setMembershipRuntimeNode(base.membershipId, nodeA.nodeId, "owner");
       const noop = expectOk(noopRes, "same-value bind is no-op");
       eq(noop.changed, false, "same-value bind changed=false");
       eq(noop.previousNodeId, nodeA.nodeId, "same-value bind previousNodeId nodeA");
       deep(noopRes.effects, [], "same-value bind returns no effects");
-      eq(eventCount(dir, "bot.runtime_node_changed"), evtBeforeNoop, "same-value bind writes no event");
+      eq(eventCount(dir, "membership.runtime_node_changed"), evtBeforeNoop, "same-value bind writes no event");
+      eq(auditCount(dir, "membership.runtime_node_changed"), audBeforeNoop, "same-value bind writes no extra audit");
 
-      expectErr(engine.setBotRuntimeNode(base.botId, "stn_missing", "owner"), "RUNTIME_NODE_NOT_FOUND", "bind missing node");
-      expectThrow("raw UPDATE sf_bots to missing node rejected by FK", () => withRawDb(dir, (db) => db.prepare("UPDATE sf_bots SET runtime_node_id = 'stn_missing' WHERE bot_id = ?").run(base.botId)));
+      expectErr(engine.setMembershipRuntimeNode(base.membershipId, "stn_missing", "owner"), "RUNTIME_NODE_NOT_FOUND", "bind missing node");
+      expectThrow("raw UPDATE membership runtime to missing node rejected by FK", () => withRawDb(dir, (db) => db.prepare("UPDATE sf_project_memberships SET runtime_node_id = 'stn_missing' WHERE membership_id = ?").run(base.membershipId)));
       expectOk(engine.updateRuntimeNode(nodeB.nodeId, { enabled: false }, "owner"), "disable node B");
-      expectErr(engine.setBotRuntimeNode(base.botId, nodeB.nodeId, "owner"), "RUNTIME_NODE_DISABLED", "bind disabled node refused");
-      eq(engine.getBotRuntimeNode(base.botId), nodeA.nodeId, "binding unchanged after refused attempts");
-      expectErr(engine.setBotRuntimeNode(base.botId, "", "owner"), "INVALID_RUNTIME_NODE_ID", "empty string node id rejected (null means local)");
-      expectErr(engine.setBotRuntimeNode(base.botId, undefined, "owner"), "INVALID_RUNTIME_NODE_ID", "undefined node id rejected");
-      expectErr(engine.setBotRuntimeNode("bot_missing", nodeA.nodeId, "owner"), "BOT_NOT_FOUND", "bind missing BOT");
+      expectErr(engine.setMembershipRuntimeNode(base.membershipId, nodeB.nodeId, "owner"), "RUNTIME_NODE_DISABLED", "bind disabled node refused");
+      eq(engine.getMembershipRuntimeNode(base.membershipId), nodeA.nodeId, "binding unchanged after refused attempts");
+      expectErr(engine.setMembershipRuntimeNode(base.membershipId, "", "owner"), "INVALID_RUNTIME_NODE_ID", "empty string node id rejected");
+      expectErr(engine.setMembershipRuntimeNode(base.membershipId, undefined, "owner"), "INVALID_RUNTIME_NODE_ID", "undefined node id rejected");
+      expectErr(engine.setMembershipRuntimeNode("pmb_missing", nodeA.nodeId, "owner"), "MEMBERSHIP_NOT_FOUND", "bind missing membership");
+      expectErr(engine.setMembershipRuntimeNode("", nodeA.nodeId, "owner"), "MEMBERSHIP_NOT_FOUND", "bind empty membership");
       expectThrow("raw DELETE of binding node refused by FK RESTRICT", () => withRawDb(dir, (db) => db.prepare("DELETE FROM sf_runtime_nodes WHERE node_id = ?").run(nodeA.nodeId)));
-      expectErr(engine.deleteRuntimeNode(nodeA.nodeId, "owner"), "RUNTIME_NODE_IN_USE", "delete node A while bound refused");
+      expectErr(engine.deleteRuntimeNode(nodeA.nodeId, "owner"), "RUNTIME_NODE_IN_USE", "delete node A while active membership bound refused");
+      const delMsg = engine.deleteRuntimeNode(nodeA.nodeId, "owner");
+      ok(String(delMsg.message || "").includes("项目成员会话") && String(delMsg.message || "").includes("项目管理"), "RUNTIME_NODE_IN_USE message directs to project 项目管理 → 运行位置");
 
-      // renameBot / updateBotVersion preserve the runtime binding & do not touch it
-      const renamed = expectOk(engine.renameBot(base.botId, "T4改名后的BOT", "owner"), "renameBot with remote binding");
+      // renameBot / updateBotVersion do not touch membership-scoped runtime location
+      const renamed = expectOk(engine.renameBot(base.botId, "T4改名后的BOT", "owner"), "renameBot with remote membership binding");
       eq(renamed.bot.name, "T4改名后的BOT", "renameBot changed name");
-      eq(renamed.bot.runtimeNodeId, nodeA.nodeId, "renameBot preserves runtimeNodeId");
-      eq(renamed.bot.runtimeNodeName, "T4驻点A", "renameBot preserves runtimeNodeName");
+      eq(renamed.bot.runtimeNodeId, null, "renameBot cannot expose BOT runtime binding");
       eq(renamed.bot.activeVersion, botBefore.activeVersion, "renameBot still does not bump version");
-      const versioned = expectOk(engine.updateBotVersion(base.botId, { whenText: "远端新版本条件" }, "owner"), "updateBotVersion with remote binding");
+      const versioned = expectOk(engine.updateBotVersion(base.botId, { whenText: "远端新版本条件" }, "owner"), "updateBotVersion with remote membership binding");
       eq(versioned.activeVersion, botBefore.activeVersion + 1, "updateBotVersion bumps activeVersion by 1");
       eq(versioned.name, "T4改名后的BOT", "updateBotVersion keeps renamed name");
-      eq(versioned.runtimeNodeId, nodeA.nodeId, "updateBotVersion preserves runtimeNodeId");
-      eq(versioned.runtimeNodeName, "T4驻点A", "updateBotVersion preserves runtimeNodeName");
+      eq(versioned.runtimeNodeId, null, "updateBotVersion BOT runtime fields stay null");
+      eq(engine.getMembershipRuntimeNode(base.membershipId), nodeA.nodeId, "membership binding survives bot rename/version changes");
+      eq(expectOk(engine.getProjectDetail(base.projectKey), "detail after bot rename").memberships.find((m) => m.membershipId === base.membershipId)?.runtimeNodeName, "T4驻点A", "membership view still resolves runtimeNodeName");
 
-      // reset to local (null) — clears binding, never local-silently
-      const evtReset0 = eventCount(dir, "bot.runtime_node_changed");
-      const resetRes = engine.setBotRuntimeNode(base.botId, null, "owner");
-      const reset = expectOk(resetRes, "reset BOT runtime to local (null)");
+      // reset to local null
+      const evtReset0 = eventCount(dir, "membership.runtime_node_changed");
+      const resetRes = engine.setMembershipRuntimeNode(base.membershipId, null, "owner");
+      const reset = expectOk(resetRes, "reset membership runtime to local (null)");
       eq(reset.changed, true, "reset changed=true");
       eq(reset.previousNodeId, nodeA.nodeId, "reset previousNodeId nodeA");
-      eq(reset.bot.runtimeNodeId, null, "reset runtimeNodeId null");
-      eq(reset.bot.runtimeNodeName, null, "reset runtimeNodeName null");
-      eq(engine.getBotRuntimeNode(base.botId), null, "engine.getBotRuntimeNode null after reset");
-      eq(eventCount(dir, "bot.runtime_node_changed") - evtReset0, 1, "reset wrote one bot.runtime_node_changed event");
-      eq(expectOk(engine.listBots(), "listBots after reset").find((b) => b.botId === base.botId)?.runtimeNodeId, null, "listBots shows null after reset");
-      eq(engine.getBotRuntimeNode("bot_missing"), null, "getBotRuntimeNode unknown bot returns null");
-      eq(engine.getBotRuntimeNode(""), null, "getBotRuntimeNode empty id returns null");
-      // after reset the node is no longer in use
-      deep(expectOk(engine.deleteRuntimeNode(nodeA.nodeId, "owner"), "delete node A after BOT reset"), { deleted: true, nodeId: nodeA.nodeId }, "unbound node A deletable");
+      eq(reset.membership.runtimeNodeId, null, "reset runtimeNodeId null");
+      eq(reset.membership.runtimeNodeName, null, "reset runtimeNodeName null");
+      eq(engine.getMembershipRuntimeNode(base.membershipId), null, "getMembershipRuntimeNode null after reset");
+      eq(engine.countActiveMembershipsForRuntimeNode(nodeA.nodeId), 0, "active membership count 0 after reset");
+      eq(eventCount(dir, "membership.runtime_node_changed") - evtReset0, 1, "reset wrote one membership.runtime_node_changed event");
+      eq(engine.getMembershipRuntimeNode("pmb_missing"), null, "getMembershipRuntimeNode unknown membership returns null");
+      eq(engine.getMembershipRuntimeNode(""), null, "getMembershipRuntimeNode empty id returns null");
+      deep(expectOk(engine.deleteRuntimeNode(nodeA.nodeId, "owner"), "delete node A after membership reset"), { deleted: true, nodeId: nodeA.nodeId }, "unbound node A deletable");
+
+      // inactive membership cannot bind; removing membership clears an existing binding
+      const nodeC = expectOk(engine.createRuntimeNode({ name: "T4驻点C", host: "100.64.1.3", sshUser: "owner" }, "owner"), "create node C");
+      expectOk(engine.setMembershipRuntimeNode(base.membershipId, nodeC.nodeId, "owner"), "bind node C before removal");
+      const removed = expectOk(engine.removeProjectMembership(base.projectKey, base.membershipId, "owner"), "remove membership");
+      eq(removed.removed, true, "removeProjectMembership returned success");
+      const memInactive = expectOk(engine.getProjectDetail(base.projectKey), "detail after removal").memberships.find((m) => m.membershipId === base.membershipId);
+      eq(memInactive, undefined, "removed membership no longer active in detail");
+      eq(engine.getMembershipRuntimeNode(base.membershipId), null, "removed membership runtime binding cleared");
+      eq(engine.countActiveMembershipsForRuntimeNode(nodeC.nodeId), 0, "removed membership no longer counted");
+      const inactiveRow = withRawDb(dir, (db) => db.prepare("SELECT status, runtime_node_id FROM sf_project_memberships WHERE membership_id = ?").get(base.membershipId));
+      eq(String(inactiveRow.status), "inactive", "removed membership marked inactive");
+      eq(inactiveRow.runtime_node_id ?? null, null, "inactive membership runtime_node_id cleared to NULL");
+      expectErr(engine.setMembershipRuntimeNode(base.membershipId, nodeC.nodeId, "owner"), "MEMBERSHIP_INACTIVE", "inactive membership cannot be bound");
+      deep(expectOk(engine.deleteRuntimeNode(nodeC.nodeId, "owner"), "delete node C after membership removal"), { deleted: true, nodeId: nodeC.nodeId }, "node C deletable after removing membership");
     } finally {
       disposeRuntime(rt);
     }
@@ -753,6 +925,7 @@ async function main() {
       // invalid inputs (no task created)
       expectErr(engine.createStationTaskIfAbsent(taskInput(base, "stn_missing", msgBad), "owner"), "RUNTIME_NODE_NOT_FOUND", "create task missing node");
       expectErr(engine.createStationTaskIfAbsent({ ...taskInput(base, node.nodeId, msgBad), botId: "bot_missing" }, "owner"), "BOT_NOT_FOUND", "create task missing bot");
+      expectErr(engine.createStationTaskIfAbsent({ ...taskInput(base, node.nodeId, msgBad), membershipId: "pmb_missing" }, "owner"), "MEMBERSHIP_NOT_FOUND", "create task missing membership");
       expectErr(engine.createStationTaskIfAbsent({ ...taskInput(base, node.nodeId, msgBad), roomMessageId: "msg_missing" }, "owner"), "STATION_ROOM_MESSAGE_NOT_FOUND", "create task missing source message");
       expectErr(engine.createStationTaskIfAbsent({ ...taskInput(base, node.nodeId, msgBad), roomId: "rm_other" }, "owner"), "STATION_ROOM_MESSAGE_MISMATCH", "create task wrong room for source message");
       expectErr(engine.createStationTaskIfAbsent({ ...taskInput(base, node.nodeId, msgBad), hopCount: 17 }, "owner"), "INVALID_STATION_TASK_HOP", "create task hop out of range");
@@ -776,7 +949,7 @@ async function main() {
       eq(task.projectId, base.projectId, "task projectId");
       eq(task.roomId, base.roomId, "task roomId");
       eq(task.roomMessageId, msg1.messageId, "task roomMessageId");
-      eq(task.membershipId, null, "task membershipId null");
+      eq(task.membershipId, base.membershipId, "task membershipId stored (non-null active project seat)");
       eq(task.threadId, effectiveThreadId(msg1), "task threadId = effectiveThreadId (messageId fallback, never NULL)");
       eq(task.hopCount, 2, "task hopCount");
       eq(task.promptText, taskInput(base, node.nodeId, msg1).promptText, "task promptText snapshot");
@@ -812,12 +985,12 @@ async function main() {
       eq(eventCount(dir, "station.task.enqueued") - evtEnq0, 1, "replay wrote no extra enqueue event");
       eq(auditCount(dir, "station.task.enqueued") - audEnq0, 1, "replay wrote no extra enqueue audit");
 
-      // raw duplicate (room_message_id, bot_id) rejected by UNIQUE
+      // raw duplicate (room_message_id, membership_id) rejected by UNIQUE
       const now = nowIso();
-      expectThrow("raw duplicate (room_message_id, bot_id) rejected by UNIQUE", () =>
+      expectThrow("raw duplicate (room_message_id, membership_id) rejected by UNIQUE", () =>
         withRawDb(dir, (db) => db.prepare(
-          "INSERT INTO sf_station_tasks (task_id,node_id,bot_id,room_id,room_message_id,thread_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)",
-        ).run("stask_dup_t5", node.nodeId, base.botId, base.roomId, msg1.messageId, msg1.messageId, now, now)));
+          "INSERT INTO sf_station_tasks (task_id,node_id,bot_id,room_id,room_message_id,membership_id,thread_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+        ).run("stask_dup_t5", node.nodeId, base.botId, base.roomId, msg1.messageId, base.membershipId, msg1.messageId, now, now)));
 
       // ── state machine on task 1 (queued → submitted → running → completed) ──
       expectErr(engine.updateStationTaskState(task.taskId, { status: "replied" }, "relay"), "STATION_TASK_STATE_CONFLICT", "queued→replied rejected (must finalize via atomic reply)");
@@ -952,12 +1125,14 @@ async function main() {
       ok(hasEffect(changeRes, "projects") && hasEffect(changeRes, "stations"), "state update effects projects+stations");
       eq(expectOk(engine.getStationTask(task3.taskId), "read task3").sessionId, "remote-sess-1", "sessionId metadata update stored");
 
-      // tasks are isolated across bots / messages: create second bot and task for msg1 with bot2 → new task allowed
+      // tasks are isolated across member sessions / bots: second BOT + membership on same msg1 → new task allowed
       const bot2 = expectOk(engine.createBot({ name: "任务BOT二", scopeKind: "org" }, "owner"), "create second bot");
-      const other = expectOk(engine.createStationTaskIfAbsent({ ...taskInput(base, node.nodeId, msg1), botId: bot2.botId }, "owner"), "create task for other bot same message");
-      eq(other.created, true, "same message for a different BOT creates a distinct task");
-      ok(other.task.taskId !== task.taskId, "distinct task id per bot");
+      const mem2 = seedMemberForBot(engine, base, bot2, "t5-bot2");
+      const other = expectOk(engine.createStationTaskIfAbsent({ ...taskInput(base, node.nodeId, msg1), botId: bot2.botId, membershipId: mem2.membershipId }, "owner"), "create task for other membership same message");
+      eq(other.created, true, "same message for a different membership creates a distinct task");
+      ok(other.task.taskId !== task.taskId, "distinct task id per membership");
       eq(other.task.botId, bot2.botId, "distinct task botId");
+      eq(other.task.membershipId, mem2.membershipId, "distinct task membershipId");
     } finally {
       disposeRuntime(rt);
     }
@@ -1204,8 +1379,10 @@ async function main() {
       "updateRuntimeNode",
       "recordRuntimeNodeProbe",
       "deleteRuntimeNode",
-      "setBotRuntimeNode",
-      "getBotRuntimeNode",
+      "setMembershipRuntimeNode",
+      "getMembershipRuntimeNode",
+      "countActiveMembershipsForRuntimeNode",
+      "findStationTaskByRoomMembership",
       "createStationTaskIfAbsent",
       "getStationTask",
       "listStationTasks",
