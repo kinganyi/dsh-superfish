@@ -242,7 +242,7 @@ function ReaderPicker({ item, link, members, busy, submit }: Pick<DetailProps, "
 }
 
 function describeReaders(link: LibraryItem["links"][number], members: DetailProps["members"], credential: boolean) {
-  if (link.shared) return credential ? "项目成员会话可读取明文" : "项目成员会话可查阅";
+  if (link.shared) return credential ? "项目内全部成员会话可读取明文" : "项目内全员可查阅";
   const permitted = link.readers.map(r => members.find(m => m.projectId === link.projectId &&
     m.sessionUid === r.sessionUid && m.botId === r.botId && m.membershipId === r.membershipId)?.name).filter(Boolean);
   return permitted.length ? "本人和 " + permitted.join("、") : "仅本人";
@@ -280,17 +280,23 @@ function ProjectLinks({ item, members, projects, projectId, busy, submit }: Deta
         <small>{describeReaders(link, members, credential)}</small>
       </div>
       <div className="sfl-row">
-        {active && <ReaderPicker item={item} link={link} members={members} busy={busy} submit={submit} />}
-        {active && (link.shared ?
-          <button type="button" className="sf-btn sf-btn-sm" disabled={busy}
-            onClick={() => submit({ action: "share", ...identity, projectId: link.projectId, shared: false })}>停止共享</button> :
-          <SfConfirmAction label={credential ? "共享明文" : "共享"} disabled={busy}
-            confirmLabel={credential ? "确认共享明文" : "确认共享"}
-            onConfirm={() => submit({ action: "share", ...identity, projectId: link.projectId, shared: true })} />)}
+        {active && credential && <>
+          <ReaderPicker item={item} link={link} members={members} busy={busy} submit={submit} />
+          {link.shared ?
+            <button type="button" className="sf-btn sf-btn-sm" disabled={busy}
+              onClick={() => submit({ action: "share", ...identity, projectId: link.projectId, shared: false })}>停止共享</button> :
+            <SfConfirmAction label="共享明文" disabled={busy} confirmLabel="确认共享明文"
+              onConfirm={() => submit({ action: "share", ...identity, projectId: link.projectId, shared: true })} />}
+        </>}
+        {active && !credential && projectId && !link.shared && (
+          <SfConfirmAction label="设为全员可查阅" disabled={busy} confirmLabel="确认全员可查阅"
+            onConfirm={() => submit({ action: "share", ...identity, projectId: link.projectId, shared: true })} />
+        )}
         {credential && <SfConfirmAction label="解除引用" disabled={busy} confirmLabel="确认移出项目"
           onConfirm={() => submit({ action: "unlink", ...identity, projectId: link.projectId })} />}
       </div>
     </div>)}
+    {!credential && projectId && links.length > 0 && <small>本项目内全部成员会话和 BOT 均可查阅，无需逐个授权。</small>}
     {credential && links.length > 0 && <>
       <small>获授权的会话可直接读取明文，内容可能进入模型和对话历史。</small>
       <small>解除引用后不再允许读取。</small>
