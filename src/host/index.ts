@@ -355,7 +355,13 @@ export { installQuestionWaterfall, QuestionRouterController } from "./question-w
 export { DshSessionAlerts, createDshSessionAlertsPlugin } from "./dsh-session-alerts.ts";
 export { installSteeringTools, buildSteeringToolDefinitions, resolveTrustedToolActor } from "./steering-tools.ts";
 export { installSuperfishTools, buildAllSuperfishToolDefinitions } from "./tool-registry.ts";
-export { ExternalExecutorRunner, buildSanitizedEnv } from "./external-executor-runner.ts";
+export {
+  ExternalExecutorRunner,
+  buildSanitizedEnv,
+  resolveExecutableInPath,
+  type ExecutableResolution,
+  type ResolveExecutableOptions,
+} from "./external-executor-runner.ts";
 export { evaluateSixLayerPolicy, validateExecutorCommand, HUMAN_GATED_CAPABILITIES } from "../domain/executors-policy.ts";
 export { FLAGSHIP_PM_FUNCTION_PACKAGE, DEFAULT_EXECUTOR_SEEDS } from "../domain/flagship-preset.ts";
 export { SqliteStorage } from "../storage/sqlite-storage.ts";

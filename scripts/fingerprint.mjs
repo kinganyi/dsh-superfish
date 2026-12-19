@@ -6,7 +6,11 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 
-const SOURCE_EXTENSIONS = [".ts", ".tsx", ".sql"];
+// `src/**` ships hand-authored runtime assets as well as TS/SQL (notably
+// `src/host/station/worker.mjs`, copied verbatim to `lib/station-worker.mjs`).
+// Every runtime source extension under `src/` must participate in the source
+// fingerprint, otherwise changing the worker would leave `src.sha256` stale.
+const SOURCE_EXTENSIONS = [".ts", ".tsx", ".sql", ".mjs"];
 const SKIP_DIRS = new Set(["node_modules", "lib", "dist", ".git", ".selftest-tmp", ".tmp"]);
 
 function listSourceFiles(dir) {

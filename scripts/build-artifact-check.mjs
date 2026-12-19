@@ -84,6 +84,22 @@ const requiredMigrations = [
   "migrations/corpus/0003_v3_corpus_realtime_tiered.sql",
   "migrations/corpus/0004_v26_perf_indexes.sql",
 ];
+// The shipped artifact contract is exactly: 5 build outputs + 27 SQL migrations = 32 files.
+// `lib/build-stamp.json` (the manifest), `lib/tsconfig.build.json` and source maps are build
+// metadata rather than independently shipped runtime artifacts, so they stay outside this set.
+const requiredBuildArtifacts = [
+  "index.js",
+  "client.js",
+  "index.d.ts",
+  "corpus-worker.js",
+  "station-worker.mjs",
+];
+const requiredArtifacts = [...requiredBuildArtifacts, ...requiredMigrations];
+check(
+  "shipped artifact manifest is complete (32 files: 5 build outputs + 27 SQL migrations)",
+  requiredArtifacts.length === 32 && new Set(requiredArtifacts).size === 32,
+  `manifest lists ${String(requiredArtifacts.length)} entries / ${String(new Set(requiredArtifacts).size)} unique`,
+);
 check(
   "shipped migration manifest is complete (27 SQL files)",
   requiredMigrations.length === 27,
@@ -175,15 +191,36 @@ if (!existsSync(STAMP_PATH)) {
     stamp.src?.sha256 === currentSrc.sha256,
     `stamp=${stamp.src?.sha256?.slice(0, 12)} current=${currentSrc.sha256.slice(0, 12)}`,
   );
-  const currentArtifacts = artifactFingerprints(LIB, Object.keys(stamp.artifacts ?? {}));
+  check(
+    "build-stamp src file count & byte total match current src/**",
+    stamp.src?.files === currentSrc.files && stamp.src?.bytes === currentSrc.bytes,
+    `stamp=${String(stamp.src?.files)}f/${String(stamp.src?.bytes)}B current=${currentSrc.files}f/${currentSrc.bytes}B`,
+  );
+  const stampedArtifacts =
+    stamp.artifacts && typeof stamp.artifacts === "object" && !Array.isArray(stamp.artifacts)
+      ? stamp.artifacts
+      : {};
+  const stampedKeys = Object.keys(stampedArtifacts);
+  const expectedSet = new Set(requiredArtifacts);
+  const missingArtifacts = requiredArtifacts.filter(
+    (name) => !Object.prototype.hasOwnProperty.call(stampedArtifacts, name),
+  );
+  const unexpectedArtifacts = stampedKeys.filter((name) => !expectedSet.has(name)).sort();
+  check(
+    "build-stamp artifact manifest equals the full 32-file shipped set",
+    missingArtifacts.length === 0 && unexpectedArtifacts.length === 0 && stampedKeys.length === requiredArtifacts.length,
+    `missing=[${missingArtifacts.join(", ")}] unexpected=[${unexpectedArtifacts.join(", ")}] stamped=${String(stampedKeys.length)}`,
+  );
+  const currentArtifacts = artifactFingerprints(LIB, requiredArtifacts);
   check(
     "build-stamp artifact manifest includes station-worker.mjs",
-    Object.prototype.hasOwnProperty.call(stamp.artifacts ?? {}, "station-worker.mjs"),
+    Object.prototype.hasOwnProperty.call(stampedArtifacts, "station-worker.mjs"),
   );
-  for (const [name, expectedSha] of Object.entries(stamp.artifacts ?? {})) {
+  for (const name of requiredArtifacts) {
+    const expectedSha = stampedArtifacts[name];
     check(
       `artifact fingerprint matches: lib/${name}`,
-      expectedSha !== null && currentArtifacts[name] === expectedSha,
+      typeof expectedSha === "string" && expectedSha.length === 64 && currentArtifacts[name] === expectedSha,
     );
   }
 }

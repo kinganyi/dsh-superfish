@@ -6,7 +6,7 @@
  * all 11 v2.4 Project Role Governance, Bounded Steering & Cordis Lifecycle contracts
  * with both positive and negative/mutation assertions:
  *  T1.  Control v4 Schema, CHECK / partial UNIQUE constraints & schema_edition='v2.4-unified'
- *  T2.  Isolated `os.tmpdir()` production control.sqlite v3->v4 lossless migration rehearsal
+ *  T2.  Isolated synthetic control.sqlite v3->v4 lossless migration & membership backfill rehearsal
  *  T3.  `spawnRoleSession`: preset rule, graceful fallback, anti-race pre-upsert + rollback,
  *       strict `workspaceId` vs `cwd` mutual exclusion & `agents.withoutInitiator` enforcement
  *  T4.  Bounded anti-storm routing (`MAX_STEERING_HOPS=2`), monotonic hop anti-spoof,
@@ -22,9 +22,10 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { dshHomeDir, PLUGIN_DIR, resolveDshSourceRoot } from "./toolchain.mjs";
 
@@ -32,7 +33,10 @@ const hostBundle = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js"
 const {
   applyForTest,
   buildSteeringToolDefinitions,
+  canonicalJson,
+  computeEventHash,
   createToolsEngineProxy,
+  GENESIS_HASH,
   MAX_STEERING_HOPS,
   openSqlite,
   PROJECT_ROLE_CONTEXT_NAME,
@@ -102,18 +106,6 @@ function safeRm(dir) {
   } catch {
     // Ignore transient Windows handle release
   }
-}
-
-function snapFile(filePath) {
-  if (!existsSync(filePath)) return { exists: false, size: -1, mtimeMs: -1 };
-  const s = statSync(filePath);
-  return { exists: true, size: s.size, mtimeMs: s.mtimeMs };
-}
-
-function resolveProdDataDir() {
-  const siblingProd = join(dirname(PLUGIN_DIR), "DSH-Home", ".dsh-data", "superfish");
-  if (existsSync(siblingProd)) return siblingProd;
-  return join(dirname(dshHomeDir()), ".dsh-data", "superfish");
 }
 
 function validateToolWithRealHost(def) {
@@ -837,41 +829,121 @@ await test("T1. Control v4 Schema, CHECK/partial UNIQUE constraints & sf_meta v2
   }
 });
 
-// ── T2: Isolated Production DB Copy v3 -> v4 Lossless Migration Rehearsal ────
-await test("T2. Isolated prod control.sqlite v3->v4 lossless migration & SuperFish自进化 PM backfill", () => {
-  const prodDir = resolveProdDataDir();
-  const prodControl = join(prodDir, "control.sqlite");
-  const prodMemory = join(prodDir, "memory.sqlite");
-  assert.ok(existsSync(prodControl), `Production control.sqlite expected at ${prodControl}`);
-
-  const lockFile = join(prodDir, ".superfish.lock");
-  const liveHostHoldingLock = existsSync(lockFile);
-  const watchFiles = [
-    prodControl,
-    ...(liveHostHoldingLock ? [] : [`${prodControl}-wal`, `${prodControl}-shm`]),
-    prodMemory,
-    ...(liveHostHoldingLock ? [] : [`${prodMemory}-wal`]),
-  ];
-  const beforeSnap = watchFiles.map((f) => [f, snapFile(f)]);
-
-  const copyDir = makeTempDir("t2-prod-rehearsal");
+// ── T2: Isolated Synthetic Control DB v3 -> v4 Lossless Migration Rehearsal (zero prod DB reads) ──
+await test("T2. Synthetic control.sqlite v3->v4 lossless migration & PM/leader membership backfill", () => {
+  const fixture = {
+    dir: makeTempDir("t2-synthetic-v3"),
+    projectId: "prj_t2_fixture",
+    projectKey: "t2-fixture",
+    projectName: "T2 合成升级夹具项目",
+    streamId: "str_t2_fixture",
+    streamKey: "t2-fixture-stream",
+    streamName: "T2 合成工作线",
+    pmBotId: "bot_t2_pm",
+    leaderBotId: "bot_t2_leader",
+    eventCount: 64,
+  };
   let st = null;
   try {
-    copyFileSync(prodControl, join(copyDir, "control.sqlite"));
-    if (existsSync(`${prodControl}-wal`)) {
-      copyFileSync(`${prodControl}-wal`, join(copyDir, "control.sqlite-wal"));
-    }
-    if (existsSync(prodMemory)) {
-      copyFileSync(prodMemory, join(copyDir, "memory.sqlite"));
-      if (existsSync(`${prodMemory}-wal`)) {
-        copyFileSync(`${prodMemory}-wal`, join(copyDir, "memory.sqlite-wal"));
+    // 1) Build a real v3 control.sqlite from the shipped 0001..0003 migrations only.
+    const fixtureDb = openSqlite(join(fixture.dir, "control.sqlite"), { profile: "control" });
+    try {
+      const controlMigrationsDir = join(PLUGIN_DIR, "lib", "migrations", "control");
+      const v3Migrations = readdirSync(controlMigrationsDir)
+        .filter((name) => /^000[1-3]_.*\.sql$/.test(name))
+        .sort();
+      assert.deepEqual(
+        v3Migrations.map((name) => Number.parseInt(name.slice(0, 4), 10)),
+        [1, 2, 3],
+        "synthetic fixture must start from shipped control migrations v1..v3",
+      );
+      for (const migrationName of v3Migrations) {
+        const version = Number.parseInt(migrationName.slice(0, 4), 10);
+        const sql = readFileSync(join(controlMigrationsDir, migrationName), "utf8").replace(/\r\n/g, "\n");
+        fixtureDb.exec(sql);
+        const checksum = createHash("sha256").update(sql, "utf8").digest("hex");
+        fixtureDb
+          .prepare("INSERT INTO sf_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)")
+          .run(version, migrationName, checksum, "2026-01-01T00:00:00.000Z");
+        fixtureDb.exec(`PRAGMA user_version = ${String(version)}`);
       }
+      const v3Edition = fixtureDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get();
+      assert.equal(String(v3Edition?.value ?? ""), "v2.3-unified");
+      const preTables = fixtureDb
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('sf_project_memberships','sf_goal_proposals')")
+        .all();
+      assert.equal(preTables.length, 0, "synthetic v3 fixture must predate the v2.4 membership/goal tables");
+
+      const now = "2026-01-01T00:00:00.000Z";
+      const insertBot = fixtureDb.prepare(
+        `INSERT INTO sf_bots (bot_id, name, scope_kind, scope_id, status, is_flagship, active_version, avoid_frozen, created_at)
+         VALUES (?, ?, 'org', 'org:t2-fixture', 'active', 0, 1, 0, ?)`,
+      );
+      insertBot.run(fixture.pmBotId, "T2 合成项目经理", now);
+      insertBot.run(fixture.leaderBotId, "T2 合成工作线负责人", now);
+      fixtureDb.prepare(
+        `INSERT INTO sf_projects (project_id, key, name, type, status, default_bot_id, created_at, updated_at)
+         VALUES (?, ?, ?, 'code', 'active', ?, ?, ?)`,
+      ).run(fixture.projectId, fixture.projectKey, fixture.projectName, fixture.pmBotId, now, now);
+      fixtureDb.prepare(
+        `INSERT INTO sf_streams (stream_id, project_id, key, name, status, leader_bot_id, created_at)
+         VALUES (?, ?, ?, ?, 'active', ?, ?)`,
+      ).run(fixture.streamId, fixture.projectId, fixture.streamKey, fixture.streamName, fixture.leaderBotId, now);
+
+      // Deterministic 64-event hash chain: a real ledger to prove the v3->v4 upgrade preserves it.
+      const insertEvent = fixtureDb.prepare(
+        `INSERT INTO sf_events (event_id, ts, type, payload, cause_event_id, refs, schema, trace, prev_hash, hash, actor, subject)
+         VALUES (?, ?, ?, ?, ?, ?, 'sfevt@1', ?, ?, ?, ?, ?)`,
+      );
+      let prevHash = GENESIS_HASH;
+      let prevEventId = null;
+      for (let i = 0; i < fixture.eventCount; i += 1) {
+        const eventId = `evt_t2_fixture_${String(i).padStart(4, "0")}`;
+        const ts = new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString();
+        const type = "t2.fixture.synthetic";
+        const actor = { kind: "system", id: "fixture:t2-synthetic" };
+        const subject = { kind: "project", id: fixture.projectId };
+        const payload = { index: i, fixture: "t2-v3-v4" };
+        const refs = [{ kind: "project", id: fixture.projectId }];
+        const trace = { trace_id: `trace_t2_fixture_${String(i).padStart(4, "0")}` };
+        const hash = computeEventHash({
+          event_id: eventId,
+          ts,
+          type,
+          actor,
+          subject,
+          payload,
+          cause_event_id: prevEventId,
+          refs,
+          schema: "sfevt@1",
+          trace,
+          prev_hash: prevHash,
+        });
+        insertEvent.run(
+          eventId,
+          ts,
+          type,
+          canonicalJson(payload),
+          prevEventId,
+          canonicalJson(refs),
+          canonicalJson(trace),
+          prevHash,
+          hash,
+          canonicalJson(actor),
+          canonicalJson(subject),
+        );
+        prevHash = hash;
+        prevEventId = eventId;
+      }
+    } finally {
+      fixtureDb.close();
     }
 
-    st = SqliteStorage.open({ dataDir: copyDir });
+    // 2) Boot the real storage layer on the synthetic v3 dir: migrations v4..latest must run losslessly.
+    st = SqliteStorage.open({ dataDir: fixture.dir });
     const mig = st.getMigrationHealth();
     assert.equal(mig.control.ok, true);
-    assert.ok(mig.control.version >= 6, `Migrated prod copy must reach Control DB >= v6, got ${mig.control.version}`);
+    assert.ok(mig.control.version >= 6, `Migrated fixture must reach Control DB >= v6, got ${mig.control.version}`);
 
     const fk = st.controlDb.prepare("PRAGMA foreign_key_check").all();
     assert.equal(fk.length, 0, `foreign_key_check must be empty: ${JSON.stringify(fk.slice(0, 5))}`);
@@ -880,41 +952,58 @@ await test("T2. Isolated prod control.sqlite v3->v4 lossless migration & SuperFi
 
     const chain = verifyEventChain(st.iterateAllEvents());
     assert.equal(chain.ok, true, `sf_events hash-chain broken: ${chain.reason}`);
-    assert.ok(chain.verified >= 32743, `Expected >= 32743 events verified, got ${chain.verified}`);
+    assert.equal(chain.verified, fixture.eventCount, `expected ${fixture.eventCount} verified synthetic events, got ${chain.verified}`);
+    assert.equal(chain.total, fixture.eventCount);
     assert.equal(chain.verified, chain.total);
 
     const edition = st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get();
-  assert.equal(String(edition?.value ?? ""), "v3.2-unified");
+    assert.equal(String(edition?.value ?? ""), "v3.2-unified");
 
-    // Verify `SuperFish自进化` PM auto-backfilled into `sf_project_memberships`
-    const sfProj = st.controlDb
-      .prepare("SELECT project_id, default_bot_id FROM sf_projects WHERE name = 'SuperFish自进化'")
-      .get();
-    assert.ok(sfProj && sfProj.default_bot_id, "Production DB must contain SuperFish自进化 with default_bot_id");
+    const projectRow = st.controlDb
+      .prepare("SELECT project_id, name, default_bot_id FROM sf_projects WHERE project_id = ?")
+      .get(fixture.projectId);
+    assert.ok(projectRow, "synthetic v3 project must survive the migration");
+    assert.equal(String(projectRow.name), fixture.projectName);
+    assert.equal(String(projectRow.default_bot_id), fixture.pmBotId);
+
+    // v2.4 backfill: existing project.default_bot_id -> active PM (super-agent-pm)
     const pmRow = st.controlDb
       .prepare(
-        `SELECT membership_id, bot_id, role, preset_id, status, stream_id
+        `SELECT membership_id, bot_id, role, preset_id, status, stream_id, assigned_by
          FROM sf_project_memberships
          WHERE project_id = ? AND role = 'pm' AND status = 'active'`,
       )
-      .get(sfProj.project_id);
-    assert.ok(pmRow, "SuperFish自进化 PM must be auto-backfilled into sf_project_memberships");
-    assert.equal(pmRow.bot_id, sfProj.default_bot_id);
+      .get(fixture.projectId);
+    assert.ok(pmRow, "synthetic project default bot must be backfilled as active PM");
+    assert.equal(pmRow.bot_id, fixture.pmBotId);
     assert.equal(pmRow.preset_id, "super-agent-pm");
     assert.equal(pmRow.stream_id, null);
+    assert.equal(pmRow.assigned_by, "migration_v24");
 
-    console.log(`    ↳ prod v3->v4 rehearsal: events=${chain.verified}/${chain.total}, fk=0, SuperFish自进化 PM=${pmRow.bot_id} (preset=${pmRow.preset_id})`);
+    // v2.4 backfill: existing stream.leader_bot_id -> active leader (super-agent-pm)
+    const leaderRow = st.controlDb
+      .prepare(
+        `SELECT membership_id, bot_id, role, preset_id, status, stream_id, assigned_by
+         FROM sf_project_memberships
+         WHERE project_id = ? AND stream_id = ? AND role = 'leader' AND status = 'active'`,
+      )
+      .get(fixture.projectId, fixture.streamId);
+    assert.ok(leaderRow, "synthetic stream leader bot must be backfilled as active leader");
+    assert.equal(leaderRow.bot_id, fixture.leaderBotId);
+    assert.equal(leaderRow.preset_id, "super-agent-pm");
+    assert.equal(leaderRow.stream_id, fixture.streamId);
+    assert.equal(leaderRow.assigned_by, "migration_v24");
+
+    console.log(
+      `    ↳ synthetic v3->v4 rehearsal: events=${chain.verified}/${chain.total}, fk=0, PM=${pmRow.bot_id}, leader=${leaderRow.bot_id} (preset=${pmRow.preset_id})`,
+    );
   } finally {
     try {
       st?.close();
     } catch {
       /* ignore */
     }
-    safeRm(copyDir);
-  }
-
-  for (const [f, before] of beforeSnap) {
-    assert.deepEqual(snapFile(f), before, `Production file must stay untouched: ${f}`);
+    safeRm(fixture.dir);
   }
 });
 
