@@ -112,13 +112,10 @@ function createMockHost() {
 
 // ── T5 worker: two independent SQLite connections race the same `previousId` ──────────────
 if (!isMainThread) {
-  // Import only the storage engine in the worker thread: importing the full host bundle here would
-  // boot plugin-side handles (corpus worker etc.) that keep the worker thread alive after the race.
-  const { openSqlite: openWorkerDb } = await import(
-    pathToFileURL(join(PLUGIN_DIR, "src", "storage", "sqlite-engine.ts")).href
-  );
-  const { CompanionStore: WorkerCompanionStore } = await import(
-    pathToFileURL(join(PLUGIN_DIR, "src", "storage", "companion-store.ts")).href
+  // Import the small non-shipped test-exports build artifact in the worker thread: importing the
+  // full host bundle here would boot the corpus worker channel and keep the thread alive.
+  const { openSqlite: openWorkerDb, CompanionStore: WorkerCompanionStore } = await import(
+    pathToFileURL(join(PLUGIN_DIR, "lib", "test-exports.js")).href
   );
   const db = openWorkerDb(workerData.file);
   try {
@@ -171,10 +168,7 @@ function raceWriteTurn(file, barrier, payload) {
 
 async function main() {
   const hostMod = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
-  const { applyForTest, openSqlite } = hostMod;
-  const { CompanionStore } = await import(
-    pathToFileURL(join(PLUGIN_DIR, "src", "storage", "companion-store.ts")).href
-  );
+  const { applyForTest, openSqlite, CompanionStore } = hostMod;
 
   // ── T1: O-7 seat↔session ownership invariants ──────────────────────────────────────────
   await test("T1. O-7 seat↔session ownership: bind/claim/switchBot/unclaim cannot tear bot/project/stream ownership", async () => {

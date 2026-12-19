@@ -24,85 +24,35 @@ import {
 import { sha256Hex } from "../domain/hashing.ts";
 import { generateUlid, nowIso } from "../domain/ids.ts";
 import { buildMatchPlan, tokensColumn } from "../domain/search-provenance.ts";
+import { ensureMigrations } from "./migrator.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
 import { makeSnippet, parseJsonSafe, strOrNull } from "./store-helpers.ts";
 
 type Row = Record<string, unknown>;
 
-// Independent additive schema: legacy hosts may still open and back up this DB.
-// Never modify the core migration ledger or user_version for an optional extension.
-// Further changes must migrate schema_version transactionally, preserving the identity.
-const SCHEMA_V1 = `
-  CREATE TABLE sf_companion_profile (
-    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-    schema_version INTEGER NOT NULL,
-    id TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    model_ref TEXT NOT NULL DEFAULT '',
-    quiet INTEGER NOT NULL DEFAULT 0 CHECK(quiet IN (0, 1)),
-    allow_context INTEGER NOT NULL DEFAULT 0 CHECK(allow_context IN (0, 1))
-  );
-  CREATE TABLE sf_companion_threads (
-    id TEXT PRIMARY KEY,
-    title TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
-  CREATE INDEX sf_companion_recent ON sf_companion_threads(updated_at DESC, id DESC);
-
-  CREATE TABLE sf_companion_messages (
-    seq INTEGER PRIMARY KEY,
-    id TEXT UNIQUE NOT NULL,
-    thread_id TEXT NOT NULL REFERENCES sf_companion_threads(id) ON DELETE CASCADE,
-    request_id TEXT NOT NULL,
-    request_hash TEXT,
-    role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
-    text TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    details TEXT CHECK(json_valid(details) OR details IS NULL),
-    UNIQUE(request_id, role)
-  );
-  CREATE INDEX sf_companion_messages_in_thread ON sf_companion_messages(thread_id, seq);
-
-  CREATE TABLE sf_companion_records (
-    seq INTEGER PRIMARY KEY,
-    id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('memory', 'commitment', 'reflection', 'origin')),
-    text TEXT NOT NULL,
-    due_at TEXT,
-    done INTEGER NOT NULL CHECK(done IN (0, 1)),
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    message_id TEXT REFERENCES sf_companion_messages(id) ON DELETE SET NULL,
-    version INTEGER NOT NULL CHECK(version > 0),
-    current INTEGER NOT NULL CHECK(current IN (0, 1)),
-    UNIQUE(id, version),
-    CHECK(kind = 'commitment' OR (done = 0 AND due_at IS NULL))
-  );
-  CREATE UNIQUE INDEX sf_companion_head ON sf_companion_records(id) WHERE current = 1;
-  CREATE UNIQUE INDEX sf_companion_confirmation ON sf_companion_records(message_id) WHERE current = 1;
-  CREATE INDEX sf_companion_sources ON sf_companion_records(message_id);
-  CREATE INDEX sf_companion_latest ON sf_companion_records(seq DESC) WHERE current = 1;
-  CREATE INDEX sf_companion_due ON sf_companion_records(due_at, seq)
-    WHERE current = 1 AND kind = 'commitment' AND done = 0;
-
-  CREATE VIRTUAL TABLE sf_companion_recall USING fts5(
-    tokens, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2'
-  );
-`;
-
+// Wave2 Y-02: the companion schema (4 tables + contentless FTS5) is owned by control migration
+// 0019, so it is checksum-verified by the same ledger as every other control table. This store
+// only verifies schema_version and seeds the singleton owner identity on first use.
 function initialize(db: SqlDatabase): void {
+  // Standalone callers/tests may hand us an unmigrated handle; production already migrated in
+  // SqliteStorage.open(). ensureMigrations is idempotent and must run outside the outer tx.
+  ensureMigrations(db, "control");
   inImmediateTx(db, () => {
-    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sf_companion_profile'").get()) {
-      const row = db.prepare("SELECT schema_version FROM sf_companion_profile WHERE singleton=1").get();
-      if (row?.schema_version !== 1) {
+    const row = db.prepare("SELECT schema_version FROM sf_companion_profile WHERE singleton=1").get();
+    if (row) {
+      if (Number(row.schema_version) !== 1) {
         throw new CompanionError("CONFLICT", "身份档案缺失或版本不兼容，已停止写入。");
       }
       return;
     }
-    db.exec(SCHEMA_V1);
-    db.prepare("INSERT INTO sf_companion_profile(singleton,schema_version,id,created_at) VALUES (1,1,?,?)")
+    // INSERT OR IGNORE loses the race gracefully if two handles construct the store at once:
+    // the winner's identity is then read back and never overwritten.
+    db.prepare("INSERT OR IGNORE INTO sf_companion_profile(singleton,schema_version,id,created_at) VALUES (1,1,?,?)")
       .run("sf_" + generateUlid(), nowIso());
+    const seeded = db.prepare("SELECT schema_version FROM sf_companion_profile WHERE singleton=1").get();
+    if (Number(seeded?.schema_version) !== 1) {
+      throw new CompanionError("CONFLICT", "身份档案缺失或版本不兼容，已停止写入。");
+    }
   });
 }
 

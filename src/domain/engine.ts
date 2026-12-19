@@ -6061,6 +6061,24 @@ export class SuperfishEngine {
   }
 
   /**
+   * Wave2 outbox reconciliation (panel/host only — never exposed on `EngineForTools`): list room
+   * messages committed as `pending` before `createdBefore` so the host can re-dispatch the durable
+   * signal after a crash between the DB commit and the in-memory outbox flush.
+   */
+  listPendingRoomMessages(
+    limit?: number,
+    createdBefore?: string,
+  ): DomainResult<readonly RoomMessageView[]> {
+    try {
+      const list = this.storage.listPendingRoomMessages;
+      if (typeof list !== "function") return okResult([]);
+      return okResult(list.call(this.storage, limit, createdBefore));
+    } catch (err) {
+      return errResult("ROOM_PENDING_LIST_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
    * v2.10: attach resolved "go to conversation" links to a batch of steering messages.
    * One batch lookup per request (no N+1); archived/missing sessions come back `available:false`.
    * Panel-only method (never exposed to `EngineForTools`).
@@ -14258,6 +14276,7 @@ export type EngineForPanel = Pick<
   | "listRooms"
   | "postRoomMessage"
   | "listRoomMessages"
+  | "listPendingRoomMessages"
   | "attachRoomSessionLinks"
   | "getRoomSteeringHopStats"
   | "getRoomMessage"

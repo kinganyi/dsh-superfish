@@ -40,6 +40,8 @@ export type AnalysisAutoRunStatus =
   | "failed"
   | "stopped";
 
+export type AnalysisAutoRunStopReason = "max_batches" | "no_progress" | "time_limit";
+
 export interface AnalysisAutoRunState {
   readonly groupKind: AnalysisAutoRunGroupKind;
   readonly status: AnalysisAutoRunStatus;
@@ -52,6 +54,8 @@ export interface AnalysisAutoRunState {
   readonly endedAt: string | null;
   readonly order: "newest" | "oldest";
   readonly includeSubagents: boolean;
+  /** Circuit-breaker reason when the loop stopped itself; null for normal completion/stop. */
+  readonly stopReason?: AnalysisAutoRunStopReason | null;
 }
 
 export interface AnalysisAutoRunOptions {
@@ -95,6 +99,14 @@ export interface AnalysisAutoRunnerDeps {
   readonly engine: AnalysisAutoRunEngine;
   readonly analysisRunner: AnalysisAutoRunBatchExecutor;
   readonly now?: () => string;
+  /**
+   * Anti-runaway budget (audit LLM10). The loop is single-flight and stops on the first failed
+   * batch already; these ceilings additionally stop a loop that keeps "succeeding" forever
+   * (cursor stuck / zero-progress batches) or runs longer than the owner intended.
+   */
+  readonly maxBatches?: number;
+  readonly maxNoProgressBatches?: number;
+  readonly maxDurationMs?: number;
 }
 
 export type AnalysisAutoRunStartResult =
@@ -123,6 +135,13 @@ export const ANALYSIS_AUTO_RUN_BATCH_SIZES: Readonly<Record<AnalysisAutoRunGroup
   corpus_triage: 50,
   memory_consolidate: 10,
 };
+
+/** Default ceilings for one owner-triggered auto-run (all overridable per instance). */
+export const ANALYSIS_AUTO_RUN_DEFAULT_LIMITS = {
+  maxBatches: 50,
+  maxNoProgressBatches: 3,
+  maxDurationMs: 30 * 60_000,
+} as const;
 
 const ANALYSIS_AUTO_RUN_LABELS: Readonly<Record<AnalysisAutoRunGroupKind, string>> = {
   vault_analysis: "知识库分析",
@@ -160,6 +179,9 @@ export class AnalysisAutoRunner {
   private readonly engine: AnalysisAutoRunEngine;
   private readonly analysisRunner: AnalysisAutoRunBatchExecutor;
   private readonly now: () => string;
+  private readonly maxBatches: number;
+  private readonly maxNoProgressBatches: number;
+  private readonly maxDurationMs: number;
   private readonly runs = new Map<AnalysisAutoRunGroupKind, AutoRunRecord>();
   private disposed = false;
 
@@ -167,6 +189,20 @@ export class AnalysisAutoRunner {
     this.engine = deps.engine;
     this.analysisRunner = deps.analysisRunner;
     this.now = deps.now ?? (() => new Date().toISOString());
+    this.maxBatches =
+      typeof deps.maxBatches === "number" && Number.isFinite(deps.maxBatches) && deps.maxBatches >= 1
+        ? Math.floor(deps.maxBatches)
+        : ANALYSIS_AUTO_RUN_DEFAULT_LIMITS.maxBatches;
+    this.maxNoProgressBatches =
+      typeof deps.maxNoProgressBatches === "number"
+      && Number.isFinite(deps.maxNoProgressBatches)
+      && deps.maxNoProgressBatches >= 1
+        ? Math.floor(deps.maxNoProgressBatches)
+        : ANALYSIS_AUTO_RUN_DEFAULT_LIMITS.maxNoProgressBatches;
+    this.maxDurationMs =
+      typeof deps.maxDurationMs === "number" && Number.isFinite(deps.maxDurationMs) && deps.maxDurationMs >= 1
+        ? Math.floor(deps.maxDurationMs)
+        : ANALYSIS_AUTO_RUN_DEFAULT_LIMITS.maxDurationMs;
     const ts = this.now();
     for (const groupKind of ANALYSIS_AUTO_RUN_GROUP_KINDS) {
       this.runs.set(groupKind, {
@@ -182,6 +218,7 @@ export class AnalysisAutoRunner {
           endedAt: null,
           order: "newest",
           includeSubagents: false,
+          stopReason: null,
         },
         stopRequested: false,
         loop: null,
@@ -331,6 +368,7 @@ export class AnalysisAutoRunner {
       endedAt: null,
       order: options.order === "oldest" ? "oldest" : "newest",
       includeSubagents: options.includeSubagents === true,
+      stopReason: null,
     };
     rec.loop = this.runLoop(rec, token)
       .catch((err: unknown) => {
@@ -423,7 +461,11 @@ export class AnalysisAutoRunner {
     rec: AutoRunRecord,
     token: number,
     status: "done" | "failed" | "stopped",
-    extra: { readonly itemsProcessed?: number; readonly lastError?: string | null } = {},
+    extra: {
+      readonly itemsProcessed?: number;
+      readonly lastError?: string | null;
+      readonly stopReason?: AnalysisAutoRunStopReason | null;
+    } = {},
   ): void {
     if (rec.token !== token) return;
     const ts = this.now();
@@ -434,6 +476,7 @@ export class AnalysisAutoRunner {
       itemsProcessed:
         extra.itemsProcessed !== undefined ? extra.itemsProcessed : rec.state.itemsProcessed,
       lastError: extra.lastError ?? null,
+      stopReason: extra.stopReason ?? null,
       endedAt: ts,
       updatedAt: ts,
     };
@@ -441,12 +484,36 @@ export class AnalysisAutoRunner {
 
   private async runLoop(rec: AutoRunRecord, token: number): Promise<void> {
     try {
+      const startedAtMs = rec.state.startedAt ? Date.parse(rec.state.startedAt) : Number.NaN;
+      const elapsedMs = (): number => {
+        if (!Number.isFinite(startedAtMs)) return 0;
+        const nowMs = Date.parse(this.now());
+        return Number.isFinite(nowMs) ? Math.max(0, nowMs - startedAtMs) : 0;
+      };
+      let noProgressStreak = 0;
+      let lastBatchId: string | null = null;
       while (rec.token === token) {
         // Give HTTP requests / timers a turn before each pull; stop or dispose may land here.
         await yieldToEventLoop();
         if (rec.token !== token) return;
         if (this.disposed || rec.stopRequested) {
           this.commitTerminal(rec, token, "stopped", { lastError: null });
+          return;
+        }
+        // Circuit breaker 1/3: per-run batch budget (anti-runaway cost ceiling).
+        if (rec.state.batchesStarted >= this.maxBatches) {
+          this.commitTerminal(rec, token, "failed", {
+            lastError: `已达单次自动运行批次数上限（${this.maxBatches} 批），已自动停止以免持续消耗模型额度；如需继续请手动重新启动`,
+            stopReason: "max_batches",
+          });
+          return;
+        }
+        // Circuit breaker 2/3: wall-clock ceiling for one auto-run.
+        if (elapsedMs() >= this.maxDurationMs) {
+          this.commitTerminal(rec, token, "failed", {
+            lastError: `自动运行超过单次时长上限（${Math.round(this.maxDurationMs / 1000)} 秒），已自动停止；如需继续请手动重新启动`,
+            stopReason: "time_limit",
+          });
           return;
         }
 
@@ -492,6 +559,8 @@ export class AnalysisAutoRunner {
           this.commitTerminal(rec, token, "done", { lastError: null });
           return;
         }
+        const repeatedBatch = lastBatchId === batch.batchId;
+        lastBatchId = batch.batchId;
         if (this.disposed || rec.stopRequested) {
           // Defensive: no await happened since the pre-pull check, but never run after a stop.
           this.abortBatchQuietly(batch.batchId);
@@ -535,12 +604,25 @@ export class AnalysisAutoRunner {
           return;
         }
         if (outcome.status === "done") {
+          // Circuit breaker 3/3: a "done" batch that processed nothing (or re-claimed the exact
+          // same batch id) is not progress; a short streak means the cursor is stuck and the loop
+          // must stop instead of spinning forever on the LLM budget.
+          const madeProgress = processedDelta > 0 && !repeatedBatch;
+          noProgressStreak = madeProgress ? 0 : noProgressStreak + 1;
           rec.state = {
             ...rec.state,
             itemsProcessed,
             currentBatchId: null,
             updatedAt: this.now(),
           };
+          if (noProgressStreak >= this.maxNoProgressBatches) {
+            this.commitTerminal(rec, token, "failed", {
+              itemsProcessed,
+              lastError: `连续 ${noProgressStreak} 批没有处理进展（样本数为零或游标未前进），已熔断停止自动运行`,
+              stopReason: "no_progress",
+            });
+            return;
+          }
           continue;
         }
         if (outcome.status === "aborted") {

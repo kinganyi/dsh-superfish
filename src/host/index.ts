@@ -37,6 +37,7 @@ import { CorpusTieringScheduler } from "../app/corpus-tiering-scheduler.ts";
 import { DEFAULT_CORPUS_TIERING_CONFIG } from "../domain/corpus-v3.ts";
 import { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
 import { EffectsOutbox } from "../app/effects-outbox.ts";
+import { reconcilePendingRoomMessages } from "../app/outbox-reconcile.ts";
 import { createKrDeliveryVerifier, resolveKrArtifactMaxBytes } from "../app/kr-delivery-verifier.ts";
 import { detectSubagentFromHostRecord, extractHostSessionId } from "../app/host-session-identity.ts";
 import type {
@@ -70,7 +71,7 @@ import {
 import type { HostSessionArchiveHookResult } from "../domain/role-retirement.ts";
 import { isRoleRetirementCloseReason } from "../domain/role-retirement.ts";
 import { DirLockError } from "../storage/dir-lock.ts";
-import { SqliteStorage } from "../storage/sqlite-storage.ts";
+import { SqliteStorage, type MemoryAccessRetentionOptions } from "../storage/sqlite-storage.ts";
 import { installAgentScopeGuards } from "./agent-scope-guard.ts";
 import { ChannelNotifier } from "./channel-notifier.ts";
 import {
@@ -389,6 +390,69 @@ export { CorpusBackfillScheduler } from "../app/corpus-backfill-scheduler.ts";
 export { CorpusTieringScheduler } from "../app/corpus-tiering-scheduler.ts";
 export { createDefaultHostAdapters, extractDshLiveEvent } from "../app/adapters/index.ts";
 
+// ── Test-seam re-exports (Artifact Truth) ────────────────────────────────────────────────
+// Verification suites import the built `lib/index.js` bundle, so every host symbol a suite
+// exercises must be part of the shipped host artifact. These are real production exports
+// (same modules, same build); no test-only implementation lives here. Pure client-side
+// view helpers come from the separate non-shipped `lib/test-exports.js` build artifact.
+export {
+  ANALYSIS_AUTO_RUN_GROUP_KINDS,
+  ANALYSIS_AUTO_RUN_DEFAULT_LIMITS,
+  isAnalysisAutoRunGroupKind,
+} from "../app/analysis-auto-runner.ts";
+export { reconcilePendingRoomMessages } from "../app/outbox-reconcile.ts";
+export { tryHandleEvolutionAnalysisRoutes } from "./routes/evolution-analysis-routes.ts";
+export { buildAnalysisToolDefinitions } from "./analysis-tools.ts";
+export { createRouteContext } from "./route-helpers.ts";
+export { CompanionStore } from "../storage/companion-store.ts";
+export {
+  DesktopChatError,
+  DesktopPresenceExporter,
+  projectPresenceFeed,
+} from "./desktop-presence.ts";
+export { readLibraryInputs, captureLibraryMessage } from "../app/library-capture.ts";
+export { createProjectSecretCodec } from "./project-secret.ts";
+export {
+  MigrationForeignKeyError,
+  ensureMigrations,
+  hasPendingMigrations,
+  loadMigrations,
+  verifyMigrations,
+} from "../storage/migrator.ts";
+export {
+  RealpathCache,
+  resolveSafeSubpath,
+  atomicWriteFile,
+  renameSyncWithRetry,
+} from "../storage/versioned-file-store.ts";
+export {
+  wrapMutationTrackingDatabase,
+  unwrapRawSqliteDb,
+  registerSqliteDbAlias,
+  inImmediateTx,
+} from "../storage/sqlite-engine.ts";
+export { policyVeto } from "../domain/executors-policy.ts";
+export {
+  comparablePathKey,
+  hasPathTraversal,
+  isAbsolutePathString,
+  isSameOrSubPathKey,
+  normalizeConstraintPathKey,
+  normalizePathKey,
+} from "../domain/path-utils.ts";
+export { isPathWithinScope, isShellToolName } from "../domain/presence-scope.ts";
+export { resolveScopePathWithRealpath } from "./agent-scope-guard.ts";
+export {
+  ROLE_RETIREMENT_CLOSE_REASONS,
+  isRoleRetirementCloseReason,
+} from "../domain/role-retirement.ts";
+export {
+  STATION_REMOTE_POWERSHELL_SCRIPT,
+  STATION_BOOTSTRAP_POWERSHELL,
+  STATION_TEMP_QUERY_POWERSHELL,
+  STATION_DELETE_POWERSHELL,
+} from "./station-script.ts";
+
 export const name = "dsh-superfish";
 
 /**
@@ -438,6 +502,16 @@ export interface SuperfishPluginConfig {
   readonly krArtifactMaxBytes?: number;
   /** v3.2: start the remote-station relay background poller on boot (default true in production, false in `applyForTest`). */
   readonly stationRelayOnBoot?: boolean;
+  /** Wave2 Y-01: bounded mem_access telemetry retention (defaults 30 days / 250k rows; false disables). */
+  readonly memoryAccessRetention?: false | MemoryAccessRetentionOptions;
+  /** Wave2 Y-01: periodic mem_access retention interval in ms (default 3_600_000; 0 disables timer). */
+  readonly memoryAccessRetentionIntervalMs?: number;
+  /** Wave2: hard cap on model calls for one analysis batch (default 64; anti-runaway budget gate). */
+  readonly analysisMaxLlmCallsPerBatch?: number;
+  /** Wave2: AnalysisAutoRunner circuit-breaker ceilings (defaults 50 batches / 3 no-progress / 30 min). */
+  readonly analysisAutoMaxBatches?: number;
+  readonly analysisAutoMaxNoProgressBatches?: number;
+  readonly analysisAutoMaxDurationMs?: number;
 }
 
 export interface SuperfishRuntimeHandle {
@@ -759,12 +833,17 @@ function bootRuntime(
 ): SuperfishRuntimeHandle {
   const dataDir = resolveDefaultDataDir(config.dataDir);
   const prefix = config.panelApiPrefix ?? DEFAULT_PANEL_API_PREFIX;
+  // Wave2 outbox reconciliation boundary: only rows created before this boot can be orphans.
+  const outboxBootIso = new Date().toISOString();
   const allowUnauthenticatedLocalOwner =
     config.allowUnauthenticatedLocalOwner ?? defaultAllowLocalOwner;
 
   let storage: SqliteStorage;
   try {
-    storage = SqliteStorage.open({ dataDir });
+    storage = SqliteStorage.open({
+      dataDir,
+      ...(config.memoryAccessRetention !== undefined ? { memoryAccessRetention: config.memoryAccessRetention } : {}),
+    });
   } catch (err) {
     if (err instanceof DirLockError) {
       const holderPid = err.holder?.pid ?? "未知";
@@ -1197,6 +1276,7 @@ function bootRuntime(
     agents: agentsSvc,
     agentDefaultModel: dynamicDefaultModel,
     outbox,
+    maxLlmCallsPerBatch: config.analysisMaxLlmCallsPerBatch,
   });
   // Reap any orphaned `running` batches left behind by a prior host exit
   analysisRunner.reapStaleRunningBatches();
@@ -1204,6 +1284,9 @@ function bootRuntime(
   const analysisAutoRunner = new AnalysisAutoRunner({
     engine: panelEngine,
     analysisRunner,
+    maxBatches: config.analysisAutoMaxBatches,
+    maxNoProgressBatches: config.analysisAutoMaxNoProgressBatches,
+    maxDurationMs: config.analysisAutoMaxDurationMs,
   });
 
   const channelNotifier = new ChannelNotifier({ engine: panelEngine });
@@ -1500,6 +1583,28 @@ function bootRuntime(
   });
 
   // Build single shared `panelHandler` instance (zero duplicate construction)
+  // Wave2 startup reconciliation: the in-memory outbox loses effects when a host crashes between a
+  // room-message commit (`delivery_status='pending'`) and its outbox flush. Re-drive only rows
+  // created before this boot, once, asynchronously — never blocking startup and never racing the
+  // normal in-process dispatch path for newer messages.
+  const outboxReconcileTimer = setTimeout(() => {
+    if (disposed) return;
+    void reconcilePendingRoomMessages({
+      listPendingMessages: (limit, createdBefore) =>
+        panelEngine.listPendingRoomMessages(limit, createdBefore),
+      getRoomById: (roomId) => panelEngine.getRoomById(roomId),
+      dispatchSteeringMessage: (params) => steeringDispatcher.dispatchSteeringMessage(params),
+      logger: ctx.logger,
+      createdBefore: outboxBootIso,
+      isDisposed: () => disposed,
+    }).catch((err: unknown) => {
+      ctx.logger?.warn?.(
+        `[dsh-superfish] outbox reconciliation failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+  }, 0);
+  outboxReconcileTimer.unref?.();
+
   // A damaged optional journal must not take down project and memory management.
   let home: HomeService | undefined;
   try {
@@ -1752,6 +1857,34 @@ function bootRuntime(
   // sealing cold volumes and folding expired tool summaries are separate concerns.
   tieringScheduler.start();
 
+  // Wave2 Y-01: rolling mem_access retention runs incrementally on boot (inside SqliteStorage.open)
+  // and then hourly. The timer is unref'ed and cleared on teardown; a retention failure is
+  // diagnostic only and must never take down the host or block chat.
+  let memoryRetentionTimer: ReturnType<typeof setInterval> | null = null;
+  if (config.memoryAccessRetention !== false) {
+    const rawInterval = config.memoryAccessRetentionIntervalMs;
+    const retentionIntervalMs = typeof rawInterval === "number" && Number.isFinite(rawInterval)
+      ? Math.max(0, Math.trunc(rawInterval))
+      : 3_600_000;
+    if (retentionIntervalMs > 0) {
+      memoryRetentionTimer = setInterval(() => {
+        if (disposed) return;
+        try {
+          storage.runMemoryAccessRetention(
+            typeof config.memoryAccessRetention === "object" && config.memoryAccessRetention !== null
+              ? config.memoryAccessRetention
+              : {},
+          );
+        } catch (err) {
+          ctx.logger?.warn?.(
+            `[dsh-superfish] memory access retention skipped: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }, retentionIntervalMs);
+      memoryRetentionTimer.unref?.();
+    }
+  }
+
   let disposePromise: Promise<void> | null = null;
   let shutdownStarted = false;
   let storageClosed = false;
@@ -1765,6 +1898,11 @@ function bootRuntime(
   };
 
   const teardownServicesSync = (): void => {
+    if (memoryRetentionTimer) {
+      clearInterval(memoryRetentionTimer);
+      memoryRetentionTimer = null;
+    }
+    try { clearTimeout(outboxReconcileTimer); } catch { /* ignore */ }
     home?.dispose();
     try { sessionSyncAbort.abort(); } catch { /* ignore */ }
     try { disposeRoutes(); } catch { /* ignore */ }

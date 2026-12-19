@@ -18,14 +18,15 @@ import { pathToFileURL } from "node:url";
 import { PLUGIN_DIR } from "./toolchain.mjs";
 
 const hostBundle = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
-const { SqliteStorage, openSqlite } = hostBundle;
 const {
+  SqliteStorage,
+  openSqlite,
   MigrationForeignKeyError,
   ensureMigrations,
   hasPendingMigrations,
   loadMigrations,
   verifyMigrations,
-} = await import(pathToFileURL(join(PLUGIN_DIR, "src", "storage", "migrator.ts")).href);
+} = hostBundle;
 
 const results = [];
 async function test(name, fn) {
@@ -154,8 +155,10 @@ await test("R09-1 FK violation rolls back 0017 atomically, reports structured er
 
       db.prepare("DELETE FROM sf_kr_deliveries WHERE delivery_id = 'del_bad'").run();
       const out = ensureMigrations(db, "control");
-      assert.equal(out.version, 17);
-      assert.equal(out.applied, 1);
+      // 0017 now passes, then Wave2's additive 0018 (indexes) and 0019 (store-schema adoption)
+      // follow in the same forward pass.
+      assert.equal(out.version, 19);
+      assert.equal(out.applied, 3);
       assert.equal(verifyMigrations(db, "control").ok, true);
       assert.equal(db.prepare("PRAGMA foreign_key_check").all().length, 0);
       const rootFk = db.prepare("PRAGMA foreign_key_list(sf_kr_deliveries)").all().find((r) => r.from === "root_id");
@@ -210,7 +213,7 @@ await test("R09-1b SQL failure mid 0017 rolls back DDL/ledger and restores conne
     db = openSqlite(join(dir2, "control.sqlite"));
     try {
       db.exec("PRAGMA foreign_keys = OFF;");
-      assert.equal(ensureMigrations(db, "control").version, 17);
+      assert.equal(ensureMigrations(db, "control").version, 19);
       assert.equal(Number(db.prepare("PRAGMA foreign_keys").get().foreign_keys), 0, "caller's original FK OFF mode is preserved, not silently switched ON");
     } finally { db.close(); }
   } finally { safeRm(dir2); }

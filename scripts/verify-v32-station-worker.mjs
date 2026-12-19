@@ -23,7 +23,8 @@ import { isDeepStrictEqual } from 'node:util';
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
-const WORKER_SRC = path.join(REPO_ROOT, 'src', 'host', 'station', 'worker.mjs');
+// Exercise the built worker artifact copied by scripts/build.mjs (Artifact Truth), not raw src.
+const WORKER_SRC = path.join(REPO_ROOT, 'lib', 'station-worker.mjs');
 const BASELINE_NODE_ID = 'stn_worker_verify_01';
 const IS_WIN = process.platform === 'win32';
 

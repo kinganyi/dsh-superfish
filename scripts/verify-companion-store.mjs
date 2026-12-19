@@ -1,13 +1,19 @@
 #!/usr/bin/env node
-/** Source-level storage invariants on Node 24+, using only disposable directories. */
+/** Built-artifact storage invariants on Node 24+, using only disposable directories. */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { isMainThread, parentPort, Worker, workerData } from "node:worker_threads";
-import { CompanionStore } from "../src/storage/companion-store.ts";
-import { openSqlite } from "../src/storage/sqlite-engine.ts";
-import { SqliteStorage } from "../src/storage/sqlite-storage.ts";
+import { PLUGIN_DIR } from "./toolchain.mjs";
+
+// The race writers run in worker threads. Never load the full host bundle in a worker: its
+// corpus-worker channel keeps the thread alive and the main thread would wait forever for the
+// worker's `exit` event. The small test-exports artifact carries only the storage primitives.
+const { CompanionStore, openSqlite, SqliteStorage } = isMainThread
+  ? await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href)
+  : await import(pathToFileURL(join(PLUGIN_DIR, "lib", "test-exports.js")).href);
 
 const ask = { text: "请检查灯塔计划", requestId: "key-1" };
 const reply = {
@@ -211,7 +217,14 @@ if (!isMainThread) {
     storage = SqliteStorage.open({ dataDir });
     const core = storage.getMigrationHealth().control;
     assert.ok(core.ok);
-    assert.equal(storage.controlDb.prepare("SELECT 1 FROM sqlite_schema WHERE name='sf_companion_profile'").get(), undefined);
+    // Wave2 Y-02: the companion schema is now created by control migration 0019 (no constructor
+    // DDL). It must exist after open, be empty, and never have a migration-invented identity.
+    assert.ok(storage.controlDb.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sf_companion_profile'").get(),
+      "sf_companion_profile must exist via the numbered control migration");
+    assert.equal(Number(storage.controlDb.prepare("SELECT count(*) AS n FROM sf_companion_profile").get()?.n), 0,
+      "migration creates tables only; the owner identity is minted on first CompanionStore use");
+    assert.ok(storage.controlDb.prepare("SELECT 1 FROM sqlite_schema WHERE name='sf_companion_recall'").get(),
+      "contentless FTS5 sf_companion_recall must be created by the migration");
     const before = await storage.runOnlineBackup({ includeCorpus: false });
     const first = new CompanionStore(storage.controlDb);
     const identity = first.profile();

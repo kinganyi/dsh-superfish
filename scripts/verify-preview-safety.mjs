@@ -22,6 +22,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -91,6 +92,49 @@ function snapFile(filePath) {
   return { exists: true, size: s.size, mtimeMs: s.mtimeMs };
 }
 
+function snapLockFile(filePath) {
+  if (!existsSync(filePath)) return { exists: false, size: -1, mtimeMs: -1, ino: -1, raw: null };
+  const s = statSync(filePath);
+  let raw = null;
+  try { raw = readFileSync(filePath, "utf8"); } catch { /* observation only */ }
+  return { exists: true, size: s.size, mtimeMs: s.mtimeMs, ino: Number(s.ino), raw };
+}
+
+// A live DSH host legally advances `.superfish.lock` mtime every 5s via token-checked `utimesSync`
+// (DirLock heartbeat); the JSON record bytes and inode stay identical. Tolerate only that pure
+// live-heartbeat timestamp advance; creation, removal, replacement or any byte rewrite still fails.
+function assertLockUntouchedByPreview(before, after, message) {
+  if (!before.exists || !after.exists) {
+    assert.deepEqual(after, before, message);
+    return;
+  }
+  assert.equal(after.ino, before.ino, `${message}: lock file was replaced`);
+  assert.equal(after.raw, before.raw, `${message}: lock record bytes changed`);
+  if (after.mtimeMs === before.mtimeMs) return;
+  let record = null;
+  try { record = JSON.parse(String(before.raw)); } catch { /* handled below */ }
+  assert.ok(
+    record
+      && Number.isInteger(record.pid)
+      && record.pid > 0
+      && Number.isFinite(record.heartbeatIntervalMs)
+      && record.heartbeatIntervalMs > 0,
+    `${message}: mtime changed without a live heartbeat record`,
+  );
+  let alive = false;
+  try {
+    process.kill(record.pid, 0);
+    alive = true;
+  } catch (err) {
+    alive = err?.code === "EPERM";
+  }
+  assert.ok(alive, `${message}: mtime changed but lock holder PID ${record.pid} is not alive`);
+  assert.ok(
+    after.mtimeMs > before.mtimeMs && after.mtimeMs <= Date.now() + 1_000,
+    `${message}: mtime moved outside a live heartbeat window`,
+  );
+}
+
 function rawRequest(port, { method = "GET", path = "/", headers = {}, body = null }) {
   return new Promise((resolve, reject) => {
     const req = request({ host: "127.0.0.1", port, path, method, headers }, (res) => {
@@ -132,13 +176,17 @@ await test("已移除的 --allow-live-write 仍被显式拒绝（EXIT 2，不打
 });
 
 await test("生产数据目录（含大小写/正斜杠归一化）被拒绝且不触碰生产锁文件", () => {
-  const lockBefore = snapFile(prodLock);
+  const lockBefore = snapLockFile(prodLock);
   for (const candidate of [prodDir, prodDir.replace(/\\/g, "/").toLowerCase() + "/"]) {
     const res = runPreview(["--data-dir", candidate]);
     assert.equal(res.status, 2, `expected EXIT 2 for ${candidate}, got ${res.status}: ${res.stderr}`);
     assert.ok(res.stderr.includes("安全拦截"), res.stderr);
   }
-  assert.deepEqual(snapFile(prodLock), lockBefore, "preview-server must not create/modify/remove the production lock");
+  assertLockUntouchedByPreview(
+    lockBefore,
+    snapLockFile(prodLock),
+    "preview-server must not create/replace/rewrite/remove the production lock",
+  );
 });
 
 await test("Windows junction / symlink 指向生产目录：realpath 校验拒绝（EXIT 2）", () => {

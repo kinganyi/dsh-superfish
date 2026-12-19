@@ -31,19 +31,17 @@ const {
   parseSteeringMentions,
   resolveSteeringRecipients,
   syncExistingHostSessions,
+  isRoleRetirementCloseReason,
+  ROLE_RETIREMENT_CLOSE_REASONS,
 } = hostBundle;
 
-const roleRetirementMod = await import(pathToFileURL(join(PLUGIN_DIR, "src", "domain", "role-retirement.ts")).href);
-const { isRoleRetirementCloseReason, ROLE_RETIREMENT_CLOSE_REASONS } = roleRetirementMod;
-
-const clientScope = await import(pathToFileURL(join(PLUGIN_DIR, "src", "client", "pages", "projects", "sessionScope.ts")).href);
-const { classifySessionScope, groupProjectSessions } = clientScope;
-const rosterViewMod = await import(pathToFileURL(join(PLUGIN_DIR, "src", "client", "pages", "projects", "rosterView.ts")).href);
-const { deriveRosterRowView } = rosterViewMod;
-const floatingMod = await import(pathToFileURL(join(PLUGIN_DIR, "src", "client", "utils", "floatingGeometry.ts")).href);
-const { computeFloatingCoords } = floatingMod;
-const cacheMod = await import(pathToFileURL(join(PLUGIN_DIR, "src", "client", "cache.ts")).href);
-const { resolveSuperfishInvalidationPrefixes } = cacheMod;
+const {
+  classifySessionScope,
+  groupProjectSessions,
+  deriveRosterRowView,
+  computeFloatingCoords,
+  resolveSuperfishInvalidationPrefixes,
+} = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "test-exports.js")).href);
 
 const results = [];
 const ONLY_TESTS = (process.env.SF_ONLY_TESTS ?? "").split(",").map((s) => s.trim()).filter(Boolean);

@@ -3,8 +3,10 @@
  * O-09 storage hardening regression suite (`scripts/verify-o09-storage-hardening.mjs`).
  *
  * Strictly isolated in `os.tmpdir()` (never touches the live data dir / profile / repo DBs).
- * Exercises the source modules directly (Node type stripping), so the mutation self-proof copies
- * only `src/` + this script into a temp sandbox and introduces single-point regressions.
+ * Exercises the built host artifact `lib/index.js` (Artifact Truth). Cross-process DirLock
+ * children import the small `lib/test-exports.js` seam instead of booting the full host bundle.
+ * The opt-in mutation self-proof (`O09_SELF_TEST=1`) copies `src/` into a temp sandbox, introduces
+ * single-point source regressions and rebuilds the artifact there before running the suite.
  *
  * Groups:
  *   T1 DirLock identity: PID-reuse detection via processStartTime, live holder protection,
@@ -51,31 +53,25 @@ import {
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { PLUGIN_DIR } from "./toolchain.mjs";
+import { PLUGIN_DIR, resolveDshSourceRoot } from "./toolchain.mjs";
 
-const dirLockUrl = pathToFileURL(join(PLUGIN_DIR, "src", "storage", "dir-lock.ts")).href;
-const vfsUrl = pathToFileURL(join(PLUGIN_DIR, "src", "storage", "versioned-file-store.ts")).href;
-const sqliteEngineUrl = pathToFileURL(join(PLUGIN_DIR, "src", "storage", "sqlite-engine.ts")).href;
-const sqliteStorageUrl = pathToFileURL(join(PLUGIN_DIR, "src", "storage", "sqlite-storage.ts")).href;
-
-const { DirLock, DirLockError } = await import(dirLockUrl);
 const {
+  DirLock,
+  DirLockError,
   VersionedFileStore,
   RealpathCache,
   PathSecurityError,
   resolveSafeSubpath,
   atomicWriteFile,
   renameSyncWithRetry,
-} = await import(vfsUrl);
-const {
   openSqlite,
   wrapMutationTrackingDatabase,
   unwrapRawSqliteDb,
   registerSqliteDbAlias,
   inImmediateTx,
   backupSqlite,
-} = await import(sqliteEngineUrl);
-const { SqliteStorage } = await import(sqliteStorageUrl);
+  SqliteStorage,
+} = await import(pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href);
 
 const ONLY = (process.env.O09_ONLY ?? "").split(",").map((s) => s.trim()).filter((s) => s.length > 0);
 const results = [];
@@ -217,7 +213,7 @@ const CHILD_CODE = [
 function childEnv(extra) {
   return {
     ...process.env,
-    O09_DIRLOCK_URL: dirLockUrl,
+    O09_DIRLOCK_URL: pathToFileURL(join(PLUGIN_DIR, "lib", "test-exports.js")).href,
     ...extra,
   };
 }
@@ -1142,6 +1138,13 @@ if (process.env.O09_SELF_TEST === "1" && ONLY.length === 0) {
         copyFileSync(join(PLUGIN_DIR, "scripts", "toolchain.mjs"), join(dir, "scripts", "toolchain.mjs"));
         copyFileSync(join(PLUGIN_DIR, "scripts", scriptName), join(dir, "scripts", scriptName));
         copyFileSync(join(PLUGIN_DIR, "package.json"), join(dir, "package.json"));
+        // Artifact Truth: the suite under test imports lib/index.js, so every source mutation must
+        // be compiled into that copy's own artifact before it can judge anything.
+        for (const helper of ["build.mjs", "build-artifact-check.mjs", "fingerprint.mjs"]) {
+          copyFileSync(join(PLUGIN_DIR, "scripts", helper), join(dir, "scripts", helper));
+        }
+        copyFileSync(join(PLUGIN_DIR, "tsdown.config.ts"), join(dir, "tsdown.config.ts"));
+        copyFileSync(join(PLUGIN_DIR, "tsconfig.json"), join(dir, "tsconfig.json"));
         if (mutation) {
           const fp = join(dir, mutation.file);
           let text = readFileSync(fp, "utf8").replace(/\r\n/g, "\n");
@@ -1157,6 +1160,18 @@ if (process.env.O09_SELF_TEST === "1" && ONLY.length === 0) {
             text = next;
           }
           writeFileSync(fp, text, "utf8");
+        }
+        const dshRoot = resolveDshSourceRoot();
+        const build = spawnSync(process.execPath, [join(dir, "scripts", "build.mjs")], {
+          cwd: dir,
+          env: { ...process.env, ...(dshRoot ? { DSH_SOURCE: dshRoot.root } : {}) },
+          encoding: "utf8",
+          timeout: 180_000,
+        });
+        if (build.status !== 0) {
+          throw new Error(
+            `${label}: temp-copy build failed: ${String(build.stderr ?? "").slice(-1200)}${String(build.stdout ?? "").slice(-800)}`,
+          );
         }
         return spawnSync(process.execPath, [join(dir, "scripts", scriptName)], {
           cwd: dir,

@@ -49,6 +49,7 @@ const {
   createPanelRequestHandler,
   createToolsEngineProxy,
   defaultDecayClassForMemoryKind,
+  ensureMigrations,
   evaluateSixLayerPolicy,
   openSqlite,
   parseVaultMarkdown,
@@ -58,7 +59,6 @@ const {
   syncExistingHostSessions,
   verifyEventChain,
 } = hostBundle;
-const { ensureMigrations } = await import(pathToFileURL(join(PLUGIN_DIR, "src", "storage", "migrator.ts")).href);
 
 // Load REAL DSH 0.3.0-alpha.1 `assertToolDefinition` & `assertSupportedJsonSchema`
 const dshSource = resolveDshSourceRoot();
@@ -401,6 +401,11 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       mem.exec("ALTER TABLE mem_admissions DROP COLUMN supersedes_entry_id;");
       // v2.9: drop the 0007 columns too so memory/0005..0007 re-apply cleanly against v4 layout
       mem.exec("ALTER TABLE mem_admissions DROP COLUMN admission_note;");
+      // Wave2 memory/0009 added JSON write guards on ai_delegation_json; SQLite refuses to drop
+      // a column still referenced by a trigger, so strip the guards before downgrading the
+      // fixture (the replayed 0009 migration recreates both triggers).
+      mem.exec("DROP TRIGGER IF EXISTS trg_mem_admissions_ai_delegation_json_bi;");
+      mem.exec("DROP TRIGGER IF EXISTS trg_mem_admissions_ai_delegation_json_bu;");
       mem.exec("ALTER TABLE mem_admissions DROP COLUMN ai_delegation_json;");
       // Rebuild mem_links to v4 CHECK
       mem.exec(`
@@ -1111,8 +1116,11 @@ await test("T6. Phase C3 AnalysisRunner prompt injection (existingMemories + voc
       const sys = String(req.system ?? "");
       if (sys.includes("个人知识库分析")) {
         capturedVaultPrompt = promptText;
-        const arrIdx = promptText.lastIndexOf("\n[");
-        const docs = JSON.parse(promptText.slice(arrIdx + 1));
+        // Wave2 prompt-injection boundary: strip the random `<untrusted_data_nonce>` tags before
+        // extracting the trailing JSON array (the output contract itself is unchanged).
+        const unbounded = promptText.replace(/<\/?untrusted_data_[a-f0-9]+>/g, "");
+        const arrIdx = unbounded.lastIndexOf("\n[");
+        const docs = JSON.parse(unbounded.slice(arrIdx + 1));
         return {
           classifications: docs.map((d) => ({
             docId: d.docId,

@@ -129,7 +129,9 @@ function copyStationWorker() {
 const stationWorkerArtifact = copyStationWorker();
 console.log("✓ copied station worker into lib/station-worker.mjs");
 
-const artifactNames = ["index.js", "client.js", "index.d.ts", "corpus-worker.js", stationWorkerArtifact, ...copiedMigrations];
+// `test-exports.js` is a non-shipped build artifact (pure client helpers for verification
+// suites). It is fingerprinted like every other artifact so a stale test build cannot pass.
+const artifactNames = ["index.js", "client.js", "index.d.ts", "corpus-worker.js", "test-exports.js", stationWorkerArtifact, ...copiedMigrations];
 const sourceFp = sourceTreeFingerprint(PLUGIN_DIR);
 const stamp = {
   version: 2,

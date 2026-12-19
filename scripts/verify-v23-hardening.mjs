@@ -114,6 +114,49 @@ function snapFile(filePath) {
   return { exists: true, size: s.size, mtimeMs: s.mtimeMs };
 }
 
+function snapLockFile(filePath) {
+  if (!existsSync(filePath)) return { exists: false, size: -1, mtimeMs: -1, ino: -1, raw: null };
+  const s = statSync(filePath);
+  let raw = null;
+  try { raw = readFileSync(filePath, "utf8"); } catch { /* observation only */ }
+  return { exists: true, size: s.size, mtimeMs: s.mtimeMs, ino: Number(s.ino), raw };
+}
+
+// T4 fixture isolation for a running DSH: the holder heartbeat touches only mtime (token-checked
+// `utimesSync`), never the JSON bytes. Accept exactly that live-PID timestamp advance; any
+// creation/removal/replacement/rewrite of the lock still fails the preview-safety assertion.
+function assertLockUntouchedByPreview(before, after, message) {
+  if (!before.exists || !after.exists) {
+    assert.deepEqual(after, before, message);
+    return;
+  }
+  assert.equal(after.ino, before.ino, `${message}: lock file was replaced`);
+  assert.equal(after.raw, before.raw, `${message}: lock record bytes changed`);
+  if (after.mtimeMs === before.mtimeMs) return;
+  let record = null;
+  try { record = JSON.parse(String(before.raw)); } catch { /* handled below */ }
+  assert.ok(
+    record
+      && Number.isInteger(record.pid)
+      && record.pid > 0
+      && Number.isFinite(record.heartbeatIntervalMs)
+      && record.heartbeatIntervalMs > 0,
+    `${message}: mtime changed without a live heartbeat record`,
+  );
+  let alive = false;
+  try {
+    process.kill(record.pid, 0);
+    alive = true;
+  } catch (err) {
+    alive = err?.code === "EPERM";
+  }
+  assert.ok(alive, `${message}: mtime changed but lock holder PID ${record.pid} is not alive`);
+  assert.ok(
+    after.mtimeMs > before.mtimeMs && after.mtimeMs <= Date.now() + 1_000,
+    `${message}: mtime moved outside a live heartbeat window`,
+  );
+}
+
 function resolveProdDataDir() {
   const siblingProd = join(dirname(PLUGIN_DIR), "DSH-Home", ".dsh-data", "superfish");
   if (existsSync(siblingProd)) return siblingProd;
@@ -315,7 +358,7 @@ await test("3. canonicalJson skips object undefined + sf_events chain intact + c
 await test("4. preview-server.mjs refuses live production dir and removed --allow-live-write (EXIT 2)", () => {
   const prodDir = resolveProdDataDir();
   const prodLock = join(prodDir, ".superfish.lock");
-  const lockBefore = snapFile(prodLock);
+  const lockBefore = snapLockFile(prodLock);
 
   const scriptPath = join(PLUGIN_DIR, "scripts", "preview-server.mjs");
 
@@ -343,10 +386,10 @@ await test("4. preview-server.mjs refuses live production dir and removed --allo
     env: { ...process.env },
   });
   assert.equal(resExplicit.status, 2, `Expected EXIT 2 for explicit normalized prod dir, got ${resExplicit.status}`);
-  assert.deepEqual(
-    snapFile(prodLock),
+  assertLockUntouchedByPreview(
     lockBefore,
-    "preview-server must never create, modify, or remove .superfish.lock in prod dir",
+    snapLockFile(prodLock),
+    "preview-server must never create, replace, rewrite, or remove .superfish.lock in prod dir",
   );
 });
 
@@ -1122,8 +1165,9 @@ await test("11. T11: AnalysisRunner real 3-stage LLM execution, progress lifecyc
             }
 
             const extractPromptArray = (txt) => {
-              const idx = txt.lastIndexOf("\n[");
-              return JSON.parse(idx >= 0 ? txt.slice(idx + 1) : txt.slice(txt.indexOf("[")));
+              const unbounded = txt.replace(/<\/?untrusted_data_[a-f0-9]+>/g, "");
+              const idx = unbounded.lastIndexOf("\n[");
+              return JSON.parse(idx >= 0 ? unbounded.slice(idx + 1) : unbounded.slice(unbounded.indexOf("[")));
             };
 
             if (opts.system.includes("个人知识库分析")) {
@@ -1509,8 +1553,9 @@ await test("14. T14: Idempotent snooze collapse, AnalysisRunner 6->3+3 max-token
         return {
           async *stream(opts) {
             const promptText = opts.messages[0].content[0].text;
-            const arrStart = promptText.lastIndexOf("\n[");
-            const jsonSlice = arrStart >= 0 ? promptText.slice(arrStart + 1) : promptText.slice(promptText.indexOf("["));
+            const unbounded = promptText.replace(/<\/?untrusted_data_[a-f0-9]+>/g, "");
+            const arrStart = unbounded.lastIndexOf("\n[");
+            const jsonSlice = arrStart >= 0 ? unbounded.slice(arrStart + 1) : unbounded.slice(unbounded.indexOf("["));
             const segs = JSON.parse(jsonSlice);
             observedCalls.push({ count: segs.length, maxTokens: opts.maxTokens });
 
@@ -1738,9 +1783,10 @@ await test("15. T15 O-05: corpus_distill persists each chunk (proposals + distil
   const FUNCTION_BODY = "# O05 职能修订待审体\n\n同一份正文在重放时只能存在一个待审修订。";
 
   const extractTrailingArray = (promptText) => {
-    const arrStart = promptText.lastIndexOf("\n[");
+    const unbounded = promptText.replace(/<\/?untrusted_data_[a-f0-9]+>/g, "");
+    const arrStart = unbounded.lastIndexOf("\n[");
     assert.ok(arrStart >= 0, "mock prompt must contain a trailing JSON array");
-    return JSON.parse(promptText.slice(arrStart + 1));
+    return JSON.parse(unbounded.slice(arrStart + 1));
   };
 
   const mockCtx = {

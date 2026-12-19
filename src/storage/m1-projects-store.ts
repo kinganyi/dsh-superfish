@@ -2389,6 +2389,32 @@ export class M1ProjectsStore {
   }
 
   /**
+   * Wave2 outbox startup reconciliation: room messages that were committed with
+   * `delivery_status='pending'` but whose `dispatch_steering_message` effect never ran (crash
+   * between the transaction commit and the outbox flush). `createdBefore` limits the scan to rows
+   * created before this host instance booted, so in-process messages are never double-dispatched.
+   */
+  listPendingRoomMessages(limit: number = 20, createdBefore?: string): readonly RoomMessageView[] {
+    const clamped = Math.max(1, Math.min(100, Math.floor(limit)));
+    const before = typeof createdBefore === "string" && createdBefore.trim().length > 0
+      ? createdBefore.trim()
+      : null;
+    const baseSql =
+      `SELECT m.*, b.name AS bot_name
+       FROM sf_room_messages m
+       LEFT JOIN sf_bots b ON b.bot_id = m.bot_id
+       WHERE m.delivery_status = 'pending'`;
+    const rows = before
+      ? this.db
+          .prepare(`${baseSql} AND m.created_at < ? ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?`)
+          .all(before, clamped)
+      : this.db
+          .prepare(`${baseSql} ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?`)
+          .all(clamped);
+    return rows.map((r) => mapRoomMessageRow(r));
+  }
+
+  /**
    * Full-room SQL aggregation for bounded steering hop enforcement (ZERO LIMIT 50 window).
    * Mirrors `isHumanResetMessage` and `countsTowardBotRelayStreak` 1-to-1 in SQLite.
    */
