@@ -78,12 +78,16 @@ export function pending(proposal: CompanionProposal): CompanionReply {
   return { model: null, text: intro[proposal.kind], proposal, sources: [] };
 }
 
-/** Model changes never start a new identity. Recheck prior citations at read time. */
+/**
+ * Model changes never start a new identity. Recheck prior citations at read time.
+ * This is the source-validity half only: whether a turn may carry sources at all is decided
+ * by the caller (`input.allowContext` for ordinary turns, the explicit per-thread opt-in for
+ * local-only turns). A revocation or completion must invalidate the citation in every case.
+ */
 function stillVisible(input: CompanionInquiry, source: CompanionSource): boolean {
-  if (!input.allowContext) return false;
   if (source.kind === "record") {
     const r = input.currentRecord(source.id);
-    if (!r) return false;
+    if (!r || r.done === true) return false;
     return source.signature ? r.signature === source.signature : (r.excerpt === source.excerpt && r.title === source.title);
   }
   if (source.kind === "vault_doc") {
@@ -126,13 +130,21 @@ export function conversationWindow(history: readonly CompanionMessage[], input?:
     i += 1;
     if (answer.sources?.some(s => s.kind === "origin")) continue;
     if (!input) { pairs.push([user, answer]); continue; }
-    if (answer.localOnly && !input.includeLocalHistory) continue;
+    // `model === null` covers local answers persisted before `localOnly` was recorded, so an
+    // upgraded database cannot replay old local lookups into a provider prompt either.
+    const localOnly = answer.localOnly === true || answer.model == null;
+    if (localOnly && !input.includeLocalHistory) continue;
     // Pending commands were processed locally. A separate confirmed record may be recalled.
     if (!answer.model && answer.proposal) continue;
     // The owner explicitly ticked "carry earlier local-only Q&A into this conversation":
-    // that opt-in carries those local answers even when the general record lookup switch is off.
-    const localOptIn = answer.localOnly && input.includeLocalHistory === true;
-    if (!localOptIn && answer.sources?.length && !answer.sources.every(s => stillVisible(input, s))) continue;
+    // that opt-in carries those local answers even when the general record lookup switch is
+    // off, but it never skips revalidating what they cited. Revoked, edited, completed or
+    // re-scoped sources invalidate the old answer exactly as they do for model answers.
+    const localOptIn = localOnly && input.includeLocalHistory === true;
+    if (answer.sources?.length) {
+      if (!localOptIn && !input.allowContext) continue;
+      if (!answer.sources.every(s => stillVisible(input, s))) continue;
+    }
     pairs.push([user, answer]);
   }
   // "最近 7 轮可用问答": select the last seven usable Q&A rounds, not seven raw pairs that
@@ -189,5 +201,8 @@ export function localAnswer(input: CompanionInquiry, notice: string): CompanionR
   return {
     text: [intro, ...sources.map(s => s.title + "　" + s.excerpt)].join("\n\n"),
     model: null, notice, sources,
+    // Local answers may quote owner-private records (ownerRecall). They are never eligible
+    // for a provider prompt unless the owner explicitly opts this thread into local history.
+    localOnly: true,
   };
 }

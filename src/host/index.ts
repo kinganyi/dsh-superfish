@@ -355,7 +355,13 @@ export { installQuestionWaterfall, QuestionRouterController } from "./question-w
 export { DshSessionAlerts, createDshSessionAlertsPlugin } from "./dsh-session-alerts.ts";
 export { installSteeringTools, buildSteeringToolDefinitions, resolveTrustedToolActor } from "./steering-tools.ts";
 export { installSuperfishTools, buildAllSuperfishToolDefinitions } from "./tool-registry.ts";
-export { ExternalExecutorRunner, buildSanitizedEnv } from "./external-executor-runner.ts";
+export {
+  ExternalExecutorRunner,
+  buildSanitizedEnv,
+  resolveExecutableInPath,
+  type ExecutableResolution,
+  type ResolveExecutableOptions,
+} from "./external-executor-runner.ts";
 export { evaluateSixLayerPolicy, validateExecutorCommand, HUMAN_GATED_CAPABILITIES } from "../domain/executors-policy.ts";
 export { FLAGSHIP_PM_FUNCTION_PACKAGE, DEFAULT_EXECUTOR_SEEDS } from "../domain/flagship-preset.ts";
 export { SqliteStorage } from "../storage/sqlite-storage.ts";
@@ -1426,8 +1432,13 @@ function bootRuntime(
     pendingTimeoutMs: config.pendingQuestionTimeoutMs,
   });
   // 只旁听根 ctx 事件；不改变 waterfall 放行语义，也不把提醒正文写入数据库。
+  // 仅桌宠导出启用时挂载：未启用时不注册任何告警监听、不产生告警/内存累积。
+  // 提问不注册 user-questions/request 钩子，改为观察 questionRouter 真正放行给人类的请求
+  // （observeHumanQuestions），绝不抢在治理路由前把 Leader/PM 静默拦截的提问误报为 waiting_answer。
   const sessionAlerts = new DshSessionAlerts();
-  const sessionAlertsPlugin = createDshSessionAlertsPlugin(ctx, sessionAlerts);
+  const sessionAlertsPlugin = process.env.SUPERFISH_DESKTOP_PRESENCE === "1"
+    ? createDshSessionAlertsPlugin(ctx, sessionAlerts, { humanQuestionSource: questionRouter })
+    : undefined;
   const disposeSteeringTools = installSuperfishTools({
     ctx,
     library,
@@ -1773,7 +1784,7 @@ function bootRuntime(
     try { aiWorker.dispose(); } catch { /* ignore */ }
     try { disposeSteeringTools(); } catch { /* ignore */ }
     try { questionRouter.dispose(); } catch { /* ignore */ }
-    try { sessionAlertsPlugin.dispose(); } catch { /* ignore */ }
+    try { sessionAlertsPlugin?.dispose(); } catch { /* ignore */ }
     try { sessionAlerts.clear(); } catch { /* ignore */ }
     try { disposeActionCards(); } catch { /* ignore */ }
     try { disposeSkills(); } catch { /* ignore */ }

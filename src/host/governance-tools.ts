@@ -919,22 +919,6 @@ export function buildGovernanceToolDefinitions(
           });
         }
         const detail = detailRes.data;
-        const memberships = detail.memberships ?? [];
-        const claimedStr = typeof args.callerBotId === "string" ? args.callerBotId.trim() : "";
-        const callerSessRes = actor.hostSessionId ? deps.engine.getSessionByHostId("dsh", actor.hostSessionId) : null;
-        const callerSessionProjectId = callerSessRes && callerSessRes.ok && callerSessRes.data ? callerSessRes.data.projectId : null;
-        const caller = resolveCallerProjectRole({
-          memberships,
-          defaultBotId: detail.project.defaultBotId,
-          targetProjectId: detail.project.projectId,
-          callerSessionProjectId,
-          actorId: actor.actorId,
-          sessionUid: actor.sessionUid,
-          hostSessionId: actor.hostSessionId,
-          hasHostExec: exec !== undefined,
-          claimedCallerBotId: claimedStr,
-        });
-        const callerIsActiveMember = memberships.some((m) => m.status === "active" && m.botId === actor.actorId);
         const res = deps.engine.submitKeyResultDelivery({
           projectKey: detail.project.key,
           krId: String(args.krId ?? "").trim(),
@@ -950,9 +934,10 @@ export function buildGovernanceToolDefinitions(
             recordedBy: "tool:superfish_submit_kr_delivery",
             delegationRef: actor.delegationRef,
           },
-          callerRole: caller.role,
-          callerStreamId: caller.streamId,
-          callerIsActiveMember,
+          // The domain layer derives role/stream/active membership from the persisted roster and
+          // the host-verified session identity; request-supplied role flags are never trusted.
+          callerSessionUid: actor.sessionUid,
+          callerHostSessionId: actor.hostSessionId,
         });
         if (res.ok && deps.outbox && res.effects.length > 0) {
           void deps.outbox.flush(res.effects).catch(() => {});

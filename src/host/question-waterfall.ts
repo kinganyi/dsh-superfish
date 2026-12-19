@@ -69,6 +69,21 @@ export interface AskUserQuestionAnswerPayload {
   readonly answers: readonly QuestionAnswerItem[];
 }
 
+/**
+ * 路由最终把提问放行给人类回答者时的只读观察载荷。
+ * 只在 `next()` 真正被调用并成功返回后同步派发；被本路由静默拦截的提问不会产生该事件。
+ */
+export interface HumanQuestionPassObservation {
+  /** 原始 user-questions/request 请求（只读；观察者不得修改）。 */
+  readonly request: unknown;
+  /** 请求取消信号（若请求携带）。 */
+  readonly signal?: unknown;
+  /** `next()` 的原始返回值（通常为 Promise<AskUserQuestionAnswer>）。 */
+  readonly result: unknown;
+}
+
+export type HumanQuestionPassObserver = (observation: HumanQuestionPassObservation) => void;
+
 interface AgentsRegistryLike {
   get?(id: string): DshAgentLike | undefined;
   list?(): readonly DshAgentLike[];
@@ -121,6 +136,7 @@ export class QuestionRouterController {
   private readonly pendingTimeoutMs: number;
   private readonly pending = new Map<string, PendingSuspension>();
   private readonly disposers: Array<() => void> = [];
+  private readonly humanQuestionObservers = new Set<HumanQuestionPassObserver>();
 
   constructor(deps: {
     readonly ctx: HostContextLike;
@@ -148,6 +164,7 @@ export class QuestionRouterController {
       "user-questions/request",
       async (request: unknown, next: unknown) => {
         const proceed = typeof next === "function" ? (next as () => Promise<unknown>) : async () => undefined;
+        const passToHuman = (): Promise<unknown> => this.passToHuman(request, proceed) as Promise<unknown>;
         try {
           const req = (request && typeof request === "object" ? request : {}) as UserQuestionRequestLike;
           const dshQuestions = Array.isArray(req.questions) ? req.questions : null;
@@ -157,7 +174,7 @@ export class QuestionRouterController {
             dshQuestions
             && dshQuestions.some((q) => q.intent?.kind === "approval" || q.intent?.kind === "plan-review")
           ) {
-            return await proceed();
+            return await passToHuman();
           }
 
           // ── Path A: 4-Tier Governance Escalation Interception (`Worker -> Leader -> PM -> Human`) ──
@@ -172,14 +189,14 @@ export class QuestionRouterController {
           // ── Path B: Optional Explicit Preference Memory Auto-Answer (opt-in setting) ──
           const setting = this.engine.getSetting("auto_answer_questions");
           if (!setting.ok || setting.data?.enabled !== true) {
-            return await proceed();
+            return await passToHuman();
           }
           const qText = (
             dshQuestions && dshQuestions.length > 0
               ? dshQuestions.map((q) => q.question).join(" ")
               : (req.question ?? req.prompt ?? "")
           ).trim();
-          if (!qText || qText.length < 4) return await proceed();
+          if (!qText || qText.length < 4) return await passToHuman();
 
           const search = this.engine.searchFederated({
             query: qText,
@@ -187,7 +204,7 @@ export class QuestionRouterController {
             includeCorpus: false,
             limit: 3,
           });
-          if (!search.ok || search.data.hits.length === 0) return await proceed();
+          if (!search.ok || search.data.hits.length === 0) return await passToHuman();
 
           const ruleHit = search.data.hits.find(
             (h) =>
@@ -197,7 +214,7 @@ export class QuestionRouterController {
                 || h.scopeLabel.includes("· preference")
                 || h.scopeLabel.includes("· rule")),
           );
-          if (!ruleHit) return await proceed();
+          if (!ruleHit) return await passToHuman();
 
           const textAnswer = `${ruleHit.title}：${ruleHit.snippet}`;
           if (dshQuestions && dshQuestions.length > 0) {
@@ -214,7 +231,7 @@ export class QuestionRouterController {
           if (err && typeof err === "object" && (err as { code?: string }).code === "ASK_ABORTED") {
             throw err;
           }
-          return await proceed();
+          return await passToHuman();
         }
       },
       { prepend: true, global: true } as Record<string, unknown>,
@@ -234,6 +251,48 @@ export class QuestionRouterController {
     if (typeof offSessionDisposed === "function") this.disposers.push(offSessionDisposed);
 
     return () => this.dispose();
+  }
+
+  /**
+   * 订阅「最终放行给人类的提问」：只在本路由真正调用 `next()` 放行之后通知。
+   * 被 Leader/PM 静默拦截（未调用 next）的请求不会触发；观察者异常绝不影响放行。
+   * 返回取消订阅函数。
+   */
+  observeHumanQuestions(observer: HumanQuestionPassObserver): () => void {
+    if (typeof observer !== "function") return () => {};
+    this.humanQuestionObservers.add(observer);
+    return () => {
+      this.humanQuestionObservers.delete(observer);
+    };
+  }
+
+  /**
+   * 调用 `next()` 把请求交给下游人类回答者；仅在 `next()` 成功返回后通知旁听者。
+   * `next()` 同步抛错时不会通知（请求并未被放行），异常原样抛出。
+   */
+  private passToHuman(request: unknown, proceed: () => unknown): unknown {
+    const result = proceed();
+    let signal: unknown;
+    try {
+      signal = request !== null && typeof request === "object"
+        ? (request as { readonly signal?: unknown }).signal
+        : undefined;
+    } catch {
+      signal = undefined;
+    }
+    const observation: HumanQuestionPassObservation = {
+      request,
+      ...(signal !== undefined ? { signal } : {}),
+      result,
+    };
+    for (const observer of [...this.humanQuestionObservers]) {
+      try {
+        observer(observation);
+      } catch {
+        /* 旁听失败绝不能影响向人类放行 */
+      }
+    }
+    return result;
   }
 
   private abortPendingForSession(hostSessionId: string): void {
@@ -670,6 +729,7 @@ export class QuestionRouterController {
       }
     }
     this.disposers.length = 0;
+    this.humanQuestionObservers.clear();
 
     for (const [id, susp] of [...this.pending.entries()]) {
       this.pending.delete(id);

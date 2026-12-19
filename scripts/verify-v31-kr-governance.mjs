@@ -388,7 +388,7 @@ await test("T1. control v12→v15 migration keeps legacy KRs as legacy_unreviewe
       let st = SqliteStorage.open({ dataDir: mdir });
       let health = st.getMigrationHealth();
       ok(health.control.ok === true, `control migration health: ${JSON.stringify(health.control)}`);
-    ok(health.control.version === 16, `control version must be exactly v16 (0013 KR + 0014 patrol + 0015 remote station + 0016 membership runtime), got ${health.control.version}`);
+    ok(health.control.version === 17, `control version must be exactly v17 (0013 KR + 0014 patrol + 0015 remote station + 0016 membership runtime + 0017 root-unbind), got ${health.control.version}`);
       const edition = st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get();
       eq(String(edition?.value ?? ""), "v3.2-unified", "schema_edition updated by 0015");
 
@@ -940,8 +940,12 @@ await test("T1. control v12→v15 migration keeps legacy KRs as legacy_unreviewe
       r = submit({ actorId: S.bots.ownerBot.botId, callerRole: "worker", callerStreamId: S.streamA.streamId, callerIsActiveMember: true, target: "https://example.com/perm-owner-bot" });
       expectOk(r, "KR responsible active-member BOT submits");
       eq(r.data.delivery.submittedById, S.bots.ownerBot.botId);
-      r = submit({ actorId: S.bots.ownerBot.botId, callerRole: null, callerIsActiveMember: false, target: "https://example.com/perm-owner-bot-inactive" });
-      expectErr(r, "ROLE_PERMISSION_DENIED", "KR responsible BOT must be active member");
+      // R-07: caller-supplied role flags are ignored; the active KR-owner membership is derived from the roster.
+      r = submit({ actorId: S.bots.ownerBot.botId, callerRole: null, callerIsActiveMember: false, target: "https://example.com/perm-owner-bot-derived" });
+      expectOk(r, "KR responsible active member submits even when caller-supplied role flags are omitted (derived from roster)");
+      // R-07: a Worker cannot self-promote by passing callerRole="pm" in the request.
+      r = submit({ actorId: S.bots.workerA.botId, callerRole: "pm", callerStreamId: S.streamA.streamId, callerIsActiveMember: true, target: "https://example.com/perm-worker-claims-pm" });
+      expectErr(r, "ROLE_PERMISSION_DENIED", "Worker claiming callerRole=pm flag is still denied (role derived from membership)");
       // human spoof via tool channel / bot-prefixed id
       r = engine.submitKeyResultDelivery({
         projectKey: S.proj.key, krId: S.krPerm.krId, kind: "link", target: "https://example.com/spoof", actorId: "owner", actorKind: "human", humanApprovalVerified: true,

@@ -45,7 +45,7 @@ import type {
   PostRoomMessageInput,
   UpsertSessionInput,
 } from "../domain/storage-port.ts";
-import type { TimelineMeasure } from "../domain/timeline.ts";
+import { aggregateTimelineMeasures, type TimelineMeasure } from "../domain/timeline.ts";
 import { mapGoalProposalRow, mapMembershipRow, mapRoomMessageRow } from "./m1-shared.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
 import { parseJsonSafe, strOrNull } from "./store-helpers.ts";
@@ -839,6 +839,18 @@ export class M1ProjectsStore {
            WHERE project_id = ?`,
         )
         .run(nextName, nextType, nextContentKind, nextStatus, nextArchivedAt, now, pid);
+      if (nextStatus === "archived") {
+        // Archived projects must never retain active remote-runtime bindings: otherwise
+        // sf_project_memberships.runtime_node_id (ON DELETE RESTRICT) permanently blocks
+        // removing that runtime node even though the project is no longer routable.
+        this.db
+          .prepare(
+            `UPDATE sf_project_memberships
+             SET runtime_node_id = NULL, updated_at = ?
+             WHERE project_id = ? AND runtime_node_id IS NOT NULL`,
+          )
+          .run(now, pid);
+      }
       return pid;
     });
     if (!projectId) return null;
@@ -856,6 +868,18 @@ export class M1ProjectsStore {
       const projectId = String(proj.project_id);
       const key = String(proj.key);
       const name = String(proj.name);
+
+      // sf_station_tasks.project_id/room_id/membership_id are intentionally soft references.
+      // Remove all tasks tied to this project (including legacy rows with NULL project_id but
+      // a project room/membership) so they cannot keep an otherwise removable runtime node busy.
+      const stationTaskRes = this.db
+        .prepare(
+          `DELETE FROM sf_station_tasks
+           WHERE project_id = ?
+              OR room_id IN (SELECT room_id FROM sf_rooms WHERE project_id = ?)
+              OR membership_id IN (SELECT membership_id FROM sf_project_memberships WHERE project_id = ?)`,
+        )
+        .run(projectId, projectId, projectId);
 
       LibraryStore.detachProject(this.db, projectId);
 
@@ -943,6 +967,7 @@ export class M1ProjectsStore {
         removedKeyResults: Number(krRes.changes),
         removedKrDeliveries: Number(deliveryRes.changes),
         removedKrProposals: Number(proposalRes.changes),
+        removedStationTasks: Number(stationTaskRes.changes),
         archivedRooms: Number(roomRes.changes),
         detachedTickets: Number(ticketRes.changes),
       };
@@ -1599,6 +1624,12 @@ export class M1ProjectsStore {
             effectiveCloseReason,
             uid,
           );
+        if (input.host === "dsh") {
+          this.db
+            .prepare("UPDATE sf_timeline_links SET session_uid = ? WHERE dsh_session_id = ? AND session_uid IS NULL")
+            .run(uid, input.sessionId);
+          this.refreshSessionTimelineSummary(uid, now);
+        }
         return uid;
       }
 
@@ -1625,6 +1656,12 @@ export class M1ProjectsStore {
           closedAt,
           effectiveCloseReason,
         );
+      if (input.host === "dsh") {
+        this.db
+          .prepare("UPDATE sf_timeline_links SET session_uid = ? WHERE dsh_session_id = ? AND session_uid IS NULL")
+          .run(newUid, input.sessionId);
+        this.refreshSessionTimelineSummary(newUid, now);
+      }
       return newUid;
     });
 
@@ -1809,6 +1846,21 @@ export class M1ProjectsStore {
       const pid = String(proj.project_id);
       const row = this.db.prepare("SELECT stream_id FROM sf_streams WHERE stream_id = ? AND project_id = ?").get(streamId, pid);
       if (!row) return false;
+      // Memberships have stream_id ON DELETE SET NULL, but the leader role CHECK forbids a
+      // NULL stream and active-slot uniqueness rejects project-level duplicates. Remove every
+      // membership scoped to this deleted stream (including historical inactive leaders) first;
+      // dropping these rows also releases runtime_node_id. Question tickets keep their history
+      // but lose only the stream binding (same SET NULL semantics as the FK).
+      this.db
+        .prepare(
+          `DELETE FROM sf_station_tasks
+           WHERE membership_id IN (
+             SELECT membership_id FROM sf_project_memberships WHERE project_id = ? AND stream_id = ?
+           )`,
+        )
+        .run(pid, streamId);
+      this.db.prepare("DELETE FROM sf_project_memberships WHERE project_id = ? AND stream_id = ?").run(pid, streamId);
+      this.db.prepare("UPDATE sf_question_tickets SET stream_id = NULL WHERE stream_id = ?").run(streamId);
       this.db.prepare("UPDATE sf_sessions SET stream_id = NULL, last_seen_at = ? WHERE stream_id = ?").run(nowIso(), streamId);
       this.db.prepare("UPDATE sf_project_roots SET stream_id = NULL WHERE stream_id = ?").run(streamId);
       this.db.prepare("DELETE FROM sf_stream_progress_weights WHERE stream_id = ?").run(streamId);
@@ -1902,9 +1954,7 @@ export class M1ProjectsStore {
         );
 
       if (sessionUid) {
-        this.db
-          .prepare("UPDATE sf_sessions SET timeline_summary_json = ?, last_seen_at = ? WHERE session_uid = ?")
-          .run(metricsJson, now, sessionUid);
+        this.refreshSessionTimelineSummary(sessionUid, now);
       }
     });
 
@@ -1912,6 +1962,22 @@ export class M1ProjectsStore {
       .prepare("SELECT * FROM sf_timeline_links WHERE dsh_session_id = ? AND dsh_tree_id = ?")
       .get(params.dshSessionId, params.dshTreeId)!;
     return this.mapTimelineLinkRow(row);
+  }
+
+  /**
+   * Recompute the session-level summary from every timeline tree currently attached to the
+   * session. Keeping this read/aggregation in one helper means both `upsertTimelineLink`
+   * (later updates) and `upsertSession` (late registration backfill) use the same definition.
+   */
+  private refreshSessionTimelineSummary(sessionUid: string, now: string): void {
+    const rows = this.db
+      .prepare("SELECT metrics_json FROM sf_timeline_links WHERE session_uid = ? ORDER BY dsh_tree_id ASC")
+      .all(sessionUid);
+    if (rows.length === 0) return;
+    const summary = aggregateTimelineMeasures(rows.map((r) => parseTimelineMeasure(r.metrics_json)));
+    this.db
+      .prepare("UPDATE sf_sessions SET timeline_summary_json = ?, last_seen_at = ? WHERE session_uid = ?")
+      .run(JSON.stringify(summary), now, sessionUid);
   }
 
   upsertPresence(params: {

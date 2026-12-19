@@ -867,6 +867,7 @@ await test("8. R2 Negative: superfish_* tools reject BOT spoofing (exec.agent.id
       scopeId: proj.projectId,
       effect: "allow",
       grantedBy: "owner",
+      humanApprovalVerified: true,
       reason: "仅授权 BOT B 绑定目录",
     });
 

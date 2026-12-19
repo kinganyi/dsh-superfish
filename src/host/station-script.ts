@@ -72,6 +72,7 @@ function Get-StationReparseHit([string]$root, [string]$profile) {
   }
   $rels = @(
     'station', 'station\bin', 'station\inbox', 'station\outbox', 'station\outbox\acked', 'station\state', 'station\logs',
+    'station\backups', 'artifacts',
     'station\config.json', 'station\bin\worker.mjs', 'station\bin\start-worker-hidden.vbs', 'station\bin\worker-task.xml',
     'workspace', 'home', 'home\profiles', ('home\profiles\' + $profile),
     ('home\profiles\' + $profile + '\package.json'), ('home\profiles\' + $profile + '\cordis.patch.yml')
@@ -81,6 +82,28 @@ function Get-StationReparseHit([string]$root, [string]$profile) {
     if ($hit -ne '') { return $hit }
   }
   return ''
+}
+
+function Assert-StationWorkDirSafe([string]$work, [string]$op) {
+  # Every remote op that touches workDir re-checks the root and the paths it reads/writes for
+  # junctions/symlinks/reparse points (a malicious reparse point could redirect station I/O outside
+  # the workDir). Initialize keeps its fuller check with the profile path; fetch_artifact also walks
+  # every workspace component itself.
+  if (Test-Reparse $work) { Throw-Coded 'STATION_UNSAFE_REPARSE' 'workDir must not be a reparse point' }
+  $rels = @('station', 'station\config.json')
+  if ($op -eq 'enqueue' -or $op -eq 'status') {
+    $rels += @('station\inbox', 'station\state', 'station\outbox', 'station\outbox\acked')
+  } elseif ($op -eq 'fetch_outbox' -or $op -eq 'ack') {
+    $rels += @('station\outbox', 'station\outbox\acked')
+  } elseif ($op -eq 'fetch_artifact') {
+    $rels += @('workspace')
+  } elseif ($op -eq 'remove_autostart') {
+    $rels += @('station\bin')
+  }
+  foreach ($rel in $rels) {
+    $hit = Find-ReparseComponent $work $rel
+    if ($hit -ne '') { Throw-Coded 'STATION_UNSAFE_REPARSE' ("station path is a reparse point/junction/symlink: " + $hit) }
+  }
 }
 
 function Get-Utf8NoBom { return (New-Object System.Text.UTF8Encoding($false)) }
@@ -131,11 +154,18 @@ function Read-TextUtf8([string]$path) {
 }
 
 function Read-JsonFile([string]$path) {
-  try {
-    $raw = Read-TextUtf8 $path
-    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
-    return ($raw | ConvertFrom-Json)
-  } catch { return $null }
+  # worker.json is rewritten atomically (tmp+rename) on every heartbeat. On Windows a reader can
+  # transiently hit a sharing/delete-pending error while the replacement is in flight; a bounded
+  # retry keeps that from being mistaken for "file missing / worker not alive".
+  for ($attempt = 0; $attempt -lt 5; $attempt++) {
+    if (-not [System.IO.File]::Exists($path)) { return $null }
+    try {
+      $raw = Read-TextUtf8 $path
+      if (-not [string]::IsNullOrWhiteSpace($raw)) { return ($raw | ConvertFrom-Json) }
+    } catch { }
+    Start-Sleep -Milliseconds 30
+  }
+  return $null
 }
 
 function Get-UserProfilePath {
@@ -217,7 +247,9 @@ function ConvertTo-WinArg([string]$arg) {
     $c = $s[$i]
     if ($c -eq [char]92) { $bs++; continue }
     if ($c -eq [char]34) {
-      if ($bs -gt 0) { $out += ('\' * ($bs * 2 + 1)) }
+      # Every literal quote must be backslash-escaped, including when zero backslashes precede it
+      # (e.g. a" --evil "b); otherwise CreateProcess re-splits the argument (injection).
+      $out += ('\' * ($bs * 2 + 1))
       $out += '"'
       $bs = 0
       continue
@@ -735,7 +767,7 @@ function Invoke-Initialize($p) {
     if ($made -gt 0) { $hasChanged = $true }
     Add-Step 'directories' 'ok' ("dirs created=$made; existing inbox/outbox/workspace are left untouched")
   } catch {
-    _ = $_
+    $null = $_
     $failed = $true
     Add-Step 'directories' 'failed' 'could not create station directories'
   }
@@ -777,7 +809,7 @@ function Invoke-Initialize($p) {
         Add-Step 'config' 'ok' 'station/config.json written (no credentials stored)'
       }
     } catch {
-      _ = $_
+      $null = $_
       $failed = $true
       Add-Step 'config' 'failed' 'could not write station/config.json'
     }
@@ -870,7 +902,7 @@ function Invoke-Initialize($p) {
         Add-Step 'profile_patch' 'ok' 'cordis.patch.yml written atomically (credentials pointer watch=false, model deepseek-official/deepseek-flash)'
       }
     } catch {
-      _ = $_
+      $null = $_
       $failed = $true
       Add-Step 'profile_patch' 'failed' 'could not write cordis.patch.yml'
     }
@@ -892,7 +924,7 @@ function Invoke-Initialize($p) {
         Add-Step 'profile_validate' 'ok' 'dump-config exit 0; credentials + deepseek-official + deepseek-flash present (boot-free composition view)'
       }
     } catch {
-      _ = $_
+      $null = $_
       $failed = $true
       Add-Step 'profile_validate' 'failed' 'dump-config check failed'
     }
@@ -1218,7 +1250,7 @@ function Invoke-Initialize($p) {
         }
       }
     } catch {
-      _ = $_
+      $null = $_
       $failed = $true
       Add-Step 'worker' 'failed' 'could not start worker process'
     }
@@ -1266,6 +1298,7 @@ function Invoke-Initialize($p) {
 
 function Invoke-Enqueue($p) {
   $work = Normalize-WorkDir ([string]$p.workDir)
+  Assert-StationWorkDirSafe $work 'enqueue'
   $nodeId = [string]$p.nodeId
   $taskId = [string]$p.taskId
   if ($taskId -notmatch '^[A-Za-z0-9_-]{8,64}$') { Throw-Coded 'INVALID_STATION_TASK_ID' 'taskId is invalid' }
@@ -1316,6 +1349,7 @@ function Read-SmallJsonFile([string]$path, [long]$maxBytes) {
 
 function Invoke-Status($p) {
   $work = Normalize-WorkDir ([string]$p.workDir)
+  Assert-StationWorkDirSafe $work 'status'
   $stationDir = Join-Path $work 'station'
   $cfg = Read-JsonFile (Join-Path $stationDir 'config.json')
   if ($null -eq $cfg -or $cfg.formatVersion -ne 1) { Throw-Coded 'STATION_CONFIG_MISSING' 'station/config.json is missing or invalid' }
@@ -1422,6 +1456,7 @@ function Invoke-Status($p) {
 
 function Invoke-FetchOutbox($p) {
   $work = Normalize-WorkDir ([string]$p.workDir)
+  Assert-StationWorkDirSafe $work 'fetch_outbox'
   $taskId = [string]$p.taskId
   if ($taskId -notmatch '^[A-Za-z0-9_-]{8,64}$') { Throw-Coded 'INVALID_STATION_TASK_ID' 'taskId is invalid' }
   $stationDir = Join-Path $work 'station'
@@ -1468,6 +1503,7 @@ function Invoke-FetchOutbox($p) {
 
 function Invoke-FetchArtifact($p) {
   $work = Normalize-WorkDir ([string]$p.workDir)
+  Assert-StationWorkDirSafe $work 'fetch_artifact'
   $taskId = [string]$p.taskId
   if ($taskId -notmatch '^[A-Za-z0-9_-]{8,64}$') { Throw-Coded 'INVALID_STATION_TASK_ID' 'taskId is invalid' }
   $stationDir = Join-Path $work 'station'
@@ -1530,6 +1566,7 @@ function Invoke-FetchArtifact($p) {
 
 function Invoke-Ack($p) {
   $work = Normalize-WorkDir ([string]$p.workDir)
+  Assert-StationWorkDirSafe $work 'ack'
   $taskId = [string]$p.taskId
   if ($taskId -notmatch '^[A-Za-z0-9_-]{8,64}$') { Throw-Coded 'INVALID_STATION_TASK_ID' 'taskId is invalid' }
   $stationDir = Join-Path $work 'station'
@@ -1559,6 +1596,7 @@ function Invoke-Ack($p) {
 
 function Invoke-RemoveAutostart($p) {
   $work = Normalize-WorkDir ([string]$p.workDir)
+  Assert-StationWorkDirSafe $work 'remove_autostart'
   $nodeId = [string]$p.nodeId
   if ($nodeId -notmatch '^[A-Za-z0-9_.:-]{1,128}$') { Throw-Coded 'INVALID_STATION_ID' 'nodeId is invalid' }
   $taskName = Get-StationTaskName $nodeId
@@ -1669,6 +1707,8 @@ export const STATION_BOOTSTRAP_POWERSHELL = [
   "  if ($envNorm -and $cand.StartsWith($envNorm+'\\',[StringComparison]::OrdinalIgnoreCase)) { $underTmp=$true }",
   "  if (-not $underTmp) { throw 'STATION_INPUT_PATH_INVALID' }",
   "  if (-not [IO.File]::Exists($cand)) { throw 'STATION_INPUT_MISSING' }",
+  "  $attr=[IO.File]::GetAttributes($cand)",
+  "  if (($attr -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'STATION_INPUT_PATH_INVALID' }",
   "  $txt=[IO.File]::ReadAllText($cand,[Text.UTF8Encoding]::new($false))",
   "  try { [IO.File]::Delete($cand) } catch { }",
   "  $p=$txt|ConvertFrom-Json",
@@ -1682,7 +1722,7 @@ export const STATION_BOOTSTRAP_POWERSHELL = [
   "  [Console]::Out.WriteLine('SF_STATION_JSON:{\"ok\":false,\"code\":\"'+$code+'\",\"message\":\"'+$msg+'\"}')",
   "  throw",
   "} finally {",
-  "  try { if ($cand -and [IO.File]::Exists($cand) -and $cand -match '(?i)sf-station-[0-9a-f]{32}\\.json$') { [IO.File]::Delete($cand) } } catch { }",
+  "  try { if ($cand -and [IO.File]::Exists($cand) -and $cand -match '(?i)sf-station-[0-9a-f]{32}\\.json$') { $fa=[IO.File]::GetAttributes($cand); if (($fa -band [IO.FileAttributes]::ReparsePoint) -eq 0) { [IO.File]::Delete($cand) } } } catch { }",
   "}",
 ].join("\n");
 
@@ -1714,6 +1754,6 @@ export const STATION_DELETE_POWERSHELL = [
   "  $underTmp=$cand.StartsWith($tmpNorm+'\\',[StringComparison]::OrdinalIgnoreCase)",
   "  if ($envNorm -and $cand.StartsWith($envNorm+'\\',[StringComparison]::OrdinalIgnoreCase)) { $underTmp=$true }",
   "  if (-not $underTmp) { [Console]::Out.WriteLine('SF_STATION_CLEANUP:invalid'); exit 0 }",
-  "  if ([IO.File]::Exists($cand)) { [IO.File]::Delete($cand); [Console]::Out.WriteLine('SF_STATION_CLEANUP:deleted') } else { [Console]::Out.WriteLine('SF_STATION_CLEANUP:missing') }",
+  "  if ([IO.File]::Exists($cand)) { $fa=[IO.File]::GetAttributes($cand); if (($fa -band [IO.FileAttributes]::ReparsePoint) -ne 0) { [Console]::Out.WriteLine('SF_STATION_CLEANUP:invalid'); exit 0 }; [IO.File]::Delete($cand); [Console]::Out.WriteLine('SF_STATION_CLEANUP:deleted') } else { [Console]::Out.WriteLine('SF_STATION_CLEANUP:missing') }",
   "} catch { [Console]::Out.WriteLine('SF_STATION_CLEANUP:error') }",
 ].join("\n");

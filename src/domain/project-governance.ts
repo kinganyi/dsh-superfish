@@ -202,9 +202,25 @@ export function resolveCallerProjectRole(params: {
   readonly claimedCallerBotId: string;
   readonly allowUnverifiedDefaultPm?: boolean;
 }): { readonly role: ProjectMemberRole | null; readonly streamId: string | null } {
+  const actorId = typeof params.actorId === "string" ? params.actorId.trim() : "";
+  const sessionUid = typeof params.sessionUid === "string" && params.sessionUid.trim().length > 0
+    ? params.sessionUid.trim()
+    : null;
+  const hostSessionId = typeof params.hostSessionId === "string" && params.hostSessionId.trim().length > 0
+    ? params.hostSessionId.trim()
+    : null;
+  const claimedCallerBotId = typeof params.claimedCallerBotId === "string" ? params.claimedCallerBotId.trim() : "";
+  // When the caller is a REAL host session, its role must come from an active membership whose
+  // session binding matches this session (or, for legacy records without any session binding, from
+  // the botId fallback below). A membership pinned to another session is NEVER borrowed via botId,
+  // even when the casual session happens to be "in the same project".
+  const isPinnedToOtherSession = (m: ProjectMembershipView): boolean =>
+    (m.sessionUid !== null && m.sessionUid !== sessionUid)
+    || (m.hostSessionId !== null && m.hostSessionId !== hostSessionId);
+
   // 0. Cross-project session boundary: a host session belonging to ANOTHER project NEVER has rights here
   if (
-    params.hostSessionId !== null
+    hostSessionId !== null
     && params.callerSessionProjectId !== null
     && params.callerSessionProjectId !== params.targetProjectId
   ) {
@@ -216,31 +232,28 @@ export function resolveCallerProjectRole(params: {
     .sort((a, b) => ROLE_ORDER[a.role] - ROLE_ORDER[b.role]);
 
   // 1. Exact sessionUid match
-  if (params.sessionUid) {
-    const bySession = active.find((m) => m.sessionUid === params.sessionUid);
+  if (sessionUid) {
+    const bySession = active.find((m) => m.sessionUid === sessionUid);
     if (bySession) {
       return { role: bySession.role, streamId: bySession.streamId };
     }
   }
 
   // 2. Exact hostSessionId match
-  if (params.hostSessionId) {
-    const byHost = active.find((m) => m.hostSessionId === params.hostSessionId);
+  if (hostSessionId) {
+    const byHost = active.find((m) => m.hostSessionId === hostSessionId);
     if (byHost) {
       return { role: byHost.role, streamId: byHost.streamId };
     }
   }
 
-  // 3. Match by authoritative botId (prevent unrelated casual session from inheriting a session-pinned PM/Leader slot)
-  const byBotMatches = active.filter((m) => m.botId === params.actorId);
+  // 3. Match by authoritative botId. A session-pinned membership (PM, Leader or any role) belongs
+  // to that session only; another casual same-project session sharing the botId must not inherit it.
+  // Offline calls without a host session (API/test harnesses that supply callerBotId only) keep the
+  // legacy botId fallback for compatibility.
+  const byBotMatches = active.filter((m) => m.botId === actorId);
   for (const byBot of byBotMatches) {
-    if (
-      params.hostSessionId !== null
-      && (byBot.role === "pm" || byBot.role === "leader")
-      && byBot.sessionUid !== null
-      && params.sessionUid !== byBot.sessionUid
-      && params.callerSessionProjectId !== params.targetProjectId
-    ) {
+    if (hostSessionId !== null && isPinnedToOtherSession(byBot)) {
       continue;
     }
     return { role: byBot.role, streamId: byBot.streamId };
@@ -250,22 +263,21 @@ export function resolveCallerProjectRole(params: {
   }
 
   // 4. Legacy fallback: project defaultBotId counts as PM unless a pinned PM slot blocks casual inheritance
-  if (params.defaultBotId && params.actorId === params.defaultBotId) {
+  if (params.defaultBotId && actorId === params.defaultBotId) {
     const pmMember = active.find((m) => m.role === "pm");
     if (
-      params.hostSessionId !== null
-      && pmMember?.sessionUid !== null
-      && pmMember?.sessionUid !== undefined
-      && params.sessionUid !== pmMember.sessionUid
-      && params.callerSessionProjectId !== params.targetProjectId
+      hostSessionId !== null
+      && pmMember !== undefined
+      && isPinnedToOtherSession(pmMember)
     ) {
       return { role: null, streamId: null };
     }
     return { role: "pm", streamId: null };
   }
 
-  // 5. Offline / root-control non-sensitive test calls without host exec & without explicit non-member callerBotId
-  if (params.allowUnverifiedDefaultPm !== false && !params.hasHostExec && !params.claimedCallerBotId) {
+  // 5. Offline / root-control non-sensitive test calls without host exec & without explicit non-member
+  // callerBotId. Explicit opt-in only: the default is fail-closed.
+  if (params.allowUnverifiedDefaultPm === true && !params.hasHostExec && !claimedCallerBotId) {
     return { role: "pm", streamId: null };
   }
 

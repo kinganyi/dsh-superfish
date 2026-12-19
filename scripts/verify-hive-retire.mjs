@@ -1189,6 +1189,7 @@ await test("T6. K2 sf_attention 24h dedup, dismissal downgrade (2->digest, 4->si
       scopeId: "feishu",
       effect: "allow",
       grantedBy: "owner",
+      humanApprovalVerified: true,
       reason: "T6 downgrade verification",
     });
     assert.equal(pol.ok, true);
@@ -1197,7 +1198,7 @@ await test("T6. K2 sf_attention 24h dedup, dismissal downgrade (2->digest, 4->si
       summary: "T6 approval",
       requestedBy: `bot:${bot.botId}`,
     }).data;
-    assert.equal(engine.approveOutboundRequest(reqApr.approvalId, "owner").ok, true);
+    assert.equal(engine.approveOutboundRequest(reqApr.approvalId, "owner", { humanApprovalVerified: true }).ok, true);
 
     let fetchCount = 0;
     const notifier = new ChannelNotifier({
@@ -1316,7 +1317,7 @@ await test("T7. K2 superfish_notify 6-layer policy, Layer 5 human gate, secret r
 
     // 7a-2. Approved humanApprovalId STILL denied without allow policy (L3_grant_match -> POLICY_DENIED), 0 fetch
     assert.ok(typeof rNoPol.approvalId === "string" && rNoPol.approvalId.startsWith("apr_"));
-    assert.equal(engine.approveOutboundRequest(rNoPol.approvalId, "owner").ok, true);
+    assert.equal(engine.approveOutboundRequest(rNoPol.approvalId, "owner", { humanApprovalVerified: true }).ok, true);
     const rApprovedNoPol = await notifyTool.execute(
       {
         channel: "feishu",
@@ -1343,6 +1344,7 @@ await test("T7. K2 superfish_notify 6-layer policy, Layer 5 human gate, secret r
       scopeId: "feishu",
       effect: "allow",
       grantedBy: "owner",
+      humanApprovalVerified: true,
       reason: "T7 allow feishu channel.send",
     });
     assert.equal(pol.ok, true);
@@ -1364,7 +1366,7 @@ await test("T7. K2 superfish_notify 6-layer policy, Layer 5 human gate, secret r
     assert.equal(fetchCalls.length, 0);
 
     // 7c. Owner approves approvalId -> style="notify" dispatches 1 fetch, flips status="delivered", sf_audit(allow)
-    assert.equal(engine.approveOutboundRequest(rNoHuman.approvalId, "owner").ok, true);
+    assert.equal(engine.approveOutboundRequest(rNoHuman.approvalId, "owner", { humanApprovalVerified: true }).ok, true);
 
     const rNotify = await notifyTool.execute(
       {

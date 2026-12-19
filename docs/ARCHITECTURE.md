@@ -224,7 +224,7 @@ node scripts/typecheck.mjs          # tsc 6 严格类型检查
 node scripts/build.mjs              # tsdown 三入口打包 + 写入 lib/build-stamp.json
 node scripts/build-artifact-check.mjs  # 产物指纹与源码对齐
 node scripts/boundary-check.mjs     # 五条硬边界静态守卫
-node scripts/verify-all.mjs         # 全量门禁（34 组验证脚本 × 2 + 6 项共享门禁 = 74 项，双运行时）
+node scripts/verify-all.mjs         # 全量门禁（40 组验证脚本 × 2 + Vitest 套件 × 2 + 7 项共享门禁 = 89 项，双运行时）
 ```
 
 - `verify-all.mjs` 在**系统 Node** 与 **DSH Electron 自带 Node** 两个运行时上分别跑，缺第二运行时默认 fail-closed。

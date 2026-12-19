@@ -44,6 +44,7 @@ export const SESSION_EVENT_WHITELIST: ReadonlySet<string> = new Set([
 export const CORPUS_LIVE_EVENT_TYPES: ReadonlySet<string> = new Set([
   "user/message",
   "assistant/message",
+  "tool/call",
   "tool/result",
   "compaction/prune",
   "compaction/summary",

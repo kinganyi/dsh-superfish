@@ -276,7 +276,9 @@ export async function tryHandleProjectsKrRoutes(rctx: RouteContext): Promise<boo
   ) {
     if (!rctx.requireOwner()) return true;
     const parsed = await rctx.readJsonBodyOrReply();
-    const b = parsed?.body ?? {};
+    // 400/413 已由 readJsonBodyOrReply 写出：必须就此返回，绝不能继续退役 KR 或二次写响应。
+    if (!parsed) return true;
+    const b = parsed.body;
     const actor = rctx.actorFromBody(b, isOwner);
     const attr = rctx.panelAttribution(isOwner, actor, "human_gate:project.kr.retire");
     const krId = seg.length === 4 ? seg[3]! : seg[1]!;

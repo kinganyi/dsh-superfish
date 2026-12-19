@@ -2545,9 +2545,20 @@ export class SteeringDispatcher {
     if (!node.enabled) {
       const detail = `远程驻点「${node.name}」已停用，任务未投递；请启用驻点或把 BOT 的运行位置改回本机`;
       try {
+        const localFailedAt = nowIso();
         const failedRes = this.engine.updateStationTaskState(
           task.taskId,
-          { status: "failed", errorCode: "RUNTIME_NODE_DISABLED", errorDetail: detail, lastError: detail, completedAt: nowIso() },
+          {
+            status: "failed",
+            errorCode: "RUNTIME_NODE_DISABLED",
+            errorDetail: detail,
+            lastError: detail,
+            completedAt: localFailedAt,
+            // Pre-send local failure: never enqueued remotely, so no remote Outbox will ever exist.
+            // Mark ackedAt upfront to keep the relay out of an endless ack -> outbox_missing loop;
+            // errorCode/errorDetail stay intact as the audit reason.
+            ackedAt: localFailedAt,
+          },
           actor,
           attr,
         );

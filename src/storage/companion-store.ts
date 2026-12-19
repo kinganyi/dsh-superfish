@@ -449,9 +449,13 @@ export class CompanionStore {
     };
     const plan = buildMatchPlan(q.slice(0, 1024));
     if (plan.ok && plan.matchExpr) {
+      // `recall()` (includeDone=false) is the only path model prompts can see. FTS hits must
+      // obey the same done filter as the due/fallback queries below; `ownerRecall` may ask
+      // for completed commitments explicitly because its output stays on this machine.
       add(this.db.prepare(`
         SELECT r.* FROM sf_companion_recall f JOIN sf_companion_records r ON r.seq=f.rowid
         WHERE sf_companion_recall MATCH ? AND r.current=1 AND r.kind!='origin'
+          ${includeDone ? "" : "AND r.done=0"}
         ORDER BY rank,r.seq DESC LIMIT ?
       `).all(plan.matchExpr, size).map(asRecord));
     }
