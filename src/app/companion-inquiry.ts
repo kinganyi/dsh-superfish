@@ -30,7 +30,8 @@ export interface CompanionInquiry {
   readonly identity: { readonly id: string; readonly createdAt: string };
   readonly history: readonly CompanionMessage[];
   readonly includeLocalHistory: boolean;
-  readonly currentRecord: (id: string) => CompanionSource | null;
+  /** Current head of a cited record; `done` is live state used only for revalidation. */
+  readonly currentRecord: (id: string) => (CompanionSource & { readonly done?: boolean }) | null;
   readonly records: readonly CompanionRecord[];
   /** Only invoked after selecting a local response. Its results never enter a model prompt. */
   readonly localRecords?: () => readonly CompanionRecord[];

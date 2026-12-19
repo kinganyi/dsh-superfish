@@ -64,7 +64,8 @@ export function relevantRecords(records: readonly CompanionRecord[], query: stri
   const score = relevance(query);
   const personal = /共同|长期记忆|长期记录|待办|反思笔记|自我观察|背景资料|我们|你自己|以前|之前|还记得|偏好|习惯|你是谁/.test(query);
   const promises = /约定|承诺|提醒|履约|待办|答应/.test(query);
-  return records.filter(r => r.kind !== "origin").map(r => ({
+  // Model-facing evidence only. Completed commitments and one-turn origins are local-only.
+  return records.filter(r => r.kind !== "origin" && !r.done).map(r => ({
     r, score: score(r.text) + Number(personal || (promises && r.kind === "commitment" && !r.done)),
   })).filter(x => x.score > 0).sort((a, b) => b.score - a.score).slice(0, max).map(({ r }) => recordSource(r));
 }

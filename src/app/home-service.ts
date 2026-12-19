@@ -83,11 +83,13 @@ export class HomeService {
         includeLocalHistory: input.includeLocalHistory === true,
         currentRecord: id => {
           const r = this.store.getRecord(id);
-          return r ? recordSource(r) : null;
+          return r ? { ...recordSource(r), done: r.done } : null;
         },
       });
       combined.throwIfAborted();
-      return this.store.commitTurn({ ...input, text, reply: modelRef === "local" ? { ...reply, localOnly: true } : reply });
+      // `localAnswer` marks every locally produced reply `localOnly: true`, including
+      // fallbacks while a model is selected. Never derive that boundary from `modelRef`.
+      return this.store.commitTurn({ ...input, text, reply: reply.localOnly ? { ...reply, localOnly: true } : reply });
     } finally {
       this.active = undefined;
     }
