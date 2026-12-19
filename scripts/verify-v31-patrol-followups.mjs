@@ -445,9 +445,10 @@ async function main() {
       let st = SqliteStorage.open({ dataDir: mdir });
       let health = st.getMigrationHealth();
       ok(health.control.ok === true, `control migration health: ${JSON.stringify(health.control)}`);
-      eq(health.control.version, 15, "control version reaches exactly v15");
+      eq(health.control.version, 16, "control version reaches exactly v16");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 14").get()?.n ?? 0), 1, "0014 recorded exactly once");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 recorded exactly once");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 16").get()?.n ?? 0), 1, "0016 recorded exactly once");
       const tables = st.controlDb.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('sf_patrol_followups','sf_patrol_followup_urges') ORDER BY name").all().map((r) => String(r.name));
       deep(tables, ["sf_patrol_followup_urges", "sf_patrol_followups"], "new tables exist");
       const uq = st.controlDb.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'uq_sf_patrol_followups_active'").get();
@@ -517,9 +518,10 @@ async function main() {
 
       // idempotent reopen
       st = SqliteStorage.open({ dataDir: mdir });
-      eq(st.getMigrationHealth().control.version, 15, "reopen stays at v15");
+      eq(st.getMigrationHealth().control.version, 16, "reopen stays at v16");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 14").get()?.n ?? 0), 1, "0014 not re-applied on reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 not re-applied on reopen");
+      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 16").get()?.n ?? 0), 1, "0016 not re-applied on reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_patrol_followups").get()?.n ?? 0), 2, "rows not duplicated on reopen");
       st.close();
 

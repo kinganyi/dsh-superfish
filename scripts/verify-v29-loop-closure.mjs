@@ -117,12 +117,12 @@ try {
       assert.ok(sampleCols.includes(name), `sf_function_outcome_samples must have column ${name}`);
     }
     const version = Number(readDb((db) => db.prepare("SELECT MAX(version) AS v FROM sf_migrations").get()).v);
-  assert.equal(version, 15, "control migration ledger must be at v15");
+  assert.equal(version, 16, "control migration ledger must be at v16");
     const uq = readDb((db) => db.prepare("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'uq_sf_func_outcomes_exec'").get());
     assert.ok(uq && /WHERE\s+execution_id\s+IS\s+NOT\s+NULL/i.test(String(uq.sql)), "partial unique index on (revision_id, execution_id) must exist");
     const idx = readDb((db) => db.prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_sf_func_outcomes_rev_observed'").get());
     assert.ok(idx, "(revision_id, observed_at) index must exist");
-  console.log("  [A] migration 0011 OK (outcome ledger, boundary snapshot columns; ledger now v15 with KR governance 0013 + patrol follow-ups 0014 + remote station 0015)");
+  console.log("  [A] migration 0011 OK (outcome ledger, boundary snapshot columns; ledger now v16 with KR governance 0013 + patrol follow-ups 0014 + remote station 0015 + membership runtime 0016)");
   }
 
   // ── B. First publish cold start + structure block ───────────────────────────
@@ -1661,7 +1661,7 @@ try {
     console.log("  [L] rendered skill markdown outcome guidance OK");
   }
 
-  console.log("verify-v29-loop-closure PASS (A-L + R1/R2/O1/Y1/Y2/Y4; 25 tools; control v15)");
+  console.log("verify-v29-loop-closure PASS (A-L + R1/R2/O1/Y1/Y2/Y4; 25 tools; control v16)");
 } catch (err) {
   exitCode = 1;
   console.error("verify-v29-loop-closure FAIL:");

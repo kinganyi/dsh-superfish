@@ -2,13 +2,14 @@
  * SuperFish v3.2 Remote Station — pure domain types, input validation and task state machine.
  *
  * Runtime nodes (`sf_runtime_nodes`) are local registrations of remote DSH worker stations.
- * `sf_bots.runtime_node_id === null` means the historical local runtime (default); a non-null
- * value is an explicit remote binding. No credentials (private keys / passwords / tokens) are
+ * v3.3: runtime location lives on `sf_project_memberships.runtime_node_id` (null = local default);
+ * the legacy `sf_bots.runtime_node_id` column is cleared and never read or written. No credentials
+ * (private keys / passwords / tokens) are
  * ever part of these types or stored in the control DB.
  *
  * This module is Layer 2 pure domain: no Node built-ins, no storage / host / client imports.
  */
-import type { BotDetailView } from "./bots-functions.ts";
+import type { ProjectMembershipView } from "./project-governance.ts";
 import type { RoomMessageView } from "./projects.ts";
 
 export type RuntimeNodeTransport = "ssh";
@@ -171,8 +172,8 @@ export interface StationTaskView {
   readonly ackedAt: string | null;
 }
 
-export interface SetBotRuntimeNodeResult {
-  readonly bot: BotDetailView;
+export interface SetMembershipRuntimeNodeResult {
+  readonly membership: ProjectMembershipView;
   readonly previousNodeId: string | null;
   readonly changed: boolean;
 }
@@ -226,7 +227,7 @@ export interface CreateStationTaskInput {
   readonly projectId: string | null;
   readonly roomId: string;
   readonly roomMessageId: string;
-  readonly membershipId?: string | null;
+  readonly membershipId: string;
   readonly threadId: string;
   readonly hopCount: number;
   readonly promptText: string;
@@ -279,7 +280,7 @@ export interface StationTaskRowInsert {
   readonly projectId: string | null;
   readonly roomId: string;
   readonly roomMessageId: string;
-  readonly membershipId: string | null;
+  readonly membershipId: string;
   readonly threadId: string;
   readonly hopCount: number;
   readonly promptText: string;

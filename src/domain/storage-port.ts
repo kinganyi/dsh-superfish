@@ -1278,15 +1278,16 @@ export interface StoragePort {
   ): RuntimeNodeView | null;
   recordRuntimeNodeProbe(nodeId: string, update: NormalizedRuntimeNodeProbe): RuntimeNodeView | null;
   deleteRuntimeNodeRow(nodeId: string): boolean;
-  countBotsForRuntimeNode(nodeId: string): number;
+  /** Active project member sessions currently bound to this runtime node. */
+  countActiveMembershipsForRuntimeNode(nodeId: string): number;
   /** Tasks in non-terminal statuses (`queued|submitted|accepted|running|completed`) bound to a node. */
   countActiveStationTasksForNode(nodeId: string): number;
-  /** BOT location setter — updates ONLY `sf_bots.runtime_node_id`, never name / version / persona. */
-  setBotRuntimeNode(botId: string, runtimeNodeId: string | null): BotDetailView | null;
-  /** Sync read for the dispatcher hot path: null = local default (or unknown bot). */
-  getBotRuntimeNode(botId: string): string | null;
+  /** Membership runtime location setter — updates ONLY an active membership's runtime_node_id. */
+  setMembershipRuntimeNode(membershipId: string, runtimeNodeId: string | null): boolean;
+  /** Sync read for the dispatcher hot path: active membership runtime node id, else null. */
+  getMembershipRuntimeNode(membershipId: string): string | null;
   createStationTaskRow(input: StationTaskRowInsert): StationTaskView;
-  findStationTaskByRoomBot(roomMessageId: string, botId: string): StationTaskView | null;
+  findStationTaskByRoomMembership(roomMessageId: string, membershipId: string): StationTaskView | null;
   getStationTask(taskId: string): StationTaskView | null;
   listStationTasks(opts?: {
     readonly nodeId?: string;

@@ -288,7 +288,7 @@ import {
   type CreateStationTaskInput,
   type RecordRuntimeNodeProbeInput,
   type RuntimeNodeView,
-  type SetBotRuntimeNodeResult,
+  type SetMembershipRuntimeNodeResult,
   type StationTaskReplyInput,
   type StationTaskResultMeta,
   type StationTaskStatePatch,
@@ -13194,8 +13194,8 @@ export class SuperfishEngine {
       const out = this.storage.runControlTx(() => {
         const existing = this.storage.getRuntimeNode(id);
         if (!existing) throw codedError("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${id}`);
-        if (this.storage.countBotsForRuntimeNode(id) > 0) {
-          throw codedError("RUNTIME_NODE_IN_USE", "仍有 BOT 绑定该驻点；请先把这些 BOT 的运行位置改回本机或其它驻点");
+        if (this.storage.countActiveMembershipsForRuntimeNode(id) > 0) {
+          throw codedError("RUNTIME_NODE_IN_USE", "仍有项目成员会话以该驻点为运行位置；请先到对应项目的「项目管理 → 运行位置」改回本机或其它驻点");
         }
         if (this.storage.countActiveStationTasksForNode(id) > 0) {
           throw codedError("STATION_HAS_ACTIVE_TASKS", "该驻点仍有未结束任务，不能移除本地登记");
@@ -13234,20 +13234,20 @@ export class SuperfishEngine {
     }
   }
 
-  // ── v3.2 Remote Station: BOT runtime location ─────────────────────────────
+  // ── v3.3 Membership runtime location (project member session scope) ────────
 
   /**
-   * Owner-only runtime location switch for an ordinary BOT. Never changes name / role /
-   * activeVersion / persona / sessions; `null` resets to the historical local default.
+   * Owner-only runtime location switch for one active project membership (member session).
+   * Never changes bot/session identity or other seats of the same BOT; `null` resets to local.
    */
-  setBotRuntimeNode(
-    botId: string,
+  setMembershipRuntimeNode(
+    membershipId: string,
     rawNodeId: string | null,
     actorId: string,
     options?: CallAttributionOptions,
-  ): DomainResult<SetBotRuntimeNodeResult> {
-    const id = typeof botId === "string" ? botId.trim() : "";
-    if (!id) return errResult("INVALID_BOT_ID", "BOT 标识不能为空");
+  ): DomainResult<SetMembershipRuntimeNodeResult> {
+    const id = typeof membershipId === "string" ? membershipId.trim() : "";
+    if (!id) return errResult("MEMBERSHIP_NOT_FOUND", "项目成员会话不存在");
     let nextNodeId: string | null;
     if (rawNodeId === null) {
       nextNodeId = null;
@@ -13259,39 +13259,50 @@ export class SuperfishEngine {
     } else {
       return errResult("INVALID_RUNTIME_NODE_ID", "驻点标识必须是字符串或 null");
     }
-    const attr = stationAttribution(options, actorId, "panel:bots");
+    const attr = stationAttribution(options, actorId, "panel:governance");
     const attrCheck = validateAttributionEnvelope(attr);
     if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
     try {
-      const existing = this.storage.getBotDetail(id);
-      if (!existing) return errResult("BOT_NOT_FOUND", `BOT not found: ${id}`);
+      const existing = this.storage.getProjectMembership(id);
+      if (!existing) return errResult("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在：${id}`);
+      if (existing.status !== "active") return errResult("MEMBERSHIP_INACTIVE", `项目成员会话已停用：${id}`);
       if (nextNodeId !== null) {
         const node = this.storage.getRuntimeNode(nextNodeId);
         if (!node) return errResult("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${nextNodeId}`);
         if (!node.enabled) return errResult("RUNTIME_NODE_DISABLED", `驻点已停用，不能绑定：${node.name}`);
       }
       if (existing.runtimeNodeId === nextNodeId) {
-        return okResult({ bot: existing, previousNodeId: existing.runtimeNodeId, changed: false }, []);
+        return okResult({ membership: existing, previousNodeId: existing.runtimeNodeId, changed: false }, []);
       }
       const updated = this.storage.runControlTx(() => {
-        const bot = this.storage.setBotRuntimeNode(id, nextNodeId);
-        if (!bot) throw codedError("BOT_NOT_FOUND", `BOT not found: ${id}`);
+        const matched = this.storage.setMembershipRuntimeNode(id, nextNodeId);
+        if (!matched) throw codedError("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在或已停用：${id}`);
         const traceId = nextId("trace");
-        const refs: Array<{ readonly kind: string; readonly id: string }> = [{ kind: "bot", id }];
+        const refs: Array<{ readonly kind: string; readonly id: string }> = [
+          { kind: "membership", id },
+          { kind: "project", id: existing.projectId },
+          { kind: "bot", id: existing.botId },
+        ];
         if (nextNodeId !== null) refs.push({ kind: "runtime_node", id: nextNodeId });
         const evt = this.storage.appendEvent({
-          type: "bot.runtime_node_changed",
+          type: "membership.runtime_node_changed",
           actor: { kind: attr.actorKind, id: attr.actorId },
-          subject: { kind: "bot", id },
-          payload: { botId: id, previousNodeId: existing.runtimeNodeId, runtimeNodeId: nextNodeId },
+          subject: { kind: "membership", id },
+          payload: {
+            membershipId: id,
+            projectId: existing.projectId,
+            botId: existing.botId,
+            previousNodeId: existing.runtimeNodeId,
+            runtimeNodeId: nextNodeId,
+          },
           refs,
           traceId,
         });
         this.storage.appendAudit({
           actorKind: attr.actorKind,
           actorId: attr.actorId,
-          action: "bot.runtime_node_changed",
-          targetKind: "bot",
+          action: "membership.runtime_node_changed",
+          targetKind: "membership",
           targetId: id,
           decision: "allow",
           reason: nextNodeId !== null ? "owner_bound_runtime_node" : "owner_reset_local",
@@ -13301,25 +13312,32 @@ export class SuperfishEngine {
           recordedBy: attr.recordedBy,
           delegationRef: attr.delegationRef,
         });
-        return bot;
+        const fresh = this.storage.getProjectMembership(id);
+        if (!fresh) throw codedError("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在：${id}`);
+        return fresh;
       });
-      return okResult({ bot: updated, previousNodeId: existing.runtimeNodeId, changed: true }, [
-        { kind: "refresh_panel", scope: "bots" },
+      return okResult({ membership: updated, previousNodeId: existing.runtimeNodeId, changed: true }, [
         { kind: "refresh_panel", scope: "projects" },
+        { kind: "refresh_panel", scope: "stations" },
+        { kind: "refresh_panel", scope: "bots" },
       ]);
     } catch (err) {
-      return stationFailure(err, "BOT_RUNTIME_NODE_SET_FAILED");
+      return stationFailure(err, "MEMBERSHIP_RUNTIME_NODE_SET_FAILED");
     }
   }
 
   /**
-   * Dispatcher hot-path read: synchronous, read-only, returns `null` for local default / unknown
-   * bot. Unexpected storage errors are NOT swallowed (they must never silently route a remote BOT
-   * back to the local runtime).
+   * Dispatcher hot-path read: synchronous, active membership only. Storage errors are NOT caught
+   * (a remote seat must never silently fall back to local on a read failure).
    */
-  getBotRuntimeNode(botId: string): string | null {
-    if (typeof botId !== "string" || botId.trim().length === 0) return null;
-    return this.storage.getBotRuntimeNode(botId.trim());
+  getMembershipRuntimeNode(membershipId: string): string | null {
+    if (typeof membershipId !== "string" || membershipId.trim().length === 0) return null;
+    return this.storage.getMembershipRuntimeNode(membershipId.trim());
+  }
+
+  countActiveMembershipsForRuntimeNode(nodeId: string): number {
+    if (typeof nodeId !== "string" || nodeId.trim().length === 0) return 0;
+    return this.storage.countActiveMembershipsForRuntimeNode(nodeId.trim());
   }
 
   // ── v3.2 Remote Station: Durable station tasks ─────────────────────────────
@@ -13341,20 +13359,12 @@ export class SuperfishEngine {
         : typeof input.projectId === "string"
           ? (input.projectId.trim() || null)
           : "";
-    const membershipId =
-      input.membershipId === null || input.membershipId === undefined
-        ? null
-        : typeof input.membershipId === "string"
-          ? (input.membershipId.trim() || null)
-          : "";
-    if (!nodeId || !botId || !roomId || !roomMessageId || !threadId) {
-      return errResult("INVALID_STATION_TASK_INPUT", "nodeId / botId / roomId / roomMessageId / threadId 均不能为空");
+    const membershipId = typeof input.membershipId === "string" ? input.membershipId.trim() : "";
+    if (!nodeId || !botId || !roomId || !roomMessageId || !threadId || !membershipId) {
+      return errResult("INVALID_STATION_TASK_INPUT", "nodeId / botId / membershipId / roomId / roomMessageId / threadId 均不能为空");
     }
     if (typeof projectId !== "string" && projectId !== null) {
       return errResult("INVALID_STATION_TASK_INPUT", "projectId 必须是字符串或 null");
-    }
-    if (typeof membershipId !== "string" && membershipId !== null) {
-      return errResult("INVALID_STATION_TASK_INPUT", "membershipId 必须是字符串或 null");
     }
     const rawHop = input.hopCount === undefined ? 0 : input.hopCount;
     if (typeof rawHop !== "number" || !Number.isInteger(rawHop) || rawHop < 0 || rawHop > 16) {
@@ -13372,8 +13382,9 @@ export class SuperfishEngine {
     const attrCheck = validateAttributionEnvelope(attr);
     if (!attrCheck.ok) return errResult("INVALID_ATTRIBUTION", attrCheck.reason ?? "四格归属留痕校验失败");
     try {
-      // Idempotent get-or-create: same (room_message_id, bot_id) → existing row, never reset state.
-      const existing = this.storage.findStationTaskByRoomBot(roomMessageId, botId);
+      // Idempotent get-or-create per project member session: same (room_message_id, membership_id)
+      // returns the existing row and never resets state (same BOT may hold several seats).
+      const existing = this.storage.findStationTaskByRoomMembership(roomMessageId, membershipId);
       if (existing) return okResult({ task: existing, created: false }, []);
       const node = this.storage.getRuntimeNode(nodeId);
       if (!node) return errResult("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${nodeId}`);
@@ -13384,8 +13395,15 @@ export class SuperfishEngine {
       if (sourceMessage.roomId !== roomId) {
         return errResult("STATION_ROOM_MESSAGE_MISMATCH", "roomMessageId 不属于指定房间 roomId");
       }
+      const membership = this.storage.getProjectMembership(membershipId);
+      if (!membership) return errResult("MEMBERSHIP_NOT_FOUND", `项目成员会话不存在：${membershipId}`);
+      if (membership.status !== "active") return errResult("MEMBERSHIP_INACTIVE", `项目成员会话已停用：${membershipId}`);
+      if (membership.botId !== botId) return errResult("MEMBERSHIP_BOT_MISMATCH", "membershipId 不属于指定 BOT");
+      if (projectId !== null && membership.projectId !== projectId) {
+        return errResult("MEMBERSHIP_PROJECT_MISMATCH", "membershipId 不属于指定项目");
+      }
       const outcome = this.storage.runControlTx(() => {
-        const again = this.storage.findStationTaskByRoomBot(roomMessageId, botId);
+        const again = this.storage.findStationTaskByRoomMembership(roomMessageId, membershipId);
         if (again) return { task: again, created: false as const };
         const task = this.storage.createStationTaskRow({
           nodeId,
@@ -13410,6 +13428,7 @@ export class SuperfishEngine {
             taskId: task.taskId,
             nodeId,
             botId,
+            membershipId,
             roomId,
             roomMessageId,
             threadId,
@@ -13420,6 +13439,7 @@ export class SuperfishEngine {
             { kind: "station_task", id: task.taskId },
             { kind: "runtime_node", id: nodeId },
             { kind: "bot", id: botId },
+            { kind: "membership", id: membershipId },
             { kind: "room_message", id: roomMessageId },
           ],
           traceId,
@@ -13448,7 +13468,7 @@ export class SuperfishEngine {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (/UNIQUE constraint failed: sf_station_tasks/i.test(msg)) {
-        const raced = this.storage.findStationTaskByRoomBot(roomMessageId, botId);
+        const raced = this.storage.findStationTaskByRoomMembership(roomMessageId, membershipId);
         if (raced) return okResult({ task: raced, created: false }, []);
       }
       return stationFailure(err, "STATION_TASK_CREATE_FAILED");
@@ -13468,15 +13488,14 @@ export class SuperfishEngine {
   }
 
   /**
-   * v3.2 dispatcher read-only lookup: the durable station task for one (room message, bot) pair
-   * (UNIQUE(room_message_id, bot_id)), or null when none exists. Used to keep dispatch replay
-   * idempotent and to never redirect an existing remote task after a BOT runtime-location change.
+   * Dispatcher read-only lookup: durable station task for one (room message, project membership)
+   * pair. Same BOT in another seat has its own task/reply; replay never redirects an existing task.
    */
-  findStationTaskByRoomBot(roomMessageId: string, botId: string): StationTaskView | null {
+  findStationTaskByRoomMembership(roomMessageId: string, membershipId: string): StationTaskView | null {
     const mid = typeof roomMessageId === "string" ? roomMessageId.trim() : "";
-    const bid = typeof botId === "string" ? botId.trim() : "";
-    if (!mid || !bid) return null;
-    return this.storage.findStationTaskByRoomBot(mid, bid) ?? null;
+    const seg = typeof membershipId === "string" ? membershipId.trim() : "";
+    if (!mid || !seg) return null;
+    return this.storage.findStationTaskByRoomMembership(mid, seg) ?? null;
   }
 
   listStationTasks(opts?: {
@@ -14219,9 +14238,10 @@ export type EngineForPanel = Pick<
   | "updateRuntimeNode"
   | "recordRuntimeNodeProbe"
   | "deleteRuntimeNode"
-  | "setBotRuntimeNode"
-  | "getBotRuntimeNode"
-  | "findStationTaskByRoomBot"
+  | "setMembershipRuntimeNode"
+  | "getMembershipRuntimeNode"
+  | "countActiveMembershipsForRuntimeNode"
+  | "findStationTaskByRoomMembership"
   | "createStationTaskIfAbsent"
   | "getStationTask"
   | "listStationTasks"
@@ -14353,9 +14373,10 @@ export type EngineForRuntime = Pick<
   | "updateRuntimeNode"
   | "recordRuntimeNodeProbe"
   | "deleteRuntimeNode"
-  | "setBotRuntimeNode"
-  | "getBotRuntimeNode"
-  | "findStationTaskByRoomBot"
+  | "setMembershipRuntimeNode"
+  | "getMembershipRuntimeNode"
+  | "countActiveMembershipsForRuntimeNode"
+  | "findStationTaskByRoomMembership"
   | "createStationTaskIfAbsent"
   | "getStationTask"
   | "listStationTasks"

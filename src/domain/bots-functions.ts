@@ -88,10 +88,14 @@ export interface BotDetailView {
   readonly owner: string | null;
   readonly createdAt: string;
   readonly lastSeenAt: string | null;
-  /** v3.2 Remote Station: null = historical local runtime (default); non-null = bound remote node. */
-  readonly runtimeNodeId: string | null;
-  /** v3.2 Remote Station: display name of the bound node (null when local / missing). */
-  readonly runtimeNodeName: string | null;
+  /**
+   * @deprecated v3.3 runtime location is membership-scoped (`ProjectMembershipView.runtimeNodeId`).
+   * Retained as literal null only so older UI DTO code keeps compiling until the UI line lands;
+   * neither the DB column nor any runtime value is exposed here anymore.
+   */
+  readonly runtimeNodeId: null;
+  /** @deprecated see runtimeNodeId; always null. */
+  readonly runtimeNodeName: null;
   readonly currentVersion: BotVersionView | null;
   readonly activeWriter: BotWriterView | null;
   readonly mountedFunctions: readonly FunctionBriefView[];

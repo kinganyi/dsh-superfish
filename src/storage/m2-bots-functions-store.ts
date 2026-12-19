@@ -197,8 +197,6 @@ interface BotListBatchContext {
     readonly activeWriterByBotId: Map<string, BotWriterView>;
     readonly mountedFunctionsByBotId: Map<string, Record<string, unknown>[]>;
     readonly fnStats: FunctionBriefStatsBatch;
-    /** v3.2 Remote Station: runtime node display names keyed by node_id (empty = no nodes). */
-    readonly runtimeNodeNameById: Map<string, string>;
   }
 
 export class M2BotsFunctionsStore {
@@ -614,18 +612,12 @@ export class M2BotsFunctionsStore {
       mountedFunctionsByBotId.set(bid, arr);
     }
 
-    const runtimeNodeNameById = new Map<string, string>();
-    for (const n of this.db.prepare("SELECT node_id, name FROM sf_runtime_nodes").all()) {
-      runtimeNodeNameById.set(String(n.node_id), String(n.name));
-    }
-
     return {
       versionsByBotId,
       docPathById,
       activeWriterByBotId,
       mountedFunctionsByBotId,
       fnStats: this.loadFunctionBriefStatsBatch(),
-      runtimeNodeNameById,
     };
   }
 
@@ -750,16 +742,6 @@ export class M2BotsFunctionsStore {
   private buildBotDetail(r: Record<string, unknown>, batch?: BotListBatchContext): BotDetailView {
     const botId = String(r.bot_id);
     const activeVersion = Number(r.active_version ?? 1);
-    const runtimeNodeId = strOrNull(r.runtime_node_id);
-    let runtimeNodeName: string | null = null;
-    if (runtimeNodeId !== null) {
-      if (batch) {
-        runtimeNodeName = batch.runtimeNodeNameById.get(runtimeNodeId) ?? null;
-      } else {
-        const nodeRow = this.db.prepare("SELECT name FROM sf_runtime_nodes WHERE node_id = ?").get(runtimeNodeId);
-        runtimeNodeName = nodeRow ? String(nodeRow.name) : null;
-      }
-    }
     let verRow: Record<string, unknown> | undefined;
     let mountedRows: Record<string, unknown>[];
     let activeWriter: BotWriterView | null;
@@ -807,8 +789,8 @@ export class M2BotsFunctionsStore {
       owner: strOrNull(r.owner),
       createdAt: String(r.created_at),
       lastSeenAt: strOrNull(r.last_seen_at),
-      runtimeNodeId,
-      runtimeNodeName,
+      runtimeNodeId: null,
+      runtimeNodeName: null,
       currentVersion: verRow ? this.mapBotVersion(verRow, batch?.docPathById) : null,
       activeWriter,
       mountedFunctions: mountedRows.map((f) => this.mapFunctionBrief(f, batch?.fnStats)),
@@ -830,27 +812,6 @@ export class M2BotsFunctionsStore {
   getBotDetail(botId: string): BotDetailView | null {
     const r = this.db.prepare("SELECT * FROM sf_bots WHERE bot_id = ?").get(botId);
     return r ? this.buildBotDetail(r) : null;
-  }
-
-  /**
-   * v3.2 Remote Station — location setter. Updates ONLY `sf_bots.runtime_node_id`: BOT name,
-   * active_version, persona_ref, avoid_frozen and session bindings are never touched. The Engine
-   * performs existence / enabled checks before calling this raw setter.
-   */
-  setBotRuntimeNode(botId: string, runtimeNodeId: string | null): BotDetailView | null {
-    const existing = this.getBotDetail(botId);
-    if (!existing) return null;
-    if (existing.runtimeNodeId !== runtimeNodeId) {
-      this.db.prepare("UPDATE sf_bots SET runtime_node_id = ? WHERE bot_id = ?").run(runtimeNodeId, botId);
-    }
-    return this.getBotDetail(botId);
-  }
-
-  /** v3.2 Remote Station — synchronous read of a BOT's runtime node id (null = local default). */
-  getBotRuntimeNode(botId: string): string | null {
-    const row = this.db.prepare("SELECT runtime_node_id FROM sf_bots WHERE bot_id = ?").get(botId);
-    if (!row) return null;
-    return strOrNull(row.runtime_node_id);
   }
 
   createBot(input: CreateBotInput, actorId: string): BotDetailView {

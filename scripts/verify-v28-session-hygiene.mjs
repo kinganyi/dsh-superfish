@@ -118,7 +118,7 @@ await test("T1. control v9: host_archived/host_blank NOT NULL DEFAULT 0 + visibl
     let st = SqliteStorage.open({ dataDir: dir });
     // Verify the complete schema, including room attachments and revision snapshots.
     const verifySchema = (storage) => {
-      eq(storage.getMigrationHealth().control.version, 15, "control DB must reach exactly v15");
+      eq(storage.getMigrationHealth().control.version, 16, "control DB must reach exactly v16");
       const has = (table, column) => storage.controlDb.prepare("SELECT name FROM pragma_table_info(?) WHERE name = ?").get(table, column);
       expect(Boolean(has("sf_room_messages", "attachments_json")), "room image storage must be available");
       expect(Boolean(has("sf_function_revisions", "boundary_snapshot_at")), "revision snapshots must be available");

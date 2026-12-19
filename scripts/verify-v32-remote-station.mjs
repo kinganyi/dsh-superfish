@@ -218,8 +218,23 @@ function seedBot(engine, name, extra = {}) {
 function seedRoomFixture(engine, tag) {
   const proj = expectOk(engine.createProject({ name: `驻点项目-${tag}`, type: "code" }, "owner"), "create project");
   const bot = seedBot(engine, `驻点BOT-${tag}`);
+  const sess = expectOk(
+    engine.upsertSession({ host: "dsh", sessionId: `host-${bot.botId}-${tag}`, botId: bot.botId, projectId: proj.projectId, title: `驻点成员会话-${tag}` }),
+    "create member session",
+  );
+  const mem = expectOk(
+    engine.assignProjectRole({
+      projectKey: proj.key,
+      botId: bot.botId,
+      role: "worker",
+      sessionTitle: sess.title,
+      sessionUid: sess.sessionUid,
+      assignedBy: "owner",
+    }),
+    "assign project member role",
+  );
   const room = expectOk(engine.createRoom(proj.projectId, `驻点房间-${tag}`, "", "owner"), "create room");
-  return { proj, bot, room };
+  return { proj, bot, room, sess, mem };
 }
 function postSourceMessage(engine, roomId, body, extra = {}) {
   return expectOk(
@@ -245,7 +260,7 @@ function createTaskFor(engine, fx, extra = {}) {
       projectId: fx.proj.projectId,
       roomId: fx.room.roomId,
       roomMessageId: msg.messageId,
-      membershipId: "mem-relay",
+      membershipId: fx.mem.membershipId,
       threadId: msg.threadId || msg.messageId,
       hopCount: 0,
       promptText: "请完成驻点测试任务并给出最终答复",
@@ -255,7 +270,11 @@ function createTaskFor(engine, fx, extra = {}) {
     "create station task",
   );
 }
-function attachQueuedReceipt(engine, msg, bot, node, taskId, membershipId = "mem-relay") {
+function attachQueuedReceipt(engine, msg, bot, node, taskId, membershipId) {
+  if (!membershipId) {
+    const tr = engine.getStationTask(taskId);
+    membershipId = tr && tr.ok === true ? (tr.data.membershipId ?? "") : "";
+  }
   return expectOk(
     engine.updateRoomMessageDelivery(msg.messageId, "queued", {
       senderOrigin: "human_owner",
@@ -444,12 +463,12 @@ function logTail(stdout, lines = 12) {
 }
 
 // ── T1: migration/schema sanity ────────────────────────────────────────────────
-await test("T1. fresh control schema v15 + schema_edition v3.2-unified + 0015 tables/columns + reopen", () => {
+await test("T1. fresh control schema v16 + schema_edition v3.2-unified + membership runtime column/index + reopen", () => {
   const dir = makeDir("t1-schema");
   const st = SqliteStorage.open({ dataDir: dir });
   try {
     const h = st.getMigrationHealth();
-    eq(h.control.version, 15, "control schema version = 15");
+    eq(h.control.version, 16, "control schema version = 16");
     eq(String(st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value ?? ""), "v3.2-unified");
     const tables = st.controlDb
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('sf_runtime_nodes','sf_station_tasks') ORDER BY name")
@@ -458,7 +477,15 @@ await test("T1. fresh control schema v15 + schema_edition v3.2-unified + 0015 ta
     deep(tables, ["sf_runtime_nodes", "sf_station_tasks"]);
     const botCols = st.controlDb.prepare("PRAGMA table_info(sf_bots)").all().map((c) => c.name);
     ok(botCols.includes("runtime_node_id"), "sf_bots.runtime_node_id column exists");
+    const memCols = st.controlDb.prepare("PRAGMA table_info(sf_project_memberships)").all().map((c) => c.name);
+    ok(memCols.includes("runtime_node_id"), "sf_project_memberships.runtime_node_id column exists");
+    const idxNames = new Set(st.controlDb.prepare("SELECT name FROM sqlite_master WHERE type='index'").all().map((r) => String(r.name)));
+    ok(idxNames.has("idx_sf_project_memberships_runtime_node"), "membership runtime partial index exists");
+    ok(idxNames.has("uq_sf_station_tasks_room_membership"), "room+membership unique index exists");
+    ok(idxNames.has("uq_sf_station_tasks_room_bot_legacy"), "legacy partial index exists");
+    ok(!idxNames.has("uq_sf_station_tasks_room_bot"), "old room+bot unique index removed");
     eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 15").get()?.n ?? 0), 1, "0015 ledger row once");
+    eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 16").get()?.n ?? 0), 1, "0016 ledger row once");
     // Mutation self-check: bad transport value must be rejected by the CHECK constraint.
     let threw = false;
     try {
@@ -476,7 +503,7 @@ await test("T1. fresh control schema v15 + schema_edition v3.2-unified + 0015 ta
   }
   const st2 = SqliteStorage.open({ dataDir: dir });
   try {
-    eq(st2.getMigrationHealth().control.version, 15, "reopen stays v15");
+    eq(st2.getMigrationHealth().control.version, 16, "reopen stays v16");
   } finally {
     st2.close();
   }
@@ -510,6 +537,7 @@ await test("T2. /stations owner-only CRUD/validation, probe/initialize HTTP, run
     eq(node.pendingTaskCount, 0);
     eq(node.runningTaskCount, 0);
     eq(node.activeTaskCount, 0);
+    eq(node.boundMembershipCount, 0);
     eq(node.lastError, null);
     eq(node.lastProbeStatus, "unknown");
     const nodeId = node.nodeId;
@@ -531,48 +559,68 @@ await test("T2. /stations owner-only CRUD/validation, probe/initialize HTTP, run
     apiError(await callApi(handle, "PATCH", "/stations/stn_missing", { name: "x" }), 404, "RUNTIME_NODE_NOT_FOUND", "PATCH missing station");
     apiError(await callApi(handle, "GET", "/stations/stn_missing/tasks"), 404, "RUNTIME_NODE_NOT_FOUND", "GET missing tasks");
 
-    // bot runtime-node endpoint
-    const bot = seedBot(engine, "位置测试BOT");
+    // v3.3 membership-scoped runtime-node endpoint; old BOT-level route removed
+    const routeFx = seedRoomFixture(engine, "route-bind");
+    const bot = routeFx.bot;
+    const membershipId = routeFx.mem.membershipId;
+    const projectKey = routeFx.proj.key;
+    const memberPath = `/projects/${projectKey}/memberships/${membershipId}/runtime-node`;
     const beforeBot = expectOk(engine.getBotDetail(bot.botId), "get bot before");
     let r = await callApi(handle, "PATCH", `/bots/${bot.botId}/runtime-node`, { nodeId });
-    eq(r.statusCode, 200, "PATCH runtime-node 200");
-    let d = apiData(r, "bind runtime node");
-    eq(d.runtimeNodeId, nodeId);
-    eq(d.runtimeNodeName, "路由驻点");
+    eq(r.statusCode, 404, "removed BOT-level PATCH /bots/:id/runtime-node is 404");
+    eq(r.json?.ok, false, "removed BOT-level runtime route not ok");
+    apiError(await callApi(handle, "PATCH", memberPath, { nodeId }, GUEST_PEER), 403, "OWNER_REQUIRED", "guest membership runtime PATCH");
+    apiError(await callApi(handle, "PATCH", memberPath, {}), 400, "INVALID_RUNTIME_NODE_ID", "missing nodeId body");
+    apiError(await callApi(handle, "PATCH", memberPath, { nodeId: 123 }), 400, "INVALID_RUNTIME_NODE_ID", "non-string nodeId");
+    apiError(await callApi(handle, "PATCH", `/projects/${projectKey}/memberships/pmb_missing/runtime-node`, { nodeId }), 404, "MEMBERSHIP_NOT_FOUND", "missing membership runtime PATCH");
+    const otherFx = seedRoomFixture(engine, "route-other");
+    apiError(await callApi(handle, "PATCH", `/projects/${projectKey}/memberships/${otherFx.mem.membershipId}/runtime-node`, { nodeId }), 404, "MEMBERSHIP_NOT_FOUND", "cross-project membership runtime PATCH 404");
+
+    r = await callApi(handle, "PATCH", memberPath, { nodeId });
+    eq(r.statusCode, 200, "PATCH membership runtime-node 200");
+    let d = apiData(r, "bind membership runtime node");
+    eq(d.membership.membershipId, membershipId);
+    eq(d.membership.runtimeNodeId, nodeId);
+    eq(d.membership.runtimeNodeName, "路由驻点");
     eq(d.previousNodeId, null);
     eq(d.changed, true);
-    eq(d.name, beforeBot.name, "runtime change does not rename bot");
-    eq(d.activeVersion, beforeBot.activeVersion, "runtime change does not bump version");
+    eq(d.membership.botId, bot.botId);
     let afterBot = expectOk(engine.getBotDetail(bot.botId));
-    eq(afterBot.runtimeNodeId, nodeId);
-    eq(afterBot.runtimeNodeName, "路由驻点");
-    r = await callApi(handle, "PATCH", `/bots/${bot.botId}/runtime-node`, { nodeId });
+    eq(afterBot.name, beforeBot.name, "runtime change does not rename bot");
+    eq(afterBot.activeVersion, beforeBot.activeVersion, "runtime change does not bump version");
+    eq(afterBot.runtimeNodeId, null, "BOT detail does not expose membership runtime binding");
+    eq(afterBot.runtimeNodeName, null, "BOT detail runtimeNodeName stays null");
+    const detailAfterBind = apiData(await callApi(handle, "GET", `/projects/${projectKey}`), "GET project detail after bind");
+    const detailMember = (detailAfterBind.memberships ?? []).find((m) => m.membershipId === membershipId);
+    eq(detailMember?.runtimeNodeId, nodeId, "GET /projects/:key membership includes runtimeNodeId");
+    eq(detailMember?.runtimeNodeName, "路由驻点", "GET /projects/:key membership includes runtimeNodeName");
+    let stationList = apiData(await callApi(handle, "GET", "/stations"), "GET stations with bound membership");
+    eq(stationList.find((n) => n.nodeId === nodeId)?.boundMembershipCount, 1, "StationView boundMembershipCount counts active bound membership");
+    r = await callApi(handle, "PATCH", memberPath, { nodeId });
     d = apiData(r, "same runtime node no-op");
     eq(d.changed, false);
     eq(d.previousNodeId, nodeId);
-    apiError(await callApi(handle, "PATCH", `/bots/${bot.botId}/runtime-node`, {}), 400, "INVALID_RUNTIME_NODE_ID", "missing nodeId body");
-    apiError(await callApi(handle, "PATCH", `/bots/${bot.botId}/runtime-node`, { nodeId: 123 }), 400, "INVALID_RUNTIME_NODE_ID", "non-string nodeId");
-    apiError(await callApi(handle, "PATCH", `/bots/${bot.botId}/runtime-node`, { nodeId: "stn_missing" }), 404, "RUNTIME_NODE_NOT_FOUND", "missing runtime node");
-    r = await callApi(handle, "PATCH", `/bots/${bot.botId}/runtime-node`, { nodeId: null });
-    d = apiData(r, "unbind runtime node");
-    eq(d.runtimeNodeId, null);
-    eq(d.previousNodeId, nodeId);
-    eq(d.changed, true);
-
-    // disable -> bind disabled rejected 409 -> enable again
+    apiError(await callApi(handle, "PATCH", memberPath, { nodeId: "stn_missing" }), 404, "RUNTIME_NODE_NOT_FOUND", "missing runtime node");
     r = await callApi(handle, "PATCH", `/stations/${nodeId}`, { enabled: false });
     eq(apiData(r, "disable station").enabled, false);
-    apiError(await callApi(handle, "PATCH", `/bots/${bot.botId}/runtime-node`, { nodeId }), 409, "RUNTIME_NODE_DISABLED", "bind disabled node");
+    apiError(await callApi(handle, "PATCH", memberPath, { nodeId }), 409, "RUNTIME_NODE_DISABLED", "bind disabled node");
     r = await callApi(handle, "PATCH", `/stations/${nodeId}`, { enabled: true });
     eq(apiData(r, "enable station").enabled, true);
-    // legacy PATCH /bots/:id rename still works and keeps binding semantics
+    r = await callApi(handle, "PATCH", memberPath, { nodeId: null });
+    d = apiData(r, "unbind membership runtime node");
+    eq(d.membership.runtimeNodeId, null);
+    eq(d.previousNodeId, nodeId);
+    eq(d.changed, true);
+    stationList = apiData(await callApi(handle, "GET", "/stations"), "GET stations after unbind");
+    eq(stationList.find((n) => n.nodeId === nodeId)?.boundMembershipCount, 0, "StationView boundMembershipCount returns 0 after unbind");
+    // legacy PATCH /bots/:id rename still works; deprecated BOT runtime fields stay null
     r = await callApi(handle, "PATCH", `/bots/${bot.botId}`, { name: "旧改名仍工作" });
     d = apiData(r, "legacy rename");
     eq(d.name, "旧改名仍工作");
     eq(d.previousName, beforeBot.name);
     eq(d.changed, true);
     eq(d.activeVersion, beforeBot.activeVersion, "rename does not bump version");
-    eq(d.runtimeNodeId, null, "rename leaves runtimeNodeId untouched");
+    eq(d.runtimeNodeId, null, "rename BOT runtimeNodeId deprecated null");
     eq(expectOk(engine.getBotDetail(bot.botId)).name, "旧改名仍工作");
 
     // probe HTTP: offline is a normal 200 structured outcome, never 500
@@ -622,12 +670,12 @@ await test("T2. /stations owner-only CRUD/validation, probe/initialize HTTP, run
     eq(tasksUi[0].botName, fx.bot.name, "botName alias for UI");
     r = await callApi(handle, "DELETE", `/stations/${nodeId}`);
     apiError(r, 409, "STATION_HAS_ACTIVE_TASKS", "delete with active task");
-    r = await callApi(handle, "PATCH", `/bots/${fx.bot.botId}/runtime-node`, { nodeId });
-    eq(apiData(r, "bind bot for delete conflict").runtimeNodeId, nodeId);
+    r = await callApi(handle, "PATCH", `/projects/${fx.proj.key}/memberships/${fx.mem.membershipId}/runtime-node`, { nodeId });
+    eq(apiData(r, "bind membership for delete conflict").membership.runtimeNodeId, nodeId);
     r = await callApi(handle, "DELETE", `/stations/${nodeId}`);
-    apiError(r, 409, "RUNTIME_NODE_IN_USE", "delete with bound bot");
-    r = await callApi(handle, "PATCH", `/bots/${fx.bot.botId}/runtime-node`, { nodeId: null });
-    eq(apiData(r, "unbind for delete").runtimeNodeId, null);
+    apiError(r, 409, "RUNTIME_NODE_IN_USE", "delete with bound active membership");
+    r = await callApi(handle, "PATCH", `/projects/${fx.proj.key}/memberships/${fx.mem.membershipId}/runtime-node`, { nodeId: null });
+    eq(apiData(r, "unbind membership for delete").membership.runtimeNodeId, null);
     // still active task -> conflict
     r = await callApi(handle, "DELETE", `/stations/${nodeId}`);
     apiError(r, 409, "STATION_HAS_ACTIVE_TASKS", "delete still blocked by active task");
@@ -1805,7 +1853,7 @@ await test("T11c. terminal receipt recovery: replied/failed stale queued target 
     const d3 = createTaskFor(engine, fx3);
     attachQueuedReceipt(engine, fx3.msg, fx3.bot, fx3.node, d3.task.taskId);
     const msg3 = getMsg(engine, fx3.msg.messageId);
-    const localTarget = { membershipId: "mem-relay", botId: fx3.bot.botId, botName: fx3.bot.name, role: "worker", hostSessionId: null, autoSpawned: false, status: "queued" };
+    const localTarget = { membershipId: fx3.mem.membershipId, botId: fx3.bot.botId, botName: fx3.bot.name, role: "worker", hostSessionId: null, autoSpawned: false, status: "queued" };
     const remoteTarget = targetsOf(msg3)[0];
     expectOk(engine.updateRoomMessageDelivery(msg3.messageId, "queued", { ...msg3.deliveryDetail, targets: [localTarget, remoteTarget] }), "T11c add local target no taskId");
     expectOk(engine.completeStationTaskWithReply(d3.task.taskId, { body: "严格 taskId 匹配的唯一回复" }, { resultText: "严格 taskId 匹配的唯一回复" }), "T11c complete strict task");
@@ -1826,7 +1874,7 @@ await test("T11c. terminal receipt recovery: replied/failed stale queued target 
     const fx4 = relayFixture(rt, "receipt-missing");
     const d4 = createTaskFor(engine, fx4);
     const msg4 = getMsg(engine, fx4.msg.messageId);
-    const localOnly = { membershipId: "mem-relay", botId: fx4.bot.botId, botName: fx4.bot.name, role: "worker", hostSessionId: null, autoSpawned: false, status: "queued" };
+    const localOnly = { membershipId: fx4.mem.membershipId, botId: fx4.bot.botId, botName: fx4.bot.name, role: "worker", hostSessionId: null, autoSpawned: false, status: "queued" };
     expectOk(engine.updateRoomMessageDelivery(msg4.messageId, "queued", { senderOrigin: "human_owner", targets: [localOnly], threadId: fx4.msg.threadId || msg4.messageId, hopCount: 0 }), "T11c seed local-only receipt");
     expectOk(engine.completeStationTaskWithReply(d4.task.taskId, { body: "缺失 target 时回补" }, { resultText: "缺失 target 时回补" }), "T11c complete missing-target task");
     expectOk(engine.updateStationTaskState(d4.task.taskId, { ackedAt: new Date().toISOString() }, "station-relay"), "T11c ack missing-target task");
@@ -1936,6 +1984,31 @@ function seedRoleBot(engine, projectId, projectKey, name, role = "worker") {
   );
   return { bot, sess, mem };
 }
+function seedSeatForBot(engine, projectId, projectKey, bot, title, streamId = null) {
+  const sess = expectOk(
+    engine.upsertSession({
+      host: "dsh",
+      sessionId: `host-${bot.botId}-${Math.random().toString(36).slice(2, 10)}`,
+      botId: bot.botId,
+      projectId,
+      title,
+    }),
+    "upsert seat session",
+  );
+  const mem = expectOk(
+    engine.assignProjectRole({
+      projectKey,
+      botId: bot.botId,
+      role: "worker",
+      ...(streamId ? { streamId } : {}),
+      sessionTitle: sess.title,
+      sessionUid: sess.sessionUid,
+      assignedBy: "owner",
+    }),
+    "assign seat membership",
+  );
+  return { sess, mem };
+}
 function detachMembershipSession(dir, membershipId) {
   withRawDb(dir, (db) => {
     db.prepare("UPDATE sf_project_memberships SET session_uid = NULL WHERE membership_id = ?").run(membershipId);
@@ -1957,7 +2030,7 @@ await test("T5a. dispatcher remote binding: synchronous queued task + receipt fi
     const room = projDetail.steeringRoom ?? expectOk(engine.createRoom(proj.projectId, "远端推进组房间", "", "owner"));
     const node = seedNode(engine, "推进组远端驻点", { workDir: "D:\\app\\sf-t5a" });
     const remote = seedRoleBot(engine, proj.projectId, proj.key, "远端执行BOT", "worker");
-    expectOk(engine.setBotRuntimeNode(remote.bot.botId, node.nodeId, "owner"), "bind remote bot");
+    expectOk(engine.setMembershipRuntimeNode(remote.mem.membershipId, node.nodeId, "owner"), "bind remote member session");
     const fake = makeFakeTransport();
     handle.stationRelay.setTransport(fake);
     const message = await postAndDispatch(handle, {
@@ -2096,7 +2169,7 @@ await test("T5b. local BOT regression: no runtime binding -> NO_BOUND_SESSION sk
       const room = projDetail.steeringRoom ?? expectOk(engine.createRoom(proj.projectId, "禁用驻点房间", "", "owner"));
       const node = seedNode(engine, "将被禁用的驻点", { workDir: "D:\\app\\sf-disabled" });
       const remote = seedRoleBot(engine, proj.projectId, proj.key, "禁用驻点BOT", "worker");
-      expectOk(engine.setBotRuntimeNode(remote.bot.botId, node.nodeId, "owner"));
+      expectOk(engine.setMembershipRuntimeNode(remote.mem.membershipId, node.nodeId, "owner"));
       expectOk(engine.updateRuntimeNode(node.nodeId, { enabled: false }, "owner"));
       const message = await postAndDispatch(handle, {
         roomId: room.roomId,
@@ -2136,7 +2209,7 @@ await test("T5c. mixed local+remote targets: merged receipt keeps local target +
     const node = seedNode(engine, "混合目标驻点", { workDir: "D:\\app\\sf-mixed" });
     const local = seedRoleBot(engine, proj.projectId, proj.key, "混合本地BOT", "worker");
     const remote = seedRoleBot(engine, proj.projectId, proj.key, "混合远端BOT", "worker");
-    expectOk(engine.setBotRuntimeNode(remote.bot.botId, node.nodeId, "owner"));
+    expectOk(engine.setMembershipRuntimeNode(remote.mem.membershipId, node.nodeId, "owner"));
     const message = await postAndDispatch(handle, {
       roomId: room.roomId,
       actor: "owner",
@@ -2192,6 +2265,188 @@ await test("T5c. mixed local+remote targets: merged receipt keeps local target +
     ok(["queued", "delivered", "unavailable", "failed", "skipped", "recorded", "pending", "partial"].includes(afterMsg.deliveryStatus));
     eq(aggregateSteeringDeliveryStatus([{ status: "queued" }, { status: "delivered" }]), "partial");
     eq(aggregateSteeringDeliveryStatus([{ status: "queued" }]), "queued");
+  } finally {
+    disposeRuntime(rt);
+  }
+});
+
+await test("T5d. membership-scoped dispatch: same BOT cross-project local+remote isolated; same project two seats explicit @member one remote one local; two remote seats same message each task/reply/receipt; replay idempotent per membership", async () => {
+  const rt = makeRuntime("t5d-membership-seats");
+  const { engine, handle } = rt;
+  try {
+    const node = seedNode(engine, "席位驻点", { workDir: "D:\\app\\sf-t5d" });
+
+    // ── same BOT in two projects: only the bound membership routes remote ──
+    const projA = expectOk(engine.createProject({ name: "跨项目A", type: "code" }, "owner"));
+    const detailA = expectOk(engine.getProjectDetail(projA.projectId));
+    const roomA = detailA.steeringRoom ?? expectOk(engine.createRoom(projA.projectId, "跨项目A房间", "", "owner"));
+    const projB = expectOk(engine.createProject({ name: "跨项目B", type: "code" }, "owner"));
+    const detailB = expectOk(engine.getProjectDetail(projB.projectId));
+    const roomB = detailB.steeringRoom ?? expectOk(engine.createRoom(projB.projectId, "跨项目B房间", "", "owner"));
+    const shared = seedBot(engine, "跨项目共享BOT");
+    const seatA = seedSeatForBot(engine, projA.projectId, projA.key, shared, "跨项目A席位");
+    const seatB = seedSeatForBot(engine, projB.projectId, projB.key, shared, "跨项目B席位");
+    expectOk(engine.setMembershipRuntimeNode(seatA.mem.membershipId, node.nodeId, "owner"), "bind only project A seat remote");
+    const msgB = await postAndDispatch(handle, {
+      roomId: roomB.roomId,
+      actor: "owner",
+      kind: "decision",
+      body: "请跨项目B席位处理本地任务",
+      mentions: [`member:${seatB.mem.membershipId}`],
+      deliveryStatus: "pending",
+      deliveryDetail: { senderOrigin: "human_owner" },
+      dispatch: true,
+    });
+    eq(stationTaskCount(rt, msgB.messageId), 0, "same BOT other project seat stays local: no station task");
+    eq(msgB.deliveryDetail.targets.length, 1);
+    const targetB = msgB.deliveryDetail.targets[0];
+    eq(targetB.membershipId, seatB.mem.membershipId, "project B target is the member seat, not the bot-level binding");
+    eq(targetB.taskId, undefined, "local seat target has no station taskId");
+    eq(targetB.remoteState, undefined, "local seat target has no remoteState");
+    eq(targetB.status, "skipped", "project B local seat follows historical local path");
+    eq(targetB.code, "SESSION_CONTROLLER_UNAVAILABLE", "local seat path reaches local dispatcher (no session controller in test)");
+    const msgA = await postAndDispatch(handle, {
+      roomId: roomA.roomId,
+      actor: "owner",
+      kind: "decision",
+      body: "请跨项目A席位处理远端任务",
+      mentions: [`member:${seatA.mem.membershipId}`],
+      deliveryStatus: "pending",
+      deliveryDetail: { senderOrigin: "human_owner" },
+      dispatch: true,
+    });
+    eq(stationTaskCount(rt, msgA.messageId), 1, "project A bound seat creates one station task");
+    eq(stationTaskCount(rt, msgB.messageId), 0, "project A dispatch does not affect project B");
+    const taskA = expectOk(engine.listStationTasks({ limit: 10 })).find((t) => t.roomMessageId === msgA.messageId);
+    eq(taskA?.membershipId, seatA.mem.membershipId, "task A carries project A membership");
+    const targetA = targetsOf(msgA)[0];
+    eq(targetA.membershipId, seatA.mem.membershipId);
+    eq(targetA.remoteState, "queued");
+    eq(targetA.taskId, taskA.taskId);
+    eq(targetA.nodeId, node.nodeId);
+
+    // ── same project + same BOT, two seats in different streams: explicit @member selects each ──
+    const projC = expectOk(engine.createProject({ name: "同项目双席位", type: "code" }, "owner"));
+    const detailC = expectOk(engine.getProjectDetail(projC.projectId));
+    const roomC = detailC.steeringRoom ?? expectOk(engine.createRoom(projC.projectId, "同项目双席位房间", "", "owner"));
+    const stream1 = expectOk(engine.createStream({ projectKey: projC.key, name: "工作线甲", weight: 50, actorId: "owner" }));
+    const stream2 = expectOk(engine.createStream({ projectKey: projC.key, name: "工作线乙", weight: 50, actorId: "owner" }));
+    const sharedC = seedBot(engine, "同项目共享BOT");
+    const seat1 = seedSeatForBot(engine, projC.projectId, projC.key, sharedC, "双席位-甲", stream1.streamId);
+    const seat2 = seedSeatForBot(engine, projC.projectId, projC.key, sharedC, "双席位-乙", stream2.streamId);
+    eq(seat1.mem.botId, seat2.mem.botId, "two seats belong to the same BOT");
+    eq(seat1.mem.membershipId === seat2.mem.membershipId, false, "two active seats have distinct membershipIds");
+    expectOk(engine.setMembershipRuntimeNode(seat1.mem.membershipId, node.nodeId, "owner"), "bind seat 甲 remote only");
+    eq(engine.getMembershipRuntimeNode(seat1.mem.membershipId), node.nodeId, "seat 甲 remote binding");
+    eq(engine.getMembershipRuntimeNode(seat2.mem.membershipId), null, "seat 乙 local binding unaffected");
+    const msgC = await postAndDispatch(handle, {
+      roomId: roomC.roomId,
+      actor: "owner",
+      kind: "decision",
+      body: "甲乙两个席位同时看这条消息",
+      mentions: [`member:${seat1.mem.membershipId}`, `member:${seat2.mem.membershipId}`],
+      deliveryStatus: "pending",
+      deliveryDetail: { senderOrigin: "human_owner" },
+      dispatch: true,
+    });
+    eq(stationTaskCount(rt, msgC.messageId), 1, "one remote seat + one local seat creates exactly one station task");
+    eq(targetsOf(msgC).length, 2, "both explicit member targets preserved");
+    const tSeat1 = targetsOf(msgC).find((t) => t.membershipId === seat1.mem.membershipId);
+    const tSeat2 = targetsOf(msgC).find((t) => t.membershipId === seat2.mem.membershipId);
+    eq(tSeat1?.remoteState, "queued", "seat 甲 target routes remote");
+    ok(typeof tSeat1?.taskId === "string" && tSeat1.taskId.length > 0, "seat 甲 target has station taskId");
+    eq(tSeat2?.remoteState, undefined, "seat 乙 target has no remoteState");
+    eq(tSeat2?.taskId, undefined, "seat 乙 target has no station taskId");
+    eq(tSeat2?.status, "skipped", "seat 乙 target takes local path");
+    eq(tSeat2?.code, "SESSION_CONTROLLER_UNAVAILABLE", "seat 乙 local path result unchanged");
+    const cTasks = expectOk(engine.listStationTasks({ limit: 10 })).filter((t) => t.roomMessageId === msgC.messageId);
+    eq(cTasks.length, 1);
+    eq(cTasks[0]?.membershipId, seat1.mem.membershipId, "remote task bound to seat 甲 membership");
+    eq(cTasks[0]?.botId, sharedC.botId);
+    const replayC = await handle.steeringDispatcher.dispatchSteeringMessage({ roomId: roomC.roomId, messageId: msgC.messageId, projectId: projC.projectId });
+    eq(replayC.targets.length, 2);
+    eq(stationTaskCount(rt, msgC.messageId), 1, "replay per membership: no second task for seat 甲");
+    eq(targetsOf(getMsg(engine, msgC.messageId)).find((t) => t.membershipId === seat1.mem.membershipId)?.taskId, cTasks[0]?.taskId, "replay keeps seat 甲 taskId");
+
+    // ── same message, same BOT, TWO remote seats: two tasks + two replies + two receipts ──
+    expectOk(engine.setMembershipRuntimeNode(seat2.mem.membershipId, node.nodeId, "owner"), "bind seat 乙 remote too");
+    eq(engine.countActiveMembershipsForRuntimeNode(node.nodeId), 3, "three active remote seats counted on node (A + 甲 + 乙)");
+    const msgC2 = await postAndDispatch(handle, {
+      roomId: roomC.roomId,
+      actor: "owner",
+      kind: "decision",
+      body: "甲乙两席位各自在远端完成一次并分别回复",
+      mentions: [`member:${seat1.mem.membershipId}`, `member:${seat2.mem.membershipId}`],
+      deliveryStatus: "pending",
+      deliveryDetail: { senderOrigin: "human_owner" },
+      dispatch: true,
+    });
+    eq(stationTaskCount(rt, msgC2.messageId), 2, "two remote seats of same BOT create two station tasks for one message");
+    eq(targetsOf(msgC2).length, 2);
+    const seatTasks = expectOk(engine.listStationTasks({ limit: 20 })).filter((t) => t.roomMessageId === msgC2.messageId);
+    eq(seatTasks.length, 2);
+    eq(new Set(seatTasks.map((t) => t.taskId)).size, 2, "two distinct taskIds");
+    eq(new Set(seatTasks.map((t) => t.membershipId)).size, 2, "each task has its own membershipId");
+    eq(seatTasks.every((t) => t.botId === sharedC.botId), true, "both tasks belong to same BOT");
+    for (const seat of [seat1, seat2]) {
+      const t = seatTasks.find((x) => x.membershipId === seat.mem.membershipId);
+      ok(Boolean(t), `task exists for seat ${seat.mem.membershipId}`);
+      const rtTarget = targetsOf(msgC2).find((x) => x.membershipId === seat.mem.membershipId);
+      eq(rtTarget?.taskId, t.taskId, "receipt taskId matches its own membership task");
+      eq(rtTarget?.remoteState, "queued");
+    }
+    const fake = makeFakeTransport();
+    handle.stationRelay.setTransport(fake);
+    fake.on("enqueue", () => ({ ok: true, data: { status: "written" } }));
+    fake.on("status", (payload) => ({
+      ok: true,
+      data: {
+        tasks: (payload.taskIds || []).map((id) => {
+          const t = seatTasks.find((x) => x.taskId === id);
+          if (!t) {
+            // Earlier single-seat tasks in this test remain queued on the fake remote side;
+            // returning inbox keeps them submitted without failing this two-seat poll.
+            return { taskId: id, inbox: true, state: null, outbox: null, outboxAcked: false };
+          }
+          return { taskId: id, state: { status: "completed" }, outbox: outboxCompleted(node.nodeId, t, `回复-${t.membershipId}`), outboxAcked: false };
+        }),
+      },
+    }));
+    fake.on("ack", () => ({ ok: true, data: { status: "acked", acked: true } }));
+    const summary = await handle.stationRelay.pollStation(node.nodeId, { force: true });
+    eq(summary.errors.length, 0, `multi-seat relay errors: ${summary.errors.join("; ")}`);
+    eq(summary.replied, 2, "both remote seat tasks replied");
+    const afterSeatTasks = seatTasks.map((t) => getTask(engine, t.taskId));
+    eq(afterSeatTasks.every((t) => t.status === "replied" && typeof t.replyMessageId === "string" && t.replyMessageId.length > 0), true, "both seat tasks replied with distinct reply messages");
+    eq(new Set(afterSeatTasks.map((t) => t.replyMessageId)).size, 2, "each seat task has its own reply message id");
+    const afterMsgC2 = getMsg(engine, msgC2.messageId);
+    eq(afterMsgC2.deliveryStatus, "delivered", "both delivered -> message delivered");
+    eq(afterMsgC2.deliveryDetail.targets.length, 2, "two receipts preserved");
+    for (const seat of [seat1, seat2]) {
+      const t = afterSeatTasks.find((x) => x.membershipId === seat.mem.membershipId);
+      const rtTarget = afterMsgC2.deliveryDetail.targets.find((x) => x.membershipId === seat.mem.membershipId);
+      eq(rtTarget?.status, "delivered");
+      eq(rtTarget?.remoteState, "replied");
+      eq(rtTarget?.taskId, t.taskId, "receipt updated strictly by its own taskId/membership");
+      const reply = getMsg(engine, t.replyMessageId);
+      eq(reply.body.includes(`回复-${seat.mem.membershipId}`), true, "reply body belongs to the right membership task");
+    }
+    eq(roomMessageCount(rt, roomC.roomId), 4, "room C: 2 source messages + 2 replies for msgC2 two remote seats = 4");
+    const cMessages = expectOk(engine.listRoomMessages(roomC.roomId, 50));
+    const cSource = cMessages.filter((m) => m.messageId === msgC2.messageId);
+    const cReplies = cMessages.filter((m) => afterSeatTasks.some((t) => t.replyMessageId === m.messageId));
+    eq(cSource.length, 1, "one original msgC2");
+    eq(cReplies.length, 2, "exactly two replies for two remote seats");
+    eq(new Set(cReplies.map((m) => m.messageId)).size, 2);
+    const replayC2 = await handle.steeringDispatcher.dispatchSteeringMessage({ roomId: roomC.roomId, messageId: msgC2.messageId, projectId: projC.projectId });
+    eq(replayC2.status, "delivered", "replay after two-seat completion returns delivered");
+    eq(replayC2.targets.length, 2);
+    for (const seat of [seat1, seat2]) {
+      const t = afterSeatTasks.find((x) => x.membershipId === seat.mem.membershipId);
+      eq(replayC2.targets.find((x) => x.membershipId === seat.mem.membershipId)?.taskId, t.taskId, "replay keeps each seat's own taskId");
+    }
+    eq(stationTaskCount(rt, msgC2.messageId), 2, "replay creates no extra station tasks");
+    eq(expectOk(engine.listRoomMessages(roomC.roomId, 50)).length, cMessages.length, "replay inserts no extra reply");
   } finally {
     disposeRuntime(rt);
   }

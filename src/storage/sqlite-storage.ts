@@ -1097,12 +1097,12 @@ export class SqliteStorage implements StoragePort {
   updateRuntimeNodeRow(nodeId: string, patch: Parameters<M5RuntimeStationStore["updateRuntimeNodeRow"]>[1]) { return this.m5Stations.updateRuntimeNodeRow(nodeId, patch); }
   recordRuntimeNodeProbe(nodeId: string, update: Parameters<M5RuntimeStationStore["recordRuntimeNodeProbe"]>[1]) { return this.m5Stations.recordRuntimeNodeProbe(nodeId, update); }
   deleteRuntimeNodeRow(nodeId: string) { return this.m5Stations.deleteRuntimeNodeRow(nodeId); }
-  countBotsForRuntimeNode(nodeId: string) { return this.m5Stations.countBotsForRuntimeNode(nodeId); }
+  countActiveMembershipsForRuntimeNode(nodeId: string) { return this.m5Stations.countActiveMembershipsForRuntimeNode(nodeId); }
   countActiveStationTasksForNode(nodeId: string) { return this.m5Stations.countActiveStationTasksForNode(nodeId); }
-  setBotRuntimeNode(botId: string, runtimeNodeId: string | null) { return this.m2.setBotRuntimeNode(botId, runtimeNodeId); }
-  getBotRuntimeNode(botId: string) { return this.m2.getBotRuntimeNode(botId); }
+  setMembershipRuntimeNode(membershipId: string, runtimeNodeId: string | null) { return this.m5Stations.setMembershipRuntimeNode(membershipId, runtimeNodeId); }
+  getMembershipRuntimeNode(membershipId: string) { return this.m5Stations.getMembershipRuntimeNode(membershipId); }
   createStationTaskRow(input: Parameters<M5RuntimeStationStore["createStationTaskRow"]>[0]) { return this.m5Stations.createStationTaskRow(input); }
-  findStationTaskByRoomBot(roomMessageId: string, botId: string) { return this.m5Stations.findStationTaskByRoomBot(roomMessageId, botId); }
+  findStationTaskByRoomMembership(roomMessageId: string, membershipId: string) { return this.m5Stations.findStationTaskByRoomMembership(roomMessageId, membershipId); }
   getStationTask(taskId: string) { return this.m5Stations.getStationTask(taskId); }
   listStationTasks(opts?: Parameters<M5RuntimeStationStore["listStationTasks"]>[0]) { return this.m5Stations.listStationTasks(opts); }
   listActiveStationTasks() { return this.m5Stations.listActiveStationTasks(); }

@@ -322,6 +322,9 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       // (with its partial index dropped first) so replaying 0015 does not hit duplicate objects.
       ctrl.exec("DROP TABLE IF EXISTS sf_station_tasks;");
       ctrl.exec("DROP TABLE IF EXISTS sf_runtime_nodes;");
+      // v3.3 membership runtime scope (0016): strip membership runtime column/index before replay.
+      ctrl.exec("DROP INDEX IF EXISTS idx_sf_project_memberships_runtime_node;");
+      try { ctrl.exec("ALTER TABLE sf_project_memberships DROP COLUMN runtime_node_id;"); } catch { /* older fixture without membership table */ }
       ctrl.exec("DROP INDEX IF EXISTS idx_sf_bots_runtime_node;");
       ctrl.exec("ALTER TABLE sf_bots DROP COLUMN runtime_node_id;");
       ctrl.exec("DELETE FROM sf_migrations WHERE version >= 6;");
@@ -1957,6 +1960,8 @@ await test("T10. Blind review adversarial probes: R1 readonly-POST side-effect l
         // reaches 0015 after the FK-disabled 0006 guard cannot hit duplicate table/column errors.
         ctrl.exec("DROP TABLE IF EXISTS sf_station_tasks;");
         ctrl.exec("DROP TABLE IF EXISTS sf_runtime_nodes;");
+        ctrl.exec("DROP INDEX IF EXISTS idx_sf_project_memberships_runtime_node;");
+        try { ctrl.exec("ALTER TABLE sf_project_memberships DROP COLUMN runtime_node_id;"); } catch { /* older fixture */ }
         ctrl.exec("DROP INDEX IF EXISTS idx_sf_bots_runtime_node;");
         ctrl.exec("ALTER TABLE sf_bots DROP COLUMN runtime_node_id;");
         ctrl.exec("DELETE FROM sf_migrations WHERE version >= 6;");

@@ -21,6 +21,10 @@ export interface ProjectMembershipView {
   readonly streamName: string | null;
   readonly botId: string;
   readonly botName: string;
+  /** v3.3: remote runtime node bound to this project member session (null = local runtime). */
+  readonly runtimeNodeId: string | null;
+  /** v3.3: display name of the bound node (LEFT JOIN; null when local / missing). */
+  readonly runtimeNodeName: string | null;
   readonly role: ProjectMemberRole;
   readonly sessionUid: string | null;
   readonly hostSessionId: string | null;
