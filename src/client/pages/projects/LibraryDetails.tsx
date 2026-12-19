@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type { LibraryItem, LibraryMutation, LibrarySnapshot } from "../../../domain/library.ts";
 import { fetchSuperfish, jsonRequestInit } from "../../api.ts";
 import { Glyph } from "../../components/Icons.tsx";
 import { Badge, CopyButton, ErrorBanner, SfConfirmAction, SfGlassModal } from "../../components/Primitives.tsx";
+import { useProtectedValue } from "../../components/ProtectedValue.tsx";
 import { SfSelect } from "../../components/SfSelect.tsx";
 import { formatLocalTime } from "../../utils/format.ts";
 import { categories, originLabels, sourceLabels, stateLabels } from "./libraryView.ts";
@@ -24,81 +25,44 @@ interface DetailProps {
 }
 
 function ProtectedValue({ item, supported, notice }: Pick<DetailProps, "item" | "supported" | "notice">) {
-  const [phase, setPhase] = useState<"hidden" | "loading" | "visible">("hidden");
   const [failure, setFailure] = useState("");
-  const secret = useRef<HTMLElement>(null);
-  const area = useRef<HTMLDivElement>(null);
-  const pending = useRef<AbortController | null>(null);
-  const hide = useCallback(() => {
-    pending.current?.abort();
-    pending.current = null;
-    if (secret.current) secret.current.textContent = "";
-    setPhase("hidden");
-  }, []);
-
-  useEffect(() => {
-    if (phase === "hidden") return;
-    const timer = phase === "visible" ? window.setTimeout(hide, 15000) : undefined;
-    const outside = (event: Event) => { if (!area.current?.contains(event.target as Node)) hide(); };
-    document.addEventListener("visibilitychange", hide);
-    document.addEventListener("pointerdown", outside, true);
-    document.addEventListener("focusin", outside);
-    window.addEventListener("blur", hide);
-    return () => {
-      window.clearTimeout(timer);
-      document.removeEventListener("visibilitychange", hide);
-      document.removeEventListener("pointerdown", outside, true);
-      document.removeEventListener("focusin", outside);
-      window.removeEventListener("blur", hide);
-    };
-  }, [phase, hide]);
-  useEffect(() => () => pending.current?.abort(), []);
+  const { secretRef, areaRef, phase, begin, show, hide, copy } = useProtectedValue();
 
   const reveal = async () => {
-    if (pending.current) return;
-    const controller = new AbortController();
-    pending.current = controller;
-    setPhase("loading");
+    if (phase === "loading") return;
+    const controller = begin();
+    if (!controller) return;
     setFailure("");
     const result = await fetchSuperfish<{ secret: string }>("/library/reveal", {
       ...jsonRequestInit({ id: item.id, version: item.version }), timeoutMs: 35000, signal: controller.signal,
     });
-    if (controller.signal.aborted || !secret.current || document.hidden) return;
-    pending.current = null;
-    if (!result.ok) {
-      setFailure(result.message);
-      hide();
-      return;
-    }
+    if (controller.signal.aborted) return;
+    if (document.hidden) { hide(); return; }
     // Render as inert text only. No secret in React props, copy helpers, toasts, route or SWR.
-    secret.current.textContent = result.data.secret;
-    setPhase("visible");
+    if (!result.ok) { setFailure(result.message); hide(); return; }
+    if (!show(result.data.secret)) hide();
   };
 
-  const copy = async () => {
-    if (phase !== "visible" || !secret.current?.textContent) return;
-    try {
-      await navigator.clipboard.writeText(secret.current.textContent);
-      hide();
-      notice("已复制，请留意剪贴板。");
-    } catch {
-      setFailure("无法访问剪贴板，请手动选中复制。");
-    }
+  const copySecret = async () => {
+    await copy((copied) => {
+      if (copied) notice("已复制，请留意剪贴板。");
+      else setFailure("无法访问剪贴板，请手动选中复制。");
+    });
   };
 
-  return <div className="sfl-field" ref={area}>
+  return <div className="sfl-field" ref={areaRef}>
     <div className="sfl-row"><Glyph name="security" />密码或密钥
       <small>15 秒后或离开时自动隐藏</small>
     </div>
     <div className="sfl-value sfl-protected">
       {phase !== "visible" && <span aria-label="已隐藏">••••••••</span>}
-      <code hidden={phase !== "visible"} ref={secret} />
+      <code hidden={phase !== "visible"} ref={secretRef} />
       <div className="sfl-row">
         <button type="button" className="sf-btn sf-btn-sm" disabled={!supported}
           onClick={() => phase === "hidden" ? void reveal() : hide()}>
           {phase === "visible" ? "隐藏" : phase === "loading" ? "取消查看" : "查看明文"}
         </button>
-        {phase === "visible" && <button className="sf-btn sf-btn-sm" type="button" onClick={() => void copy()}>复制明文</button>}
+        {phase === "visible" && <button className="sf-btn sf-btn-sm" type="button" onClick={() => void copySecret()}>复制明文</button>}
       </div>
     </div>
     {failure && <small className="sfl-warning" role="alert">{failure}</small>}
@@ -296,7 +260,9 @@ function ProjectLinks({ item, members, projects, projectId, busy, submit }: Deta
           onConfirm={() => submit({ action: "unlink", ...identity, projectId: link.projectId })} />}
       </div>
     </div>)}
-    {!credential && projectId && links.length > 0 && <small>本项目内全部成员会话和 BOT 均可查阅，无需逐个授权。</small>}
+    {!credential && projectId && links.length > 0 && (links.every(link => link.shared)
+      ? <small>本项目内全部成员会话和 BOT 均可查阅，无需逐个授权。</small>
+      : <small>尚未设为全员可查阅；设置后项目内全员可查阅。</small>)}
     {credential && links.length > 0 && <>
       <small>获授权的会话可直接读取明文，内容可能进入模型和对话历史。</small>
       <small>解除引用后不再允许读取。</small>

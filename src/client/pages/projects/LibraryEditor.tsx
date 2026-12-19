@@ -165,7 +165,8 @@ export function LibraryEditor({ mode, projectId, projectName, data, busy, error,
         submit({
           action: "save", projectId, id: item?.id, version: item?.version,
           input: { ...draft, title: draft.title.trim(), ...(secret ? { secret } : {}) },
-          ...(projectId ? { shared } : {}),
+          // Ordinary project resources are always visible to the whole project; only credentials carry grants.
+          ...(projectId ? { shared: credential ? shared : true } : {}),
         });
       }}>
         {projectId && !draft.ref && !item &&
@@ -214,10 +215,12 @@ export function LibraryEditor({ mode, projectId, projectName, data, busy, error,
           <small>请勿填写密码、密钥或带令牌的链接。</small>
         </label>
         {projectId && (credential ? <SharingChoice checked={shared} onChange={next => { setShared(next); setDirty(true); }} />
-          : <label className="sfl-permission">
-            <input type="checkbox" checked={shared} onChange={e => { setShared(e.currentTarget.checked); setDirty(true); }} />
-            <span><strong>允许项目 BOT 查阅此资料</strong><small>来源对 AI 隐藏时仍无法读取。</small></span>
-          </label>)}
+          : <div className="sfl-callout">
+            <Glyph name="users" size={21} />
+            <div><strong>项目内全员可查阅</strong>
+              <p>普通资料不设单独授权，来源对 AI 隐藏时仍无法读取。</p>
+            </div>
+          </div>)}
         {credential && !!item?.links.length && <small className="sfl-warning">保存后将更新 {item.links.length} 个引用项目。</small>}
         <div className="sfl-row sfl-end">
           <button className="sf-btn" type="button" disabled={busy} onClick={requestClose}>取消</button>
