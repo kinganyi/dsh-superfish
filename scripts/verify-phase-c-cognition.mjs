@@ -1111,8 +1111,11 @@ await test("T6. Phase C3 AnalysisRunner prompt injection (existingMemories + voc
       const sys = String(req.system ?? "");
       if (sys.includes("个人知识库分析")) {
         capturedVaultPrompt = promptText;
-        const arrIdx = promptText.lastIndexOf("\n[");
-        const docs = JSON.parse(promptText.slice(arrIdx + 1));
+        // Wave2 prompt-injection boundary: strip the random `<untrusted_data_nonce>` tags before
+        // extracting the trailing JSON array (the output contract itself is unchanged).
+        const unbounded = promptText.replace(/<\/?untrusted_data_[a-f0-9]+>/g, "");
+        const arrIdx = unbounded.lastIndexOf("\n[");
+        const docs = JSON.parse(unbounded.slice(arrIdx + 1));
         return {
           classifications: docs.map((d) => ({
             docId: d.docId,

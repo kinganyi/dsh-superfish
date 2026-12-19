@@ -785,6 +785,9 @@ export class SqliteStorage implements StoragePort {
   ): readonly RoomMessageView[] {
     return this.m1.listRoomMessages(roomId, limit, options);
   }
+  listPendingRoomMessages(limit?: number, createdBefore?: string): readonly RoomMessageView[] {
+    return this.m1.listPendingRoomMessages(limit, createdBefore);
+  }
   getRoomSteeringHopStats(
     roomId: string,
     threadId?: string | null,

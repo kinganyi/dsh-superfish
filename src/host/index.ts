@@ -37,6 +37,7 @@ import { CorpusTieringScheduler } from "../app/corpus-tiering-scheduler.ts";
 import { DEFAULT_CORPUS_TIERING_CONFIG } from "../domain/corpus-v3.ts";
 import { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
 import { EffectsOutbox } from "../app/effects-outbox.ts";
+import { reconcilePendingRoomMessages } from "../app/outbox-reconcile.ts";
 import { createKrDeliveryVerifier, resolveKrArtifactMaxBytes } from "../app/kr-delivery-verifier.ts";
 import { detectSubagentFromHostRecord, extractHostSessionId } from "../app/host-session-identity.ts";
 import type {
@@ -438,6 +439,12 @@ export interface SuperfishPluginConfig {
   readonly krArtifactMaxBytes?: number;
   /** v3.2: start the remote-station relay background poller on boot (default true in production, false in `applyForTest`). */
   readonly stationRelayOnBoot?: boolean;
+  /** Wave2: hard cap on model calls for one analysis batch (default 64; anti-runaway budget gate). */
+  readonly analysisMaxLlmCallsPerBatch?: number;
+  /** Wave2: AnalysisAutoRunner circuit-breaker ceilings (defaults 50 batches / 3 no-progress / 30 min). */
+  readonly analysisAutoMaxBatches?: number;
+  readonly analysisAutoMaxNoProgressBatches?: number;
+  readonly analysisAutoMaxDurationMs?: number;
 }
 
 export interface SuperfishRuntimeHandle {
@@ -759,6 +766,8 @@ function bootRuntime(
 ): SuperfishRuntimeHandle {
   const dataDir = resolveDefaultDataDir(config.dataDir);
   const prefix = config.panelApiPrefix ?? DEFAULT_PANEL_API_PREFIX;
+  // Wave2 outbox reconciliation boundary: only rows created before this boot can be orphans.
+  const outboxBootIso = new Date().toISOString();
   const allowUnauthenticatedLocalOwner =
     config.allowUnauthenticatedLocalOwner ?? defaultAllowLocalOwner;
 
@@ -1197,6 +1206,7 @@ function bootRuntime(
     agents: agentsSvc,
     agentDefaultModel: dynamicDefaultModel,
     outbox,
+    maxLlmCallsPerBatch: config.analysisMaxLlmCallsPerBatch,
   });
   // Reap any orphaned `running` batches left behind by a prior host exit
   analysisRunner.reapStaleRunningBatches();
@@ -1204,6 +1214,9 @@ function bootRuntime(
   const analysisAutoRunner = new AnalysisAutoRunner({
     engine: panelEngine,
     analysisRunner,
+    maxBatches: config.analysisAutoMaxBatches,
+    maxNoProgressBatches: config.analysisAutoMaxNoProgressBatches,
+    maxDurationMs: config.analysisAutoMaxDurationMs,
   });
 
   const channelNotifier = new ChannelNotifier({ engine: panelEngine });
@@ -1500,6 +1513,28 @@ function bootRuntime(
   });
 
   // Build single shared `panelHandler` instance (zero duplicate construction)
+  // Wave2 startup reconciliation: the in-memory outbox loses effects when a host crashes between a
+  // room-message commit (`delivery_status='pending'`) and its outbox flush. Re-drive only rows
+  // created before this boot, once, asynchronously — never blocking startup and never racing the
+  // normal in-process dispatch path for newer messages.
+  const outboxReconcileTimer = setTimeout(() => {
+    if (disposed) return;
+    void reconcilePendingRoomMessages({
+      listPendingMessages: (limit, createdBefore) =>
+        panelEngine.listPendingRoomMessages(limit, createdBefore),
+      getRoomById: (roomId) => panelEngine.getRoomById(roomId),
+      dispatchSteeringMessage: (params) => steeringDispatcher.dispatchSteeringMessage(params),
+      logger: ctx.logger,
+      createdBefore: outboxBootIso,
+      isDisposed: () => disposed,
+    }).catch((err: unknown) => {
+      ctx.logger?.warn?.(
+        `[dsh-superfish] outbox reconciliation failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    });
+  }, 0);
+  outboxReconcileTimer.unref?.();
+
   // A damaged optional journal must not take down project and memory management.
   let home: HomeService | undefined;
   try {
@@ -1765,6 +1800,7 @@ function bootRuntime(
   };
 
   const teardownServicesSync = (): void => {
+    try { clearTimeout(outboxReconcileTimer); } catch { /* ignore */ }
     home?.dispose();
     try { sessionSyncAbort.abort(); } catch { /* ignore */ }
     try { disposeRoutes(); } catch { /* ignore */ }

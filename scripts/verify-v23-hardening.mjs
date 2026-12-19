@@ -1122,8 +1122,9 @@ await test("11. T11: AnalysisRunner real 3-stage LLM execution, progress lifecyc
             }
 
             const extractPromptArray = (txt) => {
-              const idx = txt.lastIndexOf("\n[");
-              return JSON.parse(idx >= 0 ? txt.slice(idx + 1) : txt.slice(txt.indexOf("[")));
+              const unbounded = txt.replace(/<\/?untrusted_data_[a-f0-9]+>/g, "");
+              const idx = unbounded.lastIndexOf("\n[");
+              return JSON.parse(idx >= 0 ? unbounded.slice(idx + 1) : unbounded.slice(unbounded.indexOf("[")));
             };
 
             if (opts.system.includes("个人知识库分析")) {
@@ -1509,8 +1510,9 @@ await test("14. T14: Idempotent snooze collapse, AnalysisRunner 6->3+3 max-token
         return {
           async *stream(opts) {
             const promptText = opts.messages[0].content[0].text;
-            const arrStart = promptText.lastIndexOf("\n[");
-            const jsonSlice = arrStart >= 0 ? promptText.slice(arrStart + 1) : promptText.slice(promptText.indexOf("["));
+            const unbounded = promptText.replace(/<\/?untrusted_data_[a-f0-9]+>/g, "");
+            const arrStart = unbounded.lastIndexOf("\n[");
+            const jsonSlice = arrStart >= 0 ? unbounded.slice(arrStart + 1) : unbounded.slice(unbounded.indexOf("["));
             const segs = JSON.parse(jsonSlice);
             observedCalls.push({ count: segs.length, maxTokens: opts.maxTokens });
 
@@ -1738,9 +1740,10 @@ await test("15. T15 O-05: corpus_distill persists each chunk (proposals + distil
   const FUNCTION_BODY = "# O05 职能修订待审体\n\n同一份正文在重放时只能存在一个待审修订。";
 
   const extractTrailingArray = (promptText) => {
-    const arrStart = promptText.lastIndexOf("\n[");
+    const unbounded = promptText.replace(/<\/?untrusted_data_[a-f0-9]+>/g, "");
+    const arrStart = unbounded.lastIndexOf("\n[");
     assert.ok(arrStart >= 0, "mock prompt must contain a trailing JSON array");
-    return JSON.parse(promptText.slice(arrStart + 1));
+    return JSON.parse(unbounded.slice(arrStart + 1));
   };
 
   const mockCtx = {
