@@ -23,6 +23,7 @@ $env:SUPERFISH_DESKTOP_PRESENCE = "1"
 - 关注项（attention）只取 **targetKind=`human`、targetId=`owner`、deliveryMode=`immediate`、状态仍为 `open`/`delivered`/`escalated`** 的行；`approval`、`review`、`ready`、`stuck`、`alert` 映射为“待确认/待评审/待查看/受阻/提醒”。静默、摘要投递、已确认、已关闭、过期、定向给 BOT/频道/面板的行不导出。标题是固定安全文案，正文只取规范化后的 `reason` 截断至 240 字符。
 - 到期约定：只取 `CompanionStore.dueCommitments(30)` 中未完成且已到期的 `commitment`，摘要是规范化后的约定文本截断至240字符；未来约定当前不提前弹。它们只是提醒投影，不会把 `done` 写成真。
 - 不导出语料原文、知识库全文、记忆正文、模型上下文、令牌、文件路径或工具调用参数。`openTarget` 目前为 `null`，尚无回跳 DSH 路由，不在气泡里伪造外链。
+- 会话提醒（`sessionAlerts`）沿用同一 `PresenceExportItem` 投影，只取 active 条目；摘要来自固定标题与受控字段，不导出 `cwd`、会话标题或原始请求。所有摘要（feed / snapshot / SSE / 卡片）以及日志、错误响应统一复用 `src/domain/presence-redact.ts`（基于 `domain/redact.ts` 的增强规则）脱敏凭据与绝对路径，普通文案保留。
 - 每条来源修订号只由可见字段（类别/标题/摘要/优先级/创建时间/截止/过期）哈希得出。来源改变摘要或到期时间会重新提醒；仅投递状态、去重次数等非展示变化不会重复打扰。同一修订的 `shown`/`dismissed` 回执跨重启去重；回执是独立账本，不调用 `ackAttentionItem`/`dismissAttentionItem`，不改 SuperFish 待办或审批状态，也不给桌宠任何批准工具。
 
 ## 接口

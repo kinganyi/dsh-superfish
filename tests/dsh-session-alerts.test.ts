@@ -47,7 +47,7 @@ describe("turn/end 归一化", () => {
     expect(alert.revision).toBe(1);
     expect(alert.priority).toBe(SESSION_ALERT_PRIORITY.completed);
     expect(alert.title).toBe("主会话");
-    expect(alert.cwd).toBe("I:\\proj");
+    expect(alert.cwd).toBe("[路径已隐藏]");
     expect(alert.createdAt).toBe(1_000);
     expect(Object.isFrozen(alert)).toBe(true);
 
@@ -271,7 +271,9 @@ describe("错误兜底与 turn/end 去重", () => {
     error.stack = "Error: 上游鉴权失败 (token=abc123)\n    at secretFn (C:\\vault-secret\\provider.ts:42:7)";
     const first = store.onError({ sessionId: "s-safe", turn: 1, step: 3, error });
     const alert = first!.alert as ErrorSessionAlert;
-    expect(alert.error.message).toBe("上游鉴权失败 (token=abc123)");
+    expect(alert.error.message).toContain("上游鉴权失败");
+    expect(alert.error.message).toContain("[已隐藏]");
+    expect(alert.error.message).not.toContain("abc123");
     expect(alert.error.truncated).toBe(false);
     const serialized = JSON.stringify(alert);
     expect(serialized).not.toContain("secretFn");
@@ -631,5 +633,74 @@ describe("有界容量与会话清理（R-01）", () => {
     expect(store.clearSession("")).toBe(0);
     expect(store.clearSession("s-2")).toBe(1);
     expect(store.size).toBe(0);
+  });
+});
+
+describe("O-06 脱敏与跨会话隔离", () => {
+  it("所有自由文本在状态源头统一脱敏：JSON 引号键/JWT/URL 密码/正斜杠路径不漏，正常文本保留", () => {
+    const { store } = createClock();
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGljLXNpZ25hdHVyZQ";
+    const question = store.onQuestionRequest({
+      sessionId: "s-o06-redact",
+      callId: "call-o06-redact",
+      title: "修复 C:/Users/alice/repo 的问题",
+      cwd: "C:/Users/alice/repo",
+      questions: [{
+        id: "q-o06",
+        header: "路径 /home/alice/private/plan.md",
+        question: `请确认 {"token": "json-token-42"} 与 JWT ${jwt}，并查看 https://svc:url-password-7@example.test/cb 后继续`,
+        options: [{ label: "读取 /opt/project/config.yaml" }, { label: "保持原样" }],
+      }],
+    })!.alert as WaitingAnswerSessionAlert;
+    const serialized = JSON.stringify(question);
+    for (const leak of ["json-token-42", "url-password-7", jwt, "alice", "/home/", "/opt/", "config.yaml"]) {
+      expect(serialized).not.toContain(leak);
+    }
+    expect(serialized).toContain("请确认");
+    expect(serialized).toContain("后继续");
+    expect(question.questions[0]?.question).toContain("[已隐藏]");
+    expect(question.questions[0]?.header).toBe("路径 [路径已隐藏]");
+    expect(question.questions[0]?.options[0]).toBe("读取 [路径已隐藏]");
+    expect(question.questions[0]?.options).toContain("保持原样");
+    expect(question.title).toBe("修复 [路径已隐藏] 的问题");
+    expect(question.cwd).toBe("[路径已隐藏]");
+
+    const approval = store.onApprovalRequest({
+      sessionId: "s-o06-redact",
+      callId: "call-o06-approval",
+      toolName: "bash",
+      reason: '执行构建 {"password": "hunter2"}，输出到 C:\\vault\\secret 与 /var/lib/sf/private.json 后继续',
+    })!.alert as WaitingApprovalSessionAlert;
+    expect(approval.reason).toContain("执行构建");
+    expect(approval.reason).toContain("后继续");
+    for (const leak of ["hunter2", "C:\\vault", "/var/lib", "private.json"]) {
+      expect(JSON.stringify(approval)).not.toContain(leak);
+    }
+
+    const error = store.onError({
+      sessionId: "s-o06-redact",
+      turn: 9,
+      error: new Error("上游鉴权失败：Authorization: Bearer secret-bearer-123，读取 /home/alice/private/key.txt"),
+    })!.alert as ErrorSessionAlert;
+    for (const leak of ["secret-bearer-123", "/home/alice", "key.txt"]) {
+      expect(JSON.stringify(error)).not.toContain(leak);
+    }
+    expect(error.error.message).toContain("上游鉴权失败");
+    expect(error.error.message).toContain("读取");
+  });
+
+  it("resolvePending 对跨会话同名 callId 失败关闭；显式 sessionId 只解决指定会话", () => {
+    const { store } = createClock();
+    const a = store.onQuestionRequest({ sessionId: "s-o06-a", callId: "same-call", questions: [{ question: "A" }] })!.alert;
+    const b = store.onQuestionRequest({ sessionId: "s-o06-b", callId: "same-call", questions: [{ question: "B" }] })!.alert;
+    expect(store.resolvePending("waiting_answer", "same-call")).toBe(false);
+    expect(store.getAlert(a.id)?.status).toBe("active");
+    expect(store.getAlert(b.id)?.status).toBe("active");
+    expect(store.resolvePending("waiting_answer", a.id, "s-o06-b")).toBe(false);
+    expect(store.resolvePending("waiting_answer", "same-call", "s-o06-b")).toBe(true);
+    expect(store.getAlert(b.id)?.status).toBe("resolved");
+    expect(store.getAlert(a.id)?.status).toBe("active");
+    expect(store.resolvePending("waiting_answer", "same-call")).toBe(true);
+    expect(store.getAlert(a.id)?.status).toBe("resolved");
   });
 });

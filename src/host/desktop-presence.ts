@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { CompanionError, type CompanionRecord } from "../domain/companion.ts";
+import { redactPresenceText } from "../domain/presence-redact.ts";
 import type { AttentionItemView } from "../domain/storage-port.ts";
 import { join } from "node:path";
 import { parseDesktopProposalRequest, type DesktopProposalRequest } from "./desktop-proposal.ts";
@@ -152,22 +153,19 @@ function plain(text: unknown, max: number): string {
   return chars(text.replace(/[\u0000-\u001F\u007F-\u009F]/g, " ").replace(/\s+/g, " ").trim(), max).trim();
 }
 
-/** 会话提醒在导出前再脱敏一次明显的凭据形态；不改动原有 attention/commitment 的投影文案。 */
-function redactCredentialHints(text: string): string {
-  return text
-    .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [已隐藏]")
-    .replace(
-      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret|authorization)\s*([:=])\s*[^\s,;，；]+/gi,
-      "$1$2[已隐藏]",
-    )
-    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "[已隐藏]")
-    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,})\b/g, "[已隐藏]")
-    .replace(/(?:[A-Za-z]:\\|\\\\)[^\s,;，。；）)]+/g, "[路径已隐藏]")
-    .replace(/\/(?:Users|home|root|etc|var|opt|tmp|private|mnt|Volumes)\/[^\s,;，。；）)]+/g, "[路径已隐藏]");
+/** 所有进入 PresenceExportItem.summary 的自由文本统一走同一套凭据+路径脱敏。 */
+function summaryText(raw: unknown, max: number): string {
+  return typeof raw === "string" ? plain(redactPresenceText(raw), max) : "";
+}
+
+/** 日志与错误响应同样不能回显原始 error.message 中的令牌或路径。 */
+function logErrorText(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  return plain(redactPresenceText(raw), 500);
 }
 
 function sessionAlertSummary(raw: string): string {
-  return plain(redactCredentialHints(raw), 240) || "有一条会话提醒";
+  return summaryText(raw, 240) || "有一条会话提醒";
 }
 
 /** 会话提醒 → 既有 PresenceExportItem：复用旧 kind，不回跳、不带 cwd/标题/原始请求正文。 */
@@ -249,7 +247,7 @@ export function projectPresenceFeed(feed: PresenceFeed, now = Date.now()): Prese
     if (!id) continue;
     const expiresAt = isoOrNull(row.expiresAt);
     if (expiresAt !== null && Date.parse(expiresAt) <= now) continue;
-    const summary = plain(row.reason, 240);
+    const summary = summaryText(row.reason, 240);
     const createdAt = isoOrNull(row.createdAt) ?? new Date(now).toISOString();
     const dueAt = isoOrNull(row.dueAt);
     const priority = Math.max(0, Math.min(100, Number.isFinite(row.priority) ? Math.trunc(row.priority) : 0));
@@ -265,7 +263,7 @@ export function projectPresenceFeed(feed: PresenceFeed, now = Date.now()): Prese
     if (!id) continue;
     const kind: PresenceKind = "commitment";
     const title = "有一个约定到时间了";
-    const summary = plain(record.text, 240);
+    const summary = summaryText(record.text, 240);
     const createdAt = isoOrNull(record.createdAt) ?? new Date(now).toISOString();
     const priority = 80;
     const expiresAt = null;
@@ -339,7 +337,7 @@ export class DesktopPresenceExporter {
     this.token = this.resolveToken();
     this.refresh();
     const server = createServer((req, res) => { void this.handle(req, res).catch((error) => {
-      this.log("warn", "desktop-presence-request-failed", { error: error instanceof Error ? error.message : String(error) });
+      this.log("warn", "desktop-presence-request-failed", { error: logErrorText(error) });
       if (!res.headersSent) this.reply(res, 500, { ok: false, error: { code: "INTERNAL", message: "exporter failure" } });
       else res.end();
     }); });
@@ -377,7 +375,7 @@ export class DesktopPresenceExporter {
     try {
       next = new Map(projectPresenceFeed(this.opts.feed(), this.clock()).map((item) => [item.id, item]));
     } catch (error) {
-      this.log("warn", "desktop-presence-source-failed", { error: error instanceof Error ? error.message : String(error) });
+      this.log("warn", "desktop-presence-source-failed", { error: logErrorText(error) });
       return;
     }
     for (const id of [...this.items.keys()]) {
@@ -431,7 +429,7 @@ export class DesktopPresenceExporter {
         this.receipts.set(receipt.receiptId, Object.freeze({ ...receipt }));
       }
     } catch (error) {
-      this.log("warn", "desktop-presence-receipts-ignored", { error: error instanceof Error ? error.message : String(error) });
+      this.log("warn", "desktop-presence-receipts-ignored", { error: logErrorText(error) });
       this.receipts.clear();
     }
   }
@@ -458,7 +456,8 @@ export class DesktopPresenceExporter {
   }
 
   private failure(res: ServerResponse, status: number, code: string, message: string): void {
-    this.reply(res, status, { ok: false, error: { code, message } });
+    const safeMessage = plain(redactPresenceText(message), 500) || "request failed";
+    this.reply(res, status, { ok: false, error: { code, message: safeMessage } });
   }
 
   private async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -579,7 +578,7 @@ export class DesktopPresenceExporter {
       } catch (error) {
         if (error instanceof DesktopChatError) throw error;
         if (abort.signal.aborted) throw new DesktopChatError(499, "ABORTED", "对话请求已取消");
-        this.log("warn", "desktop-presence-chat-failed", { error: error instanceof Error ? error.message : String(error) });
+        this.log("warn", "desktop-presence-chat-failed", { error: logErrorText(error) });
         throw new DesktopChatError(502, "CHAT_UNAVAILABLE", "SuperFish 暂时无法回答，请稍后再试");
       }
       if (abort.signal.aborted || res.writableEnded) return;
@@ -621,7 +620,7 @@ export class DesktopPresenceExporter {
           const status = error.code === "NOT_FOUND" ? 404 : error.code === "CONFLICT" ? 409 : 400;
           throw new DesktopChatError(status, error.code, error.message);
         }
-        this.log("warn", "desktop-proposal-failed", { error: error instanceof Error ? error.message : String(error) });
+        this.log("warn", "desktop-proposal-failed", { error: logErrorText(error) });
         throw new DesktopChatError(502, "PROPOSAL_UNAVAILABLE", "SuperFish 暂时无法处理这条建议，请稍后再试");
       }
       if (abort.signal.aborted || res.writableEnded) return;
