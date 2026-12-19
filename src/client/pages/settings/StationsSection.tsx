@@ -169,6 +169,11 @@ function taskCountText(st: StationDto): string {
   return parts.length > 0 ? `任务：${parts.join(" · ")}` : "";
 }
 
+function membershipUseText(st: StationDto): string {
+  const count = st.boundMembershipCount;
+  return typeof count === "number" && count > 0 ? `使用会话：${count}` : "";
+}
+
 function stepStatusLabel(status: string | undefined): string {
   return status === "ok" ? "成功" : status === "skipped" ? "跳过" : status === "failed" ? "失败" : "未知";
 }
@@ -340,9 +345,9 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
     setBusyKey(null);
     setConfirmRemoveId(null);
     if (!res.ok) {
-      // The engine's actual code is RUNTIME_NODE_IN_USE; keep STATION_IN_USE as an old alias.
+      // Bound project memberships produce RUNTIME_NODE_IN_USE; keep STATION_IN_USE as an old alias.
       const hint = res.code === "RUNTIME_NODE_IN_USE" || res.code === "STATION_IN_USE"
-        ? "该驻点仍是 BOT 的运行位置，请先在 BOT 设置中改回本机或其他驻点。"
+        ? "该驻点仍被项目成员会话使用，请先到对应项目的『项目管理 → 运行位置』改回本机或其他驻点。"
         : res.code === "STATION_HAS_ACTIVE_TASKS"
           ? "该驻点还有未结束的任务，请等待任务结束后再移除。"
           : "";
@@ -430,7 +435,7 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
         <div style={{ minWidth: 0 }}>
           <strong style={{ fontSize: 15 }}>远程驻点</strong>
           <div style={{ ...MUTED_LINE_STYLE, marginTop: 2 }}>
-            把 BOT 的运行位置设到另一台装有 DSH 的机器。
+            把项目成员会话的运行位置设到另一台装有 DSH 的机器。
           </div>
           <div style={{ ...MUTED_LINE_STYLE, marginTop: 2 }}>
             仅支持 Windows 与推进组房间任务；远端使用自己的模型凭据，不传图片附件。
@@ -478,6 +483,7 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
             const disabled = st.enabled === false;
             const workerText = summarizeWorkerState(st.workerState);
             const counts = taskCountText(st);
+            const usage = membershipUseText(st);
             const probeNote = probeNotes[id];
             const showProbeNote = Boolean(
               probeNote && (
@@ -504,6 +510,7 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                       <Badge tone={meta.tone}>{meta.label}</Badge>
                       {disabled && <Badge tone="neutral">已停用</Badge>}
                       {counts && <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>{counts}</span>}
+                      {usage && <span style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>{usage}</span>}
                     </div>
                     <div style={{ ...MUTED_LINE_STYLE, color: "var(--sf-ink-2)" }}>
                       主机：

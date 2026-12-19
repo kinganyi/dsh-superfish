@@ -205,6 +205,13 @@ export interface ProjectMembershipDto {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly archived?: boolean;
+  /**
+   * 运行位置按项目成员会话设置：远程驻点 nodeId；缺省/null/空串 = 本机（旧成员默认本机）。
+   * 同一 BOT 在不同项目、不同岗位的成员会话可以各不相同。
+   */
+  readonly runtimeNodeId?: string | null;
+  /** 读时 JOIN 的驻点显示名；旧数据缺省时可用驻点列表或 nodeId 兜底。 */
+  readonly runtimeNodeName?: string | null;
 }
 
 export type GoalProposalStatus = "proposed" | "approved" | "rejected" | "superseded" | "withdrawn";
@@ -392,13 +399,9 @@ export interface BotDetailDto extends BotBriefDto {
   readonly currentVersion: BotVersionDto | null;
   readonly activeWriter: BotWriterDto | null;
   readonly mountedFunctions: readonly FunctionBriefDto[];
-  /** v3.2 运行位置：远程驻点 nodeId；缺省/null/空串 = 本机（旧宿主数据默认本机）。 */
-  readonly runtimeNodeId?: string | null;
-  /** v3.2 读时 JOIN 的驻点显示名；旧数据缺省，可用驻点列表或 nodeId 兜底。 */
-  readonly runtimeNodeName?: string | null;
 }
 
-// ── v3.2 Remote Stations (设置 → 执行器与外发 → 远程驻点 / BOT 运行位置) ───────
+// ── Remote Stations (设置 → 执行器与外发 → 远程驻点 / 项目管理 → 运行位置) ───
 
 /** Mirrors `RuntimeNodeProbeStatus`; unexpected runtime strings fall back to the "unknown" UI meta. */
 export type StationProbeStatusDto =
@@ -434,6 +437,8 @@ export interface StationDto {
   readonly pendingTaskCount?: number;
   readonly runningTaskCount?: number;
   readonly activeTaskCount?: number;
+  /** 当前绑定该驻点的活跃项目成员会话数（`GET /stations` 汇总）。 */
+  readonly boundMembershipCount?: number;
   readonly lastError?: string | null;
 }
 

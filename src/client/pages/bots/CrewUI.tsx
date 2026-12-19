@@ -72,11 +72,6 @@ export function BotRow({ bot, selected, onPick }: {
           v{bot.activeVersion} · {bot.mountedFunctions.length} 项职能
           {bot.activeWriter && <span>编辑中</span>}
           {bot.avoidFrozen && <span>禁止项已锁定</span>}
-          {bot.runtimeNodeId && (
-            <span title={`运行位置：远程驻点「${bot.runtimeNodeName || bot.runtimeNodeId}」`}>
-              <Badge tone="accent">远程</Badge>
-            </span>
-          )}
         </span>
       </span>
       {bot.isFlagship && <span className="sf-crew-star" title="默认 BOT" aria-label="默认 BOT"><Mark name="star"/></span>}
