@@ -122,6 +122,54 @@ function overviewDecisionCountTests(base) {
   }
 }
 
+/**
+ * R-10: model-facing recall (`includeDone=false`) must apply the same done filter on its
+ * FTS5 branch as on its due/fallback branches, and revoked/superseded rows must stay gone.
+ * `ownerRecall(includeDone=true)` remains the local-only path that can see completed items.
+ */
+function recallDoneAndConsistencyTests(base) {
+  const dataDir = join(base, "done-recall");
+  const storage = SqliteStorage.open({ dataDir });
+  try {
+    const store = new CompanionStore(storage.controlDb);
+    assert.deepEqual(store.recall("灯塔交付终章"), [], "allowContext=false denies model recall");
+    const openCommit = store.saveRecord({ kind: "commitment", text: "灯塔交付终章 保持未完成" });
+    const openMemory = store.saveRecord({ kind: "memory", text: "公开摘记 海底星光" });
+    store.configure({ allowContext: true });
+
+    assert.ok(store.recall("灯塔交付终章", 5).some(r => r.id === openCommit.id), "open commitment is recalled via FTS");
+    const nonFtsOpen = store.recall("！？", 20);
+    assert.ok(nonFtsOpen.some(r => r.id === openCommit.id), "non-FTS recall path returns the open commitment");
+    assert.ok(nonFtsOpen.every(r => r.kind !== "origin" && !r.done), "non-FTS path excludes origin and completed");
+
+    const doneCommit = store.saveRecord({ ...openCommit, done: true });
+    assert.equal(doneCommit.done, true);
+    assert.equal(doneCommit.version, 2);
+    const ftsDone = store.recall("灯塔交付终章", 20);
+    assert.equal(ftsDone.some(r => r.id === openCommit.id), false, "FTS branch must filter r.done=0 when includeDone=false");
+    assert.ok(store.recall("", 20).every(r => r.id !== openCommit.id && !r.done), "empty-query fallback filters done");
+    assert.ok(store.recall("！？", 20).every(r => r.id !== openCommit.id && !r.done), "non-FTS punctuation query filters done");
+    assert.ok(store.recall("灯塔交付终章", 1).every(r => r.id !== openCommit.id && !r.done), "a done FTS hit is not padded back from a filtered branch");
+    // Owner-local recall (includeDone=true) still finds the completed commitment; recall(false) matches recall().
+    assert.ok(store.ownerRecall("灯塔交付终章", 20, true).some(r => r.id === openCommit.id && r.done === true && r.version === 2), "owner local search still sees completed commitments");
+    assert.equal(store.ownerRecall("灯塔交付终章", 20, false).some(r => r.id === openCommit.id), false, "explicit includeDone=false matches recall()");
+    assert.ok(store.ownerRecall("灯塔交付终章", 20).some(r => r.id === openCommit.id), "default ownerRecall keeps completed for local answers");
+
+    const revoked = store.saveRecord({ kind: "memory", text: "已撤销暗语 航道北端" });
+    assert.ok(store.recall("航道北端", 5).some(r => r.id === revoked.id), "open memory is recalled before revocation");
+    store.deleteRecord(revoked.id);
+    assert.equal(store.recall("航道北端", 5).some(r => r.id === revoked.id), false, "deleted record leaves FTS recall");
+    assert.equal(store.recall("！？", 20).some(r => r.id === revoked.id), false, "deleted record leaves fallback recall");
+
+    const revised = store.saveRecord({ ...openMemory, text: "公开摘记 天际星光" });
+    assert.ok(store.recall("海底星光", 20).every(r => r.text !== "公开摘记 海底星光" && r.version === 2 || r.id !== openMemory.id), "superseded content/version cannot be recalled after revision");
+    assert.ok(store.recall("天际星光", 20).some(r => r.id === revised.id && r.version === 2), "current version is recalled after revision");
+    assert.ok(store.recall("天际星光", 20).every(r => !r.done && r.kind !== "origin"), "model recall only returns open, non-origin records");
+  } finally {
+    storage.close();
+  }
+}
+
 // Hold two independent SQLite writers at a barrier, then race a single request.
 // Production uses one handle under DirLock. This exercises the DB constraint too.
 function raceWriter(file, barrier, name) {
@@ -297,6 +345,7 @@ if (!isMainThread) {
       }
     }
     overviewDecisionCountTests(base);
+    recallDoneAndConsistencyTests(base);
     console.log("PASS companion store: schema, race, atomic turns, private recall, revisions, deletion, backup and restart");
   } finally {
     storage?.close();
