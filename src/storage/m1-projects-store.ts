@@ -1965,15 +1965,49 @@ export class M1ProjectsStore {
   }
 
   /**
+   * O-05: remove one DSH timeline tree link and recompute the session summary from the remaining
+   * trees. When the last tree is removed the summary becomes the canonical empty measure instead
+   * of a stale ghost summary. Returns whether a link row was actually deleted.
+   */
+  removeTimelineTree(params: { readonly dshSessionId: string; readonly dshTreeId: string }): boolean {
+    const now = nowIso();
+    return inImmediateTx(this.db, () => {
+      const row = this.db
+        .prepare("SELECT session_uid FROM sf_timeline_links WHERE dsh_session_id = ? AND dsh_tree_id = ?")
+        .get(params.dshSessionId, params.dshTreeId) as { session_uid?: unknown } | undefined;
+      if (!row) return false;
+      const del = this.db
+        .prepare("DELETE FROM sf_timeline_links WHERE dsh_session_id = ? AND dsh_tree_id = ?")
+        .run(params.dshSessionId, params.dshTreeId);
+      if (Number(del.changes ?? 0) === 0) return false;
+      let sessionUid =
+        row.session_uid === null || row.session_uid === undefined ? null : String(row.session_uid);
+      if (!sessionUid) {
+        const sess = this.getSessionByHostId("dsh", params.dshSessionId);
+        sessionUid = sess?.sessionUid ?? null;
+      }
+      if (sessionUid) this.refreshSessionTimelineSummary(sessionUid, now, true);
+      return true;
+    });
+  }
+
+  /**
    * Recompute the session-level summary from every timeline tree currently attached to the
    * session. Keeping this read/aggregation in one helper means both `upsertTimelineLink`
    * (later updates) and `upsertSession` (late registration backfill) use the same definition.
    */
-  private refreshSessionTimelineSummary(sessionUid: string, now: string): void {
+  private refreshSessionTimelineSummary(sessionUid: string, now: string, clearIfEmpty = false): void {
     const rows = this.db
       .prepare("SELECT metrics_json FROM sf_timeline_links WHERE session_uid = ? ORDER BY dsh_tree_id ASC")
       .all(sessionUid);
-    if (rows.length === 0) return;
+    if (rows.length === 0) {
+      if (!clearIfEmpty) return;
+      const empty = aggregateTimelineMeasures([]);
+      this.db
+        .prepare("UPDATE sf_sessions SET timeline_summary_json = ?, last_seen_at = ? WHERE session_uid = ?")
+        .run(JSON.stringify(empty), now, sessionUid);
+      return;
+    }
     const summary = aggregateTimelineMeasures(rows.map((r) => parseTimelineMeasure(r.metrics_json)));
     this.db
       .prepare("UPDATE sf_sessions SET timeline_summary_json = ?, last_seen_at = ? WHERE session_uid = ?")

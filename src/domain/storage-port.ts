@@ -101,6 +101,8 @@ export interface AnalysisBatchReport extends AnalysisBatchItems {
 export interface AnalysisProgressWrite extends AnalysisBatchProgressPatch {
   readonly managedBy?: "analysis_runner" | "external_bot";
   readonly distilledSegmentIds?: readonly number[];
+  /** O-05: memory-consolidate entries fully persisted in this chunk (`mem:<entryId>[:hash]`). */
+  readonly completedEntryIds?: readonly string[];
 }
 
 export type FunctionOutcomeSource = "tool" | "api" | "manual" | "trial" | "legacy";
@@ -631,6 +633,10 @@ export interface StoragePort {
     readonly treeUpdatedAt?: string | null;
     readonly metrics: TimelineMeasure;
   }): TimelineLinkView;
+  removeTimelineTree(params: {
+    readonly dshSessionId: string;
+    readonly dshTreeId: string;
+  }): boolean;
 
   upsertPresence(params: {
     readonly sessionUid: string;

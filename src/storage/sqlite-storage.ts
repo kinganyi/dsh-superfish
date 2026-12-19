@@ -754,6 +754,10 @@ export class SqliteStorage implements StoragePort {
     readonly treeUpdatedAt?: string | null;
     readonly metrics: TimelineMeasure;
   }): TimelineLinkView { return this.m1.upsertTimelineLink(params); }
+  removeTimelineTree(params: {
+    readonly dshSessionId: string;
+    readonly dshTreeId: string;
+  }): boolean { return this.m1.removeTimelineTree(params); }
 
   upsertPresence(params: {
     readonly sessionUid: string;

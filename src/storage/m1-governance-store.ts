@@ -436,13 +436,18 @@ export class M1GovernanceStore {
     deliveryStatus: RoomMessageDeliveryStatus,
     deliveryDetail: Record<string, unknown>,
   ): RoomMessageView | null {
-    // Preserve immutable `senderOrigin` tag so delivery updates never erase human_owner/bot/system provenance
+    // O-05: deliveryDetail is a bag of independent field groups (hop/thread metadata, target
+    // receipts, outcome timestamps, senderOrigin). A caller that only advances a receipt must
+    // NEVER erase sibling fields, so merge at field level against the latest persisted detail.
+    // Immutable `senderOrigin` stays pinned to the original value (human_owner/bot/system
+    // provenance cannot be rewritten by a later delivery update).
     const existingRow = this.db
       .prepare("SELECT delivery_detail_json FROM sf_room_messages WHERE message_id = ?")
       .get(messageId);
     if (!existingRow) return null;
     const existingDetail = parseJsonSafe<Record<string, unknown>>(existingRow.delivery_detail_json, {});
     const mergedDetail: Record<string, unknown> = {
+      ...existingDetail,
       ...(deliveryDetail ?? {}),
       ...(typeof existingDetail.senderOrigin === "string" ? { senderOrigin: existingDetail.senderOrigin } : {}),
     };

@@ -628,10 +628,22 @@ export class CorpusBackfillScheduler {
 
     // Build fast in-memory watermark snapshot for this run (kept fresh as batches emit)
     const watermarkMap = new Map<string, CorpusSourceWatermark>();
+    // O-05: normalized-path index. File-backed adapters (Codex/Claude) need this because the
+    // persisted logical session id (session_meta UUID / explicit Claude UUID) may differ from the
+    // file stem the previous code used for lookup.
+    const watermarkByPath = new Map<string, CorpusSourceWatermark>();
+    const watermarkPathKey = (host: string, path: string): string =>
+      `${host}\0${path.replace(/\\/g, "/").trim().toLowerCase()}`;
     try {
       const existing = this.deps.listWatermarks();
       for (const wm of existing) {
         watermarkMap.set(`${wm.host}\0${wm.sessionId}`, wm);
+        if (wm.path) {
+          // listWatermarks is newest-first; keep the newest row for a path (a legacy mis-keyed
+          // row may still point at the same file after self-heal).
+          const pathKey = watermarkPathKey(wm.host, wm.path);
+          if (!watermarkByPath.has(pathKey)) watermarkByPath.set(pathKey, wm);
+        }
       }
     } catch {
       // Proceed with empty cache if store is initializing
@@ -853,6 +865,10 @@ export class CorpusBackfillScheduler {
             firstIngestedAt: prev?.firstIngestedAt ?? ts,
             lastIngestedAt: ts,
           });
+          if (t.source.path) {
+            const updated = watermarkMap.get(key);
+            if (updated) watermarkByPath.set(watermarkPathKey(t.session.host, t.source.path), updated);
+          }
         }
 
         // Cooperative yield between backfill batches so live work never lags
@@ -868,6 +884,8 @@ export class CorpusBackfillScheduler {
         isAnalystSession: isAnalystSessionMemo,
         isTombstoned: isTombstonedMemo,
         getWatermark: (host, sessionId) => watermarkMap.get(`${host}\0${sessionId}`) ?? null,
+        getWatermarkByPath: (host, filePath) =>
+          watermarkByPath.get(watermarkPathKey(host, filePath)) ?? null,
         emitBatch: throttledEmitBatch,
         markSessionShadowed: this.deps.markSessionShadowed,
         signal,

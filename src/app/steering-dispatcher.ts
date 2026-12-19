@@ -41,9 +41,8 @@ import type { ProjectMembershipView } from "../domain/project-governance.ts";
 import type { CallAttributionOptions } from "../domain/engine.ts";
 import type { EffectsOutbox } from "./effects-outbox.ts";
 import {
-  aggregateDeliveryReason,
-  aggregateSteeringDeliveryStatus,
   persistDispatchReceipts,
+  persistTargetReceipt,
   type TargetDeliveryStatus,
   type TargetDispatchReceipt,
 } from "./steering-receipts.ts";
@@ -1327,14 +1326,23 @@ export class SteeringDispatcher {
         const rec = item as Record<string, unknown>;
         return rec.requestId === entry.requestId && rec.membershipId === entry.membershipId;
       };
-      if (!rawTargets.some(matches)) return;
-      const updated = rawTargets.map((item) => (matches(item) ? { ...(item as Record<string, unknown>), ...patch } : item)) as TargetDispatchReceipt[];
-      const aggregate = aggregateSteeringDeliveryStatus(updated);
-      this.engine.updateRoomMessageDelivery(entry.messageId, aggregate, {
-        targets: updated,
-        reason: aggregateDeliveryReason(updated, aggregate),
-        outcomeUpdatedAt: nowIso(),
-      });
+      const matched = rawTargets.find(matches);
+      if (!matched) return;
+      const matchedRecord = matched as Record<string, unknown>;
+      // O-05: go through the ONE shared read-modify-write helper (same as StationRelay). It patches
+      // only the matching target in the LATEST deliveryDetail, preserves every sibling detail field
+      // (hopCount/nextHop/threadId/blockedByHopLimit/dispatchedAt/ownerResumed/senderOrigin) and
+      // recomputes the aggregate status/reason instead of replacing the whole detail object.
+      persistTargetReceipt(
+        this.engine,
+        entry.messageId,
+        {
+          requestId: entry.requestId,
+          membershipId: entry.membershipId,
+          botId: typeof matchedRecord.botId === "string" ? matchedRecord.botId : "",
+        },
+        patch,
+      );
     } catch (err) {
       this.warn(`persistOutcomePatch(${entry.messageId}/${entry.requestId}) failed: ${err instanceof Error ? err.message : String(err)}`);
     }
