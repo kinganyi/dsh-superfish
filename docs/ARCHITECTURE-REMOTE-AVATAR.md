@@ -1,7 +1,7 @@
 # SuperFish 本地会话 × 远端持久分身 可执行架构设计
 
-> 版本：`v0.4 盲审修订稿`｜日期：2026-12-19｜主笔：Super Agent PM（超级肥鱼）｜状态：已按独立异构盲审（GPT-6 Luna）R1–R7/O1–O8/Y1–Y3 修订；待复审与 owner 决策；本文不实施业务代码。
-> **修订优先效力**：§13（v0.2）与 §14（v0.3）是完整替代条款；与前文冲突时**以 §14 优先，其次 §13**（尤其是 endpoint 唯一键、bridge 幂等/等待协议、异步通知来源、Worker 锁、MCP 回程、共享机 ACL、事件唯一账本、兼容矩阵、Wave 0 gate）。其余章节为背景与细节，仍须与 §13 合读。
+> 版本：`v0.5 盲审修订稿`｜日期：2026-12-19｜主笔：Super Agent PM（超级肥鱼）｜状态：已按独立异构盲审（GPT-6 Luna）R1–R7/O1–O8/Y1–Y3 修订；待复审与 owner 决策；本文不实施业务代码。
+> **修订优先效力**：§13（v0.2）、§14（v0.3）、§15（v0.4）、§16（v0.5）为完整替代条款；优先级 **§16 > §15 > §14 > §13**（与前文冲突时依次适用）（尤其是 endpoint 唯一键、bridge 幂等/等待协议、异步通知来源、Worker 锁、MCP 回程、共享机 ACL、事件唯一账本、兼容矩阵、Wave 0 gate）。其余章节为背景与细节，仍须与 §13 合读。
 > 取证基线：`I:\app\dsh-superfish @ ae3f896067f787d25b85afbce240759ce7cca13b`（main，2.11.0 本地集成）；DSH `0.3.0-rc.4` 源码 `I:\app\dsh-build\src-0.3.0-rc.4`。
 > 证据报告（只读取证，本设计的事实底稿；路径相对 `I:\app\DSH-Home\workspace\superfish-工作区\.tmp\remote-station\design-research\`）：`dsh.md`（625 行，DSH 宿主能力）、`sf.md`（427 行，SuperFish 现状）、`remote.md`（536 行，Worker/部署）。
 > 实施前置：`dsh-superfish_full_20261219` 审计为 **BLOCK**；Wave 0 红项（尤其 R-01/R-03/R-04/R-05/R-06/R-07/R-09）清零前不得在本设计上直接发布。本文设计以“审计修复后的安全/远程基线”为目标，worker v2 须与 R-03/R-04/R-05 修复合流，不能重复造两套实现。
@@ -790,3 +790,56 @@ Ed25519 签名（或可验证非对称算法，按 Phase0 兼容性定；私钥�
 ---
 
 > v0.4 结论：已对第三轮 R1–R4/O1–O2/Y1–Y2 提供可执行最终事务/DDL、结构化 needs_local 判定、分层 fencing/原生锁顺序、完整回答签名与公钥生命周期、超时预算与取消链、MCP callId 限制及 ACL/最终 schema 规范。仍待独立异构第四轮复审；Wave0 BLOCK 与 owner 决策（§14.10）继续生效，未复审通过前仅可做隔离 Phase0 Spike，不进入实现/迁移/发布。
+
+---
+
+## 16. v0.5 第四轮盲审修订（最高优先级：§16 > §15 > §14 > §13；其余章节仅历史背景或未被覆盖的细节）
+
+> 回应第四轮复审（main @ 6e7a54c）R1–R4。仍未实现；只针对已列阻塞项收紧为唯一最终定义，未覆盖的作者/Phase0 门保持 pending。
+
+### 16.1 R1 · Resume 关联表不承担传输/运行态：job 状态 + outbox 状态正交
+
+`sf_avatar_bridge_resumes` 不再存 `state/attempt/last_error`（事务内要么整体回滚，要么提交成功，原本的 failed 行不可达且与 outbox/job 双写）。最终定义：
+
+```sql
+CREATE TABLE sf_avatar_bridge_resumes (
+  bridge_request_id TEXT NOT NULL REFERENCES sf_avatar_bridge_requests(bridge_request_id),
+  answer_version    INTEGER NOT NULL CHECK (answer_version >= 1),
+  child_job_id      TEXT NOT NULL UNIQUE REFERENCES sf_avatar_jobs(job_id),
+  resume_idempotency_key TEXT NOT NULL UNIQUE,
+  created_at        TEXT NOT NULL,
+  PRIMARY KEY (bridge_request_id, answer_version)
+);
+```
+
+- **单一事实分工**：resume 表只做“回答版本 ↔ 唯一 child job”的不可变唯一锚；执行状态唯一以 `sf_avatar_jobs.status` 为准（`queued→dispatched→running→completed|needs_local|failed|cancelled|interrupted|indeterminate`）；传输状态唯一以 `sf_avatar_outbox(topic='job_dispatch', ref_id=child_job_id, target_kind='station_inbox', target_id=endpoint_id)` 的 `state` 为准（`queued→accepted→consumed`，重试/失败标 `failed`；定义：`queued` 已入本地投递 outbox；`accepted` 远端 inbox/worker 已原子确认；`consumed` 仅由远端终态 outbox 回执对账后置；`failed` 重试耗尽或确定性拒绝）。Relay 重试只增加同一 outbox 行 `attempt`、更新 backoff/error，不改 child job id/key、不插入新 resume 行；Relay 重启从 outbox `state IN ('queued','accepted')` 恢复同一投递；若远端可能已执行但 worker 终态/结果不确定 → job `indeterminate`、outbox `failed`（保留 ref/失败原因），不得重发同 child，等待对账或用户显式新 job。`accepted` 不是“任务完成”，不得据此把 job 置 completed。
+- 回答事务（§15.1）最终写集合固定为：CAS `sf_avatar_bridge_requests`（pending→answered；`answer_version` +1 仅一次）+ insert child job（同时设置唯一键字段与 `resume_from_bridge_id/consumed_answer_version`）+ insert `sf_avatar_bridge_resumes` + insert `sf_events`（语义事件）+ insert `sf_avatar_outbox(job_dispatch)`；全部同一 `BEGIN IMMEDIATE`，失败全回滚。`resolution_kind='broker_reply'` 不入 resume/child/outbox job_dispatch，仅 answered + 事件；`deny/expired/cancelled` 同样不建 resume/child，也不递增 answer_version（保留原值 0/已递增值，通过状态与终态时间区分），后续 answer 被拒。撤销/取消已提交但未 accepted 的 child：CAS job→cancelled、outbox→failed/cancelled（具体终态避免误导），已 accepted 的按 worker 取消协议处理，不删除审计。
+- `bridge_request` 的 `resolution_kind` 在创建时可为空，回答时必填并 CHECK；`resume_job_id` 只作查询缓存，由 resume 表/事务维护，不能单独作为唯一性依据；所有重复回答先查 `(bridge_request_id, answer_version)`/job idempotency 返回既有结果（同 hash/version）或 REPLAY_MISMATCH。
+
+### 16.2 R2 · 禁止 NULL 穿透的唯一消费约束
+
+- `sf_avatar_jobs` 最终 CHECK：`CHECK ((resume_from_bridge_id IS NULL AND consumed_answer_version IS NULL) OR (resume_from_bridge_id IS NOT NULL AND consumed_answer_version IS NOT NULL AND consumed_answer_version >= 1))`；创建 child job 的 INSERT 必须同时写 `resume_from_bridge_id=bridge_request_id`、`consumed_answer_version=当前 answer_version`（NOT NULL），禁止先插入再后补；普通 job 两列均为 NULL，不参与唯一索引。保留 `CREATE UNIQUE INDEX uq_avatar_job_resume ON sf_avatar_jobs(resume_from_bridge_id, consumed_answer_version) WHERE resume_from_bridge_id IS NOT NULL` **并**由 `sf_avatar_bridge_resumes PRIMARY KEY(bridge_request_id, answer_version)` 作为唯一权威锚；任一冲突导致整事务回滚，重复回答返回已有 child。
+- `sf_avatar_bridge_requests.answer_version INTEGER NOT NULL DEFAULT 0`：只有一次成功 `pending→answered` 的 CAS 递增（+1）；`deny/expired/cancelled` 永不递增/不建 child；`resume` 只读该版本。`answer_hash/answer_json` 与版本一致；重复同版本同 hash 幂等返回，异 hash 拒绝。`uq_avatar_job_resume_idempotency` 与 `resume_idempotency_key` 同一 `sha256("avatar-resume-v1\0"+parent_job_id+"\0"+bridge_request_id+"\0"+answer_version+"\0"+answer_hash)` 规则，不再“或/建议”。
+
+### 16.3 R3 · Timeout 配置事实绑定与能力降级
+
+- `toolCallTimeoutMs` 不是“建议值”，是**专用 profile 的 `mcp-client` 行实际配置**，由 Phase0 读取 composed config 并写入 worker/station `capabilities`（`mcpToolCallTimeoutMs`、`inlineBrokerEnabled` 或 `inlineBrokerUnsupported`）；无实测值/配置不可满足时 `inlineBrokerEnabled=false`。`workerTaskTimeoutMs` 仍为 worker job wall clock（默认 900000ms），它只须大于 MCP tool timeout/单次执行预算，不必参与与 inline transport 的 30s 假设；不等式按 §15.5 的真实总预算计算（queue wait + 2*SSH op timeout + poll rounds*interval + retry budget + inlineDeadline < toolCallTimeoutMs < workerTaskTimeoutMs）；Phase0 必须给出一组实际满足的真实测量（不能以默认 30s/60s 猜），若无法满足：**只禁用 inline Broker**，仍允许无 bridge 的 Phase1A 和 **deferred-only bridge**（`ask_local` 立即/短时返回 deferred，远端按 `needs_local` 结束；不宣称 inline 可用；UI/能力字段显示 `inlineBrokerEnabled:false`）；Phase1B 验收不能把 inline 作为必选（deferred-only 可单独验收为“桥可用、能转入本地待答”，inline 作为能力可选，Phase0 证据通过后启用）。MCP 取消必须由 host 的 MCP tool AbortSignal/transport close 传播，桥脚本 CAS request→cancelled 并通知 Relay；Worker 外层 wall-clock 仅最终兜底，杀经核验的 DSH/MCP 树后 job→indeterminate，不把超时当 completed，不重发旧 job。Phase0 日志记录 AbortSignal/transport close 是否真实关闭工具进程；未证明前不得启用 inline。
+
+### 16.4 R4 · 授权与公钥信任绑定为本地不可变版本
+
+- `grantScope` 不再是无结构字符串，规范为对象并纳入 canonical signed payload：
+
+```json
+{ "grantId": "...", "grantVersion": 3, "sourceRefHash": "sha256:...",
+  "allowedKinds": ["project_context.read","role_memory.search","file.read"],
+  "subject": { "endpointId": "...", "jobId": "...", "membershipId": "...", "projectId": "..." },
+  "expiresAt": "..." }
+```
+
+- 回答签名 payload 绑定 `grantScope` 完整对象 hash；**Host 在签名/写 answer 前重新核验** grant 当前仍有效（owner/PolicyEngine 版本、scope、endpoint/job 活跃、未暂停/撤权/过期）；任何不符→拒绝回答并写 denied/expired 事件；签名只证明“本地在该版本范围内批准了此回答”，不赋予超出 grant 的权限；远端验签后仍只能用 answer 文本/已授权只读用途，不能据此获得本地新权限。撤权/目标变更/endpoint paused/旧 job 取消使 grantScope 失效，pending/answer 文件作废。
+- 公钥信任：不通过未验证远端文件自举。`sf_runtime_nodes` 与/或 `sf_avatar_endpoints` 持久化 `answer_key_id`、`answer_public_key_pem`、`answer_key_fingerprint`、`answer_key_provisioned_at`、`answer_key_provision_event_id`；初始/轮换由 owner 发起的受审计 provision 流程经已认证 SSH 写入远端 `<station>\config.json` 的 trust store，Host 与远端同时记录 keyId/fingerprint 并写 `sf_events`/audit。Worker/MCP 桥只接受已 pin 的 keyId+fingerprint；未知/回退旧 key 拒绝（`ANSWER_SIGNATURE_INVALID/UNTRUSTED_KEY`）；轮换有显式 grace 窗口，撤销立即令所有 pending 失效并拒绝旧 key 签名。SSH 认证通道仍是传输身份；回答签名只保护静态 answer 完整性与源端归属，不认证远端请求意图；请求仍按不可信输入和授权规则处理。
+- 顶部版本优先级按：`§16 > §15 > §14 > §13`；§6.1 旧 schema/旧状态仍仅作历史，实现不得复制。Phase0 未给出真实的 MCP abort/cancel、profile `toolCallTimeoutMs` 与 ACL 证据前，保持 `pending/unjudgeable`。
+
+---
+
+> v0.5 结论：已关闭第四轮 R1–R4 所列可执行缺口（resume 正交事实、NOT NULL 唯一消费、实测 timeout 能力降级与 deferred-only、结构化 grantScope + 受信公钥 provision）。仍待第五轮独立复审；Phase0A/0B 隔离 Spike 可做，业务实现/迁移/启用继续受复审通过 + owner 决策 + Wave0 BLOCK 独立门限制。
