@@ -121,6 +121,7 @@ export const SUITES = [
   "verify-v32-remote-station-data",
   "verify-preview-safety",
   "verify-w2-storage",
+  "verify-delegations",
 ];
 
 // Explicitly optional suites: not part of the offline deterministic gate below because they

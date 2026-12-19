@@ -38,6 +38,8 @@ import { DEFAULT_CORPUS_TIERING_CONFIG } from "../domain/corpus-v3.ts";
 import { CorpusIngestClient } from "../app/corpus-ingest-client.ts";
 import { EffectsOutbox } from "../app/effects-outbox.ts";
 import { reconcilePendingRoomMessages } from "../app/outbox-reconcile.ts";
+import { DelegationCoordinator } from "../app/delegation-coordinator.ts";
+import { M1DelegationsStore } from "../storage/m1-delegations-store.ts";
 import { createKrDeliveryVerifier, resolveKrArtifactMaxBytes } from "../app/kr-delivery-verifier.ts";
 import { detectSubagentFromHostRecord, extractHostSessionId } from "../app/host-session-identity.ts";
 import type {
@@ -401,6 +403,8 @@ export {
   isAnalysisAutoRunGroupKind,
 } from "../app/analysis-auto-runner.ts";
 export { reconcilePendingRoomMessages } from "../app/outbox-reconcile.ts";
+export { DelegationCoordinator } from "../app/delegation-coordinator.ts";
+export { M1DelegationsStore } from "../storage/m1-delegations-store.ts";
 export { tryHandleEvolutionAnalysisRoutes } from "./routes/evolution-analysis-routes.ts";
 export { buildAnalysisToolDefinitions } from "./analysis-tools.ts";
 export { createRouteContext } from "./route-helpers.ts";
@@ -512,12 +516,21 @@ export interface SuperfishPluginConfig {
   readonly analysisAutoMaxBatches?: number;
   readonly analysisAutoMaxNoProgressBatches?: number;
   readonly analysisAutoMaxDurationMs?: number;
+  /** ADR-2: allow the delegation coordinator to deliver due automatic follow-ups (default true). */
+  readonly delegationAutoWake?: boolean;
+  /** ADR-2: wire the event observer + startup reconciliation + periodic pump on boot
+   *  (default true in production, false in `applyForTest`). */
+  readonly delegationCoordinatorOnBoot?: boolean;
+  /** ADR-2: safety-net pump interval in ms (default 2000; 0 disables the timer only). */
+  readonly delegationTickIntervalMs?: number;
 }
 
 export interface SuperfishRuntimeHandle {
   readonly dataDir: string;
   readonly engine: SuperfishEngine;
   readonly outbox: EffectsOutbox;
+  /** ADR-2: thin delegation ledger coordinator (event-driven single-session follow-ups). */
+  readonly delegations: DelegationCoordinator;
   readonly sessionRuntime: SessionRuntime;
   readonly steeringDispatcher: SteeringDispatcher;
   readonly aiWorker: AiTaskWorker;
@@ -1351,6 +1364,25 @@ function bootRuntime(
     },
   });
 
+  // ADR-2 thin delegation ledger coordinator (zero UI / zero new form). Delivery reuses the ONE
+  // existing local session prompt path (`steeringDispatcher.promptSession`: archived / model
+  // readiness / initiator guards stay in force). No room broadcast and no remote channel.
+  const delegationStore = new M1DelegationsStore(storage.controlDb);
+  const delegationCoordinator = new DelegationCoordinator({
+    store: delegationStore,
+    promptSession: (params) => steeringDispatcher.promptSession(params),
+    appendEvent: (input) => storage.appendEvent({
+      type: input.type,
+      actor: input.actor,
+      subject: input.subject,
+      payload: input.payload,
+      refs: input.refs,
+      traceId: input.traceId,
+    }),
+    logger: ctx.logger,
+    autoWakeEnabled: config.delegationAutoWake !== false,
+  });
+
   const collectAllowedProjectRoots = (): readonly string[] => {
     const out: string[] = [];
     const seen = new Set<string>();
@@ -1587,6 +1619,44 @@ function bootRuntime(
   // room-message commit (`delivery_status='pending'`) and its outbox flush. Re-drive only rows
   // created before this boot, once, asynchronously — never blocking startup and never racing the
   // normal in-process dispatch path for newer messages.
+  // ADR-2 — delegation coordinator wiring (production boot; `applyForTest` defaults it off so
+  // tests drive `handle.delegations.tick()` deterministically). The event observer only schedules
+  // a microtask: engine writes append `sf_events` inside a synchronous outer transaction, so the
+  // coordinator must read/commit strictly after that transaction has returned (bind-then-deliver).
+  let delegationTickTimer: ReturnType<typeof setInterval> | null = null;
+  let disposeDelegationEventObserver: (() => void) | null = null;
+  if (config.delegationCoordinatorOnBoot !== false) {
+    try {
+      disposeDelegationEventObserver = storage.onEventAppended(() => {
+        if (disposed) return;
+        queueMicrotask(() => {
+          if (disposed) return;
+          void delegationCoordinator.tick().catch((err: unknown) => {
+            ctx.logger?.warn?.(
+              `[dsh-superfish] delegation pump failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          });
+        });
+      });
+    } catch (err) {
+      ctx.logger?.warn?.(
+        `[dsh-superfish] delegation event observer unavailable: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    const rawDelegationInterval = config.delegationTickIntervalMs;
+    const delegationIntervalMs =
+      typeof rawDelegationInterval === "number" && Number.isFinite(rawDelegationInterval)
+        ? Math.max(0, Math.trunc(rawDelegationInterval))
+        : 2_000;
+    if (delegationIntervalMs > 0) {
+      delegationTickTimer = setInterval(() => {
+        if (disposed) return;
+        void delegationCoordinator.tick().catch(() => {});
+      }, delegationIntervalMs);
+      delegationTickTimer.unref?.();
+    }
+  }
+
   const outboxReconcileTimer = setTimeout(() => {
     if (disposed) return;
     void reconcilePendingRoomMessages({
@@ -1602,6 +1672,15 @@ function bootRuntime(
         `[dsh-superfish] outbox reconciliation failed: ${err instanceof Error ? err.message : String(err)}`,
       );
     });
+    if (config.delegationCoordinatorOnBoot !== false) {
+      // Startup reconciliation: recovers stale `delivering` wakeups as uncertain and delivers
+      // pending slots left by a previous boot (never re-delivers an admitted prompt).
+      void delegationCoordinator.tick().catch((err: unknown) => {
+        ctx.logger?.warn?.(
+          `[dsh-superfish] delegation reconciliation failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+    }
   }, 0);
   outboxReconcileTimer.unref?.();
 
@@ -1903,6 +1982,13 @@ function bootRuntime(
       memoryRetentionTimer = null;
     }
     try { clearTimeout(outboxReconcileTimer); } catch { /* ignore */ }
+    if (delegationTickTimer) {
+      clearInterval(delegationTickTimer);
+      delegationTickTimer = null;
+    }
+    try { disposeDelegationEventObserver?.(); } catch { /* ignore */ }
+    disposeDelegationEventObserver = null;
+    try { delegationCoordinator.dispose(); } catch { /* ignore */ }
     home?.dispose();
     try { sessionSyncAbort.abort(); } catch { /* ignore */ }
     try { disposeRoutes(); } catch { /* ignore */ }
@@ -1993,6 +2079,7 @@ function bootRuntime(
     dataDir,
     engine,
     outbox,
+    delegations: delegationCoordinator,
     sessionRuntime,
     steeringDispatcher,
     aiWorker,
@@ -2036,6 +2123,7 @@ export function applyForTest(
       strictExecutorProjectRoots: false,
       factoryPresetOnBoot: false,
       stationRelayOnBoot: false,
+      delegationCoordinatorOnBoot: false,
       ...config,
     },
     true,

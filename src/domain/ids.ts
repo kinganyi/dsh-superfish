@@ -87,6 +87,10 @@ export const ID_PREFIX = Object.freeze({
   policy: "pol",
   approval: "apr",
   aiDelegation: "aid",
+  /** ADR-2 thin delegation ledger (`sf_delegations` / `sf_delegation_wakeups` / `sf_delegation_transitions`). */
+  delegation: "dlg",
+  delegationWakeup: "dlgw",
+  delegationTransition: "dlgt",
   aiTask: "ait",
   aiPending: "aip",
   decider: "dec",
