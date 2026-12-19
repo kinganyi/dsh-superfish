@@ -172,6 +172,567 @@ describe("attribution envelope (moved to kernel; re-exported from executors-poli
   });
 });
 
+describe("kernel extensions for remaining control transactions", () => {
+  it("assertHumanGate separates denyReason from the public message and preserves legacy silent four-slot denial", () => {
+    const { storage, state } = createAuditedStorage();
+    const res = assertHumanGate(storage, { actorId: "owner", actorKind: "human" }, {
+      ...GATE,
+      denyMessage: "public gate message",
+      denyReason: "legacy audit reason",
+    });
+    expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.result.message).toBe("public gate message");
+    expect(state.audits).toHaveLength(1);
+    expect(state.audits[0]).toMatchObject({ decision: "deny", reason: "legacy audit reason" });
+
+    const silent = createAuditedStorage();
+    const denied = assertHumanGate(
+      silent.storage,
+      {
+        actorId: "owner",
+        actorKind: "human",
+        humanApprovalVerified: true,
+        attribution: { ...HUMAN_ATTR, onBehalfOf: "   " },
+      },
+      { ...GATE, auditIncompleteAttribution: false },
+    );
+    expect(denied.ok).toBe(false);
+    if (!denied.ok) {
+      expect(denied.result.code).toBe("POLICY_DENIED");
+      expect(denied.result.message).toContain("onBehalfOf");
+    }
+    expect(silent.state.audits).toHaveLength(0);
+  });
+
+  it("runAuditedControlTx writes multiple ordered events and additional audits on one trace/first eventId", () => {
+    const { storage, state } = createAuditedStorage();
+    const out = runAuditedControlTx(
+      storage,
+      {
+        attr: HUMAN_ATTR,
+        audit: (r) => ({ action: "primary.action", targetKind: "thing", targetId: r.id, reason: "primary" }),
+        events: (r) => [
+          { type: "thing.first", subject: { kind: "thing", id: r.id }, payload: { n: 1 }, refs: [{ kind: "thing", id: r.id }] },
+          { type: "thing.second", subject: { kind: "thing", id: r.id }, payload: { n: 2 }, refs: [{ kind: "thing", id: r.id }] },
+        ],
+        additionalAudits: (_r, eventId, traceId) => [
+          { action: "extra.action", targetKind: "thing", targetId: "extra_1", reason: `linked:${String(eventId)}:${traceId}` },
+        ],
+      },
+      () => ({ id: "thing_1" }),
+    );
+    expect(out).toEqual({ id: "thing_1" });
+    expect(state.events.map((e) => e.type)).toEqual(["thing.first", "thing.second"]);
+    expect(state.events[0].traceId).toBe(state.events[1].traceId);
+    expect(state.events[0].traceId).toBe(state.audits[0].traceId);
+    expect(state.audits.map((a) => a.action)).toEqual(["primary.action", "extra.action"]);
+    expect(state.audits.every((a) => a.eventId === "event_test_1")).toBe(true);
+    expect(state.audits.every((a) => a.traceId === state.events[0].traceId)).toBe(true);
+    expect(state.audits[1]).toMatchObject({
+      targetId: "extra_1",
+      onBehalfOf: HUMAN_ATTR.onBehalfOf,
+      recordedBy: HUMAN_ATTR.recordedBy,
+      delegationRef: HUMAN_ATTR.delegationRef,
+    });
+  });
+
+  it("runAuditedControlTx rolls back business writes, all events and extra audits when a later audit fails", () => {
+    const state = {
+      events: [] as GovernanceEventEntry[],
+      audits: [] as GovernanceAuditEntry[],
+      business: null as string | null,
+      rolledBack: 0,
+      auditCalls: 0,
+    };
+    const storage: GovernanceControlStorage = {
+      runControlTx<T>(fn: () => T): T {
+        const e0 = state.events.length;
+        const a0 = state.audits.length;
+        const b0 = state.business;
+        try {
+          return fn();
+        } catch (err) {
+          state.events.length = e0;
+          state.audits.length = a0;
+          state.business = b0;
+          state.rolledBack += 1;
+          throw err;
+        }
+      },
+      appendEvent(params) {
+        state.events.push(params);
+        return { eventId: `evt_${state.events.length}` };
+      },
+      appendAudit(params) {
+        state.auditCalls += 1;
+        if (state.auditCalls === 2) throw new Error("second audit failed");
+        state.audits.push(params);
+        return { auditId: `aud_${state.audits.length}` };
+      },
+    };
+    expect(() =>
+      runAuditedControlTx(
+        storage,
+        {
+          attr: HUMAN_ATTR,
+          audit: () => ({ action: "first", targetKind: "x", targetId: "x", reason: "first" }),
+          events: () => [
+            { type: "x.first", subject: { kind: "x", id: "x" }, payload: {}, refs: [{ kind: "x", id: "x" }] },
+            { type: "x.second", subject: { kind: "x", id: "x" }, payload: {}, refs: [{ kind: "x", id: "x" }] },
+          ],
+          additionalAudits: () => [{ action: "second", targetKind: "x", targetId: "x", reason: "second" }],
+        },
+        () => {
+          state.business = "written";
+          return { id: "x" };
+        },
+      ),
+    ).toThrow("second audit failed");
+    expect(state.business).toBeNull();
+    expect(state.events).toHaveLength(0);
+    expect(state.audits).toHaveLength(0);
+    expect(state.rolledBack).toBe(1);
+  });
+});
+
+describe("live engine equivalence after remaining kernel adoption", () => {
+  const liveFakeCtx = {
+    on: () => () => {},
+    get: () => undefined,
+    webServer: { register: () => () => {} },
+    logger: { info() {}, warn() {}, error() {} },
+  };
+  type LiveAudit = Record<string, any>;
+  type LiveEvent = Record<string, any>;
+  function startEngine(tag: string) {
+    const dir = mkdtempSync(join(tmpdir(), `sf-w3-kernel-adopt-${tag}-`));
+    const handle = applyForTest(liveFakeCtx as never, { dataDir: dir, aiWorkerEnabled: false });
+    cleanup.push(() => {
+      try {
+        handle.dispose();
+      } catch {
+        /* best effort */
+      }
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 80 });
+      } catch {
+        /* best effort on Windows */
+      }
+    });
+    return { dir, engine: handle.engine };
+  }
+  function readControl(dir: string) {
+    const db = new DatabaseSync(join(dir, "control.sqlite"), { readOnly: true });
+    return {
+      db,
+      audits(action: string, decision: "allow" | "deny" = "allow"): LiveAudit[] {
+        return db.prepare(
+          "SELECT action, actor_kind, actor_id, target_kind, target_id, decision, reason, trace_id, event_id, on_behalf_of, recorded_by, delegation_ref FROM sf_audit WHERE action = ? AND decision = ? ORDER BY rowid",
+        ).all(action, decision) as LiveAudit[];
+      },
+      events(): LiveEvent[] {
+        return db.prepare("SELECT seq, event_id, type, trace, actor, subject, payload FROM sf_events ORDER BY seq").all() as LiveEvent[];
+      },
+    };
+  }
+  const traceIdOf = (event: LiveEvent): string => {
+    try {
+      return String((JSON.parse(String(event.trace)) as { trace_id?: unknown }).trace_id ?? "");
+    } catch {
+      return "";
+    }
+  };
+  function expectAuditEventTrace(
+    control: ReturnType<typeof readControl>,
+    audit: LiveAudit,
+    expectedTypes: readonly string[],
+  ): void {
+    const events = control.events().filter((e) => traceIdOf(e) === String(audit.trace_id));
+    expect(events.map((e) => e.type)).toEqual(expectedTypes);
+    expect(audit.event_id).toBe(events[0].event_id);
+    expect(audit.recorded_by).toBeTruthy();
+  }
+
+  it("routes KR definition, proposal, delivery, withdraw, reject, accept, reopen, reverify and retire tx through the kernel with equal trails", () => {
+    const { dir, engine: e } = startEngine("kr");
+    const def = (over: Record<string, unknown> = {}) => ({
+      title: "W3 内核 KR",
+      deliverable: "一份可核验的交付文件链接",
+      visibleOutcome: "可打开的页面",
+      acceptance: "Owner 打开链接确认内容完整",
+      requiredKinds: ["link"],
+      ...over,
+    });
+    const proj = e.createProject({ name: "W3 内核 KR 项目", type: "code" }, "owner");
+    expect(proj.ok).toBe(true);
+    if (!proj.ok) return;
+    const pkey = proj.data.key;
+    try {
+      const noFlag = e.createKeyResult({ projectKey: pkey, ...def(), actorId: "owner" });
+      expect(noFlag).toMatchObject({ ok: false, code: "HUMAN_GATE_REQUIRED" });
+      const bot = e.createKeyResult({ projectKey: pkey, ...def(), actorId: "bot_w3", actorKind: "bot", humanApprovalVerified: true });
+      expect(bot).toMatchObject({ ok: false, code: "HUMAN_GATE_REQUIRED" });
+      const tool = e.createKeyResult({
+        projectKey: pkey, ...def(), actorId: "owner", actorKind: "human", humanApprovalVerified: true,
+        attribution: { actorKind: "human", actorId: "owner", onBehalfOf: "human:owner", recordedBy: "tool:fake_create", delegationRef: "human_gate:project.kr.create" },
+      });
+      expect(tool).toMatchObject({ ok: false, code: "HUMAN_GATE_REQUIRED" });
+      const missing = e.createKeyResult({
+        projectKey: pkey, ...def(), actorId: "owner", actorKind: "human", humanApprovalVerified: true,
+        attribution: { actorKind: "human", actorId: "owner", onBehalfOf: "", recordedBy: "panel:human_gate", delegationRef: "human_gate:project.kr.create" },
+      });
+      expect(missing).toMatchObject({ ok: false, code: "POLICY_DENIED" });
+      expect(e.listKeyResultProposals(pkey).data).toHaveLength(0);
+
+      const control = readControl(dir);
+      try {
+        const createAudit = control.audits("project.kr.create", "allow")[0];
+        expect(createAudit).toBeUndefined();
+        const created = e.createKeyResult({ projectKey: pkey, ...def(), actorId: "owner", actorKind: "human", humanApprovalVerified: true });
+        expect(created.ok).toBe(true);
+        if (!created.ok) return;
+        const krId = created.data.krId;
+
+        const createdAudit = control.audits("project.kr.create", "allow").at(-1)!;
+        expect(createdAudit).toMatchObject({
+          actor_kind: "human", actor_id: "owner", on_behalf_of: "human:owner",
+          recorded_by: "panel:human_gate", delegation_ref: "human_gate:project.kr.create",
+          target_kind: "key_result", target_id: krId, decision: "allow",
+        });
+        expectAuditEventTrace(control, createdAudit, ["project.kr_created"]);
+        const denyCreate = control.audits("project.kr.create", "deny");
+        expect(denyCreate.length).toBeGreaterThanOrEqual(3);
+        expect(denyCreate.some((a) => String(a.reason).includes("ATTRIBUTION_INCOMPLETE"))).toBe(true);
+
+        // bot proposal → owner approval emits two events on one trace; audit points at the first.
+        const proposed = e.proposeKeyResult({
+          projectKey: pkey, krId, baseVersion: 1, ...def({ title: "W3 内核 KR v2 提案" }),
+          actorId: "bot_pm_w3", actorKind: "bot", proposedByKind: "bot",
+        });
+        expect(proposed.ok).toBe(true);
+        if (!proposed.ok) return;
+        const approved = e.approveKeyResultProposal({
+          proposalId: proposed.data.proposalId, actorId: "owner", actorKind: "human", humanApprovalVerified: true,
+        });
+        expect(approved.ok).toBe(true);
+        if (!approved.ok) return;
+        const approveAudit = control.audits("project.kr.approve", "allow").at(-1)!;
+        expectAuditEventTrace(control, approveAudit, ["project.kr_proposal_approved", "project.kr_definition_edited"]);
+        let version = approved.data.keyResult.version;
+
+        const edited = e.updateKeyResultDefinition({
+          krId, projectKey: pkey, baseVersion: version, edits: { title: "W3 内核 KR 直接编辑" },
+          actorId: "owner", actorKind: "human", humanApprovalVerified: true,
+        });
+        expect(edited.ok).toBe(true);
+        if (!edited.ok) return;
+        version = edited.data.version;
+        expectAuditEventTrace(control, control.audits("project.kr.update", "allow").at(-1)!, ["project.kr_definition_edited"]);
+
+        const link = "https://example.com/w3-kernel/kr-evidence";
+        const sub1 = e.submitKeyResultDelivery({ projectKey: pkey, krId, kind: "link", target: link, note: "first", actorId: "owner", humanApprovalVerified: true });
+        expect(sub1.ok).toBe(true);
+        if (!sub1.ok) return;
+        const d1 = sub1.data.delivery.deliveryId;
+        expectAuditEventTrace(control, control.audits("project.kr_delivery.submit", "allow").at(-1)!, [
+          "project.kr_delivery_submitted", "project.kr_delivery_verified",
+        ]);
+
+        const withdrawn = e.withdrawKeyResultDelivery({ deliveryId: d1, actorId: "owner", humanApprovalVerified: true });
+        expect(withdrawn.ok).toBe(true);
+        expect(withdrawn.ok && withdrawn.data.delivery.lifecycle).toBe("withdrawn");
+        expectAuditEventTrace(control, control.audits("project.kr_delivery.withdraw", "allow").at(-1)!, ["project.kr_delivery_withdrawn"]);
+
+        const sub2 = e.submitKeyResultDelivery({ projectKey: pkey, krId, kind: "link", target: link, note: "second", actorId: "owner", humanApprovalVerified: true });
+        expect(sub2.ok).toBe(true);
+        if (!sub2.ok) return;
+        const d2 = sub2.data.delivery.deliveryId;
+        const rejected = e.rejectKeyResultDelivery({ krId, deliveryId: d2, actorId: "owner", note: "需要补充证据", humanApprovalVerified: true });
+        expect(rejected.ok).toBe(true);
+        const rejAudit = control.audits("project.kr_delivery.reject", "allow").at(-1)!;
+        expect(rejAudit.reason).toBeTruthy();
+        expectAuditEventTrace(control, rejAudit, ["project.kr_delivery_rejected"]);
+
+        const sub3 = e.submitKeyResultDelivery({ projectKey: pkey, krId, kind: "link", target: link, note: "third", actorId: "owner", humanApprovalVerified: true });
+        expect(sub3.ok).toBe(true);
+        if (!sub3.ok) return;
+        const d3 = sub3.data.delivery.deliveryId;
+        const accepted = e.acceptKeyResultDelivery({ krId, deliveryId: d3, actorId: "owner", note: "验收通过", humanApprovalVerified: true });
+        expect(accepted.ok).toBe(true);
+        expect(accepted.ok && accepted.data.achieved).toBe(true);
+        expectAuditEventTrace(control, control.audits("project.kr_delivery.accept", "allow").at(-1)!, [
+          "project.kr_delivery_accepted", "project.kr_achieved",
+        ]);
+
+        const reopened = e.reopenKeyResult({ krId, actorId: "owner", note: "重新开启", humanApprovalVerified: true });
+        expect(reopened.ok).toBe(true);
+        expectAuditEventTrace(control, control.audits("project.kr.reopen", "allow").at(-1)!, ["project.kr_reopened"]);
+
+        const reverified = e.reverifyKeyResultDelivery({ deliveryId: d3, actorId: "owner", humanApprovalVerified: true });
+        expect(reverified.ok).toBe(true);
+        expect(reverified.ok && reverified.data.changed).toBe(false);
+        expectAuditEventTrace(control, control.audits("project.kr_delivery.reverify", "allow").at(-1)!, ["project.kr_delivery_verified"]);
+
+        const retired = e.retireKeyResult({ krId, actorId: "owner", note: "退役", humanApprovalVerified: true });
+        expect(retired.ok).toBe(true);
+        expectAuditEventTrace(control, control.audits("project.kr.retire", "allow").at(-1)!, ["project.kr_retired"]);
+      } finally {
+        control.db.close();
+      }
+    } finally {
+      /* cleanup pushed by startEngine */
+    }
+  });
+
+  it("routes function publish/rollback/revision-edit tx through kernel, preserving gate denials and audit/event equivalence", () => {
+    const { dir, engine: e } = startEngine("functions");
+    const created = e.createFunction({
+      slug: "w3-kernel-rollback-probe",
+      name: "W3 内核回滚探针",
+      summary: "验证回滚 CAS、边界恢复与审计",
+      status: "published",
+      covers: ["v1覆盖"],
+      doesNotCover: ["v1排除"],
+      body: "回滚探针 v1 正文：先规划分镜节奏与镜头语言。",
+    }, "owner");
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const fnId = created.data.functionId;
+    const v1 = created.data.currentRevisionId!;
+    const draft = e.createFunctionRevisionDraft(fnId, {
+      body: "回滚探针 v2 正文：先规划分镜节奏与镜头语言并补充复核。",
+      whyChange: "v2 发布",
+      predictionJson: { expectedImpact: "提升一致性", metrics: ["成功率"] },
+      covers: ["v2覆盖"],
+      doesNotCover: ["v2排除"],
+    }, "owner");
+    expect(draft.ok).toBe(true);
+    if (!draft.ok) return;
+    const v2 = draft.data.revisionId;
+    expect(e.addFunctionCase(fnId, {
+      kind: "golden", sourceKind: "manual", title: "分镜",
+      expectedBehavior: "先规划分镜节奏与镜头语言", avoidBehavior: "",
+    }, "owner").ok).toBe(true);
+    for (let i = 0; i < 3; i += 1) {
+      expect(e.recordFunctionOutcome(fnId, true, "live ok", "owner", { actorKind: "human" }).ok).toBe(true);
+      expect(e.recordFunctionOutcome(fnId, true, "candidate ok", "owner", { actorKind: "human", revisionId: v2 }).ok).toBe(true);
+    }
+
+    const control = readControl(dir);
+    try {
+      const outcomeAudit = control.audits("function.outcome.record", "allow").at(-1)!;
+      expect(outcomeAudit).toMatchObject({ actor_kind: "human", actor_id: "owner", target_kind: "function", target_id: fnId });
+      expectAuditEventTrace(control, outcomeAudit, ["function.outcome_recorded"]);
+
+      const bot = e.publishFunctionRevision(v2, "worker:fake", undefined, { actorKind: "worker", humanApprovalVerified: true });
+      expect(bot).toMatchObject({ ok: false, code: "HUMAN_GATE_REQUIRED" });
+      const botDeny = control.audits("function.revision.publish", "deny").at(-1)!;
+      expect(botDeny).toMatchObject({
+        actor_kind: "worker", actor_id: "worker:fake", target_kind: "function_revision", target_id: v2,
+        reason: "职能发布生效属于不可代人门，禁止 AI 或非人类主体签发上线",
+      });
+      const tool = e.publishFunctionRevision(v2, "owner", undefined, {
+        humanApprovalVerified: true,
+        attribution: { actorKind: "human", actorId: "owner", onBehalfOf: "human:owner", recordedBy: "tool:fake_publish", delegationRef: "human_gate:function.publish" },
+      });
+      expect(tool).toMatchObject({ ok: false, code: "HUMAN_GATE_REQUIRED" });
+      expect(control.audits("function.revision.publish", "deny").at(-1)).toMatchObject({
+        recorded_by: "tool:fake_publish", actor_id: "owner", reason: "职能发布生效属于不可代人门，禁止 AI 或非人类主体签发上线",
+      });
+      const denyCountBeforeIncomplete = control.audits("function.revision.publish", "deny").length;
+      const incomplete = e.publishFunctionRevision(v2, "owner", undefined, {
+        humanApprovalVerified: true,
+        attribution: { actorKind: "human", actorId: "owner", onBehalfOf: "", recordedBy: "panel:human_gate", delegationRef: "human_gate:function.publish" },
+      });
+      expect(incomplete).toMatchObject({ ok: false, code: "POLICY_DENIED" });
+      expect(control.audits("function.revision.publish", "deny").length).toBe(denyCountBeforeIncomplete);
+      expect(e.getFunctionDetail(fnId).data.currentRevisionId).toBe(v1);
+
+      // Legacy panel callers without an explicit flag keep working for these three function gates.
+      const published = e.publishFunctionRevision(v2, "owner");
+      expect(published.ok).toBe(true);
+      const publishAudit = control.audits("function.revision.publish", "allow").at(-1)!;
+      expect(publishAudit).toMatchObject({
+        actor_kind: "human", actor_id: "owner", target_kind: "function_revision", target_id: v2,
+        reason: "owner_published_rev_2", recorded_by: "panel:human_gate", delegation_ref: "human_gate:function.publish",
+        on_behalf_of: "human:owner",
+      });
+      expectAuditEventTrace(control, publishAudit, ["function.revision_published"]);
+
+      const botRb = e.rollbackFunctionRevision(fnId, v1, v2, "回滚到 v1", "worker:fake", { actorKind: "worker", humanApprovalVerified: true });
+      expect(botRb).toMatchObject({ ok: false, code: "HUMAN_GATE_REQUIRED" });
+      expect(control.audits("function.revision.rollback", "deny").at(-1)).toMatchObject({
+        actor_kind: "worker", actor_id: "worker:fake", target_kind: "function_revision", target_id: v1,
+        reason: "职能版本回滚属于不可代人门，禁止 AI 或非人类主体执行",
+      });
+      const rbDenyBefore = control.audits("function.revision.rollback", "deny").length;
+      const rbIncomplete = e.rollbackFunctionRevision(fnId, v1, v2, "回滚", "owner", {
+        humanApprovalVerified: true,
+        attribution: { actorKind: "human", actorId: "owner", onBehalfOf: "human:owner", recordedBy: "panel:human_gate", delegationRef: "" },
+      });
+      expect(rbIncomplete).toMatchObject({ ok: false, code: "POLICY_DENIED" });
+      expect(control.audits("function.revision.rollback", "deny").length).toBe(rbDenyBefore);
+
+      const rolled = e.rollbackFunctionRevision(fnId, v1, v2, "v2 回归异常，恢复 v1", "owner");
+      expect(rolled.ok).toBe(true);
+      const rbAudit = control.audits("function.revision.rollback", "allow").at(-1)!;
+      expect(rbAudit).toMatchObject({
+        actor_kind: "human", actor_id: "owner", target_kind: "function_revision", target_id: v1,
+        reason: "owner_rollback:v2 回归异常，恢复 v1", delegation_ref: "human_gate:function.rollback", on_behalf_of: "human:owner",
+      });
+      expectAuditEventTrace(control, rbAudit, ["function.revision_rolled_back"]);
+
+      const v3d = e.createFunctionRevisionDraft(fnId, {
+        body: "回滚探针 v3 草稿：待编辑。", whyChange: "v3", predictionJson: { expectedImpact: "x", metrics: ["y"] },
+      }, "owner");
+      expect(v3d.ok).toBe(true);
+      if (!v3d.ok) return;
+      const edited = e.updateFunctionRevisionDraft(v3d.data.revisionId, { body: "回滚探针 v3 草稿：已编辑完成。" }, "owner");
+      expect(edited.ok).toBe(true);
+      const editAudit = control.audits("function.revision.edit", "allow").at(-1)!;
+      expect(editAudit).toMatchObject({
+        actor_kind: "human", actor_id: "owner", target_kind: "function_revision", target_id: v3d.data.revisionId,
+        reason: "human_draft_edit", recorded_by: "panel:functions",
+      });
+      expectAuditEventTrace(control, editAudit, ["function.revision_edited"]);
+    } finally {
+      control.db.close();
+    }
+  });
+
+  it("routes memory admission, snooze and destructive intent tx through kernel with multi-audit equivalence", () => {
+    const { dir, engine: e } = startEngine("admission");
+    const proposeReady = (scope: string, title: string, body: string) => {
+      const r = e.proposeEvolutionItem({
+        scopeId: scope, kind: "lesson", title, body,
+        proposedBy: "worker:w3-kernel", proposerKind: "worker", autoPreflight: true,
+      });
+      expect(r.ok).toBe(true);
+      if (!r.ok) throw new Error(r.message);
+      expect(r.data.readyState).toBe("ready");
+      return r.data;
+    };
+    const p1 = proposeReady("w3内核准入甲", "提案甲：先查证再下结论", "原始正文甲：遇到不确定的技术问题，先查证权威资料再下结论，不要把猜测当成事实，也不要把过时经验直接套用到新版本。");
+    const denied = e.adoptEvolutionProposal({ proposalId: p1.proposalId, actorId: "bot_w3", actorKind: "bot", humanApprovalVerified: true });
+    expect(denied).toMatchObject({ ok: false, code: "HUMAN_GATE_REQUIRED" });
+    const p2 = proposeReady("w3内核准入乙", "提案乙：先核对官方文档", "原始正文乙：纯技术条目应先核对官方文档与版本边界，确认输入输出约束与异常路径，再决定是否值得作为长期记忆入库。");
+    const adopted = e.adoptEvolutionProposal({ proposalId: p1.proposalId, actorId: "owner" });
+    expect(adopted.ok).toBe(true);
+    if (!adopted.ok) return;
+    const rejected = e.rejectEvolutionProposal({ proposalId: p2.proposalId, reason: "证据不足", actorId: "owner" });
+    expect(rejected.ok).toBe(true);
+    const p3 = proposeReady("w3内核准入丙", "提案丙：稍后再议", "原始正文丙：这条提案用于验证稍后处理的四格审计留痕与单事务行为，只需稍后再次查看即可，不需要立即采纳。");
+    const snoozed = e.snoozeEvolutionProposal({ proposalId: p3.proposalId, reason: "稍后处理", actorId: "owner" });
+    expect(snoozed.ok).toBe(true);
+    const bot = e.createBot({ name: "W3 内核记忆 BOT" }, "owner");
+    expect(bot.ok).toBe(true);
+    if (!bot.ok) return;
+    const mem = e.writeMemory({
+      botId: bot.data.botId, kind: "lesson", title: "待遗忘的记忆",
+      body: "这条记忆仅用于验证破坏性意向的创建与裁决审计。", aiVisible: true,
+      createdByKind: "bot", createdById: bot.data.botId,
+    });
+    expect(mem.ok).toBe(true);
+    if (!mem.ok) return;
+    const createdIntent = e.createDestructiveIntent({ subjectId: mem.data.entry.entryId, reason: "清理过期记忆", requestedBy: "bot_w3", actorKind: "bot" });
+    expect(createdIntent.ok).toBe(true);
+    if (!createdIntent.ok) return;
+    const botDecide = e.decideDestructiveIntent({ intentId: createdIntent.data.intentId, decision: "reject", actorId: "bot_w3", actorKind: "bot" });
+    expect(botDecide).toMatchObject({ ok: false, code: "HUMAN_GATE_REQUIRED" });
+    const decided = e.decideDestructiveIntent({ intentId: createdIntent.data.intentId, decision: "reject", actorId: "owner", note: "暂不删除", humanApprovalVerified: true });
+    expect(decided.ok).toBe(true);
+
+    const control = readControl(dir);
+    try {
+      const adoptAudit = control.audits("evolution.adopt", "allow").at(-1)!;
+      expect(adoptAudit).toMatchObject({
+        actor_kind: "human", actor_id: "owner", target_kind: "admission", target_id: p1.proposalId,
+      });
+      const traceEvents = control.events().filter((ev) => traceIdOf(ev) === String(adoptAudit.trace_id));
+      expect(traceEvents.map((ev) => ev.type)).toEqual(["evolution.adopted"]);
+      const written = control.db.prepare(
+        "SELECT action, target_id, trace_id, event_id, on_behalf_of, recorded_by, delegation_ref FROM sf_audit WHERE action = 'memory.written' AND decision = 'allow' AND trace_id = ? ORDER BY rowid DESC LIMIT 1",
+      ).get(adoptAudit.trace_id) as LiveAudit;
+      expect(written.target_id).toBe(adopted.data.publishedEntryId);
+      expect(written.trace_id).toBe(adoptAudit.trace_id);
+      expect(written.event_id).toBe(adoptAudit.event_id);
+      expect(written.event_id).toBe(traceEvents[0].event_id);
+      expect(written.on_behalf_of).toBeTruthy();
+      expect(written.recorded_by).toBe("panel:evolution");
+      expect(written.delegation_ref).toBeNull();
+      const rejectAudit = control.audits("evolution.reject", "deny").at(-1)!;
+      expectAuditEventTrace(control, rejectAudit, ["evolution.rejected"]);
+      expect(rejectAudit.target_id).toBe(p2.proposalId);
+      const snoozeAudit = control.audits("evolution.snooze", "allow").at(-1)!;
+      expect(snoozeAudit).toMatchObject({ target_id: p3.proposalId, reason: "稍后处理", event_id: null });
+      expect(control.events().some((ev) => traceIdOf(ev) === String(snoozeAudit.trace_id))).toBe(false);
+      const intentAudit = control.audits("destructive.intent.create", "allow").at(-1)!;
+      expect(intentAudit).toMatchObject({ actor_kind: "bot", actor_id: "bot_w3", target_kind: "destructive_intent", target_id: createdIntent.data.intentId });
+      expectAuditEventTrace(control, intentAudit, ["destructive_intent.created"]);
+      const decidedAudit = control.audits("destructive.intent.decide", "deny").at(-1)!;
+      expect(decidedAudit).toMatchObject({ target_id: createdIntent.data.intentId, reason: "暂不删除", actor_kind: "human", actor_id: "owner" });
+      expectAuditEventTrace(control, decidedAudit, ["destructive_intent.decided"]);
+    } finally {
+      control.db.close();
+    }
+  });
+
+  it("rolls back a migrated KR delivery-withdraw transaction when the kernel audit write throws", () => {
+    const { dir, engine: e } = startEngine("rollback");
+    const proj = e.createProject({ name: "W3 回滚事务", type: "code" }, "owner");
+    expect(proj.ok).toBe(true);
+    if (!proj.ok) return;
+    const created = e.createKeyResult({
+      projectKey: proj.data.key, title: "回滚用 KR", deliverable: "可核验链接", visibleOutcome: "页面",
+      acceptance: "人工验收", requiredKinds: ["link"], actorId: "owner", humanApprovalVerified: true,
+    });
+    expect(created.ok).toBe(true);
+    if (!created.ok) return;
+    const sub = e.submitKeyResultDelivery({
+      projectKey: proj.data.key, krId: created.data.krId, kind: "link",
+      target: "https://example.com/w3-kernel/rollback", actorId: "owner", humanApprovalVerified: true,
+    });
+    expect(sub.ok).toBe(true);
+    if (!sub.ok) return;
+    const deliveryId = sub.data.delivery.deliveryId;
+    const storage = (e as unknown as {
+      storage: { appendAudit: (p: Record<string, unknown>) => unknown };
+    }).storage;
+    const original = storage.appendAudit;
+    let injected = false;
+    storage.appendAudit = (p: Record<string, unknown>) => {
+      if (!injected && p.action === "project.kr_delivery.withdraw") {
+        injected = true;
+        throw new Error("injected audit write failure");
+      }
+      return original.call(storage, p);
+    };
+    try {
+      const before = readControl(dir);
+      const counts = (c: ReturnType<typeof readControl>) => ({
+        events: Number((c.db.prepare("SELECT COUNT(*) AS n FROM sf_events").get() as { n: number }).n),
+        audits: Number((c.db.prepare("SELECT COUNT(*) AS n FROM sf_audit").get() as { n: number }).n),
+      });
+      const c0 = counts(before);
+      before.db.close();
+      const failed = e.withdrawKeyResultDelivery({ deliveryId, actorId: "owner", humanApprovalVerified: true });
+      expect(injected).toBe(true);
+      expect(failed).toMatchObject({ ok: false, code: "KR_WITHDRAW_FAILED" });
+      expect(failed.ok ? "" : failed.message).toContain("injected audit write failure");
+      const after = readControl(dir);
+      try {
+        expect(counts(after)).toEqual(c0);
+        expect(e.getKeyResultDelivery(deliveryId).data?.lifecycle).toBe("submitted");
+        expect(e.getKeyResult(created.data.krId).data?.lifecycle).toBe("pending_acceptance");
+      } finally {
+        after.db.close();
+      }
+    } finally {
+      storage.appendAudit = original;
+    }
+  });
+});
+
 describe("assertHumanGate (fail-closed, deny-audited)", () => {
   it("passes only a verified human with all four slots and writes no audit by itself", () => {
     const { storage, state } = createAuditedStorage();
