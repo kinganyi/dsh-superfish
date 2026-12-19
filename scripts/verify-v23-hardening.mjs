@@ -7,7 +7,7 @@
  *  1. `DirLock` 0-byte corrupt lock grace-period reclamation + `.reap-claim.lock` mutual exclusion.
  *  2. `VersionedFileStore` optimistic concurrency (`OptimisticLockError`) + symlink/junction escape block.
  *  3. `canonicalJson` omits object `undefined` + `sf_events` hash-chain zero broken links + composite secret redaction.
- *  4. `preview-server.mjs` refuses live production data directory by default (`EXIT 2`) without `--allow-live-write`.
+ *  4. `preview-server.mjs` only accepts isolated synthetic preview dirs; production/default targets and the removed `--allow-live-write` flag exit 2.
  *  5. Isolated `os.tmpdir()` copy of real production `control.sqlite` + `memory.sqlite`: Control v2->v3 & Memory v1->v2
  *     migration + full `sf_events` hash-chain verification (>=32,743 events) + `foreign_key_check=0` + `integrity_check=ok`
  *     with zero production directory mutation.
@@ -311,8 +311,8 @@ await test("3. canonicalJson skips object undefined + sf_events chain intact + c
   }
 });
 
-// ── 4. preview-server.mjs refuses direct connection to production data dir (EXIT 2)
-await test("4. preview-server.mjs defaults to refusing live production dir (EXIT 2)", () => {
+// ── 4. preview-server.mjs only accepts isolated synthetic preview dirs (EXIT 2 otherwise)
+await test("4. preview-server.mjs refuses live production dir and removed --allow-live-write (EXIT 2)", () => {
   const prodDir = resolveProdDataDir();
   const prodLock = join(prodDir, ".superfish.lock");
   const lockBefore = snapFile(prodLock);
@@ -328,7 +328,9 @@ await test("4. preview-server.mjs defaults to refusing live production dir (EXIT
   });
   assert.equal(resDefault.status, 2, `Expected EXIT 2 for default prod dir, got ${resDefault.status}: ${resDefault.stderr}`);
   assert.ok(
-    resDefault.stderr.includes("安全拦截") && resDefault.stderr.includes("--allow-live-write"),
+    resDefault.stderr.includes("安全拦截")
+      && resDefault.stderr.includes("只允许打开隔离的合成试读目录")
+      && resDefault.stderr.includes("--allow-live-write 不再受支持"),
     `Expected Chinese safety warning in stderr, got: ${resDefault.stderr}`,
   );
 
