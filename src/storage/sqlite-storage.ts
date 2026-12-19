@@ -908,6 +908,7 @@ export class SqliteStorage implements StoragePort {
   acquireBotWriter(botId: string, sessionUid: string, ttlMs?: number) { return this.m2.acquireBotWriter(botId, sessionUid, ttlMs); }
   transferBotWriter(botId: string, fromSessionUid: string, toSessionUid: string, reason: string, ttlMs?: number) { return this.m2.transferBotWriter(botId, fromSessionUid, toSessionUid, reason, ttlMs); }
   takeoverBotWriter(botId: string, toSessionUid: string, reason: string, force?: boolean, ttlMs?: number) { return this.m2.takeoverBotWriter(botId, toSessionUid, reason, force, ttlMs); }
+  releaseBotWriter(botId: string, fromSessionUid: string, reason: string) { return this.m2.releaseBotWriter(botId, fromSessionUid, reason); }
   mountBotFunction(botId: string, functionId: string, note: string, actorId: string) { return this.m2.mountBotFunction(botId, functionId, note, actorId); }
   unmountBotFunction(botId: string, functionId: string, actorId: string) { return this.m2.unmountBotFunction(botId, functionId, actorId); }
   listFunctions(filter?: Parameters<M2BotsFunctionsStore["listFunctions"]>[0]) { return this.m2.listFunctions(filter); }
