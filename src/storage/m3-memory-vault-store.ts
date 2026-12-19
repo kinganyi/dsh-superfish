@@ -84,6 +84,7 @@ import {
   decodeVaultBytes,
   encodeVaultText,
   isValidUtf8String,
+  joinFrontmatterPrefixWithBody,
   splitFrontmatterRaw,
   toLfText,
   validateVaultRelPath,
@@ -108,6 +109,55 @@ import {
 function toVaultRelativePath(storageRel: string): string {
   const norm = storageRel.replace(/\\/g, "/").replace(/^\/+/, "");
   return norm.startsWith("vault/") ? norm.slice("vault/".length) : norm;
+}
+
+type InjectScopeBucket = "bot" | "session" | "project";
+
+/**
+ * Splits the single inject memory budget across the scopes that are actually in play.
+ *
+ * BUG-R10 root cause: `ORDER BY CASE scope_kind WHEN 'bot' THEN 0 ... END LIMIT maxMem`
+ * lets a BOT with >= maxMem own memories occupy every seat, so project/session memories are
+ * never injected in `full` mode. Instead:
+ *  1. every non-empty active bucket gets one guaranteed seat while the budget allows
+ *     (tiny budgets prioritize project → session → bot);
+ *  2. remaining seats are handed out round-robin in project → bot → session order, so the
+ *     default five-seat budget yields project 2 / session 1 / bot 2 when all three have
+ *     eligible memories (the quota suggested by the audit);
+ *  3. a bucket with fewer candidates than its allowance spills unused seats to the others,
+ *     and the total allocated never exceeds `maxMem`.
+ */
+function allocateInjectQuota(
+  maxMem: number,
+  activeScopes: readonly InjectScopeBucket[],
+  availability: Readonly<Record<InjectScopeBucket, number>>,
+): Record<InjectScopeBucket, number> {
+  const quota: Record<InjectScopeBucket, number> = { bot: 0, session: 0, project: 0 };
+  let remaining = Math.max(0, Math.floor(maxMem));
+  if (remaining <= 0) return quota;
+
+  for (const scope of ["project", "session", "bot"] as const) {
+    if (remaining <= 0) break;
+    if (!activeScopes.includes(scope)) continue;
+    if (availability[scope] <= quota[scope]) continue;
+    quota[scope] += 1;
+    remaining -= 1;
+  }
+
+  const rotation: readonly InjectScopeBucket[] = ["project", "bot", "session"];
+  while (remaining > 0) {
+    let progressed = false;
+    for (const scope of rotation) {
+      if (remaining <= 0) break;
+      if (!activeScopes.includes(scope)) continue;
+      if (quota[scope] >= availability[scope]) continue;
+      quota[scope] += 1;
+      remaining -= 1;
+      progressed = true;
+    }
+    if (!progressed) break;
+  }
+  return quota;
 }
 
 interface ScopeNameCache {
@@ -2454,8 +2504,9 @@ export class M3MemoryVaultStore {
       newText = decoded.eol === "crlf" ? inputLf.replace(/\n/g, "\r\n") : inputLf;
     } else {
       const split = splitFrontmatterRaw(decoded.text);
-      const newBody = decoded.eol === "crlf" ? inputLf.replace(/\n/g, "\r\n") : inputLf;
-      newText = split.prefix + newBody;
+      // BUG-R9: never concatenate the body directly onto the closing fence. The helper inserts a
+      // missing EOL (in the prefix's own LF/CRLF style) before `encodeVaultText` re-applies EOL.
+      newText = joinFrontmatterPrefixWithBody(split.prefix, inputLf);
     }
     const newBuf = encodeVaultText(newText, decoded.hasBom, decoded.eol);
     const newSha = sha256Hex(newBuf);
@@ -3049,6 +3100,18 @@ export class M3MemoryVaultStore {
     }
 
     const rootFp = this.ensureDefaultVaultRoot();
+    // BUG-R9 (Windows casing): vault identity is case-insensitive, exactly like createVaultDoc.
+    // Resolve every incoming path against the canonical `vault_doc.rel_path` BEFORE snapshotting
+    // or writing. Otherwise `note.md` misses an existing indexed `Note.md`, overwrites the same
+    // NTFS file and is recorded as "new" — rollback would then delete the user's original file.
+    const canonicalFiles = validatedFiles.map((item) => {
+      const existing = this.memoryDb
+        .prepare("SELECT rel_path FROM vault_doc WHERE root_fingerprint = ? AND lower(rel_path) = lower(?) LIMIT 1")
+        .get(rootFp, item.cleanRel);
+      if (!existing) return item;
+      const canonicalRel = String(existing.rel_path);
+      return { ...item, cleanRel: canonicalRel, storageRel: `vault/${canonicalRel}` };
+    });
     const batchId = nextId("vaultBatch");
     const now = nowIso();
     const createdFiles: string[] = [];
@@ -3070,14 +3133,14 @@ export class M3MemoryVaultStore {
       }
     >();
 
-    for (const item of validatedFiles) {
+    for (const item of canonicalFiles) {
       const { cleanRel } = item;
       if (preWriteSnapshots.has(cleanRel)) continue;
       const existingDoc = this.memoryDb
         .prepare(
           `SELECT doc_id, current_version, title, ai_visible, observed_sha256, observed_size
            FROM vault_doc
-           WHERE root_fingerprint = ? AND rel_path = ?`,
+           WHERE root_fingerprint = ? AND lower(rel_path) = lower(?)`,
         )
         .get(rootFp, cleanRel);
       if (existingDoc) {
@@ -3110,7 +3173,7 @@ export class M3MemoryVaultStore {
     // the disk still matches its DB-observed hash (external edits make ingest fail, never clobber).
     // Brand-new paths keep legacy overwrite semantics via the current on-disk hash (or null = absent).
     const expectedByRel = new Map<string, string | null>();
-    for (const item of validatedFiles) {
+    for (const item of canonicalFiles) {
       const prevBuffer = this.vaultFiles.readBuffer(item.cleanRel);
       const snap = preWriteSnapshots.get(item.cleanRel);
       if (prevBuffer !== null) {
@@ -3129,7 +3192,7 @@ export class M3MemoryVaultStore {
     }> = [];
 
     try {
-      const prepared = validatedFiles.map((item) => {
+      const prepared = canonicalFiles.map((item) => {
         const prevBuffer = this.vaultFiles.readBuffer(item.cleanRel);
         const existedBefore = prevBuffer !== null;
         const writeRes = this.vaultFiles.write(item.cleanRel, item.content, {
@@ -3155,7 +3218,9 @@ export class M3MemoryVaultStore {
       inImmediateTx(this.memoryDb, () => {
         for (const item of prepared) {
           const prev = this.memoryDb
-            .prepare("SELECT doc_id, current_version FROM vault_doc WHERE root_fingerprint = ? AND rel_path = ?")
+            .prepare(
+              "SELECT doc_id, current_version FROM vault_doc WHERE root_fingerprint = ? AND lower(rel_path) = lower(?) LIMIT 1",
+            )
             .get(rootFp, item.cleanRel);
           const docId = prev ? String(prev.doc_id) : nextId("vaultDoc");
           const nextVer = prev ? Number(prev.current_version) + 1 : 1;
@@ -3310,14 +3375,30 @@ export class M3MemoryVaultStore {
 
     // v3.1 rollback protection: never swallow later manual edits, trashed docs or external disk
     // changes. Only documents still exactly at the batch's version (and matching disk bytes) roll back.
-    const createdToDelete: Array<{ readonly docId: string; readonly relPath: string }> = [];
+    const createdToDelete: Array<{ readonly docId: string; readonly relPath: string; readonly batchSha256: string }> = [];
     for (const docId of createdDocIds) {
       const cur = this.memoryDb
         .prepare("SELECT rel_path, current_version, presence FROM vault_doc WHERE doc_id = ?")
         .get(docId);
       if (!cur || String(cur.presence) === "missing") continue;
       if (Number(cur.current_version ?? 0) !== 1) continue;
-      createdToDelete.push({ docId, relPath: String(cur.rel_path) });
+      const batchVer = this.memoryDb
+        .prepare("SELECT source_sha256 FROM vault_version WHERE doc_id = ? AND version = 1")
+        .get(docId);
+      if (!batchVer) continue;
+      const batchSha = String(batchVer.source_sha256);
+      // BUG-R9: never unlink a batch-created file whose on-disk bytes no longer match the bytes
+      // this batch wrote (e.g. the owner edited it externally before DB read-time sync ran).
+      // A missing file is safe to clean from the DB; a read error is treated as unknown -> keep.
+      let diskHash: string | null = null;
+      try {
+        const buf = this.vaultFiles.readBuffer(String(cur.rel_path));
+        diskHash = buf ? sha256Hex(buf) : null;
+      } catch {
+        continue;
+      }
+      if (diskHash !== null && diskHash !== batchSha) continue;
+      createdToDelete.push({ docId, relPath: String(cur.rel_path), batchSha256: batchSha });
     }
     const overwrittenToRestore: Array<{ readonly ov: OverwrittenVaultDocRecord; readonly batchSha256: string }> = [];
     for (const ov of overwrittenDocs) {
@@ -3341,18 +3422,18 @@ export class M3MemoryVaultStore {
       if (diskHash !== batchSha) continue;
       overwrittenToRestore.push({ ov, batchSha256: batchSha });
     }
-    const deletedCreatedPaths = new Set<string>();
+    const deletedCreatedPaths = new Map<string, string>();
 
     inImmediateTx(this.memoryDb, () => {
       // 1. Delete ONLY newly created docs belonging to this batch (`vault_tag` cascades too)
       for (const item of createdToDelete) {
-        const { docId, relPath } = item;
+        const { docId, relPath, batchSha256 } = item;
         this.memoryDb.prepare("DELETE FROM vault_fts WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_tag WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_link WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_version WHERE doc_id = ?").run(docId);
         this.memoryDb.prepare("DELETE FROM vault_doc WHERE doc_id = ?").run(docId);
-        deletedCreatedPaths.add(toVaultRelativePath(relPath));
+        deletedCreatedPaths.set(toVaultRelativePath(relPath), batchSha256);
       }
 
       // 2. Restore every pre-existing overwritten doc back to its pre-batch version, FTS & tags
@@ -3416,9 +3497,12 @@ export class M3MemoryVaultStore {
 
     // 4. Remove ONLY newly created disk files (guard against any overlap with overwritten files)
     const overwrittenPaths = new Set(overwrittenToRestore.map(({ ov }) => toVaultRelativePath(ov.relPath)));
-    for (const rel of deletedCreatedPaths) {
+    for (const [rel, batchSha256] of deletedCreatedPaths) {
       if (overwrittenPaths.has(rel)) continue;
       try {
+        // Re-check right before unlink: a disk edit between the DB transaction and here must win.
+        const curBuf = this.vaultFiles.readBuffer(rel);
+        if (curBuf !== null && sha256Hex(curBuf) !== batchSha256) continue;
         this.vaultFiles.remove(rel);
       } catch {
         // best-effort file removal after DB rollback
@@ -4527,22 +4611,43 @@ export class M3MemoryVaultStore {
     let selectedMemories: SelectedInjectMemory[] = [];
     const trimmedQuery = typeof params.query === "string" ? params.query.trim() : "";
 
-    // Unified SQL scope pushdown for both `bot-only` and `full` modes (empty & non-empty query)
-    const scopeClauses: string[] = ["(e.scope_kind = 'bot' AND e.scope_id = ?)"];
-    const scopeSqlParams: unknown[] = [params.botId];
+    type RankedInjectCandidate = {
+      readonly item: SelectedInjectMemory;
+      readonly score: number;
+      readonly updatedAt: string;
+      readonly bucket: InjectScopeBucket;
+    };
+    type ScopeBucketFilter = { readonly whereSql: string; readonly params: readonly unknown[] };
+
+    // Unified SQL scope pushdown for both `bot-only` and `full` modes (empty & non-empty query).
+    // BUG-R10: a single `ORDER BY scope ... LIMIT maxMem` let a BOT with >= maxMem own memories
+    // starve project/session scopes completely. Query each allowed scope bucket separately with
+    // the same active/ai_visible pushdown, then split the one bounded budget fairly in JS.
+    const bucketFilters: Partial<Record<InjectScopeBucket, ScopeBucketFilter>> = {
+      bot: {
+        whereSql: "e.status = 'active' AND e.ai_visible = 1 AND e.scope_kind = 'bot' AND e.scope_id = ?",
+        params: [params.botId],
+      },
+    };
+    const activeScopes: InjectScopeBucket[] = ["bot"];
     if (mode !== "bot-only") {
       if (cleanSessionUid.length > 0) {
-        scopeClauses.push("(e.scope_kind = 'session' AND e.scope_id = ?)");
-        scopeSqlParams.push(cleanSessionUid);
+        activeScopes.push("session");
+        bucketFilters.session = {
+          whereSql: "e.status = 'active' AND e.ai_visible = 1 AND e.scope_kind = 'session' AND e.scope_id = ?",
+          params: [cleanSessionUid],
+        };
       }
       if (projectScopeIds.size > 0) {
         const ids = [...projectScopeIds];
         const placeholders = ids.map(() => "?").join(", ");
-        scopeClauses.push(`(e.scope_kind = 'project' AND e.scope_id IN (${placeholders}))`);
-        scopeSqlParams.push(...ids);
+        activeScopes.push("project");
+        bucketFilters.project = {
+          whereSql: `e.status = 'active' AND e.ai_visible = 1 AND e.scope_kind = 'project' AND e.scope_id IN (${placeholders})`,
+          params: ids,
+        };
       }
     }
-    const scopeWhereSql = `(${scopeClauses.join(" OR ")})`;
 
     // Defense-in-depth fail-closed scope guard (project empty-set strictly rejected!)
     const isAllowedInScope = (scopeKind: string, scopeId: string): boolean => {
@@ -4567,32 +4672,73 @@ export class M3MemoryVaultStore {
       };
     };
 
+    const emptyCandidateBuckets = (): Record<InjectScopeBucket, RankedInjectCandidate[]> => ({
+      bot: [],
+      session: [],
+      project: [],
+    });
+
+    const orderSelected = (
+      candidates: Readonly<Record<InjectScopeBucket, readonly RankedInjectCandidate[]>>,
+      scoreRanked: boolean,
+    ): SelectedInjectMemory[] => {
+      const availability: Record<InjectScopeBucket, number> = {
+        bot: candidates.bot.length,
+        session: candidates.session.length,
+        project: candidates.project.length,
+      };
+      const quota = allocateInjectQuota(maxMem, activeScopes, availability);
+      const chosen: RankedInjectCandidate[] = [];
+      for (const bucket of ["bot", "session", "project"] as const) {
+        if (!activeScopes.includes(bucket)) continue;
+        chosen.push(...candidates[bucket].slice(0, quota[bucket]));
+      }
+      const bucketOrder: Record<InjectScopeBucket, number> = { bot: 0, session: 1, project: 2 };
+      chosen.sort((a, b) =>
+        scoreRanked
+          ? b.score - a.score
+            || b.updatedAt.localeCompare(a.updatedAt)
+            || a.item.entryId.localeCompare(b.item.entryId)
+          : bucketOrder[a.bucket] - bucketOrder[b.bucket]
+            || b.updatedAt.localeCompare(a.updatedAt)
+            || a.item.entryId.localeCompare(b.item.entryId),
+      );
+      return chosen.slice(0, maxMem).map((candidate) => candidate.item);
+    };
+
     if (trimmedQuery.length > 0) {
       const plan = buildMatchPlan(trimmedQuery);
       if (plan.ok && !plan.empty && plan.matchExpr) {
         const ftsLimit = Math.max(maxMem * 4, 20);
-        const memUnion = this.queryMemoryFtsUnion(
-          plan,
-          `e.status = 'active' AND e.ai_visible = 1 AND ${scopeWhereSql}`,
-          scopeSqlParams,
-          ftsLimit,
-          {
-            filterRow: (r) => isAllowedInScope(String(r.scope_kind), String(r.scope_id)),
-          },
-        );
-        selectedMemories = memUnion.entries
-          .map((e) => ({ item: toSelectedMemory(e.row), score: e.score, updatedAt: e.updatedAt }))
-          .sort(
-            (a, b) =>
-              b.score - a.score
-              || b.updatedAt.localeCompare(a.updatedAt)
-              || a.item.entryId.localeCompare(b.item.entryId),
-          )
-          .slice(0, maxMem)
-          .map((entry) => entry.item);
+        const ftsCandidates = emptyCandidateBuckets();
+        for (const bucket of activeScopes) {
+          const filter = bucketFilters[bucket];
+          if (!filter) continue;
+          const memUnion = this.queryMemoryFtsUnion(
+            plan,
+            filter.whereSql,
+            [...filter.params],
+            ftsLimit,
+            {
+              filterRow: (r) =>
+                String(r.scope_kind) === bucket && isAllowedInScope(String(r.scope_kind), String(r.scope_id)),
+            },
+          );
+          ftsCandidates[bucket] = memUnion.entries
+            .map((e) => ({ item: toSelectedMemory(e.row), score: e.score, updatedAt: e.updatedAt, bucket }))
+            .sort(
+              (a, b) =>
+                b.score - a.score
+                || b.updatedAt.localeCompare(a.updatedAt)
+                || a.item.entryId.localeCompare(b.item.entryId),
+            )
+            .slice(0, maxMem);
+        }
+        selectedMemories = orderSelected(ftsCandidates, true);
       }
 
-      // Scoped SQL LIKE fallback when FTS yields 0 hits (strictly bounded & scope-pushed-down)
+      // Scoped SQL LIKE fallback when FTS yields 0 hits across eligible scopes
+      // (strictly bounded & scope-pushed-down).
       if (selectedMemories.length === 0 && Buffer.byteLength(trimmedQuery, "utf8") <= 256) {
         const likeTerms = trimmedQuery
           .split(/\s+/)
@@ -4606,42 +4752,63 @@ export class M3MemoryVaultStore {
             const pat = `%${escapeLikePattern(term)}%`;
             likeParams.push(pat, pat);
           }
-          const likeRows = this.memoryDb
-            .prepare(
-              `SELECT e.entry_id, e.kind, e.title, e.body, e.scope_kind, e.scope_id
-               FROM mem_entries e
-               WHERE e.status = 'active' AND e.ai_visible = 1
-                 AND ${scopeWhereSql}
-                 AND (${likeConds.join(" AND ")})
-               ORDER BY CASE e.scope_kind WHEN 'bot' THEN 0 WHEN 'session' THEN 1 WHEN 'project' THEN 2 ELSE 3 END,
-                        e.updated_at DESC, e.entry_id ASC
-               LIMIT ?`,
-            )
-            .all(...scopeSqlParams, ...likeParams, maxMem);
-          for (const r of likeRows) {
-            if (!isAllowedInScope(String(r.scope_kind), String(r.scope_id))) continue;
-            selectedMemories.push(toSelectedMemory(r));
-            if (selectedMemories.length >= maxMem) break;
+          const likeCandidates = emptyCandidateBuckets();
+          for (const bucket of activeScopes) {
+            const filter = bucketFilters[bucket];
+            if (!filter) continue;
+            const likeRows = this.memoryDb
+              .prepare(
+                `SELECT e.entry_id, e.kind, e.title, e.body, e.scope_kind, e.scope_id, e.updated_at
+                 FROM mem_entries e
+                 WHERE ${filter.whereSql}
+                   AND (${likeConds.join(" AND ")})
+                 ORDER BY e.updated_at DESC, e.entry_id ASC
+                 LIMIT ?`,
+              )
+              .all(...filter.params, ...likeParams, maxMem);
+            likeCandidates[bucket] = likeRows
+              .filter(
+                (r) => String(r.scope_kind) === bucket && isAllowedInScope(String(r.scope_kind), String(r.scope_id)),
+              )
+              .slice(0, maxMem)
+              .map((r) => ({
+                item: toSelectedMemory(r),
+                score: 0,
+                updatedAt: String(r.updated_at ?? ""),
+                bucket,
+              }));
           }
+          selectedMemories = orderSelected(likeCandidates, false);
         }
       }
     } else {
       // Never degrade to global recent-5 dump! Strictly scope to (botId | sessionUid | projectId/key)
-      const rows = this.memoryDb
-        .prepare(
-          `SELECT e.entry_id, e.kind, e.title, e.body, e.scope_kind, e.scope_id
-           FROM mem_entries e
-           WHERE e.status = 'active' AND e.ai_visible = 1
-             AND ${scopeWhereSql}
-           ORDER BY CASE e.scope_kind WHEN 'bot' THEN 0 WHEN 'session' THEN 1 WHEN 'project' THEN 2 ELSE 3 END,
-                    e.updated_at DESC, e.entry_id ASC
-           LIMIT ?`,
-        )
-        .all(...scopeSqlParams, maxMem);
-      selectedMemories = rows
-        .filter((r) => isAllowedInScope(String(r.scope_kind), String(r.scope_id)))
-        .slice(0, maxMem)
-        .map(toSelectedMemory);
+      const recentCandidates = emptyCandidateBuckets();
+      for (const bucket of activeScopes) {
+        const filter = bucketFilters[bucket];
+        if (!filter) continue;
+        const rows = this.memoryDb
+          .prepare(
+            `SELECT e.entry_id, e.kind, e.title, e.body, e.scope_kind, e.scope_id, e.updated_at
+             FROM mem_entries e
+             WHERE ${filter.whereSql}
+             ORDER BY e.updated_at DESC, e.entry_id ASC
+             LIMIT ?`,
+          )
+          .all(...filter.params, maxMem);
+        recentCandidates[bucket] = rows
+          .filter(
+            (r) => String(r.scope_kind) === bucket && isAllowedInScope(String(r.scope_kind), String(r.scope_id)),
+          )
+          .slice(0, maxMem)
+          .map((r) => ({
+            item: toSelectedMemory(r),
+            score: 0,
+            updatedAt: String(r.updated_at ?? ""),
+            bucket,
+          }));
+      }
+      selectedMemories = orderSelected(recentCandidates, false);
     }
 
     // Log mem_access ('inject') & increment access_count inside one atomic transaction (unless pure preview)

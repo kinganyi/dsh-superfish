@@ -195,8 +195,17 @@ export function extractVaultBodyText(text: string): string {
 
 /**
  * Joins a (possibly new) LF-normalized body onto the original frontmatter prefix.
- * `prefix` must be the exact original prefix; the prefix's trailing EOL is preserved.
+ * `prefix` must be the exact original prefix; an existing trailing EOL is preserved.
+ *
+ * BUG-R9: a closing fence at EOF can legitimately have no trailing newline (`---\ntitle: T\n---`).
+ * Appending the body verbatim used to glue it onto the fence (`---# Hello`) and destroy the YAML
+ * boundary. Insert the missing separator using the prefix's own EOL style so CRLF (Windows)
+ * documents stay uniformly CRLF. An empty body is a no-op and keeps the prefix byte-identical.
  */
 export function joinFrontmatterPrefixWithBody(prefix: string, lfBody: string): string {
-  return prefix + lfBody;
+  if (prefix.length === 0) return lfBody;
+  if (lfBody.length === 0) return prefix;
+  if (prefix.endsWith("\n")) return prefix + lfBody;
+  const eol = prefix.includes("\r\n") ? "\r\n" : "\n";
+  return prefix + eol + lfBody;
 }
