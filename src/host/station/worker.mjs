@@ -48,8 +48,11 @@
  *     并附可选 artifactsWarning 供 relay 在回复末尾如实标注。
  *   - 资源上限：快照最多 2000 个普通文件；stdout/stderr 原始诊断各保留前 256 KiB；
  *     logs/<taskId>.log 与 logs/worker.log 都有字节上限；stdout 单行解析上限 32 Mi 字符。
- *   - 单实例锁若指向存活 pid，先核对命令行确属「本 root 的 worker.mjs」：真同根才拒绝；
- *     无关存活进程（PID 复用）按陈旧锁接管；核验失败保守拒绝。
+ *   - 单实例锁若指向存活 pid：worker.json 心跳新鲜且 pid 一致 → 直接认定同根活跃（免冷启查询）；
+ *     否则核对命令行确属「本 root 的 worker.mjs」（轻量 WMI/cscript，失败回退 PowerShell+30s 超时）；
+ *     真同根才拒绝，无关存活进程（PID 复用）按陈旧锁接管，核验失败保守拒绝。
+ *   - 崩溃恢复强杀孤儿 childPid 前必须核验进程创建时间（±15s）与命令特征（dshEntry + --profile）：
+ *     只有匹配才 taskkill /T /F；PID 复用/查询失败/旧状态缺身份字段一律不杀。
  *
  * CLI:
  *   worker.mjs [--root <workDir>] [--once] [--daemon]
@@ -62,6 +65,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -106,7 +110,14 @@ export const MAX_ERROR_MESSAGE_CHARS = 600;
 export const MAX_STDOUT_LINE_CHARS = 32 * 1024 * 1024;
 const KILL_CLOSE_GRACE_MS = 15_000;
 const LOCK_WRITE_SETTLE_MS = 400; // wx 创建后写入 pid 的瞬时窗口；空/坏锁超过此年龄按 stale 清理
-const LOCK_IDENTITY_QUERY_TIMEOUT_MS = 8_000;
+// 锁身份核验：正常重复启动由 worker.json 新鲜心跳快速判定（免进程查询）；只有心跳缺失/过期才查
+// 命令行。命令行走轻量 WSH/WMI（cscript，实测 ~2-4s），失败回退 PowerShell+CIM，并把超时放宽到
+// 30s（本机冷启 Get-CimInstance 实测 6.9–15.8s，旧 8s 上限必超时）。
+const LOCK_IDENTITY_QUERY_TIMEOUT_MS = 30_000;
+const WSH_PROCESS_QUERY_TIMEOUT_MS = 12_000;
+const LOCK_HEARTBEAT_FRESH_MS = 120_000; // 与 station-script Get-WorkerInfo 的 120s stale 窗口一致
+const CHILD_START_TIME_TOLERANCE_MS = 15_000; // spawn() 返回与内核 CreationDate 的允许偏差
+const PROCESS_IDENTITY_CACHE_TTL_MS = 5_000;
 
 const TASK_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const NODE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -666,19 +677,42 @@ function normalizePathForCompare(value) {
 
 /**
  * 判断一条进程 argv 是否属于「本 root 的 worker.mjs」：
- *   - 脚本 token 必须规范化匹配当前 worker 自身路径或 <root>/station/bin/worker.mjs；
- *   - 带 --root 时必须与 cfg.root 规范化相等（相对路径无法证明 → unknown）；
- *   - 不带 --root 时按默认 root（脚本位置上推）推导，必须等于 cfg.root。
+ *   - 脚本 token 必须规范化（并尝试 realpath 解析别名）匹配当前 worker 自身路径或
+ *     <root>/station/bin/worker.mjs；
+ *   - 带 --root 时必须与 cfg.root 规范化（或 realpath）相等（相对路径无法证明 → unknown）；
+ *   - 不带 --root 时按「持有人脚本 token 自身的位置」上推默认 root（不是拿我们的 selfPath 去比，
+ *     否则同一 root 的 worker 经其它路径拼写启动会被误判），必须等于 cfg.root；相对脚本路径
+ *     无法在对方 cwd 下解析 → unknown（旧代码返回 other-or-unrelated 会抢占活跃锁）。
  * 返回 'same-root-worker' | 'other-or-unrelated' | 'unknown'（worker 形态但无法证明，保守处理）。
  */
 export function classifyWorkerCommandTokens(tokens, cfg, selfPath) {
   if (!Array.isArray(tokens) || tokens.length === 0) return 'unknown';
-  const expectedPaths = new Set([
-    normalizePathForCompare(selfPath),
-    normalizePathForCompare(path.join(cfg.stationDir, 'bin', 'worker.mjs')),
-  ]);
-  const scriptIndex = tokens.findIndex((token) => expectedPaths.has(normalizePathForCompare(token)));
-  if (scriptIndex === -1) return 'other-or-unrelated';
+  const isAbsolute = (value) => (process.platform === 'win32' ? path.win32.isAbsolute(value) : path.isAbsolute(value));
+  const expectedPaths = [selfPath, path.join(cfg.stationDir, 'bin', 'worker.mjs')];
+  const expectedKeys = new Set();
+  for (const expected of expectedPaths) {
+    expectedKeys.add(normalizePathForCompare(expected));
+    const realKey = realpathCompareKey(expected);
+    if (realKey) expectedKeys.add(realKey);
+  }
+  let scriptIndex = -1;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (typeof token !== 'string' || token.trim() === '') continue;
+    const raw = token.trim();
+    if (expectedKeys.has(normalizePathForCompare(raw))) { scriptIndex = i; break; }
+    // 同一文件的另一种拼写（symlink/junction/8.3/点段别名）：解析真实路径后再比。
+    if (isAbsolute(raw)) {
+      const realKey = realpathCompareKey(raw);
+      if (realKey && expectedKeys.has(realKey)) { scriptIndex = i; break; }
+    }
+  }
+  if (scriptIndex === -1) {
+    // 形似 worker.mjs 但无法证明是本 root 的脚本：保守 unknown，绝不接管锁。
+    // 完全无关的进程（如验证脚本自己的 node.exe）不属于 worker 形态 → other-or-unrelated。
+    const looksLikeWorker = tokens.some((token) => typeof token === 'string' && /(^|[\\/])worker\.mjs$/i.test(token.trim()));
+    return looksLikeWorker ? 'unknown' : 'other-or-unrelated';
+  }
 
   let rootSeen = false;
   let rootValue = null;
@@ -700,68 +734,215 @@ export function classifyWorkerCommandTokens(tokens, cfg, selfPath) {
       rootMissingValue = false;
     }
   }
+  const scriptToken = tokens[scriptIndex].trim();
   if (!rootSeen) {
-    const defaultRoot = path.resolve(selfPath, '../../..');
-    return normalizePathForCompare(tokens[scriptIndex]) === normalizePathForCompare(selfPath)
-      && normalizePathForCompare(defaultRoot) === normalizePathForCompare(cfg.root)
-      ? 'same-root-worker'
-      : 'other-or-unrelated';
+    if (!isAbsolute(scriptToken)) return 'unknown';
+    const rootCandidates = [path.resolve(scriptToken, '../../..')];
+    try { rootCandidates.push(path.resolve(fs.realpathSync.native(scriptToken), '../../..')); } catch { /* ignore */ }
+    const rootKey = normalizePathForCompare(cfg.root);
+    const rootRealKey = realpathCompareKey(cfg.root);
+    for (const candidate of rootCandidates) {
+      const key = normalizePathForCompare(candidate);
+      if (key === rootKey || (rootRealKey !== null && key === rootRealKey)) return 'same-root-worker';
+    }
+    return 'other-or-unrelated';
   }
   if (rootMissingValue || typeof rootValue !== 'string' || rootValue.trim() === '') return 'unknown';
   const candidate = rootValue.trim();
-  const isAbsolute = process.platform === 'win32' ? path.win32.isAbsolute(candidate) : path.isAbsolute(candidate);
-  if (!isAbsolute) return 'unknown';
-  return normalizePathForCompare(candidate) === normalizePathForCompare(cfg.root) ? 'same-root-worker' : 'other-or-unrelated';
+  if (!isAbsolute(candidate)) return 'unknown';
+  if (normalizePathForCompare(candidate) === normalizePathForCompare(cfg.root)) return 'same-root-worker';
+  const candidateRealKey = realpathCompareKey(candidate);
+  const rootRealKey = realpathCompareKey(cfg.root);
+  if (candidateRealKey !== null && rootRealKey !== null && candidateRealKey === rootRealKey) return 'same-root-worker';
+  return 'other-or-unrelated';
+}
+
+/** 路径规范化后的真实路径键（解析 symlink/junction/8.3 别名）；失败返回 null。 */
+function realpathCompareKey(value) {
+  try { return normalizePathForCompare(fs.realpathSync.native(String(value))); } catch { return null; }
+}
+
+/** 解析 WMI CIM_DATETIME（YYYYMMDDHHMMSS.ffffff±UUU，UUU 为 UTC 偏移分钟）为 epoch ms。 */
+export function parseWmiCimDate(raw) {
+  const m = /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\.(\d{1,6}))?([+-])(\d{3})$/.exec(String(raw || '').trim());
+  if (!m) return null;
+  const millis = m[7] ? Number(`${m[7]}000`.slice(0, 3)) : 0;
+  const base = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]), millis);
+  const offsetMinutes = Number(m[9]) * (m[8] === '-' ? -1 : 1);
+  return base - offsetMinutes * 60_000;
 }
 
 /**
- * 只读查询 pid 的 argv。Windows 用静态 PowerShell 脚本 + 环境变量传 PID（不拼命令行），
- * 输出 UTF-8 的 Base64（避免控制台代码页破坏中文路径）；任何失败返回 {ok:false} 由调用者保守处理。
- * POSIX 读 /proc/<pid>/cmdline（NUL 分隔）；不可读时 {ok:false}。
+ * WSH/JScript 轻量 WMI 查询（cscript.exe，无 PowerShell/CimCmdlets 冷启开销）。
+ * argv[0] = pid；stdout 仅一行 `SF_PROC_JSON:{creation,commandLine}`（非 ASCII 用 \uXXXX 转义）。
  */
-function queryProcessCommandLineTokens(pid) {
-  if (process.platform === 'win32') {
-    const systemRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
-    const preferred = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const psExe = fs.existsSync(preferred) ? preferred : 'powershell.exe';
-    const script = [
-      "$ErrorActionPreference = 'Stop'",
-      "$ProgressPreference = 'SilentlyContinue'",
-      "$id = [int]$env:SF_WORKER_LOCK_PID",
-      "$p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id)",
-      "if ($null -eq $p -or [string]::IsNullOrEmpty([string]$p.CommandLine)) { exit 2 }",
-      "[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$p.CommandLine)))",
-    ].join('; ');
-    let result;
-    try {
-      result = spawnSync(psExe, ['-NoProfile', '-NonInteractive', '-Command', script], {
-        windowsHide: true,
-        encoding: 'utf8',
-        timeout: LOCK_IDENTITY_QUERY_TIMEOUT_MS,
-        maxBuffer: 256 * 1024,
-        env: { ...process.env, SF_WORKER_LOCK_PID: String(pid) },
-      });
-    } catch {
-      return { ok: false, tokens: null, error: 'spawn_failed' };
-    }
-    if (!result || result.error || result.status !== 0 || typeof result.stdout !== 'string') {
-      return { ok: false, tokens: null, error: result && result.error ? String(result.error.code || result.error.message || result.error) : `exit=${result ? result.status : 'null'}` };
-    }
-    const b64 = result.stdout.trim();
-    if (b64.length === 0 || !/^[A-Za-z0-9+/=]+$/.test(b64)) return { ok: false, tokens: null, error: 'bad_output' };
-    let commandLine;
-    try { commandLine = Buffer.from(b64, 'base64').toString('utf8'); } catch { return { ok: false, tokens: null, error: 'decode_failed' }; }
-    if (!commandLine.trim()) return { ok: false, tokens: null, error: 'empty_commandline' };
-    return { ok: true, tokens: parseWindowsCommandLine(commandLine), error: null };
+const WMI_PROCESS_QUERY_JS = String.raw`var pid = parseInt(WScript.Arguments.Item(0), 10);
+if (!(pid > 0)) { WScript.Quit(2); }
+var svc = GetObject("winmgmts:{impersonationLevel=impersonate}!\\\\.\\root\\cimv2");
+var col = svc.ExecQuery("SELECT ProcessId, CommandLine, CreationDate FROM Win32_Process WHERE ProcessId=" + pid);
+var e = new Enumerator(col);
+function q(s) {
+  var r = '"';
+  for (var i = 0; i < s.length; i++) {
+    var ch = s.charAt(i);
+    var code = s.charCodeAt(i);
+    if (ch === '\\') r += '\\\\';
+    else if (ch === '"') r += '\\"';
+    else if (code < 32 || code > 126) r += '\\u' + ('0000' + code.toString(16)).slice(-4);
+    else r += ch;
   }
+  return r + '"';
+}
+for (; !e.atEnd(); e.moveNext()) {
+  var p = e.item();
+  var c = p.CreationDate ? String(p.CreationDate) : "";
+  var cmd = p.CommandLine ? String(p.CommandLine) : "";
+  WScript.StdOut.Write("SF_PROC_JSON:" + '{"creation":' + q(c) + ',"commandLine":' + q(cmd) + '}');
+  WScript.Quit(0);
+}
+WScript.Quit(3);
+`;
+
+function queryProcessIdentityViaWsh(pid) {
+  let dir = null;
+  try {
+    const systemRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+    const preferred = path.join(systemRoot, 'System32', 'cscript.exe');
+    const cscript = fs.existsSync(preferred) ? preferred : 'cscript.exe';
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sf-worker-proc-'));
+    const scriptPath = path.join(dir, 'proc.js');
+    fs.writeFileSync(scriptPath, WMI_PROCESS_QUERY_JS, 'utf8');
+    const result = spawnSync(cscript, ['//nologo', '//E:JScript', '//T:10', scriptPath, String(pid)], {
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: WSH_PROCESS_QUERY_TIMEOUT_MS,
+      maxBuffer: 256 * 1024,
+    });
+    if (!result || result.error || result.status !== 0 || typeof result.stdout !== 'string') {
+      return { ok: false, tokens: null, createdAtMs: null, source: 'wmi-wsh', error: result && result.error ? String(result.error.code || result.error.message || result.error) : `exit=${result ? result.status : 'null'}` };
+    }
+    const m = /SF_PROC_JSON:(\{.*\})/.exec(result.stdout.trim());
+    if (!m) return { ok: false, tokens: null, createdAtMs: null, source: 'wmi-wsh', error: 'bad_wsh_output' };
+    let parsed = null;
+    try { parsed = JSON.parse(m[1]); } catch { parsed = null; }
+    const commandLine = parsed && typeof parsed.commandLine === 'string' ? parsed.commandLine : '';
+    if (!commandLine.trim()) return { ok: false, tokens: null, createdAtMs: null, source: 'wmi-wsh', error: 'empty_commandline' };
+    return {
+      ok: true,
+      tokens: parseWindowsCommandLine(commandLine),
+      createdAtMs: parsed && parsed.creation ? parseWmiCimDate(parsed.creation) : null,
+      source: 'wmi-wsh',
+      error: null,
+    };
+  } catch (error) {
+    return { ok: false, tokens: null, createdAtMs: null, source: 'wmi-wsh', error: errBrief(error) };
+  } finally {
+    if (dir) {
+      try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 4, retryDelay: 80 }); } catch { /* ignore */ }
+    }
+  }
+}
+
+function queryProcessIdentityViaPowershell(pid) {
+  const systemRoot = process.env.SystemRoot || process.env.WINDIR || 'C:\\Windows';
+  const preferred = path.join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const psExe = fs.existsSync(preferred) ? preferred : 'powershell.exe';
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    "$ProgressPreference = 'SilentlyContinue'",
+    "$id = [int]$env:SF_WORKER_LOCK_PID",
+    "$p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id)",
+    "if ($null -eq $p -or [string]::IsNullOrEmpty([string]$p.CommandLine)) { exit 2 }",
+    "$cd = ''; try { if ($p.CreationDate) { $cd = ([DateTime]$p.CreationDate).ToUniversalTime().ToString('o') } } catch { $cd = '' }",
+    "$payload = $cd + [char]10 + [string]$p.CommandLine",
+    "[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($payload)))",
+  ].join('; ');
+  let result;
+  try {
+    result = spawnSync(psExe, ['-NoProfile', '-NonInteractive', '-Command', script], {
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: LOCK_IDENTITY_QUERY_TIMEOUT_MS,
+      maxBuffer: 256 * 1024,
+      env: { ...process.env, SF_WORKER_LOCK_PID: String(pid) },
+    });
+  } catch {
+    return { ok: false, tokens: null, createdAtMs: null, source: 'powershell', error: 'spawn_failed' };
+  }
+  if (!result || result.error || result.status !== 0 || typeof result.stdout !== 'string') {
+    return { ok: false, tokens: null, createdAtMs: null, source: 'powershell', error: result && result.error ? String(result.error.code || result.error.message || result.error) : `exit=${result ? result.status : 'null'}` };
+  }
+  const b64 = result.stdout.trim();
+  if (b64.length === 0 || !/^[A-Za-z0-9+/=]+$/.test(b64)) return { ok: false, tokens: null, createdAtMs: null, source: 'powershell', error: 'bad_output' };
+  let payload;
+  try { payload = Buffer.from(b64, 'base64').toString('utf8'); } catch { return { ok: false, tokens: null, createdAtMs: null, source: 'powershell', error: 'decode_failed' }; }
+  const nl = payload.indexOf('\n');
+  const createdRaw = nl >= 0 ? payload.slice(0, nl).trim() : '';
+  const commandLine = nl >= 0 ? payload.slice(nl + 1) : payload;
+  if (!commandLine.trim()) return { ok: false, tokens: null, createdAtMs: null, source: 'powershell', error: 'empty_commandline' };
+  const createdParsed = createdRaw ? Date.parse(createdRaw) : NaN;
+  return {
+    ok: true,
+    tokens: parseWindowsCommandLine(commandLine),
+    createdAtMs: Number.isFinite(createdParsed) ? createdParsed : null,
+    source: 'powershell',
+    error: null,
+  };
+}
+
+function queryProcessIdentityPosix(pid) {
   try {
     const raw = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
     const tokens = raw.split('\u0000').filter((token) => token.length > 0);
-    if (tokens.length === 0) return { ok: false, tokens: null, error: 'empty_cmdline' };
-    return { ok: true, tokens, error: null };
+    if (tokens.length === 0) return { ok: false, tokens: null, createdAtMs: null, source: 'proc', error: 'empty_cmdline' };
+    let createdAtMs = null;
+    try {
+      const statRaw = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const fields = statRaw.slice(statRaw.lastIndexOf(')') + 2).split(' ');
+      const startTicks = Number(fields[19]); // /proc/pid/stat 第 22 字段 starttime（USER_HZ=100）
+      const m = /^btime\s+(\d+)/m.exec(fs.readFileSync('/proc/stat', 'utf8'));
+      if (Number.isFinite(startTicks) && m) createdAtMs = Number(m[1]) * 1000 + Math.round((startTicks / 100) * 1000);
+    } catch { /* ignore */ }
+    if (createdAtMs === null) {
+      try { createdAtMs = fs.statSync(`/proc/${pid}`).mtimeMs; } catch { /* ignore */ }
+    }
+    return { ok: true, tokens, createdAtMs, source: 'proc', error: null };
   } catch {
-    return { ok: false, tokens: null, error: 'proc_read_failed' };
+    return { ok: false, tokens: null, createdAtMs: null, source: 'proc', error: 'proc_read_failed' };
   }
+}
+
+/** 成功结果短暂缓存（同 pid 连续查询免重复 WSH 冷启）；失败不缓存以便 PowerShell 回退。 */
+const processIdentityCache = new Map();
+
+/**
+ * 只读查询 pid 的 argv + 进程创建时间。Windows：cscript(WMI) 优先，失败回退 PowerShell+CIM（30s 超时）；
+ * POSIX：/proc/<pid>/cmdline + stat。任何失败返回 { ok:false } 由调用者保守处理。
+ */
+export function queryProcessIdentity(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return { ok: false, tokens: null, createdAtMs: null, source: 'none', error: 'invalid_pid' };
+  const cached = processIdentityCache.get(pid);
+  if (cached && Date.now() - cached.at < PROCESS_IDENTITY_CACHE_TTL_MS) return cached.value;
+  let value;
+  if (process.platform === 'win32') {
+    value = queryProcessIdentityViaWsh(pid);
+    if (!value.ok) {
+      const ps = queryProcessIdentityViaPowershell(pid);
+      value = ps.ok ? ps : { ...ps, error: `${value.error || 'wsh_failed'};ps:${ps.error || 'failed'}` };
+    }
+  } else {
+    value = queryProcessIdentityPosix(pid);
+  }
+  if (value.ok) processIdentityCache.set(pid, { at: Date.now(), value });
+  return value;
+}
+
+/**
+ * 只读查询 pid 的 argv（classifyLiveLockHolder 的兼容包装）。
+ */
+function queryProcessCommandLineTokens(pid) {
+  const info = queryProcessIdentity(pid);
+  return { ok: info.ok === true, tokens: info.tokens || null, error: info.error || null };
 }
 
 /** 三态身份核验：'same-root-worker' 拒绝；'other-or-unrelated' 视为 PID 复用陈旧锁接管；'unknown' 保守拒绝。 */
@@ -769,6 +950,62 @@ function classifyLiveLockHolder(cfg, pid, selfPath = path.resolve(fileURLToPath(
   const query = queryProcessCommandLineTokens(pid);
   if (!query.ok) return 'unknown';
   return classifyWorkerCommandTokens(query.tokens, cfg, selfPath);
+}
+
+/**
+ * 快速心跳判定：同 root 活跃 worker 每个 heartbeat 周期原子重写 station/state/worker.json。
+ * pid 与锁一致且 heartbeatAt 在 120s 新鲜窗口内 → 直接认定同根 worker 活跃，避免冷启进程查询。
+ * 心跳缺失/过期/pid 不符 → 交回命令行核验（PID 复用或崩溃遗留场景）。
+ */
+function hasFreshWorkerHeartbeat(cfg, pid) {
+  try {
+    const raw = fs.readFileSync(path.join(cfg.stateDir, 'worker.json'), 'utf8');
+    const hb = JSON.parse(stripBom(raw));
+    if (!isPlainObject(hb)) return false;
+    if (hb.pid !== pid) return false;
+    if (typeof hb.nodeId === 'string' && hb.nodeId !== cfg.nodeId) return false;
+    const at = Date.parse(hb.heartbeatAt);
+    if (!Number.isFinite(at)) return false;
+    const age = Date.now() - at;
+    return age <= LOCK_HEARTBEAT_FRESH_MS && age >= -LOCK_HEARTBEAT_FRESH_MS;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 崩溃恢复孤儿 childPid 的身份裁决：
+ *   'match'    = 创建时间与状态记录相差 ≤ 15s 且命令行含记录的 dshEntry 与 --profile <profile> → 可杀；
+ *   'mismatch' = 时间或命令特征不符 → 极可能 PID 复用，绝不杀；
+ *   'unknown'  = 查询失败/无创建时间/记录缺失 → 不杀。
+ */
+export function classifyRecordedChildIdentity(state, cfg, identity) {
+  if (!identity || identity.ok !== true || !Array.isArray(identity.tokens) || identity.tokens.length === 0) return 'unknown';
+  const recordedAt = Date.parse(state && typeof state.childStartedAt === 'string' ? state.childStartedAt : '');
+  if (!Number.isFinite(recordedAt) || !Number.isFinite(identity.createdAtMs)) return 'unknown';
+  if (Math.abs(identity.createdAtMs - recordedAt) > CHILD_START_TIME_TOLERANCE_MS) return 'mismatch';
+  const expectedEntry = typeof state.childEntry === 'string' && state.childEntry ? state.childEntry : cfg && cfg.dshEntry;
+  const expectedProfile = typeof state.childProfile === 'string' && state.childProfile ? state.childProfile : cfg && cfg.profile;
+  if (!expectedEntry || !expectedProfile) return 'unknown';
+  const entryKey = normalizePathForCompare(expectedEntry);
+  const entryReal = realpathCompareKey(expectedEntry);
+  const hasEntry = identity.tokens.some((token) => {
+    if (typeof token !== 'string' || token.trim() === '') return false;
+    const raw = token.trim();
+    if (normalizePathForCompare(raw) === entryKey) return true;
+    if (entryReal !== null) {
+      const realKey = realpathCompareKey(raw);
+      if (realKey !== null && realKey === entryReal) return true;
+    }
+    return false;
+  });
+  if (!hasEntry) return 'mismatch';
+  let profileSeen = false;
+  for (let i = 0; i < identity.tokens.length - 1; i += 1) {
+    if (identity.tokens[i] === '--profile' && String(identity.tokens[i + 1]) === expectedProfile) { profileSeen = true; break; }
+  }
+  if (!profileSeen) return 'mismatch';
+  return 'match';
 }
 
 /**
@@ -797,7 +1034,8 @@ export function acquireWorkerLock(cfg) {
     if (existingPid !== null && isPidAlive(existingPid)) {
       // O4：pid 存活不等于锁属于 worker。核对命令行：确认同根 worker 或无法核验 → 拒绝；
       // 只有已证明是无关进程（PID 复用）才把当前锁当陈旧锁接管（继续走隔离/重命名清理）。
-      const holder = classifyLiveLockHolder(cfg, existingPid);
+      // 快速路径：活跃同根 worker 的 worker.json 心跳新鲜且 pid 一致 → 无需冷启进程查询。
+      const holder = hasFreshWorkerHeartbeat(cfg, existingPid) ? 'same-root-worker' : classifyLiveLockHolder(cfg, existingPid);
       if (holder === 'same-root-worker') {
         const error = new Error(`已有同根 worker 在运行（pid=${existingPid}），拒绝重复启动`);
         error.code = 'WORKER_LOCK_BUSY';
@@ -1511,6 +1749,10 @@ async function runDshForTask({ cfg, task, runtime, state, timeoutMs, log }) {
 
     if (child.pid) {
       state.childPid = child.pid;
+      // PID 复用防护：记录子进程创建时刻与命令特征，崩溃恢复强杀前由 classifyRecordedChildIdentity 核验。
+      state.childStartedAt = isoNow();
+      state.childEntry = cfg.dshEntry;
+      state.childProfile = cfg.profile;
       state.heartbeatAt = isoNow();
       try { writeTaskStateFile(cfg, task.taskId, state); } catch (error) { logSafe(`running state write failed: ${errBrief(error)}`); }
     } else {
@@ -1963,7 +2205,7 @@ function readClaimedMeta(cfg, stem) {
   }
 }
 
-async function recoverOneTask(cfg, stem, stateExists, claimedExists, runtime) {
+async function recoverOneTask(cfg, stem, stateExists, claimedExists, runtime, queryIdentity = queryProcessIdentity) {
   const statePath = path.join(cfg.stateDir, `${stem}.json`);
   const outboxPath = path.join(cfg.outboxDir, `${stem}.json`);
   const claimedMeta = claimedExists ? readClaimedMeta(cfg, stem) : null;
@@ -2055,14 +2297,32 @@ async function recoverOneTask(cfg, stem, stateExists, claimedExists, runtime) {
     return 1;
   }
 
-  // 2) 无 outbox：若状态为 running 且记录了仍存活的 childPid（旧 worker 崩溃留下孤儿子进程），先尽力杀树。
+  // 2) 无 outbox：若状态为 running 且记录了仍存活的 childPid（旧 worker 崩溃留下孤儿子进程），
+  //    先核验进程创建时间与命令特征（防 PID 复用误杀宿主机无关进程树），只有 'match' 才杀树。
   if (state.status === 'running' && Number.isInteger(state.childPid) && state.childPid > 0 && state.childPid !== process.pid && isPidAlive(state.childPid)) {
-    recoverLog(`orphan childPid=${state.childPid} still alive; killing tree`);
-    try {
-      await killProcessTree(state.childPid, { log: (message) => recoverLog(message) });
-      await waitForPidExit(state.childPid, 2000);
-    } catch (error) {
-      recoverLog(`orphan kill failed: ${errBrief(error)}`);
+    const hasRecordedIdentity = typeof state.childStartedAt === 'string' && state.childStartedAt.length > 0
+      && typeof state.childEntry === 'string' && state.childEntry.length > 0
+      && typeof state.childProfile === 'string' && state.childProfile.length > 0;
+    if (!hasRecordedIdentity) {
+      recoverLog(`orphan childPid=${state.childPid} alive but identity fields missing (legacy state); refusing to kill`);
+    } else {
+      let identity;
+      try { identity = queryIdentity(state.childPid); } catch (error) { identity = { ok: false, error: errBrief(error) }; }
+      const verdict = classifyRecordedChildIdentity(state, cfg, identity);
+      if (verdict === 'match') {
+        recoverLog(`orphan childPid=${state.childPid} identity verified (creation time + dsh command); killing tree`);
+        try {
+          await killProcessTree(state.childPid, { log: (message) => recoverLog(message) });
+          await waitForPidExit(state.childPid, 2000);
+        } catch (error) {
+          recoverLog(`orphan kill failed: ${errBrief(error)}`);
+        }
+      } else if (verdict === 'mismatch') {
+        recoverLog(`orphan childPid=${state.childPid} identity mismatch (creation time/command line); refusing to kill (possible PID reuse)`);
+      } else {
+        const reason = identity && identity.error ? String(identity.error).slice(0, 80) : 'no process identity';
+        recoverLog(`orphan childPid=${state.childPid} identity unverifiable (${reason}); refusing to kill`);
+      }
     }
   }
 
@@ -2110,7 +2370,8 @@ async function recoverOneTask(cfg, stem, stateExists, claimedExists, runtime) {
  * 启动恢复：只在取得单实例锁之后调用（此时任何既有 accepted/running/.claimed 必属上一 worker）。
  * 遍历 state/*.json（排除 worker.json）与 state/*.claimed；逐任务捕获错误，一个坏记录不拖垮其余。
  */
-export async function recoverInterrupted(cfg, runtime) {
+export async function recoverInterrupted(cfg, runtime, options = {}) {
+  const queryIdentity = options && typeof options.queryIdentity === 'function' ? options.queryIdentity : queryProcessIdentity;
   let entries;
   try {
     entries = fs.readdirSync(cfg.stateDir, { withFileTypes: true });
@@ -2140,7 +2401,7 @@ export async function recoverInterrupted(cfg, runtime) {
   let recovered = 0;
   for (const stem of stems) {
     try {
-      recovered += await recoverOneTask(cfg, stem, stateStems.has(stem), claimedStems.has(stem), runtime);
+      recovered += await recoverOneTask(cfg, stem, stateStems.has(stem), claimedStems.has(stem), runtime, queryIdentity);
     } catch (error) {
       appendWorkerLog(cfg, `recovery error taskId=${stem}: ${errBrief(error)}`);
     }
