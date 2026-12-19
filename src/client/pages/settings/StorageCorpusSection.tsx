@@ -148,6 +148,7 @@ export function StorageCorpusSection(props: StorageCorpusSectionProps): ReactNod
 
       </div><div hidden={section!==3}>
       <CorpusTokensAuditCard
+        isActive={isActive && section === 3}
         tokens={tokens}
         accessLogs={accessLogs}
         accessLogsLoading={accessLogsLoading}

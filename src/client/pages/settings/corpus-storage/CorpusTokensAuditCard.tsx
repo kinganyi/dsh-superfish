@@ -9,9 +9,9 @@ import {
   type CorpusAccessLogDto,
   type CorpusIngestTokenChannelKindDto,
   type CorpusIngestTokenDto,
-  type CreatedCorpusIngestTokenDto,
 } from "../../../api.ts";
-import { Badge, CopyButton } from "../../../components/Primitives.tsx";
+import { Badge } from "../../../components/Primitives.tsx";
+import { useProtectedValue } from "../../../components/ProtectedValue.tsx";
 import { SfSelect, type SfSelectOption } from "../../../components/SfSelect.tsx";
 import {
   CORPUS_PRIVACY_TIER_ZH,
@@ -29,6 +29,8 @@ const TOKEN_CHANNEL_OPTIONS: readonly SfSelectOption<CorpusIngestTokenChannelKin
 ];
 
 export interface CorpusTokensAuditCardProps {
+  /** Keep-Alive gate: leaving this tab/settings page wipes a displayed plaintext token. */
+  readonly isActive?: boolean;
   readonly tokens: readonly CorpusIngestTokenDto[];
   readonly accessLogs: readonly CorpusAccessLogDto[];
   readonly accessLogsLoading?: boolean;
@@ -40,13 +42,21 @@ export interface CorpusTokensAuditCardProps {
 }
 
 export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactNode {
+  const { isActive = true } = props;
+  const { secretRef, areaRef, phase, show, hide, copy } = useProtectedValue({ active: isActive });
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [tokenName, setTokenName] = useState("");
   const [tokenChannelKind, setTokenChannelKind] = useState<CorpusIngestTokenChannelKindDto>("protocol_bot");
   const [tokenBotId, setTokenBotId] = useState("");
   const [tokenAllowedHosts, setTokenAllowedHosts] = useState("*");
-  const [createdToken, setCreatedToken] = useState<CreatedCorpusIngestTokenDto | null>(null);
+  // Only non-secret metadata enters state; the one-time plaintext lives solely in the DOM node.
+  const [createdMeta, setCreatedMeta] = useState<{ readonly tokenId: string; readonly name: string } | null>(null);
   const [showAccessLogs, setShowAccessLogs] = useState(false);
+
+  const dismissCreated = (): void => {
+    hide();
+    setCreatedMeta(null);
+  };
 
   const toggleAccessLogs = (): void => {
     const next = !showAccessLogs;
@@ -62,6 +72,7 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
       props.onError({ code: "INVALID_TOKEN_NAME", message: "请填写外部接入令牌名称。" });
       return;
     }
+    dismissCreated();
     setBusyKey("token:create");
     props.onError(null);
     const allowedHosts = tokenAllowedHosts
@@ -79,10 +90,18 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
       props.onError({ code: res.code, message: `创建令牌失败：${res.message}` });
       return;
     }
-    setCreatedToken(res.data);
+    const tokenId = res.data.tokenId;
+    const name = res.data.name;
+    // The one-time plaintext goes straight from this response into the uncontrolled <code> node.
+    // It is never assigned to React state/props; scrub the local response copy immediately after.
+    const shown = show(res.data.plainToken);
+    (res.data as { plainToken: string }).plainToken = "";
+    if (shown) setCreatedMeta({ tokenId, name });
     setTokenName("");
     setTokenBotId("");
-    props.onNotice(`已创建令牌「${res.data.name}」，请立即复制保存。`);
+    props.onNotice(shown
+      ? `已创建令牌「${name}」，请立即复制保存。`
+      : `已创建令牌「${name}」，但页面已离开，未显示令牌。请吊销后重新创建。`);
     await props.onRefreshStorage();
   };
 
@@ -95,7 +114,7 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
       props.onError({ code: res.code, message: `吊销令牌「${name}」失败：${res.message}` });
       return;
     }
-    if (createdToken?.tokenId === tokenId) setCreatedToken(null);
+    if (createdMeta?.tokenId === tokenId) dismissCreated();
     props.onNotice(`已吊销令牌「${name}」。`);
     await props.onRefreshStorage();
   };
@@ -148,60 +167,66 @@ export function CorpusTokensAuditCard(props: CorpusTokensAuditCardProps): ReactN
         </button>
       </div>
 
-      {createdToken && (
-        <div
-          style={{
-            padding: "11px 13px",
-            borderRadius: 9,
-            background: "var(--sf-ok-soft)",
-            border: "1px solid var(--sf-ok-border)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 7,
-          }}
-        >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <strong style={{ fontSize: 13, color: "var(--sf-ok)" }}>
-              令牌仅显示一次，请立即复制保存。
-            </strong>
-            <div style={{ display: "flex", gap: 6 }}>
-              <CopyButton
-                text={createdToken.plainToken}
-                label="复制令牌"
-                copiedLabel="已复制"
-                primary
-                style={{ fontSize: 13, padding: "3px 9px" }}
-                onFallback={() => props.onNotice("请手动选中令牌并复制。")}
-              />
+      {/* Always mounted so the one-time plaintext can be written straight into the <code> node.
+          It is empty whenever the panel is hidden; non-secret metadata alone decides visibility. */}
+      <div
+        ref={areaRef}
+        style={{
+          display: createdMeta ? "flex" : "none",
+          padding: "11px 13px",
+          borderRadius: 9,
+          background: "var(--sf-ok-soft)",
+          border: "1px solid var(--sf-ok-border)",
+          flexDirection: "column",
+          gap: 7,
+        }}
+      >
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <strong style={{ fontSize: 13, color: phase === "visible" ? "var(--sf-ok)" : "var(--sf-ink-2)" }}>
+            {phase === "visible" ? "令牌仅显示一次，15 秒后或离开时自动隐藏。" : "令牌已隐藏。如未保存，请吊销后重新创建。"}
+          </strong>
+          <div style={{ display: "flex", gap: 6 }}>
+            {phase === "visible" && (
               <button
                 type="button"
-                className="sf-btn"
-                style={{ fontSize: 13, padding: "3px 8px" }}
-                onClick={() => setCreatedToken(null)}
+                className="sf-btn sf-btn-primary"
+                style={{ fontSize: 13, padding: "3px 9px" }}
+                onClick={() => void copy((copied) => props.onNotice(copied
+                  ? "已复制令牌，请留意剪贴板。"
+                  : "无法访问剪贴板，请手动选中令牌并复制。"))}
               >
-                我已保存，收起
+                复制令牌
               </button>
-            </div>
-          </div>
-          <div
-            className="sf-mono"
-            style={{
-              padding: "7px 10px",
-              borderRadius: 6,
-              background: "var(--sf-surface)",
-              border: "1px solid var(--sf-border)",
-              wordBreak: "break-all",
-              userSelect: "all",
-            }}
-          >
-            {createdToken.plainToken}
-          </div>
-          <div className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-2)", lineHeight: 1.55 }}>
-            <div>协议上报：POST /superfish/api/corpus/ingest · 请求头：Authorization: Bearer &lt;令牌&gt;</div>
-            <div>IM 桥接：POST /superfish/api/corpus/im-webhook/feishu · 支持 feishu / wecom / weixin / qq</div>
+            )}
+            <button
+              type="button"
+              className="sf-btn"
+              style={{ fontSize: 13, padding: "3px 8px" }}
+              onClick={dismissCreated}
+            >
+              收起
+            </button>
           </div>
         </div>
-      )}
+        <div
+          className="sf-mono"
+          style={{
+            display: phase === "visible" ? "block" : "none",
+            padding: "7px 10px",
+            borderRadius: 6,
+            background: "var(--sf-surface)",
+            border: "1px solid var(--sf-border)",
+            wordBreak: "break-all",
+            userSelect: "all",
+          }}
+        >
+          <code ref={secretRef} style={{ font: "inherit", color: "inherit" }} />
+        </div>
+        <div className="sf-mono" style={{ fontSize: 13, color: "var(--sf-ink-2)", lineHeight: 1.55 }}>
+          <div>协议上报：POST /superfish/api/corpus/ingest · 请求头：Authorization: Bearer &lt;令牌&gt;</div>
+          <div>IM 桥接：POST /superfish/api/corpus/im-webhook/feishu · 支持 feishu / wecom / weixin / qq</div>
+        </div>
+      </div>
 
       <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
         <strong style={{ fontSize: 13 }}>已创建令牌（{props.tokens.length}）</strong>
