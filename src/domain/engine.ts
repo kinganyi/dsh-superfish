@@ -83,6 +83,7 @@ import {
 import {
   computeHopFromStats,
   MAX_STEERING_HOPS,
+  resolveCallerProjectRole,
   type GoalProposalStatus,
   type GoalProposalView,
   type ProjectMemberRole,
@@ -1128,38 +1129,27 @@ export class SuperfishEngine {
         "彻底删除项目属于不可逆操作，必须经二次确认（confirmed=true）后执行",
       );
     }
-    const attr = resolveAttributionEnvelope({
-      actorKind: params.actorKind ?? "human",
-      actorId: params.actorId ?? "owner",
-      recordedBy: "panel:human_gate",
-      delegationRef: "human_gate:project.delete",
-      override: params.attribution,
-    });
-    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    if (!attrCheck.ok) {
-      return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
-    }
+    const gate = this.assertHumanGate(
+      {
+        actorId: params.actorId ?? "owner",
+        actorKind: params.actorKind ?? "human",
+        humanApprovalVerified: params.humanApprovalVerified,
+        attribution: params.attribution,
+      },
+      {
+        action: "project.delete",
+        targetKind: "project",
+        targetId: projectKey.trim(),
+        denyMessage: "彻底删除项目属于不可逆人门边界，必须由已验人类所有者显式确认",
+        delegationRef: "human_gate:project.delete",
+      },
+    );
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
     try {
       const existing = this.storage.getProjectDetail(projectKey.trim());
       if (!existing) {
         return errResult("PROJECT_NOT_FOUND", `未找到项目：${projectKey}`);
-      }
-      const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
-      if (attr.actorKind !== "human" || humanVerified !== true) {
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
-          action: "project.delete",
-          targetKind: "project",
-          targetId: existing.project.projectId,
-          decision: "deny",
-          reason: "彻底删除项目属于不可逆人门边界，必须由已验人类所有者显式确认",
-          traceId: nextId("trace"),
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return errResult("HUMAN_GATE_REQUIRED", "彻底删除项目属于不可逆操作，必须由已验人类所有者显式确认");
       }
 
       const policyRes = this.evaluatePolicy({
@@ -1168,7 +1158,7 @@ export class SuperfishEngine {
         capability: "project.delete",
         scopeKind: "project",
         scopeId: existing.project.projectId,
-        humanApprovalVerified: humanVerified,
+        humanApprovalVerified: true,
         auditAction: "project.delete",
         auditTargetKind: "project",
         auditTargetId: existing.project.projectId,
@@ -1245,39 +1235,35 @@ export class SuperfishEngine {
     if (!params.path || params.path.trim().length === 0 || hasPathTraversal(params.path)) {
       return errResult("INVALID_ROOT_PATH", "目录路径无效或包含非法穿越段");
     }
-    const attr = resolveAttributionEnvelope({
-      actorKind,
-      actorId: params.actorId,
-      recordedBy: actorKind === "human" ? "panel:projects" : "tool:project_root_bind",
-      override: params.attribution,
-    });
-    const attrCheck = validateAttributionEnvelope(attr);
-    if (!attrCheck.ok) {
-      return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
-    }
+    let attr: AttributionEnvelope;
     if (purpose === "artifacts") {
-      const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
-      if (
-        attr.actorKind !== "human"
-        || humanVerified !== true
-        || attr.recordedBy.startsWith("tool:")
-        || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
-      ) {
-        const traceId = nextId("trace");
-        this.storage.appendAudit({
-          actorKind: attr.actorKind,
-          actorId: attr.actorId,
+      const gate = this.assertHumanGate(
+        {
+          actorId: params.actorId,
+          actorKind,
+          humanApprovalVerified: params.humanApprovalVerified,
+          attribution: params.attribution,
+        },
+        {
           action: "project.root.bind",
           targetKind: "project_root",
           targetId: params.projectKey,
-          decision: "deny",
-          reason: "artifacts 成果区目录只能由已验人类所有者（Owner）显式绑定；AI/工具无权绑定成果区",
-          traceId,
-          onBehalfOf: attr.onBehalfOf,
-          recordedBy: attr.recordedBy,
-          delegationRef: attr.delegationRef,
-        });
-        return errResult("HUMAN_GATE_REQUIRED", "artifacts 成果区目录只能由已验人类所有者（Owner）在面板显式绑定；AI/工具不可绑定成果区");
+          denyMessage: "artifacts 成果区目录只能由已验人类所有者（Owner）在面板显式绑定；AI/工具不可绑定成果区",
+          delegationRef: "human_gate:project.kr.artifact_root",
+        },
+      );
+      if (!gate.ok) return gate.result;
+      attr = gate.attr;
+    } else {
+      attr = resolveAttributionEnvelope({
+        actorKind,
+        actorId: params.actorId,
+        recordedBy: actorKind === "human" ? "panel:projects" : "tool:project_root_bind",
+        override: params.attribution,
+      });
+      const attrCheck = validateAttributionEnvelope(attr);
+      if (!attrCheck.ok) {
+        return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
       }
     }
     try {
@@ -1301,7 +1287,8 @@ export class SuperfishEngine {
         capability: "project.root.bind",
         scopeKind: "project",
         scopeId: detail.project.projectId,
-        targetPath: params.path,
+        // Validate the resolved/stored effective path (realpath for artifacts), not only the raw input.
+        targetPath: effectivePath,
         reason: params.label,
         auditAction: "project.root.bind",
         auditTargetKind: "project",
@@ -1700,31 +1687,49 @@ export class SuperfishEngine {
   }
 
   /**
-   * Human-gate guard for KR Owner actions. Non-human / unverified / tool-recorded / bot-prefixed
-   * actors are ALWAYS denied and leave an immutable deny audit row (same pattern as goal proposals).
+   * Single fail-closed human-gate primitive (R-07). A gate passes ONLY when:
+   *  - the attribution is a real human AND the trusted transport explicitly asserted
+   *    `humanApprovalVerified === true` (never inferred from `actorKind`);
+   *  - the provenance is not a tool channel and the actor id is not a non-human principal;
+   *  - all four attribution slots (actor / onBehalfOf / recordedBy / delegationRef) are complete.
+   * Every rejection appends an immutable deny audit row and returns a typed DomainResult error.
    */
-  private krHumanGate(
+  private assertHumanGate(
     params: {
-      readonly actorId: string;
+      readonly actorId?: string;
       readonly actorKind?: ActorKind;
       readonly humanApprovalVerified?: boolean;
       readonly attribution?: Partial<AttributionEnvelope>;
     },
-    gate: { readonly action: string; readonly targetKind: string; readonly targetId: string; readonly denyMessage: string },
+    gate: {
+      readonly action: string;
+      readonly targetKind: string;
+      readonly targetId: string;
+      readonly denyMessage: string;
+      readonly denyCode?: string;
+      readonly recordedBy?: string;
+      readonly delegationRef?: string;
+      readonly defaultActorId?: string;
+    },
   ): { readonly ok: true; readonly attr: AttributionEnvelope } | { readonly ok: false; readonly result: DomainResult<never> } {
+    const rawActorId =
+      typeof params.actorId === "string" && params.actorId.trim().length > 0
+        ? params.actorId.trim()
+        : (gate.defaultActorId ?? "");
     const attr = resolveAttributionEnvelope({
       actorKind: params.actorKind ?? "human",
-      actorId: params.actorId,
-      recordedBy: "panel:human_gate",
-      delegationRef: `human_gate:${gate.action}`,
+      actorId: rawActorId,
+      recordedBy: gate.recordedBy ?? "panel:human_gate",
+      delegationRef: gate.delegationRef ?? `human_gate:${gate.action}`,
       override: params.attribution,
     });
     const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    // Fail-closed by default: only an explicit transport-verified `true` passes the human gate.
     const humanVerified = params.humanApprovalVerified === true;
+    const denyCode = gate.denyCode ?? "HUMAN_GATE_REQUIRED";
     if (
       attr.actorKind !== "human"
       || humanVerified !== true
+      || rawActorId.length === 0
       || attr.recordedBy.startsWith("tool:")
       || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
     ) {
@@ -1741,7 +1746,7 @@ export class SuperfishEngine {
         recordedBy: attr.recordedBy,
         delegationRef: attr.delegationRef,
       });
-      return { ok: false, result: errResult("HUMAN_GATE_REQUIRED", gate.denyMessage) };
+      return { ok: false, result: errResult(denyCode, gate.denyMessage) };
     }
     if (!attrCheck.ok) {
       this.storage.appendAudit({
@@ -1760,6 +1765,25 @@ export class SuperfishEngine {
       return { ok: false, result: errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败") };
     }
     return { ok: true, attr };
+  }
+
+  /**
+   * Human-gate guard for KR Owner actions. Delegates to the single fail-closed primitive.
+   */
+  private krHumanGate(
+    params: {
+      readonly actorId: string;
+      readonly actorKind?: ActorKind;
+      readonly humanApprovalVerified?: boolean;
+      readonly attribution?: Partial<AttributionEnvelope>;
+    },
+    gate: { readonly action: string; readonly targetKind: string; readonly targetId: string; readonly denyMessage: string },
+  ): { readonly ok: true; readonly attr: AttributionEnvelope } | { readonly ok: false; readonly result: DomainResult<never> } {
+    return this.assertHumanGate(params, {
+      ...gate,
+      recordedBy: "panel:human_gate",
+      delegationRef: `human_gate:${gate.action}`,
+    });
   }
 
   private krProposalProjectMatches(projectKey: string | undefined, projectId: string): boolean {
@@ -2598,9 +2622,15 @@ export class SuperfishEngine {
     readonly actorKind?: ActorKind;
     readonly humanApprovalVerified?: boolean;
     readonly attribution?: Partial<AttributionEnvelope>;
+    /** @deprecated Ignored for authorization: caller role is derived from real membership + session. */
     readonly callerRole?: "pm" | "leader" | "worker" | null;
+    /** @deprecated Ignored for authorization: caller role is derived from real membership + session. */
     readonly callerStreamId?: string | null;
+    /** @deprecated Ignored for authorization: active membership is read from the project roster. */
     readonly callerIsActiveMember?: boolean;
+    /** Host-verified caller session identity (only used to bind an active membership, never trusted from AI args). */
+    readonly callerSessionUid?: string | null;
+    readonly callerHostSessionId?: string | null;
   }): DomainResult<{ readonly delivery: KrDeliveryView; readonly keyResult: ProjectKeyResultView }> {
     const actorKind: ActorKind = params.actorKind ?? "human";
     const attr = resolveAttributionEnvelope({
@@ -2636,14 +2666,43 @@ export class SuperfishEngine {
       );
       return errResult("HUMAN_GATE_REQUIRED", "仅已验人类所有者（Owner）可在面板提交交付；AI 请通过可信工具身份提交");
     }
+    // SECURITY (R-07): NEVER trust callerRole / callerStreamId / callerIsActiveMember flags from
+    // the request. Re-derive role + stream + active membership from the persisted roster and the
+    // host-verified caller session identity. (The flags remain accepted only for source compat.)
+    const callerHostSessionId =
+      typeof params.callerHostSessionId === "string" && params.callerHostSessionId.trim().length > 0
+        ? params.callerHostSessionId.trim()
+        : null;
+    const callerSession =
+      callerHostSessionId !== null ? this.storage.getSessionByHostId("dsh", callerHostSessionId) : null;
+    const callerSessionUid =
+      callerSession?.sessionUid
+      ?? (typeof params.callerSessionUid === "string" && params.callerSessionUid.trim().length > 0
+        ? params.callerSessionUid.trim()
+        : null);
+    const callerSessionProjectId = callerSession?.projectId ?? null;
+    const memberships = this.storage.listProjectMemberships(kr.projectId);
+    const derivedCaller = resolveCallerProjectRole({
+      memberships,
+      defaultBotId: null,
+      targetProjectId: kr.projectId,
+      callerSessionProjectId,
+      actorId: attr.actorId,
+      sessionUid: callerSessionUid,
+      hostSessionId: callerHostSessionId,
+      hasHostExec: callerHostSessionId !== null,
+      claimedCallerBotId: "",
+      allowUnverifiedDefaultPm: false,
+    });
+    const derivedActiveMember = memberships.some((m) => m.status === "active" && m.botId === attr.actorId);
     const permission = canSubmitKrDelivery({
       ownerAuthorized,
-      callerRole: params.callerRole ?? null,
-      callerStreamId: params.callerStreamId ?? null,
+      callerRole: derivedCaller.role,
+      callerStreamId: derivedCaller.streamId,
       actorId: attr.actorId,
       krStreamId: kr.streamId,
       krOwnerBotId: kr.ownerBotId,
-      callerIsActiveMember: params.callerIsActiveMember === true,
+      callerIsActiveMember: derivedActiveMember,
     });
     if (!permission.allowed) {
       const traceId = nextId("trace");
@@ -3402,41 +3461,13 @@ export class SuperfishEngine {
     },
     gate: { readonly action: string; readonly targetKind: string; readonly targetId: string; readonly denyMessage: string },
   ): { readonly ok: true; readonly attr: AttributionEnvelope } | { readonly ok: false; readonly result: DomainResult<never> } {
-    const actorId = typeof params.actorId === "string" && params.actorId.trim() ? params.actorId.trim() : "owner";
-    const attr = resolveAttributionEnvelope({
-      actorKind: params.actorKind ?? "human",
-      actorId,
+    return this.assertHumanGate(params, {
+      ...gate,
+      denyCode: "OWNER_REQUIRED",
       recordedBy: "panel:patrol",
       delegationRef: `human_gate:${gate.action}`,
-      override: params.attribution,
+      defaultActorId: "owner",
     });
-    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    // Fail-closed by default: only an explicit transport-verified `true` passes the owner gate.
-    const humanVerified = params.humanApprovalVerified === true;
-    if (
-      attr.actorKind !== "human"
-      || humanVerified !== true
-      || attr.recordedBy.startsWith("tool:")
-      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
-      || !attrCheck.ok
-    ) {
-      const traceId = nextId("trace");
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: gate.action,
-        targetKind: gate.targetKind,
-        targetId: gate.targetId,
-        decision: "deny",
-        reason: attrCheck.ok ? gate.denyMessage : `ATTRIBUTION_INCOMPLETE: ${attrCheck.reason ?? "四格归属留痕校验失败"}`,
-        traceId,
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return { ok: false, result: errResult("OWNER_REQUIRED", gate.denyMessage) };
-    }
-    return { ok: true, attr };
   }
 
   private patrolGoalRefFromKr(kr: ProjectKeyResultView): PatrolGoalRef {
@@ -5236,8 +5267,14 @@ export class SuperfishEngine {
       const rawHandlerId = (params.handledById ?? "").trim();
 
       if (params.handledByKind === "human") {
+        const attributionActorKind =
+          typeof params.attribution?.actorKind === "string"
+            ? params.attribution.actorKind.trim().toLowerCase()
+            : "";
         if (
           recordedBy.startsWith("tool:") ||
+          recordedBy.startsWith("runtime:") ||
+          (params.attribution?.actorKind !== undefined && attributionActorKind !== "human") ||
           !rawHandlerId ||
           NON_HUMAN_ACTOR_ID_RE.test(rawHandlerId)
         ) {
@@ -5258,7 +5295,9 @@ export class SuperfishEngine {
         }
       }
 
-      if (existing.status === "awaiting_human" && params.status === "answered" && params.handledByKind !== "human") {
+      // awaiting_human is a human-only boundary: NO non-human caller may terminate it, whether by
+      // "answered", "aborted" or "timed_out". Only an explicitly human-verified resolution may close it.
+      if (existing.status === "awaiting_human" && params.handledByKind !== "human") {
         this.storage.appendAudit({
           actorKind: params.handledByKind || "bot",
           actorId: rawHandlerId || "unknown",
@@ -5266,13 +5305,13 @@ export class SuperfishEngine {
           targetKind: "question_ticket",
           targetId: params.ticketId,
           decision: "deny",
-          reason: "提问单处于 awaiting_human（人类必答）状态，禁止非人类主体代答结单",
+          reason: "提问单处于 awaiting_human（人类必答）状态，禁止非人类主体以任何状态终止或代答结单",
           traceId: nextId("trace"),
           onBehalfOf: params.attribution?.onBehalfOf ?? null,
           recordedBy: recordedBy || "domain:question_resolve",
           delegationRef: params.attribution?.delegationRef ?? null,
         });
-        return errResult("HUMAN_GATE_REQUIRED", "该提问单处于等待人类必答态（awaiting_human），禁止非人类主体结单");
+        return errResult("HUMAN_GATE_REQUIRED", "该提问单处于等待人类必答态（awaiting_human），禁止非人类主体终止或结单");
       }
 
       let normalizedAnswers = params.answers;
@@ -5819,12 +5858,23 @@ export class SuperfishEngine {
   checkSessionWriteScope(
     hostSessionId: string,
     targetPaths: readonly string[],
+    options?: {
+      /** Host-supplied realpath/relative resolver (`agent-scope-guard.ts`); the domain stays fs-free. */
+      readonly resolvePath?: (rawPath: string, cwd: string | null) => string;
+      readonly cwd?: string | null;
+    },
   ): WriteScopeCheckResult {
     try {
       const sess = this.storage.getSessionByHostId("dsh", hostSessionId);
       if (!sess) return { allowed: true };
       const pres = this.storage.getPresenceBySession(sess.sessionUid);
       if (!pres || pres.writeScopes.length === 0) return { allowed: true };
+      if (options?.resolvePath) {
+        const cwd = options.cwd ?? sess.cwd ?? null;
+        const resolvedScopes = pres.writeScopes.map((scope) => options.resolvePath!(scope, cwd));
+        const resolvedTargets = targetPaths.map((target) => options.resolvePath!(target, cwd));
+        return evaluateWriteScope(resolvedScopes, resolvedTargets);
+      }
       return evaluateWriteScope(pres.writeScopes, targetPaths);
     } catch (err) {
       return {
@@ -6824,39 +6874,15 @@ export class SuperfishEngine {
     if (!params.proposalId || params.proposalId.trim().length === 0) {
       return errResult("INVALID_PROPOSAL_ID", "草案标识不能为空");
     }
-    const attr = resolveAttributionEnvelope({
-      actorKind: params.actorKind ?? "human",
-      actorId: params.actorId,
-      recordedBy: "panel:human_gate",
+    const gate = this.assertHumanGate(params, {
+      action: "project.goal.approve",
+      targetKind: "goal_proposal",
+      targetId: params.proposalId.trim(),
+      denyMessage: "项目总目标变更属于不可代人门，必须由已验人类所有者在面板显式确认生效",
       delegationRef: "human_gate:project.goal.approve",
-      override: params.attribution,
     });
-    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    if (!attrCheck.ok) {
-      return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
-    }
-    const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
-    if (
-      attr.actorKind !== "human"
-      || humanVerified !== true
-      || attr.recordedBy.startsWith("tool:")
-      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
-    ) {
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: "project.goal.approve",
-        targetKind: "goal_proposal",
-        targetId: params.proposalId.trim(),
-        decision: "deny",
-        reason: "项目总目标变更属于不可代人门，禁止 AI 或非人类主体直接批准生效",
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return errResult("HUMAN_GATE_REQUIRED", "项目总目标变更属于不可代人门，必须由已验人类所有者在面板显式确认生效");
-    }
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
     try {
       const settled = this.storage.runControlTx(() => {
         const res = this.storage.settleGoalProposal(params.proposalId.trim(), "approved", attr.actorId, params.note);
@@ -6920,39 +6946,15 @@ export class SuperfishEngine {
     if (!params.proposalId || params.proposalId.trim().length === 0) {
       return errResult("INVALID_PROPOSAL_ID", "草案标识不能为空");
     }
-    const attr = resolveAttributionEnvelope({
-      actorKind: params.actorKind ?? "human",
-      actorId: params.actorId,
-      recordedBy: "panel:human_gate",
+    const gate = this.assertHumanGate(params, {
+      action: "project.goal.reject",
+      targetKind: "goal_proposal",
+      targetId: params.proposalId.trim(),
+      denyMessage: "项目总目标变更裁决属于不可代人门，必须由已验人类所有者操作",
       delegationRef: "human_gate:project.goal.reject",
-      override: params.attribution,
     });
-    const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
-    if (!attrCheck.ok) {
-      return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
-    }
-    const humanVerified = params.humanApprovalVerified ?? (attr.actorKind === "human");
-    if (
-      attr.actorKind !== "human"
-      || humanVerified !== true
-      || attr.recordedBy.startsWith("tool:")
-      || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
-    ) {
-      this.storage.appendAudit({
-        actorKind: attr.actorKind,
-        actorId: attr.actorId,
-        action: "project.goal.reject",
-        targetKind: "goal_proposal",
-        targetId: params.proposalId.trim(),
-        decision: "deny",
-        reason: "项目总目标变更裁决属于不可代人门，禁止 AI 或非人类主体驳回",
-        traceId: nextId("trace"),
-        onBehalfOf: attr.onBehalfOf,
-        recordedBy: attr.recordedBy,
-        delegationRef: attr.delegationRef,
-      });
-      return errResult("HUMAN_GATE_REQUIRED", "项目总目标变更裁决属于不可代人门，必须由已验人类所有者操作");
-    }
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
     try {
       const settled = this.storage.runControlTx(() => {
         const res = this.storage.settleGoalProposal(params.proposalId.trim(), "rejected", attr.actorId, params.note);
@@ -8694,6 +8696,20 @@ export class SuperfishEngine {
     if (!input.body || input.body.trim().length === 0) {
       return errResult("INVALID_MEMORY_BODY", "Memory body is required");
     }
+    // R-07: never let an AI/tool channel self-declare a human author. A human-authored memory
+    // must not carry bot origin / tool provenance / a non-human principal id.
+    const memoryRecordedBy =
+      typeof input.attribution?.recordedBy === "string" ? input.attribution.recordedBy.trim() : "";
+    if (
+      input.createdByKind === "human"
+      && (
+        input.origin === "bot"
+        || memoryRecordedBy.startsWith("tool:")
+        || NON_HUMAN_ACTOR_ID_RE.test(input.createdById ?? "")
+      )
+    ) {
+      return errResult("HUMAN_GATE_VIOLATION", "禁止通过工具/AI 通道伪造 createdByKind=human 写入记忆");
+    }
     const resolvedScope = resolveMemoryScope({
       scopeKind: input.scopeKind,
       scopeId: input.scopeId,
@@ -8703,6 +8719,14 @@ export class SuperfishEngine {
     });
     if (!resolvedScope.ok) {
       return errResult(resolvedScope.code, resolvedScope.message);
+    }
+    // Shared role-scope memory is human-admitted only: AI/BOT callers must go through the
+    // mem_admissions proposal flow (`superfish_remember` -> pending admission), never write directly.
+    if (resolvedScope.scopeKind === "role" && input.createdByKind !== "human") {
+      return errResult(
+        "ROLE_SCOPE_HUMAN_ONLY",
+        "共享 role 作用域只能由人类所有者直接写入；AI/BOT 必须提交记忆准入提案并由人类确认",
+      );
     }
     const cleanSupersedesId =
       typeof input.supersedesEntryId === "string" && input.supersedesEntryId.trim().length > 0
@@ -10695,17 +10719,18 @@ export class SuperfishEngine {
     readonly actorId: string;
     readonly note?: string;
     readonly actorKind?: ActorKind;
+    readonly humanApprovalVerified?: boolean;
     readonly attribution?: Partial<AttributionEnvelope>;
   }): DomainResult<{ readonly approvalId: string; readonly decision: "approved" | "rejected" }> {
-    const attr = resolveAttributionEnvelope({
-      actorKind: params.actorKind ?? "human",
-      actorId: params.actorId,
-      recordedBy: "panel:human_gate",
+    const gate = this.assertHumanGate(params, {
+      action: params.decision === "approved" ? "approval.high_risk.approve" : "approval.high_risk.reject",
+      targetKind: "approval",
+      targetId: params.approvalId,
+      denyMessage: "高风险审批裁决属于不可代人门，必须由已验人类所有者显式作出",
       delegationRef: `approval:${params.approvalId}`,
-      override: params.attribution,
     });
-    const attrCheck = validateAttributionEnvelope(attr);
-    if (!attrCheck.ok) return errResult("POLICY_DENIED", attrCheck.reason ?? "四格归属留痕校验失败");
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
     try {
       const ok = this.storage.runControlTx(() => {
         const decided = this.storage.decideHighRiskApproval(params);
@@ -11306,21 +11331,42 @@ export class SuperfishEngine {
   createPolicy(
     input: Parameters<StoragePort["createPolicy"]>[0] & {
       readonly actorKind?: ActorKind;
+      readonly humanApprovalVerified?: boolean;
       readonly attribution?: Partial<AttributionEnvelope>;
     },
   ): DomainResult<PolicyView> {
     if (!input.subjectId.trim() || !input.capability.trim()) {
       return errResult("INVALID_POLICY", "Policy subjectId and capability are required");
     }
-    const attr = resolveAttributionEnvelope({
-      actorKind: input.actorKind ?? "human",
-      actorId: input.grantedBy,
-      recordedBy: "panel:policies",
-      override: input.attribution,
-    });
+    const gate = this.assertHumanGate(
+      {
+        actorId: input.grantedBy,
+        actorKind: input.actorKind ?? "human",
+        humanApprovalVerified: input.humanApprovalVerified,
+        attribution: input.attribution,
+      },
+      {
+        action: "policy.create",
+        targetKind: "policy",
+        targetId: `${input.subjectKind}:${input.subjectId.trim()}:${input.capability.trim()}`,
+        denyMessage: "策略授权的创建/变更属于人类门禁（policy.manage），禁止 AI 或非人类主体自行授权",
+        recordedBy: "panel:policies",
+        delegationRef: "human_gate:policy.manage",
+      },
+    );
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
+    const normalizedInput: Parameters<StoragePort["createPolicy"]>[0] = {
+      ...input,
+      subjectId: input.subjectId.trim(),
+      capability: input.capability.trim().toLowerCase(),
+      scopeKind: input.scopeKind.trim().toLowerCase() as PolicyView["scopeKind"],
+      ...(typeof input.scopeId === "string" ? { scopeId: input.scopeId.trim() || "*" } : {}),
+      ...(typeof input.grantedBy === "string" ? { grantedBy: input.grantedBy.trim() } : {}),
+    };
     try {
       const created = this.storage.runControlTx(() => {
-        const pol = this.storage.createPolicy(input);
+        const pol = this.storage.createPolicy(normalizedInput);
         const traceId = nextId("trace");
         const evt = this.storage.appendEvent({
           type: "policy.created",
@@ -11363,12 +11409,24 @@ export class SuperfishEngine {
     reason?: string,
     options?: CallAttributionOptions,
   ): DomainResult<PolicyView> {
-    const attr = resolveAttributionEnvelope({
-      actorKind: options?.actorKind ?? "human",
-      actorId,
-      recordedBy: "panel:policies",
-      override: options?.attribution,
-    });
+    const gate = this.assertHumanGate(
+      {
+        actorId,
+        actorKind: options?.actorKind ?? "human",
+        humanApprovalVerified: options?.humanApprovalVerified,
+        attribution: options?.attribution,
+      },
+      {
+        action: "policy.revoke",
+        targetKind: "policy",
+        targetId: policyId,
+        denyMessage: "策略撤销属于人类门禁（policy.manage），禁止 AI 或非人类主体自行撤销授权策略",
+        recordedBy: "panel:policies",
+        delegationRef: "human_gate:policy.manage",
+      },
+    );
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
     try {
       const revoked = this.storage.runControlTx(() => {
         const pol = this.storage.revokePolicy(policyId, reason);
@@ -11486,13 +11544,23 @@ export class SuperfishEngine {
     actorId: string,
     options?: CallAttributionOptions,
   ): DomainResult<{ readonly approved: boolean }> {
-    const attr = resolveAttributionEnvelope({
-      actorKind: options?.actorKind ?? "human",
-      actorId,
-      recordedBy: "panel:human_gate",
-      delegationRef: `approval:${approvalId}`,
-      override: options?.attribution,
-    });
+    const gate = this.assertHumanGate(
+      {
+        actorId,
+        actorKind: options?.actorKind ?? "human",
+        humanApprovalVerified: options?.humanApprovalVerified,
+        attribution: options?.attribution,
+      },
+      {
+        action: "executor.outbound.approve",
+        targetKind: "approval",
+        targetId: approvalId,
+        denyMessage: "外发审批属于 Layer 5 人类门禁，必须由已验人类所有者显式批准",
+        delegationRef: `approval:${approvalId}`,
+      },
+    );
+    if (!gate.ok) return gate.result;
+    const attr = gate.attr;
     try {
       const ok = this.storage.runControlTx(() => {
         const approved = this.storage.approveOutboundRequest(approvalId, attr.actorId);
@@ -13917,92 +13985,52 @@ export class SuperfishEngine {
  * (`addProjectRoot` is exposed under 6-layer `project.root.bind` policy enforcement.)
  */
 export const ENGINE_FOR_TOOLS_METHODS = [
-  "getOverview",
-  "getHealth",
-  "getSetting",
-  "listProjects",
-  "getProjectDetail",
   "addProjectRoot",
   "createStream",
-  "updateStreamWeight",
-  "proposeKeyResult",
-  "listKeyResultProposals",
-  "getKeyResultProposal",
-  "submitKeyResultDelivery",
-  "listKeyResultDeliveries",
-  "getKeyResultDelivery",
-  "listKeyResultNudgeCandidates",
-  "patrolProject",
-  "listPatrolFollowups",
-  "getPatrolFollowup",
-  "respondPatrolFollowup",
-  "listProjectMemberships",
-  "findMembershipsBySessionUid",
-  "validateProjectRoleProvision",
-  "provisionProjectRole",
-  "assignProjectRole",
-  "bindMembershipSession",
-  "removeProjectMembership",
-  "proposeGoalChange",
-  "listGoalProposals",
-  "getGoalProposal",
-  "listQuestionTickets",
-  "getQuestionTicket",
+  "enqueueAttentionNotification",
   "escalateQuestionTicket",
-  "resolveQuestionTicket",
-  "readDocContent",
-  "upsertSession",
+  "evaluatePolicy",
+  "getBotDetail",
+  "getFunctionDetail",
+  "getKeyResultDelivery",
+  "getKeyResultProposal",
+  "getPatrolFollowup",
+  "getProjectDetail",
+  "getQuestionTicket",
+  "getRoomMessage",
+  "getRoomSteeringHopStats",
   "getSessionByHostId",
   "getSessionByUid",
-  "listSessions",
-  "listSessionsByBot",
-  "listPresence",
-  "getRoomById",
-  "listRooms",
-  "listRoomMessages",
-  "getRoomSteeringHopStats",
-  "getRoomMessage",
-  "postRoomMessage",
-  "upsertPresence",
-  "listBots",
-  "getBotDetail",
-  "listFunctions",
-  "getFunctionDetail",
-  "exportFunctionPackage",
-  "recordFunctionOutcome",
-  "addFunctionCase",
-  "planDelegation",
-  "writeMemory",
-  "listMemories",
-  "listBotSharedMemories",
-  "getMemoryDetail",
-  "searchFederated",
-  "resolveProvenance2Hop",
-  "listVaultDocs",
-  "getVaultDocDetail",
-  "listVaultBrokenLinks",
-  "ingestVaultBatch",
-  "listVaultTags",
-  "getDualBrainGraph",
-  "assembleInjectContext",
-  "evaluatePushCandidates",
-  "proposeEvolutionItem",
-  "getEvolutionInbox",
-  "recordConversationCaseTag",
-  "getVaultCategoryVocabulary",
-  "getAnalysisOverview",
-  "pullNextAnalysisBatch",
-  "getAnalysisBatchOwner",
-  "markSessionAnalyst",
-  "reportAnalysisBatch",
-  "recordToolSpoofAudit",
-  "enqueueAttentionNotification",
-  "listAttentionItems",
-  "evaluatePolicy",
-  "requestOutboundApproval",
-  "recordCorpusAccess",
-  "resolveProjectIdByCwd",
   "isAnalystSessionId",
+  "listAttentionItems",
+  "listBots",
+  "listGoalProposals",
+  "listKeyResultDeliveries",
+  "listKeyResultNudgeCandidates",
+  "listKeyResultProposals",
+  "listPatrolFollowups",
+  "listProjectMemberships",
+  "listRoomMessages",
+  "listSessions",
+  "markSessionAnalyst",
+  "patrolProject",
+  "postRoomMessage",
+  "proposeEvolutionItem",
+  "proposeGoalChange",
+  "proposeKeyResult",
+  "pullNextAnalysisBatch",
+  "recordCorpusAccess",
+  "recordFunctionOutcome",
+  "recordToolSpoofAudit",
+  "reportAnalysisBatch",
+  "requestOutboundApproval",
+  "resolveProjectIdByCwd",
+  "respondPatrolFollowup",
+  "searchFederated",
+  "submitKeyResultDelivery",
+  "updateStreamWeight",
+  "upsertSession",
+  "writeMemory",
 ] as const satisfies ReadonlyArray<keyof SuperfishEngine>;
 
 export type EngineForTools = Pick<SuperfishEngine, (typeof ENGINE_FOR_TOOLS_METHODS)[number]>;
