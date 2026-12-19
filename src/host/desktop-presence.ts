@@ -17,6 +17,7 @@ import { CompanionError, type CompanionRecord } from "../domain/companion.ts";
 import type { AttentionItemView } from "../domain/storage-port.ts";
 import { join } from "node:path";
 import { parseDesktopProposalRequest, type DesktopProposalRequest } from "./desktop-proposal.ts";
+import type { SessionAlert, SessionAlertKind } from "./dsh-session-alerts.ts";
 
 export type PresenceKind = "question" | "approval" | "reminder" | "commitment" | "attention";
 export type ReceiptAction = "shown" | "dismissed";
@@ -49,6 +50,8 @@ type Delta =
 export interface PresenceFeed {
   readonly attention?: readonly AttentionItemView[];
   readonly commitments?: readonly CompanionRecord[];
+  /** DSH 会话内存提醒的只读快照；只投影 status=active 的条目。 */
+  readonly sessionAlerts?: readonly SessionAlert[];
 }
 
 export interface PresenceExportReceipt {
@@ -128,6 +131,13 @@ const ATTENTION_TITLES: Readonly<Record<string, string>> = {
   stuck: "有事项受阻，需要你留意",
   alert: "SuperFish 有一件事想提醒你",
 };
+const SESSION_ALERT_TITLES: Readonly<Record<SessionAlertKind, string>> = {
+  waiting_answer: "有一个问题等你回答",
+  waiting_approval: "有一项操作等你确认",
+  error: "有一轮任务出错了",
+  interrupted: "有一轮任务已中断",
+  completed: "有一轮任务已完成",
+};
 
 function nowIso(clock: () => number): string {
   return new Date(clock()).toISOString();
@@ -140,6 +150,72 @@ function chars(text: string, max: number): string {
 function plain(text: unknown, max: number): string {
   if (typeof text !== "string") return "";
   return chars(text.replace(/[\u0000-\u001F\u007F-\u009F]/g, " ").replace(/\s+/g, " ").trim(), max).trim();
+}
+
+/** 会话提醒在导出前再脱敏一次明显的凭据形态；不改动原有 attention/commitment 的投影文案。 */
+function redactCredentialHints(text: string): string {
+  return text
+    .replace(/\b(Bearer)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [已隐藏]")
+    .replace(
+      /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|token|password|passwd|secret|authorization)\s*([:=])\s*[^\s,;，；]+/gi,
+      "$1$2[已隐藏]",
+    )
+    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "[已隐藏]")
+    .replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,})\b/g, "[已隐藏]")
+    .replace(/(?:[A-Za-z]:\\|\\\\)[^\s,;，。；）)]+/g, "[路径已隐藏]")
+    .replace(/\/(?:Users|home|root|etc|var|opt|tmp|private|mnt|Volumes)\/[^\s,;，。；）)]+/g, "[路径已隐藏]");
+}
+
+function sessionAlertSummary(raw: string): string {
+  return plain(redactCredentialHints(raw), 240) || "有一条会话提醒";
+}
+
+/** 会话提醒 → 既有 PresenceExportItem：复用旧 kind，不回跳、不带 cwd/标题/原始请求正文。 */
+function mapSessionAlert(alert: SessionAlert, now: number): PresenceExportItem | null {
+  if (alert.status !== "active") return null;
+  const readableId = safeId("session:", alert.id);
+  const id = readableId ?? `session:${revision(["session-alert-id", alert.id]).slice(0, 32)}`;
+  const kind: PresenceKind = alert.kind === "waiting_approval"
+    ? "approval"
+    : alert.kind === "waiting_answer"
+      ? "question"
+      : "attention";
+  const title = SESSION_ALERT_TITLES[alert.kind];
+  let rawSummary = "";
+  switch (alert.kind) {
+    case "waiting_approval":
+      rawSummary = alert.reason
+        ? `工具「${alert.toolName}」：${alert.reason}`
+        : `工具「${alert.toolName}」等待你确认`;
+      break;
+    case "waiting_answer": {
+      const first = alert.questions[0];
+      const question = first?.question ?? "有一项问题需要你回答";
+      const options = first && first.options.length > 0 ? `（选项：${first.options.join(" / ")}）` : "";
+      const more = alert.questionCount > 1 ? ` 等 ${alert.questionCount} 个问题` : "";
+      rawSummary = `${question}${options}${more}`;
+      break;
+    }
+    case "error":
+      rawSummary = `[${alert.error.code}] ${alert.error.message}`;
+      break;
+    case "interrupted":
+      rawSummary = "本轮任务已中断";
+      break;
+    case "completed":
+      rawSummary = "本轮任务已完成";
+      break;
+  }
+  const summary = sessionAlertSummary(rawSummary);
+  const createdAt = new Date(Number.isFinite(alert.createdAt) ? alert.createdAt : now).toISOString();
+  const dueAt = null;
+  const expiresAt = null;
+  // 核心 priority 越小越急；导出沿用旧的“大者优先”数值口径，故取 100 - priority。
+  const priority = Math.max(0, Math.min(100, 100 - alert.priority));
+  const sourceRevision = revision([
+    kind, title, summary, priority, createdAt, dueAt, expiresAt, alert.id, alert.kind, alert.revision,
+  ]);
+  return Object.freeze({ id, kind, title, summary, sourceRevision, priority, createdAt, dueAt, expiresAt, openTarget: null });
 }
 
 function isoOrNull(value: unknown): string | null {
@@ -195,6 +271,11 @@ export function projectPresenceFeed(feed: PresenceFeed, now = Date.now()): Prese
     const expiresAt = null;
     const sourceRevision = revision([kind, title, summary, priority, createdAt, dueAt, expiresAt]);
     out.set(id, Object.freeze({ id, kind, title, summary, sourceRevision, priority, createdAt, dueAt, expiresAt, openTarget: null }));
+  }
+  for (const alert of feed.sessionAlerts ?? []) {
+    if (alert.status !== "active") continue;
+    const item = mapSessionAlert(alert, now);
+    if (item) out.set(item.id, item);
   }
   return [...out.values()];
 }

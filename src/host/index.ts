@@ -88,6 +88,7 @@ import {
 import { installSuperfishSkillsProvider } from "./skills-provider.ts";
 import { DesktopChatError, DesktopPresenceExporter } from "./desktop-presence.ts";
 import { decideDesktopProposal } from "./desktop-proposal.ts";
+import { DshSessionAlerts, createDshSessionAlertsPlugin } from "./dsh-session-alerts.ts";
 import {
   mountOptionalService,
   readArchivedSessionSet,
@@ -351,6 +352,7 @@ export { AnalysisRunner } from "../app/analysis-runner.ts";
 export { AnalysisAutoRunner } from "../app/analysis-auto-runner.ts";
 export { installL1ActionCards, SUPERFISH_DECISION_ACTION } from "./l1-action-cards.ts";
 export { installQuestionWaterfall, QuestionRouterController } from "./question-waterfall.ts";
+export { DshSessionAlerts, createDshSessionAlertsPlugin } from "./dsh-session-alerts.ts";
 export { installSteeringTools, buildSteeringToolDefinitions, resolveTrustedToolActor } from "./steering-tools.ts";
 export { installSuperfishTools, buildAllSuperfishToolDefinitions } from "./tool-registry.ts";
 export { ExternalExecutorRunner, buildSanitizedEnv } from "./external-executor-runner.ts";
@@ -446,6 +448,8 @@ export interface SuperfishRuntimeHandle {
   readonly stationRelay: StationRelay;
   readonly channelNotifier: ChannelNotifier;
   readonly questionRouter: QuestionRouterController;
+  /** 内存中的 DSH 主会话提醒快照（供认证导出/测试读取；不落库）。 */
+  readonly sessionAlerts: DshSessionAlerts;
   readonly panelHandler: PanelRequestHandler;
   readonly corpusIngestClient: CorpusIngestClient;
   readonly backfillScheduler: CorpusBackfillScheduler;
@@ -1421,6 +1425,9 @@ function bootRuntime(
     steeringDispatcher,
     pendingTimeoutMs: config.pendingQuestionTimeoutMs,
   });
+  // 只旁听根 ctx 事件；不改变 waterfall 放行语义，也不把提醒正文写入数据库。
+  const sessionAlerts = new DshSessionAlerts();
+  const sessionAlertsPlugin = createDshSessionAlertsPlugin(ctx, sessionAlerts);
   const disposeSteeringTools = installSuperfishTools({
     ctx,
     library,
@@ -1543,7 +1550,11 @@ function bootRuntime(
         } : undefined,
         feed: () => {
           const attention = engine.listAttentionItems();
-          return { attention: attention.ok ? attention.data : [], commitments: home?.store.dueCommitments(30) ?? [] };
+          return {
+            attention: attention.ok ? attention.data : [],
+            commitments: home?.store.dueCommitments(30) ?? [],
+            sessionAlerts: sessionAlerts.activeItems(),
+          };
         },
       });
       desktopPresence = exporter;
@@ -1762,6 +1773,8 @@ function bootRuntime(
     try { aiWorker.dispose(); } catch { /* ignore */ }
     try { disposeSteeringTools(); } catch { /* ignore */ }
     try { questionRouter.dispose(); } catch { /* ignore */ }
+    try { sessionAlertsPlugin.dispose(); } catch { /* ignore */ }
+    try { sessionAlerts.clear(); } catch { /* ignore */ }
     try { disposeActionCards(); } catch { /* ignore */ }
     try { disposeSkills(); } catch { /* ignore */ }
     try { disposeProjectRoleContext(); } catch { /* ignore */ }
@@ -1841,6 +1854,7 @@ function bootRuntime(
     stationRelay,
     channelNotifier,
     questionRouter,
+    sessionAlerts,
     panelHandler,
     corpusIngestClient,
     backfillScheduler,

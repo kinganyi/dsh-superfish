@@ -799,3 +799,464 @@ export class DshSessionAlerts {
     return true;
   }
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Host 旁听适配器（纯结构类型；不导入 DSH 运行时，不修改、不应答原请求）。
+//
+// pending 覆盖边界：typertGateway 是 RPC/事件网关，不是 pending 集合的权威读口；
+// sessionProjections 的 userQuestions 仅覆盖带 callId 的 timed 问答、没有 approval 状态。
+// 因此这里不轮询、不猜测 DS pending：等待提醒会随本请求的 next() 结算（或 signal abort）解析。
+// 这是请求生命周期层面的确定事实，不冒充全局 pending 对账。
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface DshSessionAlertHostContext {
+  on?(event: string, listener: (...args: unknown[]) => unknown, options?: unknown): unknown;
+  get?(name: string): unknown;
+  logger?: { warn?(...args: unknown[]): void };
+}
+
+export interface DshSessionAlertsPluginHandle {
+  /** 已成功注册的事件名，便于诊断与测试。 */
+  readonly attached: readonly string[];
+  dispose(): void;
+}
+
+interface AbortSignalLike {
+  readonly aborted?: boolean;
+  addEventListener?(type: string, listener: (...args: unknown[]) => void, options?: unknown): unknown;
+  removeEventListener?(type: string, listener: (...args: unknown[]) => void): unknown;
+}
+
+interface HostSessionMeta {
+  readonly sessionId?: string;
+  readonly title?: string;
+  readonly cwd?: string;
+  readonly origin?: string;
+  readonly delegationDepth?: number;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" ? (value as Record<string, unknown>) : undefined;
+}
+
+/** 收集 session/agent/header 的元数据层；只读，循环引用与 getter 异常均安全。 */
+function hostLayers(value: unknown): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const seen = new Set<object>();
+  const visit = (current: unknown, depth: number): void => {
+    const record = asRecord(current);
+    if (!record || seen.has(record) || depth > 5) return;
+    seen.add(record);
+    out.push(record);
+    for (const key of ["session", "agent", "header"]) {
+      const nested = readProperty(record, key);
+      if (nested !== undefined && nested !== current) visit(nested, depth + 1);
+    }
+  };
+  visit(value, 0);
+  return out;
+}
+
+function hostSessionId(value: unknown, depth = 0): string | undefined {
+  if (typeof value === "string") return nonEmpty(value);
+  const record = asRecord(value);
+  if (!record || depth > 5) return undefined;
+  const direct = nonEmpty(readProperty(record, "sessionId")) ?? nonEmpty(readProperty(record, "id"));
+  if (direct) return direct;
+  for (const key of ["session", "agent"] as const) {
+    const nested = readProperty(record, key);
+    if (nested !== undefined && nested !== record) {
+      const id = hostSessionId(nested, depth + 1);
+      if (id) return id;
+    }
+  }
+  return nonEmpty(readProperty(readProperty(record, "header"), "id"));
+}
+
+function hostSessionMeta(value: unknown): HostSessionMeta {
+  let title: string | undefined;
+  let cwd: string | undefined;
+  let origin: string | undefined;
+  let delegationDepth: number | undefined;
+  for (const layer of hostLayers(value)) {
+    if (cwd === undefined) cwd = nonEmpty(readProperty(layer, "cwd"));
+    if (delegationDepth === undefined) {
+      const depth = readProperty(layer, "delegationDepth");
+      if (typeof depth === "number" && Number.isFinite(depth)) delegationDepth = depth;
+    }
+    if (origin === undefined) {
+      const rawOrigin = nonEmpty(readProperty(layer, "origin"));
+      if (rawOrigin !== undefined) {
+        // 旧宿主把 side 作为子代理来源；归一为 subagent 交给核心默认过滤。
+        const normalized = rawOrigin.toLowerCase();
+        origin = normalized === "side" ? "subagent" : normalized;
+      }
+    }
+    if (title === undefined) {
+      title = nonEmpty(readProperty(layer, "title"));
+      if (title === undefined) {
+        const projections = asRecord(readProperty(layer, "projections"));
+        title = nonEmpty(readProperty(asRecord(readProperty(projections, "values")), "title"));
+      }
+    }
+  }
+  const sessionId = hostSessionId(value);
+  return {
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(title !== undefined ? { title } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(origin !== undefined ? { origin } : {}),
+    ...(delegationDepth !== undefined ? { delegationDepth } : {}),
+  };
+}
+
+function sessionLikeOf(value: unknown): unknown {
+  const record = asRecord(value);
+  if (!record) return undefined;
+  const session = readProperty(record, "session");
+  if (asRecord(session)) return session;
+  const agent = asRecord(readProperty(record, "agent"));
+  if (agent) {
+    const nested = readProperty(agent, "session");
+    return asRecord(nested) ? nested : agent;
+  }
+  return record;
+}
+
+/** 可选增强：从 DSH sessionProjections 的 title 单元读最新标题；服务缺失/异常时返回 undefined。 */
+function readProjectedTitle(ctx: DshSessionAlertHostContext, value: unknown): string | undefined {
+  try {
+    const projections = typeof ctx.get === "function" ? ctx.get("sessionProjections") : readProperty(ctx, "sessionProjections");
+    const stateOf = readProperty(projections, "stateOf");
+    if (typeof stateOf !== "function") return undefined;
+    const state = (stateOf as (session: unknown, key: string) => unknown).call(
+      projections,
+      sessionLikeOf(value),
+      "title",
+    );
+    if (typeof state === "string") return nonEmpty(state);
+    return nonEmpty(readProperty(state, "title"));
+  } catch {
+    return undefined;
+  }
+}
+
+function titleForHostValue(
+  ctx: DshSessionAlertHostContext,
+  meta: HostSessionMeta,
+  titles: Map<string, string>,
+  value: unknown,
+): string | undefined {
+  const cached = meta.sessionId !== undefined ? titles.get(meta.sessionId) : undefined;
+  const title = cached ?? meta.title ?? readProjectedTitle(ctx, value);
+  if (title !== undefined && meta.sessionId !== undefined) titles.set(meta.sessionId, title);
+  return title;
+}
+
+function hostAlertContext(meta: HostSessionMeta, title: string | undefined): SessionAlertContext | undefined {
+  if (meta.sessionId === undefined) return undefined;
+  return {
+    sessionId: meta.sessionId,
+    ...(title !== undefined ? { title } : {}),
+    ...(meta.cwd !== undefined ? { cwd: meta.cwd } : {}),
+    ...(meta.origin !== undefined ? { origin: meta.origin } : {}),
+    ...(meta.delegationDepth !== undefined ? { delegationDepth: meta.delegationDepth } : {}),
+  };
+}
+
+/** 只复制问题摘要需要的字段；detail/intent/description/raw signal 等不进入 tracker。 */
+function pickQuestionInputs(value: unknown): UserQuestionItemInput[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.map((raw) => {
+    const item = asRecord(raw);
+    if (!item) return {};
+    const out: {
+      id?: string;
+      question?: string;
+      header?: string;
+      options?: Array<UserQuestionOptionInput | string>;
+      multiSelect?: boolean;
+    } = {};
+    const id = nonEmpty(readProperty(item, "id"));
+    if (id !== undefined) out.id = id;
+    const question = readProperty(item, "question");
+    if (typeof question === "string") out.question = question;
+    const header = readProperty(item, "header");
+    if (typeof header === "string") out.header = header;
+    const multiSelect = readProperty(item, "multiSelect");
+    if (typeof multiSelect === "boolean") out.multiSelect = multiSelect;
+    const rawOptions = readProperty(item, "options");
+    if (Array.isArray(rawOptions)) {
+      const options: Array<UserQuestionOptionInput | string> = [];
+      for (const rawOption of rawOptions) {
+        if (typeof rawOption === "string") {
+          options.push(rawOption);
+          continue;
+        }
+        const label = readProperty(rawOption, "label");
+        options.push(typeof label === "string" ? { label } : {});
+      }
+      out.options = options;
+    }
+    return out;
+  });
+}
+
+function pickPendingIdentity(record: Record<string, unknown> | undefined): PendingIdentityInput {
+  if (!record) return {};
+  const callId = nonEmpty(readProperty(record, "callId"));
+  const timeoutId = nonEmpty(readProperty(record, "timeoutId"));
+  const wait = asRecord(readProperty(record, "wait"));
+  const waitCallId = nonEmpty(readProperty(wait, "callId"));
+  const timeout = asRecord(readProperty(record, "timeout"));
+  const timeoutObjectId = nonEmpty(readProperty(timeout, "id"));
+  return {
+    ...(callId !== undefined ? { callId } : {}),
+    ...(timeoutId !== undefined ? { timeoutId } : {}),
+    ...(waitCallId !== undefined ? { wait: { callId: waitCallId } } : {}),
+    ...(timeoutObjectId !== undefined ? { timeout: { id: timeoutObjectId } } : {}),
+  };
+}
+
+function asAbortSignalLike(value: unknown): AbortSignalLike | undefined {
+  const record = asRecord(value);
+  if (!record) return undefined;
+  if (typeof readProperty(record, "addEventListener") !== "function") return undefined;
+  if (typeof readProperty(record, "removeEventListener") !== "function") return undefined;
+  return record as unknown as AbortSignalLike;
+}
+
+function reportHostObserverError(ctx: DshSessionAlertHostContext, event: string, error: unknown): void {
+  try {
+    const name = error instanceof Error ? error.name : typeof error;
+    ctx.logger?.warn?.(`[dsh-superfish] session-alert observer failed (${event}: ${name})`);
+  } catch {
+    /* 观察失败绝不能影响宿主事件总线 */
+  }
+}
+
+/**
+ * 旁路挂到 waterfall：同步 return next()，保持同一个返回值/异常；只在旁路挂 then/abort 监听，
+ * 结算或取消时把本请求产生的等待提醒标为 resolved。不 await、不包装、不修改 next 的返回值。
+ */
+function passWaterfall(
+  next: unknown,
+  signal: unknown,
+  alertId: string | undefined,
+  kind: PendingSessionAlertKind,
+  tracker: DshSessionAlerts,
+  ctx: DshSessionAlertHostContext,
+): unknown {
+  let settled = false;
+  let removeAbort = (): void => {};
+  const settle = (): void => {
+    if (settled) return;
+    settled = true;
+    try {
+      removeAbort();
+    } catch {
+      /* ignore */
+    }
+    if (alertId === undefined) return;
+    try {
+      tracker.resolvePending(kind, alertId);
+    } catch (error) {
+      reportHostObserverError(ctx, `resolve:${kind}`, error);
+    }
+  };
+  const abort = asAbortSignalLike(signal);
+  try {
+    if (abort && abort.aborted !== true && typeof abort.addEventListener === "function") {
+      const onAbort = (): void => settle();
+      abort.addEventListener("abort", onAbort, { once: true });
+      removeAbort = () => {
+        abort.removeEventListener?.("abort", onAbort);
+      };
+    }
+  } catch {
+    removeAbort = () => {};
+  }
+  if (typeof next !== "function") {
+    settle();
+    return undefined;
+  }
+  let result: unknown;
+  try {
+    result = (next as () => unknown)();
+  } catch (error) {
+    settle();
+    throw error;
+  }
+  let then: unknown;
+  try {
+    then = result !== null && (typeof result === "object" || typeof result === "function")
+      ? (result as { then?: unknown }).then
+      : undefined;
+  } catch {
+    then = undefined;
+  }
+  if (typeof then === "function") {
+    try {
+      void Promise.resolve(result).then(settle, settle);
+    } catch {
+      /* 观察挂接失败时保留原始返回行为 */
+    }
+  } else {
+    settle();
+  }
+  if (abort?.aborted === true) settle();
+  return result;
+}
+
+/**
+ * 创建 Host 旁听适配器并挂上四类根 ctx 监听。它只调用传入的 tracker；不修改/应答任何请求。
+ * `dispose()` 幂等解除监听，不清理 tracker 中已有 active 提醒（由宿主决定）。
+ */
+export function createDshSessionAlertsPlugin(
+  ctx: DshSessionAlertHostContext,
+  tracker: DshSessionAlerts,
+): DshSessionAlertsPluginHandle {
+  const titles = new Map<string, string>();
+  const disposers: Array<() => void> = [];
+  const attached: string[] = [];
+
+  const register = (
+    event: string,
+    listener: (...args: unknown[]) => unknown,
+    options: Record<string, unknown>,
+  ): void => {
+    if (typeof ctx.on !== "function") return;
+    try {
+      const handle = ctx.on(event, listener, options);
+      attached.push(event);
+      if (typeof handle === "function") {
+        disposers.push(handle as () => void);
+      } else {
+        const dispose = readProperty(handle, "dispose");
+        if (typeof dispose === "function") {
+          disposers.push(() => {
+            (dispose as (this: unknown) => void).call(handle);
+          });
+        }
+      }
+    } catch (error) {
+      reportHostObserverError(ctx, `attach:${event}`, error);
+    }
+  };
+
+  register("session/event", (session: unknown, event: unknown): void => {
+    try {
+      const ev = asRecord(event);
+      const type = nonEmpty(readProperty(ev, "type"));
+      if (type === "session/title") {
+        const meta = hostSessionMeta(session);
+        if (meta.sessionId === undefined) return;
+        const data = asRecord(readProperty(ev, "data"));
+        const title = nonEmpty(readProperty(data, "title")) ?? meta.title ?? readProjectedTitle(ctx, session);
+        if (title !== undefined) titles.set(meta.sessionId, title);
+        return;
+      }
+      if (type !== "turn/end") return;
+      const meta = hostSessionMeta(session);
+      const context = hostAlertContext(meta, titleForHostValue(ctx, meta, titles, session));
+      if (!context) return;
+      const data = asRecord(readProperty(ev, "data")) ?? {};
+      const turn = readProperty(data, "turn") ?? readProperty(ev, "turn");
+      const reason = readProperty(data, "reason") ?? readProperty(ev, "reason");
+      if (typeof turn !== "number" || reason === undefined) return;
+      tracker.onTurnEnd({ ...context, turn, reason: reason as TurnEndReasonInput });
+    } catch (error) {
+      reportHostObserverError(ctx, "session/event", error);
+    }
+  }, { global: true });
+
+  register("agent/error", (payload: unknown): void => {
+    try {
+      const record = asRecord(payload);
+      if (!record) return;
+      const turn = readProperty(record, "turn");
+      if (typeof turn !== "number") return;
+      const meta = hostSessionMeta(record);
+      const context = hostAlertContext(meta, titleForHostValue(ctx, meta, titles, record));
+      if (!context) return;
+      const step = readProperty(record, "step");
+      tracker.onError({
+        ...context,
+        turn,
+        ...(typeof step === "number" ? { step } : {}),
+        error: readProperty(record, "error"),
+      });
+    } catch (error) {
+      reportHostObserverError(ctx, "agent/error", error);
+    }
+  }, { global: true });
+
+  register("user-questions/request", (request: unknown, next: unknown): unknown => {
+    let alertId: string | undefined;
+    let signal: unknown;
+    try {
+      const record = asRecord(request);
+      signal = readProperty(record, "signal");
+      if (record) {
+        const meta = hostSessionMeta(record);
+        const context = hostAlertContext(meta, titleForHostValue(ctx, meta, titles, record));
+        if (context) {
+          const questions = pickQuestionInputs(readProperty(record, "questions"));
+          const input: UserQuestionRequestInput = {
+            ...context,
+            ...pickPendingIdentity(record),
+            ...(questions !== undefined ? { questions } : {}),
+          };
+          alertId = tracker.onQuestionRequest(input)?.alert.id;
+        }
+      }
+    } catch (error) {
+      reportHostObserverError(ctx, "user-questions/request", error);
+    }
+    return passWaterfall(next, signal, alertId, "waiting_answer", tracker, ctx);
+  }, { prepend: true, global: true });
+
+  register("approval/request", (request: unknown, next: unknown): unknown => {
+    let alertId: string | undefined;
+    let signal: unknown;
+    try {
+      const record = asRecord(request);
+      signal = readProperty(record, "signal");
+      if (record) {
+        const meta = hostSessionMeta(record);
+        const context = hostAlertContext(meta, titleForHostValue(ctx, meta, titles, record));
+        if (context) {
+          const toolName = readProperty(record, "toolName");
+          const reason = readProperty(record, "reason");
+          const input: ApprovalRequestInput = {
+            ...context,
+            ...pickPendingIdentity(record),
+            toolName: typeof toolName === "string" ? toolName : "",
+            ...(typeof reason === "string" ? { reason } : {}),
+          };
+          alertId = tracker.onApprovalRequest(input)?.alert.id;
+        }
+      }
+    } catch (error) {
+      reportHostObserverError(ctx, "approval/request", error);
+    }
+    return passWaterfall(next, signal, alertId, "waiting_approval", tracker, ctx);
+  }, { prepend: true, global: true });
+
+  let disposed = false;
+  return {
+    attached: Object.freeze([...attached]),
+    dispose(): void {
+      if (disposed) return;
+      disposed = true;
+      titles.clear();
+      for (const dispose of disposers.splice(0)) {
+        try {
+          dispose();
+        } catch {
+          /* ignore */
+        }
+      }
+    },
+  };
+}
