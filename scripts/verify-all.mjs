@@ -58,6 +58,7 @@ const suites = [
   "verify-v31-patrol-followups",
   "verify-v31-factory-preset",
   "verify-r09-storage-integrity",
+  "verify-y03-cleanup",
   "verify-o03-self-proof",
   "verify-o04-storage-reliability",
   "verify-o09-storage-hardening",

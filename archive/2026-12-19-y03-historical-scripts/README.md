@@ -3,6 +3,10 @@
 > **基线与归属**：`main @ cddcd19`（Wave 0 + Wave 1 已合入）· 分支 `audit/w2-cleanup` ·
 > `task_id=i8-w2-cleanup` · `delegation_ref=tree-bc441b21be00afba/i8-w2-cleanup@v1` · `actor=w2-cleanup`
 >
+> **续跑归属（r2 收尾）**：`task_id=i8-w2-cleanup-r2` · `delegation_ref=tree-bc441b21be00afba/i8-w2-cleanup-r2@v1` · `actor=w2-cleanup-r2`
+>
+> **归属回绑（r3 收尾）**：`task_id=i8-w2-cleanup-r3` · `delegation_ref=tree-bc441b21be00afba/i8-w2-cleanup-r3@v1` · `actor=w2-cleanup-r3`
+>
 > **只读封存**：本目录不是活跃脚本面。`package.json`、`scripts/verify-all.mjs`、构建/类型检查、
 > 文案/边界门禁都不加载这里的文件。请勿对生产数据运行这些脚本。
 
