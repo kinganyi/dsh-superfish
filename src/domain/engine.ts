@@ -2794,6 +2794,7 @@ export class SuperfishEngine {
           payload: {
             projectId: kr.projectId,
             krId: kr.krId,
+            krVersion: res.keyResult.version,
             deliveryId: res.delivery.deliveryId,
             kind,
             supersedesDeliveryId: res.delivery.supersedesDeliveryId,
@@ -2984,6 +2985,7 @@ export class SuperfishEngine {
           payload: {
             projectId: kr.projectId,
             krId: kr.krId,
+            krVersion: res.keyResult.version,
             deliveryId: delivery.deliveryId,
             kind: delivery.kind,
             sha256: delivery.sha256,
@@ -3083,6 +3085,7 @@ export class SuperfishEngine {
           payload: {
             projectId: kr.projectId,
             krId: kr.krId,
+            krVersion: out.keyResult.version,
             deliveryId: out.delivery.deliveryId,
             kind: out.delivery.kind,
             note: out.delivery.decisionNote,
@@ -3169,6 +3172,7 @@ export class SuperfishEngine {
           payload: {
             projectId: delivery.projectId,
             krId: delivery.krId,
+            krVersion: res.keyResult.version,
             deliveryId: delivery.deliveryId,
             byOwner: isVerifiedOwner,
             lifecycle: res.keyResult.lifecycle,

@@ -138,7 +138,7 @@ flowchart TB
 4. **客户端与宿主物理绝缘**：`src/client/**` 不 import 任何宿主或服务端模块；所有 `/superfish/api/*` 返回统一的单层 `ApiEnvelope`。
 5. **单进程三库**：`control.sqlite`（治理、项目、职能、审计）、`memory.sqlite`（记忆、知识库、认知图谱）、`corpus.sqlite`（语料，独立 Worker 单写）——三库分离、严禁跨库 `ATTACH`。
 
-**数据与一致性**：27 份 SQL 迁移（control 16 / memory 8 / corpus 3）；`sf_events` 事件哈希链；SQLite 约束与触发器兜底；中文 bigram FTS5；乐观锁以原始字节 SHA-256 判定；所有写操作可回溯、可备份。
+**数据与一致性**：33 份 SQL 迁移（control 20 / memory 9 / corpus 4）；`sf_events` 事件哈希链；SQLite 约束与触发器兜底；中文 bigram FTS5；乐观锁以原始字节 SHA-256 判定；所有写操作可回溯、可备份。
 
 更细的分层、每层职责、各能力的模块与数据表对照、权限模型见 [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md)。
 
@@ -195,7 +195,7 @@ dsh plugin --profile desktop add ./dsh-superfish
 
 ## 工程与质量
 
-- **47 组验证脚本 + 1 组 Vitest 套件（`tests/*.test.ts`）+ 10 项共享门禁**（共 106 项）由 `verify-all` 调度，在系统 Node 与 DSH Electron 内置 Node 两套运行时上各跑一遍。共享门禁含调度器自测 `verify-all-selftest.mjs`（参数、断点续跑、keep-going 汇总、计时与子集标签）。
+- **48 组验证脚本 + 1 组 Vitest 套件（`tests/*.test.ts`）+ 10 项共享门禁**（共 108 项）由 `verify-all` 调度，在系统 Node 与 DSH Electron 内置 Node 两套运行时上各跑一遍。共享门禁含调度器自测 `verify-all-selftest.mjs`（参数、断点续跑、keep-going 汇总、计时与子集标签）。
 - 验证套件只读构建产物：主机能力从 `lib/index.js` 导入，纯客户端视图辅助及 worker/子进程用的存储原语从**不发布**的 `lib/test-exports.js` 导入（不在 `package.json#files`）；构建后产物由 `build-artifact-check` 校验指纹。
 - 静态文案门禁 `copy-lint.mjs`：扫描 `src/client` 与后端直吐文案源，硬禁词、幽灵入口、`您` / `Owner` 违规即失败，长括号与超长句只打印告警；`node scripts/copy-lint.mjs --self-test` 可自证词法提取与变异会失败。
 - 公共仓隐私与可发布性门禁 `privacy-check.mjs`：拦截文档/发布源码里的机器绝对路径、生产形态记录 ID、迁移脚本硬编码会话 UUID，以及发布包混入生成的 `tsconfig.build.json` / `.map`；`--self-test` 以变异夹具自证会失败。

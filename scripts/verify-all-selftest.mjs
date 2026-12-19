@@ -81,7 +81,7 @@ const collect = () => {
 // ── 2. selection against the real catalog (no runtime resolution / no process spawn) ───────
 {
   const catalog = buildCatalog();
-  check(catalog.length === 106, `catalog must hold 106 gates (10 shared + (47 suites + 1 Vitest) x 2), got ${catalog.length}`);
+  check(catalog.length === 108, `catalog must hold 108 gates (10 shared + (48 suites + 1 Vitest) x 2), got ${catalog.length}`);
   check(checkRegistryDrift() === null, "suite registry has no drift");
 
   const typecheck = selectEntries(catalog, { only: ["typecheck"] });
@@ -103,7 +103,7 @@ const collect = () => {
 
   const fromM0 = selectEntries(catalog, { from: "verify-m0" });
   check(fromM0[0].id === "verify-m0@system", "--from verify-m0 starts at the system variant");
-  check(fromM0.length === 96, `--from verify-m0 must continue through both runtimes (48 system + 48 electron = 96), got ${fromM0.length}`);
+  check(fromM0.length === 98, `--from verify-m0 must continue through both runtimes (49 system + 49 electron = 98), got ${fromM0.length}`);
   check(fromM0[fromM0.length - 1].id === "verify-vitest@electron", "--from resumes through the last gate");
 
   const combo = selectEntries(catalog, { only: ["typecheck", "copy-lint", "verify-m0"], from: "copy-lint" });

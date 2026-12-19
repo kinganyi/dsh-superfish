@@ -176,6 +176,10 @@ export class SqliteStorage {
   private controlGen = 1;
   private memoryGen = 1;
   private corpusGen = 1;
+  /** ADR-2: post-commit observers of `sf_events` appends (fire-and-forget, never break append). */
+  private readonly eventAppendedListeners = new Set<
+    (event: { readonly seq: number; readonly eventId: string; readonly type: string }) => void
+  >();
   private lastCorpusDataVersion = -1;
   private migrationHealthCache: {
     readonly control: DbMigrationHealth;
@@ -569,11 +573,25 @@ export class SqliteStorage {
     return inImmediateTx(this.memoryDb, fn);
   }
 
+  /**
+   * ADR-2: observe every `sf_events` append (called right after the append's SQLite transaction /
+   * savepoint statement returns; callers that need commit-atomicity, like the delegation
+   * coordinator, defer their own read via `queueMicrotask`). Observer errors are swallowed.
+   */
+  onEventAppended(
+    listener: (event: { readonly seq: number; readonly eventId: string; readonly type: string }) => void,
+  ): () => void {
+    this.eventAppendedListeners.add(listener);
+    return () => {
+      this.eventAppendedListeners.delete(listener);
+    };
+  }
+
   appendEvent(params: AppendEventParams): { readonly seq: number; readonly eventId: string; readonly hash: string } {
     if (!params.refs || params.refs.length === 0) {
       throw new Error("appendEvent: refs must contain at least 1 reference");
     }
-    return inImmediateTx(this.controlDb, () => {
+    const appended = inImmediateTx(this.controlDb, () => {
       const last = this.controlDb
         .prepare("SELECT hash FROM sf_events ORDER BY seq DESC LIMIT 1")
         .get();
@@ -633,6 +651,14 @@ export class SqliteStorage {
       }
       return { seq, eventId, hash };
     });
+    for (const listener of this.eventAppendedListeners) {
+      try {
+        listener({ seq: appended.seq, eventId: appended.eventId, type: params.type });
+      } catch {
+        /* observers must never break the event append */
+      }
+    }
+    return appended;
   }
 
   appendAudit(params: AppendAuditParams): { readonly auditId: string } {

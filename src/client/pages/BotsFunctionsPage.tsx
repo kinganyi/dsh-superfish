@@ -354,7 +354,15 @@ export function BotsFunctionsPage(props: {
   };
 
 
+  // Only reset the writer dialog when the human actually switches between two
+  // existing BOTs. The first async selection ("" -> first bot) must not close a
+  // dialog that was opened in the same commit window (observed as an O-02
+  // Vitest race under load: passive effect ran after the click and cleared modal).
+  const previousSelectedBotIdRef = useRef<string>(selectedBotId);
   useEffect(() => {
+    const previous = previousSelectedBotIdRef.current;
+    previousSelectedBotIdRef.current = selectedBotId;
+    if (!previous || previous === selectedBotId) return;
     setWriterTargetSession("");
     setWriterReason("");
     setModal((prev) => (prev === "writer" ? null : prev));

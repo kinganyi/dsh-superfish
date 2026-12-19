@@ -246,8 +246,9 @@ await test("T1. 3 index-heavy migrations (control v19 / memory v9 / corpus v5) +
     // R-09 root-unbind integrity added `0017_v34_root_unbind_integrity.sql` (delivery root SET NULL),
     // moving control 16 -> 17. Wave2 added `0018_v35_storage_perf_indexes.sql` (6 high-frequency
     // index groups) and `0019_v35_store_schema_adoption.sql` (library/companion schema adoption),
-    // moving control 17 -> 19.
-    assert.equal(health.control.version, 19, `control must be exactly v19 (0017 root + 0018 indexes + 0019 store adoption), got ${health.control.version}`);
+    // moving control 17 -> 19. ADR-2 added `0020_v36_delegations.sql` (thin delegation ledger +
+    // wakeup/transition/cursor/budget tables), moving control 19 -> 20.
+    assert.equal(health.control.version, 20, `control must be exactly v20 (0017 root + 0018 indexes + 0019 store adoption + 0020 delegations), got ${health.control.version}`);
     // v3.1 vault editor added `memory/0008_v31_vault_trash.sql` (vault_trash / vault_trash_versions),
     // moving memory 7 -> 8. Corpus is unchanged by that line.
     // Wave2 added `memory/0009_v35_mem_access_retention.sql` (idx_mem_access_ts + rollup tables),
