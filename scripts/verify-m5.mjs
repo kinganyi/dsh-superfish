@@ -11,7 +11,7 @@
  *  4. 3-DB online hot backup (`sqlite.backup` + SHA-256 manifest + backed-up DB readability) & M5 HTTP API.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -200,6 +200,83 @@ async function main() {
       const probeRes = await executorRunner.probe(nodeExec.data.executorId);
       assert.equal(probeRes.status, "ready");
       assert.ok(probeRes.resolvedPath && probeRes.resolvedPath.length > 0);
+
+      // 2a. R-11: in-process PATH+PATHEXT resolution — never spawns where.exe/which.
+      assert.equal(typeof hostMod.resolveExecutableInPath, "function", "resolveExecutableInPath must be exported");
+      const resolverDir = join(tmp, "resolver-fixture");
+      mkdirSync(resolverDir, { recursive: true });
+      if (process.platform === "win32") {
+        const exeFixture = join(resolverDir, "sf-m5-resolve.exe");
+        const cmdFixture = join(resolverDir, "sf-m5-resolve.cmd");
+        writeFileSync(exeFixture, "MZ-fixture-not-executed");
+        writeFileSync(cmdFixture, "@echo off\r\necho sf-m5-resolve\r\n");
+        // PATH contains ONLY the fixture dir (no where.exe). PATHEXT lists .CMD first to prove
+        // native .exe/.com is still preferred, matching the previous resolver contract.
+        const native = hostMod.resolveExecutableInPath("sf-m5-resolve", {
+          platform: "win32",
+          env: { Path: resolverDir, PATHEXT: ".CMD;.EXE" },
+        });
+        assert.equal(native.found, true);
+        assert.equal(native.path.toLowerCase(), exeFixture.toLowerCase());
+        const batch = hostMod.resolveExecutableInPath("sf-m5-resolve.cmd", {
+          platform: "win32",
+          env: { PATH: resolverDir, PATHEXT: ".EXE;.CMD" },
+        });
+        assert.equal(batch.found, true);
+        assert.equal(batch.path.toLowerCase(), cmdFixture.toLowerCase());
+      } else {
+        const toolFixture = join(resolverDir, "sf-m5-resolve");
+        writeFileSync(toolFixture, "#!/bin/sh\necho sf-m5-resolve\n");
+        chmodSync(toolFixture, 0o755);
+        const posix = hostMod.resolveExecutableInPath("sf-m5-resolve", {
+          env: { PATH: resolverDir },
+        });
+        assert.equal(posix.found, true);
+        assert.equal(posix.path, toolFixture);
+      }
+      // Pure Windows/POSIX matrix (host-independent): exe-over-cmd, case-insensitive Path,
+      // absolute-only PATH entries, missing command, and path-bearing commands never PATH-scanned.
+      const winScan = hostMod.resolveExecutableInPath("sfbin", {
+        platform: "win32",
+        env: { Path: "C:\\tools-a;C:\\tools-b", PATHEXT: ".CMD;.EXE" },
+        isExecutableFile: (p) => {
+          const l = p.toLowerCase();
+          return l === "c:\\tools-a\\sfbin.cmd" || l === "c:\\tools-b\\sfbin.exe";
+        },
+      });
+      assert.equal(winScan.found, true);
+      assert.equal(winScan.path.toLowerCase(), "c:\\tools-b\\sfbin.exe");
+      const linuxScan = hostMod.resolveExecutableInPath("sfbin", {
+        platform: "linux",
+        env: { PATH: "relative-dir:/usr/bin:/opt/sf/bin", PATHEXT: ".EXE;.CMD" },
+        isExecutableFile: (p) => p === "relative-dir/sfbin" || p === "/opt/sf/bin/sfbin",
+      });
+      assert.equal(linuxScan.found, true);
+      assert.equal(linuxScan.path, "/opt/sf/bin/sfbin");
+      const missingTool = hostMod.resolveExecutableInPath("sf-m5-definitely-missing", {
+        platform: "linux",
+        env: { PATH: "/nonexistent-sf-m5-dir" },
+        isExecutableFile: () => false,
+      });
+      assert.equal(missingTool.found, false);
+      assert.equal(missingTool.path, null);
+      const pathBearing = hostMod.resolveExecutableInPath("../__sf_m5_nonexistent__", {
+        platform: "linux",
+        env: { PATH: "/usr/bin" },
+        isExecutableFile: (p) => p === "/usr/bin/__sf_m5_nonexistent__",
+      });
+      assert.equal(pathBearing.found, false, "path-bearing commands must not be searched through PATH");
+      const badExt = hostMod.resolveExecutableInPath("sfbin", {
+        platform: "win32",
+        env: { PATH: "C:\\tools", PATHEXT: "..\\..\\evil;.EXE" },
+        isExecutableFile: (p) => {
+          const l = p.toLowerCase();
+          return l === "c:\\tools\\sfbin.exe" || l.includes("evil");
+        },
+      });
+      assert.equal(badExt.found, true);
+      assert.equal(badExt.path.toLowerCase(), "c:\\tools\\sfbin.exe", "unsafe PATHEXT entry must be ignored");
+      console.log("  [2a/4] R-11 in-process PATH+PATHEXT resolver (Windows/Linux matrix, exe-over-cmd, safety) OK");
 
       // Outbound channel webhook requires Layer 5/6 Human Gate approval!
       const whExec = engine.upsertExecutor(
