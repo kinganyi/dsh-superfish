@@ -9,7 +9,20 @@
  *  - Executor command validation blocks shell metacharacters before `execFile` is ever called.
  */
 import { nowIso } from "./ids.ts";
-import { hasPathTraversal, isSameOrSubPathKey, normalizeConstraintPathKey } from "./path-utils.ts";
+import { isSameOrSubPathKey, normalizeConstraintPathKey } from "./path-utils.ts";
+import {
+  hasPathTraversal,
+  normalizePolicyInput,
+  normalizePolicySubject,
+  validateAttributionEnvelope,
+  type ActorKind,
+  type AttributionEnvelope,
+  type AttributionValidationResult,
+  type NormalizedPolicyIdentity,
+} from "./governance-kernel.ts";
+
+export { validateAttributionEnvelope };
+export type { ActorKind, AttributionEnvelope, AttributionValidationResult };
 
 export type ExecutorKind = "cli_codex" | "cli_kimi" | "cli_claude" | "cli_custom" | "channel_webhook";
 export type ExecutorCwdPolicy = "project_root" | "explicit" | "readonly";
@@ -47,66 +60,6 @@ export interface PolicyView {
   readonly expiresAt: string | null;
   readonly revokedAt: string | null;
   readonly reason: string | null;
-}
-
-export type ActorKind = "human" | "principal" | "citizen" | "bot" | "worker" | "plugin" | "panel";
-
-export interface AttributionEnvelope {
-  readonly actorKind: ActorKind;
-  readonly actorId: string;
-  readonly onBehalfOf: string | null;
-  readonly recordedBy: string;
-  readonly delegationRef: string | null;
-}
-
-export interface AttributionValidationResult {
-  readonly ok: boolean;
-  readonly reason?: string;
-  readonly missingSlots?: readonly string[];
-}
-
-/**
- * Validates the 4-slot attribution contract (`actor`, `onBehalfOf`, `recordedBy`, `delegationRef`).
- * When `requireAllFourSlots` is true (e.g., high-risk/human-gated approvals or delegated overrides),
- * every slot must be non-empty.
- */
-export function validateAttributionEnvelope(
-  envelope: Partial<AttributionEnvelope> | null | undefined,
-  options: { readonly requireAllFourSlots?: boolean } = {},
-): AttributionValidationResult {
-  if (!envelope) {
-    return {
-      ok: false,
-      reason: "缺少四格归属留痕信封（actor / onBehalfOf / recordedBy / delegationRef）",
-      missingSlots: ["actorId", "onBehalfOf", "recordedBy", "delegationRef"],
-    };
-  }
-  const missing: string[] = [];
-  const actorId = typeof envelope.actorId === "string" ? envelope.actorId.trim() : "";
-  const recordedBy = typeof envelope.recordedBy === "string" ? envelope.recordedBy.trim() : "";
-  const onBehalfOf = typeof envelope.onBehalfOf === "string" ? envelope.onBehalfOf.trim() : "";
-  const delegationRef = typeof envelope.delegationRef === "string" ? envelope.delegationRef.trim() : "";
-
-  if (!actorId) missing.push("actorId");
-  if (!recordedBy) missing.push("recordedBy");
-  if (options.requireAllFourSlots) {
-    if (!onBehalfOf) missing.push("onBehalfOf");
-    if (!delegationRef) missing.push("delegationRef");
-  }
-  if (envelope.actorKind && envelope.actorKind !== "human" && /^human:/i.test(actorId)) {
-    return {
-      ok: false,
-      reason: "检测到非人类主体伪造 human: 前缀身份，按安全策略拒绝",
-    };
-  }
-  if (missing.length > 0) {
-    return {
-      ok: false,
-      reason: `四格归属留痕缺失必填字段：${missing.join(", ")}`,
-      missingSlots: missing,
-    };
-  }
-  return { ok: true };
 }
 
 export interface AuditRowView {
@@ -321,41 +274,6 @@ function isPolicyActive(p: PolicyView, nowIso: string): boolean {
   return expiresMs > (Number.isFinite(nowMs) ? nowMs : Date.now());
 }
 
-// ── Policy identity canonicalization (R-07) ────────────────────────────────────────────────────
-// All policy matching goes through these pure helpers. Both the policy record and the evaluation
-// input are normalized the same way, so whitespace / casing / legacy aliases can never cause an
-// explicit DENY, restricted-tier block or L5 human gate to be skipped.
-function canonicalActorKind(value: unknown): string {
-  const kind = typeof value === "string" ? value.trim().toLowerCase() : "";
-  if (kind === "owner" || kind === "user") return "human";
-  return kind;
-}
-
-function canonicalCapability(value: unknown): string {
-  // Capability names are dot-delimited identifiers. Drop all whitespace so " executor . dispatch "
-  // cannot evade the mutating/exec regex or the human-gated capability set.
-  return typeof value === "string"
-    ? value.replace(/[\s\u0000-\u001f\u007f]+/g, "").toLowerCase()
-    : "";
-}
-
-function canonicalScopeKind(value: unknown): string {
-  return typeof value === "string" ? value.trim().toLowerCase() : "";
-}
-
-function canonicalScopeId(value: unknown): string {
-  return typeof value === "string" ? value.trim().toLowerCase() : "";
-}
-
-function canonicalActorId(value: unknown, actorKind: string): string {
-  let id = typeof value === "string" ? value.trim().toLowerCase() : "";
-  // `human:owner` and `owner` are the same verified human identity for policy matching.
-  if (actorKind === "human" || actorKind === "principal") {
-    id = id.replace(/^human:/, "");
-  }
-  return id;
-}
-
 /**
  * Evaluates structured `PolicyView.constraints` on an allow policy:
  *  - `requireReason: true` -> `input.reason` must be non-empty.
@@ -431,28 +349,34 @@ function evaluatePolicyConstraints(
   return { ok: true };
 }
 
-function matchesPolicy(p: PolicyView, input: SixLayerPolicyInput): boolean {
-  const policySubjectKind = canonicalActorKind(p.subjectKind);
-  const inputActorKind = canonicalActorKind(input.actorKind);
+type NormalizedSixLayerPolicyInput = Omit<
+  SixLayerPolicyInput,
+  "actorKind" | "actorId" | "capability" | "scopeKind" | "scopeId"
+> & NormalizedPolicyIdentity;
+
+function matchesPolicy(p: PolicyView, input: NormalizedSixLayerPolicyInput): boolean {
+  const policy = normalizePolicySubject(p);
+  const policySubjectKind = policy.subjectKind;
+  const inputActorKind = input.actorKind;
   const subjectKindMatch =
     policySubjectKind === "*"
     || policySubjectKind === inputActorKind
     || (inputActorKind === "human" && policySubjectKind === "principal")
     || (inputActorKind === "principal" && policySubjectKind === "human");
   if (!subjectKindMatch) return false;
-  const policySubjectId = canonicalActorId(p.subjectId, policySubjectKind);
-  const inputActorId = canonicalActorId(input.actorId, inputActorKind);
+  const policySubjectId = policy.subjectId;
+  const inputActorId = input.actorId;
   if (policySubjectId !== "*" && policySubjectId !== inputActorId) return false;
-  const policyCapability = canonicalCapability(p.capability);
-  const inputCapability = canonicalCapability(input.capability);
+  const policyCapability = policy.capability;
+  const inputCapability = input.capability;
   if (policyCapability !== "*" && policyCapability !== inputCapability) return false;
-  const policyScopeKind = canonicalScopeKind(p.scopeKind);
-  const inputScopeKind = canonicalScopeKind(input.scopeKind);
+  const policyScopeKind = policy.scopeKind;
+  const inputScopeKind = input.scopeKind;
   const scopeKindMatch =
     policyScopeKind === "global" || policyScopeKind === "*" || policyScopeKind === inputScopeKind;
   if (!scopeKindMatch) return false;
-  const policyScopeId = canonicalScopeId(p.scopeId);
-  const inputScopeId = canonicalScopeId(input.scopeId);
+  const policyScopeId = policy.scopeId;
+  const inputScopeId = input.scopeId;
   if (policyScopeId !== "*" && policyScopeId !== "global" && policyScopeId !== inputScopeId) return false;
   return true;
 }
@@ -465,6 +389,7 @@ export function policyVeto(
 ): SixLayerPolicyVerdict | null {
   const now = input.nowIso ?? nowIso();
   const actorId = typeof input.actorId === "string" ? input.actorId.trim() : "";
+  const normalized = normalizePolicyInput(input);
 
   // Layer 1: Identity sanity — reject empty identity or spoofed `human:` prefix from non-human actors
   if (!actorId) {
@@ -476,7 +401,7 @@ export function policyVeto(
       requiresHumanGate: false,
     };
   }
-  if (canonicalCapability(input.capability).length === 0) {
+  if (normalized.capability.length === 0) {
     return {
       allowed: false,
       layer: "L1_identity",
@@ -485,7 +410,7 @@ export function policyVeto(
       requiresHumanGate: false,
     };
   }
-  if (canonicalActorKind(input.actorKind) !== "human" && /^human:/i.test(actorId)) {
+  if (normalized.actorKind !== "human" && /^human:/i.test(actorId)) {
     return {
       allowed: false,
       layer: "L1_identity",
@@ -496,7 +421,7 @@ export function policyVeto(
   }
 
   // Layer 2: Explicit DENY overrides every allow (including human owner)
-  const denyMatch = policies.find((p) => p.effect === "deny" && isPolicyActive(p, now) && matchesPolicy(p, input));
+  const denyMatch = policies.find((p) => p.effect === "deny" && isPolicyActive(p, now) && matchesPolicy(p, normalized));
   if (denyMatch) {
     return {
       allowed: false,
@@ -518,9 +443,10 @@ export function evaluateSixLayerPolicy(
   const now = input.nowIso ?? nowIso();
   const veto = policyVeto(policies, { ...input, nowIso: now });
   if (veto) return veto;
+  const normalized = normalizePolicyInput(input);
   const actorId = typeof input.actorId === "string" ? input.actorId.trim() : "";
-  const capability = canonicalCapability(input.capability);
-  const actorKind = canonicalActorKind(input.actorKind);
+  const capability = normalized.capability;
+  const actorKind = normalized.actorKind;
   const active = policies.filter((p) => isPolicyActive(p, now));
 
   // Layer 4 pre-check: capability tier restriction
@@ -558,7 +484,7 @@ export function evaluateSixLayerPolicy(
     };
   }
 
-  const allowCandidates = active.filter((p) => p.effect === "allow" && matchesPolicy(p, input));
+  const allowCandidates = active.filter((p) => p.effect === "allow" && matchesPolicy(p, normalized));
   if (allowCandidates.length === 0) {
     return {
       allowed: false,
