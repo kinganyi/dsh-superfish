@@ -225,7 +225,7 @@ await test("T2. Memory migration v7 → v8: vault_trash / vault_trash_versions c
     st = SqliteStorage.open({ dataDir: dir });
     let health = st.getMigrationHealth();
     assert.equal(health.memory.ok, true, `fresh memory health failed: ${JSON.stringify(health.memory)}`);
-    assert.equal(health.memory.version, 8, `fresh memory version must be v8, got ${health.memory.version}`);
+    assert.equal(health.memory.version, 9, `fresh memory version must be v9 (0008 vault trash + 0009 mem_access retention), got ${health.memory.version}`);
     const tables = st.memoryDb
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('vault_trash','vault_trash_versions')")
       .all()
@@ -267,10 +267,11 @@ await test("T2. Memory migration v7 → v8: vault_trash / vault_trash_versions c
     st = SqliteStorage.open({ dataDir: dir });
     health = st.getMigrationHealth();
     assert.equal(health.memory.ok, true, `upgraded memory health failed: ${JSON.stringify(health.memory)}`);
-    assert.equal(health.memory.version, 8, `upgraded memory version must be v8, got ${health.memory.version}`);
+    assert.equal(health.memory.version, 9, `upgraded memory version must be v9 (0008 replayed + 0009 already applied), got ${health.memory.version}`);
     const userVer = Number(st.memoryDb.prepare("PRAGMA user_version").get().user_version);
-    assert.equal(userVer, 8);
+    assert.equal(userVer, 9);
     assert.equal(st.memoryDb.prepare("SELECT count(*) AS n FROM mem_migrations WHERE version = 8").get().n, 1);
+    assert.equal(st.memoryDb.prepare("SELECT count(*) AS n FROM mem_migrations WHERE version = 9").get().n, 1);
     const cols = st.memoryDb.prepare("PRAGMA table_info(vault_trash)").all().map((c) => String(c.name));
     for (const col of [
       "trash_id",

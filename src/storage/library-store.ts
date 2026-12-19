@@ -1,5 +1,7 @@
 import type { LibraryItem } from "../domain/library.ts";
 import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
+import { ensureMigrations } from "./migrator.ts";
+import { parseJsonSafe } from "./store-helpers.ts";
 
 export interface LibraryRecord {
   item: LibraryItem;
@@ -8,11 +10,16 @@ export interface LibraryRecord {
   identity: string;
 }
 
-function decode(row: Record<string, unknown>): LibraryRecord {
+function decode(row: Record<string, unknown>): LibraryRecord | null {
+  // A single legacy row with malformed metadata must never take down a whole list/get page.
+  const item = parseJsonSafe<LibraryItem | null>(String(row.metadata ?? ""), null);
+  if (item === null || typeof item !== "object" || Array.isArray(item)) return null;
+  if (typeof item.id !== "string" || !Array.isArray(item.links)) return null;
   return {
-    item: JSON.parse(String(row.metadata)), sealed: row.sealed as string | null,
-    stamp: row.stamp as string | null,
-    identity: String(row.identity),
+    item,
+    sealed: (row.sealed as string | null | undefined) ?? null,
+    stamp: (row.stamp as string | null | undefined) ?? null,
+    identity: String(row.identity ?? ""),
   };
 }
 
@@ -23,26 +30,10 @@ export class LibraryStore {
   constructor(db: SqlDatabase, memory: SqlDatabase) {
     this.memory = memory;
     this.db = db;
-    inImmediateTx(db, () => db.exec(`
-      CREATE TABLE IF NOT EXISTS sf_library_items (
-        id TEXT PRIMARY KEY, version INTEGER NOT NULL, kind TEXT NOT NULL, metadata TEXT NOT NULL,
-        sealed TEXT, stamp TEXT, identity TEXT NOT NULL,
-        CHECK ((kind='credential') = (sealed IS NOT NULL))
-      );
-      CREATE TABLE IF NOT EXISTS sf_library_projects (
-        project_id TEXT NOT NULL, item_id TEXT NOT NULL REFERENCES sf_library_items(id) ON DELETE CASCADE,
-        PRIMARY KEY(project_id, item_id)
-      );
-      CREATE INDEX IF NOT EXISTS sf_library_reverse ON sf_library_projects(item_id);
-      CREATE TABLE IF NOT EXISTS sf_library_versions (
-        item_id TEXT NOT NULL REFERENCES sf_library_items(id) ON DELETE CASCADE,
-        version INTEGER NOT NULL, metadata TEXT NOT NULL, PRIMARY KEY(item_id, version)
-      );
-      CREATE TABLE IF NOT EXISTS sf_library_events (
-        item_id TEXT NOT NULL, action TEXT NOT NULL, actor TEXT NOT NULL, at TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS sf_library_reads ON sf_library_events(item_id, action, at DESC);
-    `));
+    // Wave2 Y-02: the library schema is owned by control migration 0019 (no ad-hoc DDL here).
+    // `SqliteStorage.open()` has already migrated the production handle; the idempotent call
+    // below keeps standalone/test handles safe and also upgrades legacy constructor-created DBs.
+    ensureMigrations(db, "control");
   }
   /** Project summaries load timelines, rooms and progress. None are needed for authorization. */
   projects() {
@@ -83,24 +74,32 @@ export class LibraryStore {
   }
   get(id: string): LibraryRecord | undefined {
     const row = this.db.prepare("SELECT * FROM sf_library_items WHERE id=?").get(id);
-    return row && decode(row);
+    return row ? (decode(row) ?? undefined) : undefined;
   }
   list(projectId?: string, mode: "credentials" | "resources" = "credentials"): LibraryRecord[] {
-    if (projectId) return this.db.prepare(`SELECT i.metadata, i.stamp, i.identity, NULL AS sealed FROM sf_library_items i
-      JOIN sf_library_projects p ON p.item_id=i.id WHERE p.project_id=?`).all(projectId).map(decode);
-    return this.db.prepare("SELECT metadata, stamp, identity, NULL AS sealed FROM sf_library_items WHERE (kind='credential')=?")
-      .all(mode === "credentials" ? 1 : 0).map(decode);
+    const rows = projectId
+      ? this.db.prepare(`SELECT i.metadata, i.stamp, i.identity, NULL AS sealed FROM sf_library_items i
+          JOIN sf_library_projects p ON p.item_id=i.id WHERE p.project_id=?`).all(projectId)
+      : this.db.prepare("SELECT metadata, stamp, identity, NULL AS sealed FROM sf_library_items WHERE (kind='credential')=?")
+          .all(mode === "credentials" ? 1 : 0);
+    return rows.map(decode).filter((r): r is LibraryRecord => r !== null);
   }
   pending(projectId: string) {
     const row = this.db.prepare(`SELECT count(*) AS n FROM sf_library_items i
       JOIN sf_library_projects p ON p.item_id=i.id
-      WHERE p.project_id=? AND json_extract(i.metadata,'$.state')='pending'`).get(projectId);
+      WHERE p.project_id=?
+        AND CASE WHEN json_valid(i.metadata) THEN json_extract(i.metadata,'$.state') END='pending'`).get(projectId);
     return Number(row?.n ?? 0);
   }
 
   history(id: string): LibraryItem[] {
     return this.db.prepare("SELECT metadata FROM sf_library_versions WHERE item_id=? ORDER BY version DESC")
-      .all(id).map(row => JSON.parse(String(row.metadata)) as LibraryItem);
+      .all(id).flatMap(row => {
+        const item = parseJsonSafe<LibraryItem | null>(String(row.metadata ?? ""), null);
+        return item !== null && typeof item === "object" && !Array.isArray(item) && typeof item.id === "string"
+          ? [item]
+          : [];
+      });
   }
   recentReads(id: string) {
     return this.db.prepare(`SELECT actor, at FROM sf_library_events
@@ -138,7 +137,8 @@ export class LibraryStore {
     const rows = db.prepare(`SELECT i.metadata FROM sf_library_items i
       JOIN sf_library_projects p ON p.item_id=i.id WHERE p.project_id=?`).all(projectId);
     for (const row of rows) {
-      const item = JSON.parse(String(row.metadata)) as LibraryItem;
+      const item = parseJsonSafe<LibraryItem | null>(String(row.metadata ?? ""), null);
+      if (item === null || typeof item !== "object" || Array.isArray(item) || typeof item.id !== "string") continue;
       const now = new Date().toISOString();
       db.prepare("DELETE FROM sf_library_projects WHERE project_id=? AND item_id=?").run(projectId, item.id);
       if (item.kind === "credential") {

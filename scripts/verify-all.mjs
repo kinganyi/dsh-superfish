@@ -67,6 +67,7 @@ const suites = [
   "verify-v32-remote-station",
   "verify-v32-remote-station-data",
   "verify-preview-safety",
+  "verify-w2-storage",
 ];
 
 // Explicitly optional suites: not part of the offline deterministic gate below because they

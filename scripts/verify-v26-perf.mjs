@@ -12,7 +12,7 @@
  *     through `src/**`, so a build that silently misses a file cannot pass.
  *
  * Coverage:
- *   T1. PRAGMA tuning + the 3 pure-index migrations (control v15 / memory v8 / corpus v4),
+ *   T1. PRAGMA tuning + the 3 index-heavy migrations (control v19 / memory v9 / corpus v5),
  *       `sqlite_stat1`, `cache_size` / `temp_store` and `foreign_key_check` = 0.
  *   T2. Query-plan anti-regression (`EXPLAIN QUERY PLAN`) on the six hottest reads.
  *   T3. `EngineCache` strong consistency + cross-connection `PRAGMA data_version` fallback.
@@ -195,7 +195,7 @@ const V26_CORPUS_INDEXES = [
 ];
 
 // ── T1 · PRAGMA tuning + the 3 pure-index migrations ─────────────────────────
-await test("T1. 3 index-heavy migrations (control v15 / memory v8 / corpus v4) + PRAGMA tuning + sqlite_stat1", () => {
+await test("T1. 3 index-heavy migrations (control v19 / memory v9 / corpus v5) + PRAGMA tuning + sqlite_stat1", () => {
   const dir = makeTempDir("t1-pragma");
   let st = null;
   try {
@@ -223,12 +223,17 @@ await test("T1. 3 index-heavy migrations (control v15 / memory v8 / corpus v4) +
     // v3.3 membership runtime scope added `0016_v33_membership_runtime.sql` (membership runtime_node_id
     // + backfill/clear legacy bots column + room+membership task uniqueness), moving control 15 -> 16.
     // R-09 root-unbind integrity added `0017_v34_root_unbind_integrity.sql` (delivery root SET NULL),
-    // moving control 16 -> 17.
-    assert.equal(health.control.version, 17, `control must be exactly v17 (0017_v34_root_unbind_integrity), got ${health.control.version}`);
+    // moving control 16 -> 17. Wave2 added `0018_v35_storage_perf_indexes.sql` (6 high-frequency
+    // index groups) and `0019_v35_store_schema_adoption.sql` (library/companion schema adoption),
+    // moving control 17 -> 19.
+    assert.equal(health.control.version, 19, `control must be exactly v19 (0017 root + 0018 indexes + 0019 store adoption), got ${health.control.version}`);
     // v3.1 vault editor added `memory/0008_v31_vault_trash.sql` (vault_trash / vault_trash_versions),
     // moving memory 7 -> 8. Corpus is unchanged by that line.
-    assert.equal(health.memory.version, 8, `memory must be exactly v8 (0008_v31_vault_trash), got ${health.memory.version}`);
-    assert.equal(health.corpus.version, 4, `corpus must be exactly v4 (0004_v26_perf_indexes), got ${health.corpus.version}`);
+    // Wave2 added `memory/0009_v35_mem_access_retention.sql` (idx_mem_access_ts + rollup tables),
+    // moving memory 8 -> 9; `corpus/0005_v35_tool_stats_json_guard.sql` adds JSON write guards,
+    // moving corpus 4 -> 5.
+    assert.equal(health.memory.version, 9, `memory must be exactly v9 (0008 vault trash + 0009 mem_access retention), got ${health.memory.version}`);
+    assert.equal(health.corpus.version, 5, `corpus must be exactly v5 (0004 perf indexes + 0005 JSON guard), got ${health.corpus.version}`);
 
     const handleSets = [
       ["control", st.controlDb, V26_CONTROL_INDEXES, -32768],

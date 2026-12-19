@@ -401,6 +401,11 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       mem.exec("ALTER TABLE mem_admissions DROP COLUMN supersedes_entry_id;");
       // v2.9: drop the 0007 columns too so memory/0005..0007 re-apply cleanly against v4 layout
       mem.exec("ALTER TABLE mem_admissions DROP COLUMN admission_note;");
+      // Wave2 memory/0009 added JSON write guards on ai_delegation_json; SQLite refuses to drop
+      // a column still referenced by a trigger, so strip the guards before downgrading the
+      // fixture (the replayed 0009 migration recreates both triggers).
+      mem.exec("DROP TRIGGER IF EXISTS trg_mem_admissions_ai_delegation_json_bi;");
+      mem.exec("DROP TRIGGER IF EXISTS trg_mem_admissions_ai_delegation_json_bu;");
       mem.exec("ALTER TABLE mem_admissions DROP COLUMN ai_delegation_json;");
       // Rebuild mem_links to v4 CHECK
       mem.exec(`

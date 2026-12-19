@@ -211,7 +211,14 @@ if (!isMainThread) {
     storage = SqliteStorage.open({ dataDir });
     const core = storage.getMigrationHealth().control;
     assert.ok(core.ok);
-    assert.equal(storage.controlDb.prepare("SELECT 1 FROM sqlite_schema WHERE name='sf_companion_profile'").get(), undefined);
+    // Wave2 Y-02: the companion schema is now created by control migration 0019 (no constructor
+    // DDL). It must exist after open, be empty, and never have a migration-invented identity.
+    assert.ok(storage.controlDb.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='sf_companion_profile'").get(),
+      "sf_companion_profile must exist via the numbered control migration");
+    assert.equal(Number(storage.controlDb.prepare("SELECT count(*) AS n FROM sf_companion_profile").get()?.n), 0,
+      "migration creates tables only; the owner identity is minted on first CompanionStore use");
+    assert.ok(storage.controlDb.prepare("SELECT 1 FROM sqlite_schema WHERE name='sf_companion_recall'").get(),
+      "contentless FTS5 sf_companion_recall must be created by the migration");
     const before = await storage.runOnlineBackup({ includeCorpus: false });
     const first = new CompanionStore(storage.controlDb);
     const identity = first.profile();
