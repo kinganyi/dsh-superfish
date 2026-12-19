@@ -658,6 +658,8 @@ export interface StoragePort {
     limit?: number,
     options?: { readonly threadId?: string | null },
   ): readonly RoomMessageView[];
+  /** Wave2 outbox reconciliation: rows left `pending` before this boot (host-only). */
+  listPendingRoomMessages?(limit?: number, createdBefore?: string): readonly RoomMessageView[];
   getRoomSteeringHopStats(
     roomId: string,
     threadId?: string | null,

@@ -4297,6 +4297,198 @@ await test("T21. O-05 Claude agent-*.jsonl never overwrites main session; path w
   }
 });
 
+// ============================================================================
+// Wave2 · Corpus ingestion backpressure, tiered timeout, worker recycle/breaker
+// ============================================================================
+await test("W2-C1: byte backpressure is enforced while paused; queued work resumes after relocation", async () => {
+  const dir = makeTempDir("w2c1-backpressure");
+  const client = new CorpusIngestClient({
+    corpusRoot: dir,
+    preferDirect: true,
+    maxQueueBytes: 1024,
+    maxQueueSize: 50,
+  });
+  const mkBatch = (sessionId, text) => ({
+    session: {
+      host: "dsh",
+      sessionId,
+      title: "W2-C1 字节背压",
+      privacyTier: "project_shared",
+    },
+    segments: [{
+      host: "dsh",
+      sessionId,
+      loc: "seq=1",
+      part: 0,
+      role: "user",
+      occurredAt: isoDaysAgo(0),
+      text,
+      recordKind: "dialogue",
+    }],
+  });
+  try {
+    await client.whenReady();
+    await client.pauseAndCloseForRelocation();
+    assert.equal(client.getStatus().paused, true, "client must be paused for this scenario");
+    assert.equal(client.getStatus().queuedBytes, 0);
+
+    const accepted = client.enqueueLive(mkBatch("sess-w2c1-ok", "A".repeat(300)));
+    assert.equal(client.getStatus().liveQueued, 1, "a within-bounds enqueue while paused still registers synchronously");
+    assert.ok(client.getStatus().queuedBytes > 0, "queuedBytes must account for the accepted batch");
+
+    // A single oversized batch is rejected outright (never silently buffered).
+    await assert.rejects(
+      client.enqueueLive(mkBatch("sess-w2c1-huge", "B".repeat(4000))),
+      /CORPUS_INGEST_BACKPRESSURE/,
+      "a batch larger than maxQueueBytes must be rejected before entering the queue",
+    );
+
+    // Further paused enqueues are bounded by BYTES (the old code skipped every bound while paused).
+    let rejectedWhilePaused = false;
+    for (let i = 0; i < 12 && !rejectedWhilePaused; i += 1) {
+      try {
+        await client.enqueueLive(mkBatch(`sess-w2c1-${i}`, "C".repeat(300)));
+      } catch (err) {
+        rejectedWhilePaused = true;
+        assert.match(String(err && err.message), /CORPUS_INGEST_BACKPRESSURE/);
+      }
+    }
+    assert.equal(rejectedWhilePaused, true, "paused queue must reject at its byte bound instead of growing without limit");
+    const st = client.getStatus();
+    assert.ok(st.queuedBytes <= st.maxQueueBytes, `queuedBytes=${st.queuedBytes} must stay <= maxQueueBytes=${st.maxQueueBytes}`);
+    assert.equal(st.maxQueueBytes, 1024);
+
+    await client.resumeAtNewRoot(dir);
+    await client.flushNow();
+    await accepted;
+    assert.equal(client.getStatus().queuedBytes, 0, "queuedBytes must return to 0 after the queue drains");
+    assert.equal(client.getStatus().paused, false);
+    const ro = openSqlite(join(dir, "corpus.sqlite"), { readOnly: true });
+    try {
+      const n = Number(ro.prepare("SELECT COUNT(*) AS n FROM corpus_segment").get().n);
+      assert.ok(n >= 1, "accepted batch must be persisted after resume");
+    } finally {
+      ro.close();
+    }
+  } finally {
+    await client.dispose();
+    safeRm(dir);
+  }
+});
+
+await test("W2-C3: roll_volume gets the long maintenance timeout; timed-out worker is recycled and next RPC recovers", async () => {
+  const dir = makeTempDir("w2c3-rpc-timeout");
+  const workerPath = join(dir, "hang-roll-worker.mjs");
+  const bootLog = join(dir, "worker-boots.log");
+  writeFileSync(
+    workerPath,
+    [
+      'import { appendFileSync } from "node:fs";',
+      'import { parentPort, threadId } from "node:worker_threads";',
+      `appendFileSync(${JSON.stringify(bootLog)}, String(threadId) + "\\n");`,
+      'parentPort.postMessage({ reqId: "__ready__", ok: true, result: { ready: true, threadId } });',
+      'parentPort.on("message", (req) => {',
+      '  if (req.action === "roll_volume") return; // wedged synchronous maintenance: never answers',
+      '  parentPort.postMessage({ reqId: req.reqId, ok: true, result: { ok: true, inserted: 1, updated: 0 } });',
+      "});",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const client = new CorpusIngestClient({
+    corpusRoot: dir,
+    preferDirect: false,
+    workerScriptPath: workerPath,
+    requestTimeoutMs: 1000,
+    maintenanceTimeoutMs: 2300,
+    workerRestartBackoffMs: 20,
+    workerRestartMaxBackoffMs: 100,
+    logger: { warn: () => {} },
+  });
+  try {
+    await client.whenReady();
+    assert.equal(client.getStatus().mode, "worker");
+    const firstTid = client.getStatus().workerThreadId;
+    const startedAt = Date.now();
+    await assert.rejects(
+      client.rollColdVolume(undefined, { force: false }),
+      /CORPUS_WORKER_TIMEOUT: action=roll_volume exceeded 2300ms/,
+      "roll_volume must be governed by maintenanceTimeoutMs",
+    );
+    const elapsed = Date.now() - startedAt;
+    assert.ok(elapsed >= 1900, `roll_volume waited ${elapsed}ms — it must not be cut off by the 1000ms ordinary RPC timeout`);
+    let st = client.getStatus();
+    assert.equal(st.workerThreadId, null, "a timed-out worker must be detached instead of receiving more postMessages");
+    assert.equal(st.mode, "closed");
+    assert.equal(st.workerFailures, 1);
+
+    const pong = await client.ping();
+    assert.equal(pong.ok, true, "next RPC must respawn a worker and succeed");
+    st = client.getStatus();
+    assert.equal(st.mode, "worker");
+    assert.equal(st.workerFailures, 0, "a successful RPC resets the consecutive-failure streak");
+    assert.notEqual(st.workerThreadId, firstTid, "the recovered backend must be a fresh worker thread");
+    const boots = readFileSync(bootLog, "utf8").trim().split(/\r?\n/).filter(Boolean);
+    assert.equal(boots.length, 2, "exactly one respawn after the timed-out worker was recycled");
+  } finally {
+    await client.dispose();
+    safeRm(dir);
+  }
+});
+
+await test("W2-C4: consecutive post-ready worker crashes trip the circuit breaker and degrade to the direct writer", async () => {
+  const dir = makeTempDir("w2c4-breaker");
+  const workerPath = join(dir, "crash-worker.mjs");
+  const crashLog = join(dir, "worker-spawns.log");
+  writeFileSync(
+    workerPath,
+    [
+      'import { appendFileSync } from "node:fs";',
+      'import { parentPort, threadId } from "node:worker_threads";',
+      `appendFileSync(${JSON.stringify(crashLog)}, String(threadId) + "\\n");`,
+      'parentPort.postMessage({ reqId: "__ready__", ok: true, result: { ready: true, threadId } });',
+      'parentPort.on("message", () => { process.exit(1); });',
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const warns = [];
+  const client = new CorpusIngestClient({
+    corpusRoot: dir,
+    preferDirect: false,
+    workerScriptPath: workerPath,
+    requestTimeoutMs: 1000,
+    workerRestartBackoffMs: 20,
+    workerRestartMaxBackoffMs: 50,
+    workerFailureThreshold: 2,
+    logger: { warn: (...args) => warns.push(args.map((a) => String(a)).join(" ")) },
+  });
+  try {
+    await client.whenReady();
+    assert.equal(client.getStatus().mode, "worker");
+    await assert.rejects(client.ping(), /CORPUS_WORKER_EXITED|CORPUS_WORKER_ERROR/);
+    assert.equal(client.getStatus().workerFailures, 1);
+    await assert.rejects(client.ping(), /CORPUS_WORKER_EXITED|CORPUS_WORKER_ERROR/);
+    assert.equal(client.getStatus().workerFailures, 2);
+    assert.equal(client.getStatus().mode, "closed");
+
+    const pong = await client.ping();
+    assert.equal(pong.ok, true, "breaker-open path must degrade to the direct writer and still serve RPCs");
+    const st = client.getStatus();
+    assert.equal(st.mode, "direct");
+    assert.match(String(st.degradeReason), /worker_circuit_open/);
+    assert.equal(
+      readFileSync(crashLog, "utf8").trim().split(/\r?\n/).filter(Boolean).length,
+      2,
+      "exactly two worker spawns before the breaker opened (no crash loop)",
+    );
+    assert.ok(warns.some((w) => w.includes("worker failure #")), `expected worker failure warnings, got: ${warns.join(" | ")}`);
+  } finally {
+    await client.dispose();
+    safeRm(dir);
+  }
+});
+
 // ── Summary & Exit Code ──────────────────────────────────────────────────────
 const passed = results.filter((r) => r.status === "PASS").length;
 const failed = results.filter((r) => r.status === "FAIL").length;

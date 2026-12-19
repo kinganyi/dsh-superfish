@@ -1015,7 +1015,7 @@ const SAME_NAME_FORWARDS = {
     "unclaimSessionFromProject", "switchSessionBot", "upsertTimelineLink",
     "removeTimelineTree", "upsertPresence", "getPresenceBySession",
     "listPresence", "createRoom", "getRoomById",
-    "listRooms", "postRoomMessage", "listRoomMessages",
+    "listRooms", "postRoomMessage", "listRoomMessages", "listPendingRoomMessages",
     "getRoomSteeringHopStats",
   ],
   m1Gov: [

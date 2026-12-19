@@ -1352,6 +1352,7 @@ export interface AnalysisAutoRunStateDto {
   readonly endedAt: string | null;
   readonly order: "newest" | "oldest";
   readonly includeSubagents: boolean;
+  readonly stopReason?: "max_batches" | "no_progress" | "time_limit" | null;
 }
 
 export interface AnalysisAutoRunListDto {
