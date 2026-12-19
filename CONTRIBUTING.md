@@ -17,7 +17,7 @@ node scripts/typecheck.mjs            # 类型检查
 node scripts/build.mjs                # 构建 lib/ 并写 build-stamp
 node scripts/build-artifact-check.mjs # 校验产物指纹
 node scripts/boundary-check.mjs       # 架构硬边界
-node scripts/verify-all.mjs           # 全量门禁（42 组验证脚本 × 2 运行时 + Vitest 套件 × 2 运行时 + 9 项共享门禁 = 95 项，双运行时）
+node scripts/verify-all.mjs           # 全量门禁（45 组验证脚本 × 2 运行时 + Vitest 套件 × 2 运行时 + 9 项共享门禁 = 101 项，双运行时）
 ```
 
 单套验证可单独跑，如 `node scripts/verify-v31-kr-governance.mjs`、`node scripts/verify-v24-steering.mjs`。
