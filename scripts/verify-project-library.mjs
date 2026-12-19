@@ -396,7 +396,7 @@ try {
   assert.equal(countRow("SELECT COUNT(*) AS n FROM sf_library_items WHERE id=?", doomedDoc.id), 1);
   assert.equal(countRow("SELECT COUNT(*) AS n FROM sf_library_versions WHERE item_id=?", doomedDoc.id), 1);
   assert.equal(countRow("SELECT COUNT(*) AS n FROM sf_library_projects WHERE project_id=? AND item_id=?", doomed.projectId, doomedDoc.id), 1);
-  const deleted = value(e.deleteProject(doomed.key, { confirmed: true, actorId: "owner", attribution: {
+  const deleted = value(e.deleteProject(doomed.key, { confirmed: true, actorId: "owner", humanApprovalVerified: true, attribution: {
     onBehalfOf: "human:owner", recordedBy: "test:verify-project-library", delegationRef: "human:owner:verify-project-library",
   } }));
   assert.equal(deleted.key, doomed.key);

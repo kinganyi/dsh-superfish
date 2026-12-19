@@ -663,12 +663,13 @@ await test("6. Project delete: confirmation gate, human gate, L2 deny, full 11-t
       scopeId: proj.projectId,
       effect: "deny",
       grantedBy: "owner",
+      humanApprovalVerified: true,
       reason: "临时锁定禁止删除",
     }).data;
     const l2Blocked = await callApi(h, "DELETE", `/superfish/api/projects/${proj.key}`, { confirmed: true });
     assert.equal(l2Blocked.statusCode, 403);
     assert.equal(l2Blocked.json.error.code, "POLICY_DENIED");
-    engine.revokePolicy(denyPol.policyId, "owner", "解除测试锁定");
+    engine.revokePolicy(denyPol.policyId, "owner", "解除测试锁定", { humanApprovalVerified: true });
 
     // 6d. Confirmed owner deletion succeeds with accurate impact counters
     const delRes = await callApi(h, "DELETE", `/superfish/api/projects/${proj.key}`, { confirmed: true });

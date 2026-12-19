@@ -1298,6 +1298,7 @@ await test("T6. RBAC matrix across Worker, Leader (same vs cross stream) and PM 
         scopeId: fx.proj.projectId,
         effect: "allow",
         grantedBy: "owner",
+        humanApprovalVerified: true,
         reason: "T6 RBAC test root-bind grant",
       });
     }

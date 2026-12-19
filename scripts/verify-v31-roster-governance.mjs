@@ -652,6 +652,19 @@ await test("T6. AI tools: assign/spawn/session_spawn/manage_project require Bot+
     const wk = engine.createBot({ name: "T6-Worker" }, "owner").data;
     const proj = engine.createProject({ name: "T6-项目", type: "code" }, "owner").data;
     const stream = engine.createStream({ projectKey: proj.key, name: "T6-线", actorId: "owner" }).data;
+    // R-07: offline no-exec calls no longer inherit PM by default. This validation suite uses a
+    // real session-bound active PM membership as the caller context for every governance tool call.
+    const callerPmBot = engine.createBot({ name: "T6-CallerPM" }, "owner").data;
+    const callerPmSess = engine.upsertSession({
+      host: "dsh", sessionId: "t6-caller-pm-sess", botId: callerPmBot.botId, projectId: proj.projectId, title: "T6-CallerPM 会话",
+    }).data;
+    const callerPmAssign = engine.assignProjectRole({
+      projectKey: proj.key, botId: callerPmBot.botId, role: "pm", sessionTitle: "T6-CallerPM 会话",
+      sessionUid: callerPmSess.sessionUid, assignedBy: "owner",
+    });
+    assert.equal(callerPmAssign.ok, true, `T6 caller PM assignment failed: ${callerPmAssign.message ?? ""}`);
+    let pmExec = { callId: "t6-pm-call", agent: { id: callerPmSess.sessionId } };
+    const baselineMemberships = activeMemberships(engine, proj.key).length;
     const proxy = createToolsEngineProxy(engine);
     // Owner-only / compensation capabilities are physically absent from the AI tool proxy.
     for (const forbidden of ["renameBot", "rollbackProjectProvision", "rollbackStreamProvision", "retireRoleSessionIfUnbound"]) {
@@ -672,22 +685,22 @@ await test("T6. AI tools: assign/spawn/session_spawn/manage_project require Bot+
     assert.ok(assignTool.parameters.required.includes("botId") && assignTool.parameters.required.includes("role"));
 
     // missing fields → coded errors, zero writes, zero host creates
-    assert.equal((await assignTool.execute({ projectKey: proj.key, role: "worker", streamId: stream.streamId, sessionTitle: "x" })).error, "BOT_REQUIRED");
-    assert.equal((await assignTool.execute({ projectKey: proj.key, botId: wk.botId, sessionTitle: "x" })).error, "ROLE_REQUIRED");
-    assert.equal((await assignTool.execute({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId })).error, "SESSION_TITLE_REQUIRED");
-    assert.equal((await assignTool.execute({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "bad\ntitle" })).error, "INVALID_SESSION_TITLE");
-    assert.equal((await spawnTool.execute({ projectKey: proj.key, role: "worker", botId: wk.botId, streamId: stream.streamId })).error, "SESSION_TITLE_REQUIRED");
-    assert.equal((await spawnTool.execute({ projectKey: proj.key, role: "worker", botId: wk.botId, streamId: stream.streamId, sessionTitle: "测".repeat(27) })).error, "INVALID_SESSION_TITLE");
-    assert.equal((await manageTool.execute({ projectKey: proj.key, action: "create_stream", name: "T6-无标题线", leaderBotId: ld.botId })).error, "SESSION_TITLE_REQUIRED");
+    assert.equal((await assignTool.execute({ projectKey: proj.key, role: "worker", streamId: stream.streamId, sessionTitle: "x" }, pmExec)).error, "BOT_REQUIRED");
+    assert.equal((await assignTool.execute({ projectKey: proj.key, botId: wk.botId, sessionTitle: "x" }, pmExec)).error, "ROLE_REQUIRED");
+    assert.equal((await assignTool.execute({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId }, pmExec)).error, "SESSION_TITLE_REQUIRED");
+    assert.equal((await assignTool.execute({ projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "bad\ntitle" }, pmExec)).error, "INVALID_SESSION_TITLE");
+    assert.equal((await spawnTool.execute({ projectKey: proj.key, role: "worker", botId: wk.botId, streamId: stream.streamId }, pmExec)).error, "SESSION_TITLE_REQUIRED");
+    assert.equal((await spawnTool.execute({ projectKey: proj.key, role: "worker", botId: wk.botId, streamId: stream.streamId, sessionTitle: "测".repeat(27) }, pmExec)).error, "INVALID_SESSION_TITLE");
+    assert.equal((await manageTool.execute({ projectKey: proj.key, action: "create_stream", name: "T6-无标题线", leaderBotId: ld.botId }, pmExec)).error, "SESSION_TITLE_REQUIRED");
     assert.equal(engine.getProjectDetail(proj.key).data.streams.length, 1);
-    assert.equal(activeMemberships(engine, proj.key).length, 0);
+    assert.equal(activeMemberships(engine, proj.key).length, baselineMemberships);
     assert.equal(host.state.creates.length, 0);
 
     // superfish_session_spawn with projectKey enforces all three factors and writes nothing
-    assert.equal((await sessionSpawnTool.execute({ prompt: "做点事", projectKey: proj.key, botId: wk.botId, sessionTitle: "独立标题" })).error, "ROLE_REQUIRED");
-    assert.equal((await sessionSpawnTool.execute({ prompt: "做点事", projectKey: proj.key, botId: wk.botId, role: "worker" })).error, "SESSION_TITLE_REQUIRED");
-    assert.equal((await sessionSpawnTool.execute({ prompt: "做点事", projectKey: proj.key, role: "worker", sessionTitle: "独立标题" })).error, "BOT_REQUIRED");
-    assert.equal(activeMemberships(engine, proj.key).length, 0);
+    assert.equal((await sessionSpawnTool.execute({ prompt: "做点事", projectKey: proj.key, botId: wk.botId, sessionTitle: "独立标题" }, pmExec)).error, "ROLE_REQUIRED");
+    assert.equal((await sessionSpawnTool.execute({ prompt: "做点事", projectKey: proj.key, botId: wk.botId, role: "worker" }, pmExec)).error, "SESSION_TITLE_REQUIRED");
+    assert.equal((await sessionSpawnTool.execute({ prompt: "做点事", projectKey: proj.key, role: "worker", sessionTitle: "独立标题" }, pmExec)).error, "BOT_REQUIRED");
+    assert.equal(activeMemberships(engine, proj.key).length, baselineMemberships);
     assert.equal(host.state.creates.length, 0);
 
     // superfish_session_spawn without projectKey remains a free standalone spawn (prompt only)
@@ -695,24 +708,28 @@ await test("T6. AI tools: assign/spawn/session_spawn/manage_project require Bot+
     assert.equal(free.ok, true);
     assert.equal(free.projectId, null);
     assert.equal(host.state.creates.length, 1);
-    assert.equal(activeMemberships(engine, proj.key).length, 0);
+    assert.equal(activeMemberships(engine, proj.key).length, baselineMemberships);
 
     // happy path via AI tools
-    const assigned = await assignTool.execute({ projectKey: proj.key, botId: pm.botId, role: "pm", sessionTitle: "T6 PM 会话" });
+    const assigned = await assignTool.execute({ projectKey: proj.key, botId: pm.botId, role: "pm", sessionTitle: "T6 PM 会话" }, pmExec);
     assert.equal(assigned.ok, true);
     assert.equal(assigned.membership.role, "pm");
     assert.equal(assigned.membership.sessionTitle, "T6 PM 会话");
-    const spawned = await spawnTool.execute({ projectKey: proj.key, role: "leader", botId: ld.botId, streamId: stream.streamId, sessionTitle: "T6 负责人会话" });
+    // Assigning a new PM replaces the previous PM slot, so continue with the new PM's own session.
+    const newPmSess = engine.getSessionByUid(assigned.membership.sessionUid).data;
+    assert.ok(newPmSess && newPmSess.sessionId, "assigned PM membership must bind a live session");
+    pmExec = { callId: "t6-pm-call-new", agent: { id: newPmSess.sessionId } };
+    const spawned = await spawnTool.execute({ projectKey: proj.key, role: "leader", botId: ld.botId, streamId: stream.streamId, sessionTitle: "T6 负责人会话" }, pmExec);
     assert.equal(spawned.ok, true);
     assert.equal(spawned.membership.role, "leader");
     assert.equal(spawned.title, "T6 负责人会话");
-    const stRes = await manageTool.execute({ projectKey: proj.key, action: "create_stream", name: "T6-新线", leaderBotId: wk.botId, leaderSessionTitle: "T6 新线负责人会话" });
+    const stRes = await manageTool.execute({ projectKey: proj.key, action: "create_stream", name: "T6-新线", leaderBotId: wk.botId, leaderSessionTitle: "T6 新线负责人会话" }, pmExec);
     assert.equal(stRes.ok, true);
     assert.equal(stRes.stream.leaderBotId, wk.botId);
     assertNoRosterlessActiveSession(engine, proj.key);
 
-    // project-bound session_spawn via tool only needs PM caller context; offline default is PM
-    const projSpawn = await sessionSpawnTool.execute({ prompt: "开工", projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T6 AI 执行会话" });
+    // project-bound session_spawn via tool only needs PM caller context (a real active PM session)
+    const projSpawn = await sessionSpawnTool.execute({ prompt: "开工", projectKey: proj.key, botId: wk.botId, role: "worker", streamId: stream.streamId, sessionTitle: "T6 AI 执行会话" }, pmExec);
     assert.equal(projSpawn.ok, true);
     assert.equal(projSpawn.membership.role, "worker");
     assertNoRosterlessActiveSession(engine, proj.key);
