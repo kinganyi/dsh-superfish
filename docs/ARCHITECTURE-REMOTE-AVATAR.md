@@ -1,7 +1,7 @@
 # SuperFish 本地会话 × 远端持久分身 可执行架构设计
 
-> 版本：`v0.5 盲审修订稿`｜日期：2026-12-19｜主笔：Super Agent PM（超级肥鱼）｜状态：已按独立异构盲审（GPT-6 Luna）R1–R7/O1–O8/Y1–Y3 修订；待复审与 owner 决策；本文不实施业务代码。
-> **修订优先效力**：§13（v0.2）、§14（v0.3）、§15（v0.4）、§16（v0.5）为完整替代条款；优先级 **§16 > §15 > §14 > §13**（与前文冲突时依次适用）（尤其是 endpoint 唯一键、bridge 幂等/等待协议、异步通知来源、Worker 锁、MCP 回程、共享机 ACL、事件唯一账本、兼容矩阵、Wave 0 gate）。其余章节为背景与细节，仍须与 §13 合读。
+> 版本：`v0.6 盲审修订稿`｜日期：2026-12-19｜主笔：Super Agent PM（超级肥鱼）｜状态：已按独立异构盲审（GPT-6 Luna）R1–R7/O1–O8/Y1–Y3 修订；待复审与 owner 决策；本文不实施业务代码。
+> **修订优先效力**：§13（v0.2）、§14（v0.3）、§15（v0.4）、§16（v0.5）为完整替代条款；优先级 **§17 > §16 > §15 > §14 > §13**（与前文冲突时依次适用）（尤其是 endpoint 唯一键、bridge 幂等/等待协议、异步通知来源、Worker 锁、MCP 回程、共享机 ACL、事件唯一账本、兼容矩阵、Wave 0 gate）。其余章节为背景与细节，仍须与 §13 合读。
 > 取证基线：`I:\app\dsh-superfish @ ae3f896067f787d25b85afbce240759ce7cca13b`（main，2.11.0 本地集成）；DSH `0.3.0-rc.4` 源码 `I:\app\dsh-build\src-0.3.0-rc.4`。
 > 证据报告（只读取证，本设计的事实底稿；路径相对 `I:\app\DSH-Home\workspace\superfish-工作区\.tmp\remote-station\design-research\`）：`dsh.md`（625 行，DSH 宿主能力）、`sf.md`（427 行，SuperFish 现状）、`remote.md`（536 行，Worker/部署）。
 > 实施前置：`dsh-superfish_full_20261219` 审计为 **BLOCK**；Wave 0 红项（尤其 R-01/R-03/R-04/R-05/R-06/R-07/R-09）清零前不得在本设计上直接发布。本文设计以“审计修复后的安全/远程基线”为目标，worker v2 须与 R-03/R-04/R-05 修复合流，不能重复造两套实现。
@@ -843,3 +843,34 @@ CREATE TABLE sf_avatar_bridge_resumes (
 ---
 
 > v0.5 结论：已关闭第四轮 R1–R4 所列可执行缺口（resume 正交事实、NOT NULL 唯一消费、实测 timeout 能力降级与 deferred-only、结构化 grantScope + 受信公钥 provision）。仍待第五轮独立复审；Phase0A/0B 隔离 Spike 可做，业务实现/迁移/启用继续受复审通过 + owner 决策 + Wave0 BLOCK 独立门限制。
+
+---
+
+## 17. v0.6 第五轮盲审收敛修订（最终优先：§17 > §16 > §15 > §14 > §13）
+
+> 回应第五轮复审（R1–R3）。本版通过**删繁/单一事实 + 缩小 MVP 承诺**消除可执行阻塞，不增加新能力；仍待独立复审；Phase0A/0B 隔离 Spike 可做，业务实现/迁移/启用继续受复审/Wave0/owner 门限制。
+
+### 17.1 R1 · job_dispatch outbox 只表达传输，不表达执行终态；状态按 topic 分列
+
+- `sf_avatar_outbox` 按 `topic` 定义**互不混用的状态集合**，不用一个 state 枚举覆盖所有 topic：
+  - `event_delivery`：`recorded → queued → accepted → consumed → handled`（仅本地内部收件箱/面板投递；不触发模型；§14.4/§16 保持）。
+  - `job_dispatch`：`queued`（本地待发）→ `sent`（Relay 已通过 SSH/scp 写入目标 station 的 inbox/已获发送确认）→ `claimed`（worker 原子认领并返回回执）→ `finalized`（worker终态结果已取回并写入对应 job/sf_events）或 `failed`（重试耗尽/确定性拒绝/cancel 后未送），以及 `cancelled`（在 `sent/claimed` 前取消；已 claimed 走 worker 取消协议，outbox 保留 `claimed` 或 `cancelling` 直至对账，不伪写 finalized）。**`accepted/consumed` 不用于 `job_dispatch`；`sent/claimed/finalized` 都不替代 `sf_avatar_jobs.status`**：job 状态只由本地 Avatar 服务根据权威 worker 终态回执/结果事件更新；outbox 仅表示传输进度，`finalized` 与 job 终态在同事务/同事件对账中一致。
+  - `bridge_answer`：`queued → sent → claimed_by_bridge` / `failed` / `cancelled`（与 bridge_request 的 answered/denied 状态独立；answer 文件写入成功并以签名校验即为 answered 的本地副作用，传输失败仅重试同一 answerVersion/同一 outbox 行，不重新签名或递增版本）。
+- Relay 重试规则：仅在 `job_dispatch` 为 `queued/sent` 且 worker 尚未 `claimed` 时重试**同一 outbox 行、同一 child job、同一 idempotency**；一旦 `claimed`，不得再次投递或换 job；之后仅查询/对账远端终态（`finalized`），结果丢失/不明 → outbox `failed` + job `indeterminate`（保留 child/resume 锚，不新建 child，不自动重发）。`sf_avatar_bridge_resumes` 依旧仅是不可变答复→child 唯一锚；执行事实唯一来自 job，传输事实唯一来自 outbox，三者不再互相充当对方状态。
+- `sf_avatar_outbox` 增 `last_sent_at/claimed_at/finalized_at`（按 topic 允许 NULL）用于审计；CHECK 约束按 topic 限定状态字符串；`ref_id`/`target_*` 唯一规则不变。
+
+### 17.2 R2 · 唯一消费锚只保留 `sf_avatar_bridge_resumes`，删除 job 上重复预写列
+
+- **从 `sf_avatar_jobs` 删除** `resume_from_bridge_id`、`consumed_answer_version` 两列及相应索引（不再在 child enqueue 时预写“已消费”）。权威唯一锚为 `sf_avatar_bridge_resumes PRIMARY KEY(bridge_request_id, answer_version)` + `UNIQUE(child_job_id)` + `UNIQUE(resume_idempotency_key)`；`answer_version` 仅由 bridge_request 的 pending→answered 一次 CAS 分配（默认 0，仅 `deferred_resume` 回答递增 +1；broker_reply/deny/expired/cancelled 不建 resume 也不再递增——broker_reply 如需记录回答版本用独立 `reply_seq`，不混用 resume 版本）。因此不存在 NULL 穿透、重复锚或“预写已消费”语义。
+- 回答事务（`BEGIN IMMEDIATE`）固定顺序：CAS bridge pending→answered/answer_version+1（若有）→ 插入 child job（普通 queued job，不携带 consumed 字段）→ 插入 `sf_avatar_bridge_resumes(bridge_request_id, answer_version, child_job_id, resume_idempotency_key)` → 写 `sf_events`（resume_enqueued）+ `sf_avatar_outbox(job_dispatch, ref_id=child_job_id)`；任一唯一冲突/FK失败整体回滚；重复回答通过 resume 主键/child唯一/幂等键查到既有 child 返回，不新建。查询 child 与回答关系用 join/view（`resume.child_job_id`→jobs）。Post-MVP 如需反查索引仅建非唯一普通索引，不引入第二唯一事实。
+
+### 17.3 R3 · MVP 桥采用 deferred-only；inline MCP 取消路线从必选能力中移除
+
+- **官方 Phase1B 契约改为 deferred-only**：`ask_local` 不为等待本地答复而阻塞 DSH 回合。MCP 工具收到请求后，桥脚本原子写入 `bridge_request`（pending）并**立即返回 `{status:"deferred", bridgeRequestId}`**（本地不需要在该工具调用内等待/AbortSignal/transport close 才能保证取消）；远端 prompt 规则收到 deferred 即结束本轮，Worker 以 §15.2 结构化 deferred latch 判定 `needs_local` 终态、进程退出释放锁；本地 BOT/用户/后续服务回答后按 §17.2 原子创建唯一 child job resume。Phase1B 验收覆盖 deferred 端到端；不再把 inline 应答/取消传播作为设计成立的前提。
+- `inlineBroker`（同 DSH run 内等待 Broker 快答）降级为 **Phase 3 可选增强（默认关闭、不得出现在 Phase1 能力声明/验收）**：只有未来 Phase0 在真实远端测得 MCP host 的 AbortSignal/transport close 能终止工具执行、桥脚本 CAS cancelled、Relay answer CAS 竞态可闭合且满足完整预算不等式时，才可另立 ADR/开关启用；未证明前 `inlineBrokerEnabled=false`、`ask_local` 只走 deferred-only。超时/取消/断网在 deferred-only 下仅指：请求 pending 过期/撤权/取消（CAS 终态，不创建 child）以及 Worker 外层任务超时（仅终结当前 DSH 进程/记录 indeterminate，不声称 MCP call cancel 已验证）。§15.5/§16.3 中关于 inline 的公式、取消传播、toolCallTimeoutMs 作为 Phase1 必选的内容全部降为 Phase3 可选研究项（可保留为待验证笔记，但不得成为 Phase1B 阻塞或实现依赖）。
+- `toolCallTimeoutMs` 在 deferred-only 下只需覆盖“MCP 工具写文件并返回 deferred”的短调用（由 Phase0 实测设定，不承诺 30s 数字）；如该短调用仍不稳定则 Phase1B 不可上线，退回 Phase1A；不会因此禁用 1A。
+- 请求/回答身份、签名、授权按 §15.4/§16.4；由于 deferred 立即返回，MCP call 重试/多次模型调用仍按“新实例/callId→新请求；只读幂等；同 requestId+hash 幂等”§15.5 限制，不宣称语义 exact-once。
+
+---
+
+> v0.6 结论：通过删除重复消费字段/索引、按 topic 正交传输状态、把 inline Broker 完全移出 MVP 并改为 deferred-only 桥，关闭第五轮 R1–R3 的可执行阻塞。当前可进入隔离 Phase0A/0B Spike 计划；业务实现/迁移/启用仍需独立复审、owner 决策（§14.10）及 Wave0 BLOCK 解除。最终文档优先级：§17 > §16 > §15 > §14 > §13；旧 schema/旧 inline 必选描述不得复制。
