@@ -60,6 +60,7 @@ const suites = [
   "verify-r09-storage-integrity",
   "verify-o04-storage-reliability",
   "verify-o09-storage-hardening",
+  "verify-o10-governance-integrity",
   "verify-station-script-ps51",
   "verify-v32-station-worker",
   "verify-v32-remote-station",

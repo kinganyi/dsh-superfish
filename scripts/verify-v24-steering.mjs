@@ -3534,11 +3534,20 @@ await test("T24. Steering sessionLinks: owner single/multi, bot original session
       { callId: "call_link_t24_bot", agent: { id: fx.pmSess.sessionId } },
     );
     assert.ok(botRes.messageId, "bot steering post must return messageId");
-    const rebind = engine.bindMembershipSession(fx.pmMem.membershipId, fx.workerASess.sessionUid, "owner");
+    // O-10: seat↔session ownership is one BOT + one project. Rebind PM to another PM-owned
+    // session (the old cross-BOT workerA session is now refused and leaves both seats intact).
+    const pmAlt = engine.upsertSession({
+      host: "dsh", sessionId: "host-pm-alt-sess", botId: fx.pmBot.botId, projectId: fx.proj.projectId,
+      title: "PM 改绑会话",
+    }).data;
+    const crossBotRebind = engine.bindMembershipSession(fx.workerAMem.membershipId, fx.pmSess.sessionUid, "owner");
+    assert.equal(crossBotRebind.ok, false, "cross-BOT membership rebind must be refused");
+    assert.equal(crossBotRebind.code, "SESSION_BOT_MISMATCH");
+    const rebind = engine.bindMembershipSession(fx.pmMem.membershipId, pmAlt.sessionUid, "owner");
     assert.equal(rebind.ok, true, "membership rebind should succeed");
     const rosterRebound = await roster();
     const pmMemberNow = rosterRebound.memberships.find((x) => x.membershipId === fx.pmMem.membershipId);
-    assert.equal(pmMemberNow.hostSessionId, fx.workerASess.sessionId, "current membership now points to another session");
+    assert.equal(pmMemberNow.hostSessionId, pmAlt.sessionId, "current membership now points to another session");
     const botMsg = byId(rosterRebound.steeringMessages, botRes.messageId);
     assert.ok(botMsg && Array.isArray(botMsg.sessionLinks));
     assert.equal(botMsg.sessionLinks.length, 1, "bot message exposes one sender link");

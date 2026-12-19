@@ -874,29 +874,42 @@ export class M1KrStore {
     readonly actorId: string;
     readonly note: string;
   }): { readonly delivery: KrDeliveryView; readonly keyResult: ProjectKeyResultView } {
-    const kr = this.getKeyResult(params.krId);
-    if (!kr) throw krErr("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
-    if (kr.lifecycle !== "pending_acceptance") {
-      throw krErr("KR_STATE_CONFLICT", `关键成果当前生命周期为 ${kr.lifecycle}，不在待验收状态`);
-    }
-    const delivery = this.getKrDelivery(params.deliveryId);
-    if (!delivery || delivery.krId !== kr.krId) {
-      throw krErr("DELIVERY_NOT_FOUND", `未找到该关键成果下的交付证据：${params.deliveryId}`);
-    }
-    if (delivery.lifecycle !== "submitted") {
-      throw krErr("DELIVERY_NOT_PENDING", `该交付证据当前状态为 ${delivery.lifecycle}，不可退回`);
-    }
-    const now = nowIso();
-    this.db
-      .prepare(
-        `UPDATE sf_kr_deliveries SET lifecycle = 'rejected', decided_by = ?, decided_at = ?, decision_note = ?, updated_at = ?
-         WHERE delivery_id = ?`,
-      )
-      .run(params.actorId, now, params.note.trim(), now, delivery.deliveryId);
-    this.db
-      .prepare("UPDATE sf_project_key_results SET lifecycle = 'rework', updated_at = ? WHERE kr_id = ?")
-      .run(now, kr.krId);
-    return { delivery: this.getKrDelivery(delivery.deliveryId)!, keyResult: this.getKeyResult(kr.krId)! };
+    return inImmediateTx(this.db, () => {
+      const kr = this.getKeyResult(params.krId);
+      if (!kr) throw krErr("KR_NOT_FOUND", `未找到关键成果：${params.krId}`);
+      if (kr.lifecycle !== "pending_acceptance") {
+        throw krErr("KR_STATE_CONFLICT", `关键成果当前生命周期为 ${kr.lifecycle}，不在待验收状态`);
+      }
+      const delivery = this.getKrDelivery(params.deliveryId);
+      if (!delivery || delivery.krId !== kr.krId) {
+        throw krErr("DELIVERY_NOT_FOUND", `未找到该关键成果下的交付证据：${params.deliveryId}`);
+      }
+      if (delivery.lifecycle !== "submitted") {
+        throw krErr("DELIVERY_NOT_PENDING", `该交付证据当前状态为 ${delivery.lifecycle}，不可退回`);
+      }
+      const now = nowIso();
+      this.db
+        .prepare(
+          `UPDATE sf_kr_deliveries SET lifecycle = 'rejected', decided_by = ?, decided_at = ?, decision_note = ?, updated_at = ?
+           WHERE delivery_id = ?`,
+        )
+        .run(params.actorId, now, params.note.trim(), now, delivery.deliveryId);
+      // Rejecting one delivery must not strand the KR's other still-pending deliveries:
+      // only when no sibling `submitted` delivery remains does the KR fall back to `rework`.
+      // While a sibling remains, the KR stays `pending_acceptance` so it can still be accepted
+      // (or rejected in turn).
+      const remaining = this.db
+        .prepare("SELECT count(*) AS n FROM sf_kr_deliveries WHERE kr_id = ? AND lifecycle = 'submitted'")
+        .get(kr.krId);
+      if (Number(remaining?.n ?? 0) === 0) {
+        this.db
+          .prepare("UPDATE sf_project_key_results SET lifecycle = 'rework', updated_at = ? WHERE kr_id = ?")
+          .run(now, kr.krId);
+      } else {
+        this.db.prepare("UPDATE sf_project_key_results SET updated_at = ? WHERE kr_id = ?").run(now, kr.krId);
+      }
+      return { delivery: this.getKrDelivery(delivery.deliveryId)!, keyResult: this.getKeyResult(kr.krId)! };
+    });
   }
 
   withdrawKrDeliveryRow(params: {

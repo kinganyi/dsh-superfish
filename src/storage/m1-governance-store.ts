@@ -355,15 +355,50 @@ export class M1GovernanceStore {
     const now = nowIso();
     const ok = inImmediateTx(this.db, () => {
       const row = this.db
-        .prepare("SELECT membership_id, project_id, stream_id, role, status FROM sf_project_memberships WHERE membership_id = ?")
+        .prepare(
+          "SELECT membership_id, project_id, stream_id, role, bot_id, status, session_uid FROM sf_project_memberships WHERE membership_id = ?",
+        )
         .get(membershipId);
       if (!row) return false;
+      if (String(row.status) !== "active") {
+        throw new Error(`MEMBERSHIP_INACTIVE: 岗位 ${membershipId} 已停用，不能绑定或解绑会话`);
+      }
 
+      const memberProjectId = String(row.project_id);
+      const memberBotId = String(row.bot_id);
+      const memberRole = String(row.role);
+      const memberStreamId = row.stream_id === null || row.stream_id === undefined ? null : String(row.stream_id);
+      // A role's session must share the seat's ownership: same BOT, same project, same stream
+      // (PM seats are project-level and therefore always stream-less).
+      const targetStreamId = memberRole === "pm" ? null : memberStreamId;
       const cleanSess = sessionUid && sessionUid.trim().length > 0 ? sessionUid.trim() : null;
       if (cleanSess) {
-        const sess = this.db.prepare("SELECT session_uid FROM sf_sessions WHERE session_uid = ?").get(cleanSess);
+        const sess = this.db
+          .prepare("SELECT session_uid, bot_id, project_id FROM sf_sessions WHERE session_uid = ?")
+          .get(cleanSess);
         if (!sess) {
           throw new Error(`SESSION_NOT_FOUND: 会话 "${cleanSess}" 不存在`);
+        }
+        if (String(sess.bot_id) !== memberBotId) {
+          throw new Error(
+            `SESSION_BOT_MISMATCH: 会话 "${cleanSess}" 属于其他 BOT，不能绑定到岗位 ${membershipId}（${memberRole}）`,
+          );
+        }
+        if (sess.project_id !== null && String(sess.project_id) !== memberProjectId) {
+          throw new Error(
+            `SESSION_PROJECT_CONFLICT: 会话 "${cleanSess}" 已归属其他项目，不能绑定到当前项目岗位`,
+          );
+        }
+        const occupied = this.db
+          .prepare(
+            `SELECT membership_id FROM sf_project_memberships
+             WHERE session_uid = ? AND status = 'active' AND membership_id <> ? LIMIT 1`,
+          )
+          .get(cleanSess, membershipId);
+        if (occupied) {
+          throw new Error(
+            `SESSION_ALREADY_BOUND: 会话 "${cleanSess}" 已绑定到岗位 ${String(occupied.membership_id)}，请先解除原绑定`,
+          );
         }
       }
 
@@ -371,16 +406,15 @@ export class M1GovernanceStore {
         .prepare("UPDATE sf_project_memberships SET session_uid = ?, updated_at = ? WHERE membership_id = ?")
         .run(cleanSess, now, membershipId);
 
-      if (String(row.role) === "leader" && String(row.status) === "active" && row.stream_id) {
+      if (memberRole === "leader" && memberStreamId) {
         this.db
           .prepare("UPDATE sf_streams SET leader_session_uid = ? WHERE stream_id = ? AND project_id = ?")
-          .run(cleanSess, String(row.stream_id), String(row.project_id));
+          .run(cleanSess, memberStreamId, memberProjectId);
       }
       if (cleanSess) {
-        const nextStreamId = String(row.role) === "pm" ? null : (row.stream_id ? String(row.stream_id) : null);
         this.db
           .prepare("UPDATE sf_sessions SET project_id = ?, stream_id = ?, last_seen_at = ? WHERE session_uid = ?")
-          .run(String(row.project_id), nextStreamId, now, cleanSess);
+          .run(memberProjectId, targetStreamId, now, cleanSess);
       }
       return true;
     });
