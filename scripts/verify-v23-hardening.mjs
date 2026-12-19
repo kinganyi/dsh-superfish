@@ -1726,6 +1726,272 @@ await test("14. T14: Idempotent snooze collapse, AnalysisRunner 6->3+3 max-token
   }
 });
 
+// ── 15. T15 (O-05): AnalysisRunner incremental persistence, partial-failure resume, replay idempotency
+await test("15. T15 O-05: corpus_distill persists each chunk (proposals + distilled_at) before later-chunk failure; memory_consolidate marks chunks done and never duplicates an open function revision on retry", async () => {
+  const dir = makeTempDir("t15-o05-analysis");
+  const observed = [];
+  let distillCalls = 0;
+  let memoryCalls = 0;
+  let targetFunctionId = "";
+  const FUNCTION_BODY = "# O05 职能修订待审体\n\n同一份正文在重放时只能存在一个待审修订。";
+
+  const extractTrailingArray = (promptText) => {
+    const arrStart = promptText.lastIndexOf("\n[");
+    assert.ok(arrStart >= 0, "mock prompt must contain a trailing JSON array");
+    return JSON.parse(promptText.slice(arrStart + 1));
+  };
+
+  const mockCtx = {
+    get(name) {
+      if (name === "agents") {
+        return {
+          async withoutInitiator(fn) {
+            return await fn();
+          },
+          list() {
+            return [];
+          },
+        };
+      }
+      if (name === "agentDefaultModel") {
+        return {
+          currentSelection() {
+            return { provider: "deepseek-account", model: "deepseek-flash" };
+          },
+        };
+      }
+      if (name === "llm") {
+        return {
+          async *stream(opts) {
+            const sys = String(opts.system ?? "");
+            const promptText = String(opts?.messages?.[0]?.content?.[0]?.text ?? "");
+            if (sys.includes("二阶深炼")) {
+              const arr = extractTrailingArray(promptText);
+              const segIds = arr.map((it) => Number(it.segmentId)).filter((n) => Number.isFinite(n));
+              observed.push({ kind: "distill", count: segIds.length });
+              const call = distillCalls;
+              distillCalls += 1;
+              // First 4-segment chunk succeeds; the trailing 2-segment chunk fails mid-stream.
+              if (call === 1) {
+                yield { type: "text-delta", delta: '{"proposals":[{"scopeId":"通用经验"' };
+                yield { type: "finish", reason: { kind: "error", message: "simulated second-chunk stream outage" } };
+                return;
+              }
+              const payload = {
+                proposals: segIds.slice(0, Math.min(2, segIds.length)).map((segId, i) => ({
+                  scopeId: "通用经验",
+                  kind: "lesson",
+                  title: `O05深炼提案-${call}-${i}`,
+                  body: `从高价值语料片段提炼的可复用经验（批次 ${call}-${i}）。`,
+                  tags: ["o05-distill"],
+                  supersedesEntryId: null,
+                  verdict: "new",
+                  segmentIds: [segId],
+                })),
+              };
+              yield { type: "text-delta", delta: JSON.stringify(payload) };
+              yield { type: "finish", reason: { kind: "stop" } };
+              return;
+            }
+            if (sys.includes("记忆整理")) {
+              const arr = extractTrailingArray(promptText);
+              const entryIds = arr.map((it) => String(it.entryId ?? "")).filter(Boolean);
+              observed.push({ kind: "memory", count: entryIds.length });
+              const call = memoryCalls;
+              memoryCalls += 1;
+              // First 6-entry chunk succeeds; the trailing 2-entry chunk fails mid-stream.
+              if (call === 1) {
+                yield { type: "text-delta", delta: '{"proposals":[{"scopeId":"通用经验"' };
+                yield { type: "finish", reason: { kind: "error", message: "simulated memory chunk outage" } };
+                return;
+              }
+              const payload = {
+                proposals: [{
+                  scopeId: "通用经验",
+                  kind: "lesson",
+                  title: `O05记忆整理提案-${call}`,
+                  body: `记忆整理候选结论正文（调用 ${call}）。`,
+                  tags: ["o05-memory"],
+                  sourceRefs: entryIds,
+                }],
+                functionProposals: [{
+                  proposalKind: "improve",
+                  functionId: targetFunctionId,
+                  body: FUNCTION_BODY,
+                  covers: ["O05 幂等验证"],
+                  doesNotCover: ["无关范围"],
+                  steps: [{
+                    title: "核对单一待审修订",
+                    instruction: "重放同一正文时不得再创建第二个 proposed 修订",
+                    acceptance: "仅存在一个相同正文的待审修订",
+                    evidenceRequired: true,
+                  }],
+                  whyChange: "记忆整理组发现需要固化幂等约束",
+                  rootCause: "此前重试会重复创建待审职能草案",
+                  prediction: { expectedImpact: "消除重复待审草案" },
+                  memEntryIds: entryIds,
+                }],
+              };
+              yield { type: "text-delta", delta: JSON.stringify(payload) };
+              yield { type: "finish", reason: { kind: "stop" } };
+              return;
+            }
+            yield { type: "text-delta", delta: "{}" };
+            yield { type: "finish", reason: { kind: "stop" } };
+          },
+        };
+      }
+      return undefined;
+    },
+    on() {
+      return () => {};
+    },
+  };
+
+  const handle = applyForTest(mockCtx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine, analysisRunner } = handle;
+
+    // ── A. corpus_distill: 6 high-value segments -> chunks [4, 2]; second chunk fails.
+    const rwCorpus = openSqlite(join(dir, "corpus.sqlite"));
+    try {
+      rwCorpus
+        .prepare("INSERT INTO corpus_session (host, session_id, sid8, title) VALUES ('dsh', 'sess_o05_distill', 'o05dis01', 'O05语料蒸馏会话')")
+        .run();
+      const insSeg = rwCorpus.prepare(
+        `INSERT INTO corpus_segment
+         (host, session_id, loc, part, role, occurred_at, text, chars, raw_sha256, stored_sha256, byte_from, byte_to, offset_space, ingested_at, fts_tokens)
+         VALUES ('dsh', 'sess_o05_distill', ?, 0, 'user', '2026-12-19T00:00:00.000Z', ?, 24, '0000', '0000', 0, 24, 'utf8', '2026-12-19T00:00:00.000Z', '')`,
+      );
+      for (let i = 1; i <= 6; i += 1) {
+        insSeg.run(`O05-L${i}`, `O05 高价值语料片段 ${i}：验证分块落库与失败续跑。`);
+      }
+    } finally {
+      rwCorpus.close();
+    }
+    const tri = engine.pullNextAnalysisBatch({ groupKind: "corpus_triage", batchSize: 10 }).data;
+    assert.equal(tri.items.length, 6, "triage must claim all 6 O-05 segments");
+    const triRep = engine.reportAnalysisBatch({
+      batchId: tri.batch.batchId,
+      actorId: "t15-seed",
+      triageVerdicts: tri.items.map((it) => ({ segmentId: Number(it.segmentId), verdict: "high_value", reason: "O05 高价值" })),
+    });
+    assert.equal(triRep.ok, true);
+
+    const p1 = engine.pullNextAnalysisBatch({ groupKind: "corpus_distill", batchSize: 6 }).data;
+    assert.equal(p1.items.length, 6, "distill batch must claim 6 high-value segments");
+    const dOut1 = await analysisRunner.runBatch(p1.batch, p1.items);
+    assert.equal(dOut1.status, "failed", "second chunk error must fail the batch honestly");
+    assert.equal(dOut1.processedCount, 4, "only the committed first chunk counts as processed");
+    assert.deepEqual(observed.filter((x) => x.kind === "distill").map((x) => x.count), [4, 2], "chunk sizes [4,2]");
+
+    let ctrlDb = openSqlite(join(dir, "control.sqlite"), { readOnly: true });
+    let memDb = openSqlite(join(dir, "memory.sqlite"), { readOnly: true });
+    try {
+      const triRows1 = ctrlDb.prepare("SELECT segment_id, distilled_at, distilled_batch_id FROM sf_corpus_triage ORDER BY segment_id ASC").all();
+      assert.equal(triRows1.length, 6);
+      assert.equal(triRows1.filter((r) => r.distilled_at === null).length, 2, "failed chunk's 2 segments stay undistilled (pullable)");
+      assert.equal(triRows1.filter((r) => r.distilled_batch_id === p1.batch.batchId).length, 4, "first chunk's 4 segments stamped as persisted");
+      const itemRows1 = ctrlDb.prepare("SELECT status, COUNT(*) AS n FROM sf_analysis_batch_items WHERE batch_id = ? GROUP BY status").all(p1.batch.batchId);
+      const byStatus1 = Object.fromEntries(itemRows1.map((r) => [String(r.status), Number(r.n)]));
+      assert.equal(byStatus1.done, 4, "first chunk items are done (never re-released)");
+      assert.equal(byStatus1.released, 2, "only the failed chunk's claimed items are released");
+      const persistedProposals = Number(memDb.prepare("SELECT COUNT(*) AS n FROM mem_admissions WHERE proposed_by = ?").get(`analysis:${p1.batch.batchId}`).n);
+      assert.ok(persistedProposals >= 1, "first chunk proposals must be in mem_admissions BEFORE the later chunk fails");
+    } finally {
+      ctrlDb.close();
+      memDb.close();
+    }
+
+    // Retry pulls ONLY the 2 undistilled segments; successful run completes without re-billing chunk 1.
+    const p2 = engine.pullNextAnalysisBatch({ groupKind: "corpus_distill", batchSize: 6 }).data;
+    assert.equal(p2.items.length, 2, "retry must claim only the remaining undistilled segments");
+    assert.notEqual(p2.batch.batchId, p1.batch.batchId);
+    const dOut2 = await analysisRunner.runBatch(p2.batch, p2.items);
+    assert.equal(dOut2.status, "done");
+    assert.equal(dOut2.processedCount, 2);
+    assert.deepEqual(observed.filter((x) => x.kind === "distill").map((x) => x.count), [4, 2, 2], "retry re-bills only the remaining 2 segments");
+    ctrlDb = openSqlite(join(dir, "control.sqlite"), { readOnly: true });
+    try {
+      const triRows2 = ctrlDb.prepare("SELECT distilled_at, distilled_batch_id FROM sf_corpus_triage ORDER BY segment_id ASC").all();
+      assert.equal(triRows2.filter((r) => r.distilled_at === null).length, 0, "all 6 segments are distilled after resume");
+      assert.equal(triRows2.filter((r) => r.distilled_batch_id === p2.batch.batchId).length, 2);
+      const itemRows2 = ctrlDb.prepare("SELECT status, COUNT(*) AS n FROM sf_analysis_batch_items WHERE batch_id = ? GROUP BY status").all(p2.batch.batchId);
+      assert.equal(Number(itemRows2.find((r) => String(r.status) === "done")?.n ?? 0), 2);
+    } finally {
+      ctrlDb.close();
+    }
+
+    // ── B. memory_consolidate: 8 memories -> chunks [6, 2]; second chunk fails.
+    const fn = engine.createFunction(
+      { slug: "o05-consolidate-fn", name: "O05记忆整理职能", summary: "O05 幂等回归验证", status: "published" },
+      "owner",
+    ).data;
+    targetFunctionId = fn.functionId;
+    const revBefore = engine.getFunctionDetail(fn.functionId).data.currentRevisionId;
+    for (let i = 0; i < 8; i += 1) {
+      const w = engine.writeMemory({
+        scopeKind: "project",
+        scopeId: "prj_o05_memory",
+        kind: "lesson",
+        title: `O05 记忆条目 ${i + 1}`,
+        body: `O05 记忆正文 ${i + 1}：验证逐块完成标记、失败续跑与重复待审草案去重。`,
+        createdByKind: "human",
+        createdById: "owner",
+      });
+      assert.equal(w.ok, true);
+    }
+    const pm1 = engine.pullNextAnalysisBatch({ groupKind: "memory_consolidate", batchSize: 8 }).data;
+    assert.equal(pm1.items.length, 8, "memory_consolidate must claim all 8 seeded memories");
+    const mOut1 = await analysisRunner.runBatch(pm1.batch, pm1.items);
+    assert.equal(mOut1.status, "failed");
+    assert.equal(mOut1.processedCount, 6);
+    assert.deepEqual(observed.filter((x) => x.kind === "memory").map((x) => x.count), [6, 2]);
+    ctrlDb = openSqlite(join(dir, "control.sqlite"), { readOnly: true });
+    memDb = openSqlite(join(dir, "memory.sqlite"), { readOnly: true });
+    try {
+      const mItems1 = ctrlDb.prepare("SELECT status, COUNT(*) AS n FROM sf_analysis_batch_items WHERE batch_id = ? GROUP BY status").all(pm1.batch.batchId);
+      const mBy1 = Object.fromEntries(mItems1.map((r) => [String(r.status), Number(r.n)]));
+      assert.equal(mBy1.done, 6, "memory_consolidate first chunk must be marked done immediately");
+      assert.equal(mBy1.released, 2, "only the failed memory chunk is released");
+      const mProp1 = Number(memDb.prepare("SELECT COUNT(*) AS n FROM mem_admissions WHERE proposed_by = ?").get(`analysis:${pm1.batch.batchId}`).n);
+      assert.ok(mProp1 >= 1, "first chunk memory proposal persisted before later chunk failure");
+    } finally {
+      ctrlDb.close();
+      memDb.close();
+    }
+    const fnAfterFail = engine.getFunctionDetail(fn.functionId).data;
+    const proposedAfterFail = fnAfterFail.revisions.filter((r) => r.status === "proposed" && r.body.trim() === FUNCTION_BODY);
+    assert.equal(proposedAfterFail.length, 1, "chunk 1 created exactly one proposed revision");
+    assert.equal(fnAfterFail.currentRevisionId, revBefore, "memory_consolidate never auto-publishes");
+
+    // Retry: only remaining 2 memories; same functionProposal body must NOT create a 2nd proposed revision.
+    const pm2 = engine.pullNextAnalysisBatch({ groupKind: "memory_consolidate", batchSize: 8 }).data;
+    assert.equal(pm2.items.length, 2, "retry must claim only the remaining 2 memories");
+    const mOut2 = await analysisRunner.runBatch(pm2.batch, pm2.items);
+    assert.equal(mOut2.status, "done");
+    assert.equal(mOut2.processedCount, 2);
+    assert.deepEqual(observed.filter((x) => x.kind === "memory").map((x) => x.count), [6, 2, 2], "retry re-bills only the remaining 2 memories");
+    const fnFinal = engine.getFunctionDetail(fn.functionId).data;
+    const proposedFinal = fnFinal.revisions.filter((r) => r.status === "proposed" && r.body.trim() === FUNCTION_BODY);
+    assert.equal(proposedFinal.length, 1, "replayed identical functionProposal must not duplicate the open proposed revision");
+    assert.equal(fnFinal.currentRevisionId, revBefore, "still never auto-published");
+    ctrlDb = openSqlite(join(dir, "control.sqlite"), { readOnly: true });
+    try {
+      const mItems2 = ctrlDb.prepare("SELECT status, COUNT(*) AS n FROM sf_analysis_batch_items WHERE batch_id = ? GROUP BY status").all(pm2.batch.batchId);
+      assert.equal(Number(mItems2.find((r) => String(r.status) === "done")?.n ?? 0), 2, "remaining 2 items are done after resume");
+      const batches = ctrlDb.prepare("SELECT batch_id, status FROM sf_analysis_batches WHERE batch_id IN (?, ?)").all(p1.batch.batchId, p2.batch.batchId);
+      assert.equal(batches.find((b) => b.batch_id === p1.batch.batchId)?.status, "failed");
+      assert.equal(batches.find((b) => b.batch_id === p2.batch.batchId)?.status, "done");
+    } finally {
+      ctrlDb.close();
+    }
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
 const failed = results.filter((r) => r.status === "FAIL");
 console.log(`\n[verify-v23-hardening] ${results.length - failed.length}/${results.length} PASS`);
 process.exit(failed.length > 0 ? 1 : 0);

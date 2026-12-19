@@ -5841,6 +5841,25 @@ export class SuperfishEngine {
     }
   }
 
+  /** O-05: real `plugin:timeline/remove` handling — delete the tree link and reaggregate summary. */
+  removeTimelineTree(params: {
+    readonly dshSessionId: string;
+    readonly dshTreeId: string;
+  }): DomainResult<{ readonly removed: boolean }> {
+    try {
+      const removed = this.storage.removeTimelineTree({
+        dshSessionId: params.dshSessionId,
+        dshTreeId: params.dshTreeId,
+      });
+      return okResult(
+        { removed },
+        removed ? [{ kind: "refresh_panel", scope: "projects" }] : [],
+      );
+    } catch (err) {
+      return errResult("TIMELINE_REMOVE_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
   upsertPresence(params: {
     readonly sessionUid: string;
     readonly writeScopes?: readonly string[];
@@ -14444,6 +14463,7 @@ export type EngineForRuntime = Pick<
   | "postRoomMessage"
   | "updateRoomMessageDelivery"
   | "syncTimelineTree"
+  | "removeTimelineTree"
   | "upsertPresence"
   | "checkSessionWriteScope"
   | "recordDiskEvidence"

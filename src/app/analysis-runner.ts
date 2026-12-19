@@ -648,7 +648,7 @@ const CORPUS_TRIAGE_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, void> = {
   },
 };
 
-const CORPUS_DISTILL_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, CorpusDistillProposal[]> = {
+const CORPUS_DISTILL_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, void> = {
   groupKind: "corpus_distill",
   preferredModelKinds: ["distill", "extract", "review"],
   defaultChunkSize: 4,
@@ -658,7 +658,6 @@ const CORPUS_DISTILL_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, CorpusDi
       existingMemories: prefetchExistingMemories(engine, 15, buildSampleQuery(sample)),
     };
   },
-  createAccumulator: () => [],
   buildPrompt(chunk, context) {
     const distillPayload = chunk.map((it) => ({
       segmentId: Number(it.segmentId),
@@ -679,18 +678,22 @@ const CORPUS_DISTILL_HANDLER: AnalysisGroupHandler<BaseAnalysisContext, CorpusDi
       maxTokens: 4096,
     };
   },
-  commitChunk({ engine, batchId, chunk, parsedObj, processedCount, totalItems, currentLabel, modelUsed, acc }) {
+  commitChunk({ engine, batchId, chunk, parsedObj, processedCount, totalItems, currentLabel, modelUsed }) {
     const validatedDistill = sanitizeDistillProposals(parsedObj.proposals, chunk);
-    acc.push(...validatedDistill);
+    const distilledSegmentIds = chunk
+      .map((it) => Number(it.segmentId))
+      .filter((n) => Number.isFinite(n));
+    // O-05: persist this chunk's proposals and `distilled_at` stamps NOW — never hold them in an
+    // in-memory accumulator that evaporates when a later chunk fails. Completed chunks survive
+    // failure/retry (items become done + distilled) and are not re-billed to the model.
     return engine.updateAnalysisBatchProgress(batchId, {
       processedCount,
       phase: processedCount >= totalItems ? "reporting" : "running_llm",
       currentLabel: processedCount >= totalItems ? "正在汇总批次结果…" : currentLabel,
       modelUsed,
+      ...(validatedDistill.length > 0 ? { proposals: validatedDistill } : {}),
+      ...(distilledSegmentIds.length > 0 ? { distilledSegmentIds } : {}),
     });
-  },
-  finalizeArgs(acc) {
-    return acc.length > 0 ? { proposals: acc } : {};
   },
 };
 
@@ -765,6 +768,26 @@ function processConsolidateFunctionProposals(params: {
     .map((it) => (typeof it.entryId === "string" ? it.entryId.trim() : ""))
     .filter(Boolean);
   const actorId = `analysis-runner:memory_consolidate:${params.modelUsed}`;
+  // O-05 idempotency: retries/crashes after LLM completion can replay the same chunk. Do not
+  // create another `draft -> proposed` revision when the target already has an open revision
+  // with the exact same body; also deduplicate repeated proposals inside this response.
+  const openRevisionBodies = new Map<string, Set<string>>();
+  const hasOpenRevisionWithBody = (fnId: string, bodyText: string): boolean => {
+    let bodies = openRevisionBodies.get(fnId);
+    if (!bodies) {
+      bodies = new Set<string>();
+      const detailRes = params.engine.getFunctionDetail(fnId);
+      if (detailRes.ok) {
+        for (const rev of detailRes.data.revisions ?? []) {
+          if (rev.status === "draft" || rev.status === "proposed") {
+            bodies.add(String(rev.body ?? "").trim());
+          }
+        }
+      }
+      openRevisionBodies.set(fnId, bodies);
+    }
+    return bodies.has(bodyText.trim());
+  };
 
   for (const item of params.raw) {
     if (!item || typeof item !== "object") continue;
@@ -863,6 +886,16 @@ function processConsolidateFunctionProposals(params: {
       whyChange || `${proposalKind} 职能修订待审`,
     );
 
+    if (hasOpenRevisionWithBody(targetFunctionId, effectiveBody)) {
+      params.rejected?.push({
+        proposalKind,
+        reasonCode: "DUPLICATE_OPEN_REVISION",
+        targetFunctionId,
+        detail: "目标职能已存在相同正文的草案/待审修订，已跳过重复创建",
+      });
+      continue;
+    }
+
     // Strict Human-Gate boundary: draft -> submit to `proposed` ONLY; NEVER publish or merge!
     const draftRes = params.engine.createFunctionRevisionDraft(
       targetFunctionId,
@@ -884,6 +917,7 @@ function processConsolidateFunctionProposals(params: {
     );
     if (draftRes.ok) {
       params.engine.submitFunctionRevisionProposal(draftRes.data.revisionId, actorId);
+      openRevisionBodies.get(targetFunctionId)?.add(effectiveBody.trim());
     }
   }
 
@@ -959,12 +993,16 @@ const MEMORY_CONSOLIDATE_HANDLER: AnalysisGroupHandler<MemoryConsolidateContext,
       rejected,
     });
     const combinedProposals = [...memProposals, ...createFnProposals];
+    const completedEntryIds = chunk
+      .map((it) => String(it.entryId ?? "").trim())
+      .filter(Boolean);
     return engine.updateAnalysisBatchProgress(batchId, {
       processedCount,
       phase: processedCount >= totalItems ? "reporting" : "running_llm",
       currentLabel: processedCount >= totalItems ? "正在汇总记忆整理批次…" : currentLabel,
       modelUsed,
       proposals: combinedProposals,
+      ...(completedEntryIds.length > 0 ? { completedEntryIds } : {}),
       ...(rejected.length > 0 ? { rejectedProposals: rejected } : {}),
     });
   },

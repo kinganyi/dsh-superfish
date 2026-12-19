@@ -747,6 +747,119 @@ await test("6. Project delete: confirmation gate, human gate, L2 deny, full 11-t
   }
 });
 
+// O-05: SessionRuntime same-batch multi-tree persistence + real timeline/remove deletion, and
+// parentSession-only forks staying root sessions (DSH header: parentSession alone is NOT subagent).
+await test("O-05. SessionRuntime keeps multiple timeline trees per batch, deletes removed trees, and does not misclassify parentSession roots", () => {
+  const dir = makeTempDir("o05-timeline");
+  const hub = createEventHub();
+  const handle = applyForTest(
+    {
+      on: hub.on,
+      webServer: { register: () => () => {} },
+    },
+    { dataDir: dir, sessionBatchDelayMs: 5000 },
+  );
+  try {
+    const created = handle.engine.createProject(
+      { key: "o05", name: "O05 Timeline", type: "code", rootPath: "I:/repos/o05" },
+      "owner",
+    );
+    assert.equal(created.ok, true);
+
+    hub.emit("session/created", { id: "o05-s1", header: { cwd: "I:/repos/o05", title: "O05 Runtime" } });
+    // Both trees arrive inside the same 150ms micro-batch (pre-fix: second overwrote first).
+    hub.emit("session/event", { id: "o05-s1" }, {
+      type: "plugin:timeline/tree",
+      data: {
+        tree: {
+          id: "o05-tree-a",
+          title: "Tree A",
+          tasks: [
+            { id: "a1", parent: null, title: "A1 done", status: "done", timeShare: 1 },
+            { id: "a2", parent: null, title: "A2 half", status: "active", done: [1, 2], timeShare: 1 },
+          ],
+        },
+      },
+    });
+    hub.emit("session/event", { id: "o05-s1" }, {
+      type: "plugin:timeline/tree",
+      data: {
+        tree: {
+          id: "o05-tree-b",
+          title: "Tree B",
+          tasks: [{ id: "b1", parent: null, title: "B1 pending", status: "pending", timeShare: 1 }],
+        },
+      },
+    });
+    hub.emit("session/flush");
+
+    const readTimelineState = () => {
+      const ro = openSqlite(join(dir, "control.sqlite"), { readOnly: true });
+      try {
+        const links = ro
+          .prepare("SELECT dsh_tree_id FROM sf_timeline_links WHERE dsh_session_id = 'o05-s1' ORDER BY dsh_tree_id ASC")
+          .all()
+          .map((r) => String(r.dsh_tree_id));
+        const sess = ro
+          .prepare("SELECT session_uid, timeline_summary_json FROM sf_sessions WHERE host = 'dsh' AND session_id = 'o05-s1'")
+          .get();
+        return {
+          links,
+          summary: sess ? JSON.parse(String(sess.timeline_summary_json)) : null,
+        };
+      } finally {
+        ro.close();
+      }
+    };
+
+    const both = readTimelineState();
+    assert.deepEqual(both.links, ["o05-tree-a", "o05-tree-b"], "both trees from one micro-batch must survive");
+    assert.equal(both.summary.totalLeaves, 3, "aggregate covers both trees (2 + 1 leaves)");
+    assert.equal(both.summary.parts.done.leaves, 1);
+    assert.equal(both.summary.parts.active.leaves, 1);
+    assert.equal(both.summary.parts.pending.leaves, 1);
+    assert.ok(Math.abs(Number(both.summary.progress) - 0.5) < 1e-6, `expected weighted progress 0.5, got ${both.summary.progress}`);
+
+    // Real DSH `plugin:timeline/remove` payload must DELETE the link (pre-fix: ignored → ghost tree).
+    hub.emit("session/event", { id: "o05-s1" }, {
+      type: "plugin:timeline/remove",
+      data: { version: 1, sessionId: "o05-s1", treeId: "o05-tree-a" },
+    });
+    hub.emit("session/flush");
+    const afterA = readTimelineState();
+    assert.deepEqual(afterA.links, ["o05-tree-b"], "removed tree must disappear from sf_timeline_links");
+    assert.equal(afterA.summary.totalLeaves, 1, "summary reaggregates from the remaining tree only");
+    assert.equal(afterA.summary.parts.done.leaves, 0, "removed tree's completed leaf must not linger in summary");
+    assert.equal(afterA.summary.parts.pending.leaves, 1);
+
+    hub.emit("session/event", { id: "o05-s1" }, {
+      type: "plugin:timeline/remove",
+      data: { version: 1, sessionId: "o05-s1", treeId: "o05-tree-b" },
+    });
+    hub.emit("session/flush");
+    const none = readTimelineState();
+    assert.deepEqual(none.links, [], "all removed trees leave zero ghost links");
+    assert.equal(none.summary.totalLeaves, 0, "summary is the canonical empty measure, not a stale ghost");
+    assert.equal(Number(none.summary.progress), 0);
+
+    // DSH 0.3.0: an ordinary fork/rewind child carries parentSession but no subagent origin or
+    // delegationDepth -> it MUST remain a visible root `dsh` session.
+    hub.emit("session/created", {
+      id: "o05-fork",
+      header: { cwd: "I:/repos/o05", title: "O05 Fork Root", parentSession: "o05-s1" },
+    });
+    hub.emit("session/flush");
+    assert.ok(handle.engine.getSessionByHostId("dsh", "o05-fork").ok, "parentSession-only fork must be stored as host=dsh");
+    const forkSub = handle.engine.getSessionByHostId("subagent", "o05-fork");
+    assert.equal(forkSub.ok ? forkSub.data : null, null, "parentSession alone must never classify a session as subagent");
+    const visibleRoots = handle.engine.listSessions().data.map((s) => s.sessionId);
+    assert.ok(visibleRoots.includes("o05-fork"), "ordinary fork with parentSession stays visible in default session list");
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
 const failed = results.filter((r) => r.status === "FAIL");
 console.log(`\n[verify-m1] ${results.length - failed.length}/${results.length} PASS`);
 process.exit(failed.length > 0 ? 1 : 0);

@@ -3798,6 +3798,101 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
     "built client must not advertise the recent-20 window as the cumulative total");
 });
 
+// ── T26: O-05 outcome patch preserves hop/thread metadata (field-level merge) ─
+await test("T26. O-05 receipt outcome patch merges fields: hopCount/nextHop/threadId/dispatchedAt/ownerResumed/senderOrigin survive consumed+completed writes; explicit values still win", async () => {
+  const dir = makeTempDir("t26-outcome-merge");
+  const host = createMockHost({ autoCompletePrompts: false });
+  const handle = applyForTest(host.ctx, { dataDir: dir, aiWorkerEnabled: false });
+  try {
+    const { engine, panelHandler } = handle;
+    const fx = setupGovernanceFixture(engine);
+    const post = (body, mentions) => callApi(
+      panelHandler,
+      "POST",
+      `/superfish/api/projects/${fx.proj.key}/steering/post`,
+      { body, mentions },
+      OWNER_PEER,
+    );
+
+    const res = await post("O-05 回合回执不得擦除跳数与讨论串", [`stream:${fx.streamA.streamId}`]);
+    assert.equal(res.statusCode, 201);
+    const queued = res.json.data.message;
+    const d0 = queued.deliveryDetail;
+    assert.equal(queued.deliveryStatus, "queued");
+    assert.equal(d0.hopCount, 0);
+    assert.equal(d0.blockedByHopLimit, false);
+    assert.equal(typeof d0.threadId, "string");
+    assert.ok(d0.threadId.length > 0);
+    assert.equal(typeof d0.nextHop, "number");
+    assert.equal(typeof d0.dispatchedAt, "string");
+    assert.equal(typeof d0.senderOrigin, "string");
+    const reqId = d0.targets[0].requestId;
+    assert.ok(reqId, "queued local target carries requestId");
+
+    // Seed owner-resumed marker (same shape written by T23's real owner-continue path).
+    const seeded = engine.updateRoomMessageDelivery(queued.messageId, "queued", {
+      ...d0,
+      ownerResumed: true,
+      ownerResumedAt: "2026-12-19T00:00:00.000Z",
+    });
+    assert.equal(seeded.ok, true);
+    assert.equal(seeded.data.deliveryDetail.ownerResumed, true);
+
+    // Host event -> SteeringDispatcher.persistOutcomePatch() (previously replaced the whole detail
+    // with {targets, reason, outcomeUpdatedAt}, wiping hopCount/nextHop/threadId/dispatchedAt/ownerResumed).
+    host.emitSessionEvent(fx.leaderASess.sessionId, "turn/start", { turn: 71 });
+    host.emitSessionEvent(fx.leaderASess.sessionId, "user/message", {
+      source: { kind: "user", rpcId: reqId },
+      content: [{ type: "text", text: "O-05 consumed" }],
+    });
+    const mid = engine.getRoomMessage(queued.messageId).data;
+    assert.equal(mid.deliveryDetail.targets[0].runStage, "consumed");
+    assert.equal(mid.deliveryDetail.hopCount, 0, "hopCount must survive consumed receipt write");
+    assert.equal(mid.deliveryDetail.nextHop, d0.nextHop, "nextHop must survive consumed receipt write");
+    assert.equal(mid.deliveryDetail.threadId, d0.threadId, "threadId must survive consumed receipt write");
+    assert.equal(mid.deliveryDetail.dispatchedAt, d0.dispatchedAt, "dispatchedAt must survive consumed receipt write");
+    assert.equal(mid.deliveryDetail.blockedByHopLimit, false);
+    assert.equal(mid.deliveryDetail.ownerResumed, true, "ownerResumed must survive consumed receipt write");
+    assert.equal(mid.deliveryDetail.ownerResumedAt, "2026-12-19T00:00:00.000Z");
+    assert.equal(mid.deliveryDetail.senderOrigin, d0.senderOrigin);
+
+    host.emitSessionEvent(fx.leaderASess.sessionId, "turn/end", { turn: 71, reason: { kind: "completed" } });
+    const done = engine.getRoomMessage(queued.messageId).data;
+    assert.equal(done.deliveryStatus, "delivered");
+    assert.equal(done.deliveryDetail.targets[0].runStage, "completed");
+    assert.equal(done.deliveryDetail.hopCount, 0, "hopCount must survive terminal receipt write");
+    assert.equal(done.deliveryDetail.nextHop, d0.nextHop);
+    assert.equal(done.deliveryDetail.threadId, d0.threadId);
+    assert.equal(done.deliveryDetail.dispatchedAt, d0.dispatchedAt);
+    assert.equal(done.deliveryDetail.ownerResumed, true, "ownerResumed must survive terminal receipt write");
+    assert.equal(done.deliveryDetail.senderOrigin, d0.senderOrigin);
+
+    // Negative: explicit later values must still override; omitted fields stay; senderOrigin is immutable.
+    const explicit = engine.updateRoomMessageDelivery(queued.messageId, "delivered", {
+      hopCount: 9,
+      ownerResumed: false,
+      senderOrigin: "spoofed_origin",
+      reason: "explicit-negative-control",
+    });
+    assert.equal(explicit.ok, true);
+    assert.equal(explicit.data.deliveryDetail.hopCount, 9, "explicit hopCount override must apply");
+    assert.equal(explicit.data.deliveryDetail.ownerResumed, false, "explicit false override must apply");
+    assert.equal(explicit.data.deliveryDetail.reason, "explicit-negative-control");
+    assert.equal(explicit.data.deliveryDetail.threadId, d0.threadId, "omitted threadId still preserved");
+    assert.equal(explicit.data.deliveryDetail.nextHop, d0.nextHop, "omitted nextHop still preserved");
+    assert.equal(explicit.data.deliveryDetail.dispatchedAt, d0.dispatchedAt, "omitted dispatchedAt still preserved");
+    assert.equal(explicit.data.deliveryDetail.senderOrigin, d0.senderOrigin, "senderOrigin cannot be rewritten");
+    const cleared = engine.updateRoomMessageDelivery(queued.messageId, "delivered", { reason: null });
+    assert.equal(cleared.ok, true);
+    assert.equal(cleared.data.deliveryDetail.reason, null, "explicit null clears reason");
+    assert.equal(cleared.data.deliveryDetail.hopCount, 9, "field-level merge retains explicit hopCount");
+    assert.equal(cleared.data.deliveryDetail.targets.length, 1, "targets are retained (not dropped)");
+  } finally {
+    handle.dispose();
+    safeRm(dir);
+  }
+});
+
 const failed = results.filter((r) => r.status === "FAIL");
 console.log(`\n[verify-v24-steering] ${results.length - failed.length}/${results.length} PASS`);
 process.exit(failed.length > 0 ? 1 : 0);

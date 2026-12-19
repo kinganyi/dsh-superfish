@@ -594,8 +594,17 @@ export class CorpusV3Store {
            project_source = CASE WHEN excluded.project_source <> '' THEN excluded.project_source ELSE corpus_session.project_source END,
            citizen_id = COALESCE(excluded.citizen_id, corpus_session.citizen_id),
            origin = CASE WHEN excluded.origin <> '' THEN excluded.origin ELSE corpus_session.origin END,
-           parent_session = COALESCE(excluded.parent_session, corpus_session.parent_session),
-           delegation_depth = MAX(corpus_session.delegation_depth, excluded.delegation_depth),
+           -- O-05 self-heal: an authoritative main-session scan (origin=main, no parent) repairs an
+           -- existing row that a sidechain file previously misclassified as subagent (MAX alone
+           -- would keep delegation_depth >= 1 forever and hide the main session from default search).
+           parent_session = CASE
+             WHEN excluded.origin = 'main' AND excluded.parent_session IS NULL THEN NULL
+             ELSE COALESCE(excluded.parent_session, corpus_session.parent_session)
+           END,
+           delegation_depth = CASE
+             WHEN excluded.origin = 'main' AND excluded.parent_session IS NULL THEN 0
+             ELSE MAX(corpus_session.delegation_depth, excluded.delegation_depth)
+           END,
            conversation_type = CASE
              WHEN excluded.conversation_type <> 'unknown' THEN excluded.conversation_type
              ELSE corpus_session.conversation_type
