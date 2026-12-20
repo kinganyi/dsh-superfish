@@ -44,7 +44,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 
 ## 3. 数据层
 
-**33 份 SQL 迁移**：`control` 20 份、`memory` 9 份、`corpus` 4 份。全部由 `src/storage/migrator.ts` 启动时按版本前向迁移；`schema_edition` 仍为 `v3.2-unified`，增量迁移以 `user_version` 递增。
+**36 份 SQL 迁移**：`control` 23 份、`memory` 9 份、`corpus` 4 份。全部由 `src/storage/migrator.ts` 启动时按版本前向迁移；`schema_edition` 仍为 `v3.2-unified`，增量迁移以 `user_version` 递增。最新 `control/0023_v38_avatar_phase1.sql`（control v22→v23）新增 `sf_avatar_endpoints/jobs/bridge_requests/bridge_resumes/outbox/artifacts`（Remote Avatar Phase1A 核心，默认关闭；详见 `docs/AVATAR-PHASE1A-CONTRACT.md`）。
 
 ### 3.1 `control.sqlite`（治理与运行控制）
 
@@ -107,7 +107,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 5. 送达回执如实落库：`queued` / `delivered` / `unavailable` / `skipped`；
 6. 自动往来链到达 2 跳即熔断（`blockedByHopLimit`），等待人或新事件；所有者可对特定消息一键放行（`ownerResumed`）。单条放行仅一次且不重置 hop 计数（下一条 BOT 消息仍会被拦），新讨论串也不重置全房计数；只有所有者在推进组新发一条人类消息才把自动流转计数归零，不提供 BOT 可调的重置接口。前端在推进组顶部（含专注模式）显示 `aria-live` 待处理提示条，消息内常显完整原因与「仅放行本条一次」，放行成功提示明确不重置后续跳数上限；远端回执带 `artifactsWarning` 时按「远端已回执 · 产物未回传」警告展示，并在展开回执列出该原因；
 7. 消息可携带附件/图片；每条消息记录 `sessionLinks` 供「前往对话」跳回原会话（本地成员）；
-8. 口径声明：`docs/ARCHITECTURE-REMOTE-AVATAR.md` 的“本地唯一大脑 + 远端持久分身 + 协作桥”（v0.9）**仅是架构设计，未实施业务代码，无 remote avatar 工具或迁移，Phase0A/0B 待 owner 决策**，不得据此验收新协作模式。`sf_delegations` 只唤醒本机 `host='dsh'` 且 `runtime_node_id` 为空的成员，不向远端驻点投递（见 `docs/DELEGATIONS.md`）。
+8. 口径声明（as-of 2026-12-20）：`docs/ARCHITECTURE-REMOTE-AVATAR.md` v0.9 的 **Phase1A 核心后端**已在本分支落地：`control/0023_v38_avatar_phase1.sql`、`src/domain/avatar.ts`、`src/app/avatar-context.ts`、`src/app/avatar-service.ts`、`src/storage/avatar-store.ts`、`src/host/avatar-tool.ts` 与本地工具 `superfish_remote_avatar`，feature flag `avatarEnabled` **默认关闭**（off 时返回 `AVATAR_UNAVAILABLE`，旧本地/v1 路径不变），契约见 `docs/AVATAR-PHASE1A-CONTRACT.md`。**Worker v2 / Avatar Relay / Phase1B bridge（deferred-only）/ 完整 UI / 生产 ACL 取证尚未实施**，live 仍是旧驻点一次性远程执行；不得据此验收新协作模式。`sf_delegations` 只唤醒本机 `host='dsh'` 且 `runtime_node_id` 为空的成员，不向远端驻点投递（见 `docs/DELEGATIONS.md`）。
 
 **远程驻点（v3.2，`station-*`）**：
 
@@ -116,6 +116,14 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 - **摘要与提示（非阻断）**：worker v1.1.0 在 `worker.json` 额外输出只读 dirent 的 `workspace` 摘要（`count/limit/overLimit/truncated/ignoredDirs/checkedAt`，到上限+1 即停，不哈希）；Probe/Initialize 将白名单字段透传到 `worker_state_json` 并在 checks 里给非阻断 `workspace` 项。`StationsSection` 显示"接近/超过 2000 将跳过产物回传"告警；旧 worker 无摘要时照常可用。
 - **缓存与新鲜度**：`recordRuntimeNodeProbe` 仍是 probe/initialize 的全量写；relay 仅在已有 `Invoke-Status` 响应带 `worker` 时调用窄写 `cacheRuntimeNodeWorkerState`（只改 `worker_state_json`/`updated_at`，同 `heartbeatAt` 30s 节流，不写事件/审计、不改 `lastProbe*`）。改址 `resetProbe` 清空 `workerState`；UI 用 `heartbeatAt`（120s）与 `checkedAt`（5min）TTL 标 stale，`lastProbeAt` 仍只表示最近探测，不混作心跳。
 - **回执契约**：`StationTaskView.resultJson.artifactsWarning` 经 `toUiTask.artifactsWarning` 进入任务 DTO；房间消息 `deliveryDetail.targets[i].artifactsWarning` 按 `taskId` 对应写入（`SteeringTargetReceiptDto` 可选字段），回复消息 `deliveryDetail.artifactsWarning` 同步附加；旧回执/无告警任务保持原样，正文 warning 前缀只出现一次。
+
+**远端持久分身（v3.8 Phase1A 核心，默认关闭，`avatar-*`）**：
+
+- **领域/应用/存储**：`src/domain/avatar.ts`（最终枚举、状态机、canonical JSON/哈希、ContextBundle/Envelope 类型）、`src/app/avatar-context.ts`（服务端 ContextBundle 解析与输入 staging：相对路径/lstat 无跟随/规范路径 containment/大小/深度/魔数/密钥拒绝）、`src/app/avatar-service.ts`（owner Human Gate endpoint 绑定/原子切换/停用/retire；精确 session→active membership；dispatch 幂等；job row_version CAS、lease fencing token、cancel/indeterminate/`recoverOnStartup` 不重跑；outbox 分 topic 状态与持久“待汇报”收件箱；artifact 校验 staging 不覆盖）、`src/storage/avatar-store.ts`（control 0023 SQL）。
+- **表**：`sf_avatar_endpoints`（仅一个非 retired endpoint/membership，`runtime_node_id` 同事务一致）、`sf_avatar_jobs`（`queued→dispatched→running→…`，无旧 waiting_* 状态；无 `resume_from_bridge_id/consumed_answer_version`）、`sf_avatar_bridge_requests` / `sf_avatar_bridge_resumes`（Phase1B 桥表已建就绪；resume 为不可变唯一 child 锚）、`sf_avatar_outbox`（topic 专属状态）、`sf_avatar_artifacts`。语义事件仅写既有 `sf_events`（因果 `cause_event_id` 链）；审计写既有 `sf_audit` 四格。**无 `sf_avatar_events` 表。**
+- **工具**：`superfish_remote_avatar`（`src/host/avatar-tool.ts`，工具注册表新增；schema 无任意 root/绝对路径/身份/凭据字段）：`dispatch`（默认 async；`wait` 仅服务端有界轮询，超时如实返回 queued）、`status`（只读，不自动已读；返回 `inbox`/`awaitingAcceptance`）、`cancel`（状态机）、`report`（本地 BOT 已向用户汇报 → consumed）、`accept`（仅 consumed 后 → handled）。`avatarEnabled` 默认 false；off/未配置 endpoint 返回 `AVATAR_UNAVAILABLE`/`LEGACY_REMOTE`，不静默回落本地或 v1。
+- **Policy/审计**：所有工具动作先过六层策略 `avatar.use`（project scope，default-deny）；owner 管理动作走 `assertHumanGate`。结果不会自动注入模型（rc.4 无非用户来源），只在下一轮真实用户交互由本地 BOT `status` 取回并 `report`/`accept`。
+- **边界**：Worker v2（持久 `--session-id` 续聊/claim/final 协议实现）、Avatar Relay（SSH/scp）、Phase1B bridge（deferred-only `ask_local`/ACK/resume）、完整 UI、生产 ACL 取证由下一里程碑接 `AvatarRelayPort` 与公开回调完成；本分支未接真机、未改生产/profile/库、未 push。
 
 ### 4.3 记忆、知识库与认知图谱
 
