@@ -290,6 +290,11 @@ export interface SteeringTargetReceiptDto {
   readonly nodeId?: string;
   readonly nodeName?: string;
   readonly remoteState?: SteeringRemoteTaskState;
+  /**
+   * Additive remote-station receipt warning: the remote side replied but some artifacts were
+   * not returned (e.g. workspace too large). Absent on normal / local targets; display only.
+   */
+  readonly artifactsWarning?: string;
 }
 
 export interface ProjectRosterDto {
