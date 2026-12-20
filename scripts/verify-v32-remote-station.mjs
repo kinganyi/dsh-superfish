@@ -46,9 +46,9 @@ const currentWorkerVersion = (() => {
   try {
     const src = readFileSync(join(PLUGIN_DIR, "lib", "station-worker.mjs"), "utf8");
     const m = /WORKER_VERSION\s*=\s*["']([^"']+)["']/.exec(src);
-    return m && m[1] ? m[1] : "1.0.1";
+    return m && m[1] ? m[1] : "1.1.0";
   } catch {
-    return "1.0.1";
+    return "1.1.0";
   }
 })();
 const {
@@ -762,6 +762,42 @@ await test("T3a. provisioner probe: offline, discovery, needs_init, ready, incom
     eq(r.checks.worker.fresh, true);
     eq(getNode(engine, nReady.nodeId).lastProbeStatus, "ready");
     ok(getNode(engine, nReady.nodeId).workerState.alive === true);
+    eq(r.checks.worker.state, undefined, "old worker probe without worker.json state still accepted");
+    eq(getNode(engine, nReady.nodeId).workerState.workspace, undefined, "old worker probe leaves no workspace summary (compatible)");
+
+    // worker 1.1.0 workspace summary passthrough: whitelisted into worker_state_json + non-blocking item.
+    const nWs = mkNode("workspace-summary");
+    const wsHeartbeat = new Date().toISOString();
+    fake.on("probe", () => ({
+      ok: true,
+      data: readyProbeRaw({
+        workDir: nWs.workDir,
+        nodeId: nWs.nodeId,
+        workerState: {
+          version: "1.1.0",
+          heartbeatAt: wsHeartbeat,
+          state: {
+            state: "idle", pid: 4242, version: "1.1.0", heartbeatAt: wsHeartbeat,
+            workspace: { count: 2001, limit: 2000, overLimit: true, truncated: true, ignoredDirs: ["node_modules", "context"], checkedAt: wsHeartbeat, junk: "dropped" },
+          },
+        },
+      }),
+    }));
+    r = await prov.probe(nWs);
+    eq(r.status, "ready", "workspace overLimit must NOT change probe status (non-blocking)");
+    eq(r.code, undefined);
+    eq(r.checks.worker.state, "idle", "checks.worker.state read from worker.json.state");
+    ok(r.checks.worker.workspace && r.checks.worker.workspace.overLimit === true, "checks.worker.workspace carries normalized summary");
+    const wsItem = r.checks.items.find((x) => x.name === "workspace");
+    ok(Boolean(wsItem), "probe checks include workspace item when summary available");
+    eq(wsItem.ok, false, "over-limit workspace item ok=false (warning, non-blocking)");
+    ok(wsItem.detail.includes("2000") && wsItem.detail.includes("不会生成/回传产物清单"), "workspace item explains the limit");
+    const nWsAfter = getNode(engine, nWs.nodeId);
+    eq(nWsAfter.lastProbeStatus, "ready", "overLimit keeps lastProbeStatus ready");
+    eq(nWsAfter.workerState.state, "idle", "worker phase whitelisted into worker_state_json");
+    ok(nWsAfter.workerState.workspace && nWsAfter.workerState.workspace.count === 2001, "workspace summary whitelisted into worker_state_json");
+    eq(nWsAfter.workerState.workspace.junk, undefined, "unknown workspace keys dropped");
+    eq(nWsAfter.workerState.source, "probe");
 
     // user-supplied nodeExe/dshEntry/dshHome are NOT overwritten
     const customNodeExe = "D:\\custom\\node\\node.exe";
@@ -840,7 +876,21 @@ await test("T3b. provisioner initialize: R1 patch content/escape, worker asset h
     fake.on("initialize", (payload) => {
       initCalls += 1;
       initPayloads.push(payload);
-      if (initCalls === 1) return { ok: true, data: readyInitData() };
+      if (initCalls === 1) {
+        const initHeartbeat = new Date().toISOString();
+        return {
+          ok: true,
+          data: readyInitData({
+            worker: {
+              alive: true, pid: 4242, pidAlive: true, heartbeatAt: initHeartbeat, stale: false, version: "1.1.0",
+              state: {
+                state: "idle", pid: 4242, version: "1.1.0", heartbeatAt: initHeartbeat,
+                workspace: { count: 2001, limit: 2000, overLimit: true, truncated: true, ignoredDirs: ["node_modules"], checkedAt: initHeartbeat },
+              },
+            },
+          }),
+        };
+      }
       return {
         ok: true,
         data: readyInitData({
@@ -889,6 +939,12 @@ await test("T3b. provisioner initialize: R1 patch content/escape, worker asset h
     eq(after.nodeExe, p.nodeExe);
     eq(after.dshEntry, p.dshEntry);
     eq(after.dshHome, p.dshHome);
+    eq(after.workerState.state, "idle", "initialize worker.state.state whitelisted");
+    ok(after.workerState.workspace && after.workerState.workspace.overLimit === true, "initialize worker.json.workspace passthrough");
+    eq(after.workerState.source, "initialize");
+    eq(after.lastProbeStatus, "ready", "over-limit workspace does not flip initialize ready state");
+    eq(out.worker.state, "idle", "initialize response worker exposes phase");
+    ok(out.worker.workspace && out.worker.workspace.overLimit === true, "initialize response worker exposes workspace summary");
 
     // second initialize: identical payload, changed=false, ready=true, no recreate flags
     const out2 = await prov.initialize(getNode(engine, node.nodeId), { registerAutostart: true });
@@ -1997,6 +2053,190 @@ await test("T11b. chunked fetch_outbox: >1.5MB multibyte reply, 10 outboxes >2MB
     ok(bigCalls.some((c) => c.payload.offset === 524288), "T11b big reply second chunk offset 524288");
     eq(roomMessageCount(rt, fx.room.roomId), 20, "T11b 10 source + exactly 10 replies; no duplicates");
     eq(fake.calls.filter((c) => c.op === "fetch_outbox").length > 10, true, "T11b outbox result fetch is chunked across multiple calls");
+  } finally {
+    disposeRuntime(rt);
+  }
+});
+
+await test("T11b2. real worker prefixed artifactsWarning: single prefix in reply body, task DTO exposes it, target receipt + reply deliveryDetail carry additive warning, old local target untouched, idempotent", async () => {
+  const rt = makeRuntime("t11b2-warning");
+  const { engine, handle } = rt;
+  try {
+    const fx = relayFixture(rt, "warning");
+    const task = await relaySeedTask(rt, fx);
+    const beforeMsg = getMsg(engine, fx.msg.messageId);
+    const localTarget = {
+      membershipId: "pmb_local_only", botId: "bot_local_only", botName: "本地BOT",
+      role: "worker", hostSessionId: "host-local", autoSpawned: false, status: "delivered",
+    };
+    expectOk(
+      engine.updateRoomMessageDelivery(fx.msg.messageId, "partial", { ...beforeMsg.deliveryDetail, targets: [...targetsOf(beforeMsg), localTarget] }),
+      "seed local target alongside remote receipt",
+    );
+    const warning = "产物清单未生成：工作区文件数量超过上限";
+    const replyText = "真实 worker 答复正文（保真）";
+    const fake = makeFakeTransport();
+    handle.stationRelay.setTransport(fake);
+    fake.on("enqueue", () => ({ ok: true, data: { status: "written" } }));
+    const outbox = outboxCompleted(fx.node.nodeId, task, replyText, { artifactsWarning: warning, workerVersion: "1.1.0" });
+    const buf = Buffer.from(JSON.stringify(outbox), "utf8");
+    fake.on("status", (payload) => {
+      const ids = Array.isArray(payload.taskIds) ? payload.taskIds : [];
+      return {
+        ok: true,
+        data: {
+          coveredTaskIds: ids,
+          truncated: false,
+          tasks: ids.map((id) => ({ taskId: id, inbox: false, state: { status: "completed" }, outboxMeta: { exists: true, sizeBytes: buf.length }, outboxAcked: false, missing: false })),
+        },
+      };
+    });
+    fake.on("fetch_outbox", (payload) => {
+      const offset = Number(payload.offset) || 0;
+      const max = Number(payload.maxBytes) || 524288;
+      const n = Math.min(max, buf.length - offset);
+      return {
+        ok: true,
+        data: {
+          taskId: payload.taskId, exists: true, sizeBytes: buf.length, totalSha256: sha256Hex(buf),
+          chunkOffset: offset, chunkBytes: n, chunkBase64: buf.subarray(offset, offset + n).toString("base64"), complete: offset + n >= buf.length,
+        },
+      };
+    });
+    let acks = 0;
+    fake.on("ack", () => { acks += 1; return { ok: true, data: { status: "acked", acked: true } }; });
+    let summary = await handle.stationRelay.pollStation(fx.node.nodeId, { force: true });
+    eq(summary.errors.length, 0, `T11b2 poll errors: ${summary.errors.join("; ")}`);
+    const t = getTask(engine, task.taskId);
+    eq(t.status, "replied");
+    eq(t.resultText, replyText, "T11b2 resultText stores raw reply without suffix");
+    eq(t.resultJson.artifactsWarning, warning, "T11b2 resultJson keeps the real prefixed warning");
+    const reply = getMsg(engine, t.replyMessageId);
+    eq(reply.body.split("产物清单未生成").length - 1, 1, "T11b2 reply body contains the warning prefix exactly once");
+    ok(reply.body.includes("产物清单未生成：工作区文件数量超过上限；任务答复仍完整回传"), "T11b2 prefixed warning appended once with suffix");
+    ok(reply.body.startsWith(replyText), "T11b2 reply text preserved at the head");
+    eq(reply.deliveryDetail.artifactsWarning, warning, "T11b2 reply message deliveryDetail carries additive warning");
+    const src = getMsg(engine, fx.msg.messageId);
+    const targets = targetsOf(src);
+    eq(targets.length, 2, "T11b2 source message keeps local + remote targets");
+    const localAfter = targets.find((x) => x.botId === "bot_local_only");
+    const remoteAfter = targets.find((x) => x.taskId === task.taskId);
+    deep(localAfter, localTarget, "T11b2 local target without taskId untouched");
+    ok(Boolean(remoteAfter), "T11b2 remote target still present");
+    eq(remoteAfter.status, "delivered");
+    eq(remoteAfter.remoteState, "replied");
+    eq(remoteAfter.artifactsWarning, warning, "T11b2 remote target receipt carries artifactsWarning matched by taskId");
+
+    const r = await callApi(handle, "GET", `/stations/${fx.node.nodeId}/tasks?limit=10`);
+    const tasksUi = apiData(r, "GET tasks with warning");
+    eq(tasksUi[0].taskId, task.taskId);
+    eq(tasksUi[0].artifactsWarning, warning, "T11b2 task DTO exposes artifactsWarning");
+    eq(tasksUi[0].resultJson.artifactsWarning, warning, "T11b2 task DTO resultJson still carries warning");
+
+    const msgCountBefore = roomMessageCount(rt, fx.room.roomId);
+    const remoteReceipt = () => targetsOf(getMsg(engine, fx.msg.messageId)).find((x) => x.taskId === task.taskId);
+    const receiptBefore = JSON.stringify(remoteReceipt());
+    const outcomeBefore = getMsg(engine, fx.msg.messageId).deliveryDetail.outcomeUpdatedAt;
+    summary = await handle.stationRelay.pollStation(fx.node.nodeId, { force: true });
+    eq(summary.errors.length, 0, `T11b2 poll2 errors: ${summary.errors.join("; ")}`);
+    eq(acks, 1, "T11b2 second poll does not ACK again");
+    eq(roomMessageCount(rt, fx.room.roomId), msgCountBefore, "T11b2 second poll adds no reply");
+    eq(JSON.stringify(remoteReceipt()), receiptBefore, "T11b2 remote target receipt unchanged on re-poll");
+    eq(getMsg(engine, fx.msg.messageId).deliveryDetail.outcomeUpdatedAt, outcomeBefore, "T11b2 satisfied reconcile does not rewrite receipt");
+  } finally {
+    disposeRuntime(rt);
+  }
+});
+
+await test("T11e. Invoke-Status.worker refreshes cached worker_state_json: narrow throttled write, probe fields/events untouched, no extra SSH, missing worker tolerated", async () => {
+  const rt = makeRuntime("t11e-worker-cache");
+  const { engine, handle } = rt;
+  try {
+    const fx = relayFixture(rt, "workercache");
+    const nodeId = fx.node.nodeId;
+    const probeAt = "2026-12-19T00:00:00.000Z";
+    expectOk(engine.recordRuntimeNodeProbe(nodeId, {
+      status: "ready",
+      detail: "已就绪（探测快照）",
+      workerState: {
+        exists: true, alive: true, fresh: true, pid: 111, heartbeatAt: probeAt, stale: false,
+        version: "1.1.0", checkedAt: probeAt, source: "probe",
+        workspace: { count: 5, limit: 2000, overLimit: false, truncated: false, checkedAt: probeAt },
+      },
+    }, "owner"), "seed probe snapshot");
+    const before = getNode(engine, nodeId);
+    const probeEventsBefore = countRows(rt.dir, "SELECT count(*) AS n FROM sf_events WHERE type = 'station.probe_recorded'");
+    const task = await relaySeedTask(rt, fx);
+    const fake = makeFakeTransport();
+    handle.stationRelay.setTransport(fake);
+    fake.on("enqueue", () => ({ ok: true, data: { status: "written" } }));
+    let heartbeatAt = new Date().toISOString();
+    let statusCalls = 0;
+    fake.on("status", () => {
+      statusCalls += 1;
+      return {
+        ok: true,
+        data: {
+          coveredTaskIds: [task.taskId],
+          truncated: false,
+          worker: {
+            exists: true, pid: 222, pidAlive: true, heartbeatAt, stale: false, alive: true, version: "1.1.0",
+            state: {
+              state: "running", pid: 222, version: "1.1.0", heartbeatAt,
+              workspace: { count: 2001, limit: 2000, overLimit: true, truncated: true, ignoredDirs: ["node_modules"], checkedAt: heartbeatAt },
+            },
+          },
+          tasks: [{ taskId: task.taskId, state: { status: "running" }, outboxMeta: { exists: false, sizeBytes: null }, outboxAcked: false, missing: false }],
+        },
+      };
+    });
+    let summary = await handle.stationRelay.pollStation(nodeId, { force: true });
+    eq(summary.errors.length, 0, `T11e poll1 errors: ${summary.errors.join("; ")}`);
+    const callsAfterPoll1 = fake.calls.length;
+    const c1 = getNode(engine, nodeId);
+    eq(c1.workerState.heartbeatAt, heartbeatAt, "T11e worker heartbeat refreshed from status.worker");
+    eq(c1.workerState.version, "1.1.0");
+    eq(c1.workerState.state, "running", "T11e worker phase extracted from worker.json.state");
+    eq(c1.workerState.source, "status");
+    eq(c1.workerState.exists, true);
+    eq(c1.workerState.alive, true);
+    eq(c1.workerState.fresh, true);
+    ok(c1.workerState.workspace && c1.workerState.workspace.count === 2001 && c1.workerState.workspace.overLimit === true, "T11e workspace summary cached from status");
+    ok(Number.isFinite(Date.parse(c1.workerState.checkedAt)) && c1.workerState.checkedAt !== probeAt, "T11e checkedAt moves to the status snapshot time");
+    eq(c1.lastProbeStatus, before.lastProbeStatus, "T11e cache write keeps lastProbeStatus");
+    eq(c1.lastProbeDetail, before.lastProbeDetail, "T11e cache write keeps lastProbeDetail");
+    eq(c1.lastProbeAt, before.lastProbeAt, "T11e cache write keeps lastProbeAt");
+    eq(c1.lastInitAt, before.lastInitAt, "T11e cache write keeps lastInitAt");
+    eq(countRows(rt.dir, "SELECT count(*) AS n FROM sf_events WHERE type = 'station.probe_recorded'"), probeEventsBefore, "T11e status cache writes no probe event");
+    eq(fake.calls.filter((c) => c.op === "status").length, statusCalls, "T11e cache refresh adds no transport call (status only)");
+    const checked1 = c1.workerState.checkedAt;
+
+    summary = await handle.stationRelay.pollStation(nodeId, { force: true });
+    eq(summary.errors.length, 0, `T11e poll2 errors: ${summary.errors.join("; ")}`);
+    const c2 = getNode(engine, nodeId);
+    eq(c2.workerState.checkedAt, checked1, "T11e same heartbeatAt within 30s does not rewrite checkedAt");
+    eq(fake.calls.length, callsAfterPoll1 + 1, "T11e cache refresh adds no transport call beyond normal status poll");
+
+    heartbeatAt = new Date(Date.now() + 1000).toISOString();
+    summary = await handle.stationRelay.pollStation(nodeId, { force: true });
+    eq(summary.errors.length, 0, `T11e poll3 errors: ${summary.errors.join("; ")}`);
+    const c3 = getNode(engine, nodeId);
+    eq(c3.workerState.heartbeatAt, heartbeatAt, "T11e new heartbeat refreshes cached worker state");
+    ok(Date.parse(c3.workerState.checkedAt) >= Date.parse(checked1), "T11e checkedAt does not move backwards");
+    eq(c3.lastProbeAt, before.lastProbeAt, "T11e lastProbeAt remains the probe time");
+
+    fake.on("status", () => ({
+      ok: true,
+      data: {
+        coveredTaskIds: [task.taskId],
+        truncated: false,
+        tasks: [{ taskId: task.taskId, state: { status: "running" }, outboxMeta: { exists: false, sizeBytes: null }, outboxAcked: false, missing: false }],
+      },
+    }));
+    const beforeNoWorker = getNode(engine, nodeId).workerState;
+    summary = await handle.stationRelay.pollStation(nodeId, { force: true });
+    eq(summary.errors.length, 0, `T11e poll without worker errors: ${summary.errors.join("; ")}`);
+    deep(getNode(engine, nodeId).workerState, beforeNoWorker, "T11e status without worker leaves cached workerState untouched");
   } finally {
     disposeRuntime(rt);
   }

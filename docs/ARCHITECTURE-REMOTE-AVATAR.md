@@ -59,7 +59,7 @@
 - **任务表刚性**：`sf_station_tasks` 的 `room_message_id` 为 NOT NULL FK，只有“推进组消息→单席位→唯一最终回复”语义，且一任务一次 worker run；不能直接作为直接 DSH 对话/多轮分身/桥接任务表（`migrations/control/0015:46-86`）。
 - **工具与上下文**：SuperFish 有本地 `superfish_*` 工具，角色上下文通过 `ctx.systemPrompt.context` 注入；没有 station/远端/bridge 工具；`ENGINE_FOR_TOOLS_METHODS` 排除所有 station 方法；station prompt 仅文本（≤64KiB），不传附件/记忆/凭据；远端无 SuperFish 工具（`tool-registry.ts:28-36`；`station-prompt.ts:10-17,81-170`；`engine.ts:13919-14046`）。
 - **存储/审计**：control 当前 v16 / memory v8 / corpus v4；新增能力应新迁移（并行审计 R-09 可能占用 0017/0018，必须按合流后下一个空闲版本分配），保留现有不可改的迁移校验、哈希链、四格审计与拒绝优先。
-- **Worker/Relay**：当前 worker 1.0.1/protocol 1，8 个单向 StationOp，scp(SFTP) 只传 `%TEMP%\sf-station-<32hex>.json`，固定 profile 仅 credentials 指针 + 默认模型；工作区 `<workDir>\workspace`、专用 HOME `<workDir>\home`、station 目录 `<workDir>\station`；无网络/无端口；worker 串行单任务，启动恢复不重跑（`worker.mjs:1460-1483,1966-2113`；`station-provisioner.ts:205-220`；`remote.md` §2–§4）。
+- **Worker/Relay**：当前 worker 1.1.0/protocol 1（1.0.1 起字段兼容；1.1.0 新增 worker.json `workspace` 只读 dirent 摘要与可选 `config.snapshotIgnoredDirs`），8 个单向 StationOp，scp(SFTP) 只传 `%TEMP%\sf-station-<32hex>.json`，固定 profile 仅 credentials 指针 + 默认模型；工作区 `<workDir>\workspace`、专用 HOME `<workDir>\home`、station 目录 `<workDir>\station`；无网络/无端口；worker 串行单任务，启动恢复不重跑（`worker.mjs:1460-1483,1966-2113`；`station-provisioner.ts:205-220`；`remote.md` §2–§4）。
 
 ### 1.3 结论
 

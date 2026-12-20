@@ -755,6 +755,7 @@ async function main() {
       eq(rehost.lastProbeDetail, "", "locating-field change clears probe detail");
       eq(rehost.lastProbeAt, null, "locating-field change clears lastProbeAt");
       eq(rehost.lastInitAt, null, "locating-field change clears stale lastInitAt");
+      deep(rehost.workerState, {}, "locating-field change clears cached workerState");
       eq(rehost.nodeExe, "D:\\app\\tools\\node-v24\\node.exe", "rehost keeps configured nodeExe");
 
       // delete unreferenced node C
@@ -776,6 +777,108 @@ async function main() {
       expectOk(engine.getRuntimeNode(nodeA.nodeId), "node A still exists after refused deletes");
       expectOk(engine.setMembershipRuntimeNode(bindBase.membershipId, null, "owner"), "clear membership binding");
       deep(expectOk(engine.deleteRuntimeNode(nodeA.nodeId, "owner"), "delete node A once unbound"), { deleted: true, nodeId: nodeA.nodeId }, "unbound node deletes cleanly");
+    } finally {
+      disposeRuntime(rt);
+    }
+  });
+
+  await test("T3b. cacheRuntimeNodeWorkerState: narrow worker_state_json write, throttle, no event/audit/probe changes, old-worker tolerance, reset clears", async () => {
+    const rt = makeRuntime("t3b-worker-cache");
+    try {
+      const { engine, dir } = rt;
+      const node = expectOk(engine.createRuntimeNode({ name: "缓存驻点", host: "100.64.2.1", sshUser: "owner" }, "owner"), "create node");
+      const probeAt = "2026-12-20T00:00:00.000Z";
+      const probed = expectOk(engine.recordRuntimeNodeProbe(node.nodeId, {
+        status: "ready",
+        detail: "已就绪",
+        workerState: {
+          exists: true, alive: true, fresh: true, pid: 4321,
+          heartbeatAt: probeAt, stale: false, version: "1.1.0", state: "idle",
+          workspace: { count: 12, limit: 2000, overLimit: false, truncated: false, ignoredDirs: ["node_modules", "context"], checkedAt: probeAt },
+          checkedAt: probeAt, source: "probe",
+        },
+        lastInitAt: "2026-12-19T00:00:00.000Z",
+      }, "owner"), "seed probe with workerState");
+      const evtProbe0 = eventCount(dir, "station.probe_recorded");
+      const evtAll0 = countRows(dir, "SELECT count(*) AS n FROM sf_events");
+      const audAll0 = countRows(dir, "SELECT count(*) AS n FROM sf_audit");
+
+      // 1) Status snapshot: only the worker cache shape changes; probe fields/events/audit untouched.
+      const hb1 = "2026-12-20T00:00:03.000Z";
+      const res1 = engine.cacheRuntimeNodeWorkerState(node.nodeId, {
+        exists: true, alive: true, fresh: true, stale: false, pid: 4321,
+        heartbeatAt: hb1, version: "1.1.0", state: "running",
+        workspace: { count: 12, limit: 2000, overLimit: false, truncated: false, ignoredDirs: ["node_modules", "context"], checkedAt: hb1 },
+        checkedAt: "2026-12-20T00:00:03.000Z", source: "status",
+      });
+      const c1 = expectOk(res1, "cache worker state from status");
+      eq(c1.workerState.state, "running");
+      eq(c1.workerState.source, "status");
+      eq(c1.workerState.heartbeatAt, hb1);
+      eq(c1.workerState.checkedAt, "2026-12-20T00:00:03.000Z");
+      eq(c1.workerState.version, "1.1.0");
+      eq(c1.workerState.workspace.count, 12);
+      eq(c1.lastProbeStatus, probed.lastProbeStatus, "cache write keeps lastProbeStatus");
+      eq(c1.lastProbeDetail, probed.lastProbeDetail, "cache write keeps lastProbeDetail");
+      eq(c1.lastProbeAt, probed.lastProbeAt, "cache write keeps lastProbeAt");
+      eq(c1.lastInitAt, probed.lastInitAt, "cache write keeps lastInitAt");
+      deep(res1.effects, [], "cache write returns no effects");
+      eq(countRows(dir, "SELECT count(*) AS n FROM sf_events"), evtAll0, "cache write writes no events");
+      eq(countRows(dir, "SELECT count(*) AS n FROM sf_audit"), audAll0, "cache write writes no audit");
+      eq(eventCount(dir, "station.probe_recorded"), evtProbe0, "cache write writes no station.probe_recorded");
+
+      // 2) Same heartbeatAt within 30s: throttled (no write, no updatedAt bump).
+      const res2 = engine.cacheRuntimeNodeWorkerState(node.nodeId, {
+        exists: true, alive: true, fresh: true, stale: false, pid: 4321,
+        heartbeatAt: hb1, version: "1.1.0", state: "running",
+        checkedAt: "2026-12-20T00:00:13.000Z", source: "status",
+      });
+      const c2 = expectOk(res2, "cache duplicate heartbeat inside throttle");
+      eq(c2.workerState.checkedAt, "2026-12-20T00:00:03.000Z", "same heartbeatAt <30s keeps checkedAt (no write)");
+      eq(c2.updatedAt, c1.updatedAt, "throttled call does not bump updatedAt");
+      deep(res2.effects, [], "throttled call has no effects");
+
+      // 3) Different heartbeatAt writes immediately.
+      const hb3 = "2026-12-20T00:00:15.000Z";
+      const res3 = engine.cacheRuntimeNodeWorkerState(node.nodeId, {
+        exists: true, alive: true, fresh: true, stale: false, pid: 4321,
+        heartbeatAt: hb3, version: "1.1.0", state: "idle",
+        checkedAt: "2026-12-20T00:00:15.000Z", source: "status",
+      });
+      const c3 = expectOk(res3, "cache new heartbeat");
+      eq(c3.workerState.heartbeatAt, hb3, "new heartbeatAt updates immediately");
+      eq(c3.workerState.state, "idle");
+
+      // 4) Old worker status without workspace summary must not erase the earlier summary.
+      const hb4 = "2026-12-20T00:00:18.000Z";
+      const res4 = engine.cacheRuntimeNodeWorkerState(node.nodeId, {
+        exists: true, alive: true, fresh: true, stale: false, pid: 4321,
+        heartbeatAt: hb4, version: "1.0.1", state: "idle",
+        checkedAt: "2026-12-20T00:00:18.000Z", source: "status",
+      });
+      const c4 = expectOk(res4, "cache old worker without workspace");
+      eq(c4.workerState.version, "1.0.1");
+      ok(c4.workerState.workspace && typeof c4.workerState.workspace === "object", "old worker status keeps earlier workspace summary");
+      eq(c4.workerState.workspace.count, 12);
+      eq(c4.workerState.workspace.ignoredDirs.includes("context"), true, "previous ignoredDirs preserved");
+      eq(c4.lastProbeStatus, probed.lastProbeStatus, "probe status still untouched after old-worker status");
+      eq(c4.lastProbeAt, probed.lastProbeAt, "lastProbeAt still untouched");
+
+      // 5) Invalid inputs rejected without any write.
+      expectErr(engine.cacheRuntimeNodeWorkerState("stn_missing", { checkedAt: probeAt }), "RUNTIME_NODE_NOT_FOUND", "cache missing node");
+      expectErr(engine.cacheRuntimeNodeWorkerState(node.nodeId, "bad"), "INVALID_WORKER_STATE_CACHE", "cache non-object rejected");
+      expectErr(engine.cacheRuntimeNodeWorkerState(node.nodeId, { alive: "yes" }), "INVALID_WORKER_STATE_CACHE", "cache non-boolean alive rejected");
+      expectErr(engine.cacheRuntimeNodeWorkerState(node.nodeId, { workspace: { count: "many" } }), "INVALID_WORKER_STATE_CACHE", "cache bad workspace rejected");
+      const afterBad = expectOk(engine.getRuntimeNode(node.nodeId), "node after rejected cache writes");
+      eq(afterBad.workerState.heartbeatAt, hb4, "rejected cache writes leave workerState unchanged");
+
+      // 6) resetProbe (locating change) clears cached workerState; non-locating rename keeps it.
+      const renamed = expectOk(engine.updateRuntimeNode(node.nodeId, { name: "缓存驻点改名" }, "owner"), "rename only");
+      eq(renamed.workerState.heartbeatAt, hb4, "name-only update keeps cached workerState");
+      const rehost = expectOk(engine.updateRuntimeNode(node.nodeId, { host: "100.64.2.9" }, "owner"), "rehost");
+      eq(rehost.lastProbeStatus, "unknown");
+      eq(rehost.lastProbeAt, null);
+      deep(rehost.workerState, {}, "locating-field change clears cached worker_state_json");
     } finally {
       disposeRuntime(rt);
     }

@@ -165,7 +165,14 @@ export class M5RuntimeStationStore {
     if (patch.profile !== undefined && patch.profile !== existing.profile) set("profile", patch.profile);
     if (patch.enabled !== undefined && patch.enabled !== existing.enabled) set("enabled", patch.enabled ? 1 : 0);
     if (patch.resetProbe === true) {
-      sets.push("last_probe_status = 'unknown'", "last_probe_detail = ''", "last_probe_at = NULL", "last_init_at = NULL");
+      // Locating fields changed: the old probe/worker snapshot no longer describes this target.
+      sets.push(
+        "last_probe_status = 'unknown'",
+        "last_probe_detail = ''",
+        "last_probe_at = NULL",
+        "last_init_at = NULL",
+        "worker_state_json = '{}'",
+      );
     }
     if (sets.length === 0) return existing;
     sets.push("updated_at = ?");
@@ -208,6 +215,20 @@ export class M5RuntimeStationStore {
     }
     params.push(nodeId);
     this.db.prepare(`UPDATE sf_runtime_nodes SET ${sets.join(", ")} WHERE node_id = ?`).run(...params);
+    return this.getRuntimeNode(nodeId);
+  }
+
+  /**
+   * Narrow cache writer (relay poll / worker status): updates ONLY worker_state_json + updated_at.
+   * Never touches last_probe_* / last_init_at / node connection fields. The Engine performs the
+   * whitelist, merge and throttle before calling this; no event/audit is written here.
+   */
+  cacheRuntimeNodeWorkerState(nodeId: string, workerState: Record<string, unknown>): RuntimeNodeView | null {
+    const now = nowIso();
+    const info = this.db
+      .prepare("UPDATE sf_runtime_nodes SET worker_state_json = ?, updated_at = ? WHERE node_id = ?")
+      .run(JSON.stringify(workerState), now, nodeId);
+    if (Number(info.changes ?? 0) <= 0) return null;
     return this.getRuntimeNode(nodeId);
   }
 

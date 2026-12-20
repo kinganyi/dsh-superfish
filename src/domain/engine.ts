@@ -295,11 +295,14 @@ import {
   isStationTaskStatus,
   normalizeCreateRuntimeNodeInput,
   normalizeRuntimeNodeProbeInput,
+  normalizeRuntimeNodeWorkerStateCacheInput,
   normalizeUpdateRuntimeNodePatch,
+  STATION_WORKER_STATE_CACHE_MIN_INTERVAL_MS,
   type CompleteStationTaskWithReplyResult,
   type CreateRuntimeNodeInput,
   type CreateStationTaskInput,
   type RecordRuntimeNodeProbeInput,
+  type RuntimeNodeWorkerStateCacheInput,
   type RuntimeNodeView,
   type SetMembershipRuntimeNodeResult,
   type StationTaskReplyInput,
@@ -13188,6 +13191,59 @@ export class SuperfishEngine {
     }
   }
 
+  /**
+   * Narrow, throttled worker-state cache refresh from an already-fetched `Invoke-Status.worker`
+   * (or an equivalent remote snapshot). Only `worker_state_json` + `updated_at` change; probe
+   * status / detail / timestamps, events and audit rows are deliberately untouched (no effects,
+   * no panel refresh: status polling must not turn into write/event storms). Existing fields
+   * not present in the patch (e.g. a workspace summary from an earlier probe) are preserved.
+   */
+  cacheRuntimeNodeWorkerState(
+    nodeId: string,
+    update: RuntimeNodeWorkerStateCacheInput,
+  ): DomainResult<RuntimeNodeView> {
+    const id = typeof nodeId === "string" ? nodeId.trim() : "";
+    if (!id) return errResult("INVALID_STATION_ID", "驻点标识不能为空");
+    const normalized = normalizeRuntimeNodeWorkerStateCacheInput(update);
+    if (!normalized.ok) return errResult(normalized.code, normalized.message);
+    try {
+      const existing = this.storage.getRuntimeNode(id);
+      if (!existing) return errResult("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${id}`);
+      const patch = normalized.value;
+      const next: Record<string, unknown> = {
+        ...existing.workerState,
+        ...patch,
+        checkedAt: patch.checkedAt ?? nowIso(),
+        source: patch.source ?? "status",
+      };
+      // Never let an old worker's status (no workspace summary) erase one learned by probe/initialize.
+      if (patch.workspace === undefined && existing.workerState.workspace !== undefined) {
+        next.workspace = existing.workerState.workspace;
+      }
+      const prev = existing.workerState;
+      const prevHb = typeof prev.heartbeatAt === "string" ? prev.heartbeatAt : "";
+      const nextHb = typeof next.heartbeatAt === "string" ? next.heartbeatAt : "";
+      if (prevHb && nextHb && prevHb === nextHb) {
+        const prevAt = Date.parse(typeof prev.checkedAt === "string" ? prev.checkedAt : "");
+        const nextAt = Date.parse(typeof next.checkedAt === "string" ? next.checkedAt : "");
+        if (
+          Number.isFinite(prevAt)
+          && Number.isFinite(nextAt)
+          && nextAt >= prevAt
+          && nextAt - prevAt < STATION_WORKER_STATE_CACHE_MIN_INTERVAL_MS
+        ) {
+          return okResult(existing, []);
+        }
+      }
+      if (JSON.stringify(prev) === JSON.stringify(next)) return okResult(existing, []);
+      const row = this.storage.cacheRuntimeNodeWorkerState(id, next);
+      if (!row) return errResult("RUNTIME_NODE_NOT_FOUND", `驻点不存在：${id}`);
+      return okResult(row, []);
+    } catch (err) {
+      return stationFailure(err, "STATION_WORKER_STATE_CACHE_FAILED");
+    }
+  }
+
   deleteRuntimeNode(
     nodeId: string,
     actorId: string,
@@ -13841,6 +13897,8 @@ export class SuperfishEngine {
           throw codedError("STATION_TASK_RESULT_EMPTY", "completed/replied 任务必须有非空 resultText 或至少一个 artifact");
         }
         const now = nowIso();
+        const artifactsWarning =
+          typeof resultJson.artifactsWarning === "string" ? resultJson.artifactsWarning.trim().slice(0, 500) : "";
         const reply = this.storage.postRoomMessage({
           roomId: task.roomId,
           sessionUid: null,
@@ -13858,6 +13916,7 @@ export class SuperfishEngine {
             stationTaskId: task.taskId,
             stationNodeId: task.nodeId,
             remoteReply: true,
+            ...(artifactsWarning ? { artifactsWarning } : {}),
           },
           dispatch: false,
         });
@@ -14350,6 +14409,7 @@ export type EngineForRuntime = Pick<
   | "createRuntimeNode"
   | "updateRuntimeNode"
   | "recordRuntimeNodeProbe"
+  | "cacheRuntimeNodeWorkerState"
   | "deleteRuntimeNode"
   | "setMembershipRuntimeNode"
   | "getMembershipRuntimeNode"

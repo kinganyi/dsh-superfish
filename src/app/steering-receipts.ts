@@ -44,6 +44,8 @@ export interface TargetDispatchReceipt {
   readonly nodeId?: string;
   readonly nodeName?: string;
   readonly remoteState?: StationTaskStatus;
+  /** Additive: task reply carried an artifacts warning (e.g. workspace snapshot skipped). */
+  readonly artifactsWarning?: string;
 }
 
 export type SteeringReceiptEnginePort = Pick<EngineForRuntime, "getRoomMessage" | "updateRoomMessageDelivery">;

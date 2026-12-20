@@ -291,8 +291,9 @@ export interface SteeringTargetReceiptDto {
   readonly nodeName?: string;
   readonly remoteState?: SteeringRemoteTaskState;
   /**
-   * Additive remote-station receipt warning: the remote side replied but some artifacts were
-   * not returned (e.g. workspace too large). Absent on normal / local targets; display only.
+   * Additive v3.2 remote-station receipt warning: the remote side replied but some artifacts
+   * were not returned (e.g. workspace snapshot limit). Absent on normal / local targets and on
+   * old receipts; display only.
    */
   readonly artifactsWarning?: string;
 }
@@ -503,6 +504,9 @@ export interface StationTaskDto {
   readonly completedAt?: string | null;
   readonly repliedAt?: string | null;
   readonly ackedAt?: string | null;
+  /** Additive: non-blocking artifacts warning surfaced from resultJson for the task row. */
+  readonly artifactsWarning?: string;
+  readonly resultJson?: Readonly<Record<string, unknown>>;
 }
 
 export type FunctionRevisionStatusDto =
