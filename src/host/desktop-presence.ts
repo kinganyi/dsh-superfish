@@ -255,11 +255,13 @@ function logErrorText(error: unknown): string {
   return plain(redactPresenceText(raw), 500);
 }
 
-function sessionAlertSummary(raw: string): string {
-  return summaryText(raw, 240) || "有一条会话提醒";
+function sessionAlertSummary(raw: string, sessionTitle?: string): string {
+  const summary = summaryText(raw, 180) || "有一条会话提醒";
+  const title = sessionTitle ? summaryText(sessionTitle, 60) : "";
+  return summaryText(title ? `会话「${title}」：${summary}` : summary, 240);
 }
 
-/** 会话提醒 → 既有 PresenceExportItem：复用旧 kind，不回跳、不带 cwd/标题/原始请求正文。 */
+/** 会话提醒 → 既有 PresenceExportItem：复用旧 kind，不回跳、不带 cwd/原始请求正文；带已脱敏的会话标题帮助主人识别事项。 */
 function mapSessionAlert(alert: SessionAlert, now: number): PresenceExportItem | null {
   if (alert.status !== "active") return null;
   const readableId = safeId("session:", alert.id);
@@ -295,7 +297,7 @@ function mapSessionAlert(alert: SessionAlert, now: number): PresenceExportItem |
       rawSummary = "本轮任务已完成";
       break;
   }
-  const summary = sessionAlertSummary(rawSummary);
+  const summary = sessionAlertSummary(rawSummary, alert.title);
   const createdAt = new Date(Number.isFinite(alert.createdAt) ? alert.createdAt : now).toISOString();
   const dueAt = null;
   const expiresAt = null;

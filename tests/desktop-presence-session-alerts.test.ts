@@ -68,7 +68,7 @@ describe("projectPresenceFeed 的 sessionAlerts 投影", () => {
     tracker.onTurnEnd({
       sessionId: "s-main",
       turn: 1,
-      title: "私密会话标题",
+      title: "排查提醒标题",
       cwd: "C:\\secret-repo",
       reason: { kind: "completed" },
     });
@@ -81,7 +81,7 @@ describe("projectPresenceFeed 的 sessionAlerts 投影", () => {
     tick(10);
     const questionInput = {
       sessionId: "s-main",
-      title: "私密标题",
+      title: "排查提醒标题",
       cwd: "C:\\secret-repo",
       callId: "call-q1",
       questions: [
@@ -93,7 +93,7 @@ describe("projectPresenceFeed 的 sessionAlerts 投影", () => {
     tick(10);
     tracker.onApprovalRequest({
       sessionId: "s-main",
-      title: "私密标题",
+      title: "排查提醒标题",
       cwd: "C:\\secret-repo",
       callId: "call-a1",
       toolName: "bash",
@@ -103,7 +103,7 @@ describe("projectPresenceFeed 的 sessionAlerts 投影", () => {
     tracker.onTurnEnd({
       sessionId: "s-main",
       turn: 3,
-      title: "私密标题",
+      title: "排查提醒标题",
       cwd: "C:\\secret-repo",
       reason: { kind: "aborted", reason: { kind: "user" } },
     });
@@ -151,7 +151,7 @@ describe("projectPresenceFeed 的 sessionAlerts 投影", () => {
       expiresAt: null,
       openTarget: null,
     });
-    expect(answerItem.summary).toBe("先做哪部分？（选项：核心 / 全部） 等 2 个问题");
+    expect(answerItem.summary).toBe("会话「排查提醒标题」：先做哪部分？（选项：核心 / 全部） 等 2 个问题");
     expect(answerItem.sourceRevision).toMatch(/^[a-f0-9]{32}$/);
     expect(answerItem.createdAt).toBe(new Date(answer.createdAt).toISOString());
 
@@ -178,31 +178,31 @@ describe("projectPresenceFeed 的 sessionAlerts 投影", () => {
       title: "有一轮任务已中断",
       priority: 100 - interrupted.priority,
     });
-    expect(interruptedItem.summary).toBe("本轮任务已中断");
+    expect(interruptedItem.summary).toBe("会话「排查提醒标题」：本轮任务已中断");
     const completedItem = byId.get(`session:${completed.id}`)!;
     expect(completedItem).toMatchObject({
       kind: "attention",
       title: "有一轮任务已完成",
       priority: 100 - completed.priority,
     });
-    expect(completedItem.summary).toBe("本轮任务已完成");
+    expect(completedItem.summary).toBe("会话「排查提醒标题」：本轮任务已完成");
     for (const item of [answerItem, approvalItem, failedItem, interruptedItem, completedItem]) {
       expect(item.openTarget).toBeNull();
       expect(item.dueAt).toBeNull();
       expect(item.expiresAt).toBeNull();
       expect(item.id).toMatch(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/);
-      expect(item.summary).not.toContain("私密");
+      expect(item.summary).not.toContain("C:\\secret-repo");
       expect(item.summary).not.toContain("secret-repo");
     }
 
-    // 仅标题变化也会让核心 revision 增加；导出 sourceRevision 纳入它，即使可见 summary 未变。
+    // 标题变化既让核心 revision 增加，也让桌宠摘要能标识另一个会话；sourceRevision 随摘要变化。
     tick(10);
     const revised = tracker.onQuestionRequest({ ...questionInput, title: "另一个标题" });
     expect(revised?.action).toBe("updated");
     expect(revised?.alert.revision).toBe(2);
     const revisedFeed = projectPresenceFeed({ sessionAlerts: tracker.activeItems() }, NOW);
     const revisedItem = revisedFeed.find((item) => item.id === answerItem.id)!;
-    expect(revisedItem.summary).toBe(answerItem.summary);
+    expect(revisedItem.summary).toBe("会话「另一个标题」：先做哪部分？（选项：核心 / 全部） 等 2 个问题");
     expect(revisedItem.sourceRevision).not.toBe(answerItem.sourceRevision);
 
     // resolved 不再进入投影，即便调用者误把墓碑传进来。
