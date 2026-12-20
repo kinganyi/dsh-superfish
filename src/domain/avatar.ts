@@ -283,13 +283,17 @@ export function canonicalJson(value: unknown): string {
   throw new Error(`canonicalJson: unsupported value type ${kind}`);
 }
 
-export function sha256Hex(input: string | Uint8Array): string {
+// Local name is deliberately distinct from domain/hashing.ts's `sha256Hex`: the host bundle
+// flattens modules and would otherwise rename the storage symbol, breaking the O-03 mutation
+// anchor in `verify-o03-self-proof`. Public export is preserved via the alias below.
+function avatarSha256Hex(input: string | Uint8Array): string {
   return createHash("sha256").update(input).digest("hex");
 }
+export { avatarSha256Hex as sha256Hex };
 
 /** Project digest convention: every digest string is `sha256:<64 lowercase hex>`. */
 export function sha256Tag(input: string | Uint8Array): string {
-  return "sha256:" + sha256Hex(input);
+  return "sha256:" + avatarSha256Hex(input);
 }
 
 export function sha256Canonical(value: unknown): string {
@@ -313,7 +317,7 @@ export function computeAvatarResumeIdempotencyKey(
 ): string {
   if (!parentJobId || !bridgeRequestId || !answerHash) throw new Error("resume key inputs required");
   if (!Number.isInteger(answerVersion) || answerVersion < 1) throw new Error("answerVersion must be >= 1");
-  return sha256Hex(["avatar-resume-v1", parentJobId, bridgeRequestId, String(answerVersion), answerHash].join("\0"));
+  return avatarSha256Hex(["avatar-resume-v1", parentJobId, bridgeRequestId, String(answerVersion), answerHash].join("\0"));
 }
 
 /** Phase1A stored resume key form: namespaced to avoid collisions with direct dispatch keys. */
@@ -433,7 +437,7 @@ export function deriveAvatarIdempotencyKey(hostSessionId: string, callId: string
   const hs = hostSessionId.trim();
   const cid = callId.trim();
   if (!hs || !cid) throw new Error("hostSessionId and callId are required");
-  return "avatar-dispatch-v1:" + sha256Hex(canonicalJson({
+  return "avatar-dispatch-v1:" + avatarSha256Hex(canonicalJson({
     v: "avatar-dispatch-idem-v1",
     hostSessionId: hs,
     callId: cid,

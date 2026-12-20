@@ -233,7 +233,10 @@ function encodedPowershell(script: string): string {
   return Buffer.from(script, "utf16le").toString("base64");
 }
 
-function sha256Hex(buf: Buffer): string {
+// Keep this local symbol distinct from storage/versioned-file-store's `sha256Hex`: tsdown's
+// module flattening otherwise renames the existing bundle symbol and breaks an O-03 mutation
+// anchor (`verify-o03-self-proof` matches the exact identifier in lib/index.js).
+function avatarSha256Hex(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
 }
 
@@ -446,7 +449,7 @@ export function createOpenSshAvatarTransport(options: OpenSshAvatarTransportOpti
       if (scpRaw.spawnError) return { ok: false, code: "SSH_NOT_FOUND", message: "scp 无法启动", retryable: false };
       if (scpRaw.timedOut) return { ok: false, code: "SSH_TIMEOUT", message: "scp 上传超时", retryable: true };
       if (scpRaw.exitCode !== 0) return { ok: false, code: "TRANSPORT_UNAVAILABLE", message: "scp 上传失败", retryable: true };
-      const digest = sha256Hex(input.content);
+      const digest = avatarSha256Hex(input.content);
       const committed = await invoke(target, "commit_upload", {
         relPath: input.relPath, tempName, sha256: digest, bytes: input.content.length,
         idempotentExisting: input.idempotentExisting !== false,
@@ -499,7 +502,7 @@ export function createOpenSshAvatarTransport(options: OpenSshAvatarTransportOpti
       if (maxBytes !== undefined && content.length > maxBytes) {
         return { ok: false, code: "REMOTE_FILE_TOO_LARGE", message: "remote file exceeds size limit", retryable: false };
       }
-      return { ok: true, bytes: content.length, sha256: `sha256:${sha256Hex(content)}`, content };
+      return { ok: true, bytes: content.length, sha256: `sha256:${avatarSha256Hex(content)}`, content };
     } catch (err) {
       return { ok: false, code: "TRANSPORT_UNAVAILABLE", message: err instanceof Error ? err.message.slice(0, 200) : "transport error", retryable: true };
     } finally {
