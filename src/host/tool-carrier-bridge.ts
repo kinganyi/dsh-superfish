@@ -41,6 +41,7 @@ import {
   type SanitizedToolContext,
   type ToolAuditEvent,
   type ToolCall,
+  type ToolCarrierCoreOptions,
   type ToolGrant,
   type ToolManifestEntry,
   type ToolRawOutput,
@@ -268,6 +269,20 @@ export interface CarrierConfirmationTool {
 /** Companion-originated request as prepared by the trusted host. No token. */
 export type CarrierCallRequest = Omit<PreparedToolCall, "brokerBotId">;
 
+/**
+ * Host-only backend contract used by `CarrierBroker`. The in-memory
+ * `ToolCarrierCore` and a durable adapter (for example `PersistentToolCarrier`)
+ * both implement this surface. `listAudit` deliberately returns the core-shaped
+ * view; the runtime exposes the durable sequence-bearing view separately.
+ */
+export interface CarrierBrokerBackend {
+  registerGrant(grant: ToolGrant): ToolGrant;
+  revokeGrant(grantId: string, version?: number): boolean;
+  issueOneTimeToken(prepared: PreparedToolCall): ToolCall;
+  invoke(call: ToolCall): Promise<ToolResult>;
+  listAudit(): readonly ToolAuditEvent[];
+}
+
 export interface CarrierBrokerOptions {
   /** Narrow read port; production uses `createEngineCarrierReadPort(engine)`. */
   readonly port: CarrierReadPort;
@@ -281,6 +296,14 @@ export interface CarrierBrokerOptions {
   readonly tokenTtlMs?: number;
   /** Optional write-class declarations that only yield confirmation gates. */
   readonly confirmationTools?: readonly CarrierConfirmationTool[];
+  /**
+   * HOST-ONLY advanced hook: replace the in-memory core with a durable backend
+   * built from the bridge's authoritative manifest/executor. Only pass a
+   * trusted factory (for example the tool-carrier runtime's SQLite adapter).
+   * A custom backend must preserve core-equivalent grant, token, replay and
+   * audit semantics. Requests/model text must never influence this hook.
+   */
+  readonly createBackend?: (options: ToolCarrierCoreOptions) => CarrierBrokerBackend;
 }
 
 type ProjectSummaryArgs = { readonly limit?: number; readonly projectId?: string };
@@ -328,7 +351,7 @@ const PRE_ISSUE_AUDITABLE_CODES: ReadonlySet<ToolResultCode> = new Set<ToolResul
  * transport before presenting it. The token still never belongs in model text.
  */
 export class CarrierBroker {
-  readonly #core: ToolCarrierCore;
+  readonly #core: CarrierBrokerBackend;
   readonly #port: CarrierReadPort;
   readonly #brokerBotId: string;
 
@@ -355,7 +378,7 @@ export class CarrierBroker {
     const manifest = buildBrokerManifest(options.confirmationTools);
     this.#port = port;
     this.#brokerBotId = brokerBotId;
-    this.#core = new ToolCarrierCore({
+    const coreOptions: ToolCarrierCoreOptions = {
       manifest,
       executor: {
         execute: (call, context) => this.#execute(call, context),
@@ -363,7 +386,27 @@ export class CarrierBroker {
       ...(options.now !== undefined ? { now: options.now } : {}),
       tokenFactory: options.tokenFactory ?? defaultTokenFactory,
       ...(options.tokenTtlMs !== undefined ? { tokenTtlMs: options.tokenTtlMs } : {}),
-    });
+    };
+    if (options.createBackend !== undefined) {
+      if (typeof options.createBackend !== "function") {
+        throw new ToolCarrierError("INVALID_OPTIONS", "createBackend must be a function when provided.");
+      }
+      const backend = options.createBackend(coreOptions);
+      if (
+        backend === null
+        || typeof backend !== "object"
+        || typeof backend.registerGrant !== "function"
+        || typeof backend.revokeGrant !== "function"
+        || typeof backend.issueOneTimeToken !== "function"
+        || typeof backend.invoke !== "function"
+        || typeof backend.listAudit !== "function"
+      ) {
+        throw new ToolCarrierError("INVALID_OPTIONS", "createBackend returned an invalid carrier backend.");
+      }
+      this.#core = backend;
+    } else {
+      this.#core = new ToolCarrierCore(coreOptions);
+    }
   }
 
   /** Channel-authenticated carrier identity this broker acts as. */
