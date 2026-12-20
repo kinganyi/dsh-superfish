@@ -106,6 +106,14 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 5. 自动往来链到达 2 跳即熔断（`blockedByHopLimit`），等待人或新事件；owner 可对特定消息一键放行（`ownerResumed`）；
 6. 消息可携带附件/图片；每条消息记录 `sessionLinks` 供「前往对话」跳回原会话。
 
+**远程驻点（v3.2，`station-*`）**：
+
+- 登记 `sf_runtime_nodes`（owner-only，SSH 目标 + workDir）；成员的 `runtime_node_id` 决定推进组消息是否交给远端。调度器创建 `sf_station_tasks` 并立即写 queued 回执，`StationRelay` 经 `status / fetch_outbox / ack` 推进状态机，终态由 `completeStationTaskWithReply` 原子落一条 BOT 回复；同一任务只回一次，离线恢复不重跑。
+- **工作区与产物上限**：worker 任务前后对 workspace 普通文件做 SHA-256 快照（不跟随 symlink/junction；默认忽略 `node_modules`/`.git`/`.venv`/`venv`/`dist`/`build`/`__pycache__`，可选 `config.snapshotIgnoredDirs` 追加，不替换默认集），`MAX_SNAPSHOT_FILES = 2000`。超限/失败只跳过产物并写 `artifactsWarning`，任务照常执行并完整回传答复，不改状态/答复。`workspace` 只放任务文件，**不要放大仓库克隆或依赖目录**。
+- **摘要与提示（非阻断）**：worker v1.1.0 在 `worker.json` 额外输出只读 dirent 的 `workspace` 摘要（`count/limit/overLimit/truncated/ignoredDirs/checkedAt`，到上限+1 即停，不哈希）；Probe/Initialize 将白名单字段透传到 `worker_state_json` 并在 checks 里给非阻断 `workspace` 项。`StationsSection` 显示"接近/超过 2000 将跳过产物回传"告警；旧 worker 无摘要时照常可用。
+- **缓存与新鲜度**：`recordRuntimeNodeProbe` 仍是 probe/initialize 的全量写；relay 仅在已有 `Invoke-Status` 响应带 `worker` 时调用窄写 `cacheRuntimeNodeWorkerState`（只改 `worker_state_json`/`updated_at`，同 `heartbeatAt` 30s 节流，不写事件/审计、不改 `lastProbe*`）。改址 `resetProbe` 清空 `workerState`；UI 用 `heartbeatAt`（120s）与 `checkedAt`（5min）TTL 标 stale，`lastProbeAt` 仍只表示最近探测，不混作心跳。
+- **回执契约**：`StationTaskView.resultJson.artifactsWarning` 经 `toUiTask.artifactsWarning` 进入任务 DTO；房间消息 `deliveryDetail.targets[i].artifactsWarning` 按 `taskId` 对应写入（`SteeringTargetReceiptDto` 可选字段），回复消息 `deliveryDetail.artifactsWarning` 同步附加；旧回执/无告警任务保持原样，正文 warning 前缀只出现一次。
+
 ### 4.3 记忆、知识库与认知图谱
 
 - **领域**：`memory-scope.ts`、`admission-gates.ts`、`vault-edit.ts`、`vault-push.ts`、`cognitive-graph.ts`、`search-provenance.ts`、`frontmatter.ts`、`redact.ts`
