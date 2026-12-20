@@ -338,7 +338,7 @@ async function main() {
       eq(String(ledger17[0]?.name), "0017_v34_root_unbind_integrity.sql", "0017 migration name recorded");
       eq(String(ledger17[0]?.checksum), mig0017Checksum, "0017 checksum equals sha256(LF-normalized SQL)");
       ok(STRICT_ISO_RE.test(String(ledger17[0]?.applied_at)), "0017 applied_at is strict UTC ISO");
-      eq(Number(db.prepare("SELECT count(*) AS n FROM sf_migrations").get()?.n ?? 0), 23, "total control ledger rows = 23");
+      eq(Number(db.prepare("SELECT count(*) AS n FROM sf_migrations").get()?.n ?? 0), 24, "total control ledger rows = 24");
 
       const tables = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('sf_runtime_nodes','sf_station_tasks') ORDER BY name").all().map((r) => String(r.name));
       deep(tables, ["sf_runtime_nodes", "sf_station_tasks"], "new tables created");
@@ -482,7 +482,7 @@ async function main() {
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 19").get()?.n ?? 0), 1, "0019 ledger row still exactly once after reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 20").get()?.n ?? 0), 1, "0020 ledger row still exactly once after reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations WHERE version = 21").get()?.n ?? 0), 1, "0021 ledger row still exactly once after reopen");
-      eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations").get()?.n ?? 0), 23, "no migration re-applied on reopen");
+    eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations").get()?.n ?? 0), 24, "no migration re-applied on reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_runtime_nodes").get()?.n ?? 0), nodeCountBefore, "node rows unchanged on reopen");
       eq(Number(st.controlDb.prepare("SELECT count(*) AS n FROM sf_station_tasks").get()?.n ?? 0), taskCountBefore, "task rows unchanged on reopen");
       eq(String(st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value ?? ""), "v3.2-unified", "edition still v3.2-unified after reopen");

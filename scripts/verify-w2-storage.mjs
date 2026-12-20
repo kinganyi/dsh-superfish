@@ -308,7 +308,7 @@ await test("W2-4 legacy v18 upgrade adopts library/companion data, adds project 
     buildLegacyV18(dir);
     st = SqliteStorage.open({ dataDir: dir, memoryAccessRetention: false });
     const h = st.getMigrationHealth();
-    assert.deepEqual([h.control.version, h.memory.version, h.corpus.version], [23, 9, 5]);
+    assert.deepEqual([h.control.version, h.memory.version, h.corpus.version], [24, 9, 5]);
     const db = st.controlDb;
     assert.equal(Number(scalar(db, "SELECT count(*) AS n FROM sf_library_items")), 2);
     assert.equal(Number(scalar(db, "SELECT count(*) AS n FROM sf_library_projects")), 1, "orphan project/item links removed, valid link kept");
