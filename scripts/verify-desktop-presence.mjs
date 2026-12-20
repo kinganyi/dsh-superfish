@@ -10,7 +10,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const NOW = Date.parse("2026-12-19T04:00:00.000Z");
 const iso = (offsetMs) => new Date(NOW + offsetMs).toISOString();
 const PLUGIN_DIR = dirname(dirname(fileURLToPath(import.meta.url)));
-const { DesktopChatError, DesktopPresenceExporter, projectPresenceFeed, DshSessionAlerts } = await import(
+const {
+  DesktopChatError, DesktopPresenceExporter, projectPresenceFeed, DshSessionAlerts,
+  isStaleAdmissionAttention, filterStaleAdmissionAttention, admissionStateLookupFromEngine,
+} = await import(
   pathToFileURL(join(PLUGIN_DIR, "lib", "index.js")).href
 );
 const SYNTHETIC_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGljLXNpZ25hdHVyZQ";
@@ -76,6 +79,63 @@ function commitment(id, overrides = {}) {
   const irrelevant = projectPresenceFeed({ attention: [attention("att_review", { status: "delivered", deliveredAt: iso(1), dedupCount: 4 })] }, NOW)[0];
   assert.notEqual(changed.sourceRevision, original.sourceRevision);
   assert.equal(irrelevant.sourceRevision, original.sourceRevision);
+}
+
+// Stale admission reminders: only a readable terminal admission is dropped; pending, missing,
+// unknown, throwing, or error-result lookups keep the reminder. Non-admission sources are untouched.
+{
+  const states = new Map([
+    ["adm_rejected", { status: "rejected", readyState: "decided" }],
+    ["adm_published", { status: "published", readyState: "decided" }],
+    ["adm_admitted", { status: "admitted", readyState: "decided" }],
+    ["adm_withdrawn", { status: "withdrawn", readyState: "archived" }],
+    ["adm_archived", { status: "proposed", readyState: "archived" }],
+    ["adm_ready", { status: "proposed", readyState: "ready" }],
+    ["adm_brewing", { status: "proposed", readyState: "brewing" }],
+    ["adm_unknown", { status: "future", readyState: "future" }],
+  ]);
+  const lookup = (id) => states.get(id);
+  const admission = (id, sourceId, extra = {}) => attention(id, { sourceKind: "admission", sourceId, ...extra });
+  for (const id of ["adm_rejected", "adm_published", "adm_admitted", "adm_withdrawn", "adm_archived"]) {
+    assert.equal(isStaleAdmissionAttention(admission(`att_${id}`, id), lookup), true, `${id} must be stale`);
+  }
+  for (const id of ["adm_ready", "adm_brewing", "adm_unknown", "adm_missing"]) {
+    assert.equal(isStaleAdmissionAttention(admission(`att_${id}`, id), lookup), false, `${id} must be kept`);
+  }
+  let nonAdmissionLookups = 0;
+  const krRow = attention("att_kr", { sourceKind: "key_result", sourceId: "adm_rejected" });
+  assert.equal(isStaleAdmissionAttention(krRow, (id) => {
+    nonAdmissionLookups += 1;
+    return lookup(id);
+  }), false);
+  assert.equal(nonAdmissionLookups, 0, "non-admission sources must not query admissions");
+  assert.equal(isStaleAdmissionAttention(admission("att_throw", "adm_rejected"), () => { throw new Error("boom"); }), false);
+  const errorLookup = admissionStateLookupFromEngine({ getAdmissionDecisionState: () => ({ ok: false }) });
+  const throwingLookup = admissionStateLookupFromEngine({ getAdmissionDecisionState: () => { throw new Error("boom"); } });
+  assert.equal(isStaleAdmissionAttention(admission("att_err", "adm_rejected"), errorLookup), false);
+  assert.equal(isStaleAdmissionAttention(admission("att_err2", "adm_rejected"), throwingLookup), false);
+  const okLookup = admissionStateLookupFromEngine({ getAdmissionDecisionState: (id) => ({ ok: true, data: states.get(id) ?? null }) });
+  assert.equal(isStaleAdmissionAttention(admission("att_ok", "adm_rejected"), okLookup), true);
+  assert.equal(isStaleAdmissionAttention(admission("att_missing", "adm_missing"), okLookup), false);
+
+  const mixed = Object.freeze([
+    admission("att_r", "adm_rejected"), admission("att_p", "adm_published"), admission("att_a", "adm_admitted"),
+    admission("att_w", "adm_withdrawn"), admission("att_ar", "adm_archived"), admission("att_ready", "adm_ready"),
+    admission("att_brewing", "adm_brewing"), admission("att_unknown", "adm_unknown"), admission("att_missing", "adm_missing"),
+    attention("att_kr"),
+  ]);
+  const kept = filterStaleAdmissionAttention(mixed, lookup);
+  assert.deepEqual(kept.map((row) => row.attentionId), ["att_ready", "att_brewing", "att_unknown", "att_missing", "att_kr"]);
+  assert.equal(mixed.length, 10, "filter must not mutate its input");
+  assert.notEqual(kept, mixed);
+  // 64 decided admission rows (33 rejected + 31 published) project to zero; pending stay visible.
+  const cohort = Array.from({ length: 64 }, (_, i) => admission(`att_cohort_${i}`, i < 33 ? "adm_rejected" : "adm_published"));
+  assert.equal(projectPresenceFeed({ attention: cohort }, NOW).length, 64);
+  assert.equal(projectPresenceFeed({ attention: filterStaleAdmissionAttention(cohort, lookup) }, NOW).length, 0);
+  const surviving = projectPresenceFeed({
+    attention: filterStaleAdmissionAttention([...cohort, admission("att_survivor", "adm_ready")], lookup),
+  }, NOW);
+  assert.deepEqual(surviving.map((item) => item.id), ["attention:att_survivor"]);
 }
 
 // O-06: attention / commitments / session alerts all use the shared structured redaction.

@@ -21,6 +21,7 @@ $env:SUPERFISH_DESKTOP_PRESENCE = "1"
 ## 导出什么与不导出什么
 
 - 关注项（attention）只取 **targetKind=`human`、targetId=`owner`、deliveryMode=`immediate`、状态仍为 `open`/`delivered`/`escalated`** 的行；`approval`、`review`、`ready`、`stuck`、`alert` 映射为“待确认/待评审/待查看/受阻/提醒”。静默、摘要投递、已确认、已关闭、过期、定向给 BOT/频道/面板的行不导出。标题是固定安全文案，正文只取规范化后的 `reason` 截断至 240 字符。
+- **陈旧 admission 提醒过滤**：仅当 `source_kind="admission"` 且 `source_id` 能在权威 `mem_admissions` 明确读到终态（`status` ∈ `rejected`/`published`/`admitted`/`withdrawn`，或 `ready_state` ∈ `decided`/`archived`）时，导出投影才跳过该提醒；仍待人工确认的 `proposed`+`brewing`/`ready` 以及非 admission 来源原样保留。查询走 `SuperfishEngine.getAdmissionDecisionState` → `StoragePort` 现有 SQLite 连接的单行只读主键查询，不新开连接、不写 `sf_attention` 或 `mem_admissions`（只影响导出投影）。记录缺失、字段未知或读取失败（含抛错）一律保守保留，绝不把读失败当终态。
 - 到期约定：只取 `CompanionStore.dueCommitments(30)` 中未完成且已到期的 `commitment`，摘要是规范化后的约定文本截断至240字符；未来约定当前不提前弹。它们只是提醒投影，不会把 `done` 写成真。
 - 不导出语料原文、知识库全文、记忆正文、模型上下文、令牌、文件路径或工具调用参数。`openTarget` 目前为 `null`，尚无回跳 DSH 路由，不在气泡里伪造外链。
 - 会话提醒（`sessionAlerts`）沿用同一 `PresenceExportItem` 投影，只取 active 条目；摘要来自固定标题与受控字段，不导出 `cwd`、会话标题或原始请求。所有摘要（feed / snapshot / SSE / 卡片）以及日志、错误响应统一复用 `src/domain/presence-redact.ts`（基于 `domain/redact.ts` 的增强规则）脱敏凭据与绝对路径，普通文案保留。
@@ -55,7 +56,7 @@ $env:SUPERFISH_DESKTOP_PRESENCE = "1"
 
 ## 实测与未完成
 
-- `node scripts/verify-desktop-presence.mjs`：投影过滤/截断/修订稳定性、真实 HTTP 鉴权、回执幂等与不改源、原始 SSE 更新/移除、重启保留令牌与账本。当前 PASS。
+- `node scripts/verify-desktop-presence.mjs`：投影过滤/截断/修订稳定性、admission 终态/待决/读取失败保守过滤、真实 HTTP 鉴权、回执幂等与不改源、原始 SSE 更新/移除、重启保留令牌与账本。当前 PASS。对应单测：`tests/desktop-presence-admission-freshness.test.ts`。
 - 跨仓实测（本地临时脚本）：MIT SuperFish 导出端 → AGPL fork `SuperfishPresenceClient`/`SuperfishPresenceRuntime` 真实 HTTP/SSE，收到关注项与到期约定、分别回写3条 `shown`、来源修订重新提醒、来源处理后消失、最终投影0项。PASS。
 - 已完成一次受主人费用授权的真实模型最小试跑（2026-12-19，隔离数据）：经当前 DSH 的 `magpie/group/deepseek-v4.1-flash` 子代理读取实际 SuperFish 提示，真实答复正确引用已保留的长期记忆 `[1]`、没有编造其它记录；但经子代理/文件代理往返约 101.9 秒，超过测试代理 50 秒等待，宿主按设计回退本地兜底。把同一完成文本在不再调用模型的情况下回放给真实宿主/Electron，宿主记为模型归属并绑定长期记忆来源，验证了解析与显示契约，**不等于实时真实模型验收通过**。该试跑只用文字，未进行语音/TTS/音效测试；主人不在电脑旁时已停止所有桌宠窗口与测试宿主。仍未做人工视觉/截图验收。fork 的实验性 `SUPERFISH_BRAIN=1`／粘性模式已消费本模块的提醒、对话与提案确认，真实 Electron 程序化打字、按钮确认和无环境变量重启已通过（限隔离端点）；旧磁盘 Key/旧记忆/旧 UI/CUA 源文件未移除，仍不是完整生产换脑或公开发行，见 fork 的 `docs/superfish/MVP_ACCEPTANCE.md`。
 - 随后完成**真实 DSH Host 受支持直连追测 PASS（2026-12-19，headless 无界面无语音）**：重新构建当前 MIT `main` 后，在全新 scratch `DSH_HOME`/profile 中通过官方 `--patch` 叠加加载本地 `lib/index.js`，隔离数据库与后台 worker 全关。零付费探针确认真实 `ctx.llm.stream`、`magpie` provider、managed 凭据与原目录切换生效；真实 `/v1/chat` 经此真实 LLM 服务（非子代理/文件代理）1051ms 返回“收到”、`localOnly:false`、模型正确。真实 Host 内本地提案保存一条 memory（提案109ms model:null；确认15ms）后，开启隔离 profile `allowContext` 再问，真模型 **2652ms** 返回已保存的“潮汐航标在海岸东侧 [1]”，`sources` 为真实 `长期记忆` record，数据库记模型归属。中途两次无证据回答测试证明不合理的 allowContext=false 初始夹具会导致模型诚实说不知道，修正仅作用于 scratch profile；本轮共4个真实模型请求，计费金额本地无凭据、无生产数据/密钥输出。**本项证明当前 MIT `main` 经真实 DSH Host→真实 provider→自有长期记忆→带来源引用回答实时通过（headless HTTP）；仍未在真实 Electron 中重测实时真模型，也未做人工视觉/截图/发声验收。**证据在 fork `scratch/gui-live-direct-host-evidence.json`；实验 Host、临时数据库、令牌日志均已停止清理。

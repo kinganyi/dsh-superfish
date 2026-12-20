@@ -110,6 +110,15 @@ export interface DecisionProposalView {
   readonly aiDelegation?: AiDelegationView | null;
 }
 
+/**
+ * Minimal authoritative decision facts for one admission (`mem_admissions` row).
+ * Read-only host projections use this narrow shape instead of materializing a full proposal view.
+ */
+export interface AdmissionDecisionState {
+  readonly status: DecisionProposalView["status"];
+  readonly readyState: DecisionProposalView["readyState"];
+}
+
 export interface AiDelegationView {
   readonly authorizationId: string;
   readonly status: "pending" | "done" | "failed";

@@ -145,6 +145,92 @@ const SESSION_ALERT_TITLES: Readonly<Record<SessionAlertKind, string>> = {
   completed: "有一轮任务已完成",
 };
 
+/**
+ * Authoritative `mem_admissions` facts relevant to a desktop reminder's freshness.
+ * Kept as loose strings so an unexpected persisted value is treated as unknown (keep), not terminal.
+ */
+export interface AdmissionAttentionState {
+  readonly status?: string | null;
+  readonly readyState?: string | null;
+}
+
+/** Looks up one admission's decision state by `source_id`; null/undefined means unknown or unreadable. */
+export type AdmissionAttentionStateLookup = (
+  proposalId: string,
+) => AdmissionAttentionState | null | undefined;
+
+/** Structural result subset of `SuperfishEngine.getAdmissionDecisionState` (no host/domain import needed). */
+export type AdmissionAttentionStateReadResult =
+  | { readonly ok: true; readonly data: AdmissionAttentionState | null }
+  | { readonly ok: false };
+
+export interface AdmissionAttentionStateReader {
+  getAdmissionDecisionState(proposalId: string): AdmissionAttentionStateReadResult;
+}
+
+/** Real `mem_admissions.status` terminal values; `decided` is a `ready_state`, not a status. */
+const TERMINAL_ADMISSION_STATUSES: ReadonlySet<string> = new Set([
+  "rejected", "published", "admitted", "withdrawn",
+]);
+/** Real `mem_admissions.ready_state` terminal values (schema allows brewing/ready/decided/archived). */
+const TERMINAL_ADMISSION_READY_STATES: ReadonlySet<string> = new Set(["decided", "archived"]);
+
+/**
+ * True only for a reminder sourced from an admission AND when the authoritative `mem_admissions`
+ * row can be read and is demonstrably terminal.
+ *
+ * Deliberately conservative so a normal reminder is never swallowed:
+ * - only `sourceKind === "admission"` is checked; every other source is left to the existing projector;
+ * - terminal = `status` in rejected/published/admitted/withdrawn OR `readyState` in decided/archived;
+ * - `proposed` + `brewing`/`ready` (and any unknown value) stays visible;
+ * - a missing row, unknown/unreadable state, thrown lookup, or unavailable lookup keeps the reminder.
+ *
+ * Pure: never mutates the attention view or any authoritative row, and never writes sf_attention.
+ */
+export function isStaleAdmissionAttention(
+  view: Pick<AttentionItemView, "sourceKind" | "sourceId">,
+  statusLookup: AdmissionAttentionStateLookup,
+): boolean {
+  if (view.sourceKind !== "admission") return false;
+  if (typeof view.sourceId !== "string" || view.sourceId.length === 0) return false;
+  let state: AdmissionAttentionState | null | undefined;
+  try {
+    state = statusLookup(view.sourceId);
+  } catch {
+    return false;
+  }
+  if (!state) return false;
+  const status = typeof state.status === "string" ? state.status : "";
+  const readyState = typeof state.readyState === "string" ? state.readyState : "";
+  return TERMINAL_ADMISSION_STATUSES.has(status) || TERMINAL_ADMISSION_READY_STATES.has(readyState);
+}
+
+/** Returns a new array without stale admission reminders; input rows are neither mutated nor frozen. */
+export function filterStaleAdmissionAttention<T extends Pick<AttentionItemView, "sourceKind" | "sourceId">>(
+  rows: readonly T[],
+  statusLookup: AdmissionAttentionStateLookup,
+): T[] {
+  return rows.filter((row) => !isStaleAdmissionAttention(row, statusLookup));
+}
+
+/**
+ * Host adapter: reads admission state through the engine's existing single-writer SQLite facade
+ * (`StoragePort.getAdmissionDecisionState`), never a second DB connection and never a write.
+ * Error results and thrown readers become `undefined` (unknown) so the reminder is kept.
+ */
+export function admissionStateLookupFromEngine(
+  engine: AdmissionAttentionStateReader,
+): AdmissionAttentionStateLookup {
+  return (proposalId) => {
+    try {
+      const result = engine.getAdmissionDecisionState(proposalId);
+      return result.ok ? result.data : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+}
+
 function nowIso(clock: () => number): string {
   return new Date(clock()).toISOString();
 }

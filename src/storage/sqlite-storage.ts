@@ -1081,7 +1081,7 @@ const SAME_NAME_FORWARDS = {
   m4: [
     "findLinkedFunctionForScope", "getFunctionDraftTaskState", "getFunctionDraftWatermark",
     "setFunctionDraftWatermark", "createProposal", "listReadyProposalsByProposer",
-    "runPreflightForProposal", "getProposal", "getEvolutionInbox",
+    "runPreflightForProposal", "getProposal", "getAdmissionDecisionState", "getEvolutionInbox",
     "listDistilledSignals", "setAdmissionAiDelegation", "reconcilePendingAiDelegations",
     "getAiTask", "adoptProposal", "rejectProposal",
     "snoozeProposal", "recordConversationCaseTag", "enqueueAiTask",

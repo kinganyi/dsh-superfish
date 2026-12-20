@@ -217,6 +217,7 @@ import {
   type AnalysisBatchView,
   type AnalysisGroupKind,
   type AnalysisOverviewView,
+  type AdmissionDecisionState,
   type DecisionProposalView,
   type EvolutionInboxView,
   type EvolutionSignalsPageView,
@@ -9754,6 +9755,18 @@ export class SuperfishEngine {
       return okResult(p);
     } catch (err) {
       return errResult("PROPOSAL_GET_FAILED", err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  /**
+   * Read-only, single-row admission decision state for host projections such as desktop presence.
+   * Reads through the existing StoragePort (same SQLite connection/lock); never mutates the admission.
+   */
+  getAdmissionDecisionState(proposalId: string): DomainResult<AdmissionDecisionState | null> {
+    try {
+      return okResult(this.storage.getAdmissionDecisionState(proposalId));
+    } catch (err) {
+      return errResult("ADMISSION_STATE_READ_FAILED", err instanceof Error ? err.message : String(err));
     }
   }
 

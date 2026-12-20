@@ -90,7 +90,12 @@ import {
   type SharedMemoryInjectionMode,
 } from "./shared-memory-context.ts";
 import { installSuperfishSkillsProvider } from "./skills-provider.ts";
-import { DesktopChatError, DesktopPresenceExporter } from "./desktop-presence.ts";
+import {
+  DesktopChatError,
+  DesktopPresenceExporter,
+  admissionStateLookupFromEngine,
+  filterStaleAdmissionAttention,
+} from "./desktop-presence.ts";
 import { decideDesktopProposal } from "./desktop-proposal.ts";
 import { DshSessionAlerts, createDshSessionAlertsPlugin } from "./dsh-session-alerts.ts";
 import {
@@ -429,8 +434,11 @@ export { buildAnalysisToolDefinitions } from "./analysis-tools.ts";
 export { createRouteContext } from "./route-helpers.ts";
 export { CompanionStore } from "../storage/companion-store.ts";
 export {
+  admissionStateLookupFromEngine,
   DesktopChatError,
   DesktopPresenceExporter,
+  filterStaleAdmissionAttention,
+  isStaleAdmissionAttention,
   projectPresenceFeed,
 } from "./desktop-presence.ts";
 export { readLibraryInputs, captureLibraryMessage } from "../app/library-capture.ts";
@@ -1753,6 +1761,9 @@ function bootRuntime(
     try {
       const rawPort = process.env.SUPERFISH_DESKTOP_PRESENCE_PORT?.trim();
       const port = rawPort ? Number(rawPort) : 4317;
+      // Admission-sourced reminders are verified against authoritative `mem_admissions` state
+      // through the engine's existing read-only SQLite facade; only terminal ones are dropped.
+      const admissionStateLookup = admissionStateLookupFromEngine(engine);
       const exporter = new DesktopPresenceExporter({
         stateDirectory: join(dataDir, "desktop-presence"),
         port,
@@ -1797,7 +1808,7 @@ function bootRuntime(
         feed: () => {
           const attention = engine.listAttentionItems();
           return {
-            attention: attention.ok ? attention.data : [],
+            attention: attention.ok ? filterStaleAdmissionAttention(attention.data, admissionStateLookup) : [],
             commitments: home?.store.dueCommitments(30) ?? [],
             sessionAlerts: sessionAlerts.activeItems(),
           };

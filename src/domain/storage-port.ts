@@ -143,6 +143,7 @@ import type {
   TieredBackupManifestView,
 } from "./executors-policy.ts";
 import type {
+  AdmissionDecisionState,
   AiTaskRowView,
   AnalysisBatchItems,
   AnalysisBatchProgressPatch,
@@ -1088,6 +1089,8 @@ export interface StoragePort {
   }): DecisionProposalView;
   runPreflightForProposal(proposalId: string): DecisionProposalView | null;
   getProposal(proposalId: string): DecisionProposalView | null;
+  /** Narrow side-effect-free admission decision read (`status`, `ready_state`) without full view materialization. */
+  getAdmissionDecisionState(proposalId: string): AdmissionDecisionState | null;
   /** v2.7 B1 — ready proposals for one proposer (used by the analysis-batch ready dispatch). */
   listReadyProposalsByProposer(proposedBy: string, limit?: number): readonly DecisionProposalView[];
   getEvolutionInbox(): EvolutionInboxView;

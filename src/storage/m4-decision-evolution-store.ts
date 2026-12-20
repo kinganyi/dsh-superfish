@@ -22,6 +22,7 @@ import {
   type AnalysisBatchView,
   type AnalysisGroupKind,
   type AnalysisOverviewView,
+  type AdmissionDecisionState,
   type AiDelegationView,
   type DecisionProposalView,
   type EvolutionInboxView,
@@ -632,6 +633,21 @@ export class M4DecisionEvolutionStore {
   getProposal(proposalId: string): DecisionProposalView | null {
     const row = this.memoryDb.prepare("SELECT * FROM mem_admissions WHERE proposal_id = ?").get(proposalId);
     return row ? this.mapProposalRow(row) : null;
+  }
+
+  /**
+   * Narrow read-only admission state used by host projections (desktop presence).
+   * Single primary-key SELECT on the existing memory connection; never writes or opens another DB.
+   */
+  getAdmissionDecisionState(proposalId: string): AdmissionDecisionState | null {
+    const row = this.memoryDb
+      .prepare("SELECT status, ready_state FROM mem_admissions WHERE proposal_id = ?")
+      .get(proposalId);
+    if (!row) return null;
+    return {
+      status: String(row.status) as AdmissionDecisionState["status"],
+      readyState: String(row.ready_state ?? "brewing") as AdmissionDecisionState["readyState"],
+    };
   }
 
   /**
