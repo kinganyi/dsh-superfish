@@ -48,6 +48,10 @@
  *     并附可选 artifactsWarning 供 relay 在回复末尾如实标注。
  *   - 资源上限：快照最多 2000 个普通文件；stdout/stderr 原始诊断各保留前 256 KiB；
  *     logs/<taskId>.log 与 logs/worker.log 都有字节上限；stdout 单行解析上限 32 Mi 字符。
+ *   - 工作区摘要：worker.json 心跳附带只读 dirent 的 workspace 摘要（count/limit/overLimit/
+ *     truncated/ignoredDirs/checkedAt），启动/终态/空闲每 60s 重算；只提示不阻断。可选
+ *     config.snapshotIgnoredDirs 追加忽略目录（workspace 相对目录，1..3 段、最多 32 项；与默认集相加，
+ *     单段按任意层目录名匹配、多段按相对路径后缀匹配）。
  *   - 单实例锁若指向存活 pid：worker.json 心跳新鲜且 pid 一致 → 直接认定同根活跃（免冷启查询）；
  *     否则核对命令行确属「本 root 的 worker.mjs」（轻量 WMI/cscript，失败回退 PowerShell+30s 超时）；
  *     真同根才拒绝，无关存活进程（PID 复用）按陈旧锁接管，核验失败保守拒绝。
@@ -69,7 +73,7 @@ import os from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
-export const WORKER_VERSION = '1.0.1';
+export const WORKER_VERSION = '1.1.0';
 export const WORKER_PROTOCOL = 1;
 export const DEFAULT_PROFILE = 'superfish-station';
 
@@ -97,7 +101,11 @@ export const MAX_SNAPSHOT_FILES = 2000;
 export const MAX_WORKSPACE_DEPTH = 64;
 /** 常见大型依赖/内部目录：整棵跳过，不纳入产物快照（Windows 名称大小写不敏感）。 */
 export const SNAPSHOT_IGNORED_DIRS = Object.freeze(['node_modules', '.git', '.venv', 'venv', 'dist', 'build', '__pycache__']);
-const SNAPSHOT_IGNORED_DIR_SET = new Set(SNAPSHOT_IGNORED_DIRS);
+/** 可选 config.snapshotIgnoredDirs 的边界（与内置集相加，绝不替换默认忽略集）。 */
+export const MAX_SNAPSHOT_IGNORED_DIR_ENTRIES = 32;
+export const MAX_SNAPSHOT_IGNORED_DIR_SEGMENTS = 3;
+/** 空闲期工作区摘要的刷新间隔（不是每 2s 心跳都扫盘）。 */
+const WORKSPACE_SUMMARY_REFRESH_MS = 60_000;
 export const ARTIFACT_MAX_FILE_BYTES = 8 * 1024 * 1024;
 export const ARTIFACT_MAX_FILES = 20;
 export const ARTIFACT_MAX_TOTAL_BYTES = 32 * 1024 * 1024;
@@ -460,6 +468,43 @@ function isWithinPath(parent, child) {
 }
 
 /**
+ * 解析可选 config.snapshotIgnoredDirs（相对目录名，1..3 段，最多 32 项）：与内置 SNAPSHOT_IGNORED_DIRS
+ * 相加而不是替换默认集。单项目录名在任意层按名称匹配；多段路径（如 context/repo）按相对路径后缀匹配。
+ * 非法配置抛出 WORKER_CONFIG_INVALID（与其它 config 校验一致），绝不静默放行 `..`/盘符/绝对路径。
+ */
+function normalizeSnapshotIgnoredDirs(raw) {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw configError('config.snapshotIgnoredDirs 必须是字符串数组');
+  if (raw.length > MAX_SNAPSHOT_IGNORED_DIR_ENTRIES) {
+    throw configError(`config.snapshotIgnoredDirs 最多 ${MAX_SNAPSHOT_IGNORED_DIR_ENTRIES} 项`);
+  }
+  const out = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (typeof item !== 'string') throw configError('config.snapshotIgnoredDirs 每一项必须是字符串');
+    const text = item.trim();
+    if (text.length === 0 || text.length > 200) throw configError('config.snapshotIgnoredDirs 每项长度必须在 1..200 之间');
+    if (/[\u0000-\u001f\u007f]/.test(text)) throw configError('config.snapshotIgnoredDirs 不能包含控制字符');
+    if (/^[A-Za-z]:/.test(text) || text.startsWith('/') || text.startsWith('\\')) {
+      throw configError('config.snapshotIgnoredDirs 只能是 workspace 内的相对目录名');
+    }
+    const segs = text.replace(/\\/g, '/').split('/');
+    if (segs.length < 1 || segs.length > MAX_SNAPSHOT_IGNORED_DIR_SEGMENTS) {
+      throw configError(`config.snapshotIgnoredDirs 每项最多 ${MAX_SNAPSHOT_IGNORED_DIR_SEGMENTS} 段`);
+    }
+    for (const seg of segs) {
+      if (!seg || seg === '.' || seg === '..') throw configError('config.snapshotIgnoredDirs 不能包含 . / .. 或空路径段');
+      if (/[<>:"|?*\u0000-\u001f]/.test(seg) || seg.endsWith('.') || seg.endsWith(' ')) {
+        throw configError('config.snapshotIgnoredDirs 包含非法目录名');
+      }
+    }
+    const normalized = segs.join('/').toLowerCase();
+    if (!seen.has(normalized)) { seen.add(normalized); out.push(normalized); }
+  }
+  return out;
+}
+
+/**
  * 读取并校验 <root>/station/config.json。只读 config 本身，绝不打开凭据文件。
  * 校验项：formatVersion===1、nodeId、workspaceDir 在 root 内且不与 station/dshHome 重叠、
  * dshHome 存在且为目录、nodeExe/dshEntry 存在且为普通文件、profile 安全、可选数值 clamp。
@@ -544,6 +589,8 @@ export function loadConfig(rootInput) {
   const artifactMaxFileBytes = clampNumber(c.artifactMaxFileBytes, 1, ARTIFACT_MAX_FILE_BYTES, ARTIFACT_MAX_FILE_BYTES);
   const artifactMaxFiles = clampNumber(c.artifactMaxFiles, 1, ARTIFACT_MAX_FILES, ARTIFACT_MAX_FILES);
   const artifactMaxTotalBytes = clampNumber(c.artifactMaxTotalBytes, 1, ARTIFACT_MAX_TOTAL_BYTES, ARTIFACT_MAX_TOTAL_BYTES);
+  const extraSnapshotIgnoredDirs = normalizeSnapshotIgnoredDirs(c.snapshotIgnoredDirs);
+  const snapshotIgnoredDirs = [...new Set([...SNAPSHOT_IGNORED_DIRS.map((d) => d.toLowerCase()), ...extraSnapshotIgnoredDirs])];
 
   let artifactsDir = path.join(root, 'artifacts');
   if (c.artifactsDir !== undefined) {
@@ -578,6 +625,8 @@ export function loadConfig(rootInput) {
     artifactMaxFileBytes,
     artifactMaxFiles,
     artifactMaxTotalBytes,
+    /** 生效的忽略目录清单（内置 7 项 + 可选 snapshotIgnoredDirs，去重小写）。 */
+    snapshotIgnoredDirs,
   };
 }
 
@@ -1227,16 +1276,46 @@ export function computeSelfAssetSha256(selfUrl = import.meta.url) {
 }
 
 /**
- * 遍历 workspace 内普通文件并逐个 sha256。不跟随 symlink/junction（lstat isSymbolicLink），
- * 跳过任意层位于 SNAPSHOT_IGNORED_DIRS 的目录整棵；最多 maxFiles 个普通文件（超出抛
- * WORKSPACE_SNAPSHOT_LIMIT）。tolerateReadErrors=true 时单个目录/文件读取/哈希失败跳过不抛。
- * 返回 Map<relPath, {sizeBytes, mtimeMs, sha256}>。relPath 统一用 `/`。
+ * 把忽略目录清单编译成匹配器。单段项（含内置七个）按目录名在任意层匹配；多段项（如
+ * `context/repo`）按 workspace 相对路径后缀匹配。列表保留用于摘要展示（小写、去重）。
  */
-export async function snapshotWorkspace(workspaceDir, { maxFiles = MAX_SNAPSHOT_FILES, tolerateReadErrors = false } = {}) {
-  // 第一遍只用 dirent（不逐文件 lstat）：先判上限，超限时无需为数千个文件做任何 stat/hash。
+function buildIgnoredDirMatcher(ignoredDirs) {
+  const source = Array.isArray(ignoredDirs) ? ignoredDirs : SNAPSHOT_IGNORED_DIRS;
+  const names = new Set();
+  const paths = [];
+  const list = [];
+  const seen = new Set();
+  for (const raw of source) {
+    if (typeof raw !== 'string') continue;
+    const norm = raw.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').toLowerCase();
+    if (!norm) continue;
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    list.push(norm);
+    if (norm.includes('/')) paths.push(norm);
+    else names.add(norm);
+  }
+  return { names, paths, list };
+}
+
+function isIgnoredSnapshotDir(relLower, nameLower, matcher) {
+  if (matcher.names.has(nameLower)) return true;
+  for (const p of matcher.paths) {
+    if (relLower === p || relLower.endsWith(`/${p}`)) return true;
+  }
+  return false;
+}
+
+/**
+ * 快照与预检共用的第一遍枚举：只读目录 dirent（目录再 lstat 确认非 reparse），不逐文件
+ * lstat、不读内容、不哈希。遇到第 maxFiles+1 个普通文件立即停止（capped=true）。
+ */
+function collectWorkspaceCandidates(workspaceDir, { maxFiles = MAX_SNAPSHOT_FILES, ignoredDirs = SNAPSHOT_IGNORED_DIRS, tolerateReadErrors = false } = {}) {
+  const matcher = buildIgnoredDirMatcher(ignoredDirs);
   const candidates = [];
   const stack = [{ dir: workspaceDir, rel: '', depth: 0 }];
-  while (stack.length > 0) {
+  let capped = false;
+  while (stack.length > 0 && !capped) {
     const cur = stack.pop();
     let dirents;
     try {
@@ -1253,7 +1332,7 @@ export async function snapshotWorkspace(workspaceDir, { maxFiles = MAX_SNAPSHOT_
       const rel = cur.rel ? `${cur.rel}/${name}` : name;
       const absPath = path.join(cur.dir, name);
       if (dirent.isDirectory()) {
-        if (SNAPSHOT_IGNORED_DIR_SET.has(name.toLowerCase())) continue; // 跳过整棵依赖/内部目录
+        if (isIgnoredSnapshotDir(rel.toLowerCase(), name.toLowerCase(), matcher)) continue; // 跳过整棵
         if (cur.depth + 1 > MAX_WORKSPACE_DEPTH) continue;
         // 目录数通常很少：lstat 一次确认不是 reparse/symlink 再入栈。
         try {
@@ -1268,13 +1347,47 @@ export async function snapshotWorkspace(workspaceDir, { maxFiles = MAX_SNAPSHOT_
       }
       if (!dirent.isFile()) continue; // FIFO/socket/设备等非普通文件不采集
       if (!isSafeRelPath(rel)) continue;
-      if (candidates.length >= maxFiles) {
-        const error = new Error(`工作区普通文件数超过快照上限 ${maxFiles}`);
-        error.code = 'WORKSPACE_SNAPSHOT_LIMIT';
-        throw error;
-      }
       candidates.push({ relPath: rel, absPath });
+      if (candidates.length > maxFiles) { capped = true; break; }
     }
+  }
+  return { candidates, capped, matcher };
+}
+
+/**
+ * 只读 dirent 的工作区摘要（Probe/心跳输出用）：与 snapshotWorkspace 同一忽略集 / 深度 /
+ * 链接 / 安全路径规则，不哈希任何内容。count 最多为 limit+1（超限时 truncated=true 表示下界）。
+ */
+export function inspectWorkspace(workspaceDir, { maxFiles = MAX_SNAPSHOT_FILES, ignoredDirs = SNAPSHOT_IGNORED_DIRS } = {}) {
+  const { candidates, capped, matcher } = collectWorkspaceCandidates(workspaceDir, {
+    maxFiles,
+    ignoredDirs,
+    tolerateReadErrors: false,
+  });
+  return {
+    count: candidates.length,
+    limit: maxFiles,
+    overLimit: capped,
+    truncated: capped,
+    ignoredDirs: [...matcher.list],
+    checkedAt: isoNow(),
+  };
+}
+
+/**
+ * 遍历 workspace 内普通文件并逐个 sha256。不跟随 symlink/junction（lstat isSymbolicLink），
+ * 跳过任意层位于忽略目录集（内置 SNAPSHOT_IGNORED_DIRS + 可选 config.snapshotIgnoredDirs）的
+ * 目录整棵；最多 maxFiles 个普通文件（超出抛 WORKSPACE_SNAPSHOT_LIMIT）。
+ * tolerateReadErrors=true 时单个目录/文件读取/哈希失败跳过不抛。
+ * 返回 Map<relPath, {sizeBytes, mtimeMs, sha256}>。relPath 统一用 `/`。
+ */
+export async function snapshotWorkspace(workspaceDir, { maxFiles = MAX_SNAPSHOT_FILES, tolerateReadErrors = false, ignoredDirs = SNAPSHOT_IGNORED_DIRS } = {}) {
+  // 第一遍只用 dirent（不逐文件 lstat）：先判上限，超限时无需为数千个文件做任何 stat/hash。
+  const { candidates, capped } = collectWorkspaceCandidates(workspaceDir, { maxFiles, ignoredDirs, tolerateReadErrors });
+  if (capped) {
+    const error = new Error(`工作区普通文件数超过快照上限 ${maxFiles}`);
+    error.code = 'WORKSPACE_SNAPSHOT_LIMIT';
+    throw error;
   }
   // 第二遍：对（≤maxFiles 个）候选逐个 lstat 取 size/mtime，并复核非 symlink 的普通文件。
   const found = [];
@@ -1307,7 +1420,11 @@ export async function snapshotWorkspace(workspaceDir, { maxFiles = MAX_SNAPSHOT_
 
 /** 对比前后快照：新增 / sha256 变化 / size 或 mtime 变化 → 列出；删除的文件忽略。 */
 export async function collectChangedArtifacts(cfg, before) {
-  const after = await snapshotWorkspace(cfg.workspaceDir, { maxFiles: MAX_SNAPSHOT_FILES, tolerateReadErrors: true });
+  const after = await snapshotWorkspace(cfg.workspaceDir, {
+    maxFiles: MAX_SNAPSHOT_FILES,
+    tolerateReadErrors: true,
+    ignoredDirs: cfg.snapshotIgnoredDirs ?? SNAPSHOT_IGNORED_DIRS,
+  });
   const changed = [];
   for (const [relPath, a] of after) {
     const b = before.get(relPath);
@@ -1908,7 +2025,10 @@ async function executeClaimedTask(cfg, task, runtime) {
     // 1) 执行前快照：只用于产物 diff；失败/超限绝不能使任务不执行（O1）。
     //    失败时记 artifactsWarning，照常启动 DSH；之后不再尝试采集（artifacts:[]）。
     try {
-      before = await snapshotWorkspace(cfg.workspaceDir, { maxFiles: MAX_SNAPSHOT_FILES });
+      before = await snapshotWorkspace(cfg.workspaceDir, {
+        maxFiles: MAX_SNAPSHOT_FILES,
+        ignoredDirs: cfg.snapshotIgnoredDirs ?? SNAPSHOT_IGNORED_DIRS,
+      });
       log(`snapshot before files=${before.size}`);
     } catch (error) {
       before = null;
@@ -1994,6 +2114,8 @@ async function executeClaimedTask(cfg, task, runtime) {
     runtime.active = null;
     runtime.activeState = null;
     runtime.currentTaskId = null;
+    // 任务终态后强制重算一次工作区摘要（只读 dirent，到上限即停），随后写入 worker.json。
+    refreshWorkspaceSummary(runtime, { force: true });
     try { writeWorkerState(runtime); } catch { /* ignore */ }
   }
 }
@@ -2428,6 +2550,8 @@ function createRuntime(cfg, lock, assetSha256) {
     shuttingDown: false,
     ticker: null,
     removeSignals: null,
+    workspaceSummary: null,
+    workspaceSummaryAt: 0,
   };
 }
 
@@ -2449,8 +2573,32 @@ function writeWorkerState(runtime, forcedState) {
     heartbeatAt: isoNow(),
     currentTaskId: forcedState === 'idle' ? null : (runtime.currentTaskId ?? null),
     state: forcedState || deriveWorkerPhase(runtime),
+    ...(runtime.workspaceSummary ? { workspace: runtime.workspaceSummary } : {}),
   };
   writeFileAtomicSync(path.join(cfg.stateDir, 'worker.json'), `${JSON.stringify(payload, null, 2)}\n`);
+}
+
+/**
+ * 刷新 runtime.workspaceSummary（overLimit 决定 relay/UI 是否显示产物告警，不阻断任务）。
+ * 默认按 WORKSPACE_SUMMARY_REFRESH_MS 节流且任务运行中不扫盘；force=true 用于启动与终态。
+ */
+function refreshWorkspaceSummary(runtime, { force = false } = {}) {
+  if (!runtime || !runtime.cfg) return null;
+  if (!force && runtime.currentTaskId) return runtime.workspaceSummary;
+  const nowMs = Date.now();
+  if (!force && runtime.workspaceSummary && nowMs - runtime.workspaceSummaryAt < WORKSPACE_SUMMARY_REFRESH_MS) {
+    return runtime.workspaceSummary;
+  }
+  try {
+    runtime.workspaceSummary = inspectWorkspace(runtime.cfg.workspaceDir, {
+      maxFiles: MAX_SNAPSHOT_FILES,
+      ignoredDirs: runtime.cfg.snapshotIgnoredDirs ?? SNAPSHOT_IGNORED_DIRS,
+    });
+    runtime.workspaceSummaryAt = nowMs;
+  } catch {
+    /* 摘要失败不阻断任务/心跳：保留上一次摘要（无则 worker.json 不写 workspace 字段） */
+  }
+  return runtime.workspaceSummary;
 }
 
 function ensureRuntimeDirs(cfg) {
@@ -2501,6 +2649,7 @@ function heartbeatTick(runtime) {
         appendTaskLog(cfg, active.taskId, `heartbeat state write failed: ${errBrief(error)}`);
       }
     }
+    if (!runtime.currentTaskId) refreshWorkspaceSummary(runtime);
     writeWorkerState(runtime);
   } catch (error) {
     try { appendWorkerLog(cfg, `heartbeat tick error: ${errBrief(error)}`); } catch { /* ignore */ }
@@ -2612,6 +2761,7 @@ export async function main(argv = process.argv.slice(2)) {
   try {
     ensureRuntimeDirs(cfg);
     runtime = createRuntime(cfg, lock, computeSelfAssetSha256());
+    refreshWorkspaceSummary(runtime, { force: true });
     writeWorkerState(runtime);
     startRuntime(runtime);
     appendWorkerLog(cfg, `started mode=${args.mode} pid=${process.pid} version=${WORKER_VERSION} nodeId=${cfg.nodeId}`);

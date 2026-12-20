@@ -406,7 +406,7 @@ function createStation(name, configOverrides = {}) {
     profile: 'superfish-station',
     taskTimeoutMs: 900000,
     createdAt: new Date().toISOString(),
-    workerVersion: '1.0.1',
+    workerVersion: '1.1.0',
     ...configOverrides,
   };
   writeJson(path.join(root, 'station', 'config.json'), cfg);
@@ -542,7 +542,7 @@ function listFilesRecursive(dir) {
 
 test('00 纯函数: 超时常量/解析、安全路径、默认传输限额、子进程 env 剥离', async () => {
   const m = await import(pathToFileURL(WORKER_SRC).href);
-  eq(m.WORKER_VERSION, '1.0.1');
+  eq(m.WORKER_VERSION, '1.1.0');
   eq(m.WORKER_PROTOCOL, 1);
   eq([m.ARTIFACT_MAX_FILE_BYTES, m.ARTIFACT_MAX_FILES, m.ARTIFACT_MAX_TOTAL_BYTES], [8 * 1024 * 1024, 20, 32 * 1024 * 1024], '契约默认产物限额');
   eq([m.DEFAULT_TASK_TIMEOUT_MS, m.MAX_TASK_TIMEOUT_MS, m.MAX_SNAPSHOT_FILES], [900000, 1800000, 2000]);
@@ -629,7 +629,7 @@ test('01 正常完成: 默认 root 推导、stdin 多行中文 prompt、仅最�
   eq(ob.replyText, ' \n最终答复：第一行\n第二行 —— 保留原样。\t \n', 'replyText 必须原样等于 final.text（不 trim，不拼中间 text）');
   check(!('error' in ob), '成功 outbox 不得含 error 字段');
   eq(ob.sessionId, 'session-ok-1');
-  eq(ob.workerVersion, '1.0.1');
+  eq(ob.workerVersion, '1.1.0');
   eq(ob.artifacts, []);
   check(Number.isFinite(Date.parse(ob.startedAt)) && Number.isFinite(Date.parse(ob.finishedAt)), 'startedAt/finishedAt 为 ISO 时间');
   check(Date.parse(ob.startedAt) <= Date.parse(ob.finishedAt), 'startedAt <= finishedAt');
@@ -649,11 +649,16 @@ test('01 正常完成: 默认 root 推导、stdin 多行中文 prompt、仅最�
   check(['idle', 'stopping'].includes(wj.state), `final worker.json state=${wj.state}`);
   eq(wj.currentTaskId, null);
   eq(wj.nodeId, s.cfg.nodeId);
-  eq(wj.version, '1.0.1');
+  eq(wj.version, '1.1.0');
   eq(wj.pid !== undefined, true);
   check(/^[0-9a-f]{64}$/.test(wj.assetSha256), 'O3: worker.json.assetSha256 为 64 位小写 hex');
   eq(wj.assetSha256, installedWorkerSha(s), 'O3: assetSha256 等于磁盘 worker.mjs SHA-256');
   check(typeof wj.startedAt === 'string' && typeof wj.heartbeatAt === 'string');
+  check(wj.workspace && typeof wj.workspace === 'object', 'worker.json.workspace 摘要随心跳输出');
+  eq(wj.workspace.limit, 2000, 'workspace.limit = MAX_SNAPSHOT_FILES');
+  eq(wj.workspace.overLimit, false, '正常 workspace overLimit=false');
+  eq(wj.workspace.truncated, false, '正常 workspace truncated=false');
+  check(Number.isFinite(Date.parse(wj.workspace.checkedAt)), 'workspace.checkedAt 为 ISO 时间');
 
   // 受控日志不含 prompt 全文；outbox 不含本机绝对路径（cwd）。
   const logText = fs.readFileSync(stationDir(s, 'logs', `${task.taskId}.log`), 'utf8');
@@ -955,7 +960,7 @@ test('12 启动恢复: 遗留 running state / claimed-only 无存活子进程 �
     eq(ob.artifacts, []);
     eq(ob.error.code, 'WORKER_INTERRUPTED');
     eq(ob.error.message, '远端任务被中断，未完成；请重新发起');
-    eq(ob.workerVersion, '1.0.1');
+    eq(ob.workerVersion, '1.1.0');
     check(Number.isFinite(Date.parse(ob.startedAt)) && Number.isFinite(Date.parse(ob.finishedAt)), 'ISO 时间');
     check(!('sessionId' in ob), '未产生 session 的恢复任务不带 sessionId');
     const st = readJson(statePath(s, id));
@@ -1047,7 +1052,7 @@ test('14 单实例锁 + 运行中 --stop: 第二 worker 被拒(exit 3) 不重复
   eq(wjRunning.currentTaskId, task.taskId);
   eq(wjRunning.state, 'running');
   eq(wjRunning.pid, daemon.pid);
-  eq(wjRunning.version, '1.0.1');
+  eq(wjRunning.version, '1.1.0');
   eq(wjRunning.assetSha256, installedWorkerSha(s), 'O3: 运行中心跳 assetSha256 等于本副本 worker.mjs 哈希');
   check(exists(stationDir(s, 'worker.lock')), '常驻期间持有 worker.lock');
 
@@ -1096,7 +1101,7 @@ test('15 常驻默认模式: 空闲 worker.json 心跳递增 → 轮询 inbox �
   }, { timeoutMs: 5000, label: '初始 worker.json' });
   eq(wj1.nodeId, s.cfg.nodeId);
   eq(wj1.pid, daemon.pid);
-  eq(wj1.version, '1.0.1');
+  eq(wj1.version, '1.1.0');
   check(/^[0-9a-f]{64}$/.test(wj1.assetSha256), 'O3: worker.json.assetSha256 64hex');
   eq(wj1.assetSha256, installedWorkerSha(s), 'O3: assetSha256 等于磁盘 worker.mjs SHA-256');
   eq(wj1.state, 'idle');
@@ -1142,7 +1147,7 @@ test('16 stale 锁清理: worker.lock 指向已退出 pid → 自动清理并成
   const deadPid = shortRes.pid;
   await waitPidDead(deadPid, 2000);
   check(!isPidAlive(deadPid), '短命子进程 pid 应已不存活');
-  writeJson(stationDir(s, 'worker.lock'), { pid: deadPid, startedAt: new Date().toISOString(), nodeId: s.cfg.nodeId, version: '1.0.1' });
+  writeJson(stationDir(s, 'worker.lock'), { pid: deadPid, startedAt: new Date().toISOString(), nodeId: s.cfg.nodeId, version: '1.1.0' });
   const task = makeTask('stask_verify_stalelock_0001', 'MODE=success\n过期锁清理');
   enqueueTask(s, task);
   const res = await runWorkerOnce(s);
@@ -1223,7 +1228,7 @@ test('19 O1 预置 2500 文件大 workspace: 不阻止 DSH 执行；completed/�
   eq(ob.replyText, ' \n最终答复：第一行\n第二行 —— 保留原样。\t \n', 'replyText 原样保留');
   eq(ob.artifacts, []);
   eq(ob.artifactsWarning, '产物清单未生成：工作区文件数量超过上限');
-  eq(ob.workerVersion, '1.0.1');
+  eq(ob.workerVersion, '1.1.0');
   check(!('error' in ob), '成功 outbox 不得含 error');
   check(!('error' in readJson(statePath(s, task.taskId))), '成功 state 不得含 error');
 
@@ -1233,6 +1238,12 @@ test('19 O1 预置 2500 文件大 workspace: 不阻止 DSH 执行；completed/�
   eq(st.artifactsWarning, '产物清单未生成：工作区文件数量超过上限');
   check(!exists(stationDir(s, 'state', `${task.taskId}.claimed`)), 'Y-02: 超限场景终态后 .claimed 仍清理');
   check(exists(path.join(s.workspaceDir, 'pre-dir-4', 'f-499.txt')), 'workspace 原有文件未被破坏');
+  const wj19 = readWorkerJson(s);
+  check(wj19.workspace && typeof wj19.workspace === 'object', '超限时 worker.json 仍带 workspace 摘要');
+  eq(wj19.workspace.overLimit, true, 'worker.json.workspace.overLimit=true');
+  eq(wj19.workspace.truncated, true, 'worker.json.workspace.truncated=true（计数到上限+1 即停）');
+  eq(wj19.workspace.count, 2001, 'worker.json.workspace.count 截断在 limit+1');
+  eq(wj19.workspace.limit, 2000, 'worker.json.workspace.limit=2000');
 });
 
 test('20 O1 执行中 fake DSH 新建 2500 文件: completed/完整 replyText 不丢，artifacts=[] + artifactsWarning', async () => {
@@ -1333,7 +1344,7 @@ test('22 O3 资产可识别/受控升级: assetSha256=磁盘哈希且旧实例�
   const s = createStation('o3-assets', { heartbeatIntervalMs: 80, pollIntervalMs: 40 });
   const daemon1 = launchWorker(s, ['--root', s.root]);
   const wj1 = await waitFor(() => (exists(stationDir(s, 'state', 'worker.json')) ? readWorkerJson(s) : null), { timeoutMs: 6000, label: 'O3 初始 worker.json' });
-  eq(wj1.version, '1.0.1');
+  eq(wj1.version, '1.1.0');
   check(/^[0-9a-f]{64}$/.test(wj1.assetSha256), 'assetSha256 必须为 64 位小写 hex');
   const hash1 = installedWorkerSha(s);
   eq(wj1.assetSha256, hash1, 'assetSha256 必须等于磁盘 worker.mjs SHA-256');
@@ -1369,7 +1380,7 @@ test('22 O3 资产可识别/受控升级: assetSha256=磁盘哈希且旧实例�
     const wj = readWorkerJson(s);
     return wj.pid === daemon2.pid ? wj : null;
   }, { timeoutMs: 8000, label: 'O3 新实例 worker.json' });
-  eq(wj2.version, '1.0.1');
+  eq(wj2.version, '1.1.0');
   eq(wj2.assetSha256, hash2, '新实例 assetSha256 应等于修改后的磁盘 worker.mjs hash');
   check(wj2.assetSha256 !== hash1, '新实例哈希应与旧值不同');
   const hb2 = wj2.heartbeatAt;
@@ -1406,7 +1417,7 @@ test('23 O4 PID 复用: 锁指向存活无关进程（当前验证进程）→ �
   const lockPath = stationDir(s, 'worker.lock');
 
   // 存活但与本 root worker 无关的进程：当前验证进程（node verify-v32-station-worker.mjs）。
-  writeJson(lockPath, { pid: process.pid, startedAt: new Date().toISOString(), nodeId: s.cfg.nodeId, version: '1.0.1' });
+  writeJson(lockPath, { pid: process.pid, startedAt: new Date().toISOString(), nodeId: s.cfg.nodeId, version: '1.1.0' });
   const task1 = makeTask('stask_verify_o4reuse_0001', 'MODE=success\nPID 复用接管');
   enqueueTask(s, task1);
   const res1 = await runWorkerOnce(s, { timeoutMs: 25000 });
@@ -1575,6 +1586,90 @@ test('25 childPid 身份核验: 仅创建时间+命令特征匹配才杀；PID �
   check(Array.isArray(real.tokens) && real.tokens.length > 0, 'tokens non-empty');
   const cmdline = real.tokens.join(' ').toLowerCase();
   check(cmdline.includes('node') || cmdline.includes('electron') || cmdline.includes('deepseek') || cmdline.includes('verify-v32-station-worker'), `current process command line tokens: ${cmdline.slice(0, 300)}`);
+});
+
+test('26 workspace 摘要预检: inspectWorkspace 与快照同口径、到上限+1 即停、不哈希；snapshotIgnoredDirs 校验与默认集兼容', async () => {
+  const m = await import(pathToFileURL(WORKER_SRC).href);
+  const dir = fs.mkdtempSync(path.join(TEMP_BASE, 'inspect-'));
+  fs.mkdirSync(path.join(dir, 'notes', 'deep'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'a');
+  fs.writeFileSync(path.join(dir, 'notes', 'b.txt'), 'b');
+  fs.writeFileSync(path.join(dir, 'notes', 'deep', 'c.txt'), 'c');
+  fs.mkdirSync(path.join(dir, 'node_modules', 'pkg'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'node_modules', 'pkg', 'x.js'), 'x');
+  fs.mkdirSync(path.join(dir, '.git'), { recursive: true });
+  fs.writeFileSync(path.join(dir, '.git', 'HEAD'), 'x');
+  fs.mkdirSync(path.join(dir, 'DIST'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'DIST', 'o.js'), 'o');
+
+  const small = m.inspectWorkspace(dir, { maxFiles: 2 });
+  eq(small.count, 3, 'count 到 limit+1 即停');
+  eq(small.limit, 2);
+  eq(small.overLimit, true);
+  eq(small.truncated, true);
+  check(small.ignoredDirs.includes('node_modules') && small.ignoredDirs.includes('.git'), '摘要报告生效忽略集');
+  check(Number.isFinite(Date.parse(small.checkedAt)), 'checkedAt ISO');
+  const all = m.inspectWorkspace(dir, { maxFiles: 2000 });
+  eq(all.count, 3, '默认忽略集（大小写不敏感）排除 node_modules/.git/DIST');
+  eq(all.overLimit, false);
+  eq(all.truncated, false);
+  const snap = await m.snapshotWorkspace(dir, { maxFiles: 2000 });
+  eq([...snap.keys()].sort(), ['a.txt', 'notes/b.txt', 'notes/deep/c.txt'], 'inspect 与 snapshot 的普通文件口径一致');
+  let limitErr = null;
+  try { await m.snapshotWorkspace(dir, { maxFiles: 2 }); } catch (error) { limitErr = error; }
+  eq(limitErr && limitErr.code, 'WORKSPACE_SNAPSHOT_LIMIT', '超限时 snapshot 仍抛 WORKSPACE_SNAPSHOT_LIMIT');
+  eq(limitErr && limitErr.message, '工作区普通文件数超过快照上限 2');
+
+  const s = createStation('inspect-config');
+  const cfgPath = stationDir(s, 'config.json');
+  const rawCfg = readJson(cfgPath);
+  const base = m.loadConfig(s.root);
+  check(base.snapshotIgnoredDirs.includes('node_modules') && base.snapshotIgnoredDirs.includes('__pycache__'), '默认忽略集不变');
+  check(!base.snapshotIgnoredDirs.includes('context'), '默认不忽略 context');
+  writeJson(cfgPath, { ...rawCfg, snapshotIgnoredDirs: ['context', 'cache/data', 'CONTEXT'] });
+  const withExtra = m.loadConfig(s.root);
+  eq(withExtra.snapshotIgnoredDirs.filter((d) => d === 'context').length, 1, '额外忽略目录去重小写');
+  check(withExtra.snapshotIgnoredDirs.includes('cache/data'), '多段忽略目录生效');
+  check(withExtra.snapshotIgnoredDirs.includes('node_modules'), '追加配置不替换默认集');
+  fs.mkdirSync(path.join(dir, 'context', 'repo'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'context', 'repo', 'f.txt'), 'f');
+  const ctxInspect = m.inspectWorkspace(dir, { maxFiles: 2000, ignoredDirs: withExtra.snapshotIgnoredDirs });
+  eq(ctxInspect.count, 3, 'snapshotIgnoredDirs 以相同口径跳过 context');
+  eq(ctxInspect.ignoredDirs.includes('context'), true);
+  const badConfigs = [['..'], ['a/../b'], ['C:\\temp'], ['/abs'], ['a//b'], [''], ['.'], Array.from({ length: 33 }, (_, i) => `d${i}`)];
+  for (const bad of badConfigs) {
+    writeJson(cfgPath, { ...rawCfg, snapshotIgnoredDirs: bad });
+    let threw = null;
+    try { m.loadConfig(s.root); } catch (error) { threw = error; }
+    check(threw && threw.code === 'WORKER_CONFIG_INVALID', `非法 snapshotIgnoredDirs 应拒绝：${JSON.stringify(bad).slice(0, 60)}`);
+  }
+});
+
+test('27 snapshotIgnoredDirs 集成: context 内 2500 文件被忽略时不触发快照上限/产物 warning；默认口径同目录仍超限', async () => {
+  const s = createStation('ignored-context', { snapshotIgnoredDirs: ['context'] });
+  const ctxDir = path.join(s.workspaceDir, 'context');
+  fs.mkdirSync(ctxDir, { recursive: true });
+  eq(await createBulkFiles(ctxDir, 'ctx', 2500), 2500, 'context 下预置 2500 文件');
+  const task = makeTask('stask_verify_ignored_0001', 'MODE=success\ncontext 为忽略目录');
+  enqueueTask(s, task);
+  const res = await runWorkerOnce(s, { timeoutMs: 40000 });
+  eq(res.code, 0, `忽略目录场景应正常退出 (stderr=${res.stderr.slice(0, 400)})`);
+  const ob = readJson(outboxPath(s, task.taskId));
+  eq(ob.status, 'completed');
+  eq(ob.replyText, ' \n最终答复：第一行\n第二行 —— 保留原样。\t \n');
+  check(!('artifactsWarning' in ob), '被忽略目录不计入快照，不应产生 artifactsWarning');
+  const wj = readWorkerJson(s);
+  check(wj.workspace && typeof wj.workspace === 'object', 'worker.json 含 workspace 摘要');
+  eq(wj.workspace.limit, 2000);
+  check(wj.workspace.count < 2000, `忽略 context 后计数应小于上限：${wj.workspace.count}`);
+  eq(wj.workspace.overLimit, false);
+  check(wj.workspace.ignoredDirs.includes('context'), '摘要列出额外忽略目录');
+
+  const m = await import(pathToFileURL(WORKER_SRC).href);
+  const defaultInspect = m.inspectWorkspace(s.workspaceDir, { maxFiles: 2000 });
+  eq(defaultInspect.overLimit, true, '默认配置不忽略 context（同目录仍超限）');
+  eq(defaultInspect.truncated, true);
+  eq(defaultInspect.count, 2001);
 });
 
 // ---------------------------------------------------------------------------
