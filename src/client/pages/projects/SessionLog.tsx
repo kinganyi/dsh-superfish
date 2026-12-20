@@ -6,6 +6,7 @@ import { Badge, ElectronicTrack4, StatusDot } from "../../components/Primitives.
 import { SfSelect } from "../../components/SfSelect.tsx";
 import { formatIso } from "../../utils/format.ts";
 import { Diver } from "../bots/Mariners.tsx";
+import { shortHostSessionId } from "../../../domain/session-membership.ts";
 import { streamStyles } from "./streamStyles.ts";
 import { groupProjectSessions } from "./sessionScope.ts";
 
@@ -35,6 +36,10 @@ export function SessionLog({ detail, bots, memberships, openSession, manage }: L
     [streams, sessions, memberships],
   );
   const botMap = useMemo(() => new Map(bots.map(b => [b.botId, b])), [bots]);
+  const boundSessionUids = useMemo(
+    () => new Set((memberships ?? []).filter((m) => m.status === "active" && m.sessionUid).map((m) => m.sessionUid as string)),
+    [memberships],
+  );
   return <div className="sf-streams">
     <style>{streamStyles}</style>
     {!streams.length && <div className="sf-stream-guide">
@@ -57,21 +62,23 @@ export function SessionLog({ detail, bots, memberships, openSession, manage }: L
       </div>
     </div>}
     {streams.map(stream => <StreamGroup key={stream.streamId} stream={stream}
-      sessions={byStream.get(stream.streamId) ?? []} bots={botMap} manage={manage} openSession={openSession} />)}
+      sessions={byStream.get(stream.streamId) ?? []} bots={botMap} manage={manage} openSession={openSession}
+      boundSessionUids={boundSessionUids} />)}
     {projectPm.length > 0 && <StreamGroup stream={null} variant="pm" title="项目级（PM）" sessions={projectPm}
-      bots={botMap} manage={manage} openSession={openSession} />}
+      bots={botMap} manage={manage} openSession={openSession} boundSessionUids={boundSessionUids} />}
     {unassigned.length > 0 && <StreamGroup stream={null} variant="unassigned" sessions={unassigned}
-      bots={botMap} manage={manage} openSession={openSession} />}
+      bots={botMap} manage={manage} openSession={openSession} boundSessionUids={boundSessionUids} />}
   </div>;
 }
 
-function StreamGroup({ stream, sessions, bots, manage, openSession, variant = "stream", title: titleOverride }: Pick<LogProps, "manage" | "openSession"> & {
+function StreamGroup({ stream, sessions, bots, manage, openSession, variant = "stream", title: titleOverride, boundSessionUids }: Pick<LogProps, "manage" | "openSession"> & {
   readonly stream: StreamDto | null;
   /** `pm` = derived 项目级（PM） group; `unassigned` = stream-less non-PM sessions. */
   readonly variant?: "stream" | "pm" | "unassigned";
   readonly title?: string;
   readonly sessions: readonly SessionDto[];
   readonly bots: ReadonlyMap<string, BotBriefDto>;
+  readonly boundSessionUids: ReadonlySet<string>;
 }): ReactNode {
   const [expanded, setExpanded] = useState(false);
   const [query, setQuery] = useState("");
@@ -138,7 +145,7 @@ function StreamGroup({ stream, sessions, bots, manage, openSession, variant = "s
         </div>
         {!list.length && <div className="sf-logempty" role="status">未找到匹配的会话</div>}
         {list.slice(0, limit).map(s => <SessionRow key={s.sessionUid} session={s}
-          bot={bots.get(s.botId)} openSession={openSession} />)}
+          bot={bots.get(s.botId)} openSession={openSession} bound={boundSessionUids.has(s.sessionUid)} />)}
         {limit < list.length && <button type="button" className="sf-btn sf-btn-ghost sf-more"
           onClick={() => setLimit(n => n + 12)}>查看更多 · 还剩 {list.length-limit} 个会话</button>}
       </>}
@@ -146,12 +153,14 @@ function StreamGroup({ stream, sessions, bots, manage, openSession, variant = "s
   </section>;
 }
 
-function SessionRow({ session: s, bot, openSession }: Pick<LogProps, "openSession"> & {
+function SessionRow({ session: s, bot, openSession, bound }: Pick<LogProps, "openSession"> & {
   readonly session: SessionDto;
   readonly bot?: BotBriefDto;
+  readonly bound: boolean;
 }): ReactNode {
   const [open, setOpen] = useState(false);
-  const title = s.title || "未命名会话 · " + s.sessionId.slice(0, 8);
+  const shortId = shortHostSessionId(s.sessionId);
+  const title = s.title || "未命名会话";
   const tl = s.timelineSummary;
   const meta = SESSION_STATUS_META[s.status];
   return <div className="sf-logitem">
@@ -159,7 +168,11 @@ function SessionRow({ session: s, bot, openSession }: Pick<LogProps, "openSessio
       <ChevronRightIcon rotated={open} />
       {bot ? <Diver bot={bot} size={32}/> : <Glyph name="bots" size={24}/>}
       <span className="sf-loglabel">
-        <strong title={title}>{title}</strong>
+        <span className="sf-logtitleline" style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+          <strong title={`${title}${shortId ? " · #" + shortId : ""} · ${s.sessionId}`}>{title}</strong>
+          {shortId && <span className="sf-mono" title={s.sessionId} style={{ fontSize: 11, color: "var(--sf-ink-3)" }}>#{shortId}</span>}
+          {!bound && <Badge tone="neutral">普通会话 · 未绑定岗位</Badge>}
+        </span>
         <small><span title={s.botName}>{s.botName}</span>
           <span>{tl && tl.totalLeaves ? `完成 ${tl.parts.done.leaves}/${tl.totalLeaves}（${Math.round(tl.progress * 100)}%）` : "暂无任务"}</span>
         </small>

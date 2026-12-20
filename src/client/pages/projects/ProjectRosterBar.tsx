@@ -23,10 +23,19 @@ import {
   type SessionDto,
   type StreamDto,
 } from "../../api.ts";
-import { Badge, StatusDot } from "../../components/Primitives.tsx";
+import { Badge, SfConfirmAction, StatusDot } from "../../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
 import { PROJECT_ROLE_META } from "../../i18n-labels.ts";
-import { deriveRosterRowView } from "./rosterView.ts";
+import { shortHostSessionId } from "../../../domain/session-membership.ts";
+import {
+  deriveRebindCandidateView,
+  deriveRosterRowView,
+  deriveSessionBinding,
+  describeSeatReplacement,
+  findOccupiedSeat,
+  sessionOptionHint,
+  sessionOptionLabel,
+} from "./rosterView.ts";
 
 const ROLE_ORDER: Readonly<Record<ProjectMemberRole, number>> = {
   pm: 0,
@@ -34,11 +43,16 @@ const ROLE_ORDER: Readonly<Record<ProjectMemberRole, number>> = {
   worker: 2,
 };
 
-const ROLE_OPTIONS: readonly SfSelectOption<ProjectMemberRole>[] = [
+const ROLE_OPTIONS: readonly SfSelectOption<ProjectMemberRole | "">[] = [
+  { value: "", label: "请选择岗位角色…" },
   { value: "pm", label: "项目经理", hint: "统筹项目，自动加入推进组" },
   { value: "leader", label: "工作线负责人", hint: "负责指定工作线，自动加入推进组" },
   { value: "worker", label: "执行成员", hint: "一线执行岗位 · 可指定工作线" },
 ];
+
+/** Shown before a second confirmation whenever a rebind replaces the currently bound session. */
+export const REBIND_IMPACT_NOTICE =
+  "改绑后将更新会话名称。旧会话将退役并归档；岗位的运行位置保留在该席位（若为远程驻点则新会话继承该运行位置）。";
 
 const rosterStyles = `
 .sf-roster-wrap { container-type:inline-size; display:flex; flex-direction:column; gap:6px; min-width:0; }
@@ -56,6 +70,7 @@ const rosterStyles = `
 .sf-roster-link:hover { color:var(--sf-ink); }
 .sf-roster-session { grid-area:session; display:flex; flex-direction:column; align-items:flex-start; gap:2px; }
 .sf-roster-session-title { font-size:13px; font-weight:600; color:var(--sf-ink); max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.sf-roster-session-code { font-size:11px; color:var(--sf-ink-3); }
 .sf-roster-row[data-unbound=true] .sf-roster-session-title { color:var(--sf-warn); }
 .sf-roster-status { display:inline-flex; align-items:center; gap:4px; font-size:12px; color:var(--sf-ink-3); max-width:100%; }
 .sf-roster-status[data-tone=danger] { color:var(--sf-danger); }
@@ -66,6 +81,7 @@ const rosterStyles = `
 .sf-roster-panel { grid-column:1 / -1; display:flex; gap:6px; flex-wrap:wrap; align-items:center; padding:8px 9px; border-radius:8px; background:var(--sf-bg); border:1px solid var(--sf-border); min-width:0; }
 .sf-roster-panel input { flex:1; min-width:150px; }
 .sf-roster-warn { flex-basis:100%; font-size:12px; color:var(--sf-ink-3); line-height:1.55; }
+.sf-roster-replace-warn { color:var(--sf-warn); font-weight:600; }
 .sf-roster-assign { display:flex; gap:8px; flex-wrap:wrap; align-items:flex-end; padding:9px 11px; border-radius:9px; background:var(--sf-bg); border:1px solid var(--sf-border); }
 .sf-roster-field { display:flex; flex-direction:column; gap:3px; font-size:12px; color:var(--sf-ink-2); min-width:0; }
 .sf-roster-field > span { font-weight:600; }
@@ -79,16 +95,6 @@ const rosterStyles = `
 }
 `;
 
-function sessionOptionLabel(s: SessionDto): string {
-  const title = s.title?.trim() || s.sessionId.slice(0, 18);
-  return `${title} · ${s.status}`;
-}
-
-function sessionOptionHint(s: SessionDto): string {
-  const proj = s.projectKey ? `项目 ${s.projectKey}` : "未归属项目";
-  return `${s.botName} · ${proj} · ${s.sessionId.slice(0, 20)}`;
-}
-
 export function ProjectRosterBar(props: {
   readonly projectKey: string;
   readonly memberships: readonly ProjectMembershipDto[];
@@ -101,7 +107,7 @@ export function ProjectRosterBar(props: {
   readonly onNotice: (msg: string) => void;
 }): ReactNode {
   const [assigning, setAssigning] = useState<boolean>(false);
-  const [roleDraft, setRoleDraft] = useState<ProjectMemberRole>("pm");
+  const [roleDraft, setRoleDraft] = useState<ProjectMemberRole | "">("");
   const [botIdDraft, setBotIdDraft] = useState<string>("");
   const [streamIdDraft, setStreamIdDraft] = useState<string>("");
   const [existingSessionUid, setExistingSessionUid] = useState<string>("");
@@ -121,7 +127,7 @@ export function ProjectRosterBar(props: {
 
   useEffect(() => {
     setAssigning(false);
-    setRoleDraft("pm");
+    setRoleDraft("");
     setBotIdDraft("");
     setStreamIdDraft("");
     setExistingSessionUid("");
@@ -178,13 +184,19 @@ export function ProjectRosterBar(props: {
     ];
     return [
       ...base,
-      ...sessionsForAssignBot.map((s) => ({
-        value: s.sessionUid,
-        label: sessionOptionLabel(s),
-        hint: sessionOptionHint(s),
-      })),
+      ...sessionsForAssignBot.map((s) => {
+        const binding = deriveSessionBinding(s.sessionUid, props.memberships);
+        return {
+          value: s.sessionUid,
+          label: sessionOptionLabel(s),
+          hint: binding.bound
+            ? `${binding.label} · 已绑定其他岗位，不可选 · ${sessionOptionHint(s)}`
+            : sessionOptionHint(s, props.memberships),
+          disabled: binding.bound,
+        };
+      }),
     ];
-  }, [botIdDraft, sessionsForAssignBot]);
+  }, [botIdDraft, sessionsForAssignBot, props.memberships]);
 
   const streamOptions: SfSelectOption[] = useMemo(() => {
     const base: SfSelectOption[] =
@@ -202,13 +214,23 @@ export function ProjectRosterBar(props: {
   }, [activeStreams, roleDraft]);
 
   const canSubmitAssign =
-    Boolean(botIdDraft)
+    Boolean(roleDraft)
+    && Boolean(botIdDraft)
     && Boolean(sessionTitleDraft.trim())
     && (roleDraft !== "leader" || Boolean(streamIdDraft))
     && !submittingAssign;
 
+  const slotOccupant = useMemo(
+    () => findOccupiedSeat(props.memberships, { role: roleDraft, streamId: streamIdDraft, botId: botIdDraft }),
+    [props.memberships, roleDraft, streamIdDraft, botIdDraft],
+  );
+  const replacementApplies = Boolean(
+    slotOccupant && (!existingSessionUid || existingSessionUid !== slotOccupant.sessionUid),
+  );
+
   const handleAssign = async (): Promise<void> => {
-    if (!canSubmitAssign) return;
+    if (!canSubmitAssign || !roleDraft) return;
+    const role = roleDraft;
     setSubmittingAssign(true);
     const bindingExisting = existingSessionUid.length > 0;
     const title = sessionTitleDraft.trim();
@@ -226,9 +248,9 @@ export function ProjectRosterBar(props: {
     }>(
       `/projects/${encodeURIComponent(props.projectKey)}/memberships`,
       jsonRequestInit({
-        role: roleDraft,
+        role,
         botId: botIdDraft,
-        streamId: roleDraft === "pm" ? null : (streamIdDraft || null),
+        streamId: role === "pm" ? null : (streamIdDraft || null),
         sessionTitle: title,
         ...(bindingExisting ? { sessionUid: existingSessionUid } : {}),
       }),
@@ -238,7 +260,7 @@ export function ProjectRosterBar(props: {
       props.onError({ code: res.code, message: `指派项目岗位失败：${res.message}` });
       return;
     }
-    const roleLabel = PROJECT_ROLE_META[roleDraft]?.label ?? "项目成员";
+    const roleLabel = PROJECT_ROLE_META[role]?.label ?? "项目成员";
     if (bindingExisting) {
       props.onNotice(`已指派${roleLabel}岗位并绑定已有会话「${res.data.bind?.title ?? title}」`);
     } else if (res.data.spawn?.ok) {
@@ -247,7 +269,7 @@ export function ProjectRosterBar(props: {
       props.onNotice(`已指派${roleLabel}岗位并绑定会话「${title}」`);
     }
     setAssigning(false);
-    setRoleDraft("pm");
+    setRoleDraft("");
     setBotIdDraft("");
     setStreamIdDraft("");
     setExistingSessionUid("");
@@ -335,7 +357,11 @@ export function ProjectRosterBar(props: {
     setRebindId(null);
     setRebindDraft("");
     setRebindTitleDraft("");
-    props.onNotice(`已把「${m.botName}」的${PROJECT_ROLE_META[m.role]?.label ?? "项目"}岗位改绑到所选会话「${title}」`);
+    const roleLabel = PROJECT_ROLE_META[m.role]?.label ?? "项目";
+    const replaced = Boolean(m.sessionUid && m.sessionUid !== rebindDraft);
+    props.onNotice(replaced
+      ? `已把「${m.botName}」的${roleLabel}岗位改绑到所选会话「${title}」；旧会话已退役并归档，席位运行位置保留`
+      : `已把「${m.botName}」的${roleLabel}岗位改绑到所选会话「${title}」`);
     await props.onChanged();
   };
 
@@ -444,7 +470,7 @@ export function ProjectRosterBar(props: {
               style={{ minWidth: 148 }}
             />
           </label>
-          {roleDraft !== "pm" && (
+          {roleDraft && roleDraft !== "pm" && (
             <label className="sf-roster-field">
               <span>{roleDraft === "leader" ? "工作线（必填）" : "工作线（可选）"}</span>
               <SfSelect
@@ -472,12 +498,19 @@ export function ProjectRosterBar(props: {
               style={{ minWidth: 200 }}
             />
           </label>
+          {replacementApplies && slotOccupant && (
+            <div className="sf-roster-warn sf-roster-replace-warn" role="alert">
+              {describeSeatReplacement(slotOccupant)}
+            </div>
+          )}
           <button
             type="button"
             className="sf-btn sf-btn-primary"
             disabled={!canSubmitAssign}
             title={
-              !botIdDraft
+              !roleDraft
+                ? "请选择岗位角色"
+                : !botIdDraft
                 ? "请先选择 BOT"
                 : !sessionTitleDraft.trim()
                   ? "请填写会话名"
@@ -520,11 +553,15 @@ export function ProjectRosterBar(props: {
                   value: "",
                   label: candidates.length > 0 ? "请选择要绑定的已有会话…" : "暂无可绑定的会话",
                 },
-                ...candidates.map((s) => ({
-                  value: s.sessionUid,
-                  label: sessionOptionLabel(s),
-                  hint: s.sessionUid === m.sessionUid ? `当前绑定 · ${sessionOptionHint(s)}` : sessionOptionHint(s),
-                })),
+                ...candidates.map((s) => {
+                  const candidate = deriveRebindCandidateView(s, m, props.memberships);
+                  return {
+                    value: s.sessionUid,
+                    label: sessionOptionLabel(s),
+                    hint: candidate.hint,
+                    disabled: candidate.disabled,
+                  };
+                }),
               ];
 
               return (
@@ -563,10 +600,17 @@ export function ProjectRosterBar(props: {
                   <div className="sf-roster-c sf-roster-session">
                     <span
                       className="sf-roster-session-title"
-                      title={m.sessionTitle?.trim() || view.sessionLabel}
+                      title={view.sessionShortId
+                        ? `${m.sessionTitle?.trim() || view.sessionLabel} · #${view.sessionShortId}${m.hostSessionId ? ` · ${m.hostSessionId}` : ""}`
+                        : (m.sessionTitle?.trim() || view.sessionLabel)}
                     >
                       {view.sessionLabel}
                     </span>
+                    {view.sessionShortId && (
+                      <span className="sf-roster-session-code sf-mono" title={m.hostSessionId ?? undefined}>
+                        #{view.sessionShortId}
+                      </span>
+                    )}
                     <span className="sf-roster-status" data-tone={view.sessionTone}>
                       <StatusDot tone={view.sessionTone} />
                       {view.sessionStatusLabel}
@@ -691,9 +735,11 @@ export function ProjectRosterBar(props: {
                         value={rebindDraft}
                         options={rebindOptions}
                         onChange={(v) => {
-                          setRebindDraft(v);
                           const picked = candidates.find((s) => s.sessionUid === v);
-                          setRebindTitleDraft(picked?.title?.trim() || "");
+                          if (!picked) return;
+                          if (deriveRebindCandidateView(picked, m, props.memberships).disabled) return;
+                          setRebindDraft(v);
+                          setRebindTitleDraft(picked.title?.trim() || "");
                         }}
                         disabled={candidates.length === 0}
                         style={{ minWidth: 200, flex: 1 }}
@@ -706,14 +752,14 @@ export function ProjectRosterBar(props: {
                         maxLength={120}
                         onChange={(e) => setRebindTitleDraft(e.target.value)}
                       />
-                      <button
-                        type="button"
-                        className="sf-btn sf-btn-primary sf-btn-sm"
+                      <SfConfirmAction
+                        label="确认改绑"
+                        confirmLabel="确认改绑并退役旧会话"
+                        busyLabel="改绑中…"
+                        busy={isBinding}
                         disabled={!rebindDraft || !rebindTitleDraft.trim() || isBinding}
-                        onClick={() => void handleRebind(m)}
-                      >
-                        <BusyLabel busy={isBinding} pending="改绑中…">确认改绑</BusyLabel>
-                      </button>
+                        onConfirm={() => handleRebind(m)}
+                      />
                       <button
                         type="button"
                         className="sf-btn sf-btn-ghost sf-btn-sm"
@@ -725,8 +771,15 @@ export function ProjectRosterBar(props: {
                       >
                         取消
                       </button>
-                      <div className="sf-roster-warn">
-                        改绑后将更新会话名称，原空闲会话将自动解绑。
+                      <div className="sf-roster-warn" role="note">
+                        {rebindDraft === (m.sessionUid ?? "")
+                          ? "当前会话未更换：确认后仅更新会话名称，不退役会话，运行位置不变。"
+                          : (
+                            <>
+                              {REBIND_IMPACT_NOTICE}
+                              {m.hostSessionId && ` 当前绑定旧会话 #${shortHostSessionId(m.hostSessionId)}。`}
+                            </>
+                          )}
                       </div>
                     </div>
                   )}
