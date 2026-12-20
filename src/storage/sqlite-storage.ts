@@ -1116,7 +1116,7 @@ const SAME_NAME_FORWARDS = {
   ],
   m5Stations: [
     "listRuntimeNodes", "getRuntimeNode", "insertRuntimeNode",
-    "updateRuntimeNodeRow", "recordRuntimeNodeProbe", "deleteRuntimeNodeRow",
+    "updateRuntimeNodeRow", "recordRuntimeNodeProbe", "cacheRuntimeNodeWorkerState", "deleteRuntimeNodeRow",
     "countActiveMembershipsForRuntimeNode", "countActiveStationTasksForNode", "setMembershipRuntimeNode",
     "getMembershipRuntimeNode", "createStationTaskRow", "findStationTaskByRoomMembership",
     "getStationTask", "listStationTasks", "listActiveStationTasks",

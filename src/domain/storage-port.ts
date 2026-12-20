@@ -1292,6 +1292,8 @@ export interface StoragePort {
     },
   ): RuntimeNodeView | null;
   recordRuntimeNodeProbe(nodeId: string, update: NormalizedRuntimeNodeProbe): RuntimeNodeView | null;
+  /** Narrow cache write: only worker_state_json + updated_at (relay status snapshot). */
+  cacheRuntimeNodeWorkerState(nodeId: string, workerState: Record<string, unknown>): RuntimeNodeView | null;
   deleteRuntimeNodeRow(nodeId: string): boolean;
   /** Active project member sessions currently bound to this runtime node. */
   countActiveMembershipsForRuntimeNode(nodeId: string): number;

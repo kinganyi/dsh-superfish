@@ -97,6 +97,51 @@ export function canTransitionStationTask(from: StationTaskStatus, to: StationTas
 
 // ── Views ────────────────────────────────────────────────────────────────────
 
+/**
+ * Worker-provided workspace snapshot summary (dirent-only precheck). All fields are optional
+ * on older workers (1.0.x): host code must tolerate their absence and never block a task on it.
+ */
+export interface StationWorkerWorkspaceSummary {
+  /** Ordinary files counted with the same ignore/depth rules as snapshotWorkspace; capped at limit+1. */
+  readonly count: number;
+  /** MAX_SNAPSHOT_FILES at the time of inspection (2000 for worker 1.1.x). */
+  readonly limit: number;
+  /** True when count > limit (snapshot would be skipped; execution still continues). */
+  readonly overLimit: boolean;
+  /** True when counting stopped at limit+1 (count is a lower bound, not the full file total). */
+  readonly truncated: boolean;
+  readonly ignoredDirs?: readonly string[];
+  readonly checkedAt?: string;
+}
+
+/** Whitelisted workspace summary accepted from untrusted remote JSON (numbers/strings bounded). */
+export function normalizeStationWorkspaceSummary(raw: unknown): StationWorkerWorkspaceSummary | undefined {
+  if (!isPlainObject(raw)) return undefined;
+  const count = raw.count;
+  const limit = raw.limit;
+  if (typeof count !== "number" || !Number.isFinite(count) || count < 0) return undefined;
+  if (typeof limit !== "number" || !Number.isFinite(limit) || limit < 1) return undefined;
+  const out: {
+    -readonly [K in keyof StationWorkerWorkspaceSummary]: StationWorkerWorkspaceSummary[K];
+  } = {
+    count: Math.min(1_000_000_000, Math.trunc(count)),
+    limit: Math.min(1_000_000_000, Math.trunc(limit)),
+    overLimit: raw.overLimit === true,
+    truncated: raw.truncated === true,
+  };
+  if (Array.isArray(raw.ignoredDirs)) {
+    const dirs = raw.ignoredDirs
+      .filter((d): d is string => typeof d === "string" && d.trim().length > 0)
+      .slice(0, 32)
+      .map((d) => d.trim().slice(0, 120));
+    if (dirs.length > 0) out.ignoredDirs = dirs;
+  }
+  if (typeof raw.checkedAt === "string" && raw.checkedAt.trim().length > 0) {
+    out.checkedAt = raw.checkedAt.trim().slice(0, 64);
+  }
+  return out;
+}
+
 export interface RuntimeNodeView {
   readonly nodeId: string;
   readonly name: string;
@@ -219,6 +264,86 @@ export interface RecordRuntimeNodeProbeInput {
   readonly dshHome?: string;
   readonly workerState?: Record<string, unknown>;
   readonly lastInitAt?: string | null;
+}
+
+/** Minimum spacing for rewriting the cached worker snapshot while heartbeatAt is unchanged. */
+export const STATION_WORKER_STATE_CACHE_MIN_INTERVAL_MS = 30_000;
+
+/**
+ * Narrow worker-state cache input (from `Invoke-Status.worker` / probe / initialize). Only
+ * `worker_state_json` is affected; probe status fields are deliberately absent.
+ */
+export interface RuntimeNodeWorkerStateCacheInput {
+  readonly exists?: boolean;
+  readonly alive?: boolean;
+  readonly fresh?: boolean;
+  readonly stale?: boolean;
+  readonly pid?: number | null;
+  readonly heartbeatAt?: string | null;
+  readonly version?: string;
+  /** Worker phase string from worker.json (idle / running / stopping ...), not the summary object. */
+  readonly state?: string;
+  readonly workspace?: Record<string, unknown>;
+  readonly checkedAt?: string;
+  readonly source?: string;
+}
+
+export interface NormalizedRuntimeNodeWorkerStateCache {
+  readonly exists?: boolean;
+  readonly alive?: boolean;
+  readonly fresh?: boolean;
+  readonly stale?: boolean;
+  readonly pid?: number | null;
+  readonly heartbeatAt?: string | null;
+  readonly version?: string;
+  readonly state?: string;
+  readonly workspace?: StationWorkerWorkspaceSummary;
+  readonly checkedAt?: string;
+  readonly source?: string;
+}
+
+/** Whitelist + bound the cache patch; unknown fields are ignored, malformed known fields rejected. */
+export function normalizeRuntimeNodeWorkerStateCacheInput(
+  raw: unknown,
+): StationValidationResult<NormalizedRuntimeNodeWorkerStateCache> {
+  if (!isPlainObject(raw)) return badValue("INVALID_WORKER_STATE_CACHE", "workerState 缓存必须是对象");
+  const out: { -readonly [K in keyof NormalizedRuntimeNodeWorkerStateCache]: NormalizedRuntimeNodeWorkerStateCache[K] } = {};
+  for (const key of ["exists", "alive", "fresh", "stale"] as const) {
+    const value = raw[key];
+    if (value === undefined) continue;
+    if (typeof value !== "boolean") return badValue("INVALID_WORKER_STATE_CACHE", `${key} 必须是布尔值`);
+    out[key] = value;
+  }
+  if (raw.pid !== undefined) {
+    if (raw.pid !== null && (typeof raw.pid !== "number" || !Number.isInteger(raw.pid) || raw.pid < 0 || raw.pid > 1_000_000_000)) {
+      return badValue("INVALID_WORKER_STATE_CACHE", "pid 必须是非负整数或 null");
+    }
+    out.pid = raw.pid;
+  }
+  if (raw.heartbeatAt !== undefined) {
+    if (raw.heartbeatAt !== null && (typeof raw.heartbeatAt !== "string" || raw.heartbeatAt.length > 64)) {
+      return badValue("INVALID_WORKER_STATE_CACHE", "heartbeatAt 必须是时间戳字符串或 null");
+    }
+    out.heartbeatAt = raw.heartbeatAt === null ? null : raw.heartbeatAt.trim();
+  }
+  const stringFields: ReadonlyArray<readonly [keyof NormalizedRuntimeNodeWorkerStateCache, number]> = [
+    ["version", 64],
+    ["state", 32],
+    ["checkedAt", 64],
+    ["source", 32],
+  ];
+  for (const [key, max] of stringFields) {
+    const value = raw[key];
+    if (value === undefined) continue;
+    if (typeof value !== "string") return badValue("INVALID_WORKER_STATE_CACHE", `${String(key)} 必须是字符串`);
+    (out as Record<string, unknown>)[key] = value.trim().slice(0, max);
+  }
+  if (raw.workspace !== undefined) {
+    const ws = normalizeStationWorkspaceSummary(raw.workspace);
+    if (!ws) return badValue("INVALID_WORKER_STATE_CACHE", "workspace 摘要不合法");
+    out.workspace = ws;
+  }
+  return okValue(out);
 }
 
 export interface CreateStationTaskInput {
