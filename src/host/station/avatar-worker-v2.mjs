@@ -248,6 +248,7 @@ export function defaultConfig(workDir) {
     timeoutMs: 900_000,
     leaseTtlMs: 30_000,
     bridgeEnabled: true,
+    repairWorkspaceAclOnKill: true,
     bridgeMcpVersion: "1.0.0",
     mcpClientName: "@deepseek-ai/dsh-mcp-client",
     mcpClientVersion: "0.3.0-rc.4",
@@ -1813,6 +1814,40 @@ function classifyDshFailure(rr, requestedSessionId) {
   return "DSH_NOT_COMPLETED";
 }
 
+/**
+ * DSH's Windows workspace-write sandbox attaches temporary ACEs to the workspace directory; a
+ * forced cancellation can leave them behind. After a confirmed kill, restore ONLY the configured
+ * workspace root DACL to the exact configured SID allowlist (protected, no inherited ACEs), so the
+ * next fail-closed preflight sees the same station contract instead of being permanently poisoned.
+ * This never runs for killRefused/unknown-child outcomes (B2 lease remains held).
+ */
+export function repairWorkspaceAclAfterForcedKill(cfg, workDir) {
+  if (process.platform !== "win32" || cfg?.repairWorkspaceAclOnKill === false) return { attempted: false, ok: true, reason: "disabled_or_non_windows" };
+  const workRoot = path.resolve(String(workDir ?? ""));
+  const ws = path.resolve(String(cfg?.workspaceDir ?? ""));
+  const rel = path.relative(workRoot, ws);
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return { attempted: false, ok: false, reason: "WORKSPACE_UNSAFE" };
+  const sids = (Array.isArray(cfg?.allowedSids) ? cfg.allowedSids : [])
+    .map(String).filter((s) => /^S-1-\d+(?:-\d+){1,15}$/.test(s));
+  if (sids.length === 0) return { attempted: false, ok: false, reason: "NO_ALLOWED_SIDS" };
+  const ownerSid = sids.includes("S-1-5-32-544") ? "S-1-5-32-544" : sids[0];
+  const grants = sids.map((sid) => `*${sid}:(OI)(CI)F`);
+  const steps = [
+    ["icacls.exe", [ws, "/reset", "/Q"]],
+    ["icacls.exe", [ws, "/setowner", `*${ownerSid}`]],
+    ["icacls.exe", [ws, "/inheritance:r", "/grant:r", ...grants]],
+  ];
+  for (let stepIndex = 0; stepIndex < steps.length; stepIndex += 1) {
+    const [exe, args] = steps[stepIndex];
+    let r;
+    try { r = spawnSync(exe, args, { encoding: "utf8", windowsHide: true, timeout: 20_000 }); } catch (error) {
+      return { attempted: true, ok: false, reason: String(error?.message ?? error).slice(0, 200) };
+    }
+    if (!r || r.status !== 0) return { attempted: true, ok: false, reason: `icacls_step_${stepIndex + 1}_exit_${String(r?.status)}`.slice(0, 200) };
+  }
+  return { attempted: true, ok: true, allowedSidCount: sids.length, ownerSid };
+}
+
 export async function runWorkerJob(options) {
   const {
     workDir, endpointId, jobId,
@@ -2093,6 +2128,10 @@ export async function runWorkerJob(options) {
       reason = errorCode;
     }
     let bridgeInfo = { requests: [], manifest: null, manifestHash: null };
+    let workspaceAclRepair = null;
+    if ((rr.cancelled || rr.timedOut) && !rr.killRefused) {
+      workspaceAclRepair = repairWorkspaceAclAfterForcedKill(cfg, workDir);
+    }
     if (status === "completed") {
       try {
         bridgeInfo = inspectBridgeRequests({
@@ -2184,6 +2223,7 @@ export async function runWorkerJob(options) {
         bridgeManifestHash: bridgeInfo.manifestHash,
         bridgeManifest: bridgeInfo.manifest,
       } : {}),
+      ...(workspaceAclRepair ? { workspaceAclRepair } : {}),
       dsh: {
         exitCode,
         signal: rr.signal ?? null,

@@ -245,6 +245,7 @@ export class AvatarStationProvisioner {
         timeoutMs: input.timeoutMs ?? 900_000,
         leaseTtlMs: input.leaseTtlMs ?? 30_000,
         bridgeEnabled: true,
+        repairWorkspaceAclOnKill: true,
         bridgeMcpVersion: "1.0.0",
         mcpClientName: "@deepseek-ai/dsh-mcp-client",
         mcpClientVersion: mcpVersion,

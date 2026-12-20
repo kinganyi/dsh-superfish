@@ -805,6 +805,7 @@ function makeWorkerConfig(root: string, rig?: Rig) {
   const cfg: Record<string, unknown> = {
     ...worker.defaultConfig(root),
     allowedSids: [...V2_CAPS.allowedSids],
+    repairWorkspaceAclOnKill: false,
     ...(rig ? { answerTrust: { keys: rig.service.getAnswerTrustStore().keys } } : {}),
   };
   for (const dir of [String(cfg.dshHome), String(cfg.agentsHome), String(cfg.workspaceDir), join(root, "station", "bin")]) mkdirSync(dir, { recursive: true });
