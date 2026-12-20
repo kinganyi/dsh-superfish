@@ -110,6 +110,12 @@ export interface HumanGateSpec {
   readonly delegationRef?: string; readonly defaultActorId?: string; readonly denyReason?: string;
   /** Legacy callers that returned POLICY_DENIED silently on incomplete attribution pass false. */
   readonly auditIncompleteAttribution?: boolean;
+  /** Legacy compatibility: validate only actorId/recordedBy rather than all four slots. */
+  readonly legacyAttributionSlots?: boolean;
+  /** Legacy compatibility for gates that historically checked actorKind only; never use for new gates. */
+  readonly legacyKindOnly?: boolean;
+  /** Return the deny decision without writing an audit row, e.g. before a caller's fallback decision. */
+  readonly skipDenyAudit?: boolean;
 }
 
 export type HumanGateDecision =
@@ -145,30 +151,34 @@ export function assertHumanGate(
     delegationRef: gate.delegationRef ?? `human_gate:${gate.action}`,
     override: params.attribution,
   });
-  const attrCheck = validateAttributionEnvelope(attr, { requireAllFourSlots: true });
+  const attrCheck = validateAttributionEnvelope(attr, {
+    requireAllFourSlots: gate.legacyAttributionSlots !== true,
+  });
   const humanVerified = params.humanApprovalVerified === true;
   const denyCode = gate.denyCode ?? "HUMAN_GATE_REQUIRED";
   const deny = (code: string, message: string, auditReason: string): HumanGateDecision => {
-    sink.appendAudit({
-      actorKind: attr.actorKind, actorId: attr.actorId, action: gate.action,
-      targetKind: gate.targetKind, targetId: gate.targetId, decision: "deny", reason: auditReason,
-      traceId: nextId("trace"), onBehalfOf: attr.onBehalfOf, recordedBy: attr.recordedBy,
-      delegationRef: attr.delegationRef,
-    });
+    if (gate.skipDenyAudit !== true) {
+      sink.appendAudit({
+        actorKind: attr.actorKind, actorId: attr.actorId, action: gate.action,
+        targetKind: gate.targetKind, targetId: gate.targetId, decision: "deny", reason: auditReason,
+        traceId: nextId("trace"), onBehalfOf: attr.onBehalfOf, recordedBy: attr.recordedBy,
+        delegationRef: attr.delegationRef,
+      });
+    }
     return { ok: false, result: errResult(code, message) };
   };
   if (
     attr.actorKind !== "human"
     || humanVerified !== true
     || rawActorId.length === 0
-    || attr.recordedBy.startsWith("tool:")
-    || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)
+    || (gate.legacyKindOnly !== true
+      && (attr.recordedBy.startsWith("tool:") || NON_HUMAN_ACTOR_ID_RE.test(attr.actorId)))
   ) {
     return deny(denyCode, gate.denyMessage, gate.denyReason ?? gate.denyMessage);
   }
   if (!attrCheck.ok) {
     const reason = attrCheck.reason ?? "四格归属留痕校验失败";
-    if (gate.auditIncompleteAttribution === false) {
+    if (gate.auditIncompleteAttribution === false || gate.skipDenyAudit === true) {
       return { ok: false, result: errResult("POLICY_DENIED", reason) };
     }
     return deny("POLICY_DENIED", reason, `ATTRIBUTION_INCOMPLETE: ${reason}`);

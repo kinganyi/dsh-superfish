@@ -28,7 +28,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 | **领域内核** | `src/domain/**` | `SuperfishEngine` 聚合根（纯逻辑、零宿主依赖、零数据库构造）：BOT × 职能、项目治理、KR、巡检、记忆、语料、演化决策、两跳溯源、认知图谱 |
 | **存储** | `src/storage/**` | 唯一 `node:sqlite` 入口、三库迁移、目录锁、版本化文件原语、存储迁移、单写语料 Worker |
 
-领域层小 TCB：`src/domain/governance-kernel.ts`（≤400 行）集中 fail-closed 人门判定 `assertHumanGate`、四格归属校验/解析、策略输入归一化 `normalizePolicyInput`/`normalizePolicySubject`、受审控制事务 `runAuditedControlTx`（支持同一事务内多条有序事件与附加四格审计共享 `traceId`，审计 `eventId` 指向首条事件），以及 `hasPathTraversal`/`redactSecrets` 安全原语；`executors-policy.ts`、`path-utils.ts`、`events-hashchain.ts` 保留原路径 re-export，对外 API 不变。
+领域层小 TCB：`src/domain/governance-kernel.ts`（≤400 行）集中 fail-closed 人门判定 `assertHumanGate`、四格归属校验/解析、策略输入归一化 `normalizePolicyInput`/`normalizePolicySubject`、受审控制事务 `runAuditedControlTx`（支持同一事务内多条有序事件与附加四格审计共享 `traceId`，审计 `eventId` 指向首条事件），以及 `hasPathTraversal`/`redactSecrets` 安全原语；`assertHumanGate` 另提供仅供既有兼容门显式使用的 `legacyAttributionSlots` / `legacyKindOnly` / `skipDenyAudit` 开关，默认路径仍要求显式验证、非 tool 来源、非人类身份前缀与四格齐全。`executors-policy.ts`、`path-utils.ts`、`events-hashchain.ts` 保留原路径 re-export，对外 API 不变。
 
 ### 2.1 五条硬边界（`scripts/boundary-check.mjs` 静态守卫）
 
@@ -216,7 +216,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 
 - **default-deny** 六层：能力授权、审批门、职能发布、记忆准入、内容外发、受控写。
 - **四格留痕**：任何有效放行裁决写齐 `actor` / `on_behalf_of` / `recorded_by` / `delegation_ref`，缺一即拒并写 `sf_audit`。
-- **小 TCB**：人门统一走 `governance-kernel.ts` 的 fail-closed `assertHumanGate`（缺失显式 `humanApprovalVerified`、非人类 provenance 或 `tool:` 通道一律拒并留 deny 审计）；受审控制写经 `runAuditedControlTx` 在一个 control 事务内落业务写入、哈希链事件与四格 allow 审计，任一步异常整体回滚。已迁入：KR 提案/定义审批/编辑/旧 KR 补审/交付提交·撤回·退回·验收·复验/退役·重开；职能发布·合并·回滚人门与 create/import/status/draft-edit/outcome 写口；记忆准入采纳/拒绝/snooze/AI 代理裁决、破坏性意向、项目根与工单结单、写作租约、设置与项目治理等控制事务。残余（语义不等价，保持原样）：`setFunctionStatus` 熔断解冻与 `createFunction`/`importFunctionPackage` 的六层 policy 校验、`submitKeyResultDelivery`/`withdrawKeyResultDelivery` 的 owner 校验、`adoptEvolutionProposal`/`delegateEvolutionProposalToAi`/`decideDestructiveIntent`/`forgetMemory` 等保留各自的兼容默认（隐式 human 或专用拒绝码/静默四格拒），以及未列入本轮的非治理普通写口。
+- **小 TCB**：人门统一走 `governance-kernel.ts` 的 fail-closed `assertHumanGate`（缺失显式 `humanApprovalVerified`、非人类 provenance 或 `tool:` 通道一律拒并留 deny 审计）；受审控制写经 `runAuditedControlTx` 在一个 control 事务内落业务写入、哈希链事件与四格 allow 审计，任一步异常整体回滚。已迁入：KR 提案/定义审批/编辑/旧 KR 补审/交付提交·撤回·退回·验收·复验/退役·重开；职能发布·合并·回滚人门与 create/import/status/draft-edit/outcome 写口；记忆准入采纳/拒绝/snooze/AI 代理裁决、破坏性意向、项目根与工单结单、写作租约、设置与项目治理等控制事务；本轮又迁入 `setFunctionStatus` 熔断解冻身份门与无修复修订拒绝审计、`submitKeyResultDelivery`/`withdrawKeyResultDelivery` 的 owner/原提交者分类与拒绝审计、`adoptEvolutionProposal`/`delegateEvolutionProposalToAi` 的默认 human 信任与专用拒绝码、`decideDestructiveIntent` 身份门与裁决+事件+审计事务、`forgetMemory` 的最终人类身份门、`unparkAiTask` 四格校验后的业务写入+事件+四格审计单事务；既有隐式 human/缺省格兼容语义由 kernel 的显式兼容开关承载，新门默认仍走严格四格与 provenance 校验。残余（语义不等价，保持原样）：`createFunction`/`importFunctionPackage` 及 `setFunctionStatus` 已发布分支的六层 policy 判定本体仍走 `evaluatePolicy`（显式 DENY 优先、Layer 5 文案与错误码 `POLICY_DENIED`、以及历史“显式 allow 策略 + `humanApprovalVerified:true` 的非人类放行”不因加人门而改变）；`forgetMemory`/`adoptEvolutionProposal` 的跨库业务提交仍在 control 审计事务之外（沿用既有 memory/control 分库边界）；其余未列入本轮的非治理普通写口保持原样。
 - **物理隔离**：工具层的引擎实例经 Proxy 白名单；`EngineForTools` 中不得出现含 `approve`/`reject` 的方法名（静态检查）；程序独占区（事件链、迁移、签字位）不暴露给 AI。
 - **OK 边界诚实**：六层权限是协议内治理边界，不宣称操作系统级隔离。
 
@@ -234,7 +234,7 @@ node scripts/verify-all.mjs         # 全量门禁（49 组验证脚本 × 2 + V
 - `verify-all.mjs` 的默认行为保持全量串行 fail-fast；局部回归用 `--only <id[,id]>`（套件名匹配双运行时，`@system`/`@electron` 精确限定）、`--from <id>`（在本次选择中续跑，含该门）、`--keep-going`（跑完并汇总全部失败，非零退出）、`--list`、`--out-dir`。每次运行写 `run-*.json|log` 与 `latest.*`，记录每门 `durationMs`、退出码、失败列表；子集通过明确标记 subset，`fullRun` 只在全选且双运行时实际跑完时为真。
 - 共享门禁含 `verify-all-selftest.mjs`，以假门注入证明参数解析、选择/续跑、fail-fast 与 keep-going 汇总、spawn 错误、每门计时和诚实标签；新增/删除套件须同步更新它的计数断言与本文件计数。
 - 验证脚本覆盖：存储与迁移、记忆与知识库、认知图谱、语料 v3、职能准入与记分卡、推进小组与路由、分析自动运行、Companion 存储与问答、巡检催办、KR 治理、花名册治理、知识库编辑等（`scripts/verify-*.mjs`）。
-- `tests/w3-governance-kernel.test.ts`（Vitest）直接覆盖小 TCB：归属信封、人门拒绝/审计、策略归一化等价矩阵、`runAuditedControlTx` 成功/空操作/异常回滚（含多事件、附加审计与后置审计失败整体回滚）、路径与脱敏原语，以及引擎 `createPolicy`/`revokePolicy`/`approveOutboundRequest` 与 KR/职能/记忆准入/破坏性意向等迁移入口的成功、拒绝（缺显式校验、非人类、`tool:`、四格缺格）和审计/事件字段等价；另含引擎级迁移事务的故障注入回滚用例。
+- `tests/w3-governance-kernel.test.ts`（Vitest）直接覆盖小 TCB：归属信封、人门拒绝/审计、策略归一化等价矩阵、`runAuditedControlTx` 成功/空操作/异常回滚（含多事件、附加审计与后置审计失败整体回滚）、路径与脱敏原语，以及引擎 `createPolicy`/`revokePolicy`/`approveOutboundRequest` 与 KR/职能/记忆准入/破坏性意向等迁移入口的成功、拒绝（缺显式校验、非人类、`tool:`、四格缺格）和审计/事件字段等价；另含引擎级迁移事务的故障注入回滚用例。`tests/w3-kernel-finish.test.ts` 覆盖 kernel 三个兼容开关，以及 `setFunctionStatus` 解冻/修复发布、KR owner/提交者分类、evolution 采纳与 AI 授权、破坏性裁决与遗忘、`unparkAiTask` 四格门与原子回滚，并锁定仍保留的 `createFunction`/`importFunctionPackage` 策略优先级与隐式 human 默认。
 - 确定性属性/失败注入门禁 `verify-property-matrix.mjs`：零外部依赖的固定种子伪随机 + 穷举矩阵，覆盖六层策略（归一化/拒绝优先/人门四格）、路径安全（绝对/UNC/`..`/Windows 边界）、委托与唤醒状态机（幂等/重放/非法迁移）、KR 多交付/退回/验收、记忆作用域隔离、`dsh-adapter` 自指/敏感过滤；6 组性质各自带正常对照，并在隔离副本中逐组注入单点变异要求必红（10 个变异体，不污染真实 worktree/DB）。
 - 验证走 Artifact Truth：主机符号从构建产物 `lib/index.js` 导入，纯客户端视图辅助与 worker/子进程存储原语从不发布的 `lib/test-exports.js`（非 `package.json#files`）导入；`verify-v26-perf` 的查询计划取生产 API 实际 prepare 的 SQL，不再手抄。
 - 测试在临时目录的隔离副本上运行，不读写生产数据。
