@@ -1,0 +1,418 @@
+/**
+ * M3 Context Injection Store — KV-Cache-safe InjectAssembler.
+ *
+ * Owns the MemoryCrud/FederatedSearch/VaultFs/CognitiveGraph-independent `assembleInjectContext`
+ * responsibility cut out of `M3MemoryVaultStore` (Wave-3 ADR-1 single-responsibility slice):
+ * scope-fair memory quota selection, scoped FTS + LIKE fallback retrieval, atomic `mem_access` /
+ * `access_count` / `mem_utility` logging, and static/dynamic prompt assembly.
+ *
+ * The facade (`M3MemoryVaultStore`) keeps the original method signature/return and delegates here,
+ * passing its private FTS union query + utility bump helpers as injected callbacks (no circular
+ * import back into the facade).
+ */
+import { nextId, nowIso } from "../domain/ids.ts";
+import type { InjectContextMode } from "../domain/memory-scope.ts";
+import { buildMatchPlan, type MatchPlan } from "../domain/search-provenance.ts";
+import {
+  buildKvCacheSafePrompt,
+  resolveInjectMemoryScopeLabel,
+  type InjectContextBundle,
+} from "../domain/vault-push.ts";
+import { inImmediateTx, type SqlDatabase } from "./sqlite-engine.ts";
+import { escapeLikePattern } from "./store-helpers.ts";
+import type { VersionedFileStore } from "./versioned-file-store.ts";
+
+export interface MemoryFtsUnionResult {
+  readonly entries: ReadonlyArray<{
+    readonly row: Record<string, unknown>;
+    readonly score: number;
+    readonly updatedAt: string;
+  }>;
+  readonly rawRows: readonly Record<string, unknown>[];
+}
+
+export interface ContextInjectionStoreDeps {
+  readonly controlDb: SqlDatabase;
+  readonly memoryDb: SqlDatabase;
+  readonly files: VersionedFileStore;
+  /** Same `mem_fts` + `mem_chunk_fts` union query the facade uses for federated search. */
+  readonly queryMemoryFtsUnion: (
+    plan: MatchPlan,
+    whereSql: string,
+    whereParams: readonly unknown[],
+    fetchLimit: number,
+    options?: {
+      readonly filterRow?: (row: Record<string, unknown>) => boolean;
+      readonly warnings?: string[];
+    },
+  ) => MemoryFtsUnionResult;
+  /** Counts one real memory use inside the caller's immediate transaction. */
+  readonly bumpMemoryUtilityInTx: (entryId: string, now: string) => void;
+}
+
+type InjectScopeBucket = "bot" | "session" | "project";
+
+/**
+ * Splits the single inject memory budget across the scopes that are actually in play.
+ *
+ * BUG-R10 root cause: `ORDER BY CASE scope_kind WHEN 'bot' THEN 0 ... END LIMIT maxMem`
+ * lets a BOT with >= maxMem own memories occupy every seat, so project/session memories are
+ * never injected in `full` mode. Instead:
+ *  1. every non-empty active bucket gets one guaranteed seat while the budget allows
+ *     (tiny budgets prioritize project → session → bot);
+ *  2. remaining seats are handed out round-robin in project → bot → session order, so the
+ *     default five-seat budget yields project 2 / session 1 / bot 2 when all three have
+ *     eligible memories (the quota suggested by the audit);
+ *  3. a bucket with fewer candidates than its allowance spills unused seats to the others,
+ *     and the total allocated never exceeds `maxMem`.
+ */
+function allocateInjectQuota(
+  maxMem: number,
+  activeScopes: readonly InjectScopeBucket[],
+  availability: Readonly<Record<InjectScopeBucket, number>>,
+): Record<InjectScopeBucket, number> {
+  const quota: Record<InjectScopeBucket, number> = { bot: 0, session: 0, project: 0 };
+  let remaining = Math.max(0, Math.floor(maxMem));
+  if (remaining <= 0) return quota;
+
+  for (const scope of ["project", "session", "bot"] as const) {
+    if (remaining <= 0) break;
+    if (!activeScopes.includes(scope)) continue;
+    if (availability[scope] <= quota[scope]) continue;
+    quota[scope] += 1;
+    remaining -= 1;
+  }
+
+  const rotation: readonly InjectScopeBucket[] = ["project", "bot", "session"];
+  while (remaining > 0) {
+    let progressed = false;
+    for (const scope of rotation) {
+      if (remaining <= 0) break;
+      if (!activeScopes.includes(scope)) continue;
+      if (quota[scope] >= availability[scope]) continue;
+      quota[scope] += 1;
+      remaining -= 1;
+      progressed = true;
+    }
+    if (!progressed) break;
+  }
+  return quota;
+}
+
+export class ContextInjectionStore {
+  private readonly controlDb: SqlDatabase;
+  private readonly memoryDb: SqlDatabase;
+  private readonly files: VersionedFileStore;
+  private readonly queryMemoryFtsUnion: ContextInjectionStoreDeps["queryMemoryFtsUnion"];
+  private readonly bumpMemoryUtilityInTx: ContextInjectionStoreDeps["bumpMemoryUtilityInTx"];
+
+  constructor(deps: ContextInjectionStoreDeps) {
+    this.controlDb = deps.controlDb;
+    this.memoryDb = deps.memoryDb;
+    this.files = deps.files;
+    this.queryMemoryFtsUnion = deps.queryMemoryFtsUnion;
+    this.bumpMemoryUtilityInTx = deps.bumpMemoryUtilityInTx;
+  }
+
+  assembleInjectContext(params: {
+    readonly botId: string;
+    readonly projectId?: string | null;
+    readonly sessionUid?: string | null;
+    readonly query?: string;
+    readonly maxMemories?: number;
+    readonly mode?: InjectContextMode;
+    /** Set to `false` for pure read-only preview (skips `mem_access` insert & `access_count` increment). Default `true`. */
+    readonly recordAccess?: boolean;
+  }): InjectContextBundle | null {
+    const mode: InjectContextMode = params.mode ?? "full";
+    const bot = this.controlDb.prepare("SELECT * FROM sf_bots WHERE bot_id = ?").get(params.botId);
+    if (!bot) return null;
+    const ver = this.controlDb
+      .prepare("SELECT * FROM sf_bot_versions WHERE bot_id = ? AND version = ?")
+      .get(params.botId, Number(bot.active_version ?? 1));
+    const fns = this.controlDb
+      .prepare(
+        `SELECT f.name, f.slug, f.summary
+         FROM sf_functions f
+         JOIN sf_bot_functions bf ON bf.function_id = f.function_id
+         WHERE bf.bot_id = ? AND bf.unmounted_at IS NULL AND f.status = 'published'
+         ORDER BY f.slug ASC`,
+      )
+      .all(params.botId)
+      .map((f) => ({ name: String(f.name), slug: String(f.slug), summary: String(f.summary) }));
+
+    let projectName: string | null = null;
+    let projectGoalExcerpt: string | null = null;
+    const projectScopeIds = new Set<string>();
+    if (mode !== "bot-only" && params.projectId && params.projectId.trim().length > 0) {
+      const cleanProj = params.projectId.trim();
+      projectScopeIds.add(cleanProj);
+      const p = this.controlDb
+        .prepare("SELECT project_id, name, key FROM sf_projects WHERE project_id = ? OR key = ? LIMIT 1")
+        .get(cleanProj, cleanProj);
+      if (p) {
+        projectName = String(p.name);
+        projectScopeIds.add(String(p.project_id));
+        if (p.key) projectScopeIds.add(String(p.key));
+        const g = this.controlDb
+          .prepare("SELECT path FROM sf_docs WHERE project_id = ? AND status = 'active' AND path LIKE '%goal.v%.md' ORDER BY version DESC LIMIT 1")
+          .get(String(p.project_id));
+        if (g) projectGoalExcerpt = this.files.readText(String(g.path));
+      }
+    }
+
+    const cleanSessionUid = typeof params.sessionUid === "string" ? params.sessionUid.trim() : "";
+
+    const excludedPrivateCount = Number(
+      this.memoryDb.prepare("SELECT count(*) AS n FROM mem_entries WHERE status = 'active' AND ai_visible = 0").get()?.n ?? 0,
+    );
+
+    const maxMem = Math.max(1, Math.min(12, params.maxMemories ?? 5));
+    type SelectedInjectMemory = {
+      readonly entryId: string;
+      readonly kind: string;
+      readonly title: string;
+      readonly body: string;
+      readonly scopeKind: string;
+      readonly scopeLabel: string;
+    };
+    let selectedMemories: SelectedInjectMemory[] = [];
+    const trimmedQuery = typeof params.query === "string" ? params.query.trim() : "";
+
+    type RankedInjectCandidate = {
+      readonly item: SelectedInjectMemory;
+      readonly score: number;
+      readonly updatedAt: string;
+      readonly bucket: InjectScopeBucket;
+    };
+    type ScopeBucketFilter = { readonly whereSql: string; readonly params: readonly unknown[] };
+
+    // Unified SQL scope pushdown for both `bot-only` and `full` modes (empty & non-empty query).
+    // BUG-R10: a single `ORDER BY scope ... LIMIT maxMem` let a BOT with >= maxMem own memories
+    // starve project/session scopes completely. Query each allowed scope bucket separately with
+    // the same active/ai_visible pushdown, then split the one bounded budget fairly in JS.
+    const bucketFilters: Partial<Record<InjectScopeBucket, ScopeBucketFilter>> = {
+      bot: {
+        whereSql: "e.status = 'active' AND e.ai_visible = 1 AND e.scope_kind = 'bot' AND e.scope_id = ?",
+        params: [params.botId],
+      },
+    };
+    const activeScopes: InjectScopeBucket[] = ["bot"];
+    if (mode !== "bot-only") {
+      if (cleanSessionUid.length > 0) {
+        activeScopes.push("session");
+        bucketFilters.session = {
+          whereSql: "e.status = 'active' AND e.ai_visible = 1 AND e.scope_kind = 'session' AND e.scope_id = ?",
+          params: [cleanSessionUid],
+        };
+      }
+      if (projectScopeIds.size > 0) {
+        const ids = [...projectScopeIds];
+        const placeholders = ids.map(() => "?").join(", ");
+        activeScopes.push("project");
+        bucketFilters.project = {
+          whereSql: `e.status = 'active' AND e.ai_visible = 1 AND e.scope_kind = 'project' AND e.scope_id IN (${placeholders})`,
+          params: ids,
+        };
+      }
+    }
+
+    // Defense-in-depth fail-closed scope guard (project empty-set strictly rejected!)
+    const isAllowedInScope = (scopeKind: string, scopeId: string): boolean => {
+      if (mode === "bot-only") {
+        return scopeKind === "bot" && scopeId === params.botId;
+      }
+      if (scopeKind === "bot") return scopeId === params.botId;
+      if (scopeKind === "session") return cleanSessionUid.length > 0 && scopeId === cleanSessionUid;
+      if (scopeKind === "project") return projectScopeIds.size > 0 && projectScopeIds.has(scopeId);
+      return false;
+    };
+
+    const toSelectedMemory = (r: Record<string, unknown>): SelectedInjectMemory => {
+      const scopeKind = String(r.scope_kind);
+      return {
+        entryId: String(r.entry_id),
+        kind: String(r.kind),
+        title: String(r.title),
+        body: String(r.body),
+        scopeKind,
+        scopeLabel: resolveInjectMemoryScopeLabel(scopeKind) ?? scopeKind,
+      };
+    };
+
+    const emptyCandidateBuckets = (): Record<InjectScopeBucket, RankedInjectCandidate[]> => ({
+      bot: [],
+      session: [],
+      project: [],
+    });
+
+    const orderSelected = (
+      candidates: Readonly<Record<InjectScopeBucket, readonly RankedInjectCandidate[]>>,
+      scoreRanked: boolean,
+    ): SelectedInjectMemory[] => {
+      const availability: Record<InjectScopeBucket, number> = {
+        bot: candidates.bot.length,
+        session: candidates.session.length,
+        project: candidates.project.length,
+      };
+      const quota = allocateInjectQuota(maxMem, activeScopes, availability);
+      const chosen: RankedInjectCandidate[] = [];
+      for (const bucket of ["bot", "session", "project"] as const) {
+        if (!activeScopes.includes(bucket)) continue;
+        chosen.push(...candidates[bucket].slice(0, quota[bucket]));
+      }
+      const bucketOrder: Record<InjectScopeBucket, number> = { bot: 0, session: 1, project: 2 };
+      chosen.sort((a, b) =>
+        scoreRanked
+          ? b.score - a.score
+            || b.updatedAt.localeCompare(a.updatedAt)
+            || a.item.entryId.localeCompare(b.item.entryId)
+          : bucketOrder[a.bucket] - bucketOrder[b.bucket]
+            || b.updatedAt.localeCompare(a.updatedAt)
+            || a.item.entryId.localeCompare(b.item.entryId),
+      );
+      return chosen.slice(0, maxMem).map((candidate) => candidate.item);
+    };
+
+    if (trimmedQuery.length > 0) {
+      const plan = buildMatchPlan(trimmedQuery);
+      if (plan.ok && !plan.empty && plan.matchExpr) {
+        const ftsLimit = Math.max(maxMem * 4, 20);
+        const ftsCandidates = emptyCandidateBuckets();
+        for (const bucket of activeScopes) {
+          const filter = bucketFilters[bucket];
+          if (!filter) continue;
+          const memUnion = this.queryMemoryFtsUnion(
+            plan,
+            filter.whereSql,
+            [...filter.params],
+            ftsLimit,
+            {
+              filterRow: (r) =>
+                String(r.scope_kind) === bucket && isAllowedInScope(String(r.scope_kind), String(r.scope_id)),
+            },
+          );
+          ftsCandidates[bucket] = memUnion.entries
+            .map((e) => ({ item: toSelectedMemory(e.row), score: e.score, updatedAt: e.updatedAt, bucket }))
+            .sort(
+              (a, b) =>
+                b.score - a.score
+                || b.updatedAt.localeCompare(a.updatedAt)
+                || a.item.entryId.localeCompare(b.item.entryId),
+            )
+            .slice(0, maxMem);
+        }
+        selectedMemories = orderSelected(ftsCandidates, true);
+      }
+
+      // Scoped SQL LIKE fallback when FTS yields 0 hits across eligible scopes
+      // (strictly bounded & scope-pushed-down).
+      if (selectedMemories.length === 0 && Buffer.byteLength(trimmedQuery, "utf8") <= 256) {
+        const likeTerms = trimmedQuery
+          .split(/\s+/)
+          .map((t) => t.trim())
+          .filter((t) => t.length > 0)
+          .slice(0, 4);
+        if (likeTerms.length > 0) {
+          const likeConds = likeTerms.map(() => "(e.title LIKE ? ESCAPE '\\' OR e.body LIKE ? ESCAPE '\\')");
+          const likeParams: unknown[] = [];
+          for (const term of likeTerms) {
+            const pat = `%${escapeLikePattern(term)}%`;
+            likeParams.push(pat, pat);
+          }
+          const likeCandidates = emptyCandidateBuckets();
+          for (const bucket of activeScopes) {
+            const filter = bucketFilters[bucket];
+            if (!filter) continue;
+            const likeRows = this.memoryDb
+              .prepare(
+                `SELECT e.entry_id, e.kind, e.title, e.body, e.scope_kind, e.scope_id, e.updated_at
+                 FROM mem_entries e
+                 WHERE ${filter.whereSql}
+                   AND (${likeConds.join(" AND ")})
+                 ORDER BY e.updated_at DESC, e.entry_id ASC
+                 LIMIT ?`,
+              )
+              .all(...filter.params, ...likeParams, maxMem);
+            likeCandidates[bucket] = likeRows
+              .filter(
+                (r) => String(r.scope_kind) === bucket && isAllowedInScope(String(r.scope_kind), String(r.scope_id)),
+              )
+              .slice(0, maxMem)
+              .map((r) => ({
+                item: toSelectedMemory(r),
+                score: 0,
+                updatedAt: String(r.updated_at ?? ""),
+                bucket,
+              }));
+          }
+          selectedMemories = orderSelected(likeCandidates, false);
+        }
+      }
+    } else {
+      // Never degrade to global recent-5 dump! Strictly scope to (botId | sessionUid | projectId/key)
+      const recentCandidates = emptyCandidateBuckets();
+      for (const bucket of activeScopes) {
+        const filter = bucketFilters[bucket];
+        if (!filter) continue;
+        const rows = this.memoryDb
+          .prepare(
+            `SELECT e.entry_id, e.kind, e.title, e.body, e.scope_kind, e.scope_id, e.updated_at
+             FROM mem_entries e
+             WHERE ${filter.whereSql}
+             ORDER BY e.updated_at DESC, e.entry_id ASC
+             LIMIT ?`,
+          )
+          .all(...filter.params, maxMem);
+        recentCandidates[bucket] = rows
+          .filter(
+            (r) => String(r.scope_kind) === bucket && isAllowedInScope(String(r.scope_kind), String(r.scope_id)),
+          )
+          .slice(0, maxMem)
+          .map((r) => ({
+            item: toSelectedMemory(r),
+            score: 0,
+            updatedAt: String(r.updated_at ?? ""),
+            bucket,
+          }));
+      }
+      selectedMemories = orderSelected(recentCandidates, false);
+    }
+
+    // Log mem_access ('inject') & increment access_count inside one atomic transaction (unless pure preview)
+    const now = nowIso();
+    const traceId = nextId("trace");
+    if (params.recordAccess !== false && selectedMemories.length > 0) {
+      inImmediateTx(this.memoryDb, () => {
+        const insAccess = this.memoryDb.prepare(
+          `INSERT INTO mem_access (access_id, entry_id, actor_kind, actor_id, session_uid, action, ts, trace_id, context_json)
+           VALUES (?, ?, 'bot', ?, ?, 'inject', ?, ?, ?)`,
+        );
+        const incCount = this.memoryDb.prepare(
+          "UPDATE mem_entries SET access_count = access_count + 1, last_accessed_at = ? WHERE entry_id = ?",
+        );
+        const ctxJson = JSON.stringify({ projectId: params.projectId ?? null });
+        for (const m of selectedMemories) {
+          insAccess.run(nextId("access"), m.entryId, params.botId, params.sessionUid ?? null, now, traceId, ctxJson);
+          incCount.run(now, m.entryId);
+          this.bumpMemoryUtilityInTx(m.entryId, now);
+        }
+      });
+    }
+
+    return buildKvCacheSafePrompt({
+      botName: String(bot.name),
+      whenText: ver ? String(ver.when_text ?? "") : "",
+      expectedText: ver ? String(ver.expected_text ?? "") : "",
+      avoidText: ver ? String(ver.avoid_text ?? "") : "",
+      avoidFrozen: Number(bot.avoid_frozen ?? 0) === 1,
+      functions: fns,
+      projectName,
+      projectGoalExcerpt,
+      memories: selectedMemories,
+      excludedPrivateCount,
+    });
+  }
+}
+
+export type AssembleInjectContextParams = Parameters<ContextInjectionStore["assembleInjectContext"]>[0];

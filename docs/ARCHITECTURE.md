@@ -109,7 +109,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 ### 4.3 记忆、知识库与认知图谱
 
 - **领域**：`memory-scope.ts`、`admission-gates.ts`、`vault-edit.ts`、`vault-push.ts`、`cognitive-graph.ts`、`search-provenance.ts`、`frontmatter.ts`、`redact.ts`
-- **存储**：`m3-memory-vault-store.ts`
+- **存储**：`m3-memory-vault-store.ts`（facade；仍承载 MemoryCrud / FederatedSearch / VaultFs / CognitiveGraph / PushEngine）、`m3-context-injection-store.ts`（`ContextInjectionStore`：KV-Cache 安全注入包、跨 bot/session/project 公平配额、FTS/LIKE 回退检索、`mem_access`/`access_count`/`mem_utility` 原子留痕）
 - **宿主**：`memory-tools.ts`（`superfish_remember` 等）、`memory-vault-routes.ts`
 - **前端**：`pages/MemoryVaultPage.tsx`、`pages/memory/*`（知识库、回收站、双脑图谱）
 
@@ -118,6 +118,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 - **知识库**：真实 Markdown 文件（File-over-App）；导入/编辑/删除均入版本与回收站；外部编辑器改动经哈希对账纳管，双链断裂告警。
 - **认知图谱**：`mem_links` 九类关系；双脑图谱可视化。
 - **两跳溯源**：`search-provenance.ts` 统一解析 `admission` / `memory` / `function` / `vault_doc` / `corpus_segment` / `event` 出处；中文 bigram FTS5 防表达式栈溢出。
+- **上下文注入（Wave-3 ADR-1 切片）**：`M3MemoryVaultStore.assembleInjectContext` 保留原方法签名/返回/错误与事务边界，委托 `ContextInjectionStore`；新模块通过构造注入的 `queryMemoryFtsUnion` / `bumpMemoryUtilityInTx` 回调复用 facade 私有原语，不反向 import facade（无循环依赖）。切出后 `m3-memory-vault-store.ts` 5017 → 4688 行（-329，-6.6%），`m3-context-injection-store.ts` 418 行。**残余未切**：`MemoryCrudStore`（write/forget/list/map 等）、`FederatedSearchStore`（`searchFederated`、`queryMemoryFtsUnion`、2-hop 溯源）、`VaultFsStore`（create/update/trash/purge/ingest/rollback/tags）、`CognitiveGraphStore`（link/build/dual-brain）、`PushEngine`（`evaluatePushCandidates`）；`allocateInjectQuota` 已随注入迁出。
 
 ### 4.4 语料中枢
 
@@ -234,7 +235,7 @@ node scripts/verify-all.mjs         # 全量门禁（49 组验证脚本 × 2 + V
 - `verify-all.mjs` 的默认行为保持全量串行 fail-fast；局部回归用 `--only <id[,id]>`（套件名匹配双运行时，`@system`/`@electron` 精确限定）、`--from <id>`（在本次选择中续跑，含该门）、`--keep-going`（跑完并汇总全部失败，非零退出）、`--list`、`--out-dir`。每次运行写 `run-*.json|log` 与 `latest.*`，记录每门 `durationMs`、退出码、失败列表；子集通过明确标记 subset，`fullRun` 只在全选且双运行时实际跑完时为真。
 - 共享门禁含 `verify-all-selftest.mjs`，以假门注入证明参数解析、选择/续跑、fail-fast 与 keep-going 汇总、spawn 错误、每门计时和诚实标签；新增/删除套件须同步更新它的计数断言与本文件计数。
 - 验证脚本覆盖：存储与迁移、记忆与知识库、认知图谱、语料 v3、职能准入与记分卡、推进小组与路由、分析自动运行、Companion 存储与问答、巡检催办、KR 治理、花名册治理、知识库编辑等（`scripts/verify-*.mjs`）。
-- `tests/w3-governance-kernel.test.ts`（Vitest）直接覆盖小 TCB：归属信封、人门拒绝/审计、策略归一化等价矩阵、`runAuditedControlTx` 成功/空操作/异常回滚（含多事件、附加审计与后置审计失败整体回滚）、路径与脱敏原语，以及引擎 `createPolicy`/`revokePolicy`/`approveOutboundRequest` 与 KR/职能/记忆准入/破坏性意向等迁移入口的成功、拒绝（缺显式校验、非人类、`tool:`、四格缺格）和审计/事件字段等价；另含引擎级迁移事务的故障注入回滚用例。`tests/w3-kernel-finish.test.ts` 覆盖 kernel 三个兼容开关，以及 `setFunctionStatus` 解冻/修复发布、KR owner/提交者分类、evolution 采纳与 AI 授权、破坏性裁决与遗忘、`unparkAiTask` 四格门与原子回滚，并锁定仍保留的 `createFunction`/`importFunctionPackage` 策略优先级与隐式 human 默认。
+- `tests/w3-governance-kernel.test.ts`（Vitest）直接覆盖小 TCB：归属信封、人门拒绝/审计、策略归一化等价矩阵、`runAuditedControlTx` 成功/空操作/异常回滚（含多事件、附加审计与后置审计失败整体回滚）、路径与脱敏原语，以及引擎 `createPolicy`/`revokePolicy`/`approveOutboundRequest` 与 KR/职能/记忆准入/破坏性意向等迁移入口的成功、拒绝（缺显式校验、非人类、`tool:`、四格缺格）和审计/事件字段等价；另含引擎级迁移事务的故障注入回滚用例。`tests/w3-kernel-finish.test.ts` 覆盖 kernel 三个兼容开关，以及 `setFunctionStatus` 解冻/修复发布、KR owner/提交者分类、evolution 采纳与 AI 授权、破坏性裁决与遗忘、`unparkAiTask` 四格门与原子回滚，并锁定仍保留的 `createFunction`/`importFunctionPackage` 策略优先级与隐式 human 默认。`tests/w3-m3-slice.test.ts` 锁定 ADR-1 的 ContextInjection 抽取：facade 委托与原 API/空 BOT 边界、project/session/bot 配额保底与溢出、`ai_visible` 与跨 bot/scope 隔离、FTS 查询与 ≤256 字节 LIKE 回退（`%` 转义）、`recordAccess:false` 纯预览与 `mem_access`/`access_count`/`mem_utility` 原子写入（触发器注入中途失败整体回滚）、persona/职能/project goal/scope 标签与静态前缀稳定。
 - 确定性属性/失败注入门禁 `verify-property-matrix.mjs`：零外部依赖的固定种子伪随机 + 穷举矩阵，覆盖六层策略（归一化/拒绝优先/人门四格）、路径安全（绝对/UNC/`..`/Windows 边界）、委托与唤醒状态机（幂等/重放/非法迁移）、KR 多交付/退回/验收、记忆作用域隔离、`dsh-adapter` 自指/敏感过滤；6 组性质各自带正常对照，并在隔离副本中逐组注入单点变异要求必红（10 个变异体，不污染真实 worktree/DB）。
 - 验证走 Artifact Truth：主机符号从构建产物 `lib/index.js` 导入，纯客户端视图辅助与 worker/子进程存储原语从不发布的 `lib/test-exports.js`（非 `package.json#files`）导入；`verify-v26-perf` 的查询计划取生产 API 实际 prepare 的 SQL，不再手抄。
 - 测试在临时目录的隔离副本上运行，不读写生产数据。
