@@ -316,7 +316,10 @@ export function inspectProcess(pid) {
     "$o=[ordered]@{pid=[int]$p.ProcessId;creationDate=$d;commandLine=[string]$p.CommandLine;executablePath=[string]$p.ExecutablePath}",
     "$o|ConvertTo-Json -Compress",
   ].join("\n");
-  const res = runPowerShell(script, 8_000);
+  // Windows PowerShell can take >8s to start under heavy CPU load. A timeout here is treated as
+  // "identity unverifiable" (never as a match), so give the identity query enough room to return
+  // a truthful PID/start-time/command-line answer before refusing a kill.
+  const res = runPowerShell(script, 30_000);
   if (!res || res.status !== 0) return null;
   try {
     const parsed = JSON.parse(String(res.stdout ?? "").trim().replace(/^\uFEFF/, ""));
@@ -1130,7 +1133,7 @@ export async function runDshHeadless({
   });
   const intended = { pid: child.pid, creationTimeMs: null, commandLine: "", dshEntry: cfg.dshEntry, profile: cfg.profile };
   let childIdentity = null;
-  for (let i = 0; i < 8; i += 1) {
+  for (let i = 0; i < 4; i += 1) {
     const actual = processInspector(child.pid);
     if (actual && actual.pid === child.pid) {
       childIdentity = { pid: actual.pid, creationTimeMs: actual.creationTimeMs, commandLine: actual.commandLine };
