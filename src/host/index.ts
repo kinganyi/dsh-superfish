@@ -51,6 +51,7 @@ import { runWithoutInitiator } from "../app/llm-runtime-helper.ts";
 import { SessionRuntime } from "../app/session-runtime.ts";
 import { StationProvisioner } from "../app/station-provisioner.ts";
 import { StationRelay } from "../app/station-relay.ts";
+import { AvatarService } from "../app/avatar-service.ts";
 import {
   SteeringDispatcher,
   type DshAgentPresetsLike,
@@ -150,6 +151,8 @@ export {
   STATION_TASK_TIMEOUT_MS,
 } from "../app/station-provisioner.ts";
 export { StationRelay } from "../app/station-relay.ts";
+export { AvatarService } from "../app/avatar-service.ts";
+export { buildRemoteAvatarTool } from "./avatar-tool.ts";
 export { buildStationTaskPrompt, STATION_PROMPT_MAX_BYTES } from "../app/station-prompt.ts";
 export {
   aggregateSteeringDeliveryStatus,
@@ -547,6 +550,8 @@ export interface SuperfishPluginConfig {
   readonly krArtifactMaxBytes?: number;
   /** v3.2: start the remote-station relay background poller on boot (default true in production, false in `applyForTest`). */
   readonly stationRelayOnBoot?: boolean;
+  /** v3.8 Remote Avatar Phase1A core: feature flag DEFAULT OFF; when false old local/v1 behavior is unchanged. */
+  readonly avatarEnabled?: boolean;
   /** Wave2 Y-01: bounded mem_access telemetry retention (defaults 30 days / 250k rows; false disables). */
   readonly memoryAccessRetention?: false | MemoryAccessRetentionOptions;
   /** Wave2 Y-01: periodic mem_access retention interval in ms (default 3_600_000; 0 disables timer). */
@@ -580,6 +585,8 @@ export interface SuperfishRuntimeHandle {
   readonly executorRunner: ExternalExecutorRunner;
   readonly stationProvisioner: StationProvisioner;
   readonly stationRelay: StationRelay;
+  /** v3.8 Remote Avatar Phase1A core service (feature flag default off inside the service). */
+  readonly avatar: AvatarService;
   readonly channelNotifier: ChannelNotifier;
   readonly questionRouter: QuestionRouterController;
   /** 内存中的 DSH 主会话提醒快照（供认证导出/测试读取；不落库）。 */
@@ -1013,6 +1020,13 @@ function bootRuntime(
     transport: stationTransport,
     logger: ctx.logger,
     artifactsRoot: join(dataDir, "station-artifacts"),
+  });
+  // v3.8 Remote Avatar Phase1A core: feature flag defaults OFF. Worker v2/Relay inject their
+  // AvatarRelayPort in the next milestone; with no relay the service still persists queued jobs
+  // and outbox rows deterministically (pumpDispatchOnce reports TRANSPORT_UNAVAILABLE).
+  const avatarService = new AvatarService({
+    storage,
+    config: { enabled: config.avatarEnabled === true, avatarRoot: join(dataDir, "avatar") },
   });
 
   // ── Corpus v3 Single-Writer Client & Multi-Host Backfill Scheduler ────────
@@ -1630,6 +1644,7 @@ function bootRuntime(
   const disposeSteeringTools = installSuperfishTools({
     ctx,
     library,
+    avatarService,
     engine: toolsEngineProxy,
     questionRouter,
     steeringDispatcher,
@@ -2177,6 +2192,7 @@ function bootRuntime(
     executorRunner,
     stationProvisioner,
     stationRelay,
+    avatar: avatarService,
     channelNotifier,
     questionRouter,
     sessionAlerts,
