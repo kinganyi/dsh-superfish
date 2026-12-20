@@ -30,9 +30,22 @@ export interface ApiEnvelope<T> {
 
 export type DbHealthDto = import("../domain/types.ts").DbMigrationHealth;
 
+/** Plugin/build identity delivered by `/health` from `lib/build-stamp.json`. */
+export interface PluginBuildDto {
+  readonly packageVersion: string;
+  readonly gitCommit: string;
+  readonly gitDirty: boolean | null;
+  readonly buildId: string;
+  readonly builtAt: string;
+}
+
 export interface HealthDto {
   readonly ok: boolean;
+  /** Storage schema edition (e.g. v3.2-unified) — NOT the plugin/runtime version. */
   readonly edition: string;
+  /** Optional for compatibility with hosts predating build identity exposure. */
+  readonly pluginVersion?: string;
+  readonly build?: PluginBuildDto;
   readonly dataDir: string;
   readonly checkedAt: string;
   readonly databases: {

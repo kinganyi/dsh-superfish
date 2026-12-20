@@ -25,6 +25,7 @@ import { PoliciesSection } from "./settings/PoliciesSection.tsx";
 import { PrefsSection } from "./settings/PrefsSection.tsx";
 import { StationsSection } from "./settings/StationsSection.tsx";
 import { StorageCorpusSection } from "./settings/StorageCorpusSection.tsx";
+import { shortGitCommit } from "../utils/build-info.ts";
 
 export type SettingsGroupId = import("../cache.ts").SettingsGroupMemory;
 
@@ -265,12 +266,16 @@ export function SettingsPage(props: {
     const view = settingsRef.current?.closest(".sf-view");
     if (view && view.scrollTop > 100) view.scrollTop = 0;
   },[group]);
+  const headerCommit = shortGitCommit(props.health?.build?.gitCommit);
+  const headerVersion = props.health?.pluginVersion
+    ? `v${props.health.pluginVersion}${headerCommit ? ` · ${headerCommit}` : ""}`
+    : "版本未提供";
   return (
     <div className="sf-page" ref={settingsRef}>
       <style>{settingsStyles}</style>
       <Seascape zone="system" title="系统设置" subtitle={<>
         <StatusDot tone={dbTone(healthOk ?? undefined)}/>{healthOk === null ? "读取中" : healthOk ? "系统正常" : "需要检查"}
-        <span className="sf-mono">{props.health?.edition}</span> · {backups.length} 份快照
+        <span className="sf-mono">{headerVersion}</span> · {backups.length} 份快照
       </>} actions={<>
         <div className="sf-subtabs" role="group" aria-label="界面主题快速切换">
           {THEME_ORDER.map(mode=><button key={mode} type="button" className="sf-subtab" data-active={themeMode===mode}
