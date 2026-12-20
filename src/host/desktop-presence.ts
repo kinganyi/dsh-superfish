@@ -17,6 +17,14 @@ import { CompanionError, type CompanionDelivery, type CompanionRecord } from "..
 import { redactPresenceText } from "../domain/presence-redact.ts";
 import type { AttentionItemView } from "../domain/storage-port.ts";
 import { join } from "node:path";
+import {
+  CARRIER_ADMIN_BODY_LIMITS,
+  CarrierAdminError,
+  parseCarrierAdminGrantRequest,
+  parseCarrierAdminInvokeRequest,
+  parseCarrierAdminRevokeRequest,
+  type CarrierAdminBridge,
+} from "./carrier-admin.ts";
 import { parseDesktopProposalRequest, type DesktopProposalRequest } from "./desktop-proposal.ts";
 import type { SessionAlert, SessionAlertKind } from "./dsh-session-alerts.ts";
 
@@ -78,6 +86,11 @@ export interface DesktopPresenceExportOptions {
   readonly chat?: (input: DesktopChatRequest, signal: AbortSignal) => Promise<unknown>;
   /** Owner decision for a pending proposal; accepts only its message id and save/dismiss, never free-form memory text. */
   readonly decideProposal?: (input: DesktopProposalRequest, signal: AbortSignal) => Promise<unknown>;
+  /**
+   * Trusted carrier management service. When absent every `/v1/carrier/*` path stays 404;
+   * when present it shares this exporter's loopback listener and Bearer token check.
+   */
+  readonly carrierAdmin?: CarrierAdminBridge;
 }
 
 export interface DesktopChatRequest {
@@ -572,7 +585,105 @@ export class DesktopPresenceExporter {
       return this.reply(res, 200, { ok: true, receipts: [...this.receipts.values()].filter((r) => r.clientId === clientId) });
     }
     if (req.method === "POST" && url.pathname === "/v1/receipts") return await this.receiveReceipt(req, res);
+    if (url.pathname.startsWith("/v1/carrier/") && this.carrierAdmin !== undefined) {
+      const handled = await this.handleCarrierAdmin(req, res, url);
+      if (handled) return;
+    }
     return this.failure(res, 404, "NOT_FOUND", "unknown route");
+  }
+
+  private get carrierAdmin(): CarrierAdminBridge | undefined {
+    return this.opts.carrierAdmin;
+  }
+
+  /** Reads a body under a hard byte budget; oversized bodies fail 413 before any parsing. */
+  private async readLimitedBody(req: IncomingMessage, maxBytes: number): Promise<string> {
+    let raw = "";
+    for await (const chunk of req) {
+      raw += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      if (Buffer.byteLength(raw) > maxBytes) {
+        throw new CarrierAdminError(413, "BODY_TOO_LARGE", "request body too large");
+      }
+    }
+    return raw;
+  }
+
+  private async readLimitedJson(req: IncomingMessage, maxBytes: number): Promise<unknown> {
+    const raw = await this.readLimitedBody(req, maxBytes);
+    try {
+      return JSON.parse(raw) as unknown;
+    } catch {
+      throw new CarrierAdminError(400, "INVALID_JSON", "request body must be JSON");
+    }
+  }
+
+  /**
+   * Optional host-injected carrier admin channel. Only the five fixed routes exist:
+   *   GET  /v1/carrier/status
+   *   POST /v1/carrier/provision
+   *   POST /v1/carrier/grant
+   *   POST /v1/carrier/revoke
+   *   POST /v1/carrier/invoke
+   * Any other path/method falls through to the normal 404. Without an injected service the
+   * caller never reaches this method at all. Bodies are size-limited, parsed strictly and
+   * shape-validated before the trusted callback sees them.
+   */
+  private async handleCarrierAdmin(req: IncomingMessage, res: ServerResponse, url: URL): Promise<boolean> {
+    const admin = this.carrierAdmin;
+    if (!admin) return false;
+    const route = `${req.method ?? ""} ${url.pathname}`;
+    try {
+      let output: unknown;
+      switch (route) {
+        case "GET /v1/carrier/status":
+          output = await admin.status();
+          break;
+        case "POST /v1/carrier/provision": {
+          const raw = await this.readLimitedBody(req, CARRIER_ADMIN_BODY_LIMITS.provision);
+          if (raw.trim() !== "") {
+            let body: unknown;
+            try {
+              body = JSON.parse(raw) as unknown;
+            } catch {
+              throw new CarrierAdminError(400, "INVALID_JSON", "request body must be JSON");
+            }
+            if (typeof body !== "object" || body === null || Array.isArray(body) || Object.keys(body as Record<string, unknown>).length !== 0) {
+              throw new CarrierAdminError(400, "INVALID_REQUEST", "provision accepts no fields");
+            }
+          }
+          output = await admin.provision();
+          break;
+        }
+        case "POST /v1/carrier/grant": {
+          const body = await this.readLimitedJson(req, CARRIER_ADMIN_BODY_LIMITS.grant);
+          output = await admin.grant(parseCarrierAdminGrantRequest(body));
+          break;
+        }
+        case "POST /v1/carrier/revoke": {
+          const body = await this.readLimitedJson(req, CARRIER_ADMIN_BODY_LIMITS.revoke);
+          output = await admin.revoke(parseCarrierAdminRevokeRequest(body));
+          break;
+        }
+        case "POST /v1/carrier/invoke": {
+          const body = await this.readLimitedJson(req, CARRIER_ADMIN_BODY_LIMITS.invoke);
+          output = await admin.invoke(parseCarrierAdminInvokeRequest(body));
+          break;
+        }
+        default:
+          return false;
+      }
+      this.reply(res, 200, output);
+      return true;
+    } catch (error) {
+      if (res.headersSent) { res.end(); return true; }
+      if (error instanceof CarrierAdminError) {
+        this.failure(res, error.status, error.code, error.message);
+        return true;
+      }
+      this.log("warn", "desktop-presence-carrier-failed", { error: logErrorText(error) });
+      this.failure(res, 500, "CARRIER_ADMIN_FAILED", "工具载体管理请求失败");
+      return true;
+    }
   }
 
   private events(req: IncomingMessage, res: ServerResponse, url: URL): void {
