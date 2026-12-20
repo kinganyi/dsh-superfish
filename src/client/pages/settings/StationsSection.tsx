@@ -133,32 +133,170 @@ const WORKER_STATE_LABEL: Readonly<Record<string, string>> = {
   offline: "未运行",
 };
 
-/** One short line about the station program from `StationView.workerState`; "" when absent. */
-function summarizeWorkerState(raw: unknown): string {
+/** Worker heartbeat older than this is shown as stale (matches the host worker freshness window). */
+export const WORKER_HEARTBEAT_TTL_MS = 120_000;
+/** A cached worker snapshot older than this is not shown as current. */
+export const WORKER_SNAPSHOT_TTL_MS = 5 * 60_000;
+const WORKSPACE_SNAPSHOT_FALLBACK_LIMIT = 2000;
+
+function parseWorkerStateRecord(raw: unknown): Record<string, unknown> | null {
   let value: unknown = raw;
   if (typeof value === "string") {
     const text = value.trim();
-    if (!text || text === "{}" || text === "null") return "";
+    if (!text || text === "{}" || text === "null") return null;
     try {
       value = JSON.parse(text);
     } catch {
-      return "驻点程序状态未知";
+      return null;
     }
   }
-  if (!value || typeof value !== "object" || Array.isArray(value)) return "";
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const rec = value as Record<string, unknown>;
-  const firstString = (...keys: readonly string[]): string => {
-    for (const key of keys) {
-      const v = rec[key];
-      if (typeof v === "string" && v.trim()) return v.trim();
-    }
-    return "";
-  };
-  const stateRaw = firstString("state", "status");
-  if (stateRaw) return `驻点程序：${WORKER_STATE_LABEL[stateRaw.toLowerCase()] ?? "状态未知"}`;
-  const running = rec.running;
-  if (typeof running === "boolean") return `驻点程序：${running ? "运行中" : "未运行"}`;
+  return Object.keys(rec).length > 0 ? rec : null;
+}
+
+function firstWorkerString(rec: Record<string, unknown>, ...keys: readonly string[]): string {
+  for (const key of keys) {
+    const v = rec[key];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
   return "";
+}
+
+function parseTimeMs(raw: unknown): number | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function workerWorkspaceRecord(rec: Record<string, unknown> | null): Record<string, unknown> | null {
+  if (!rec) return null;
+  const ws = rec.workspace;
+  return ws && typeof ws === "object" && !Array.isArray(ws) ? (ws as Record<string, unknown>) : null;
+}
+
+function relativeAge(ms: number, nowMs: number): string {
+  const age = Math.max(0, nowMs - ms);
+  if (age < 60_000) return "刚刚";
+  if (age < 3_600_000) return `${Math.floor(age / 60_000)} 分钟前`;
+  if (age < 86_400_000) return `${Math.floor(age / 3_600_000)} 小时前`;
+  return `${Math.floor(age / 86_400_000)} 天前`;
+}
+
+/**
+ * One short line about the station program from `StationView.workerState`; "" when absent.
+ * Uses the real worker snapshot fields (state/version/heartbeatAt/checkedAt) and marks a stale
+ * heartbeat or snapshot explicitly. `lastProbeAt` is intentionally NOT used here.
+ */
+export function summarizeWorkerState(raw: unknown, nowMs: number = Date.now()): string {
+  let rec: Record<string, unknown> | null = parseWorkerStateRecord(raw);
+  if (rec === null && typeof raw === "string") {
+    const text = raw.trim();
+    if (text && text !== "{}" && text !== "null") return "驻点程序状态未知";
+    return "";
+  }
+  if (!rec) return "";
+  const hasAny =
+    firstWorkerString(rec, "state", "status", "version", "heartbeatAt", "checkedAt").length > 0
+    || typeof rec.running === "boolean"
+    || typeof rec.alive === "boolean"
+    || rec.exists === true;
+  if (!hasAny) return "";
+  const parts: string[] = [];
+  const stateRaw = firstWorkerString(rec, "state", "status");
+  if (stateRaw) parts.push(`驻点程序：${WORKER_STATE_LABEL[stateRaw.toLowerCase()] ?? "状态未知"}`);
+  else if (typeof rec.running === "boolean") parts.push(`驻点程序：${rec.running ? "运行中" : "未运行"}`);
+  const version = firstWorkerString(rec, "version");
+  if (version) parts.push(`版本 ${version}`);
+  const heartbeatRaw = firstWorkerString(rec, "heartbeatAt");
+  const heartbeatMs = parseTimeMs(heartbeatRaw);
+  if (heartbeatMs !== null) {
+    const expired = Math.abs(nowMs - heartbeatMs) > WORKER_HEARTBEAT_TTL_MS;
+    parts.push(expired
+      ? `心跳已过期（${formatIso(heartbeatRaw, "short")}，${relativeAge(heartbeatMs, nowMs)}）`
+      : `心跳 ${formatIso(heartbeatRaw, "short")}`);
+  } else {
+    parts.push("心跳无记录");
+  }
+  const checkedRaw = firstWorkerString(rec, "checkedAt");
+  const checkedMs = parseTimeMs(checkedRaw);
+  if (checkedMs !== null) {
+    const expired = Math.abs(nowMs - checkedMs) > WORKER_SNAPSHOT_TTL_MS;
+    parts.push(expired
+      ? `状态快照已过期（${formatIso(checkedRaw, "short")}，${relativeAge(checkedMs, nowMs)}）`
+      : `状态快照 ${formatIso(checkedRaw, "short")}`);
+  } else {
+    parts.push("状态快照时间未知");
+  }
+  return parts.length > 0 ? parts.join(" · ") : "";
+}
+
+/** True when the cached worker snapshot cannot be treated as live at `nowMs`. */
+export function isWorkerStateStale(raw: unknown, nowMs: number = Date.now()): boolean {
+  const rec = parseWorkerStateRecord(raw);
+  if (!rec) return false;
+  const hasIdentity =
+    firstWorkerString(rec, "state", "status", "version", "heartbeatAt", "checkedAt").length > 0
+    || typeof rec.alive === "boolean"
+    || rec.exists === true;
+  if (!hasIdentity) return false;
+  if (rec.alive === false || rec.stale === true) return true;
+  const heartbeatMs = parseTimeMs(rec.heartbeatAt);
+  if (heartbeatMs === null || Math.abs(nowMs - heartbeatMs) > WORKER_HEARTBEAT_TTL_MS) return true;
+  const checkedMs = parseTimeMs(rec.checkedAt);
+  if (checkedMs === null || Math.abs(nowMs - checkedMs) > WORKER_SNAPSHOT_TTL_MS) return true;
+  return false;
+}
+
+function workspaceCounts(raw: unknown): { readonly count: number; readonly limit: number; readonly over: boolean; readonly truncated: boolean; readonly text: string } | null {
+  const rec = parseWorkerStateRecord(raw);
+  const ws = workerWorkspaceRecord(rec);
+  if (!ws) return null;
+  if (typeof ws.count !== "number" || !Number.isFinite(ws.count) || ws.count < 0) return null;
+  const count = Math.trunc(ws.count);
+  const limit = typeof ws.limit === "number" && Number.isFinite(ws.limit) && ws.limit > 0
+    ? Math.trunc(ws.limit)
+    : WORKSPACE_SNAPSHOT_FALLBACK_LIMIT;
+  const over = ws.overLimit === true || count > limit;
+  const truncated = ws.truncated === true;
+  return { count, limit, over, truncated, text: over && truncated ? `≥${count}` : `${count}` };
+}
+
+/** Neutral workspace info line: "工作区普通文件：N/2000（快照口径）". */
+export function workspaceSummaryText(raw: unknown): string {
+  const counts = workspaceCounts(raw);
+  return counts ? `工作区普通文件：${counts.text}/${counts.limit}（快照口径）` : "";
+}
+
+/** Amber warning when the workspace is near/over the snapshot limit ("" otherwise). */
+export function workspaceWarningFromState(raw: unknown): string {
+  const counts = workspaceCounts(raw);
+  if (!counts) return "";
+  if (counts.over) {
+    return `工作区文件数已超过快照上限（${counts.text}/${counts.limit}）：任务仍会执行，但不会生成/回传产物清单。请把仓库克隆、依赖目录移出工作区。`;
+  }
+  if (counts.count >= Math.ceil(counts.limit * 0.9)) {
+    return `工作区文件数 ${counts.text}/${counts.limit}，接近快照上限；超过后任务仍执行，但会跳过产物回传。请保持工作区只放任务文件。`;
+  }
+  return "";
+}
+
+function taskArtifactsWarning(task: StationTaskDto): string {
+  const direct = typeof task.artifactsWarning === "string" ? task.artifactsWarning.trim() : "";
+  if (direct) return direct;
+  const rj = task.resultJson;
+  if (rj && typeof rj === "object") {
+    const w = (rj as Record<string, unknown>).artifactsWarning;
+    if (typeof w === "string") return w.trim();
+  }
+  return "";
+}
+
+function artifactWarningText(raw: string): string {
+  const clean = clip(raw, PROBE_DETAIL_LIMIT * 2);
+  return clean.startsWith("产物清单未生成：") || clean.startsWith("产物清单未生成:")
+    ? clean
+    : `产物清单未生成：${clean}`;
 }
 
 function taskCountText(st: StationDto): string {
@@ -482,6 +620,9 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
             const meta = stationStatusMeta(st.lastProbeStatus ?? "unknown");
             const disabled = st.enabled === false;
             const workerText = summarizeWorkerState(st.workerState);
+            const workerStale = isWorkerStateStale(st.workerState);
+            const workspaceWarn = workspaceWarningFromState(st.workerState);
+            const workspaceInfo = workspaceSummaryText(st.workerState);
             const counts = taskCountText(st);
             const usage = membershipUseText(st);
             const probeNote = probeNotes[id];
@@ -534,7 +675,23 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                         {clip(st.lastProbeDetail, PROBE_DETAIL_LIMIT) || "无详情"}
                       </div>
                     )}
-                    {workerText && <div style={MUTED_LINE_STYLE}>{workerText}</div>}
+                    {workerText && (
+                      <div
+                        style={{
+                          ...MUTED_LINE_STYLE,
+                          ...(workerStale ? { color: "var(--sf-warn)", fontWeight: 600 } : {}),
+                        }}
+                      >
+                        {workerText}
+                      </div>
+                    )}
+                    {workspaceWarn ? (
+                      <div style={{ ...MUTED_LINE_STYLE, color: "var(--sf-warn)", fontWeight: 600 }}>
+                        {workspaceWarn}
+                      </div>
+                    ) : workspaceInfo ? (
+                      <div style={MUTED_LINE_STYLE}>{workspaceInfo}</div>
+                    ) : null}
                     {st.lastInitAt && (
                       <div style={MUTED_LINE_STYLE}>最近初始化：{formatIso(st.lastInitAt, "minute")}</div>
                     )}
@@ -672,6 +829,7 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                         <div style={MUTED_LINE_STYLE}>最近 {taskPanel.tasks.length} 条任务：</div>
                         {taskPanel.tasks.map((task) => {
                           const tMeta = taskStatusMeta(task.status);
+                          const artifactWarning = taskArtifactsWarning(task);
                           const bot = task.botNameSnapshot || task.botName || task.botId || "未知 BOT";
                           const at = formatIso(task.updatedAt ?? task.createdAt, "short", "");
                           const err = task.errorDetail || task.lastError || task.errorCode || "";
@@ -690,10 +848,17 @@ export function StationsSection(props: StationsSectionProps): ReactNode {
                               }}
                             >
                               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center", fontSize: 13, minWidth: 0 }}>
-                                <Badge tone={tMeta.tone}>{tMeta.label}</Badge>
+                                <Badge tone={artifactWarning ? "warn" : tMeta.tone}>
+                                  {artifactWarning ? "已回复 · 无产物清单" : tMeta.label}
+                                </Badge>
                                 <strong style={{ overflowWrap: "anywhere" }}>{bot}</strong>
                                 {at && <span style={{ color: "var(--sf-ink-3)" }}>{at}</span>}
                               </div>
+                              {artifactWarning && (
+                                <div style={{ fontSize: 13, color: "var(--sf-warn)", overflowWrap: "anywhere", fontWeight: 600 }}>
+                                  {artifactWarningText(artifactWarning)} · 任务答复已回传
+                                </div>
+                              )}
                               {err && (
                                 <div style={{ fontSize: 13, color: "var(--sf-danger)", overflowWrap: "anywhere" }}>
                                   {clip(err, PROBE_DETAIL_LIMIT)}

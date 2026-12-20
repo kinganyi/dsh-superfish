@@ -290,6 +290,11 @@ export interface SteeringTargetReceiptDto {
   readonly nodeId?: string;
   readonly nodeName?: string;
   readonly remoteState?: SteeringRemoteTaskState;
+  /**
+   * Additive v3.2: the completed remote task replied but could not produce an artifact list
+   * (e.g. workspace snapshot limit). Absent on old receipts / normal replies.
+   */
+  readonly artifactsWarning?: string;
 }
 
 export interface ProjectRosterDto {
@@ -498,6 +503,9 @@ export interface StationTaskDto {
   readonly completedAt?: string | null;
   readonly repliedAt?: string | null;
   readonly ackedAt?: string | null;
+  /** Additive: non-blocking artifacts warning surfaced from resultJson for the task row. */
+  readonly artifactsWarning?: string;
+  readonly resultJson?: Readonly<Record<string, unknown>>;
 }
 
 export type FunctionRevisionStatusDto =
