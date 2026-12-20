@@ -463,12 +463,12 @@ function logTail(stdout, lines = 12) {
 }
 
 // ── T1: migration/schema sanity ────────────────────────────────────────────────
-await test("T1. fresh control schema v20 + schema_edition v3.2-unified + membership runtime column/index + reopen", () => {
+await test("T1. fresh control schema v21 + schema_edition v3.2-unified + membership runtime column/index + reopen", () => {
   const dir = makeDir("t1-schema");
   const st = SqliteStorage.open({ dataDir: dir });
   try {
     const h = st.getMigrationHealth();
-    eq(h.control.version, 20, "control schema version = 20");
+    eq(h.control.version, 21, "control schema version = 21");
     eq(String(st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get()?.value ?? ""), "v3.2-unified");
     const tables = st.controlDb
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('sf_runtime_nodes','sf_station_tasks') ORDER BY name")
@@ -503,7 +503,7 @@ await test("T1. fresh control schema v20 + schema_edition v3.2-unified + members
   }
   const st2 = SqliteStorage.open({ dataDir: dir });
   try {
-    eq(st2.getMigrationHealth().control.version, 20, "reopen stays v20");
+    eq(st2.getMigrationHealth().control.version, 21, "reopen stays v21");
   } finally {
     st2.close();
   }

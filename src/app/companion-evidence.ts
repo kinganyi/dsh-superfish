@@ -154,7 +154,9 @@ export function gatherEvidence(engine: ReadingPort, query: string, forceLookup =
   if (topics.bots.test(question)) {
     const bots = engine.listBotsBrief();
     if (bots.ok) {
-      const ordered = [...bots.data].sort((a, b) => Number(b.isFlagship) - Number(a.isFlagship));
+      const ordered = bots.data
+        .filter((b) => b.kind !== "tool_carrier")
+        .sort((a, b) => Number(b.isFlagship) - Number(a.isFlagship));
       const botState: Readonly<Record<string, string>> = {
         active: "使用中", paused: "已暂停", retired: "已停用", archived: "已归档", draft: "草稿",
       };

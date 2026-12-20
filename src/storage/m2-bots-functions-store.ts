@@ -14,7 +14,9 @@ import {
   CIRCUIT_BREAKER_THRESHOLD,
   computeRevisionBodyHash,
   computeStepsHash,
+  isBotKind,
   normalizeSkillSlug,
+  type BotKind,
   type BotDetailView,
   type BotVersionView,
   type BotWriterView,
@@ -140,6 +142,7 @@ function parseUtilityFromStored(raw: unknown): UtilityScore | null {
 
 export interface CreateBotInput {
   readonly name: string;
+  readonly kind?: BotKind;
   readonly scopeKind?: "project" | "org";
   readonly scopeId?: string;
   readonly roleKey?: string | null;
@@ -775,6 +778,7 @@ export class M2BotsFunctionsStore {
     return {
       botId,
       name: String(r.name),
+      kind: isBotKind(r.kind) ? r.kind : "agent",
       roleKey: strOrNull(r.role_key),
       scopeKind: String(r.scope_kind) as "project" | "org",
       scopeId: String(r.scope_id),
@@ -815,10 +819,16 @@ export class M2BotsFunctionsStore {
   }
 
   createBot(input: CreateBotInput, actorId: string): BotDetailView {
+    const rawKind: unknown = input.kind === undefined ? "agent" : input.kind;
+    if (!isBotKind(rawKind)) {
+      throw new Error(`INVALID_BOT_KIND: BOT kind must be one of agent/tool_carrier (got ${String(rawKind)})`);
+    }
+    const kind: BotKind = rawKind;
     const botId = nextId("bot");
     const now = nowIso();
     const scopeKind = input.scopeKind ?? "org";
     const scopeId = input.scopeId ?? "org:default";
+    const memoryScope = kind === "tool_carrier" ? null : `bot:${botId}`;
     let promptDocId: string | null = null;
 
     inImmediateTx(this.db, () => {
@@ -838,8 +848,8 @@ export class M2BotsFunctionsStore {
         .prepare(
           `INSERT INTO sf_bots
            (bot_id, name, role_key, scope_kind, scope_id, persona_ref, memory_scope, status,
-            is_flagship, active_version, avoid_frozen, created_by, created_at, owner)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 0, 1, 0, ?, ?, ?)`,
+            is_flagship, active_version, avoid_frozen, created_by, created_at, owner, kind)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 0, 1, 0, ?, ?, ?, ?)`,
         )
         .run(
           botId,
@@ -848,10 +858,11 @@ export class M2BotsFunctionsStore {
           scopeKind,
           scopeId,
           input.personaRef ?? null,
-          `bot:${botId}`,
+          memoryScope,
           actorId,
           now,
           input.owner ?? actorId,
+          kind,
         );
 
       this.db
@@ -983,8 +994,11 @@ export class M2BotsFunctionsStore {
   }
 
   setFlagshipBot(botId: string): BotDetailView | null {
-    const target = this.db.prepare("SELECT bot_id, status FROM sf_bots WHERE bot_id = ?").get(botId);
+    const target = this.db.prepare("SELECT bot_id, status, kind FROM sf_bots WHERE bot_id = ?").get(botId);
     if (!target || String(target.status) !== "active") return null;
+    if (String(target.kind) === "tool_carrier") {
+      throw new Error("TOOL_CARRIER_FLAGSHIP_FORBIDDEN: 工具载体 BOT 不能成为旗舰 BOT");
+    }
     inImmediateTx(this.db, () => {
       this.db.prepare("UPDATE sf_bots SET is_flagship = 0 WHERE is_flagship = 1").run();
       this.db.prepare("UPDATE sf_bots SET is_flagship = 1 WHERE bot_id = ?").run(botId);

@@ -123,10 +123,13 @@ export class M1GovernanceStore {
       if (!proj) return null;
 
       const botRow = this.db
-        .prepare("SELECT bot_id, name FROM sf_bots WHERE bot_id = ? AND status <> 'retired' LIMIT 1")
+        .prepare("SELECT bot_id, name, kind FROM sf_bots WHERE bot_id = ? AND status <> 'retired' LIMIT 1")
         .get(params.botId);
       if (!botRow) {
         throw new Error(`BOT_NOT_FOUND: BOT "${params.botId}" 不存在或已停用`);
+      }
+      if (String(botRow.kind ?? "agent") === "tool_carrier") {
+        throw new Error(`TOOL_CARRIER_ROLE_FORBIDDEN: 工具载体 BOT「${String(botRow.name)}」不能成为项目花名册成员`);
       }
 
       const role = params.role;

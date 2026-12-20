@@ -22,6 +22,26 @@ export type FunctionRevisionStatus =
 export type FunctionProposalKind = "create" | "improve" | "deprecate" | "merge";
 export type FunctionCaseKind = "golden" | "negative" | "calibration" | "regression";
 export type FunctionCaseSource = "manual" | "human_tag" | "edit_diff" | "reject_reason" | "replay";
+export type BotKind = "agent" | "tool_carrier";
+export const BOT_KINDS = ["agent", "tool_carrier"] as const;
+
+export function isBotKind(value: unknown): value is BotKind {
+  return value === "agent" || value === "tool_carrier";
+}
+
+/** Central capability check: tool carriers are not conversational/project BOTs. */
+export function isToolCarrier(bot: { readonly kind?: unknown } | null | undefined): boolean {
+  return bot?.kind === "tool_carrier";
+}
+
+/** Lightweight BOT projection for pickers / rosters; `kind` lets UIs separate carriers from agents. */
+export interface BotBriefView {
+  readonly botId: string;
+  readonly name: string;
+  readonly isFlagship: boolean;
+  readonly status: string;
+  readonly kind: BotKind;
+}
 
 export interface BotVersionView {
   readonly versionId: string;
@@ -74,6 +94,7 @@ export interface FunctionBriefView {
 export interface BotDetailView {
   readonly botId: string;
   readonly name: string;
+  readonly kind: BotKind;
   readonly roleKey: string | null;
   readonly scopeKind: "project" | "org";
   readonly scopeId: string;
@@ -637,7 +658,7 @@ export function planDynamicDelegation(params: {
   }> = [];
 
   for (const bot of params.bots) {
-    if (bot.status !== "active" || excluded.has(bot.botId)) continue;
+    if (bot.status !== "active" || isToolCarrier(bot) || excluded.has(bot.botId)) continue;
     const usableFunctions = bot.mountedFunctions.filter((f) => f.status === "published");
     let score = 0;
     const reasons: string[] = [];

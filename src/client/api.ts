@@ -362,6 +362,7 @@ export interface ProjectDetailDto {
 export interface BotBriefDto {
   readonly botId: string;
   readonly name: string;
+  readonly kind: import("../domain/bots-functions.ts").BotKind;
   readonly isFlagship: boolean;
   readonly status: string;
 }

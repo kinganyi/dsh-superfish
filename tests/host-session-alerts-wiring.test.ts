@@ -106,7 +106,7 @@ describe("真实 Host 接线（applyForTest + Fake ctx）", () => {
       expect(firstSnapshot.items.map((item) => item.id)).toEqual(["session:turn:s-host:1"]);
       const completedItem = firstSnapshot.items[0]!;
       expect(completedItem.kind).toBe("attention");
-      expect(completedItem.summary).toBe("本轮任务已完成");
+      expect(completedItem.summary).toBe("会话「宿主接线标题」：本轮任务已完成");
 
       let release!: (value: "allowed-once") => void;
       const downstream = new Promise<"allowed-once">((resolve) => {

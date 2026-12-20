@@ -4,7 +4,9 @@
  */
 import type { StoredEventRow } from "./events-hashchain.ts";
 import type {
+  BotBriefView,
   BotDetailView,
+  BotKind,
   BotWriterView,
   CreateFunctionRevisionDraftInput,
   FunctionBriefView,
@@ -508,7 +510,7 @@ export interface StoragePort {
 
   // ── M1: Projects, Goals, Streams, Sessions, Presence, Timelines, Rooms ──
   getFlagshipBot(): { readonly botId: string; readonly name: string } | null;
-  listBotsBrief(): ReadonlyArray<{ readonly botId: string; readonly name: string; readonly isFlagship: boolean; readonly status: string }>;
+  listBotsBrief(): readonly BotBriefView[];
   listProjects(): readonly ProjectSummaryView[];
   getProjectDetail(projectKey: string): ProjectDetailView | null;
   /** Side-effect-free project status read (`active` | `paused` | `archived`), null when missing. */
@@ -804,6 +806,7 @@ export interface StoragePort {
   createBot(
     input: {
       readonly name: string;
+      readonly kind?: BotKind;
       readonly scopeKind?: "project" | "org";
       readonly scopeId?: string;
       readonly roleKey?: string | null;

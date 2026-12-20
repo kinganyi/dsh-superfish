@@ -16,6 +16,8 @@ import {
 } from "./engine-cache.ts";
 import {
   buildAvoidFromDoesNotCover,
+  isBotKind,
+  isToolCarrier,
   parseFunctionPackage,
   planDynamicDelegation,
   serializeFunctionPackage,
@@ -160,6 +162,7 @@ function mapRoleProvisionError(err: unknown): DomainResult<ProjectMembershipView
     "SESSION_ALREADY_BOUND",
     "SESSION_CLOSED",
     "SESSION_ARCHIVED",
+    "TOOL_CARRIER_ROLE_FORBIDDEN",
   ];
   for (const code of codes) {
     if (msg.startsWith(code + ":")) {
@@ -6161,6 +6164,12 @@ export class SuperfishEngine {
     const bot = this.storage.getBotDetail(v.botId);
     if (!bot) return errResult("BOT_NOT_FOUND", `BOT "${v.botId}" 不存在`);
     if (bot.status === "retired") return errResult("BOT_RETIRED", `BOT「${bot.name}」已退役，不能指派项目岗位`);
+    if (isToolCarrier(bot)) {
+      return errResult(
+        "TOOL_CARRIER_ROLE_FORBIDDEN",
+        `BOT「${bot.name}」是工具载体，不能指派项目岗位（pm / leader / worker）`,
+      );
+    }
 
     if (v.role !== "pm" && v.streamId) {
       const stream = detail.streams.find((s) => s.streamId === v.streamId && s.status === "active");
@@ -7040,6 +7049,9 @@ export class SuperfishEngine {
     if (!input.name || input.name.trim().length === 0) {
       return errResult("INVALID_BOT_NAME", "BOT name is required");
     }
+    if (input.kind !== undefined && !isBotKind(input.kind)) {
+      return errResult("INVALID_BOT_KIND", "BOT kind must be one of agent/tool_carrier");
+    }
     const attr = resolveAttributionEnvelope({
       actorKind: options?.actorKind ?? "human",
       actorId,
@@ -7054,7 +7066,7 @@ export class SuperfishEngine {
           type: "bot.created",
           actor: { kind: attr.actorKind, id: attr.actorId },
           subject: { kind: "bot", id: bot.botId },
-          payload: { name: bot.name, scopeKind: bot.scopeKind, scopeId: bot.scopeId },
+          payload: { name: bot.name, kind: bot.kind, scopeKind: bot.scopeKind, scopeId: bot.scopeId },
           refs: [{ kind: "bot", id: bot.botId }],
           traceId,
         });
@@ -7295,6 +7307,10 @@ export class SuperfishEngine {
       override: options?.attribution,
     });
     try {
+      const target = this.storage.getBotDetail(botId);
+      if (target && isToolCarrier(target)) {
+        return errResult("TOOL_CARRIER_FLAGSHIP_FORBIDDEN", `工具载体 BOT「${target.name}」不能成为旗舰 BOT`);
+      }
       const updated = this.storage.runControlTx(() => {
         const bot = this.storage.setFlagshipBot(botId);
         if (!bot) return null;
@@ -7312,7 +7328,11 @@ export class SuperfishEngine {
       if (!updated) return errResult("BOT_NOT_FOUND", `Active BOT not found: ${botId}`);
       return okResult(updated, [{ kind: "refresh_panel", scope: "bots" }]);
     } catch (err) {
-      return errResult("BOT_FLAGSHIP_FAILED", err instanceof Error ? err.message : String(err));
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.startsWith("TOOL_CARRIER_FLAGSHIP_FORBIDDEN:")) {
+        return errResult("TOOL_CARRIER_FLAGSHIP_FORBIDDEN", msg.slice("TOOL_CARRIER_FLAGSHIP_FORBIDDEN:".length).trim());
+      }
+      return errResult("BOT_FLAGSHIP_FAILED", msg);
     }
   }
 
@@ -8691,6 +8711,23 @@ export class SuperfishEngine {
     });
     if (!resolvedScope.ok) {
       return errResult(resolvedScope.code, resolvedScope.message);
+    }
+    // Tool carriers are stateless execution identities; never let them own or write memory under
+    // any scope (bot scope target, caller botId, or non-human createdById).
+    const carrierCheckIds = new Set<string>();
+    if (typeof input.botId === "string" && input.botId.trim().length > 0) carrierCheckIds.add(input.botId.trim());
+    if (resolvedScope.scopeKind === "bot") carrierCheckIds.add(resolvedScope.scopeId);
+    if (input.createdByKind !== "human" && typeof input.createdById === "string" && input.createdById.trim().length > 0) {
+      carrierCheckIds.add(input.createdById.trim());
+    }
+    for (const candidateBotId of carrierCheckIds) {
+      const candidateBot = this.storage.getBotDetail(candidateBotId);
+      if (candidateBot && isToolCarrier(candidateBot)) {
+        return errResult(
+          "TOOL_CARRIER_MEMORY_FORBIDDEN",
+          `工具载体 BOT「${candidateBot.name}」不拥有记忆域，禁止写入或代理写入长期记忆`,
+        );
+      }
     }
     // Shared role-scope memory is human-admitted only: AI/BOT callers must go through the
     // mem_admissions proposal flow (`superfish_remember` -> pending admission), never write directly.

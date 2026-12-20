@@ -108,7 +108,7 @@ function makeMessage(overrides: Partial<RoomMessageDto> = {}): RoomMessageDto {
 }
 
 const bots: BotBriefDto[] = [
-  { botId: SHARED_BOT, name: "超级肥鱼", isFlagship: true, status: "active" },
+  { botId: SHARED_BOT, name: "超级肥鱼", kind: "agent", isFlagship: true, status: "active" },
 ];
 
 function chatProps(message: RoomMessageDto, overrides: Record<string, unknown> = {}) {

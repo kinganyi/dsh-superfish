@@ -434,6 +434,22 @@ export class M3MemoryVaultStore {
     readonly code: string;
     readonly message: string;
   } {
+    // Tool carriers are stateless tool-execution identities: they must never accumulate owner or
+    // long-term agent memory. Check both the target bot scope and a bot/worker caller id so a
+    // caller cannot route around the guard by writing into a project/role scope under a carrier id.
+    const touchedBotIds = new Set<string>();
+    if (input.scopeKind === "bot") touchedBotIds.add(input.scopeId);
+    if (input.createdByKind !== "human") touchedBotIds.add(input.createdById);
+    for (const botId of touchedBotIds) {
+      const row = this.controlDb.prepare("SELECT kind FROM sf_bots WHERE bot_id = ? LIMIT 1").get(botId);
+      if (row && String(row.kind ?? "agent") === "tool_carrier") {
+        return {
+          ok: false,
+          code: "TOOL_CARRIER_MEMORY_FORBIDDEN",
+          message: `工具载体 BOT「${botId}」不拥有记忆域，禁止写入或代理写入长期记忆`,
+        };
+      }
+    }
     const hash = contentHash(input.title, input.body);
     const entryId = nextId("memory");
     const now = nowIso();

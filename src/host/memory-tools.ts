@@ -20,6 +20,7 @@ import {
 } from "../domain/admission-gates.ts";
 import { isEvolutionProposalKind, uniqueProposalTags } from "../domain/decision-evolution.ts";
 import type { EngineForTools } from "../domain/engine.ts";
+import { isToolCarrier } from "../domain/bots-functions.ts";
 import {
   AI_REMEMBER_ALLOWED_KINDS,
   defaultDecayClassForMemoryKind,
@@ -154,6 +155,16 @@ export function buildMemoryToolDefinitions(
           && (actor.hostSessionId !== null || hasExplicitClaimedBot)
             ? actor.actorId
             : null;
+        if (boundBotId) {
+          const boundBot = deps.engine.getBotDetail(boundBotId);
+          if (boundBot.ok && isToolCarrier(boundBot.data)) {
+            return toolErrorResponse(
+              "superfish_remember",
+              "TOOL_CARRIER_MEMORY_FORBIDDEN",
+              `工具载体 BOT「${boundBot.data.name}」不拥有记忆域，禁止写入长期记忆或提交记忆提案`,
+            );
+          }
+        }
         const rawScopeId =
           typeof args.scopeId === "string" && args.scopeId.trim().length > 0
             ? args.scopeId.trim()

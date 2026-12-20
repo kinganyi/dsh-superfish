@@ -61,22 +61,22 @@ function expectThrow(fn, regex, msg) {
 }
 
 // ── T1: fresh migrations + adopted schemas + guards ───────────────────────────
-await test("W2-1 fresh migrations: control v20 / memory v9 / corpus v5, 33 SQL files, adopted store schemas, index manifest", () => {
+await test("W2-1 fresh migrations: control v21 / memory v9 / corpus v5, 34 SQL files, adopted store schemas, index manifest", () => {
   const counts = {};
   for (const kind of ["control", "memory", "corpus"]) {
     counts[kind] = readdirSync(join(MIG_ROOT, kind)).filter((f) => /^\d+_.+\.sql$/.test(f)).length;
   }
-  assert.deepEqual(counts, { control: 20, memory: 9, corpus: 4 });
-  assert.equal(counts.control + counts.memory + counts.corpus, 33, "33 migration files total");
+  assert.deepEqual(counts, { control: 21, memory: 9, corpus: 4 });
+  assert.equal(counts.control + counts.memory + counts.corpus, 34, "34 migration files total");
 
   const dir = makeTempDir("fresh");
   let st = null;
   try {
     st = SqliteStorage.open({ dataDir: dir, memoryAccessRetention: false });
     const h = st.getMigrationHealth();
-    assert.deepEqual([h.control.version, h.memory.version, h.corpus.version], [20, 9, 5]);
+    assert.deepEqual([h.control.version, h.memory.version, h.corpus.version], [21, 9, 5]);
     assert.ok(h.control.ok && h.memory.ok && h.corpus.ok);
-    assert.equal(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations").get().n, 20);
+    assert.equal(st.controlDb.prepare("SELECT count(*) AS n FROM sf_migrations").get().n, 21);
     assert.equal(st.memoryDb.prepare("SELECT count(*) AS n FROM mem_migrations").get().n, 9);
     assert.equal(st.corpusDb.prepare("SELECT count(*) AS n FROM corpus_migrations").get().n, 4);
 
@@ -308,7 +308,7 @@ await test("W2-4 legacy v18 upgrade adopts library/companion data, adds project 
     buildLegacyV18(dir);
     st = SqliteStorage.open({ dataDir: dir, memoryAccessRetention: false });
     const h = st.getMigrationHealth();
-    assert.deepEqual([h.control.version, h.memory.version, h.corpus.version], [20, 9, 5]);
+    assert.deepEqual([h.control.version, h.memory.version, h.corpus.version], [21, 9, 5]);
     const db = st.controlDb;
     assert.equal(Number(scalar(db, "SELECT count(*) AS n FROM sf_library_items")), 2);
     assert.equal(Number(scalar(db, "SELECT count(*) AS n FROM sf_library_projects")), 1, "orphan project/item links removed, valid link kept");

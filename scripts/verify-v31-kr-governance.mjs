@@ -388,7 +388,7 @@ await test("T1. control v12→v15 migration keeps legacy KRs as legacy_unreviewe
       let st = SqliteStorage.open({ dataDir: mdir });
       let health = st.getMigrationHealth();
       ok(health.control.ok === true, `control migration health: ${JSON.stringify(health.control)}`);
-    ok(health.control.version === 20, `control version must be exactly v20 (0013 KR + 0014 patrol + 0015 remote station + 0016 membership runtime + 0017 root-unbind + 0018 indexes + 0019 store adoption + 0020 delegations), got ${health.control.version}`);
+    ok(health.control.version === 21, `control version must be exactly v21 (0013 KR + 0014 patrol + 0015 remote station + 0016 membership runtime + 0017 root-unbind + 0018 indexes + 0019 store adoption + 0020 delegations + 0021 bot kind), got ${health.control.version}`);
       const edition = st.controlDb.prepare("SELECT value FROM sf_meta WHERE key = 'schema_edition'").get();
       eq(String(edition?.value ?? ""), "v3.2-unified", "schema_edition updated by 0015");
 

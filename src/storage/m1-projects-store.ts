@@ -9,6 +9,7 @@ import { nextId, nowIso } from "../domain/ids.ts";
 import { comparablePathKey } from "../domain/path-utils.ts";
 import { detectScopeOverlaps } from "../domain/presence-scope.ts";
 import { isRoleRetirementCloseReason } from "../domain/role-retirement.ts";
+import type { BotBriefView } from "../domain/bots-functions.ts";
 import {
   computeHonestProgress,
   computeWeightedStreamProgress,
@@ -321,9 +322,10 @@ export class M1ProjectsStore {
     const botNameById = new Map<string, string>();
     let flagshipBotName: string | null = null;
     let firstActiveBotName: string | null = null;
-    for (const b of this.db.prepare("SELECT bot_id, name, is_flagship, status FROM sf_bots ORDER BY created_at ASC").all()) {
+    for (const b of this.db.prepare("SELECT bot_id, name, is_flagship, status, kind FROM sf_bots ORDER BY created_at ASC").all()) {
       const name = String(b.name);
       botNameById.set(String(b.bot_id), name);
+      if (String(b.kind ?? "agent") === "tool_carrier") continue;
       if (String(b.status) === "active") {
         if (firstActiveBotName === null) firstActiveBotName = name;
         if (Number(b.is_flagship) === 1) flagshipBotName = name;
@@ -345,35 +347,39 @@ export class M1ProjectsStore {
 
   private assertBotExists(botId: string): void {
     const row = this.db
-      .prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ? AND status <> 'retired' LIMIT 1")
+      .prepare("SELECT bot_id, kind FROM sf_bots WHERE bot_id = ? AND status <> 'retired' LIMIT 1")
       .get(botId);
     if (!row) {
       throw new Error(`BOT_NOT_FOUND: defaultBotId "${botId}" does not exist or is retired`);
+    }
+    if (String(row.kind) === "tool_carrier") {
+      throw new Error(`TOOL_CARRIER_ROLE_FORBIDDEN: 工具载体 BOT "${botId}" 不能担任项目岗位`);
     }
   }
 
   getFlagshipBot(): { readonly botId: string; readonly name: string } | null {
     const flagship = this.db
-      .prepare("SELECT bot_id, name FROM sf_bots WHERE is_flagship = 1 AND status = 'active' LIMIT 1")
+      .prepare("SELECT bot_id, name FROM sf_bots WHERE is_flagship = 1 AND status = 'active' AND kind = 'agent' LIMIT 1")
       .get();
     if (flagship) {
       return { botId: String(flagship.bot_id), name: String(flagship.name) };
     }
     const fallback = this.db
-      .prepare("SELECT bot_id, name FROM sf_bots WHERE status = 'active' ORDER BY created_at ASC LIMIT 1")
+      .prepare("SELECT bot_id, name FROM sf_bots WHERE status = 'active' AND kind = 'agent' ORDER BY created_at ASC LIMIT 1")
       .get();
     return fallback ? { botId: String(fallback.bot_id), name: String(fallback.name) } : null;
   }
 
-  listBotsBrief(): ReadonlyArray<{ readonly botId: string; readonly name: string; readonly isFlagship: boolean; readonly status: string }> {
+  listBotsBrief(): readonly BotBriefView[] {
     return this.db
-      .prepare("SELECT bot_id, name, is_flagship, status FROM sf_bots ORDER BY is_flagship DESC, created_at ASC")
+      .prepare("SELECT bot_id, name, is_flagship, status, kind FROM sf_bots ORDER BY is_flagship DESC, created_at ASC")
       .all()
       .map((r) => ({
         botId: String(r.bot_id),
         name: String(r.name),
         isFlagship: Number(r.is_flagship) === 1,
         status: String(r.status),
+        kind: String(r.kind ?? "agent") === "tool_carrier" ? "tool_carrier" : "agent",
       }));
   }
 
@@ -1926,7 +1932,9 @@ export class M1ProjectsStore {
   switchSessionBot(sessionUid: string, botId: string): SessionView | null {
     const ok = inImmediateTx(this.db, () => {
       const sess = this.db.prepare("SELECT session_uid, bot_id FROM sf_sessions WHERE session_uid = ?").get(sessionUid);
-      const bot = this.db.prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ? AND status = 'active'").get(botId);
+      const bot = this.db
+        .prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ? AND status = 'active' AND kind = 'agent'")
+        .get(botId);
       if (!sess || !bot) return false;
       const now = nowIso();
       const prevBotId = String(sess.bot_id);

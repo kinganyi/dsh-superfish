@@ -1884,17 +1884,21 @@ export class M4DecisionEvolutionStore {
       // Resolve a valid FK `bot_id` from `sf_bots` (never fail FK on empty DB!)
       let resolvedBotId: string | null = null;
       if (options?.botId && options.botId.trim().length > 0) {
-        const b = this.controlDb.prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ? LIMIT 1").get(options.botId.trim());
+        const b = this.controlDb
+          .prepare("SELECT bot_id FROM sf_bots WHERE bot_id = ? AND kind = 'agent' LIMIT 1")
+          .get(options.botId.trim());
         if (b) resolvedBotId = String(b.bot_id);
       }
       if (!resolvedBotId) {
         const flagship = this.controlDb
-          .prepare("SELECT bot_id FROM sf_bots WHERE is_flagship = 1 AND status = 'active' LIMIT 1")
+          .prepare("SELECT bot_id FROM sf_bots WHERE is_flagship = 1 AND status = 'active' AND kind = 'agent' LIMIT 1")
           .get();
         if (flagship) resolvedBotId = String(flagship.bot_id);
       }
       if (!resolvedBotId) {
-        const anyBot = this.controlDb.prepare("SELECT bot_id FROM sf_bots ORDER BY created_at ASC LIMIT 1").get();
+        const anyBot = this.controlDb
+          .prepare("SELECT bot_id FROM sf_bots WHERE kind = 'agent' ORDER BY created_at ASC LIMIT 1")
+          .get();
         if (anyBot) resolvedBotId = String(anyBot.bot_id);
       }
       if (!resolvedBotId) {
