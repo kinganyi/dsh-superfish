@@ -628,6 +628,7 @@ export class AvatarRelay implements AvatarRelayPort {
       artifactCount: stagedForResult.length,
       artifacts: stagedForResult.map((a) => ({ relPath: a.relPath, sha256: a.sha256, bytes: a.bytes })),
       skippedArtifactCount: Array.isArray(outbox.skippedArtifacts) ? outbox.skippedArtifacts.length : 0,
+      ...(isObject(outbox.workspaceAclRepair) ? { workspaceAclRepair: outbox.workspaceAclRepair } : {}),
       dsh: {
         exitCode: dsh.exitCode ?? outbox.exitCode ?? null,
         finalKind: dsh.finalKind ?? null,

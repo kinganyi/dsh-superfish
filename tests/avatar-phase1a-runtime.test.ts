@@ -55,7 +55,9 @@ function sha256Hex(buf: Buffer | string): string {
 }
 
 function makeConfig(root: string, overrides: Record<string, unknown> = {}) {
-  const cfg = { ...worker.defaultConfig(root), ...overrides };
+  // These protocol tests use synthetic runners/temp directories without a real station ACL probe;
+  // N9 post-exit ACL verification has its own real-worker tests in avatar-phase1b.test.ts.
+  const cfg = { ...worker.defaultConfig(root), repairWorkspaceAclOnKill: false, ...overrides };
   for (const dir of [cfg.dshHome, cfg.agentsHome, cfg.workspaceDir, join(root, "station", "bin")]) mkdirSync(dir, { recursive: true });
   return cfg;
 }

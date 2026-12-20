@@ -930,12 +930,7 @@ export function runAclProbe(cfg, workDir) {
   if (!cfg.aclProbePath || !fs.existsSync(cfg.aclProbePath)) {
     return { ok: false, code: "STATION_ACL_UNSAFE", message: "acl probe script missing", safe: false, roots: [] };
   }
-  const roots = [
-    ["workDir", path.resolve(workDir)],
-    ["home", path.resolve(cfg.dshHome)],
-    ["station", path.join(path.resolve(workDir), "station")],
-    ["workspace", path.resolve(cfg.workspaceDir)],
-  ];
+  const roots = protectedRootLocations(cfg, workDir);
   const results = [];
   const sys = process.env.SystemRoot || process.env.SYSTEMROOT || "C:\\Windows";
   const ps = path.join(sys, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -972,6 +967,15 @@ export function runAclProbe(cfg, workDir) {
   return allSafe
     ? { ok: true, code: "OK", safe: true, allowedSids, roots: results }
     : { ok: false, code: "STATION_ACL_UNSAFE", message: "one or more protected roots failed the ACL probe", safe: false, allowedSids, roots: results };
+}
+
+function protectedRootLocations(cfg, workDir) {
+  return [
+    ["workDir", path.resolve(workDir)],
+    ["home", path.resolve(cfg.dshHome)],
+    ["station", path.join(path.resolve(workDir), "station")],
+    ["workspace", path.resolve(cfg.workspaceDir)],
+  ];
 }
 
 function findSessionStorage(dshHome, sessionId) {
@@ -1856,6 +1860,20 @@ export async function runDshHeadless({
   }, 100);
   const closedResult = await closePromise;
   clearInterval(timer);
+  // A close event is the OS-level proof that this spawned main process ended. Re-check the
+  // recorded identity before any post-exit ACL maintenance so a still-live or contradictory
+  // child can never race an icacls repair. Windows occasionally keeps an exited process in
+  // WMI for a brief moment; retry a couple of times before declaring the exit unconfirmed.
+  let exitUnconfirmed = false;
+  if (!killRefused && childIdentity) {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const actual = processInspector(child.pid);
+      const stillSame = Boolean(actual && sameIdentity(intended, actual));
+      if (!stillSame) { exitUnconfirmed = false; break; }
+      exitUnconfirmed = true;
+      if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+  }
   if (killRequested && !killRefused) {
     // The process `close` event has already fired after a taskkill that was preceded by a fresh
     // PID+start-time+command-line match. Do not spawn another slow WMI query on the result path.
@@ -1885,6 +1903,7 @@ export async function runDshHeadless({
     timedOut,
     killRefused,
     killConfirmed: timedOut || cancelled ? killConfirmed : false,
+    exitUnconfirmed,
     cancelDetectedAt,
     overflow,
     spawnError: closedResult.error ?? null,
@@ -1929,38 +1948,249 @@ function classifyDshFailure(rr, requestedSessionId) {
   return "DSH_NOT_COMPLETED";
 }
 
+function normalizeAllowedSids(cfg) {
+  const sids = Array.isArray(cfg?.allowedSids)
+    ? cfg.allowedSids.map((s) => String(s).trim().toUpperCase()).filter(Boolean)
+    : [];
+  if (sids.length === 0) return { ok: false, reason: "NO_ALLOWED_SIDS", sids: [] };
+  for (const sid of sids) {
+    if (!/^S-\d+(?:-\d+)+$/.test(sid) || BROAD_SIDS.has(sid)) {
+      return { ok: false, reason: `BROAD_OR_INVALID_ALLOWED_SID:${sid}`.slice(0, 200), sids: [] };
+    }
+  }
+  const unique = [...new Set(sids)];
+  return { ok: true, sids: unique, ownerSid: unique.includes("S-1-5-32-544") ? "S-1-5-32-544" : unique[0], reason: null };
+}
+
+function summarizeAclProbeRoots(probe) {
+  const roots = Array.isArray(probe?.roots) ? probe.roots : [];
+  return roots.map((r) => ({
+    label: String(r?.label ?? ""),
+    root: String(r?.root ?? ""),
+    safe: r?.safe === true,
+    exitCode: r?.exitCode ?? null,
+    areAccessRulesProtected: r?.areAccessRulesProtected ?? null,
+    reasonCodes: Array.isArray(r?.reasonCodes) ? r.reasonCodes.map(String).slice(0, 16) : ["UNRESOLVED_PROBE_RESULT"],
+    nonAllowlistAceCount: r?.nonAllowlistAceCount ?? null,
+    inheritedAceCount: r?.inheritedAceCount ?? null,
+    ...(r?.error ? { error: String(r.error).slice(0, 300) } : {}),
+  }));
+}
+
 /**
- * DSH's Windows workspace-write sandbox attaches temporary ACEs to the workspace directory; a
- * forced cancellation can leave them behind. After a confirmed kill, restore ONLY the configured
- * workspace root DACL to the exact configured SID allowlist (protected, no inherited ACEs), so the
- * next fail-closed preflight sees the same station contract instead of being permanently poisoned.
- * This never runs for killRefused/unknown-child outcomes (B2 lease remains held).
+ * Apply the same three exact allowlist ACL operations as the forced-kill path. This is a pure
+ * mutation primitive: it does not decide whether repair is warranted and does not claim success.
+ * The caller must have already probed the roots and must re-probe after this returns. Only the
+ * four station-owned protected roots (workDir/home/station/workspace) and cfg.allowedSids may
+ * be passed; broad/unknown SIDs or a mismatched root fail closed before any command runs.
  */
-export function repairWorkspaceAclAfterForcedKill(cfg, workDir) {
-  if (process.platform !== "win32" || cfg?.repairWorkspaceAclOnKill === false) return { attempted: false, ok: true, reason: "disabled_or_non_windows" };
+export function repairProtectedRootAcl(cfg, workDir, roots, options = {}) {
+  const norm = normalizeAllowedSids(cfg);
+  if (!norm.ok) {
+    return {
+      attempted: false, ok: false, commandsOk: false, repaired: false, reason: norm.reason,
+      allowedSidCount: 0, ownerSid: null, roots: [], checkedAt: nowIso(),
+    };
+  }
+  const workRoot = path.resolve(workDir);
+  const locations = protectedRootLocations(cfg, workDir);
+  const expected = new Map(locations.map(([label, root]) => [label, path.resolve(root)]));
+  const requested = Array.isArray(roots) && roots.length > 0
+    ? roots
+    : locations.map(([label, root]) => ({ label, root }));
+  const selected = [];
+  const seen = new Set();
+  for (const item of requested) {
+    const label = String(item?.label ?? "");
+    const wantedRoot = expected.get(label);
+    if (!wantedRoot) {
+      return {
+        attempted: false, ok: false, commandsOk: false, repaired: false, reason: `UNKNOWN_PROTECTED_ROOT:${label}`.slice(0, 200),
+        allowedSidCount: norm.sids.length, ownerSid: norm.ownerSid, roots: [], checkedAt: nowIso(),
+      };
+    }
+    const suppliedRoot = item?.root ? path.resolve(String(item.root)) : wantedRoot;
+    if (suppliedRoot.toLowerCase() !== wantedRoot.toLowerCase()) {
+      return {
+        attempted: false, ok: false, commandsOk: false, repaired: false, reason: `PROTECTED_ROOT_MISMATCH:${label}`.slice(0, 200),
+        allowedSidCount: norm.sids.length, ownerSid: norm.ownerSid, roots: [], checkedAt: nowIso(),
+      };
+    }
+    if (label !== "workDir") {
+      const rel = path.relative(workRoot, wantedRoot);
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+        return {
+          attempted: false, ok: false, commandsOk: false, repaired: false, reason: `PROTECTED_ROOT_OUTSIDE_WORKDIR:${label}`.slice(0, 200),
+          allowedSidCount: norm.sids.length, ownerSid: norm.ownerSid, roots: [], checkedAt: nowIso(),
+        };
+      }
+    }
+    if (seen.has(label)) continue;
+    seen.add(label);
+    selected.push([label, wantedRoot]);
+  }
+  if (selected.length === 0) {
+    return {
+      attempted: false, ok: true, commandsOk: true, repaired: false, reason: "NO_ROOTS_TO_REPAIR",
+      allowedSidCount: norm.sids.length, ownerSid: norm.ownerSid, roots: [], checkedAt: nowIso(),
+    };
+  }
+  const commandRunner = typeof options.commandRunner === "function"
+    ? options.commandRunner
+    : (exe, args) => spawnSync(exe, args, { encoding: "utf8", windowsHide: true, timeout: 20_000 });
+  const grants = norm.sids.map((sid) => `*${sid}:(OI)(CI)F`);
+  let anyCommand = false;
+  const rootResults = [];
+  for (const [label, root] of selected) {
+    const steps = [
+      ["icacls.exe", [root, "/reset", "/Q"]],
+      ["icacls.exe", [root, "/setowner", `*${norm.ownerSid}`]],
+      ["icacls.exe", [root, "/inheritance:r", "/grant:r", ...grants]],
+    ];
+    let rootOk = true;
+    let reason = null;
+    const commands = [];
+    for (let stepIndex = 0; stepIndex < steps.length; stepIndex += 1) {
+      const [exe, args] = steps[stepIndex];
+      anyCommand = true;
+      let r;
+      try { r = commandRunner(exe, args); } catch (error) {
+        rootOk = false;
+        reason = `icacls_step_${stepIndex + 1}_exception:${String(error?.message ?? error)}`.slice(0, 200);
+        commands.push({ step: stepIndex + 1, exe, ok: false, exitCode: null, error: String(error?.message ?? error).slice(0, 200) });
+        break;
+      }
+      const commandOk = Boolean(r && r.status === 0);
+      commands.push({ step: stepIndex + 1, exe, ok: commandOk, exitCode: r?.status ?? null });
+      if (!commandOk) {
+        rootOk = false;
+        reason = `icacls_step_${stepIndex + 1}_exit_${String(r?.status)}`.slice(0, 200);
+        break;
+      }
+    }
+    rootResults.push({ label, root, ok: rootOk, reason: rootOk ? null : reason, commands });
+  }
+  const allOk = rootResults.every((r) => r.ok);
+  return {
+    attempted: anyCommand,
+    ok: allOk,
+    commandsOk: allOk,
+    repaired: false,
+    allowedSidCount: norm.sids.length,
+    ownerSid: norm.ownerSid,
+    roots: rootResults,
+    reason: allOk ? "ACL_RESET_APPLIED" : (rootResults.find((r) => !r.ok)?.reason ?? "ICACLS_FAILED"),
+    checkedAt: nowIso(),
+  };
+}
+
+/**
+ * Compatibility wrapper for the Phase1A forced-kill entry point. New runtime code uses
+ * verifyAndRepairWorkspaceAclAfterExit so every confirmed DSH exit is first probed. This wrapper
+ * only applies the exact workspace-root reset commands and still never claims a verified state.
+ */
+export function repairWorkspaceAclAfterForcedKill(cfg, workDir, options = {}) {
+  if (process.platform !== "win32" || cfg?.repairWorkspaceAclOnKill === false) {
+    return { attempted: false, ok: true, reason: "disabled_or_non_windows" };
+  }
   const workRoot = path.resolve(String(workDir ?? ""));
   const ws = path.resolve(String(cfg?.workspaceDir ?? ""));
   const rel = path.relative(workRoot, ws);
   if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return { attempted: false, ok: false, reason: "WORKSPACE_UNSAFE" };
-  const sids = (Array.isArray(cfg?.allowedSids) ? cfg.allowedSids : [])
-    .map(String).filter((s) => /^S-1-\d+(?:-\d+){1,15}$/.test(s));
-  if (sids.length === 0) return { attempted: false, ok: false, reason: "NO_ALLOWED_SIDS" };
-  const ownerSid = sids.includes("S-1-5-32-544") ? "S-1-5-32-544" : sids[0];
-  const grants = sids.map((sid) => `*${sid}:(OI)(CI)F`);
-  const steps = [
-    ["icacls.exe", [ws, "/reset", "/Q"]],
-    ["icacls.exe", [ws, "/setowner", `*${ownerSid}`]],
-    ["icacls.exe", [ws, "/inheritance:r", "/grant:r", ...grants]],
-  ];
-  for (let stepIndex = 0; stepIndex < steps.length; stepIndex += 1) {
-    const [exe, args] = steps[stepIndex];
-    let r;
-    try { r = spawnSync(exe, args, { encoding: "utf8", windowsHide: true, timeout: 20_000 }); } catch (error) {
-      return { attempted: true, ok: false, reason: String(error?.message ?? error).slice(0, 200) };
-    }
-    if (!r || r.status !== 0) return { attempted: true, ok: false, reason: `icacls_step_${stepIndex + 1}_exit_${String(r?.status)}`.slice(0, 200) };
+  const r = repairProtectedRootAcl(cfg, workDir, [{ label: "workspace", root: ws }], options);
+  if (!r.attempted) return { attempted: false, ok: false, reason: r.reason };
+  return {
+    attempted: true, ok: r.ok, allowedSidCount: r.allowedSidCount, ownerSid: r.ownerSid, roots: r.roots,
+    ...(r.ok ? {} : { reason: r.reason }),
+  };
+}
+
+/**
+ * N9 post-exit ACL guard. DSH's Windows workspace-write sandbox can leave temporary ACEs after a
+ * NORMAL completed turn (not only after a forced kill). After the spawned DSH process has ended,
+ * run the real read-only acl-probe against all four protected roots; if any root is unsafe, restore
+ * only those unsafe station-owned roots to the exact cfg.allowedSids protected DACL, then run the
+ * real probe again. No icacls command is issued when the probe is already safe. `ok` always reflects
+ * the post-condition probe, never command exit code alone; a failed repair remains ok=false.
+ */
+export function verifyAndRepairWorkspaceAclAfterExit(cfg, workDir, options = {}) {
+  const now = typeof options.now === "function" ? options.now : nowIso;
+  const probe = typeof options.probe === "function" ? options.probe : runAclProbe;
+  const repair = typeof options.repair === "function" ? options.repair : repairProtectedRootAcl;
+  const disabled = {
+    checked: false, verified: false, attempted: false, ok: true, repaired: false,
+    safeBefore: null, safeAfter: null, checkedAt: now(), reason: "disabled_or_non_windows",
+  };
+  if (process.platform !== "win32" || cfg?.repairWorkspaceAclOnKill === false) return disabled;
+  const norm = normalizeAllowedSids(cfg);
+  if (!norm.ok) {
+    return {
+      checked: false, verified: false, attempted: false, ok: false, repaired: false,
+      safeBefore: false, safeAfter: false, rootsBefore: [], rootsAfter: [],
+      allowedSidCount: 0, ownerSid: null, checkedAt: now(), reason: norm.reason,
+      code: "STATION_ACL_UNSAFE",
+    };
   }
-  return { attempted: true, ok: true, allowedSidCount: sids.length, ownerSid };
+  const expected = new Map(protectedRootLocations(cfg, workDir).map(([label, root]) => [label, path.resolve(root).toLowerCase()]));
+  const wellFormed = (summary) => summary.length === expected.size && summary.every((r) =>
+    expected.has(r.label) && expected.get(r.label) === path.resolve(r.root).toLowerCase());
+  const runProbe = () => {
+    try { return probe(cfg, workDir); } catch (error) {
+      return { ok: false, code: "ACL_PROBE_EXCEPTION", safe: false, roots: [], message: String(error?.message ?? error).slice(0, 500) };
+    }
+  };
+  const beforeRaw = runProbe();
+  const rootsBefore = summarizeAclProbeRoots(beforeRaw);
+  if (!wellFormed(rootsBefore)) {
+    return {
+      checked: true, verified: false, attempted: false, ok: false, repaired: false,
+      safeBefore: false, safeAfter: false, rootsBefore, rootsAfter: [],
+      allowedSidCount: norm.sids.length, ownerSid: norm.ownerSid, checkedAt: now(),
+      reason: String(beforeRaw?.message || beforeRaw?.code || "ACL_PROBE_RESULT_INVALID").slice(0, 300),
+      code: "STATION_ACL_UNSAFE",
+    };
+  }
+  const beforeSafe = beforeRaw?.ok === true && beforeRaw?.safe === true && rootsBefore.every((r) => r.safe === true);
+  if (beforeSafe) {
+    return {
+      checked: true, verified: true, attempted: false, ok: true, repaired: false,
+      safeBefore: true, safeAfter: true, rootsBefore, rootsAfter: rootsBefore,
+      allowedSidCount: norm.sids.length, ownerSid: norm.ownerSid,
+      checkedAt: now(), reason: "ACL_ALREADY_SAFE", code: "OK",
+    };
+  }
+  const unsafeRoots = rootsBefore.filter((r) => r.safe !== true);
+  let repairOut;
+  try {
+    repairOut = repair(cfg, workDir, unsafeRoots, { commandRunner: options.commandRunner });
+  } catch (error) {
+    repairOut = {
+      attempted: false, ok: false, commandsOk: false, repaired: false, roots: [],
+      reason: `REPAIR_EXCEPTION:${String(error?.message ?? error)}`.slice(0, 240),
+    };
+  }
+  const afterRaw = runProbe();
+  const rootsAfter = summarizeAclProbeRoots(afterRaw);
+  const afterWellFormed = wellFormed(rootsAfter);
+  const afterSafe = afterWellFormed && afterRaw?.ok === true && afterRaw?.safe === true && rootsAfter.every((r) => r.safe === true);
+  const attempted = repairOut?.attempted === true;
+  const commandSuccess = repairOut?.ok === true;
+  const ok = afterSafe;
+  const repaired = attempted && commandSuccess && afterSafe;
+  const reason = ok
+    ? (repaired ? "ACL_REPAIRED" : "ACL_SAFE_AFTER_REPAIR")
+    : String(commandSuccess
+      ? (afterRaw?.message || afterRaw?.code || (afterWellFormed ? "ACL_STILL_UNSAFE_AFTER_RESET" : "ACL_PROBE_RESULT_INVALID"))
+      : (repairOut?.reason || afterRaw?.message || "ACL_REPAIR_FAILED")).slice(0, 300);
+  return {
+    checked: true, verified: afterWellFormed, attempted, ok, repaired,
+    safeBefore: false, safeAfter: afterSafe,
+    rootsBefore, rootsAfter,
+    allowedSidCount: norm.sids.length, ownerSid: norm.ownerSid,
+    checkedAt: now(), reason,
+    code: ok ? "OK" : "STATION_ACL_UNSAFE",
+    repair: repairOut,
+  };
 }
 
 export async function runWorkerJob(options) {
@@ -1971,6 +2201,8 @@ export async function runWorkerJob(options) {
     preflightCheck,
     workerId = `worker-${process.pid}-${crypto.randomBytes(4).toString("hex")}`,
     processInspector = inspectProcess,
+    aclProbe = runAclProbe,
+    aclRepair = repairProtectedRootAcl,
     skipWorkerLock = false,
     skipPreflight = false,
   } = options ?? {};
@@ -2211,8 +2443,9 @@ export async function runWorkerJob(options) {
       };
     }
     if (!rr || typeof rr !== "object") throw new WorkerError("RUNNER_INVALID", "runner returned no result");
-    if (rr.killRefused === false && rr.runnerThrew !== true) runnerActiveOrUnknown = false;
-    if (rr.killRefused) holdLease = true;
+    const exitUnconfirmed = rr.exitUnconfirmed === true || rr.childStillAlive === true;
+    if (rr.killRefused === false && rr.runnerThrew !== true && !exitUnconfirmed) runnerActiveOrUnknown = false;
+    if (rr.killRefused || exitUnconfirmed) holdLease = true;
     try { fs.rmSync(L.bridgeContext, { force: true }); } catch { /* next job overwrites */ }
     const cancelRequestedAfter = fs.existsSync(L.cancelFile(jobId));
     const dshSession = rr.finalSessionId ?? rr.sessionId ?? null;
@@ -2223,14 +2456,18 @@ export async function runWorkerJob(options) {
     let errorCode = "";
     let errorDetail = "";
     let reason = null;
-    if (rr.timedOut || rr.killRefused) {
+    if (rr.timedOut || rr.killRefused || exitUnconfirmed) {
       status = "indeterminate";
-      errorCode = rr.killRefused ? (rr.runnerThrew ? "RUNNER_EXCEPTION" : "DSH_KILL_UNVERIFIED") : "DSH_TIMEOUT";
-      errorDetail = rr.killRefused
-        ? (rr.runnerThrew
-          ? "runner threw after start; child state is unknown, lease held for reconciliation"
-          : "process identity could not be verified; no kill was sent")
-        : "DSH wall-clock timeout; verified process tree terminated";
+      errorCode = exitUnconfirmed
+        ? "DSH_EXIT_UNVERIFIED"
+        : (rr.killRefused ? (rr.runnerThrew ? "RUNNER_EXCEPTION" : "DSH_KILL_UNVERIFIED") : "DSH_TIMEOUT");
+      errorDetail = exitUnconfirmed
+        ? "DSH close observed but child identity still appears alive/unconfirmed; lease held and ACL repair skipped"
+        : (rr.killRefused
+          ? (rr.runnerThrew
+            ? "runner threw after start; child state is unknown, lease held for reconciliation"
+            : "process identity could not be verified; no kill was sent")
+          : "DSH wall-clock timeout; verified process tree terminated");
       reason = errorCode;
     } else if (rr.cancelled || cancelRequestedAfter) {
       if (rr.killRefused) {
@@ -2264,8 +2501,24 @@ export async function runWorkerJob(options) {
     }
     let bridgeInfo = { requests: [], manifest: null, manifestHash: null };
     let workspaceAclRepair = null;
-    if ((rr.cancelled || rr.timedOut) && !rr.killRefused) {
-      workspaceAclRepair = repairWorkspaceAclAfterForcedKill(cfg, workDir);
+    let workerTurnOutcomeBeforeAclFailure = null;
+    // N9: every positively exited DSH (normal completed/needs_local, failed, cancelled, timedOut)
+    // is followed by a real ACL probe + exact-allowlist repair when needed. The guard NEVER runs
+    // for killRefused/runnerThrew/exitUnconfirmed; those paths hold the lease above (B2/N1).
+    const dshExitConfirmed = rr.killRefused === false && rr.runnerThrew !== true && !exitUnconfirmed;
+    if (dshExitConfirmed && cfg.repairWorkspaceAclOnKill !== false) {
+      workspaceAclRepair = verifyAndRepairWorkspaceAclAfterExit(cfg, workDir, {
+        probe: aclProbe, repair: aclRepair,
+      });
+    }
+    if (workspaceAclRepair && workspaceAclRepair.ok !== true) {
+      // Safety-first: preserve the DSH turn evidence, but never report completed/needs_local when
+      // the protected roots remain unsafe. The next preflight (and daemon cache reset) blocks it.
+      workerTurnOutcomeBeforeAclFailure = { status, errorCode: errorCode || null, errorDetail: errorDetail || null, reason };
+      status = "failed";
+      errorCode = "STATION_ACL_UNSAFE";
+      reason = "WORKSPACE_ACL_REPAIR_FAILED";
+      errorDetail = `DSH child exited (${workerTurnOutcomeBeforeAclFailure.status}) but protected-root ACL remains unsafe after automatic repair: ${String(workspaceAclRepair.reason ?? "ACL_REPAIR_FAILED")}`.slice(0, 500);
     }
     if (status === "completed") {
       try {
@@ -2359,6 +2612,7 @@ export async function runWorkerJob(options) {
         bridgeManifest: bridgeInfo.manifest,
       } : {}),
       ...(workspaceAclRepair ? { workspaceAclRepair } : {}),
+      ...(workerTurnOutcomeBeforeAclFailure ? { workerTurnOutcomeBeforeAclFailure } : {}),
       dsh: {
         exitCode,
         signal: rr.signal ?? null,
@@ -2484,6 +2738,8 @@ export async function serveEndpoint(options) {
   let processedCount = 0;
   const startedAt = nowIso();
   let preflightOk = null;
+  let aclBlocked = false;
+  let lastWorkspaceAclRepair = null;
   const writeInfo = (patch) => {
     try {
       atomicWriteJson(L.workerInfo, {
@@ -2491,6 +2747,7 @@ export async function serveEndpoint(options) {
         capabilities: [...AVATAR_WORKER_CAPABILITIES], workerId, pid: process.pid,
         processStartTime: processStartTimeIso(), startedAt, endpointId, workDir: path.resolve(workDir),
         state: "idle", currentJobId: null, lastError: "", lastHeartbeatAt: nowIso(), processedCount,
+        lastWorkspaceAclRepair,
         ...patch,
       });
     } catch { /* telemetry best effort */ }
@@ -2508,7 +2765,9 @@ export async function serveEndpoint(options) {
       });
       if (pending.length === 0) {
         if (once) break;
-        writeInfo({ lastHeartbeatAt: nowIso() });
+        writeInfo(aclBlocked
+          ? { state: "error", lastError: "STATION_ACL_UNSAFE: protected-root ACL remains unsafe after DSH exit; owner repair required", lastHeartbeatAt: nowIso() }
+          : { lastHeartbeatAt: nowIso() });
         await new Promise((r) => setTimeout(r, idleMs));
         continue;
       }
@@ -2518,6 +2777,7 @@ export async function serveEndpoint(options) {
           const pf = await runPreflight({ workDir, endpointId, config: cfg });
           preflightOk = pf.ok === true;
           if (!preflightOk) {
+            aclBlocked = pf.code === "STATION_ACL_UNSAFE";
             writeInfo({ state: "error", lastError: `${pf.code}: ${pf.message}` });
             logger(`[avatar-worker-v2] preflight failed: ${pf.code}`);
             // ACL/preflight failure is fail-closed: never claim. Hold this process and re-probe
@@ -2527,6 +2787,7 @@ export async function serveEndpoint(options) {
             preflightOk = null;
             continue;
           }
+          aclBlocked = false;
         } catch (err) {
           preflightOk = false;
           writeInfo({ state: "error", lastError: `PREFLIGHT_FAILED: ${String(err?.message ?? err).slice(0, 200)}` });
@@ -2544,10 +2805,23 @@ export async function serveEndpoint(options) {
           preflightCheck: async () => ({ ok: true }),
         });
         processedCount += 1;
+        const aclRepair = run?.result?.workspaceAclRepair ?? null;
+        if (aclRepair) lastWorkspaceAclRepair = aclRepair;
+        const aclFailed = Boolean(aclRepair && aclRepair.ok === false);
+        if (aclFailed) {
+          aclBlocked = true;
+          // The in-memory preflight cache was earned before this DSH ran. Drop it immediately so
+          // the next pending job must pass a fresh real ACL probe; if still unsafe it stays
+          // unclaimed and this daemon remains in owner-repair/error state.
+          preflightOk = null;
+        }
         writeInfo({
-          state: "idle", currentJobId: null, processedCount,
+          state: aclFailed ? "error" : "idle", currentJobId: null, processedCount,
           lastStatus: run?.result?.status ?? (run?.rejected ? "rejected" : "replay"),
-          lastError: run?.rejected ? `${run.code}: ${run.message}` : "",
+          lastError: aclFailed
+            ? `STATION_ACL_UNSAFE: protected-root ACL remains unsafe after DSH exit (${String(aclRepair.reason ?? "ACL_REPAIR_FAILED")})`
+            : (run?.rejected ? `${run.code}: ${run.message}` : ""),
+          lastWorkspaceAclRepair: aclRepair ?? lastWorkspaceAclRepair,
           lastHeartbeatAt: nowIso(),
         });
         if (once) break;

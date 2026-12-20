@@ -885,6 +885,30 @@ function writeFakeSessionStorage(cfg: Record<string, unknown>, sid: string) {
   writeFileSync(join(dir, "session.v4.jsonl"), JSON.stringify({ type: "session", sessionId: sid }) + "\n", "utf8");
 }
 
+function fakeAclProbeResult(cfg: Record<string, unknown>, workDir: string, unsafeLabels: readonly string[] = []) {
+  const unsafe = new Set(unsafeLabels);
+  const roots = [
+    { label: "workDir", root: resolve(workDir) },
+    { label: "home", root: resolve(String(cfg.dshHome)) },
+    { label: "station", root: join(resolve(workDir), "station") },
+    { label: "workspace", root: resolve(String(cfg.workspaceDir)) },
+  ].map(({ label, root }) => {
+    const safe = !unsafe.has(label);
+    return {
+      label, root, safe, exitCode: safe ? 0 : 2,
+      areAccessRulesProtected: safe,
+      reasonCodes: safe ? [] : ["NON_ALLOWLIST_ACE", "ACL_NOT_PROTECTED"],
+      nonAllowlistAceCount: safe ? 0 : 1,
+      inheritedAceCount: 0,
+    };
+  });
+  const allSafe = roots.every((r) => r.safe);
+  return {
+    ok: allSafe, code: allSafe ? "OK" : "STATION_ACL_UNSAFE", safe: allSafe,
+    allowedSids: [...(cfg.allowedSids as string[])], roots,
+  };
+}
+
 interface BridgeRelayRig { readonly rig: Rig; readonly target: AvatarTransportTarget; readonly relay: AvatarRelay; readonly cfg: Record<string, unknown>; readonly remoteRoot: string; readonly transport: FileAvatarTransport; readonly node: AvatarRelayNode; }
 
 function makeBridgeRelayRig(tag: string, overrides: Partial<AvatarServiceConfig> = {}): BridgeRelayRig {
@@ -960,12 +984,15 @@ describe("Phase1A review regressions B1-B3", () => {
   it("B2: killRefused/DSH_KILL_UNVERIFIED keeps lease active with recorded child identity; next worker is REMOTE_SESSION_BUSY while child identity lives", async () => {
     const root = tempDir("b2");
     const ep = "ep-b2";
-    const cfg = makeWorkerConfig(root);
+    const cfg = { ...makeWorkerConfig(root), repairWorkspaceAclOnKill: true };
     const env = makeWorkerEnvelope("job-b2", ep, null);
     const L = stageWorkerEnvelope(root, ep, env);
     const childIdentity = { pid: 424242, creationTimeMs: 1700000000000, commandLine: "node.exe avatar-worker-v2.mjs fake-child" };
+    let aclCalls = 0;
+    const forbiddenAcl = () => { aclCalls += 1; throw new Error("N9: ACL probe/repair must not run for an unconfirmed child"); };
     const res = await worker.runWorkerJob({
       workDir: root, endpointId: ep, jobId: "job-b2", config: cfg, skipPreflight: true,
+      aclProbe: forbiddenAcl, aclRepair: forbiddenAcl,
       runner: async (ctx: { onChildIdentity?: (id: typeof childIdentity) => void }) => {
         ctx.onChildIdentity?.(childIdentity);
         return bridgeRunResult({ timedOut: true, cancelled: false, killRefused: true, killConfirmed: false, exitCode: null });
@@ -974,6 +1001,8 @@ describe("Phase1A review regressions B1-B3", () => {
     expect(res.result.status).toBe("indeterminate");
     expect(res.result.errorCode).toBe("DSH_KILL_UNVERIFIED");
     expect(res.leaseHeld).toBe(true);
+    expect(res.result.workspaceAclRepair).toBeUndefined();
+    expect(aclCalls).toBe(0);
     const lease = JSON.parse(readFileSync(L.lease, "utf8"));
     expect(lease.state).toBe("active");
     expect(lease.token).toBe(1);
@@ -991,12 +1020,15 @@ describe("Phase1A review regressions B1-B3", () => {
   it("N1: runner exception with an unknown spawned child keeps lease active, retains child identity and blocks the next worker", async () => {
     const root = tempDir("n1-runner-throw");
     const ep = "ep-n1";
-    const cfg = makeWorkerConfig(root);
+    const cfg = { ...makeWorkerConfig(root), repairWorkspaceAclOnKill: true };
     const env = makeWorkerEnvelope("job-n1", ep, null);
     const L = stageWorkerEnvelope(root, ep, env);
     const childIdentity = { pid: 424243, creationTimeMs: 1700000000123, commandLine: "node.exe avatar-worker-v2.mjs fake-child-n1" };
+    let aclCalls = 0;
+    const forbiddenAcl = () => { aclCalls += 1; throw new Error("N9: ACL probe/repair must not run for an unknown runner child"); };
     const res = await worker.runWorkerJob({
       workDir: root, endpointId: ep, jobId: "job-n1", config: cfg, skipPreflight: true,
+      aclProbe: forbiddenAcl, aclRepair: forbiddenAcl,
       runner: async (ctx: { onChildIdentity?: (id: typeof childIdentity) => void }) => {
         ctx.onChildIdentity?.(childIdentity);
         throw new Error("runner crashed after spawning an unverified child");
@@ -1007,6 +1039,8 @@ describe("Phase1A review regressions B1-B3", () => {
     expect(res.result.errorCode).toBe("RUNNER_EXCEPTION");
     expect(res.result.dsh?.killConfirmed).toBe(false);
     expect(res.leaseHeld).toBe(true);
+    expect(res.result.workspaceAclRepair).toBeUndefined();
+    expect(aclCalls).toBe(0);
     const lease = JSON.parse(readFileSync(L.lease, "utf8"));
     expect(lease.state).toBe("active");
     expect(lease.token).toBe(1);
@@ -1074,6 +1108,219 @@ describe("Phase1A review regressions B1-B3", () => {
     });
     expect(badFinal.ok).toBe(true);
     expect(rig.service.getEndpointById(rig.endpointId)!.remoteSessionId).toBeNull();
+  });
+
+  it("N9: completed DSH exit with leftover sandbox ACE is probed, auto-repaired once with exact allowlist SIDs, re-probed safe and recorded", async () => {
+    const root = tempDir("n9-auto-repair");
+    const ep = "ep-n9-repair";
+    const cfg = { ...makeWorkerConfig(root), repairWorkspaceAclOnKill: true };
+    const sid = `session-${randomUUID()}`;
+    writeFakeSessionStorage(cfg, sid);
+    const env = makeWorkerEnvelope("job-n9-repair", ep, null);
+    const L = stageWorkerEnvelope(root, ep, env);
+    let safe = false;
+    let probeCalls = 0;
+    const repairCalls: Array<{ labels: string[]; root: string; owner: string | undefined; config: Record<string, unknown> }> = [];
+    const res = await worker.runWorkerJob({
+      workDir: root, endpointId: ep, jobId: "job-n9-repair", config: cfg, skipPreflight: true,
+      runner: async () => bridgeRunResult({
+        exitCode: 0, finalKind: "completed", sessionId: sid, sessionEventId: sid, finalSessionId: sid, finalText: "N9_COMPLETED",
+      }),
+      aclProbe: (c: Record<string, unknown>, w: string) => {
+        probeCalls += 1;
+        return fakeAclProbeResult(c, w, safe ? [] : ["workspace"]);
+      },
+      aclRepair: (c: Record<string, unknown>, _w: string, roots: Array<{ label: string; root: string }>, extra: { commandRunner?: unknown }) => {
+        expect(extra).toBeTruthy();
+        repairCalls.push({
+          labels: roots.map((r) => r.label), root: roots[0]?.root ?? "",
+          owner: (c.allowedSids as string[]).includes("S-1-5-32-544") ? "S-1-5-32-544" : undefined, config: c,
+        });
+        safe = true;
+        return {
+          attempted: true, ok: true, commandsOk: true, repaired: true, allowedSidCount: 3,
+          ownerSid: "S-1-5-32-544", reason: "ACL_RESET_APPLIED", checkedAt: new Date().toISOString(),
+          roots: [{ label: "workspace", root: String(cfg.workspaceDir), ok: true, commands: [
+            { step: 1, ok: true, exitCode: 0 }, { step: 2, ok: true, exitCode: 0 }, { step: 3, ok: true, exitCode: 0 },
+          ] }],
+        };
+      },
+    });
+    expect(res.result.status).toBe("completed");
+    expect(res.result.remoteSessionId).toBe(sid);
+    expect(probeCalls).toBe(2);
+    expect(repairCalls).toHaveLength(1);
+    expect(repairCalls[0]!.labels).toEqual(["workspace"]);
+    expect(repairCalls[0]!.root.toLowerCase()).toBe(resolve(cfg.workspaceDir as string).toLowerCase());
+    expect(repairCalls[0]!.config.allowedSids).toEqual(V2_CAPS.allowedSids);
+    expect(res.result.workspaceAclRepair).toMatchObject({
+      checked: true, verified: true, attempted: true, ok: true, repaired: true,
+      safeBefore: false, safeAfter: true, allowedSidCount: 3, ownerSid: "S-1-5-32-544", code: "OK", reason: "ACL_REPAIRED",
+    });
+    expect(Number.isFinite(Date.parse(res.result.workspaceAclRepair.checkedAt))).toBe(true);
+    expect(res.result.workspaceAclRepair.rootsBefore.find((r: { label: string }) => r.label === "workspace")).toMatchObject({ safe: false });
+    expect(res.result.workspaceAclRepair.rootsAfter.every((r: { safe: boolean }) => r.safe)).toBe(true);
+    const outbox = JSON.parse(readFileSync(L.outboxFile("job-n9-repair"), "utf8"));
+    expect(outbox.status).toBe("completed");
+    expect(outbox.workspaceAclRepair).toMatchObject({ ok: true, repaired: true, safeAfter: true, verified: true });
+  });
+
+  it("N9: already-safe protected roots are not touched by any ACL repair command", async () => {
+    const root = tempDir("n9-already-safe");
+    const ep = "ep-n9-safe";
+    const cfg = { ...makeWorkerConfig(root), repairWorkspaceAclOnKill: true };
+    const sid = `session-${randomUUID()}`;
+    writeFakeSessionStorage(cfg, sid);
+    const env = makeWorkerEnvelope("job-n9-safe", ep, null);
+    stageWorkerEnvelope(root, ep, env);
+    let probeCalls = 0;
+    let repairCalls = 0;
+    const res = await worker.runWorkerJob({
+      workDir: root, endpointId: ep, jobId: "job-n9-safe", config: cfg, skipPreflight: true,
+      runner: async () => bridgeRunResult({
+        exitCode: 0, finalKind: "completed", sessionId: sid, sessionEventId: sid, finalSessionId: sid,
+      }),
+      aclProbe: (c: Record<string, unknown>, w: string) => { probeCalls += 1; return fakeAclProbeResult(c, w, []); },
+      aclRepair: () => { repairCalls += 1; throw new Error("N9: repair command path must not run when already safe"); },
+    });
+    expect(res.result.status).toBe("completed");
+    expect(probeCalls).toBe(1);
+    expect(repairCalls).toBe(0);
+    expect(res.result.workspaceAclRepair).toMatchObject({
+      checked: true, verified: true, attempted: false, ok: true, repaired: false,
+      safeBefore: true, safeAfter: true, reason: "ACL_ALREADY_SAFE", code: "OK",
+    });
+  });
+
+  it("N9: real ACL repair primitive stops on failing icacls step, reports failure, and rejects broad SIDs before spawning", () => {
+    const root = tempDir("n9-icacls-fail");
+    const cfg = makeWorkerConfig(root);
+    const calls: Array<{ exe: string; args: string[] }> = [];
+    const r = worker.repairProtectedRootAcl(cfg, root, [{ label: "workspace", root: cfg.workspaceDir }], {
+      commandRunner: (exe: string, args: string[]) => {
+        calls.push({ exe, args });
+        return { status: calls.length === 2 ? 5 : 0 };
+      },
+    });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.exe).toBe("icacls.exe");
+    expect(calls[0]!.args).toEqual([resolve(cfg.workspaceDir as string), "/reset", "/Q"]);
+    expect(calls[1]!.args).toEqual([resolve(cfg.workspaceDir as string), "/setowner", "*S-1-5-32-544"]);
+    expect(r).toMatchObject({
+      attempted: true, ok: false, commandsOk: false, repaired: false,
+      reason: "icacls_step_2_exit_5", allowedSidCount: 3, ownerSid: "S-1-5-32-544",
+    });
+    expect(r.roots[0]).toMatchObject({ label: "workspace", ok: false, reason: "icacls_step_2_exit_5" });
+    expect(r.roots[0].commands).toEqual([
+      { step: 1, exe: "icacls.exe", ok: true, exitCode: 0 },
+      { step: 2, exe: "icacls.exe", ok: false, exitCode: 5 },
+    ]);
+    let broadCalls = 0;
+    const broad = worker.repairProtectedRootAcl({ ...cfg, allowedSids: ["S-1-1-0"] }, root, [{ label: "workspace", root: cfg.workspaceDir }], {
+      commandRunner: () => { broadCalls += 1; return { status: 0 }; },
+    });
+    expect(broadCalls).toBe(0);
+    expect(broad).toMatchObject({ attempted: false, ok: false, reason: expect.stringContaining("BROAD_OR_INVALID_ALLOWED_SID") });
+  });
+
+  it("N9: failed repair leaves ACL unsafe -> job failed STATION_ACL_UNSAFE (no completion/session adoption), outbox honest, next preflight fail-closed", async () => {
+    const root = tempDir("n9-repair-fail");
+    const ep = "ep-n9-fail";
+    const cfg = { ...makeWorkerConfig(root), repairWorkspaceAclOnKill: true };
+    const sid = `session-${randomUUID()}`;
+    writeFakeSessionStorage(cfg, sid);
+    const env = makeWorkerEnvelope("job-n9-fail", ep, null);
+    const L = stageWorkerEnvelope(root, ep, env);
+    let probeCalls = 0;
+    let repairCalls = 0;
+    const res = await worker.runWorkerJob({
+      workDir: root, endpointId: ep, jobId: "job-n9-fail", config: cfg, skipPreflight: true,
+      runner: async () => bridgeRunResult({
+        exitCode: 0, finalKind: "completed", sessionId: sid, sessionEventId: sid, finalSessionId: sid, finalText: "TURN_WAS_COMPLETED",
+      }),
+      aclProbe: (c: Record<string, unknown>, w: string) => { probeCalls += 1; return fakeAclProbeResult(c, w, ["workspace"]); },
+      aclRepair: () => {
+        repairCalls += 1;
+        return {
+          attempted: true, ok: false, commandsOk: false, repaired: false, allowedSidCount: 3,
+          ownerSid: "S-1-5-32-544", reason: "icacls_step_2_exit_5", checkedAt: new Date().toISOString(),
+          roots: [{ label: "workspace", root: String(cfg.workspaceDir), ok: false, reason: "icacls_step_2_exit_5", commands: [
+            { step: 1, ok: true, exitCode: 0 }, { step: 2, ok: false, exitCode: 5 },
+          ] }],
+        };
+      },
+    });
+    expect(repairCalls).toBe(1);
+    expect(probeCalls).toBe(2);
+    expect(res.result.status).toBe("failed");
+    expect(res.result.errorCode).toBe("STATION_ACL_UNSAFE");
+    expect(res.result.reason).toBe("WORKSPACE_ACL_REPAIR_FAILED");
+    expect(res.result.errorDetail).toContain("ACL remains unsafe");
+    expect(res.result.workerTurnOutcomeBeforeAclFailure).toMatchObject({ status: "completed", errorCode: null, reason: "completed" });
+    expect(res.result.workspaceAclRepair).toMatchObject({
+      checked: true, verified: true, attempted: true, ok: false, repaired: false,
+      safeBefore: false, safeAfter: false, reason: "icacls_step_2_exit_5", code: "STATION_ACL_UNSAFE",
+    });
+    expect(existsSync(L.session)).toBe(false);
+    expect(existsSync(L.outboxFile("job-n9-fail"))).toBe(true);
+    const outbox = JSON.parse(readFileSync(L.outboxFile("job-n9-fail"), "utf8"));
+    expect(outbox.status).toBe("failed");
+    expect(outbox.errorCode).toBe("STATION_ACL_UNSAFE");
+    expect(outbox.workspaceAclRepair.ok).toBe(false);
+    // Child exited confirmed, so the lease may be released; safety comes from the ACL fail-closed
+    // gate. A following job must be rejected by its real preflight before claim/runner/outbox.
+    expect(worker.readLease(L).state).toBe("released");
+    const nextEnv = makeWorkerEnvelope("job-n9-next", ep, null);
+    writeFileSync(L.inboxFile("job-n9-next"), JSON.stringify(nextEnv, null, 2) + "\n", "utf8");
+    let nextRunnerCalls = 0;
+    const next = await worker.runWorkerJob({
+      workDir: root, endpointId: ep, jobId: "job-n9-next", config: cfg,
+      preflightCheck: async () => ({ ok: false, code: "STATION_ACL_UNSAFE", message: "protected-root ACL still unsafe" }),
+      runner: async () => { nextRunnerCalls += 1; throw new Error("N9: blocked job must never run"); },
+    });
+    expect(nextRunnerCalls).toBe(0);
+    expect(next.rejected).toBe(true);
+    expect(next.code).toBe("STATION_ACL_UNSAFE");
+    expect(existsSync(L.claimFile("job-n9-next"))).toBe(false);
+    expect(existsSync(L.outboxFile("job-n9-next"))).toBe(false);
+  });
+
+  it("N9: exitUnconfirmed/still-live child never triggers ACL probe/repair or lease release", async () => {
+    const root = tempDir("n9-exit-unconfirmed");
+    const ep = "ep-n9-live";
+    const cfg = { ...makeWorkerConfig(root), repairWorkspaceAclOnKill: true };
+    const sid = `session-${randomUUID()}`;
+    writeFakeSessionStorage(cfg, sid);
+    const env = makeWorkerEnvelope("job-n9-live", ep, null);
+    const L = stageWorkerEnvelope(root, ep, env);
+    const childIdentity = { pid: 424244, creationTimeMs: 1700000000555, commandLine: "node.exe avatar-worker-v2.mjs fake-live-n9" };
+    let aclCalls = 0;
+    const forbiddenAcl = () => { aclCalls += 1; throw new Error("N9: ACL probe/repair must not run while child exit is unconfirmed"); };
+    const res = await worker.runWorkerJob({
+      workDir: root, endpointId: ep, jobId: "job-n9-live", config: cfg, skipPreflight: true,
+      aclProbe: forbiddenAcl, aclRepair: forbiddenAcl,
+      runner: async (ctx: { onChildIdentity?: (id: typeof childIdentity) => void }) => {
+        ctx.onChildIdentity?.(childIdentity);
+        return bridgeRunResult({
+          exitCode: 0, finalKind: "completed", sessionId: sid, sessionEventId: sid, finalSessionId: sid,
+          exitUnconfirmed: true,
+        });
+      },
+    });
+    expect(res.result.status).toBe("indeterminate");
+    expect(res.result.errorCode).toBe("DSH_EXIT_UNVERIFIED");
+    expect(res.result.workspaceAclRepair).toBeUndefined();
+    expect(res.leaseHeld).toBe(true);
+    expect(aclCalls).toBe(0);
+    const lease = JSON.parse(readFileSync(L.lease, "utf8"));
+    expect(lease.state).toBe("active");
+    expect(lease.token).toBe(1);
+    expect(lease.childPid).toBe(childIdentity.pid);
+    const inspectorAlive = (pid: number) => pid === childIdentity.pid
+      ? { pid: childIdentity.pid, creationTimeMs: childIdentity.creationTimeMs, commandLine: childIdentity.commandLine }
+      : null;
+    expect(() => worker.acquireEndpointLease(L, { workerId: "next-worker", jobId: "job-next-n9-live", processInspector: inspectorAlive }))
+      .toThrow(/REMOTE_SESSION_BUSY/);
   });
 });
 
