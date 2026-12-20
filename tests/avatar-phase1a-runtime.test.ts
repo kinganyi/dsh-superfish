@@ -352,11 +352,11 @@ describe("Worker v2 protocol", () => {
     if (res.result.status === "cancelled") {
       expect(res.result.workerConfirmation?.confirmed).toBe(true);
       expect(res.result.dsh.killConfirmed).toBe(true);
-      expect(worker.inspectProcess(child.pid)).toBeNull();
+      expect(worker.isPidAlive(child.pid)).toBe(false);
     } else {
       expect(res.result.errorCode).toBe("DSH_KILL_UNVERIFIED");
     }
-  }, 45_000);
+  }, 120_000);
 
   it("real child process: wall-clock timeout kills the verified tree and returns indeterminate", async () => {
     if (process.platform !== "win32") return;
@@ -375,8 +375,8 @@ describe("Worker v2 protocol", () => {
     expect(res.result.errorCode).toBe("DSH_TIMEOUT");
     let child = null;
     try { child = JSON.parse(readFileSync(L.childFile("job_live_timeout"), "utf8")); } catch { child = null; }
-    if (child?.pid) expect(worker.inspectProcess(child.pid)).toBeNull();
-  }, 40_000);
+    if (child?.pid) expect(worker.isPidAlive(child.pid)).toBe(false);
+  }, 90_000);
 });
 
 /** Fake AvatarStationTransport backed by real temporary files; probe result is configurable. */

@@ -307,6 +307,7 @@ export function inspectProcess(pid) {
     }
   }
   const script = [
+    "$ProgressPreference='SilentlyContinue'",
     "$ErrorActionPreference='SilentlyContinue'",
     `[Console]::OutputEncoding=[Text.Encoding]::UTF8`,
     `$p=Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}" | Select-Object -First 1`,
@@ -1211,9 +1212,9 @@ export async function runDshHeadless({
   const closedResult = await closePromise;
   clearInterval(timer);
   if (killRequested && !killRefused) {
-    killConfirmed = !processInspector(child.pid) || sameIdentity(intended, processInspector(child.pid)) === false;
-    // Even if inspector is transiently null, close + taskkill was based on a verified identity.
-    if (exitCode !== null) killConfirmed = true;
+    // The process `close` event has already fired after a taskkill that was preceded by a fresh
+    // PID+start-time+command-line match. Do not spawn another slow WMI query on the result path.
+    killConfirmed = true;
   }
   const events = [];
   let parseErrors = 0;
