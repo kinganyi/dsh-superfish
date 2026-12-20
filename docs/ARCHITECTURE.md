@@ -44,7 +44,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 
 ## 3. 数据层
 
-**26 份 SQL 迁移**：`control` 15 份、`memory` 8 份、`corpus` 3 份。全部由 `src/storage/migrator.ts` 启动时按版本前向迁移。
+**33 份 SQL 迁移**：`control` 20 份、`memory` 9 份、`corpus` 4 份。全部由 `src/storage/migrator.ts` 启动时按版本前向迁移；`schema_edition` 仍为 `v3.2-unified`，增量迁移以 `user_version` 递增。
 
 ### 3.1 `control.sqlite`（治理与运行控制）
 
@@ -102,10 +102,12 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 消息流：
 1. 人在推进小组发言（默认 `broadcast`）或 BOT 经工具回帖；BOT 的 `superfish_post_steering` 先做敏感身份解析（保留人类/已登记 BOT 冒充检查），再在取得目标项目后、计算 hop/落库/派单前校验：真实宿主会话须为 `host=dsh` 根会话、未归档、`active/idle`，目标项目为 `active`，且存在唯一绑定该精确会话、项目与 BOT 的 `active` 成员席位；否则返回 `MEMBERSHIP_REQUIRED`，不写房间消息、不递增 hop、不产生 outbox/dispatch/station task（`mentions:["none"]` 纯留痕同样拒绝），且不写 `actor_spoof` 审计（只有真正冒充身份才写）；
 2. 引擎确定接收者（角色/`@` 提及/定向）→ 生成 `dispatch_steering_message` 效果；
-3. 调度器经宿主 `ctx.sessionController.prompt` 把消息投递给对应**真实根会话**并唤醒；
-4. 送达回执如实落库：`queued` / `delivered` / `unavailable`；
-5. 自动往来链到达 2 跳即熔断（`blockedByHopLimit`），等待人或新事件；所有者可对特定消息一键放行（`ownerResumed`）。单条放行仅一次且不重置 hop 计数（下一条 BOT 消息仍会被拦），新讨论串也不重置；只有所有者在推进组新发一条人类消息才把自动流转计数归零。前端在推进组顶部（含专注模式）显示 `aria-live` 待处理提示条，消息内常显完整原因与「仅放行本条一次」，放行成功提示明确不重置后续跳数上限；不提供 BOT 可调的重置接口。远端回执带 `artifactsWarning` 时按「远端已回执 · 产物未回传」警告展示，并在展开回执列出该原因；
-6. 消息可携带附件/图片；每条消息记录 `sessionLinks` 供「前往对话」跳回原会话。
+3. **本地成员**（`runtime_node_id` 为空）：调度器经宿主 `ctx.sessionController.prompt` 把消息投递给对应**真实根会话**并唤醒；
+4. **远端驻点成员**（`runtime_node_id` 非空）：调度器**不唤醒本地成员会话**（`hostSessionId` 仅作为回执字段），而是经 `enqueueRemoteTarget` 直接创建/复用 `sf_station_tasks`（唯一键 `room_message_id + membership_id`）→ station relay → 远端 worker 为每条任务新起一个 DSH headless 会话（不传 `--session-id`）在专用工作区执行 → `completeStationTaskWithReply` 以 `sessionUid=null`、`dispatch:false`、`deliveryStatus:"recorded"`、`remoteReply=true` 把答复写回原线程，不再触发二轮派发。这是**旧驻点一次性远程执行**：不保留远端持久会话、跨任务上下文或协作桥，**不是** `superfish_remote_avatar`；
+5. 送达回执如实落库：`queued` / `delivered` / `unavailable` / `skipped`；
+6. 自动往来链到达 2 跳即熔断（`blockedByHopLimit`），等待人或新事件；所有者可对特定消息一键放行（`ownerResumed`）。单条放行仅一次且不重置 hop 计数（下一条 BOT 消息仍会被拦），新讨论串也不重置全房计数；只有所有者在推进组新发一条人类消息才把自动流转计数归零，不提供 BOT 可调的重置接口。前端在推进组顶部（含专注模式）显示 `aria-live` 待处理提示条，消息内常显完整原因与「仅放行本条一次」，放行成功提示明确不重置后续跳数上限；远端回执带 `artifactsWarning` 时按「远端已回执 · 产物未回传」警告展示，并在展开回执列出该原因；
+7. 消息可携带附件/图片；每条消息记录 `sessionLinks` 供「前往对话」跳回原会话（本地成员）；
+8. 口径声明：`docs/ARCHITECTURE-REMOTE-AVATAR.md` 的“本地唯一大脑 + 远端持久分身 + 协作桥”（v0.9）**仅是架构设计，未实施业务代码，无 remote avatar 工具或迁移，Phase0A/0B 待 owner 决策**，不得据此验收新协作模式。`sf_delegations` 只唤醒本机 `host='dsh'` 且 `runtime_node_id` 为空的成员，不向远端驻点投递（见 `docs/DELEGATIONS.md`）。
 
 **远程驻点（v3.2，`station-*`）**：
 
@@ -251,7 +253,7 @@ node scripts/verify-all.mjs         # 全量门禁（49 组验证脚本 × 2 + V
 - 确定性属性/失败注入门禁 `verify-property-matrix.mjs`：零外部依赖的固定种子伪随机 + 穷举矩阵，覆盖六层策略（归一化/拒绝优先/人门四格）、路径安全（绝对/UNC/`..`/Windows 边界）、委托与唤醒状态机（幂等/重放/非法迁移）、KR 多交付/退回/验收、记忆作用域隔离、`dsh-adapter` 自指/敏感过滤；6 组性质各自带正常对照，并在隔离副本中逐组注入单点变异要求必红（10 个变异体，不污染真实 worktree/DB）。
 - 验证走 Artifact Truth：主机符号从构建产物 `lib/index.js` 导入，纯客户端视图辅助与 worker/子进程存储原语从不发布的 `lib/test-exports.js`（非 `package.json#files`）导入；`verify-v26-perf` 的查询计划取生产 API 实际 prepare 的 SQL，不再手抄。
 - 测试在临时目录的隔离副本上运行，不读写生产数据。
-- 构建产物带 `lib/build-stamp.json`（源码与产物 SHA-256），防止「跑旧码假绿」。
+- 构建产物带 `lib/build-stamp.json`（源码与产物 SHA-256），防止「跑旧码假绿」；除 `version: 2`（戳格式版本）外还记录 `packageVersion`（来自 `package.json`）、`gitCommit`（`git rev-parse HEAD`，失败写 `unknown`）、`gitDirty`（布尔或 `null`）、确定性 `buildId`（`${packageVersion}+${shortCommit}`，脏树追加 `+dirty`）与 `builtAt`。`build-artifact-check` 校验这些字段与 `package.json`、当前 git 检出及 `buildId` 推导规则一致；`--require-clean-git` 可拒绝脏工作树构建（默认允许本地开发构建并如实标注）。`/health` 下发 `pluginVersion` 与 `build:{packageVersion,gitCommit,gitDirty,buildId,builtAt}`，与数据结构版本 `edition`/`user_version` 分开；设置页「关于」「健康检查与备份」分别显示插件构建与数据结构版本。
 
 ## 7. 范围之外
 

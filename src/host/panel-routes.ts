@@ -14,6 +14,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { EngineForPanel } from "../domain/engine.ts";
 import { tryHandleGovernanceRoute } from "./governance-routes.ts";
+import { readPluginBuildInfo } from "./build-info.ts";
 import { safeService, serviceSnapshot } from "./host-ctx.ts";
 import {
   createRouteContext,
@@ -179,8 +180,13 @@ export function createPanelRequestHandler(deps: PanelRouteDeps): PanelRequestHan
         }
         const toolsSvc = safeService<DshToolsServiceLike>(deps.ctx, "tools");
         const toolsProbe = readToolsProbe(toolsSvc);
+        // Plugin/build identity is read from lib/build-stamp.json; `edition` above remains the
+        // storage schema edition and is never presented as the plugin version.
+        const build = readPluginBuildInfo();
         rctx.sendJson(200, true, {
           ...result.data,
+          pluginVersion: build.packageVersion,
+          build,
           hostServices: serviceSnapshot(deps.ctx),
           toolsProbe,
         }, null);

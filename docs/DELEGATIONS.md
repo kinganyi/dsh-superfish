@@ -14,7 +14,7 @@
 
 - 不改 `SteeringConsole`、会话页、项目页等任何前端；不新增表单、按钮、工具或群聊广播。
 - 不绕过 KR 人审：`delegation.validation_passed` 只是"独立验证通过"，KR 绑定的委托仍停在 `waiting_validation`，直到所有者 `acceptKeyResultDelivery` 产生 `project.kr_achieved` 才 `done`。
-- 不自动对外发送；不向远端驻点/外部渠道投递（`host !== 'dsh'` 直接 `blocked`）。
+- 不自动对外发送；不向远端驻点/外部渠道投递。协调器只注入本地 `promptSession` 端口，没有 station/远端通道：责任成员的 `runtime_node_id` 非空时，自动建档即立即 `blocked`（`RESPONSIBLE_MEMBERSHIP_REMOTE_UNSUPPORTED`），每次唤醒前 `checkWakeGate` 再以同码拒绝；责任会话 `host !== 'dsh'` 另以 `UNSUPPORTED_SESSION_HOST`（创建）或 `RESPONSIBLE_SESSION_HOST_UNSUPPORTED`（唤醒）拒绝。普通推进组派发仍由既有 station relay 负责（**旧驻点一次性远程执行**，不是本委托机制，也不是 remote avatar），委托的远端自动续做未接。
 - 自动建档只从**明确指派**的推进组交办消息触发（确定性规则见 §7.1）；普通闲聊/广播/角色级点名/默认收件人/引擎生成的巡检提醒都不建，不猜自然语言意图。
 
 ## 2. 数据模型（control 迁移 `0020_v36_delegations.sql`，v19 → v20）
@@ -160,7 +160,7 @@ queued ──依赖满足/事件──▶ active ──KR 交付提交──▶ 
 - **语义型交办 / 复杂派工**：自动建档只认上述确定性强意图（个体点名 + 交办动词 / `handoff|decision`）。未点名到个体的 `role:*`/`stream:*`/默认 PM、隐含任务、自然语言中的返工暗示、多个 KR 的依赖拆分不会自动建档（宁可保守漏建，不误建）；`depends_on` 仍由系统 API 显式传入。新消息创建新委托，不复用/改写既有委托（只由可信事实推进状态）。
 - **复杂 KR 绑定**：一个 KR 多人/多工作线的角色分工、任务树 `sf_*_tasks` 一级依赖、证据 `evidence_ref` 细粒度版本化与 `revalidation`。
 - **前端展示**：原 `SessionLog` / 项目页行内"做什么 / 最近变化 / 等谁 / 下一步"展示与手动恢复/停止入口（零新增表单约束下的只读呈现）。
-- **远端驻点**：`membership.runtime_node_id` 非空的席位在自动建档与唤醒闸门均 `blocked`（`RESPONSIBLE_MEMBERSHIP_REMOTE_UNSUPPORTED`）；普通派发仍由既有 station relay 负责，协调器的远端自动续做协议仍未接（`host !== 'dsh'` 亦维持直接 `blocked`）。
+- **远端驻点**：`membership.runtime_node_id` 非空的席位在自动建档与唤醒闸门均 `blocked`（`RESPONSIBLE_MEMBERSHIP_REMOTE_UNSUPPORTED`）；普通派发仍由既有 station relay 负责（**旧驻点一次性远程执行**，由远端 worker 每条任务新起 DSH headless 会话，不唤醒本地成员会话），协调器的远端自动续做协议仍未接（`host !== 'dsh'` 亦维持直接 `blocked`），remote avatar 未实施。
 - **预算来源**：当前只有 `sf_delegation_budgets` 的显式每引用上限；未接入 `sf_ai_budget` 的模型用量口径。
 - **宿主 live 验证**：真实桌面 DSH 进程内的 `sessionController.prompt` 端到端唤醒仍 `unjudgeable`（单测用注入的 prompt 端口）。
 - **自动重试退避**：固定线性退避（默认 500ms × tries）；无指数退避/抖动。

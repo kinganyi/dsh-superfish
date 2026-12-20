@@ -5,7 +5,10 @@
  * Verifies:
  *  1. `lib/index.js`, `lib/client.js`, `lib/index.d.ts`, `lib/test-exports.js`, `lib/migrations/**`
  *     exist & are non-empty.
- *  2. `lib/build-stamp.json` matches current `src/**` & `lib/*` SHA-256 fingerprints.
+ *  2. `lib/build-stamp.json` matches current `src/**` & `lib/*` SHA-256 fingerprints, and its
+ *     identity metadata (`packageVersion`, `gitCommit`, `gitDirty`, `buildId`, `builtAt`) is
+ *     internally consistent and agrees with package.json + the current git checkout when available.
+ *     Optional `--require-clean-git` also rejects stamps recorded from a dirty tree.
  *  3. `lib/client.js` has `__ModuleLoader__.load` + `id: "dsh-superfish"` + `return module.exports`,
  *     is CJS (no ESM `export`), contains ZERO `node:sqlite`/`node:fs`/`node:child_process`,
  *     contains ZERO `@deepseek-ai/dsh-client-ui-primitives`, and preserves `sidebar.panellist` + `"superfish"`.
@@ -15,11 +18,13 @@ import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { PLUGIN_DIR } from "./toolchain.mjs";
 import { artifactFingerprints, sourceTreeFingerprint } from "./fingerprint.mjs";
+import { readGitState, readPackageVersion, validateStampMetadata } from "./build-info.mjs";
 
 const LIB = join(PLUGIN_DIR, "lib");
 const STAMP_PATH = join(LIB, "build-stamp.json");
 const ID = "dsh-superfish";
 const failures = [];
+const requireCleanGit = process.argv.includes("--require-clean-git");
 
 function check(label, ok, detail = "") {
   if (ok) {
@@ -238,6 +243,19 @@ if (!existsSync(STAMP_PATH)) {
   check("lib/build-stamp.json exists", false, "missing build-stamp.json");
 } else {
   const stamp = JSON.parse(readFileSync(STAMP_PATH, "utf8"));
+  const packageVersion = readPackageVersion(PLUGIN_DIR);
+  const gitState = readGitState(PLUGIN_DIR);
+  const metadataIssues = validateStampMetadata(stamp, {
+    packageVersion,
+    gitHead: gitState.head,
+    gitDirty: gitState.dirty,
+    requireCleanGit,
+  });
+  check(
+    "build-stamp identity metadata matches package.json + git checkout + buildId rule",
+    metadataIssues.length === 0,
+    metadataIssues.join("; "),
+  );
   const currentSrc = sourceTreeFingerprint(PLUGIN_DIR);
   check(
     "build-stamp src SHA-256 matches current src/**",

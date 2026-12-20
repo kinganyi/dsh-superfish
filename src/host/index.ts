@@ -107,6 +107,7 @@ import {
   type PanelRequestHandler,
 } from "./panel-routes.ts";
 import { installSuperfishTools } from "./tool-registry.ts";
+import { readPluginBuildInfo } from "./build-info.ts";
 
 export { runEtlFromFrozen, type EtlOptions, type EtlReceipt } from "../storage/etl-from-frozen.ts";
 export {
@@ -868,6 +869,14 @@ function bootRuntime(
   const outboxBootIso = new Date().toISOString();
   const allowUnauthenticatedLocalOwner =
     config.allowUnauthenticatedLocalOwner ?? defaultAllowLocalOwner;
+  try {
+    const pluginBuild = readPluginBuildInfo();
+    ctx.logger?.info?.(
+      `[dsh-superfish] plugin v${pluginBuild.packageVersion} · build ${pluginBuild.buildId} · commit ${pluginBuild.gitCommit} · dirty=${pluginBuild.gitDirty === null ? "unknown" : String(pluginBuild.gitDirty)} · builtAt=${pluginBuild.builtAt}`,
+    );
+  } catch {
+    /* build identity logging must never block boot */
+  }
 
   let storage: SqliteStorage;
   try {
