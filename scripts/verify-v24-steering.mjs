@@ -3719,6 +3719,51 @@ await test("T25. Static UX guards (+ mutation self-proof): kind selector/Ctrl+K 
   assert.ok(chatMessageSource.includes("MSG_KIND_LABEL") && chatMessageSource.includes("data-kind={m.kind}"),
     "historical/AI/system kind labels and bubble kind style remain");
 
+  // A2. Identity/speaker: exact-session membership only — never borrow a same-BOT PM/leader seat.
+  const speakerSource = src("client/pages/projects/speaker.ts");
+  assert.ok(chatMessageSource.includes("resolveRoomMessageSpeaker") && chatMessageSource.includes("speaker.badge")
+    && chatMessageSource.includes("speaker.displayName"),
+  "ChatMessage must resolve speaker role/name/badge through the pure exact-session speaker helper");
+  const botFallbackGuard = (text) => {
+    assert.equal(text.includes("x.botId === m.botId"), false,
+      "ChatMessage must not fall back to botId to pick a member seat");
+    assert.equal(/memberships\.find\([^)]*\.botId\s*===/.test(text), false,
+      "no membership lookup may key off botId");
+  };
+  botFallbackGuard(chatMessageSource);
+  assert.throws(
+    () => botFallbackGuard(chatMessageSource + "\nconst bad = props.memberships.find(x => x.status === \"active\" && x.botId === m.botId);"),
+    "mutation: re-adding a botId membership fallback must turn the guard red",
+  );
+  assert.ok(speakerSource.includes("resolveRoomMessageMember") && speakerSource.includes("未匹配当前成员岗位"),
+    "unmatched sessionUid shows the neutral 未匹配当前成员岗位 badge");
+  assert.ok(speakerSource.includes("senderOrigin") && speakerSource.includes("system"),
+    "system messages never resolve to a member seat");
+  assert.ok(chatMessageSource.includes("BOT：") && chatMessageSource.includes("speaker.botLabel"),
+    "actor-first display keeps the BOT name as secondary info only when it differs");
+
+  // A3. Hop-blocked UX: a live banner in every mode + accurate one-shot copy + readable reason + warning receipts.
+  assert.ok(steeringSource.includes("blockedByHopLimit === true") && steeringSource.includes("hopBlocked")
+    && steeringSource.includes('role="status"') && steeringSource.includes('aria-live="polite"')
+    && steeringSource.includes("系统不会自动绕过"),
+  "SteeringConsole must show an aria-live hop-blocked banner for the current room");
+  assert.ok(steeringSource.includes("仅获得一次人工放行，不重置后续跳数上限"),
+    "handleRetry success notice must state the one-time release does not reset the cap");
+  assert.ok(chatMessageSource.includes("待你处理：仅放行本条一次")
+    && chatMessageSource.includes("canResumeBlocked && canExpand")
+    && chatMessageSource.includes("sf-chat-hop-note"),
+  "hop-blocked message keeps the one-shot button, an expand affordance, and an inline full reason");
+  assert.ok(chatMessageSource.includes("artifactsWarning") && chatMessageSource.includes("产物未回传")
+    && chatMessageSource.includes("远端已回执 · 产物未回传"),
+  "remote receipts with artifactsWarning render as a warning, not a clean green success");
+  const artifactsGuard = (text) => {
+    assert.ok(text.includes("artifactsWarning") && text.includes("产物未回传"));
+  };
+  assert.throws(
+    () => artifactsGuard(chatMessageSource.replace(/artifactsWarning/g, "removedWarning")),
+    "mutation: dropping the artifactsWarning handling must turn the guard red",
+  );
+
   // B. Session link client plumbing.
   assert.ok(chatMessageSource.includes("roomMessageLinks(m)") && chatMessageSource.includes("前往对话"),
     "ChatMessage must render 前往对话 from resolved sessionLinks");

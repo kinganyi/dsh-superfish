@@ -30,6 +30,7 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import type { CallAttributionOptions, EngineForRuntime } from "../domain/engine.ts";
 import {
   canTransitionStationTask,
+  normalizeStationWorkspaceSummary,
   type RuntimeNodeView,
   type StationTaskArtifact,
   type StationTaskStatePatch,
@@ -172,7 +173,15 @@ export function composeStationReplyBody(
   if (artifacts.length === 0 && warning.length === 0) return replyText;
   const lines: string[] = ["", "", "---"];
   if (warning.length > 0) {
-    lines.push(`产物清单未生成：${warning}；任务答复仍完整回传`);
+    // Workers (1.0.1+) already prefix their own warning with "产物清单未生成："; older callers /
+    // tests pass a bare reason. Normalize once so the real wire value never doubles the prefix.
+    const PREFIX = "产物清单未生成：";
+    const bare = warning.startsWith(PREFIX)
+      ? warning.slice(PREFIX.length).trim()
+      : warning.startsWith("产物清单未生成:")
+        ? warning.slice("产物清单未生成:".length).trim()
+        : warning;
+    lines.push(`${PREFIX}${bare}；任务答复仍完整回传`);
   }
   if (artifacts.length > 0) {
     lines.push("产物回传：");
@@ -186,6 +195,12 @@ export function composeStationReplyBody(
     }
   }
   return `${replyText}\n${lines.join("\n")}`;
+}
+
+/** Extract the bounded artifacts warning persisted in a task's resultJson ("" when absent). */
+function taskArtifactsWarning(task: StationTaskView): string {
+  const raw = task.resultJson.artifactsWarning;
+  return typeof raw === "string" ? clipText(raw.trim(), 500) : "";
 }
 
 interface ArtifactMeta {
@@ -487,9 +502,15 @@ export class StationRelay {
           }
         }
         let satisfied = false;
+        const warning = taskArtifactsWarning(t);
         if (rec) {
           if (t.status === "replied") {
-            satisfied = rec.status === "delivered" && rec.remoteState === "replied" && rec.taskId === t.taskId;
+            const recWarning = typeof rec.artifactsWarning === "string" ? rec.artifactsWarning : "";
+            satisfied =
+              rec.status === "delivered"
+              && rec.remoteState === "replied"
+              && rec.taskId === t.taskId
+              && recWarning === warning;
           } else {
             satisfied =
               rec.status === "failed"
@@ -502,7 +523,11 @@ export class StationRelay {
         }
         if (satisfied) continue;
         if (t.status === "replied") {
-          this.patchReceipt(t, { status: "delivered", remoteState: "replied" });
+          this.patchReceipt(t, {
+            status: "delivered",
+            remoteState: "replied",
+            ...(warning ? { artifactsWarning: warning } : {}),
+          });
         } else {
           const code = t.errorCode || "STATION_TASK_FAILED";
           this.patchReceipt(t, {
@@ -765,11 +790,16 @@ export class StationRelay {
     taskIds: readonly string[],
     ctrl: AbortController,
   ): Promise<
-    | { readonly ok: true; readonly entries: Map<string, Record<string, unknown>> }
+    | {
+        readonly ok: true;
+        readonly entries: Map<string, Record<string, unknown>>;
+        /** `Invoke-Status.worker` from any response in the batch (absent on old/fake servers). */
+        readonly worker?: Record<string, unknown>;
+      }
     | { readonly ok: false; readonly failure: string; readonly message: string }
   > {
     type EntriesResult =
-      | { readonly ok: true; readonly entries: Map<string, Record<string, unknown>> }
+      | { readonly ok: true; readonly entries: Map<string, Record<string, unknown>>; readonly worker?: Record<string, unknown> }
       | { readonly ok: false; readonly failure: string; readonly message: string };
     const target = stationTargetFromNode(node);
     const fetchBatch = async (ids: readonly string[]): Promise<EntriesResult> => {
@@ -788,6 +818,7 @@ export class StationRelay {
       if (this.disposed) return { ok: false, failure: "disposed", message: "本地服务已停止" };
       if (!res.ok) return { ok: false, failure: `status:${res.code}`, message: res.message };
       const rawTasks = Array.isArray(res.data.tasks) ? res.data.tasks : [];
+      const rawWorker = isPlainStationRecord(res.data.worker) ? res.data.worker : undefined;
       const entries = new Map<string, Record<string, unknown>>();
       const idSet = new Set(ids);
       for (const item of rawTasks) {
@@ -809,7 +840,12 @@ export class StationRelay {
         if (this.disposed) return { ok: false, failure: "disposed", message: "本地服务已停止" };
         const right = await fetchBatch(ids.slice(mid));
         if (!right.ok) return right;
-        return { ok: true, entries: new Map([...left.entries, ...right.entries]) };
+        const worker = right.worker ?? left.worker;
+        return {
+          ok: true,
+          entries: new Map([...left.entries, ...right.entries]),
+          ...(worker ? { worker } : {}),
+        };
       }
       if (truncated || uncovered.length > 0) {
         return {
@@ -818,17 +854,61 @@ export class StationRelay {
           message: "远端返回的任务状态不完整",
         };
       }
-      return { ok: true, entries };
+      return { ok: true, entries, ...(rawWorker ? { worker: rawWorker } : {}) };
     };
     const out = new Map<string, Record<string, unknown>>();
+    let lastWorker: Record<string, unknown> | undefined;
     for (let i = 0; i < taskIds.length; i += 40) {
       const chunk = taskIds.slice(i, i + 40);
       const r = await fetchBatch(chunk);
       if (!r.ok) return r;
       for (const [id, item] of r.entries) out.set(id, item);
+      if (r.worker) lastWorker = r.worker;
       if (this.disposed) return { ok: false, failure: "disposed", message: "本地服务已停止" };
     }
-    return { ok: true, entries: out };
+    return { ok: true, entries: out, ...(lastWorker ? { worker: lastWorker } : {}) };
+  }
+
+  /**
+   * Cache the `worker` block that already arrived with an `Invoke-Status` response (no extra SSH).
+   * Only the narrow `worker_state_json` writer is used: probe status/timestamps stay untouched,
+   * no events/audit are written, and failures never break the task poll. Fake/old status responses
+   * without a usable worker block (absent, `{}`, no heartbeat/version/state) are ignored.
+   */
+  private cacheWorkerStateFromStatus(nodeId: string, rawWorker: unknown, nowMs: number): void {
+    try {
+      if (!isPlainStationRecord(rawWorker)) return;
+      const inner = isPlainStationRecord(rawWorker.state) ? rawWorker.state : {};
+      const heartbeatStr = typeof rawWorker.heartbeatAt === "string" ? rawWorker.heartbeatAt.trim() : "";
+      const hasHeartbeat = heartbeatStr.length > 0;
+      const hasVersion = typeof rawWorker.version === "string" && rawWorker.version.trim().length > 0;
+      const hasPid = typeof rawWorker.pid === "number" && Number.isFinite(rawWorker.pid) && rawWorker.pid > 0;
+      const hasState = isPlainStationRecord(rawWorker.state) && Object.keys(rawWorker.state).length > 0;
+      if (!hasHeartbeat && !hasVersion && !hasPid && !hasState && rawWorker.exists !== true && rawWorker.alive !== true && rawWorker.stale !== true) {
+        return;
+      }
+      const patch: Record<string, unknown> = {
+        exists: rawWorker.exists === true || hasHeartbeat || hasVersion || hasPid || hasState,
+        alive: rawWorker.alive === true,
+        // as-of checkedAt only; UI re-derives staleness from heartbeatAt against its own clock.
+        fresh: rawWorker.alive === true && rawWorker.stale !== true,
+        stale: rawWorker.stale === true,
+        pid: typeof rawWorker.pid === "number" && Number.isFinite(rawWorker.pid) ? Math.max(0, Math.trunc(rawWorker.pid)) : null,
+        heartbeatAt: hasHeartbeat ? heartbeatStr.slice(0, 64) : null,
+        version: typeof rawWorker.version === "string" ? rawWorker.version.trim().slice(0, 64) : "",
+        checkedAt: this.iso(nowMs),
+        source: "status",
+      };
+      if (typeof inner.state === "string" && inner.state.trim().length > 0) {
+        patch.state = inner.state.trim().slice(0, 32);
+      }
+      const workspace = normalizeStationWorkspaceSummary(inner.workspace);
+      if (workspace) patch.workspace = workspace;
+      const res = this.engine.cacheRuntimeNodeWorkerState(nodeId, patch);
+      if (!res.ok) this.warn(`cache worker state(${nodeId}) failed: ${res.code}`);
+    } catch (err) {
+      this.warn(`cache worker state(${nodeId}) threw: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   /**
@@ -1109,6 +1189,7 @@ export class StationRelay {
           }
           return finish();
         }
+        if (stBatch.worker !== undefined) this.cacheWorkerStateFromStatus(nodeId, stBatch.worker, this.now());
         for (const [tid, item] of stBatch.entries) {
           remoteById.set(tid, item);
         }
@@ -1391,7 +1472,7 @@ export class StationRelay {
     errors: string[],
   ): Promise<void> {
     const artifacts = task.artifacts;
-    const warning = typeof task.resultJson.artifactsWarning === "string" ? task.resultJson.artifactsWarning : "";
+    const warning = taskArtifactsWarning(task);
     const body = composeStationReplyBody(task.resultText, artifacts, warning);
     await this.finalizeReply(task, node, task.resultText, body, task.resultJson, artifacts, task.sessionId, ctrl, s, errors);
   }
@@ -1442,7 +1523,12 @@ export class StationRelay {
       const fresh = this.engine.getStationTask(task.taskId);
       if (fresh.ok && fresh.data.status === "replied") {
         s.replied += 1;
-        this.patchReceipt(fresh.data, { status: "delivered", remoteState: "replied" });
+        const recoveredWarning = taskArtifactsWarning(fresh.data);
+        this.patchReceipt(fresh.data, {
+          status: "delivered",
+          remoteState: "replied",
+          ...(recoveredWarning ? { artifactsWarning: recoveredWarning } : {}),
+        });
         await this.ackTask(fresh.data, node, ctrl, s, errors);
         return;
       }
@@ -1453,7 +1539,12 @@ export class StationRelay {
     }
     s.replied += 1;
     const repliedTask = replyRes.data.task;
-    this.patchReceipt(repliedTask, { status: "delivered", remoteState: "replied" });
+    const replyWarning = taskArtifactsWarning(repliedTask);
+    this.patchReceipt(repliedTask, {
+      status: "delivered",
+      remoteState: "replied",
+      ...(replyWarning ? { artifactsWarning: replyWarning } : {}),
+    });
     await this.ackTask(repliedTask, node, ctrl, s, errors);
   }
 

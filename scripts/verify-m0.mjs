@@ -15,7 +15,7 @@
  *  - Full read-only ETL verification against frozen repo (if present) into an isolated temp dir
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PLUGIN_DIR } from "./toolchain.mjs";
@@ -369,6 +369,21 @@ await test("6. Host apply() returns undefined, releases DirLock on effect dispos
     assert.equal(h.json.ok, true);
     assert.equal(h.json.data.toolsProbe.state, "ok");
     assert.equal(h.json.data.toolsProbe.count, 1);
+    // Build identity is delivered separately from the storage schema edition.
+    const stamp = JSON.parse(readFileSync(join(PLUGIN_DIR, "lib", "build-stamp.json"), "utf8"));
+    const pkg = JSON.parse(readFileSync(join(PLUGIN_DIR, "package.json"), "utf8"));
+    assert.equal(h.json.data.pluginVersion, pkg.version, "/health pluginVersion must equal package.json version");
+    assert.deepEqual(h.json.data.build, {
+      packageVersion: stamp.packageVersion,
+      gitCommit: stamp.gitCommit,
+      gitDirty: stamp.gitDirty,
+      buildId: stamp.buildId,
+      builtAt: stamp.builtAt,
+    });
+    assert.equal(h.json.data.build.packageVersion, pkg.version);
+    assert.equal(h.json.data.build.buildId, stamp.buildId);
+    assert.ok(typeof h.json.data.edition === "string" && h.json.data.edition.length > 0);
+    assert.notEqual(h.json.data.edition, pkg.version, "edition is the storage schema edition, not the plugin version");
 
     const trav = await callRoute("/superfish/api/%2e%2e/secret");
     assert.equal(trav.statusCode, 400);

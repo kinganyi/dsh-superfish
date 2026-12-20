@@ -32,6 +32,8 @@ import { ArtifactRootsPanel } from "./ArtifactRootsPanel.tsx";
 import { ProjectRuntimePanel } from "./ProjectRuntimePanel.tsx";
 import { ProjectRosterBar } from "./ProjectRosterBar.tsx";
 import { classifySessionScope } from "./sessionScope.ts";
+import { deriveSessionBinding } from "./rosterView.ts";
+import { shortHostSessionId } from "../../../domain/session-membership.ts";
 
 export type ManageDrawerTab = "goal" | "roster" | "streams" | "krs" | "sessions" | "runtime" | "roots" | "settings" | "create";
 
@@ -80,7 +82,8 @@ export function ProjectManageDrawer(props: {
 
   const [assigned,setAssigned] = useState(false);
   const [find,setFind] = useState("");
-  const matches = (s: SessionDto) => [s.sessionId, s.title, s.botName, s.cwd].some(t=>t?.toLowerCase().includes(find.trim().toLowerCase()));
+  const matches = (s: SessionDto) => [s.sessionId, "#" + shortHostSessionId(s.sessionId), s.title, s.botName, s.cwd]
+    .some(t=>t?.toLowerCase().includes(find.trim().toLowerCase()));
 
   // Create Project form
   const [newName, setNewName] = useState("");
@@ -303,7 +306,10 @@ export function ProjectManageDrawer(props: {
       props.onError({ code: res.code, message: `归入会话失败：${res.message}` });
       return;
     }
-    props.onNotice(detail.sessions.some(s => s.sessionUid === sessionUid) ? "已更新会话所属工作线" : "会话已归入当前项目");
+    const claimNotice = detail.sessions.some(s => s.sessionUid === sessionUid)
+      ? "已更新会话所属工作线（仅项目归属，不等于成员岗位；不能发言或访问成员资料，需到花名册绑定岗位）"
+      : "会话已归入当前项目（仅项目归属，不等于成员岗位；不能发言或访问成员资料，需到花名册绑定岗位）";
+    props.onNotice(claimNotice);
     await props.onRefresh();
   };
 
@@ -615,44 +621,63 @@ export function ProjectManageDrawer(props: {
             </button>
           </div>
           <input type="search" className="sf-input" value={find} onChange={e=>setFind(e.target.value)} aria-label="筛选会话" placeholder="输入会话标题、BOT 或路径" />
+          <div className="sf-stream-caption" style={{ fontSize: 12, lineHeight: 1.6, color: "var(--sf-ink-3)" }}>
+            会话归属只决定项目与工作线关联，不等于成员岗位；未绑定岗位的会话不能以成员身份发言或访问成员资料，需到「花名册」绑定岗位。
+          </div>
           {(assigned || unassigned.length > 0) && !(assigned ? detail.sessions : unassigned).some(matches) && <div className="sf-logempty">没有匹配的会话</div>}
           {!assigned && (unassigned.length === 0 ? (
             <div className="sf-well" style={{ padding: 12, fontSize: 13, color: "var(--sf-ink-3)" }}>
               暂无待归入的会话。
             </div>
           ) : (
-            unassigned.filter(matches).map((s) => (
-              <div key={s.sessionUid} className="sf-well" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 7 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                    <StatusDot tone={s.status === "active" ? "accent" : "neutral"} />
-                    <strong style={{ fontSize: 13 }}>{s.title || s.sessionId}</strong>
+            unassigned.filter(matches).map((s) => {
+              const binding = deriveSessionBinding(s.sessionUid, props.memberships);
+              return (
+                <div key={s.sessionUid} className="sf-well" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 7 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
+                      <StatusDot tone={s.status === "active" ? "accent" : "neutral"} />
+                      <strong style={{ fontSize: 13 }}>{s.title || s.sessionId}</strong>
+                      <span className="sf-mono" title={s.sessionId} style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>#{shortHostSessionId(s.sessionId)}</span>
+                      <Badge tone={binding.bound ? "accent" : "neutral"}>
+                        {binding.bound
+                          ? `已绑定岗位：${binding.roleLabel}${binding.streamName ? " · " + binding.streamName : ""}`
+                          : "未绑定岗位 · 仅归属"}
+                      </Badge>
+                    </div>
+                    <CoordTag>{s.botName}</CoordTag>
                   </div>
-                  <CoordTag>{s.botName}</CoordTag>
+                  <div style={{ display: "flex", gap: 6, alignItems: "center", justifyContent: "space-between", flexWrap: "wrap" }}>
+                    <SfSelect ariaLabel="归入目标工作线" value={claimByUid[s.sessionUid] ?? ""} options={streamOptions} onChange={id => setClaimByUid(prev => ({...prev,[s.sessionUid]:id}))} style={{ flex: 1, minWidth: 140 }} />
+                    <button
+                      type="button"
+                      className="sf-btn sf-btn-primary sf-btn-sm"
+                      disabled={busy === `claim:${s.sessionUid}`}
+                      onClick={() => void handleClaimSession(s.sessionUid, claimByUid[s.sessionUid] || null)}
+                    >
+                      归入本项目
+                    </button>
+                  </div>
                 </div>
-                <div style={{ display: "flex", gap: 6, alignItems: "center", justifyContent: "space-between", flexWrap: "wrap" }}>
-                  <SfSelect ariaLabel="归入目标工作线" value={claimByUid[s.sessionUid] ?? ""} options={streamOptions} onChange={id => setClaimByUid(prev => ({...prev,[s.sessionUid]:id}))} style={{ flex: 1, minWidth: 140 }} />
-                  <button
-                    type="button"
-                    className="sf-btn sf-btn-primary sf-btn-sm"
-                    disabled={busy === `claim:${s.sessionUid}`}
-                    onClick={() => void handleClaimSession(s.sessionUid, claimByUid[s.sessionUid] || null)}
-                  >
-                    归入本项目
-                  </button>
-                </div>
-              </div>
-            ))
+              );
+            })
           ))}
           {assigned && detail.sessions.filter(matches).map((s) => {
             const scope = classifySessionScope(s, props.memberships, detail.streams);
             const isPmBound = scope === "project_pm";
+            const binding = deriveSessionBinding(s.sessionUid, props.memberships);
             return (
               <div key={s.sessionUid} className="sf-well" style={{ padding: "9px 11px", display: "flex", flexDirection: "column", gap: 7 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0, flexWrap: "wrap" }}>
                     <StatusDot tone={s.status === "active" ? "accent" : s.status === "idle" ? "warn" : "neutral"} />
                     <strong style={{ fontSize: 13 }}>{s.title || s.sessionId}</strong>
+                    <span className="sf-mono" title={s.sessionId} style={{ fontSize: 12, color: "var(--sf-ink-3)" }}>#{shortHostSessionId(s.sessionId)}</span>
+                    <Badge tone={binding.bound ? "accent" : "neutral"}>
+                      {binding.bound
+                        ? `已绑定岗位：${binding.roleLabel}${binding.streamName ? " · " + binding.streamName : ""}`
+                        : "未绑定岗位 · 仅归属"}
+                    </Badge>
                   </div>
                   {props.openSession && (
                     <button type="button" className="sf-btn sf-btn-sm" onClick={() => props.openSession!(s.sessionId)}>

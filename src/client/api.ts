@@ -30,9 +30,22 @@ export interface ApiEnvelope<T> {
 
 export type DbHealthDto = import("../domain/types.ts").DbMigrationHealth;
 
+/** Plugin/build identity delivered by `/health` from `lib/build-stamp.json`. */
+export interface PluginBuildDto {
+  readonly packageVersion: string;
+  readonly gitCommit: string;
+  readonly gitDirty: boolean | null;
+  readonly buildId: string;
+  readonly builtAt: string;
+}
+
 export interface HealthDto {
   readonly ok: boolean;
+  /** Storage schema edition (e.g. v3.2-unified) — NOT the plugin/runtime version. */
   readonly edition: string;
+  /** Optional for compatibility with hosts predating build identity exposure. */
+  readonly pluginVersion?: string;
+  readonly build?: PluginBuildDto;
   readonly dataDir: string;
   readonly checkedAt: string;
   readonly databases: {
@@ -290,6 +303,12 @@ export interface SteeringTargetReceiptDto {
   readonly nodeId?: string;
   readonly nodeName?: string;
   readonly remoteState?: SteeringRemoteTaskState;
+  /**
+   * Additive v3.2 remote-station receipt warning: the remote side replied but some artifacts
+   * were not returned (e.g. workspace snapshot limit). Absent on normal / local targets and on
+   * old receipts; display only.
+   */
+  readonly artifactsWarning?: string;
 }
 
 export interface ProjectRosterDto {
@@ -498,6 +517,9 @@ export interface StationTaskDto {
   readonly completedAt?: string | null;
   readonly repliedAt?: string | null;
   readonly ackedAt?: string | null;
+  /** Additive: non-blocking artifacts warning surfaced from resultJson for the task row. */
+  readonly artifactsWarning?: string;
+  readonly resultJson?: Readonly<Record<string, unknown>>;
 }
 
 export type FunctionRevisionStatusDto =

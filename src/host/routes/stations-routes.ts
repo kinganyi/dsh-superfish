@@ -93,12 +93,16 @@ function listTasksForNode(rctx: RouteContext, nodeId: string, limit = 200): read
 }
 
 function toUiTask(task: StationTaskView): Record<string, unknown> {
+  const rawWarning = task.resultJson.artifactsWarning;
+  const artifactsWarning = typeof rawWarning === "string" ? rawWarning.trim().slice(0, 500) : "";
   return {
     ...task,
     // UI only needs metadata/error summary; never send a full remote prompt back over HTTP.
     promptText: "",
     resultText: task.resultText.length > 4000 ? `${task.resultText.slice(0, 3999)}…` : task.resultText,
     botName: task.botNameSnapshot || task.botId,
+    // Additive, derived from resultJson for the Settings task rows (present only when non-empty).
+    ...(artifactsWarning ? { artifactsWarning } : {}),
   };
 }
 

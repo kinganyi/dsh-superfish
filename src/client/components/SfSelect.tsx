@@ -13,6 +13,8 @@ export interface SfSelectOption<T extends string = string> {
   readonly value: T;
   readonly label: string;
   readonly hint?: string;
+  /** Shown with its reason but cannot be picked (skipped by keyboard navigation). */
+  readonly disabled?: boolean;
 }
 
 export function SfSelect<T extends string = string>(props: {
@@ -44,6 +46,12 @@ export function SfSelect<T extends string = string>(props: {
 
   const handleMenuKeyDown = useCallback((e: KeyboardEvent): void => {
     const opts = optionsRef.current;
+    const step = (from: number, delta: number): number => {
+      for (let i = from + delta; i >= 0 && i < opts.length; i += delta) {
+        if (!opts[i]?.disabled) return i;
+      }
+      return from;
+    };
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -53,13 +61,13 @@ export function SfSelect<T extends string = string>(props: {
       setOpen(false);
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
-      setActiveIdx((i) => Math.min(Math.max(opts.length - 1, 0), i + 1));
+      setActiveIdx((i) => step(i, 1));
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      setActiveIdx((i) => Math.max(0, i - 1));
+      setActiveIdx((i) => step(i, -1));
     } else if (e.key === "Enter") {
       const cur = activeIdxRef.current;
-      if (cur >= 0 && opts[cur]) {
+      if (cur >= 0 && opts[cur] && !opts[cur].disabled) {
         e.preventDefault();
         e.stopPropagation();
         onChangeRef.current(opts[cur]!.value);
@@ -92,8 +100,9 @@ export function SfSelect<T extends string = string>(props: {
   const openMenu = useCallback(() => {
     if (props.disabled) return;
     recompute();
-    const idx = optionsRef.current.findIndex((o) => o.value === props.value);
-    setActiveIdx(idx >= 0 ? idx : 0);
+    const selectedIdx = optionsRef.current.findIndex((o) => o.value === props.value && !o.disabled);
+    const firstEnabled = optionsRef.current.findIndex((o) => !o.disabled);
+    setActiveIdx(selectedIdx >= 0 ? selectedIdx : firstEnabled);
     setOpen(true);
   }, [props.disabled, props.value, recompute]);
 
@@ -157,6 +166,7 @@ export function SfSelect<T extends string = string>(props: {
           {props.options.map((opt, idx) => {
             const isSelected = opt.value === props.value;
             const isActive = idx === activeIdx;
+            const isDisabled = opt.disabled === true;
             return (
               <button
                 key={opt.value}
@@ -164,11 +174,16 @@ export function SfSelect<T extends string = string>(props: {
                 id={id+"-"+idx}
                 role="option"
                 aria-selected={isSelected}
+                disabled={isDisabled}
+                aria-disabled={isDisabled || undefined}
                 className="sf-select-option"
                 data-selected={isSelected ? "true" : "false"}
                 data-active={isActive ? "true" : "false"}
-                onMouseEnter={() => setActiveIdx(idx)}
+                data-disabled={isDisabled ? "true" : undefined}
+                style={isDisabled ? { opacity: 0.55, cursor: "not-allowed" } : undefined}
+                onMouseEnter={() => { if (!isDisabled) setActiveIdx(idx); }}
                 onClick={() => {
+                  if (isDisabled) return;
                   props.onChange(opt.value);
                   triggerRef.current?.focus();
                   setOpen(false);

@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { libraryKinds, type LibraryInput, type LibraryItem, type LibraryMutation, type LibraryReader, type LibrarySnapshot } from "../domain/library.ts";
 import { isAbsolutePathString, hasPathTraversal } from "../domain/path-utils.ts";
 import { redactMetaString } from "../domain/redact.ts";
+import { matchActiveSessionMembership } from "../domain/session-membership.ts";
 import type { StoragePort } from "../domain/storage-port.ts";
 import type { LibraryStore, LibraryRecord } from "../storage/library-store.ts";
 
@@ -195,8 +196,13 @@ export class LibraryService {
     const s = this.storage.getSessionByHostId("dsh", sessionId);
     if (!s || s.host !== "dsh" || !s.botId || s.sessionId !== sessionId || !s.projectId || s.hostArchived || s.parentSessionUid
       || (s.status !== "active" && s.status !== "idle")) return null;
-    const member = this.storage.findMembershipsBySessionUid(s.sessionUid).find(m =>
-      m.status === "active" && m.projectId === s.projectId && m.botId === s.botId && m.sessionUid === s.sessionUid);
+    // Same pure exact-membership rule as the steering speech gate: no same-BOT / default-BOT fallback.
+    const member = matchActiveSessionMembership(this.storage.findMembershipsBySessionUid(s.sessionUid), {
+      sessionUid: s.sessionUid,
+      hostSessionId: sessionId,
+      projectId: s.projectId,
+      botId: s.botId,
+    });
     const project = this.store.projects().find(p => p.projectId === s.projectId && p.status === "active");
     if (!member || !project) return null;
     return { projectKey: project.key, streamId: member.streamId, projectId: s.projectId, botId: s.botId, sessionId, uid: s.sessionUid, membershipId: member.membershipId };

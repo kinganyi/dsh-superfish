@@ -107,6 +107,7 @@ import {
   type PanelRequestHandler,
 } from "./panel-routes.ts";
 import { installSuperfishTools } from "./tool-registry.ts";
+import { readPluginBuildInfo } from "./build-info.ts";
 
 export { runEtlFromFrozen, type EtlOptions, type EtlReceipt } from "../storage/etl-from-frozen.ts";
 export {
@@ -248,6 +249,23 @@ export {
   resolveEscalationChain,
   assertRoleCanPerformGovernance,
 } from "../domain/project-governance.ts";
+export {
+  matchActiveSessionMembership,
+  resolveRoomMessageMember,
+  shortHostSessionId,
+  type ActiveSessionMembershipQuery,
+  type RoomMessageMemberBasis,
+  type RoomMessageMemberResolution,
+  type RoomMessageSpeakerLike,
+  type SessionMembershipLike,
+} from "../domain/session-membership.ts";
+export {
+  resolveSessionMembership,
+  type ResolveSessionMembershipParams,
+  type SessionMembershipDenialReason,
+  type SessionMembershipEngine,
+  type SessionMembershipResolution,
+} from "./session-membership.ts";
 export {
   MAX_SESSION_TITLE_UTF8_BYTES,
   MAX_BOT_NAME_UTF8_BYTES,
@@ -851,6 +869,14 @@ function bootRuntime(
   const outboxBootIso = new Date().toISOString();
   const allowUnauthenticatedLocalOwner =
     config.allowUnauthenticatedLocalOwner ?? defaultAllowLocalOwner;
+  try {
+    const pluginBuild = readPluginBuildInfo();
+    ctx.logger?.info?.(
+      `[dsh-superfish] plugin v${pluginBuild.packageVersion} · build ${pluginBuild.buildId} · commit ${pluginBuild.gitCommit} · dirty=${pluginBuild.gitDirty === null ? "unknown" : String(pluginBuild.gitDirty)} · builtAt=${pluginBuild.builtAt}`,
+    );
+  } catch {
+    /* build identity logging must never block boot */
+  }
 
   let storage: SqliteStorage;
   try {

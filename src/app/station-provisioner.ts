@@ -24,9 +24,11 @@ import type { CallAttributionOptions, EngineForRuntime } from "../domain/engine.
 import {
   DEFAULT_RUNTIME_NODE_PROFILE,
   normalizeRuntimeNodeWorkDir,
+  normalizeStationWorkspaceSummary,
   type RecordRuntimeNodeProbeInput,
   type RuntimeNodeProbeStatus,
   type RuntimeNodeView,
+  type StationWorkerWorkspaceSummary,
 } from "../domain/runtime-stations.ts";
 import { nowIso as defaultNowIso } from "../domain/ids.ts";
 import {
@@ -113,6 +115,10 @@ export interface StationProbeChecks {
     readonly heartbeatAt: string | null;
     readonly stale: boolean;
     readonly version: string;
+    /** Worker phase from worker.json.state (idle/running/...) when the worker reports it. */
+    readonly state?: string;
+    /** Dirent-only workspace summary from worker.json.workspace (worker 1.1.0+, optional). */
+    readonly workspace?: StationWorkerWorkspaceSummary;
   };
   readonly items: readonly StationProbeCheckItem[];
 }
@@ -138,6 +144,8 @@ export interface StationInitializeWorker {
   readonly heartbeatAt: string | null;
   readonly stale: boolean;
   readonly version: string;
+  readonly state?: string;
+  readonly workspace?: StationWorkerWorkspaceSummary;
 }
 
 export type StationInitializeOutcome =
@@ -234,6 +242,9 @@ export function isWorkerHeartbeatFresh(
 
 function readWorker(raw: unknown): StationProbeChecks["worker"] {
   const w = rec(raw);
+  const inner = rec(w.state);
+  const workspace = normalizeStationWorkspaceSummary(inner.workspace);
+  const stateName = typeof inner.state === "string" && inner.state.trim().length > 0 ? inner.state.trim().slice(0, 32) : "";
   return {
     exists: bool(w.exists),
     alive: bool(w.alive),
@@ -242,6 +253,41 @@ function readWorker(raw: unknown): StationProbeChecks["worker"] {
     heartbeatAt: typeof w.heartbeatAt === "string" ? w.heartbeatAt : null,
     stale: bool(w.stale),
     version: str(w.version),
+    ...(stateName ? { state: stateName } : {}),
+    ...(workspace ? { workspace } : {}),
+  };
+}
+
+/** Non-blocking workspace hint derived from the worker summary (never changes probe status). */
+function describeWorkspaceSummary(ws: StationWorkerWorkspaceSummary): string {
+  const countText = ws.truncated || ws.overLimit ? `至少 ${ws.count}` : `${ws.count}`;
+  if (ws.overLimit) {
+    return `工作区普通文件 ${countText} 个，超过快照上限 ${ws.limit}；任务仍会执行，但不会生成/回传产物清单。请把仓库克隆、依赖目录移出工作区。`;
+  }
+  if (ws.count >= Math.ceil(ws.limit * 0.9)) {
+    return `工作区普通文件 ${countText}/${ws.limit} 个，接近快照上限；超过后将跳过产物回传。请保持工作区只放任务文件。`;
+  }
+  return `工作区普通文件 ${countText}/${ws.limit} 个（产物快照口径）`;
+}
+
+/** Whitelisted worker snapshot stored in `worker_state_json` (probe/initialize full semantics). */
+function buildWorkerState(
+  worker: StationProbeChecks["worker"],
+  checkedAt: string,
+  source: "probe" | "initialize",
+): Record<string, unknown> {
+  return {
+    exists: worker.exists,
+    alive: worker.alive,
+    fresh: worker.fresh,
+    pid: worker.pid,
+    heartbeatAt: worker.heartbeatAt,
+    stale: worker.stale,
+    version: worker.version,
+    ...(worker.state ? { state: worker.state } : {}),
+    ...(worker.workspace ? { workspace: worker.workspace } : {}),
+    checkedAt,
+    source,
   };
 }
 
@@ -371,16 +417,7 @@ export class StationProvisioner {
         const update: RecordRuntimeNodeProbeInput = {
           status,
           detail,
-          workerState: {
-            exists: checks.worker.exists,
-            alive: checks.worker.alive,
-            fresh: checks.worker.fresh,
-            pid: checks.worker.pid,
-            heartbeatAt: checks.worker.heartbeatAt,
-            stale: checks.worker.stale,
-            version: checks.worker.version,
-            checkedAt: probedAt,
-          },
+          workerState: buildWorkerState(checks.worker, probedAt, "probe"),
           ...discovered,
         };
         station = await this.recordProbe(node.nodeId, update, opts);
@@ -507,6 +544,9 @@ export class StationProvisioner {
         { name: "credentials", ok: credentials.exists, detail: credentials.exists ? "远端已有模型凭据" : "远端缺少模型凭据" },
         { name: "worker", ok: worker.fresh, detail: worker.exists ? (worker.fresh ? "驻点程序运行正常" : "驻点程序未运行或已失联") : "驻点程序未运行" },
       ];
+      if (worker.workspace) {
+        items.push({ name: "workspace", ok: !worker.workspace.overLimit, detail: describeWorkspaceSummary(worker.workspace) });
+      }
       (checks as { items: readonly StationProbeCheckItem[] }).items = items;
       const p: StationProbeResult = { status, detail, probedAt, ...(code ? { code } : {}), checks };
       return p;
@@ -592,16 +632,7 @@ export class StationProvisioner {
     const update: RecordRuntimeNodeProbeInput = {
       status,
       detail: clipStationText(detail, 500),
-      workerState: {
-        exists: worker.exists,
-        alive: worker.alive,
-        fresh: worker.fresh,
-        pid: worker.pid,
-        heartbeatAt: worker.heartbeatAt,
-        stale: worker.stale,
-        version: worker.version,
-        checkedAt: probedAt,
-      },
+      workerState: buildWorkerState(worker, probedAt, "probe"),
       ...discovered,
     };
     const station = await this.recordProbe(node.nodeId, update, opts);
@@ -786,12 +817,17 @@ export class StationProvisioner {
       return { name: str(s.name) || `step_${idx + 1}`, status: st, detail: clipStationText(str(s.detail), 400) };
     });
     const wRaw = rec(data.worker);
+    const wInner = rec(wRaw.state);
+    const initWorkspace = normalizeStationWorkspaceSummary(wInner.workspace);
+    const initState = typeof wInner.state === "string" && wInner.state.trim().length > 0 ? wInner.state.trim().slice(0, 32) : "";
     const workerSummary: StationInitializeWorker = {
       alive: wRaw.alive === true,
       pid: num(wRaw.pid),
       heartbeatAt: typeof wRaw.heartbeatAt === "string" ? wRaw.heartbeatAt : null,
       stale: wRaw.stale === true,
       version: str(wRaw.version),
+      ...(initState ? { state: initState } : {}),
+      ...(initWorkspace ? { workspace: initWorkspace } : {}),
     };
     const workerFresh = isWorkerHeartbeatFresh(wRaw, this.nowMs());
     const claimReady = data.ready === true;
@@ -814,7 +850,10 @@ export class StationProvisioner {
       heartbeatAt: workerSummary.heartbeatAt,
       stale: workerSummary.stale,
       version: workerSummary.version,
+      ...(workerSummary.state ? { state: workerSummary.state } : {}),
+      ...(workerSummary.workspace ? { workspace: workerSummary.workspace } : {}),
       checkedAt: this.now(),
+      source: "initialize" as const,
     };
     const recordUpdate: RecordRuntimeNodeProbeInput = {
       status: ready ? "ready" : "error",

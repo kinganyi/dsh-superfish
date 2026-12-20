@@ -13,6 +13,7 @@ import {
 import { Badge, StatusDot } from "../../components/Primitives.tsx";
 import { DB_LABEL_ZH, HOST_SERVICE_ZH } from "../../i18n-labels.ts";
 import { formatBytes, formatIso } from "../../utils/format.ts";
+import { formatBuildTimeUtc, gitDirtyLabel, shortGitCommit } from "../../utils/build-info.ts";
 
 function parseDoctorDiagnostics(doctor: DoctorDto): {
   readonly ftsOk: boolean | null;
@@ -66,6 +67,12 @@ export interface HealthBackupSectionProps {
 export function HealthBackupSection(props: HealthBackupSectionProps): ReactNode {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const doctorDiag = props.doctor ? parseDoctorDiagnostics(props.doctor) : null;
+  const build = props.health?.build;
+  const pluginVersion = props.health?.pluginVersion ?? build?.packageVersion ?? null;
+  const shortCommit = shortGitCommit(build?.gitCommit);
+  const buildTime = formatBuildTimeUtc(build?.builtAt);
+  const dirtyNote = gitDirtyLabel(build?.gitDirty);
+  const controlSchema = props.health?.databases.control;
 
   const runHotBackup = async (includeCorpus: boolean): Promise<void> => {
     const key = includeCorpus ? "backup:full" : "backup:fast";
@@ -284,6 +291,23 @@ export function HealthBackupSection(props: HealthBackupSectionProps): ReactNode 
           <Badge tone={props.health?.toolsProbe.state === "ok" ? "ok" : "warn"}>
             {props.health?.toolsProbe.state === "ok" ? `可用工具：${props.health.toolsProbe.count} 个` : "暂不可用"}
           </Badge>
+        </div>
+        <div style={{ fontSize: 13, color: "var(--sf-ink-2)", lineHeight: 1.7 }}>
+          <div>
+            插件版本：<span className="sf-mono">{pluginVersion ? `v${pluginVersion}` : "—"}</span>
+            {" · "}构建号：<span className="sf-mono">{build?.buildId ?? "—"}</span>
+            {build && shortCommit ? (
+              <span title={build.gitCommit}>
+                {" · "}提交：<span className="sf-mono">{shortCommit}</span>
+                {dirtyNote ? `（${dirtyNote}）` : ""}
+              </span>
+            ) : null}
+          </div>
+          <div>
+            构建时间：{buildTime || "—"}
+            {" · "}数据结构版本：<span className="sf-mono">{props.health?.edition ?? "—"}</span>
+            {controlSchema ? ` · user_version ${String(controlSchema.version)}` : ""}
+          </div>
         </div>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
           {(props.health?.hostServices ?? []).map((svc) => (

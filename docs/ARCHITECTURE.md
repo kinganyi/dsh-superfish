@@ -44,7 +44,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 
 ## 3. 数据层
 
-**26 份 SQL 迁移**：`control` 15 份、`memory` 8 份、`corpus` 3 份。全部由 `src/storage/migrator.ts` 启动时按版本前向迁移。
+**33 份 SQL 迁移**：`control` 20 份、`memory` 9 份、`corpus` 4 份。全部由 `src/storage/migrator.ts` 启动时按版本前向迁移；`schema_edition` 仍为 `v3.2-unified`，增量迁移以 `user_version` 递增。
 
 ### 3.1 `control.sqlite`（治理与运行控制）
 
@@ -87,6 +87,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 机制：
 - 组织：项目总目标文档 → 工作线（Workstream）→ 关键成果（KR）。
 - 花名册三列（Bot 名 → 会话名 → 角色）；岗位 provisioning 为单入口，三要素（Bot、会话名、角色）全入口强校验，失败补偿回滚。
+- 身份判定内核：`src/domain/session-membership.ts` 的 `matchActiveSessionMembership` 只按「精确 `sessionUid`（或无 `sessionUid` 时精确 `hostSessionId`）+ `active` + 项目 + BOT」唯一命中，0 条或多条均返回 `null`，绝不按同 BOT 单选回退。`LibraryService.forSession` 与 `superfish_post_steering` 共用该规则；`sf_sessions.project_id/stream_id` 只表示会话归属/工作线，不等于成员席位。`resolveCallerProjectRole` 的离线/旧数据兼容回退保留，但新严格成员门不使用。聊天消息展示按同一内核解析发言人：`deliveryDetail.senderOrigin === "system"` 不套成员徽标；携带 `sessionUid` 但无精确 active 席位（同 BOT 分支/普通会话、停用或改绑后的旧消息）显示中性「未匹配当前成员岗位」并保留 `actor` 原文为显示名与次级 BOT 名；只有无 `sessionUid` 的历史行在同 BOT 恰有一个 active 席位时才沿用其徽标。头像只由 `botId` 选，角色徽标只来自解析出的席位。同名会话在花名册、会话归属、会话日志、运行位置用 `#短码` 与绑定状态区分；`roleDraft` 不默认选 PM，占用同槽位显示替换警告并列出旧会话 `#短码`，改绑需二次确认并说明旧会话退役归档、席位运行位置保留（远程驻点由新会话继承）。
 - Bot 改名联动活跃会话标题；退休走宿主归档 + 墓碑。
 - KR 生命周期与版本：提案（四要素：交付物、可见成果、验收标准、成果位置）→ owner 认可/编辑 → 交付证据（链接或文件路径，验收前重验 SHA-256）→ owner 验收或驳回。
 - 巡检：条件派生 → 催办项状态机 `pending → urged → goal_formed | explained | closed`；负责人以新 KR 或说明回应；owner 唯一可关闭；限频防打扰。
@@ -99,12 +100,22 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 - **前端**：`pages/projects/SteeringConsole.tsx` 等
 
 消息流：
-1. 人在推进小组发言（默认 `broadcast`）或 BOT 经工具回帖；
+1. 人在推进小组发言（默认 `broadcast`）或 BOT 经工具回帖；BOT 的 `superfish_post_steering` 先做敏感身份解析（保留人类/已登记 BOT 冒充检查），再在取得目标项目后、计算 hop/落库/派单前校验：真实宿主会话须为 `host=dsh` 根会话、未归档、`active/idle`，目标项目为 `active`，且存在唯一绑定该精确会话、项目与 BOT 的 `active` 成员席位；否则返回 `MEMBERSHIP_REQUIRED`，不写房间消息、不递增 hop、不产生 outbox/dispatch/station task（`mentions:["none"]` 纯留痕同样拒绝），且不写 `actor_spoof` 审计（只有真正冒充身份才写）；
 2. 引擎确定接收者（角色/`@` 提及/定向）→ 生成 `dispatch_steering_message` 效果；
-3. 调度器经宿主 `ctx.sessionController.prompt` 把消息投递给对应**真实根会话**并唤醒；
-4. 送达回执如实落库：`queued` / `delivered` / `unavailable`；
-5. 自动往来链到达 2 跳即熔断（`blockedByHopLimit`），等待人或新事件；owner 可对特定消息一键放行（`ownerResumed`）；
-6. 消息可携带附件/图片；每条消息记录 `sessionLinks` 供「前往对话」跳回原会话。
+3. **本地成员**（`runtime_node_id` 为空）：调度器经宿主 `ctx.sessionController.prompt` 把消息投递给对应**真实根会话**并唤醒；
+4. **远端驻点成员**（`runtime_node_id` 非空）：调度器**不唤醒本地成员会话**（`hostSessionId` 仅作为回执字段），而是经 `enqueueRemoteTarget` 直接创建/复用 `sf_station_tasks`（唯一键 `room_message_id + membership_id`）→ station relay → 远端 worker 为每条任务新起一个 DSH headless 会话（不传 `--session-id`）在专用工作区执行 → `completeStationTaskWithReply` 以 `sessionUid=null`、`dispatch:false`、`deliveryStatus:"recorded"`、`remoteReply=true` 把答复写回原线程，不再触发二轮派发。这是**旧驻点一次性远程执行**：不保留远端持久会话、跨任务上下文或协作桥，**不是** `superfish_remote_avatar`；
+5. 送达回执如实落库：`queued` / `delivered` / `unavailable` / `skipped`；
+6. 自动往来链到达 2 跳即熔断（`blockedByHopLimit`），等待人或新事件；所有者可对特定消息一键放行（`ownerResumed`）。单条放行仅一次且不重置 hop 计数（下一条 BOT 消息仍会被拦），新讨论串也不重置全房计数；只有所有者在推进组新发一条人类消息才把自动流转计数归零，不提供 BOT 可调的重置接口。前端在推进组顶部（含专注模式）显示 `aria-live` 待处理提示条，消息内常显完整原因与「仅放行本条一次」，放行成功提示明确不重置后续跳数上限；远端回执带 `artifactsWarning` 时按「远端已回执 · 产物未回传」警告展示，并在展开回执列出该原因；
+7. 消息可携带附件/图片；每条消息记录 `sessionLinks` 供「前往对话」跳回原会话（本地成员）；
+8. 口径声明：`docs/ARCHITECTURE-REMOTE-AVATAR.md` 的“本地唯一大脑 + 远端持久分身 + 协作桥”（v0.9）**仅是架构设计，未实施业务代码，无 remote avatar 工具或迁移，Phase0A/0B 待 owner 决策**，不得据此验收新协作模式。`sf_delegations` 只唤醒本机 `host='dsh'` 且 `runtime_node_id` 为空的成员，不向远端驻点投递（见 `docs/DELEGATIONS.md`）。
+
+**远程驻点（v3.2，`station-*`）**：
+
+- 登记 `sf_runtime_nodes`（owner-only，SSH 目标 + workDir）；成员的 `runtime_node_id` 决定推进组消息是否交给远端。调度器创建 `sf_station_tasks` 并立即写 queued 回执，`StationRelay` 经 `status / fetch_outbox / ack` 推进状态机，终态由 `completeStationTaskWithReply` 原子落一条 BOT 回复；同一任务只回一次，离线恢复不重跑。
+- **工作区与产物上限**：worker 任务前后对 workspace 普通文件做 SHA-256 快照（不跟随 symlink/junction；默认忽略 `node_modules`/`.git`/`.venv`/`venv`/`dist`/`build`/`__pycache__`，可选 `config.snapshotIgnoredDirs` 追加，不替换默认集），`MAX_SNAPSHOT_FILES = 2000`。超限/失败只跳过产物并写 `artifactsWarning`，任务照常执行并完整回传答复，不改状态/答复。`workspace` 只放任务文件，**不要放大仓库克隆或依赖目录**。
+- **摘要与提示（非阻断）**：worker v1.1.0 在 `worker.json` 额外输出只读 dirent 的 `workspace` 摘要（`count/limit/overLimit/truncated/ignoredDirs/checkedAt`，到上限+1 即停，不哈希）；Probe/Initialize 将白名单字段透传到 `worker_state_json` 并在 checks 里给非阻断 `workspace` 项。`StationsSection` 显示"接近/超过 2000 将跳过产物回传"告警；旧 worker 无摘要时照常可用。
+- **缓存与新鲜度**：`recordRuntimeNodeProbe` 仍是 probe/initialize 的全量写；relay 仅在已有 `Invoke-Status` 响应带 `worker` 时调用窄写 `cacheRuntimeNodeWorkerState`（只改 `worker_state_json`/`updated_at`，同 `heartbeatAt` 30s 节流，不写事件/审计、不改 `lastProbe*`）。改址 `resetProbe` 清空 `workerState`；UI 用 `heartbeatAt`（120s）与 `checkedAt`（5min）TTL 标 stale，`lastProbeAt` 仍只表示最近探测，不混作心跳。
+- **回执契约**：`StationTaskView.resultJson.artifactsWarning` 经 `toUiTask.artifactsWarning` 进入任务 DTO；房间消息 `deliveryDetail.targets[i].artifactsWarning` 按 `taskId` 对应写入（`SteeringTargetReceiptDto` 可选字段），回复消息 `deliveryDetail.artifactsWarning` 同步附加；旧回执/无告警任务保持原样，正文 warning 前缀只出现一次。
 
 ### 4.3 记忆、知识库与认知图谱
 
@@ -221,6 +232,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 - **四格留痕**：任何有效放行裁决写齐 `actor` / `on_behalf_of` / `recorded_by` / `delegation_ref`，缺一即拒并写 `sf_audit`。
 - **小 TCB**：人门统一走 `governance-kernel.ts` 的 fail-closed `assertHumanGate`（缺失显式 `humanApprovalVerified`、非人类 provenance 或 `tool:` 通道一律拒并留 deny 审计）；受审控制写经 `runAuditedControlTx` 在一个 control 事务内落业务写入、哈希链事件与四格 allow 审计，任一步异常整体回滚。已迁入：KR 提案/定义审批/编辑/旧 KR 补审/交付提交·撤回·退回·验收·复验/退役·重开；职能发布·合并·回滚人门与 create/import/status/draft-edit/outcome 写口；记忆准入采纳/拒绝/snooze/AI 代理裁决、破坏性意向、项目根与工单结单、写作租约、设置与项目治理等控制事务；本轮又迁入 `setFunctionStatus` 熔断解冻身份门与无修复修订拒绝审计、`submitKeyResultDelivery`/`withdrawKeyResultDelivery` 的 owner/原提交者分类与拒绝审计、`adoptEvolutionProposal`/`delegateEvolutionProposalToAi` 的默认 human 信任与专用拒绝码、`decideDestructiveIntent` 身份门与裁决+事件+审计事务、`forgetMemory` 的最终人类身份门、`unparkAiTask` 四格校验后的业务写入+事件+四格审计单事务；既有隐式 human/缺省格兼容语义由 kernel 的显式兼容开关承载，新门默认仍走严格四格与 provenance 校验。残余（语义不等价，保持原样）：`createFunction`/`importFunctionPackage` 及 `setFunctionStatus` 已发布分支的六层 policy 判定本体仍走 `evaluatePolicy`（显式 DENY 优先、Layer 5 文案与错误码 `POLICY_DENIED`、以及历史“显式 allow 策略 + `humanApprovalVerified:true` 的非人类放行”不因加人门而改变）；`forgetMemory`/`adoptEvolutionProposal` 的跨库业务提交仍在 control 审计事务之外（沿用既有 memory/control 分库边界）；其余未列入本轮的非治理普通写口保持原样。
 - **物理隔离**：工具层的引擎实例经 Proxy 白名单；`EngineForTools` 中不得出现含 `approve`/`reject` 的方法名（静态检查）；程序独占区（事件链、迁移、签字位）不暴露给 AI。
+- **成员发言门（身份内核整改）**：`superfish_post_steering` 的真实宿主调用只允许精确绑定本项目 active 席位的根会话发言；自动按 cwd 挂上项目或手动归入工作线但未绑定花名册席位的普通会话，会被 `MEMBERSHIP_REQUIRED` 拒绝。绑定新席位（如为同一 BOT 在同一工作线新增 worker 席）不动原 PM/leader 席；本次不自动清理普通会话、不自动生成成员席位、不改 `claimSessionToProject`/`syncExistingHostSessions`/角色退役语义，也不新增 migration。`submit_kr_delivery` 的 `derivedActiveMember`、`respond_patrol_followup` 的空 `sessionUid` 兼容分支，以及 `remember` 的项目 scope、`notify` 的 web/project 通知等同源缺口未在本次扩面，仍按原行为/另行整改。
 - **OK 边界诚实**：六层权限是协议内治理边界，不宣称操作系统级隔离。
 
 ## 6. 构建、测试与验证
@@ -241,7 +253,7 @@ node scripts/verify-all.mjs         # 全量门禁（49 组验证脚本 × 2 + V
 - 确定性属性/失败注入门禁 `verify-property-matrix.mjs`：零外部依赖的固定种子伪随机 + 穷举矩阵，覆盖六层策略（归一化/拒绝优先/人门四格）、路径安全（绝对/UNC/`..`/Windows 边界）、委托与唤醒状态机（幂等/重放/非法迁移）、KR 多交付/退回/验收、记忆作用域隔离、`dsh-adapter` 自指/敏感过滤；6 组性质各自带正常对照，并在隔离副本中逐组注入单点变异要求必红（10 个变异体，不污染真实 worktree/DB）。
 - 验证走 Artifact Truth：主机符号从构建产物 `lib/index.js` 导入，纯客户端视图辅助与 worker/子进程存储原语从不发布的 `lib/test-exports.js`（非 `package.json#files`）导入；`verify-v26-perf` 的查询计划取生产 API 实际 prepare 的 SQL，不再手抄。
 - 测试在临时目录的隔离副本上运行，不读写生产数据。
-- 构建产物带 `lib/build-stamp.json`（源码与产物 SHA-256），防止「跑旧码假绿」。
+- 构建产物带 `lib/build-stamp.json`（源码与产物 SHA-256），防止「跑旧码假绿」；除 `version: 2`（戳格式版本）外还记录 `packageVersion`（来自 `package.json`）、`gitCommit`（`git rev-parse HEAD`，失败写 `unknown`）、`gitDirty`（布尔或 `null`）、确定性 `buildId`（`${packageVersion}+${shortCommit}`，脏树追加 `+dirty`）与 `builtAt`。`build-artifact-check` 校验这些字段与 `package.json`、当前 git 检出及 `buildId` 推导规则一致；`--require-clean-git` 可拒绝脏工作树构建（默认允许本地开发构建并如实标注）。`/health` 下发 `pluginVersion` 与 `build:{packageVersion,gitCommit,gitDirty,buildId,builtAt}`，与数据结构版本 `edition`/`user_version` 分开；设置页「关于」「健康检查与备份」分别显示插件构建与数据结构版本。
 
 ## 7. 范围之外
 

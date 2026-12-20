@@ -7,7 +7,8 @@
  *    `.tmp/` and is never written under the published `lib/` directory.
  * 2. Runs `tsdown` for both `lib/index.js` (+ `.d.ts`) and `lib/client.js`.
  * 3. Copies SQL migrations from `src/storage/migrations/**` to `lib/migrations/**`.
- * 4. Writes `lib/build-stamp.json` (source + artifact SHA-256 fingerprint).
+ * 4. Writes `lib/build-stamp.json` (source + artifact SHA-256 fingerprint, package version,
+ *    git commit / dirty flag, deterministic buildId, build time).
  * 5. Runs `scripts/build-artifact-check.mjs` so broken builds exit non-zero.
  */
 import { spawnSync } from "node:child_process";
@@ -28,6 +29,7 @@ import {
   resolveTypeRoots,
 } from "./toolchain.mjs";
 import { artifactFingerprints, sourceTreeFingerprint } from "./fingerprint.mjs";
+import { deriveBuildId, readGitInfo, readPackageVersion, STAMP_FORMAT_VERSION } from "./build-info.mjs";
 
 const CONFIG = join(PLUGIN_DIR, "tsdown.config.ts");
 const LIB = join(PLUGIN_DIR, "lib");
@@ -133,16 +135,24 @@ console.log("✓ copied station worker into lib/station-worker.mjs");
 // suites). It is fingerprinted like every other artifact so a stale test build cannot pass.
 const artifactNames = ["index.js", "client.js", "index.d.ts", "corpus-worker.js", "test-exports.js", stationWorkerArtifact, ...copiedMigrations];
 const sourceFp = sourceTreeFingerprint(PLUGIN_DIR);
+const packageVersion = readPackageVersion(PLUGIN_DIR);
+const { gitCommit, gitDirty } = readGitInfo(PLUGIN_DIR);
+const builtAt = new Date().toISOString();
+const buildId = deriveBuildId({ packageVersion, gitCommit, gitDirty });
 const stamp = {
-  version: 2,
+  version: STAMP_FORMAT_VERSION,
+  packageVersion,
+  gitCommit,
+  gitDirty,
+  buildId,
+  builtAt,
   src: sourceFp,
   artifacts: artifactFingerprints(LIB, artifactNames),
-  builtAt: new Date().toISOString(),
   tool: { node: process.version, tsdown: tool.version },
 };
 writeFileSync(STAMP_PATH, `${JSON.stringify(stamp, null, 2)}\n`, "utf8");
 console.log(
-  `✓ build-stamp.json written: src ${sourceFp.files} files / ${sourceFp.bytes} B → ${sourceFp.sha256.slice(0, 16)}…`,
+  `✓ build-stamp.json written: ${buildId} (gitDirty=${String(gitDirty)}) · src ${sourceFp.files} files / ${sourceFp.bytes} B → ${sourceFp.sha256.slice(0, 16)}…`,
 );
 
 await import("./build-artifact-check.mjs");

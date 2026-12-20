@@ -1239,10 +1239,52 @@ await test("T11. UI static: roster fixed Grid columns (Bot→会话→角色), r
   const geometry = readSource("client/utils/floatingGeometry.ts");
   assert.ok(geometry.includes("Math.min(maxHeight, Math.max(minHeight, available), available)"));
 
+  // Identity / membership UI: short host-session codes, binding states, safe role default & rebind confirmation.
+  const sessionLogSource = readSource("client/pages/projects/SessionLog.tsx");
+  const drawerSource = readSource("client/pages/projects/ProjectManageDrawer.tsx");
+  const runtimePanelSource = readSource("client/pages/projects/ProjectRuntimePanel.tsx");
+  assert.ok(rosterView.includes("sessionShortId") && rosterView.includes("shortHostSessionId"),
+    "deriveRosterRowView must expose sessionShortId (old fields kept)");
+  assert.ok(rosterView.includes("普通会话 · 未绑定岗位") && rosterView.includes("已绑定其他岗位")
+    && rosterView.includes("将替换当前") && rosterView.includes("旧会话将退役并归档")
+    && rosterView.includes("岗位的运行位置保留在该席位") && rosterView.includes("新会话继承该运行位置"),
+  "pure roster helpers must describe binding state, occupied-slot replacement and runtime inheritance");
+  assert.ok(roster.includes("sessionOptionLabel") && roster.includes("sessionOptionHint")
+    && roster.includes("deriveRebindCandidateView") && roster.includes("view.sessionShortId"),
+  "roster option labels/session column must use short codes + binding state");
+  const roleDefaultGuard = (text) => {
+    assert.equal(text.includes('setRoleDraft("pm")'), false, "roleDraft must never default/reset to pm");
+    assert.ok(text.includes('useState<ProjectMemberRole | "">("")') && text.includes('setRoleDraft("")')
+      && text.includes("Boolean(roleDraft)") && text.includes("请选择岗位角色"),
+    "roleDraft starts/resets empty and an unselected role disables confirm");
+  };
+  roleDefaultGuard(roster);
+  assert.throws(
+    () => roleDefaultGuard(roster + '\nsetRoleDraft("pm");'),
+    "mutation: restoring the pm default must turn the guard red",
+  );
+  assert.ok(roster.includes("REBIND_IMPACT_NOTICE") && roster.includes("SfConfirmAction")
+    && roster.includes("确认改绑并退役旧会话"),
+  "rebind must show the retirement/runtime-location notice and a second confirmation");
+  assert.equal(roster.includes("原空闲会话将自动解绑"), false, "old misleading rebind copy must be removed");
+  assert.ok(sessionLogSource.includes("shortHostSessionId") && sessionLogSource.includes("普通会话 · 未绑定岗位")
+    && sessionLogSource.includes("boundSessionUids"),
+  "SessionLog rows must show #short code + the neutral 普通会话 · 未绑定岗位 badge");
+  assert.ok(drawerSource.includes("shortHostSessionId") && drawerSource.includes("已绑定岗位：")
+    && drawerSource.includes("未绑定岗位 · 仅归属") && drawerSource.includes("仅项目归属，不等于成员岗位")
+    && drawerSource.includes("需到花名册绑定岗位"),
+  "sessions tab must show short code/binding state and clarify claim != membership seat");
+  assert.ok(runtimePanelSource.includes("shortHostSessionId")
+    && runtimePanelSource.includes("运行位置仅决定该席位任务在本机或远端驻点执行")
+    && runtimePanelSource.includes("不唤醒本地会话"),
+  "runtime panel must show #short code + accurate one-shot legacy-station note");
+
   // Inline BOT rename UI (Bots page + roster) & cache invalidation
   const crew = readSource("client/pages/bots/CrewUI.tsx");
   assert.ok(crew.includes("SfInlineEdit") && crew.includes("onRename"));
   const botsPage = readSource("client/pages/BotsFunctionsPage.tsx");
+  assert.ok(botsPage.includes("运行位置仅决定该席位任务在本机或远端驻点执行"),
+    "Bots page runtime note must not imply a persistent remote avatar");
   assert.ok(botsPage.includes("handleRenameBot") && botsPage.includes('jsonRequestInit({ name: clean }, "PATCH")'));
   assert.ok(botsPage.includes("/bots/${encodeURIComponent(selectedBot.botId)}"));
   assert.ok(

@@ -52,6 +52,7 @@ const {
   installAgentScopeGuards,
   resolveScopePathWithRealpath,
   buildGovernanceToolDefinitions,
+  buildAllSuperfishToolDefinitions,
 } = hostMod;
 
 const tempDirs = [];
@@ -477,6 +478,225 @@ await test("T7. Roles: same-project casual session cannot inherit pinned PM; def
     }
   } finally {
     handle.dispose();
+  }
+});
+
+await test("T7b. Membership gate: casual/unbound/cross-project/closed/archived sessions cannot post_steering; bound worker opens it without touching PM", async () => {
+  const promptCalls = [];
+  const sessionController = {
+    async list() {
+      return { items: [] };
+    },
+    async resolveAgent(id) {
+      return {
+        agent: {
+          id,
+          status: "idle",
+          model: { current: () => ({ provider: "mock-provider", model: "mock-model" }) },
+          session: { seq: 1 },
+        },
+      };
+    },
+    async prompt(request, signal) {
+      if (!(signal instanceof AbortSignal)) throw new TypeError("sessionController.prompt requires AbortSignal");
+      promptCalls.push({ sessionId: request.sessionId, mode: request.mode, text: request.content?.[0]?.text ?? "" });
+      return { accepted: true, requestId: request.requestId };
+    },
+  };
+  const { handle } = newHandle("membership-gate", { sessionController });
+  try {
+    const { engine } = handle;
+    const pmBot = engine.createBot({ name: "R07 门禁 PM", whenText: "统筹成员门验证" }, "owner").data;
+    const remoteBot = engine.createBot({ name: "R07 门禁远端执行", whenText: "远端成员门验证" }, "owner").data;
+    const proj = engine.createProject({ name: "R07 成员门项目", type: "code" }, "owner").data;
+    const stream = engine.createStream({ projectKey: proj.key, name: "门禁验证线", actorId: "owner" }).data;
+    const pmSess = engine.upsertSession({
+      host: "dsh", sessionId: "r07-m-pm", botId: pmBot.botId, projectId: proj.projectId, streamId: stream.streamId, title: "R07 门禁 PM 会话",
+    }).data;
+    const pmMemRes = engine.assignProjectRole({
+      projectKey: proj.key, botId: pmBot.botId, role: "pm", sessionTitle: pmSess.title, sessionUid: pmSess.sessionUid, assignedBy: "owner",
+    });
+    assert.equal(pmMemRes.ok, true, pmMemRes.message);
+    // Same project + workstream + BOT as the pinned PM, but its own native session with zero seats.
+    const casual = engine.upsertSession({
+      host: "dsh", sessionId: "r07-m-casual", botId: pmBot.botId, projectId: proj.projectId, streamId: stream.streamId,
+      title: "R07 同项目闲聊会话", status: "idle",
+    }).data;
+    assert.equal(engine.findMembershipsBySessionUid(casual.sessionUid).data.length, 0, "casual fixture must start with zero membership");
+
+    // A separate BOT with a remote-bound worker seat gives the denial path a real station-task target.
+    const remoteSess = engine.upsertSession({
+      host: "dsh", sessionId: "r07-m-remote-worker", botId: remoteBot.botId, projectId: proj.projectId, streamId: stream.streamId, title: "R07 远端执行会话",
+    }).data;
+    const remoteMemRes = engine.assignProjectRole({
+      projectKey: proj.key, botId: remoteBot.botId, role: "worker", streamId: stream.streamId, sessionTitle: remoteSess.title, sessionUid: remoteSess.sessionUid, assignedBy: "owner",
+    });
+    assert.equal(remoteMemRes.ok, true, remoteMemRes.message);
+    const nodeRes = engine.createRuntimeNode({ name: "R07 门禁远端驻点", host: "100.64.0.10", sshUser: "tester" }, "owner");
+    assert.equal(nodeRes.ok, true, nodeRes.message);
+    assert.equal(engine.setMembershipRuntimeNode(remoteMemRes.data.membershipId, nodeRes.data.nodeId, "owner").ok, true);
+
+    const detail = engine.getProjectDetail(proj.key).data;
+    const roomId = detail.steeringRoom.roomId;
+    const proxy = createToolsEngineProxy(engine);
+    const postTool = buildAllSuperfishToolDefinitions({ engine: proxy, questionRouter: {}, outbox: handle.outbox })
+      .find((t) => t.name === "superfish_post_steering");
+    assert.ok(postTool, "superfish_post_steering must exist");
+
+    const messageCount = () => engine.listRoomMessages(roomId, 100).data.length;
+    const stationTaskCount = () => engine.listStationTasks({ limit: 100 }).data.length;
+    const spoofAuditCount = () => engine.listAudits(500).data.filter((a) => a.action.endsWith(".actor_spoof")).length;
+    let dispatchFlushes = 0;
+    handle.outbox.on("dispatch_steering_message", () => { dispatchFlushes += 1; });
+    const snapshot = () => ({
+      messages: messageCount(),
+      prompts: promptCalls.length,
+      tasks: stationTaskCount(),
+      dispatches: dispatchFlushes,
+      spoofAudits: spoofAuditCount(),
+      hops: engine.getRoomSteeringHopStats(roomId, null),
+    });
+    const assertNoSideEffects = (label, before) => {
+      assert.equal(messageCount(), before.messages, `${label}: no room message persisted`);
+      assert.equal(promptCalls.length, before.prompts, `${label}: no host prompt`);
+      assert.equal(stationTaskCount(), before.tasks, `${label}: no station task`);
+      assert.equal(dispatchFlushes, before.dispatches, `${label}: no outbox dispatch effect`);
+      assert.equal(spoofAuditCount(), before.spoofAudits, `${label}: membership denial must not write actor_spoof`);
+      assert.deepEqual(engine.getRoomSteeringHopStats(roomId, null), before.hops, `${label}: hop stats unchanged`);
+    };
+
+    const casualExec = { callId: "r07-gate-casual", agent: { id: casual.sessionId } };
+    const beforeFirst = snapshot();
+    for (const [label, args] of [
+      ["定向唤醒远端成员", { projectKey: proj.key, actor: "同项目闲聊会话", body: "@R07 门禁远端执行 请执行", mentions: [`bot:${remoteBot.botId}`] }],
+      ["纯留痕 none", { projectKey: proj.key, actor: "同项目闲聊会话", body: "纯留痕也不能绕过成员门", mentions: ["none"] }],
+    ]) {
+      const denied = await postTool.execute(args, casualExec);
+      assert.equal(denied.ok, false, `${label}: must be denied`);
+      assert.equal(denied.error, "MEMBERSHIP_REQUIRED", `${label}: error code (${JSON.stringify(denied).slice(0, 250)})`);
+      assert.equal(denied.reason, "NO_ACTIVE_MEMBERSHIP", `${label}: reason`);
+      assert.ok(typeof denied.message === "string" && denied.message.includes("成员岗位"), `${label}: clear Chinese message`);
+      assertNoSideEffects(label, beforeFirst);
+    }
+
+    // Sensitive actor resolution: a real exec context without a valid agent.id is denied before any gate.
+    const noHostExec = await postTool.execute(
+      { projectKey: proj.key, actor: "匿名调用", body: "宿主缺失会话标识" },
+      { callId: "r07-gate-no-host-id", agent: {} },
+    );
+    assert.equal(noHostExec.ok, false);
+    assert.equal(noHostExec.error, "ACTOR_SPOOFING_DENIED", "sensitive actor resolution must reject exec without hostSessionId");
+    // Offline (no exec) human spoof remains the first-class ACTOR_SPOOFING_DENIED path (verify-corpus-v3 contract).
+    const offlineSpoof = await postTool.execute({ projectKey: proj.key, actor: "human:owner", body: "离线冒充人类" });
+    assert.equal(offlineSpoof.ok, false);
+    assert.equal(offlineSpoof.error, "ACTOR_SPOOFING_DENIED");
+
+    // Explicitly bind the SAME casual session as a NEW worker seat for the same BOT: PM seat must stay put.
+    const workerSeatRes = engine.provisionProjectRole({
+      projectKey: proj.key, botId: pmBot.botId, role: "worker", streamId: stream.streamId,
+      sessionUid: casual.sessionUid, sessionTitle: casual.title || "R07 同项目闲聊会话", assignedBy: "owner",
+    });
+    assert.equal(workerSeatRes.ok, true, workerSeatRes.message);
+    assert.notEqual(workerSeatRes.data.membershipId, pmMemRes.data.membershipId, "binding a worker seat must not reuse/replace the PM seat");
+    const afterBind = engine.getProjectDetail(proj.key).data;
+    const pmAfter = afterBind.memberships.find((m) => m.membershipId === pmMemRes.data.membershipId);
+    assert.ok(pmAfter, "PM membership must still exist");
+    assert.equal(pmAfter.role, "pm");
+    assert.equal(pmAfter.status, "active");
+    assert.equal(pmAfter.sessionUid, pmSess.sessionUid, "PM seat must still bind the original PM session");
+    assert.equal(pmAfter.botId, pmBot.botId);
+    assert.equal(afterBind.memberships.filter((m) => m.role === "pm").length, 1);
+    assert.equal(afterBind.memberships.filter((m) => m.sessionUid === casual.sessionUid).length, 1);
+
+    const beforeSuccess = snapshot();
+    const posted = await postTool.execute(
+      { projectKey: proj.key, actor: "绑定后的同项目 Worker", body: "新 Worker 席位回报", mentions: [`bot:${pmBot.botId}`] },
+      { callId: "r07-gate-bound-worker", agent: { id: casual.sessionId } },
+    );
+    assert.equal(posted.error, undefined, `worker seat must be allowed to post: ${JSON.stringify(posted).slice(0, 300)}`);
+    assert.ok(typeof posted.messageId === "string" && posted.messageId.length > 0, "messageId must be returned");
+    assert.equal(posted.botId, pmBot.botId);
+    assert.equal(posted.sessionUid, casual.sessionUid);
+    assert.equal(messageCount(), beforeSuccess.messages + 1, "accepted post persists exactly one room message");
+    for (let i = 0; i < 100 && promptCalls.length === beforeSuccess.prompts; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(promptCalls.length, beforeSuccess.prompts + 1, "accepted post prompts the mentioned PM once");
+    assert.equal(promptCalls.at(-1).sessionId, pmSess.sessionId);
+    const pmStill = engine.getProjectDetail(proj.key).data.memberships.find((m) => m.membershipId === pmMemRes.data.membershipId);
+    assert.equal(pmStill?.sessionUid, pmSess.sessionUid, "posting through the new worker seat must not move the PM seat");
+
+    // Cross-project session with its own active PM seat in project B cannot speak in project A.
+    const otherProj = engine.createProject({ name: "R07 门禁外部项目", type: "code" }, "owner").data;
+    const otherSess = engine.upsertSession({
+      host: "dsh", sessionId: "r07-m-other-pm", botId: pmBot.botId, projectId: otherProj.projectId, title: "R07 别项目 PM 会话",
+    }).data;
+    const otherPm = engine.assignProjectRole({
+      projectKey: otherProj.key, botId: pmBot.botId, role: "pm", sessionTitle: otherSess.title, sessionUid: otherSess.sessionUid, assignedBy: "owner",
+    });
+    assert.equal(otherPm.ok, true, otherPm.message);
+    const beforeRejects = snapshot();
+    const cross = await postTool.execute(
+      { projectKey: proj.key, actor: "别项目 PM 会话", body: "跨项目发言", mentions: ["none"] },
+      { callId: "r07-gate-cross-project", agent: { id: otherSess.sessionId } },
+    );
+    assert.equal(cross.ok, false);
+    assert.equal(cross.error, "MEMBERSHIP_REQUIRED");
+    assert.equal(cross.reason, "NO_ACTIVE_MEMBERSHIP");
+    assertNoSideEffects("跨项目会话", beforeRejects);
+
+    // Closed session still holding an active membership row -> rejected by session status.
+    const closedBot = engine.createBot({ name: "R07 门禁已关闭 BOT", whenText: "门禁验证" }, "owner").data;
+    const closedSess = engine.upsertSession({
+      host: "dsh", sessionId: "r07-m-closed", botId: closedBot.botId, projectId: proj.projectId, streamId: stream.streamId, title: "R07 关闭测试会话",
+    }).data;
+    assert.equal(engine.assignProjectRole({
+      projectKey: proj.key, botId: closedBot.botId, role: "worker", streamId: stream.streamId, sessionTitle: closedSess.title, sessionUid: closedSess.sessionUid, assignedBy: "owner",
+    }).ok, true);
+    assert.equal(engine.upsertSession({ host: "dsh", sessionId: closedSess.sessionId, status: "closed" }).data.status, "closed");
+    const closedRes = await postTool.execute(
+      { projectKey: proj.key, actor: "已关闭会话", body: "关闭后发言", mentions: ["none"] },
+      { callId: "r07-gate-closed", agent: { id: closedSess.sessionId } },
+    );
+    assert.equal(closedRes.ok, false);
+    assert.equal(closedRes.error, "MEMBERSHIP_REQUIRED");
+    assert.equal(closedRes.reason, "SESSION_INACTIVE");
+    assertNoSideEffects("已关闭会话", beforeRejects);
+
+    // Host-archived session still holding an active membership row -> rejected by archive flag.
+    const archivedBot = engine.createBot({ name: "R07 门禁已归档 BOT", whenText: "门禁验证" }, "owner").data;
+    const archivedSess = engine.upsertSession({
+      host: "dsh", sessionId: "r07-m-archived", botId: archivedBot.botId, projectId: proj.projectId, streamId: stream.streamId, title: "R07 归档测试会话",
+    }).data;
+    assert.equal(engine.assignProjectRole({
+      projectKey: proj.key, botId: archivedBot.botId, role: "worker", streamId: stream.streamId, sessionTitle: archivedSess.title, sessionUid: archivedSess.sessionUid, assignedBy: "owner",
+    }).ok, true);
+    assert.equal(engine.markSessionHostFlags(archivedSess.sessionId, { archived: true }).ok, true);
+    const archivedRes = await postTool.execute(
+      { projectKey: proj.key, actor: "已归档会话", body: "归档后发言", mentions: ["none"] },
+      { callId: "r07-gate-archived", agent: { id: archivedSess.sessionId } },
+    );
+    assert.equal(archivedRes.ok, false);
+    assert.equal(archivedRes.error, "MEMBERSHIP_REQUIRED");
+    assert.equal(archivedRes.reason, "SESSION_ARCHIVED");
+    assertNoSideEffects("已归档会话", beforeRejects);
+
+    // Project archived after the membership was valid -> rejected by target project status.
+    assert.equal(engine.updateProject(otherProj.key, { status: "archived" }, "owner").ok, true);
+    const archivedProjectRes = await postTool.execute(
+      { projectKey: otherProj.key, actor: "别项目 PM 会话", body: "归档项目发言", mentions: ["none"] },
+      { callId: "r07-gate-archived-project", agent: { id: otherSess.sessionId } },
+    );
+    assert.equal(archivedProjectRes.ok, false);
+    assert.equal(archivedProjectRes.error, "MEMBERSHIP_REQUIRED");
+    assert.equal(archivedProjectRes.reason, "PROJECT_NOT_ACTIVE");
+    assertNoSideEffects("归档项目", beforeRejects);
+  } finally {
+    try {
+      handle.dispose();
+    } catch {
+      /* ignore */
+    }
   }
 });
 

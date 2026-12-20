@@ -1,8 +1,12 @@
 # SuperFish 本地会话 × 远端持久分身 可执行架构设计
 
+> [!WARNING]
+> **仅架构设计 v0.9，未实施业务代码/无 remote avatar 工具/迁移；live 仍为旧驻点一次性 DSH 执行；Phase0A/0B 待 owner 决策，不得据此验收新协作模式。**
+> 本文的远端持久分身、Avatar 服务、协作桥、`superfish_remote_avatar` 工具与 `sf_avatar_*` 表均未落地。当前 live 只有旧驻点一次性远程执行：成员 `runtimeNodeId` 非空时，调度器直接派远端一次性 DSH headless 会话任务，不唤醒本地成员会话。不得把本文当作现役架构说明、已交付能力或验收依据。
+
 > 版本：`v0.9 盲审修订稿`｜日期：2026-12-19｜主笔：Super Agent PM（超级肥鱼）｜状态：已按独立异构盲审（GPT-6 Luna）R1–R7/O1–O8/Y1–Y3 修订；待复审与 owner 决策；本文不实施业务代码。
 > **修订优先效力**：§13（v0.2）、§14（v0.3）、§15（v0.4）、§16（v0.5）为完整替代条款；优先级 **§20 > §19 > §18 > §17 > §16 > §15 > §14 > §13**（与前文冲突时依次适用）（尤其是 endpoint 唯一键、bridge 幂等/等待协议、异步通知来源、Worker 锁、MCP 回程、共享机 ACL、事件唯一账本、兼容矩阵、Wave 0 gate）。其余章节为背景与细节，仍须与 §13 合读。
-> 取证基线：`dsh-superfish @ ae3f896067f787d25b85afbce240759ce7cca13b`（main，2.11.0 本地集成）；DSH `0.3.0-rc.4` 源码（本机 `DSH_SOURCE` 检出）。
+> 取证基线：`dsh-superfish @ ae3f896067f787d25b85afbce240759ce7cca13b`（main，2.11.0 本地集成；文中源码行号以该取证基线为准）；DSH `0.3.0-rc.4` 源码（本机 `DSH_SOURCE` 检出）。
 > 证据报告（只读取证，本设计的事实底稿；路径相对研发认知工作区 `.tmp/remote-station/design-research/`）：`dsh.md`（625 行，DSH 宿主能力）、`sf.md`（427 行，SuperFish 现状）、`remote.md`（536 行，Worker/部署）。
 > 实施前置：`dsh-superfish_full_20261219` 审计为 **BLOCK**；Wave 0 红项（尤其 R-01/R-03/R-04/R-05/R-06/R-07/R-09）清零前不得在本设计上直接发布。本文设计以“审计修复后的安全/远程基线”为目标，worker v2 须与 R-03/R-04/R-05 修复合流，不能重复造两套实现。
 
@@ -59,7 +63,7 @@
 - **任务表刚性**：`sf_station_tasks` 的 `room_message_id` 为 NOT NULL FK，只有“推进组消息→单席位→唯一最终回复”语义，且一任务一次 worker run；不能直接作为直接 DSH 对话/多轮分身/桥接任务表（`migrations/control/0015:46-86`）。
 - **工具与上下文**：SuperFish 有本地 `superfish_*` 工具，角色上下文通过 `ctx.systemPrompt.context` 注入；没有 station/远端/bridge 工具；`ENGINE_FOR_TOOLS_METHODS` 排除所有 station 方法；station prompt 仅文本（≤64KiB），不传附件/记忆/凭据；远端无 SuperFish 工具（`tool-registry.ts:28-36`；`station-prompt.ts:10-17,81-170`；`engine.ts:13919-14046`）。
 - **存储/审计**：control 当前 v16 / memory v8 / corpus v4；新增能力应新迁移（并行审计 R-09 可能占用 0017/0018，必须按合流后下一个空闲版本分配），保留现有不可改的迁移校验、哈希链、四格审计与拒绝优先。
-- **Worker/Relay**：当前 worker 1.0.1/protocol 1，8 个单向 StationOp，scp(SFTP) 只传 `%TEMP%\sf-station-<32hex>.json`，固定 profile 仅 credentials 指针 + 默认模型；工作区 `<workDir>\workspace`、专用 HOME `<workDir>\home`、station 目录 `<workDir>\station`；无网络/无端口；worker 串行单任务，启动恢复不重跑（`worker.mjs:1460-1483,1966-2113`；`station-provisioner.ts:205-220`；`remote.md` §2–§4）。
+- **Worker/Relay**：当前 worker 1.1.0/protocol 1（1.0.1 起字段兼容；1.1.0 新增 worker.json `workspace` 只读 dirent 摘要与可选 `config.snapshotIgnoredDirs`），8 个单向 StationOp，scp(SFTP) 只传 `%TEMP%\sf-station-<32hex>.json`，固定 profile 仅 credentials 指针 + 默认模型；工作区 `<workDir>\workspace`、专用 HOME `<workDir>\home`、station 目录 `<workDir>\station`；无网络/无端口；worker 串行单任务，启动恢复不重跑（`worker.mjs:1460-1483,1966-2113`；`station-provisioner.ts:205-220`；`remote.md` §2–§4）。
 
 ### 1.3 结论
 
