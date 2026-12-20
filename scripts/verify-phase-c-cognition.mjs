@@ -340,6 +340,12 @@ await test("T1. FK-Safe table-rebuild migrations (control/0006 & memory/0005) + 
       ctrl.exec("DROP TABLE IF EXISTS sf_tool_carrier_spent;");
       ctrl.exec("DROP TABLE IF EXISTS sf_tool_carrier_audit;");
       ctrl.exec("DROP TABLE IF EXISTS sf_tool_carrier_grants;");
+      // v3.9 Remote Avatar Phase1B (0024): strip additive Phase1B tables before replaying 0023/0024.
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_bridge_final_evidence;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_bridge_manifest_items;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_bridge_lane_state;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_bridge_grants;");
+      ctrl.exec("DROP TABLE IF EXISTS sf_avatar_answer_keys;");
       // v3.8 Remote Avatar Phase1A (0023): strip additive avatar tables (their indexes/triggers follow).
       ctrl.exec("DROP TABLE IF EXISTS sf_avatar_artifacts;");
       ctrl.exec("DROP TABLE IF EXISTS sf_avatar_outbox;");
