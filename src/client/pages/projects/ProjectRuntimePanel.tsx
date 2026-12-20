@@ -24,6 +24,7 @@ import { BusyLabel } from "../../components/BusyLabel.tsx";
 import { Badge, ErrorBanner } from "../../components/Primitives.tsx";
 import { SfSelect, type SfSelectOption } from "../../components/SfSelect.tsx";
 import { PROJECT_ROLE_META, STATION_STATUS_META } from "../../i18n-labels.ts";
+import { shortHostSessionId } from "../../../domain/session-membership.ts";
 
 interface RuntimeSaveResponse {
   readonly membership?: ProjectMembershipDto;
@@ -34,7 +35,9 @@ interface RuntimeSaveResponse {
 const LOCAL_VALUE = "";
 
 function membershipSessionLabel(m: ProjectMembershipDto): string {
-  return m.sessionTitle?.trim() || m.title?.trim() || "未命名会话";
+  const base = m.sessionTitle?.trim() || m.title?.trim() || "未命名会话";
+  const shortId = shortHostSessionId(m.hostSessionId);
+  return shortId ? `${base} · #${shortId}` : base;
 }
 
 function stationStateLabel(st: StationDto): string {
@@ -225,6 +228,9 @@ export function ProjectRuntimePanel(props: {
       <p style={{ margin: 0, fontSize: 13, lineHeight: 1.6, color: "var(--sf-ink-3)" }}>
         每个项目成员会话单独选择本机或远程驻点；修改只影响这一条成员会话，不会影响同一 BOT 在其他项目或岗位的运行位置。
       </p>
+      <p style={{ margin: 0, fontSize: 13, lineHeight: 1.6, color: "var(--sf-ink-3)" }}>
+        运行位置仅决定该席位任务在本机或远端驻点执行；当前旧驻点一次性执行，不唤醒本地会话、非 remote avatar 持久分身。
+      </p>
 
       {loadingFirst && (
         <div role="status" style={{ fontSize: 13, color: "var(--sf-ink-3)" }}>
@@ -294,7 +300,7 @@ export function ProjectRuntimePanel(props: {
                 </div>
                 <div style={{ fontSize: 13, color: "var(--sf-ink-2)", display: "flex", gap: 4, flexWrap: "wrap", minWidth: 0 }}>
                   <span style={{ color: "var(--sf-ink-3)" }}>会话：</span>
-                  <span style={{ fontWeight: 600, overflowWrap: "anywhere" }}>{sessionLabel}</span>
+                  <span style={{ fontWeight: 600, overflowWrap: "anywhere" }} title={m.hostSessionId ?? undefined}>{sessionLabel}</span>
                 </div>
                 <div style={{ fontSize: 13, color: "var(--sf-ink-3)", overflowWrap: "anywhere" }}>
                   当前运行位置：{savedId ? `远程驻点「${savedName}」` : "本机（默认）"}

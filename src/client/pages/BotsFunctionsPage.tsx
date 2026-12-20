@@ -991,7 +991,7 @@ export function BotsFunctionsPage(props: {
                   overflowWrap: "anywhere",
                 }}
               >
-                运行位置按项目成员会话分别设置，可在「项目跟进 → 项目管理 → 运行位置」调整。
+                运行位置按项目成员会话分别设置，可在「项目跟进 → 项目管理 → 运行位置」调整。运行位置仅决定该席位任务在本机或远端驻点执行；当前旧驻点一次性执行，不唤醒本地会话、非 remote avatar 持久分身。
               </div>
               <CrewTabs<EntityView> label="BOT 详情" value={entityView} onPick={setEntityView}
                 items={[

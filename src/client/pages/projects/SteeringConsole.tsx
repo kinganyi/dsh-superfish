@@ -133,6 +133,10 @@ export function SteeringConsole(props: {
   const messages = useMemo(() => props.messages.filter(m => m.roomId === roomId), [props.messages, roomId]);
   const threads = useMemo(() => threadChoices(messages), [messages]);
   const visible = useMemo(() => threadId ? messages.filter(m => threadOf(m) === threadId) : messages, [messages, threadId]);
+  const hopBlocked = useMemo(
+    () => messages.filter((m) => m.deliveryStatus === "skipped" && m.deliveryDetail?.blockedByHopLimit === true),
+    [messages],
+  );
   const scroll = useConversationScroll(roomId, threadId, visible, m => m.messageId);
   const activeSteeringMembers = useMemo(
     () =>
@@ -333,6 +337,8 @@ export function SteeringConsole(props: {
 
   const handleRetry = async (messageId: string): Promise<void> => {
     if (retryingId) return;
+    const target = props.messages.find((m) => m.messageId === messageId);
+    const wasHopBlocked = target?.deliveryStatus === "skipped" && target.deliveryDetail?.blockedByHopLimit === true;
     setRetryingId(messageId);
     const res = await fetchSuperfish(
       `/projects/${encodeURIComponent(props.projectKey)}/steering/${encodeURIComponent(messageId)}/retry`,
@@ -343,8 +349,26 @@ export function SteeringConsole(props: {
       props.onError({ code: res.code, message: `重试投递失败：${res.message}` });
       return;
     }
-    props.onNotice("已重新尝试向目标成员投递该条推进消息");
+    if (wasHopBlocked) {
+      props.onNotice("已仅放行本条一次：仅获得一次人工放行，不重置后续跳数上限；继续推进请在本房间新发一条消息。");
+    } else {
+      props.onNotice("已重新尝试向目标成员投递该条推进消息");
+    }
     await Promise.all([props.onMessagesChanged(), props.onProjectChanged()]);
+  };
+
+  const revealHopBlocked = (): void => {
+    const first = hopBlocked[0];
+    if (!first) return;
+    setThreadFilter({ room: roomId, id: threadOf(first) });
+    const el = Array.from(chatRef.current?.querySelectorAll<HTMLElement>("[data-message-id]") ?? [])
+      .find((node) => node.dataset.messageId === first.messageId);
+    if (el && typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "center" });
+  };
+
+  const focusComposer = (): void => {
+    const input = chatRef.current?.querySelector<HTMLTextAreaElement>(".sf-chat-compose textarea:not([disabled])");
+    if (input) input.focus({ preventScroll: true });
   };
 
   const openRoomSession = (link: RoomSessionLinkDto): void => {
@@ -417,6 +441,21 @@ export function SteeringConsole(props: {
             <Glyph name="plus" size={17} />
           </button>
         </header>
+        {hopBlocked.length > 0 && (
+          <div className="sf-chat-hopbar" role="status" aria-live="polite" data-count={hopBlocked.length}>
+            <div className="sf-chat-hopbar-text">
+              <strong>有 {hopBlocked.length} 条 BOT 消息达到自动流转上限，已停止自动派发，等你处理。</strong>
+              <span>
+                为防止 BOT 互聊，超过上限的消息已拦截：请点击对应消息下方的「仅放行本条一次」，或由你在本房间发送一条新消息。
+                仅放行某一条不会重置后续跳数上限，系统不会自动绕过。
+              </span>
+            </div>
+            <div className="sf-chat-hopbar-actions">
+              <button type="button" className="sf-btn sf-btn-sm" onClick={revealHopBlocked}>查看待处理消息</button>
+              <button type="button" className="sf-btn sf-btn-sm" onClick={focusComposer}>我来发新消息</button>
+            </div>
+          </div>
+        )}
         {filterOpen && <div className="sf-chat-filter">
           <span>只看</span>
           <SfSelect ariaLabel="选择讨论串" options={threads} value={threadId} placeholder="该讨论串暂无消息"

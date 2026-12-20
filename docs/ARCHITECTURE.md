@@ -87,7 +87,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 机制：
 - 组织：项目总目标文档 → 工作线（Workstream）→ 关键成果（KR）。
 - 花名册三列（Bot 名 → 会话名 → 角色）；岗位 provisioning 为单入口，三要素（Bot、会话名、角色）全入口强校验，失败补偿回滚。
-- 身份判定内核：`src/domain/session-membership.ts` 的 `matchActiveSessionMembership` 只按「精确 `sessionUid`（或无 `sessionUid` 时精确 `hostSessionId`）+ `active` + 项目 + BOT」唯一命中，0 条或多条均返回 `null`，绝不按同 BOT 单选回退。`LibraryService.forSession` 与 `superfish_post_steering` 共用该规则；`sf_sessions.project_id/stream_id` 只表示会话归属/工作线，不等于成员席位。`resolveCallerProjectRole` 的离线/旧数据兼容回退保留，但新严格成员门不使用。
+- 身份判定内核：`src/domain/session-membership.ts` 的 `matchActiveSessionMembership` 只按「精确 `sessionUid`（或无 `sessionUid` 时精确 `hostSessionId`）+ `active` + 项目 + BOT」唯一命中，0 条或多条均返回 `null`，绝不按同 BOT 单选回退。`LibraryService.forSession` 与 `superfish_post_steering` 共用该规则；`sf_sessions.project_id/stream_id` 只表示会话归属/工作线，不等于成员席位。`resolveCallerProjectRole` 的离线/旧数据兼容回退保留，但新严格成员门不使用。聊天消息展示按同一内核解析发言人：`deliveryDetail.senderOrigin === "system"` 不套成员徽标；携带 `sessionUid` 但无精确 active 席位（同 BOT 分支/普通会话、停用或改绑后的旧消息）显示中性「未匹配当前成员岗位」并保留 `actor` 原文为显示名与次级 BOT 名；只有无 `sessionUid` 的历史行在同 BOT 恰有一个 active 席位时才沿用其徽标。头像只由 `botId` 选，角色徽标只来自解析出的席位。同名会话在花名册、会话归属、会话日志、运行位置用 `#短码` 与绑定状态区分；`roleDraft` 不默认选 PM，占用同槽位显示替换警告并列出旧会话 `#短码`，改绑需二次确认并说明旧会话退役归档、席位运行位置保留（远程驻点由新会话继承）。
 - Bot 改名联动活跃会话标题；退休走宿主归档 + 墓碑。
 - KR 生命周期与版本：提案（四要素：交付物、可见成果、验收标准、成果位置）→ owner 认可/编辑 → 交付证据（链接或文件路径，验收前重验 SHA-256）→ owner 验收或驳回。
 - 巡检：条件派生 → 催办项状态机 `pending → urged → goal_formed | explained | closed`；负责人以新 KR 或说明回应；owner 唯一可关闭；限频防打扰。
@@ -104,7 +104,7 @@ SuperFish 不运行任何外部守护进程；所有能力随 DSH 启停。
 2. 引擎确定接收者（角色/`@` 提及/定向）→ 生成 `dispatch_steering_message` 效果；
 3. 调度器经宿主 `ctx.sessionController.prompt` 把消息投递给对应**真实根会话**并唤醒；
 4. 送达回执如实落库：`queued` / `delivered` / `unavailable`；
-5. 自动往来链到达 2 跳即熔断（`blockedByHopLimit`），等待人或新事件；owner 可对特定消息一键放行（`ownerResumed`）；
+5. 自动往来链到达 2 跳即熔断（`blockedByHopLimit`），等待人或新事件；所有者可对特定消息一键放行（`ownerResumed`）。单条放行仅一次且不重置 hop 计数（下一条 BOT 消息仍会被拦），新讨论串也不重置；只有所有者在推进组新发一条人类消息才把自动流转计数归零。前端在推进组顶部（含专注模式）显示 `aria-live` 待处理提示条，消息内常显完整原因与「仅放行本条一次」，放行成功提示明确不重置后续跳数上限；不提供 BOT 可调的重置接口。远端回执带 `artifactsWarning` 时按「远端已回执 · 产物未回传」警告展示，并在展开回执列出该原因；
 6. 消息可携带附件/图片；每条消息记录 `sessionLinks` 供「前往对话」跳回原会话。
 
 ### 4.3 记忆、知识库与认知图谱

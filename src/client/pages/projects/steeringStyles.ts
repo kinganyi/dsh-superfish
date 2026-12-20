@@ -62,6 +62,18 @@ export const steeringStyles = `
 }
 .sf-chat-meta strong { color:var(--sf-ink); font-size:13px; }
 .sf-chat-meta time { font-size:11px; }
+.sf-chat-botname { font-size:11px; color:var(--sf-ink-3); }
+.sf-chat-hopbar {
+  flex:none; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px 12px;
+  padding:9px 13px; border-bottom:1px solid var(--sf-warn-border); background:var(--sf-warn-soft);
+  color:var(--sf-ink); font-size:12px; line-height:1.55;
+}
+.sf-chat-hopbar-text { flex:1 1 240px; min-width:0; display:flex; flex-direction:column; gap:2px; }
+.sf-chat-hopbar-text strong { font-size:12.5px; color:var(--sf-warn); }
+.sf-chat-hopbar-actions { display:flex; gap:6px; flex-wrap:wrap; }
+.sf-chat-hop-note {
+  margin:0; max-width:100%; font-size:12px; line-height:1.55; color:var(--sf-warn); overflow-wrap:anywhere;
+}
 .sf-chat-bubble {
   max-width:100%; padding:9px 13px; background:var(--sf-surface); border:1px solid var(--sf-border);
   border-radius:3px 13px 13px; font-size:14px; line-height:1.65; color:var(--sf-ink);
